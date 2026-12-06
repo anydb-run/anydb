@@ -1,0 +1,601 @@
+//! `PushdownPlan -> DagPlan` compilation and paged TiKV execution.
+
+use std::{cell::RefCell, error, rc::Rc};
+
+use anydb_base::{
+  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  TimeoutBudget,
+};
+use anydb_catalog::{
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+};
+use anydb_exec::{
+  CompiledDag, Compiler, DagCompileCtx, DataRow, ExecContext, LeafBuilder, NoSysViewProvider,
+  PhysExec, ScanExec, TiKvDagExec,
+};
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_kv::{CoprRow, CoprValue, ExecNode, KvBackend, MockCluster, MockTiKvClient};
+use anydb_plan::{
+  ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute,
+  opt::{DagRuntimeStat, PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
+};
+use anydb_sql_dialect::PgDialect;
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+struct NoLeaf;
+
+impl LeafBuilder for NoLeaf {
+  fn build_leaf(
+    &mut self,
+    _plan: &PlanRef<'_>,
+    _id: PlanId,
+  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+    Ok(None)
+  }
+}
+
+fn table_meta() -> TableMeta {
+  let mut meta = TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  };
+  meta.constraint_li.push(ConstraintMeta {
+    name: "t_pkey".into(),
+    pg_oid: FIRST_USER_OID + 1,
+    kind: ConstraintKind::PrimaryKey,
+    conenforced: true,
+    conperiod: false,
+    col_li: vec![ColId::new(1)],
+    expr_raw: None,
+  });
+  meta
+}
+
+/// Builds a plan of one scan with a filter and a projection.
+fn plan() -> PlanIr {
+  let scan = ScanNode {
+    table_id: TableId::new(4),
+    schema_sig: 0,
+    scope_id: None,
+    col_li: 0..2,
+    key_slot: Some(0),
+    sys_col_li: Vec::new(),
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+  };
+  let mut plan = PlanIr::new();
+  plan.node_li.push(PlanNode::Scan(Box::new(scan)));
+  plan.col_ref_li = vec![ColId::new(1), ColId::new(2)];
+  plan.expr_node_li = vec![
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: ExprId(0),
+      right: ExprId(3),
+    },
+    ExprNode::Int8(1),
+  ];
+  plan.expr_ty_li = vec![
+    ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: false,
+    },
+    ExprTy {
+      sql_type: SqlType::Text,
+      nullable: true,
+    },
+    ExprTy {
+      sql_type: SqlType::Bool,
+      nullable: true,
+    },
+    ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: false,
+    },
+  ];
+  plan.root = PlanId(0);
+  plan
+}
+
+/// Builds the splitter result of the same plan plus a pushed `LIMIT`.
+fn pushdown() -> PushdownPlan {
+  pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+    TiKvExec::Selection {
+      pred_li: vec![ExprId(2)],
+    },
+    TiKvExec::Projection {
+      expr_li: vec![ExprId(1)],
+    },
+    TiKvExec::Limit {
+      limit: 10,
+      partition_by_li: Vec::new(),
+    },
+  ])
+}
+
+fn pushdown_with(exec_li: Vec<TiKvExec>) -> PushdownPlan {
+  PushdownPlan {
+    exec_li,
+    local_li: Vec::new(),
+    read: ReadStrategy::store_batch(),
+    range_li: Vec::new(),
+    paging_size: 64,
+    scope_id: None,
+    has_join: false,
+    runtime_filter: None,
+    output_offset_li: vec![0],
+    out_field_li: vec![SqlType::Text],
+    primary_col_id_li: vec![ColId::new(1)],
+    req_type: REQ_TYPE_DAG,
+    scan_route: ScanRoute::HotTiKv,
+    scan_plan_id: Some(PlanId(0)),
+    scan_table_id: Some(TableId::new(4)),
+  }
+}
+
+fn compile(pushdown: &PushdownPlan) -> anydb_exec::Result<CompiledDag> {
+  let plan = plan();
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiler = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf);
+  compiler.compile_dag(pushdown, DagCompileCtx::new(&table_meta()))
+}
+
+#[test]
+fn compiler_lowers_every_pushed_operator() -> TestResult {
+  let compiled = compile(&pushdown())?;
+  let ExecNode::Limit {
+    limit,
+    partition_by_li,
+    child,
+  } = &compiled.plan.root
+  else {
+    return Err("expected a limit root".into());
+  };
+  assert_eq!(*limit, 10);
+  assert!(partition_by_li.is_empty());
+  let ExecNode::Projection { expr_li, child } = child.as_ref() else {
+    return Err("expected a projection below the limit".into());
+  };
+  assert_eq!(expr_li.len(), 1);
+  let ExecNode::Selection {
+    condition_li,
+    child,
+  } = child.as_ref()
+  else {
+    return Err("expected a selection below the projection".into());
+  };
+  assert_eq!(condition_li.len(), 1);
+  let ExecNode::TableScan {
+    table_id,
+    column_li,
+    ..
+  } = child.as_ref()
+  else {
+    return Err("expected a table scan leaf".into());
+  };
+  assert_eq!(*table_id, 1024);
+  assert_eq!(column_li.len(), 2);
+  assert_eq!(column_li[0].column_id, 1);
+  assert!(column_li[0].pk_handle);
+  assert_eq!(compiled.paging_size(), 0);
+  Ok(())
+}
+
+#[test]
+fn paging_is_kept_only_without_a_blocking_operator() -> TestResult {
+  let paging = pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+    TiKvExec::Selection {
+      pred_li: vec![ExprId(2)],
+    },
+    TiKvExec::Projection {
+      expr_li: vec![ExprId(1)],
+    },
+  ]);
+  assert_eq!(compile(&paging)?.paging_size(), 64);
+  Ok(())
+}
+
+#[test]
+fn compiler_rejects_a_plan_without_a_scan() -> TestResult {
+  let mut empty = pushdown();
+  empty.exec_li.clear();
+  assert!(compile(&empty).is_err());
+  let mut two_scans = pushdown();
+  two_scans.exec_li.insert(
+    1,
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+  );
+  assert!(compile(&two_scans).is_err());
+  Ok(())
+}
+
+#[test]
+fn compiled_dag_runs_over_the_mock_coprocessor() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![
+        CoprRow::new(
+          Vec::new(),
+          vec![CoprValue::Int(1), CoprValue::Text("a".into())],
+        ),
+        CoprRow::new(
+          Vec::new(),
+          vec![CoprValue::Int(2), CoprValue::Text("b".into())],
+        ),
+      ],
+    );
+    let compiled = compile(&pushdown())?;
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(
+      TiKvDagExec::new(
+        KvBackend::Mock(client),
+        compiled.plan.clone(),
+        Vec::new(),
+        Vec::new(),
+        cluster.tso_one(),
+        vec![SqlType::Text],
+      )
+      .with_paging_size(compiled.paging_size()),
+    )));
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    let mut row_li: Vec<DataRow> = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      row_li.extend(chunk.into_row_li());
+    }
+    assert_eq!(row_li, vec![vec![OwnedDatum::Text("b".into())]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+fn index_meta() -> TableMeta {
+  let mut meta = table_meta();
+  meta.index_li = vec![IndexMeta::new(
+    anydb_base::IndexId::new(1),
+    "idx_name",
+    FIRST_USER_OID + 2,
+    vec![ColId::new(2)],
+  )];
+  meta
+}
+
+#[test]
+fn compiler_lowers_an_index_scan_with_handle_columns() -> TestResult {
+  let mut plan = plan();
+  plan.node_li = vec![PlanNode::IndexScan(Box::new(anydb_plan::IndexScanNode {
+    table_id: TableId::new(4),
+    index_id: anydb_base::IndexId::new(1),
+    schema_sig: 0,
+    scope_id: None,
+    col_li: 0..2,
+    key_slot: Some(0),
+    index_only: true,
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+  }))];
+  plan.col_ref_li = vec![ColId::new(2), ColId::new(1)];
+  let mut pushdown = pushdown_with(vec![TiKvExec::IndexScan {
+    desc: true,
+    index_id: anydb_base::IndexId::new(1),
+    primary_col_id_len: 1,
+    primary_col_id_li: vec![ColId::new(1)],
+    scope_id: None,
+  }]);
+  pushdown.output_offset_li = vec![0, 1];
+  pushdown.out_field_li = vec![SqlType::Text, SqlType::Int8];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&index_meta()))?;
+  let ExecNode::IndexScan {
+    table_id,
+    index_id,
+    desc,
+    column_li,
+    primary_col_id_li,
+    ..
+  } = &compiled.plan.root
+  else {
+    return Err("expected an index scan root".into());
+  };
+  assert_eq!(*table_id, 1024);
+  assert_eq!(*index_id, 1);
+  assert!(*desc);
+  assert_eq!(column_li.len(), 2);
+  assert!(!column_li[0].pk_handle);
+  assert_eq!(column_li[1].column_id, -1);
+  assert!(column_li[1].pk_handle);
+  assert!(primary_col_id_li.is_empty());
+  Ok(())
+}
+
+#[test]
+fn partial_aggregate_lowers_to_a_streamed_aggregation() -> TestResult {
+  let mut plan = plan();
+  plan.agg_item_li = vec![anydb_plan::AggItem {
+    func: anydb_plan::AggFunc::Count,
+    arg: None,
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+  }];
+  plan.agg_ref_li = vec![0];
+  let mut pushdown = pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+    TiKvExec::PartialAgg {
+      group_by_li: Vec::new(),
+      agg_li: vec![0],
+      streamed: true,
+    },
+  ]);
+  pushdown.output_offset_li = vec![0];
+  pushdown.out_field_li = vec![SqlType::Int8];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
+  let ExecNode::Aggregation {
+    agg_func_li,
+    streamed,
+    ..
+  } = &compiled.plan.root
+  else {
+    return Err("expected an aggregation root".into());
+  };
+  assert_eq!(agg_func_li.len(), 1);
+  assert!(*streamed);
+  assert_eq!(compiled.paging_size(), 0);
+  Ok(())
+}
+
+#[test]
+fn top_n_lowers_to_a_global_top_n_and_disables_paging() -> TestResult {
+  let mut plan = plan();
+  plan.sort_key_li = vec![anydb_plan::SortKey {
+    expr: ExprId(0),
+    dir: anydb_sql_ir::SortDir::Asc,
+    null_order: anydb_sql_ir::NullOrder::First,
+  }];
+  let mut pushdown = pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+    TiKvExec::TopN {
+      k: 5,
+      order_by_li: plan.sort_key_li.clone(),
+      partition_by_li: Vec::new(),
+      paging_size: 0,
+      vector_metric: None,
+    },
+  ]);
+  pushdown.output_offset_li = vec![0, 1];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
+  let ExecNode::TopN {
+    limit,
+    order_by_li,
+    partition_by_li,
+    ..
+  } = &compiled.plan.root
+  else {
+    return Err("expected a top-n root".into());
+  };
+  assert_eq!(*limit, 5);
+  assert_eq!(order_by_li.len(), 1);
+  assert!(partition_by_li.is_empty());
+  assert_eq!(compiled.paging_size(), 0);
+  Ok(())
+}
+
+#[test]
+fn executor_paging_tracks_the_compiled_plan_shape() -> TestResult {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb")?;
+  let backend = || KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
+  let plain = TiKvDagExec::new(
+    backend(),
+    anydb_kv::DagPlan::table_scan(1024, Vec::new()),
+    Vec::new(),
+    Vec::new(),
+    cluster.tso_one(),
+    vec![SqlType::Int8],
+  )
+  .with_paging_size(64);
+  assert_eq!(plain.paging_size(), 64);
+
+  let aggregated = TiKvDagExec::new(
+    backend(),
+    anydb_kv::DagPlan::table_scan(1024, Vec::new()).with_aggregation(Vec::new(), Vec::new(), true),
+    Vec::new(),
+    Vec::new(),
+    cluster.tso_one(),
+    vec![SqlType::Int8],
+  )
+  .with_paging_size(64);
+  assert_eq!(aggregated.paging_size(), 0);
+
+  let top_n = TiKvDagExec::new(
+    backend(),
+    anydb_kv::DagPlan::table_scan(1024, Vec::new()).with_top_n(Vec::new(), 5, Vec::new()),
+    Vec::new(),
+    Vec::new(),
+    cluster.tso_one(),
+    vec![SqlType::Int8],
+  )
+  .with_paging_size(64);
+  assert_eq!(top_n.paging_size(), 0);
+  Ok(())
+}
+
+#[test]
+fn dag_execution_fills_the_runtime_counters() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![CoprValue::Int(1), CoprValue::Text("a".into())],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let dag = TiKvDagExec::new(
+      KvBackend::Mock(client),
+      anydb_kv::DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      vec![SqlType::Int8, SqlType::Text],
+    )
+    .with_paging_size(64);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
+    let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty())
+      .with_dag_stat(Rc::clone(&stat));
+    while exec.next_chunk(&mut ctx).await?.is_some() {}
+    let stat = stat.borrow();
+    assert_eq!(stat.request_cnt, 1);
+    assert!(stat.region_cnt >= 1);
+    assert!(stat.cache_hit + stat.cache_miss >= 1);
+    assert_eq!(stat.leader_read, 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn common_handle_index_scan_requests_every_handle_column() -> TestResult {
+  let mut table = table_meta();
+  table.constraint_li[0].col_li = vec![ColId::new(2)];
+  table.index_li = vec![IndexMeta::new(
+    anydb_base::IndexId::new(1),
+    "idx_id",
+    FIRST_USER_OID + 3,
+    vec![ColId::new(1)],
+  )];
+  let mut plan = plan();
+  plan.node_li = vec![PlanNode::IndexScan(Box::new(anydb_plan::IndexScanNode {
+    table_id: TableId::new(4),
+    index_id: anydb_base::IndexId::new(1),
+    schema_sig: 0,
+    scope_id: None,
+    col_li: 0..2,
+    key_slot: Some(0),
+    index_only: true,
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+  }))];
+  plan.col_ref_li = vec![ColId::new(1), ColId::new(2)];
+  let mut pushdown = pushdown_with(vec![TiKvExec::IndexScan {
+    desc: false,
+    index_id: anydb_base::IndexId::new(1),
+    primary_col_id_len: 1,
+    primary_col_id_li: vec![ColId::new(2)],
+    scope_id: None,
+  }]);
+  pushdown.output_offset_li = vec![0, 1];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&table))?;
+  let ExecNode::IndexScan {
+    column_li,
+    primary_col_id_li,
+    ..
+  } = &compiled.plan.root
+  else {
+    return Err("expected an index scan root".into());
+  };
+  assert_eq!(column_li.len(), 2);
+  assert_eq!(column_li[0].column_id, 1);
+  assert!(!column_li[0].pk_handle);
+  assert_eq!(column_li[1].column_id, 2);
+  assert!(column_li[1].pk_handle);
+  assert_eq!(primary_col_id_li, &vec![2]);
+  Ok(())
+}
+
+#[test]
+fn index_lookup_lowers_to_an_index_scan_leaf() -> TestResult {
+  let mut plan = plan();
+  plan.node_li = vec![PlanNode::IndexScan(Box::new(anydb_plan::IndexScanNode {
+    table_id: TableId::new(4),
+    index_id: anydb_base::IndexId::new(1),
+    schema_sig: 0,
+    scope_id: None,
+    col_li: 0..2,
+    key_slot: Some(0),
+    index_only: false,
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+  }))];
+  plan.col_ref_li = vec![ColId::new(2), ColId::new(1)];
+  let mut pushdown = pushdown_with(vec![TiKvExec::IndexLookUp {
+    index_id: anydb_base::IndexId::new(1),
+    primary_col_id_len: 1,
+    primary_col_id_li: vec![ColId::new(1)],
+    scope_id: None,
+  }]);
+  pushdown.output_offset_li = vec![0, 1];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&index_meta()))?;
+  let ExecNode::IndexScan {
+    desc, column_li, ..
+  } = &compiled.plan.root
+  else {
+    return Err("expected an index scan root".into());
+  };
+  assert!(!*desc);
+  assert_eq!(column_li.len(), 2);
+  Ok(())
+}

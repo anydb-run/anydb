@@ -67,7 +67,6 @@ impl MergeExec {
     if self.probe_li.is_empty() {
       self.probe_li = compile_probe_li(&self.store, &self.store.full_projection())?;
     }
-    let handle_slot = handle_slot(&self.cfg.target_projection, self.cfg.target_handle_col)?;
     let target_row_li = collect_all_async(&mut self.target, ctx).await?;
     let target_row_li = match &self.using_filter {
       Some(pred) => {
@@ -116,7 +115,7 @@ impl MergeExec {
         }
         any_match = true;
         matched_li[index] = true;
-        let Some((action, using_filter, check)) =
+        let Some((action, using_filter, check, condition)) =
           self.pick_action(MergeMatch::Matched, &combined, ctx)?
         else {
           continue;
@@ -139,15 +138,15 @@ impl MergeExec {
               combined: &combined,
               using_filter: using_filter.as_ref(),
               check: check.as_ref(),
+              condition: condition.as_ref(),
             },
-            handle_slot,
             &mut out,
             ctx,
           )
           .await?;
       }
       if !any_match
-        && let Some((action, using_filter, check)) =
+        && let Some((action, using_filter, check, condition)) =
           self.pick_action(MergeMatch::NotMatchedByTarget, source_row, ctx)?
       {
         self
@@ -159,8 +158,8 @@ impl MergeExec {
               combined: source_row,
               using_filter: using_filter.as_ref(),
               check: check.as_ref(),
+              condition: condition.as_ref(),
             },
-            handle_slot,
             &mut out,
             ctx,
           )
@@ -171,7 +170,7 @@ impl MergeExec {
       if matched_li[index] {
         continue;
       }
-      let Some((action, using_filter, check)) =
+      let Some((action, using_filter, check, condition)) =
         self.pick_action(MergeMatch::NotMatchedBySource, target_row, ctx)?
       else {
         continue;
@@ -186,8 +185,8 @@ impl MergeExec {
             combined: target_row,
             using_filter: using_filter.as_ref(),
             check: check.as_ref(),
+            condition: condition.as_ref(),
           },
-          handle_slot,
           &mut out,
           ctx,
         )
@@ -218,6 +217,7 @@ impl MergeExec {
         when.action.clone(),
         when.using_filter.clone(),
         when.check.clone(),
+        when.condition.clone(),
       )));
     }
     Ok(None)
@@ -227,7 +227,6 @@ impl MergeExec {
     &self,
     action: MergeActionSpec,
     row: MergeRow<'_>,
-    handle_slot: usize,
     out: &mut Vec<DataRow>,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
@@ -238,48 +237,77 @@ impl MergeExec {
         let Some(old_row) = row.target else {
           return Ok(());
         };
+        let old_handle = handle_of_row(
+          &self.store,
+          &self.cfg.target_projection,
+          old_row,
+          &self.cfg.pk_col_li,
+        )?;
+        let full = self.store.full_projection();
+        // Re-read under the lock and re-evaluate the join and clause condition
+        // on the latest row: `MERGE` must never overwrite a concurrent update
+        // from a stale snapshot.
+        let fresh = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          fresh_row(&self.store, &mut txn, &old_handle, &full, ctx).await?
+        };
+        let Some(fresh) = fresh else {
+          return Ok(());
+        };
+        let fresh_target = project_row(&fresh.value_li, &self.cfg.target_projection);
+        if let Some(where_pred) = &self.cfg.where_pred
+          && !where_pred.matches_in(&fresh_target, ctx)?
+        {
+          return Ok(());
+        }
         if let Some(when_using) = row.using_filter
-          && !when_using.matches_in(old_row, ctx)?
+          && !when_using.matches_in(&fresh_target, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
         if let Some(using_pred) = &self.branch_using_update
-          && !using_pred.matches_in(old_row, ctx)?
+          && !using_pred.matches_in(&fresh_target, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
-        let mut new_row = old_row.clone();
+        let mut fresh_combined = fresh_target.clone();
+        if let Some(source) = row.source {
+          fresh_combined.extend(source.iter().cloned());
+          if !self.on.matches_in(&fresh_combined, ctx)? {
+            return Ok(());
+          }
+        }
+        if let Some(condition) = row.condition
+          && !condition.matches_in(&fresh_combined, ctx)?
+        {
+          return Ok(());
+        }
+        let mut new_row = fresh_target.clone();
         for (slot, expr) in &set_li {
-          let value = expr.eval_in(row.combined, ctx)?;
+          let value = expr.eval_in(&fresh_combined, ctx)?;
           if let Some(dst) = new_row.get_mut(*slot) {
             *dst = value;
           }
         }
-        validate_not_null(&self.store, &new_row)?;
+        validate_not_null(&self.store, &self.cfg.target_projection, &new_row)?;
         if let Some(check) = check
           && !check.matches_in(&new_row, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
-        let old_handle = handle_of_row(
-          &self.store,
-          old_row,
-          handle_slot,
-          self.cfg.target_handle_col,
-        )?;
         let updated = {
           let mut txn = ctx.race(self.txn.lock()).await?;
           replace_row(
             &ReplaceSpec {
               store: &self.store,
               projection: &self.cfg.target_projection,
-              handle_slot,
-              handle_col: self.cfg.target_handle_col,
+              pk_col_li: &self.cfg.pk_col_li,
+              probe_li: &self.probe_li,
             },
-            &self.probe_li,
             &mut txn,
             &old_handle,
             &new_row,
+            &fresh,
             ctx,
           )
           .await?
@@ -290,7 +318,7 @@ impl MergeExec {
         push_returning_row(
           out,
           self.returning.as_deref(),
-          old_row,
+          &fresh_target,
           &new_row,
           BareSide::New,
           ctx,
@@ -300,49 +328,64 @@ impl MergeExec {
         let Some(old_row) = row.target else {
           return Ok(());
         };
+        let handle = handle_of_row(
+          &self.store,
+          &self.cfg.target_projection,
+          old_row,
+          &self.cfg.pk_col_li,
+        )?;
+        let full = self.store.full_projection();
+        let fresh = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          fresh_row(&self.store, &mut txn, &handle, &full, ctx).await?
+        };
+        let Some(fresh) = fresh else {
+          return Ok(());
+        };
+        let fresh_target = project_row(&fresh.value_li, &self.cfg.target_projection);
+        if let Some(where_pred) = &self.cfg.where_pred
+          && !where_pred.matches_in(&fresh_target, ctx)?
+        {
+          return Ok(());
+        }
         if let Some(when_using) = row.using_filter
-          && !when_using.matches_in(old_row, ctx)?
+          && !when_using.matches_in(&fresh_target, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
         if let Some(using_pred) = &self.branch_using_delete
-          && !using_pred.matches_in(old_row, ctx)?
+          && !using_pred.matches_in(&fresh_target, ctx)?
         {
           return Err(Error::PolicyViolation);
         }
-        let handle = handle_of_row(
-          &self.store,
-          old_row,
-          handle_slot,
-          self.cfg.target_handle_col,
-        )?;
-        {
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          let fresh_raw = if txn.can_pipeline() {
-            None
-          } else {
-            let key = self.store.row_key(&handle);
-            ctx
-              .race(txn.get_for_update(&key, LockStrength::Update, LockWait::Block))
-              .await?
-              .map_err(Error::Store)?
-          };
-          if txn.can_pipeline() || fresh_raw.is_some() {
-            ctx
-              .race(
-                self
-                  .store
-                  .delete_with_old(&mut txn, &handle, fresh_raw.as_deref()),
-              )
-              .await?
-              .map_err(Error::Store)?;
+        let mut fresh_combined = fresh_target.clone();
+        if let Some(source) = row.source {
+          fresh_combined.extend(source.iter().cloned());
+          if !self.on.matches_in(&fresh_combined, ctx)? {
+            return Ok(());
           }
         }
-        let new_row = vec![OwnedDatum::Null; old_row.len()];
+        if let Some(condition) = row.condition
+          && !condition.matches_in(&fresh_combined, ctx)?
+        {
+          return Ok(());
+        }
+        {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          ctx
+            .race(
+              self
+                .store
+                .delete_with_old(&mut txn, &handle, Some(&fresh.raw)),
+            )
+            .await?
+            .map_err(Error::Store)?;
+        }
+        let new_row = vec![OwnedDatum::Null; fresh_target.len()];
         push_returning_row(
           out,
           self.returning.as_deref(),
-          old_row,
+          &fresh_target,
           &new_row,
           BareSide::Old,
           ctx,
@@ -377,7 +420,7 @@ impl MergeExec {
             *dst = default;
           }
         }
-        validate_not_null(&self.store, &new_row)?;
+        validate_not_null(&self.store, &self.cfg.target_projection, &new_row)?;
         if let Some(check) = check
           && !check.matches_in(&new_row, ctx)?
         {
@@ -385,24 +428,27 @@ impl MergeExec {
         }
         let handle = handle_of_row(
           &self.store,
+          &self.cfg.target_projection,
           &new_row,
-          handle_slot,
-          self.cfg.target_handle_col,
+          &self.cfg.pk_col_li,
         )?;
         {
           let mut txn = ctx.race(self.txn.lock()).await?;
+          let full = self.store.full_projection();
           if !txn.can_pipeline() {
-            let key = self.store.row_key(&handle);
+            let mut key_li = vec![self.store.row_key(&handle)];
+            key_li.extend(unique_probe_key_li(
+              &self.probe_li,
+              &self.cfg.target_projection,
+              &new_row,
+            )?);
             ctx
-              .race(txn.lock_key_li(from_ref(&key), LockStrength::Update, LockWait::Block))
+              .race(txn.lock_key_li(&key_li, LockStrength::Update, LockWait::Block))
               .await?
               .map_err(Error::Store)?;
           }
-          let full = self.store.full_projection();
-          if ctx
-            .race(self.store.get(&mut txn, &handle, &full))
+          if fresh_row(&self.store, &mut txn, &handle, &full, ctx)
             .await?
-            .map_err(Error::Store)?
             .is_some()
           {
             return Err(Error::DuplicateKey);
@@ -410,9 +456,12 @@ impl MergeExec {
           if unique_conflict(
             &self.store,
             &mut txn,
-            &self.probe_li,
-            None,
-            (&new_row, &self.cfg.target_projection),
+            ConflictProbe {
+              probe_li: &self.probe_li,
+              own_handle: None,
+              row: (&new_row, &self.cfg.target_projection),
+              locked: false,
+            },
             ctx,
           )
           .await?

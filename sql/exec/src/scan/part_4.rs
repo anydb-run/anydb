@@ -27,6 +27,8 @@ impl TableScanExec {
       emitted: 0,
       pending: VecDeque::new(),
       page_cursor: None,
+      proj_cache: HashMap::default(),
+      row_seq: 0,
       done: false,
     }
   }
@@ -266,7 +268,15 @@ impl TableScanExec {
       }
       let cur_start = cur_start.as_deref();
       let cur_stop = cur_stop.as_deref();
-      let scan_lim = u32::try_from(DEFAULT_CHUNK_ROW_CNT.min(remaining_lim)).unwrap_or(u32::MAX);
+      // A residual filter or a late-materialization pass can reject almost
+      // every scanned row, so bounding the page by the remaining output rows
+      // would shrink it to one row per RPC. Keep a full page and let the
+      // executor stop once enough rows survived instead.
+      let scan_lim = if self.residual.is_some() || !self.filter_slot_li.is_empty() {
+        u32::try_from(DEFAULT_CHUNK_ROW_CNT).unwrap_or(u32::MAX)
+      } else {
+        u32::try_from(DEFAULT_CHUNK_ROW_CNT.min(remaining_lim)).unwrap_or(u32::MAX)
+      };
       let oid = store.meta().pg_oid;
       let user_len = self.projection.len();
       let total_len = user_len.saturating_add(self.sys_col_li.len());
@@ -274,40 +284,12 @@ impl TableScanExec {
         .parent_meta
         .as_ref()
         .is_none_or(|parent| store.meta().table_id == parent.table_id);
-      let effective_proj: Cow<'_, [ColId]> = if same_schema {
-        Cow::Borrowed(&self.projection)
-      } else {
-        let parent = self
-          .parent_meta
-          .as_ref()
-          .ok_or(Error::Invalid("missing parent metadata for partition"))?;
-        Cow::Owned(
-          self
-            .projection
-            .iter()
-            .map(|pid| {
-              parent
-                .column(*pid)
-                .and_then(|pcol| {
-                  store
-                    .meta()
-                    .column_li
-                    .iter()
-                    .find(|ccol| {
-                      !ccol.dropped
-                        && if D::COLUMN_CASE_SENSITIVE {
-                          ccol.name.as_str() == pcol.name.as_str()
-                        } else {
-                          ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
-                        }
-                    })
-                    .map(|ccol| ccol.col_id)
-                })
-                .unwrap_or(*pid)
-            })
-            .collect(),
-        )
-      };
+      let effective_proj = effective_projection::<D>(
+        &self.projection,
+        self.parent_meta.as_ref(),
+        store,
+        &mut self.proj_cache,
+      )?;
 
       if let Some((strength, policy)) = self.lock {
         let (pair_li, start_ts, is_rc) = {
@@ -327,7 +309,7 @@ impl TableScanExec {
         };
         let decode_spec = LockedDecodeSpec {
           store,
-          projection: &effective_proj,
+          projection: effective_proj.as_ref(),
           sys_col_li: &self.sys_col_li,
           residual: self.residual.as_ref(),
           start_ts,
@@ -335,8 +317,10 @@ impl TableScanExec {
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
         let mut hit_limit = false;
-        for (idx, (raw_key, raw_val)) in pair_li.into_iter().enumerate() {
-          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, idx, ctx)? else {
+        for (raw_key, raw_val) in pair_li {
+          self.row_seq = self.row_seq.saturating_add(1);
+          let row_no = self.row_seq;
+          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, row_no, ctx)? else {
             continue;
           };
           let fresh_opt = {
@@ -350,7 +334,8 @@ impl TableScanExec {
             continue;
           };
           if is_rc {
-            let Some(fresh_row) = decode_and_filter_row(&decode_spec, &fresh_raw, idx, ctx)? else {
+            let Some(fresh_row) = decode_and_filter_row(&decode_spec, &fresh_raw, row_no, ctx)?
+            else {
               continue;
             };
             row = fresh_row;
@@ -462,7 +447,9 @@ impl TableScanExec {
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
         let mut hit_limit = false;
-        for (idx, (_, mut row)) in pair_li.into_iter().enumerate() {
+        for (_, mut row) in pair_li {
+          self.row_seq = self.row_seq.saturating_add(1);
+          let row_no = self.row_seq;
           if !self.sys_col_li.is_empty() {
             row.resize(total_len, OwnedDatum::Null);
             for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
@@ -473,7 +460,7 @@ impl TableScanExec {
                   SystemColumn::Xmin => {
                     OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX))
                   }
-                  SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{})", idx + 1).into()),
+                  SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
                 };
               }
             }
@@ -512,12 +499,14 @@ impl TableScanExec {
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
         let mut hit_limit = false;
-        for (idx, (_, raw)) in pair_li.into_iter().enumerate() {
+        for (_, raw) in pair_li {
+          self.row_seq = self.row_seq.saturating_add(1);
+          let row_no = self.row_seq;
           let mut row = store
             .decode_projected(&raw, &self.projection)
             .map_err(Error::Store)?;
           if !self.sys_col_li.is_empty() {
-            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, idx);
+            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, row_no);
           }
           if let Some(residual) = &self.residual
             && !residual.matches_in(&row, ctx)?
@@ -569,7 +558,9 @@ impl TableScanExec {
       let page_cnt = pair_li.len();
       let last_key = pair_li.last().map(|(key, _)| key.clone());
       let mut hit_limit = false;
-      for (idx, (_, value_li)) in pair_li.into_iter().enumerate() {
+      for (_, value_li) in pair_li {
+        self.row_seq = self.row_seq.saturating_add(1);
+        let row_no = self.row_seq;
         let row = if let Some(slot_li) = &self.decode_slot_li {
           let mut sparse = vec![OwnedDatum::Null; total_len];
           for (col_id, val) in value_li {
@@ -592,14 +583,14 @@ impl TableScanExec {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
                 SystemColumn::Xmin => OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX)),
-                SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{})", idx + 1).into()),
+                SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
               };
             }
           }
           sparse
         } else {
           let mut full = project_row_owned(value_li, effective_proj.as_ref());
-          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, idx);
+          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no);
           full
         };
         if let Some(residual) = &self.residual
@@ -628,11 +619,59 @@ struct LockedDecodeSpec<'a> {
   start_ts: u64,
 }
 
+/// Effective projection of one partition child, memoized per logical table.
+///
+/// A partition parent and its children may number columns differently, so the
+/// mapping is rebuilt by name once per child instead of once per scanned page.
+fn effective_projection<D: SqlDialect>(
+  projection: &[ColId],
+  parent_meta: Option<&TableMeta>,
+  store: &TableStore,
+  cache: &mut HashMap<TableId, Rc<[ColId]>>,
+) -> Result<Rc<[ColId]>> {
+  let table_id = store.meta().table_id;
+  if let Some(cached) = cache.get(&table_id) {
+    return Ok(Rc::clone(cached));
+  }
+  let same_schema = parent_meta.is_none_or(|parent| parent.table_id == table_id);
+  let proj: Vec<ColId> = if same_schema {
+    projection.to_vec()
+  } else {
+    let parent = parent_meta.ok_or(Error::Invalid("missing parent metadata for partition"))?;
+    projection
+      .iter()
+      .map(|pid| {
+        parent
+          .column(*pid)
+          .and_then(|pcol| {
+            store
+              .meta()
+              .column_li
+              .iter()
+              .find(|ccol| {
+                !ccol.dropped
+                  && if D::COLUMN_CASE_SENSITIVE {
+                    ccol.name.as_str() == pcol.name.as_str()
+                  } else {
+                    ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
+                  }
+              })
+              .map(|ccol| ccol.col_id)
+          })
+          .unwrap_or(*pid)
+      })
+      .collect()
+  };
+  let proj: Rc<[ColId]> = proj.into();
+  cache.insert(table_id, Rc::clone(&proj));
+  Ok(proj)
+}
+
 /// Decodes one serialized row, appends requested system columns, and checks residual predicate.
 fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi>(
   spec: &LockedDecodeSpec<'_>,
   raw_val: &[u8],
-  idx: usize,
+  row_no: u64,
   ctx: &ExecContext<D, P>,
 ) -> Result<Option<DataRow>> {
   let mut row = spec
@@ -645,7 +684,7 @@ fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi>(
       spec.sys_col_li,
       spec.store.meta().pg_oid,
       spec.start_ts,
-      idx,
+      row_no,
     );
   }
   if let Some(residual) = spec.residual

@@ -10,8 +10,14 @@ const RESP_MAGIC: [u8; 4] = *b"PST0";
 const RESP_VERSION: u8 = 2;
 /// Number of most-common values retained per column or index.
 const MCV_CNT: usize = 8;
-/// Width of the FM-sketch counters written per column.
-const FM_ROW_CNT: usize = 4;
+/// Number of FM-sketch hash rows written per column.
+///
+/// The Flajolet-Martin estimator halves its relative error for every fourfold
+/// increase in rows, so 64 rows keep the estimate useful while staying a few
+/// bytes per analyzed column.
+const FM_ROW_CNT: usize = 64;
+/// Wire `sketch_size` requested from TiKV; zero disables the sketch upstream.
+const FM_SKETCH_SIZE: i64 = FM_ROW_CNT as i64;
 
 /// One FM-sketch counter row.
 ///
@@ -44,9 +50,22 @@ impl FmSketch {
     }
   }
 
+  /// Builds the local sketch from a TiKV `FmSketch` mask.
+  ///
+  /// TiKV records the rank of every observed hash in one bit of `mask`: bit
+  /// `i` set means at least one value reached rank `i`. The distinct count is
+  /// therefore the Flajolet-Martin estimate of the highest rank seen, not the
+  /// number of set bits.
+  pub fn from_mask(mask: u64) -> Self {
+    let rank = u64::BITS.saturating_sub(1).saturating_sub(mask.leading_zeros());
+    Self {
+      rank_li: vec![rank; FM_ROW_CNT],
+    }
+  }
+
   /// Estimated distinct value count.
   pub fn ndv(&self) -> u64 {
-    if self.rank_li.is_empty() {
+    if self.rank_li.is_empty() || self.rank_li.iter().all(|rank| *rank == 0) {
       return 0;
     }
     let sum: u64 = self.rank_li.iter().map(|rank| u64::from(*rank)).sum();
@@ -54,10 +73,18 @@ impl FmSketch {
     let estimate = 2_f64.powf(mean) * 0.773_51;
     if estimate.is_finite() && estimate >= 1.0 {
       estimate.round() as u64
-    } else if estimate > 0.0 {
-      1
     } else {
-      0
+      1
+    }
+  }
+
+  /// Merges another sketch of the same width, keeping the largest rank.
+  pub fn merge(&mut self, other: Self) {
+    if self.rank_li.len() != other.rank_li.len() {
+      return;
+    }
+    for (left, right) in self.rank_li.iter_mut().zip(other.rank_li) {
+      *left = (*left).max(right);
     }
   }
 }
@@ -174,8 +201,16 @@ impl AnalyzeExec {
       && copr.backend().uses_encoded_plan()
     {
       // Dispatch native `REQ_TYPE_ANALYZE` against real TiKV clusters first.
-      let begin = self.store.row_prefix();
-      let end = strinc(&begin).unwrap_or_default();
+      // An index analysis reads the index prefix, never the table row prefix:
+      // passing the row prefix would analyze the base table while reporting it
+      // as index statistics.
+      let (begin, end) = match self.analyze_prefix() {
+        Some(pair) => pair,
+        None => {
+          self.done = true;
+          return Ok(None);
+        }
+      };
       let batch = ctx
         .race(copr.execute_analyze(AnalyzeRun {
           analyze_data: &request.encode_to_vec(),
@@ -211,6 +246,33 @@ impl AnalyzeExec {
     Ok(None)
   }
 
+  /// Prefix one native analyze request reads.
+  fn analyze_prefix(&self) -> Option<KeyPair> {
+    if !self.plan.is_index() {
+      let begin = self.store.row_prefix();
+      let end = strinc(&begin)?;
+      return Some((begin, end));
+    }
+    let index_id = self.plan.index_id?;
+    let meta = self.store.meta();
+    let index = meta
+      .index_li
+      .iter()
+      .find(|index| i64::try_from(index.index_id.get()).ok() == Some(index_id))?;
+    let spec = IndexSpec::from_meta(
+      meta.tenant_id,
+      meta.phys_table_id,
+      meta.scope_id,
+      index,
+      None,
+      None,
+    )
+    .ok()?;
+    let begin = spec.prefix().ok()?;
+    let end = strinc(&begin)?;
+    Some((begin, end))
+  }
+
   fn build_request(&self, start_ts: u64) -> tipb::AnalyzeReq {
     let column_info_li: Vec<tipb::ColumnInfo> = self
       .plan
@@ -224,7 +286,7 @@ impl AnalyzeExec {
       _ => Some(Box::new(tipb::AnalyzeColumnsReq {
         bucket_size: i64::from(self.plan.bucket_cnt),
         sample_size,
-        sketch_size: 0,
+        sketch_size: FM_SKETCH_SIZE,
         column_info_li: column_info_li.clone(),
         cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
         cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
@@ -242,7 +304,7 @@ impl AnalyzeExec {
         cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
         cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
         sample_size,
-        sketch_size: 0,
+        sketch_size: FM_SKETCH_SIZE,
         top_n_size: None,
         version: None,
       })),

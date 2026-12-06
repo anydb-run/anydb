@@ -36,11 +36,13 @@ pub use aggregate::{
 };
 pub use analyze::{
   AnalyzeColumnResp, AnalyzeExec, AnalyzeResp, FmSketch, REQUEST_SOURCE, TABLE_STAT_COL,
-  decode_analyze_resp, encode_analyze_resp, stats_key,
+  decode_analyze_resp, decode_native_analyze_response, encode_analyze_resp, stats_key,
 };
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
-pub use compile::{Compiler, CteStateMap, LeafBuilder, compile, compile_rc};
+pub use compile::{
+  CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuilder, compile, compile_rc,
+};
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
   CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
@@ -80,8 +82,8 @@ pub use runtime_filter::{
 pub use scan::{
   IndexLookUpExec, PointGetExec, SampleMethod, ScanExec, SysScanExec, TableRangeLi,
   TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, datum_to_i64, decode_response,
-  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_ordered, pk_col_li,
-  pk_handle_of_value, project_row,
+  decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_for_col_li,
+  encode_pk_handle_ordered, pk_col_li, pk_handle_of_value, project_row,
 };
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,

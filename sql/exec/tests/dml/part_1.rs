@@ -154,14 +154,13 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
       col_li: vec![ColId::new(1), ColId::new(2)],
       col_ty: vec![SqlType::Int8, SqlType::Text],
       table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
     };
-    let data = b"1\talpha\n2\tbeta\n".to_vec();
-    let mut exec = CopyFromExec::new(store, Rc::clone(&txn), cfg.clone(), CopyFormat::Text, data);
+    let data = b"1\talpha\n2\tbeta\n";
+    let mut exec = CopyFromExec::new(store, Rc::clone(&txn), cfg.clone(), CopyFormat::Text);
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let report = exec.run(&mut ctx).await?;
+    let report = exec.run(data, &mut ctx).await?;
     assert!(report.pipelined);
     assert_eq!(report.row_cnt, 2);
     assert!(report.flush_cnt >= 1);
@@ -174,14 +173,8 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
     };
     let txn = Rc::new(Mutex::new(begin(&cluster, pessimistic).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
-    let mut exec = CopyFromExec::new(
-      store,
-      Rc::clone(&txn),
-      cfg,
-      CopyFormat::Text,
-      b"3\tgamma\n".to_vec(),
-    );
-    let report = exec.run(&mut ctx).await?;
+    let mut exec = CopyFromExec::new(store, Rc::clone(&txn), cfg, CopyFormat::Text);
+    let report = exec.run(b"3\tgamma\n", &mut ctx).await?;
     assert!(!report.pipelined);
     assert_eq!(report.row_cnt, 1);
     Ok::<(), Box<dyn error::Error>>(())
@@ -323,7 +316,6 @@ fn update_streams_returning_with_old_and_new() -> TestResult {
     )));
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
@@ -379,7 +371,6 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     let txn = Rc::new(Mutex::new(txn));
     let cfg = || UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: Vec::new(),
@@ -445,7 +436,6 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
     )));
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: Vec::new(),
@@ -494,7 +484,6 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
     )));
     let cfg = DeleteCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
@@ -541,7 +530,6 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
     )));
     let cfg = DeleteCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      handle_col: ColId::new(1),
       pk_col_li: vec![ColId::new(1)],
       where_pred: None,
       out_ty: Vec::new(),
@@ -561,7 +549,6 @@ fn merge_cfg() -> MergeCfg {
   MergeCfg {
     target_projection: vec![ColId::new(1), ColId::new(2)],
     pk_col_li: vec![ColId::new(1)],
-    target_handle_col: ColId::new(1),
     where_pred: None,
     out_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8, SqlType::Text],
   }
