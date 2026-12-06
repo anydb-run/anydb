@@ -98,7 +98,9 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
     },
     KeyDatum::Float(value) => CoprValue::Float(*value),
     KeyDatum::Bytea(value) => match field.map(|field| field.tp) {
-      Some(TP_BLOB) => CoprValue::Bytea(value.to_vec()),
+      // JSON travels as binary bytes like a blob, so a lossy UTF-8 conversion
+      // would corrupt it before the target type decodes it.
+      Some(TP_BLOB | TP_JSON) => CoprValue::Bytea(value.to_vec()),
       Some(TP_VECTOR_FLOAT32) => CoprValue::Vector(decode_vector_raw(value)),
       _ => CoprValue::Text(String::from_utf8_lossy(value).into_owned()),
     },
@@ -112,7 +114,9 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
         .collect(),
     ),
     KeyDatum::Decimal(value) => decode_numeric(value).map_or(CoprValue::Null, CoprValue::Decimal),
-    KeyDatum::Json(value) => CoprValue::Text(String::from_utf8_lossy(value).into_owned()),
+    // A native JSON datum is already the binary payload, so keep its bytes and
+    // let the target column type decode them.
+    KeyDatum::Json(value) => CoprValue::Bytea(value.to_vec()),
     KeyDatum::Duration(value) => CoprValue::Int(*value / NANO_PER_MICRO),
   }
 }
