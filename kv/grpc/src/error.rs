@@ -1,9 +1,28 @@
 //! Errors crossing the gRPC transport.
 
-use anydb_base::TimeoutKind;
+use core::mem::size_of;
+
+use anydb_base::{
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
+  TimeoutKind,
+};
 use hio::IoError;
 use prost::{DecodeError, EncodeError};
 use thiserror::Error;
+
+/// gRPC status code for success.
+pub(crate) const STATUS_OK: i32 = 0;
+/// gRPC status code for a cancelled call.
+pub(crate) const STATUS_CANCELLED: i32 = 1;
+/// gRPC status code for an unknown failure.
+pub(crate) const STATUS_UNKNOWN: i32 = 2;
+/// gRPC status code for a deadline exceeded.
+pub(crate) const STATUS_DEADLINE_EXCEEDED: i32 = 4;
+/// gRPC status code for an unavailable server.
+pub(crate) const STATUS_UNAVAILABLE: i32 = 14;
+
+/// PostgreSQL `connection_failure`.
+const SQLSTATE_CONNECTION_FAILURE: &str = "08006";
 
 /// gRPC status returned by a server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,19 +33,18 @@ pub struct GrpcStatus {
   pub message: String,
 }
 
-/// gRPC status code for success.
-pub const STATUS_OK: i32 = 0;
-/// gRPC status code for a cancelled call.
-pub const STATUS_CANCELLED: i32 = 1;
-/// gRPC status code for an unknown failure.
-pub const STATUS_UNKNOWN: i32 = 2;
-/// gRPC status code for a deadline exceeded.
-pub const STATUS_DEADLINE_EXCEEDED: i32 = 4;
-/// gRPC status code for an unavailable server.
-pub const STATUS_UNAVAILABLE: i32 = 14;
+impl GrpcStatus {
+  /// Whether this status code allows replaying the call.
+  const fn retryable_code(code: i32) -> bool {
+    matches!(
+      code,
+      STATUS_DEADLINE_EXCEEDED | 8 /* RESOURCE_EXHAUSTED */ | 10 /* ABORTED */ | STATUS_UNAVAILABLE
+    )
+  }
+}
 
 /// Failure of one gRPC call or of the connection underneath it.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum GrpcError {
   /// Transport failure.
   #[error(transparent)]
@@ -42,7 +60,7 @@ pub enum GrpcError {
   Protocol(&'static str),
   /// Server replied with a non-zero status.
   #[error("grpc status {0:?}")]
-  Status(GrpcStatus),
+  Status(Box<GrpcStatus>),
   /// Stream or connection is gone.
   #[error("connection closed")]
   Closed,
@@ -53,3 +71,61 @@ pub enum GrpcError {
   #[error("deadline exceeded: {0:?}")]
   Timeout(TimeoutKind),
 }
+
+impl GrpcError {
+  /// Wraps one server status, folding `UNAVAILABLE` into the connection-level
+  /// classification so every caller retries it the same way.
+  #[inline]
+  pub(crate) fn status(status: GrpcStatus) -> Self {
+    if status.code == STATUS_UNAVAILABLE {
+      return Self::Unavailable;
+    }
+    Self::Status(Box::new(status))
+  }
+
+  /// Whether replaying the call may succeed.
+  ///
+  /// A protocol violation, an encode or decode failure is permanent. A closed
+  /// or unavailable connection, an expired deadline and the transient gRPC
+  /// status codes are replayable.
+  #[inline]
+  pub const fn is_retryable(&self) -> bool {
+    match self {
+      Self::Io(_) | Self::Closed | Self::Unavailable | Self::Timeout(_) => true,
+      Self::Status(status) => GrpcStatus::retryable_code(status.code),
+      Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => false,
+    }
+  }
+
+  /// Whether the call ended because its deadline expired.
+  #[inline]
+  pub const fn is_timeout(&self) -> bool {
+    match self {
+      Self::Timeout(_) => true,
+      Self::Status(status) => status.code == STATUS_DEADLINE_EXCEEDED,
+      _ => false,
+    }
+  }
+
+  /// PostgreSQL SQLSTATE this failure maps to.
+  #[inline]
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Io(_) => SQLSTATE_IO_ERROR,
+      Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => SQLSTATE_PROTOCOL_VIOLATION,
+      Self::Closed | Self::Unavailable => SQLSTATE_CONNECTION_FAILURE,
+      Self::Status(status) => {
+        if status.code == STATUS_DEADLINE_EXCEEDED {
+          SQLSTATE_QUERY_CANCELED
+        } else if status.code == STATUS_UNAVAILABLE {
+          SQLSTATE_CONNECTION_FAILURE
+        } else {
+          SQLSTATE_INTERNAL_ERROR
+        }
+      }
+    }
+  }
+}
+
+const _: () = assert!(size_of::<GrpcError>() <= 24);

@@ -67,7 +67,6 @@ struct TransportInner {
   flight: SingleFlight<Rc<RegionMeta>>,
   window_map: RefCell<WindowMap>,
   health_map: RefCell<HashMap<u64, u32>>,
-  feedback_seq_map: RefCell<HashMap<u64, u64>>,
   resolved_cache: RefCell<ResolvedLockCache>,
   peer_cursor: Cell<usize>,
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
@@ -108,7 +107,6 @@ impl TiKvTransport {
         flight: SingleFlight::new(),
         window_map: RefCell::new(HashMap::new()),
         health_map: RefCell::new(HashMap::new()),
-        feedback_seq_map: RefCell::new(HashMap::new()),
         resolved_cache: RefCell::new(ResolvedLockCache::new()),
         peer_cursor: Cell::new(0),
         keyspace_map: RefCell::new(HashMap::new()),
@@ -333,7 +331,6 @@ impl TiKvTransport {
       .borrow_mut()
       .retain(|store| store.id != store_id);
     self.inner.health_map.borrow_mut().remove(&store_id);
-    self.inner.feedback_seq_map.borrow_mut().remove(&store_id);
   }
 
   /// Returns the pooled connection of one store.
@@ -343,8 +340,20 @@ impl TiKvTransport {
   /// its real address; a different store always gets its own connection instead
   /// of silently sending its requests to the wrong node.
   pub(crate) async fn store_conn(&self, store_id: u64) -> KvResult<Rc<StoreConn>> {
-    if let Some(conn) = self.inner.store_map.borrow().get(&store_id) {
-      return Ok(Rc::clone(conn));
+    let cached = {
+      let map = self.inner.store_map.borrow();
+      map
+        .get(&store_id)
+        .map(|conn| (Rc::clone(conn), conn.channel.is_usable()))
+    };
+    if let Some((conn, usable)) = cached {
+      if usable {
+        return Ok(conn);
+      }
+      // A channel that saw a GOAWAY or a transport failure must not be handed
+      // back to the next call; drop it and reconnect through the single-flight
+      // gate below.
+      self.evict_store(store_id);
     }
     // Coalesce concurrent misses: only the leader opens a TCP socket and a
     // multiplexed stream, every follower shares its result.
@@ -480,7 +489,7 @@ impl TiKvTransport {
     let now = Instant::now();
     let window = self.window(store_id);
     let conn = self.store_conn(store_id).await?;
-    if let Some(mux) = conn.mux.as_ref() {
+    if let Some(mux) = conn.mux.as_ref().filter(|mux| mux.is_usable()) {
       let batch = tikvpb::BatchReq {
         cmd: Some(cmd.clone()),
       };
@@ -571,21 +580,10 @@ impl TiKvTransport {
       return;
     };
     let seq = feedback.feedback_seq_no;
-    let fresh = {
-      let mut seq_map = self.inner.feedback_seq_map.borrow_mut();
-      match seq_map.get(&store_id) {
-        Some(last) if seq <= *last => false,
-        _ => {
-          seq_map.insert(store_id, seq);
-          true
-        }
-      }
-    };
-    if !fresh {
-      return;
-    }
     let score = u32::try_from(feedback.slow_score.max(1)).unwrap_or(1);
-    window.record_feedback(score, 0);
+    // The window owns the sequence deduplication, so a cached snapshot is
+    // applied once per connection.
+    window.record_feedback((seq != 0).then_some(seq), score, 0);
     self.record_health(store_id, score);
   }
 }

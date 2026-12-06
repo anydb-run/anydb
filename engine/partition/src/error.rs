@@ -9,10 +9,9 @@ use core::result;
 use anydb_base::{
   Error as BaseError, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,
   SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, TimeoutKind,
+  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_flow::FlowError;
@@ -235,22 +234,9 @@ const fn kv_sqlstate(err: &KvError) -> &'static str {
     }
     KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
     KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(inner) => flow_sqlstate(inner),
+    KvError::Flow(inner) => inner.sqlstate(),
     KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
     KvError::Base(inner) => inner.sqlstate(),
-  }
-}
-
-/// PostgreSQL SQLSTATE of one flow-control failure.
-const fn flow_sqlstate(err: &FlowError) -> &'static str {
-  match err {
-    FlowError::Timeout(kind) => kind.sqlstate(),
-    FlowError::Base(base) => base.sqlstate(),
-    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
-    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
-    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    FlowError::Fatal(_) => anydb_base::SQLSTATE_INTERNAL_ERROR,
-    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }
 
@@ -263,7 +249,7 @@ impl Error {
       Self::Catalog(err) => err.sqlstate(),
       Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
       Self::Base(err) => err.sqlstate(),
-      Self::Flow(err) => flow_sqlstate(err),
+      Self::Flow(err) => err.sqlstate(),
       Self::InvalidPartitionPath | Self::PartitionPathTooDeep => SQLSTATE_UNDEFINED_OBJECT,
       Self::DuplicatePartition(_) => SQLSTATE_DUPLICATE_OBJECT,
       Self::NoPartitionForRow(_) => SQLSTATE_CHECK_VIOLATION,

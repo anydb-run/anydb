@@ -4,9 +4,10 @@
 //! flow control path must distinguish: which deadline fired, whether the work
 //! was cancelled or the peer closed, and whether retrying is still allowed.
 
-use std::io;
-
-use anydb_base::{Error as BaseError, TimeoutKind};
+use anydb_base::{
+  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
+};
 use thiserror::Error;
 
 /// Failure of a flow operation.
@@ -27,12 +28,6 @@ pub enum FlowError {
   /// A non-retryable storage or protocol failure.
   #[error("fatal flow failure: {0}")]
   Fatal(&'static str),
-  /// An error forwarded from the shared base layer.
-  #[error(transparent)]
-  Base(#[from] BaseError),
-  /// An operating-system failure forwarded without losing its kind.
-  #[error(transparent)]
-  Io(#[from] io::Error),
 }
 
 impl FlowError {
@@ -40,9 +35,34 @@ impl FlowError {
   #[inline]
   pub const fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Timeout(kind) | Self::Base(BaseError::Timeout(kind)) => Some(*kind),
+      Self::Timeout(kind) => Some(*kind),
       _ => None,
     }
+  }
+
+  /// PostgreSQL SQLSTATE this failure maps to.
+  ///
+  /// This is the single authoritative mapping every engine reuses instead of
+  /// keeping its own copy.
+  #[inline]
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Canceled => SQLSTATE_QUERY_CANCELED,
+      Self::Closed => SQLSTATE_PROTOCOL_VIOLATION,
+      Self::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::Fatal(_) => SQLSTATE_INTERNAL_ERROR,
+    }
+  }
+
+  /// Whether the same operation may be replayed after this failure.
+  ///
+  /// A cancellation is final, an exhausted retry budget needs a fresh policy,
+  /// and a fatal failure is an invariant break. Only an expired deadline with a
+  /// renewed budget or a transiently closed stream can make progress again.
+  #[inline]
+  pub const fn is_retryable(&self) -> bool {
+    matches!(self, Self::Timeout(_) | Self::Closed)
   }
 }
 
@@ -58,8 +78,6 @@ impl From<FlowError> for BaseError {
       // A fatal flow failure is an internal invariant break, not a wire
       // protocol violation.
       FlowError::Fatal(msg) => BaseError::Internal(msg),
-      FlowError::Base(inner) => inner,
-      FlowError::Io(inner) => BaseError::Io(inner),
     }
   }
 }

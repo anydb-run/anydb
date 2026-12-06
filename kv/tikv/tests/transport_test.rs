@@ -13,7 +13,7 @@ use std::{
 };
 
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
-use anydb_grpc::{GrpcChannel, H2Cfg, H2CoreConn};
+use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
   CommitKind, GetReq, KeyspaceCodec, KeyspaceHandle, KvClient, KvError, KvIdentity, KvTxnHandle,
   MockCluster, MockTxn, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg,
@@ -348,8 +348,8 @@ fn mock_pair(rt: &MockRuntime) -> IoResult<(MockIo, MockIo)> {
 fn open_channel(rt: &MockRuntime) -> Result<(GrpcChannel, MockIo), KvError> {
   let (client_io, server_io) =
     mock_pair(rt).map_err(|_| KvError::RegionError("tcp pair failed"))?;
-  let conn = H2CoreConn::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
-  Ok((GrpcChannel::with_conn(conn), server_io))
+  let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
+  Ok((channel, server_io))
 }
 
 #[derive(Debug, Clone)]

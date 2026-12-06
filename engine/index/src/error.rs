@@ -4,12 +4,10 @@ use core::result;
 
 use anydb_base::{
   ColId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE,
   SQLSTATE_SYNTAX_ERROR, SqlDiag,
 };
 use anydb_catalog::IndexState;
-use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
 use thiserror::Error;
@@ -107,22 +105,9 @@ fn kv_sqlstate(error: &KvError) -> &'static str {
     KvError::Base(error) => error.sqlstate(),
     KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
     KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(error) => flow_sqlstate(error),
+    KvError::Flow(error) => error.sqlstate(),
     KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
     KvError::UnsafeDestroyRejected(_) => anydb_base::SQLSTATE_FEATURE_NOT_SUPPORTED,
     _ => SQLSTATE_DATA_EXCEPTION,
-  }
-}
-
-/// Maps one flow-control failure onto its PostgreSQL SQLSTATE.
-fn flow_sqlstate(error: &FlowError) -> &'static str {
-  match error {
-    FlowError::Timeout(kind) => kind.sqlstate(),
-    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
-    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
-    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    FlowError::Fatal(_) => SQLSTATE_INTERNAL_ERROR,
-    FlowError::Base(error) => error.sqlstate(),
-    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }

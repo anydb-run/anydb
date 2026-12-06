@@ -9,7 +9,7 @@ use core::cell::Cell;
 use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
-use hio::sync::{AbortToken, Semaphore, SemaphorePermit};
+use hio::sync::{AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit};
 
 use crate::{error::FlowError, stream::with_budget};
 
@@ -74,30 +74,6 @@ impl Default for WindowCfg {
   }
 }
 
-/// Health verdict of one store response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HealthSignal {
-  /// The store is keeping up.
-  Healthy,
-  /// The store reported a TiKV `slow_score` above one.
-  Throttled {
-    /// Reported slowdown score; larger values shrink the window more.
-    slow_score: u32,
-  },
-}
-
-impl HealthSignal {
-  /// Classifies a raw `HealthFeedback.slow_score`.
-  #[inline]
-  pub const fn from_slow_score(slow_score: u32) -> Self {
-    if slow_score > HEALTHY_SLOW_SCORE {
-      Self::Throttled { slow_score }
-    } else {
-      Self::Healthy
-    }
-  }
-}
-
 /// Congestion window and paging size for one store.
 pub struct AdaptiveWindow {
   sem: Semaphore,
@@ -105,7 +81,6 @@ pub struct AdaptiveWindow {
   cwnd: Cell<u32>,
   paging_size: Cell<u32>,
   ssthresh: Cell<u32>,
-  last_rtt_us: Cell<u64>,
   last_feedback_seq: Cell<u64>,
 }
 
@@ -114,7 +89,10 @@ impl AdaptiveWindow {
   pub fn new(cfg: WindowCfg) -> Self {
     // Normalize once so every later arithmetic step stays inside the bounds.
     let min_cwnd = cfg.min_cwnd.max(1);
-    let max_cwnd = cfg.max_cwnd.max(min_cwnd);
+    let max_cwnd = cfg
+      .max_cwnd
+      .max(min_cwnd)
+      .min(u32::try_from(MAX_PERMIT).unwrap_or(u32::MAX));
     let init_cwnd = cfg.init_cwnd.clamp(min_cwnd, max_cwnd);
     let min_paging_size = cfg.min_paging_size.max(1);
     let max_paging_size = cfg.max_paging_size.max(min_paging_size);
@@ -136,21 +114,8 @@ impl AdaptiveWindow {
       cwnd: Cell::new(init_cwnd),
       paging_size: Cell::new(init_paging_size),
       ssthresh: Cell::new(max_cwnd),
-      last_rtt_us: Cell::new(0),
       last_feedback_seq: Cell::new(0),
     }
-  }
-
-  /// Normalized policy applied by this window.
-  #[inline]
-  pub const fn cfg(&self) -> WindowCfg {
-    self.cfg
-  }
-
-  /// Current congestion window.
-  #[inline]
-  pub fn cwnd(&self) -> u32 {
-    self.cwnd.get()
   }
 
   /// Current page size in rows.
@@ -159,71 +124,31 @@ impl AdaptiveWindow {
     self.paging_size.get()
   }
 
-  /// Window value below which the last throttle set the slow-start threshold.
-  #[inline]
-  pub fn ssthresh(&self) -> u32 {
-    self.ssthresh.get()
-  }
-
-  /// Most recent round-trip time in microseconds.
-  #[inline]
-  pub fn last_rtt_us(&self) -> u64 {
-    self.last_rtt_us.get()
-  }
-
   /// Capacity of the underlying semaphore.
   #[inline]
   pub fn limit(&self) -> usize {
     self.sem.limit()
   }
 
-  /// Permits available right now.
-  #[inline]
-  pub fn available_permit(&self) -> usize {
-    self.sem.available_permit()
-  }
-
-  /// Applies one raw health sample without sequence de-duplication.
-  ///
-  /// Callers that can observe `HealthFeedback.feedback_seq_no` should prefer
-  /// [`Self::record_feedback_seq`] so a cached snapshot returned on every RPC
-  /// does not shrink the window repeatedly.
-  pub fn record_feedback(&self, slow_score: u32, rtt_us: u64) {
-    self.record_feedback_seq(0, slow_score, rtt_us);
-  }
-
-  /// Applies one health sample identified by its monotonic sequence number.
+  /// Applies one health sample, optionally deduplicated by its monotonic
+  /// `HealthFeedback.feedback_seq_no`.
   ///
   /// A repeated or stale snapshot is ignored. The score maps to a bounded
   /// multiplicative decrease instead of a raw divisor, and a healthy sample
   /// doubles the window during slow start or grows it additively once
   /// `ssthresh` is reached.
-  pub fn record_feedback_seq(&self, feedback_seq_no: u64, slow_score: u32, rtt_us: u64) {
-    if feedback_seq_no != 0 {
-      if feedback_seq_no <= self.last_feedback_seq.get() {
+  pub fn record_feedback(&self, feedback_seq_no: Option<u64>, slow_score: u32, rtt_us: u64) {
+    if let Some(seq) = feedback_seq_no {
+      if seq <= self.last_feedback_seq.get() {
         return;
       }
-      self.last_feedback_seq.set(feedback_seq_no);
+      self.last_feedback_seq.set(seq);
     }
-    self.last_rtt_us.set(rtt_us);
-    let mut signal = HealthSignal::from_slow_score(slow_score);
-    if self.cfg.rtt_ceiling_us != 0 && rtt_us > self.cfg.rtt_ceiling_us {
-      let score = match signal {
-        HealthSignal::Healthy => RTT_SLOW_SCORE,
-        HealthSignal::Throttled { slow_score } => slow_score,
-      };
-      signal = HealthSignal::Throttled {
-        slow_score: score.max(RTT_SLOW_SCORE),
-      };
-    }
-    self.record(signal);
-  }
-
-  /// Applies an already-classified health sample.
-  pub fn record(&self, signal: HealthSignal) {
-    match signal {
-      HealthSignal::Healthy => self.on_healthy(),
-      HealthSignal::Throttled { slow_score } => self.on_throttled(slow_score),
+    let over_rtt = self.cfg.rtt_ceiling_us != 0 && rtt_us > self.cfg.rtt_ceiling_us;
+    if slow_score > HEALTHY_SLOW_SCORE || over_rtt {
+      self.on_throttled(slow_score.max(RTT_SLOW_SCORE));
+    } else {
+      self.on_healthy();
     }
   }
 

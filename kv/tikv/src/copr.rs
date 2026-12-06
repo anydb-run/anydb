@@ -2223,6 +2223,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         let req = dispatch.request(vec![task_from(&route)], paging_size, true);
         let batch = self.backend.coprocessor(req).await?;
         window.record_feedback(
+          None,
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
@@ -2245,6 +2246,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         let req = dispatch.request(task_li, paging_size, false);
         let batch = self.backend.coprocessor(req).await?;
         window.record_feedback(
+          None,
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
@@ -2267,6 +2269,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
       match try_spawn_local_in(class.group(), async move {
         let batch = backend.coprocessor(spawn_req).await?;
         spawn_window.record_feedback(
+          None,
           u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
           batch.rtt_us,
         );
@@ -2277,6 +2280,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         Err(_) => {
           let batch = self.backend.coprocessor(req).await?;
           window.record_feedback(
+            None,
             u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
             batch.rtt_us,
           );
