@@ -21,7 +21,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
-  model::{AclRecord, EngineAllocation, PlatformRoleBinding, TenantRole, TenantSnapshot},
+  model::{EngineAllocation, PlatformRoleBinding, TenantRole, TenantSnapshot},
 };
 
 /// Default lifetime of one unknown-tenant negative cache entry.
@@ -175,12 +175,6 @@ impl TenantEntry {
   pub fn allocation(&self, engine: EngineKind) -> Option<&EngineAllocation> {
     let idx = self.allocation_slot[engine as usize]?;
     self.snapshot.allocation_li.get(idx)
-  }
-
-  /// ACL records of this tenant.
-  #[inline]
-  pub fn acl_li(&self) -> &[AclRecord] {
-    &self.snapshot.acl_li
   }
 }
 

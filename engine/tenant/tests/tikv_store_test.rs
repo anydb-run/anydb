@@ -176,7 +176,7 @@ fn a_second_node_cannot_oversell_one_scope() -> TestResult {
     );
 
     second
-      .release_slice(scope, node_b, owner_b, TimeoutBudget::empty())
+      .release_slice(&slice_b, TimeoutBudget::empty())
       .await?;
     let slice_c = third
       .reserve_slice(
@@ -279,25 +279,87 @@ fn local_lease_store_honors_expiry_and_owner_fencing() -> TestResult {
       .expect("the expired slice must release its capacity");
     assert_eq!(second.granted, 2);
 
+    let mut stale = second;
+    stale.owner_id = LeaseOwnerId::new([9; 16]);
     assert!(matches!(
-      store
-        .release_slice(
-          scope,
-          node_b,
-          LeaseOwnerId::new([9; 16]),
-          TimeoutBudget::empty(),
-        )
-        .await,
+      store.release_slice(&stale, TimeoutBudget::empty()).await,
       Err(Error::LeaseLost)
     ));
-    store
-      .release_slice(
-        scope,
-        node_b,
-        LeaseOwnerId::new([2; 16]),
+    store.release_slice(&second, TimeoutBudget::empty()).await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn stale_slice_release_cannot_delete_a_renewed_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let store = TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+    let scope = ConnLeaseScope::Tenant {
+      tenant_id: TenantId::new(7),
+    };
+    let node_id = NodeId::new(1).expect("non-zero");
+    let old = store
+      .reserve_slice(
+        lease_req(scope, node_id, LeaseOwnerId::new([1; 16]), 30_000, 4),
         TimeoutBudget::empty(),
       )
+      .await?
+      .expect("first slice");
+    let renewed = store
+      .renew_slice(&old, 60_000, TimeoutBudget::empty())
       .await?;
+    assert!(matches!(
+      store.release_slice(&old, TimeoutBudget::empty()).await,
+      Err(Error::LeaseLost)
+    ));
+    let kept = store
+      .renew_slice(&renewed, 60_000, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(kept.granted, renewed.granted);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn stale_slice_release_cannot_delete_a_refenced_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let first = TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let second = TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+    let scope = ConnLeaseScope::Tenant {
+      tenant_id: TenantId::new(7),
+    };
+    let node_id = NodeId::new(1).expect("non-zero");
+    let old = first
+      .reserve_slice(
+        lease_req(scope, node_id, LeaseOwnerId::new([1; 16]), 30_000, 4),
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .expect("first slice");
+    let fenced = second
+      .reserve_slice(
+        lease_req(scope, node_id, LeaseOwnerId::new([2; 16]), 30_000, 4),
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .expect("a fresh incarnation takes the slice over");
+    assert_ne!(fenced.owner_id, old.owner_id);
+    assert!(matches!(
+      first.release_slice(&old, TimeoutBudget::empty()).await,
+      Err(Error::LeaseLost)
+    ));
+    let kept = second
+      .renew_slice(&fenced, 60_000, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(kept.owner_id, fenced.owner_id);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

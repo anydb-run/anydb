@@ -88,13 +88,19 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for TenantPlane<L, S> {
       release_li
     };
     for scope in release_li {
-      self.scope_cap.borrow_mut().remove(&scope);
-      if self.node_quota.borrow_mut().remove(&scope).is_none() {
+      let _lead = self.acquire_lease_flight_unbounded(scope).await;
+      // A fresh connection may have re-entered this scope while the release
+      // waited for the flight; the slice it just reserved must survive.
+      if self.conn_used.borrow().contains_key(&scope) {
         continue;
       }
+      self.scope_cap.borrow_mut().remove(&scope);
+      let Some(slice) = self.node_quota.borrow_mut().remove(&scope) else {
+        continue;
+      };
       match self
         .store
-        .release_slice(scope, self.node_id, self.owner_id, TimeoutBudget::empty())
+        .release_slice(&slice, TimeoutBudget::empty())
         .await
       {
         Ok(()) | Err(Error::LeaseLost) => {}

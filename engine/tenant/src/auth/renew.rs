@@ -39,17 +39,24 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     abort: &AbortToken,
   ) -> Result<usize> {
     let now_ms = self.refresh_now(budget, abort).await?;
-    let active_li: Vec<(ConnLeaseScope, u32)> = self
+    let active_li: Vec<ConnLeaseScope> = self
       .conn_used
       .borrow()
       .iter()
       .filter(|(_, used)| **used > 0)
-      .map(|(scope, used)| (*scope, *used))
+      .map(|(scope, _)| *scope)
       .collect();
     let mut renewed = 0_usize;
-    for (scope, used) in active_li {
+    for scope in active_li {
       if abort.is_aborted() {
         return Err(Error::Canceled);
+      }
+      let _lead = self.acquire_lease_flight(scope, budget, abort).await?;
+      // The last connection of this scope may have been released while this
+      // task queued behind the flight; nothing is left to renew.
+      let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
+      if used == 0 {
+        continue;
       }
       let current = self.node_quota.borrow().get(&scope).copied();
       if let Some(slice) = current {

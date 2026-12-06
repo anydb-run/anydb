@@ -12,7 +12,7 @@ mod renew;
 mod spi;
 
 use core::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::time::Instant;
 
 use anydb_base::{DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{ConnLease, EngineLoginReq};
@@ -21,10 +21,10 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  cache::{CacheObserved, TenantCache, TenantEntry, TenantInvalidation},
+  cache::{CacheObserved, TenantCache, TenantInvalidation},
   cancel::{guarded, guarded_wait},
   error::{Error, Result},
-  flight::SingleFlight,
+  flight::{FlightLead, SingleFlight},
   key::ConnLeaseScope,
   lease_store::LocalLeaseStore,
   lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, build_lookup},
@@ -71,6 +71,7 @@ pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   owner_id: LeaseOwnerId,
   require_lease: bool,
   flight: SingleFlight<FlightKey>,
+  lease_flight: SingleFlight<ConnLeaseScope>,
 }
 
 impl TenantPlane<NoopLoader, LocalLeaseStore> {
@@ -117,7 +118,8 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// `cluster_node_id` is assigned once per compute node and `core_id` must be
   /// unique within the process. The resulting `NodeId` keeps each worker's
   /// quota slice isolated, exactly like [`Self::with_store`] with an explicit
-  /// per-worker identifier.
+  /// per-worker identifier. The all-ones pair is rejected with
+  /// [`Error::InvalidWorkerId`].
   pub fn with_node(
     cap: usize,
     loader: L,
@@ -126,13 +128,8 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     core_id: u32,
     owner_id: LeaseOwnerId,
   ) -> Result<Self> {
-    Self::with_store(
-      cap,
-      loader,
-      store,
-      worker_node_id(cluster_node_id, core_id),
-      owner_id,
-    )
+    let node_id = worker_node_id(cluster_node_id, core_id).ok_or(Error::InvalidWorkerId)?;
+    Self::with_store(cap, loader, store, node_id, owner_id)
   }
 
   fn assemble(
@@ -155,6 +152,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       owner_id,
       require_lease,
       flight: SingleFlight::new(),
+      lease_flight: SingleFlight::new(),
     })
   }
 
@@ -202,12 +200,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   #[inline]
   pub fn cached_tenant_cnt(&self) -> usize {
     self.cache.resident_cnt()
-  }
-
-  /// Resident snapshot of one tenant.
-  #[inline]
-  pub fn snapshot(&self, tenant_id: TenantId) -> Option<Rc<TenantEntry>> {
-    self.cache.snapshot(tenant_id)
   }
 
   /// Trims the unified cache to half its capacity.
@@ -472,6 +464,56 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     Ok(now_ms)
   }
 
+  /// Whether a live resident slice already covers the used slots and stays far
+  /// enough from expiry that no network round trip is needed.
+  fn slice_covers(&self, scope: ConnLeaseScope, now_ms: u64) -> bool {
+    let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
+    let Some(slice) = self.node_quota.borrow().get(&scope).copied() else {
+      return false;
+    };
+    slice.is_live(now_ms)
+      && slice.granted > used
+      && slice.expires_at_ms.saturating_sub(now_ms) > LEASE_RENEW_MARGIN_MS
+  }
+
+  /// Acquires the per-scope lease flight within one statement budget.
+  ///
+  /// The caller holds at most one flight lead at a time and never nests it with
+  /// the snapshot reload flight, so a release and an acquisition of the same
+  /// scope stay serialized while unrelated scopes remain independent.
+  async fn acquire_lease_flight(
+    &self,
+    scope: ConnLeaseScope,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<FlightLead<'_, ConnLeaseScope>> {
+    loop {
+      if abort.is_aborted() {
+        return Err(Error::Canceled);
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Timeout(kind));
+      }
+      if let Some(lead) = self.lease_flight.enter(scope) {
+        return Ok(lead);
+      }
+      guarded_wait(self.lease_flight.wait(&scope), budget, abort).await?;
+    }
+  }
+
+  /// Acquires the per-scope lease flight without any deadline.
+  async fn acquire_lease_flight_unbounded(
+    &self,
+    scope: ConnLeaseScope,
+  ) -> FlightLead<'_, ConnLeaseScope> {
+    loop {
+      if let Some(lead) = self.lease_flight.enter(scope) {
+        return lead;
+      }
+      self.lease_flight.wait(&scope).await;
+    }
+  }
+
   /// Acquires or renews the durable slice of every finite layer.
   async fn ensure_slice(
     &self,
@@ -489,15 +531,23 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       }
       let scope = *scope;
       self.scope_cap.borrow_mut().insert(scope, cap);
+      // The local fast path never touches the flight: the resident slice
+      // already covers the used slots and stays live well past the margin.
+      if self.slice_covers(scope, now_ms) {
+        continue;
+      }
+      let _lead = self.acquire_lease_flight(scope, budget, abort).await?;
+      // A waiter that queued behind another renewal must re-check the state the
+      // leader just produced instead of renewing or reserving a second time.
+      if self.slice_covers(scope, now_ms) {
+        continue;
+      }
       let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
       let current = self.node_quota.borrow().get(&scope).copied();
       if let Some(slice) = current
         && slice.is_live(now_ms)
         && slice.granted > used
       {
-        if slice.expires_at_ms.saturating_sub(now_ms) > LEASE_RENEW_MARGIN_MS {
-          continue;
-        }
         match guarded(
           self.store.renew_slice(&slice, LEASE_TTL_MS, budget),
           budget,
