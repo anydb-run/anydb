@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use anydb_base::TimeoutBudget;
 use anydb_partition::{
   DestroyHost, DiffOutcome, DiffReq, Error, IndexKey, IvmApplyReq, IvmHost, IvmLease, MatViewHost,
-  MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanPartOutcome,
-  ScanReq, ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent, TriggerKind, UniqueProbe,
+  MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanOrder,
+  ScanPartOutcome, ScanReq, ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent,
+  TriggerKind, UniqueProbe,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -66,6 +67,8 @@ pub struct LoggedEvent {
 pub struct MoveLog {
   /// Number of savepoints created.
   pub savepoint_cnt: u32,
+  /// Whether a successful move released its savepoint.
+  pub released: bool,
   /// Whether a savepoint rollback ran.
   pub rolled_back: bool,
   /// Trigger events in firing order.
@@ -116,6 +119,8 @@ pub struct MemHost {
   pub fail_next_destroy: Cell<bool>,
   /// Makes every short scan report a non-exhausted page.
   pub short_page: Cell<bool>,
+  /// Caps every page below the requested limit; zero means no extra cap.
+  pub page_cap: Cell<u32>,
   /// PD TSO physical millisecond reported by [`IvmHost::tso_ms`].
   pub now_ms: Cell<u64>,
 }
@@ -138,6 +143,7 @@ impl MemHost {
       fail_next_put: Cell::new(false),
       fail_next_destroy: Cell::new(false),
       short_page: Cell::new(false),
+      page_cap: Cell::new(0),
       now_ms: Cell::new(1_000),
     }
   }
@@ -183,30 +189,41 @@ impl PartitionHost for MemHost {
     let out_li = req_li
       .into_iter()
       .map(|req| {
-        let row_li = self
+        let begin = req.range.begin.as_key().unwrap_or_default();
+        let end = req.range.end.as_key().unwrap_or_default();
+        let desc = req
+          .order_col_li
+          .first()
+          .is_some_and(|col| col.order == ScanOrder::Desc);
+        let mut row_li = self
           .table_li
           .get(&req.phys_table_id)
-          .map_or_else(Vec::new, |data| match req.limit {
-            Some(limit) => {
-              let start = data
-                .row_li
-                .iter()
-                .position(|row| row.key >= req.range.begin.as_key().unwrap_or_default().to_vec())
-                .unwrap_or(data.row_li.len());
-              data
-                .row_li
-                .iter()
-                .skip(start)
-                .take(limit as usize)
-                .cloned()
-                .collect()
-            }
-            None => data.row_li.clone(),
+          .map_or_else(Vec::new, |data| {
+            data
+              .row_li
+              .iter()
+              .filter(|row| {
+                (begin.is_empty() || row.key.as_slice() >= begin)
+                  && (end.is_empty() || row.key.as_slice() < end)
+              })
+              .cloned()
+              .collect()
           });
+        if desc {
+          row_li.reverse();
+        }
+        let total = row_li.len();
+        let mut limit = req.limit.map_or(usize::MAX, |limit| limit as usize);
+        let cap = self.page_cap.get() as usize;
+        if cap > 0 {
+          limit = limit.min(cap);
+        }
+        row_li.truncate(limit);
+        let has_more = row_li.len() < total;
         ScanPartOutcome {
           phys_table_id: req.phys_table_id,
           row_li,
-          exhausted: !short,
+          exhausted: !short && !has_more,
         }
       })
       .collect();
@@ -267,6 +284,7 @@ impl MoveHost for MemHost {
   }
 
   async fn release_savepoint(&mut self, _budget: TimeoutBudget) -> Result<()> {
+    self.move_log.released = true;
     Ok(())
   }
 

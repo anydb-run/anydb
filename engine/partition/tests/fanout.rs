@@ -1,0 +1,153 @@
+//! Descending page cursors of the bounded and ordered append plans.
+
+mod support;
+
+use core::future::Future;
+use std::error::Error as StdError;
+
+use anydb_base::{ColId, KeyRange, TimeoutBudget};
+use anydb_flow::WindowCfg;
+use anydb_partition::{
+  AppendPlan, BoundValue, FanoutBudget, OrderCol, OrderedAppendPlan, PartBound, PartPred,
+  PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme, PartitionStrategy,
+  Result as PartResult, ScanOrder, ScanReq, ScanRow, SchemeCfg,
+};
+use hio::MockRuntime;
+use support::MemHost;
+
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
+
+fn block_on<T>(fut: impl Future<Output = PartResult<T>>) -> PartResult<T> {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(fut)
+}
+
+fn range_part(name: &str, table_id: u64, phys: i64, lower: i64, upper: i64) -> Partition {
+  Partition::new(
+    PartitionMeta::new(name, table_id, phys),
+    PartBound::Range {
+      lower: vec![BoundValue::Value(PartValue::Int(lower))],
+      upper: vec![BoundValue::Value(PartValue::Int(upper))],
+    },
+  )
+}
+
+fn range_scheme(part_li: Vec<Partition>) -> PartResult<PartitionScheme> {
+  PartitionScheme::new(
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    part_li,
+  )
+}
+
+fn set_row_li(host: &mut MemHost, phys: i64, row_li: Vec<ScanRow>) {
+  host.table_li.entry(phys).or_default().row_li = row_li;
+}
+
+#[test]
+fn descending_page_cursor_walks_below_the_last_key() -> TestResult {
+  let scheme = range_scheme(vec![
+    range_part("p1", 11, 101, 0, 10),
+    range_part("p2", 12, 102, 10, 20),
+  ])?;
+  let dir = PartitionDirectory::new(scheme);
+  let mut host = MemHost::new();
+  set_row_li(
+    &mut host,
+    101,
+    (0..5)
+      .map(|key| ScanRow {
+        key: vec![key],
+        value: vec![key],
+      })
+      .collect(),
+  );
+  set_row_li(
+    &mut host,
+    102,
+    (10..15)
+      .map(|key| ScanRow {
+        key: vec![key],
+        value: vec![key],
+      })
+      .collect(),
+  );
+  host.short_page.set(true);
+  let plan = AppendPlan::new(dir.prune(&[PartPred::All])?);
+  let budget = FanoutBudget::new(WindowCfg {
+    init_cwnd: 2,
+    max_cwnd: 2,
+    min_cwnd: 1,
+    init_paging_size: 2,
+    min_paging_size: 1,
+    max_paging_size: 2,
+    ..WindowCfg::new()
+  });
+  let mut template = ScanReq::full(0, TimeoutBudget::empty());
+  template.order_col_li.push(OrderCol {
+    col_id: ColId::new(1),
+    order: ScanOrder::Desc,
+  });
+  let outcome = block_on(plan.execute(&host, &budget, &template))?;
+  assert_eq!(outcome.row_cnt, 10);
+  assert_eq!(outcome.part_li.len(), 2);
+  let key_li: Vec<Vec<u8>> = outcome
+    .part_li
+    .iter()
+    .flat_map(|part| part.row_li.iter().map(|row| row.key.clone()))
+    .collect();
+  assert_eq!(
+    key_li,
+    vec![
+      vec![4],
+      vec![3],
+      vec![2],
+      vec![1],
+      vec![0],
+      vec![14],
+      vec![13],
+      vec![12],
+      vec![11],
+      vec![10]
+    ],
+    "descending pages continue below the last key without duplicates"
+  );
+  Ok(())
+}
+
+#[test]
+fn ordered_descending_plan_pages_below_the_last_key() -> TestResult {
+  let scheme = range_scheme(vec![range_part("p1", 11, 101, 0, 10)])?;
+  let dir = PartitionDirectory::new(scheme.clone());
+  let mut host = MemHost::new();
+  host.page_cap.set(2);
+  set_row_li(
+    &mut host,
+    101,
+    (0..5)
+      .map(|key| ScanRow {
+        key: vec![key],
+        value: vec![key],
+      })
+      .collect(),
+  );
+  let plan = OrderedAppendPlan::try_new(
+    &scheme,
+    dir.prune(&[PartPred::All])?,
+    &[OrderCol {
+      col_id: ColId::new(1),
+      order: ScanOrder::Desc,
+    }],
+    5,
+  )
+  .expect("descending plan");
+  let outcome = block_on(plan.execute(&host, &KeyRange::all(), TimeoutBudget::empty()))?;
+  let key_li: Vec<Vec<u8>> = outcome.row_li.iter().map(|row| row.key.clone()).collect();
+  assert_eq!(
+    key_li,
+    vec![vec![4], vec![3], vec![2], vec![1], vec![0]],
+    "an ordered descending scan pages through every row exactly once"
+  );
+  assert_eq!(outcome.part_scanned, 1);
+  assert!(!outcome.stopped_early);
+  Ok(())
+}

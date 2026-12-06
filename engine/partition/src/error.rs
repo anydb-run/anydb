@@ -1,8 +1,8 @@
 //! Structured partition and materialized-view failures.
 //!
-//! Every variant carries the PostgreSQL SQLSTATE the server layer reports, so
-//! a routing, DDL or refresh failure surfaces with the same code as a stock
-//! PostgreSQL 19 server. The shared SQLSTATE constants come from `anydb_base`.
+//! Every variant carries the SQLSTATE the server layer reports, so a routing,
+//! DDL or refresh failure surfaces with the protocol's standard code. The
+//! shared SQLSTATE constants come from `anydb_base`.
 
 use core::result;
 
@@ -105,7 +105,7 @@ pub enum Error {
   },
 
   /// A unique or primary key of a partitioned table omits a partition key
-  /// column, which PostgreSQL forbids.
+  /// column, which a partitioned unique index forbids.
   #[error("unique index {0} must include every partition key column")]
   PartitionKeyNotInUnique(i64),
 
@@ -207,10 +207,21 @@ pub enum Error {
     /// Epoch this writer expected to own.
     epoch: u64,
   },
+
+  /// A delta batch tried to publish an older base-table timestamp.
+  #[error("incremental view {view_id} applied_ts would regress from {current} to {applied_ts}")]
+  IvmAppliedRegress {
+    /// Materialized view identifier.
+    view_id: u64,
+    /// Timestamp already applied to the view.
+    current: u64,
+    /// Timestamp the caller asked to publish.
+    applied_ts: u64,
+  },
 }
 
 impl Error {
-  /// PostgreSQL SQLSTATE exposed by the server layer.
+  /// Wire SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Kv(err) => err.sqlstate(),
@@ -242,7 +253,9 @@ impl Error {
       }
       Self::RefreshEpochChanged { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::InvalidMatView(_) => SQLSTATE_WRONG_OBJECT_TYPE,
-      Self::IvmLeaseInvalidOwner | Self::IvmLeaseInvalidTtl => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::IvmLeaseInvalidOwner | Self::IvmLeaseInvalidTtl | Self::IvmAppliedRegress { .. } => {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+      }
       Self::IvmLeaseHeld { .. } | Self::IvmLeaseFenced { .. } => SQLSTATE_LOCK_NOT_AVAILABLE,
     }
   }

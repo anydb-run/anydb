@@ -167,6 +167,9 @@ pub async fn refresh_full<H: MatViewHost>(
     .await?;
   view.phys_table_id = staging_phys_table_id;
   view.populated = true;
+  // A full swap is itself a refresh generation, so a later concurrent diff
+  // computed against the retired table is fenced by the new epoch.
+  view.refresh_epoch = view.refresh_epoch.saturating_add(1);
   // The swap request atomically carries the retired table in its destroy
   // list, so no separate enqueue is needed here.
   Ok(FullRefreshOutcome {

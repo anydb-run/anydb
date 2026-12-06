@@ -2,9 +2,14 @@
 //!
 //! Range routing needs a total order identical on both sides of the wire,
 //! while list routing and hash routing need one canonical byte string per key
-//! tuple. [`PartValue`] supplies both: it is ordered by SQL value (`NULLS
-//! LAST`, text in C-collation byte order) and encodes every value with an
-//! explicit type tag and length so two different tuples never collide.
+//! tuple. [`PartValue`] supplies both: it is ordered by SQL value (canonical
+//! `NULLS LAST`, text in C-collation byte order) and encodes every value with
+//! an explicit type tag and length so two different tuples never collide.
+//!
+//! The default range policy sends a `NULL` key to the default partition, while
+//! other engines compare `NULL` below or above every concrete value.
+//! [`NullRoute`] selects that placement without changing the canonical order
+//! used by list and hash encoding.
 
 use core::{
   cmp::Ordering,
@@ -17,10 +22,10 @@ use ihash::IHasher;
 
 /// A partition key value.
 ///
-/// PostgreSQL has no unsigned integer types, so every signed integer width
-/// maps to [`PartValue::Int`]; MariaDB and Oracle unsigned columns use
-/// [`PartValue::Uint`]. `NULL` is an explicit variant because PostgreSQL
-/// routes it through `LIST ... IN (NULL)`, `HASH` and `RANGE ... DEFAULT`.
+/// Every signed integer width maps to [`PartValue::Int`]; unsigned columns use
+/// [`PartValue::Uint`]. `NULL` is an explicit variant because list partitions
+/// capture it with an explicit tuple, hash partitions feed it to the tuple
+/// hash, and range partitions route it through [`NullRoute`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PartValue {
   /// SQL `NULL`.
@@ -76,6 +81,22 @@ impl ValueKind {
       Self::Bytes => "bytea",
     }
   }
+}
+
+/// Placement of SQL `NULL` used by range routing.
+///
+/// The canonical tuple order always sorts `NULL` last so list and hash keys
+/// stay stable; this policy only decides which range absorbs a key that
+/// contains `NULL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NullRoute {
+  /// `NULL` never matches an explicit range and falls to the default partition.
+  #[default]
+  Default,
+  /// `NULL` compares below every concrete value and joins its range.
+  Lowest,
+  /// `NULL` compares above every concrete value and joins its range.
+  Highest,
 }
 
 impl PartValue {
@@ -161,7 +182,7 @@ impl Ord for PartValue {
   fn cmp(&self, other: &Self) -> Ordering {
     match (self, other) {
       (Self::Null, Self::Null) => Ordering::Equal,
-      // PostgreSQL sorts NULLs last in ascending order.
+      // The canonical order sorts NULLs last.
       (Self::Null, _) => Ordering::Greater,
       (_, Self::Null) => Ordering::Less,
       (Self::Bool(left), Self::Bool(right)) => left.cmp(right),
@@ -176,8 +197,7 @@ impl Ord for PartValue {
   }
 }
 
-/// A `float` value with the bitwise total order PostgreSQL exposes for
-/// `NaN`-aware btree comparison.
+/// A `float` value with a bitwise total order for `NaN`-aware comparison.
 #[derive(Debug, Clone, Copy)]
 pub struct FloatKey(f64);
 
@@ -238,8 +258,22 @@ pub struct DecimalKey {
 }
 
 impl DecimalKey {
-  /// Builds one decimal value.
-  pub const fn new(mantissa: i128, scale: u32) -> Self {
+  /// Builds one decimal value with trailing fractional zeros removed.
+  ///
+  /// Normalizing here keeps the derived `PartialEq`, `Eq` and `Hash` canonical,
+  /// so `1.50` and `1.5` are one value with one hash. Zero always becomes
+  /// `(0, 0)`.
+  pub const fn new(mut mantissa: i128, mut scale: u32) -> Self {
+    if mantissa == 0 {
+      return Self {
+        mantissa: 0,
+        scale: 0,
+      };
+    }
+    while scale > 0 && mantissa % 10 == 0 {
+      mantissa /= 10;
+      scale -= 1;
+    }
     Self { mantissa, scale }
   }
 
@@ -262,28 +296,52 @@ impl PartialOrd for DecimalKey {
 
 impl Ord for DecimalKey {
   fn cmp(&self, other: &Self) -> Ordering {
-    match (self.mantissa, other.mantissa) {
-      (0, 0) => Ordering::Equal,
-      _ => match rescale(self.mantissa, self.scale, other.scale).zip(rescale(
-        other.mantissa,
-        other.scale,
-        self.scale,
-      )) {
-        Some((left, right)) => left.cmp(&right),
-        None => self.mantissa.cmp(&other.mantissa),
-      },
+    match self.scale.cmp(&other.scale) {
+      Ordering::Equal => self.mantissa.cmp(&other.mantissa),
+      // Only the coarser scale is widened; dividing the finer one would
+      // truncate and break `Ord` transitivity.
+      Ordering::Less => compare_scaled(self.mantissa, other.mantissa, other.scale - self.scale),
+      Ordering::Greater => {
+        compare_scaled(other.mantissa, self.mantissa, self.scale - other.scale).reverse()
+      }
     }
   }
 }
 
-/// Scales `mantissa` to `scale`, or `None` when the result overflows.
-fn rescale(mantissa: i128, from: u32, to: u32) -> Option<i128> {
-  if to <= from {
-    let divisor = 10_i128.checked_pow(from - to)?;
-    return Some(mantissa / divisor);
+/// Largest power of ten whose value still fits in `i128`.
+const MAX_SAFE_POW10: u32 = 38;
+
+/// Compares `left * 10^diff` against `right` without overflowing.
+///
+/// The exponent is widened in safe chunks. Once a chunk overflows, the product
+/// magnitude already exceeds every `i128`, so the sign of `left` decides
+/// against the bounded `right`.
+fn compare_scaled(left: i128, right: i128, diff: u32) -> Ordering {
+  if left == 0 {
+    return 0_i128.cmp(&right);
   }
-  let factor = 10_i128.checked_pow(to - from)?;
-  mantissa.checked_mul(factor)
+  let mut value = left;
+  let mut remaining = diff;
+  while remaining > 0 {
+    let step = remaining.min(MAX_SAFE_POW10);
+    match 10_i128
+      .checked_pow(step)
+      .and_then(|factor| value.checked_mul(factor))
+    {
+      Some(next) => {
+        value = next;
+        remaining -= step;
+      }
+      None => {
+        return if value > 0 {
+          Ordering::Greater
+        } else {
+          Ordering::Less
+        };
+      }
+    }
+  }
+  value.cmp(&right)
 }
 
 /// One endpoint of a range partition.
@@ -333,12 +391,55 @@ pub(crate) fn cmp_bound_key(bound: &[BoundValue], key: &[PartValue]) -> Ordering
   bound.len().cmp(&key.len())
 }
 
+/// Ordering of a bound tuple relative to a key tuple under one `NULL` route.
+///
+/// [`NullRoute::Default`] keeps the canonical `NULLS LAST` order; the other
+/// routes place a `NULL` component outside `MINVALUE` or `MAXVALUE`.
+pub(crate) fn cmp_bound_key_route(
+  bound: &[BoundValue],
+  key: &[PartValue],
+  route: NullRoute,
+) -> Ordering {
+  if route == NullRoute::Default {
+    return cmp_bound_key(bound, key);
+  }
+  for (bound, key) in bound.iter().zip(key) {
+    let order = match key {
+      // Place NULL just inside the chosen sentinel so a range starting at
+      // MINVALUE (or ending at MAXVALUE) absorbs it.
+      PartValue::Null => match (route, bound) {
+        (NullRoute::Lowest, BoundValue::Min) => Ordering::Less,
+        (NullRoute::Lowest, _) => Ordering::Greater,
+        (NullRoute::Highest, BoundValue::Max) => Ordering::Greater,
+        (NullRoute::Highest, _) => Ordering::Less,
+        (NullRoute::Default, _) => Ordering::Equal,
+      },
+      _ => bound.cmp_value(key),
+    };
+    if order != Ordering::Equal {
+      return order;
+    }
+  }
+  bound.len().cmp(&key.len())
+}
+
 /// Whether `key` lies in the half-open interval `[lower, upper)`.
 pub(crate) fn contains(lower: &[BoundValue], upper: &[BoundValue], key: &[PartValue]) -> bool {
   cmp_bound_key(lower, key) != Ordering::Greater && cmp_bound_key(upper, key) == Ordering::Greater
 }
 
-/// Hash remainder PostgreSQL routes a key tuple to.
+/// Whether `key` lies in `[lower, upper)` under one `NULL` placement.
+pub(crate) fn contains_route(
+  lower: &[BoundValue],
+  upper: &[BoundValue],
+  key: &[PartValue],
+  route: NullRoute,
+) -> bool {
+  cmp_bound_key_route(lower, key, route) != Ordering::Greater
+    && cmp_bound_key_route(upper, key, route) == Ordering::Greater
+}
+
+/// Hash remainder a key tuple routes to.
 ///
 /// The tuple is fed to the hasher component by component (tuple width, type
 /// tag, length and payload) instead of allocating an `encode_key` buffer. The
