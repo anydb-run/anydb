@@ -9,8 +9,7 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, OBJ_HEADER_LEN,
   ReplicaIdentity, SYS_NODE_LEASE, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, TableMeta, TenantMeta,
-  is_meta_key, is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key, usage_bucket_key,
-  usage_current_key, usage_lease_key,
+  is_meta_key, is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key,
 };
 
 fn table_key(table_id: i64) -> Vec<u8> {
@@ -54,15 +53,7 @@ const COLD: TierPolicy = TierPolicy {
 };
 
 #[test]
-fn usage_counter_is_system_but_not_metadata() {
-  for key in [
-    usage_current_key(1, 2, 3),
-    usage_bucket_key(1, 2, 10, 3),
-    usage_lease_key(1, 2, 3),
-  ] {
-    assert!(!is_meta_key(&key));
-    assert!(is_system_key(&key));
-  }
+fn coordination_bookkeeping_is_system_but_not_metadata() {
   // Replication slots are rewritten by every status update, so they are system
   // tables but must stay outside the CDC-observed metadata range.
   for key in [repl_slot_key(1, 2, 9), repl_snapshot_key(1, 2, 9)] {

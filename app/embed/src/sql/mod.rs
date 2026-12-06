@@ -21,10 +21,10 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
   ColId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TimeoutBudget,
-  TimeoutCeiling, TimeoutCfg, TimeoutKind, now_us,
+  TimeoutCeiling, TimeoutCfg, TimeoutKind, UsageSlice, now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, TableMeta};
-use anydb_engine_spi::SessionIdentity;
+use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
@@ -54,8 +54,8 @@ use anydb_plpgsql::{
 };
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use anydb_sysview::ReplicationSlotMeta;
+use anydb_usage::UsageSink;
 use hio::{
-  chan::{MAsyncTx, mpmc},
   select, spawn_local,
   sync::Mutex,
   time::{sleep, timeout_at},
@@ -79,7 +79,6 @@ use crate::{
   engine::{EmbedCatalog, EngineCtx},
   metric::RuntimeMetric,
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx},
-  usage::UsageFlushMsg,
 };
 
 /// GUC controlling deferred identity allocation.
@@ -468,10 +467,9 @@ pub struct EmbedSqlSession {
   out_suspended: bool,
   /// Outputs of the statements completed by the current simple query.
   multi_out: Vec<MultiOut>,
-  /// Billing slices forwarded to the Infra core.
-  usage_tx: Option<MAsyncTx<mpmc::Ring<UsageFlushMsg>>>,
+  /// Worker sink forwarding billing slices to the Infra core.
+  usage_sink: Option<UsageSink>,
   usage: UsageAccumulator,
-  request_cnt: u64,
   window_start_ms: u64,
   auto_id_fetch_cnt: u64,
   /// Whether `ON CONFLICT` may defer an identity allocation.
@@ -564,7 +562,7 @@ impl EmbedSqlSession {
   pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
     let defer_autoid = engine.on_conflict_defer_autoid;
     let metric = Rc::clone(&engine.metric);
-    let usage_tx = engine.usage_tx.borrow().clone();
+    let usage_sink = engine.usage_sink.borrow().clone();
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
@@ -603,9 +601,8 @@ impl EmbedSqlSession {
       copy_in_state: None,
       out_suspended: false,
       multi_out: Vec::new(),
-      usage_tx,
+      usage_sink,
       usage: UsageAccumulator::new(),
-      request_cnt: 0,
       window_start_ms: util::unix_now_ms(),
       auto_id_fetch_cnt: 0,
       defer_autoid,
@@ -941,27 +938,31 @@ impl EmbedSqlSession {
     self.auto_id_fetch_cnt
   }
 
-  /// Drains the billing slice accumulated since the previous call.
-  pub fn take_usage(&mut self, node_id: u64) -> UsageFlushMsg {
+  /// Drains the billing slice accumulated since the previous call and reports
+  /// every non-zero delta through the worker sink.
+  pub fn take_usage(&mut self, node_id: u64) -> UsageSlice {
     let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
-    let msg = UsageFlushMsg {
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
       node_id,
-      engine_tag: EngineKind::Pg as u8,
-      tenant_id: self.auth.tenant_id.get(),
-      db_id: self.auth.db_id.get(),
-      role_id: self.auth.role_id.get(),
-      sql_cpu_us: delta.sql_cpu_us,
-      tikv_cpu_us: delta.tikv_cpu_us,
-      processed_key_cnt: delta.processed_key_cnt,
-      processed_byte_cnt: delta.processed_byte_cnt,
-      write_byte_cnt: delta.write_byte_cnt,
-      request_cnt: self.request_cnt,
-      window_start_ms: self.window_start_ms,
-    };
-    self.request_cnt = 0;
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.role_id,
+    );
+    slice.sql_cpu_us = delta.sql_cpu_us;
+    slice.tikv_cpu_us = delta.tikv_cpu_us;
+    slice.read_op_cnt = delta.processed_key_cnt;
+    slice.processed_byte_cnt = delta.processed_byte_cnt;
+    slice.write_byte_cnt = delta.write_byte_cnt;
+    slice.window_start_ms = self.window_start_ms;
+    if !slice.is_zero()
+      && let Some(sink) = &self.usage_sink
+    {
+      let _ = sink.record_slice(slice);
+    }
     self.window_start_ms = util::unix_now_ms();
     self.metric.record_usage_flush();
-    msg
+    slice
   }
 
   /// Effective deadlines after the tenant, database, role and session layers.
@@ -2597,7 +2598,6 @@ impl EmbedSqlSession {
               .tier2
               .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
           }
-          self.request_cnt = self.request_cnt.saturating_add(1);
           self.metric.record_request();
           self.metric.record_auto_id(auto_id_fetch_cnt);
           self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
@@ -2736,15 +2736,10 @@ impl EmbedSqlSession {
   }
 
   fn flush_usage(&mut self) {
-    if self.usage_tx.is_none() {
+    if self.usage_sink.is_none() {
       return;
     }
-    let msg = self.take_usage(u64::from(self.engine.node_id));
-    if !msg.is_zero()
-      && let Some(tx) = &self.usage_tx
-    {
-      let _ = tx.try_send(msg);
-    }
+    let _ = self.take_usage(u64::from(self.engine.node_id));
   }
 
   fn apply_portal_limit(&mut self, max_row: usize) {

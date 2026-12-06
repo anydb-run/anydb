@@ -40,6 +40,71 @@ pub(crate) enum UsageMsg {
 /// Bounded single-consumer ring shared by every worker sender.
 pub(crate) type UsageRing = mpsc::Ring<UsageMsg>;
 
+/// Sendable producer endpoint of one worker-to-Infra usage ring.
+///
+/// Unlike [`UsageSink`], which owns a per-core drop counter and stays on the
+/// worker that created it, this handle is `Send + Sync`, so the Infra core can
+/// clone it and hand one [`UsageSink`] to every SQL worker core.
+#[derive(Clone)]
+pub struct UsageSender {
+  tx: MAsyncTx<UsageRing>,
+}
+
+impl UsageSender {
+  /// Creates a worker sink bound to this producer.
+  #[inline]
+  #[must_use]
+  pub fn sink(&self) -> UsageSink {
+    UsageSink::new(self.tx.clone())
+  }
+}
+
+/// Sendable consumer endpoint of one worker-to-Infra usage ring.
+pub struct UsageReceiver {
+  rx: AsyncRx<UsageRing>,
+}
+
+impl UsageReceiver {
+  /// Converts this endpoint into a collector with an explicit idempotency
+  /// identity.
+  #[inline]
+  #[must_use]
+  pub fn into_collector(self, node_id: u64, boot_epoch: u64) -> UsageCollector {
+    UsageCollector::new(self.rx).with_identity(node_id, boot_epoch)
+  }
+
+  /// Awaits one delivered slice, honoring the timeout budget and abort token.
+  ///
+  /// A flush handshake carries no billing delta; it is acknowledged immediately
+  /// so a worker waiting on [`UsageSinkSpi::flush`] is not left blocked.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Timeout`] or [`Error::Canceled`] when the wait ends, and
+  /// [`Error::ChannelClosed`] after every producer dropped.
+  pub async fn recv(
+    &mut self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<Option<UsageSlice>> {
+    match race(budget, abort, self.rx.recv()).await? {
+      Ok(UsageMsg::Slice(slice)) => Ok(Some(slice)),
+      Ok(UsageMsg::Flush(ack_tx)) => {
+        let _ = ack_tx.send(());
+        Ok(None)
+      }
+      Err(_) => Err(Error::ChannelClosed),
+    }
+  }
+}
+
+/// Creates a bounded worker-to-Infra channel split across two sendable halves.
+#[must_use]
+pub fn channel_pair(cap: usize) -> (UsageSender, UsageReceiver) {
+  let (tx, rx) = mpsc::bounded_async::<UsageMsg>(cap.max(1));
+  (UsageSender { tx }, UsageReceiver { rx })
+}
+
 /// Worker-core sink that hands fixed-size slices to the Infra core.
 ///
 /// The hot path performs one lock-free `try_send` and never allocates; a full
@@ -186,16 +251,25 @@ impl UsageCollector {
     self.drain_limit(usize::MAX)
   }
 
-  /// Drains at most `max_cnt` accepted slices.
+  /// Drains at most `max_cnt` billable slices.
   ///
-  /// Ignored slices do not consume the quota, so a continuous producer cannot
-  /// pin the Infra core forever. Flush handshakes are parked for the next
-  /// successful persist.
-  pub fn drain_limit(&mut self, max_cnt: usize) -> usize {
+  /// Every non-zero slice, including a non-billable internal delta, is first
+  /// handed to `on_slice` so a caller can mirror it to the admin rollup. Ignored
+  /// slices do not consume the quota, so a continuous producer cannot pin the
+  /// Infra core forever. Flush handshakes are parked for the next successful
+  /// persist.
+  pub fn drain_limit_with<F: FnMut(UsageSlice)>(
+    &mut self,
+    max_cnt: usize,
+    mut on_slice: F,
+  ) -> usize {
     let mut cnt = 0_usize;
     while cnt < max_cnt {
       match self.rx.try_recv() {
         Ok(UsageMsg::Slice(slice)) => {
+          if !slice.is_zero() {
+            on_slice(slice);
+          }
           if self.rollup.ingest(slice) {
             cnt = cnt.saturating_add(1);
           }
@@ -209,6 +283,11 @@ impl UsageCollector {
       }
     }
     cnt
+  }
+
+  /// Drains at most `max_cnt` accepted slices and discards the mirror callback.
+  pub fn drain_limit(&mut self, max_cnt: usize) -> usize {
+    self.drain_limit_with(max_cnt, |_| {})
   }
 
   /// Awaits one delivered slice, honoring the timeout budget and abort token.
@@ -262,7 +341,28 @@ impl UsageCollector {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<usize> {
-    self.drain_limit(DEFAULT_FLUSH_DRAIN_LIMIT);
+    self.flush_with(store, budget, abort, |_| {}).await
+  }
+
+  /// Drains a bounded batch with a per-slice mirror callback and persists every
+  /// pending target.
+  ///
+  /// The callback observes each freshly drained slice before the rollup folds
+  /// it, so a caller can forward the same delta to the admin mirror without a
+  /// second drain pass.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first store, timeout or cancellation failure while keeping
+  /// every uncommitted batch in flight.
+  pub async fn flush_with<S: UsageStore, F: FnMut(UsageSlice)>(
+    &mut self,
+    store: &S,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    on_slice: F,
+  ) -> Result<usize> {
+    self.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, on_slice);
     let mut cnt = 0_usize;
     let mut first_err: Option<Error> = None;
     // Phase 1: retry the batches already bound to a token. The entry stays in
@@ -357,6 +457,13 @@ impl UsageCollector {
     }
   }
 
+  /// Drops rolled-up buckets older than the hourly and daily retention floors,
+  /// forwarding to [`UsageRollup::prune_before`].
+  #[inline]
+  pub fn prune_before(&mut self, min_hour: u64, min_day: u64) {
+    self.rollup.prune_before(min_hour, min_day);
+  }
+
   /// Accumulated buckets of this collector.
   #[inline]
   #[must_use]
@@ -381,11 +488,8 @@ pub fn channel(cap: usize) -> (UsageSink, UsageCollector) {
 /// Creates a bounded channel with an explicit idempotency identity.
 #[must_use]
 pub fn channel_with_id(cap: usize, node_id: u64, boot_epoch: u64) -> (UsageSink, UsageCollector) {
-  let (tx, rx) = mpsc::bounded_async::<UsageMsg>(cap.max(1));
-  (
-    UsageSink::new(tx),
-    UsageCollector::new(rx).with_identity(node_id, boot_epoch),
-  )
+  let (sender, receiver) = channel_pair(cap);
+  (sender.sink(), receiver.into_collector(node_id, boot_epoch))
 }
 
 /// Boot epoch of a fresh collector; a restart writes a new sequence range.

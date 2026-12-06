@@ -86,7 +86,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     if row_li.is_empty() {
       return Ok(());
     }
-    let flush_key = flush_seq_key(token.node_id, token.boot_epoch);
+    let flush_key = flush_seq_key(target, token.node_id, token.boot_epoch);
     for round in 0..MAX_CAS_ROUND {
       ensure_live(budget, abort)?;
       let start_ts = backend.tso().await?;

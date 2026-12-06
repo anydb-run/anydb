@@ -10,20 +10,21 @@ use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, LeaseOwnerId, RoleId, TenantId, TimeoutBudget,
   TimeoutCfg, UsageSlice,
 };
-use anydb_catalog::{
-  CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta, usage_bucket_key,
-  usage_current_key, usage_lease_key,
-};
+use anydb_catalog::{CatalogInvalidation, DatabaseMeta, MetaStream, RoleMeta, TenantMeta};
 use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
 use anydb_kv::{
-  CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
+  CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvBackend, KvClient, KvResult,
+  MockCluster,
 };
 use anydb_pg_binder::rls::Cmd as RlsCmd;
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
-use anydb_usage::UsageRollup;
+use anydb_usage::{
+  DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, TiKvUsageStore, UsageCollector, UsageReceiver,
+  UsageRollup, UsageSender, UsageSink, channel_pair,
+};
 use hio::{
   CoreCtx, CoreState,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, TryRecvErr, mpmc, mpsc},
@@ -35,7 +36,6 @@ use hio::{
 use hio_mesh::{MeshSpscMatrix, WakeMatrix};
 use hio_sync::AbortSource;
 use hio_trait::IoDriver;
-use ihash::HashMap;
 
 use crate::{
   auth::{EmbedAuthLookup, auth_diag, session_identity},
@@ -43,7 +43,6 @@ use crate::{
   engine::EngineCtx,
   error::{Error, Result},
   sql::{EmbedSqlSession, QueryOutcome, util::unix_now_ms},
-  usage::UsageFlushMsg,
 };
 
 /// Tenant created for an embedded instance that starts from an empty cluster.
@@ -67,6 +66,8 @@ const MESH_RING_CAP: usize = 256;
 const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
 const USAGE_RING_CAP: usize = 8192;
+/// Interval between retention prunes of the in-memory usage rollup.
+const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
 
 /// One pinned core of the instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,12 +118,8 @@ pub type InvalidationRx = MAsyncRx<mpmc::Ring<CatalogInvalidation>>;
 type WakePair = (PlatWake, CoreState, InvalidationTx);
 /// Wake-pair receiver of the Infra core.
 type WakeRx = MAsyncRx<mpmc::Ring<WakePair>>;
-/// Usage slice sender shared by the workers.
-type UsageTx = MAsyncTx<mpmc::Ring<UsageFlushMsg>>;
-/// Usage slice receiver of the Infra core.
-type UsageRx = MAsyncRx<mpmc::Ring<UsageFlushMsg>>;
-/// Mirror sender of usage slices observed by the Infra core.
-pub type UsageMirrorTx = MAsyncTx<mpmc::Ring<UsageSlice>>;
+/// Single-slot channel routing the usage receiver to the Infra core.
+type UsageRecvRx = MAsyncRx<mpmc::Ring<UsageReceiver>>;
 /// Completion sender of one SQL worker.
 type DoneTx = MAsyncTx<mpmc::Ring<()>>;
 /// Completion receiver of the Infra core.
@@ -132,7 +129,7 @@ type StopRx = MAsyncRx<mpmc::Null>;
 
 /// Control channels handed to one SQL worker core.
 struct SqlChannel<'a> {
-  usage: &'a UsageTx,
+  usage: &'a UsageSender,
   wake: &'a MAsyncTx<mpmc::Ring<WakePair>>,
   done: &'a DoneTx,
 }
@@ -143,8 +140,8 @@ struct InfraInput<'a> {
   source: &'a InvalidationRx,
   worker_cnt: usize,
   wake_rx: &'a WakeRx,
-  usage_rx: &'a UsageRx,
-  usage_tx: Option<&'a UsageMirrorTx>,
+  usage_recv: &'a UsageRecvRx,
+  usage_mirror: Option<&'a UsageSender>,
   done_rx: &'a DoneRx,
 }
 
@@ -199,10 +196,12 @@ where
   run_topology_with_plugins_and_usage(cfg, plugin_set, stop, source, None, worker)
 }
 
-/// Runs the pinned topology and mirrors every usage slice to `usage_tx`.
+/// Runs the pinned topology and mirrors every usage slice to `usage_mirror`.
 ///
 /// The admin core uses the mirror to answer `/v1/usage` from the same slices
-/// the Infra core persists, without a cross-core lock.
+/// the Infra core persists, without a cross-core lock. The worker-to-Infra ring
+/// is split with [`channel_pair`]: every SQL core receives a sink, and the
+/// single consumer is routed to the Infra core through a one-slot channel.
 ///
 /// # Errors
 ///
@@ -212,7 +211,7 @@ pub fn run_topology_with_plugins_and_usage<W, Fut>(
   plugin_set: &PluginSet,
   stop: &StopRx,
   source: &InvalidationRx,
-  usage_mirror: Option<UsageMirrorTx>,
+  usage_mirror: Option<UsageSender>,
   worker: W,
 ) -> Result<Vec<CoreBoot>>
 where
@@ -233,19 +232,21 @@ where
     )));
   }
   let worker_cnt = core_cnt.saturating_sub(1);
-  let (usage_tx, usage_rx) = mpmc::bounded_async::<UsageFlushMsg>(USAGE_RING_CAP);
+  let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
+  let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
+  let _ = usage_recv_tx.try_send(usage_receiver);
   let (wake_tx, wake_rx) = mpmc::bounded_async::<WakePair>(core_cnt);
   let (done_tx, done_rx) = mpmc::bounded_async::<()>(core_cnt);
   let usage_mirror = usage_mirror.as_ref();
   let result = hio::run_each(core_cnt, place, |ctx| {
     let cfg = &cfg;
     let worker = &worker;
-    let usage_tx = &usage_tx;
+    let usage_sender = &usage_sender;
     let wake_tx = &wake_tx;
     let done_tx = &done_tx;
     let done_rx = &done_rx;
     let wake_rx = &wake_rx;
-    let usage_rx = &usage_rx;
+    let usage_recv_rx = &usage_recv_rx;
     async move {
       let pinned = pin_verify(ctx.cpu.id);
       let role = if ctx.core_idx == 0 {
@@ -265,14 +266,14 @@ where
           source,
           worker_cnt,
           wake_rx,
-          usage_rx,
-          usage_tx: usage_mirror,
+          usage_recv: usage_recv_rx,
+          usage_mirror,
           done_rx,
         };
         infra_core(cfg, &input).await
       } else {
         let channel = SqlChannel {
-          usage: usage_tx,
+          usage: usage_sender,
           wake: wake_tx,
           done: done_tx,
         };
@@ -349,7 +350,7 @@ where
       return Err(err.to_string());
     }
   };
-  engine.set_usage_tx(channel.usage.clone());
+  engine.set_usage_sink(channel.usage.sink());
   let outcome = worker(ctx.core_idx, engine, inv_rx).await;
   let _ = channel.done.send(()).await;
   outcome
@@ -383,12 +384,26 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc = build_infra_cdc(cfg, &engine);
-  let mut usage_map: HashMap<(u64, u64, u64), UsageFlushMsg> = HashMap::default();
+  let receiver = input
+    .usage_recv
+    .try_recv()
+    .map_err(|_| String::from("usage receiver was not routed to the Infra core"))?;
+  let mut collector = receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
+  let usage_store = engine.usage_store();
+  let mirror_sink = input.usage_mirror.map(UsageSender::sink);
+  let usage_abort = AbortSource::new();
+  let usage_abort = usage_abort.token();
+  let mut mirror = |slice| {
+    if let Some(sink) = &mirror_sink {
+      let _ = sink.record_slice(slice);
+    }
+  };
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
   let gc_owner_id = LeaseOwnerId::generate();
   let usage_flush_ms = cfg.usage_flush_interval_ms.max(1);
   let mut last_usage_flush_ms = unix_now_ms();
+  let mut last_prune_ms = last_usage_flush_ms;
   let mut last_gc_ms = 0_u64;
   loop {
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
@@ -413,16 +428,26 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     while let Ok(msg) = input.source.try_recv() {
       broadcast_invalidation(&wake, &worker_tx_li, msg);
     }
-    while let Ok(msg) = input.usage_rx.try_recv() {
-      fold_usage_into(&mut usage_map, msg);
-      mirror_usage(input.usage_tx, msg);
-    }
+    collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     let now_ms = unix_now_ms();
-    if !usage_map.is_empty() && now_ms.saturating_sub(last_usage_flush_ms) >= usage_flush_ms {
+    if now_ms.saturating_sub(last_usage_flush_ms) >= usage_flush_ms {
       last_usage_flush_ms = now_ms;
-      for (_, slice) in usage_map.drain() {
-        let _ = persist_usage_slice(&engine, slice).await;
-      }
+      let _ = collector
+        .flush_with(
+          &usage_store,
+          TimeoutBudget::empty(),
+          &usage_abort,
+          &mut mirror,
+        )
+        .await;
+    }
+    if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
+      last_prune_ms = now_ms;
+      let min_hour = (now_ms / HOUR_MS)
+        .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
+      let min_day = (now_ms / DAY_MS)
+        .saturating_sub(u64::from(cfg.usage_daily_retention_month).saturating_mul(30));
+      collector.prune_before(min_hour, min_day);
     }
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
@@ -458,34 +483,16 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     }
     sleep(Duration::from_millis(10)).await;
   }
-  while let Ok(msg) = input.usage_rx.try_recv() {
-    fold_usage_into(&mut usage_map, msg);
-    mirror_usage(input.usage_tx, msg);
-  }
-  for (_, slice) in usage_map.drain() {
-    let _ = persist_usage_slice(&engine, slice).await;
-  }
+  collector.drain_limit_with(usize::MAX, &mut mirror);
+  let _ = collector
+    .flush_with(
+      &usage_store,
+      TimeoutBudget::empty(),
+      &usage_abort,
+      &mut mirror,
+    )
+    .await;
   Ok(())
-}
-
-/// Copies one compacted usage message to the admin mirror without blocking.
-fn mirror_usage(tx: Option<&UsageMirrorTx>, msg: UsageFlushMsg) {
-  if let Some(tx) = tx {
-    let _ = tx.try_send(msg.into());
-  }
-}
-
-/// Folds one worker usage report into the `(tenant_id, db_id, bucket_hour)` map.
-fn fold_usage_into(map: &mut HashMap<(u64, u64, u64), UsageFlushMsg>, msg: UsageFlushMsg) {
-  if msg.is_zero() || msg.tenant_id == 0 {
-    return;
-  }
-  let bucket_hour = msg.window_start_ms / 3_600_000;
-  let key = (msg.tenant_id, msg.db_id, bucket_hour);
-  map
-    .entry(key)
-    .and_modify(|prev| prev.merge(msg))
-    .or_insert(msg);
 }
 
 /// Queues one invalidation on every worker and wakes its executor.
@@ -663,20 +670,22 @@ pub struct AnyDbInstance {
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
   mesh: CrossCore,
-  usage_tx: MAsyncTx<mpmc::Ring<UsageFlushMsg>>,
-  usage_rx: MAsyncRx<mpmc::Ring<UsageFlushMsg>>,
+  /// Worker sink of this instance's own usage ring.
+  usage_sink: UsageSink,
+  /// Collector that folds worker slices into the persistent usage rollup.
+  usage_collector: UsageCollector,
+  /// TiKV-backed usage store of this instance.
+  usage_store: TiKvUsageStore<KvBackend>,
+  /// Cross-engine usage rollup served by `/v1/usage`.
+  usage_rollup: Rc<RefCell<UsageRollup>>,
+  /// Cancellation source bounding each usage flush.
+  usage_abort: AbortSource,
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Catalog CDC feed of the Infra core.
   cdc: Option<InfraCdc>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
-  /// Merged per-`(tenant, db, window)` billing slices waiting for the next usage-lease write.
-  usage_pending_map: HashMap<(u64, u64, u64), UsageFlushMsg>,
-  /// Cumulative per-`(tenant, db, window)` billing slices compacted by this instance.
-  usage_total_map: HashMap<(u64, u64, u64), UsageFlushMsg>,
-  /// Cross-engine usage rollup served by `/v1/usage`.
-  usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Monotonic lease epoch held by the embedded coordinator.
   gc_lease_epoch: u64,
   /// Process-unique GC lease holder nonce.
@@ -849,9 +858,12 @@ impl AnyDbInstance {
     let default_auth = session_auth(&tenant, &database, &role);
     let default_bypass_rls = role.bypass_rls;
     let mesh = CrossCore::new(core_li.len())?;
-    let (usage_tx, usage_rx) = mpmc::bounded_async(USAGE_RING_CAP);
+    let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
+    let usage_sink = usage_sender.sink();
+    engine.set_usage_sink(usage_sink.clone());
+    let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
+    let usage_store = engine.usage_store();
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
-    engine.set_usage_tx(usage_tx.clone());
     let cdc = build_infra_cdc(&cfg, &engine);
     Ok(Self {
       cfg,
@@ -861,15 +873,15 @@ impl AnyDbInstance {
       default_auth,
       default_bypass_rls,
       mesh,
-      usage_tx,
-      usage_rx,
+      usage_sink,
+      usage_collector,
+      usage_store,
+      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
+      usage_abort: AbortSource::new(),
       control_tx,
       control_rx,
       cdc,
       cdc_checkpoint: 0,
-      usage_pending_map: HashMap::default(),
-      usage_total_map: HashMap::default(),
-      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc_lease_epoch: 1,
       gc_owner_id: LeaseOwnerId::generate(),
       last_gc_ms: 0,
@@ -948,74 +960,66 @@ impl AnyDbInstance {
   }
 
   /// Queues one usage slice for the Infra core without allocating.
-  pub fn flush_usage(&self, msg: UsageFlushMsg) -> bool {
-    self.usage_tx.try_send(msg).is_ok()
+  pub fn flush_usage(&self, slice: UsageSlice) -> bool {
+    self.usage_sink.record_slice(slice)
   }
 
-  /// Drains the usage slices received by the Infra core.
-  pub fn drain_usage(&self) -> Vec<UsageFlushMsg> {
-    let mut out = Vec::new();
-    while let Ok(msg) = self.usage_rx.try_recv() {
-      out.push(msg);
-    }
-    out
-  }
-
-  /// Drains the usage queue and folds each slice into its `(tenant_id, db_id, window_start_ms)` bucket.
+  /// Drains the usage ring and mirrors every slice into the observable rollup.
   ///
-  /// This is one tick of the Infra core's `SYS_USAGE_LEASE` compactor.
+  /// The return value counts billable slices; a non-billable internal delta is
+  /// observed but never consumes the drain quota.
   pub fn compact_usage(&mut self) -> u64 {
-    let mut flush_cnt = 0_u64;
-    let mut rollup = self.usage_rollup.borrow_mut();
-    while let Ok(msg) = self.usage_rx.try_recv() {
-      fold_usage_into(&mut self.usage_pending_map, msg);
-      fold_usage_into(&mut self.usage_total_map, msg);
-      rollup.ingest(msg.into());
-      flush_cnt = flush_cnt.saturating_add(1);
-    }
-    flush_cnt
-  }
-
-  /// Aggregate billing counters accumulated across compacted buckets.
-  #[must_use]
-  pub fn usage_total(&self) -> UsageFlushMsg {
-    let mut agg = UsageFlushMsg::default();
-    for msg in self.usage_total_map.values() {
-      if agg.tenant_id == 0 {
-        agg.tenant_id = msg.tenant_id;
-        agg.db_id = msg.db_id;
-        agg.node_id = msg.node_id;
-        agg.window_start_ms = msg.window_start_ms;
+    let engine = Rc::clone(&self.engine);
+    let rollup = Rc::clone(&self.usage_rollup);
+    let cnt = self.usage_collector.drain_limit_with(usize::MAX, |slice| {
+      if slice.tenant_id != 0 && !slice.is_internal() {
+        engine.record_usage_compaction(slice);
       }
-      agg.merge(*msg);
-    }
-    agg
-  }
-
-  /// Compacted billing slice accumulated specifically for `(tenant_id, db_id)`.
-  #[must_use]
-  pub fn usage_for(&self, tenant_id: TenantId, db_id: DatabaseId) -> UsageFlushMsg {
-    let mut out = UsageFlushMsg {
-      tenant_id: tenant_id.get(),
-      db_id: db_id.get(),
-      ..UsageFlushMsg::default()
-    };
-    for (&(tid, did, _), msg) in &self.usage_total_map {
-      if tid == tenant_id.get() && did == db_id.get() {
-        if out.node_id == 0 {
-          out.node_id = msg.node_id;
-          out.window_start_ms = msg.window_start_ms;
-        }
-        out.merge(*msg);
-      }
-    }
-    out
+      rollup.borrow_mut().ingest(slice);
+    });
+    u64::try_from(cnt).unwrap_or(u64::MAX)
   }
 
   /// Shared cross-engine usage rollup served by the admin endpoint.
   #[inline]
   pub fn usage_rollup(&self) -> Rc<RefCell<UsageRollup>> {
     Rc::clone(&self.usage_rollup)
+  }
+
+  /// TiKV-backed usage store of this instance.
+  #[inline]
+  #[must_use]
+  pub const fn usage_store(&self) -> &TiKvUsageStore<KvBackend> {
+    &self.usage_store
+  }
+
+  /// Persists every pending usage bucket while mirroring each freshly drained
+  /// slice into the observable rollup and the per-core committed map.
+  async fn flush_usage_store(&mut self) -> Result<usize> {
+    let engine = Rc::clone(&self.engine);
+    let rollup = Rc::clone(&self.usage_rollup);
+    let abort = self.usage_abort.token();
+    let mut on_slice = |slice: UsageSlice| {
+      if slice.tenant_id != 0 && !slice.is_internal() {
+        engine.record_usage_compaction(slice);
+      }
+      rollup.borrow_mut().ingest(slice);
+    };
+    // Drain every parked slice so a shutdown flush persists the whole ring, not
+    // only the bounded batch one pass would take.
+    self
+      .usage_collector
+      .drain_limit_with(usize::MAX, &mut on_slice);
+    let cnt = self
+      .usage_collector
+      .flush_with(
+        &self.usage_store,
+        TimeoutBudget::empty(),
+        &abort,
+        &mut on_slice,
+      )
+      .await?;
+    Ok(cnt)
   }
 
   /// Whether [`Self::shutdown`] has completed.
@@ -1046,15 +1050,7 @@ impl AnyDbInstance {
         self.cdc_checkpoint = self.cdc_checkpoint.max(event.commit_ts);
       }
     }
-    let _ = self.compact_usage();
-    let pending: Vec<UsageFlushMsg> = self
-      .usage_pending_map
-      .drain()
-      .map(|(_, slice)| slice)
-      .collect();
-    for slice in pending {
-      persist_usage_slice(&self.engine, slice).await?;
-    }
+    let _ = self.flush_usage_store().await?;
     for req in self.drain_worker_req() {
       if req.kind == 3 {
         let _ = req.seq;
@@ -1111,15 +1107,7 @@ impl AnyDbInstance {
     if self.shutdown {
       return Ok(());
     }
-    let _ = self.compact_usage();
-    let pending: Vec<UsageFlushMsg> = self
-      .usage_pending_map
-      .drain()
-      .map(|(_, slice)| slice)
-      .collect();
-    for slice in pending {
-      persist_usage_slice(&self.engine, slice).await?;
-    }
+    let _ = self.flush_usage_store().await?;
     let _ = self.drain_worker_req();
     self.engine.stop_all_subscription();
     self.shutdown = true;
@@ -1440,43 +1428,4 @@ fn build_infra_cdc(cfg: &AnyDbConfig, engine: &EngineCtx) -> Option<InfraCdc> {
       false,
     ))))
   }
-}
-
-/// Encodes one usage slice into fixed big-endian fields for `SYS_USAGE_*` storage.
-fn encode_usage_slice(msg: UsageFlushMsg) -> [u8; 80] {
-  let mut out = [0_u8; 80];
-  out[0..8].copy_from_slice(&msg.node_id.to_be_bytes());
-  out[8..16].copy_from_slice(&msg.tenant_id.to_be_bytes());
-  out[16..24].copy_from_slice(&msg.db_id.to_be_bytes());
-  out[24..32].copy_from_slice(&msg.sql_cpu_us.to_be_bytes());
-  out[32..40].copy_from_slice(&msg.tikv_cpu_us.to_be_bytes());
-  out[40..48].copy_from_slice(&msg.processed_key_cnt.to_be_bytes());
-  out[48..56].copy_from_slice(&msg.processed_byte_cnt.to_be_bytes());
-  out[56..64].copy_from_slice(&msg.write_byte_cnt.to_be_bytes());
-  out[64..72].copy_from_slice(&msg.request_cnt.to_be_bytes());
-  out[72..80].copy_from_slice(&msg.window_start_ms.to_be_bytes());
-  out
-}
-
-/// Persists compacted billing usage to `SYS_USAGE_CURRENT`, `SYS_USAGE_BUCKET` and `SYS_USAGE_LEASE`.
-async fn persist_usage_slice(engine: &EngineCtx, msg: UsageFlushMsg) -> Result<()> {
-  let raw = encode_usage_slice(msg).to_vec();
-  let cur_key = usage_current_key(msg.tenant_id, msg.db_id, msg.node_id);
-  let bucket_hour = msg.window_start_ms / 3_600_000;
-  let bucket_key = usage_bucket_key(msg.tenant_id, msg.db_id, bucket_hour, msg.node_id);
-  let lease_key = usage_lease_key(msg.tenant_id, msg.db_id, msg.node_id);
-  let lease_val = unix_now_ms().to_be_bytes().to_vec();
-  engine
-    .catalog
-    .put_raw_li(
-      &[
-        (cur_key, raw.clone()),
-        (bucket_key, raw),
-        (lease_key, lease_val),
-      ],
-      TimeoutBudget::empty(),
-    )
-    .await?;
-  engine.record_usage_compaction(msg);
-  Ok(())
 }

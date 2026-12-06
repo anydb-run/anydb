@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope, RootScope, SchemaId, SqlType,
-  TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope, RootScope,
+  SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling, UsageSlice,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -31,6 +31,7 @@ use anydb_sysview::{
   SubscriptionMeta, TriggerMeta,
 };
 use anydb_trigger::{Event, Level, Timing};
+use anydb_usage::{TiKvUsageStore, UsageSink};
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
@@ -45,7 +46,6 @@ use crate::{
   repl::EmbedReplBackend,
   sql::EmbedTable,
   tier2::{SqlRoutine, Tier2State},
-  usage::UsageFlushMsg,
 };
 
 /// Logical identifier of the default `public` schema.
@@ -1057,7 +1057,7 @@ pub struct CreateTableSpec {
 }
 
 /// One core's engine handles.
-type UsageBucketMap = BTreeMap<(u64, u64), UsageFlushMsg>;
+type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
 
 pub struct EngineCtx {
@@ -1101,8 +1101,8 @@ pub struct EngineCtx {
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Worker counters exposed by `/metrics`.
   pub metric: Rc<RuntimeMetric>,
-  /// Usage slices forwarded to the Infra core.
-  pub usage_tx: RefCell<Option<MAsyncTx<mpmc::Ring<UsageFlushMsg>>>>,
+  /// Worker sink forwarding usage slices to the Infra core.
+  pub usage_sink: RefCell<Option<UsageSink>>,
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
   inv_tx: RefCell<Option<MAsyncTx<mpmc::Ring<CatalogInvalidation>>>>,
   /// Monotonic local catalog epoch bumped on DDL / invalidation.
@@ -1200,7 +1200,7 @@ impl EngineCtx {
       tso,
       table_store: RefCell::new(HashMap::default()),
       metric: Rc::new(RuntimeMetric::new()),
-      usage_tx: RefCell::new(None),
+      usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
@@ -1295,7 +1295,7 @@ impl EngineCtx {
       tso,
       table_store: RefCell::new(HashMap::default()),
       metric: Rc::new(RuntimeMetric::new()),
-      usage_tx: RefCell::new(None),
+      usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
@@ -1352,7 +1352,7 @@ impl EngineCtx {
       tso: self.tso.clone(),
       table_store: RefCell::new(HashMap::default()),
       metric: Rc::clone(&self.metric),
-      usage_tx: RefCell::new(None),
+      usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
       catalog_epoch: Cell::new(self.catalog_epoch.get()),
       dir_dirty: Cell::new(true),
@@ -1553,19 +1553,19 @@ impl EngineCtx {
   }
 
   /// Records a compacted billing usage slice into the per-core committed map.
-  pub fn record_usage_compaction(&self, msg: UsageFlushMsg) {
-    if msg.is_zero() {
+  pub fn record_usage_compaction(&self, slice: UsageSlice) {
+    if slice.is_zero() {
       return;
     }
     let mut map = self.usage_committed.borrow_mut();
     map
-      .entry((msg.tenant_id, msg.db_id))
-      .and_modify(|prev| prev.merge(msg))
-      .or_insert(msg);
+      .entry((slice.tenant_id, slice.db_id))
+      .and_modify(|prev| prev.merge(slice))
+      .or_insert(slice);
   }
 
   /// Returns the committed billing slice observed for `(tenant_id, db_id)`.
-  pub fn committed_usage(&self, tenant_id: TenantId, db_id: DatabaseId) -> UsageFlushMsg {
+  pub fn committed_usage(&self, tenant_id: TenantId, db_id: DatabaseId) -> UsageSlice {
     self
       .usage_committed
       .borrow()
@@ -1779,9 +1779,20 @@ impl EngineCtx {
     }
   }
 
-  /// Installs the usage channel shared with the Infra core.
-  pub fn set_usage_tx(&self, tx: MAsyncTx<mpmc::Ring<UsageFlushMsg>>) {
-    *self.usage_tx.borrow_mut() = Some(tx);
+  /// Installs the worker usage sink bound to the Infra collector ring.
+  pub fn set_usage_sink(&self, sink: UsageSink) {
+    *self.usage_sink.borrow_mut() = Some(sink);
+  }
+
+  /// Builds the TiKV-backed usage store of this core.
+  ///
+  /// The embedded engine occupies one keyspace for both control-plane data and
+  /// user data, so the same backend serves the engine bucket and the tenant
+  /// total; the target discriminant keeps their idempotency sequences apart.
+  #[must_use]
+  pub fn usage_store(&self) -> TiKvUsageStore<KvBackend> {
+    let backend = self.kv_backend();
+    TiKvUsageStore::new(backend.clone()).with_engine(EngineKind::Pg, backend)
   }
 
   /// Installs the invalidation producer forwarding local DDL updates to the Infra core.

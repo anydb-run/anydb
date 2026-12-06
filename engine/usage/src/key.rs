@@ -7,7 +7,7 @@
 //!
 //! - engine row: `(tenant, bucket, engine, db, role, node)`;
 //! - tenant row: `(tenant, bucket, node)`;
-//! - flush sequence row: `(node, boot_epoch)`.
+//! - flush sequence row: `(target, node, boot_epoch)`.
 //!
 //! Every row leads with the tenant or node so a billing window, a retention
 //! sweep and an idempotency lookup stay one contiguous TiKV range.
@@ -16,7 +16,7 @@ use anydb_base::{EngineKind, KeyBound, KeyRange};
 use anydb_catalog::{table_id_of, table_prefix_with};
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP};
 
-use crate::bucket::UsageKey;
+use crate::bucket::{UsageKey, UsageTarget};
 
 /// Hourly buckets in one engine keyspace `<prefix>_<engine>`.
 pub const SYS_USAGE_ENGINE_HOURLY: i64 = 192;
@@ -26,15 +26,15 @@ pub const SYS_USAGE_ENGINE_DAILY: i64 = 193;
 pub const SYS_USAGE_TENANT_HOURLY: i64 = 194;
 /// Daily tenant total in `<prefix>_sys`.
 pub const SYS_USAGE_TENANT_DAILY: i64 = 195;
-/// Committed idempotency sequence of one `(node, boot_epoch)` in a keyspace.
+/// Committed idempotency sequence of one `(target, node, boot_epoch)`.
 pub const SYS_USAGE_FLUSH_SEQ: i64 = 196;
 
 /// Engine row tail width: tenant, bucket, engine tag, db, role and node.
 const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
 /// Tenant row tail width: tenant, bucket and node.
 const TENANT_TAIL_LEN: usize = 8 + 8 + 8;
-/// Flush sequence row tail width: node and boot epoch.
-const FLUSH_TAIL_LEN: usize = 8 + 8;
+/// Flush sequence row tail width: target tag, node and boot epoch.
+const FLUSH_TAIL_LEN: usize = 1 + 8 + 8;
 /// Exact length of one engine row key.
 const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
 /// Exact length of one tenant row key.
@@ -100,10 +100,24 @@ fn tenant_key(table_id: i64, tenant_id: u64, bucket: u64, node_id: u64) -> KeyBu
   out
 }
 
-/// Key of the committed idempotency sequence of one `(node, boot_epoch)`.
+/// Discriminant byte of one flush target inside the shared sequence key.
+#[inline]
+const fn target_tag(target: UsageTarget) -> u8 {
+  match target {
+    UsageTarget::Sys => 0,
+    UsageTarget::Engine(engine) => (engine as u8).saturating_add(1),
+  }
+}
+
+/// Key of the committed idempotency sequence of one `(target, node, boot_epoch)`.
+///
+/// The target discriminant keeps `Sys` and every engine namespace separate when
+/// a deployment routes both through the same backend, so committing one target
+/// never advances the sequence observed by another.
 #[must_use]
-pub fn flush_seq_key(node_id: u64, boot_epoch: u64) -> KeyBuf {
+pub fn flush_seq_key(target: UsageTarget, node_id: u64, boot_epoch: u64) -> KeyBuf {
   let mut out = prefix_with(SYS_USAGE_FLUSH_SEQ, FLUSH_TAIL_LEN);
+  out.push(target_tag(target));
   out.extend_from_slice(&node_id.to_be_bytes());
   out.extend_from_slice(&boot_epoch.to_be_bytes());
   out

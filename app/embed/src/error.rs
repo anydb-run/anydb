@@ -25,6 +25,9 @@ pub enum Error {
   /// Auto-increment cache failure.
   #[error(transparent)]
   AutoId(#[from] anydb_autoid::AutoIdErr),
+  /// Usage accumulation or persistence failure.
+  #[error(transparent)]
+  Usage(#[from] anydb_usage::Error),
   /// Invalid configuration value.
   #[error("configuration: {0}")]
   Config(String),
