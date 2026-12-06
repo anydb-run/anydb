@@ -1,7 +1,7 @@
 //! Command identifiers and the visibility rule behind Halloween protection.
 //!
-//! PostgreSQL gives every top-level statement in a transaction a fresh command
-//! id. A scan sees rows written by earlier commands of the same transaction but
+//! Every top-level statement in a transaction gets a fresh command id. A scan
+//! sees rows written by earlier commands of the same transaction but
 //! never rows written by the command that owns the scan, which is what keeps
 //! `INSERT INTO t SELECT ... FROM t` from re-reading its own output. Trigger
 //! functions run under the outer command id, so writes performed inside a

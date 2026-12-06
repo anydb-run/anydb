@@ -123,6 +123,7 @@ fn external_byte_cnt(value: &OwnedDatum) -> usize {
     OwnedDatum::Bytea(raw) | OwnedDatum::Jsonb(raw) if !raw.is_inline() => raw.capacity(),
     OwnedDatum::Vector(vec) => vec.capacity().saturating_mul(size_of::<f32>()),
     OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
+    OwnedDatum::Array(array) => array.as_bytes().len(),
     _ => 0,
   }
 }
@@ -142,6 +143,45 @@ pub fn changed_col_li(meta: &TableMeta, old: &RowImage, new: &RowImage) -> Vec<C
     }
   }
   changed
+}
+
+/// Merges two ascending, duplicate-free column lists in `O(C)`.
+///
+/// Both inputs must already be sorted; [`changed_col_li`] emits catalog order
+/// and the runner sorts the statement target list once before merging.
+pub(crate) fn merge_col_li(changed: &mut Vec<ColId>, extra: &[ColId]) {
+  if extra.is_empty() {
+    return;
+  }
+  let mut merged = Vec::with_capacity(changed.len().saturating_add(extra.len()));
+  let mut left = 0;
+  let mut right = 0;
+  while left < changed.len() && right < extra.len() {
+    let value = if changed[left] <= extra[right] {
+      let value = changed[left];
+      left += 1;
+      value
+    } else {
+      let value = extra[right];
+      right += 1;
+      value
+    };
+    push_unique(&mut merged, value);
+  }
+  for &value in &changed[left..] {
+    push_unique(&mut merged, value);
+  }
+  for &value in &extra[right..] {
+    push_unique(&mut merged, value);
+  }
+  *changed = merged;
+}
+
+/// Appends `col_id` unless it repeats the tail, keeping the list duplicate-free.
+fn push_unique(out: &mut Vec<ColId>, col_id: ColId) {
+  if out.last() != Some(&col_id) {
+    out.push(col_id);
+  }
 }
 
 /// SQL `IS NOT DISTINCT FROM` for one column pair, with bitwise float equality.

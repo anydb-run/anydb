@@ -34,8 +34,8 @@ mod stack;
 
 pub use command::{CommandId, CommandScope, CommandTracker, visible_to};
 pub use error::{
-  EngineError, Error, HostFailure, SQLSTATE_CHECK_VIOLATION, SQLSTATE_DUPLICATE_COLUMN,
-  SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_STACK_DEPTH,
+  EngineError, Error, HostFailure, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_NOT_NULL_VIOLATION,
+  SQLSTATE_STACK_DEPTH,
 };
 pub use host::TriggerHost;
 pub use meta::{

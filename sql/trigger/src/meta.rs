@@ -6,7 +6,8 @@
 //! [`TriggerMask`] compresses those 24 phases into a `u32`: a relation with no
 //! triggers is rejected by one bitwise AND.
 
-use core::fmt;
+use core::{cmp::Ordering, fmt};
+use std::collections::BTreeSet;
 
 use anydb_base::ColId;
 use anydb_sql_dialect::{SqlDialect, TriggerOrder};
@@ -60,7 +61,7 @@ pub enum Level {
 }
 
 impl Level {
-  /// PostgreSQL `FOR EACH` spelling.
+  /// `FOR EACH` spelling.
   pub const fn keyword(self) -> &'static str {
     match self {
       Self::Statement => "STATEMENT",
@@ -182,7 +183,7 @@ impl FromIterator<Event> for EventSet {
   }
 }
 
-/// `pg_trigger.tgenabled` state.
+/// Catalog firing state of one trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum Enable {
@@ -198,7 +199,7 @@ pub enum Enable {
 }
 
 impl Enable {
-  /// Parses `pg_trigger.tgenabled`.
+  /// Parses the catalog enable character.
   pub const fn from_char(raw: char) -> Option<Self> {
     match raw {
       'O' => Some(Self::Origin),
@@ -209,7 +210,7 @@ impl Enable {
     }
   }
 
-  /// `pg_trigger.tgenabled` character.
+  /// Catalog enable character.
   pub const fn as_char(self) -> char {
     match self {
       Self::Origin => 'O',
@@ -230,7 +231,7 @@ impl Enable {
   }
 }
 
-/// `session_replication_role`, the firing filter applied to every trigger.
+/// Replication role filter applied to every trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReplRole {
   /// Normal session writes.
@@ -243,7 +244,7 @@ pub enum ReplRole {
 }
 
 impl ReplRole {
-  /// Parses the GUC value, case-insensitively.
+  /// Parses the role name, case-insensitively.
   pub fn parse(text: &str) -> Option<Self> {
     if text.eq_ignore_ascii_case("origin") {
       Some(Self::Origin)
@@ -256,7 +257,7 @@ impl ReplRole {
     }
   }
 
-  /// GUC spelling.
+  /// Canonical role name.
   pub const fn name(self) -> &'static str {
     match self {
       Self::Origin => "origin",
@@ -371,17 +372,30 @@ impl TriggerMeta {
     }
   }
 
-  /// Whether this trigger watches column `col_id` after an `UPDATE`.
+  /// Whether this trigger watches any column of `changed_col_li` after an `UPDATE`.
   ///
-  /// An empty column list means every column can fire it.
+  /// An empty column list means every column can fire it. Sorted inputs take an
+  /// `O(n + m)` merge; unsorted inputs fall back to a linear membership test, so
+  /// neither list has to arrive sorted.
   pub fn watches_col(&self, changed_col_li: &[ColId]) -> bool {
-    self.update_col_li.is_empty()
-      || changed_col_li.iter().any(|col_id| {
-        self
-          .update_col_li
-          .binary_search_by_key(&col_id.get(), |col| col.get())
-          .is_ok()
-      })
+    if self.update_col_li.is_empty() {
+      return true;
+    }
+    if !changed_col_li.is_sorted() || !self.update_col_li.is_sorted() {
+      return changed_col_li
+        .iter()
+        .any(|col_id| self.update_col_li.contains(col_id));
+    }
+    let mut left = 0;
+    let mut right = 0;
+    while left < changed_col_li.len() && right < self.update_col_li.len() {
+      match changed_col_li[left].cmp(&self.update_col_li[right]) {
+        Ordering::Less => left += 1,
+        Ordering::Greater => right += 1,
+        Ordering::Equal => return true,
+      }
+    }
+    false
   }
 
   /// Validates the descriptor before it enters a dispatch table.
@@ -411,12 +425,13 @@ impl TriggerMeta {
       if self.timing == Timing::InsteadOf {
         return Err(EngineError::UpdateOfInsteadOf);
       }
-      if let Some(pair) = self
+      let mut seen_col = BTreeSet::new();
+      if let Some(&col_id) = self
         .update_col_li
-        .windows(2)
-        .find(|pair| pair[0] == pair[1])
+        .iter()
+        .find(|col_id| !seen_col.insert(**col_id))
       {
-        return Err(EngineError::DuplicateColumn(pair[0]));
+        return Err(EngineError::DuplicateColumn(col_id));
       }
     }
     self
@@ -502,18 +517,22 @@ impl TriggerSet {
     mut trigger_li: Vec<TriggerMeta>,
     order: TriggerOrder,
   ) -> Result<Self, EngineError> {
+    if trigger_li.len() > usize::from(u16::MAX) {
+      return Err(EngineError::TriggerLimitExceeded);
+    }
     for trigger in &mut trigger_li {
       trigger.update_col_li.sort_unstable_by_key(|col| col.get());
       trigger.validate()?;
     }
+    // Creation order is not name-sorted, so a set catches every duplicate.
+    let mut seen_name = BTreeSet::new();
+    for trigger in &trigger_li {
+      if !seen_name.insert(trigger.name.as_str()) {
+        return Err(EngineError::DuplicateTrigger(trigger.name.clone()));
+      }
+    }
     if order == TriggerOrder::Name {
       trigger_li.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-    }
-    if let Some(pair) = trigger_li
-      .windows(2)
-      .find(|pair| pair[0].name == pair[1].name)
-    {
-      return Err(EngineError::DuplicateTrigger(pair[0].name.clone()));
     }
     let mut phase_off = [0u32; PHASE_CNT + 1];
     let mut mask = TriggerMask::EMPTY;

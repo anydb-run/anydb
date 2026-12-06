@@ -4,9 +4,11 @@
 //! [`TriggerRunner::fire_statement`] before and after the scan, and
 //! [`TriggerRunner::before_row`] / [`TriggerRunner::after_row`] around every
 //! affected tuple. `BEFORE` row triggers run in firing order; a row rewrite
-//! then passes routing, generated-column, constraint and index checks before
-//! the statement is allowed to write it. Every host call is `!Send` RPITIT, so
-//! TiKV I/O stays on the owning reactor.
+//! then recomputes generated columns, routes the new image, and finally passes
+//! constraint and index checks before the statement is allowed to write it.
+//! Every host call is `!Send` RPITIT, so storage I/O stays on the owning
+//! reactor, and every loop enters through a cooperative cancellation
+//! checkpoint.
 
 use core::marker::PhantomData;
 
@@ -20,7 +22,10 @@ use crate::{
   error::{EngineError, Error},
   host::TriggerHost,
   meta::{Event, Level, ReplRole, Timing, TriggerMeta, TriggerSet},
-  row::{Action, IndexMutation, RowAction, RowImage, RowView, changed_col_li, needs_generated},
+  row::{
+    Action, IndexMutation, RowAction, RowImage, RowView, changed_col_li, merge_col_li,
+    needs_generated,
+  },
   spill::{TransitionCapture, TransitionSpill},
   stack::StackGuard,
 };
@@ -94,6 +99,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       return Ok(());
     }
     for &idx in self.set.phase(timing, Level::Statement, event) {
+      self.checkpoint().await?;
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
       };
@@ -159,16 +165,26 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       );
       return Ok(RowAction::skip());
     };
-    let mut changed = target_col_li.to_vec();
-    // Routing runs before index maintenance so a cross-partition move emits
-    // deletes against the source partition only.
+    // Generated columns may feed the partition key, so recompute them before
+    // asking the host where the rewritten row belongs.
+    if needs_generated(self.meta) {
+      self.checkpoint().await?;
+      self.host.recompute_generated(self.meta, &mut row).await?;
+    }
+    self.checkpoint().await?;
     let route = self.host.route_partition(self.meta, &row).await?;
     let cross_partition = match (old, route) {
-      (Some(old), Some(route)) => self.host.route_partition(self.meta, old).await? != Some(route),
+      (Some(old), Some(route)) => {
+        self.checkpoint().await?;
+        self.host.route_partition(self.meta, old).await? != Some(route)
+      }
       _ => false,
     };
+    let mut changed = target_col_li.to_vec();
+    changed.sort_unstable();
+    changed.dedup();
     let index_li = self
-      .revalidate(old, &mut row, &mut changed, cross_partition)
+      .revalidate(old, &row, &mut changed, cross_partition)
       .await?;
     Ok(RowAction::proceed(row, changed, index_li, route))
   }
@@ -185,6 +201,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       return Ok(Action::Continue);
     }
     for &idx in self.set.phase(Timing::Before, Level::Row, Event::Delete) {
+      self.checkpoint().await?;
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
       };
@@ -220,7 +237,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     Ok(Action::Continue)
   }
 
-  /// Fires `AFTER` row triggers. Return values are ignored, as in PostgreSQL.
+  /// Fires `AFTER` row triggers. Return values are ignored.
   pub async fn after_row(
     &mut self,
     event: Event,
@@ -229,6 +246,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     target_col_li: &[ColId],
     capture: Option<&TransitionCapture>,
   ) -> Result<(), Error<H::Error>> {
+    self.checkpoint().await?;
     check_row_presence(event, old, new)?;
     if let Some(old) = old {
       old.check_shape(self.meta)?;
@@ -240,6 +258,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       return Ok(());
     }
     for &idx in self.set.phase(Timing::After, Level::Row, event) {
+      self.checkpoint().await?;
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
       };
@@ -299,6 +318,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     old: Option<&RowImage>,
     new: Option<RowImage>,
   ) -> Result<Action, Error<H::Error>> {
+    self.checkpoint().await?;
     check_row_presence(event, old, new.as_ref())?;
     if let Some(old) = old {
       old.check_shape(self.meta)?;
@@ -309,6 +329,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     let mut new_row = new;
     if self.set.mask().has(Timing::InsteadOf, Level::Row, event) {
       for &idx in self.set.phase(Timing::InsteadOf, Level::Row, event) {
+        self.checkpoint().await?;
         let Some(trigger) = self.set.trigger(idx) else {
           continue;
         };
@@ -362,11 +383,26 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     old: Option<RowImage>,
     new: Option<RowImage>,
   ) -> Result<(), Error<H::Error>> {
-    if let Some(row) = old {
-      capture.push_old(&mut *self.spill, row).await?;
+    let captured = async {
+      self.checkpoint().await?;
+      if let Some(row) = old {
+        capture.push_old(&mut *self.spill, row).await?;
+      }
+      if let Some(row) = new {
+        capture.push_new(&mut *self.spill, row).await?;
+      }
+      Ok(())
     }
-    if let Some(row) = new {
-      capture.push_new(&mut *self.spill, row).await?;
+    .await;
+    if let Err(err) = captured {
+      // A cancelled or failed capture must not leave sealed segments behind.
+      if let Err(discard) = capture.clear(&mut *self.spill).await {
+        debug!(
+          target: "anydb_trigger",
+          "transition discard failed during capture rollback: {discard}"
+        );
+      }
+      return Err(err);
     }
     Ok(())
   }
@@ -389,6 +425,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       return Ok(Some(new));
     }
     for &idx in self.set.phase(Timing::Before, Level::Row, event) {
+      self.checkpoint().await?;
       let Some(trigger) = self.set.trigger(idx) else {
         continue;
       };
@@ -422,25 +459,21 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     Ok(Some(new))
   }
 
-  /// Recomputes generated columns, checks constraints and rebuilds index
-  /// entries for a rewritten row.
+  /// Checks constraints and rebuilds index entries for a rewritten row.
+  ///
+  /// Generated columns were already recomputed by [`Self::before_row`] because
+  /// they may drive partition routing. `changed` arrives sorted and
+  /// duplicate-free; detected differences merge into it in `O(C)`.
   async fn revalidate(
     &mut self,
     old: Option<&RowImage>,
-    new: &mut RowImage,
+    new: &RowImage,
     changed: &mut Vec<ColId>,
     cross_partition: bool,
   ) -> Result<Vec<IndexMutation>, Error<H::Error>> {
     let meta = self.meta;
-    if needs_generated(meta) {
-      self.host.recompute_generated(meta, new).await?;
-    }
     if let Some(old) = old {
-      for col_id in changed_col_li(meta, old, new) {
-        if !changed.contains(&col_id) {
-          changed.push(col_id);
-        }
-      }
+      merge_col_li(changed, &changed_col_li(meta, old, new));
     }
     check_not_null::<D>(meta, new)?;
     for constraint in &meta.constraint_li {
@@ -449,20 +482,31 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       }
       match constraint.kind {
         ConstraintKind::Check => {
-          if let Some(expr_raw) = &constraint.expr_raw
-            && !self.host.check_expr(expr_raw, new).await?
-          {
-            return Err(EngineError::CheckViolation(constraint.name.clone()).into());
+          if let Some(expr_raw) = &constraint.expr_raw {
+            self.checkpoint().await?;
+            if !self.host.check_expr(expr_raw, new).await? {
+              return Err(EngineError::CheckViolation(constraint.name.clone()).into());
+            }
           }
         }
         ConstraintKind::NotNull => {
           for &col_id in &constraint.col_li {
+            let Some(ordinal) = RowImage::ordinal(meta, col_id) else {
+              continue;
+            };
+            let Some(column) = meta.column_li.get(ordinal) else {
+              continue;
+            };
+            // A dropped column keeps its slot but no longer enforces the flag.
+            if column.dropped {
+              continue;
+            }
             if new
-              .get(meta, col_id)
+              .val_li
+              .get(ordinal)
               .is_none_or(|value| is_null::<D>(value))
             {
-              let name = column_name(meta, col_id).unwrap_or(constraint.name.as_str());
-              return Err(EngineError::NotNullViolation(name.into()).into());
+              return Err(EngineError::NotNullViolation(column.name.clone()).into());
             }
           }
         }
@@ -482,13 +526,14 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
           let Some(old_row) = old else {
             continue;
           };
-          if !index_depends(index, changed, pk_changed) {
+          if !cross_partition && !index_depends(index, changed, pk_changed) {
             continue;
           }
-          if let Some(old) = self.host.index_entry(index, old_row).await? {
+          self.checkpoint().await?;
+          if let Some(old_entry) = self.host.index_entry(index, old_row).await? {
             index_li.push(IndexMutation {
               index_id: index.index_id,
-              old: Some(old),
+              old: Some(old_entry),
               new: None,
             });
           }
@@ -498,29 +543,36 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       }
       match old {
         None => {
-          if let Some(new) = self.host.index_entry(index, new).await? {
+          self.checkpoint().await?;
+          if let Some(new_entry) = self.host.index_entry(index, new).await? {
             index_li.push(IndexMutation {
               index_id: index.index_id,
               old: None,
-              new: Some(new),
+              new: Some(new_entry),
             });
           }
         }
         Some(old_row) => {
-          if !index_depends(index, changed, pk_changed) {
-            continue;
-          }
-          let old_entry = self.host.index_entry(index, old_row).await?;
           if cross_partition {
-            if let Some(old) = old_entry {
+            // Every live index still holds an entry in the source partition,
+            // even when none of its columns changed. Drop it unconditionally
+            // or the move leaves an orphan behind.
+            self.checkpoint().await?;
+            if let Some(old_entry) = self.host.index_entry(index, old_row).await? {
               index_li.push(IndexMutation {
                 index_id: index.index_id,
-                old: Some(old),
+                old: Some(old_entry),
                 new: None,
               });
             }
             continue;
           }
+          if !index_depends(index, changed, pk_changed) {
+            continue;
+          }
+          self.checkpoint().await?;
+          let old_entry = self.host.index_entry(index, old_row).await?;
+          self.checkpoint().await?;
           let new_entry = self.host.index_entry(index, new).await?;
           if old_entry != new_entry {
             index_li.push(IndexMutation {
@@ -581,15 +633,6 @@ fn check_not_null<D: SqlDialect>(meta: &TableMeta, new: &RowImage) -> Result<(),
     }
   }
   Ok(())
-}
-
-/// Name of a column in the table shape.
-fn column_name(meta: &TableMeta, col_id: ColId) -> Option<&str> {
-  let ordinal = RowImage::ordinal(meta, col_id)?;
-  meta
-    .column_li
-    .get(ordinal)
-    .map(|column| column.name.as_str())
 }
 
 /// Whether any primary-key or handle column changed.
