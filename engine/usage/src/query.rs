@@ -1,7 +1,5 @@
 //! `/v1/usage` filters and JSON/Prometheus rendering.
 
-use core::fmt::Write as _;
-
 use anydb_base::EngineKind;
 use itoa::Buffer as ItoBuf;
 
@@ -82,18 +80,27 @@ impl UsageFilter {
           let value = value.ok_or(Error::MissingQueryValue("engine"))?;
           filter.engine = Some(EngineKind::from_name(value).ok_or(Error::UnknownEngine)?);
         }
-        "kind" | "bucket" => {
+        "kind" => {
           let value = value.ok_or(Error::MissingQueryValue("kind"))?;
-          filter.kind = Some(match value {
-            "hourly" => BucketKind::Hourly,
-            "daily" => BucketKind::Daily,
-            _ => return Err(Error::UnknownBucket),
-          });
+          filter.kind = Some(parse_kind(value)?);
+        }
+        "bucket" => {
+          let value = value.ok_or(Error::MissingQueryValue("bucket"))?;
+          filter.kind = Some(parse_kind(value)?);
         }
         _ => {}
       }
     }
     Ok(filter)
+  }
+}
+
+/// Parses one bucket resolution name.
+fn parse_kind(value: &str) -> Result<BucketKind> {
+  match value {
+    "hourly" => Ok(BucketKind::Hourly),
+    "daily" => Ok(BucketKind::Daily),
+    _ => Err(Error::UnknownBucket),
   }
 }
 
@@ -104,33 +111,19 @@ fn parse_u64(name: &'static str, value: Option<&str>) -> Result<u64> {
 }
 
 impl UsageRollup {
-  /// Renders the filtered hourly and daily buckets as one JSON object.
+  /// Renders the filtered rolling hourly and daily windows as one JSON object.
   #[must_use]
   pub fn render_json(&self, filter: &UsageFilter) -> String {
     let mut out = String::with_capacity(512);
     out.push_str("{\"hourly\":[");
     if filter.kind != Some(BucketKind::Daily) {
-      render_bucket(
-        &mut out,
-        BucketKind::Hourly,
-        self
-          .hourly_pending
-          .iter()
-          .map(|(&(key, bucket), counter)| (key, bucket, *counter)),
-        filter,
-      );
+      let mut row_li = self.recent_hourly_li();
+      render_bucket(&mut out, BucketKind::Hourly, &mut row_li, filter);
     }
     out.push_str("],\"daily\":[");
     if filter.kind != Some(BucketKind::Hourly) {
-      render_bucket(
-        &mut out,
-        BucketKind::Daily,
-        self
-          .daily_pending
-          .iter()
-          .map(|(&(key, bucket), counter)| (key, bucket, *counter)),
-        filter,
-      );
+      let mut row_li = self.recent_daily_li();
+      render_bucket(&mut out, BucketKind::Daily, &mut row_li, filter);
     }
     out.push_str("]}");
     out
@@ -138,40 +131,27 @@ impl UsageRollup {
 
   /// Renders cumulative per-key counters in the Prometheus text format.
   ///
-  /// Counters are read from the monotonic realtime map, not the flushed
-  /// deltas, so a scrape after a flush never regresses. The node id is part of
-  /// the label set, so two nodes reporting the same tenant never produce a
-  /// duplicate time series.
+  /// Billable counters are read from the bounded lifetime LRU, not the flushed
+  /// deltas, so a scrape after a flush never regresses. Non-billable internal
+  /// counters are exported as their own metric family with only engine and node
+  /// labels, and never appear in the billable family.
   #[must_use]
   pub fn render_prometheus(&self) -> String {
-    let mut key_li: Vec<(&UsageKey, &UsageCounter)> = self.realtime.iter().collect();
-    key_li.sort_unstable_by_key(|(key, _)| **key);
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(1024);
+    let mut key_li = self.realtime_li();
+    key_li.sort_unstable_by_key(|(key, _)| *key);
     for def in &METRIC_LI {
-      out.push_str("# HELP ");
-      out.push_str(def.name);
-      out.push(' ');
-      out.push_str(def.help);
-      out.push_str("\n# TYPE ");
-      out.push_str(def.name);
-      out.push(' ');
-      out.push_str(def.kind.as_str());
-      out.push('\n');
+      push_metric_header(&mut out, def);
       for (key, counter) in &key_li {
-        out.push_str(def.name);
-        push_label_set(&mut out, key);
-        match def.kind {
-          MetricKind::Counter(read) => {
-            out.push(' ');
-            push_u64(&mut out, read(counter));
-            out.push('\n');
-          }
-          MetricKind::Gauge(read) => {
-            out.push(' ');
-            push_i64(&mut out, read(counter));
-            out.push('\n');
-          }
-        }
+        push_billable_sample(&mut out, def, key, counter);
+      }
+    }
+    let mut internal_li = self.internal_li();
+    internal_li.sort_unstable_by_key(|((engine, node_id), _)| (*engine, *node_id));
+    for def in &INTERNAL_METRIC_LI {
+      push_metric_header(&mut out, def);
+      for ((engine, node_id), counter) in &internal_li {
+        push_internal_sample(&mut out, def, *engine, *node_id, counter);
       }
     }
     out
@@ -245,26 +225,117 @@ static METRIC_LI: [MetricDef; 8] = [
   },
 ];
 
+/// Every non-billable internal counter exported to `/metrics`.
+static INTERNAL_METRIC_LI: [MetricDef; 8] = [
+  MetricDef {
+    name: "anydb_usage_internal_sql_cpu_us_total",
+    help: "Internal SQL CPU microseconds per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.sql_cpu_us),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_tikv_cpu_us_total",
+    help: "Internal TiKV CPU microseconds per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.tikv_cpu_us),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_read_op_total",
+    help: "Internal logical read operations per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.read_op_cnt),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_write_op_total",
+    help: "Internal logical write operations per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.write_op_cnt),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_processed_byte_total",
+    help: "Internal bytes scanned or read per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.processed_byte_cnt),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_write_byte_total",
+    help: "Internal bytes written per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.write_byte_cnt),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_net_byte_total",
+    help: "Internal wire bytes exchanged per engine and node.",
+    kind: MetricKind::Counter(|counter| counter.net_byte_cnt),
+  },
+  MetricDef {
+    name: "anydb_usage_internal_logical_byte_delta",
+    help: "Net internal logical storage byte change per engine and node.",
+    kind: MetricKind::Gauge(|counter| counter.logical_byte_delta),
+  },
+];
+
 /// Appends one filtered bucket list.
 fn render_bucket(
   out: &mut String,
   kind: BucketKind,
-  row_li: impl Iterator<Item = (UsageKey, u64, UsageCounter)>,
+  row_li: &mut Vec<(UsageKey, u64, UsageCounter)>,
   filter: &UsageFilter,
 ) {
-  let mut row_li: Vec<_> = row_li.filter(|(key, ..)| filter.matches(key)).collect();
+  row_li.retain(|(key, ..)| filter.matches(key));
   row_li.sort_unstable_by_key(|(key, bucket, _)| (*key, *bucket));
   let mut first = true;
-  for (key, bucket, counter) in row_li {
+  for (key, bucket, counter) in row_li.iter() {
     if !first {
       out.push(',');
     }
     first = false;
-    write_slice_json(out, &key, kind, bucket, &counter);
+    write_slice_json(out, key, kind, *bucket, counter);
   }
 }
 
-/// Appends the node id and identifiers as a Prometheus label set.
+/// Appends a metric header.
+fn push_metric_header(out: &mut String, def: &MetricDef) {
+  out.push_str("# HELP ");
+  out.push_str(def.name);
+  out.push(' ');
+  out.push_str(def.help);
+  out.push_str("\n# TYPE ");
+  out.push_str(def.name);
+  out.push(' ');
+  out.push_str(def.kind.as_str());
+  out.push('\n');
+}
+
+/// Appends one billable sample with its full label set.
+fn push_billable_sample(out: &mut String, def: &MetricDef, key: &UsageKey, counter: &UsageCounter) {
+  out.push_str(def.name);
+  push_label_set(out, key);
+  push_sample_value(out, def.kind, counter);
+}
+
+/// Appends one non-billable internal sample labeled by engine and node.
+fn push_internal_sample(
+  out: &mut String,
+  def: &MetricDef,
+  engine: EngineKind,
+  node_id: u64,
+  counter: &UsageCounter,
+) {
+  out.push_str(def.name);
+  out.push_str("{engine=\"");
+  out.push_str(engine.as_str());
+  out.push_str("\",node_id=\"");
+  push_u64(out, node_id);
+  out.push_str("\"}");
+  push_sample_value(out, def.kind, counter);
+}
+
+/// Appends the numeric value of one sample.
+fn push_sample_value(out: &mut String, kind: MetricKind, counter: &UsageCounter) {
+  out.push(' ');
+  match kind {
+    MetricKind::Counter(read) => push_u64(out, read(counter)),
+    MetricKind::Gauge(read) => push_i64(out, read(counter)),
+  }
+  out.push('\n');
+}
+
+/// Appends the identifiers as a Prometheus label set.
 fn push_label_set(out: &mut String, key: &UsageKey) {
   out.push_str("{engine=\"");
   out.push_str(key.engine.as_str());
@@ -291,7 +362,7 @@ fn push_i64(out: &mut String, value: i64) {
   out.push_str(buf.format(value));
 }
 
-/// Appends one JSON bucket row.
+/// Appends one JSON bucket row without `core::fmt`.
 fn write_slice_json(
   out: &mut String,
   key: &UsageKey,
@@ -303,26 +374,37 @@ fn write_slice_json(
     BucketKind::Hourly => "bucket_hour",
     BucketKind::Daily => "bucket_day",
   };
-  let _ = write!(
-    out,
-    "{{\"engine\":\"{}\",\"node_id\":{},\"tenant_id\":{},\"db_id\":{},\"role_id\":{},\
-     \"{bucket_name}\":{},\"bucket_start_ms\":{},\"sql_cpu_us\":{},\"tikv_cpu_us\":{},\
-     \"read_op_cnt\":{},\"write_op_cnt\":{},\"processed_byte_cnt\":{},\"write_byte_cnt\":{},\
-     \"net_byte_cnt\":{},\"logical_byte_delta\":{}}}",
-    key.engine.as_str(),
-    key.node_id,
-    key.tenant_id,
-    key.db_id,
-    key.role_id,
-    bucket,
-    kind.start_ms(bucket),
-    counter.sql_cpu_us,
-    counter.tikv_cpu_us,
-    counter.read_op_cnt,
-    counter.write_op_cnt,
-    counter.processed_byte_cnt,
-    counter.write_byte_cnt,
-    counter.net_byte_cnt,
-    counter.logical_byte_delta,
-  );
+  out.push_str("{\"engine\":\"");
+  out.push_str(key.engine.as_str());
+  out.push_str("\",\"node_id\":");
+  push_u64(out, key.node_id);
+  out.push_str(",\"tenant_id\":");
+  push_u64(out, key.tenant_id);
+  out.push_str(",\"db_id\":");
+  push_u64(out, key.db_id);
+  out.push_str(",\"role_id\":");
+  push_u64(out, key.role_id);
+  out.push_str(",\"");
+  out.push_str(bucket_name);
+  out.push_str("\":");
+  push_u64(out, bucket);
+  out.push_str(",\"bucket_start_ms\":");
+  push_u64(out, kind.start_ms(bucket));
+  out.push_str(",\"sql_cpu_us\":");
+  push_u64(out, counter.sql_cpu_us);
+  out.push_str(",\"tikv_cpu_us\":");
+  push_u64(out, counter.tikv_cpu_us);
+  out.push_str(",\"read_op_cnt\":");
+  push_u64(out, counter.read_op_cnt);
+  out.push_str(",\"write_op_cnt\":");
+  push_u64(out, counter.write_op_cnt);
+  out.push_str(",\"processed_byte_cnt\":");
+  push_u64(out, counter.processed_byte_cnt);
+  out.push_str(",\"write_byte_cnt\":");
+  push_u64(out, counter.write_byte_cnt);
+  out.push_str(",\"net_byte_cnt\":");
+  push_u64(out, counter.net_byte_cnt);
+  out.push_str(",\"logical_byte_delta\":");
+  push_i64(out, counter.logical_byte_delta);
+  out.push('}');
 }

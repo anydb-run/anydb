@@ -42,9 +42,9 @@ fn total() -> UsageTotal {
 }
 
 #[test]
-fn value_round_trips_every_counter() {
+fn value_round_trip_carries_every_counter() {
   let original = slice();
-  let raw = encode_value(&original);
+  let raw = encode_value(&original).expect("encoded value");
   assert_eq!(raw.len(), USAGE_VALUE_LEN);
   assert_eq!(USAGE_VALUE_LEN, 112);
   let decoded = decode_value(&raw).expect("valid value");
@@ -54,7 +54,7 @@ fn value_round_trips_every_counter() {
 }
 
 #[test]
-fn total_value_round_trips_with_the_reserved_tag() {
+fn total_value_round_trip_uses_the_reserved_tag() {
   let original = total();
   let raw = encode_total_value(&original);
   assert_eq!(raw[0], anydb_usage::ENGINE_TAG_TENANT);
@@ -64,20 +64,25 @@ fn total_value_round_trips_with_the_reserved_tag() {
 }
 
 #[test]
-fn malformed_values_are_rejected() {
+fn malformed_value_is_rejected() {
   assert!(decode_value(&[]).is_err());
   assert!(decode_value(&[0_u8; 111]).is_err());
 
-  let mut raw = encode_value(&slice());
+  let mut raw = encode_value(&slice()).expect("encoded value");
   raw[0] = 42;
   assert!(decode_value(&raw).is_err());
   assert!(decode_total_value(&raw).is_err());
 
-  // A wrong format version and non-zero reserved bytes are rejected too.
-  let mut wrong_version = encode_value(&slice());
+  // A wrong format version and non-zero header reserved bytes are rejected.
+  let mut wrong_version = encode_value(&slice()).expect("encoded value");
   wrong_version[1] = 9;
   assert!(decode_value(&wrong_version).is_err());
-  let mut reserved = encode_value(&slice());
+  let mut reserved = encode_value(&slice()).expect("encoded value");
   reserved[2] = 1;
   assert!(decode_value(&reserved).is_err());
+
+  // A tenant total must leave bytes 24..40 zero.
+  let mut tenant_reserved = encode_total_value(&total());
+  tenant_reserved[24] = 1;
+  assert!(decode_total_value(&tenant_reserved).is_err());
 }

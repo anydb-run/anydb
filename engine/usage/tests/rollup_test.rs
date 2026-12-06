@@ -3,7 +3,8 @@
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 use anydb_usage::{
   DAY_MS, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_DAILY,
-  SYS_USAGE_TENANT_HOURLY, UsageKey, UsageRollup, UsageTarget, decode_total_value, decode_value,
+  SYS_USAGE_TENANT_HOURLY, UsageKey, UsageRollup, UsageRollupCfg, UsageTarget, decode_total_value,
+  decode_value,
 };
 
 fn slice(
@@ -28,7 +29,7 @@ fn slice(
 }
 
 #[test]
-fn hourly_daily_and_tenant_totals_merge_independently() {
+fn hourly_daily_and_tenant_total_merge_independently() {
   let mut rollup = UsageRollup::new();
   assert!(rollup.ingest(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000)));
   assert!(rollup.ingest(slice(EngineKind::Pg, 1, 10, 1, 250, 2_000)));
@@ -67,29 +68,22 @@ fn hourly_daily_and_tenant_totals_merge_independently() {
   let daily = rollup.daily_for(pg_key, 0).expect("first day bucket");
   assert_eq!(daily.sql_cpu_us, 350);
 
-  // The tenant total is cross-engine and covers every role of one database.
-  let tenant = rollup.tenant_total(1, 10).expect("tenant total");
-  assert_eq!(tenant.sql_cpu_us, 800);
-  assert_eq!(tenant.read_op_cnt, 80);
+  // The tenant total is cross-engine, cross-database and cross-role.
+  let tenant = rollup.tenant_total(1).expect("tenant total");
+  assert_eq!(tenant.sql_cpu_us, 870);
+  assert_eq!(tenant.read_op_cnt, 87);
   assert_eq!(
     rollup
-      .tenant_total(2, 10)
+      .tenant_total(2)
       .expect("second tenant total")
       .sql_cpu_us,
     900
   );
-  // Another database keeps its own total.
-  assert_eq!(
-    rollup
-      .tenant_total(1, 20)
-      .expect("second database total")
-      .sql_cpu_us,
-    70
-  );
+  assert_eq!(rollup.tenant_total(3), None);
 }
 
 #[test]
-fn windows_split_hourly_and_daily_buckets() {
+fn window_split_hourly_and_daily_bucket() {
   let mut rollup = UsageRollup::new();
   let hour = 5 * HOUR_MS;
   let day = 30 * DAY_MS;
@@ -130,13 +124,13 @@ fn windows_split_hourly_and_daily_buckets() {
 }
 
 #[test]
-fn rows_route_engine_buckets_to_engine_keyspaces_and_totals_to_sys() {
+fn row_route_engine_bucket_to_engine_keyspace_and_total_to_sys() {
   let mut rollup = UsageRollup::new();
   rollup.ingest(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
   rollup.ingest(slice(EngineKind::Oracle, 1, 10, 1, 200, 2_000));
   let row_li = rollup.row_li();
-  // Two engine buckets per engine plus one tenant row per engine and bucket.
-  assert_eq!(row_li.len(), 8);
+  // Two engine buckets per engine plus one tenant row per resolution.
+  assert_eq!(row_li.len(), 6);
 
   let mut engine_pg_cnt = 0;
   let mut engine_oracle_cnt = 0;
@@ -166,16 +160,18 @@ fn rows_route_engine_buckets_to_engine_keyspaces_and_totals_to_sys() {
         let decoded = decode_total_value(&row.value).expect("tenant row value");
         assert_eq!(decoded.tenant_id, 1);
         assert_eq!(decoded.node_id, 3);
-        let (_, tenant_id, _, engine, db_id, role_id, node_id) =
-          anydb_usage::decode_tenant_key(&row.key).expect("tenant key");
-        assert_eq!((tenant_id, db_id, role_id, node_id), (1, 10, 1, 3));
-        assert!(matches!(engine, EngineKind::Pg | EngineKind::Oracle));
+        let part = anydb_usage::decode_tenant_key(&row.key).expect("tenant key");
+        assert_eq!((part.tenant_id, part.node_id), (1, 3));
+        assert!(matches!(
+          part.table_id,
+          SYS_USAGE_TENANT_HOURLY | SYS_USAGE_TENANT_DAILY
+        ));
       }
     }
   }
   assert_eq!(engine_pg_cnt, 2);
   assert_eq!(engine_oracle_cnt, 2);
-  assert_eq!(sys_cnt, 4);
+  assert_eq!(sys_cnt, 2);
 
   let drained = rollup.drain_row_li();
   assert_eq!(drained.len(), row_li.len());
@@ -184,7 +180,7 @@ fn rows_route_engine_buckets_to_engine_keyspaces_and_totals_to_sys() {
 }
 
 #[test]
-fn per_target_rows_are_isolated_and_committed_separately() {
+fn per_target_row_is_isolated_and_committed_separately() {
   let mut rollup = UsageRollup::new();
   rollup.ingest(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
   rollup.ingest(slice(EngineKind::Valkey, 1, 10, 1, 200, 2_000));
@@ -201,20 +197,46 @@ fn per_target_rows_are_isolated_and_committed_separately() {
 }
 
 #[test]
-fn zero_system_and_invalid_slices_are_ignored() {
+fn zero_system_and_invalid_slice_are_ignored() {
   let mut rollup = UsageRollup::new();
   assert!(!rollup.ingest(UsageSlice::default()));
   assert!(!rollup.ingest(slice(EngineKind::Pg, 0, 1, 1, 10, 1_000)));
   assert!(rollup.is_empty());
+  // The system-tenant slice still reaches the non-billable observation.
+  assert!(
+    rollup
+      .internal_for(EngineKind::Pg, 3)
+      .expect("internal counter")
+      .sql_cpu_us
+      == 10
+  );
 }
 
 #[test]
-fn prune_drops_old_pending_buckets() {
+fn prune_drop_old_pending_bucket() {
   let mut rollup = UsageRollup::new();
   rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 10, 0));
   rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 20, 2 * HOUR_MS));
   rollup.prune_before(2, 0);
   assert_eq!(rollup.hourly_cnt(), 1);
+}
+
+#[test]
+fn pending_cap_refuses_new_bucket_and_keeps_observation() {
+  let cfg = UsageRollupCfg {
+    realtime_cap: 2,
+    recent_cap: 2,
+    internal_cap: 1,
+    max_pending_bucket: 1,
+  };
+  let mut rollup = UsageRollup::with_cfg(cfg);
+  assert!(rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 10, 1_000)));
+  assert!(rollup.ingest(slice(EngineKind::Pg, 1, 2, 1, 20, 1_000)));
+  assert_eq!(rollup.hourly_cnt(), 1);
+  assert!(rollup.dropped_pending_cnt() >= 2);
+  // The rolling window still records both keys even when pending refuses one.
+  let json = rollup.render_json(&anydb_usage::UsageFilter::default());
+  assert!(json.contains("\"sql_cpu_us\":10"), "{json}");
 }
 
 fn table_prefix(table_id: i64) -> Vec<u8> {
