@@ -14,7 +14,7 @@ use anydb_flow::{
 use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{coprocessor, errorpb, kvrpcpb, metapb, path, tikvpb};
 use anydb_tuple::{decode_memcmp, encode_memcmp};
-use hio::{sync::AbortSource, time::sleep, try_spawn_local_in};
+use hio::{time::sleep, try_spawn_local_in};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use prost::Message;
@@ -3643,7 +3643,11 @@ fn sample_rtt(out: &mut CoprBatch, details: Option<&kvrpcpb::ExecDetailsV2>) {
 /// Applies one window sample from the response details.
 fn record_window(window: &AdaptiveWindow, out: &mut CoprBatch) {
   let rtt_us = out.rtt_us;
-  window.record_feedback(u32::try_from(out.slow_score.max(1)).unwrap_or(1), rtt_us);
+  window.record_feedback(
+    None,
+    u32::try_from(out.slow_score.max(1)).unwrap_or(1),
+    rtt_us,
+  );
 }
 
 /// Completes a pending single-flight key if the leader future is cancelled.
@@ -3852,32 +3856,18 @@ where
     retry_key,
   } = target;
   let cfg = RetryCfg::default();
-  let source = AbortSource::new();
-  let token = source.token();
   let current = RefCell::new(meta.clone());
-  let last = RefCell::new(None::<KvError>);
-  let outcome = run_with_retry(cfg, budget, &token, Instant::now, || {
+  let outcome = run_with_retry(cfg, budget, None, Instant::now, || {
     let meta_now = current.borrow().clone();
     let current_ref = &current;
-    let last_ref = &last;
     let refresh_ref = &refresh;
     let fut = attempt(meta_now.clone());
     async move {
       match fut.await {
         Ok(value) => Ok(value),
-        Err(RegionAttemptError::Fatal(error)) => {
-          *last_ref.borrow_mut() = Some(error);
-          Err(RetryFailure::new(
-            RetryClass::Fatal,
-            FlowError::Fatal("fatal kv failure"),
-          ))
-        }
+        Err(RegionAttemptError::Fatal(error)) => Err(RetryFailure::new(RetryClass::Fatal, error)),
         Err(RegionAttemptError::Transient(error)) => {
-          *last_ref.borrow_mut() = Some(error);
-          Err(RetryFailure::new(
-            RetryClass::TransientIo,
-            FlowError::Fatal("transient kv transport"),
-          ))
+          Err(RetryFailure::new(RetryClass::TransientIo, error))
         }
         Err(RegionAttemptError::Region(error)) => {
           let is_split = error.epoch_not_match.is_some() || error.key_not_in_region.is_some();
@@ -3902,31 +3892,29 @@ where
             {
               Ok(meta) => Some(Rc::new(meta)),
               Err(error) => {
-                *last_ref.borrow_mut() = Some(error);
-                return Err(RetryFailure::new(
-                  RetryClass::Fatal,
-                  FlowError::Fatal("region refresh failed"),
-                ));
+                return Err(RetryFailure::new(RetryClass::Fatal, error));
               }
             },
           };
           if let Some(next) = next {
             *current_ref.borrow_mut() = (*next).clone();
           }
-          *last_ref.borrow_mut() = Some(KvError::RegionError("tikv region error"));
           if regroup_on_split && is_split {
             return Err(RetryFailure::new(
               RetryClass::Fatal,
-              FlowError::Fatal("region split needs regroup"),
+              KvError::RegionError("region split needs regroup"),
             ));
           }
           if !class.is_retryable() {
             return Err(RetryFailure::new(
               RetryClass::Fatal,
-              FlowError::Fatal("region error"),
+              KvError::RegionError("region error"),
             ));
           }
-          Err(RetryFailure::new(class, FlowError::Fatal("region retry")))
+          Err(RetryFailure::new(
+            class,
+            KvError::RegionError("tikv region error"),
+          ))
         }
       }
     }
@@ -3934,10 +3922,7 @@ where
   .await;
   match outcome {
     Ok(value) => Ok(value),
-    Err(FlowError::Timeout(kind)) => Err(KvError::Timeout(kind)),
-    Err(error) => match last.into_inner() {
-      Some(last_error) => Err(last_error),
-      None => Err(KvError::Flow(error)),
-    },
+    Err(KvError::Flow(FlowError::Timeout(kind))) => Err(KvError::Timeout(kind)),
+    Err(error) => Err(error),
   }
 }

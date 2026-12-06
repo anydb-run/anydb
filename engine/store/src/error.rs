@@ -4,13 +4,11 @@ use core::result;
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_IO_ERROR,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag,
   TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
 use anydb_index::Error as IndexError;
 use anydb_kv::KvError;
@@ -155,7 +153,7 @@ fn kv_sqlstate(error: &KvError) -> &'static str {
     KvError::Base(error) => error.sqlstate(),
     KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
     KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(error) => flow_sqlstate(error),
+    KvError::Flow(error) => error.sqlstate(),
     KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
     KvError::UnsafeDestroyRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
     KvError::RegionError(_) | KvError::DataNotReady => SQLSTATE_PROTOCOL_VIOLATION,
@@ -165,18 +163,5 @@ fn kv_sqlstate(error: &KvError) -> &'static str {
     | KvError::TxnNotFound
     | KvError::TxnLockNotFound
     | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
-  }
-}
-
-/// Maps one flow-control failure onto its PostgreSQL SQLSTATE.
-fn flow_sqlstate(error: &FlowError) -> &'static str {
-  match error {
-    FlowError::Timeout(kind) => kind.sqlstate(),
-    FlowError::Canceled => SQLSTATE_QUERY_CANCELED,
-    FlowError::Closed => SQLSTATE_PROTOCOL_VIOLATION,
-    FlowError::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    FlowError::Fatal(_) => anydb_base::SQLSTATE_INTERNAL_ERROR,
-    FlowError::Base(error) => error.sqlstate(),
-    FlowError::Io(_) => SQLSTATE_IO_ERROR,
   }
 }

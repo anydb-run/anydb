@@ -38,14 +38,12 @@ pub enum RetryClass {
   ReadIndexNotReady,
   /// The follower has not applied enough data; fall back to the leader.
   DataIsNotReady,
-  /// A pessimistic lock conflict; retry with backoff.
-  LockConflict,
   /// The target store is full; cleanup and rollback RPCs may still proceed.
   DiskFull {
     /// Whether the request is allowed to run when the store is almost full.
     allowed_on_almost_full: bool,
   },
-  /// The write outcome is unknown; verify the transaction status first.
+  /// The write outcome is unknown; retrying blindly is unsafe.
   UndeterminedResult,
   /// A transient transport failure such as a reset connection.
   TransientIo,
@@ -71,21 +69,9 @@ impl RetryClass {
     }
   }
 
-  /// Whether the caller must verify the transaction status before retrying.
-  #[inline]
-  pub const fn needs_txn_status_check(self) -> bool {
-    matches!(self, Self::UndeterminedResult)
-  }
-
-  /// Whether a follower or stale read must fall back to the region leader.
-  #[inline]
-  pub const fn requires_leader(self) -> bool {
-    matches!(self, Self::DataIsNotReady | Self::ReadIndexNotReady)
-  }
-
   /// Fixed server-provided wait, when the class carries one.
   #[inline]
-  pub const fn server_delay(self) -> Option<Duration> {
+  pub(crate) const fn server_delay(self) -> Option<Duration> {
     match self {
       Self::ServerIsBusy { backoff_ms } if backoff_ms > 0 => {
         Some(Duration::from_millis(backoff_ms))
@@ -108,23 +94,15 @@ pub struct RetryCfg {
   pub jitter_pct: u32,
 }
 
-impl RetryCfg {
-  /// Creates a policy with the given bounds.
-  #[inline]
-  pub const fn new(base_delay: Duration, max_delay: Duration, max_attempt: u32) -> Self {
-    Self {
-      base_delay,
-      max_delay,
-      max_attempt,
-      jitter_pct: 20,
-    }
-  }
-}
-
 impl Default for RetryCfg {
   #[inline]
   fn default() -> Self {
-    Self::new(Duration::from_millis(10), Duration::from_secs(1), 8)
+    Self {
+      base_delay: Duration::from_millis(10),
+      max_delay: Duration::from_secs(1),
+      max_attempt: 8,
+      jitter_pct: 20,
+    }
   }
 }
 
@@ -139,12 +117,6 @@ impl RetryBackoff {
   #[inline]
   pub const fn new(cfg: RetryCfg) -> Self {
     Self { cfg }
-  }
-
-  /// Policy this generator applies.
-  #[inline]
-  pub const fn cfg(&self) -> RetryCfg {
-    self.cfg
   }
 
   /// Delay before retry number `attempt` (one-based).
@@ -234,11 +206,13 @@ pub(crate) fn precheck(
 /// Timeout kind reported once an effective deadline has fired.
 ///
 /// The runtime timer may fire from a virtual clock that runs ahead of
-/// `Instant::now`, so when the wall clock has not caught up yet the earliest
-/// configured deadline still identifies the exact kind.
-pub(crate) fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
+/// `Instant::now`, so the caller's injected clock reading `at` is consulted
+/// first; when it has not caught up yet the earliest configured deadline still
+/// identifies the exact kind. Passing `at` in keeps tests on their virtual
+/// clock instead of reaching around them with `Instant::now`.
+pub(crate) fn budget_timeout_kind(budget: TimeoutBudget, at: Instant) -> TimeoutKind {
   budget
-    .expired_kind(Instant::now())
+    .expired_kind(at)
     .or_else(|| {
       budget
         .effective_deadline()
@@ -250,46 +224,50 @@ pub(crate) fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
 /// Runs `op` until it succeeds, a non-replayable class is returned, the attempt
 /// limit is reached, the budget expires or `abort` fires.
 ///
-/// Every attempt is raced against the budget and the abort token, so a blocking
-/// step inside `op` cannot outlive the caller's deadline. The last failure is
-/// returned unchanged once retrying stops, which keeps the root cause available
-/// to the caller.
+/// Every attempt is raced against the budget and the optional abort token, so a
+/// blocking step inside `op` cannot outlive the caller's deadline. The last
+/// failure is returned unchanged once retrying stops, which keeps the root
+/// cause available to the caller; only a genuinely expired deadline becomes a
+/// timeout.
 pub async fn run_with_retry<T, O, Fut, N, E>(
   cfg: RetryCfg,
   budget: TimeoutBudget,
-  abort: &AbortToken,
+  abort: Option<&AbortToken>,
   now: N,
   mut op: O,
-) -> Result<T, FlowError>
+) -> Result<T, E>
 where
   O: FnMut() -> Fut,
   Fut: Future<Output = Result<T, RetryFailure<E>>>,
   N: Fn() -> Instant,
-  E: Into<FlowError>,
+  E: From<FlowError>,
 {
   if cfg.max_attempt == 0 {
-    return Err(FlowError::RetryExhausted);
+    return Err(FlowError::RetryExhausted.into());
   }
   let backoff = RetryBackoff::new(cfg);
   let mut attempt = 0u32;
   loop {
-    precheck(budget, now(), Some(abort))?;
-    let outcome = with_budget(op(), budget, now(), Some(abort)).await?;
+    let at = now();
+    precheck(budget, at, abort).map_err(E::from)?;
+    let outcome = with_budget(op(), budget, at, abort)
+      .await
+      .map_err(E::from)?;
     let fail = match outcome {
       Ok(value) => return Ok(value),
       Err(fail) => fail,
     };
-    let error = fail.error.into();
+    let error = fail.error;
     let class = fail.class;
     if !class.is_retryable() {
       return Err(error);
     }
-    if abort.is_aborted() {
-      return Err(FlowError::Canceled);
+    if abort.is_some_and(AbortToken::is_aborted) {
+      return Err(FlowError::Canceled.into());
     }
     let at = now();
     if let Some(kind) = budget.expired_kind(at) {
-      return Err(FlowError::Timeout(kind));
+      return Err(FlowError::Timeout(kind).into());
     }
     attempt = attempt.saturating_add(1);
     if attempt >= cfg.max_attempt {
@@ -297,21 +275,21 @@ where
     }
     let rem = budget.remaining_dur(at);
     let Some(delay) = backoff.delay(class, attempt, rem) else {
-      return Err(FlowError::RetryExhausted);
+      return Err(error);
     };
     if let Some(rem) = rem
       && delay >= rem
     {
-      // Sleeping for the whole remaining budget only to time out afterwards
-      // wastes the window; surface the deadline now.
-      let kind = budget
-        .expired_kind(at + rem)
-        .unwrap_or(TimeoutKind::Statement);
-      return Err(FlowError::Timeout(kind));
+      // The next step would only burn the remaining window and then time out;
+      // surface the real failure rather than a timeout that has not happened.
+      return Err(error);
     }
-    match hio::select(sleep(delay), abort.aborted()).await {
-      Either::Left(()) => {}
-      Either::Right(()) => return Err(FlowError::Canceled),
+    match abort {
+      Some(token) => match hio::select(sleep(delay), token.aborted()).await {
+        Either::Left(()) => {}
+        Either::Right(()) => return Err(FlowError::Canceled.into()),
+      },
+      None => sleep(delay).await,
     }
   }
 }

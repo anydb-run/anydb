@@ -441,6 +441,7 @@ dependencies = [
  "hio_slab",
  "hio_trait",
  "ihash",
+ "itoa",
  "prost",
  "thiserror 2.0.21",
 ]

@@ -3,7 +3,7 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::KeyspaceId;
-use anydb_grpc::{GrpcChannel, GrpcCompression, GrpcCompressionCfg, H2Cfg, H2CoreConn};
+use anydb_grpc::{GrpcChannel, GrpcCompression, GrpcCompressionCfg, H2Cfg};
 use anydb_kv::{GrpcCdcSource, KeyspaceCodec, PdClient, TiKvClient};
 use hio::{
   IoResult, MockRuntime,
@@ -81,8 +81,8 @@ fn channel(rt: &MockRuntime, cfg: H2Cfg) -> TestResult<(GrpcChannel, MockSock)> 
     drv: Rc::clone(rt.driver()),
     sock: Rc::new(client),
   };
-  let conn = H2CoreConn::from_split("test", io.clone(), io, cfg)?;
-  Ok((GrpcChannel::with_conn(conn), peer))
+  let channel = GrpcChannel::from_split("test", io.clone(), io, cfg)?;
+  Ok((channel, peer))
 }
 
 #[test]

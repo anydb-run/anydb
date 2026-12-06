@@ -10,9 +10,9 @@
 use hio::rt::tuning::{DEFAULT_SHARE, SchedGroup, try_group_share, try_set_group_share};
 
 /// Raw identifier of the foreground OLTP scheduling group.
-pub const OLTP_GROUP_ID: u8 = 1;
+const OLTP_GROUP_ID: u8 = 1;
 /// Raw identifier of the background scheduling group.
-pub const BACKGROUND_GROUP_ID: u8 = 2;
+const BACKGROUND_GROUP_ID: u8 = 2;
 
 /// Foreground group carrying point reads, lock checks and commits.
 pub const OLTP_GROUP: SchedGroup = match SchedGroup::from_raw(OLTP_GROUP_ID) {
@@ -27,9 +27,9 @@ pub const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(BACKGROUND_G
 };
 
 /// Fair share installed for [`OLTP_GROUP`] on a fresh core.
-pub const OLTP_SHARE: u32 = 4_000;
+const OLTP_SHARE: u32 = 4_000;
 /// Fair share installed for [`BACKGROUND_GROUP`] on a fresh core.
-pub const BACKGROUND_SHARE: u32 = 1_000;
+const BACKGROUND_SHARE: u32 = 1_000;
 
 /// Weight class of one storage operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

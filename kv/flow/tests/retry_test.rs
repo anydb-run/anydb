@@ -33,7 +33,7 @@ fn retry_retryable_class_until_success() -> TestResult {
     let out = run_with_retry(
       cfg(1, 4, 5),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
@@ -53,7 +53,7 @@ fn retry_retryable_class_until_success() -> TestResult {
     .await?;
     assert_eq!(out, 3);
     assert_eq!(attempt.get(), 3);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -68,7 +68,7 @@ fn fatal_class_returns_immediately() -> TestResult {
     let out = run_with_retry(
       cfg(1, 4, 8),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
@@ -86,7 +86,7 @@ fn fatal_class_returns_immediately() -> TestResult {
       _ => return Err(io::Error::other("expected a fatal error").into()),
     }
     assert_eq!(attempt.get(), 1);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -101,7 +101,7 @@ fn attempt_limit_reports_exhaustion() -> TestResult {
     let out = run_with_retry(
       cfg(1, 2, 3),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
@@ -112,7 +112,7 @@ fn attempt_limit_reports_exhaustion() -> TestResult {
     // The last failure is returned unchanged so the caller keeps its root cause.
     assert!(matches!(out, Err(FlowError::Closed)));
     assert_eq!(attempt.get(), 3);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -130,7 +130,7 @@ fn expired_budget_maps_to_exact_sqlstate() -> TestResult {
       (TimeoutBudget::new(None, None, Some(past)), "55P03"),
     ];
     for (budget, sqlstate) in case_li {
-      let out = run_with_retry(cfg(1, 2, 8), budget, &token, Instant::now, || async {
+      let out = run_with_retry(cfg(1, 2, 8), budget, Some(&token), Instant::now, || async {
         Ok::<u32, RetryFailure>(1)
       })
       .await;
@@ -141,7 +141,7 @@ fn expired_budget_maps_to_exact_sqlstate() -> TestResult {
     }
     let base: BaseError = FlowError::Timeout(TimeoutKind::Lock).into();
     assert_eq!(base.sqlstate(), "55P03");
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -172,8 +172,8 @@ fn backoff_never_overshoots_remaining_budget() {
     None
   );
 
-  let first = backoff.delay(RetryClass::LockConflict, 1, None);
-  let later = backoff.delay(RetryClass::LockConflict, 3, None);
+  let first = backoff.delay(RetryClass::TransientIo, 1, None);
+  let later = backoff.delay(RetryClass::TransientIo, 3, None);
   assert!(first < later);
   assert!(later.is_some_and(|d| d <= Duration::from_millis(10_000)));
 }
@@ -190,11 +190,13 @@ fn budget_stops_retry_with_deadline_kind() -> TestResult {
     let out = run_with_retry(
       cfg(1, 2, 100),
       TimeoutBudget::new(Some(deadline), None, None),
-      &token,
+      Some(&token),
       || now.get(),
       || {
         attempt.set(attempt.get() + 1);
-        now.set(now.get() + Duration::from_millis(2));
+        // The injected clock jumps past the deadline before the failure is
+        // classified, so the loop observes a genuinely expired budget.
+        now.set(now.get() + Duration::from_millis(6));
         async {
           Err::<u32, _>(RetryFailure::new(
             RetryClass::TransientIo,
@@ -209,7 +211,7 @@ fn budget_stops_retry_with_deadline_kind() -> TestResult {
       _ => return Err(io::Error::other("expected the budget to stop retries").into()),
     }
     assert!(attempt.get() < 100);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -229,13 +231,13 @@ fn abort_cancels_the_backoff_sleep() -> TestResult {
     let out = run_with_retry(
       cfg(50, 50, 10),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || async { Err::<u32, _>(RetryFailure::new(RetryClass::StoreBusy, FlowError::Closed)) },
     )
     .await;
     assert!(matches!(out, Err(FlowError::Canceled)));
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -250,7 +252,7 @@ fn zero_attempt_budget_never_calls_op() -> TestResult {
     let out = run_with_retry(
       cfg(1, 2, 0),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
@@ -260,7 +262,7 @@ fn zero_attempt_budget_never_calls_op() -> TestResult {
     .await;
     assert!(matches!(out, Err(FlowError::RetryExhausted)));
     assert_eq!(attempt.get(), 0);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
@@ -275,7 +277,7 @@ fn undetermined_result_is_returned_without_replay() -> TestResult {
     let out = run_with_retry(
       cfg(1, 2, 8),
       TimeoutBudget::empty(),
-      &token,
+      Some(&token),
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
@@ -293,13 +295,13 @@ fn undetermined_result_is_returned_without_replay() -> TestResult {
       _ => return Err(io::Error::other("expected the undetermined write error").into()),
     }
     assert_eq!(attempt.get(), 1);
-    Ok::<(), FlowError>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
 
 #[test]
-fn jitter_spreads_retries_at_the_delay_ceiling() {
+fn jitter_spreads_retry_at_the_delay_ceiling() -> TestResult {
   let backoff = RetryBackoff::new(RetryCfg {
     base_delay: Duration::from_millis(100),
     max_delay: Duration::from_millis(100),
@@ -310,11 +312,12 @@ fn jitter_spreads_retries_at_the_delay_ceiling() {
   for _ in 0..64 {
     let delay = backoff
       .delay(RetryClass::StoreBusy, 8, None)
-      .expect("delay must exist");
+      .ok_or(io::Error::other("delay must exist"))?;
     assert!(delay <= Duration::from_millis(100));
     seen_lower |= delay < Duration::from_millis(100);
   }
   assert!(seen_lower, "jitter must survive the max_delay ceiling");
+  Ok(())
 }
 
 #[test]
@@ -342,7 +345,7 @@ fn server_is_busy_honors_the_reported_wait() {
 }
 
 #[test]
-fn retry_matrix_classifies_tikv9_recovery_classes() {
+fn retry_matrix_classifies_tikv9_recovery_class() {
   for class in [
     RetryClass::MaxTimestampNotSynced,
     RetryClass::ReadIndexNotReady,
@@ -356,7 +359,6 @@ fn retry_matrix_classifies_tikv9_recovery_classes() {
   assert!(!RetryClass::Fatal.is_retryable());
   // An undetermined write may already have committed; it is never replayed.
   assert!(!RetryClass::UndeterminedResult.is_retryable());
-  assert!(RetryClass::UndeterminedResult.needs_txn_status_check());
   // A store that rejects almost-full writes must not burn the retry budget.
   assert!(
     !RetryClass::DiskFull {
@@ -364,10 +366,6 @@ fn retry_matrix_classifies_tikv9_recovery_classes() {
     }
     .is_retryable()
   );
-  assert!(!RetryClass::DataIsNotReady.needs_txn_status_check());
-  assert!(RetryClass::DataIsNotReady.requires_leader());
-  assert!(RetryClass::ReadIndexNotReady.requires_leader());
-  assert!(!RetryClass::ServerIsBusy { backoff_ms: 1 }.requires_leader());
   let backoff = RetryBackoff::new(cfg(1, 1_000, 10));
   assert_eq!(backoff.delay(RetryClass::UndeterminedResult, 3, None), None);
   assert_eq!(

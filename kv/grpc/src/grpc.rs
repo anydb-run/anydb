@@ -9,6 +9,7 @@
 
 use std::{
   io::{Read, Write},
+  str::from_utf8,
   time::Instant,
 };
 
@@ -19,7 +20,7 @@ use flate2::{
   write::GzEncoder,
 };
 use hio::{
-  buf::{IoBufMut, LocalBuf, LocalBufMut},
+  buf::{AsyncReadRent, AsyncWriteRent, IoBufMut, LocalBuf, LocalBufMut},
   time::timeout_at,
 };
 use prost::{
@@ -41,20 +42,17 @@ const FLAG_IDENTITY: u8 = 0x00;
 /// gRPC frame flag for a compressed message.
 const FLAG_COMPRESSED: u8 = 0x01;
 
-/// Default gzip level used when compression is enabled.
-pub const DEFAULT_GZIP_LEVEL: u8 = 2;
-
-/// Default frame size at or above which outbound compression runs.
-pub const DEFAULT_GZIP_MIN_BYTE_CNT: usize = 1024;
-
 /// Default cap of one decompressed response frame: 64 MiB.
-pub const DEFAULT_MAX_DECODE_BYTE_CNT: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_DECODE_BYTE_CNT: usize = 64 * 1024 * 1024;
 
 /// Lowest gzip level accepted by `flate2`.
 const MIN_GZIP_LEVEL: u8 = 1;
 
 /// Highest gzip level accepted by `flate2`.
 const MAX_GZIP_LEVEL: u8 = 9;
+
+/// Largest value expressible in the eight-digit `grpc-timeout` field.
+const MAX_TIMEOUT_VALUE: u128 = 99_999_999;
 
 /// Outbound frame compression policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -72,12 +70,6 @@ pub enum GrpcCompression {
 }
 
 impl GrpcCompression {
-  /// gzip with the TiKV-recommended level and threshold.
-  pub const GZIP: Self = Self::Gzip {
-    level: DEFAULT_GZIP_LEVEL,
-    min_byte_cnt: DEFAULT_GZIP_MIN_BYTE_CNT,
-  };
-
   /// Builds a gzip policy, clamping `level` to the supported range.
   pub fn gzip(level: u8, min_byte_cnt: usize) -> Self {
     Self::Gzip {
@@ -110,7 +102,7 @@ impl Default for GrpcCompressionCfg {
 
 /// `grpc-encoding` value declared by the response stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum WireEncoding {
+pub(crate) enum WireEncoding {
   /// Frames are not compressed.
   #[default]
   Identity,
@@ -137,6 +129,33 @@ impl WireEncoding {
   }
 }
 
+/// Units of the `grpc-timeout` value, from finest to coarsest.
+const TIMEOUT_UNIT: [u8; 5] = *b"umSMH";
+
+/// Divisors converting each unit into the next coarser one.
+const TIMEOUT_DIVISOR: [u128; 4] = [1_000, 1_000, 60, 60];
+
+/// Formats one `grpc-timeout` value into a stack buffer.
+///
+/// The value is scaled to the coarsest unit whose integer part still fits the
+/// eight digits RFC 9110 allows for a gRPC timeout, and `itoa` writes the digits
+/// without allocating.
+fn format_timeout(deadline: Instant, now: Instant, buf: &mut [u8; 16]) -> &str {
+  let mut value = deadline.saturating_duration_since(now).as_micros().max(1);
+  let mut unit = 0usize;
+  while value > MAX_TIMEOUT_VALUE && unit + 1 < TIMEOUT_UNIT.len() {
+    value = value.div_ceil(TIMEOUT_DIVISOR[unit]);
+    unit += 1;
+  }
+  let value = u64::try_from(value.min(MAX_TIMEOUT_VALUE)).unwrap_or(99_999_999);
+  let mut ib = itoa::Buffer::new();
+  let text = ib.format(value);
+  let len = text.len();
+  buf[..len].copy_from_slice(text.as_bytes());
+  buf[len] = TIMEOUT_UNIT[unit];
+  from_utf8(&buf[..len + 1]).unwrap_or("1u")
+}
+
 /// One gRPC channel bound to a single HTTP/2 connection.
 pub struct GrpcChannel {
   conn: H2CoreConn,
@@ -150,16 +169,18 @@ impl GrpcChannel {
     })
   }
 
-  /// Wraps an existing HTTP/2 connection.
-  #[inline]
-  pub fn with_conn(conn: H2CoreConn) -> Self {
-    Self { conn }
-  }
-
-  /// Underlying HTTP/2 connection.
-  #[inline]
-  pub fn conn(&self) -> &H2CoreConn {
-    &self.conn
+  /// Wraps an already connected transport split into read and write halves.
+  ///
+  /// The pumps are spawned on the executor entered on this thread, so the call
+  /// must run inside a `hio` runtime.
+  pub fn from_split<Rx, Tx>(host: &str, rx: Rx, tx: Tx, cfg: H2Cfg) -> Result<Self, GrpcError>
+  where
+    Rx: AsyncReadRent + 'static,
+    Tx: AsyncWriteRent + 'static,
+  {
+    Ok(Self {
+      conn: H2CoreConn::from_split(host, rx, tx, cfg)?,
+    })
   }
 
   /// HTTP/2 configuration of the underlying connection.
@@ -168,9 +189,15 @@ impl GrpcChannel {
     self.conn.cfg()
   }
 
+  /// Whether the connection may still carry new streams.
+  #[inline]
+  pub fn is_usable(&self) -> bool {
+    self.conn.is_usable()
+  }
+
   /// Compression settings of the underlying connection.
   #[inline]
-  pub fn compression_cfg(&self) -> GrpcCompressionCfg {
+  pub(crate) fn compression_cfg(&self) -> GrpcCompressionCfg {
     self.conn.compression_cfg()
   }
 
@@ -190,7 +217,7 @@ impl GrpcChannel {
   }
 
   /// Sends one unary request with extra borrowed headers.
-  pub async fn unary_with<Req, Resp>(
+  async fn unary_with<Req, Resp>(
     &self,
     path: &str,
     req: &Req,
@@ -209,14 +236,12 @@ impl GrpcChannel {
     // executing a DAG or KV request after the client gave up.
     let mut header_li = Vec::with_capacity(extra_header_li.len() + 1);
     header_li.extend_from_slice(extra_header_li);
-    let timeout_val = budget.effective_deadline().map(|deadline| {
-      format!(
-        "{}u",
-        deadline.saturating_duration_since(now).as_micros().max(1)
-      )
-    });
-    if let Some(val) = &timeout_val {
-      header_li.push(("grpc-timeout", val.as_str()));
+    let mut timeout_buf = [0u8; 16];
+    if let Some(deadline) = budget.effective_deadline() {
+      header_li.push((
+        "grpc-timeout",
+        format_timeout(deadline, now, &mut timeout_buf),
+      ));
     }
     let inner = self.unary_inner(path, req, &header_li);
     match budget.effective_deadline() {
@@ -289,7 +314,7 @@ impl GrpcChannel {
       message: String::from("missing grpc-status"),
     });
     if status.code != STATUS_OK {
-      return Err(GrpcError::Status(status));
+      return Err(GrpcError::status(status));
     }
     let raw: &[u8] = if spilled {
       spill.as_slice()
@@ -359,8 +384,11 @@ fn frame_cap(body_len: usize) -> Result<usize, GrpcError> {
   Ok(total)
 }
 
-/// Encodes one message with its five-byte gRPC prefix.
-pub(crate) fn encode_msg<M: Message>(msg: &M) -> Result<LocalBuf, GrpcError> {
+/// Encodes one message into a prefixed buffer exactly once.
+///
+/// Both the identity and the compressed paths reuse this helper, so the
+/// payload is never encoded twice.
+fn encode_prefixed<M: Message>(msg: &M) -> Result<(LocalBufMut, usize), GrpcError> {
   let body_len = msg.encoded_len();
   let total = frame_cap(body_len)?;
   let mut out = LocalBufMut::with_shared_cap(total);
@@ -369,17 +397,27 @@ pub(crate) fn encode_msg<M: Message>(msg: &M) -> Result<LocalBuf, GrpcError> {
     let mut writer = ProstBuf { buf: &mut out };
     msg.encode(&mut writer)?;
   }
+  Ok((out, body_len))
+}
+
+/// Stamps the five-byte prefix of an already encoded identity frame.
+fn finish_identity(mut out: LocalBufMut, body_len: usize) -> Result<LocalBuf, GrpcError> {
   let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol("message too large"))?;
   out.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
   Ok(out.freeze())
 }
 
+/// Encodes one message with its five-byte gRPC prefix.
+pub(crate) fn encode_msg<M: Message>(msg: &M) -> Result<LocalBuf, GrpcError> {
+  let (out, body_len) = encode_prefixed(msg)?;
+  finish_identity(out, body_len)
+}
+
 /// Encodes one message, compressing frames at or above the configured size.
 ///
-/// The payload is encoded exactly once into a prefixed buffer. Compression
-/// writes into a pre-sized vector that keeps room for the five-byte prefix, and
-/// the unframed identity buffer is reused unchanged when gzip does not shrink
-/// the payload.
+/// Compression writes into a pre-sized vector that keeps room for the five-byte
+/// prefix, and the unframed identity buffer is reused unchanged when gzip does
+/// not shrink the payload.
 pub(crate) fn encode_msg_with<M: Message>(
   msg: &M,
   cfg: GrpcCompressionCfg,
@@ -391,19 +429,10 @@ pub(crate) fn encode_msg_with<M: Message>(
   else {
     return encode_msg(msg);
   };
-  let body_len = msg.encoded_len();
-  if body_len < min_byte_cnt {
+  if msg.encoded_len() < min_byte_cnt {
     return encode_msg(msg);
   }
-  let total = frame_cap(body_len)?;
-  let mut raw = LocalBufMut::with_shared_cap(total);
-  raw.put_slice(&[0u8; PREFIX_LEN]);
-  {
-    let mut writer = ProstBuf { buf: &mut raw };
-    msg.encode(&mut writer)?;
-  }
-  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol("message too large"))?;
-  raw.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
+  let (raw, body_len) = encode_prefixed(msg)?;
   let level = level.clamp(MIN_GZIP_LEVEL, MAX_GZIP_LEVEL);
   let mut compressed = Vec::with_capacity(PREFIX_LEN + body_len / 2);
   compressed.resize(PREFIX_LEN, 0);
@@ -416,7 +445,7 @@ pub(crate) fn encode_msg_with<M: Message>(
     .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
   let compressed_len = compressed.len() - PREFIX_LEN;
   if compressed_len >= body_len {
-    return Ok(raw.freeze());
+    return finish_identity(raw, body_len);
   }
   compressed[0] = FLAG_COMPRESSED;
   let sent = u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol("message too large"))?;
@@ -498,7 +527,7 @@ impl GrpcReceiver {
           if let Some(status) = status
             && status.code != STATUS_OK
           {
-            return Err(GrpcError::Status(status));
+            return Err(GrpcError::status(status));
           }
           return Err(GrpcError::Closed);
         }

@@ -40,21 +40,21 @@ struct PendingCmd {
 }
 
 /// Removes a `GenSlab` slot when the submit future is cancelled or dropped.
+///
+/// The flush task itself is deliberately left alone: a caller may disappear
+/// while the shared stream is half-way through a frame, and aborting the task
+/// there would truncate the `BatchCommands` stream for every other caller.
+/// `flush_queue` already skips slots that are no longer present and exits on
+/// its own once the queue drains.
 struct SlotGuard<'a> {
   slab: &'a RefCell<GenSlab<PendingCmd>>,
-  queue: &'a RefCell<FlushQueue>,
   key: Option<ReadyKey>,
 }
 
 impl<'a> SlotGuard<'a> {
-  fn new(
-    slab: &'a RefCell<GenSlab<PendingCmd>>,
-    queue: &'a RefCell<FlushQueue>,
-    key: ReadyKey,
-  ) -> Self {
+  fn new(slab: &'a RefCell<GenSlab<PendingCmd>>, key: ReadyKey) -> Self {
     Self {
       slab,
-      queue,
       key: Some(key),
     }
   }
@@ -69,14 +69,6 @@ impl Drop for SlotGuard<'_> {
   fn drop(&mut self) {
     if let Some(key) = self.key.take() {
       self.slab.borrow_mut().remove(key);
-      if self.slab.borrow().is_empty() {
-        let mut q = self.queue.borrow_mut();
-        q.queued_li.clear();
-        q.scheduled = false;
-        if let Some(task) = q.flush_task.take() {
-          task.abort();
-        }
-      }
     }
   }
 }
@@ -99,17 +91,23 @@ struct FlushQueue {
   dead: Rc<Cell<bool>>,
 }
 
-/// Fails every waiter of a coalesced frame with the failure that stopped it.
-///
-/// The first waiter keeps the exact error; the rest observe a closed stream
-/// because [`GrpcError`] is not cloneable.
-fn fail_pending_id_li(slab: &RefCell<GenSlab<PendingCmd>>, id_li: &[u64], first_err: GrpcError) {
+/// Fails every waiter of one coalesced frame with the failure that stopped it.
+fn fail_pending_id_li(slab: &RefCell<GenSlab<PendingCmd>>, id_li: &[u64], error: &GrpcError) {
   let mut table = slab.borrow_mut();
-  let mut err = Some(first_err);
   for &id in id_li {
     if let Some(pending) = table.remove(ReadyKey::decode(id)) {
-      let send_err = err.take().unwrap_or(GrpcError::Closed);
-      let _ = pending.tx.send(Err(send_err));
+      let _ = pending.tx.send(Err(error.clone()));
+    }
+  }
+}
+
+/// Fails every waiter, carrying the real transport error to all of them.
+fn fail_pending(slab: &RefCell<GenSlab<PendingCmd>>, error: &GrpcError) {
+  let mut table = slab.borrow_mut();
+  let key_li: Vec<ReadyKey> = table.iter().map(|(key, _)| key).collect();
+  for key in key_li {
+    if let Some(pending) = table.remove(key) {
+      let _ = pending.tx.send(Err(error.clone()));
     }
   }
 }
@@ -171,24 +169,34 @@ async fn flush_queue(queue: Rc<RefCell<FlushQueue>>) {
     let body = match encode_msg_with(&msg, compression) {
       Ok(body) => body,
       Err(err) => {
-        fail_pending_id_li(&slab, &msg.request_id_li, err);
+        fail_pending_id_li(&slab, &msg.request_id_li, &err);
         continue;
       }
     };
     if let Err(err) = sender.send_body(body).await {
       dead.set(true);
-      fail_pending_id_li(&slab, &msg.request_id_li, err);
+      fail_pending_id_li(&slab, &msg.request_id_li, &err);
+      // The shared stream cannot carry anything else: fail every queued
+      // command now instead of leaving its caller parked until its budget.
+      let rest: Vec<u64> = {
+        let mut q = queue.borrow_mut();
+        let rest = q.queued_li.iter().map(|cmd| cmd.id).collect();
+        q.queued_li.clear();
+        q.scheduled = false;
+        q.flush_task = None;
+        rest
+      };
+      fail_pending_id_li(&slab, &rest, &err);
+      break;
     }
   }
 }
 
 /// Persistent batch command multiplexer.
 pub struct BatchCmdMux {
-  sender: Rc<GrpcSender>,
   slab: Rc<RefCell<GenSlab<PendingCmd>>>,
   queue: Rc<RefCell<FlushQueue>>,
   feedback: Rc<Cell<Option<HealthFeedback>>>,
-  load: Rc<Cell<u64>>,
   dead: Rc<Cell<bool>>,
   pump: Option<JoinHandle<()>>,
 }
@@ -210,23 +218,19 @@ impl BatchCmdMux {
       dead: Rc::clone(&dead),
     }));
     let feedback = Rc::new(Cell::new(None));
-    let load = Rc::new(Cell::new(0));
     let pump = {
       let slab = Rc::clone(&slab);
       let feedback = Rc::clone(&feedback);
-      let load = Rc::clone(&load);
       let dead = Rc::clone(&dead);
       try_spawn_local_in(OLTP_GROUP, async move {
-        pump_loop(receiver, slab, feedback, load, dead).await;
+        pump_loop(receiver, slab, feedback, dead).await;
       })
       .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
     Ok(Self {
-      sender,
       slab,
       queue,
       feedback,
-      load,
       dead,
       pump: Some(pump),
     })
@@ -247,7 +251,7 @@ impl BatchCmdMux {
     }
     let (tx, rx) = oneshot::channel();
     let key = self.slab.borrow_mut().insert(PendingCmd { tx });
-    let mut guard = SlotGuard::new(&self.slab, &self.queue, key);
+    let mut guard = SlotGuard::new(&self.slab, key);
     let request_id = key.encode();
     let size = req.encoded_len();
     let need_spawn = {
@@ -266,11 +270,17 @@ impl BatchCmdMux {
     };
     if need_spawn {
       let queue = Rc::clone(&self.queue);
-      let Ok(handle) = try_spawn_local_in(OLTP_GROUP, flush_queue(queue)) else {
-        self.queue.borrow_mut().scheduled = false;
-        return Err(GrpcError::Protocol("no hio executor on this thread"));
-      };
-      self.queue.borrow_mut().flush_task = Some(handle);
+      match try_spawn_local_in(OLTP_GROUP, flush_queue(queue)) {
+        Ok(handle) => self.queue.borrow_mut().flush_task = Some(handle),
+        Err(_) => {
+          // Roll the enqueue back so a later submit does not flush a command
+          // whose slot the guard is about to remove.
+          let mut q = self.queue.borrow_mut();
+          q.queued_li.pop_back();
+          q.scheduled = false;
+          return Err(GrpcError::Protocol("no hio executor on this thread"));
+        }
+      }
     }
     let wait_fut = async { rx.await.map_err(|_| GrpcError::Closed)? };
     let outcome = match budget.effective_deadline() {
@@ -291,12 +301,6 @@ impl BatchCmdMux {
     Ok(resp)
   }
 
-  /// Number of requests still waiting for an answer.
-  #[inline]
-  pub fn pending_cnt(&self) -> usize {
-    self.slab.borrow().len()
-  }
-
   /// Whether the stream can still carry commands.
   #[inline]
   pub fn is_usable(&self) -> bool {
@@ -307,17 +311,6 @@ impl BatchCmdMux {
   #[inline]
   pub fn health_feedback(&self) -> Option<HealthFeedback> {
     self.feedback.get()
-  }
-
-  /// Latest gRPC CPU load reported by the store.
-  #[inline]
-  pub fn transport_layer_load(&self) -> u64 {
-    self.load.get()
-  }
-
-  /// Ends the request direction of the stream.
-  pub async fn close(&self) -> Result<(), GrpcError> {
-    self.sender.close_send().await
   }
 }
 
@@ -338,7 +331,6 @@ async fn pump_loop(
   mut receiver: GrpcReceiver,
   slab: Rc<RefCell<GenSlab<PendingCmd>>>,
   feedback: Rc<Cell<Option<HealthFeedback>>>,
-  load: Rc<Cell<u64>>,
   dead: Rc<Cell<bool>>,
 ) {
   loop {
@@ -346,28 +338,25 @@ async fn pump_loop(
       Ok(resp) => resp,
       Err(err) => {
         dead.set(true);
-        let mut table = slab.borrow_mut();
-        let key_li: Vec<ReadyKey> = table.iter().map(|(key, _)| key).collect();
-        let mut first = Some(err);
-        for key in key_li {
-          if let Some(pending) = table.remove(key) {
-            let send_err = first.take().unwrap_or(GrpcError::Closed);
-            let _ = pending.tx.send(Err(send_err));
-          }
-        }
+        fail_pending(&slab, &err);
         break;
       }
     };
     let BatchCommandsResponse {
       response_li,
       request_id_li,
-      transport_layer_load,
       health_feedback,
+      ..
     } = resp;
     if health_feedback.is_some() {
       feedback.set(health_feedback);
     }
-    load.set(transport_layer_load);
+    if request_id_li.len() != response_li.len() {
+      dead.set(true);
+      let err = GrpcError::Protocol("batch response count differs from request count");
+      fail_pending(&slab, &err);
+      break;
+    }
     let mut table = slab.borrow_mut();
     for (request_id, response) in request_id_li.into_iter().zip(response_li) {
       let key = ReadyKey::decode(request_id);

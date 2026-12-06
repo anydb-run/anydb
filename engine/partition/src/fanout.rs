@@ -49,7 +49,7 @@ impl FanoutBudget {
 
   /// Applies one TiKV health sample to the window.
   pub fn record_health(&self, slow_score: u32, rtt_us: u64) {
-    self.window.record_feedback(slow_score, rtt_us);
+    self.window.record_feedback(None, slow_score, rtt_us);
   }
 }
 
