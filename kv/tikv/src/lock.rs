@@ -13,7 +13,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TSO_LOGICAL_BITS, TimeoutBudget, TimeoutKind};
+use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind};
 use anydb_kv_proto::kvrpcpb::Action;
 use hio::time::sleep;
 use ihash::{HashMap, HashMapExt};
@@ -255,7 +255,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       }
       Err(_) => {
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        last_ts = last_ts.saturating_add(elapsed_ms << TSO_LOGICAL_BITS);
+        last_ts = last_ts.saturating_add(elapsed_ms << TSO_LOGICAL_BIT);
         last_ts
       }
     };
@@ -454,10 +454,10 @@ fn is_gone_response(resp: &CheckTxnStatusResp) -> bool {
 /// TiKV 9 does not zero `lock_ttl` on an expired async-commit lock, so expiry
 /// is `lock start physical + remaining ttl < current physical`.
 fn lock_expired_of(resp: &CheckTxnStatusResp, current_ts: u64) -> bool {
-  let current_phys = current_ts >> TSO_LOGICAL_BITS;
+  let current_phys = current_ts >> TSO_LOGICAL_BIT;
   match &resp.lock {
     Some(primary_lock) => {
-      let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BITS;
+      let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BIT;
       lock_phys.saturating_add(resp.lock_ttl) < current_phys
     }
     None => resp.lock_ttl == 0,

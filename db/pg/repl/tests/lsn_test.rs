@@ -40,7 +40,7 @@ fn keepalive_never_reaches_the_unflushed_transaction() {
 #[test]
 fn commit_time_uses_the_postgres_epoch() {
   let physical_milli = 1_700_000_000_000_u64;
-  let commit_ts = physical_milli << anydb_base::TSO_LOGICAL_BITS;
+  let commit_ts = physical_milli << anydb_base::TSO_LOGICAL_BIT;
   let micro = LsnTsoCodec::commit_time_micro(commit_ts);
   assert_eq!(micro, (physical_milli as i64) * 1_000 - PG_EPOCH_UNIX_MICRO);
 }
@@ -49,7 +49,7 @@ fn commit_time_uses_the_postgres_epoch() {
 fn pre_epoch_tso_clamps_commit_time_to_zero() {
   // The mock cluster starts its TSO physical clock at 1,000,000 ms, well
   // before 2000-01-01; PostgreSQL must still receive a non-negative time.
-  let commit_ts = 1_000_000_u64 << anydb_base::TSO_LOGICAL_BITS;
+  let commit_ts = 1_000_000_u64 << anydb_base::TSO_LOGICAL_BIT;
   assert_eq!(LsnTsoCodec::commit_time_micro(commit_ts), 0);
 }
 

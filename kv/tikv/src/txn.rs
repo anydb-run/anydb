@@ -10,7 +10,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{KeyspaceId, TSO_LOGICAL_BITS, TimeoutBudget, TimeoutKind};
+use anydb_base::{KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind};
 use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
 use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
 use enum_dispatch::enum_dispatch;
@@ -1180,7 +1180,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     // The async-commit upper bound must start from the transaction's current
     // lock timestamp, not from `start_ts`: a transaction that lived past the
     // offset would otherwise fall back to 2PC even though its lease is fresh.
-    let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BITS);
+    let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BIT);
     let min_commit_ts = if async_commit {
       lock_ts.saturating_add(1)
     } else {
@@ -1938,7 +1938,7 @@ impl MockTxn {
       (self.cluster.tso_one(), CommitKind::OnePc)
     } else if async_commit {
       let min_commit_ts = self.cluster.tso_one().max(lock_ts + 1);
-      let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BITS);
+      let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BIT);
       if min_commit_ts <= max_commit_ts {
         (min_commit_ts, CommitKind::AsyncCommit)
       } else {

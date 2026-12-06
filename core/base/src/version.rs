@@ -12,10 +12,10 @@ use crate::error::{Error, Result};
 pub(crate) const TSO_LEN: usize = size_of::<u64>();
 
 /// Number of low-order bits allocated to the logical counter inside a [`Tso`].
-pub const TSO_LOGICAL_BITS: u32 = 18;
+pub const TSO_LOGICAL_BIT: u32 = 18;
 
 /// Bitmask extracting the 18-bit logical counter from a [`Tso`].
-pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BITS) - 1;
+pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
 
 /// Monotonic 64-bit TiKV Timestamp Oracle (TSO) assigned by PD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -38,10 +38,10 @@ impl Tso {
     if logical > TSO_LOGICAL_MASK {
       return Err(Error::Tso("logical component exceeds 18 bits"));
     }
-    if physical_ms > (u64::MAX >> TSO_LOGICAL_BITS) {
+    if physical_ms > (u64::MAX >> TSO_LOGICAL_BIT) {
       return Err(Error::Tso("physical component overflows 46 bits"));
     }
-    Ok(Self((physical_ms << TSO_LOGICAL_BITS) | logical))
+    Ok(Self((physical_ms << TSO_LOGICAL_BIT) | logical))
   }
 
   /// Returns the raw 64-bit TSO value.

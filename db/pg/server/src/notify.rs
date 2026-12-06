@@ -18,7 +18,7 @@
 use core::{future::Future, mem::take, str::from_utf8};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, KeyBound, KeyRange, TSO_LOGICAL_BITS, TenantId, Tso, strinc};
+use anydb_base::{DatabaseId, KeyBound, KeyRange, TSO_LOGICAL_BIT, TenantId, Tso, strinc};
 use anydb_catalog::SYS_NOTIFY_LOG;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline};
 use anydb_engine_spi::ChangeOp;
@@ -268,7 +268,7 @@ impl NotifyBuffer {
 /// Physical-millisecond part of a TSO.
 #[inline]
 pub const fn tso_physical_ms(tso: u64) -> u64 {
-  tso >> TSO_LOGICAL_BITS
+  tso >> TSO_LOGICAL_BIT
 }
 
 /// Time bucket owning `tso`.
