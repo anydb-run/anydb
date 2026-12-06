@@ -31,7 +31,8 @@ pub fn elide_conjunct(plan: &mut PlanIr, node_id: PlanId, covered_li: &[ExprId])
       Some(PlanNode::Filter { pred, .. }) => Some(*pred),
       Some(PlanNode::Scan(scan)) => scan.filter,
       Some(PlanNode::IndexScan(scan)) => scan.filter,
-      _ => None,
+      Some(_) => return Err(Error::InvalidPlan("elide target has no scan predicate")),
+      None => return Err(Error::InvalidPlan("elide target is missing")),
     }
   };
   let Some(root) = root_opt else {

@@ -170,18 +170,56 @@ pub fn reorder(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> Option<JoinPlan> {
   }
 }
 
+/// One DP candidate stored in the arena.
+struct DpNode {
+  kind: JoinKindPlan,
+  rel: Option<usize>,
+  left: Option<usize>,
+  right: Option<usize>,
+  cost: f64,
+  row_cnt: f64,
+  algorithm: ReorderAlgorithm,
+  runtime_filter: Option<RuntimeFilterHint>,
+}
+
+impl DpNode {
+  fn leaf(index: usize, stat: RelStat) -> Self {
+    Self {
+      kind: JoinKindPlan::NestedLoopJoin,
+      rel: Some(index),
+      left: None,
+      right: None,
+      cost: stat.row_cnt.max(1.0),
+      row_cnt: stat.row_cnt.max(1.0),
+      algorithm: ReorderAlgorithm::DynamicProgramming,
+      runtime_filter: None,
+    }
+  }
+}
+
+/// Best split recorded for one relation subset.
+struct BestSplit {
+  left: usize,
+  right: usize,
+  kind: JoinKindPlan,
+  selectivity: f64,
+  has_equi: bool,
+  key_type: SqlType,
+  build_row_cnt: f64,
+  cost: f64,
+  row_cnt: f64,
+}
+
 fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
   let n = rel_li.len();
   let full = (1usize << n) - 1;
-  let mut plan_li: Vec<Option<JoinPlan>> = vec![None; 1 << n];
+  let mut arena: Vec<DpNode> = Vec::with_capacity(2 * n);
+  let mut plan_li: Vec<Option<usize>> = vec![None; 1 << n];
   let mut ordered: Vec<bool> = vec![false; 1 << n];
   for (index, stat) in rel_li.iter().enumerate() {
     let mask = 1usize << index;
-    plan_li[mask] = Some(JoinPlan::leaf(
-      index,
-      *stat,
-      ReorderAlgorithm::DynamicProgramming,
-    ));
+    plan_li[mask] = Some(arena.len());
+    arena.push(DpNode::leaf(index, *stat));
     ordered[mask] = stat.ordered;
   }
   for count in 2..=n {
@@ -189,7 +227,7 @@ fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       if mask.count_ones() as usize != count {
         continue;
       }
-      let mut best: Option<(JoinPlan, bool)> = None;
+      let mut best: Option<BestSplit> = None;
       let mut sub = (mask - 1) & mask;
       while sub > 0 {
         let other = mask ^ sub;
@@ -197,12 +235,13 @@ fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
           sub = (sub - 1) & mask;
           continue;
         }
-        if let (Some(left), Some(right)) = (plan_li[sub].as_ref(), plan_li[other].as_ref())
-          && let Some((selectivity, equi, key_type)) = edges_between(edge_li, sub, other)
+        if let (Some(&left_idx), Some(&right_idx)) =
+          (plan_li[sub].as_ref(), plan_li[other].as_ref())
+          && let Some((selectivity, has_equi, key_type)) = edges_between(edge_li, sub, other)
         {
-          let left_ordered = ordered[sub];
-          let right_ordered = ordered[other];
-          let kind = join_kind(equi, left_ordered, right_ordered);
+          let left = &arena[left_idx];
+          let right = &arena[right_idx];
+          let kind = join_kind(has_equi, ordered[sub], ordered[other]);
           // Build the hash table on the smaller input.
           let (build, probe) = if left.row_cnt <= right.row_cnt {
             (left, right)
@@ -212,40 +251,122 @@ fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
           let row_cnt = (left.row_cnt * right.row_cnt * selectivity).max(1.0);
           let cost =
             left.cost + right.cost + join_cost(kind, build.row_cnt, probe.row_cnt, row_cnt);
-          let build_row_cnt = build.row_cnt;
-          let hint_edge = JoinEdge::new_typed(0, 0, selectivity, equi, key_type);
-          let candidate = JoinPlan {
+          let candidate = BestSplit {
+            left: left_idx,
+            right: right_idx,
             kind,
-            rel: None,
-            left: Some(Box::new(left.clone())),
-            right: Some(Box::new(right.clone())),
+            selectivity,
+            has_equi,
+            key_type,
+            build_row_cnt: build.row_cnt,
             cost,
             row_cnt,
-            algorithm: ReorderAlgorithm::DynamicProgramming,
-            runtime_filter: hash_join_hint(kind, Some(&hint_edge), build_row_cnt),
           };
-          if best
-            .as_ref()
-            .is_none_or(|(best, _)| candidate.cost < best.cost)
-          {
-            // Only a merge join preserves the input ordering.
-            best = Some((candidate, kind == JoinKindPlan::MergeJoin));
+          if best.as_ref().is_none_or(|best| candidate.cost < best.cost) {
+            best = Some(candidate);
           }
         }
         sub = (sub - 1) & mask;
       }
-      if let Some((best, is_ordered)) = best {
-        ordered[mask] = is_ordered;
-        plan_li[mask] = Some(best);
-      }
+      // A disconnected graph has no connected split; join the lowest bit as a
+      // cross product so every subset stays enumerable without falling back to
+      // a greedy re-plan.
+      let node = best.map_or_else(
+        || cross_split(mask, &plan_li, &arena),
+        |best| {
+          let hint_edge = JoinEdge::new_typed(0, 0, best.selectivity, best.has_equi, best.key_type);
+          let ordered = best.kind == JoinKindPlan::MergeJoin;
+          let node = DpNode {
+            kind: best.kind,
+            rel: None,
+            left: Some(best.left),
+            right: Some(best.right),
+            cost: best.cost,
+            row_cnt: best.row_cnt,
+            algorithm: ReorderAlgorithm::DynamicProgramming,
+            runtime_filter: hash_join_hint(best.kind, Some(&hint_edge), best.build_row_cnt),
+          };
+          (node, ordered)
+        },
+      );
+      let (node, is_ordered) = node;
+      plan_li[mask] = Some(arena.len());
+      arena.push(node);
+      ordered[mask] = is_ordered;
     }
   }
-  plan_li[full]
-    .clone()
-    .unwrap_or_else(|| greedy(rel_li, edge_li))
+  plan_li[full].map_or_else(
+    || greedy(rel_li, edge_li),
+    |index| materialize(&arena, index),
+  )
+}
+
+/// Builds a cross-product node for a disconnected subset.
+fn cross_split(mask: usize, plan_li: &[Option<usize>], arena: &[DpNode]) -> (DpNode, bool) {
+  let bit = mask & mask.wrapping_neg();
+  let rest = mask ^ bit;
+  let (Some(&left_idx), Some(&right_idx)) = (plan_li[rest].as_ref(), plan_li[bit].as_ref()) else {
+    // Every proper subset is planned before its superset, so this cannot
+    // happen; keep the DP total instead of panicking.
+    return (
+      DpNode {
+        kind: JoinKindPlan::NestedLoopJoin,
+        rel: None,
+        left: None,
+        right: None,
+        cost: 0.0,
+        row_cnt: 1.0,
+        algorithm: ReorderAlgorithm::DynamicProgramming,
+        runtime_filter: None,
+      },
+      false,
+    );
+  };
+  let left = &arena[left_idx];
+  let right = &arena[right_idx];
+  let row_cnt = (left.row_cnt * right.row_cnt).max(1.0);
+  let cost = left.cost
+    + right.cost
+    + join_cost(
+      JoinKindPlan::NestedLoopJoin,
+      left.row_cnt,
+      right.row_cnt,
+      row_cnt,
+    );
+  (
+    DpNode {
+      kind: JoinKindPlan::NestedLoopJoin,
+      rel: None,
+      left: Some(left_idx),
+      right: Some(right_idx),
+      cost,
+      row_cnt,
+      algorithm: ReorderAlgorithm::DynamicProgramming,
+      runtime_filter: None,
+    },
+    false,
+  )
+}
+
+/// Rebuilds the public join tree from the DP arena once.
+fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
+  let node = &arena[index];
+  JoinPlan {
+    kind: node.kind,
+    rel: node.rel,
+    left: node.left.map(|child| Box::new(materialize(arena, child))),
+    right: node.right.map(|child| Box::new(materialize(arena, child))),
+    cost: node.cost,
+    row_cnt: node.row_cnt,
+    algorithm: node.algorithm,
+    runtime_filter: node.runtime_filter.clone(),
+  }
 }
 
 /// Combined selectivity and equality flag of every edge between two subsets.
+///
+/// Any equality edge keeps the join hashable; non-equality edges become a
+/// residual predicate instead of forcing a nested-loop join.
 fn edges_between(
   edge_li: &[JoinEdge],
   left_mask: usize,
@@ -253,7 +374,7 @@ fn edges_between(
 ) -> Option<(f64, bool, SqlType)> {
   let mut selectivity = 1.0_f64;
   let mut found = false;
-  let mut equi = true;
+  let mut has_equi = false;
   let mut key_type = SqlType::Int8;
   for edge in edge_li {
     let crosses = (contains(left_mask, edge.left) && contains(right_mask, edge.right))
@@ -261,14 +382,14 @@ fn edges_between(
     if !crosses {
       continue;
     }
-    if !found {
+    if !found && edge.equi {
       key_type = edge.key_type;
     }
     found = true;
+    has_equi |= edge.equi;
     selectivity *= edge.selectivity.clamp(1e-9, 1.0);
-    equi &= edge.equi;
   }
-  found.then_some((selectivity, equi, key_type))
+  found.then_some((selectivity, has_equi, key_type))
 }
 
 fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
@@ -297,9 +418,9 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
         continue;
       }
       seen[next] = true;
-      let (selectivity, equi, key_type) = greedy_edge_stats(edge_li, &used, next);
+      let (selectivity, has_equi, key_type) = greedy_edge_stats(edge_li, &used, next);
       let next_ordered = rel_li.get(next).is_some_and(|stat| stat.ordered);
-      let kind = join_kind(equi, plan_ordered(&plan, rel_li), next_ordered);
+      let kind = join_kind(has_equi, plan_ordered(&plan, rel_li), next_ordered);
       let next_row_cnt = rel_li.get(next).map_or(1.0, |stat| stat.row_cnt);
       let row_cnt = (plan.row_cnt * next_row_cnt * selectivity).max(1.0);
       let (build, probe) = if plan.row_cnt <= next_row_cnt {
@@ -373,7 +494,7 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
 /// Combined selectivity of every edge between the used set and `next`.
 fn greedy_edge_stats(edge_li: &[JoinEdge], used: &[bool], next: usize) -> (f64, bool, SqlType) {
   let mut selectivity = 1.0_f64;
-  let mut equi = true;
+  let mut has_equi = false;
   let mut key_type = SqlType::Int8;
   let mut found = false;
   for edge in edge_li {
@@ -382,14 +503,14 @@ fn greedy_edge_stats(edge_li: &[JoinEdge], used: &[bool], next: usize) -> (f64, 
     if !touches {
       continue;
     }
-    if !found {
+    if !found && edge.equi {
       key_type = edge.key_type;
     }
     found = true;
+    has_equi |= edge.equi;
     selectivity *= edge.selectivity.clamp(1e-9, 1.0);
-    equi &= edge.equi;
   }
-  (selectivity, equi, key_type)
+  (selectivity, has_equi, key_type)
 }
 
 fn plan_ordered(plan: &JoinPlan, rel_li: &[RelStat]) -> bool {
@@ -409,8 +530,8 @@ fn contains(mask: usize, index: usize) -> bool {
   mask & (1usize << index) != 0
 }
 
-fn join_kind(equi: bool, left_ordered: bool, right_ordered: bool) -> JoinKindPlan {
-  if !equi {
+fn join_kind(has_equi: bool, left_ordered: bool, right_ordered: bool) -> JoinKindPlan {
+  if !has_equi {
     return JoinKindPlan::NestedLoopJoin;
   }
   // A merge join needs both inputs sorted on the join key.

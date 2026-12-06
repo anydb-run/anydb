@@ -226,11 +226,11 @@ impl Error {
       Self::Parse(diag) => diag.sqlstate,
       Self::Ir(error) => match error {
         AnydbSqlIrError::EmptyInput
-        | AnydbSqlIrError::Unsupported(_)
         | AnydbSqlIrError::Syntax { .. }
         | AnydbSqlIrError::InvalidIdent(_)
-        | AnydbSqlIrError::InvalidLiteral(_)
-        | AnydbSqlIrError::DepthLimitExceeded => SQLSTATE_SYNTAX_ERROR,
+        | AnydbSqlIrError::InvalidLiteral(_) => SQLSTATE_SYNTAX_ERROR,
+        AnydbSqlIrError::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+        AnydbSqlIrError::DepthLimitExceeded => SQLSTATE_STACK_DEPTH_EXCEEDED,
       },
       Self::Catalog(error) => error.sqlstate(),
       Self::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,

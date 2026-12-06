@@ -1,6 +1,6 @@
 //! Post-order walk accumulator shared by the splitter methods.
 
-use anydb_base::SqlType;
+use anydb_base::{ScopeId, SqlType, TierPolicy};
 use anydb_expr::ExprId;
 
 use crate::ir::{AggregateNode, IndexScanNode, PlanId, ScanNode, SortKey, WindowNode};
@@ -11,6 +11,10 @@ pub(crate) struct WalkState {
   pub(crate) index: Option<Box<IndexScanNode>>,
   /// Plan node id of the chosen scan, if any.
   pub(crate) scan_id: Option<PlanId>,
+  /// Mode A scope propagated from the scan subtree, including joins.
+  pub(crate) scope_id: Option<ScopeId>,
+  /// Tier placement propagated from the scan subtree, including joins.
+  pub(crate) tier_policy: Option<TierPolicy>,
   pub(crate) agg: Option<AggregateNode>,
   pub(crate) window: Option<WindowNode>,
   pub(crate) window_k: Option<u64>,
@@ -30,6 +34,8 @@ pub(crate) struct WalkState {
   pub(crate) offset_non_const: bool,
   pub(crate) limit_non_const: bool,
   pub(crate) project_cnt: u32,
+  /// Whether the outermost projection reads scan columns directly.
+  pub(crate) project_direct: bool,
   pub(crate) project_item_li: Vec<ExprId>,
   pub(crate) key_slot: Option<u32>,
   pub(crate) has_join: bool,

@@ -98,6 +98,8 @@ pub enum PartialAggKind {
   VarSamp,
   /// Any other pushable aggregate.
   Plain(AggFunc),
+  /// Several distinct plain aggregate families merged by one local pass.
+  PlainList,
 }
 
 impl PartialAggKind {
@@ -110,7 +112,7 @@ impl PartialAggKind {
         PartialColumn::Sum,
         PartialColumn::Variance,
       ],
-      Self::Plain(_) => &[PartialColumn::Sum],
+      Self::Plain(_) | Self::PlainList => &[PartialColumn::Sum],
     }
   }
 }

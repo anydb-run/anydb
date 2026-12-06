@@ -78,8 +78,11 @@ impl Histogram {
     };
     let count = self.count_li.get(index).copied().unwrap_or(0) as f64;
     let high = self.bound_li[index];
+    // The histogram stores only upper bounds. Bucket zero has no stored lower
+    // bound, so treat it as a point mass at its upper bound instead of
+    // spreading it over an infinite width.
     let low = if index == 0 {
-      f64::NEG_INFINITY
+      high
     } else {
       self.bound_li[index - 1]
     };
@@ -109,8 +112,10 @@ impl Histogram {
     let mut hit = 0.0_f64;
     for (index, (bucket_high, count)) in self.bound_li.iter().zip(self.count_li.iter()).enumerate()
     {
+      // Bucket zero is a point mass at its upper bound; later buckets span
+      // from the previous upper bound.
       let bucket_low = if index == 0 {
-        f64::NEG_INFINITY
+        *bucket_high
       } else {
         self.bound_li[index - 1]
       };
@@ -120,7 +125,7 @@ impl Histogram {
       let width = bucket_high - bucket_low;
       let overlap = (high.min(*bucket_high) - low.max(bucket_low)).max(0.0);
       let fraction = if width.is_finite() && width > 0.0 {
-        ((overlap + 1.0) / (width + 1.0)).clamp(0.0, 1.0)
+        (overlap / width).clamp(0.0, 1.0)
       } else {
         1.0
       };
@@ -201,6 +206,13 @@ impl CountMinSketch {
   }
 }
 
+/// Canonical byte key of one float value.
+///
+/// `-0.0` compares equal to `0.0`, so both must hash to the same counter row.
+fn cms_key(value: f64) -> [u8; 8] {
+  (value + 0.0).to_be_bytes()
+}
+
 /// Largest decimal precision TiKV 9 `MyDecimal` represents.
 const MAX_TIKV_NUMERIC_PREC: u16 = 38;
 /// Largest decimal scale TiKV 9 `MyDecimal` represents.
@@ -239,7 +251,7 @@ impl ColumnStat {
     let mut ndv = 0u64;
     let mut prev: Option<f64> = None;
     for value in &sample {
-      sketch.add(&value.to_be_bytes(), 1);
+      sketch.add(&cms_key(*value), 1);
       // `-0.0 == 0.0`, so a plain comparison folds both signed zeros.
       if prev.is_none_or(|prev| prev != *value) {
         ndv = ndv.saturating_add(1);
@@ -271,7 +283,7 @@ impl ColumnStat {
         .histogram
         .as_ref()
         .map_or(self.ndv, |histogram| histogram.total.max(1));
-      let hits = sketch.estimate(&value.to_be_bytes()) as f64;
+      let hits = sketch.estimate(&cms_key(value)) as f64;
       if hits > 0.0 {
         hits / sample_cnt as f64
       } else {

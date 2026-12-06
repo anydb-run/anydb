@@ -1,0 +1,70 @@
+//! Statistics bounds and join enumeration regressions.
+
+use anydb_base::SqlType;
+use anydb_plan::opt::{
+  ColumnStat, Histogram, JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder,
+};
+
+fn has_nested_loop(plan: &JoinPlan) -> bool {
+  plan.kind == JoinKindPlan::NestedLoopJoin
+    || plan.left.as_deref().is_some_and(has_nested_loop)
+    || plan.right.as_deref().is_some_and(has_nested_loop)
+}
+
+#[test]
+fn unbounded_histogram_ranges_stay_finite() {
+  let sample_li = vec![1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 9.0];
+  let histogram = Histogram::equi_height(sample_li, 4);
+  let below = histogram.selectivity_range(None, Some(5.0));
+  assert!(below.is_finite(), "unbounded lower edge must not yield NaN");
+  assert!(below > 0.5 && below <= 1.0, "selectivity={below}");
+  assert_eq!(histogram.selectivity_range(Some(100.0), Some(200.0)), 0.0);
+  assert_eq!(histogram.selectivity_range(Some(-100.0), Some(0.0)), 0.0);
+  // Bucket zero is a point mass at its upper bound, so an equality band at
+  // that bound still contributes.
+  assert!(histogram.selectivity_range(Some(1.0), Some(1.0)) > 0.0);
+}
+
+#[test]
+fn count_min_sketch_folds_signed_zero() {
+  let stat = ColumnStat::from_sample(SqlType::Float8, &[-0.0, -0.0, 1.0], 3, 2);
+  let positive = stat.selectivity_eq(0.0);
+  let negative = stat.selectivity_eq(-0.0);
+  assert!(positive > 0.0);
+  assert!(
+    (positive - negative).abs() < 1e-12,
+    "0.0 and -0.0 must share one CMS row"
+  );
+}
+
+#[test]
+fn mixed_conditions_keep_a_hash_join() {
+  let rel_li = [
+    RelStat::new(1_000.0, 100, false),
+    RelStat::new(10.0, 10, false),
+  ];
+  let edge_li = [
+    JoinEdge::new(0, 1, 0.01, true),
+    JoinEdge::new(0, 1, 0.2, false),
+  ];
+  let plan = reorder(&rel_li, &edge_li).expect("join plan");
+  assert_eq!(plan.kind, JoinKindPlan::HashJoin);
+  assert_eq!(plan.leaf_cnt(), 2);
+}
+
+#[test]
+fn disconnected_graphs_stay_on_the_dynamic_programming_path() {
+  let rel_li = [
+    RelStat::new(10.0, 10, false),
+    RelStat::new(20.0, 20, false),
+    RelStat::new(30.0, 30, false),
+  ];
+  let edge_li = [JoinEdge::new(0, 1, 0.01, true)];
+  let plan = reorder(&rel_li, &edge_li).expect("join plan");
+  assert_eq!(plan.algorithm, ReorderAlgorithm::DynamicProgramming);
+  assert_eq!(plan.leaf_cnt(), 3);
+  assert!(
+    has_nested_loop(&plan),
+    "the unconnected relation needs a cross-product node"
+  );
+}

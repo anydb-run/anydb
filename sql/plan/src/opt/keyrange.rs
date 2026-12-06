@@ -238,7 +238,13 @@ fn combine(and: bool, left: Option<RangeOut>, right: Option<RangeOut>) -> Option
       full: left.full && right.full,
       leaf_cnt: left.leaf_cnt.saturating_add(right.leaf_cnt),
     }),
-    (true, Some(one), None) | (true, None, Some(one)) => Some(one),
+    // An `AND` branch that is not SARGable still keeps the ranges of the
+    // SARGable branch, but the predicate as a whole is not fully captured, so
+    // the caller must retain the original filter.
+    (true, Some(mut one), None) | (true, None, Some(mut one)) => {
+      one.full = false;
+      Some(one)
+    }
     (true, None, None) => None,
     (false, Some(left), Some(right)) => {
       let leaf_cnt = left.leaf_cnt.saturating_add(right.leaf_cnt);
@@ -270,26 +276,39 @@ fn leaf_range(
   let ExprNode::Binary { op, left, right } = node else {
     return Ok(None);
   };
-  let Some(range) = comparison_range(plan, *op, *left, *right, key_slot, scope_id)? else {
+  let Some((range, full)) = comparison_range(plan, *op, *left, *right, key_slot, scope_id)? else {
     return Ok(None);
   };
   Ok(Some(RangeOut {
     range_li: vec![range],
-    full: true,
+    full,
     leaf_cnt: 1,
   }))
 }
 
+/// Intersects two sorted, normalized range lists with a linear two-pointer
+/// merge.
+///
+/// Both inputs must already satisfy [`normalize`]'s postcondition: ascending
+/// lower bounds with no overlapping ranges. The intersection then consumes
+/// one endpoint per step instead of comparing every pair.
 pub fn intersect_list(left: &[KeyRange], right: &[KeyRange]) -> Vec<KeyRange> {
   let mut out = Vec::new();
-  for left in left {
-    for right in right {
-      if let Some(range) = intersect_range(left, right) {
-        out.push(range);
+  let (mut left_pos, mut right_pos) = (0usize, 0usize);
+  while let (Some(left_range), Some(right_range)) = (left.get(left_pos), right.get(right_pos)) {
+    if let Some(range) = intersect_range(left_range, right_range) {
+      out.push(range);
+    }
+    match upper_cmp(&left_range.end, &right_range.end) {
+      Ordering::Less => left_pos += 1,
+      Ordering::Greater => right_pos += 1,
+      Ordering::Equal => {
+        left_pos += 1;
+        right_pos += 1;
       }
     }
   }
-  normalize(out)
+  out
 }
 
 fn intersect_range(left: &KeyRange, right: &KeyRange) -> Option<KeyRange> {
@@ -306,7 +325,7 @@ fn comparison_range(
   right: ExprId,
   key_slot: u32,
   scope_id: Option<ScopeId>,
-) -> Result<Option<KeyRange>> {
+) -> Result<Option<(KeyRange, bool)>> {
   let (op, column, literal) = if is_column(plan, left, key_slot) {
     (op, left, right)
   } else if is_column(plan, right, key_slot) {
@@ -321,21 +340,42 @@ fn comparison_range(
   let Some(begin) = encode_value(scope_id, col_ty, &value)? else {
     return Ok(None);
   };
-  let range = match op {
+  let (range, full) = match op {
     BinaryOp::Eq => match next_key(&begin) {
-      Some(end) => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end)),
-      None => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
+      Some(end) => (
+        KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end)),
+        true,
+      ),
+      None => (
+        KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
+        true,
+      ),
     },
-    BinaryOp::Lt => KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(begin)),
+    BinaryOp::Lt => (
+      KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(begin)),
+      true,
+    ),
     BinaryOp::Le => match next_key(&begin) {
-      Some(end) => KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(end)),
-      None => KeyRange::all(),
+      Some(end) => (
+        KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(end)),
+        true,
+      ),
+      None => (KeyRange::all(), true),
     },
     BinaryOp::Gt => match next_key(&begin) {
-      Some(start) => KeyRange::with_bound(KeyBound::Included(start), KeyBound::Unbounded),
-      None => KeyRange::with_bound(KeyBound::Included(begin.clone()), KeyBound::Excluded(begin)),
+      Some(start) => (
+        KeyRange::with_bound(KeyBound::Included(start), KeyBound::Unbounded),
+        true,
+      ),
+      None => (
+        KeyRange::with_bound(KeyBound::Included(begin.clone()), KeyBound::Excluded(begin)),
+        true,
+      ),
     },
-    BinaryOp::Ge => KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
+    BinaryOp::Ge => (
+      KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
+      true,
+    ),
     BinaryOp::Like => {
       if !is_text_type(col_ty) {
         return Ok(None);
@@ -343,7 +383,7 @@ fn comparison_range(
       let Some(pattern) = value.as_text() else {
         return Ok(None);
       };
-      let Some(prefix) = like_prefix(pattern) else {
+      let Some((prefix, exact)) = like_prefix(pattern) else {
         return Ok(None);
       };
       let prefix_value = RangeValue::Bytes(Vec::from(prefix.as_bytes()));
@@ -356,23 +396,51 @@ fn comparison_range(
           .flatten()
       });
       let end = end.map_or(KeyBound::Unbounded, KeyBound::Excluded);
-      KeyRange::with_bound(KeyBound::Included(lower), end)
+      (KeyRange::with_bound(KeyBound::Included(lower), end), exact)
     }
     _ => return Ok(None),
   };
-  Ok(match scope_id {
-    Some(scope) => clamp_range(&range, scope),
-    None => Some(range),
-  })
+  let Some(range) = bind_scope(range, scope_id) else {
+    // The literal lies outside the scan scope: the predicate can never match,
+    // so an empty range prunes the whole scan.
+    return Ok(Some((
+      KeyRange::with_bound(
+        KeyBound::Included(Vec::new()),
+        KeyBound::Excluded(Vec::new()),
+      ),
+      full,
+    )));
+  };
+  Ok(Some((range, full)))
 }
 
-/// Extracts the literal prefix of a `LIKE` pattern, rejecting escapes.
-fn like_prefix(pattern: &str) -> Option<&str> {
+/// Restricts one range to the Mode A scope and reports an empty intersection.
+fn bind_scope(range: KeyRange, scope_id: Option<ScopeId>) -> Option<KeyRange> {
+  match scope_id {
+    Some(scope) => clamp_range(&range, scope),
+    None => Some(range),
+  }
+}
+
+/// Extracts the literal prefix of a `LIKE` pattern and whether the resulting
+/// range describes the pattern exactly.
+///
+/// A trailing `%` after the literal prefix is the only wildcard form whose
+/// key range is exact; any other wildcard position only bounds a superset, so
+/// the caller must keep the original predicate.
+fn like_prefix(pattern: &str) -> Option<(&str, bool)> {
   if pattern.contains('\\') {
     return None;
   }
   let end = pattern.find(['%', '_']).unwrap_or(pattern.len());
-  (end > 0).then_some(&pattern[..end])
+  if end == 0 {
+    return None;
+  }
+  // Only a single trailing `%` makes the prefix range exactly the match set.
+  // A literal without wildcards still admits longer keys in `[p, p++)`, so it
+  // bounds a superset and the filter must stay.
+  let exact = end + 1 == pattern.len() && pattern.as_bytes()[end] == b'%';
+  Some((&pattern[..end], exact))
 }
 
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {
@@ -452,20 +520,84 @@ fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
   }
 }
 
-/// Converts a literal through a cast only when the key encoding is unchanged.
+/// Converts a literal through a cast only when the resulting value and key
+/// encoding stay exact.
+///
+/// A narrowing integer cast that overflows and a cast that reinterprets the
+/// bytes both return `None`, so the predicate stays unpruned rather than
+/// pruning with a value the column can never hold.
 fn cast_value(value: RangeValue, to: SqlType) -> Option<RangeValue> {
   match (value, to) {
-    (RangeValue::Int(value), ty) if is_int_type(ty) => Some(RangeValue::Int(value)),
-    (RangeValue::Uint(value), ty) if is_uint_type(ty) => Some(RangeValue::Uint(value)),
-    (RangeValue::Int(value), ty) if is_uint_type(ty) => {
-      u128::try_from(value).ok().map(RangeValue::Uint)
+    (RangeValue::Int(value), ty) if is_int_type(ty) => {
+      signed_fits(ty, value).then_some(RangeValue::Int(value))
     }
+    (RangeValue::Uint(value), ty) if is_uint_type(ty) => {
+      unsigned_fits(ty, value).then_some(RangeValue::Uint(value))
+    }
+    (RangeValue::Int(value), ty) if is_uint_type(ty) => u128::try_from(value)
+      .ok()
+      .filter(|value| unsigned_fits(ty, *value))
+      .map(RangeValue::Uint),
     (RangeValue::Uint(value), ty) if is_int_type(ty) => {
-      i128::try_from(value).ok().map(RangeValue::Int)
+      unsigned_fits_signed(ty, value).then_some(RangeValue::Int(value as i128))
     }
     (RangeValue::Bytes(value), ty) if is_text_type(ty) => Some(RangeValue::Bytes(value)),
+    (RangeValue::Int(value), SqlType::Int128) => Some(RangeValue::Int(value)),
+    (RangeValue::Uint(value), SqlType::Int128) => i128::try_from(value).ok().map(RangeValue::Int),
+    (RangeValue::Int(value), SqlType::Uint128) => u128::try_from(value).ok().map(RangeValue::Uint),
+    (RangeValue::Uint(value), SqlType::Uint128) => Some(RangeValue::Uint(value)),
+    // `float4` rounds to the nearest `f32`, including an overflow to
+    // infinity, so the bound must use the rounded value.
+    (RangeValue::Int(value), SqlType::Float4) => Some(RangeValue::Float(f32_round(value as f64))),
+    (RangeValue::Uint(value), SqlType::Float4) => Some(RangeValue::Float(f32_round(value as f64))),
+    (RangeValue::Float(value), SqlType::Float4) => Some(RangeValue::Float(f32_round(value))),
+    (RangeValue::Int(value), SqlType::Float8) => Some(RangeValue::Float(value as f64)),
+    (RangeValue::Uint(value), SqlType::Float8) => Some(RangeValue::Float(value as f64)),
+    (RangeValue::Float(value), SqlType::Float8) => Some(RangeValue::Float(value)),
     _ => None,
   }
+}
+
+/// Rounds one `f64` the way a `float4` cast does.
+fn f32_round(value: f64) -> f64 {
+  f64::from(value as f32)
+}
+
+/// Largest value a signed column type stores.
+const fn signed_max(ty: SqlType) -> Option<i128> {
+  match ty {
+    SqlType::Int1 => Some(i8::MAX as i128),
+    SqlType::Int2 => Some(i16::MAX as i128),
+    SqlType::Int4 => Some(i32::MAX as i128),
+    SqlType::Int8 => Some(i64::MAX as i128),
+    _ => None,
+  }
+}
+
+/// Largest value an unsigned column type stores.
+const fn unsigned_max(ty: SqlType) -> Option<u128> {
+  match ty {
+    SqlType::Uint1 => Some(u8::MAX as u128),
+    SqlType::Uint2 => Some(u16::MAX as u128),
+    SqlType::Uint4 | SqlType::Oid => Some(u32::MAX as u128),
+    SqlType::Uint8 => Some(u64::MAX as u128),
+    _ => None,
+  }
+}
+
+/// Whether `value` fits one signed column type.
+fn signed_fits(ty: SqlType, value: i128) -> bool {
+  signed_max(ty).is_some_and(|max| value >= -max - 1 && value <= max)
+}
+
+/// Whether `value` fits one unsigned column type.
+fn unsigned_fits(ty: SqlType, value: u128) -> bool {
+  unsigned_max(ty).is_some_and(|max| value <= max)
+}
+
+/// Whether an unsigned value fits one signed column type.
+fn unsigned_fits_signed(ty: SqlType, value: u128) -> bool {
+  signed_max(ty).is_some_and(|max| value <= max as u128)
 }
 
 /// Encodes one literal as a memcomparable key without a scope prefix.
@@ -497,18 +629,21 @@ fn encode_value(
 fn key_datum<'a>(col_ty: SqlType, value: &'a RangeValue) -> Option<KeyDatum<'a>> {
   match (col_ty, value) {
     (SqlType::Bool, RangeValue::Bool(value)) => Some(KeyDatum::Int(i64::from(*value))),
+    // A value outside the declared width cannot equal any stored key of that
+    // type, so the predicate stays unpruned instead of wrapping the literal.
     (ty, RangeValue::Int(value)) if is_int_type(ty) => {
-      Some(KeyDatum::Int(i64::try_from(*value).ok()?))
+      signed_fits(ty, *value).then_some(KeyDatum::Int(*value as i64))
     }
     (ty, RangeValue::Uint(value)) if is_int_type(ty) => {
-      Some(KeyDatum::Int(i64::try_from(*value).ok()?))
+      unsigned_fits_signed(ty, *value).then_some(KeyDatum::Int(*value as i64))
     }
     (ty, RangeValue::Uint(value)) if is_uint_type(ty) => {
-      Some(KeyDatum::Uint(u64::try_from(*value).ok()?))
+      unsigned_fits(ty, *value).then_some(KeyDatum::Uint(*value as u64))
     }
-    (ty, RangeValue::Int(value)) if is_uint_type(ty) => {
-      Some(KeyDatum::Uint(u64::try_from(*value).ok()?))
-    }
+    (ty, RangeValue::Int(value)) if is_uint_type(ty) => u128::try_from(*value)
+      .ok()
+      .filter(|value| unsigned_fits(ty, *value))
+      .map(|value| KeyDatum::Uint(value as u64)),
     (SqlType::Int128, RangeValue::Int(value)) => Some(KeyDatum::Bytea(Cow::Owned(
       ((*value as u128) ^ (1_u128 << 127)).to_be_bytes().to_vec(),
     ))),
@@ -589,7 +724,8 @@ pub fn normalize(mut range_li: Vec<KeyRange>) -> Vec<KeyRange> {
   out
 }
 
-/// Total order of lower bounds: `Unbounded < Included(k) < Excluded(k)`.
+/// Total order of lower bounds: `Unbounded < Included(k) < Excluded(k)`, with
+/// key bytes compared before inclusivity.
 fn lower_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
   match (left, right) {
     (KeyBound::Unbounded, KeyBound::Unbounded) => Ordering::Equal,
@@ -597,8 +733,26 @@ fn lower_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
     (_, KeyBound::Unbounded) => Ordering::Greater,
     (KeyBound::Included(left), KeyBound::Included(right))
     | (KeyBound::Excluded(left), KeyBound::Excluded(right)) => left.cmp(right),
-    (KeyBound::Included(_), KeyBound::Excluded(_)) => Ordering::Less,
-    (KeyBound::Excluded(_), KeyBound::Included(_)) => Ordering::Greater,
+    (KeyBound::Included(left), KeyBound::Excluded(right)) => left.cmp(right).then(Ordering::Less),
+    (KeyBound::Excluded(left), KeyBound::Included(right)) => {
+      left.cmp(right).then(Ordering::Greater)
+    }
+  }
+}
+
+/// Total order of upper bounds: `Excluded(k) < Included(k) < Unbounded`, with
+/// key bytes compared before inclusiveness.
+fn upper_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
+  match (left, right) {
+    (KeyBound::Unbounded, KeyBound::Unbounded) => Ordering::Equal,
+    (KeyBound::Unbounded, _) => Ordering::Greater,
+    (_, KeyBound::Unbounded) => Ordering::Less,
+    (KeyBound::Included(left), KeyBound::Included(right))
+    | (KeyBound::Excluded(left), KeyBound::Excluded(right)) => left.cmp(right),
+    (KeyBound::Included(left), KeyBound::Excluded(right)) => {
+      left.cmp(right).then(Ordering::Greater)
+    }
+    (KeyBound::Excluded(left), KeyBound::Included(right)) => left.cmp(right).then(Ordering::Less),
   }
 }
 
