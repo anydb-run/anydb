@@ -333,9 +333,7 @@ pub(crate) fn group_key_blacklist(
         Some(hint) => {
           if matches!(hint.kind, SqlType::Float4 | SqlType::Float8) {
             reason = Some("unverified stream aggregation over a float key");
-          } else if hint.kind == SqlType::Numeric
-            && !matches!(hint.numeric_prec, Some(prec) if prec <= 38)
-          {
+          } else if !hint.is_numeric_pushable() {
             reason = Some("numeric precision exceeds TiKV MyDecimal");
           } else if hint.collation == CollationHint::Locale {
             reason = Some("non-binary collation in stream aggregation");
@@ -375,8 +373,7 @@ pub(crate) fn expr_blacklist(
     if let ExprNode::Column(slot) = node {
       match hint_li.get(*slot as usize) {
         Some(hint) => {
-          if hint.kind == SqlType::Numeric && !matches!(hint.numeric_prec, Some(prec) if prec <= 38)
-          {
+          if !hint.is_numeric_pushable() {
             unsafe_expr = true;
           }
           if hint.collation == CollationHint::Locale {
@@ -652,16 +649,14 @@ pub(crate) fn expr_has_unsafe_numeric(
   visit_expr(plan, root, &mut |id, node| match node {
     ExprNode::Column(slot) => {
       if let Some(item) = hint.column(*slot)
-        && item.kind == SqlType::Numeric
-        && !matches!(item.numeric_prec, Some(prec) if prec <= 38)
+        && !item.is_numeric_pushable()
       {
         unsafe_numeric = true;
       }
     }
     ExprNode::Param(slot) => {
       if let Some(item) = hint.param(*slot)
-        && item.kind == SqlType::Numeric
-        && !matches!(item.numeric_prec, Some(prec) if prec <= 38)
+        && !item.is_numeric_pushable()
       {
         unsafe_numeric = true;
       }

@@ -38,6 +38,8 @@ pub struct ColumnHint {
   pub kind: SqlType,
   /// Declared `numeric` precision, or `None` for unbounded.
   pub numeric_prec: Option<u16>,
+  /// Declared `numeric` scale, or `None` for unbounded.
+  pub numeric_scale: Option<u16>,
   /// Text collation class.
   pub collation: CollationHint,
 }
@@ -49,18 +51,31 @@ impl ColumnHint {
     Self {
       kind,
       numeric_prec: None,
+      numeric_scale: None,
       collation: CollationHint::C,
     }
   }
 
   /// A bounded `numeric` hint.
   #[inline]
-  pub const fn numeric(prec: u16) -> Self {
+  pub const fn numeric(prec: u16, scale: u16) -> Self {
     Self {
       kind: SqlType::Numeric,
       numeric_prec: Some(prec),
+      numeric_scale: Some(scale),
       collation: CollationHint::C,
     }
+  }
+
+  /// Whether this slot can reach TiKV without exceeding its decimal domain.
+  ///
+  /// TiKV 9 caps `MyDecimal` at 38 digits of precision and 30 digits of
+  /// scale, so a `numeric` slot needs both bounds known and inside those
+  /// caps. Non-`numeric` slots carry no such constraint.
+  #[inline]
+  pub const fn is_numeric_pushable(self) -> bool {
+    !matches!(self.kind, SqlType::Numeric)
+      || kind::numeric_bounds_safe(self.numeric_prec, self.numeric_scale)
   }
 }
 

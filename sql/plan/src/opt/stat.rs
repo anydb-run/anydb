@@ -201,6 +201,11 @@ impl CountMinSketch {
   }
 }
 
+/// Largest decimal precision TiKV 9 `MyDecimal` represents.
+const MAX_TIKV_NUMERIC_PREC: u16 = 38;
+/// Largest decimal scale TiKV 9 `MyDecimal` represents.
+const MAX_TIKV_NUMERIC_SCALE: u16 = 30;
+
 /// Statistics of one column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnStat {
@@ -208,6 +213,8 @@ pub struct ColumnStat {
   pub kind: SqlType,
   /// Declared `numeric` precision, or `None` for unbounded.
   pub numeric_prec: Option<u16>,
+  /// Declared `numeric` scale, or `None` for unbounded.
+  pub numeric_scale: Option<u16>,
   /// Estimated distinct values.
   pub ndv: u64,
   /// Fraction of `NULL` values.
@@ -248,6 +255,7 @@ impl ColumnStat {
     Self {
       kind,
       numeric_prec: None,
+      numeric_scale: None,
       ndv: ndv.max(1),
       null_frac: null_frac.clamp(0.0, 1.0),
       histogram: Some(histogram),
@@ -283,9 +291,14 @@ impl ColumnStat {
     })
   }
 
-  /// Whether `numeric` values stay inside TiKV `MyDecimal` precision.
+  /// Whether `numeric` values stay inside the TiKV `MyDecimal` domain.
   pub fn numeric_safe(&self) -> bool {
-    self.kind != SqlType::Numeric || matches!(self.numeric_prec, Some(prec) if prec <= 38)
+    self.kind != SqlType::Numeric
+      || matches!(
+        (self.numeric_prec, self.numeric_scale),
+        (Some(prec), Some(scale))
+          if prec <= MAX_TIKV_NUMERIC_PREC && scale <= MAX_TIKV_NUMERIC_SCALE
+      )
   }
 }
 

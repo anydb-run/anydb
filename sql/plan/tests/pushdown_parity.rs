@@ -140,7 +140,7 @@ fn every_pushable_column_kind_lowers_to_tipb() {
   ];
   for kind in hint_li {
     let hint = if kind == SqlType::Numeric {
-      ColumnHint::numeric(38)
+      ColumnHint::numeric(38, 0)
     } else {
       ColumnHint::new(kind)
     };
@@ -247,7 +247,7 @@ fn comparison_lower_to_typed_signature() {
 fn arithmetic_bitwise_and_text_lower_to_tipb() {
   for kind in [SqlType::Int4, SqlType::Uint8, SqlType::Numeric] {
     let hint = if kind == SqlType::Numeric {
-      ColumnHint::numeric(38)
+      ColumnHint::numeric(38, 0)
     } else {
       ColumnHint::new(kind)
     };
@@ -604,7 +604,7 @@ fn released_builtins_lower_to_tipb() {
   ];
   assert_pushable(&math, &[ExprId(0)], ExprId(1), &float_hint);
 
-  let numeric_hint = [ColumnHint::numeric(20)];
+  let numeric_hint = [ColumnHint::numeric(20, 0)];
   let abs = [
     ExprNode::Column(0),
     ExprNode::FuncCall {

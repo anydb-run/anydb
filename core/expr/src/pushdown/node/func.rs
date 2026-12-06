@@ -9,7 +9,7 @@ use super::{
   super::{
     CollationHint, PushdownGuard, TiKvPushdownPolicy,
     kind::{
-      comparison_class, is_float, is_integer, is_text, merge_collation, merge_kind, merge_prec,
+      comparison_class, is_float, is_integer, is_text, merge_bound, merge_collation, merge_kind,
       same_integer_sign,
     },
   },
@@ -28,7 +28,9 @@ pub(super) fn func_info(
   let mut base = TiKvPushdownPolicy::ExactPushable;
   let mut collation = CollationHint::C;
   let mut numeric_prec = None;
-  let mut numeric_seen = false;
+  let mut numeric_scale = None;
+  let mut prec_seen = false;
+  let mut scale_seen = false;
   let mut arg_info_li: SmallVec<[NodeInfo; 8]> = SmallVec::new();
   if let Some(arg_li) = ir.arg_slice(arg_li) {
     for expr_id in arg_li {
@@ -36,11 +38,12 @@ pub(super) fn func_info(
       arg_info_li.push(child);
       base = base.merge(child.policy);
       collation = merge_collation(collation, child.collation);
-      numeric_prec = merge_prec(
-        numeric_prec,
-        child.numeric_prec,
+      numeric_prec = merge_bound(numeric_prec, child.numeric_prec, child.kind, &mut prec_seen);
+      numeric_scale = merge_bound(
+        numeric_scale,
+        child.numeric_scale,
         child.kind,
-        &mut numeric_seen,
+        &mut scale_seen,
       );
     }
   }
@@ -50,6 +53,7 @@ pub(super) fn func_info(
     kind: Some(kind),
     collation,
     numeric_prec,
+    numeric_scale,
     // A function result can end in an unescaped `\`, so a LIKE pattern built
     // from it must stay local.
     tail_escape: true,

@@ -355,7 +355,7 @@ fn extended_types_widen_mixed_pushdown_signatures() {
 
 #[test]
 fn incompatible_operand_family_stays_uncompilable() {
-  let numeric_date_hint = [ColumnHint::numeric(10), ColumnHint::new(SqlType::Date)];
+  let numeric_date_hint = [ColumnHint::numeric(10, 0), ColumnHint::new(SqlType::Date)];
   let add = [
     ExprNode::Column(0),
     ExprNode::Column(1),

@@ -12,7 +12,8 @@ use super::{
   CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
   kind::{
     COMPARE_TEXT, column_supported, comparison_class, integer_fits_f64, is_float, is_integer,
-    is_text, is_unsigned_integer, merge_collation, merge_kind, merge_prec, scalar_supported,
+    is_text, is_unsigned_integer, merge_bound, merge_collation, merge_kind, numeric_bounds_safe,
+    scalar_supported,
   },
 };
 use crate::{
@@ -37,6 +38,8 @@ pub(super) struct NodeInfo {
   pub(super) collation: CollationHint,
   /// Known `numeric` precision, where `None` means unbounded.
   pub(super) numeric_prec: Option<u16>,
+  /// Known `numeric` scale, where `None` means unbounded.
+  pub(super) numeric_scale: Option<u16>,
   /// Whether a text literal ends in an unescaped LIKE escape character.
   pub(super) tail_escape: bool,
 }
@@ -48,6 +51,7 @@ impl NodeInfo {
     kind: None,
     collation: CollationHint::C,
     numeric_prec: None,
+    numeric_scale: None,
     tail_escape: false,
   };
 
@@ -58,14 +62,15 @@ impl NodeInfo {
       kind,
       collation: CollationHint::C,
       numeric_prec: None,
+      numeric_scale: None,
       tail_escape: false,
     }
   }
 
-  /// Whether a `numeric` operand stays inside TiKV precision.
+  /// Whether a `numeric` operand stays inside the TiKV decimal domain.
   fn numeric_safe(self) -> bool {
     match self.kind {
-      Some(SqlType::Numeric) => matches!(self.numeric_prec, Some(prec) if prec <= 38),
+      Some(SqlType::Numeric) => numeric_bounds_safe(self.numeric_prec, self.numeric_scale),
       _ => true,
     }
   }
@@ -152,12 +157,14 @@ pub(super) fn evaluate(
         kind: left.kind,
         collation: merge_collation(left.collation, right.collation),
         numeric_prec: left.numeric_prec,
+        numeric_scale: left.numeric_scale,
         tail_escape: true,
       }
     }
     ExprNode::Cast { arg, to } => {
       let child = child_info(memo, *arg);
       let policy = cast_policy(*to, child, eval_policy);
+      let numeric = *to == SqlType::Numeric;
       NodeInfo {
         policy,
         kind: Some(*to),
@@ -166,11 +173,8 @@ pub(super) fn evaluate(
         } else {
           CollationHint::C
         },
-        numeric_prec: if *to == SqlType::Numeric {
-          child.numeric_prec
-        } else {
-          None
-        },
+        numeric_prec: if numeric { child.numeric_prec } else { None },
+        numeric_scale: if numeric { child.numeric_scale } else { None },
         tail_escape: true,
       }
     }
@@ -212,7 +216,9 @@ fn case_info(
   let mut kind = None;
   let mut collation = CollationHint::C;
   let mut numeric_prec = None;
-  let mut numeric_seen = false;
+  let mut numeric_scale = None;
+  let mut prec_seen = false;
+  let mut scale_seen = false;
   for pair in arg_li.as_chunks::<2>().0 {
     let then = child_info(memo, pair[1]);
     let Some(merged) = merge_branch_kind(kind, then.kind) else {
@@ -220,11 +226,12 @@ fn case_info(
     };
     kind = merged;
     collation = merge_collation(collation, then.collation);
-    numeric_prec = merge_prec(
-      numeric_prec,
-      then.numeric_prec,
+    numeric_prec = merge_bound(numeric_prec, then.numeric_prec, then.kind, &mut prec_seen);
+    numeric_scale = merge_bound(
+      numeric_scale,
+      then.numeric_scale,
       then.kind,
-      &mut numeric_seen,
+      &mut scale_seen,
     );
   }
   let fallback = child_info(memo, default);
@@ -234,18 +241,25 @@ fn case_info(
   };
   kind = merged;
   collation = merge_collation(collation, fallback.collation);
-  numeric_prec = merge_prec(
+  numeric_prec = merge_bound(
     numeric_prec,
     fallback.numeric_prec,
     fallback.kind,
-    &mut numeric_seen,
+    &mut prec_seen,
   );
-  let policy = result_policy(policy, kind, numeric_prec, eval_policy);
+  numeric_scale = merge_bound(
+    numeric_scale,
+    fallback.numeric_scale,
+    fallback.kind,
+    &mut scale_seen,
+  );
+  let policy = result_policy(policy, kind, numeric_prec, numeric_scale, eval_policy);
   NodeInfo {
     policy,
     kind,
     collation,
     numeric_prec,
+    numeric_scale,
     tail_escape: true,
   }
 }
@@ -267,7 +281,9 @@ fn coalesce_info(
   let mut kind = None;
   let mut collation = CollationHint::C;
   let mut numeric_prec = None;
-  let mut numeric_seen = false;
+  let mut numeric_scale = None;
+  let mut prec_seen = false;
+  let mut scale_seen = false;
   for id in arg_li {
     let child = child_info(memo, *id);
     policy = policy.merge(child.policy);
@@ -276,19 +292,21 @@ fn coalesce_info(
     };
     kind = merged;
     collation = merge_collation(collation, child.collation);
-    numeric_prec = merge_prec(
-      numeric_prec,
-      child.numeric_prec,
+    numeric_prec = merge_bound(numeric_prec, child.numeric_prec, child.kind, &mut prec_seen);
+    numeric_scale = merge_bound(
+      numeric_scale,
+      child.numeric_scale,
       child.kind,
-      &mut numeric_seen,
+      &mut scale_seen,
     );
   }
-  let policy = result_policy(policy, kind, numeric_prec, eval_policy);
+  let policy = result_policy(policy, kind, numeric_prec, numeric_scale, eval_policy);
   NodeInfo {
     policy,
     kind,
     collation,
     numeric_prec,
+    numeric_scale,
     tail_escape: true,
   }
 }
@@ -329,13 +347,15 @@ fn result_policy(
   policy: TiKvPushdownPolicy,
   kind: Option<SqlType>,
   numeric_prec: Option<u16>,
+  numeric_scale: Option<u16>,
   eval_policy: EvalPolicy,
 ) -> TiKvPushdownPolicy {
   if !kind.is_none_or(scalar_supported) {
     return TiKvPushdownPolicy::LocalOnly;
   }
-  // An unbounded `numeric` branch can exceed `MyDecimal` precision.
-  if kind == Some(SqlType::Numeric) && !matches!(numeric_prec, Some(prec) if prec <= 38) {
+  // An unbounded or over-wide `numeric` branch can exceed the TiKV decimal
+  // precision or scale.
+  if kind == Some(SqlType::Numeric) && !numeric_bounds_safe(numeric_prec, numeric_scale) {
     return TiKvPushdownPolicy::LocalOnly;
   }
   // Empty strings and NULL propagation differ between dialects, so a text
@@ -377,8 +397,7 @@ fn column_info(hint: Option<ColumnHint>, eval_policy: EvalPolicy) -> NodeInfo {
   let Some(hint) = hint else {
     return NodeInfo::LOCAL;
   };
-  let supported = column_supported(hint.kind)
-    && (hint.kind != SqlType::Numeric || matches!(hint.numeric_prec, Some(prec) if prec <= 38));
+  let supported = column_supported(hint.kind) && hint.is_numeric_pushable();
   // Oracle collapses every empty string, including one stored in a column, so
   // no text column can be compared inside TiKV under that policy.
   let policy = if supported && !(eval_policy.empty_str_is_null && is_text(Some(hint.kind))) {
@@ -391,6 +410,7 @@ fn column_info(hint: Option<ColumnHint>, eval_policy: EvalPolicy) -> NodeInfo {
     kind: Some(hint.kind),
     collation: hint.collation,
     numeric_prec: hint.numeric_prec,
+    numeric_scale: hint.numeric_scale,
     tail_escape: true,
   }
 }
@@ -423,6 +443,7 @@ fn predicate_info(policy: TiKvPushdownPolicy) -> NodeInfo {
     kind: Some(SqlType::Bool),
     collation: CollationHint::C,
     numeric_prec: None,
+    numeric_scale: None,
     tail_escape: false,
   }
 }
@@ -439,6 +460,7 @@ fn unary_info(op: UnaryOp, child: NodeInfo, eval_policy: EvalPolicy) -> NodeInfo
     kind: child.kind,
     collation: child.collation,
     numeric_prec: child.numeric_prec,
+    numeric_scale: child.numeric_scale,
     tail_escape: false,
   };
   match op {
@@ -453,6 +475,7 @@ fn unary_info(op: UnaryOp, child: NodeInfo, eval_policy: EvalPolicy) -> NodeInfo
       info.kind = Some(SqlType::Bool);
       info.collation = CollationHint::C;
       info.numeric_prec = None;
+      info.numeric_scale = None;
     }
     UnaryOp::Not | UnaryOp::IsTrue | UnaryOp::IsFalse => {
       if !bool_operand(child.kind) {
@@ -461,6 +484,7 @@ fn unary_info(op: UnaryOp, child: NodeInfo, eval_policy: EvalPolicy) -> NodeInfo
       info.kind = Some(SqlType::Bool);
       info.collation = CollationHint::C;
       info.numeric_prec = None;
+      info.numeric_scale = None;
     }
     UnaryOp::Neg | UnaryOp::Abs => {
       // TiKV negates an unsigned operand in its 64-bit unsigned domain, which

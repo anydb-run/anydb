@@ -6,8 +6,9 @@ use super::{
   super::{
     CollationHint, PushdownGuard, TiKvPushdownPolicy,
     kind::{
-      COMPARE_TEXT, class_compatible, comparison_class, integer_fits_f64, is_float, is_integer,
-      is_text, is_unsigned_integer, merge_collation, merge_kind, same_integer_sign,
+      COMPARE_TEXT, MAX_TIKV_NUMERIC_SCALE, class_compatible, comparison_class, integer_fits_f64,
+      is_float, is_integer, is_text, is_unsigned_integer, merge_collation, merge_kind,
+      same_integer_sign,
     },
   },
   NodeInfo,
@@ -27,6 +28,7 @@ pub(super) fn binary_info(
     kind: Some(op.result_kind(left.kind, right.kind)),
     collation: merge_collation(left.collation, right.collation),
     numeric_prec: None,
+    numeric_scale: None,
     // A `||` result can end in an unescaped LIKE escape character even when
     // both operands are literals, so it is never assumed escape-free.
     tail_escape: matches!(op, BinaryOp::Concat),
@@ -161,6 +163,7 @@ fn arithmetic_info(
       && widens_numeric(right.kind)
       && left.numeric_safe()
       && right.numeric_safe()
+      && (op != BinaryOp::Mul || mul_scale_safe(left, right))
     {
       base.merge(TiKvPushdownPolicy::GuardPushable(
         PushdownGuard::SAFE_NUMERIC,
@@ -179,6 +182,18 @@ fn arithmetic_info(
     );
   }
   (TiKvPushdownPolicy::LocalOnly, None)
+}
+
+/// Whether a `numeric` product keeps its result scale inside the TiKV limit.
+///
+/// Integer and untyped operands contribute no fractional digits; a `numeric`
+/// operand without a known scale is treated as unbounded and cannot pass.
+fn mul_scale_safe(left: NodeInfo, right: NodeInfo) -> bool {
+  let bound = |info: NodeInfo| match info.kind {
+    Some(SqlType::Numeric) => info.numeric_scale.unwrap_or(u16::MAX),
+    _ => 0,
+  };
+  bound(left).saturating_add(bound(right)) <= MAX_TIKV_NUMERIC_SCALE
 }
 
 /// Policy for `/` and `%`.
