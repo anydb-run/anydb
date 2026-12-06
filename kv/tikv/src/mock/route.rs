@@ -35,12 +35,21 @@ impl MockCluster {
     };
     state.region.insert(left.start_key.clone(), left);
     state.region.insert(right.start_key.clone(), right);
+    state.region_gen = state.region_gen.wrapping_add(1);
     Some(new_id)
   }
 
   /// Removes every region, simulating a cold PD cache.
   pub fn clear_region(&self) {
-    self.state.borrow_mut().region.clear();
+    let mut state = self.state.borrow_mut();
+    state.region.clear();
+    state.region_gen = state.region_gen.wrapping_add(1);
+  }
+
+  /// Monotonic topology generation incremented on region split or clear.
+  #[inline]
+  pub(super) fn region_gen(&self) -> u64 {
+    self.state.borrow().region_gen
   }
 
   /// Regions in start-key order.

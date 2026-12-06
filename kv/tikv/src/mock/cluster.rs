@@ -56,6 +56,7 @@ impl MockCluster {
         data: BTreeMap::new(),
         lock: BTreeMap::new(),
         region,
+        region_gen: 0,
         next_region_id: 2,
         keyspace,
         next_keyspace_id: 2,

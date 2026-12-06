@@ -1,6 +1,9 @@
 //! Mock KV client and server-side lock handling.
 
-use std::{cell::RefCell, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  time::Instant,
+};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor, kvrpcpb};
@@ -23,6 +26,7 @@ pub struct MockTiKvClient {
   pub(super) cluster: MockCluster,
   pub(super) keyspace: KeyspaceCodec,
   pub(super) cache: RefCell<LocalRegionCache>,
+  pub(super) cache_gen: Cell<u64>,
   pub(super) capacity: usize,
 }
 
@@ -45,11 +49,22 @@ impl MockTiKvClient {
   /// hold, which is what the chunked routing path has to handle.
   pub fn with_capacity(cluster: MockCluster, keyspace: KeyspaceCodec, capacity: usize) -> Self {
     let capacity = capacity.max(1);
+    let cache_gen = Cell::new(cluster.region_gen());
     Self {
       cluster,
       keyspace,
       cache: RefCell::new(LocalRegionCache::new(capacity)),
+      cache_gen,
       capacity,
+    }
+  }
+
+  /// Drops stale cached region entries when the mock cluster topology changed.
+  fn sync_cache_gen(&self, cache: &mut LocalRegionCache) {
+    let current = self.cluster.region_gen();
+    if self.cache_gen.get() != current {
+      *cache = LocalRegionCache::new(self.capacity);
+      self.cache_gen.set(current);
     }
   }
 
@@ -73,7 +88,9 @@ impl MockTiKvClient {
 
   /// Refreshes the local region cache from the cluster.
   pub fn refresh_cache(&self) {
-    self.cluster.fill_cache(&mut self.cache.borrow_mut());
+    let mut cache = self.cache.borrow_mut();
+    self.sync_cache_gen(&mut cache);
+    self.cluster.fill_cache(&mut cache);
   }
 }
 
@@ -310,7 +327,12 @@ impl KvClient for MockTiKvClient {
   }
 
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    if self.cache.borrow().is_empty() {
+    let need_refresh = {
+      let mut cache = self.cache.borrow_mut();
+      self.sync_cache_gen(&mut cache);
+      cache.is_empty()
+    };
+    if need_refresh {
       self.refresh_cache();
     }
     self.cluster.route(start, end)
@@ -318,6 +340,7 @@ impl KvClient for MockTiKvClient {
 
   fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
     let mut cache = self.cache.borrow_mut();
+    self.sync_cache_gen(&mut cache);
     if cache.is_empty() {
       let warm = max_region.min(self.capacity).max(1);
       self.cluster.fill_cache_prefix(&mut cache, start, end, warm);
@@ -327,6 +350,7 @@ impl KvClient for MockTiKvClient {
 
   fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
     let mut cache = self.cache.borrow_mut();
+    self.sync_cache_gen(&mut cache);
     if cache.is_empty() {
       let warm = max_region.min(self.capacity).max(1);
       self
@@ -344,17 +368,19 @@ impl KvClient for MockTiKvClient {
 
   async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
     let warm = max_region.min(self.capacity).max(1);
-    self
-      .cluster
-      .fill_cache_prefix(&mut self.cache.borrow_mut(), start, end, warm);
+    let mut cache = self.cache.borrow_mut();
+    self.sync_cache_gen(&mut cache);
+    self.cluster.fill_cache_prefix(&mut cache, start, end, warm);
     Ok(())
   }
 
   async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
     let warm = max_region.min(self.capacity).max(1);
+    let mut cache = self.cache.borrow_mut();
+    self.sync_cache_gen(&mut cache);
     self
       .cluster
-      .fill_cache_suffix(&mut self.cache.borrow_mut(), lower, upper, warm);
+      .fill_cache_suffix(&mut cache, lower, upper, warm);
     Ok(())
   }
 

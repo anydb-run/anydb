@@ -301,6 +301,7 @@ struct ClusterState {
   data: BTreeMap<Vec<u8>, VersionLi>,
   lock: BTreeMap<Vec<u8>, LockHolderLi>,
   region: BTreeMap<Vec<u8>, MockRegion>,
+  region_gen: u64,
   next_region_id: u64,
   keyspace: BTreeMap<String, KeyspaceMeta>,
   next_keyspace_id: u32,
