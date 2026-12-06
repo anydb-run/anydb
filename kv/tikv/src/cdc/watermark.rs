@@ -8,7 +8,7 @@ use std::{
 use ihash::{HashMap, HashMapExt, HashSet};
 
 /// Default number of recovered old values kept resident.
-pub const OLD_VALUE_CACHE_CAP: usize = 256;
+pub(crate) const OLD_VALUE_CACHE_CAP: usize = 256;
 
 /// One cached old value and its recency tick.
 #[derive(Debug, Clone)]
@@ -142,6 +142,19 @@ impl ResolvedWatermark {
     }
     self.latest.insert(region_id, ts);
     self.heap.push(Reverse((ts, region_id)));
+  }
+
+  /// Records the resolved timestamp of a region only while it stays active.
+  ///
+  /// A response may still carry a resolution for a region that `retain` just
+  /// retired. Re-inserting it would resurrect the stale region and could pull
+  /// `min_resolved()` back below the checkpoint, so only a retained, seeded
+  /// region is updated.
+  pub fn observe_existing(&mut self, region_id: u64, ts: u64) {
+    if !self.latest.contains_key(&region_id) {
+      return;
+    }
+    self.observe(region_id, ts);
   }
 
   /// Seeds a region that has not reported a resolved timestamp yet.

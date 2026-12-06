@@ -4,10 +4,17 @@ use std::io;
 
 use anydb_base::{Error as BaseError, TimeoutKind};
 use anydb_flow::FlowError;
-use anydb_grpc::GrpcError;
+use anydb_grpc::{GrpcError, GrpcStatus};
 use anydb_kv::KvError;
 use anydb_tuple::Error;
 use hio::IoError;
+
+fn grpc_status(code: i32) -> GrpcError {
+  GrpcError::Status(Box::new(GrpcStatus {
+    code,
+    message: String::new(),
+  }))
+}
 
 #[test]
 fn error_classification_is_lossless_for_every_layer() {
@@ -73,6 +80,62 @@ fn retry_and_timeout_kind_follow_the_recovery_class() {
     Some(TimeoutKind::Lock)
   );
   assert_eq!(KvError::Conflict.timeout_kind(), None);
+  // An expired deadline needs a renewed budget and must not be replayed by the
+  // PD leader-following loop.
+  assert!(!KvError::Grpc(GrpcError::Timeout(TimeoutKind::Statement)).is_retryable());
+  assert!(!KvError::Grpc(grpc_status(4)).is_retryable());
+  assert_eq!(
+    KvError::Grpc(grpc_status(4)).timeout_kind(),
+    Some(TimeoutKind::Statement)
+  );
+  assert_eq!(KvError::Grpc(grpc_status(1)).timeout_kind(), None);
+  for code in [8, 10, 14] {
+    assert!(KvError::Grpc(grpc_status(code)).is_retryable());
+  }
+}
+
+#[test]
+fn grpc_failure_keeps_its_base_category() {
+  let closed = BaseError::from(KvError::Grpc(GrpcError::Closed));
+  assert!(matches!(
+    closed,
+    BaseError::Io(ref err) if err.kind() == io::ErrorKind::ConnectionReset
+  ));
+  assert_eq!(closed.sqlstate(), "58030");
+
+  let unavailable = BaseError::from(KvError::Grpc(GrpcError::Unavailable));
+  assert!(matches!(
+    unavailable,
+    BaseError::Io(ref err) if err.kind() == io::ErrorKind::ConnectionAborted
+  ));
+  assert_eq!(unavailable.sqlstate(), "58030");
+
+  let cancelled = BaseError::from(KvError::Grpc(grpc_status(1)));
+  assert!(matches!(cancelled, BaseError::Canceled));
+  assert_eq!(cancelled.sqlstate(), "57014");
+
+  let deadline = BaseError::from(KvError::Grpc(grpc_status(4)));
+  assert!(matches!(
+    deadline,
+    BaseError::Timeout(TimeoutKind::Statement)
+  ));
+  assert_eq!(deadline.sqlstate(), "57014");
+
+  let unavailable_status = BaseError::from(KvError::Grpc(grpc_status(14)));
+  assert!(matches!(
+    unavailable_status,
+    BaseError::Io(ref err) if err.kind() == io::ErrorKind::ConnectionAborted
+  ));
+  assert_eq!(unavailable_status.sqlstate(), "58030");
+
+  assert!(matches!(
+    BaseError::from(KvError::Grpc(grpc_status(3))),
+    BaseError::Internal(_)
+  ));
+  assert_eq!(
+    BaseError::from(KvError::Grpc(GrpcError::Protocol("bad"))).sqlstate(),
+    "08P01"
+  );
 }
 
 #[test]

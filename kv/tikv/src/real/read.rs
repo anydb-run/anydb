@@ -22,7 +22,8 @@ use crate::{
   backend::{BufferGetReq, GetReq, HeartbeatReq, PairLi, ScanReq, ValueLi},
   copr::CoprBatch,
   error::{KvError, KvResult},
-  region::{JoinGuard, RegionMeta},
+  join::JoinGuard,
+  region::RegionMeta,
   transport::is_conn_gone,
   txn::ReadMode,
 };
@@ -413,7 +414,7 @@ impl TiKvClient {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<u64> {
-    let conn = self.transport.store_conn(store_id).await?;
+    let conn = self.transport.store_conn_within(store_id, budget).await?;
     // Always scope the query to the caller's keyspace: an unbounded safe-ts
     // request would leak the cross-keyspace minimum into this handle.
     let packed = self.keyspace.pack_range(start, end);

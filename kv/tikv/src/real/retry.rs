@@ -25,7 +25,8 @@ use crate::{
     CommitResp, KvClient, PrewriteReq, RollbackReq,
   },
   error::{KvError, KvResult, LockedKey},
-  region::{JoinGuard, LocalRegionCache, RegionMeta, recover_region_error},
+  join::JoinGuard,
+  region::{LocalRegionCache, RegionMeta, recover_region_error},
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
 };

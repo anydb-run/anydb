@@ -5,9 +5,12 @@
 //! the shared context, usage and error plumbing.
 
 mod copr;
+mod copr_retry;
 mod read;
 mod retry;
 mod route;
+mod store_batch;
+mod txn_rpc;
 mod write;
 
 use core::borrow::Borrow;
@@ -30,10 +33,8 @@ use self::{
 };
 use crate::{
   backend::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, CoprReq, DestroyReq, FlushReq, GetReq, HeartbeatReq, KvClient,
-    KvIdentity, PairLi, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq,
-    RollbackReq, Route, ScanReq, ValueLi,
+    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KvClient, KvIdentity, PairLi, Route, ScanReq,
+    ValueLi,
   },
   cdc::GrpcCdcSource,
   copr::CoprBatch,
@@ -366,21 +367,27 @@ impl TiKvClient {
     Ok(())
   }
 
-  /// Warms every region covering `[start, end)`.
+  /// Warms at most `max_region` contiguous regions from `start`.
   ///
   /// A cold cache or a split leaves a hole in a sync [`KvClient::route`]
   /// result, so the coprocessor path resolves the missing regions from PD
-  /// before it dispatches. The walk follows each resident region's end key and
-  /// stops at the requested bound or the walk guard.
-  pub async fn warm_range_async(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
+  /// before it dispatches. Only one bounded chunk is warmed per call, so a
+  /// range spanning more regions than the cache can hold is still routed.
+  pub async fn warm_prefix_async(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+  ) -> KvResult<()> {
     let end_key = if end.is_empty() {
       self.keyspace.end_key().to_vec()
     } else {
       end.to_vec()
     };
+    let limit = max_region.clamp(1, REGION_WARM_MAX as usize);
     let mut cursor = start.to_vec();
-    let mut walked = 0_u32;
-    while cursor.as_slice() < end_key.as_slice() {
+    let mut walked = 0_usize;
+    while cursor.as_slice() < end_key.as_slice() && walked < limit {
       self.region_for_async(&cursor).await?;
       let Some(meta) = self.transport.cache().borrow().find(&cursor) else {
         break;
@@ -395,9 +402,42 @@ impl TiKvClient {
       }
       cursor = next;
       walked = walked.saturating_add(1);
-      if walked >= REGION_WARM_MAX {
+    }
+    Ok(())
+  }
+
+  /// Warms at most `max_region` contiguous regions ending at `upper`.
+  ///
+  /// The descending walk resolves each region from its exclusive upper bound,
+  /// so the same bounded-chunk contract holds for reverse scans.
+  pub async fn warm_suffix_async(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+  ) -> KvResult<()> {
+    let upper_key = if upper.is_empty() {
+      self.keyspace.end_key().to_vec()
+    } else {
+      upper.to_vec()
+    };
+    let limit = max_region.clamp(1, REGION_WARM_MAX as usize);
+    let mut cursor = upper_key;
+    let mut walked = 0_usize;
+    while lower < cursor.as_slice() && walked < limit {
+      let Some(meta) = self.region_before_async(&cursor, lower).await? else {
+        break;
+      };
+      let next = if meta.start_key.is_empty() {
+        lower.to_vec()
+      } else {
+        meta.start_key.clone()
+      };
+      if next.as_slice() >= cursor.as_slice() {
         break;
       }
+      cursor = next;
+      walked = walked.saturating_add(1);
     }
     Ok(())
   }
@@ -561,50 +601,6 @@ impl KvClient for TiKvClient {
     TiKvClient::scan_reverse(self, req).await
   }
 
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    TiKvClient::prewrite(self, req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    TiKvClient::commit(self, req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    TiKvClient::rollback(self, req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    TiKvClient::pessimistic_lock(self, req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    TiKvClient::pessimistic_rollback(self, req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    TiKvClient::check_secondary_lock(self, req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    TiKvClient::check_txn_status(self, req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    TiKvClient::resolve_lock(self, req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    TiKvClient::heartbeat(self, req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    TiKvClient::flush(self, req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    TiKvClient::buffer_get(self, req).await
-  }
-
   async fn get_store_safe_ts(
     &self,
     store_id: u64,
@@ -636,7 +632,10 @@ impl KvClient for TiKvClient {
       if store.state != metapb::StoreState::Up as i32 {
         continue;
       }
-      let conn = self.transport.store_conn(store.id).await?;
+      let conn = self
+        .transport
+        .store_conn_within(store.id, req.budget())
+        .await?;
       let channel = conn.channel.as_ref();
       let ctx = self.keyspace.build_context(ContextCfg {
         cluster_id,
@@ -680,12 +679,24 @@ impl KvClient for TiKvClient {
     Ok(())
   }
 
-  async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
-    self.warm_range_async(start, end).await
-  }
-
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
     TiKvClient::route(self, start, end)
+  }
+
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    TiKvClient::route_prefix(self, start, end, max_region)
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    TiKvClient::route_suffix(self, lower, upper, max_region)
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    self.warm_prefix_async(start, end, max_region).await
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    self.warm_suffix_async(lower, upper, max_region).await
   }
 
   fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {

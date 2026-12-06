@@ -134,6 +134,7 @@ impl Error {
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
       Self::Timeout(kind) => Some(*kind),
+      Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       Self::Kv(err) => err.timeout_kind(),
       Self::Catalog(CatalogError::Kv(err)) => err.timeout_kind(),
       Self::Index(IndexError::Kv(err)) => err.timeout_kind(),
@@ -146,6 +147,7 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Serialization(_) => true,
+      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Kv(err) => err.is_retryable(),
       Self::Catalog(CatalogError::Kv(err)) => err.is_retryable(),
       Self::Index(IndexError::Kv(err)) => err.is_retryable(),

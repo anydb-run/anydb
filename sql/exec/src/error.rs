@@ -8,6 +8,8 @@ use anydb_base::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
   TimeoutKind,
 };
+use anydb_catalog::Error as CatalogError;
+use anydb_index::Error as IndexError;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
 use thiserror::Error;
 
@@ -235,9 +237,13 @@ impl Error {
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
       Self::Timeout(kind) => Some(*kind),
+      Self::Base(anydb_base::Error::Timeout(kind)) => Some(*kind),
       Self::Store(err) => err.timeout_kind(),
       Self::Kv(err) => err.timeout_kind(),
       Self::AutoId(AutoIdErr::Kv(err)) => err.timeout_kind(),
+      Self::Index(IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err))) => {
+        err.timeout_kind()
+      }
       _ => None,
     }
   }
@@ -245,9 +251,14 @@ impl Error {
   /// Whether the whole transaction may be retried.
   pub fn is_retryable(&self) -> bool {
     match self {
+      Self::Base(anydb_base::Error::Conflict | anydb_base::Error::Deadlock) => true,
       Self::Store(err) => err.is_retryable(),
       Self::Kv(err) => err.is_retryable(),
       Self::AutoId(AutoIdErr::Kv(err)) => err.is_retryable(),
+      Self::AutoId(AutoIdErr::Conflict { .. }) => true,
+      Self::Index(IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err))) => {
+        err.is_retryable()
+      }
       _ => false,
     }
   }

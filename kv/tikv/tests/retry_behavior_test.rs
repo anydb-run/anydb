@@ -12,9 +12,9 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CheckTxnStatusReq, CoprReq, CoprTask, DagPlan, ExecNode, KvClient, KvError, MockCluster,
-  MockRegion, MockTiKvClient, REQ_TYPE_DAG, ReadMode, RegionMeta, ScanReq, TiKvClient,
-  TiKvTransport,
+  CoprReq, CoprTask, DagPlan, ExecNode, KvClient, KvError, MockCluster, MockRegion, MockTiKvClient,
+  REQ_TYPE_DAG, ReadMode, RegionMeta, ScanReq, TiKvClient, TiKvTransport,
+  rpc::{CheckTxnStatusReq, KvTxnRpc},
 };
 use anydb_kv_proto::{
   coprocessor, errorpb, kvrpcpb,

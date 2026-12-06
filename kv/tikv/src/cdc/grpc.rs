@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Version advertised to TiKV so it selects the multiplexed feed format.
-pub const TICDC_VERSION: &str = "9.0.0";
+pub(crate) const TICDC_VERSION: &str = "9.0.0";
 
 /// Frames a store read pump may buffer before backpressure pauses the stream.
 const EVENT_QUEUE_CAP: usize = 1024;

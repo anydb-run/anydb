@@ -31,7 +31,7 @@ pub use stream::CoprStream;
 
 use self::expr_ir::{binary_sig, func_expr, func_ret_kind};
 use crate::{
-  backend::{CoprTask, Route},
+  backend::{CoprTask, KvClient, Route},
   error::{KvError, KvResult},
 };
 
@@ -716,4 +716,45 @@ pub(super) fn task_from(route: &Route) -> CoprTask {
       end: route.end.clone(),
     },
   }
+}
+
+/// Resolves the contiguous covered prefix of `[start, end)` in one chunk.
+///
+/// Shared by the eager client and the lazy stream so both warm the cache the
+/// same way. The backend returns at most `max_region` contiguous regions, so a
+/// range spanning more regions than the cache can hold still dispatches.
+pub(super) async fn route_chunk_forward<B: KvClient + 'static>(
+  backend: &B,
+  start: &[u8],
+  end: &[u8],
+  max_region: usize,
+) -> KvResult<Vec<Route>> {
+  let mut route_li = backend.route_prefix(start, end, max_region);
+  if route_li
+    .first()
+    .is_none_or(|route| route.start.as_slice() != start)
+  {
+    backend.warm_prefix(start, end, max_region).await?;
+    route_li = backend.route_prefix(start, end, max_region);
+  }
+  Ok(route_li)
+}
+
+/// Resolves the contiguous covered suffix of `[lower, upper)` in descending
+/// region order.
+pub(super) async fn route_chunk_reverse<B: KvClient + 'static>(
+  backend: &B,
+  upper: &[u8],
+  lower: &[u8],
+  max_region: usize,
+) -> KvResult<Vec<Route>> {
+  let mut route_li = backend.route_suffix(lower, upper, max_region);
+  if route_li
+    .first()
+    .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
+  {
+    backend.warm_suffix(lower, upper, max_region).await?;
+    route_li = backend.route_suffix(lower, upper, max_region);
+  }
+  Ok(route_li)
 }

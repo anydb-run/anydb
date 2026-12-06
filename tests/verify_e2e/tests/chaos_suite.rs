@@ -11,9 +11,10 @@ use std::{collections::BTreeMap, error, rc::Rc, slice, time::Instant};
 use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
-  CdcBatch, CdcClient, CdcOp, CheckTxnStatusReq, KeyspaceCodec, KvClient, KvError, KvResult,
-  LocalRegionCache, LockResolver, MockCluster, MockTiKvClient, PessimisticReq, ReadMode,
-  ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource, TxnCfg, TxnMode,
+  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
+  MockCluster, MockTiKvClient, ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource,
+  TxnCfg, TxnMode,
+  rpc::{CheckTxnStatusReq, KvTxnRpc, PessimisticReq},
 };
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
@@ -116,10 +117,9 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     // A region split leaves the stale cache entry behind; invalidating and
     // refilling recovers both routing entries without a cross-region read.
     assert!(cluster.split_region(&codec.pack_key(b"chaos/m")).is_some());
-    let stale_id = cache
-      .find(&key)
-      .map(|meta| meta.id)
-      .expect("key must be cached before the split");
+    let Some(stale_id) = cache.find(&key).map(|meta| meta.id) else {
+      return Err("key must be cached before the split".into());
+    };
     cache.invalidate(stale_id);
     cluster.fill_cache(&mut cache);
     assert_ne!(

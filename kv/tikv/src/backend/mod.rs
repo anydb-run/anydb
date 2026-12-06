@@ -48,24 +48,14 @@ pub trait KvIdentity {
   fn cluster_id(&self) -> u64;
 }
 
-/// Every operation the transaction, coprocessor and CDC layers need.
+/// Raw two-phase-commit RPCs driven only by the transaction kernel.
 ///
-/// A client is a cheap single-core handle: transactions clone it to drive
-/// background heartbeats and phase-two requests, so every implementation is
-/// `Clone` and owns no borrowed state.
-pub trait KvClient: KvIdentity + Clone + 'static {
-  /// Allocates one timestamp.
-  fn tso(&self) -> impl Future<Output = KvResult<u64>>;
-
-  /// Reads one batch of keys.
-  fn get(&self, req: GetReq) -> impl Future<Output = KvResult<ValueLi>>;
-
-  /// Scans one range.
-  fn scan(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
-
-  /// Scans one range in descending key order.
-  fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
-
+/// Keeping the Percolator surface out of [`KvClient`] means the coprocessor,
+/// CDC and executor layers that never own a transaction cannot accidentally
+/// reach it. A client is a cheap single-core handle: transactions clone it to
+/// drive background heartbeats and phase-two requests, so every implementation
+/// is `Clone` and owns no borrowed state.
+pub trait KvTxnRpc: KvIdentity + Clone + 'static {
   /// Prewrites every buffered mutation.
   fn prewrite(&self, req: PrewriteReq) -> impl Future<Output = KvResult<PrewriteResp>>;
 
@@ -107,6 +97,21 @@ pub trait KvClient: KvIdentity + Clone + 'static {
 
   /// Reads values already flushed by the transaction.
   fn buffer_get(&self, req: BufferGetReq) -> impl Future<Output = KvResult<ValueLi>>;
+}
+
+/// Every non-transactional operation the coprocessor and CDC layers need.
+pub trait KvClient: KvIdentity + KvTxnRpc {
+  /// Allocates one timestamp.
+  fn tso(&self) -> impl Future<Output = KvResult<u64>>;
+
+  /// Reads one batch of keys.
+  fn get(&self, req: GetReq) -> impl Future<Output = KvResult<ValueLi>>;
+
+  /// Scans one range.
+  fn scan(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
+
+  /// Scans one range in descending key order.
+  fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
 
   /// Queries the minimal resolved safe timestamp of one store over `[start, end)`.
   fn get_store_safe_ts(
@@ -147,11 +152,68 @@ pub trait KvClient: KvIdentity + Clone + 'static {
     true
   }
 
-  /// Ensures the routing cache covers `[start, end)` before a coprocessor
-  /// dispatch. The default is a no-op for backends whose routing is complete
-  /// by construction.
-  fn warm_range(&self, start: &[u8], end: &[u8]) -> impl Future<Output = KvResult<()>> {
-    let _ = (start, end);
+  /// Routes the contiguous covered prefix of `[start, end)`.
+  ///
+  /// The default backend routes the whole range synchronously and truncates
+  /// the result to the first `max_region` contiguous pieces, so a mock whose
+  /// routing is complete by construction needs no override.
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    let mut out = Vec::new();
+    let mut cursor = start.to_vec();
+    for route in self.route(start, end) {
+      if route.start.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.end.clone();
+      out.push(route);
+      if out.len() >= max_region {
+        break;
+      }
+    }
+    out
+  }
+
+  /// Routes the contiguous covered suffix of `[lower, upper)` in descending
+  /// region order.
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    let mut out = Vec::new();
+    let mut cursor = upper.to_vec();
+    for route in self.route(lower, upper).into_iter().rev() {
+      if route.end.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.start.clone();
+      out.push(route);
+      if out.len() >= max_region {
+        break;
+      }
+    }
+    out
+  }
+
+  /// Warms routing metadata for the covered prefix of `[start, end)`.
+  ///
+  /// The default backend is complete by construction, so this is a no-op.
+  fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+  ) -> impl Future<Output = KvResult<()>> {
+    let _ = (start, end, max_region);
+    async { Ok(()) }
+  }
+
+  /// Warms routing metadata for the covered suffix of `[lower, upper)`.
+  ///
+  /// The default backend is complete by construction, so this is a no-op.
+  fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+  ) -> impl Future<Output = KvResult<()>> {
+    let _ = (lower, upper, max_region);
     async { Ok(()) }
   }
 
@@ -230,23 +292,7 @@ macro_rules! dispatch_boxed {
   };
 }
 
-impl KvClient for KvBackend {
-  async fn tso(&self) -> KvResult<u64> {
-    dispatch_boxed!(self, |client| client.tso())
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    dispatch_boxed!(self, |client| client.get(req))
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    dispatch_boxed!(self, |client| client.scan(req))
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    dispatch_boxed!(self, |client| client.scan_reverse(req))
-  }
-
+impl KvTxnRpc for KvBackend {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     dispatch_boxed!(self, |client| client.prewrite(req))
   }
@@ -290,6 +336,24 @@ impl KvClient for KvBackend {
   async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
     dispatch_boxed!(self, |client| client.buffer_get(req))
   }
+}
+
+impl KvClient for KvBackend {
+  async fn tso(&self) -> KvResult<u64> {
+    dispatch_boxed!(self, |client| client.tso())
+  }
+
+  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
+    dispatch_boxed!(self, |client| client.get(req))
+  }
+
+  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
+    dispatch_boxed!(self, |client| client.scan(req))
+  }
+
+  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
+    dispatch_boxed!(self, |client| client.scan_reverse(req))
+  }
 
   async fn get_store_safe_ts(
     &self,
@@ -332,8 +396,26 @@ impl KvClient for KvBackend {
     }
   }
 
-  async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.warm_range(start, end))
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    match self {
+      Self::TiKv(client) => client.route_prefix(start, end, max_region),
+      Self::Mock(client) => client.route_prefix(start, end, max_region),
+    }
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    match self {
+      Self::TiKv(client) => client.route_suffix(lower, upper, max_region),
+      Self::Mock(client) => client.route_suffix(lower, upper, max_region),
+    }
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    dispatch_boxed!(self, |client| client.warm_prefix(start, end, max_region))
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    dispatch_boxed!(self, |client| client.warm_suffix(lower, upper, max_region))
   }
 
   fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {

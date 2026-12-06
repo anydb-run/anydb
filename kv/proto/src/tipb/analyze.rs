@@ -162,7 +162,7 @@ pub struct FmSketch {
   pub mask: u64,
   /// Hashed values.
   #[prost(uint64, repeated, tag = "2")]
-  pub hashset: Vec<u64>,
+  pub hashset_li: Vec<u64>,
 }
 
 /// One row of a count-min sketch.

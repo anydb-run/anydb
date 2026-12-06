@@ -14,26 +14,25 @@ mod cfg;
 mod copr;
 mod error;
 mod http;
+mod join;
 mod keyspace;
 mod lock;
 mod mock;
 mod pd;
 mod real;
 mod region;
+pub mod rpc;
 mod sched;
 mod transport;
 mod txn;
 mod usage;
 
 pub use backend::{
-  BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-  CommitReq, CommitResp, CoprReq, CoprTask, DestroyReq, FlushReq, ForceLockResult, GetReq,
-  HeartbeatReq, KvBackend, KvClient, KvIdentity, PessimisticReq, PessimisticResp, PrewriteReq,
-  PrewriteResp, ResolveLockReq, RollbackReq, Route, ScanReq,
+  CoprReq, CoprTask, DestroyReq, GetReq, KvBackend, KvClient, KvIdentity, Route, ScanReq,
 };
 pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
-  OLD_VALUE_CACHE_CAP, OldValueCache, ResolvedWatermark, TICDC_VERSION,
+  OldValueCache, ResolvedWatermark,
 };
 pub use cfg::{KvCompressionCfg, KvCompressionMode, connect_transport};
 pub use copr::{

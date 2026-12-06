@@ -15,8 +15,7 @@ use std::{
 use anydb_kv_proto::{errorpb, metapb};
 use anydb_tuple::decode_memcmp;
 use hio::{
-  JoinHandle, ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim,
-  unregister_reclaim,
+  ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -26,55 +25,13 @@ use crate::txn::ReadMode;
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// One region split entry: metadata plus the clipped sub-range.
-type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
+pub(crate) type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
 
 /// One waiter list of an in-flight lookup.
 type WaiterLi<T> = Vec<oneshot::Sender<Result<T, &'static str>>>;
 
 /// In-flight lookup indexed by requested key.
 type PendingMap<T> = HashMap<Vec<u8>, WaiterLi<T>>;
-
-/// Aborts every task handle that was not consumed when the guard drops.
-///
-/// Async fan-out paths return early on `AlreadyCommitted`, a failed sibling or
-/// a cancelled caller; without the guard the remaining [`JoinHandle`]s are
-/// merely detached and their remote RPCs keep running for nobody.
-pub(crate) struct JoinGuard<T> {
-  handle_li: VecDeque<JoinHandle<T>>,
-}
-
-impl<T> JoinGuard<T> {
-  /// Creates an empty guard.
-  pub(crate) fn new() -> Self {
-    Self {
-      handle_li: VecDeque::new(),
-    }
-  }
-
-  /// Adds one spawned task to the guard.
-  pub(crate) fn push(&mut self, handle: JoinHandle<T>) {
-    self.handle_li.push_back(handle);
-  }
-
-  /// Takes the next task in spawn order, leaving the rest guarded.
-  pub(crate) fn next_handle(&mut self) -> Option<JoinHandle<T>> {
-    self.handle_li.pop_front()
-  }
-}
-
-impl<T> Drop for JoinGuard<T> {
-  fn drop(&mut self) {
-    for handle in self.handle_li.drain(..) {
-      handle.abort();
-    }
-  }
-}
-
-impl<T> Default for JoinGuard<T> {
-  fn default() -> Self {
-    Self::new()
-  }
-}
 
 /// Hottest regions kept resident per core.
 pub const DEFAULT_REGION_CAPACITY: usize = 1024;
@@ -576,6 +533,59 @@ impl LocalRegionCache {
       cursor = sub_end;
     }
     Some(out)
+  }
+
+  /// Collects at most `max_region` contiguous resident regions from `start`.
+  ///
+  /// Unlike [`Self::split_range`] this stops at the cache boundary instead of
+  /// reporting a gap, so a range spanning more regions than the cache holds is
+  /// still dispatched chunk by chunk. An empty result means the first region
+  /// is not resident yet.
+  pub fn split_range_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> RegionSplitLi {
+    let mut out = Vec::new();
+    let mut cursor = start.to_vec();
+    while cursor.as_slice() < end && out.len() < max_region {
+      let Some(meta) = self.find(&cursor) else {
+        break;
+      };
+      let sub_end = if meta.end_key.is_empty() || meta.end_key.as_slice() > end {
+        end.to_vec()
+      } else {
+        meta.end_key.clone()
+      };
+      if sub_end.as_slice() <= cursor.as_slice() {
+        break;
+      }
+      out.push((Rc::clone(&meta), cursor, sub_end.clone()));
+      cursor = sub_end;
+    }
+    out
+  }
+
+  /// Collects up to `max_region` contiguous resident regions ending at `upper`.
+  ///
+  /// The pieces are returned from the highest key downward, matching the order
+  /// a descending scan consumes them. An empty result means the region covering
+  /// the upper boundary is not resident yet.
+  pub fn split_range_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> RegionSplitLi {
+    let mut out = Vec::new();
+    let mut cursor = upper.to_vec();
+    while lower < cursor.as_slice() && out.len() < max_region {
+      let Some(meta) = self.find_before(&cursor) else {
+        break;
+      };
+      let sub_start = if meta.start_key.as_slice() < lower {
+        lower.to_vec()
+      } else {
+        meta.start_key.clone()
+      };
+      if sub_start.as_slice() >= cursor.as_slice() {
+        break;
+      }
+      out.push((Rc::clone(&meta), sub_start.clone(), cursor));
+      cursor = sub_start;
+    }
+    out
   }
 }
 

@@ -1,6 +1,13 @@
 //! CDC `EventFeedV2` ordering, old values, loop filtering and isolation.
 
-use std::{cell::Cell, error, rc::Rc};
+use std::{
+  cell::Cell,
+  error,
+  future::pending,
+  pin::pin,
+  rc::Rc,
+  task::{Context, Poll, Waker},
+};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
@@ -279,7 +286,7 @@ impl CdcSource for SeedSource {
 }
 
 #[test]
-fn new_region_seed_holds_the_checkpoint_until_it_reports() -> TestResult {
+fn new_region_seed_holds_the_checkpoint_until_the_first_resolution() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let codec = MockCluster::new().codec("anydb")?;
@@ -298,6 +305,133 @@ fn new_region_seed_holds_the_checkpoint_until_it_reports() -> TestResult {
     let second = cdc.poll().await?;
     assert_eq!(second.resolved_ts, 80);
     assert_eq!(cdc.checkpoint_ts(), 80);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Source whose second poll retires a region while still reporting its stale
+/// resolution in the same frame.
+struct RetireSource {
+  poll_cnt: Rc<Cell<u32>>,
+}
+
+impl CdcSource for RetireSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    let poll = self.poll_cnt.get();
+    self.poll_cnt.set(poll.saturating_add(1));
+    Ok(if poll == 0 {
+      CdcPollResp {
+        row_li: Vec::new(),
+        resolved_ts: 0,
+        region_resolved_li: vec![(1, 10), (2, 10)],
+        active_region_li: vec![1, 2],
+      }
+    } else {
+      // Region 1 retired, but the frame still reports a low stale resolution
+      // for it. Reviving it would pull `min_resolved()` back to 5.
+      CdcPollResp {
+        row_li: Vec::new(),
+        resolved_ts: 0,
+        region_resolved_li: vec![(1, 5), (2, 80)],
+        active_region_li: vec![2],
+      }
+    })
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    None
+  }
+}
+
+#[test]
+fn retired_region_is_not_revived_by_a_stale_resolution() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let codec = MockCluster::new().codec("anydb")?;
+    let source = RetireSource {
+      poll_cnt: Rc::new(Cell::new(0)),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 0, false, false);
+    let first = cdc.poll().await?;
+    assert_eq!(first.resolved_ts, 10);
+    let second = cdc.poll().await?;
+    // Region 2 released 80; the retired region 1 must not drag it back to 5.
+    assert_eq!(second.resolved_ts, 80);
+    assert_eq!(cdc.checkpoint_ts(), 80);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Source that suspends inside `read_at` exactly once.
+struct CancelSource {
+  keyspace: KeyspaceCodec,
+  poll_cnt: Rc<Cell<u32>>,
+  suspend_once: Rc<Cell<bool>>,
+}
+
+impl CdcSource for CancelSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    self.poll_cnt.set(self.poll_cnt.get().saturating_add(1));
+    Ok(CdcPollResp {
+      row_li: vec![cdcpb::EventRow {
+        start_ts: 1,
+        commit_ts: 10,
+        r#type: cdcpb::EventType::Commit as i32,
+        op_type: cdcpb::OpType::Put as i32,
+        key: self.keyspace.pack_key(b"row"),
+        value: b"v".to_vec(),
+        old_value: Vec::new(),
+        expire_ts_unix_sec: 0,
+        txn_source: 0,
+        generation: 0,
+      }],
+      resolved_ts: 50,
+      region_resolved_li: vec![(1, 50)],
+      active_region_li: vec![1],
+    })
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    if self.suspend_once.get() {
+      self.suspend_once.set(false);
+      pending::<()>().await;
+    }
+    Some(b"old".to_vec())
+  }
+}
+
+#[test]
+fn cancelled_poll_resumes_without_losing_the_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let codec = MockCluster::new().codec("anydb")?;
+    let source = CancelSource {
+      keyspace: codec.clone(),
+      poll_cnt: Rc::new(Cell::new(0)),
+      suspend_once: Rc::new(Cell::new(true)),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 0, false, true);
+    {
+      // Poll once without an executor: the frame is received, then the
+      // old-value read suspends, simulating a cancelled caller.
+      let mut future = pin!(cdc.poll());
+      let mut cx = Context::from_waker(Waker::noop());
+      match future.as_mut().poll(&mut cx) {
+        Poll::Pending => {}
+        Poll::Ready(_) => return Err(KvError::Cdc("poll must suspend on the old-value read")),
+      }
+    }
+    // A second poll resumes the persisted frame instead of re-requesting it.
+    let batch = cdc.poll().await?;
+    assert_eq!(batch.event_li.len(), 1);
+    assert_eq!(batch.event_li[0].value, b"v");
+    assert_eq!(
+      batch.event_li[0].old_value.as_deref(),
+      Some(b"old".as_slice())
+    );
+    assert_eq!(cdc.checkpoint_ts(), 50);
     Ok::<(), KvError>(())
   })?;
   Ok(())

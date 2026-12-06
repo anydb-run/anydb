@@ -7,9 +7,9 @@ use std::{
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, CommitPlan, DEFAULT_LOCK_TTL_MS, KvClient, KvError, MockCluster,
-  MockTiKvClient, MutationEntry, ONE_PC_MAX_MUTATION_CNT, PrewriteReq, ReadMode, RollbackReq,
-  TiKvTxn, TxnCfg, TxnMode,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, CommitPlan, DEFAULT_LOCK_TTL_MS, KvError, MockCluster,
+  MockTiKvClient, MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode,
+  rpc::{HeartbeatReq, KvTxnRpc, PrewriteReq, RollbackReq},
 };
 use anydb_kv_proto::kvrpcpb::Op;
 use anydb_tuple::encode_i64;
@@ -178,7 +178,7 @@ fn heartbeat_renews_the_lock_lease() -> TestResult {
     txn.lock(slice::from_ref(&key), false).await?;
     let renewed = txn
       .client()
-      .heartbeat(anydb_kv::HeartbeatReq {
+      .heartbeat(HeartbeatReq {
         primary: key.clone(),
         start_ts: txn.start_ts(),
         ttl: 1_000,

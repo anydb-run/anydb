@@ -6,9 +6,11 @@ use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor, tipb::FieldType};
 use hipstr::LocalHipStr;
 
-use super::{COPR_CHUNK_REGION_CNT, CoprBatch, CoprOpt, DagPlan, PagingRamp, task_from};
+use super::{
+  CoprBatch, CoprOpt, DagPlan, PagingRamp, route_chunk_forward, route_chunk_reverse, task_from,
+};
 use crate::{
-  backend::{CoprReq, KvClient, Route},
+  backend::{CoprReq, KvClient},
   error::{KvError, KvResult},
 };
 
@@ -48,11 +50,9 @@ impl<B: KvClient + 'static> CoprStream<B> {
       return Ok(None);
     }
     let route_li = if desc {
-      self
-        .route_chunk_reverse(&self.cursor, &self.range.start)
-        .await?
+      route_chunk_reverse(self.backend.as_ref(), &self.cursor, &self.range.start, 1).await?
     } else {
-      self.route_chunk(&self.cursor, &self.range.end).await?
+      route_chunk_forward(self.backend.as_ref(), &self.cursor, &self.range.end, 1).await?
     };
     let Some(route) = route_li.first().cloned() else {
       return Err(KvError::Coprocessor("no region covers the request range"));
@@ -140,56 +140,5 @@ impl<B: KvClient + 'static> CoprStream<B> {
       self.done = true;
     }
     Ok(Some(batch))
-  }
-
-  /// Resolves the contiguous covered prefix of `[start, end)` in one chunk.
-  async fn route_chunk(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<Route>> {
-    let mut route_li = self.backend.route(start, end);
-    if route_li
-      .first()
-      .is_none_or(|route| route.start.as_slice() != start)
-    {
-      self.backend.warm_range(start, end).await?;
-      route_li = self.backend.route(start, end);
-    }
-    let mut out = Vec::new();
-    let mut cursor = start.to_vec();
-    for route in route_li {
-      if route.start.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.end.clone();
-      out.push(route);
-      if out.len() >= COPR_CHUNK_REGION_CNT {
-        break;
-      }
-    }
-    Ok(out)
-  }
-
-  /// Resolves the contiguous covered suffix of `[lower, upper)` in descending
-  /// region order.
-  async fn route_chunk_reverse(&self, upper: &[u8], lower: &[u8]) -> KvResult<Vec<Route>> {
-    let mut route_li = self.backend.route(lower, upper);
-    if route_li
-      .last()
-      .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
-    {
-      self.backend.warm_range(lower, upper).await?;
-      route_li = self.backend.route(lower, upper);
-    }
-    let mut out = Vec::new();
-    let mut cursor = upper.to_vec();
-    for route in route_li.into_iter().rev() {
-      if route.end.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.start.clone();
-      out.push(route);
-      if out.len() >= COPR_CHUNK_REGION_CNT {
-        break;
-      }
-    }
-    Ok(out)
   }
 }
