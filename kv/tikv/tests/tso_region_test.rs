@@ -279,7 +279,7 @@ impl TsoSource for ProbeSource {
 }
 
 #[test]
-fn tso_batcher_serializes_batches_on_one_ordered_stream() -> TestResult {
+fn tso_batcher_serializes_batch_on_one_ordered_stream() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let source = Rc::new(ProbeSource::default());
