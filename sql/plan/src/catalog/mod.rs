@@ -7,6 +7,7 @@
 use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_catalog::{ColumnMeta, DatabaseMeta, EnumTypeMeta, IndexMeta, TableMeta};
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
+use anydb_sql_dialect::{NoSysView, SysViewProviderSpi};
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -244,10 +245,7 @@ pub trait CatalogView {
 /// catalog (for PostgreSQL, `anydb_sysview`) implements this trait, and the
 /// generic binder resolves `pg_catalog`/`information_schema` rows through the
 /// marker type instead of embedding PostgreSQL table definitions here.
-pub trait SysCatalogProvider: 'static {
-  /// Whether `schema` is a synthesized system schema.
-  fn is_system_schema(schema: &str) -> bool;
-
+pub trait SysCatalogProvider: SysViewProviderSpi {
   /// Builds one synthesized relation, or `None` when the name is unknown.
   fn relation(schema: &str, name: &str) -> Option<TableSnapshot>;
 }
@@ -256,11 +254,53 @@ pub trait SysCatalogProvider: 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoSysCatalog;
 
-impl SysCatalogProvider for NoSysCatalog {
-  fn is_system_schema(_schema: &str) -> bool {
-    false
+impl SysViewProviderSpi for NoSysCatalog {
+  fn is_system_schema(schema: &str) -> bool {
+    NoSysView::is_system_schema(schema)
   }
 
+  fn implicit_system_schema() -> Option<&'static str> {
+    NoSysView::implicit_system_schema()
+  }
+
+  fn system_schema_id() -> SchemaId {
+    NoSysView::system_schema_id()
+  }
+
+  fn system_schema_name() -> &'static str {
+    NoSysView::system_schema_name()
+  }
+
+  fn system_schema_of(schema: &str) -> Option<SchemaId> {
+    NoSysView::system_schema_of(schema)
+  }
+
+  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
+    NoSysView::system_schema_name_of(schema)
+  }
+
+  fn system_schema_name_of_id(schema_id: SchemaId) -> Option<&'static str> {
+    NoSysView::system_schema_name_of_id(schema_id)
+  }
+
+  fn is_system_relation(schema: &str, name: &str) -> bool {
+    NoSysView::is_system_relation(schema, name)
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    NoSysView::is_billing_view(view_id)
+  }
+
+  fn is_tenant_scope_view(view_id: u32) -> bool {
+    NoSysView::is_tenant_scope_view(view_id)
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    NoSysView::is_readonly_system_id(id)
+  }
+}
+
+impl SysCatalogProvider for NoSysCatalog {
   fn relation(_schema: &str, _name: &str) -> Option<TableSnapshot> {
     None
   }
@@ -418,45 +458,8 @@ pub const OFFLINE_DB_ID: DatabaseId = DatabaseId(1);
 pub const OFFLINE_TENANT_ID: TenantId = TenantId(1);
 /// Name of the schema created with every database.
 pub const PUBLIC_SCHEMA: &str = "public";
-/// Schema holding PostgreSQL system catalogs.
-pub const PG_CATALOG_SCHEMA: &str = "pg_catalog";
-/// Schema holding SQL standard information views.
-pub const INFORMATION_SCHEMA: &str = "information_schema";
-/// Synthetic schema id of `pg_catalog`.
-pub const PG_CATALOG_SCHEMA_ID: SchemaId = SchemaId::new(0);
-/// Synthetic schema id of `information_schema`.
-pub const INFORMATION_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX);
 /// Default database name of an offline snapshot.
 pub const OFFLINE_DB_NAME: &str = "anydb";
-
-/// Fixed OID of `pg_stat_tenant_usage`.
-pub const BILLING_TENANT_USAGE_OID: u32 = 9001;
-/// Fixed OID of `pg_stat_database_usage`.
-pub const BILLING_DATABASE_USAGE_OID: u32 = 9002;
-/// Fixed OID of `pg_billing_usage_hourly`.
-pub const BILLING_USAGE_HOURLY_OID: u32 = 9003;
-/// Fixed OID of `pg_billing_usage_daily`.
-pub const BILLING_USAGE_DAILY_OID: u32 = 9004;
-/// Fixed OID of `pg_billing_current`.
-pub const BILLING_CURRENT_OID: u32 = 9005;
-
-/// Whether `oid` names one of the fixed virtual billing views.
-#[inline]
-pub const fn is_billing_view_oid(oid: u32) -> bool {
-  oid >= BILLING_TENANT_USAGE_OID && oid <= BILLING_CURRENT_OID
-}
-
-/// Whether `oid` names a tenant-wide metering view.
-#[inline]
-pub const fn is_tenant_scope_view_oid(oid: u32) -> bool {
-  oid == BILLING_TENANT_USAGE_OID
-}
-
-/// Whether a schema name addresses a shared virtual system catalog.
-#[inline]
-pub fn is_system_schema(name: &str) -> bool {
-  name.eq_ignore_ascii_case(PG_CATALOG_SCHEMA) || name.eq_ignore_ascii_case(INFORMATION_SCHEMA)
-}
 
 /// Hash indexes giving every snapshot lookup O(1) amortized time.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -747,7 +750,5 @@ impl CatalogView for SchemaSnapshot {
 }
 
 mod signature;
-mod type_name;
 
 pub use signature::schema_signature;
-pub use type_name::{resolve_type_and_elem, resolve_type_text};

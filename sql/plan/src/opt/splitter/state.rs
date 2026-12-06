@@ -3,12 +3,14 @@
 use anydb_base::SqlType;
 use anydb_expr::ExprId;
 
-use crate::ir::{AggregateNode, IndexScanNode, ScanNode, SortKey, WindowNode};
+use crate::ir::{AggregateNode, IndexScanNode, PlanId, ScanNode, SortKey, WindowNode};
 
 #[derive(Debug, Default)]
 pub(crate) struct WalkState {
-  pub(crate) scan: Option<ScanNode>,
-  pub(crate) index: Option<IndexScanNode>,
+  pub(crate) scan: Option<Box<ScanNode>>,
+  pub(crate) index: Option<Box<IndexScanNode>>,
+  /// Plan node id of the chosen scan, if any.
+  pub(crate) scan_id: Option<PlanId>,
   pub(crate) agg: Option<AggregateNode>,
   pub(crate) window: Option<WindowNode>,
   pub(crate) window_k: Option<u64>,
@@ -19,6 +21,8 @@ pub(crate) struct WalkState {
   pub(crate) rls: bool,
   /// Count of filters that sit above a shape-changing operator.
   pub(crate) above_filter_cnt: u32,
+  /// Predicates that sit above a shape-changing operator.
+  pub(crate) above_pred_li: Vec<ExprId>,
   pub(crate) sort_key_li: Vec<SortKey>,
   pub(crate) sort_cnt: u32,
   pub(crate) limit: Option<u64>,

@@ -261,6 +261,7 @@ dependencies = [
  "anydb_pg_proto",
  "anydb_pg_server",
  "anydb_plan",
+ "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_srv",
  "anydb_sysview",
@@ -302,6 +303,7 @@ dependencies = [
  "hio_buf",
  "hipstr",
  "ihash",
+ "itoa",
  "jiff 1.1.0",
  "log_init",
  "prost",
@@ -309,6 +311,7 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "xor_filter",
+ "zmij",
 ]
 
 [[package]]
@@ -424,8 +427,10 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_tuple",
  "ihash",
+ "itoa",
  "sonic-rs",
  "thiserror 2.0.21",
+ "zmij",
 ]
 
 [[package]]
@@ -587,6 +592,8 @@ dependencies = [
  "anydb_parser",
  "anydb_plan",
  "anydb_plugin_spi",
+ "anydb_sql_dialect",
+ "anydb_sql_ir",
  "anydb_sysview",
  "hipstr",
  "ihash",
@@ -723,6 +730,7 @@ dependencies = [
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
+ "anydb_plan",
  "anydb_plugin_spi",
  "anydb_sql_dialect",
  "anydb_sql_ir",
@@ -946,9 +954,12 @@ dependencies = [
  "anydb_catalog",
  "anydb_fory",
  "anydb_sql_dialect",
+ "hio",
  "hipstr",
+ "jiff 1.1.0",
  "log",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -996,8 +1007,10 @@ dependencies = [
  "anydb_pg_repl",
  "anydb_pg_server",
  "anydb_plan",
+ "anydb_sql_dialect",
  "anydb_srv",
  "anydb_store",
+ "anydb_sysview",
  "anydb_tuple",
  "hio",
 ]

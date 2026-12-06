@@ -29,11 +29,11 @@ pub use expr::{
 pub use ident::{Ident, ObjectName};
 pub use parser::{SqlParserSpi, parse_sql, parse_sql_with};
 pub use shared::{
-  FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SortDir,
+  FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SetOpKind, SortDir,
 };
 pub use stmt::{
   Assignment, ConflictAction, ConflictClause, ConflictTarget, Cte, DeleteStmt, FromItem,
   InsertSource, InsertStmt, IrStmt, IsolationLevel, JoinCondition, LockingClause, MergeAction,
   MergeSource, MergeStmt, MergeWhen, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr,
-  SetOperator, ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
+  ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
 };

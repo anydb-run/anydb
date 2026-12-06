@@ -6,9 +6,10 @@ use core::{
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  ArithOp, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ForStmt, HandlerKind,
-  IfBranch, LogicalOp, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
-  RoutineStmt, RoutineVm, SqlClass, SqlState,
+  ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
+  FetchCursorStmt, ForStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
+  RaiseStmt, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutinePlace,
+  RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue, WhileStmt,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -29,12 +30,20 @@ struct DemoCursor {
 }
 
 impl RoutineCursorSpi for DemoCursor {
+  fn col_name_li(&self) -> &[hipstr::LocalHipStr<'static>] {
+    &[]
+  }
+
   async fn next_row(&mut self) -> Result<Option<Vec<OwnedDatum>>> {
     let row = self.row_li.get(self.index).cloned();
     if row.is_some() {
       self.index += 1;
     }
     Ok(row)
+  }
+
+  fn row_count(&self) -> u64 {
+    self.index as u64
   }
 }
 
@@ -67,6 +76,27 @@ impl DemoHost {
 
 impl RoutineHostSpi for DemoHost {
   type Cursor = DemoCursor;
+  type Plan = String;
+
+  async fn prepare(&mut self, sql: &str, _arg_li: &[OwnedDatum]) -> Result<Self::Plan> {
+    Ok(sql.to_owned())
+  }
+
+  async fn exec_plan(&mut self, plan: &Self::Plan) -> Result<u64> {
+    Ok(plan.len() as u64)
+  }
+
+  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> Result<Self::Cursor> {
+    self.open_cursor(&plan, &[]).await
+  }
+
+  async fn eval_expr(&mut self, _expr: &HostExpr) -> Result<OwnedDatum> {
+    Ok(OwnedDatum::Null)
+  }
+
+  async fn emit_notice(&mut self, _diagnostic: Diagnostic) -> Result<()> {
+    Ok(())
+  }
 
   async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> Result<u64> {
     self.executed_li.push((sql.to_owned(), arg_li.to_vec()));
@@ -125,7 +155,7 @@ fn int(value: i64) -> RoutineExpr {
 }
 
 fn var(name: &str) -> RoutineExpr {
-  RoutineExpr::Variable(name.to_owned())
+  RoutineExpr::Variable(name.into())
 }
 
 fn equal(left: RoutineExpr, right: RoutineExpr) -> RoutineExpr {
@@ -145,10 +175,12 @@ fn add(left: RoutineExpr, right: RoutineExpr) -> RoutineExpr {
 }
 
 fn exec(sql: &str) -> RoutineStmt {
-  RoutineStmt::Execute {
-    sql: sql.into(),
+  RoutineStmt::Execute(Box::new(ExecuteStmt {
+    source: SqlSource::Static(sql.into()),
     arg_li: Vec::new(),
-  }
+    into_li: Vec::new(),
+    strict: false,
+  }))
 }
 
 fn block(body_li: Vec<RoutineStmt>) -> RoutineBlock {
@@ -175,7 +207,7 @@ fn for_loop(label: Option<&str>, var: &str, from: i64, to: i64, body: RoutineBlo
 #[test]
 fn labelled_loop_honours_continue_and_exit() {
   let inner = block(vec![
-    RoutineStmt::If {
+    RoutineStmt::If(Box::new(IfStmt {
       branch_li: vec![IfBranch {
         condition: equal(var("i"), int(3)),
         body: Box::new(block(vec![RoutineStmt::Continue {
@@ -183,8 +215,8 @@ fn labelled_loop_honours_continue_and_exit() {
         }])),
       }],
       else_block: None,
-    },
-    RoutineStmt::If {
+    })),
+    RoutineStmt::If(Box::new(IfStmt {
       branch_li: vec![IfBranch {
         condition: equal(var("i"), int(6)),
         body: Box::new(block(vec![RoutineStmt::Exit {
@@ -192,21 +224,24 @@ fn labelled_loop_honours_continue_and_exit() {
         }])),
       }],
       else_block: None,
-    },
-    RoutineStmt::Assign {
-      name: "n".into(),
+    })),
+    RoutineStmt::Assign(Box::new(AssignStmt {
+      place: RoutinePlace::Variable("n".into()),
       value: add(var("n"), int(1)),
-    },
+    })),
     exec("tick"),
   ]);
   let body = block(vec![for_loop(Some("outer"), "i", 1, 10, inner)]);
 
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("n", OwnedDatum::Int8(0), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("counter declaration succeeds");
   assert!(block_on(vm.run(&body)).expect("loop terminates").is_none());
-  assert_eq!(vm.scope().lookup("n"), Some(&OwnedDatum::Int8(4)));
+  assert_eq!(
+    vm.scope().lookup("n"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(4)))
+  );
   assert_eq!(vm.host().count("tick"), 4);
   assert!(!vm.scope().contains("i"));
 }
@@ -214,13 +249,13 @@ fn labelled_loop_honours_continue_and_exit() {
 #[test]
 fn unlabelled_exit_leaves_only_the_innermost_loop() {
   let inner = block(vec![
-    RoutineStmt::If {
+    RoutineStmt::If(Box::new(IfStmt {
       branch_li: vec![IfBranch {
         condition: equal(var("j"), int(2)),
         body: Box::new(block(vec![RoutineStmt::Exit { label: None }])),
       }],
       else_block: None,
-    },
+    })),
     exec("inner"),
   ]);
   let outer = block(vec![for_loop(
@@ -239,7 +274,7 @@ fn unlabelled_exit_leaves_only_the_innermost_loop() {
 
 #[test]
 fn while_loop_observes_three_valued_condition() {
-  let body = block(vec![RoutineStmt::While {
+  let body = block(vec![RoutineStmt::While(Box::new(WhileStmt {
     label: None,
     condition: RoutineExpr::Logical {
       op: LogicalOp::Or,
@@ -253,20 +288,23 @@ fn while_loop_observes_three_valued_condition() {
       )))),
     },
     body: Box::new(block(vec![
-      RoutineStmt::Assign {
-        name: "i".into(),
+      RoutineStmt::Assign(Box::new(AssignStmt {
+        place: RoutinePlace::Variable("i".into()),
         value: add(var("i"), int(1)),
-      },
+      })),
       exec("step"),
     ])),
-  }]);
+  }))]);
 
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("i", OwnedDatum::Int8(0), false)
+    .declare("i", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("counter declaration succeeds");
   block_on(vm.run(&body)).expect("while loop terminates");
-  assert_eq!(vm.scope().lookup("i"), Some(&OwnedDatum::Int8(3)));
+  assert_eq!(
+    vm.scope().lookup("i"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(3)))
+  );
   assert_eq!(vm.host().count("step"), 3);
 }
 
@@ -274,9 +312,7 @@ fn while_loop_observes_three_valued_condition() {
 fn return_stops_the_routine() {
   let body = block(vec![
     exec("before"),
-    RoutineStmt::Return {
-      value: Some(int(5)),
-    },
+    RoutineStmt::Return(Some(Box::new(int(5)))),
     exec("after"),
   ]);
   let mut vm = RoutineVm::new(DemoHost::default());
@@ -309,17 +345,18 @@ fn exception_handler_sees_block_variable_and_rolls_back() {
       value: Some(int(7)),
       constant: false,
     }],
-    body_li: vec![RoutineStmt::Raise(Diagnostic::new(
-      "22012",
-      "division by zero",
-    ))],
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("22012", "division by zero"),
+    )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
       when: ExceptionWhen::Class(SqlClass::new("22")),
-      body: Box::new(block(vec![RoutineStmt::Execute {
-        sql: "handled".into(),
+      body: Box::new(block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
+        source: SqlSource::Static("handled".into()),
         arg_li: vec![var("v")],
-      }])),
+        into_li: Vec::new(),
+        strict: false,
+      }))])),
     }],
   };
 
@@ -355,7 +392,10 @@ fn normal_block_with_handler_releases_its_savepoint() {
 
 #[test]
 fn unhandled_and_other_condition_dispatch_by_sqlstate() {
-  let raise = RoutineStmt::Raise(Diagnostic::new("22012", "division by zero"));
+  let raise = RoutineStmt::Raise(Box::new(RaiseStmt::exception(Diagnostic::new(
+    "22012",
+    "division by zero",
+  ))));
   let unhandled = block(vec![raise.clone()]);
   let mut vm = RoutineVm::new(DemoHost::default());
   assert!(matches!(
@@ -380,10 +420,9 @@ fn unhandled_and_other_condition_dispatch_by_sqlstate() {
   let wrong_code = RoutineBlock {
     label: None,
     decl_li: Vec::new(),
-    body_li: vec![RoutineStmt::Raise(Diagnostic::new(
-      "23505",
-      "duplicate key",
-    ))],
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("23505", "duplicate key"),
+    )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
       when: ExceptionWhen::SqlState(SqlState::new("22012")),
@@ -402,10 +441,9 @@ fn catch_all_refuses_fatal_cancellation_and_empty_class_is_not_a_wildcard() {
   let cancelled = RoutineBlock {
     label: None,
     decl_li: Vec::new(),
-    body_li: vec![RoutineStmt::Raise(Diagnostic::new(
-      "57014",
-      "canceling statement due to user request",
-    ))],
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("57014", "canceling statement due to user request"),
+    )))],
     handler_li: vec![ExceptionHandler {
       kind: HandlerKind::Exit,
       when: ExceptionWhen::CatchAll,
@@ -427,42 +465,55 @@ fn cursor_fetch_updates_found_and_target() {
     OwnedDatum::Text("x".into()),
   ]]);
   let body = block(vec![
-    RoutineStmt::OpenCursor {
+    RoutineStmt::OpenCursor(Box::new(OpenCursorStmt {
       name: "c".into(),
-      sql: "SELECT 1, 'x'".into(),
+      source: SqlSource::Static("SELECT 1, 'x'".into()),
       arg_li: Vec::new(),
-    },
-    RoutineStmt::FetchCursor {
+    })),
+    RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
       name: "c".into(),
-      into_li: vec!["a".into(), "b".into()],
-    },
-    RoutineStmt::Execute {
-      sql: "first".into(),
+      into_li: vec![
+        RoutinePlace::Variable("a".into()),
+        RoutinePlace::Variable("b".into()),
+      ],
+    })),
+    RoutineStmt::Execute(Box::new(ExecuteStmt {
+      source: SqlSource::Static("first".into()),
       arg_li: vec![var("a"), var("b")],
-    },
-    RoutineStmt::FetchCursor {
+      into_li: Vec::new(),
+      strict: false,
+    })),
+    RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
       name: "c".into(),
-      into_li: vec!["a".into(), "b".into()],
-    },
-    RoutineStmt::Execute {
-      sql: "second".into(),
+      into_li: vec![
+        RoutinePlace::Variable("a".into()),
+        RoutinePlace::Variable("b".into()),
+      ],
+    })),
+    RoutineStmt::Execute(Box::new(ExecuteStmt {
+      source: SqlSource::Static("second".into()),
       arg_li: vec![var("a"), var("b")],
-    },
+      into_li: Vec::new(),
+      strict: false,
+    })),
     RoutineStmt::CloseCursor { name: "c".into() },
   ]);
 
   let mut vm = RoutineVm::new(host);
   vm.scope_mut()
-    .declare("a", OwnedDatum::Null, false)
+    .declare("a", VarValue::Scalar(OwnedDatum::Null), false)
     .expect("target declaration succeeds");
   vm.scope_mut()
-    .declare("b", OwnedDatum::Null, false)
+    .declare("b", VarValue::Scalar(OwnedDatum::Null), false)
     .expect("target declaration succeeds");
   block_on(vm.run(&body)).expect("cursor lifecycle succeeds");
   // `Execute` updates FOUND from the affected row count (the two bound args).
   assert!(vm.found());
   assert!(!vm.cursor_is_open("c"));
-  assert_eq!(vm.scope().lookup("a"), Some(&OwnedDatum::Int8(1)));
+  assert_eq!(
+    vm.scope().lookup("a"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(1)))
+  );
   assert_eq!(vm.host().closed_li, vec!["SELECT 1, 'x'".to_owned()]);
   assert_eq!(
     vm.host().executed_li[0].1,
@@ -474,20 +525,20 @@ fn cursor_fetch_updates_found_and_target() {
 #[test]
 fn cursor_error_is_reported_and_open_cursor_is_released_on_error() {
   let body = block(vec![
-    RoutineStmt::OpenCursor {
+    RoutineStmt::OpenCursor(Box::new(OpenCursorStmt {
       name: "c".into(),
-      sql: "SELECT 1, 2".into(),
+      source: SqlSource::Static("SELECT 1, 2".into()),
       arg_li: Vec::new(),
-    },
-    RoutineStmt::FetchCursor {
+    })),
+    RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
       name: "c".into(),
-      into_li: vec!["only".into()],
-    },
+      into_li: vec![RoutinePlace::Variable("only".into())],
+    })),
   ]);
   let host = DemoHost::with_row_li(vec![vec![OwnedDatum::Int8(1), OwnedDatum::Int8(2)]]);
   let mut vm = RoutineVm::new(host);
   vm.scope_mut()
-    .declare("only", OwnedDatum::Null, false)
+    .declare("only", VarValue::Scalar(OwnedDatum::Null), false)
     .expect("target declaration succeeds");
   assert_eq!(
     block_on(vm.run(&body)),
@@ -497,10 +548,12 @@ fn cursor_error_is_reported_and_open_cursor_is_released_on_error() {
 
   let mut vm = RoutineVm::new(DemoHost::default());
   assert_eq!(
-    block_on(vm.run(&block(vec![RoutineStmt::FetchCursor {
-      name: "missing".into(),
-      into_li: Vec::new(),
-    }]))),
+    block_on(vm.run(&block(vec![RoutineStmt::FetchCursor(Box::new(
+      FetchCursorStmt {
+        name: "missing".into(),
+        into_li: Vec::new()
+      }
+    ))]))),
     Err(Error::UndefinedCursor("missing".into()))
   );
 }
@@ -512,17 +565,20 @@ fn for_loop_handles_i64_max_without_false_overflow() {
     "i",
     i64::MAX,
     i64::MAX,
-    block(vec![RoutineStmt::Assign {
-      name: "n".into(),
+    block(vec![RoutineStmt::Assign(Box::new(AssignStmt {
+      place: RoutinePlace::Variable("n".into()),
       value: add(var("n"), int(1)),
-    }]),
+    }))]),
   )]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("n", OwnedDatum::Int8(0), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("counter declaration succeeds");
   block_on(vm.run(&body)).expect("boundary loop terminates");
-  assert_eq!(vm.scope().lookup("n"), Some(&OwnedDatum::Int8(1)));
+  assert_eq!(
+    vm.scope().lookup("n"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(1)))
+  );
 }
 
 #[test]
@@ -545,28 +601,31 @@ fn null_propagation_and_short_circuit_avoid_division_by_zero() {
     }),
   };
   let body = block(vec![
-    RoutineStmt::If {
+    RoutineStmt::If(Box::new(IfStmt {
       branch_li: vec![IfBranch {
         condition,
         body: Box::new(block(vec![exec("guarded")])),
       }],
       else_block: None,
-    },
-    RoutineStmt::Assign {
-      name: "n".into(),
+    })),
+    RoutineStmt::Assign(Box::new(AssignStmt {
+      place: RoutinePlace::Variable("n".into()),
       value: add(RoutineExpr::Constant(OwnedDatum::Null), int(1)),
-    },
+    })),
   ]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("x", OwnedDatum::Int8(0), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("x declaration succeeds");
   vm.scope_mut()
-    .declare("n", OwnedDatum::Int8(0), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
     .expect("n declaration succeeds");
   block_on(vm.run(&body)).expect("guard prevents division by zero");
   assert_eq!(vm.host().count("guarded"), 0);
-  assert_eq!(vm.scope().lookup("n"), Some(&OwnedDatum::Null));
+  assert_eq!(
+    vm.scope().lookup("n"),
+    Some(&VarValue::Scalar(OwnedDatum::Null))
+  );
 }
 
 #[test]
@@ -576,15 +635,18 @@ fn mixed_width_integer_arithmetic_promotes_the_narrow_operand() {
     "i",
     1,
     10,
-    block(vec![RoutineStmt::Assign {
-      name: "s".into(),
+    block(vec![RoutineStmt::Assign(Box::new(AssignStmt {
+      place: RoutinePlace::Variable("s".into()),
       value: add(var("s"), var("i")),
-    }]),
+    }))]),
   )]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("s", OwnedDatum::Int4(0), false)
+    .declare("s", VarValue::Scalar(OwnedDatum::Int4(0)), false)
     .expect("s declaration succeeds");
   block_on(vm.run(&body)).expect("mixed width arithmetic succeeds");
-  assert_eq!(vm.scope().lookup("s"), Some(&OwnedDatum::Int8(55)));
+  assert_eq!(
+    vm.scope().lookup("s"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(55)))
+  );
 }

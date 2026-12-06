@@ -11,7 +11,7 @@ use anydb_sql_ir as ir;
 use anydb_sql_ir::{
   Assignment, Cte, DeleteStmt, FromItem, FuncCall, InsertSource, InsertStmt, IrExpr, IrStmt,
   JoinCondition, JoinKind, ObjectName, ParamRef, QueryStmt, SelectCore, SelectItem, SetExpr,
-  SetOperator, SortDir, TypeMod, UpdateStmt, WithClause,
+  SetOpKind, SortDir, TypeMod, UpdateStmt, WithClause,
 };
 use hipstr::LocalHipStr;
 use ir::{BinaryOp, Error, UnaryOp as IrUnaryOp};
@@ -29,9 +29,9 @@ use crate::{
 pub struct PgParser;
 
 impl ir::SqlParserSpi for PgParser {
-  type Options = ();
+  type ParseOpt = ();
 
-  fn parse_sql_with(sql: &str, _opts: &Self::Options) -> ir::Result<Vec<IrStmt>> {
+  fn parse_sql_with(sql: &str, _opt: &Self::ParseOpt) -> ir::Result<Vec<IrStmt>> {
     let parsed = parse(sql).map_err(syntax_error)?;
     let mut out = Vec::with_capacity(parsed.stmt_li.len());
     for &stmt_id in &parsed.stmt_li {
@@ -143,9 +143,9 @@ fn convert_set_expr(parsed: &Parsed<'_>, node: NodeId) -> ir::Result<SetExpr> {
       ..
     }) => Ok(SetExpr::SetOp {
       op: match op {
-        SetOp::Union => SetOperator::Union,
-        SetOp::Intersect => SetOperator::Intersect,
-        SetOp::Except => SetOperator::Except,
+        SetOp::Union => SetOpKind::Union,
+        SetOp::Intersect => SetOpKind::Intersect,
+        SetOp::Except => SetOpKind::Except,
       },
       all: *all,
       left: Box::new(convert_set_expr(parsed, *left)?),
@@ -547,7 +547,7 @@ fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Result<IrExpr> 
       };
       Ok(IrExpr::Cast {
         expr: Box::new(convert_expr(parsed, *expr)?),
-        to: convert_type(parsed, ty),
+        to: Box::new(convert_type(parsed, ty)),
         implicit: false,
       })
     }

@@ -37,8 +37,8 @@ pub enum SortDir {
 /// Null placement for an `ORDER BY` item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NullOrder {
-  /// Server default, resolved from `SqlDialect::ASC_DEFAULT_NULLS` or
-  /// `SqlDialect::DESC_DEFAULT_NULLS`.
+  /// Server default, resolved from `SqlDialect::ASC_DEFAULT_NULL` or
+  /// `SqlDialect::DESC_DEFAULT_NULL`.
   #[default]
   Default,
   /// `NULLS FIRST`.
@@ -82,6 +82,17 @@ pub enum MergeMatch {
   NotMatchedByTarget,
   /// `WHEN NOT MATCHED BY SOURCE`.
   NotMatchedBySource,
+}
+
+/// Set operator that combines two queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetOpKind {
+  /// `UNION`.
+  Union,
+  /// `INTERSECT`.
+  Intersect,
+  /// `EXCEPT`.
+  Except,
 }
 
 /// Command a row-security policy applies to.

@@ -7,8 +7,10 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SqlDiag,
+  Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_SYNTAX_ERROR, SqlDiag,
 };
+use anydb_sql_dialect::{DialectDiag, SqlDialect};
 use thiserror::Error;
 
 /// `EXPLAIN` failure.
@@ -51,6 +53,18 @@ impl Error {
   /// Protocol-neutral diagnostic carrying the exact wire fields.
   pub fn to_diag(&self) -> SqlDiag {
     SqlDiag::new(self.sqlstate(), self.to_string())
+  }
+
+  /// Dialect-native diagnostic mapped through `D`'s wire policy.
+  pub fn to_diag_for<D: SqlDialect>(&self) -> DialectDiag {
+    let base = match self {
+      Self::UnsupportedFormat(_) => BaseError::Unsupported("EXPLAIN output format"),
+      Self::UnknownOption(_) => BaseError::Sql("unrecognized EXPLAIN option"),
+      Self::ExplainOption { .. } | Self::ExplainFormat(_) | Self::SerializeMode(_) => {
+        BaseError::InvalidParameter("EXPLAIN option")
+      }
+    };
+    D::map_error(&base)
   }
 }
 

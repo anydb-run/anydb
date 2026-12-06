@@ -3,11 +3,12 @@
 use anydb_base::{DatabaseId, RoleId, TenantId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, RoleContext, SchemaSnapshot};
+use anydb_sql_dialect::PgDialect;
 
 const MAX_SQLSTATE: &str = "54001";
 
-fn ctx() -> BindContext {
-  BindContext::new(
+fn ctx() -> BindContext<PgDialect> {
+  BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,

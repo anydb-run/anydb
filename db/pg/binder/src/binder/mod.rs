@@ -19,13 +19,14 @@ use anydb_expr::{CastContext, ExprId, ExprNode, UnaryOp, can_cast, type_class};
 use anydb_parser::{Alias, AstArena, Expr, Node, NodeList, StmtId};
 use anydb_plan::{
   BindContext, Error, Result, RoleContext,
-  catalog::{
-    CatalogView, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG_SCHEMA,
-    PG_CATALOG_SCHEMA_ID, TableSnapshot, ViewMeta, is_system_schema,
-  },
+  catalog::{CatalogView, TableSnapshot, ViewMeta},
   ir::{BoundValue, ExprTy, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, Slot, StmtKind},
 };
-use anydb_sysview::virtual_relation;
+use anydb_sql_dialect::PgDialect;
+use anydb_sysview::{
+  INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_system_schema,
+  virtual_relation,
+};
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -151,7 +152,7 @@ const MAX_BIND_STACK: usize = 1024 * 1024;
 /// Semantic binder over one catalog view.
 pub struct Binder<'c, C: CatalogView> {
   catalog: &'c C,
-  ctx: BindContext,
+  ctx: BindContext<PgDialect>,
   role: RoleContext,
   plan: PlanIr,
   scope_li: Vec<Scope>,
@@ -173,7 +174,7 @@ pub struct Binder<'c, C: CatalogView> {
 
 impl<'c, C: CatalogView> Binder<'c, C> {
   /// Creates a binder pinned to one catalog, database and role.
-  pub fn new(catalog: &'c C, ctx: BindContext, role: RoleContext) -> Self {
+  pub fn new(catalog: &'c C, ctx: BindContext<PgDialect>, role: RoleContext) -> Self {
     let anchor = 0u8;
     let stack_base = addr_of!(anchor) as usize;
     Self {
@@ -283,7 +284,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
 
   /// Session context.
   #[inline]
-  pub(crate) const fn context(&self) -> &BindContext {
+  pub(crate) const fn context(&self) -> &BindContext<PgDialect> {
     &self.ctx
   }
 
@@ -355,7 +356,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     };
     if is_system_schema(schema_name) {
       if virtual_relation(schema_name, name).is_some() {
-        let schema_id = if schema_name.eq_ignore_ascii_case(PG_CATALOG_SCHEMA) {
+        let schema_id = if schema_name.eq_ignore_ascii_case(PG_CATALOG) {
           PG_CATALOG_SCHEMA_ID
         } else {
           INFORMATION_SCHEMA_ID
@@ -391,7 +392,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       )
     {
       let schema_name = if relation.schema_id == PG_CATALOG_SCHEMA_ID {
-        PG_CATALOG_SCHEMA
+        PG_CATALOG
       } else {
         INFORMATION_SCHEMA
       };
@@ -427,7 +428,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
 
   /// Implicit `pg_catalog` lookup for a one-part name.
   fn pg_catalog_relation(&self, name: &str) -> Option<SchemaId> {
-    if virtual_relation(PG_CATALOG_SCHEMA, name).is_some() {
+    if virtual_relation(PG_CATALOG, name).is_some() {
       Some(PG_CATALOG_SCHEMA_ID)
     } else {
       None
@@ -1737,7 +1738,7 @@ fn int_signed(ty: SqlType) -> bool {
 /// Binds the first statement of a SQL text.
 pub fn bind_sql<C: CatalogView>(
   catalog: &C,
-  ctx: BindContext,
+  ctx: BindContext<PgDialect>,
   role: RoleContext,
   sql: &str,
 ) -> Result<PlanIr> {

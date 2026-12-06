@@ -3,43 +3,19 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  SQLSTATE_DUPLICATE_ALIAS, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
-  TimeoutKind,
+  SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_ALIAS,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE,
+  SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_SCHEMA,
+  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutKind,
 };
 use anydb_sql_ir::Error as AnydbSqlIrError;
 use hipstr::LocalHipStr;
 use thiserror::Error;
 
-/// `ambiguous_column`.
-pub const SQLSTATE_AMBIGUOUS_COLUMN: &str = "42702";
-/// `undefined_column`.
-pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
-/// `grouping_error`.
-pub const SQLSTATE_GROUPING_ERROR: &str = "42803";
-/// `invalid_column_reference`.
-pub const SQLSTATE_INVALID_COLUMN_REFERENCE: &str = "42P10";
-/// `undefined_function`.
-pub const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
-/// `undefined_schema`.
-pub const SQLSTATE_UNDEFINED_SCHEMA: &str = "3F000";
-/// `undefined_object`.
-pub const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
-/// `undefined_table`.
-pub const SQLSTATE_UNDEFINED_TABLE: &str = "42P01";
-/// `datatype_mismatch`.
-pub const SQLSTATE_DATATYPE_MISMATCH: &str = "42804";
-/// `feature_not_supported`.
-pub const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
-/// `invalid_parameter_value`.
-pub const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
-/// `syntax_error`.
-pub const SQLSTATE_SYNTAX_ERROR: &str = "42601";
-/// `invalid_catalog_name`, raised for an unknown database name.
-pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
-/// `internal_error`.
-pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
-/// `program_limit_exceeded`.
-pub const SQLSTATE_PROGRAM_LIMIT_EXCEEDED: &str = "54001";
+/// `program_limit_exceeded` raised when binding nests deeper than the limit.
+const SQLSTATE_STACK_DEPTH_EXCEEDED: &str = "54001";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = CoreResult<T, Error>;
@@ -284,7 +260,7 @@ impl Error {
       Self::ConstraintNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::DuplicateAlias { .. } => SQLSTATE_DUPLICATE_ALIAS,
       Self::InvalidPlan(_) | Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
-      Self::StackDepthExceeded => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::StackDepthExceeded => SQLSTATE_STACK_DEPTH_EXCEEDED,
     }
   }
 

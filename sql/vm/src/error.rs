@@ -67,6 +67,21 @@ pub enum Error {
   /// A cooperating caller cancelled the routine.
   #[error("operation canceled")]
   Canceled,
+  /// A composite variable was read where one scalar is required.
+  #[error("composite value cannot be used as a scalar")]
+  NotScalar,
+  /// An addressed routine place does not exist on the current value.
+  #[error("invalid assignment target")]
+  BadPlace,
+  /// A host expression was evaluated without an async host.
+  #[error("host expression requires the asynchronous host")]
+  HostExprNeedsHost,
+  /// A strict `INTO` statement returned no row.
+  #[error("INTO clause returned no row")]
+  NoDataFound,
+  /// A named condition is not declared in the routine.
+  #[error("undefined condition `{0}`")]
+  UndefinedCondition(LocalHipStr<'static>),
 }
 
 impl Error {
@@ -86,6 +101,10 @@ impl Error {
       Self::DepthLimit => SqlState::PROGRAM_LIMIT_EXCEEDED,
       Self::Canceled => SqlState::QUERY_CANCELED,
       Self::Raised(diag) | Self::Host(diag) => diag.sqlstate,
+      Self::NotScalar | Self::BadPlace => SqlState::DATATYPE_MISMATCH,
+      Self::HostExprNeedsHost => SqlState::FEATURE_NOT_SUPPORTED,
+      Self::NoDataFound => SqlState::NO_DATA_FOUND,
+      Self::UndefinedCondition(_) => SqlState::UNDEFINED_OBJECT,
     })
   }
 

@@ -3,6 +3,7 @@ use hipstr::LocalHipStr;
 use crate::{
   diagnostic::{Diagnostic, ExceptionWhen},
   expr::RoutineExpr,
+  scope::RoutinePlace,
 };
 
 /// One variable declaration executed when its block is entered.
@@ -79,39 +80,202 @@ pub struct ForStmt {
   pub body: Box<RoutineBlock>,
 }
 
+/// One `SELECT ... INTO` or `EXECUTE` source.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlSource {
+  /// Statement text known at compile time.
+  Static(LocalHipStr<'static>),
+  /// Statement text produced at run time.
+  Dynamic(Box<RoutineExpr>),
+}
+
+/// One `INSERT`/`UPDATE`/`DELETE`/`EXECUTE` assignment target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecuteStmt {
+  /// Statement source.
+  pub source: SqlSource,
+  /// Bound arguments.
+  pub arg_li: Vec<RoutineExpr>,
+  /// `INTO` targets; a missing row raises `NO_DATA_FOUND` under `strict`.
+  pub into_li: Vec<RoutinePlace>,
+  /// Whether a statement that affects no row raises an error.
+  pub strict: bool,
+}
+
+/// One cursor opened by `OPEN`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCursorStmt {
+  /// Cursor name.
+  pub name: LocalHipStr<'static>,
+  /// Query source.
+  pub source: SqlSource,
+  /// Bound query arguments.
+  pub arg_li: Vec<RoutineExpr>,
+}
+
+/// One `FETCH ... INTO`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchCursorStmt {
+  /// Cursor name.
+  pub name: LocalHipStr<'static>,
+  /// Target variables or fields.
+  pub into_li: Vec<RoutinePlace>,
+}
+
+/// One `RETURN NEXT expr` or `RETURN QUERY ...`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnQueryStmt {
+  /// Query source.
+  pub source: SqlSource,
+  /// Bound query arguments.
+  pub arg_li: Vec<RoutineExpr>,
+}
+
+/// One `RETURN <record>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnRecordStmt {
+  /// Record fields in declaration order.
+  pub field_li: Vec<RoutineExpr>,
+}
+
+/// Severity of a `RAISE` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RaiseLevel {
+  /// `RAISE EXCEPTION`.
+  #[default]
+  Exception,
+  /// `RAISE WARNING`.
+  Warning,
+  /// `RAISE NOTICE`.
+  Notice,
+  /// `RAISE INFO`.
+  Info,
+  /// `RAISE LOG`.
+  Log,
+  /// `RAISE DEBUG`.
+  Debug,
+}
+
+/// Message format of one `RAISE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseFormat {
+  /// Re-raise without a new message.
+  Bare,
+  /// `RAISE 'message'`.
+  Message,
+  /// `RAISE SQLSTATE 'xxxxx'`.
+  Condition,
+  /// `RAISE condition_name`.
+  ConditionName,
+}
+
+impl RaiseStmt {
+  /// Builds an `EXCEPTION` carrying `condition`.
+  pub fn exception(condition: Diagnostic) -> Self {
+    Self {
+      level: RaiseLevel::Exception,
+      format: RaiseFormat::Condition,
+      condition: Some(condition),
+      message: None,
+      arg_li: Vec::new(),
+    }
+  }
+}
+
+/// One `RAISE` statement payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaiseStmt {
+  /// Severity.
+  pub level: RaiseLevel,
+  /// Message format.
+  pub format: RaiseFormat,
+  /// Explicit condition carried by `USING` or a named condition.
+  pub condition: Option<Diagnostic>,
+  /// Message expression for [`RaiseFormat::Message`].
+  pub message: Option<RoutineExpr>,
+  /// Format arguments applied to `message`.
+  pub arg_li: Vec<RoutineExpr>,
+}
+
+/// One `GET DIAGNOSTICS` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagField {
+  /// `ROW_COUNT`.
+  RowCount,
+  /// `PG_ROUTINE_OID`.
+  RoutineOid,
+  /// `MESSAGE_TEXT`.
+  MessageText,
+  /// `RETURNED_SQLSTATE`.
+  SqlState,
+  /// `COLUMN_NAME`.
+  ColumnName,
+  /// `CONSTRAINT_NAME`.
+  ConstraintName,
+  /// `PG_EXCEPTION_DETAIL`.
+  Detail,
+  /// `PG_EXCEPTION_HINT`.
+  Hint,
+  /// `PG_EXCEPTION_CONTEXT`.
+  Context,
+}
+
+/// One `GET DIAGNOSTICS` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetDiagStmt {
+  /// Requested fields and their targets.
+  pub item_li: Vec<(DiagField, RoutinePlace)>,
+}
+
+/// One assignment statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignStmt {
+  /// Assignment target.
+  pub place: RoutinePlace,
+  /// New value.
+  pub value: RoutineExpr,
+}
+
+/// One `IF` statement payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfStmt {
+  /// Arms tested in source order.
+  pub branch_li: Vec<IfBranch>,
+  /// Optional fallback block.
+  pub else_block: Option<Box<RoutineBlock>>,
+}
+
+/// One condition-controlled loop payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhileStmt {
+  /// Optional loop label.
+  pub label: Option<LocalHipStr<'static>>,
+  /// Loop predicate.
+  pub condition: RoutineExpr,
+  /// Loop body.
+  pub body: Box<RoutineBlock>,
+}
+
+/// One unconditional loop payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoopStmt {
+  /// Optional loop label.
+  pub label: Option<LocalHipStr<'static>>,
+  /// Loop body.
+  pub body: Box<RoutineBlock>,
+}
+
 /// Statement of the shared procedural control-flow model.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoutineStmt {
-  /// Assign a new value to an existing variable.
-  Assign {
-    /// Variable name.
-    name: LocalHipStr<'static>,
-    /// New value.
-    value: RoutineExpr,
-  },
+  /// Assign a new value to an existing variable or field.
+  Assign(Box<AssignStmt>),
   /// Conditional execution.
-  If {
-    /// Arms tested in source order.
-    branch_li: Vec<IfBranch>,
-    /// Optional fallback block.
-    else_block: Option<Box<RoutineBlock>>,
-  },
+  If(Box<IfStmt>),
   /// Condition-controlled loop.
-  While {
-    /// Optional loop label.
-    label: Option<LocalHipStr<'static>>,
-    /// Loop predicate.
-    condition: RoutineExpr,
-    /// Loop body.
-    body: Box<RoutineBlock>,
-  },
+  While(Box<WhileStmt>),
   /// Unconditional loop terminated by `EXIT`.
-  Loop {
-    /// Optional loop label.
-    label: Option<LocalHipStr<'static>>,
-    /// Loop body.
-    body: Box<RoutineBlock>,
-  },
+  Loop(Box<LoopStmt>),
   /// Inclusive integer `FOR` loop.
   For(Box<ForStmt>),
   /// Leave the innermost loop or the named loop or block.
@@ -125,42 +289,34 @@ pub enum RoutineStmt {
     label: Option<LocalHipStr<'static>>,
   },
   /// Leave the routine, optionally producing a value.
-  Return {
-    /// Optional return value.
-    value: Option<RoutineExpr>,
-  },
+  Return(Option<Box<RoutineExpr>>),
+  /// Emit one `RETURN NEXT` row.
+  ReturnNext(Box<RoutineExpr>),
+  /// Run one `RETURN QUERY`.
+  ReturnQuery(Box<ReturnQueryStmt>),
+  /// Return one record.
+  ReturnRecord(Box<ReturnRecordStmt>),
   /// Raise an application condition.
-  Raise(Diagnostic),
+  Raise(Box<RaiseStmt>),
   /// Re-raise the diagnostic captured by the current handler.
   Rethrow,
   /// Execute one SQL statement through the host.
-  Execute {
-    /// SQL text.
-    sql: LocalHipStr<'static>,
-    /// Bound arguments.
-    arg_li: Vec<RoutineExpr>,
-  },
+  Execute(Box<ExecuteStmt>),
   /// Open a forward-only cursor through the host.
-  OpenCursor {
-    /// Cursor name.
-    name: LocalHipStr<'static>,
-    /// Query text.
-    sql: LocalHipStr<'static>,
-    /// Bound arguments.
-    arg_li: Vec<RoutineExpr>,
-  },
-  /// Fetch one row into the listed variables.
-  FetchCursor {
-    /// Cursor name.
-    name: LocalHipStr<'static>,
-    /// Target variables.
-    into_li: Vec<LocalHipStr<'static>>,
-  },
+  OpenCursor(Box<OpenCursorStmt>),
+  /// Fetch one row into the listed places.
+  FetchCursor(Box<FetchCursorStmt>),
   /// Close an open cursor.
   CloseCursor {
     /// Cursor name.
     name: LocalHipStr<'static>,
   },
+  /// Commit the procedure's non-atomic transaction.
+  Commit,
+  /// Roll back the procedure's non-atomic transaction.
+  Rollback,
+  /// Read the current diagnostics area.
+  GetDiag(Box<GetDiagStmt>),
   /// Nested block with its own frame and handlers.
   Block(Box<RoutineBlock>),
 }

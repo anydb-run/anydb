@@ -5,8 +5,8 @@ use anydb_base::{EngineKind, Error};
 use crate::{
   keyword::is_pg_reserved,
   policy::{
-    CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
-    PushdownFeature, QuoteStyle, TxnDdlMode,
+    CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, LiteralEscape, NamespaceModel,
+    OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -23,8 +23,16 @@ impl SqlDialect for PgDialect {
   const COLUMN_CASE_SENSITIVE: bool = true;
   const EMPTY_STR_IS_NULL: bool = false;
   const CONCAT_NULL_PROPAGATES: bool = true;
-  const ASC_DEFAULT_NULLS: NullsOrder = NullsOrder::Last;
-  const DESC_DEFAULT_NULLS: NullsOrder = NullsOrder::First;
+  const CONCAT_FN_NULL_PROPAGATES: bool = false;
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str] = &["tableoid", "xmin", "ctid"];
+  const LITERAL_ESCAPE: LiteralEscape = LiteralEscape::BackslashPrefixed;
+  const INT_AS_BOOL: bool = false;
+  const AVG_INT_SCALE: u8 = 16;
+  const BOOL_TEXT: (&'static str, &'static str) = ("t", "f");
+  const FLOAT_NAN_HIGH: bool = true;
+  const TRIGGER_ORDER: TriggerOrder = TriggerOrder::Name;
+  const ASC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::Last;
+  const DESC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::First;
   const NAMESPACE_MODEL: NamespaceModel = NamespaceModel::ThreeLevel;
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::Transactional;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::Error;
@@ -41,10 +49,14 @@ impl SqlDialect for PgDialect {
       // Concatenation and empty-string semantics match TiKV: `''` is not NULL
       // and `||` propagates NULL. Division, case-insensitive LIKE and unsigned
       // widths stay host-evaluated until they align exactly.
-      PushdownFeature::ConcatExpr | PushdownFeature::EmptyStringNull => true,
+      PushdownFeature::ConcatExpr
+      | PushdownFeature::EmptyStringNull
+      | PushdownFeature::FloatOrderNaN
+      | PushdownFeature::IntDiv => true,
       PushdownFeature::DivExpr
       | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::UnsignedInt => false,
+      | PushdownFeature::UnsignedInt
+      | PushdownFeature::NonBinaryCollation => false,
     }
   }
 

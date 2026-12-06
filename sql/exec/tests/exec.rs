@@ -16,10 +16,11 @@ use anydb_catalog::{
 };
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, Error, ExecContext, ExecutorMeta, FilterExec, HashJoinExec,
-  IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec, PhysExec, PkKeySource, PkLookupJoinCfg,
-  PkLookupJoinExec, PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec,
-  SortKeySpec, SortedExec, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec, cmp_datum,
-  cmp_row, datum_text, decode_response, decode_response_with_default, encode_pk_col_bytes,
+  IndexLookUpExec, JoinKind, LimitExec, MergeJoinExec, NoSysViewProvider, PhysExec, PkKeySource,
+  PkLookupJoinCfg, PkLookupJoinExec, PointGetExec, Predicate, ProjectExec, SampleMethod,
+  ScalarExpr, ScanExec, SortKeySpec, SortedExec, TableSampleExec, TableScanExec, TiKvDagExec,
+  ValuesExec, cmp_datum, cmp_row, datum_text, decode_response, decode_response_with_default,
+  encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{
@@ -27,6 +28,7 @@ use anydb_kv::{
 };
 use anydb_kv_proto::tipb;
 use anydb_plan::AggFunc;
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use anydb_tuple::KeyDatum;
@@ -38,7 +40,7 @@ use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext {
+fn ctx() -> ExecContext<PgDialect, NoSysViewProvider> {
   ExecContext::new(TimeoutBudget::empty())
 }
 

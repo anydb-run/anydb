@@ -275,7 +275,7 @@ pub enum IrExpr {
     /// Source expression.
     expr: Box<IrExpr>,
     /// Target type.
-    to: TypeName,
+    to: Box<TypeName>,
     /// Whether the parser inserted the cast implicitly.
     implicit: bool,
   },

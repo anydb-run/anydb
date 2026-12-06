@@ -11,11 +11,10 @@ use core::{
   marker::PhantomData,
 };
 
-use anydb_base::EngineKind;
-use anydb_sql_dialect::{CaseFold, PgDialect, QuoteStyle, SqlDialect};
+use anydb_sql_dialect::{CaseFold, LiteralEscape, QuoteStyle, SqlDialect};
 
 /// Growable SQL text buffer bound to one dialect.
-pub struct SqlWriter<D: SqlDialect = PgDialect> {
+pub struct SqlWriter<D: SqlDialect> {
   /// Accumulated SQL text.
   pub out: String,
   dialect: PhantomData<D>,
@@ -199,10 +198,11 @@ pub fn quote_ident<D: SqlDialect>(name: &str) -> String {
 
 /// Writes `text` as a string literal using the dialect's escaping rules.
 pub fn write_literal<D: SqlDialect>(out: &mut String, text: &str) {
-  // PostgreSQL uses `E'...'` when a backslash must survive; MariaDB treats a
-  // backslash as an escape character; Oracle treats it literally.
-  let escape_backslash = matches!(D::KIND, EngineKind::Pg | EngineKind::MariaDb);
-  if escape_backslash && text.contains('\\') && D::KIND == EngineKind::Pg {
+  let escape_backslash = matches!(
+    D::LITERAL_ESCAPE,
+    LiteralEscape::Backslash | LiteralEscape::BackslashPrefixed
+  );
+  if D::LITERAL_ESCAPE == LiteralEscape::BackslashPrefixed && text.contains('\\') {
     out.push('E');
   }
   out.push('\'');

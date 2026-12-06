@@ -40,7 +40,7 @@ pub use analyze::{
 };
 pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
-pub use compile::{Compiler, CteStateMap, LeafFn, compile};
+pub use compile::{Compiler, CteStateMap, LeafBuilder, compile, compile_rc};
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
   CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
@@ -69,9 +69,9 @@ pub use operator::{
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, ExecutorMeta,
   FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec, MergeJoinExec,
   OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
-  RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec, SetOpKind,
-  SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
-  cmp_row, collect_all_async, default_null_order,
+  RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec, SingleRowExec,
+  SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, cmp_row,
+  collect_all_async, default_null_order,
 };
 pub use runtime_filter::{
   MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,

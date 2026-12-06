@@ -1,4 +1,4 @@
-//! Trigger-engine failures carrying PostgreSQL SQLSTATE codes.
+//! Trigger-engine failures carrying standard SQLSTATE codes.
 //!
 //! Engine faults live in [`EngineError`] and stay host independent. A caller's
 //! own error type crosses the boundary unchanged through [`HostFailure`], so
@@ -10,7 +10,7 @@ use core::error::Error as CoreError;
 use anydb_base::{
   ColId, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
 };
 use hipstr::LocalHipStr;
 use thiserror::Error;
@@ -32,7 +32,7 @@ pub const SQLSTATE_DUPLICATE_COLUMN: &str = "42701";
 /// The host owns the surrounding executor error type and knows its SQLSTATE;
 /// the engine forwards it untouched inside [`Error::Host`].
 pub trait HostFailure: CoreError + 'static {
-  /// PostgreSQL SQLSTATE code of this failure.
+  /// Standard SQLSTATE code of this failure.
   fn sqlstate(&self) -> &'static str;
 }
 
@@ -42,6 +42,9 @@ pub enum EngineError {
   /// A trigger called another trigger past the configured depth.
   #[error("stack depth limit exceeded")]
   StackDepthExceeded,
+  /// The statement was cancelled while firing triggers.
+  #[error("canceling statement due to user request")]
+  Canceled,
   /// Two triggers on one relation share a name.
   #[error("trigger \"{0}\" for relation already exists")]
   DuplicateTrigger(LocalHipStr<'static>),
@@ -126,10 +129,11 @@ pub enum EngineError {
 }
 
 impl EngineError {
-  /// PostgreSQL SQLSTATE code of this fault.
+  /// Standard SQLSTATE code of this fault.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
       Self::StackDepthExceeded => SQLSTATE_STACK_DEPTH,
+      Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::DuplicateTrigger(_) => SQLSTATE_DUPLICATE_OBJECT,
       Self::EmptyTriggerName
       | Self::EmptyEventSet
@@ -170,7 +174,7 @@ pub enum Error<E: HostFailure> {
 }
 
 impl<E: HostFailure> Error<E> {
-  /// PostgreSQL SQLSTATE code of the failure.
+  /// Standard SQLSTATE code of the failure.
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Host(err) => err.sqlstate(),

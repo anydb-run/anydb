@@ -4,7 +4,7 @@
 //! column list and synthesis source. The table is a compile-time slice, so
 //! resolving a name costs a short linear scan and allocates nothing.
 
-use anydb_base::SqlType;
+use anydb_base::{SchemaId, SqlType};
 
 /// Builtin catalog schema.
 pub const PG_CATALOG: &str = "pg_catalog";
@@ -2442,19 +2442,78 @@ pub fn relation_in(schema: &str, name: &str) -> Option<&'static RelationSpec> {
     .find(|rel| rel.schema.eq_ignore_ascii_case(schema) && rel.name.eq_ignore_ascii_case(name))
 }
 
+/// Synthetic schema id of `pg_catalog`.
+pub const PG_CATALOG_SCHEMA_ID: SchemaId = SchemaId::new(0);
+/// Synthetic schema id of `information_schema`.
+pub const INFORMATION_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX);
+/// First OID PostgreSQL reserves for user objects.
+pub const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
+
+/// Whether `schema` is a synthesized system schema.
+pub fn is_system_schema(schema: &str) -> bool {
+  schema.eq_ignore_ascii_case(PG_CATALOG) || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+}
+
+/// Synthetic identifier of `schema` when it is a system schema.
+pub const fn system_schema_of(schema: &str) -> Option<SchemaId> {
+  if eq_ignore_ascii_case_const(schema, PG_CATALOG) {
+    Some(PG_CATALOG_SCHEMA_ID)
+  } else if eq_ignore_ascii_case_const(schema, INFORMATION_SCHEMA) {
+    Some(INFORMATION_SCHEMA_ID)
+  } else {
+    None
+  }
+}
+
+/// Whether `id` names a read-only system object.
+pub const fn is_readonly_system_id(id: u32) -> bool {
+  id < FIRST_NORMAL_OBJECT_ID
+}
+
+const fn eq_ignore_ascii_case_const(left: &str, right: &str) -> bool {
+  let left = left.as_bytes();
+  let right = right.as_bytes();
+  if left.len() != right.len() {
+    return false;
+  }
+  let mut index = 0;
+  while index < left.len() {
+    let a = left[index];
+    let b = right[index];
+    let a = if a.is_ascii_uppercase() { a + 32 } else { a };
+    let b = if b.is_ascii_uppercase() { b + 32 } else { b };
+    if a != b {
+      return false;
+    }
+    index += 1;
+  }
+  true
+}
+
 /// Looks up a relation by OID.
 pub fn relation_by_oid(oid: u32) -> Option<&'static RelationSpec> {
   RELATION_LI.iter().find(|rel| rel.oid == oid)
 }
 
+/// Fixed OID of `pg_stat_tenant_usage`.
+pub const BILLING_TENANT_USAGE_OID: u32 = 9001;
+/// Fixed OID of `pg_stat_database_usage`.
+pub const BILLING_DATABASE_USAGE_OID: u32 = 9002;
+/// Fixed OID of `pg_billing_usage_hourly`.
+pub const BILLING_USAGE_HOURLY_OID: u32 = 9003;
+/// Fixed OID of `pg_billing_usage_daily`.
+pub const BILLING_USAGE_DAILY_OID: u32 = 9004;
+/// Fixed OID of `pg_billing_current`.
+pub const BILLING_CURRENT_OID: u32 = 9005;
+
 /// Whether `oid` names a read-only billing view.
 pub fn is_billing_view(oid: u32) -> bool {
-  matches!(oid, 9001..=9005)
+  matches!(oid, BILLING_TENANT_USAGE_OID..=BILLING_CURRENT_OID)
 }
 
 /// Whether `oid` names a tenant-wide metering view.
 pub fn is_tenant_scope_view(oid: u32) -> bool {
-  oid == 9001
+  oid == BILLING_TENANT_USAGE_OID
 }
 
 /// All relations visible in one virtual schema.

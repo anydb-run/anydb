@@ -2,8 +2,8 @@
 
 use core::{ops::Range, slice};
 
-use anydb_plan::{PlanId, PlanNode, PlanRef, SetOpKind};
-use anydb_sql_ir::JoinKind;
+use anydb_plan::{PlanId, PlanNode, PlanRef};
+use anydb_sql_ir::{JoinKind, SetOpKind};
 
 use super::name::{ExplainName, RelationName};
 
@@ -160,7 +160,7 @@ pub fn relation_of<'a, N: ExplainName>(
   match plan.node(id)? {
     PlanNode::Scan(scan) => name_src.relation(scan.table_id),
     PlanNode::IndexScan(scan) => name_src.relation(scan.table_id),
-    PlanNode::SysViewScan(scan) => name_src.view(scan.view_oid),
+    PlanNode::SysViewScan(scan) => name_src.view(scan.view_id),
     PlanNode::ViewScan(scan) => name_src.view(scan.view_id),
     PlanNode::Insert(insert) => name_src.relation(insert.table_id),
     PlanNode::Update(update) => name_src.relation(update.table_id),

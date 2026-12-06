@@ -1,10 +1,10 @@
 //! Shared compile-time [`SqlDialect`] strategy trait.
 
-use anydb_base::{EngineKind, Error};
+use anydb_base::{EngineKind, Error, SqlType};
 
 use crate::policy::{
-  CaseFold, DialectDiag, DivByZeroMode, DmlCoercion, NamespaceModel, NullsOrder, OverflowMode,
-  PushdownFeature, QuoteStyle, TxnDdlMode,
+  CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
+  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
 };
 
 /// Static-dispatch dialect policy shared by `sql/plan`, `sql/gen`, and `sql/exec`.
@@ -21,12 +21,30 @@ pub trait SqlDialect: 'static {
   const COLUMN_CASE_SENSITIVE: bool;
   /// Whether empty string `''` collapses to SQL `NULL` (Oracle).
   const EMPTY_STR_IS_NULL: bool;
-  /// Whether concatenating `NULL` propagates `NULL` (`PG`: true for `||`, `Oracle`: `'a' || NULL == 'a'`).
+  /// Whether the `||` operator propagates `NULL` (`PG`: true, `Oracle`: `'a' || NULL == 'a'`).
   const CONCAT_NULL_PROPAGATES: bool;
+  /// Whether the `concat(...)` function propagates `NULL` (MariaDB returns the non-NULL side).
+  const CONCAT_FN_NULL_PROPAGATES: bool;
+  /// Implicit system column names exposed by every base relation, in row order.
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str];
+  /// Whether the dialect exposes any implicit system column.
+  const HAS_IMPLICIT_SYS_COL: bool = !Self::IMPLICIT_SYS_COL_LI.is_empty();
+  /// How a string literal escapes an embedded quote.
+  const LITERAL_ESCAPE: LiteralEscape;
+  /// Whether an integer is accepted directly in a boolean context (MariaDB).
+  const INT_AS_BOOL: bool;
+  /// Decimal scale PostgreSQL and MariaDB attach to `avg` over an integer column.
+  const AVG_INT_SCALE: u8;
+  /// Text rendered for `true` and `false` when casting a boolean to text.
+  const BOOL_TEXT: (&'static str, &'static str);
+  /// Whether `NaN` sorts above every finite floating-point value.
+  const FLOAT_NAN_HIGH: bool;
+  /// Relative firing order of triggers on the same relation.
+  const TRIGGER_ORDER: TriggerOrder;
   /// Default `NULL` placement for `ORDER BY col ASC`.
-  const ASC_DEFAULT_NULLS: NullsOrder;
+  const ASC_DEFAULT_NULL: DefaultNullOrder;
   /// Default `NULL` placement for `ORDER BY col DESC`.
-  const DESC_DEFAULT_NULLS: NullsOrder;
+  const DESC_DEFAULT_NULL: DefaultNullOrder;
   /// Namespace resolution hierarchy below tenant.
   const NAMESPACE_MODEL: NamespaceModel;
   /// Whether DDL commands auto-commit the active transaction.
@@ -37,6 +55,39 @@ pub trait SqlDialect: 'static {
   const OVERFLOW_MODE: OverflowMode;
   /// Overflow policy when storing a value into a column with a narrower type.
   const DML_OVERFLOW_MODE: DmlCoercion = DmlCoercion::Error;
+
+  /// Static type of an aggregate result in this dialect.
+  ///
+  /// `arg_scale` is the decimal scale of the argument when it is known, so a
+  /// dialect can keep `avg(numeric(p,s))` exact. Names are the canonical
+  /// lowercase aggregate names (`count`, `sum`, `avg`, ...).
+  fn agg_result_type(name: &str, arg_ty: SqlType, _arg_scale: u8) -> SqlType {
+    match name {
+      "count" => SqlType::Int8,
+      "avg" | "var_pop" | "var_samp" | "stddev" | "stddev_pop" | "stddev_samp" => SqlType::Numeric,
+      "sum" => match arg_ty {
+        SqlType::Int1 | SqlType::Int2 | SqlType::Int4 => SqlType::Int8,
+        SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 => SqlType::Uint8,
+        SqlType::Int8 | SqlType::Uint8 | SqlType::Int128 | SqlType::Uint128 | SqlType::Numeric => {
+          SqlType::Numeric
+        }
+        SqlType::Float4 => SqlType::Float4,
+        SqlType::Float8 => SqlType::Float8,
+        other => other,
+      },
+      _ => arg_ty,
+    }
+  }
+
+  /// Default schema names searched by an unqualified name, without the
+  /// implicit system schema.
+  fn default_search_path() -> &'static [&'static str] {
+    match Self::NAMESPACE_MODEL {
+      NamespaceModel::ThreeLevel => &["$user", "public"],
+      NamespaceModel::TwoLevel => &["public"],
+      NamespaceModel::UserAsSchema => &["$user"],
+    }
+  }
 
   /// Appends normalized identifier characters into `out` without extra intermediate allocation.
   #[inline]

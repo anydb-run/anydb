@@ -1,8 +1,8 @@
-//! Row- and statement-level trigger engine for PostgreSQL 19.
+//! Row- and statement-level trigger engine for SQL engines.
 //!
 //! Firing is driven by the event bitmap on [`TriggerMask`], so a table without
-//! triggers pays one bitwise AND per statement. Triggers in one phase run in
-//! `tgname` byte order; a `BEFORE` row trigger may rewrite `NEW`, after which
+//! triggers pays one bitwise AND per statement. Triggers in one phase run in the
+//! dialect's configured order; a `BEFORE` row trigger may rewrite `NEW`, after which
 //! the generated-column, `NOT NULL`/`CHECK`, secondary-index and partition
 //! routing checks run again. Returning `NULL` from a `BEFORE` row trigger is
 //! reported as [`Action::Skip`] and drops the tuple.
@@ -40,9 +40,9 @@ pub use error::{
 pub use host::TriggerHost;
 pub use meta::{
   Enable, Event, EventSet, Level, PHASE_CNT, ReplRole, Timing, TransitionName, TriggerMask,
-  TriggerMeta, TriggerOrder, TriggerSet,
+  TriggerMeta, TriggerSet,
 };
-pub use row::{Action, IndexEntry, IndexMutation, RowAction, RowImage, changed_col_li};
+pub use row::{Action, IndexEntry, IndexMutation, RowAction, RowImage, RowView, changed_col_li};
 pub use runner::TriggerRunner;
 pub use spill::{
   DEFAULT_WORK_MEM, SpillHandle, TransitionBuffer, TransitionCapture, TransitionIter,

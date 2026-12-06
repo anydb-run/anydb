@@ -1,6 +1,6 @@
 //! Trigger descriptors, event bitmaps and the name-ordered dispatch table.
 //!
-//! PostgreSQL fires triggers of one phase in `tgname` byte order, so a
+//! Dialects fire triggers of one phase either in `tgname` byte order or in
 //! [`TriggerSet`] keeps a single name-sorted vector plus one index list per
 //! `(timing, level, event)` phase. [`TriggerMask`] compresses those 24 phases
 //! into a `u32`: a relation with no triggers is rejected by one bitwise AND.
@@ -8,6 +8,7 @@
 use core::fmt;
 
 use anydb_base::ColId;
+use anydb_sql_dialect::{SqlDialect, TriggerOrder};
 use hipstr::LocalHipStr;
 
 use crate::error::EngineError;
@@ -82,7 +83,7 @@ pub enum Event {
 }
 
 impl Event {
-  /// Every event in PostgreSQL's `tgtype` order.
+  /// Every event in trigger-bit order.
   pub const ALL: [Self; 4] = [Self::Insert, Self::Update, Self::Delete, Self::Truncate];
 
   /// `CREATE TRIGGER` spelling.
@@ -369,32 +370,6 @@ impl TriggerMeta {
     }
   }
 
-  /// `pg_trigger.tgtype` bits.
-  pub const fn tgtype(&self) -> i16 {
-    let mut flag = 0i16;
-    if matches!(self.level, Level::Row) {
-      flag |= 1;
-    }
-    flag |= match self.timing {
-      Timing::Before => 2,
-      Timing::After => 0,
-      Timing::InsteadOf => 64,
-    };
-    if self.event_set.has(Event::Insert) {
-      flag |= 4;
-    }
-    if self.event_set.has(Event::Delete) {
-      flag |= 8;
-    }
-    if self.event_set.has(Event::Update) {
-      flag |= 16;
-    }
-    if self.event_set.has(Event::Truncate) {
-      flag |= 32;
-    }
-    flag
-  }
-
   /// Whether this trigger watches column `col_id` after an `UPDATE`.
   ///
   /// An empty column list means every column can fire it.
@@ -497,16 +472,6 @@ const fn phase_index(timing: Timing, level: Level, event: Event) -> usize {
   (timing as usize * 2 + level as usize) * 4 + event as usize
 }
 
-/// Firing order of triggers that share a phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TriggerOrder {
-  /// `tgname` byte order (PostgreSQL).
-  #[default]
-  Name,
-  /// Catalog creation order (MariaDB and Oracle `FOLLOWS`/`PRECEDES`).
-  Creation,
-}
-
 /// One relation's triggers plus a CSR dispatch table.
 ///
 /// `dispatch_li` holds `u16` trigger indices grouped by phase; `phase_off[i]`
@@ -524,6 +489,11 @@ impl TriggerSet {
   /// Sorts `trigger_li` by `tgname` and builds the dispatch lists.
   pub fn new(trigger_li: Vec<TriggerMeta>) -> Result<Self, EngineError> {
     Self::with_order(trigger_li, TriggerOrder::Name)
+  }
+
+  /// Builds the dispatch lists with the firing order of dialect `D`.
+  pub fn for_dialect<D: SqlDialect>(trigger_li: Vec<TriggerMeta>) -> Result<Self, EngineError> {
+    Self::with_order(trigger_li, D::TRIGGER_ORDER)
   }
 
   /// Builds the dispatch lists with an explicit firing order.

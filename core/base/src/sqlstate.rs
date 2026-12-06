@@ -86,3 +86,11 @@ pub const SQLSTATE_NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 pub const SQLSTATE_INVALID_TRANSACTION_TERMINATION: &str = "2D000";
 /// `invalid_object_definition`.
 pub const SQLSTATE_INVALID_OBJECT_DEFINITION: &str = "42P17";
+/// `ambiguous_column`.
+pub const SQLSTATE_AMBIGUOUS_COLUMN: &str = "42702";
+/// `grouping_error`.
+pub const SQLSTATE_GROUPING_ERROR: &str = "42803";
+/// `invalid_schema_name`.
+pub const SQLSTATE_UNDEFINED_SCHEMA: &str = "3F000";
+/// `invalid_catalog_name`.
+pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";

@@ -1,22 +1,24 @@
 //! Four-level namespace, Mode A injection, system columns and DDL binding.
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, PrivFlag, RoleId, SchemaId, ScopeId, SqlType, TableId,
-  TenantId,
+  ColId, DatabaseId, LockStrength, LockWait, PrivFlag, RoleId, SQLSTATE_AMBIGUOUS_COLUMN,
+  SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_COLUMN,
+  SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_TABLE, SchemaId,
+  ScopeId, SqlType, TableId, TenantId,
 };
 use anydb_catalog::ConstraintKind;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, CatalogView, ConflictAction, Error, ForeignKey, MergeActionPlan, OFFLINE_DB_NAME,
-  PlanId, PlanIr, PlanNode, RoleContext, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_UNDEFINED_DATABASE, SchemaSnapshot, TableSnapshot,
+  PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot, TableSnapshot,
   test_support::{SharedTableSpec, shared_table},
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_sysview::virtual_relation;
 use hipstr::LocalHipStr;
 
-fn ctx() -> BindContext {
-  BindContext::new(
+fn ctx() -> BindContext<PgDialect> {
+  BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,
@@ -32,7 +34,11 @@ fn bind(schema: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Error> {
   bind_sql(schema, ctx(), role(), sql)
 }
 
-fn bind_with(schema: &SchemaSnapshot, ctx: BindContext, sql: &str) -> Result<PlanIr, Error> {
+fn bind_with(
+  schema: &SchemaSnapshot,
+  ctx: BindContext<PgDialect>,
+  sql: &str,
+) -> Result<PlanIr, Error> {
   bind_sql(schema, ctx, role(), sql)
 }
 
@@ -317,22 +323,22 @@ fn sqlstates_are_reported() -> Result<(), Error> {
   let err = bind(&schema, "SELECT missing FROM plain").err();
   assert_eq!(
     err.map(|error| error.sqlstate()),
-    Some(anydb_plan::SQLSTATE_UNDEFINED_COLUMN)
+    Some(SQLSTATE_UNDEFINED_COLUMN)
   );
   let err = bind(&schema, "SELECT id FROM absent").err();
   assert_eq!(
     err.map(|error| error.sqlstate()),
-    Some(anydb_plan::SQLSTATE_UNDEFINED_TABLE)
+    Some(SQLSTATE_UNDEFINED_TABLE)
   );
   let err = bind(&schema, "SELECT id FROM plain, plain").err();
   assert_eq!(
     err.map(|error| error.sqlstate()),
-    Some(anydb_plan::SQLSTATE_AMBIGUOUS_COLUMN)
+    Some(SQLSTATE_AMBIGUOUS_COLUMN)
   );
   let err = bind(&schema, "SELECT no_such_func(id) FROM plain").err();
   assert_eq!(
     err.map(|error| error.sqlstate()),
-    Some(anydb_plan::SQLSTATE_UNDEFINED_FUNCTION)
+    Some(SQLSTATE_UNDEFINED_FUNCTION)
   );
   Ok(())
 }
@@ -622,7 +628,7 @@ fn type_mismatch_uses_datatype_sqlstate() -> Result<(), Error> {
   let err = bind(&schema, "SELECT id + name FROM plain").err();
   assert_eq!(
     err.map(|error| error.sqlstate()),
-    Some(anydb_plan::SQLSTATE_DATATYPE_MISMATCH)
+    Some(SQLSTATE_DATATYPE_MISMATCH)
   );
   Ok(())
 }

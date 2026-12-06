@@ -1,4 +1,4 @@
-impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
   fn build_window(&mut self, window: WindowNode) -> Result<PhysExec> {
     let child = self.build(window.input)?;
     let out_ty = child.schema().to_vec();
@@ -82,14 +82,22 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let cte_state = self.cte_state.clone();
+    let spill = SpillCfg {
+      dir: self.spill_dir.clone(),
+      work_mem: self.spill_work_mem,
+      dag_stat: self.dag_stat.clone(),
+    };
     let factory: LateralFactory = Box::new(move || {
-      let mut compiler = Compiler::<D, P>::with_outer(
+      let mut compiler = Compiler::<D, P, L>::with_outer(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&builder_outer),
-        param_li.clone(),
-        sys_host.clone(),
-        cte_state.clone(),
+        SharedCfg {
+          param_li: param_li.clone(),
+          sys_host: sys_host.clone(),
+          cte_state: cte_state.clone(),
+          spill: spill.clone(),
+        },
       );
       let child = compiler.build(right)?;
       let child = compiler.wrap_subquery(right, child)?;
@@ -124,14 +132,24 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let cte_state = self.cte_state.clone();
+    let spill = SpillCfg {
+      dir: self.spill_dir.clone(),
+      work_mem: self.spill_work_mem,
+      dag_stat: self.dag_stat.clone(),
+    };
     let factory: RecursiveFactory = Box::new(move || {
-      let mut compiler = Compiler::<D, P>::with_recursive(
+      let mut compiler = Compiler::<D, P, L>::with_recursive(
         Rc::clone(&plan),
         Rc::clone(&leaf),
         Rc::clone(&step_delta),
         id,
         step_ty.clone(),
-        param_li.clone(),
+        SharedCfg {
+          param_li: param_li.clone(),
+          sys_host: sys_host.clone(),
+          cte_state: cte_state.clone(),
+          spill: spill.clone(),
+        },
       );
       compiler.cte_state = cte_state.clone();
       compiler.sys_host = sys_host.clone();

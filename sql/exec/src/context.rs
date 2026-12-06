@@ -4,13 +4,12 @@
 #[cfg(debug_assertions)]
 use core::pin::Pin;
 use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
-use std::{rc::Rc, time::Instant};
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use anydb_base::{
-  DatabaseId, EngineKind, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us,
-};
+use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::RpcUsage;
+use anydb_plan::opt::DagRuntimeStat;
 use anydb_sql_dialect::{DialectDiag, DivByZeroMode, OverflowMode, PgDialect, SqlDialect};
 use hio::{Either, rt::tuning::SchedGroup, sync::AbortToken, time::timeout_at};
 use ihash::HashMap;
@@ -130,14 +129,14 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
   EvalPolicy {
     empty_str_is_null: D::EMPTY_STR_IS_NULL,
     concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
-    concat_fn_null_propagates: matches!(D::KIND, EngineKind::MariaDb),
+    concat_fn_null_propagates: D::CONCAT_FN_NULL_PROPAGATES,
     div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
     overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
   }
 }
 
 /// Pull-time state shared by every executor of one statement.
-pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewProvider> {
+pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -161,7 +160,13 @@ pub struct ExecContext<D: SqlDialect = PgDialect, P: SysViewHostSpi = NoSysViewP
   /// Rows produced but not yet exposed by a suspended portal.
   pub portal_buffer: Option<DataChunk>,
   /// Wall-clock timestamp fixed for the whole statement, in microseconds.
-  pub now_micros: i64,
+  pub now_micro: i64,
+  /// Directory spill files are written to; `None` keeps every run in memory.
+  pub spill_dir: Option<PathBuf>,
+  /// Memory budget that triggers spilling; zero falls back to `work_mem`.
+  pub spill_work_mem: usize,
+  /// Shared sink for the TiKV DAG runtime counters of the last execution.
+  pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
   policy: EvalPolicy,
   /// Optional system-view host for system functions and `::regclass`.
@@ -194,7 +199,10 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       emitted_row: 0,
       suspended: false,
       portal_buffer: None,
-      now_micros: now_us(),
+      now_micro: now_us(),
+      spill_dir: None,
+      spill_work_mem: 0,
+      dag_stat: None,
       policy: dialect_policy::<D>(),
       sys_host: None,
       effect: None,
@@ -249,6 +257,34 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
     self.work_mem = work_mem;
     self
+  }
+
+  /// Sets the directory external operators spill into.
+  pub fn with_spill_dir(mut self, spill_dir: PathBuf) -> Self {
+    self.spill_dir = Some(spill_dir);
+    self
+  }
+
+  /// Sets the spill threshold; zero falls back to [`Self::work_mem`].
+  pub const fn with_spill_work_mem(mut self, spill_work_mem: usize) -> Self {
+    self.spill_work_mem = spill_work_mem;
+    self
+  }
+
+  /// Attaches the shared DAG runtime counter sink.
+  pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
+    self.dag_stat = Some(dag_stat);
+    self
+  }
+
+  /// Effective spill threshold.
+  #[inline]
+  pub const fn spill_budget(&self) -> usize {
+    if self.spill_work_mem == 0 {
+      self.work_mem
+    } else {
+      self.spill_work_mem
+    }
   }
 
   /// Binds the billing identity.

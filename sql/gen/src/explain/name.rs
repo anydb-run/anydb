@@ -33,7 +33,7 @@ pub trait ExplainName {
   /// Resolves an index name.
   fn index_name(&self, index_id: IndexId) -> Option<&str>;
   /// Resolves a synthesized view by OID.
-  fn view(&self, view_oid: u32) -> Option<&RelationName>;
+  fn view(&self, view_id: u32) -> Option<&RelationName>;
 }
 
 impl ExplainName for () {
@@ -43,7 +43,7 @@ impl ExplainName for () {
   fn index_name(&self, _index_id: IndexId) -> Option<&str> {
     None
   }
-  fn view(&self, _view_oid: u32) -> Option<&RelationName> {
+  fn view(&self, _view_id: u32) -> Option<&RelationName> {
     None
   }
 }
@@ -73,8 +73,8 @@ impl NamedExplain {
 
   /// Registers one synthesized view.
   #[must_use]
-  pub fn with_view(mut self, view_oid: u32, name: RelationName) -> Self {
-    self.view_li.insert(view_oid, name);
+  pub fn with_view(mut self, view_id: u32, name: RelationName) -> Self {
+    self.view_li.insert(view_id, name);
     self
   }
 }
@@ -86,7 +86,7 @@ impl ExplainName for NamedExplain {
   fn index_name(&self, index_id: IndexId) -> Option<&str> {
     self.index_li.get(&index_id).map(String::as_str)
   }
-  fn view(&self, view_oid: u32) -> Option<&RelationName> {
-    self.view_li.get(&view_oid)
+  fn view(&self, view_id: u32) -> Option<&RelationName> {
+    self.view_li.get(&view_id)
   }
 }

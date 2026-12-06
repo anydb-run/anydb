@@ -20,14 +20,14 @@ use anydb_parser::{
 use anydb_plan::{
   DefaultValue, Error, ForeignKey, PolicyMeta, Result, SchemaMeta, SchemaSnapshot,
   SchemaSnapshotContent, SequenceMeta, TableSnapshot, ViewColumn, ViewMeta,
-  catalog::{
-    OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, resolve_type_and_elem,
-    schema_signature,
-  },
+  catalog::{OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, schema_signature},
 };
 use hipstr::LocalHipStr;
 
-use crate::binder::{canonical_index_elem, index_elem_attr, parse_error};
+use crate::{
+  binder::{canonical_index_elem, index_elem_attr, parse_error},
+  resolve_type_and_elem,
+};
 
 fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text.as_ref()))

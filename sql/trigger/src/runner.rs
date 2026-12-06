@@ -12,31 +12,28 @@ use core::marker::PhantomData;
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_catalog::{ConstraintKind, IndexMeta, IndexState, TableMeta};
-use anydb_sql_dialect::{PgDialect, SqlDialect};
+use anydb_sql_dialect::SqlDialect;
+use hio::sync::AbortToken;
 use log::debug;
 
 use crate::{
   error::{EngineError, Error},
   host::TriggerHost,
   meta::{Event, Level, ReplRole, Timing, TriggerMeta, TriggerSet},
-  row::{Action, IndexMutation, RowAction, RowImage, changed_col_li, needs_generated},
+  row::{Action, IndexMutation, RowAction, RowImage, RowView, changed_col_li, needs_generated},
   spill::{TransitionCapture, TransitionSpill},
   stack::StackGuard,
 };
 
 /// Trigger dispatcher bound to one statement, one relation and one host.
-pub struct TriggerRunner<
-  'a,
-  H: TriggerHost,
-  S: TransitionSpill<Error = H::Error>,
-  D: SqlDialect = PgDialect,
-> {
+pub struct TriggerRunner<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect> {
   meta: &'a TableMeta,
   set: &'a TriggerSet,
   host: &'a mut H,
   spill: &'a mut S,
   stack: &'a StackGuard,
   role: ReplRole,
+  abort: Option<AbortToken>,
   _dialect: PhantomData<D>,
 }
 
@@ -59,8 +56,24 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       spill,
       stack,
       role,
+      abort: None,
       _dialect: PhantomData,
     }
+  }
+
+  /// Attaches a cooperative cancellation token.
+  #[must_use]
+  pub fn with_abort(mut self, abort: AbortToken) -> Self {
+    self.abort = Some(abort);
+    self
+  }
+
+  /// Cancellation and deadline checkpoint run before every trigger call.
+  async fn checkpoint(&mut self) -> Result<(), Error<H::Error>> {
+    if self.abort.as_ref().is_some_and(AbortToken::is_aborted) {
+      return Err(EngineError::Canceled.into());
+    }
+    self.host.checkpoint().await.map_err(Error::Host)
   }
 
   /// `session_replication_role` of this statement.
@@ -76,6 +89,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     target_col_li: &[ColId],
     capture: Option<&mut TransitionCapture>,
   ) -> Result<(), Error<H::Error>> {
+    self.checkpoint().await?;
     if !self.set.mask().has(timing, Level::Statement, event) {
       return Ok(());
     }
@@ -108,7 +122,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
           return Err(EngineError::TransitionMissing.into());
         }
       }
-      let mut transition = match capture.as_deref() {
+      let transition = match capture.as_deref() {
         Some(capture) if trigger.transition.has_any() => {
           Some(capture.view(&*self.spill, &trigger.transition))
         }
@@ -117,7 +131,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       let _token = self.stack.enter()?;
       self
         .host
-        .invoke_statement(trigger, event, transition.as_mut())
+        .invoke_statement(self.meta, trigger, event, transition.as_ref())
         .await?;
     }
     Ok(())
@@ -132,6 +146,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     new: RowImage,
     target_col_li: &[ColId],
   ) -> Result<RowAction, Error<H::Error>> {
+    self.checkpoint().await?;
     check_row_presence(event, old, Some(&new))?;
     new.check_shape(self.meta)?;
     if let Some(old) = old {
@@ -160,6 +175,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
 
   /// Fires `BEFORE DELETE` row triggers; `Action::Skip` drops the tuple.
   pub async fn before_delete(&mut self, old: &RowImage) -> Result<Action, Error<H::Error>> {
+    self.checkpoint().await?;
     old.check_shape(self.meta)?;
     if !self
       .set
@@ -183,7 +199,13 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       let _token = self.stack.enter()?;
       if self
         .host
-        .invoke_row(trigger, Event::Delete, Some(old), None)
+        .invoke_row::<S>(
+          self.meta,
+          trigger,
+          Event::Delete,
+          RowView::new(Some(old), None),
+          None,
+        )
         .await?
         .is_none()
       {
@@ -242,7 +264,7 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
               .as_ref()
               .is_none_or(|_| capture.new.is_some())
         });
-        let Some(mut table) = capture
+        let Some(table) = capture
           .as_deref()
           .filter(|_| registered)
           .map(|capture| capture.view(&*self.spill, &trigger.transition))
@@ -252,12 +274,21 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         let _token = self.stack.enter()?;
         let _ = self
           .host
-          .invoke_row_with_transition(trigger, event, old, new, &mut table)
+          .invoke_row(
+            self.meta,
+            trigger,
+            event,
+            RowView::new(old, new),
+            Some(&table),
+          )
           .await?;
         continue;
       }
       let _token = self.stack.enter()?;
-      let _ = self.host.invoke_row(trigger, event, old, new).await?;
+      let _ = self
+        .host
+        .invoke_row::<S>(self.meta, trigger, event, RowView::new(old, new), None)
+        .await?;
     }
     Ok(())
   }
@@ -294,7 +325,13 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
         );
         match self
           .host
-          .invoke_row(trigger, event, old, new_row.as_ref())
+          .invoke_row::<S>(
+            self.meta,
+            trigger,
+            event,
+            RowView::new(old, new_row.as_ref()),
+            None,
+          )
           .await?
         {
           Some(rewritten) if matches!(event, Event::Insert | Event::Update) => {
@@ -367,7 +404,13 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
       let _token = self.stack.enter()?;
       match self
         .host
-        .invoke_row(trigger, event, old, Some(&new))
+        .invoke_row::<S>(
+          self.meta,
+          trigger,
+          event,
+          RowView::new(old, Some(&new)),
+          None,
+        )
         .await?
       {
         Some(rewritten) => {

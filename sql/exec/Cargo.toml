@@ -44,6 +44,8 @@ xor_filter = "0.1.0"
 uuid = "1.29.3"
 prost = "0.14.6"
 anydb_plugin_spi.workspace = true
+itoa = "1.0.19"
+zmij = "1.0.23"
 
 [dev-dependencies]
 ctor = "1.0.14"

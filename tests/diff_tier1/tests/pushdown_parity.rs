@@ -31,9 +31,10 @@ use anydb_kv::{
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
-  opt::{LocalExec, PgSplitter, SplitterCtx, TiKvExec},
+  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
   test_support::{SharedTableSpec, shared_table},
 };
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -82,7 +83,7 @@ fn snapshot(cold: bool) -> Result<SchemaSnapshot, Box<dyn error::Error>> {
 
 /// Binds one statement against a detached catalog snapshot.
 fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Box<dyn error::Error>> {
-  let ctx = BindContext::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
+  let ctx = BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
   Ok(bind_sql(
     snapshot,
     ctx,
@@ -255,9 +256,10 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
     let cold = snapshot(true)?;
     let hot_plan = bind(&hot, sql)?;
     let cold_plan = bind(&cold, sql)?;
-    let on = PgSplitter::new(hot_plan.as_ref(), SplitterCtx::default()).split(hot_plan.root())?;
-    let off =
-      PgSplitter::new(cold_plan.as_ref(), SplitterCtx::default()).split(cold_plan.root())?;
+    let on = TiKvPushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
+      .split(hot_plan.root())?;
+    let off = TiKvPushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
+      .split(cold_plan.root())?;
 
     assert!(on.has_tikv(), "pushdown ON must reach TiKV: {sql}");
     assert!(!off.has_tikv(), "local fallback must stay local: {sql}");
@@ -268,11 +270,13 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
 
   let hot = snapshot(false)?;
   let plan = bind(&hot, "SELECT id, id + 1 FROM m WHERE id > 1 ORDER BY id")?;
-  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split(plan.root())?;
   assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
 
   let plan = bind(&hot, "SELECT sum(id) FROM m")?;
-  let split = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split(plan.root())?;
   assert!(split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. })));
   assert!(
     split.has_local(|exec| matches!(exec, LocalExec::FinalAgg)),
@@ -282,7 +286,8 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
   // A plain scalar `ORDER BY` stays on the coordinator; the coprocessor
   // `TopN` operator itself is exercised against the local sort/limit below.
   let plan = bind(&hot, "SELECT id FROM m ORDER BY id DESC LIMIT 2")?;
-  let on = PgSplitter::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let on = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split(plan.root())?;
   assert!(on.has_tikv(), "the scan still reaches TiKV");
 
   // A join is a coordinator barrier: the splitter must keep the join local in
@@ -292,8 +297,10 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
   let cold = snapshot(true)?;
   let hot_plan = bind(&hot, join_sql)?;
   let cold_plan = bind(&cold, join_sql)?;
-  let on = PgSplitter::new(hot_plan.as_ref(), SplitterCtx::default()).split(hot_plan.root())?;
-  let off = PgSplitter::new(cold_plan.as_ref(), SplitterCtx::default()).split(cold_plan.root())?;
+  let on = TiKvPushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
+    .split(hot_plan.root())?;
+  let off = TiKvPushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
+    .split(cold_plan.root())?;
   assert!(on.has_join);
   assert!(!off.has_tikv(), "the local fallback must not reach TiKV");
   assert_eq!(on.out_field_li, off.out_field_li);

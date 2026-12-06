@@ -310,10 +310,14 @@ pub struct InsertCfg {
   pub col_li: Vec<ColId>,
   /// Full table column order.
   pub table_col_li: Vec<ColId>,
-  /// Primary-key column.
+  /// Primary-key columns in key order (composite keys included).
+  pub pk_col_li: Vec<ColId>,
+  /// Single handle column; the first primary-key column.
   pub handle_col: ColId,
   /// `RETURNING` output types.
   pub out_ty: Vec<SqlType>,
+  /// Predicate re-evaluated against the freshly locked row (EPQ).
+  pub where_pred: Option<Predicate>,
 }
 
 /// `INSERT` executor.

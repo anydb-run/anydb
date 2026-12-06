@@ -6,11 +6,12 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TenantId, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, SortedExec,
-  ValuesExec, compile,
+  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr,
+  SortKeySpec, SortedExec, ValuesExec, compile,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{AggFunc, BindContext, CatalogView, PlanNode, RoleContext, SchemaSnapshot};
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
@@ -26,7 +27,7 @@ fn int(value: i64) -> OwnedDatum {
 
 async fn collect(
   exec: &mut PhysExec,
-  ctx: &mut ExecContext,
+  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -106,7 +107,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE a (x int8); CREATE TABLE b (y int8);")?;
-    let ctx = BindContext::new(
+    let ctx = BindContext::<PgDialect>::new(
       TenantId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
@@ -118,7 +119,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
       RoleContext::role(RoleId::new(1)),
       "SELECT * FROM a JOIN b ON a.x = b.y",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         // Each scan also exposes `tableoid` and `xmin`.
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
@@ -127,7 +128,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li, vec![vec![int(7), int(7)]]);
@@ -139,7 +140,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
 #[test]
 fn compiler_rejects_invalid_window_frame() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8);")?;
-  let ctx = BindContext::new(
+  let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -151,7 +152,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
     RoleContext::role(RoleId::new(1)),
     "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t",
   )?;
-  let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+  let leaf = Rc::new(RefCell::new(
     move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
       Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
         vec![SqlType::Int8],
@@ -159,7 +160,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
       )))))
     },
   ));
-  assert!(compile(&plan, Rc::clone(&leaf)).is_err());
+  assert!(compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf)).is_err());
   Ok(())
 }
 
@@ -190,7 +191,7 @@ fn sum_float4_stays_float4() -> TestResult {
 #[test]
 fn compiler_lowers_pure_operators() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (id int8);")?;
-  let ctx = BindContext::new(
+  let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -202,7 +203,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
     RoleContext::role(RoleId::new(1)),
     "SELECT id + 1 FROM t",
   )?;
-  let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+  let leaf = Rc::new(RefCell::new(
     move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
       Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
         vec![SqlType::Int8],
@@ -210,14 +211,14 @@ fn compiler_lowers_pure_operators() -> TestResult {
       )))))
     },
   ));
-  let exec = compile(&plan, Rc::clone(&leaf))?;
+  let exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
   assert_eq!(exec.schema(), &[SqlType::Int8]);
   Ok(())
 }
 
 fn bind_plan(ddl: &str, sql: &str) -> Result<anydb_plan::PlanIr, Box<dyn error::Error>> {
   let schema = SchemaSnapshot::from_ddl(ddl)?;
-  let ctx = BindContext::new(
+  let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -239,7 +240,7 @@ fn compiler_applies_having_over_aggregate_results() -> TestResult {
       "CREATE TABLE t (x int8);",
       "SELECT x, count(*) FROM t GROUP BY x HAVING count(*) > 1",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid],
@@ -251,7 +252,7 @@ fn compiler_applies_having_over_aggregate_results() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li, vec![vec![int(1), int(2)]]);
@@ -268,7 +269,7 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
       "CREATE TABLE t (x int8);",
       "SELECT x FROM t QUALIFY row_number() OVER (ORDER BY x) = 1",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid],
@@ -280,7 +281,7 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li, vec![vec![int(1)]]);
@@ -297,7 +298,7 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
       "CREATE TABLE a (x int8); CREATE TABLE b (y int8);",
       "SELECT a.x, b.y FROM a JOIN b ON a.x = b.y AND a.x > 0",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid],
@@ -309,7 +310,7 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
@@ -331,7 +332,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8); CREATE TABLE s (x int8);")?;
-    let ctx = BindContext::new(
+    let ctx = BindContext::<PgDialect>::new(
       TenantId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
@@ -353,7 +354,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
       .ok_or("missing s")?
       .meta
       .table_id;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |plan_ref: &anydb_plan::PlanRef<'_>, id: anydb_plan::PlanId| {
         let table_id = match plan_ref.node(id) {
           Some(PlanNode::Scan(scan)) => scan.table_id,
@@ -378,7 +379,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, Rc::clone(&leaf))?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li, vec![vec![int(5)]]);
@@ -422,7 +423,7 @@ fn compiler_reexecutes_correlated_lateral_per_row() -> TestResult {
       "CREATE TABLE t (x int8);",
       "SELECT t.x, s.y FROM t, LATERAL (SELECT t.x + 1 AS y) s",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid],
@@ -433,7 +434,7 @@ fn compiler_reexecutes_correlated_lateral_per_row() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
@@ -459,10 +460,10 @@ fn compiler_iterates_recursive_cte_work_table() -> TestResult {
       "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
        SELECT n FROM r",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| Ok(None),
     ));
-    let mut exec = compile(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let value_li: Vec<i64> = row_li
@@ -486,7 +487,7 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
       "CREATE TABLE t (x int8);",
       "SELECT x, lag(x, 2, -1) OVER (ORDER BY x), lead(x, 1, 99) OVER (ORDER BY x) FROM t",
     )?;
-    let leaf: Rc<RefCell<anydb_exec::LeafFn>> = Rc::new(RefCell::new(
+    let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid],
@@ -498,7 +499,7 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
         )))))
       },
     ));
-    let mut exec = compile(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(

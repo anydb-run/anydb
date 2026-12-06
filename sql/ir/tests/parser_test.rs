@@ -7,9 +7,9 @@ use anydb_sql_ir::{
 struct DemoParser;
 
 impl SqlParserSpi for DemoParser {
-  type Options = ();
+  type ParseOpt = ();
 
-  fn parse_sql_with(sql: &str, _opts: &Self::Options) -> Result<Vec<IrStmt>> {
+  fn parse_sql_with(sql: &str, _opt: &Self::ParseOpt) -> Result<Vec<IrStmt>> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
       return Err(Error::EmptyInput);

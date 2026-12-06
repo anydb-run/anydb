@@ -32,7 +32,7 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
       MergeExec::new(store, txn, target, source, on, merge_cfg()).with_when_li(when),
     ));
     let err = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("per-branch USING failure must return PolicyViolation");
     assert_eq!(err.sqlstate(), "42501");
@@ -61,7 +61,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     );
     let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(store, Rc::clone(&txn), plan)));
     let chunk = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
     assert!(chunk.is_none());
 
@@ -172,7 +172,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
     );
     assert!(
       exec
-        .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+        .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
         .await?
         .is_none()
     );
@@ -188,7 +188,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       insert_cfg(Vec::new()),
     )?);
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("unique conflict");
     assert_eq!(error.sqlstate(), "23505");
@@ -309,12 +309,14 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
       col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: Vec::new(),
     };
     let mut exec =
       PhysExec::Insert(InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id));
     exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
     let mut txn_guard = txn.lock().await;
     let row = TableStore::new(table_meta(), ColId::new(1))?
@@ -357,7 +359,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_auto_id(auto_id),
     );
     exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -420,6 +422,8 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
     let cfg = UpdateCfg {
       projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       handle_col: ColId::new(1),
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
       out_ty: Vec::new(),
     };
     let mut exec = PhysExec::Update(
@@ -432,7 +436,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("y")))]),
     );
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("secondary unique conflict");
     assert_eq!(error.sqlstate(), "23505");
@@ -463,7 +467,7 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
       }),
     );
     let error = exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
       .expect_err("WITH CHECK rejects the new row");
     assert_eq!(error.sqlstate(), "42501");
@@ -499,7 +503,7 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
       plan,
     )));
     exec
-      .next_chunk(&mut ExecContext::new(TimeoutBudget::empty()))
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
     let PhysExec::Analyze(analyze) = &exec else {
       return Err("wrong operator".into());

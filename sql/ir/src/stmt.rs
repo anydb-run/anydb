@@ -4,7 +4,7 @@ use crate::{
   ddl::DdlStmt,
   expr::IrExpr,
   ident::{Ident, ObjectName},
-  shared::{JoinKind, MergeMatch, NullOrder, SortDir},
+  shared::{JoinKind, MergeMatch, NullOrder, SetOpKind, SortDir},
 };
 
 /// One common table expression.
@@ -101,17 +101,6 @@ pub struct OrderByItem {
   pub null_order: NullOrder,
 }
 
-/// Set operator that combines two queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SetOperator {
-  /// `UNION`.
-  Union,
-  /// `INTERSECT`.
-  Intersect,
-  /// `EXCEPT`.
-  Except,
-}
-
 /// One `SELECT` body without its outer clauses.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SelectCore {
@@ -138,7 +127,7 @@ pub enum SetExpr {
   /// A left-associative set operation.
   SetOp {
     /// Operator.
-    op: SetOperator,
+    op: SetOpKind,
     /// Whether duplicates are preserved.
     all: bool,
     /// Left input.

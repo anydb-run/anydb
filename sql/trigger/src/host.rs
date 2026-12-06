@@ -1,8 +1,8 @@
 //! The `!Send` services a trigger host lends to the engine.
 //!
 //! The engine never evaluates SQL, recomputes generated columns or knows how a
-//! partition is chosen. It sequences triggers, applies PostgreSQL firing rules
-//! and drives the revalidation order; every operation that needs an executor
+//! partition is chosen. It sequences triggers, applies dialect firing rules and
+//! drives the revalidation order; every operation that needs an executor
 //! arrives here as a `!Send` RPITIT future so TiKV I/O never blocks the
 //! reactor.
 
@@ -14,7 +14,7 @@ use anydb_catalog::{IndexMeta, TableMeta};
 use crate::{
   error::HostFailure,
   meta::{Event, TriggerMeta},
-  row::{IndexEntry, RowImage},
+  row::{IndexEntry, RowImage, RowView},
   spill::{TransitionSpill, TransitionTable},
 };
 
@@ -38,44 +38,28 @@ pub trait TriggerHost {
 
   /// Calls a row trigger function.
   ///
-  /// A `None` return suppresses the row for `BEFORE` and `INSTEAD OF`; it is
-  /// ignored for `AFTER`.
-  fn invoke_row(
+  /// `meta` is the target relation descriptor; `transition` is present exactly
+  /// when the trigger declared `REFERENCING OLD/NEW TABLE`. A `None` return
+  /// suppresses the row for `BEFORE` and `INSTEAD OF`; it is ignored for
+  /// `AFTER`.
+  fn invoke_row<S: TransitionSpill>(
     &mut self,
+    meta: &TableMeta,
     trigger: &TriggerMeta,
     event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
-  ) -> impl Future<Output = Result<Option<RowImage>, Self::Error>>;
-
-  /// Calls a row trigger function that declared `REFERENCING` tables.
-  ///
-  /// The default forwards to [`TriggerHost::invoke_row`] and ignores the
-  /// transition view; hosts that execute SQL override it.
-  fn invoke_row_with_transition<S: TransitionSpill>(
-    &mut self,
-    trigger: &TriggerMeta,
-    event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
-    transition: &mut TransitionTable<'_, S>,
+    row: RowView<'_>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> impl Future<Output = Result<Option<RowImage>, Self::Error>>
   where
-    S::Error: HostFailure,
-  {
-    let _ = transition;
-    self.invoke_row(trigger, event, old, new)
-  }
+    S::Error: HostFailure;
 
   /// Calls a statement trigger function.
-  ///
-  /// `transition` is present exactly when the trigger declared
-  /// `REFERENCING OLD/NEW TABLE` and fires in the current replication role.
   fn invoke_statement<S: TransitionSpill>(
     &mut self,
+    meta: &TableMeta,
     trigger: &TriggerMeta,
     event: Event,
-    transition: Option<&mut TransitionTable<'_, S>>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> impl Future<Output = Result<(), Self::Error>>
   where
     S::Error: HostFailure;
@@ -109,4 +93,9 @@ pub trait TriggerHost {
     meta: &TableMeta,
     row: &RowImage,
   ) -> impl Future<Output = Result<Option<TableId>, Self::Error>>;
+
+  /// Cooperative cancellation and deadline checkpoint.
+  fn checkpoint(&mut self) -> impl Future<Output = Result<(), Self::Error>> {
+    async { Ok(()) }
+  }
 }

@@ -114,10 +114,28 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   }
 
   impl SysViewProviderSpi for MockAdvisoryHost {
-    fn is_billing_view(_oid: u32) -> bool {
+    fn is_system_schema(_schema: &str) -> bool {
       false
     }
+    fn implicit_system_schema() -> Option<&'static str> {
+      None
+    }
+    fn system_schema_id() -> SchemaId {
+      SchemaId::new(0)
+    }
+    fn system_schema_name() -> &'static str {
+      ""
+    }
     fn is_system_relation(_schema: &str, _name: &str) -> bool {
+      false
+    }
+    fn is_billing_view(_view_id: u32) -> bool {
+      false
+    }
+    fn is_tenant_scope_view(_view_id: u32) -> bool {
+      false
+    }
+    fn is_readonly_system_id(_id: u32) -> bool {
       false
     }
   }
@@ -137,7 +155,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       Ok(OwnedDatum::Null)
     }
 
-    fn regclass_oid(&self, _text: &str) -> ExecResult<u32> {
+    fn resolve_relation_id(&self, _text: &str) -> ExecResult<u32> {
       Ok(0)
     }
 
@@ -145,8 +163,16 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       None
     }
 
-    fn scan_row_li(&self, _oid: u32, _attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
+    fn scan_row_li(&self, _oid: u32) -> ExecResult<Vec<DataRow>> {
       Ok(Vec::new())
+    }
+
+    fn eval_typeof(
+      &self,
+      _value: &OwnedDatum,
+      _fallback_ty: SqlType,
+    ) -> ExecResult<OwnedDatum> {
+      Ok(OwnedDatum::Null)
     }
 
     fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {

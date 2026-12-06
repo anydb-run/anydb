@@ -22,8 +22,8 @@ use std::{
 use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_index::Handle;
 use anydb_plan::SubqueryKind;
-use anydb_sql_dialect::{NullsOrder, SqlDialect};
-use anydb_sql_ir::{NullOrder, SortDir};
+use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
+use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use enum_dispatch::enum_dispatch;
 use hio::sync::Mutex;

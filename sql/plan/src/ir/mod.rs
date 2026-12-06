@@ -11,7 +11,7 @@ use anydb_base::{
   TableId, TierPolicy, Tso,
 };
 use anydb_expr::{ExprId, ExprIr, ExprNode};
-use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
+use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
 use hipstr::LocalHipStr;
 
 /// Index of one plan node.
@@ -183,17 +183,6 @@ pub enum StmtKind {
   Ddl,
   /// `EXPLAIN`.
   Explain,
-}
-
-/// Set operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetOpKind {
-  /// `UNION`.
-  Union,
-  /// `INTERSECT`.
-  Intersect,
-  /// `EXCEPT`.
-  Except,
 }
 
 /// Aggregate function identity.
@@ -533,8 +522,8 @@ pub struct ScanNode {
   pub scope_id: Option<ScopeId>,
   /// Index into [`PlanRef::col_ref_li`].
   pub col_li: Range<u32>,
-  /// Row slot of the leading primary-key column.
-  pub key_slot: u32,
+  /// Row slot of the leading primary-key column; `None` without a primary key.
+  pub key_slot: Option<u32>,
   /// Requested implicit system columns.
   pub sys_col_li: Vec<SystemColumn>,
   /// Row filter, including row security.
@@ -556,8 +545,8 @@ pub struct IndexScanNode {
   pub scope_id: Option<ScopeId>,
   /// Index into [`PlanRef::col_ref_li`], key columns first.
   pub col_li: Range<u32>,
-  /// Row slot of the leading index key column.
-  pub key_slot: u32,
+  /// Row slot of the leading index key column; `None` when the index has no key.
+  pub key_slot: Option<u32>,
   /// Whether the index covers every projected column.
   pub index_only: bool,
   /// Row filter kept above the index scan.
@@ -583,8 +572,8 @@ pub struct ViewScanNode {
 /// session may read and an optional bucket time range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SysViewScanNode {
-  /// Fixed view OID registered in `pg_catalog`.
-  pub view_oid: u32,
+  /// Registered virtual relation identifier.
+  pub view_id: u32,
   /// Administrative breadth of the caller.
   pub scope: RoleScope,
   /// Database the synthesizer must clamp to; `None` means every database.
@@ -914,9 +903,9 @@ pub enum PlanNode {
   /// One row with no columns, used by `SELECT` without `FROM`.
   SingleRow,
   /// Base-table scan.
-  Scan(ScanNode),
+  Scan(Box<ScanNode>),
   /// Index scan.
-  IndexScan(IndexScanNode),
+  IndexScan(Box<IndexScanNode>),
   /// View scan.
   ViewScan(ViewScanNode),
   /// Synthesized system or billing view scan.

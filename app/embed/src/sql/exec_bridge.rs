@@ -16,10 +16,9 @@ use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   Compiler, CteStateMap, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
-  IndexLookUpExec, LeafFn, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
-  ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, SysViewHostSpi, TableRangeLi,
-  TableScanExec, TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env,
-  eval_plugin_srf,
+  IndexLookUpExec, LeafBuilder, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
+  ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, TableRangeLi, TableScanExec,
+  TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
 };
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
@@ -44,10 +43,10 @@ use anydb_pg_err::{
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, SysViewScanNode,
-  SystemColumn, TableFunc, TableFuncNode, is_billing_view_oid,
+  SystemColumn, TableFunc, TableFuncNode,
   opt::{
-    LocalExec, PgSplitter, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead,
-    TiKvExec, elide_conjunct, prune_columns,
+    LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
+    TiKvPushdownSplitter, elide_conjunct, prune_columns,
   },
 };
 use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
@@ -60,7 +59,7 @@ use anydb_store::{SqlTxn, TableStore};
 use anydb_sysview::{
   AvailableExtensionMeta, ExtensionMeta, PgSysViewProvider, RELATION_LI, RoutineMeta,
   SessionAuth as AnyDbSysviewSessionIdentity, SnapshotSource, SysContext, UsageCounter,
-  UsageSnapshot, relation_by_oid, schema_pg_oid,
+  UsageSnapshot, is_billing_view, relation_by_oid, schema_pg_oid,
 };
 use anydb_trigger::RowImage;
 use hio::sync::Mutex;
@@ -360,7 +359,7 @@ pub(crate) async fn execute_explain(
     let _ = prune_columns(&mut inner_plan);
     let inner_ref = PlanIr::as_ref(&inner_plan);
     let split_ctx = build_splitter_ctx(ctx, &inner_ref);
-    let pushdown = PgSplitter::new(inner_ref, split_ctx)
+    let pushdown = TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
       .split(inner_root)
       .map_err(plan_diag_err)?;
     let tikv_dag = tikv_dag_from_pushdown(&pushdown, &inner_ref);
@@ -388,7 +387,7 @@ pub(crate) async fn execute_explain(
 
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
     let plan_ref = PlanIr::as_ref(plan);
-    explain(
+    explain::<PgDialect>(
       &plan_ref,
       &option,
       &name_src,
@@ -407,7 +406,7 @@ fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()
   }
   for node in PlanIr::as_ref(plan).node_li {
     if let PlanNode::SysViewScan(scan) = node
-      && is_billing_view_oid(scan.view_oid)
+      && is_billing_view(scan.view_id)
     {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -441,7 +440,7 @@ fn compile_plan_rc_with_spi(
   };
   let plan_ref = PlanIr::as_ref(&plan_rc);
   let splitter_ctx = build_splitter_ctx(ctx, &plan_ref);
-  let pushdown = PgSplitter::new(plan_ref, splitter_ctx)
+  let pushdown = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, splitter_ctx)
     .split(plan_rc.root())
     .map_err(plan_diag_err)?;
 
@@ -453,7 +452,7 @@ fn compile_plan_rc_with_spi(
     sys_host.clone(),
     gin.cand_map,
   );
-  let mut compiler = Compiler::<PgDialect, PgSysViewProvider>::new_rc(Rc::clone(&plan_rc), leaf)
+  let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
     .with_param_li(param_li.to_vec())
     .with_cte_state(cte_state);
   if let Some(host) = sys_host {
@@ -1032,7 +1031,7 @@ fn make_leaf_fn(
   param_li: &[OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
   gin_cand_map: HashMap<PlanId, Vec<Handle>>,
-) -> Rc<RefCell<LeafFn>> {
+) -> Rc<RefCell<impl LeafBuilder + 'static>> {
   let real_client = ctx.engine.real_client.clone();
   let copr_client = ctx.engine.copr_client.clone();
   let overlay_empty = ctx.overlay_empty;
@@ -1503,7 +1502,7 @@ fn make_leaf_fn(
         let env = EvalEnv {
           host: sys_host.as_deref(),
           policy: dialect_policy::<PgDialect>(),
-          now_micros: Some(anydb_base::now_us()),
+          now_micro: Some(anydb_base::now_us()),
           effect: sys_host.as_ref().and_then(|host| host.effect()),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
@@ -1675,7 +1674,7 @@ fn make_leaf_fn(
             param_owned: &param_owned,
             sys_host: sys_host.clone(),
           });
-          let mut compiler = Compiler::<PgDialect, PgSysViewProvider>::new_rc(sub_rc, sub_leaf)
+          let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(sub_rc, sub_leaf)
             .with_param_li(param_owned.clone());
           if let Some(host) = sys_host.as_ref() {
             compiler = compiler.with_sys_host(Rc::clone(host));
@@ -1715,7 +1714,7 @@ struct SubLeafCfg<'a> {
   sys_host: Option<Rc<PgHost>>,
 }
 
-fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<LeafFn>> {
+fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder + 'static>> {
   let table_map = cfg.table_map.clone();
   let txn = cfg.txn;
   let catalog_opt = cfg.catalog_opt.cloned();
@@ -1944,7 +1943,7 @@ fn extract_sys_attrelid(
 }
 
 fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
-  let Some(spec) = relation_by_oid(cfg.scan.view_oid) else {
+  let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
     return Err(ExecError::Invalid("virtual relation is not registered"));
   };
   let catalog = cfg
@@ -1972,7 +1971,7 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
       source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
     }
   }
-  let attrelid = if cfg.scan.view_oid == 1_249 {
+  let attrelid = if cfg.scan.view_id == 1_249 {
     let plan_ref = PlanIr::as_ref(cfg.plan_rc);
     let eval_slot = SlotValue {
       param_li: cfg.param_owned.to_vec(),
@@ -1981,7 +1980,7 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
     let env = EvalEnv {
       host: cfg.sys_host.as_deref(),
       policy: dialect_policy::<PgDialect>(),
-      now_micros: Some(anydb_base::now_us()),
+      now_micro: Some(anydb_base::now_us()),
       effect: cfg.sys_host.as_ref().and_then(|host| host.effect()),
     };
     extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
@@ -1993,8 +1992,8 @@ fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecError> {
     .ok_or(ExecError::Invalid("system context is missing"))?;
   let out_ty: Vec<SqlType> = spec.col_li.iter().map(|col| col.sql_type).collect();
   let provider = PgSysViewProvider::new(sys_ctx.clone(), source);
-  let row_li = provider.scan_row_li(cfg.scan.view_oid, attrelid)?;
-  let scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_oid, row_li, out_ty.clone())?;
+  let row_li = provider.scan_row_attrelid(cfg.scan.view_id, attrelid)?;
+  let scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_id, row_li, out_ty.clone())?;
   let mut exec = PhysExec::Scan(Box::new(ScanExec::Virtual(scan_exec)));
   if let Some(filter) = cfg.scan.filter {
     let pred = Predicate::Bound(ScalarExpr::Bound {
@@ -3831,15 +3830,29 @@ fn tikv_dag_from_pushdown(pushdown: &PushdownPlan, _plan: &PlanRef<'_>) -> TiKvD
         .with_detail("desc", desc.to_string())
         .with_detail("handle_col_len", primary_col_id_len.to_string())
         .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+      TiKvExec::IndexLookUp {
+        index_id,
+        primary_col_id_len,
+        scope_id,
+        ..
+      } => TiKvOperator::new("IndexLookUp")
+        .with_detail("index_id", index_id.get().to_string())
+        .with_detail("handle_col_len", primary_col_id_len.to_string())
+        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
       TiKvExec::Selection { pred_li } => {
         TiKvOperator::new("Selection").with_detail("predicates", pred_li.len().to_string())
       }
-      TiKvExec::Projection { item_cnt } => {
-        TiKvOperator::new("Projection").with_detail("items", item_cnt.to_string())
+      TiKvExec::Projection { expr_li } => {
+        TiKvOperator::new("Projection").with_detail("expr_cnt", expr_li.len().to_string())
       }
-      TiKvExec::PartialAgg { kind } => {
-        TiKvOperator::new("PartialAgg").with_detail("kind", format!("{kind:?}"))
-      }
+      TiKvExec::PartialAgg {
+        group_by_li,
+        agg_li,
+        streamed,
+      } => TiKvOperator::new("PartialAgg")
+        .with_detail("group_by_cnt", group_by_li.len().to_string())
+        .with_detail("agg_cnt", agg_li.len().to_string())
+        .with_detail("streamed", streamed.to_string()),
       TiKvExec::TopN {
         k,
         paging_size,
@@ -3852,9 +3865,12 @@ fn tikv_dag_from_pushdown(pushdown: &PushdownPlan, _plan: &PlanRef<'_>) -> TiKvD
           "vector_metric",
           vector_metric.map_or_else(|| String::from("none"), |m| String::from(m.sql_name())),
         ),
-      TiKvExec::Limit { limit } => {
-        TiKvOperator::new("Limit").with_detail("limit", limit.to_string())
-      }
+      TiKvExec::Limit {
+        limit,
+        partition_by_li,
+      } => TiKvOperator::new("Limit")
+        .with_detail("limit", limit.to_string())
+        .with_detail("partition_cnt", partition_by_li.len().to_string()),
     };
     dag.operator_li.push(converted);
   }
@@ -4378,8 +4394,8 @@ impl ExplainName for ExplainNameSrc {
     None
   }
 
-  fn view(&self, view_oid: u32) -> Option<&RelationName> {
-    self.view_li.get(&view_oid)
+  fn view(&self, view_id: u32) -> Option<&RelationName> {
+    self.view_li.get(&view_id)
   }
 }
 

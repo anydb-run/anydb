@@ -102,12 +102,12 @@ impl SortKeySpec {
 /// Server-default null placement for one direction.
 pub const fn default_null_order<D: SqlDialect>(dir: SortDir) -> NullOrder {
   let order = match dir {
-    SortDir::Desc => D::DESC_DEFAULT_NULLS,
-    SortDir::Asc | SortDir::Default => D::ASC_DEFAULT_NULLS,
+    SortDir::Desc => D::DESC_DEFAULT_NULL,
+    SortDir::Asc | SortDir::Default => D::ASC_DEFAULT_NULL,
   };
   match order {
-    NullsOrder::First => NullOrder::First,
-    NullsOrder::Last => NullOrder::Last,
+    DefaultNullOrder::First => NullOrder::First,
+    DefaultNullOrder::Last => NullOrder::Last,
   }
 }
 

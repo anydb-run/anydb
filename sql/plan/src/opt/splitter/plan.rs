@@ -1,12 +1,12 @@
 //! Splitter data model: TiKV operators, local operators and analysis results.
 
-use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TierPolicy};
+use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TableId, TierPolicy};
 use anydb_catalog::IndexMeta;
 use anydb_expr::{ColumnHint, ExprId, FuncId};
 use xor_filter::FastLocalBloom;
 
 use crate::{
-  ir::{AggFunc, ScanRoute, SortKey},
+  ir::{AggFunc, PlanId, ScanRoute, SortKey},
   opt::read::{ReadStrategy, ReplicaRead, StaleRead},
 };
 
@@ -35,6 +35,17 @@ pub enum TiKvExec {
     /// Mode A scope.
     scope_id: Option<ScopeId>,
   },
+  /// `IndexLookUp` combining an index scan with a table lookup.
+  IndexLookUp {
+    /// Chosen index.
+    index_id: IndexId,
+    /// Number of handle columns after scope registration.
+    primary_col_id_len: u32,
+    /// Handle columns aligned with `primary_col_id_len`.
+    primary_col_id_li: Vec<ColId>,
+    /// Mode A scope.
+    scope_id: Option<ScopeId>,
+  },
   /// `Selection` with conjunctive predicates.
   Selection {
     /// Pushed predicates.
@@ -42,20 +53,26 @@ pub enum TiKvExec {
   },
   /// `Projection`.
   Projection {
-    /// Number of projected items.
-    item_cnt: u32,
+    /// Projected expressions.
+    expr_li: Vec<ExprId>,
   },
   /// Partial aggregation.
   PartialAgg {
-    /// Partial family.
-    kind: PartialAggKind,
+    /// Grouping expressions.
+    group_by_li: Vec<ExprId>,
+    /// Aggregate references into [`PlanRef::agg_ref_li`].
+    agg_li: Vec<u32>,
+    /// Whether TiKV streams partial states instead of materializing the hash table.
+    streamed: bool,
   },
   /// `TopN` or partition-pruning `TopN`.
   TopN {
     /// Row count per partition or global.
     k: u64,
+    /// Order keys, including direction and null placement.
+    order_by_li: Vec<SortKey>,
     /// Partition expressions; empty for a global top-N.
-    partition_by: Vec<u32>,
+    partition_by_li: Vec<u32>,
     /// Paging size; zero disables paging.
     paging_size: u32,
     /// Vector distance metric, when this is a vector top-N.
@@ -65,6 +82,8 @@ pub enum TiKvExec {
   Limit {
     /// Row count.
     limit: u64,
+    /// Partition expressions; empty for a global limit.
+    partition_by_li: Vec<u32>,
   },
 }
 
@@ -108,14 +127,14 @@ pub enum PartialColumn {
 }
 
 /// One operator kept on the coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalExec {
   /// Local key-value scan because the index cannot be pushed.
   KvScan,
   /// Predicates TiKV cannot evaluate exactly.
   LocalFilter {
-    /// Number of retained predicates.
-    pred_cnt: u32,
+    /// Retained predicates.
+    pred_li: Vec<ExprId>,
   },
   /// Final aggregation over partial results.
   FinalAgg,
@@ -197,6 +216,10 @@ pub struct PushdownPlan {
   pub req_type: i64,
   /// Storage source the scan reads.
   pub scan_route: ScanRoute,
+  /// Plan node id of the pushed scan, or `None` for a scan-free pipeline.
+  pub scan_plan_id: Option<PlanId>,
+  /// Logical table id of the pushed scan, or `None` for a scan-free pipeline.
+  pub scan_table_id: Option<TableId>,
 }
 
 impl PushdownPlan {
@@ -292,4 +315,86 @@ pub struct AggAnalysis {
   pub two_stage: bool,
   /// Reason a blacklisted aggregate stays local.
   pub reason: Option<&'static str>,
+}
+
+/// Runtime counters collected from one TiKV coprocessor execution.
+///
+/// The executor fills this from `ExecDetailsV2`, paging rounds and lock
+/// resolution so `EXPLAIN (ANALYZE, TIKV)` renders measured facts instead of
+/// estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DagRuntimeStat {
+  /// Regions touched.
+  pub region_cnt: u32,
+  /// Buckets touched.
+  pub bucket_cnt: u32,
+  /// Bucket metadata version.
+  pub bucket_ver: u64,
+  /// MVCC versions processed.
+  pub processed_version_cnt: u64,
+  /// MVCC delete versions skipped.
+  pub processed_delete_version_cnt: u64,
+  /// Keys scanned.
+  pub key_scanned: u64,
+  /// RocksDB block cache hits.
+  pub block_cache_hit: u64,
+  /// Bytes read from SST.
+  pub byte_read: u64,
+  /// Coprocessor cache hits.
+  pub cache_hit: u64,
+  /// Coprocessor cache misses.
+  pub cache_miss: u64,
+  /// Coprocessor cache entries evicted.
+  pub cache_evict: u64,
+  /// Bytes read through the cache.
+  pub cache_read_byte: u64,
+  /// Bytes written through the cache.
+  pub cache_write_byte: u64,
+  /// Adaptive paging rounds.
+  pub paging_round: u32,
+  /// Rows requested in the first paging batch.
+  pub paging_first_batch_row: u64,
+  /// Largest paging batch size reached.
+  pub paging_max_batch_row: u64,
+  /// RPCs issued.
+  pub request_cnt: u64,
+  /// Total RPC wall time in milliseconds.
+  pub total_ms: u64,
+  /// Time spent waiting on storage, in milliseconds.
+  pub process_ms: u64,
+  /// Time spent resolving locks, in milliseconds.
+  pub resolve_lock_ms: u64,
+  /// Locks resolved.
+  pub resolved_lock_cnt: u64,
+  /// Reads served by followers.
+  pub follower_read: u64,
+  /// Reads served locally by the leader.
+  pub leader_read: u64,
+  /// Resolved timestamp used by `RcCheckTs`.
+  pub rc_check_ts: u64,
+  /// TiKV CPU time attributed to this DAG, in microseconds.
+  pub tikv_cpu_us: u64,
+}
+
+/// Estimated cost of one physical plan node.
+///
+/// `self_cost` excludes children; `total_cost` includes them. The optimizer
+/// fills the fields from table statistics and the splitter forwards them to the
+/// `EXPLAIN` renderer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlanCost {
+  /// Estimated output rows.
+  pub row_cnt: f64,
+  /// Cost of this node alone.
+  pub self_cost: f64,
+  /// Cost of this node and every descendant.
+  pub total_cost: f64,
+  /// CPU component.
+  pub cpu_cost: f64,
+  /// I/O component.
+  pub io_cost: f64,
+  /// Network component.
+  pub net_cost: f64,
+  /// Average output row width in bytes.
+  pub width: f64,
 }

@@ -10,7 +10,7 @@ use anydb_parser::{
 };
 use anydb_plan::{
   Error, Result,
-  catalog::{CatalogView, resolve_type_text},
+  catalog::CatalogView,
   ir::{
     AggFunc, AggItem, BoundValue, ExprTy, FrameBoundKind, OuterRef, Slot, SortKey, SubqueryKind,
     SubqueryRef, WindowFrame, WindowFunc, WindowItem,
@@ -20,6 +20,7 @@ use anydb_plugin_spi::{PluginFuncDef, PluginOpDef};
 use phf::phf_map;
 
 use super::{Binder, name_text, select::common_type, sys_func::PgSysFunc};
+use crate::resolve_type_text;
 
 /// `BETWEEN` modifiers.
 #[derive(Debug, Clone, Copy)]

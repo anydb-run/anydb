@@ -1,11 +1,11 @@
-impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
   /// Creates a compiler over one bound plan.
-  pub fn new(plan: &PlanIr, leaf: Rc<RefCell<LeafFn>>) -> Self {
+  pub fn new(plan: &PlanIr, leaf: Rc<RefCell<L>>) -> Self {
     Self::new_rc(Rc::new(plan.clone()), leaf)
   }
 
   /// Creates a compiler sharing an existing `Rc<PlanIr>` without cloning it.
-  pub fn new_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<LeafFn>>) -> Self {
+  pub fn new_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<L>>) -> Self {
     Self {
       scratch: scratch_of(&plan),
       plan,
@@ -19,6 +19,9 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       correlated_set: HashSet::default(),
       cte_state: HashMap::default(),
       sys_host: None,
+      spill_dir: None,
+      spill_work_mem: 0,
+      dag_stat: None,
       _dialect: PhantomData,
     }
   }
@@ -41,12 +44,48 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
     self
   }
 
+  /// Sets the directory external operators spill into.
+  pub fn with_spill_dir(mut self, spill_dir: PathBuf) -> Self {
+    self.spill_dir = Some(spill_dir);
+    self
+  }
+
+  /// Sets the spill threshold; zero falls back to the executor `work_mem`.
+  pub const fn with_spill_work_mem(mut self, spill_work_mem: usize) -> Self {
+    self.spill_work_mem = spill_work_mem;
+    self
+  }
+
+  /// Attaches the shared DAG runtime counter sink.
+  pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
+    self.dag_stat = Some(dag_stat);
+    self
+  }
+
+  /// Directory external operators spill into.
+  #[inline]
+  pub fn spill_dir(&self) -> Option<&Path> {
+    self.spill_dir.as_deref()
+  }
+
+  /// Spill threshold configured for this compiler.
+  #[inline]
+  pub const fn spill_work_mem(&self) -> usize {
+    self.spill_work_mem
+  }
+
+  /// Shared DAG runtime counter sink.
+  #[inline]
+  pub fn dag_stat(&self) -> Option<&Rc<RefCell<DagRuntimeStat>>> {
+    self.dag_stat.as_ref()
+  }
+
   /// Evaluation environment used for compile-time constant folding.
   fn env(&self) -> EvalEnv<'_, P> {
     EvalEnv {
       host: self.sys_host.as_deref(),
       policy: dialect_policy::<D>(),
-      now_micros: None,
+      now_micro: None,
       effect: self.sys_host.as_ref().and_then(|host| host.effect()),
     }
   }
@@ -54,11 +93,9 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
   /// Compiler whose expressions read one shared enclosing-row stack.
   fn with_outer(
     plan: Rc<PlanIr>,
-    leaf: Rc<RefCell<LeafFn>>,
+    leaf: Rc<RefCell<L>>,
     outer: OuterRowCell,
-    param_li: Vec<OwnedDatum>,
-    sys_host: Option<Rc<SysEvalHost<P>>>,
-    cte_state: CteStateMap,
+    shared: SharedCfg<P>,
   ) -> Self {
     Self {
       scratch: scratch_of(&plan),
@@ -69,10 +106,13 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       delta: None,
       recursive_id: None,
       recursive_ty: Vec::new(),
-      param_li,
+      param_li: shared.param_li,
       correlated_set: HashSet::default(),
-      cte_state,
-      sys_host,
+      cte_state: shared.cte_state,
+      sys_host: shared.sys_host,
+      spill_dir: shared.spill.dir,
+      spill_work_mem: shared.spill.work_mem,
+      dag_stat: shared.spill.dag_stat,
       _dialect: PhantomData,
     }
   }
@@ -80,11 +120,11 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
   /// Compiler whose recursive reference reads the current work table.
   fn with_recursive(
     plan: Rc<PlanIr>,
-    leaf: Rc<RefCell<LeafFn>>,
+    leaf: Rc<RefCell<L>>,
     delta: Rc<RefCell<Vec<DataRow>>>,
     recursive_id: PlanId,
     recursive_ty: Vec<SqlType>,
-    param_li: Vec<OwnedDatum>,
+    shared: SharedCfg<P>,
   ) -> Self {
     Self {
       scratch: scratch_of(&plan),
@@ -95,10 +135,13 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       delta: Some(delta),
       recursive_id: Some(recursive_id),
       recursive_ty,
-      param_li,
+      param_li: shared.param_li,
       correlated_set: HashSet::default(),
-      cte_state: HashMap::default(),
-      sys_host: None,
+      cte_state: shared.cte_state,
+      sys_host: shared.sys_host,
+      spill_dir: shared.spill.dir,
+      spill_work_mem: shared.spill.work_mem,
+      dag_stat: shared.spill.dag_stat,
       _dialect: PhantomData,
     }
   }
@@ -402,13 +445,8 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         let left = Box::new(self.build(left)?);
         let right = Box::new(self.build(right)?);
         let out_ty = left.schema().to_vec();
-        let kind = match op {
-          AnyDbPlanSetOpKind::Union => SetOpKind::Union,
-          AnyDbPlanSetOpKind::Intersect => SetOpKind::Intersect,
-          AnyDbPlanSetOpKind::Except => SetOpKind::Except,
-        };
         Ok(PhysExec::SetOp(SetOpExec::new(
-          left, right, kind, all, out_ty,
+          left, right, op, all, out_ty,
         )))
       }
       PlanNode::Lateral { input, .. } => self.build(input),
@@ -416,7 +454,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
         // A recursive CTE points back at itself, so lower it to a work-table
         // iteration instead of walking the cyclic plan graph.
         if let Some(PlanNode::SetOp {
-          op: AnyDbPlanSetOpKind::Union,
+          op: SetOpKind::Union,
           all,
           left,
           right,
@@ -452,7 +490,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> Compiler<D, P> {
       _ => {
         let plan = Rc::clone(&self.plan);
         let plan_ref = PlanIr::as_ref(&plan);
-        (self.leaf.borrow_mut())(&plan_ref, id)?
+        self.leaf.borrow_mut().build_leaf(&plan_ref, id)?
           .map(PhysExec::from)
           .ok_or(Error::Unsupported("plan node needs a storage leaf"))
       }

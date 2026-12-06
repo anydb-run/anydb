@@ -5,6 +5,7 @@ use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, PlanIr, RoleContext, SchemaSnapshot};
+use anydb_sql_dialect::PgDialect;
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {
   let schema = SchemaSnapshot::from_ddl(
@@ -13,7 +14,7 @@ fn bind(sql: &str) -> Result<PlanIr, Error> {
   )?;
   bind_sql(
     &schema,
-    BindContext::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
+    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
     RoleContext::role(RoleId::new(1)),
     sql,
   )

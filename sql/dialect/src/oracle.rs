@@ -5,8 +5,8 @@ use anydb_base::{EngineKind, Error, TimeoutKind};
 use crate::{
   keyword::is_oracle_reserved,
   policy::{
-    CaseFold, DialectDiag, DivByZeroMode, NamespaceModel, NullsOrder, OverflowMode,
-    PushdownFeature, QuoteStyle, TxnDdlMode,
+    CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, LiteralEscape, NamespaceModel,
+    OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
   },
   trait_def::SqlDialect,
 };
@@ -23,8 +23,16 @@ impl SqlDialect for OracleDialect {
   const COLUMN_CASE_SENSITIVE: bool = true;
   const EMPTY_STR_IS_NULL: bool = true;
   const CONCAT_NULL_PROPAGATES: bool = false;
-  const ASC_DEFAULT_NULLS: NullsOrder = NullsOrder::Last;
-  const DESC_DEFAULT_NULLS: NullsOrder = NullsOrder::First;
+  const CONCAT_FN_NULL_PROPAGATES: bool = false;
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str] = &[];
+  const LITERAL_ESCAPE: LiteralEscape = LiteralEscape::Doubled;
+  const INT_AS_BOOL: bool = false;
+  const AVG_INT_SCALE: u8 = 0;
+  const BOOL_TEXT: (&'static str, &'static str) = ("TRUE", "FALSE");
+  const FLOAT_NAN_HIGH: bool = true;
+  const TRIGGER_ORDER: TriggerOrder = TriggerOrder::Creation;
+  const ASC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::Last;
+  const DESC_DEFAULT_NULL: DefaultNullOrder = DefaultNullOrder::First;
   const NAMESPACE_MODEL: NamespaceModel = NamespaceModel::UserAsSchema;
   const TXN_DDL_MODE: TxnDdlMode = TxnDdlMode::ImplicitCommitBeforeAfter;
   const DIV_BY_ZERO: DivByZeroMode = DivByZeroMode::Error;
@@ -44,7 +52,10 @@ impl SqlDialect for OracleDialect {
       | PushdownFeature::ConcatExpr
       | PushdownFeature::EmptyStringNull
       | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::UnsignedInt => false,
+      | PushdownFeature::UnsignedInt
+      | PushdownFeature::FloatOrderNaN
+      | PushdownFeature::NonBinaryCollation
+      | PushdownFeature::IntDiv => false,
     }
   }
 

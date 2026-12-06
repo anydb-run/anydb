@@ -1,13 +1,13 @@
 //! PostgreSQL 19 binder features: text search, grouping sets and `RETURNING
 //! WITH`.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, RoleId, SQLSTATE_SYNTAX_ERROR, TenantId};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
-  BindContext, BoundValue, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SQLSTATE_SYNTAX_ERROR,
-  SchemaSnapshot, Slot,
+  BindContext, BoundValue, Error, OFFLINE_DB_NAME, PlanNode, RoleContext, SchemaSnapshot, Slot,
 };
+use anydb_sql_dialect::PgDialect;
 
 fn schema() -> SchemaSnapshot {
   SchemaSnapshot::from_ddl(
@@ -20,7 +20,7 @@ fn schema() -> SchemaSnapshot {
 
 fn bind(sql: &str) -> Result<anydb_plan::PlanIr, Error> {
   let schema = schema();
-  let ctx = BindContext::new(
+  let ctx = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     OFFLINE_DB_NAME,

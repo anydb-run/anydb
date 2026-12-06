@@ -10,13 +10,15 @@ use anydb_parser::{
 };
 use anydb_plan::{
   Error, Result,
-  catalog::{CatalogView, TableSnapshot, ViewMeta, is_tenant_scope_view_oid},
+  catalog::{CatalogView, TableSnapshot, ViewMeta},
   ir::{
-    AggregateNode, JoinNode, LockSpec, Name, PlanId, PlanNode, ProjectItem, ScanNode, SetOpKind,
-    SortKey, SourceRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, ValuesNode,
-    ViewScanNode, WindowNode,
+    AggregateNode, JoinNode, LockSpec, Name, PlanId, PlanNode, ProjectItem, ScanNode, SortKey,
+    SourceRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, ValuesNode, ViewScanNode,
+    WindowNode,
   },
 };
+use anydb_sql_ir::SetOpKind;
+use anydb_sysview::is_tenant_scope_view;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
@@ -1642,7 +1644,7 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Rejects a tenant-wide metering view for a database-scoped role.
   fn check_view_scope(&self, table: &TableSnapshot) -> Result<()> {
-    if is_tenant_scope_view_oid(table.meta.pg_oid)
+    if is_tenant_scope_view(table.meta.pg_oid)
       && matches!(self.role.scope, RoleScope::DatabaseScoped)
     {
       return Err(Error::InsufficientPrivilege {
@@ -1662,7 +1664,7 @@ impl<C: CatalogView> Binder<'_, C> {
     self.scan_relation(table, Some(table.meta.pg_oid))
   }
 
-  fn scan_relation(&mut self, table: &TableSnapshot, view_oid: Option<u32>) -> Result<FromOut> {
+  fn scan_relation(&mut self, table: &TableSnapshot, view_id: Option<u32>) -> Result<FromOut> {
     let mut col_li = Vec::with_capacity(table.meta.column_li.len() + 2);
     let mut slot = 0u32;
     for col in table.active_col_li() {
@@ -1676,7 +1678,7 @@ impl<C: CatalogView> Binder<'_, C> {
       });
       slot = slot.saturating_add(1);
     }
-    let sys_col_li = if view_oid.is_none() {
+    let sys_col_li = if view_id.is_none() {
       vec![SystemColumn::TableOid, SystemColumn::Xmin]
     } else {
       Vec::new()
@@ -1705,15 +1707,15 @@ impl<C: CatalogView> Binder<'_, C> {
       schema_sig: table.meta.table_version,
       scope_id: table.meta.scope_id,
     });
-    let plan = match view_oid {
-      Some(view_oid) => self.make_node(PlanNode::SysViewScan(SysViewScanNode {
-        view_oid,
+    let plan = match view_id {
+      Some(view_id) => self.make_node(PlanNode::SysViewScan(SysViewScanNode {
+        view_id,
         scope: self.role.scope,
         db_filter: matches!(self.role.scope, RoleScope::DatabaseScoped).then_some(self.ctx.db_id),
         bucket_time_range: None,
         filter,
       }))?,
-      None => self.make_node(PlanNode::Scan(ScanNode {
+      None => self.make_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: table.meta.table_id,
         schema_sig: table.meta.table_version,
         scope_id: table.meta.scope_id,
@@ -1722,7 +1724,7 @@ impl<C: CatalogView> Binder<'_, C> {
         sys_col_li,
         filter,
         tier_policy: table.meta.tier_policy,
-      }))?,
+      })))?,
     };
     if has_rls {
       self.plan.mark_rls_scan(plan);
@@ -2501,7 +2503,7 @@ impl<C: CatalogView> Binder<'_, C> {
 
 /// Whether a CTE body is a `UNION [ALL]` set expression.
 /// Row slot of the leading primary-key column, or the first column.
-fn table_key_slot(table: &TableSnapshot) -> u32 {
+fn table_key_slot(table: &TableSnapshot) -> Option<u32> {
   let pk_id = table
     .meta
     .constraint_li
@@ -2512,7 +2514,7 @@ fn table_key_slot(table: &TableSnapshot) -> u32 {
     .active_col_li()
     .enumerate()
     .find(|(_, col)| Some(col.col_id) == pk_id)
-    .map_or(0, |(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+    .and_then(|(index, _)| u32::try_from(index).ok())
 }
 
 fn is_union_body(arena: &AstArena<'_>, stmt_id: StmtId) -> bool {

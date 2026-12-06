@@ -423,17 +423,6 @@ fn sort_by_expr<D: SqlDialect, P: SysViewHostSpi>(
   Ok(())
 }
 
-/// `UNION` / `INTERSECT` / `EXCEPT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetOpKind {
-  /// `UNION`.
-  Union,
-  /// `INTERSECT`.
-  Intersect,
-  /// `EXCEPT`.
-  Except,
-}
-
 /// Set operation over two inputs with exact duplicate handling.
 pub struct SetOpExec {
   out_ty: Vec<SqlType>,

@@ -21,9 +21,9 @@ use anydb_catalog::{
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   Action, CommandId, CommandTracker, Enable, Error, Event, EventSet, HostFailure, Level, ReplRole,
-  RowAction, RowImage, SpillHandle, StackGuard, Timing, TransitionBuffer, TransitionCapture,
-  TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMask, TriggerMeta,
-  TriggerRunner, TriggerSet, visible_to,
+  RowAction, RowImage, RowView, SpillHandle, StackGuard, Timing, TransitionBuffer,
+  TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost, TriggerMask,
+  TriggerMeta, TriggerRunner, TriggerSet, visible_to,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
 
@@ -73,8 +73,8 @@ struct TestSpill {
 impl TransitionSpill for TestSpill {
   type Error = TestError;
 
-  async fn write(&mut self, raw: &[u8]) -> Result<SpillHandle, TestError> {
-    self.segment_li.push(raw.to_vec());
+  async fn write(&mut self, raw: Vec<u8>) -> Result<SpillHandle, TestError> {
+    self.segment_li.push(raw);
     Ok(SpillHandle(self.segment_li.len() as u64 - 1))
   }
 
@@ -86,7 +86,7 @@ impl TransitionSpill for TestSpill {
       .ok_or_else(|| TestError::new("XX000", "missing spill segment"))
   }
 
-  async fn release(&mut self, handle: SpillHandle) -> Result<(), TestError> {
+  async fn discard(&mut self, handle: SpillHandle) -> Result<(), TestError> {
     self.released_li.push(handle);
     Ok(())
   }
@@ -133,7 +133,7 @@ impl MockHost {
 
   async fn scan_transition<S: TransitionSpill>(
     &mut self,
-    table: &mut TransitionTable<'_, S>,
+    table: &TransitionTable<'_, S>,
   ) -> Result<usize, TestError> {
     let mut count = 0;
     if let Some(mut row_li) = table.old_row_iter() {
@@ -164,15 +164,19 @@ impl TriggerHost for MockHost {
     Ok(self.when_result)
   }
 
-  async fn invoke_row(
+  async fn invoke_row<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     trigger: &TriggerMeta,
     event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
+    row: RowView<'_>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<Option<RowImage>, TestError> {
     self.call_li.push((trigger.name.as_str().to_owned(), event));
-    self.seen_new_li.push(new.cloned());
+    self.seen_new_li.push(row.new.cloned());
+    if let Some(table) = transition {
+      self.scanned_cnt = Some(self.scan_transition(table).await?);
+    }
     if let Some(guard) = &self.guard
       && let Err(err) = guard.enter()
     {
@@ -182,16 +186,17 @@ impl TriggerHost for MockHost {
       return Ok(None);
     }
     match &self.rewrite {
-      Some(row) => Ok(Some(row.clone())),
-      None => Ok(new.or(old).cloned()),
+      Some(rewritten) => Ok(Some(rewritten.clone())),
+      None => Ok(row.new.or(row.old).cloned()),
     }
   }
 
   async fn invoke_statement<S: TransitionSpill>(
     &mut self,
+    _meta: &TableMeta,
     trigger: &TriggerMeta,
     event: Event,
-    transition: Option<&mut TransitionTable<'_, S>>,
+    transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), TestError> {
     self.call_li.push((trigger.name.as_str().to_owned(), event));
     let Some(table) = transition else {
@@ -199,19 +204,6 @@ impl TriggerHost for MockHost {
     };
     self.scanned_cnt = Some(self.scan_transition(table).await?);
     Ok(())
-  }
-
-  async fn invoke_row_with_transition<S: TransitionSpill>(
-    &mut self,
-    trigger: &TriggerMeta,
-    event: Event,
-    old: Option<&RowImage>,
-    new: Option<&RowImage>,
-    transition: &mut TransitionTable<'_, S>,
-  ) -> Result<Option<RowImage>, TestError> {
-    self.call_li.push((trigger.name.as_str().to_owned(), event));
-    self.scanned_cnt = Some(self.scan_transition(transition).await?);
-    Ok(new.or(old).cloned())
   }
 
   async fn recompute_generated(
@@ -283,7 +275,7 @@ impl Fixture {
     }
   }
 
-  fn runner(&mut self, role: ReplRole) -> TriggerRunner<'_, MockHost, TestSpill> {
+  fn runner(&mut self, role: ReplRole) -> TriggerRunner<'_, MockHost, TestSpill, PgDialect> {
     TriggerRunner::<_, _, PgDialect>::new(
       &self.meta,
       &self.set,
@@ -498,17 +490,6 @@ fn update_of_watches_only_listed_column() {
   let set = TriggerSet::new(vec![trigger]).unwrap();
   assert!(set.trigger(0).unwrap().watches_col(&[ColId::new(2)]));
   assert!(!set.trigger(0).unwrap().watches_col(&[ColId::new(1)]));
-
-  let tgtype = trg("type_flag", Timing::Before, Level::Row, EventSet::INSERT).tgtype();
-  assert_eq!(tgtype, 1 | 2 | 4);
-  let statement = trg(
-    "type_statement",
-    Timing::After,
-    Level::Statement,
-    EventSet::UPDATE,
-  )
-  .tgtype();
-  assert_eq!(statement, 16);
 }
 
 #[test]

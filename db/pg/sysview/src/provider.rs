@@ -5,13 +5,15 @@
 //! builtin evaluation and relation materialization lives on [`PgSysViewProvider`]
 //! through [`SysViewHostSpi`], so the executor never names a PostgreSQL type.
 
-use anydb_base::OwnedDatum;
+use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, SysViewHostSpi};
 use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
-  Error, Lookup, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view,
-  relation_by_oid, relation_in,
+  Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
+  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view,
+  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_by_oid, relation_in,
+  system_schema_of,
 };
 
 /// System-view provider carrying one session's catalog snapshot.
@@ -38,15 +40,72 @@ impl PgSysViewProvider {
   pub fn rollback_guc(&self) {
     self.ctx.guc.borrow_mut().rollback_local();
   }
+
+  /// Materializes one virtual relation with the pushed `attrelid` point lookup.
+  pub fn scan_row_attrelid(&self, view_id: u32, attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
+    let spec =
+      relation_by_oid(view_id).ok_or_else(|| ExecError::UnknownRelation(view_id.to_string()))?;
+    let lookup = attrelid.map_or_else(Lookup::none, Lookup::by_attrelid);
+    let mut scan = VirtualSysTableScan::new(spec, &self.source, &self.ctx, lookup);
+    Ok(scan.collect())
+  }
 }
 
 impl SysViewProviderSpi for PgSysViewProvider {
-  fn is_billing_view(oid: u32) -> bool {
-    is_billing_view(oid)
+  fn is_system_schema(schema: &str) -> bool {
+    is_system_schema(schema)
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    Some(PG_CATALOG)
+  }
+
+  fn system_schema_id() -> SchemaId {
+    PG_CATALOG_SCHEMA_ID
+  }
+
+  fn system_schema_name() -> &'static str {
+    PG_CATALOG
+  }
+
+  fn system_schema_of(schema: &str) -> Option<SchemaId> {
+    system_schema_of(schema)
+  }
+
+  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
+    if schema.eq_ignore_ascii_case(PG_CATALOG) {
+      Some(PG_CATALOG)
+    } else if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+      Some(INFORMATION_SCHEMA)
+    } else {
+      None
+    }
+  }
+
+  fn system_schema_name_of_id(schema_id: SchemaId) -> Option<&'static str> {
+    if schema_id == PG_CATALOG_SCHEMA_ID {
+      Some(PG_CATALOG)
+    } else if schema_id == INFORMATION_SCHEMA_ID {
+      Some(INFORMATION_SCHEMA)
+    } else {
+      None
+    }
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
     relation_in(schema, name).is_some()
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    is_billing_view(view_id)
+  }
+
+  fn is_tenant_scope_view(view_id: u32) -> bool {
+    is_tenant_scope_view(view_id)
+  }
+
+  fn is_readonly_system_id(id: u32) -> bool {
+    is_readonly_system_id(id) || is_billing_view(id)
   }
 }
 
@@ -56,7 +115,7 @@ impl SysViewHostSpi for PgSysViewProvider {
     eval.eval(name, arg_li).map_err(to_exec_error)
   }
 
-  fn regclass_oid(&self, text: &str) -> ExecResult<u32> {
+  fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
     let eval = SysFuncEval::new(&self.ctx, &self.source);
     eval
       .regclass_oid(text)
@@ -69,11 +128,13 @@ impl SysViewHostSpi for PgSysViewProvider {
     guc.get(name).map(str::to_owned)
   }
 
-  fn scan_row_li(&self, oid: u32, attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    let spec = relation_by_oid(oid).ok_or_else(|| ExecError::UnknownRelation(oid.to_string()))?;
-    let lookup = attrelid.map_or_else(Lookup::none, Lookup::by_attrelid);
-    let mut scan = VirtualSysTableScan::new(spec, &self.source, &self.ctx, lookup);
-    Ok(scan.collect())
+  fn scan_row_li(&self, view_id: u32) -> ExecResult<Vec<DataRow>> {
+    self.scan_row_attrelid(view_id, None)
+  }
+
+  fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
+    let name = value.as_datum().sql_type().unwrap_or(fallback_ty).name();
+    Ok(OwnedDatum::Text(name.into()))
   }
 
   fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {

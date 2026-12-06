@@ -8,7 +8,7 @@ use anydb_expr::{
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_index::supports_tikv_index_pushdown_type_li;
-use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PgDialect, PushdownFeature, SqlDialect};
+use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PushdownFeature, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use xor_filter::FastLocalBloom;
 
@@ -32,11 +32,8 @@ mod walk;
 
 pub use plan::*;
 
-/// PostgreSQL-bound splitter, the default used by the PostgreSQL front end.
-pub type PgSplitter<'a> = TiKvPushdownSplitter<'a, PgDialect>;
-
 /// Walks a logical plan and splits it into a TiKV DAG and local operators.
-pub struct TiKvPushdownSplitter<'a, D: SqlDialect = PgDialect> {
+pub struct TiKvPushdownSplitter<'a, D: SqlDialect> {
   plan: PlanRef<'a>,
   ctx: SplitterCtx,
   dialect: PhantomData<D>,
@@ -79,10 +76,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if state.scan.is_some() || state.index.is_some() {
         local_li.push(LocalExec::KvScan);
       }
-      if !state.filter_li.is_empty() || state.above_filter_cnt > 0 {
-        local_li.push(LocalExec::LocalFilter {
-          pred_cnt: filter_cnt(&state),
-        });
+      let pred_li = local_pred_li(&state);
+      if !pred_li.is_empty() {
+        local_li.push(LocalExec::LocalFilter { pred_li });
       }
       if state.agg.is_some() {
         local_li.push(LocalExec::FinalAgg);
@@ -113,6 +109,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         primary_col_id_li: Vec::new(),
         req_type: REQ_TYPE_DAG,
         scan_route: ScanRoute::ColdSegment,
+        scan_plan_id: state.scan_id,
+        scan_table_id: state
+          .scan
+          .as_ref()
+          .map(|scan| scan.table_id)
+          .or_else(|| state.index.as_ref().map(|scan| scan.table_id)),
       });
     }
     let scan_route = match tier_policy.tier {
@@ -140,6 +142,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       if state.scan.is_some() || state.index.is_some() {
         local_li.push(LocalExec::KvScan);
+      }
+      let pred_li = local_pred_li(&state);
+      if !pred_li.is_empty() {
+        local_li.push(LocalExec::LocalFilter { pred_li });
       }
       if state.agg.is_some() {
         local_li.push(LocalExec::FinalAgg);
@@ -173,6 +179,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         primary_col_id_li: Vec::new(),
         req_type: REQ_TYPE_DAG,
         scan_route,
+        scan_plan_id: state.scan_id,
+        scan_table_id: state
+          .scan
+          .as_ref()
+          .map(|scan| scan.table_id)
+          .or_else(|| state.index.as_ref().map(|scan| scan.table_id)),
       });
     }
 
@@ -275,7 +287,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && self.projection_safe(&state);
       if projection_ok {
         exec_li.push(TiKvExec::Projection {
-          item_cnt: state.project_cnt,
+          expr_li: state.project_item_li.clone(),
         });
       }
       if let Some(agg) = &state.agg
@@ -285,10 +297,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && !state.filter_above
       {
         let analysis = analyze_aggregate(&self.plan, agg, &self.ctx.col_hint_li);
-        if analysis.pushable
-          && let Some(partial) = analysis.partial
-        {
-          exec_li.push(TiKvExec::PartialAgg { kind: partial });
+        if analysis.pushable && analysis.partial.is_some() {
+          exec_li.push(TiKvExec::PartialAgg {
+            group_by_li: group_expr_li(&self.plan, agg),
+            agg_li: (agg.agg_li.start..agg.agg_li.end).collect(),
+            streamed: agg.grouping_set_li.is_empty(),
+          });
         }
         local_li.push(LocalExec::FinalAgg);
       } else if state.agg.is_some() {
@@ -310,7 +324,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           paging_size = 0;
           exec_li.push(TiKvExec::TopN {
             k: topn.k,
-            partition_by: topn.partition_by.clone(),
+            order_by_li: topn.order_li.clone(),
+            partition_by_li: topn.partition_by.clone(),
             paging_size: 0,
             vector_metric: None,
           });
@@ -328,7 +343,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if let Some(limit) = row_limit
         && can_push_limit
       {
-        exec_li.push(TiKvExec::Limit { limit });
+        exec_li.push(TiKvExec::Limit {
+          limit,
+          partition_by_li: Vec::new(),
+        });
       }
       if state.sort_cnt == 1
         && simple_input
@@ -340,7 +358,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         paging_size = 0;
         exec_li.push(TiKvExec::TopN {
           k: vector.k,
-          partition_by: Vec::new(),
+          order_by_li: state.sort_key_li.clone(),
+          partition_by_li: Vec::new(),
           paging_size: 0,
           vector_metric: Some(vector.metric),
         });
@@ -371,6 +390,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       primary_col_id_li,
       req_type: REQ_TYPE_DAG,
       scan_route,
+      scan_plan_id: state.scan_id,
+      scan_table_id: state
+        .scan
+        .as_ref()
+        .map(|scan| scan.table_id)
+        .or_else(|| state.index.as_ref().map(|scan| scan.table_id)),
     })
   }
 
@@ -415,12 +440,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         None => KeyRange::all(),
       }]);
     };
-    if key_slot == u32::MAX {
-      return Ok(vec![match scope_id {
-        Some(scope) => scope_range(scope),
-        None => KeyRange::all(),
-      }]);
-    }
     let mut acc: Option<Vec<KeyRange>> = None;
     for &filter in &state.filter_li {
       // Pruning the key range also happens before the security barrier: a
@@ -449,10 +468,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     local_li: &mut Vec<LocalExec>,
   ) -> u32 {
     let mut local_cnt = state.above_filter_cnt;
+    let mut local_pred_li = state.above_pred_li.clone();
     if state.filter_li.is_empty() {
-      if local_cnt > 0 {
+      if !local_pred_li.is_empty() {
         local_li.push(LocalExec::LocalFilter {
-          pred_cnt: local_cnt,
+          pred_li: local_pred_li,
         });
       }
       return local_cnt;
@@ -481,10 +501,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         // boundary; anything else stays in a local filter above the scan.
         if state.rls && !is_rls && !is_leakproof(&self.plan, conjunct) {
           local_cnt = local_cnt.saturating_add(1);
+          local_pred_li.push(conjunct);
           continue;
         }
         if !dialect_pushdown_safe::<D>(&self.plan, conjunct, &hint) {
           local_cnt = local_cnt.saturating_add(1);
+          local_pred_li.push(conjunct);
           continue;
         }
         match is_tikv_pushable(&self.plan.expr, conjunct, &hint, dialect_eval_policy::<D>()) {
@@ -496,6 +518,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           }
           TiKvPushdownPolicy::GuardPushable(_) | TiKvPushdownPolicy::LocalOnly => {
             local_cnt = local_cnt.saturating_add(1);
+            local_pred_li.push(conjunct);
           }
         }
       }
@@ -503,9 +526,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     if !push_li.is_empty() {
       exec_li.push(TiKvExec::Selection { pred_li: push_li });
     }
-    if local_cnt > 0 {
+    if !local_pred_li.is_empty() {
       local_li.push(LocalExec::LocalFilter {
-        pred_cnt: local_cnt,
+        pred_li: local_pred_li,
       });
     }
     local_cnt
@@ -593,7 +616,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let Some(ExprNode::Column(slot)) = self.plan.expr.node(key.expr) else {
       return (false, false);
     };
-    if *slot != index.key_slot {
+    if Some(*slot) != index.key_slot {
       return (false, false);
     }
     let meta_col = self

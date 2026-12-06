@@ -1,6 +1,5 @@
 //! Pushdown analysis helpers shared by the splitter.
 
-use anydb_base::EngineKind;
 use anydb_expr::FuncId;
 
 use super::*;
@@ -10,16 +9,28 @@ pub(crate) const fn dialect_eval_policy<D: SqlDialect>() -> EvalPolicy {
   EvalPolicy {
     empty_str_is_null: D::EMPTY_STR_IS_NULL,
     concat_null_propagates: D::CONCAT_NULL_PROPAGATES,
-    concat_fn_null_propagates: matches!(D::KIND, EngineKind::MariaDb),
+    concat_fn_null_propagates: D::CONCAT_FN_NULL_PROPAGATES,
     div_by_zero_null: matches!(D::DIV_BY_ZERO, DivByZeroMode::NullWarning),
     overflow_saturate: matches!(D::OVERFLOW_MODE, OverflowMode::SaturateWarning),
   }
 }
 
-pub(crate) fn filter_cnt(state: &WalkState) -> u32 {
-  u32::try_from(state.filter_li.len())
-    .unwrap_or(u32::MAX)
-    .saturating_add(state.above_filter_cnt)
+/// Predicates that stay on the coordinator for this pipeline.
+pub(crate) fn local_pred_li(state: &WalkState) -> Vec<ExprId> {
+  state
+    .above_pred_li
+    .iter()
+    .copied()
+    .chain(state.filter_li.iter().copied())
+    .collect()
+}
+
+/// Grouping expressions of one aggregate node.
+pub(crate) fn group_expr_li(plan: &PlanRef<'_>, agg: &AggregateNode) -> Vec<ExprId> {
+  plan
+    .expr_ref_li
+    .get(agg.group_li.start as usize..agg.group_li.end as usize)
+    .map_or_else(Vec::new, <[ExprId]>::to_vec)
 }
 
 pub(crate) fn needs_local_limit(state: &WalkState) -> bool {
@@ -467,10 +478,9 @@ pub(crate) fn handle_col_id_li(
 
 /// Handle columns of one table scan, aligned with the primary-key slot.
 pub(crate) fn primary_col_id_li(plan: &PlanRef<'_>, scan: &ScanNode) -> Vec<ColId> {
-  let slot = scan.key_slot;
-  if slot == u32::MAX {
+  let Some(slot) = scan.key_slot else {
     return Vec::new();
-  }
+  };
   let index = scan
     .col_li
     .start
@@ -499,7 +509,7 @@ pub(crate) fn table_sort_ok<D: SqlDialect>(
   let Some(ExprNode::Column(slot)) = plan.expr.node(key.expr) else {
     return (false, false);
   };
-  if *slot != scan.key_slot || scan.key_slot == u32::MAX {
+  if Some(*slot) != scan.key_slot {
     return (false, false);
   }
   match key.dir {

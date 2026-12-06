@@ -21,8 +21,8 @@ pub use keyrange::{
 pub use prune::prune_columns;
 pub use read::{ReadStrategy, ReplicaRead, StaleRead};
 pub use splitter::{
-  AggAnalysis, LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PgSplitter, PushdownPlan,
-  RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter, VectorTopN,
-  analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n,
+  AggAnalysis, DagRuntimeStat, LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost,
+  PushdownPlan, RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
+  VectorTopN, analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n,
 };
 pub use stat::{ColumnStat, CountMinSketch, Histogram, TableStat};

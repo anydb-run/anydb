@@ -117,7 +117,7 @@ impl ScalarExpr {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
-      now_micros: Some(ctx.now_micros),
+      now_micro: Some(ctx.now_micro),
       effect: ctx
         .effect()
         .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
@@ -171,7 +171,7 @@ impl ScalarExpr {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
-      now_micros: Some(ctx.now_micros),
+      now_micro: Some(ctx.now_micro),
       effect: ctx
         .effect()
         .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
@@ -371,7 +371,7 @@ impl Predicate {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
-      now_micros: Some(ctx.now_micros),
+      now_micro: Some(ctx.now_micro),
       effect: ctx
         .effect()
         .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),

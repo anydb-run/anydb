@@ -15,7 +15,7 @@ use crate::{
   row::RowImage,
 };
 
-/// PostgreSQL's default `work_mem`, the in-memory transition budget.
+/// Default in-memory transition budget (4 MiB).
 pub const DEFAULT_WORK_MEM: usize = 4 << 20;
 
 /// Host-defined identifier of one sealed spill segment.
@@ -27,14 +27,14 @@ pub trait TransitionSpill {
   /// Failure type of the spill device.
   type Error: HostFailure;
 
-  /// Persists one framed segment.
-  fn write(&mut self, raw: &[u8]) -> impl Future<Output = Result<SpillHandle, Self::Error>>;
+  /// Persists one framed segment and takes ownership of its bytes.
+  fn write(&mut self, raw: Vec<u8>) -> impl Future<Output = Result<SpillHandle, Self::Error>>;
 
   /// Loads one framed segment. Shared borrow allows concurrent OLD/NEW scans.
   fn read(&self, handle: SpillHandle) -> impl Future<Output = Result<Vec<u8>, Self::Error>>;
 
-  /// Releases a segment that will not be read again.
-  fn release(&mut self, handle: SpillHandle) -> impl Future<Output = Result<(), Self::Error>>;
+  /// Discards a segment that will not be read again.
+  fn discard(&mut self, handle: SpillHandle) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
 /// One transition relation (`OLD TABLE` or `NEW TABLE`).
@@ -116,7 +116,7 @@ impl TransitionBuffer {
     let handle_li = take(&mut self.handle_li);
     let mut first_err = None;
     for handle in handle_li {
-      if let Err(err) = spill.release(handle).await {
+      if let Err(err) = spill.discard(handle).await {
         first_err.get_or_insert(Error::Host(err));
       }
     }
@@ -132,7 +132,7 @@ impl TransitionBuffer {
       return Ok(());
     }
     let raw = codec::encode_segment(&self.ram)?;
-    let handle = spill.write(&raw).await.map_err(Error::Host)?;
+    let handle = spill.write(raw).await.map_err(Error::Host)?;
     self.handle_li.push(handle);
     self.ram.clear();
     self.ram_byte_cnt = 0;

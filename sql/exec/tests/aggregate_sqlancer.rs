@@ -1,12 +1,13 @@
 //! SQLancer aggregate and comparison regressions.
-
 use std::{cmp::Ordering, error::Error};
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, ValuesExec, cmp_datum,
+  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr,
+  ValuesExec, cmp_datum,
 };
 use anydb_plan::AggFunc;
+use anydb_sql_dialect::PgDialect;
 use hio::MockRuntime;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
@@ -19,7 +20,10 @@ fn values(ty: Vec<SqlType>, rows: Vec<DataRow>) -> Box<PhysExec> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, rows)))
 }
 
-async fn collect(exec: &mut PhysExec, ctx: &mut ExecContext) -> TestResult<Vec<DataRow>> {
+async fn collect(
+  exec: &mut PhysExec,
+  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
+) -> TestResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
     out.extend(chunk.into_row_li());
