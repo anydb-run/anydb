@@ -25,7 +25,7 @@ use hio_sync::AbortToken;
 
 use crate::{
   bucket::{UsageRow, UsageTarget},
-  cancel::race,
+  cancel::{ensure_live, race},
   codec::USAGE_VALUE_LEN,
   error::{Error, Result},
   key::flush_seq_key,
@@ -56,12 +56,6 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     }
   }
 
-  /// Creates a store from every keyspace client at once.
-  #[must_use]
-  pub fn from_slot(sys: B, engine_slot: [Option<B>; ENGINE_CNT]) -> Self {
-    Self { sys, engine_slot }
-  }
-
   /// Attaches one engine keyspace client.
   #[must_use]
   pub fn with_engine(mut self, engine: EngineKind, client: B) -> Self {
@@ -79,13 +73,14 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     }
   }
 
-  /// Commits the merged rows of one keyspace without cancellation.
+  /// Commits the merged rows of one keyspace, checking liveness each CAS round.
   async fn merge_bounded(
     &self,
     target: UsageTarget,
     token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> Result<()> {
     let backend = self.client(target)?;
     if row_li.is_empty() {
@@ -93,6 +88,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     }
     let flush_key = flush_seq_key(token.node_id, token.boot_epoch);
     for round in 0..MAX_CAS_ROUND {
+      ensure_live(budget, abort)?;
       let start_ts = backend.tso().await?;
       let mut key_li = Vec::with_capacity(row_li.len() + 1);
       key_li.push(flush_key.to_vec());
@@ -171,6 +167,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     target: UsageTarget,
     range: &KeyRange,
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> Result<Vec<UsageRow>> {
     let backend = self.client(target)?;
     if range.is_empty() {
@@ -180,6 +177,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     let mut cursor = begin_key(range);
     let mut row_li = Vec::new();
     loop {
+      ensure_live(budget, abort)?;
       if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
         break;
       }
@@ -212,6 +210,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       }
       cursor = last_key;
       cursor.push(0);
+      hio::yield_now().await;
     }
     Ok(row_li)
   }
@@ -222,6 +221,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     target: UsageTarget,
     range: &KeyRange,
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> Result<()> {
     let backend = self.client(target)?;
     if range.is_empty() {
@@ -230,6 +230,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     let end = range_end(range);
     let mut cursor = begin_key(range);
     loop {
+      ensure_live(budget, abort)?;
       if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
         break;
       }
@@ -282,7 +283,7 @@ impl<B: KvClient + Clone + 'static> UsageStore for TiKvUsageStore<B> {
     race(
       budget,
       abort,
-      self.merge_bounded(target, token, row_li, budget),
+      self.merge_bounded(target, token, row_li, budget, abort),
     )
     .await?
   }
@@ -294,7 +295,12 @@ impl<B: KvClient + Clone + 'static> UsageStore for TiKvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Vec<UsageRow>> {
-    race(budget, abort, self.scan_bounded(target, range, budget)).await?
+    race(
+      budget,
+      abort,
+      self.scan_bounded(target, range, budget, abort),
+    )
+    .await?
   }
 
   async fn delete_range(
@@ -304,13 +310,26 @@ impl<B: KvClient + Clone + 'static> UsageStore for TiKvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    race(budget, abort, self.delete_bounded(target, range, budget)).await?
+    race(
+      budget,
+      abort,
+      self.delete_bounded(target, range, budget, abort),
+    )
+    .await?
   }
 }
 
-/// Inclusive begin key of one range; the empty key is the keyspace edge.
+/// Begin key of one range; an excluded bound starts just after its key.
 fn begin_key(range: &KeyRange) -> Vec<u8> {
-  range.begin.as_key().map_or_else(Vec::new, <[u8]>::to_vec)
+  match &range.begin {
+    KeyBound::Unbounded => Vec::new(),
+    KeyBound::Included(key) => key.clone(),
+    KeyBound::Excluded(key) => {
+      let mut begin = key.clone();
+      begin.push(0);
+      begin
+    }
+  }
 }
 
 /// Exclusive end key of one range; empty means the keyspace upper bound.

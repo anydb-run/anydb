@@ -3,7 +3,9 @@
 use core::slice;
 use std::time::{Duration, Instant};
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget, UsageSlice};
+use anydb_base::{
+  DatabaseId, EngineKind, KeyBound, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice,
+};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_usage::{
@@ -313,7 +315,7 @@ fn internal_slice_is_observed_but_never_billed() {
 }
 
 #[test]
-fn bounded_rollup_keeps_observation_window() {
+fn bounded_rollup_keeps_observation_window() -> anydb_usage::Result<()> {
   use anydb_usage::UsageRollupCfg;
   let cfg = UsageRollupCfg {
     realtime_cap: 4,
@@ -321,7 +323,7 @@ fn bounded_rollup_keeps_observation_window() {
     internal_cap: 2,
     max_pending_bucket: 1,
   };
-  let mut rollup = UsageRollup::with_cfg(cfg);
+  let mut rollup = UsageRollup::with_cfg(cfg)?;
   assert!(rollup.ingest(slice(10, 1_000)));
   assert!(rollup.ingest(slice(20, 3_600_000)));
   assert_eq!(rollup.hourly_cnt(), 1);
@@ -329,4 +331,138 @@ fn bounded_rollup_keeps_observation_window() {
   let json = rollup.render_json(&UsageFilter::default());
   assert!(json.contains("\"sql_cpu_us\":10"), "{json}");
   assert!(json.contains("\"sql_cpu_us\":20"), "{json}");
+  Ok(())
+}
+
+#[test]
+fn excluded_begin_bound_skips_the_first_key() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let store = tikv_store();
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    let row_li = [engine_row(0, 10), engine_row(1, 20), engine_row(2, 30)];
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seed rows");
+
+    let whole = table_range(SYS_USAGE_ENGINE_HOURLY);
+    let scanned = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &whole, budget, &abort)
+      .await
+      .expect("scan seeded rows");
+    assert_eq!(scanned.len(), 3);
+    let first_key = scanned[0].key.to_vec();
+
+    let range = KeyRange::with_bound(KeyBound::Excluded(first_key.clone()), whole.end.clone());
+    let rest = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+      .await
+      .expect("scan after excluded begin");
+    assert_eq!(rest.len(), 2);
+    assert!(rest.iter().all(|row| row.key.to_vec() != first_key));
+
+    store
+      .delete_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+      .await
+      .expect("delete after excluded begin");
+    let after = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &whole, budget, &abort)
+      .await
+      .expect("rescan");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].key.to_vec(), first_key);
+  });
+}
+
+#[test]
+fn paginated_scan_and_delete_cancel_between_pages() {
+  // 256 rows fill one page, so the extra four force a second round.
+  const SEED_CNT: u64 = 260;
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let store = tikv_store();
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    let row_li: Vec<UsageRow> = (0..SEED_CNT)
+      .map(|bucket| engine_row(bucket, bucket + 1))
+      .collect();
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seed rows");
+
+    let range = table_range(SYS_USAGE_ENGINE_HOURLY);
+    let scan_source = AbortSource::new();
+    let scan_abort = scan_source.token();
+    let scan_cancel = async {
+      hio::yield_now().await;
+      scan_source.abort();
+    };
+    let scan_res = hio::join(
+      scan_cancel,
+      store.scan_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &range,
+        budget,
+        &scan_abort,
+      ),
+    )
+    .await
+    .1;
+    assert!(matches!(scan_res, Err(Error::Canceled)));
+
+    let delete_source = AbortSource::new();
+    let delete_abort = delete_source.token();
+    let delete_cancel = async {
+      hio::yield_now().await;
+      delete_source.abort();
+    };
+    let delete_res = hio::join(
+      delete_cancel,
+      store.delete_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &range,
+        budget,
+        &delete_abort,
+      ),
+    )
+    .await
+    .1;
+    assert!(matches!(delete_res, Err(Error::Canceled)));
+
+    // The first delete page committed before cancellation, leaving four rows.
+    let (live_budget, live_abort) = budget_and_abort();
+    let left_li = store
+      .scan_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &range,
+        live_budget,
+        &live_abort,
+      )
+      .await
+      .expect("rescan after canceled delete");
+    assert_eq!(left_li.len(), 4);
+  });
 }
