@@ -2,7 +2,7 @@
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutCeiling, Tso,
+  TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_tenant::{
@@ -10,6 +10,7 @@ use anydb_tenant::{
   TenantInvalidation, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
 };
 use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), BaseError>;
 
@@ -478,16 +479,15 @@ fn engine_auth_spi_drives_the_async_contract() -> TestResult {
     let mut plane = TenantPlane::local(4)?;
     plane.install_snapshot(snapshot(EnabledEngineSet::ALL, false, 4, 4, -1));
     let request = req(EngineKind::Pg, "app@acme", "5", false);
-    let lookup = plane.resolve_auth(&request).await?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = plane
+      .resolve_auth(&request, TimeoutBudget::empty(), &token)
+      .await?;
     assert_eq!(lookup.identity.role_name.as_str(), "app");
 
     let lease = plane
-      .acquire_conn_lease(
-        EngineKind::Pg,
-        TenantId::new(7),
-        DatabaseId::new(5),
-        RoleId::new(11),
-      )
+      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
       .await?;
     assert_eq!(lease.tenant_id(), TenantId::new(7));
     plane.release_conn_lease(lease).await?;
@@ -495,7 +495,11 @@ fn engine_auth_spi_drives_the_async_contract() -> TestResult {
     // Without a storage loader a cold name is a confirmed absence.
     assert!(matches!(
       plane
-        .resolve_auth(&req(EngineKind::Pg, "app@missing", "5", false))
+        .resolve_auth(
+          &req(EngineKind::Pg, "app@missing", "5", false),
+          TimeoutBudget::empty(),
+          &token,
+        )
         .await,
       Err(BaseError::Auth)
     ));
@@ -569,19 +573,18 @@ fn a_cold_login_reloads_through_the_loader_instead_of_failing_auth() -> TestResu
       },
     )?;
     let request = req(EngineKind::Pg, "app@acme", "1", false);
-    let lookup = plane.resolve_auth(&request).await?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = plane
+      .resolve_auth(&request, TimeoutBudget::empty(), &token)
+      .await?;
     assert_eq!(lookup.identity.tenant_id, TenantId::new(7));
     assert_eq!(plane.cached_tenant_cnt(), 1);
 
     // A cold connection lease reloads the same tenant by id.
     plane.clear();
     let lease = plane
-      .acquire_conn_lease(
-        EngineKind::Pg,
-        TenantId::new(7),
-        DatabaseId::new(1),
-        RoleId::new(11),
-      )
+      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
       .await?;
     plane.release_conn_lease(lease).await?;
     Ok::<(), BaseError>(())

@@ -13,16 +13,15 @@ use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_engine_spi::{
-  DehydratedOverlay, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls,
-  IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
+  IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
 use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_pg_net::Incoming;
 use anydb_pg_proto::{
-  AuthLookupSpi, BeMessage, BindMessage, BindReq, DataRowFieldList, DescribeMessage, ExecOutput,
-  ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, PROTOCOL_VERSION_3,
-  ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal, StmtDescription,
-  TransactionStatus,
+  BeMessage, BindMessage, BindReq, DataRowFieldList, DescribeMessage, ExecOutput, ExecuteMessage,
+  FeMessage, FieldDescription, FormatCode, GucDelta, PROTOCOL_VERSION_3, ParseMessage, PgResult,
+  RowBatch, SqlSessionSpi, StatementOrPortal, StmtDescription, TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, PrepTable, prep_upsert};
 use hio::{
@@ -390,7 +389,7 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
   let abort = AbortSource::new();
   let token = abort.token();
   let lookup = auth
-    .lookup(
+    .resolve_auth(
       &EngineLoginReq {
         engine: EngineKind::Pg,
         role_name: support::USER,
@@ -407,7 +406,8 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
     .expect("login metadata");
   let session_auth = lookup.identity;
   let mut session =
-    ActiveSession::<GateSession, support::MockRepl>::for_gate(conn, session_auth, GateSession);
+    ActiveSession::<GateSession, support::MockRepl>::for_gate(conn, session_auth, GateSession)
+      .expect("active session");
   let frame_li = gate_frame_li();
 
   // Warm the session scratch, the prepared table and the channel write buffer.
@@ -452,7 +452,7 @@ impl IdleSessionSpi for InlineIdle {
     true
   }
 
-  fn idle_deadline_ms(&self) -> u64 {
+  fn idle_timeout_ms(&self) -> u64 {
     0
   }
 
@@ -519,12 +519,11 @@ impl ProtocolServerSpi for InlineHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      id: 0,
       io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: InlineIdle,
-      deep_at_ms: 0,
+      deep_delay_ms: 0,
     }))
   }
 
@@ -538,7 +537,6 @@ impl ProtocolServerSpi for InlineHandler {
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
-    _tls: IdleTlsMode,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

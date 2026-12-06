@@ -15,22 +15,20 @@ use std::{
 };
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Oid, RoleId, RoleScope, SqlType, TenantId, TimeoutBudget,
-  TimeoutCeiling, TimeoutCfg,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, Oid, RoleId, RoleScope, SqlType,
+  TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg,
 };
 use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
-use anydb_engine_spi::{ConnLease, EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_net::TlsMode;
-use anydb_pg_err::{
-  PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD,
-};
+use anydb_pg_err::PgDiag;
 use anydb_pg_net::{Incoming, Listener, NetCfg};
 use anydb_pg_proto::{
-  AuthLookup, AuthLookupSpi, BeMessage, BindMessage, BindReq, ClientExchange, CloseMessage,
-  DescribeMessage, ErrorResponse, ExecOutput, ExecuteMessage, FeMessage, FieldDescription,
-  FormatCode, GucDelta, GucSetting, ParseMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome,
-  ReplStreamSpi, RowBatch, SaslInitialResponse, SaslResponse, ServerSecret, SqlSessionSpi,
-  StatementOrPortal, StmtDescription, TransactionStatus, conn_limit_exceeded, pg_error,
+  AuthLookup, BeMessage, BindMessage, BindReq, ClientExchange, CloseMessage, DescribeMessage,
+  ErrorResponse, ExecOutput, ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta,
+  GucSetting, ParseMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi,
+  RowBatch, SaslInitialResponse, SaslResponse, ServerSecret, SqlSessionSpi, StatementOrPortal,
+  StmtDescription, TransactionStatus, pg_error,
 };
 use anydb_pg_server::{CancelCfg, Server, ServerCfg, SessionOpenSpi};
 use hio::{
@@ -169,47 +167,40 @@ impl Default for MockAuth {
   }
 }
 
-impl AuthLookupSpi for MockAuth {
-  async fn lookup(
+impl EngineAuthSpi for MockAuth {
+  type Lookup = AuthLookup;
+
+  async fn resolve_auth(
     &self,
     req: &EngineLoginReq<'_>,
     _timeout: TimeoutBudget,
     _abort: &AbortToken,
-  ) -> PgResult<AuthLookup> {
+  ) -> Result<Self::Lookup, BaseError> {
     if let Some(probe) = &self.probe {
       probe.borrow_mut().lookup_cnt += 1;
     }
     let resolved = req.resolve();
-    let tenant = resolved.tenant_name.ok_or_else(|| {
-      pg_error(
-        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-        "no tenant selected",
-      )
-    })?;
-    if tenant != TENANT {
-      return Err(pg_error(
-        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-        "unknown tenant",
-      ));
-    }
-    if resolved.role_name != USER {
-      return Err(pg_error(SQLSTATE_INVALID_PASSWORD, "role does not exist"));
+    let Some(tenant) = resolved.tenant_name else {
+      return Err(BaseError::Auth);
+    };
+    if tenant != TENANT || resolved.role_name != USER {
+      return Err(BaseError::Auth);
     }
     Ok(mock_lookup(&self.tenant, &self.database, &self.role))
   }
 
-  async fn acquire_conn_slot(
+  async fn acquire_conn_lease(
     &self,
-    lookup: &AuthLookup,
+    lookup: &Self::Lookup,
     _timeout: TimeoutBudget,
     _abort: &AbortToken,
-  ) -> PgResult<ConnLease> {
+  ) -> Result<ConnLease, BaseError> {
     if let Some(probe) = &self.probe {
       probe.borrow_mut().acquire_cnt += 1;
     }
     let live = self.live.get();
     if self.max_live != 0 && live >= self.max_live {
-      return Err(conn_limit_exceeded());
+      return Err(BaseError::LimitExceeded("connection"));
     }
     self.live.set(live.saturating_add(1));
     let identity = &lookup.identity;
@@ -223,11 +214,12 @@ impl AuthLookupSpi for MockAuth {
     ))
   }
 
-  async fn release_conn_slot(&self, _lease: ConnLease) {
+  async fn release_conn_lease(&self, _lease: ConnLease) -> Result<(), BaseError> {
     self.live.set(self.live.get().saturating_sub(1));
     if let Some(probe) = &self.probe {
       probe.borrow_mut().release_cnt += 1;
     }
+    Ok(())
   }
 }
 
@@ -247,7 +239,6 @@ pub fn mock_identity(
     role_name: role.name.clone(),
     scope: role.scope,
     is_superuser: role.scope == RoleScope::ClusterSuperuser,
-    bypass_rls: role.bypass_rls,
     can_replicate: role.can_replicate,
     require_tls: tenant.require_tls,
     tenant_ceiling: tenant.timeout_ceiling,
@@ -271,6 +262,7 @@ pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta
       .valid_until_us
       .and_then(|value| u64::try_from(value).ok()),
     credential,
+    bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,
     db_cap: database.max_conn,
     role_cap: u32::try_from(role.conn_limit).unwrap_or(0),
@@ -809,7 +801,11 @@ impl SessionOpenSpi for MockOpen {
   type Session = MockSession;
   type Repl = MockRepl;
 
-  async fn open_session(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Session> {
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
     Ok(MockSession::new())
   }
 
@@ -832,7 +828,11 @@ impl SessionOpenSpi for GatedOpen {
   type Session = MockSession;
   type Repl = GatedRepl;
 
-  async fn open_session(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Session> {
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
     Ok(MockSession::new())
   }
 
@@ -920,7 +920,11 @@ impl SessionOpenSpi for ProbeOpen {
   type Session = MockSession;
   type Repl = MockRepl;
 
-  async fn open_session(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Session> {
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
     Ok(MockSession::with_probe(Rc::clone(&self.probe)))
   }
 

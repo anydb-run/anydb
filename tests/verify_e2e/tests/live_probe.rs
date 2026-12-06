@@ -46,8 +46,12 @@ impl SessionOpenSpi for ProbeOpener {
   type Session = EmbedSqlSession;
   type Repl = PgReplService<EmbedReplBackend>;
 
-  async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
-    Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()))
+  async fn open_session(
+    &mut self,
+    auth: &SessionIdentity,
+    bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
+    Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()).with_bypass_rls(bypass_rls))
   }
 
   async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {

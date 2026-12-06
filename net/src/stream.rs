@@ -8,12 +8,12 @@ use hio::{
   buf::{
     AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBuf, IoBufMut, IoVecBuf, IoVecBufMut,
   },
-  net::AsyncReadable,
+  net::{AsDriverSock, AsyncReadable},
   tcp::TcpStream,
-  tls::{KtlsState, TlsStream},
+  tls::TlsStream,
   uds::UnixStream,
 };
-use hio_trait::{AsDriverSock, TcpDriver};
+use hio_trait::TcpDriver;
 
 use crate::{
   error::{Error, Result},
@@ -79,16 +79,6 @@ impl IoStream {
     matches!(self, Self::Tls(_) | Self::Ktls(_))
   }
 
-  /// Kernel offload state of a TLS connection; `None` for a plain transport.
-  #[inline]
-  pub fn ktls_state(&self) -> Option<KtlsState> {
-    match self {
-      Self::Tls(io) => Some(io.ktls_state()),
-      Self::Ktls(_) => Some(KtlsState::Offloaded),
-      Self::Tcp(_) | Self::Uds(_) => None,
-    }
-  }
-
   /// Whether record protection belongs to the kernel.
   #[inline]
   pub fn is_ktls_offloaded(&self) -> bool {
@@ -101,7 +91,7 @@ impl IoStream {
 
   /// Application protocol negotiated during the TLS handshake, if any.
   #[inline]
-  pub fn alpn_protocol(&self) -> Option<&[u8]> {
+  pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
     match self {
       Self::Tls(io) => io.alpn_protocol(),
       Self::Tcp(_) | Self::Uds(_) | Self::Ktls(_) => None,
@@ -272,12 +262,6 @@ impl NetConn {
   #[inline]
   pub const fn is_tls(&self) -> bool {
     self.io.is_tls()
-  }
-
-  /// Whether TLS record protection belongs to the kernel.
-  #[inline]
-  pub fn is_ktls_offloaded(&self) -> bool {
-    self.io.is_ktls_offloaded()
   }
 
   /// Upgrades a plain TCP connection to TLS using `slot`, capturing SNI and ALPN.

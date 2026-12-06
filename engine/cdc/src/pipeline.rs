@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 
-use anydb_base::{EngineKind, KeyspaceSlot, Tso};
+use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
   CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KeyspaceHandle,
@@ -422,9 +422,10 @@ impl<S: CdcSource> CdcPipeline<S> {
   pub async fn emit<'a, Sink: ReplSinkSpi>(
     &'a mut self,
     sink: &'a mut Sink,
+    timeout: TimeoutBudget,
   ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
     let abort = self.abort.token();
-    self.emit_with(sink, &abort).await
+    self.emit_with(sink, timeout, &abort).await
   }
 
   /// Polls one batch and forwards it to `sink` under an external abort token.
@@ -439,6 +440,7 @@ impl<S: CdcSource> CdcPipeline<S> {
   pub async fn emit_with<'a, Sink: ReplSinkSpi>(
     &'a mut self,
     sink: &'a mut Sink,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Option<(Tso, Option<Sink::Frame<'a>>)>> {
     if abort.is_aborted() || self.abort.is_aborted() {
@@ -469,7 +471,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       resolved_ts: batch.resolved_ts,
       mutation_li: &mutation_li,
     };
-    let frame = sink.encode_batch(&logical, abort).await?;
+    let frame = sink.encode_batch(&logical, timeout, abort).await?;
     self.spill_li.drain(..take);
     self.emitted_ts = batch_ts;
     Ok(Some((batch_ts, frame)))

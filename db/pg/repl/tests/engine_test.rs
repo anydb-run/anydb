@@ -252,7 +252,6 @@ fn session(can_replicate: bool) -> SessionIdentity {
     role_name: "repl".into(),
     scope: RoleScope::ClusterSuperuser,
     is_superuser: can_replicate,
-    bypass_rls: false,
     can_replicate,
     require_tls: false,
     tenant_ceiling: TimeoutCeiling::default(),

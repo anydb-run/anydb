@@ -23,7 +23,7 @@ use core::future::Future;
 use std::{borrow::Cow, result::Result as StdResult};
 
 use anydb_base::{AuthCredential, Oid, TimeoutBudget, TimeoutCfg};
-use anydb_engine_spi::{ConnLease, EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::SessionIdentity;
 use anydb_pg_err::{PgDiag, SQLSTATE_TOO_MANY_CONNECTIONS};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -59,6 +59,8 @@ pub struct AuthLookup {
   pub valid_until_us: Option<u64>,
   /// Password verifier selected for the login.
   pub credential: AuthCredential,
+  /// Row-level security bypass privilege of the authenticated role.
+  pub bypass_rls: bool,
   /// Tenant `max_conn` cap (`0` disables the check).
   pub tenant_cap: u32,
   /// Database `max_conn` cap (`0` disables the check).
@@ -80,42 +82,6 @@ impl AuthLookup {
 #[must_use]
 pub fn conn_limit_exceeded() -> Box<PgDiag> {
   pg_error(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
-}
-
-/// Resolves PostgreSQL login metadata and owns the connection-slot leases.
-///
-/// One resolver is shared by every concurrent handshake of a core, so each
-/// method takes `&self` and implementations keep their counters in
-/// `Cell`/`RefCell`. None of them holds a borrow across an await point.
-pub trait AuthLookupSpi {
-  /// Resolves the tenant, database and role selected by the login request.
-  ///
-  /// `timeout` and `abort` cancel the underlying catalog or TiKV round trip;
-  /// a caller whose startup deadline expires cannot leak a slot.
-  fn lookup(
-    &self,
-    req: &EngineLoginReq<'_>,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> impl Future<Output = PgResult<AuthLookup>>;
-
-  /// Reserves one cluster-wide connection slot and returns its TTL lease.
-  ///
-  /// The resolved caps come from [`AuthLookup`], so an implementation performs
-  /// no second catalog lookup. The durable lease lives in `SYS_CONN_LEASE` and
-  /// is deleted asynchronously by [`Self::release_conn_slot`].
-  fn acquire_conn_slot(
-    &self,
-    lookup: &AuthLookup,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> impl Future<Output = PgResult<ConnLease>>;
-
-  /// Releases one previously acquired lease.
-  ///
-  /// The release is a future because the durable TiKV row must be deleted; a
-  /// local-only implementation resolves immediately.
-  fn release_conn_slot(&self, lease: ConnLease) -> impl Future<Output = ()>;
 }
 
 // ---------------------------------------------------------------------------

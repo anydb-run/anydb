@@ -519,7 +519,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pemfile",
- "subtle",
  "thiserror 2.0.21",
 ]
 
@@ -931,6 +930,7 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_tuple",
  "hio",
+ "hio_sync",
  "hipstr",
  "ihash",
  "thiserror 2.0.21",

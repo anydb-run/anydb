@@ -18,13 +18,20 @@ use hio::{
 };
 use hmac::{Context, Key};
 use ihash::HashMap;
+#[expect(
+  deprecated,
+  reason = "ring keeps its constant-time primitive in a deprecated module without a stable replacement"
+)]
+use ring::constant_time::verify_slices_are_equal;
 use ring::{
   hmac,
   rand::{SecureRandom, SystemRandom},
 };
-use subtle::ConstantTimeEq;
 
-use crate::Shutdown;
+use crate::{
+  Shutdown,
+  error::{Error, Result},
+};
 
 /// Largest cancel secret supported across wire protocols.
 pub const MAX_CANCEL_SECRET_LEN: usize = 256;
@@ -37,7 +44,7 @@ pub const CANCEL_KEY_LEN: usize = 16;
 /// `CancelRequest` frames are unauthenticated, so an unbounded inbox would let
 /// a flood exhaust a compute node. Cancellation is best effort; a full inbox
 /// drops the request exactly like a lost network packet.
-pub const CANCEL_INBOX_CAP: usize = 1024;
+const CANCEL_INBOX_CAP: usize = 1024;
 /// Length of the CSPRNG seed used for the per-process cancel key.
 const CORE_KEY_ENTROPY_LEN: usize = 32;
 /// Attempts made to read the operating-system CSPRNG.
@@ -104,8 +111,12 @@ fn truncate_mac(tag: hmac::Tag) -> CancelKey {
 }
 
 /// Constant-time byte comparison.
+#[expect(
+  deprecated,
+  reason = "ring keeps its constant-time primitive in a deprecated module without a stable replacement"
+)]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-  left.len() == right.len() && bool::from(left.ct_eq(right))
+  verify_slices_are_equal(left, right).is_ok()
 }
 
 /// Process-local key every default registry uses.
@@ -113,17 +124,19 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// The key comes from the operating-system CSPRNG: a clock- or pid-derived
 /// seed is predictable across concurrently started cores and would let one
 /// tenant forge another tenant's cancel secret.
-fn default_core_key() -> [u8; CANCEL_KEY_LEN] {
+fn default_core_key() -> Result<[u8; CANCEL_KEY_LEN]> {
   let rng = SystemRandom::new();
   let mut seed = [0_u8; CORE_KEY_ENTROPY_LEN];
   for _ in 0..CORE_KEY_RNG_ATTEMPT {
     if rng.fill(&mut seed).is_ok() {
-      break;
+      let mut key = [0_u8; CANCEL_KEY_LEN];
+      key.copy_from_slice(&seed[..CANCEL_KEY_LEN]);
+      return Ok(key);
     }
   }
-  let mut key = [0_u8; CANCEL_KEY_LEN];
-  key.copy_from_slice(&seed[..CANCEL_KEY_LEN]);
-  key
+  Err(Error::State(
+    "operating-system CSPRNG is unavailable for the cancel key",
+  ))
 }
 
 /// A cancel request payload carried across cores.
@@ -161,9 +174,9 @@ impl CancelReq {
 }
 
 /// Receiver half of one core's cancel inbox.
-pub type CancelRx = MAsyncRx<mpmc::Ring<CancelReq>>;
+type CancelRx = MAsyncRx<mpmc::Ring<CancelReq>>;
 /// Sender half of one core's cancel inbox.
-pub type CancelTx = MAsyncTx<mpmc::Ring<CancelReq>>;
+type CancelTx = MAsyncTx<mpmc::Ring<CancelReq>>;
 
 /// Routes cancel requests from any core to the core that owns the pid.
 #[derive(Clone)]
@@ -177,8 +190,6 @@ pub struct CancelHub {
 /// Receive end of one core's cancel inbox.
 #[derive(Clone)]
 pub struct CancelPort {
-  /// Core that owns this port.
-  core: usize,
   /// Messages routed to this core.
   rx: CancelRx,
 }
@@ -192,10 +203,10 @@ impl CancelHub {
     let core_cnt = core_cnt.max(1);
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
-    for core in 0..core_cnt {
+    for _ in 0..core_cnt {
       let (tx, rx) = mpmc::bounded_async::<CancelReq>(CANCEL_INBOX_CAP);
       tx_li.push(tx);
-      port_li.push(CancelPort { core, rx });
+      port_li.push(CancelPort { rx });
     }
     (Self { core_cnt, tx_li }, port_li)
   }
@@ -236,37 +247,13 @@ impl CancelHub {
   pub fn route(&self, req: &CancelReq) -> bool {
     self.tx_li[self.owner_of(req.pid)].try_send(*req).is_ok()
   }
-
-  /// Sends a legacy pid-only cancel with a zero secret.
-  ///
-  /// Pair it with [`CancelRegistry::register_u32`]; a server that issues a real
-  /// secret must use [`Self::route`].
-  #[inline]
-  pub fn route_u32(&self, pid: u32) -> bool {
-    match CancelReq::new(pid, &[0u8; MIN_CANCEL_SECRET_LEN]) {
-      Some(req) => self.route(&req),
-      None => false,
-    }
-  }
 }
 
 impl CancelPort {
-  /// Core that owns this port.
-  #[inline]
-  pub const fn core(&self) -> usize {
-    self.core
-  }
-
   /// Waits for the next request routed here; `None` means the hub was dropped.
   #[inline]
   pub async fn recv(&self) -> Option<CancelReq> {
     self.rx.recv().await.ok()
-  }
-
-  /// Takes one pending request, or `None` when the inbox is empty or closed.
-  #[inline]
-  pub fn try_recv(&self) -> Option<CancelReq> {
-    self.rx.try_recv().ok()
   }
 }
 
@@ -298,17 +285,16 @@ pub struct CancelRegistry {
   map: Rc<RefCell<HashMap<u32, CancelEntry>>>,
 }
 
-impl Default for CancelRegistry {
-  fn default() -> Self {
-    Self::with_key(default_core_key())
-  }
-}
-
 impl CancelRegistry {
   /// Creates an empty registry with a fresh process-local key.
-  #[inline]
-  pub fn new() -> Self {
-    Self::default()
+  ///
+  /// # Errors
+  ///
+  /// Returns a state failure when the operating-system CSPRNG cannot produce
+  /// the per-process key; a zero key would let one tenant forge another
+  /// tenant's cancel secret, so the registry never falls back to one.
+  pub fn new() -> Result<Self> {
+    Ok(Self::with_key(default_core_key()?))
   }
 
   /// Creates an empty registry with an explicit key, for deterministic tests.
@@ -355,11 +341,6 @@ impl CancelRegistry {
       },
     );
     (key, token)
-  }
-
-  /// Registers `pid` with the legacy four-byte zero secret.
-  pub fn register_u32(&self, pid: u32) -> AbortToken {
-    self.register(pid, &[0u8; MIN_CANCEL_SECRET_LEN])
   }
 
   /// Verifies `req` against the registered key and aborts on a match.

@@ -3,22 +3,20 @@
 use std::error;
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, auth::auth_lookup};
-use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineLoginReq, LoginRoute};
-use anydb_pg_proto::{AuthLookup, AuthLookupSpi, PgResult};
+use anydb_base::{
+  EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
+};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, LoginRoute};
+use anydb_pg_proto::AuthLookup;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
-  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
-}
-
-async fn lookup(auth: &EmbedAuthLookup, req: &EngineLoginReq<'_>) -> PgResult<AuthLookup> {
+async fn lookup(auth: &EmbedAuthLookup, req: &EngineLoginReq<'_>) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();
   let token = abort.token();
-  auth.lookup(req, TimeoutBudget::empty(), &token).await
+  auth.resolve_auth(req, TimeoutBudget::empty(), &token).await
 }
 
 fn login_req<'a>(
@@ -48,25 +46,23 @@ fn login_routes_select_the_expected_tenant() -> TestResult {
       .await?;
     let auth = EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme"));
 
-    let default = sql(lookup(&auth, &login_req("alice", "acme_db", None, None)).await)?;
+    let default = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(default.identity.tenant_name.as_str(), "acme");
     assert_eq!(default.identity.role_name.as_str(), "alice");
     assert_eq!(default.identity.tenant_ceiling.statement_ms, 0);
 
-    let hint = sql(lookup(&auth, &login_req("alice", "acme_db", Some("acme"), None)).await)?;
+    let hint = lookup(&auth, &login_req("alice", "acme_db", Some("acme"), None)).await?;
     assert_eq!(hint.identity.tenant_name.as_str(), "acme");
 
-    let compound = sql(lookup(&auth, &login_req("alice@acme", "acme_db", None, None)).await)?;
+    let compound = lookup(&auth, &login_req("alice@acme", "acme_db", None, None)).await?;
     assert_eq!(compound.identity.role_name.as_str(), "alice");
     assert_eq!(compound.identity.effective_conn_limit, None);
 
-    let sni = sql(
-      lookup(
-        &auth,
-        &login_req("alice", "acme_db", None, Some("acme.example.com")),
-      )
-      .await,
-    )?;
+    let sni = lookup(
+      &auth,
+      &login_req("alice", "acme_db", None, Some("acme.example.com")),
+    )
+    .await?;
     assert_eq!(sni.identity.tenant_name.as_str(), "acme");
     let resolved = login_req("alice", "acme_db", None, Some("acme.example.com")).resolve();
     assert_eq!(resolved.route, LoginRoute::Sni);
@@ -87,7 +83,7 @@ fn unknown_tenant_is_rejected_with_28000() -> TestResult {
     let err = lookup(&auth, &login_req("alice", "acme_db", Some("ghost"), None))
       .await
       .expect_err("unknown tenant must fail");
-    assert_eq!(err.sqlstate, "28000");
+    assert_eq!(err.sqlstate(), "28000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -108,20 +104,19 @@ fn connection_slots_respect_the_tenant_cap() -> TestResult {
     let cap_lookup = auth_lookup(capped.clone(), database.clone(), role.clone());
     let abort = AbortSource::new();
     let token = abort.token();
-    let first = sql(
-      auth
-        .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
-        .await,
-    )?;
+    let first = auth
+      .acquire_conn_lease(&cap_lookup, TimeoutBudget::empty(), &token)
+      .await
+      .expect("first slot");
     let err = auth
-      .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&cap_lookup, TimeoutBudget::empty(), &token)
       .await
       .expect_err("the second slot exceeds the cap");
-    assert_eq!(err.sqlstate, "53300");
-    auth.release_conn_slot(first).await;
+    assert!(matches!(err, BaseError::LimitExceeded(_)));
+    auth.release_conn_lease(first).await.expect("release");
     assert!(
       auth
-        .acquire_conn_slot(&cap_lookup, TimeoutBudget::empty(), &token)
+        .acquire_conn_lease(&cap_lookup, TimeoutBudget::empty(), &token)
         .await
         .is_ok()
     );
@@ -160,7 +155,7 @@ fn non_login_role_is_rejected() -> TestResult {
     let err = lookup(&auth, &login_req("grp", "acme_db", None, None))
       .await
       .expect_err("a group role cannot log in");
-    assert_eq!(err.sqlstate, "28000");
+    assert_eq!(err.sqlstate(), "28000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

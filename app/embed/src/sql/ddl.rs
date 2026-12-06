@@ -237,6 +237,7 @@ pub(crate) async fn try_exec_ddl(
   sql: &str,
 ) -> PgResult<Option<String>> {
   Box::pin(async move {
+    let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
     let trimmed = sql.trim_start();
     if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
       let kw_end = trimmed
@@ -326,6 +327,7 @@ pub(crate) async fn try_exec_ddl(
             exec_create_view(CreateViewArgs {
               engine,
               auth,
+              bypass_rls,
               txn,
               bridge,
               catalog,
@@ -2011,6 +2013,7 @@ async fn exec_create_index(
 struct CreateViewArgs<'a> {
   engine: &'a EngineCtx,
   auth: &'a SessionIdentity,
+  bypass_rls: bool,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   bridge: Option<&'a BridgeCtx<'a>>,
   catalog: &'a EmbedCatalog,
@@ -2024,6 +2027,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
   let CreateViewArgs {
     engine,
     auth,
+    bypass_rls,
     txn,
     bridge,
     catalog,
@@ -2051,7 +2055,7 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
     let role_ctx = anydb_plan::RoleContext {
       role_id: auth.role_id,
       is_superuser: auth.is_superuser,
-      bypass_rls: auth.bypass_rls,
+      bypass_rls,
       scope: auth.scope,
     };
     let plan = bind_sql(catalog, bind_ctx, role_ctx, &query_sql).map_err(|err| err.to_diag())?;
@@ -2171,6 +2175,7 @@ async fn exec_refresh_matview(
   catalog: &EmbedCatalog,
   name: &str,
 ) -> PgResult<()> {
+  let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
   let entry = engine
     .dir
     .borrow()
@@ -2214,7 +2219,7 @@ async fn exec_refresh_matview(
     let role_ctx = anydb_plan::RoleContext {
       role_id: auth.role_id,
       is_superuser: auth.is_superuser,
-      bypass_rls: auth.bypass_rls,
+      bypass_rls,
       scope: auth.scope,
     };
     let sub_plan =

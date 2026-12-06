@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{
-  HandshakeOutcome, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
+  EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn as NetResumedConn, RunOutcome,
 };
 use anydb_net::{CancelReq, CoreHook};
 use anydb_pg_net::{Incoming, NetCfg, negotiate};
-use anydb_pg_proto::{AuthLookupSpi, ReplHandlerSpi, SqlSessionSpi};
+use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
 use hio::sync::{AbortToken, Mutex};
 
 use super::*;
@@ -32,7 +32,7 @@ impl<S, R, A, O> ProtocolServerSpi for PgHandler<S, R, A, O>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
-  A: AuthLookupSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
   type Conn = PgConn<S, R>;
@@ -96,16 +96,10 @@ where
 
   fn try_inline_idle(
     &self,
-    slot: &mut Self::Idle,
-    tls: IdleTlsMode,
+    _slot: &mut Self::Idle,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
-    // A userspace-TLS socket carries ciphertext until the restored `TlsStream`
-    // decrypts it; serving it inline would feed ciphertext to the frame parser.
-    if tls == IdleTlsMode::UserTls {
-      return InlineOutcome::Unpark;
-    }
     let mut off = 0usize;
     while off < rx_buf.len() {
       let Some(&tag) = rx_buf.get(off) else {
@@ -134,14 +128,12 @@ where
           if off == 0 {
             return InlineOutcome::Close;
           }
-          refresh_idle_deadline(slot);
           return InlineOutcome::Handled { consumed: off };
         }
         _ => {
           if off == 0 {
             return InlineOutcome::Unpark;
           }
-          refresh_idle_deadline(slot);
           return InlineOutcome::Handled { consumed: off };
         }
       }
@@ -150,7 +142,6 @@ where
     if off == 0 {
       InlineOutcome::Unpark
     } else {
-      refresh_idle_deadline(slot);
       InlineOutcome::Handled { consumed: off }
     }
   }
@@ -173,7 +164,7 @@ impl<S, R, A, O> CoreHook<PgHandler<S, R, A, O>> for PgHook<S, R, A>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
-  A: AuthLookupSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
   fn conn_started(&self, id: u64, conn: &mut PgConn<S, R>) {
@@ -200,12 +191,5 @@ where
     for entry in self.server.idle_cancel.borrow().values() {
       entry.source.abort();
     }
-  }
-}
-
-/// Re-arms the parked idle deadline after an inline heartbeat was served.
-fn refresh_idle_deadline(slot: &mut PgIdleSession) {
-  if slot.idle_timeout_ms != 0 {
-    slot.idle_deadline_ms = anydb_net::unix_now_ms().saturating_add(slot.idle_timeout_ms);
   }
 }

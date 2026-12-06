@@ -235,6 +235,7 @@ pub(crate) async fn run_dml(
 pub(crate) async fn build_pl_host(
   engine: &EngineCtx,
   auth: &SessionIdentity,
+  bypass_rls: bool,
   txn: &mut SqlTxn,
   full_snapshot: bool,
   guc: &HashMap<String, String>,
@@ -270,7 +271,7 @@ pub(crate) async fn build_pl_host(
   let role_ctx = RoleContext {
     role_id: auth.role_id,
     is_superuser: auth.is_superuser,
-    bypass_rls: auth.bypass_rls,
+    bypass_rls,
     scope: auth.scope,
   };
   let mut table_map: HashMap<String, PlMemTable> = HashMap::default();
@@ -422,6 +423,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         build_pl_host(
           bridge.engine,
           bridge.auth,
+          bridge.bypass_rls,
           &mut txn,
           has_triggers,
           bridge.guc,
@@ -1262,6 +1264,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         build_pl_host(
           bridge.engine,
           bridge.auth,
+          bridge.bypass_rls,
           &mut txn,
           has_triggers,
           bridge.guc,
@@ -1626,7 +1629,17 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
   let has_triggers = needs_pl_host(bridge.engine, &table);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let mut pl_host = if has_triggers {
-    Some(build_pl_host(bridge.engine, bridge.auth, &mut txn, true, bridge.guc).await?)
+    Some(
+      build_pl_host(
+        bridge.engine,
+        bridge.auth,
+        bridge.bypass_rls,
+        &mut txn,
+        true,
+        bridge.guc,
+      )
+      .await?,
+    )
   } else {
     None
   };
@@ -1843,8 +1856,15 @@ async fn run_merge(
 
   let mut txn = bridge.txn.lock().await;
   let need_host = needs_pl_host(bridge.engine, &table);
-  let mut pl_host =
-    build_pl_host(bridge.engine, bridge.auth, &mut txn, need_host, bridge.guc).await?;
+  let mut pl_host = build_pl_host(
+    bridge.engine,
+    bridge.auth,
+    bridge.bypass_rls,
+    &mut txn,
+    need_host,
+    bridge.guc,
+  )
+  .await?;
   let target_pair_li = store
     .scan(&mut txn, None, None, SCAN_LIMIT, &projection)
     .await

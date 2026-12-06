@@ -42,6 +42,8 @@ pub struct PgIdleSession {
   pub secret: CancelSecret,
   /// Immutable authentication facts shared by every rehydration.
   pub auth: Rc<SessionIdentity>,
+  /// PostgreSQL row-level security bypass privilege of the role.
+  pub bypass_rls: bool,
   /// Copy-on-write GUC overlay.
   pub guc: Option<Box<GucDelta>>,
   /// Prepared statement table.
@@ -52,9 +54,7 @@ pub struct PgIdleSession {
   pub cfg: StreamCfg,
   /// Per-core buffer pool the rebuilt channel leases from.
   pub pool: Rc<BufPool>,
-  /// Coarse Unix millisecond deadline for `idle_session_timeout`, or `0` if unlimited.
-  pub idle_deadline_ms: u64,
-  /// Resolved `idle_session_timeout` used to re-arm after an inline heartbeat.
+  /// Resolved relative `idle_session_timeout` in milliseconds (`0` = unlimited).
   pub idle_timeout_ms: u64,
 }
 
@@ -65,8 +65,8 @@ impl IdleSessionSpi for PgIdleSession {
   }
 
   #[inline]
-  fn idle_deadline_ms(&self) -> u64 {
-    self.idle_deadline_ms
+  fn idle_timeout_ms(&self) -> u64 {
+    self.idle_timeout_ms
   }
 
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {

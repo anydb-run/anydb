@@ -8,7 +8,7 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{ColId, EngineKind, Tso, now_us};
+use anydb_base::{ColId, EngineKind, TimeoutBudget, Tso, now_us};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_cdc::{origin_of, service_id_wide};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
@@ -874,10 +874,11 @@ impl<B: ReplBackend> ReplSinkSpi for PgReplSink<B> {
   where
     B: 'a;
 
-  async fn encode_batch(
+  async fn encode_batch<'b>(
     &mut self,
-    batch: &LogicalBatch<'_>,
-    abort: &AbortToken,
+    batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    abort: &'b AbortToken,
   ) -> anydb_base::Result<Option<Vec<Vec<u8>>>> {
     if abort.is_aborted() {
       return Ok(None);
@@ -925,7 +926,12 @@ impl<B: ReplBackend> ReplSinkSpi for PgReplSink<B> {
     Ok(self.take_queued())
   }
 
-  async fn ack_watermark(&mut self, confirmed_ts: Tso) -> anydb_base::Result<()> {
+  async fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> anydb_base::Result<()> {
     let flush_lsn = LsnTsoCodec::commit_lsn(confirmed_ts.get());
     self.confirm(flush_lsn).await?;
     Ok(())

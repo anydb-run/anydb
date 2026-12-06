@@ -153,7 +153,7 @@ enum InlineStep {
 /// Completion pushed by one spawned session task.
 enum SessionEnd<I> {
   /// The session dehydrated; the main loop parks its transport.
-  Parked(Box<IdleParkReq<I>>),
+  Parked(u64, Box<IdleParkReq<I>>),
   /// The session closed and released its connection identifier.
   Closed(u64),
 }
@@ -301,12 +301,6 @@ where
     self.stat.clone()
   }
 
-  /// Number of connections currently parked in the idle pool.
-  #[inline]
-  pub fn idle_len(&self) -> usize {
-    self.idle.len()
-  }
-
   /// Serves accepted connections until the stop latch fires.
   ///
   /// # Errors
@@ -361,9 +355,7 @@ where
       // Publishing after the spawn makes a session that is still handshaking
       // or running visible to the metrics reader before the loop parks.
       self.publish_stat();
-      if self.idle.reclaim_pending() {
-        let _ = self.idle.reclaim_tick();
-      }
+      let _ = self.idle.reclaim_tick();
       let notify = Rc::clone(&self.notify);
       let stop = self.stop.clone();
       if self.idle.is_empty() {
@@ -467,7 +459,7 @@ where
     loop {
       let end = self.done.borrow_mut().pop_front();
       match end {
-        Some(SessionEnd::Parked(park)) => self.park_session(*park).await,
+        Some(SessionEnd::Parked(id, park)) => self.park_session(id, *park).await,
         Some(SessionEnd::Closed(id)) => self.close_id(id).await,
         None => break,
       }
@@ -475,16 +467,11 @@ where
   }
 
   /// Parks one dehydrated transport unless shutdown already began.
-  async fn park_session(&mut self, mut park: IdleParkReq<H::Idle>) {
-    let id = park.id;
-    if park.deep_at_ms == 0 && !self.cfg.deep_idle.is_zero() {
-      let delay = u64::try_from(self.cfg.deep_idle.as_millis()).unwrap_or(u64::MAX);
-      park.deep_at_ms = crate::unix_now_ms().saturating_add(delay);
-    }
+  async fn park_session(&mut self, id: u64, park: IdleParkReq<H::Idle>) {
     if self.stop.hit() {
       // A session that reached an idle boundary after shutdown started still
       // receives the protocol shutdown diagnostic instead of a silent close.
-      let resumed = park_to_resumed(park);
+      let resumed = park_to_resumed(id, park);
       if timeout(DRAIN_TIMEOUT, self.hook.shutdown_idle(resumed))
         .await
         .is_err()
@@ -494,7 +481,7 @@ where
       self.close_id(id).await;
       return;
     }
-    if let Err(err) = self.idle.park(park) {
+    if let Err(err) = self.idle.park(id, park) {
       log::debug!("anydb_net: idle park failed: {err:?}");
       self.close_id(id).await;
     }
@@ -504,7 +491,7 @@ where
   async fn handle_wake(&mut self, wake: IdleWake) {
     match wake {
       IdleWake::Sweep => {
-        let outcome = self.idle.sweep(crate::unix_now_ms());
+        let outcome = self.idle.sweep();
         for resumed in outcome.resumed_li {
           self.spawn_resume(resumed);
         }
@@ -584,7 +571,7 @@ where
       Err(_) => InlineStep::Unpark(Vec::new()),
       Ok(cnt) => {
         let outcome = match self.idle.slot_mut(key) {
-          Some(slot) => handler.try_inline_idle(&mut slot.session, mode, &rx[..cnt], &mut tx),
+          Some(slot) => handler.try_inline_idle(&mut slot.session, &rx[..cnt], &mut tx),
           None => InlineOutcome::Unpark,
         };
         match outcome {
@@ -602,14 +589,18 @@ where
               self.close_parked(key).await;
               InlineStep::Closed
             } else {
-              let now_ms = crate::unix_now_ms();
+              let now_ms = self.idle.now_ms();
+              let idle_timeout_ms = self
+                .idle
+                .slot(key)
+                .map_or(0, |slot| slot.session.idle_timeout_ms());
+              let deep_delay_ms = if deep_idle.is_zero() {
+                0
+              } else {
+                u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX)
+              };
               if let Some(slot) = self.idle.slot_mut(key) {
-                slot.idle_deadline_ms = slot.session.idle_deadline_ms();
-                slot.deep_at_ms = if deep_idle.is_zero() {
-                  0
-                } else {
-                  now_ms.saturating_add(u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX))
-                };
+                slot.rearm_deadline(now_ms, idle_timeout_ms, deep_delay_ms);
               }
               if consumed >= cnt {
                 match self.idle.rearm(key) {
@@ -801,18 +792,15 @@ async fn run_conn<H: ProtocolServerSpi>(
   idle_park_delay: Duration,
 ) -> SessionEnd<H::Idle> {
   match handler.run_active(conn, token, idle_park_delay).await {
-    RunOutcome::Idle(mut park) => {
-      park.id = id;
-      SessionEnd::Parked(park)
-    }
+    RunOutcome::Idle(park) => SessionEnd::Parked(id, park),
     RunOutcome::Closed => SessionEnd::Closed(id),
   }
 }
 
 /// Rebuilds a resumed-connection view over one finished session request.
-fn park_to_resumed<S>(park: IdleParkReq<S>) -> ResumedConn<S> {
+fn park_to_resumed<S>(id: u64, park: IdleParkReq<S>) -> ResumedConn<S> {
   ResumedConn {
-    id: park.id,
+    id,
     io: park.io,
     tls: park.tls,
     abort: park.abort,

@@ -17,9 +17,10 @@ use std::{collections::hash_map::Entry, rc::Rc};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
-  TimeoutCeiling, now_us,
+  TimeoutBudget, TimeoutCeiling, now_us,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
@@ -114,7 +115,7 @@ impl<L: TenantLoader> TenantPlane<L> {
     })
   }
 
-  /// Overrides the lease TTL written into [`ConnLease::expires_at_ms`].
+  /// Overrides the lease TTL stamped into the durable lease row.
   #[must_use]
   pub const fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
     self.lease_ttl_ms = lease_ttl_ms;
@@ -345,7 +346,15 @@ impl<L: TenantLoader> TenantPlane<L> {
 impl<L: TenantLoader> EngineAuthSpi for TenantPlane<L> {
   type Lookup = AuthLookup;
 
-  async fn resolve_auth(&self, req: &EngineLoginReq<'_>) -> CoreResult<Self::Lookup, BaseError> {
+  async fn resolve_auth(
+    &self,
+    req: &EngineLoginReq<'_>,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> CoreResult<Self::Lookup, BaseError> {
+    if abort.is_aborted() {
+      return Err(BaseError::Canceled);
+    }
     match self.resolve_login(req) {
       Ok(lookup) => Ok(lookup),
       Err(Error::TenantNotResident) => self.reload_login(req).await.map_err(BaseError::from),
@@ -355,11 +364,18 @@ impl<L: TenantLoader> EngineAuthSpi for TenantPlane<L> {
 
   async fn acquire_conn_lease(
     &self,
-    engine: EngineKind,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
+    lookup: &Self::Lookup,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
   ) -> CoreResult<ConnLease, BaseError> {
+    if abort.is_aborted() {
+      return Err(BaseError::Canceled);
+    }
+    let identity = &lookup.identity;
+    let engine = identity.engine;
+    let tenant_id = identity.tenant_id;
+    let db_id = identity.db_id;
+    let role_id = identity.role_id;
     match self.acquire_conn(engine, tenant_id, db_id, role_id) {
       Ok(lease) => Ok(lease),
       Err(Error::TenantNotResident) => self
@@ -372,21 +388,6 @@ impl<L: TenantLoader> EngineAuthSpi for TenantPlane<L> {
 
   async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
     self.release_conn(lease).map_err(BaseError::from)
-  }
-
-  async fn renew_conn_lease(
-    &self,
-    lease: &ConnLease,
-    ttl_ms: u64,
-  ) -> CoreResult<ConnLease, BaseError> {
-    Ok(ConnLease::new(
-      lease.engine(),
-      lease.tenant_id(),
-      lease.db_id(),
-      lease.role_id(),
-      lease.lease_id(),
-      now_ms().saturating_add(ttl_ms),
-    ))
   }
 }
 
@@ -434,7 +435,6 @@ fn build_lookup(
     role_name: role.name.clone(),
     scope,
     is_superuser: scope == RoleScope::ClusterSuperuser,
-    bypass_rls: role.bypass_rls,
     can_replicate: role.can_replicate,
     require_tls: meta.require_tls,
     tenant_ceiling: meta.timeout_ceiling,

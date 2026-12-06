@@ -15,9 +15,8 @@ use anydb::{
 };
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
-use anydb_engine_spi::EngineLoginReq;
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::Shutdown;
-use anydb_pg_proto::AuthLookupSpi;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
 use hio::{Runtime, chan::mpmc, select, spawn_local, sync::AbortSource, time::sleep};
@@ -160,32 +159,32 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
     let abort = AbortSource::new();
     let token = abort.token();
     let info = auth_a
-      .lookup(&req, TimeoutBudget::empty(), &token)
+      .resolve_auth(&req, TimeoutBudget::empty(), &token)
       .await
-      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+      .map_err(|err| format!("{err} ({})", err.sqlstate()))?;
     let slot1 = auth_a
-      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
       .await
-      .map_err(|diag| diag.message.to_string())?;
+      .map_err(|err| err.to_string())?;
     let slot2 = auth_b
-      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
       .await
-      .map_err(|diag| diag.message.to_string())?;
+      .map_err(|err| err.to_string())?;
     let rejected = auth_b
-      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
       .await;
     assert!(
       rejected.is_err(),
       "third connection across workers must exceed max_conn=2"
     );
 
-    auth_a.release_conn_slot(slot1).await;
+    auth_a.release_conn_lease(slot1).await.expect("release");
     let slot3 = auth_b
-      .acquire_conn_slot(&info, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info, TimeoutBudget::empty(), &token)
       .await
-      .map_err(|diag| diag.message.to_string())?;
-    auth_b.release_conn_slot(slot2).await;
-    auth_b.release_conn_slot(slot3).await;
+      .map_err(|err| err.to_string())?;
+    auth_b.release_conn_lease(slot2).await.expect("release");
+    auth_b.release_conn_lease(slot3).await.expect("release");
     coord_stop.trigger();
     Ok::<(), Box<dyn error::Error>>(())
   })?;

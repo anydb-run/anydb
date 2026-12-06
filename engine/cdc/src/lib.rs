@@ -16,7 +16,7 @@
 //!   change hooks built from `hio_mesh` primitives.
 //!
 //! ```ignore
-//! use anydb_base::{EngineKind, Tso};
+//! use anydb_base::{EngineKind, TimeoutBudget, Tso};
 //! use anydb_cdc::{CdcPipeline, PipelineCfg};
 //!
 //! let mut pipeline = CdcPipeline::from_handle(
@@ -24,7 +24,7 @@
 //!   PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
 //! );
 //! let batch = pipeline.poll().await?;
-//! batch.logical(|logical| sink.encode_batch(&logical, &abort));
+//! batch.logical(|logical| sink.encode_batch(&logical, TimeoutBudget::empty(), &abort));
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]

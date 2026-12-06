@@ -13,15 +13,18 @@ use core::{
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
-use anydb_engine_spi::{ConnLease, ResumedConn as NetResumedConn, SessionIdentity};
+use anydb_base::{Error as BaseError, TimeoutBudget, now_us};
+use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
 use anydb_net::{CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, Shutdown};
-use anydb_pg_err::{PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION};
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+  SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_TOO_MANY_CONNECTIONS,
+};
 use anydb_pg_net::{Conn, Error as AnydbPgNetError, IdleState, Listener};
 use anydb_pg_proto::{
-  AuthLookupSpi, BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, PgResult,
-  ReplHandlerSpi, SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS,
-  Severity, SqlSessionSpi, TIME_ZONE, TransactionStatus,
+  AuthLookup, BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, PgResult, ReplHandlerSpi,
+  SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, Severity,
+  SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
   sync::{AbortSource, Mutex},
@@ -41,7 +44,7 @@ use crate::{
   query::PrepTable,
   session::{ActiveCancel, ActiveSession, RunEnd, SessionSeed},
   startup::{ServerCfg, StartupReq},
-  timeout::{cancel_diag, timeout_diag},
+  timeout::cancel_diag,
 };
 
 mod handler;
@@ -59,6 +62,7 @@ pub trait SessionOpenSpi {
   fn open_session(
     &mut self,
     auth: &SessionIdentity,
+    bypass_rls: bool,
   ) -> impl Future<Output = PgResult<Self::Session>>;
 
   /// Opens the replication handler.
@@ -72,8 +76,12 @@ where
   type Session = O::Session;
   type Repl = O::Repl;
 
-  async fn open_session(&mut self, auth: &SessionIdentity) -> PgResult<Self::Session> {
-    (**self).open_session(auth).await
+  async fn open_session(
+    &mut self,
+    auth: &SessionIdentity,
+    bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
+    (**self).open_session(auth, bypass_rls).await
   }
 
   async fn open_repl(&mut self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
@@ -151,16 +159,18 @@ impl<S, R, A> Server<S, R, A>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
-  A: AuthLookupSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
 {
   /// Creates a server on the calling core.
   pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>) -> Result<Self> {
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
+    let registry =
+      CancelRegistry::new().map_err(|_| Error::State("operating-system CSPRNG unavailable"))?;
     Ok(Self {
       cfg,
       auth,
       cancel,
-      registry: CancelRegistry::new(),
+      registry,
       idle_cancel: idle_cancel_map(),
       pid: RefCell::new(PidAlloc::new(core)),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
@@ -312,13 +322,15 @@ where
     let startup_token = startup_abort.token();
     let lookup = match timeout(
       rem,
-      self.auth.lookup(&login_req, startup_budget, &startup_token),
+      self
+        .auth
+        .resolve_auth(&login_req, startup_budget, &startup_token),
     )
     .await
     {
       Ok(Ok(lookup)) => lookup,
-      Ok(Err(diag)) => {
-        reject(&mut conn, &diag).await?;
+      Ok(Err(err)) => {
+        reject(&mut conn, &auth_error_diag(err)).await?;
         return Ok(None);
       }
       Err(_) => {
@@ -363,13 +375,13 @@ where
       rem,
       self
         .auth
-        .acquire_conn_slot(&lookup, startup_budget, &startup_token),
+        .acquire_conn_lease(&lookup, startup_budget, &startup_token),
     )
     .await
     {
       Ok(Ok(guard)) => guard,
-      Ok(Err(diag)) => {
-        reject(&mut conn, &diag).await?;
+      Ok(Err(err)) => {
+        reject(&mut conn, &lease_error_diag(err)).await?;
         return Ok(None);
       }
       Err(_) => {
@@ -379,6 +391,7 @@ where
     };
 
     let session_auth = lookup.identity.clone();
+    let session_bypass_rls = lookup.bypass_rls;
     let guard_map = Rc::clone(&self.guard_map);
     let idle_cancel = Rc::clone(&self.idle_cancel);
     let pid = self.pid.borrow_mut().next(
@@ -393,7 +406,7 @@ where
     let rem = deadline.saturating_duration_since(Instant::now());
     let mut session = match timeout(rem, async {
       let mut open = open.lock().await;
-      open.open_session(&session_auth).await
+      open.open_session(&session_auth, session_bypass_rls).await
     })
     .await
     {
@@ -509,6 +522,7 @@ where
     Ok(Some(SessionSeed {
       conn,
       auth: session_auth,
+      bypass_rls: session_bypass_rls,
       session,
       repl,
       pid,
@@ -554,12 +568,12 @@ where
       replication,
       secret,
       auth: session_auth,
+      bypass_rls,
       guc,
       prep,
       peer,
       cfg,
       pool,
-      idle_deadline_ms,
       idle_timeout_ms: _,
     } = session;
     self.idle_cancel.borrow_mut().remove(&pid);
@@ -574,18 +588,9 @@ where
       let _ = conn.shutdown().await;
       return Err(Error::State("idle connection cancelled"));
     }
-    if idle_deadline_ms != 0 && idle_deadline_ms <= anydb_net::unix_now_ms() {
-      self.release_pid(pid).await;
-      let diag = timeout_diag(TimeoutKind::IdleSession);
-      let _ = encode::send_diag(&mut conn, &diag, Severity::Fatal);
-      let _ = conn.flush().await;
-      let _ = conn.shutdown().await;
-      return Err(Error::State("idle session expired"));
-    }
-
     let opened = {
       let mut open = open.lock().await;
-      open.open_session(&session_auth).await
+      open.open_session(&session_auth, bypass_rls).await
     };
     let mut exec = match opened {
       Ok(exec) => exec,
@@ -647,6 +652,7 @@ where
     Ok(SessionSeed {
       conn,
       auth: (*session_auth).clone(),
+      bypass_rls,
       session: exec,
       repl,
       pid,
@@ -727,7 +733,9 @@ where
 
   /// Releases one admission lease acquired during login.
   async fn release_guard(&self, lease: ConnLease) {
-    self.auth.release_conn_slot(lease).await;
+    if let Err(err) = self.auth.release_conn_lease(lease).await {
+      log::debug!("anydb_pg_server: connection lease release failed: {err:?}");
+    }
   }
 
   /// Releases one connection slot and its idle cancel entry.
@@ -749,6 +757,24 @@ where
         self.release_pid(park.session.pid).await;
       }
     }
+  }
+}
+
+/// Maps a login resolution failure to its PostgreSQL wire diagnostic.
+fn auth_error_diag(err: BaseError) -> PgDiag {
+  match err {
+    BaseError::Catalog(_) => PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, "database does not exist"),
+    other => other.to_diag(),
+  }
+}
+
+/// Maps an admission failure to its PostgreSQL wire diagnostic.
+fn lease_error_diag(err: BaseError) -> PgDiag {
+  match err {
+    BaseError::LimitExceeded(_) => {
+      PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
+    }
+    other => other.to_diag(),
   }
 }
 

@@ -2,7 +2,10 @@
 
 use core::{future::Future, net::IpAddr};
 
-use anydb_base::{DatabaseId, EngineKind, Error, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{
+  DatabaseId, EngineKind, Error, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
+};
+use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
 /// Source of the tenant identifier selected for an authentication attempt.
@@ -65,9 +68,10 @@ impl<'a> EngineLoginReq<'a> {
     }
     let raw = self.sni_host?;
     let host = raw.strip_suffix('.').unwrap_or(raw);
-    if host.is_empty()
-      || host.contains([':', '[', ']'])
-      || host.bytes().any(|byte| byte.is_ascii_whitespace())
+    if host.contains([':', '[', ']'])
+      || host
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
     {
       return None;
     }
@@ -75,17 +79,14 @@ impl<'a> EngineLoginReq<'a> {
       return None;
     }
     let (tenant, domain) = host.split_once('.')?;
-    let valid = !tenant.is_empty()
-      && !domain.is_empty()
-      && !domain.starts_with('.')
-      && domain.split('.').all(|label| !label.is_empty());
+    let valid = !tenant.is_empty() && domain.split('.').all(|label| !label.is_empty());
     valid.then_some(tenant)
   }
 
   /// Splits `<role>@<tenant>` using the rightmost `@`.
   #[inline]
   #[must_use]
-  pub fn compound(&self) -> Option<(&'a str, &'a str)> {
+  fn compound(&self) -> Option<(&'a str, &'a str)> {
     let (role, tenant) = self.role_name.rsplit_once('@')?;
     (!role.is_empty() && !tenant.is_empty()).then_some((role, tenant))
   }
@@ -141,8 +142,6 @@ pub struct SessionIdentity {
   pub scope: RoleScope,
   /// Cluster superuser privilege flag.
   pub is_superuser: bool,
-  /// Row-level security bypass flag.
-  pub bypass_rls: bool,
   /// Logical replication privilege flag.
   pub can_replicate: bool,
   /// Whether the tenant requires TLS for all logins.
@@ -228,13 +227,6 @@ impl ConnLease {
   pub const fn lease_id(&self) -> u64 {
     self.lease_id
   }
-
-  /// Coarse Unix millisecond expiry used by the TiKV-side TTL sweep.
-  #[inline]
-  #[must_use]
-  pub const fn expires_at_ms(&self) -> u64 {
-    self.expires_at_ms
-  }
 }
 
 /// Protocol-agnostic authentication lookup and connection-slot accounting boundary.
@@ -248,18 +240,27 @@ pub trait EngineAuthSpi {
   type Lookup;
 
   /// Resolves tenant, database, role metadata and credential verifier for a login attempt.
+  ///
+  /// `timeout` and `abort` cancel the underlying catalog or TiKV round trip; a
+  /// caller whose startup deadline expires cannot leak a slot.
   fn resolve_auth(
     &self,
     req: &EngineLoginReq<'_>,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
   ) -> impl Future<Output = Result<Self::Lookup, Error>>;
 
   /// Reserves one connection slot across tenant, database and role caps.
+  ///
+  /// The resolved caps come from [`Self::Lookup`], so an implementation
+  /// performs no second catalog lookup. The durable lease lives in
+  /// `SYS_CONN_LEASE` and is deleted asynchronously by
+  /// [`Self::release_conn_lease`].
   fn acquire_conn_lease(
     &self,
-    engine: EngineKind,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
+    lookup: &Self::Lookup,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
   ) -> impl Future<Output = Result<ConnLease, Error>>;
 
   /// Releases a previously acquired [`ConnLease`].
@@ -268,16 +269,4 @@ pub trait EngineAuthSpi {
   /// `SYS_CONN_LEASE` row must be deleted on TiKV; callers that cannot report a
   /// failure must still observe it instead of silently leaking the slot.
   fn release_conn_lease(&self, lease: ConnLease) -> impl Future<Output = Result<(), Error>>;
-
-  /// Extends the TTL of an existing lease, returning its new expiry token.
-  ///
-  /// The default keeps local-only implementations: they hold no durable row
-  /// and therefore have nothing to renew.
-  fn renew_conn_lease(
-    &self,
-    _lease: &ConnLease,
-    _ttl_ms: u64,
-  ) -> impl Future<Output = Result<ConnLease, Error>> {
-    async { Err(Error::Protocol("connection lease renewal is not supported")) }
-  }
 }

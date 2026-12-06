@@ -4,16 +4,17 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, now_us,
-  resolve_conn_limit,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
+  TimeoutBudget, now_us, resolve_conn_limit,
 };
 use anydb_catalog::{Catalog, DatabaseMeta, RoleMeta, TenantMeta};
-use anydb_engine_spi::{ConnLease, EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvBackend;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
+  SQLSTATE_TOO_MANY_CONNECTIONS,
 };
-use anydb_pg_proto::{AuthLookup, AuthLookupSpi, PgResult, conn_limit_exceeded, pg_error};
+use anydb_pg_proto::{AuthLookup, PgResult, conn_limit_exceeded, pg_error};
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, OneshotTx, TrySendErr, mpmc, oneshot},
@@ -333,7 +334,6 @@ pub fn session_identity(
     role_name: role.name.clone(),
     scope: role.scope,
     is_superuser: role.scope == RoleScope::ClusterSuperuser,
-    bypass_rls: role.bypass_rls,
     can_replicate: role.can_replicate,
     require_tls: tenant.require_tls,
     tenant_ceiling: tenant.timeout_ceiling,
@@ -359,19 +359,15 @@ pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: RoleMeta) -
       .valid_until_us
       .and_then(|value| u64::try_from(value).ok()),
     credential,
+    bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,
     db_cap: database.max_conn,
     role_cap: u32::try_from(role.conn_limit).unwrap_or(0),
   }
 }
 
-impl AuthLookupSpi for EmbedAuthLookup {
-  async fn lookup(
-    &self,
-    req: &EngineLoginReq<'_>,
-    _timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<AuthLookup> {
+impl EmbedAuthLookup {
+  async fn resolve_pg(&self, req: &EngineLoginReq<'_>, abort: &AbortToken) -> PgResult<AuthLookup> {
     if abort.is_aborted() {
       return Err(pg_error(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
@@ -475,12 +471,7 @@ impl AuthLookupSpi for EmbedAuthLookup {
     Ok(auth_lookup(tenant, database, role))
   }
 
-  async fn acquire_conn_slot(
-    &self,
-    lookup: &AuthLookup,
-    _timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<ConnLease> {
+  async fn acquire_pg(&self, lookup: &AuthLookup, abort: &AbortToken) -> PgResult<ConnLease> {
     if abort.is_aborted() {
       return Err(conn_limit_exceeded());
     }
@@ -543,7 +534,7 @@ impl AuthLookupSpi for EmbedAuthLookup {
     Ok(self.new_lease(identity))
   }
 
-  async fn release_conn_slot(&self, lease: ConnLease) {
+  fn release_pg(&self, lease: ConnLease) {
     let tenant_id = lease.tenant_id();
     let db_id = lease.db_id();
     let role_id = lease.role_id();
@@ -569,6 +560,50 @@ impl AuthLookupSpi for EmbedAuthLookup {
       .slot_state
       .borrow_mut()
       .release(tenant_id, db_id, role_id);
+  }
+}
+
+impl EngineAuthSpi for EmbedAuthLookup {
+  type Lookup = AuthLookup;
+
+  async fn resolve_auth(
+    &self,
+    req: &EngineLoginReq<'_>,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<Self::Lookup, BaseError> {
+    self.resolve_pg(req, abort).await.map_err(diag_to_base)
+  }
+
+  async fn acquire_conn_lease(
+    &self,
+    lookup: &Self::Lookup,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<ConnLease, BaseError> {
+    self.acquire_pg(lookup, abort).await.map_err(diag_to_base)
+  }
+
+  async fn release_conn_lease(&self, lease: ConnLease) -> Result<(), BaseError> {
+    self.release_pg(lease);
+    Ok(())
+  }
+}
+
+/// Converts one PostgreSQL login diagnostic into the protocol-neutral error.
+fn diag_to_base(diag: Box<PgDiag>) -> BaseError {
+  match diag.sqlstate {
+    SQLSTATE_INVALID_CATALOG_NAME => BaseError::Catalog("database"),
+    SQLSTATE_TOO_MANY_CONNECTIONS => BaseError::LimitExceeded("connection"),
+    _ => BaseError::Auth,
+  }
+}
+
+/// Converts one protocol-neutral login error back into a wire diagnostic.
+pub(crate) fn auth_diag(err: BaseError) -> Box<PgDiag> {
+  match err {
+    BaseError::Catalog(_) => pg_error(SQLSTATE_INVALID_CATALOG_NAME, "database does not exist"),
+    other => Box::new(other.to_diag()),
   }
 }
 

@@ -10,8 +10,8 @@ use std::{
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, IdleTlsMode,
-  InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
+  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
 use anydb_net::{CancelHub, CancelReq, CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use hio::{
@@ -44,7 +44,7 @@ impl IdleSessionSpi for MockIdle {
     true
   }
 
-  fn idle_deadline_ms(&self) -> u64 {
+  fn idle_timeout_ms(&self) -> u64 {
     0
   }
 
@@ -117,12 +117,11 @@ impl ProtocolServerSpi for MockHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      id: 0,
       io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: MockIdle { served: 1 },
-      deep_at_ms: 0,
+      deep_delay_ms: 0,
     }))
   }
 
@@ -137,7 +136,6 @@ impl ProtocolServerSpi for MockHandler {
   fn try_inline_idle(
     &self,
     slot: &mut Self::Idle,
-    _tls: IdleTlsMode,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

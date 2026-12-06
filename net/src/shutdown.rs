@@ -85,13 +85,6 @@ impl Shutdown {
     }
   }
 
-  /// Cancels the installed signal watch without triggering the latch.
-  pub fn disarm(&self) {
-    if let Some(watch) = self.watch.borrow_mut().take() {
-      watch.cancel();
-    }
-  }
-
   /// Awaits the latch becoming hit.
   ///
   /// Must run inside an hio runtime because the abort future wakes through the

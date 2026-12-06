@@ -16,8 +16,7 @@ pub use auth::{
   ConnLease, EngineAuthSpi, EngineLoginReq, LoginRoute, ResolvedLogin, SessionIdentity,
 };
 pub use cdc::{
-  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MAX_REPLICA_SOURCE_TAG, ReplSinkSpi,
-  ReplSourceSpi, ReplicaTag,
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
 pub use metering::UsageSinkSpi;
 pub use module::EngineModuleSpi;
@@ -26,4 +25,4 @@ pub use server::{
   HandshakeOutcome, IdleParkReq, IdleTls, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
 };
-pub use session::{DehydratedOverlay, EngineSessionSpi, IdleSessionSpi};
+pub use session::{DehydratedOverlay, IdleSessionSpi};

@@ -86,6 +86,7 @@ pub(crate) type GucUpdateLi = Rc<RefCell<Vec<(String, String)>>>;
 pub(crate) struct BridgeCtx<'a> {
   pub engine: &'a EngineCtx,
   pub auth: &'a SessionIdentity,
+  pub bypass_rls: bool,
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
   pub txn_start_ts: u64,
@@ -169,7 +170,15 @@ pub(crate) async fn prepare_exec_host(
   let uses_ext = plan_uses_ext(plan);
   let pl_host_cell = if uses_ext {
     let mut guard = ctx.txn.lock().await;
-    let host = build_pl_host(ctx.engine, ctx.auth, &mut guard, true, ctx.guc).await?;
+    let host = build_pl_host(
+      ctx.engine,
+      ctx.auth,
+      ctx.bypass_rls,
+      &mut guard,
+      true,
+      ctx.guc,
+    )
+    .await?;
     Some(Rc::new(RefCell::new(host)))
   } else {
     None
@@ -1008,6 +1017,7 @@ fn make_leaf_fn(
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let auth = ctx.auth.clone();
+  let bypass_rls = ctx.bypass_rls;
   let search_li = util::effective_search_path(Some(ctx.guc));
   let param_owned = param_li.to_vec();
   let plan_for_leaf = Rc::clone(plan_rc);
@@ -1620,7 +1630,7 @@ fn make_leaf_fn(
           let role_ctx = RoleContext {
             role_id: auth.role_id,
             is_superuser: auth.is_superuser,
-            bypass_rls: auth.bypass_rls,
+            bypass_rls,
             scope: auth.scope,
           };
           let mut sub_plan = bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql)
