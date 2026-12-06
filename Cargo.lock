@@ -488,7 +488,6 @@ dependencies = [
  "ihash",
  "prost",
  "smallvec",
- "sonic-rs",
  "thiserror 2.0.21",
 ]
 

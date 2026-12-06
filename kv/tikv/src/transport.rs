@@ -36,6 +36,43 @@ pub(crate) struct StoreConn {
   pub(crate) mux: Option<Rc<BatchCmdMux>>,
 }
 
+/// Clears one in-flight store connection when its leader is cancelled.
+///
+/// `open_store_conn` may be aborted inside an `hio::select` race or a timeout.
+/// Without the guard the single-flight entry would stay pending and every
+/// follower waiting on the same store would block forever.
+struct StoreFlightGuard<'a> {
+  flight: &'a SingleFlight<Rc<StoreConn>>,
+  key: &'a [u8],
+  armed: Cell<bool>,
+}
+
+impl<'a> StoreFlightGuard<'a> {
+  /// Arms the guard for a caller that just became the single-flight leader.
+  #[inline]
+  fn new(flight: &'a SingleFlight<Rc<StoreConn>>, key: &'a [u8]) -> Self {
+    Self {
+      flight,
+      key,
+      armed: Cell::new(true),
+    }
+  }
+
+  /// Stops the guard because the leader publishes its result itself.
+  #[inline]
+  fn disarm(&mut self) {
+    self.armed.set(false);
+  }
+}
+
+impl Drop for StoreFlightGuard<'_> {
+  fn drop(&mut self) {
+    if self.armed.replace(false) {
+      self.flight.complete(self.key, Err("cancelled"));
+    }
+  }
+}
+
 /// Pool of per-store connections resolved lazily from PD or the local list.
 type StoreMap = HashMap<u64, Rc<StoreConn>>;
 
@@ -372,7 +409,9 @@ impl TiKvTransport {
         _ => Err(KvError::RegionError("store connection failed")),
       };
     }
+    let mut guard = StoreFlightGuard::new(&self.inner.store_flight, &key);
     let result = self.open_store_conn(store_id).await;
+    guard.disarm();
     let payload = match &result {
       Ok(conn) => Ok(Rc::clone(conn)),
       Err(_) => Err("store connection failed"),

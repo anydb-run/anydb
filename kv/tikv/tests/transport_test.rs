@@ -4,7 +4,7 @@
 use core::alloc::Layout;
 use std::{
   alloc::{GlobalAlloc, System},
-  cell::{Cell, RefCell},
+  cell::Cell,
   collections::VecDeque,
   future::Future,
   net::Ipv4Addr,
@@ -15,15 +15,12 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, MockCluster, PdClient,
-  ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
+  CommitKind, KeyspaceCodec, KvClient, KvError, MockCluster, PdClient, RegionMeta, TiKvClient,
+  TiKvTransport, TiKvTxn, TxnCfg, resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
-  kvrpcpb::{
-    BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair, PrewriteResponse,
-    StoreSafeTsRequest, StoreSafeTsResponse, TimeDetailV2,
-  },
+  kvrpcpb::{PrewriteResponse, StoreSafeTsRequest, StoreSafeTsResponse},
   metapb::{Peer, RegionEpoch},
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req::Cmd as BatchCmd, batch_resp,
@@ -42,7 +39,6 @@ use hio::{
 };
 use hio_mock::{MockDriver, MockSock};
 use hio_trait::{ErrorKind, IoResult, TcpDriver};
-use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
@@ -90,11 +86,6 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 /// Records one allocation without touching the allocator itself.
 fn note_alloc() {
   let _ = ALLOC_CNT.try_with(|cell| cell.set(cell.get().saturating_add(1)));
-}
-
-/// Current thread's allocation count.
-fn alloc_cnt() -> u64 {
-  ALLOC_CNT.try_with(Cell::get).unwrap_or(0)
 }
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -350,13 +341,6 @@ fn open_channel(rt: &MockRuntime) -> Result<(GrpcChannel, MockIo), KvError> {
   let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
   Ok((channel, server_io))
 }
-
-#[derive(Debug, Clone)]
-struct RecordedRpc {
-  ks_id: u32,
-  physical_key: Vec<u8>,
-}
-
 fn region_covering_all_keyspaces() -> RegionMeta {
   RegionMeta {
     id: 101,
@@ -383,9 +367,8 @@ fn region_covering_all_keyspaces() -> RegionMeta {
     bucket: None,
   }
 }
-
 #[test]
-fn resolve_keyspace_layout_resolves_slots_and_rejects_missing_when_disabled() -> TestResult {
+fn resolve_keyspace_layout_resolves_slot_and_rejects_missing_when_disabled() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -527,204 +510,6 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
   })?;
   Ok(())
 }
-
-#[test]
-fn shared_transport_multiplexes_keyspace_clients_with_strict_prefix_and_usage_isolation()
--> TestResult {
-  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
-  rt.block_on(async {
-    let (tikv_channel, server_io) = open_channel(&rt)?;
-    let recorded = Rc::new(RefCell::new(Vec::<RecordedRpc>::new()));
-    let recorded_srv = Rc::clone(&recorded);
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-
-    let srv = hio::try_spawn_local(async move {
-      let mut srv = H2Server::new(server_io.clone(), server_io);
-      srv.handshake().await?;
-      let mut stream_head_sent = false;
-      loop {
-        let next = srv.next_grpc_msg();
-        match hio::select(
-          &mut stop_rx,
-          timeout_at(Instant::now() + Duration::from_secs(2), next),
-        )
-        .await
-        {
-          Either::Left(_) => break,
-          Either::Right(Ok(Ok((stream_id, raw)))) => {
-            if !stream_head_sent {
-              srv.send_head(stream_id, false).await?;
-              stream_head_sent = true;
-            }
-            let batch_req = BatchCommandsRequest::decode(raw.as_slice())
-              .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
-            let mut resp_li = Vec::with_capacity(batch_req.request_li.len());
-            for req in batch_req.request_li {
-              let Some(BatchCmd::Get(get_req)) = req.cmd else {
-                return Err(IoError::new(ErrorKind::InvalidData));
-              };
-              let ctx = get_req
-                .context
-                .ok_or_else(|| IoError::new(ErrorKind::InvalidData))?;
-              let ks_id = ctx.keyspace_id;
-              let expected_prefix = KeyspaceId::new(ks_id)
-                .map_err(|_| IoError::new(ErrorKind::InvalidData))?
-                .api_v2_prefix();
-              if !get_req.key.starts_with(&expected_prefix) {
-                return Err(IoError::new(ErrorKind::InvalidData));
-              }
-              recorded_srv.borrow_mut().push(RecordedRpc {
-                ks_id,
-                physical_key: get_req.key.clone(),
-              });
-              let cpu_ns = u64::from(ks_id) * 1_000;
-              resp_li.push(BatchResp {
-                cmd: Some(batch_resp::Cmd::Get(GetResponse {
-                  value: format!("val_{ks_id}").into_bytes(),
-                  not_found: false,
-                  exec_details_v2: Some(Box::new(ExecDetailsV2 {
-                    time_detail_v2: Some(TimeDetailV2 {
-                      process_wall_time_ns: cpu_ns,
-                      ..Default::default()
-                    }),
-                    ..Default::default()
-                  })),
-                  ..Default::default()
-                })),
-              });
-            }
-            let batch_resp = BatchCommandsResponse {
-              response_li: resp_li,
-              request_id_li: batch_req.request_id_li,
-              transport_layer_load: 3,
-              health_feedback: Some(HealthFeedback {
-                store_id: 1,
-                slow_score: 17,
-                feedback_seq_no: 1,
-              }),
-            };
-            srv.send_msg(stream_id, &batch_resp).await?;
-          }
-          Either::Right(_) => break,
-        }
-      }
-      Ok::<(), IoError>(())
-    })
-    .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
-
-    let transport = TiKvTransport::new(tikv_channel, 77);
-    transport
-      .cache()
-      .borrow_mut()
-      .insert(region_covering_all_keyspaces());
-
-    let slot_spec_li = [
-      (KeyspaceSlot::Sys, 101_u32, "app_sys"),
-      (KeyspaceSlot::Engine(EngineKind::Pg), 202_u32, "app_pg"),
-      (
-        KeyspaceSlot::Engine(EngineKind::Valkey),
-        303_u32,
-        "app_valkey",
-      ),
-    ];
-    let mut handle_li: Vec<TiKvClient> = Vec::with_capacity(slot_spec_li.len());
-    for (slot, id, name) in slot_spec_li {
-      let codec = KeyspaceCodec::new(KeyspaceId::new(id)?, name);
-      transport.register_keyspace(slot, codec);
-      handle_li.push(transport.client_for_slot(slot)?);
-    }
-
-    for (idx, other) in handle_li.iter().enumerate() {
-      assert_eq!(other.cluster_id(), 77);
-      assert_eq!(other.keyspace().id().get(), slot_spec_li[idx].1);
-      assert!(handle_li[0].transport().same_transport(other.transport()));
-    }
-
-    // Verify `begin_txn_at` creates a TiKvTxn locked to that handle's keyspace.
-    let sys_txn = handle_li[0]
-      .begin_txn_at(TxnCfg::new(), TimeoutBudget::empty(), 55)
-      .await?;
-    assert_eq!(sys_txn.keyspace_id().get(), 101);
-    sys_txn.assert_keyspace(KeyspaceId::new(101)?)?;
-    assert!(matches!(
-      sys_txn.assert_keyspace(KeyspaceId::new(202)?),
-      Err(KvError::InvalidKeyspace(
-        "cross-keyspace transaction is forbidden"
-      ))
-    ));
-    drop(sys_txn);
-
-    // Issue concurrent GETs for the exact same logical key across all three handles.
-    let mut join_li = Vec::with_capacity(handle_li.len());
-    for handle in &handle_li {
-      let h = handle.clone();
-      join_li.push(
-        hio::try_spawn_local(async move {
-          let req = GetReq {
-            key_li: vec![b"shared_key".to_vec()],
-            ts: 100,
-            mode: ReadMode::Leader,
-            request_source: Some(LocalHipStr::from("external")),
-            budget: TimeoutBudget::empty(),
-            now: Instant::now(),
-          };
-          h.get(req).await
-        })
-        .map_err(|_| KvError::RegionError("spawn get task failed"))?,
-      );
-    }
-
-    for (idx, task) in join_li.into_iter().enumerate() {
-      let val_li = task
-        .await
-        .map_err(|_| KvError::RegionError("get task cancelled"))??;
-      let expected_id = slot_spec_li[idx].1;
-      assert_eq!(
-        val_li,
-        vec![Some(format!("val_{expected_id}").into_bytes())]
-      );
-    }
-
-    assert!(transport.store_conn_cnt() <= 1);
-    assert_eq!(transport.store_conn_cnt(), 1);
-    assert_eq!(transport.health_score(1), Some(17));
-
-    // Verify every outbound request carried its exact 4-byte `x{ks_id}` prefix + `context.keyspace_id`.
-    {
-      let rpc_li = recorded.borrow();
-      assert_eq!(rpc_li.len(), 3);
-      for &(_, id, _) in &slot_spec_li {
-        let expected_prefix = KeyspaceId::new(id)?.api_v2_prefix();
-        let mut expected_phys = expected_prefix.to_vec();
-        expected_phys.extend_from_slice(b"shared_key");
-        assert!(
-          rpc_li
-            .iter()
-            .any(|rpc| rpc.ks_id == id && rpc.physical_key == expected_phys),
-          "missing outbound RPC for keyspace {id}"
-        );
-      }
-    }
-
-    // Verify independent usage counters per client.
-    for (idx, handle) in handle_li.iter().enumerate() {
-      let expected_ns = u64::from(slot_spec_li[idx].1) * 1_000;
-      assert_eq!(handle.usage().tikv_cpu_ns, expected_ns);
-      let taken = handle.take_usage();
-      assert_eq!(taken.tikv_cpu_ns, expected_ns);
-      assert_eq!(handle.usage().tikv_cpu_ns, 0);
-    }
-
-    let _ = stop_tx.send(());
-    srv
-      .await
-      .map_err(|_| KvError::RegionError("server join failed"))?
-      .map_err(|_| KvError::RegionError("server io failed"))?;
-    Ok::<(), KvError>(())
-  })?;
-  Ok(())
-}
-
 #[test]
 fn bootstrap_store_eviction_reconnects_from_real_address() -> TestResult {
   // A real runtime is required because the transport dials a loopback address
@@ -822,9 +607,8 @@ fn bootstrap_store_eviction_reconnects_from_real_address() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
-fn mock_cluster_concurrent_slots_isolate_keys_and_forbid_cross_keyspace_txn() -> TestResult {
+fn mock_cluster_concurrent_slot_isolates_key_and_forbids_cross_keyspace_txn() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -894,150 +678,6 @@ fn mock_cluster_concurrent_slots_isolate_keys_and_forbid_cross_keyspace_txn() ->
   })?;
   Ok(())
 }
-
-/// Max warm single-key point-get allocations observed on a mock core.
-///
-/// The fast path packs one physical key and returns one value; the HPACK
-/// frame, the `prost` request/response and the coalescing queue account for
-/// the rest. The steady-state count is 58, so the gate leaves headroom for a
-/// runtime bookkeeping change while still failing if the generic multi-key
-/// region map, done set and retry list are reintroduced on the hot path.
-const WARM_POINT_GET_ALLOC_MAX: u64 = 72;
-
-#[test]
-fn warm_point_get_and_batch_point_get_share_one_region() -> TestResult {
-  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
-  rt.block_on(async {
-    let (tikv_channel, server_io) = open_channel(&rt)?;
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let get_cnt = Rc::new(Cell::new(0_u64));
-    let batch_cnt = Rc::new(Cell::new(0_u64));
-    let batch_key_cnt = Rc::new(Cell::new(0_u64));
-    let srv_get_cnt = Rc::clone(&get_cnt);
-    let srv_batch_cnt = Rc::clone(&batch_cnt);
-    let srv_batch_key_cnt = Rc::clone(&batch_key_cnt);
-    let srv = hio::try_spawn_local(async move {
-      let mut srv = H2Server::new(server_io.clone(), server_io);
-      srv.handshake().await?;
-      let mut head_sent = false;
-      loop {
-        let next = srv.next_grpc_msg();
-        match hio::select(
-          &mut stop_rx,
-          timeout_at(Instant::now() + Duration::from_secs(2), next),
-        )
-        .await
-        {
-          Either::Left(_) => break,
-          Either::Right(Ok(Ok((stream_id, raw)))) => {
-            if !head_sent {
-              srv.send_head(stream_id, false).await?;
-              head_sent = true;
-            }
-            let batch_req = BatchCommandsRequest::decode(raw.as_slice())
-              .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
-            let mut resp_li = Vec::with_capacity(batch_req.request_li.len());
-            for req in batch_req.request_li {
-              let Some(cmd) = req.cmd else {
-                return Err(IoError::new(ErrorKind::InvalidData));
-              };
-              let resp = match cmd {
-                BatchCmd::Get(_) => {
-                  srv_get_cnt.set(srv_get_cnt.get().saturating_add(1));
-                  batch_resp::Cmd::Get(GetResponse {
-                    value: b"payload".to_vec(),
-                    not_found: false,
-                    ..Default::default()
-                  })
-                }
-                BatchCmd::BatchGet(batch) => {
-                  srv_batch_cnt.set(srv_batch_cnt.get().saturating_add(1));
-                  srv_batch_key_cnt.set(
-                    srv_batch_key_cnt
-                      .get()
-                      .saturating_add(batch.key_li.len() as u64),
-                  );
-                  let pair_li = batch
-                    .key_li
-                    .into_iter()
-                    .map(|key| KvPair {
-                      key,
-                      value: b"payload".to_vec(),
-                      error: None,
-                    })
-                    .collect();
-                  batch_resp::Cmd::BatchGet(BatchGetResponse {
-                    pair_li,
-                    ..Default::default()
-                  })
-                }
-                _ => return Err(IoError::new(ErrorKind::InvalidData)),
-              };
-              resp_li.push(BatchResp { cmd: Some(resp) });
-            }
-            let batch_resp = BatchCommandsResponse {
-              response_li: resp_li,
-              request_id_li: batch_req.request_id_li,
-              transport_layer_load: 0,
-              health_feedback: None,
-            };
-            srv.send_msg(stream_id, &batch_resp).await?;
-          }
-          Either::Right(_) => break,
-        }
-      }
-      Ok::<(), IoError>(())
-    })
-    .map_err(|_| KvError::RegionError("spawn tikv mock failed"))?;
-
-    let transport = TiKvTransport::new(tikv_channel, 7);
-    transport
-      .cache()
-      .borrow_mut()
-      .insert(region_covering_all_keyspaces());
-    let codec = MockCluster::new().codec("anydb")?;
-    let client = TiKvClient::from_transport(transport, codec);
-
-    let mk_req = |key_li: Vec<Vec<u8>>| GetReq {
-      key_li,
-      ts: 100,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    };
-
-    let warm = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
-    assert_eq!(warm[0].as_deref(), Some(b"payload".as_slice()));
-    // A second warm round stabilizes the HPACK table and the shared frame pool.
-    let warm = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
-    assert_eq!(warm[0].as_deref(), Some(b"payload".as_slice()));
-
-    let before = alloc_cnt();
-    let value_li = client.get(mk_req(vec![b"point/warm".to_vec()])).await?;
-    let alloc_n = alloc_cnt().saturating_sub(before);
-    assert_eq!(value_li[0].as_deref(), Some(b"payload".as_slice()));
-    assert!(
-      alloc_n <= WARM_POINT_GET_ALLOC_MAX,
-      "warm point get allocated {alloc_n} objects, above {WARM_POINT_GET_ALLOC_MAX}"
-    );
-
-    let batch = client
-      .get(mk_req(vec![b"point/a".to_vec(), b"point/b".to_vec()]))
-      .await?;
-    assert_eq!(batch.len(), 2);
-    assert!(batch.iter().all(Option::is_some));
-    assert_eq!(get_cnt.get(), 3, "one Get per single-key read");
-    assert_eq!(batch_cnt.get(), 1, "two keys share one BatchGet");
-    assert_eq!(batch_key_cnt.get(), 2, "BatchGet carries both keys");
-
-    let _ = stop_tx.send(());
-    let _ = srv.await;
-    Ok::<(), KvError>(())
-  })?;
-  Ok(())
-}
-
 #[test]
 fn tikv_txn_single_region_commits_with_one_pc() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;

@@ -27,7 +27,6 @@ anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
 prost = "0.14.6"
 smallvec = "1.16.6"
-sonic-rs = "0.5.12"
 thiserror = "2.0.21"
 
 [dev-dependencies]
