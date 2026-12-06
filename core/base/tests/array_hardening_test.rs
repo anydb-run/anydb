@@ -386,6 +386,27 @@ fn date_infinity_sentinel_round_trips_through_text() {
 }
 
 #[test]
+fn finite_date_colliding_with_infinity_sentinel_is_rejected() {
+  // `parse_civil_day` counts Unix-epoch days, so the literal that would be
+  // read back as the `i32::MIN` sentinel is one day before the commonly
+  // quoted `5877642-06-24 BC` PostgreSQL-epoch boundary.
+  for text in ["{5881580-07-11}", "{5877642-06-23 BC}"] {
+    assert!(
+      SqlArray::parse_pg_text(SqlType::Date, text.as_bytes()).is_err(),
+      "{text}"
+    );
+  }
+  // The adjacent representable day is finite and must keep round-tripping.
+  let adjacent = parse(SqlType::Date, "{5877642-06-24 BC}");
+  assert_eq!(adjacent.to_string(), r#"{"5877642-06-24 BC"}"#);
+
+  for (text, expected) in [("{infinity}", "infinity"), ("{-infinity}", "-infinity")] {
+    let arr = SqlArray::parse_pg_text(SqlType::Date, text.as_bytes()).unwrap();
+    assert_eq!(arr.to_string(), format!("{{{expected}}}"), "{text}");
+  }
+}
+
+#[test]
 fn invalid_utf8_text_array_element_decodes_to_none() {
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, 1, false, 1).unwrap();
   builder.push_varlen_bytes(&[0xff, 0xfe]).unwrap();

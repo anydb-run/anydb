@@ -103,7 +103,12 @@ pub(super) fn parse_date_day(text: &str) -> Option<i32> {
     return Some(i32::MIN);
   }
   let (body, bc) = split_bc(text);
-  i32::try_from(parse_civil_day(body, bc)?).ok()
+  let day = parse_civil_day(body, bc)?;
+  // A finite literal must never collide with the `infinity` sentinels.
+  if day == i64::from(i32::MAX) || day == i64::from(i32::MIN) {
+    return None;
+  }
+  i32::try_from(day).ok()
 }
 
 /// Parses `HH:MM[:SS[.ffffff]]` into microseconds since midnight.
