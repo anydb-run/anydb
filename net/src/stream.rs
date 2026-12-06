@@ -104,7 +104,10 @@ impl AsyncReadable for IoStream {
   fn has_buffered_read(&self) -> bool {
     match self {
       Self::Tcp(io) | Self::Ktls(io) => io.has_buffered_read(),
-      Self::Tls(io) => io.has_buffered_read(),
+      // The inherent `TlsStream` method only inspects the userspace record
+      // machine; the trait implementation also checks the underlying transport,
+      // which is the only buffer left once kTLS owns the record protection.
+      Self::Tls(io) => <TlsStream<TcpStream> as AsyncReadable>::has_buffered_read(io),
       // A local socket readiness probe is issued explicitly via the driver.
       Self::Uds(_) => false,
     }

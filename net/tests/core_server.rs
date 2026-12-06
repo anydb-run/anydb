@@ -328,7 +328,7 @@ async fn shutdown_interrupts_hot_grace() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn cancel_pump_forwards_requests() -> io::Result<()> {
+async fn cancel_pump_forwards_request() -> io::Result<()> {
   let stop = Shutdown::new();
   let MockServer {
     server, cancel_cnt, ..

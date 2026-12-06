@@ -96,6 +96,36 @@ struct SlotInner {
   watch: RefCell<Option<SignalWatch>>,
 }
 
+impl SlotInner {
+  /// Re-reads the material and installs a fresh acceptor.
+  fn reload(&self) -> Result<()> {
+    let acceptor = {
+      let source = self.source.borrow();
+      build_acceptor(&source, &self.pool, &self.alpn_li)?
+    };
+    *self.cur.borrow_mut() = acceptor;
+    Ok(())
+  }
+
+  /// Installs new material and makes it the source of later reloads.
+  fn install(&self, source: TlsSource) -> Result<()> {
+    let acceptor = build_acceptor(&source, &self.pool, &self.alpn_li)?;
+    *self.source.borrow_mut() = source;
+    *self.cur.borrow_mut() = acceptor;
+    Ok(())
+  }
+}
+
+impl Drop for SlotInner {
+  fn drop(&mut self) {
+    // The SIGHUP closure holds only a weak reference, so cancelling here is
+    // what ends the signal task once the last slot clone disappears.
+    if let Some(watch) = self.watch.get_mut().take() {
+      watch.cancel();
+    }
+  }
+}
+
 impl TlsAcceptorSlot {
   /// Builds a slot on the active core and shares its buffer pool.
   ///
@@ -166,12 +196,7 @@ impl TlsAcceptorSlot {
   /// Returns a material or rustls configuration failure; the previous acceptor
   /// stays installed.
   pub fn reload(&self) -> Result<()> {
-    let acceptor = {
-      let source = self.inner.source.borrow();
-      build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?
-    };
-    *self.inner.cur.borrow_mut() = acceptor;
-    Ok(())
+    self.inner.reload()
   }
 
   /// Installs new material and makes it the source of later reloads.
@@ -181,10 +206,7 @@ impl TlsAcceptorSlot {
   /// Returns a material or rustls configuration failure; the previous acceptor
   /// and source stay installed.
   pub fn install(&self, source: TlsSource) -> Result<()> {
-    let acceptor = build_acceptor(&source, &self.inner.pool, &self.inner.alpn_li)?;
-    *self.inner.source.borrow_mut() = source;
-    *self.inner.cur.borrow_mut() = acceptor;
-    Ok(())
+    self.inner.install(source)
   }
 
   /// Arms a SIGHUP watch that reloads this slot after every delivery.
@@ -194,9 +216,15 @@ impl TlsAcceptorSlot {
   /// Returns the signal watch failure, including a missing runtime context.
   pub fn arm_reload(&self) -> Result<()> {
     let driver = try_current_driver().ok_or(Error::Signal(SignalError::NoRuntime))?;
-    let slot = self.clone();
+    let weak = Rc::downgrade(&self.inner);
     let watch = watch_reload_with(driver, move || {
-      if let Err(err) = slot.reload() {
+      // The closure holds only a weak reference: dropping the slot releases the
+      // certificate material and the buffer pool instead of keeping them alive
+      // through the runtime's signal task.
+      let Some(inner) = weak.upgrade() else {
+        return;
+      };
+      if let Err(err) = inner.reload() {
         log::error!("anydb_net: TLS certificate reload failed: {err}");
       }
     })?;
