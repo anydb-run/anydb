@@ -3426,18 +3426,18 @@ async fn alloc_auto_id(
   table: &TableMeta,
   col: ColId,
 ) -> PgResult<AutoIdAlloc> {
-  let seq_id = table
-    .table_id
-    .get()
-    .wrapping_mul(1_000)
-    .wrapping_add(u64::from(col.get()));
   let kind = table
     .column(col)
     .map_or(AutoIdKind::Int8, |meta| match meta.pg_type {
       SqlType::Int4 => AutoIdKind::Int4,
       _ => AutoIdKind::Int8,
     });
-  let key = AutoIdKey::new(bridge.auth.tenant_id.get(), bridge.auth.db_id.get(), seq_id);
+  let key = AutoIdKey::column(
+    bridge.auth.tenant_id.get(),
+    bridge.auth.db_id.get(),
+    table.table_id.get(),
+    col.get(),
+  );
   // A serial column registered its PostgreSQL sequence when the table was
   // created; share that counter so explicit `nextval` and implicit identity
   // allocation cannot produce the same identifier.
@@ -3449,7 +3449,7 @@ async fn alloc_auto_id(
     .auto_id
     .alloc_one(key, kind, super::util::unix_now_ms())
     .await
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(AutoIdAlloc { key, kind, value })
 }
 

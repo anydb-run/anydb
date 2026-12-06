@@ -1,0 +1,489 @@
+//! Bounded per-core cache of adaptive auto-increment windows.
+//!
+//! Each hot `(tenant, database, sequence)` owns one reserved ID window in
+//! memory. A window doubles its step when it drains inside [`AutoIdCfg::ttl_ms`]
+//! and shrinks back when the TTL expires with many rows unused, so a burst costs
+//! O(log step) storage round trips while an idle table keeps its restart gap
+//! below `min_step`. Concurrent allocations of the same key share one in-flight
+//! store call through an `hio::sync::Notify` single-flight queue. The resident
+//! window count is hard bounded by an intrusive LRU over `hio_slab::Slab` and
+//! `ihash::HashMap`, and the backing containers start small and grow lazily.
+//!
+//! A durable reset (`rebase`, `force_rebase`, `remove`) advances a monotonic
+//! generation fence. A refill that started under an older generation is dropped
+//! on install, so a stale reservation can never move the local cursor below the
+//! authoritative watermark regardless of eviction or invalidation.
+
+mod flight;
+mod state;
+
+use core::cell::RefCell;
+use std::{ops::RangeInclusive, rc::Rc, time::Instant};
+
+use anydb_base::TimeoutBudget;
+use anydb_kv::KvError;
+use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
+
+use self::{
+  flight::{Flight, FlightLead},
+  state::{BatchTake, CacheState, Take},
+};
+use crate::{
+  error::{AutoIdErr, Result},
+  model::{AutoIdCfg, AutoIdKey, AutoIdKind},
+  store::{AutoIdStore, FetchReq},
+};
+
+/// One resident auto-increment window.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoIdSlot {
+  /// Sequence served by this window.
+  pub key: AutoIdKey,
+  /// Identifier type of the sequence.
+  pub kind: AutoIdKind,
+  /// Next identifier to hand out.
+  pub next: i64,
+  /// Last identifier reserved by the current window.
+  pub end: i64,
+  /// First identifier of the current window.
+  pub batch_start: i64,
+  /// Adaptive step applied to the next reservation.
+  pub step: u64,
+  /// Timestamp at which the current window was fetched.
+  pub fetched_at_ms: u64,
+  /// Previous recency link.
+  prev: u32,
+  /// Next recency link.
+  next_link: u32,
+  /// Whether `[next, end]` still holds identifiers.
+  pub has_batch: bool,
+}
+
+/// One requested refill window.
+struct RefillReq {
+  step: u64,
+  min_count: u64,
+}
+
+/// Reclaim hook that trims an idle cache to half its capacity and releases the
+/// backing containers when it becomes empty.
+struct CacheReclaim {
+  state: Rc<RefCell<CacheState>>,
+}
+
+impl ReclaimHook for CacheReclaim {
+  fn on_reclaim(&self, _now_ns: u64) {
+    let mut state = self.state.borrow_mut();
+    let target = state.cap / 2;
+    let dropped = state.trim_to(target);
+    state.shrink_if_empty();
+    if dropped != 0 {
+      log::debug!("auto-id cache reclaim dropped {dropped} slot");
+    }
+  }
+
+  fn has_reclaim(&self) -> bool {
+    let state = self.state.borrow();
+    state.index.len() > state.cap / 2
+  }
+}
+
+/// Bounded adaptive auto-increment window cache.
+pub struct BoundedAutoIdCache<S: AutoIdStore> {
+  store: S,
+  state: Rc<RefCell<CacheState>>,
+  flight: Flight,
+  reclaim: Option<ReclaimId>,
+}
+
+impl<S: AutoIdStore> BoundedAutoIdCache<S> {
+  /// Creates a cache around `store`.
+  pub fn new(store: S, cfg: AutoIdCfg) -> Result<Self> {
+    cfg.validate()?;
+    let state = Rc::new(RefCell::new(CacheState::new(cfg)));
+    let reclaim = try_register_reclaim(Rc::new(CacheReclaim {
+      state: Rc::clone(&state),
+    }))
+    .ok();
+    Ok(Self {
+      store,
+      state,
+      flight: Flight::new(),
+      reclaim,
+    })
+  }
+
+  /// Store backing this cache.
+  #[inline]
+  pub fn store(&self) -> &S {
+    &self.store
+  }
+
+  /// Capacity in resident windows.
+  #[inline]
+  pub fn capacity(&self) -> usize {
+    self.state.borrow().cap
+  }
+
+  /// Resident window count.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.state.borrow().index.len()
+  }
+
+  /// Whether no window is resident.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.state.borrow().index.is_empty()
+  }
+
+  /// Allocated slab slots, never above the capacity.
+  #[inline]
+  pub fn slot_cnt(&self) -> usize {
+    self.state.borrow().slot_li.slot_cnt()
+  }
+
+  /// Copies one resident window.
+  pub fn slot_of(&self, key: AutoIdKey) -> Option<AutoIdSlot> {
+    let state = self.state.borrow();
+    let idx = state.index.get(&key).copied()?;
+    state.slot_li.get(idx).copied()
+  }
+
+  /// Allocates one identifier with an empty statement budget.
+  pub async fn alloc_one(&self, key: AutoIdKey, kind: AutoIdKind, now_ms: u64) -> Result<i64> {
+    self
+      .alloc_one_budget(key, kind, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Allocates one identifier under an explicit statement budget.
+  pub async fn alloc_one_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    check_budget(&budget)?;
+    loop {
+      let outcome = self.state.borrow_mut().take_one(key, kind, now_ms);
+      match outcome {
+        Take::Id(id) => return Ok(id),
+        Take::Overflow => {
+          return Err(AutoIdErr::Overflow {
+            max: kind.max_val(),
+          });
+        }
+        Take::Refill => {
+          if self.flight.enter(key) {
+            let lead = FlightLead::new(&self.flight, key);
+            let req = match self.state.borrow().refill_req_one(key, kind) {
+              Ok(req) => req,
+              Err(err) => return Err(err),
+            };
+            let result = self
+              .refill(
+                key,
+                kind,
+                RefillReq {
+                  step: req,
+                  min_count: 1,
+                },
+                now_ms,
+                budget,
+              )
+              .await;
+            drop(lead);
+            result?;
+          } else {
+            self.flight.wait(key).await;
+          }
+        }
+      }
+    }
+  }
+
+  /// Allocates `count` contiguous identifiers with an empty statement budget.
+  pub async fn alloc_batch(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    count: u64,
+    now_ms: u64,
+  ) -> Result<RangeInclusive<i64>> {
+    self
+      .alloc_batch_budget(key, kind, count, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Allocates `count` contiguous identifiers in one store round trip when the
+  /// cached window is short.
+  pub async fn alloc_batch_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    count: u64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<RangeInclusive<i64>> {
+    if count == 0 {
+      return Err(AutoIdErr::EmptyBatch);
+    }
+    if count > kind.max_val() as u64 {
+      return Err(AutoIdErr::BadCount { count });
+    }
+    check_budget(&budget)?;
+    loop {
+      let outcome = self
+        .state
+        .borrow_mut()
+        .take_batch(key, kind, count, now_ms)?;
+      match outcome {
+        BatchTake::Range(range) => return Ok(range),
+        BatchTake::Overflow => {
+          return Err(AutoIdErr::Overflow {
+            max: kind.max_val(),
+          });
+        }
+        BatchTake::Refill => {
+          if self.flight.enter(key) {
+            let lead = FlightLead::new(&self.flight, key);
+            let req = match self.state.borrow().refill_req_batch(key, kind, count) {
+              Ok(req) => req,
+              Err(err) => return Err(err),
+            };
+            let result = self
+              .refill(
+                key,
+                kind,
+                RefillReq {
+                  step: req,
+                  min_count: count,
+                },
+                now_ms,
+                budget,
+              )
+              .await;
+            drop(lead);
+            result?;
+          } else {
+            self.flight.wait(key).await;
+          }
+        }
+      }
+    }
+  }
+
+  /// Reclaims an unconsumed last identifier of the resident window.
+  pub fn try_rollback_last(&self, key: AutoIdKey, allocated_id: i64) -> bool {
+    let mut state = self.state.borrow_mut();
+    let Some(idx) = state.index.get(&key).copied() else {
+      return false;
+    };
+    let Some(slot) = state.slot_li.get_mut(idx) else {
+      return false;
+    };
+    if !slot.has_batch || allocated_id < slot.batch_start {
+      return false;
+    }
+    if allocated_id.checked_add(1) != Some(slot.next) {
+      return false;
+    }
+    slot.next = allocated_id;
+    true
+  }
+
+  /// Advances the durable watermark and the cached window past `min_next_val`.
+  pub async fn rebase(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    min_next_val: i64,
+    now_ms: u64,
+  ) -> Result<i64> {
+    self
+      .rebase_budget(key, kind, min_next_val, now_ms, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Advances the durable watermark under an explicit statement budget.
+  pub async fn rebase_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    min_next_val: i64,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let type_max = kind.max_val();
+    if min_next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let watermark = self
+      .store
+      .rebase(key, min_next_val, type_max, budget)
+      .await?;
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    if let Some(idx) = state.index.get(&key).copied()
+      && let Some(slot) = state.slot_li.get_mut(idx)
+    {
+      // The durable watermark is authoritative: a reset can move it backward,
+      // and keeping the old `next` would spin through one refill RPC per step
+      // until the local cursor caught up again.
+      slot.next = watermark.saturating_add(1);
+      slot.batch_start = slot.next;
+      slot.end = watermark;
+      slot.has_batch = false;
+      slot.fetched_at_ms = now_ms;
+    }
+    Ok(watermark)
+  }
+
+  /// Rewrites the durable watermark, including a downward reset.
+  ///
+  /// The resident window is dropped and the generation fence advances, so the
+  /// next allocation reserves from the new watermark instead of serving a stale
+  /// window. `TRUNCATE ... RESTART IDENTITY` and `setval` use this path.
+  pub async fn force_rebase_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    next_val: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let type_max = kind.max_val();
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let watermark = self
+      .store
+      .force_rebase(key, next_val, type_max, budget)
+      .await?;
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    if let Some(idx) = state.index.get(&key).copied() {
+      state.evict_idx(idx);
+    }
+    Ok(watermark)
+  }
+
+  /// Drops one durable watermark together with its resident window.
+  pub async fn remove_budget(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
+    self.store.remove(key, budget).await?;
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    if let Some(idx) = state.index.get(&key).copied() {
+      state.evict_idx(idx);
+    }
+    Ok(())
+  }
+
+  /// Drops every durable watermark of one `(tenant, database)` pair.
+  pub async fn remove_db_budget(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.store.remove_db(tenant_id, db_id, budget).await?;
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id);
+    Ok(())
+  }
+
+  /// Drops every durable watermark of one tenant.
+  pub async fn remove_tenant_budget(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
+    self.store.remove_tenant(tenant_id, budget).await?;
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    state.evict_where(|slot| slot.key.tenant_id == tenant_id);
+    Ok(())
+  }
+
+  /// Drops one resident window.
+  pub fn invalidate(&self, key: AutoIdKey) -> bool {
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    let Some(idx) = state.index.get(&key).copied() else {
+      return false;
+    };
+    state.evict_idx(idx);
+    true
+  }
+
+  /// Drops every resident window of one tenant and returns the drop count.
+  pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    state.evict_where(|slot| slot.key.tenant_id == tenant_id)
+  }
+
+  /// Drops every resident window of one `(tenant, database)` pair.
+  pub fn invalidate_db(&self, tenant_id: u64, db_id: u64) -> usize {
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
+  }
+
+  /// Trims the cache to at most `target_cnt` slots and returns the drop count.
+  pub fn reclaim(&self, target_cnt: usize) -> usize {
+    let mut state = self.state.borrow_mut();
+    let dropped = state.trim_to(target_cnt);
+    state.shrink_if_empty();
+    dropped
+  }
+
+  /// Drops every window idle for longer than `ttl_ms`.
+  pub fn sweep_expired(&self, now_ms: u64) -> usize {
+    let mut state = self.state.borrow_mut();
+    let ttl_ms = state.ttl_ms;
+    state.evict_where(|slot| now_ms.saturating_sub(slot.fetched_at_ms) > ttl_ms)
+  }
+
+  /// Fetches one window and installs it unless a reset fenced it off.
+  async fn refill(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    req: RefillReq,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let generation = self.state.borrow().generation;
+    let type_max = kind.max_val();
+    let (start, end) = self
+      .store
+      .fetch_add_budget(
+        FetchReq::new(key, req.step, req.min_count, kind.first_val(), type_max),
+        budget,
+      )
+      .await?;
+    if start > end {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    self
+      .state
+      .borrow_mut()
+      .install(generation, key, kind, (start, end, req.step), now_ms);
+    Ok(())
+  }
+}
+
+impl<S: AutoIdStore> Drop for BoundedAutoIdCache<S> {
+  fn drop(&mut self) {
+    if let Some(id) = self.reclaim.take() {
+      unregister_reclaim(id);
+    }
+  }
+}
+
+/// Fails fast when the caller statement budget already expired.
+fn check_budget(budget: &TimeoutBudget) -> Result<()> {
+  if let Some(kind) = budget.expired_kind(Instant::now()) {
+    return Err(AutoIdErr::Kv(KvError::Timeout(kind)));
+  }
+  Ok(())
+}

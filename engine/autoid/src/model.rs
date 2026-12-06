@@ -3,15 +3,24 @@
 use crate::error::{AutoIdErr, Result};
 
 /// Default number of resident auto-increment windows per core.
-pub const DEFAULT_MAX_ENTRY: usize = 65_536;
+const DEFAULT_MAX_ENTRY: usize = 65_536;
 /// Default idle lifetime of one cached window.
-pub const DEFAULT_TTL_MS: u64 = 60_000;
+const DEFAULT_TTL_MS: u64 = 60_000;
 /// Default first prefetch step.
-pub const DEFAULT_MIN_STEP: u64 = 8;
+const DEFAULT_MIN_STEP: u64 = 8;
 /// Default largest step of a 64-bit sequence.
-pub const DEFAULT_MAX_STEP: u64 = 32_768;
+const DEFAULT_MAX_STEP: u64 = 32_768;
 /// Default largest step of a 32-bit sequence.
-pub const DEFAULT_MAX_STEP_I32: u64 = 4_096;
+const DEFAULT_MAX_STEP_I32: u64 = 4_096;
+
+/// Bit reserved for the cluster-wide system identifier domains.
+///
+/// A user column sequence clears this bit, so its key can never alias the
+/// system domain namespace even when a caller passes a small sequence number.
+pub const SYS_DOMAIN_FLAG: u64 = 1_u64 << 63;
+
+/// Position of the user column identifier inside a column sequence key.
+const COL_SEQ_SHIFT: u32 = 32;
 
 /// Tuning of one [`crate::BoundedAutoIdCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,9 +93,38 @@ pub struct AutoIdKey {
 }
 
 impl AutoIdKey {
-  /// Builds one sequence identity.
+  /// Builds one sequence identity from explicit components.
   #[inline]
   pub const fn new(tenant_id: u64, db_id: u64, seq_id: u64) -> Self {
+    Self {
+      tenant_id,
+      db_id,
+      seq_id,
+    }
+  }
+
+  /// Builds the key of one cluster-wide system identifier domain.
+  ///
+  /// The high bit marks the system namespace, so the `0..=15` domain tags can
+  /// never collide with a user column sequence.
+  #[inline]
+  pub const fn system(kind: AutoIdKind, tenant_id: u64, db_id: u64) -> Self {
+    Self {
+      tenant_id,
+      db_id,
+      seq_id: SYS_DOMAIN_FLAG | kind.tag() as u64,
+    }
+  }
+
+  /// Builds the key of one user `(table, column)` identity sequence.
+  ///
+  /// The low 32 bits carry `col_id` and the upper bits carry `table_id`, with
+  /// the system flag cleared. A serial column with `col_id >= 1000`, or a
+  /// database-level sequence with `table_id == 0`, therefore never aliases a
+  /// system domain or another column.
+  #[inline]
+  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Self {
+    let seq_id = (table_id << COL_SEQ_SHIFT | col_id as u64) & !SYS_DOMAIN_FLAG;
     Self {
       tenant_id,
       db_id,
@@ -162,7 +200,7 @@ impl AutoIdKind {
 
   /// Smallest identifier this domain hands out.
   #[inline]
-  pub const fn first_val(self) -> i64 {
+  pub(crate) const fn first_val(self) -> i64 {
     match self {
       Self::Oid => anydb_catalog::FIRST_USER_OID as i64,
       Self::PhysTable => anydb_catalog::FIRST_USER_PHYS_TABLE_ID,
@@ -172,7 +210,7 @@ impl AutoIdKind {
 
   /// Largest identifier this type can represent.
   #[inline]
-  pub const fn max_val(self) -> i64 {
+  pub(crate) const fn max_val(self) -> i64 {
     match self {
       Self::Int2 => i16::MAX as i64,
       Self::Int4 => i32::MAX as i64,
@@ -195,7 +233,7 @@ impl AutoIdKind {
 
   /// Whether this domain is capped by the 32-bit adaptive step ceiling.
   #[inline]
-  pub const fn is_32bit(self) -> bool {
+  pub(crate) const fn is_32bit(self) -> bool {
     matches!(self, Self::Int2 | Self::Int4 | Self::Oid)
   }
 }

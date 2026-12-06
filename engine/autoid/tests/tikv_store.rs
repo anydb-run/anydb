@@ -107,7 +107,66 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
 }
 
 #[test]
-fn jittered_cas_retry_recovers_from_injected_conflicts() -> TestResult {
+fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster, codec)));
+    let hot = AutoIdKey::new(1, 7, 1);
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 8, 1, 1, i64::MAX))
+        .await?,
+      (1, 8)
+    );
+    assert_eq!(
+      store
+        .force_rebase(hot, 0, i64::MAX, TimeoutBudget::empty())
+        .await?,
+      0
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(hot, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+
+    let first = AutoIdKey::new(1, 2, 1);
+    let second = AutoIdKey::new(1, 2, 2);
+    let kept = AutoIdKey::new(1, 3, 1);
+    for key in [first, second, kept] {
+      store
+        .fetch_add(FetchReq::new(key, 4, 1, 1, i64::MAX))
+        .await?;
+    }
+    store.remove_db(1, 2, TimeoutBudget::empty()).await?;
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(first, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(second, 4, 1, 1, i64::MAX))
+        .await?,
+      (1, 4)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(kept, 4, 1, 1, i64::MAX))
+        .await?,
+      (5, 8)
+    );
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn jittered_cas_retry_recovers_from_injected_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();

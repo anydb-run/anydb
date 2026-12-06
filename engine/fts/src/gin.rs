@@ -162,11 +162,7 @@ pub trait GinDocAlloc {
 
 impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
   async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> Result<u64> {
-    let auto_key = AutoIdKey::new(
-      key.tenant_id.get(),
-      key.db_id.get(),
-      u64::from(AutoIdKind::GinDoc.tag()),
-    );
+    let auto_key = AutoIdKey::system(AutoIdKind::GinDoc, key.tenant_id.get(), key.db_id.get());
     let raw = self.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await?;
     u64::try_from(raw).map_err(|_| Error::GinDocId(raw))
   }
