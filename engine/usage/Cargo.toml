@@ -15,9 +15,14 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
-hio = { workspace = true, features = ["chan"] }
+fastrand = "2.5.0"
+hio = { workspace = true, features = ["chan", "sync"] }
+hio_sync.workspace = true
 ihash = "0.2.5"
 itoa = "1.0.19"
 thiserror = "2.0.21"

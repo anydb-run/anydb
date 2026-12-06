@@ -2,8 +2,15 @@
 
 use core::result;
 
-use anydb_base::Error as BaseError;
+use anydb_base::{
+  Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  TimeoutKind,
+};
+use anydb_kv::KvError;
 use thiserror::Error;
+
+use crate::bucket::UsageTarget;
 
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
@@ -15,6 +22,10 @@ pub enum Error {
   #[error(transparent)]
   Base(#[from] BaseError),
 
+  /// A TiKV client failure forwarded without losing its kind.
+  #[error(transparent)]
+  Kv(#[from] KvError),
+
   /// The worker-to-Infra usage ring is closed.
   #[error("usage channel is closed")]
   ChannelClosed,
@@ -22,6 +33,32 @@ pub enum Error {
   /// A persisted usage value is malformed.
   #[error("malformed usage value")]
   CorruptValue,
+
+  /// A deadline expired while draining, scanning or flushing.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+
+  /// The caller aborted the operation through its cancellation token.
+  #[error("usage operation canceled")]
+  Canceled,
+
+  /// The optimistic transaction lost every bounded CAS round.
+  #[error("usage transaction conflicted after {attempt} attempts")]
+  Conflict {
+    /// Number of attempts already spent.
+    attempt: u32,
+  },
+
+  /// A bounded rollup container reached its configured ceiling.
+  #[error("usage capacity of {cap} entries exceeded")]
+  Capacity {
+    /// Configured capacity in entries.
+    cap: usize,
+  },
+
+  /// No backend was attached for the requested keyspace.
+  #[error("no usage backend for target {0:?}")]
+  MissingTarget(UsageTarget),
 
   /// A `/v1/usage` query parameter is present without a value.
   #[error("usage query parameter `{0}` requires a value")]
@@ -40,11 +77,70 @@ pub enum Error {
   UnknownBucket,
 }
 
+impl Error {
+  /// ISO SQLSTATE of this failure.
+  #[must_use]
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Base(inner) => inner.sqlstate(),
+      Self::Kv(inner) => inner.sqlstate(),
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Canceled => SQLSTATE_QUERY_CANCELED,
+      Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::Capacity { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::ChannelClosed => SQLSTATE_IO_ERROR,
+      Self::CorruptValue => SQLSTATE_DATA_EXCEPTION,
+      Self::MissingTarget(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::MissingQueryValue(_)
+      | Self::InvalidQueryInt(_)
+      | Self::UnknownEngine
+      | Self::UnknownBucket => SQLSTATE_INVALID_PARAMETER_VALUE,
+    }
+  }
+
+  /// Whether replaying the same operation may make progress.
+  #[must_use]
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Kv(inner) => inner.is_retryable(),
+      Self::Conflict { .. } => true,
+      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
+      Self::Base(_)
+      | Self::Timeout(_)
+      | Self::Canceled
+      | Self::Capacity { .. }
+      | Self::MissingTarget(_)
+      | Self::ChannelClosed
+      | Self::CorruptValue
+      | Self::MissingQueryValue(_)
+      | Self::InvalidQueryInt(_)
+      | Self::UnknownEngine
+      | Self::UnknownBucket => false,
+    }
+  }
+
+  /// Timeout kind carried by this failure, if any.
+  #[must_use]
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Kv(inner) => inner.timeout_kind(),
+      Self::Base(BaseError::Timeout(kind)) => Some(*kind),
+      _ => None,
+    }
+  }
+}
+
 impl From<Error> for BaseError {
-  #[inline]
   fn from(error: Error) -> Self {
     match error {
       Error::Base(error) => error,
+      Error::Kv(error) => error.into(),
+      Error::Timeout(kind) => Self::Timeout(kind),
+      Error::Canceled => Self::Canceled,
+      Error::Conflict { .. } => Self::Conflict,
+      Error::Capacity { .. } => Self::LimitExceeded("usage capacity exceeded"),
+      Error::MissingTarget(_) => Self::InvalidParameter("usage target has no backend"),
       Error::ChannelClosed => Self::Protocol("usage channel is closed"),
       Error::CorruptValue => Self::Codec("malformed usage value"),
       Error::MissingQueryValue(_)

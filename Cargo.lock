@@ -958,9 +958,14 @@ name = "anydb_usage"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_catalog",
  "anydb_engine_spi",
+ "anydb_kv",
+ "anydb_kv_proto",
  "anydb_tuple",
+ "fastrand",
  "hio",
+ "hio_sync",
  "ihash",
  "itoa",
  "thiserror 2.0.21",

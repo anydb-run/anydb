@@ -1,8 +1,10 @@
 //! `/v1/usage` filter parsing plus JSON and Prometheus rendering.
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
-use anydb_usage::{BucketKind, MemoryUsageStore, UsageFilter, UsageRollup};
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget, UsageSlice};
+use anydb_engine_spi::UsageSinkSpi;
+use anydb_usage::{BucketKind, Error, MemoryUsageStore, UsageFilter, UsageRollup, channel};
 use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 fn slice(
   engine: EngineKind,
@@ -39,8 +41,12 @@ fn rollup() -> UsageRollup {
   rollup
 }
 
+fn budget_and_abort() -> (TimeoutBudget, AbortSource) {
+  (TimeoutBudget::empty(), AbortSource::new())
+}
+
 #[test]
-fn query_filter_parses_documented_parameters() {
+fn query_filter_parses_each_documented_parameter() {
   let filter =
     UsageFilter::parse_query("?tenant_id=7&engine=postgres&db_id=3&role_id=9&kind=daily")
       .expect("valid query");
@@ -57,11 +63,32 @@ fn query_filter_parses_documented_parameters() {
   assert!(UsageFilter::parse_query("pretty&note").is_ok());
   assert!(UsageFilter::parse_query("future=1").is_ok());
   // A known parameter without a value is a structured error.
-  assert!(UsageFilter::parse_query("tenant_id").is_err());
+  assert!(matches!(
+    UsageFilter::parse_query("tenant_id"),
+    Err(Error::MissingQueryValue("tenant_id"))
+  ));
+  assert!(matches!(
+    UsageFilter::parse_query("kind="),
+    Err(Error::UnknownBucket)
+  ));
+  assert!(matches!(
+    UsageFilter::parse_query("kind"),
+    Err(Error::MissingQueryValue("kind"))
+  ));
+  assert!(matches!(
+    UsageFilter::parse_query("bucket"),
+    Err(Error::MissingQueryValue("bucket"))
+  ));
+  assert_eq!(
+    UsageFilter::parse_query("bucket=hourly")
+      .expect("bucket alias")
+      .kind,
+    Some(BucketKind::Hourly)
+  );
 }
 
 #[test]
-fn json_reports_every_documented_counter_and_honors_filters() {
+fn json_reports_every_counter_and_honor_filter() {
   let filter = UsageFilter::parse_query("tenant_id=1").expect("filter");
   let text = rollup().render_json(&filter);
   assert!(text.starts_with("{\"hourly\":["));
@@ -91,7 +118,7 @@ fn json_can_restrict_the_bucket_kind() {
 }
 
 #[test]
-fn prometheus_aggregates_per_key_and_includes_the_node_label() {
+fn prometheus_reports_each_key_with_the_node_label() {
   let text = rollup().render_prometheus();
   assert!(text.contains("# TYPE anydb_usage_sql_cpu_us_total counter"));
   assert!(text.contains("# HELP anydb_usage_processed_byte_total"));
@@ -117,14 +144,22 @@ fn prometheus_aggregates_per_key_and_includes_the_node_label() {
 fn prometheus_counter_survives_a_flush() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
-    let (sink, mut collector) = anydb_usage::channel(4);
-    use anydb_engine_spi::UsageSinkSpi;
+    let (sink, mut collector) = channel(4);
     sink.record_slice(slice(EngineKind::Pg, 1, 10, 1, 100, 1_000));
     let store = MemoryUsageStore::new();
-    assert_eq!(collector.flush(&store).await.expect("flush"), 4);
+    let (budget, abort) = budget_and_abort();
+    let token = abort.token();
+    assert_eq!(
+      collector.flush(&store, budget, &token).await.expect("flush"),
+      4
+    );
     let text = collector.rollup().render_prometheus();
     assert!(
-      text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"2\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100")
+      text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"2\",tenant_id=\"1\",db_id=\"10\",role_id=\"1\"} 100"),
+      "{text}"
     );
+    // `render_json` still reads the rolling window after the flush.
+    let json = collector.rollup().render_json(&UsageFilter::default());
+    assert!(json.contains("\"sql_cpu_us\":100"), "{json}");
   });
 }

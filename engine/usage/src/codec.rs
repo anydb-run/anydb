@@ -6,7 +6,7 @@
 //! version, bytes two and three stay reserved zero, and the remaining bytes are
 //! fixed big-endian counters.
 
-use core::mem::size_of;
+use core::{mem::size_of, ops::Range};
 
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
 
@@ -22,15 +22,24 @@ const _: () = assert!(size_of::<UsageSlice>() == USAGE_VALUE_LEN);
 
 /// Current value format version.
 const VALUE_VERSION: u8 = 1;
+/// Header bytes two through eight stay reserved zero.
+const HEADER_RESERVED: Range<usize> = 2..8;
+/// Cross-engine tenant total bytes 24 through 40 stay reserved zero.
+const TENANT_RESERVED: Range<usize> = 24..40;
 
 /// Engine tag reserved for a cross-engine tenant total.
 pub const ENGINE_TAG_TENANT: u8 = u8::MAX;
 
 /// Encodes one engine slice into its fixed big-endian representation.
-#[must_use]
-pub fn encode_value(slice: &UsageSlice) -> [u8; USAGE_VALUE_LEN] {
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptValue`] when the slice names no protocol engine,
+/// instead of silently writing a tenant tag for an engine row.
+pub fn encode_value(slice: &UsageSlice) -> Result<[u8; USAGE_VALUE_LEN]> {
+  let engine = slice.engine().ok_or(Error::CorruptValue)?;
   let mut out = [0_u8; USAGE_VALUE_LEN];
-  out[0] = slice.engine().map_or(ENGINE_TAG_TENANT, |kind| kind as u8);
+  out[0] = engine as u8;
   out[1] = VALUE_VERSION;
   out[8..16].copy_from_slice(&slice.node_id.to_be_bytes());
   out[16..24].copy_from_slice(&slice.tenant_id.to_be_bytes());
@@ -45,7 +54,7 @@ pub fn encode_value(slice: &UsageSlice) -> [u8; USAGE_VALUE_LEN] {
   out[88..96].copy_from_slice(&slice.net_byte_cnt.to_be_bytes());
   out[96..104].copy_from_slice(&slice.logical_byte_delta.to_be_bytes());
   out[104..112].copy_from_slice(&slice.window_start_ms.to_be_bytes());
-  out
+  Ok(out)
 }
 
 /// Encodes one cross-engine tenant total with the reserved tenant tag.
@@ -95,10 +104,11 @@ pub fn decode_value(raw: &[u8]) -> Result<UsageSlice> {
 /// # Errors
 ///
 /// Returns [`Error::CorruptValue`] unless the tag is exactly
-/// [`ENGINE_TAG_TENANT`], the version matches and the reserved bytes are zero.
+/// [`ENGINE_TAG_TENANT`], the version matches, the header reserved bytes and
+/// the tenant identity bytes `24..40` are zero.
 pub fn decode_total_value(raw: &[u8]) -> Result<UsageTotal> {
   let buf = checked_buf(raw)?;
-  if buf[0] != ENGINE_TAG_TENANT {
+  if buf[0] != ENGINE_TAG_TENANT || buf[TENANT_RESERVED].iter().any(|&byte| byte != 0) {
     return Err(Error::CorruptValue);
   }
   let counter = counter_of(buf);
@@ -113,7 +123,7 @@ pub fn decode_total_value(raw: &[u8]) -> Result<UsageTotal> {
 /// Validates the fixed header and returns the exact-length array.
 fn checked_buf(raw: &[u8]) -> Result<&[u8; USAGE_VALUE_LEN]> {
   let buf: &[u8; USAGE_VALUE_LEN] = raw.try_into().map_err(|_| Error::CorruptValue)?;
-  if buf[1] != VALUE_VERSION || buf[2..8].iter().any(|&byte| byte != 0) {
+  if buf[1] != VALUE_VERSION || buf[HEADER_RESERVED].iter().any(|&byte| byte != 0) {
     return Err(Error::CorruptValue);
   }
   Ok(buf)

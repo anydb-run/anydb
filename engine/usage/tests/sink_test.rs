@@ -2,12 +2,14 @@
 
 use core::cell::Cell;
 
-use anydb_base::{DatabaseId, EngineKind, KeyRange, RoleId, TenantId, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_usage::{
-  Error, MemoryUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value,
+  Error, FlushToken, MemoryUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget, channel,
+  decode_value,
 };
 use hio::MockRuntime;
+use hio_sync::{AbortSource, AbortToken};
 
 fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   let mut slice = UsageSlice::new(
@@ -22,8 +24,14 @@ fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   slice
 }
 
+fn budget_and_abort() -> (TimeoutBudget, AbortToken) {
+  let source = AbortSource::new();
+  let token = source.token();
+  (TimeoutBudget::empty(), token)
+}
+
 #[test]
-fn sink_forwards_slices_and_collector_rolls_them_up() {
+fn sink_forward_slice_and_collector_aggregate() {
   let (sink, mut collector) = channel(8);
   assert!(sink.record_slice(slice(10, 1_000)));
   assert!(sink.record_slice(slice(20, 2_000)));
@@ -51,41 +59,70 @@ fn sink_forwards_slices_and_collector_rolls_them_up() {
 }
 
 #[test]
-fn clone_sink_shares_the_ring_with_independent_drop_counters() {
-  let (sink, mut collector) = channel(1);
-  let second = sink.clone_sink();
-  assert!(sink.record_slice(slice(10, 1_000)));
-  assert!(!second.record_slice(slice(20, 1_000)));
-  assert_eq!(sink.dropped_cnt(), 0);
-  assert_eq!(second.dropped_cnt(), 1);
-  assert_eq!(collector.drain(), 1);
+fn clone_sink_share_the_ring_with_independent_drop_counter() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sink, mut collector) = channel(1);
+    let second = sink.clone_sink();
+    assert!(sink.record_slice(slice(10, 1_000)));
+    assert!(!second.record_slice(slice(20, 1_000)));
+    assert_eq!(sink.dropped_cnt(), 0);
+    assert_eq!(second.dropped_cnt(), 1);
+    assert_eq!(collector.drain(), 1);
+  });
 }
 
 #[test]
-fn flush_persists_every_pending_row() {
+fn flush_persist_every_pending_row() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, mut collector) = channel(4);
     sink.record_slice(slice(10, 1_000));
     sink.record_slice(slice(20, 3_600_000));
     let store = MemoryUsageStore::new();
-    assert_eq!(collector.flush(&store).await.expect("first flush"), 6);
+    let (budget, token) = budget_and_abort();
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("first flush"),
+      6
+    );
     assert_eq!(store.len(), 6);
     assert!(collector.rollup().is_empty());
-    assert_eq!(collector.flush(&store).await.expect("second flush"), 0);
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("second flush"),
+      0
+    );
   });
 }
 
 #[test]
-fn repeated_flushes_merge_into_the_same_bucket() {
+fn repeated_flush_merge_into_the_same_bucket() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, mut collector) = channel(4);
     let store = MemoryUsageStore::new();
+    let (budget, token) = budget_and_abort();
     sink.record_slice(slice(10, 1_000));
-    assert_eq!(collector.flush(&store).await.expect("first flush"), 4);
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("first flush"),
+      4
+    );
     sink.record_slice(slice(20, 2_000));
-    assert_eq!(collector.flush(&store).await.expect("second flush"), 4);
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("second flush"),
+      4
+    );
 
     let engine_key = UsageKey::new(
       EngineKind::Pg,
@@ -108,6 +145,24 @@ fn repeated_flushes_merge_into_the_same_bucket() {
   });
 }
 
+#[test]
+fn flush_handshake_acknowledges_the_worker() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let (sink, mut collector) = channel(4);
+    sink.record_slice(slice(10, 1_000));
+    let store = MemoryUsageStore::new();
+    let (budget, token) = budget_and_abort();
+    let (flush_res, persist_res) = hio::join(sink.flush(), async {
+      collector.flush(&store, budget, &token).await
+    })
+    .await;
+    flush_res.expect("worker handshake");
+    assert_eq!(persist_res.expect("persist"), 4);
+    assert_eq!(store.len(), 4);
+  });
+}
+
 /// Store whose first write fails so the flush retry path is exercised.
 #[derive(Default)]
 struct FlakyStore {
@@ -119,47 +174,70 @@ impl UsageStore for FlakyStore {
   async fn merge_target(
     &self,
     target: UsageTarget,
+    token: FlushToken,
     row_li: &[UsageRow],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> anydb_usage::Result<()> {
     if self.fail.get() {
       return Err(Error::ChannelClosed);
     }
-    self.inner.merge_target(target, row_li).await
+    self
+      .inner
+      .merge_target(target, token, row_li, budget, abort)
+      .await
   }
 
   async fn scan_range(
     &self,
     target: UsageTarget,
     range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> anydb_usage::Result<Vec<UsageRow>> {
-    self.inner.scan_range(target, range).await
+    self.inner.scan_range(target, range, budget, abort).await
   }
 
-  async fn delete_range(&self, target: UsageTarget, range: &KeyRange) -> anydb_usage::Result<()> {
-    self.inner.delete_range(target, range).await
+  async fn delete_range(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_usage::Result<()> {
+    self.inner.delete_range(target, range, budget, abort).await
   }
 }
 
 #[test]
-fn failed_flush_keeps_pending_deltas_for_retry() {
+fn failed_flush_keep_pending_delta_for_retry() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, mut collector) = channel(4);
     sink.record_slice(slice(10, 1_000));
     let store = FlakyStore::default();
     store.fail.set(true);
-    assert!(collector.flush(&store).await.is_err());
-    assert!(!collector.rollup().is_empty());
+    let (budget, token) = budget_and_abort();
+    assert!(collector.flush(&store, budget, &token).await.is_err());
+    // The batch left the rollup and is in flight under one fixed token.
+    assert!(collector.rollup().is_empty());
+    assert_eq!(store.inner.len(), 0);
 
     store.fail.set(false);
-    assert_eq!(collector.flush(&store).await.expect("retry"), 4);
+    assert_eq!(
+      collector
+        .flush(&store, budget, &token)
+        .await
+        .expect("retry"),
+      4
+    );
     assert!(collector.rollup().is_empty());
     assert_eq!(store.inner.len(), 4);
   });
 }
 
 #[test]
-fn full_ring_drops_without_blocking_a_worker() {
+fn full_ring_drop_without_blocking_a_worker() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, collector) = channel(1);
