@@ -13,6 +13,39 @@ use core::{
 
 use anydb_sql_dialect::{CaseFold, LiteralEscape, QuoteStyle, SqlDialect};
 
+/// Stack-formatted integer backed by `itoa`.
+pub(crate) struct IntText<T: itoa::Integer>(pub T);
+
+impl<T: itoa::Integer> fmt::Display for IntText<T> {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut buffer = itoa::Buffer::new();
+    formatter.write_str(buffer.format(self.0))
+  }
+}
+
+/// Stack-formatted finite float backed by `zmij`.
+///
+/// An explicit precision keeps the fixed decimals of PostgreSQL's text
+/// output; without one `zmij` writes the shortest round-trip form.
+pub(crate) struct FloatText(pub f64);
+
+impl fmt::Display for FloatText {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let value = finite(self.0);
+    match formatter.precision() {
+      Some(precision) => write!(formatter, "{value:.precision$}"),
+      None => {
+        let mut buffer = zmij::Buffer::new();
+        formatter.write_str(buffer.format_finite(value))
+      }
+    }
+  }
+}
+
+fn finite(value: f64) -> f64 {
+  if value.is_finite() { value } else { 0.0 }
+}
+
 /// Growable SQL text buffer bound to one dialect.
 pub struct SqlWriter<D: SqlDialect> {
   /// Accumulated SQL text.
@@ -75,6 +108,20 @@ impl<D: SqlDialect> SqlWriter<D> {
     self.out.push(ch);
   }
 
+  /// Appends an integer through `itoa`.
+  #[inline]
+  pub fn int<T: itoa::Integer>(&mut self, value: T) {
+    let mut buffer = itoa::Buffer::new();
+    self.out.push_str(buffer.format(value));
+  }
+
+  /// Appends a finite float through `zmij`.
+  #[inline]
+  pub fn float(&mut self, value: f64) {
+    let mut buffer = zmij::Buffer::new();
+    self.out.push_str(buffer.format_finite(finite(value)));
+  }
+
   /// Appends a dialect-quoted identifier.
   #[inline]
   pub fn ident(&mut self, name: &str) {
@@ -124,31 +171,31 @@ fn is_bare_ident<D: SqlDialect>(name: &str) -> bool {
   let bare = match (D::QUOTE_STYLE, D::UNQUOTED_FOLD) {
     // PostgreSQL folds to lower case and accepts `_` as a leading character.
     (QuoteStyle::DoubleQuote, CaseFold::Lower) => {
-      let bytes = name.as_bytes();
-      let first = bytes[0];
+      let raw = name.as_bytes();
+      let first = raw[0];
       (first.is_ascii_lowercase() || first == b'_')
-        && bytes[1..].iter().all(|byte| is_lower_ident_byte(*byte))
+        && raw[1..].iter().all(|byte| is_lower_ident_byte(*byte))
     }
     // Oracle folds to upper case; a lower-case spelling would change identity,
     // and an unquoted identifier must start with a letter.
     (QuoteStyle::DoubleQuote, CaseFold::Upper) => {
-      let bytes = name.as_bytes();
-      let first = bytes[0];
-      first.is_ascii_uppercase() && bytes[1..].iter().all(|byte| is_upper_ident_byte(*byte))
+      let raw = name.as_bytes();
+      let first = raw[0];
+      first.is_ascii_uppercase() && raw[1..].iter().all(|byte| is_upper_ident_byte(*byte))
     }
     (QuoteStyle::DoubleQuote, CaseFold::Preserve) => {
-      let bytes = name.as_bytes();
-      let first = bytes[0];
+      let raw = name.as_bytes();
+      let first = raw[0];
       (first.is_ascii_alphabetic() || first == b'_')
-        && bytes[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
+        && raw[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
     }
     // MariaDB accepts mixed case, but a leading digit can be lexed as a
     // numeric, hex or bit literal.
     (QuoteStyle::Backtick, _) => {
-      let bytes = name.as_bytes();
-      let first = bytes[0];
+      let raw = name.as_bytes();
+      let first = raw[0];
       (first.is_ascii_alphabetic() || first == b'_')
-        && bytes[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
+        && raw[1..].iter().all(|byte| is_mixed_ident_byte(*byte))
     }
   };
   bare && !D::is_reserved_keyword(name)
@@ -175,9 +222,9 @@ pub fn write_ident<D: SqlDialect>(out: &mut String, name: &str) {
   let quote = quote_char::<D>();
   let quote_byte = quote as u8;
   out.push(quote);
-  let bytes = name.as_bytes();
+  let raw = name.as_bytes();
   let mut start = 0usize;
-  for (index, byte) in bytes.iter().enumerate() {
+  for (index, byte) in raw.iter().enumerate() {
     if *byte == quote_byte {
       out.push_str(&name[start..index]);
       out.push(quote);
@@ -206,9 +253,9 @@ pub fn write_literal<D: SqlDialect>(out: &mut String, text: &str) {
     out.push('E');
   }
   out.push('\'');
-  let bytes = text.as_bytes();
+  let raw = text.as_bytes();
   let mut start = 0usize;
-  for (index, byte) in bytes.iter().enumerate() {
+  for (index, byte) in raw.iter().enumerate() {
     match *byte {
       b'\'' => {
         out.push_str(&text[start..index]);

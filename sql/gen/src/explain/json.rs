@@ -5,22 +5,26 @@ use core::fmt::Write;
 use anydb_plan::{PlanId, PlanNode};
 
 use super::{
-  View, conflict_lock_strength, conflict_resolution,
+  MAX_RENDER_DEPTH, View, conflict_lock_strength, conflict_resolution,
   cost::{child_iter, node_type, relation_of},
   dag::TiKvDag,
   name::ExplainName,
   option::SerializeMode,
   stat::ExplainStat,
 };
+use crate::{
+  error::{Error, Result},
+  writer::{FloatText, IntText},
+};
 
 pub(super) fn render<N: ExplainName, S: ExplainStat>(
   view: &View<'_, '_, N, S>,
   root: PlanId,
-) -> String {
+) -> Result<String> {
   let mut out = String::with_capacity(512);
   let mut active = vec![false; view.plan.node_li.len()];
   out.push_str("[\n  {\n    \"Plan\": ");
-  write_node(view, root, 0, &mut active, &mut out);
+  write_node(view, root, 0, &mut active, &mut out)?;
   if view.option.memory {
     let (used, allocated) = view.stat_src.planning_memory_kb();
     let _ = write!(
@@ -56,7 +60,7 @@ pub(super) fn render<N: ExplainName, S: ExplainStat>(
     }
   }
   out.push_str("\n  }\n]\n");
-  out
+  Ok(out)
 }
 
 fn write_node<N: ExplainName, S: ExplainStat>(
@@ -65,16 +69,21 @@ fn write_node<N: ExplainName, S: ExplainStat>(
   depth: usize,
   active: &mut [bool],
   out: &mut String,
-) {
+) -> Result<()> {
+  if depth >= MAX_RENDER_DEPTH {
+    return Err(Error::PlanDepthLimit {
+      limit: MAX_RENDER_DEPTH,
+    });
+  }
   let index = id.index();
   if active.get(index).copied().unwrap_or(false) {
     out.push_str("{ \"Node Type\": \"WorkTable Scan\" }");
-    return;
+    return Ok(());
   }
   if let Some(slot) = active.get_mut(index) {
     *slot = true;
   }
-  let label = node_type(view.plan, id);
+  let label = node_type(view.plan, id, view.stat_src.join_kind(id));
   out.push_str("{ \"Node Type\": ");
   write_json_string(label, out);
   if let Some(name) = relation_of(view.plan, id, view.name_src) {
@@ -104,13 +113,12 @@ fn write_node<N: ExplainName, S: ExplainStat>(
     write_json_string(index_name, out);
   }
   if view.option.cost
-    && let Some(cost_table) = view.cost
+    && let Some(cost) = view.stat_src.cost(id)
   {
-    let cost = cost_table.get(id);
     out.push_str(", \"Startup Cost\": ");
-    write_json_f64(cost.startup, out);
+    write_json_f64((cost.total_cost - cost.self_cost).max(0.0), out);
     out.push_str(", \"Total Cost\": ");
-    write_json_f64(cost.total, out);
+    write_json_f64(cost.total_cost, out);
     out.push_str(", \"Plan Rows\": ");
     write_json_f64(cost.row_cnt, out);
     out.push_str(", \"Plan Width\": ");
@@ -127,21 +135,25 @@ fn write_node<N: ExplainName, S: ExplainStat>(
     let _ = write!(
       out,
       ", \"Actual Rows\": {}, \"Actual Loops\": {}",
-      stat.row_cnt,
-      stat.loop_cnt.max(1)
+      IntText(stat.row_cnt),
+      IntText(stat.loop_cnt.max(1))
     );
     if view.option.buffer {
       let _ = write!(
         out,
         ", \"Shared Hit Blocks\": {}, \"Shared Read Blocks\": {}, \"Local Hit Blocks\": {}, \"Temp Read Blocks\": {}",
-        stat.shared_hit, stat.shared_read, stat.local_hit, stat.temp_read
+        IntText(stat.shared_hit),
+        IntText(stat.shared_read),
+        IntText(stat.local_hit),
+        IntText(stat.temp_read)
       );
     }
     if view.option.memory {
       let _ = write!(
         out,
         ", \"Memory Used\": {}, \"Memory Allocated\": {}",
-        stat.memory_kb, stat.memory_alloc_kb
+        IntText(stat.memory_kb),
+        IntText(stat.memory_alloc_kb)
       );
     }
   }
@@ -161,7 +173,7 @@ fn write_node<N: ExplainName, S: ExplainStat>(
       if position != 0 {
         out.push_str(", ");
       }
-      write_node(view, child, depth + 1, active, out);
+      write_node(view, child, depth + 1, active, out)?;
     }
     out.push(']');
   }
@@ -169,6 +181,7 @@ fn write_node<N: ExplainName, S: ExplainStat>(
   if let Some(slot) = active.get_mut(index) {
     *slot = false;
   }
+  Ok(())
 }
 
 fn write_dag(dag: &TiKvDag, out: &mut String) {
@@ -191,7 +204,9 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   let _ = write!(
     out,
     "\"Region Count\": {}, \"Bucket Count\": {}, \"Buckets Version\": {}, ",
-    dag.region_cnt, dag.bucket_cnt, dag.bucket_ver
+    IntText(dag.region_cnt),
+    IntText(dag.bucket_cnt),
+    IntText(dag.bucket_ver)
   );
   out.push_str("\"KeyRanges\": [");
   for (index, range) in dag.range_li.iter().enumerate() {
@@ -201,7 +216,8 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
     let _ = write!(
       out,
       "{{ \"TableId\": {}, \"ScopeId\": {}, \"StartKey\": ",
-      range.table_id, range.scope_id
+      IntText(range.table_id),
+      IntText(range.scope_id)
     );
     write_json_string(&range.start_key, out);
     out.push_str(", \"EndKey\": ");
@@ -212,48 +228,54 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   let _ = write!(
     out,
     "\"CopCache\": {{ \"Hit\": {}, \"Miss\": {}, \"Evict\": {}, \"ReadBytes\": {}, \"WriteBytes\": {} }}, ",
-    dag.cop_cache.hit,
-    dag.cop_cache.miss,
-    dag.cop_cache.evict,
-    dag.cop_cache.read_byte,
-    dag.cop_cache.write_byte
+    IntText(dag.cop_cache.hit),
+    IntText(dag.cop_cache.miss),
+    IntText(dag.cop_cache.evict),
+    IntText(dag.cop_cache.read_byte),
+    IntText(dag.cop_cache.write_byte)
   );
   let _ = write!(
     out,
     "\"ReplicaRead\": {{ \"Mode\": \"{}\", \"BusyThresholdMs\": {}, \"Follower read\": {}, \"Leader read\": {} }}, ",
     dag.replica_read.mode.keyword(),
-    dag.replica_read.busy_threshold_ms,
-    dag.replica_read.follower_read,
-    dag.replica_read.leader_read
+    IntText(dag.replica_read.busy_threshold_ms),
+    IntText(dag.replica_read.follower_read),
+    IntText(dag.replica_read.leader_read)
   );
   let _ = write!(
     out,
     "\"RcCheckTs\": {{ \"ReadTs\": {} }}, ",
-    dag.rc_check_ts
+    IntText(dag.rc_check_ts)
   );
   let _ = write!(
     out,
     "\"Paging\": {{ \"Round\": {}, \"FirstBatchRows\": {}, \"MaxBatchRows\": {} }}, ",
-    dag.paging.round, dag.paging.first_batch_row, dag.paging.max_batch_row
+    IntText(dag.paging.round),
+    IntText(dag.paging.first_batch_row),
+    IntText(dag.paging.max_batch_row)
   );
   let _ = write!(
     out,
     "\"ScanDetailV2\": {{ \"rocksdb_block_cache_hit_count\": {}, \"processed_versions\": {}, \"processed_delete_versions\": {}, \"bytes_read\": {}, \"key_scanned\": {} }}, ",
-    dag.scan_detail.rocksdb_block_cache_hit_count,
-    dag.scan_detail.processed_version_cnt,
-    dag.scan_detail.processed_delete_version_cnt,
-    dag.scan_detail.byte_read,
-    dag.scan_detail.key_scanned
+    IntText(dag.scan_detail.rocksdb_block_cache_hit_count),
+    IntText(dag.scan_detail.processed_version_cnt),
+    IntText(dag.scan_detail.processed_delete_version_cnt),
+    IntText(dag.scan_detail.byte_read),
+    IntText(dag.scan_detail.key_scanned)
   );
   let _ = write!(
     out,
     "\"LockResolver\": {{ \"ResolveLockMs\": {}, \"ResolvedLockCount\": {} }}, ",
-    dag.lock_resolver.resolve_lock_ms, dag.lock_resolver.resolved_lock_cnt
+    IntText(dag.lock_resolver.resolve_lock_ms),
+    IntText(dag.lock_resolver.resolved_lock_cnt)
   );
   let _ = write!(
     out,
-    "\"ExecDetailsV2\": {{ \"RequestCount\": {}, \"TotalMs\": {}, \"ProcessMs\": {} }} }}",
-    dag.rpc.request_cnt, dag.rpc.total_ms, dag.rpc.process_ms
+    "\"ExecDetailsV2\": {{ \"RequestCount\": {}, \"TotalMs\": {}, \"ProcessMs\": {}, \"CpuUs\": {} }} }}",
+    IntText(dag.rpc.request_cnt),
+    IntText(dag.rpc.total_ms),
+    IntText(dag.rpc.process_ms),
+    IntText(dag.rpc.cpu_us)
   );
 }
 
@@ -288,8 +310,7 @@ fn write_json_string(text: &str, out: &mut String) {
 
 /// Writes one finite JSON number; non-finite estimates become zero.
 fn write_json_f64(value: f64, out: &mut String) {
-  let value = if value.is_finite() { value } else { 0.0 };
-  let _ = write!(out, "{value:.2}");
+  let _ = write!(out, "{}", FloatText(value));
 }
 
 const fn serialize_label(mode: SerializeMode) -> &'static str {

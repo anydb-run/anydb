@@ -189,10 +189,7 @@ impl ExplainOption {
       (self.generic_plan, "GENERIC_PLAN"),
     ] {
       if flag {
-        return Err(Error::ExplainOption {
-          option: String::from(option),
-          reason: "is not supported by this build",
-        });
+        return Err(Error::UnsupportedOption(String::from(option)));
       }
     }
     if self.tikv && matches!(self.format, ExplainFormat::Xml | ExplainFormat::Yaml) {

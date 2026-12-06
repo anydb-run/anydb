@@ -13,7 +13,6 @@ use core::marker::PhantomData;
 use anydb_base::LockStrength;
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef};
 use anydb_sql_dialect::SqlDialect;
-use cost::CostTable;
 pub use dag::{
   CopCache, KeyRangeDetail, LockResolver, Paging, ReplicaRead, ReplicaReadMode, RpcStat,
   ScanDetail, TiKvDag, TiKvOperator,
@@ -24,13 +23,23 @@ pub use stat::{ExplainStat, NodeStat, RuntimeExplain};
 
 use crate::error::{Error, Result};
 
+/// Stack bytes a single worker core dedicates to recursive rendering.
+const RENDER_STACK_BYTE: usize = 8 * 1024 * 1024;
+/// Conservative stack budget of one recursive `write_node` frame.
+///
+/// A frame holds the borrowed view plus formatting temporaries and is only a
+/// few hundred bytes in release builds; 32 KiB leaves a wide margin for debug
+/// builds and deep generic instantiations.
+const RENDER_FRAME_BYTE: usize = 32 * 1024;
+/// Maximum plan-tree depth the renderers walk before returning an error.
+pub(crate) const MAX_RENDER_DEPTH: usize = RENDER_STACK_BYTE / RENDER_FRAME_BYTE;
+
 /// Shared immutable inputs of the text and JSON renderers.
 pub(crate) struct View<'a, 'p, N: ExplainName, S: ExplainStat> {
   pub plan: &'a PlanRef<'p>,
   pub option: &'a ExplainOption,
   pub name_src: &'a N,
   pub stat_src: &'a S,
-  pub cost: Option<&'a CostTable>,
   pub dag: Option<&'a TiKvDag>,
 }
 
@@ -45,18 +54,16 @@ pub fn explain<D: SqlDialect>(
   let _ = PhantomData::<D>;
   option.validate()?;
   let root = resolve_root(plan);
-  let cost = option.cost.then(|| CostTable::compute(plan, root));
   let view = View {
     plan,
     option,
     name_src,
     stat_src,
-    cost: cost.as_ref(),
     dag,
   };
   match option.format {
-    ExplainFormat::Text => Ok(text::render(&view, root)),
-    ExplainFormat::Json => Ok(json::render(&view, root)),
+    ExplainFormat::Text => text::render(&view, root),
+    ExplainFormat::Json => json::render(&view, root),
     ExplainFormat::Xml => Err(Error::UnsupportedFormat(String::from("XML"))),
     ExplainFormat::Yaml => Err(Error::UnsupportedFormat(String::from("YAML"))),
   }
