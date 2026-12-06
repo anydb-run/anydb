@@ -1,9 +1,10 @@
 //! SQLSTATE, retryability and timeout classification of CDC failures.
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  EngineKind, Error as BaseError, KeyspaceSlot, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  TimeoutKind, Tso,
 };
 use anydb_cdc::Error;
 use anydb_kv::KvError;
@@ -67,8 +68,8 @@ fn slot_guard_is_a_protocol_violation() {
   assert!(matches!(BaseError::from(sys), BaseError::Protocol(_)));
 
   let mismatch = Error::SlotEngineMismatch {
-    pipeline: anydb_base::EngineKind::Pg,
-    sink: anydb_base::EngineKind::MariaDb,
+    pipeline: EngineKind::Pg,
+    sink: EngineKind::MariaDb,
   };
   assert_eq!(mismatch.sqlstate(), SQLSTATE_PROTOCOL_VIOLATION);
   assert!(!mismatch.is_retryable());
@@ -120,8 +121,8 @@ fn a_regressed_watermark_is_a_final_internal_error() {
 #[test]
 fn a_control_plane_batch_cannot_project_a_logical_batch() {
   let batch = anydb_cdc::CdcChangeBatch {
-    slot: anydb_base::KeyspaceSlot::Sys,
-    resolved_ts: anydb_base::Tso::ZERO,
+    slot: KeyspaceSlot::Sys,
+    resolved_ts: Tso::ZERO,
     change_li: Vec::new(),
   };
   assert_eq!(batch.engine(), None);
@@ -131,14 +132,14 @@ fn a_control_plane_batch_cannot_project_a_logical_batch() {
   ));
 
   let engine_batch = anydb_cdc::CdcChangeBatch {
-    slot: anydb_base::KeyspaceSlot::Engine(anydb_base::EngineKind::Pg),
-    resolved_ts: anydb_base::Tso::ZERO,
+    slot: KeyspaceSlot::Engine(EngineKind::Pg),
+    resolved_ts: Tso::ZERO,
     change_li: Vec::new(),
   };
-  assert_eq!(engine_batch.engine(), Some(anydb_base::EngineKind::Pg));
+  assert_eq!(engine_batch.engine(), Some(EngineKind::Pg));
   assert!(
     engine_batch
       .logical(|logical| logical.engine)
-      .is_ok_and(|engine| engine == anydb_base::EngineKind::Pg)
+      .is_ok_and(|engine| engine == EngineKind::Pg)
   );
 }

@@ -4,9 +4,9 @@ use core::result;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
-  SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
-  TimeoutKind,
+  Error as AnydbBaseError, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -237,7 +237,7 @@ impl Error {
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
       Self::Timeout(kind) => Some(*kind),
-      Self::Base(anydb_base::Error::Timeout(kind)) => Some(*kind),
+      Self::Base(AnydbBaseError::Timeout(kind)) => Some(*kind),
       Self::Store(err) => err.timeout_kind(),
       Self::Kv(err) => err.timeout_kind(),
       Self::AutoId(AutoIdErr::Kv(err)) => err.timeout_kind(),
@@ -251,7 +251,7 @@ impl Error {
   /// Whether the whole transaction may be retried.
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Base(anydb_base::Error::Conflict | anydb_base::Error::Deadlock) => true,
+      Self::Base(AnydbBaseError::Conflict | AnydbBaseError::Deadlock) => true,
       Self::Store(err) => err.is_retryable(),
       Self::Kv(err) => err.is_retryable(),
       Self::AutoId(AutoIdErr::Kv(err)) => err.is_retryable(),
