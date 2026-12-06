@@ -3,7 +3,7 @@
 //! `anydb_cdc` turns a TiKV 9 `EventFeedV2` subscription into the
 //! protocol-agnostic `anydb_engine_spi::LogicalBatch` contract. One
 //! [`CdcPipeline`] multiplexes the feed over the shared
-//! [`anydb_kv::TiKvTransport`] of a [`anydb_kv::KeyspaceHandle`], so `_sys`,
+//! [`anydb_kv::TiKvTransport`] of a [`anydb_kv::TiKvClient`], so `_sys`,
 //! `_pg`, `_mariadb`, `_oracle` and `_valkey` reuse one HTTP/2 channel and one
 //! PD client.
 //!
@@ -19,8 +19,8 @@
 //! use anydb_base::{EngineKind, TimeoutBudget, Tso};
 //! use anydb_cdc::{CdcPipeline, PipelineCfg};
 //!
-//! let mut pipeline = CdcPipeline::from_handle(
-//!   &handle,
+//! let mut pipeline = CdcPipeline::from_client(
+//!   &client,
 //!   PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
 //! );
 //! let batch = pipeline.poll().await?;

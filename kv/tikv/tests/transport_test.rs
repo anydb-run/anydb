@@ -1,4 +1,4 @@
-//! Single-core shared `TiKvTransport`, `KeyspaceLayout` resolution, `KeyspaceHandle`
+//! Single-core shared `TiKvTransport`, `KeyspaceLayout` resolution and per-keyspace clients
 //! multiplexing over one HTTP/2 connection, and single-keyspace transaction guards.
 
 use core::alloc::Layout;
@@ -15,8 +15,8 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CommitKind, GetReq, KeyspaceCodec, KeyspaceHandle, KvClient, KvError, KvIdentity, KvTxnHandle,
-  MockCluster, MockTxn, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg,
+  CommitKind, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvTxnHandle, MockCluster,
+  MockTxn, PdClient, ReadMode, RegionMeta, TiKvClient, TiKvTransport, TiKvTxn, TxnCfg,
   resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
@@ -501,10 +501,16 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
       .await?;
     assert_eq!(resolved_li[0].1.id().get(), 10);
     assert_eq!(resolved_li[1].1.id().get(), 11);
-    assert_eq!(transport.handle(KeyspaceSlot::Sys)?.keyspace_id().get(), 10);
     assert_eq!(
       transport
-        .handle(KeyspaceSlot::Engine(EngineKind::Pg))?
+        .client_for_slot(KeyspaceSlot::Sys)?
+        .keyspace_id()
+        .get(),
+      10
+    );
+    assert_eq!(
+      transport
+        .client_for_slot(KeyspaceSlot::Engine(EngineKind::Pg))?
         .keyspace_id()
         .get(),
       11
@@ -524,7 +530,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
 }
 
 #[test]
-fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_isolation()
+fn shared_transport_multiplexes_keyspace_clients_with_strict_prefix_and_usage_isolation()
 -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
@@ -622,11 +628,11 @@ fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_is
         "app_valkey",
       ),
     ];
-    let mut handle_li: Vec<KeyspaceHandle> = Vec::with_capacity(slot_spec_li.len());
+    let mut handle_li: Vec<TiKvClient> = Vec::with_capacity(slot_spec_li.len());
     for (slot, id, name) in slot_spec_li {
       let codec = KeyspaceCodec::new(KeyspaceId::new(id)?, name);
       transport.register_keyspace(slot, codec);
-      handle_li.push(transport.handle(slot)?);
+      handle_li.push(transport.client_for_slot(slot)?);
     }
 
     for (idx, other) in handle_li.iter().enumerate() {
@@ -701,7 +707,7 @@ fn shared_transport_multiplexes_keyspace_handles_with_strict_prefix_and_usage_is
       }
     }
 
-    // Verify independent usage counters per KeyspaceHandle.
+    // Verify independent usage counters per client.
     for (idx, handle) in handle_li.iter().enumerate() {
       let expected_ns = u64::from(slot_spec_li[idx].1) * 1_000;
       assert_eq!(handle.usage().tikv_cpu_ns, expected_ns);

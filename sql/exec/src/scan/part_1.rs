@@ -156,10 +156,10 @@ impl ExecutorMeta for ScanExec {
 
 /// TiKV coprocessor DAG pull.
 ///
-/// One request is one page. Rows beyond [`DEFAULT_CHUNK_ROW_CNT`] are buffered
-/// and emitted batch by batch, while a full page continues the same range from
-/// the last handle and grows the [`PagingRamp`]. A response that cannot expose
-/// a resume key advances to the next configured range.
+/// One [`CoprStream::next_page`] call fetches at most one page, so the source
+/// never materialises the whole table and a `LIMIT` above it stops pulling
+/// early. Rows beyond [`DEFAULT_CHUNK_ROW_CNT`] are buffered and emitted batch
+/// by batch; once a stream is exhausted the next configured range is opened.
 pub struct TiKvDagExec {
   client: Rc<CoprClient<KvBackend>>,
   cop_cache: bool,
@@ -175,7 +175,7 @@ pub struct TiKvDagExec {
   default_li: Vec<Option<OwnedDatum>>,
   epoch: Option<EpochSource>,
   pending: Vec<DataRow>,
-  paging: PagingRamp,
+  stream: Option<CoprStream<KvBackend>>,
   done: bool,
 }
 
@@ -206,7 +206,7 @@ impl TiKvDagExec {
       default_li,
       epoch: None,
       pending: Vec::new(),
-      paging: PagingRamp::new(64, 1024),
+      stream: None,
       done: false,
     }
   }
@@ -311,39 +311,46 @@ impl TiKvDagExec {
       }
       ctx.checkpoint().await?;
       self.track_epoch(ctx).await?;
-      let begin = self.cursor.clone();
-      let end = self.range_end();
       let budget: TimeoutBudget = ctx.budget;
-      let run = CoprRun {
-        plan: &self.plan,
-        begin: &begin,
-        end: &end,
-        start_ts: self.start_ts,
-        opt: CoprOpt {
-          is_cache_enabled: self.cop_cache,
-          paging_size: self.paging.size(),
-          read_mode: self.read_mode,
-          busy_threshold_ms: self.busy_threshold_ms,
-          ..CoprOpt::new()
-        },
-        out_field_li: self.field_li.clone(),
-        budget,
-        now: Instant::now(),
+      if self.stream.is_none() {
+        let begin = self.cursor.clone();
+        let end = self.range_end();
+        let run = CoprRun {
+          plan: &self.plan,
+          begin: &begin,
+          end: &end,
+          start_ts: self.start_ts,
+          opt: CoprOpt {
+            is_cache_enabled: self.cop_cache,
+            read_mode: self.read_mode,
+            busy_threshold_ms: self.busy_threshold_ms,
+            ..CoprOpt::new()
+          },
+          out_field_li: self.field_li.clone(),
+          budget,
+          now: Instant::now(),
+        };
+        self.stream = Some(self.client.open_stream(run));
+      }
+      let Some(stream) = self.stream.as_mut() else {
+        return Ok(None);
       };
-      let batch = ctx
-        .race(self.client.execute(run))
+      let page = ctx
+        .race(stream.next_page(budget, Instant::now()))
         .await?
         .map_err(Error::Kv)?;
+      let Some(batch) = page else {
+        self.stream = None;
+        self.advance_range();
+        continue;
+      };
       ctx.usage.record_rpc(batch.usage, Some("external"));
       if batch.row_li.is_empty() {
-        self.advance_range();
         continue;
       }
       self.pending = copr_row_li_of(&batch.row_li, &self.out_ty, &self.default_li);
-      // `CoprClient::execute` already pages through the complete `[begin, end)`
-      // range across every region, so resuming from a decoded row handle would
-      // re-scan key domains and can emit duplicates. Advance the logical range.
-      self.advance_range();
+      // A stream only advances its own cursor; do not advance the logical range
+      // here or the remaining pages of this range would be skipped.
     }
   }
 

@@ -8,14 +8,12 @@ use core::result;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DATA_EXCEPTION,
-  SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_OBJECT_DEFINITION,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE,
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_flow::FlowError;
-use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
 use anydb_tuple::Error as TupleError;
 use hipstr::LocalHipStr;
@@ -215,36 +213,11 @@ pub enum Error {
   },
 }
 
-/// PostgreSQL SQLSTATE of one storage-client failure.
-const fn kv_sqlstate(err: &KvError) -> &'static str {
-  match err {
-    KvError::Timeout(kind) => kind.sqlstate(),
-    KvError::Conflict
-    | KvError::KeyLocked(_)
-    | KvError::CommitTsExpired
-    | KvError::TxnNotFound
-    | KvError::TxnLockNotFound
-    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
-    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
-    KvError::RegionError(_) | KvError::DataNotReady | KvError::Coprocessor(_) | KvError::Cdc(_) => {
-      SQLSTATE_PROTOCOL_VIOLATION
-    }
-    KvError::InvalidKeyspace(_) | KvError::UnsafeDestroyRejected(_) => {
-      SQLSTATE_INVALID_PARAMETER_VALUE
-    }
-    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
-    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(inner) => inner.sqlstate(),
-    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
-    KvError::Base(inner) => inner.sqlstate(),
-  }
-}
-
 impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(err) => kv_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,

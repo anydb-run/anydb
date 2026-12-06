@@ -878,37 +878,3 @@ fn decode_mce(raw: &[u8]) -> Vec<u8> {
     Err(_) => raw.to_vec(),
   }
 }
-
-/// Builds the registration request of a multiplexed feed.
-pub fn change_data_request(
-  keyspace: &KeyspaceCodec,
-  region_id: u64,
-  checkpoint_ts: u64,
-  filter_loop: bool,
-  extra_op_old_value: bool,
-  request_id: u64,
-) -> cdcpb::ChangeDataRequest {
-  let (start_key, end_key) = keyspace.mce_bound();
-  cdcpb::ChangeDataRequest {
-    header: Some(cdcpb::Header {
-      cluster_id: 0,
-      ticdc_version: TICDC_VERSION.to_owned(),
-    }),
-    region_id,
-    region_epoch: None,
-    checkpoint_ts,
-    start_key,
-    end_key,
-    request_id,
-    extra_op: if extra_op_old_value {
-      kvrpcpb::ExtraOp::ReadOldValue as i32
-    } else {
-      kvrpcpb::ExtraOp::Noop as i32
-    },
-    kv_api: cdcpb::KvApi::TiDb as i32,
-    filter_loop,
-    request: Some(cdcpb::change_data_request::Request::Register(
-      cdcpb::Register {},
-    )),
-  }
-}

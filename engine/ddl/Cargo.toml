@@ -25,8 +25,6 @@ anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
 anydb_store.workspace = true
 anydb_tuple.workspace = true
-anydb_grpc.workspace = true
-anydb_flow.workspace = true
 log = "0.4.35"
 
 [dev-dependencies]

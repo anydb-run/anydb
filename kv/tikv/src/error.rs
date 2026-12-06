@@ -2,7 +2,10 @@
 
 use std::io;
 
-use anydb_base::{Error as BaseError, TimeoutKind};
+use anydb_base::{
+  Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+};
 use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::kvrpcpb::LockInfo;
@@ -111,6 +114,74 @@ pub enum KvError {
   Base(#[from] BaseError),
 }
 
+impl KvError {
+  /// ISO SQLSTATE of this failure.
+  ///
+  /// This is the single authoritative classification every engine reuses
+  /// instead of keeping its own copy. A wrapped transport, flow or base error
+  /// keeps its own exact code.
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Conflict
+      | Self::KeyLocked(_)
+      | Self::CommitTsExpired
+      | Self::TxnNotFound
+      | Self::TxnLockNotFound
+      | Self::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
+      Self::Flow(inner) => inner.sqlstate(),
+      Self::Grpc(inner) => inner.sqlstate(),
+      Self::Base(inner) => inner.sqlstate(),
+      Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::InvalidKeyspace(_) | Self::UnsafeDestroyRejected(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::RegionError(_) | Self::DataNotReady | Self::Coprocessor(_) | Self::Cdc(_) => {
+        SQLSTATE_IO_ERROR
+      }
+    }
+  }
+
+  /// Whether replaying the same operation may make progress.
+  ///
+  /// A conflict, lock, deadlock or transaction-status mismatch is resolved by
+  /// retrying the transaction; a stale region or an unapplied replica is
+  /// resolved by re-routing. A timeout needs a renewed budget and a codec or
+  /// scope failure is final.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Conflict
+      | Self::KeyLocked(_)
+      | Self::Deadlock
+      | Self::CommitTsExpired
+      | Self::TxnNotFound
+      | Self::TxnLockNotFound
+      | Self::PrimaryMismatch
+      | Self::RegionError(_)
+      | Self::DataNotReady => true,
+      Self::Flow(inner) => inner.is_retryable(),
+      Self::Grpc(inner) => inner.is_retryable(),
+      Self::Timeout(_)
+      | Self::Tuple(_)
+      | Self::InvalidKeyspace(_)
+      | Self::UnsafeDestroyRejected(_)
+      | Self::Coprocessor(_)
+      | Self::Cdc(_)
+      | Self::Base(_) => false,
+    }
+  }
+
+  /// Timeout kind carried by this failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Flow(inner) => inner.timeout_kind(),
+      Self::Grpc(GrpcError::Timeout(kind)) => Some(*kind),
+      Self::Base(BaseError::Timeout(kind)) => Some(*kind),
+      _ => None,
+    }
+  }
+}
+
 impl From<KvError> for BaseError {
   fn from(err: KvError) -> Self {
     match err {
@@ -121,14 +192,19 @@ impl From<KvError> for BaseError {
       | KvError::TxnNotFound
       | KvError::TxnLockNotFound
       | KvError::PrimaryMismatch => Self::Conflict,
-      KvError::RegionError(msg) => Self::Protocol(msg),
-      KvError::DataNotReady => Self::Protocol("replica data is not ready"),
-      KvError::InvalidKeyspace(msg) | KvError::UnsafeDestroyRejected(msg) => Self::Scope(msg),
-      KvError::Coprocessor(msg) | KvError::Cdc(msg) => Self::Protocol(msg),
+      KvError::RegionError(msg) => Self::Io(io::Error::other(msg)),
+      KvError::DataNotReady => Self::Io(io::Error::other("replica data is not ready")),
+      KvError::InvalidKeyspace(_) | KvError::UnsafeDestroyRejected(_) => Self::Permission,
+      KvError::Coprocessor(msg) | KvError::Cdc(msg) => Self::Io(io::Error::other(msg)),
       KvError::Grpc(inner) => match inner {
         GrpcError::Timeout(kind) => Self::Timeout(kind),
+        // Keep the underlying `ErrorKind` instead of flattening it into an
+        // opaque message.
+        GrpcError::Io(inner) => Self::Io(io::Error::from(inner)),
         GrpcError::Closed | GrpcError::Unavailable => Self::Protocol("grpc peer unavailable"),
-        GrpcError::Io(inner) => Self::Io(io::Error::other(inner.to_string())),
+        // A `DEADLINE_EXCEEDED` status carries no `TimeoutKind`; the statement
+        // deadline keeps its exact `57014` SQLSTATE.
+        other if other.is_timeout() => Self::Timeout(TimeoutKind::Statement),
         _ => Self::Protocol("grpc transport failure"),
       },
       KvError::Flow(inner) => inner.into(),

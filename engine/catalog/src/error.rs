@@ -3,12 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  RoleId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_DUPLICATE_OBJECT,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT, SqlDiag, TenantId,
-  TimeoutKind,
+  RoleId, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_OBJECT, SqlDiag, TenantId, TimeoutKind,
 };
-use anydb_kv::KvError;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -112,16 +109,7 @@ impl Error {
       }
       Self::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
       Self::RoleNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
-      Self::Kv(KvError::Conflict | KvError::KeyLocked(_)) => SQLSTATE_SERIALIZATION_FAILURE,
-      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
-      Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
-      Self::Kv(KvError::Base(inner)) => inner.sqlstate(),
-      Self::Kv(KvError::Flow(inner)) => match inner.timeout_kind() {
-        Some(kind) => kind.sqlstate(),
-        None => SQLSTATE_IO_ERROR,
-      },
-      Self::Kv(KvError::Grpc(_)) => SQLSTATE_IO_ERROR,
-      Self::Kv(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
   }

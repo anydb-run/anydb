@@ -1078,7 +1078,7 @@ fn ddl_sqlstate_aligns_with_the_store_layer() {
   assert_eq!(DdlError::Kv(KvError::Conflict).sqlstate(), "40001");
   assert_eq!(
     DdlError::Kv(KvError::UnsafeDestroyRejected("range")).sqlstate(),
-    "0A000"
+    "42501"
   );
   assert_eq!(DdlError::UniqueViolation(7).sqlstate(), "23505");
   assert_eq!(DdlError::InsufficientPrivilege.sqlstate(), "42501");

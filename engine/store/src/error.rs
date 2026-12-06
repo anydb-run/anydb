@@ -3,13 +3,11 @@
 use core::result;
 
 use anydb_base::{
-  ColId, Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag,
-  TimeoutKind,
+  ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_grpc::GrpcError;
 use anydb_index::Error as IndexError;
 use anydb_kv::KvError;
 use anydb_tuple::Error as TupleError;
@@ -103,7 +101,7 @@ impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(error) => kv_sqlstate(error),
+      Self::Kv(error) => error.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
@@ -141,27 +139,5 @@ impl Error {
           KvError::Conflict | KvError::KeyLocked(_) | KvError::Deadlock
         ))
     )
-  }
-}
-
-/// Maps one storage failure onto its PostgreSQL SQLSTATE.
-fn kv_sqlstate(error: &KvError) -> &'static str {
-  match error {
-    KvError::Timeout(kind) => kind.sqlstate(),
-    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
-    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
-    KvError::Base(error) => error.sqlstate(),
-    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
-    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(error) => error.sqlstate(),
-    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
-    KvError::UnsafeDestroyRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-    KvError::RegionError(_) | KvError::DataNotReady => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::InvalidKeyspace(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    KvError::Coprocessor(_) | KvError::Cdc(_) => SQLSTATE_DATA_EXCEPTION,
-    KvError::CommitTsExpired
-    | KvError::TxnNotFound
-    | KvError::TxnLockNotFound
-    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
   }
 }

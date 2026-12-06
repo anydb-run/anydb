@@ -16,7 +16,7 @@ use std::{
 
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, SqlDecimal, TimeoutBudget, Tso};
 use anydb_kv_proto::{
-  cdcpb,
+  cdcpb, coprocessor,
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb, metapb, tipb,
 };
@@ -1069,6 +1069,7 @@ impl MockCluster {
       slow_score: state.slow_score.max(1),
       rtt_us: 0,
       usage: RpcUsage::default(),
+      next_range: None,
     }
   }
 }
@@ -1585,7 +1586,41 @@ impl KvClient for MockTiKvClient {
         store_id,
       });
     }
-    Ok(self.cluster.run_plan(&req))
+    let mut batch = self.cluster.run_plan(&req);
+    if req.paging_size > 0
+      && req.task_li.len() == 1
+      && let Some(task) = req.task_li.first()
+    {
+      // One page at a time. Rows carry opaque logical handles; the covered
+      // range ends at the packed handle of the page's last row so the next
+      // request resumes strictly after it.
+      let start = self
+        .keyspace
+        .strip_key(&task.range.start)
+        .unwrap_or(&task.range.start);
+      if let Some(index) = batch
+        .row_li
+        .iter()
+        .position(|row| !row.handle.is_empty() && row.handle.as_slice() == start)
+      {
+        batch.row_li.drain(..=index);
+      }
+      let keep = usize::try_from(req.paging_size).unwrap_or(usize::MAX);
+      if batch.row_li.len() > keep
+        && let Some(last) = keep
+          .checked_sub(1)
+          .and_then(|index| batch.row_li.get(index))
+          .map(|row| row.handle.clone())
+        && !last.is_empty()
+      {
+        batch.row_li.truncate(keep);
+        batch.next_range = Some(coprocessor::KeyRange {
+          start: task.range.start.clone(),
+          end: self.keyspace.pack_key(&last),
+        });
+      }
+    }
+    Ok(batch)
   }
 
   async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {

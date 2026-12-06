@@ -655,6 +655,68 @@ fn mod_uses_the_wider_operand_type() -> TestResult {
 }
 
 #[test]
+fn copr_stream_fetches_pages_on_demand_and_stops_early() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let row_li = (0..5)
+      .map(|index| {
+        CoprRow::new(
+          format!("k{index}").into_bytes(),
+          vec![CoprValue::Int(index)],
+        )
+      })
+      .collect();
+    cluster.seed_table(4096, row_li);
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(4096, Vec::new());
+    let opt = CoprOpt {
+      paging_size: 2,
+      ..CoprOpt::new()
+    };
+
+    let mut stream = copr.open_stream(run(&plan, opt));
+    let mut value_li = Vec::new();
+    let mut page_cnt = 0;
+    while let Some(page) = stream
+      .next_page(TimeoutBudget::empty(), Instant::now())
+      .await?
+    {
+      assert!(!page.row_li.is_empty(), "a paged stream must make progress");
+      if page.next_range.is_some() {
+        assert_eq!(page.row_li.len(), 2);
+      }
+      value_li.extend(
+        page
+          .row_li
+          .into_iter()
+          .filter_map(|row| row.col_li.first().and_then(CoprValue::as_i64)),
+      );
+      page_cnt += 1;
+    }
+    assert_eq!(value_li, vec![0, 1, 2, 3, 4]);
+    // The ramp doubles the page size after a continuation, so the first page
+    // holds two rows and the second page drains the remaining three.
+    assert_eq!(page_cnt, 2);
+    assert_eq!(cluster.copr_call_li().len(), 2);
+
+    // Pulling one page issues exactly one RPC, so an upstream LIMIT can stop
+    // before the remaining pages are ever requested.
+    let before = cluster.copr_call_li().len();
+    let mut stream = copr.open_stream(run(&plan, opt));
+    let page = stream
+      .next_page(TimeoutBudget::empty(), Instant::now())
+      .await?
+      .ok_or(anydb_kv::KvError::Coprocessor("missing first page"))?;
+    assert_eq!(page.row_li.len(), 2);
+    assert_eq!(cluster.copr_call_li().len() - before, 1);
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn field_type_maps_stage_one_extended_types() {
   let shape = |kind| {
     let field = anydb_kv::field_type(kind);

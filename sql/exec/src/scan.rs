@@ -25,8 +25,8 @@ use anydb_index::{
   EXPR_MAGIC, Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into,
 };
 use anydb_kv::{
-  CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KeyspaceCodec, KvBackend,
-  LocalRegionCache, PagingRamp, ReadMode, decode_select, field_type,
+  CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan, KeyspaceCodec, KvBackend,
+  LocalRegionCache, ReadMode, decode_select, field_type,
 };
 use anydb_kv_proto::tipb::FieldType;
 use anydb_plan::SystemColumn;

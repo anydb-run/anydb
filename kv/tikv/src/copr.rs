@@ -11,8 +11,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_base::{SqlDecimal, SqlType, TimeoutBudget};
 use anydb_expr::{
-  BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, TiKvPushdownPolicy, UnaryOp,
-  is_tikv_pushable,
+  BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp, is_tikv_pushable,
 };
 use anydb_flow::AdaptiveWindow;
 use anydb_kv_proto::{
@@ -212,6 +211,8 @@ pub struct CoprBatch {
   pub rtt_us: u64,
   /// Billing counters folded from every response of this batch.
   pub usage: RpcUsage,
+  /// Remaining range the next single-page request must cover.
+  pub next_range: Option<coprocessor::KeyRange>,
 }
 
 /// Options of one coprocessor execution.
@@ -2073,6 +2074,7 @@ impl CoprDispatch<'_> {
       cache_if_match_version: self.opt.cache_if_match_version,
       req_type: self.opt.req_type,
       single_region,
+      single_page: false,
       read_mode: self.opt.read_mode,
       busy_threshold_ms: self.opt.busy_threshold_ms,
       not_fill_cache: self.opt.not_fill_cache,
@@ -2176,17 +2178,17 @@ impl<B: KvClient + 'static> CoprClient<B> {
       slow_score: 1,
       rtt_us: 0,
       usage: RpcUsage::default(),
+      next_range: None,
     };
     let mut cursor = range.start.clone();
     while cursor < range.end {
       let route_li = self.covered_route_li(&cursor, &range.end).await?;
-      let Some(next) = route_li.last().map(|route| route.end.clone()) else {
+      let Some(chunk_end) = route_li.last().map(|route| route.end.clone()) else {
         return Err(KvError::Coprocessor("no region covers the request range"));
       };
-      if next <= cursor {
+      if chunk_end <= cursor {
         break;
       }
-      cursor = next;
       out.region_cnt = out.region_cnt.saturating_add(route_li.len());
       self
         .dispatch_route_li(
@@ -2203,6 +2205,17 @@ impl<B: KvClient + 'static> CoprClient<B> {
           &mut out,
         )
         .await?;
+      // A paged backend reports how far it advanced; honour it before moving
+      // to the next region so no page is dropped.
+      match out.next_range.take() {
+        Some(next)
+          if next.end.as_slice() > cursor.as_slice()
+            && next.end.as_slice() <= chunk_end.as_slice() =>
+        {
+          cursor = next.end;
+        }
+        _ => cursor = chunk_end,
+      }
     }
     Ok(out)
   }
@@ -2228,7 +2241,13 @@ impl<B: KvClient + 'static> CoprClient<B> {
           batch.rtt_us,
         );
         out.paging_size = paging_size;
+        let has_more = batch.next_range.is_some();
         merge(out, batch);
+        // A paged backend stopped inside this region; let the caller resume
+        // from the reported range before dispatching another region.
+        if has_more {
+          return Ok(());
+        }
       }
       return Ok(());
     }
@@ -2302,6 +2321,43 @@ impl<B: KvClient + 'static> CoprClient<B> {
     Ok(())
   }
 
+  /// Opens a lazy page stream over `run`'s range.
+  ///
+  /// Nothing is dispatched until the first [`CoprStream::next_page`] call; the
+  /// stream keeps its own [`PagingRamp`] so one page is fetched per demand.
+  pub fn open_stream(&self, run: CoprRun<'_>) -> CoprStream<B> {
+    let plan = run.plan;
+    let opt = run.opt;
+    let out_field_li = if run.out_field_li.is_empty() {
+      plan.out_field_li()
+    } else {
+      run.out_field_li.clone()
+    };
+    let range = self.backend.keyspace().pack_range(run.begin, run.end);
+    let dag_data = if self.backend.uses_encoded_plan() {
+      plan.to_dag_request().encode_to_vec()
+    } else {
+      Vec::new()
+    };
+    let size = if plan.disables_paging() || opt.paging_size == 0 {
+      0
+    } else {
+      opt.paging_size.min(MAX_PAGING_SIZE)
+    };
+    CoprStream {
+      backend: Rc::clone(&self.backend),
+      plan: plan.clone(),
+      opt,
+      dag_data,
+      out_field_li,
+      start_ts: run.start_ts,
+      cursor: range.start.clone(),
+      range,
+      ramp: PagingRamp::new(size, MAX_PAGING_SIZE),
+      done: false,
+    }
+  }
+
   /// Dispatches a native `REQ_TYPE_ANALYZE` statistics request across matching regions.
   pub async fn execute_analyze(&self, run: AnalyzeRun<'_>) -> KvResult<CoprBatch> {
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
@@ -2329,6 +2385,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         cache_if_match_version: 0,
         req_type: REQ_TYPE_ANALYZE,
         single_region,
+        single_page: false,
         read_mode: ReadMode::Leader,
         busy_threshold_ms: 0,
         not_fill_cache: true,
@@ -2343,6 +2400,124 @@ impl<B: KvClient + 'static> CoprClient<B> {
       }
     }
     out.ok_or(KvError::Coprocessor("no region covers the analyze range"))
+  }
+}
+
+/// Lazy page stream over one logical coprocessor range.
+///
+/// Each [`Self::next_page`] dispatches at most one backend page and advances
+/// the cursor by the covered range reported by the backend, so a caller that
+/// stops early never materialises the whole table. The page size grows
+/// geometrically through [`PagingRamp`] while the plan allows paging.
+pub struct CoprStream<B> {
+  backend: Rc<B>,
+  plan: DagPlan,
+  opt: CoprOpt,
+  dag_data: Vec<u8>,
+  out_field_li: Vec<FieldType>,
+  start_ts: u64,
+  range: coprocessor::KeyRange,
+  cursor: Vec<u8>,
+  ramp: PagingRamp,
+  done: bool,
+}
+
+impl<B: KvClient + 'static> CoprStream<B> {
+  /// Pulls the next page, or `None` once the whole range was consumed.
+  pub async fn next_page(
+    &mut self,
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<Option<CoprBatch>> {
+    if self.done || self.cursor.as_slice() >= self.range.end.as_slice() {
+      return Ok(None);
+    }
+    let route_li = self.route_chunk(&self.cursor, &self.range.end).await?;
+    let Some(route) = route_li.first().cloned() else {
+      return Err(KvError::Coprocessor("no region covers the request range"));
+    };
+    let window = self.backend.window(route.store_id);
+    let paging_size = if self.plan.disables_paging() || self.opt.paging_size == 0 {
+      0
+    } else {
+      self.ramp.size().max(1).min(window.paging_size() as u64)
+    };
+    let req = CoprReq {
+      dag_data: self.dag_data.clone(),
+      out_field_li: self.out_field_li.clone(),
+      task_li: vec![task_from(&route)],
+      plan: self.plan.clone(),
+      start_ts: self.start_ts,
+      paging_size,
+      is_cache_enabled: self.opt.is_cache_enabled,
+      cache_if_match_version: self.opt.cache_if_match_version,
+      req_type: self.opt.req_type,
+      single_region: true,
+      single_page: true,
+      read_mode: self.opt.read_mode,
+      busy_threshold_ms: self.opt.busy_threshold_ms,
+      not_fill_cache: self.opt.not_fill_cache,
+      request_source: LocalHipStr::from(self.opt.request_source),
+      budget,
+      now,
+    };
+    let batch = self.backend.coprocessor(req).await?;
+    window.record_feedback(
+      None,
+      u32::try_from(batch.slow_score.max(1)).unwrap_or(1),
+      batch.rtt_us,
+    );
+    let route_end = route.end;
+    let covered_end = batch
+      .next_range
+      .as_ref()
+      .map(|next| next.end.clone())
+      .filter(|end| {
+        end.as_slice() > self.cursor.as_slice()
+          && (route_end.is_empty() || end.as_slice() < route_end.as_slice())
+      });
+    match covered_end {
+      Some(end) => {
+        self.cursor = end;
+        if paging_size != 0 {
+          let _ = self.ramp.grow();
+        }
+      }
+      None if route_end.as_slice() > self.cursor.as_slice() => self.cursor = route_end,
+      None => {
+        self.done = true;
+        self.cursor = self.range.end.clone();
+      }
+    }
+    if self.cursor.as_slice() >= self.range.end.as_slice() {
+      self.done = true;
+    }
+    Ok(Some(batch))
+  }
+
+  /// Resolves the contiguous covered prefix of `[start, end)` in one chunk.
+  async fn route_chunk(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<Route>> {
+    let mut route_li = self.backend.route(start, end);
+    if route_li
+      .first()
+      .is_none_or(|route| route.start.as_slice() != start)
+    {
+      self.backend.warm_range(start, end).await?;
+      route_li = self.backend.route(start, end);
+    }
+    let mut out = Vec::new();
+    let mut cursor = start.to_vec();
+    for route in route_li {
+      if route.start.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.end.clone();
+      out.push(route);
+      if out.len() >= COPR_CHUNK_REGION_CNT {
+        break;
+      }
+    }
+    Ok(out)
   }
 }
 
@@ -2367,17 +2542,9 @@ fn merge(out: &mut CoprBatch, batch: CoprBatch) {
   out.slow_score = out.slow_score.max(batch.slow_score);
   out.rtt_us = out.rtt_us.max(batch.rtt_us);
   out.usage.add(batch.usage);
-}
-
-/// Reports the pushdown policy of one expression subtree.
-#[inline]
-pub fn pushdown_policy(
-  ir: &ExprIr<'_>,
-  root: ExprId,
-  schema: &SchemaHint<'_>,
-  policy: EvalPolicy,
-) -> TiKvPushdownPolicy {
-  is_tikv_pushable(ir, root, schema, policy)
+  if batch.next_range.is_some() {
+    out.next_range = batch.next_range;
+  }
 }
 
 /// Decodes one `tipb::SelectResponse` into typed rows.
