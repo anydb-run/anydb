@@ -274,7 +274,7 @@ impl MockCluster {
     keyspace.insert(
       String::from("anydb"),
       KeyspaceMeta {
-        id: 1,
+        id: Some(1),
         name: String::from("anydb"),
         state: KeyspaceState::Enabled as i32,
         created_at: 0,
@@ -334,7 +334,7 @@ impl MockCluster {
     let id = state.next_keyspace_id;
     state.next_keyspace_id += 1;
     let meta = KeyspaceMeta {
-      id,
+      id: Some(id),
       name: name.to_owned(),
       state: KeyspaceState::Enabled as i32,
       created_at: 0,
@@ -362,7 +362,10 @@ impl MockCluster {
     if meta.state != KeyspaceState::Enabled as i32 {
       return Err(KvError::InvalidKeyspace("keyspace is not enabled"));
     }
-    Ok(KeyspaceCodec::new(KeyspaceId::new(meta.id)?, &meta.name))
+    let id = meta
+      .id
+      .ok_or(KvError::InvalidKeyspace("keyspace id is missing"))?;
+    Ok(KeyspaceCodec::new(KeyspaceId::new(id)?, &meta.name))
   }
 
   /// Resolves (and optionally creates) every slot in `layout`.
@@ -1214,7 +1217,7 @@ impl CdcSource for MockCluster {
           key: change.key.clone(),
           value,
           old_value: change.old.clone().unwrap_or_default(),
-          expire_ts_unix_secs: 0,
+          expire_ts_unix_sec: 0,
           txn_source: commit.txn_source,
           generation: 0,
         });

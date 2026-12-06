@@ -436,7 +436,7 @@ impl PdClient {
   ) -> KvResult<Vec<pdpb::PdRegion>> {
     let req = pdpb::BatchScanRegionsRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      need_buckets: true,
+      need_bucket: true,
       range_li: vec![pdpb::PdKeyRange {
         start_key: start.to_vec(),
         end_key: end.to_vec(),
@@ -465,7 +465,7 @@ impl PdClient {
   ) -> KvResult<Vec<pdpb::PdRegion>> {
     let req = pdpb::BatchScanRegionsRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      need_buckets: true,
+      need_bucket: true,
       range_li: range_li
         .iter()
         .map(|(start, end)| pdpb::PdKeyRange {
@@ -494,7 +494,7 @@ impl PdClient {
     let req = pdpb::GetRegionRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
       region_key: key.to_vec(),
-      need_buckets: true,
+      need_bucket: true,
     };
     let resp: pdpb::GetRegionResponse = self
       .channel()
@@ -511,7 +511,7 @@ impl PdClient {
       leader: resp.leader,
       down_peer_li: Vec::new(),
       pending_peer_li: Vec::new(),
-      buckets: resp.buckets,
+      bucket: resp.bucket,
     }))
   }
 
@@ -538,7 +538,7 @@ impl PdClient {
   pub async fn get_all_store(&self) -> KvResult<Vec<Store>> {
     let req = pdpb::GetAllStoresRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      exclude_tombstone_stores: true,
+      exclude_tombstone_store: true,
     };
     let resp: pdpb::GetAllStoresResponse = self
       .channel()
@@ -655,7 +655,9 @@ impl GcPd for PdClient {
   async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
     let req = pdpb::GetGcStateRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      keyspace_scope: Some(pdpb::KeyspaceScope {
+        keyspace_id: Some(keyspace_id),
+      }),
     };
     let resp: pdpb::GetGcStateResponse = self
       .channel()
@@ -680,7 +682,9 @@ impl GcPd for PdClient {
   ) -> KvResult<TxnSafePointAdvance> {
     let req = pdpb::AdvanceTxnSafePointRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      keyspace_scope: Some(pdpb::KeyspaceScope {
+        keyspace_id: Some(keyspace_id),
+      }),
       target,
     };
     let resp: pdpb::AdvanceTxnSafePointResponse = self
@@ -714,7 +718,9 @@ impl GcPd for PdClient {
     }
     let req = pdpb::SetGcBarrierRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      keyspace_scope: Some(pdpb::KeyspaceScope {
+        keyspace_id: Some(keyspace_id),
+      }),
       barrier_id: barrier_id.to_owned(),
       barrier_ts,
       ttl_second,
@@ -741,7 +747,9 @@ impl GcPd for PdClient {
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<GcBarrier> {
     let req = pdpb::DeleteGcBarrierRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
-      keyspace_scope: Some(pdpb::KeyspaceScope { keyspace_id }),
+      keyspace_scope: Some(pdpb::KeyspaceScope {
+        keyspace_id: Some(keyspace_id),
+      }),
       barrier_id: barrier_id.to_owned(),
     };
     let resp: pdpb::DeleteGcBarrierResponse = self

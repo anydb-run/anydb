@@ -112,7 +112,7 @@ pub struct EventRow {
   pub old_value: Vec<u8>,
   /// Absolute expiry in Unix seconds for raw KV.
   #[prost(uint64, tag = "8")]
-  pub expire_ts_unix_secs: u64,
+  pub expire_ts_unix_sec: u64,
   /// Source of the row.
   #[prost(uint64, tag = "9")]
   pub txn_source: u64,

@@ -439,7 +439,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
       ks_map.insert(
         String::from("prod_sys"),
         KeyspaceMeta {
-          id: 10,
+          id: Some(10),
           name: String::from("prod_sys"),
           state: KeyspaceState::Enabled as i32,
           created_at: 0,
@@ -450,7 +450,7 @@ fn resolve_layout_over_grpc_pd_channel_respects_auto_create_false() -> TestResul
       ks_map.insert(
         String::from("prod_pg"),
         KeyspaceMeta {
-          id: 11,
+          id: Some(11),
           name: String::from("prod_pg"),
           state: KeyspaceState::Enabled as i32,
           created_at: 0,

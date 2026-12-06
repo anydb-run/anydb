@@ -346,3 +346,24 @@ fn assertion_failed_maps_to_conflict() {
   };
   assert!(matches!(TiKvClient::key_error(error), KvError::Conflict));
 }
+
+#[test]
+fn retryable_key_error_maps_to_conflict() {
+  let error = kvrpcpb::KeyError {
+    retryable: String::from("lock wait timeout"),
+    ..Default::default()
+  };
+  assert!(matches!(TiKvClient::key_error(error), KvError::Conflict));
+}
+
+#[test]
+fn abort_key_error_maps_to_region_error() {
+  let error = kvrpcpb::KeyError {
+    abort: String::from("region unavailable"),
+    ..Default::default()
+  };
+  assert!(matches!(
+    TiKvClient::key_error(error),
+    KvError::RegionError("tikv aborted the request")
+  ));
+}

@@ -42,22 +42,12 @@ pub mod path {
     pub const KV_CHECK_SECONDARY_LOCKS: &str = "/tikvpb.Tikv/KvCheckSecondaryLocks";
     /// Commit.
     pub const KV_COMMIT: &str = "/tikvpb.Tikv/KvCommit";
-    /// Cleanup.
-    pub const KV_CLEANUP: &str = "/tikvpb.Tikv/KvCleanup";
     /// Batch read.
     pub const KV_BATCH_GET: &str = "/tikvpb.Tikv/KvBatchGet";
     /// Batch rollback.
     pub const KV_BATCH_ROLLBACK: &str = "/tikvpb.Tikv/KvBatchRollback";
-    /// Lock scan.
-    pub const KV_SCAN_LOCK: &str = "/tikvpb.Tikv/KvScanLock";
     /// Lock resolution.
     pub const KV_RESOLVE_LOCK: &str = "/tikvpb.Tikv/KvResolveLock";
-    /// Range deletion.
-    pub const KV_DELETE_RANGE: &str = "/tikvpb.Tikv/KvDeleteRange";
-    /// Flashback phase one.
-    pub const KV_PREPARE_FLASHBACK_TO_VERSION: &str = "/tikvpb.Tikv/KvPrepareFlashbackToVersion";
-    /// Flashback phase two.
-    pub const KV_FLASHBACK_TO_VERSION: &str = "/tikvpb.Tikv/KvFlashbackToVersion";
     /// Pipelined flush.
     pub const KV_FLUSH: &str = "/tikvpb.Tikv/KvFlush";
     /// Buffer batch read.
@@ -70,10 +60,6 @@ pub mod path {
     pub const BATCH_COMMANDS: &str = "/tikvpb.Tikv/BatchCommands";
     /// Store safe timestamp.
     pub const GET_STORE_SAFE_TS: &str = "/tikvpb.Tikv/GetStoreSafeTS";
-    /// Store health feedback.
-    pub const GET_HEALTH_FEEDBACK: &str = "/tikvpb.Tikv/GetHealthFeedback";
-    /// Transaction status broadcast.
-    pub const BROADCAST_TXN_STATUS: &str = "/tikvpb.Tikv/BroadcastTxnStatus";
   }
 
   /// Methods of `pdpb.PD`.
@@ -88,38 +74,22 @@ pub mod path {
     pub const GET_ALL_STORES: &str = "/pdpb.PD/GetAllStores";
     /// Region by key.
     pub const GET_REGION: &str = "/pdpb.PD/GetRegion";
-    /// Region by identifier.
-    pub const GET_REGION_BY_ID: &str = "/pdpb.PD/GetRegionByID";
-    /// Ordered region scan.
-    pub const SCAN_REGIONS: &str = "/pdpb.PD/ScanRegions";
     /// Batch region scan.
     pub const BATCH_SCAN_REGIONS: &str = "/pdpb.PD/BatchScanRegions";
-    /// Minimum cluster timestamp.
-    pub const GET_MIN_TS: &str = "/pdpb.PD/GetMinTS";
     /// GC state of one keyspace.
     pub const GET_GC_STATE: &str = "/pdpb.PD/GetGCState";
     /// Install or replace one GC barrier.
     pub const SET_GC_BARRIER: &str = "/pdpb.PD/SetGCBarrier";
     /// Remove one GC barrier.
     pub const DELETE_GC_BARRIER: &str = "/pdpb.PD/DeleteGCBarrier";
-    /// Advance the GC safe point of a keyspace.
-    pub const ADVANCE_GC_SAFE_POINT: &str = "/pdpb.PD/AdvanceGCSafePoint";
     /// Advance the transaction safe point of a keyspace.
     pub const ADVANCE_TXN_SAFE_POINT: &str = "/pdpb.PD/AdvanceTxnSafePoint";
-    /// GC state of every keyspace.
-    pub const GET_ALL_KEYSPACES_GC_STATES: &str = "/pdpb.PD/GetAllKeyspacesGCStates";
   }
 
   /// Methods of the independent `keyspacepb.Keyspace` service.
   pub mod keyspace {
     /// Load one keyspace.
     pub const LOAD_KEYSPACE: &str = "/keyspacepb.Keyspace/LoadKeyspace";
-    /// Watch keyspace metadata.
-    pub const WATCH_KEYSPACES: &str = "/keyspacepb.Keyspace/WatchKeyspaces";
-    /// Change a keyspace state.
-    pub const UPDATE_KEYSPACE_STATE: &str = "/keyspacepb.Keyspace/UpdateKeyspaceState";
-    /// Page through keyspaces.
-    pub const GET_ALL_KEYSPACES: &str = "/keyspacepb.Keyspace/GetAllKeyspaces";
   }
 
   /// Methods of `cdcpb.ChangeData`.

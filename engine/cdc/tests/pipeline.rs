@@ -405,7 +405,7 @@ impl CdcSource for ColdSource {
       key: self.keyspace.pack_key(b"row"),
       value: b"v2".to_vec(),
       old_value: Vec::new(),
-      expire_ts_unix_secs: 0,
+      expire_ts_unix_sec: 0,
       txn_source: 0,
       generation: 0,
     };

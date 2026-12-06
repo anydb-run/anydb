@@ -215,9 +215,10 @@ impl KeyspaceCodec {
       busy_threshold_ms: cfg.busy_threshold_ms,
       resource_control_context: Some(Box::new(resource_control)),
       keyspace_id: self.id.get(),
-      buckets_version: cfg.bucket_version,
+      bucket_version: cfg.bucket_version,
       source_stmt: None,
       cluster_id: cfg.cluster_id,
+      txn_protocol_version: 0,
     })
   }
 }
@@ -292,7 +293,7 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
     // into storage that the control plane already fenced off.
     let name = format!("ks_{}", id.get());
     if let Some(meta) = source.load_keyspace(&name).await?
-      && meta.id == id.get()
+      && meta.id == Some(id.get())
     {
       return enabled_codec(&meta);
     }
@@ -337,7 +338,10 @@ fn enabled_codec(meta: &KeyspaceMeta) -> KvResult<KeyspaceCodec> {
   if meta.state != KeyspaceState::Enabled as i32 {
     return Err(KvError::InvalidKeyspace("keyspace is not enabled"));
   }
-  let id = KeyspaceId::new(meta.id)?;
+  let id = meta
+    .id
+    .ok_or(KvError::InvalidKeyspace("keyspace id is missing"))?;
+  let id = KeyspaceId::new(id)?;
   Ok(KeyspaceCodec::new(id, &meta.name))
 }
 

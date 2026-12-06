@@ -8,7 +8,8 @@ use anydb_kv_proto::{
     change_data_request::Request, event,
   },
   keyspacepb::{KeyspaceMeta, KeyspaceState},
-  kvrpcpb::{ApiVersion, Context},
+  kvrpcpb::{ApiVersion, Context, KeyError, LockInfo},
+  pdpb::KeyspaceScope,
   tipb::{
     AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ByItem, ColumnInfo, DagRequest,
     TopN,
@@ -25,6 +26,8 @@ struct ContextTag {
   api_version: i32,
   #[prost(uint32, tag = "32")]
   keyspace_id: u32,
+  #[prost(uint32, tag = "39")]
+  txn_protocol_version: u32,
 }
 
 /// Mirror of the `TopN.partition_by` field.
@@ -69,7 +72,7 @@ struct AnalyzeReqTag {
   #[prost(uint64, tag = "2")]
   start_ts_fallback: u64,
   #[prost(uint64, tag = "3")]
-  flags: u64,
+  flag: u64,
   #[prost(int64, tag = "4")]
   time_zone_offset: i64,
   #[prost(message, optional, tag = "5")]
@@ -143,6 +146,7 @@ fn context_tag_round_trip() -> Result<(), prost::DecodeError> {
     max_execution_duration_ms: 4321,
     api_version: ApiVersion::V2 as i32,
     keyspace_id: 42,
+    txn_protocol_version: 2,
     ..Context::default()
   };
   let raw = ctx.encode_to_vec();
@@ -150,11 +154,13 @@ fn context_tag_round_trip() -> Result<(), prost::DecodeError> {
   assert_eq!(tag.max_execution_duration_ms, 4321);
   assert_eq!(tag.api_version, ApiVersion::V2 as i32);
   assert_eq!(tag.keyspace_id, 42);
+  assert_eq!(tag.txn_protocol_version, 2);
 
   let back = Context::decode(tag.encode_to_vec().as_slice())?;
   assert_eq!(back.max_execution_duration_ms, 4321);
   assert_eq!(back.api_version, ApiVersion::V2 as i32);
   assert_eq!(back.keyspace_id, 42);
+  assert_eq!(back.txn_protocol_version, 2);
   Ok(())
 }
 
@@ -163,7 +169,7 @@ fn keyspace_meta_round_trip() -> Result<(), prost::DecodeError> {
   let mut config = BTreeMap::new();
   config.insert("gc_ttl".to_string(), "3600".to_string());
   let meta = KeyspaceMeta {
-    id: 7,
+    id: Some(7),
     name: "tenant".to_string(),
     state: KeyspaceState::Enabled as i32,
     created_at: 11,
@@ -235,7 +241,7 @@ fn cdc_event_error_uses_tag_five() -> Result<(), prost::DecodeError> {
 }
 
 #[test]
-fn analyze_type_discriminants_match_upstream() {
+fn analyze_type_discriminant_match_upstream() {
   assert_eq!(AnalyzeType::TypeIndex as i32, 0);
   assert_eq!(AnalyzeType::TypeColumn as i32, 1);
   assert_eq!(AnalyzeType::TypeCommonHandle as i32, 2);
@@ -245,7 +251,7 @@ fn analyze_type_discriminants_match_upstream() {
 }
 
 #[test]
-fn analyze_request_tags_round_trip() -> Result<(), prost::DecodeError> {
+fn analyze_request_tag_round_trip() -> Result<(), prost::DecodeError> {
   let col = AnalyzeColumnsReq {
     bucket_size: 256,
     sample_size: 10_000,
@@ -279,7 +285,7 @@ fn analyze_request_tags_round_trip() -> Result<(), prost::DecodeError> {
   let tag = AnalyzeReqTag::decode(req.encode_to_vec().as_slice())?;
   assert_eq!(tag.tp, AnalyzeType::TypeMixed as i32);
   assert_eq!(tag.start_ts_fallback, 88);
-  assert_eq!(tag.flags, 9);
+  assert_eq!(tag.flag, 9);
   assert_eq!(tag.time_zone_offset, -3600);
   assert_eq!(tag.idx_req, Some(idx.clone()));
   assert_eq!(tag.col_req, Some(col.clone()));
@@ -308,7 +314,7 @@ fn analyze_request_tags_round_trip() -> Result<(), prost::DecodeError> {
 }
 
 #[test]
-fn dag_request_encodes_zero_valued_proto2_optionals() -> Result<(), prost::DecodeError> {
+fn dag_request_encodes_zero_valued_proto2_optional() -> Result<(), prost::DecodeError> {
   let zeroed = DagRequest {
     time_zone_offset: Some(0),
     max_warning_count: Some(0),
@@ -328,5 +334,49 @@ fn dag_request_encodes_zero_valued_proto2_optionals() -> Result<(), prost::Decod
   assert_eq!(tag.max_warning_count, None);
   assert_eq!(tag.sql_mode, None);
   assert_eq!(tag.div_precision_increment, None);
+  Ok(())
+}
+
+#[test]
+fn key_error_shared_lock_and_message_tag_round_trip() -> Result<(), prost::DecodeError> {
+  let shared = LockInfo {
+    key: b"shared".to_vec(),
+    ..LockInfo::default()
+  };
+  let error = KeyError {
+    locked: Some(Box::new(LockInfo {
+      key: b"primary".to_vec(),
+      shared_lock_li: vec![shared],
+      ..LockInfo::default()
+    })),
+    retryable: "retry later".to_string(),
+    abort: "abort now".to_string(),
+    ..KeyError::default()
+  };
+  let back = KeyError::decode(error.encode_to_vec().as_slice())?;
+  assert_eq!(back, error);
+  Ok(())
+}
+
+#[test]
+fn keyspace_meta_zero_id_hits_the_wire() -> Result<(), prost::DecodeError> {
+  let meta = KeyspaceMeta {
+    id: Some(0),
+    ..KeyspaceMeta::default()
+  };
+  let raw = meta.encode_to_vec();
+  let back = KeyspaceMeta::decode(raw.as_slice())?;
+  assert_eq!(back.id, Some(0));
+  Ok(())
+}
+
+#[test]
+fn keyspace_scope_zero_id_hits_the_wire() -> Result<(), prost::DecodeError> {
+  let scope = KeyspaceScope {
+    keyspace_id: Some(0),
+  };
+  let raw = scope.encode_to_vec();
+  let back = KeyspaceScope::decode(raw.as_slice())?;
+  assert_eq!(back.keyspace_id, Some(0));
   Ok(())
 }
