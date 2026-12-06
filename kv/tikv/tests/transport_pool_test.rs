@@ -14,8 +14,8 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, MockCluster, ReadMode, RegionMeta,
-  TiKvClient, TiKvTransport, TxnCfg,
+  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, LocalRegionCache, MockCluster, ReadMode,
+  RegionMeta, TiKvClient, TiKvTransport, TxnCfg,
 };
 use anydb_kv_proto::{
   kvrpcpb::{BatchGetResponse, ExecDetailsV2, GetResponse, HealthFeedback, KvPair, TimeDetailV2},
@@ -350,7 +350,7 @@ struct RecordedRpc {
   ks_id: u32,
   physical_key: Vec<u8>,
 }
-fn region_covering_all_keyspaces() -> RegionMeta {
+fn region_covering_every_keyspace() -> RegionMeta {
   RegionMeta {
     id: 101,
     start_key: b"x".to_vec(),
@@ -376,6 +376,70 @@ fn region_covering_all_keyspaces() -> RegionMeta {
     bucket: None,
   }
 }
+
+/// Builds one routing metadata entry for a cache test.
+fn cache_region(id: u64, start: &[u8], end: &[u8]) -> RegionMeta {
+  RegionMeta {
+    id,
+    start_key: start.to_vec(),
+    end_key: end.to_vec(),
+    epoch: RegionEpoch {
+      conf_ver: 1,
+      version: 1,
+    },
+    leader: None,
+    peer_li: Vec::new(),
+    term: 0,
+    store_id: id,
+    bucket: None,
+  }
+}
+
+#[test]
+fn find_before_reports_a_cache_hole_instead_of_skipping_it() {
+  let mut cache = LocalRegionCache::new(8);
+  cache.insert(cache_region(1, b"a", b"m"));
+  cache.insert(cache_region(2, b"n", b"z"));
+  assert_eq!(cache.find_before(b"b").map(|meta| meta.id), Some(1));
+  // An exclusive upper bound equal to the region end is still covered.
+  assert_eq!(cache.find_before(b"m").map(|meta| meta.id), Some(1));
+  // [m, n) is not resident: returning region 1 would silently skip it.
+  assert!(cache.find_before(b"n").is_none());
+  cache.insert(cache_region(3, b"n", b""));
+  assert_eq!(cache.find_before(b"zzz").map(|meta| meta.id), Some(3));
+}
+
+#[test]
+fn descending_walk_visits_both_halves_after_a_split() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut cache = LocalRegionCache::new(16);
+    cluster.fill_cache(&mut cache);
+    let split = codec.pack_key(b"m");
+    assert!(cluster.split_region(&split).is_some());
+    cache.invalidate_range(b"", b"");
+    cluster.fill_cache(&mut cache);
+    let lower = codec.pack_key(b"");
+    let mut upper = codec.pack_key(b"zzz");
+    let mut id_li = Vec::new();
+    while lower.as_slice() < upper.as_slice() && id_li.len() <= 8 {
+      let Some(meta) = cache.find_before(&upper) else {
+        break;
+      };
+      assert!(meta.start_key.as_slice() < upper.as_slice());
+      assert!(meta.end_key.is_empty() || upper.as_slice() <= meta.end_key.as_slice());
+      id_li.push(meta.id);
+      upper = meta.start_key.clone().max(lower.clone());
+    }
+    id_li.dedup();
+    assert!(id_li.len() >= 2, "both split halves must be visited");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn shared_transport_multiplexes_keyspace_client_with_strict_prefix_and_usage_isolation()
 -> TestResult {
@@ -430,7 +494,7 @@ fn shared_transport_multiplexes_keyspace_client_with_strict_prefix_and_usage_iso
                 cmd: Some(batch_resp::Cmd::Get(GetResponse {
                   value: format!("val_{ks_id}").into_bytes(),
                   not_found: false,
-                  exec_details_v2: Some(Box::new(ExecDetailsV2 {
+                  exec_detail_v2: Some(Box::new(ExecDetailsV2 {
                     time_detail_v2: Some(TimeDetailV2 {
                       process_wall_time_ns: cpu_ns,
                       ..Default::default()
@@ -464,7 +528,7 @@ fn shared_transport_multiplexes_keyspace_client_with_strict_prefix_and_usage_iso
     transport
       .cache()
       .borrow_mut()
-      .insert(region_covering_all_keyspaces());
+      .insert(region_covering_every_keyspace());
 
     let slot_spec_li = [
       (KeyspaceSlot::Sys, 101_u32, "app_sys"),
@@ -671,7 +735,7 @@ fn warm_point_get_and_batch_point_get_share_one_region() -> TestResult {
     transport
       .cache()
       .borrow_mut()
-      .insert(region_covering_all_keyspaces());
+      .insert(region_covering_every_keyspace());
     let codec = MockCluster::new().codec("anydb")?;
     let client = TiKvClient::from_transport(transport, codec);
 

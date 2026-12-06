@@ -15,7 +15,8 @@ use std::{
 use anydb_kv_proto::{errorpb, metapb};
 use anydb_tuple::decode_memcmp;
 use hio::{
-  ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
+  JoinHandle, ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim,
+  unregister_reclaim,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -32,6 +33,48 @@ type WaiterLi<T> = Vec<oneshot::Sender<Result<T, &'static str>>>;
 
 /// In-flight lookup indexed by requested key.
 type PendingMap<T> = HashMap<Vec<u8>, WaiterLi<T>>;
+
+/// Aborts every task handle that was not consumed when the guard drops.
+///
+/// Async fan-out paths return early on `AlreadyCommitted`, a failed sibling or
+/// a cancelled caller; without the guard the remaining [`JoinHandle`]s are
+/// merely detached and their remote RPCs keep running for nobody.
+pub(crate) struct JoinGuard<T> {
+  handle_li: VecDeque<JoinHandle<T>>,
+}
+
+impl<T> JoinGuard<T> {
+  /// Creates an empty guard.
+  pub(crate) fn new() -> Self {
+    Self {
+      handle_li: VecDeque::new(),
+    }
+  }
+
+  /// Adds one spawned task to the guard.
+  pub(crate) fn push(&mut self, handle: JoinHandle<T>) {
+    self.handle_li.push_back(handle);
+  }
+
+  /// Takes the next task in spawn order, leaving the rest guarded.
+  pub(crate) fn next_handle(&mut self) -> Option<JoinHandle<T>> {
+    self.handle_li.pop_front()
+  }
+}
+
+impl<T> Drop for JoinGuard<T> {
+  fn drop(&mut self) {
+    for handle in self.handle_li.drain(..) {
+      handle.abort();
+    }
+  }
+}
+
+impl<T> Default for JoinGuard<T> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 /// Hottest regions kept resident per core.
 pub const DEFAULT_REGION_CAPACITY: usize = 1024;
@@ -296,7 +339,10 @@ impl LocalRegionCache {
   /// Region holding the largest key strictly below `key`.
   ///
   /// A descending scan walks one region at a time from the exclusive upper
-  /// bound, so it never needs the whole range resident at once.
+  /// bound, so it never needs the whole range resident at once. The resident
+  /// region with the largest start key may still end before `key`, which means
+  /// the interval `[end_key, key)` is not cached; returning it would silently
+  /// skip that interval, so a hole reports a miss and the caller refreshes it.
   pub fn find_before(&self, key: &[u8]) -> Option<Rc<RegionMeta>> {
     let mut state = self.state.borrow_mut();
     let found = state
@@ -304,8 +350,27 @@ impl LocalRegionCache {
       .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
       .next_back()
       .map(|(_, meta)| Rc::clone(meta))?;
-    state.touch(found.id);
-    Some(found)
+    if found.end_key.is_empty() || key <= found.end_key.as_slice() {
+      state.touch(found.id);
+      Some(found)
+    } else {
+      None
+    }
+  }
+
+  /// Resident region with the largest start key strictly below `key`,
+  /// regardless of where its interval ends.
+  ///
+  /// A descending walk uses its `end_key` as the start of the interval that
+  /// must be refreshed from PD when [`Self::find_before`] reports a hole.
+  pub(crate) fn nearest_before(&self, key: &[u8]) -> Option<Rc<RegionMeta>> {
+    self
+      .state
+      .borrow()
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+      .next_back()
+      .map(|(_, meta)| Rc::clone(meta))
   }
 
   /// Region with the given identifier.

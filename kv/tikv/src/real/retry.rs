@@ -25,7 +25,7 @@ use crate::{
     CommitResp, KvClient, PrewriteReq, RollbackReq,
   },
   error::{KvError, KvResult, LockedKey},
-  region::{LocalRegionCache, RegionMeta, recover_region_error},
+  region::{JoinGuard, LocalRegionCache, RegionMeta, recover_region_error},
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
 };
@@ -317,7 +317,7 @@ impl TiKvClient {
       self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
       self.record_write(
         req.request_source.as_deref(),
-        resp.exec_details_v2.as_deref(),
+        resp.exec_detail_v2.as_deref(),
       );
       return Ok(PrewriteRegionOutcome::Done {
         min_commit_ts: resp.min_commit_ts,
@@ -393,7 +393,7 @@ impl TiKvClient {
     self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
     self.record_write(
       req.request_source.as_deref(),
-      resp.exec_details_v2.as_deref(),
+      resp.exec_detail_v2.as_deref(),
     );
     Ok(())
   }
@@ -484,7 +484,7 @@ impl TiKvClient {
         }
         failure
       } else {
-        let mut handle_li = Vec::with_capacity(secondary_group.len());
+        let mut handle_li = JoinGuard::new();
         let mut result_li = Vec::with_capacity(secondary_group.len());
         for (meta, key_li) in secondary_group {
           let client = self.clone();
@@ -493,23 +493,28 @@ impl TiKvClient {
           let spawn_meta = Rc::clone(&meta);
           let spawn_key_li = key_li.clone();
           let spawn_task = task.clone();
+          let spawn_sent_li = sent_li.clone();
           match try_spawn_local_in(OLTP_GROUP, async move {
-            client
-              .commit_region(&spawn_meta, spawn_key_li, &spawn_task)
-              .await
+            (
+              spawn_sent_li,
+              client
+                .commit_region(&spawn_meta, spawn_key_li, &spawn_task)
+                .await,
+            )
           }) {
-            Ok(handle) => handle_li.push((sent_li, handle)),
+            Ok(handle) => handle_li.push(handle),
             Err(_) => {
               result_li.push((sent_li, self.commit_region(&meta, key_li, &req).await));
             }
           }
         }
-        for (sent_li, handle) in handle_li {
+        // A failed secondary surfaces immediately; the guard aborts the rest.
+        while let Some(handle) = handle_li.next_handle() {
           let result = match handle.await {
-            Ok(result) => result,
-            Err(_) => Err(KvError::RegionError("commit task failed")),
+            Ok(completed) => completed,
+            Err(_) => (Vec::new(), Err(KvError::RegionError("commit task failed"))),
           };
-          result_li.push((sent_li, result));
+          result_li.push(result);
         }
         let mut failure = None;
         for (sent_li, result) in result_li {

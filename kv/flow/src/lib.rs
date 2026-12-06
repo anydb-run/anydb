@@ -4,8 +4,8 @@
 //! Every primitive is built on `hio`: concurrency accounting uses
 //! [`hio::sync::Semaphore`], cancellation uses [`hio::sync::AbortToken`], and
 //! deadlines use [`hio::time::timeout_at`]. This crate adds the domain policy
-//! on top: an AIMD window damped by TiKV `HealthFeedback`, platform-agnostic
-//! retry classification, and the [`with_budget`] timeout/cancel combinator.
+//! on top: an AIMD window damped by TiKV `HealthFeedback` and platform-agnostic
+//! retry classification with budget-aware timeout and cancellation.
 
 mod error;
 mod retry;
@@ -14,5 +14,4 @@ mod window;
 
 pub use error::FlowError;
 pub use retry::{RetryBackoff, RetryCfg, RetryClass, RetryFailure, run_with_retry};
-pub use stream::with_budget;
 pub use window::{AdaptiveWindow, WindowCfg};

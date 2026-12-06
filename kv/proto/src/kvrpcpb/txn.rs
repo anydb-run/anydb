@@ -41,7 +41,7 @@ pub struct GetResponse {
   pub not_found: bool,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "6")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Scan a key range at a snapshot.
@@ -185,7 +185,7 @@ pub struct PrewriteResponse {
   pub one_pc_commit_ts: u64,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "5")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Lock a set of keys before writing them.
@@ -269,7 +269,7 @@ pub struct PessimisticLockResponse {
   pub not_found_li: Vec<bool>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "7")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
   /// Per-key results in force-lock mode.
   #[prost(message, repeated, tag = "8")]
   pub result_li: Vec<PessimisticLockKeyResult>,
@@ -303,7 +303,7 @@ pub struct PessimisticRollbackResponse {
   pub error_li: Vec<KeyError>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "3")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Refresh the TTL of a large transaction.
@@ -343,7 +343,7 @@ pub struct TxnHeartBeatResponse {
   pub lock_ttl: u64,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "4")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Ask the server to resolve a transaction's status.
@@ -404,7 +404,7 @@ pub struct CheckTxnStatusResponse {
   pub lock_info: Option<LockInfo>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "7")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Check the locks of an async commit transaction's secondaries.
@@ -438,7 +438,7 @@ pub struct CheckSecondaryLocksResponse {
   pub commit_ts: u64,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "5")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Second phase of a two-phase commit.
@@ -481,7 +481,7 @@ pub struct CommitResponse {
   pub commit_version: u64,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "4")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Read several keys at a snapshot.
@@ -509,7 +509,7 @@ pub struct BatchGetResponse {
   pub pair_li: Vec<KvPair>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "4")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
   /// Key level error covering the whole batch.
   #[prost(message, optional, boxed, tag = "5")]
   pub error: Option<Box<KeyError>>,
@@ -543,7 +543,7 @@ pub struct BatchRollbackResponse {
   pub error: Option<Box<KeyError>>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "3")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Resolve all locks of one or more transactions.
@@ -594,7 +594,7 @@ pub struct ResolveLockResponse {
   pub error: Option<Box<KeyError>>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "3")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Destroy a range without replicating the data deletion.
@@ -662,7 +662,7 @@ pub struct FlushResponse {
   pub error_li: Vec<KeyError>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "3")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Read data flushed by the same pipelined transaction.
@@ -693,7 +693,7 @@ pub struct BufferBatchGetResponse {
   pub pair_li: Vec<KvPair>,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "4")]
-  pub exec_details_v2: Option<Box<ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
 /// Store health signal attached to batch responses.

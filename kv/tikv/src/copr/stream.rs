@@ -38,13 +38,27 @@ impl<B: KvClient + 'static> CoprStream<B> {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<Option<CoprBatch>> {
-    if self.done || self.cursor.as_slice() >= self.range.end.as_slice() {
+    let desc = self.plan.root.is_desc_index_scan();
+    let exhausted = if desc {
+      self.cursor.as_slice() <= self.range.start.as_slice()
+    } else {
+      self.cursor.as_slice() >= self.range.end.as_slice()
+    };
+    if self.done || exhausted {
       return Ok(None);
     }
-    let route_li = self.route_chunk(&self.cursor, &self.range.end).await?;
+    let route_li = if desc {
+      self
+        .route_chunk_reverse(&self.cursor, &self.range.start)
+        .await?
+    } else {
+      self.route_chunk(&self.cursor, &self.range.end).await?
+    };
     let Some(route) = route_li.first().cloned() else {
       return Err(KvError::Coprocessor("no region covers the request range"));
     };
+    let route_start = route.start.clone();
+    let route_end = route.end.clone();
     let window = self.backend.window(route.store_id);
     let paging_size = if self.plan.disables_paging() || self.opt.paging_size == 0 {
       0
@@ -71,8 +85,36 @@ impl<B: KvClient + 'static> CoprStream<B> {
       now,
     };
     let batch = self.backend.coprocessor(req).await?;
-    window.record_feedback(None, 1, batch.rtt_us);
-    let route_end = route.end;
+    if desc {
+      // A descending backend reports the remaining upper bound through
+      // `next_range.start`; an equal bound means a split must be re-routed
+      // before the cursor can move below the region.
+      let covered_start = batch
+        .next_range
+        .as_ref()
+        .map(|next| next.start.clone())
+        .filter(|start| {
+          start.as_slice() <= self.cursor.as_slice()
+            && start.as_slice() >= self.range.start.as_slice()
+        });
+      match covered_start {
+        Some(start) => {
+          self.cursor = start;
+          if paging_size != 0 {
+            let _ = self.ramp.grow();
+          }
+        }
+        None if route_start.as_slice() > self.range.start.as_slice() => self.cursor = route_start,
+        None => {
+          self.done = true;
+          self.cursor = self.range.start.clone();
+        }
+      }
+      if self.cursor.as_slice() <= self.range.start.as_slice() {
+        self.done = true;
+      }
+      return Ok(Some(batch));
+    }
     let covered_end = batch
       .next_range
       .as_ref()
@@ -117,6 +159,32 @@ impl<B: KvClient + 'static> CoprStream<B> {
         break;
       }
       cursor = route.end.clone();
+      out.push(route);
+      if out.len() >= COPR_CHUNK_REGION_CNT {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
+  /// Resolves the contiguous covered suffix of `[lower, upper)` in descending
+  /// region order.
+  async fn route_chunk_reverse(&self, upper: &[u8], lower: &[u8]) -> KvResult<Vec<Route>> {
+    let mut route_li = self.backend.route(lower, upper);
+    if route_li
+      .last()
+      .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
+    {
+      self.backend.warm_range(lower, upper).await?;
+      route_li = self.backend.route(lower, upper);
+    }
+    let mut out = Vec::new();
+    let mut cursor = upper.to_vec();
+    for route in route_li.into_iter().rev() {
+      if route.end.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.start.clone();
       out.push(route);
       if out.len() >= COPR_CHUNK_REGION_CNT {
         break;

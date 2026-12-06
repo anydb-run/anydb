@@ -61,7 +61,7 @@ pub struct StoreBatchTaskResponse {
   pub task_id: u64,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "6")]
-  pub exec_details_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
 }
 
 /// A DAG or batch coprocessor request.
@@ -137,7 +137,7 @@ pub struct Response {
   pub can_be_cached: bool,
   /// Execution details.
   #[prost(message, optional, boxed, tag = "11")]
-  pub exec_details_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
+  pub exec_detail_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
   /// Latest bucket version of the region.
   #[prost(uint64, tag = "12")]
   pub latest_bucket_version: u64,

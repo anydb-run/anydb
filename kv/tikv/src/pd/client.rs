@@ -150,6 +150,10 @@ impl PdClient {
   /// endpoint is probed instead of failing straight away, so a leader move
   /// does not need a client restart.
   async fn follow_leader(&self) -> KvResult<()> {
+    // The TSO stream is bound to the old member; a stream opened against a
+    // stale follower answers out of order or never answers at all. Drop it so
+    // the next `tso_batch` opens a fresh stream on the new leader.
+    let _ = self.tso_stream.borrow_mut().take();
     let cfg = self.h2_cfg();
     if let Some((addr, channel)) = self.probe_leader(&self.channel(), cfg).await {
       *self.leader_addr.borrow_mut() = addr;
@@ -327,27 +331,63 @@ impl PdClient {
       dc_location: String::new(),
     };
     let mut stream = self.tso_stream.borrow_mut().take();
-    let mut attempt = 0_u32;
+    let mut retried = false;
     loop {
       if stream.is_none() {
         let (sender, receiver) = self.channel().bidi_stream(path::pd::TSO, &[])?;
         stream = Some(TsoStream { sender, receiver });
       }
-      let Some(active) = stream.as_mut() else {
-        return Err(KvError::RegionError("pd tso stream is unavailable"));
+      // A stalled leader must not pin the caller beyond the PD RPC deadline.
+      // A timed-out send may have written a partial frame, so the stream is
+      // discarded instead of being reused.
+      let sent = {
+        let Some(active) = stream.as_mut() else {
+          return Err(KvError::RegionError("pd tso stream is unavailable"));
+        };
+        timeout_at(
+          Instant::now() + PD_RPC_TIMEOUT,
+          active.sender.send_msg(&req),
+        )
+        .await
       };
-      if let Err(error) = active.sender.send_msg(&req).await {
-        stream = None;
-        if attempt == 0 {
-          attempt = 1;
-          self.follow_leader().await?;
-          continue;
+      match sent {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+          stream = None;
+          if !retried {
+            retried = true;
+            self.follow_leader().await?;
+            continue;
+          }
+          return Err(error.into());
         }
-        return Err(error.into());
+        Err(_) => {
+          return Err(KvError::Timeout(TimeoutKind::Statement));
+        }
       }
-      match active.receiver.recv_msg::<pdpb::TsoResponse>().await {
-        Ok(resp) => {
-          check_header(resp.header.as_ref())?;
+      let received = {
+        let Some(active) = stream.as_mut() else {
+          return Err(KvError::RegionError("pd tso stream is unavailable"));
+        };
+        timeout_at(
+          Instant::now() + PD_RPC_TIMEOUT,
+          active.receiver.recv_msg::<pdpb::TsoResponse>(),
+        )
+        .await
+      };
+      match received {
+        Ok(Ok(resp)) => {
+          // A follower header error means the stream is bound to the wrong
+          // member; re-follow the leader and retry the request once.
+          if let Err(error) = check_header(resp.header.as_ref()) {
+            stream = None;
+            if !retried && is_leader_error(&error) {
+              retried = true;
+              self.follow_leader().await?;
+              continue;
+            }
+            return Err(error);
+          }
           if resp.count != count {
             return Err(KvError::RegionError("pd tso returned a short batch"));
           }
@@ -357,14 +397,17 @@ impl PdClient {
           *self.tso_stream.borrow_mut() = stream;
           return ts_alloc(&ts);
         }
-        Err(error) => {
+        Ok(Err(error)) => {
           stream = None;
-          if attempt == 0 {
-            attempt = 1;
+          if !retried {
+            retried = true;
             self.follow_leader().await?;
             continue;
           }
           return Err(error.into());
+        }
+        Err(_) => {
+          return Err(KvError::Timeout(TimeoutKind::Statement));
         }
       }
     }
@@ -531,7 +574,7 @@ fn ts_alloc(ts: &pdpb::Timestamp) -> KvResult<TsoAlloc> {
   Ok(TsoAlloc {
     physical,
     logical_end,
-    suffix_bits: ts.suffix_bits,
+    suffix_bit: ts.suffix_bit,
   })
 }
 

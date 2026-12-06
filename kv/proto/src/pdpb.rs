@@ -92,7 +92,7 @@ pub struct Timestamp {
   pub logical: i64,
   /// Suffix bits reserved for global distinction.
   #[prost(uint32, tag = "3")]
-  pub suffix_bits: u32,
+  pub suffix_bit: u32,
 }
 
 /// Request a batch of timestamps over the TSO stream.

@@ -72,17 +72,12 @@ fn fatal_class_returns_immediately() -> TestResult {
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
-        async {
-          Err::<u32, _>(RetryFailure::new(
-            RetryClass::Fatal,
-            FlowError::Fatal("corrupt page"),
-          ))
-        }
+        async { Err::<u32, _>(RetryFailure::new(RetryClass::Fatal, FlowError::Closed)) }
       },
     )
     .await;
     match out {
-      Err(FlowError::Fatal(msg)) => assert_eq!(msg, "corrupt page"),
+      Err(FlowError::Closed) => {}
       _ => return Err(io::Error::other("expected a fatal error").into()),
     }
     assert_eq!(attempt.get(), 1);
@@ -105,7 +100,12 @@ fn attempt_limit_reports_exhaustion() -> TestResult {
       Instant::now,
       || {
         attempt.set(attempt.get() + 1);
-        async { Err::<u32, _>(RetryFailure::new(RetryClass::StoreBusy, FlowError::Closed)) }
+        async {
+          Err::<u32, _>(RetryFailure::new(
+            RetryClass::ServerIsBusy { backoff_ms: 0 },
+            FlowError::Closed,
+          ))
+        }
       },
     )
     .await;
@@ -150,27 +150,25 @@ fn expired_budget_maps_to_exact_sqlstate() -> TestResult {
 fn backoff_never_overshoots_remaining_budget() {
   let backoff = RetryBackoff::new(cfg(100, 10_000, 10));
   // `attempt` is one-based: the first retry waits the base delay exactly.
+  let busy = RetryClass::ServerIsBusy { backoff_ms: 0 };
   assert_eq!(
-    backoff.delay(RetryClass::StoreBusy, 1, None),
+    backoff.delay(busy, 1, None),
     Some(Duration::from_millis(100))
   );
   assert_eq!(
-    backoff.delay(RetryClass::StoreBusy, 2, None),
+    backoff.delay(busy, 2, None),
     Some(Duration::from_millis(200))
   );
   assert_eq!(
-    backoff.delay(RetryClass::StoreBusy, 3, None),
+    backoff.delay(busy, 3, None),
     Some(Duration::from_millis(400))
   );
 
   let remain = Duration::from_millis(7);
-  let delay = backoff.delay(RetryClass::StoreBusy, 5, Some(remain));
+  let delay = backoff.delay(busy, 5, Some(remain));
   assert!(delay.is_some_and(|d| !d.is_zero() && d <= remain));
   assert_eq!(backoff.delay(RetryClass::Fatal, 1, Some(remain)), None);
-  assert_eq!(
-    backoff.delay(RetryClass::StoreBusy, 1, Some(Duration::ZERO)),
-    None
-  );
+  assert_eq!(backoff.delay(busy, 1, Some(Duration::ZERO)), None);
 
   let first = backoff.delay(RetryClass::TransientIo, 1, None);
   let later = backoff.delay(RetryClass::TransientIo, 3, None);
@@ -233,7 +231,12 @@ fn abort_cancels_the_backoff_sleep() -> TestResult {
       TimeoutBudget::empty(),
       Some(&token),
       Instant::now,
-      || async { Err::<u32, _>(RetryFailure::new(RetryClass::StoreBusy, FlowError::Closed)) },
+      || async {
+        Err::<u32, _>(RetryFailure::new(
+          RetryClass::ServerIsBusy { backoff_ms: 0 },
+          FlowError::Closed,
+        ))
+      },
     )
     .await;
     assert!(matches!(out, Err(FlowError::Canceled)));
@@ -284,14 +287,14 @@ fn undetermined_result_is_returned_without_replay() -> TestResult {
         async {
           Err::<u32, _>(RetryFailure::new(
             RetryClass::UndeterminedResult,
-            FlowError::Fatal("verify txn status"),
+            FlowError::Closed,
           ))
         }
       },
     )
     .await;
     match out {
-      Err(FlowError::Fatal(msg)) => assert_eq!(msg, "verify txn status"),
+      Err(FlowError::Closed) => {}
       _ => return Err(io::Error::other("expected the undetermined write error").into()),
     }
     assert_eq!(attempt.get(), 1);
@@ -311,7 +314,7 @@ fn jitter_spreads_retry_at_the_delay_ceiling() -> TestResult {
   let mut seen_lower = false;
   for _ in 0..64 {
     let delay = backoff
-      .delay(RetryClass::StoreBusy, 8, None)
+      .delay(RetryClass::ServerIsBusy { backoff_ms: 0 }, 8, None)
       .ok_or(io::Error::other("delay must exist"))?;
     assert!(delay <= Duration::from_millis(100));
     seen_lower |= delay < Duration::from_millis(100);
@@ -378,4 +381,72 @@ fn retry_matrix_classifies_tikv9_recovery_class() {
     ),
     None
   );
+}
+
+#[test]
+fn budget_timeout_is_not_retryable() {
+  // A fired deadline cannot be replayed under the same budget; only a closed
+  // stream is treated as transiently retryable.
+  assert!(!FlowError::Timeout(TimeoutKind::Statement).is_retryable());
+  assert!(!FlowError::Timeout(TimeoutKind::Transaction).is_retryable());
+  assert!(FlowError::Closed.is_retryable());
+  assert!(!FlowError::Canceled.is_retryable());
+  assert!(!FlowError::RetryExhausted.is_retryable());
+}
+
+#[test]
+fn budget_deadline_aborts_a_blocking_operation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = AbortSource::new();
+    let token = source.token();
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(3);
+    let out = run_with_retry(
+      cfg(1, 2, 8),
+      TimeoutBudget::new(Some(deadline), None, None),
+      Some(&token),
+      Instant::now,
+      || async {
+        sleep(Duration::from_millis(50)).await;
+        Ok::<u32, RetryFailure>(1)
+      },
+    )
+    .await;
+    match out {
+      Err(FlowError::Timeout(kind)) => assert_eq!(kind, TimeoutKind::Statement),
+      _ => return Err(io::Error::other("expected the deadline to abort the operation").into()),
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn abort_token_cancels_a_running_operation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = Rc::new(AbortSource::new());
+    let token = source.token();
+    let flag = Rc::clone(&source);
+    hio::spawn_local(async move {
+      sleep(Duration::from_millis(1)).await;
+      flag.abort();
+    })
+    .detach();
+    let out = run_with_retry(
+      cfg(1, 2, 8),
+      TimeoutBudget::empty(),
+      Some(&token),
+      Instant::now,
+      || async {
+        sleep(Duration::from_millis(50)).await;
+        Ok::<u32, RetryFailure>(1)
+      },
+    )
+    .await;
+    assert!(matches!(out, Err(FlowError::Canceled)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }

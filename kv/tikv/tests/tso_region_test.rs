@@ -2,7 +2,8 @@
 
 use std::{cell::Cell, collections::BTreeMap, error, net::Ipv4Addr, rc::Rc};
 
-use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_base::TimeoutKind;
+use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg};
 use anydb_kv::{
   BucketMeta, KvError, LocalRegionCache, MockCluster, PdClient, RegionRecovery, TsoAlloc,
   TsoBatcher, TsoSource, recover_region_error,
@@ -19,7 +20,6 @@ use hio_trait::ErrorKind;
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
 #[test]
 fn concurrent_tso_coalesce_and_stay_monotonic() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -49,7 +49,6 @@ fn concurrent_tso_coalesce_and_stay_monotonic() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
 fn region_cache_refreshes_after_a_split() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -87,7 +86,6 @@ fn region_cache_refreshes_after_a_split() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
 fn not_leader_updates_the_cache_without_pd() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -127,7 +125,6 @@ fn not_leader_updates_the_cache_without_pd() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
 fn epoch_not_match_inserts_current_region_inline() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -182,7 +179,6 @@ fn epoch_not_match_inserts_current_region_inline() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
 fn bucket_version_not_match_updates_boundary_and_split() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -224,7 +220,6 @@ fn bucket_version_not_match_updates_boundary_and_split() -> TestResult {
   })?;
   Ok(())
 }
-
 #[test]
 fn bucket_meta_splits_only_inside_the_requested_range() {
   let bucket = BucketMeta {
@@ -278,22 +273,22 @@ impl TsoSource for ProbeSource {
     Ok(TsoAlloc {
       physical: 1,
       logical_end,
-      suffix_bits: 0,
+      suffix_bit: 0,
     })
   }
 }
 
 #[test]
-fn tso_batcher_pipelines_a_batch_while_another_is_in_flight() -> TestResult {
+fn tso_batcher_serializes_batches_on_one_ordered_stream() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let source = Rc::new(ProbeSource::default());
     let batcher = TsoBatcher::new(Rc::clone(&source));
     let first_batcher = batcher.clone();
     let first = hio::spawn_local(async move { first_batcher.tso().await });
-    // The second caller runs as its own task: it waits until the first batch is
-    // on the wire, then requests a timestamp. The gate must already be
-    // released, or it would wait for the first round trip to finish.
+    // The second caller waits until the first batch is on the wire, then asks
+    // for a timestamp. It must coalesce into the next batch of the same drain
+    // instead of opening an independent stream that could answer out of order.
     let second_batcher = batcher.clone();
     let second_source = Rc::clone(&source);
     let second = hio::spawn_local(async move {
@@ -315,12 +310,57 @@ fn tso_batcher_pipelines_a_batch_while_another_is_in_flight() -> TestResult {
     let second_ts = second
       .await
       .map_err(|_| KvError::RegionError("tso task join failed"))??;
-    assert_ne!(first_ts, second_ts);
-    assert_eq!(source.call_cnt.get(), 2, "each caller got its own batch");
-    assert!(
-      source.peak_cnt.get() >= 2,
-      "the second batch must overlap the first round trip"
+    assert!(second_ts > first_ts, "timestamps must stay monotonic");
+    assert_eq!(source.call_cnt.get(), 2, "each caller got a timestamp");
+    assert_eq!(
+      source.peak_cnt.get(),
+      1,
+      "batches must not overlap on independent streams"
     );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Failure kind one [`FailSource`] batch returns.
+#[derive(Clone, Copy)]
+enum FailKind {
+  Timeout,
+  Unavailable,
+}
+
+/// TSO source that always fails with a fixed error category.
+struct FailSource {
+  kind: FailKind,
+}
+
+impl TsoSource for FailSource {
+  async fn tso_batch(&self, _count: u32) -> Result<TsoAlloc, KvError> {
+    match self.kind {
+      FailKind::Timeout => Err(KvError::Timeout(TimeoutKind::Transaction)),
+      FailKind::Unavailable => Err(KvError::Grpc(GrpcError::Unavailable)),
+    }
+  }
+}
+
+#[test]
+fn tso_batcher_preserves_the_source_failure_kind() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let batcher = TsoBatcher::new(FailSource {
+      kind: FailKind::Timeout,
+    });
+    match batcher.tso().await {
+      Err(KvError::Timeout(TimeoutKind::Transaction)) => {}
+      _ => return Err(KvError::RegionError("expected the timeout kind")),
+    }
+    let batcher = TsoBatcher::new(FailSource {
+      kind: FailKind::Unavailable,
+    });
+    match batcher.tso().await {
+      Err(KvError::Grpc(GrpcError::Unavailable)) => {}
+      _ => return Err(KvError::RegionError("expected the grpc category")),
+    }
     Ok::<(), KvError>(())
   })?;
   Ok(())
@@ -713,6 +753,47 @@ fn pd_rpc_retries_after_a_leader_redirect() -> TestResult {
       .await
       .map_err(|_| KvError::RegionError("leader pd join failed"))?
       .map_err(|_| KvError::RegionError("leader pd io failed"))?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pd_tso_stream_times_out_when_the_leader_stalls() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let listener =
+      listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("pd listener failed"))?;
+    let addr = listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("pd address unavailable"))?;
+    // Accept the TSO stream and answer its head, but never send a timestamp.
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = hio::try_spawn_local(async move {
+      let (stream, _peer) = listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      srv.send_head(stream_id, false).await?;
+      let _ = stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("pd tso server spawn failed"))?;
+
+    let channel = GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
+      .await
+      .map_err(|_| KvError::RegionError("pd tso connect failed"))?;
+    let pd = PdClient::with_channel(channel, 21, addr.to_string());
+    match pd.tso_batch(1).await {
+      Err(KvError::Timeout(TimeoutKind::Statement)) => {}
+      _ => return Err(KvError::RegionError("expected the pd tso deadline")),
+    }
+    let _ = stop_tx.send(());
+    srv
+      .await
+      .map_err(|_| KvError::RegionError("pd tso server join failed"))?
+      .map_err(|_| KvError::RegionError("pd tso server io failed"))?;
     Ok::<(), KvError>(())
   })?;
   Ok(())

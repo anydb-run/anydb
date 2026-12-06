@@ -11,13 +11,14 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use super::{
-  RegionKeyMap, RegionMutationMap, TiKvClient, clamp_region_end,
+  REGION_WARM_MAX, RegionKeyMap, RegionMutationMap, TiKvClient, clamp_region_end,
+  copr::StoreBatchEntry,
   retry::{
     RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
   },
 };
 use crate::{
-  backend::Route,
+  backend::{CoprReq, Route},
   error::{KvError, KvResult},
   region::RegionMeta,
   transport::is_conn_gone,
@@ -436,33 +437,35 @@ impl TiKvClient {
     upper: &[u8],
     lower: &[u8],
   ) -> KvResult<Option<Rc<RegionMeta>>> {
-    if let Some(meta) = self.transport.cache().borrow().find_before(upper) {
-      return Ok(Some(meta));
-    }
-    let mut cursor = lower.to_vec();
-    let mut previous = None;
-    while cursor.as_slice() < upper {
-      let meta = self.region_for_async(&cursor).await?;
-      if meta.start_key.as_slice() < upper
-        && (meta.end_key.is_empty() || upper <= meta.end_key.as_slice())
-      {
+    let mut attempt = 0_u32;
+    loop {
+      let (found, hole_start) = {
+        let cache = self.transport.cache().borrow();
+        (
+          cache.find_before(upper),
+          cache.nearest_before(upper).map(|meta| meta.end_key.clone()),
+        )
+      };
+      if let Some(meta) = found {
         return Ok(Some(meta));
       }
-      let next = if meta.end_key.is_empty() {
-        None
-      } else {
-        Some(meta.end_key.clone())
-      };
-      previous = Some(meta);
-      let Some(next) = next else {
-        break;
-      };
-      if next <= cursor || next.as_slice() >= upper {
-        break;
+      // The resident coverage stops below `upper`, so `[end_key, upper)` is a
+      // cache hole. Refresh from that end: a descending scan that skipped this
+      // interval would silently miss every key in it.
+      let probe = hole_start
+        .filter(|end| !end.is_empty())
+        .unwrap_or_else(|| lower.to_vec());
+      if probe.as_slice() >= upper || attempt >= REGION_WARM_MAX {
+        return Ok(None);
       }
-      cursor = next;
+      attempt = attempt.saturating_add(1);
+      let meta = self.region_for_async(&probe).await?;
+      // A resident region that cannot advance the probe would spin forever;
+      // report the interval as uncached instead.
+      if !meta.end_key.is_empty() && meta.end_key.as_slice() <= probe.as_slice() {
+        return Ok(None);
+      }
     }
-    Ok(previous)
   }
 
   pub(super) fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
@@ -710,5 +713,85 @@ impl TiKvClient {
       cursor = piece_end;
     }
     Ok(piece_li)
+  }
+
+  /// Executes one per-store batch request over the store pool with eviction on close.
+  ///
+  /// Task 0 travels in the main request (`context` + `range_li`) and tasks
+  /// `1..N` in `task_li`, matching the TiDB wire shape; an empty main range
+  /// would make TiKV acquire a redundant snapshot and run an empty DAG.
+  pub(super) async fn exec_one_store_batch(
+    &self,
+    store_id: u64,
+    entry_li: Vec<StoreBatchEntry>,
+    req: &CoprReq,
+    route: ReadRoute,
+  ) -> (u64, Vec<StoreBatchEntry>, KvResult<coprocessor::Response>) {
+    let Some((head_meta, head_peer, head_range, _)) = entry_li.first() else {
+      return (store_id, entry_li, Ok(coprocessor::Response::default()));
+    };
+    let task_li: Vec<coprocessor::StoreBatchTask> = entry_li
+      .iter()
+      .enumerate()
+      .skip(1)
+      .map(
+        |(index, (task_meta, peer, range, _))| coprocessor::StoreBatchTask {
+          region_id: task_meta.id,
+          region_epoch: Some(task_meta.epoch),
+          peer: *peer,
+          range_li: vec![range.clone()],
+          task_id: u64::try_from(index).unwrap_or(u64::MAX),
+        },
+      )
+      .collect();
+    let window = self.window(store_id);
+    let at = Instant::now();
+    let _permit = match window.acquire_permit(req.budget, at, None).await {
+      Ok(permit) => permit,
+      Err(err) => return (store_id, entry_li, Err(KvError::from(err))),
+    };
+    let mut ctx = match self.context(head_meta, req.budget, at, route) {
+      Ok(ctx) => ctx,
+      Err(err) => return (store_id, entry_li, Err(err)),
+    };
+    ctx.busy_threshold_ms = req.busy_threshold_ms;
+    ctx.not_fill_cache = req.not_fill_cache;
+    ctx.request_source = req.request_source.to_string();
+    if let Some(peer) = head_peer {
+      ctx.peer = Some(*peer);
+    }
+    let request = coprocessor::Request {
+      context: Some(ctx),
+      tp: req.req_type,
+      data: req.dag_data.clone(),
+      range_li: vec![head_range.clone()],
+      is_cache_enabled: req.is_cache_enabled,
+      cache_if_match_version: req.cache_if_match_version,
+      start_ts: req.start_ts,
+      schema_ver: 0,
+      is_trace_enabled: false,
+      paging_size: 0,
+      task_li,
+      connection_id: 0,
+      connection_alias: String::new(),
+    };
+    let conn = match self.transport.store_conn(store_id).await {
+      Ok(conn) => conn,
+      Err(err) => return (store_id, entry_li, Err(err)),
+    };
+    let result = match conn
+      .channel
+      .unary(path::tikv::COPROCESSOR, &request, req.budget, at)
+      .await
+    {
+      Ok(resp) => Ok(resp),
+      Err(error) => {
+        if is_conn_gone(&error) {
+          self.transport.evict_store(store_id);
+        }
+        Err(error.into())
+      }
+    };
+    (store_id, entry_li, result)
   }
 }
