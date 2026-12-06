@@ -31,7 +31,11 @@ pub trait KvIdentity {
 }
 
 /// Every operation the transaction, coprocessor and CDC layers need.
-pub trait KvClient: KvIdentity {
+///
+/// A client is a cheap single-core handle: transactions clone it to drive
+/// background heartbeats and phase-two requests, so every implementation is
+/// `Clone` and owns no borrowed state.
+pub trait KvClient: KvIdentity + Clone + 'static {
   /// Allocates one timestamp.
   fn tso(&self) -> impl Future<Output = KvResult<u64>>;
 

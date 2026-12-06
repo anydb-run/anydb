@@ -90,7 +90,6 @@ dependencies = [
  "anydb_fts",
  "anydb_fts_core",
  "anydb_gen",
- "anydb_grpc",
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",

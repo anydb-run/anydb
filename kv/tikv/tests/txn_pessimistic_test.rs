@@ -184,6 +184,7 @@ fn heartbeat_renews_the_lock_lease() -> TestResult {
         ttl: 1_000,
         budget: TimeoutBudget::empty(),
         now: Instant::now(),
+        request_source: None,
       })
       .await?;
     assert_eq!(renewed, 1_000);
@@ -509,6 +510,57 @@ fn shared_lock_coexists_and_excludes_exclusive_writer() -> TestResult {
       }
     };
     assert!(matches!(err, KvError::KeyLocked(_)));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"shared-fetch");
+    let mut writer = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    writer.put(&key, b"value")?;
+    writer.commit().await?;
+
+    let single = slice::from_ref(&key);
+    let mut left = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      shared_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    left.ensure_primary(&key);
+    let value_li = left.lock_and_fetch_li(single, false, true).await?;
+    assert_eq!(value_li[0], Some(b"value".to_vec()));
+    let mut right = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      shared_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    right.ensure_primary(&key);
+    assert_eq!(
+      right.lock_and_fetch_li(single, false, true).await?[0],
+      Some(b"value".to_vec())
+    );
+    assert_eq!(
+      cluster.txn_lock_li(left.start_ts())[0].lock_type,
+      Op::SharedLock as i32
+    );
+    left.rollback().await?;
+    right.rollback().await?;
     Ok::<(), KvError>(())
   })?;
   Ok(())

@@ -38,6 +38,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     // the task reads the current key on every tick instead of pinning a stale
     // one at spawn time.
     let primary_cell = Rc::clone(&self.primary_cell);
+    let request_source = self.request_source.clone();
     if try_spawn_local_in(OLTP_GROUP, async move {
       let mut interval = time::interval(period);
       let mut retry = 0_u32;
@@ -61,6 +62,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
               ttl: ttl.saturating_add(elapsed_ms),
               budget,
               now: Instant::now(),
+              request_source: request_source.clone(),
             };
             match client.heartbeat(req).await {
               Ok(_) => retry = 0,
@@ -94,10 +96,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 impl<C: KvClient + Clone + 'static> Drop for TiKvTxn<C> {
   fn drop(&mut self) {
     self.stop_heartbeat();
-    // An issued commit whose outcome could not be confirmed may already have
-    // landed. Rolling back a secondary here would break 2PC atomicity, so the
-    // transaction is left for the lock resolver to settle from the primary.
-    if self.state.commit_undetermined || !self.state.is_active() {
+    // A commit that was issued may already have landed even when this future is
+    // cancelled before it observes the reply. Rolling back a secondary here
+    // would break 2PC atomicity, so an attempted or undetermined commit is left
+    // for the lock resolver to settle from the primary.
+    if self.state.commit_undetermined || self.state.commit_attempted || !self.state.is_active() {
       return;
     }
     let written_li = self.written_key_li();

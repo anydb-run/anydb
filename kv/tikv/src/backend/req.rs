@@ -277,6 +277,8 @@ pub struct HeartbeatReq {
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.
   pub now: Instant,
+  /// Metrics label of the request source; `internal_*` work is not billed.
+  pub request_source: Option<LocalHipStr<'static>>,
 }
 
 /// Persist one pipelined DML chunk.
@@ -298,6 +300,8 @@ pub struct FlushReq {
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.
   pub now: Instant,
+  /// Metrics label of the request source; `internal_*` work is not billed.
+  pub request_source: Option<LocalHipStr<'static>>,
 }
 
 /// Read values already flushed by the current pipelined transaction.

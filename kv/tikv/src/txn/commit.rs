@@ -60,7 +60,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
           start_ts: self.state.start_ts,
           budget: self.budget,
           now: Instant::now(),
-          request_source: None,
+          request_source: self.request_source.clone(),
         })
         .await?;
       return Ok(value_li.pop().flatten());
@@ -71,7 +71,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       mode: self.state.read_mode,
       budget: self.budget,
       now: Instant::now(),
-      request_source: None,
+      request_source: self.request_source.clone(),
     };
     match self.client.get(req.clone()).await {
       Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
@@ -112,7 +112,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         mode: self.state.read_mode,
         budget: self.budget,
         now: Instant::now(),
-        request_source: None,
+        request_source: self.request_source.clone(),
       };
       let value_li = match self.client.get(req.clone()).await {
         Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
@@ -140,7 +140,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
           start_ts: self.state.start_ts,
           budget: self.budget,
           now: Instant::now(),
-          request_source: None,
+          request_source: self.request_source.clone(),
         })
         .await?;
       for (position, value) in flushed_pos_li.into_iter().zip(value_li) {
@@ -187,7 +187,10 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       mode: self.state.read_mode,
       busy_threshold_ms: 0,
       not_fill_cache: false,
-      request_source: LocalHipStr::from("external"),
+      request_source: self
+        .request_source
+        .clone()
+        .unwrap_or_else(|| LocalHipStr::from("external")),
       budget: self.budget,
       now: Instant::now(),
     };
@@ -242,6 +245,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         lock_ttl: self.state.lock_ttl_ms,
         budget: self.budget,
         now: Instant::now(),
+        request_source: self.request_source.clone(),
       })
       .await
     {
@@ -427,7 +431,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         txn_source: self.state.txn_source,
         budget: self.budget,
         now: Instant::now(),
-        request_source: None,
+        request_source: self.request_source.clone(),
       }))
       .await
       {
@@ -447,6 +451,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
                 });
               }
               PrimaryProbe::NotCommitted => {
+                // The primary is provably not committed, so `Drop` may release
+                // the prewritten locks safely.
+                self.state.commit_attempted = false;
                 self.state.restore_buffer(pending_backup);
                 return Err(err);
               }
@@ -457,6 +464,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
               }
             }
           }
+          // A deterministic prewrite failure never reached phase two.
+          self.state.commit_attempted = false;
           self.state.restore_buffer(pending_backup);
           return Err(err);
         }
@@ -492,6 +501,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       commit_ts = match Box::pin(self.client.tso()).await {
         Ok(ts) => ts,
         Err(err) => {
+          // No commit request was sent, so `Drop` may release the prewritten
+          // locks even when the one-phase prewrite did not fuse the commit.
+          self.state.commit_attempted = false;
           self.state.restore_buffer(pending_backup);
           return Err(err);
         }
@@ -509,7 +521,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       primary: primary.clone(),
       budget: self.budget,
       now: Instant::now(),
-      request_source: None,
+      request_source: self.request_source.clone(),
     };
     self.state.commit_attempted = true;
     // Async commit may return before the secondaries finish; both the spawned
@@ -543,8 +555,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             });
           }
           PrimaryProbe::NotCommitted => {
-            // Restore the prewritten keys so an explicit rollback, or `Drop`
-            // when the primary status is unknown, actually releases them.
+            // The primary is provably not committed, so `Drop` may release the
+            // prewritten secondaries.
+            self.state.commit_attempted = false;
             self.state.restore_buffer(pending_backup);
           }
           PrimaryProbe::Unknown => {
@@ -556,8 +569,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
           }
         }
       } else {
-        // Restore the prewritten keys so an explicit rollback, or `Drop`,
-        // releases them.
+        // A deterministic commit failure proves the primary did not commit, so
+        // `Drop` may release the prewritten secondaries.
+        self.state.commit_attempted = false;
         self.state.restore_buffer(pending_backup);
         if matches!(err, KvError::TxnNotFound | KvError::TxnLockNotFound) {
           let client = self.client.clone();
@@ -664,7 +678,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         start_ts: self.state.start_ts,
         budget: self.budget,
         now: Instant::now(),
-        request_source: None,
+        request_source: self.request_source.clone(),
       })
       .await
   }

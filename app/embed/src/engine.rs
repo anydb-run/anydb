@@ -15,10 +15,10 @@ use anydb_catalog::{
 use anydb_ddl::GcQueue;
 use anydb_exec::{AutoIdCache, ExecContext};
 use anydb_expr::{CastContext, can_cast};
-use anydb_grpc::GrpcCompression as WireCompression;
 use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
-  PdClient, TiKvClient, TiKvTransport, TsoBatcher, resolve_keyspace,
+  CoprClient, KeyspaceCodec, KvBackend, KvCompressionCfg, KvCompressionMode, KvResult,
+  LocalRegionCache, MockCluster, MockTiKvClient, PdClient, TiKvClient, TiKvTransport, TsoBatcher,
+  connect_transport, resolve_keyspace,
 };
 use anydb_plan::{
   CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
@@ -1237,15 +1237,16 @@ impl EngineCtx {
     let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
       .await
       .map_err(Error::Kv)?;
-    let mut h2_cfg = pd.h2_cfg();
-    h2_cfg.compression.accept_encoding = cfg.grpc_compression.accept_encoding;
-    h2_cfg.compression.max_decode_byte_cnt = cfg.grpc_compression.max_decode_byte;
-    h2_cfg.compression.outbound = match cfg.grpc_compression.mode {
-      GrpcCompression::None => WireCompression::None,
-      GrpcCompression::Gzip => WireCompression::gzip(
-        cfg.grpc_compression.gzip_level,
-        cfg.grpc_compression.compress_min_byte,
-      ),
+    let compression = KvCompressionCfg {
+      mode: match cfg.grpc_compression.mode {
+        GrpcCompression::None => KvCompressionMode::None,
+        GrpcCompression::Gzip => KvCompressionMode::Gzip {
+          level: cfg.grpc_compression.gzip_level,
+          min_byte: cfg.grpc_compression.compress_min_byte,
+        },
+      },
+      max_decode_byte: cfg.grpc_compression.max_decode_byte,
+      accept_encoding: cfg.grpc_compression.accept_encoding,
     };
     let scope = match cfg.keyspace_id {
       Some(id) => RootScope::Id(id),
@@ -1256,7 +1257,7 @@ impl EngineCtx {
       .await
       .map_err(Error::Kv)?;
     let pd = Rc::new(pd);
-    let transport = TiKvTransport::connect_pd(Rc::clone(&pd), h2_cfg)
+    let transport = connect_transport(Rc::clone(&pd), compression)
       .await
       .map_err(Error::Kv)?;
     // The embedded engine uses one resolved keyspace for both control-plane

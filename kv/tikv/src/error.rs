@@ -3,8 +3,8 @@
 use std::io;
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
 use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
@@ -140,7 +140,7 @@ impl KvError {
       Self::Flow(inner) => inner.sqlstate(),
       Self::Grpc(inner) => inner.sqlstate(),
       Self::Base(inner) => inner.sqlstate(),
-      Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::Tuple(inner) => inner.sqlstate(),
       Self::InvalidKeyspace(_) | Self::UnsafeDestroyRejected(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::RegionError(_) | Self::DataNotReady | Self::Coprocessor(_) | Self::Cdc(_) => {
         SQLSTATE_IO_ERROR
@@ -215,7 +215,7 @@ impl From<KvError> for BaseError {
         _ => Self::Protocol("grpc transport failure"),
       },
       KvError::Flow(inner) => inner.into(),
-      KvError::Tuple(_) => Self::Codec("tuple codec failure"),
+      KvError::Tuple(inner) => inner.into(),
       KvError::Base(inner) => inner,
     }
   }
