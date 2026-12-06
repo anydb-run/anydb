@@ -96,10 +96,14 @@ where
     }
   }
 
-  async fn resume(&self, idle: NetResumedConn<Self::Idle>) -> StdResult<Self::Conn, BaseError> {
+  async fn resume(
+    &self,
+    idle: NetResumedConn<Self::Idle>,
+    abort: AbortToken,
+  ) -> StdResult<Self::Conn, BaseError> {
     self
       .server
-      .resume_session(idle, &self.open)
+      .resume_session(idle, abort, &self.open)
       .await
       .map_err(to_base)
   }

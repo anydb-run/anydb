@@ -31,6 +31,9 @@ where
     if let Some(task) = self.accept_task.take() {
       let _ = task.await;
     }
+    // Unauthenticated peers are not covered by the hot-session grace period:
+    // a half-open startup cannot make shutdown wait for `shutdown_grace`.
+    self.handshake_abort.abort();
     if let Some(task) = self.cancel_task.take() {
       let _ = task.await;
     }

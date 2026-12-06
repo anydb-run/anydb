@@ -60,23 +60,23 @@ fn engine_module_spi_dispatches_statically() {
   let layout = KeyspaceLayout::default();
   #[cfg(feature = "pg")]
   {
-    assert_eq!(PgModule::keyspace_name(&layout).as_str(), "anydb_pg");
+    assert_eq!(layout.engine_name(EngineKind::Pg).as_str(), "anydb_pg");
     assert_eq!(PgModule::DEFAULT_PORT, EngineKind::Pg.default_port());
   }
   #[cfg(feature = "mariadb")]
   assert_eq!(
-    MariaDbModule::keyspace_name(&layout).as_str(),
+    layout.engine_name(EngineKind::MariaDb).as_str(),
     "anydb_mariadb"
   );
   #[cfg(feature = "oracle")]
   assert_eq!(
-    OracleModule::keyspace_name(&layout).as_str(),
+    layout.engine_name(EngineKind::Oracle).as_str(),
     "anydb_oracle"
   );
   #[cfg(feature = "valkey")]
   {
     assert_eq!(
-      ValkeyModule::keyspace_name(&layout).as_str(),
+      layout.engine_name(EngineKind::Valkey).as_str(),
       "anydb_valkey"
     );
     assert_eq!(

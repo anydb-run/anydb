@@ -44,23 +44,6 @@ pub enum IdleTls {
 }
 
 impl IdleTls {
-  /// Constructs an [`IdleTls`] from a mode and optional userspace TLS state.
-  ///
-  /// # Errors
-  ///
-  /// Rejects an inconsistent pair: a userspace mode without state, or a plain
-  /// or kernel mode that still carries userspace state. Silent downgrade to
-  /// plaintext would damage the TLS record stream of a connection that the
-  /// tenant requires encrypted.
-  pub fn from_mode(mode: IdleTlsMode, state: Option<TlsState>) -> Result<Self, Error> {
-    match (mode, state) {
-      (IdleTlsMode::Plain, None) => Ok(Self::Plain),
-      (IdleTlsMode::Ktls, None) => Ok(Self::Ktls),
-      (IdleTlsMode::UserTls, Some(state)) => Ok(Self::UserTls(Box::new(state))),
-      _ => Err(Error::Protocol("inconsistent idle TLS mode and state")),
-    }
-  }
-
   /// Record protection mode of this parked transport.
   #[inline]
   pub const fn mode(&self) -> IdleTlsMode {
@@ -179,10 +162,13 @@ pub trait ProtocolServerSpi {
   /// Reattaches a rehydrated idle session to a runnable protocol connection.
   ///
   /// `idle.rx_prefix` holds bytes drained by a failed inline attempt and must
-  /// be decoded before any further transport read.
+  /// be decoded before any further transport read. `abort` is the driver
+  /// shutdown token: a resume that observes it must release every resource of
+  /// the parked session instead of reopening its executor.
   fn resume(
     &self,
     idle: ResumedConn<Self::Idle>,
+    abort: AbortToken,
   ) -> impl Future<Output = Result<Self::Conn, Error>>;
 
   /// Serves one short request directly on a parked connection.

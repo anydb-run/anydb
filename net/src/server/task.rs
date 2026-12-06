@@ -13,9 +13,36 @@ use std::{collections::VecDeque, rc::Rc};
 use anydb_engine_spi::{
   HandshakeOutcome, IdleParkReq, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use hio::sync::{AbortToken, Semaphore};
+use hio::sync::{AbortToken, Semaphore, SemaphorePermit};
 
 use super::CoreHook;
+
+/// One handshake admission lease reserved at the accept boundary.
+///
+/// The accept loop acquires it before accepting a transport and the session
+/// task returns it as soon as negotiation ends, so authenticated sessions never
+/// consume handshake capacity and a slowloris cannot outrun the ceiling.
+pub(super) struct HandshakePermit {
+  /// Semaphore the permit was taken from.
+  sem: Rc<Semaphore>,
+}
+
+impl HandshakePermit {
+  /// Takes ownership of one acquired handshake permit.
+  pub(super) fn new(sem: Rc<Semaphore>, permit: SemaphorePermit<'_>) -> Self {
+    permit.forget();
+    Self { sem }
+  }
+}
+
+impl Drop for HandshakePermit {
+  fn drop(&mut self) {
+    self.sem.add_permit(1);
+  }
+}
+
+/// One accepted transport with the handshake permit reserving its admission.
+pub(super) type IncomingConn = (RawConn, HandshakePermit);
 
 /// Live connection counts of one core.
 ///
@@ -79,20 +106,19 @@ pub(super) struct SessionCtx<'a, H: ProtocolServerSpi, K: CoreHook<H>> {
 
 /// Negotiates one raw transport and runs its session to completion.
 ///
-/// The handshake permit caps unauthenticated concurrency per core; it is
-/// released as soon as negotiation ends, so authenticated sessions never
-/// consume handshake capacity.
+/// `permit` is the handshake admission lease reserved before the transport was
+/// accepted; it is released as soon as negotiation ends so the accept loop can
+/// admit the next connection, while `handshake_abort` stops a slow peer from
+/// finishing authentication after the core began draining.
 pub(super) async fn run_raw<H: ProtocolServerSpi, K: CoreHook<H>>(
   ctx: SessionCtx<'_, H, K>,
   raw: RawConn,
   id: u64,
   token: AbortToken,
-  handshake: Rc<Semaphore>,
+  handshake_abort: AbortToken,
+  permit: HandshakePermit,
 ) -> SessionEnd<H::Idle> {
-  let permit = handshake.acquire(1).await;
-  // The shutdown token reaches the protocol so a slow unauthenticated peer
-  // cannot keep negotiating after the core began draining.
-  let negotiated = ctx.handler.handshake(raw, token.clone()).await;
+  let negotiated = ctx.handler.handshake(raw, handshake_abort).await;
   drop(permit);
   match negotiated {
     Ok(HandshakeOutcome::Conn(mut conn)) => {

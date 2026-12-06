@@ -1,14 +1,20 @@
 //! Catalog-backed login routing and connection admission.
 
-use std::error;
+use std::{
+  error,
+  time::{Duration, Instant},
+};
 
-use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, auth::auth_lookup};
+use anydb::{
+  AnyDbConfig, EmbedAuthLookup, EngineCtx, SlotCoordinatorRx, auth::auth_lookup,
+  run_slot_coordinator_until, slot_coordinator_channel,
+};
 use anydb_base::{
   EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_pg_proto::AuthLookup;
-use hio::MockRuntime;
+use hio::{MockRuntime, chan::mpmc, spawn_local, time::sleep};
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -155,6 +161,98 @@ fn non_login_role_is_rejected() -> TestResult {
       .await
       .expect_err("a group role cannot log in");
     assert_eq!(err.sqlstate(), "28000");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+/// Builds a resolver whose tenant admits exactly one connection, plus its
+/// coordinator receiver and the capped lookup.
+async fn capped_auth()
+-> Result<(EmbedAuthLookup, AuthLookup, SlotCoordinatorRx), Box<dyn error::Error>> {
+  let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
+  let (tenant, database, role) = engine
+    .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let mut capped = tenant.clone();
+  capped.max_conn = 1;
+  engine.catalog.register_tenant(&capped).await?;
+  let (tx, rx) = slot_coordinator_channel(8);
+  let auth =
+    EmbedAuthLookup::new(engine.catalog.clone(), engine.dir.clone(), Some("acme")).with_slot_tx(tx);
+  Ok((auth, auth_lookup(capped, database, role), rx))
+}
+
+/// Runs the coordinator and proves the cap-one slot is free again.
+async fn assert_slot_free(
+  auth: &EmbedAuthLookup,
+  lookup: &AuthLookup,
+  rx: SlotCoordinatorRx,
+) -> Result<(), Box<dyn error::Error>> {
+  let (close, stop_rx) = mpmc::null_async();
+  let coord = spawn_local(run_slot_coordinator_until(rx, stop_rx));
+  let abort = AbortSource::new();
+  let mut lease = None;
+  for _ in 0..200 {
+    match auth
+      .acquire_conn_lease(lookup, TimeoutBudget::empty(), &abort.token())
+      .await
+    {
+      Ok(found) => {
+        lease = Some(found);
+        break;
+      }
+      Err(_) => sleep(Duration::from_millis(1)).await,
+    }
+  }
+  let lease = lease.expect("the cancelled acquire leaked its slot");
+  auth.release_conn_lease(lease).await?;
+  drop(close);
+  let _ = coord.await;
+  Ok(())
+}
+
+#[test]
+fn cancelled_acquire_returns_the_reserved_slot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (auth, lookup, rx) = capped_auth().await?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let spawned = auth.clone_shared();
+    let task_lookup = lookup.clone();
+    let pending = spawn_local(async move {
+      spawned
+        .acquire_conn_lease(&task_lookup, TimeoutBudget::empty(), &token)
+        .await
+    });
+    // Let the acquire queue its command, then cancel while it waits for a reply.
+    sleep(Duration::from_millis(10)).await;
+    abort.abort();
+    assert!(pending.await.expect("join").is_err());
+    assert_slot_free(&auth, &lookup, rx).await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn timed_out_acquire_returns_the_reserved_slot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (auth, lookup, rx) = capped_auth().await?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(20)), None, None);
+    let spawned = auth.clone_shared();
+    let task_lookup = lookup.clone();
+    let pending = spawn_local(async move {
+      spawned
+        .acquire_conn_lease(&task_lookup, budget, &token)
+        .await
+    });
+    assert!(pending.await.expect("join").is_err());
+    assert_slot_free(&auth, &lookup, rx).await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

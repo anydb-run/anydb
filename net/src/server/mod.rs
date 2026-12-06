@@ -22,7 +22,7 @@ use core::{cell::RefCell, future::Future, mem::take, time::Duration};
 use std::{collections::VecDeque, io::ErrorKind, rc::Rc};
 
 use anydb_engine_spi::{
-  IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn,
+  IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, ResumedConn,
 };
 use hio::{
   Either, JoinHandle,
@@ -33,7 +33,10 @@ use hio::{
 };
 
 pub use self::task::CoreStat;
-use self::task::{DoneQueue, SessionCtx, SessionEnd, park_to_resumed, run_conn, run_raw};
+use self::task::{
+  DoneQueue, HandshakePermit, IncomingConn, SessionCtx, SessionEnd, park_to_resumed, run_conn,
+  run_raw,
+};
 use crate::{
   CancelPort, Error, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown,
   stream::ktls_close_raw,
@@ -153,11 +156,13 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   stop: Shutdown,
   /// Wake-up for accepted connections and finished sessions.
   notify: Rc<Notify>,
-  /// Accepted connections waiting to be negotiated.
-  incoming: Rc<RefCell<VecDeque<RawConn>>>,
+  /// Accepted connections and their handshake permits waiting to be negotiated.
+  incoming: Rc<RefCell<VecDeque<IncomingConn>>>,
   /// Sessions that parked or closed and await main-loop bookkeeping.
   done: DoneQueue<H::Idle>,
-  /// Single abort broadcast every live session observes during shutdown.
+  /// Abort broadcast every unauthenticated handshake observes at drain entry.
+  handshake_abort: AbortSource,
+  /// Abort broadcast every live session observes after the grace period.
   shutdown_abort: AbortSource,
   /// Accept task, awaited and reclaimed during shutdown.
   accept_task: Option<JoinHandle<()>>,
@@ -239,6 +244,7 @@ where
       notify,
       incoming: Rc::new(RefCell::new(VecDeque::new())),
       done: Rc::new(RefCell::new(VecDeque::new())),
+      handshake_abort: AbortSource::new(),
       shutdown_abort: AbortSource::new(),
       accept_task: None,
       cancel_task: None,
@@ -288,6 +294,7 @@ where
     let accept_slot = Rc::clone(&listener_slot);
     let incoming = Rc::clone(&self.incoming);
     let notify = Rc::clone(&self.notify);
+    let handshake = Rc::clone(&self.handshake);
     let accept_stop = self.stop.clone();
     self.accept_task = Some(spawn_local(async move {
       loop {
@@ -297,15 +304,36 @@ where
         let Some(listener) = accept_slot.borrow_mut().take() else {
           break;
         };
+        // Bound the unauthenticated handshakes at the accept boundary, so a
+        // slowloris stalls the kernel backlog instead of spawning one task per
+        // connection. Every path below returns the permit unless a transport
+        // was accepted.
+        let acquired = select(accept_stop.wait(), handshake.acquire(1)).await;
+        let permit = match acquired {
+          Either::Left(()) => {
+            *accept_slot.borrow_mut() = Some(listener);
+            break;
+          }
+          Either::Right(Ok(permit)) => permit,
+          Either::Right(Err(err)) => {
+            log::debug!("anydb_net: handshake admission failed: {err:?}");
+            *accept_slot.borrow_mut() = Some(listener);
+            break;
+          }
+        };
         let outcome = select(accept_stop.wait(), listener.accept_raw()).await;
         *accept_slot.borrow_mut() = Some(listener);
         match outcome {
           Either::Left(()) => break,
           Either::Right(Ok(raw)) => {
-            incoming.borrow_mut().push_back(raw);
+            let permit = HandshakePermit::new(Rc::clone(&handshake), permit);
+            incoming.borrow_mut().push_back((raw, permit));
             notify.notify_one();
           }
           Either::Right(Err(err)) => {
+            // A failed accept must return its admission before backing off, so
+            // a transient error never pins handshake capacity.
+            drop(permit);
             // A bad peer must not take the listener down for the whole core.
             log::debug!("anydb_net: accept failed: {err:?}");
             sleep(Duration::from_millis(10)).await;
@@ -627,6 +655,7 @@ impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> Drop for CoreServer<H, K> {
     if let Some(task) = self.cancel_task.take() {
       task.cancel();
     }
+    self.handshake_abort.abort();
     self.shutdown_abort.abort();
   }
 }

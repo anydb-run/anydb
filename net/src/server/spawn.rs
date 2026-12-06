@@ -11,7 +11,8 @@ use anydb_engine_spi::{IdleParkReq, ProtocolServerSpi, RawConn, ResumedConn};
 use hio::{spawn_local, sync::AbortToken, time::timeout};
 
 use super::{
-  CoreHook, CoreServer, DRAIN_TIMEOUT, SessionCtx, SessionEnd, park_to_resumed, run_conn, run_raw,
+  CoreHook, CoreServer, DRAIN_TIMEOUT, HandshakePermit, SessionCtx, SessionEnd, park_to_resumed,
+  run_conn, run_raw,
 };
 
 impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> CoreServer<H, K>
@@ -22,18 +23,26 @@ where
   /// Spawns one task per accepted transport waiting in the incoming queue.
   pub(super) fn spawn_incoming(&mut self) {
     loop {
-      let raw = self.incoming.borrow_mut().pop_front();
-      let Some(raw) = raw else {
+      let next = self.incoming.borrow_mut().pop_front();
+      let Some((raw, permit)) = next else {
         break;
       };
       let id = self.alloc_id();
-      let token = self.shutdown_abort.token();
-      self.spawn_raw(raw, id, token);
+      let shutdown = self.shutdown_abort.token();
+      let handshake = self.handshake_abort.token();
+      self.spawn_raw(raw, permit, id, shutdown, handshake);
     }
   }
 
   /// Spawns the task that negotiates and runs one accepted transport.
-  fn spawn_raw(&mut self, raw: RawConn, id: u64, token: AbortToken) {
+  fn spawn_raw(
+    &mut self,
+    raw: RawConn,
+    permit: HandshakePermit,
+    id: u64,
+    shutdown: AbortToken,
+    handshake: AbortToken,
+  ) {
     let Ok(guard) = self.gate.enter_owned() else {
       self.done.borrow_mut().push_back(SessionEnd::Closed(id));
       self.notify.notify_one();
@@ -43,7 +52,6 @@ where
     let hook = Rc::clone(&self.hook);
     let done = Rc::clone(&self.done);
     let notify = Rc::clone(&self.notify);
-    let handshake = Rc::clone(&self.handshake);
     let delay = self.cfg.idle_park_delay;
     spawn_local(async move {
       let _guard = guard;
@@ -52,7 +60,7 @@ where
         hook: hook.as_ref(),
         idle_park_delay: delay,
       };
-      let end = run_raw(ctx, raw, id, token, handshake).await;
+      let end = run_raw(ctx, raw, id, shutdown, handshake, permit).await;
       done.borrow_mut().push_back(end);
       notify.notify_one();
     });
@@ -86,7 +94,7 @@ where
         hook: hook.as_ref(),
         idle_park_delay: delay,
       };
-      let end = match handler.resume(resumed).await {
+      let end = match handler.resume(resumed, token.clone()).await {
         Ok(mut conn) => {
           ctx.hook.conn_started(id, &mut conn);
           run_conn(ctx, conn, id, token).await

@@ -383,27 +383,27 @@ where
       }
     }
 
-    let rem = deadline.saturating_duration_since(Instant::now());
-    let guard = match timeout(
-      rem,
-      race_cancel(
-        abort,
-        self.auth.acquire_conn_lease(&lookup, startup_budget, abort),
-      ),
-    )
-    .await
+    // The lease acquisition owns its own deadline and cancellation protocol:
+    // wrapping it in an outer `timeout` would drop an in-flight acquisition
+    // after it already reserved a slot, leaking one quota per cancelled login.
+    let guard = match self
+      .auth
+      .acquire_conn_lease(&lookup, startup_budget, abort)
+      .await
     {
-      Ok(Startup::Done(Ok(guard))) => guard,
-      Ok(Startup::Done(Err(err))) => {
+      Ok(guard) => guard,
+      Err(err) => {
+        if abort.is_aborted() {
+          return Ok(None);
+        }
         reject(&mut conn, &lease_error_diag(err)).await?;
         return Ok(None);
       }
-      Ok(Startup::Cancelled) => return Ok(None),
-      Err(_) => {
-        reject(&mut conn, &startup_timeout_diag()).await?;
-        return Ok(None);
-      }
     };
+    if abort.is_aborted() {
+      self.release_guard(guard).await;
+      return Ok(None);
+    }
 
     let session_auth = lookup.identity.clone();
     let session_bypass_rls = lookup.bypass_rls;
@@ -592,9 +592,14 @@ where
   }
 
   /// Reopens the executor of one rehydrated idle connection.
+  ///
+  /// Every reopen step races the driver `abort` and the token carried by the
+  /// parked session, so a shutdown that lands mid-resume releases the backend
+  /// pid lease instead of leaving a quota slot behind.
   pub(super) async fn resume_session<O>(
     &self,
     resumed: NetResumedConn<PgIdleSession>,
+    abort: AbortToken,
     open: &Mutex<O>,
   ) -> Result<SessionSeed<S, R>>
   where
@@ -603,7 +608,7 @@ where
     let NetResumedConn {
       io,
       tls,
-      abort,
+      abort: idle_abort,
       rx_prefix,
       session,
       ..
@@ -628,65 +633,76 @@ where
     // kTLS, and a userspace-TLS connection keeps its handshake state, so no
     // ciphertext ever reaches the plaintext frame buffer.
     let mut conn = Conn::from_idle_prefixed(peer, IdleState { io, tls, cfg, pool }, &rx_prefix);
-    if abort.is_aborted() {
-      self.release_pid(pid).await;
-      let _ = encode::send_error(&mut conn, &cancel_diag());
-      let _ = conn.flush().await;
-      let _ = conn.shutdown().await;
-      return Err(Error::State("idle connection cancelled"));
+    if abort.is_aborted() || idle_abort.is_aborted() {
+      return Err(self.cancel_resume(pid, &mut conn).await);
     }
-    let opened = {
+    let opened = race_cancel_pair(&abort, &idle_abort, async {
       let mut open = open.lock().await;
       open.open_session(&session_auth, bypass_rls).await
-    };
+    })
+    .await;
     let mut exec = match opened {
-      Ok(exec) => exec,
-      Err(diag) => {
+      Startup::Done(Ok(exec)) => exec,
+      Startup::Done(Err(diag)) => {
         self.release_pid(pid).await;
         reject(&mut conn, &diag).await?;
         return Err(Error::Login("idle session could not reopen"));
       }
+      Startup::Cancelled => return Err(self.cancel_resume(pid, &mut conn).await),
     };
-    if let Some(delta) = guc.as_deref()
-      && let Err(diag) = exec.restore_guc_delta(delta).await
-    {
-      self.release_pid(pid).await;
-      reject(&mut conn, &diag).await?;
-      return Err(Error::Login("idle session could not restore GUCs"));
+    if let Some(delta) = guc.as_deref() {
+      match race_cancel_pair(&abort, &idle_abort, exec.restore_guc_delta(delta)).await {
+        Startup::Done(Ok(())) => {}
+        Startup::Done(Err(diag)) => {
+          self.release_pid(pid).await;
+          reject(&mut conn, &diag).await?;
+          return Err(Error::Login("idle session could not restore GUCs"));
+        }
+        Startup::Cancelled => return Err(self.cancel_resume(pid, &mut conn).await),
+      }
     }
     exec.set_backend_pid(pid);
     let mut prep = prep.map(|table| *table).unwrap_or_default();
     let mut failed_li = Vec::new();
     for (name, entry) in &prep {
-      if let Err(diag) = exec
-        .parse(
+      let parsed = race_cancel_pair(
+        &abort,
+        &idle_abort,
+        exec.parse(
           name.as_str(),
           &entry.sql,
           &entry.param_oid_li,
           TimeoutBudget::empty(),
           &abort,
-        )
-        .await
-      {
-        log::debug!("anydb_pg_server: could not reparse {name}: {diag:?}");
-        failed_li.push(name.clone());
+        ),
+      )
+      .await;
+      match parsed {
+        Startup::Done(Ok(())) => {}
+        Startup::Done(Err(diag)) => {
+          log::debug!("anydb_pg_server: could not reparse {name}: {diag:?}");
+          failed_li.push(name.clone());
+        }
+        Startup::Cancelled => return Err(self.cancel_resume(pid, &mut conn).await),
       }
     }
     for name in failed_li {
       prep.remove(&name);
     }
     let repl = if replication {
-      let opened = {
+      let opened = race_cancel_pair(&abort, &idle_abort, async {
         let mut open = open.lock().await;
         open.open_repl(&session_auth).await
-      };
+      })
+      .await;
       match opened {
-        Ok(repl) => Some(repl),
-        Err(diag) => {
+        Startup::Done(Ok(repl)) => Some(repl),
+        Startup::Done(Err(diag)) => {
           self.release_pid(pid).await;
           reject(&mut conn, &diag).await?;
           return Err(Error::Login("replication handler could not reopen"));
         }
+        Startup::Cancelled => return Err(self.cancel_resume(pid, &mut conn).await),
       }
     } else {
       None
@@ -719,6 +735,19 @@ where
       idle_cancel: Rc::clone(&self.idle_cancel),
       driver_abort: AbortSource::new().token(),
     })
+  }
+
+  /// Releases one resume cancelled before it produced a runnable session.
+  ///
+  /// The backend pid lease is returned before the transport reports the
+  /// cancellation, so a shutdown storm of resumed connections cannot exhaust
+  /// the tenant quota.
+  async fn cancel_resume(&self, pid: u32, conn: &mut Conn) -> Error {
+    self.release_pid(pid).await;
+    let _ = encode::send_error(conn, &cancel_diag());
+    let _ = conn.flush().await;
+    let _ = conn.shutdown().await;
+    Error::State("idle connection cancelled")
   }
 
   /// Sends `FATAL 57P01` to one parked connection and closes it.
@@ -838,6 +867,17 @@ where
   match select(abort.aborted(), fut).await {
     Either::Left(()) => Startup::Cancelled,
     Either::Right(out) => Startup::Done(out),
+  }
+}
+
+/// Races one resume step against both the driver and the parked session tokens.
+async fn race_cancel_pair<T, F>(driver: &AbortToken, parked: &AbortToken, fut: F) -> Startup<T>
+where
+  F: Future<Output = T>,
+{
+  match select(driver.aborted(), select(parked.aborted(), fut)).await {
+    Either::Left(()) | Either::Right(Either::Left(())) => Startup::Cancelled,
+    Either::Right(Either::Right(out)) => Startup::Done(out),
   }
 }
 

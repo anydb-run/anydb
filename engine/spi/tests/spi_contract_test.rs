@@ -8,11 +8,10 @@ use anydb_base::{
 };
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq,
-  EngineModuleSpi, IdleSessionSpi, IdleTls, IdleTlsMode, InlineOutcome, LogicalBatch,
-  LogicalMutation, ProtocolServerSpi, ReplSinkSpi, ReplSourceSpi, ReplicaTag, RunOutcome,
-  SessionIdentity, UsageSinkSpi,
+  EngineModuleSpi, IdleSessionSpi, InlineOutcome, LogicalBatch, LogicalMutation, ProtocolServerSpi,
+  ReplSinkSpi, ReplSourceSpi, ReplicaTag, RunOutcome, SessionIdentity, UsageSinkSpi,
 };
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 
 struct MockAuth;
@@ -24,7 +23,7 @@ impl EngineAuthSpi for MockAuth {
     &self,
     req: &EngineLoginReq<'_>,
     _timeout: TimeoutBudget,
-    _abort: &hio_sync::AbortToken,
+    _abort: &AbortToken,
   ) -> Result<Self::Lookup, Error> {
     let resolved = req.resolve();
     if resolved.tenant_name == Some("acme") {
@@ -37,7 +36,7 @@ impl EngineAuthSpi for MockAuth {
     &self,
     lookup: &Self::Lookup,
     _timeout: TimeoutBudget,
-    _abort: &hio_sync::AbortToken,
+    _abort: &AbortToken,
   ) -> Result<ConnLease, Error> {
     Ok(ConnLease::new(
       EngineKind::Valkey,
@@ -95,7 +94,7 @@ impl ReplSourceSpi for MockRepl {
   async fn apply_batch<'b>(
     &mut self,
     batch: &'b Self::Batch<'b>,
-    _abort: &'b hio_sync::AbortToken,
+    _abort: &'b AbortToken,
   ) -> Result<Tso, Error> {
     self.last_ts = batch.resolved_ts;
     Ok(self.last_ts)
@@ -114,7 +113,7 @@ impl ReplSinkSpi for MockRepl {
     &'a mut self,
     batch: &'b LogicalBatch<'b>,
     _timeout: TimeoutBudget,
-    _abort: &'b hio_sync::AbortToken,
+    _abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, Error> {
     Ok(Some(batch.mutation_li.len()))
   }
@@ -123,7 +122,7 @@ impl ReplSinkSpi for MockRepl {
     &mut self,
     confirmed_ts: Tso,
     _timeout: TimeoutBudget,
-    _abort: &hio_sync::AbortToken,
+    _abort: &AbortToken,
   ) -> Result<(), Error> {
     self.last_ts = confirmed_ts;
     Ok(())
@@ -150,7 +149,7 @@ impl ProtocolServerSpi for MockServer {
   async fn handshake(
     &self,
     _raw: anydb_engine_spi::RawConn,
-    _abort: hio_sync::AbortToken,
+    _abort: AbortToken,
   ) -> Result<anydb_engine_spi::HandshakeOutcome<Self::Conn>, Error> {
     Err(Error::Protocol("not implemented"))
   }
@@ -158,7 +157,7 @@ impl ProtocolServerSpi for MockServer {
   async fn run_active(
     &self,
     _conn: Self::Conn,
-    _abort: hio_sync::AbortToken,
+    _abort: AbortToken,
     _idle_park_delay: Duration,
   ) -> anydb_engine_spi::RunOutcome<Self::Idle> {
     RunOutcome::Closed
@@ -167,6 +166,7 @@ impl ProtocolServerSpi for MockServer {
   async fn resume(
     &self,
     _idle: anydb_engine_spi::ResumedConn<Self::Idle>,
+    _abort: AbortToken,
   ) -> Result<Self::Conn, Error> {
     Err(Error::Protocol("not implemented"))
   }
@@ -290,28 +290,11 @@ fn cdc_origin_validates_anti_loop_range() {
 }
 
 #[test]
-fn idle_tls_from_mode_rejects_inconsistent_pair() {
-  assert!(matches!(
-    IdleTls::from_mode(IdleTlsMode::Plain, None),
-    Ok(IdleTls::Plain)
-  ));
-  assert!(matches!(
-    IdleTls::from_mode(IdleTlsMode::Ktls, None),
-    Ok(IdleTls::Ktls)
-  ));
-  assert!(IdleTls::from_mode(IdleTlsMode::UserTls, None).is_err());
-  // A plain or kernel mode that still carries a userspace state is rejected;
-  // a `TlsState` can only be produced by a real handshake, so the `Some` arm is
-  // covered by the same match and cannot be built in this unit test.
-  assert!(IdleTls::from_mode(IdleTlsMode::Plain, None).is_ok());
-}
-
-#[test]
 fn module_auth_session_repl_and_metering_compose_statically() {
   let layout = KeyspaceLayout::default();
   assert_eq!(MockValkeyModule::DEFAULT_PORT, 6379);
   assert_eq!(
-    MockValkeyModule::keyspace_name(&layout).as_str(),
+    layout.engine_name(EngineKind::Valkey).as_str(),
     "anydb_valkey"
   );
 
