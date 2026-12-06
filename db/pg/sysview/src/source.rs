@@ -223,7 +223,7 @@ pub struct UsageBucket {
   pub txn_rollback_cnt: u64,
 }
 
-/// One per-table usage row from `SYS_USAGE_TABLE`.
+/// One per-table usage row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TableUsage {
   /// Tenant owning the table.

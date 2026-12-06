@@ -7,7 +7,7 @@
 //! tail length, so a key is allocated once.
 //!
 //! The builders are grouped by purpose: [`meta`] owns the metadata directory the
-//! CDC stream observes, and [`coord`] owns coordination leases, accounting and
+//! CDC stream observes, and [`coord`] owns coordination leases, allocations and
 //! replication bookkeeping. This module holds the reserved table identifiers and
 //! the byte primitives both groups share.
 

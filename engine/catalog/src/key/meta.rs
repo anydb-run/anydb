@@ -243,7 +243,7 @@ pub fn schema_diff_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
 ///
 /// The window ends at [`META_STREAM_END`], so the per-database version fence and
 /// its incremental diff journal reach every core while the coordination tables,
-/// replication slots and accounting counters stay out. The bounds are nine-byte
+/// replication slots and statistics counters stay out. The bounds are nine-byte
 /// table prefixes, so the window covers both the `_r` row space and the `_i`
 /// index space.
 pub fn meta_stream_range() -> KeyRange {
