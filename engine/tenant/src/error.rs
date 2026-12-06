@@ -83,6 +83,10 @@ pub enum Error {
   #[error("connection lease ttl must be positive")]
   InvalidLeaseTtl,
 
+  /// The packed worker identity overflows the `NodeId` range.
+  #[error("worker node id out of range")]
+  InvalidWorkerId,
+
   /// A bounded statement, transaction or lock deadline expired.
   #[error("{0}")]
   Timeout(TimeoutKind),
@@ -121,7 +125,7 @@ impl Error {
       Self::Kv(err) => err.sqlstate(),
       Self::Capacity { .. } => "54000",
       Self::CorruptValue | Self::CorruptKey => "22000",
-      Self::InvalidDatabaseId | Self::InvalidLeaseTtl => "22023",
+      Self::InvalidDatabaseId | Self::InvalidLeaseTtl | Self::InvalidWorkerId => "22023",
     }
   }
 
@@ -148,7 +152,8 @@ impl Error {
       | Self::ConnLimitExceeded { .. }
       | Self::LeaseUnderflow
       | Self::LeaseLost
-      | Self::InvalidLeaseTtl => false,
+      | Self::InvalidLeaseTtl
+      | Self::InvalidWorkerId => false,
     }
   }
 
@@ -175,6 +180,7 @@ impl Error {
       Self::TenantNotResident => BaseError::Protocol("tenant snapshot is not resident"),
       Self::InvalidDatabaseId => BaseError::Protocol("invalid numeric database index"),
       Self::InvalidLeaseTtl => BaseError::InvalidParameter("connection lease ttl"),
+      Self::InvalidWorkerId => BaseError::InvalidParameter("worker node id"),
       Self::UnknownTenant
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }

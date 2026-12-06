@@ -81,12 +81,11 @@ pub trait ConnLeaseStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<ConnLeaseSlice>>;
 
-  /// Deletes one owned slice.
+  /// Deletes one slice only while the stored row still matches the caller's
+  /// copy, so a renewal or re-fence that replaced it is never erased.
   fn release_slice(
     &self,
-    scope: ConnLeaseScope,
-    node_id: NodeId,
-    owner_id: LeaseOwnerId,
+    slice: &ConnLeaseSlice,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
@@ -442,22 +441,18 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
     })
   }
 
-  async fn release_slice(
-    &self,
-    scope: ConnLeaseScope,
-    node_id: NodeId,
-    owner_id: LeaseOwnerId,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let key = conn_lease_key(scope, node_id);
+  async fn release_slice(&self, slice: &ConnLeaseSlice, budget: TimeoutBudget) -> Result<()> {
+    let key = conn_lease_key(slice.scope, slice.node_id);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
       let Some(raw) = self.get_one(&key, start_ts, budget).await? else {
-        return Ok(());
+        return Err(Error::LeaseLost);
       };
       let current = ConnLeaseSlice::decode(&raw)?;
-      if current.owner_id != owner_id {
+      // A renewal or another incarnation's re-fence replaced the row; deleting
+      // it now would erase a slice this caller no longer owns.
+      if current != *slice {
         return Err(Error::LeaseLost);
       }
       let mutation = MutationEntry::delete(&key).with_assertion(Assertion::Exist);

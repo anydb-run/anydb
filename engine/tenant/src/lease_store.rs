@@ -7,7 +7,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
+use anydb_base::{NodeId, TimeoutBudget};
 use ihash::HashMap;
 
 use crate::{
@@ -119,22 +119,15 @@ impl ConnLeaseStore for LocalLeaseStore {
     Ok(renewed)
   }
 
-  async fn release_slice(
-    &self,
-    scope: ConnLeaseScope,
-    node_id: NodeId,
-    owner_id: LeaseOwnerId,
-    _budget: TimeoutBudget,
-  ) -> Result<()> {
+  async fn release_slice(&self, slice: &ConnLeaseSlice, _budget: TimeoutBudget) -> Result<()> {
     let mut state = self.state.borrow_mut();
-    let key = (scope, node_id);
+    let key = (slice.scope, slice.node_id);
     match state.slice.get(&key).copied() {
-      None => Ok(()),
-      Some(current) if current.owner_id == owner_id => {
+      Some(current) if current == *slice => {
         state.slice.remove(&key);
         Ok(())
       }
-      Some(_) => Err(Error::LeaseLost),
+      _ => Err(Error::LeaseLost),
     }
   }
 

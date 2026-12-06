@@ -46,12 +46,6 @@ impl EnabledEngineSet {
     self.0
   }
 
-  /// Whether no engine is enabled.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.0 == 0
-  }
-
   /// Whether `engine` is enabled.
   #[inline]
   pub const fn contains(self, engine: EngineKind) -> bool {
@@ -62,12 +56,6 @@ impl EnabledEngineSet {
   #[inline]
   pub const fn insert(&mut self, engine: EngineKind) {
     self.0 |= engine_bit(engine);
-  }
-
-  /// Disables `engine`.
-  #[inline]
-  pub const fn remove(&mut self, engine: EngineKind) {
-    self.0 &= !engine_bit(engine);
   }
 }
 

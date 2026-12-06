@@ -68,23 +68,17 @@ const WORKER_NODE_OFFSET: u64 = 1;
 /// Maps one cluster node id and worker core index onto a unique `NodeId`.
 ///
 /// The pair is packed into one 64-bit value and offset by one, so `(0, 0)`
-/// still yields a non-zero identifier and different pairs stay different.
-/// Every worker core of one process must pass its own `core_id`; sharing a
-/// `NodeId` across cores makes their `SYS_CONN_LEASE` slices overwrite and
-/// expire each other.
+/// still yields a non-zero identifier. Every ordered pair except the all-ones
+/// `(u32::MAX, u32::MAX)` maps to a distinct `NodeId`; that single pair
+/// overflows the packed range and returns `None` instead of wrapping onto
+/// another core. Every worker core of one process must pass its own `core_id`;
+/// sharing a `NodeId` across cores makes their `SYS_CONN_LEASE` slices
+/// overwrite and expire each other.
 #[inline]
-pub const fn worker_node_id(cluster_node_id: u32, core_id: u32) -> NodeId {
-  let raw = pack_worker_id(cluster_node_id, core_id);
-  match NodeId::new(raw) {
-    Some(node_id) => node_id,
-    // The offset makes only the all-ones pair wrap to zero; fall back to the
-    // neighbouring core so the helper stays total without an unwrap.
-    None => worker_node_id(cluster_node_id, core_id.wrapping_add(1)),
+pub const fn worker_node_id(cluster_node_id: u32, core_id: u32) -> Option<NodeId> {
+  let packed = ((cluster_node_id as u64) << 32) | (core_id as u64);
+  match packed.checked_add(WORKER_NODE_OFFSET) {
+    Some(raw) => NodeId::new(raw),
+    None => None,
   }
-}
-
-/// Packs one `(cluster, core)` pair into a non-zero raw identifier.
-#[inline]
-const fn pack_worker_id(cluster_node_id: u32, core_id: u32) -> u64 {
-  ((cluster_node_id as u64) << 32 | core_id as u64).wrapping_add(WORKER_NODE_OFFSET)
 }

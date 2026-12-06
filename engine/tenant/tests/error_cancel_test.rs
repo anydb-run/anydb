@@ -19,7 +19,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvError;
 use anydb_tenant::{
   AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, DEFAULT_NEG_CACHE_TTL_MS,
-  EnabledEngineSet, EngineAllocation, Error as TenantError, LeaseReq, NoopLoader,
+  EnabledEngineSet, EngineAllocation, Error as TenantError, LeaseReq, LocalLeaseStore, NoopLoader,
   PlatformRoleBinding, TenantCache, TenantLoader, TenantMeta, TenantPlane, TenantRole,
   TenantSnapshot, worker_node_id,
 };
@@ -178,9 +178,7 @@ impl ConnLeaseStore for PendingStore {
 
   async fn release_slice(
     &self,
-    _scope: ConnLeaseScope,
-    _node_id: NodeId,
-    _owner_id: LeaseOwnerId,
+    _slice: &ConnLeaseSlice,
     _budget: TimeoutBudget,
   ) -> Result<(), TenantError> {
     Ok(())
@@ -334,6 +332,7 @@ fn tenant_error_classification_matrix() {
     (TenantError::LeaseUnderflow, "08P01", false, None),
     (TenantError::LeaseLost, "08P01", false, None),
     (TenantError::InvalidLeaseTtl, "22023", false, None),
+    (TenantError::InvalidWorkerId, "22023", false, None),
     (
       TenantError::Timeout(TimeoutKind::Lock),
       TimeoutKind::Lock.sqlstate(),
@@ -382,6 +381,10 @@ fn tenant_error_maps_onto_the_protocol_neutral_error() {
   ));
   assert!(matches!(
     TenantError::InvalidLeaseTtl.to_base(),
+    BaseError::InvalidParameter(_)
+  ));
+  assert!(matches!(
+    TenantError::InvalidWorkerId.to_base(),
     BaseError::InvalidParameter(_)
   ));
   assert!(matches!(
@@ -443,19 +446,18 @@ fn negative_cache_entry_expires() -> TestResult {
 }
 
 #[test]
-fn worker_node_id_keeps_each_worker_core_distinct() {
+fn worker_node_id_keeps_each_worker_core_distinct() -> TestResult {
   let pair_li = [
     (0_u32, 0_u32),
     (0, 1),
-    (0, 2),
     (1, 0),
-    (1, 1),
-    (7, 3),
-    (u32::MAX, u32::MAX),
+    (u32::MAX, 0),
+    (u32::MAX, u32::MAX - 1),
   ];
   let mut id_li = Vec::new();
   for (cluster_node_id, core_id) in pair_li {
-    let node_id = worker_node_id(cluster_node_id, core_id);
+    let node_id = worker_node_id(cluster_node_id, core_id)
+      .expect("every pair except the all-ones pair must map");
     assert_ne!(node_id.get(), 0);
     assert!(
       !id_li.contains(&node_id),
@@ -463,5 +465,18 @@ fn worker_node_id_keeps_each_worker_core_distinct() {
     );
     id_li.push(node_id);
   }
+  assert!(worker_node_id(u32::MAX, u32::MAX).is_none());
   assert_eq!(worker_node_id(1, 0), worker_node_id(1, 0));
+  assert!(matches!(
+    TenantPlane::with_node(
+      4,
+      NoopLoader,
+      LocalLeaseStore::new(),
+      u32::MAX,
+      u32::MAX,
+      LeaseOwnerId::default(),
+    ),
+    Err(TenantError::InvalidWorkerId)
+  ));
+  Ok(())
 }

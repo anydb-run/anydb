@@ -4,7 +4,7 @@
 //! TiKV cluster, so the rename, delete and unique-index assertions below run
 //! through the production prewrite path.
 
-use std::error;
+use std::{error, rc::Rc};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope, TenantId,
@@ -21,6 +21,9 @@ use anydb_tenant::{
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use support::{GateState, GateStore, PausePhase};
+
+mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -522,6 +525,131 @@ fn renewal_reports_lease_lost_when_the_cap_is_exhausted() -> TestResult {
       Err(TenantError::LeaseLost)
     ));
     assert!(plane.lease_slice(engine_scope).is_none());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn release_serializes_a_same_scope_acquisition() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let gate = GateState::new();
+    let node_id = NodeId::new(1).expect("non-zero");
+    let plane = TenantPlane::with_store(
+      8,
+      NoopLoader,
+      GateStore::new(Rc::clone(&gate)),
+      node_id,
+      LeaseOwnerId::default(),
+    )?;
+    plane.install_snapshot(auth_snapshot(8, 4, -1));
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1"))?;
+    let first = plane
+      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
+      .await?;
+    let tenant_id = TenantId::new(7);
+    let tenant_scope = ConnLeaseScope::Tenant { tenant_id };
+    let engine_scope = ConnLeaseScope::Engine {
+      tenant_id,
+      engine: EngineKind::Pg,
+    };
+    let old = gate.slice_of(tenant_scope, node_id).expect("tenant slice");
+    gate.now_ms.set(LEASE_TTL_MS / 2);
+    gate.pause_on(PausePhase::Release, tenant_scope);
+
+    let (released, acquired) = hio::join(plane.release_conn_lease(first), async {
+      gate.entered.notified().await;
+      let (result, ()) = hio::join(
+        plane.acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token),
+        async {
+          gate.opened.notify_one();
+        },
+      )
+      .await;
+      result
+    })
+    .await;
+    released?;
+    let _ = acquired?;
+    assert!(gate.release_done.get());
+    let fresh = gate
+      .slice_of(tenant_scope, node_id)
+      .expect("fresh tenant slice");
+    assert_ne!(fresh, old);
+    assert_eq!(
+      fresh,
+      plane.lease_slice(tenant_scope).expect("plane tenant slice")
+    );
+    assert_eq!(
+      gate.slice_of(engine_scope, node_id),
+      plane.lease_slice(engine_scope)
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn release_spares_a_slice_reoccupied_while_waiting() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let gate = GateState::new();
+    let node_id = NodeId::new(1).expect("non-zero");
+    let plane = TenantPlane::with_store(
+      8,
+      NoopLoader,
+      GateStore::new(Rc::clone(&gate)),
+      node_id,
+      LeaseOwnerId::default(),
+    )?;
+    // Only the role layer has a finite cap, so one scope serializes the race.
+    plane.install_snapshot(auth_snapshot(0, 0, 2));
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1"))?;
+    let first = plane
+      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
+      .await?;
+    let role_scope = ConnLeaseScope::Role {
+      tenant_id: TenantId::new(7),
+      engine: EngineKind::Pg,
+      role_id: RoleId::new(3),
+    };
+    assert_eq!(
+      gate
+        .slice_of(role_scope, node_id)
+        .expect("role slice")
+        .granted,
+      1
+    );
+    gate.pause_on(PausePhase::Reserve, role_scope);
+
+    let (acquired, released) = hio::join(
+      plane.acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token),
+      async {
+        gate.entered.notified().await;
+        let (result, ()) = hio::join(plane.release_conn_lease(first), async {
+          gate.opened.notify_one();
+        })
+        .await;
+        result
+      },
+    )
+    .await;
+    let _ = acquired?;
+    released?;
+    assert_eq!(gate.release_cnt.get(), 0);
+    let kept = gate
+      .slice_of(role_scope, node_id)
+      .expect("reoccupied slice");
+    assert_eq!(kept.granted, 2);
+    assert_eq!(
+      kept,
+      plane.lease_slice(role_scope).expect("plane role slice")
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
