@@ -3,7 +3,7 @@
 use std::{error, rc::Rc, thread::Builder, time::Duration};
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedReplBackend, EmbedSqlSession};
-use anydb_base::RoleScope;
+use anydb_base::{RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
@@ -54,12 +54,15 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
           .ok_or("default tenant missing")?;
         let mut role = engine
           .catalog
-          .get_role_by_name(tenant_id, "anydb")
+          .get_role_by_name(tenant_id, "anydb", TimeoutBudget::empty())
           .await?
           .ok_or("default role missing")?;
         let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
         role.scram_verifier = Some(secret.encode().into_bytes());
-        engine.catalog.alter_role(&role).await?;
+        engine
+          .catalog
+          .alter_role(&role, TimeoutBudget::empty())
+          .await?;
         let db_id = engine
           .dir
           .borrow()

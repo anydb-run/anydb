@@ -11,14 +11,26 @@ use anydb_kv::{KvClient, KvError, KvResult, MutationEntry, TiKvTxn, TxnCfg};
 pub const REQUEST_SOURCE: &str = "internal_catalog";
 
 /// Reserves identifiers with a fresh transaction.
+///
+/// `request_source` labels the commit with the calling subsystem so billing and
+/// request tracing never attribute auto-id, DDL or index writes to the catalog.
 pub async fn commit_mutation_li<B: KvClient + Clone + 'static>(
   backend: &B,
   mutation_li: Vec<MutationEntry>,
   primary: &[u8],
   budget: TimeoutBudget,
+  request_source: &'static str,
 ) -> KvResult<u64> {
   let start_ts = backend.tso().await?;
-  commit_mutation_li_at(backend, start_ts, mutation_li, primary, budget).await
+  commit_mutation_li_at(
+    backend,
+    start_ts,
+    mutation_li,
+    primary,
+    budget,
+    request_source,
+  )
+  .await
 }
 
 /// Commits mutations that were read and validated at `start_ts`.
@@ -32,13 +44,14 @@ pub async fn commit_mutation_li_at<B: KvClient + Clone + 'static>(
   mutation_li: Vec<MutationEntry>,
   primary: &[u8],
   budget: TimeoutBudget,
+  request_source: &'static str,
 ) -> KvResult<u64> {
   if mutation_li.is_empty() {
     return Ok(0);
   }
   let mut txn = TiKvTxn::begin_at(backend.clone(), TxnCfg::optimistic(), budget, start_ts)
     .await?
-    .with_request_source(REQUEST_SOURCE);
+    .with_request_source(request_source);
   txn.record_mutation_li(mutation_li, primary)?;
   Ok(txn.commit().await?.commit_ts)
 }

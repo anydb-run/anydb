@@ -1491,7 +1491,7 @@ impl EngineCtx {
     };
     self
       .catalog
-      .put_raw(&embed_snapshot_key(), &encoded)
+      .put_raw(&embed_snapshot_key(), &encoded, TimeoutBudget::empty())
       .await?;
     Ok(())
   }
@@ -1502,7 +1502,11 @@ impl EngineCtx {
   ///
   /// Returns catalog read or decode failure.
   pub async fn reload_embed_meta(&self) -> Result<bool> {
-    let Some(raw) = self.catalog.get_raw(&embed_snapshot_key()).await? else {
+    let Some(raw) = self
+      .catalog
+      .get_raw(&embed_snapshot_key(), TimeoutBudget::empty())
+      .await?
+    else {
       self.dir_dirty.set(false);
       return Ok(false);
     };
@@ -1800,7 +1804,10 @@ impl EngineCtx {
       max_conn: 0,
       require_tls: false,
     };
-    self.catalog.register_tenant(&meta).await?;
+    self
+      .catalog
+      .register_tenant(&meta, TimeoutBudget::empty())
+      .await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
     self.persist_embed_meta().await?;
     Ok(meta)
@@ -1819,7 +1826,10 @@ impl EngineCtx {
   ) -> Result<DatabaseMeta> {
     let existing = self.dir.borrow().database(tenant_id, name);
     if let Some(db_id) = existing
-      && let Some(meta) = self.catalog.get_database(tenant_id, db_id).await?
+      && let Some(meta) = self
+        .catalog
+        .get_database(tenant_id, db_id, TimeoutBudget::empty())
+        .await?
     {
       self
         .dir
@@ -1855,7 +1865,10 @@ impl EngineCtx {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
-    self.catalog.register_database(tenant_id, &meta).await?;
+    self
+      .catalog
+      .register_database(tenant_id, &meta, TimeoutBudget::empty())
+      .await?;
     {
       let mut dir = self.dir.borrow_mut();
       dir.insert_database(tenant_id, name, db_id);
@@ -1905,7 +1918,10 @@ impl EngineCtx {
       scram_verifier,
       timeout_ceiling: TimeoutCeiling::default(),
     };
-    self.catalog.create_role(&meta).await?;
+    self
+      .catalog
+      .create_role(&meta, TimeoutBudget::empty())
+      .await?;
     Ok(meta)
   }
 
@@ -1992,7 +2008,10 @@ impl EngineCtx {
       force_rls: false,
       owner,
     };
-    self.catalog.register_table(&meta, 1).await?;
+    self
+      .catalog
+      .register_table(&meta, 1, TimeoutBudget::empty())
+      .await?;
     Ok(meta)
   }
 

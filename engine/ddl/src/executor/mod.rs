@@ -18,11 +18,12 @@ use std::{rc::Rc, time::Instant};
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, NodeLease,
   SchemaDiff, SchemaDiffKind, SchemaVer, TableExtList, TableMeta, gc_task_key, node_lease_prefix,
-  obj_key, oid_key, oid_value, schema_diff_key, schema_ver_key, tso_physical_ms,
+  obj_key, oid_key, oid_value, schema_diff_key, schema_ver_key,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -646,7 +647,10 @@ impl<B: KvClient> DdlExecutor<B> {
     let diff = SchemaDiff {
       version: next_ver,
       kind,
+      schema_id: meta.schema_id,
+      old_schema_id: None,
       table_id: meta.table_id,
+      old_table_id: None,
       payload: Vec::new(),
     };
     Ok((

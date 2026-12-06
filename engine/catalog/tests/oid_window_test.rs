@@ -3,12 +3,11 @@
 use std::error;
 
 use anydb_catalog::{
-  SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_CONN_LEASE, SYS_DDL_JOB,
-  SYS_DDL_LEASE, SYS_GC_LEASE, SYS_GC_TASK, SYS_IVM_LEASE, SYS_META_DB, SYS_META_OBJ, SYS_META_OID,
-  SYS_META_ROLE, SYS_META_SCHEMA, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT,
+  SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_DDL_JOB, SYS_DDL_LEASE,
+  SYS_GC_LEASE, SYS_GC_TASK, SYS_IVM_LEASE, SYS_META_DB, SYS_META_OBJ, SYS_META_OID, SYS_META_ROLE,
+  SYS_META_SCHEMA, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT,
   SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SYS_SSI_EPOCH, SYS_STATS, SYS_SUB_LEASE, SYS_USAGE_BUCKET,
-  SYS_USAGE_CURRENT, SYS_USAGE_LEASE, SYS_USAGE_TABLE, autoid_key, autoid_tenant_end, is_meta_key,
-  is_system_key,
+  SYS_USAGE_CURRENT, SYS_USAGE_LEASE, autoid_key, autoid_tenant_end, is_meta_key, is_system_key,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -36,10 +35,8 @@ fn reserved_system_id_is_unique() -> TestResult {
     SYS_ADVISORY_LOCK,
     SYS_SUB_LEASE,
     SYS_CANCEL_SIGNAL,
-    SYS_CONN_LEASE,
     SYS_USAGE_CURRENT,
     SYS_USAGE_BUCKET,
-    SYS_USAGE_TABLE,
     SYS_USAGE_LEASE,
     SYS_STATS,
     SYS_AUTOID,
@@ -57,7 +54,7 @@ fn reserved_system_id_is_unique() -> TestResult {
 }
 
 #[test]
-fn coordination_tables_stay_outside_the_metadata_stream() -> TestResult {
+fn coordination_table_stay_outside_the_metadata_stream() -> TestResult {
   for key in [
     autoid_key(1, 2, 3),
     anydb_catalog::node_lease_key(1),
@@ -65,7 +62,6 @@ fn coordination_tables_stay_outside_the_metadata_stream() -> TestResult {
     anydb_catalog::advisory_lock_key(1, 2, 3),
     anydb_catalog::sub_lease_key(1, 2, 3),
     anydb_catalog::cancel_signal_key(1, 2, 3),
-    anydb_catalog::conn_lease_key(1, 2, 3, 4, 5),
   ] {
     assert!(!is_meta_key(&key));
     assert!(is_system_key(&key));

@@ -3067,7 +3067,7 @@ async fn exec_alter_database(
   };
   let Some(mut db_meta) = engine
     .catalog
-    .get_database(auth.tenant_id, db_id)
+    .get_database(auth.tenant_id, db_id, TimeoutBudget::empty())
     .await
     .map_err(store_diag)?
   else {
@@ -3076,7 +3076,7 @@ async fn exec_alter_database(
   apply_timeout_set(sql, &mut db_meta.timeout_ceiling);
   engine
     .catalog
-    .update_database(auth.tenant_id, &db_meta)
+    .update_database(auth.tenant_id, &db_meta, TimeoutBudget::empty())
     .await
     .map_err(store_diag)?;
   Ok(())
@@ -3089,7 +3089,11 @@ async fn exec_alter_role(
   sql: &str,
 ) -> PgResult<()> {
   let upper = sql.to_ascii_uppercase();
-  let Ok(Some(mut role)) = engine.catalog.get_role_by_name(auth.tenant_id, name).await else {
+  let Ok(Some(mut role)) = engine
+    .catalog
+    .get_role_by_name(auth.tenant_id, name, TimeoutBudget::empty())
+    .await
+  else {
     return Ok(());
   };
   if upper.contains("NOBYPASSRLS") {
@@ -3103,7 +3107,11 @@ async fn exec_alter_role(
     role.scope = RoleScope::ClusterSuperuser;
   }
   apply_timeout_set(sql, &mut role.timeout_ceiling);
-  engine.catalog.alter_role(&role).await.map_err(store_diag)?;
+  engine
+    .catalog
+    .alter_role(&role, TimeoutBudget::empty())
+    .await
+    .map_err(store_diag)?;
   Ok(())
 }
 
@@ -3210,7 +3218,7 @@ async fn exec_drop_database(
 
     engine
       .catalog
-      .delete_database(auth.tenant_id, db_id)
+      .delete_database(auth.tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?;
     engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
@@ -3232,7 +3240,7 @@ async fn exec_drop_role(
     };
     let Some(role) = engine
       .catalog
-      .get_role_by_name(auth.tenant_id, &name)
+      .get_role_by_name(auth.tenant_id, &name, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?
     else {
@@ -3246,7 +3254,7 @@ async fn exec_drop_role(
     };
     engine
       .catalog
-      .drop_role(auth.tenant_id, role.role_id)
+      .drop_role(auth.tenant_id, role.role_id, TimeoutBudget::empty())
       .await
       .map_err(store_diag)?;
   }
@@ -4349,7 +4357,10 @@ async fn drop_table_storage(engine: &EngineCtx, auth: &SessionIdentity, embed: E
     embed.meta.table_id.get(),
   );
   let oid = oid_key(auth.tenant_id.get(), auth.db_id.get(), embed.meta.pg_oid);
-  let _ = engine.catalog.delete_raw_li(&[obj, oid]).await;
+  let _ = engine
+    .catalog
+    .delete_raw_li(&[obj, oid], TimeoutBudget::empty())
+    .await;
   engine.tier2.drop_table_gin(embed.meta.table_id.get());
   engine.tier2.drop_table_hnsw(embed.meta.table_id.get());
   engine.tier2.drop_policy(embed.meta.table_id.get(), None);

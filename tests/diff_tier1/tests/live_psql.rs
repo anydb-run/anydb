@@ -3,6 +3,7 @@
 use std::{error, process::Command, rc::Rc, time::Duration};
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedAuthLookup, EmbedSqlSession};
+use anydb_base::TimeoutBudget;
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
@@ -87,12 +88,15 @@ async fn start_server(
     .ok_or("default tenant missing")?;
   let mut role = engine
     .catalog
-    .get_role_by_name(tenant_id, "anydb")
+    .get_role_by_name(tenant_id, "anydb", TimeoutBudget::empty())
     .await?
     .ok_or("default role missing")?;
   let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
   role.scram_verifier = Some(secret.encode().into_bytes());
-  engine.catalog.alter_role(&role).await?;
+  engine
+    .catalog
+    .alter_role(&role, TimeoutBudget::empty())
+    .await?;
 
   let server_cfg = ServerCfg {
     tls_mode: tls,

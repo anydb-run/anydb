@@ -67,8 +67,6 @@ const MESH_RING_CAP: usize = 256;
 const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
 const USAGE_RING_CAP: usize = 8192;
-/// PD lease identifier of the GC coordinator.
-pub const SYS_GC_LEASE: u64 = 6;
 /// Lease identifier of the usage compactor.
 pub const SYS_USAGE_LEASE: u64 = 131;
 
@@ -382,7 +380,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let wake = WakeMatrix::new_with_state(state_li).map_err(|err| err.to_string())?;
   let gc = GcCoordinator::new(
     &engine.keyspace,
-    u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX),
+    u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
   );
   let backend = engine.kv_backend();
   let keyspace_id = engine.keyspace.id().get();
@@ -436,6 +434,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
         gc_owner_id,
         gc_epoch,
         GC_LEASE_TTL_MS,
+        TimeoutBudget::empty(),
       )
       .await
       .ok()
@@ -1074,6 +1073,7 @@ impl AnyDbInstance {
         self.gc_owner_id,
         self.gc_lease_epoch,
         GC_LEASE_TTL_MS,
+        TimeoutBudget::empty(),
       )
       .await?;
       if lease_held.is_some() {
@@ -1081,7 +1081,7 @@ impl AnyDbInstance {
         if let Ok(ts) = self.engine.tso.tso().await {
           let gc = GcCoordinator::new(
             &self.engine.keyspace,
-            u16::try_from(SYS_GC_LEASE).unwrap_or(u16::MAX),
+            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
           );
           let backend = self.engine.kv_backend();
           let policy = GcAdvance {
@@ -1470,11 +1470,14 @@ async fn persist_usage_slice(engine: &EngineCtx, msg: UsageFlushMsg) -> Result<(
   let lease_val = unix_now_ms().to_be_bytes().to_vec();
   engine
     .catalog
-    .put_raw_li(&[
-      (cur_key, raw.clone()),
-      (bucket_key, raw),
-      (lease_key, lease_val),
-    ])
+    .put_raw_li(
+      &[
+        (cur_key, raw.clone()),
+        (bucket_key, raw),
+        (lease_key, lease_val),
+      ],
+      TimeoutBudget::empty(),
+    )
     .await?;
   engine.record_usage_compaction(msg);
   Ok(())

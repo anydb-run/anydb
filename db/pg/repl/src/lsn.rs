@@ -120,15 +120,6 @@ impl LsnTsoCodec {
   }
 }
 
-/// TSO physical milliseconds of one commit timestamp.
-///
-/// Cross-node lease and snapshot expiry must advance with the globally monotonic
-/// PD clock rather than a node-local wall clock.
-#[inline]
-pub fn tso_physical_ms(tso: u64) -> u64 {
-  tso >> anydb_base::TSO_LOGICAL_BIT
-}
-
 /// Stable `IDENTIFY_SYSTEM.systemid` bound to one PD cluster and keyspace.
 ///
 /// Hashing hides the PD cluster identifier and keeps two keyspaces of the same

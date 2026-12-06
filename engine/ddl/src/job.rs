@@ -8,8 +8,8 @@
 
 use std::{cell::RefCell, time::Instant};
 
-use anydb_base::{KeyRange, LeaseOwnerId, TimeoutBudget, strinc};
-use anydb_catalog::{DdlLease, SYS_DDL_JOB, is_cas_conflict, tso_physical_ms};
+use anydb_base::{KeyRange, LeaseOwnerId, TimeoutBudget, strinc, tso_physical_ms};
+use anydb_catalog::{DdlLease, SYS_DDL_JOB, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -29,8 +29,6 @@ pub const DEFAULT_DDL_LEASE_MS: u64 = 5_000;
 const ACTIVE_TAG: u8 = b'j';
 /// Row marker of one archived DDL job.
 const ARCHIVE_TAG: u8 = b'a';
-/// Row marker of one shard lease.
-const LEASE_TAG: u8 = b'l';
 /// Record marker shared with the catalog layout.
 const RECORD_MARKER: [u8; 2] = *b"_r";
 /// Fixed number of jobs read per page.
@@ -241,17 +239,6 @@ pub(crate) fn archive_range(shard: u16) -> KeyRange {
   prefix_range(shard_prefix(ARCHIVE_TAG, shard))
 }
 
-/// Key of one shard lease row.
-fn shard_lease_key(shard: u16) -> Vec<u8> {
-  let mut out = Vec::with_capacity(14);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(anydb_catalog::SYS_DDL_LEASE));
-  out.extend_from_slice(&RECORD_MARKER);
-  out.push(LEASE_TAG);
-  out.extend_from_slice(&shard.to_be_bytes());
-  out
-}
-
 /// Builds the half-open range of one key prefix.
 fn prefix_range(prefix: Vec<u8>) -> KeyRange {
   match strinc(&prefix) {
@@ -433,7 +420,7 @@ impl<B: KvClient> DdlQueue<B> {
 
   /// Installs or renews the durable shard lease.
   async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<bool> {
-    let key = shard_lease_key(shard);
+    let key = anydb_catalog::ddl_shard_lease_key(shard);
     let ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
     let current = self
@@ -563,7 +550,7 @@ pub(crate) async fn commit_mutation_li<B: KvClient>(
   let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
     return Ok(backend.tso().await?);
   };
-  anydb_catalog::commit_mutation_li(backend, mutation_li, &primary, budget)
+  anydb_catalog::commit_mutation_li(backend, mutation_li, &primary, budget, "internal_ddl")
     .await
     .map_err(into_error)
 }
@@ -578,9 +565,16 @@ pub(crate) async fn commit_mutation_li_at<B: KvClient>(
   let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
     return Ok(backend.tso().await?);
   };
-  anydb_catalog::commit_mutation_li_at(backend, start_ts, mutation_li, &primary, budget)
-    .await
-    .map_err(into_error)
+  anydb_catalog::commit_mutation_li_at(
+    backend,
+    start_ts,
+    mutation_li,
+    &primary,
+    budget,
+    "internal_ddl",
+  )
+  .await
+  .map_err(into_error)
 }
 
 /// Maps a storage-client failure into the DDL error surface.

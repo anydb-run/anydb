@@ -1,6 +1,7 @@
 //! Structured table-store errors with their PostgreSQL SQLSTATE mapping.
 
 use core::result;
+use std::io;
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
@@ -136,9 +137,9 @@ impl Error {
       Self::Timeout(kind) => Some(*kind),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       Self::Kv(err) => err.timeout_kind(),
-      Self::Catalog(CatalogError::Kv(err)) => err.timeout_kind(),
+      Self::Catalog(err) => err.timeout_kind(),
       Self::Index(IndexError::Kv(err)) => err.timeout_kind(),
-      Self::Index(IndexError::Catalog(CatalogError::Kv(err))) => err.timeout_kind(),
+      Self::Index(IndexError::Catalog(err)) => err.timeout_kind(),
       _ => None,
     }
   }
@@ -148,10 +149,20 @@ impl Error {
     match self {
       Self::Serialization(_) => true,
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
+      Self::Base(BaseError::Io(err))
+        if matches!(
+          err.kind(),
+          io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+        ) =>
+      {
+        true
+      }
       Self::Kv(err) => err.is_retryable(),
-      Self::Catalog(CatalogError::Kv(err)) => err.is_retryable(),
+      Self::Catalog(err) => err.is_retryable(),
       Self::Index(IndexError::Kv(err)) => err.is_retryable(),
-      Self::Index(IndexError::Catalog(CatalogError::Kv(err))) => err.is_retryable(),
+      Self::Index(IndexError::Catalog(err)) => err.is_retryable(),
       _ => false,
     }
   }

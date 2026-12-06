@@ -7,6 +7,9 @@ use crate::{
   id::{DatabaseId, RoleId, TenantId},
 };
 
+/// Bit of [`UsageSlice::flag`] marking non-billable internal accounting.
+pub const FLAG_INTERNAL: u8 = 1;
+
 /// Per-tenant, per-database, per-role billing delta emitted by any engine worker core.
 ///
 /// Kept `Copy` and fixed-size so hot paths accumulate metrics without heap
@@ -15,7 +18,8 @@ use crate::{
 #[repr(C)]
 pub struct UsageSlice {
   engine_tag: u8,
-  pad: [u8; 7],
+  flag: u8,
+  pad: [u8; 6],
   /// Cluster node identifier.
   pub node_id: u64,
   /// Tenant identifier (`u64`).
@@ -57,7 +61,8 @@ impl UsageSlice {
   ) -> Self {
     Self {
       engine_tag: engine as u8,
-      pad: [0; 7],
+      flag: 0,
+      pad: [0; 6],
       node_id,
       tenant_id: tenant_id.get(),
       db_id: db_id.get(),
@@ -79,6 +84,25 @@ impl UsageSlice {
   #[must_use]
   pub const fn engine(&self) -> Option<EngineKind> {
     EngineKind::from_tag(self.engine_tag)
+  }
+
+  /// Marks this slice as non-billable internal accounting.
+  #[inline]
+  #[must_use]
+  pub const fn with_internal(mut self, internal: bool) -> Self {
+    if internal {
+      self.flag |= FLAG_INTERNAL;
+    } else {
+      self.flag &= !FLAG_INTERNAL;
+    }
+    self
+  }
+
+  /// Whether this slice tracks internal, non-billable work.
+  #[inline]
+  #[must_use]
+  pub const fn is_internal(&self) -> bool {
+    self.flag & FLAG_INTERNAL != 0
   }
 
   /// Whether no billable resource counter was touched.

@@ -271,7 +271,14 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let fut = commit_mutation_li_at(self.client.as_ref(), start_ts, mutation_li, primary, budget);
+    let fut = commit_mutation_li_at(
+      self.client.as_ref(),
+      start_ts,
+      mutation_li,
+      primary,
+      budget,
+      REQUEST_SOURCE,
+    );
     Box::pin(fut).await?;
     Ok(())
   }

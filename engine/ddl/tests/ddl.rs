@@ -979,32 +979,34 @@ fn gc_lease_fences_other_core_and_expires() -> TestResult {
     let catalog = Catalog::new(backend(&cluster)?)?;
     let owner_a = LeaseOwnerId::new([7; 16]);
     let owner_b = LeaseOwnerId::new([8; 16]);
-    // Install an already-expired lease, then let another node take it over.
+    let budget = TimeoutBudget::empty();
+    // Install an already-expired lease row, then let another node take it over.
     catalog
-      .put_gc_lease(
-        1,
-        GcLease {
+      .put_raw(
+        &anydb_catalog::gc_lease_key(1),
+        &GcLease {
           owner_id: owner_a,
           lease_epoch: 1,
           expire_ts_ms: 1,
-        },
+        }
+        .encode(),
+        budget,
       )
       .await?;
-    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 2).await?);
-    assert!(
-      GcQueue::acquire_lease(&catalog, 1, owner_b, 1, 500)
-        .await?
-        .is_some()
-    );
-    assert!(GcQueue::lease_held(&catalog, 1, owner_b, 1_000_000).await?);
-    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, u64::MAX, budget).await?);
+    let second = GcQueue::acquire_lease(&catalog, 1, owner_b, 1, 500, budget)
+      .await?
+      .ok_or("expired lease must be taken over")?;
+    assert!(second.lease_epoch > 1);
+    assert!(GcQueue::lease_held(&catalog, 1, owner_b, 0, budget).await?);
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 0, budget).await?);
     // A live lease is never stolen by another owner.
     assert!(
-      GcQueue::acquire_lease(&catalog, 1, owner_a, 1, 500)
+      GcQueue::acquire_lease(&catalog, 1, owner_a, 1, 500, budget)
         .await?
         .is_none()
     );
-    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, 1_000_000).await?);
+    assert!(!GcQueue::lease_held(&catalog, 1, owner_a, u64::MAX, budget).await?);
     Ok(())
   })
 }

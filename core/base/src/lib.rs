@@ -73,5 +73,5 @@ pub use tier::{StorageTier, TierPolicy, TierWritePolicy};
 pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
-pub use usage::UsageSlice;
-pub use version::{TSO_LOGICAL_BIT, Tso};
+pub use usage::{FLAG_INTERNAL, UsageSlice};
+pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};

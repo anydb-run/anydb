@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::SqlType;
+use anydb_base::{SqlType, tso_physical_ms};
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
@@ -19,7 +19,7 @@ use crate::{
   backend::{ReplBackend, ReplConfig, ReplWrite},
   command::{CreateSlotReq, ReplCommand, StartReplReq, StreamingMode, parse},
   error::{Error, Result},
-  lsn::{LsnTsoCodec, lsn_text, system_id, tso_physical_ms},
+  lsn::{LsnTsoCodec, lsn_text, system_id},
   publisher::{PgReplStream, StreamSetup},
   slot::{SlotState, safe_point, service_id, slot_key, validate_ident},
   snapshot::{SnapshotAction, SnapshotRecord, snapshot_key},

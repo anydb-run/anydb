@@ -1,0 +1,224 @@
+//! Tenant, database and schema-version API.
+
+use super::*;
+
+impl<B: KvClient> Catalog<B> {
+  /// Lists every tenant descriptor persisted in `SYS_META_DB`.
+  pub async fn list_tenant_li(&self, budget: TimeoutBudget) -> Result<Vec<TenantMeta>> {
+    let begin = tenant_prefix();
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut tenant_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      tenant_li.push(TenantMeta::decode(&raw)?);
+    }
+    Ok(tenant_li)
+  }
+
+  /// Lists every database descriptor belonging to `tenant_id`.
+  pub async fn list_database_li(
+    &self,
+    tenant_id: TenantId,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<DatabaseMeta>> {
+    let begin = db_tenant_prefix(tenant_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut db_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      db_li.push(DatabaseMeta::decode(&raw)?);
+    }
+    Ok(db_li)
+  }
+
+  /// Publishes the schema version fence of one database.
+  pub async fn put_schema_ver(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    ver: SchemaVer,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .put_raw(&schema_ver_key(tenant_id, db_id), &ver.encode(), budget)
+      .await
+  }
+
+  /// Loads the schema version fence of one database.
+  pub async fn get_schema_ver(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<SchemaVer>> {
+    let raw = self
+      .get_raw(&schema_ver_key(tenant_id, db_id), budget)
+      .await?;
+    raw.map(|raw| SchemaVer::decode(&raw)).transpose()
+  }
+
+  /// Appends one incremental schema diff record.
+  pub async fn put_schema_diff(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    diff: &SchemaDiff,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .put_raw(
+        &schema_diff_key(tenant_id, db_id, diff.version),
+        &diff.encode()?,
+        budget,
+      )
+      .await
+  }
+
+  /// Lists every schema diff record of one database in version order.
+  pub async fn list_schema_diff_li(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<SchemaDiff>> {
+    let begin = schema_diff_prefix(tenant_id, db_id);
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut diff_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      diff_li.push(SchemaDiff::decode(&raw)?);
+    }
+    Ok(diff_li)
+  }
+  /// Publishes one database descriptor.
+  ///
+  /// `DatabaseId(0)` is rejected because the tenant row lives in the same
+  /// system table with its own marker and must never be overwritten.
+  pub async fn register_database(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    reject_reserved_db(meta.db_id)?;
+    let start_ts = self.backend.tso().await?;
+    let tenant_row_key = tenant_key(tenant_id.get());
+    let tenant = self
+      .get_at(&tenant_row_key, start_ts, budget)
+      .await?
+      .map(|raw| TenantMeta::decode(&raw))
+      .transpose()?;
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy(tenant);
+    check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
+    check_conn_limit(meta.max_conn, tenant_max_conn)?;
+    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
+    let mutation_li = vec![
+      MutationEntry::lock(&tenant_row_key),
+      MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist),
+    ];
+    self
+      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+      .await?;
+    Ok(())
+  }
+
+  /// Loads one database descriptor.
+  pub async fn get_database(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DatabaseMeta>> {
+    reject_reserved_db(db_id)?;
+    let raw = self
+      .get_raw(&db_key(tenant_id.get(), db_id.get()), budget)
+      .await?;
+    raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()
+  }
+
+  /// Deletes one database descriptor plus every schema, object and reverse-OID
+  /// row that belongs to it.
+  ///
+  /// Every prefix is scanned at one `start_ts` and the database row is locked
+  /// in the same transaction, so a concurrent object creation either conflicts
+  /// or is removed; the local cache is evicted after commit.
+  pub async fn delete_database(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    reject_reserved_db(db_id)?;
+    let start_ts = self.backend.tso().await?;
+    let db_row_key = db_key(tenant_id.get(), db_id.get());
+    let mut mutation_li = vec![MutationEntry::delete(&db_row_key)];
+    mutation_li.push(MutationEntry::delete(&schema_ver_key(
+      tenant_id.get(),
+      db_id.get(),
+    )));
+    for begin in [
+      schema_db_prefix(tenant_id.get(), db_id.get()),
+      schema_diff_prefix(tenant_id.get(), db_id.get()),
+      obj_db_prefix(tenant_id.get(), db_id.get()),
+      oid_db_prefix(tenant_id.get(), db_id.get()),
+    ] {
+      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+      for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
+        mutation_li.push(MutationEntry::delete(&key));
+      }
+    }
+    self
+      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+      .await?;
+    self.cache.remove_db(tenant_id.get(), db_id.get());
+    Ok(())
+  }
+
+  /// Publishes one tenant descriptor.
+  pub async fn register_tenant(&self, meta: &TenantMeta, budget: TimeoutBudget) -> Result<()> {
+    self
+      .put_raw(&tenant_key(meta.tenant_id.get()), &meta.encode()?, budget)
+      .await
+  }
+
+  /// Loads one tenant descriptor.
+  pub async fn get_tenant(
+    &self,
+    tenant_id: TenantId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<TenantMeta>> {
+    let raw = self.get_raw(&tenant_key(tenant_id.get()), budget).await?;
+    raw.map(|raw| TenantMeta::decode(&raw)).transpose()
+  }
+
+  /// Publishes one database descriptor after checking it against its tenant
+  /// in the same snapshot and locking the tenant row against concurrent
+  /// tightening.
+  pub async fn update_database(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    reject_reserved_db(meta.db_id)?;
+    let start_ts = self.backend.tso().await?;
+    let tenant_row_key = tenant_key(tenant_id.get());
+    let tenant = self
+      .get_at(&tenant_row_key, start_ts, budget)
+      .await?
+      .map(|raw| TenantMeta::decode(&raw))
+      .transpose()?;
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy(tenant);
+    check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
+    check_conn_limit(meta.max_conn, tenant_max_conn)?;
+    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
+    let mutation_li = vec![
+      MutationEntry::lock(&tenant_row_key),
+      MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist),
+    ];
+    self
+      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+      .await?;
+    Ok(())
+  }
+}

@@ -9,6 +9,9 @@
 //! `NULL`-bearing keys to non-unique, and `INCLUDE` payloads stay local
 //! because TiKV cannot decode value-resident columns.
 
+/// Metrics label of one internal index request.
+pub(crate) const INDEX_SOURCE: &str = "internal_index";
+
 mod error;
 mod expr;
 mod hnsw;

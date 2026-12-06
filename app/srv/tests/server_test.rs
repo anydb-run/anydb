@@ -130,7 +130,10 @@ fn slot_coordinator_enforces_global_connection_limit_and_release() -> TestResult
       )
       .await?;
     tenant.max_conn = 2;
-    engine.catalog.update_tenant(&tenant).await?;
+    engine
+      .catalog
+      .register_tenant(&tenant, TimeoutBudget::empty())
+      .await?;
 
     let (slot_tx, slot_rx) = slot_coordinator_channel(32);
     let coord_stop = Shutdown::new();
