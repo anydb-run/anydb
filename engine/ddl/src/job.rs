@@ -6,6 +6,7 @@
 //! process-unique owner identifier and a PD TSO expiry, and a job is claimed by
 //! a transactional `Pending -> Running` compare-and-set.
 
+use core::ptr::eq;
 use std::{cell::RefCell, time::Instant};
 
 use anydb_base::{KeyRange, LeaseOwnerId, TimeoutBudget, strinc, tso_physical_ms};
@@ -105,6 +106,54 @@ impl DdlJobState {
   }
 }
 
+/// Durable resumable cursor of one DDL job.
+///
+/// A crashed worker leaves the cursor it last committed, so the next worker
+/// resumes the scan instead of rewriting the prefix a second time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobCheckpoint {
+  /// Object the job operates on, such as an index identifier.
+  pub object_id: u64,
+  /// Logical key the next scan starts from; empty starts at the prefix.
+  pub cursor: Vec<u8>,
+  /// Rows applied before `cursor`.
+  pub applied_n: u64,
+}
+
+impl JobCheckpoint {
+  /// Fixed body before the variable cursor tail.
+  const FIXED_LEN: usize = 8 + 8 + 4;
+
+  /// Encodes the checkpoint into a job payload.
+  pub fn encode(&self) -> Result<Vec<u8>> {
+    let cursor_len = u32::try_from(self.cursor.len())
+      .map_err(|_| Error::InvalidJob("DDL checkpoint cursor too long"))?;
+    let mut out = Vec::with_capacity(Self::FIXED_LEN + self.cursor.len());
+    out.extend_from_slice(&self.object_id.to_be_bytes());
+    out.extend_from_slice(&self.applied_n.to_be_bytes());
+    out.extend_from_slice(&cursor_len.to_be_bytes());
+    out.extend_from_slice(&self.cursor);
+    Ok(out)
+  }
+
+  /// Decodes a job payload into a checkpoint.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let mut reader = Cursor::new(raw);
+    let object_id = reader.u64()?;
+    let applied_n = reader.u64()?;
+    let cursor_len = reader.u32()? as usize;
+    let cursor = reader.take(cursor_len)?.to_vec();
+    if !reader.is_empty() {
+      return Err(Error::InvalidJob("trailing DDL checkpoint bytes"));
+    }
+    Ok(Self {
+      object_id,
+      applied_n,
+      cursor,
+    })
+  }
+}
+
 /// One queued DDL operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlJob {
@@ -122,7 +171,7 @@ pub struct DdlJob {
   pub kind: DdlKind,
   /// Lifecycle state.
   pub state: DdlJobState,
-  /// Opaque operation payload.
+  /// Opaque operation payload, normally one [`JobCheckpoint`].
   pub payload: Vec<u8>,
 }
 
@@ -192,6 +241,17 @@ impl DdlJob {
       payload,
     })
   }
+
+  /// Decodes the durable resumable cursor of this job.
+  pub fn checkpoint(&self) -> Result<JobCheckpoint> {
+    JobCheckpoint::decode(&self.payload)
+  }
+
+  /// Replaces the durable resumable cursor of this job.
+  pub fn set_checkpoint(&mut self, checkpoint: &JobCheckpoint) -> Result<()> {
+    self.payload = checkpoint.encode()?;
+    Ok(())
+  }
 }
 
 /// Deterministic shard of one tenant.
@@ -251,6 +311,7 @@ fn prefix_range(prefix: Vec<u8>) -> KeyRange {
 pub struct ShardLease<'a, B: KvClient> {
   queue: &'a DdlQueue<B>,
   shard: u16,
+  lease_epoch: u64,
 }
 
 impl<B: KvClient> ShardLease<'_, B> {
@@ -258,6 +319,17 @@ impl<B: KvClient> ShardLease<'_, B> {
   #[inline]
   pub const fn shard(&self) -> u16 {
     self.shard
+  }
+
+  /// Epoch this worker acquired from the durable shard lease.
+  #[inline]
+  pub const fn lease_epoch(&self) -> u64 {
+    self.lease_epoch
+  }
+
+  /// Re-reads `SYS_DDL_LEASE` and rejects a stolen or expired shard.
+  pub async fn validate(&self, budget: TimeoutBudget) -> Result<()> {
+    self.queue.assert_lease(self, budget).await
   }
 }
 
@@ -311,13 +383,19 @@ impl<B: KvClient> DdlQueue<B> {
     shard_of(tenant_id, self.shard_cnt)
   }
 
-  /// Persists one job in its tenant shard.
-  pub async fn submit(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<u16> {
+  /// Persists one new job in its tenant shard under a held shard lease.
+  pub async fn submit(
+    &self,
+    job: &DdlJob,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+  ) -> Result<u16> {
+    self.assert_lease_for(job, lease, budget).await?;
     let shard = self.shard_of(job.tenant_id);
     let key = active_key(shard, job.job_id, job.tenant_id);
     commit_mutation_li(
       &self.backend,
-      vec![MutationEntry::put(&key, &job.encode()?)],
+      vec![MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::NotExist)],
       budget,
     )
     .await?;
@@ -341,7 +419,7 @@ impl<B: KvClient> DdlQueue<B> {
       job.state = DdlJobState::Running;
       match commit_mutation_li_at(
         &self.backend,
-        vec![MutationEntry::put(&key, &job.encode()?)],
+        vec![MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist)],
         ts,
         budget,
       )
@@ -365,13 +443,33 @@ impl<B: KvClient> DdlQueue<B> {
     self.scan_job_li(archive_range(shard), budget).await
   }
 
-  /// Moves one job from the active prefix to the archive prefix.
-  pub async fn complete(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
-    self.archive(job, budget).await
+  /// Persists the resumable cursor of one running job.
+  pub async fn checkpoint(
+    &self,
+    job: &DdlJob,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.assert_lease_for(job, lease, budget).await?;
+    let shard = self.shard_of(job.tenant_id);
+    let key = active_key(shard, job.job_id, job.tenant_id);
+    commit_mutation_li(
+      &self.backend,
+      vec![MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist)],
+      budget,
+    )
+    .await?;
+    Ok(())
   }
 
   /// Archives one job after its terminal state was published.
-  pub async fn archive(&self, job: &DdlJob, budget: TimeoutBudget) -> Result<()> {
+  pub async fn archive(
+    &self,
+    job: &DdlJob,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.assert_lease_for(job, lease, budget).await?;
     let shard = self.shard_of(job.tenant_id);
     let active = active_key(shard, job.job_id, job.tenant_id);
     let archive = archive_key(shard, job.job_id, job.tenant_id);
@@ -382,13 +480,70 @@ impl<B: KvClient> DdlQueue<B> {
     commit_mutation_li(
       &self.backend,
       vec![
-        MutationEntry::delete(&active),
-        MutationEntry::put(&archive, &terminal.encode()?),
+        MutationEntry::delete(&active).with_assertion(Assertion::Exist),
+        MutationEntry::put(&archive, &terminal.encode()?).with_assertion(Assertion::NotExist),
       ],
       budget,
     )
     .await?;
     Ok(())
+  }
+
+  /// Validates that `lease` still owns the shard serving `job`.
+  async fn assert_lease_for(
+    &self,
+    job: &DdlJob,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if self.shard_of(job.tenant_id) != lease.shard {
+      return Err(Error::LeaseLost);
+    }
+    self.assert_lease(lease, budget).await
+  }
+
+  /// Re-reads the durable lease and rejects a stolen or expired shard.
+  async fn assert_lease(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
+    if !eq(lease.queue, self) {
+      return Err(Error::LeaseLost);
+    }
+    let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
+    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+      return Err(Error::LeaseLost);
+    };
+    if current.owner_id != self.owner_id
+      || current.lease_epoch != lease.lease_epoch
+      || !current.is_live(now_ms)
+    {
+      return Err(Error::LeaseLost);
+    }
+    Ok(())
+  }
+
+  /// Reads the durable lease row of one shard at `ts`.
+  async fn read_lease(
+    &self,
+    shard: u16,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlLease>> {
+    let key = anydb_catalog::ddl_shard_lease_key(shard);
+    let raw = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    Ok(raw.as_deref().map(DdlLease::decode).transpose()?)
   }
 
   /// Leases one shard through its durable `SYS_DDL_LEASE` row.
@@ -400,8 +555,12 @@ impl<B: KvClient> DdlQueue<B> {
       return None;
     }
     match self.acquire_shard_lease(shard, budget).await {
-      Ok(true) => Some(ShardLease { queue: self, shard }),
-      Ok(false) => {
+      Ok(Some(lease_epoch)) => Some(ShardLease {
+        queue: self,
+        shard,
+        lease_epoch,
+      }),
+      Ok(None) => {
         self.busy.borrow_mut().remove(&shard);
         None
       }
@@ -418,8 +577,8 @@ impl<B: KvClient> DdlQueue<B> {
     self.busy.borrow().contains(&shard)
   }
 
-  /// Installs or renews the durable shard lease.
-  async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<bool> {
+  /// Installs or renews the durable shard lease and returns its epoch.
+  async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<Option<u64>> {
     let key = anydb_catalog::ddl_shard_lease_key(shard);
     let ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
@@ -442,7 +601,7 @@ impl<B: KvClient> DdlQueue<B> {
       && lease.is_live(now_ms)
       && lease.owner_id != self.owner_id
     {
-      return Ok(false);
+      return Ok(None);
     }
     let next = DdlLease {
       owner_id: self.owner_id,
@@ -463,8 +622,8 @@ impl<B: KvClient> DdlQueue<B> {
     )
     .await
     {
-      Ok(_) => Ok(true),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
+      Ok(_) => Ok(Some(next.lease_epoch)),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(None),
       Err(err) => Err(err),
     }
   }

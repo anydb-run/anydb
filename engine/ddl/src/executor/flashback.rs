@@ -1,17 +1,19 @@
 //! Shared and isolated table flashback.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyRange, TimeoutBudget};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, TableMeta};
+use anydb_base::{ScopeId, TimeoutBudget, TimeoutKind};
+use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, TableMeta, obj_key};
 use anydb_kv::{GcBound, GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::row_scope_range;
 use hio::maybe_yield;
+use hio_sync::AbortToken;
 
 use super::{
-  DdlCall, DdlExecutor, FLASHBACK_SCAN_PAGE, FlashbackOutcome, FlashbackTarget,
-  RegionFlashbackHook, index_range_li, read_table_at, validate_table,
+  DdlCall, DdlExecutor, FLASHBACK_COMMIT_BATCH, FLASHBACK_SCAN_PAGE, FlashbackOutcome,
+  FlashbackTarget, RegionFlashbackHook, index_range_li, read_table_at, validate_table,
 };
 use crate::{
   error::{Error, Result},
@@ -23,20 +25,22 @@ use crate::{
 const FLASHBACK_BARRIER_TTL_SEC: i64 = 600;
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Restores one shared (Mode A) table with an atomic transactional diff.
+  /// Restores one shared (Mode A) table with a bounded transactional diff.
   ///
-  /// The PD GC safe point is read from `pd` and a temporary service barrier
-  /// pins it at `target_ts`, so history the diff still needs cannot be
-  /// collected. All row and index mutations commit in one transaction whose
-  /// start timestamp is the observed current TSO, so a concurrent DML after
-  /// that point conflicts instead of being torn.
+  /// A unique per-call PD GC barrier pins the transaction safe point at
+  /// `target_ts`, and the state is re-read to prove the barrier took effect
+  /// before any history is touched. The descriptor row is locked in every
+  /// batch, so a concurrent DDL conflicts instead of tearing the restored
+  /// schema. Mutations commit in bounded batches instead of one unbounded
+  /// transaction.
   pub async fn flashback_shared<P: GcPd>(
     &self,
     pd: &P,
     meta: &TableMeta,
     target_ts: u64,
-    budget: TimeoutBudget,
+    call: DdlCall<'_>,
   ) -> Result<FlashbackOutcome> {
+    let DdlCall { budget, abort } = call;
     validate_table(meta)?;
     super::validate_column_li(meta)?;
     let scope = meta.scope_id.ok_or(Error::FlashbackRejected(
@@ -61,7 +65,12 @@ impl<B: KvClient> DdlExecutor<B> {
         "target timestamp is below the GC safe point",
       ));
     }
-    let barrier_id = flashback_barrier_id(keyspace_id);
+    // A task identifier makes the barrier unique per call, so two concurrent
+    // flashbacks never overwrite each other's protected timestamp.
+    let nonce = self
+      .next_task_id(meta.tenant_id.get(), meta.db_id.get(), current_ts, budget)
+      .await?;
+    let barrier_id = flashback_barrier_id(keyspace_id, nonce);
     pd.set_gc_barrier(
       keyspace_id,
       &barrier_id,
@@ -69,22 +78,37 @@ impl<B: KvClient> DdlExecutor<B> {
       FLASHBACK_BARRIER_TTL_SEC,
     )
     .await?;
+    let protected = pd.get_gc_state(keyspace_id).await?;
+    if protected.txn_safe_point > target_ts || GcBound::from_state(&protected).min() > target_ts {
+      let _ = pd.delete_gc_barrier(keyspace_id, &barrier_id).await;
+      return Err(Error::FlashbackRejected(
+        "gc barrier did not pin the transaction safe point",
+      ));
+    }
     let result = self
-      .apply_shared_diff(meta, scope, target_ts, current_ts, budget)
+      .apply_shared_diff(SharedDiff {
+        meta,
+        scope,
+        target_ts,
+        current_ts,
+        budget,
+        abort,
+      })
       .await;
     let _ = pd.delete_gc_barrier(keyspace_id, &barrier_id).await;
     result
   }
 
-  /// Streams the row and index diffs and commits them atomically.
-  async fn apply_shared_diff(
-    &self,
-    meta: &TableMeta,
-    scope: anydb_base::ScopeId,
-    target_ts: u64,
-    current_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<FlashbackOutcome> {
+  /// Streams the row and index diffs and commits them in bounded batches.
+  async fn apply_shared_diff(&self, ctx: SharedDiff<'_>) -> Result<FlashbackOutcome> {
+    let SharedDiff {
+      meta,
+      scope,
+      target_ts,
+      current_ts,
+      budget,
+      abort,
+    } = ctx;
     let (current, _) = read_table_at(
       self.backend(),
       (
@@ -107,23 +131,28 @@ impl<B: KvClient> DdlExecutor<B> {
         "table definition changed since the flashback target",
       ));
     }
+    let obj = obj_key(
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      meta.table_id.get(),
+    );
+    let mut writer = DiffWriter::new(self.backend(), current_ts, budget, obj);
     let mut range_li = vec![row_scope_range(meta.phys_table_id, Some(scope))];
     range_li.extend(index_range_li(meta, scope)?);
-    let mut mutation_li = Vec::new();
     let mut applied_n = 0;
     let mut deleted_n = 0;
     for range in &range_li {
-      let (applied, deleted) = self
-        .diff_snapshot_chunked(range, target_ts, current_ts, &mut mutation_li, budget)
-        .await?;
-      applied_n += applied;
-      deleted_n += deleted;
+      let span = range_pair(range);
+      for span in self.backfill_task_li(&span) {
+        let (applied, deleted) = self
+          .diff_snapshot_chunked(&span, target_ts, current_ts, &mut writer, abort)
+          .await?;
+        applied_n += applied;
+        deleted_n += deleted;
+      }
     }
-    let commit_ts = if mutation_li.is_empty() {
-      current_ts
-    } else {
-      commit_mutation_li_at(self.backend(), mutation_li, current_ts, budget).await?
-    };
+    let commit_ts = writer.finish().await?;
     Ok(FlashbackOutcome {
       applied_n,
       deleted_n,
@@ -135,24 +164,28 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Streams one key range page-by-page at `target_ts` versus `current_ts`.
   async fn diff_snapshot_chunked(
     &self,
-    range: &KeyRange,
+    span: &super::BackfillRange,
     target_ts: u64,
     current_ts: u64,
-    mutation_li: &mut Vec<MutationEntry>,
-    budget: TimeoutBudget,
+    writer: &mut DiffWriter<'_, B>,
+    abort: &AbortToken,
   ) -> Result<(usize, usize)> {
-    let (mut cursor, end) = range_pair(range);
+    let (begin, end) = (span.0.as_slice(), span.1.as_slice());
+    let mut cursor = begin.to_vec();
     let mut applied_n = 0;
     let mut deleted_n = 0;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
+      if abort.is_aborted() {
+        return Err(Error::Timeout(TimeoutKind::Statement));
+      }
+      if let Some(kind) = writer.budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
       }
       let stale_li = self
-        .scan_at_limit(&cursor, &end, target_ts, ReadMode::StaleRead, budget)
+        .scan_at_limit(&cursor, end, target_ts, ReadMode::StaleRead, writer.budget)
         .await?;
       let current_li = self
-        .scan_at_limit(&cursor, &end, current_ts, ReadMode::Leader, budget)
+        .scan_at_limit(&cursor, end, current_ts, ReadMode::Leader, writer.budget)
         .await?;
       let page_cap = match (
         stale_li.len() >= FLASHBACK_SCAN_PAGE as usize,
@@ -177,41 +210,42 @@ impl<B: KvClient> DdlExecutor<B> {
           (Some((sk, sv)), Some((ck, cv))) => match sk.cmp(ck) {
             Ordering::Equal => {
               if sv != cv {
-                mutation_li.push(MutationEntry::put(sk, sv));
+                writer.put(sk, sv);
                 applied_n += 1;
               }
               s_idx += 1;
               c_idx += 1;
             }
             Ordering::Less => {
-              mutation_li.push(MutationEntry::put(sk, sv));
+              writer.put(sk, sv);
               applied_n += 1;
               s_idx += 1;
             }
             Ordering::Greater => {
-              mutation_li.push(MutationEntry::delete(ck));
+              writer.delete(ck);
               deleted_n += 1;
               c_idx += 1;
             }
           },
           (Some((sk, sv)), None) => {
-            mutation_li.push(MutationEntry::put(sk, sv));
+            writer.put(sk, sv);
             applied_n += 1;
             s_idx += 1;
           }
           (None, Some((ck, _))) => {
-            mutation_li.push(MutationEntry::delete(ck));
+            writer.delete(ck);
             deleted_n += 1;
             c_idx += 1;
           }
           (None, None) => break,
         }
+        writer.flush_if_full().await?;
       }
       let Some(mut next) = page_cap else {
         break;
       };
       next.push(0);
-      if !end.is_empty() && next >= end {
+      if !end.is_empty() && next.as_slice() >= end {
         break;
       }
       cursor = next;
@@ -312,7 +346,80 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 }
 
-/// Namespaced identifier of the temporary flashback GC barrier.
-fn flashback_barrier_id(keyspace_id: u32) -> String {
-  format!("anydb_ks{keyspace_id}_flashback")
+/// Inputs of one shared flashback diff.
+struct SharedDiff<'a> {
+  meta: &'a TableMeta,
+  scope: ScopeId,
+  target_ts: u64,
+  current_ts: u64,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+}
+
+/// Bounded writer that commits one flashback diff batch at a time.
+struct DiffWriter<'a, B: KvClient> {
+  backend: &'a B,
+  start_ts: u64,
+  budget: TimeoutBudget,
+  lock_key: Vec<u8>,
+  mutation_li: Vec<MutationEntry>,
+  commit_ts: u64,
+}
+
+impl<'a, B: KvClient> DiffWriter<'a, B> {
+  fn new(backend: &'a B, start_ts: u64, budget: TimeoutBudget, lock_key: Vec<u8>) -> Self {
+    Self {
+      backend,
+      start_ts,
+      budget,
+      lock_key,
+      mutation_li: Vec::new(),
+      commit_ts: start_ts,
+    }
+  }
+
+  fn put(&mut self, key: &[u8], value: &[u8]) {
+    self.prepare_batch();
+    self.mutation_li.push(MutationEntry::put(key, value));
+  }
+
+  fn delete(&mut self, key: &[u8]) {
+    self.prepare_batch();
+    self.mutation_li.push(MutationEntry::delete(key));
+  }
+
+  /// Locks the descriptor row once per batch.
+  fn prepare_batch(&mut self) {
+    if self.mutation_li.is_empty() {
+      self
+        .mutation_li
+        .push(MutationEntry::lock(&self.lock_key).with_assertion(Assertion::Exist));
+    }
+  }
+
+  async fn flush_if_full(&mut self) -> Result<()> {
+    if self.mutation_li.len() >= FLASHBACK_COMMIT_BATCH {
+      self.flush().await?;
+    }
+    Ok(())
+  }
+
+  async fn flush(&mut self) -> Result<()> {
+    if self.mutation_li.is_empty() {
+      return Ok(());
+    }
+    let batch = take(&mut self.mutation_li);
+    self.commit_ts = commit_mutation_li_at(self.backend, batch, self.start_ts, self.budget).await?;
+    Ok(())
+  }
+
+  async fn finish(mut self) -> Result<u64> {
+    self.flush().await?;
+    Ok(self.commit_ts)
+  }
+}
+
+/// Namespaced identifier of one temporary flashback GC barrier.
+fn flashback_barrier_id(keyspace_id: u32, nonce: u64) -> String {
+  format!("anydb_ks{keyspace_id}_flashback_{nonce}")
 }

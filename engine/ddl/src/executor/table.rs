@@ -1,0 +1,677 @@
+//! Table lifecycle, column lifecycle and descriptor CAS writes.
+
+use std::time::Instant;
+
+use anydb_base::{ColId, DatabaseId, ScopeId, SqlType, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_catalog::{
+  ColumnMeta, FIRST_USER_OID, IndexState, SchemaDiffKind, TableExtList, TableMeta, db_key,
+  gc_task_key, obj_key, oid_key, schema_key,
+};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use hio_sync::AbortToken;
+use log::warn;
+
+use super::{
+  DdlExecutor, ResetTableByte, detached_abort, index_id_li, read_required, read_table_at,
+  table_pair_li, validate_column_li, validate_same_identity, validate_table,
+};
+use crate::{
+  error::{Error, Result},
+  gc::{GcTask, physical_range_li, scope_range_li},
+};
+
+impl<B: KvClient> DdlExecutor<B> {
+  /// Publishes one table descriptor and its reverse OID row atomically.
+  pub async fn create_table(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    self
+      .create_table_with_ext(meta, &TableExtList::default(), budget)
+      .await
+  }
+
+  /// Publishes one table descriptor with explicit dialect extensions.
+  pub async fn create_table_with_ext(
+    &self,
+    meta: &TableMeta,
+    ext_li: &TableExtList,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    validate_table(meta)?;
+    validate_column_li(meta)?;
+    let (commit_ts, ver) = self
+      .retry_schema_cas(budget, |start_ts| async move {
+        let mut parent_li = self.lock_parent_key_li(meta, start_ts, budget).await?;
+        let mut mutation_li = table_pair_li(meta, self.catalog_epoch, ext_li)?;
+        // A concurrent CREATE of the same object or OID must conflict instead
+        // of being silently overwritten.
+        for entry in &mut mutation_li {
+          entry.assertion = Some(Assertion::NotExist);
+        }
+        mutation_li.append(&mut parent_li);
+        let (ver, schema_li) = self
+          .schema_mutation_li(meta, start_ts, SchemaDiffKind::Create, budget)
+          .await?;
+        mutation_li.extend(schema_li);
+        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        Ok((commit_ts, ver))
+      })
+      .await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
+    Ok(super::DdlOutcome {
+      commit_ts,
+      table_version: meta.table_version,
+      old_phys_table_id: meta.phys_table_id,
+      new_phys_table_id: Some(meta.phys_table_id),
+      old_scope_id: meta.scope_id.map(ScopeId::get),
+      new_scope_id: meta.scope_id.map(ScopeId::get),
+      gc_task_id: None,
+      reset_byte_li: Vec::new(),
+    })
+  }
+
+  /// Reads and locks the parent database and schema rows of one descriptor.
+  async fn lock_parent_key_li(
+    &self,
+    meta: &TableMeta,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<MutationEntry>> {
+    let db = db_key(meta.tenant_id.get(), meta.db_id.get());
+    let schema = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let raw_li = self
+      .backend
+      .get(GetReq {
+        key_li: vec![db.clone(), schema.clone()],
+        ts: start_ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?;
+    let mut raw_iter = raw_li.into_iter();
+    if raw_iter.next().flatten().is_none() {
+      return Err(Error::InvalidTable("parent database is not published"));
+    }
+    if raw_iter.next().flatten().is_none() {
+      return Err(Error::InvalidTable("parent schema is not published"));
+    }
+    // Locking both parent rows makes a concurrent DROP DATABASE/SCHEMA conflict
+    // instead of orphaning the new table.
+    Ok(vec![
+      MutationEntry::lock(&db).with_assertion(Assertion::Exist),
+      MutationEntry::lock(&schema).with_assertion(Assertion::Exist),
+    ])
+  }
+
+  /// Swaps the physical identity of a table in one catalog transaction.
+  pub async fn truncate_table(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    validate_table(meta)?;
+    validate_column_li(meta)?;
+    let (outcome, ver) = self
+      .retry_schema_cas(budget, |start_ts| async move {
+        let (current, ext_li) =
+          read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        validate_same_identity(&current, meta)?;
+        if current.table_version != meta.table_version {
+          return Err(Error::InvalidTable(
+            "concurrent ddl changed the table descriptor",
+          ));
+        }
+        let index_id_li = index_id_li(&current)?;
+        let mut next = current.clone();
+        next.table_version = next.table_version.saturating_add(1);
+        let (old_phys, new_phys, old_scope, new_scope, range_li) = match current.scope_id {
+          Some(scope) => {
+            let new_scope_id = self.alloc.next_scope_id(0, budget).await?;
+            next.scope_id = Some(new_scope_id);
+            (
+              current.phys_table_id,
+              current.phys_table_id,
+              Some(scope.get()),
+              Some(new_scope_id.get()),
+              scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
+            )
+          }
+          None => {
+            let new_phys_id = self.alloc.next_phys_table_id(0, budget).await?;
+            next.phys_table_id = new_phys_id;
+            (
+              current.phys_table_id,
+              new_phys_id,
+              None,
+              None,
+              physical_range_li(current.phys_table_id),
+            )
+          }
+        };
+        let task_id = self
+          .next_task_id(
+            current.tenant_id.get(),
+            current.db_id.get(),
+            start_ts,
+            budget,
+          )
+          .await?;
+        let task = GcTask::new(
+          task_id,
+          current.tenant_id.get(),
+          start_ts,
+          old_phys,
+          old_scope,
+          range_li,
+        );
+        let (ver, mut mutation_li) = self
+          .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
+          .await?;
+        let obj = obj_key(
+          next.tenant_id.get(),
+          next.db_id.get(),
+          next.schema_id.get(),
+          next.table_id.get(),
+        );
+        mutation_li.push(
+          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, &ext_li)?)
+            .with_assertion(Assertion::Exist),
+        );
+        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        mutation_li
+          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
+          warn!(
+            "GC task {} stayed open after its DDL committed: {err}",
+            task.task_id
+          );
+        }
+        let outcome = super::DdlOutcome {
+          commit_ts,
+          table_version: next.table_version,
+          old_phys_table_id: old_phys,
+          new_phys_table_id: Some(new_phys),
+          old_scope_id: old_scope,
+          new_scope_id: new_scope,
+          gc_task_id: Some(task_id),
+          reset_byte_li: vec![ResetTableByte::for_table(&current)],
+        };
+        Ok((outcome, ver))
+      })
+      .await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
+    // The swapped physical identity invalidates every cached window even when
+    // identity continues; `restart_identity` rewrites the durable watermark.
+    self.invalidate_table_auto_id(meta);
+    Ok(outcome)
+  }
+
+  /// Detaches one table descriptor and durably queues every one of its ranges.
+  pub async fn drop_table(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    validate_table(meta)?;
+    let (outcome, ver) = self
+      .retry_schema_cas(budget, |start_ts| async move {
+        let (current, _ext_li) =
+          read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        validate_same_identity(&current, meta)?;
+        if current.table_version != meta.table_version {
+          return Err(Error::InvalidTable(
+            "concurrent ddl changed the table descriptor",
+          ));
+        }
+        let index_id_li = index_id_li(&current)?;
+        let range_li = match current.scope_id {
+          Some(scope) => scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
+          None => physical_range_li(current.phys_table_id),
+        };
+        let task_id = self
+          .next_task_id(
+            current.tenant_id.get(),
+            current.db_id.get(),
+            start_ts,
+            budget,
+          )
+          .await?;
+        let task = GcTask::new(
+          task_id,
+          current.tenant_id.get(),
+          start_ts,
+          current.phys_table_id,
+          current.scope_id.map(ScopeId::get),
+          range_li,
+        );
+        let (ver, mut mutation_li) = self
+          .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
+          .await?;
+        let obj = obj_key(
+          current.tenant_id.get(),
+          current.db_id.get(),
+          current.schema_id.get(),
+          current.table_id.get(),
+        );
+        mutation_li.push(MutationEntry::delete(&obj).with_assertion(Assertion::Exist));
+        if current.pg_oid >= FIRST_USER_OID {
+          let oid = oid_key(current.tenant_id.get(), current.db_id.get(), current.pg_oid);
+          mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));
+        }
+        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        mutation_li
+          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
+          warn!(
+            "GC task {} stayed open after its DDL committed: {err}",
+            task.task_id
+          );
+        }
+        let outcome = super::DdlOutcome {
+          commit_ts,
+          table_version: current.table_version,
+          old_phys_table_id: current.phys_table_id,
+          new_phys_table_id: None,
+          old_scope_id: current.scope_id.map(ScopeId::get),
+          new_scope_id: None,
+          gc_task_id: Some(task_id),
+          reset_byte_li: vec![ResetTableByte::for_table(&current)],
+        };
+        Ok((outcome, ver))
+      })
+      .await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
+    // The table is gone, so its column watermarks no longer belong to any
+    // relation and are removed instead of waiting for the next identity reuse.
+    self.remove_table_auto_id(meta, budget).await;
+    Ok(outcome)
+  }
+
+  /// Publishes a changed descriptor without changing the physical identity.
+  pub async fn alter_table(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    let start_ts = self.backend.tso().await?;
+    let (_current, ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    self.alter_table_with_ext(meta, &ext_li, budget).await
+  }
+
+  /// Publishes a descriptor with explicit dialect extensions.
+  pub async fn alter_table_with_ext(
+    &self,
+    meta: &TableMeta,
+    ext_li: &TableExtList,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    validate_table(meta)?;
+    validate_column_li(meta)?;
+    let (outcome, ver) = self
+      .retry_schema_cas(budget, |start_ts| async move {
+        let (current, _) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        validate_same_identity(&current, meta)?;
+        if current.table_version != meta.table_version {
+          return Err(Error::InvalidTable(
+            "concurrent ddl changed the table descriptor",
+          ));
+        }
+        if current.pg_oid != meta.pg_oid {
+          return Err(Error::InvalidTable("alter cannot change the pg_oid"));
+        }
+        let mut next = meta.clone();
+        next.table_version = current.table_version.saturating_add(1);
+        let (ver, mut mutation_li) = self
+          .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
+          .await?;
+        let obj = obj_key(
+          next.tenant_id.get(),
+          next.db_id.get(),
+          next.schema_id.get(),
+          next.table_id.get(),
+        );
+        mutation_li.push(
+          MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, ext_li)?)
+            .with_assertion(Assertion::Exist),
+        );
+        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        let outcome = super::DdlOutcome {
+          commit_ts,
+          table_version: next.table_version,
+          old_phys_table_id: next.phys_table_id,
+          new_phys_table_id: Some(next.phys_table_id),
+          old_scope_id: next.scope_id.map(ScopeId::get),
+          new_scope_id: next.scope_id.map(ScopeId::get),
+          gc_task_id: None,
+          reset_byte_li: Vec::new(),
+        };
+        Ok((outcome, ver))
+      })
+      .await?;
+    let abort = detached_abort();
+    self.wait_schema_convergence(ver, budget, &abort).await?;
+    Ok(outcome)
+  }
+
+  /// Adds a column through the five online states.
+  ///
+  /// A constant default needs no rewrite: the column reaches `Public` after
+  /// the transition chain and existing rows read the default lazily. A volatile
+  /// default stops at `WriteReorg` and returns the backfill job; the caller
+  /// runs [`Self::run_backfill`] and then [`Self::finish_add_column`].
+  pub async fn add_column(
+    &self,
+    meta: &TableMeta,
+    column: ColumnMeta,
+    volatile: bool,
+    handle_col: ColId,
+    call: super::DdlCall<'_>,
+  ) -> Result<super::AddColumnReport> {
+    let super::DdlCall { budget, abort } = call;
+    validate_table(meta)?;
+    if column.col_id.get() < 1 {
+      return Err(Error::InvalidTable("column ids must be at least one"));
+    }
+    let start_ts = self.backend.tso().await?;
+    let (current, _ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    validate_same_identity(&current, meta)?;
+    if current.table_version != meta.table_version {
+      return Err(Error::InvalidTable(
+        "concurrent ddl changed the table descriptor",
+      ));
+    }
+    if current.column(column.col_id).is_some() {
+      return Err(Error::InvalidTable("column already exists"));
+    }
+    if current
+      .column_li
+      .iter()
+      .any(|existing| existing.name == column.name)
+    {
+      return Err(Error::InvalidTable("column name already exists"));
+    }
+    let mut next = current.clone();
+    let mut column = column;
+    if volatile {
+      column.default_val = None;
+    }
+    column.state = IndexState::DeleteOnly;
+    next.column_li.push(column.clone());
+    next.column_li.sort_by_key(|item| item.col_id.get());
+    validate_column_li(&next)?;
+    let mut state_li = vec![IndexState::DeleteOnly];
+    let mut commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
+    for state in [IndexState::WriteOnly, IndexState::WriteReorg] {
+      set_column_state(&mut next, column.col_id, state)?;
+      commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
+      state_li.push(state);
+    }
+    let backfill = volatile.then(|| super::BackfillJob {
+      table: next.clone(),
+      column: column.clone(),
+      handle_col,
+    });
+    if !volatile {
+      set_column_state(&mut next, column.col_id, IndexState::Public)?;
+      commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
+      state_li.push(IndexState::Public);
+      return Ok(super::AddColumnReport {
+        meta: next,
+        commit_ts,
+        backfill: None,
+        state_li,
+      });
+    }
+    Ok(super::AddColumnReport {
+      meta: next,
+      commit_ts,
+      backfill,
+      state_li,
+    })
+  }
+
+  /// Publishes an `ADD COLUMN` after its volatile-default backfill completed.
+  pub async fn finish_add_column(
+    &self,
+    meta: &TableMeta,
+    col_id: ColId,
+    call: super::DdlCall<'_>,
+  ) -> Result<TableMeta> {
+    let super::DdlCall { budget, abort } = call;
+    let mut next = meta.clone();
+    set_column_state(&mut next, col_id, IndexState::Public)?;
+    self.write_table_cas(&mut next, budget, abort).await?;
+    Ok(next)
+  }
+
+  /// Drops a column through the reverse online states.
+  pub async fn drop_column(
+    &self,
+    meta: &TableMeta,
+    col_id: ColId,
+    call: super::DdlCall<'_>,
+  ) -> Result<super::DropColumnReport> {
+    let super::DdlCall { budget, abort } = call;
+    let start_ts = self.backend.tso().await?;
+    let (current, _ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    validate_same_identity(&current, meta)?;
+    if current.table_version != meta.table_version {
+      return Err(Error::InvalidTable(
+        "concurrent ddl changed the table descriptor",
+      ));
+    }
+    let Some(column) = current.column(col_id) else {
+      return Err(Error::InvalidTable("column is not part of the descriptor"));
+    };
+    if column.dropped {
+      return Ok(super::DropColumnReport {
+        meta: current,
+        commit_ts: 0,
+        state_li: Vec::new(),
+      });
+    }
+    if current
+      .index_li
+      .iter()
+      .any(|index| index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id))
+    {
+      return Err(Error::InvalidTable(
+        "column is still referenced by a secondary index",
+      ));
+    }
+    let mut next = current;
+    let mut state_li = Vec::new();
+    set_column_state(&mut next, col_id, IndexState::WriteOnly)?;
+    self.write_table_cas(&mut next, budget, abort).await?;
+    state_li.push(IndexState::WriteOnly);
+    set_column_state(&mut next, col_id, IndexState::DeleteOnly)?;
+    self.write_table_cas(&mut next, budget, abort).await?;
+    state_li.push(IndexState::DeleteOnly);
+    set_column_state(&mut next, col_id, IndexState::Absent)?;
+    if let Some(column) = next.column_li.iter_mut().find(|item| item.col_id == col_id) {
+      column.dropped = true;
+    }
+    let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
+    state_li.push(IndexState::Absent);
+    Ok(super::DropColumnReport {
+      meta: next,
+      commit_ts,
+      state_li,
+    })
+  }
+
+  /// Allocates one globally unique GC task identifier.
+  pub(super) async fn next_task_id(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let raw = self
+      .alloc
+      .next_gc_task_id(
+        TenantId::new(tenant_id),
+        DatabaseId::new(db_id),
+        tso_physical_ms(ts),
+        budget,
+      )
+      .await?;
+    u64::try_from(raw).map_err(|_| Error::InvalidTable("GC task id overflow"))
+  }
+
+  /// Drops the cached windows of every auto-increment column of one table.
+  fn invalidate_table_auto_id(&self, meta: &TableMeta) {
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      if let Ok(key) = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())
+      {
+        self.alloc.invalidate(key);
+      }
+    }
+  }
+
+  /// Removes the durable watermarks of every auto-increment column of one table.
+  async fn remove_table_auto_id(&self, meta: &TableMeta, budget: TimeoutBudget) {
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      if let Ok(key) = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())
+      {
+        self.alloc.invalidate(key);
+        if let Err(err) = self.alloc.remove(key, budget).await {
+          warn!(
+            "auto-id watermark of table {table_id} column {} stayed: {err}",
+            col.col_id.get()
+          );
+        }
+      }
+    }
+  }
+
+  /// Resets every auto-increment column of one table to restart at one.
+  pub async fn restart_identity(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<()> {
+    validate_table(meta)?;
+    let (tenant_id, db_id, table_id) =
+      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    for col in &meta.column_li {
+      let kind = match col.pg_type {
+        SqlType::Int2 => anydb_autoid::AutoIdKind::Int2,
+        SqlType::Int4 => anydb_autoid::AutoIdKind::Int4,
+        _ => anydb_autoid::AutoIdKind::Int8,
+      };
+      let key = anydb_autoid::AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())?;
+      self.alloc.force_rebase(key, kind, 0, budget).await?;
+    }
+    Ok(())
+  }
+
+  /// Finalises an open task with the real commit timestamp.
+  pub(super) async fn finalise_task(
+    &self,
+    task: &GcTask,
+    commit_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let mut finalised = task.clone();
+    finalised.drop_ts = commit_ts;
+    self
+      .gc
+      .finalise(self.backend.as_ref(), &finalised, budget)
+      .await
+  }
+
+  /// Publishes an index or column phase update using snapshot conflict
+  /// detection so concurrent `DROP`/`ALTER TABLE` never gets silently
+  /// overwritten.
+  pub(super) async fn write_table_cas(
+    &self,
+    meta: &mut TableMeta,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<u64> {
+    let (next, ver, commit_ts) = self
+      .retry_schema_cas(budget, |start_ts| {
+        let snapshot = meta.clone();
+        async move {
+          let (current, ext_li) = read_table_at(
+            self.backend.as_ref(),
+            (
+              snapshot.tenant_id.get(),
+              snapshot.db_id.get(),
+              snapshot.schema_id.get(),
+              snapshot.table_id.get(),
+            ),
+            start_ts,
+            budget,
+          )
+          .await?
+          .ok_or(Error::TableNotFound(snapshot.table_id.get()))?;
+          if current.phys_table_id != snapshot.phys_table_id
+            || current.scope_id != snapshot.scope_id
+          {
+            return Err(Error::InvalidTable(
+              "concurrent ddl changed the physical table identity",
+            ));
+          }
+          if current.table_version != snapshot.table_version {
+            return Err(Error::InvalidTable(
+              "concurrent ddl changed the table descriptor",
+            ));
+          }
+          for index in &snapshot.index_li {
+            for column in index.key_col_li.iter().chain(index.include_col_li.iter()) {
+              if current.column(*column).is_none() {
+                return Err(Error::InvalidTable(
+                  "an index column was dropped by a concurrent DDL",
+                ));
+              }
+            }
+          }
+          let mut next = snapshot;
+          next.table_version = current.table_version.saturating_add(1);
+          let (ver, mut mutation_li) = self
+            .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
+            .await?;
+          let obj = obj_key(
+            next.tenant_id.get(),
+            next.db_id.get(),
+            next.schema_id.get(),
+            next.table_id.get(),
+          );
+          mutation_li.push(
+            MutationEntry::put(&obj, &next.encode_with_ext(self.catalog_epoch, &ext_li)?)
+              .with_assertion(Assertion::Exist),
+          );
+          let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+          Ok((next, ver, commit_ts))
+        }
+      })
+      .await?;
+    *meta = next;
+    self.wait_schema_convergence(ver, budget, abort).await?;
+    Ok(commit_ts)
+  }
+}
+
+/// Moves one column to the next online phase.
+fn set_column_state(meta: &mut TableMeta, col_id: ColId, state: IndexState) -> Result<()> {
+  let column = meta
+    .column_li
+    .iter_mut()
+    .find(|column| column.col_id == col_id)
+    .ok_or(Error::InvalidTable("column is not part of the descriptor"))?;
+  column.state = state;
+  Ok(())
+}
