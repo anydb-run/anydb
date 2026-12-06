@@ -21,9 +21,9 @@ fn column(column_id: i64, tp: i32) -> ColumnInfo {
   ColumnInfo {
     column_id,
     tp,
-    collation: -46,
-    column_len: 0,
-    decimal: 0,
+    collation: -309,
+    column_len: -1,
+    decimal: -1,
     flag: 0,
     elem_li: Vec::new(),
     default_val: Vec::new(),
@@ -106,7 +106,7 @@ fn literals_use_tikv_big_endian_encoding() -> TestResult {
 }
 
 #[test]
-fn field_type_maps_vector_unsigned_and_collations() {
+fn field_type_maps_vector_unsigned_and_collation() {
   let vector = field_type(SqlType::Vector);
   assert_eq!(vector.tp, 225);
   assert!(!vector.array);
@@ -114,9 +114,16 @@ fn field_type_maps_vector_unsigned_and_collations() {
   assert_eq!(unsigned.tp, 8);
   assert_eq!(unsigned.flag & 32, 32);
   let text = field_type(SqlType::Text);
-  assert_eq!(text.collate, -46);
+  assert_eq!(text.collate, -309);
+  assert_eq!(text.flen, -1);
+  assert_eq!(text.decimal, -1);
   let blob = field_type(SqlType::Bytea);
   assert_eq!(blob.collate, 63);
+  assert_eq!(blob.flen, -1);
+  assert_eq!(blob.decimal, -1);
+  let numeric = field_type(SqlType::Numeric);
+  assert_eq!(numeric.flen, -1);
+  assert_eq!(numeric.decimal, -1);
 }
 
 #[test]
@@ -222,9 +229,9 @@ fn field_type_descriptor_round_trips_from_column_info() {
   let info = ColumnInfo {
     column_id: 1,
     tp: 225,
-    collation: 63,
-    column_len: 0,
-    decimal: 0,
+    collation: -309,
+    column_len: -1,
+    decimal: -1,
     flag: 32,
     elem_li: Vec::new(),
     default_val: Vec::new(),
@@ -234,7 +241,9 @@ fn field_type_descriptor_round_trips_from_column_info() {
   let field: FieldType = anydb_kv::field_type_of_column(&info);
   assert_eq!(field.tp, 225);
   assert_eq!(field.flag, 32);
-  assert_eq!(field.collate, 63);
+  assert_eq!(field.collate, -309);
+  assert_eq!(field.flen, -1);
+  assert_eq!(field.decimal, -1);
 }
 
 #[test]
