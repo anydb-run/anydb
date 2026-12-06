@@ -1,11 +1,11 @@
 //! Runs one optimistic transaction against the in-memory TiKV simulator.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{Error, TimeoutBudget};
 use anydb_kv::{KvError, MockCluster, TiKvTxn, TxnCfg};
 use hio::MockRuntime;
 
 fn main() -> Result<(), KvError> {
-  let rt = MockRuntime::new().map_err(anydb_base::Error::from)?;
+  let rt = MockRuntime::new().map_err(Error::from)?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;

@@ -51,23 +51,35 @@ const MOCK_LOG_CAP: usize = 4_096;
 /// One MVCC timestamp-value pair for a mock physical key.
 type VersionEntry = (u64, Option<Vec<u8>>);
 
+/// Borrowed MVCC version entry and its commit timestamp.
+type VersionRef<'a> = (u64, &'a Option<Vec<u8>>);
+
+/// One data mutation already decided by an async commit.
+type DecidedEntry = (u64, Option<Vec<u8>>);
+
 /// MVCC versions of one physical key sorted ascending by timestamp.
 #[derive(Default)]
 struct VersionLi(SmallVec<[VersionEntry; 2]>);
 
 impl VersionLi {
+  /// Newest version at or below `ts`, including its own commit timestamp.
   #[inline]
-  fn latest_at(&self, ts: u64) -> Option<&Vec<u8>> {
+  fn latest_entry_at(&self, ts: u64) -> Option<VersionRef<'_>> {
     if self.0.len() <= 8 {
       for (ver_ts, val) in self.0.iter().rev() {
         if *ver_ts <= ts {
-          return val.as_ref();
+          return Some((*ver_ts, val));
         }
       }
       return None;
     }
     let idx = self.0.partition_point(|(ver_ts, _)| *ver_ts <= ts);
-    idx.checked_sub(1).and_then(|i| self.0[i].1.as_ref())
+    idx.checked_sub(1).map(|i| (self.0[i].0, &self.0[i].1))
+  }
+
+  #[inline]
+  fn latest_at(&self, ts: u64) -> Option<&Vec<u8>> {
+    self.latest_entry_at(ts).and_then(|(_, val)| val.as_ref())
   }
 
   #[inline]
@@ -172,6 +184,29 @@ impl MockLock {
     self.lock_type == kvrpcpb::Op::SharedLock as i32
   }
 
+  /// Commit timestamp an async-commit lock already decided, if any.
+  ///
+  /// TiKV resolves a lock left behind by an async-commit transaction through
+  /// the primary's `min_commit_ts`: once that timestamp is readable the
+  /// prewritten value is committed even if the secondary commit record has not
+  /// been written yet. Lock-only mutations carry no data change and are
+  /// skipped.
+  #[inline]
+  fn async_commit_ts(&self) -> Option<u64> {
+    let writes_data =
+      self.lock_type == kvrpcpb::Op::Put as i32 || self.lock_type == kvrpcpb::Op::Del as i32;
+    (self.use_async_commit && writes_data && self.min_commit_ts != 0).then_some(self.min_commit_ts)
+  }
+
+  /// Data mutation an async commit already made visible at `ts`.
+  #[inline]
+  fn async_commit_entry(&self, ts: u64) -> Option<DecidedEntry> {
+    self
+      .async_commit_ts()
+      .filter(|commit_ts| *commit_ts <= ts)
+      .map(|commit_ts| (commit_ts, self.value.clone()))
+  }
+
   /// Builds the client view of this lock.
   fn view(&self, key: &[u8]) -> LockedKey {
     LockedKey {
@@ -192,6 +227,32 @@ impl MockLock {
 
 /// Holders of one physical key; more than one only for shared locks.
 type LockHolderLi = Vec<MockLock>;
+
+/// Value of `key` visible at `ts`, including pending async-commit mutations.
+fn visible_value_at(state: &ClusterState, key: &[u8], ts: u64) -> Option<Vec<u8>> {
+  let committed = state
+    .data
+    .get(key)
+    .and_then(|version_li| version_li.latest_entry_at(ts));
+  let pending = state.lock.get(key).and_then(|holder_li| {
+    holder_li
+      .iter()
+      .filter_map(|lock| lock.async_commit_entry(ts))
+      .max_by_key(|(commit_ts, _)| *commit_ts)
+  });
+  match (committed, pending) {
+    (Some((committed_ts, value)), Some((commit_ts, pending_value))) => {
+      if commit_ts > committed_ts {
+        pending_value
+      } else {
+        value.clone()
+      }
+    }
+    (Some((_, value)), None) => value.clone(),
+    (None, Some((_, pending_value))) => pending_value,
+    (None, None) => None,
+  }
+}
 
 /// Inserts or refreshes one holder of a key.
 fn insert_holder(holder_li: &mut LockHolderLi, lock: MockLock) {
@@ -569,10 +630,7 @@ impl MockCluster {
   /// Reads the value of one physical key at `ts`.
   pub fn get_value(&self, key: &[u8], ts: u64) -> Option<Vec<u8>> {
     let state = self.state.borrow();
-    state
-      .data
-      .get(key)
-      .and_then(|version_li| version_li.latest_at(ts).cloned())
+    visible_value_at(&state, key, ts)
   }
 
   /// Scans physical keys in `[start, end)` at `ts`.
@@ -588,26 +646,73 @@ impl MockCluster {
   fn scan_range_dir(&self, start: &[u8], end: &[u8], ts: u64, limit: u32, reverse: bool) -> PairLi {
     let state = self.state.borrow();
     let mut out = Vec::new();
-    let range = state
-      .data
-      .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)));
-    if reverse {
-      for (key, version_li) in range.rev() {
-        if out.len() >= limit as usize {
-          break;
+    // Pending async commits are rare and short-lived; keep the common path a
+    // plain committed-version scan.
+    let async_key_li: Vec<&[u8]> = state
+      .lock
+      .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+      .filter(|(_, holder_li)| {
+        holder_li
+          .iter()
+          .any(|lock| lock.async_commit_ts().is_some())
+      })
+      .map(|(key, _)| key.as_slice())
+      .collect();
+    if async_key_li.is_empty() {
+      let range = state
+        .data
+        .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)));
+      if reverse {
+        for (key, version_li) in range.rev() {
+          if out.len() >= limit as usize {
+            break;
+          }
+          if let Some(value) = version_li.latest_at(ts) {
+            out.push((key.clone(), value.clone()));
+          }
         }
-        if let Some(value) = version_li.latest_at(ts) {
-          out.push((key.clone(), value.clone()));
+      } else {
+        for (key, version_li) in range {
+          if out.len() >= limit as usize {
+            break;
+          }
+          if let Some(value) = version_li.latest_at(ts) {
+            out.push((key.clone(), value.clone()));
+          }
         }
       }
-    } else {
-      for (key, version_li) in range {
+      return out;
+    }
+    // Async-commit mutations may still be locks, so the visible key set is the
+    // union of committed versions and decided async-commit holders.
+    let mut key_li: BTreeMap<&[u8], ()> = BTreeMap::new();
+    for (key, _) in state
+      .data
+      .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+    {
+      key_li.insert(key.as_slice(), ());
+    }
+    for key in async_key_li {
+      key_li.insert(key, ());
+    }
+    let push = |out: &mut PairLi, key: &[u8]| {
+      if let Some(value) = visible_value_at(&state, key, ts) {
+        out.push((key.to_vec(), value));
+      }
+    };
+    if reverse {
+      for key in key_li.keys().rev() {
         if out.len() >= limit as usize {
           break;
         }
-        if let Some(value) = version_li.latest_at(ts) {
-          out.push((key.clone(), value.clone()));
+        push(&mut out, key);
+      }
+    } else {
+      for key in key_li.keys() {
+        if out.len() >= limit as usize {
+          break;
         }
+        push(&mut out, key);
       }
     }
     out
@@ -639,12 +744,24 @@ impl MockCluster {
     {
       return true;
     }
-    match state.lock.get(key) {
-      Some(holder_li) => holder_li
-        .iter()
-        .any(|lock| lock.start_ts != owner_start_ts && !(is_shared && lock.is_shared())),
-      None => false,
+    let Some(holder_li) = state.lock.get(key) else {
+      return false;
+    };
+    for lock in holder_li {
+      // A decided async commit is already readable at its commit timestamp, so
+      // it conflicts only when that timestamp is newer than our snapshot and
+      // never as a live lock.
+      if let Some(commit_ts) = lock.async_commit_ts() {
+        if commit_ts > snapshot_ts {
+          return true;
+        }
+        continue;
+      }
+      if lock.start_ts != owner_start_ts && !(is_shared && lock.is_shared()) {
+        return true;
+      }
     }
+    false
   }
 
   /// Applies one committed transaction and records its changes for CDC.
@@ -1529,7 +1646,7 @@ impl MockTiKvClient {
   /// Prewrite replaces the pessimistic lock of every mutated key and publishes
   /// lock-only and shared-lock mutations, so a concurrent request observes the
   /// same conflict surface as on a real TiKV.
-  fn store_prewrite_lock_li(&self, req: &PrewriteReq) {
+  fn store_prewrite_lock_li(&self, req: &PrewriteReq, min_commit_ts: u64, async_commit: bool) {
     let primary = self.keyspace.pack_key(&req.primary);
     let secondary_li: Vec<Vec<u8>> = req
       .secondary_li
@@ -1552,8 +1669,8 @@ impl MockTiKvClient {
           for_update_ts: req.for_update_ts,
           value,
           lock_type: mutation_lock_type(entry.op),
-          min_commit_ts: req.min_commit_ts,
-          use_async_commit: req.use_async_commit,
+          min_commit_ts,
+          use_async_commit: async_commit,
           secondary_li: secondary_li.clone(),
           txn_size: req.txn_size,
         },
@@ -1666,12 +1783,19 @@ impl KvClient for MockTiKvClient {
         region_cnt: 1,
       });
     }
+    // An async commit is decided once every prewrite succeeds. The response
+    // timestamp is what a reader resolves the surviving locks with, so the
+    // locks must carry it; when it exceeds the client's upper bound the client
+    // falls back to 2PC and the locks stay ordinary locks.
+    let min_commit_ts = req.min_commit_ts.max(base_ts);
+    let async_commit =
+      req.use_async_commit && min_commit_ts != 0 && min_commit_ts <= req.max_commit_ts;
     self
       .cluster
       .prewrite_store_with_source(req.start_ts, write_li, req.txn_source);
-    self.store_prewrite_lock_li(&req);
+    self.store_prewrite_lock_li(&req, min_commit_ts, async_commit);
     Ok(PrewriteResp {
-      min_commit_ts: req.min_commit_ts.max(base_ts),
+      min_commit_ts,
       one_pc_commit_ts: 0,
       already_committed_ts: 0,
       region_cnt: 1,
