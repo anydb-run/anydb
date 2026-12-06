@@ -1,15 +1,11 @@
 //! Multilingual full-text search kernel and scalar built-in evaluation tests.
 
-use core::{error::Error, result};
-
 use anydb_base::{Datum, OwnedDatum};
 use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
 use anydb_fts_core::{
   TsConfig, TsQuery, TsVector, eval_tsvector_match, phraseto_tsquery, plainto_tsquery, to_tsquery,
   to_tsvector, ts_rank, ts_rank_cd, websearch_to_tsquery,
 };
-
-type TestResult = result::Result<(), Box<dyn Error>>;
 
 /// Evaluates a built-in FTS function over text columns.
 fn eval_text_fn(id: FuncId, text_li: &[&str]) -> Result<OwnedDatum> {
@@ -37,7 +33,7 @@ fn text_datum(datum: OwnedDatum) -> String {
 }
 
 #[test]
-fn multilingual_morphology_and_exact_surface_rank() -> TestResult {
+fn multilingual_morphology_and_exact_surface_rank() -> Result<()> {
   // English multi-form indexing & exact-surface ranking.
   let cuting_vec = to_tsvector("Cuting fast tools", TsConfig::Auto);
   let cutting_vec = to_tsvector("Cutting fast tools", TsConfig::Auto);
@@ -85,7 +81,7 @@ fn multilingual_morphology_and_exact_surface_rank() -> TestResult {
 }
 
 #[test]
-fn multilingual_script_and_compound() -> TestResult {
+fn multilingual_script_and_compound() -> Result<()> {
   // Traditional <-> Simplified Chinese + CJK Search position alignment & plainto compound preservation.
   let tc_vec = to_tsvector("數據庫系統查詢優化", TsConfig::Auto);
   let plain_zh = plainto_tsquery("数据库", TsConfig::Auto);
@@ -157,7 +153,7 @@ fn multilingual_script_and_compound() -> TestResult {
 }
 
 #[test]
-fn phrase_websearch_prefix_weight_and_builtin() -> TestResult {
+fn phrase_websearch_prefix_weight_and_builtin() -> Result<()> {
   let doc = to_tsvector("Cutting sharp tools rapidly", TsConfig::Auto);
   let phrase = phraseto_tsquery("cutting tools", TsConfig::Auto);
   assert!(!phrase.matches(&doc));

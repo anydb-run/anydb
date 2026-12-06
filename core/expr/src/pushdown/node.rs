@@ -12,7 +12,7 @@ use super::{
   CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
   kind::{
     COMPARE_TEXT, column_supported, comparison_class, integer_fits_f64, is_float, is_integer,
-    is_text, is_unsigned_integer, merge_bound, merge_collation, merge_kind, numeric_bounds_safe,
+    is_text, is_unsigned_integer, merge_bound, merge_collation, merge_kind, numeric_bound_safe,
     scalar_supported,
   },
 };
@@ -70,7 +70,7 @@ impl NodeInfo {
   /// Whether a `numeric` operand stays inside the TiKV decimal domain.
   fn numeric_safe(self) -> bool {
     match self.kind {
-      Some(SqlType::Numeric) => numeric_bounds_safe(self.numeric_prec, self.numeric_scale),
+      Some(SqlType::Numeric) => numeric_bound_safe(self.numeric_prec, self.numeric_scale),
       _ => true,
     }
   }
@@ -355,7 +355,7 @@ fn result_policy(
   }
   // An unbounded or over-wide `numeric` branch can exceed the TiKV decimal
   // precision or scale.
-  if kind == Some(SqlType::Numeric) && !numeric_bounds_safe(numeric_prec, numeric_scale) {
+  if kind == Some(SqlType::Numeric) && !numeric_bound_safe(numeric_prec, numeric_scale) {
     return TiKvPushdownPolicy::LocalOnly;
   }
   // Empty strings and NULL propagation differ between dialects, so a text

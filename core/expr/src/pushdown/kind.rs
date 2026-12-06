@@ -15,7 +15,7 @@ pub(super) const MAX_TIKV_NUMERIC_SCALE: u16 = 30;
 /// Whether known decimal bounds fit the TiKV 9 `MyDecimal` domain.
 ///
 /// Both bounds must be known; an unbounded side cannot be proven safe.
-pub(super) const fn numeric_bounds_safe(prec: Option<u16>, scale: Option<u16>) -> bool {
+pub(super) const fn numeric_bound_safe(prec: Option<u16>, scale: Option<u16>) -> bool {
   match (prec, scale) {
     (Some(prec), Some(scale)) => prec <= MAX_TIKV_NUMERIC_PREC && scale <= MAX_TIKV_NUMERIC_SCALE,
     _ => false,
