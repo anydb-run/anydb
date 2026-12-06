@@ -80,8 +80,10 @@ const TP_DURATION: i32 = 11;
 const TP_DATETIME: i32 = 12;
 /// MySQL `UNSIGNED_FLAG`.
 const UNSIGNED_FLAG: u32 = 1 << 5;
-/// MySQL `Utf8Mb4Bin` collation.
-const COLLATE_UTF8MB4_BIN: i32 = -46;
+/// TiPB `UNSPECIFIED_LENGTH`: an unbounded field length or decimal scale.
+const UNSPECIFIED_LEN: i32 = -1;
+/// MySQL `Utf8Mb40900Bin` collation, compared as exact bytes without padding.
+const COLLATE_UTF8MB4_0900_BIN: i32 = -309;
 /// MySQL `Binary` collation.
 const COLLATE_BINARY: i32 = 63;
 
@@ -1889,16 +1891,16 @@ pub fn field_type(kind: SqlType) -> FieldType {
     | SqlType::Bpchar
     | SqlType::Char
     | SqlType::Name
-    | SqlType::Clob => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),
+    | SqlType::Clob => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_0900_BIN),
     // The coprocessor compares UUIDs by their opaque sixteen-byte form.
     SqlType::Uuid => (TP_BLOB, 0, COLLATE_BINARY),
-    _ => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_BIN),
+    _ => (TP_VAR_STRING, 0, COLLATE_UTF8MB4_0900_BIN),
   };
   FieldType {
     tp,
     flag,
-    flen: 0,
-    decimal: 0,
+    flen: UNSPECIFIED_LEN,
+    decimal: UNSPECIFIED_LEN,
     collate,
     charset: String::new(),
     elem_li: Vec::new(),
