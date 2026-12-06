@@ -139,11 +139,24 @@ pub(crate) fn parse_clock_text(text: &str) -> Result<i64> {
       parse_clock_segment(minute)?,
       parse_clock_segment(second)?,
     ),
-    (Some(second), None) => (
-      0.0,
-      parse_clock_segment(first)?,
-      parse_clock_segment(second)?,
-    ),
+    // A two-part clock without a fraction is `HH:MM`; only a dotted second
+    // part (`MM:SS.fff`) makes the leading field a minute. This mirrors
+    // PostgreSQL `DecodeTimeCommon`.
+    (Some(second), None) => {
+      if second.contains('.') {
+        (
+          0.0,
+          parse_clock_segment(first)?,
+          parse_clock_segment(second)?,
+        )
+      } else {
+        (
+          parse_clock_segment(first)?,
+          parse_clock_segment(second)?,
+          0.0,
+        )
+      }
+    }
     (None, None) => (0.0, 0.0, parse_clock_segment(first)?),
     (None, Some(_)) => return Err(Error::InvalidArgument("invalid interval time")),
   };

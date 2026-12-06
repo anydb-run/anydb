@@ -1,6 +1,6 @@
 //! Calendar arithmetic, LIKE ESCAPE and variadic string/math built-ins.
 
-use anydb_base::{Datum, OwnedDatum, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
 use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 
 fn eval(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> Result<OwnedDatum, Error> {
@@ -80,6 +80,29 @@ fn interval_addition_normalizes_the_time_part() -> Result<(), Error> {
     binary(BinaryOp::Sub, 1, 3),
   ];
   assert_eq!(eval_text(&mut node_li, 4)?, "22:00:00".to_string());
+  Ok(())
+}
+
+#[test]
+fn two_part_clock_parses_as_hour_minute() -> Result<(), Error> {
+  let case_li = [
+    ("01:30", 5_400_000_000_i64),
+    ("-01:30", -5_400_000_000_i64),
+    // A dotted second part flips the reading to `MM:SS.fff`.
+    ("01:30.5", 90_500_000_i64),
+  ];
+  for (text, micro) in case_li {
+    let node_li = [ExprNode::Text(text), cast(0, SqlType::Interval)];
+    assert_eq!(
+      eval(&node_li, &[], ExprId(1))?.as_datum(),
+      Datum::Interval(SqlInterval {
+        month: 0,
+        day: 0,
+        micro,
+      }),
+      "{text}"
+    );
+  }
   Ok(())
 }
 

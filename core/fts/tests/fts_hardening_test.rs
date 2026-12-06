@@ -466,6 +466,31 @@ fn duplicate_lexeme_keeps_highest_weight_per_position() {
 }
 
 #[test]
+fn english_prefix_query_stays_a_bare_prefix() {
+  let query = to_tsquery("'cat':*", TsConfig::English).expect(ERROR_QUERY);
+  assert_eq!(query, TsQuery::prefix("cat"));
+  assert!(query.matches(&to_tsvector("cats", TsConfig::English)));
+}
+
+#[test]
+fn leading_stopword_boolean_query_keeps_surviving_operand() {
+  assert_eq!(
+    to_tsquery("'the' & 'cat'", TsConfig::English).expect(ERROR_QUERY),
+    TsQuery::lexeme("cat")
+  );
+  assert_eq!(
+    to_tsquery("'the' | 'cat'", TsConfig::English).expect(ERROR_QUERY),
+    TsQuery::lexeme("cat")
+  );
+  let query = to_tsquery("'the' & 'cat' & 'dog'", TsConfig::English).expect(ERROR_QUERY);
+  assert_eq!(
+    query,
+    TsQuery::And(vec![TsQuery::lexeme("cat"), TsQuery::lexeme("dog")])
+  );
+  assert!(query.matches(&to_tsvector("cat dog", TsConfig::English)));
+}
+
+#[test]
 fn single_operand_query_collapses_to_bare_operand() {
   assert_eq!(
     to_tsquery("'cat'", TsConfig::Simple).expect(ERROR_QUERY),

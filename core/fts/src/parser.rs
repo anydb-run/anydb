@@ -258,7 +258,8 @@ fn expand_query_term(
         TermExpand::Query(TsQuery::Prefix(norm))
       };
     }
-    let mut form_li = Vec::new();
+    let mut single: Option<TsQuery> = None;
+    let mut alt_li: Option<Vec<TsQuery>> = None;
     expand_each(
       term,
       LexConfig {
@@ -267,15 +268,26 @@ fn expand_query_term(
       },
       scratch,
       |form| {
-        if !form.is_empty() {
-          form_li.push(TsQuery::Prefix(form.into()));
+        if form.is_empty() {
+          return;
+        }
+        let query = TsQuery::Prefix(form.into());
+        if let Some(alt_li) = &mut alt_li {
+          alt_li.push(query);
+        } else if let Some(prev) = single.take() {
+          // Allocate the alternative list only once a second form appears.
+          alt_li = Some(vec![prev, query]);
+        } else {
+          single = Some(query);
         }
       },
     );
-    return if form_li.is_empty() {
-      TermExpand::Empty
+    return if let Some(alt_li) = alt_li {
+      TermExpand::Query(TsQuery::or_li(alt_li))
+    } else if let Some(single) = single {
+      TermExpand::Query(single)
     } else {
-      TermExpand::Query(TsQuery::or_li(form_li))
+      TermExpand::Empty
     };
   }
   if cfg == TsConfig::Simple {
@@ -370,6 +382,11 @@ impl QueryParser<'_> {
       let Some(next) = self.parse_and()? else {
         continue;
       };
+      // Adopt the first surviving operand without allocating a list.
+      if single.is_none() && item_li.is_none() {
+        single = Some(next);
+        continue;
+      }
       // Allocate the operand list only once a second operand exists.
       let item_li = item_li.get_or_insert_with(|| single.take().into_iter().collect());
       item_li.push(next);
@@ -394,6 +411,11 @@ impl QueryParser<'_> {
       let Some(next) = self.parse_phrase()? else {
         continue;
       };
+      // Adopt the first surviving operand without allocating a list.
+      if single.is_none() && item_li.is_none() {
+        single = Some(next);
+        continue;
+      }
       // Allocate the operand list only once a second operand exists.
       let item_li = item_li.get_or_insert_with(|| single.take().into_iter().collect());
       item_li.push(next);
