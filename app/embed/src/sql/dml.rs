@@ -3432,12 +3432,27 @@ async fn alloc_auto_id(
       SqlType::Int4 => AutoIdKind::Int4,
       _ => AutoIdKind::Int8,
     });
+  // Embedded tables carry 56-bit seeded logical ids, which cannot share the
+  // 31-bit table domain of a column key. Their physical table id is unique per
+  // storage table, so it is the stable key component in that case.
+  let logical_id = table.table_id.get();
+  let table_key = if logical_id <= AutoIdKey::MAX_COLUMN_TABLE_ID {
+    logical_id
+  } else {
+    u64::try_from(table.phys_table_id).map_err(|_| {
+      pg_error(
+        SQLSTATE_INTERNAL_ERROR,
+        "physical table id must be positive",
+      )
+    })?
+  };
   let key = AutoIdKey::column(
     bridge.auth.tenant_id.get(),
     bridge.auth.db_id.get(),
-    table.table_id.get(),
+    table_key,
     col.get(),
-  );
+  )
+  .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   // A serial column registered its PostgreSQL sequence when the table was
   // created; share that counter so explicit `nextval` and implicit identity
   // allocation cannot produce the same identifier.

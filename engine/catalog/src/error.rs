@@ -90,6 +90,17 @@ pub enum Error {
     db_id: anydb_base::DatabaseId,
   },
 
+  /// A table or object targets a schema row that does not exist.
+  #[error("schema {schema_id} does not exist in database {db_id} of tenant {tenant_id}")]
+  SchemaNotFound {
+    /// Tenant owning the namespace.
+    tenant_id: TenantId,
+    /// Database owning the schema.
+    db_id: anydb_base::DatabaseId,
+    /// Requested schema identifier.
+    schema_id: anydb_base::SchemaId,
+  },
+
   /// A role name is already taken inside the same tenant namespace.
   #[error("role \"{name}\" already exists in tenant {tenant_id}")]
   RoleExists {
@@ -125,7 +136,9 @@ impl Error {
       | Self::InvalidTable { .. }
       | Self::InvalidLeaseTtl { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
-      Self::RoleNotFound { .. } | Self::DatabaseNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
+      Self::RoleNotFound { .. } | Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => {
+        SQLSTATE_UNDEFINED_OBJECT
+      }
       Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
@@ -181,6 +194,7 @@ impl From<Error> for anydb_base::Error {
       Error::RoleExists { .. } => Self::Catalog("role already exists"),
       Error::RoleNotFound { .. } => Self::Catalog("role not found"),
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
+      Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
     }
   }
 }

@@ -90,8 +90,19 @@ impl AutoIdStore for MockStore {
   }
 }
 
+/// Builds one column key with `table_id` zero so the sequence id survives.
+fn column(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
+  AutoIdKey::column(
+    tenant_id,
+    db_id,
+    0,
+    u32::try_from(seq_id).expect("sequence id must fit a column id"),
+  )
+  .expect("column key")
+}
+
 fn key(seq_id: u64) -> AutoIdKey {
-  AutoIdKey::new(1, 1, seq_id)
+  column(1, 1, seq_id)
 }
 
 fn cache() -> AutoResult<BoundedAutoIdCache<MockStore>> {
@@ -105,17 +116,38 @@ fn ttl() -> u64 {
 #[test]
 fn system_and_column_key_use_disjoint_namespace() -> TestResult {
   let system = AutoIdKey::system(AutoIdKind::Int8, 1, 1);
-  assert_eq!(system.seq_id, anydb_autoid::SYS_DOMAIN_FLAG | 2);
+  assert_eq!(system.seq_id(), anydb_autoid::SYS_DOMAIN_FLAG | 2);
   // Even a tiny column id stays out of the system domain.
-  let column = AutoIdKey::column(1, 1, 0, 0);
-  assert_eq!(column.seq_id, 0);
-  assert_eq!(column.seq_id & anydb_autoid::SYS_DOMAIN_FLAG, 0);
-  let serial = AutoIdKey::column(1, 1, 42, 1_000);
-  assert_eq!(serial.seq_id, 42_u64 << 32 | 1_000);
-  assert_eq!(serial.seq_id & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+  let column = AutoIdKey::column(1, 1, 0, 0).expect("column key");
+  assert_eq!(column.seq_id(), 0);
+  assert_eq!(column.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+  let serial = AutoIdKey::column(1, 1, 42, 1_000).expect("column key");
+  assert_eq!(serial.seq_id(), 42_u64 << 32 | 1_000);
+  assert_eq!(serial.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
   // Distinct table/column pairs never share a sequence.
-  assert_ne!(serial, AutoIdKey::column(1, 1, 42, 1_001));
-  assert_ne!(serial, AutoIdKey::column(1, 1, 43, 1_000));
+  assert_ne!(
+    serial,
+    AutoIdKey::column(1, 1, 42, 1_001).expect("column key")
+  );
+  assert_ne!(
+    serial,
+    AutoIdKey::column(1, 1, 43, 1_000).expect("column key")
+  );
+  Ok(())
+}
+
+#[test]
+fn column_key_rejects_a_table_id_above_the_injective_range() -> TestResult {
+  let table_id = AutoIdKey::MAX_COLUMN_TABLE_ID + 1;
+  assert!(matches!(
+    AutoIdKey::column(1, 1, table_id, 1),
+    Err(AutoIdErr::Overflow { max }) if max == AutoIdKey::MAX_COLUMN_TABLE_ID as i64
+  ));
+  let edge =
+    AutoIdKey::column(1, 1, AutoIdKey::MAX_COLUMN_TABLE_ID, u32::MAX).expect("edge column key");
+  assert_eq!(edge.seq_id() >> 32, AutoIdKey::MAX_COLUMN_TABLE_ID);
+  assert_eq!(edge.seq_id() & u32::MAX as u64, u32::MAX as u64);
+  assert_eq!(edge.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
   Ok(())
 }
 
@@ -521,28 +553,28 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
 
     for seq in 0..8 {
       cache
-        .alloc_one(AutoIdKey::new(1, 1, seq), AutoIdKind::Int8, 0)
+        .alloc_one(column(1, 1, seq), AutoIdKind::Int8, 0)
         .await?;
       cache
-        .alloc_one(AutoIdKey::new(2, 1, seq), AutoIdKind::Int8, 0)
+        .alloc_one(column(2, 1, seq), AutoIdKind::Int8, 0)
         .await?;
     }
     assert_eq!(cache.invalidate_tenant(1), 8);
     assert_eq!(cache.len(), 8);
-    assert!(cache.slot_of(AutoIdKey::new(2, 1, 0)).is_some());
-    assert!(cache.slot_of(AutoIdKey::new(1, 1, 0)).is_none());
+    assert!(cache.slot_of(column(2, 1, 0)).is_some());
+    assert!(cache.slot_of(column(1, 1, 0)).is_none());
 
     for seq in 0..4 {
       cache
-        .alloc_one(AutoIdKey::new(3, 1, seq), AutoIdKind::Int8, 0)
+        .alloc_one(column(3, 1, seq), AutoIdKind::Int8, 0)
         .await?;
       cache
-        .alloc_one(AutoIdKey::new(3, 2, seq), AutoIdKind::Int8, 0)
+        .alloc_one(column(3, 2, seq), AutoIdKind::Int8, 0)
         .await?;
     }
     assert_eq!(cache.invalidate_db(3, 1), 4);
-    assert!(cache.slot_of(AutoIdKey::new(3, 1, 0)).is_none());
-    assert!(cache.slot_of(AutoIdKey::new(3, 2, 0)).is_some());
+    assert!(cache.slot_of(column(3, 1, 0)).is_none());
+    assert!(cache.slot_of(column(3, 2, 0)).is_some());
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())
@@ -667,8 +699,8 @@ fn remove_db_drops_only_one_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cache = cache()?;
-    let first = AutoIdKey::new(1, 2, 1);
-    let second = AutoIdKey::new(2, 2, 1);
+    let first = column(1, 2, 1);
+    let second = column(2, 2, 1);
     cache.alloc_one(first, AutoIdKind::Int8, 0).await?;
     cache.alloc_one(second, AutoIdKind::Int8, 0).await?;
     cache.remove_db_budget(1, 2, TimeoutBudget::empty()).await?;
@@ -709,13 +741,7 @@ fn oversized_min_count_is_rejected_instead_of_truncated() -> TestResult {
   rt.block_on(async {
     let store = MemAutoIdStore::new();
     let err = store
-      .fetch_add(FetchReq::new(
-        AutoIdKey::new(1, 1, 1),
-        8,
-        u64::MAX,
-        1,
-        i64::MAX,
-      ))
+      .fetch_add(FetchReq::new(key(1), 8, u64::MAX, 1, i64::MAX))
       .await
       .err();
     assert!(matches!(err, Some(AutoIdErr::BadCount { .. })));

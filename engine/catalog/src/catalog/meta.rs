@@ -88,9 +88,10 @@ impl<B: KvClient> Catalog<B> {
 
   /// Writes one object-level metadata row with an optional existence fence.
   ///
-  /// The parent database row is read and locked in the same transaction, so an
-  /// object write racing a `delete_database` either conflicts or is removed
-  /// instead of leaving an orphan row behind.
+  /// The parent database and schema rows are read and locked in the same
+  /// transaction, so an object write racing a `delete_database` or
+  /// `delete_schema` either conflicts or is removed instead of leaving an
+  /// orphan row behind.
   async fn write_meta_object(
     &self,
     kind: MetaKind,
@@ -106,6 +107,19 @@ impl<B: KvClient> Catalog<B> {
         db_id: meta.db_id,
       });
     }
+    let parent_schema_key =
+      schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    if self
+      .get_at(&parent_schema_key, start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::SchemaNotFound {
+        tenant_id: meta.tenant_id,
+        db_id: meta.db_id,
+        schema_id: meta.schema_id,
+      });
+    }
     let key = meta_object_key(
       kind.table_id(),
       meta.tenant_id.get(),
@@ -118,7 +132,13 @@ impl<B: KvClient> Catalog<B> {
       Some(assertion) => put.with_assertion(assertion),
       None => put,
     };
-    let mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    // Locking both parent rows makes a concurrent delete of either one conflict
+    // with this write instead of leaving a dangling object row.
+    let mutation_li = vec![
+      MutationEntry::lock(&db_row_key),
+      MutationEntry::lock(&parent_schema_key),
+      entry,
+    ];
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
       .await
@@ -277,8 +297,9 @@ impl<B: KvClient> Catalog<B> {
 
   /// Deletes one schema row plus every object-level catalog row it owns.
   ///
-  /// Every object table is scanned at one `start_ts` so a concurrent write to
-  /// the schema is either removed or conflicts, never left as an orphan.
+  /// Every object table is scanned at one `start_ts` and the schema row is
+  /// deleted in the same transaction, so a concurrent object write that locked
+  /// the schema row conflicts instead of leaving an orphan.
   pub async fn delete_schema(
     &self,
     tenant_id: TenantId,

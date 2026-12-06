@@ -49,6 +49,9 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     catalog
       .register_database(TenantId::new(1), &database(), budget)
       .await?;
+    let mut schema = view(3, "public");
+    schema.object_id = 3;
+    catalog.put_schema(&schema, budget).await?;
     catalog.put_view(&view(7, "v1"), budget).await?;
     catalog.put_view(&view(8, "v2"), budget).await?;
     assert_eq!(
@@ -99,7 +102,6 @@ fn meta_object_round_trip_and_delete() -> TestResult {
 
     let mut schema = view(3, "public");
     schema.object_id = 3;
-    catalog.put_schema(&schema, budget).await?;
     assert_eq!(
       catalog
         .get_schema(
@@ -122,7 +124,7 @@ fn meta_object_round_trip_and_delete() -> TestResult {
 }
 
 #[test]
-fn object_writes_need_the_parent_database() -> TestResult {
+fn object_write_needs_parent_database_and_schema() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -153,8 +155,34 @@ fn object_writes_need_the_parent_database() -> TestResult {
     catalog
       .register_database(TenantId::new(1), &database(), budget)
       .await?;
-    catalog.put_view(&view(7, "v1"), budget).await?;
+    // The database exists now, but the parent schema row was never created.
+    assert!(matches!(
+      catalog.put_view(&view(7, "v1"), budget).await,
+      Err(Error::SchemaNotFound { .. })
+    ));
+    assert!(matches!(
+      catalog
+        .register_meta_object(MetaKind::View, &view(7, "v1"), budget)
+        .await,
+      Err(Error::SchemaNotFound { .. })
+    ));
+
     catalog.put_schema(&schema, budget).await?;
+    catalog.put_view(&view(7, "v1"), budget).await?;
+
+    // Deleting the schema invalidates every later object write.
+    catalog
+      .delete_schema(
+        TenantId::new(1),
+        DatabaseId::new(2),
+        SchemaId::new(3),
+        budget,
+      )
+      .await?;
+    assert!(matches!(
+      catalog.put_view(&view(7, "v1"), budget).await,
+      Err(Error::SchemaNotFound { .. })
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -177,6 +205,10 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     catalog.put_view(&view(7, "v1"), budget).await?;
     catalog.put_seq(&view(8, "s1"), budget).await?;
     catalog.put_extension(&view(11, "ext"), budget).await?;
+    let mut other_schema = view(4, "other");
+    other_schema.object_id = 4;
+    other_schema.schema_id = SchemaId::new(4);
+    catalog.put_schema(&other_schema, budget).await?;
     let mut other = view(9, "v2");
     other.schema_id = SchemaId::new(4);
     catalog.put_view(&other, budget).await?;

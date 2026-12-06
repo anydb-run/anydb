@@ -85,22 +85,33 @@ impl AutoIdCfg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AutoIdKey {
   /// Tenant owning the sequence.
-  pub tenant_id: u64,
+  pub(crate) tenant_id: u64,
   /// Database owning the sequence.
-  pub db_id: u64,
+  pub(crate) db_id: u64,
   /// Sequence identifier, such as the identifier domain tag.
-  pub seq_id: u64,
+  pub(crate) seq_id: u64,
 }
 
 impl AutoIdKey {
-  /// Builds one sequence identity from explicit components.
+  /// Largest logical table id that fits beside a 32-bit column id.
+  pub const MAX_COLUMN_TABLE_ID: u64 = (1_u64 << 31) - 1;
+
+  /// Tenant owning the sequence.
   #[inline]
-  pub const fn new(tenant_id: u64, db_id: u64, seq_id: u64) -> Self {
-    Self {
-      tenant_id,
-      db_id,
-      seq_id,
-    }
+  pub const fn tenant_id(self) -> u64 {
+    self.tenant_id
+  }
+
+  /// Database owning the sequence.
+  #[inline]
+  pub const fn db_id(self) -> u64 {
+    self.db_id
+  }
+
+  /// Sequence identifier, such as the identifier domain tag.
+  #[inline]
+  pub const fn seq_id(self) -> u64 {
+    self.seq_id
   }
 
   /// Builds the key of one cluster-wide system identifier domain.
@@ -118,18 +129,23 @@ impl AutoIdKey {
 
   /// Builds the key of one user `(table, column)` identity sequence.
   ///
-  /// The low 32 bits carry `col_id` and the upper bits carry `table_id`, with
-  /// the system flag cleared. A serial column with `col_id >= 1000`, or a
+  /// The low 32 bits carry `col_id` and the upper 31 bits carry `table_id`, so
+  /// the pair is injective inside the user column domain and the system flag
+  /// always stays clear. A serial column with `col_id >= 1000`, or a
   /// database-level sequence with `table_id == 0`, therefore never aliases a
   /// system domain or another column.
   #[inline]
-  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Self {
-    let seq_id = (table_id << COL_SEQ_SHIFT | col_id as u64) & !SYS_DOMAIN_FLAG;
-    Self {
+  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Result<Self> {
+    if table_id > Self::MAX_COLUMN_TABLE_ID {
+      return Err(AutoIdErr::Overflow {
+        max: Self::MAX_COLUMN_TABLE_ID as i64,
+      });
+    }
+    Ok(Self {
       tenant_id,
       db_id,
-      seq_id,
-    }
+      seq_id: table_id << COL_SEQ_SHIFT | col_id as u64,
+    })
   }
 }
 
