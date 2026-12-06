@@ -89,9 +89,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for TenantPlane<L, S> {
     };
     for scope in release_li {
       let _lead = self.acquire_lease_flight_unbounded(scope).await;
-      // A fresh connection may have re-entered this scope while the release
-      // waited for the flight; the slice it just reserved must survive.
-      if self.conn_used.borrow().contains_key(&scope) {
+      // A fresh connection may have re-entered this scope, or pinned it while
+      // awaiting another quota layer; the slice it reserved must survive.
+      if self.conn_used.borrow().contains_key(&scope)
+        || self.scope_pin.borrow().contains_key(&scope)
+      {
         continue;
       }
       self.scope_cap.borrow_mut().remove(&scope);

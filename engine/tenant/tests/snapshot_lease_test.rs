@@ -654,3 +654,68 @@ fn release_spares_a_slice_reoccupied_while_waiting() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn multi_layer_release_spares_a_reserved_first_scope() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let gate = GateState::new();
+    let node_id = NodeId::new(1).expect("non-zero");
+    let plane = TenantPlane::with_store(
+      8,
+      NoopLoader,
+      GateStore::new(Rc::clone(&gate)),
+      node_id,
+      LeaseOwnerId::default(),
+    )?;
+    plane.install_snapshot(auth_snapshot(8, 4, -1));
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = plane.resolve_login(&req(EngineKind::Pg, "app@acme", "1"))?;
+    let first = plane
+      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
+      .await?;
+    let tenant_id = TenantId::new(7);
+    let tenant_scope = ConnLeaseScope::Tenant { tenant_id };
+    let engine_scope = ConnLeaseScope::Engine {
+      tenant_id,
+      engine: EngineKind::Pg,
+    };
+    gate.now_ms.set(LEASE_TTL_MS + 1);
+    gate.pause_on(PausePhase::Reserve, engine_scope);
+
+    let (acquired, released) = hio::join(
+      plane.acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token),
+      async {
+        gate.entered.notified().await;
+        let (result, ()) = hio::join(plane.release_conn_lease(first), async {
+          hio::yield_now().await;
+          gate.opened.notify_one();
+        })
+        .await;
+        result
+      },
+    )
+    .await;
+    let second = acquired?;
+    released?;
+    assert_eq!(gate.release_cnt.get(), 0);
+    let kept_tenant = gate
+      .slice_of(tenant_scope, node_id)
+      .expect("tenant slice kept");
+    let kept_engine = gate
+      .slice_of(engine_scope, node_id)
+      .expect("engine slice kept");
+    assert!(kept_tenant.is_live(LEASE_TTL_MS + 1));
+    assert!(kept_engine.is_live(LEASE_TTL_MS + 1));
+    assert_eq!(plane.lease_slice(tenant_scope), Some(kept_tenant));
+    assert_eq!(plane.lease_slice(engine_scope), Some(kept_engine));
+
+    plane.release_conn_lease(second).await?;
+    assert_eq!(gate.release_cnt.get(), 2);
+    assert!(gate.slice_of(tenant_scope, node_id).is_none());
+    assert!(gate.slice_of(engine_scope, node_id).is_none());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

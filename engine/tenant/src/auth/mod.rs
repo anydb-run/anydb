@@ -72,6 +72,7 @@ pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   require_lease: bool,
   flight: SingleFlight<FlightKey>,
   lease_flight: SingleFlight<ConnLeaseScope>,
+  scope_pin: RefCell<HashMap<ConnLeaseScope, u32>>,
 }
 
 impl TenantPlane<NoopLoader, LocalLeaseStore> {
@@ -153,6 +154,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       require_lease,
       flight: SingleFlight::new(),
       lease_flight: SingleFlight::new(),
+      scope_pin: RefCell::new(HashMap::with_capacity(cap)),
     })
   }
 
@@ -441,6 +443,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       identity.role_id,
       lookup.db_cap,
     )?;
+    let _pin = ScopePinGuard::acquire(&self.scope_pin, plan.scope_slot);
     self.ensure_slice(&plan, now_ms, budget, abort).await?;
     let entry = self
       .cache
@@ -582,5 +585,49 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       self.node_quota.borrow_mut().insert(scope, slice);
     }
     Ok(())
+  }
+}
+
+/// Synchronously pins every scope of an in-flight connection acquisition so a
+/// concurrent release cannot delete an earlier layer's slice before every layer
+/// finishes reserving and increments `conn_used`.
+struct ScopePinGuard<'a> {
+  scope_pin: &'a RefCell<HashMap<ConnLeaseScope, u32>>,
+  scope_slot: [ConnLeaseScope; 4],
+}
+
+impl<'a> ScopePinGuard<'a> {
+  /// Increments the active acquisition count of every scope in `scope_slot`.
+  fn acquire(
+    scope_pin: &'a RefCell<HashMap<ConnLeaseScope, u32>>,
+    scope_slot: [ConnLeaseScope; 4],
+  ) -> Self {
+    {
+      let mut map = scope_pin.borrow_mut();
+      for scope in scope_slot {
+        let next = map.get(&scope).copied().unwrap_or(0).saturating_add(1);
+        map.insert(scope, next);
+      }
+    }
+    Self {
+      scope_pin,
+      scope_slot,
+    }
+  }
+}
+
+impl Drop for ScopePinGuard<'_> {
+  fn drop(&mut self) {
+    let mut map = self.scope_pin.borrow_mut();
+    for scope in self.scope_slot {
+      match map.get(&scope).copied() {
+        Some(cnt) if cnt > 1 => {
+          map.insert(scope, cnt - 1);
+        }
+        Some(_) | None => {
+          map.remove(&scope);
+        }
+      }
+    }
   }
 }

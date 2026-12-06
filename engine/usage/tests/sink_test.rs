@@ -8,7 +8,7 @@ use anydb_usage::{
   Error, FlushToken, MemoryUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget, channel,
   decode_value,
 };
-use hio::MockRuntime;
+use hio::{Either, MockRuntime};
 use hio_sync::{AbortSource, AbortToken, Notify};
 
 fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
@@ -370,8 +370,8 @@ fn dropped_flush_future_retries_the_same_token() {
     )
     .await
     {
-      hio::Either::Right(()) => {}
-      hio::Either::Left(out) => panic!("flush finished before the store gate: {out:?}"),
+      Either::Right(()) => {}
+      Either::Left(out) => panic!("flush finished before the store gate: {out:?}"),
     }
     let parked = store.call_li.borrow().clone();
     assert_eq!(parked.len(), 1);
@@ -461,7 +461,7 @@ impl UsageStore for FaultStore {
 }
 
 #[test]
-fn failed_target_does_not_block_healthy_targets() {
+fn failed_target_does_not_block_healthy_export() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let (sink, mut collector) = channel(8);

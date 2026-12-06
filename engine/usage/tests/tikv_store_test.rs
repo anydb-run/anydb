@@ -387,7 +387,7 @@ fn excluded_begin_bound_skips_the_first_key() {
 }
 
 #[test]
-fn paginated_scan_and_delete_cancel_between_pages() {
+fn paginated_scan_and_delete_cancel_after_first_page() {
   // 256 rows fill one page, so the extra four force a second round.
   const SEED_CNT: u64 = 260;
   let runtime = MockRuntime::new().expect("runtime");
