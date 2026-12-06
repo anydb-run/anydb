@@ -2,7 +2,7 @@ use anydb_base::OwnedDatum;
 use anydb_sql_vm::{Error, VarScope, VarValue};
 
 #[test]
-fn frames_shadow_and_restore() {
+fn frame_shadow_and_restore() {
   let mut scope = VarScope::new();
   scope
     .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
@@ -42,7 +42,7 @@ fn frames_shadow_and_restore() {
 }
 
 #[test]
-fn assignment_rejects_duplicates_constants_and_missing_names() {
+fn assignment_rejects_duplicate_constant_and_missing_name() {
   let mut scope = VarScope::new();
   scope
     .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
@@ -76,4 +76,18 @@ fn assignment_rejects_duplicates_constants_and_missing_names() {
     scope.assign("missing", OwnedDatum::Null),
     Err(Error::UndefinedVar("missing".into()))
   );
+}
+
+#[test]
+fn default_scope_matches_new_and_keeps_a_root_frame() {
+  let mut scope = VarScope::default();
+  assert_eq!(scope, VarScope::new());
+  assert_eq!(scope.depth(), 1);
+  scope.push_frame();
+  scope
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
+    .expect("frame declaration succeeds");
+  scope.truncate_frame();
+  assert_eq!(scope.depth(), 1);
+  assert!(!scope.contains("x"));
 }

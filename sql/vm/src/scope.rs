@@ -78,10 +78,16 @@ pub struct VarSlot {
 /// leaving a block never allocates an inner vector and `pop_frame` is one
 /// `truncate`. Lookup still walks frames innermost-first, which is correct and
 /// cache-friendly for the handful of variables a routine typically declares.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VarScope {
   slot_li: Vec<VarSlot>,
   frame_base_li: Vec<usize>,
+}
+
+impl Default for VarScope {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl VarScope {
@@ -110,6 +116,17 @@ impl VarScope {
     }
     let base = self.frame_base_li.pop()?;
     Some(self.slot_li.split_off(base))
+  }
+
+  /// Drops the innermost frame without allocating.
+  #[inline]
+  pub fn truncate_frame(&mut self) {
+    if self.frame_base_li.len() <= 1 {
+      return;
+    }
+    if let Some(base) = self.frame_base_li.pop() {
+      self.slot_li.truncate(base);
+    }
   }
 
   /// Declares a variable in the innermost frame.

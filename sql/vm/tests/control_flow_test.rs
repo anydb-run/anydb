@@ -8,8 +8,9 @@ use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
   FetchCursorStmt, ForStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
-  RaiseStmt, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
-  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue, WhileStmt,
+  RaiseStmt, Result, ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
+  RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
+  WhileStmt,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -654,4 +655,71 @@ fn mixed_width_integer_arithmetic_promotes_the_narrow_operand() {
     vm.scope().lookup("s"),
     Some(&VarValue::Scalar(OwnedDatum::Int8(55)))
   );
+}
+
+#[test]
+fn rethrow_escapes_the_own_handler_to_the_outer_block() {
+  let inner = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("22012", "division by zero"),
+    )))],
+    handler_li: vec![ExceptionHandler {
+      kind: HandlerKind::Exit,
+      when: ExceptionWhen::CatchAll,
+      body: Box::new(block(vec![RoutineStmt::Rethrow])),
+    }],
+  };
+  let outer = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![RoutineStmt::Block(Box::new(inner))],
+    handler_li: vec![ExceptionHandler {
+      kind: HandlerKind::Exit,
+      when: ExceptionWhen::CatchAll,
+      body: Box::new(block(vec![exec("outer")])),
+    }],
+  };
+  let mut vm = RoutineVm::new(DemoHost::default());
+  block_on(vm.run(&outer)).expect("outer handler catches the re-raised condition");
+  assert_eq!(vm.host().count("outer"), 1);
+  assert_eq!(vm.host().savepoint_depth(), 0);
+}
+
+#[test]
+fn return_record_stops_the_routine() {
+  let body = block(vec![
+    RoutineStmt::ReturnRecord(Box::new(ReturnRecordStmt {
+      field_li: vec![int(3)],
+    })),
+    exec("after"),
+  ]);
+  let mut vm = RoutineVm::new(DemoHost::default());
+  assert_eq!(
+    block_on(vm.run(&body)).expect("RETURN RECORD succeeds"),
+    RoutineOutput::Record(vec![OwnedDatum::Int8(3)])
+  );
+  assert_eq!(vm.host().count("after"), 0);
+}
+
+#[test]
+fn execute_into_without_a_row_assigns_null() {
+  let body = block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
+    source: SqlSource::Static("SELECT missing".into()),
+    arg_li: Vec::new(),
+    into_li: vec![RoutinePlace::Variable("v".into())],
+    strict: false,
+  }))]);
+  let mut vm = RoutineVm::new(DemoHost::default());
+  vm.scope_mut()
+    .declare("v", VarValue::Scalar(OwnedDatum::Int8(5)), false)
+    .expect("target declaration succeeds");
+  block_on(vm.run(&body)).expect("empty SELECT INTO succeeds");
+  assert_eq!(
+    vm.scope().lookup("v"),
+    Some(&VarValue::Scalar(OwnedDatum::Null))
+  );
+  assert!(!vm.found());
+  assert!(vm.host().closed_li.contains(&"SELECT missing".to_owned()));
 }

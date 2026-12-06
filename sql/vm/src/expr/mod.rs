@@ -6,7 +6,9 @@ mod arith;
 mod cmp;
 
 pub use arith::ArithOp;
+pub(crate) use arith::{arithmetic, negate};
 pub use cmp::CompareOp;
+pub(crate) use cmp::compare;
 
 use crate::{
   Error, Result,
@@ -14,7 +16,7 @@ use crate::{
 };
 
 /// Maximum native recursion depth for one scalar expression tree.
-const MAX_EXPR_DEPTH: u16 = 64;
+pub(crate) const MAX_EXPR_DEPTH: u16 = 64;
 
 /// Compile-time dialect policy projected into the interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +47,7 @@ impl EvalPolicy {
   }
 
   /// Whether `value` is SQL `NULL` under this policy.
-  fn is_null(self, value: &OwnedDatum) -> bool {
+  pub(crate) fn is_null(self, value: &OwnedDatum) -> bool {
     match value {
       OwnedDatum::Null => true,
       OwnedDatum::Text(text) => self.empty_str_is_null && text.is_empty(),
@@ -196,11 +198,10 @@ impl RoutineExpr {
     let next = depth + 1;
     match self {
       Self::Constant(value) => Ok(value.clone()),
-      Self::Variable(name) => scope
-        .lookup(name)
-        .and_then(VarValue::as_scalar)
-        .cloned()
-        .ok_or_else(|| Error::UndefinedVar(name.clone())),
+      Self::Variable(name) => match scope.lookup(name) {
+        Some(value) => value.as_scalar().cloned().ok_or(Error::NotScalar),
+        None => Err(Error::UndefinedVar(name.clone())),
+      },
       Self::HostExpr(_) | Self::Found => Err(Error::HostExprNeedsHost),
       Self::Field { base, field } => field_of(scope, base, field),
       Self::Index { base, index } => {
@@ -217,16 +218,19 @@ impl RoutineExpr {
         negated,
       } => {
         let value = expr.eval_with(scope, policy, next)?;
-        let actual = match value {
-          OwnedDatum::Null => TruthValue::Unknown,
-          OwnedDatum::Bool(flag) => {
-            if flag {
-              TruthValue::True
-            } else {
-              TruthValue::False
+        let actual = if policy.is_null(&value) {
+          TruthValue::Unknown
+        } else {
+          match value {
+            OwnedDatum::Bool(flag) => {
+              if flag {
+                TruthValue::True
+              } else {
+                TruthValue::False
+              }
             }
+            _ => return Err(Error::NotBoolean),
           }
-          _ => return Err(Error::NotBoolean),
         };
         Ok(OwnedDatum::Bool((actual == *expected) != *negated))
       }
@@ -258,10 +262,10 @@ impl RoutineExpr {
               let when = arm.when.eval_with(scope, policy, next)?;
               cmp::compare(CompareOp::Eq, operand, &when, policy)? == OwnedDatum::Bool(true)
             }
-            None => matches!(
-              arm.when.eval_with(scope, policy, next)?,
-              OwnedDatum::Bool(true)
-            ),
+            None => {
+              let when = arm.when.eval_with(scope, policy, next)?;
+              !policy.is_null(&when) && matches!(when, OwnedDatum::Bool(true))
+            }
           };
           if matched {
             return arm.then.eval_with(scope, policy, next);
@@ -273,11 +277,16 @@ impl RoutineExpr {
         }
       }
       Self::Negate(value) => arith::negate(&value.eval_with(scope, policy, next)?, policy),
-      Self::Not(value) => match value.eval_with(scope, policy, next)? {
-        OwnedDatum::Bool(flag) => Ok(OwnedDatum::Bool(!flag)),
-        OwnedDatum::Null => Ok(OwnedDatum::Null),
-        _ => Err(Error::NotBoolean),
-      },
+      Self::Not(value) => {
+        let value = value.eval_with(scope, policy, next)?;
+        if policy.is_null(&value) {
+          return Ok(OwnedDatum::Null);
+        }
+        match value {
+          OwnedDatum::Bool(flag) => Ok(OwnedDatum::Bool(!flag)),
+          _ => Err(Error::NotBoolean),
+        }
+      }
       Self::Arithmetic { op, left, right } => arith::arithmetic(
         *op,
         left.eval_with(scope, policy, next)?,
@@ -292,34 +301,27 @@ impl RoutineExpr {
       ),
       Self::Logical { op, left, right } => {
         let left = left.eval_with(scope, policy, next)?;
-        let left = bool_operand(&left)?;
+        let left = bool_operand(&left, policy)?;
         match (op, left) {
           (LogicalOp::And, Some(false)) => Ok(OwnedDatum::Bool(false)),
           (LogicalOp::Or, Some(true)) => Ok(OwnedDatum::Bool(true)),
-          (LogicalOp::And, Some(true)) => {
+          (LogicalOp::And, Some(true)) | (LogicalOp::Or, Some(false)) => {
             let right = right.eval_with(scope, policy, next)?;
-            match bool_operand(&right)? {
-              Some(flag) => Ok(OwnedDatum::Bool(flag)),
-              None => Ok(OwnedDatum::Null),
-            }
-          }
-          (LogicalOp::Or, Some(false)) => {
-            let right = right.eval_with(scope, policy, next)?;
-            match bool_operand(&right)? {
+            match bool_operand(&right, policy)? {
               Some(flag) => Ok(OwnedDatum::Bool(flag)),
               None => Ok(OwnedDatum::Null),
             }
           }
           (LogicalOp::And, None) => {
             let right = right.eval_with(scope, policy, next)?;
-            match bool_operand(&right)? {
+            match bool_operand(&right, policy)? {
               Some(false) => Ok(OwnedDatum::Bool(false)),
               _ => Ok(OwnedDatum::Null),
             }
           }
           (LogicalOp::Or, None) => {
             let right = right.eval_with(scope, policy, next)?;
-            match bool_operand(&right)? {
+            match bool_operand(&right, policy)? {
               Some(true) => Ok(OwnedDatum::Bool(true)),
               _ => Ok(OwnedDatum::Null),
             }
@@ -330,14 +332,14 @@ impl RoutineExpr {
   }
 }
 
-fn text_of(value: &OwnedDatum) -> Option<LocalHipStr<'static>> {
+pub(crate) fn text_of(value: &OwnedDatum) -> Option<LocalHipStr<'static>> {
   match value {
     OwnedDatum::Text(text) => Some(text.clone()),
     _ => None,
   }
 }
 
-fn field_of(scope: &VarScope, base: &RoutineExpr, field: &str) -> Result<OwnedDatum> {
+pub(crate) fn field_of(scope: &VarScope, base: &RoutineExpr, field: &str) -> Result<OwnedDatum> {
   let RoutineExpr::Variable(name) = base else {
     return Err(Error::BadPlace);
   };
@@ -354,7 +356,7 @@ fn field_of(scope: &VarScope, base: &RoutineExpr, field: &str) -> Result<OwnedDa
   field_li.get(position).cloned().ok_or(Error::BadPlace)
 }
 
-fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> Result<OwnedDatum> {
+pub(crate) fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> Result<OwnedDatum> {
   let RoutineExpr::Variable(name) = base else {
     return Err(Error::BadPlace);
   };
@@ -367,10 +369,12 @@ fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> Result<Owned
   }
 }
 
-fn bool_operand(value: &OwnedDatum) -> Result<Option<bool>> {
+pub(crate) fn bool_operand(value: &OwnedDatum, policy: EvalPolicy) -> Result<Option<bool>> {
+  if policy.is_null(value) {
+    return Ok(None);
+  }
   match value {
     OwnedDatum::Bool(flag) => Ok(Some(*flag)),
-    OwnedDatum::Null => Ok(None),
     _ => Err(Error::NotBoolean),
   }
 }
