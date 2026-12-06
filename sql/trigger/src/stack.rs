@@ -5,7 +5,10 @@ use core::cell::Cell;
 use crate::error::EngineError;
 
 /// Default nesting depth for the trigger guard.
-pub const DEFAULT_MAX_STACK_DEPTH: u32 = 2048;
+///
+/// One nested invocation can hold a sizeable host frame, so 256 levels keep a
+/// typical 8 MiB reactor stack safe instead of trading it for deep recursion.
+pub const DEFAULT_MAX_STACK_DEPTH: u32 = 256;
 
 /// Counts nested trigger invocations for one session.
 #[derive(Debug)]

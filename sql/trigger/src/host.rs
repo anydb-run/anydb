@@ -3,7 +3,7 @@
 //! The engine never evaluates SQL, recomputes generated columns or knows how a
 //! partition is chosen. It sequences triggers, applies dialect firing rules and
 //! drives the revalidation order; every operation that needs an executor
-//! arrives here as a `!Send` RPITIT future so TiKV I/O never blocks the
+//! arrives here as a `!Send` RPITIT future so storage I/O never blocks the
 //! reactor.
 
 use core::future::Future;

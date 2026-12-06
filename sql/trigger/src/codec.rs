@@ -5,11 +5,16 @@
 //! [`anydb_fory::Frame`] adds the CRC32 trailer and adaptive LZ4 for larger
 //! segments; short segments stay verbatim.
 
-use core::str::{FromStr, from_utf8};
+use core::{
+  fmt,
+  str::{FromStr, from_utf8},
+};
 
 use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlInterval};
 use anydb_fory::Frame;
 use hipstr::{LocalHipByt, LocalHipStr};
+use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::{error::EngineError, row::RowImage};
 
@@ -48,8 +53,8 @@ const ROW_HINT_MAX: usize = 1024;
 const VALUE_HINT_MAX: usize = 256;
 /// Capacity hint ceiling for one decoded vector, in elements.
 const VECTOR_HINT_MAX: usize = 1024;
-/// Lowercase hexadecimal digits used to format UUID text.
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+/// Stack buffer for one text-encoded value; wider decimals fall back to heap.
+const TEXT_STACK_CAP: usize = 128;
 
 fn corrupt() -> EngineError {
   EngineError::SpillCodec("transition segment is malformed")
@@ -165,7 +170,7 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<(), EngineError
     }
     OwnedDatum::Timestamp(value) => {
       out.push(TAG_TIMESTAMP);
-      push_raw(out, value.to_string().as_bytes())?;
+      out.extend_from_slice(&value.as_nanosecond().to_le_bytes());
     }
     OwnedDatum::Date(value) => {
       out.push(TAG_DATE);
@@ -204,11 +209,11 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<(), EngineError
     }
     OwnedDatum::Inet(value) => {
       out.push(TAG_INET);
-      push_raw(out, value.to_string().as_bytes())?;
+      write_text_bytes(out, value)?;
     }
     OwnedDatum::Numeric(value) => {
       out.push(TAG_NUMERIC);
-      push_raw(out, value.to_string().as_bytes())?;
+      write_numeric_bytes(out, value)?;
     }
     OwnedDatum::Array(value) => {
       out.push(TAG_ARRAY);
@@ -236,26 +241,11 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
     TAG_F64 => OwnedDatum::Float8(f64::from_le_bytes(cursor.array()?)),
     TAG_TEXT => OwnedDatum::Text(LocalHipStr::from(cursor.text()?)),
     TAG_BYTEA => OwnedDatum::Bytea(LocalHipByt::from(cursor.raw_slice()?)),
-    TAG_UUID => {
-      // The pinned `uuid` crate has no `From<[u8; 16]>`, so the decoder
-      // formats the sixteen bytes into a stack buffer and parses the simple
-      // form. This keeps the decode path heap-free.
-      let raw = cursor.array::<16>()?;
-      let mut text = [0u8; 32];
-      for (slot, byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(raw) {
-        slot[0] = HEX_LOWER[usize::from(byte >> 4)];
-        slot[1] = HEX_LOWER[usize::from(byte & 0x0f)];
-      }
-      let text = from_utf8(&text).map_err(|_| corrupt())?;
-      OwnedDatum::Uuid(text.parse().map_err(|_| corrupt())?)
-    }
-    TAG_TIMESTAMP => {
-      let stamp = cursor
-        .text()?
-        .parse()
-        .map_err(|_| EngineError::SpillCodec("transition timestamp is invalid"))?;
-      OwnedDatum::Timestamp(stamp)
-    }
+    TAG_UUID => OwnedDatum::Uuid(Uuid::from_bytes(cursor.array::<16>()?)),
+    TAG_TIMESTAMP => OwnedDatum::Timestamp(
+      Timestamp::from_nanosecond(i128::from_le_bytes(cursor.array()?))
+        .map_err(|_| EngineError::SpillCodec("transition timestamp is invalid"))?,
+    ),
     TAG_DATE => OwnedDatum::Date(i32::from_le_bytes(cursor.array()?)),
     TAG_TIME => OwnedDatum::Time(i64::from_le_bytes(cursor.array()?)),
     TAG_TIMETZ => OwnedDatum::TimeTz(
@@ -293,6 +283,62 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
     ),
     _ => return Err(corrupt()),
   })
+}
+
+/// Formats one display value into a stack buffer and appends the bytes.
+///
+/// Values that exceed the stack buffer (a very wide `numeric`) fall back to a
+/// heap string, so the common path never allocates.
+fn write_text_bytes(out: &mut Vec<u8>, value: &impl fmt::Display) -> Result<(), EngineError> {
+  let mut buf = [0u8; TEXT_STACK_CAP];
+  let mut writer = SliceWriter::new(&mut buf);
+  match fmt::write(&mut writer, format_args!("{value}")) {
+    Ok(()) => push_raw(out, writer.finish()),
+    Err(_) => {
+      let text = value.to_string();
+      push_raw(out, text.as_bytes())
+    }
+  }
+}
+
+/// Appends one `numeric` as canonical text without allocating on the hot path.
+fn write_numeric_bytes(out: &mut Vec<u8>, value: &SqlDecimal) -> Result<(), EngineError> {
+  let mut buf = [0u8; TEXT_STACK_CAP];
+  let mut writer = SliceWriter::new(&mut buf);
+  if fmt::write(&mut writer, format_args!("{value}")).is_ok() {
+    return push_raw(out, writer.finish());
+  }
+  let mut text = Vec::new();
+  value.write_text_bytes(&mut text);
+  push_raw(out, &text)
+}
+
+/// Stack writer turning one formatted value into borrowed bytes.
+struct SliceWriter<'a> {
+  buf: &'a mut [u8],
+  len: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+  /// Wraps one stack buffer.
+  const fn new(buf: &'a mut [u8]) -> Self {
+    Self { buf, len: 0 }
+  }
+
+  /// Written prefix of the buffer.
+  fn finish(self) -> &'a [u8] {
+    &self.buf[..self.len]
+  }
+}
+
+impl fmt::Write for SliceWriter<'_> {
+  fn write_str(&mut self, text: &str) -> fmt::Result {
+    let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+    let slot = self.buf.get_mut(self.len..end).ok_or(fmt::Error)?;
+    slot.copy_from_slice(text.as_bytes());
+    self.len = end;
+    Ok(())
+  }
 }
 
 fn push_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), EngineError> {

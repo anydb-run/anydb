@@ -1,0 +1,330 @@
+//! Transition capture, spill segments, binary codec round-trips and failure
+//! atomicity.
+
+mod support;
+
+use std::str::FromStr;
+
+use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
+use anydb_trigger::{
+  Event, EventSet, Level, ReplRole, RowImage, SpillHandle, Timing, TransitionBuffer,
+  TransitionCapture, TriggerSet,
+};
+use hio::sync::AbortSource;
+use hipstr::{LocalHipByt, LocalHipStr};
+use support::*;
+
+#[test]
+fn statement_transition_capture_streams_spilled_row() {
+  let mut trigger = trg("audit", Timing::After, Level::Statement, EventSet::INSERT);
+  trigger.transition = transition_alias(None, Some("new_rows"));
+  let set = TriggerSet::new(vec![trigger]).unwrap();
+  assert_eq!(
+    set.capture_needed(Event::Insert, ReplRole::Origin),
+    (false, true)
+  );
+  let meta = table_meta(vec![
+    col(1, "id", SqlType::Int4),
+    col(2, "note", SqlType::Text),
+  ]);
+  let mut fx = Fixture::new(meta, set);
+  let mut capture = TransitionCapture::new(false, true, 48);
+  for id in 0..5 {
+    let row = RowImage::new(vec![
+      OwnedDatum::Int4(id),
+      OwnedDatum::Text(LocalHipStr::from("0123456789")),
+    ]);
+    fx.capture_row(&mut capture, None, Some(row)).unwrap();
+  }
+  let new_capture = capture.new.as_ref().unwrap();
+  assert_eq!(new_capture.row_cnt(), 5);
+  let segment_cnt = new_capture.segment_cnt();
+  assert!(segment_cnt >= 1);
+
+  fx.fire_statement(Timing::After, Event::Insert, &[], Some(&capture))
+    .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(5));
+  assert_eq!(fx.host.fired_name_li(), vec!["audit"]);
+
+  block_on(capture.clear(&mut fx.spill)).unwrap();
+  assert_eq!(fx.spill.released_li.len(), segment_cnt);
+
+  let err = fx
+    .fire_statement(Timing::After, Event::Insert, &[], None)
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn row_transition_table_is_visible_at_statement_end() {
+  let mut trigger = trg("row_audit", Timing::After, Level::Row, EventSet::UPDATE);
+  trigger.transition = transition_alias(Some("old_rows"), Some("new_rows"));
+  let set = TriggerSet::new(vec![trigger]).unwrap();
+  assert_eq!(
+    set.capture_needed(Event::Update, ReplRole::Origin),
+    (true, true)
+  );
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  let mut capture = TransitionCapture::new(true, true, 1 << 20);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  fx.capture_row(&mut capture, Some(old.clone()), Some(new.clone()))
+    .unwrap();
+  fx.after_row(
+    Event::Update,
+    Some(&old),
+    Some(&new),
+    &[ColId::new(1)],
+    Some(&capture),
+  )
+  .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(2));
+  assert_eq!(fx.host.fired_name_li(), vec!["row_audit"]);
+
+  let err = fx
+    .after_row(
+      Event::Update,
+      Some(&old),
+      Some(&new),
+      &[ColId::new(1)],
+      None,
+    )
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn transition_view_exposes_only_declared_relation() {
+  let mut trigger = trg(
+    "new_only",
+    Timing::After,
+    Level::Statement,
+    EventSet::UPDATE,
+  );
+  trigger.transition = transition_alias(None, Some("new_rows"));
+  let set = TriggerSet::new(vec![trigger]).unwrap();
+  let meta = table_meta(vec![col(1, "id", SqlType::Int4)]);
+  let mut fx = Fixture::new(meta, set);
+  let mut capture = TransitionCapture::new(true, true, 1 << 20);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  fx.capture_row(&mut capture, Some(old), Some(new)).unwrap();
+  fx.fire_statement(Timing::After, Event::Update, &[], Some(&capture))
+    .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(1));
+}
+
+#[test]
+fn transition_buffer_spills_and_replays_in_order() {
+  let row_li: Vec<RowImage> = (0..10)
+    .map(|id| {
+      RowImage::new(vec![
+        OwnedDatum::Int4(id),
+        OwnedDatum::Text(LocalHipStr::from("x".repeat(40))),
+      ])
+    })
+    .collect();
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(64);
+  for row in &row_li {
+    block_on(buffer.push(&mut spill, row.clone())).unwrap();
+  }
+  assert_eq!(buffer.row_cnt(), 10);
+  assert!(buffer.segment_cnt() >= 1);
+
+  let first: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
+  assert_eq!(first, row_li);
+  let second: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
+  assert_eq!(second, row_li);
+
+  let segment_cnt = buffer.segment_cnt();
+  block_on(buffer.clear(&mut spill)).unwrap();
+  assert_eq!(spill.released_li.len(), segment_cnt);
+  assert!(buffer.is_empty());
+  assert_eq!(buffer.row_cnt(), 0);
+}
+
+#[test]
+fn corrupt_transition_segment_reports_internal_error() {
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  for id in 0..3 {
+    let row = RowImage::new(vec![OwnedDatum::Int4(id)]);
+    block_on(buffer.push(&mut spill, row)).unwrap();
+  }
+  assert_eq!(buffer.segment_cnt(), 3);
+  spill.segment_li[0][0] ^= 0xff;
+  let err = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async { iter.next_row().await.unwrap().unwrap_err() })
+  };
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn transition_segment_round_trips_every_scalar() {
+  let row = RowImage::new(vec![
+    OwnedDatum::Null,
+    OwnedDatum::Bool(true),
+    OwnedDatum::Int1(-1),
+    OwnedDatum::Uint1(2),
+    OwnedDatum::Int2(-3),
+    OwnedDatum::Uint2(4),
+    OwnedDatum::Int4(-5),
+    OwnedDatum::Uint4(6),
+    OwnedDatum::Int8(-7),
+    OwnedDatum::Uint8(8),
+    OwnedDatum::Int128(-9),
+    OwnedDatum::Uint128(10),
+    OwnedDatum::Float4(1.5),
+    OwnedDatum::Float8(-2.5),
+    OwnedDatum::Text(LocalHipStr::from("text")),
+    OwnedDatum::Bytea(LocalHipByt::from(&b"bytes"[..])),
+    OwnedDatum::Uuid("936da01f-9abd-4d9d-80c7-02af85c822a8".parse().unwrap()),
+    OwnedDatum::Timestamp("2024-01-02T03:04:05Z".parse().unwrap()),
+    OwnedDatum::Date(19_000),
+    OwnedDatum::Time(123_456),
+    OwnedDatum::TimeTz(123_456, -3_600),
+    OwnedDatum::Interval(SqlInterval {
+      month: 1,
+      day: 2,
+      micro: 3,
+    }),
+    OwnedDatum::Vector(vec![1.5, -2.5]),
+    OwnedDatum::Oid(42),
+    OwnedDatum::Jsonb(LocalHipByt::from(&br#"{"a":1}"#[..])),
+    OwnedDatum::Inet("10.0.0.0/8".parse().unwrap()),
+    OwnedDatum::Numeric(SqlDecimal::from_str("1.25").unwrap()),
+  ]);
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  block_on(buffer.push(&mut spill, row.clone())).unwrap();
+  let decoded: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
+  assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_segment_round_trips_binary_scalar() {
+  let row = RowImage::new(vec![
+    OwnedDatum::Timestamp("1969-12-31T23:59:59.123456789Z".parse().unwrap()),
+    OwnedDatum::Uuid("00000000-0000-0000-0000-00000000ffff".parse().unwrap()),
+    OwnedDatum::Inet("2001:db8::1/64".parse().unwrap()),
+    OwnedDatum::Numeric(SqlDecimal::small(1, -200)),
+  ]);
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  block_on(buffer.push(&mut spill, row.clone())).unwrap();
+  let decoded: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    })
+  };
+  assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_buffer_write_failure_rolls_back() {
+  let mut spill = TestSpill {
+    fail_after: Some(2),
+    ..Default::default()
+  };
+  let mut buffer = TransitionBuffer::new(0);
+  for id in 0..2 {
+    let row = RowImage::new(vec![OwnedDatum::Int4(id)]);
+    block_on(buffer.push(&mut spill, row)).unwrap();
+  }
+  assert_eq!(buffer.segment_cnt(), 2);
+  assert_eq!(buffer.row_cnt(), 2);
+  let err =
+    block_on(buffer.push(&mut spill, RowImage::new(vec![OwnedDatum::Int4(9)]))).unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+  assert!(buffer.is_empty());
+  assert_eq!(buffer.row_cnt(), 0);
+  assert_eq!(buffer.segment_cnt(), 0);
+  assert_eq!(spill.segment_li.len(), 2);
+  assert_eq!(spill.released_li, vec![SpillHandle(0), SpillHandle(1)]);
+}
+
+#[test]
+fn transition_capture_failure_discards_old_and_new() {
+  let set = TriggerSet::new(Vec::new()).unwrap();
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  fx.spill.fail_after = Some(1);
+  let mut capture = TransitionCapture::new(true, true, 0);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  let err = fx
+    .capture_row(&mut capture, Some(old), Some(new))
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+  assert_eq!(fx.spill.segment_li.len(), 1);
+  assert_eq!(fx.spill.released_li, vec![SpillHandle(0)]);
+  assert!(capture.old.as_ref().is_some_and(|buffer| buffer.is_empty()));
+  assert!(capture.new.as_ref().is_some_and(|buffer| buffer.is_empty()));
+}
+
+#[test]
+fn capture_cancel_discards_sealed_segment() {
+  let set = TriggerSet::new(Vec::new()).unwrap();
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  let mut capture = TransitionCapture::new(true, false, 0);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  fx.capture_row(&mut capture, Some(old.clone()), None)
+    .unwrap();
+  assert_eq!(capture.old.as_ref().unwrap().segment_cnt(), 1);
+
+  let source = AbortSource::new();
+  let token = source.token();
+  source.abort();
+  let err = block_on(fx.runner(ReplRole::Origin).with_abort(token).capture_row(
+    &mut capture,
+    Some(old),
+    None,
+  ))
+  .unwrap_err();
+  assert_eq!(err.sqlstate(), "57014");
+  assert_eq!(fx.spill.released_li, vec![SpillHandle(0)]);
+  assert!(capture.old.as_ref().is_some_and(|buffer| buffer.is_empty()));
+}
+
+#[test]
+fn transition_buffer_counts_array_heap_byte() {
+  let value_li: Vec<i32> = (0..1_024).collect();
+  let array = SqlArray::from_i32_slice(&value_li).unwrap();
+  let heap_byte_cnt = array.as_bytes().len();
+  assert!(heap_byte_cnt >= 4_096);
+  let image = RowImage::new(vec![OwnedDatum::Array(array)]);
+  assert!(image.approx_byte_cnt() >= heap_byte_cnt);
+}

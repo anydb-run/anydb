@@ -61,26 +61,72 @@ impl TransitionBuffer {
 
   /// Appends one row, sealing to `spill` once the RAM budget is reached.
   ///
-  /// State is mutated only after the row is either accepted in RAM or sealed
-  /// successfully, so a failing seal leaves the buffer unchanged.
+  /// The segment is encoded before it is written, and state changes only after
+  /// the write commits. A failing encode or write rolls `ram`, `ram_byte_cnt`
+  /// and `row_cnt` back and discards every segment already sealed by this
+  /// buffer, so an aborted statement never leaks spill state.
   pub async fn push<S: TransitionSpill>(
     &mut self,
     spill: &mut S,
     row: RowImage,
   ) -> Result<(), Error<S::Error>> {
     let byte_cnt = row.approx_byte_cnt();
-    let seal_first =
-      self.ram_byte_cnt > 0 && self.ram_byte_cnt.saturating_add(byte_cnt) > self.work_mem;
-    if seal_first {
-      self.seal(spill).await?;
+    if self.ram_byte_cnt > 0
+      && self.ram_byte_cnt.saturating_add(byte_cnt) > self.work_mem
+      && let Err(err) = self.seal(spill).await
+    {
+      self.release(spill).await;
+      return Err(err);
     }
+    let prev_byte_cnt = self.ram_byte_cnt;
     self.ram.push(row);
-    self.ram_byte_cnt = self.ram_byte_cnt.saturating_add(byte_cnt);
-    self.row_cnt += 1;
-    if self.work_mem == 0 || self.ram_byte_cnt >= self.work_mem {
-      self.seal(spill).await?;
+    let ram_byte_cnt = prev_byte_cnt.saturating_add(byte_cnt);
+    if self.work_mem != 0 && ram_byte_cnt < self.work_mem {
+      self.ram_byte_cnt = ram_byte_cnt;
+      self.row_cnt += 1;
+      return Ok(());
     }
-    Ok(())
+    match codec::encode_segment(&self.ram) {
+      Ok(raw) => match spill.write(raw).await {
+        Ok(handle) => {
+          self.handle_li.push(handle);
+          self.ram.clear();
+          self.ram_byte_cnt = 0;
+          self.row_cnt += 1;
+          Ok(())
+        }
+        Err(err) => {
+          self.rollback_row(prev_byte_cnt);
+          self.release(spill).await;
+          Err(Error::Host(err))
+        }
+      },
+      Err(err) => {
+        self.rollback_row(prev_byte_cnt);
+        self.release(spill).await;
+        Err(Error::Engine(err))
+      }
+    }
+  }
+
+  /// Removes the row reserved before a failed seal and restores its budget.
+  fn rollback_row(&mut self, prev_byte_cnt: usize) {
+    self.ram.pop();
+    self.ram_byte_cnt = prev_byte_cnt;
+  }
+
+  /// Drops every sealed segment and resets the buffer, ignoring discard faults.
+  ///
+  /// Used on cancellation and write failure, where the original error is more
+  /// useful to the caller than a cleanup failure.
+  async fn release<S: TransitionSpill>(&mut self, spill: &mut S) {
+    self.ram.clear();
+    self.ram_byte_cnt = 0;
+    self.row_cnt = 0;
+    let handle_li = take(&mut self.handle_li);
+    for handle in handle_li {
+      let _ = spill.discard(handle).await;
+    }
   }
 
   /// Number of captured rows, spilled or not.
@@ -194,10 +240,11 @@ impl TransitionCapture {
     spill: &mut S,
     row: RowImage,
   ) -> Result<(), Error<S::Error>> {
-    match self.old.as_mut() {
+    let pushed = match self.old.as_mut() {
       Some(buffer) => buffer.push(spill, row).await,
       None => Ok(()),
-    }
+    };
+    self.settle_push(spill, pushed).await
   }
 
   /// Captures one new row when the statement requested `NEW TABLE`.
@@ -206,9 +253,25 @@ impl TransitionCapture {
     spill: &mut S,
     row: RowImage,
   ) -> Result<(), Error<S::Error>> {
-    match self.new.as_mut() {
+    let pushed = match self.new.as_mut() {
       Some(buffer) => buffer.push(spill, row).await,
       None => Ok(()),
+    };
+    self.settle_push(spill, pushed).await
+  }
+
+  /// Discards both relations when one capture fails, then returns the fault.
+  async fn settle_push<S: TransitionSpill>(
+    &mut self,
+    spill: &mut S,
+    pushed: Result<(), Error<S::Error>>,
+  ) -> Result<(), Error<S::Error>> {
+    match pushed {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        let _ = self.clear(spill).await;
+        Err(err)
+      }
     }
   }
 
