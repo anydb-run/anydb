@@ -3,9 +3,9 @@
 use std::{
   error,
   io::{Read, Write},
-  net::{TcpListener, TcpStream},
+  net::{SocketAddr, TcpStream},
   rc::Rc,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anydb::{
@@ -15,12 +15,22 @@ use anydb::{
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_net::Shutdown;
+use anydb_net::{ListenerCfg, NetListener, Shutdown};
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
-use hio::{Runtime, chan::mpmc, spawn_local, sync::AbortSource, time::sleep};
+use hio::{
+  Runtime, chan::mpmc, net::current_net_core, spawn_local, sync::AbortSource, time::sleep,
+};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Read deadline used while a listener reservation can still take a share of
+/// the kernel's reuse-port connections.
+const READY_READ_TIMEOUT: Duration = Duration::from_millis(25);
+/// Pause between admin readiness probes.
+const READY_RETRY_DELAY: Duration = Duration::from_millis(5);
+/// Total time allowed for the topology to publish its admin endpoint.
+const READY_DEADLINE: Duration = Duration::from_secs(3);
 
 #[test]
 fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
@@ -47,14 +57,33 @@ fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
   Ok(())
 }
 
-fn free_loopback_port() -> Result<u16, Box<dyn error::Error>> {
-  let listener = TcpListener::bind("127.0.0.1:0")?;
-  Ok(listener.local_addr()?.port())
+/// Reserves one ephemeral loopback port through the daemon's reuse-port
+/// listener.
+///
+/// The reservation stays bound until the caller drops it, so the port never
+/// returns to the kernel's ephemeral pool while the daemon starts. Releasing a
+/// port first and rebinding it later would let a concurrently running test be
+/// handed that port and then share it through `SO_REUSEPORT`.
+fn reserve_loopback() -> Result<NetListener, Box<dyn error::Error>> {
+  Ok(NetListener::bind_tcp(
+    current_net_core(),
+    "127.0.0.1:0",
+    ListenerCfg::default(),
+  )?)
 }
 
 fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn error::Error>> {
-  let mut stream = TcpStream::connect(addr)?;
-  stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+  http_get_with(addr, path, Duration::from_secs(2))
+}
+
+fn http_get_with(
+  addr: &str,
+  path: &str,
+  timeout: Duration,
+) -> Result<String, Box<dyn error::Error>> {
+  let sock: SocketAddr = addr.parse()?;
+  let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
+  stream.set_read_timeout(Some(timeout))?;
   let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   stream.write_all(req.as_bytes())?;
   let mut body = String::new();
@@ -64,43 +93,68 @@ fn http_get(addr: &str, path: &str) -> Result<String, Box<dyn error::Error>> {
 
 #[test]
 fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
-  let plain_port = free_loopback_port()?;
-  let admin_port = free_loopback_port()?;
-  let plain_addr = format!("127.0.0.1:{plain_port}");
-  let admin_addr = format!("127.0.0.1:{admin_port}");
-  let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
-    "anydbd",
-    "--plain-listen",
-    &plain_addr,
-    "--admin-listen",
-    &admin_addr,
-    "--worker-core-cnt",
-    "2",
-  ])?;
-  let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
-  assert_eq!(cfg.engine.worker_core_cnt, 2);
-
-  let (stop_close, stop_rx) = mpmc::null_async();
   let runtime = Runtime::new()?;
   runtime.block_on(async {
+    // Hold both ports through the daemon's own reuse-port listener until the
+    // topology has bound them; the kernel then never hands either port to a
+    // concurrently running test, so no two processes can share one listener.
+    let plain_reservation = reserve_loopback()?;
+    let plain_addr = plain_reservation.tcp_addr()?.to_string();
+    let admin_reservation = reserve_loopback()?;
+    let admin_addr = admin_reservation.tcp_addr()?.to_string();
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--plain-listen",
+      &plain_addr,
+      "--admin-listen",
+      &admin_addr,
+      "--worker-core-cnt",
+      "2",
+    ])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    assert_eq!(cfg.engine.worker_core_cnt, 2);
+
+    let (stop_close, stop_rx) = mpmc::null_async();
     let topo = runtime.spawn_blocking(move || server::run_topology_until(cfg, stop_rx));
     let mut health = String::new();
-    for _ in 0..80 {
-      if let Ok(resp) = http_get(&admin_addr, "/healthz") {
-        health = resp;
-        break;
+    let deadline = Instant::now() + READY_DEADLINE;
+    while Instant::now() < deadline {
+      // The reservation still owns part of the reuse-port group, so a probe
+      // may land there and never answer; a short deadline keeps polling until
+      // the real admin endpoint takes its share.
+      match http_get_with(&admin_addr, "/healthz", READY_READ_TIMEOUT) {
+        Ok(resp) if !resp.is_empty() => {
+          health = resp;
+          break;
+        }
+        _ => sleep(READY_RETRY_DELAY).await,
       }
-      sleep(Duration::from_millis(25)).await;
     }
+    let mut admin_reservation = Some(admin_reservation);
+    let mut failure: Option<Box<dyn error::Error>> = None;
+    let mut metrics = String::new();
     if health.is_empty() {
-      drop(stop_close);
-      let _ = topo.await;
-      return Err(String::from("admin endpoint did not respond").into());
+      failure = Some(String::from("admin endpoint did not respond").into());
+    } else {
+      // The admin answered, so its listener is bound and the daemon now owns
+      // the admin port by itself; only then may the reservation go.
+      drop(admin_reservation.take());
+      sleep(Duration::from_millis(80)).await;
+      match http_get(&admin_addr, "/metrics") {
+        Ok(body) => metrics = body,
+        Err(err) => failure = Some(err),
+      }
     }
-    sleep(Duration::from_millis(80)).await;
-    let metrics = http_get(&admin_addr, "/metrics")?;
+    // Every path drains the workers before releasing either reservation,
+    // because a worker may still be binding the plain port.
     drop(stop_close);
-    topo.await??;
+    let joined = topo.await;
+    drop(admin_reservation.take());
+    drop(plain_reservation);
+    if let Some(err) = failure {
+      return Err(err);
+    }
+    joined??;
     assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
     assert!(
       metrics.contains("anydb_core_cnt{role=\"worker\"} 2"),
