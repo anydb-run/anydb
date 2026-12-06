@@ -155,6 +155,9 @@ pub(super) async fn read_pump<Rx: AsyncReadRent>(
   let mut pending_head: Option<PendingHead> = None;
   let max_head_frag = (cfg.max_header_block / MAX_FRAME_SIZE) + 4;
   loop {
+    if !shared.live.get() {
+      return;
+    }
     let frame = match read_frame(&mut rx, &mut fr).await {
       Ok(Some(frame)) => frame,
       Ok(None) | Err(_) => {
@@ -162,6 +165,11 @@ pub(super) async fn read_pump<Rx: AsyncReadRent>(
         return;
       }
     };
+    // `write_pump::fail_all` may have stopped the connection while this frame
+    // was in flight; exiting now avoids queueing events no one will consume.
+    if !shared.live.get() {
+      return;
+    }
     if pending_head.is_some() && frame.kind != FRAME_CONTINUATION {
       shared.fail_with(CODE_PROTOCOL);
       return;

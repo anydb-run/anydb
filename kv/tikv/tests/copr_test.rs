@@ -746,7 +746,23 @@ fn paging_resumes_in_physical_key_order() -> TestResult {
       .collect();
     expected.sort();
     assert_eq!(handle_li, expected);
-    assert!(cluster.copr_call_li().len() > 1);
+    // A non-single-page request runs the whole region like `run_single_task`,
+    // so one call carries the page size and returns every row.
+    assert_eq!(cluster.copr_call_li().len(), 1);
+    assert_eq!(cluster.copr_call_li()[0].paging_size, 64);
+    // The lazy stream keeps caller-driven paging and still resumes in key
+    // order after every page boundary.
+    let before = cluster.copr_call_li().len();
+    let mut stream = copr.open_stream(run(&plan, opt));
+    let mut page_handle_li = Vec::new();
+    while let Some(page) = stream
+      .next_page(TimeoutBudget::empty(), Instant::now())
+      .await?
+    {
+      page_handle_li.extend(page.row_li.into_iter().map(|row| row.handle));
+    }
+    assert_eq!(page_handle_li, expected);
+    assert!(cluster.copr_call_li().len() - before > 1);
     Ok::<(), anydb_kv::KvError>(())
   })?;
   Ok(())

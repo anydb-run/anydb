@@ -202,9 +202,6 @@ impl H2Shared {
         (allowed, off + allowed == total)
       };
       if allowed == 0 {
-        if off == total {
-          break;
-        }
         let seen = self.send_gate.epoch();
         self.send_gate.wait(seen).await;
         continue;
@@ -228,10 +225,6 @@ impl H2Shared {
         return Ok(());
       }
     }
-    if end_stream {
-      self.push_frame(data_head(0, FLAG_END_STREAM, id));
-    }
-    Ok(())
   }
 
   /// Queues `RST_STREAM` for `id`.

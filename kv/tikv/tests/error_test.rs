@@ -39,6 +39,14 @@ fn error_classification_is_lossless_for_every_layer() {
     (KvError::Tuple(Error::Temporal("date")), "22023"),
     (KvError::Tuple(Error::VectorNotFinite(0)), "22003"),
     (KvError::Base(BaseError::Conflict), "40001"),
+    (KvError::Base(BaseError::Deadlock), "40P01"),
+    (
+      KvError::Base(BaseError::Timeout(TimeoutKind::Statement)),
+      "57014",
+    ),
+    (KvError::Grpc(GrpcError::Closed), "58030"),
+    (KvError::Grpc(GrpcError::Unavailable), "58030"),
+    (KvError::Grpc(grpc_status(14)), "58030"),
     (KvError::InvalidKeyspace("missing"), "42501"),
     (KvError::UnsafeDestroyRejected("range"), "42501"),
     (KvError::RegionError("stale"), "58030"),
@@ -51,6 +59,25 @@ fn error_classification_is_lossless_for_every_layer() {
     // The base-layer conversion keeps the same code for every representable
     // failure.
     assert_eq!(BaseError::from(error).sqlstate(), sqlstate);
+  }
+
+  // The retry class must survive the same layer crossing as the SQLSTATE.
+  let retry_li = [
+    (KvError::Grpc(GrpcError::Closed), true),
+    (KvError::Grpc(GrpcError::Unavailable), true),
+    (KvError::Grpc(grpc_status(14)), true),
+    (KvError::Base(BaseError::Conflict), true),
+    (KvError::Base(BaseError::Deadlock), true),
+    (
+      KvError::Base(BaseError::Timeout(TimeoutKind::Statement)),
+      false,
+    ),
+  ];
+  for (error, retryable) in retry_li {
+    let state = error.sqlstate();
+    let actual = error.is_retryable();
+    assert_eq!(state, BaseError::from(error).sqlstate());
+    assert_eq!(actual, retryable);
   }
 }
 

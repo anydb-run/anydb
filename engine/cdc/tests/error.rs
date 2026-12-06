@@ -52,7 +52,8 @@ fn kv_and_base_failure_keeps_its_classification() {
 
   let timeout = Error::Base(BaseError::Timeout(TimeoutKind::Statement));
   assert_eq!(timeout.sqlstate(), SQLSTATE_QUERY_CANCELED);
-  assert!(timeout.is_retryable());
+  // An expired deadline must not be replayed automatically.
+  assert!(!timeout.is_retryable());
   assert_eq!(timeout.timeout_kind(), Some(TimeoutKind::Statement));
   assert!(matches!(
     BaseError::from(timeout),

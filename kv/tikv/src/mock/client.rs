@@ -9,12 +9,12 @@ use super::{MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, compose, insert_h
 use crate::{
   backend::{
     CoprReq, DestroyReq, ForceLockResult, GetReq, KvClient, KvIdentity, PairLi, PessimisticReq,
-    PessimisticResp, Route, ScanReq, ValueLi,
+    PessimisticResp, Route, ScanReq, ValueLi, push_route_li, route_li_from_split,
   },
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
   keyspace::{KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
-  region::{DEFAULT_REGION_CAPACITY, LocalRegionCache, RegionMeta, RegionSplitLi},
+  region::{DEFAULT_REGION_CAPACITY, LocalRegionCache},
   txn::ReadMode,
 };
 
@@ -231,13 +231,43 @@ impl KvClient for MockTiKvClient {
     if req.plan.root.is_desc_index_scan() {
       batch.row_li.reverse();
     }
-    if req.paging_size > 0
+    // A single-page request is the only one that may stop inside a region;
+    // `run_single_task` pages internally in the real backend instead.
+    if req.single_page
+      && req.paging_size > 0
       && req.task_li.len() == 1
       && let Some(task) = req.task_li.first()
     {
-      // One page at a time. Rows carry opaque logical handles; the covered
-      // range ends at the packed handle of the page's last row so the next
-      // request resumes strictly after it.
+      let keep = usize::try_from(req.paging_size).unwrap_or(usize::MAX);
+      if req.plan.root.is_desc_index_scan() {
+        // Descending rows are already ordered from the highest key downward,
+        // so the page keeps the highest `keep` rows and resumes just below the
+        // lowest row it returned.
+        let upper = self
+          .keyspace
+          .strip_key(&task.range.end)
+          .unwrap_or(&task.range.end);
+        batch
+          .row_li
+          .retain(|row| task.range.end.is_empty() || row.handle.as_slice() < upper);
+        if batch.row_li.len() > keep
+          && let Some(last) = keep
+            .checked_sub(1)
+            .and_then(|index| batch.row_li.get(index))
+            .map(|row| row.handle.clone())
+          && !last.is_empty()
+        {
+          batch.row_li.truncate(keep);
+          batch.next_range = Some(coprocessor::KeyRange {
+            start: self.keyspace.pack_key(&last),
+            end: task.range.end.clone(),
+          });
+        }
+        return Ok(batch);
+      }
+      // One ascending page at a time. Rows carry opaque logical handles; the
+      // covered range ends at the packed handle of the page's last row so the
+      // next request resumes strictly after it.
       let start = self
         .keyspace
         .strip_key(&task.range.start)
@@ -249,7 +279,6 @@ impl KvClient for MockTiKvClient {
       {
         batch.row_li.drain(..=index);
       }
-      let keep = usize::try_from(req.paging_size).unwrap_or(usize::MAX);
       if batch.row_li.len() > keep
         && let Some(last) = keep
           .checked_sub(1)
@@ -293,7 +322,7 @@ impl KvClient for MockTiKvClient {
       let warm = max_region.min(self.capacity).max(1);
       self.cluster.fill_cache_prefix(&mut cache, start, end, warm);
     }
-    routes_from_split(cache.split_range_prefix(start, end, max_region))
+    route_li_from_split(cache.split_range_prefix(start, end, max_region))
   }
 
   fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
@@ -307,7 +336,7 @@ impl KvClient for MockTiKvClient {
     let mut out = Vec::new();
     for (meta, start, end) in cache.split_range_suffix(lower, upper, max_region) {
       let mark = out.len();
-      push_routes(&mut out, &meta, start, end);
+      push_route_li(&mut out, &meta, start, end);
       out[mark..].reverse();
     }
     out
@@ -332,37 +361,6 @@ impl KvClient for MockTiKvClient {
   fn uses_encoded_plan(&self) -> bool {
     false
   }
-}
-
-/// Converts one resident region split into routes, splitting at bucket edges.
-fn push_routes(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
-  match meta.bucket.as_ref() {
-    Some(bucket) if !bucket.key_li.is_empty() => {
-      for (start, end) in bucket.sub_range_li(&begin, &end) {
-        out.push(Route {
-          start,
-          end,
-          region_id: meta.id,
-          store_id: meta.store_id,
-        });
-      }
-    }
-    _ => out.push(Route {
-      start: begin,
-      end,
-      region_id: meta.id,
-      store_id: meta.store_id,
-    }),
-  }
-}
-
-/// Converts one region split into routes in ascending order.
-fn routes_from_split(split_li: RegionSplitLi) -> Vec<Route> {
-  let mut out = Vec::new();
-  for (meta, start, end) in split_li {
-    push_routes(&mut out, &meta, start, end);
-  }
-  out
 }
 
 impl MockCluster {
