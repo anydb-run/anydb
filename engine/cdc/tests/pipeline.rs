@@ -308,10 +308,11 @@ impl ReplSinkSpi for FailOnceSink {
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a>(
+  async fn encode_batch<'a, 'b>(
     &'a mut self,
-    batch: &LogicalBatch<'_>,
-    _abort: &AbortToken,
+    batch: &'b LogicalBatch<'b>,
+    _timeout: anydb_base::TimeoutBudget,
+    _abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, anydb_base::Error> {
     if !self.failed.get() {
       self.failed.set(true);
@@ -326,7 +327,12 @@ impl ReplSinkSpi for FailOnceSink {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: Tso) -> Result<(), anydb_base::Error> {
+  async fn ack_watermark(
+    &mut self,
+    _confirmed_ts: Tso,
+    _timeout: anydb_base::TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), anydb_base::Error> {
     Ok(())
   }
 }
@@ -348,9 +354,19 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
       failed: Cell::new(false),
       key_li: Vec::new(),
     };
-    assert!(pipeline.emit(&mut sink).await.is_err());
+    assert!(
+      pipeline
+        .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+        .await
+        .is_err()
+    );
     assert_eq!(pipeline.spill_cnt(), 1);
-    assert!(pipeline.emit(&mut sink).await?.is_some());
+    assert!(
+      pipeline
+        .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+        .await?
+        .is_some()
+    );
     assert_eq!(pipeline.spill_cnt(), 0);
     assert_eq!(sink.key_li, vec![key]);
     Ok::<(), Box<dyn error::Error>>(())
@@ -454,10 +470,11 @@ impl ReplSinkSpi for CollectSink {
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a>(
+  async fn encode_batch<'a, 'b>(
     &'a mut self,
-    batch: &LogicalBatch<'_>,
-    _abort: &AbortToken,
+    batch: &'b LogicalBatch<'b>,
+    _timeout: anydb_base::TimeoutBudget,
+    _abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, anydb_base::Error> {
     self.ts_li.push(batch.resolved_ts);
     self.key_li.extend(
@@ -469,7 +486,12 @@ impl ReplSinkSpi for CollectSink {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, _confirmed_ts: Tso) -> Result<(), anydb_base::Error> {
+  async fn ack_watermark(
+    &mut self,
+    _confirmed_ts: Tso,
+    _timeout: anydb_base::TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), anydb_base::Error> {
     Ok(())
   }
 }
@@ -493,7 +515,11 @@ fn emit_forwards_ordered_logical_batch() -> TestResult {
       key_li: Vec::new(),
       ts_li: Vec::new(),
     };
-    while pipeline.emit(&mut sink).await?.is_some() {}
+    while pipeline
+      .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+      .await?
+      .is_some()
+    {}
     assert_eq!(sink.key_li, vec![local]);
     assert!(sink.ts_li.windows(2).all(|pair| pair[0] <= pair[1]));
 

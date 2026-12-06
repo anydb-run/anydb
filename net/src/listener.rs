@@ -10,11 +10,10 @@ use std::{
 use anydb_engine_spi::RawConn;
 use hio::{
   buf::BufPool,
-  net::{NetCore, SockKeepAlive, SockOpt, ToSockAddr},
+  net::{AsDriverSock, NetCore, NetExtDriver, SockKeepAlive, SockOpt, ToSockAddr},
   tcp::{DEFAULT_BACKLOG, TcpListener},
   uds::UnixListener,
 };
-use hio_trait::{AsDriverSock, NetExtDriver};
 
 use crate::{
   error::{Error, Result},

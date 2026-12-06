@@ -65,10 +65,9 @@ pub use scram::{
   ServerFirstMessage, ServerSecret, random_nonce, random_salt,
 };
 pub use spi::{
-  AuthLookup, AuthLookupSpi, BindReq, CopyOutStart, ExecOutput, GucDelta, GucSetting,
-  NotificationItem, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, RowBatch,
-  SqlSessionSpi, StmtDescription, borrowed_param_li, conn_limit_exceeded, format_code_li,
-  is_repl_cmd, pg_error,
+  AuthLookup, BindReq, CopyOutStart, ExecOutput, GucDelta, GucSetting, NotificationItem, PgResult,
+  ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, RowBatch, SqlSessionSpi, StmtDescription,
+  borrowed_param_li, conn_limit_exceeded, format_code_li, is_repl_cmd, pg_error,
 };
 pub use sqlstate::SqlState;
 pub use startup::{

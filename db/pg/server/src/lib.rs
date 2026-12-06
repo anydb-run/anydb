@@ -9,7 +9,7 @@
 //! ```text
 //! db/pg/net listener
 //!       |
-//!    db/pg/server  -- AuthLookupSpi -> tenant, database and role metadata
+//!    db/pg/server  -- EngineAuthSpi -> tenant, database and role metadata
 //!       |
 //!   SqlSessionSpi / ReplHandlerSpi
 //! ```

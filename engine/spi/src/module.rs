@@ -8,7 +8,6 @@ use crate::server::ProtocolServerSpi;
 use crate::{
   auth::EngineAuthSpi,
   cdc::{ReplSinkSpi, ReplSourceSpi},
-  session::EngineSessionSpi,
 };
 
 /// Static-dispatch descriptor binding one protocol implementation into `AnyDbInstance`.
@@ -21,9 +20,6 @@ pub trait EngineModuleSpi {
 
   /// Authentication and connection-lease handler.
   type Auth: EngineAuthSpi;
-
-  /// Per-connection session handler.
-  type Session: EngineSessionSpi;
 
   /// Inbound replica applier (primary -> AnyDB backup/replica).
   type ReplSource: ReplSourceSpi;

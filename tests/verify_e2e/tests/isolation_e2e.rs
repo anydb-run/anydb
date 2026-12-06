@@ -10,23 +10,22 @@ use std::{error, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedAuthLookup, EngineCtx, engine::seed_id};
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, EngineKind, RoleId, RoleScope, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
-  TimeoutCfg, TimeoutKind,
+  DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, RoleId, RoleScope,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId,
+  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_engine_spi::{EngineLoginReq, LoginRoute};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, LoginRoute};
 use anydb_kv::{
   GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, TxnCfg,
   unsafe_destroy_range,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_proto::AuthLookupSpi;
 use anydb_plan::{
   BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, BindContext, Error as PlanError, PlanId, PlanIr,
   PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode, is_billing_view_oid,
 };
-use anydb_verify_e2e::{TestResult, pg_error, row_key};
+use anydb_verify_e2e::{TestResult, row_key};
 use hio::{MockRuntime, sync::AbortSource};
 
 const TENANT_CEILING: TimeoutCeiling = TimeoutCeiling {
@@ -253,7 +252,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     let token = abort.token();
     let budget = TimeoutBudget::empty();
     let own = auth
-      .lookup(
+      .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "shared",
@@ -274,7 +273,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
 
     // A role that only exists in tenant B is invisible to a tenant A login.
     let denied = auth
-      .lookup(
+      .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "admin_b",
@@ -289,13 +288,13 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       )
       .await;
     match denied {
-      Err(diag) => assert_eq!(diag.sqlstate, "28000"),
+      Err(err) => assert_eq!(err.sqlstate(), "28000"),
       Ok(_) => return Err("cross-tenant login was accepted".into()),
     }
     // The same role succeeds when routed to its own tenant through either the
     // startup `tenant` hint or the `role@tenant` compound form.
     let hinted = auth
-      .lookup(
+      .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "admin_b",
@@ -309,10 +308,10 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         &token,
       )
       .await
-      .map_err(pg_error)?;
+      .map_err(auth_error)?;
     assert_eq!(hinted.identity.role_id, role_b.role_id);
     let compound = auth
-      .lookup(
+      .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "admin_b@tenant_b",
@@ -326,7 +325,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         &token,
       )
       .await
-      .map_err(pg_error)?;
+      .map_err(auth_error)?;
     assert_eq!(compound.identity.role_id, role_b.role_id);
     // TLS SNI routing resolves the tenant from the leftmost label.
     let req = EngineLoginReq {
@@ -339,11 +338,18 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       default_tenant: None,
     };
     assert_eq!(req.resolve().route, LoginRoute::Sni);
-    let sni = auth.lookup(&req, budget, &token).await.map_err(pg_error)?;
+    let sni = auth
+      .resolve_auth(&req, budget, &token)
+      .await
+      .map_err(auth_error)?;
     assert_eq!(sni.identity.role_id, role_b.role_id);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+fn auth_error(err: BaseError) -> Box<dyn error::Error> {
+  format!("{err} ({})", err.sqlstate()).into()
 }
 
 fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr, PlanError> {

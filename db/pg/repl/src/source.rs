@@ -63,12 +63,9 @@ impl<'a, S: InboundSink> PgReplSource<'a, S> {
   }
 }
 
-impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
+impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
   const ENGINE: EngineKind = EngineKind::Pg;
-  type Batch<'a>
-    = PgReplBatch<'a>
-  where
-    Self: 'a;
+  type Batch<'b> = PgReplBatch<'b>;
   type Checkpoint = u64;
 
   #[inline]
@@ -76,10 +73,10 @@ impl<S: InboundSink> ReplSourceSpi for PgReplSource<'_, S> {
     ReplicaTag::new(REPL_SOURCE_TAG).expect("the PostgreSQL replica tag is in 1..=15")
   }
 
-  async fn apply_batch<'a>(
-    &'a mut self,
-    batch: &'a Self::Batch<'a>,
-    abort: &'a AbortToken,
+  async fn apply_batch<'b>(
+    &mut self,
+    batch: &'b PgReplBatch<'b>,
+    abort: &'b AbortToken,
   ) -> BaseResult<u64> {
     if batch.source_tag != self.txn_source_tag() {
       return Err(BaseError::from(Error::Protocol(

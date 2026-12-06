@@ -8,13 +8,11 @@
 use core::time::Duration;
 use std::net::SocketAddr;
 
-use anydb_base::{
-  DatabaseId, EngineKind, Error, RoleId, TenantId, TimeoutBudget, TimeoutKind, Tso, UsageSlice,
-};
+use anydb_base::{DatabaseId, EngineKind, Error, RoleId, TenantId, TimeoutBudget, Tso};
 use anydb_engine_spi::{
-  ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, EngineModuleSpi, EngineSessionSpi,
-  HandshakeOutcome, IdleSessionSpi, LogicalBatch, ProtocolServerSpi, RawConn, ReplSinkSpi,
-  ReplSourceSpi, ReplicaTag, ResumedConn, RunOutcome, SessionIdentity,
+  ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, EngineModuleSpi, HandshakeOutcome,
+  IdleSessionSpi, LogicalBatch, ProtocolServerSpi, RawConn, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
+  ResumedConn, RunOutcome,
 };
 use hio_sync::AbortToken;
 
@@ -38,18 +36,29 @@ pub struct ModuleAuth<const TAG: u8>;
 impl<const TAG: u8> EngineAuthSpi for ModuleAuth<TAG> {
   type Lookup = EngineKind;
 
-  async fn resolve_auth(&self, _req: &EngineLoginReq<'_>) -> Result<Self::Lookup, Error> {
+  async fn resolve_auth(
+    &self,
+    _req: &EngineLoginReq<'_>,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<Self::Lookup, Error> {
     Ok(kind_of(TAG))
   }
 
   async fn acquire_conn_lease(
     &self,
-    engine: EngineKind,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
+    lookup: &Self::Lookup,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
   ) -> Result<ConnLease, Error> {
-    Ok(ConnLease::new(engine, tenant_id, db_id, role_id, 1, 0))
+    Ok(ConnLease::new(
+      *lookup,
+      TenantId::new(0),
+      DatabaseId::new(0),
+      RoleId::new(0),
+      1,
+      0,
+    ))
   }
 
   async fn release_conn_lease(&self, _lease: ConnLease) -> Result<(), Error> {
@@ -57,20 +66,17 @@ impl<const TAG: u8> EngineAuthSpi for ModuleAuth<TAG> {
   }
 }
 
-/// Session placeholder bound to one protocol module.
-pub struct ModuleSession<const TAG: u8> {
-  id: SessionIdentity,
-  budget: TimeoutBudget,
-}
+/// Idle placeholder bound to one protocol module.
+pub struct ModuleIdle;
 
-impl<const TAG: u8> IdleSessionSpi for ModuleSession<TAG> {
+impl IdleSessionSpi for ModuleIdle {
   #[inline]
   fn can_dehydrate(&self) -> bool {
     true
   }
 
   #[inline]
-  fn idle_deadline_ms(&self) -> u64 {
+  fn idle_timeout_ms(&self) -> u64 {
     0
   }
 
@@ -83,33 +89,6 @@ impl<const TAG: u8> IdleSessionSpi for ModuleSession<TAG> {
   }
 }
 
-impl<const TAG: u8> EngineSessionSpi for ModuleSession<TAG> {
-  const ENGINE: EngineKind = kind_of(TAG);
-  type Idle = Self;
-
-  #[inline]
-  fn identity(&self) -> &SessionIdentity {
-    &self.id
-  }
-
-  #[inline]
-  fn timeout_budget(&self) -> TimeoutBudget {
-    self.budget
-  }
-
-  async fn rollback_on_timeout(&mut self, _kind: TimeoutKind) -> Result<(), Error> {
-    Ok(())
-  }
-
-  fn take_usage_slice(&mut self, _window_start_ms: u64) -> Option<UsageSlice> {
-    None
-  }
-
-  fn into_idle(self) -> Option<Self::Idle> {
-    Some(self)
-  }
-}
-
 /// Replication placeholder serving both inbound and outbound module roles.
 pub struct ModuleRepl<const TAG: u8> {
   checkpoint: Tso,
@@ -117,10 +96,7 @@ pub struct ModuleRepl<const TAG: u8> {
 
 impl<const TAG: u8> ReplSourceSpi for ModuleRepl<TAG> {
   const ENGINE: EngineKind = kind_of(TAG);
-  type Batch<'a>
-    = LogicalBatch<'a>
-  where
-    Self: 'a;
+  type Batch<'b> = LogicalBatch<'b>;
   type Checkpoint = Tso;
 
   #[inline]
@@ -128,10 +104,10 @@ impl<const TAG: u8> ReplSourceSpi for ModuleRepl<TAG> {
     ReplicaTag::new(TAG.saturating_add(1)).unwrap_or(ReplicaTag::MIN)
   }
 
-  async fn apply_batch<'a>(
-    &'a mut self,
-    batch: &'a Self::Batch<'a>,
-    _abort: &'a AbortToken,
+  async fn apply_batch<'b>(
+    &mut self,
+    batch: &'b Self::Batch<'b>,
+    _abort: &'b AbortToken,
   ) -> Result<Tso, Error> {
     self.checkpoint = batch.resolved_ts;
     Ok(self.checkpoint)
@@ -147,15 +123,21 @@ impl<const TAG: u8> ReplSinkSpi for ModuleRepl<TAG> {
   const ENGINE: EngineKind = kind_of(TAG);
   type Frame<'a> = ();
 
-  async fn encode_batch<'a>(
+  async fn encode_batch<'a, 'b>(
     &'a mut self,
-    _batch: &LogicalBatch<'_>,
-    _abort: &AbortToken,
+    _batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    _abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, Error> {
     Ok(None)
   }
 
-  async fn ack_watermark(&mut self, confirmed_ts: Tso) -> Result<(), Error> {
+  async fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> Result<(), Error> {
     self.checkpoint = confirmed_ts;
     Ok(())
   }
@@ -170,7 +152,7 @@ pub struct ModuleServer<const TAG: u8>;
 
 impl<const TAG: u8> ProtocolServerSpi for ModuleServer<TAG> {
   type Conn = ();
-  type Idle = ModuleSession<TAG>;
+  type Idle = ModuleIdle;
 
   async fn handshake(&self, _raw: RawConn) -> Result<HandshakeOutcome<Self::Conn>, Error> {
     Err(Error::Protocol("engine protocol server is not wired yet"))
@@ -198,7 +180,6 @@ pub struct PgModule;
 impl EngineModuleSpi for PgModule {
   const KIND: EngineKind = EngineKind::Pg;
   type Auth = ModuleAuth<0>;
-  type Session = ModuleSession<0>;
   type ReplSource = ModuleRepl<0>;
   type ReplSink = ModuleRepl<0>;
   type Server = ModuleServer<0>;
@@ -212,7 +193,6 @@ pub struct MariaDbModule;
 impl EngineModuleSpi for MariaDbModule {
   const KIND: EngineKind = EngineKind::MariaDb;
   type Auth = ModuleAuth<1>;
-  type Session = ModuleSession<1>;
   type ReplSource = ModuleRepl<1>;
   type ReplSink = ModuleRepl<1>;
   type Server = ModuleServer<1>;
@@ -226,7 +206,6 @@ pub struct OracleModule;
 impl EngineModuleSpi for OracleModule {
   const KIND: EngineKind = EngineKind::Oracle;
   type Auth = ModuleAuth<2>;
-  type Session = ModuleSession<2>;
   type ReplSource = ModuleRepl<2>;
   type ReplSink = ModuleRepl<2>;
   type Server = ModuleServer<2>;
@@ -240,7 +219,6 @@ pub struct ValkeyModule;
 impl EngineModuleSpi for ValkeyModule {
   const KIND: EngineKind = EngineKind::Valkey;
   type Auth = ModuleAuth<3>;
-  type Session = ModuleSession<3>;
   type ReplSource = ModuleRepl<3>;
   type ReplSink = ModuleRepl<3>;
   type Server = ModuleServer<3>;

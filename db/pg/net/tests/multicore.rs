@@ -14,7 +14,7 @@ use std::{
 };
 
 use anydb_net::{
-  CancelHub, CancelPort, CancelRegistry, IoStream, Shutdown, TlsAcceptorSlot, TlsSource,
+  CancelHub, CancelPort, CancelRegistry, CancelReq, IoStream, Shutdown, TlsAcceptorSlot, TlsSource,
   serve_cancel,
 };
 use anydb_pg_net::{Conn, Error, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
@@ -348,9 +348,10 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
 
   let hub = HUB.get().expect("hub").clone();
   let port = PORT_LI.get().expect("ports")[core].clone();
-  let reg = CancelRegistry::new();
+  let reg = CancelRegistry::new().expect("OS CSPRNG");
   let pid = hub.pid_for(core, 0);
-  let token = reg.register_u32(pid);
+  let secret = [0x5A_u8; 16];
+  let token = reg.register(pid, &secret);
   assert_eq!(hub.owner_of(pid), core);
 
   let stop = Shutdown::new();
@@ -364,7 +365,8 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
   CANCEL_SYNC.get().expect("gate").wait(core).await;
 
   let other = (core + 1) % CORE_CNT;
-  assert!(hub.route_u32(hub.pid_for(other, 0)));
+  let req = CancelReq::new(hub.pid_for(other, 0), &secret).expect("cancel request");
+  assert!(hub.route(&req));
 
   let aborted = timeout(EXCHANGE_TIMEOUT, async {
     while !token.is_aborted() {

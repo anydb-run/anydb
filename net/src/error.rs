@@ -26,6 +26,10 @@ pub enum Error {
   #[error(transparent)]
   Signal(#[from] SignalError),
 
+  /// Non-IO engine failure preserved losslessly across the network boundary.
+  #[error(transparent)]
+  Base(Box<AnydbBaseError>),
+
   /// Stream or session still holds buffered state and cannot dehydrate.
   #[error("connection still has buffered state and cannot dehydrate")]
   IdleWouldBlock,
@@ -50,7 +54,7 @@ impl Error {
   pub(crate) fn from_base(err: AnydbBaseError) -> Self {
     match err {
       AnydbBaseError::Io(err) => Self::Io(err),
-      other => Self::Io(io::Error::other(other)),
+      other => Self::Base(Box::new(other)),
     }
   }
 
@@ -58,6 +62,7 @@ impl Error {
   fn io_kind(&self) -> io::ErrorKind {
     match self {
       Self::Io(err) => err.kind(),
+      Self::Base(_) => io::ErrorKind::Other,
       Self::Tls(_) | Self::TlsMaterial | Self::State(_) => io::ErrorKind::InvalidData,
       Self::Signal(_) => io::ErrorKind::Other,
       Self::NotTcp => io::ErrorKind::InvalidInput,
@@ -69,6 +74,7 @@ impl Error {
   const fn base_label(&self) -> &'static str {
     match self {
       Self::Io(_) => "io",
+      Self::Base(_) => "base",
       Self::Tls(_) => "tls",
       Self::Signal(_) => "signal",
       Self::IdleWouldBlock => "idle buffer",
@@ -109,6 +115,7 @@ impl From<Error> for AnydbBaseError {
   fn from(err: Error) -> Self {
     match err {
       Error::Io(err) => Self::Io(err),
+      Error::Base(err) => *err,
       other => Self::Protocol(other.base_label()),
     }
   }

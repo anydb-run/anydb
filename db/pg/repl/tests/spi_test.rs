@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{
   ColId, DatabaseId, EngineKind, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, Tso,
+  TierPolicy, TimeoutBudget, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::{
@@ -245,12 +245,15 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   let mut body_li = Vec::new();
   runtime.block_on(async {
     let frame_li = sink
-      .encode_batch(&batch, &abort)
+      .encode_batch(&batch, TimeoutBudget::empty(), &abort)
       .await
       .expect("encode batch")
       .expect("encoded frames");
     body_li.extend(frame_li);
-    sink.ack_watermark(Tso::new(100)).await.expect("ack");
+    sink
+      .ack_watermark(Tso::new(100), TimeoutBudget::empty(), &abort)
+      .await
+      .expect("ack");
   });
 
   let message_li: Vec<PgOutputMsg<'_>> = body_li

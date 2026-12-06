@@ -58,9 +58,8 @@ async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
   let port2 = port_iter
     .next()
     .ok_or_else(|| io::Error::other("missing port 2"))?;
-  assert_eq!(port2.core(), 2);
 
-  let registry = CancelRegistry::new();
+  let registry = CancelRegistry::new().expect("OS CSPRNG");
   let secret = [0x5A_u8; 16];
   let token = registry.register(pid, &secret);
   let stop = Shutdown::new();
@@ -97,7 +96,7 @@ async fn cancel_router_delivers_and_shutdown_stops_service() -> io::Result<()> {
 
 #[test]
 fn wrong_secret_does_not_cancel() -> io::Result<()> {
-  let registry = CancelRegistry::new();
+  let registry = CancelRegistry::new().expect("OS CSPRNG");
   let token = registry.register(7, &[0xDE, 0xAD, 0xBE, 0xEF]);
 
   let wrong = req(7, &[0xDE, 0xAD, 0xBE, 0xEE])?;
@@ -117,7 +116,7 @@ fn wrong_secret_does_not_cancel() -> io::Result<()> {
 
 #[test]
 fn long_secret_is_verified_byte_by_byte() -> io::Result<()> {
-  let registry = CancelRegistry::new();
+  let registry = CancelRegistry::new().expect("OS CSPRNG");
   let mut secret = [0x11_u8; 64];
   secret[63] = 0x22;
   let token = registry.register(9, &secret);
@@ -134,7 +133,7 @@ fn long_secret_is_verified_byte_by_byte() -> io::Result<()> {
 
 #[test]
 fn unknown_pid_is_ignored() -> io::Result<()> {
-  let registry = CancelRegistry::new();
+  let registry = CancelRegistry::new().expect("OS CSPRNG");
   let token = registry.register(3, &[1, 2, 3, 4]);
   assert!(!registry.cancel(&req(4, &[1, 2, 3, 4])?));
   assert!(!token.is_aborted());

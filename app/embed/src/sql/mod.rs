@@ -433,6 +433,8 @@ impl SqlCursor {
 pub struct EmbedSqlSession {
   engine: Rc<EngineCtx>,
   auth: SessionIdentity,
+  /// PostgreSQL row-level security bypass privilege of the authenticated role.
+  bypass_rls: bool,
   session_timeout: TimeoutCfg,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   txn_start: Option<Instant>,
@@ -566,9 +568,11 @@ impl EmbedSqlSession {
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+    let bypass_rls = auth.is_superuser;
     Self {
       engine,
       auth,
+      bypass_rls,
       session_timeout: TimeoutCfg::default(),
       txn: None,
       txn_start: None,
@@ -616,6 +620,17 @@ impl EmbedSqlSession {
       txn_read_only: false,
       default_isolation: None,
     }
+  }
+
+  /// Overrides the row-level security bypass privilege resolved at login.
+  ///
+  /// The direct constructor derives it from the superuser flag, which matches
+  /// a seeded superuser; the wire server always passes the explicit catalog
+  /// privilege so a non-superuser role with `BYPASSRLS` keeps its exemption.
+  #[must_use]
+  pub fn with_bypass_rls(mut self, bypass_rls: bool) -> Self {
+    self.bypass_rls = bypass_rls;
+    self
   }
 
   /// Applies one undo entry recorded by `SET LOCAL`.
@@ -1208,6 +1223,7 @@ impl EmbedSqlSession {
           let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
             engine: &self.engine,
             auth: &self.auth,
+            bypass_rls: self.bypass_rls,
             txn: Rc::clone(rc),
             overlay_empty,
             txn_start_ts,
@@ -1427,7 +1443,15 @@ impl EmbedSqlSession {
     };
     let (res, host_commit, host_rollback) = {
       let mut guard = txn_rc.lock().await;
-      let mut host = build_pl_host(&self.engine, &self.auth, &mut guard, true, &self.guc).await?;
+      let mut host = build_pl_host(
+        &self.engine,
+        &self.auth,
+        self.bypass_rls,
+        &mut guard,
+        true,
+        &self.guc,
+      )
+      .await?;
       let res = match routine {
         Some(name) => self
           .engine
@@ -2266,7 +2290,7 @@ impl EmbedSqlSession {
       self.plan_key_buf,
       "{}:{}:{}:{}:{}",
       self.auth.role_id.get(),
-      u8::from(self.auth.bypass_rls),
+      u8::from(self.bypass_rls),
       search_path,
       tz,
       sql
@@ -2339,7 +2363,7 @@ impl EmbedSqlSession {
     let role = RoleContext {
       role_id: self.auth.role_id,
       is_superuser: self.auth.is_superuser,
-      bypass_rls: self.auth.bypass_rls,
+      bypass_rls: self.bypass_rls,
       scope: self.auth.scope,
     };
     let mut raw_plan = bind_sql(catalog, ctx, role, sql).map_err(plan_diag)?;
@@ -2449,6 +2473,7 @@ impl EmbedSqlSession {
       let bridge = BridgeCtx {
         engine: &self.engine,
         auth: &self.auth,
+        bypass_rls: self.bypass_rls,
         txn: txn_rc,
         overlay_empty,
         txn_start_ts,
@@ -3296,7 +3321,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       let cached_plan = Some(CachedPlan {
         epoch,
         role_id: self.auth.role_id,
-        bypass_rls: self.auth.bypass_rls,
+        bypass_rls: self.bypass_rls,
         plan: Rc::clone(&entry.plan),
       });
       if let Some(slot) = self.prepared.get_mut(name) {
@@ -3364,7 +3389,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           let cached = Some(CachedPlan {
             epoch,
             role_id: self.auth.role_id,
-            bypass_rls: self.auth.bypass_rls,
+            bypass_rls: self.bypass_rls,
             plan: Rc::clone(&entry.plan),
           });
           (
@@ -3549,7 +3574,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           let hit = prepared.cached_plan.as_ref().and_then(|cached| {
             (cached.epoch == epoch
               && cached.role_id == self.auth.role_id
-              && cached.bypass_rls == self.auth.bypass_rls)
+              && cached.bypass_rls == self.bypass_rls)
               .then(|| Rc::clone(&cached.plan))
           });
           (
@@ -3581,7 +3606,7 @@ impl SqlSessionSpi for EmbedSqlSession {
                 prepared.cached_plan = Some(CachedPlan {
                   epoch,
                   role_id: self.auth.role_id,
-                  bypass_rls: self.auth.bypass_rls,
+                  bypass_rls: self.bypass_rls,
                   plan: Rc::clone(&bound_plan),
                 });
               }

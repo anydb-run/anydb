@@ -30,7 +30,11 @@ impl SessionOpenSpi for CountingOpen {
   type Session = MockSession;
   type Repl = MockRepl;
 
-  async fn open_session(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Session> {
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
     self.cnt.set(self.cnt.get() + 1);
     Ok(MockSession::new())
   }
@@ -52,7 +56,6 @@ fn idle_auth() -> SessionIdentity {
     role_name: LocalHipStr::from("role-a"),
     scope: RoleScope::DatabaseScoped,
     is_superuser: false,
-    bypass_rls: false,
     can_replicate: false,
     require_tls: false,
     tenant_ceiling: TimeoutCeiling::default(),
@@ -71,6 +74,7 @@ fn dehydration_releases_encoder_scratch_capacity() {
     replication: false,
     secret: CancelSecret::Mac([7; 4]),
     auth: Rc::new(idle_auth()),
+    bypass_rls: false,
     guc: Some(Box::new(GucDelta {
       setting_li: vec![GucSetting {
         key: "anydb.on_conflict_defer_autoid".into(),
@@ -81,7 +85,6 @@ fn dehydration_releases_encoder_scratch_capacity() {
     peer: None,
     cfg: StreamCfg::default(),
     pool: Rc::new(BufPool::new()),
-    idle_deadline_ms: 0,
     idle_timeout_ms: 0,
   };
 

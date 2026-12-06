@@ -130,7 +130,7 @@ impl TlsAcceptorSlot {
   /// # Errors
   ///
   /// Returns a material or rustls configuration failure.
-  pub fn with_pool_alpn(
+  pub(crate) fn with_pool_alpn(
     source: TlsSource,
     pool: Rc<BufPool>,
     alpn_li: Vec<Vec<u8>>,
@@ -209,22 +209,6 @@ impl TlsAcceptorSlot {
     Ok(())
   }
 
-  /// Cancels the installed SIGHUP watch, if any.
-  pub fn disarm_reload(&self) {
-    if let Some(watch) = self.inner.watch.borrow_mut().take() {
-      watch.cancel();
-    }
-  }
-
-  /// Path of the certificate file, or `None` for a DER source.
-  #[inline]
-  pub fn cert_path(&self) -> Option<HipStr<'static>> {
-    match &*self.inner.source.borrow() {
-      TlsSource::Pem { cert, .. } => Some(cert.clone()),
-      TlsSource::Der { .. } => None,
-    }
-  }
-
   /// Resolves the negotiated ALPN identifier reported by the TLS stream.
   ///
   /// The underlying stream keeps only the `h2`/`http/1.1` tag after a kTLS
@@ -232,7 +216,11 @@ impl TlsAcceptorSlot {
   /// single configured protocol is unambiguous; multiple protocols that the
   /// kernel cannot distinguish stay unknown rather than being misreported.
   #[inline]
-  pub fn negotiated_alpn(&self, reported: Option<&[u8]>, offloaded: bool) -> Option<Box<[u8]>> {
+  pub(crate) fn negotiated_alpn(
+    &self,
+    reported: Option<&[u8]>,
+    offloaded: bool,
+  ) -> Option<Box<[u8]>> {
     if let Some(protocol) = reported {
       return Some(Box::from(protocol));
     }

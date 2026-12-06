@@ -18,13 +18,12 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::now_us;
 use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
-  ReclaimId,
+  ReclaimHook, ReclaimId,
   buf::{PageArena, page_byte},
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
   sync::{AbortToken, Notify},
   try_register_reclaim, unregister_reclaim,
 };
-use hio_trait::ReclaimHook;
 
 use crate::error::{Error, Result};
 
@@ -71,7 +70,7 @@ impl ReclaimHook for ReclaimTick {
 }
 
 /// Tier 2A cold overlay handle inside a shared arena block.
-pub struct DeepOverlay {
+struct DeepOverlay {
   /// Session epoch captured at dehydration time.
   pub epoch: u64,
   /// Index of the shared arena block holding the payload.
@@ -231,14 +230,14 @@ pub struct IdleSlot<S> {
   pub abort: AbortToken,
   /// Tier 1 hot or Tier 2A cold serialized overlay.
   overlay: IdleOverlayState,
-  /// Coarse Unix millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
-  pub idle_deadline_ms: u64,
-  /// Coarse Unix millisecond timestamp when Tier 1 moves to Tier 2A (`0` = disabled).
-  pub deep_at_ms: u64,
+  /// Monotonic millisecond deadline when `idle_session_timeout` expires (`0` = unlimited).
+  idle_deadline_ms: u64,
+  /// Monotonic millisecond deadline when Tier 1 moves to Tier 2A (`0` = disabled).
+  deep_at_ms: u64,
 }
 
 /// Hard ceiling for the fixed per-connection slot metadata of Tier 1.
-pub const IDLE_SLOT_META_LIMIT_BYTE: usize = 112;
+const IDLE_SLOT_META_LIMIT_BYTE: usize = 112;
 
 /// Fixed metadata bytes of one parked slot, excluding the protocol session `S`.
 ///
@@ -268,6 +267,24 @@ impl<S> IdleSlot<S> {
       IdleOverlayState::Hot(overlay) => overlay.payload.len(),
       IdleOverlayState::Deep(deep) => deep.overlay_byte(),
     }
+  }
+
+  /// Recomputes both monotonic deadlines after an inline request was served.
+  pub(crate) fn rearm_deadline(&mut self, now_ms: u64, idle_timeout_ms: u64, deep_delay_ms: u64) {
+    self.idle_deadline_ms = deadline_after(now_ms, idle_timeout_ms);
+    if self.deep_at_ms != 0 {
+      self.deep_at_ms = deadline_after(now_ms, deep_delay_ms);
+    }
+  }
+}
+
+/// Turns a relative millisecond duration into a monotonic deadline (`0` = disabled).
+#[inline]
+fn deadline_after(now_ms: u64, delay_ms: u64) -> u64 {
+  if delay_ms == 0 {
+    0
+  } else {
+    now_ms.saturating_add(delay_ms)
   }
 }
 
@@ -405,6 +422,8 @@ pub struct IdleConnPool<S: IdleSessionSpi> {
   sweep_cursor: usize,
   /// Coarse sweep interval (typically 1 Hz).
   sweep: Duration,
+  /// Monotonic instant of the pool creation, the base of every parked deadline.
+  start: Instant,
   /// Monotonic instant of the next coarse sweep.
   next_sweep: Instant,
   /// 1 Hz reclaim flag shared with the executor tick.
@@ -431,12 +450,13 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// # Errors
   ///
   /// Returns the driver failure of the underlying idle set.
-  pub fn new_with_notify(sweep: Duration, batch: usize, wake: Rc<Notify>) -> Result<Self> {
+  pub(crate) fn new_with_notify(sweep: Duration, batch: usize, wake: Rc<Notify>) -> Result<Self> {
     let set = idle_set_with()?;
     let reclaim = Rc::new(ReclaimTick::new(wake));
     // Without a current executor the hook cannot be armed; the pool still
     // reclaims on its own sweep, so this is not an error.
     let reclaim_id = try_register_reclaim(reclaim.clone()).ok();
+    let start = Instant::now();
     Ok(Self {
       set,
       key_li: Vec::new(),
@@ -450,10 +470,17 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       arena: DeepArena::new(),
       sweep_cursor: 0,
       sweep,
-      next_sweep: Instant::now() + sweep,
+      start,
+      next_sweep: start + sweep,
       reclaim,
       reclaim_id,
     })
+  }
+
+  /// Current monotonic millisecond timestamp of this pool.
+  #[inline]
+  pub(crate) fn now_ms(&self) -> u64 {
+    u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
   }
 
   /// Dehydrates `req.session` and parks `req.io` inside [`IdleTcpSet`].
@@ -462,8 +489,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false,
   /// [`Error::State`] if `io.has_buffered_read()` is true, or driver errors.
-  pub fn park(&mut self, req: IdleParkReq<S>) -> Result<()> {
-    self.park_keyed(req).map(|_key| ())
+  pub fn park(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
+    self.park_keyed(id, req).map(|_key| ())
   }
 
   /// Dehydrates `req.session`, parks `req.io`, and returns the assigned key.
@@ -474,14 +501,15 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// # Errors
   ///
   /// Same conditions as [`Self::park`].
-  pub fn park_keyed(&mut self, mut req: IdleParkReq<S>) -> Result<IdleKey> {
+  pub fn park_keyed(&mut self, id: u64, mut req: IdleParkReq<S>) -> Result<IdleKey> {
     if !req.session.can_dehydrate() {
       return Err(Error::IdleWouldBlock);
     }
     if req.io.has_buffered_read() {
       return Err(Error::State("idle stream still has buffered bytes"));
     }
-    let idle_deadline_ms = req.session.idle_deadline_ms();
+    let now_ms = self.now_ms();
+    let idle_deadline_ms = deadline_after(now_ms, req.session.idle_timeout_ms());
     let overlay = req
       .session
       .dehydrate_overlay()
@@ -490,13 +518,13 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       });
     let slot = IdleSlot {
       slot_idx: self.key_li.len(),
-      id: req.id,
+      id,
       session: req.session,
       tls: req.tls,
       abort: req.abort,
       overlay,
       idle_deadline_ms,
-      deep_at_ms: req.deep_at_ms,
+      deep_at_ms: deadline_after(now_ms, req.deep_delay_ms),
     };
     let key = self
       .set
@@ -556,20 +584,15 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     self.set.rearm(key).map_err(Error::from)
   }
 
-  /// Whether the 1 Hz reclaim tick fired since the last call.
-  #[inline]
-  pub fn reclaim_pending(&self) -> bool {
-    self.reclaim.due.get()
-  }
-
   /// Consumes the 1 Hz reclaim tick and releases idle slab pages when due.
   ///
-  /// Returns the number of freed pages, or zero when the tick was not due.
-  pub fn reclaim_tick(&mut self) -> usize {
+  /// Returns whether the tick was due and the reclamation pass ran.
+  pub fn reclaim_tick(&mut self) -> bool {
     if !self.reclaim.due.replace(false) {
-      return 0;
+      return false;
     }
-    self.reclaim_idle()
+    let _freed = self.reclaim_idle();
+    true
   }
 
   /// Waits for socket readiness or the coarse sweep timer without allocating.
@@ -580,7 +603,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// # Errors
   ///
   /// Returns the driver failure of the readiness wait.
-  pub async fn next_event_into(&mut self, out: &mut Vec<IdleEvent>) -> Result<IdleWake> {
+  pub(crate) async fn next_event_into(&mut self, out: &mut Vec<IdleEvent>) -> Result<IdleWake> {
     let now = Instant::now();
     if now >= self.next_sweep {
       self.next_sweep = now + self.sweep;
@@ -651,7 +674,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
 
   /// Scans a bounded slice of parked connections for abort/expiry and coldens
   /// overlays whose deep deadline elapsed.
-  pub fn sweep(&mut self, now_ms: u64) -> IdleSweep<S> {
+  pub fn sweep(&mut self) -> IdleSweep<S> {
+    let now_ms = self.now_ms();
     let mut out = IdleSweep::default();
     let total = self.key_li.len();
     if total == 0 {
@@ -687,7 +711,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   }
 
   /// Unparks and rehydrates every parked connection for graceful shutdown.
-  pub fn drain_all(&mut self) -> IdleSweep<S> {
+  pub(crate) fn drain_all(&mut self) -> IdleSweep<S> {
     let mut out = IdleSweep {
       resumed_li: Vec::with_capacity(self.key_li.len()),
       ..IdleSweep::default()
@@ -746,7 +770,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Closes one parked connection without re-adopting it into the reactor.
   ///
   /// Returns the connection identifier that was released.
-  pub fn close_key(&mut self, key: IdleKey) -> Option<u64> {
+  pub(crate) fn close_key(&mut self, key: IdleKey) -> Option<u64> {
     let (id, slot_idx) = self.set.get(key).map(|slot| (slot.id, slot.slot_idx))?;
     self.remove_slot(slot_idx);
     let slot = self.set.close(key)?;

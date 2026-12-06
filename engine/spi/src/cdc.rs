@@ -2,11 +2,11 @@
 
 use core::{future::Future, num::NonZeroU8};
 
-use anydb_base::{EngineKind, Error, Tso};
+use anydb_base::{EngineKind, Error, TimeoutBudget, Tso};
 use hio_sync::AbortToken;
 
 /// Anti-loop `txn_source` ceiling supported by TiKV CDC (`1..=15` reserved for inbound replicas).
-pub const MAX_REPLICA_SOURCE_TAG: u8 = 15;
+const MAX_REPLICA_SOURCE_TAG: u8 = 15;
 
 /// Validated non-zero anti-loop `txn_source` tag.
 ///
@@ -20,10 +20,7 @@ pub struct ReplicaTag(NonZeroU8);
 
 impl ReplicaTag {
   /// Smallest valid tag, used by single-source default configurations.
-  pub const MIN: Self = match NonZeroU8::new(1) {
-    Some(tag) => Self(tag),
-    None => unreachable!(),
-  };
+  pub const MIN: Self = Self(NonZeroU8::MIN);
 
   /// Validates a replica source tag in `1..=15`.
   ///
@@ -34,10 +31,7 @@ impl ReplicaTag {
     if tag == 0 || tag > MAX_REPLICA_SOURCE_TAG {
       return Err(Error::Scope("cdc replica source tag must be in 1..=15"));
     }
-    match NonZeroU8::new(tag) {
-      Some(tag) => Ok(Self(tag)),
-      None => Err(Error::Scope("cdc replica source tag must be in 1..=15")),
-    }
+    Ok(Self(NonZeroU8::MIN.saturating_add(tag - 1)))
   }
 
   /// Numeric low-byte tag written onto TiKV mutation requests.
@@ -153,9 +147,7 @@ pub trait ReplSourceSpi {
   const ENGINE: EngineKind;
 
   /// Borrowed native batch of one upstream commit.
-  type Batch<'a>
-  where
-    Self: 'a;
+  type Batch<'b>;
 
   /// Native durable checkpoint of the upstream stream.
   type Checkpoint: Copy + PartialEq + Eq;
@@ -164,11 +156,11 @@ pub trait ReplSourceSpi {
   fn txn_source_tag(&self) -> ReplicaTag;
 
   /// Applies a decoded upstream batch transactionally and returns its checkpoint.
-  fn apply_batch<'a>(
+  fn apply_batch<'a, 'b>(
     &'a mut self,
-    batch: &'a Self::Batch<'a>,
-    abort: &'a AbortToken,
-  ) -> impl Future<Output = Result<Self::Checkpoint, Error>> + 'a;
+    batch: &'b Self::Batch<'b>,
+    abort: &'b AbortToken,
+  ) -> impl Future<Output = Result<Self::Checkpoint, Error>> + use<'a, 'b, Self>;
 
   /// Last durably persisted source checkpoint.
   fn checkpoint(&self) -> Self::Checkpoint;
@@ -185,12 +177,18 @@ pub trait ReplSinkSpi {
     Self: 'a;
 
   /// Encodes one ordered CDC batch into a protocol-native outbound frame.
-  fn encode_batch<'a>(
+  fn encode_batch<'a, 'b>(
     &'a mut self,
-    batch: &LogicalBatch<'_>,
-    abort: &AbortToken,
-  ) -> impl Future<Output = Result<Option<Self::Frame<'a>>, Error>>;
+    batch: &'b LogicalBatch<'b>,
+    timeout: TimeoutBudget,
+    abort: &'b AbortToken,
+  ) -> impl Future<Output = Result<Option<Self::Frame<'a>>, Error>> + use<'a, 'b, Self>;
 
   /// Advances the durable subscriber confirmation watermark for the PD 9 GC safe point.
-  fn ack_watermark(&mut self, confirmed_ts: Tso) -> impl Future<Output = Result<(), Error>>;
+  fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = Result<(), Error>>;
 }

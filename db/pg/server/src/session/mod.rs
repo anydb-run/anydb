@@ -17,7 +17,7 @@ use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
 use anydb_engine_spi::{IdleParkReq, SessionIdentity};
-use anydb_net::{CancelRegistry, unix_now_ms};
+use anydb_net::CancelRegistry;
 use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,
@@ -42,7 +42,7 @@ use crate::{
   ADMIN_SHUTDOWN_MSG,
   cancel::{CancelSecret, IdleCancel, IdleCancelMap, idle_cancel_map, reregister},
   encode,
-  error::Result,
+  error::{Error, Result},
   guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
   idle::PgIdleSession,
   query::{self, PrepEntry, PrepTable},
@@ -135,18 +135,6 @@ where
   Box::pin(make())
 }
 
-/// Converts an absolute instant into a coarse Unix millisecond deadline.
-fn deadline_ms(at: Option<Instant>, now: Instant, now_ms: u64) -> u64 {
-  at.map_or(0, |deadline| {
-    if deadline <= now {
-      now_ms
-    } else {
-      let delta = u64::try_from(deadline.duration_since(now).as_millis()).unwrap_or(u64::MAX);
-      now_ms.saturating_add(delta)
-    }
-  })
-}
-
 /// Cancel material of one active session.
 pub struct ActiveCancel {
   /// Secret the client may echo.
@@ -161,6 +149,8 @@ pub struct SessionSeed<S, R> {
   pub conn: Conn,
   /// Immutable authentication facts.
   pub auth: SessionIdentity,
+  /// PostgreSQL row-level security bypass privilege of the role.
+  pub bypass_rls: bool,
   /// Executor handle.
   pub session: S,
   /// Replication handler, present only for `replication=database`.
@@ -258,6 +248,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   conn: Conn,
   /// Immutable authentication facts.
   auth: SessionIdentity,
+  /// PostgreSQL row-level security bypass privilege of the role.
+  bypass_rls: bool,
   /// Executor handle.
   session: S,
   /// Replication handler.
@@ -324,6 +316,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let SessionSeed {
       conn,
       auth,
+      bypass_rls,
       session,
       repl,
       pid,
@@ -352,6 +345,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Self {
       conn,
       auth,
+      bypass_rls,
       session,
       repl,
       pid,
@@ -386,11 +380,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Hidden: harness seam used by the allocation gate to drive decoded frames
   /// directly, without the idle-park overlay owned by the core driver.
   #[doc(hidden)]
-  #[must_use]
-  pub fn for_gate(conn: Conn, auth: SessionIdentity, session: S) -> Self {
-    Self::new(SessionSeed {
+  pub fn for_gate(conn: Conn, auth: SessionIdentity, session: S) -> Result<Self> {
+    let bypass_rls = auth.is_superuser;
+    let registry = CancelRegistry::new().map_err(|_| Error::State("OS CSPRNG unavailable"))?;
+    Ok(Self::new(SessionSeed {
       conn,
       auth,
+      bypass_rls,
       session,
       repl: None,
       pid: 1,
@@ -400,7 +396,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         secret: CancelSecret::Mac([0; 4]),
         token: AbortSource::new().token(),
       },
-      registry: CancelRegistry::new(),
+      registry,
       replication: false,
       deep_idle: Duration::ZERO,
       idle_park: false,
@@ -412,7 +408,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       managed_read: true,
       idle_cancel: idle_cancel_map(),
       driver_abort: AbortSource::new().token(),
-    })
+    }))
   }
 
   /// Dispatches one frontend frame whose body excludes the tag and length.
@@ -892,6 +888,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let Self {
       conn,
       auth,
+      bypass_rls,
       session,
       repl,
       pid,
@@ -920,15 +917,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(RunEnd::Closed { pid });
     };
     let IdleState { io, tls, cfg, pool } = state;
-    let idle_since = self.last_activity;
-    let now_ms = unix_now_ms();
-    let idle_deadline_ms = deadline_ms(
-      timeout.idle_session_deadline(idle_since),
-      idle_since,
-      now_ms,
-    );
-    let deep_at_ms =
-      now_ms.saturating_add(u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX));
+    let deep_delay_ms = u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX);
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
     let source = AbortSource::new();
     let abort = source.token();
@@ -936,7 +925,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .borrow_mut()
       .insert(pid, IdleCancel { source, secret });
     Ok(RunEnd::Idle(Box::new(IdleParkReq {
-      id: 0,
       io,
       tls,
       abort,
@@ -947,15 +935,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         replication,
         secret,
         auth: Rc::new(auth),
+        bypass_rls,
         guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
         prep,
         peer,
         cfg,
         pool,
-        idle_deadline_ms,
         idle_timeout_ms: timeout.effective.idle_session_ms,
       },
-      deep_at_ms,
+      deep_delay_ms,
     })))
   }
 

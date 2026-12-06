@@ -15,12 +15,12 @@ use anydb_catalog::{
   usage_current_key, usage_lease_key,
 };
 use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
-use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{
   CdcBatch, CdcClient, GcCoordinator, GcPd, GrpcCdcSource, KvClient, KvResult, MockCluster,
 };
 use anydb_pg_binder::rls::Cmd as RlsCmd;
-use anydb_pg_proto::{AuthLookupSpi, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
 use anydb_usage::UsageRollup;
@@ -38,7 +38,7 @@ use hio_trait::IoDriver;
 use ihash::HashMap;
 
 use crate::{
-  auth::{EmbedAuthLookup, session_identity},
+  auth::{EmbedAuthLookup, auth_diag, session_identity},
   config::AnyDbConfig,
   engine::EngineCtx,
   error::{Error, Result},
@@ -664,6 +664,7 @@ pub struct AnyDbInstance {
   engine: Rc<EngineCtx>,
   auth: EmbedAuthLookup,
   default_auth: SessionIdentity,
+  default_bypass_rls: bool,
   mesh: CrossCore,
   usage_tx: MAsyncTx<mpmc::Ring<UsageFlushMsg>>,
   usage_rx: MAsyncRx<mpmc::Ring<UsageFlushMsg>>,
@@ -849,6 +850,7 @@ impl AnyDbInstance {
     )
     .with_engine(Rc::clone(&engine));
     let default_auth = session_auth(&tenant, &database, &role);
+    let default_bypass_rls = role.bypass_rls;
     let mesh = CrossCore::new(core_li.len())?;
     let (usage_tx, usage_rx) = mpmc::bounded_async(USAGE_RING_CAP);
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
@@ -860,6 +862,7 @@ impl AnyDbInstance {
       engine,
       auth,
       default_auth,
+      default_bypass_rls,
       mesh,
       usage_tx,
       usage_rx,
@@ -1154,6 +1157,7 @@ impl AnyDbInstance {
     Ok(SessionHandle::new(
       Rc::clone(&self.engine),
       self.default_auth.clone(),
+      self.default_bypass_rls,
     ))
   }
 
@@ -1181,11 +1185,15 @@ impl AnyDbInstance {
     let token = abort.token();
     let lookup = self
       .auth
-      .lookup(&req, TimeoutBudget::empty(), &token)
-      .await?;
-    let auth = lookup.identity;
+      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .await
+      .map_err(auth_diag)?;
     let _ = &self.cfg;
-    Ok(SessionHandle::new(Rc::clone(&self.engine), auth))
+    Ok(SessionHandle::new(
+      Rc::clone(&self.engine),
+      lookup.identity,
+      lookup.bypass_rls,
+    ))
   }
 
   /// Stops accepting work, flushes pending usage slices and releases the singleton slot.
@@ -1245,9 +1253,9 @@ pub struct SessionHandle {
 impl SessionHandle {
   /// Wraps one authenticated session.
   #[must_use]
-  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
+  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity, bypass_rls: bool) -> Self {
     Self {
-      session: EmbedSqlSession::new(engine, auth),
+      session: EmbedSqlSession::new(engine, auth).with_bypass_rls(bypass_rls),
       _not_send: PhantomData,
     }
   }

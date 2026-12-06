@@ -52,7 +52,7 @@ impl IdleTls {
   /// or kernel mode that still carries userspace state. Silent downgrade to
   /// plaintext would damage the TLS record stream of a connection that the
   /// tenant requires encrypted.
-  pub fn from_parts(mode: IdleTlsMode, state: Option<TlsState>) -> Result<Self, Error> {
+  pub fn from_mode(mode: IdleTlsMode, state: Option<TlsState>) -> Result<Self, Error> {
     match (mode, state) {
       (IdleTlsMode::Plain, None) => Ok(Self::Plain),
       (IdleTlsMode::Ktls, None) => Ok(Self::Ktls),
@@ -70,21 +70,10 @@ impl IdleTls {
       Self::UserTls(_) => IdleTlsMode::UserTls,
     }
   }
-
-  /// Extracts the userspace TLS state, if any.
-  #[inline]
-  pub fn into_state(self) -> Option<TlsState> {
-    match self {
-      Self::UserTls(state) => Some(*state),
-      Self::Plain | Self::Ktls => None,
-    }
-  }
 }
 
 /// Request to park one dehydrated connection into the shared idle pool.
 pub struct IdleParkReq<S> {
-  /// Caller-assigned unique connection identifier.
-  pub id: u64,
   /// Plain TCP transport below TLS.
   pub io: TcpStream,
   /// Parked TLS mode and optional userspace state.
@@ -93,8 +82,8 @@ pub struct IdleParkReq<S> {
   pub abort: AbortToken,
   /// Protocol session state implementing [`IdleSessionSpi`].
   pub session: S,
-  /// Coarse Unix millisecond timestamp when the overlay moves to Tier 2A (`0` = disabled).
-  pub deep_at_ms: u64,
+  /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
+  pub deep_delay_ms: u64,
 }
 
 /// Unparked and rehydrated connection returned from the shared idle pool.
@@ -198,13 +187,12 @@ pub trait ProtocolServerSpi {
   /// bytes are ciphertext and must reach the restored `TlsStream` unchanged.
   ///
   /// After returning [`InlineOutcome::Handled`] the driver re-reads
-  /// `slot.idle_deadline_ms()` and refreshes the parked deadline, so a session
+  /// `slot.idle_timeout_ms()` and refreshes the parked deadline, so a session
   /// that keeps serving inline requests cannot be reaped by its original
   /// timeout.
   fn try_inline_idle(
     &self,
     _slot: &mut Self::Idle,
-    _tls: IdleTlsMode,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

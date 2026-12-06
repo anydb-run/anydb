@@ -14,14 +14,13 @@ mod tls;
 
 pub use buf::RecvBuf;
 pub use cancel::{
-  CANCEL_INBOX_CAP, CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq,
-  CancelRx, CancelTx, MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN, derive_cancel_secret,
-  serve_cancel,
+  CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq,
+  MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN, derive_cancel_secret, serve_cancel,
 };
 pub use error::{Error, Result};
 pub use idle::{
-  DeepOverlay, IDLE_SLOT_META_BYTE, IDLE_SLOT_META_LIMIT_BYTE, IdleConnPool, IdleResume, IdleSlot,
-  IdleSweep, IdleTake, IdleWake, unix_now_ms,
+  IDLE_SLOT_META_BYTE, IdleConnPool, IdleResume, IdleSlot, IdleSweep, IdleTake, IdleWake,
+  unix_now_ms,
 };
 pub use listener::{ListenerCfg, NetListener};
 pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, NoHook};
