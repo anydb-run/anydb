@@ -188,9 +188,10 @@ impl<B: KvClient> Catalog<B> {
     };
     let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
     let cached = Rc::new(CachedTable::new(meta, ext_li));
-    if !self.cache.put_rc_if_fresh(Rc::clone(&cached), observed) {
-      return Ok(None);
-    }
+    // A concurrent invalidation may reject the install after this load already
+    // observed a consistent snapshot. The caller still gets that snapshot, just
+    // as `get_table_with_ext` does, instead of a spurious "table not found".
+    let _ = self.cache.put_rc_if_fresh(Rc::clone(&cached), observed);
     Ok(Some(Rc::clone(&cached.meta)))
   }
 

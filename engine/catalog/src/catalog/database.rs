@@ -136,8 +136,8 @@ impl<B: KvClient> Catalog<B> {
     raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()
   }
 
-  /// Deletes one database descriptor plus every schema, object and reverse-OID
-  /// row that belongs to it.
+  /// Deletes one database descriptor plus every schema, object, reverse-OID,
+  /// object-level catalog, replication slot and snapshot row that belongs to it.
   ///
   /// Every prefix is scanned at one `start_ts` and the database row is locked
   /// in the same transaction, so a concurrent object creation either conflicts
@@ -161,7 +161,16 @@ impl<B: KvClient> Catalog<B> {
       schema_diff_prefix(tenant_id.get(), db_id.get()),
       obj_db_prefix(tenant_id.get(), db_id.get()),
       oid_db_prefix(tenant_id.get(), db_id.get()),
+      repl_slot_prefix(tenant_id.get(), db_id.get()),
+      repl_snapshot_prefix(tenant_id.get(), db_id.get()),
     ] {
+      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+      for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
+        mutation_li.push(MutationEntry::delete(&key));
+      }
+    }
+    for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
+      let begin = meta_object_db_prefix(table_id, tenant_id.get(), db_id.get());
       let end = strinc(&begin).ok_or(Error::CorruptKey)?;
       for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
         mutation_li.push(MutationEntry::delete(&key));

@@ -2,12 +2,28 @@
 
 use std::error;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget};
-use anydb_catalog::{Catalog, MetaObject};
+use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::{Catalog, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn database() -> DatabaseMeta {
+  DatabaseMeta {
+    pg_oid: FIRST_USER_OID,
+    db_id: DatabaseId::new(2),
+    owner_role_id: RoleId::new(1),
+    name: "app".into(),
+    datlocale: "C".into(),
+    datlocprovider: 'c',
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    timeout_ceiling: TimeoutCeiling::default(),
+    max_conn: 0,
+  }
+}
 
 fn view(id: u64, name: &str) -> MetaObject {
   MetaObject {
@@ -30,6 +46,9 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
     let budget = TimeoutBudget::empty();
+    catalog
+      .register_database(TenantId::new(1), &database(), budget)
+      .await?;
     catalog.put_view(&view(7, "v1"), budget).await?;
     catalog.put_view(&view(8, "v2"), budget).await?;
     assert_eq!(
@@ -100,4 +119,136 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     );
     Ok(())
   })
+}
+
+#[test]
+fn object_writes_need_the_parent_database() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let budget = TimeoutBudget::empty();
+    assert!(matches!(
+      catalog.put_view(&view(7, "v1"), budget).await,
+      Err(Error::DatabaseNotFound { .. })
+    ));
+    let mut schema = view(3, "public");
+    schema.object_id = 3;
+    assert!(matches!(
+      catalog.put_schema(&schema, budget).await,
+      Err(Error::DatabaseNotFound { .. })
+    ));
+    assert!(matches!(
+      catalog
+        .register_meta_object(MetaKind::View, &view(7, "v1"), budget)
+        .await,
+      Err(Error::DatabaseNotFound { .. })
+    ));
+    assert!(matches!(
+      catalog.register_schema(&schema, budget).await,
+      Err(Error::DatabaseNotFound { .. })
+    ));
+
+    catalog
+      .register_database(TenantId::new(1), &database(), budget)
+      .await?;
+    catalog.put_view(&view(7, "v1"), budget).await?;
+    catalog.put_schema(&schema, budget).await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let budget = TimeoutBudget::empty();
+    catalog
+      .register_database(TenantId::new(1), &database(), budget)
+      .await?;
+    let mut schema = view(3, "public");
+    schema.object_id = 3;
+    catalog.put_schema(&schema, budget).await?;
+    catalog.put_view(&view(7, "v1"), budget).await?;
+    catalog.put_seq(&view(8, "s1"), budget).await?;
+    catalog.put_extension(&view(11, "ext"), budget).await?;
+    let mut other = view(9, "v2");
+    other.schema_id = SchemaId::new(4);
+    catalog.put_view(&other, budget).await?;
+
+    catalog
+      .delete_schema(
+        TenantId::new(1),
+        DatabaseId::new(2),
+        SchemaId::new(3),
+        budget,
+      )
+      .await?;
+
+    assert!(
+      catalog
+        .get_schema(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(3),
+          budget
+        )
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .list_view_li(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(3),
+          budget
+        )
+        .await?
+        .is_empty()
+    );
+    assert!(
+      catalog
+        .get_seq(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(3),
+          8,
+          budget
+        )
+        .await?
+        .is_none()
+    );
+    assert!(
+      catalog
+        .get_extension(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(3),
+          11,
+          budget
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(
+      catalog
+        .list_view_li(
+          TenantId::new(1),
+          DatabaseId::new(2),
+          SchemaId::new(4),
+          budget
+        )
+        .await?
+        .len(),
+      1
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }

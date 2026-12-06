@@ -8,9 +8,17 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, OBJ_HEADER_LEN,
-  ReplicaIdentity, TableMeta, TenantMeta, is_meta_key, is_system_key, repl_slot_key,
-  repl_snapshot_key, usage_bucket_key, usage_current_key, usage_lease_key,
+  ReplicaIdentity, SYS_NODE_LEASE, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, TableMeta, TenantMeta,
+  is_meta_key, is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key, usage_bucket_key,
+  usage_current_key, usage_lease_key,
 };
+
+fn table_key(table_id: i64) -> Vec<u8> {
+  let mut key = vec![b't'];
+  key.extend_from_slice(&anydb_tuple::encode_i64(table_id));
+  key.extend_from_slice(b"_r");
+  key
+}
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
   TableMeta {
@@ -55,21 +63,24 @@ fn usage_counter_is_system_but_not_metadata() {
     assert!(!is_meta_key(&key));
     assert!(is_system_key(&key));
   }
-  // Replication slots stay inside the CDC-observed metadata range.
+  // Replication slots are rewritten by every status update, so they are system
+  // tables but must stay outside the CDC-observed metadata range.
   for key in [repl_slot_key(1, 2, 9), repl_snapshot_key(1, 2, 9)] {
+    assert!(!is_meta_key(&key));
+    assert!(is_system_key(&key));
+  }
+  // The version fence and its diff journal are metadata.
+  for table_id in [SYS_SCHEMA_VER, SYS_SCHEMA_DIFF] {
+    let key = table_key(table_id);
     assert!(is_meta_key(&key));
     assert!(is_system_key(&key));
   }
-  let mut meta = vec![b't'];
-  meta.extend_from_slice(&anydb_tuple::encode_i64(13));
-  meta.extend_from_slice(b"_r");
-  assert!(is_meta_key(&meta));
-  assert!(is_system_key(&meta));
-  let mut table_64 = vec![b't'];
-  table_64.extend_from_slice(&anydb_tuple::encode_i64(64));
-  table_64.extend_from_slice(b"_r");
-  assert!(!is_meta_key(&table_64));
-  assert!(is_system_key(&table_64));
+  // The node lease is the first coordination table outside the window.
+  assert!(!is_meta_key(&table_key(SYS_NODE_LEASE)));
+  assert!(is_system_key(&table_key(SYS_NODE_LEASE)));
+  let lease = node_lease_key(1);
+  assert!(!is_meta_key(&lease));
+  assert!(is_system_key(&lease));
 }
 
 #[test]
