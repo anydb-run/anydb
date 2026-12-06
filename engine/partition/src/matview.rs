@@ -167,9 +167,8 @@ pub async fn refresh_full<H: MatViewHost>(
     .await?;
   view.phys_table_id = staging_phys_table_id;
   view.populated = true;
-  // Enqueue first; a host failure after the swap is repaired by the durable
-  // task, while the swap itself already committed.
-  host.enqueue_destroy(old_phys_table_id, budget).await?;
+  // The swap request atomically carries the retired table in its destroy
+  // list, so no separate enqueue is needed here.
   Ok(FullRefreshOutcome {
     old_phys_table_id,
     new_phys_table_id: staging_phys_table_id,
@@ -229,9 +228,11 @@ pub async fn refresh_concurrently<H: MatViewHost>(
       budget,
     )
     .await;
-  // The staging snapshot is unreachable after this refresh attempt; defer its
-  // GC even when the diff lost the epoch fence.
-  let _ = host.enqueue_destroy(snapshot_phys_table_id, budget).await;
+  // A successful apply already destroys the snapshot atomically through
+  // `destroy_phys_li`; only a failed apply needs the fallback enqueue.
+  if applied.is_err() {
+    let _ = host.enqueue_destroy(snapshot_phys_table_id, budget).await;
+  }
   let outcome = applied?;
   view.refresh_epoch = outcome.refresh_epoch;
   Ok(ConcurrentRefreshOutcome {

@@ -109,6 +109,7 @@ fn concurrent_refresh_applies_minimal_symmetric_difference() -> TestResult {
   assert_eq!(diff.delete_key_li, vec![b"c".to_vec()]);
   assert_eq!(diff.update_li, vec![row(b"b", b"22")]);
   assert_eq!(diff.insert_li, vec![row(b"d", b"4")]);
+  assert_eq!(*host.destroyed_li.borrow(), vec![501]);
   assert!(
     host.swap_log.is_empty(),
     "concurrent refresh never swaps tables"
@@ -245,5 +246,6 @@ fn full_refresh_populates_an_empty_view() -> TestResult {
   ))?;
   assert!(view.populated);
   assert_eq!(view.phys_table_id, 501);
+  assert_eq!(*host.destroyed_li.borrow(), vec![500]);
   Ok(())
 }

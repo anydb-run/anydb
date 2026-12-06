@@ -1617,8 +1617,12 @@ impl SqlTxn {
         continue;
       };
       let result = match &last.value {
-        Some(value) => self.txn.put(key.as_slice(), value),
-        None => self.txn.delete(key.as_slice()),
+        Some(value) => self
+          .txn
+          .put_with_assertion(key.as_slice(), value, last.assertion),
+        None => self
+          .txn
+          .delete_with_assertion(key.as_slice(), last.assertion),
       };
       if let Err(err) = result {
         self.state = TxnStateTag::Failed;

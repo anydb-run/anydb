@@ -9,6 +9,7 @@
 //! [`SchemaValidator`].
 
 use anydb_tuple::RowV2;
+use hio_sync::AbortSource;
 mod backfill;
 mod flashback;
 mod index;
@@ -190,7 +191,7 @@ pub trait RegionFlashbackHook {
 
 /// Creates an un-aborted token for entry points that do not yet expose one.
 pub(crate) fn detached_abort() -> AbortToken {
-  hio_sync::AbortSource::new().token()
+  AbortSource::new().token()
 }
 
 /// Commit fence a user transaction installs before publishing its writes.

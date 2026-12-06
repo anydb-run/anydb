@@ -856,7 +856,7 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     &meta,
     &[SqlType::Int8]
   ));
-  assert!(supports_tikv_index_pushdown_type_li(
+  assert!(!supports_tikv_index_pushdown_type_li(
     &meta,
     &[SqlType::Int8, SqlType::Text]
   ));
@@ -899,5 +899,18 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     &meta,
     &[SqlType::Int8]
   ));
+  meta.include_col_li.clear();
+  assert!(!supports_tikv_index_pushdown_type_li(&meta, &[]));
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta,
+    &[SqlType::Int8, SqlType::Text]
+  ));
+
+  let meta_empty = IndexMeta::new(IndexId::new(4), "empty", 16_384, Vec::new());
+  assert!(!supports_tikv_index_pushdown_type_li(
+    &meta_empty,
+    &[SqlType::Int8]
+  ));
+  assert!(!supports_tikv_index_pushdown_type_li(&meta_empty, &[]));
   Ok(())
 }

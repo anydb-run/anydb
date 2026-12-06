@@ -7,6 +7,7 @@ use anydb_base::{
   SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag, TimeoutKind,
 };
 use anydb_fts_core::TsError;
+use anydb_index::Error as AnydbIndexError;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
@@ -68,7 +69,7 @@ impl Error {
     match self {
       Self::Store(err) => err.is_retryable(),
       Self::AutoId(err) => err.is_retryable(),
-      Self::Index(err) => matches!(err, anydb_index::Error::Kv(kv) if kv.is_retryable()),
+      Self::Index(err) => matches!(err, AnydbIndexError::Kv(kv) if kv.is_retryable()),
       _ => false,
     }
   }
@@ -79,8 +80,8 @@ impl Error {
       Self::Store(err) => err.timeout_kind(),
       Self::AutoId(err) => err.timeout_kind(),
       Self::Index(err) => match err {
-        anydb_index::Error::Kv(kv) => kv.timeout_kind(),
-        anydb_index::Error::Catalog(err) => err.timeout_kind(),
+        AnydbIndexError::Kv(kv) => kv.timeout_kind(),
+        AnydbIndexError::Catalog(err) => err.timeout_kind(),
         _ => None,
       },
       _ => None,

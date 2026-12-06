@@ -458,7 +458,8 @@ fn decode_local_unique_include(
 /// [`supports_tikv_index_pushdown_type_li`] with the table column types.
 #[inline]
 pub(crate) fn supports_tikv_index_pushdown(meta: &IndexMeta) -> bool {
-  meta.state.is_public()
+  !meta.key_col_li.is_empty()
+    && meta.state.is_public()
     && meta.include_col_li.is_empty()
     && meta.expr_raw.is_none()
     && meta.key_attr_li.iter().all(|attr| attr.is_default())
@@ -468,10 +469,13 @@ pub(crate) fn supports_tikv_index_pushdown(meta: &IndexMeta) -> bool {
 ///
 /// Only types whose datum encoding matches the TiKV 9 `FieldType` wire format
 /// are admitted; temporal, decimal, JSON, network, wide-integer and container
-/// keys stay on the local scan path. An empty type list is accepted only when
-/// the index has no key columns, which pushdown already rejects.
+/// keys stay on the local scan path. The type list must cover exactly one type
+/// per key column, so a truncated or empty list is rejected instead of being
+/// treated as a column-less index.
 pub fn supports_tikv_index_pushdown_type_li(meta: &IndexMeta, key_type_li: &[SqlType]) -> bool {
-  supports_tikv_index_pushdown(meta) && key_type_li.iter().all(|kind| is_tikv_index_wire(*kind))
+  key_type_li.len() == meta.key_col_li.len()
+    && supports_tikv_index_pushdown(meta)
+    && key_type_li.iter().all(|kind| is_tikv_index_wire(*kind))
 }
 
 /// Whether one key column type uses the TiKV index wire encoding unchanged.

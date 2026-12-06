@@ -380,6 +380,10 @@ impl MatViewHost for MemHost {
     _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> {
     self.view_phys.insert(req.view_id, req.new_phys_table_id);
+    self
+      .destroyed_li
+      .borrow_mut()
+      .extend(req.destroy_phys_li.iter().copied());
     self.swap_log.push(req);
     async { Ok(()) }
   }
@@ -412,6 +416,10 @@ impl MatViewHost for MemHost {
       inserted: req.insert_li.len() as u64,
       refresh_epoch: req.expected_refresh_epoch.saturating_add(1),
     };
+    self
+      .destroyed_li
+      .borrow_mut()
+      .extend(req.destroy_phys_li.iter().copied());
     self.diff_log.push(req);
     async move { Ok(out) }
   }

@@ -9,7 +9,7 @@ use crate::{
   scheme::{
     PartBound, Partition, PartitionState, PartitionStrategy, observe_bound, observe_value_li,
   },
-  value::{PartValue, ValueKind, cmp_bound_li},
+  value::{BoundValue, PartValue, ValueKind, cmp_bound_li},
 };
 
 /// Precomputed routing indexes of one level.
@@ -182,4 +182,51 @@ pub(crate) fn rebuild(
     }
   }
   Ok(index)
+}
+
+/// Collects the leaf physical tables below one partition that must be dropped.
+pub(crate) fn collect_leaf_phys_ref(part: &Partition, phys_li: &mut Vec<i64>) {
+  match &part.sub {
+    Some(sub) => {
+      for child in &sub.part_li {
+        if matches!(child.meta.state, PartitionState::Detached) {
+          continue;
+        }
+        collect_leaf_phys_ref(child, phys_li);
+      }
+    }
+    None => phys_li.push(part.meta.phys_table_id),
+  }
+}
+
+/// Whether a partition range intersects a query interval with explicit bounds.
+pub(crate) fn range_intersects(
+  part_lower: &[BoundValue],
+  part_upper: &[BoundValue],
+  query_lower: &[BoundValue],
+  query_upper: &[BoundValue],
+  upper_inclusive: bool,
+) -> bool {
+  let upper_ok = if upper_inclusive {
+    cmp_bound_li(part_lower, query_upper) != Ordering::Greater
+  } else {
+    cmp_bound_li(part_lower, query_upper) == Ordering::Less
+  };
+  // Partition uppers are exclusive, so a query lower endpoint (inclusive or
+  // not) never matches a partition that ends exactly at it.
+  let lower_ok = cmp_bound_li(query_lower, part_upper) == Ordering::Less;
+  upper_ok && lower_ok
+}
+
+/// Whether `covered_until` already reached the query end.
+pub(crate) fn covered_query(
+  covered_until: &[BoundValue],
+  query_upper: &[BoundValue],
+  upper_inclusive: bool,
+) -> bool {
+  if upper_inclusive {
+    cmp_bound_li(covered_until, query_upper) == Ordering::Greater
+  } else {
+    cmp_bound_li(covered_until, query_upper) != Ordering::Less
+  }
 }
