@@ -98,24 +98,7 @@ fn call_binary<'a>(
       let text = String::from_utf8(out).map_err(|_| Error::Json("invalid utf-8 in jsonb"))?;
       Ok(Datum::Text(ctx.alloc_text_owned(text)))
     }
-    FuncId::JsonbContains => {
-      let rhs = arg(arg_li, 1, id)?;
-      match rhs {
-        Datum::Jsonb(raw) => {
-          if let Some(needle) = JsonbRef::from_bytes(raw) {
-            return Ok(Datum::Bool(jb.contains(needle)));
-          }
-          let doc =
-            JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))?;
-          Ok(Datum::Bool(jb.contains(doc.as_ref())))
-        }
-        _ => {
-          let doc = JsonbDoc::from_json_str(as_text(rhs)?)
-            .map_err(|_| Error::Json("malformed document"))?;
-          Ok(Datum::Bool(jb.contains(doc.as_ref())))
-        }
-      }
-    }
+    FuncId::JsonbContains => eval_contains(jb, arg(arg_li, 1, id)?),
     FuncId::JsonbExists => {
       let key = as_text(arg(arg_li, 1, id)?)?;
       Ok(Datum::Bool(jb.exists_key(key)))
@@ -252,9 +235,8 @@ fn call_text<'a>(
       }
     }
     FuncId::JsonbContains => {
-      let left = parse(lhs)?;
-      let right = parse(arg(arg_li, 1, id)?)?;
-      Ok(Datum::Bool(contains(&left, &right)))
+      let left = parse_jsonb_doc(lhs)?;
+      eval_contains(left.as_ref(), arg(arg_li, 1, id)?)
     }
     FuncId::JsonbExists => {
       let value = parse(lhs)?;
@@ -293,6 +275,36 @@ fn parse(datum: Datum<'_>) -> Result<Value> {
   }
   let raw = as_text(datum)?;
   sonic_rs::from_str::<Value>(raw).map_err(|_| Error::Json("malformed document"))
+}
+
+/// Encodes one JSON operand into an owned indexed document.
+///
+/// Binary payloads are borrowed by [`eval_contains`] before this fallback, so
+/// this only receives textual JSON, including a `Jsonb` datum that carries raw
+/// text instead of the binary container.
+fn parse_jsonb_doc(datum: Datum<'_>) -> Result<JsonbDoc> {
+  match datum {
+    Datum::Jsonb(raw) => {
+      JsonbDoc::from_json_bytes(raw).map_err(|_| Error::Json("malformed document"))
+    }
+    other => {
+      JsonbDoc::from_json_str(as_text(other)?).map_err(|_| Error::Json("malformed document"))
+    }
+  }
+}
+
+/// Tests `left @> rhs` on the indexed `JsonbRef` containment path.
+///
+/// A binary right operand is borrowed in place; textual JSON is encoded once
+/// and then evaluated by the same key-sorted/indexed routine.
+fn eval_contains(left: JsonbRef<'_>, rhs: Datum<'_>) -> Result<Datum<'static>> {
+  if let Datum::Jsonb(raw) = rhs
+    && let Some(needle) = JsonbRef::from_bytes(raw)
+  {
+    return Ok(Datum::Bool(left.contains(needle)));
+  }
+  let doc = parse_jsonb_doc(rhs)?;
+  Ok(Datum::Bool(left.contains(doc.as_ref())))
 }
 
 /// Implements PostgreSQL's `jsonb || jsonb` operator.
@@ -390,31 +402,6 @@ fn navigate_path<'v>(value: &'v Value, seg_li: &[&str]) -> Option<&'v Value> {
     current = navigate(current, segment)?;
   }
   Some(current)
-}
-
-/// Whether `outer` contains `inner` (`@>`).
-fn contains(outer: &Value, inner: &Value) -> bool {
-  if let Some(object) = inner.as_object() {
-    let Some(outer_object) = outer.as_object() else {
-      return false;
-    };
-    return object.iter().all(|(key, value)| {
-      outer_object
-        .get(&key)
-        .is_some_and(|candidate| contains(candidate, value))
-    });
-  }
-  if let Some(array) = inner.as_array() {
-    let Some(outer_array) = outer.as_array() else {
-      return false;
-    };
-    return array.into_iter().all(|value| {
-      outer_array
-        .into_iter()
-        .any(|candidate| contains(candidate, value))
-    });
-  }
-  outer == inner
 }
 
 /// Whether an object key or array string element exists (`?`).

@@ -21,8 +21,17 @@ pub(crate) fn eval_unary<'a>(
   match op {
     UnaryOp::IsNull => return Ok(Datum::Bool(value.is_null())),
     UnaryOp::IsNotNull => return Ok(Datum::Bool(!value.is_null())),
-    UnaryOp::IsTrue => return Ok(Datum::Bool(matches!(value, Datum::Bool(true)))),
-    UnaryOp::IsFalse => return Ok(Datum::Bool(matches!(value, Datum::Bool(false)))),
+    UnaryOp::IsTrue | UnaryOp::IsFalse => {
+      let expected = op == UnaryOp::IsTrue;
+      return match value {
+        Datum::Null => Ok(Datum::Bool(false)),
+        Datum::Bool(flag) => Ok(Datum::Bool(flag == expected)),
+        other => Err(Error::TypeMismatch {
+          expected: "bool",
+          actual: type_name(other),
+        }),
+      };
+    }
     UnaryOp::IsUnknown => return Ok(Datum::Bool(value.is_null())),
     _ => {}
   }

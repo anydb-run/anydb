@@ -201,6 +201,40 @@ fn negation_and_absolute_saturate_under_mariadb() -> Result<(), Error> {
 }
 
 #[test]
+fn boolean_predicate_rejects_non_boolean_operand() -> Result<(), Error> {
+  let case_li = [
+    (Datum::Bool(true), UnaryOp::IsTrue, Datum::Bool(true)),
+    (Datum::Bool(false), UnaryOp::IsTrue, Datum::Bool(false)),
+    (Datum::Null, UnaryOp::IsTrue, Datum::Bool(false)),
+    (Datum::Bool(true), UnaryOp::IsFalse, Datum::Bool(false)),
+    (Datum::Bool(false), UnaryOp::IsFalse, Datum::Bool(true)),
+    (Datum::Null, UnaryOp::IsFalse, Datum::Bool(false)),
+  ];
+  for (value, op, expected) in case_li {
+    let node_li = [ExprNode::Column(0), unary(op, ExprId(0))];
+    assert_eq!(
+      eval(&node_li, &[], ExprId(1), &[value], EvalPolicy::PG)?.as_datum(),
+      expected,
+      "{op:?} {value:?}"
+    );
+  }
+  for (value, op) in [
+    (Datum::Int4(1), UnaryOp::IsTrue),
+    (Datum::Text("true"), UnaryOp::IsFalse),
+  ] {
+    let node_li = [ExprNode::Column(0), unary(op, ExprId(0))];
+    assert!(
+      matches!(
+        eval(&node_li, &[], ExprId(1), &[value], EvalPolicy::PG),
+        Err(Error::TypeMismatch { .. })
+      ),
+      "{op:?} {value:?}"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn concat_builtin_follows_the_null_policy() -> Result<(), Error> {
   let node_li = [ExprNode::Null, ExprNode::Text("a"), call(FuncId::Concat, 2)];
   let arg_li = [ExprId(0), ExprId(1)];

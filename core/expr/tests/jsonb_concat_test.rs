@@ -48,6 +48,46 @@ fn concat_flattens_against_an_array_operand() {
   }
 }
 
+/// Evaluates text JSON `left @> right` through `FuncId::JsonbContains`.
+fn contains(left: &str, right: &str) -> bool {
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall {
+      id: FuncId::JsonbContains,
+      arg_li: 0..2,
+    },
+  ];
+  let col_li = [Datum::Text(left), Datum::Text(right)];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let ir = ExprIr::new(&node_li, &arg_li);
+  let ctx = EvalCtx::new(&col_li, &[]);
+  matches!(
+    eval_row(&ir, ExprId(2), &ctx)
+      .expect("jsonb contains")
+      .into_owned(),
+    OwnedDatum::Bool(true)
+  )
+}
+
+#[test]
+fn containment_handles_scalar_numeric_and_large_array() {
+  // An array contains a scalar operand, which the old value-tree walk missed.
+  assert!(contains("[1,2]", "1"));
+  // Numbers compare by value, so the integer and decimal spellings match.
+  assert!(contains("[1]", "[1.0]"));
+  // 20 x 20 candidates exceed the naive pairwise bound while staying tiny.
+  let outer = format!(
+    "[{}]",
+    (0..20)
+      .map(|value| value.to_string())
+      .collect::<Vec<_>>()
+      .join(",")
+  );
+  assert!(contains(&outer, &outer));
+  assert!(!contains(&outer, "[20]"));
+}
+
 #[test]
 fn concat_keeps_array_and_object_pair_rule() {
   assert_eq!(concat("[1,2]", "[3]"), "[1,2,3]");
