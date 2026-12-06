@@ -14,7 +14,10 @@ use anydb_base::{DatabaseId, EngineKind, KeyBound, KeyRange, NodeId, RoleId, Ten
 use anydb_catalog::{META_STREAM_END, table_boundary, table_id_of, table_prefix_with};
 use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP};
 
-use crate::cache::TenantInvalidation;
+use crate::{
+  cache::TenantInvalidation,
+  error::{Error, Result},
+};
 
 /// Tenant metadata rows in `<prefix>_sys`.
 pub const SYS_TENANT: i64 = 16;
@@ -505,9 +508,14 @@ fn fixed_role_id(key: &[u8], offset: usize) -> Option<RoleId> {
 
 /// Reads one big-endian `u64` at `offset` with an exact eight-byte bound.
 fn read_u64(key: &[u8], offset: usize) -> Option<u64> {
-  let raw = key.get(offset..offset + ID_LEN)?;
-  let raw: [u8; ID_LEN] = raw.try_into().ok()?;
-  Some(u64::from_be_bytes(raw))
+  decode_u64_be(key.get(offset..offset + ID_LEN)?).ok()
+}
+
+/// Decodes one exact eight-byte big-endian `u64` shared by every tenant row
+/// parser and codec.
+pub(crate) fn decode_u64_be(raw: &[u8]) -> Result<u64> {
+  let raw: [u8; ID_LEN] = raw.try_into().map_err(|_| Error::CorruptValue)?;
+  Ok(u64::from_be_bytes(raw))
 }
 
 /// Physical table id encoded at the start of one record key.

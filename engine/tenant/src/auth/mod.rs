@@ -1,22 +1,21 @@
 //! Per-core tenant authentication and durable connection-lease enforcement.
 //!
-//! [`TenantPlane`] implements the shared [`EngineAuthSpi`] contract against the
-//! unified snapshot cache. A login resolves from one cache probe; a connection
-//! lease is accounted in local `ihash` counters, so neither path performs a
-//! cross-keyspace read. The async SPI methods own the `<prefix>_sys` reload and
-//! `SYS_CONN_LEASE` slice seams, so a cold login or an evicted snapshot reloads
-//! instead of being reported as an authentication failure.
+//! [`TenantPlane`] implements the shared [`anydb_engine_spi::EngineAuthSpi`]
+//! contract against the unified snapshot cache. A login resolves from one cache
+//! probe; a connection lease is accounted in local `ihash` counters, so neither
+//! path performs a cross-keyspace read. The async SPI methods own the
+//! `<prefix>_sys` reload and `SYS_CONN_LEASE` slice seams, so a cold login or an
+//! evicted snapshot reloads instead of being reported as an authentication
+//! failure.
 
-use core::{
-  cell::{Cell, RefCell},
-  result::Result as CoreResult,
-};
+mod renew;
+mod spi;
+
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, NodeId, RoleId, TenantId, TimeoutBudget,
-};
-use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
+use anydb_base::{DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, TenantId, TimeoutBudget};
+use anydb_engine_spi::{ConnLease, EngineLoginReq};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -27,21 +26,23 @@ use crate::{
   error::{Error, Result},
   flight::SingleFlight,
   key::ConnLeaseScope,
+  lease_store::LocalLeaseStore,
   lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, build_lookup},
   model::{ConnLeaseSlice, TenantSnapshot},
   quota::{
     ConnPlan, check_cap, conn_plan, decrement, effective_cap, increment, lease_scope_slot,
     lease_step,
   },
-  tikv::{ConnLeaseStore, LeaseReq, LocalLeaseStore},
+  tikv::{ConnLeaseStore, LeaseReq},
+  worker_node_id,
 };
 
 /// Bounded reload rounds under a racing invalidation.
 const RELOAD_RETRY: u32 = 3;
 /// Durable quota-slice time-to-live in PD TSO physical milliseconds.
-const LEASE_TTL_MS: u64 = 30_000;
+pub const LEASE_TTL_MS: u64 = 30_000;
 /// Remaining lifetime below which a live slice is renewed.
-const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
+pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
 /// Raw node identifier of a single-node plane.
 const LOCAL_NODE_RAW: u64 = 1;
 
@@ -62,6 +63,7 @@ pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   cache: TenantCache,
   conn_used: RefCell<HashMap<ConnLeaseScope, u32>>,
   node_quota: RefCell<HashMap<ConnLeaseScope, ConnLeaseSlice>>,
+  scope_cap: RefCell<HashMap<ConnLeaseScope, u32>>,
   now_ms: Cell<u64>,
   loader: L,
   store: S,
@@ -95,6 +97,11 @@ impl<L: TenantLoader> TenantPlane<L, LocalLeaseStore> {
 
 impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// Binds the plane to a real backend and enables durable quota slices.
+  ///
+  /// Every worker core in one process must pass its own `(node_id, owner_id)`
+  /// pair, normally derived with [`worker_node_id`]. Two cores that share a
+  /// `NodeId` write the same `SYS_CONN_LEASE` slice key, so one core can
+  /// overwrite the other's grant and delete its lease on release.
   pub fn with_store(
     cap: usize,
     loader: L,
@@ -103,6 +110,29 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     owner_id: LeaseOwnerId,
   ) -> Result<Self> {
     Self::assemble(cap, loader, store, node_id, owner_id, true)
+  }
+
+  /// Binds the plane to a backend with a per-worker identity.
+  ///
+  /// `cluster_node_id` is assigned once per compute node and `core_id` must be
+  /// unique within the process. The resulting `NodeId` keeps each worker's
+  /// quota slice isolated, exactly like [`Self::with_store`] with an explicit
+  /// per-worker identifier.
+  pub fn with_node(
+    cap: usize,
+    loader: L,
+    store: S,
+    cluster_node_id: u32,
+    core_id: u32,
+    owner_id: LeaseOwnerId,
+  ) -> Result<Self> {
+    Self::with_store(
+      cap,
+      loader,
+      store,
+      worker_node_id(cluster_node_id, core_id),
+      owner_id,
+    )
   }
 
   fn assemble(
@@ -117,6 +147,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       cache: TenantCache::new(cap)?,
       conn_used: RefCell::new(HashMap::with_capacity(cap)),
       node_quota: RefCell::new(HashMap::with_capacity(cap)),
+      scope_cap: RefCell::new(HashMap::with_capacity(cap)),
       now_ms: Cell::new(0),
       loader,
       store,
@@ -170,7 +201,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// Number of resident tenant snapshots.
   #[inline]
   pub fn cached_tenant_cnt(&self) -> usize {
-    self.cache.len()
+    self.cache.resident_cnt()
   }
 
   /// Resident snapshot of one tenant.
@@ -192,13 +223,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   }
 
   /// Installs one durable connection quota slice granted to this node.
+  ///
+  /// The slice also records the layer cap so [`Self::renew_active_lease_li`]
+  /// can re-fence it after expiry even for a database layer whose cap is only
+  /// known at login time.
   pub fn install_conn_slice(&self, slice: ConnLeaseSlice) {
+    self
+      .scope_cap
+      .borrow_mut()
+      .entry(slice.scope)
+      .or_insert(slice.granted);
     self.node_quota.borrow_mut().insert(slice.scope, slice);
-  }
-
-  /// Drops the quota slice of one scope.
-  pub fn clear_conn_slice(&self, scope: ConnLeaseScope) {
-    self.node_quota.borrow_mut().remove(&scope);
   }
 
   /// Resident durable quota slice of one scope.
@@ -453,6 +488,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         continue;
       }
       let scope = *scope;
+      self.scope_cap.borrow_mut().insert(scope, cap);
       let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
       let current = self.node_quota.borrow().get(&scope).copied();
       if let Some(slice) = current
@@ -494,88 +530,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         });
       };
       self.node_quota.borrow_mut().insert(scope, slice);
-    }
-    Ok(())
-  }
-}
-
-impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for TenantPlane<L, S> {
-  type Lookup = AuthLookup;
-
-  async fn resolve_auth(
-    &self,
-    req: &EngineLoginReq<'_>,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> CoreResult<Self::Lookup, BaseError> {
-    if abort.is_aborted() {
-      return Err(BaseError::Canceled);
-    }
-    let resolved = req.resolve();
-    if let Some(name) = resolved.tenant_name
-      && self.cache.is_absent(name)
-    {
-      return Err(Error::UnknownTenant.into());
-    }
-    match self.resolve_login(req) {
-      Ok(lookup) => Ok(lookup),
-      Err(Error::TenantNotResident) => self
-        .reload_login(req, timeout, abort)
-        .await
-        .map_err(BaseError::from),
-      Err(error) => Err(error.into()),
-    }
-  }
-
-  async fn acquire_conn_lease(
-    &self,
-    lookup: &Self::Lookup,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> CoreResult<ConnLease, BaseError> {
-    if abort.is_aborted() {
-      return Err(BaseError::Canceled);
-    }
-    match self.acquire_with_lookup(lookup, timeout, abort).await {
-      Ok(lease) => Ok(lease),
-      Err(Error::TenantNotResident) => self
-        .reload_conn(lookup, timeout, abort)
-        .await
-        .map_err(BaseError::from),
-      Err(error) => Err(error.into()),
-    }
-  }
-
-  async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
-    let scope_slot = lease_scope_slot(
-      lease.engine(),
-      lease.tenant_id(),
-      lease.db_id(),
-      lease.role_id(),
-    );
-    self.release_conn(lease)?;
-    let release_li = {
-      let used = self.conn_used.borrow();
-      let quota = self.node_quota.borrow();
-      let mut release_li = Vec::new();
-      for scope in scope_slot {
-        if !used.contains_key(&scope) && quota.contains_key(&scope) {
-          release_li.push(scope);
-        }
-      }
-      release_li
-    };
-    for scope in release_li {
-      match self
-        .store
-        .release_slice(scope, self.node_id, self.owner_id, TimeoutBudget::empty())
-        .await
-      {
-        Ok(()) | Err(Error::LeaseLost) => {
-          self.node_quota.borrow_mut().remove(&scope);
-        }
-        Err(error) => return Err(error.into()),
-      }
     }
     Ok(())
   }

@@ -8,24 +8,22 @@
 //! isolation can never both oversell the same cap. The commit itself is
 //! delegated to the single catalog transaction kernel.
 
+mod write;
+
 use core::future::Future;
-use std::{
-  cell::{Cell, RefCell},
-  time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anydb_base::{LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hio::time::sleep;
-use ihash::HashMap;
 
 use crate::{
   error::{Error, Result},
   key::{
     ConnLeaseRow, ConnLeaseScope, acl_prefix, conn_lease_fence_key, conn_lease_key,
-    conn_lease_scope_prefix, conn_lease_tenant_prefix, engine_alloc_prefix, parse_conn_lease_key,
+    conn_lease_scope_prefix, decode_u64_be, engine_alloc_prefix, parse_conn_lease_key,
     platform_binding_prefix, tenant_key, tenant_name_key, tenant_role_prefix,
   },
   lookup::TenantLoader,
@@ -98,164 +96,6 @@ pub trait ConnLeaseStore {
     scope: ConnLeaseScope,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u32>>;
-}
-
-/// Local state of one [`LocalLeaseStore`].
-#[derive(Default)]
-struct LocalState {
-  slice: HashMap<(ConnLeaseScope, NodeId), ConnLeaseSlice>,
-  fence: HashMap<ConnLeaseScope, u64>,
-}
-
-/// Single-node quota store with a deterministic logical TSO clock.
-///
-/// It mirrors every durable-store rule, including expiry and owner fencing,
-/// but never reads the local wall clock. Tests advance [`Self::set_now_ms`].
-#[derive(Default)]
-pub struct LocalLeaseStore {
-  now_ms: Cell<u64>,
-  state: RefCell<LocalState>,
-}
-
-impl LocalLeaseStore {
-  /// Creates a store whose logical clock starts at zero.
-  #[inline]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Sets the logical PD TSO physical-millisecond clock.
-  #[inline]
-  pub fn set_now_ms(&self, now_ms: u64) {
-    self.now_ms.set(now_ms);
-  }
-}
-
-impl ConnLeaseStore for LocalLeaseStore {
-  async fn now_ms(&self) -> Result<u64> {
-    Ok(self.now_ms.get())
-  }
-
-  async fn reserve_slice(
-    &self,
-    req: LeaseReq,
-    _budget: TimeoutBudget,
-  ) -> Result<Option<ConnLeaseSlice>> {
-    if req.ttl_ms == 0 {
-      return Err(Error::InvalidLeaseTtl);
-    }
-    let now_ms = self.now_ms.get();
-    let mut state = self.state.borrow_mut();
-    purge_expired(&mut state, req.scope, now_ms);
-    let mut other_live_sum = 0_u32;
-    let mut base = 0_u32;
-    for ((scope, node_id), slice) in &state.slice {
-      if *scope != req.scope || !slice.is_live(now_ms) {
-        continue;
-      }
-      if *node_id == req.node_id {
-        if slice.owner_id == req.owner_id {
-          base = slice.granted;
-        }
-        continue;
-      }
-      other_live_sum = other_live_sum.saturating_add(slice.granted);
-    }
-    let available = req.global_cap.saturating_sub(other_live_sum);
-    let want = base.saturating_add(req.max_granted.max(req.min_granted));
-    let granted = want.min(available);
-    if granted < req.min_granted {
-      return Ok(None);
-    }
-    let slice = ConnLeaseSlice {
-      scope: req.scope,
-      node_id: req.node_id,
-      owner_id: req.owner_id,
-      granted,
-      expires_at_ms: now_ms.saturating_add(req.ttl_ms),
-    };
-    state.slice.insert((req.scope, req.node_id), slice);
-    let fence = state.fence.entry(req.scope).or_insert(0);
-    *fence = fence.saturating_add(1);
-    Ok(Some(slice))
-  }
-
-  async fn renew_slice(
-    &self,
-    slice: &ConnLeaseSlice,
-    ttl_ms: u64,
-    _budget: TimeoutBudget,
-  ) -> Result<ConnLeaseSlice> {
-    if ttl_ms == 0 {
-      return Err(Error::InvalidLeaseTtl);
-    }
-    let mut state = self.state.borrow_mut();
-    let key = (slice.scope, slice.node_id);
-    let Some(current) = state.slice.get(&key).copied() else {
-      return Err(Error::LeaseLost);
-    };
-    if current.owner_id != slice.owner_id {
-      return Err(Error::LeaseLost);
-    }
-    let renewed = ConnLeaseSlice {
-      expires_at_ms: self.now_ms.get().saturating_add(ttl_ms),
-      ..current
-    };
-    state.slice.insert(key, renewed);
-    Ok(renewed)
-  }
-
-  async fn release_slice(
-    &self,
-    scope: ConnLeaseScope,
-    node_id: NodeId,
-    owner_id: LeaseOwnerId,
-    _budget: TimeoutBudget,
-  ) -> Result<()> {
-    let mut state = self.state.borrow_mut();
-    let key = (scope, node_id);
-    match state.slice.get(&key).copied() {
-      None => Ok(()),
-      Some(current) if current.owner_id == owner_id => {
-        state.slice.remove(&key);
-        Ok(())
-      }
-      Some(_) => Err(Error::LeaseLost),
-    }
-  }
-
-  async fn sweep_expired_slice(
-    &self,
-    scope: ConnLeaseScope,
-    _budget: TimeoutBudget,
-  ) -> Result<u32> {
-    let now_ms = self.now_ms.get();
-    let mut state = self.state.borrow_mut();
-    let expired_li: Vec<(ConnLeaseScope, NodeId)> = state
-      .slice
-      .iter()
-      .filter(|((row_scope, _), slice)| *row_scope == scope && !slice.is_live(now_ms))
-      .map(|(key, _)| *key)
-      .collect();
-    let count = u32::try_from(expired_li.len()).unwrap_or(u32::MAX);
-    for key in expired_li {
-      state.slice.remove(&key);
-    }
-    Ok(count)
-  }
-}
-
-/// Removes expired slices of one scope from local state.
-fn purge_expired(state: &mut LocalState, scope: ConnLeaseScope, now_ms: u64) {
-  let expired_li: Vec<(ConnLeaseScope, NodeId)> = state
-    .slice
-    .iter()
-    .filter(|((row_scope, _), slice)| *row_scope == scope && !slice.is_live(now_ms))
-    .map(|(key, _)| *key)
-    .collect();
-  for key in expired_li {
-    state.slice.remove(&key);
-  }
 }
 
 /// TiKV-backed tenant loader and quota store.
@@ -390,7 +230,7 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
     let Some(name_raw) = self.get_one(&name_key, read_ts, budget).await? else {
       return Err(Error::CorruptKey);
     };
-    if decode_id(&name_raw)? != tenant_id.get() {
+    if decode_u64_be(&name_raw)? != tenant_id.get() {
       return Err(Error::CorruptKey);
     }
     let mut row_li = vec![(main_key, main_raw), (name_key, name_raw)];
@@ -424,7 +264,7 @@ impl<B: KvClient + Clone + 'static> TenantLoader for TiKvTenantStore<B> {
     else {
       return Ok(None);
     };
-    let tenant_id = TenantId::new(decode_id(&raw)?);
+    let tenant_id = TenantId::new(decode_u64_be(&raw)?);
     self.load_at(tenant_id, Some(name), read_ts, budget).await
   }
 
@@ -435,60 +275,6 @@ impl<B: KvClient + Clone + 'static> TenantLoader for TiKvTenantStore<B> {
   ) -> Result<Option<TenantSnapshot>> {
     let read_ts = self.backend.tso().await?;
     self.load_at(tenant_id, None, read_ts, budget).await
-  }
-}
-
-impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
-  /// Writes every row of one snapshot in a single transaction.
-  pub async fn put_snapshot(
-    &self,
-    snapshot: &TenantSnapshot,
-    budget: TimeoutBudget,
-  ) -> Result<Tso> {
-    let row_li = snapshot.encode_row_li()?;
-    let Some(primary) = row_li.first().map(|(key, _)| key.clone()) else {
-      return Err(Error::CorruptKey);
-    };
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = row_li
-      .iter()
-      .map(|(key, value)| MutationEntry::put(key, value))
-      .collect();
-    let commit_ts = self.mutate(start_ts, mutation_li, &primary, budget).await?;
-    Ok(Tso::new(commit_ts))
-  }
-
-  /// Deletes every row of one tenant in a single transaction.
-  pub async fn delete_tenant(&self, tenant_id: TenantId, budget: TimeoutBudget) -> Result<()> {
-    let read_ts = self.backend.tso().await?;
-    let Some(main_raw) = self
-      .get_one(&tenant_key(tenant_id), read_ts, budget)
-      .await?
-    else {
-      return Ok(());
-    };
-    let meta_row = TenantMetaRow::decode(&main_raw)?;
-    let mut key_li = vec![
-      tenant_key(tenant_id),
-      tenant_name_key(meta_row.meta.name.as_str()),
-    ];
-    for (begin, end) in [
-      prefix_range(engine_alloc_prefix(tenant_id)),
-      prefix_range(tenant_role_prefix(tenant_id)),
-      prefix_range(acl_prefix(tenant_id)),
-      prefix_range(platform_binding_prefix(tenant_id)),
-      prefix_range(conn_lease_tenant_prefix(tenant_id)),
-    ] {
-      let pair_li = self.scan_all(begin, end, read_ts, budget).await?;
-      key_li.extend(pair_li.into_iter().map(|(key, _)| key));
-    }
-    let primary = key_li[0].clone();
-    let mutation_li = key_li
-      .iter()
-      .map(|key| MutationEntry::delete(key))
-      .collect();
-    self.mutate(read_ts, mutation_li, &primary, budget).await?;
-    Ok(())
   }
 }
 
@@ -524,7 +310,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
       let mut mutation_li = Vec::new();
       for (key, value) in pair_li {
         if key == fence_key {
-          fence = Some(decode_fence(&value)?);
+          fence = Some(decode_u64_be(&value)?);
           continue;
         }
         let Some((row_scope, row)) = parse_conn_lease_key(&key) else {
@@ -631,11 +417,14 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
         return Err(Error::LeaseLost);
       };
       let current = ConnLeaseSlice::decode(&raw)?;
-      if current.owner_id != slice.owner_id {
+      let now_ms = tso_physical_ms(start_ts);
+      // An expired slice must re-run the cross-node fence instead of being
+      // extended in place: another node may already have resold its quota.
+      if current.owner_id != slice.owner_id || !current.is_live(now_ms) {
         return Err(Error::LeaseLost);
       }
       let renewed = ConnLeaseSlice {
-        expires_at_ms: tso_physical_ms(start_ts).saturating_add(ttl_ms),
+        expires_at_ms: now_ms.saturating_add(ttl_ms),
         ..current
       };
       let mutation = MutationEntry::put(&key, &renewed.encode()?).with_assertion(Assertion::Exist);
@@ -749,17 +538,6 @@ fn check_budget(budget: &TimeoutBudget) -> Result<()> {
     return Err(Error::Timeout(kind));
   }
   Ok(())
-}
-
-/// Decodes the eight-byte fence generation.
-fn decode_fence(raw: &[u8]) -> Result<u64> {
-  decode_id(raw)
-}
-
-/// Decodes an eight-byte big-endian identifier.
-fn decode_id(raw: &[u8]) -> Result<u64> {
-  let raw: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptValue)?;
-  Ok(u64::from_be_bytes(raw))
 }
 
 /// Builds the exclusive upper bound of one prefix range.

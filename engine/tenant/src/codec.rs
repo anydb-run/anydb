@@ -7,6 +7,8 @@
 //! [`CredentialKind`] tag plus length-prefixed verifier bytes; no plaintext
 //! password form exists in the record model.
 
+use core::mem::size_of;
+
 use anydb_base::{
   AuthCredential, CredentialKind, DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope,
   TenantId, Tso,
@@ -48,24 +50,24 @@ pub(crate) fn decode_tenant(raw: &[u8]) -> Result<TenantMeta> {
 
 /// Encodes one tenant metadata row including its commit watermark.
 pub(crate) fn encode_tenant_row(row: &TenantMetaRow) -> Result<Vec<u8>> {
-  validate_name(row.meta.name.as_str())?;
-  let mut w = Writer::with_capacity(104);
-  w.u8(FORMAT);
-  write_meta(&mut w, &row.meta)?;
-  w.u64(row.commit_ts.get());
-  Ok(w.buf)
+  let mut raw = row.meta.encode()?;
+  raw.extend_from_slice(&row.commit_ts.get().to_be_bytes());
+  Ok(raw)
 }
 
 /// Decodes one tenant metadata row including its commit watermark.
 pub(crate) fn decode_tenant_row(raw: &[u8]) -> Result<TenantMetaRow> {
-  let mut r = Reader::new(raw);
-  if read_u8(&mut r)? != FORMAT {
-    return Err(Error::CorruptValue);
-  }
-  let meta = read_meta(&mut r)?;
-  let commit_ts = Tso::new(read_u64(&mut r)?);
-  expect_end(&r)?;
-  Ok(TenantMetaRow { meta, commit_ts })
+  let split = raw
+    .len()
+    .checked_sub(size_of::<u64>())
+    .ok_or(Error::CorruptValue)?;
+  let (head, tail) = raw.split_at(split);
+  let meta = TenantMeta::decode(head)?;
+  let commit_raw: [u8; 8] = tail.try_into().map_err(|_| Error::CorruptValue)?;
+  Ok(TenantMetaRow {
+    meta,
+    commit_ts: Tso::new(u64::from_be_bytes(commit_raw)),
+  })
 }
 
 /// Encodes one engine allocation row.

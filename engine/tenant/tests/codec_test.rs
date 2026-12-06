@@ -66,8 +66,14 @@ fn acl(credential: AuthCredential) -> AclRecord {
 #[test]
 fn tenant_meta_round_trip_every_policy_field() {
   let meta = tenant_meta();
+  let row = TenantMetaRow {
+    meta: meta.clone(),
+    commit_ts: Tso::ZERO,
+  };
   assert_eq!(
-    TenantMeta::decode(&meta.encode().expect("encode")).expect("decode"),
+    TenantMetaRow::decode(&row.encode().expect("encode"))
+      .expect("decode")
+      .meta,
     meta
   );
 }
@@ -89,7 +95,11 @@ fn tenant_name_rejects_empty_and_at_sign() {
   for name in ["", "app@acme"] {
     let mut meta = tenant_meta();
     meta.name = name.into();
-    assert!(matches!(meta.encode(), Err(Error::CorruptValue)));
+    let row = TenantMetaRow {
+      meta,
+      commit_ts: Tso::ZERO,
+    };
+    assert!(matches!(row.encode(), Err(Error::CorruptValue)));
   }
 }
 
@@ -194,12 +204,17 @@ fn role_value_keeps_the_credential_kind_and_length() {
 
 #[test]
 fn malformed_value_is_rejected() {
-  let raw = tenant_meta().encode().expect("encode");
-  assert!(TenantMeta::decode(&raw[..raw.len() - 1]).is_err());
+  let row = TenantMetaRow {
+    meta: tenant_meta(),
+    commit_ts: Tso::ZERO,
+  };
+  let raw = row.encode().expect("encode");
+  // Dropping one byte leaves a seven-byte commit watermark.
+  assert!(TenantMetaRow::decode(&raw[..raw.len() - 1]).is_err());
 
   let mut bad_format = raw.clone();
   bad_format[0] = 9;
-  assert!(TenantMeta::decode(&bad_format).is_err());
+  assert!(TenantMetaRow::decode(&bad_format).is_err());
 
   let mut bad_role = role(AuthCredential::ScramSha256(vec![1, 2, 3]))
     .encode()
@@ -219,10 +234,15 @@ fn enabled_engine_set_rejects_unknown_high_bit() {
     Some(EnabledEngineSet::ALL)
   );
 
-  let mut raw = tenant_meta().encode().expect("encode");
-  let last = raw.len() - 1;
-  raw[last] = 0xF0;
-  assert!(TenantMeta::decode(&raw).is_err());
+  let row = TenantMetaRow {
+    meta: tenant_meta(),
+    commit_ts: Tso::ZERO,
+  };
+  let mut raw = row.encode().expect("encode");
+  // The engine bit set sits just before the eight-byte commit watermark.
+  let engine_pos = raw.len() - 9;
+  raw[engine_pos] = 0xF0;
+  assert!(TenantMetaRow::decode(&raw).is_err());
 }
 
 fn scope_li() -> Vec<ConnLeaseScope> {

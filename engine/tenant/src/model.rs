@@ -334,13 +334,15 @@ impl AclRecord {
 }
 
 impl TenantMeta {
-  /// Encodes the tenant row.
-  pub fn encode(&self) -> Result<Vec<u8>> {
+  /// Encodes the tenant row without its commit watermark.
+  #[inline]
+  pub(crate) fn encode(&self) -> Result<Vec<u8>> {
     codec::encode_tenant(self)
   }
 
-  /// Decodes the tenant row.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
+  /// Decodes the tenant row without its commit watermark.
+  #[inline]
+  pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_tenant(raw)
   }
 }
@@ -364,33 +366,6 @@ pub struct TenantSnapshot {
 }
 
 impl TenantSnapshot {
-  /// Finds one role by engine and name.
-  #[inline]
-  pub fn role(&self, engine: EngineKind, name: &str) -> Option<&TenantRole> {
-    self
-      .role_li
-      .iter()
-      .find(|role| role.engine == engine && role.name.as_str() == name)
-  }
-
-  /// Finds one role by engine and identifier.
-  #[inline]
-  pub fn role_by_id(&self, engine: EngineKind, role_id: RoleId) -> Option<&TenantRole> {
-    self
-      .role_li
-      .iter()
-      .find(|role| role.engine == engine && role.role_id == role_id)
-  }
-
-  /// Finds the active platform binding of one engine-local role.
-  #[inline]
-  pub fn binding(&self, engine: EngineKind, role_id: RoleId) -> Option<&PlatformRoleBinding> {
-    self
-      .binding_li
-      .iter()
-      .find(|binding| binding.engine == engine && binding.role_id == role_id && binding.enabled)
-  }
-
   /// Finds the allocation of one engine.
   #[inline]
   pub fn allocation(&self, engine: EngineKind) -> Option<&EngineAllocation> {

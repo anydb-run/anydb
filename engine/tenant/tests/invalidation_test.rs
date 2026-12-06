@@ -246,9 +246,14 @@ fn negative_cache_is_cleared_by_install_and_name_invalidation() -> TestResult {
   cache.install(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
   assert!(!cache.is_absent("acme"));
 
+  // A resident name ignores `mark_absent`; once the tenant is evicted the
+  // routing name can be cached as absent again.
+  cache.mark_absent("acme");
+  assert!(!cache.is_absent("acme"));
+  cache.apply_invalidation(TenantInvalidation::tenant(TenantId::new(7), Tso::new(1)));
   cache.mark_absent("acme");
   assert!(cache.is_absent("acme"));
-  cache.apply_invalidation(TenantInvalidation::name("acme", Tso::new(1)));
+  cache.apply_invalidation(TenantInvalidation::name("acme", Tso::new(2)));
   assert!(!cache.is_absent("acme"));
   Ok(())
 }
