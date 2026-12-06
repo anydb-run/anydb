@@ -2,18 +2,18 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, OwnedDatum, TimeoutKind};
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{TableStore, encode_row};
 use hio::maybe_yield;
-use hio_sync::AbortToken;
 
 use super::{
-  BackfillJob, BackfillRange, DdlExecutor, decode_projected, is_retryable_write, read_table_at,
-  row_has_column, successor,
+  BackfillJob, BackfillRange, DdlCall, DdlExecutor, decode_projected, is_retryable_write,
+  read_table_at, row_has_column, successor,
 };
 use crate::{
   error::{Error, Result},
+  gc::range_pair,
   job::commit_mutation_li_at,
 };
 
@@ -28,18 +28,18 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     job: &BackfillJob,
     batch: u32,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
+    call: DdlCall<'_>,
     mut next_value: F,
   ) -> Result<usize>
   where
     F: FnMut(usize) -> OwnedDatum,
   {
+    let DdlCall { budget, abort } = call;
     if batch == 0 {
       return Err(Error::InvalidTable("backfill batch must be non-zero"));
     }
     let store = TableStore::new(job.table.clone(), job.handle_col)?;
-    let span = super::range_pair(&store.row_range());
+    let span = range_pair(&store.row_range());
     let mut scanned = 0_usize;
     for (task_begin, task_end) in self.backfill_task_li(&span) {
       let mut cursor = task_begin;
@@ -145,11 +145,12 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(scanned)
   }
 
-  /// Splits the backfill span along the local region cache.
+  /// Splits a logical span along the local region cache.
   ///
-  /// The returned sub-ranges must tile `[begin, end)` exactly. Any routing
-  /// failure, gap or mismatched boundary falls back to the whole span, so a
-  /// backfill can never silently skip a Region.
+  /// Every returned sub-range tiles `[begin, end)` exactly. A gap between two
+  /// routed regions is filled with the missing local segment only, so a stale
+  /// cache never re-scans the whole span; an unusable boundary falls back to
+  /// the whole span, which is still correct.
   pub(crate) fn backfill_task_li(&self, span: &BackfillRange) -> Vec<BackfillRange> {
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());
     let full = || vec![(begin.to_vec(), end.to_vec())];
@@ -160,15 +161,12 @@ impl<B: KvClient> DdlExecutor<B> {
       return full();
     }
     let mut out = Vec::with_capacity(route_li.len());
-    let mut expected_start = begin.to_vec();
+    let mut cursor = begin.to_vec();
     for route in route_li {
       let Ok(raw_start) = codec.strip_key(&route.start) else {
         return full();
       };
-      if raw_start != expected_start.as_slice() {
-        return full();
-      }
-      let logical_end = if route.end.is_empty() || route.end.as_slice() >= codec.end_key() {
+      let raw_end = if route.end.is_empty() || route.end.as_slice() >= codec.end_key() {
         end.to_vec()
       } else {
         match codec.strip_key(&route.end) {
@@ -176,18 +174,37 @@ impl<B: KvClient> DdlExecutor<B> {
           _ => return full(),
         }
       };
-      if raw_start >= logical_end.as_slice() {
+      // Fill the gap before this region locally instead of abandoning the
+      // whole split.
+      if raw_start > cursor.as_slice() {
+        let gap_end = raw_start.min(end);
+        if cursor.as_slice() < gap_end {
+          out.push((cursor.clone(), gap_end.to_vec()));
+        }
+        cursor = gap_end.to_vec();
+      }
+      let local_end = raw_end.as_slice().min(end);
+      if local_end > cursor.as_slice() {
+        out.push((cursor.clone(), local_end.to_vec()));
+        cursor = local_end.to_vec();
+      }
+    }
+    if cursor.as_slice() < end {
+      out.push((cursor, end.to_vec()));
+    }
+    if out.is_empty() {
+      return full();
+    }
+    let mut expected = begin.to_vec();
+    for (start, range_end) in &out {
+      if start.as_slice() != expected.as_slice() || start >= range_end {
         return full();
       }
-      out.push((raw_start.to_vec(), logical_end.clone()));
-      expected_start = logical_end.clone();
+      expected = range_end.clone();
     }
-    if expected_start.as_slice() != end {
+    if expected.as_slice() != end {
       return full();
     }
     out
   }
 }
-
-/// Keeps the `ColId` re-export used by callers of [`BackfillJob`].
-const _: fn(ColId) -> u32 = ColId::get;

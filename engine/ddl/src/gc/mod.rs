@@ -11,21 +11,26 @@
 use std::time::Instant;
 
 use anydb_base::{
-  KeyBound, KeyRange, LeaseOwnerId, ScopeId, TimeoutBudget, strinc, tso_physical_ms,
+  KeyBound, KeyRange, LeaseOwnerId, ScopeId, TSO_LOGICAL_BIT, TimeoutBudget, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{
-  Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li, gc_task_key,
-  gc_task_prefix, node_lease_prefix,
+  Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li, commit_mutation_li_at,
+  gc_task_key, gc_task_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
-  GcBound, GcCoordinator, GcDestroyTask, GcPd, KvClient, MutationEntry, ReadMode, ScanReq,
+  GcBound, GcCoordinator, GcDestroyTask, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq,
 };
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range};
 use anydb_tuple::{TABLE_PREFIX, decode_i64, encode_i64};
 use hio_sync::AbortToken;
 use log::warn;
 
 use crate::error::{Error, Result};
+
+mod task;
+pub use task::GcTask;
 
 /// One half-open logical range.
 pub type GcRange = (Vec<u8>, Vec<u8>);
@@ -86,176 +91,24 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
   Ok(())
 }
 
-/// Magic header for persisted `SYS_GC_TASK` rows.
-const GC_TASK_MAGIC: [u8; 4] = *b"GCTK";
-/// Current persisted `SYS_GC_TASK` format version.
-const GC_TASK_VERSION: u8 = 2;
-/// Fixed task body before the variable scope and range tail.
-const GC_TASK_FIXED_LEN: usize = 4 + 1 + 8 * 4 + 8 + 1 + 4;
 /// Fixed number of tasks read per `SYS_GC_TASK` page.
 const GC_TASK_PAGE: u32 = 256;
 
-/// Rejects a task whose ranges escape the user table namespace.
+/// Rejects a task whose ranges escape the owning physical table.
+///
+/// A cross-table range would let one orphaned task destroy a live neighbour,
+/// so every interval must stay inside `table_range(task.phys_table_id)`.
 fn validate_task(task: &GcTask) -> Result<()> {
+  let (table_start, table_end) = table_range(task.phys_table_id);
   for (start, end) in &task.range_li {
     validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?;
+    if start < &table_start || end > &table_end {
+      return Err(Error::UnsafeRange(
+        "range escapes the physical table that owns the task",
+      ));
+    }
   }
   Ok(())
-}
-
-/// One deferred range destruction task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GcTask {
-  /// Globally unique task identifier allocated from `SYS_AUTOID`.
-  pub task_id: u64,
-  /// Tenant that owned the dropped object.
-  pub tenant_id: u64,
-  /// Commit timestamp of the finalised catalog mutation, or zero while open.
-  pub drop_ts: u64,
-  /// Transaction start timestamp of the DDL that created this task.
-  pub drop_start_ts: u64,
-  /// Physical table or shared template identifier.
-  pub phys_table_id: i64,
-  /// Mode A scope that became unreachable, when applicable.
-  pub scope_id: Option<u64>,
-  /// Logical ranges to destroy.
-  pub range_li: Vec<GcRange>,
-}
-
-impl GcTask {
-  /// Builds an open task before the DDL transaction assigns its commit.
-  pub fn new(
-    task_id: u64,
-    tenant_id: u64,
-    drop_start_ts: u64,
-    phys_table_id: i64,
-    scope_id: Option<u64>,
-    range_li: Vec<GcRange>,
-  ) -> Self {
-    Self {
-      task_id,
-      tenant_id,
-      drop_ts: 0,
-      drop_start_ts,
-      phys_table_id,
-      scope_id,
-      range_li,
-    }
-  }
-
-  /// Whether the DDL transaction that created this task already committed.
-  #[inline]
-  pub const fn is_finalised(&self) -> bool {
-    self.drop_ts != 0
-  }
-
-  /// Serializes one GC task for durable storage in `SYS_GC_TASK`.
-  pub fn encode(&self) -> Result<Vec<u8>> {
-    let range_tail: usize = self
-      .range_li
-      .iter()
-      .map(|(start, end)| 8 + start.len() + end.len())
-      .sum();
-    let mut out =
-      Vec::with_capacity(GC_TASK_FIXED_LEN + usize::from(self.scope_id.is_some()) * 8 + range_tail);
-    out.extend_from_slice(&GC_TASK_MAGIC);
-    out.push(GC_TASK_VERSION);
-    out.extend_from_slice(&self.task_id.to_le_bytes());
-    out.extend_from_slice(&self.tenant_id.to_le_bytes());
-    out.extend_from_slice(&self.drop_ts.to_le_bytes());
-    out.extend_from_slice(&self.drop_start_ts.to_le_bytes());
-    out.extend_from_slice(&self.phys_table_id.to_le_bytes());
-    match self.scope_id {
-      Some(scope) => {
-        out.push(1);
-        out.extend_from_slice(&scope.to_le_bytes());
-      }
-      None => out.push(0),
-    }
-    let range_cnt =
-      u32::try_from(self.range_li.len()).map_err(|_| Error::InvalidJob("too many GC ranges"))?;
-    out.extend_from_slice(&range_cnt.to_le_bytes());
-    for (start, end) in &self.range_li {
-      let start_len =
-        u32::try_from(start.len()).map_err(|_| Error::InvalidJob("GC start key too long"))?;
-      let end_len =
-        u32::try_from(end.len()).map_err(|_| Error::InvalidJob("GC end key too long"))?;
-      out.extend_from_slice(&start_len.to_le_bytes());
-      out.extend_from_slice(start);
-      out.extend_from_slice(&end_len.to_le_bytes());
-      out.extend_from_slice(end);
-    }
-    Ok(out)
-  }
-
-  /// Decodes one persisted `SYS_GC_TASK` row.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() < 5 || raw[..4] != GC_TASK_MAGIC || raw[4] != GC_TASK_VERSION {
-      return Err(Error::InvalidJob("malformed GC task header"));
-    }
-    let mut rest = &raw[5..];
-    let take_u32 = |buf: &mut &[u8]| -> Result<u32> {
-      let word: [u8; 4] = buf
-        .get(..4)
-        .ok_or(Error::InvalidJob("truncated GC task"))?
-        .try_into()
-        .map_err(|_| Error::InvalidJob("truncated GC task"))?;
-      *buf = &buf[4..];
-      Ok(u32::from_le_bytes(word))
-    };
-    let take_u64 = |buf: &mut &[u8]| -> Result<u64> {
-      let word: [u8; 8] = buf
-        .get(..8)
-        .ok_or(Error::InvalidJob("truncated GC task"))?
-        .try_into()
-        .map_err(|_| Error::InvalidJob("truncated GC task"))?;
-      *buf = &buf[8..];
-      Ok(u64::from_le_bytes(word))
-    };
-    let task_id = take_u64(&mut rest)?;
-    let tenant_id = take_u64(&mut rest)?;
-    let drop_ts = take_u64(&mut rest)?;
-    let drop_start_ts = take_u64(&mut rest)?;
-    let phys_table_id = i64::from_le_bytes(take_u64(&mut rest)?.to_le_bytes());
-    let has_scope = *rest
-      .first()
-      .ok_or(Error::InvalidJob("truncated GC task scope"))?;
-    rest = &rest[1..];
-    let scope_id = match has_scope {
-      0 => None,
-      1 => Some(take_u64(&mut rest)?),
-      _ => return Err(Error::InvalidJob("invalid GC task scope tag")),
-    };
-    let range_cnt = take_u32(&mut rest)? as usize;
-    let mut range_li = Vec::with_capacity(range_cnt.min(64));
-    for _ in 0..range_cnt {
-      let start_len = take_u32(&mut rest)? as usize;
-      let start = rest
-        .get(..start_len)
-        .ok_or(Error::InvalidJob("truncated GC start key"))?
-        .to_vec();
-      rest = &rest[start_len..];
-      let end_len = take_u32(&mut rest)? as usize;
-      let end = rest
-        .get(..end_len)
-        .ok_or(Error::InvalidJob("truncated GC end key"))?
-        .to_vec();
-      rest = &rest[end_len..];
-      range_li.push((start, end));
-    }
-    if !rest.is_empty() {
-      return Err(Error::InvalidJob("trailing GC task bytes"));
-    }
-    Ok(Self {
-      task_id,
-      tenant_id,
-      drop_ts,
-      drop_start_ts,
-      phys_table_id,
-      scope_id,
-      range_li,
-    })
-  }
 }
 
 /// Stateless GC task queue.
@@ -321,7 +174,13 @@ impl GcQueue {
           Ok(mut task) => {
             if !task.is_finalised() {
               task.drop_ts = ts.max(task.drop_start_ts);
-              self.persist(backend, &task, budget).await?;
+              match Self::repair_at(backend, &task, ts, budget).await {
+                Ok(()) => {}
+                // Another node finalised or drained the row between the scan
+                // and the repair; never resurrect it from this stale view.
+                Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
+                Err(err) => return Err(err),
+              }
             }
             out.push(task);
           }
@@ -359,6 +218,84 @@ impl GcQueue {
     Ok(())
   }
 
+  /// Finalises one open task without resurrecting a destroyed row.
+  ///
+  /// The existence check and the write share one `start_ts`, and the write
+  /// carries `Assertion::Exist`, so a slow DDL writer whose task was already
+  /// repaired and drained by another node cannot put the row back. An already
+  /// finalised row is left untouched, which makes the call idempotent.
+  pub async fn finalise<B: KvClient>(
+    &self,
+    backend: &B,
+    task: &GcTask,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    validate_task(task)?;
+    if !task.is_finalised() {
+      return Err(Error::InvalidJob(
+        "finalising a task requires a drop timestamp",
+      ));
+    }
+    let key = gc_task_key(task.tenant_id, task.task_id);
+    let start_ts = backend.tso().await?;
+    let raw = backend
+      .get(GetReq {
+        key_li: vec![key.clone()],
+        ts: start_ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    let Some(raw) = raw else {
+      return Err(Error::InvalidJob("GC task disappeared before finalisation"));
+    };
+    let current = GcTask::decode(&raw)?;
+    if current.is_finalised() {
+      return Ok(());
+    }
+    let mut finalised = current;
+    finalised.drop_ts = task.drop_ts.max(finalised.drop_start_ts);
+    commit_mutation_li_at(
+      backend,
+      start_ts,
+      vec![MutationEntry::put(&key, &finalised.encode()?).with_assertion(Assertion::Exist)],
+      &key,
+      budget,
+      "internal_ddl",
+    )
+    .await?;
+    Ok(())
+  }
+
+  /// Finalises an open task that the caller observed at `start_ts`.
+  ///
+  /// The scan that produced `task` ran at `start_ts`, so committing at the same
+  /// timestamp validates existence and the unfinalised state in one snapshot.
+  async fn repair_at<B: KvClient>(
+    backend: &B,
+    task: &GcTask,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    validate_task(task)?;
+    let key = gc_task_key(task.tenant_id, task.task_id);
+    commit_mutation_li_at(
+      backend,
+      start_ts,
+      vec![MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::Exist)],
+      &key,
+      budget,
+      "internal_ddl",
+    )
+    .await?;
+    Ok(())
+  }
+
   /// Destroys every task whose `drop_ts` the safe point already passed.
   ///
   /// Returns the number of ranges destroyed. Open tasks are finalised from the
@@ -369,9 +306,18 @@ impl GcQueue {
     coordinator: &GcCoordinator,
     backend: &B,
     safe_point: GcBound,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
+    run: GcDrain<'_>,
   ) -> Result<usize> {
+    let GcDrain {
+      lease_held,
+      budget,
+      abort,
+    } = run;
+    // Only the core that holds `SYS_GC_LEASE` may destroy ranges; a follower
+    // reaching this path is a stale scheduler and must not touch data.
+    if !lease_held {
+      return Ok(0);
+    }
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let begin = gc_task_prefix();
     let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
@@ -412,7 +358,13 @@ impl GcQueue {
         };
         if !task.is_finalised() {
           task.drop_ts = ts.max(task.drop_start_ts);
-          self.persist(backend, &task, budget).await?;
+          match Self::repair_at(backend, &task, ts, budget).await {
+            Ok(()) => {}
+            // Another node won the repair, so this stale view must not
+            // rewrite or destroy the row again.
+            Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
+            Err(err) => return Err(err),
+          }
         }
         if !safe_point.allows_destroy(task.drop_ts) {
           continue;
@@ -430,14 +382,19 @@ impl GcQueue {
           )
           .await?;
         let key = gc_task_key(task.tenant_id, task.task_id);
-        commit_mutation_li(
+        match commit_mutation_li(
           backend,
-          vec![MutationEntry::delete(&key)],
+          vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
           &key,
           budget,
           "internal_ddl",
         )
-        .await?;
+        .await
+        {
+          Ok(_) => {}
+          Err(err) if is_cas_conflict(&err) => {}
+          Err(err) => return Err(Error::Kv(err)),
+        }
         done += task.range_li.len();
       }
       if !full_page {
@@ -488,7 +445,9 @@ impl GcQueue {
       let full_page = pair_li.len() == GC_TASK_PAGE as usize;
       for (_, raw) in pair_li {
         match NodeLease::decode(&raw) {
-          Ok(lease) if lease.is_live(now_ms) => {
+          // An idle node reports zero; treating it as a lower bound would pin
+          // the cluster safe point at zero forever.
+          Ok(lease) if lease.is_live(now_ms) && lease.oldest_active_start_ts != 0 => {
             oldest = Some(oldest.map_or(lease.oldest_active_start_ts, |cur| {
               cur.min(lease.oldest_active_start_ts)
             }));
@@ -559,28 +518,33 @@ impl GcQueue {
       budget,
       abort,
     } = run;
-    let candidate = if policy.candidate == 0 {
-      self
-        .oldest_active_start_ts(backend, budget)
-        .await?
-        .unwrap_or(0)
-    } else {
-      policy.candidate
-    };
-    // No live transaction leaves no lower bound to advance to; refuse to pin
-    // the GC safe point at zero and skip the drain of this tick.
+    // A core without the GC lease must not advance the safe point or destroy
+    // ranges; only the durable lease holder drives this tick.
+    if !policy.lease_held {
+      return Ok(0);
+    }
+    let now_ts = backend.tso().await?;
+    let oldest = self.oldest_active_start_ts(backend, budget).await?;
+    let candidate = policy.safe_point(now_ts, oldest);
+    // Early in the cluster lifetime the lifetime horizon is still zero; there
+    // is nothing safe to advance to and nothing eligible to drain.
     if candidate == 0 {
       return Ok(0);
     }
-    let safe_point = if policy.lease_held {
-      coordinator
-        .advance(pd, candidate, policy.ttl, budget, Some(abort))
-        .await?
-    } else {
-      coordinator.current_bound(pd).await?
-    };
+    let safe_point = coordinator
+      .advance(pd, candidate, policy.ttl, budget, Some(abort))
+      .await?;
     self
-      .drain(coordinator, backend, safe_point, budget, abort)
+      .drain(
+        coordinator,
+        backend,
+        safe_point,
+        GcDrain {
+          lease_held: true,
+          budget,
+          abort,
+        },
+      )
       .await
   }
 }
@@ -608,6 +572,9 @@ pub async fn persist_gc_task<B: KvClient>(
   Ok(())
 }
 
+/// Default `gc_life_time` in milliseconds: history is kept for ten minutes.
+pub const GC_LIFE_TIME_MS: u64 = 600_000;
+
 /// Inputs of one safe-point advancement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcAdvance {
@@ -619,11 +586,43 @@ pub struct GcAdvance {
   pub ttl: i64,
 }
 
+impl GcAdvance {
+  /// Safe point this tick may advance to.
+  ///
+  /// Both boundaries are TiKV TSO values. The result never exceeds
+  /// `now - gc_life_time_ms` and never exceeds the oldest live transaction
+  /// start timestamp. Idle nodes report zero and are filtered by
+  /// [`GcQueue::oldest_active_start_ts`], so a cluster without in-flight
+  /// transactions advances to the GC lifetime horizon instead of pinning the
+  /// safe point at zero. A non-zero `candidate` is only an additional upper
+  /// bound, never a way to jump ahead of the lifetime horizon.
+  pub fn safe_point(self, now_ts: u64, oldest_active_start_ts: Option<u64>) -> u64 {
+    let horizon = now_ts.saturating_sub(GC_LIFE_TIME_MS << TSO_LOGICAL_BIT);
+    let bounded = if self.candidate == 0 {
+      horizon
+    } else {
+      horizon.min(self.candidate)
+    };
+    oldest_active_start_ts.map_or(bounded, |oldest| bounded.min(oldest))
+  }
+}
+
 /// One GC advancement bound to its deadline and cancellation token.
 #[derive(Debug, Clone, Copy)]
 pub struct GcRun<'a> {
   /// Safe-point policy of this tick.
   pub policy: GcAdvance,
+  /// Deadline shared by every storage call of the tick.
+  pub budget: TimeoutBudget,
+  /// Cooperative cancellation token of the tick.
+  pub abort: &'a AbortToken,
+}
+
+/// One drain bound to its holding state, deadline and cancellation token.
+#[derive(Debug, Clone, Copy)]
+pub struct GcDrain<'a> {
+  /// Whether the caller currently holds the `SYS_GC_LEASE` lease.
+  pub lease_held: bool,
   /// Deadline shared by every storage call of the tick.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation token of the tick.

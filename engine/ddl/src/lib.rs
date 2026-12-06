@@ -7,6 +7,8 @@
 //! appends `SYS_SCHEMA_DIFF`, then waits for every live `SYS_NODE_LEASE` to
 //! report the new version before the next phase starts.
 
+use hipstr::LocalHipStr;
+
 mod error;
 mod executor;
 mod gc;
@@ -14,18 +16,17 @@ mod job;
 
 pub use error::{Error, Result};
 pub use executor::{
-  AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DdlOutcome,
-  FlashbackOutcome, FlashbackTarget, RegionFlashbackHook, ResetTableByte, SchemaValidator,
-  load_table,
+  AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DropColumnReport,
+  DropIndexReport, FlashbackOutcome, FlashbackTarget, RegionFlashbackHook, ResetTableByte,
+  SchemaValidator, load_table,
 };
 pub use gc::{
-  GcAdvance, GcQueue, GcRange, GcRun, GcTask, persist_gc_task, physical_range_li, scope_range_li,
-  table_range, validate_range,
+  GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcQueue, GcRange, GcRun, GcTask, persist_gc_task,
+  physical_range_li, scope_range_li, table_range, validate_range,
 };
-use hipstr::LocalHipStr;
 pub use job::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlJob, DdlJobState, DdlKind, DdlQueue,
-  MAX_DDL_SHARD_CNT, ShardLease, shard_of,
+  JobCheckpoint, MAX_DDL_SHARD_CNT, ShardLease, shard_of,
 };
 
 /// Metrics label of one internal DDL request; such work is not billed.

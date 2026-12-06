@@ -1,61 +1,50 @@
-//! Online `CREATE INDEX` phases, unique-key validation and failed-build cleanup.
+//! Online index lifecycle, unique-key validation and resumable backfill.
 
 use std::time::Instant;
 
 use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, TimeoutKind, tso_physical_ms};
-use anydb_catalog::{IndexMeta, IndexState, SchemaDiffKind, TableMeta, obj_key};
+use anydb_catalog::{IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key};
+use anydb_index::{Handle, IndexSpec, Maintainer, Row};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-
-/// One scanned row key/value pair.
-type RowPair = (Vec<u8>, Vec<u8>);
-use anydb_index::{Handle, IndexSpec, Maintainer, Row};
 use anydb_store::{TableStore, index_scope_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  CreateIndexReport, DdlExecutor, decode_projected, is_retryable_write, read_table_at,
-  same_index_definition, set_index_state, successor,
+  CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, decode_projected, is_retryable_write,
+  read_required, read_table_at, same_index_definition, set_index_state, successor,
 };
 use crate::{
   error::{Error, Result},
   gc::{GcTask, range_pair},
-  job::{DdlJob, DdlJobState, DdlKind, commit_mutation_li, commit_mutation_li_at},
+  job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint, ShardLease, commit_mutation_li_at},
 };
 
+/// One scanned row key/value pair.
+type RowPair = (Vec<u8>, Vec<u8>);
+
 impl<B: KvClient> DdlExecutor<B> {
-  /// Builds one secondary index online through the four forward-only phases.
+  /// Builds one secondary index online through the forward-only phases.
   pub async fn create_index(
-    &mut self,
+    &self,
     meta: &TableMeta,
     index: IndexMeta,
     handle_col: ColId,
     batch: u32,
-    budget: TimeoutBudget,
+    call: DdlCall<'_>,
   ) -> Result<CreateIndexReport> {
+    let DdlCall { budget, abort } = call;
     super::validate_table(meta)?;
     super::validate_column_li(meta)?;
-    if batch == 0 {
-      return Err(Error::InvalidTable("backfill batch must be non-zero"));
-    }
-    if let Some(existing) = meta.index(index.index_id) {
-      if existing.state.is_public() {
-        return Err(Error::InvalidTable("index already exists"));
-      }
-      if !same_index_definition(existing, &index) {
-        return Err(Error::InvalidTable(
-          "index definition differs from the in-progress build",
-        ));
-      }
-    }
-    if meta.column(handle_col).is_none() {
-      return Err(Error::InvalidTable(
-        "handle column is not part of the table",
-      ));
-    }
-    let shard = self.job_shard(meta.tenant_id.get());
+    validate_build(meta, &index, handle_col, batch)?;
+    let shard = self.queue.shard_of(meta.tenant_id.get());
+    let lease = self
+      .queue
+      .try_lease(shard, budget)
+      .await
+      .ok_or(Error::LeaseLost)?;
     let start_ts = self.backend().tso().await?;
     let raw_id = self
       .alloc
@@ -70,26 +59,43 @@ impl<B: KvClient> DdlExecutor<B> {
       meta.table_id.get(),
       DdlKind::CreateIndex,
     );
-    job.payload = index.index_id.get().to_be_bytes().to_vec();
+    job.set_checkpoint(&JobCheckpoint {
+      object_id: index.index_id.get(),
+      cursor: Vec::new(),
+      applied_n: 0,
+    })?;
     job.state = DdlJobState::Running;
-    self.put_job(&job, budget).await?;
+    self.queue.submit(&job, &lease, budget).await?;
     match self
-      .create_index_phase(meta, index.clone(), handle_col, batch, budget)
+      .run_index_job(
+        IndexBuild {
+          meta,
+          index: &index,
+          handle_col,
+          batch,
+        },
+        &mut job,
+        &lease,
+        call,
+      )
       .await
     {
       Ok(mut report) => {
         job.state = DdlJobState::Done;
-        self.archive_job(&job, budget).await?;
+        self.queue.archive(&job, &lease, budget).await?;
         report.job_id = job.job_id;
         report.shard = shard;
         Ok(report)
       }
       Err(err) => {
-        if let Err(rollback) = self.rollback_index(meta, index.index_id, budget).await {
+        if let Err(rollback) = self
+          .rollback_index(meta, index.index_id, budget, abort)
+          .await
+        {
           log::warn!("index rollback failed: {rollback}");
         }
         job.state = DdlJobState::Failed;
-        if let Err(archive) = self.archive_job(&job, budget).await {
+        if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
           log::warn!("failed DDL job could not be archived: {archive}");
         }
         Err(err)
@@ -97,41 +103,217 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
-  /// Runs the phase transitions after the job row is durable.
-  async fn create_index_phase(
+  /// Resumes one claimed `CREATE INDEX` job from its durable cursor.
+  pub async fn resume_index(
     &self,
     meta: &TableMeta,
-    index: IndexMeta,
+    job: &mut DdlJob,
     handle_col: ColId,
     batch: u32,
-    budget: TimeoutBudget,
+    call: DdlCall<'_>,
   ) -> Result<CreateIndexReport> {
+    let DdlCall { budget, abort } = call;
+    if job.kind != DdlKind::CreateIndex {
+      return Err(Error::InvalidJob("job is not a CREATE INDEX"));
+    }
+    let checkpoint = job.checkpoint()?;
+    let shard = self.queue.shard_of(job.tenant_id);
+    let lease = self
+      .queue
+      .try_lease(shard, budget)
+      .await
+      .ok_or(Error::LeaseLost)?;
+    let start_ts = self.backend().tso().await?;
+    let (current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+    let index = current
+      .index(IndexId::new(checkpoint.object_id))
+      .cloned()
+      .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?;
+    if job.state != DdlJobState::Running {
+      job.state = DdlJobState::Running;
+    }
+    match self
+      .run_index_job(
+        IndexBuild {
+          meta: &current,
+          index: &index,
+          handle_col,
+          batch,
+        },
+        job,
+        &lease,
+        call,
+      )
+      .await
+    {
+      Ok(mut report) => {
+        job.state = DdlJobState::Done;
+        self.queue.archive(job, &lease, budget).await?;
+        report.job_id = job.job_id;
+        report.shard = shard;
+        Ok(report)
+      }
+      Err(err) => {
+        if let Err(rollback) = self
+          .rollback_index(&current, index.index_id, budget, abort)
+          .await
+        {
+          log::warn!("index rollback failed: {rollback}");
+        }
+        job.state = DdlJobState::Failed;
+        if let Err(archive) = self.queue.archive(job, &lease, budget).await {
+          log::warn!("failed DDL job could not be archived: {archive}");
+        }
+        Err(err)
+      }
+    }
+  }
+
+  /// Drops one index through the reverse online states.
+  pub async fn drop_index(
+    &self,
+    meta: &TableMeta,
+    index_id: IndexId,
+    call: DdlCall<'_>,
+  ) -> Result<DropIndexReport> {
+    let DdlCall { budget, abort } = call;
+    super::validate_table(meta)?;
+    let shard = self.queue.shard_of(meta.tenant_id.get());
+    let lease = self
+      .queue
+      .try_lease(shard, budget)
+      .await
+      .ok_or(Error::LeaseLost)?;
+    let start_ts = self.backend().tso().await?;
+    let raw_id = self
+      .alloc
+      .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
+      .await?;
+    let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
+    let mut job = DdlJob::new(
+      job_id,
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      meta.table_id.get(),
+      DdlKind::DropIndex,
+    );
+    job.set_checkpoint(&JobCheckpoint {
+      object_id: index_id.get(),
+      cursor: Vec::new(),
+      applied_n: 0,
+    })?;
+    job.state = DdlJobState::Running;
+    self.queue.submit(&job, &lease, budget).await?;
+    let (commit_ts, next, gc_task_id, state_li) =
+      match self.run_drop_index(meta, index_id, budget, abort).await {
+        Ok(result) => result,
+        Err(err) => {
+          job.state = DdlJobState::Failed;
+          let _ = self.queue.archive(&job, &lease, budget).await;
+          return Err(err);
+        }
+      };
+    job.state = DdlJobState::Done;
+    self.queue.archive(&job, &lease, budget).await?;
+    Ok(DropIndexReport {
+      meta: next,
+      commit_ts,
+      job_id,
+      shard,
+      gc_task_id,
+      state_li,
+    })
+  }
+
+  /// Runs the reverse index state machine and schedules the orphaned range.
+  async fn run_drop_index(
+    &self,
+    meta: &TableMeta,
+    index_id: IndexId,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<(u64, TableMeta, Option<u64>, Vec<IndexState>)> {
+    let gc_task_id = None;
+    let mut state_li = Vec::new();
+    loop {
+      let start_ts = self.backend().tso().await?;
+      let (mut current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+      let Some(index) = current.index(index_id).cloned() else {
+        return Ok((start_ts, current, gc_task_id, state_li));
+      };
+      let next_state = match index.state {
+        IndexState::Absent => {
+          current.index_li.retain(|item| item.index_id != index_id);
+          return Ok((start_ts, current, gc_task_id, state_li));
+        }
+        IndexState::Public | IndexState::WriteReorg => IndexState::WriteOnly,
+        IndexState::WriteOnly => IndexState::DeleteOnly,
+        IndexState::DeleteOnly => IndexState::Absent,
+      };
+      if next_state != IndexState::Absent {
+        set_index_state(&mut current, index_id, next_state)?;
+        self.write_table_cas(&mut current, budget, abort).await?;
+        state_li.push(next_state);
+        continue;
+      }
+      let (commit_ts, next, task_id) = self
+        .finish_index_drop(meta, index_id, budget, abort)
+        .await?;
+      state_li.push(IndexState::Absent);
+      return Ok((commit_ts, next, task_id, state_li));
+    }
+  }
+
+  /// Runs the phase transitions of one job after its row is durable.
+  async fn run_index_job(
+    &self,
+    build: IndexBuild<'_>,
+    job: &mut DdlJob,
+    lease: &ShardLease<'_, B>,
+    call: DdlCall<'_>,
+  ) -> Result<CreateIndexReport> {
+    let IndexBuild {
+      meta,
+      index,
+      handle_col,
+      batch,
+    } = build;
+    let DdlCall { budget, abort } = call;
     let mut next = meta.clone();
     let index_id = index.index_id;
     let mut state = match next.index(index_id) {
       Some(existing) if existing.state == IndexState::Absent => {
         set_index_state(&mut next, index_id, IndexState::DeleteOnly)?;
-        self.write_table_cas(&mut next, budget).await?;
+        self.write_table_cas(&mut next, budget, abort).await?;
         IndexState::DeleteOnly
       }
       Some(existing) => existing.state,
       None => {
-        let mut fresh = index;
+        let mut fresh = index.clone();
         fresh.state = IndexState::DeleteOnly;
         next.index_li.push(fresh);
-        self.write_table_cas(&mut next, budget).await?;
+        self.write_table_cas(&mut next, budget, abort).await?;
         IndexState::DeleteOnly
       }
     };
-
+    if state == IndexState::Public {
+      return Ok(CreateIndexReport {
+        meta: next,
+        commit_ts: 0,
+        backfilled_n: 0,
+        job_id: 0,
+        shard: 0,
+      });
+    }
     if state == IndexState::DeleteOnly {
       set_index_state(&mut next, index_id, IndexState::WriteOnly)?;
-      self.write_table_cas(&mut next, budget).await?;
+      self.write_table_cas(&mut next, budget, abort).await?;
       state = IndexState::WriteOnly;
     }
     if state == IndexState::WriteOnly {
       set_index_state(&mut next, index_id, IndexState::WriteReorg)?;
-      self.write_table_cas(&mut next, budget).await?;
+      self.write_table_cas(&mut next, budget, abort).await?;
       state = IndexState::WriteReorg;
     }
     if state != IndexState::WriteReorg {
@@ -141,18 +323,26 @@ impl<B: KvClient> DdlExecutor<B> {
       .index(index_id)
       .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?
       .clone();
-    let abort = super::detached_abort();
+    let store = TableStore::new(next.clone(), handle_col)?;
+    let prefix = store.row_prefix();
+    let projection = backfill_projection(&next, &reorg_index, &store)?;
+    let spec = store.prepare_backfill(&reorg_index)?;
+    let ctx = BackfillCtx {
+      store: &store,
+      index: &reorg_index,
+      spec: &spec,
+      prefix: &prefix,
+      projection: &projection,
+    };
     let run = BackfillRun {
       batch,
       budget,
-      abort: &abort,
+      abort,
     };
-    let backfilled_n = self
-      .backfill_index(&next, &reorg_index, handle_col, run)
-      .await?;
+    let backfilled_n = self.backfill_index(ctx, job, lease, run).await?;
 
     set_index_state(&mut next, index_id, IndexState::Public)?;
-    let commit_ts = self.write_table_cas(&mut next, budget).await?;
+    let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
     Ok(CreateIndexReport {
       meta: next,
       commit_ts,
@@ -165,9 +355,9 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Backfills every row of one table into one index in bounded transactions.
   async fn backfill_index(
     &self,
-    meta: &TableMeta,
-    index: &IndexMeta,
-    handle_col: ColId,
+    ctx: BackfillCtx<'_>,
+    job: &mut DdlJob,
+    lease: &ShardLease<'_, B>,
     run: BackfillRun<'_>,
   ) -> Result<usize> {
     let BackfillRun {
@@ -175,14 +365,26 @@ impl<B: KvClient> DdlExecutor<B> {
       budget,
       abort,
     } = run;
-    let store = TableStore::new(meta.clone(), handle_col)?;
-    let prefix = store.row_prefix();
-    let projection = backfill_projection(meta, index, &store)?;
-    let spec = store.prepare_backfill(index)?;
-    let span = super::range_pair(&store.row_range());
+    let BackfillCtx {
+      store,
+      index,
+      spec,
+      prefix,
+      projection,
+    } = ctx;
+    let start_cursor = job.checkpoint()?.cursor;
+    let mut applied_n = job.checkpoint()?.applied_n;
+    let span = range_pair(&store.row_range());
     let mut scanned = 0_usize;
     for (task_begin, task_end) in self.backfill_task_li(&span) {
-      let mut cursor = task_begin;
+      let mut cursor = if start_cursor.is_empty() {
+        task_begin
+      } else {
+        start_cursor.clone().max(task_begin)
+      };
+      if !task_end.is_empty() && cursor >= task_end {
+        continue;
+      }
       let mut effective = batch;
       let mut unit_retry = 0_u8;
       loop {
@@ -215,11 +417,11 @@ impl<B: KvClient> DdlExecutor<B> {
         let mutation_li = self
           .build_index_mutation_li(
             BackfillCtx {
-              store: &store,
+              store,
               index,
-              spec: &spec,
-              prefix: &prefix,
-              projection: &projection,
+              spec,
+              prefix,
+              projection,
             },
             ts,
             &pair_li,
@@ -229,6 +431,7 @@ impl<B: KvClient> DdlExecutor<B> {
         match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {
           Ok(_) => {
             scanned = scanned.saturating_add(pair_li.len());
+            applied_n = applied_n.saturating_add(pair_li.len() as u64);
             effective = used.saturating_mul(2).min(batch);
             unit_retry = 0;
           }
@@ -249,7 +452,14 @@ impl<B: KvClient> DdlExecutor<B> {
         let Some((last, _)) = pair_li.last() else {
           break;
         };
-        cursor = successor(last);
+        let next_cursor = successor(last);
+        job.set_checkpoint(&JobCheckpoint {
+          object_id: index.index_id.get(),
+          cursor: next_cursor.clone(),
+          applied_n,
+        })?;
+        self.queue.checkpoint(job, lease, budget).await?;
+        cursor = next_cursor;
         if !task_end.is_empty() && cursor >= task_end {
           break;
         }
@@ -332,98 +542,154 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Reverses the online state machine and schedules the orphaned index range.
+  ///
+  /// The step is strictly monotonic and re-reads the descriptor on every round:
+  /// `WriteReorg -> WriteOnly -> DeleteOnly -> Absent`. Only the final
+  /// `DeleteOnly -> Absent` transition writes an open GC task, because the
+  /// range is still being maintained by DML during the earlier states.
   async fn rollback_index(
-    &mut self,
+    &self,
     meta: &TableMeta,
     index_id: IndexId,
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> Result<()> {
-    let start_ts = self.backend().tso().await?;
-    let Some((mut current, ext_li)) = read_table_at(
-      self.backend(),
-      (
-        meta.tenant_id.get(),
-        meta.db_id.get(),
-        meta.schema_id.get(),
-        meta.table_id.get(),
-      ),
-      start_ts,
-      budget,
-    )
-    .await?
-    else {
-      return Ok(());
-    };
-    let Some(index) = current.index(index_id).cloned() else {
-      return Ok(());
-    };
-    if index.state == IndexState::Absent {
-      return Ok(());
-    }
-    let index_key_id =
-      i64::try_from(index_id.get()).map_err(|_| Error::InvalidTable("index id overflows"))?;
-    let scope = current.scope_id;
-    let range = range_pair(&index_scope_range(
-      current.phys_table_id,
-      index_key_id,
-      scope,
-    ));
-    if range.0 < range.1 {
-      let task_id = self
-        .next_task_id(
-          current.tenant_id.get(),
-          current.db_id.get(),
-          start_ts,
-          budget,
-        )
-        .await?;
-      let mut task = GcTask::new(
-        task_id,
-        current.tenant_id.get(),
-        start_ts,
-        current.phys_table_id,
-        scope.map(ScopeId::get),
-        vec![range],
-      );
-      let key = anydb_catalog::gc_task_key(task.tenant_id, task.task_id);
-      let commit_ts = commit_mutation_li(
+    loop {
+      let start_ts = self.backend().tso().await?;
+      let Some((mut current, _ext_li)) = read_table_at(
         self.backend(),
-        vec![MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist)],
+        (
+          meta.tenant_id.get(),
+          meta.db_id.get(),
+          meta.schema_id.get(),
+          meta.table_id.get(),
+        ),
+        start_ts,
         budget,
       )
-      .await?;
-      task.drop_ts = commit_ts;
-      let _ = self.gc.persist(self.backend(), &task, budget).await;
-    }
-    for state in [
-      IndexState::WriteOnly,
-      IndexState::DeleteOnly,
-      IndexState::Absent,
-    ] {
-      set_index_state(&mut current, index_id, state)?;
-      let obj = obj_key(
-        current.tenant_id.get(),
-        current.db_id.get(),
-        current.schema_id.get(),
-        current.table_id.get(),
-      );
-      let ver_ts = self.backend().tso().await?;
-      let (ver, mut mutation_li) = self
-        .schema_mutation_li(&current, ver_ts, SchemaDiffKind::Alter, budget)
+      .await?
+      else {
+        return Ok(());
+      };
+      let Some(index) = current.index(index_id).cloned() else {
+        return Ok(());
+      };
+      let next_state = match index.state {
+        IndexState::Absent => return Ok(()),
+        // A public index is never produced by a failed build; leave it alone
+        // instead of destroying a usable index.
+        IndexState::Public => return Ok(()),
+        IndexState::WriteReorg => IndexState::WriteOnly,
+        IndexState::WriteOnly => IndexState::DeleteOnly,
+        IndexState::DeleteOnly => IndexState::Absent,
+      };
+      if next_state != IndexState::Absent {
+        set_index_state(&mut current, index_id, next_state)?;
+        self.write_table_cas(&mut current, budget, abort).await?;
+        continue;
+      }
+      self
+        .finish_index_drop(meta, index_id, budget, abort)
         .await?;
-      mutation_li.push(
-        MutationEntry::put(&obj, &current.encode_with_ext(self.catalog_epoch, &ext_li)?)
-          .with_assertion(Assertion::Exist),
-      );
-      commit_mutation_li_at(self.backend(), mutation_li, ver_ts, budget).await?;
-      let abort = super::detached_abort();
-      self.wait_schema_convergence(ver, budget, &abort).await?;
+      return Ok(());
     }
-    Ok(())
+  }
+
+  /// Commits the final `DeleteOnly -> Absent` transition under schema-CAS retry.
+  ///
+  /// The open GC task is written in the same transaction as the descriptor
+  /// removal, so the range is never queued while DML still maintains it.
+  async fn finish_index_drop(
+    &self,
+    meta: &TableMeta,
+    index_id: IndexId,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<(u64, TableMeta, Option<u64>)> {
+    let (commit_ts, current, task_id, ver) = self
+      .retry_schema_cas(budget, |start_ts| async move {
+        let (mut current, ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+        let Some(index) = current.index(index_id).cloned() else {
+          return Err(Error::InvalidTable(
+            "index disappeared before its final transition",
+          ));
+        };
+        if index.state != IndexState::DeleteOnly {
+          return Err(Error::InvalidTable("index left the delete-only state"));
+        }
+        let index_key_id =
+          i64::try_from(index_id.get()).map_err(|_| Error::InvalidTable("index id overflows"))?;
+        let range = range_pair(&index_scope_range(
+          current.phys_table_id,
+          index_key_id,
+          current.scope_id,
+        ));
+        current.index_li.retain(|item| item.index_id != index_id);
+        current.table_version = current.table_version.saturating_add(1);
+        let task_id = self
+          .next_task_id(
+            current.tenant_id.get(),
+            current.db_id.get(),
+            start_ts,
+            budget,
+          )
+          .await?;
+        let task = GcTask::new(
+          task_id,
+          current.tenant_id.get(),
+          start_ts,
+          current.phys_table_id,
+          current.scope_id.map(ScopeId::get),
+          vec![range],
+        );
+        let (ver, mut mutation_li) = self
+          .schema_mutation_li(&current, start_ts, SchemaDiffKind::Alter, budget)
+          .await?;
+        let obj = obj_key(
+          current.tenant_id.get(),
+          current.db_id.get(),
+          current.schema_id.get(),
+          current.table_id.get(),
+        );
+        mutation_li.push(
+          MutationEntry::put(&obj, &current.encode_with_ext(self.catalog_epoch, &ext_li)?)
+            .with_assertion(Assertion::Exist),
+        );
+        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        mutation_li
+          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
+          log::warn!(
+            "GC task {} stayed open after its DDL committed: {err}",
+            task.task_id
+          );
+        }
+        Ok((commit_ts, current, task_id, ver))
+      })
+      .await?;
+    self.wait_schema_convergence(ver, budget, abort).await?;
+    Ok((commit_ts, current, Some(task_id)))
   }
 }
 
+/// Inputs of one online index build.
+struct IndexBuild<'a> {
+  meta: &'a TableMeta,
+  index: &'a IndexMeta,
+  handle_col: ColId,
+  batch: u32,
+}
+
 /// Borrowed inputs of one backfill batch.
+struct BackfillCtx<'a> {
+  store: &'a TableStore,
+  index: &'a IndexMeta,
+  spec: &'a IndexSpec,
+  prefix: &'a [u8],
+  projection: &'a [ColId],
+}
+
 /// One bounded index backfill run: page size, deadline and cancellation.
 struct BackfillRun<'a> {
   batch: u32,
@@ -431,12 +697,32 @@ struct BackfillRun<'a> {
   abort: &'a AbortToken,
 }
 
-struct BackfillCtx<'a> {
-  store: &'a TableStore,
-  index: &'a IndexMeta,
-  spec: &'a IndexSpec,
-  prefix: &'a [u8],
-  projection: &'a [ColId],
+/// Validates one requested index build against its descriptor.
+fn validate_build(
+  meta: &TableMeta,
+  index: &IndexMeta,
+  handle_col: ColId,
+  batch: u32,
+) -> Result<()> {
+  if batch == 0 {
+    return Err(Error::InvalidTable("backfill batch must be non-zero"));
+  }
+  if let Some(existing) = meta.index(index.index_id) {
+    if existing.state.is_public() {
+      return Err(Error::InvalidTable("index already exists"));
+    }
+    if !same_index_definition(existing, index) {
+      return Err(Error::InvalidTable(
+        "index definition differs from the in-progress build",
+      ));
+    }
+  }
+  if meta.column(handle_col).is_none() {
+    return Err(Error::InvalidTable(
+      "handle column is not part of the table",
+    ));
+  }
+  Ok(())
 }
 
 /// Projection a backfill actually needs.
