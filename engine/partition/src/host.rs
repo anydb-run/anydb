@@ -137,7 +137,7 @@ pub struct UniqueProbe {
   pub exclude_row_key: Option<Vec<u8>>,
 }
 
-/// PostgreSQL row-trigger event emitted by a cross-partition move.
+/// Row-trigger event emitted by a cross-partition move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
   /// `BEFORE UPDATE` for the old row.

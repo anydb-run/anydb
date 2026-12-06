@@ -239,6 +239,40 @@ fn zero_ttl_is_rejected() -> TestResult {
 }
 
 #[test]
+fn renewal_rejects_a_non_advancing_expiry_and_fences_at_the_boundary() -> TestResult {
+  let mut host = MemHost::new();
+  let id = LeaseId {
+    tenant_id: 1,
+    db_id: 2,
+    view_id: 3,
+  };
+  host.now_ms.set(1_000);
+  let guard = block_on(acquire(
+    &mut host,
+    id,
+    7,
+    LeaseWindow { ttl_ms: 500 },
+    TimeoutBudget::empty(),
+  ))?;
+  host.now_ms.set(1_400);
+  let err = block_on(renew(&mut host, &guard, 100, TimeoutBudget::empty()))
+    .expect_err("expiry must advance");
+  assert!(matches!(err, Error::Host(_)));
+  assert_eq!(guard.lease().lease_until_ms, 1_500);
+  host.now_ms.set(1_500);
+  let err = block_on(renew(&mut host, &guard, 500, TimeoutBudget::empty()))
+    .expect_err("the expiry millisecond is already dead");
+  assert!(matches!(
+    err,
+    Error::IvmLeaseFenced {
+      view_id: 3,
+      epoch: 1
+    }
+  ));
+  Ok(())
+}
+
+#[test]
 fn lease_enforces_a_single_writer_and_fences_stale_epochs() -> TestResult {
   let mut host = MemHost::new();
   let id = LeaseId {
@@ -281,13 +315,22 @@ fn lease_enforces_a_single_writer_and_fences_stale_epochs() -> TestResult {
     TimeoutBudget::empty(),
   ))?;
   assert_eq!(guard.lease().applied_ts, 42);
-  let guard = block_on(mark_applied(
+  let err = block_on(mark_applied(
     &mut host,
     &guard,
     10,
     Vec::new(),
     TimeoutBudget::empty(),
-  ))?;
+  ))
+  .expect_err("a lagging applied_ts must be rejected");
+  assert!(matches!(
+    err,
+    Error::IvmAppliedRegress {
+      view_id: 3,
+      current: 42,
+      applied_ts: 10
+    }
+  ));
   assert_eq!(guard.lease().applied_ts, 42, "applied TSO never regresses");
 
   let stale = guard;

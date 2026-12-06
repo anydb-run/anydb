@@ -1,4 +1,4 @@
-//! Declarative partitioning and materialized views for PostgreSQL 19 on TiKV 9.
+//! Declarative partitioning and materialized views on TiKV 9.
 //!
 //! `RANGE`, `LIST`, `HASH` and nested partition trees share one directory:
 //! range routing is a binary search over ordered bounds, hash routing is one
@@ -16,7 +16,7 @@
 //! one-phase commit whenever the source and destination physical tables
 //! differ. The coordinator locks the old row, deletes it with its indexes,
 //! validates destination bounds and unique constraints, inserts the new row,
-//! and emits the PostgreSQL trigger sequence.
+//! and emits the row-trigger sequence.
 //!
 //! Materialized views refresh by an atomic `phys_table_id` swap plus one range
 //! destruction, or concurrently by a unique-key outer match applied as a
@@ -64,4 +64,6 @@ pub use scheme::{
   PartBound, PartPred, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionState, PartitionStrategy, PrunedPart, PublicationIdentity, SchemeCfg, TierPlacement,
 };
-pub use value::{BoundValue, DecimalKey, FloatKey, PartValue, ValueKind, hash_remainder};
+pub use value::{
+  BoundValue, DecimalKey, FloatKey, NullRoute, PartValue, ValueKind, hash_remainder,
+};

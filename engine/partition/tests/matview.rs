@@ -65,6 +65,10 @@ fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   assert_eq!(outcome.new_phys_table_id, 501);
   assert_eq!(view.phys_table_id, 501);
   assert!(view.populated);
+  assert_eq!(
+    view.refresh_epoch, 1,
+    "a full swap advances the durable refresh epoch"
+  );
   assert_eq!(host.swap_log.len(), 1);
   assert_eq!(host.swap_log[0].old_phys_table_id, 500);
   assert_eq!(host.swap_log[0].new_phys_table_id, 501);
@@ -246,6 +250,7 @@ fn full_refresh_populates_an_empty_view() -> TestResult {
   ))?;
   assert!(view.populated);
   assert_eq!(view.phys_table_id, 501);
+  assert_eq!(view.refresh_epoch, 1);
   assert_eq!(*host.destroyed_li.borrow(), vec![500]);
   Ok(())
 }

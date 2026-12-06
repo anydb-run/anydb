@@ -78,6 +78,10 @@ impl AppendPlan {
   }
 
   /// Streams every page to `sink` while keeping `O(window)` requests in flight.
+  ///
+  /// Each page is handed to `sink` by reference and then moved into the
+  /// aggregated per-partition outcome, so the returned [`AppendOutcome`]
+  /// carries every row without cloning.
   pub async fn execute_stream<H, F>(
     &self,
     host: &H,
@@ -87,46 +91,58 @@ impl AppendPlan {
   ) -> Result<AppendOutcome>
   where
     H: PartitionHost,
-    F: FnMut(ScanPartOutcome),
+    F: FnMut(&ScanPartOutcome),
   {
     let max_in_flight = budget.max_in_flight();
     let page_size = budget.paging_size();
+    let mut part_li = Vec::with_capacity(self.part_li.len());
     let mut window_cnt = 0_usize;
     let mut row_cnt = 0_usize;
     for window in self.window_iter(max_in_flight) {
+      let base = part_li.len();
+      part_li.extend(window.iter().map(|part| ScanPartOutcome {
+        phys_table_id: part.phys_table_id,
+        row_li: Vec::new(),
+        exhausted: false,
+      }));
       let mut pending = Vec::with_capacity(window.len());
       for part in window {
         pending.push(PageCursor::new(part.phys_table_id, template, page_size));
       }
-      while !pending.is_empty() {
-        let req_li: Vec<ScanReq> = pending
+      loop {
+        let active_li: Vec<usize> = pending
           .iter()
-          .filter(|cursor| !cursor.done)
-          .map(PageCursor::req)
+          .enumerate()
+          .filter_map(|(pos, cursor)| (!cursor.done).then_some(pos))
           .collect();
-        if req_li.is_empty() {
+        if active_li.is_empty() {
           break;
         }
+        let req_li: Vec<ScanReq> = active_li.iter().map(|&pos| pending[pos].req()).collect();
         let out_li = host.scan_window(req_li, template.budget).await?;
         window_cnt += 1;
-        if out_li.len() != pending.iter().filter(|cursor| !cursor.done).count() {
+        if out_li.len() != active_li.len() {
           return Err(Error::Host(
             "scan_window returned the wrong number of partition outcomes",
           ));
         }
-        for (cursor, outcome) in pending.iter_mut().filter(|c| !c.done).zip(out_li) {
+        for (&pos, mut outcome) in active_li.iter().zip(out_li) {
+          let cursor = &mut pending[pos];
           if outcome.phys_table_id != cursor.phys_table_id {
             return Err(Error::Host("scan outcome belongs to another partition"));
           }
           row_cnt += outcome.row_li.len();
           cursor.advance(&outcome)?;
-          sink(outcome);
+          let done = cursor.done;
+          sink(&outcome);
+          let acc = &mut part_li[base + pos];
+          acc.row_li.append(&mut outcome.row_li);
+          acc.exhausted = outcome.exhausted || done;
         }
-        pending.retain(|cursor| !cursor.done);
       }
     }
     Ok(AppendOutcome {
-      part_li: Vec::new(),
+      part_li,
       window_cnt,
       row_cnt,
     })
@@ -139,12 +155,9 @@ impl AppendPlan {
     budget: &FanoutBudget,
     template: &ScanReq,
   ) -> Result<AppendOutcome> {
-    // Pages are consumed as they arrive; this entry point only reports the
-    // counters. A caller that needs the rows uses `execute_stream`.
-    let outcome = self
+    self
       .execute_stream(host, budget, template, |_page| {})
-      .await?;
-    Ok(outcome)
+      .await
   }
 }
 
@@ -155,6 +168,7 @@ struct PageCursor {
   page_size: u32,
   cursor: Vec<u8>,
   end: Vec<u8>,
+  desc: bool,
   done: bool,
 }
 
@@ -172,12 +186,17 @@ impl PageCursor {
       .as_key()
       .map(<[u8]>::to_vec)
       .unwrap_or_default();
+    let desc = template
+      .order_col_li
+      .first()
+      .is_some_and(|col| col.order == ScanOrder::Desc);
     Self {
       phys_table_id,
       template: template.clone(),
       page_size,
       cursor,
       end,
+      desc,
       done: false,
     }
   }
@@ -201,6 +220,17 @@ impl PageCursor {
       self.done = true;
       return Ok(());
     };
+    if self.desc {
+      // A descending page consumed everything at or above `last.key`, so the
+      // next page ends there instead of advancing a lower bound.
+      let next_end = last.key.clone();
+      if next_end <= self.cursor {
+        self.done = true;
+      } else {
+        self.end = next_end;
+      }
+      return Ok(());
+    }
     let mut next = last.key.clone();
     next.push(0);
     if !self.end.is_empty() && next >= self.end {
@@ -312,6 +342,10 @@ impl OrderedAppendPlan {
     template: &KeyRange,
     budget: TimeoutBudget,
   ) -> Result<OrderedAppendOutcome> {
+    let desc = self
+      .order_col_li
+      .first()
+      .is_some_and(|col| col.order == ScanOrder::Desc);
     let mut row_li = Vec::new();
     let mut part_scanned = 0_usize;
     let mut remaining = self.limit;
@@ -324,7 +358,7 @@ impl OrderedAppendPlan {
         .as_key()
         .map(<[u8]>::to_vec)
         .unwrap_or_default();
-      let end = template
+      let mut end = template
         .end
         .as_key()
         .map(<[u8]>::to_vec)
@@ -359,14 +393,27 @@ impl OrderedAppendPlan {
         let Some(last) = outcome.row_li.last() else {
           break;
         };
-        let mut next = last.key.clone();
-        next.push(0);
+        let next_key = last.key.clone();
         row_li.extend(outcome.row_li);
         remaining -= got;
-        if outcome.exhausted || remaining == 0 || (!end.is_empty() && next >= end) {
+        if outcome.exhausted || remaining == 0 {
           break;
         }
-        cursor = next;
+        if desc {
+          // Descending pages consume keys at or above `next_key`; shrink the
+          // exclusive upper bound so the next page continues below it.
+          if next_key <= cursor {
+            break;
+          }
+          end = next_key;
+        } else {
+          let mut next = next_key;
+          next.push(0);
+          if !end.is_empty() && next >= end {
+            break;
+          }
+          cursor = next;
+        }
       }
       part_scanned += 1;
     }

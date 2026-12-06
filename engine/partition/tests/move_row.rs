@@ -108,6 +108,10 @@ fn cross_partition_move_forbids_one_pc_and_orders_triggers() -> TestResult {
   assert_eq!(host.move_log.probed_li[0].index.index_id, 8);
   assert!(host.move_log.probed_li[0].exclude_row_key.is_none());
   assert!(!host.move_log.rolled_back);
+  assert!(
+    host.move_log.released,
+    "a successful move releases its savepoint"
+  );
   Ok(())
 }
 
@@ -151,6 +155,7 @@ fn unique_conflict_rolls_back_after_delete() -> TestResult {
   .expect_err("unique conflict");
   assert!(matches!(err, Error::UniqueViolation(8)));
   assert!(host.move_log.rolled_back);
+  assert!(!host.move_log.released, "a failed move keeps the savepoint");
   Ok(())
 }
 

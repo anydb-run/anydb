@@ -4,8 +4,8 @@
 //! caller's enclosing Percolator transaction behind a savepoint, so a multi-row
 //! `UPDATE` keeps statement atomicity and an explicit `BEGIN ... ROLLBACK`
 //! keeps transaction atomicity. Uniqueness is enforced with an atomic
-//! `Assertion::NotExist` index insert, and PostgreSQL `AFTER` triggers fire
-//! only after every mutation and constraint check succeeded.
+//! `Assertion::NotExist` index insert, and deferred `AFTER` triggers fire only
+//! after every mutation and constraint check succeeded.
 
 use anydb_base::TimeoutBudget;
 use log::{debug, warn};
@@ -217,7 +217,7 @@ async fn execute_move<H: MoveHost>(
     )
     .await?;
 
-  // PostgreSQL defers AFTER triggers until the mutations succeeded.
+  // Deferred AFTER triggers run only after the mutations succeeded.
   if cross {
     fire(
       host,

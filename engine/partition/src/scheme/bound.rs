@@ -8,7 +8,7 @@ use hipstr::LocalHipStr;
 use crate::{
   error::{Error, Result},
   scheme::PartitionScheme,
-  value::{BoundValue, PartValue, ValueKind, contains, hash_remainder},
+  value::{BoundValue, NullRoute, PartValue, ValueKind, contains, hash_remainder},
 };
 
 /// Partitioning strategy of one level.
@@ -72,7 +72,12 @@ impl PartBound {
   pub fn matches(&self, key: &[PartValue]) -> bool {
     match self {
       Self::Range { lower, upper } => {
-        lower.len() == key.len() && upper.len() == key.len() && contains(lower, upper, key)
+        // A range never captures SQL NULL: it compares unknown against every
+        // concrete bound, so such a row belongs to the default partition.
+        lower.len() == key.len()
+          && upper.len() == key.len()
+          && !key.iter().any(|value| matches!(value, PartValue::Null))
+          && contains(lower, upper, key)
       }
       Self::List { value_li } => value_li.iter().any(|tuple| tuple == key),
       Self::Hash { modulus, remainder } => {
@@ -198,6 +203,8 @@ pub struct SchemeCfg {
   pub root_tier_policy: TierPolicy,
   /// Whether publication events use the root relation identity.
   pub publish_via_partition_root: bool,
+  /// Placement of `NULL` keys under a range scheme.
+  pub null_route: NullRoute,
 }
 
 impl SchemeCfg {
@@ -220,6 +227,7 @@ impl SchemeCfg {
       strategy,
       root_tier_policy: TierPolicy::HOT_ONLY,
       publish_via_partition_root: false,
+      null_route: NullRoute::Default,
     }
   }
 
@@ -246,6 +254,12 @@ impl SchemeCfg {
   /// Enables or disables root-identity publication.
   pub fn with_publish_via_partition_root(mut self, publish: bool) -> Self {
     self.publish_via_partition_root = publish;
+    self
+  }
+
+  /// Selects where a `NULL` range key is routed.
+  pub fn with_null_route(mut self, route: NullRoute) -> Self {
+    self.null_route = route;
     self
   }
 }

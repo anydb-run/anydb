@@ -6,7 +6,7 @@ use anydb_partition::{
   Result, ScanRow, SchemeCfg,
 };
 
-use super::MemHost;
+use crate::support::MemHost;
 
 /// Builds one range partition.
 pub fn range_part(name: &str, table_id: u64, phys: i64, lower: i64, upper: i64) -> Partition {

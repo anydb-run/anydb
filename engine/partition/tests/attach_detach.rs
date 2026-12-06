@@ -1,0 +1,184 @@
+//! Attach validation and detached-bound reuse in the partition directory.
+
+mod support;
+
+use core::future::Future;
+use std::error::Error as StdError;
+
+use anydb_base::{ColId, TimeoutBudget};
+use anydb_partition::{
+  BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionDirectory,
+  PartitionMeta, PartitionScheme, PartitionState, PartitionStrategy, Result as PartResult,
+  SchemeCfg, drop_partition,
+};
+use hio::MockRuntime;
+use support::MemHost;
+
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
+
+fn block_on<T>(fut: impl Future<Output = PartResult<T>>) -> PartResult<T> {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(fut)
+}
+
+fn val(value: i64) -> PartValue {
+  PartValue::Int(value)
+}
+
+fn bound(value: i64) -> BoundValue {
+  BoundValue::Value(val(value))
+}
+
+fn range_part(name: &str, table_id: u64, phys: i64, lower: i64, upper: i64) -> Partition {
+  Partition::new(
+    PartitionMeta::new(name, table_id, phys),
+    PartBound::Range {
+      lower: vec![bound(lower)],
+      upper: vec![bound(upper)],
+    },
+  )
+}
+
+fn default_part(name: &str, table_id: u64, phys: i64) -> Partition {
+  Partition::new(PartitionMeta::new(name, table_id, phys), PartBound::Default)
+}
+
+fn range_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<PartitionScheme> {
+  let mut part_li = part_li;
+  if with_default {
+    part_li.push(default_part("d", 99, 9_999));
+  }
+  PartitionScheme::new(
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::Range),
+    part_li,
+  )
+}
+
+fn list_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<PartitionScheme> {
+  let mut part_li = part_li;
+  if with_default {
+    part_li.push(default_part("d", 99, 9_999));
+  }
+  PartitionScheme::new(
+    SchemeCfg::new("root", 1, 1, vec![ColId::new(1)], PartitionStrategy::List),
+    part_li,
+  )
+}
+
+#[test]
+fn detaching_and_reattaching_the_same_bound_clears_stale_indexes() -> TestResult {
+  let mut dir =
+    PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)], true)?);
+  let mut host = MemHost::new();
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[0],
+    TimeoutBudget::empty(),
+  ))?;
+  assert_eq!(
+    dir.route(&[vec![val(5)]])?.phys_table_id,
+    9_999,
+    "the detached range falls back to the default"
+  );
+  assert!(
+    dir
+      .validate_attach(&[], &range_part("p1", 11, 101, 1, 10))
+      .is_ok(),
+    "a detached bound no longer occupies the range index"
+  );
+  block_on(dir.attach(
+    &mut host,
+    &[],
+    range_part("p1", 11, 101, 1, 10),
+    TimeoutBudget::empty(),
+  ))?;
+  assert_eq!(dir.route(&[vec![val(5)]])?.phys_table_id, 101);
+
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[1],
+    TimeoutBudget::empty(),
+  ))?;
+  assert!(
+    dir
+      .validate_attach(&[], &default_part("d2", 100, 7_777))
+      .is_ok(),
+    "a detached default frees the default slot"
+  );
+  block_on(dir.create_default(
+    &mut host,
+    &[],
+    default_part("d2", 100, 7_777),
+    TimeoutBudget::empty(),
+  ))?;
+  assert_eq!(dir.route(&[vec![val(50)]])?.phys_table_id, 7_777);
+  Ok(())
+}
+
+#[test]
+fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
+  let dir = PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)], false)?);
+  let mut pending = range_part("p9", 19, 109, 50, 60);
+  pending.meta.state = PartitionState::PendingDetach { fence_ts: 1 };
+  assert!(matches!(
+    dir.validate_attach(&[], &pending),
+    Err(PartError::NotAttached(_))
+  ));
+
+  let duplicate_list = Partition::new(
+    PartitionMeta::new("dup", 20, 200),
+    PartBound::List {
+      value_li: vec![vec![val(7)], vec![val(7)]],
+    },
+  );
+  let list_dir = PartitionDirectory::new(list_scheme(vec![], false)?);
+  assert!(matches!(
+    list_dir.validate_attach(&[], &duplicate_list),
+    Err(PartError::InvalidBound(_))
+  ));
+
+  let detached_child = PartitionScheme::new(
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    vec![Partition::new(
+      PartitionMeta {
+        state: PartitionState::Detached,
+        ..PartitionMeta::new("child", 21, 201)
+      },
+      PartBound::List {
+        value_li: vec![vec![val(1)]],
+      },
+    )],
+  )?;
+  let nested = Partition::new(
+    PartitionMeta::new("nested", 20, 200),
+    PartBound::Range {
+      lower: vec![bound(50)],
+      upper: vec![bound(60)],
+    },
+  )
+  .with_sub(detached_child);
+  assert!(matches!(
+    dir.validate_attach(&[], &nested),
+    Err(PartError::NotAttached(_))
+  ));
+
+  let empty_sub = PartitionScheme::new(
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    Vec::new(),
+  )?;
+  let nested = Partition::new(
+    PartitionMeta::new("nested", 20, 200),
+    PartBound::Range {
+      lower: vec![bound(50)],
+      upper: vec![bound(60)],
+    },
+  )
+  .with_sub(empty_sub);
+  assert!(matches!(
+    dir.validate_attach(&[], &nested),
+    Err(PartError::InvalidBound(_))
+  ));
+  Ok(())
+}

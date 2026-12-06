@@ -207,7 +207,10 @@ pub async fn renew<H: IvmHost>(
     })?;
   let lease = IvmLease::decode(&current)?;
   ensure_owner(guard, lease)?;
-  if !lease.is_live(now_ms) {
+  // The expiry is exclusive and PD time is millisecond-granular: once
+  // `now_ms` reaches it, another writer may already take over, so a renewal
+  // in the same millisecond must fence instead of extending a dead lease.
+  if now_ms >= lease.lease_until_ms {
     return Err(Error::IvmLeaseFenced {
       view_id: guard.view_id,
       epoch: guard.lease.epoch,
@@ -216,7 +219,7 @@ pub async fn renew<H: IvmHost>(
   let lease_until_ms = now_ms
     .checked_add(ttl_ms)
     .ok_or(Error::Host("IVM lease expiry overflow"))?;
-  if lease_until_ms <= lease.lease_until_ms {
+  if lease_until_ms <= lease.lease_until_ms || lease_until_ms <= now_ms {
     return Err(Error::Host("IVM lease expiry would regress"));
   }
   let next = IvmLease {
@@ -254,6 +257,15 @@ pub async fn mark_applied<H: IvmHost>(
   mutation_li: Vec<IvmMutation>,
   budget: TimeoutBudget,
 ) -> Result<IvmLeaseGuard> {
+  // A lagging batch would re-apply an older base-table delta and can only be
+  // a stale replay, so reject it before touching the host transaction.
+  if applied_ts < guard.lease.applied_ts {
+    return Err(Error::IvmAppliedRegress {
+      view_id: guard.view_id,
+      current: guard.lease.applied_ts,
+      applied_ts,
+    });
+  }
   let now_ms = host.tso_ms(budget).await?;
   let key = guard.key();
   let applied = host
