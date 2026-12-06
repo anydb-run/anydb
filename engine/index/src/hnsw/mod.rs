@@ -10,13 +10,20 @@ mod graph;
 mod kv;
 mod metric;
 
+/// Hard ceiling of the deterministic level assignment.
+///
+/// A 64-bit hash reaches zero after at most 64 divisions, so a larger
+/// configured level could never be reached and only risks a corrupt row
+/// stalling the descent loop.
+pub(crate) const MAX_LEVEL_CAP: usize = 64;
+
 pub use codec::{
   ADJACENCY_TAG, DELTA_TAG, KvHnsw, META_TAG, TOMBSTONE_TAG, VECTOR_TAG, decode_adjacency,
   decode_vector, encode_adjacency, encode_vector,
 };
 pub use graph::Hnsw;
 pub use kv::{
-  DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DeltaQueue, KvHnswIndex,
+  DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex,
   UpperLayerCache,
 };
 pub use metric::VectorMetric;

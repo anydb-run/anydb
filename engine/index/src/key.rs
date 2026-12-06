@@ -114,16 +114,17 @@ impl Handle {
 /// Decodes the handle tail of a non-unique index key.
 ///
 /// A tagged nine-byte tail is an integer handle; every other tail is a common
-/// handle in its memcomparable form.
-pub fn decode_index_tail(tail: &[u8]) -> Handle {
-  if tail.len() == INDEX_INT_HANDLE_LEN
-    && tail.first() == Some(&INT_TAG)
-    && let Ok(value) = decode_i64(&tail[1..])
-  {
-    Handle::Int(value)
-  } else {
-    Handle::Common(tail.to_vec())
+/// handle in its memcomparable form. A tail that starts with [`INT_TAG`] but
+/// has any other width is corrupt and never silently falls back to a common
+/// handle.
+pub fn decode_index_tail(tail: &[u8]) -> Result<Handle> {
+  if tail.first() == Some(&INT_TAG) {
+    if tail.len() != INDEX_INT_HANDLE_LEN {
+      return Err(Error::CorruptEntry("integer handle tail width"));
+    }
+    return Ok(Handle::Int(decode_i64(&tail[1..])?));
   }
+  Ok(Handle::Common(tail.to_vec()))
 }
 
 /// Encodes the value of a unique clustered index entry.

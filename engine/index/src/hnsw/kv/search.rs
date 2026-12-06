@@ -1,0 +1,384 @@
+//! HNSW reads: greedy descent, layer search and the streaming fallback.
+
+use core::cmp::Reverse;
+use std::{collections::BinaryHeap, rc::Rc, time::Instant};
+
+use anydb_base::{TimeoutBudget, strinc};
+use anydb_kv::{GetReq, KvClient, ReadMode};
+use hipstr::LocalHipStr;
+use ihash::{HashSet, HashSetExt};
+
+use super::{KvHnswIndex, REQUEST_SOURCE, ReadCtx, SCAN_PAGE};
+use crate::{
+  error::{Error, Result},
+  hnsw::{
+    codec::{HnswConfig, KvHnsw, decode_vector},
+    graph::level_of,
+    metric::{Candidate, ord_distance, validate_vector},
+  },
+};
+
+impl<B: KvClient> KvHnswIndex<B> {
+  /// Searches at a fresh snapshot timestamp.
+  pub async fn search(
+    &self,
+    query: &[f32],
+    k: usize,
+    ef_search: usize,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(u64, f64)>> {
+    let snapshot_ts = self.backend.tso().await?;
+    self
+      .search_at(query, k, ef_search, snapshot_ts, budget)
+      .await
+  }
+
+  /// Searches at `snapshot_ts`, loading every missing row from TiKV at that
+  /// same snapshot.
+  pub async fn search_at(
+    &self,
+    query: &[f32],
+    k: usize,
+    ef_search: usize,
+    snapshot_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(u64, f64)>> {
+    validate_vector(query)?;
+    if k == 0 {
+      return Ok(Vec::new());
+    }
+    let ctx = ReadCtx::read(snapshot_ts, budget);
+    let (config, state) = self.load_meta(ctx).await?;
+    let Some(config) = config else {
+      return Ok(Vec::new());
+    };
+    if config.dim == 0 {
+      return Ok(Vec::new());
+    }
+    if query.len() != config.dim {
+      return Err(Error::InvalidVector);
+    }
+    let ef = ef_search.max(k);
+    let mut out = Vec::new();
+    if let Some(entry) = state.entry {
+      let live = self
+        .entry_live(Some(query), entry, state.top_level, config, ctx)
+        .await?;
+      if let Some((entry, top_level)) = live {
+        let mut cur = entry;
+        let mut layer = top_level;
+        while layer > 0 {
+          cur = self.greedy_at(query, cur, layer, ctx).await?;
+          layer -= 1;
+        }
+        out = self.search_layer_at(query, cur, ef, 0, ctx).await?;
+      }
+    }
+    // A partially merged graph may yield fewer live neighbours than the
+    // caller asked for; the live vector stream is the authority of last
+    // resort, and it keeps only `k` candidates in memory.
+    if out.len() < k {
+      let fallback = self.fallback_at(query, k, ctx).await?;
+      let mut seen: HashSet<u64> = out.iter().map(|(id, _)| *id).collect();
+      for (id, dist) in fallback {
+        if seen.insert(id) {
+          out.push((id, dist));
+        }
+      }
+    }
+    out.sort_by(|left, right| ord_distance(left.1).total_cmp(&ord_distance(right.1)));
+    out.truncate(k);
+    Ok(out)
+  }
+
+  /// Greedy descent to the closest neighbor at one level.
+  ///
+  /// Each hop loads the current adjacency together with every neighbor vector
+  /// in one round trip, so moving to the best neighbor never reloads the node
+  /// it just arrived from.
+  pub(super) async fn greedy_at(
+    &self,
+    query: &[f32],
+    start: u64,
+    layer: usize,
+    ctx: ReadCtx<'_>,
+  ) -> Result<u64> {
+    let mut current = start;
+    let mut data_li = self.load_node_li(layer, &[start], ctx).await?;
+    let Some(data) = data_li.remove(&start) else {
+      return Ok(start);
+    };
+    let Some(vector) = data.vector else {
+      return Ok(start);
+    };
+    let mut current_dist = self.metric.distance(query, &vector);
+    let mut neighbor_li = data.neighbor_li.unwrap_or_default();
+    loop {
+      if neighbor_li.is_empty() {
+        return Ok(current);
+      }
+      let mut data_li = self.load_node_li(layer, &neighbor_li, ctx).await?;
+      let mut best = current;
+      let mut best_dist = current_dist;
+      for neighbor in neighbor_li.iter() {
+        let Some(data) = data_li.get(neighbor) else {
+          continue;
+        };
+        if data.tombstone {
+          continue;
+        }
+        let Some(vector) = &data.vector else {
+          continue;
+        };
+        let dist = self.metric.distance(query, vector);
+        if ord_distance(dist) < ord_distance(best_dist) {
+          best = *neighbor;
+          best_dist = dist;
+        }
+      }
+      if best == current {
+        return Ok(current);
+      }
+      let Some(data) = data_li.remove(&best) else {
+        return Ok(current);
+      };
+      current = best;
+      current_dist = best_dist;
+      neighbor_li = data.neighbor_li.unwrap_or_default();
+    }
+  }
+
+  /// Beam search at one level.
+  pub(super) async fn search_layer_at(
+    &self,
+    query: &[f32],
+    entry: u64,
+    ef: usize,
+    layer: usize,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Vec<(u64, f64)>> {
+    let mut visited = HashSet::new();
+    let mut candidate_heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
+    let mut best_heap: BinaryHeap<Candidate> = BinaryHeap::new();
+    let entry_data = self.load_node_li(layer, &[entry], ctx).await?;
+    if let Some(data) = entry_data.get(&entry)
+      && let Some(vector) = &data.vector
+    {
+      let dist = self.metric.distance(query, vector);
+      visited.insert(entry);
+      candidate_heap.push(Reverse(Candidate { dist, id: entry }));
+      if !data.tombstone {
+        best_heap.push(Candidate { dist, id: entry });
+      }
+    }
+    while let Some(Reverse(current)) = candidate_heap.pop() {
+      let worst = best_heap
+        .peek()
+        .map_or(f64::INFINITY, |item| ord_distance(item.dist));
+      if best_heap.len() >= ef && ord_distance(current.dist) > worst {
+        break;
+      }
+      let current_data = self.load_node_li(layer, &[current.id], ctx).await?;
+      let Some(data) = current_data.get(&current.id) else {
+        continue;
+      };
+      let Some(neighbor_li) = data.neighbor_li.clone() else {
+        continue;
+      };
+      let frontier: Vec<u64> = neighbor_li
+        .iter()
+        .copied()
+        .filter(|neighbor| !visited.contains(neighbor))
+        .collect();
+      if frontier.is_empty() {
+        continue;
+      }
+      for neighbor in &frontier {
+        visited.insert(*neighbor);
+      }
+      let data_li = self.load_node_li(layer, &frontier, ctx).await?;
+      for neighbor in frontier {
+        let Some(data) = data_li.get(&neighbor) else {
+          continue;
+        };
+        let Some(vector) = &data.vector else {
+          continue;
+        };
+        let dist = self.metric.distance(query, vector);
+        let worst = best_heap
+          .peek()
+          .map_or(f64::INFINITY, |item| ord_distance(item.dist));
+        if best_heap.len() < ef || ord_distance(dist) <= worst {
+          candidate_heap.push(Reverse(Candidate { dist, id: neighbor }));
+        }
+        if !data.tombstone && (best_heap.len() < ef || ord_distance(dist) < worst) {
+          best_heap.push(Candidate { dist, id: neighbor });
+          if best_heap.len() > ef {
+            best_heap.pop();
+          }
+        }
+      }
+    }
+    let mut out: Vec<(u64, f64)> = best_heap
+      .into_iter()
+      .map(|candidate| (candidate.id, candidate.dist))
+      .collect();
+    out.sort_by(|left, right| ord_distance(left.1).total_cmp(&ord_distance(right.1)));
+    Ok(out)
+  }
+
+  /// Streams every live vector and keeps the `k` closest in a bounded heap.
+  async fn fallback_at(
+    &self,
+    query: &[f32],
+    k: usize,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Vec<(u64, f64)>> {
+    let prefix = self.spec.vector_prefix()?;
+    let end = strinc(&prefix).unwrap_or_default();
+    let mut cursor = prefix.clone();
+    let mut heap: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
+    loop {
+      let pair_li = self
+        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+        .await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let exhausted = pair_li.len() < SCAN_PAGE as usize;
+      let last = pair_li.last().map(|(key, _)| key.clone());
+      let node_li: Vec<u64> = pair_li
+        .iter()
+        .map(|(key, _)| KvHnsw::node_of(&prefix, key))
+        .collect::<Result<_>>()?;
+      let mut tombstone_key_li = Vec::with_capacity(node_li.len());
+      for node in &node_li {
+        tombstone_key_li.push(self.spec.tombstone_key(*node)?);
+      }
+      let tombstone_li = self
+        .backend
+        .get(GetReq {
+          key_li: tombstone_key_li,
+          ts: ctx.ts,
+          mode: ReadMode::Leader,
+          budget: ctx.budget,
+          now: Instant::now(),
+          request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
+        })
+        .await?;
+      for ((node, (_, raw)), tombstone) in node_li.iter().zip(pair_li).zip(tombstone_li) {
+        if tombstone.is_some() {
+          continue;
+        }
+        let vector = decode_vector(&raw)?;
+        if vector.len() != query.len() {
+          continue;
+        }
+        let candidate = Candidate {
+          dist: self.metric.distance(query, &vector),
+          id: *node,
+        };
+        if heap.len() < k {
+          heap.push(candidate);
+        } else if let Some(worst) = heap.peek()
+          && candidate < *worst
+        {
+          heap.pop();
+          heap.push(candidate);
+        }
+      }
+      if exhausted {
+        break;
+      }
+      let Some(mut last) = last else {
+        break;
+      };
+      last.push(0);
+      if last <= cursor {
+        break;
+      }
+      cursor = last;
+    }
+    Ok(
+      heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|candidate| (candidate.id, candidate.dist))
+        .collect(),
+    )
+  }
+
+  /// Resolves the live entry point, migrating a tombstoned entry to its
+  /// nearest live neighbor.
+  ///
+  /// `reference` is the query vector for a search and `None` for a merge,
+  /// which falls back to the stored entry vector.
+  pub(super) async fn entry_live(
+    &self,
+    reference: Option<&[f32]>,
+    entry: u64,
+    top_level: usize,
+    config: HnswConfig,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<(u64, usize)>> {
+    let entry_level = level_of(entry, config.m, config.max_level);
+    let top = top_level.min(config.max_level).max(entry_level);
+    let data = self
+      .load_node_li(top, &[entry], ctx)
+      .await?
+      .remove(&entry)
+      .unwrap_or_default();
+    if !data.tombstone && data.vector.is_some() {
+      return Ok(Some((entry, entry_level)));
+    }
+    let reference: Option<Rc<[f32]>> = reference.map(Rc::from).or(data.vector.clone());
+    let mut best: Option<(u64, usize, f64)> = None;
+    for layer in (0..=top).rev() {
+      let neighbor_li = if layer == top {
+        data.neighbor_li.clone()
+      } else {
+        self
+          .load_node_li(layer, &[entry], ctx)
+          .await?
+          .remove(&entry)
+          .and_then(|data| data.neighbor_li)
+      };
+      let Some(neighbor_li) = neighbor_li else {
+        continue;
+      };
+      let data_li = self.load_node_li(layer, &neighbor_li, ctx).await?;
+      for neighbor in neighbor_li.iter() {
+        let Some(data) = data_li.get(neighbor) else {
+          continue;
+        };
+        if data.tombstone {
+          continue;
+        }
+        let Some(vector) = &data.vector else {
+          continue;
+        };
+        let level = level_of(*neighbor, config.m, config.max_level);
+        let dist = match &reference {
+          Some(reference) => self.metric.distance(reference, vector),
+          None => 0.0,
+        };
+        // Prefer the highest live level so one tombstoned entry cannot
+        // collapse the whole graph onto level zero; distance and the smallest
+        // identifier break ties deterministically.
+        let replace = match best {
+          None => true,
+          Some((best_id, best_level, best_dist)) => {
+            level > best_level
+              || (level == best_level
+                && (ord_distance(dist) < ord_distance(best_dist)
+                  || (ord_distance(dist) == ord_distance(best_dist) && *neighbor < best_id)))
+          }
+        };
+        if replace {
+          best = Some((*neighbor, level, dist));
+        }
+      }
+    }
+    Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
+  }
+}

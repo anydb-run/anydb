@@ -9,7 +9,7 @@
 //! strict key and enforces uniqueness across `NULL` groups.
 
 use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TenantId};
-use anydb_catalog::{IndexMeta, IndexState};
+use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{INT_TAG, NON_UNIQUE_INDEX_VALUE, decode_i64};
 
 use crate::{
@@ -48,6 +48,9 @@ pub struct IndexSpec {
   pub index_id: IndexId,
   /// Key columns, used when no expression key is present.
   pub key_col_li: Vec<ColId>,
+  /// Optional collation and operator class qualifiers aligned with
+  /// `key_col_li`; empty when every key column uses its default.
+  pub key_attr_li: Vec<IndexKeyAttr>,
   /// Non-key `INCLUDE` columns.
   pub include_col_li: Vec<ColId>,
   /// Whether the index enforces uniqueness.
@@ -77,6 +80,7 @@ impl IndexSpec {
       scope_id,
       index_id,
       key_col_li,
+      key_attr_li: Vec::new(),
       include_col_li: Vec::new(),
       unique: false,
       nulls_not_distinct: false,
@@ -110,6 +114,7 @@ impl IndexSpec {
       scope_id,
       index_id: meta.index_id,
       key_col_li: meta.key_col_li.clone(),
+      key_attr_li: meta.key_attr_li.clone(),
       include_col_li: meta.include_col_li.clone(),
       unique: meta.unique,
       nulls_not_distinct: meta.nulls_not_distinct,
@@ -166,11 +171,23 @@ impl IndexSpec {
   /// Rejects a specification the writer cannot maintain.
   pub fn validate(&self) -> Result<()> {
     validate_layout(self.phys_table_id, self.index_id, self.scope_id)?;
+    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
+      return Err(Error::InvalidSpec(
+        "index key attribute count does not match key columns",
+      ));
+    }
     match (&self.expr, self.key_col_li.is_empty()) {
       (Some(_), false) => {
         return Err(Error::InvalidSpec(
           "an index cannot mix an expression key with key columns",
         ));
+      }
+      (Some(_), true) => {
+        if !self.key_attr_li.is_empty() {
+          return Err(Error::InvalidSpec(
+            "an expression index cannot carry key attributes",
+          ));
+        }
       }
       (None, true) => return Err(Error::InvalidSpec("index has no key columns")),
       _ => {}
@@ -338,6 +355,11 @@ impl IndexSpec {
 
   /// Decodes one entry into key columns, `INCLUDE` columns and its handle.
   pub fn decode(&self, entry: &IndexEntry) -> Result<DecodedIndexEntry> {
+    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
+      return Err(Error::InvalidSpec(
+        "index key attribute count does not match key columns",
+      ));
+    }
     let prefix = self.prefix()?;
     let body = entry
       .key
@@ -349,7 +371,24 @@ impl IndexSpec {
       self.key_col_li.len()
     };
     let (key_li, tail) = decode_key_datum_li(body, key_n)?;
-    let tail_handle = (!tail.is_empty()).then(|| decode_index_tail(&tail));
+    let tail_handle = if tail.is_empty() {
+      None
+    } else {
+      let handle = decode_index_tail(&tail)?;
+      // A unique key only carries a handle tail when a NULL key column was
+      // demoted by `NULLS DISTINCT`; every other trailing handle is corrupt.
+      if self.unique
+        && (self.nulls_not_distinct
+          || !key_li
+            .iter()
+            .any(|value| matches!(value, ScalarValue::Null)))
+      {
+        return Err(Error::CorruptEntry(
+          "unique entry carries an unexpected handle tail",
+        ));
+      }
+      Some(handle)
+    };
     let has_include = !self.include_col_li.is_empty();
     let first = entry.value.first().copied();
 

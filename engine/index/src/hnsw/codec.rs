@@ -5,7 +5,10 @@ use anydb_tuple::{VectorFloat32, VectorFloat32Ref};
 
 use crate::{
   error::{Error, Result},
-  hnsw::metric::{VectorMetric, validate_vector},
+  hnsw::{
+    MAX_LEVEL_CAP,
+    metric::{VectorMetric, validate_vector},
+  },
 };
 
 /// Adjacency row marker inside an index prefix.
@@ -16,12 +19,16 @@ pub const VECTOR_TAG: u8 = b'v';
 pub const TOMBSTONE_TAG: u8 = b'd';
 /// Pending-merge queue row marker inside an index prefix.
 pub const DELTA_TAG: u8 = b'q';
-/// Graph metadata row marker inside an index prefix.
+/// Immutable index configuration row marker inside an index prefix.
 pub const META_TAG: u8 = b'm';
+/// Graph state row marker inside an index prefix.
+pub const STATE_TAG: u8 = b's';
 /// Payload of one tombstone or delta row.
 pub(crate) const MARKER_VALUE: [u8; 1] = [1];
-/// Version of the persisted graph metadata.
-const META_VERSION: u8 = 1;
+/// Version of the immutable index configuration row.
+const CONFIG_VERSION: u8 = 2;
+/// Version of the mutable graph state row.
+const STATE_VERSION: u8 = 1;
 
 /// Encodes one vector in TiKV `VectorFloat32` wire form.
 pub fn encode_vector(value: &[f32]) -> Result<Vec<u8>> {
@@ -83,59 +90,111 @@ pub fn decode_adjacency(raw: &[u8]) -> Result<Vec<u64>> {
   )
 }
 
-/// Persisted graph metadata.
+/// Immutable configuration of one persisted vector index.
+///
+/// The configuration never changes after the first write, so every node may
+/// read it without participating in the merge CAS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HnswMeta {
+pub(crate) struct HnswConfig {
   pub(crate) metric: VectorMetric,
   pub(crate) m: usize,
   pub(crate) ef_construction: usize,
   pub(crate) max_level: usize,
   pub(crate) dim: usize,
-  pub(crate) entry: Option<u64>,
-  pub(crate) top_level: usize,
-  pub(crate) node_cnt: u64,
 }
 
-impl HnswMeta {
-  /// Empty graph metadata for `metric` with the given build parameters.
-  pub(crate) fn empty(
+impl HnswConfig {
+  /// Builds a configuration with normalized build parameters.
+  pub(crate) fn new(
     metric: VectorMetric,
     m: usize,
     ef_construction: usize,
     max_level: usize,
+    dim: usize,
   ) -> Self {
+    let m = m.max(2);
     Self {
       metric,
-      m: m.max(2),
+      m,
       ef_construction: ef_construction.max(m),
-      max_level: max_level.max(1),
-      dim: 0,
-      entry: None,
-      top_level: 0,
-      node_cnt: 0,
+      max_level: max_level.clamp(1, MAX_LEVEL_CAP),
+      dim,
     }
   }
 
-  /// Encodes the metadata row.
-  pub(crate) fn encode(self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(34);
-    out.push(META_VERSION);
+  /// Encodes the configuration row.
+  pub(crate) fn encode(self) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(18);
+    out.push(CONFIG_VERSION);
     out.push(self.metric.code());
-    out.extend_from_slice(&u32::try_from(self.m).unwrap_or(u32::MAX).to_le_bytes());
-    out.extend_from_slice(
-      &u32::try_from(self.ef_construction)
-        .unwrap_or(u32::MAX)
-        .to_le_bytes(),
-    );
-    out.extend_from_slice(
-      &u32::try_from(self.max_level)
-        .unwrap_or(u32::MAX)
-        .to_le_bytes(),
-    );
-    out.extend_from_slice(&u32::try_from(self.dim).unwrap_or(u32::MAX).to_le_bytes());
+    for value in [self.m, self.ef_construction, self.max_level, self.dim] {
+      out.extend_from_slice(
+        &u32::try_from(value)
+          .map_err(|_| Error::IdOverflow)?
+          .to_le_bytes(),
+      );
+    }
+    Ok(out)
+  }
+
+  /// Decodes the configuration row.
+  pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
+    if raw.first() != Some(&CONFIG_VERSION) {
+      return Err(Error::CorruptEntry("hnsw config version"));
+    }
+    let metric = VectorMetric::from_code(
+      *raw
+        .get(1)
+        .ok_or(Error::CorruptEntry("hnsw config metric"))?,
+    )
+    .ok_or(Error::CorruptEntry("hnsw config metric"))?;
+    let field = |index: usize| -> Result<usize> {
+      let start = 2 + index * 4;
+      raw
+        .get(start..start + 4)
+        .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
+        .map(|chunk| u32::from_le_bytes(chunk) as usize)
+        .ok_or(Error::CorruptEntry("hnsw config field"))
+    };
+    let m = field(0)?;
+    let ef_construction = field(1)?;
+    let max_level = field(2)?;
+    let dim = field(3)?;
+    if m < 2 || ef_construction < m || !(1..=MAX_LEVEL_CAP).contains(&max_level) {
+      return Err(Error::CorruptEntry("hnsw config parameters"));
+    }
+    if raw.len() != 2 + 4 * 4 {
+      return Err(Error::CorruptEntry("hnsw config trailing bytes"));
+    }
+    Ok(Self {
+      metric,
+      m,
+      ef_construction,
+      max_level,
+      dim,
+    })
+  }
+}
+
+/// Mutable entry point and top level of one persisted graph.
+///
+/// Only the merge path updates this row, and it always commits it with an
+/// optimistic conflict check over the snapshot it read, so concurrent merges
+/// never lose an entry migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HnswState {
+  pub(crate) entry: Option<u64>,
+  pub(crate) top_level: usize,
+}
+
+impl HnswState {
+  /// Encodes the mutable state row.
+  pub(crate) fn encode(self) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(14);
+    out.push(STATE_VERSION);
     out.extend_from_slice(
       &u32::try_from(self.top_level)
-        .unwrap_or(u32::MAX)
+        .map_err(|_| Error::IdOverflow)?
         .to_le_bytes(),
     );
     match self.entry {
@@ -145,70 +204,36 @@ impl HnswMeta {
       }
       None => out.push(0),
     }
-    out.extend_from_slice(&self.node_cnt.to_le_bytes());
-    out
+    Ok(out)
   }
 
-  /// Decodes the metadata row.
+  /// Decodes the mutable state row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.first() != Some(&META_VERSION) {
-      return Err(Error::CorruptEntry("hnsw metadata version"));
+    if raw.first() != Some(&STATE_VERSION) {
+      return Err(Error::CorruptEntry("hnsw state version"));
     }
-    let metric = VectorMetric::from_code(
-      *raw
-        .get(1)
-        .ok_or(Error::CorruptEntry("hnsw metadata metric"))?,
-    )
-    .ok_or(Error::CorruptEntry("hnsw metadata metric"))?;
-    let field = |index: usize| -> Result<u32> {
-      let start = 2 + index * 4;
-      raw
-        .get(start..start + 4)
-        .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
-        .map(u32::from_le_bytes)
-        .ok_or(Error::CorruptEntry("hnsw metadata field"))
-    };
-    let m = field(0)? as usize;
-    let ef_construction = field(1)? as usize;
-    let max_level = field(2)? as usize;
-    let dim = field(3)? as usize;
-    let top_level = field(4)? as usize;
-    let mut pos = 2 + 5 * 4;
-    let present = *raw
-      .get(pos)
-      .ok_or(Error::CorruptEntry("hnsw metadata entry"))?;
-    pos += 1;
-    let entry = match present {
-      0 => None,
+    let top_level = raw
+      .get(1..5)
+      .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
+      .map(|chunk| u32::from_le_bytes(chunk) as usize)
+      .ok_or(Error::CorruptEntry("hnsw state top level"))?;
+    let present = *raw.get(5).ok_or(Error::CorruptEntry("hnsw state entry"))?;
+    let (entry, len) = match present {
+      0 => (None, 6),
       1 => {
-        let raw_entry = raw
-          .get(pos..pos + 8)
+        let entry = raw
+          .get(6..14)
           .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
           .map(u64::from_be_bytes)
-          .ok_or(Error::CorruptEntry("hnsw metadata entry"))?;
-        pos += 8;
-        Some(raw_entry)
+          .ok_or(Error::CorruptEntry("hnsw state entry"))?;
+        (Some(entry), 14)
       }
-      _ => return Err(Error::CorruptEntry("hnsw metadata entry flag")),
+      _ => return Err(Error::CorruptEntry("hnsw state entry flag")),
     };
-    let node_cnt = raw
-      .get(pos..pos + 8)
-      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
-      .map(u64::from_le_bytes)
-      .ok_or(Error::CorruptEntry("hnsw metadata node count"))?;
-    if raw.len() != pos + 8 {
-      return Err(Error::CorruptEntry("hnsw metadata trailing bytes"));
+    if raw.len() != len {
+      return Err(Error::CorruptEntry("hnsw state trailing bytes"));
     }
-    Ok(Self {
-      metric,
-      m,
-      ef_construction,
-      max_level,
-      dim,
-      entry,
-      top_level,
-      node_cnt,
-    })
+    Ok(Self { entry, top_level })
   }
 }
 
@@ -253,6 +278,13 @@ impl KvHnsw {
   pub fn meta_key(&self) -> Result<Vec<u8>> {
     let mut key = self.base_prefix()?;
     key.push(META_TAG);
+    Ok(key)
+  }
+
+  /// Key of the mutable graph state row.
+  pub fn state_key(&self) -> Result<Vec<u8>> {
+    let mut key = self.base_prefix()?;
+    key.push(STATE_TAG);
     Ok(key)
   }
 
@@ -335,21 +367,5 @@ impl KvHnsw {
       .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
       .map(u64::from_be_bytes)
       .ok_or(Error::CorruptEntry("hnsw row node width"))
-  }
-
-  /// Extracts `(level, node)` from an adjacency row key.
-  pub(crate) fn adjacency_of(prefix: &[u8], key: &[u8]) -> Result<(u8, u64)> {
-    let tail = key
-      .strip_prefix(prefix)
-      .ok_or(Error::CorruptEntry("adjacency row outside its prefix"))?;
-    let level = *tail
-      .first()
-      .ok_or(Error::CorruptEntry("adjacency row level"))?;
-    let node = tail
-      .get(1..9)
-      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
-      .map(u64::from_be_bytes)
-      .ok_or(Error::CorruptEntry("adjacency row node width"))?;
-    Ok((level, node))
   }
 }

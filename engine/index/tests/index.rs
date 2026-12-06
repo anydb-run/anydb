@@ -3,17 +3,17 @@
 use std::error;
 
 use anydb_base::{
-  ColId, Datum, IndexId, KeyBound, OwnedDatum, ScopeId, SqlType, TenantId, TimeoutBudget,
+  ColId, Datum, IndexId, KeyBound, OwnedDatum, ScopeId, SqlType, TenantId, TimeoutBudget, strinc,
 };
-use anydb_catalog::{IndexMeta, IndexState};
+use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
-  DeltaQueue, Error, Handle, Hnsw, IndexSpec, KvHnsw, KvHnswIndex, KvMutation, Maintainer, Row,
-  ScalarValue, VectorMetric, admin_check_index, compile_expr, decode_adjacency,
+  Error, Handle, Hnsw, IndexEntry, IndexSpec, KvHnsw, KvHnswIndex, KvMutation, Maintainer, Row,
+  ScalarValue, VectorMetric, admin_check_index, compile_expr, decode_adjacency, decode_index_tail,
   decode_unique_value, decode_vector, encode_adjacency, encode_expr, encode_unique_value,
   encode_vector, is_tikv_index_wire, supports_tikv_index_pushdown_type_li, write_reorg_batch,
 };
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_kv::{KvError, MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -44,13 +44,20 @@ fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
     cluster.set_one_pc(true);
     let codec = cluster.codec("anydb")?;
     let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let spec = IndexSpec::new(
+      TenantId::new(1),
+      1024,
+      None,
+      IndexId::new(7),
+      vec![ColId::new(1)],
+    );
     let mutation_li = vec![
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-b".to_vec(), b"b".to_vec()),
     ];
     let start_ts = cluster.tso_one();
     let written =
-      write_reorg_batch(&kv, start_ts, &mutation_li, false, TimeoutBudget::empty()).await?;
+      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     assert_eq!(written, 2);
     assert_eq!(cluster.commit_call_cnt(), 0);
     assert_eq!(cluster.prewrite_call_cnt(), 1);
@@ -417,7 +424,7 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
     assert_eq!(mutation_li.len(), row_li.len());
     let start_ts = cluster.tso_one();
     let written =
-      write_reorg_batch(&kv, start_ts, &mutation_li, false, TimeoutBudget::empty()).await?;
+      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     assert_eq!(written, row_li.len());
 
     let range = spec.range()?;
@@ -462,7 +469,7 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
 }
 
 #[test]
-fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
+fn kv_hnsw_scope_isolation_and_vector_wire_roundtrip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let left = KvHnsw {
@@ -477,6 +484,8 @@ fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
     };
     assert_ne!(left.adjacency_key(0, 9)?, right.adjacency_key(0, 9)?);
     assert_ne!(left.tombstone_key(9)?, right.tombstone_key(9)?);
+    assert_ne!(left.meta_key()?, right.meta_key()?);
+    assert_ne!(left.state_key()?, right.state_key()?);
     let range = left.adjacency_range(0)?;
     let foreign = right.adjacency_key(0, 9)?;
     match (&range.begin, &range.end) {
@@ -494,12 +503,6 @@ fn kv_hnsw_scope_isolation_vector_wire_and_delta_queue() -> TestResult {
       decode_adjacency(&encode_adjacency(&neighbor_li))?,
       neighbor_li
     );
-
-    let mut queue = DeltaQueue::new(left);
-    queue.enqueue(1);
-    queue.enqueue(2);
-    assert_eq!(queue.take_batch(1), vec![1]);
-    assert_eq!(queue.len(), 1);
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -790,23 +793,43 @@ fn backfill_batch_rejects_duplicate_and_unique_conflicts() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let plain = IndexSpec::new(
+      TenantId::new(1),
+      1024,
+      None,
+      IndexId::new(7),
+      vec![ColId::new(1)],
+    );
+    let unique = plain.clone().with_unique(true);
     let duplicate_li = vec![
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-a".to_vec(), b"b".to_vec()),
     ];
     let start_ts = cluster.tso_one();
+    let err = write_reorg_batch(
+      &kv,
+      start_ts,
+      &duplicate_li,
+      &unique,
+      TimeoutBudget::empty(),
+    )
+    .await
+    .err()
+    .ok_or(Error::InvalidSpec("duplicate key was accepted"))?;
+    assert!(matches!(&err, Error::UniqueViolation(_)));
+    assert_eq!(err.sqlstate(), anydb_base::SQLSTATE_UNIQUE_VIOLATION);
     assert!(
-      write_reorg_batch(&kv, start_ts, &duplicate_li, false, TimeoutBudget::empty())
+      write_reorg_batch(&kv, start_ts, &duplicate_li, &plain, TimeoutBudget::empty())
         .await
         .is_err()
     );
 
     let first_li = vec![KvMutation::put(b"idx-b".to_vec(), b"b".to_vec())];
-    write_reorg_batch(&kv, start_ts, &first_li, false, TimeoutBudget::empty()).await?;
+    write_reorg_batch(&kv, start_ts, &first_li, &plain, TimeoutBudget::empty()).await?;
     let second_li = vec![KvMutation::put(b"idx-b".to_vec(), b"c".to_vec())];
     let later_ts = cluster.tso_one();
     assert!(
-      write_reorg_batch(&kv, later_ts, &second_li, true, TimeoutBudget::empty())
+      write_reorg_batch(&kv, later_ts, &second_li, &unique, TimeoutBudget::empty())
         .await
         .is_err()
     );
@@ -912,5 +935,308 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     &[SqlType::Int8]
   ));
   assert!(!supports_tikv_index_pushdown_type_li(&meta_empty, &[]));
+  Ok(())
+}
+
+/// Reads the persisted entry point from the mutable state row.
+fn state_entry_at(
+  cluster: &MockCluster,
+  codec: &anydb_kv::KeyspaceCodec,
+  spec: &KvHnsw,
+  ts: u64,
+) -> StateResult<Option<u64>> {
+  let key = codec.pack_key(&spec.state_key()?);
+  let Some(raw) = cluster.get_value(&key, ts) else {
+    return Ok(None);
+  };
+  if raw.get(5) != Some(&1) {
+    return Ok(None);
+  }
+  let bytes: [u8; 8] = raw
+    .get(6..14)
+    .and_then(|slice| slice.try_into().ok())
+    .ok_or(Error::CorruptEntry("state row entry width"))?;
+  Ok(Some(u64::from_be_bytes(bytes)))
+}
+
+type StateResult<T> = Result<T, Error>;
+
+#[test]
+fn hnsw_flush_merges_in_batches_and_keeps_graph_searchable() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(21),
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 64)?;
+    for node in 0..5_u64 {
+      let offset = node as f32 * 0.01;
+      index
+        .put_node(node, &[offset, offset], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    assert_eq!(index.flush_delta(2, TimeoutBudget::empty()).await?, 2);
+    assert_eq!(index.flush_delta(2, TimeoutBudget::empty()).await?, 2);
+    assert_eq!(index.flush_delta(2, TimeoutBudget::empty()).await?, 1);
+    assert_eq!(index.flush_delta(2, TimeoutBudget::empty()).await?, 0);
+    let found = index
+      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(found.len(), 3);
+    assert_eq!(found.first().map(|(id, _)| *id), Some(0));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(22),
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
+    for node in 7..11_u64 {
+      let offset = (node - 7) as f32 * 0.01;
+      index
+        .put_node(node, &[offset, offset], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 4);
+    let ts = cluster.tso_one();
+    assert_eq!(state_entry_at(&cluster, &codec, &spec, ts)?, Some(7));
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.vector_key(7)?), ts)
+        .is_some()
+    );
+
+    index.mark_tombstone(7, TimeoutBudget::empty()).await?;
+    let ts = cluster.tso_one();
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.tombstone_key(7)?), ts)
+        .is_some()
+    );
+    assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 1);
+    let ts = cluster.tso_one();
+
+    let base = spec.base_prefix()?;
+    let end = strinc(&base).ok_or(Error::CorruptEntry("scope has no upper bound"))?;
+    let packed = codec.pack_range(&base, &end);
+    let pair_li = cluster.scan_range(&packed.start, &packed.end, ts, 1_000);
+    let node_bytes = 7_u64.to_be_bytes();
+    let leftover = pair_li.iter().any(|(physical, _)| {
+      codec
+        .strip_key(physical)
+        .is_ok_and(|logical| logical.ends_with(&node_bytes))
+    });
+    assert!(!leftover, "tombstoned node rows were not cleaned");
+
+    let entry = state_entry_at(&cluster, &codec, &spec, ts)?;
+    assert_ne!(entry, Some(7));
+    assert!(entry.is_some(), "entry was not migrated to a live node");
+
+    let found = index
+      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(!found.iter().any(|(id, _)| *id == 7));
+    assert!(!found.is_empty());
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hnsw_independent_writers_share_state_without_losing_the_entry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(23),
+      scope_id: None,
+    };
+    let mut left = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      32,
+    )?;
+    let mut right = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      32,
+    )?;
+    left
+      .put_node(1, &[0.0, 0.0], &[], TimeoutBudget::empty())
+      .await?;
+    left.enqueue(1, TimeoutBudget::empty()).await?;
+    assert_eq!(left.flush_delta(8, TimeoutBudget::empty()).await?, 1);
+    let entry = state_entry_at(&cluster, &codec, &spec, cluster.tso_one())?;
+    assert_eq!(entry, Some(1));
+
+    // A second writer persists a vector without touching the mutable state row.
+    right
+      .put_node(2, &[1.0, 1.0], &[], TimeoutBudget::empty())
+      .await?;
+    assert_eq!(
+      state_entry_at(&cluster, &codec, &spec, cluster.tso_one())?,
+      entry
+    );
+    right.enqueue(2, TimeoutBudget::empty()).await?;
+    assert_eq!(right.flush_delta(8, TimeoutBudget::empty()).await?, 1);
+
+    let found = right
+      .search(&[0.0, 0.0], 2, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(found.iter().any(|(id, _)| *id == 1));
+    assert!(found.iter().any(|(id, _)| *id == 2));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn decode_index_tail_rejects_truncated_int_tag() -> TestResult {
+  assert!(decode_index_tail(&[0x03, 1, 2]).is_err());
+  let int_tail = Handle::Int(7).encode_index_tail();
+  assert_eq!(int_tail.len(), 9);
+  assert_eq!(decode_index_tail(&int_tail)?, Handle::Int(7));
+  assert_eq!(
+    decode_index_tail(b"common-handle")?,
+    Handle::Common(b"common-handle".to_vec())
+  );
+  Ok(())
+}
+
+#[test]
+fn unique_decode_rejects_handle_tail_without_a_null_key() -> TestResult {
+  let spec = unique_spec(false);
+  let base = row(b"pk", 9, "x");
+  let entry = spec.entry(&base, &Handle::Int(9))?.ok_or("missing entry")?;
+  let mut corrupt = IndexEntry {
+    key: entry.key.clone(),
+    value: entry.value.clone(),
+  };
+  corrupt.key.push(0x03);
+  corrupt.key.extend_from_slice(&9_i64.to_be_bytes());
+  assert!(spec.decode(&corrupt).is_err());
+
+  let not_distinct = unique_spec(true);
+  let null_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
+  let entry = not_distinct
+    .entry(&null_row, &Handle::Int(1))?
+    .ok_or("missing null entry")?;
+  let mut corrupt = IndexEntry {
+    key: entry.key,
+    value: entry.value,
+  };
+  corrupt.key.push(0x03);
+  corrupt.key.extend_from_slice(&1_i64.to_be_bytes());
+  assert!(not_distinct.decode(&corrupt).is_err());
+  Ok(())
+}
+
+#[test]
+fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
+  let mut meta = IndexMeta::new(IndexId::new(3), "attr", 16_384, vec![ColId::new(1)]);
+  meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
+  let spec = IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None)?;
+  assert_eq!(spec.key_attr_li.len(), 1);
+  assert_eq!(spec.key_attr_li[0].collation.as_str(), "c");
+
+  meta.key_attr_li = vec![IndexKeyAttr::new("c", ""), IndexKeyAttr::new("d", "")];
+  assert!(
+    IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None).is_err(),
+    "misaligned key attributes were accepted"
+  );
+
+  let mut expr_meta = IndexMeta::new(IndexId::new(4), "expr", 16_384, Vec::new());
+  expr_meta.expr_raw = Some(vec![0x58, 0x45]);
+  expr_meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
+  let expr_node = [
+    ExprNode::Column(0),
+    ExprNode::Int8(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let expr = compile_expr(
+    &encode_expr(&expr_node, &[], ExprId(2))?,
+    vec![ColId::new(1)],
+  )?;
+  assert!(
+    IndexSpec::from_meta(TenantId::new(1), 1024, None, &expr_meta, None, Some(expr)).is_err(),
+    "expression index accepted key attributes"
+  );
+  Ok(())
+}
+
+#[test]
+fn admin_check_flags_duplicate_stored_entries() -> TestResult {
+  let spec = unique_spec(false);
+  let base = row(b"a", 7, "x");
+  let entry = spec.entry(&base, &Handle::Int(1))?.ok_or("missing entry")?;
+  let entry_li = vec![
+    (entry.key.clone(), entry.value.clone()),
+    (entry.key, entry.value),
+  ];
+  let row_li = vec![(base, Handle::Int(1))];
+  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  assert_eq!(report.mismatch_n, 1);
+  assert!(!report.is_clean());
+  Ok(())
+}
+
+#[test]
+fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(24),
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
+    for node in 0..2_u64 {
+      let offset = node as f32 * 0.01;
+      index
+        .put_node(node, &[offset, offset], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    cluster.inject_prewrite_conflict();
+    let err = index.flush_delta(8, TimeoutBudget::empty()).await;
+    assert!(matches!(err, Err(Error::Kv(KvError::Conflict))));
+
+    // The conflict rolled the batch back, so the queue still drains on retry.
+    assert_eq!(index.flush_delta(8, TimeoutBudget::empty()).await?, 2);
+    let found = index
+      .search(&[0.0, 0.0], 2, 8, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(found.len(), 2);
+    Ok::<(), Error>(())
+  })?;
   Ok(())
 }
