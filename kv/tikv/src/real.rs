@@ -7,7 +7,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceId, TimeoutBudget};
+use anydb_base::{KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{
   AdaptiveWindow, FlowError, RetryBackoff, RetryCfg, RetryClass, RetryFailure, run_with_retry,
 };
@@ -26,6 +26,7 @@ use crate::{
     HeartbeatReq, KvClient, KvIdentity, PairLi, PessimisticReq, PessimisticResp, PrewriteReq,
     PrewriteResp, ResolveLockReq, RollbackReq, Route, ScanReq, ValueLi,
   },
+  cdc::GrpcCdcSource,
   copr::{CoprBatch, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, decode_select},
   error::{KvError, KvResult, LockedKey},
   keyspace::{ContextCfg, KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
@@ -37,7 +38,7 @@ use crate::{
   },
   sched::copr_class,
   transport::{TiKvTransport, is_conn_gone},
-  txn::{MutOp, MutationEntry, ReadMode},
+  txn::{MutOp, MutationEntry, ReadMode, TiKvTxn, TxnCfg},
   usage::RpcUsage,
 };
 
@@ -231,6 +232,7 @@ impl<'a> KvRoute<'a> {
 pub struct TiKvClient {
   transport: TiKvTransport,
   keyspace: KeyspaceCodec,
+  slot: Option<KeyspaceSlot>,
   usage: Rc<Cell<RpcUsage>>,
 }
 
@@ -245,8 +247,22 @@ impl TiKvClient {
     Self {
       transport,
       keyspace,
+      slot: None,
       usage: Rc::new(Cell::new(RpcUsage::default())),
     }
+  }
+
+  /// Binds this client to one logical keyspace slot.
+  #[inline]
+  pub fn with_slot(mut self, slot: Option<KeyspaceSlot>) -> Self {
+    self.slot = slot;
+    self
+  }
+
+  /// Logical engine/system slot bound to this client, when registered.
+  #[inline]
+  pub const fn slot(&self) -> Option<KeyspaceSlot> {
+    self.slot
   }
 
   /// Shared single-core transport backing this client.
@@ -331,6 +347,30 @@ impl TiKvClient {
   ) -> KvResult<Self> {
     let transport = TiKvTransport::connect(addr, cluster_id, cfg).await?;
     Ok(Self::from_transport(transport, keyspace))
+  }
+
+  /// Starts a transaction bound to this client's keyspace.
+  pub async fn begin_txn(&self, cfg: TxnCfg, budget: TimeoutBudget) -> KvResult<TiKvTxn> {
+    TiKvTxn::begin(self.clone(), cfg, budget).await
+  }
+
+  /// Starts a transaction bound to this client's keyspace at an explicit `start_ts`.
+  pub async fn begin_txn_at(
+    &self,
+    cfg: TxnCfg,
+    budget: TimeoutBudget,
+    start_ts: u64,
+  ) -> KvResult<TiKvTxn> {
+    TiKvTxn::begin_at(self.clone(), cfg, budget, start_ts).await
+  }
+
+  /// Opens a multiplexed `EventFeedV2` source over this client's shared transport.
+  ///
+  /// Every engine keyspace (`_sys`, `_pg`, `_mariadb`, `_oracle`, `_valkey`)
+  /// reuses the same HTTP/2 channel and PD cluster identity, so subscribing to
+  /// five keyspaces costs one connection instead of five.
+  pub fn cdc_source(&self) -> GrpcCdcSource {
+    GrpcCdcSource::new(self.grpc_channel(), self.cluster_id()).with_kv(self.clone())
   }
 
   /// Sends one KV command through the target store's `BatchCmdMux`.
@@ -2308,6 +2348,16 @@ impl KvClient for TiKvClient {
   }
 
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    if req.single_page {
+      let [task] = req.task_li.as_slice() else {
+        return Err(KvError::Coprocessor(
+          "single-page coprocessor request requires exactly one task",
+        ));
+      };
+      let mut out = empty_copr_batch(&req);
+      self.run_single_page(&req, task, &mut out).await?;
+      return Ok(out);
+    }
     let batch = !req.single_region && req.task_li.len() > 1;
     if batch && req.paging_size > 0 {
       // Paged tasks must stay single-region: TiKV cannot page a batch task.
@@ -3100,6 +3150,136 @@ impl TiKvClient {
     Ok(())
   }
 
+  /// Runs exactly one coprocessor page of one region.
+  ///
+  /// Region errors go through the full retry matrix and a blocking lock is
+  /// resolved before the page is replayed, but the cursor never advances past
+  /// one page. The covered range is reported through [`CoprBatch::next_range`]
+  /// so a stream can continue the same region on demand.
+  async fn run_single_page(
+    &self,
+    req: &CoprReq,
+    task: &CoprTask,
+    out: &mut CoprBatch,
+  ) -> KvResult<()> {
+    let cursor = task.range.start.clone();
+    loop {
+      let meta = self.region_for_async(&cursor).await?;
+      let region_end = clamp_region_end(&meta.end_key, &task.range.end);
+      let window = self.window(meta.store_id);
+      let at = Instant::now();
+      let permit = window
+        .acquire_permit(req.budget, at, None)
+        .await
+        .map_err(KvError::from)?;
+      let mut ctx = self.context(
+        &meta,
+        req.budget,
+        at,
+        ReadRoute::read(req.read_mode, req.start_ts),
+      )?;
+      ctx.busy_threshold_ms = req.busy_threshold_ms;
+      ctx.not_fill_cache = req.not_fill_cache;
+      ctx.request_source = req.request_source.to_string();
+      let call = coprocessor::Request {
+        context: Some(ctx),
+        tp: req.req_type,
+        data: req.dag_data.clone(),
+        range_li: vec![coprocessor::KeyRange {
+          start: cursor.clone(),
+          end: region_end.clone(),
+        }],
+        is_cache_enabled: req.is_cache_enabled,
+        cache_if_match_version: req.cache_if_match_version,
+        start_ts: req.start_ts,
+        schema_ver: 0,
+        is_trace_enabled: false,
+        paging_size: req.paging_size,
+        task_li: Vec::new(),
+        connection_id: 0,
+        connection_alias: String::new(),
+      };
+      let (resp, effective_meta) = self
+        .retry_copr(
+          &meta,
+          &call,
+          ReadRoute::read(req.read_mode, req.start_ts),
+          req.budget,
+          at,
+        )
+        .await?;
+      if resp.latest_bucket_version != 0 {
+        self
+          .transport
+          .cache()
+          .borrow_mut()
+          .set_bucket_version(effective_meta.id, resp.latest_bucket_version);
+      }
+      // A split moved the cursor into the right sibling and the cache still
+      // points at the stale left half; evict it and route the page again.
+      if !effective_meta.contains(&cursor) {
+        self
+          .transport
+          .cache()
+          .borrow_mut()
+          .invalidate(effective_meta.id);
+        drop(permit);
+        continue;
+      }
+      if let Some(locked) = resp.locked.as_ref() {
+        let lock = LockedKey::from_info(locked);
+        self
+          .resolve_locked(&lock, req.budget, Instant::now())
+          .await?;
+        drop(permit);
+        continue;
+      }
+      if !resp.other_error.is_empty() {
+        return Err(KvError::Coprocessor("tikv coprocessor failed"));
+      }
+      out.is_cache_hit |= resp.is_cache_hit;
+      out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
+      self.record_usage(
+        Some(req.request_source.as_str()),
+        resp.exec_details_v2.as_deref(),
+      );
+      sample_detail(
+        out,
+        resp.exec_details_v2.as_deref(),
+        Some(req.request_source.as_str()),
+      );
+      if req.req_type == REQ_TYPE_ANALYZE {
+        if !resp.data.is_empty() {
+          out.raw_li.push(resp.data);
+        }
+      } else {
+        decode_select(&mut out.row_li, &resp.data, &req.out_field_li)?;
+      }
+      let health = self
+        .transport
+        .health_score(effective_meta.store_id)
+        .unwrap_or(1);
+      out.slow_score = out
+        .slow_score
+        .max(i32::try_from(health).unwrap_or(i32::MAX));
+      record_window(&window, out);
+      drop(permit);
+      let covered = resp.range.filter(|range| range.end > range.start);
+      out.next_range = match covered {
+        Some(range) if range.end > cursor => Some(range),
+        // A split may move the requested key into the right sibling before the
+        // page starts; report the region end as the covered prefix so the
+        // stream re-routes instead of dropping the remainder.
+        _ if effective_meta.end_key > cursor => Some(coprocessor::KeyRange {
+          start: cursor,
+          end: clamp_region_end(&effective_meta.end_key, &task.range.end),
+        }),
+        _ => None,
+      };
+      return Ok(());
+    }
+  }
+
   /// Sends store batches grouped per `store_id` with full split recovery.
   async fn run_store_batch(&self, req: &CoprReq) -> KvResult<CoprBatch> {
     let mut out = empty_copr_batch(req);
@@ -3424,6 +3604,7 @@ fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
     slow_score: 1,
     rtt_us: 0,
     usage: RpcUsage::default(),
+    next_range: None,
   }
 }
 
@@ -3436,6 +3617,9 @@ fn merge_copr_batch(out: &mut CoprBatch, batch: CoprBatch) {
   out.slow_score = out.slow_score.max(batch.slow_score);
   out.rtt_us = out.rtt_us.max(batch.rtt_us);
   out.usage.add(batch.usage);
+  if batch.next_range.is_some() {
+    out.next_range = batch.next_range;
+  }
 }
 
 /// Decodes one keyspace response key, tolerating plain physical keys.

@@ -30,25 +30,25 @@ fn live_tikv_order_and_suppress_replica() -> TestResult {
     transport
       .resolve_layout(&KeyspaceLayout::default(), &[slot], true)
       .await?;
-    let handle = transport.handle(slot)?;
+    let client = transport.client_for_slot(slot)?;
 
     let local_key = b"live/cdc/local";
     let other_key = b"live/cdc/other";
     let replica_key = b"live/cdc/replica";
-    let mut insert = handle
+    let mut insert = client
       .begin_txn(TxnCfg::new(), TimeoutBudget::empty())
       .await?;
     insert.put(local_key, b"v1")?;
     insert.put(other_key, b"v2")?;
     let insert_ts = insert.commit().await?.commit_ts;
 
-    let mut update = handle
+    let mut update = client
       .begin_txn(TxnCfg::new(), TimeoutBudget::empty())
       .await?;
     update.put(local_key, b"v1b")?;
     let update_ts = update.commit().await?.commit_ts;
 
-    let mut replica = handle
+    let mut replica = client
       .begin_txn(
         TxnCfg {
           txn_source: 7,
@@ -61,7 +61,7 @@ fn live_tikv_order_and_suppress_replica() -> TestResult {
     let replica_ts = replica.commit().await?.commit_ts;
 
     let mut pipeline =
-      CdcPipeline::from_handle(&handle, PipelineCfg::new(EngineKind::Pg, Tso::ZERO));
+      CdcPipeline::from_client(&client, PipelineCfg::new(EngineKind::Pg, Tso::ZERO));
     let target = Tso::new(update_ts.max(replica_ts));
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut local_seen = false;

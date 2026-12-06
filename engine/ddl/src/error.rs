@@ -4,13 +4,11 @@ use core::result;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
-  SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE,
   SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
 use anydb_store::Error as StoreError;
 use thiserror::Error;
@@ -103,7 +101,7 @@ impl Error {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => kv_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
@@ -126,30 +124,5 @@ impl Error {
       Self::AutoId(error) => SqlDiag::new(error.sqlstate(), error.to_string()),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
-  }
-}
-
-/// Maps one storage-client failure onto its PostgreSQL SQLSTATE.
-///
-/// The mapping mirrors `anydb_store::Error::sqlstate`, so a client retries a
-/// conflict the same way whether it crossed the DDL or the DML path.
-fn kv_sqlstate(err: &KvError) -> &'static str {
-  match err {
-    KvError::Timeout(kind) => kind.sqlstate(),
-    KvError::Conflict | KvError::KeyLocked(_) => SQLSTATE_SERIALIZATION_FAILURE,
-    KvError::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
-    KvError::Base(error) => error.sqlstate(),
-    KvError::Grpc(GrpcError::Timeout(kind)) => kind.sqlstate(),
-    KvError::Grpc(_) => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::Flow(error) => error.sqlstate(),
-    KvError::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
-    KvError::UnsafeDestroyRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-    KvError::RegionError(_) | KvError::DataNotReady => SQLSTATE_PROTOCOL_VIOLATION,
-    KvError::InvalidKeyspace(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    KvError::Coprocessor(_) | KvError::Cdc(_) => SQLSTATE_DATA_EXCEPTION,
-    KvError::CommitTsExpired
-    | KvError::TxnNotFound
-    | KvError::TxnLockNotFound
-    | KvError::PrimaryMismatch => SQLSTATE_SERIALIZATION_FAILURE,
   }
 }

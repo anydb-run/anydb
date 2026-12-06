@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId,
-  TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, KeyspaceSlot, LeaseOwnerId, RoleId, RoleScope, RootScope, SchemaId, SqlType,
+  TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -18,7 +18,7 @@ use anydb_expr::{CastContext, can_cast};
 use anydb_grpc::GrpcCompression as WireCompression;
 use anydb_kv::{
   CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
-  PdClient, TiKvClient, TsoAlloc, TsoBatcher, TsoSource, resolve_keyspace,
+  PdClient, TiKvClient, TiKvTransport, TsoBatcher, resolve_keyspace,
 };
 use anydb_plan::{
   CatalogView, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
@@ -1079,6 +1079,8 @@ pub struct EngineCtx {
   pub cluster: MockCluster,
   /// Real TiKV client when the engine targets a cluster.
   pub real_client: Option<TiKvClient>,
+  /// Shared per-core transport behind every real TiKV client.
+  pub real_transport: Option<TiKvTransport>,
   /// Shared per-core coprocessor client (populated when targeting real TiKV).
   pub copr_client: Option<Rc<CoprClient<KvBackend>>>,
   /// Real PD client when the engine targets a cluster.
@@ -1093,8 +1095,8 @@ pub struct EngineCtx {
   pub enable_rc_check_ts: bool,
   /// Per-core region routing cache.
   pub region_cache: LocalRegionCache,
-  /// Micro-batched timestamp source bound to the live PD client.
-  pub tso: TsoBatcher<EmbedTso>,
+  /// Timestamp source of this core, mock or transport-backed.
+  pub tso: EmbedTso,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Worker counters exposed by `/metrics`.
@@ -1141,18 +1143,20 @@ fn init_plugins() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
 }
 
 /// Timestamp source of one embedded engine.
+#[derive(Clone)]
 pub enum EmbedTso {
-  /// Deterministic mock cluster.
-  Mock(MockCluster),
-  /// Live PD client.
-  Pd(Rc<PdClient>),
+  /// Deterministic mock cluster behind its own micro-batcher.
+  Mock(TsoBatcher<MockCluster>),
+  /// Shared real transport and its single TSO micro-batcher.
+  Real(TiKvTransport),
 }
 
-impl TsoSource for EmbedTso {
-  async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
+impl EmbedTso {
+  /// Allocates one timestamp from the active source.
+  pub async fn tso(&self) -> KvResult<u64> {
     match self {
-      Self::Mock(cluster) => cluster.tso_batch(count).await,
-      Self::Pd(pd) => pd.tso_batch(count).await,
+      Self::Mock(batcher) => batcher.tso().await,
+      Self::Real(transport) => transport.tso().await,
     }
   }
 }
@@ -1175,7 +1179,7 @@ impl EngineCtx {
       .map_err(Error::AutoId)?,
     ));
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
-    let tso = TsoBatcher::new(EmbedTso::Mock(cluster.clone()));
+    let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugins();
     Ok(Self {
       node_id: 1,
@@ -1185,6 +1189,7 @@ impl EngineCtx {
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster,
       real_client: None,
+      real_transport: None,
       copr_client: None,
       real_pd: None,
       keyspace,
@@ -1250,20 +1255,14 @@ impl EngineCtx {
     let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
       .await
       .map_err(Error::Kv)?;
-    let mut store_li = pd.get_all_store().await.map_err(Error::Kv)?;
-    store_li.retain(|store| !store.address.is_empty());
-    let first_store = store_li
-      .first()
-      .cloned()
-      .ok_or_else(|| Error::RealCluster(String::from("PD reported no live store")))?;
-    let cluster_id = pd.cluster_id();
     let pd = Rc::new(pd);
-    let client = TiKvClient::connect(&first_store.address, keyspace.clone(), cluster_id, h2_cfg)
+    let transport = TiKvTransport::connect_pd(Rc::clone(&pd), h2_cfg)
       .await
-      .map_err(Error::Kv)?
-      .with_tso_batcher(TsoBatcher::new(Rc::clone(&pd)))
-      .with_pd(Rc::clone(&pd))
-      .with_store_li(store_li);
+      .map_err(Error::Kv)?;
+    // The embedded engine uses one resolved keyspace for both control-plane
+    // metadata and user data, so it occupies the system slot.
+    transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
+    let client = transport.client_for(keyspace.clone());
     let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
     let auto_id = Rc::new(AutoIdCache::TiKv(
       BoundedAutoIdCache::new(
@@ -1274,7 +1273,7 @@ impl EngineCtx {
     ));
     let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
     let cluster = MockCluster::new();
-    let tso = TsoBatcher::new(EmbedTso::Pd(Rc::clone(&pd)));
+    let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugins();
     let ctx = Self {
       node_id: cfg.node_id.unwrap_or_else(unique_node_id),
@@ -1284,6 +1283,7 @@ impl EngineCtx {
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster,
       real_client: Some(client),
+      real_transport: Some(transport),
       copr_client: Some(copr_client),
       real_pd: Some(Rc::clone(&pd)),
       keyspace,
@@ -1340,6 +1340,7 @@ impl EngineCtx {
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
       cluster: self.cluster.clone(),
       real_client: self.real_client.clone(),
+      real_transport: self.real_transport.clone(),
       copr_client: self.copr_client.clone(),
       real_pd: self.real_pd.clone(),
       keyspace: self.keyspace.clone(),
@@ -1347,7 +1348,7 @@ impl EngineCtx {
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       region_cache: LocalRegionCache::new(1024),
-      tso: TsoBatcher::new(EmbedTso::Mock(self.cluster.clone())),
+      tso: self.tso.clone(),
       table_store: RefCell::new(HashMap::default()),
       metric: Rc::clone(&self.metric),
       usage_tx: RefCell::new(None),

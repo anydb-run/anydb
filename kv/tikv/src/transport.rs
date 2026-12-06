@@ -1,10 +1,10 @@
-//! Single-core shared TiKV transport and lightweight per-keyspace views.
+//! Single-core shared TiKV transport and lightweight per-keyspace clients.
 //!
 //! One [`TiKvTransport`] owns all per-core connection pools, `BatchCmdMux`
 //! streams, PD client, TSO micro-batcher, region cache, adaptive concurrency
-//! windows and store health feedback. Multiple [`KeyspaceHandle`] views share
-//! one transport across engines (`_sys`, `_pg`, `_valkey`, etc.) while keeping
-//! per-keyspace prefix isolation and independent [`RpcUsage`] billing.
+//! windows and store health feedback. Multiple [`TiKvClient`] views share one
+//! transport across engines (`_sys`, `_pg`, `_valkey`, etc.) while keeping
+//! per-keyspace prefix isolation and independent billing counters.
 
 use std::{
   cell::{Cell, RefCell},
@@ -12,7 +12,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
+use anydb_base::{KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
 use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, path, tikvpb};
@@ -20,22 +20,12 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use crate::{
-  backend::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, CoprReq, DestroyReq, FlushReq, GetReq, HeartbeatReq, KvClient,
-    KvIdentity, PairLi, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq,
-    RollbackReq, Route, ScanReq, ValueLi,
-  },
-  cdc::GrpcCdcSource,
-  copr::CoprBatch,
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
   lock::ResolvedLockCache,
   pd::{PdClient, TsoBatcher},
   real::TiKvClient,
   region::{LocalRegionCache, RegionMeta, SingleFlight},
-  txn::{MutationEntry, TiKvTxn, TxnCfg},
-  usage::RpcUsage,
 };
 
 /// Per-store connection pool entry.
@@ -191,21 +181,39 @@ impl TiKvTransport {
   }
 
   /// Builds a [`TiKvClient`] sharing this transport and bound to `keyspace`.
+  ///
+  /// The client inherits the slot under which the same codec was registered,
+  /// when it was registered at all.
   pub fn client_for(&self, keyspace: KeyspaceCodec) -> TiKvClient {
-    TiKvClient::from_transport(self.clone(), keyspace)
+    let slot = self
+      .inner
+      .keyspace_map
+      .borrow()
+      .iter()
+      .find(|(_, registered)| **registered == keyspace)
+      .map(|(slot, _)| *slot);
+    TiKvClient::from_transport(self.clone(), keyspace).with_slot(slot)
   }
 
-  /// Builds a lightweight [`KeyspaceHandle`] for a previously registered `slot`.
-  pub fn handle(&self, slot: KeyspaceSlot) -> KvResult<KeyspaceHandle> {
+  /// Builds a [`TiKvClient`] for a previously registered `slot`.
+  pub fn client_for_slot(&self, slot: KeyspaceSlot) -> KvResult<TiKvClient> {
     let codec = self.keyspace_for(slot).ok_or(KvError::InvalidKeyspace(
       "keyspace slot is not registered on transport",
     ))?;
-    Ok(self.handle_with(slot, codec))
+    Ok(self.client_for_slot_with(slot, codec))
   }
 
-  /// Builds a lightweight [`KeyspaceHandle`] for `slot` using an explicit `codec`.
-  pub fn handle_with(&self, slot: KeyspaceSlot, codec: KeyspaceCodec) -> KeyspaceHandle {
-    KeyspaceHandle::new(slot, self.client_for(codec))
+  /// Builds a [`TiKvClient`] for `slot` using an explicit `codec`.
+  pub fn client_for_slot_with(&self, slot: KeyspaceSlot, codec: KeyspaceCodec) -> TiKvClient {
+    self.client_for(codec).with_slot(Some(slot))
+  }
+
+  /// Allocates one timestamp through the transport's single TSO micro-batcher.
+  pub async fn tso(&self) -> KvResult<u64> {
+    let batcher = self
+      .tso_batcher()
+      .ok_or(KvError::RegionError("transport has no TSO batcher"))?;
+    batcher.tso().await
   }
 
   /// Cluster identifier reported by PD.
@@ -585,206 +593,6 @@ impl TiKvTransport {
     // applied once per connection.
     window.record_feedback((seq != 0).then_some(seq), score, 0);
     self.record_health(store_id, score);
-  }
-}
-
-/// Lightweight per-engine view sharing one underlying [`TiKvTransport`].
-#[derive(Clone)]
-pub struct KeyspaceHandle {
-  slot: KeyspaceSlot,
-  client: TiKvClient,
-}
-
-impl KeyspaceHandle {
-  /// Wraps a slot and its transport-backed client.
-  #[inline]
-  pub(crate) const fn new(slot: KeyspaceSlot, client: TiKvClient) -> Self {
-    Self { slot, client }
-  }
-
-  /// Logical engine/system slot bound to this view.
-  #[inline]
-  pub const fn slot(&self) -> KeyspaceSlot {
-    self.slot
-  }
-
-  /// API v2 keyspace identifier bound to this view.
-  #[inline]
-  pub const fn keyspace_id(&self) -> KeyspaceId {
-    self.client.keyspace_id()
-  }
-
-  /// Shared transport backing this handle.
-  #[inline]
-  pub const fn transport(&self) -> &TiKvTransport {
-    self.client.transport()
-  }
-
-  /// Borrowed keyspace-scoped [`TiKvClient`].
-  #[inline]
-  pub const fn client(&self) -> &TiKvClient {
-    &self.client
-  }
-
-  /// Unwraps the inner keyspace-scoped [`TiKvClient`].
-  #[inline]
-  pub fn into_client(self) -> TiKvClient {
-    self.client
-  }
-
-  /// Billing counters accumulated for this keyspace handle.
-  #[inline]
-  pub fn usage(&self) -> RpcUsage {
-    self.client.usage()
-  }
-
-  /// Billing counters since the previous call, resetting them.
-  #[inline]
-  pub fn take_usage(&self) -> RpcUsage {
-    self.client.take_usage()
-  }
-
-  /// Starts a transaction bound to this handle's keyspace.
-  pub async fn begin_txn(&self, cfg: TxnCfg, budget: TimeoutBudget) -> KvResult<TiKvTxn> {
-    TiKvTxn::begin(self.client.clone(), cfg, budget).await
-  }
-
-  /// Starts a transaction bound to this handle's keyspace at an explicit `start_ts`.
-  pub async fn begin_txn_at(
-    &self,
-    cfg: TxnCfg,
-    budget: TimeoutBudget,
-    start_ts: u64,
-  ) -> KvResult<TiKvTxn> {
-    TiKvTxn::begin_at(self.client.clone(), cfg, budget, start_ts).await
-  }
-
-  /// Opens a multiplexed `EventFeedV2` source over this handle's shared transport.
-  ///
-  /// Every engine keyspace (`_sys`, `_pg`, `_mariadb`, `_oracle`, `_valkey`)
-  /// reuses the same HTTP/2 channel and PD cluster identity, so subscribing to
-  /// five keyspaces costs one connection instead of five.
-  pub fn cdc_source(&self) -> GrpcCdcSource {
-    GrpcCdcSource::new(self.client.grpc_channel(), self.client.cluster_id())
-      .with_kv(self.client.clone())
-  }
-}
-
-impl KvIdentity for KeyspaceHandle {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.client.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.client.cluster_id()
-  }
-}
-
-impl KvClient for KeyspaceHandle {
-  async fn tso(&self) -> KvResult<u64> {
-    self.client.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.client.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.client.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.client.scan_reverse(req).await
-  }
-
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.client.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.client.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.client.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.client.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.client.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.client.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.client.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.client.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.client.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.client.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.client.buffer_get(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .client
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.client.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.client.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.client.route(start, end)
-  }
-
-  fn uses_encoded_plan(&self) -> bool {
-    self.client.uses_encoded_plan()
-  }
-
-  fn window(&self, store_id: u64) -> Rc<anydb_flow::AdaptiveWindow> {
-    self.client.window(store_id)
-  }
-
-  async fn warm_range(&self, start: &[u8], end: &[u8]) -> KvResult<()> {
-    self.client.warm_range(start, end).await
-  }
-
-  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
-    self.client.region_cnt(route_li)
-  }
-
-  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
-    self.client.warm_region_cnt(route_li).await
   }
 }
 

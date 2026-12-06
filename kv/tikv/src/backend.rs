@@ -435,6 +435,8 @@ pub struct CoprReq {
   pub req_type: i64,
   /// Whether this dispatch targets exactly one region.
   pub single_region: bool,
+  /// Whether the backend must return at most one page and report the rest.
+  pub single_page: bool,
   /// Read routing mode.
   pub read_mode: ReadMode,
   /// Follower-read hedge threshold in milliseconds.

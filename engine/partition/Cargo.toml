@@ -23,7 +23,6 @@ anydb_flow.workspace = true
 anydb_kv.workspace = true
 anydb_tuple.workspace = true
 thiserror = "2.0.21"
-anydb_grpc.workspace = true
 
 [dev-dependencies]
 ctor = "1.0.14"

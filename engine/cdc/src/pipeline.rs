@@ -1,7 +1,7 @@
 //! Keyspace-scoped ordered `EventFeedV2` pipeline.
 //!
 //! [`CdcPipeline`] multiplexes one TiKV 9 `EventFeedV2` stream over the shared
-//! [`anydb_kv::TiKvTransport`] of a [`anydb_kv::KeyspaceHandle`]. Committed rows
+//! [`anydb_kv::TiKvTransport`] of a [`anydb_kv::TiKvClient`]. Committed rows
 //! are released only below the region/store `ResolvedTs`, sorted by
 //! `(commit_ts, start_ts)` and turned into an `anydb_engine_spi::LogicalBatch`
 //! whose mutations borrow the pipeline's owned spill buffer.
@@ -21,8 +21,7 @@ use std::collections::VecDeque;
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
-  CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KeyspaceHandle,
-  KvIdentity,
+  CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvIdentity, TiKvClient,
 };
 use hio::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
@@ -479,15 +478,17 @@ impl<S: CdcSource> CdcPipeline<S> {
 }
 
 impl CdcPipeline<GrpcCdcSource> {
-  /// Subscribes a [`KeyspaceHandle`] and multiplexes over its shared transport.
+  /// Subscribes a [`TiKvClient`] and multiplexes over its shared transport.
   ///
-  /// The slot is taken from the handle so a pipeline can never be silently
+  /// The slot is taken from the client so a pipeline can never be silently
   /// bound to another engine's keyspace.
-  pub fn from_handle(handle: &KeyspaceHandle, cfg: PipelineCfg) -> Self {
-    let keyspace = handle.keyspace().clone();
+  pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
+    let keyspace = client.keyspace().clone();
     let mut cfg = cfg;
-    cfg.slot = handle.slot();
-    Self::new(handle.cdc_source(), keyspace, cfg)
+    if let Some(slot) = client.slot() {
+      cfg.slot = slot;
+    }
+    Self::new(client.cdc_source(), keyspace, cfg)
   }
 }
 

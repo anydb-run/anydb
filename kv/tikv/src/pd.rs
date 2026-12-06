@@ -457,38 +457,6 @@ impl PdClient {
     Ok(resp.region_li)
   }
 
-  /// Scans every region covering `range_li` in one round trip.
-  pub async fn batch_scan_regions(
-    &self,
-    range_li: &[DestroyRangePair],
-    limit: i32,
-  ) -> KvResult<Vec<pdpb::PdRegion>> {
-    let req = pdpb::BatchScanRegionsRequest {
-      header: Some(request_header(self.cluster_id, &self.caller_id)),
-      need_bucket: true,
-      range_li: range_li
-        .iter()
-        .map(|(start, end)| pdpb::PdKeyRange {
-          start_key: start.clone(),
-          end_key: end.clone(),
-        })
-        .collect(),
-      limit,
-      contain_all_key_range: false,
-    };
-    let resp: pdpb::BatchScanRegionsResponse = self
-      .channel()
-      .unary(
-        path::pd::BATCH_SCAN_REGIONS,
-        &req,
-        TimeoutBudget::empty(),
-        Instant::now(),
-      )
-      .await?;
-    check_header(resp.header.as_ref())?;
-    Ok(resp.region_li)
-  }
-
   /// Looks up the region containing `key` with its bucket boundaries.
   pub async fn get_region(&self, key: &[u8]) -> KvResult<Option<pdpb::PdRegion>> {
     let req = pdpb::GetRegionRequest {

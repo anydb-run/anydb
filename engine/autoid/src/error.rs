@@ -3,11 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  Error as AnydbBaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_NUMERIC_OUT_OF_RANGE,
-  SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
+  SQLSTATE_SERIALIZATION_FAILURE,
 };
-use anydb_kv::KvError;
 use thiserror::Error;
 
 /// Result alias carrying [`AutoIdErr`].
@@ -69,17 +67,9 @@ impl AutoIdErr {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Overflow { .. } => SQLSTATE_NUMERIC_OUT_OF_RANGE,
-      Self::Conflict { .. }
-      | Self::Kv(KvError::Conflict | KvError::KeyLocked(_))
-      | Self::Kv(KvError::Base(AnydbBaseError::Conflict)) => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::Kv(KvError::Timeout(kind)) => kind.sqlstate(),
-      Self::Kv(KvError::Base(inner)) => inner.sqlstate(),
-      Self::Kv(KvError::Flow(inner)) => inner
-        .timeout_kind()
-        .map_or(SQLSTATE_IO_ERROR, TimeoutKind::sqlstate),
-      Self::Kv(KvError::Grpc(_)) => SQLSTATE_IO_ERROR,
-      Self::Kv(KvError::Deadlock) => SQLSTATE_DEADLOCK_DETECTED,
+      Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
   }

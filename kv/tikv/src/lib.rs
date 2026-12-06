@@ -32,15 +32,15 @@ pub use backend::{
 };
 pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
-  OLD_VALUE_CACHE_CAP, OldValueCache, ResolvedWatermark, TICDC_VERSION, change_data_request,
+  OLD_VALUE_CACHE_CAP, OldValueCache, ResolvedWatermark, TICDC_VERSION,
 };
 pub use copr::{
-  AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DEFAULT_DAG_FLAG,
-  DagPlan, ExecNode, FLAG_DIVIDED_BY_ZERO_AS_WARNING, FLAG_IN_SELECT_STMT,
+  AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue,
+  DEFAULT_DAG_FLAG, DagPlan, ExecNode, FLAG_DIVIDED_BY_ZERO_AS_WARNING, FLAG_IN_SELECT_STMT,
   FLAG_TRUNCATE_AS_WARNING, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, aggregate,
   column_ref, compare, compile_expr_ir, decode_select, field_type, field_type_of_column,
-  float_literal, int_literal, order_by, pushdown_policy, text_literal, uint_literal,
-  vector_distance, vector_literal, wider_sql_type,
+  float_literal, int_literal, order_by, text_literal, uint_literal, vector_distance,
+  vector_literal, wider_sql_type,
 };
 pub use error::{KvError, KvResult, LockedKey};
 pub use keyspace::{
@@ -67,7 +67,7 @@ pub use region::{
   RegionRecovery, SingleFlight, recover_region_error,
 };
 pub use sched::copr_class;
-pub use transport::{KeyspaceHandle, TiKvTransport};
+pub use transport::TiKvTransport;
 pub use txn::{
   ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_OFFSET_MS, CommitKind, CommitOutcome, CommitPlan,
   DEFAULT_LOCK_TTL_MS, FlushedKeySet, KvTxnHandle, MAX_WAIT_PER_ATTEMPT_MS, MockTxn, MutOp,
