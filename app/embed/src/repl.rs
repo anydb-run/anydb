@@ -433,6 +433,22 @@ impl ReplBackend for EmbedReplBackend {
     Ok(())
   }
 
+  async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
+    let keyspace_id = self.keyspace.id().get();
+    if let Some(pd) = &self.real_pd {
+      pd.delete_gc_barrier(keyspace_id, service_id)
+        .await
+        .map_err(backend)?;
+    } else {
+      self
+        .cluster
+        .delete_gc_barrier(keyspace_id, service_id)
+        .await
+        .map_err(backend)?;
+    }
+    Ok(())
+  }
+
   async fn publication_oid_li(&self, name_li: &[String]) -> Result<Option<Vec<u32>>> {
     if name_li.is_empty() {
       return Ok(None);

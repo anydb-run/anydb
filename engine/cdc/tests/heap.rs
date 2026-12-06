@@ -8,7 +8,7 @@ use anydb_cdc::ResolvedHeap;
 struct Payload(u32);
 
 #[test]
-fn events_pop_in_commit_start_and_insertion_order() {
+fn entry_pops_in_commit_start_and_insertion_order() {
   let mut heap = ResolvedHeap::new();
   heap.push(30, 1, "c");
   heap.push(10, 2, "a2");
@@ -27,7 +27,7 @@ fn events_pop_in_commit_start_and_insertion_order() {
 }
 
 #[test]
-fn only_events_below_the_watermark_are_released() {
+fn only_entry_below_the_watermark_is_released() {
   let mut heap = ResolvedHeap::new();
   heap.push(10, 1, Payload(1));
   heap.push(20, 1, Payload(2));
@@ -42,7 +42,7 @@ fn only_events_below_the_watermark_are_released() {
 }
 
 #[test]
-fn insertion_sequence_breaks_ties_within_one_transaction() {
+fn insertion_sequence_breaks_tie_within_one_transaction() {
   let mut heap = ResolvedHeap::new();
   heap.push(7, 3, 0_u32);
   heap.push(7, 3, 1_u32);

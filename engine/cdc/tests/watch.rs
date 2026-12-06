@@ -2,13 +2,17 @@
 
 use std::error;
 
-use anydb_base::Tso;
-use anydb_cdc::{ChangeWatcher, Error, WatchEvent, WatchKind, WatchScope, WatchSourceEvent};
+use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
+use anydb_cdc::{
+  ChangeWatcher, Error, InvalidationKey, WatchEvent, WatchKind, WatchScope, WatchSourceEvent,
+  WatchWorker,
+};
 use hio::{
   IoResult, RemoteWake,
   rt::tuning::{CORE_NOTIFIED, CORE_RUNNING, CORE_SLEEPING, CoreState},
 };
 use hio_mesh::MeshError;
+use hio_trait::CoreId;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -22,48 +26,98 @@ impl RemoteWake for NoopWake {
   }
 }
 
-fn drain_one(watcher: &ChangeWatcher<NoopWake>, core: usize) -> Result<Option<WatchEvent>, Error> {
+/// Wake handle asserting that the notification came from the origin core.
+#[derive(Clone, Copy)]
+struct OriginWake(CoreId);
+
+impl RemoteWake for OriginWake {
+  fn wake(&self) -> IoResult<()> {
+    Ok(())
+  }
+
+  fn wake_from_core(&self, src_core: CoreId) -> IoResult<()> {
+    assert_eq!(src_core, self.0);
+    Ok(())
+  }
+}
+
+fn tenant() -> InvalidationKey {
+  InvalidationKey::Tenant {
+    tenant_id: TenantId::new(7),
+  }
+}
+
+fn database() -> InvalidationKey {
+  InvalidationKey::Database {
+    tenant_id: TenantId::new(7),
+    db_id: DatabaseId::new(1),
+  }
+}
+
+fn schema() -> InvalidationKey {
+  InvalidationKey::Schema {
+    tenant_id: TenantId::new(7),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(2),
+  }
+}
+
+fn table() -> InvalidationKey {
+  InvalidationKey::Table {
+    tenant_id: TenantId::new(7),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(2),
+    table_id: TableId::new(3),
+  }
+}
+
+fn drain_one<W: RemoteWake>(
+  worker_li: &[WatchWorker<'_, W>],
+  core: usize,
+) -> Result<Option<WatchEvent>, Error> {
   let mut out_li = Vec::new();
-  watcher.drain(core, &mut out_li, 8)?;
+  let worker = worker_li
+    .iter()
+    .find(|worker| worker.core() == core)
+    .ok_or(Error::Mesh(MeshError::InvalidCore {
+      core,
+      core_cnt: worker_li.len() + 1,
+    }))?;
+  worker.drain(&mut out_li, 8)?;
   Ok(out_li.pop())
 }
 
 #[test]
 fn scope_route_to_owning_core() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 8)?;
-  watcher.watch_sys_meta(1, b"sys/".to_vec())?;
-  watcher.watch_blocking_list(1, b"v/1/l".to_vec())?;
-  watcher.watch_stream(2, b"v/1/s".to_vec())?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+  router.watch_blocking_list(1, b"v/1/l".to_vec())?;
+  router.watch_stream(2, b"v/1/s".to_vec())?;
 
-  let sys = watcher.publish(b"sys/tenant/42", Tso::new(10))?;
+  let sys = router.publish_invalidation(tenant(), Tso::new(10))?;
   assert_eq!(sys.matched_sub_cnt, 1);
   assert_eq!(sys.queued_core_cnt, 1);
   assert_eq!(sys.woken_core_cnt, 1);
-  let event = drain_one(&watcher, 1)?.expect("event queued for core 1");
+  let event = drain_one(&worker_li, 1)?.ok_or("event queued for core 1")?;
   assert_eq!(event.kind, WatchKind::SysMeta);
   assert_eq!(event.resolved_ts, Tso::new(10));
-  assert!(!watcher.has_pending(1)?);
+  assert_eq!(event.invalidation(), Some(tenant()));
+  assert!(event.key().is_none());
 
-  let list = watcher.publish(b"v/1/l", Tso::new(20))?;
+  let list = router.publish(b"v/1/l", Tso::new(20))?;
   assert_eq!(list.matched_sub_cnt, 1);
-  assert_eq!(
-    drain_one(&watcher, 1)?
-      .expect("event queued for core 1")
-      .kind,
-    WatchKind::BlockingList
-  );
+  let event = drain_one(&worker_li, 1)?.ok_or("event queued for core 1")?;
+  assert_eq!(event.kind, WatchKind::BlockingList);
+  assert_eq!(event.key(), Some(b"v/1/l".as_slice()));
+  assert!(event.invalidation().is_none());
 
-  let stream = watcher.publish(b"v/1/s", Tso::new(30))?;
+  let stream = router.publish(b"v/1/s", Tso::new(30))?;
   assert_eq!(stream.matched_sub_cnt, 1);
-  assert_eq!(
-    drain_one(&watcher, 2)?
-      .expect("event queued for core 2")
-      .kind,
-    WatchKind::StreamRead
-  );
-  assert!(!watcher.has_pending(2)?);
+  let event = drain_one(&worker_li, 2)?.ok_or("event queued for core 2")?;
+  assert_eq!(event.kind, WatchKind::StreamRead);
 
-  let none = watcher.publish(b"v/9/l", Tso::new(40))?;
+  let none = router.publish(b"v/9/l", Tso::new(40))?;
   assert_eq!(none.matched_sub_cnt, 0);
   Ok(())
 }
@@ -71,22 +125,47 @@ fn scope_route_to_owning_core() -> TestResult {
 #[test]
 fn prefix_and_exact_scope_match() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
-  let prefix = watcher.subscribe(0, WatchScope::prefix(b"sys/".to_vec()), WatchKind::SysMeta)?;
-  let exact = watcher.subscribe(1, WatchScope::key(b"sys/only".to_vec()), WatchKind::Generic)?;
+  let (mut router, worker_li) = watcher.split()?;
+  let prefix = router.subscribe(0, WatchScope::prefix(b"sys/".to_vec()), WatchKind::SysMeta)?;
+  let exact = router.subscribe(1, WatchScope::key(b"sys/only".to_vec()), WatchKind::Generic)?;
   assert!(prefix.get() != exact.get());
 
-  let both = watcher.publish(b"sys/only", Tso::new(7))?;
+  let both = router.publish(b"sys/only", Tso::new(7))?;
   assert_eq!(both.matched_sub_cnt, 2);
   assert_eq!(both.queued_core_cnt, 2);
   assert_eq!(both.woken_core_cnt, 2);
 
-  let one = watcher.publish(b"sys/other", Tso::new(8))?;
-  assert_eq!(one.matched_sub_cnt, 1);
-  assert!(watcher.unsubscribe(exact));
-  assert!(!watcher.unsubscribe(exact));
+  let mut origin_li = Vec::new();
+  router.drain(&mut origin_li, 8)?;
+  assert_eq!(origin_li.len(), 1);
+  assert_eq!(origin_li[0].key(), Some(b"sys/only".as_slice()));
   assert_eq!(
-    watcher.publish(b"sys/only", Tso::new(9))?.matched_sub_cnt,
-    1
+    drain_one(&worker_li, 1)?
+      .ok_or("event queued for core 1")?
+      .kind,
+    WatchKind::Generic
+  );
+
+  let one = router.publish(b"sys/other", Tso::new(8))?;
+  assert_eq!(one.matched_sub_cnt, 1);
+  assert!(router.unsubscribe(exact));
+  assert!(!router.unsubscribe(exact));
+  assert_eq!(router.publish(b"sys/only", Tso::new(9))?.matched_sub_cnt, 1);
+  Ok(())
+}
+
+#[test]
+fn dynamic_subscription_after_split_is_routed() -> TestResult {
+  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let (mut router, worker_li) = watcher.split()?;
+  assert_eq!(router.publish(b"v/2/l", Tso::new(1))?.matched_sub_cnt, 0);
+  router.watch_blocking_list(1, b"v/2/l".to_vec())?;
+  assert_eq!(router.publish(b"v/2/l", Tso::new(2))?.matched_sub_cnt, 1);
+  assert_eq!(
+    drain_one(&worker_li, 1)?
+      .ok_or("event queued for core 1")?
+      .resolved_ts,
+    Tso::new(2)
   );
   Ok(())
 }
@@ -94,101 +173,187 @@ fn prefix_and_exact_scope_match() -> TestResult {
 #[test]
 fn external_producer_inbox_is_pumped() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
-  watcher.watch_blocking_list(1, b"v/2/l".to_vec())?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_blocking_list(1, b"v/2/l".to_vec())?;
   {
-    let producer = watcher.producer();
+    let producer = router.producer();
     producer.push(WatchSourceEvent {
       key: b"v/2/l".to_vec(),
       resolved_ts: Tso::new(50),
     });
   }
-  let report = watcher.pump(8)?;
+  let report = router.pump(8)?;
   assert_eq!(report.matched_sub_cnt, 1);
   assert_eq!(
-    drain_one(&watcher, 1)?
-      .expect("event queued for core 1")
+    drain_one(&worker_li, 1)?
+      .ok_or("event queued for core 1")?
       .resolved_ts,
     Tso::new(50)
   );
-  assert_eq!(watcher.pump(8)?.matched_sub_cnt, 0);
+  assert_eq!(router.pump(8)?.matched_sub_cnt, 0);
   Ok(())
 }
 
 #[test]
-fn full_ring_reports_backpressure() -> TestResult {
+fn full_ring_reports_backpressure_and_retries_later() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
-  watcher.watch_blocking_list(1, b"v/3/l".to_vec())?;
-  watcher.publish(b"v/3/l", Tso::new(1))?;
-  let full = watcher.publish(b"v/3/l", Tso::new(2));
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_blocking_list(1, b"v/3/l".to_vec())?;
+  router.publish(b"v/3/l", Tso::new(1))?;
+  let full = router.publish(b"v/3/l", Tso::new(2));
   assert!(matches!(
     full,
     Err(Error::Mesh(MeshError::QueueFull { core: 1 }))
   ));
-  let mut out_li = Vec::new();
-  assert_eq!(watcher.drain(1, &mut out_li, 8)?, 1);
-  assert_eq!(out_li[0].resolved_ts, Tso::new(1));
+  let event = drain_one(&worker_li, 1)?.ok_or("first event")?;
+  assert_eq!(event.resolved_ts, Tso::new(1));
+  // The retried publication now fits and preserves the original order.
+  let report = router.pump(8)?;
+  assert_eq!(report.queued_core_cnt, 1);
+  assert_eq!(
+    drain_one(&worker_li, 1)?
+      .ok_or("retried event")?
+      .resolved_ts,
+    Tso::new(2)
+  );
   Ok(())
 }
 
 #[test]
 fn sleeping_core_is_marked_woken() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
-  watcher.watch_stream(1, b"v/4/s".to_vec())?;
-  assert!(watcher.prepare_sleep(1, || false)?);
-  assert_eq!(watcher.wake_state(1)?, CORE_SLEEPING);
-  let report = watcher.publish(b"v/4/s", Tso::new(11))?;
+  let (mut router, _worker_li) = watcher.split()?;
+  router.watch_stream(1, b"v/4/s".to_vec())?;
+  assert!(router.prepare_sleep(1, || false)?);
+  assert_eq!(router.wake_state(1)?, CORE_SLEEPING);
+  let report = router.publish(b"v/4/s", Tso::new(11))?;
   assert_eq!(report.woken_core_cnt, 1);
-  assert_eq!(watcher.wake_state(1)?, CORE_NOTIFIED);
-  watcher.finish_sleep(1)?;
+  assert_eq!(router.wake_state(1)?, CORE_NOTIFIED);
+  router.finish_sleep(1)?;
   Ok(())
 }
 
 #[test]
 fn partial_enqueue_wakes_the_queued_core_and_retries_only_the_failed_one() -> TestResult {
   let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
-  watcher.watch_blocking_list(1, b"v/5/l".to_vec())?;
-  watcher.watch_blocking_list(2, b"v/5/l".to_vec())?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_blocking_list(1, b"v/5/l".to_vec())?;
+  router.watch_blocking_list(2, b"v/5/l".to_vec())?;
 
   // Pre-fill core 1 so the next push to it is rejected.
-  watcher.watch_stream(1, b"v/5/seed".to_vec())?;
-  watcher.publish(b"v/5/seed", Tso::new(1))?;
+  router.watch_stream(1, b"v/5/seed".to_vec())?;
+  router.publish(b"v/5/seed", Tso::new(1))?;
 
-  let partial = watcher.publish(b"v/5/l", Tso::new(2));
+  let partial = router.publish(b"v/5/l", Tso::new(2));
   assert!(matches!(
     partial,
     Err(Error::Mesh(MeshError::QueueFull { core: 1 }))
   ));
   // Core 2 accepted the event and was woken in the same call.
   assert_eq!(
-    drain_one(&watcher, 2)?
-      .expect("core 2 got the event")
+    drain_one(&worker_li, 2)?
+      .ok_or("core 2 got the event")?
       .resolved_ts,
     Tso::new(2)
   );
   // Free core 1, then retry the unfinished publication.
   assert_eq!(
-    drain_one(&watcher, 1)?.expect("seed event").resolved_ts,
+    drain_one(&worker_li, 1)?.ok_or("seed event")?.resolved_ts,
     Tso::new(1)
   );
-  let report = watcher.pump(8)?;
+  let report = router.pump(8)?;
   assert_eq!(report.queued_core_cnt, 1);
   assert_eq!(
-    drain_one(&watcher, 1)?.expect("retried event").resolved_ts,
+    drain_one(&worker_li, 1)?
+      .ok_or("retried event")?
+      .resolved_ts,
     Tso::new(2)
   );
   // Core 2 must not receive a duplicate on retry.
-  assert!(drain_one(&watcher, 2)?.is_none());
+  assert!(drain_one(&worker_li, 2)?.is_none());
   Ok(())
 }
 
 #[test]
-fn gates_can_drive_the_real_executor_state() -> TestResult {
+fn slow_sys_meta_core_is_downgraded_to_one_all() -> TestResult {
+  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 1)?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+
+  let first = router.publish_invalidation(tenant(), Tso::new(10))?;
+  assert_eq!(first.queued_core_cnt, 1);
+  // The ring is full: the second invalidation merges into a dirty mark instead
+  // of failing or blocking the healthy cores.
+  let second = router.publish_invalidation(database(), Tso::new(20))?;
+  assert_eq!(second.queued_core_cnt, 0);
+  let event = drain_one(&worker_li, 1)?.ok_or("first invalidation")?;
+  assert_eq!(event.invalidation(), Some(tenant()));
+
+  // Once the ring drains, the router emits one merged `All` first.
+  router.publish_invalidation(schema(), Tso::new(30))?;
+  let event = drain_one(&worker_li, 1)?.ok_or("merged invalidation")?;
+  assert_eq!(event.invalidation(), Some(InvalidationKey::All));
+  assert_eq!(event.resolved_ts, Tso::new(20));
+
+  // The invalidation published while the ring was full is itself merged.
+  router.pump(8)?;
+  let event = drain_one(&worker_li, 1)?.ok_or("latest merged invalidation")?;
+  assert_eq!(event.invalidation(), Some(InvalidationKey::All));
+  assert_eq!(event.resolved_ts, Tso::new(30));
+  Ok(())
+}
+
+#[test]
+fn publication_preserves_first_in_first_out_order() -> TestResult {
+  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_blocking_list(1, b"v/6/l".to_vec())?;
+  router.publish(b"v/6/l", Tso::new(1))?;
+  router.publish(b"v/6/l", Tso::new(2))?;
+  router.publish(b"v/6/l", Tso::new(3))?;
+
+  let mut out_li = Vec::new();
+  let worker = worker_li
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("core 1 worker")?;
+  worker.drain(&mut out_li, 8)?;
+  let ts_li: Vec<Tso> = out_li.iter().map(|event| event.resolved_ts).collect();
+  assert_eq!(ts_li, vec![Tso::new(1), Tso::new(2), Tso::new(3)]);
+  Ok(())
+}
+
+#[test]
+fn wake_notifies_from_the_origin_core() -> TestResult {
+  let mut watcher = ChangeWatcher::new(0, vec![OriginWake(CoreId(0)); 2], 8)?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_blocking_list(1, b"v/7/l".to_vec())?;
+  let report = router.publish(b"v/7/l", Tso::new(1))?;
+  // `OriginWake` asserts the source core inside `wake_from_core`.
+  assert_eq!(report.woken_core_cnt, 1);
+  assert!(drain_one(&worker_li, 1)?.is_some());
+  Ok(())
+}
+
+#[test]
+fn gate_can_drive_the_real_executor_state() -> TestResult {
   let state = CoreState::new();
   let wake_state_li = vec![(NoopWake, state.clone()), (NoopWake, state.clone())];
-  let watcher = ChangeWatcher::new_with_state(0, wake_state_li, 8)?;
-  assert!(watcher.prepare_sleep(1, || false)?);
+  let mut watcher = ChangeWatcher::new_with_state(0, wake_state_li, 8)?;
+  let (router, _worker_li) = watcher.split()?;
+  assert!(router.prepare_sleep(1, || false)?);
   assert_eq!(state.load(), CORE_SLEEPING);
-  watcher.finish_sleep(1)?;
+  router.finish_sleep(1)?;
   assert_eq!(state.load(), CORE_RUNNING);
   Ok(())
+}
+
+#[test]
+fn invalidation_payload_is_small_and_copyable() {
+  // The compact key carries only base identifiers, so the broadcast never
+  // clones a per-core key vector.
+  let key = table();
+  let copied = key;
+  assert_eq!(copied, key);
+  assert!(matches!(key, InvalidationKey::Table { .. }));
 }

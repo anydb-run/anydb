@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, error::Error as StdError, ops::Bound, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, KeyspaceSlot, TenantId, Tso};
 use anydb_cdc::{CdcChange, CdcChangeBatch};
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_pg_server::{
@@ -129,7 +129,7 @@ fn change(start_ts: u64, commit_ts: u64, value_li: (Vec<u8>, Vec<u8>)) -> CdcCha
 /// One ordered CDC batch.
 fn batch(change_li: Vec<CdcChange>) -> CdcChangeBatch {
   CdcChangeBatch {
-    engine: EngineKind::Pg,
+    slot: KeyspaceSlot::Engine(EngineKind::Pg),
     resolved_ts: Tso::new(u64::MAX),
     change_li,
   }

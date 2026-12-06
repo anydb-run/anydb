@@ -154,6 +154,10 @@ impl ReplBackend for MockBackend {
     Ok(())
   }
 
+  async fn delete_service_safe_point(&self, _service_id: &str) -> Result<()> {
+    Ok(())
+  }
+
   async fn publication_oid_li(&self, _name_li: &[String]) -> Result<Option<Vec<u32>>> {
     Ok(None)
   }

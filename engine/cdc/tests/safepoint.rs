@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
-use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id, service_id_wide};
+use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
 use anydb_kv::{GcCoordinator, GcPd, MockCluster};
 use hio::MockRuntime;
 
@@ -32,7 +32,6 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
       assert_eq!(registration.slot(), slot);
       assert_eq!(registration.slot_id(), slot_id);
       assert_eq!(registration.node_nonce(), 7);
-      assert!(registration.validate().is_ok());
       assert!(SafePointRegistration::is_namespaced(
         keyspace.id().get(),
         registration.service_id()
@@ -54,7 +53,6 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
   // PostgreSQL replication slots key their barrier by a 64-bit slot hash.
   let wide = service_id_wide(keyspace.id().get(), EngineKind::Pg, 42);
   assert_eq!(wide, format!("anydb_ks{}_pg_slot_42", keyspace.id().get()));
-  assert_eq!(service_id(keyspace.id().get(), EngineKind::Pg, 42), wide);
   assert!(SafePointRegistration::is_namespaced(
     keyspace.id().get(),
     &wide
@@ -63,7 +61,7 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
 }
 
 #[test]
-fn node_nonce_keeps_two_subscribers_apart() -> TestResult {
+fn node_nonce_keeps_subscriber_apart() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -136,6 +134,44 @@ fn a_safe_point_behind_the_gc_bound_is_rejected() -> TestResult {
         min_safe_point: 300
       })
     ));
+    // The failed pre-check must not leave a dirty barrier behind.
+    assert!(
+      cluster
+        .get_gc_state(keyspace.id().get())
+        .await?
+        .barrier_li
+        .is_empty()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn a_zero_or_invalid_safe_point_is_rejected_before_pd_is_touched() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let keyspace = cluster.codec("anydb")?;
+    let registration =
+      SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    assert!(matches!(
+      registration
+        .arm(&cluster, Tso::ZERO, SAFE_POINT_TTL_S)
+        .await,
+      Err(Error::ZeroSafePoint)
+    ));
+    assert!(matches!(
+      registration.arm(&cluster, Tso::new(100), 0).await,
+      Err(Error::InvalidSafePointTtl)
+    ));
+    assert!(
+      cluster
+        .get_gc_state(keyspace.id().get())
+        .await?
+        .barrier_li
+        .is_empty()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
