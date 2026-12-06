@@ -71,7 +71,7 @@ fn expired_lock_resolves_through_check_txn_status() -> TestResult {
 }
 
 #[test]
-fn async_commit_secondary_resolves_through_check_secondary_locks() -> TestResult {
+fn async_commit_secondary_resolves_through_check_secondary_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -326,7 +326,7 @@ fn abort_key_error_maps_to_region_error() {
 }
 
 #[test]
-fn lock_info_unpacks_shared_holders_recursively() {
+fn lock_info_unpacks_shared_holder_recursively() {
   let inner = kvrpcpb::LockInfo {
     key: b"foreign".to_vec(),
     primary_lock: b"foreign-primary".to_vec(),

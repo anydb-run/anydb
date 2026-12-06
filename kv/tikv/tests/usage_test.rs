@@ -3,7 +3,7 @@
 use anydb_kv::{RpcUsage, is_internal};
 use anydb_kv_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2, TimeDetailV2, WriteDetail};
 
-fn details() -> ExecDetailsV2 {
+fn exec_detail() -> ExecDetailsV2 {
   ExecDetailsV2 {
     scan_detail_v2: Some(ScanDetailV2 {
       processed_version: 11,
@@ -22,9 +22,9 @@ fn details() -> ExecDetailsV2 {
 }
 
 #[test]
-fn accumulates_scan_and_write_counters() {
+fn accumulates_scan_and_write_counter() {
   let mut usage = RpcUsage::default();
-  usage.accumulate(Some("external"), Some(&details()));
+  usage.accumulate(Some("external"), Some(&exec_detail()));
   assert_eq!(usage.tikv_cpu_ns, 1_700);
   assert_eq!(usage.processed_key_cnt, 11);
   assert_eq!(usage.processed_byte_cnt, 512);
@@ -34,7 +34,7 @@ fn accumulates_scan_and_write_counters() {
 }
 
 #[test]
-fn internal_sources_are_excluded() {
+fn internal_source_is_excluded() {
   for source in [
     "internal_gc",
     "internal_cdc",
@@ -45,7 +45,7 @@ fn internal_sources_are_excluded() {
   ] {
     assert!(is_internal(Some(source)));
     let mut usage = RpcUsage::default();
-    usage.accumulate(Some(source), Some(&details()));
+    usage.accumulate(Some(source), Some(&exec_detail()));
     assert!(usage.is_zero(), "{source} must not reach a tenant bill");
   }
   assert!(!is_internal(Some("external")));
@@ -68,7 +68,7 @@ fn saturating_add_never_wraps() {
 }
 
 #[test]
-fn internal_write_sources_are_not_billed() {
+fn internal_write_source_is_not_billed() {
   for source in ["internal_ddl", "internal_catalog", "internal_gc"] {
     let mut usage = RpcUsage::default();
     usage.add_billed_write_byte(Some(source), 4096);

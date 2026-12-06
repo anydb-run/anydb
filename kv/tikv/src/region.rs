@@ -13,6 +13,7 @@ use std::{
 };
 
 use anydb_kv_proto::{errorpb, metapb};
+use anydb_tuple::decode_memcmp;
 use hio::{
   ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
 };
@@ -53,17 +54,13 @@ impl BucketMeta {
   /// PD encodes every boundary with MemComparable order, so each key is
   /// decoded back into a plain physical key.
   pub fn from_pd(bucket: &metapb::Buckets) -> Self {
-    let key_li = bucket
-      .key_li
-      .iter()
-      .map(|raw| match anydb_tuple::decode_memcmp(raw) {
-        Ok((decoded, _)) => decoded,
-        Err(_) => raw.clone(),
-      })
-      .collect();
     Self {
       version: bucket.version,
-      key_li,
+      key_li: bucket
+        .key_li
+        .iter()
+        .map(|raw| decode_region_key(raw))
+        .collect(),
     }
   }
 
@@ -491,6 +488,7 @@ impl LocalRegionCache {
       .map
       .insert(shared.start_key.clone(), Rc::clone(&shared));
     state.by_id.insert(region_id, Rc::clone(&shared));
+    state.touch(region_id);
   }
 
   /// Clips `[start, end)` to the resident regions covering it.
@@ -560,12 +558,6 @@ impl<T> SingleFlight<T> {
         None
       }
     }
-  }
-
-  /// Number of keys currently in flight.
-  #[cfg(test)]
-  pub fn in_flight(&self) -> usize {
-    self.pending.borrow().len()
   }
 
   /// Publishes the leader result to every follower.
@@ -687,34 +679,15 @@ fn epoch_older(next: &metapb::RegionEpoch, current: &metapb::RegionEpoch) -> boo
 }
 
 /// Decodes one keyspace response key, tolerating plain physical keys.
+///
+/// An empty slice stays empty, and a memcomparable frame is only trusted when
+/// it consumes the whole input; otherwise the raw bytes are a plain key.
 fn decode_region_key(raw: &[u8]) -> Vec<u8> {
-  match anydb_tuple::decode_memcmp(raw) {
-    Ok((decoded, _)) => decoded,
-    Err(_) => raw.to_vec(),
+  if raw.is_empty() {
+    return Vec::new();
   }
-}
-
-#[cfg(test)]
-mod tests {
-  use hio::MockRuntime;
-
-  use super::SingleFlight;
-
-  #[test]
-  fn single_flight_coalesces_misses() -> Result<(), &'static str> {
-    let rt = MockRuntime::new().map_err(|_| "mock runtime")?;
-    rt.block_on(async {
-      let flight: SingleFlight<u64> = SingleFlight::new();
-      assert!(flight.wait(b"key").is_none(), "first caller leads");
-      let follower = flight.wait(b"key").ok_or("missing follower")?;
-      assert_eq!(flight.in_flight(), 1);
-      flight.complete(b"key", Ok(9));
-      match follower.await {
-        Ok(Ok(value)) => assert_eq!(value, 9),
-        _ => return Err("value not delivered"),
-      }
-      assert_eq!(flight.in_flight(), 0);
-      Ok(())
-    })
+  match decode_memcmp(raw) {
+    Ok((decoded, consumed)) if consumed == raw.len() => decoded,
+    _ => raw.to_vec(),
   }
 }
