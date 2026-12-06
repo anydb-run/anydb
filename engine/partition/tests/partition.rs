@@ -8,7 +8,7 @@ mod support;
 use core::{future::Future, num::NonZeroU32};
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, StorageTier, TierPolicy};
+use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget};
 use anydb_flow::WindowCfg;
 use anydb_partition::{
   AppendPlan, BoundValue, DetachPhase, DetachPoll, FanoutBudget, OrderedAppendPlan, PartBound,
@@ -215,11 +215,12 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   let mut host = MemHost::new();
   set_matching(&mut host, 9_999, vec![vec![val(50)]]);
   let candidate = range_part("p2", 12, 102, 50, 60);
-  let err = block_on(dir.attach(&mut host, &[], candidate.clone())).expect_err("default holds row");
+  let err = block_on(dir.attach(&mut host, &[], candidate.clone(), TimeoutBudget::empty()))
+    .expect_err("default holds row");
   assert_eq!(err.sqlstate(), "42P17");
 
   set_matching(&mut host, 9_999, Vec::new());
-  block_on(dir.attach(&mut host, &[], candidate))?;
+  block_on(dir.attach(&mut host, &[], candidate, TimeoutBudget::empty()))?;
   assert_eq!(dir.route(&[vec![val(55)]])?.phys_table_id, 102);
 
   let mut dir =
@@ -227,13 +228,13 @@ fn attach_and_default_scan_detect_overlap() -> TestResult {
   let mut host = MemHost::new();
   set_matching(&mut host, 7_777, vec![vec![val(5)]]);
   let default = default_part("new_default", 99, 7_777);
-  let err = block_on(dir.create_default(&mut host, &[], default.clone()))
+  let err = block_on(dir.create_default(&mut host, &[], default.clone(), TimeoutBudget::empty()))
     .expect_err("default row belongs to an explicit partition");
   assert_eq!(err.sqlstate(), "42P17");
   set_matching(&mut host, 7_777, Vec::new());
-  block_on(dir.create_default(&mut host, &[], default))?;
+  block_on(dir.create_default(&mut host, &[], default, TimeoutBudget::empty()))?;
   let second = default_part("second", 100, 7_778);
-  assert!(block_on(dir.create_default(&mut host, &[], second)).is_err());
+  assert!(block_on(dir.create_default(&mut host, &[], second, TimeoutBudget::empty())).is_err());
   Ok(())
 }
 
@@ -279,14 +280,25 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
     false,
   )?);
   let mut host = MemHost::new();
-  let mut fsm = block_on(begin_detach(&mut host, &mut dir, &[0], 77))?;
+  let mut fsm = block_on(begin_detach(
+    &mut host,
+    &mut dir,
+    &[0],
+    77,
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(fsm.phase(), DetachPhase::PendingDetach);
   assert!(matches!(
     partition_state(&dir, &[0])?,
     PartitionState::PendingDetach { fence_ts: 77 }
   ));
   host.drain_cnt.set(2);
-  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
+  let poll = block_on(poll_detach(
+    &mut host,
+    &mut dir,
+    &mut fsm,
+    TimeoutBudget::empty(),
+  ))?;
   assert!(matches!(
     poll,
     DetachPoll::Draining {
@@ -294,7 +306,12 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
     }
   ));
   host.drain_cnt.set(0);
-  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
+  let poll = block_on(poll_detach(
+    &mut host,
+    &mut dir,
+    &mut fsm,
+    TimeoutBudget::empty(),
+  ))?;
   assert!(matches!(poll, DetachPoll::Detached));
   assert_eq!(fsm.phase(), DetachPhase::Detached);
   assert_eq!(partition_state(&dir, &[0])?, PartitionState::Detached);
@@ -308,14 +325,25 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
   );
 
   host.fail_next_destroy.set(true);
-  let err = block_on(drop_partition(&mut host, &mut dir, &[1])).expect_err("destroy failed");
+  let err = block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[1],
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("destroy failed");
   assert_eq!(err.sqlstate(), "XX000");
   assert_eq!(
     partition_state(&dir, &[1])?,
     PartitionState::Attached,
     "a failed enqueue leaves the directory untouched"
   );
-  let phys = block_on(drop_partition(&mut host, &mut dir, &[1]))?;
+  let phys = block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[1],
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(phys, 102);
   assert_eq!(*host.destroyed_li.borrow(), vec![102]);
   assert_eq!(
@@ -362,7 +390,7 @@ fn fanout_window_bounds_concurrent_scans() -> TestResult {
     ..WindowCfg::new()
   });
   assert_eq!(budget.max_in_flight(), 4);
-  let outcome = block_on(plan.execute(&host, &budget, &ScanReq::full(0)))?;
+  let outcome = block_on(plan.execute(&host, &budget, &ScanReq::full(0, TimeoutBudget::empty())))?;
   assert_eq!(outcome.window_cnt, 25);
   assert_eq!(outcome.row_cnt, 100);
   assert!(
@@ -415,7 +443,7 @@ fn ordered_plan_stops_after_limit_rows() -> TestResult {
     7,
   )
   .expect("range-aligned plan");
-  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all(), TimeoutBudget::empty()))?;
   assert_eq!(outcome.row_li.len(), 7);
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
@@ -431,7 +459,7 @@ fn ordered_plan_stops_after_limit_rows() -> TestResult {
     7,
   )
   .expect("descending plan");
-  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all(), TimeoutBudget::empty()))?;
   assert_eq!(outcome.part_scanned, 2);
   assert!(outcome.stopped_early);
 
@@ -485,7 +513,7 @@ fn ordered_plan_rejects_a_short_non_exhausted_page() -> TestResult {
     7,
   )
   .expect("range-aligned plan");
-  let outcome = block_on(plan.execute(&host, &KeyRange::all()))?;
+  let outcome = block_on(plan.execute(&host, &KeyRange::all(), TimeoutBudget::empty()))?;
   assert_eq!(
     outcome.row_li.len(),
     3,
@@ -563,7 +591,12 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
   let mut dir = PartitionDirectory::new(root);
   let mut host = MemHost::new();
 
-  let phys = block_on(drop_partition(&mut host, &mut dir, &[0]))?;
+  let phys = block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[0],
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(phys, 101);
   let mut destroyed = host.destroyed_li.borrow().clone();
   destroyed.sort_unstable();
@@ -577,7 +610,12 @@ fn drop_subtree_destroys_every_leaf_range() -> TestResult {
     "a dropped sub-tree is removed from routing"
   );
 
-  block_on(drop_partition(&mut host, &mut dir, &[1]))?;
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[1],
+    TimeoutBudget::empty(),
+  ))?;
   let mut destroyed = host.destroyed_li.borrow().clone();
   destroyed.sort_unstable();
   assert_eq!(destroyed, vec![201, 202, 301, 302]);
@@ -620,7 +658,12 @@ fn drop_depth_three_subtree_skips_intermediate_tables() -> TestResult {
   )?;
   let mut dir = PartitionDirectory::new(root);
   let mut host = MemHost::new();
-  block_on(drop_partition(&mut host, &mut dir, &[0]))?;
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[0],
+    TimeoutBudget::empty(),
+  ))?;
   assert_eq!(
     *host.destroyed_li.borrow(),
     vec![401],
@@ -651,9 +694,20 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
   )?;
   let mut dir = PartitionDirectory::new(root);
   let mut host = MemHost::new();
-  let mut fsm = block_on(begin_detach(&mut host, &mut dir, &[0], 77))?;
+  let mut fsm = block_on(begin_detach(
+    &mut host,
+    &mut dir,
+    &[0],
+    77,
+    TimeoutBudget::empty(),
+  ))?;
   host.drain_cnt.set(3);
-  let poll = block_on(poll_detach(&mut host, &mut dir, &mut fsm))?;
+  let poll = block_on(poll_detach(
+    &mut host,
+    &mut dir,
+    &mut fsm,
+    TimeoutBudget::empty(),
+  ))?;
   assert!(
     matches!(
       poll,
@@ -669,7 +723,12 @@ fn detaching_a_subtree_drains_every_leaf_table() -> TestResult {
   );
   host.drain_cnt.set(0);
   assert!(matches!(
-    block_on(poll_detach(&mut host, &mut dir, &mut fsm))?,
+    block_on(poll_detach(
+      &mut host,
+      &mut dir,
+      &mut fsm,
+      TimeoutBudget::empty()
+    ))?,
     DetachPoll::Detached
   ));
   Ok(())

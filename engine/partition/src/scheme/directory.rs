@@ -2,7 +2,7 @@
 
 use core::slice;
 
-use anydb_base::{ColId, TierPolicy};
+use anydb_base::{ColId, TierPolicy, TimeoutBudget};
 
 use crate::{
   error::{Error, Result},
@@ -236,11 +236,12 @@ impl PartitionDirectory {
     host: &mut H,
     parent: &[usize],
     candidate: Partition,
+    budget: TimeoutBudget,
   ) -> Result<()> {
     if candidate.bound.is_default() {
-      return self.create_default(host, parent, candidate).await;
+      return self.create_default(host, parent, candidate, budget).await;
     }
-    let (default, epoch) = {
+    let (default, epoch, epoch_before, tenant_id, db_id, root_table_id) = {
       let scheme = self.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       scheme.validate_candidate(&candidate)?;
       (
@@ -248,11 +249,15 @@ impl PartitionDirectory {
           .default_part()
           .map(|part| (part.meta.phys_table_id, part.meta.name.clone())),
         scheme.schema_epoch.saturating_add(1),
+        scheme.schema_epoch,
+        scheme.tenant_id,
+        scheme.db_id,
+        scheme.root_table_id,
       )
     };
     if let Some((phys_table_id, name)) = default
       && host
-        .scan_matching_any(phys_table_id, slice::from_ref(&candidate.bound))
+        .scan_matching_any(phys_table_id, slice::from_ref(&candidate.bound), budget)
         .await?
         != 0
     {
@@ -266,11 +271,20 @@ impl PartitionDirectory {
     let mut path = parent.to_vec();
     path.push(self.scheme(parent).map_or(0, |scheme| scheme.part_li.len()));
     host
-      .commit_catalog(PartitionCatalogReq {
-        path: &path,
-        state: PartitionState::Attached,
-        schema_epoch: epoch,
-      })
+      .commit_catalog(
+        PartitionCatalogReq {
+          path: &path,
+          state: PartitionState::Attached,
+          tenant_id,
+          db_id,
+          root_table_id,
+          schema_epoch: epoch,
+          expected_schema_epoch: epoch_before,
+          partition_meta: Some(candidate.meta.clone()),
+          destroy_phys_li: Vec::new(),
+        },
+        budget,
+      )
       .await?;
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
     scheme.add_partition(candidate)?;
@@ -285,13 +299,14 @@ impl PartitionDirectory {
     host: &mut H,
     parent: &[usize],
     candidate: Partition,
+    budget: TimeoutBudget,
   ) -> Result<()> {
     if !candidate.bound.is_default() {
       return Err(Error::InvalidBound(
         "default partition requires a default bound",
       ));
     }
-    let (bound_li, first_name, epoch, next_idx) = {
+    let (bound_li, first_name, epoch, epoch_before, next_idx, tenant_id, db_id, root_table_id) = {
       let scheme = self.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       if matches!(scheme.strategy, PartitionStrategy::Hash { .. }) {
         return Err(Error::InvalidBound("hash scheme has no default partition"));
@@ -313,12 +328,16 @@ impl PartitionDirectory {
         bound_li,
         first_name,
         scheme.schema_epoch.saturating_add(1),
+        scheme.schema_epoch,
         scheme.part_li.len(),
+        scheme.tenant_id,
+        scheme.db_id,
+        scheme.root_table_id,
       )
     };
     if !bound_li.is_empty()
       && host
-        .scan_matching_any(candidate.meta.phys_table_id, &bound_li)
+        .scan_matching_any(candidate.meta.phys_table_id, &bound_li, budget)
         .await?
         != 0
     {
@@ -330,11 +349,20 @@ impl PartitionDirectory {
     let mut path = parent.to_vec();
     path.push(next_idx);
     host
-      .commit_catalog(PartitionCatalogReq {
-        path: &path,
-        state: PartitionState::Attached,
-        schema_epoch: epoch,
-      })
+      .commit_catalog(
+        PartitionCatalogReq {
+          path: &path,
+          state: PartitionState::Attached,
+          tenant_id,
+          db_id,
+          root_table_id,
+          schema_epoch: epoch,
+          expected_schema_epoch: epoch_before,
+          partition_meta: Some(candidate.meta.clone()),
+          destroy_phys_li: Vec::new(),
+        },
+        budget,
+      )
       .await?;
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
     scheme.add_default(candidate)?;

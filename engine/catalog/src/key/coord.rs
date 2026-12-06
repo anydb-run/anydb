@@ -18,14 +18,6 @@ pub fn node_lease_prefix() -> Vec<u8> {
   table_prefix(SYS_NODE_LEASE)
 }
 
-/// Key of the online DDL scheduler lease of one database.
-pub fn ddl_lease_key(tenant_id: u64, db_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_DDL_LEASE, ID_LEN * 2);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
-  out
-}
-
 /// Key of one online DDL shard lease: `SYS_DDL_LEASE('l', shard)`.
 pub fn ddl_shard_lease_key(shard: u16) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_DDL_LEASE, 1 + 2);
@@ -74,6 +66,19 @@ pub fn gc_lease_key(keyspace_id: u32) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_GC_LEASE, 1 + 4);
   out.push(GC_LEASE_ROW_TAG);
   push_u32(&mut out, keyspace_id);
+  out
+}
+
+/// Key of one materialized-view refresh lease.
+///
+/// The layout mirrors the partition crate's original
+/// `b't' || encode_i64(SYS_IVM_LEASE) || b"_r" || tenant || database || view`
+/// so persisted rows stay addressable from the catalog alone.
+pub fn ivm_lease_key(tenant_id: u64, db_id: u64, view_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_IVM_LEASE, ID_LEN * 3);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  push_u64(&mut out, view_id);
   out
 }
 

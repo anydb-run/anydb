@@ -9,7 +9,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::KeyRange;
+use anydb_base::{KeyRange, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
 
 use crate::{
@@ -107,7 +107,7 @@ impl AppendPlan {
         if req_li.is_empty() {
           break;
         }
-        let out_li = host.scan_window(req_li).await?;
+        let out_li = host.scan_window(req_li, template.budget).await?;
         window_cnt += 1;
         if out_li.len() != pending.iter().filter(|cursor| !cursor.done).count() {
           return Err(Error::Host(
@@ -188,6 +188,7 @@ impl PageCursor {
       range: KeyRange::new(&self.cursor, &self.end),
       limit: Some(self.page_size),
       order_col_li: self.template.order_col_li.clone(),
+      budget: self.template.budget,
     }
   }
 
@@ -309,6 +310,7 @@ impl OrderedAppendPlan {
     &self,
     host: &H,
     template: &KeyRange,
+    budget: TimeoutBudget,
   ) -> Result<OrderedAppendOutcome> {
     let mut row_li = Vec::new();
     let mut part_scanned = 0_usize;
@@ -333,8 +335,9 @@ impl OrderedAppendPlan {
           range: KeyRange::new(&cursor, &end),
           limit: Some(remaining),
           order_col_li: self.order_col_li.clone(),
+          budget,
         };
-        let mut out_li = host.scan_window(vec![req]).await?;
+        let mut out_li = host.scan_window(vec![req], budget).await?;
         let Some(outcome) = out_li.pop() else {
           return Err(Error::Host(
             "scan_window returned no outcome for an ordered scan",

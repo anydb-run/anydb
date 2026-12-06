@@ -39,6 +39,10 @@ use crate::{
 pub struct PartitionScheme {
   /// Relation name used by diagnostics.
   pub name: LocalHipStr<'static>,
+  /// Tenant owning the table.
+  pub tenant_id: u64,
+  /// Database owning the table.
+  pub db_id: u64,
   /// Logical root table identifier.
   pub root_table_id: u64,
   /// Physical root table identifier.
@@ -83,6 +87,8 @@ impl PartitionScheme {
     let index = rebuild(&part_li, cfg.strategy, &mut kind_li)?;
     Ok(Self {
       name: cfg.name,
+      tenant_id: cfg.tenant_id,
+      db_id: cfg.db_id,
       root_table_id: cfg.root_table_id,
       root_phys_table_id: cfg.root_phys_table_id,
       key_col_li: cfg.key_col_li,

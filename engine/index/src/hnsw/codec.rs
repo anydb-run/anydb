@@ -1,6 +1,6 @@
 //! Wire codecs and key layout for the KV-backed HNSW index.
 
-use anydb_base::KeyRange;
+use anydb_base::{IndexId, KeyRange};
 use anydb_tuple::{VectorFloat32, VectorFloat32Ref};
 
 use crate::{
@@ -218,7 +218,7 @@ pub struct KvHnsw {
   /// Physical table id.
   pub phys_table_id: i64,
   /// Index id.
-  pub index_id: i64,
+  pub index_id: IndexId,
   /// Mode A isolation scope.
   pub scope_id: Option<anydb_base::ScopeId>,
 }
@@ -229,7 +229,7 @@ impl KvHnsw {
     if self.phys_table_id < anydb_catalog::FIRST_USER_PHYS_TABLE_ID {
       return Err(Error::InvalidSpec("physical table id must be >= 1024"));
     }
-    if self.index_id < 0 {
+    if i64::try_from(self.index_id.get()).is_err() {
       return Err(Error::IdOverflow);
     }
     if self.scope_id == Some(anydb_base::ScopeId(0)) {
@@ -245,7 +245,8 @@ impl KvHnsw {
     if let Some(scope) = self.scope_id {
       col.extend_from_slice(&anydb_tuple::encode_scope_datum(scope.get()));
     }
-    Ok(anydb_tuple::encode_index_key(self.phys_table_id, self.index_id, &col, None).into_vec())
+    let index_id = i64::try_from(self.index_id.get()).map_err(|_| Error::IdOverflow)?;
+    Ok(anydb_tuple::encode_index_key(self.phys_table_id, index_id, &col, None).into_vec())
   }
 
   /// Key of the graph metadata row.

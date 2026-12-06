@@ -24,7 +24,7 @@ use core::{future::Future, ops::BitOrAssign};
 use std::collections::{BTreeMap, VecDeque};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
-use anydb_base::{DatabaseId, IndexId, KeyRange, ScopeId, TenantId, strinc};
+use anydb_base::{DatabaseId, IndexId, KeyRange, ScopeId, TenantId, TimeoutBudget, strinc};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_index::Handle;
 use anydb_store::SqlTxn;
@@ -140,13 +140,19 @@ pub struct GinWriteKey {
   pub doc: GinDocKey,
   /// Wall-clock millisecond passed to the adaptive allocator.
   pub now_ms: u64,
+  /// Statement budget bounding the sequence refill.
+  pub budget: TimeoutBudget,
 }
 
 impl GinWriteKey {
   /// Builds one write context.
   #[inline]
-  pub const fn new(doc: GinDocKey, now_ms: u64) -> Self {
-    Self { doc, now_ms }
+  pub const fn new(doc: GinDocKey, now_ms: u64, budget: TimeoutBudget) -> Self {
+    Self {
+      doc,
+      now_ms,
+      budget,
+    }
   }
 }
 
@@ -156,14 +162,21 @@ impl GinWriteKey {
 /// [`anydb_autoid::BoundedAutoIdCache`], which reserves windows with a CAS on
 /// the cluster-wide `SYS_AUTOID` row in an independent system transaction.
 pub trait GinDocAlloc {
-  /// Allocates one document number.
-  fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> impl Future<Output = Result<u64>>;
+  /// Allocates one document number under `budget`.
+  fn next_doc_id(
+    &self,
+    key: GinDocKey,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<u64>>;
 }
 
 impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
-  async fn next_doc_id(&self, key: GinDocKey, now_ms: u64) -> Result<u64> {
+  async fn next_doc_id(&self, key: GinDocKey, now_ms: u64, budget: TimeoutBudget) -> Result<u64> {
     let auto_key = AutoIdKey::system(AutoIdKind::GinDoc, key.tenant_id.get(), key.db_id.get());
-    let raw = self.alloc_one(auto_key, AutoIdKind::GinDoc, now_ms).await?;
+    let raw = self
+      .alloc_one_budget(auto_key, AutoIdKind::GinDoc, now_ms, budget)
+      .await?;
     u64::try_from(raw).map_err(|_| Error::GinDocId(raw))
   }
 }
@@ -174,17 +187,29 @@ impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
 /// is `!Send`, so a TiKV transaction binds without blocking an `hio` reactor.
 pub trait GinStore {
   /// Reads one key.
-  fn get(&mut self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>>;
+  fn get(
+    &mut self,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Option<Vec<u8>>>>;
 
   /// Reads multiple keys in order.
-  fn batch_get(&mut self, key_li: &[Vec<u8>])
-  -> impl Future<Output = Result<Vec<Option<Vec<u8>>>>>;
+  fn batch_get(
+    &mut self,
+    key_li: &[Vec<u8>],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>>>;
 
   /// Stores one key, overwriting any previous value.
-  fn put(&mut self, key: &[u8], value: &[u8]) -> impl Future<Output = Result<()>>;
+  fn put(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Removes one key.
-  fn delete(&mut self, key: &[u8]) -> impl Future<Output = Result<()>>;
+  fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
 
   /// Scans at most `limit` pairs of the half-open range `[begin, end)`.
   ///
@@ -195,6 +220,7 @@ pub trait GinStore {
     begin: &[u8],
     end: &[u8],
     limit: u32,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Vec<KvPair>>>;
 }
 
@@ -218,23 +244,33 @@ impl<'a> TiKvGinStore<'a> {
 }
 
 impl GinStore for TiKvGinStore<'_> {
-  async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+  async fn get(&mut self, key: &[u8], _budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
     self.txn.get(key).await.map_err(Error::from)
   }
 
-  async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+  async fn batch_get(
+    &mut self,
+    key_li: &[Vec<u8>],
+    _budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
     self.txn.batch_get(key_li).await.map_err(Error::from)
   }
 
-  async fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+  async fn put(&mut self, key: &[u8], value: &[u8], _budget: TimeoutBudget) -> Result<()> {
     self.txn.put(key, value).map_err(Error::from)
   }
 
-  async fn delete(&mut self, key: &[u8]) -> Result<()> {
+  async fn delete(&mut self, key: &[u8], _budget: TimeoutBudget) -> Result<()> {
     self.txn.delete(key).map_err(Error::from)
   }
 
-  async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> Result<Vec<KvPair>> {
+  async fn scan(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+    _budget: TimeoutBudget,
+  ) -> Result<Vec<KvPair>> {
     self.txn.scan(begin, end, limit).await.map_err(Error::from)
   }
 }
@@ -671,24 +707,30 @@ impl ShardedGin {
     handle: &Handle,
     vector: &TsVector,
   ) -> Result<u64> {
-    let doc_id = alloc.next_doc_id(write.doc, write.now_ms).await?;
-    if let Some(old_doc) = self.doc_of_handle(store, handle).await? {
-      self.tombstone_doc(store, old_doc).await?;
+    let budget = write.budget;
+    let doc_id = alloc.next_doc_id(write.doc, write.now_ms, budget).await?;
+    if let Some(old_doc) = self.doc_of_handle(store, handle, budget).await? {
+      self.tombstone_doc(store, old_doc, budget).await?;
     }
     store
-      .put(&self.key.doc_handle_key(doc_id), &encode_handle(handle))
+      .put(
+        &self.key.doc_handle_key(doc_id),
+        &encode_handle(handle),
+        budget,
+      )
       .await?;
     store
-      .put(&self.key.handle_key(handle), &doc_id.to_be_bytes())
+      .put(&self.key.handle_key(handle), &doc_id.to_be_bytes(), budget)
       .await?;
     store
-      .put(&self.key.doc_vector_key(doc_id), &vector.encode()?)
+      .put(&self.key.doc_vector_key(doc_id), &vector.encode()?, budget)
       .await?;
     for lexeme in vector.lexeme_li() {
       store
         .put(
           &self.key.delta_key(lexeme.text(), doc_id),
           &[DELTA_LIVE as u8],
+          budget,
         )
         .await?;
     }
@@ -696,21 +738,31 @@ impl ShardedGin {
   }
 
   /// Removes the document indexed for `handle`.
-  pub async fn delete(&self, store: &mut impl GinStore, handle: &Handle) -> Result<Option<u64>> {
+  pub async fn delete(
+    &self,
+    store: &mut impl GinStore,
+    handle: &Handle,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
     let handle_key = self.key.handle_key(handle);
-    let Some(raw) = store.get(&handle_key).await? else {
+    let Some(raw) = store.get(&handle_key, budget).await? else {
       return Ok(None);
     };
     let doc_id = read_u64(&raw).ok_or(Error::CorruptRow("handle row"))?;
-    store.delete(&handle_key).await?;
-    self.tombstone_doc(store, doc_id).await?;
+    store.delete(&handle_key, budget).await?;
+    self.tombstone_doc(store, doc_id, budget).await?;
     Ok(Some(doc_id))
   }
 
   /// Stages tombstones for every lexeme of one document.
-  async fn tombstone_doc(&self, store: &mut impl GinStore, doc_id: u64) -> Result<()> {
+  async fn tombstone_doc(
+    &self,
+    store: &mut impl GinStore,
+    doc_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     let vector_key = self.key.doc_vector_key(doc_id);
-    let Some(raw) = store.get(&vector_key).await? else {
+    let Some(raw) = store.get(&vector_key, budget).await? else {
       return Ok(());
     };
     let vector = TsVector::decode(&raw)?;
@@ -719,17 +771,25 @@ impl ShardedGin {
         .put(
           &self.key.delta_key(lexeme.text(), doc_id),
           &[DELTA_DEAD as u8],
+          budget,
         )
         .await?;
     }
-    store.delete(&vector_key).await?;
-    store.delete(&self.key.doc_handle_key(doc_id)).await?;
+    store.delete(&vector_key, budget).await?;
+    store
+      .delete(&self.key.doc_handle_key(doc_id), budget)
+      .await?;
     Ok(())
   }
 
   /// Document number currently mapped to `handle`.
-  async fn doc_of_handle(&self, store: &mut impl GinStore, handle: &Handle) -> Result<Option<u64>> {
-    let Some(raw) = store.get(&self.key.handle_key(handle)).await? else {
+  async fn doc_of_handle(
+    &self,
+    store: &mut impl GinStore,
+    handle: &Handle,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    let Some(raw) = store.get(&self.key.handle_key(handle), budget).await? else {
       return Ok(None);
     };
     read_u64(&raw)
@@ -742,15 +802,20 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     doc_id: u64,
+    budget: TimeoutBudget,
   ) -> Result<Option<TsVector>> {
-    let Some(raw) = store.get(&self.key.doc_vector_key(doc_id)).await? else {
+    let Some(raw) = store.get(&self.key.doc_vector_key(doc_id), budget).await? else {
       return Ok(None);
     };
     Ok(Some(TsVector::decode(&raw)?))
   }
 
   /// Merges pending deltas into compressed shards in bounded pages.
-  pub async fn compact(&self, store: &mut impl GinStore) -> Result<CompactReport> {
+  pub async fn compact(
+    &self,
+    store: &mut impl GinStore,
+    budget: TimeoutBudget,
+  ) -> Result<CompactReport> {
     let span = self.key.delta_scan_span();
     let mut report = CompactReport::default();
     let mut cursor = span.begin.clone();
@@ -758,7 +823,7 @@ impl ShardedGin {
       if past_end(&cursor, &span.end) {
         break;
       }
-      let page = store.scan(&cursor, &span.end, SCAN_PAGE).await?;
+      let page = store.scan(&cursor, &span.end, SCAN_PAGE, budget).await?;
       let Some((last_key, _)) = page.last() else {
         break;
       };
@@ -793,7 +858,7 @@ impl ShardedGin {
           .iter()
           .map(|group| self.key.chunk_key_escaped(&group.escaped, group.chunk))
           .collect();
-        let raw_li = store.batch_get(&key_li).await?;
+        let raw_li = store.batch_get(&key_li, budget).await?;
         for (group, raw_opt) in group_li.iter().zip(raw_li) {
           let (mut bitmap, existed) = match raw_opt {
             Some(raw) => (RoaringBitmap::deserialize_from(raw.as_slice())?, true),
@@ -810,19 +875,19 @@ impl ShardedGin {
           let chunk_key = self.key.chunk_key_escaped(&group.escaped, group.chunk);
           if bitmap.is_empty() {
             if existed {
-              store.delete(&chunk_key).await?;
+              store.delete(&chunk_key, budget).await?;
               report.chunk_delete_cnt += 1;
             }
           } else {
             let mut raw = Vec::with_capacity(bitmap.serialized_size());
             bitmap.serialize_into(&mut raw)?;
-            store.put(&chunk_key, &raw).await?;
+            store.put(&chunk_key, &raw, budget).await?;
             report.chunk_write_cnt += 1;
           }
         }
       }
       for (key, _) in page {
-        store.delete(&key).await?;
+        store.delete(&key, budget).await?;
       }
     }
     log::debug!(
@@ -835,7 +900,12 @@ impl ShardedGin {
   }
 
   /// Posting set of one lexeme: compressed shards overlaid with live deltas.
-  pub async fn lexeme_doc_set(&self, store: &mut impl GinStore, lexeme: &str) -> Result<DocSet> {
+  pub async fn lexeme_doc_set(
+    &self,
+    store: &mut impl GinStore,
+    lexeme: &str,
+    budget: TimeoutBudget,
+  ) -> Result<DocSet> {
     let mut out = DocSet::new();
     let mut escaped = Vec::with_capacity(lexeme.len());
     push_lexeme(&mut escaped, lexeme);
@@ -843,7 +913,7 @@ impl ShardedGin {
     let chunk_end = strinc(&chunk_begin).unwrap_or_default();
     let mut cursor = chunk_begin;
     loop {
-      let page = store.scan(&cursor, &chunk_end, SCAN_PAGE).await?;
+      let page = store.scan(&cursor, &chunk_end, SCAN_PAGE, budget).await?;
       let Some((last_key, _)) = page.last() else {
         break;
       };
@@ -868,7 +938,7 @@ impl ShardedGin {
     let delta_end = strinc(&delta_begin).unwrap_or_default();
     let mut cursor = delta_begin;
     loop {
-      let page = store.scan(&cursor, &delta_end, SCAN_PAGE).await?;
+      let page = store.scan(&cursor, &delta_end, SCAN_PAGE, budget).await?;
       let Some((last_key, _)) = page.last() else {
         break;
       };
@@ -893,7 +963,12 @@ impl ShardedGin {
   ///
   /// Chunk keys and delta keys are merge-joined by escaped lexeme, so only one
   /// lexeme's shard set is resident while a prefix matches many lexemes.
-  pub async fn prefix_doc_set(&self, store: &mut impl GinStore, prefix: &str) -> Result<DocSet> {
+  pub async fn prefix_doc_set(
+    &self,
+    store: &mut impl GinStore,
+    prefix: &str,
+    budget: TimeoutBudget,
+  ) -> Result<DocSet> {
     if prefix.is_empty() {
       return Ok(DocSet::new());
     }
@@ -905,8 +980,8 @@ impl ShardedGin {
     let mut deltas = PageCursor::new(delta_begin, delta_end);
     let mut out = DocSet::new();
     loop {
-      chunks.ensure(store, SCAN_PAGE).await?;
-      deltas.ensure(store, SCAN_PAGE).await?;
+      chunks.ensure(store, SCAN_PAGE, budget).await?;
+      deltas.ensure(store, SCAN_PAGE, budget).await?;
       let chunk_lexeme = chunks.peek_escaped_chunk(&self.key);
       let delta_lexeme = deltas.peek_escaped_delta(&self.key);
       let Some(lexeme) = min_lexeme(chunk_lexeme, delta_lexeme).map(<[u8]>::to_vec) else {
@@ -926,7 +1001,7 @@ impl ShardedGin {
             set.chunk_li.insert(chunk, bitmap);
           }
         }
-        chunks.ensure(store, SCAN_PAGE).await?;
+        chunks.ensure(store, SCAN_PAGE, budget).await?;
       }
       while let Some(escaped) = deltas.peek_escaped_delta(&self.key) {
         if escaped != lexeme.as_slice() {
@@ -938,7 +1013,7 @@ impl ShardedGin {
         if let Some((_, doc_id)) = self.key.parse_delta(&key) {
           apply_delta(&mut set, doc_id, &value)?;
         }
-        deltas.ensure(store, SCAN_PAGE).await?;
+        deltas.ensure(store, SCAN_PAGE, budget).await?;
       }
       out.or_assign(&set);
     }
@@ -950,6 +1025,7 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     doc_id_li: &[u64],
+    budget: TimeoutBudget,
   ) -> Result<Vec<Handle>> {
     if doc_id_li.is_empty() {
       return Ok(Vec::new());
@@ -958,7 +1034,7 @@ impl ShardedGin {
       .iter()
       .map(|&id| self.key.doc_handle_key(id))
       .collect();
-    let raw_li = store.batch_get(&key_li).await?;
+    let raw_li = store.batch_get(&key_li, budget).await?;
     let mut handle_li = Vec::with_capacity(raw_li.len());
     for raw in raw_li.into_iter().flatten() {
       handle_li.push(decode_handle(&raw)?);
@@ -967,13 +1043,17 @@ impl ShardedGin {
   }
 
   /// Every live document id of this index.
-  pub async fn all_doc_set(&self, store: &mut impl GinStore) -> Result<DocSet> {
+  pub async fn all_doc_set(
+    &self,
+    store: &mut impl GinStore,
+    budget: TimeoutBudget,
+  ) -> Result<DocSet> {
     let begin = self.key.doc_handle_prefix();
     let end = strinc(&begin).unwrap_or_default();
     let mut out = DocSet::new();
     let mut cursor = begin;
     loop {
-      let page = store.scan(&cursor, &end, SCAN_PAGE).await?;
+      let page = store.scan(&cursor, &end, SCAN_PAGE, budget).await?;
       let Some((last_key, _)) = page.last() else {
         break;
       };
@@ -1000,19 +1080,20 @@ impl ShardedGin {
     &'a self,
     store: &'a mut S,
     query: &'a TsQuery,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = Result<DocSet>> + 'a {
     Box::pin(async move {
       match query {
-        TsQuery::Lexeme(lexeme) => self.lexeme_doc_set(store, lexeme).await,
-        TsQuery::Prefix(prefix) => self.prefix_doc_set(store, prefix).await,
+        TsQuery::Lexeme(lexeme) => self.lexeme_doc_set(store, lexeme, budget).await,
+        TsQuery::Prefix(prefix) => self.prefix_doc_set(store, prefix, budget).await,
         TsQuery::Weighted { query, weight_mask } => {
           if weight_mask.is_empty() {
             return Ok(DocSet::new());
           }
           if contains_not(query) {
-            return self.all_doc_set(store).await;
+            return self.all_doc_set(store, budget).await;
           }
-          self.eval(&mut *store, query).await
+          self.eval(&mut *store, query, budget).await
         }
         TsQuery::And(item_li) => {
           let mut flat = Vec::new();
@@ -1032,14 +1113,14 @@ impl ShardedGin {
           // a wide prefix or disjunction scan.
           positive_li.sort_by_key(|item| query_cost_rank(item));
           let mut out = match positive_li.first() {
-            Some(first) => self.eval(&mut *store, first).await?,
-            None => self.all_doc_set(store).await?,
+            Some(first) => self.eval(&mut *store, first, budget).await?,
+            None => self.all_doc_set(store, budget).await?,
           };
           for item in positive_li.iter().skip(1) {
             if out.is_empty() {
               return Ok(out);
             }
-            let other = self.eval(&mut *store, item).await?;
+            let other = self.eval(&mut *store, item, budget).await?;
             out.and_assign(&other);
           }
           if out.is_empty() {
@@ -1049,7 +1130,7 @@ impl ShardedGin {
             if inner.needs_recheck() {
               continue;
             }
-            let excluded = self.eval(&mut *store, inner).await?;
+            let excluded = self.eval(&mut *store, inner, budget).await?;
             out.difference_assign(&excluded);
             if out.is_empty() {
               break;
@@ -1060,17 +1141,17 @@ impl ShardedGin {
         TsQuery::Or(item_li) => {
           let mut out = DocSet::new();
           for item in item_li {
-            let other = self.eval(&mut *store, item).await?;
+            let other = self.eval(&mut *store, item, budget).await?;
             out.or_assign(&other);
           }
           Ok(out)
         }
         TsQuery::Not(inner) => {
           if inner.needs_recheck() {
-            return self.all_doc_set(store).await;
+            return self.all_doc_set(store, budget).await;
           }
-          let mut universe = self.all_doc_set(store).await?;
-          let excluded = self.eval(&mut *store, inner).await?;
+          let mut universe = self.all_doc_set(store, budget).await?;
+          let excluded = self.eval(&mut *store, inner, budget).await?;
           universe.difference_assign(&excluded);
           Ok(universe)
         }
@@ -1078,15 +1159,15 @@ impl ShardedGin {
           let left_not = contains_not(left);
           let right_not = contains_not(right);
           match (left_not, right_not) {
-            (true, true) => self.all_doc_set(store).await,
-            (true, false) => self.eval(&mut *store, right).await,
-            (false, true) => self.eval(&mut *store, left).await,
+            (true, true) => self.all_doc_set(store, budget).await,
+            (true, false) => self.eval(&mut *store, right, budget).await,
+            (false, true) => self.eval(&mut *store, left, budget).await,
             (false, false) => {
-              let mut out = self.eval(&mut *store, left).await?;
+              let mut out = self.eval(&mut *store, left, budget).await?;
               if out.is_empty() {
                 return Ok(out);
               }
-              let other = self.eval(&mut *store, right).await?;
+              let other = self.eval(&mut *store, right, budget).await?;
               out.and_assign(&other);
               Ok(out)
             }
@@ -1096,8 +1177,13 @@ impl ShardedGin {
     })
   }
   /// Runs one query, verifying exact phrases against stored `tsvector` rows.
-  pub async fn search(&self, store: &mut impl GinStore, query: &TsQuery) -> Result<Vec<u64>> {
-    let candidate_set = self.eval(store, query).await?;
+  pub async fn search(
+    &self,
+    store: &mut impl GinStore,
+    query: &TsQuery,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<u64>> {
+    let candidate_set = self.eval(store, query, budget).await?;
     let doc_id_li: Vec<u64> = candidate_set.iter().collect();
     if !query.needs_recheck() || doc_id_li.is_empty() {
       return Ok(doc_id_li);
@@ -1106,7 +1192,7 @@ impl ShardedGin {
       .iter()
       .map(|&id| self.key.doc_vector_key(id))
       .collect();
-    let raw_li = store.batch_get(&key_li).await?;
+    let raw_li = store.batch_get(&key_li, budget).await?;
     let mut out = Vec::with_capacity(doc_id_li.len());
     for (doc_id, raw_opt) in doc_id_li.into_iter().zip(raw_li) {
       let Some(raw) = raw_opt else {
@@ -1125,8 +1211,9 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     query: &TsQuery,
+    budget: TimeoutBudget,
   ) -> Result<Vec<Handle>> {
-    let candidate_set = self.eval(store, query).await?;
+    let candidate_set = self.eval(store, query, budget).await?;
     let doc_id_li: Vec<u64> = candidate_set.iter().collect();
     if doc_id_li.is_empty() {
       return Ok(Vec::new());
@@ -1135,7 +1222,7 @@ impl ShardedGin {
       .iter()
       .map(|&id| self.key.doc_handle_key(id))
       .collect();
-    let handle_raw_li = store.batch_get(&handle_key_li).await?;
+    let handle_raw_li = store.batch_get(&handle_key_li, budget).await?;
     if !query.needs_recheck() {
       let mut handle_li = Vec::with_capacity(handle_raw_li.len());
       for raw in handle_raw_li.into_iter().flatten() {
@@ -1147,7 +1234,7 @@ impl ShardedGin {
       .iter()
       .map(|&id| self.key.doc_vector_key(id))
       .collect();
-    let vector_raw_li = store.batch_get(&vector_key_li).await?;
+    let vector_raw_li = store.batch_get(&vector_key_li, budget).await?;
     let mut handle_li = Vec::with_capacity(doc_id_li.len());
     for (handle_raw, vector_raw) in handle_raw_li.into_iter().zip(vector_raw_li) {
       let (Some(handle_raw), Some(vector_raw)) = (handle_raw, vector_raw) else {
@@ -1187,7 +1274,12 @@ impl PageCursor {
   }
 
   /// Fetches the next page when the buffered one is empty.
-  async fn ensure(&mut self, store: &mut impl GinStore, limit: u32) -> Result<()> {
+  async fn ensure(
+    &mut self,
+    store: &mut impl GinStore,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     if !self.page.is_empty() || self.done {
       return Ok(());
     }
@@ -1195,7 +1287,7 @@ impl PageCursor {
       self.done = true;
       return Ok(());
     }
-    let page = store.scan(&self.begin, &self.end, limit).await?;
+    let page = store.scan(&self.begin, &self.end, limit, budget).await?;
     if page.is_empty() {
       self.done = true;
       return Ok(());

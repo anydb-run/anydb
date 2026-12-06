@@ -6,6 +6,7 @@ use anydb_base::{
 };
 use hipstr::LocalHipStr;
 
+use super::partition::PartitionMeta;
 use crate::{
   codec,
   error::{Error, Result},
@@ -275,6 +276,58 @@ impl EnumTypeMeta {
   }
 }
 
+/// Physical index family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
+#[repr(u8)]
+pub enum IndexKind {
+  /// Ordered B-tree index.
+  #[default]
+  BTree = 0,
+  /// Inverted GIN index.
+  Gin = 1,
+  /// Hierarchical navigable small-world vector index.
+  Hnsw = 2,
+}
+
+impl IndexKind {
+  /// Raw discriminant.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a raw discriminant.
+  pub fn from_u8(raw: u8) -> Result<Self> {
+    match raw {
+      0 => Ok(Self::BTree),
+      1 => Ok(Self::Gin),
+      2 => Ok(Self::Hnsw),
+      _ => Err(Error::CorruptValue),
+    }
+  }
+}
+
+/// Engine-specific configuration of one index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexConfig {
+  /// Opaque bytes interpreted by the owning [`IndexKind`].
+  pub raw: Vec<u8>,
+}
+
+impl IndexConfig {
+  /// Builds a configuration from raw bytes.
+  #[inline]
+  pub fn new(raw: Vec<u8>) -> Self {
+    Self { raw }
+  }
+
+  /// Whether no configuration was stored.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.raw.is_empty()
+  }
+}
+
 /// One `pg_attribute` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMeta {
@@ -299,6 +352,8 @@ pub struct ColumnMeta {
   /// Base enum type OID when the column was declared with a user-defined
   /// `ENUM`; the wire type stays `text`/`_text`.
   pub enum_type_oid: Option<u32>,
+  /// F1 online lifecycle state, shared with index DDL.
+  pub state: IndexState,
 }
 
 impl ColumnMeta {
@@ -315,6 +370,7 @@ impl ColumnMeta {
       attgenerated: GeneratedKind::None,
       dropped: false,
       enum_type_oid: None,
+      state: IndexState::Public,
     }
   }
 
@@ -416,6 +472,10 @@ pub struct IndexMeta {
   pub pred_raw: Option<Vec<u8>>,
   /// Online lifecycle state.
   pub state: IndexState,
+  /// Physical index family.
+  pub kind: IndexKind,
+  /// Family-specific configuration (tokenizer, distance metric, beam width).
+  pub config: IndexConfig,
 }
 
 impl IndexMeta {
@@ -433,7 +493,17 @@ impl IndexMeta {
       expr_raw: None,
       pred_raw: None,
       state: IndexState::Public,
+      kind: IndexKind::BTree,
+      config: IndexConfig::default(),
     }
+  }
+
+  /// Selects the physical index family and configuration.
+  #[must_use]
+  pub fn with_kind(mut self, kind: IndexKind, config: IndexConfig) -> Self {
+    self.kind = kind;
+    self.config = config;
+    self
   }
 }
 
@@ -508,6 +578,8 @@ pub enum TableExt {
   Oracle(OracleTableExt),
   /// Per-column user-defined enum bindings.
   EnumOid(EnumOidExt),
+  /// Durable partition scheme.
+  Partition(PartitionMeta),
 }
 
 /// Ordered list of optional dialect extension records.
@@ -578,6 +650,15 @@ impl TableExtList {
   pub fn oracle(&self) -> Option<&OracleTableExt> {
     self.ext_li.iter().find_map(|ext| match ext {
       TableExt::Oracle(oracle) => Some(oracle),
+      _ => None,
+    })
+  }
+
+  /// Borrows the persisted partition scheme, if present.
+  #[inline]
+  pub fn partition(&self) -> Option<&PartitionMeta> {
+    self.ext_li.iter().find_map(|ext| match ext {
+      TableExt::Partition(part) => Some(part),
       _ => None,
     })
   }

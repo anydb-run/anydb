@@ -7,6 +7,7 @@
 //! `Assertion::NotExist` index insert, and PostgreSQL `AFTER` triggers fire
 //! only after every mutation and constraint check succeeded.
 
+use anydb_base::TimeoutBudget;
 use log::{debug, warn};
 
 use crate::{
@@ -51,6 +52,7 @@ pub async fn move_row<H: MoveHost>(
   host: &mut H,
   dir: &PartitionDirectory,
   plan: &MovePlan,
+  budget: TimeoutBudget,
 ) -> Result<MoveOutcome> {
   let src = dir
     .part(&plan.src_path)
@@ -85,17 +87,20 @@ pub async fn move_row<H: MoveHost>(
     )?;
   }
   let cross = src.meta.phys_table_id != dst.meta.phys_table_id;
-  host.savepoint().await?;
-  if let Err(err) = host.verify_catalog_epoch(plan.catalog_epoch).await {
-    if let Err(rollback) = host.rollback_to_savepoint().await {
+  host.savepoint(budget).await?;
+  if let Err(err) = host.verify_catalog_epoch(plan.catalog_epoch, budget).await {
+    if let Err(rollback) = host.rollback_to_savepoint(budget).await {
       warn!("move row savepoint rollback failed: {rollback}");
     }
     return Err(err);
   }
-  match execute_move(host, plan, src, dst, cross).await {
-    Ok(outcome) => Ok(outcome),
+  match execute_move(host, plan, src, dst, cross, budget).await {
+    Ok(outcome) => {
+      host.release_savepoint(budget).await?;
+      Ok(outcome)
+    }
     Err(err) => {
-      if let Err(rollback) = host.rollback_to_savepoint().await {
+      if let Err(rollback) = host.rollback_to_savepoint(budget).await {
         warn!("move row savepoint rollback failed: {rollback}");
       }
       Err(err)
@@ -110,10 +115,11 @@ async fn execute_move<H: MoveHost>(
   src: &Partition,
   dst: &Partition,
   cross: bool,
+  budget: TimeoutBudget,
 ) -> Result<MoveOutcome> {
   let mut trigger_li = Vec::with_capacity(7);
   let locked = host
-    .lock_row(src.meta.phys_table_id, &plan.src_row.key)
+    .lock_row(src.meta.phys_table_id, &plan.src_row.key, budget)
     .await?;
   let Some(locked_value) = locked else {
     return Err(Error::SourceRowMissing);
@@ -133,6 +139,7 @@ async fn execute_move<H: MoveHost>(
     src.meta.phys_table_id,
     &plan.src_row,
     Some(&plan.dst_row.value),
+    budget,
   )
   .await?;
   trigger_li.push(TriggerKind::BeforeUpdate);
@@ -143,6 +150,7 @@ async fn execute_move<H: MoveHost>(
       src.meta.phys_table_id,
       &plan.src_row,
       None,
+      budget,
     )
     .await?;
     trigger_li.push(TriggerKind::BeforeDelete);
@@ -150,11 +158,11 @@ async fn execute_move<H: MoveHost>(
 
   for index in &plan.src_row.index_li {
     host
-      .delete_index(src.meta.phys_table_id, index.index_id, &index.key)
+      .delete_index(src.meta.phys_table_id, index.index_id, &index.key, budget)
       .await?;
   }
   host
-    .delete_row(src.meta.phys_table_id, &plan.src_row.key)
+    .delete_row(src.meta.phys_table_id, &plan.src_row.key, budget)
     .await?;
 
   // Constraint checks run after the old row is gone but before the new one is
@@ -164,12 +172,15 @@ async fn execute_move<H: MoveHost>(
       continue;
     };
     let conflict = host
-      .unique_probe(UniqueProbe {
-        phys_table_id: dst.meta.phys_table_id,
-        index: index.clone(),
-        key: Some(key),
-        exclude_row_key: (!cross).then(|| plan.src_row.key.clone()),
-      })
+      .unique_probe(
+        UniqueProbe {
+          phys_table_id: dst.meta.phys_table_id,
+          index: index.clone(),
+          key: Some(key),
+          exclude_row_key: (!cross).then(|| plan.src_row.key.clone()),
+        },
+        budget,
+      )
       .await?;
     if conflict {
       return Err(Error::UniqueViolation(index.index_id));
@@ -183,6 +194,7 @@ async fn execute_move<H: MoveHost>(
       dst.meta.phys_table_id,
       &plan.dst_row,
       None,
+      budget,
     )
     .await?;
     trigger_li.push(TriggerKind::BeforeInsert);
@@ -193,7 +205,7 @@ async fn execute_move<H: MoveHost>(
       .iter()
       .any(|spec| spec.index_id == index.index_id);
     host
-      .insert_index(dst.meta.phys_table_id, index.index_id, &index.key, unique)
+      .insert_index(dst.meta.phys_table_id, index, unique, budget)
       .await?;
   }
   host
@@ -201,6 +213,7 @@ async fn execute_move<H: MoveHost>(
       dst.meta.phys_table_id,
       &plan.dst_row.key,
       &plan.dst_row.value,
+      budget,
     )
     .await?;
 
@@ -212,6 +225,7 @@ async fn execute_move<H: MoveHost>(
       src.meta.phys_table_id,
       &plan.src_row,
       None,
+      budget,
     )
     .await?;
     trigger_li.push(TriggerKind::AfterDelete);
@@ -221,6 +235,7 @@ async fn execute_move<H: MoveHost>(
       dst.meta.phys_table_id,
       &plan.dst_row,
       None,
+      budget,
     )
     .await?;
     trigger_li.push(TriggerKind::AfterInsert);
@@ -231,6 +246,7 @@ async fn execute_move<H: MoveHost>(
       dst.meta.phys_table_id,
       &plan.dst_row,
       None,
+      budget,
     )
     .await?;
     trigger_li.push(TriggerKind::AfterUpdate);
@@ -241,6 +257,7 @@ async fn execute_move<H: MoveHost>(
     dst.meta.phys_table_id,
     &plan.dst_row,
     None,
+    budget,
   )
   .await?;
   trigger_li.push(TriggerKind::Returning);
@@ -257,15 +274,19 @@ async fn fire<H: MoveHost>(
   phys_table_id: i64,
   row: &RowImage,
   new_value: Option<&[u8]>,
+  budget: TimeoutBudget,
 ) -> Result<()> {
   host
-    .fire_trigger(TriggerEvent {
-      kind,
-      phys_table_id,
-      key: &row.key,
-      value: &row.value,
-      new_value,
-    })
+    .fire_trigger(
+      TriggerEvent {
+        kind,
+        phys_table_id,
+        key: &row.key,
+        value: &row.value,
+        new_value,
+      },
+      budget,
+    )
     .await
 }
 

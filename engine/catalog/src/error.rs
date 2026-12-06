@@ -4,7 +4,8 @@ use core::result;
 
 use anydb_base::{
   RoleId, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_OBJECT, SqlDiag, TenantId, TimeoutKind,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TenantId, TimeoutKind,
 };
 use thiserror::Error;
 
@@ -101,6 +102,21 @@ pub enum Error {
     schema_id: anydb_base::SchemaId,
   },
 
+  /// A planned descriptor version no longer matches the committed catalog.
+  #[error("schema fence for table {table_id}: expected version {expected}, found {actual}")]
+  SchemaFence {
+    /// Fenced table.
+    table_id: TableId,
+    /// Version the statement was planned against.
+    expected: u64,
+    /// Current committed version.
+    actual: u64,
+  },
+
+  /// The fenced descriptor no longer exists.
+  #[error("fenced table {0} no longer exists")]
+  FenceTableMissing(TableId),
+
   /// A role name is already taken inside the same tenant namespace.
   #[error("role \"{name}\" already exists in tenant {tenant_id}")]
   RoleExists {
@@ -139,6 +155,8 @@ impl Error {
       Self::RoleNotFound { .. } | Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => {
         SQLSTATE_UNDEFINED_OBJECT
       }
+      Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
+      Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
@@ -147,6 +165,7 @@ impl Error {
   /// Whether retrying the whole transaction may succeed.
   pub fn is_retryable(&self) -> bool {
     match self {
+      Self::SchemaFence { .. } => true,
       Self::Kv(error) => error.is_retryable(),
       _ => false,
     }
@@ -195,6 +214,8 @@ impl From<Error> for anydb_base::Error {
       Error::RoleNotFound { .. } => Self::Catalog("role not found"),
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
       Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
+      Error::SchemaFence { .. } => Self::Conflict,
+      Error::FenceTableMissing(_) => Self::UndefinedTable("table"),
     }
   }
 }

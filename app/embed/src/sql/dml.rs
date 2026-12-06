@@ -3473,7 +3473,7 @@ async fn find_conflict(
     return Ok(Some((handle.clone(), value_li, name)));
   }
   let probe_handle = handle.cloned().unwrap_or(Handle::Int(0));
-  let mut index_row = IndexRow::new(probe_handle.encode_handle());
+  let mut index_row = IndexRow::new();
   for (col, value) in row {
     index_row = index_row.with_field(*col, value.clone());
   }

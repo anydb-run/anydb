@@ -11,6 +11,9 @@ mod tso;
 
 pub use self::{
   client::PdClient,
-  gc::{DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcPd, GcState, TxnSafePointAdvance},
+  gc::{
+    DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState,
+    TxnSafePointAdvance,
+  },
   tso::{TsoAlloc, TsoBatcher, TsoSource},
 };

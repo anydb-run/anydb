@@ -78,7 +78,7 @@ fn coordination_bookkeeping_is_system_but_not_metadata() {
 fn table_meta_canonical_format_round_trips_tier_policy() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 1);
+  assert_eq!(raw[OBJ_HEADER_LEN], 2);
   assert_eq!(TableMeta::decode(&raw)?, meta);
 
   let mut with_attr = meta.clone();

@@ -547,11 +547,25 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             ttl: GC_ADVANCE_TTL_MS,
           };
           if let Some(pd) = &engine.real_pd {
-            let _ =
-              advance_drain_queue(engine.gc_queue(), &gc, pd.as_ref(), &backend, policy).await;
+            let _ = advance_drain_queue(
+              engine.gc_queue(),
+              &gc,
+              pd.as_ref(),
+              &backend,
+              policy,
+              &usage_abort_tok,
+            )
+            .await;
           } else {
-            let _ =
-              advance_drain_queue(engine.gc_queue(), &gc, &engine.cluster, &backend, policy).await;
+            let _ = advance_drain_queue(
+              engine.gc_queue(),
+              &gc,
+              &engine.cluster,
+              &backend,
+              policy,
+              &usage_abort_tok,
+            )
+            .await;
           }
         }
       }

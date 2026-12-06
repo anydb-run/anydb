@@ -12,7 +12,7 @@ use anydb_catalog::{CatalogInvalidation, DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_cdc::{
   ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchRouter, WatchWorker,
 };
-use anydb_ddl::{GcAdvance, GcQueue, Result as DdlResult};
+use anydb_ddl::{GcAdvance, GcQueue, GcRun, Result as DdlResult};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
 use anydb_kv::{GcCoordinator, GcPd, KvBackend, KvClient};
 use anydb_pg_proto::PgResult;
@@ -24,7 +24,7 @@ use hio::{
   chan::{AsyncRx, MAsyncRx, MAsyncTx, mpmc, mpsc},
   topo::{Placement, Topology, pin_verify, probe},
 };
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 pub use session::{SessionHandle, own_output};
 use topology::{
   CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
@@ -613,9 +613,17 @@ impl AnyDbInstance {
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
+          let abort = self.usage_abort.token();
           if let Some(pd) = &self.engine.real_pd {
-            let _ = advance_drain_queue(self.engine.gc_queue(), &gc, pd.as_ref(), &backend, policy)
-              .await?;
+            let _ = advance_drain_queue(
+              self.engine.gc_queue(),
+              &gc,
+              pd.as_ref(),
+              &backend,
+              policy,
+              &abort,
+            )
+            .await?;
           } else {
             let _ = advance_drain_queue(
               self.engine.gc_queue(),
@@ -623,6 +631,7 @@ impl AnyDbInstance {
               &self.engine.cluster,
               &backend,
               policy,
+              &abort,
             )
             .await?;
           }
@@ -781,10 +790,20 @@ pub(crate) async fn advance_drain_queue<P: GcPd, B: KvClient>(
   pd: &P,
   backend: &B,
   policy: GcAdvance,
+  abort: &AbortToken,
 ) -> DdlResult<usize> {
   let mut taken = take(&mut *slot.borrow_mut());
   let res = taken
-    .advance_and_drain(gc, pd, backend, policy, TimeoutBudget::empty())
+    .advance_and_drain(
+      gc,
+      pd,
+      backend,
+      GcRun {
+        policy,
+        budget: TimeoutBudget::empty(),
+        abort,
+      },
+    )
     .await;
   *slot.borrow_mut() = taken;
   res

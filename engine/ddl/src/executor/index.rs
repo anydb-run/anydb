@@ -2,15 +2,17 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, TimeoutKind, tso_physical_ms};
 use anydb_catalog::{IndexMeta, IndexState, SchemaDiffKind, TableMeta, obj_key};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 /// One scanned row key/value pair.
 type RowPair = (Vec<u8>, Vec<u8>);
+use anydb_index::{Handle, IndexSpec, Maintainer, Row};
 use anydb_store::{TableStore, index_scope_range};
 use hio::maybe_yield;
+use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
@@ -139,8 +141,14 @@ impl<B: KvClient> DdlExecutor<B> {
       .index(index_id)
       .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?
       .clone();
+    let abort = super::detached_abort();
+    let run = BackfillRun {
+      batch,
+      budget,
+      abort: &abort,
+    };
     let backfilled_n = self
-      .backfill_index(&next, &reorg_index, handle_col, batch, budget)
+      .backfill_index(&next, &reorg_index, handle_col, run)
       .await?;
 
     set_index_state(&mut next, index_id, IndexState::Public)?;
@@ -160,12 +168,17 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     index: &IndexMeta,
     handle_col: ColId,
-    batch: u32,
-    budget: TimeoutBudget,
+    run: BackfillRun<'_>,
   ) -> Result<usize> {
+    let BackfillRun {
+      batch,
+      budget,
+      abort,
+    } = run;
     let store = TableStore::new(meta.clone(), handle_col)?;
     let prefix = store.row_prefix();
     let projection = backfill_projection(meta, index, &store)?;
+    let spec = store.prepare_backfill(index)?;
     let span = super::range_pair(&store.row_range());
     let mut scanned = 0_usize;
     for (task_begin, task_end) in self.backfill_task_li(&span) {
@@ -173,6 +186,9 @@ impl<B: KvClient> DdlExecutor<B> {
       let mut effective = batch;
       let mut unit_retry = 0_u8;
       loop {
+        if abort.is_aborted() {
+          return Err(Error::Timeout(TimeoutKind::Statement));
+        }
         if let Some(kind) = budget.expired_kind(Instant::now()) {
           return Err(Error::Timeout(kind));
         }
@@ -201,6 +217,7 @@ impl<B: KvClient> DdlExecutor<B> {
             BackfillCtx {
               store: &store,
               index,
+              spec: &spec,
               prefix: &prefix,
               projection: &projection,
             },
@@ -254,6 +271,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let BackfillCtx {
       store,
       index,
+      spec,
       prefix,
       projection,
     } = ctx;
@@ -266,7 +284,9 @@ impl<B: KvClient> DdlExecutor<B> {
         "scanned row key escaped the table prefix",
       ))?;
       let value_li = decode_projected(store, raw, projection)?;
-      let Some(write) = store.index_backfill_write(index, pk_tuple, value_li)? else {
+      let handle = Handle::from_pk_tuple(pk_tuple);
+      let row = Row::from_field_li(value_li);
+      let Some(write) = Maintainer::with_state(spec, index.state).backfill(&row, &handle)? else {
         continue;
       };
       match write.value {
@@ -396,16 +416,25 @@ impl<B: KvClient> DdlExecutor<B> {
           .with_assertion(Assertion::Exist),
       );
       commit_mutation_li_at(self.backend(), mutation_li, ver_ts, budget).await?;
-      self.wait_schema_convergence(ver, budget).await?;
+      let abort = super::detached_abort();
+      self.wait_schema_convergence(ver, budget, &abort).await?;
     }
     Ok(())
   }
 }
 
 /// Borrowed inputs of one backfill batch.
+/// One bounded index backfill run: page size, deadline and cancellation.
+struct BackfillRun<'a> {
+  batch: u32,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+}
+
 struct BackfillCtx<'a> {
   store: &'a TableStore,
   index: &'a IndexMeta,
+  spec: &'a IndexSpec,
   prefix: &'a [u8],
   projection: &'a [ColId],
 }

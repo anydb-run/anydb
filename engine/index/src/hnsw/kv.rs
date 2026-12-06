@@ -16,7 +16,7 @@ use std::{
 
 use anydb_base::{TimeoutBudget, strinc};
 use anydb_catalog::{BoundedLru, commit_mutation_li, commit_mutation_li_at};
-use anydb_kv::{GetReq, KvBackend, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -222,31 +222,35 @@ impl<B: KvClient> KvHnswIndex<B> {
   ///
   /// The delta row is committed through the shared catalog commit kernel, so
   /// the queue survives node restarts and is visible to every node.
-  pub async fn enqueue(&mut self, node: u64) -> Result<()> {
+  pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
     let key = self.spec.delta_key(node)?;
     self
-      .commit_li(
-        vec![MutationEntry::put(&key, &MARKER_VALUE)],
-        &key,
-        TimeoutBudget::empty(),
-      )
+      .commit_li(vec![MutationEntry::put(&key, &MARKER_VALUE)], &key, budget)
       .await?;
     self.delta_n = self.delta_n.saturating_add(1);
     Ok(())
   }
 
   /// Queues one node inside a caller-owned transaction.
-  pub fn enqueue_in_txn(&mut self, txn: &mut TiKvTxn<KvBackend>, node: u64) -> Result<()> {
+  pub fn enqueue_in_txn<C: KvClient + Clone + 'static>(
+    &mut self,
+    txn: &mut TiKvTxn<C>,
+    node: u64,
+  ) -> Result<()> {
     txn.put(&self.spec.delta_key(node)?, &MARKER_VALUE)?;
     self.delta_n = self.delta_n.saturating_add(1);
     Ok(())
   }
 
   /// Persists one vector and its level-0 adjacency, then caches both.
-  pub async fn put_node(&mut self, node: u64, vector: &[f32], neighbor_li: &[u64]) -> Result<()> {
-    self
-      .put_node_at(node, vector, neighbor_li, TimeoutBudget::empty())
-      .await
+  pub async fn put_node(
+    &mut self,
+    node: u64,
+    vector: &[f32],
+    neighbor_li: &[u64],
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.put_node_at(node, vector, neighbor_li, budget).await
   }
 
   /// Persists one vector and its level-0 adjacency under `budget`.
@@ -315,12 +319,13 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Persists one vector and its level-0 adjacency inside a caller transaction.
-  pub async fn put_node_in_txn(
+  pub async fn put_node_in_txn<C: KvClient + Clone + 'static>(
     &mut self,
-    txn: &mut TiKvTxn<KvBackend>,
+    txn: &mut TiKvTxn<C>,
     node: u64,
     vector: &[f32],
     neighbor_li: &[u64],
+    _budget: TimeoutBudget,
   ) -> Result<()> {
     validate_vector(vector)?;
     let vector_key = self.spec.vector_key(node)?;
@@ -354,8 +359,8 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Persists a tombstone for one node.
-  pub async fn mark_tombstone(&mut self, node: u64) -> Result<()> {
-    self.mark_tombstone_at(node, TimeoutBudget::empty()).await
+  pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
+    self.mark_tombstone_at(node, budget).await
   }
 
   /// Persists a tombstone under `budget`.
@@ -370,7 +375,11 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Persists a tombstone inside a caller transaction.
-  pub fn mark_tombstone_in_txn(&mut self, txn: &mut TiKvTxn<KvBackend>, node: u64) -> Result<()> {
+  pub fn mark_tombstone_in_txn<C: KvClient + Clone + 'static>(
+    &mut self,
+    txn: &mut TiKvTxn<C>,
+    node: u64,
+  ) -> Result<()> {
     txn.put(&self.spec.tombstone_key(node)?, &MARKER_VALUE)?;
     self.vector_cache.remove(&node);
     self.upper.remove_node(node, u8::MAX);
@@ -382,8 +391,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// The whole merge reads at one snapshot timestamp and commits adjacency,
   /// metadata and queue deletions in one transaction, so a crash never leaves
   /// a half-linked level.
-  pub async fn flush_delta(&mut self, limit: usize) -> Result<usize> {
-    let budget = TimeoutBudget::empty();
+  pub async fn flush_delta(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
     let start_ts = self.backend.tso().await?;
     let delta_prefix = self.spec.delta_prefix()?;
     let delta_raw_li = self
@@ -492,10 +500,16 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Searches at a fresh snapshot timestamp.
-  pub async fn search(&self, query: &[f32], k: usize, ef_search: usize) -> Result<Vec<(u64, f64)>> {
+  pub async fn search(
+    &self,
+    query: &[f32],
+    k: usize,
+    ef_search: usize,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(u64, f64)>> {
     let snapshot_ts = self.backend.tso().await?;
     self
-      .search_at(query, k, ef_search, snapshot_ts, TimeoutBudget::empty())
+      .search_at(query, k, ef_search, snapshot_ts, budget)
       .await
   }
 

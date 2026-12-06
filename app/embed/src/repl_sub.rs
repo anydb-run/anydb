@@ -3,7 +3,7 @@
 use core::{cell::RefCell, result::Result, time::Duration};
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId};
+use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
@@ -597,6 +597,7 @@ impl EmbedInboundSink {
       tenant_id: *tenant_id,
       db_id: *db_id,
       now_ms: unix_now_ms(),
+      budget: TimeoutBudget::empty(),
     };
     tier2
       .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])

@@ -40,6 +40,5 @@ pub use online::{
 };
 pub use row::{Row, RowView};
 pub use spec::{
-  DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown,
-  supports_tikv_index_pushdown_types,
+  DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
 };

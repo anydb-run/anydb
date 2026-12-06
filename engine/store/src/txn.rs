@@ -17,10 +17,12 @@ use std::{
 };
 
 use anydb_base::{LockStrength, LockWait, ScopeId, TimeoutBudget, TimeoutKind};
+use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi};
 use anydb_kv::{
   GetReq, KeyspaceCodec, KvBackend, KvClient, KvError, KvIdentity, MockCluster, MockTiKvClient,
   ReadMode, ScanReq, TiKvClient, TiKvTxn, TxnCfg, TxnMode,
 };
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -143,6 +145,8 @@ pub struct OverlayEntry {
   pub depth: u16,
   /// New value, or `None` for a delete.
   pub value: Option<Vec<u8>>,
+  /// Prewrite assertion attached to this key.
+  pub assertion: Option<Assertion>,
 }
 
 /// Local write stack keyed by logical key in memcomparable order.
@@ -316,7 +320,7 @@ impl TxnUsageBuf {
 }
 
 /// Transaction settings resolved from the session and tenant policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlTxnCfg {
   /// Storage transaction configuration.
   pub kv: TxnCfg,
@@ -335,6 +339,10 @@ pub struct SqlTxnCfg {
   pub lock_wait_ms: u64,
   /// Whether `READ COMMITTED` snapshot reads validate latest commit timestamps via `ReadMode::RcCheckTs`.
   pub enable_rc_check_ts: bool,
+  /// Metrics label forwarded to every KV request of this transaction.
+  pub request_source: Option<LocalHipStr<'static>>,
+  /// Descriptor version this transaction was planned against.
+  pub schema_fence: Option<SchemaFence>,
 }
 
 impl SqlTxnCfg {
@@ -349,7 +357,30 @@ impl SqlTxnCfg {
       snapshot_ts: None,
       lock_wait_ms: 0,
       enable_rc_check_ts: false,
+      request_source: None,
+      schema_fence: None,
     }
+  }
+
+  /// Attaches the metrics label forwarded to every KV request.
+  #[inline]
+  pub fn with_request_source(mut self, source: impl Into<LocalHipStr<'static>>) -> Self {
+    self.request_source = Some(source.into());
+    self
+  }
+
+  /// Pins the descriptor version the statements were planned against.
+  #[inline]
+  pub const fn with_schema_fence(mut self, fence: SchemaFence) -> Self {
+    self.schema_fence = Some(fence);
+    self
+  }
+
+  /// Forbids the one-phase commit fast path for write-heavy or fenced work.
+  #[inline]
+  pub const fn with_forbid_one_pc(mut self, forbid: bool) -> Self {
+    self.kv.forbid_one_pc = forbid;
+    self
   }
 
   /// Selects the isolation level.
@@ -439,6 +470,7 @@ pub struct SqlTxn {
   idle_deadline: Option<Instant>,
   lock_wait_ms: u64,
   enable_rc_check_ts: bool,
+  schema_fence: Option<SchemaFence>,
   stmt_ts: Option<u64>,
   depth: u16,
   savepoint_li: Vec<Savepoint>,
@@ -501,6 +533,10 @@ impl SqlTxn {
     keyspace: KeyspaceCodec,
     cfg: SqlTxnCfg,
   ) -> Self {
+    let txn = match cfg.request_source.clone() {
+      Some(source) => txn.with_request_source(source),
+      None => txn,
+    };
     Self {
       txn,
       backend,
@@ -513,6 +549,7 @@ impl SqlTxn {
       idle_deadline: cfg.idle_deadline,
       lock_wait_ms: cfg.lock_wait_ms,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
+      schema_fence: cfg.schema_fence,
       stmt_ts: None,
       depth: 0,
       savepoint_li: Vec::new(),
@@ -1113,14 +1150,33 @@ impl SqlTxn {
   /// Buffers one put at the current savepoint depth.
   pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, Some(value.to_vec()));
+    self.push_overlay(key, Some(value.to_vec()), None);
+    Ok(())
+  }
+
+  /// Buffers one put with a prewrite assertion.
+  pub fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+  ) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, Some(value.to_vec()), Some(assertion));
     Ok(())
   }
 
   /// Buffers one delete at the current savepoint depth.
   pub fn delete(&mut self, key: &[u8]) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, None);
+    self.push_overlay(key, None, None);
+    Ok(())
+  }
+
+  /// Buffers one delete with a prewrite assertion.
+  pub fn delete_with_assertion(&mut self, key: &[u8], assertion: Assertion) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, None, Some(assertion));
     Ok(())
   }
 
@@ -1654,6 +1710,9 @@ impl SqlTxn {
       TxnStateTag::Active => {}
     }
     self.guard()?;
+    if let Some(fence) = self.schema_fence {
+      CatalogFence::check_schema_fence(&self.backend, &fence, self.budget).await?;
+    }
     let start_ts = self.start_ts();
     let has_read_set = !self.read_key_li.is_empty() || !self.epoch_read_li.is_empty();
     if self.isolation.is_serializable()
@@ -1739,7 +1798,7 @@ impl SqlTxn {
   }
 
   /// Pushes one write onto the current depth.
-  fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>) {
+  fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>, assertion: Option<Assertion>) {
     let buf = KeyBuf::from_slice(key);
     self.log_overlay(&buf);
     let depth = self.depth;
@@ -1749,14 +1808,24 @@ impl SqlTxn {
           && last.depth == depth
         {
           last.value = value;
+          last.assertion = assertion;
         } else {
-          stack.push(OverlayEntry { depth, value });
+          stack.push(OverlayEntry {
+            depth,
+            value,
+            assertion,
+          });
         }
       }
       None => {
-        self
-          .overlay
-          .insert(buf, vec![OverlayEntry { depth, value }]);
+        self.overlay.insert(
+          buf,
+          vec![OverlayEntry {
+            depth,
+            value,
+            assertion,
+          }],
+        );
       }
     }
   }
@@ -1889,8 +1958,12 @@ impl SqlTxn {
         continue;
       };
       match &last.value {
-        Some(value) => self.txn.put(key.as_slice(), value)?,
-        None => self.txn.delete(key.as_slice())?,
+        Some(value) => self
+          .txn
+          .put_with_assertion(key.as_slice(), value, last.assertion)?,
+        None => self
+          .txn
+          .delete_with_assertion(key.as_slice(), last.assertion)?,
       }
       cnt += 1;
     }

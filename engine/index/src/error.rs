@@ -3,8 +3,8 @@
 use core::result;
 
 use anydb_base::{
-  ColId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_SYNTAX_ERROR, SqlDiag,
+  ColId, IndexId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
 };
 use anydb_catalog::IndexState;
 use thiserror::Error;
@@ -50,6 +50,10 @@ pub enum Error {
   #[error("identifier does not fit the declared width")]
   IdOverflow,
 
+  /// A unique index build found two rows with the same key.
+  #[error("duplicate key value violates unique constraint on index {0:?}")]
+  UniqueViolation(IndexId),
+
   /// The catalog layer failed.
   #[error(transparent)]
   Catalog(#[from] anydb_catalog::Error),
@@ -76,6 +80,7 @@ impl Error {
       Self::Catalog(error) => error.sqlstate(),
       Self::Expr(error) => error.sqlstate(),
       Self::Kv(error) => error.sqlstate(),
+      Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
       Self::InvalidVector => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Tuple(_) | Self::CorruptEntry(_) => SQLSTATE_DATA_EXCEPTION,
       Self::InvalidState { .. } | Self::IdOverflow => SQLSTATE_INTERNAL_ERROR,

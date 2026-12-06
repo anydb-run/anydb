@@ -25,16 +25,20 @@ pub fn range_scheme(part_li: Vec<Partition>) -> Result<PartitionScheme> {
   )
 }
 
+/// One `(index id, key, value)` triple of a row image.
+pub type IndexTriple<'a> = (i64, &'a [u8], &'a [u8]);
+
 /// One row image with one index entry.
-pub fn row_image(key: &[u8], value: &[u8], index_li: &[(i64, &[u8])]) -> RowImage {
+pub fn row_image(key: &[u8], value: &[u8], index_li: &[IndexTriple<'_>]) -> RowImage {
   RowImage {
     key: key.to_vec(),
     value: value.to_vec(),
     index_li: index_li
       .iter()
-      .map(|(index_id, key)| IndexKey {
+      .map(|(index_id, key, value)| IndexKey {
         index_id: *index_id,
         key: key.to_vec(),
+        value: value.to_vec(),
       })
       .collect(),
   }

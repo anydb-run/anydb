@@ -37,6 +37,13 @@ fn tsvector_binary_roundtrip_and_weight() {
 }
 
 #[test]
+fn prefix_recheck_is_only_required_for_a_weighted_prefix() {
+  assert!(!TsQuery::prefix("cut").needs_recheck());
+  let weighted = TsQuery::parse("cut:*A").expect(ERROR_WEIGHTED);
+  assert!(weighted.needs_recheck());
+}
+
+#[test]
 fn gin_index_config_covers_only_matching_vector_config() {
   for cfg in [
     TsConfig::Simple,

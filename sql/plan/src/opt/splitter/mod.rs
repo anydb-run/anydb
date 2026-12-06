@@ -7,7 +7,7 @@ use anydb_expr::{
   BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, PushdownGuard, SchemaHint,
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
-use anydb_index::supports_tikv_index_pushdown;
+use anydb_index::supports_tikv_index_pushdown_type_li;
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PgDialect, PushdownFeature, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use xor_filter::FastLocalBloom;
@@ -188,7 +188,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         .index_meta
         .as_ref()
         .map_or(index.index_only, |meta| {
-          index.index_only && supports_tikv_index_pushdown(meta)
+          // Key columns lead `col_li`; an absent hint list cannot prove the
+          // wire format, so the scan stays local instead of guessing.
+          let start = index.col_li.start as usize;
+          let key_type_li: Vec<SqlType> = self
+            .ctx
+            .col_hint_li
+            .get(start..start.saturating_add(meta.key_col_li.len()))
+            .map_or_else(Vec::new, |hint_li| {
+              hint_li.iter().map(|hint| hint.kind).collect()
+            });
+          index.index_only
+            && key_type_li.len() == meta.key_col_li.len()
+            && supports_tikv_index_pushdown_type_li(meta, &key_type_li)
         });
       if supports {
         let mut primary_col_id_len = 1u32;

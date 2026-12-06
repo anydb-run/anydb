@@ -10,8 +10,8 @@ use anydb_store::row_scope_range;
 use hio::maybe_yield;
 
 use super::{
-  DdlExecutor, FLASHBACK_SCAN_PAGE, FlashbackOutcome, RegionFlashbackHook, index_range_li,
-  read_table_at, validate_table,
+  DdlCall, DdlExecutor, FLASHBACK_SCAN_PAGE, FlashbackOutcome, FlashbackTarget,
+  RegionFlashbackHook, index_range_li, read_table_at, validate_table,
 };
 use crate::{
   error::{Error, Result},
@@ -253,10 +253,15 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     pd: &P,
     meta: &TableMeta,
-    target_ts: u64,
-    authorized: bool,
+    target: FlashbackTarget,
     hook: &mut H,
+    call: DdlCall<'_>,
   ) -> Result<FlashbackOutcome> {
+    let FlashbackTarget {
+      target_ts,
+      authorized,
+    } = target;
+    let DdlCall { budget, abort } = call;
     validate_table(meta)?;
     if meta.scope_id.is_some() {
       return Err(Error::FlashbackRejected(
@@ -288,8 +293,12 @@ impl<B: KvClient> DdlExecutor<B> {
         "target timestamp is below the GC safe point",
       ));
     }
-    hook.prepare(meta.phys_table_id, target_ts).await?;
-    let commit_ts = hook.flashback(meta.phys_table_id, target_ts).await?;
+    hook
+      .prepare(meta.phys_table_id, target_ts, budget, abort)
+      .await?;
+    let commit_ts = hook
+      .flashback(meta.phys_table_id, target_ts, budget, abort)
+      .await?;
     Ok(FlashbackOutcome {
       applied_n: 0,
       deleted_n: 0,

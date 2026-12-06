@@ -252,6 +252,8 @@ pub struct TxnCfg {
   pub async_commit_offset_ms: u64,
   /// Wait for active competing locks instead of stealing them in mock simulation.
   pub wait_on_active_lock: bool,
+  /// Disable the one-phase commit fast path even when otherwise eligible.
+  pub forbid_one_pc: bool,
 }
 
 impl TxnCfg {
@@ -266,6 +268,7 @@ impl TxnCfg {
       txn_timeout_ms: 0,
       async_commit_offset_ms: ASYNC_COMMIT_OFFSET_MS,
       wait_on_active_lock: false,
+      forbid_one_pc: false,
     }
   }
 
@@ -366,6 +369,8 @@ pub struct TxnState {
   lock_li: Vec<Vec<u8>>,
   /// Set mirror of `lock_li` for O(1) lock deduplication.
   lock_set: HashSet<Vec<u8>>,
+  /// Keys whose only held lock is a TiKV 9 shared lock.
+  shared_lock_set: HashSet<Vec<u8>>,
   /// Logical keys already persisted by a pipelined flush.
   flushed_key_li: FlushedKeySet,
   /// Lease attached to every lock.
@@ -380,6 +385,8 @@ pub struct TxnState {
   pub for_update_ts: u64,
   /// Wait on active competing locks and retry write-conflict bumps when blocking.
   pub wait_on_active_lock: bool,
+  /// Disable the one-phase commit fast path.
+  pub forbid_one_pc: bool,
   /// Whether a pipelined flush already persisted part of the transaction.
   pub flushed: bool,
   /// Whether the transaction committed.
@@ -404,6 +411,7 @@ impl TxnState {
       buffer_idx: HashMap::default(),
       lock_li: Vec::new(),
       lock_set: HashSet::default(),
+      shared_lock_set: HashSet::default(),
       flushed_key_li: FlushedKeySet::new(),
       lock_ttl_ms: cfg.lock_ttl_ms(),
       txn_source: cfg.txn_source,
@@ -411,6 +419,7 @@ impl TxnState {
       generation: 0,
       for_update_ts: start_ts,
       wait_on_active_lock: cfg.wait_on_active_lock,
+      forbid_one_pc: cfg.forbid_one_pc,
       flushed: false,
       committed: false,
       rolled_back: false,
@@ -485,6 +494,7 @@ impl TxnState {
   pub fn forget_lock_li(&mut self, key_li: &[Vec<u8>]) {
     for key in key_li {
       self.lock_set.remove(key);
+      self.shared_lock_set.remove(key);
     }
     self.lock_li.retain(|key| self.lock_set.contains(key));
     self.refresh_primary();
@@ -571,14 +581,36 @@ impl TxnState {
     self.flushed_key_li.clear();
     self.lock_li.clear();
     self.lock_set.clear();
+    self.shared_lock_set.clear();
   }
 
-  fn remember_lock_li(&mut self, key_li: &[Vec<u8>]) {
+  /// Records successfully acquired locks and whether they are shared.
+  ///
+  /// A later exclusive acquisition of the same key promotes it out of the
+  /// shared set, so commit only treats a key as shared-only when no exclusive
+  /// lock ever replaced the shared one.
+  fn remember_lock_li(&mut self, key_li: &[Vec<u8>], shared: bool) {
     for key in key_li {
+      if shared {
+        // A shared acquisition never downgrades a key this transaction
+        // already holds exclusively.
+        if !self.lock_set.contains(key) || self.shared_lock_set.contains(key) {
+          self.shared_lock_set.insert(key.clone());
+        }
+      } else {
+        self.shared_lock_set.remove(key);
+      }
       if self.lock_set.insert(key.clone()) {
         self.lock_li.push(key.clone());
       }
     }
+  }
+
+  /// Whether `key` is held through a shared lock and never through an
+  /// exclusive one.
+  #[inline]
+  pub fn is_shared_lock(&self, key: &[u8]) -> bool {
+    self.shared_lock_set.contains(key)
   }
 
   /// Whether pipelined flush is legal in the current state.
@@ -715,14 +747,37 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 
   /// Buffers a put.
   pub fn put(&mut self, key: &[u8], value: &[u8]) -> KvResult<()> {
-    self.state.record(MutationEntry::put(key, value))?;
+    self.put_with_assertion(key, value, None)
+  }
+
+  /// Buffers a put with an optional prewrite assertion.
+  pub fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Option<Assertion>,
+  ) -> KvResult<()> {
+    let mut entry = MutationEntry::put(key, value);
+    entry.assertion = assertion;
+    self.state.record(entry)?;
     self.sync_primary();
     Ok(())
   }
 
   /// Buffers a delete.
   pub fn delete(&mut self, key: &[u8]) -> KvResult<()> {
-    self.state.record(MutationEntry::delete(key))?;
+    self.delete_with_assertion(key, None)
+  }
+
+  /// Buffers a delete with an optional prewrite assertion.
+  pub fn delete_with_assertion(
+    &mut self,
+    key: &[u8],
+    assertion: Option<Assertion>,
+  ) -> KvResult<()> {
+    let mut entry = MutationEntry::delete(key);
+    entry.assertion = assertion;
+    self.state.record(entry)?;
     self.sync_primary();
     Ok(())
   }

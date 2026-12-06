@@ -2,7 +2,8 @@
 
 use std::{string::String, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{Error as BaseError, TimeoutBudget};
+use hio::sync::AbortToken;
 
 use crate::{
   backend::KvClient,
@@ -12,6 +13,17 @@ use crate::{
 
 /// One logical range destruction task.
 pub type DestroyRangePair = (Vec<u8>, Vec<u8>);
+
+/// One safe-point gated destroy batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcDestroyTask<'a> {
+  /// Safe point both boundaries passed before the ranges may be destroyed.
+  pub safe_point: GcBound,
+  /// Commit timestamp at which the ranges became unreachable.
+  pub drop_ts: u64,
+  /// Logical ranges to destroy.
+  pub range_li: &'a [DestroyRangePair],
+}
 
 /// One GC barrier installed on a keyspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,16 +171,26 @@ impl GcCoordinator {
   }
 
   /// Installs the barrier and advances the transaction safe point.
+  ///
+  /// A zero candidate is rejected: advancing to the zero timestamp would pin
+  /// the GC safe point below every live version and unlock premature destroys.
   pub async fn advance<P: GcPd>(
     &self,
     pd: &P,
-    lease_held: bool,
     candidate: u64,
     ttl: i64,
+    budget: TimeoutBudget,
+    abort: Option<&AbortToken>,
   ) -> KvResult<GcBound> {
+    if candidate == 0 {
+      return Err(KvError::RegionError("gc candidate must be non-zero"));
+    }
     let ks = self.keyspace.id().get();
-    if !lease_held {
-      return Ok(GcBound::from_state(&pd.get_gc_state(ks).await?));
+    if abort.is_some_and(AbortToken::is_aborted) {
+      return Err(KvError::Base(BaseError::Canceled));
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(KvError::Timeout(kind));
     }
     pd.set_gc_barrier(ks, &self.barrier_id, candidate, ttl)
       .await?;
@@ -183,31 +205,41 @@ impl GcCoordinator {
   pub async fn drain_destroy<B: KvClient>(
     &self,
     backend: &B,
-    safe_point: GcBound,
-    drop_ts: u64,
-    range_li: &[DestroyRangePair],
+    task: GcDestroyTask<'_>,
+    budget: TimeoutBudget,
+    abort: Option<&AbortToken>,
   ) -> KvResult<usize> {
     if backend.keyspace().id() != self.keyspace.id() {
       return Err(KvError::InvalidKeyspace(
         "destroy backend keyspace mismatch",
       ));
     }
-    if !safe_point.allows_destroy(drop_ts) {
+    if !task.safe_point.allows_destroy(task.drop_ts) {
       return Ok(0);
     }
     let mut done = 0;
-    for (start, end) in range_li {
+    for (start, end) in task.range_li {
+      if abort.is_some_and(AbortToken::is_aborted) {
+        return Err(KvError::Base(BaseError::Canceled));
+      }
       unsafe_destroy_range(
         backend,
         start,
         end,
         MIN_PHYSICAL_TABLE_ID,
-        TimeoutBudget::empty(),
+        budget,
         Instant::now(),
       )
       .await?;
       done += 1;
     }
     Ok(done)
+  }
+
+  /// Reads the current safe point without advancing it.
+  pub async fn current_bound<P: GcPd>(&self, pd: &P) -> KvResult<GcBound> {
+    Ok(GcBound::from_state(
+      &pd.get_gc_state(self.keyspace.id().get()).await?,
+    ))
   }
 }

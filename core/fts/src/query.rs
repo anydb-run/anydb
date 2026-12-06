@@ -175,11 +175,14 @@ impl TsQuery {
     }
   }
 
-  /// Whether the query needs a stored `tsvector` recheck (phrases, prefix, or weight filters).
+  /// Whether the query needs a stored `tsvector` recheck (phrases or weight filters).
+  ///
+  /// An unweighted prefix reads the ordered lexeme slice directly, so it does
+  /// not need a recheck; a weighted prefix still does through `Weighted`.
   pub fn needs_recheck(&self) -> bool {
     match self {
-      Self::Lexeme(_) => false,
-      Self::Prefix(_) | Self::Weighted { .. } | Self::Phrase { .. } => true,
+      Self::Lexeme(_) | Self::Prefix(_) => false,
+      Self::Weighted { .. } | Self::Phrase { .. } => true,
       Self::And(inner) | Self::Or(inner) => inner.iter().any(Self::needs_recheck),
       Self::Not(inner) => inner.needs_recheck(),
     }

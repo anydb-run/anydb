@@ -206,7 +206,7 @@ fn index_entry_len(meta: &TableMeta, name: &str) -> Result<i64, Box<dyn error::E
     None,
   )?;
   let handle = Handle::Int(1);
-  let row = Row::new(handle.encode_handle())
+  let row = Row::new()
     .with_field(ColId::new(1), OwnedDatum::Int8(1))
     .with_field(ColId::new(2), OwnedDatum::Text(name.into()));
   let entry = spec.entry(&row, &handle)?.ok_or("entry is missing")?;

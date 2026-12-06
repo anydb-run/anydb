@@ -307,10 +307,15 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     // prewritten as a lock-only mutation and becomes part of the phase-two key
     // list instead of being released behind a rollback tombstone.
     if !key_set.contains(&primary) && self.state.has_lock(&primary) {
-      pending.push(
+      // A primary that only holds a shared lock must be prewritten as a
+      // shared-lock mutation; re-encoding it as an exclusive `Op::Lock` makes
+      // TiKV 9 reject the prewrite against the still-live shared lock.
+      let entry = if self.state.is_shared_lock(&primary) {
+        MutationEntry::shared_lock(&primary)
+      } else {
         MutationEntry::lock(&primary)
-          .with_pessimistic_action(PessimisticAction::DoPessimisticCheck),
-      );
+      };
+      pending.push(entry.with_pessimistic_action(PessimisticAction::DoPessimisticCheck));
       key_set.insert(primary.clone());
       key_li.push(primary.clone());
     }
@@ -336,7 +341,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       }
     };
     let plan = CommitPlan::select(flushed, region_cnt, total);
-    let one_pc = plan.one_pc && lock_covered;
+    let one_pc = plan.one_pc && lock_covered && !self.state.forbid_one_pc;
     let async_commit = plan.async_commit;
     // No lock survives a one-phase commit outside its fused mutation list. A
     // two-phase commit keeps any remaining read-only lock alive through phase

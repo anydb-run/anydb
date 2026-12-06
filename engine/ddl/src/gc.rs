@@ -17,9 +17,12 @@ use anydb_catalog::{
   Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li, gc_task_key,
   gc_task_prefix, node_lease_prefix,
 };
-use anydb_kv::{GcBound, GcCoordinator, GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{
+  GcBound, GcCoordinator, GcDestroyTask, GcPd, KvClient, MutationEntry, ReadMode, ScanReq,
+};
 use anydb_store::{index_scope_range, row_scope_range};
 use anydb_tuple::{TABLE_PREFIX, decode_i64, encode_i64};
+use hio_sync::AbortToken;
 use log::warn;
 
 use crate::error::{Error, Result};
@@ -367,6 +370,7 @@ impl GcQueue {
     backend: &B,
     safe_point: GcBound,
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> Result<usize> {
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let begin = gc_task_prefix();
@@ -374,6 +378,9 @@ impl GcQueue {
     let mut cursor = begin;
     let mut done = 0;
     loop {
+      if abort.is_aborted() {
+        return Ok(done);
+      }
       let ts = backend.tso().await?;
       let pair_li = backend
         .scan(ScanReq {
@@ -411,7 +418,16 @@ impl GcQueue {
           continue;
         }
         coordinator
-          .drain_destroy(backend, safe_point, task.drop_ts, &task.range_li)
+          .drain_destroy(
+            backend,
+            GcDestroyTask {
+              safe_point,
+              drop_ts: task.drop_ts,
+              range_li: &task.range_li,
+            },
+            budget,
+            Some(abort),
+          )
           .await?;
         let key = gc_task_key(task.tenant_id, task.task_id);
         commit_mutation_li(
@@ -536,9 +552,13 @@ impl GcQueue {
     coordinator: &GcCoordinator,
     pd: &P,
     backend: &B,
-    policy: GcAdvance,
-    budget: TimeoutBudget,
+    run: GcRun<'_>,
   ) -> Result<usize> {
+    let GcRun {
+      policy,
+      budget,
+      abort,
+    } = run;
     let candidate = if policy.candidate == 0 {
       self
         .oldest_active_start_ts(backend, budget)
@@ -547,10 +567,21 @@ impl GcQueue {
     } else {
       policy.candidate
     };
-    let safe_point = coordinator
-      .advance(pd, policy.lease_held, candidate, policy.ttl)
-      .await?;
-    self.drain(coordinator, backend, safe_point, budget).await
+    // No live transaction leaves no lower bound to advance to; refuse to pin
+    // the GC safe point at zero and skip the drain of this tick.
+    if candidate == 0 {
+      return Ok(0);
+    }
+    let safe_point = if policy.lease_held {
+      coordinator
+        .advance(pd, candidate, policy.ttl, budget, Some(abort))
+        .await?
+    } else {
+      coordinator.current_bound(pd).await?
+    };
+    self
+      .drain(coordinator, backend, safe_point, budget, abort)
+      .await
   }
 }
 
@@ -586,6 +617,17 @@ pub struct GcAdvance {
   pub candidate: u64,
   /// GC barrier lease in seconds.
   pub ttl: i64,
+}
+
+/// One GC advancement bound to its deadline and cancellation token.
+#[derive(Debug, Clone, Copy)]
+pub struct GcRun<'a> {
+  /// Safe-point policy of this tick.
+  pub policy: GcAdvance,
+  /// Deadline shared by every storage call of the tick.
+  pub budget: TimeoutBudget,
+  /// Cooperative cancellation token of the tick.
+  pub abort: &'a AbortToken,
 }
 
 /// Converts a range into the inclusive start and exclusive end scans take.

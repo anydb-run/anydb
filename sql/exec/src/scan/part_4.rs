@@ -403,13 +403,13 @@ impl TableScanExec {
             let prepared = store.prepare_row(&raw).map_err(Error::Store)?;
             let mut row = vec![OwnedDatum::Null; user_len];
             prepared
-              .decode_slots(&self.projection, &self.filter_slot_li, &mut row)
+              .decode_slot_li(&self.projection, &self.filter_slot_li, &mut row)
               .map_err(Error::Store)?;
             if !residual.matches_in(&row, ctx)? {
               continue;
             }
             prepared
-              .decode_slots(&self.projection, &rest_slot_li, &mut row)
+              .decode_slot_li(&self.projection, &rest_slot_li, &mut row)
               .map_err(Error::Store)?;
             hit_li.push(row);
             if hit_li.len() >= remaining_lim {

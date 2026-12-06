@@ -35,6 +35,10 @@ pub enum Error {
   #[error(transparent)]
   AutoId(#[from] AutoIdErr),
 
+  /// Secondary-index maintenance failed.
+  #[error(transparent)]
+  Index(#[from] anydb_index::Error),
+
   /// The requested table descriptor does not exist.
   #[error("undefined table {0}")]
   TableNotFound(u64),
@@ -104,6 +108,7 @@ impl Error {
       Self::Kv(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
+      Self::Index(err) => err.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::TableNotFound(_) => SQLSTATE_UNDEFINED_TABLE,
       Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
@@ -121,6 +126,7 @@ impl Error {
     match self {
       Self::Store(error) => error.to_diag(),
       Self::Catalog(error) => error.to_diag(),
+      Self::Index(error) => error.to_diag(),
       Self::AutoId(error) => SqlDiag::new(error.sqlstate(), error.to_string()),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }

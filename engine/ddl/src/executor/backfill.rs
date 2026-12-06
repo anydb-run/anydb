@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{TableStore, encode_row};
 use hio::maybe_yield;
+use hio_sync::AbortToken;
 
 use super::{
   BackfillJob, BackfillRange, DdlExecutor, decode_projected, is_retryable_write, read_table_at,
@@ -28,6 +29,7 @@ impl<B: KvClient> DdlExecutor<B> {
     job: &BackfillJob,
     batch: u32,
     budget: TimeoutBudget,
+    abort: &AbortToken,
     mut next_value: F,
   ) -> Result<usize>
   where
@@ -44,6 +46,9 @@ impl<B: KvClient> DdlExecutor<B> {
       let mut effective = batch;
       let mut unit_retry = 0_u8;
       loop {
+        if abort.is_aborted() {
+          return Err(Error::Timeout(TimeoutKind::Statement));
+        }
         if let Some(kind) = budget.expired_kind(Instant::now()) {
           return Err(Error::Timeout(kind));
         }

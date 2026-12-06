@@ -14,11 +14,12 @@ mod job;
 
 pub use error::{Error, Result};
 pub use executor::{
-  AddColumnReport, BackfillJob, CreateIndexReport, DdlExecutor, DdlOutcome, FlashbackOutcome,
-  RegionFlashbackHook, ResetTableByte, SchemaValidator, load_table,
+  AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DdlOutcome,
+  FlashbackOutcome, FlashbackTarget, RegionFlashbackHook, ResetTableByte, SchemaValidator,
+  load_table,
 };
 pub use gc::{
-  GcAdvance, GcQueue, GcRange, GcTask, persist_gc_task, physical_range_li, scope_range_li,
+  GcAdvance, GcQueue, GcRange, GcRun, GcTask, persist_gc_task, physical_range_li, scope_range_li,
   table_range, validate_range,
 };
 use hipstr::LocalHipStr;

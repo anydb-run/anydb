@@ -1,6 +1,6 @@
 //! Schema version fences and incremental diffs.
 
-use anydb_base::{SchemaId, TableId};
+use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
 
 use crate::{
   error::{Error, Result},
@@ -73,6 +73,10 @@ pub struct SchemaDiff {
   pub version: u64,
   /// Kind of change.
   pub kind: SchemaDiffKind,
+  /// Tenant owning the changed object.
+  pub tenant_id: TenantId,
+  /// Database owning the changed object.
+  pub db_id: DatabaseId,
   /// Schema owning the changed object.
   pub schema_id: SchemaId,
   /// Previous schema of a moved object, if any.
@@ -88,9 +92,11 @@ pub struct SchemaDiff {
 impl SchemaDiff {
   /// Encodes one diff record.
   pub fn encode(&self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(46 + self.payload.len());
+    let mut out = Vec::with_capacity(62 + self.payload.len());
     out.extend_from_slice(&self.version.to_be_bytes());
     out.push(self.kind as u8);
+    out.extend_from_slice(&self.tenant_id.get().to_be_bytes());
+    out.extend_from_slice(&self.db_id.get().to_be_bytes());
     out.extend_from_slice(&self.schema_id.get().to_be_bytes());
     push_opt_u64(&mut out, self.old_schema_id.map(SchemaId::get));
     out.extend_from_slice(&self.table_id.get().to_be_bytes());
@@ -106,6 +112,8 @@ impl SchemaDiff {
     let mut r = wire::Reader::new(raw);
     let version = r.u64()?;
     let kind = SchemaDiffKind::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
+    let tenant_id = TenantId::new(r.u64()?);
+    let db_id = DatabaseId::new(r.u64()?);
     let schema_id = SchemaId::new(r.u64()?);
     let old_schema_id = read_opt_u64(&mut r)?.map(SchemaId::new);
     let table_id = TableId::new(r.u64()?);
@@ -117,6 +125,8 @@ impl SchemaDiff {
     Ok(Self {
       version,
       kind,
+      tenant_id,
+      db_id,
       schema_id,
       old_schema_id,
       table_id,

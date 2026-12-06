@@ -37,18 +37,6 @@ const DENSE_COL_TYPE_CAP: usize = 4096;
 /// Inline capacity of the index mutations one row produces.
 const MUTATION_INLINE: usize = 8;
 
-/// One encoded secondary-index write produced by a snapshot backfill.
-///
-/// The store owns this type so callers such as the DDL executor can stream
-/// index writes without depending on the index key codec directly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexWrite {
-  /// Logical index key.
-  pub key: Vec<u8>,
-  /// New value, or `None` for a delete.
-  pub value: Option<Vec<u8>>,
-}
-
 /// Read and write access to one logical table.
 pub struct TableStore {
   meta: TableMeta,
@@ -310,7 +298,7 @@ impl TableStore {
   }
 
   /// Reads several rows by handle directly into dense projection-order values.
-  pub async fn batch_get_projected_rows(
+  pub async fn batch_get_projected_row_li(
     &self,
     txn: &mut SqlTxn,
     handle_li: &[Handle],
@@ -365,7 +353,7 @@ impl TableStore {
   }
 
   /// Scans a handle range inside the table scope, decoding dense projection-order rows.
-  pub async fn scan_projected_rows(
+  pub async fn scan_projected_row_li(
     &self,
     txn: &mut SqlTxn,
     range: ScanBound<'_>,
@@ -373,12 +361,12 @@ impl TableStore {
     projection: &[ColId],
   ) -> Result<Vec<Vec<OwnedDatum>>> {
     self
-      .scan_projected_rows_dir(txn, range, limit, projection, false)
+      .scan_projected_row_li_dir(txn, range, limit, projection, false)
       .await
   }
 
   /// Scans a handle range in reverse order, decoding dense projection-order rows.
-  pub async fn scan_projected_rows_reverse(
+  pub async fn scan_projected_row_li_reverse(
     &self,
     txn: &mut SqlTxn,
     range: ScanBound<'_>,
@@ -386,11 +374,11 @@ impl TableStore {
     projection: &[ColId],
   ) -> Result<Vec<Vec<OwnedDatum>>> {
     self
-      .scan_projected_rows_dir(txn, range, limit, projection, true)
+      .scan_projected_row_li_dir(txn, range, limit, projection, true)
       .await
   }
 
-  async fn scan_projected_rows_dir(
+  async fn scan_projected_row_li_dir(
     &self,
     txn: &mut SqlTxn,
     range: ScanBound<'_>,
@@ -499,23 +487,41 @@ impl TableStore {
   }
 
   /// Scans one index inside the table scope.
+  ///
+  /// `range` narrows the index key space, and `reverse` scans in descending key
+  /// order. Both bounds are clamped to the index prefix so a caller can never
+  /// escape into another index or table.
   pub async fn scan_index(
     &self,
     txn: &mut SqlTxn,
     index: &IndexMeta,
+    range: ScanBound<'_>,
     limit: u32,
+    reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     if txn.isolation().is_serializable() {
       txn
         .track_epoch(self.meta.phys_table_id, self.meta.scope_id)
         .await?;
     }
-    let range = self.index_range(index)?;
-    let (start, stop) = range_pair(&range);
+    let index_range = self.index_range(index)?;
+    let (index_start, index_stop) = range_pair(&index_range);
+    let start = match range.0 {
+      Some(begin) if begin > index_start.as_slice() => begin.to_vec(),
+      _ => index_start,
+    };
+    let stop = match range.1 {
+      Some(end) if !index_stop.is_empty() && end < index_stop.as_slice() => end.to_vec(),
+      _ => index_stop,
+    };
     if !stop.is_empty() && start >= stop {
       return Ok(Vec::new());
     }
-    txn.scan(&start, &stop, limit).await
+    if reverse {
+      txn.scan_reverse(&start, &stop, limit).await
+    } else {
+      txn.scan(&start, &stop, limit).await
+    }
   }
 
   /// Writes one already-encoded row without touching secondary indexes.
@@ -708,31 +714,6 @@ impl TableStore {
       row_write_cnt: 1,
     });
     Ok(true)
-  }
-
-  /// Builds the index write one backfill row contributes to `index`.
-  ///
-  /// `pk_tuple` is the primary-key suffix of the base-table key, and
-  /// `value_li` are the row values already decoded from storage. The index
-  /// state must admit backfill (`WriteOnly` or `WriteReorg`). A row rejected
-  /// by a partial predicate yields `None`.
-  pub fn index_backfill_write(
-    &self,
-    index: &IndexMeta,
-    pk_tuple: &[u8],
-    value_li: Vec<(ColId, OwnedDatum)>,
-  ) -> Result<Option<IndexWrite>> {
-    let spec = self.index_spec(index)?;
-    let handle = Handle::from_pk_tuple(pk_tuple);
-    let row = Row::from_field_li(value_li);
-    Ok(
-      Maintainer::with_state(spec.as_ref(), index.state)
-        .backfill(&row, &handle)?
-        .map(|mutation| IndexWrite {
-          key: mutation.key,
-          value: mutation.value,
-        }),
-    )
   }
 
   /// Builds the reusable backfill specification of one index.
