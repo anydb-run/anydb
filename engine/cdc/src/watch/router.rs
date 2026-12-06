@@ -1,153 +1,33 @@
 //! Router and worker endpoints of the cross-core watch subsystem.
 
-use core::mem;
+use core::{cell::RefCell, mem};
 use std::collections::VecDeque;
 
 use anydb_base::Tso;
-use hio::{RemoteWake, rt::tuning::CoreState};
-use hio_mesh::{CoreEndpoint, MeshError, MeshSpscMatrix, MpscInbox, MpscPush, WakeMatrix};
-use ihash::{HashMap, HashMapExt};
+use hio::{
+  chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc},
+  rt::tuning::CoreState,
+};
+use hio_mesh::{MeshError, MpscPush, WakeMatrix};
+use hio_trait::RemoteWake;
 
 use super::{
   DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchReport,
-  WatchScope, WatchSourceEvent, WatchSplit, WatchSub, WatchWorker,
+  WatchScope, WatchSourceEvent, WatchSplit, WatchWorker,
   deliver::{DeliverScratch, collect_sys_target_li, collect_target_li, deliver, source_core},
+  state::{PendingPublish, WatchState},
 };
 use crate::Result;
-
-/// One event whose publication was only partially delivered.
-#[derive(Debug)]
-struct PendingPublish {
-  payload: WatchPayload,
-  resolved_ts: Tso,
-  /// Targets whose push has not succeeded yet.
-  target_li: Vec<(usize, WatchKind)>,
-  /// Cores that received an event but whose wake has not succeeded yet.
-  wake_li: Vec<usize>,
-  matched_sub_cnt: usize,
-  report_matched: bool,
-}
-
-impl PendingPublish {
-  #[inline]
-  fn is_empty(&self) -> bool {
-    self.target_li.is_empty() && self.wake_li.is_empty()
-  }
-}
 
 /// One retry pass result: report, first failure and whether the front finished.
 type RetryStep = (WatchReport, Option<MeshError>, bool);
 
-/// Subscription table, ordered retry queue and reusable publication scratch.
-struct WatchState {
-  intake: MpscInbox<WatchSourceEvent>,
-  pending_li: VecDeque<PendingPublish>,
-  exact_map: HashMap<Vec<u8>, Vec<usize>>,
-  prefix_li: Vec<usize>,
-  prefix_pos: HashMap<usize, usize>,
-  sub_slot_li: Vec<Option<WatchSub>>,
-  free_li: Vec<usize>,
-  sub_index: HashMap<WatchId, usize>,
-  next_id: u64,
-  sys_meta_dirty: Vec<Option<Tso>>,
-  scratch_mask: Vec<u8>,
-  scratch_target: Vec<(usize, WatchKind)>,
-  scratch_wake_mask: Vec<u8>,
-  scratch_pushed_mask: Vec<u8>,
-  scratch_wake_li: Vec<usize>,
-  scratch_remain_target: Vec<(usize, WatchKind)>,
-  scratch_remain_wake: Vec<usize>,
-}
-
-impl WatchState {
-  fn new(core_cnt: usize) -> Self {
-    Self {
-      intake: MpscInbox::new(),
-      pending_li: VecDeque::new(),
-      exact_map: HashMap::new(),
-      prefix_li: Vec::new(),
-      prefix_pos: HashMap::new(),
-      sub_slot_li: Vec::new(),
-      free_li: Vec::new(),
-      sub_index: HashMap::new(),
-      next_id: 1,
-      sys_meta_dirty: vec![None; core_cnt],
-      scratch_mask: vec![0; core_cnt],
-      scratch_target: Vec::new(),
-      scratch_wake_mask: vec![0; core_cnt],
-      scratch_pushed_mask: vec![0; core_cnt],
-      scratch_wake_li: Vec::new(),
-      scratch_remain_target: Vec::new(),
-      scratch_remain_wake: Vec::new(),
-    }
-  }
-
-  fn subscribe(&mut self, core: usize, scope: WatchScope, kind: WatchKind) -> WatchId {
-    let id = WatchId(self.next_id);
-    self.next_id = self.next_id.saturating_add(1);
-    let slot = self.alloc_slot(WatchSub {
-      core,
-      scope: scope.clone(),
-      kind,
-    });
-    match scope {
-      WatchScope::Key(key) => self.exact_map.entry(key).or_default().push(slot),
-      WatchScope::Prefix(_) => {
-        self.prefix_pos.insert(slot, self.prefix_li.len());
-        self.prefix_li.push(slot);
-      }
-    }
-    self.sub_index.insert(id, slot);
-    id
-  }
-
-  fn unsubscribe(&mut self, id: WatchId) -> bool {
-    let Some(slot) = self.sub_index.remove(&id) else {
-      return false;
-    };
-    let Some(sub) = self.sub_slot_li.get_mut(slot).and_then(Option::take) else {
-      return false;
-    };
-    match sub.scope {
-      WatchScope::Key(key) => {
-        if let Some(slot_li) = self.exact_map.get_mut(&key) {
-          slot_li.retain(|one| *one != slot);
-          if slot_li.is_empty() {
-            self.exact_map.remove(&key);
-          }
-        }
-      }
-      WatchScope::Prefix(_) => {
-        if let Some(pos) = self.prefix_pos.remove(&slot) {
-          let last = self.prefix_li.swap_remove(pos);
-          if pos < self.prefix_li.len() {
-            self.prefix_pos.insert(last, pos);
-          }
-        }
-      }
-    }
-    self.free_li.push(slot);
-    true
-  }
-
-  fn alloc_slot(&mut self, sub: WatchSub) -> usize {
-    if let Some(slot) = self.free_li.pop()
-      && let Some(entry) = self.sub_slot_li.get_mut(slot)
-    {
-      *entry = Some(sub);
-      return slot;
-    }
-    self.sub_slot_li.push(Some(sub));
-    self.sub_slot_li.len() - 1
-  }
-}
-
 /// Cross-core key and prefix change watcher before it is split.
 pub struct ChangeWatcher<W: RemoteWake> {
-  mesh: MeshSpscMatrix<WatchEvent>,
   wake: WakeMatrix<W>,
   origin_core: usize,
-  state: WatchState,
+  ring_cap: usize,
+  core_cnt: usize,
 }
 
 impl<W: RemoteWake> ChangeWatcher<W> {
@@ -182,7 +62,9 @@ impl<W: RemoteWake> ChangeWatcher<W> {
     ring_cap: usize,
   ) -> Result<Self> {
     let core_cnt = wake_state_li.len();
-    let mesh = MeshSpscMatrix::new(core_cnt, ring_cap)?;
+    if ring_cap == 0 {
+      return Err(MeshError::ZeroRingCap.into());
+    }
     let wake = WakeMatrix::new_with_state(wake_state_li)?;
     if origin_core >= core_cnt {
       return Err(
@@ -194,66 +76,69 @@ impl<W: RemoteWake> ChangeWatcher<W> {
       );
     }
     Ok(Self {
-      mesh,
       wake,
       origin_core,
-      state: WatchState::new(core_cnt),
+      ring_cap,
+      core_cnt,
     })
   }
 
   /// Number of worker cores addressed by this watcher.
   #[inline]
-  pub fn core_cnt(&self) -> usize {
-    self.mesh.core_cnt()
+  pub const fn core_cnt(&self) -> usize {
+    self.core_cnt
   }
 
-  /// Splits the routing mesh into one `Send` endpoint per worker core.
+  /// Splits the watcher into one owned router and one owned endpoint per worker.
   ///
-  /// The returned router owns the subscription table, the external-producer
-  /// inbox, the bounded retry queue, the per-core dirty marks and every
-  /// publication scratch buffer; each worker receives its own receive endpoint
-  /// and the real executor wake gate. After the split, routing authority belongs
-  /// entirely to [`WatchRouter`].
+  /// Every endpoint owns a bounded ring, so a topology launcher can move one
+  /// endpoint to each pinned core before it starts running. The origin core
+  /// keeps its own receive ring on the router.
   ///
   /// # Errors
   ///
-  /// Rejects a core whose wake gate cannot be resolved.
-  pub fn split<'a>(&'a mut self) -> Result<WatchSplit<'a, W>> {
-    let core_cnt = self.mesh.core_cnt();
-    let origin = self.origin_core;
-    let mut endpoint_li = self.mesh.split();
-    let mut origin_endpoint = None;
-    let mut worker_li = Vec::with_capacity(endpoint_li.len().saturating_sub(1));
-    for endpoint in endpoint_li.drain(..) {
-      let core = endpoint.core();
-      if core == origin {
-        origin_endpoint = Some(endpoint);
+  /// Rejects a watcher whose origin ring cannot be created.
+  pub fn split(self) -> Result<WatchSplit<W>> {
+    let Self {
+      wake,
+      origin_core,
+      ring_cap,
+      core_cnt,
+    } = self;
+    let mut tx_li = Vec::with_capacity(core_cnt);
+    let mut worker_li = Vec::with_capacity(core_cnt.saturating_sub(1));
+    let mut origin_rx = None;
+    for core in 0..core_cnt {
+      let (tx, rx) = mpmc::bounded_async::<WatchEvent>(ring_cap);
+      tx_li.push(tx);
+      if core == origin_core {
+        origin_rx = Some(rx);
       } else {
-        let gate = self.wake.gate(core)?;
         worker_li.push(WatchWorker {
           core,
-          origin_core: origin,
-          endpoint,
-          gate,
+          origin_core,
+          rx,
+          lookahead: RefCell::new(VecDeque::new()),
         });
       }
     }
-    let Some(endpoint) = origin_endpoint else {
+    let Some(origin_rx) = origin_rx else {
       return Err(
         MeshError::InvalidCore {
-          core: origin,
+          core: origin_core,
           core_cnt,
         }
         .into(),
       );
     };
-    let state = mem::replace(&mut self.state, WatchState::new(core_cnt));
     Ok((
       WatchRouter {
-        core: origin,
-        endpoint,
-        wake: &self.wake,
-        state,
+        core: origin_core,
+        tx_li,
+        origin_rx,
+        origin_lookahead: RefCell::new(VecDeque::new()),
+        wake,
+        state: WatchState::new(core_cnt),
       },
       worker_li,
     ))
@@ -261,14 +146,16 @@ impl<W: RemoteWake> ChangeWatcher<W> {
 }
 
 /// Origin-core publication handle produced by [`ChangeWatcher::split`].
-pub struct WatchRouter<'a, W: RemoteWake> {
+pub struct WatchRouter<W: RemoteWake> {
   core: usize,
-  endpoint: CoreEndpoint<'a, WatchEvent>,
-  wake: &'a WakeMatrix<W>,
+  tx_li: Vec<MAsyncTx<mpmc::Ring<WatchEvent>>>,
+  origin_rx: MAsyncRx<mpmc::Ring<WatchEvent>>,
+  origin_lookahead: RefCell<VecDeque<WatchEvent>>,
+  wake: WakeMatrix<W>,
   state: WatchState,
 }
 
-impl<W: RemoteWake> WatchRouter<'_, W> {
+impl<W: RemoteWake> WatchRouter<W> {
   /// Origin core index.
   #[inline]
   pub const fn core(&self) -> usize {
@@ -458,19 +345,40 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
   ///
   /// # Errors
   ///
-  /// Forwards the mesh range failure.
+  /// Currently infallible; the signature reserves room for a transport failure.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    Ok(self.endpoint.pop_batch(self.core, out_li, max)?)
+    let mut taken = 0_usize;
+    {
+      let mut lookahead = self.origin_lookahead.borrow_mut();
+      while taken < max {
+        let Some(event) = lookahead.pop_front() else {
+          break;
+        };
+        out_li.push(event);
+        taken += 1;
+      }
+    }
+    if taken < max {
+      taken += self.origin_rx.try_recv_batch(out_li, max - taken);
+    }
+    Ok(taken)
   }
 
   /// Whether the router still owes an event, a retry or a dirty flush.
   ///
   /// # Errors
   ///
-  /// Forwards the mesh range failure.
+  /// Currently infallible; the signature reserves room for a transport failure.
   pub fn has_pending(&self) -> Result<bool> {
+    if !self.origin_lookahead.borrow().is_empty() {
+      return Ok(true);
+    }
+    if let Ok(event) = self.origin_rx.try_recv() {
+      self.origin_lookahead.borrow_mut().push_back(event);
+      return Ok(true);
+    }
     let dirty = self.state.sys_meta_dirty.iter().any(Option::is_some);
-    Ok(self.endpoint.has_pending()? || !self.state.pending_li.is_empty() || dirty)
+    Ok(!self.state.pending_li.is_empty() || dirty)
   }
 
   /// Raw wake state of `core`, used when deciding whether to park.
@@ -548,16 +456,17 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
   ) -> (WatchReport, Option<MeshError>) {
     let Self {
       core,
-      endpoint,
+      tx_li,
       wake,
       state,
+      ..
     } = self;
     state.scratch_wake_li.clear();
     state.scratch_wake_mask.fill(0);
     state.scratch_pushed_mask.fill(0);
     let (queued_core_cnt, woken_core_cnt, error) = deliver(
-      endpoint,
-      *wake,
+      tx_li,
+      wake,
       &mut DeliverScratch {
         target_li: &mut state.scratch_target,
         wake_li: &mut state.scratch_wake_li,
@@ -612,17 +521,18 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
   fn retry_front(&mut self) -> Option<RetryStep> {
     let Self {
       core,
-      endpoint,
+      tx_li,
       wake,
       state,
+      ..
     } = self;
     let front = state.pending_li.front_mut()?;
     state.scratch_wake_mask.fill(0);
     state.scratch_pushed_mask.fill(0);
     let resolved_ts = front.resolved_ts;
     let (queued_core_cnt, woken_core_cnt, error) = deliver(
-      endpoint,
-      *wake,
+      tx_li,
+      wake,
       &mut DeliverScratch {
         target_li: &mut front.target_li,
         wake_li: &mut front.wake_li,
@@ -663,9 +573,10 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
   fn flush_sys_dirty(&mut self, report: &mut WatchReport) -> Option<MeshError> {
     let Self {
       core,
-      endpoint,
+      tx_li,
       wake,
       state,
+      ..
     } = self;
     let mut first_error = None;
     for target_core in 0..state.sys_meta_dirty.len() {
@@ -677,7 +588,18 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
         resolved_ts,
         kind: WatchKind::SysMeta,
       };
-      match endpoint.try_push(target_core, event) {
+      let pushed = match tx_li.get(target_core) {
+        Some(tx) => match tx.try_send(event) {
+          Ok(()) => Ok(()),
+          Err(TrySendErr::Full(_)) => Err(MeshError::QueueFull { core: target_core }),
+          Err(TrySendErr::Closed(_)) => Err(MeshError::ChannelClosed),
+        },
+        None => Err(MeshError::InvalidCore {
+          core: target_core,
+          core_cnt: tx_li.len(),
+        }),
+      };
+      match pushed {
         Ok(()) => {
           let notified = match wake.gate(target_core) {
             Ok(gate) => gate
@@ -696,8 +618,8 @@ impl<W: RemoteWake> WatchRouter<'_, W> {
             }
           }
         }
-        Err((_, MeshError::QueueFull { .. })) => {}
-        Err((_, err)) => {
+        Err(MeshError::QueueFull { .. }) => {}
+        Err(err) => {
           first_error.get_or_insert(err);
         }
       }

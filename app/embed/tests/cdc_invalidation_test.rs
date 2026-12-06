@@ -1,0 +1,350 @@
+//! Ordered CDC invalidation delivery across independent nodes.
+//!
+//! Two `EngineCtx` nodes share only the TiKV mock cluster. The Infra core polls
+//! the committed stream through `engine/cdc`, projects each change onto the
+//! worker invalidation families, and the second node applies the drained events
+//! without any node-to-node RPC.
+
+use std::{error, rc::Rc, time::Instant};
+
+use anydb::{
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, RuntimeInvalidation,
+  auth::auth_lookup, own_output,
+};
+use anydb_base::{RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_cdc::InvalidationKey;
+use anydb_pg_proto::SqlSessionSpi;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn rt() -> Result<MockRuntime, Box<dyn error::Error>> {
+  Ok(MockRuntime::new()?)
+}
+
+async fn exec(
+  session: &mut EmbedSqlSession,
+  query: &str,
+) -> Result<QueryOutcome, Box<dyn error::Error>> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let budget = session.budget_at(Instant::now());
+  let out_li = session
+    .execute_simple(query, budget, &token)
+    .await
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+  Ok(
+    out_li
+      .into_iter()
+      .next()
+      .map_or_else(QueryOutcome::default, own_output),
+  )
+}
+
+fn scalar(out: &QueryOutcome) -> String {
+  out
+    .row_li
+    .first()
+    .and_then(|row| row.first())
+    .and_then(|cell| cell.as_deref())
+    .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
+}
+
+/// Drains every virtual worker and returns `(core, event)` in publication order.
+fn drain_in_order(instance: &AnyDbInstance) -> Vec<(usize, anydb_cdc::WatchEvent)> {
+  let mut out_li = Vec::new();
+  for core in 1..instance.core_cnt() {
+    out_li.extend(
+      instance
+        .drain_watch(core)
+        .into_iter()
+        .map(|event| (core, event)),
+    );
+  }
+  out_li
+}
+
+/// Polls the Infra core until it stops producing invalidations and returns them.
+async fn drain_after_commit(
+  instance: &mut AnyDbInstance,
+) -> Result<Vec<(usize, anydb_cdc::WatchEvent)>, Box<dyn error::Error>> {
+  let mut out_li = Vec::new();
+  let mut idle = 0_u32;
+  for _ in 0..64 {
+    instance.infra_tick().await?;
+    let batch = drain_in_order(instance);
+    if batch.is_empty() {
+      idle += 1;
+      if idle >= 3 {
+        break;
+      }
+    } else {
+      idle = 0;
+      out_li.extend(batch);
+    }
+  }
+  Ok(out_li)
+}
+
+#[test]
+fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let tenant = engine
+      .create_tenant("cdc_t", TimeoutCeiling::default())
+      .await?;
+    let db = engine
+      .create_database(tenant.tenant_id, "cdc_db", RoleId::new(1))
+      .await
+      .map_err(|err| err.to_string())?;
+    let role = engine
+      .create_role(
+        tenant.tenant_id,
+        db.db_id,
+        "cdc_u",
+        RoleScope::DatabaseScoped,
+        None,
+      )
+      .await?;
+    let mut renamed = tenant.clone();
+    renamed.name = hipstr::LocalHipStr::from("cdc_t2");
+    engine.update_tenant(&renamed).await?;
+    let mut renamed_role = role.clone();
+    renamed_role.name = hipstr::LocalHipStr::from("cdc_u2");
+    engine.alter_role(&renamed_role).await?;
+
+    let auth = auth_lookup(tenant.clone(), db.clone(), role.clone())
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    exec(
+      &mut session,
+      "CREATE TABLE cdc_items (id int8 GENERATED ALWAYS AS IDENTITY, label text)",
+    )
+    .await?;
+    exec(&mut session, "INSERT INTO cdc_items (label) VALUES ('a')").await?;
+
+    let event_li = drain_after_commit(&mut instance).await?;
+    assert!(
+      !event_li.is_empty(),
+      "the Infra core must publish CDC invalidations"
+    );
+    let mut saw_tenant = false;
+    let mut saw_tenant_name = false;
+    let mut saw_table = false;
+    let mut saw_auto_id = false;
+    let mut last_ts = vec![Tso::ZERO; instance.core_cnt()];
+    for (core, event) in &event_li {
+      assert!(
+        event.resolved_ts >= last_ts[*core],
+        "CDC invalidations must keep their commit order on core {core}"
+      );
+      last_ts[*core] = event.resolved_ts;
+      match event.invalidation() {
+        Some(InvalidationKey::Tenant { .. }) => saw_tenant = true,
+        Some(InvalidationKey::TenantName { .. }) => saw_tenant_name = true,
+        Some(InvalidationKey::Table { table_id, .. }) if table_id.get() != 0 => saw_table = true,
+        Some(InvalidationKey::AutoId { .. }) => saw_auto_id = true,
+        Some(InvalidationKey::All) | Some(InvalidationKey::Table { .. }) | None => {}
+        Some(InvalidationKey::Database { .. })
+        | Some(InvalidationKey::Schema { .. })
+        | Some(InvalidationKey::Partition { .. }) => {}
+      }
+    }
+    assert!(
+      saw_tenant,
+      "tenant rows must reach TenantPlane invalidation"
+    );
+    assert!(
+      saw_tenant_name,
+      "the SYS_TENANT name index must invalidate by name hash"
+    );
+    assert!(saw_table, "object DDL must invalidate the table handler");
+    assert!(
+      saw_auto_id,
+      "identity allocation must invalidate the auto-increment handler"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let node_a = instance.engine_handle();
+    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    assert_ne!(node_a.node_id, node_b.node_id);
+
+    let (tenant, db, role) = node_a
+      .seed("wire_t", "wire_db", "wire_u", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant.clone(), db.clone(), role.clone())
+      .identity
+      .clone();
+    let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
+    exec(
+      &mut session_a,
+      "CREATE TABLE wire_rows (id int8 GENERATED ALWAYS AS IDENTITY, label text)",
+    )
+    .await?;
+    exec(
+      &mut session_a,
+      "INSERT INTO wire_rows (label) VALUES ('from-a')",
+    )
+    .await?;
+
+    let event_li = drain_after_commit(&mut instance).await?;
+    for (_, event) in &event_li {
+      let _ = node_b.apply_invalidation(event.clone());
+    }
+    assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+    let mut session_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
+    assert_eq!(
+      scalar(&exec(&mut session_b, "SELECT count(*) FROM wire_rows").await?),
+      "1"
+    );
+    exec(
+      &mut session_b,
+      "INSERT INTO wire_rows (label) VALUES ('from-b')",
+    )
+    .await?;
+    let id_li = exec(&mut session_a, "SELECT id FROM wire_rows ORDER BY id").await?;
+    assert_eq!(id_li.row_li.len(), 2);
+    let mut seen_li = Vec::new();
+    for row in &id_li.row_li {
+      seen_li.push(
+        row
+          .first()
+          .and_then(|cell| cell.as_deref())
+          .map(<[u8]>::to_vec),
+      );
+    }
+    assert_ne!(
+      seen_li[0], seen_li[1],
+      "both nodes must allocate disjoint identities"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = EngineCtx::new_mock(&cfg)?;
+    let before = engine.bump_catalog_epoch();
+    let applied = engine.apply_invalidation(RuntimeInvalidation {
+      key: InvalidationKey::Table {
+        tenant_id: anydb_base::TenantId::new(1),
+        db_id: anydb_base::DatabaseId::new(1),
+        schema_id: anydb_base::SchemaId::new(1),
+        table_id: anydb_base::TableId::new(7),
+        new_epoch: before + 7,
+      },
+      commit_ts: Tso::new(5),
+      new_epoch: before + 7,
+    });
+    assert_eq!(applied, before + 7);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+async fn lookup(
+  auth: &anydb::PgTenantAuth,
+  role: &str,
+  database: &str,
+  tenant: &str,
+) -> Result<anydb_pg_proto::AuthLookup, anydb_base::Error> {
+  use anydb_engine_spi::EngineAuthSpi;
+  let abort = AbortSource::new();
+  let token = abort.token();
+  auth
+    .resolve_auth(
+      &anydb_engine_spi::EngineLoginReq {
+        engine: anydb_base::EngineKind::Pg,
+        role_name: role,
+        database_name: database,
+        tenant_hint: Some(tenant),
+        sni_host: None,
+        is_tls: false,
+        default_tenant: Some(tenant),
+      },
+      TimeoutBudget::empty(),
+      &token,
+    )
+    .await
+}
+
+#[test]
+fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
+  use anydb::{PgTenantAuth, auth::auth_lookup};
+  use anydb_engine_spi::EngineAuthSpi;
+
+  let rt = rt()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = AnyDbInstance::new(cfg.clone()).await?;
+    let node_a = instance.engine_handle();
+    let (tenant, db, role) = node_a
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut capped = tenant.clone();
+    capped.max_conn = 1;
+    node_a.update_tenant(&capped).await?;
+
+    let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+    let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("acme"))?;
+    let first = lookup(&auth, "alice", "acme_db", "acme").await?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lease = auth
+      .acquire_conn_lease(&first, TimeoutBudget::empty(), &token)
+      .await
+      .expect("the first slot fits the tenant cap");
+    let err = auth
+      .acquire_conn_lease(&first, TimeoutBudget::empty(), &token)
+      .await
+      .expect_err("the second slot exceeds the tenant cap");
+    assert!(matches!(err, anydb_base::Error::LimitExceeded(_)));
+    auth.release_conn_lease(lease).await?;
+
+    let mut renamed = tenant.clone();
+    renamed.name = hipstr::LocalHipStr::from("acme2");
+    node_a.update_tenant(&renamed).await?;
+    let mut renamed_role = role.clone();
+    renamed_role.name = hipstr::LocalHipStr::from("alice2");
+    node_a.alter_role(&renamed_role).await?;
+
+    let event_li = drain_after_commit(&mut instance).await?;
+    for (_, event) in &event_li {
+      let _ = node_b.apply_invalidation(event.clone());
+    }
+    assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+    let err = lookup(&auth, "alice2", "acme_db", "acme")
+      .await
+      .expect_err("the old tenant name must be evicted");
+    assert_eq!(err.sqlstate(), "28000");
+    let err = lookup(&auth, "alice", "acme_db", "acme2")
+      .await
+      .expect_err("the old role name must be evicted");
+    assert_eq!(err.sqlstate(), "28000");
+    let renamed_lookup = lookup(&auth, "alice2", "acme_db", "acme2").await?;
+    assert_eq!(renamed_lookup.identity.tenant_name.as_str(), "acme2");
+    assert_eq!(renamed_lookup.identity.role_name.as_str(), "alice2");
+    let _ = auth_lookup(tenant, db, role);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

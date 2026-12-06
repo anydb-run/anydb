@@ -19,6 +19,10 @@ pub enum Error {
   /// TiKV client failure.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
+  /// Ordered catalog CDC pipeline failure.
+  #[cfg(feature = "pg")]
+  #[error(transparent)]
+  Cdc(#[from] anydb_cdc::Error),
   /// Transactional table store failure.
   #[error(transparent)]
   Store(#[from] anydb_store::Error),

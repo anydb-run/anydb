@@ -537,3 +537,39 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn partition_invalidation_drops_affected_scheme() -> TestResult {
+  use anydb_base::{DatabaseId, TenantId};
+
+  let state = Tier2State::new();
+  let tenant_id = TenantId::new(1);
+  let db_id = DatabaseId::new(2);
+  for _ in 0..2 {
+    state
+      .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+      .map_err(|err| format!("partition scheme: {err}"))?;
+    assert!(state.is_partitioned(tenant_id, db_id, "parts"));
+    assert_eq!(
+      state.invalidate_partition_table(tenant_id, db_id, 10),
+      1,
+      "the table handler must drop the scheme rooted at the changed table"
+    );
+    assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+  }
+  state
+    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .map_err(|err| format!("partition scheme: {err}"))?;
+  assert_eq!(state.invalidate_partition_db(tenant_id, db_id), 1);
+  assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+  state
+    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .map_err(|err| format!("partition scheme: {err}"))?;
+  assert_eq!(state.invalidate_partition_tenant(tenant_id), 1);
+  state
+    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .map_err(|err| format!("partition scheme: {err}"))?;
+  assert_eq!(state.clear_partition(), 1);
+  assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+  Ok(())
+}

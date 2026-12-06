@@ -428,6 +428,31 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
   }
 
+  /// Drops every resident user-column window of one logical table.
+  ///
+  /// A remote `ALTER TABLE ... RESTART IDENTITY` or column rewrite changes the
+  /// table descriptor, so every window derived from that table id must refill
+  /// from the durable watermark before serving another row.
+  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    state.evict_where(|slot| {
+      slot.key.tenant_id == tenant_id
+        && slot.key.db_id == db_id
+        && slot.key.is_column()
+        && slot.key.column_table_id() == table_id
+    })
+  }
+
+  /// Drops every resident window after a full-cache invalidation.
+  pub fn clear(&self) -> usize {
+    let mut state = self.state.borrow_mut();
+    state.bump_generation();
+    let dropped = state.trim_to(0);
+    state.shrink_if_empty();
+    dropped
+  }
+
   /// Trims the cache to at most `target_cnt` slots and returns the drop count.
   pub fn reclaim(&self, target_cnt: usize) -> usize {
     let mut state = self.state.borrow_mut();

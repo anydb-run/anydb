@@ -1,9 +1,11 @@
 //! Key and prefix change hooks for metadata invalidation and blocked consumers.
 //!
-//! The watcher reuses `hio::mesh` primitives instead of a second channel layer:
-//! [`MpscInbox`] carries submits from external producers, [`MeshSpscMatrix`]
-//! routes one [`WatchEvent`] to each subscribed worker core, and
-//! [`CoreWakeGate`] wakes exactly the cores that received an event.
+//! The watcher hands every worker core an owned bounded receiver, so a router
+//! and its workers can be split before the pinned cores start and then moved to
+//! their own threads. The publish path stays ordered: a partially delivered
+//! event keeps its unfinished targets and unwoken cores and is retried before
+//! the intake queue, so a full ring on one worker never loses the wake of a
+//! worker that already accepted the event.
 //!
 //! Exact-key subscriptions are indexed by key, prefix subscriptions live in a
 //! small separate list, and both are removed in O(1) through slot indices.
@@ -12,16 +14,21 @@
 //!
 //! Control-plane metadata invalidation travels as a compact [`Copy`]
 //! [`InvalidationKey`] instead of a key byte vector, so one `SysMeta` change can
-//! cross every worker core without cloning any `Vec<u8>`.
+//! cross every worker core without cloning any `Vec<u8>`. A worker ring that
+//! stays full accumulates one merged [`InvalidationKey::All`] mark and receives
+//! it as soon as the ring recovers, so a slow core never drops an invalidation.
+
+use core::{cell::RefCell, result::Result as CoreResult};
+use std::collections::VecDeque;
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
-use hio::RemoteWake;
-use hio_mesh::{CoreEndpoint, CoreWakeGate};
+use hio::chan::{MAsyncRx, RecvErr, TryRecvErr, mpmc};
 
 use crate::Result;
 
 mod deliver;
 mod router;
+mod state;
 
 pub use router::{ChangeWatcher, WatchRouter};
 
@@ -68,6 +75,8 @@ pub enum InvalidationKey {
     schema_id: SchemaId,
     /// Changed table.
     table_id: TableId,
+    /// Catalog epoch of the committed descriptor; zero when unknown.
+    new_epoch: u64,
   },
   /// One database and every object below it changed.
   Database {
@@ -90,13 +99,18 @@ pub enum InvalidationKey {
     /// Changed tenant.
     tenant_id: TenantId,
   },
+  /// One routing-name index row of the tenant control plane changed.
+  TenantName {
+    /// Stable hash of the changed routing name.
+    name_hash: u64,
+  },
   /// One auto-increment sequence watermark changed.
   AutoId {
     /// Owning tenant.
     tenant_id: TenantId,
     /// Owning database.
     db_id: DatabaseId,
-    /// Changed sequence.
+    /// Changed sequence identifier.
     seq_id: u64,
   },
   /// One partition descriptor changed.
@@ -249,61 +263,83 @@ struct WatchSub {
   kind: WatchKind,
 }
 
-/// One worker-core receive endpoint produced by [`ChangeWatcher::split`].
-pub struct WatchWorker<'a, W: RemoteWake> {
+/// Bounded receive endpoint of one worker core produced by [`ChangeWatcher::split`].
+///
+/// The endpoint owns its ring instead of borrowing the matrix, so a topology
+/// launcher can hand one endpoint to each pinned core before it starts running.
+pub struct WatchWorker {
   core: usize,
   origin_core: usize,
-  endpoint: CoreEndpoint<'a, WatchEvent>,
-  gate: &'a CoreWakeGate<W>,
+  rx: MAsyncRx<mpmc::Ring<WatchEvent>>,
+  lookahead: RefCell<VecDeque<WatchEvent>>,
 }
 
-impl<W: RemoteWake> WatchWorker<'_, W> {
+impl WatchWorker {
   /// Worker core index.
   #[inline]
   pub const fn core(&self) -> usize {
     self.core
   }
 
-  /// Drains up to `max` events delivered to this core in O(1).
+  /// Origin core that published to this worker.
+  #[inline]
+  pub const fn origin_core(&self) -> usize {
+    self.origin_core
+  }
+
+  /// Receives one event, using the lookahead slot first.
   ///
   /// # Errors
   ///
-  /// Forwards the mesh range failure.
+  /// Returns [`RecvErr::Closed`] once the router dropped every sender.
+  pub async fn recv(&self) -> CoreResult<WatchEvent, RecvErr> {
+    if let Some(event) = self.lookahead.borrow_mut().pop_front() {
+      return Ok(event);
+    }
+    self.rx.recv().await
+  }
+
+  /// Drains up to `max` events delivered to this core.
+  ///
+  /// # Errors
+  ///
+  /// Currently infallible; the signature reserves room for a transport failure.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    Ok(self.endpoint.pop_batch(self.origin_core, out_li, max)?)
+    let mut taken = 0_usize;
+    {
+      let mut lookahead = self.lookahead.borrow_mut();
+      while taken < max {
+        let Some(event) = lookahead.pop_front() else {
+          break;
+        };
+        out_li.push(event);
+        taken += 1;
+      }
+    }
+    if taken < max {
+      taken += self.rx.try_recv_batch(out_li, max - taken);
+    }
+    Ok(taken)
   }
 
   /// Whether this core has a queued event.
   ///
   /// # Errors
   ///
-  /// Forwards the mesh range failure.
+  /// Currently infallible; the signature reserves room for a transport failure.
   pub fn has_pending(&self) -> Result<bool> {
-    Ok(self.endpoint.has_pending()?)
-  }
-
-  /// Raw wake state of this core.
-  #[inline]
-  pub fn wake_state(&self) -> u8 {
-    self.gate.state()
-  }
-
-  /// Arms this core for sleep and rechecks its queue under the wake barrier.
-  #[inline]
-  pub fn prepare_sleep(&self) -> bool {
-    // Only a definitive "no event" lets the core park; a range failure keeps it
-    // running so the next drain observes the real state.
-    self
-      .gate
-      .prepare_sleep(|| !matches!(self.endpoint.has_pending(), Ok(false)))
-  }
-
-  /// Restores the running state after this core wakes.
-  #[inline]
-  pub fn finish_sleep(&self) {
-    self.gate.finish_sleep();
+    if !self.lookahead.borrow().is_empty() {
+      return Ok(true);
+    }
+    match self.rx.try_recv() {
+      Ok(event) => {
+        self.lookahead.borrow_mut().push_back(event);
+        Ok(true)
+      }
+      Err(TryRecvErr::Empty | TryRecvErr::Closed) => Ok(false),
+    }
   }
 }
 
 /// Router and worker endpoints produced by [`ChangeWatcher::split`].
-pub type WatchSplit<'a, W> = (WatchRouter<'a, W>, Vec<WatchWorker<'a, W>>);
+pub type WatchSplit<W> = (WatchRouter<W>, Vec<WatchWorker>);

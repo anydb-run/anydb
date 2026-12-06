@@ -246,3 +246,8 @@ required-features = ["pg"]
 name = "session_guc_test"
 path = "tests/session_guc_test.rs"
 required-features = ["pg"]
+
+[[test]]
+name = "cdc_invalidation_test"
+path = "tests/cdc_invalidation_test.rs"
+required-features = ["pg"]

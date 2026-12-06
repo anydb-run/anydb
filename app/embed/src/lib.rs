@@ -44,7 +44,7 @@ pub mod tier2;
 pub use auth::{EmbedTenantPlane, PgTenantAuth, auth_diag, session_identity};
 pub use config::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 #[cfg(feature = "pg")]
-pub use engine::{CatalogDirectory, EngineCtx};
+pub use engine::{CatalogDirectory, EngineCtx, RuntimeInvalidation};
 pub use error::{Error, Result};
 #[cfg(feature = "pg")]
 pub use instance::{

@@ -5,6 +5,8 @@
 //! directories, row-security policies and the `LISTEN`/`NOTIFY` fan-out. Every
 //! map is a per-core `RefCell`, so no lock or atomic reaches the session path.
 
+mod invalidate;
+
 use core::{
   cell::{Cell, RefCell},
   error::Error as CoreError,

@@ -68,13 +68,11 @@ fn table() -> InvalidationKey {
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(2),
     table_id: TableId::new(3),
+    new_epoch: 9,
   }
 }
 
-fn drain_one<W: RemoteWake>(
-  worker_li: &[WatchWorker<'_, W>],
-  core: usize,
-) -> Result<Option<WatchEvent>, Error> {
+fn drain_one(worker_li: &[WatchWorker], core: usize) -> Result<Option<WatchEvent>, Error> {
   let mut out_li = Vec::new();
   let worker = worker_li
     .iter()
@@ -89,7 +87,7 @@ fn drain_one<W: RemoteWake>(
 
 #[test]
 fn scope_route_to_owning_core() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_sys_meta(1, b"sys/".to_vec())?;
   router.watch_blocking_list(1, b"v/1/l".to_vec())?;
@@ -124,7 +122,7 @@ fn scope_route_to_owning_core() -> TestResult {
 
 #[test]
 fn prefix_and_exact_scope_match() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   let prefix = router.subscribe(0, WatchScope::prefix(b"sys/".to_vec()), WatchKind::SysMeta)?;
   let exact = router.subscribe(1, WatchScope::key(b"sys/only".to_vec()), WatchKind::Generic)?;
@@ -156,7 +154,7 @@ fn prefix_and_exact_scope_match() -> TestResult {
 
 #[test]
 fn dynamic_subscription_after_split_is_routed() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   assert_eq!(router.publish(b"v/2/l", Tso::new(1))?.matched_sub_cnt, 0);
   router.watch_blocking_list(1, b"v/2/l".to_vec())?;
@@ -172,7 +170,7 @@ fn dynamic_subscription_after_split_is_routed() -> TestResult {
 
 #[test]
 fn external_producer_inbox_is_pumped() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_blocking_list(1, b"v/2/l".to_vec())?;
   {
@@ -196,7 +194,7 @@ fn external_producer_inbox_is_pumped() -> TestResult {
 
 #[test]
 fn full_ring_reports_backpressure_and_retries_later() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_blocking_list(1, b"v/3/l".to_vec())?;
   router.publish(b"v/3/l", Tso::new(1))?;
@@ -221,7 +219,7 @@ fn full_ring_reports_backpressure_and_retries_later() -> TestResult {
 
 #[test]
 fn sleeping_core_is_marked_woken() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, _worker_li) = watcher.split()?;
   router.watch_stream(1, b"v/4/s".to_vec())?;
   assert!(router.prepare_sleep(1, || false)?);
@@ -235,7 +233,7 @@ fn sleeping_core_is_marked_woken() -> TestResult {
 
 #[test]
 fn partial_enqueue_wakes_the_queued_core_and_retries_only_the_failed_one() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 1)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_blocking_list(1, b"v/5/l".to_vec())?;
   router.watch_blocking_list(2, b"v/5/l".to_vec())?;
@@ -276,7 +274,7 @@ fn partial_enqueue_wakes_the_queued_core_and_retries_only_the_failed_one() -> Te
 
 #[test]
 fn slow_sys_meta_core_is_downgraded_to_one_all() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 1)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 1)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_sys_meta(1, b"sys/".to_vec())?;
 
@@ -305,7 +303,7 @@ fn slow_sys_meta_core_is_downgraded_to_one_all() -> TestResult {
 
 #[test]
 fn publication_preserves_first_in_first_out_order() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_blocking_list(1, b"v/6/l".to_vec())?;
   router.publish(b"v/6/l", Tso::new(1))?;
@@ -325,7 +323,7 @@ fn publication_preserves_first_in_first_out_order() -> TestResult {
 
 #[test]
 fn wake_notifies_from_the_origin_core() -> TestResult {
-  let mut watcher = ChangeWatcher::new(0, vec![OriginWake(CoreId(0)); 2], 8)?;
+  let watcher = ChangeWatcher::new(0, vec![OriginWake(CoreId(0)); 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_blocking_list(1, b"v/7/l".to_vec())?;
   let report = router.publish(b"v/7/l", Tso::new(1))?;
@@ -339,7 +337,7 @@ fn wake_notifies_from_the_origin_core() -> TestResult {
 fn gate_can_drive_the_real_executor_state() -> TestResult {
   let state = CoreState::new();
   let wake_state_li = vec![(NoopWake, state.clone()), (NoopWake, state.clone())];
-  let mut watcher = ChangeWatcher::new_with_state(0, wake_state_li, 8)?;
+  let watcher = ChangeWatcher::new_with_state(0, wake_state_li, 8)?;
   let (router, _worker_li) = watcher.split()?;
   assert!(router.prepare_sleep(1, || false)?);
   assert_eq!(state.load(), CORE_SLEEPING);

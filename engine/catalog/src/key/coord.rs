@@ -89,6 +89,22 @@ pub fn autoid_key(tenant_id: u64, db_id: u64, seq_id: u64) -> Vec<u8> {
   out
 }
 
+/// Splits one `SYS_AUTOID` row key into `(tenant, database, sequence)`.
+pub fn autoid_parts(key: &[u8]) -> Option<(u64, u64, u64)> {
+  let tail = strip_table_prefix(key, SYS_AUTOID)?;
+  if tail.len() != 3 * ID_LEN {
+    return None;
+  }
+  let (tenant, rest) = tail.split_first_chunk::<ID_LEN>()?;
+  let (db, rest) = rest.split_first_chunk::<ID_LEN>()?;
+  let (seq, _) = rest.split_first_chunk::<ID_LEN>()?;
+  Some((
+    u64::from_be_bytes(*tenant),
+    u64::from_be_bytes(*db),
+    u64::from_be_bytes(*seq),
+  ))
+}
+
 /// Prefix covering every auto-increment window of one tenant.
 pub fn autoid_tenant_prefix(tenant_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_AUTOID, ID_LEN);

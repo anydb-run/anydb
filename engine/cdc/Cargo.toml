@@ -17,7 +17,7 @@ workspace = true
 anydb_base.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
 anydb_kv.workspace = true
-hio.workspace = true
+hio = { workspace = true, features = ["chan"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
 hio_trait.workspace = true
