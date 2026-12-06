@@ -512,11 +512,18 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
   let server = async move {
     let mut idle_pool =
       IdleConnPool::new(Duration::from_millis(50), 64).map_err(io::Error::other)?;
+    // Expiry is driven by the abort sources instead of a short idle timeout:
+    // accepting a loopback batch can take longer than the timeout while the
+    // executor is loaded, which would expire the earliest slots before the
+    // first sweep and make the batch assertion depend on wall-clock speed.
+    let mut abort_li = Vec::with_capacity(CNT);
     for idx in 0..CNT {
       let conn = listener.accept_plain().await.map_err(io::Error::other)?;
       let transport = conn.into_idle_transport().map_err(io::Error::other)?;
       let abort = AbortSource::new();
-      let deep_delay_ms = if idx < CNT / 2 { 10 } else { 5000 };
+      // The second half must stay hot for the whole test window, so its deep
+      // delay exceeds the enclosing timeout.
+      let deep_delay_ms = if idx < CNT / 2 { 10 } else { 60_000 };
       idle_pool
         .park(
           idx as u64 + 1,
@@ -524,20 +531,31 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
             io: transport.io,
             tls: transport.tls,
             abort: abort.token(),
-            session: MockSession::with_overlay(200, idx as u64, vec![idx as u8; 64]),
+            session: MockSession::with_overlay(0, idx as u64, vec![idx as u8; 64]),
             deep_delay_ms,
           },
         )
         .map_err(io::Error::other)?;
+      abort_li.push(abort);
     }
     assert_eq!(idle_pool.len(), CNT);
 
     sleep(Duration::from_millis(20)).await;
     let deep_sweep = idle_pool.sweep();
     assert!(deep_sweep.first_err.is_none());
+    assert!(deep_sweep.resumed_li.is_empty());
+    assert!(deep_sweep.lost_id_li.is_empty());
     assert_eq!(idle_pool.len(), CNT);
+    // The short-delay half has drained into shared Tier 2A pages while the
+    // long-delay half still retains its hot overlay.
+    assert_eq!(
+      idle_pool.overlay_byte(),
+      CNT / 2 * page_byte() + (CNT - CNT / 2) * 64
+    );
 
-    sleep(Duration::from_millis(220)).await;
+    for abort in &abort_li {
+      abort.abort();
+    }
     let drained = idle_pool.sweep();
     assert!(drained.first_err.is_none());
     assert!(drained.lost_id_li.is_empty());
