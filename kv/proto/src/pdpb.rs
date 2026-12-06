@@ -194,21 +194,7 @@ pub struct GetRegionRequest {
   pub region_key: Vec<u8>,
   /// Include bucket boundaries.
   #[prost(bool, tag = "3")]
-  pub need_buckets: bool,
-}
-
-/// Look a region up by identifier.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetRegionByIdRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Region identifier.
-  #[prost(uint64, tag = "2")]
-  pub region_id: u64,
-  /// Include bucket boundaries.
-  #[prost(bool, tag = "3")]
-  pub need_buckets: bool,
+  pub need_bucket: bool,
 }
 
 /// One peer and how long it has been down.
@@ -219,7 +205,7 @@ pub struct PeerStats {
   pub peer: Option<metapb::Peer>,
   /// Seconds the peer has been unreachable.
   #[prost(uint64, tag = "2")]
-  pub down_seconds: u64,
+  pub down_second: u64,
 }
 
 /// Result of a region lookup.
@@ -242,24 +228,7 @@ pub struct GetRegionResponse {
   pub pending_peer_li: Vec<metapb::Peer>,
   /// Bucket boundaries when requested.
   #[prost(message, optional, tag = "7")]
-  pub buckets: Option<metapb::Buckets>,
-}
-
-/// Scan regions in key order.
-#[derive(Clone, PartialEq, Message)]
-pub struct ScanRegionsRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Inclusive start key.
-  #[prost(bytes = "vec", tag = "2")]
-  pub start_key: Vec<u8>,
-  /// Maximum number of regions; non-positive means no limit.
-  #[prost(int32, tag = "3")]
-  pub limit: i32,
-  /// Exclusive end key; empty means positive infinity.
-  #[prost(bytes = "vec", tag = "4")]
-  pub end_key: Vec<u8>,
+  pub bucket: Option<metapb::Buckets>,
 }
 
 /// One region with leader and peer health.
@@ -279,24 +248,7 @@ pub struct PdRegion {
   pub pending_peer_li: Vec<metapb::Peer>,
   /// Bucket boundaries when requested.
   #[prost(message, optional, tag = "5")]
-  pub buckets: Option<metapb::Buckets>,
-}
-
-/// Result of [`ScanRegionsRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct ScanRegionsResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Region metadata kept for older clients.
-  #[prost(message, repeated, tag = "2")]
-  pub region_meta_li: Vec<metapb::Region>,
-  /// Leaders kept for older clients.
-  #[prost(message, repeated, tag = "3")]
-  pub leader_li: Vec<metapb::Peer>,
-  /// Extended region entries.
-  #[prost(message, repeated, tag = "4")]
-  pub region_li: Vec<PdRegion>,
+  pub bucket: Option<metapb::Buckets>,
 }
 
 /// Key range of a batch scan.
@@ -318,7 +270,7 @@ pub struct BatchScanRegionsRequest {
   pub header: Option<RequestHeader>,
   /// Include bucket boundaries.
   #[prost(bool, tag = "2")]
-  pub need_buckets: bool,
+  pub need_bucket: bool,
   /// Ordered key ranges.
   #[prost(message, repeated, tag = "3")]
   pub range_li: Vec<PdKeyRange>,
@@ -371,7 +323,7 @@ pub struct GetAllStoresRequest {
   pub header: Option<RequestHeader>,
   /// Omit tombstone stores.
   #[prost(bool, tag = "2")]
-  pub exclude_tombstone_stores: bool,
+  pub exclude_tombstone_store: bool,
 }
 
 /// Result of [`GetAllStoresRequest`].
@@ -388,9 +340,9 @@ pub struct GetAllStoresResponse {
 /// Keyspace a GC request applies to.
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct KeyspaceScope {
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "1")]
-  pub keyspace_id: u32,
+  /// Keyspace identifier; zero addresses the default keyspace.
+  #[prost(uint32, optional, tag = "1")]
+  pub keyspace_id: Option<u32>,
 }
 
 /// One GC barrier installed on a keyspace.
@@ -505,34 +457,6 @@ pub struct DeleteGcBarrierResponse {
   pub deleted_barrier_info: Option<GcBarrierInfo>,
 }
 
-/// Advance the GC safe point of a keyspace.
-#[derive(Clone, PartialEq, Message)]
-pub struct AdvanceGcSafePointRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Keyspace scope.
-  #[prost(message, optional, tag = "2")]
-  pub keyspace_scope: Option<KeyspaceScope>,
-  /// Requested safe point.
-  #[prost(uint64, tag = "3")]
-  pub target: u64,
-}
-
-/// Result of [`AdvanceGcSafePointRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct AdvanceGcSafePointResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Safe point before the update.
-  #[prost(uint64, tag = "2")]
-  pub old_gc_safe_point: u64,
-  /// Safe point after the update.
-  #[prost(uint64, tag = "3")]
-  pub new_gc_safe_point: u64,
-}
-
 /// Advance the transaction safe point of a keyspace.
 #[derive(Clone, PartialEq, Message)]
 pub struct AdvanceTxnSafePointRequest {
@@ -562,42 +486,4 @@ pub struct AdvanceTxnSafePointResponse {
   /// Human readable reason when the safe point was not advanced.
   #[prost(string, tag = "4")]
   pub blocker_description: String,
-}
-
-/// Read the GC state of every keyspace.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetAllKeyspacesGcStatesRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-}
-
-/// Result of [`GetAllKeyspacesGcStatesRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct GetAllKeyspacesGcStatesResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// GC states in keyspace order.
-  #[prost(message, repeated, tag = "2")]
-  pub gc_state_li: Vec<GcState>,
-}
-
-/// Ask for the minimum timestamp of the cluster.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetMinTsRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-}
-
-/// Result of [`GetMinTsRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct GetMinTsResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Minimum timestamp of the cluster.
-  #[prost(message, optional, tag = "2")]
-  pub timestamp: Option<Timestamp>,
 }

@@ -2,7 +2,7 @@
 //! `08fddd37b0f5526219ac9730c51d4689cf3b6d33`.
 //!
 //! Keyspaces are an independent service: creation happens through the PD HTTP
-//! API v2, so this module exposes only the four gRPC calls of `keyspacepb`.
+//! API v2, so this module exposes only the `LoadKeyspace` gRPC call.
 
 use std::collections::BTreeMap;
 
@@ -27,9 +27,9 @@ pub enum KeyspaceState {
 /// Metadata of one keyspace.
 #[derive(Clone, PartialEq, Message)]
 pub struct KeyspaceMeta {
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "1")]
-  pub id: u32,
+  /// Keyspace identifier; zero addresses the default keyspace.
+  #[prost(uint32, optional, tag = "1")]
+  pub id: Option<u32>,
   /// Keyspace name.
   #[prost(string, tag = "2")]
   pub name: String,
@@ -67,73 +67,4 @@ pub struct LoadKeyspaceResponse {
   /// Loaded keyspace.
   #[prost(message, optional, tag = "2")]
   pub keyspace: Option<KeyspaceMeta>,
-}
-
-/// Subscribe to keyspace metadata changes.
-#[derive(Clone, PartialEq, Message)]
-pub struct WatchKeyspacesRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-}
-
-/// One snapshot of changed keyspaces.
-#[derive(Clone, PartialEq, Message)]
-pub struct WatchKeyspacesResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Changed keyspaces.
-  #[prost(message, repeated, tag = "2")]
-  pub keyspace_li: Vec<KeyspaceMeta>,
-}
-
-/// Change the state of one keyspace.
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateKeyspaceStateRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// Keyspace identifier.
-  #[prost(uint32, tag = "2")]
-  pub id: u32,
-  /// New state.
-  #[prost(enumeration = "KeyspaceState", tag = "3")]
-  pub state: i32,
-}
-
-/// Result of [`UpdateKeyspaceStateRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct UpdateKeyspaceStateResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Updated keyspace.
-  #[prost(message, optional, tag = "2")]
-  pub keyspace: Option<KeyspaceMeta>,
-}
-
-/// Page through all keyspaces.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetAllKeyspacesRequest {
-  /// Request header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<RequestHeader>,
-  /// First identifier to return.
-  #[prost(uint32, tag = "2")]
-  pub start_id: u32,
-  /// Maximum number of keyspaces.
-  #[prost(uint32, tag = "3")]
-  pub limit: u32,
-}
-
-/// Result of [`GetAllKeyspacesRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct GetAllKeyspacesResponse {
-  /// Response header.
-  #[prost(message, optional, tag = "1")]
-  pub header: Option<ResponseHeader>,
-  /// Keyspaces in identifier order.
-  #[prost(message, repeated, tag = "2")]
-  pub keyspace_li: Vec<KeyspaceMeta>,
 }

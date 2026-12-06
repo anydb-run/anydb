@@ -63,13 +63,13 @@ impl RpcUsage {
     if let Some(scan) = details.scan_detail_v2 {
       self.processed_key_cnt = self
         .processed_key_cnt
-        .saturating_add(scan.processed_versions);
+        .saturating_add(scan.processed_version);
       self.processed_byte_cnt = self
         .processed_byte_cnt
-        .saturating_add(scan.processed_versions_size);
+        .saturating_add(scan.processed_version_size);
     }
     if let Some(write) = details.write_detail {
-      self.tikv_cpu_ns = self.tikv_cpu_ns.saturating_add(write.process_nanos);
+      self.tikv_cpu_ns = self.tikv_cpu_ns.saturating_add(write.process_nano);
     }
   }
 

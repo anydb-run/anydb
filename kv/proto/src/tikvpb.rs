@@ -30,7 +30,7 @@ pub struct BatchReq {
   /// Command payload.
   #[prost(
     oneof = "batch_req::Cmd",
-    tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 22, 23, 24, 25, 26, 33, 35, 36, 37, 38, 39, 40, 255"
+    tags = "1, 2, 3, 4, 7, 8, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
   )]
   pub cmd: Option<batch_req::Cmd>,
 }
@@ -56,24 +56,15 @@ pub mod batch_req {
     /// Commit.
     #[prost(message, tag = "4")]
     Commit(kvrpcpb::CommitRequest),
-    /// Cleanup.
-    #[prost(message, tag = "6")]
-    Cleanup(kvrpcpb::CleanupRequest),
     /// Batch read.
     #[prost(message, tag = "7")]
     BatchGet(kvrpcpb::BatchGetRequest),
     /// Batch rollback.
     #[prost(message, tag = "8")]
     BatchRollback(kvrpcpb::BatchRollbackRequest),
-    /// Lock scan.
-    #[prost(message, tag = "9")]
-    ScanLock(kvrpcpb::ScanLockRequest),
     /// Lock resolution.
     #[prost(message, tag = "10")]
     ResolveLock(kvrpcpb::ResolveLockRequest),
-    /// Range deletion.
-    #[prost(message, tag = "12")]
-    DeleteRange(kvrpcpb::DeleteRangeRequest),
     /// Coprocessor request.
     #[prost(message, tag = "22")]
     Coprocessor(coprocessor::Request),
@@ -92,24 +83,12 @@ pub mod batch_req {
     /// Secondary lock check.
     #[prost(message, tag = "33")]
     CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
-    /// Flashback phase two.
-    #[prost(message, tag = "35")]
-    FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
-    /// Flashback phase one.
-    #[prost(message, tag = "36")]
-    PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
     /// Pipelined flush.
     #[prost(message, tag = "37")]
     Flush(kvrpcpb::FlushRequest),
     /// Buffer batch read.
     #[prost(message, tag = "38")]
     BufferBatchGet(kvrpcpb::BufferBatchGetRequest),
-    /// Health feedback request.
-    #[prost(message, tag = "39")]
-    GetHealthFeedback(kvrpcpb::GetHealthFeedbackRequest),
-    /// Transaction status broadcast.
-    #[prost(message, tag = "40")]
-    BroadcastTxnStatus(kvrpcpb::BroadcastTxnStatusRequest),
     /// Test-only empty command.
     #[prost(message, tag = "255")]
     Empty(tikvpb::BatchCommandsEmptyRequest),
@@ -133,7 +112,7 @@ pub struct BatchResp {
   /// Response payload.
   #[prost(
     oneof = "batch_resp::Cmd",
-    tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 22, 23, 24, 25, 26, 33, 35, 36, 37, 38, 39, 40, 255"
+    tags = "1, 2, 3, 4, 7, 8, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
   )]
   pub cmd: Option<batch_resp::Cmd>,
 }
@@ -159,24 +138,15 @@ pub mod batch_resp {
     /// Commit.
     #[prost(message, tag = "4")]
     Commit(kvrpcpb::CommitResponse),
-    /// Cleanup.
-    #[prost(message, tag = "6")]
-    Cleanup(kvrpcpb::CleanupResponse),
     /// Batch read.
     #[prost(message, tag = "7")]
     BatchGet(kvrpcpb::BatchGetResponse),
     /// Batch rollback.
     #[prost(message, tag = "8")]
     BatchRollback(kvrpcpb::BatchRollbackResponse),
-    /// Lock scan.
-    #[prost(message, tag = "9")]
-    ScanLock(kvrpcpb::ScanLockResponse),
     /// Lock resolution.
     #[prost(message, tag = "10")]
     ResolveLock(kvrpcpb::ResolveLockResponse),
-    /// Range deletion.
-    #[prost(message, tag = "12")]
-    DeleteRange(kvrpcpb::DeleteRangeResponse),
     /// Coprocessor response.
     #[prost(message, tag = "22")]
     Coprocessor(coprocessor::Response),
@@ -195,24 +165,12 @@ pub mod batch_resp {
     /// Secondary lock check.
     #[prost(message, tag = "33")]
     CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksResponse),
-    /// Flashback phase two.
-    #[prost(message, tag = "35")]
-    FlashbackToVersion(kvrpcpb::FlashbackToVersionResponse),
-    /// Flashback phase one.
-    #[prost(message, tag = "36")]
-    PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionResponse),
     /// Pipelined flush.
     #[prost(message, tag = "37")]
     Flush(kvrpcpb::FlushResponse),
     /// Buffer batch read.
     #[prost(message, tag = "38")]
     BufferBatchGet(kvrpcpb::BufferBatchGetResponse),
-    /// Health feedback.
-    #[prost(message, tag = "39")]
-    GetHealthFeedback(kvrpcpb::GetHealthFeedbackResponse),
-    /// Transaction status broadcast.
-    #[prost(message, tag = "40")]
-    BroadcastTxnStatus(kvrpcpb::BroadcastTxnStatusResponse),
     /// Test-only empty response.
     #[prost(message, tag = "255")]
     Empty(tikvpb::BatchCommandsEmptyResponse),

@@ -140,7 +140,7 @@ pub struct Response {
   pub exec_details_v2: Option<Box<kvrpcpb::ExecDetailsV2>>,
   /// Latest bucket version of the region.
   #[prost(uint64, tag = "12")]
-  pub latest_buckets_version: u64,
+  pub latest_bucket_version: u64,
   /// Responses of the batched tasks.
   #[prost(message, repeated, tag = "13")]
   pub batch_response_li: Vec<StoreBatchTaskResponse>,

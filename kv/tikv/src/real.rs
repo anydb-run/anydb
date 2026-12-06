@@ -567,7 +567,7 @@ impl TiKvClient {
       let mut meta = RegionMeta::from_pd(&region, entry.leader.as_ref());
       meta.start_key = decode_region_key(&region.start_key);
       meta.end_key = decode_region_key(&region.end_key);
-      meta.bucket = entry.buckets.as_ref().map(BucketMeta::from_pd);
+      meta.bucket = entry.bucket.as_ref().map(BucketMeta::from_pd);
       insert_li.push(meta);
     }
     self.transport.cache().borrow_mut().insert_li(insert_li);
@@ -697,6 +697,12 @@ impl TiKvClient {
     let error = error.borrow();
     if let Some(lock) = error.locked.as_ref() {
       return KvError::KeyLocked(Box::new(LockedKey::from_info(lock)));
+    }
+    if !error.retryable.is_empty() {
+      return KvError::Conflict;
+    }
+    if !error.abort.is_empty() {
+      return KvError::RegionError("tikv aborted the request");
     }
     if error.deadlock.is_some() {
       return KvError::Deadlock;
@@ -1619,7 +1625,7 @@ impl KvClient for TiKvClient {
           for_update_ts: req.for_update_ts,
           is_first_lock,
           wait_timeout: req.wait_timeout,
-          return_values: req.return_value,
+          return_value: req.return_value,
           min_commit_ts: 0,
           check_existence: false,
           lock_only_if_exists: false,
@@ -3028,12 +3034,12 @@ impl TiKvClient {
           at,
         )
         .await?;
-      if resp.latest_buckets_version != 0 {
+      if resp.latest_bucket_version != 0 {
         self
           .transport
           .cache()
           .borrow_mut()
-          .set_bucket_version(effective_meta.id, resp.latest_buckets_version);
+          .set_bucket_version(effective_meta.id, resp.latest_bucket_version);
       }
       if let Some(locked) = resp.locked.as_ref() {
         let lock = LockedKey::from_info(locked);

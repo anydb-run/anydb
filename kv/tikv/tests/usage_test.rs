@@ -6,12 +6,12 @@ use anydb_kv_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2, TimeDetailV2, WriteDe
 fn details() -> ExecDetailsV2 {
   ExecDetailsV2 {
     scan_detail_v2: Some(ScanDetailV2 {
-      processed_versions: 11,
-      processed_versions_size: 512,
+      processed_version: 11,
+      processed_version_size: 512,
       ..ScanDetailV2::default()
     }),
     write_detail: Some(WriteDetail {
-      process_nanos: 700,
+      process_nano: 700,
       ..WriteDetail::default()
     }),
     time_detail_v2: Some(TimeDetailV2 {
