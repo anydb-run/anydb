@@ -6,7 +6,7 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::{
   CommitKind, DEFAULT_LOCK_TTL_MS, GetReq, KvClient, KvError, MockCluster, MockTiKvClient,
   MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode,
-  rpc::{CommitReq, KvTxnRpc, PrewriteReq},
+  rpc::{CommitReq, KvTxnRpc, PessimisticReq, PrewriteReq},
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::encode_i64;
@@ -351,6 +351,51 @@ fn mock_prewrite_enforces_assertion_and_write_conflict() -> TestResult {
     // assertion, matching TiKV's optimistic prewrite check.
     let stale = client.prewrite(prewrite_req(&key, None, 1)).await;
     assert!(matches!(stale, Err(KvError::Conflict)));
+    Ok(())
+  })
+}
+
+#[test]
+fn pessimistic_prewrite_checks_assertions_at_the_update_timestamp() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let key = row_key(1024, b"locked");
+    let physical = codec.pack_key(&key);
+
+    // Lock the key at `start_ts` 10 while its `for_update_ts` is already 30.
+    client
+      .pessimistic_lock(PessimisticReq {
+        key_li: vec![key.clone()],
+        primary: key.clone(),
+        start_ts: 10,
+        lock_ttl: DEFAULT_LOCK_TTL_MS,
+        for_update_ts: 30,
+        wait_timeout: -1,
+        force_single: false,
+        return_value: false,
+        first_lock: true,
+        is_shared: false,
+        wait_on_active: false,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await?;
+
+    // A concurrent transaction commits the key between `start_ts` and
+    // `for_update_ts`; the assertion must observe it at the later timestamp.
+    cluster.commit_write(vec![(physical, Some(b"raced".to_vec()))], 15, 20, 0);
+    let req = PrewriteReq {
+      for_update_ts: 30,
+      ..prewrite_req(&key, Some(Assertion::NotExist), 10)
+    };
+    assert!(matches!(
+      client.prewrite(req).await,
+      Err(KvError::AlreadyExist)
+    ));
     Ok(())
   })
 }

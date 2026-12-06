@@ -174,6 +174,7 @@ pub(crate) struct PartEntrySnapshot {
   pub root_phys_table_id: i64,
   pub key_col_li: Vec<ColId>,
   pub strategy: PartitionStrategy,
+  pub schema_epoch: u64,
   pub child_li: Vec<(String, PartitionMeta, PartBound)>,
 }
 
@@ -661,10 +662,8 @@ impl GinDocAlloc for GinDocAllocator<'_> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> GinResult<u64> {
-    match self.0 {
-      AutoIdCache::Mem(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await,
-      AutoIdCache::TiKv(cache) => GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await,
-    }
+    let AutoIdCache::TiKv(cache) = self.0;
+    GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await
   }
 }
 
@@ -2036,6 +2035,80 @@ impl Tier2State {
     }
   }
 
+  /// Clones the routing directory of one registered partition scheme.
+  pub(crate) fn partition_directory(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+  ) -> Option<PartitionDirectory> {
+    self
+      .part_map
+      .borrow()
+      .get(&part_key(tenant_id, db_id, parent))
+      .map(|entry| entry.dir.clone())
+  }
+
+  /// Publishes a durable scheme epoch without changing the routing children.
+  ///
+  /// A multi-step transition (`begin_detach` then `poll_detach`) commits twice;
+  /// the second CAS must observe the epoch the first commit published.
+  pub(crate) fn set_partition_schema_epoch(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+    schema_epoch: u64,
+  ) {
+    let mut map = self.part_map.borrow_mut();
+    let Some(entry) = map.get_mut(&part_key(tenant_id, db_id, parent)) else {
+      return;
+    };
+    let part_li: Vec<Partition> = entry
+      .child_li
+      .iter()
+      .map(|(_, meta, bound)| Partition::new(meta.clone(), bound.clone()))
+      .collect();
+    let cfg = SchemeCfg::new(
+      parent,
+      entry.root_table_id,
+      entry.root_phys_table_id,
+      entry.key_col_li.clone(),
+      entry.strategy,
+    )
+    .with_owner(entry.tenant_id, entry.db_id);
+    if let Ok(mut scheme) = PartitionScheme::new(cfg, part_li) {
+      scheme.schema_epoch = schema_epoch;
+      entry.dir = PartitionDirectory::new(scheme);
+    }
+  }
+
+  /// Stores one routing transition and mirrors its children into the snapshot.
+  pub(crate) fn store_partition_directory(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    parent: &str,
+    dir: PartitionDirectory,
+  ) {
+    let mut map = self.part_map.borrow_mut();
+    if let Some(entry) = map.get_mut(&part_key(tenant_id, db_id, parent)) {
+      entry.child_li = dir
+        .root()
+        .part_li()
+        .iter()
+        .map(|part| {
+          (
+            part.meta.name.to_string(),
+            part.meta.clone(),
+            part.bound.clone(),
+          )
+        })
+        .collect();
+      entry.dir = dir;
+    }
+  }
+
   /// Exports the partition scheme snapshot owned by `root_table_id`, if any.
   pub(crate) fn part_snapshot_for_table(
     &self,
@@ -2056,6 +2129,7 @@ impl Tier2State {
         root_phys_table_id: entry.root_phys_table_id,
         key_col_li: entry.key_col_li.clone(),
         strategy: entry.strategy,
+        schema_epoch: entry.dir.root().schema_epoch,
         child_li: entry.child_li.clone(),
       })
   }
@@ -2710,9 +2784,10 @@ impl Tier2State {
     table_id: u64,
     col_id: ColId,
     query: &TsQuery,
+    budget: TimeoutBudget,
   ) -> Option<Result<Vec<Handle>, String>> {
     self
-      .gin_search_cfg(store, table_id, col_id, None, query, TimeoutBudget::empty())
+      .gin_search_cfg(store, table_id, col_id, None, query, budget)
       .await
   }
 

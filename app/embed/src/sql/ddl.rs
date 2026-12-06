@@ -1,16 +1,20 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
-use std::{rc::Rc, str::from_utf8};
+use std::{
+  rc::Rc,
+  str::from_utf8,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, MetaKind, TableKey, TableMeta,
+  IndexKeyAttr, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
-use anydb_ddl::{GcTask, persist_gc_task, physical_range_li, scope_range_li};
+use anydb_ddl::{DdlCall, GcQueue, GcTask, physical_range_li, scope_range_li};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_fts::TiKvGinStore;
@@ -22,7 +26,10 @@ use anydb_parser::{
   Node, NodeId, NodeList, PolicyCommand, PublicationAction, Stmt, StmtOptionValue,
   SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeDefKind, TypeName, parse,
 };
-use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy};
+use anydb_partition::{
+  BoundValue, DetachPhase, DetachPoll, PartBound, PartValue, Partition, PartitionMeta,
+  PartitionStrategy, begin_detach, poll_detach,
+};
 use anydb_pg_binder::{
   bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
   rls::{PolicyCmd, RlsPolicy},
@@ -30,9 +37,10 @@ use anydb_pg_binder::{
 use anydb_pg_err::{
   PgDiag, SQLSTATE_DUPLICATE_DATABASE, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OBJECT_IN_USE, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION,
-  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_OBJECT_IN_USE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
+  SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
 };
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
@@ -46,7 +54,8 @@ use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
 use anydb_sysview::relation as sysview_relation;
 use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
-use hio::sync::Mutex;
+use hio::{sync::Mutex, time::sleep};
+use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, hash64};
 
@@ -62,6 +71,7 @@ use crate::{
     CreateTableSpec, DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry,
     SubscriptionEntry, ViewEntry,
   },
+  partition_host::EmbedPartitionHost,
   plugin_host::{CFuncLoadReq, PersistedCFunc, PersistedExtension},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
@@ -74,6 +84,10 @@ use crate::{
 const SCAN_LIMIT: u32 = u32::MAX;
 /// Schema names created with every database.
 const SYSTEM_SCHEMA_NAME_LI: [&str; 2] = ["pg_catalog", "information_schema"];
+/// Backoff between two schema-barrier probes of a detaching partition.
+const DETACH_POLL_BACKOFF: Duration = Duration::from_millis(10);
+/// Upper bound of barrier probes when the caller carries no deadline.
+const DETACH_POLL_ROUNDS: u32 = 1_024;
 
 /// Splits a parsed object name into its dotted parts.
 fn node_list_parts(arena: &AstArena<'_>, node_li: NodeList) -> Vec<String> {
@@ -264,6 +278,16 @@ pub(crate) async fn try_exec_ddl(
     let arena = &parsed.arena;
     let budget = bridge.map_or_else(TimeoutBudget::empty, |ctx| ctx.budget);
     let search_li = super::util::effective_search_path(bridge.map(|ctx| ctx.guc));
+    // Keep a handle for the fence refresh even though the DDL arms move `txn`.
+    let fence_txn = txn.clone();
+    // Descriptor versions this transaction planned against, captured before the
+    // DDL mutates them, so same-transaction fences can be refreshed afterwards.
+    let version_snapshot_li: Vec<(TableId, u64)> = engine
+      .dir
+      .borrow()
+      .table_li(auth.tenant_id, auth.db_id)
+      .map(|(_, embed)| (embed.meta.table_id, embed.meta.table_version))
+      .collect();
     let tag = match parsed.stmt(stmt_id) {
       Stmt::Create(create) => match &create.object {
         CreateObject::Tenant(def) => {
@@ -806,25 +830,12 @@ pub(crate) async fn try_exec_ddl(
         _ => None,
       },
       Stmt::Drop(drop) => {
-        let table_id_before = table_id_li(engine, auth);
         if drop.kind == DropKind::Database {
           pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else {
           exec_drop(engine, auth, arena, drop, sql, &search_li, budget).await?;
-        }
-        // A table this transaction dropped can no longer be validated at
-        // commit; its writes are as moot as the descriptor.
-        if let Some(txn_rc) = txn.as_ref() {
-          let table_id_after = table_id_li(engine, auth);
-          let mut guard = txn_rc.lock().await;
-          for table_id in table_id_before
-            .iter()
-            .filter(|id| !table_id_after.contains(id))
-          {
-            guard.clear_schema_fence(TableId::new(*table_id));
-          }
         }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
@@ -872,6 +883,37 @@ pub(crate) async fn try_exec_ddl(
       }
       _ => None,
     };
+    // A same-transaction DDL commits its catalog rows immediately, while the
+    // statement plan still carries the pre-DDL fence. Refresh every descriptor
+    // this transaction advanced to its committed version, and drop the fence
+    // of a table the DDL removed so the transaction can commit cleanly.
+    if tag.is_some()
+      && let Some(txn_rc) = fence_txn.as_ref()
+    {
+      // Collect first so no `RefCell` borrow is held across the lock await.
+      let fence_reset_li: Vec<(TableId, Option<TableMeta>)> = {
+        let dir = engine.dir.borrow();
+        version_snapshot_li
+          .into_iter()
+          .filter_map(|(table_id, planned_version)| {
+            match dir.table_by_id(auth.tenant_id, auth.db_id, table_id) {
+              Some(embed) if embed.meta.table_version != planned_version => {
+                Some((table_id, Some(embed.meta.clone())))
+              }
+              Some(_) => None,
+              None => Some((table_id, None)),
+            }
+          })
+          .collect()
+      };
+      let mut guard = txn_rc.lock().await;
+      for (table_id, meta) in fence_reset_li {
+        guard.clear_schema_fence(table_id);
+        if let Some(meta) = meta {
+          guard.set_schema_fence(SchemaFence::from_meta(&meta));
+        }
+      }
+    }
     // The caller advances the catalog epoch only after the DDL transaction
     // commits, so a failed auto-commit never publishes a phantom epoch.
     Ok(tag)
@@ -2174,6 +2216,11 @@ async fn exec_create_index(
   } else {
     vec![table_meta.clone()]
   };
+  // In autocommit mode the rows are committed, so the engine can run the
+  // canonical five-state online build. Inside an explicit transaction the
+  // uncommitted rows are visible only to the caller, so the executor keeps
+  // the existing in-transaction backfill path below.
+  let use_ddl_executor = !is_gin && !is_hnsw && txn.is_none();
 
   if !target_meta_li.is_empty() {
     let mut ephemeral_txn = if txn.is_none() {
@@ -2391,7 +2438,8 @@ async fn exec_create_index(
         index_name.clone(),
         hnsw,
       );
-    } else if !new_index.key_col_li.is_empty()
+    } else if !use_ddl_executor
+      && !new_index.key_col_li.is_empty()
       && new_index.expr_raw.is_none()
       && new_index.pred_raw.is_none()
     {
@@ -2497,7 +2545,49 @@ async fn exec_create_index(
     );
   }
 
-  if !is_gin && !is_hnsw {
+  if use_ddl_executor && !is_only_part {
+    let executor = engine
+      .ddl_executor()
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    let abort_source = AbortSource::new();
+    let abort = abort_source.token();
+    let call = DdlCall {
+      budget,
+      abort: &abort,
+    };
+    let mut exec_target_li = target_meta_li.clone();
+    if !exec_target_li
+      .iter()
+      .any(|meta| meta.table_id == table_meta.table_id)
+    {
+      exec_target_li.push(table_meta.clone());
+    }
+    for target_meta in exec_target_li {
+      let target_idx = if target_meta.table_id == table_meta.table_id {
+        new_index.clone()
+      } else {
+        remap_index_for_child(&table_meta, &target_meta, &new_index)
+      };
+      let report = executor
+        .create_index(
+          &target_meta,
+          target_idx,
+          handle_col(&target_meta),
+          1_024,
+          call,
+        )
+        .await
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
+        auth.tenant_id,
+        auth.db_id,
+        report.meta.schema_id,
+        report.meta.name.as_str(),
+      ) {
+        embed.meta = report.meta;
+      }
+    }
+  } else if !is_gin && !is_hnsw {
     // Stage the parent descriptor, persist it, then apply to the directory.
     let parent_meta = {
       let dir = engine.dir.borrow();
@@ -3326,6 +3416,9 @@ async fn exec_alter_table(
       }
     }
   }
+  // A single-action `ALTER TABLE` can delegate the column lifecycle to the
+  // online executor without losing earlier same-statement in-memory edits.
+  let single_action = arena.list_slice(tbl.action_li).len() == 1;
   let (schema_lookup, enum_lookup) = {
     let dir = engine.dir.borrow();
     let schema_lookup: Vec<(String, SchemaId)> = dir
@@ -3383,6 +3476,8 @@ async fn exec_alter_table(
         format!("relation \"{table_name}\" does not exist"),
       )
     })?;
+  // Ranges orphaned by a multi-action `ALTER TABLE` join the descriptor commit.
+  let mut gc_task_li: Vec<GcTask> = Vec::new();
   for &action_id in arena.list_slice(tbl.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
@@ -3493,7 +3588,24 @@ async fn exec_alter_table(
           if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
             apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
           }
-          embed.meta.column_li.push(meta);
+          if single_action {
+            let executor = engine
+              .ddl_executor()
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            let abort_source = AbortSource::new();
+            let abort = abort_source.token();
+            let call = DdlCall {
+              budget,
+              abort: &abort,
+            };
+            let report = executor
+              .add_column(&embed.meta, meta, false, handle_col(&embed.meta), call)
+              .await
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            embed.meta = report.meta;
+          } else {
+            embed.meta.column_li.push(meta);
+          }
         }
       }
       AlterActionKind::DropColumn => {
@@ -3520,7 +3632,9 @@ async fn exec_alter_table(
         let mut dropped_col = None;
         for col in &mut embed.meta.column_li {
           if col.name.as_str().eq_ignore_ascii_case(&col_name) {
-            col.dropped = true;
+            if !single_action {
+              col.dropped = true;
+            }
             dropped_col = Some(col.col_id);
           }
         }
@@ -3543,9 +3657,70 @@ async fn exec_alter_table(
             }
             true
           });
+          let mut dropped_index_id_li = Vec::new();
           embed.meta.index_li.retain(|index| {
-            !index.key_col_li.contains(&col_id) && !index.include_col_li.contains(&col_id)
+            let dependent =
+              index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id);
+            if dependent {
+              dropped_index_id_li.push(index.index_id);
+            }
+            !dependent
           });
+          if single_action {
+            // Drop every dependent index through the reverse online state
+            // machine before the column, so its descriptor row and orphaned
+            // range commit together instead of leaking through a bare retain.
+            // The executor only rewrites the stored descriptor, so keep the
+            // constraint list pruned above and restore it afterwards.
+            let retained_constraint_li = embed.meta.constraint_li.clone();
+            let executor = engine
+              .ddl_executor()
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            let abort_source = AbortSource::new();
+            let abort = abort_source.token();
+            let call = DdlCall {
+              budget,
+              abort: &abort,
+            };
+            for index_id in dropped_index_id_li {
+              let report = executor
+                .drop_index(&embed.meta, index_id, call)
+                .await
+                .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+              embed.meta = report.meta;
+            }
+            let report = executor
+              .drop_column(&embed.meta, col_id, call)
+              .await
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            embed.meta = report.meta;
+            embed.meta.constraint_li = retained_constraint_li;
+          } else if !dropped_index_id_li.is_empty() {
+            // A multi-action statement cannot run the online executor, so its
+            // orphaned ranges commit atomically with the descriptor below.
+            let mut range_li = Vec::new();
+            for index_id in dropped_index_id_li {
+              let Ok(raw_id) = i64::try_from(index_id.get()) else {
+                continue;
+              };
+              if let Some(pair) =
+                index_gc_range(embed.meta.phys_table_id, embed.meta.scope_id, raw_id)
+              {
+                range_li.push(pair);
+              }
+            }
+            if !range_li.is_empty() {
+              let task_id = engine.tso.tso().await.map_err(store_diag)?;
+              gc_task_li.push(GcTask::new(
+                task_id,
+                auth.tenant_id.get(),
+                0,
+                embed.meta.phys_table_id,
+                embed.meta.scope_id.map(|scope| scope.get()),
+                range_li,
+              ));
+            }
+          }
         }
       }
       AlterActionKind::DropConstraint => {
@@ -3567,7 +3742,6 @@ async fn exec_alter_table(
       AlterActionKind::Generic if lower.starts_with("attach partition") => {
         if let Some((child_name, bound_raw)) = parse_attach_partition(text) {
           let parent_meta = embed.meta.clone();
-          let parent_version = embed.meta.table_version.saturating_add(1);
           let child_meta = {
             let dir = engine.dir.borrow();
             let child_embed = dir
@@ -3629,18 +3803,46 @@ async fn exec_alter_table(
             )
             .await
             .map_err(store_diag)?;
-          engine
+          let mut part_dir = engine
             .tier2
-            .attach_partition(
-              auth.tenant_id,
-              auth.db_id,
-              &table_name,
+            .partition_directory(auth.tenant_id, auth.db_id, &table_name)
+            .ok_or_else(|| {
+              pg_error(
+                SQLSTATE_INVALID_OBJECT_DEFINITION,
+                format!("table \"{table_name}\" is not partitioned"),
+              )
+            })?;
+          let candidate = Partition::new(
+            PartitionMeta::new(
               child_name.clone(),
               child_meta.table_id.get(),
               child_meta.phys_table_id,
-              bound,
             )
-            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+            .with_tier_policy(TierPolicy::HOT_ONLY),
+            bound,
+          );
+          let mut host = EmbedPartitionHost::new(
+            engine,
+            auth.tenant_id.get(),
+            auth.db_id.get(),
+            embed.meta.table_id.get(),
+          );
+          host.prime_attach(candidate.bound.clone());
+          part_dir
+            .attach(&mut host, &[], candidate, budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?;
+          engine
+            .tier2
+            .store_partition_directory(auth.tenant_id, auth.db_id, &table_name, part_dir);
+          if let Some(persisted) = engine
+            .dir
+            .borrow()
+            .table_by_id(auth.tenant_id, auth.db_id, embed.meta.table_id)
+            .map(|entry| entry.meta.table_version)
+          {
+            embed.meta.table_version = persisted;
+          }
           if let Some(child_embed) = engine.dir.borrow_mut().table_mut_in(
             auth.tenant_id,
             auth.db_id,
@@ -3649,10 +3851,105 @@ async fn exec_alter_table(
           ) {
             child_embed.meta = child_meta.clone();
           }
-          embed.meta.table_version = parent_version;
           let _ = child_meta;
           break;
         }
+      }
+      AlterActionKind::Generic if lower.starts_with("detach partition") => {
+        // `action.name` may name the parent relation, so take the partition
+        // identifier from the action text itself.
+        let child_name = lower
+          .split_whitespace()
+          .nth(2)
+          .unwrap_or_default()
+          .trim_matches('"')
+          .to_owned();
+        let Some(mut part_dir) =
+          engine
+            .tier2
+            .partition_directory(auth.tenant_id, auth.db_id, &table_name)
+        else {
+          return Err(pg_error(
+            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            format!("table \"{table_name}\" is not partitioned"),
+          ));
+        };
+        let Some(idx) = part_dir
+          .root()
+          .part_li()
+          .iter()
+          .position(|part| part.meta.name.as_str().eq_ignore_ascii_case(&child_name))
+        else {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("partition \"{child_name}\" does not exist"),
+          ));
+        };
+        let path = vec![idx];
+        let mut host = EmbedPartitionHost::new(
+          engine,
+          auth.tenant_id.get(),
+          auth.db_id.get(),
+          embed.meta.table_id.get(),
+        );
+        // The fence is compared against `SYS_NODE_LEASE.applied_schema_ver`, so
+        // it must be the published `SYS_SCHEMA_VER`, not the local cache epoch.
+        let fence_ts = engine
+          .catalog
+          .get_schema_ver(budget)
+          .await
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+          .map_or(0, |ver| ver.version);
+        let mut fsm = begin_detach(&mut host, &mut part_dir, &path, fence_ts, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?;
+        let mut poll_cnt = 0_u32;
+        loop {
+          match poll_detach(&mut host, &mut part_dir, &mut fsm, budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?
+          {
+            DetachPoll::Detached => break,
+            DetachPoll::Draining { .. } => {
+              poll_cnt = poll_cnt.saturating_add(1);
+              let wait = match budget.remaining_dur(Instant::now()) {
+                Some(remaining) if remaining.is_zero() => {
+                  return Err(pg_error(
+                    SQLSTATE_QUERY_CANCELED,
+                    "partition detach exceeded the statement deadline",
+                  ));
+                }
+                Some(remaining) => remaining.min(DETACH_POLL_BACKOFF),
+                None if poll_cnt >= DETACH_POLL_ROUNDS => {
+                  return Err(pg_error(
+                    SQLSTATE_LOCK_NOT_AVAILABLE,
+                    "partition detach did not converge",
+                  ));
+                }
+                None => DETACH_POLL_BACKOFF,
+              };
+              sleep(wait).await;
+            }
+          }
+        }
+        if fsm.phase() != DetachPhase::Detached {
+          return Err(pg_error(
+            SQLSTATE_OBJECT_IN_USE,
+            "partition detach did not reach the detached phase",
+          ));
+        }
+        engine
+          .tier2
+          .store_partition_directory(auth.tenant_id, auth.db_id, &table_name, part_dir);
+        if let Some(persisted) = engine
+          .dir
+          .borrow()
+          .table_by_id(auth.tenant_id, auth.db_id, embed.meta.table_id)
+          .map(|entry| entry.meta.table_version)
+        {
+          embed.meta.table_version = persisted;
+        }
+        break;
       }
       _ => {}
     }
@@ -3663,16 +3960,25 @@ async fn exec_alter_table(
     engine
       .tier2
       .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
-  engine
-    .persist_table_meta_with_part(
-      auth.tenant_id,
-      auth.db_id,
-      &embed.meta,
-      part_entry.as_ref(),
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
+  if gc_task_li.is_empty() {
+    engine
+      .persist_table_meta_with_part(
+        auth.tenant_id,
+        auth.db_id,
+        &embed.meta,
+        part_entry.as_ref(),
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+  } else {
+    // The helper commits the descriptor and every open task in one catalog
+    // transaction, then finalises each task after that commit.
+    engine
+      .persist_table_meta_with_part_and_gc(&embed.meta, part_entry.as_ref(), gc_task_li, budget)
+      .await
+      .map_err(store_diag)?;
+  }
   let meta = embed.meta;
   let target_schema = meta.schema_id;
   let target_name = meta.name.to_string();
@@ -4424,61 +4730,71 @@ async fn exec_drop(
       }
     }
     DropKind::Index => {
-      let mut dirty_meta_li: Vec<TableMeta> = Vec::new();
+      // B-tree indexes are driven by `DdlExecutor` through the reverse online
+      // states, which removes the descriptor row and queues its GC range in
+      // the same catalog transaction. GIN and HNSW indexes live only in the
+      // Tier-2 extension, so they keep the extension snapshot path below.
+      let mut plain_drop_li: Vec<(TableMeta, Vec<IndexId>)> = Vec::new();
+      let mut found_name_li: Vec<String> = Vec::new();
       let mut ext_index_drop_li: Vec<(String, u64, bool)> = Vec::new();
-      // Ranges of every removed index, destroyed only after the descriptor
-      // commit makes the index unreachable to new DML.
-      let mut gc_index_li: Vec<(i64, Option<ScopeId>, i64)> = Vec::new();
       {
         let dir = engine.dir.borrow();
         let table_name_li: Vec<String> = dir
           .table_li(auth.tenant_id, auth.db_id)
-          .map(|(n, _)| n.to_owned())
+          .map(|(name, _)| name.to_owned())
           .collect();
+        for tname in &table_name_li {
+          let Some(embed) = dir.table(auth.tenant_id, auth.db_id, tname) else {
+            continue;
+          };
+          let mut index_id_li = Vec::new();
+          for index in &embed.meta.index_li {
+            if name_li
+              .iter()
+              .any(|name| name.eq_ignore_ascii_case(index.name.as_str()))
+            {
+              index_id_li.push(index.index_id);
+              found_name_li.push(index.name.as_str().to_ascii_lowercase());
+            }
+          }
+          if !index_id_li.is_empty() {
+            plain_drop_li.push((embed.meta.clone(), index_id_li));
+          }
+        }
         let owned_table_id_li: Vec<u64> = dir
           .table_li(auth.tenant_id, auth.db_id)
           .map(|(_, table)| table.meta.table_id.get())
           .collect();
         for idx_name in &name_li {
-          let mut found = false;
-          for tname in &table_name_li {
-            if let Some(embed) = dir.table(auth.tenant_id, auth.db_id, tname)
-              && let Some(index) = embed
-                .meta
-                .index_li
-                .iter()
-                .find(|idx| idx.name.as_str().eq_ignore_ascii_case(idx_name))
-            {
-              if let Ok(index_id) = i64::try_from(index.index_id.get()) {
-                gc_index_li.push((embed.meta.phys_table_id, embed.meta.scope_id, index_id));
-              }
-              let mut meta = embed.meta.clone();
-              meta
-                .index_li
-                .retain(|idx| !idx.name.as_str().eq_ignore_ascii_case(idx_name));
-              meta.table_version = meta.table_version.saturating_add(1);
-              dirty_meta_li.push(meta);
-              found = true;
-            }
+          if found_name_li
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(idx_name))
+          {
+            continue;
           }
-          if !found {
-            // Extension indexes live only in Tier-2 state. Locate the owner
-            // first; both storage and registry are updated after the scan.
-            if let Some(gin_tid) = engine
-              .tier2
-              .gin_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
-            {
-              ext_index_drop_li.push((idx_name.clone(), gin_tid, true));
-              found = true;
-            } else if let Some(hnsw_tid) = engine
-              .tier2
-              .hnsw_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
-            {
-              ext_index_drop_li.push((idx_name.clone(), hnsw_tid, false));
-              found = true;
-            }
+          // Extension indexes live only in Tier-2 state. Locate the owner
+          // first; both storage and registry are updated after the scan.
+          if let Some(gin_tid) = engine
+            .tier2
+            .gin_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
+          {
+            ext_index_drop_li.push((idx_name.clone(), gin_tid, true));
+            found_name_li.push(idx_name.to_ascii_lowercase());
+          } else if let Some(hnsw_tid) = engine
+            .tier2
+            .hnsw_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
+          {
+            ext_index_drop_li.push((idx_name.clone(), hnsw_tid, false));
+            found_name_li.push(idx_name.to_ascii_lowercase());
           }
-          if !found && !drop.if_exists {
+        }
+      }
+      if !drop.if_exists {
+        for idx_name in &name_li {
+          if !found_name_li
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(idx_name))
+          {
             return Err(pg_error(
               SQLSTATE_UNDEFINED_TABLE,
               format!("index \"{idx_name}\" does not exist"),
@@ -4486,27 +4802,25 @@ async fn exec_drop(
           }
         }
       }
-      // Commit every staged table descriptor before mutating the directory.
-      for meta in &dirty_meta_li {
-        let part_entry =
-          engine
-            .tier2
-            .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
-        engine
-          .persist_table_meta_with_part(
-            auth.tenant_id,
-            auth.db_id,
-            meta,
-            part_entry.as_ref(),
-            budget,
-          )
-          .await
-          .map_err(store_diag)?;
-      }
-      {
-        let mut dir = engine.dir.borrow_mut();
-        for meta in dirty_meta_li {
-          if let Some(embed) = dir.table_mut_in(
+      if !plain_drop_li.is_empty() {
+        let executor = engine
+          .ddl_executor()
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+        let abort_source = AbortSource::new();
+        let abort = abort_source.token();
+        let call = DdlCall {
+          budget,
+          abort: &abort,
+        };
+        for (mut meta, index_id_li) in plain_drop_li {
+          for index_id in index_id_li {
+            let report = executor
+              .drop_index(&meta, index_id, call)
+              .await
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            meta = report.meta;
+          }
+          if let Some(embed) = engine.dir.borrow_mut().table_mut_in(
             auth.tenant_id,
             auth.db_id,
             meta.schema_id,
@@ -4516,71 +4830,101 @@ async fn exec_drop(
           }
         }
       }
-      // Commit the post-drop extension snapshot before evicting Tier-2 state.
-      for (idx_name, tid, is_gin) in &ext_index_drop_li {
+      // Commit each post-drop extension snapshot with the index ranges it
+      // orphaned, then evict the Tier-2 registry entries.
+      let mut ext_tid_li: Vec<u64> = Vec::new();
+      for (_, tid, _) in &ext_index_drop_li {
+        if !ext_tid_li.contains(tid) {
+          ext_tid_li.push(*tid);
+        }
+      }
+      for tid in ext_tid_li {
         let meta = engine
           .dir
           .borrow()
-          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(*tid))
+          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(tid))
           .map(|embed| embed.meta.clone());
-        if let Some(meta) = meta {
-          let gin_all = engine.tier2.gin_snapshot_li_for_table(*tid);
-          let hnsw_all = engine.tier2.hnsw_snapshot_li_for_table(*tid);
-          let dropped_id = if *is_gin {
-            gin_all
-              .iter()
-              .find(|item| item.index_name.eq_ignore_ascii_case(idx_name))
-              .map(|item| item.index_id)
-          } else {
-            hnsw_all
-              .iter()
-              .find(|item| item.index_name.eq_ignore_ascii_case(idx_name))
-              .map(|item| item.index_id)
-          };
-          if let Some(index_id) = dropped_id.and_then(|id| i64::try_from(id).ok()) {
-            gc_index_li.push((meta.phys_table_id, meta.scope_id, index_id));
+        let Some(meta) = meta else {
+          continue;
+        };
+        let drop_name_li: Vec<&str> = ext_index_drop_li
+          .iter()
+          .filter(|(_, owner, _)| *owner == tid)
+          .map(|(name, ..)| name.as_str())
+          .collect();
+        let gin_all = engine.tier2.gin_snapshot_li_for_table(tid);
+        let hnsw_all = engine.tier2.hnsw_snapshot_li_for_table(tid);
+        let mut range_li = Vec::new();
+        for gin in &gin_all {
+          if drop_name_li
+            .iter()
+            .any(|name| gin.index_name.eq_ignore_ascii_case(name))
+            && let Ok(index_id) = i64::try_from(gin.index_id)
+            && let Some(pair) = index_gc_range(meta.phys_table_id, meta.scope_id, index_id)
+          {
+            range_li.push(pair);
           }
-          let gin_li: Vec<_> = gin_all
-            .into_iter()
-            .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
-            .collect();
-          let hnsw_li: Vec<_> = hnsw_all
-            .into_iter()
-            .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
-            .collect();
+        }
+        for hnsw in &hnsw_all {
+          if drop_name_li
+            .iter()
+            .any(|name| hnsw.index_name.eq_ignore_ascii_case(name))
+            && let Ok(index_id) = i64::try_from(hnsw.index_id)
+            && let Some(pair) = index_gc_range(meta.phys_table_id, meta.scope_id, index_id)
+          {
+            range_li.push(pair);
+          }
+        }
+        let gin_li: Vec<_> = gin_all
+          .into_iter()
+          .filter(|item| {
+            !drop_name_li
+              .iter()
+              .any(|name| item.index_name.eq_ignore_ascii_case(name))
+          })
+          .collect();
+        let hnsw_li: Vec<_> = hnsw_all
+          .into_iter()
+          .filter(|item| {
+            !drop_name_li
+              .iter()
+              .any(|name| item.index_name.eq_ignore_ascii_case(name))
+          })
+          .collect();
+        if range_li.is_empty() {
           engine
             .persist_table_index_ext(auth.tenant_id, auth.db_id, &meta, &gin_li, &hnsw_li, budget)
             .await
             .map_err(store_diag)?;
-        }
-        let owned_table_id_li: Vec<u64> = engine
-          .dir
-          .borrow()
-          .table_li(auth.tenant_id, auth.db_id)
-          .map(|(_, table)| table.meta.table_id.get())
-          .collect();
-        if *is_gin {
-          let _ = engine
-            .tier2
-            .drop_gin_by_name(idx_name, |tid| owned_table_id_li.contains(&tid));
         } else {
-          let _ = engine
-            .tier2
-            .drop_hnsw_by_name(idx_name, |tid| owned_table_id_li.contains(&tid));
+          let task_id = engine.tso.tso().await.map_err(store_diag)?;
+          let task = GcTask::new(
+            task_id,
+            auth.tenant_id.get(),
+            0,
+            meta.phys_table_id,
+            meta.scope_id.map(|scope| scope.get()),
+            range_li,
+          );
+          engine
+            .persist_table_index_ext_and_gc(&meta, &gin_li, &hnsw_li, vec![task], budget)
+            .await
+            .map_err(store_diag)?;
         }
       }
-      // The descriptor commit above made each index unreachable; the GC safe
-      // point still protects any transaction that started before this task.
-      for (phys_table_id, scope_id, index_id) in gc_index_li {
-        enqueue_index_gc(
-          engine,
-          auth.tenant_id,
-          phys_table_id,
-          scope_id,
-          index_id,
-          budget,
-        )
-        .await?;
+      let owned_table_id_li: Vec<u64> = engine
+        .dir
+        .borrow()
+        .table_li(auth.tenant_id, auth.db_id)
+        .map(|(_, table)| table.meta.table_id.get())
+        .collect();
+      for (idx_name, _, is_gin) in &ext_index_drop_li {
+        let owned = |tid: u64| owned_table_id_li.contains(&tid);
+        if *is_gin {
+          let _ = engine.tier2.drop_gin_by_name(idx_name, owned);
+        } else {
+          let _ = engine.tier2.drop_hnsw_by_name(idx_name, owned);
+        }
       }
     }
     DropKind::View | DropKind::MaterializedView => {
@@ -5760,16 +6104,6 @@ async fn drop_one_table_in(
   Ok(true)
 }
 
-/// Logical identifiers of every table visible to one session.
-fn table_id_li(engine: &EngineCtx, auth: &SessionIdentity) -> Vec<u64> {
-  engine
-    .dir
-    .borrow()
-    .table_li(auth.tenant_id, auth.db_id)
-    .map(|(_, embed)| embed.meta.table_id.get())
-    .collect()
-}
-
 /// Every secondary index stored under one physical table.
 ///
 /// Plain B-tree indexes live in [`TableMeta::index_li`]; GIN and HNSW indexes
@@ -5795,40 +6129,22 @@ fn physical_index_id_li(engine: &EngineCtx, meta: &TableMeta) -> Vec<i64> {
   out
 }
 
-/// Queues the key range of one dropped secondary index for safe destruction.
-async fn enqueue_index_gc(
-  engine: &EngineCtx,
-  tenant_id: TenantId,
+/// Encoded key range of one dropped secondary index.
+fn index_gc_range(
   phys_table_id: i64,
   scope_id: Option<ScopeId>,
   index_id: i64,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+) -> Option<(Vec<u8>, Vec<u8>)> {
   let range = index_scope_range(phys_table_id, index_id, scope_id);
   let start = match range.begin {
     KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
-    KeyBound::Unbounded => return Ok(()),
+    KeyBound::Unbounded => return None,
   };
   let end = match range.end {
     KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
-    KeyBound::Unbounded => return Ok(()),
+    KeyBound::Unbounded => return None,
   };
-  if start.is_empty() || end.is_empty() {
-    return Ok(());
-  }
-  let ts = engine.tso.tso().await.map_err(store_diag)?;
-  let task = GcTask::new(
-    ts,
-    tenant_id.get(),
-    ts,
-    phys_table_id,
-    scope_id.map(|scope| scope.get()),
-    vec![(start, end)],
-  );
-  persist_gc_task(&engine.kv_backend(), &task, budget)
-    .await
-    .map_err(store_diag)?;
-  Ok(())
+  (!start.is_empty() && !end.is_empty()).then_some((start, end))
 }
 
 #[inline(never)]
@@ -5849,39 +6165,47 @@ async fn drop_table_storage(
   for trigger_id in engine.tier2.trigger_id_li_for_table(tid) {
     meta_del_li.push((MetaKind::Trigger, trigger_id));
   }
-  // Remove the table row, reverse OID row, and every dependent metadata row
-  // in one atomic storage transaction before touching local state.
-  engine
-    .catalog
-    .delete_table_bundle(
-      TableKey::new(auth.tenant_id, auth.db_id, schema_id, embed.meta.table_id),
-      embed.meta.pg_oid,
-      &meta_del_li,
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
   // Queue every row and index range of the dropped table, including GIN and
-  // HNSW indexes that live only in Tier-2 state. A Mode B table is covered by
-  // one physical prefix; a Mode A template needs one row range plus one range
-  // per index because the scope datum follows a different marker.
+  // HNSW indexes that live only in Tier-2 state, in the same transaction that
+  // deletes the descriptor. A Mode B table is covered by one physical prefix;
+  // a Mode A template needs one row range plus one range per index because the
+  // scope datum follows a different marker.
   let index_id_li = physical_index_id_li(engine, &embed.meta);
   let range_li = match embed.meta.scope_id {
     Some(scope) => scope_range_li(embed.meta.phys_table_id, scope.get(), &index_id_li),
     None => physical_range_li(embed.meta.phys_table_id),
   };
-  let ts = engine.tso.tso().await.map_err(store_diag)?;
+  let task_id = engine.tso.tso().await.map_err(store_diag)?;
   let task = GcTask::new(
-    ts,
+    task_id,
     auth.tenant_id.get(),
-    ts,
+    0,
     embed.meta.phys_table_id,
     embed.meta.scope_id.map(|s| s.get()),
     range_li,
   );
-  persist_gc_task(&engine.kv_backend(), &task, budget)
+  let committed = catalog_store::delete_table_with_gc(
+    &engine.catalog,
+    TableKey::new(auth.tenant_id, auth.db_id, schema_id, embed.meta.table_id),
+    embed.meta.pg_oid,
+    &meta_del_li,
+    task,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
+  // Finalisation is stateless, so a local queue avoids holding the engine's
+  // `RefCell` borrow across the storage round trip.
+  if let Err(err) = GcQueue::new()
+    .finalise(&engine.kv_backend(), &committed.task, budget)
     .await
-    .map_err(store_diag)?;
+  {
+    // The descriptor is gone; an open task is repaired by the next GC scan.
+    log::warn!(
+      "GC task {} stayed open after its DDL committed: {err}",
+      committed.task.task_id
+    );
+  }
   // Storage committed, so the in-memory catalog can be updated safely.
   engine.dir.borrow_mut().drop_table_in(
     auth.tenant_id,

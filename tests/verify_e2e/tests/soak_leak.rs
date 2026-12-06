@@ -15,12 +15,12 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::Tier2State};
-use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::{KeyspaceCodec, MockCluster};
+use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, loopback_pair};
 use hio::{MockRuntime, idle::idle_set_with, slab::SLOT_PER_PAGE};
@@ -317,7 +317,11 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
       max_entry: 8,
       ..AutoIdCfg::default()
     };
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg)?;
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("soak");
+    let codec = cluster.codec("soak")?;
+    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster, codec)));
+    let cache = BoundedAutoIdCache::new(store, cfg)?;
     for seq in 0..64_u64 {
       let key = AutoIdKey::column(
         1,

@@ -99,6 +99,14 @@ fn error_classification_is_lossless_for_every_layer() {
     assert_eq!(state, BaseError::from(error).sqlstate());
     assert_eq!(actual, retryable);
   }
+
+  // `BaseError` has no unique-violation category, so `AlreadyExist` is the one
+  // failure whose SQLSTATE is not lossless across the base conversion.
+  assert_eq!(KvError::AlreadyExist.sqlstate(), "23505");
+  assert!(matches!(
+    BaseError::from(KvError::AlreadyExist),
+    BaseError::Conflict
+  ));
 }
 
 #[test]
@@ -115,9 +123,11 @@ fn retry_and_timeout_kind_follow_the_recovery_class() {
     KvError::Timeout(TimeoutKind::Statement),
     KvError::InvalidKeyspace("missing"),
     KvError::Coprocessor("failed"),
+    KvError::AlreadyExist,
   ] {
     assert!(!error.is_retryable());
   }
+  assert_eq!(KvError::AlreadyExist.timeout_kind(), None);
   assert_eq!(
     KvError::Timeout(TimeoutKind::IdleSession).timeout_kind(),
     Some(TimeoutKind::IdleSession)

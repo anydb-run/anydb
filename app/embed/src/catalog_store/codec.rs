@@ -2,8 +2,10 @@
 
 use anydb_base::{ColId, Oid, RoleId, SqlType, TableId};
 use anydb_catalog::{
-  EnumLabelMeta, EnumTypeMeta, MetaObject, PgTableExt, TableExt, TableExtList, TableMeta,
+  EnumLabelMeta, EnumTypeMeta, MetaObject, PartitionMeta, PgTableExt, TableExt, TableExtList,
+  TableMeta,
 };
+use anydb_partition::PartitionStrategy;
 use anydb_pg_binder::rls::RlsPolicy;
 use anydb_pg_err::OidMap;
 use anydb_plan::{ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta};
@@ -104,87 +106,100 @@ pub(crate) fn encode_table_ext(
   {
     return TableExtList::default();
   }
-  let mut w = Vec::with_capacity(64);
-  w.extend_from_slice(&TABLE_EXT_MAGIC);
-  w.push(PAYLOAD_VER);
-  put_opt_u32(&mut w, identity_col.map(ColId::get));
-  put_len(&mut w, fk_li.len());
-  for fk in fk_li {
-    encode_fk(&mut w, fk);
-  }
-  match part_entry {
-    None => w.push(0),
-    Some(part) => {
-      w.push(1);
-      encode_part_snapshot(&mut w, part);
+  let mut ext_li = Vec::with_capacity(2);
+  if identity_col.is_some() || !fk_li.is_empty() || !gin_li.is_empty() || !hnsw_li.is_empty() {
+    let mut w = Vec::with_capacity(64);
+    w.extend_from_slice(&TABLE_EXT_MAGIC);
+    w.push(PAYLOAD_VER);
+    put_opt_u32(&mut w, identity_col.map(ColId::get));
+    put_len(&mut w, fk_li.len());
+    for fk in fk_li {
+      encode_fk(&mut w, fk);
     }
+    put_len(&mut w, gin_li.len());
+    for gin in gin_li {
+      put_u64(&mut w, gin.index_id);
+      put_u32(&mut w, gin.col_id.get());
+      w.push(ts_config_tag(gin.tokenizer));
+      put_str(&mut w, &gin.index_name);
+    }
+    put_len(&mut w, hnsw_li.len());
+    for hnsw in hnsw_li {
+      encode_hnsw_snapshot(&mut w, hnsw);
+    }
+    ext_li.push(TableExt::Pg(PgTableExt {
+      reloption_raw: w,
+      toast_rel_id: 0,
+    }));
   }
-  put_len(&mut w, gin_li.len());
-  for gin in gin_li {
-    put_u64(&mut w, gin.index_id);
-    put_u32(&mut w, gin.col_id.get());
-    w.push(ts_config_tag(gin.tokenizer));
-    put_str(&mut w, &gin.index_name);
+  if let Some(part) = part_entry {
+    // The routing tree is opaque to the catalog, so `tree_raw` carries the
+    // canonical bound encoding while the typed columns stay directly
+    // inspectable as `TableExt::Partition`.
+    let mut tree_raw = Vec::with_capacity(64);
+    encode_part_snapshot(&mut tree_raw, part);
+    let (strategy, hash_modulus) = match part.strategy {
+      PartitionStrategy::Range => (0, 0),
+      PartitionStrategy::List => (1, 0),
+      PartitionStrategy::Hash { modulus } => (2, modulus),
+    };
+    ext_li.push(TableExt::Partition(PartitionMeta::new(
+      strategy,
+      hash_modulus,
+      part.key_col_li.clone(),
+      tree_raw,
+      part.schema_epoch,
+    )));
   }
-  put_len(&mut w, hnsw_li.len());
-  for hnsw in hnsw_li {
-    encode_hnsw_snapshot(&mut w, hnsw);
-  }
-  TableExtList::new(vec![TableExt::Pg(PgTableExt {
-    reloption_raw: w,
-    toast_rel_id: 0,
-  })])
+  TableExtList::new(ext_li)
 }
 
 pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Result<DecodedTableExt> {
-  let Some(pg) = ext_li.pg() else {
-    return Ok(DecodedTableExt::default());
-  };
-  if !pg.reloption_raw.starts_with(&TABLE_EXT_MAGIC) {
-    return Ok(DecodedTableExt::default());
+  let mut decoded = DecodedTableExt::default();
+  if let Some(pg) = ext_li.pg()
+    && pg.reloption_raw.starts_with(&TABLE_EXT_MAGIC)
+  {
+    let mut r = Reader::new(&pg.reloption_raw[TABLE_EXT_MAGIC.len()..]);
+    expect_ver(&mut r)?;
+    decoded.identity_col = r.opt_u32()?.map(ColId::new);
+    let fk_cnt = r.bounded_len(6)?;
+    decoded.fk_li.reserve(fk_cnt);
+    for _ in 0..fk_cnt {
+      decoded.fk_li.push(decode_fk(&mut r)?);
+    }
+    let gin_cnt = r.bounded_len(17)?;
+    decoded.gin_li.reserve(gin_cnt);
+    for _ in 0..gin_cnt {
+      let index_id = r.u64()?;
+      let col_id = ColId::new(r.u32()?);
+      let tokenizer = ts_config_from_tag(r.u8()?)?;
+      let index_name = r.string()?;
+      decoded.gin_li.push(GinEntrySnapshot {
+        table_id: meta.table_id.get(),
+        index_id,
+        phys_table_id: meta.phys_table_id,
+        col_id,
+        tokenizer,
+        index_name,
+      });
+    }
+    let hnsw_cnt = r.bounded_len(17)?;
+    decoded.hnsw_li.reserve(hnsw_cnt);
+    for _ in 0..hnsw_cnt {
+      decoded
+        .hnsw_li
+        .push(decode_hnsw_snapshot(&mut r, meta.table_id.get())?);
+    }
+    r.finish()?;
   }
-  let mut r = Reader::new(&pg.reloption_raw[TABLE_EXT_MAGIC.len()..]);
-  expect_ver(&mut r)?;
-  let identity_col = r.opt_u32()?.map(ColId::new);
-  let fk_cnt = r.bounded_len(6)?;
-  let mut fk_li = Vec::with_capacity(fk_cnt);
-  for _ in 0..fk_cnt {
-    fk_li.push(decode_fk(&mut r)?);
+  if let Some(part) = ext_li.partition() {
+    let mut r = Reader::new(&part.tree_raw);
+    let mut entry = decode_part_snapshot(&mut r)?;
+    r.finish()?;
+    entry.schema_epoch = part.schema_epoch;
+    decoded.part_entry = Some(entry);
   }
-  let part_entry = match r.u8()? {
-    0 => None,
-    1 => Some(decode_part_snapshot(&mut r)?),
-    _ => return Err(corrupt("invalid opt partition tag")),
-  };
-  let gin_cnt = r.bounded_len(17)?;
-  let mut gin_li = Vec::with_capacity(gin_cnt);
-  for _ in 0..gin_cnt {
-    let index_id = r.u64()?;
-    let col_id = ColId::new(r.u32()?);
-    let tokenizer = ts_config_from_tag(r.u8()?)?;
-    let index_name = r.string()?;
-    gin_li.push(GinEntrySnapshot {
-      table_id: meta.table_id.get(),
-      index_id,
-      phys_table_id: meta.phys_table_id,
-      col_id,
-      tokenizer,
-      index_name,
-    });
-  }
-  let hnsw_cnt = r.bounded_len(17)?;
-  let mut hnsw_li = Vec::with_capacity(hnsw_cnt);
-  for _ in 0..hnsw_cnt {
-    hnsw_li.push(decode_hnsw_snapshot(&mut r, meta.table_id.get())?);
-  }
-  r.finish()?;
-  Ok(DecodedTableExt {
-    identity_col,
-    fk_li,
-    part_entry,
-    gin_li,
-    hnsw_li,
-  })
+  Ok(decoded)
 }
 
 pub(crate) fn encode_view_payload(entry: &ViewEntry) -> Vec<u8> {

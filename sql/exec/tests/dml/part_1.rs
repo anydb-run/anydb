@@ -112,7 +112,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
         vec![int(1), text("c")],
       ],
     )));
-    let cache = AutoIdCache::mem(AutoIdCfg::default())?;
+    let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
       AutoIdKey::column(1, 2, 0, 4).expect("column key"),

@@ -10,7 +10,7 @@ use anydb_catalog::{
   obj_key,
 };
 use anydb_kv::{KeyspaceCodec, MockCluster};
-use anydb_store::{Error, SqlTxn, SqlTxnCfg};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg, TxnDdlPolicy};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn StdError>>;
@@ -143,6 +143,37 @@ fn every_table_fence_is_validated() -> TestResult {
         actual: 3,
       }) if table_id == SECOND_TABLE_ID
     ));
+    Ok(())
+  })
+}
+
+#[test]
+fn implicit_commit_ddl_restart_clears_pre_ddl_fences() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    seed_table(&cluster, &codec, TABLE_ID, 2).await?;
+
+    let mut txn = begin(&cluster, &codec).await?;
+    txn.put(b"k-before-ddl", b"v")?;
+    txn.commit().await?;
+
+    // A fence left by the previous statement is stale once the implicit commit
+    // starts a fresh transaction; it must not re-fence the post-DDL commit.
+    txn.set_schema_fence(fence(TABLE_ID, 1));
+    assert!(
+      txn
+        .ddl_pre_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
+        .await?
+        .is_none(),
+      "an idle transaction restarts without a committed outcome"
+    );
+
+    txn.put(b"k-ddl", b"v")?;
+    txn
+      .ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
+      .await?;
     Ok(())
   })
 }

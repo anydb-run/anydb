@@ -33,10 +33,11 @@ async fn gin_hit_li(
   query: &TsQuery,
 ) -> Result<Vec<Handle>, Box<dyn error::Error>> {
   let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+  let budget = txn.budget();
   let mut store = TiKvGinStore::new(&mut txn);
   engine
     .tier2
-    .gin_search(&mut store, parent_id, col_id, query)
+    .gin_search(&mut store, parent_id, col_id, query, budget)
     .await
     .ok_or("missing gin")?
     .map_err(Into::into)

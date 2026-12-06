@@ -18,9 +18,10 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
-  FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, TableMeta, TenantMeta,
+  FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, TableExtList, TableMeta,
+  TenantMeta,
 };
-use anydb_ddl::GcQueue;
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
@@ -1182,6 +1183,8 @@ pub struct EngineCtx {
   dir_dirty: Cell<bool>,
   /// Pending dropped table ranges queued for GC safe-point drain.
   gc_queue: RefCell<GcQueue>,
+  /// Shared online DDL executor of this core, created on first use.
+  ddl_exec: RefCell<Option<Rc<DdlExecutor<KvBackend>>>>,
   /// Compacted usage totals indexed by `(tenant_id, db_id)`.
   usage_committed: RefCell<UsageBucketMap>,
   /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
@@ -1282,6 +1285,7 @@ impl EngineCtx {
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
       gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
@@ -1384,6 +1388,7 @@ impl EngineCtx {
       catalog_epoch: Cell::new(1),
       dir_dirty: Cell::new(false),
       gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
@@ -1447,6 +1452,7 @@ impl EngineCtx {
       catalog_epoch: Cell::new(self.catalog_epoch.get()),
       dir_dirty: Cell::new(true),
       gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
@@ -1512,6 +1518,28 @@ impl EngineCtx {
   #[inline]
   pub fn catalog_epoch(&self) -> u64 {
     self.catalog_epoch.get()
+  }
+
+  /// Shared online DDL executor of this core, created on first use.
+  ///
+  /// Every executor carries a process-unique durable DDL shard lease owner, so
+  /// reusing one executor lets consecutive statements renew the same lease
+  /// instead of colliding with the still-live lease of the previous one.
+  ///
+  /// # Errors
+  ///
+  /// Returns the executor configuration failure.
+  pub(crate) fn ddl_executor(&self) -> anydb_ddl::Result<Rc<DdlExecutor<KvBackend>>> {
+    if let Some(executor) = self.ddl_exec.borrow().clone() {
+      return Ok(executor);
+    }
+    let executor = Rc::new(DdlExecutor::new(
+      self.kv_backend(),
+      DEFAULT_DDL_SHARD_CNT,
+      self.catalog_epoch.get(),
+    )?);
+    *self.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
+    Ok(executor)
   }
 
   /// Allocates one distributed user schema identifier (never colliding with `public`).
@@ -1896,6 +1924,107 @@ impl EngineCtx {
       .await?;
     self.table_store.borrow_mut().remove(&meta.table_id);
     Ok(())
+  }
+
+  /// Persists one table descriptor and its open GC task in one transaction.
+  ///
+  /// `task` carries the ranges of the indexes this statement removed; the
+  /// helper finalises it after the descriptor commit, so a crash can never
+  /// leave the descriptor updated without a recoverable task row.
+  pub(crate) async fn persist_table_meta_with_part_and_gc(
+    &self,
+    meta: &TableMeta,
+    part_entry: Option<&PartEntrySnapshot>,
+    task_li: Vec<GcTask>,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let Some(embed) = self
+      .dir
+      .borrow()
+      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
+      .cloned()
+    else {
+      return Ok(0);
+    };
+    let gin_li = self.tier2.gin_snapshot_li_for_table(meta.table_id.get());
+    let hnsw_li = self.tier2.hnsw_snapshot_li_for_table(meta.table_id.get());
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry,
+      &gin_li,
+      &hnsw_li,
+    );
+    self
+      .persist_table_ext_with_gc(meta, &ext_li, task_li, budget)
+      .await
+  }
+
+  /// Persists one table descriptor with an explicit index extension and GC task.
+  pub(crate) async fn persist_table_index_ext_and_gc(
+    &self,
+    meta: &TableMeta,
+    gin_li: &[GinEntrySnapshot],
+    hnsw_li: &[HnswEntrySnapshot],
+    task_li: Vec<GcTask>,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let Some(embed) = self
+      .dir
+      .borrow()
+      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
+      .cloned()
+    else {
+      return Ok(0);
+    };
+    let part_entry =
+      self
+        .tier2
+        .part_snapshot_for_table(meta.tenant_id, meta.db_id, meta.table_id.get());
+    let ext_li = catalog_store::encode_table_ext(
+      embed.identity_col,
+      &embed.fk_li,
+      part_entry.as_ref(),
+      gin_li,
+      hnsw_li,
+    );
+    self
+      .persist_table_ext_with_gc(meta, &ext_li, task_li, budget)
+      .await
+  }
+
+  /// Commits one descriptor plus its open tasks, then finalises the tasks.
+  async fn persist_table_ext_with_gc(
+    &self,
+    meta: &TableMeta,
+    ext_li: &TableExtList,
+    task_li: Vec<GcTask>,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let (commit_ts, committed_li) = catalog_store::put_table_with_gc(
+      &self.catalog,
+      meta,
+      self.catalog_epoch.get(),
+      ext_li,
+      task_li,
+      budget,
+    )
+    .await?;
+    // Finalisation is stateless, so a local queue avoids holding the
+    // engine's `RefCell` borrow across the storage round trip.
+    let queue = GcQueue::new();
+    for task in &committed_li {
+      if let Err(err) = queue.finalise(&self.kv_backend(), task, budget).await {
+        // The range is already unreachable; leaving the task open lets a later
+        // scan repair it from the durable row instead of failing the DDL.
+        log::warn!(
+          "GC task {} stayed open after its DDL committed: {err}",
+          task.task_id
+        );
+      }
+    }
+    self.table_store.borrow_mut().remove(&meta.table_id);
+    Ok(commit_ts)
   }
 
   /// Moves one table across schemas in `SYS_META_OBJ`, `SYS_META_OID`, `SYS_META_POLICY`, and `SYS_META_TRIGGER`.

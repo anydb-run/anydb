@@ -225,55 +225,37 @@ impl EngineCtx {
 
   /// Drops every cached auto-increment window of one table.
   fn invalidate_table_auto_id(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
-    let user = match self.auto_id.as_ref() {
-      AutoIdCache::Mem(cache) => cache.invalidate_table(tenant_id, db_id, table_id),
-      AutoIdCache::TiKv(cache) => cache.invalidate_table(tenant_id, db_id, table_id),
-    };
+    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let user = cache.invalidate_table(tenant_id, db_id, table_id);
     user.saturating_add(self.sys_id.invalidate_table(tenant_id, db_id, table_id))
   }
 
   /// Drops every cached auto-increment window of one database.
   fn invalidate_auto_id_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    let user = match self.auto_id.as_ref() {
-      AutoIdCache::Mem(cache) => cache.invalidate_db(tenant_id, db_id),
-      AutoIdCache::TiKv(cache) => cache.invalidate_db(tenant_id, db_id),
-    };
+    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let user = cache.invalidate_db(tenant_id, db_id);
     user.saturating_add(self.sys_id.invalidate_db(tenant_id, db_id))
   }
 
   /// Drops every cached auto-increment window of one tenant.
   fn invalidate_auto_id_tenant(&self, tenant_id: u64) -> usize {
-    let user = match self.auto_id.as_ref() {
-      AutoIdCache::Mem(cache) => cache.invalidate_tenant(tenant_id),
-      AutoIdCache::TiKv(cache) => cache.invalidate_tenant(tenant_id),
-    };
+    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let user = cache.invalidate_tenant(tenant_id);
     user.saturating_add(self.sys_id.invalidate_tenant(tenant_id))
   }
 
   /// Drops one exact auto-increment window decoded from `SYS_AUTOID`.
   fn invalidate_auto_id_seq(&self, tenant_id: u64, db_id: u64, seq_id: u64) {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
-    match self.auto_id.as_ref() {
-      AutoIdCache::Mem(cache) => {
-        cache.invalidate(key);
-      }
-      AutoIdCache::TiKv(cache) => {
-        cache.invalidate(key);
-      }
-    }
+    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    cache.invalidate(key);
     let _ = self.sys_id.invalidate(key);
   }
 
   /// Drops every cached auto-increment window after a full invalidation.
   fn clear_auto_id(&self) {
-    match self.auto_id.as_ref() {
-      AutoIdCache::Mem(cache) => {
-        cache.clear();
-      }
-      AutoIdCache::TiKv(cache) => {
-        cache.clear();
-      }
-    }
+    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    cache.clear();
     self.sys_id.clear();
   }
 }

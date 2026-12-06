@@ -2,6 +2,7 @@
 
 mod codec;
 mod tier2_codec;
+mod txn;
 mod wire;
 
 use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget};
@@ -20,7 +21,10 @@ use self::codec::{
   encode_routine_payload, encode_schema_payload, encode_seq_payload, encode_subscription_payload,
   encode_view_payload,
 };
-pub(crate) use self::codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload};
+pub(crate) use self::{
+  codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
+  txn::{delete_table_with_gc, put_table_with_gc},
+};
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
   error::Result,

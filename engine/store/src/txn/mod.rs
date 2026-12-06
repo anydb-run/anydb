@@ -665,6 +665,11 @@ impl SqlTxn {
     self.epoch_read_li.clear();
     self.epoch_write_li.clear();
     self.savepoint_li.clear();
+    // Fences guard the descriptor versions the finished transaction read. A
+    // restarted transaction binds fresh descriptors, so the old fences must not
+    // re-validate the post-DDL commit against a stale version.
+    self.schema_fence = None;
+    self.schema_fence_li.clear();
     self.usage.rollback();
     self.clear_log();
     self.depth = 0;

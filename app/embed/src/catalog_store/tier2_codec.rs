@@ -446,6 +446,7 @@ pub(crate) fn decode_part_snapshot(r: &mut Reader<'_>) -> Result<PartEntrySnapsh
     root_phys_table_id,
     key_col_li,
     strategy,
+    schema_epoch: 0,
     child_li,
   })
 }

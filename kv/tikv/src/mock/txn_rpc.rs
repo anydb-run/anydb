@@ -66,14 +66,22 @@ impl KvTxnRpc for MockTiKvClient {
     };
     for entry in &req.mutation_li {
       let physical = self.keyspace.pack_key(&entry.key);
+      // A pessimistic transaction that holds a lock checks at `for_update_ts`,
+      // not at `start_ts`, so the assertions and the conflict probe observe
+      // every version up to the effective check timestamp.
+      let check_ts = if self.cluster.holds_lock(&physical, req.start_ts) {
+        req.for_update_ts.max(req.start_ts)
+      } else {
+        req.start_ts
+      };
       match entry.assertion {
         Some(kvrpcpb::Assertion::Exist) => {
-          if self.cluster.get_value(&physical, req.start_ts).is_none() {
+          if self.cluster.get_value(&physical, check_ts).is_none() {
             return Err(KvError::Conflict);
           }
         }
         Some(kvrpcpb::Assertion::NotExist) => {
-          if self.cluster.get_value(&physical, req.start_ts).is_some() {
+          if self.cluster.get_value(&physical, check_ts).is_some() {
             return Err(KvError::AlreadyExist);
           }
         }
@@ -81,14 +89,7 @@ impl KvTxnRpc for MockTiKvClient {
       }
       // A version committed after the effective check timestamp, or a lock
       // owned by another transaction, makes the prewrite fail exactly like
-      // TiKV. A pessimistic transaction that force-locked the key checks at
-      // `for_update_ts`, not at `start_ts`; shared lock mutations coexist with
-      // other shared holders.
-      let check_ts = if self.cluster.holds_lock(&physical, req.start_ts) {
-        req.for_update_ts.max(req.start_ts)
-      } else {
-        req.start_ts
-      };
+      // TiKV; shared lock mutations coexist with other shared holders.
       if self.cluster.has_conflict_kind(
         &physical,
         req.start_ts,

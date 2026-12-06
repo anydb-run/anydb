@@ -245,11 +245,7 @@ impl PartitionDirectory {
 
   /// Rejects a candidate whose physical range was already queued for GC.
   fn reject_destroyed(&self, candidate: &Partition) -> Result<()> {
-    let phys_table_id = candidate.meta.phys_table_id;
-    if self.destroyed_phys_li.contains(&phys_table_id) {
-      return Err(Error::PhysTableDestroyed(phys_table_id));
-    }
-    Ok(())
+    reject_destroyed_tree(candidate, &self.destroyed_phys_li)
   }
 
   /// Attaches one partition after persisting the catalogue transition.
@@ -393,6 +389,21 @@ impl PartitionDirectory {
     scheme.schema_epoch = epoch;
     Ok(())
   }
+}
+
+/// Rejects a candidate whose physical range, or any nested leaf range, was
+/// already queued for GC.
+fn reject_destroyed_tree(part: &Partition, destroyed: &HashSet<i64>) -> Result<()> {
+  let phys_table_id = part.meta.phys_table_id;
+  if destroyed.contains(&phys_table_id) {
+    return Err(Error::PhysTableDestroyed(phys_table_id));
+  }
+  if let Some(sub) = &part.sub {
+    for child in &sub.part_li {
+      reject_destroyed_tree(child, destroyed)?;
+    }
+  }
+  Ok(())
 }
 
 /// Whether `wanted` contains every column of `required`.

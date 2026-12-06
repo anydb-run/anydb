@@ -1,20 +1,20 @@
-use core::ops::RangeInclusive;
+use core::{cell::Cell, ops::RangeInclusive};
 
 /// Auto-increment cache selected by the executor.
+///
+/// Every allocation is backed by the durable `SYS_AUTOID` watermark, so a
+/// retried statement, a restarted node and a mock test all observe the same
+/// uniqueness guarantees.
 pub enum AutoIdCache {
-  /// In-memory store used by tests and embedded sessions.
-  Mem(BoundedAutoIdCache<MemAutoIdStore>),
-  /// TiKV-backed store used by a real deployment.
-  TiKv(BoundedAutoIdCache<anydb_autoid::TiKvAutoIdStore<KvBackend>>),
+  /// TiKV-backed store used by every deployment and test.
+  TiKv(BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>),
 }
 
 impl AutoIdCache {
   /// Allocates one value.
   pub async fn alloc_one(&self, key: AutoIdKey, kind: AutoIdKind, now_ms: u64) -> Result<i64> {
-    let value = match self {
-      Self::Mem(cache) => cache.alloc_one(key, kind, now_ms).await,
-      Self::TiKv(cache) => cache.alloc_one(key, kind, now_ms).await,
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache.alloc_one(key, kind, now_ms).await;
     value.map_err(Error::AutoId)
   }
 
@@ -26,10 +26,8 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let value = match self {
-      Self::Mem(cache) => cache.alloc_one_budget(key, kind, now_ms, budget).await,
-      Self::TiKv(cache) => cache.alloc_one_budget(key, kind, now_ms, budget).await,
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache.alloc_one_budget(key, kind, now_ms, budget).await;
     value.map_err(Error::AutoId)
   }
 
@@ -42,18 +40,10 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<RangeInclusive<i64>> {
-    let value = match self {
-      Self::Mem(cache) => {
-        cache
-          .alloc_batch_budget(key, kind, count, now_ms, budget)
-          .await
-      }
-      Self::TiKv(cache) => {
-        cache
-          .alloc_batch_budget(key, kind, count, now_ms, budget)
-          .await
-      }
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache
+      .alloc_batch_budget(key, kind, count, now_ms, budget)
+      .await;
     value.map_err(Error::AutoId)
   }
 
@@ -65,19 +55,15 @@ impl AutoIdCache {
     next_val: i64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let value = match self {
-      Self::Mem(cache) => cache.force_rebase_budget(key, kind, next_val, budget).await,
-      Self::TiKv(cache) => cache.force_rebase_budget(key, kind, next_val, budget).await,
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache.force_rebase_budget(key, kind, next_val, budget).await;
     value.map_err(Error::AutoId)
   }
 
   /// Drops one resident allocation window without touching the durable watermark.
   pub fn invalidate(&self, key: AutoIdKey) -> bool {
-    match self {
-      Self::Mem(cache) => cache.invalidate(key),
-      Self::TiKv(cache) => cache.invalidate(key),
-    }
+    let Self::TiKv(cache) = self;
+    cache.invalidate(key)
   }
 
   /// Advances the watermark under an explicit statement budget.
@@ -89,27 +75,17 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let value = match self {
-      Self::Mem(cache) => {
-        cache
-          .rebase_budget(key, kind, min_next, now_ms, budget)
-          .await
-      }
-      Self::TiKv(cache) => {
-        cache
-          .rebase_budget(key, kind, min_next, now_ms, budget)
-          .await
-      }
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache
+      .rebase_budget(key, kind, min_next, now_ms, budget)
+      .await;
     value.map_err(Error::AutoId)
   }
 
   /// Reclaims the last unconsumed value.
   pub fn try_rollback_last(&self, key: AutoIdKey, value: i64) -> bool {
-    match self {
-      Self::Mem(cache) => cache.try_rollback_last(key, value),
-      Self::TiKv(cache) => cache.try_rollback_last(key, value),
-    }
+    let Self::TiKv(cache) = self;
+    cache.try_rollback_last(key, value)
   }
 
   /// Advances the watermark after an explicit identifier was inserted.
@@ -120,18 +96,9 @@ impl AutoIdCache {
     min_next: i64,
     now_ms: u64,
   ) -> Result<i64> {
-    let value = match self {
-      Self::Mem(cache) => cache.rebase(key, kind, min_next, now_ms).await,
-      Self::TiKv(cache) => cache.rebase(key, kind, min_next, now_ms).await,
-    };
+    let Self::TiKv(cache) = self;
+    let value = cache.rebase(key, kind, min_next, now_ms).await;
     value.map_err(Error::AutoId)
-  }
-
-  /// Creates a memory-backed cache.
-  pub fn mem(cfg: AutoIdCfg) -> Result<Self> {
-    BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg)
-      .map(Self::Mem)
-      .map_err(Error::AutoId)
   }
 }
 
@@ -147,15 +114,14 @@ pub struct DeferredAutoId {
   pub col: usize,
   /// Whether allocation waits for the arbiter probe.
   pub defer: bool,
+  /// Number of identifiers allocated through this deferred slot.
+  fetch_cnt: Cell<u64>,
 }
 
 impl DeferredAutoId {
-  /// Number of durable reservations issued so far, when observable.
+  /// Number of identifiers allocated through this deferred slot.
   pub fn fetch_cnt(&self) -> u64 {
-    match &self.cache {
-      AutoIdCache::Mem(cache) => cache.store().fetch_cnt(),
-      AutoIdCache::TiKv(_) => 0,
-    }
+    self.fetch_cnt.get()
   }
 }
 

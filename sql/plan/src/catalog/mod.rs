@@ -95,9 +95,17 @@ impl TableSnapshot {
     &self.meta.index_li
   }
 
-  /// Iterates over live columns in declaration order.
+  /// Iterates over publicly visible columns in declaration order.
+  ///
+  /// A column that is still transitioning through the online DDL states keeps
+  /// its physical bytes until `Absent`, but neither the binder nor the
+  /// optimizer may observe it before it becomes `Public`.
   pub fn active_col_li(&self) -> impl Iterator<Item = &ColumnMeta> {
-    self.meta.column_li.iter().filter(|col| !col.dropped)
+    self
+      .meta
+      .column_li
+      .iter()
+      .filter(|col| !col.dropped && col.state.is_public())
   }
 
   /// Looks up one live column by name.
@@ -111,7 +119,7 @@ impl TableSnapshot {
       .meta
       .column_li
       .iter()
-      .find(|col| col.col_id == col_id && !col.dropped)
+      .find(|col| col.col_id == col_id && !col.dropped && col.state.is_public())
   }
 
   /// Iterates over enabled row-security policies.

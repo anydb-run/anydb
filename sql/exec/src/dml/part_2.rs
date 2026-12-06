@@ -253,6 +253,9 @@ impl InsertExec {
     let id = ctx
       .race(auto_id.cache.alloc_one(auto_id.key, auto_id.kind, now_ms()))
       .await??;
+    auto_id
+      .fetch_cnt
+      .set(auto_id.fetch_cnt.get().saturating_add(1));
     if let Some(slot) = value_li.iter_mut().find(|(col, _)| *col == col_id) {
       slot.1 = OwnedDatum::Int8(id);
     } else {
@@ -504,6 +507,7 @@ pub fn deferred_auto_id(
     kind,
     col,
     defer,
+    fetch_cnt: Cell::new(0),
   }
 }
 

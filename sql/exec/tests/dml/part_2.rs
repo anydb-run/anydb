@@ -290,7 +290,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
-    let cache = AutoIdCache::mem(AutoIdCfg::default())?;
+    let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
       AutoIdKey::column(1, 2, 0, 4).expect("column key"),
@@ -341,7 +341,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
-    let cache = AutoIdCache::mem(AutoIdCfg::default())?;
+    let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
       AutoIdKey::column(1, 2, 0, 4).expect("column key"),

@@ -16,7 +16,7 @@ use anydb_base::{
   ColId, LockStrength as ParserLockStrength, LockStrength as StoreLockStrength, LockWait,
   OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, TableMeta};
+use anydb_catalog::{ColumnMeta, ConstraintKind, GeneratedKind, SchemaFence, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, copy_to_text_row_li,
@@ -609,6 +609,13 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       Some((m, s)) => (m, s),
       None => (&table, &store),
     };
+    // A plan is bound against the parent descriptor, but the row lands in a
+    // child whose own version can change independently. Fencing the child
+    // makes the commit conflict with a concurrent partition DDL instead of
+    // writing through a stale child schema.
+    if resolved_part.is_some() {
+      txn.set_schema_fence(SchemaFence::from_meta(target_meta));
+    }
     let mut target_row = remap_row_if_needed(&table, target_meta, &row);
     let mut target_row_image = if has_triggers || has_checks {
       Some(to_row_image(target_meta, &target_row))
@@ -1370,6 +1377,11 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
   let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
   let target_col_li: Vec<ColId> = assignment_li.iter().map(|a| a.col_id).collect();
   let store_li = collect_target_stores(bridge, &table, handle)?;
+  for (_, meta, _) in &store_li {
+    if meta.table_id != table.table_id {
+      txn.set_schema_fence(SchemaFence::from_meta(meta));
+    }
+  }
   let fk_li = table_fk_li(bridge.engine, bridge.auth, update.table_id);
   let need_validate = !fk_li.is_empty()
     || has_checks
@@ -1575,6 +1587,9 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             .ok_or_else(|| internal("base store missing"))?,
         ),
       };
+      if resolved_dest.is_some() {
+        txn.set_schema_fence(SchemaFence::from_meta(dest_meta));
+      }
       let dest_row = remap_row_if_needed(&table, dest_meta, &new_value_li);
       let dest_img = has_checks.then(|| to_row_image(dest_meta, &dest_row));
       if need_validate {
@@ -1763,6 +1778,11 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
   }
 
   let store_li = collect_target_stores(bridge, &table, handle)?;
+  for (_, meta, _) in &store_li {
+    if meta.table_id != table.table_id {
+      txn.set_schema_fence(SchemaFence::from_meta(meta));
+    }
+  }
   let is_partitioned =
     bridge
       .engine

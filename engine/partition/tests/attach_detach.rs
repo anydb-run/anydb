@@ -43,6 +43,35 @@ fn default_part(name: &str, table_id: u64, phys: i64) -> Partition {
   Partition::new(PartitionMeta::new(name, table_id, phys), PartBound::Default)
 }
 
+fn nested_part(
+  name: &str,
+  table_id: u64,
+  phys: i64,
+  leaf_name: &str,
+  leaf_table_id: u64,
+  leaf_phys: i64,
+) -> PartResult<Partition> {
+  let sub = PartitionScheme::new(
+    SchemeCfg::new("sub", 2, 2, vec![ColId::new(1)], PartitionStrategy::List),
+    vec![Partition::new(
+      PartitionMeta::new(leaf_name, leaf_table_id, leaf_phys),
+      PartBound::List {
+        value_li: vec![vec![val(1)]],
+      },
+    )],
+  )?;
+  Ok(
+    Partition::new(
+      PartitionMeta::new(name, table_id, phys),
+      PartBound::Range {
+        lower: vec![bound(50)],
+        upper: vec![bound(60)],
+      },
+    )
+    .with_sub(sub),
+  )
+}
+
 fn range_scheme(part_li: Vec<Partition>, with_default: bool) -> PartResult<PartitionScheme> {
   let mut part_li = part_li;
   if with_default {
@@ -179,6 +208,34 @@ fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
   assert!(matches!(
     dir.validate_attach(&[], &nested),
     Err(PartError::InvalidBound(_))
+  ));
+  Ok(())
+}
+
+#[test]
+fn reattaching_a_destroyed_nested_leaf_is_rejected() -> TestResult {
+  let mut dir = PartitionDirectory::new(range_scheme(
+    vec![nested_part("nested", 20, 200, "c1", 21, 201)?],
+    false,
+  )?);
+  let mut host = MemHost::new();
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[0],
+    TimeoutBudget::empty(),
+  ))?;
+
+  // The replacement top-level table is fresh, but its nested leaf reuses a
+  // physical table already queued for GC, so the directory must reject it.
+  let candidate = nested_part("fresh", 30, 300, "fresh_c1", 31, 201)?;
+  assert!(matches!(
+    dir.validate_attach(&[], &candidate),
+    Err(PartError::PhysTableDestroyed(201))
+  ));
+  assert!(matches!(
+    block_on(dir.attach(&mut host, &[], candidate, TimeoutBudget::empty())),
+    Err(PartError::PhysTableDestroyed(201))
   ));
   Ok(())
 }

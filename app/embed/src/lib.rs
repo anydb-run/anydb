@@ -28,6 +28,8 @@ pub mod engine;
 #[cfg(feature = "pg")]
 pub mod instance;
 #[cfg(feature = "pg")]
+pub(crate) mod partition_host;
+#[cfg(feature = "pg")]
 pub(crate) mod pl_host;
 #[cfg(feature = "pg")]
 pub mod plugin_host;

@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, LockStrength, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier,
   TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
@@ -18,7 +18,7 @@ use anydb_exec::{
   deferred_auto_id, parse_copy, reject_copy_from_system, stats_key, validate_timeout_set,
 };
 use anydb_index::Handle;
-use anydb_kv::{MockCluster, TxnCfg, TxnMode};
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
@@ -58,6 +58,17 @@ fn table_meta() -> TableMeta {
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
+}
+
+/// Builds the TiKV-backed auto-increment cache shared by every executor test.
+fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache, Box<dyn error::Error>> {
+  let codec = cluster.codec("anydb")?;
+  let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let store = TiKvAutoIdStore::new(Rc::new(client));
+  Ok(AutoIdCache::TiKv(BoundedAutoIdCache::new(
+    store,
+    AutoIdCfg::default(),
+  )?))
 }
 
 fn text(value: &str) -> OwnedDatum {

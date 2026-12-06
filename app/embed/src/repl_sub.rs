@@ -3,7 +3,7 @@
 use core::{cell::RefCell, result::Result, time::Duration};
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
@@ -591,13 +591,14 @@ impl EmbedInboundSink {
     let txn = active_txn
       .as_mut()
       .ok_or_else(|| ReplError::Hook(String::from("missing inbound transaction")))?;
+    let budget = txn.budget();
     let mut store = TiKvGinStore::new(txn);
     let alloc = GinDocAllocator::new(auto_id.as_ref());
     let ctx = GinWriteCtx {
       tenant_id: *tenant_id,
       db_id: *db_id,
       now_ms: unix_now_ms(),
-      budget: TimeoutBudget::empty(),
+      budget,
     };
     tier2
       .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
