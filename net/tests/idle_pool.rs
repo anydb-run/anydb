@@ -310,7 +310,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn sweep_expires_deadline_and_aborted_slots() -> io::Result<()> {
+async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
@@ -643,5 +643,20 @@ async fn reclaim_tick_fires_and_is_consumed() -> io::Result<()> {
   sleep(Duration::from_millis(1_100)).await;
   assert!(idle_pool.reclaim_tick(), "the 1 Hz reclaim hook must fire");
   assert!(!idle_pool.reclaim_tick());
+  Ok(())
+}
+
+#[hio::test]
+async fn next_event_returns_sweep_when_pool_is_quiet() -> io::Result<()> {
+  let mut pool: IdleConnPool<MockSession> =
+    IdleConnPool::new(Duration::from_millis(20), 16).map_err(io::Error::other)?;
+  let wake = timeout(Duration::from_secs(2), pool.next_event())
+    .await
+    .map_err(|_| io::Error::other("a quiet pool never reached its sweep deadline"))?
+    .map_err(io::Error::other)?;
+  assert!(
+    matches!(wake, IdleWake::Sweep),
+    "a quiet pool must wake on the coarse sweep timer"
+  );
   Ok(())
 }

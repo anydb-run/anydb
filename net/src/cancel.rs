@@ -7,7 +7,7 @@
 //! [`AbortSource`]. The channel handles are `Send + Sync`, so the router itself
 //! never touches a lock on the hot path.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, hint::black_box};
 use std::rc::Rc;
 
 use hio::{
@@ -18,11 +18,6 @@ use hio::{
 };
 use hmac::{Context, Key};
 use ihash::HashMap;
-#[expect(
-  deprecated,
-  reason = "ring keeps its constant-time primitive in a deprecated module without a stable replacement"
-)]
-use ring::constant_time::verify_slices_are_equal;
 use ring::{
   hmac,
   rand::{SecureRandom, SystemRandom},
@@ -45,8 +40,6 @@ pub const CANCEL_KEY_LEN: usize = 16;
 /// a flood exhaust a compute node. Cancellation is best effort; a full inbox
 /// drops the request exactly like a lost network packet.
 const CANCEL_INBOX_CAP: usize = 1024;
-/// Length of the CSPRNG seed used for the per-process cancel key.
-const CORE_KEY_ENTROPY_LEN: usize = 32;
 /// Attempts made to read the operating-system CSPRNG.
 const CORE_KEY_RNG_ATTEMPT: usize = 8;
 
@@ -111,12 +104,15 @@ fn truncate_mac(tag: hmac::Tag) -> CancelKey {
 }
 
 /// Constant-time byte comparison.
-#[expect(
-  deprecated,
-  reason = "ring keeps its constant-time primitive in a deprecated module without a stable replacement"
-)]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-  verify_slices_are_equal(left, right).is_ok()
+  if left.len() != right.len() {
+    return false;
+  }
+  let mut diff = 0_u8;
+  for (&lhs, &rhs) in left.iter().zip(right.iter()) {
+    diff |= black_box(lhs ^ rhs);
+  }
+  black_box(diff) == 0
 }
 
 /// Process-local key every default registry uses.
@@ -126,11 +122,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// tenant forge another tenant's cancel secret.
 fn default_core_key() -> Result<[u8; CANCEL_KEY_LEN]> {
   let rng = SystemRandom::new();
-  let mut seed = [0_u8; CORE_KEY_ENTROPY_LEN];
+  let mut key = [0_u8; CANCEL_KEY_LEN];
   for _ in 0..CORE_KEY_RNG_ATTEMPT {
-    if rng.fill(&mut seed).is_ok() {
-      let mut key = [0_u8; CANCEL_KEY_LEN];
-      key.copy_from_slice(&seed[..CANCEL_KEY_LEN]);
+    if rng.fill(&mut key).is_ok() {
       return Ok(key);
     }
   }
@@ -197,10 +191,10 @@ pub struct CancelPort {
 impl CancelHub {
   /// Builds one inbox per core and returns their receivers.
   ///
-  /// `core_cnt` zero is raised to one, so a single-core server still has a
-  /// well-defined owner.
+  /// `core_cnt` is clamped to `1..=i32::MAX` so every generated pid fits a
+  /// signed 32-bit wire identifier and maps to a valid core.
   pub fn new(core_cnt: usize) -> (Self, Vec<CancelPort>) {
-    let core_cnt = core_cnt.max(1);
+    let core_cnt = core_cnt.clamp(1, i32::MAX as usize);
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
     for _ in 0..core_cnt {
@@ -230,8 +224,13 @@ impl CancelHub {
   /// equal to the owning core.
   #[inline]
   pub fn pid_for(&self, core: usize, seq: u32) -> u32 {
-    let stride = self.core_cnt as u32;
-    let core = core as u32;
+    debug_assert!(
+      core < self.core_cnt,
+      "core {core} is outside the {} hub cores",
+      self.core_cnt
+    );
+    let stride = u32::try_from(self.core_cnt).unwrap_or(i32::MAX as u32);
+    let core = u32::try_from(core % self.core_cnt).unwrap_or(0);
     let round_cnt = (i32::MAX as u32) / stride;
     if core == 0 {
       stride * (seq % round_cnt + 1)

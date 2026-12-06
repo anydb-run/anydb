@@ -208,18 +208,28 @@ impl RecvBuf {
       );
     }
     match self {
-      Self::Pooled(inner) => {
-        let view = Slice::new_mut(inner, start, end)
-          .unwrap_or_else(|_| unreachable!("the receive window was validated above"));
-        let (res, view) = io.read(view).await;
-        (res, Self::Pooled(view.into_inner()))
-      }
-      Self::Heap(vec) => {
-        let view = Slice::new_mut(vec, start, end)
-          .unwrap_or_else(|_| unreachable!("the receive window was validated above"));
-        let (res, view) = io.read(view).await;
-        (res, Self::Heap(view.into_inner()))
-      }
+      Self::Pooled(inner) => match Slice::new_mut(inner, start, end) {
+        Ok(view) => {
+          let (res, view) = io.read(view).await;
+          (res, Self::Pooled(view.into_inner()))
+        }
+        // The window was validated above, so a rejection here cannot happen;
+        // return a heap fallback instead of panicking on a programming error.
+        Err(_) => (
+          Err(IoError::invalid_input("receive window out of bounds")),
+          Self::Heap(Vec::new()),
+        ),
+      },
+      Self::Heap(vec) => match Slice::new_mut(vec, start, end) {
+        Ok(view) => {
+          let (res, view) = io.read(view).await;
+          (res, Self::Heap(view.into_inner()))
+        }
+        Err(_) => (
+          Err(IoError::invalid_input("receive window out of bounds")),
+          Self::Heap(Vec::new()),
+        ),
+      },
     }
   }
 }

@@ -14,26 +14,24 @@
 //! lifecycle events and to deliver a protocol diagnostic when the driver
 //! closes parked connections during shutdown.
 
-use core::{
-  cell::{Cell, RefCell},
-  future::Future,
-  mem::take,
-  time::Duration,
-};
+mod task;
+
+use core::{cell::RefCell, future::Future, mem::take, time::Duration};
 use std::{collections::VecDeque, io::ErrorKind, rc::Rc, time::Instant};
 
 use anydb_engine_spi::{
-  HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi,
-  RawConn, ResumedConn, RunOutcome,
+  IdleParkReq, IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn,
 };
 use hio::{
   Either, JoinHandle,
-  idle::{IdleEvent, IdleKey},
+  idle::IdleKey,
   select, spawn_local,
-  sync::{AbortSource, AbortToken, Gate, Notify},
+  sync::{AbortSource, AbortToken, Gate, Notify, Semaphore},
   time::{sleep, timeout},
 };
 
+pub use self::task::CoreStat;
+use self::task::{DoneQueue, SessionCtx, SessionEnd, park_to_resumed, run_conn, run_raw};
 use crate::{
   CancelPort, Error, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown,
   stream::ktls_close_raw,
@@ -41,6 +39,8 @@ use crate::{
 
 /// Upper bound on the shutdown drain, so a stalled session cannot pin the core.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Completion bursts served before the idle readiness future gets priority.
+const IDLE_FAIR_TURN: u32 = 8;
 
 /// Tunables of one generic core server.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +56,15 @@ pub struct CoreCfg {
   /// How long active sessions may finish after shutdown starts before they are
   /// aborted. Zero aborts them as soon as the latch hits.
   pub shutdown_grace: Duration,
+}
+
+impl CoreCfg {
+  /// Concurrent unauthenticated handshakes one core admits.
+  ///
+  /// A startup handshake can be held open by a slowloris, so the driver bounds
+  /// the tasks that are still negotiating; authenticated sessions do not count
+  /// against this ceiling.
+  pub const MAX_HANDSHAKE_CNT: usize = 512;
 }
 
 impl Default for CoreCfg {
@@ -102,44 +111,6 @@ pub struct NoHook;
 
 impl<H: ProtocolServerSpi> CoreHook<H> for NoHook {}
 
-/// Live connection counts of one core.
-///
-/// Counters are plain [`Cell`] words mutated by the owning core, so a metrics
-/// reader on the same reactor observes them without a lock or an atomic.
-#[derive(Debug, Clone, Default)]
-pub struct CoreStat {
-  /// Sessions currently running.
-  active: Rc<Cell<u64>>,
-  /// Connections parked in the idle pool.
-  idle: Rc<Cell<u64>>,
-}
-
-impl CoreStat {
-  /// Creates a zeroed counter pair.
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Publishes one observation pair.
-  fn publish(&self, active: u64, idle: u64) {
-    self.active.set(active);
-    self.idle.set(idle);
-  }
-
-  /// Sessions currently running.
-  #[inline]
-  pub fn active(&self) -> u64 {
-    self.active.get()
-  }
-
-  /// Connections parked in the idle pool.
-  #[inline]
-  pub fn idle(&self) -> u64 {
-    self.idle.get()
-  }
-}
-
 /// How one inline attempt ended.
 enum InlineStep {
   /// The request was served and the connection stays parked.
@@ -149,17 +120,6 @@ enum InlineStep {
   /// The protocol asked to close the parked connection.
   Closed,
 }
-
-/// Completion pushed by one spawned session task.
-enum SessionEnd<I> {
-  /// The session dehydrated; the main loop parks its transport.
-  Parked(u64, Box<IdleParkReq<I>>),
-  /// The session closed and released its connection identifier.
-  Closed(u64),
-}
-
-/// Shared completion queue every session task publishes into.
-type DoneQueue<I> = Rc<RefCell<VecDeque<SessionEnd<I>>>>;
 
 /// Generic per-core server driver over one protocol implementation.
 pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
@@ -191,8 +151,8 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   accept_task: Option<JoinHandle<()>>,
   /// Cancel pump task, awaited and reclaimed during shutdown.
   cancel_task: Option<JoinHandle<()>>,
-  /// Reusable readiness buffer for the idle pool.
-  event_li: Vec<IdleEvent>,
+  /// Handshake permits capped at [`CoreCfg::MAX_HANDSHAKE_CNT`].
+  handshake: Rc<Semaphore>,
   /// Live connection counters.
   stat: CoreStat,
   /// Next connection identifier.
@@ -248,7 +208,13 @@ where
     stop: Shutdown,
   ) -> crate::Result<Self> {
     let notify = Rc::new(Notify::new());
-    let idle = IdleConnPool::new_with_notify(cfg.idle_sweep, cfg.idle_batch, Rc::clone(&notify))?;
+    let stat = CoreStat::new();
+    let idle = IdleConnPool::new_with_notify(
+      cfg.idle_sweep,
+      cfg.idle_batch,
+      Rc::clone(&notify),
+      stat.clone(),
+    )?;
     Ok(Self {
       handler: Rc::new(handler),
       hook: Rc::new(hook),
@@ -264,14 +230,8 @@ where
       shutdown_abort: AbortSource::new(),
       accept_task: None,
       cancel_task: None,
-      event_li: vec![
-        IdleEvent {
-          key: IdleKey::from_u64(0),
-          hup: false,
-        };
-        cfg.idle_batch.max(1)
-      ],
-      stat: CoreStat::new(),
+      handshake: Rc::new(Semaphore::new(CoreCfg::MAX_HANDSHAKE_CNT)),
+      stat,
       next_id: 1,
       rx_buf: vec![0_u8; 4096],
       tx_buf: Vec::new(),
@@ -291,6 +251,7 @@ where
   /// starts observes every later update through its earlier clone.
   #[must_use]
   pub fn with_stat(mut self, stat: CoreStat) -> Self {
+    self.idle.set_stat(stat.clone());
     self.stat = stat;
     self
   }
@@ -342,6 +303,7 @@ where
     }));
     self.start_cancel_pump();
 
+    let mut idle_turn = 0_u32;
     loop {
       // Refresh the coarse wall clock each turn so idle and handshake paths
       // hit the cached `now_us()` value instead of `SystemTime::now()`.
@@ -356,26 +318,45 @@ where
       // or running visible to the metrics reader before the loop parks.
       self.publish_stat();
       let _ = self.idle.reclaim_tick();
+      // An elapsed sweep deadline wins over any accept or completion burst, so
+      // the timeout scan keeps its cadence under sustained load.
+      if self.idle.take_sweep_due() {
+        self.drive_idle(Ok(IdleWake::Sweep)).await;
+        idle_turn = 0;
+        continue;
+      }
       let notify = Rc::clone(&self.notify);
       let stop = self.stop.clone();
       if self.idle.is_empty() {
         match select(stop.wait(), notify.notified()).await {
           Either::Left(()) => break,
-          Either::Right(()) => continue,
+          Either::Right(()) => {
+            idle_turn = idle_turn.saturating_add(1);
+            continue;
+          }
         }
       }
-      let idle_fut = self.idle.next_event_into(&mut self.event_li);
-      match select(stop.wait(), select(notify.notified(), idle_fut)).await {
-        Either::Left(()) => break,
-        Either::Right(Either::Left(())) => {}
-        Either::Right(Either::Right(Ok(wake))) => {
-          self.handle_wake(wake).await;
-          self.publish_stat();
+      let idle_fut = self.idle.next_event();
+      // A sustained accept/completion stream re-arms `notify` immediately; on
+      // every fair turn the idle future is polled first so parked readiness and
+      // the sweep timer cannot starve behind it.
+      if idle_turn >= IDLE_FAIR_TURN {
+        idle_turn = 0;
+        match select(stop.wait(), select(idle_fut, notify.notified())).await {
+          Either::Left(()) => break,
+          Either::Right(Either::Left(wake)) => self.drive_idle(wake).await,
+          Either::Right(Either::Right(())) => idle_turn = 1,
         }
-        Either::Right(Either::Right(Err(err))) => {
-          // A persistent driver failure must not spin the core at 100% CPU.
-          log::debug!("anydb_net: idle wait failed: {err:?}");
-          sleep(Duration::from_millis(10)).await;
+      } else {
+        match select(stop.wait(), select(notify.notified(), idle_fut)).await {
+          Either::Left(()) => break,
+          Either::Right(Either::Left(())) => {
+            idle_turn = idle_turn.saturating_add(1);
+          }
+          Either::Right(Either::Right(wake)) => {
+            idle_turn = 0;
+            self.drive_idle(wake).await;
+          }
         }
       }
     }
@@ -407,10 +388,16 @@ where
     let hook = Rc::clone(&self.hook);
     let done = Rc::clone(&self.done);
     let notify = Rc::clone(&self.notify);
+    let handshake = Rc::clone(&self.handshake);
     let delay = self.cfg.idle_park_delay;
     spawn_local(async move {
       let _guard = guard;
-      let end = run_raw(handler.as_ref(), hook.as_ref(), raw, id, token, delay).await;
+      let ctx = SessionCtx {
+        handler: handler.as_ref(),
+        hook: hook.as_ref(),
+        idle_park_delay: delay,
+      };
+      let end = run_raw(ctx, raw, id, token, handshake).await;
       done.borrow_mut().push_back(end);
       notify.notify_one();
     });
@@ -439,10 +426,15 @@ where
     let delay = self.cfg.idle_park_delay;
     spawn_local(async move {
       let _guard = guard;
+      let ctx = SessionCtx {
+        handler: handler.as_ref(),
+        hook: hook.as_ref(),
+        idle_park_delay: delay,
+      };
       let end = match handler.resume(resumed).await {
         Ok(mut conn) => {
-          hook.conn_started(id, &mut conn);
-          run_conn(handler.as_ref(), conn, id, token, delay).await
+          ctx.hook.conn_started(id, &mut conn);
+          run_conn(ctx, conn, id, token).await
         }
         Err(err) => {
           log::debug!("anydb_net: idle resume failed: {err:?}");
@@ -487,6 +479,25 @@ where
     }
   }
 
+  /// Applies one idle wait result after refreshing the coarse wall clock.
+  ///
+  /// The clock is refreshed before idle bookkeeping runs, so a wake that
+  /// followed a long park never acts on a stale cached timestamp.
+  async fn drive_idle(&mut self, wake: crate::Result<IdleWake>) {
+    match wake {
+      Ok(wake) => {
+        anydb_base::update_wall_clock();
+        self.handle_wake(wake).await;
+        self.publish_stat();
+      }
+      Err(err) => {
+        // A persistent driver failure must not spin the core at 100% CPU.
+        log::debug!("anydb_net: idle wait failed: {err:?}");
+        sleep(Duration::from_millis(10)).await;
+      }
+    }
+  }
+
   /// Handles one idle readiness batch or coarse sweep.
   async fn handle_wake(&mut self, wake: IdleWake) {
     match wake {
@@ -505,8 +516,10 @@ where
         let _ = self.idle.reclaim_tick();
       }
       IdleWake::Ready(cnt) => {
-        for idx in 0..cnt.min(self.event_li.len()) {
-          let event = self.event_li[idx];
+        for idx in 0..cnt {
+          let Some(event) = self.idle.event_slice(cnt).get(idx).copied() else {
+            break;
+          };
           let prefix = if event.hup {
             Vec::new()
           } else {
@@ -722,15 +735,19 @@ where
     }
     let outcome = self.idle.drain_all();
     let deadline = Instant::now() + DRAIN_TIMEOUT;
+    // A timed-out diagnostic must not abandon the remaining unparked
+    // connections: every id still reaches `close_id`, which releases the
+    // protocol lease and its mapping.
     for resumed in outcome.resumed_li {
+      let id = resumed.id;
       let remaining = deadline.saturating_duration_since(Instant::now());
       if timeout(remaining, self.hook.shutdown_idle(resumed))
         .await
         .is_err()
       {
-        log::debug!("anydb_net: shutdown diagnostic timed out");
-        break;
+        log::debug!("anydb_net: shutdown diagnostic timed out for {id}");
       }
+      self.close_id(id).await;
     }
     for id in outcome.lost_id_li {
       self.close_id(id).await;
@@ -758,53 +775,17 @@ where
   }
 }
 
-/// Negotiates one raw transport and runs its session to completion.
-async fn run_raw<H: ProtocolServerSpi, K: CoreHook<H>>(
-  handler: &H,
-  hook: &K,
-  raw: RawConn,
-  id: u64,
-  token: AbortToken,
-  idle_park_delay: Duration,
-) -> SessionEnd<H::Idle> {
-  match handler.handshake(raw).await {
-    Ok(HandshakeOutcome::Conn(mut conn)) => {
-      hook.conn_started(id, &mut conn);
-      run_conn(handler, conn, id, token, idle_park_delay).await
+impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> Drop for CoreServer<H, K> {
+  fn drop(&mut self) {
+    // A server destroyed before `run` finished must not leave its driver tasks
+    // detached on the runtime, nor keep live sessions waiting for an abort that
+    // will never arrive.
+    if let Some(task) = self.accept_task.take() {
+      task.cancel();
     }
-    Ok(HandshakeOutcome::Cancel) => {
-      log::debug!("anydb_net: protocol cancel frame on core");
-      SessionEnd::Closed(id)
+    if let Some(task) = self.cancel_task.take() {
+      task.cancel();
     }
-    Err(err) => {
-      log::debug!("anydb_net: handshake failed: {err:?}");
-      SessionEnd::Closed(id)
-    }
-  }
-}
-
-/// Runs one negotiated session until it parks or closes.
-async fn run_conn<H: ProtocolServerSpi>(
-  handler: &H,
-  conn: H::Conn,
-  id: u64,
-  token: AbortToken,
-  idle_park_delay: Duration,
-) -> SessionEnd<H::Idle> {
-  match handler.run_active(conn, token, idle_park_delay).await {
-    RunOutcome::Idle(park) => SessionEnd::Parked(id, park),
-    RunOutcome::Closed => SessionEnd::Closed(id),
-  }
-}
-
-/// Rebuilds a resumed-connection view over one finished session request.
-fn park_to_resumed<S>(id: u64, park: IdleParkReq<S>) -> ResumedConn<S> {
-  ResumedConn {
-    id,
-    io: park.io,
-    tls: park.tls,
-    abort: park.abort,
-    rx_prefix: Vec::new(),
-    session: park.session,
+    self.shutdown_abort.abort();
   }
 }
