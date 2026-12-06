@@ -6,8 +6,8 @@ use std::{borrow::Cow, error};
 use anydb_base::{SqlDecimal, SqlType};
 use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_kv::{
-  CoprValue, DagPlan, PagingRamp, column_ref, compare, compile_expr_ir, decode_select, field_type,
-  float_literal, int_literal, uint_literal, vector_literal,
+  CoprValue, DagPlan, ExecNode, PagingRamp, column_ref, compare, compile_expr_ir, decode_select,
+  field_type, float_literal, int_literal, uint_literal, vector_literal,
 };
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
@@ -568,7 +568,7 @@ fn json_field_type_uses_the_json_tag() {
 #[test]
 fn descending_index_scan_plan_is_detected_and_encoded() -> TestResult {
   let mut plan = DagPlan::index_scan(1024, 7, vec![column(3, 253)], false, Vec::new());
-  let anydb_kv::ExecNode::IndexScan { desc, .. } = &mut plan.root else {
+  let ExecNode::IndexScan { desc, .. } = &mut plan.root else {
     return Err("index scan missing".into());
   };
   *desc = true;

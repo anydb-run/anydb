@@ -159,7 +159,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   ///
   /// `ROLLBACK TO SAVEPOINT` uses this to drop only the locks acquired inside
   /// the subtransaction while keeping outer locks alive.
-  pub(super) async fn pessimistic_rollback(&mut self, key_li: &[Vec<u8>]) -> KvResult<()> {
+  pub async fn pessimistic_rollback(&mut self, key_li: &[Vec<u8>]) -> KvResult<()> {
     self.assert_keyspace(self.client.keyspace().id())?;
     if key_li.is_empty() {
       return Ok(());
