@@ -161,3 +161,40 @@ fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn spilled_group_keeps_one_row_per_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_cnt = 3_000i64;
+    let row_li: Vec<DataRow> = (0..row_cnt)
+      .map(|_| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(1)])
+      .collect();
+    let exec = AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
+      vec![0],
+      Vec::new(),
+      vec![
+        AggSpec::count_star(),
+        AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+      ],
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1024);
+    let mut exec = PhysExec::Aggregate(exec);
+    let out = collect(&mut exec).await?;
+    // A single grouping key arriving in many input chunks must still produce
+    // one merged row, not one row per spilled run.
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+      out[0],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(row_cnt),
+        OwnedDatum::Int8(row_cnt),
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

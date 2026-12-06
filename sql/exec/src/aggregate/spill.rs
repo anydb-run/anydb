@@ -17,7 +17,7 @@ fn estimate_group_row_byte(row: &DataRow, set: &[usize]) -> usize {
 }
 
 /// Writes one batch of raw input row_li into their group-hash partitions.
-async fn partition_group_rows<D: SqlDialect, P: SysViewHostSpi>(
+async fn partition_group_row_li<D: SqlDialect, P: SysViewHostSpi>(
   manager: &mut SpillManager<SpillBackend>,
   set: &[usize],
   row_li: Vec<DataRow>,

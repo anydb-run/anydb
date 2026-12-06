@@ -38,15 +38,18 @@ impl PartialAvg {
   }
 }
 
-/// Partial variance state following the sum/sum-of-squares formulation.
+/// Partial variance state following the parallel Chan/Welford formulation.
+///
+/// `(count, mean, m2)` avoids the catastrophic cancellation of a naive
+/// `(count, sum, sum_sq)` accumulator when inputs share a large offset.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PartialVar {
   /// Input row count.
   pub count: u64,
-  /// Sum of the inputs.
-  pub sum: f64,
-  /// Sum of squared inputs.
-  pub sum_sq: f64,
+  /// Running mean of the inputs.
+  pub mean: f64,
+  /// Sum of squared deviations from the running mean.
+  pub m2: f64,
 }
 
 impl PartialVar {
@@ -56,7 +59,7 @@ impl PartialVar {
       return None;
     }
     let n = self.count as f64;
-    Some((Self::numerator(self.sum, self.sum_sq, n) / (n - 1.0)).max(0.0))
+    Some((self.m2 / (n - 1.0)).max(0.0))
   }
 
   /// `VAR_POP`, returning `NULL` for an empty input.
@@ -65,17 +68,37 @@ impl PartialVar {
       return None;
     }
     let n = self.count as f64;
-    Some((Self::numerator(self.sum, self.sum_sq, n) / n).max(0.0))
+    Some((self.m2 / n).max(0.0))
   }
 
-  /// Sum of squared deviations computed with one fused multiply-add.
+  /// Adds one input value using Welford's incremental update.
+  pub fn push(&mut self, number: f64) {
+    self.count = self.count.saturating_add(1);
+    let new_cnt = self.count as f64;
+    let delta = number - self.mean;
+    self.mean += delta / new_cnt;
+    self.m2 += delta * (number - self.mean);
+  }
+
+  /// Removes one previously added input value.
   ///
-  /// The raw `sum_sq - sum^2 / n` form loses precision after three roundings;
-  /// fusing the scale and subtraction keeps a single rounding of the
-  /// cancellation-prone term.
-  fn numerator(sum: f64, sum_sq: f64, n: f64) -> f64 {
-    let mean = sum * (1.0 / n);
-    (-mean).mul_add(sum, sum_sq)
+  /// A window frame can withdraw the row that leaves the frame; the reverse
+  /// Welford update keeps the same `(mean, m2)` representation without
+  /// rebuilding the frame.
+  pub fn withdraw(&mut self, number: f64) {
+    if self.count <= 1 {
+      *self = Self::default();
+      return;
+    }
+    let old_cnt = self.count as f64;
+    let new_cnt = old_cnt - 1.0;
+    let old_mean = self.mean;
+    self.mean = (old_cnt * old_mean - number) / new_cnt;
+    self.m2 -= (number - old_mean) * (number - self.mean);
+    self.count = self.count.saturating_sub(1);
+    if self.m2 < 0.0 {
+      self.m2 = 0.0;
+    }
   }
 
   /// Rebuilds the state from a pushed-down `(count, sum, variance)` triple.
@@ -87,20 +110,31 @@ impl PartialVar {
       return Self::default();
     }
     let n = count as f64;
-    let correction = sum * sum / n;
-    let sum_sq = if sample && count > 1 {
-      variance * (n - 1.0) + correction
+    let mean = sum / n;
+    let m2 = if sample && count > 1 {
+      variance * (n - 1.0)
     } else {
-      variance * n + correction
+      variance * n
     };
-    Self { count, sum, sum_sq }
+    Self { count, mean, m2 }
   }
 
-  /// Merges another partial state.
+  /// Merges another partial state with the parallel Chan update.
   pub fn merge(&mut self, other: Self) {
+    if other.count == 0 {
+      return;
+    }
+    if self.count == 0 {
+      *self = other;
+      return;
+    }
+    let na = self.count as f64;
+    let nb = other.count as f64;
+    let n = na + nb;
+    let delta = other.mean - self.mean;
+    self.mean += delta * nb / n;
+    self.m2 += other.m2 + delta * delta * na * nb / n;
     self.count = self.count.saturating_add(other.count);
-    self.sum += other.sum;
-    self.sum_sq += other.sum_sq;
   }
 }
 

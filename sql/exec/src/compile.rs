@@ -31,7 +31,7 @@ use crate::{
   error::{Error, Result},
   eval::{
     EvalEnv, EvalScratch, OuterRowCell, SlotValue, SubqueryCell, SysEvalHost, SysViewHostSpi,
-    eval_expr_env,
+    eval_expr_env, next_plan_seq,
   },
   expr::{Predicate, ScalarExpr, SlotLane},
   operator::{

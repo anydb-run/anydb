@@ -273,7 +273,7 @@ impl SysScanExec {
       return Ok(None);
     }
     ctx.checkpoint().await?;
-    let Some(row_li) = take_rows(&mut self.row_li, &mut self.cursor) else {
+    let Some(row_li) = take_row_slice(&mut self.row_li, &mut self.cursor) else {
       return Ok(None);
     };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
@@ -309,7 +309,7 @@ impl ColdSegmentReader {
       return Ok(None);
     }
     ctx.checkpoint().await?;
-    let Some(row_li) = take_rows(&mut self.row_li, &mut self.cursor) else {
+    let Some(row_li) = take_row_slice(&mut self.row_li, &mut self.cursor) else {
       return Ok(None);
     };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))

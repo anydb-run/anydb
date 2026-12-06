@@ -13,13 +13,14 @@ use anydb_base::{
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
-use bigdecimal::{BigDecimal, RoundingMode};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use smallvec::SmallVec;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
+  chunk::{DataChunk, DataRow, ensure_work_mem, take_row_slice},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,

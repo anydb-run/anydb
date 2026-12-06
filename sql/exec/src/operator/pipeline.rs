@@ -386,7 +386,7 @@ impl ExecutorMeta for ValuesExec {
 pub struct FilterExec {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec>,
-  pred: Predicate,
+  pred: Box<Predicate>,
 }
 
 impl FilterExec {
@@ -395,7 +395,7 @@ impl FilterExec {
     Self {
       out_ty,
       input,
-      pred,
+      pred: Box::new(pred),
     }
   }
 

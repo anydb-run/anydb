@@ -421,7 +421,7 @@ impl SortedExec {
     }
     ctx.checkpoint().await?;
     if !self.mem_row_li.is_empty() {
-      let Some(row_li) = take_rows(&mut self.mem_row_li, &mut self.mem_cursor) else {
+      let Some(row_li) = take_row_slice(&mut self.mem_row_li, &mut self.mem_cursor) else {
         return Ok(None);
       };
       return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?));
@@ -521,23 +521,32 @@ pub struct HashJoinExec {
   build_width: usize,
   probe_width: usize,
   key_ty_li: Vec<SqlType>,
-  residual: Option<Predicate>,
+  residual: Option<Box<Predicate>>,
   collation_is_binary: bool,
   work_mem: usize,
   build_row_li: Vec<DataRow>,
   bucket_head: HashMap<u64, (u32, u32)>,
   bucket_next: Vec<u32>,
-  filter: Option<RuntimeFilter>,
+  filter: Option<Box<RuntimeFilter>>,
   matched: Vec<bool>,
   initialized: bool,
   emitted_unmatched: bool,
   build_has_null: bool,
   /// Build rows whose key contains SQL `NULL`.
   null_build_idx_li: Vec<u32>,
-  /// `NULL`-key rows of the Grace build side, consulted by `NOT IN`.
-  grace_null_build_li: Vec<DataRow>,
-  /// Every build row, loaded only for a `NOT IN` probe that contains `NULL`.
-  grace_all_build_li: Vec<DataRow>,
+  /// Boxed Grace spilling state keeps the enum variant small.
+  grace_state: Box<GraceState>,
+  spill: Option<SpillManager<SpillBackend>>,
+  probe_spill: Option<SpillManager<SpillBackend>>,
+}
+
+
+/// Bounded state of a Grace hash join partition.
+///
+/// Kept behind one box so the `PhysExec` enum and its pull future stay small
+/// even though a spilled join tracks many cursors and block buffers.
+#[derive(Default)]
+struct GraceState {
   /// Resident build rows of the active Grace partition.
   grace_build_row_li: Vec<DataRow>,
   grace_bucket_head: HashMap<u64, (u32, u32)>,
@@ -548,10 +557,35 @@ pub struct HashJoinExec {
   grace_probe_cursor: usize,
   grace_emit_build_idx: usize,
   grace_part_active: bool,
+  grace_active_part: u16,
+  /// Bounded probe block of a partition whose build side exceeds `work_mem`.
+  grace_probe_block_li: Vec<DataRow>,
+  grace_probe_hit: Vec<bool>,
+  grace_probe_row_cursor: usize,
+  grace_probe_done: bool,
+  /// Bounded build block rescanned for every probe block.
+  grace_build_block_li: Vec<DataRow>,
+  grace_build_block_start: usize,
+  grace_build_row_cursor: usize,
+  grace_build_reader_li: Vec<SpillRunReader<SpillBackend>>,
+  grace_build_reader_cursor: usize,
+  grace_build_row_cnt: usize,
+  grace_build_hit: Vec<u64>,
+  grace_emit_started: bool,
+  grace_out_li: Vec<DataRow>,
+  grace_out_cursor: usize,
   grace: bool,
   grace_build: Option<SpillManager<SpillBackend>>,
   grace_probe_spill: Option<SpillManager<SpillBackend>>,
   grace_part: u16,
-  spill: Option<SpillManager<SpillBackend>>,
-  probe_spill: Option<SpillManager<SpillBackend>>,
+}
+
+/// One bounded step of a Grace partition whose build side does not fit.
+enum GraceBlockStep {
+  /// A batch ready to emit.
+  Chunk(DataChunk),
+  /// More work remains in the active partition.
+  Continue,
+  /// The active partition is exhausted.
+  PartDone,
 }

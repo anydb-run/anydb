@@ -133,10 +133,10 @@ pub struct UpdateExec {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   input: Box<PhysExec>,
-  cfg: UpdateCfg,
+  cfg: Box<UpdateCfg>,
   set_li: Vec<(usize, ScalarExpr)>,
   returning: Option<Box<ReturningSpec>>,
-  check: Option<Predicate>,
+  check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
   touched: HashSet<Vec<u8>>,
   done: bool,
@@ -159,7 +159,7 @@ impl UpdateExec {
       store: Box::new(store),
       txn,
       input,
-      cfg,
+      cfg: Box::new(cfg),
       set_li: Vec::new(),
       returning: None,
       check: None,
@@ -177,7 +177,7 @@ impl UpdateExec {
 
   /// Attaches the row-security `WITH CHECK` predicate of the target table.
   pub fn with_check(mut self, check: Predicate) -> Self {
-    self.check = Some(check);
+    self.check = Some(Box::new(check));
     self
   }
 
@@ -334,7 +334,7 @@ pub struct DeleteExec {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   input: Box<PhysExec>,
-  cfg: DeleteCfg,
+  cfg: Box<DeleteCfg>,
   returning: Option<Box<ReturningSpec>>,
   done: bool,
 }
@@ -352,7 +352,7 @@ impl DeleteExec {
       store: Box::new(store),
       txn,
       input,
-      cfg,
+      cfg: Box::new(cfg),
       returning: None,
       done: false,
     }
@@ -526,7 +526,7 @@ pub struct MergeExec {
   source: Box<PhysExec>,
   on: Predicate,
   when_li: Vec<MergeWhen>,
-  cfg: MergeCfg,
+  cfg: Box<MergeCfg>,
   returning: Option<Box<ReturningSpec>>,
   using_filter: Option<Predicate>,
   branch_using_update: Option<Predicate>,

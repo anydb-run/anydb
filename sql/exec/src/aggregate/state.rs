@@ -239,10 +239,7 @@ impl AggState {
       }
       Self::Var(partial) => {
         if let Some(value) = non_null(value) {
-          let number = to_f64(value)?;
-          partial.sum += number;
-          partial.sum_sq += number * number;
-          partial.count = partial.count.saturating_add(1);
+          partial.push(to_f64(value)?);
         }
       }
       Self::Min(current) => {
@@ -411,10 +408,7 @@ impl AggState {
       }
       Self::Var(partial) => {
         if let Some(value) = non_null(value) {
-          let number = to_f64(value)?;
-          partial.sum -= number;
-          partial.sum_sq -= number * number;
-          partial.count = partial.count.saturating_sub(1);
+          partial.withdraw(to_f64(value)?);
         }
       }
       Self::BoolAnd {

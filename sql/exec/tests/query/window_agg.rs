@@ -11,18 +11,30 @@ fn two_stage_avg_and_variance_null_semantics() {
   assert_eq!(avg.finalize(), Some(7.5));
   assert_eq!(PartialAvg::default().finalize(), None);
 
-  let one = PartialVar {
-    count: 1,
-    sum: 4.0,
-    sum_sq: 16.0,
-  };
+  let one = PartialVar::from_variance(1, 4.0, 0.0, true);
   assert_eq!(one.var_samp(), None);
-  let two = PartialVar {
-    count: 2,
-    sum: 7.0,
-    sum_sq: 25.0,
-  };
+  let two = PartialVar::from_variance(2, 7.0, 0.5, true);
   assert_eq!(two.var_samp(), Some(0.5));
+}
+
+#[test]
+fn partial_variance_stays_exact_with_large_offset() {
+  let mut var = PartialVar::default();
+  for number in [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0] {
+    var.push(number);
+  }
+  assert_eq!(var.var_samp(), Some(1.0));
+  assert!((var.var_pop().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-12);
+
+  let mut merged = PartialVar::default();
+  let mut left = PartialVar::default();
+  left.push(1e9 + 1.0);
+  left.push(1e9 + 2.0);
+  let mut right = PartialVar::default();
+  right.push(1e9 + 3.0);
+  merged.merge(left);
+  merged.merge(right);
+  assert_eq!(merged.var_samp(), Some(1.0));
 }
 
 #[test]

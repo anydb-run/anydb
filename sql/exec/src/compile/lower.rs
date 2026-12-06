@@ -6,8 +6,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
 
   /// Creates a compiler sharing an existing `Rc<PlanIr>` without cloning it.
   pub fn new_rc(plan: Rc<PlanIr>, leaf: Rc<RefCell<L>>) -> Self {
+    let (scratch, plan_seq) = scratch_of(&plan);
     Self {
-      scratch: scratch_of(&plan),
+      scratch,
+      plan_seq,
       plan,
       leaf,
       subquery_shared: Rc::new(RefCell::new(Vec::new())),
@@ -120,8 +122,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     outer: OuterRowCell,
     shared: SharedCfg<P>,
   ) -> Self {
+    let (scratch, plan_seq) = scratch_of(&plan);
     Self {
-      scratch: scratch_of(&plan),
+      scratch,
+      plan_seq,
       plan,
       leaf,
       subquery_shared: Rc::new(RefCell::new(Vec::new())),
@@ -149,8 +153,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     recursive_ty: Vec<SqlType>,
     shared: SharedCfg<P>,
   ) -> Self {
+    let (scratch, plan_seq) = scratch_of(&plan);
     Self {
-      scratch: scratch_of(&plan),
+      scratch,
+      plan_seq,
       plan,
       leaf,
       subquery_shared: Rc::new(RefCell::new(Vec::new())),

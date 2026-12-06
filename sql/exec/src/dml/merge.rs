@@ -16,7 +16,7 @@ impl MergeExec {
       source,
       on,
       when_li: Vec::new(),
-      cfg,
+      cfg: Box::new(cfg),
       returning: None,
       using_filter: None,
       branch_using_update: None,

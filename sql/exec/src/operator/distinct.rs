@@ -130,15 +130,15 @@ impl DistinctExec {
       }
     }
     self
-      .write_distinct_partitions(&mut manager, pending, ctx)
+      .write_distinct_part_li(&mut manager, pending, ctx)
       .await?;
     self
-      .write_distinct_partitions(&mut manager, rest, ctx)
+      .write_distinct_part_li(&mut manager, rest, ctx)
       .await?;
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
       self
-        .write_distinct_partitions(&mut manager, chunk.into_row_li(), ctx)
+        .write_distinct_part_li(&mut manager, chunk.into_row_li(), ctx)
         .await?;
     }
     self.done = true;
@@ -151,7 +151,7 @@ impl DistinctExec {
   }
 
   /// Writes one batch of row_li into their key-hash partitions.
-  async fn write_distinct_partitions<D: SqlDialect, P: SysViewHostSpi>(
+  async fn write_distinct_part_li<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     manager: &mut SpillManager<SpillBackend>,
     row_li: Vec<DataRow>,

@@ -245,7 +245,7 @@ impl WindowExec {
     if self.cursor >= self.output_li.len() {
       return Ok(None);
     }
-    let Some(row_li) = take_rows(&mut self.output_li, &mut self.cursor) else {
+    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))

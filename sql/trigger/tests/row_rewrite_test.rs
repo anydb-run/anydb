@@ -1,6 +1,10 @@
 //! `BEFORE` row rewriting, generated columns, partition routing, constraints
 //! and secondary-index maintenance.
 
+#[path = "support/before_row.rs"]
+mod before_row;
+#[path = "support/rewrite.rs"]
+mod rewrite;
 mod support;
 
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TableId};
@@ -8,6 +12,7 @@ use anydb_catalog::{ConstraintKind, ConstraintMeta, IndexMeta, IndexState, Table
 use anydb_trigger::{Action, Event, EventSet, Level, ReplRole, RowImage, Timing, TriggerSet};
 use hio::sync::AbortSource;
 use hipstr::LocalHipStr;
+use rewrite::*;
 use support::*;
 
 #[test]

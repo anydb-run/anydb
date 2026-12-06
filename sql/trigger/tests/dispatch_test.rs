@@ -1,6 +1,18 @@
 //! Dispatch order, metadata validation, replication roles, command visibility
 //! and the recursion guard.
 
+#[path = "support/after.rs"]
+mod after;
+#[path = "support/before_row.rs"]
+mod before_row;
+#[path = "support/catalog.rs"]
+mod catalog;
+#[path = "support/dispatch.rs"]
+mod dispatch;
+#[path = "support/fired.rs"]
+mod fired;
+#[path = "support/rewrite.rs"]
+mod rewrite;
 mod support;
 
 use std::rc::Rc;
@@ -12,7 +24,9 @@ use anydb_trigger::{
   Action, CommandId, CommandTracker, DEFAULT_MAX_STACK_DEPTH, Enable, Event, EventSet, Level,
   ReplRole, RowImage, StackGuard, Timing, TriggerMask, TriggerMeta, TriggerSet, visible_to,
 };
+use catalog::*;
 use hipstr::LocalHipStr;
+use rewrite::*;
 use support::*;
 
 #[test]

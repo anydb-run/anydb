@@ -393,7 +393,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     col_offset,
     col_li: shared_col_li,
   } = input;
-  scratch.sync(plan);
+  scratch.sync_for(plan, eval_input.slot.plan_seq);
   if override_kind.is_none()
     && let Some(fast) = eval_leaf_fast(
       plan,

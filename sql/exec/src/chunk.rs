@@ -29,7 +29,10 @@ pub type DataRow = Vec<OwnedDatum>;
 ///
 /// `cursor` advances instead of splitting the vector, so draining an operator
 /// output is `O(rows)` overall rather than shifting the tail on every batch.
-pub(crate) fn take_rows(row_li: &mut Vec<DataRow>, cursor: &mut usize) -> Option<Vec<DataRow>> {
+pub(crate) fn take_row_slice(
+  row_li: &mut Vec<DataRow>,
+  cursor: &mut usize,
+) -> Option<Vec<DataRow>> {
   let start = *cursor;
   if start >= row_li.len() {
     return None;

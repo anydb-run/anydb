@@ -33,21 +33,7 @@ impl HashJoinExec {
       emitted_unmatched: false,
       build_has_null: false,
       null_build_idx_li: Vec::new(),
-      grace_null_build_li: Vec::new(),
-      grace_all_build_li: Vec::new(),
-      grace_build_row_li: Vec::new(),
-      grace_bucket_head: HashMap::default(),
-      grace_bucket_next: Vec::new(),
-      grace_matched: Vec::new(),
-      grace_fits: false,
-      grace_probe_reader_li: Vec::new(),
-      grace_probe_cursor: 0,
-      grace_emit_build_idx: 0,
-      grace_part_active: false,
-      grace: false,
-      grace_build: None,
-      grace_probe_spill: None,
-      grace_part: 0,
+      grace_state: Box::new(GraceState::default()),
       spill: None,
       probe_spill: None,
     }
@@ -67,7 +53,7 @@ impl HashJoinExec {
 
   /// Attaches the non-equi `ON` conjuncts, evaluated on `probe || build`.
   pub fn with_residual(mut self, residual: Predicate) -> Self {
-    self.residual = Some(residual);
+    self.residual = Some(Box::new(residual));
     self
   }
 
@@ -120,23 +106,8 @@ impl HashJoinExec {
       self.partition_build(manager, row_li, ctx).await?;
     }
     if let Some(build_spill) = grace_build {
-      self.grace = true;
-      self.grace_build = Some(build_spill);
-      // `NOT IN` needs the `NULL`-key build rows to decide whether an
-      // otherwise unmatched probe comparison is actually UNKNOWN.
-      if self.kind == JoinKind::AntiNullAware
-        && self.build_has_null
-        && let Some(spill) = self.grace_build.as_mut()
-      {
-        let build_schema = self.build.schema().to_vec();
-        let chunk_li = spill
-          .read_part(GRACE_NULL_PART, &build_schema, None, ctx)
-          .await?;
-        self.grace_null_build_li = chunk_li
-          .into_iter()
-          .flat_map(DataChunk::into_row_li)
-          .collect();
-      }
+      self.grace_state.grace = true;
+      self.grace_state.grace_build = Some(build_spill);
       self.partition_probe(ctx).await?;
       self.initialized = true;
       return Ok(());
@@ -152,12 +123,12 @@ impl HashJoinExec {
           .filter(|value| !value.is_null())
       })
       .collect();
-    self.filter = Some(RuntimeFilter::build_with_null(
+    self.filter = Some(Box::new(RuntimeFilter::build_with_null(
       &key_li,
       self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown),
       self.collation_is_binary,
       self.build_has_null,
-    ));
+    )));
     self.matched = vec![false; self.build_row_li.len()];
     self.initialized = true;
     Ok(())
@@ -256,265 +227,8 @@ impl HashJoinExec {
         }
       }
     }
-    self.grace_probe_spill = Some(probe_spill);
+    self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
-  }
-
-  /// Joins the next Grace partition on demand.
-  /// Starts the next Grace partition by loading only its build side and
-  /// opening streaming probe readers.
-  async fn grace_start_part<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<()> {
-    let part = self.grace_part;
-    self.grace_part = part.saturating_add(1);
-    if part == GRACE_NULL_PART
-      && self.kind == JoinKind::AntiNullAware
-      && let Some(mut spill) = self.grace_build.take()
-    {
-      // A `NOT IN` probe containing `NULL` must be compared with every build
-      // row, not only the null-key partition, to decide whether some row is
-      // definitely unequal on a non-null column.
-      let build_schema = self.build.schema().to_vec();
-      let mut all_build_li = Vec::new();
-      for build_part in 0..=GRACE_NULL_PART {
-        let chunk_li = spill
-          .read_part(build_part, &build_schema, None, ctx)
-          .await?;
-        for chunk in chunk_li {
-          all_build_li.extend(chunk.into_row_li());
-        }
-      }
-      self.grace_all_build_li = all_build_li;
-      self.grace_build = Some(spill);
-    }
-    let Some(mut build_spill) = self.grace_build.take() else {
-      return Ok(());
-    };
-    let build_schema = self.build.schema().to_vec();
-    let build_chunk_li = build_spill
-      .read_part(part, &build_schema, None, ctx)
-      .await?;
-    self.grace_build = Some(build_spill);
-    self.grace_build_row_li.clear();
-    let mut build_byte = 0usize;
-    for chunk in build_chunk_li {
-      for row in chunk.into_row_li() {
-        build_byte = build_byte.saturating_add(estimate_row_byte(&row));
-        self.grace_build_row_li.push(row);
-      }
-      if build_byte > self.work_mem.max(1) {
-        break;
-      }
-    }
-    self.grace_fits = part != GRACE_NULL_PART && build_byte <= self.work_mem.max(1);
-    self.grace_bucket_head.clear();
-    self.grace_bucket_next.clear();
-    self.grace_matched.clear();
-    self.grace_matched.resize(self.grace_build_row_li.len(), false);
-    if self.grace_fits {
-      for index in 0..self.grace_build_row_li.len() {
-        let idx = u32::try_from(index).unwrap_or(EMPTY_CHAIN - 1);
-        if let Some(hash) = self
-          .hash_of(&self.grace_build_row_li[index], &self.build_key_li, ctx)?
-        {
-          push_hash_chain(
-            &mut self.grace_bucket_head,
-            &mut self.grace_bucket_next,
-            hash,
-            idx,
-          );
-        } else {
-          self.grace_bucket_next.push(EMPTY_CHAIN);
-        }
-      }
-    }
-    let Some(mut probe_spill) = self.grace_probe_spill.take() else {
-      return Ok(());
-    };
-    let probe_schema = self.probe.schema().to_vec();
-    self.grace_probe_reader_li = probe_spill
-      .part_reader_li(part, &probe_schema, None, ctx)
-      .await?;
-    self.grace_probe_spill = Some(probe_spill);
-    self.grace_probe_cursor = 0;
-    self.grace_emit_build_idx = 0;
-    self.grace_part_active = true;
-    Ok(())
-  }
-
-  /// Reads the next probe row of the active partition.
-  async fn grace_probe_row<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<Option<DataRow>> {
-    while let Some(reader) = self.grace_probe_reader_li.get_mut(self.grace_probe_cursor) {
-      if let Some(row) = reader.next_row(ctx).await? {
-        return Ok(Some(row));
-      }
-      self.grace_probe_cursor = self.grace_probe_cursor.saturating_add(1);
-    }
-    Ok(None)
-  }
-
-  /// Joins one probe row against the resident partition build table.
-  fn grace_join_probe<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    probe_row: &[OwnedDatum],
-    out: &mut Vec<DataRow>,
-    ctx: &ExecContext<D, P>,
-  ) -> Result<()> {
-    let hash = self.hash_of(probe_row, &self.probe_key_li, ctx)?;
-    let Some(hash) = hash else {
-      let null_ok = if self.kind != JoinKind::AntiNullAware {
-        true
-      } else if self.grace_all_build_li.is_empty() {
-        !self.null_conflict_with(&self.grace_null_build_li, probe_row, ctx)?
-      } else {
-        !self.anti_probe_excluded_in(&self.grace_all_build_li, probe_row, ctx)?
-      };
-      match self.kind {
-        JoinKind::Left | JoinKind::Full => out.push(self.join_row(probe_row, None)),
-        JoinKind::Anti => out.push(probe_row.to_vec()),
-        JoinKind::AntiNullAware if null_ok => out.push(probe_row.to_vec()),
-        _ => {}
-      }
-      return Ok(());
-    };
-    let mut found = false;
-    if self.grace_fits {
-      if let Some(&(mut cursor, _)) = self.grace_bucket_head.get(&hash) {
-        while cursor != EMPTY_CHAIN {
-          let index = cursor as usize;
-          cursor = self.grace_bucket_next.get(index).copied().unwrap_or(EMPTY_CHAIN);
-          let Some(build_row) = self.grace_build_row_li.get(index) else {
-            continue;
-          };
-          if !self.key_eq(probe_row, build_row, ctx)? {
-            continue;
-          }
-          let row = self.join_row(probe_row, Some(build_row));
-          if let Some(residual) = &self.residual
-            && !residual.matches_in(&row, ctx)?
-          {
-            continue;
-          }
-          found = true;
-          if let Some(slot) = self.grace_matched.get_mut(index) {
-            *slot = true;
-          }
-          if matches!(
-            self.kind,
-            JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-          ) {
-            break;
-          }
-          out.push(row);
-        }
-      }
-    } else {
-      // Skew guard: the partition did not shrink below `work_mem`, so probe it
-      // with a bounded block nested loop instead of recursing.
-      for (index, build_row) in self.grace_build_row_li.iter().enumerate() {
-        if !self.key_eq(probe_row, build_row, ctx)? {
-          continue;
-        }
-        let row = self.join_row(probe_row, Some(build_row));
-        if let Some(residual) = &self.residual
-          && !residual.matches_in(&row, ctx)?
-        {
-          continue;
-        }
-        found = true;
-        if let Some(slot) = self.grace_matched.get_mut(index) {
-          *slot = true;
-        }
-        if matches!(
-          self.kind,
-          JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-        ) {
-          break;
-        }
-        out.push(row);
-      }
-    }
-    match self.kind {
-      JoinKind::Semi if found => out.push(probe_row.to_vec()),
-      JoinKind::Anti if !found => out.push(probe_row.to_vec()),
-      JoinKind::AntiNullAware if !found => {
-        if !self.null_conflict_with(&self.grace_null_build_li, probe_row, ctx)? {
-          out.push(probe_row.to_vec());
-        }
-      }
-      JoinKind::Left | JoinKind::Full if !found => {
-        out.push(self.join_row(probe_row, None));
-      }
-      _ => {}
-    }
-    Ok(())
-  }
-
-  /// Streams one Grace partition without materializing its probe side or its
-  /// whole output.
-  async fn grace_next<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<Option<DataChunk>> {
-    loop {
-      if !self.grace_part_active {
-        if self.grace_part > GRACE_NULL_PART {
-          self.grace_build = None;
-          self.grace_probe_spill = None;
-          self.grace_build_row_li.clear();
-          self.grace_all_build_li.clear();
-          self.grace_probe_reader_li.clear();
-          return Ok(None);
-        }
-        self.grace_start_part(ctx).await?;
-        if !self.grace_part_active {
-          continue;
-        }
-      }
-      let mut out = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
-      while out.len() < DEFAULT_CHUNK_ROW_CNT {
-        let Some(probe_row) = self.grace_probe_row(ctx).await? else {
-          break;
-        };
-        self.grace_join_probe(&probe_row, &mut out, ctx)?;
-      }
-      if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
-      }
-      if matches!(self.kind, JoinKind::Right | JoinKind::Full)
-        && self.grace_emit_build_idx < self.grace_build_row_li.len()
-      {
-        while self.grace_emit_build_idx < self.grace_build_row_li.len()
-          && out.len() < DEFAULT_CHUNK_ROW_CNT
-        {
-          let index = self.grace_emit_build_idx;
-          self.grace_emit_build_idx = self.grace_emit_build_idx.saturating_add(1);
-          if self.grace_matched.get(index).copied().unwrap_or(false) {
-            continue;
-          }
-          if let Some(build_row) = self.grace_build_row_li.get(index) {
-            let mut row = vec![OwnedDatum::Null; self.probe_width];
-            row.extend(build_row.iter().cloned());
-            out.push(row);
-          }
-        }
-        if !out.is_empty() {
-          return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
-        }
-      }
-      self.grace_build_row_li.clear();
-      self.grace_bucket_head.clear();
-      self.grace_bucket_next.clear();
-      self.grace_matched.clear();
-      self.grace_probe_reader_li.clear();
-      self.grace_probe_cursor = 0;
-      self.grace_part_active = false;
-    }
   }
 
   fn hash_of<D: SqlDialect, P: SysViewHostSpi>(
@@ -544,7 +258,7 @@ impl HashJoinExec {
     if !self.initialized {
       self.initialize(ctx).await?;
     }
-    if self.grace {
+    if self.grace_state.grace {
       return self.grace_next(ctx).await;
     }
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
@@ -688,26 +402,8 @@ impl HashJoinExec {
     probe_row: &[OwnedDatum],
     ctx: &ExecContext<D, P>,
   ) -> Result<bool> {
-    self.anti_probe_excluded_in(&self.build_row_li, probe_row, ctx)
-  }
-
-  fn anti_probe_excluded_in<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
-    build_li: &[DataRow],
-    probe_row: &[OwnedDatum],
-    ctx: &ExecContext<D, P>,
-  ) -> Result<bool> {
-    for build_row in build_li {
-      let mut unequal = false;
-      for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
-        let left = probe_key.eval_in(probe_row, ctx)?;
-        let right = build_key.eval_in(build_row, ctx)?;
-        if !left.is_null() && !right.is_null() && cmp_datum(&left, &right) != Ordering::Equal {
-          unequal = true;
-          break;
-        }
-      }
-      if !unequal {
+    for build_row in &self.build_row_li {
+      if self.null_unknown(probe_row, build_row, ctx)? {
         return Ok(true);
       }
     }
@@ -720,16 +416,6 @@ impl HashJoinExec {
       if let Some(build_row) = self.build_row_li.get(*index as usize)
         && self.null_unknown(probe_row, build_row, ctx)?
       {
-        return Ok(true);
-      }
-    }
-    Ok(false)
-  }
-
-  /// Whether a spilled `NULL`-key build row makes `probe_row` UNKNOWN.
-  fn null_conflict_with<D: SqlDialect, P: SysViewHostSpi>(&self, build_li: &[DataRow], probe_row: &[OwnedDatum], ctx: &ExecContext<D, P>) -> Result<bool> {
-    for build_row in build_li {
-      if self.null_unknown(probe_row, build_row, ctx)? {
         return Ok(true);
       }
     }

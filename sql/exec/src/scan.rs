@@ -31,7 +31,7 @@ use ihash::{HashMap, HashSet};
 use jiff::Timestamp;
 
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_rows},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_row_slice},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,

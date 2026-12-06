@@ -1,3 +1,6 @@
+use core::cell::Cell;
+use std::thread_local;
+
 /// Instance services a linked system-view provider lends to expression
 /// evaluation and virtual scans.
 ///
@@ -413,6 +416,9 @@ pub struct SlotValue {
   pub outer_shared: Option<OuterRowCell>,
   /// Reusable evaluation buffers shared by one compiled plan.
   pub scratch: Option<Rc<RefCell<EvalScratch>>>,
+  /// Monotonic identity of the plan owning `scratch`, or zero for an
+  /// ad-hoc expression whose scratch is not reused across plans.
+  pub plan_seq: u64,
 }
 
 impl PartialEq for SlotValue {
@@ -425,6 +431,7 @@ impl PartialEq for SlotValue {
       && self.subquery_shared == other.subquery_shared
       && self.outer_shared == other.outer_shared
       && self.scratch == other.scratch
+      && self.plan_seq == other.plan_seq
   }
 }
 
@@ -550,7 +557,10 @@ pub struct EvalScratch {
   literal_li: Vec<Option<OwnedDatum>>,
   has_sys_expr: bool,
   node_cnt: usize,
-  node_ptr: usize,
+  slot_cnt: usize,
+  root: u32,
+  /// Monotonic identity of the plan that owns this scratch.
+  owner_seq: u64,
   sys_flag_li: Vec<bool>,
   regex: RefCell<RegexStore>,
   meta_map: HashMap<u32, ExprScanMeta>,
@@ -562,31 +572,26 @@ impl PartialEq for EvalScratch {
     self.literal_li == other.literal_li
       && self.has_sys_expr == other.has_sys_expr
       && self.node_cnt == other.node_cnt
+      && self.owner_seq == other.owner_seq
   }
 }
 
-/// Stable identity of one plan arena for scratch invalidation.
-///
-/// Mixing every slice base pointer and length makes an address reused by a
-/// later plan differ from the one the scratch cached, instead of cancelling
-/// through a plain XOR.
-fn plan_tag(plan: &PlanRef<'_>) -> usize {
-  let key = [
-    plan.expr.node_li().as_ptr() as u64,
-    plan.expr.node_li().len() as u64,
-    plan.slot_li.as_ptr() as u64,
-    plan.slot_li.len() as u64,
-    plan.node_li.as_ptr() as u64,
-    plan.node_li.len() as u64,
-    plan.expr_ty_li.as_ptr() as u64,
-    plan.expr_ty_li.len() as u64,
-    u64::from(plan.root.0),
-  ];
-  let mut hasher = ihash::IHasher::new();
-  for value in key {
-    hasher.write(&value.to_ne_bytes());
-  }
-  hasher.finish() as usize
+thread_local! {
+  /// Next monotonic plan identity used to invalidate a reused scratch.
+  ///
+  /// A raw arena pointer is not a stable identity: a later `PlanIr` can reuse
+  /// the same heap address, which would make a stale literal table look valid.
+  /// Execution is thread-per-core, so a cell suffices.
+  static NEXT_PLAN_SEQ: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Allocates a fresh plan identity that is never reused on this core.
+pub(crate) fn next_plan_seq() -> u64 {
+  NEXT_PLAN_SEQ.with(|seq| {
+    let value = seq.get();
+    seq.set(value.saturating_add(1));
+    value
+  })
 }
 
 fn compute_sys_flag_li(ir: &ExprIr<'_>) -> Vec<bool> {
@@ -679,42 +684,57 @@ fn node_is_sys(node: &ExprNode) -> bool {
 }
 
 impl EvalScratch {
-  /// Builds a scratch buffer sized for `plan`.
+  /// Builds a scratch buffer sized for `plan` with no owner identity.
   pub fn new(plan: &PlanRef<'_>) -> Self {
-    let mut literal_li = Vec::with_capacity(plan.slot_li.len());
-    for entry in plan.slot_li {
-      literal_li.push(match entry {
-        Slot::Literal(value) => Some(literal_datum(value, SqlType::Unknown)),
-        _ => None,
-      });
-    }
-    let node_li = plan.expr.node_li();
-    let node_cnt = node_li.len();
-    let node_ptr = plan_tag(plan);
-    let has_sys_expr = node_li.iter().any(node_is_sys);
-    let sys_flag_li = compute_sys_flag_li(&plan.expr);
-    Self {
-      literal_li,
-      has_sys_expr,
-      node_cnt,
-      node_ptr,
-      sys_flag_li,
-      regex: RefCell::new(RegexStore::default()),
-      meta_map: HashMap::new(),
-      lane_override_li: Vec::new(),
-    }
+    Self::with_owner(plan, 0)
   }
 
-  /// Refreshes the literal table when the plan changed shape.
+  /// Builds a scratch buffer owned by the plan identified by `owner_seq`.
+  pub(crate) fn with_owner(plan: &PlanRef<'_>, owner_seq: u64) -> Self {
+    let mut scratch = Self {
+      owner_seq,
+      ..Self::default()
+    };
+    scratch.rebuild(plan);
+    scratch
+  }
+
+  /// Refreshes a scratch when the plan changed shape.
+  ///
+  /// The owner identity is kept; callers that reuse one scratch across
+  /// separately allocated plans must use [`Self::sync_for`] instead.
   pub fn sync(&mut self, plan: &PlanRef<'_>) {
-    let node_li = plan.expr.node_li();
-    let node_cnt = node_li.len();
-    let node_ptr = plan_tag(plan);
-    if self.node_cnt == node_cnt && self.node_ptr == node_ptr {
+    if self.node_cnt == plan.expr.node_li().len()
+      && self.slot_cnt == plan.slot_li.len()
+      && self.root == plan.root.0
+    {
       return;
     }
-    self.node_cnt = node_cnt;
-    self.node_ptr = node_ptr;
+    self.rebuild(plan);
+  }
+
+  /// Refreshes a scratch when it is evaluated against a different plan owner.
+  ///
+  /// The monotonic `owner_seq` replaces the raw arena pointer as the identity
+  /// of a plan, so a heap address reused by an unrelated `PlanIr` never keeps
+  /// a stale literal table alive.
+  pub fn sync_for(&mut self, plan: &PlanRef<'_>, owner_seq: u64) {
+    if self.owner_seq == owner_seq
+      && self.node_cnt == plan.expr.node_li().len()
+      && self.slot_cnt == plan.slot_li.len()
+      && self.root == plan.root.0
+    {
+      return;
+    }
+    self.owner_seq = owner_seq;
+    self.rebuild(plan);
+  }
+
+  fn rebuild(&mut self, plan: &PlanRef<'_>) {
+    let node_li = plan.expr.node_li();
+    self.node_cnt = node_li.len();
+    self.slot_cnt = plan.slot_li.len();
+    self.root = plan.root.0;
     self.has_sys_expr = node_li.iter().any(node_is_sys);
     self.sys_flag_li = compute_sys_flag_li(&plan.expr);
     self.meta_map.clear();

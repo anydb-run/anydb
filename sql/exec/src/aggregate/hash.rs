@@ -177,6 +177,55 @@ pub(crate) fn finalize_group_agg(
 /// One finalized group value together with its aggregate state.
 type GroupValueLi = Vec<(Vec<OwnedDatum>, GroupState)>;
 
+/// Constant inputs shared by every fold of one grouping set.
+struct GroupFoldCfg<'a> {
+  agg_li: &'a [AggSpec],
+  out_ty: &'a [SqlType],
+  set: &'a [usize],
+  work_mem: usize,
+  has_bound: bool,
+  key_buf: SmallVec<[u8; 32]>,
+}
+
+/// Folds one input row into a group table that outlives a single spill chunk.
+fn fold_group_state<D: SqlDialect, P: SysViewHostSpi>(
+  cfg: &mut GroupFoldCfg<'_>,
+  group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
+  group_li: &mut GroupValueLi,
+  row: &DataRow,
+  distinct_key_buf: &mut SmallVec<[u8; 32]>,
+  ctx: &ExecContext<D, P>,
+) -> Result<()> {
+  encode_row_key_into_small(row, cfg.set, &mut cfg.key_buf)?;
+  let index = match group_map.get(cfg.key_buf.as_slice()) {
+    Some(&index) => index,
+    None => {
+      let index = group_li.len();
+      group_map.insert(cfg.key_buf.clone(), index);
+      group_li.push((group_value_li(row, cfg.set)?, new_group_state(cfg.agg_li)));
+      ensure_work_mem(
+        group_li
+          .len()
+          .saturating_mul(cfg.out_ty.len().max(1))
+          .saturating_mul(size_of::<OwnedDatum>()),
+        cfg.work_mem,
+      )?;
+      index
+    }
+  };
+  if let Some((_, state)) = group_li.get_mut(index) {
+    feed_group_row_opt(
+      cfg.agg_li,
+      row,
+      state,
+      distinct_key_buf,
+      cfg.has_bound,
+      ctx,
+    )?;
+  }
+  Ok(())
+}
+
 /// Hash aggregation with grouping sets, exact `DISTINCT` and Grace spilling.
 pub struct AggregateExec {
   out_ty: Vec<SqlType>,
@@ -344,7 +393,7 @@ impl AggregateExec {
       ctx.checkpoint().await?;
       let row_li = chunk.into_row_li();
       if let Some(manager) = manager.as_mut() {
-        partition_group_rows(manager, set, row_li, &input_ty, ctx).await?;
+        partition_group_row_li(manager, set, row_li, &input_ty, ctx).await?;
         continue;
       }
       for row in row_li {
@@ -355,72 +404,69 @@ impl AggregateExec {
         let mut next_manager = self.spill.take().unwrap_or_else(|| {
           SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), work_mem)
         });
-        partition_group_rows(&mut next_manager, set, take(&mut buffer), &input_ty, ctx).await?;
+        partition_group_row_li(&mut next_manager, set, take(&mut buffer), &input_ty, ctx).await?;
         buffer_byte = 0;
         manager = Some(next_manager);
       }
     }
+    let mut fold_cfg = GroupFoldCfg {
+      agg_li: &self.agg_li,
+      out_ty: &self.out_ty,
+      set,
+      work_mem,
+      has_bound,
+      key_buf: SmallVec::new(),
+    };
     if let Some(mut manager) = manager {
       let mut out = Vec::new();
+      // Every run of one partition is streamed through a single group table,
+      // so the same grouping key is merged across chunks instead of being
+      // emitted once per chunk. Only one partition is resident at a time.
       for part in 0..AGG_PART_CNT {
-        let chunk_li = manager.read_part(part, &input_ty, None, ctx).await?;
-        for chunk in chunk_li {
-          let row_li = chunk.into_row_li();
-          out.extend(self.aggregate_row_slice(
-            &row_li,
-            set,
-            distinct_key_buf,
-            has_bound,
-            ctx,
-          )?);
+        let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
+        let mut group_li: GroupValueLi = Vec::new();
+        let mut reader_li = manager.part_reader_li(part, &input_ty, None, ctx).await?;
+        for reader in &mut reader_li {
+          while let Some(row) = reader.next_row(ctx).await? {
+            ctx.checkpoint().await?;
+            fold_group_state(
+              &mut fold_cfg,
+              &mut group_map,
+              &mut group_li,
+              &row,
+              distinct_key_buf,
+              ctx,
+            )?;
+          }
         }
+        drop(reader_li);
+        out.extend(group_li);
       }
       manager.clear();
       return Ok(out);
     }
-    self.aggregate_row_slice(&buffer, set, distinct_key_buf, has_bound, ctx)
+    self.aggregate_row_slice(&mut fold_cfg, &buffer, distinct_key_buf, ctx)
   }
 
   /// Folds one row slice into a fresh group table.
   fn aggregate_row_slice<D: SqlDialect, P: SysViewHostSpi>(
     &self,
+    fold_cfg: &mut GroupFoldCfg<'_>,
     row_li: &[DataRow],
-    set: &[usize],
     distinct_key_buf: &mut SmallVec<[u8; 32]>,
-    has_bound: bool,
     ctx: &ExecContext<D, P>,
   ) -> Result<GroupValueLi> {
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
     let mut group_li: GroupValueLi = Vec::new();
-    let mut key_buf = SmallVec::<[u8; 32]>::new();
     for row in row_li {
-      encode_row_key_into_small(row, set, &mut key_buf)?;
-      let index = match group_map.get(key_buf.as_slice()) {
-        Some(&index) => index,
-        None => {
-          let index = group_li.len();
-          group_map.insert(key_buf.clone(), index);
-          group_li.push((group_value_li(row, set)?, self.new_state()));
-          ensure_work_mem(
-            group_li
-              .len()
-              .saturating_mul(self.out_ty.len().max(1))
-              .saturating_mul(size_of::<OwnedDatum>()),
-            ctx.work_mem,
-          )?;
-          index
-        }
-      };
-      if let Some((_, state)) = group_li.get_mut(index) {
-        feed_group_row_opt(
-          &self.agg_li,
-          row,
-          state,
-          distinct_key_buf,
-          has_bound,
-          ctx,
-        )?;
-      }
+      fold_group_state(
+        fold_cfg,
+        &mut group_map,
+        &mut group_li,
+        row,
+        distinct_key_buf,
+        ctx,
+      )?;
     }
     Ok(group_li)
   }
@@ -462,15 +508,9 @@ impl AggregateExec {
       self.initialize(ctx).await?;
     }
     ctx.checkpoint().await?;
-    if self.cursor >= self.output_li.len() {
+    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
-    }
-    let end = (self.cursor + DEFAULT_CHUNK_ROW_CNT).min(self.output_li.len());
-    let mut row_li = Vec::with_capacity(end - self.cursor);
-    for row in &mut self.output_li[self.cursor..end] {
-      row_li.push(take(row));
-    }
-    self.cursor = end;
+    };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
   }
 }

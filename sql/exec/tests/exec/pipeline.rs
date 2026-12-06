@@ -261,3 +261,12 @@ fn select_response_decodes_default_and_chunk_rows() -> TestResult {
   assert_eq!(row_li, vec![int(&[11, 12])]);
   Ok(())
 }
+
+#[test]
+fn executor_type_layout_budget() {
+  use core::mem::size_of;
+  // Cold, heap-only payloads are boxed so the enum and its pull future stay
+  // small; the error stays copy-cheap too.
+  assert!(size_of::<Error>() <= 64);
+  assert!(size_of::<PhysExec>() <= 384);
+}

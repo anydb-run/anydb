@@ -16,7 +16,7 @@ use jiff::Timestamp;
 
 use crate::{
   aggregate::AggState,
-  chunk::{DataChunk, DataRow, ensure_work_mem, take_rows},
+  chunk::{DataChunk, DataRow, ensure_work_mem, take_row_slice},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,

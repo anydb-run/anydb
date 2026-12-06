@@ -444,6 +444,18 @@ pub type RecursiveFactory = Box<dyn FnMut() -> Result<Box<PhysExec>>>;
 /// Depth guard of a recursive CTE.
 const RECURSIVE_MAX_DEPTH: u32 = 1_000;
 
+/// Restores the enclosing row stack even if a rebuilt right side fails.
+struct OuterScopeGuard {
+  cell: OuterRowCell,
+  saved: Vec<Vec<OwnedDatum>>,
+}
+
+impl Drop for OuterScopeGuard {
+  fn drop(&mut self) {
+    *self.cell.borrow_mut() = take(&mut self.saved);
+  }
+}
+
 /// Nested-loop join whose right input is rebuilt per left row.
 pub struct LateralJoinExec {
   out_ty: Vec<SqlType>,
@@ -486,8 +498,14 @@ impl LateralJoinExec {
   ) -> Result<()> {
     let left_li = Box::pin(collect_all_async(&mut self.left, ctx)).await?;
     // Preserve the enclosing scope stack: the current row is prepended to the
-    // parent rows already held by the shared cell.
+    // parent rows already held by the shared cell. The guard restores it on
+    // every exit path, including an error returned while rebuilding a right
+    // side or evaluating its predicates.
     let parent_stack = self.outer.borrow().clone();
+    let _scope = OuterScopeGuard {
+      cell: Rc::clone(&self.outer),
+      saved: parent_stack.clone(),
+    };
     for left_row in left_li {
       ctx.checkpoint().await?;
       let mut stack = Vec::with_capacity(parent_stack.len().saturating_add(1));
@@ -525,9 +543,6 @@ impl LateralJoinExec {
         _ => {}
       }
     }
-    // Restore the enclosing scope stack instead of leaving the last left row
-    // visible to any expression evaluated after this operator completes.
-    *self.outer.borrow_mut() = parent_stack;
     self.initialized = true;
     Ok(())
   }
@@ -542,7 +557,7 @@ impl LateralJoinExec {
     if self.cursor >= self.output_li.len() {
       return Ok(None);
     }
-    let Some(row_li) = take_rows(&mut self.output_li, &mut self.cursor) else {
+    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
@@ -624,7 +639,7 @@ impl RecursiveCteExec {
     if self.cursor >= self.output_li.len() {
       return Ok(None);
     }
-    let Some(row_li) = take_rows(&mut self.output_li, &mut self.cursor) else {
+    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))

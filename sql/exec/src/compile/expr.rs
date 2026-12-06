@@ -93,6 +93,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let slot = SlotValue {
       param_li: self.param_li.clone(),
       scratch: Some(Rc::clone(&self.scratch)),
+      plan_seq: self.plan_seq,
       subquery_shared: Some(Rc::clone(&self.subquery_shared)),
       outer_shared: self.outer_shared.clone(),
       ..SlotValue::default()
@@ -279,6 +280,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let slot = SlotValue {
       param_li: self.param_li.clone(),
       scratch: Some(Rc::clone(&self.scratch)),
+      plan_seq: self.plan_seq,
       subquery_shared: Some(Rc::clone(&self.subquery_shared)),
       outer_shared: Some(Rc::clone(outer)),
       ..SlotValue::default()

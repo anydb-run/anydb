@@ -319,3 +319,90 @@ fn grace_anti_null_aware_checks_null_probe_against_all_build_rows() -> TestResul
   })?;
   Ok(())
 }
+
+#[test]
+fn grace_hash_join_keeps_every_build_row_beyond_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row = |value: i64| vec![OwnedDatum::Int8(value)];
+    let mut build_row_li: Vec<DataRow> = (0..150).map(row).collect();
+    build_row_li.extend((0..150).map(row));
+    let probe_row_li: Vec<DataRow> = (0..150).map(row).collect();
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8], build_row_li),
+      value_exec(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1);
+    let mut exec = PhysExec::HashJoin(exec);
+    // Every probe key matches both spilled build copies even though the build
+    // partition is rescanned in many one-row blocks under `work_mem = 1`.
+    assert_eq!(collect(&mut exec).await?.len(), 300);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn grace_hash_join_full_join_emits_spilled_unmatched_build() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row = |value: i64| vec![OwnedDatum::Int8(value)];
+    let build_row_li: Vec<DataRow> = (0..90).map(row).collect();
+    let probe_row_li: Vec<DataRow> = (90..180).map(row).collect();
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8], build_row_li),
+      value_exec(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Full,
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1);
+    let mut exec = PhysExec::HashJoin(exec);
+    let row_li = collect(&mut exec).await?;
+    let unmatched_build = row_li
+      .iter()
+      .filter(|row| row[0] == OwnedDatum::Null && row[1] != OwnedDatum::Null)
+      .count();
+    let unmatched_probe = row_li
+      .iter()
+      .filter(|row| row[0] != OwnedDatum::Null && row[1] == OwnedDatum::Null)
+      .count();
+    assert_eq!((unmatched_build, unmatched_probe), (90, 90));
+    assert_eq!(row_li.len(), 180);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn grace_hash_join_semi_and_anti_keep_one_copy() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row = |value: i64| vec![OwnedDatum::Int8(value)];
+    let build_row_li: Vec<DataRow> = vec![row(1), row(1), row(2), row(3)];
+    let probe_row_li: Vec<DataRow> = vec![row(1), row(2), row(4)];
+    for (kind, expected) in [
+      (JoinKind::Semi, vec![row(1), row(2)]),
+      (JoinKind::Anti, vec![row(4)]),
+    ] {
+      let exec = HashJoinExec::new(
+        value_exec(vec![SqlType::Int8], build_row_li.clone()),
+        value_exec(vec![SqlType::Int8], probe_row_li.clone()),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        kind,
+        vec![SqlType::Int8],
+      )
+      .with_work_mem(1);
+      let mut exec = PhysExec::HashJoin(exec);
+      assert_eq!(collect(&mut exec).await?, expected, "join kind {kind:?}");
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

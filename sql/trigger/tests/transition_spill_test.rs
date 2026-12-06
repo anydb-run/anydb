@@ -1,6 +1,14 @@
 //! Transition capture, spill segments, binary codec round-trips and failure
 //! atomicity.
 
+#[path = "support/after.rs"]
+mod after;
+#[path = "support/capture.rs"]
+mod capture;
+#[path = "support/catalog.rs"]
+mod catalog;
+#[path = "support/fired.rs"]
+mod fired;
 mod support;
 
 use std::str::FromStr;
@@ -10,6 +18,7 @@ use anydb_trigger::{
   Event, EventSet, Level, ReplRole, RowImage, SpillHandle, Timing, TransitionBuffer,
   TransitionCapture, TriggerSet,
 };
+use catalog::*;
 use hio::sync::AbortSource;
 use hipstr::{LocalHipByt, LocalHipStr};
 use support::*;

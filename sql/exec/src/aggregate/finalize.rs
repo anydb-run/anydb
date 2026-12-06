@@ -38,12 +38,12 @@ impl AggState {
           match ty {
             SqlType::Float4 => OwnedDatum::Float4(
               total
-                .and_then(|d| d.to_string().parse().ok())
-                .unwrap_or(0.0),
+                .and_then(|d| d.to_f64())
+                .map_or(0.0, |value| value as f32),
             ),
             SqlType::Float8 => OwnedDatum::Float8(
               total
-                .and_then(|d| d.to_string().parse().ok())
+                .and_then(|d| d.to_f64())
                 .unwrap_or(0.0),
             ),
             _ => OwnedDatum::Numeric(
@@ -364,10 +364,8 @@ fn numeric_from_f64(value: f64) -> OwnedDatum {
   if !value.is_finite() {
     return OwnedDatum::Float8(value);
   }
-  let mut raw = value.to_string();
-  if !raw.contains(['.', 'e', 'E']) {
-    raw.push_str(".0");
-  }
+  let mut buf = ZmijBuffer::new();
+  let raw = buf.format_finite(value);
   raw
     .parse::<BigDecimal>()
     .map_or(OwnedDatum::Float8(value), |dec| {
@@ -404,13 +402,9 @@ fn numeric_of(value: &OwnedDatum) -> Result<BigDecimal> {
       .ok_or(Error::Invalid("numeric aggregate argument is not finite")),
     OwnedDatum::Int128(value) => Ok(BigDecimal::from(*value)),
     OwnedDatum::Uint128(value) => Ok(BigDecimal::from(*value)),
-    OwnedDatum::Float4(value) => value
-      .to_string()
-      .parse()
+    OwnedDatum::Float4(value) => BigDecimal::try_from(f64::from(*value))
       .map_err(|_| Error::Invalid("aggregate argument is not numeric")),
-    OwnedDatum::Float8(value) => value
-      .to_string()
-      .parse()
+    OwnedDatum::Float8(value) => BigDecimal::try_from(*value)
       .map_err(|_| Error::Invalid("aggregate argument is not numeric")),
     _ => Err(Error::Invalid("aggregate argument is not numeric")),
   }
@@ -442,7 +436,7 @@ fn sum_feed(
         let exact = numeric_of(value)?;
         return match mode {
           SumMode::Float => {
-            *float += exact.to_string().parse().unwrap_or(0.0);
+            *float += exact.to_f64().unwrap_or(0.0);
             Ok(())
           }
           SumMode::Numeric => {
@@ -485,7 +479,7 @@ fn sum_feed(
 fn sum_f64(int: i128, dec: Option<&BigDecimal>, float: f64, mode: SumMode) -> f64 {
   match mode {
     SumMode::Int => int as f64,
-    SumMode::Numeric => dec.and_then(|d| d.to_string().parse().ok()).unwrap_or(0.0),
+    SumMode::Numeric => dec.and_then(|d| d.to_f64()).unwrap_or(0.0),
     SumMode::Float => float,
   }
 }

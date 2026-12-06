@@ -265,3 +265,53 @@ fn external_sort_merges_many_multi_block_runs() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn scratch_owner_identity_rebuilds_across_plan_allocation() -> TestResult {
+  use anydb_exec::{EvalScratch, SlotValue, eval_expr_with};
+  use anydb_expr::{ExprId, ExprNode};
+  use anydb_plan::{BoundValue, ExprTy, PlanIr, Slot};
+  use std::cell::RefCell;
+
+  fn literal_plan(text: &str) -> PlanIr {
+    let mut plan = PlanIr::new();
+    plan.slot_li.push(Slot::Literal(BoundValue::Text(text.to_owned())));
+    plan.expr_node_li.push(ExprNode::Param(0));
+    plan.expr_ty_li.push(ExprTy {
+      sql_type: SqlType::Text,
+      nullable: false,
+    });
+    plan
+  }
+
+  let scratch = {
+    let first = literal_plan("alpha");
+    let first_ref = PlanIr::as_ref(&first);
+    let scratch = Rc::new(RefCell::new(EvalScratch::new(&first_ref)));
+    let slot = SlotValue {
+      scratch: Some(Rc::clone(&scratch)),
+      plan_seq: 1,
+      ..SlotValue::default()
+    };
+    let mut scratch_mut = scratch.borrow_mut();
+    let value = eval_expr_with(&first_ref, ExprId(0), &[], &slot, &mut scratch_mut)?;
+    assert_eq!(value, OwnedDatum::Text("alpha".into()));
+    drop(scratch_mut);
+    scratch
+  };
+
+  // The first arena is gone, so the allocator may hand its address to the
+  // second plan. The monotonic owner sequence, not the heap pointer, decides
+  // whether the cached literal table is still valid.
+  let second = literal_plan("bravo");
+  let second_ref = PlanIr::as_ref(&second);
+  let slot = SlotValue {
+    scratch: Some(Rc::clone(&scratch)),
+    plan_seq: 2,
+    ..SlotValue::default()
+  };
+  let mut scratch_mut = scratch.borrow_mut();
+  let value = eval_expr_with(&second_ref, ExprId(0), &[], &slot, &mut scratch_mut)?;
+  assert_eq!(value, OwnedDatum::Text("bravo".into()));
+  Ok(())
+}

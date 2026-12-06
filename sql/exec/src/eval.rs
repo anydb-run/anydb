@@ -5,7 +5,7 @@
 //! into a parameter lane, so the shared scalar kernel can evaluate the rest of
 //! the expression without knowing about aggregates, windows or subqueries.
 
-use core::{cell::RefCell, fmt, future::Future, hash::Hasher, str::FromStr};
+use core::{cell::RefCell, fmt, future::Future, str::FromStr};
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{
@@ -20,7 +20,7 @@ use anydb_plugin_spi::{
 };
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 use smallvec::SmallVec;
 
 use crate::{

@@ -89,6 +89,8 @@ pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> 
   leaf: Rc<RefCell<L>>,
   /// Reusable evaluation buffers shared by every expression of this plan.
   scratch: Rc<RefCell<EvalScratch>>,
+  /// Monotonic identity of this plan's scratch, immune to heap reuse.
+  plan_seq: u64,
   /// Subquery results shared by every expression of this plan.
   subquery_shared: SubqueryCell,
   /// Enclosing rows shared by a rebuilt correlated subplan.
@@ -117,7 +119,9 @@ pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> 
   _dialect: PhantomData<D>,
 }
 
-/// Builds a literal table for one plan.
-fn scratch_of(plan: &PlanIr) -> Rc<RefCell<EvalScratch>> {
-  Rc::new(RefCell::new(EvalScratch::new(&PlanIr::as_ref(plan))))
+/// Builds a literal table together with a fresh monotonic plan identity.
+fn scratch_of(plan: &PlanIr) -> (Rc<RefCell<EvalScratch>>, u64) {
+  let plan_seq = next_plan_seq();
+  let scratch = EvalScratch::with_owner(&PlanIr::as_ref(plan), plan_seq);
+  (Rc::new(RefCell::new(scratch)), plan_seq)
 }

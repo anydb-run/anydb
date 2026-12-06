@@ -15,7 +15,7 @@ impl InsertExec {
       store: Box::new(store),
       txn,
       input,
-      cfg,
+      cfg: Box::new(cfg),
       conflict: None,
       conflict_target: None,
       returning: None,
@@ -51,7 +51,7 @@ impl InsertExec {
 
   /// Attaches the row-security `WITH CHECK` predicate of the target table.
   pub fn with_check(mut self, check: Predicate) -> Self {
-    self.check = Some(check);
+    self.check = Some(Box::new(check));
     self
   }
 

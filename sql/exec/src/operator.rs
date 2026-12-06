@@ -35,7 +35,7 @@ use crate::{
     AggSpec, AggregateExec, GroupState, feed_group_row, finalize_group_agg, new_group_state,
   },
   analyze::AnalyzeExec,
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_rows},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, take_row_slice},
   context::ExecContext,
   dml::{DeleteExec, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},
@@ -54,6 +54,8 @@ include!("operator/distinct.rs");
 include!("operator/sort.rs");
 
 include!("operator/hash_join.rs");
+
+include!("operator/hash_join_grace.rs");
 
 include!("operator/merge_join.rs");
 
