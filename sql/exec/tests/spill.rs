@@ -10,8 +10,8 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn chunk(rows: &[(i64, &str)]) -> Result<DataChunk, Box<dyn error::Error>> {
-  let row_li = rows
+fn chunk(item_li: &[(i64, &str)]) -> Result<DataChunk, Box<dyn error::Error>> {
+  let row_li = item_li
     .iter()
     .map(|(id, name)| vec![OwnedDatum::Int8(*id), OwnedDatum::Text((*name).into())])
     .collect();
@@ -150,6 +150,27 @@ fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
       chunk.is_some(),
       "a corrupt filter must degrade to a full scan"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn zero_column_rows_roundtrip() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
+    let data = DataChunk::from_row_li(Vec::new(), vec![Vec::new(), Vec::new()])?;
+    let id = manager
+      .write_run(0, &data, RunFilterKind::None, &mut ctx)
+      .await?;
+    let chunk = manager
+      .read_run(id, &[], None, &mut ctx)
+      .await?
+      .ok_or("run is missing")?;
+    assert_eq!(chunk.row_len(), 2);
+    assert!(chunk.row_slice().iter().all(Vec::is_empty));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

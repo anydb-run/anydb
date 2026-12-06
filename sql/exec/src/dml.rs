@@ -21,13 +21,13 @@ use crate::{
   expr::{Predicate, ScalarExpr, as_bool},
   operator::{ExecutorMeta, PhysExec, collect_all_async},
   runtime_filter::canonical_encode,
-  scan::{encode_pk_handle_for_col_li, pk_col_li},
+  scan::{datum_to_i64, encode_pk_handle_for_col_li, pk_col_li, project_row},
 };
 
-include!("dml/part_1.rs");
+include!("dml/autoid.rs");
 
-include!("dml/part_2.rs");
+include!("dml/insert.rs");
 
-include!("dml/part_3.rs");
+include!("dml/update.rs");
 
-include!("dml/part_4.rs");
+include!("dml/merge.rs");

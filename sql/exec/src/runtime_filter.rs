@@ -144,7 +144,9 @@ fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option
         out.push_slice(&bits.to_be_bytes());
       }
     }
-    OwnedDatum::Oid(value) => out.push_slice(&value.to_be_bytes()),
+    // `oid` compares numerically with every integer width, so it must share the
+    // numeric hash domain instead of its own byte layout.
+    OwnedDatum::Oid(value) => encode_number(out, f64::from(*value)),
     OwnedDatum::Jsonb(raw) => {
       if let Some(doc) = JsonbRef::from_bytes(raw) {
         encode_canonical_jsonb_ref(doc, out);
@@ -420,7 +422,8 @@ pub fn probe_blob(blob: &[u8], hash: u64) -> Option<bool> {
       let seed = read_u64(rest, 0)?;
       let block_n = read_u32(rest, 8)?;
       let len = read_u32(rest, 12)? as usize;
-      let data = rest.get(16..16 + len)?;
+      let end = 16usize.checked_add(len)?;
+      let data = rest.get(16..end)?;
       let filter = FastLocalBloomRef::from_parts(seed, block_n, data).ok()?;
       Some(filter.contains(hash))
     }
@@ -430,7 +433,8 @@ pub fn probe_blob(blob: &[u8], hash: u64) -> Option<bool> {
       let seg_len = read_u32(rest, 12)?;
       let seg_count_len = read_u32(rest, 16)?;
       let len = read_u32(rest, 20)? as usize;
-      let data = rest.get(24..24 + len)?;
+      let end = 24usize.checked_add(len)?;
+      let data = rest.get(24..end)?;
       let filter = Bf8Ref::from_parts(n, seed, seg_len, seg_count_len, data).ok()?;
       Some(filter.contains(hash))
     }
@@ -448,7 +452,8 @@ pub fn probe_range_blob(blob: &[u8], key: &[u8]) -> Option<bool> {
   let seed = read_u64(rest, 1)?;
   let block_n = read_u32(rest, 9)?;
   let len = read_u32(rest, 13)? as usize;
-  let data = rest.get(17..17 + len)?;
+  let end = 17usize.checked_add(len)?;
+  let data = rest.get(17..end)?;
   let digest = RangeDigestRef::from_parts(seed, block_n, max_len, data).ok()?;
   Some(digest.contains_prefix(key))
 }

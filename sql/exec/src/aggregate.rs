@@ -15,7 +15,7 @@ use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use bigdecimal::{BigDecimal, RoundingMode};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashSet};
 use smallvec::SmallVec;
 
 use crate::{
@@ -25,12 +25,15 @@ use crate::{
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, collect_all_async, encode_row_key_into_small, next_boxed},
+  spill::{MemSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 
-include!("aggregate/part_1.rs");
+include!("aggregate/state.rs");
 
-include!("aggregate/part_2.rs");
+include!("aggregate/finalize.rs");
 
-include!("aggregate/part_3.rs");
+include!("aggregate/partial.rs");
 
-include!("aggregate/part_4.rs");
+include!("aggregate/hash.rs");
+
+include!("aggregate/spill.rs");

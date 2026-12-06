@@ -13,6 +13,7 @@ use anydb_plan::PlanIr;
 use anydb_sql_dialect::SqlDialect;
 use bigdecimal::BigDecimal;
 use jiff::Timestamp;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   context::ExecContext,
@@ -25,6 +26,6 @@ use crate::{
   runtime_filter::canonical_encode,
 };
 
-include!("expr/part_1.rs");
+include!("expr/scalar.rs");
 
-include!("expr/part_2.rs");
+include!("expr/text.rs");

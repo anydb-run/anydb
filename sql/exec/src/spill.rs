@@ -12,8 +12,9 @@
 //! is dropped, so a slow merge cannot lose its partitions to an idle tick.
 
 use core::{
-  cell::{Ref, RefCell, RefMut},
+  cell::{Cell, Ref, RefCell, RefMut},
   future::Future,
+  mem::take,
   str::{FromStr, from_utf8},
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
@@ -22,7 +23,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
 use anydb_fory::Frame;
 use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};
-use hio::fs::{read, remove_file, write_owned};
+use hio::fs::{open, read, remove_file, write_owned};
 use hio_buf::AlignedBuf;
 use ihash::HashMap;
 use jiff::Timestamp;
@@ -39,6 +40,10 @@ use crate::{
   },
 };
 
-include!("spill/part_1.rs");
+include!("spill/device.rs");
 
-include!("spill/part_2.rs");
+include!("spill/manager.rs");
+
+include!("spill/reader.rs");
+
+include!("spill/codec.rs");

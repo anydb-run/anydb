@@ -5,7 +5,7 @@
 //! into a parameter lane, so the shared scalar kernel can evaluate the rest of
 //! the expression without knowing about aggregates, windows or subqueries.
 
-use core::{cell::RefCell, fmt, future::Future, str::FromStr};
+use core::{cell::RefCell, fmt, future::Future, hash::Hasher, str::FromStr};
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{
@@ -30,8 +30,8 @@ use crate::{
   error::{Error, Result},
 };
 
-include!("eval/part_1.rs");
+include!("eval/host.rs");
 
-include!("eval/part_2.rs");
+include!("eval/eval.rs");
 
-include!("eval/part_3.rs");
+include!("eval/entry.rs");

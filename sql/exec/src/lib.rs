@@ -68,12 +68,12 @@ pub use eval::{
 pub use expr::{Predicate, ScalarExpr, cmp_datum, datum_text};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
-  CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, ExecutorMeta,
-  FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec, MergeJoinExec,
-  OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec,
-  RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec, SingleRowExec,
-  SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, cmp_row,
-  collect_all_async, default_null_order,
+  CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
+  ExecutorMeta, FilterExec, HashJoinExec, JoinKind, LateralFactory, LateralJoinExec, LimitExec,
+  MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
+  ProjectExec, RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec,
+  SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
+  cmp_row, collect_all_async, default_null_order,
 };
 pub use runtime_filter::{
   MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,
@@ -87,7 +87,7 @@ pub use scan::{
 };
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
-  SpillRun, decode_row_li, encode_row_li, sorted_key,
+  SpillRun, SpillRunReader, decode_row_li, encode_row_li, sorted_key,
 };
 pub use window::{
   FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, default_frame, validate_frame,

@@ -8,12 +8,7 @@
 //! it only moves the existing per-batch hand-off allocation, it does not add
 //! a second one.
 
-use std::{
-  collections::VecDeque,
-  mem::{replace, size_of},
-  rc::Rc,
-  time::Instant,
-};
+use std::{collections::VecDeque, mem::size_of, rc::Rc, time::Instant};
 
 use anydb_base::{
   ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, SqlDecimal, SqlType,
@@ -36,7 +31,7 @@ use ihash::{HashMap, HashSet};
 use jiff::Timestamp;
 
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_rows},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
@@ -44,14 +39,14 @@ use crate::{
   operator::{ExecutorMeta, PullFut},
 };
 
-include!("scan/part_1.rs");
+include!("scan/exec.rs");
 
-include!("scan/part_2.rs");
+include!("scan/point_get.rs");
 
 include!("scan/pk.rs");
 
 include!("scan/lookup.rs");
 
-include!("scan/part_3.rs");
+include!("scan/sample.rs");
 
-include!("scan/part_4.rs");
+include!("scan/table.rs");

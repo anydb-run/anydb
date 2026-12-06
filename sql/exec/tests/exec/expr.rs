@@ -1,0 +1,267 @@
+#[test]
+fn descending_default_null_order_places_nulls_first() {
+  let key = [SortKeySpec {
+    col: 0,
+    dir: SortDir::Desc,
+    null_order: NullOrder::Default,
+  }];
+  assert_eq!(
+    cmp_row(&[OwnedDatum::Null], &[OwnedDatum::Int8(1)], &key),
+    Ordering::Less
+  );
+}
+
+#[test]
+fn cross_width_integer_comparison_is_exact() {
+  assert_eq!(
+    cmp_datum(&OwnedDatum::Int2(-1), &OwnedDatum::Uint4(1)),
+    Ordering::Less
+  );
+  assert_eq!(
+    cmp_datum(&OwnedDatum::Uint8(u64::MAX), &OwnedDatum::Int8(i64::MAX)),
+    Ordering::Greater
+  );
+  assert_eq!(
+    cmp_datum(&OwnedDatum::Uint1(0), &OwnedDatum::Int8(-1)),
+    Ordering::Greater
+  );
+}
+
+fn jsonb(raw: &str) -> OwnedDatum {
+  OwnedDatum::Jsonb(JsonbDoc::from_json_str(raw).expect("jsonb").into_bytes())
+}
+
+fn jsonb_text(value: &OwnedDatum) -> String {
+  let OwnedDatum::Jsonb(raw) = value else {
+    panic!("expected jsonb");
+  };
+  JsonbDoc::from_raw_bytes(raw.clone())
+    .expect("jsonb")
+    .to_json_string()
+}
+
+#[test]
+fn jsonb_scalar_comparison_is_typed() {
+  let pair_li = [
+    ("1", "2"),
+    (r#""a""#, r#""b""#),
+    ("false", "true"),
+    ("9007199254740992", "9007199254740993"),
+  ];
+  for (left, right) in pair_li {
+    assert_eq!(cmp_datum(&jsonb(left), &jsonb(right)), Ordering::Less);
+    assert_eq!(cmp_datum(&jsonb(right), &jsonb(left)), Ordering::Greater);
+    assert_eq!(cmp_datum(&jsonb(left), &jsonb(left)), Ordering::Equal);
+  }
+}
+
+#[test]
+fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li = [
+      "true",
+      r#""b""#,
+      "9007199254740993",
+      "false",
+      r#""a""#,
+      "1",
+      "9007199254740992",
+      "2",
+    ];
+    let input = value_exec(
+      vec![SqlType::Jsonb],
+      row_li.iter().map(|raw| vec![jsonb(raw)]).collect(),
+    );
+    let mut sorted = PhysExec::Sort(
+      SortedExec::new(
+        input,
+        vec![SqlType::Jsonb],
+        vec![SortKeySpec {
+          col: 0,
+          dir: SortDir::Asc,
+          null_order: NullOrder::Last,
+        }],
+      )
+      .with_work_mem(1),
+    );
+    let out_li = collect(&mut sorted).await?;
+    let got_li: Vec<String> = out_li.iter().map(|row| jsonb_text(&row[0])).collect();
+    assert_eq!(
+      got_li,
+      vec![
+        r#""a""#,
+        r#""b""#,
+        "1",
+        "2",
+        "9007199254740992",
+        "9007199254740993",
+        "false",
+        "true",
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn dag_default_backfill_and_decimal_conversion() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let field_li = vec![anydb_kv::field_type(SqlType::Int8)];
+    let out_ty = vec![SqlType::Int8, SqlType::Text];
+    let mut raw = Vec::new();
+    datum_encode(7, &mut raw)?;
+    let response = tipb::SelectResponse {
+      encode_type: tipb::EncodeType::TypeDefault as i32,
+      chunk_li: vec![tipb::Chunk {
+        row_data: raw,
+        row_meta_li: Vec::new(),
+      }],
+      ..Default::default()
+    };
+    let row_li = decode_response_with_default(
+      &response.encode_to_vec(),
+      &field_li,
+      &out_ty,
+      &[None, Some(OwnedDatum::Text("default".into()))],
+    )?;
+    assert_eq!(
+      row_li,
+      vec![vec![
+        OwnedDatum::Int8(7),
+        OwnedDatum::Text("default".into())
+      ]]
+    );
+
+    let field_li = vec![anydb_kv::field_type(SqlType::Numeric)];
+    let mut raw = Vec::new();
+    anydb_tuple::encode_key(&KeyDatum::Decimal(&[2, 1, 0x81, 0x05]), &mut raw)?;
+    let response = tipb::SelectResponse {
+      encode_type: tipb::EncodeType::TypeDefault as i32,
+      chunk_li: vec![tipb::Chunk {
+        row_data: raw,
+        row_meta_li: Vec::new(),
+      }],
+      ..Default::default()
+    };
+    let row_li = decode_response(&response.encode_to_vec(), &field_li, &[SqlType::Numeric])?;
+    let OwnedDatum::Numeric(value) = &row_li[0][0] else {
+      return Err("expected numeric".into());
+    };
+    assert_eq!(value.to_string(), "1.5");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hash_join_anti_null_aware_ignores_null_probe_with_nonempty_build() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8], vec![int(&[2])]),
+      value_exec(vec![SqlType::Int8], vec![vec![OwnedDatum::Null]]),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      vec![SqlType::Int8],
+    );
+    let mut exec = PhysExec::HashJoin(exec);
+    assert!(collect(&mut exec).await?.is_empty());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hash_join_matches_cross_width_integer_keys() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8], vec![int(&[1])]),
+      value_exec(vec![SqlType::Uint4], vec![vec![OwnedDatum::Uint4(1)]]),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Uint4],
+    );
+    let mut exec = PhysExec::HashJoin(exec);
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0], vec![OwnedDatum::Uint4(1), OwnedDatum::Int8(1)]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+fn decode_decimal_text(raw: &[u8]) -> Result<String, Box<dyn error::Error>> {
+  let field_li = vec![anydb_kv::field_type(SqlType::Numeric)];
+  let mut data = Vec::new();
+  anydb_tuple::encode_key(&KeyDatum::Decimal(raw), &mut data)?;
+  let response = tipb::SelectResponse {
+    encode_type: tipb::EncodeType::TypeDefault as i32,
+    chunk_li: vec![tipb::Chunk {
+      row_data: data,
+      row_meta_li: Vec::new(),
+    }],
+    ..Default::default()
+  };
+  let row_li = decode_response(&response.encode_to_vec(), &field_li, &[SqlType::Numeric])?;
+  let OwnedDatum::Numeric(value) = &row_li[0][0] else {
+    return Err("expected numeric".into());
+  };
+  Ok(value.to_string())
+}
+
+#[test]
+fn negative_my_decimal_decodes_exactly() -> TestResult {
+  assert_eq!(decode_decimal_text(&[1, 0, 0x7E])?, "-1");
+  assert_eq!(decode_decimal_text(&[2, 1, 0x7E, 0xFA])?, "-1.5");
+  Ok(())
+}
+
+#[test]
+fn col_offset_right_side_filter_evaluates_without_plan_mutation() -> TestResult {
+  let pred = Predicate::Eq(
+    ScalarExpr::col_offset(ScalarExpr::Col(3), 2),
+    ScalarExpr::Const(OwnedDatum::Int8(42)),
+  );
+  assert!(pred.holds(&[OwnedDatum::Int8(10), OwnedDatum::Int8(42)])?);
+  assert!(!pred.holds(&[OwnedDatum::Int8(10), OwnedDatum::Int8(99)])?);
+  Ok(())
+}
+
+#[test]
+fn external_sort_merges_many_multi_block_runs() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = value_exec(
+      vec![SqlType::Int8],
+      (0..3_000i64)
+        .rev()
+        .map(|value| vec![OwnedDatum::Int8(value)])
+        .collect(),
+    );
+    let mut exec = PhysExec::Sort(
+      SortedExec::new(
+        input,
+        vec![SqlType::Int8],
+        vec![SortKeySpec {
+          col: 0,
+          dir: SortDir::Asc,
+          null_order: NullOrder::Last,
+        }],
+      )
+      .with_work_mem(64),
+    );
+    let row_li = collect(&mut exec).await?;
+    let expected: Vec<DataRow> = (0..3_000i64)
+      .map(|value| vec![OwnedDatum::Int8(value)])
+      .collect();
+    assert_eq!(row_li, expected);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

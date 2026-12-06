@@ -34,6 +34,6 @@ use crate::{
   runtime_filter::canonical_encode,
 };
 
-include!("analyze/part_1.rs");
+include!("analyze/sketch.rs");
 
-include!("analyze/part_2.rs");
+include!("analyze/decode.rs");
