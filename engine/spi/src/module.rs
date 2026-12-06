@@ -1,7 +1,6 @@
 //! Compile-time engine registration trait for `app/embed` and `app/srv`.
 
-use anydb_base::{EngineKind, KeyspaceLayout};
-use hipstr::LocalHipStr;
+use anydb_base::EngineKind;
 
 #[cfg(feature = "server")]
 use crate::server::ProtocolServerSpi;
@@ -30,10 +29,4 @@ pub trait EngineModuleSpi {
   /// Per-core protocol server driven by the generic network layer.
   #[cfg(feature = "server")]
   type Server: ProtocolServerSpi;
-
-  /// Resolves the engine's isolated API v2 keyspace name from `layout`.
-  #[inline]
-  fn keyspace_name(layout: &KeyspaceLayout) -> LocalHipStr<'static> {
-    layout.engine_name(Self::KIND)
-  }
 }

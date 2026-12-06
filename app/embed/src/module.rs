@@ -169,7 +169,11 @@ impl<const TAG: u8> ProtocolServerSpi for ModuleServer<TAG> {
     RunOutcome::Closed
   }
 
-  async fn resume(&self, _idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, Error> {
+  async fn resume(
+    &self,
+    _idle: ResumedConn<Self::Idle>,
+    _abort: AbortToken,
+  ) -> Result<Self::Conn, Error> {
     Err(Error::Protocol("engine protocol server is not wired yet"))
   }
 }

@@ -1,7 +1,7 @@
 //! Catalog-backed login routing and connection admission.
 
-use core::cell::RefCell;
-use std::rc::Rc;
+use core::{cell::RefCell, future::pending};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
@@ -17,8 +17,9 @@ use anydb_pg_err::{
 use anydb_pg_proto::{AuthLookup, PgResult, conn_limit_exceeded, pg_error};
 use hio::{
   Either,
-  chan::{MAsyncRx, MAsyncTx, OneshotTx, TrySendErr, mpmc, oneshot},
-  select,
+  chan::{MAsyncRx, MAsyncTx, OneshotRx, OneshotTx, TrySendErr, mpmc, oneshot},
+  select, spawn_local,
+  time::sleep,
 };
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -458,8 +459,13 @@ impl EmbedAuthLookup {
     Ok(auth_lookup(tenant, database, role))
   }
 
-  async fn acquire_pg(&self, lookup: &AuthLookup, abort: &AbortToken) -> PgResult<ConnLease> {
-    if abort.is_aborted() {
+  async fn acquire_pg(
+    &self,
+    lookup: &AuthLookup,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ConnLease> {
+    if abort.is_aborted() || deadline_passed(timeout) {
       return Err(conn_limit_exceeded());
     }
     let identity = &lookup.identity;
@@ -468,7 +474,7 @@ impl EmbedAuthLookup {
     let role_id = identity.role_id;
     if let Some(tx) = &self.slot_tx {
       // Flush locally queued releases first so an incoming acquire cannot
-      // overtake a closed slot.
+      // overtake a closed slot. A cancelled flush keeps the pending entry.
       loop {
         let next = self.pending_release.borrow_mut().pop();
         let Some((rel_tenant, rel_db, rel_role)) = next else {
@@ -479,11 +485,15 @@ impl EmbedAuthLookup {
           db_id: rel_db,
           role_id: rel_role,
         };
-        if !send_slot_cmd(tx, rel_cmd, self.slot_stop_rx.as_ref()).await {
+        if !send_slot_cmd(tx, rel_cmd, self.slot_stop_rx.as_ref(), abort, timeout).await {
+          self
+            .pending_release
+            .borrow_mut()
+            .push((rel_tenant, rel_db, rel_role));
           return Err(conn_limit_exceeded());
         }
       }
-      let (reply_tx, reply_rx) = oneshot::channel::<bool>();
+      let (reply_tx, mut reply_rx) = oneshot::channel::<bool>();
       let cmd = SlotCmd::Acquire {
         tenant_id,
         db_id,
@@ -493,20 +503,33 @@ impl EmbedAuthLookup {
         role_cap: lookup.role_cap,
         reply: reply_tx,
       };
-      if !send_slot_cmd(tx, cmd, self.slot_stop_rx.as_ref()).await {
+      // Cancellation before the command is queued reserves no quota, so the
+      // caller can give up without compensating.
+      if !send_slot_cmd(tx, cmd, self.slot_stop_rx.as_ref(), abort, timeout).await {
         return Err(conn_limit_exceeded());
       }
-      let reply = match &self.slot_stop_rx {
-        Some(stop_rx) => match select(reply_rx, stop_rx.recv()).await {
-          Either::Left(res) => res.ok(),
-          Either::Right(_) => None,
-        },
-        None => reply_rx.await.ok(),
-      };
-      return match reply {
-        Some(true) => Ok(self.new_lease(identity)),
-        _ => Err(conn_limit_exceeded()),
-      };
+      // From here the coordinator may still admit the slot, so a cancellation
+      // hands `reply_rx` to a compensation task instead of dropping it.
+      let outcome = select(
+        cancel_wait(abort, self.slot_stop_rx.as_ref(), timeout),
+        &mut reply_rx,
+      )
+      .await;
+      match outcome {
+        Either::Left(()) => {
+          self.compensate_acquire(reply_rx, tenant_id, db_id, role_id);
+          return Err(conn_limit_exceeded());
+        }
+        Either::Right(Ok(true)) => {
+          let lease = self.new_lease(identity);
+          if abort.is_aborted() || deadline_passed(timeout) {
+            self.release_pg(lease);
+            return Err(conn_limit_exceeded());
+          }
+          return Ok(lease);
+        }
+        Either::Right(_) => return Err(conn_limit_exceeded()),
+      }
     }
     if !self.slot_state.borrow_mut().try_acquire(SlotAcquireReq {
       tenant_id,
@@ -521,26 +544,40 @@ impl EmbedAuthLookup {
     Ok(self.new_lease(identity))
   }
 
+  /// Watches an admission whose caller already gave up and returns the slot
+  /// the coordinator may still grant.
+  fn compensate_acquire(
+    &self,
+    reply_rx: OneshotRx<bool>,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    role_id: RoleId,
+  ) {
+    let Some(tx) = self.slot_tx.clone() else {
+      return;
+    };
+    let stop_rx = self.slot_stop_rx.clone();
+    let pending = Rc::clone(&self.pending_release);
+    spawn_local(async move {
+      let admitted = match stop_rx {
+        Some(stop_rx) => match select(reply_rx, stop_rx.recv()).await {
+          Either::Left(res) => res.ok(),
+          Either::Right(_) => None,
+        },
+        None => reply_rx.await.ok(),
+      };
+      if admitted == Some(true) {
+        queue_release(&tx, &pending, tenant_id, db_id, role_id);
+      }
+    });
+  }
+
   fn release_pg(&self, lease: ConnLease) {
     let tenant_id = lease.tenant_id();
     let db_id = lease.db_id();
     let role_id = lease.role_id();
     if let Some(tx) = &self.slot_tx {
-      // Push locally if the ring is transiently full so releases are never
-      // silently lost.
-      match tx.try_send(SlotCmd::Release {
-        tenant_id,
-        db_id,
-        role_id,
-      }) {
-        Ok(()) | Err(TrySendErr::Closed(_)) => {}
-        Err(TrySendErr::Full(_)) => {
-          self
-            .pending_release
-            .borrow_mut()
-            .push((tenant_id, db_id, role_id));
-        }
-      }
+      queue_release(tx, &self.pending_release, tenant_id, db_id, role_id);
       return;
     }
     self
@@ -565,10 +602,13 @@ impl EngineAuthSpi for EmbedAuthLookup {
   async fn acquire_conn_lease(
     &self,
     lookup: &Self::Lookup,
-    _timeout: TimeoutBudget,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<ConnLease, BaseError> {
-    self.acquire_pg(lookup, abort).await.map_err(diag_to_base)
+    self
+      .acquire_pg(lookup, timeout, abort)
+      .await
+      .map_err(diag_to_base)
   }
 
   async fn release_conn_lease(&self, lease: ConnLease) -> Result<(), BaseError> {
@@ -594,16 +634,77 @@ pub(crate) fn auth_diag(err: BaseError) -> Box<PgDiag> {
   }
 }
 
+/// Queues one slot release without blocking, falling back to the local backlog.
+fn queue_release(
+  tx: &SlotCoordinatorTx,
+  pending: &RefCell<Vec<PendingRelease>>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  role_id: RoleId,
+) {
+  match tx.try_send(SlotCmd::Release {
+    tenant_id,
+    db_id,
+    role_id,
+  }) {
+    Ok(()) | Err(TrySendErr::Closed(_)) => {}
+    Err(TrySendErr::Full(_)) => {
+      pending.borrow_mut().push((tenant_id, db_id, role_id));
+    }
+  }
+}
+
+/// Whether the budget already has no time left.
+fn deadline_passed(timeout: TimeoutBudget) -> bool {
+  timeout
+    .remaining_dur(Instant::now())
+    .is_some_and(|rem| rem.is_zero())
+}
+
+/// Resolves when the budget deadline elapses, or never when it has none.
+async fn deadline_wait(timeout: TimeoutBudget) {
+  match timeout.remaining_dur(Instant::now()) {
+    Some(rem) => sleep(rem).await,
+    None => pending().await,
+  }
+}
+
+/// Resolves when the coordinator stop channel closes, or never when absent.
+async fn stop_wait(stop_rx: Option<&MAsyncRx<mpmc::Null>>) {
+  match stop_rx {
+    Some(stop_rx) => {
+      let _ = stop_rx.recv().await;
+    }
+    None => pending().await,
+  }
+}
+
+/// Resolves on the first cancellation signal: abort, coordinator stop or timeout.
+async fn cancel_wait(
+  abort: &AbortToken,
+  stop_rx: Option<&MAsyncRx<mpmc::Null>>,
+  timeout: TimeoutBudget,
+) {
+  let _ = select(
+    abort.aborted(),
+    select(stop_wait(stop_rx), deadline_wait(timeout)),
+  )
+  .await;
+}
+
+/// Sends one coordinator command unless a cancellation signal wins first.
 async fn send_slot_cmd(
   tx: &SlotCoordinatorTx,
   cmd: SlotCmd,
   stop_rx: Option<&MAsyncRx<mpmc::Null>>,
+  abort: &AbortToken,
+  timeout: TimeoutBudget,
 ) -> bool {
-  match stop_rx {
-    Some(stop_rx) => matches!(
-      select(tx.send(cmd), stop_rx.recv()).await,
-      Either::Left(Ok(()))
-    ),
-    None => tx.send(cmd).await.is_ok(),
+  if abort.is_aborted() || deadline_passed(timeout) {
+    return false;
   }
+  matches!(
+    select(cancel_wait(abort, stop_rx, timeout), tx.send(cmd)).await,
+    Either::Right(Ok(()))
+  )
 }

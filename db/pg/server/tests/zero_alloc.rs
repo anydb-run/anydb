@@ -531,7 +531,11 @@ impl ProtocolServerSpi for InlineHandler {
     }))
   }
 
-  async fn resume(&self, idle: ResumedConn<Self::Idle>) -> Result<Self::Conn, BaseError> {
+  async fn resume(
+    &self,
+    idle: ResumedConn<Self::Idle>,
+    _abort: AbortToken,
+  ) -> Result<Self::Conn, BaseError> {
     Ok(InlineConn {
       io: idle.io,
       prefix: idle.rx_prefix,
