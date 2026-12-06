@@ -258,13 +258,6 @@ impl ColumnChunk {
     decode_fixed(self.kind, raw)
   }
 
-  /// Drops every row while keeping the allocation.
-  fn clear(&mut self) {
-    self.buf.clear();
-    self.null_map.clear();
-    self.row_len = 0;
-  }
-
   /// Sets the null bit for `row`, growing the bitmap if needed.
   fn set_null(&mut self, row: usize) {
     let word = row / WORD_BIT;
@@ -360,18 +353,6 @@ impl BatchChunk {
   /// Iterates over selected rows in ascending order.
   pub fn selected(&self) -> impl Iterator<Item = usize> + '_ {
     self.sel.iter(self.row_len)
-  }
-
-  /// Drops every row while keeping the allocations.
-  ///
-  /// The active-row selection returns to [`SelVec::All`] because it refers to
-  /// row indices that no longer exist.
-  pub fn clear(&mut self) {
-    for column in &mut self.col_li {
-      column.clear();
-    }
-    self.row_len = 0;
-    self.sel = SelVec::All;
   }
 }
 

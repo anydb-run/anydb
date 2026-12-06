@@ -525,7 +525,7 @@ fn multi_operand_query_keeps_operator_shape() {
 }
 
 #[test]
-fn concat_shift_uses_last_position_under_mixed_weight_tags() {
+fn concat_shift_uses_last_position_under_mixed_weight_tag() {
   // `'a'` packs position 2 with tag `D` and position 7 with tag `B`, so the
   // packed words are not numerically ordered; the ascending-position invariant
   // still makes the last word the maximum position.

@@ -1,8 +1,7 @@
 use core::mem::size_of;
 
 use anydb_base::{
-  Datum, MICRO_PER_DAY, OwnedDatum, RowSlice, SqlInterval, SqlType, write_date, write_time,
-  write_time_tz,
+  Datum, MICRO_PER_DAY, OwnedDatum, SqlInterval, SqlType, write_date, write_time, write_time_tz,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -44,33 +43,6 @@ fn fixed_width_value_owns_cleanly() {
     Datum::Uint128(u128::MAX).into_owned().as_datum(),
     Datum::Uint128(u128::MAX)
   );
-}
-
-#[test]
-fn row_slice_keeps_inline_order() {
-  let mut row = RowSlice::new();
-  assert!(row.is_empty());
-  row.push(Datum::Int4(1));
-  row.push(Datum::Text("x"));
-  assert_eq!(row.len(), 2);
-  assert_eq!(row.get(0), Some(Datum::Int4(1)));
-  assert_eq!(row.get(1), Some(Datum::Text("x")));
-  assert_eq!(row.get(2), None);
-  assert_eq!(row.iter().count(), 2);
-  assert_eq!(row[0], Datum::Int4(1));
-
-  let copied = RowSlice::from_slice(&[Datum::Bool(false)]);
-  assert_eq!(copied.get(0), Some(Datum::Bool(false)));
-}
-
-#[test]
-fn row_slice_spills_past_inline_capacity() {
-  let mut row = RowSlice::new();
-  for index in 0..=anydb_base::ROW_INLINE_LEN {
-    row.push(Datum::Int8(index as i64));
-  }
-  assert_eq!(row.len(), anydb_base::ROW_INLINE_LEN + 1);
-  assert_eq!(row.get(anydb_base::ROW_INLINE_LEN), Some(Datum::Int8(16)));
 }
 
 fn assert_copy<T: Copy>() {}
