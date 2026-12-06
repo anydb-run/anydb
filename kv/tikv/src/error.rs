@@ -12,6 +12,13 @@ use anydb_kv_proto::kvrpcpb::LockInfo;
 use anydb_tuple::Error as TupleError;
 use thiserror::Error;
 
+/// gRPC status `CANCELLED`.
+const GRPC_STATUS_CANCELLED: i32 = 1;
+/// gRPC status `DEADLINE_EXCEEDED`.
+const GRPC_STATUS_DEADLINE_EXCEEDED: i32 = 4;
+/// gRPC status `UNAVAILABLE`.
+const GRPC_STATUS_UNAVAILABLE: i32 = 14;
+
 /// A lock held by another transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedKey {
@@ -166,7 +173,9 @@ impl KvError {
       | Self::RegionError(_)
       | Self::DataNotReady => true,
       Self::Flow(inner) => inner.is_retryable(),
-      Self::Grpc(inner) => inner.is_retryable(),
+      // An expired deadline needs a renewed budget; replaying it would only
+      // consume the remaining budget without making progress.
+      Self::Grpc(inner) => !inner.is_timeout() && inner.is_retryable(),
       Self::Timeout(_)
       | Self::Tuple(_)
       | Self::InvalidKeyspace(_)
@@ -182,7 +191,13 @@ impl KvError {
     match self {
       Self::Timeout(kind) => Some(*kind),
       Self::Flow(inner) => inner.timeout_kind(),
-      Self::Grpc(GrpcError::Timeout(kind)) => Some(*kind),
+      // A `DEADLINE_EXCEEDED` status carries no `TimeoutKind`, but it is still
+      // an expired statement deadline: reporting it keeps `PdClient::call`
+      // from re-following the leader on an exhausted budget.
+      Self::Grpc(inner) if inner.is_timeout() => match inner {
+        GrpcError::Timeout(kind) => Some(*kind),
+        _ => Some(TimeoutKind::Statement),
+      },
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
     }
@@ -208,11 +223,19 @@ impl From<KvError> for BaseError {
         // Keep the underlying `ErrorKind` instead of flattening it into an
         // opaque message.
         GrpcError::Io(inner) => Self::Io(io::Error::from(inner)),
-        GrpcError::Closed | GrpcError::Unavailable => Self::Protocol("grpc peer unavailable"),
-        // A `DEADLINE_EXCEEDED` status carries no `TimeoutKind`; the statement
-        // deadline keeps its exact `57014` SQLSTATE.
-        other if other.is_timeout() => Self::Timeout(TimeoutKind::Statement),
-        _ => Self::Protocol("grpc transport failure"),
+        GrpcError::Closed => Self::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+        GrpcError::Unavailable => Self::Io(io::Error::from(io::ErrorKind::ConnectionAborted)),
+        GrpcError::Status(status) => match status.code {
+          GRPC_STATUS_CANCELLED => Self::Canceled,
+          // An expired statement deadline keeps its exact `57014` SQLSTATE.
+          GRPC_STATUS_DEADLINE_EXCEEDED => Self::Timeout(TimeoutKind::Statement),
+          GRPC_STATUS_UNAVAILABLE => Self::Io(io::Error::from(io::ErrorKind::ConnectionAborted)),
+          _ => Self::Internal("grpc status"),
+        },
+        // Only a malformed frame or codec failure is a protocol violation.
+        GrpcError::Protocol(_) | GrpcError::Encode(_) | GrpcError::Decode(_) => {
+          Self::Protocol("grpc transport failure")
+        }
       },
       KvError::Flow(inner) => inner.into(),
       KvError::Tuple(inner) => inner.into(),

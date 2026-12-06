@@ -3,25 +3,21 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_flow::{RetryBackoff, RetryCfg, RetryClass};
-use anydb_grpc::GrpcError;
-use anydb_kv_proto::{coprocessor, errorpb, kvrpcpb, path, tikvpb};
-use hio::time::sleep;
+use anydb_flow::RetryClass;
+use anydb_kv_proto::{errorpb, kvrpcpb, tikvpb};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use super::{
   REGION_WARM_MAX, RegionKeyMap, RegionMutationMap, TiKvClient, clamp_region_end,
-  copr::StoreBatchEntry,
   retry::{
     RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
   },
 };
 use crate::{
-  backend::{CoprReq, Route},
+  backend::Route,
   error::{KvError, KvResult},
   region::RegionMeta,
-  transport::is_conn_gone,
   txn::{MutOp, MutationEntry, ReadMode},
 };
 
@@ -238,137 +234,6 @@ impl TiKvClient {
     .await
   }
 
-  /// Retries one coprocessor call across transient region errors.
-  ///
-  /// `NotLeader` and `EpochNotMatch` update the cache inline, and the retry is
-  /// re-routed to the new store without a PD round trip.
-  pub(super) async fn retry_copr(
-    &self,
-    meta: &RegionMeta,
-    call: &coprocessor::Request,
-    route: ReadRoute,
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<(coprocessor::Response, RegionMeta)> {
-    let cfg = RetryCfg::default();
-    let backoff = RetryBackoff::new(cfg);
-    let request_start = call
-      .range_li
-      .first()
-      .map_or_else(Vec::new, |range| range.start.clone());
-    let mut current = meta.clone();
-    let mut attempt = 0u32;
-    let mut skipped_bucket = false;
-    let mut mode = route.mode;
-    let _ = now;
-    loop {
-      // A split may have moved `request_start` out of the region we were
-      // routed to. Report the updated metadata so the caller advances its
-      // cursor instead of silently dropping the right half of the range.
-      if !current.contains(&request_start) {
-        return Ok((coprocessor::Response::default(), current));
-      }
-      let at = Instant::now();
-      // Rebuild the routing context from the current metadata so an inline
-      // recovery (leader, epoch or bucket change) reaches the retried call.
-      let mut request = call.clone();
-      // Clamp the range to the current region: a split between attempts can
-      // shrink it, and an over-wide range would be rejected by the sibling.
-      if let Some(range) = request.range_li.first_mut()
-        && !current.end_key.is_empty()
-        && (range.end.is_empty() || current.end_key.as_slice() < range.end.as_slice())
-      {
-        range.end = current.end_key.clone();
-      }
-      let mut route_cfg = ReadRoute::read(mode, route.read_ts);
-      route_cfg.is_retry_request = attempt != 0 || skipped_bucket;
-      let mut ctx = self.context(&current, budget, at, route_cfg)?;
-      let target_store_id = ctx.peer.map_or(current.store_id, |peer| peer.store_id);
-      let conn = self.transport.store_conn(target_store_id).await?;
-      // The rebuilt context must keep the caller's metrics label and routing
-      // hints; otherwise every retry would fall back to "external" and lose
-      // the follower-read / cache hints set by the coprocessor caller.
-      carry_copr_route(&mut ctx, call.context.as_ref());
-      request.context = Some(ctx);
-      let resp: coprocessor::Response = match conn
-        .channel
-        .unary(path::tikv::COPROCESSOR, &request, budget, at)
-        .await
-      {
-        Ok(resp) => resp,
-        Err(error) => {
-          if is_conn_gone(&error) {
-            self.transport.evict_store(target_store_id);
-          }
-          let retryable = matches!(
-            error,
-            GrpcError::Closed | GrpcError::Unavailable | GrpcError::Io(_)
-          );
-          if retryable && attempt + 1 < cfg.max_attempt {
-            attempt = attempt.saturating_add(1);
-            if let Some(delay) = backoff.delay(
-              RetryClass::TransientIo,
-              attempt,
-              budget.remaining_dur(Instant::now()),
-            ) {
-              sleep(delay).await;
-              continue;
-            }
-          }
-          return Err(error.into());
-        }
-      };
-      if let Some(error) = resp.region_error.as_ref() {
-        let class = Self::classify_region_error(error);
-        let mapped = self.region_error(&current, error.clone());
-        if class == RetryClass::DataIsNotReady && mode != ReadMode::Leader {
-          // A follower that has not applied the read timestamp is retried on
-          // the leader instead of backing off.
-          mode = ReadMode::Leader;
-          continue;
-        }
-        if !class.is_retryable() {
-          return Err(mapped);
-        }
-        attempt = attempt.saturating_add(1);
-        if attempt >= cfg.max_attempt {
-          return Err(mapped);
-        }
-        let Some(delay) = backoff.delay(class, attempt, budget.remaining_dur(Instant::now()))
-        else {
-          return Err(mapped);
-        };
-        sleep(delay).await;
-        // Resolve by the key actually requested, never by `meta.start_key`: the
-        // target key may have moved to the right half of a split region.
-        let cached = {
-          let cache = self.transport.cache().borrow();
-          cache
-            .by_id(current.id)
-            .filter(|meta| meta.contains(&request_start))
-            .or_else(|| cache.find(&request_start))
-        };
-        current = match cached {
-          Some(next) => (*next).clone(),
-          None => (*self.region_for_async(&request_start).await?).clone(),
-        };
-        continue;
-      }
-      if resp.other_error.contains("Request range exceeds bound") {
-        // The bucket boundaries are stale; drop them and retry bucket-less
-        // exactly once so a persistent server error cannot spin forever.
-        if !skipped_bucket {
-          skipped_bucket = true;
-          self.transport.cache().borrow_mut().clear_bucket(current.id);
-          current.bucket = None;
-          continue;
-        }
-        return Err(KvError::Coprocessor("tikv rejected the request range"));
-      }
-      return Ok((resp, current));
-    }
-  }
-
   /// Groups physical keys by their region.
   pub(super) fn group_by_region(&self, key_li: &[Vec<u8>]) -> KvResult<RegionKeyMap> {
     let cache = self.transport.cache().borrow();
@@ -475,28 +340,59 @@ impl TiKvClient {
     };
     let mut out = Vec::new();
     for (meta, begin, end) in split_li {
-      // Large regions are split at their bucket boundaries so each coprocessor
-      // task stays small and can be scheduled independently.
-      match meta.bucket.as_ref() {
-        Some(bucket) if !bucket.key_li.is_empty() => {
-          for (start, end) in bucket.sub_range_li(&begin, &end) {
-            out.push(Route {
-              start,
-              end,
-              region_id: meta.id,
-              store_id: meta.store_id,
-            });
-          }
-        }
-        _ => out.push(Route {
-          start: begin,
+      push_routes(&mut out, &meta, begin, end);
+    }
+    out
+  }
+
+  /// Routes the contiguous resident prefix of `[start, end)`.
+  pub(super) fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    let cache = self.transport.cache().borrow();
+    let mut out = Vec::new();
+    for (meta, begin, end) in cache.split_range_prefix(start, end, max_region) {
+      push_routes(&mut out, &meta, begin, end);
+    }
+    out
+  }
+
+  /// Routes the contiguous resident suffix of `[lower, upper)` in descending
+  /// region order.
+  pub(super) fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    let cache = self.transport.cache().borrow();
+    let mut out = Vec::new();
+    for (meta, begin, end) in cache.split_range_suffix(lower, upper, max_region) {
+      let mark = out.len();
+      push_routes(&mut out, &meta, begin, end);
+      // The suffix is consumed from the highest key downward, so each region's
+      // bucket pieces must be reversed too.
+      out[mark..].reverse();
+    }
+    out
+  }
+}
+
+/// Appends the routes of one region piece, split at its bucket boundaries.
+///
+/// Large regions are split at their bucket boundaries so each coprocessor task
+/// stays small and can be scheduled independently.
+fn push_routes(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
+  match meta.bucket.as_ref() {
+    Some(bucket) if !bucket.key_li.is_empty() => {
+      for (start, end) in bucket.sub_range_li(&begin, &end) {
+        out.push(Route {
+          start,
           end,
           region_id: meta.id,
           store_id: meta.store_id,
-        }),
+        });
       }
     }
-    out
+    _ => out.push(Route {
+      start: begin,
+      end,
+      region_id: meta.id,
+      store_id: meta.store_id,
+    }),
   }
 }
 
@@ -633,17 +529,6 @@ pub(super) fn pick_resolve_lock(
   }
 }
 
-/// Carries the caller's label and routing hints onto a rebuilt context.
-#[doc(hidden)]
-pub(crate) fn carry_copr_route(target: &mut kvrpcpb::Context, base: Option<&kvrpcpb::Context>) {
-  let Some(base) = base else {
-    return;
-  };
-  target.request_source.clone_from(&base.request_source);
-  target.busy_threshold_ms = base.busy_threshold_ms;
-  target.not_fill_cache = base.not_fill_cache;
-}
-
 /// Clones a routing context and applies the request's metrics label.
 pub(super) fn with_source(ctx: &kvrpcpb::Context, source: Option<&str>) -> kvrpcpb::Context {
   let mut ctx = ctx.clone();
@@ -713,85 +598,5 @@ impl TiKvClient {
       cursor = piece_end;
     }
     Ok(piece_li)
-  }
-
-  /// Executes one per-store batch request over the store pool with eviction on close.
-  ///
-  /// Task 0 travels in the main request (`context` + `range_li`) and tasks
-  /// `1..N` in `task_li`, matching the TiDB wire shape; an empty main range
-  /// would make TiKV acquire a redundant snapshot and run an empty DAG.
-  pub(super) async fn exec_one_store_batch(
-    &self,
-    store_id: u64,
-    entry_li: Vec<StoreBatchEntry>,
-    req: &CoprReq,
-    route: ReadRoute,
-  ) -> (u64, Vec<StoreBatchEntry>, KvResult<coprocessor::Response>) {
-    let Some((head_meta, head_peer, head_range, _)) = entry_li.first() else {
-      return (store_id, entry_li, Ok(coprocessor::Response::default()));
-    };
-    let task_li: Vec<coprocessor::StoreBatchTask> = entry_li
-      .iter()
-      .enumerate()
-      .skip(1)
-      .map(
-        |(index, (task_meta, peer, range, _))| coprocessor::StoreBatchTask {
-          region_id: task_meta.id,
-          region_epoch: Some(task_meta.epoch),
-          peer: *peer,
-          range_li: vec![range.clone()],
-          task_id: u64::try_from(index).unwrap_or(u64::MAX),
-        },
-      )
-      .collect();
-    let window = self.window(store_id);
-    let at = Instant::now();
-    let _permit = match window.acquire_permit(req.budget, at, None).await {
-      Ok(permit) => permit,
-      Err(err) => return (store_id, entry_li, Err(KvError::from(err))),
-    };
-    let mut ctx = match self.context(head_meta, req.budget, at, route) {
-      Ok(ctx) => ctx,
-      Err(err) => return (store_id, entry_li, Err(err)),
-    };
-    ctx.busy_threshold_ms = req.busy_threshold_ms;
-    ctx.not_fill_cache = req.not_fill_cache;
-    ctx.request_source = req.request_source.to_string();
-    if let Some(peer) = head_peer {
-      ctx.peer = Some(*peer);
-    }
-    let request = coprocessor::Request {
-      context: Some(ctx),
-      tp: req.req_type,
-      data: req.dag_data.clone(),
-      range_li: vec![head_range.clone()],
-      is_cache_enabled: req.is_cache_enabled,
-      cache_if_match_version: req.cache_if_match_version,
-      start_ts: req.start_ts,
-      schema_ver: 0,
-      is_trace_enabled: false,
-      paging_size: 0,
-      task_li,
-      connection_id: 0,
-      connection_alias: String::new(),
-    };
-    let conn = match self.transport.store_conn(store_id).await {
-      Ok(conn) => conn,
-      Err(err) => return (store_id, entry_li, Err(err)),
-    };
-    let result = match conn
-      .channel
-      .unary(path::tikv::COPROCESSOR, &request, req.budget, at)
-      .await
-    {
-      Ok(resp) => Ok(resp),
-      Err(error) => {
-        if is_conn_gone(&error) {
-          self.transport.evict_store(store_id);
-        }
-        Err(error.into())
-      }
-    };
-    (store_id, entry_li, result)
   }
 }

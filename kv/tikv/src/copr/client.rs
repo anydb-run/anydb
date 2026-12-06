@@ -12,12 +12,13 @@ use prost::Message;
 
 use super::{
   AnalyzeRun, COPR_CHUNK_REGION_CNT, CoprBatch, CoprOpt, CoprRun, CoprStream, DagPlan,
-  MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, task_from,
+  MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, route_chunk_forward, route_chunk_reverse,
+  task_from,
 };
 use crate::{
   backend::{CoprReq, CoprTask, KvClient, Route},
   error::{KvError, KvResult},
-  region::JoinGuard,
+  join::JoinGuard,
   sched::copr_class,
   txn::ReadMode,
   usage::RpcUsage,
@@ -95,61 +96,6 @@ impl<B: KvClient + 'static> CoprClient<B> {
       .min(self.window(store_id).paging_size() as u64)
   }
 
-  /// Resolves the contiguous covered prefix of `[start, end)`.
-  ///
-  /// A chunk stays below the region-cache capacity, so a range spanning more
-  /// regions than the cache can hold still dispatches instead of failing the
-  /// whole-range coverage check.
-  async fn covered_route_li(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<Route>> {
-    let mut route_li = self.backend.route(start, end);
-    if route_li
-      .first()
-      .is_none_or(|route| route.start.as_slice() != start)
-    {
-      self.backend.warm_range(start, end).await?;
-      route_li = self.backend.route(start, end);
-    }
-    let mut out = Vec::new();
-    let mut cursor = start.to_vec();
-    for route in route_li {
-      if route.start.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.end.clone();
-      out.push(route);
-      if out.len() >= COPR_CHUNK_REGION_CNT {
-        break;
-      }
-    }
-    Ok(out)
-  }
-
-  /// Resolves the contiguous covered suffix of `[lower, upper)` in descending
-  /// region order.
-  async fn covered_route_li_reverse(&self, upper: &[u8], lower: &[u8]) -> KvResult<Vec<Route>> {
-    let mut route_li = self.backend.route(lower, upper);
-    if route_li
-      .last()
-      .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
-    {
-      self.backend.warm_range(lower, upper).await?;
-      route_li = self.backend.route(lower, upper);
-    }
-    let mut out = Vec::new();
-    let mut cursor = upper.to_vec();
-    for route in route_li.into_iter().rev() {
-      if route.end.as_slice() != cursor.as_slice() {
-        break;
-      }
-      cursor = route.start.clone();
-      out.push(route);
-      if out.len() >= COPR_CHUNK_REGION_CNT {
-        break;
-      }
-    }
-    Ok(out)
-  }
-
   /// Runs one coprocessor request in bounded region chunks.
   pub async fn execute(&self, run: CoprRun<'_>) -> KvResult<CoprBatch> {
     let plan = run.plan;
@@ -188,7 +134,13 @@ impl<B: KvClient + 'static> CoprClient<B> {
       // downward so the merged rows keep the plan's order.
       let mut upper = range.end.clone();
       while range.start.as_slice() < upper.as_slice() {
-        let route_li = self.covered_route_li_reverse(&upper, &range.start).await?;
+        let route_li = route_chunk_reverse(
+          self.backend.as_ref(),
+          &upper,
+          &range.start,
+          COPR_CHUNK_REGION_CNT,
+        )
+        .await?;
         let Some(chunk_start) = route_li.last().map(|route| route.start.clone()) else {
           return Err(KvError::Coprocessor("no region covers the request range"));
         };
@@ -218,7 +170,13 @@ impl<B: KvClient + 'static> CoprClient<B> {
     }
     let mut cursor = range.start.clone();
     while cursor < range.end {
-      let route_li = self.covered_route_li(&cursor, &range.end).await?;
+      let route_li = route_chunk_forward(
+        self.backend.as_ref(),
+        &cursor,
+        &range.end,
+        COPR_CHUNK_REGION_CNT,
+      )
+      .await?;
       let Some(chunk_end) = route_li.last().map(|route| route.end.clone()) else {
         return Err(KvError::Coprocessor("no region covers the request range"));
       };
@@ -395,7 +353,13 @@ impl<B: KvClient + 'static> CoprClient<B> {
     let mut out: Option<CoprBatch> = None;
     let mut cursor = range.start.clone();
     while cursor < range.end {
-      let route_li = self.covered_route_li(&cursor, &range.end).await?;
+      let route_li = route_chunk_forward(
+        self.backend.as_ref(),
+        &cursor,
+        &range.end,
+        COPR_CHUNK_REGION_CNT,
+      )
+      .await?;
       let Some(next) = route_li.last().map(|route| route.end.clone()) else {
         return Err(KvError::Coprocessor("no region covers the analyze range"));
       };

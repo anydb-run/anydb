@@ -35,10 +35,13 @@ pub struct GrpcStatus {
 
 impl GrpcStatus {
   /// Whether this status code allows replaying the call.
+  ///
+  /// An expired deadline is final: replaying it would outlive the caller's
+  /// budget, so only the transient server-side statuses stay replayable.
   const fn retryable_code(code: i32) -> bool {
     matches!(
       code,
-      STATUS_DEADLINE_EXCEEDED | 8 /* RESOURCE_EXHAUSTED */ | 10 /* ABORTED */ | STATUS_UNAVAILABLE
+      8 /* RESOURCE_EXHAUSTED */ | 10 /* ABORTED */ | STATUS_UNAVAILABLE
     )
   }
 }
@@ -86,14 +89,15 @@ impl GrpcError {
   /// Whether replaying the call may succeed.
   ///
   /// A protocol violation, an encode or decode failure is permanent. A closed
-  /// or unavailable connection, an expired deadline and the transient gRPC
-  /// status codes are replayable.
+  /// or unavailable connection and the transient gRPC status codes are
+  /// replayable; an expired deadline is not, because another attempt would
+  /// outlive the caller's budget.
   #[inline]
   pub const fn is_retryable(&self) -> bool {
     match self {
-      Self::Io(_) | Self::Closed | Self::Unavailable | Self::Timeout(_) => true,
+      Self::Io(_) | Self::Closed | Self::Unavailable => true,
       Self::Status(status) => GrpcStatus::retryable_code(status.code),
-      Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => false,
+      Self::Timeout(_) | Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => false,
     }
   }
 
@@ -116,7 +120,7 @@ impl GrpcError {
       Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => SQLSTATE_PROTOCOL_VIOLATION,
       Self::Closed | Self::Unavailable => SQLSTATE_CONNECTION_FAILURE,
       Self::Status(status) => {
-        if status.code == STATUS_DEADLINE_EXCEEDED {
+        if status.code == STATUS_CANCELLED || status.code == STATUS_DEADLINE_EXCEEDED {
           SQLSTATE_QUERY_CANCELED
         } else if status.code == STATUS_UNAVAILABLE {
           SQLSTATE_CONNECTION_FAILURE

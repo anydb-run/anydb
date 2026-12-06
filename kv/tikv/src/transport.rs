@@ -426,7 +426,7 @@ impl TiKvTransport {
   /// Opening a TCP socket and its HTTP/2 handshake can stall on an
   /// unresponsive store, so the connect is bounded by the same deadline as
   /// the command it serves.
-  async fn store_conn_within(
+  pub(crate) async fn store_conn_within(
     &self,
     store_id: u64,
     budget: TimeoutBudget,

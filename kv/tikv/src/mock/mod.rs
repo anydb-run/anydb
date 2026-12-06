@@ -9,6 +9,8 @@ mod client;
 mod cluster;
 mod copr;
 mod eval;
+mod route;
+mod txn_rpc;
 
 use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
 

@@ -13,8 +13,8 @@ use anydb_kv_proto::cdcpb::EventRow;
 
 pub use self::{
   client::CdcClient,
-  grpc::{GrpcCdcSource, TICDC_VERSION},
-  watermark::{OLD_VALUE_CACHE_CAP, OldValueCache, ResolvedWatermark},
+  grpc::GrpcCdcSource,
+  watermark::{OldValueCache, ResolvedWatermark},
 };
 use crate::error::KvResult;
 

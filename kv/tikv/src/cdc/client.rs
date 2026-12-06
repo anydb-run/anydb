@@ -1,6 +1,6 @@
 //! Ordered subscriber that projects raw feed rows into committed batches.
 
-use std::mem::take;
+use std::{collections::VecDeque, mem::take};
 
 use anydb_kv_proto::cdcpb::{self, EventRow, OpType};
 use ihash::{HashSet, HashSetExt};
@@ -13,6 +13,16 @@ use crate::{
 
 /// Deduplication key for pending CDC events: `(start_ts, commit_ts, encoded_key)`.
 type PendingEventKey = (u64, u64, Vec<u8>);
+
+/// One received feed frame whose rows are still being projected.
+///
+/// The frame is persisted on the client before the first per-row await, so a
+/// cancelled `poll` resumes from `front()` instead of losing rows that the
+/// source already handed over.
+struct InFlightPoll {
+  resolved_ts: u64,
+  row_li: VecDeque<EventRow>,
+}
 
 /// Subscriber for one keyspace.
 pub struct CdcClient<S> {
@@ -27,6 +37,7 @@ pub struct CdcClient<S> {
   old_value_cache: OldValueCache,
   pending_li: Vec<CdcEvent>,
   pending_key_set: HashSet<PendingEventKey>,
+  in_flight: Option<InFlightPoll>,
 }
 
 impl<S: CdcSource> CdcClient<S> {
@@ -51,6 +62,7 @@ impl<S: CdcSource> CdcClient<S> {
       old_value_cache: OldValueCache::new(),
       pending_li: Vec::new(),
       pending_key_set: HashSet::new(),
+      in_flight: None,
     }
   }
 
@@ -73,37 +85,60 @@ impl<S: CdcSource> CdcClient<S> {
   }
 
   /// Polls one ordered batch of committed events.
+  ///
+  /// A received frame is persisted before the first per-row await, so a caller
+  /// that cancels `poll` mid-row resumes from the same `front()` instead of
+  /// losing already-delivered rows. `poll_commit` is only called once the
+  /// previous frame is fully projected.
   pub async fn poll(&mut self) -> KvResult<CdcBatch> {
-    let req = CdcPollReq {
-      observed_start: self.observed_start.clone(),
-      observed_end: self.observed_end.clone(),
-      checkpoint_ts: self.checkpoint_ts,
-      filter_loop: self.filter_loop,
-      extra_op_old_value: self.extra_op_old_value,
-    };
-    let resp = self.source.poll_commit(req).await?;
-    if !resp.active_region_li.is_empty() {
-      // Retire merged regions first, then seed every newly discovered region at
-      // the current checkpoint. A fresh region has not reported a resolved
-      // timestamp yet; without the seed it would be absent from the watermark
-      // and `min_resolved()` would let the checkpoint pass its unreleased rows.
-      self.watermark.retain(&resp.active_region_li);
-      for region_id in &resp.active_region_li {
-        self.watermark.seed(*region_id, self.checkpoint_ts);
+    if self.in_flight.is_none() {
+      let req = CdcPollReq {
+        observed_start: self.observed_start.clone(),
+        observed_end: self.observed_end.clone(),
+        checkpoint_ts: self.checkpoint_ts,
+        filter_loop: self.filter_loop,
+        extra_op_old_value: self.extra_op_old_value,
+      };
+      let resp = self.source.poll_commit(req).await?;
+      if !resp.active_region_li.is_empty() {
+        // Retire merged regions first, then seed every newly discovered region
+        // at the current checkpoint. A fresh region has not reported a resolved
+        // timestamp yet; without the seed it would be absent from the watermark
+        // and `min_resolved()` would let the checkpoint pass its unreleased rows.
+        self.watermark.retain(&resp.active_region_li);
+        for region_id in &resp.active_region_li {
+          self.watermark.seed(*region_id, self.checkpoint_ts);
+        }
+        for (region_id, ts) in resp.region_resolved_li {
+          // A retired region may still appear in this frame; never resurrect it
+          // or its stale resolution would pull the watermark back down.
+          self.watermark.observe_existing(region_id, ts);
+        }
       }
-      for (region_id, ts) in resp.region_resolved_li {
-        self.watermark.observe(region_id, ts);
-      }
+      let resolved_ts = match self.watermark.min_resolved() {
+        // A source that only reports the per-region watermark leaves the
+        // store-level field at zero; zero means unknown, not "release nothing".
+        Some(region_ts) if resp.resolved_ts == 0 => region_ts,
+        Some(region_ts) => region_ts.min(resp.resolved_ts),
+        None => resp.resolved_ts,
+      };
+      // Advance the checkpoint and persist the frame before any per-row await,
+      // so a cancelled projection can resume without skipping rows.
+      self.checkpoint_ts = self.checkpoint_ts.max(resolved_ts);
+      self.in_flight = Some(InFlightPoll {
+        resolved_ts,
+        row_li: VecDeque::from(resp.row_li),
+      });
     }
-    let resolved_ts = match self.watermark.min_resolved() {
-      // A source that only reports the per-region watermark leaves the
-      // store-level field at zero; zero means unknown, not "release nothing".
-      Some(region_ts) if resp.resolved_ts == 0 => region_ts,
-      Some(region_ts) => region_ts.min(resp.resolved_ts),
-      None => resp.resolved_ts,
-    };
-    for row in resp.row_li {
+    while let Some(row) = self
+      .in_flight
+      .as_ref()
+      .and_then(|frame| frame.row_li.front())
+      .cloned()
+    {
       if !row.key.starts_with(self.keyspace.prefix().as_slice()) {
+        // Drop the bad row before surfacing the error so a retry can progress.
+        self.pop_in_flight();
         return Err(KvError::Cdc("event key escaped the configured keyspace"));
       }
       // Only a durable commit carries a value visible to subscribers. A
@@ -114,21 +149,33 @@ impl<S: CdcSource> CdcClient<S> {
         event_type,
         cdcpb::EventType::Commit | cdcpb::EventType::Committed
       ) {
+        self.pop_in_flight();
         continue;
       }
       if self.filter_loop && row.txn_source & 0xFF != 0 {
+        self.pop_in_flight();
         continue;
       }
+      let key = match self.keyspace.strip_key(&row.key) {
+        Ok(key) => key.to_vec(),
+        Err(error) => {
+          // The malformed row is unusable; clear it before returning so the
+          // rest of the frame can still be projected on the next call.
+          self.pop_in_flight();
+          return Err(error);
+        }
+      };
       // A source only emits rows above `checkpoint_ts`, so keep the watermark
       // bounded by `resolved_ts`; avoid duplicating undelivered rows still
       // sitting in `pending_li` if a poll resumes from `resolved_ts`.
-      let key = self.keyspace.strip_key(&row.key)?.to_vec();
-      if !self
-        .pending_key_set
-        .insert((row.start_ts, row.commit_ts, key.clone()))
-      {
+      let pending_key = (row.start_ts, row.commit_ts, key.clone());
+      if self.pending_key_set.contains(&pending_key) {
+        self.pop_in_flight();
         continue;
       }
+      // If this await is cancelled the row stays at `front()` and is projected
+      // again on the next call; the dedup key is only recorded after the
+      // projection so a resumed row is never silently skipped.
       let (op, old_value) = self.old_value_of(&row).await;
       self.pending_li.push(CdcEvent {
         start_ts: row.start_ts,
@@ -139,7 +186,15 @@ impl<S: CdcSource> CdcClient<S> {
         old_value,
         txn_source: row.txn_source,
       });
+      self.pending_key_set.insert(pending_key);
+      self.pop_in_flight();
     }
+    let resolved_ts = match self.in_flight.take() {
+      Some(frame) => frame.resolved_ts,
+      // The frame is always created before the loop; the checkpoint is a safe
+      // fallback that releases nothing new.
+      None => self.checkpoint_ts,
+    };
     let mut event_li = Vec::new();
     let mut rest_li = Vec::new();
     for event in take(&mut self.pending_li) {
@@ -161,6 +216,13 @@ impl<S: CdcSource> CdcClient<S> {
       event_li,
       resolved_ts,
     })
+  }
+
+  /// Drops the row currently being projected.
+  fn pop_in_flight(&mut self) {
+    if let Some(frame) = self.in_flight.as_mut() {
+      frame.row_li.pop_front();
+    }
   }
 
   /// Classifies one raw row and recovers its previous value when needed.

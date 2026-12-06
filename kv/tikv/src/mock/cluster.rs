@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TSO_LOGICAL_BIT};
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
-  kvrpcpb, metapb,
+  kvrpcpb,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -14,13 +14,12 @@ use super::{
   visible_value_at, write_li_of,
 };
 use crate::{
-  backend::{PairLi, Route},
+  backend::PairLi,
   copr::CoprRow,
   error::{KvError, KvResult, LockedKey},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
   mock::MockTiKvClient,
   pd::TsoAlloc,
-  region::{LocalRegionCache, RegionMeta},
 };
 
 impl MockCluster {
@@ -189,114 +188,6 @@ impl MockCluster {
     // either drop or duplicate pages.
     row_li.sort_by(|left, right| left.handle.cmp(&right.handle));
     self.state.borrow_mut().table_li.insert(table_id, row_li);
-  }
-
-  /// Splits the region containing `at` and returns the new right-hand region.
-  pub fn split_region(&self, at: &[u8]) -> Option<u64> {
-    let mut state = self.state.borrow_mut();
-    let key_li: Vec<Vec<u8>> = state
-      .region
-      .values()
-      .filter(|region| region.contains(at))
-      .map(|region| region.start_key.clone())
-      .collect();
-    let start = key_li.into_iter().next()?;
-    let old = state.region.get(&start)?.clone();
-    if at <= old.start_key.as_slice() || (!old.end_key.is_empty() && at >= old.end_key.as_slice()) {
-      return None;
-    }
-    let new_id = state.next_region_id;
-    state.next_region_id += 1;
-    let mut left = old.clone();
-    left.end_key = at.to_vec();
-    let right = MockRegion {
-      id: new_id,
-      store_id: old.store_id,
-      start_key: at.to_vec(),
-      end_key: old.end_key,
-    };
-    state.region.insert(left.start_key.clone(), left);
-    state.region.insert(right.start_key.clone(), right);
-    Some(new_id)
-  }
-
-  /// Removes every region, simulating a cold PD cache.
-  pub fn clear_region(&self) {
-    self.state.borrow_mut().region.clear();
-  }
-
-  /// Regions in start-key order.
-  pub fn region_li(&self) -> Vec<MockRegion> {
-    self.state.borrow().region.values().cloned().collect()
-  }
-
-  /// Number of regions overlapping `[start, end)`.
-  pub fn region_cnt(&self, start: &[u8], end: &[u8]) -> usize {
-    let state = self.state.borrow();
-    state
-      .region
-      .values()
-      .filter(|region| region.overlaps(start, end))
-      .count()
-  }
-
-  /// Copies the current region layout into a fresh local cache.
-  pub fn fill_cache(&self, cache: &mut LocalRegionCache) {
-    let region_li = self.region_li();
-    let mut meta_li = Vec::with_capacity(region_li.len());
-    for region in region_li {
-      let meta = metapb::Region {
-        id: region.id,
-        start_key: region.start_key.clone(),
-        end_key: region.end_key.clone(),
-        region_epoch: Some(metapb::RegionEpoch {
-          conf_ver: 1,
-          version: 1,
-        }),
-        peer_li: Vec::new(),
-        encryption_meta: Vec::new(),
-        is_in_flashback: false,
-        flashback_start_ts: 0,
-      };
-      let leader = metapb::Peer {
-        id: 0,
-        store_id: region.store_id,
-        role: 0,
-        is_witness: false,
-      };
-      meta_li.push(RegionMeta::from_pd(&meta, Some(&leader)));
-    }
-    cache.insert_li(meta_li);
-  }
-
-  /// Splits `[start, end)` across the simulated regions.
-  pub fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    let state = self.state.borrow();
-    let mut out = Vec::new();
-    for region in state.region.values() {
-      if !region.overlaps(start, end) {
-        continue;
-      }
-      let sub_start = if start > region.start_key.as_slice() {
-        start.to_vec()
-      } else {
-        region.start_key.clone()
-      };
-      let sub_end = if region.end_key.is_empty() || region.end_key.as_slice() > end {
-        end.to_vec()
-      } else {
-        region.end_key.clone()
-      };
-      if sub_end.is_empty() || sub_start.as_slice() < sub_end.as_slice() {
-        out.push(Route {
-          start: sub_start,
-          end: sub_end,
-          region_id: region.id,
-          store_id: region.store_id,
-        });
-      }
-    }
-    out
   }
 
   /// Reads the value of one physical key at `ts`.

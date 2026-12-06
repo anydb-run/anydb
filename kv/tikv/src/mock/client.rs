@@ -2,48 +2,54 @@
 
 use std::{cell::RefCell, time::Instant};
 
-use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget};
+use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor, kvrpcpb};
 
-use super::{
-  MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, compose, insert_holder, mutation_lock_type,
-  mutation_write_li,
-};
+use super::{MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, compose, insert_holder};
 use crate::{
   backend::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, CoprReq, DestroyReq, FlushReq, ForceLockResult, GetReq, HeartbeatReq,
-    KvClient, KvIdentity, PairLi, PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp,
-    ResolveLockReq, RollbackReq, Route, ScanReq, ValueLi,
+    CoprReq, DestroyReq, ForceLockResult, GetReq, KvClient, KvIdentity, PairLi, PessimisticReq,
+    PessimisticResp, Route, ScanReq, ValueLi,
   },
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
   keyspace::{KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
-  region::LocalRegionCache,
-  txn::{MutOp, ReadMode},
+  region::{DEFAULT_REGION_CAPACITY, LocalRegionCache, RegionMeta, RegionSplitLi},
+  txn::ReadMode,
 };
 
 /// One client bound to a keyspace inside a shared mock cluster.
 pub struct MockTiKvClient {
-  cluster: MockCluster,
-  keyspace: KeyspaceCodec,
-  cache: RefCell<LocalRegionCache>,
+  pub(super) cluster: MockCluster,
+  pub(super) keyspace: KeyspaceCodec,
+  pub(super) cache: RefCell<LocalRegionCache>,
+  pub(super) capacity: usize,
 }
 
 impl Clone for MockTiKvClient {
   /// Clones the cluster and keyspace handles with an independent region cache.
   fn clone(&self) -> Self {
-    Self::new(self.cluster.clone(), self.keyspace.clone())
+    Self::with_capacity(self.cluster.clone(), self.keyspace.clone(), self.capacity)
   }
 }
 
 impl MockTiKvClient {
   /// Binds a client to one keyspace.
   pub fn new(cluster: MockCluster, keyspace: KeyspaceCodec) -> Self {
+    Self::with_capacity(cluster, keyspace, DEFAULT_REGION_CAPACITY)
+  }
+
+  /// Binds a client to one keyspace with a bounded region cache.
+  ///
+  /// A small capacity makes a wide range span more regions than the cache can
+  /// hold, which is what the chunked routing path has to handle.
+  pub fn with_capacity(cluster: MockCluster, keyspace: KeyspaceCodec, capacity: usize) -> Self {
+    let capacity = capacity.max(1);
     Self {
       cluster,
       keyspace,
-      cache: RefCell::new(LocalRegionCache::default()),
+      cache: RefCell::new(LocalRegionCache::new(capacity)),
+      capacity,
     }
   }
 
@@ -137,43 +143,6 @@ impl MockTiKvClient {
     }
     Ok(out)
   }
-
-  /// Records the lock table written by one prewrite round.
-  ///
-  /// Prewrite replaces the pessimistic lock of every mutated key and publishes
-  /// lock-only and shared-lock mutations, so a concurrent request observes the
-  /// same conflict surface as on a real TiKV.
-  fn store_prewrite_lock_li(&self, req: &PrewriteReq, min_commit_ts: u64, async_commit: bool) {
-    let primary = self.keyspace.pack_key(&req.primary);
-    let secondary_li: Vec<Vec<u8>> = req
-      .secondary_li
-      .iter()
-      .map(|key| self.keyspace.pack_key(key))
-      .collect();
-    let mut state = self.cluster.state.borrow_mut();
-    for entry in &req.mutation_li {
-      let physical = self.keyspace.pack_key(&entry.key);
-      let value = match entry.op {
-        MutOp::Put => Some(entry.value.clone()),
-        MutOp::Delete | MutOp::Lock | MutOp::SharedLock => None,
-      };
-      insert_holder(
-        state.lock.entry(physical).or_default(),
-        MockLock {
-          start_ts: req.start_ts,
-          primary: primary.clone(),
-          ttl_ms: req.lock_ttl,
-          for_update_ts: req.for_update_ts,
-          value,
-          lock_type: mutation_lock_type(entry.op),
-          min_commit_ts,
-          use_async_commit: async_commit,
-          secondary_li: secondary_li.clone(),
-          txn_size: req.txn_size,
-        },
-      );
-    }
-  }
 }
 
 impl KvClient for MockTiKvClient {
@@ -211,209 +180,6 @@ impl KvClient for MockTiKvClient {
     }
   }
 
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let one_pc = {
-      let mut state = self.cluster.state.borrow_mut();
-      state.prewrite_call_cnt = state.prewrite_call_cnt.saturating_add(1);
-      if state.conflict_once {
-        state.conflict_once = false;
-        return Err(KvError::Conflict);
-      }
-      state.one_pc_enabled && req.try_one_pc
-    };
-    for entry in &req.mutation_li {
-      let physical = self.keyspace.pack_key(&entry.key);
-      match entry.assertion {
-        Some(kvrpcpb::Assertion::Exist) => {
-          if self.cluster.get_value(&physical, req.start_ts).is_none() {
-            return Err(KvError::Conflict);
-          }
-        }
-        Some(kvrpcpb::Assertion::NotExist) => {
-          if self.cluster.get_value(&physical, req.start_ts).is_some() {
-            return Err(KvError::Conflict);
-          }
-        }
-        Some(kvrpcpb::Assertion::None) | None => {}
-      }
-      // A version committed after the effective check timestamp, or a lock
-      // owned by another transaction, makes the prewrite fail exactly like
-      // TiKV. A pessimistic transaction that force-locked the key checks at
-      // `for_update_ts`, not at `start_ts`; shared lock mutations coexist with
-      // other shared holders.
-      let check_ts = if self.cluster.holds_lock(&physical, req.start_ts) {
-        req.for_update_ts.max(req.start_ts)
-      } else {
-        req.start_ts
-      };
-      if self.cluster.has_conflict_kind(
-        &physical,
-        req.start_ts,
-        check_ts,
-        entry.op == MutOp::SharedLock,
-      ) {
-        return Err(KvError::Conflict);
-      }
-    }
-    let write_li = mutation_write_li(&self.keyspace, &req.mutation_li);
-    // A server-side commit timestamp comes from TSO, so it must be newer than
-    // every start timestamp allocated before the prewrite. An explicit start
-    // timestamp outside this cluster's clock keeps the local `start_ts + 1`
-    // fallback instead of jumping to the simulator's wall clock.
-    let tso_ts = self.cluster.tso_one();
-    let same_clock = req.start_ts >> TSO_LOGICAL_BIT == tso_ts >> TSO_LOGICAL_BIT;
-    let base_ts = if same_clock {
-      tso_ts.max(req.start_ts.saturating_add(1))
-    } else {
-      req.start_ts.saturating_add(1)
-    };
-    if one_pc {
-      let commit_ts = req.min_commit_ts.max(base_ts);
-      self
-        .cluster
-        .commit_write(write_li, req.start_ts, commit_ts, req.txn_source);
-      self.cluster.drop_txn(req.start_ts);
-      return Ok(PrewriteResp {
-        min_commit_ts: commit_ts,
-        one_pc_commit_ts: commit_ts,
-        already_committed_ts: 0,
-        region_cnt: 1,
-      });
-    }
-    // An async commit is decided once every prewrite succeeds. The response
-    // timestamp is what a reader resolves the surviving locks with, so the
-    // locks must carry it; when it exceeds the client's upper bound the client
-    // falls back to 2PC and the locks stay ordinary locks.
-    let min_commit_ts = req.min_commit_ts.max(base_ts);
-    let async_commit =
-      req.use_async_commit && min_commit_ts != 0 && min_commit_ts <= req.max_commit_ts;
-    self
-      .cluster
-      .prewrite_store_with_source(req.start_ts, write_li, req.txn_source);
-    self.store_prewrite_lock_li(&req, min_commit_ts, async_commit);
-    Ok(PrewriteResp {
-      min_commit_ts,
-      one_pc_commit_ts: 0,
-      already_committed_ts: 0,
-      region_cnt: 1,
-    })
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    let txn_source = {
-      let mut state = self.cluster.state.borrow_mut();
-      state.commit_call_cnt = state.commit_call_cnt.saturating_add(1);
-      state
-        .prewrite_txn_source
-        .get(&req.start_ts)
-        .copied()
-        .unwrap_or(0)
-    };
-    let write_li = self.cluster.txn_write_li(req.start_ts);
-    self
-      .cluster
-      .commit_write(write_li, req.start_ts, req.commit_ts, txn_source);
-    self.cluster.drop_txn(req.start_ts);
-    Ok(CommitResp {
-      commit_ts: req.commit_ts,
-    })
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.cluster.drop_txn(req.start_ts);
-    Ok(())
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    let single = req.force_single && req.key_li.len() <= 1;
-    let wait_on_active = req.wait_on_active;
-    self
-      .cluster
-      .pessimistic_lock(req, single, wait_on_active, &self.keyspace)
-      .await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    for key in &req.key_li {
-      let physical = self.keyspace.pack_key(key);
-      self
-        .cluster
-        .release_lock(&physical, req.start_ts, req.for_update_ts);
-    }
-    Ok(())
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    if let Some(commit_ts) = self.cluster.commit_ts_for(req.start_ts) {
-      return Ok(CheckSecondaryResp {
-        lock_li: Vec::new(),
-        commit_ts,
-      });
-    }
-    let lock_li = self
-      .cluster
-      .txn_lock_li(req.start_ts)
-      .into_iter()
-      .filter(|lock| req.key_li.is_empty() || req.key_li.contains(&lock.key))
-      .collect();
-    Ok(CheckSecondaryResp {
-      lock_li,
-      commit_ts: 0,
-    })
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    let primary = req.primary.clone();
-    let (action, commit_ts, lock_ttl, lock) = self.cluster.check_txn_status(req.lock_ts, &primary);
-    Ok(CheckTxnStatusResp {
-      lock_ttl,
-      commit_ts,
-      action,
-      lock,
-    })
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.cluster.resolve_txn(req.start_ts, req.commit_ts);
-    Ok(())
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    let primary = self.keyspace.pack_key(&req.primary);
-    Ok(self.cluster.heartbeat_lock(&primary, req.start_ts, req.ttl))
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    for entry in &req.mutation_li {
-      let physical = self.keyspace.pack_key(&entry.key);
-      let value = match entry.op {
-        MutOp::Put => Some(entry.value.clone()),
-        MutOp::Delete => None,
-        MutOp::Lock | MutOp::SharedLock => continue,
-      };
-      self
-        .cluster
-        .txn_buffer_insert(req.start_ts, physical, value);
-    }
-    Ok(())
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    Ok(
-      req
-        .key_li
-        .iter()
-        .map(|key| {
-          let physical = self.keyspace.pack_key(key);
-          self
-            .cluster
-            .txn_buffer_get(req.start_ts, &physical)
-            .flatten()
-        })
-        .collect(),
-    )
-  }
-
   async fn get_store_safe_ts(
     &self,
     _store_id: u64,
@@ -448,6 +214,23 @@ impl KvClient for MockTiKvClient {
       });
     }
     let mut batch = self.cluster.run_plan(&req);
+    // The simulator executes the plan against the whole seeded table, so a
+    // multi-region dispatch must clip each task to the range it owns; without
+    // this every region task would replay every row.
+    if !req.task_li.is_empty() {
+      batch.row_li.retain(|row| {
+        let physical = self.keyspace.pack_key(&row.handle);
+        req.task_li.iter().any(|task| {
+          physical.as_slice() >= task.range.start.as_slice()
+            && (task.range.end.is_empty() || physical.as_slice() < task.range.end.as_slice())
+        })
+      });
+    }
+    // A descending index scan returns rows from the highest key downward, so a
+    // stream merging regions in descending order stays strictly ordered.
+    if req.plan.root.is_desc_index_scan() {
+      batch.row_li.reverse();
+    }
     if req.paging_size > 0
       && req.task_li.len() == 1
       && let Some(task) = req.task_li.first()
@@ -504,9 +287,82 @@ impl KvClient for MockTiKvClient {
     self.cluster.route(start, end)
   }
 
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    let mut cache = self.cache.borrow_mut();
+    if cache.is_empty() {
+      let warm = max_region.min(self.capacity).max(1);
+      self.cluster.fill_cache_prefix(&mut cache, start, end, warm);
+    }
+    routes_from_split(cache.split_range_prefix(start, end, max_region))
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    let mut cache = self.cache.borrow_mut();
+    if cache.is_empty() {
+      let warm = max_region.min(self.capacity).max(1);
+      self
+        .cluster
+        .fill_cache_suffix(&mut cache, lower, upper, warm);
+    }
+    let mut out = Vec::new();
+    for (meta, start, end) in cache.split_range_suffix(lower, upper, max_region) {
+      let mark = out.len();
+      push_routes(&mut out, &meta, start, end);
+      out[mark..].reverse();
+    }
+    out
+  }
+
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+    let warm = max_region.min(self.capacity).max(1);
+    self
+      .cluster
+      .fill_cache_prefix(&mut self.cache.borrow_mut(), start, end, warm);
+    Ok(())
+  }
+
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+    let warm = max_region.min(self.capacity).max(1);
+    self
+      .cluster
+      .fill_cache_suffix(&mut self.cache.borrow_mut(), lower, upper, warm);
+    Ok(())
+  }
+
   fn uses_encoded_plan(&self) -> bool {
     false
   }
+}
+
+/// Converts one resident region split into routes, splitting at bucket edges.
+fn push_routes(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
+  match meta.bucket.as_ref() {
+    Some(bucket) if !bucket.key_li.is_empty() => {
+      for (start, end) in bucket.sub_range_li(&begin, &end) {
+        out.push(Route {
+          start,
+          end,
+          region_id: meta.id,
+          store_id: meta.store_id,
+        });
+      }
+    }
+    _ => out.push(Route {
+      start: begin,
+      end,
+      region_id: meta.id,
+      store_id: meta.store_id,
+    }),
+  }
+}
+
+/// Converts one region split into routes in ascending order.
+fn routes_from_split(split_li: RegionSplitLi) -> Vec<Route> {
+  let mut out = Vec::new();
+  for (meta, start, end) in split_li {
+    push_routes(&mut out, &meta, start, end);
+  }
+  out
 }
 
 impl MockCluster {

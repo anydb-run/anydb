@@ -25,7 +25,8 @@ use crate::{
     ResolveLockReq, RollbackReq,
   },
   error::{KvError, KvResult},
-  region::{JoinGuard, RegionMeta},
+  join::JoinGuard,
+  region::RegionMeta,
   txn::{MutationEntry, ReadMode},
 };
 
