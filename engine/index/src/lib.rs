@@ -24,8 +24,8 @@ pub use error::{Error, Result};
 pub use expr::{EXPR_MAGIC, EXPR_VERSION, ExprPlan, compile_expr, encode_expr};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
-  DeltaQueue, Hnsw, KvHnsw, KvHnswIndex, META_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG,
-  VectorMetric, decode_adjacency, decode_vector, encode_adjacency, encode_vector,
+  Hnsw, KvHnsw, KvHnswIndex, META_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric,
+  decode_adjacency, decode_vector, encode_adjacency, encode_vector,
 };
 pub use key::{
   CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf,

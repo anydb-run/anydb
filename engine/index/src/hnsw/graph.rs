@@ -7,8 +7,33 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
-  hnsw::metric::{Candidate, VectorMetric, ord_distance, validate_vector},
+  hnsw::{
+    MAX_LEVEL_CAP,
+    metric::{Candidate, VectorMetric, ord_distance, validate_vector},
+  },
 };
+
+/// Maximum adjacency degree of one level; level zero keeps `2 * M`.
+pub(crate) const fn degree_of(m: usize, layer: usize) -> usize {
+  if layer == 0 { m * 2 } else { m }
+}
+
+/// Deterministic level assignment with a `1 / M` decay per level.
+///
+/// The level of a node is a pure function of its identifier and the build
+/// parameters, so every node agrees on which adjacency rows a node owns
+/// without reading the graph first.
+pub(crate) fn level_of(id: u64, m: usize, max_level: usize) -> usize {
+  let mut hash = ihash::hash64(&id.to_be_bytes());
+  let m = m.max(2) as u64;
+  let max_level = max_level.min(MAX_LEVEL_CAP);
+  let mut level = 0;
+  while level < max_level && hash != 0 && hash.is_multiple_of(m) {
+    level += 1;
+    hash /= m;
+  }
+  level
+}
 
 /// One HNSW graph.
 pub struct Hnsw {
@@ -32,7 +57,7 @@ impl Hnsw {
       metric,
       m,
       ef_construction: ef_construction.max(m),
-      max_level: max_level.max(1),
+      max_level: max_level.clamp(1, MAX_LEVEL_CAP),
       dim: 0,
       entry: None,
       top_level: 0,
@@ -75,7 +100,7 @@ impl Hnsw {
   /// Maximum degree of one level; level zero keeps `2 * M`.
   #[inline]
   fn max_degree(&self, layer: usize) -> usize {
-    if layer == 0 { self.m * 2 } else { self.m }
+    degree_of(self.m, layer)
   }
 
   /// Validates one vector against the graph dimension.
@@ -191,14 +216,7 @@ impl Hnsw {
 
   /// Deterministic level assignment with a `1 / M` decay per level.
   fn level_for(&self, id: u64) -> usize {
-    let mut hash = ihash::hash64(&id.to_be_bytes());
-    let m = self.m as u64;
-    let mut level = 0;
-    while level < self.max_level && hash.is_multiple_of(m) {
-      level += 1;
-      hash /= m;
-    }
-    level
+    level_of(id, self.m, self.max_level)
   }
 
   /// Grows the level table so `level` exists.
@@ -384,85 +402,5 @@ impl Hnsw {
     }
     map.insert(node, neighbor_li);
     Ok(())
-  }
-
-  /// Loads one already persisted node without relinking it.
-  pub(crate) fn hydrate_node(
-    &mut self,
-    id: u64,
-    vector: Vec<f32>,
-    level: usize,
-    adjacency: Vec<(u8, Vec<u64>)>,
-  ) -> Result<()> {
-    self.check_dim(&vector)?;
-    if self.dim == 0 {
-      self.dim = vector.len();
-    }
-    self.ensure_level(level);
-    for map in self.level_li.iter_mut().take(level + 1) {
-      map.entry(id).or_default();
-    }
-    for (raw_level, neighbor_li) in adjacency {
-      let raw_level = usize::from(raw_level);
-      if raw_level > level {
-        continue;
-      }
-      self.ensure_level(raw_level);
-      if let Some(map) = self.level_li.get_mut(raw_level) {
-        map.insert(id, neighbor_li);
-      }
-    }
-    self.vector_li.insert(id, vector);
-    Ok(())
-  }
-
-  /// Highest-level live node, or `None` for an empty graph.
-  ///
-  /// Ties at one level resolve to the smallest identifier so every node
-  /// persists the same entry point.
-  pub(crate) fn best_entry(&self) -> Option<(u64, usize)> {
-    self
-      .level_li
-      .iter()
-      .enumerate()
-      .rev()
-      .find_map(|(level, map)| {
-        map
-          .keys()
-          .filter(|id| self.vector_li.contains_key(*id) && !self.tombstone.contains(*id))
-          .min()
-          .copied()
-          .map(|id| (id, level))
-      })
-  }
-
-  /// Rebuilds a missing entry point from the highest live level.
-  pub(crate) fn ensure_entry(&mut self) {
-    if self.entry.is_none()
-      && let Some((id, level)) = self.best_entry()
-    {
-      self.entry = Some(id);
-      self.top_level = level;
-    }
-  }
-
-  /// Applies the persisted entry point and top level.
-  pub(crate) fn set_entry(&mut self, entry: Option<u64>, top_level: usize) {
-    if let Some(entry) = entry
-      && self.vector_li.contains_key(&entry)
-    {
-      self.entry = Some(entry);
-      self.top_level = top_level.min(self.level_li.len().saturating_sub(1));
-    }
-  }
-
-  /// Stored vectors.
-  pub(crate) const fn vector_li(&self) -> &HashMap<u64, Vec<f32>> {
-    &self.vector_li
-  }
-
-  /// Adjacency maps by level.
-  pub(crate) fn level_li(&self) -> &[HashMap<u64, Vec<u64>>] {
-    &self.level_li
   }
 }

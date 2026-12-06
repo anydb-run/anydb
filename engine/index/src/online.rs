@@ -184,19 +184,20 @@ pub fn diff_entry_mutation_li(
 /// `start_ts` must be the snapshot timestamp the base rows were scanned at, so
 /// a concurrent DML committed between the scan and the write is detected as a
 /// write-write conflict rather than silently overwritten. A unique index adds
-/// `Assertion::NotExist` to every put. Duplicate keys inside one batch are a
-/// caller bug and are rejected.
+/// `Assertion::NotExist` to every put. Two conflicting values for one key
+/// inside a single batch are a unique violation for a unique index and a
+/// caller bug otherwise.
 pub async fn write_reorg_batch<B: KvClient>(
   backend: &B,
   start_ts: u64,
   mutation_li: &[KvMutation],
-  unique: bool,
+  spec: &IndexSpec,
   budget: TimeoutBudget,
 ) -> Result<usize> {
   if mutation_li.is_empty() {
     return Ok(0);
   }
-  let dedup_li = dedup_mutation(mutation_li)?;
+  let dedup_li = dedup_mutation(mutation_li, spec)?;
   let primary = dedup_li
     .first()
     .map(|mutation| mutation.key.clone())
@@ -206,7 +207,7 @@ pub async fn write_reorg_batch<B: KvClient>(
     .map(|mutation| match &mutation.value {
       Some(value) => {
         let entry = MutationEntry::put(&mutation.key, value);
-        if unique {
+        if spec.unique {
           entry.with_assertion(Assertion::NotExist)
         } else {
           entry
@@ -232,13 +233,16 @@ pub async fn write_reorg_batch<B: KvClient>(
 type BatchValue<'a> = HashMap<&'a [u8], Option<&'a [u8]>>;
 
 /// Removes duplicate keys from one backfill batch.
-fn dedup_mutation(mutation_li: &[KvMutation]) -> Result<Vec<KvMutation>> {
+fn dedup_mutation(mutation_li: &[KvMutation], spec: &IndexSpec) -> Result<Vec<KvMutation>> {
   let mut seen: BatchValue<'_> = HashMap::with_capacity(mutation_li.len());
   let mut out = Vec::with_capacity(mutation_li.len());
   for mutation in mutation_li {
     match seen.get(mutation.key.as_slice()) {
       Some(previous) if *previous == mutation.value.as_deref() => continue,
       Some(_) => {
+        if spec.unique {
+          return Err(Error::UniqueViolation(spec.index_id));
+        }
         return Err(Error::InvalidSpec(
           "backfill batch contains conflicting duplicate keys",
         ));
@@ -281,8 +285,9 @@ impl AdminCheckReport {
 ///
 /// `row_li` are the base rows and their handles; `entry_li` are the index
 /// entries scanned from the same snapshot. Both sides are borrowed slices, so
-/// the check performs no per-entry value copy. A repeated expected key is
-/// counted once as a mismatch and never counted again by the value comparison.
+/// the check performs no per-entry value copy. A repeated expected key and a
+/// repeated stored key are each counted once as a mismatch and never counted
+/// again by the value comparison.
 pub fn admin_check_index<R: RowView>(
   spec: &IndexSpec,
   row_li: &[(R, Handle)],
@@ -300,18 +305,20 @@ pub fn admin_check_index<R: RowView>(
     if expected
       .insert(entry.key.as_slice(), entry.value.as_slice())
       .is_some()
-      && spec.unique
     {
       duplicate_n += 1;
     }
   }
-  let actual: HashMap<&[u8], &[u8]> = entry_li
-    .iter()
-    .map(|(key, value)| (key.as_slice(), value.as_slice()))
-    .collect();
+  let mut actual: HashMap<&[u8], &[u8]> = HashMap::with_capacity(entry_li.len());
+  let mut stored_duplicate_n = 0;
+  for (key, value) in entry_li {
+    if actual.insert(key.as_slice(), value.as_slice()).is_some() {
+      stored_duplicate_n += 1;
+    }
+  }
   let mut report = AdminCheckReport {
     checked_n: expected.len(),
-    mismatch_n: duplicate_n,
+    mismatch_n: duplicate_n + stored_duplicate_n,
     ..AdminCheckReport::default()
   };
   for (key, value) in &expected {
