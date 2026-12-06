@@ -80,7 +80,7 @@ pub fn detect_vector_top_n(
 ) -> Option<VectorTopN> {
   let k = k?;
   let key = sort_key_li.first()?;
-  if key.dir != SortDir::Asc {
+  if !matches!(key.dir, SortDir::Asc | SortDir::Default) {
     return None;
   }
   let metric = match plan.expr.node(key.expr)? {

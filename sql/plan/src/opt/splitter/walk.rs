@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Merges the Mode A scopes of a join subtree.
+fn merge_scope(left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId> {
+  match (left, right) {
+    (Some(left), Some(right)) if left == right => Some(left),
+    (Some(left), None) => Some(left),
+    (None, Some(right)) => Some(right),
+    _ => None,
+  }
+}
+
 impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Post-order walk: every operator merges its children before deciding
   /// whether a filter sits above a shape-changing operator.
@@ -34,6 +44,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
           scan: Some(scan.clone()),
           scan_id: Some(id),
+          scope_id: scan.scope_id,
+          tier_policy: Some(scan.tier_policy),
           ..WalkState::default()
         };
         let rls = self.plan.is_rls_scan(id);
@@ -52,6 +64,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
           index: Some(scan.clone()),
           scan_id: Some(id),
+          scope_id: scan.scope_id,
+          tier_policy: Some(scan.tier_policy),
           ..WalkState::default()
         };
         let rls = self.plan.is_rls_scan(id);
@@ -77,7 +91,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::Project { input, item_li } => {
         let mut state = self.walk(*input, active)?;
-        state.project_cnt = item_li.end.saturating_sub(item_li.start);
+        // Only a projection reading scan columns directly may be pushed into
+        // TiKV. An outer projection over an inner one addresses the inner
+        // output slots, which must not be mistaken for scan slots.
+        state.project_direct = !state.shape_changed;
+        state.project_cnt = if state.project_direct {
+          item_li.end.saturating_sub(item_li.start)
+        } else {
+          0
+        };
         state.project_item_li.clear();
         // The outermost projection defines the result schema; a later
         // post-order visit overwrites an inner projection's metadata.
@@ -160,11 +182,17 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         Ok(state)
       }
       PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => self.walk(*input, active),
-      PlanNode::Join(_) => Ok(WalkState {
-        has_join: true,
-        barrier: true,
-        ..WalkState::default()
-      }),
+      PlanNode::Join(join) => {
+        let left = self.walk(join.left, active)?;
+        let right = self.walk(join.right, active)?;
+        Ok(WalkState {
+          has_join: true,
+          barrier: true,
+          scope_id: merge_scope(left.scope_id, right.scope_id),
+          tier_policy: left.tier_policy.or(right.tier_policy),
+          ..WalkState::default()
+        })
+      }
       PlanNode::SetOp { .. }
       | PlanNode::Values(_)
       | PlanNode::TableFunc(_)

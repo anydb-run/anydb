@@ -56,7 +56,7 @@ pub struct AnalyzePlan {
   pub index_id: Option<i64>,
   /// Analyzed column identifiers.
   pub column_id_li: Vec<ColId>,
-  /// Primary-key column used to split sampling ranges.
+  /// Handle column used to split sampling ranges.
   pub primary_col_id: ColId,
   /// Rows sampled per range.
   pub sample_size: u64,
@@ -107,6 +107,9 @@ impl AnalyzePlan {
   }
 
   /// Builds an index-statistics plan with the statistics resource policy.
+  ///
+  /// Without a separate primary-key argument, the first index key column
+  /// splits the sampling ranges.
   pub fn index(
     table_id: i64,
     index_id: i64,
@@ -141,8 +144,12 @@ impl AnalyzePlan {
 }
 
 /// Builds the identity output offset list of `col_cnt` columns.
+///
+/// A coprocessor response cannot address more than `u32::MAX` columns, so an
+/// oversized request yields no offsets instead of a saturated column index.
 pub fn output_offset_li(col_cnt: usize) -> Vec<u32> {
-  (0..col_cnt)
-    .map(|index| u32::try_from(index).unwrap_or(u32::MAX))
-    .collect()
+  let Ok(col_cnt) = u32::try_from(col_cnt) else {
+    return Vec::new();
+  };
+  (0..col_cnt).collect()
 }

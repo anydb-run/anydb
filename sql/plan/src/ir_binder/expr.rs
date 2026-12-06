@@ -44,7 +44,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       IrExpr::Column { qualifier_li, name } => {
         let qualifier_li: Vec<String> = qualifier_li.iter().map(fold::<D>).collect();
         let name = fold::<D>(name);
-        let col = scope.resolve(&qualifier_li, &name)?;
+        let col = scope.resolve(&qualifier_li, &name, D::COLUMN_CASE_SENSITIVE)?;
         let ty = ExprTy {
           sql_type: col.sql_type,
           nullable: col.nullable,
@@ -192,7 +192,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         let Some(name_text) = call.name.last().map(fold::<D>) else {
           return Err(Error::Unsupported("function name"));
         };
-        let Some(func) = FuncId::from_name(&name_text) else {
+        // Built-in function names are case-insensitive regardless of the
+        // dialect's identifier folding, so a preserve-case dialect such as
+        // MariaDB must still resolve `LOWER` to `lower`.
+        let Some(func) = FuncId::from_name(&name_text.to_ascii_lowercase()) else {
           return Err(Error::Unsupported("unknown function"));
         };
         let mut arg_expr_li = Vec::with_capacity(arg_li.len());
@@ -216,7 +219,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           },
           ty,
         )?;
-        self.plan.set_func_name(id, name_text.as_str())?;
+        self.plan.set_func_name(id, func.sql_name())?;
         Ok((id, ty))
       }
       IrExpr::Cast {
@@ -256,38 +259,29 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         low,
         high,
         negated,
-        symmetric: _,
+        symmetric,
       } => {
-        let (subject, ty) = self.lower_expr_at(expr, scope, next)?;
+        let (subject, _) = self.lower_expr_at(expr, scope, next)?;
         let (low, _) = self.lower_expr_at(low, scope, next)?;
         let (high, _) = self.lower_expr_at(high, scope, next)?;
         let bool_ty = ExprTy {
           sql_type: SqlType::Bool,
           nullable: true,
         };
-        let lower = self.plan.push_expr(
-          ExprNode::Binary {
-            op: PlanBinaryOp::Ge,
-            left: subject,
-            right: low,
-          },
-          bool_ty,
-        )?;
-        let upper = self.plan.push_expr(
-          ExprNode::Binary {
-            op: PlanBinaryOp::Le,
-            left: subject,
-            right: high,
-          },
-          bool_ty,
-        )?;
-        let between = self.plan.push_expr(ExprNode::And(lower, upper), bool_ty)?;
+        let mut between = self.push_between_arm(subject, low, high, bool_ty)?;
+        if *symmetric {
+          // `BETWEEN SYMMETRIC` admits either bound order, which expands to
+          // the union of both non-symmetric tests.
+          let swapped = self.push_between_arm(subject, high, low, bool_ty)?;
+          between = self
+            .plan
+            .push_expr(ExprNode::Or(between, swapped), bool_ty)?;
+        }
         let id = if *negated {
           self.plan.push_expr(ExprNode::Not(between), bool_ty)?
         } else {
           between
         };
-        let _ = ty;
         Ok((id, bool_ty))
       }
       IrExpr::InList { .. }
@@ -301,6 +295,33 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         Err(Error::Unsupported("star outside a target list"))
       }
     }
+  }
+
+  /// Builds `subject >= low AND subject <= high`.
+  fn push_between_arm(
+    &mut self,
+    subject: ExprId,
+    low: ExprId,
+    high: ExprId,
+    bool_ty: ExprTy,
+  ) -> Result<ExprId> {
+    let lower = self.plan.push_expr(
+      ExprNode::Binary {
+        op: PlanBinaryOp::Ge,
+        left: subject,
+        right: low,
+      },
+      bool_ty,
+    )?;
+    let upper = self.plan.push_expr(
+      ExprNode::Binary {
+        op: PlanBinaryOp::Le,
+        left: subject,
+        right: high,
+      },
+      bool_ty,
+    )?;
+    self.plan.push_expr(ExprNode::And(lower, upper), bool_ty)
   }
 
   pub(super) fn literal(&mut self, node: ExprNode, sql_type: SqlType) -> Result<(ExprId, ExprTy)> {
