@@ -176,6 +176,15 @@ impl KvError {
       // An expired deadline needs a renewed budget; replaying it would only
       // consume the remaining budget without making progress.
       Self::Grpc(inner) => !inner.is_timeout() && inner.is_retryable(),
+      // Forward the base layer's recovery class instead of flattening every
+      // wrapped failure into a permanent one.
+      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
+      Self::Base(BaseError::Io(io_err)) => matches!(
+        io_err.kind(),
+        io::ErrorKind::ConnectionReset
+          | io::ErrorKind::ConnectionAborted
+          | io::ErrorKind::BrokenPipe
+      ),
       Self::Timeout(_)
       | Self::Tuple(_)
       | Self::InvalidKeyspace(_)

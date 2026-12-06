@@ -12,8 +12,13 @@ use ihash::HashSet;
 pub use req::*;
 
 use crate::{
-  copr::CoprBatch, error::KvResult, keyspace::KeyspaceCodec, mock::MockTiKvClient,
-  real::TiKvClient, txn::MutationEntry,
+  copr::CoprBatch,
+  error::KvResult,
+  keyspace::KeyspaceCodec,
+  mock::MockTiKvClient,
+  real::TiKvClient,
+  region::{RegionMeta, RegionSplitLi},
+  txn::MutationEntry,
 };
 
 /// Encoded key/value pair list.
@@ -21,6 +26,40 @@ pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Optional value list aligned with a key list.
 pub type ValueLi = Vec<Option<Vec<u8>>>;
+
+/// Appends the routes of one region piece, split at its bucket boundaries.
+///
+/// Large regions are split at their bucket boundaries so each coprocessor task
+/// stays small and can be scheduled independently.
+pub(crate) fn push_route_li(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
+  match meta.bucket.as_ref() {
+    Some(bucket) if !bucket.key_li.is_empty() => {
+      for (start, end) in bucket.sub_range_li(&begin, &end) {
+        out.push(Route {
+          start,
+          end,
+          region_id: meta.id,
+          store_id: meta.store_id,
+        });
+      }
+    }
+    _ => out.push(Route {
+      start: begin,
+      end,
+      region_id: meta.id,
+      store_id: meta.store_id,
+    }),
+  }
+}
+
+/// Converts one region split into routes in ascending order.
+pub(crate) fn route_li_from_split(split_li: RegionSplitLi) -> Vec<Route> {
+  let mut out = Vec::new();
+  for (meta, start, end) in split_li {
+    push_route_li(&mut out, &meta, start, end);
+  }
+  out
+}
 
 /// Builds and boxes one client future on a transient helper frame.
 ///

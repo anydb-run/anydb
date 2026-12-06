@@ -300,15 +300,6 @@ impl TiKvClient {
       let has_more_region = !effective_meta.end_key.is_empty()
         && (task.range.end.is_empty() || effective_meta.end_key < task.range.end);
       if desc {
-        // A split shrinks the served region below the requested upper bound;
-        // the right half `[effective_meta.end_key, upper)` was not scanned and
-        // must be consumed before descending below the left half.
-        if !effective_meta.end_key.is_empty()
-          && effective_meta.end_key.as_slice() < upper.as_slice()
-        {
-          cursor = upper.clone();
-          continue;
-        }
         // TiKV reports the covered prefix; the next page starts at its start.
         let Some(range) = resp
           .range
@@ -493,17 +484,6 @@ impl TiKvClient {
       record_window(&window, response_rtt(detail));
       drop(permit);
       if desc {
-        // A split shrank the served region below the page's upper bound; the
-        // right remainder must be re-routed before descending further.
-        if !effective_meta.end_key.is_empty()
-          && effective_meta.end_key.as_slice() < cursor.as_slice()
-        {
-          out.next_range = Some(coprocessor::KeyRange {
-            start: cursor.clone(),
-            end: cursor.clone(),
-          });
-          return Ok(());
-        }
         // The stream resumes from the lowest key this page covered.
         let next_upper = match resp.range.filter(|range| range.end > range.start) {
           Some(range) if range.start.as_slice() < cursor.as_slice() => range.start,

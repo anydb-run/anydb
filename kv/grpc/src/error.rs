@@ -21,9 +21,6 @@ pub(crate) const STATUS_DEADLINE_EXCEEDED: i32 = 4;
 /// gRPC status code for an unavailable server.
 pub(crate) const STATUS_UNAVAILABLE: i32 = 14;
 
-/// PostgreSQL `connection_failure`.
-const SQLSTATE_CONNECTION_FAILURE: &str = "08006";
-
 /// gRPC status returned by a server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrpcStatus {
@@ -118,12 +115,14 @@ impl GrpcError {
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Io(_) => SQLSTATE_IO_ERROR,
       Self::Protocol(_) | Self::Encode(_) | Self::Decode(_) => SQLSTATE_PROTOCOL_VIOLATION,
-      Self::Closed | Self::Unavailable => SQLSTATE_CONNECTION_FAILURE,
+      // A closed or unavailable connection is an I/O failure, matching the
+      // `From<KvError> for BaseError` mapping of `Io` to `58030`.
+      Self::Closed | Self::Unavailable => SQLSTATE_IO_ERROR,
       Self::Status(status) => {
         if status.code == STATUS_CANCELLED || status.code == STATUS_DEADLINE_EXCEEDED {
           SQLSTATE_QUERY_CANCELED
         } else if status.code == STATUS_UNAVAILABLE {
-          SQLSTATE_CONNECTION_FAILURE
+          SQLSTATE_IO_ERROR
         } else {
           SQLSTATE_INTERNAL_ERROR
         }

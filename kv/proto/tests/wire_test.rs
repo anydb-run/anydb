@@ -211,7 +211,7 @@ fn cdc_kv_api_tag() -> Result<(), prost::DecodeError> {
 }
 
 #[test]
-fn cdc_event_error_uses_tag_five() -> Result<(), prost::DecodeError> {
+fn cdc_event_error_uses_tag_five() -> Result<(), String> {
   let event = Event {
     region_id: 9,
     index: 3,
@@ -225,10 +225,10 @@ fn cdc_event_error_uses_tag_five() -> Result<(), prost::DecodeError> {
       ..Error::default()
     }))),
   };
-  let tag = EventTag::decode(event.encode_to_vec().as_slice())?;
+  let tag =
+    EventTag::decode(event.encode_to_vec().as_slice()).map_err(|error| error.to_string())?;
   assert_eq!(tag.region_id, 9);
-  assert!(tag.error.is_some(), "missing tag 5");
-  let error = tag.error.unwrap();
+  let error = tag.error.as_ref().ok_or("missing tag 5")?;
   assert_eq!(
     error.cluster_id_mismatch,
     Some(ClusterIdMismatch {

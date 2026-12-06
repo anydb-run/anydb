@@ -106,10 +106,16 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Kv(err) => err.is_retryable(),
-      Self::Base(err) => matches!(
-        err,
-        BaseError::Conflict | BaseError::Deadlock | BaseError::Timeout(_)
+      // An expired timeout is final: replaying it would outlive the caller's
+      // budget. Only conflicts and transient connection faults are replayable.
+      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
+      Self::Base(BaseError::Io(io_err)) => matches!(
+        io_err.kind(),
+        io::ErrorKind::ConnectionReset
+          | io::ErrorKind::ConnectionAborted
+          | io::ErrorKind::BrokenPipe
       ),
+      Self::Base(_) => false,
       Self::Mesh(MeshError::QueueFull { .. }) => true,
       Self::SpillOverflow { .. } => true,
       Self::Mesh(_)

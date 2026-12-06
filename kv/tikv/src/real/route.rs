@@ -15,7 +15,7 @@ use super::{
   },
 };
 use crate::{
-  backend::Route,
+  backend::{Route, push_route_li},
   error::{KvError, KvResult},
   region::RegionMeta,
   txn::{MutOp, MutationEntry, ReadMode},
@@ -340,7 +340,7 @@ impl TiKvClient {
     };
     let mut out = Vec::new();
     for (meta, begin, end) in split_li {
-      push_routes(&mut out, &meta, begin, end);
+      push_route_li(&mut out, &meta, begin, end);
     }
     out
   }
@@ -350,7 +350,7 @@ impl TiKvClient {
     let cache = self.transport.cache().borrow();
     let mut out = Vec::new();
     for (meta, begin, end) in cache.split_range_prefix(start, end, max_region) {
-      push_routes(&mut out, &meta, begin, end);
+      push_route_li(&mut out, &meta, begin, end);
     }
     out
   }
@@ -362,37 +362,12 @@ impl TiKvClient {
     let mut out = Vec::new();
     for (meta, begin, end) in cache.split_range_suffix(lower, upper, max_region) {
       let mark = out.len();
-      push_routes(&mut out, &meta, begin, end);
+      push_route_li(&mut out, &meta, begin, end);
       // The suffix is consumed from the highest key downward, so each region's
       // bucket pieces must be reversed too.
       out[mark..].reverse();
     }
     out
-  }
-}
-
-/// Appends the routes of one region piece, split at its bucket boundaries.
-///
-/// Large regions are split at their bucket boundaries so each coprocessor task
-/// stays small and can be scheduled independently.
-fn push_routes(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
-  match meta.bucket.as_ref() {
-    Some(bucket) if !bucket.key_li.is_empty() => {
-      for (start, end) in bucket.sub_range_li(&begin, &end) {
-        out.push(Route {
-          start,
-          end,
-          region_id: meta.id,
-          store_id: meta.store_id,
-        });
-      }
-    }
-    _ => out.push(Route {
-      start: begin,
-      end,
-      region_id: meta.id,
-      store_id: meta.store_id,
-    }),
   }
 }
 

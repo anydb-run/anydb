@@ -289,7 +289,7 @@ impl GrpcChannel {
           let new_len = first.as_ref().map_or(0, LocalBuf::len)
             + if spilled { spill.len() } else { 0 }
             + buf.len();
-          if new_len > PREFIX_LEN + max_decode_byte_cnt {
+          if new_len > max_decode_byte_cnt.saturating_add(PREFIX_LEN) {
             return Err(GrpcError::Protocol(
               "response frame exceeds max_decode_byte_cnt",
             ));

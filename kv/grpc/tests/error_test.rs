@@ -39,7 +39,10 @@ fn only_transient_status_stays_replayable() {
 fn cancelled_and_deadline_status_map_to_query_canceled() {
   assert_eq!(status(1).sqlstate(), "57014");
   assert_eq!(status(4).sqlstate(), "57014");
-  assert_eq!(status(14).sqlstate(), "08006");
+  assert_eq!(status(14).sqlstate(), "58030");
+  // A closed or unavailable connection is an I/O failure on every layer.
+  assert_eq!(GrpcError::Closed.sqlstate(), "58030");
+  assert_eq!(GrpcError::Unavailable.sqlstate(), "58030");
   assert_eq!(status(2).sqlstate(), "XX000");
   assert_eq!(
     GrpcError::Timeout(TimeoutKind::Transaction).sqlstate(),

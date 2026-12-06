@@ -172,6 +172,10 @@ impl TiKvClient {
         // The main request carries task 0; its failure must not discard the
         // responses of the other tasks already executed by the same store.
         let mut main_failed = false;
+        // Tracks which tasks of this store batch were acknowledged. A busy
+        // read pool may return the main region error with no per-task
+        // responses, and unacknowledged tasks must be replayed, not dropped.
+        let mut handled_li = vec![false; entry_li.len()];
         if let Some(error) = resp.region_error.as_ref()
           && let Some(first) = entry_li.first()
         {
@@ -202,7 +206,6 @@ impl TiKvClient {
               next_remaining_li.push((first.2.clone(), first.3));
             }
             retry_class = Some(retry_class.unwrap_or(RetryClass::ServerIsBusy { backoff_ms: 0 }));
-            main_failed = true;
           } else if !resp.other_error.is_empty() {
             return Err(KvError::Coprocessor("tikv store batch failed"));
           } else {
@@ -221,14 +224,14 @@ impl TiKvClient {
             }
           }
         }
-        if main_failed && resp.batch_response_li.is_empty() {
-          attempt_usage.accept(&mut out.usage);
-          self.add_usage(attempt_usage.value());
-          record_window(&window, attempt_rtt);
-          continue;
+        if let Some(handled) = handled_li.first_mut() {
+          *handled = true;
         }
         for batch_resp in resp.batch_response_li {
           let task_index = usize::try_from(batch_resp.task_id).ok();
+          if let Some(handled) = task_index.and_then(|idx| handled_li.get_mut(idx)) {
+            *handled = true;
+          }
           let entry = task_index.and_then(|idx| entry_li.get(idx));
           if let Some(error) = batch_resp.region_error {
             let failing = entry
@@ -278,6 +281,19 @@ impl TiKvClient {
           } else {
             decode_select(&mut out.row_li, &batch_resp.data, &req.out_field_li)?;
           }
+        }
+        // Any task without an explicit response was not executed (a busy read
+        // pool returns only the main region error); replay it instead of
+        // silently dropping its range.
+        for (idx, entry) in entry_li.iter().enumerate() {
+          if handled_li.get(idx).is_some_and(|handled| *handled) {
+            continue;
+          }
+          next_remaining_li.push((entry.2.clone(), entry.3));
+          retry_class.get_or_insert(RetryClass::ServerIsBusy { backoff_ms: 0 });
+          last_err.get_or_insert(KvError::RegionError(
+            "tikv store batch omitted task response",
+          ));
         }
         attempt_usage.accept(&mut out.usage);
         self.add_usage(attempt_usage.value());

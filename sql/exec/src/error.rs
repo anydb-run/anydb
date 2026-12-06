@@ -1,6 +1,7 @@
 //! Executor failures and their PostgreSQL 19 diagnostics.
 
 use core::result;
+use std::io;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
@@ -252,6 +253,14 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Base(AnydbBaseError::Conflict | AnydbBaseError::Deadlock) => true,
+      // A reset or aborted connection can be replayed, unlike a generic I/O
+      // failure that may describe a permanent local fault.
+      Self::Base(AnydbBaseError::Io(io_err)) => matches!(
+        io_err.kind(),
+        io::ErrorKind::ConnectionReset
+          | io::ErrorKind::ConnectionAborted
+          | io::ErrorKind::BrokenPipe
+      ),
       Self::Store(err) => err.is_retryable(),
       Self::Kv(err) => err.is_retryable(),
       Self::AutoId(AutoIdErr::Kv(err)) => err.is_retryable(),
