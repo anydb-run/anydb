@@ -69,8 +69,6 @@ pub enum ForyType {
   Struct(u32),
   /// Enum identified by its Fory user type id.
   Enum(u32),
-  /// Wire type with no local value mapping; it can only be skipped.
-  Opaque,
 }
 
 impl ForyType {
@@ -107,7 +105,6 @@ impl ForyType {
       Self::Map(..) => tid::MAP,
       Self::Struct(_) => tid::COMPATIBLE_STRUCT,
       Self::Enum(_) => tid::ENUM,
-      Self::Opaque => tid::UNKNOWN,
     }
   }
 
@@ -278,53 +275,67 @@ impl FieldType {
       generic_li,
     })
   }
-
-  /// Converts this wire type into the schema type model.
-  pub(crate) fn to_type(&self) -> Result<ForyType> {
-    let base = match self.id {
-      tid::BOOL => ForyType::Bool,
-      tid::INT8 => ForyType::I8,
-      tid::UINT8 => ForyType::U8,
-      tid::INT16 => ForyType::I16,
-      tid::UINT16 => ForyType::U16,
-      tid::INT32 | tid::VARINT32 => ForyType::I32,
-      tid::UINT32 | tid::VAR_UINT32 => ForyType::U32,
-      tid::INT64 | tid::VARINT64 | tid::TAGGED_INT64 => ForyType::I64,
-      tid::UINT64 | tid::VAR_UINT64 | tid::TAGGED_UINT64 => ForyType::U64,
-      tid::INT128 => ForyType::I128,
-      tid::U128 => ForyType::U128,
-      tid::FLOAT32 => ForyType::F32,
-      tid::FLOAT64 => ForyType::F64,
-      tid::STRING => ForyType::Text,
-      tid::BINARY | tid::UINT8_ARRAY => ForyType::Bytes,
-      tid::TIMESTAMP => ForyType::Timestamp,
-      tid::DECIMAL => ForyType::Decimal,
-      tid::LIST => ForyType::List(Box::new(generic_type(self, 0)?)),
-      tid::MAP => ForyType::Map(
-        Box::new(generic_type(self, 0)?),
-        Box::new(generic_type(self, 1)?),
-      ),
-      tid::COMPATIBLE_STRUCT | tid::STRUCT | tid::NAMED_STRUCT | tid::NAMED_COMPATIBLE_STRUCT => {
-        ForyType::Struct(u32::MAX)
-      }
-      tid::ENUM | tid::NAMED_ENUM => ForyType::Enum(u32::MAX),
-      _ => return Err(Error::UnsupportedType(self.id)),
-    };
-    Ok(base)
-  }
 }
 
-fn generic_type(field_type: &FieldType, index: usize) -> Result<ForyType> {
-  let generic = field_type
-    .generic_li
-    .get(index)
-    .ok_or(Error::Schema("collection metadata has no element type"))?;
-  let ty = generic.to_type()?;
-  Ok(if generic.nullable {
-    ForyType::Optional(Box::new(ty))
-  } else {
-    ty
-  })
+/// One field decoded from a remote TypeDef body.
+#[derive(Debug, Clone)]
+pub(crate) struct WireField {
+  /// Tag id, or `-1` when the field is identified by name.
+  pub(crate) tag: i32,
+  /// Precomputed snake_case name of a name-identified field.
+  pub(crate) snake_name: String,
+  /// Whether an explicit null is admitted.
+  pub(crate) nullable: bool,
+  /// Exact wire type decoded from the body.
+  pub(crate) wire: FieldType,
+}
+
+/// One struct or message definition decoded from the wire.
+///
+/// Remote metadata only needs the decoded field shapes, so this keeps
+/// [`FieldType`] values directly instead of building local `ForyType` trees.
+#[derive(Debug, Clone)]
+pub(crate) struct WireTypeDef {
+  /// Fory user type id, or `u32::MAX` when registered by name.
+  pub(crate) type_id: u32,
+  /// Message name.
+  pub(crate) name: String,
+  /// Fields in wire order.
+  pub(crate) field_li: Vec<WireField>,
+}
+
+impl WireTypeDef {
+  /// Decodes a TypeDef frame including its eight-byte header.
+  pub(crate) fn from_reader(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    is_struct: bool,
+  ) -> Result<Self> {
+    let header = reader.read_i64()?;
+    if header & meta::RESERVED_META_MASK != 0 {
+      return Err(Error::Corrupt("metadata header has reserved flags"));
+    }
+    if header & meta::COMPRESS_META_FLAG != 0 {
+      return Err(Error::Corrupt("compressed metadata is unsupported"));
+    }
+    let mut size = (header & 0xff) as usize;
+    if size == meta::TYPE_META_SIZE_INLINE {
+      size = size
+        .checked_add(reader.read_var_u32()? as usize)
+        .ok_or(Error::Corrupt("metadata size overflows"))?;
+    }
+    if size > meta::MAX_TYPE_META_BYTE {
+      return Err(Error::Corrupt("metadata body exceeds the size limit"));
+    }
+    let body = reader.take(size)?;
+    validate_hash(header, body)?;
+    let mut body_reader = Reader::new(body);
+    let type_def = meta::read_body(&mut body_reader, depth, is_struct)?;
+    if !body_reader.is_empty() {
+      return Err(Error::Corrupt("metadata size does not match its body"));
+    }
+    Ok(type_def)
+  }
 }
 
 /// One declared field.
@@ -344,11 +355,6 @@ impl FieldDef {
   /// Field metadata for this field.
   pub(crate) fn field_type(&self) -> FieldType {
     self.ty.field_type(self.nullable)
-  }
-
-  /// Non-negative tag id.
-  pub(crate) fn tag_id(&self) -> Option<u32> {
-    u32::try_from(self.tag).ok()
   }
 }
 
@@ -433,36 +439,31 @@ impl TypeDef {
         field.nullable = nullable;
       }
     }
-    validate_field_li(&field_li)?;
+    validate_field_identity(
+      field_li.len(),
+      field_li
+        .iter()
+        .map(|field| (field.tag, field.name.as_str())),
+    )?;
     let field_li = sort_field_li(field_li);
     let wire_li = field_li.iter().map(FieldDef::field_type).collect();
-    Ok(Self::from_wire(type_id, name.to_owned(), field_li, wire_li))
-  }
-
-  /// Builds a definition whose field order and wire types are authoritative.
-  pub(crate) fn from_wire(
-    type_id: u32,
-    name: String,
-    field_li: Vec<FieldDef>,
-    wire_li: Vec<FieldType>,
-  ) -> Self {
     let snake_name_li = field_li
       .iter()
       .map(|field| {
-        if field.tag_id().is_some() || field.name.is_empty() {
-          String::new()
-        } else {
+        if field.tag < 0 && !field.name.is_empty() {
           to_snake_case(&field.name)
+        } else {
+          String::new()
         }
       })
       .collect();
-    Self {
+    Ok(Self {
       type_id,
-      name,
+      name: name.to_owned(),
       field_li,
       wire_li,
       snake_name_li,
-    }
+    })
   }
 
   /// Exact wire type of the field at `index`.
@@ -551,38 +552,6 @@ impl TypeDef {
     }
     Ok(())
   }
-
-  /// Decodes a TypeDef frame including its eight-byte header.
-  pub(crate) fn from_reader(
-    reader: &mut Reader<'_>,
-    depth: usize,
-    is_struct: bool,
-  ) -> Result<Self> {
-    let header = reader.read_i64()?;
-    if header & meta::RESERVED_META_MASK != 0 {
-      return Err(Error::Corrupt("metadata header has reserved flags"));
-    }
-    if header & meta::COMPRESS_META_FLAG != 0 {
-      return Err(Error::Corrupt("compressed metadata is unsupported"));
-    }
-    let mut size = (header & 0xff) as usize;
-    if size == meta::TYPE_META_SIZE_INLINE {
-      size = size
-        .checked_add(reader.read_var_u32()? as usize)
-        .ok_or(Error::Corrupt("metadata size overflows"))?;
-    }
-    if size > meta::MAX_TYPE_META_BYTE {
-      return Err(Error::Corrupt("metadata body exceeds the size limit"));
-    }
-    let body = reader.take(size)?;
-    validate_hash(header, body)?;
-    let mut body_reader = Reader::new(body);
-    let type_def = meta::read_body(&mut body_reader, depth, is_struct)?;
-    if !body_reader.is_empty() {
-      return Err(Error::Corrupt("metadata size does not match its body"));
-    }
-    Ok(type_def)
-  }
 }
 
 /// Splits a declared type name into its Fory namespace and type name.
@@ -597,30 +566,33 @@ fn split_type_name(name: &str) -> Result<(&str, &str)> {
   }
 }
 
-/// Rejects the field shapes that the wire grammar cannot represent.
-pub(crate) fn validate_field_li(field_li: &[FieldDef]) -> Result<()> {
-  if field_li.len() > MAX_TYPE_FIELD {
+/// Rejects the field tag and name shapes that the wire grammar cannot represent.
+pub(crate) fn validate_field_identity<'a>(
+  len: usize,
+  iter: impl Iterator<Item = (i32, &'a str)>,
+) -> Result<()> {
+  if len > MAX_TYPE_FIELD {
     return Err(Error::Schema("type definition has too many fields"));
   }
   let mut tag_set: HashSet<u32> = HashSet::new();
   let mut name_set: HashSet<&str> = HashSet::new();
   let mut snake_set: HashSet<String> = HashSet::new();
-  for field in field_li {
-    if field.tag < -1 || field.tag > MAX_FIELD_ID {
+  for (tag, name) in iter {
+    if !(-1..=MAX_FIELD_ID).contains(&tag) {
       return Err(Error::Schema("field tag is outside the Fory range"));
     }
-    if field.tag >= 0 {
-      if !tag_set.insert(field.tag as u32) {
+    if tag >= 0 {
+      if !tag_set.insert(tag as u32) {
         return Err(Error::Schema("duplicate field tag id"));
       }
     } else {
-      if field.name.is_empty() {
+      if name.is_empty() {
         return Err(Error::Schema("name-identified field must have a name"));
       }
-      if !name_set.insert(field.name.as_str()) {
+      if !name_set.insert(name) {
         return Err(Error::Schema("duplicate field name"));
       }
-      if !snake_set.insert(to_snake_case(&field.name)) {
+      if !snake_set.insert(to_snake_case(name)) {
         return Err(Error::Schema("duplicate snake_case field name"));
       }
     }

@@ -6,7 +6,10 @@ use ihash::HashMap;
 
 use crate::{
   error::{Error, Result},
-  schema::{FieldDef, FieldType, ForyType, MAX_FIELD_ID, TypeDef, validate_field_li},
+  ident::to_snake_case,
+  schema::{
+    FieldDef, FieldType, MAX_FIELD_ID, TypeDef, WireField, WireTypeDef, validate_field_identity,
+  },
   type_id as tid,
   wire::{Reader, put_var_u32},
 };
@@ -90,8 +93,11 @@ pub(crate) fn put_meta_string(out: &mut Vec<u8>, value: &str) -> Result<()> {
   Ok(())
 }
 
-/// Reads one field from a TypeDef body, retaining its exact wire type.
-pub(crate) fn read_field(reader: &mut Reader<'_>, depth: usize) -> Result<(FieldDef, FieldType)> {
+/// Reads one field identity and exact wire type from a TypeDef body.
+pub(crate) fn read_field(
+  reader: &mut Reader<'_>,
+  depth: usize,
+) -> Result<(i32, String, bool, FieldType)> {
   let header = reader.read_u8()?;
   if header & 1 != 0 {
     return Err(Error::Corrupt("reference tracking is unsupported"));
@@ -109,16 +115,7 @@ pub(crate) fn read_field(reader: &mut Reader<'_>, depth: usize) -> Result<(Field
       return Err(Error::Corrupt("field id exceeds the Fory limit"));
     }
     let wire = FieldType::read_meta(reader, false, nullable, depth)?;
-    let ty = wire.to_type().unwrap_or(ForyType::Opaque);
-    return Ok((
-      FieldDef {
-        tag: tag as i32,
-        name: String::new(),
-        ty,
-        nullable,
-      },
-      wire,
-    ));
+    return Ok((tag as i32, String::new(), nullable, wire));
   }
   let mut name_len = usize::from((header >> 2) & 0b1111);
   if name_len == 0b1111 {
@@ -133,20 +130,15 @@ pub(crate) fn read_field(reader: &mut Reader<'_>, depth: usize) -> Result<(Field
     return Err(Error::Corrupt("compressed field names are unsupported"));
   }
   let name = from_utf8(name).map_err(|_| Error::Corrupt("field name is not valid UTF-8"))?;
-  let ty = wire.to_type().unwrap_or(ForyType::Opaque);
-  Ok((
-    FieldDef {
-      tag: -1,
-      name: name.to_owned(),
-      ty,
-      nullable,
-    },
-    wire,
-  ))
+  Ok((-1, name.to_owned(), nullable, wire))
 }
 
 /// Reads a TypeDef body whose struct kind must match the wire type id.
-pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) -> Result<TypeDef> {
+pub(crate) fn read_body(
+  reader: &mut Reader<'_>,
+  depth: usize,
+  is_struct: bool,
+) -> Result<WireTypeDef> {
   let meta_header = reader.read_u8()?;
   if meta_header & STRUCT_FLAG == 0 {
     if is_struct {
@@ -164,12 +156,11 @@ pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) 
     } else {
       let _ = reader.read_var_u32()?;
     }
-    return Ok(TypeDef::from_wire(
-      u32::MAX,
-      String::new(),
-      Vec::new(),
-      Vec::new(),
-    ));
+    return Ok(WireTypeDef {
+      type_id: u32::MAX,
+      name: String::new(),
+      field_li: Vec::new(),
+    });
   }
   if !is_struct {
     return Err(Error::Corrupt(
@@ -213,14 +204,33 @@ pub(crate) fn read_body(reader: &mut Reader<'_>, depth: usize, is_struct: bool) 
     type_id
   };
   let mut field_li = Vec::with_capacity(field_count);
-  let mut wire_li = Vec::with_capacity(field_count);
   for _ in 0..field_count {
-    let (field, wire) = read_field(reader, depth)?;
-    field_li.push(field);
-    wire_li.push(wire);
+    field_li.push(read_field(reader, depth)?);
   }
-  validate_field_li(&field_li)?;
-  Ok(TypeDef::from_wire(type_id, name, field_li, wire_li))
+  validate_field_identity(
+    field_count,
+    field_li
+      .iter()
+      .map(|(tag, field_name, ..)| (*tag, field_name.as_str())),
+  )?;
+  let field_li = field_li
+    .into_iter()
+    .map(|(tag, field_name, nullable, wire)| WireField {
+      snake_name: if tag < 0 && !field_name.is_empty() {
+        to_snake_case(&field_name)
+      } else {
+        String::new()
+      },
+      tag,
+      nullable,
+      wire,
+    })
+    .collect();
+  Ok(WireTypeDef {
+    type_id,
+    name,
+    field_li,
+  })
 }
 
 fn read_meta_string(reader: &mut Reader<'_>) -> Result<String> {
@@ -288,10 +298,10 @@ impl MetaWrite {
   }
 }
 
-/// One metadata table slot retaining its TypeDef and struct kind.
+/// One metadata table slot retaining its wire TypeDef and struct kind.
 #[derive(Debug, Clone)]
 struct TypeSlot {
-  type_def: TypeDef,
+  type_def: WireTypeDef,
   is_struct: bool,
 }
 
@@ -308,8 +318,6 @@ pub(crate) struct WireInfo {
   pub(crate) id: u32,
   /// Struct TypeDef index when the value carries metadata.
   pub(crate) type_def: Option<usize>,
-  /// Numeric user type id carried by kinds that declare one.
-  pub(crate) user_type_id: Option<u32>,
 }
 
 impl MetaRead {
@@ -345,16 +353,11 @@ impl MetaRead {
         | tid::NAMED_EXT
         | tid::NAMED_UNION
     ) {
-      let user_type_id = if matches!(id, tid::ENUM | tid::STRUCT | tid::EXT | tid::TYPED_UNION) {
-        Some(reader.read_var_u32()?)
-      } else {
-        None
-      };
-      return Ok(WireInfo {
-        id,
-        type_def: None,
-        user_type_id,
-      });
+      if matches!(id, tid::ENUM | tid::STRUCT | tid::EXT | tid::TYPED_UNION) {
+        // Consume the user type id varint even though the decoder does not use it.
+        let _ = reader.read_var_u32()?;
+      }
+      return Ok(WireInfo { id, type_def: None });
     }
     let marker = reader.read_var_u32()?;
     let index = (marker >> 1) as usize;
@@ -372,13 +375,12 @@ impl MetaRead {
       return Ok(WireInfo {
         id,
         type_def: Some(index),
-        user_type_id: None,
       });
     }
     if index != self.type_def_li.len() {
       return Err(Error::Corrupt("metadata index is out of order"));
     }
-    let type_def = TypeDef::from_reader(reader, depth + 1, is_struct)?;
+    let type_def = WireTypeDef::from_reader(reader, depth + 1, is_struct)?;
     self.type_def_li.push(TypeSlot {
       type_def,
       is_struct,
@@ -386,12 +388,11 @@ impl MetaRead {
     Ok(WireInfo {
       id,
       type_def: Some(index),
-      user_type_id: None,
     })
   }
 
-  /// Borrows a decoded TypeDef.
-  pub(crate) fn type_def(&self, index: usize) -> Result<&TypeDef> {
+  /// Borrows a decoded wire TypeDef.
+  pub(crate) fn type_def(&self, index: usize) -> Result<&WireTypeDef> {
     self
       .type_def_li
       .get(index)

@@ -4,7 +4,7 @@ use super::{ForyDecode, ForyEncode, ForyTypeDef};
 use crate::{
   error::{Error, Result},
   meta::{MAX_DEPTH, MetaRead, MetaWrite},
-  schema::{FieldType, TypeDef},
+  schema::{FieldType, TypeDef, WireTypeDef},
   type_id as tid,
   wire::{Reader, read_root_header},
 };
@@ -234,7 +234,7 @@ impl<'a> DecodeContext<'a> {
 /// instead of its numeric id, including a numeric definition that declares
 /// name-identified fields; those compare by name, every other definition
 /// compares by numeric id.
-fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
+fn validate_typedef(wire: &WireTypeDef, expected: &TypeDef) -> Result<()> {
   if expected.is_named() {
     if wire.type_id != u32::MAX {
       return Err(Error::Corrupt(
@@ -266,16 +266,13 @@ fn validate_typedef(wire: &TypeDef, expected: &TypeDef) -> Result<()> {
     if local.nullable != remote.nullable {
       return Err(Error::Corrupt("wire field nullability does not match"));
     }
-    if local.tag < 0 && wire.snake_name(index) != expected.snake_name(index) {
+    if local.tag < 0 && remote.snake_name != expected.snake_name(index) {
       return Err(Error::Corrupt("wire field name does not match"));
     }
     let local_wire = expected
       .wire_type(index)
       .ok_or(Error::Corrupt("wire field type is missing"))?;
-    let remote_wire = wire
-      .wire_type(index)
-      .ok_or(Error::Corrupt("wire field type is missing"))?;
-    validate_field_type(local_wire, remote_wire)?;
+    validate_field_type(local_wire, &remote.wire)?;
   }
   Ok(())
 }

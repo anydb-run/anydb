@@ -8,30 +8,18 @@ pub(crate) const BOOL: u32 = 1;
 pub(crate) const INT8: u32 = 2;
 /// Signed 16-bit integer.
 pub(crate) const INT16: u32 = 3;
-/// Fixed-width signed 32-bit integer.
-pub(crate) const INT32: u32 = 4;
 /// ZigZag variable-width signed 32-bit integer.
 pub(crate) const VARINT32: u32 = 5;
-/// Fixed-width signed 64-bit integer.
-pub(crate) const INT64: u32 = 6;
 /// ZigZag variable-width signed 64-bit integer.
 pub(crate) const VARINT64: u32 = 7;
-/// Tagged signed 64-bit integer.
-pub(crate) const TAGGED_INT64: u32 = 8;
 /// Unsigned 8-bit integer.
 pub(crate) const UINT8: u32 = 9;
 /// Unsigned 16-bit integer.
 pub(crate) const UINT16: u32 = 10;
-/// Fixed-width unsigned 32-bit integer.
-pub(crate) const UINT32: u32 = 11;
 /// Variable-width unsigned 32-bit integer.
 pub(crate) const VAR_UINT32: u32 = 12;
-/// Fixed-width unsigned 64-bit integer.
-pub(crate) const UINT64: u32 = 13;
 /// Variable-width unsigned 64-bit integer.
 pub(crate) const VAR_UINT64: u32 = 14;
-/// Tagged unsigned 64-bit integer.
-pub(crate) const TAGGED_UINT64: u32 = 15;
 /// 32-bit float.
 pub(crate) const FLOAT32: u32 = 19;
 /// 64-bit float.
@@ -72,8 +60,6 @@ pub(crate) const TIMESTAMP: u32 = 38;
 pub(crate) const DECIMAL: u32 = 40;
 /// Byte sequence.
 pub const BINARY: u32 = 41;
-/// Dense unsigned 8-bit array.
-pub(crate) const UINT8_ARRAY: u32 = 48;
 /// Rust-specific unsigned 128-bit integer.
 pub(crate) const U128: u32 = 64;
 /// Rust-specific signed 128-bit integer.
