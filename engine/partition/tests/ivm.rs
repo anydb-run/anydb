@@ -172,7 +172,7 @@ fn base_events_fall_back_to_full_refresh() {
 
 #[test]
 fn lease_row_layout_targets_sys_ivm_lease() {
-  assert_eq!(SYS_IVM_LEASE, 13);
+  assert_eq!(SYS_IVM_LEASE, 77);
   let key = ivm_lease_key(1, 2, 3);
   assert_eq!(key[0], TABLE_PREFIX);
   assert_eq!(&key[1..9], &encode_i64(SYS_IVM_LEASE)[..]);

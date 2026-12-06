@@ -9,10 +9,10 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, LeaseOwnerId, RoleId, SchemaId, ScopeId, TableId, TenantId, TimeoutBudget,
-  TimeoutCeiling, strinc, tso_physical_ms,
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, RoleId, SchemaId, ScopeId, TableId, TenantId,
+  TimeoutBudget, TimeoutCeiling, strinc, tso_physical_ms,
 };
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use crate::{
@@ -213,9 +213,7 @@ impl<B: KvClient> Catalog<B> {
         break;
       }
       if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(anydb_kv::KvError::Base(
-          anydb_base::Error::Timeout(kind),
-        )));
+        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }
       hio::maybe_yield().await;
     }

@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -219,7 +219,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     let catalog = catalog(&cluster)?;
     let owner = LeaseOwnerId::new([7; 16]);
     let template = NodeLease {
-      node_id: anydb_base::NodeId::new(7).ok_or("node id")?,
+      node_id: NodeId::new(7).ok_or("node id")?,
       owner_id: owner,
       expire_ts_ms: 0,
       applied_schema_ver: 42,

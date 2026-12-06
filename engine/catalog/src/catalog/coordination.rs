@@ -1,5 +1,7 @@
 //! Distributed coordination leases.
 
+use anydb_base::NodeId;
+
 use super::*;
 
 impl<B: KvClient> Catalog<B> {
@@ -212,7 +214,7 @@ impl<B: KvClient> Catalog<B> {
       return Ok(None);
     }
     let next = NodeLease {
-      node_id: anydb_base::NodeId::new(node_id).ok_or(Error::CorruptValue)?,
+      node_id: NodeId::new(node_id).ok_or(Error::CorruptValue)?,
       owner_id,
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
       applied_schema_ver,

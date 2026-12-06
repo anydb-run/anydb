@@ -4,9 +4,10 @@ use std::error;
 
 use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
 use anydb_catalog::{
-  BoundedLru, CatalogCache, CatalogInvalidation, ColumnMeta, ReplicaIdentity, TableKey, TableMeta,
+  BoundedLru, CatalogCache, CatalogInvalidation, ColumnMeta, MetaStream, ReplicaIdentity, TableKey,
+  TableMeta,
 };
-use anydb_kv::CdcEvent;
+use anydb_kv::{CdcEvent, CdcOp};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -91,7 +92,7 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
   let event = CdcEvent {
     start_ts: 1,
     commit_ts: 2,
-    op: anydb_kv::CdcOp::Insert,
+    op: CdcOp::Insert,
     key: anydb_catalog::db_key(1, 2),
     value: Vec::new(),
     old_value: None,
@@ -120,7 +121,7 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
       ..event.clone()
     };
     assert!(
-      anydb_catalog::MetaStream::invalidation(&event).is_some(),
+      MetaStream::invalidation(&event).is_some(),
       "metadata key must project: {key:?}"
     );
   }
