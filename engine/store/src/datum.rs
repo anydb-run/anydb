@@ -11,7 +11,11 @@
 //! `MyDecimal` for `numeric`. `jsonb` is stored as its validated indexed binary form and the
 //! coprocessor guard excludes it from pushdown.
 
-use core::{result::Result as StdResult, str::from_utf8};
+use core::{
+  fmt::{self, Write as _},
+  result::Result as StdResult,
+  str::from_utf8,
+};
 
 use anydb_base::{ColId, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_catalog::{ColumnMeta, TableMeta};
@@ -33,6 +37,10 @@ use crate::error::{Error, Result};
 const MICRO_PER_DAY: i64 = 86_400_000_000;
 /// Local-only textual decimal payload marker (never a valid MyDecimal header).
 const LOCAL_DECIMAL_TAG: u8 = 0xFF;
+/// Stack capacity of the canonical text form of one typical `numeric`.
+const NUMERIC_STACK_CAP: usize = 96;
+/// Stack capacity of the text form of one `inet` / `cidr` value.
+const INET_STACK_CAP: usize = 64;
 
 /// Encodes one column value in Row Format v2's tagless payload form.
 ///
@@ -95,7 +103,13 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
       }
     }
     OwnedDatum::Jsonb(value) => out.extend_from_slice(value.as_slice()),
-    OwnedDatum::Inet(value) => out.extend_from_slice(value.to_string().as_bytes()),
+    OwnedDatum::Inet(value) => {
+      let mut buf = [0_u8; INET_STACK_CAP];
+      match stack_text(&mut buf, value) {
+        Ok(text) => out.extend_from_slice(text),
+        Err(_) => out.extend_from_slice(value.to_string().as_bytes()),
+      }
+    }
     OwnedDatum::Numeric(value) => encode_numeric(value, out)?,
     OwnedDatum::Array(value) => out.extend_from_slice(value.as_bytes()),
   }
@@ -357,6 +371,14 @@ fn encode_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> Result<()> {
     push_local_numeric(value, out);
     return Ok(());
   }
+  let mut buf = [0_u8; NUMERIC_STACK_CAP];
+  if let Ok(text) = stack_text(&mut buf, value)
+    && encode_decimal(text, out).is_ok()
+  {
+    return Ok(());
+  }
+  // A very wide decimal overflows the stack buffer; retry with a heap buffer
+  // before falling back to the lossless local tagged form.
   let mut text_buf = Vec::new();
   value.write_text_bytes(&mut text_buf);
   if encode_decimal(&text_buf, out).is_ok() {
@@ -364,6 +386,43 @@ fn encode_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> Result<()> {
   }
   push_local_numeric(value, out);
   Ok(())
+}
+
+/// Stack writer turning one `Display` value into borrowed bytes.
+struct SliceWriter<'a> {
+  buf: &'a mut [u8],
+  len: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+  /// Wraps one stack buffer.
+  #[inline]
+  const fn new(buf: &'a mut [u8]) -> Self {
+    Self { buf, len: 0 }
+  }
+
+  /// Written prefix of the buffer.
+  #[inline]
+  fn finish(self) -> &'a [u8] {
+    &self.buf[..self.len]
+  }
+}
+
+impl fmt::Write for SliceWriter<'_> {
+  fn write_str(&mut self, text: &str) -> fmt::Result {
+    let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+    let slot = self.buf.get_mut(self.len..end).ok_or(fmt::Error)?;
+    slot.copy_from_slice(text.as_bytes());
+    self.len = end;
+    Ok(())
+  }
+}
+
+/// Formats one value into a stack buffer without a heap allocation.
+fn stack_text<'a>(buf: &'a mut [u8], value: &impl fmt::Display) -> StdResult<&'a [u8], fmt::Error> {
+  let mut writer = SliceWriter::new(buf);
+  write!(&mut writer, "{value}")?;
+  Ok(writer.finish())
 }
 
 /// Appends the local tagged text form of a non-finite or wide numeric.
@@ -454,20 +513,22 @@ impl<'a> PreparedRow<'a> {
       .and_then(|index| self.col_type_by_id.get(index))
       .copied()
       .filter(|kind| *kind != SqlType::Unknown);
+    // Resolve the catalog column at most once: the type lookup and the
+    // default-value lookup share the same descriptor.
     let column = if direct.is_some() {
       None
     } else {
       Some(column_of(self.meta, col_id)?)
     };
-    let pg_type = direct.unwrap_or_else(|| {
-      column
-        .map(|column| column.pg_type)
-        .unwrap_or(SqlType::Unknown)
-    });
+    let pg_type =
+      direct.unwrap_or_else(|| column.map_or(SqlType::Unknown, |column| column.pg_type));
     match self.row.get(id)? {
       Some(value) => decode_v2_col(value, pg_type),
       None if self.row.is_null(id) => Ok(OwnedDatum::Null),
-      None => default_value(column_of(self.meta, col_id)?),
+      None => match column {
+        Some(column) => default_value(column),
+        None => default_value(column_of(self.meta, col_id)?),
+      },
     }
   }
 
