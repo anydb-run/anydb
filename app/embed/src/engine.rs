@@ -1486,13 +1486,15 @@ impl EngineCtx {
   /// Opens one independent system transaction on this core's storage.
   ///
   /// Used for auxiliary work such as GIN index maintenance that must become
-  /// durable after the user transaction commits without joining it.
+  /// durable after the user transaction commits without joining it. The
+  /// auxiliary transaction inherits the caller's statement budget so index
+  /// maintenance cannot outlive the user-visible deadline.
   ///
   /// # Errors
   ///
   /// Returns the transaction-begin failure.
-  pub async fn begin_aux_txn(&self) -> Result<SqlTxn> {
-    let cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
+  pub async fn begin_aux_txn(&self, budget: TimeoutBudget) -> Result<SqlTxn> {
+    let cfg = SqlTxnCfg::new().with_budget(budget);
     let txn = match &self.real_client {
       Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
       None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,

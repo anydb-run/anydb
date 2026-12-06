@@ -9,7 +9,7 @@ use std::{
 use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{CdcPollReq, CdcSource, KvError, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_store::{
   Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag,
 };
@@ -28,6 +28,19 @@ fn indexed_meta() -> TableMeta {
     vec![ColId::new(2)],
   ));
   meta
+}
+
+fn unique_meta() -> TableMeta {
+  let mut meta = indexed_meta();
+  meta.index_li[0].unique = true;
+  meta
+}
+
+fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(id)),
+    (ColId::new(2), OwnedDatum::Text(name.into())),
+  ]
 }
 
 #[test]
@@ -575,4 +588,32 @@ fn implicit_ddl_commit_restarts_and_returns_the_outcome() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn unique_update_cannot_overwrite_another_rows_entry() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(unique_meta(), ColId::new(1))?;
+    {
+      let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+      store.insert(&mut seed, &Handle::Int(1), &row(1, "alpha"))?;
+      store.insert(&mut seed, &Handle::Int(2), &row(2, "beta"))?;
+      seed.commit().await?;
+    }
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    store
+      .update(&mut txn, &Handle::Int(2), &row(2, "alpha"))
+      .await?;
+    let err = txn
+      .commit()
+      .await
+      .expect_err("a unique value owned by another row must reject the update");
+    assert!(
+      matches!(err, Error::Serialization(_) | Error::Kv(KvError::Conflict)),
+      "{err:?}"
+    );
+    Ok(())
+  })
 }

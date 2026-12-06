@@ -32,7 +32,7 @@ async fn gin_hit_li(
   col_id: ColId,
   query: &TsQuery,
 ) -> Result<Vec<Handle>, Box<dyn error::Error>> {
-  let mut txn = engine.begin_aux_txn().await?;
+  let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
   let mut store = TiKvGinStore::new(&mut txn);
   engine
     .tier2

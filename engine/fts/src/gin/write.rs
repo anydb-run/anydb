@@ -202,6 +202,7 @@ impl ShardedGin {
       let Some((last_key, _)) = page.last() else {
         break;
       };
+      let short = page.len() < SCAN_PAGE as usize;
       cursor = after_key(last_key);
       page_n += 1;
       report.delta_cnt += page.len();
@@ -264,6 +265,9 @@ impl ShardedGin {
       }
       for (key, _) in page {
         store.delete(&key, budget).await?;
+      }
+      if short {
+        break;
       }
     }
     log::debug!(

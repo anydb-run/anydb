@@ -257,9 +257,11 @@ pub async fn mark_applied<H: IvmHost>(
   mutation_li: Vec<IvmMutation>,
   budget: TimeoutBudget,
 ) -> Result<IvmLeaseGuard> {
-  // A lagging batch would re-apply an older base-table delta and can only be
-  // a stale replay, so reject it before touching the host transaction.
-  if applied_ts < guard.lease.applied_ts {
+  // A lagging or equal batch would re-apply a base-table delta already folded
+  // into the view and can only be a stale replay, so reject it before touching
+  // the host transaction. Commit timestamps are unique, so equality means the
+  // same batch was already applied.
+  if applied_ts <= guard.lease.applied_ts {
     return Err(Error::IvmAppliedRegress {
       view_id: guard.view_id,
       current: guard.lease.applied_ts,

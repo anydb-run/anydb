@@ -546,7 +546,7 @@ async fn build_gin_pushdown(
       scan_id,
       &pred_li,
       meta,
-      (&scan_proj, tier2, &eval_slot),
+      (&scan_proj, tier2, &eval_slot, ctx.budget),
     )
     .await
     else {
@@ -2071,9 +2071,9 @@ async fn extract_gin_handle_li(
   scan_id: PlanId,
   pred_li: &[(PlanId, ExprId)],
   table: &TableMeta,
-  opt: (&[ColId], &Tier2State, &SlotValue),
+  opt: (&[ColId], &Tier2State, &SlotValue, TimeoutBudget),
 ) -> Option<GinCandidate> {
-  let (projection, tier2, eval_slot) = opt;
+  let (projection, tier2, eval_slot, budget) = opt;
   for (owner, root) in pred_li {
     let mut stack = vec![*root];
     while let Some(id) = stack.pop() {
@@ -2109,14 +2109,7 @@ async fn extract_gin_handle_li(
             continue;
           };
           if let Some(Ok(handle_li)) = tier2
-            .gin_search_cfg(
-              store,
-              table.table_id.get(),
-              col_id,
-              req_cfg,
-              &query,
-              TimeoutBudget::empty(),
-            )
+            .gin_search_cfg(store, table.table_id.get(), col_id, req_cfg, &query, budget)
             .await
           {
             // A stored `tsvector` column has no known build config and a

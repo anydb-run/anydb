@@ -3,14 +3,14 @@
 use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, SqlType, TableId, TimeoutBudget,
-  TimeoutKind,
+  ColId, IndexId, KeyBound, OwnedDatum, RoleScope, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
   IndexKeyAttr, IndexMeta, IndexState, MetaKind, TableKey, TableMeta,
 };
-use anydb_ddl::{GcTask, persist_gc_task};
+use anydb_ddl::{GcTask, persist_gc_task, physical_range_li, scope_range_li};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_fts::TiKvGinStore;
@@ -43,7 +43,7 @@ use anydb_plugin::pg_abi::parse_created_type_def;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
 use anydb_sysview::relation as sysview_relation;
 use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
 use hio::sync::Mutex;
@@ -806,12 +806,25 @@ pub(crate) async fn try_exec_ddl(
         _ => None,
       },
       Stmt::Drop(drop) => {
+        let table_id_before = table_id_li(engine, auth);
         if drop.kind == DropKind::Database {
           pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else {
           exec_drop(engine, auth, arena, drop, sql, &search_li, budget).await?;
+        }
+        // A table this transaction dropped can no longer be validated at
+        // commit; its writes are as moot as the descriptor.
+        if let Some(txn_rc) = txn.as_ref() {
+          let table_id_after = table_id_li(engine, auth);
+          let mut guard = txn_rc.lock().await;
+          for table_id in table_id_before
+            .iter()
+            .filter(|id| !table_id_after.contains(id))
+          {
+            guard.clear_schema_fence(TableId::new(*table_id));
+          }
         }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
@@ -841,7 +854,7 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from(tag))
       }
       Stmt::Truncate(trunc) => {
-        pinned(|| exec_truncate(engine, auth, txn, arena, trunc, &search_li)).await?;
+        pinned(|| exec_truncate(engine, auth, txn, arena, trunc, &search_li, budget)).await?;
         Some(String::from("TRUNCATE TABLE"))
       }
       Stmt::RefreshMaterializedView(refresh) => {
@@ -2276,7 +2289,7 @@ async fn exec_create_index(
         tenant_id: auth.tenant_id,
         db_id: auth.db_id,
         now_ms: unix_now_ms(),
-        budget: TimeoutBudget::empty(),
+        budget,
       };
       if let Some(txn_rc) = txn.as_ref() {
         let mut guard = txn_rc.lock().await;
@@ -4413,6 +4426,9 @@ async fn exec_drop(
     DropKind::Index => {
       let mut dirty_meta_li: Vec<TableMeta> = Vec::new();
       let mut ext_index_drop_li: Vec<(String, u64, bool)> = Vec::new();
+      // Ranges of every removed index, destroyed only after the descriptor
+      // commit makes the index unreachable to new DML.
+      let mut gc_index_li: Vec<(i64, Option<ScopeId>, i64)> = Vec::new();
       {
         let dir = engine.dir.borrow();
         let table_name_li: Vec<String> = dir
@@ -4427,12 +4443,15 @@ async fn exec_drop(
           let mut found = false;
           for tname in &table_name_li {
             if let Some(embed) = dir.table(auth.tenant_id, auth.db_id, tname)
-              && embed
+              && let Some(index) = embed
                 .meta
                 .index_li
                 .iter()
-                .any(|idx| idx.name.as_str().eq_ignore_ascii_case(idx_name))
+                .find(|idx| idx.name.as_str().eq_ignore_ascii_case(idx_name))
             {
+              if let Ok(index_id) = i64::try_from(index.index_id.get()) {
+                gc_index_li.push((embed.meta.phys_table_id, embed.meta.scope_id, index_id));
+              }
               let mut meta = embed.meta.clone();
               meta
                 .index_li
@@ -4505,15 +4524,27 @@ async fn exec_drop(
           .table_by_id(auth.tenant_id, auth.db_id, TableId::new(*tid))
           .map(|embed| embed.meta.clone());
         if let Some(meta) = meta {
-          let gin_li: Vec<_> = engine
-            .tier2
-            .gin_snapshot_li_for_table(*tid)
+          let gin_all = engine.tier2.gin_snapshot_li_for_table(*tid);
+          let hnsw_all = engine.tier2.hnsw_snapshot_li_for_table(*tid);
+          let dropped_id = if *is_gin {
+            gin_all
+              .iter()
+              .find(|item| item.index_name.eq_ignore_ascii_case(idx_name))
+              .map(|item| item.index_id)
+          } else {
+            hnsw_all
+              .iter()
+              .find(|item| item.index_name.eq_ignore_ascii_case(idx_name))
+              .map(|item| item.index_id)
+          };
+          if let Some(index_id) = dropped_id.and_then(|id| i64::try_from(id).ok()) {
+            gc_index_li.push((meta.phys_table_id, meta.scope_id, index_id));
+          }
+          let gin_li: Vec<_> = gin_all
             .into_iter()
             .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
             .collect();
-          let hnsw_li: Vec<_> = engine
-            .tier2
-            .hnsw_snapshot_li_for_table(*tid)
+          let hnsw_li: Vec<_> = hnsw_all
             .into_iter()
             .filter(|item| !item.index_name.eq_ignore_ascii_case(idx_name))
             .collect();
@@ -4537,6 +4568,19 @@ async fn exec_drop(
             .tier2
             .drop_hnsw_by_name(idx_name, |tid| owned_table_id_li.contains(&tid));
         }
+      }
+      // The descriptor commit above made each index unreachable; the GC safe
+      // point still protects any transaction that started before this task.
+      for (phys_table_id, scope_id, index_id) in gc_index_li {
+        enqueue_index_gc(
+          engine,
+          auth.tenant_id,
+          phys_table_id,
+          scope_id,
+          index_id,
+          budget,
+        )
+        .await?;
       }
     }
     DropKind::View | DropKind::MaterializedView => {
@@ -4897,6 +4941,7 @@ async fn exec_truncate(
   arena: &AstArena<'_>,
   trunc: &anydb_parser::TruncateStmt,
   search_li: &[String],
+  budget: TimeoutBudget,
 ) -> PgResult<()> {
   let Some(txn_rc) = txn else {
     return Err(internal("transaction missing for TRUNCATE"));
@@ -4950,7 +4995,7 @@ async fn exec_truncate(
     tenant_id: auth.tenant_id,
     db_id: auth.db_id,
     now_ms: unix_now_ms(),
-    budget: TimeoutBudget::empty(),
+    budget,
   };
   let mut guard = txn_rc.lock().await;
   for meta in target_meta_li {
@@ -5715,6 +5760,77 @@ async fn drop_one_table_in(
   Ok(true)
 }
 
+/// Logical identifiers of every table visible to one session.
+fn table_id_li(engine: &EngineCtx, auth: &SessionIdentity) -> Vec<u64> {
+  engine
+    .dir
+    .borrow()
+    .table_li(auth.tenant_id, auth.db_id)
+    .map(|(_, embed)| embed.meta.table_id.get())
+    .collect()
+}
+
+/// Every secondary index stored under one physical table.
+///
+/// Plain B-tree indexes live in [`TableMeta::index_li`]; GIN and HNSW indexes
+/// are registered only in Tier-2 state, so both sources must be merged before
+/// a Mode A scope can be destroyed range by range.
+fn physical_index_id_li(engine: &EngineCtx, meta: &TableMeta) -> Vec<i64> {
+  let table_id = meta.table_id.get();
+  let mut out: Vec<i64> = meta
+    .index_li
+    .iter()
+    .filter_map(|index| i64::try_from(index.index_id.get()).ok())
+    .collect();
+  for gin in engine.tier2.gin_snapshot_li_for_table(table_id) {
+    if let Ok(id) = i64::try_from(gin.index_id) {
+      out.push(id);
+    }
+  }
+  for hnsw in engine.tier2.hnsw_snapshot_li_for_table(table_id) {
+    if let Ok(id) = i64::try_from(hnsw.index_id) {
+      out.push(id);
+    }
+  }
+  out
+}
+
+/// Queues the key range of one dropped secondary index for safe destruction.
+async fn enqueue_index_gc(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  phys_table_id: i64,
+  scope_id: Option<ScopeId>,
+  index_id: i64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let range = index_scope_range(phys_table_id, index_id, scope_id);
+  let start = match range.begin {
+    KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
+    KeyBound::Unbounded => return Ok(()),
+  };
+  let end = match range.end {
+    KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
+    KeyBound::Unbounded => return Ok(()),
+  };
+  if start.is_empty() || end.is_empty() {
+    return Ok(());
+  }
+  let ts = engine.tso.tso().await.map_err(store_diag)?;
+  let task = GcTask::new(
+    ts,
+    tenant_id.get(),
+    ts,
+    phys_table_id,
+    scope_id.map(|scope| scope.get()),
+    vec![(start, end)],
+  );
+  persist_gc_task(&engine.kv_backend(), &task, budget)
+    .await
+    .map_err(store_diag)?;
+  Ok(())
+}
+
 #[inline(never)]
 async fn drop_table_storage(
   engine: &EngineCtx,
@@ -5745,31 +5861,27 @@ async fn drop_table_storage(
     )
     .await
     .map_err(store_diag)?;
-  if let Ok(store) = TableStore::new(embed.meta.clone(), handle_col(&embed.meta)) {
-    let range = store.row_range();
-    let start = match range.begin {
-      KeyBound::Included(v) | KeyBound::Excluded(v) => v.to_vec(),
-      KeyBound::Unbounded => Vec::new(),
-    };
-    let end = match range.end {
-      KeyBound::Included(v) | KeyBound::Excluded(v) => v.to_vec(),
-      KeyBound::Unbounded => Vec::new(),
-    };
-    if !start.is_empty() && !end.is_empty() {
-      let ts = engine.tso.tso().await.map_err(store_diag)?;
-      let task = GcTask::new(
-        ts,
-        auth.tenant_id.get(),
-        ts,
-        embed.meta.phys_table_id,
-        embed.meta.scope_id.map(|s| s.get()),
-        vec![(start, end)],
-      );
-      persist_gc_task(&engine.kv_backend(), &task, budget)
-        .await
-        .map_err(store_diag)?;
-    }
-  }
+  // Queue every row and index range of the dropped table, including GIN and
+  // HNSW indexes that live only in Tier-2 state. A Mode B table is covered by
+  // one physical prefix; a Mode A template needs one row range plus one range
+  // per index because the scope datum follows a different marker.
+  let index_id_li = physical_index_id_li(engine, &embed.meta);
+  let range_li = match embed.meta.scope_id {
+    Some(scope) => scope_range_li(embed.meta.phys_table_id, scope.get(), &index_id_li),
+    None => physical_range_li(embed.meta.phys_table_id),
+  };
+  let ts = engine.tso.tso().await.map_err(store_diag)?;
+  let task = GcTask::new(
+    ts,
+    auth.tenant_id.get(),
+    ts,
+    embed.meta.phys_table_id,
+    embed.meta.scope_id.map(|s| s.get()),
+    range_li,
+  );
+  persist_gc_task(&engine.kv_backend(), &task, budget)
+    .await
+    .map_err(store_diag)?;
   // Storage committed, so the in-memory catalog can be updated safely.
   engine.dir.borrow_mut().drop_table_in(
     auth.tenant_id,

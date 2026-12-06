@@ -139,9 +139,9 @@ impl TableStore {
         if !state.maintains_delete() {
           continue;
         }
-        if let Some(entry_key) = spec.key_of(&row, handle)? {
-          index_byte_delta = index_byte_delta.saturating_sub(byte_len(entry_key.len()));
-          mutation_li.push(KvMutation::delete(entry_key));
+        if let Some(entry) = spec.entry(&row, handle)? {
+          index_byte_delta = index_byte_delta.saturating_sub(entry_len(Some(&entry)));
+          mutation_li.push(KvMutation::delete(entry.key));
         }
       }
     }
@@ -205,6 +205,7 @@ impl TableStore {
     let old_row = Row::from_field_li(self.decode(old_raw, &self.maintain_projection)?);
     let new_row = self.build_row(value_li);
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
+    let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_delta = 0_i64;
     for &pos in &self.maintain_pos_li {
       let Some((spec, state)) = self.maintain_spec(pos) else {
@@ -223,12 +224,25 @@ impl TableStore {
       index_byte_delta = index_byte_delta.saturating_add(
         entry_len(new_entry.as_ref()).saturating_sub(entry_len(old_entry.as_ref())),
       );
-      mutation_li.extend(diff_entry_mutation_li(old_entry, new_entry));
+      // A unique key that this row did not own before may already belong to
+      // another committed row, so the update must assert its absence exactly
+      // like an insert instead of silently overwriting that row's entry.
+      let old_key = old_entry.as_ref().map(|entry| entry.key.clone());
+      for mutation in diff_entry_mutation_li(old_entry, new_entry) {
+        let new_key =
+          mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
+        let assertion = new_key
+          .then(|| strict_unique_assertion(spec, &mutation))
+          .flatten()
+          .filter(|_| !prior_delete(txn, &mutation.key));
+        mutation_li.push(mutation);
+        assertion_li.push(assertion);
+      }
     }
     let new_raw = encode_row(new_row.field_li())?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
-    for mutation in &mutation_li {
-      apply_mutation(txn, mutation)?;
+    for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
+      apply_mutation_checked(txn, mutation, *assertion)?;
     }
     txn.put(&key, &new_raw)?;
     txn.record_usage(UsageDelta {

@@ -71,6 +71,10 @@ pub enum Error {
   #[error("partition \"{0}\" is already the default partition")]
   DuplicateDefault(LocalHipStr<'static>),
 
+  /// A dropped physical table is still queued for safe-point destruction.
+  #[error("physical table {0} is pending destruction and cannot be re-attached")]
+  PhysTableDestroyed(i64),
+
   /// Hash partitions of one scheme must share their modulus.
   #[error("hash partition modulus {actual} does not match scheme modulus {expected}")]
   HashModulusMismatch {
@@ -242,7 +246,9 @@ impl Error {
       | Self::PartitionKeyType { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::HashAutoTierForbidden(_) | Self::OnePcForbidden => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::PartitionKeyNotInUnique(_) => SQLSTATE_INVALID_OBJECT_DEFINITION,
-      Self::NotAttached(_) | Self::DetachState(_) => SQLSTATE_OBJECT_NOT_IN_PREREQ,
+      Self::NotAttached(_) | Self::DetachState(_) | Self::PhysTableDestroyed(_) => {
+        SQLSTATE_OBJECT_NOT_IN_PREREQ
+      }
       Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
       Self::SourceRowMissing | Self::SourceRowChanged | Self::CatalogEpochChanged { .. } => {
         SQLSTATE_SERIALIZATION_FAILURE

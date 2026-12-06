@@ -83,17 +83,17 @@ fn detaching_and_reattaching_the_same_bound_clears_stale_indexes() -> TestResult
   );
   assert!(
     dir
-      .validate_attach(&[], &range_part("p1", 11, 101, 1, 10))
+      .validate_attach(&[], &range_part("p1", 11, 121, 1, 10))
       .is_ok(),
     "a detached bound no longer occupies the range index"
   );
   block_on(dir.attach(
     &mut host,
     &[],
-    range_part("p1", 11, 101, 1, 10),
+    range_part("p1", 11, 121, 1, 10),
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(dir.route(&[vec![val(5)]])?.phys_table_id, 101);
+  assert_eq!(dir.route(&[vec![val(5)]])?.phys_table_id, 121);
 
   block_on(drop_partition(
     &mut host,

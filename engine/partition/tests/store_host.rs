@@ -220,10 +220,31 @@ fn detached_partition_can_be_attached_again_through_the_store() -> TestResult {
       catalog.get_raw(&path_key(&[0]), budget).await?,
       Some(vec![state_tag(PartitionState::Detached)])
     );
+    // The dropped child's storage is queued for GC, so a re-attached
+    // partition must come from a newly created physical table.
     dir
-      .attach(&mut host, &[], range_part("p1", 11, 101, 1, 10), budget)
+      .attach(&mut host, &[], range_part("p1", 11, 111, 1, 10), budget)
       .await?;
-    assert_eq!(dir.route(&[vec![val(5)]])?.phys_table_id, 101);
+    assert_eq!(dir.route(&[vec![val(5)]])?.phys_table_id, 111);
+    Ok::<(), Box<dyn StdError>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn dropped_physical_range_cannot_be_attached_again() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut host = StoreHost::new()?;
+    let mut dir = scheme()?;
+    let budget = TimeoutBudget::empty();
+
+    drop_partition(&mut host, &mut dir, &[0], budget).await?;
+    let err = dir
+      .attach(&mut host, &[], range_part("p1", 11, 101, 1, 10), budget)
+      .await
+      .expect_err("a queued physical range must not be re-attached");
+    assert!(matches!(err, PartError::PhysTableDestroyed(101)));
     Ok::<(), Box<dyn StdError>>(())
   })?;
   Ok(())
