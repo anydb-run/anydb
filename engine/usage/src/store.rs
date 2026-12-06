@@ -22,7 +22,7 @@ use crate::{
 
 /// Identity of one flush attempt bound to a target keyspace.
 ///
-/// `seq` is monotonic per `(node_id, boot_epoch)`; a target that already
+/// `seq` is monotonic per `(target, node_id, boot_epoch)`; a target that already
 /// committed a sequence greater than or equal to `seq` skips the replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlushToken {

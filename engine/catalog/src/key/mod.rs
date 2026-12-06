@@ -97,10 +97,10 @@ pub const SYSTEM_TABLE_END: i64 = 1024;
 ///
 /// The window covers `SYS_META_DB..=SYS_SCHEMA_DIFF`, so the per-database version
 /// fence and its incremental diff journal reach every core while the
-/// coordination tables, including `SYS_NODE_LEASE = 66`, stay out. Usage
-/// counters, statistics, leases and replication bookkeeping are system tables,
-/// but they are not metadata: the CDC metadata stream must not ship a counter,
-/// lease or slot update to every core.
+/// coordination tables, including `SYS_NODE_LEASE = 66`, stay out. Statistics,
+/// leases and replication bookkeeping are system tables, but they are not
+/// metadata: the CDC metadata stream must not ship a statistic, lease or slot
+/// update to every core.
 pub const META_STREAM_END: i64 = 66;
 /// Exclusive end of the contiguous object-level catalog tables.
 pub const META_OBJECT_TABLE_END: i64 = SYS_META_EXT + 1;

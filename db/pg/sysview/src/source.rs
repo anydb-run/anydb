@@ -132,7 +132,7 @@ impl SessionAuth {
   }
 }
 
-/// One per-node usage counter row from `SYS_USAGE_CURRENT`.
+/// One per-node live usage counter row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageCounter {
   /// Tenant owning the counter.
@@ -192,7 +192,7 @@ impl UsageCounter {
   }
 }
 
-/// One hourly billing bucket from `SYS_USAGE_BUCKET`.
+/// One hourly billing bucket row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageBucket {
   /// Tenant owning the bucket.

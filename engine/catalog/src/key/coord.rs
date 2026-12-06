@@ -1,4 +1,4 @@
-//! Coordination lease, accounting, allocation and replication keys.
+//! Coordination lease, allocation and replication keys.
 //!
 //! These tables sit outside the CDC metadata window because they change on
 //! heartbeats, status updates or counter ticks and must never clear the per-core

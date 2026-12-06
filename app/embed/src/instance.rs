@@ -29,6 +29,7 @@ use hio::{
   CoreCtx, CoreState,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, TryRecvErr, mpmc, mpsc},
   rt::PlatWake,
+  spawn_local,
   time::{sleep, timeout},
   topo::{Placement, Topology, pin_verify, probe},
   try_current_driver,
@@ -68,6 +69,18 @@ const CONTROL_RING_CAP: usize = 256;
 const USAGE_RING_CAP: usize = 8192;
 /// Interval between retention prunes of the in-memory usage rollup.
 const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
+/// Bounded deadline granted to one usage flush pass.
+const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+
+/// Builds a bounded statement budget for one usage flush round.
+fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
+  let wait_ms = interval_ms.max(USAGE_FLUSH_TIMEOUT_MS);
+  TimeoutBudget::new(
+    Some(Instant::now() + Duration::from_millis(wait_ms)),
+    None,
+    None,
+  )
+}
 
 /// One pinned core of the instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,7 +405,12 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let usage_store = engine.usage_store();
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
-  let usage_abort = usage_abort.token();
+  let usage_abort_tok = usage_abort.token();
+  let stop_rx = input.stop.clone();
+  spawn_local(async move {
+    let _ = stop_rx.recv().await;
+    usage_abort.abort();
+  });
   let mut mirror = |slice| {
     if let Some(sink) = &mirror_sink {
       let _ = sink.record_slice(slice);
@@ -432,14 +450,17 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     let now_ms = unix_now_ms();
     if now_ms.saturating_sub(last_usage_flush_ms) >= usage_flush_ms {
       last_usage_flush_ms = now_ms;
-      let _ = collector
+      if let Err(err) = collector
         .flush_with(
           &usage_store,
-          TimeoutBudget::empty(),
-          &usage_abort,
+          usage_flush_budget(usage_flush_ms),
+          &usage_abort_tok,
           &mut mirror,
         )
-        .await;
+        .await
+      {
+        log::debug!("anydb: infra periodic usage flush failed: {err}");
+      }
     }
     if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
       last_prune_ms = now_ms;
@@ -484,14 +505,19 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     sleep(Duration::from_millis(10)).await;
   }
   collector.drain_limit_with(usize::MAX, &mut mirror);
-  let _ = collector
+  let shutdown_abort = AbortSource::new();
+  let shutdown_tok = shutdown_abort.token();
+  let shutdown_res = collector
     .flush_with(
       &usage_store,
-      TimeoutBudget::empty(),
-      &usage_abort,
+      usage_flush_budget(usage_flush_ms),
+      &shutdown_tok,
       &mut mirror,
     )
-    .await;
+    .await
+    .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
+  shutdown_abort.abort();
+  shutdown_res?;
   Ok(())
 }
 
@@ -1014,7 +1040,7 @@ impl AnyDbInstance {
       .usage_collector
       .flush_with(
         &self.usage_store,
-        TimeoutBudget::empty(),
+        usage_flush_budget(USAGE_FLUSH_TIMEOUT_MS),
         &abort,
         &mut on_slice,
       )
@@ -1108,6 +1134,7 @@ impl AnyDbInstance {
       return Ok(());
     }
     let _ = self.flush_usage_store().await?;
+    self.usage_abort.abort();
     let _ = self.drain_worker_req();
     self.engine.stop_all_subscription();
     self.shutdown = true;
@@ -1190,6 +1217,12 @@ impl AnyDbInstance {
   pub async fn shutdown(mut self) -> Result<()> {
     self.flush_shutdown().await?;
     Ok(())
+  }
+}
+
+impl Drop for AnyDbInstance {
+  fn drop(&mut self) {
+    self.usage_abort.abort();
   }
 }
 

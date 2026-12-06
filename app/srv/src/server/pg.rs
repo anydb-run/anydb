@@ -375,10 +375,12 @@ pub(crate) fn topology_until_with_plugin_set(
               let coord_done_close = if local == 0 {
                 let (done_close, done_rx) = mpmc::null_async();
                 spawn_local(run_slot_coordinator_until(slot_rx, done_rx));
-                let usage_rollup = match usage_receiver {
-                  Some(receiver) => spawn_usage_rollup_task(&worker_cfg, receiver, &stop),
-                  None => Rc::new(RefCell::new(UsageRollup::new())),
-                };
+                let receiver = usage_receiver.ok_or_else(|| {
+                  Error::Server(String::from(
+                    "usage receiver was not routed to the first SQL worker",
+                  ))
+                })?;
+                let usage_rollup = spawn_usage_rollup_task(&worker_cfg, receiver, &stop);
                 let error = Rc::new(RefCell::new(None));
                 spawn_admin(AdminCtx {
                   admin_addr: worker_cfg.admin_listen,
@@ -666,22 +668,21 @@ fn spawn_usage_rollup_task(
 ) -> Rc<RefCell<UsageRollup>> {
   let usage_rollup = Rc::new(RefCell::new(UsageRollup::new()));
   let forward_rollup = Rc::clone(&usage_rollup);
-  let forward_stop = stop.clone();
-  let abort = AbortSource::new();
-  let abort = abort.token();
+  let abort_src = AbortSource::new();
+  let abort_tok = abort_src.token();
+  let cancel_stop = stop.clone();
+  spawn_local(async move {
+    cancel_stop.wait().await;
+    abort_src.abort();
+  });
   spawn_local(async move {
     loop {
-      match select(
-        usage_rx.recv(TimeoutBudget::empty(), &abort),
-        forward_stop.wait(),
-      )
-      .await
-      {
-        Either::Left(Ok(Some(slice))) => {
+      match usage_rx.recv(TimeoutBudget::empty(), &abort_tok).await {
+        Ok(Some(slice)) => {
           forward_rollup.borrow_mut().ingest(slice);
         }
-        Either::Left(Ok(None)) => {}
-        Either::Left(Err(_)) | Either::Right(()) => break,
+        Ok(None) => {}
+        Err(_) => break,
       }
     }
   });
