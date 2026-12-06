@@ -129,7 +129,7 @@ impl<'a> DecodeContext<'a> {
   }
 
   /// Borrows the underlying reader.
-  pub fn reader(&mut self) -> &mut Reader<'a> {
+  pub(crate) fn reader(&mut self) -> &mut Reader<'a> {
     &mut self.reader
   }
 

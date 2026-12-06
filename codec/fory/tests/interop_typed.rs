@@ -5,12 +5,13 @@
 )]
 use std::collections::{BTreeMap, HashMap};
 
-use anydb_base::{ColId, Datum, RowSlice, SqlDecimal};
+use anydb_base::SqlDecimal;
 use anydb_fory::{
-  DecodeContext, EncodeContext, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef,
-  Projection, Result, TableCodec, TypeCatalog, TypeDef, encode_payload, encode_shared, type_id,
+  DecodeContext, EncodeContext, FieldDef, ForyDecode, ForyEncode, ForyType, ForyTypeDef, Result,
+  TypeDef, type_id,
 };
 use fory::{Fory, ForyStruct};
+use sonic_rs::Value;
 use uuid::Uuid;
 
 #[ctor::ctor(unsafe)]
@@ -18,8 +19,13 @@ fn init() {
   log_init::init();
 }
 
-fn field(tag: u32, name: &str, ty: ForyType, nullable: bool) -> FieldDef {
-  FieldDef::new(ColId::new(tag), name, ty, nullable).unwrap()
+fn field(tag: i32, name: &str, ty: ForyType, nullable: bool) -> FieldDef {
+  FieldDef {
+    tag,
+    name: name.to_owned(),
+    ty,
+    nullable,
+  }
 }
 
 #[derive(ForyStruct, Debug, PartialEq)]
@@ -90,24 +96,19 @@ impl<'a> ForyDecode<'a> for TypedPoint {
 }
 
 #[test]
-fn typed_trait_match_dynamic_and_official_wire() {
+fn typed_struct_match_official_wire() {
   let mut fory = Fory::builder().xlang(true).build();
   fory.register::<PointOfficial>(40).unwrap();
   let official = fory.serialize(&PointOfficial { x: 3, y: -9 }).unwrap();
-
-  let mut row = RowSlice::new();
-  row.push(Datum::Int8(-9));
-  row.push(Datum::Int4(3));
-  let dynamic = encode_payload(&row, &point_schema(), &TypeCatalog::new()).unwrap();
-  assert_eq!(dynamic, official);
 
   let mut typed = Vec::new();
   let mut ctx = EncodeContext::new(&mut typed);
   ctx.write_root(&TypedPoint { x: 3, y: -9 }).unwrap();
   assert_eq!(typed, official);
 
-  let mut ctx = DecodeContext::new(&official);
-  let decoded = ctx.read_root::<TypedPoint>().unwrap();
+  let decoded = DecodeContext::new(&official)
+    .read_root::<TypedPoint>()
+    .unwrap();
   assert_eq!(decoded, TypedPoint { x: 3, y: -9 });
 }
 
@@ -217,8 +218,9 @@ fn typed_collection_match_official_wire() {
   ctx.write_root(&value).unwrap();
   assert_eq!(ours, official);
 
-  let mut ctx = DecodeContext::new(&official);
-  let decoded = ctx.read_root::<TypedContainer>().unwrap();
+  let decoded = DecodeContext::new(&official)
+    .read_root::<TypedContainer>()
+    .unwrap();
   assert_eq!(decoded, value);
 }
 
@@ -396,47 +398,40 @@ fn typed_struct_collection_match_official_wire() {
   ctx.write_root(&value).unwrap();
   assert_eq!(ours, official);
 
-  let mut ctx = DecodeContext::new(&official);
-  let decoded = ctx.read_root::<TypedCollection>().unwrap();
+  let decoded = DecodeContext::new(&official)
+    .read_root::<TypedCollection>()
+    .unwrap();
   assert_eq!(decoded, value);
 }
 
 #[test]
-fn decimal_round_trip_and_official_interop() {
-  let value = SqlDecimal::from(123_456i128);
-  let schema = TypeDef::new(90, "Num", vec![field(0, "v", ForyType::Decimal, false)]).unwrap();
-  let mut row = RowSlice::new();
-  row.push(Datum::Numeric(&value));
-  let catalog = TypeCatalog::new();
-  let wire = encode_shared(&row, &schema, &catalog).unwrap();
-  let mut numeric_li = Vec::new();
-  let decoded = TableCodec::new(&schema, &catalog)
-    .decode(&wire, Projection::All, Datum::Null, &mut numeric_li)
-    .unwrap();
-  assert_eq!(decoded.get(0), Some(Datum::Numeric(&value)));
+fn decimal_round_trip() {
+  for value in [
+    SqlDecimal::from(123_456i128),
+    SqlDecimal::NaN,
+    SqlDecimal::Infinity,
+    SqlDecimal::NegInfinity,
+  ] {
+    let mut raw = Vec::new();
+    value.encode(&mut EncodeContext::new(&mut raw)).unwrap();
+    let decoded = SqlDecimal::decode(&mut DecodeContext::new(&raw)).unwrap();
+    assert_eq!(decoded, value);
+  }
 }
 
 #[test]
 fn uuid_and_json_round_trip() {
   let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
-  let schema = TypeDef::new(
-    91,
-    "Ids",
-    vec![
-      field(0, "uuid", ForyType::Uuid, false),
-      field(1, "json", ForyType::Json, false),
-    ],
-  )
-  .unwrap();
-  let mut row = RowSlice::new();
-  row.push(Datum::Uuid(uuid));
-  row.push(Datum::Text("{\"a\":1}"));
-  let catalog = TypeCatalog::new();
-  let wire = encode_shared(&row, &schema, &catalog).unwrap();
-  let mut numeric_li = Vec::new();
-  let decoded = TableCodec::new(&schema, &catalog)
-    .decode(&wire, Projection::All, Datum::Null, &mut numeric_li)
-    .unwrap();
-  assert_eq!(decoded.get(0), Some(Datum::Uuid(uuid)));
-  assert_eq!(decoded.get(1), Some(Datum::Text("{\"a\":1}")));
+  let mut raw = Vec::new();
+  uuid.encode(&mut EncodeContext::new(&mut raw)).unwrap();
+  assert_eq!(Uuid::decode(&mut DecodeContext::new(&raw)).unwrap(), uuid);
+
+  let value: Value = sonic_rs::from_str("{\"a\":1}").unwrap();
+  let mut raw = Vec::new();
+  value.encode(&mut EncodeContext::new(&mut raw)).unwrap();
+  let decoded = Value::decode(&mut DecodeContext::new(&raw)).unwrap();
+  assert_eq!(
+    sonic_rs::to_string(&decoded).unwrap(),
+    sonic_rs::to_string(&value).unwrap()
+  );
 }

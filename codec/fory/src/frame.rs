@@ -6,23 +6,22 @@ use lz4_flex::block::{compress_into, decompress, get_maximum_output_size};
 use crate::error::{Error, Result};
 
 /// Magic prefix of a anydb compression frame.
-pub const FRAME_MAGIC: [u8; 4] = *b"PFRA";
+const FRAME_MAGIC: [u8; 4] = *b"PFRA";
 /// Current frame version.
-pub const FRAME_VERSION: u8 = 1;
+const FRAME_VERSION: u8 = 1;
 /// Fixed header size.
 const FRAME_HEADER_LEN: usize = 16;
 /// Largest uncompressed body accepted by default.
 ///
 /// A crafted compressed payload could otherwise claim a gigabyte from a few
-/// megabytes of input; callers that legitimately need more must opt in with
-/// [`Frame::unpack_with_max`].
-pub const FRAME_RAW_MAX: u32 = 64 << 20;
+/// megabytes of input.
+const FRAME_RAW_MAX: u32 = 64 << 20;
 /// Payloads shorter than this are stored raw without a frame.
-pub const COMPRESS_MIN: usize = 512;
+const COMPRESS_MIN: usize = 512;
 
 /// Compression codec stored in the frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameCodec {
+enum FrameCodec {
   /// Bytes are stored verbatim.
   None,
   /// LZ4 block compression.
@@ -69,17 +68,8 @@ pub struct Frame;
 
 impl Frame {
   /// Whether a value starts with the frame magic.
-  pub fn is_frame(raw: &[u8]) -> bool {
+  fn is_frame(raw: &[u8]) -> bool {
     raw.starts_with(&FRAME_MAGIC)
-  }
-
-  /// Wraps `raw` in a frame with the selected codec.
-  pub fn pack(raw: &[u8], codec: FrameCodec) -> Result<Vec<u8>> {
-    let raw_len = Self::checked_len(raw)?;
-    match codec {
-      FrameCodec::None => Ok(Self::wrap(raw, raw_len, FrameCodec::None, raw)),
-      FrameCodec::Lz4 => Self::compress_frame(raw, raw_len),
-    }
   }
 
   /// Packs adaptively: short payloads stay raw, LZ4 is used only when it
@@ -151,7 +141,7 @@ impl Frame {
   }
 
   /// Unwraps a frame while accepting a caller-chosen uncompressed bound.
-  pub fn unpack_with_max(raw: &[u8], raw_max: usize) -> Result<FrameBody<'_>> {
+  fn unpack_with_max(raw: &[u8], raw_max: usize) -> Result<FrameBody<'_>> {
     if !Self::is_frame(raw) {
       return Ok(FrameBody::Borrowed(raw));
     }

@@ -107,7 +107,7 @@ pub(crate) fn put_timestamp(out: &mut Vec<u8>, sec: i64, subsec_nanosecond: i32)
 
 /// A cursor over an encoded Fory payload.
 #[derive(Debug, Clone)]
-pub struct Reader<'a> {
+pub(crate) struct Reader<'a> {
   buf: &'a [u8],
   pos: usize,
 }
@@ -115,7 +115,7 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
   /// Wraps a byte slice at position zero.
   #[inline]
-  pub const fn new(buf: &'a [u8]) -> Self {
+  pub(crate) const fn new(buf: &'a [u8]) -> Self {
     Self { buf, pos: 0 }
   }
 
@@ -137,15 +137,6 @@ impl<'a> Reader<'a> {
     self.pos == self.buf.len()
   }
 
-  /// Borrows bytes between two absolute offsets.
-  #[inline]
-  pub(crate) fn range(&self, start: usize, end: usize) -> Result<&'a [u8]> {
-    self
-      .buf
-      .get(start..end)
-      .ok_or(Error::Corrupt("slice range is out of bounds"))
-  }
-
   /// Advances by `len` bytes and borrows them.
   #[inline]
   pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -159,12 +150,6 @@ impl<'a> Reader<'a> {
       .ok_or(Error::Corrupt("payload is truncated"))?;
     self.pos = end;
     Ok(raw)
-  }
-
-  /// Skips `len` bytes.
-  #[inline]
-  pub(crate) fn skip(&mut self, len: usize) -> Result<()> {
-    self.take(len).map(|_| ())
   }
 
   /// Reads one byte.
@@ -200,18 +185,6 @@ impl<'a> Reader<'a> {
   #[inline]
   pub(crate) fn read_u32(&mut self) -> Result<u32> {
     Ok(u32::from_le_bytes(self.fixed::<4>()?))
-  }
-
-  /// Reads a little-endian `i32`.
-  #[inline]
-  pub(crate) fn read_i32(&mut self) -> Result<i32> {
-    Ok(i32::from_le_bytes(self.fixed::<4>()?))
-  }
-
-  /// Reads a little-endian `u64`.
-  #[inline]
-  pub(crate) fn read_u64(&mut self) -> Result<u64> {
-    Ok(u64::from_le_bytes(self.fixed::<8>()?))
   }
 
   /// Reads a little-endian `i64`.
@@ -252,7 +225,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads an unsigned 32-bit LEB128 value.
-  pub fn read_var_u32(&mut self) -> Result<u32> {
+  pub(crate) fn read_var_u32(&mut self) -> Result<u32> {
     let mut value = 0u32;
     for index in 0..5 {
       let byte = self.read_u8()?;
@@ -322,7 +295,7 @@ impl<'a> Reader<'a> {
   /// every byte is ASCII because ASCII is byte-identical to UTF-8. Encoding
   /// `2` is UTF-8 and is validated directly. UTF-16 and non-ASCII Latin-1
   /// require a text conversion that cannot borrow, so they are rejected.
-  pub fn read_str(&mut self) -> Result<&'a str> {
+  pub(crate) fn read_str(&mut self) -> Result<&'a str> {
     let header = self.read_var_u36()?;
     let len = usize::try_from(header >> 2).map_err(|_| Error::Corrupt("string is too long"))?;
     match header & 0b11 {
@@ -355,30 +328,6 @@ impl<'a> Reader<'a> {
       return Err(Error::Corrupt("timestamp nanoseconds are out of range"));
     }
     Ok((sec, nano))
-  }
-
-  /// Reads Fory's tagged signed 64-bit integer.
-  pub(crate) fn read_tagged_i64(&mut self) -> Result<i64> {
-    let start = self.pos;
-    let low = self.read_u32()?;
-    if low & 1 == 0 {
-      return Ok(((low as i32) >> 1) as i64);
-    }
-    self.pos = start;
-    self.skip(1)?;
-    self.read_i64()
-  }
-
-  /// Reads Fory's tagged unsigned 64-bit integer.
-  pub(crate) fn read_tagged_u64(&mut self) -> Result<u64> {
-    let start = self.pos;
-    let low = self.read_u32()?;
-    if low & 1 == 0 {
-      return Ok(u64::from(low >> 1));
-    }
-    self.pos = start;
-    self.skip(1)?;
-    self.read_u64()
   }
 }
 

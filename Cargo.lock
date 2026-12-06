@@ -380,7 +380,6 @@ dependencies = [
  "jiff 1.1.0",
  "log_init",
  "lz4_flex",
- "smallvec",
  "sonic-rs",
  "thiserror 2.0.21",
  "uuid",
