@@ -549,10 +549,7 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
 
     catalog
       .delete_table(
-        tenant_id,
-        db_id,
-        dst_schema,
-        meta.table_id,
+        TableKey::new(tenant_id, db_id, dst_schema, meta.table_id),
         meta.pg_oid,
         budget,
       )
@@ -650,9 +647,8 @@ fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
     moved_meta.schema_id = dst_schema;
     catalog
       .move_table_bundle(
-        src_schema,
+        (src_schema, 2),
         &moved_meta,
-        2,
         &TableExtList::default(),
         &[
           (MetaKind::Policy, moved_policy),
@@ -719,10 +715,7 @@ fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
 
     catalog
       .delete_table_bundle(
-        tenant_id,
-        db_id,
-        dst_schema,
-        moved_meta.table_id,
+        TableKey::new(tenant_id, db_id, dst_schema, moved_meta.table_id),
         moved_meta.pg_oid,
         &[
           (MetaKind::Policy, 201),

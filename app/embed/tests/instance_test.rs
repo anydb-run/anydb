@@ -6,9 +6,11 @@ use anydb::{
   AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, Error, WorkerReq, auth::auth_lookup,
 };
 use anydb_base::{
-  DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, UsageSlice,
+  DatabaseId, EngineKind, RoleId, RoleScope, SchemaId, TableId, TenantId, TimeoutBudget,
+  TimeoutCeiling, UsageSlice,
 };
 use anydb_catalog::CatalogInvalidation;
+use anydb_cdc::{ChangeWatcher, InvalidationKey};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_usage::{
   SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY, UsageStore, UsageTarget, decode_total_value,
@@ -81,8 +83,15 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
     assert_eq!(sent, instance.core_cnt() - 1);
     assert_eq!(instance.invalidation_cnt(), sent as u64);
     assert!(instance.drain_invalidation(0).is_empty());
+    let expected = InvalidationKey::Table {
+      tenant_id: TenantId::new(7),
+      db_id: DatabaseId::new(9),
+      schema_id: SchemaId::new(1),
+      table_id: TableId::new(42),
+      new_epoch: 3,
+    };
     for core in 1..instance.core_cnt() {
-      assert_eq!(instance.drain_invalidation(core), vec![msg]);
+      assert_eq!(instance.drain_invalidation(core), vec![expected]);
     }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -307,34 +316,44 @@ fn hio_run_each_smoke() -> TestResult {
 
 #[test]
 fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
-  use anydb::instance::broadcast_invalidation;
-  use hio::{CORE_NOTIFIED, CORE_SLEEPING, CoreState, chan::mpmc, run_each, topo::Placement};
-  use hio_mesh::WakeMatrix;
+  use anydb_base::Tso;
+  use hio::{CORE_NOTIFIED, CORE_SLEEPING, CoreState, run_each, topo::Placement};
 
-  let wake_li = run_each(2, Placement::Auto, |ctx| async move { ctx.local_wake() })?;
-  let state_li = [CoreState::new(), CoreState::new()];
+  let wake_li = run_each(3, Placement::Auto, |ctx| async move { ctx.local_wake() })?;
+  let state_li = [CoreState::new(), CoreState::new(), CoreState::new()];
   for state in &state_li {
     state.enter_sleep();
     assert_eq!(state.load(), CORE_SLEEPING);
   }
-  let wake = WakeMatrix::new_with_state(vec![
-    (wake_li[0].clone(), state_li[0].clone()),
-    (wake_li[1].clone(), state_li[1].clone()),
-  ])?;
-  let (tx0, rx0) = mpmc::bounded_async::<CatalogInvalidation>(4);
-  let (tx1, rx1) = mpmc::bounded_async::<CatalogInvalidation>(4);
-  let msg = CatalogInvalidation {
-    tenant_id: 1,
-    db_id: 2,
-    schema_id: 3,
-    table_id: 4,
+  let watcher = ChangeWatcher::new_with_state(
+    0,
+    vec![
+      (wake_li[0].clone(), state_li[0].clone()),
+      (wake_li[1].clone(), state_li[1].clone()),
+      (wake_li[2].clone(), state_li[2].clone()),
+    ],
+    4,
+  )?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_sys_meta(1, Vec::new())?;
+  router.watch_sys_meta(2, Vec::new())?;
+  let msg = InvalidationKey::Table {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
     new_epoch: 5,
   };
-  broadcast_invalidation(&wake, &[tx0, tx1], msg);
-  assert_eq!(wake.state(0).ok(), Some(CORE_NOTIFIED));
-  assert_eq!(wake.state(1).ok(), Some(CORE_NOTIFIED));
-  assert_eq!(rx0.try_recv().ok(), Some(msg));
-  assert_eq!(rx1.try_recv().ok(), Some(msg));
+  let report = router.publish_invalidation(msg, Tso::new(5))?;
+  assert_eq!(report.queued_core_cnt, 2);
+  assert_eq!(router.wake_state(1)?, CORE_NOTIFIED);
+  assert_eq!(router.wake_state(2)?, CORE_NOTIFIED);
+  for worker in &worker_li {
+    let mut out = Vec::new();
+    worker.drain(&mut out, 4)?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].invalidation(), Some(msg));
+  }
   Ok(())
 }
 
@@ -503,6 +522,83 @@ fn internal_usage_is_observed_but_not_billed() -> TestResult {
       format!("anydb_usage_internal_sql_cpu_us_total{{engine=\"pg\",node_id=\"{node_id}\"}} 30");
     assert!(text.contains(&needle), "{text}");
     assert!(!text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",tenant_id=\"0\""));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
+  use anydb::instance::run_topology;
+  use anydb_cdc::InvalidationKey;
+
+  let (_close, stop) = mpmc::null_async();
+  let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
+  let (got_tx, got_rx) = mpmc::bounded_async::<InvalidationKey>(4);
+  let msg = CatalogInvalidation {
+    tenant_id: 3,
+    db_id: 4,
+    schema_id: 5,
+    table_id: 6,
+    new_epoch: 7,
+  };
+  src_tx.try_send(msg)?;
+  let cfg = AnyDbConfig {
+    worker_core_cnt: 1,
+    ..AnyDbConfig::default()
+  };
+  let boot_li = run_topology(cfg, &stop, &src_rx, move |worker, engine, inv| {
+    let got_tx = got_tx.clone();
+    async move {
+      assert_eq!(worker, 1);
+      let _ = &engine;
+      let event = inv.recv().await.map_err(|err| err.to_string())?;
+      let key = event.invalidation().ok_or("invalidation payload")?;
+      got_tx
+        .send(key)
+        .await
+        .map_err(|_| String::from("result channel closed"))?;
+      Ok(())
+    }
+  })?;
+  assert_eq!(boot_li.len(), 2);
+  let key = got_rx.try_recv()?;
+  assert_eq!(
+    key,
+    InvalidationKey::Table {
+      tenant_id: TenantId::new(3),
+      db_id: DatabaseId::new(4),
+      schema_id: SchemaId::new(5),
+      table_id: TableId::new(6),
+      new_epoch: 7,
+    }
+  );
+  Ok(())
+}
+
+#[test]
+fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let msg = CatalogInvalidation {
+      tenant_id: 1,
+      db_id: 2,
+      schema_id: 3,
+      table_id: 4,
+      new_epoch: 5,
+    };
+    // Fill the 256-slot worker ring and keep publishing past it.
+    for _ in 0..300 {
+      let _ = instance.broadcast_invalidation(msg);
+    }
+    let first_li = instance.drain_invalidation(1);
+    assert_eq!(first_li.len(), 256);
+    assert!(first_li.iter().all(|key| *key != InvalidationKey::All));
+    // The next publication first flushes the merged full-invalidation mark.
+    let _ = instance.broadcast_invalidation(msg);
+    let tail_li = instance.drain_invalidation(1);
+    assert_eq!(tail_li.first(), Some(&InvalidationKey::All));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

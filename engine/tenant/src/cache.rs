@@ -70,8 +70,14 @@ impl TenantInvalidation {
   /// Invalidates one routing name through its stable hash.
   #[inline]
   pub fn name(name: &str, commit_ts: Tso) -> Self {
+    Self::name_hash(ihash::hash64(name.as_bytes()), commit_ts)
+  }
+
+  /// Invalidates one routing name from an already computed stable hash.
+  #[inline]
+  pub const fn name_hash(name_hash: u64, commit_ts: Tso) -> Self {
     Self {
-      target: TenantInvalidationTarget::NameHash(ihash::hash64(name.as_bytes())),
+      target: TenantInvalidationTarget::NameHash(name_hash),
       commit_ts,
     }
   }

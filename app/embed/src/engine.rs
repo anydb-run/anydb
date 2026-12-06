@@ -1,5 +1,7 @@
 //! Per-core engine wiring: catalog, auto-increment cache and executor state.
 
+mod invalidation;
+
 use core::cell::{Cell, RefCell};
 use std::{
   collections::BTreeMap,
@@ -47,6 +49,7 @@ use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, hash64};
+pub use invalidation::RuntimeInvalidation;
 
 use crate::{
   auth::EmbedTenantPlane,
@@ -1588,26 +1591,6 @@ impl EngineCtx {
     next
   }
 
-  /// Applies a remote catalog invalidation without echoing it back onto `inv_tx`.
-  #[inline]
-  pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> u64 {
-    if msg.table_id == 0 {
-      self.catalog.cache().clear();
-    } else {
-      self.catalog.cache().remove(msg.table_key());
-    }
-    // The in-memory directory caches table, view, and sequence metadata, so
-    // any remote DDL — not only a full-catalog event — requires a reload.
-    self.dir_dirty.set(true);
-    let next = self
-      .catalog_epoch
-      .get()
-      .saturating_add(1)
-      .max(msg.new_epoch);
-    self.catalog_epoch.set(next);
-    next
-  }
-
   /// Builds the shared sequence allocation handles of this core.
   fn sequence_runtime(&self) -> SequenceRuntime {
     SequenceRuntime::new(
@@ -1986,9 +1969,8 @@ impl EngineCtx {
     self
       .catalog
       .move_table_bundle(
-        src_schema,
+        (src_schema, self.catalog_epoch.get()),
         &embed.meta,
-        self.catalog_epoch.get(),
         &ext_li,
         &meta_move_li,
         budget,

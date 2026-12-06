@@ -114,6 +114,32 @@ impl AutoIdKey {
     self.seq_id
   }
 
+  /// Rebuilds one key from the raw `(tenant, database, sequence)` triple.
+  ///
+  /// The sequence identifier already carries the domain flag and column
+  /// layout, so a key decoded from `SYS_AUTOID` invalidates exactly the window
+  /// that the committed row changed.
+  #[inline]
+  pub const fn from_raw(tenant_id: u64, db_id: u64, seq_id: u64) -> Self {
+    Self {
+      tenant_id,
+      db_id,
+      seq_id,
+    }
+  }
+
+  /// Whether this key belongs to a user column sequence rather than a system domain.
+  #[inline]
+  pub const fn is_column(self) -> bool {
+    self.seq_id & SYS_DOMAIN_FLAG == 0
+  }
+
+  /// Logical table id of a user column sequence.
+  #[inline]
+  pub const fn column_table_id(self) -> u64 {
+    self.seq_id >> COL_SEQ_SHIFT
+  }
+
   /// Builds the key of one cluster-wide system identifier domain.
   ///
   /// The high bit marks the system namespace, so the `0..=15` domain tags can

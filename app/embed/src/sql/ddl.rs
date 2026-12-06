@@ -8,7 +8,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexMeta, IndexState, MetaKind, TableMeta,
+  IndexKeyAttr, IndexMeta, IndexState, MetaKind, TableKey, TableMeta,
 };
 use anydb_ddl::{GcTask, persist_gc_task};
 use anydb_engine_spi::SessionIdentity;
@@ -5736,10 +5736,7 @@ async fn drop_table_storage(
   engine
     .catalog
     .delete_table_bundle(
-      auth.tenant_id,
-      auth.db_id,
-      schema_id,
-      embed.meta.table_id,
+      TableKey::new(auth.tenant_id, auth.db_id, schema_id, embed.meta.table_id),
       embed.meta.pg_oid,
       &meta_del_li,
       budget,

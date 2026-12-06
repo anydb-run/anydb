@@ -3,7 +3,8 @@
 use core::mem;
 
 use anydb_base::Tso;
-use hio_mesh::{CoreEndpoint, MeshError, WakeMatrix};
+use hio::chan::{MAsyncTx, TrySendErr, mpmc};
+use hio_mesh::{MeshError, WakeMatrix};
 use hio_trait::{CoreId, RemoteWake};
 use ihash::HashMap;
 
@@ -72,9 +73,11 @@ fn push_target(sub: &WatchSub, mask: &mut [u8], out: &mut Vec<(usize, WatchKind)
 ///
 /// The source core passed to `notify_from` is the router's origin core, not the
 /// destination core: a backend that can address the target ring directly needs
-/// to know who produced the notification.
+/// to know who produced the notification. A full destination ring keeps its
+/// target for a later retry and reports [`MeshError::QueueFull`]; it never drops
+/// the event.
 pub(super) fn deliver<W: RemoteWake>(
-  endpoint: &CoreEndpoint<'_, WatchEvent>,
+  tx_li: &[MAsyncTx<mpmc::Ring<WatchEvent>>],
   wake: &WakeMatrix<W>,
   scratch: &mut DeliverScratch<'_>,
   origin_core: usize,
@@ -94,7 +97,18 @@ pub(super) fn deliver<W: RemoteWake>(
       resolved_ts,
       kind,
     };
-    match endpoint.try_push(core, event) {
+    let pushed = match tx_li.get(core) {
+      Some(tx) => match tx.try_send(event) {
+        Ok(()) => Ok(()),
+        Err(TrySendErr::Full(_)) => Err(MeshError::QueueFull { core }),
+        Err(TrySendErr::Closed(_)) => Err(MeshError::ChannelClosed),
+      },
+      None => Err(MeshError::InvalidCore {
+        core,
+        core_cnt: tx_li.len(),
+      }),
+    };
+    match pushed {
       Ok(()) => {
         if let Some(slot) = scratch.pushed_mask.get_mut(core) {
           *slot = 1;
@@ -106,7 +120,7 @@ pub(super) fn deliver<W: RemoteWake>(
           scratch.wake_li.push(core);
         }
       }
-      Err((_, error)) => {
+      Err(error) => {
         scratch.remain_target.push((core, kind));
         first_error.get_or_insert(error);
       }

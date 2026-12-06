@@ -13,7 +13,7 @@
 //! - PD 9 GC barrier registration under a keyspace, slot and node-namespaced
 //!   `anydb_ks{id}_{slot}_node_{nonce}_slot_{slot}` identifier;
 //! - `txn_source` anti-loop filtering (`1..=15`) plus cross-core key/prefix
-//!   change hooks built from `hio_mesh` primitives.
+//!   change hooks built from owned `hio::chan` rings.
 //!
 //! ```ignore
 //! use anydb_base::{EngineKind, TimeoutBudget, Tso};

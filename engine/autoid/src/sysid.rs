@@ -295,4 +295,14 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
     self.cache.invalidate_tenant(tenant_id)
   }
+
+  /// Drops every resident system-domain window of one logical table.
+  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
+    self.cache.invalidate_table(tenant_id, db_id, table_id)
+  }
+
+  /// Drops every resident window after a full-cache invalidation.
+  pub fn clear(&self) -> usize {
+    self.cache.clear()
+  }
 }

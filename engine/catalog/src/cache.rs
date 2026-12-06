@@ -325,14 +325,22 @@ impl MetaStream {
   /// Events outside the system metadata window, or rows that are not an object
   /// descriptor, are ignored without allocating.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
-    let table_id = table_id_of(&event.key)?;
+    Self::invalidation_of(&event.key, &event.value)
+  }
+
+  /// Projects one committed key/value pair into an invalidation message.
+  ///
+  /// This is the allocation-free form shared by the CDC pipeline and the wire
+  /// event projection, so neither caller has to rebuild a full `CdcEvent`.
+  pub fn invalidation_of(key: &[u8], value: &[u8]) -> Option<CatalogInvalidation> {
+    let table_id = table_id_of(key)?;
     if !is_meta_table(table_id) {
       return None;
     }
     if table_id == SYS_META_OBJ {
       // A delete carries no value; epoch zero still forces the entry out.
-      let new_epoch = ObjHeader::decode(&event.value).map_or(0, |header| header.catalog_epoch);
-      let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(&event.key)?;
+      let new_epoch = ObjHeader::decode(value).map_or(0, |header| header.catalog_epoch);
+      let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(key)?;
       return Some(CatalogInvalidation {
         tenant_id,
         db_id,

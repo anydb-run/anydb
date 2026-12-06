@@ -99,25 +99,26 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .move_table_bundle(src_schema, meta, catalog_epoch, ext_li, &[], budget)
+      .move_table_bundle((src_schema, catalog_epoch), meta, ext_li, &[], budget)
       .await
   }
 
   /// Moves one table descriptor together with dependent metadata objects in a
   /// single atomic transaction.
   ///
+  /// `src` carries the source schema and the catalog epoch of the move.
   /// `meta_move_li` carries policy, trigger and other object rows whose
   /// `schema_id` is the destination schema; each row is deleted from
   /// `src_schema` and written to its own `schema_id`.
   pub async fn move_table_bundle(
     &self,
-    src_schema: SchemaId,
+    src: (SchemaId, u64),
     meta: &TableMeta,
-    catalog_epoch: u64,
     ext_li: &TableExtList,
     meta_move_li: &[(MetaKind, MetaObject)],
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let (src_schema, catalog_epoch) = src;
     if src_schema == meta.schema_id {
       return self
         .put_table_with_ext(meta, catalog_epoch, ext_li, budget)
@@ -213,30 +214,23 @@ impl<B: KvClient> Catalog<B> {
   /// Deletes one table descriptor plus its reverse OID row, then evicts cache.
   pub async fn delete_table(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    table_id: TableId,
+    key: TableKey,
     pg_oid: u32,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self
-      .delete_table_bundle(tenant_id, db_id, schema_id, table_id, pg_oid, &[], budget)
-      .await
+    self.delete_table_bundle(key, pg_oid, &[], budget).await
   }
 
   /// Deletes one table descriptor, its reverse OID row, and every dependent
   /// metadata object in a single atomic transaction.
   pub async fn delete_table_bundle(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    table_id: TableId,
+    key: TableKey,
     pg_oid: u32,
     meta_del_li: &[(MetaKind, u64)],
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let (tenant_id, db_id, schema_id, table_id) = key.typed();
     let start_ts = self.backend.tso().await?;
     let db_row_key = db_key(tenant_id.get(), db_id.get());
     let obj = obj_key(
