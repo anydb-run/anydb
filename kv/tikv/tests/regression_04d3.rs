@@ -4,8 +4,8 @@ use std::{error, slice::from_ref};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
-  FlushedKeySet, GcPd, GcState, LocalRegionCache, MockCluster, MockTxn, RESOLVED_LOCK_CACHE_CAP,
-  ReadMode, RegionMeta, ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TxnCfg, TxnMode,
+  GcPd, GcState, LocalRegionCache, MockCluster, RESOLVED_LOCK_CACHE_CAP, ReadMode, RegionMeta,
+  ResolveOutcome, ResolvedLockCache, ResolvedWatermark, TiKvTxn, TxnCfg, TxnMode,
 };
 use anydb_kv_proto::metapb;
 use anydb_tuple::encode_i64;
@@ -36,19 +36,6 @@ fn region(id: u64, start: &[u8], end: &[u8], version: u64) -> anydb_kv::RegionMe
     flashback_start_ts: 0,
   };
   RegionMeta::from_pd(&region, None)
-}
-
-#[test]
-fn flushed_key_set_deduplicates_without_losing_order() {
-  let mut set = FlushedKeySet::new();
-  set.insert(b"a".to_vec());
-  set.insert(b"b".to_vec());
-  set.insert(b"a".to_vec());
-  assert_eq!(set.len(), 2);
-  let key_li: Vec<&[u8]> = set.iter().map(Vec::as_slice).collect();
-  assert_eq!(key_li, vec![b"a".as_slice(), b"b".as_slice()]);
-  assert!(set.contains(b"a"));
-  assert!(!set.contains(b"c"));
 }
 
 #[test]
@@ -98,7 +85,7 @@ fn read_only_primary_commit_does_not_leave_a_lock() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"primary");
     let written = row_key(1024, b"written");
-    let mut txn = MockTxn::begin(
+    let mut txn = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg {

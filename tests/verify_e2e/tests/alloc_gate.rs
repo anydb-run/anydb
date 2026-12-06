@@ -31,7 +31,7 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{LocalRegionCache, MockCluster, MockTxn, TxnCfg};
+use anydb_kv::{LocalRegionCache, MockCluster, TiKvTxn, TxnCfg};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tuple::encode_memcmp;
 use anydb_verify_e2e::loopback_pair;
@@ -178,7 +178,7 @@ fn warm_sql_txn_point_get_stays_bounded() {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("keyspace");
-    let mut writer = MockTxn::begin(
+    let mut writer = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),

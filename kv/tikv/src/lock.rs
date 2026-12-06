@@ -209,6 +209,16 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
   budget: TimeoutBudget,
   now: Instant,
 ) -> KvResult<ResolveOutcome> {
+  // A shared-lock container carries no owner of its own: every nested holder is
+  // a distinct transaction that must be resolved individually. Treating the
+  // container as one lock would leave all real holders alive.
+  if !lock.shared_lock_li.is_empty() {
+    let mut outcome = ResolveOutcome::RolledBack;
+    for holder in &lock.shared_lock_li {
+      outcome = Box::pin(resolve_with_cache(backend, cache, holder, budget, now)).await?;
+    }
+    return Ok(outcome);
+  }
   let cached = cache.borrow().get(lock.lock_ts);
   if let Some(outcome) = cached {
     // A cached outcome must still clear the lock we actually hit: TiKV write

@@ -14,7 +14,9 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, SqlDecimal, TimeoutBudget, Tso};
+use anydb_base::{
+  KeyspaceId, KeyspaceLayout, KeyspaceSlot, SqlDecimal, TSO_LOGICAL_BIT, TimeoutBudget, Tso,
+};
 use anydb_kv_proto::{
   cdcpb, coprocessor,
   keyspacepb::{KeyspaceMeta, KeyspaceState},
@@ -151,9 +153,25 @@ pub struct MockLock {
   pub for_update_ts: u64,
   /// Value written by the owner, when known.
   pub value: Option<Vec<u8>>,
+  /// Lock kind as `kvrpcpb::Op`.
+  pub lock_type: i32,
+  /// Minimum commit timestamp carried by an async-commit lock.
+  pub min_commit_ts: u64,
+  /// Whether the owning transaction uses async commit.
+  pub use_async_commit: bool,
+  /// Secondary keys of an async-commit transaction.
+  pub secondary_li: Vec<Vec<u8>>,
+  /// Number of keys in the owning transaction.
+  pub txn_size: u64,
 }
 
 impl MockLock {
+  /// Whether this holder is a shared lock.
+  #[inline]
+  fn is_shared(&self) -> bool {
+    self.lock_type == kvrpcpb::Op::SharedLock as i32
+  }
+
   /// Builds the client view of this lock.
   fn view(&self, key: &[u8]) -> LockedKey {
     LockedKey {
@@ -161,13 +179,28 @@ impl MockLock {
       lock_ts: self.start_ts,
       primary: self.primary.clone(),
       ttl: self.ttl_ms,
-      lock_type: kvrpcpb::Op::PessimisticLock as i32,
-      min_commit_ts: 0,
-      use_async_commit: false,
-      secondary_li: Vec::new(),
-      txn_size: 0,
+      lock_type: self.lock_type,
+      min_commit_ts: self.min_commit_ts,
+      use_async_commit: self.use_async_commit,
+      secondary_li: self.secondary_li.clone(),
+      txn_size: self.txn_size,
       for_update_ts: self.for_update_ts,
+      shared_lock_li: Vec::new(),
     }
+  }
+}
+
+/// Holders of one physical key; more than one only for shared locks.
+type LockHolderLi = Vec<MockLock>;
+
+/// Inserts or refreshes one holder of a key.
+fn insert_holder(holder_li: &mut LockHolderLi, lock: MockLock) {
+  match holder_li
+    .iter_mut()
+    .find(|holder| holder.start_ts == lock.start_ts)
+  {
+    Some(slot) => *slot = lock,
+    None => holder_li.push(lock),
   }
 }
 
@@ -217,7 +250,7 @@ struct ClusterState {
   logical: u64,
   tso_batch_cnt: u64,
   data: BTreeMap<Vec<u8>, VersionLi>,
-  lock: BTreeMap<Vec<u8>, MockLock>,
+  lock: BTreeMap<Vec<u8>, LockHolderLi>,
   region: BTreeMap<Vec<u8>, MockRegion>,
   next_region_id: u64,
   keyspace: BTreeMap<String, KeyspaceMeta>,
@@ -316,7 +349,7 @@ impl MockCluster {
         scan_call_cnt: 0,
         internal_ddl_scan_cnt: 0,
         scan_limit_li: Vec::new(),
-        one_pc_enabled: false,
+        one_pc_enabled: true,
         conflict_once: false,
       })),
     }
@@ -587,6 +620,19 @@ impl MockCluster {
 
   /// Whether a write owned by `owner_start_ts` conflicts with versions committed after `snapshot_ts`.
   pub fn has_conflict_at(&self, key: &[u8], owner_start_ts: u64, snapshot_ts: u64) -> bool {
+    self.has_conflict_kind(key, owner_start_ts, snapshot_ts, false)
+  }
+
+  /// Whether a mutation of the given lock kind conflicts at `snapshot_ts`.
+  ///
+  /// Two shared locks coexist; every other combination is exclusive.
+  pub fn has_conflict_kind(
+    &self,
+    key: &[u8],
+    owner_start_ts: u64,
+    snapshot_ts: u64,
+    is_shared: bool,
+  ) -> bool {
     let state = self.state.borrow();
     if let Some(version_li) = state.data.get(key)
       && version_li.has_after(snapshot_ts)
@@ -594,7 +640,9 @@ impl MockCluster {
       return true;
     }
     match state.lock.get(key) {
-      Some(lock) => lock.start_ts != owner_start_ts,
+      Some(holder_li) => holder_li
+        .iter()
+        .any(|lock| lock.start_ts != owner_start_ts && !(is_shared && lock.is_shared())),
       None => false,
     }
   }
@@ -619,6 +667,13 @@ impl MockCluster {
         old,
         new: value,
       });
+    }
+    // Keep the PD resolved watermark at or above the newest commit so a fused
+    // 1PC commit is visible to CDC immediately.
+    let commit_logical = commit_ts & ((1_u64 << TSO_LOGICAL_BIT) - 1);
+    let commit_physical = commit_ts >> TSO_LOGICAL_BIT;
+    if commit_physical == state.physical_ms && commit_logical > state.logical {
+      state.logical = commit_logical;
     }
     let seq = state.commit_seq;
     state.commit_seq = seq.saturating_add(1);
@@ -655,20 +710,25 @@ impl MockCluster {
     let primary = keyspace.pack_key(&req.primary);
     let logical_li = req.key_li.clone();
     let mut state = self.state.borrow_mut();
-    state.lock_force_single = single && req.force_single;
+    state.lock_force_single = single && req.force_single && !req.is_shared;
     state.lock_cnt += 1;
     let read_ts = req.for_update_ts.max(req.start_ts);
     let can_steal_active = !wait_on_active && single && req.force_single && req.return_value;
     let can_force_commit = single && req.force_single && req.return_value;
+    let lock_type = if req.is_shared {
+      kvrpcpb::Op::SharedLock as i32
+    } else {
+      kvrpcpb::Op::PessimisticLock as i32
+    };
     // Validate every key before inserting any lock, so a conflict on key `i`
     // never leaves keys `0..i` orphaned in the lock table.
     for key in &physical_li {
-      if let Some(lock) = state.lock.get(key)
-        && lock.start_ts != req.start_ts
+      if let Some(holder_li) = state.lock.get(key)
+        && let Some(lock) = holder_li
+          .iter()
+          .find(|lock| lock.start_ts != req.start_ts && !(req.is_shared && lock.is_shared()))
+        && !can_steal_active
       {
-        if can_steal_active {
-          continue;
-        }
         return Err(KvError::KeyLocked(Box::new(lock.view(key))));
       }
       if !can_force_commit
@@ -684,15 +744,18 @@ impl MockCluster {
     let mut value_li = Vec::with_capacity(physical_li.len());
     let mut force_li = Vec::new();
     for (index, key) in physical_li.iter().enumerate() {
-      let existing = state.lock.get(key).cloned();
-      if let Some(lock) = existing
-        && lock.start_ts != req.start_ts
-      {
+      let conflicting = state.lock.get(key).and_then(|holder_li| {
+        holder_li
+          .iter()
+          .find(|lock| lock.start_ts != req.start_ts && !(req.is_shared && lock.is_shared()))
+          .cloned()
+      });
+      if let Some(lock) = conflicting {
         if can_steal_active {
           // Force-lock acquires the key while reporting the conflicting value.
           state.lock.insert(
             key.clone(),
-            MockLock {
+            vec![MockLock {
               start_ts: req.start_ts,
               primary: primary.clone(),
               ttl_ms: req.lock_ttl,
@@ -700,7 +763,12 @@ impl MockCluster {
               // so a later rollback must echo the bumped value.
               for_update_ts: req.for_update_ts.max(lock.start_ts.saturating_add(1)),
               value: lock.value.clone(),
-            },
+              lock_type,
+              min_commit_ts: 0,
+              use_async_commit: false,
+              secondary_li: Vec::new(),
+              txn_size: 0,
+            }],
           );
           force_li.push(ForceLockResult {
             key: logical_li.get(index).cloned().unwrap_or_default(),
@@ -725,13 +793,18 @@ impl MockCluster {
           .cloned();
         state.lock.insert(
           key.clone(),
-          MockLock {
+          vec![MockLock {
             start_ts: req.start_ts,
             primary: primary.clone(),
             ttl_ms: req.lock_ttl,
             for_update_ts: req.for_update_ts.max(commit_ts.saturating_add(1)),
             value: value.clone(),
-          },
+            lock_type,
+            min_commit_ts: 0,
+            use_async_commit: false,
+            secondary_li: Vec::new(),
+            txn_size: 0,
+          }],
         );
         force_li.push(ForceLockResult {
           key: logical_li.get(index).cloned().unwrap_or_default(),
@@ -747,14 +820,19 @@ impl MockCluster {
         .and_then(|version_li| version_li.latest_at(read_ts))
         .cloned();
       value_li.push(value.clone());
-      state.lock.insert(
-        key.clone(),
+      insert_holder(
+        state.lock.entry(key.clone()).or_default(),
         MockLock {
           start_ts: req.start_ts,
           primary: primary.clone(),
           ttl_ms: req.lock_ttl,
           for_update_ts: req.for_update_ts,
           value,
+          lock_type,
+          min_commit_ts: 0,
+          use_async_commit: false,
+          secondary_li: Vec::new(),
+          txn_size: 0,
         },
       );
     }
@@ -787,6 +865,22 @@ impl MockCluster {
     write_li_of(&self.state.borrow().prewrite, start_ts)
   }
 
+  /// Returns every value one transaction must commit.
+  ///
+  /// Pipelined chunks live in the buffer map and are merged under the prewrite
+  /// map, so a later write to the same key wins exactly like TiKV's phase two.
+  fn txn_write_li(&self, start_ts: u64) -> WriteLi {
+    let state = self.state.borrow();
+    let mut merged = TxnWriteMap::new();
+    if let Some(map) = state.txn_buffer.get(&start_ts) {
+      merged.extend(map.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    if let Some(map) = state.prewrite.get(&start_ts) {
+      merged.extend(map.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    merged.into_iter().collect()
+  }
+
   /// Returns the values flushed by one pipelined transaction.
   pub fn txn_buffer_li(&self, start_ts: u64) -> WriteLi {
     write_li_of(&self.state.borrow().txn_buffer, start_ts)
@@ -794,41 +888,102 @@ impl MockCluster {
 
   /// Locks held by one transaction, as reported by `CheckSecondaryLocks`.
   pub fn txn_lock_li(&self, start_ts: u64) -> Vec<LockedKey> {
-    self
-      .state
-      .borrow()
-      .lock
-      .iter()
-      .filter(|(_, lock)| lock.start_ts == start_ts)
-      .map(|(key, lock)| lock.view(key))
-      .collect()
+    let state = self.state.borrow();
+    let mut out = Vec::new();
+    for (key, holder_li) in &state.lock {
+      for lock in holder_li {
+        if lock.start_ts == start_ts {
+          out.push(lock.view(key));
+        }
+      }
+    }
+    out
   }
 
-  /// Releases one lock owned by `start_ts` when `for_update_ts` covers it.
+  /// Builds the shared-lock container view of one key.
+  ///
+  /// A shared key is reported the way TiKV reports it: an apparently empty lock
+  /// whose real holders live in `shared_lock_li`.
+  pub fn lock_container(&self, key: &[u8]) -> Option<LockedKey> {
+    let state = self.state.borrow();
+    let holder_li = state.lock.get(key)?;
+    let shared_li: Vec<LockedKey> = holder_li
+      .iter()
+      .filter(|lock| lock.is_shared())
+      .map(|lock| lock.view(key))
+      .collect();
+    if shared_li.is_empty() {
+      return None;
+    }
+    Some(LockedKey {
+      key: key.to_vec(),
+      lock_ts: 0,
+      primary: Vec::new(),
+      ttl: 0,
+      lock_type: kvrpcpb::Op::SharedLock as i32,
+      min_commit_ts: 0,
+      use_async_commit: false,
+      secondary_li: Vec::new(),
+      txn_size: 0,
+      for_update_ts: 0,
+      shared_lock_li: shared_li,
+    })
+  }
+
+  /// Releases every holder of `key` owned by `start_ts` when `for_update_ts`
+  /// covers it.
   pub fn release_lock(&self, key: &[u8], start_ts: u64, for_update_ts: u64) {
     let mut state = self.state.borrow_mut();
-    if state
-      .lock
-      .get(key)
-      .is_some_and(|lock| lock.start_ts == start_ts && lock.for_update_ts <= for_update_ts)
-    {
+    let Some(holder_li) = state.lock.get_mut(key) else {
+      return;
+    };
+    holder_li.retain(|lock| !(lock.start_ts == start_ts && lock.for_update_ts <= for_update_ts));
+    if holder_li.is_empty() {
       state.lock.remove(key);
     }
   }
 
-  /// Number of live pessimistic locks.
+  /// Number of live lock holders.
   pub fn lock_cnt(&self) -> usize {
-    self.state.borrow().lock.len()
+    self
+      .state
+      .borrow()
+      .lock
+      .values()
+      .map(Vec::len)
+      .sum::<usize>()
   }
 
   /// Lease of one live lock.
   pub fn lock_ttl(&self, key: &[u8]) -> Option<u64> {
-    self.state.borrow().lock.get(key).map(|lock| lock.ttl_ms)
+    self
+      .state
+      .borrow()
+      .lock
+      .get(key)
+      .and_then(|holder_li| holder_li.first())
+      .map(|lock| lock.ttl_ms)
   }
 
   /// Owner of one live lock.
   pub fn lock_owner(&self, key: &[u8]) -> Option<u64> {
-    self.state.borrow().lock.get(key).map(|lock| lock.start_ts)
+    self
+      .state
+      .borrow()
+      .lock
+      .get(key)
+      .and_then(|holder_li| holder_li.first())
+      .map(|lock| lock.start_ts)
+  }
+
+  /// Whether `start_ts` holds any lock on `key`.
+  pub fn holds_lock(&self, key: &[u8], start_ts: u64) -> bool {
+    self
+      .state
+      .borrow()
+      .lock
+      .get(key)
+      .is_some_and(|holder_li| holder_li.iter().any(|lock| lock.start_ts == start_ts))
   }
 
   /// Whether the last pessimistic lock used `WakeUpModeForceLock`.
@@ -884,9 +1039,11 @@ impl MockCluster {
   /// Makes every lock of `start_ts` look expired.
   pub fn expire_lock(&self, start_ts: u64) {
     let mut state = self.state.borrow_mut();
-    for lock in state.lock.values_mut() {
-      if lock.start_ts == start_ts {
-        lock.ttl_ms = 0;
+    for holder_li in state.lock.values_mut() {
+      for lock in holder_li {
+        if lock.start_ts == start_ts {
+          lock.ttl_ms = 0;
+        }
       }
     }
   }
@@ -904,30 +1061,31 @@ impl MockCluster {
     if let Some(commit_ts) = state.commit_by_start.get(&start_ts).copied() {
       return (kvrpcpb::Action::NoAction as i32, commit_ts, 0, None);
     }
-    let expired = state
+    let holder = state
       .lock
       .get(primary)
-      .is_some_and(|lock| lock.start_ts == start_ts && lock.ttl_ms == 0);
+      .and_then(|holder_li| holder_li.iter().find(|lock| lock.start_ts == start_ts));
+    let expired = holder.is_some_and(|lock| lock.ttl_ms == 0);
     if expired {
       // Keep the locks: an async-commit transaction is only resolvable after
       // its secondaries were probed.
       return (kvrpcpb::Action::TtlExpireRollback as i32, 0, 0, None);
     }
-    match state.lock.get(primary) {
-      Some(lock) if lock.start_ts == start_ts => (
+    match holder {
+      Some(lock) => (
         kvrpcpb::Action::NoAction as i32,
         0,
         lock.ttl_ms,
         Some(lock.view(primary)),
       ),
-      _ => (kvrpcpb::Action::LockNotExistRollback as i32, 0, 0, None),
+      None => (kvrpcpb::Action::LockNotExistRollback as i32, 0, 0, None),
     }
   }
 
   /// Applies one lock resolution, committing or rolling back `start_ts`.
   pub fn resolve_txn(&self, start_ts: u64, commit_ts: u64) {
     if commit_ts != 0 {
-      let write_li = self.prewrite_write_li(start_ts);
+      let write_li = self.txn_write_li(start_ts);
       let txn_source = self
         .state
         .borrow()
@@ -943,12 +1101,16 @@ impl MockCluster {
   /// Renews one lock and returns its lease.
   pub fn heartbeat_lock(&self, key: &[u8], start_ts: u64, ttl: u64) -> u64 {
     let mut state = self.state.borrow_mut();
-    match state.lock.get_mut(key) {
-      Some(lock) if lock.start_ts == start_ts => {
+    match state
+      .lock
+      .get_mut(key)
+      .and_then(|holder_li| holder_li.iter_mut().find(|lock| lock.start_ts == start_ts))
+    {
+      Some(lock) => {
         lock.ttl_ms = ttl;
         ttl
       }
-      _ => 0,
+      None => 0,
     }
   }
 
@@ -982,7 +1144,10 @@ impl MockCluster {
     state.txn_buffer.remove(&start_ts);
     state.prewrite.remove(&start_ts);
     state.prewrite_txn_source.remove(&start_ts);
-    state.lock.retain(|_, lock| lock.start_ts != start_ts);
+    state.lock.retain(|_, holder_li| {
+      holder_li.retain(|lock| lock.start_ts != start_ts);
+      !holder_li.is_empty()
+    });
   }
 
   /// Deletes every physical key in `[start, end)`.
@@ -1251,6 +1416,13 @@ pub struct MockTiKvClient {
   cache: RefCell<LocalRegionCache>,
 }
 
+impl Clone for MockTiKvClient {
+  /// Clones the cluster and keyspace handles with an independent region cache.
+  fn clone(&self) -> Self {
+    Self::new(self.cluster.clone(), self.keyspace.clone())
+  }
+}
+
 impl MockTiKvClient {
   /// Binds a client to one keyspace.
   pub fn new(cluster: MockCluster, keyspace: KeyspaceCodec) -> Self {
@@ -1351,6 +1523,43 @@ impl MockTiKvClient {
     }
     Ok(out)
   }
+
+  /// Records the lock table written by one prewrite round.
+  ///
+  /// Prewrite replaces the pessimistic lock of every mutated key and publishes
+  /// lock-only and shared-lock mutations, so a concurrent request observes the
+  /// same conflict surface as on a real TiKV.
+  fn store_prewrite_lock_li(&self, req: &PrewriteReq) {
+    let primary = self.keyspace.pack_key(&req.primary);
+    let secondary_li: Vec<Vec<u8>> = req
+      .secondary_li
+      .iter()
+      .map(|key| self.keyspace.pack_key(key))
+      .collect();
+    let mut state = self.cluster.state.borrow_mut();
+    for entry in &req.mutation_li {
+      let physical = self.keyspace.pack_key(&entry.key);
+      let value = match entry.op {
+        MutOp::Put => Some(entry.value.clone()),
+        MutOp::Delete | MutOp::Lock | MutOp::SharedLock => None,
+      };
+      insert_holder(
+        state.lock.entry(physical).or_default(),
+        MockLock {
+          start_ts: req.start_ts,
+          primary: primary.clone(),
+          ttl_ms: req.lock_ttl,
+          for_update_ts: req.for_update_ts,
+          value,
+          lock_type: mutation_lock_type(entry.op),
+          min_commit_ts: req.min_commit_ts,
+          use_async_commit: req.use_async_commit,
+          secondary_li: secondary_li.clone(),
+          txn_size: req.txn_size,
+        },
+      );
+    }
+  }
 }
 
 impl KvClient for MockTiKvClient {
@@ -1413,15 +1622,39 @@ impl KvClient for MockTiKvClient {
         }
         Some(kvrpcpb::Assertion::None) | None => {}
       }
-      // A version committed after `start_ts`, or a lock owned by another
-      // transaction, makes the optimistic prewrite fail exactly like TiKV.
-      if self.cluster.has_conflict(&physical, req.start_ts) {
+      // A version committed after the effective check timestamp, or a lock
+      // owned by another transaction, makes the prewrite fail exactly like
+      // TiKV. A pessimistic transaction that force-locked the key checks at
+      // `for_update_ts`, not at `start_ts`; shared lock mutations coexist with
+      // other shared holders.
+      let check_ts = if self.cluster.holds_lock(&physical, req.start_ts) {
+        req.for_update_ts.max(req.start_ts)
+      } else {
+        req.start_ts
+      };
+      if self.cluster.has_conflict_kind(
+        &physical,
+        req.start_ts,
+        check_ts,
+        entry.op == MutOp::SharedLock,
+      ) {
         return Err(KvError::Conflict);
       }
     }
     let write_li = mutation_write_li(&self.keyspace, &req.mutation_li);
+    // A server-side commit timestamp comes from TSO, so it must be newer than
+    // every start timestamp allocated before the prewrite. An explicit start
+    // timestamp outside this cluster's clock keeps the local `start_ts + 1`
+    // fallback instead of jumping to the simulator's wall clock.
+    let tso_ts = self.cluster.tso_one();
+    let same_clock = req.start_ts >> TSO_LOGICAL_BIT == tso_ts >> TSO_LOGICAL_BIT;
+    let base_ts = if same_clock {
+      tso_ts.max(req.start_ts.saturating_add(1))
+    } else {
+      req.start_ts.saturating_add(1)
+    };
     if one_pc {
-      let commit_ts = req.min_commit_ts.max(req.start_ts.saturating_add(1));
+      let commit_ts = req.min_commit_ts.max(base_ts);
       self
         .cluster
         .commit_write(write_li, req.start_ts, commit_ts, req.txn_source);
@@ -1436,8 +1669,9 @@ impl KvClient for MockTiKvClient {
     self
       .cluster
       .prewrite_store_with_source(req.start_ts, write_li, req.txn_source);
+    self.store_prewrite_lock_li(&req);
     Ok(PrewriteResp {
-      min_commit_ts: req.min_commit_ts.max(req.start_ts.saturating_add(1)),
+      min_commit_ts: req.min_commit_ts.max(base_ts),
       one_pc_commit_ts: 0,
       already_committed_ts: 0,
       region_cnt: 1,
@@ -1454,7 +1688,7 @@ impl KvClient for MockTiKvClient {
         .copied()
         .unwrap_or(0)
     };
-    let write_li = self.cluster.prewrite_write_li(req.start_ts);
+    let write_li = self.cluster.txn_write_li(req.start_ts);
     self
       .cluster
       .commit_write(write_li, req.start_ts, req.commit_ts, txn_source);
@@ -1471,9 +1705,10 @@ impl KvClient for MockTiKvClient {
 
   async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
     let single = req.force_single && req.key_li.len() <= 1;
+    let wait_on_active = req.wait_on_active;
     self
       .cluster
-      .pessimistic_lock(req, single, false, &self.keyspace)
+      .pessimistic_lock(req, single, wait_on_active, &self.keyspace)
       .await
   }
 
@@ -1664,6 +1899,16 @@ fn write_li_of(map: &HashMap<u64, TxnWriteMap>, start_ts: u64) -> WriteLi {
         .collect()
     })
     .unwrap_or_default()
+}
+
+/// Maps one mutation kind onto its `kvrpcpb::Op` lock type.
+fn mutation_lock_type(op: MutOp) -> i32 {
+  match op {
+    MutOp::Put => kvrpcpb::Op::Put as i32,
+    MutOp::Delete => kvrpcpb::Op::Del as i32,
+    MutOp::Lock => kvrpcpb::Op::Lock as i32,
+    MutOp::SharedLock => kvrpcpb::Op::SharedLock as i32,
+  }
 }
 
 /// Projects mutations into write pairs with physical keys.

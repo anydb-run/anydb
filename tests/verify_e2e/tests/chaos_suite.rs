@@ -11,9 +11,9 @@ use std::{collections::BTreeMap, error, rc::Rc, slice, time::Instant};
 use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
-  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
-  MockCluster, MockTiKvClient, MockTxn, PessimisticReq, ReadMode, ResolveOutcome, TsoAlloc,
-  TsoBatcher, TsoSource, TxnCfg, TxnMode, verify_primary_with,
+  CdcBatch, CdcClient, CdcOp, CheckTxnStatusReq, KeyspaceCodec, KvClient, KvError, KvResult,
+  LocalRegionCache, LockResolver, MockCluster, MockTiKvClient, PessimisticReq, ReadMode,
+  ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource, TxnCfg, TxnMode,
 };
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
@@ -128,7 +128,7 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     );
 
     // A stale-read fallback returns the leader value and records the retry.
-    let mut writer = MockTxn::begin(
+    let mut writer = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -139,7 +139,7 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     writer.put(logical, b"fresh")?;
     writer.commit().await?;
     cluster.set_stale_not_ready(true);
-    let reader = MockTxn::begin(
+    let reader = TiKvTxn::begin_mock(
       cluster.clone(),
       codec,
       TxnCfg {
@@ -212,7 +212,7 @@ async fn resolve_pessimistic_primary(
     ..TxnCfg::new()
   };
   let mut owner =
-    MockTxn::begin(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
+    TiKvTxn::begin_mock(cluster.clone(), codec.clone(), cfg, TimeoutBudget::empty()).await?;
   owner.put(&key, b"v")?;
   owner.lock(slice::from_ref(&key), false).await?;
   let Some(locked) = cluster.txn_lock_li(owner.start_ts()).into_iter().next() else {
@@ -237,7 +237,7 @@ async fn resolve_async_secondary(
 ) -> Result<(), Box<dyn error::Error>> {
   let primary = row_key(1024, &seed.to_le_bytes());
   let secondary = row_key(1025, &seed.to_le_bytes());
-  let mut owner = MockTxn::begin(
+  let mut owner = TiKvTxn::begin_mock(
     cluster.clone(),
     codec.clone(),
     TxnCfg {
@@ -281,7 +281,7 @@ async fn force_lock_and_resolve(
   seed: u64,
 ) -> Result<(), Box<dyn error::Error>> {
   let key = row_key(1026, &seed.to_le_bytes());
-  let mut owner = MockTxn::begin(
+  let mut owner = TiKvTxn::begin_mock(
     cluster.clone(),
     codec.clone(),
     TxnCfg {
@@ -304,6 +304,8 @@ async fn force_lock_and_resolve(
     force_single: true,
     return_value: true,
     first_lock: true,
+    is_shared: false,
+    wait_on_active: false,
     budget: TimeoutBudget::empty(),
     now: Instant::now(),
     request_source: None,
@@ -368,14 +370,19 @@ fn undetermined_write_is_verified_through_the_primary() -> TestResult {
       commit_ts,
       0,
     );
-    let status = verify_primary_with(
-      &client,
-      key,
-      start_ts,
-      TimeoutBudget::empty(),
-      Instant::now(),
-    )
-    .await?;
+    let status = client
+      .check_txn_status(CheckTxnStatusReq {
+        primary: key,
+        lock_ts: start_ts,
+        caller_start_ts: start_ts.saturating_add(1),
+        current_ts: start_ts.saturating_add(1),
+        rollback_if_not_exist: false,
+        resolving_pessimistic_lock: false,
+        verify_is_primary: true,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+      })
+      .await?;
     assert_eq!(status.commit_ts, commit_ts);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

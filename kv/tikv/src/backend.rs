@@ -140,6 +140,14 @@ pub struct PessimisticReq {
   pub return_value: bool,
   /// Whether this is the first lock of the transaction.
   pub first_lock: bool,
+  /// Whether the request acquires a TiKV 9 shared lock instead of an exclusive
+  /// pessimistic lock.
+  pub is_shared: bool,
+  /// Whether an active competing lock must be waited out instead of force-locked.
+  ///
+  /// A real server applies its own wait policy; the deterministic simulator uses
+  /// this hint to model a blocking client.
+  pub wait_on_active: bool,
   /// Remaining statement budget.
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.
@@ -618,6 +626,7 @@ pub trait KvClient: KvIdentity {
 }
 
 /// Backend selected at connect time.
+#[derive(Clone)]
 #[enum_dispatch(KvIdentity)]
 pub enum KvBackend {
   /// Real TiKV cluster over gRPC.

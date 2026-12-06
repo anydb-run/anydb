@@ -48,6 +48,28 @@ const REGION_WARM_MAX: u32 = 1024;
 /// Upper bound of regrouping rounds after a region split.
 const REGION_REGROUP_MAX: u32 = 8;
 
+/// Transaction protocol version advertised when a TiKV 9 feature needs it.
+///
+/// TiKV 9 reads this field from `kvrpcpb::Context` (proto tag 39) and rejects
+/// shared locks and other new-protocol mutations from clients that do not
+/// advertise at least this baseline.
+pub const TXN_PROTOCOL_VERSION: u32 = 1;
+
+/// Protocol version one prewrite must advertise for its mutation set.
+///
+/// Only TiKV 9 shared-lock mutations require the new-protocol handshake; an
+/// ordinary put/delete/lock prewrite keeps the field at zero.
+pub(crate) fn prewrite_protocol_version(mutation_li: &[MutationEntry]) -> u32 {
+  if mutation_li
+    .iter()
+    .any(|entry| entry.op == MutOp::SharedLock)
+  {
+    TXN_PROTOCOL_VERSION
+  } else {
+    0
+  }
+}
+
 /// Physical keys grouped by region.
 type RegionKeyMap = HashMap<u64, (Rc<RegionMeta>, Vec<Vec<u8>>)>;
 
@@ -122,6 +144,8 @@ struct PrewriteShared {
   default_action: i32,
   /// Whether any mutation carries a value assertion.
   has_assertion: bool,
+  /// Transaction protocol version advertised by this prewrite.
+  txn_protocol_version: u32,
   /// Caller request.
   req: PrewriteReq,
 }
@@ -1296,6 +1320,7 @@ impl KvClient for TiKvClient {
       }
       has_assertion |= entry.assertion.is_some();
     }
+    let txn_protocol_version = prewrite_protocol_version(&req.mutation_li);
     let shared = Rc::new(PrewriteShared {
       action_map,
       constraint_map,
@@ -1303,6 +1328,7 @@ impl KvClient for TiKvClient {
       primary,
       default_action,
       has_assertion,
+      txn_protocol_version,
       req,
     });
     let mut regrouped = 0_u32;
@@ -1643,10 +1669,15 @@ impl KvClient for TiKvClient {
           .collect::<KvResult<_>>()?;
         let sent_li = key_li.clone();
         let region_byte_cnt: usize = key_li.iter().map(Vec::len).sum();
+        let lock_op = if req.is_shared {
+          kvrpcpb::Op::SharedLock as i32
+        } else {
+          kvrpcpb::Op::PessimisticLock as i32
+        };
         let mutation_li: Vec<kvrpcpb::Mutation> = key_li
           .iter()
           .map(|key| kvrpcpb::Mutation {
-            op: kvrpcpb::Op::PessimisticLock as i32,
+            op: lock_op,
             key: key.clone(),
             value: Vec::new(),
             assertion: 0,
@@ -1687,7 +1718,11 @@ impl KvClient for TiKvClient {
               req.now,
               |ctx| {
                 let mut attempt = call.clone();
-                attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
+                let mut context = with_source(ctx, req.request_source.as_deref());
+                if req.is_shared {
+                  context.txn_protocol_version = TXN_PROTOCOL_VERSION;
+                }
+                attempt.context = Some(context);
                 tikvpb::batch_req::Cmd::PessimisticLock(attempt.clone())
               },
               pick_pessimistic_lock,
@@ -2604,9 +2639,10 @@ impl TiKvClient {
           req.now,
           |built| {
             let mut attempt = call.clone();
-            let mut ctx = with_source(built, req.request_source.as_deref());
-            ctx.txn_source = req.txn_source;
-            attempt.context = Some(ctx);
+            let mut context = with_source(built, req.request_source.as_deref());
+            context.txn_source = req.txn_source;
+            context.txn_protocol_version = ctx.txn_protocol_version;
+            attempt.context = Some(context);
             tikvpb::batch_req::Cmd::Prewrite(attempt.clone())
           },
           pick_prewrite,
@@ -3759,7 +3795,7 @@ fn pick_resolve_lock(cmd: tikvpb::batch_resp::Cmd) -> KvResult<kvrpcpb::ResolveL
 
 /// Carries the caller's label and routing hints onto a rebuilt context.
 #[doc(hidden)]
-pub fn carry_copr_route(target: &mut kvrpcpb::Context, base: Option<&kvrpcpb::Context>) {
+pub(crate) fn carry_copr_route(target: &mut kvrpcpb::Context, base: Option<&kvrpcpb::Context>) {
   let Some(base) = base else {
     return;
   };
@@ -3783,7 +3819,7 @@ fn with_source(ctx: &kvrpcpb::Context, source: Option<&str>) -> kvrpcpb::Context
 /// caller contributes to the client and batch counters.
 #[derive(Clone, Copy, Default)]
 #[doc(hidden)]
-pub struct AttemptUsage(RpcUsage);
+pub(crate) struct AttemptUsage(RpcUsage);
 
 impl AttemptUsage {
   /// Folds one task response into the attempt.
@@ -3863,7 +3899,7 @@ impl Drop for FlightGuard {
 /// Async commit is global only when every region kept it: one region that
 /// falls back to 2PC reports zero and must downgrade the whole transaction,
 /// never be masked by the maximum of the remaining regions.
-pub fn combined_min_commit_ts(resp_min_li: &[u64], use_async: bool) -> u64 {
+pub(crate) fn combined_min_commit_ts(resp_min_li: &[u64], use_async: bool) -> u64 {
   if !use_async || resp_min_li.contains(&0) {
     return 0;
   }
@@ -3907,7 +3943,7 @@ fn classify_region_error(error: &errorpb::Error) -> RetryClass {
 ///
 /// Shared with tests so the `UndeterminedResult` recovery path can be verified
 /// without a live TiKV cluster.
-pub async fn verify_primary_with<B: KvClient>(
+pub(crate) async fn verify_primary_with<B: KvClient>(
   backend: &B,
   primary: Vec<u8>,
   lock_ts: u64,
@@ -3931,7 +3967,7 @@ pub async fn verify_primary_with<B: KvClient>(
 }
 
 /// Failure of one region-retried attempt.
-pub enum RegionAttemptError {
+pub(crate) enum RegionAttemptError {
   /// TiKV reported a region error that may be recovered and retried.
   Region(Box<errorpb::Error>),
   /// An idempotent request failed on a transient transport error.
@@ -3944,7 +3980,7 @@ pub enum RegionAttemptError {
 ///
 /// Only idempotent reads may be replayed after the connection disappeared;
 /// a write may already have reached the server.
-pub fn region_attempt_error(idempotent: bool, error: KvError) -> RegionAttemptError {
+pub(crate) fn region_attempt_error(idempotent: bool, error: KvError) -> RegionAttemptError {
   let transient = idempotent
     && matches!(
       error,
@@ -3996,7 +4032,8 @@ impl_region_error_view!(
 /// The attempt receives the refreshed [`RegionMeta`] of each round, so a
 /// `NotLeader` or `EpochNotMatch` recovery is visible on the next call. The
 /// loop stops at the attempt limit or the caller's [`TimeoutBudget`].
-pub async fn run_region_retry<T, F, Fut, Refresh, RFut>(
+#[cfg(test)]
+pub(crate) async fn run_region_retry<T, F, Fut, Refresh, RFut>(
   cache: &RefCell<LocalRegionCache>,
   meta: &RegionMeta,
   budget: TimeoutBudget,

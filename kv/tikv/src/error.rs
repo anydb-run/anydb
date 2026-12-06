@@ -35,10 +35,16 @@ pub struct LockedKey {
   pub txn_size: u64,
   /// `for_update_ts` of a pessimistic lock, or zero for an optimistic lock.
   pub for_update_ts: u64,
+  /// Shared-lock holders nested in a shared-lock container.
+  pub shared_lock_li: Vec<LockedKey>,
 }
 
 impl LockedKey {
   /// Builds the client view of one TiKV lock.
+  ///
+  /// A shared-lock container carries one nested [`LockInfo`] per holder, so the
+  /// nested views are unpacked recursively: resolving only the empty container
+  /// would leave every real holder alive.
   pub fn from_info(info: &LockInfo) -> Self {
     Self {
       key: info.key.clone(),
@@ -51,6 +57,7 @@ impl LockedKey {
       secondary_li: info.secondary_li.clone(),
       txn_size: info.txn_size,
       for_update_ts: info.lock_for_update_ts,
+      shared_lock_li: info.shared_lock_li.iter().map(Self::from_info).collect(),
     }
   }
 }

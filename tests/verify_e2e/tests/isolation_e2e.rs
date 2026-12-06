@@ -17,7 +17,7 @@ use anydb_base::{
 use anydb_catalog::Error as CatalogError;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{
-  GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, MockTxn, TxnCfg,
+  GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg,
   unsafe_destroy_range,
 };
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
@@ -434,7 +434,7 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     let key = row_key(1024, b"same");
 
     for (codec, value) in [(&alpha, b"alpha".as_slice()), (&beta, b"beta".as_slice())] {
-      let mut txn = MockTxn::begin(
+      let mut txn = TiKvTxn::begin_mock(
         cluster.clone(),
         codec.clone(),
         TxnCfg::new(),
@@ -444,14 +444,14 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
       txn.put(&key, value)?;
       txn.commit().await?;
     }
-    let alpha_reader = MockTxn::begin(
+    let alpha_reader = TiKvTxn::begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
       TimeoutBudget::empty(),
     )
     .await?;
-    let beta_reader = MockTxn::begin(
+    let beta_reader = TiKvTxn::begin_mock(
       cluster.clone(),
       beta.clone(),
       TxnCfg::new(),

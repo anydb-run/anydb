@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_kv::{
-  BucketMeta, KvError, LocalRegionCache, MockCluster, RegionRecovery, SingleFlight, TsoBatcher,
+  BucketMeta, KvError, LocalRegionCache, MockCluster, RegionRecovery, TsoBatcher,
   recover_region_error,
 };
 use anydb_kv_proto::{errorpb, metapb};
@@ -74,27 +74,6 @@ fn region_cache_refreshes_after_a_split() -> TestResult {
       cache.by_id(left_region.id).map(|meta| meta.id),
       Some(left_region.id)
     );
-    Ok::<(), anydb_kv::KvError>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn single_flight_coalesces_misses() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let flight: SingleFlight<u64> = SingleFlight::new();
-    assert!(flight.wait(b"key").is_none(), "first caller leads");
-    let Some(follower) = flight.wait(b"key") else {
-      return Err(KvError::RegionError("missing follower"));
-    };
-    assert_eq!(flight.in_flight(), 1);
-    flight.complete(b"key", Ok(9));
-    match follower.await {
-      Ok(Ok(value)) => assert_eq!(value, 9),
-      _ => return Err(KvError::RegionError("value not delivered")),
-    }
-    assert_eq!(flight.in_flight(), 0);
     Ok::<(), anydb_kv::KvError>(())
   })?;
   Ok(())

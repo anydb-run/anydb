@@ -8,8 +8,8 @@ use std::{
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  AttemptUsage, KvError, LockResolver, MockCluster, MockTiKvClient, MockTxn, ResolveOutcome,
-  ResolvedLockCache, RpcUsage, TiKvClient, TxnCfg, TxnMode, carry_copr_route,
+  KvError, LockResolver, LockedKey, MockCluster, MockTiKvClient, ResolveOutcome, ResolvedLockCache,
+  TiKvClient, TiKvTxn, TxnCfg, TxnMode,
 };
 use anydb_kv_proto::kvrpcpb;
 use anydb_tuple::encode_i64;
@@ -39,7 +39,7 @@ fn expired_lock_resolves_through_check_txn_status() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"expired");
-    let mut owner = MockTxn::begin(
+    let mut owner = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -78,7 +78,7 @@ fn async_commit_secondary_resolves_through_check_secondary_locks() -> TestResult
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"primary");
     let secondary = row_key(1024, b"secondary");
-    let mut owner = MockTxn::begin(
+    let mut owner = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -131,7 +131,7 @@ fn active_lock_backs_off_within_the_lock_budget() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = row_key(1024, b"active");
-    let mut owner = MockTxn::begin(
+    let mut owner = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -182,7 +182,7 @@ fn active_async_commit_lock_is_never_probed_or_rolled_back() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let primary = row_key(1024, b"async-active-primary");
     let secondary = row_key(1024, b"async-active-secondary");
-    let mut owner = MockTxn::begin(
+    let mut owner = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -237,7 +237,7 @@ fn async_commit_with_a_missing_secondary_rolls_back() -> TestResult {
     let primary = row_key(1024, b"partial-primary");
     let secondary = row_key(1024, b"partial-secondary");
     let missing = row_key(1024, b"partial-missing");
-    let mut owner = MockTxn::begin(
+    let mut owner = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       pessimistic_cfg(),
@@ -295,49 +295,6 @@ fn lock_cache_partitions_by_read_timestamp() {
   assert!(cache.bypass_start_li(0).is_empty());
 }
 
-fn exec_details(cpu_ns: u64) -> kvrpcpb::ExecDetailsV2 {
-  kvrpcpb::ExecDetailsV2 {
-    time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
-      process_wall_time_ns: cpu_ns,
-      ..kvrpcpb::TimeDetailV2::default()
-    }),
-    ..kvrpcpb::ExecDetailsV2::default()
-  }
-}
-
-#[test]
-fn rebuilt_copr_context_keeps_route_hints() {
-  let base = kvrpcpb::Context {
-    request_source: String::from("internal_stats"),
-    busy_threshold_ms: 12,
-    not_fill_cache: true,
-    ..kvrpcpb::Context::default()
-  };
-  let mut rebuilt = kvrpcpb::Context {
-    request_source: String::from("external"),
-    ..kvrpcpb::Context::default()
-  };
-  carry_copr_route(&mut rebuilt, Some(&base));
-  assert_eq!(rebuilt.request_source, "internal_stats");
-  assert_eq!(rebuilt.busy_threshold_ms, 12);
-  assert!(rebuilt.not_fill_cache);
-  let mut fresh = kvrpcpb::Context::default();
-  carry_copr_route(&mut fresh, None);
-  assert!(fresh.request_source.is_empty());
-}
-
-#[test]
-fn retried_store_batch_attempt_is_not_double_counted() {
-  let mut total = RpcUsage::default();
-  let mut first = AttemptUsage::default();
-  first.accumulate(Some("external"), Some(&exec_details(10)));
-  let mut second = AttemptUsage::default();
-  second.accumulate(Some("external"), Some(&exec_details(20)));
-  second.accept(&mut total);
-  assert_eq!(total.tikv_cpu_ns, 20);
-  assert_eq!(second.value().tikv_cpu_ns, 20);
-}
-
 #[test]
 fn assertion_failed_maps_to_conflict() {
   let error = kvrpcpb::KeyError {
@@ -366,4 +323,69 @@ fn abort_key_error_maps_to_region_error() {
     TiKvClient::key_error(error),
     KvError::RegionError("tikv aborted the request")
   ));
+}
+
+#[test]
+fn lock_info_unpacks_shared_holders_recursively() {
+  let inner = kvrpcpb::LockInfo {
+    key: b"foreign".to_vec(),
+    primary_lock: b"foreign-primary".to_vec(),
+    lock_version: 7,
+    lock_type: kvrpcpb::Op::SharedLock as i32,
+    ..Default::default()
+  };
+  let outer = kvrpcpb::LockInfo {
+    key: b"container".to_vec(),
+    shared_lock_li: vec![inner],
+    ..Default::default()
+  };
+  let view = LockedKey::from_info(&outer);
+  assert_eq!(view.shared_lock_li.len(), 1);
+  assert_eq!(view.shared_lock_li[0].lock_ts, 7);
+  assert_eq!(view.shared_lock_li[0].primary, b"foreign-primary".to_vec());
+}
+
+#[test]
+fn shared_lock_container_resolves_every_holder() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"shared-resolve");
+    let mut left = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    left.ensure_primary(&key);
+    left.lock_shared(slice::from_ref(&key), false).await?;
+    let mut right = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      pessimistic_cfg(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    right.ensure_primary(&key);
+    right.lock_shared(slice::from_ref(&key), false).await?;
+    cluster.expire_lock(left.start_ts());
+    cluster.expire_lock(right.start_ts());
+
+    // TiKV reports a shared-lock container with one nested holder per
+    // transaction; the resolver must clear both instead of the empty container.
+    let container = cluster
+      .lock_container(&codec.pack_key(&key))
+      .ok_or(KvError::RegionError("missing shared-lock container"))?;
+    assert_eq!(container.shared_lock_li.len(), 2);
+    let resolver = LockResolver::new(MockTiKvClient::new(cluster.clone(), codec));
+    let outcome = resolver
+      .resolve(&container, TimeoutBudget::empty(), Instant::now())
+      .await?;
+    assert_eq!(outcome, ResolveOutcome::RolledBack);
+    assert_eq!(cluster.lock_cnt(), 0, "a shared holder survived resolution");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
 }

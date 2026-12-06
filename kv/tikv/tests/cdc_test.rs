@@ -5,7 +5,7 @@ use std::error;
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
   CdcClient, CdcOp, CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, MockCluster,
-  MockTxn, TxnCfg,
+  TiKvTxn, TxnCfg,
 };
 use anydb_kv_proto::cdcpb;
 use anydb_tuple::encode_i64;
@@ -34,7 +34,7 @@ fn event_order_and_old_value() -> TestResult {
     let second = row_key(1024, b"2");
     let foreign = row_key(1024, b"3");
 
-    let mut txn = MockTxn::begin(
+    let mut txn = TiKvTxn::begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
@@ -45,7 +45,7 @@ fn event_order_and_old_value() -> TestResult {
     txn.put(&second, b"v2")?;
     let first_commit = txn.commit().await?;
 
-    let mut update = MockTxn::begin(
+    let mut update = TiKvTxn::begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg::new(),
@@ -55,7 +55,7 @@ fn event_order_and_old_value() -> TestResult {
     update.put(&first, b"v1b")?;
     update.commit().await?;
 
-    let mut filtered = MockTxn::begin(
+    let mut filtered = TiKvTxn::begin_mock(
       cluster.clone(),
       alpha.clone(),
       TxnCfg {
@@ -69,7 +69,7 @@ fn event_order_and_old_value() -> TestResult {
     filtered.commit().await?;
 
     let mut other =
-      MockTxn::begin(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
+      TiKvTxn::begin_mock(cluster.clone(), beta, TxnCfg::new(), TimeoutBudget::empty()).await?;
     other.put(&foreign, b"other")?;
     other.commit().await?;
 
@@ -200,7 +200,7 @@ fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
     let fresh = row_key(1024, b"fresh");
     let updated = row_key(1024, b"updated");
 
-    let mut insert = MockTxn::begin(
+    let mut insert = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
@@ -211,7 +211,7 @@ fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
     insert.put(&updated, b"v1")?;
     insert.commit().await?;
 
-    let mut update = MockTxn::begin(
+    let mut update = TiKvTxn::begin_mock(
       cluster.clone(),
       codec.clone(),
       TxnCfg::new(),
