@@ -396,7 +396,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
   let target_col_li = col_ref_li(plan_ref, insert.col_li.clone())?;
   let source_row_li = if let Some(source) = insert.source_plan {
-    pinned(|| execute_query_plan(bridge, plan, param_li.to_vec(), Some(source))).await?
+    pinned(|| execute_query_plan(bridge, plan, param_li.to_vec(), Some(source), None)).await?
   } else {
     let expr_li = expr_ref_li(plan_ref, insert.source_li.clone())?;
     let width = insert.row_len.max(1) as usize;
@@ -1315,7 +1315,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
     .unwrap_or_default();
   let mut from_row_li: Vec<Vec<DataRow>> = Vec::with_capacity(from_plan_id_li.len());
   for pid in from_plan_id_li {
-    from_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid)).await?);
+    from_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
   let mut txn = bridge.txn.lock().await;
@@ -1729,7 +1729,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
     .unwrap_or_default();
   let mut using_row_li: Vec<Vec<DataRow>> = Vec::with_capacity(using_plan_id_li.len());
   for pid in using_plan_id_li {
-    using_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid)).await?);
+    using_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
   let mut txn = bridge.txn.lock().await;
@@ -1984,7 +1984,7 @@ async fn run_merge(
   let store = TableStore::new(table.clone(), handle_id).map_err(store_diag)?;
   let projection = store.full_projection();
   let source_row_li =
-    execute_query_plan(bridge, plan, param_li.to_vec(), Some(merge.source)).await?;
+    execute_query_plan(bridge, plan, param_li.to_vec(), Some(merge.source), None).await?;
 
   let mut txn = bridge.txn.lock().await;
   let need_host = needs_pl_host(bridge.engine, &table);
@@ -2460,7 +2460,7 @@ async fn run_copy(
     });
   }
   let (row_li, fallback_col_cnt) = if let Some(query) = copy.query {
-    let row_li = execute_query_plan(bridge, plan, param_li.to_vec(), Some(query)).await?;
+    let row_li = execute_query_plan(bridge, plan, param_li.to_vec(), Some(query), None).await?;
     let col_cnt = plan.output_li().len().max(1);
     (row_li, col_cnt)
   } else if let Some(table_id) = copy.table_id {

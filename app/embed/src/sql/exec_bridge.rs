@@ -8,32 +8,29 @@ use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops:
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, Error, JsonbDoc, JsonbRef, JsonbValRef, KeyBound,
+  ColId, DatabaseId, Datum, Error, JsonbDoc, JsonbRef, JsonbValRef,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
-  LockWait, Oid, OwnedDatum, RoleScope, ScopeId, SqlType, TableId, TenantId, TimeoutBudget,
+  LockWait, Oid, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TimeoutBudget,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  Compiler, CteStateMap, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
-  IndexLookUpExec, LeafBuilder, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
-  ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, TableRangeLi, TableScanExec,
-  TiKvDagExec, ValuesExec, dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
+  CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow, Error as ExecError,
+  EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, PhysExec, PluginGucSyncFn,
+  PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec,
+  TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan, dialect_policy,
+  eval_expr, eval_expr_env, eval_plugin_srf,
 };
-use anydb_expr::{
-  BinaryOp, ColumnHint, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
-};
+use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::{GinStore, TiKvGinStore};
 use anydb_fts_core::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
 };
 use anydb_gen::{
-  ExplainName, ExplainOption, ExplainStat, KeyRangeDetail, NodeStat, RelationName, TiKvDag,
-  TiKvOperator, explain,
+  ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, TiKvDag, explain,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
-use anydb_kv::{DagPlan, KvBackend, ReadMode, compile_expr_ir, field_type};
-use anydb_kv_proto::tipb::{ColumnInfo, Expr};
+use anydb_kv::{KvBackend, ReadMode};
 use anydb_parser::{CreateObject, Node, Stmt, parse as parse_pg};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
@@ -42,10 +39,10 @@ use anydb_pg_err::{
 };
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
-  Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, SysViewScanNode,
-  SystemColumn, TableFunc, TableFuncNode,
+  Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, ScanRoute, Slot,
+  SysViewScanNode, SystemColumn, TableFunc, TableFuncNode,
   opt::{
-    LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
+    DagRuntimeStat, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
     TiKvPushdownSplitter, elide_conjunct, prune_columns,
   },
 };
@@ -146,6 +143,7 @@ pub(crate) async fn execute_query_plan(
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
   root_override: Option<PlanId>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
 ) -> PgResult<Vec<DataRow>> {
   let effective_plan = match root_override {
     Some(root) => {
@@ -157,7 +155,7 @@ pub(crate) async fn execute_query_plan(
     }
     None => Rc::new(plan.clone()),
   };
-  execute_query_plan_rc(ctx, effective_plan, param_li).await
+  execute_query_plan_rc(ctx, effective_plan, param_li, dag_stat).await
 }
 
 /// Builds an optional PL/SQL host and system-view host when `plan` uses extensions,
@@ -249,6 +247,7 @@ pub(crate) async fn execute_query_plan_rc(
   ctx: &BridgeCtx<'_>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
 ) -> PgResult<Vec<DataRow>> {
   Box::pin(async move {
     let (pl_host_cell, sys_host) = {
@@ -273,13 +272,21 @@ pub(crate) async fn execute_query_plan_rc(
         GinPushdown::default()
       }
     };
-    let mut exec =
-      compile_plan_rc_with_spi(ctx, plan_rc, &param_li, sys_host.clone(), cte_state, gin)?;
+    let compile_cfg = PlanCompileCfg {
+      sys_host: sys_host.clone(),
+      cte_state,
+      gin,
+      dag_stat: dag_stat.clone(),
+    };
+    let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
     let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
       .with_abort(ctx.abort.clone())
       .with_effect(Rc::clone(&ctx.effect));
     if let Some(host) = sys_host {
       exec_ctx = exec_ctx.with_sys_host(host);
+    }
+    if let Some(stat) = dag_stat {
+      exec_ctx = exec_ctx.with_dag_stat(stat);
     }
     let mut row_li = Vec::new();
     while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
@@ -362,11 +369,12 @@ pub(crate) async fn execute_explain(
     let pushdown = TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
       .split(inner_root)
       .map_err(plan_diag_err)?;
-    let tikv_dag = tikv_dag_from_pushdown(&pushdown, &inner_ref);
+    let dag_stat =
+      (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
 
     let stat_src = if option.analyze {
       let started = Instant::now();
-      let row_li = execute_query_plan(ctx, &inner_plan, param_li, None).await?;
+      let row_li = execute_query_plan(ctx, &inner_plan, param_li, None, dag_stat.clone()).await?;
       let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
       AnalyzeStatSrc {
         stat: Some(NodeStat {
@@ -385,6 +393,8 @@ pub(crate) async fn execute_explain(
       }
     };
 
+    let stat_guard = dag_stat.as_ref().map(|stat| stat.borrow());
+    let tikv_dag = TiKvDag::from_pushdown(&pushdown, stat_guard.as_deref());
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
     let plan_ref = PlanIr::as_ref(plan);
     explain::<PgDialect>(
@@ -418,14 +428,30 @@ fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()
 }
 
 /// Compiles `plan_rc` into a [`PhysExec`] tree backed by live `EngineCtx` leaves.
+/// Session state and optimizer products passed to one plan compilation.
+struct PlanCompileCfg {
+  /// Optional PL/SQL and system-view host.
+  sys_host: Option<Rc<PgHost>>,
+  /// Rows already materialized by data-modifying CTEs.
+  cte_state: CteStateMap,
+  /// GIN candidates and the conjuncts they fully cover.
+  gin: GinPushdown,
+  /// Shared DAG runtime counter sink, when the caller collects it.
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+}
+
 fn compile_plan_rc_with_spi(
   ctx: &BridgeCtx<'_>,
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
-  sys_host: Option<Rc<PgHost>>,
-  cte_state: CteStateMap,
-  gin: GinPushdown,
+  cfg: PlanCompileCfg,
 ) -> PgResult<PhysExec> {
+  let PlanCompileCfg {
+    sys_host,
+    cte_state,
+    gin,
+    dag_stat,
+  } = cfg;
   check_billing_privilege(&plan_rc, ctx.auth)?;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
@@ -443,11 +469,15 @@ fn compile_plan_rc_with_spi(
   let pushdown = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, splitter_ctx)
     .split(plan_rc.root())
     .map_err(plan_diag_err)?;
+  let scan_dag = build_scan_dag(ctx, &plan_rc, &pushdown)?;
 
   let leaf = make_leaf_fn(
     ctx,
-    &plan_rc,
-    &pushdown,
+    LeafPlan {
+      plan_rc: &plan_rc,
+      pushdown: &pushdown,
+      scan_dag,
+    },
     param_li,
     sys_host.clone(),
     gin.cand_map,
@@ -458,7 +488,70 @@ fn compile_plan_rc_with_spi(
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
+  if let Some(stat) = dag_stat {
+    compiler = compiler.with_dag_stat(stat);
+  }
   compiler.build_root().map_err(exec_diag)
+}
+
+/// Compiles the splitter's DAG once when the pushed pipeline is safe to run
+/// directly under the local plan.
+///
+/// A `Projection` or `PartialAgg` changes the row shape the local plan already
+/// expects from its scan leaf, so those pipelines keep the local executor. A
+/// `Selection`, `TopN` or `Limit` only removes or truncates rows, which the
+/// local operators reapply idempotently. A shape the coprocessor cannot express
+/// still runs through the transactional local scan.
+fn build_scan_dag(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: &Rc<PlanIr>,
+  pushdown: &PushdownPlan,
+) -> PgResult<Option<(PlanId, CompiledDag)>> {
+  if !pushdown.has_tikv()
+    || ctx.engine.real_client.is_none()
+    || !ctx.overlay_empty
+    || !matches!(pushdown.scan_route, ScanRoute::HotTiKv)
+  {
+    return Ok(None);
+  }
+  let Some(scan_id) = pushdown.scan_plan_id else {
+    return Ok(None);
+  };
+  if !matches!(
+    pushdown.exec_li.first(),
+    Some(TiKvExec::TableScan { desc: false, .. })
+  ) || pushdown.exec_li.iter().any(|op| {
+    matches!(
+      op,
+      TiKvExec::Projection { .. } | TiKvExec::PartialAgg { .. }
+    )
+  }) {
+    return Ok(None);
+  }
+  let plan = PlanIr::as_ref(plan_rc);
+  let Some(PlanNode::Scan(scan)) = plan.node(scan_id) else {
+    return Ok(None);
+  };
+  if !scan.sys_col_li.is_empty()
+    || scan.filter.is_some()
+    || plan.lock_li.iter().any(|spec| spec.plan == scan_id)
+  {
+    return Ok(None);
+  }
+  let meta = ctx.table_meta(scan.table_id)?;
+  if ctx
+    .engine
+    .tier2
+    .is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
+  {
+    return Ok(None);
+  }
+  let Ok(compiled) =
+    compile_dag_plan::<PgDialect>(plan_rc.as_ref(), pushdown, DagCompileCtx::new(&meta))
+  else {
+    return Ok(None);
+  };
+  Ok(Some((scan_id, compiled)))
 }
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
@@ -1024,17 +1117,31 @@ fn build_sys_host_if_needed_with_pl(
     .flatten()
 }
 
+/// Plan artifacts the leaf builder needs: the bound plan, the splitter output
+/// and the DAG compiled once from it.
+struct LeafPlan<'a> {
+  /// Bound plan the leaf builder resolves nodes against.
+  plan_rc: &'a Rc<PlanIr>,
+  /// Splitter output for this query.
+  pushdown: &'a PushdownPlan,
+  /// Precompiled DAG of the pushed scan pipeline, when it is safe to run.
+  scan_dag: Option<(PlanId, CompiledDag)>,
+}
+
 fn make_leaf_fn(
   ctx: &BridgeCtx<'_>,
-  plan_rc: &Rc<PlanIr>,
-  pushdown: &PushdownPlan,
+  leaf_plan: LeafPlan<'_>,
   param_li: &[OwnedDatum],
   sys_host: Option<Rc<PgHost>>,
   gin_cand_map: HashMap<PlanId, Vec<Handle>>,
 ) -> Rc<RefCell<impl LeafBuilder + 'static>> {
+  let LeafPlan {
+    plan_rc,
+    pushdown,
+    scan_dag,
+  } = leaf_plan;
   let real_client = ctx.engine.real_client.clone();
   let copr_client = ctx.engine.copr_client.clone();
-  let overlay_empty = ctx.overlay_empty;
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let auth = ctx.auth.clone();
@@ -1245,28 +1352,17 @@ fn make_leaf_fn(
           RangeLimitHint::default()
         };
 
-        // 3. Real TiKV coprocessor DAG path when overlay is empty and no partitioning/sys/lock columns.
-        if let Some(client) = &real_client
-          && overlay_empty
+        // 3. Real TiKV coprocessor DAG compiled once from the splitter output.
+        if let Some((dag_scan_id, compiled)) = &scan_dag
+          && *dag_scan_id == id
           && !is_partitioned
-          && !range_hint.reverse
           && scan_lock.is_none()
           && scan.sys_col_li.is_empty()
-          && pushdown_clone.has_tikv()
-          && let Some(sel_li) = compile_dag_selection(plan, scan.filter, &meta, &projection)
         {
-          let col_info_li = projection
-            .iter()
-            .filter_map(|cid| meta.column(*cid))
-            .map(|col| column_info_of(col, col.col_id == handle))
-            .collect();
-          let mut dag_plan = DagPlan::table_scan(meta.phys_table_id, col_info_li);
-          if !sel_li.is_empty() {
-            dag_plan = dag_plan.with_selection(sel_li);
-          }
-          if let Some(lim) = find_safe_limit_direct_over_scan(plan, id, &eval_slot) {
-            dag_plan = dag_plan.with_limit(u64::from(lim), Vec::new());
-          }
+          // Base-table row keys use the storage handle form, which is a bare
+          // `i64` for an integer primary key. The splitter's key encoding is
+          // the memcomparable index form, so the DAG range must come from the
+          // local handle bounds instead of `PushdownPlan::range_li`.
           let dag_ranges = if !range_hint.range_li.is_empty() {
             range_hint
               .range_li
@@ -1288,12 +1384,15 @@ fn make_leaf_fn(
               Vec::new(),
             )))));
           }
+          let Some(client) = &real_client else {
+            return Err(ExecError::Invalid("pushed DAG requires a real TiKV client"));
+          };
           let read_mode = dag_read_mode(pushdown_clone.read);
           let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
           let backend = KvBackend::TiKv(client.clone());
           let mut dag = TiKvDagExec::new(
             backend,
-            dag_plan,
+            compiled.plan.clone(),
             dag_ranges[0].0.clone(),
             dag_ranges[0].1.clone(),
             txn_start_ts,
@@ -1303,6 +1402,7 @@ fn make_leaf_fn(
           .with_cop_cache(pushdown_clone.read.cop_cache)
           .with_read_mode(read_mode)
           .with_busy_threshold_ms(busy_ms)
+          .with_paging_size(compiled.paging_size())
           .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
           if let Some(shared_copr) = &copr_client {
             dag = dag.with_client(Rc::clone(shared_copr));
@@ -2825,63 +2925,6 @@ fn node_consumer_li(plan: &PlanRef<'_>, target: PlanId) -> Vec<PlanId> {
   out
 }
 
-fn compile_dag_selection(
-  plan: &PlanRef<'_>,
-  scan_filter: Option<ExprId>,
-  meta: &TableMeta,
-  projection: &[ColId],
-) -> Option<Vec<Expr>> {
-  let Some(filter) = scan_filter else {
-    return Some(Vec::new());
-  };
-  let col_hint_li: Vec<ColumnHint> = projection
-    .iter()
-    .map(|cid| {
-      let ty = meta
-        .column(*cid)
-        .map_or(SqlType::Unknown, |col| col.pg_type);
-      ColumnHint::new(ty)
-    })
-    .collect();
-  let schema = SchemaHint::new(&col_hint_li, &[]);
-  let conjunct_li = collect_conjunct_li(&plan.expr, &[filter]);
-  let mut compiled_li = Vec::with_capacity(conjunct_li.len());
-  for conjunct in conjunct_li {
-    compiled_li.push(compile_expr_ir(&plan.expr, conjunct, &schema, EvalPolicy::PG).ok()?);
-  }
-  Some(compiled_li)
-}
-
-fn find_safe_limit_direct_over_scan(
-  plan: &PlanRef<'_>,
-  scan_id: PlanId,
-  slot: &SlotValue,
-) -> Option<u32> {
-  let mut cur = scan_id;
-  loop {
-    let consumer_li = node_consumer_li(plan, cur);
-    let [next_id] = consumer_li.as_slice() else {
-      return None;
-    };
-    match plan.node(*next_id)? {
-      PlanNode::Project { .. } => cur = *next_id,
-      PlanNode::Limit { limit, offset, .. } => {
-        if offset.is_some() {
-          return None;
-        }
-        let lim_expr = (*limit)?;
-        let lim_val = eval_expr(plan, lim_expr, &[], slot).ok()?;
-        let lim_i64 = datum_to_i64(&lim_val)?;
-        if lim_i64 < 0 {
-          return None;
-        }
-        return u32::try_from(lim_i64).ok().map(|v| v.max(1));
-      }
-      _ => return None,
-    }
-  }
-}
-
 struct ScanHintCtx<'a> {
   plan: &'a PlanRef<'a>,
   scan_id: PlanId,
@@ -3770,29 +3813,6 @@ pub(crate) fn select_dml_secondary_index(
   best.map(|(_, pick)| pick)
 }
 
-fn column_info_of(col: &anydb_catalog::ColumnMeta, pk_handle: bool) -> ColumnInfo {
-  let ft = field_type(col.pg_type);
-  ColumnInfo {
-    column_id: i64::from(col.col_id.get()),
-    tp: ft.tp,
-    collation: ft.collate,
-    column_len: ft.flen,
-    decimal: ft.decimal,
-    flag: i32::try_from(ft.flag).unwrap_or(0),
-    elem_li: Vec::new(),
-    default_val: Vec::new(),
-    pk_handle,
-    array: false,
-  }
-}
-
-fn bound_bytes(bound: &anydb_base::KeyBound) -> Vec<u8> {
-  match bound {
-    KeyBound::Unbounded => Vec::new(),
-    KeyBound::Included(bytes) | KeyBound::Excluded(bytes) => bytes.to_vec(),
-  }
-}
-
 fn build_splitter_ctx(ctx: &BridgeCtx<'_>, plan: &PlanRef<'_>) -> SplitterCtx {
   let mut out = SplitterCtx::default();
   for node in plan.node_li {
@@ -3803,100 +3823,6 @@ fn build_splitter_ctx(ctx: &BridgeCtx<'_>, plan: &PlanRef<'_>) -> SplitterCtx {
       out.index_meta = meta.index_li.first().cloned();
       break;
     }
-  }
-  out
-}
-
-fn tikv_dag_from_pushdown(pushdown: &PushdownPlan, _plan: &PlanRef<'_>) -> TiKvDag {
-  let mut dag = TiKvDag::default();
-  for op in &pushdown.exec_li {
-    let converted = match op {
-      TiKvExec::TableScan {
-        desc,
-        primary_col_id_li,
-        scope_id,
-      } => TiKvOperator::new("TableScan")
-        .with_detail("desc", desc.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string())
-        .with_detail("handle_col_cnt", primary_col_id_li.len().to_string()),
-      TiKvExec::IndexScan {
-        desc,
-        index_id,
-        primary_col_id_len,
-        scope_id,
-        ..
-      } => TiKvOperator::new("IndexScan")
-        .with_detail("index_id", index_id.get().to_string())
-        .with_detail("desc", desc.to_string())
-        .with_detail("handle_col_len", primary_col_id_len.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
-      TiKvExec::IndexLookUp {
-        index_id,
-        primary_col_id_len,
-        scope_id,
-        ..
-      } => TiKvOperator::new("IndexLookUp")
-        .with_detail("index_id", index_id.get().to_string())
-        .with_detail("handle_col_len", primary_col_id_len.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
-      TiKvExec::Selection { pred_li } => {
-        TiKvOperator::new("Selection").with_detail("predicates", pred_li.len().to_string())
-      }
-      TiKvExec::Projection { expr_li } => {
-        TiKvOperator::new("Projection").with_detail("expr_cnt", expr_li.len().to_string())
-      }
-      TiKvExec::PartialAgg {
-        group_by_li,
-        agg_li,
-        streamed,
-      } => TiKvOperator::new("PartialAgg")
-        .with_detail("group_by_cnt", group_by_li.len().to_string())
-        .with_detail("agg_cnt", agg_li.len().to_string())
-        .with_detail("streamed", streamed.to_string()),
-      TiKvExec::TopN {
-        k,
-        paging_size,
-        vector_metric,
-        ..
-      } => TiKvOperator::new("TopN")
-        .with_detail("k", k.to_string())
-        .with_detail("paging_size", paging_size.to_string())
-        .with_detail(
-          "vector_metric",
-          vector_metric.map_or_else(|| String::from("none"), |m| String::from(m.sql_name())),
-        ),
-      TiKvExec::Limit {
-        limit,
-        partition_by_li,
-      } => TiKvOperator::new("Limit")
-        .with_detail("limit", limit.to_string())
-        .with_detail("partition_cnt", partition_by_li.len().to_string()),
-    };
-    dag.operator_li.push(converted);
-  }
-  for local in &pushdown.local_li {
-    if matches!(local, LocalExec::KvScan) {
-      dag.operator_li.push(TiKvOperator::new("LocalKvScan"));
-    }
-  }
-  for range in &pushdown.range_li {
-    dag.range_li.push(KeyRangeDetail {
-      table_id: 0,
-      scope_id: pushdown.scope_id.map_or(0, ScopeId::get),
-      start_key: hex_bytes(&bound_bytes(&range.begin)),
-      end_key: hex_bytes(&bound_bytes(&range.end)),
-    });
-  }
-  dag.paging.first_batch_row = u64::from(pushdown.paging_size);
-  dag.paging.max_batch_row = u64::from(pushdown.paging_size);
-  dag
-}
-
-fn hex_bytes(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(raw.len() * 2);
-  for byte in raw {
-    use core::fmt::Write;
-    let _ = write!(out, "{byte:02x}");
   }
   out
 }

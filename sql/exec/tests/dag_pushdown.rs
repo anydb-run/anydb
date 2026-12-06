@@ -11,7 +11,7 @@ use anydb_catalog::{
 };
 use anydb_exec::{
   CompiledDag, Compiler, DagCompileCtx, DataRow, ExecContext, LeafBuilder, NoSysViewProvider,
-  PhysExec, ScanExec, TiKvDagExec,
+  PhysExec, ScanExec, TiKvDagExec, compile_dag_plan,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_kv::{CoprRow, CoprValue, DagPlan, ExecNode, KvBackend, MockCluster, MockTiKvClient};
@@ -168,6 +168,16 @@ fn compile(pushdown: &PushdownPlan) -> anydb_exec::Result<CompiledDag> {
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
   let compiler = Compiler::<PgDialect, NoSysViewProvider, NoLeaf>::new(&plan, leaf);
   compiler.compile_dag(pushdown, DagCompileCtx::new(&table_meta()))
+}
+
+#[test]
+fn free_compiler_lowers_the_same_dag_as_the_method() -> TestResult {
+  let pushdown = pushdown();
+  let expected = compile(&pushdown)?;
+  let actual =
+    compile_dag_plan::<PgDialect>(&plan(), &pushdown, DagCompileCtx::new(&table_meta()))?;
+  assert_eq!(actual, expected);
+  Ok(())
 }
 
 #[test]

@@ -2666,8 +2666,13 @@ impl EmbedSqlSession {
             ))
           }
           _ => {
-            let row_li =
-              Box::pin(execute_query_plan_rc(&bridge, Rc::clone(&plan), param_li)).await?;
+            let row_li = Box::pin(execute_query_plan_rc(
+              &bridge,
+              Rc::clone(&plan),
+              param_li,
+              None,
+            ))
+            .await?;
             let cnt = row_li.len();
             Ok((row_li, cnt, String::new(), 0u64, None, None, None))
           }

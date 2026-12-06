@@ -251,3 +251,8 @@ required-features = ["pg"]
 name = "cdc_invalidation_test"
 path = "tests/cdc_invalidation_test.rs"
 required-features = ["pg"]
+
+[[test]]
+name = "stage5_sql_seal_test"
+path = "tests/stage5_sql_seal_test.rs"
+required-features = ["pg"]
