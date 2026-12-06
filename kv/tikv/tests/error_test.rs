@@ -6,6 +6,8 @@ use anydb_base::{Error as BaseError, TimeoutKind};
 use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
 use anydb_kv::KvError;
+use anydb_tuple::Error;
+use hio::IoError;
 
 #[test]
 fn error_classification_is_lossless_for_every_layer() {
@@ -24,7 +26,7 @@ fn error_classification_is_lossless_for_every_layer() {
       KvError::Grpc(GrpcError::Timeout(TimeoutKind::Transaction)),
       "25P04",
     ),
-    (KvError::Tuple(anydb_tuple::Error::VarInt), "22000"),
+    (KvError::Tuple(Error::VarInt), "22000"),
     (KvError::Base(BaseError::Conflict), "40001"),
     (KvError::InvalidKeyspace("missing"), "42501"),
     (KvError::UnsafeDestroyRejected("range"), "42501"),
@@ -71,7 +73,7 @@ fn retry_and_timeout_kinds_follow_the_recovery_class() {
 
 #[test]
 fn base_conversion_keeps_the_sqlstate_of_each_supported_class() {
-  let io_err = hio::IoError::from(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+  let io_err = IoError::from(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
   let grpc_li = [
     GrpcError::Timeout(TimeoutKind::Statement),
     GrpcError::Io(io_err),

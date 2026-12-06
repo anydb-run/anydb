@@ -416,7 +416,12 @@ impl MockCluster {
   }
 
   /// Seeds a table consumed by the in-memory coprocessor.
-  pub fn seed_table(&self, table_id: i64, row_li: Vec<CoprRow>) {
+  pub fn seed_table(&self, table_id: i64, mut row_li: Vec<CoprRow>) {
+    // A real range scan yields rows in physical key order. Paging packs the
+    // last returned handle into the next range boundary, so storing rows in
+    // any other order would let a continuation resume behind the cursor and
+    // either drop or duplicate pages.
+    row_li.sort_by(|left, right| left.handle.cmp(&right.handle));
     self.state.borrow_mut().table_li.insert(table_id, row_li);
   }
 

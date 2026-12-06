@@ -7,9 +7,9 @@ use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_kv::{
-  CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, MockCluster, MockTiKvClient,
-  aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by, vector_distance,
-  vector_literal, wider_sql_type,
+  CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, KvError, MockCluster,
+  MockTiKvClient, aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by,
+  vector_distance, vector_literal, wider_sql_type,
 };
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 use hio::MockRuntime;
@@ -708,9 +708,45 @@ fn copr_stream_fetches_pages_on_demand_and_stops_early() -> TestResult {
     let page = stream
       .next_page(TimeoutBudget::empty(), Instant::now())
       .await?
-      .ok_or(anydb_kv::KvError::Coprocessor("missing first page"))?;
+      .ok_or(KvError::Coprocessor("missing first page"))?;
     assert_eq!(page.row_li.len(), 2);
     assert_eq!(cluster.copr_call_li().len() - before, 1);
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn paging_resumes_in_physical_key_order() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let row_cnt = 130;
+    let row_li = (0..row_cnt)
+      .map(|index| {
+        CoprRow::new(
+          format!("a{index}").into_bytes(),
+          vec![CoprValue::Int(index as i64)],
+        )
+      })
+      .collect();
+    cluster.seed_table(4096, row_li);
+    let copr = CoprClient::new(client);
+    let plan = DagPlan::table_scan(4096, Vec::new());
+    let opt = CoprOpt {
+      paging_size: 64,
+      ..CoprOpt::new()
+    };
+    let batch = copr.execute(run(&plan, opt)).await?;
+    assert_eq!(batch.row_li.len(), row_cnt);
+    let handle_li: Vec<Vec<u8>> = batch.row_li.into_iter().map(|row| row.handle).collect();
+    let mut expected: Vec<Vec<u8>> = (0..row_cnt)
+      .map(|index| format!("a{index}").into_bytes())
+      .collect();
+    expected.sort();
+    assert_eq!(handle_li, expected);
+    assert!(cluster.copr_call_li().len() > 1);
     Ok::<(), anydb_kv::KvError>(())
   })?;
   Ok(())
