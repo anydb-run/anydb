@@ -23,6 +23,7 @@ use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMut, LocalBuf, LocalBufMut},
   time::timeout_at,
 };
+use itoa::Buffer;
 use prost::{
   Message,
   bytes::{BufMut, buf::UninitSlice},
@@ -148,7 +149,7 @@ fn format_timeout(deadline: Instant, now: Instant, buf: &mut [u8; 16]) -> &str {
     unit += 1;
   }
   let value = u64::try_from(value.min(MAX_TIMEOUT_VALUE)).unwrap_or(99_999_999);
-  let mut ib = itoa::Buffer::new();
+  let mut ib = Buffer::new();
   let text = ib.format(value);
   let len = text.len();
   buf[..len].copy_from_slice(text.as_bytes());

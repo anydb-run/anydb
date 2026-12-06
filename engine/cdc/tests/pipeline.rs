@@ -356,14 +356,14 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
     };
     assert!(
       pipeline
-        .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+        .emit(&mut sink, TimeoutBudget::empty())
         .await
         .is_err()
     );
     assert_eq!(pipeline.spill_cnt(), 1);
     assert!(
       pipeline
-        .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+        .emit(&mut sink, TimeoutBudget::empty())
         .await?
         .is_some()
     );
@@ -516,7 +516,7 @@ fn emit_forwards_ordered_logical_batch() -> TestResult {
       ts_li: Vec::new(),
     };
     while pipeline
-      .emit(&mut sink, anydb_base::TimeoutBudget::empty())
+      .emit(&mut sink, TimeoutBudget::empty())
       .await?
       .is_some()
     {}
