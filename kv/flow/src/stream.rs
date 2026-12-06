@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Waits for `fut` under `budget` and races it against cooperative abort.
-pub async fn with_budget<F: Future>(
+pub(crate) async fn with_budget<F: Future>(
   fut: F,
   budget: TimeoutBudget,
   now: Instant,

@@ -17,6 +17,7 @@ use super::{
 use crate::{
   backend::{CoprReq, CoprTask, KvClient, Route},
   error::{KvError, KvResult},
+  region::JoinGuard,
   sched::copr_class,
   txn::ReadMode,
   usage::RpcUsage,
@@ -31,6 +32,8 @@ struct CoprDispatch<'a> {
   start_ts: u64,
   budget: TimeoutBudget,
   now: Instant,
+  /// Descending index scan: pull and merge regions from the top down.
+  desc: bool,
 }
 
 impl CoprDispatch<'_> {
@@ -121,6 +124,32 @@ impl<B: KvClient + 'static> CoprClient<B> {
     Ok(out)
   }
 
+  /// Resolves the contiguous covered suffix of `[lower, upper)` in descending
+  /// region order.
+  async fn covered_route_li_reverse(&self, upper: &[u8], lower: &[u8]) -> KvResult<Vec<Route>> {
+    let mut route_li = self.backend.route(lower, upper);
+    if route_li
+      .last()
+      .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
+    {
+      self.backend.warm_range(lower, upper).await?;
+      route_li = self.backend.route(lower, upper);
+    }
+    let mut out = Vec::new();
+    let mut cursor = upper.to_vec();
+    for route in route_li.into_iter().rev() {
+      if route.end.as_slice() != cursor.as_slice() {
+        break;
+      }
+      cursor = route.start.clone();
+      out.push(route);
+      if out.len() >= COPR_CHUNK_REGION_CNT {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
   /// Runs one coprocessor request in bounded region chunks.
   pub async fn execute(&self, run: CoprRun<'_>) -> KvResult<CoprBatch> {
     let plan = run.plan;
@@ -128,6 +157,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
     let start_ts = run.start_ts;
     let budget = run.budget;
     let now = run.now;
+    let desc = plan.root.is_desc_index_scan();
     let out_field_li = if run.out_field_li.is_empty() {
       plan.out_field_li()
     } else {
@@ -153,6 +183,39 @@ impl<B: KvClient + 'static> CoprClient<B> {
       usage: RpcUsage::default(),
       next_range: None,
     };
+    if desc {
+      // A descending index scan consumes regions from the exclusive upper bound
+      // downward so the merged rows keep the plan's order.
+      let mut upper = range.end.clone();
+      while range.start.as_slice() < upper.as_slice() {
+        let route_li = self.covered_route_li_reverse(&upper, &range.start).await?;
+        let Some(chunk_start) = route_li.last().map(|route| route.start.clone()) else {
+          return Err(KvError::Coprocessor("no region covers the request range"));
+        };
+        if chunk_start.as_slice() >= upper.as_slice() {
+          break;
+        }
+        out.region_cnt = out.region_cnt.saturating_add(route_li.len());
+        self
+          .dispatch_route_li(
+            route_li,
+            &CoprDispatch {
+              plan,
+              opt,
+              dag_data: &dag_data,
+              out_field_li: &out_field_li,
+              start_ts,
+              budget,
+              now,
+              desc: true,
+            },
+            &mut out,
+          )
+          .await?;
+        upper = chunk_start;
+      }
+      return Ok(out);
+    }
     let mut cursor = range.start.clone();
     while cursor < range.end {
       let route_li = self.covered_route_li(&cursor, &range.end).await?;
@@ -174,6 +237,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
             start_ts,
             budget,
             now,
+            desc: false,
           },
           &mut out,
         )
@@ -202,13 +266,23 @@ impl<B: KvClient + 'static> CoprClient<B> {
   ) -> KvResult<()> {
     let plan = dispatch.plan;
     let opt = dispatch.opt;
-    if opt.is_cache_enabled {
+    if dispatch.desc {
+      // Pull one region at a time from the highest key; store grouping or
+      // concurrent stores would lose the descending merge order.
       for route in route_li {
-        let window = self.window(route.store_id);
         let paging_size = self.paging_size(plan, opt, route.store_id);
         let req = dispatch.request(vec![task_from(&route)], paging_size, true);
         let batch = self.backend.coprocessor(req).await?;
-        window.record_feedback(None, 1, batch.rtt_us);
+        out.paging_size = paging_size;
+        merge(out, batch);
+      }
+      return Ok(());
+    }
+    if opt.is_cache_enabled {
+      for route in route_li {
+        let paging_size = self.paging_size(plan, opt, route.store_id);
+        let req = dispatch.request(vec![task_from(&route)], paging_size, true);
+        let batch = self.backend.coprocessor(req).await?;
         out.paging_size = paging_size;
         let has_more = batch.next_range.is_some();
         merge(out, batch);
@@ -229,11 +303,9 @@ impl<B: KvClient + 'static> CoprClient<B> {
     }
     if store_map.len() <= 1 {
       for (store_id, task_li) in store_map {
-        let window = self.window(store_id);
         let paging_size = self.paging_size(plan, opt, store_id);
         let req = dispatch.request(task_li, paging_size, false);
         let batch = self.backend.coprocessor(req).await?;
-        window.record_feedback(None, 1, batch.rtt_us);
         out.paging_size = paging_size;
         merge(out, batch);
       }
@@ -241,31 +313,27 @@ impl<B: KvClient + 'static> CoprClient<B> {
     }
     // Different stores are independent, so their batch RPCs run on the same
     // core concurrently and the caller waits for the slowest one only.
-    let mut handle_li = Vec::with_capacity(store_map.len());
+    let mut handle_li = JoinGuard::new();
     for (store_id, task_li) in store_map {
-      let window = self.window(store_id);
       let paging_size = self.paging_size(plan, opt, store_id);
       let backend = Rc::clone(&self.backend);
-      let spawn_window = Rc::clone(&window);
       let req = dispatch.request(task_li, paging_size, false);
       let spawn_req = req.clone();
       let class = copr_class(opt.req_type, opt.not_fill_cache, opt.request_source);
       match try_spawn_local_in(class.group(), async move {
         let batch = backend.coprocessor(spawn_req).await?;
-        spawn_window.record_feedback(None, 1, batch.rtt_us);
         Ok::<_, KvError>((batch, paging_size))
       }) {
         Ok(handle) => handle_li.push(handle),
         // No local executor: run this store synchronously instead of panicking.
         Err(_) => {
           let batch = self.backend.coprocessor(req).await?;
-          window.record_feedback(None, 1, batch.rtt_us);
           out.paging_size = out.paging_size.max(paging_size);
           merge(out, batch);
         }
       }
     }
-    for handle in handle_li {
+    while let Some(handle) = handle_li.next_handle() {
       let (batch, paging_size) = match handle.await {
         Ok(result) => result?,
         Err(_) => {
@@ -301,6 +369,12 @@ impl<B: KvClient + 'static> CoprClient<B> {
     } else {
       opt.paging_size.min(MAX_PAGING_SIZE)
     };
+    // A descending stream starts at the exclusive upper bound and walks down.
+    let cursor = if plan.root.is_desc_index_scan() {
+      range.end.clone()
+    } else {
+      range.start.clone()
+    };
     CoprStream {
       backend: Rc::clone(&self.backend),
       plan: plan.clone(),
@@ -308,7 +382,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
       dag_data,
       out_field_li,
       start_ts: run.start_ts,
-      cursor: range.start.clone(),
+      cursor,
       range,
       ramp: PagingRamp::new(size, MAX_PAGING_SIZE),
       done: false,

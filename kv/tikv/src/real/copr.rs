@@ -2,14 +2,16 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_flow::{AdaptiveWindow, RetryBackoff, RetryCfg, RetryClass};
+use anydb_base::TimeoutKind;
+use anydb_flow::{RetryBackoff, RetryCfg, RetryClass};
 use anydb_grpc::GrpcError;
-use anydb_kv_proto::{coprocessor, kvrpcpb, metapb, path};
+use anydb_kv_proto::{coprocessor, metapb};
 use hio::{time::sleep, try_spawn_local_in};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
   TiKvClient, clamp_region_end, empty_copr_batch, merge_copr_batch,
+  read::{record_window, response_rtt, sample_detail, sample_rtt},
   retry::AttemptUsage,
   route::{ReadRoute, classify_region_error},
 };
@@ -17,9 +19,8 @@ use crate::{
   backend::{CoprReq, CoprTask},
   copr::{CoprBatch, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, decode_select},
   error::{KvError, KvResult, LockedKey},
-  region::RegionMeta,
+  region::{JoinGuard, RegionMeta},
   sched::copr_class,
-  transport::is_conn_gone,
   txn::ReadMode,
 };
 
@@ -43,6 +44,19 @@ const fn mode_tag(mode: ReadMode) -> u8 {
   }
 }
 
+/// Region tasks ordered in the plan's scan direction.
+///
+/// An ascending dispatch already carries tasks in range order. A descending
+/// index scan must start from the highest region so merging the batches keeps
+/// the rows in descending order.
+fn ordered_task_li(req: &CoprReq, desc: bool) -> Vec<&CoprTask> {
+  let mut task_li: Vec<&CoprTask> = req.task_li.iter().collect();
+  if desc {
+    task_li.sort_unstable_by(|left, right| right.range.start.cmp(&left.range.start));
+  }
+  task_li
+}
+
 impl TiKvClient {
   pub(super) async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     if req.single_page {
@@ -55,18 +69,27 @@ impl TiKvClient {
       self.run_single_page(&req, task, &mut out).await?;
       return Ok(out);
     }
+    let desc = req.plan.root.is_desc_index_scan();
     let batch = !req.single_region && req.task_li.len() > 1;
     if batch && req.paging_size > 0 {
       // Paged tasks must stay single-region: TiKV cannot page a batch task.
-      // Each region runs its own paging loop concurrently, and every page
-      // acquires an `AdaptiveWindow` permit of its store.
+      // Each region runs its own paging loop, and every page acquires an
+      // `AdaptiveWindow` permit of its store.
+      let mut out = empty_copr_batch(&req);
+      if desc {
+        // A descending index scan must merge regions from the highest key
+        // downward; concurrent completion order would scramble the rows.
+        for task in ordered_task_li(&req, true) {
+          self.run_single_task(&req, task, &mut out).await?;
+        }
+        return Ok(out);
+      }
       let class = copr_class(
         req.req_type,
         req.not_fill_cache,
         req.request_source.as_str(),
       );
-      let mut out = empty_copr_batch(&req);
-      let mut handle_li = Vec::with_capacity(req.task_li.len());
+      let mut handle_li = JoinGuard::new();
       for task in &req.task_li {
         let client = self.clone();
         let req_cloned = req.clone();
@@ -86,7 +109,8 @@ impl TiKvClient {
           }
         }
       }
-      for handle in handle_li {
+      // A failed region returns immediately and aborts the sibling tasks.
+      while let Some(handle) = handle_li.next_handle() {
         let batch = match handle.await {
           Ok(result) => result?,
           Err(_) => {
@@ -98,6 +122,15 @@ impl TiKvClient {
       return Ok(out);
     }
     if batch {
+      if desc {
+        // Keep the merged rows in descending region order by running the tasks
+        // sequentially from the highest start key downward.
+        let mut out = empty_copr_batch(&req);
+        for task in ordered_task_li(&req, true) {
+          self.run_single_task(&req, task, &mut out).await?;
+        }
+        return Ok(out);
+      }
       // Every region task belongs to one leader store. Group by store so one
       // `StoreBatchTask` request reaches each store, and run the stores on the
       // same core concurrently.
@@ -111,7 +144,7 @@ impl TiKvClient {
       if store_map.len() <= 1 {
         return self.run_store_batch(&req).await;
       }
-      let mut handle_li = Vec::with_capacity(store_map.len());
+      let mut handle_li = JoinGuard::new();
       let mut out = empty_copr_batch(&req);
       for (_, task_li) in store_map {
         let client = self.clone();
@@ -131,7 +164,7 @@ impl TiKvClient {
           Err(_) => merge_copr_batch(&mut out, self.run_store_batch(&sub).await?),
         }
       }
-      for handle in handle_li {
+      while let Some(handle) = handle_li.next_handle() {
         let batch = match handle.await {
           Ok(result) => result?,
           Err(_) => {
@@ -143,7 +176,7 @@ impl TiKvClient {
       return Ok(out);
     }
     let mut out = empty_copr_batch(&req);
-    for task in &req.task_li {
+    for task in ordered_task_li(&req, desc) {
       self.run_single_task(&req, task, &mut out).await?;
     }
     Ok(out)
@@ -208,7 +241,7 @@ impl TiKvClient {
           } else {
             cursor.clone()
           },
-          end: upper,
+          end: upper.clone(),
         }],
         is_cache_enabled: req.is_cache_enabled,
         cache_if_match_version: req.cache_if_match_version,
@@ -251,11 +284,11 @@ impl TiKvClient {
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
       self.record_usage(
         Some(req.request_source.as_str()),
-        resp.exec_details_v2.as_deref(),
+        resp.exec_detail_v2.as_deref(),
       );
       sample_detail(
         out,
-        resp.exec_details_v2.as_deref(),
+        resp.exec_detail_v2.as_deref(),
         Some(req.request_source.as_str()),
       );
       if req.req_type == REQ_TYPE_ANALYZE {
@@ -265,11 +298,22 @@ impl TiKvClient {
       } else {
         decode_select(&mut out.row_li, &resp.data, &req.out_field_li)?;
       }
-      record_window(&window, out.rtt_us);
+      // Report this RPC's own latency; the cumulative maximum of earlier pages
+      // would keep replaying one slow sample into the window.
+      record_window(&window, response_rtt(resp.exec_detail_v2.as_deref()));
       drop(permit);
       let has_more_region = !effective_meta.end_key.is_empty()
         && (task.range.end.is_empty() || effective_meta.end_key < task.range.end);
       if desc {
+        // A split shrinks the served region below the requested upper bound;
+        // the right half `[effective_meta.end_key, upper)` was not scanned and
+        // must be consumed before descending below the left half.
+        if !effective_meta.end_key.is_empty()
+          && effective_meta.end_key.as_slice() < upper.as_slice()
+        {
+          cursor = upper.clone();
+          continue;
+        }
         // TiKV reports the covered prefix; the next page starts at its start.
         let Some(range) = resp
           .range
@@ -328,10 +372,36 @@ impl TiKvClient {
     task: &CoprTask,
     out: &mut CoprBatch,
   ) -> KvResult<()> {
-    let cursor = task.range.start.clone();
+    let desc = req.plan.root.is_desc_index_scan();
+    // An ascending page resumes from the task's lower bound; a descending page
+    // starts at its exclusive upper bound and walks down one region at a time.
+    let cursor = if desc {
+      task.range.end.clone()
+    } else {
+      task.range.start.clone()
+    };
     loop {
-      let meta = self.region_for_async(&cursor).await?;
-      let region_end = clamp_region_end(&meta.end_key, &task.range.end);
+      let meta = if desc {
+        let Some(meta) = self.region_before_async(&cursor, &task.range.start).await? else {
+          return Ok(());
+        };
+        meta
+      } else {
+        self.region_for_async(&cursor).await?
+      };
+      let region_lower = if desc {
+        task.range.start.clone().max(meta.start_key.clone())
+      } else {
+        cursor.clone()
+      };
+      let region_end = if desc {
+        clamp_region_end(&meta.end_key, &cursor)
+      } else {
+        clamp_region_end(&meta.end_key, &task.range.end)
+      };
+      if region_end <= region_lower {
+        return Ok(());
+      }
       let window = self.window(meta.store_id);
       let at = Instant::now();
       let permit = window
@@ -352,7 +422,7 @@ impl TiKvClient {
         tp: req.req_type,
         data: req.dag_data.clone(),
         range_li: vec![coprocessor::KeyRange {
-          start: cursor.clone(),
+          start: region_lower.clone(),
           end: region_end.clone(),
         }],
         is_cache_enabled: req.is_cache_enabled,
@@ -381,9 +451,9 @@ impl TiKvClient {
           .borrow_mut()
           .set_bucket_version(effective_meta.id, resp.latest_bucket_version);
       }
-      // A split moved the cursor into the right sibling and the cache still
-      // points at the stale left half; evict it and route the page again.
-      if !effective_meta.contains(&cursor) {
+      // A split moved the requested key into the right sibling and the cache
+      // still points at the stale left half; evict it and route the page again.
+      if !effective_meta.contains(&region_lower) {
         self
           .transport
           .cache()
@@ -405,15 +475,9 @@ impl TiKvClient {
       }
       out.is_cache_hit |= resp.is_cache_hit;
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
-      self.record_usage(
-        Some(req.request_source.as_str()),
-        resp.exec_details_v2.as_deref(),
-      );
-      sample_detail(
-        out,
-        resp.exec_details_v2.as_deref(),
-        Some(req.request_source.as_str()),
-      );
+      let detail = resp.exec_detail_v2.as_deref();
+      self.record_usage(Some(req.request_source.as_str()), detail);
+      sample_detail(out, detail, Some(req.request_source.as_str()));
       if req.req_type == REQ_TYPE_ANALYZE {
         if !resp.data.is_empty() {
           out.raw_li.push(resp.data);
@@ -421,8 +485,35 @@ impl TiKvClient {
       } else {
         decode_select(&mut out.row_li, &resp.data, &req.out_field_li)?;
       }
-      record_window(&window, out.rtt_us);
+      record_window(&window, response_rtt(detail));
       drop(permit);
+      if desc {
+        // A split shrank the served region below the page's upper bound; the
+        // right remainder must be re-routed before descending further.
+        if !effective_meta.end_key.is_empty()
+          && effective_meta.end_key.as_slice() < cursor.as_slice()
+        {
+          out.next_range = Some(coprocessor::KeyRange {
+            start: cursor.clone(),
+            end: cursor.clone(),
+          });
+          return Ok(());
+        }
+        // The stream resumes from the lowest key this page covered.
+        let next_upper = match resp.range.filter(|range| range.end > range.start) {
+          Some(range) if range.start.as_slice() < cursor.as_slice() => range.start,
+          _ => effective_meta
+            .start_key
+            .clone()
+            .max(task.range.start.clone()),
+        };
+        out.next_range =
+          (next_upper.as_slice() < cursor.as_slice()).then(|| coprocessor::KeyRange {
+            start: next_upper,
+            end: cursor.clone(),
+          });
+        return Ok(());
+      }
       let covered = resp.range.filter(|range| range.end > range.start);
       out.next_range = match covered {
         Some(range) if range.end > cursor => Some(range),
@@ -506,7 +597,7 @@ impl TiKvClient {
           store_outcome_li.push(outcome);
         }
       } else {
-        let mut handle_li = Vec::with_capacity(store_group.len());
+        let mut handle_li = JoinGuard::new();
         let class = copr_class(
           req.req_type,
           req.not_fill_cache,
@@ -530,7 +621,7 @@ impl TiKvClient {
             ),
           }
         }
-        for handle in handle_li {
+        while let Some(handle) = handle_li.next_handle() {
           match handle.await {
             Ok(outcome) => store_outcome_li.push(outcome),
             Err(_) => return Err(KvError::RegionError("store batch task failed")),
@@ -554,6 +645,9 @@ impl TiKvClient {
           Err(error) => return Err(error),
         };
         let window = self.window(store_id);
+        // One store batch is one RPC; report its measured latency once instead
+        // of replaying the cumulative maximum of every earlier batch.
+        let mut attempt_rtt = response_rtt(resp.exec_detail_v2.as_deref());
         let mut attempt_usage = AttemptUsage::default();
         // The main request carries task 0; its failure must not discard the
         // responses of the other tasks already executed by the same store.
@@ -594,9 +688,9 @@ impl TiKvClient {
           } else {
             attempt_usage.accumulate(
               Some(req.request_source.as_str()),
-              resp.exec_details_v2.as_deref(),
+              resp.exec_detail_v2.as_deref(),
             );
-            sample_rtt(&mut out, resp.exec_details_v2.as_deref());
+            sample_rtt(&mut out, resp.exec_detail_v2.as_deref());
             out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
             if req.req_type == REQ_TYPE_ANALYZE {
               if !resp.data.is_empty() {
@@ -610,7 +704,7 @@ impl TiKvClient {
         if main_failed && resp.batch_response_li.is_empty() {
           attempt_usage.accept(&mut out.usage);
           self.add_usage(attempt_usage.value());
-          record_window(&window, out.rtt_us);
+          record_window(&window, attempt_rtt);
           continue;
         }
         for batch_resp in resp.batch_response_li {
@@ -653,9 +747,10 @@ impl TiKvClient {
           if !batch_resp.other_error.is_empty() {
             return Err(KvError::Coprocessor("tikv store batch task failed"));
           }
-          let detail = batch_resp.exec_details_v2.as_deref();
+          let detail = batch_resp.exec_detail_v2.as_deref();
           attempt_usage.accumulate(Some(req.request_source.as_str()), detail);
           sample_rtt(&mut out, detail);
+          attempt_rtt = attempt_rtt.max(response_rtt(detail));
           if req.req_type == REQ_TYPE_ANALYZE {
             if !batch_resp.data.is_empty() {
               out.raw_li.push(batch_resp.data);
@@ -666,7 +761,7 @@ impl TiKvClient {
         }
         attempt_usage.accept(&mut out.usage);
         self.add_usage(attempt_usage.value());
-        record_window(&window, out.rtt_us);
+        record_window(&window, attempt_rtt);
       }
       if next_remaining_li.is_empty() {
         return Ok(out);
@@ -676,122 +771,24 @@ impl TiKvClient {
         return Err(last_err.unwrap_or(KvError::RegionError("tikv store batch retry exhausted")));
       }
       let class = retry_class.unwrap_or(RetryClass::ServerIsBusy { backoff_ms: 0 });
-      if let Some(delay) = backoff.delay(class, attempt, req.budget.remaining_dur(Instant::now())) {
-        sleep(delay).await;
-      } else if let Some(err) = last_err {
-        return Err(err);
+      match backoff.delay(class, attempt, req.budget.remaining_dur(Instant::now())) {
+        Some(delay) => sleep(delay).await,
+        // No delay means the class is not retryable or the budget is spent.
+        // Returning is mandatory: without a recorded failure the loop would
+        // otherwise spin on the same exhausted request forever.
+        None => {
+          return Err(last_err.unwrap_or_else(|| {
+            KvError::Timeout(
+              req
+                .budget
+                .expired_kind(Instant::now())
+                .unwrap_or(TimeoutKind::Statement),
+            )
+          }));
+        }
       }
       remaining_li = next_remaining_li;
     }
     Ok(out)
   }
-
-  /// Executes one per-store batch request over the store pool with eviction on close.
-  ///
-  /// Task 0 travels in the main request (`context` + `range_li`) and tasks
-  /// `1..N` in `task_li`, matching the TiDB wire shape; an empty main range
-  /// would make TiKV acquire a redundant snapshot and run an empty DAG.
-  pub(super) async fn exec_one_store_batch(
-    &self,
-    store_id: u64,
-    entry_li: Vec<StoreBatchEntry>,
-    req: &CoprReq,
-    route: ReadRoute,
-  ) -> (u64, Vec<StoreBatchEntry>, KvResult<coprocessor::Response>) {
-    let Some((head_meta, head_peer, head_range, _)) = entry_li.first() else {
-      return (store_id, entry_li, Ok(coprocessor::Response::default()));
-    };
-    let task_li: Vec<coprocessor::StoreBatchTask> = entry_li
-      .iter()
-      .enumerate()
-      .skip(1)
-      .map(
-        |(index, (task_meta, peer, range, _))| coprocessor::StoreBatchTask {
-          region_id: task_meta.id,
-          region_epoch: Some(task_meta.epoch),
-          peer: *peer,
-          range_li: vec![range.clone()],
-          task_id: u64::try_from(index).unwrap_or(u64::MAX),
-        },
-      )
-      .collect();
-    let window = self.window(store_id);
-    let at = Instant::now();
-    let _permit = match window.acquire_permit(req.budget, at, None).await {
-      Ok(permit) => permit,
-      Err(err) => return (store_id, entry_li, Err(KvError::from(err))),
-    };
-    let mut ctx = match self.context(head_meta, req.budget, at, route) {
-      Ok(ctx) => ctx,
-      Err(err) => return (store_id, entry_li, Err(err)),
-    };
-    ctx.busy_threshold_ms = req.busy_threshold_ms;
-    ctx.not_fill_cache = req.not_fill_cache;
-    ctx.request_source = req.request_source.to_string();
-    if let Some(peer) = head_peer {
-      ctx.peer = Some(*peer);
-    }
-    let request = coprocessor::Request {
-      context: Some(ctx),
-      tp: req.req_type,
-      data: req.dag_data.clone(),
-      range_li: vec![head_range.clone()],
-      is_cache_enabled: req.is_cache_enabled,
-      cache_if_match_version: req.cache_if_match_version,
-      start_ts: req.start_ts,
-      schema_ver: 0,
-      is_trace_enabled: false,
-      paging_size: 0,
-      task_li,
-      connection_id: 0,
-      connection_alias: String::new(),
-    };
-    let conn = match self.transport.store_conn(store_id).await {
-      Ok(conn) => conn,
-      Err(err) => return (store_id, entry_li, Err(err)),
-    };
-    let result = match conn
-      .channel
-      .unary(path::tikv::COPROCESSOR, &request, req.budget, at)
-      .await
-    {
-      Ok(resp) => Ok(resp),
-      Err(error) => {
-        if is_conn_gone(&error) {
-          self.transport.evict_store(store_id);
-        }
-        Err(error.into())
-      }
-    };
-    (store_id, entry_li, result)
-  }
-}
-
-/// Copies RTT and usage counters from one response.
-fn sample_detail(
-  out: &mut CoprBatch,
-  detail: Option<&kvrpcpb::ExecDetailsV2>,
-  request_source: Option<&str>,
-) {
-  let Some(detail) = detail else {
-    return;
-  };
-  out.usage.accumulate(request_source, Some(detail));
-  sample_rtt(out, Some(detail));
-}
-
-/// Copies only the RTT hint, leaving usage to a caller-managed accumulator.
-fn sample_rtt(out: &mut CoprBatch, detail: Option<&kvrpcpb::ExecDetailsV2>) {
-  let Some(time) = detail.and_then(|detail| detail.time_detail_v2.as_ref()) else {
-    return;
-  };
-  out.rtt_us = out.rtt_us.max(time.total_rpc_wall_time_ns / 1_000);
-}
-
-/// Applies one RTT sample from the response details.
-///
-/// Slow-node backoff is driven by `BatchCmdMux` health feedback alone, so the
-/// coprocessor path never replays a cached slow score into the window.
-fn record_window(window: &AdaptiveWindow, rtt_us: u64) {
-  window.record_feedback(None, 1, rtt_us);
 }

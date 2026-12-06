@@ -25,8 +25,6 @@ pub enum RetryClass {
   RegionStale,
   /// The region leader changed; refresh the routing entry and retry.
   LeaderChanged,
-  /// The store reported `StoreBusy` or a TiKV `HealthFeedback` slowdown.
-  StoreBusy,
   /// The store is busy; honor the server-provided wait before backing off.
   ServerIsBusy {
     /// Estimated wait reported by TiKV in milliseconds; zero means unknown.

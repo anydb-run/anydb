@@ -5,8 +5,8 @@
 //! was cancelled or the peer closed, and whether retrying is still allowed.
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
+  Error as BaseError, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, TimeoutKind,
 };
 use thiserror::Error;
 
@@ -25,9 +25,6 @@ pub enum FlowError {
   /// Every retry attempt and the configured attempt limit were used up.
   #[error("flow retry attempts exhausted")]
   RetryExhausted,
-  /// A non-retryable storage or protocol failure.
-  #[error("fatal flow failure: {0}")]
-  Fatal(&'static str),
 }
 
 impl FlowError {
@@ -51,18 +48,19 @@ impl FlowError {
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Closed => SQLSTATE_PROTOCOL_VIOLATION,
       Self::RetryExhausted => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      Self::Fatal(_) => SQLSTATE_INTERNAL_ERROR,
     }
   }
 
   /// Whether the same operation may be replayed after this failure.
   ///
-  /// A cancellation is final, an exhausted retry budget needs a fresh policy,
-  /// and a fatal failure is an invariant break. Only an expired deadline with a
-  /// renewed budget or a transiently closed stream can make progress again.
+  /// A cancellation is final and an exhausted retry budget needs a fresh
+  /// policy. A timeout is also final: the deadline already fired, so replaying
+  /// the same work under the same budget cannot make progress, matching
+  /// [`anydb_base::Error::Timeout`] which callers never retry in place. Only a
+  /// transiently closed stream may be reopened.
   #[inline]
   pub const fn is_retryable(&self) -> bool {
-    matches!(self, Self::Timeout(_) | Self::Closed)
+    matches!(self, Self::Closed)
   }
 }
 
@@ -75,9 +73,6 @@ impl From<FlowError> for BaseError {
       FlowError::Canceled => BaseError::Canceled,
       FlowError::Closed => BaseError::Protocol("flow stream closed"),
       FlowError::RetryExhausted => BaseError::LimitExceeded("flow retry attempts exhausted"),
-      // A fatal flow failure is an internal invariant break, not a wire
-      // protocol violation.
-      FlowError::Fatal(msg) => BaseError::Internal(msg),
     }
   }
 }

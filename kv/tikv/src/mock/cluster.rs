@@ -171,7 +171,7 @@ impl MockCluster {
     TsoAlloc {
       physical: state.physical_ms,
       logical_end,
-      suffix_bits: 0,
+      suffix_bit: 0,
     }
   }
 

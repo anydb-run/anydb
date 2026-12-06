@@ -3,6 +3,7 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
+use anydb_flow::AdaptiveWindow;
 use anydb_grpc::sched::OLTP_GROUP;
 use anydb_kv_proto::{kvrpcpb, path, tikvpb};
 use hio::try_spawn_local_in;
@@ -19,8 +20,9 @@ use super::{
 };
 use crate::{
   backend::{BufferGetReq, GetReq, HeartbeatReq, PairLi, ScanReq, ValueLi},
+  copr::CoprBatch,
   error::{KvError, KvResult},
-  region::RegionMeta,
+  region::{JoinGuard, RegionMeta},
   transport::is_conn_gone,
   txn::ReadMode,
 };
@@ -126,7 +128,7 @@ impl TiKvClient {
           other => return Err(other),
         }
       }
-      self.record_usage(request_source.as_deref(), resp.exec_details_v2.as_deref());
+      self.record_usage(request_source.as_deref(), resp.exec_detail_v2.as_deref());
       let mut retry = false;
       let mut pair_li = Vec::with_capacity(resp.pair_li.len());
       for pair in resp.pair_li {
@@ -213,7 +215,7 @@ impl TiKvClient {
         }
         self.record_usage(
           req.request_source.as_deref(),
-          resp.exec_details_v2.as_deref(),
+          resp.exec_detail_v2.as_deref(),
         );
         return Ok((!resp.not_found).then_some(resp.value));
       }
@@ -255,7 +257,7 @@ impl TiKvClient {
           .1
           .push(key);
       }
-      let mut handle_li = Vec::with_capacity(region_map.len());
+      let mut handle_li = JoinGuard::new();
       let mut result_li = Vec::with_capacity(region_map.len());
       for (_, (meta, key_li)) in region_map {
         let client = self.clone();
@@ -271,20 +273,28 @@ impl TiKvClient {
         };
         let spawn_client = client.clone();
         let spawn_task = task.clone();
+        let spawn_sent_li = sent_li.clone();
         match try_spawn_local_in(OLTP_GROUP, async move {
-          spawn_client.batch_get_region(spawn_task).await
+          (
+            spawn_sent_li,
+            spawn_client.batch_get_region(spawn_task).await,
+          )
         }) {
-          Ok(handle) => handle_li.push((sent_li, handle)),
+          Ok(handle) => handle_li.push(handle),
           // No local executor: run this region on the calling task.
           Err(_) => result_li.push((sent_li, client.batch_get_region(task).await)),
         }
       }
-      for (sent_li, handle) in handle_li {
+      // Every still-pending handle is aborted on an early return.
+      while let Some(handle) = handle_li.next_handle() {
         let result = match handle.await {
-          Ok(result) => result,
-          Err(_) => Err(KvError::RegionError("batch get task failed")),
+          Ok(completed) => completed,
+          Err(_) => (
+            Vec::new(),
+            Err(KvError::RegionError("batch get task failed")),
+          ),
         };
-        result_li.push((sent_li, result));
+        result_li.push(result);
       }
       let mut region_err = None;
       for (sent_li, result) in result_li {
@@ -373,7 +383,7 @@ impl TiKvClient {
         }
         self.record_usage(
           req.request_source.as_deref(),
-          resp.exec_details_v2.as_deref(),
+          resp.exec_detail_v2.as_deref(),
         );
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
@@ -595,7 +605,10 @@ impl TiKvClient {
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
               .regroup()
-              .at(&region_upper),
+              // `region_upper` is exclusive and may equal the next region's
+              // start; route by an in-range key so a split retry lands on the
+              // region actually holding the requested rows.
+              .at(&region_lower),
             req.budget,
             req.now,
             |ctx| {
@@ -713,4 +726,39 @@ impl TiKvClient {
     }
     Ok(resp.lock_ttl)
   }
+}
+
+/// Copies RTT and usage counters from one response.
+pub(super) fn sample_detail(
+  out: &mut CoprBatch,
+  detail: Option<&kvrpcpb::ExecDetailsV2>,
+  request_source: Option<&str>,
+) {
+  let Some(detail) = detail else {
+    return;
+  };
+  out.usage.accumulate(request_source, Some(detail));
+  sample_rtt(out, Some(detail));
+}
+
+/// Copies only the RTT hint, leaving usage to a caller-managed accumulator.
+pub(super) fn sample_rtt(out: &mut CoprBatch, detail: Option<&kvrpcpb::ExecDetailsV2>) {
+  out.rtt_us = out.rtt_us.max(response_rtt(detail));
+}
+
+/// Measured wall-clock round trip of one response, in microseconds.
+pub(super) fn response_rtt(detail: Option<&kvrpcpb::ExecDetailsV2>) -> u64 {
+  detail
+    .and_then(|detail| detail.time_detail_v2.as_ref())
+    .map_or(0, |time| time.total_rpc_wall_time_ns / 1_000)
+}
+
+/// Applies one RTT sample from the response details.
+///
+/// Slow-node backoff is driven by `BatchCmdMux` health feedback alone, so the
+/// coprocessor path never replays a cached slow score into the window. The
+/// sample is the latency of the RPC that just completed, not the cumulative
+/// maximum of the whole dispatch.
+pub(super) fn record_window(window: &AdaptiveWindow, rtt_us: u64) {
+  window.record_feedback(None, 1, rtt_us);
 }

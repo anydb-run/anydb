@@ -25,7 +25,7 @@ use crate::{
     ResolveLockReq, RollbackReq,
   },
   error::{KvError, KvResult},
-  region::RegionMeta,
+  region::{JoinGuard, RegionMeta},
   txn::{MutationEntry, ReadMode},
 };
 
@@ -108,7 +108,7 @@ impl TiKvClient {
         }
       } else {
         type RegionMutationEntry = (Rc<RegionMeta>, Vec<kvrpcpb::Mutation>);
-        let mut handle_li = Vec::with_capacity(group.len());
+        let mut handle_li = JoinGuard::new();
         let mut seq_fallback: Option<Vec<RegionMutationEntry>> = None;
         for (_, (meta, mutation_li)) in group {
           if let Some(rem) = seq_fallback.as_mut() {
@@ -130,7 +130,9 @@ impl TiKvClient {
             }
           }
         }
-        for handle in handle_li {
+        // A 1PC region may report `AlreadyCommitted` while siblings are still
+        // pending; the guard aborts them when this function returns early.
+        while let Some(handle) = handle_li.next_handle() {
           match handle.await {
             Ok(Ok(PrewriteRegionOutcome::Done {
               min_commit_ts,
@@ -493,7 +495,7 @@ impl TiKvClient {
         self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
         self.record_write(
           req.request_source.as_deref(),
-          resp.exec_details_v2.as_deref(),
+          resp.exec_detail_v2.as_deref(),
         );
         if no_result {
           if !raw_val_li.is_empty() && raw_val_li.len() != sent_li.len() {

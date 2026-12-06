@@ -2,12 +2,13 @@
 
 use std::{
   error, io,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_flow::{AdaptiveWindow, FlowError, WindowCfg};
-use hio::{MockRuntime, sync::AbortSource};
+use hio::{MockRuntime, sync::AbortSource, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -133,6 +134,41 @@ fn aborted_token_cancels_permit_wait() -> TestResult {
       Err(FlowError::Canceled) => {}
       _ => return Err(io::Error::other("expected cancellation").into()),
     }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn aborted_token_cancels_a_blocked_permit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let win = AdaptiveWindow::new(WindowCfg {
+      init_cwnd: 1,
+      max_cwnd: 1,
+      ..cfg()
+    });
+    let held = win
+      .acquire_permit(TimeoutBudget::empty(), Instant::now(), None)
+      .await?;
+    // Cancel a waiter that is already blocked on the exhausted window, not one
+    // rejected by the precheck.
+    let source = Rc::new(AbortSource::new());
+    let token = source.token();
+    let flag = Rc::clone(&source);
+    hio::spawn_local(async move {
+      sleep(Duration::from_millis(1)).await;
+      flag.abort();
+    })
+    .detach();
+    let out = win
+      .acquire_permit(TimeoutBudget::empty(), Instant::now(), Some(&token))
+      .await;
+    match out {
+      Err(FlowError::Canceled) => {}
+      _ => return Err(io::Error::other("expected a blocked permit to be canceled").into()),
+    }
+    drop(held);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
