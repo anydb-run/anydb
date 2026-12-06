@@ -12,10 +12,11 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceLayout, KeyspaceSlot, TimeoutBudget};
+use anydb_base::{KeyspaceLayout, KeyspaceSlot, TimeoutBudget, TimeoutKind};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
 use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, path, tikvpb};
+use hio::time::timeout_at;
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
@@ -420,6 +421,42 @@ impl TiKvTransport {
     result
   }
 
+  /// Resolves one store connection under the caller's budget.
+  ///
+  /// Opening a TCP socket and its HTTP/2 handshake can stall on an
+  /// unresponsive store, so the connect is bounded by the same deadline as
+  /// the command it serves.
+  async fn store_conn_within(
+    &self,
+    store_id: u64,
+    budget: TimeoutBudget,
+  ) -> KvResult<Rc<StoreConn>> {
+    match budget.effective_deadline() {
+      Some(deadline) => timeout_at(deadline, self.store_conn(store_id))
+        .await
+        .map_err(|_| KvError::Timeout(budget_timeout_kind(budget)))?,
+      None => self.store_conn(store_id).await,
+    }
+  }
+
+  /// Replaces the dead multiplexed stream of one pooled connection.
+  ///
+  /// The channel itself is still usable, so rebuilding the mux keeps the
+  /// store on the coalesced batch path instead of degrading it to unary calls
+  /// that never carry `HealthFeedback` again.
+  fn rebuild_mux(&self, store_id: u64, conn: &Rc<StoreConn>) -> Rc<StoreConn> {
+    let fresh = Rc::new(StoreConn {
+      channel: Rc::clone(&conn.channel),
+      mux: BatchCmdMux::open(&conn.channel).ok().map(Rc::new),
+    });
+    self
+      .inner
+      .store_map
+      .borrow_mut()
+      .insert(store_id, Rc::clone(&fresh));
+    fresh
+  }
+
   /// Opens one store connection outside the single-flight gate.
   async fn open_store_conn(&self, store_id: u64) -> KvResult<Rc<StoreConn>> {
     if let Some(conn) = self.inner.store_map.borrow().get(&store_id) {
@@ -535,7 +572,12 @@ impl TiKvTransport {
     );
     let now = Instant::now();
     let window = self.window(store_id);
-    let conn = self.store_conn(store_id).await?;
+    let conn = self.store_conn_within(store_id, budget).await?;
+    let conn = if conn.mux.as_ref().is_some_and(|mux| !mux.is_usable()) {
+      self.rebuild_mux(store_id, &conn)
+    } else {
+      conn
+    };
     if let Some(mux) = conn.mux.as_ref().filter(|mux| mux.is_usable()) {
       let batch = tikvpb::BatchReq {
         cmd: Some(cmd.clone()),
@@ -576,7 +618,7 @@ impl TiKvTransport {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<Resp> {
-    let conn = self.store_conn(store_id).await?;
+    let conn = self.store_conn_within(store_id, budget).await?;
     let result = match cmd {
       tikvpb::batch_req::Cmd::Get(req) => conn.channel.unary(path, &req, budget, now).await,
       tikvpb::batch_req::Cmd::BatchGet(req) => conn.channel.unary(path, &req, budget, now).await,
@@ -650,6 +692,18 @@ pub(crate) fn split_addr(addr: &str) -> KvResult<(&str, u16)> {
 #[inline]
 pub(crate) fn is_conn_gone(error: &GrpcError) -> bool {
   matches!(error, GrpcError::Closed | GrpcError::Io(_))
+}
+
+/// Timeout kind reported once an effective deadline has fired.
+fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
+  budget
+    .expired_kind(Instant::now())
+    .or_else(|| {
+      budget
+        .effective_deadline()
+        .and_then(|deadline| budget.expired_kind(deadline))
+    })
+    .unwrap_or(TimeoutKind::Statement)
 }
 
 /// gRPC path of one multiplexed command, used by the unary fallback.
