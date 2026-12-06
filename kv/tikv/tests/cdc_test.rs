@@ -1,6 +1,6 @@
 //! CDC `EventFeedV2` ordering, old values, loop filtering and isolation.
 
-use std::error;
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
@@ -150,7 +150,7 @@ impl CdcSource for MixedSource {
 }
 
 #[test]
-fn only_committed_rows_are_delivered_and_advance_the_checkpoint() -> TestResult {
+fn only_committed_row_is_delivered_and_advances_the_checkpoint() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -240,6 +240,64 @@ fn cold_miss_old_value_distinguishes_insert_and_update() -> TestResult {
       .ok_or(KvError::Cdc("missing update event"))?;
     assert_eq!(update_event.op, CdcOp::Update);
     assert_eq!(update_event.old_value.as_deref(), Some(b"v1".as_slice()));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Source that grows and retires its region set across polls.
+struct SeedSource {
+  poll_cnt: Rc<Cell<u32>>,
+}
+
+impl CdcSource for SeedSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    let poll = self.poll_cnt.get();
+    self.poll_cnt.set(poll.saturating_add(1));
+    Ok(if poll == 0 {
+      // Region 2 was just discovered and has not reported `resolved_ts` yet.
+      CdcPollResp {
+        row_li: Vec::new(),
+        resolved_ts: 0,
+        region_resolved_li: vec![(1, 50)],
+        active_region_li: vec![1, 2],
+      }
+    } else {
+      // Region 1 merged away and region 2 now releases past the checkpoint.
+      CdcPollResp {
+        row_li: Vec::new(),
+        resolved_ts: 0,
+        region_resolved_li: vec![(2, 80)],
+        active_region_li: vec![2],
+      }
+    })
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    None
+  }
+}
+
+#[test]
+fn new_region_seed_holds_the_checkpoint_until_it_reports() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let codec = MockCluster::new().codec("anydb")?;
+    let source = SeedSource {
+      poll_cnt: Rc::new(Cell::new(0)),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 10, false, false);
+
+    // Region 2 is seeded at the current checkpoint, so region 1 advancing to
+    // 50 must not move the checkpoint past region 2's unreleased stream.
+    let first = cdc.poll().await?;
+    assert_eq!(first.resolved_ts, 10);
+    assert_eq!(cdc.checkpoint_ts(), 10);
+
+    // The retired region is pruned and the surviving region releases 80.
+    let second = cdc.poll().await?;
+    assert_eq!(second.resolved_ts, 80);
+    assert_eq!(cdc.checkpoint_ts(), 80);
     Ok::<(), KvError>(())
   })?;
   Ok(())

@@ -1,18 +1,27 @@
 //! TSO micro-batching, region cache refresh and single-flight coalescing.
 
-use std::error;
+use std::{cell::Cell, collections::BTreeMap, error, net::Ipv4Addr, rc::Rc};
 
+use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  BucketMeta, KvError, LocalRegionCache, MockCluster, RegionRecovery, TsoBatcher,
-  recover_region_error,
+  BucketMeta, KvError, LocalRegionCache, MockCluster, PdClient, RegionRecovery, TsoAlloc,
+  TsoBatcher, TsoSource, recover_region_error,
 };
-use anydb_kv_proto::{errorpb, metapb};
-use hio::MockRuntime;
+use anydb_kv_proto::{errorpb, metapb, pdpb};
+use hio::{
+  IoError, IoResult, MockRuntime, Runtime,
+  buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
+  sync::oneshot,
+  tcp::listen,
+  yield_now,
+};
+use hio_trait::ErrorKind;
+use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
-fn concurrent_tso_requests_coalesce_and_stay_monotonic() -> TestResult {
+fn concurrent_tso_coalesce_and_stay_monotonic() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -120,7 +129,7 @@ fn not_leader_updates_the_cache_without_pd() -> TestResult {
 }
 
 #[test]
-fn epoch_not_match_inserts_current_regions_inline() -> TestResult {
+fn epoch_not_match_inserts_current_region_inline() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -175,7 +184,7 @@ fn epoch_not_match_inserts_current_regions_inline() -> TestResult {
 }
 
 #[test]
-fn bucket_version_not_match_updates_boundaries_and_splits() -> TestResult {
+fn bucket_version_not_match_updates_boundary_and_split() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -238,4 +247,473 @@ fn bucket_meta_splits_only_inside_the_requested_range() {
     ]
   );
   assert!(bucket.sub_range_li(b"e", b"e").is_empty());
+}
+
+/// Number of polls one probe batch stays on the wire.
+const PROBE_YIELD_CNT: u32 = 8;
+
+/// TSO source that keeps each batch in flight across several polls.
+#[derive(Default)]
+struct ProbeSource {
+  call_cnt: Cell<u32>,
+  active_cnt: Cell<u32>,
+  peak_cnt: Cell<u32>,
+  next: Cell<u64>,
+}
+
+impl TsoSource for ProbeSource {
+  async fn tso_batch(&self, count: u32) -> Result<TsoAlloc, KvError> {
+    self.call_cnt.set(self.call_cnt.get().saturating_add(1));
+    let active = self.active_cnt.get().saturating_add(1);
+    self.active_cnt.set(active);
+    self.peak_cnt.set(self.peak_cnt.get().max(active));
+    for _ in 0..PROBE_YIELD_CNT {
+      yield_now().await;
+    }
+    // Allocate at completion time so concurrent batches still hand out
+    // strictly increasing timestamps whatever order they resume in.
+    let logical_end = self.next.get().saturating_add(u64::from(count));
+    self.next.set(logical_end);
+    self.active_cnt.set(active - 1);
+    Ok(TsoAlloc {
+      physical: 1,
+      logical_end,
+      suffix_bits: 0,
+    })
+  }
+}
+
+#[test]
+fn tso_batcher_pipelines_a_batch_while_another_is_in_flight() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = Rc::new(ProbeSource::default());
+    let batcher = TsoBatcher::new(Rc::clone(&source));
+    let first_batcher = batcher.clone();
+    let first = hio::spawn_local(async move { first_batcher.tso().await });
+    // The second caller runs as its own task: it waits until the first batch is
+    // on the wire, then requests a timestamp. The gate must already be
+    // released, or it would wait for the first round trip to finish.
+    let second_batcher = batcher.clone();
+    let second_source = Rc::clone(&source);
+    let second = hio::spawn_local(async move {
+      for _ in 0..4096 {
+        if second_source.active_cnt.get() > 0 {
+          break;
+        }
+        yield_now().await;
+      }
+      assert!(
+        second_source.active_cnt.get() > 0,
+        "first batch never started"
+      );
+      second_batcher.tso().await
+    });
+    let first_ts = first
+      .await
+      .map_err(|_| KvError::RegionError("tso task join failed"))??;
+    let second_ts = second
+      .await
+      .map_err(|_| KvError::RegionError("tso task join failed"))??;
+    assert_ne!(first_ts, second_ts);
+    assert_eq!(source.call_cnt.get(), 2, "each caller got its own batch");
+    assert!(
+      source.peak_cnt.get() >= 2,
+      "the second batch must overlap the first round trip"
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tso_batcher_resets_the_gate_between_low_concurrency_call() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let source = Rc::new(ProbeSource::default());
+    let batcher = TsoBatcher::new(Rc::clone(&source));
+    let first = batcher.tso().await?;
+    let second = batcher.tso().await?;
+    assert!(second > first, "timestamps must stay strictly increasing");
+    assert_eq!(source.call_cnt.get(), 2);
+    assert_eq!(source.peak_cnt.get(), 1, "sequential calls never overlap");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const FRAME_DATA: u8 = 0x0;
+const FRAME_HEADERS: u8 = 0x1;
+const FRAME_SETTINGS: u8 = 0x4;
+const FRAME_PING: u8 = 0x6;
+const FLAG_END_STREAM: u8 = 0x1;
+const FLAG_ACK: u8 = 0x1;
+const FLAG_END_HEADERS: u8 = 0x4;
+const HEAD_LEN: usize = 9;
+
+/// Minimal HTTP/2 peer used to script PD responses over a loopback socket.
+struct H2Server<Rx, Tx> {
+  rx: Rx,
+  tx: Tx,
+}
+
+impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
+  fn new(rx: Rx, tx: Tx) -> Self {
+    Self { rx, tx }
+  }
+
+  async fn read_exact(&mut self, n: usize) -> IoResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+      let mut buf = LocalBufMut::with_shared_cap(n - out.len());
+      let (res, view) = self.rx.read(buf.slice_mut(0..n - out.len())).await;
+      let cnt = res?;
+      if cnt == 0 {
+        return Err(IoError::new(ErrorKind::UnexpectedEof));
+      }
+      buf = view.into_inner();
+      out.extend_from_slice(buf.as_slice());
+    }
+    Ok(out)
+  }
+
+  async fn read_frame(&mut self) -> IoResult<(u8, u8, u32, Vec<u8>)> {
+    let head = self.read_exact(HEAD_LEN).await?;
+    let len = (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2]);
+    let payload = self.read_exact(len).await?;
+    let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+    Ok((head[3], head[4], id, payload))
+  }
+
+  async fn write_raw(&mut self, raw: &[u8]) -> IoResult<()> {
+    let mut pos = 0;
+    while pos < raw.len() {
+      let buf = LocalBuf::copy_from_slice(&raw[pos..]);
+      let total = buf.len();
+      let (res, _) = self.tx.write(buf).await;
+      let written = res?;
+      pos += written;
+      if written >= total {
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  fn frame(kind: u8, flag: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEAD_LEN + payload.len());
+    let len = payload.len();
+    out.push((len >> 16) as u8);
+    out.push((len >> 8) as u8);
+    out.push(len as u8);
+    out.push(kind);
+    out.push(flag);
+    out.extend_from_slice(&(id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+  }
+
+  async fn handshake(&mut self) -> IoResult<()> {
+    let preface = self.read_exact(PREFACE.len()).await?;
+    if preface != PREFACE {
+      return Err(IoError::new(ErrorKind::InvalidData));
+    }
+    loop {
+      let (kind, flag, ..) = self.read_frame().await?;
+      if kind == FRAME_SETTINGS && flag & FLAG_ACK == 0 {
+        self
+          .write_raw(&Self::frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]))
+          .await?;
+        self
+          .write_raw(&Self::frame(FRAME_SETTINGS, 0, 0, &[]))
+          .await?;
+        return Ok(());
+      }
+    }
+  }
+
+  async fn send_head(&mut self, id: u32, trailer: bool) -> IoResult<()> {
+    let mut block = Vec::new();
+    if trailer {
+      encode_hpack_literal(&mut block, b"grpc-status", b"0");
+    } else {
+      block.push(0x88);
+      encode_hpack_literal(&mut block, b"content-type", b"application/grpc");
+    }
+    let flag = FLAG_END_HEADERS | if trailer { FLAG_END_STREAM } else { 0 };
+    self
+      .write_raw(&Self::frame(FRAME_HEADERS, flag, id, &block))
+      .await
+  }
+
+  async fn send_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
+    let body = msg.encode_to_vec();
+    let mut payload = Vec::with_capacity(5 + body.len());
+    payload.push(0);
+    payload.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&body);
+    self
+      .write_raw(&Self::frame(FRAME_DATA, 0, id, &payload))
+      .await
+  }
+
+  async fn next_grpc_msg(&mut self) -> IoResult<(u32, Vec<u8>)> {
+    let mut acc: Vec<(u32, Vec<u8>)> = Vec::new();
+    loop {
+      for (id, buf) in &mut acc {
+        if buf.len() >= 5 {
+          let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+          if buf.len() >= 5 + msg_len {
+            return Ok((*id, buf[5..5 + msg_len].to_vec()));
+          }
+        }
+      }
+      let (kind, flag, id, payload) = self.read_frame().await?;
+      match kind {
+        FRAME_DATA => {
+          if let Some((_, buf)) = acc.iter_mut().find(|(stream_id, _)| *stream_id == id) {
+            buf.extend_from_slice(&payload);
+          } else {
+            acc.push((id, payload));
+          }
+        }
+        FRAME_PING if flag & FLAG_ACK == 0 => {
+          self
+            .write_raw(&Self::frame(FRAME_PING, FLAG_ACK, 0, &payload))
+            .await?;
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn encode_hpack_literal(out: &mut Vec<u8>, name: &[u8], val: &[u8]) {
+  out.push(0x00);
+  out.push(name.len() as u8);
+  out.extend_from_slice(name);
+  out.push(val.len() as u8);
+  out.extend_from_slice(val);
+}
+
+/// One PD member advertising `addr` as the leader.
+fn pd_member(addr: &str) -> pdpb::Member {
+  pdpb::Member {
+    name: String::from("pd"),
+    member_id: 1,
+    peer_url_li: Vec::new(),
+    client_url_li: vec![format!("http://{addr}")],
+    leader_priority: 0,
+    deploy_path: String::new(),
+    binary_version: String::new(),
+    git_hash: String::new(),
+    dc_location: String::new(),
+  }
+}
+
+fn ok_header() -> pdpb::ResponseHeader {
+  pdpb::ResponseHeader {
+    cluster_id: 21,
+    error: None,
+  }
+}
+
+/// One healthy stores response carrying a single store.
+fn store_msg(id: u64, addr: &str) -> pdpb::GetAllStoresResponse {
+  pdpb::GetAllStoresResponse {
+    header: Some(ok_header()),
+    store_li: vec![metapb::Store {
+      id,
+      address: addr.to_owned(),
+      state: metapb::StoreState::Up as i32,
+      label_li: Vec::new(),
+      version: String::new(),
+      peer_address: String::new(),
+      status_address: String::new(),
+      git_hash: String::new(),
+      start_timestamp: 0,
+      deploy_path: String::new(),
+      last_heartbeat: 0,
+      physically_destroyed: false,
+      node_state: 0,
+    }],
+  }
+}
+
+fn member_msg(addr: &str) -> pdpb::GetMembersResponse {
+  pdpb::GetMembersResponse {
+    header: Some(ok_header()),
+    member_li: Vec::new(),
+    leader: Some(pd_member(addr)),
+    etcd_leader: None,
+    tso_allocator_leader: BTreeMap::new(),
+  }
+}
+
+#[test]
+fn pd_follow_leader_probes_endpoint_when_current_member_is_dead() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let endpoint_listener =
+      listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("pd listener failed"))?;
+    let endpoint_addr = endpoint_listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("pd address unavailable"))?
+      .to_string();
+    // The endpoint answers GET_MEMBERS, then serves the retried call on the
+    // leader connection it opened.
+    let leader_url_addr = endpoint_addr.clone();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let endpoint = hio::try_spawn_local(async move {
+      let addr = leader_url_addr;
+      let (stream, _peer) = endpoint_listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      srv.send_head(stream_id, false).await?;
+      srv.send_msg(stream_id, &member_msg(&addr)).await?;
+      srv.send_head(stream_id, true).await?;
+
+      let (stream, _peer) = endpoint_listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      srv.send_head(stream_id, false).await?;
+      srv.send_msg(stream_id, &store_msg(7, &addr)).await?;
+      srv.send_head(stream_id, true).await?;
+      let _ = stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("pd endpoint spawn failed"))?;
+
+    // The current member completes its handshake and then dies, so only
+    // probing the configured endpoint can discover the leader.
+    let dead_listener =
+      listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("pd listener failed"))?;
+    let dead_addr = dead_listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("pd address unavailable"))?;
+    let dead = hio::try_spawn_local(async move {
+      let (stream, _peer) = dead_listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("dead member spawn failed"))?;
+
+    let channel = GrpcChannel::connect("127.0.0.1", dead_addr.port(), H2Cfg::default())
+      .await
+      .map_err(|_| KvError::RegionError("dead member connect failed"))?;
+    let pd = PdClient::with_channel(channel, 21, endpoint_addr.clone());
+    let store_li = pd.get_all_store().await?;
+    assert_eq!(store_li.len(), 1);
+    assert_eq!(store_li[0].id, 7);
+    // The redirect replaced the leader with the URL PD reported.
+    assert_eq!(pd.leader_addr(), format!("http://{endpoint_addr}"));
+
+    dead
+      .await
+      .map_err(|_| KvError::RegionError("dead member join failed"))?
+      .map_err(|_| KvError::RegionError("dead member io failed"))?;
+    let _ = stop_tx.send(());
+    endpoint
+      .await
+      .map_err(|_| KvError::RegionError("pd endpoint join failed"))?
+      .map_err(|_| KvError::RegionError("pd endpoint io failed"))?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pd_rpc_retries_after_a_leader_redirect() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let leader_listener =
+      listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("pd listener failed"))?;
+    let leader_addr = leader_listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("pd address unavailable"))?
+      .to_string();
+    // The real leader answers only the retried call.
+    let redirect_addr = leader_addr.clone();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let leader = hio::try_spawn_local(async move {
+      let addr = leader_addr;
+      let (stream, _peer) = leader_listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      srv.send_head(stream_id, false).await?;
+      srv.send_msg(stream_id, &store_msg(9, &addr)).await?;
+      srv.send_head(stream_id, true).await?;
+      let _ = stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("leader pd spawn failed"))?;
+
+    let stale_listener =
+      listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("pd listener failed"))?;
+    let stale_addr = stale_listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("pd address unavailable"))?;
+    // The stale member rejects the first call with an unknown header error and
+    // then points at the real leader.
+    let redirect = redirect_addr.clone();
+    let (stale_stop_tx, stale_stop_rx) = oneshot::channel::<()>();
+    let stale = hio::try_spawn_local(async move {
+      let (stream, _peer) = stale_listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = H2Server::new(rx, tx);
+      srv.handshake().await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      let rejected = pdpb::GetAllStoresResponse {
+        header: Some(pdpb::ResponseHeader {
+          cluster_id: 21,
+          error: Some(pdpb::Error {
+            r#type: pdpb::ErrorType::Unknown as i32,
+            message: String::from("not leader"),
+          }),
+        }),
+        store_li: Vec::new(),
+      };
+      srv.send_head(stream_id, false).await?;
+      srv.send_msg(stream_id, &rejected).await?;
+      srv.send_head(stream_id, true).await?;
+      let (stream_id, _raw) = srv.next_grpc_msg().await?;
+      srv.send_head(stream_id, false).await?;
+      srv.send_msg(stream_id, &member_msg(&redirect)).await?;
+      srv.send_head(stream_id, true).await?;
+      let _ = stale_stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("stale pd spawn failed"))?;
+
+    let channel = GrpcChannel::connect("127.0.0.1", stale_addr.port(), H2Cfg::default())
+      .await
+      .map_err(|_| KvError::RegionError("stale member connect failed"))?;
+    let pd = PdClient::with_channel(channel, 21, String::from("127.0.0.1:1"));
+    let store_li = pd.get_all_store().await?;
+    assert_eq!(store_li.len(), 1);
+    assert_eq!(store_li[0].id, 9);
+    assert_eq!(pd.leader_addr(), format!("http://{redirect_addr}"));
+
+    let _ = stale_stop_tx.send(());
+    let _ = stop_tx.send(());
+    stale
+      .await
+      .map_err(|_| KvError::RegionError("stale pd join failed"))?
+      .map_err(|_| KvError::RegionError("stale pd io failed"))?;
+    leader
+      .await
+      .map_err(|_| KvError::RegionError("leader pd join failed"))?
+      .map_err(|_| KvError::RegionError("leader pd io failed"))?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
 }

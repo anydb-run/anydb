@@ -1,0 +1,203 @@
+//! Ordered subscriber that projects raw feed rows into committed batches.
+
+use std::mem::take;
+
+use anydb_kv_proto::cdcpb::{self, EventRow, OpType};
+use ihash::{HashSet, HashSetExt};
+
+use super::{CdcBatch, CdcEvent, CdcOp, CdcPollReq, CdcSource, OldValueCache, ResolvedWatermark};
+use crate::{
+  error::{KvError, KvResult},
+  keyspace::KeyspaceCodec,
+};
+
+/// Deduplication key for pending CDC events: `(start_ts, commit_ts, encoded_key)`.
+type PendingEventKey = (u64, u64, Vec<u8>);
+
+/// Subscriber for one keyspace.
+pub struct CdcClient<S> {
+  source: S,
+  keyspace: KeyspaceCodec,
+  checkpoint_ts: u64,
+  filter_loop: bool,
+  extra_op_old_value: bool,
+  observed_start: Vec<u8>,
+  observed_end: Vec<u8>,
+  watermark: ResolvedWatermark,
+  old_value_cache: OldValueCache,
+  pending_li: Vec<CdcEvent>,
+  pending_key_set: HashSet<PendingEventKey>,
+}
+
+impl<S: CdcSource> CdcClient<S> {
+  /// Subscribes to the whole keyspace from `start_ts`.
+  pub fn subscribe(
+    source: S,
+    keyspace: KeyspaceCodec,
+    start_ts: u64,
+    filter_loop: bool,
+    extra_op_old_value: bool,
+  ) -> Self {
+    let (observed_start, observed_end) = keyspace.mce_bound();
+    Self {
+      source,
+      keyspace,
+      checkpoint_ts: start_ts,
+      filter_loop,
+      extra_op_old_value,
+      observed_start,
+      observed_end,
+      watermark: ResolvedWatermark::new(),
+      old_value_cache: OldValueCache::new(),
+      pending_li: Vec::new(),
+      pending_key_set: HashSet::new(),
+    }
+  }
+
+  /// Last commit timestamp delivered.
+  #[inline]
+  pub const fn checkpoint_ts(&self) -> u64 {
+    self.checkpoint_ts
+  }
+
+  /// Bounded cache serving cold `OldValue` misses.
+  #[inline]
+  pub const fn old_value_cache(&self) -> &OldValueCache {
+    &self.old_value_cache
+  }
+
+  /// Rows buffered above the resolved watermark.
+  #[inline]
+  pub fn pending_cnt(&self) -> usize {
+    self.pending_li.len()
+  }
+
+  /// Polls one ordered batch of committed events.
+  pub async fn poll(&mut self) -> KvResult<CdcBatch> {
+    let req = CdcPollReq {
+      observed_start: self.observed_start.clone(),
+      observed_end: self.observed_end.clone(),
+      checkpoint_ts: self.checkpoint_ts,
+      filter_loop: self.filter_loop,
+      extra_op_old_value: self.extra_op_old_value,
+    };
+    let resp = self.source.poll_commit(req).await?;
+    if !resp.active_region_li.is_empty() {
+      // Retire merged regions first, then seed every newly discovered region at
+      // the current checkpoint. A fresh region has not reported a resolved
+      // timestamp yet; without the seed it would be absent from the watermark
+      // and `min_resolved()` would let the checkpoint pass its unreleased rows.
+      self.watermark.retain(&resp.active_region_li);
+      for region_id in &resp.active_region_li {
+        self.watermark.seed(*region_id, self.checkpoint_ts);
+      }
+      for (region_id, ts) in resp.region_resolved_li {
+        self.watermark.observe(region_id, ts);
+      }
+    }
+    let resolved_ts = match self.watermark.min_resolved() {
+      // A source that only reports the per-region watermark leaves the
+      // store-level field at zero; zero means unknown, not "release nothing".
+      Some(region_ts) if resp.resolved_ts == 0 => region_ts,
+      Some(region_ts) => region_ts.min(resp.resolved_ts),
+      None => resp.resolved_ts,
+    };
+    for row in resp.row_li {
+      if !row.key.starts_with(self.keyspace.prefix().as_slice()) {
+        return Err(KvError::Cdc("event key escaped the configured keyspace"));
+      }
+      // Only a durable commit carries a value visible to subscribers. A
+      // `Prewrite`/`Rollback` row is noise from the region log and must not
+      // move the checkpoint, or the later commit record would be skipped.
+      let event_type = cdcpb::EventType::try_from(row.r#type).unwrap_or(cdcpb::EventType::Unknown);
+      if !matches!(
+        event_type,
+        cdcpb::EventType::Commit | cdcpb::EventType::Committed
+      ) {
+        continue;
+      }
+      if self.filter_loop && row.txn_source & 0xFF != 0 {
+        continue;
+      }
+      // A source only emits rows above `checkpoint_ts`, so keep the watermark
+      // bounded by `resolved_ts`; avoid duplicating undelivered rows still
+      // sitting in `pending_li` if a poll resumes from `resolved_ts`.
+      let key = self.keyspace.strip_key(&row.key)?.to_vec();
+      if !self
+        .pending_key_set
+        .insert((row.start_ts, row.commit_ts, key.clone()))
+      {
+        continue;
+      }
+      let (op, old_value) = self.old_value_of(&row).await;
+      self.pending_li.push(CdcEvent {
+        start_ts: row.start_ts,
+        commit_ts: row.commit_ts,
+        op,
+        key,
+        value: row.value,
+        old_value,
+        txn_source: row.txn_source,
+      });
+    }
+    let mut event_li = Vec::new();
+    let mut rest_li = Vec::new();
+    for event in take(&mut self.pending_li) {
+      if event.commit_ts <= resolved_ts {
+        self
+          .pending_key_set
+          .remove(&(event.start_ts, event.commit_ts, event.key.clone()));
+        event_li.push(event);
+      } else {
+        rest_li.push(event);
+      }
+    }
+    event_li.sort_by_key(|event| (event.commit_ts, event.start_ts));
+    self.pending_li = rest_li;
+    // Advance only to the store/region resolved watermark so uncommitted or
+    // above-watermark events across other regions are never skipped on resume.
+    self.checkpoint_ts = self.checkpoint_ts.max(resolved_ts);
+    Ok(CdcBatch {
+      event_li,
+      resolved_ts,
+    })
+  }
+
+  /// Classifies one raw row and recovers its previous value when needed.
+  async fn old_value_of(&mut self, row: &EventRow) -> (CdcOp, Option<Vec<u8>>) {
+    if row.op_type == OpType::Delete as i32 {
+      let old_value = if !row.old_value.is_empty() {
+        Some(row.old_value.clone())
+      } else if self.extra_op_old_value {
+        self.recover_old_value(row).await
+      } else {
+        None
+      };
+      return (CdcOp::Delete, old_value);
+    }
+    if !row.old_value.is_empty() {
+      return (CdcOp::Update, Some(row.old_value.clone()));
+    }
+    if self.extra_op_old_value {
+      return match self.recover_old_value(row).await {
+        Some(old) => (CdcOp::Update, Some(old)),
+        None => (CdcOp::Insert, None),
+      };
+    }
+    (CdcOp::Insert, None)
+  }
+
+  /// Reads the previous value of one row at `commit_ts - 1`.
+  ///
+  /// Recovered values are kept in a bounded LRU because a delete-heavy stream
+  /// would otherwise re-read the same keys from the snapshot on every poll.
+  async fn recover_old_value(&mut self, row: &EventRow) -> Option<Vec<u8>> {
+    let ts = row.commit_ts.saturating_sub(1);
+    if let Some(value) = self.old_value_cache.get(&row.key, ts) {
+      return value;
+    }
+    let value = self.source.read_at(row.key.clone(), ts).await;
+    self.old_value_cache.insert(&row.key, ts, value.clone());
+    value
+  }
+}
