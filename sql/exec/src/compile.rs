@@ -41,7 +41,7 @@ use crate::{
     RecursiveCteExec, RecursiveFactory, SetOpExec, SingleRowExec, SortKeySpec, SortedExec,
     SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec, default_null_order,
   },
-  scan::{ScanExec, TableScanExec, column_info_of, column_ty, index_scan_columns, pk_col_li},
+  scan::{ScanExec, TableScanExec, column_info_of, column_ty, index_scan_col_li, pk_col_li},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
 };
 

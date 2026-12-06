@@ -52,12 +52,19 @@ impl FmSketch {
 
   /// Builds the local sketch from a TiKV `FmSketch` mask.
   ///
-  /// TiKV records the rank of every observed hash in one bit of `mask`: bit
-  /// `i` set means at least one value reached rank `i`. The distinct count is
-  /// therefore the Flajolet-Martin estimate of the highest rank seen, not the
-  /// number of set bits.
+  /// TiKV sets bit `i` of `mask` when an observed hash has `i` trailing zeros.
+  /// [`Self::add`] stores that observation one-based (`i + 1`) and clamps it to
+  /// the counter width, so the highest set bit index plus one is the rank the
+  /// mask stands for. The distinct count is therefore the Flajolet-Martin
+  /// estimate of the highest rank seen, not the number of set bits.
   pub fn from_mask(mask: u64) -> Self {
-    let rank = u64::BITS.saturating_sub(1).saturating_sub(mask.leading_zeros());
+    if mask == 0 {
+      return Self {
+        rank_li: vec![0; FM_ROW_CNT],
+      };
+    }
+    let top_bit = u64::BITS.saturating_sub(1).saturating_sub(mask.leading_zeros());
+    let rank = top_bit.saturating_add(1).min(u32::BITS);
     Self {
       rank_li: vec![rank; FM_ROW_CNT],
     }

@@ -237,7 +237,7 @@ fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
         }
         if let (Some(&left_idx), Some(&right_idx)) =
           (plan_li[sub].as_ref(), plan_li[other].as_ref())
-          && let Some((selectivity, has_equi, key_type)) = edges_between(edge_li, sub, other)
+          && let Some((selectivity, has_equi, key_type)) = edge_between(edge_li, sub, other)
         {
           let left = &arena[left_idx];
           let right = &arena[right_idx];
@@ -367,7 +367,7 @@ fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
 ///
 /// Any equality edge keeps the join hashable; non-equality edges become a
 /// residual predicate instead of forcing a nested-loop join.
-fn edges_between(
+fn edge_between(
   edge_li: &[JoinEdge],
   left_mask: usize,
   right_mask: usize,
@@ -418,7 +418,7 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
         continue;
       }
       seen[next] = true;
-      let (selectivity, has_equi, key_type) = greedy_edge_stats(edge_li, &used, next);
+      let (selectivity, has_equi, key_type) = greedy_edge_stat(edge_li, &used, next);
       let next_ordered = rel_li.get(next).is_some_and(|stat| stat.ordered);
       let kind = join_kind(has_equi, plan_ordered(&plan, rel_li), next_ordered);
       let next_row_cnt = rel_li.get(next).map_or(1.0, |stat| stat.row_cnt);
@@ -492,7 +492,7 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
 }
 
 /// Combined selectivity of every edge between the used set and `next`.
-fn greedy_edge_stats(edge_li: &[JoinEdge], used: &[bool], next: usize) -> (f64, bool, SqlType) {
+fn greedy_edge_stat(edge_li: &[JoinEdge], used: &[bool], next: usize) -> (f64, bool, SqlType) {
   let mut selectivity = 1.0_f64;
   let mut has_equi = false;
   let mut key_type = SqlType::Int8;

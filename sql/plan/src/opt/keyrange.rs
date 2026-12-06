@@ -386,12 +386,12 @@ fn comparison_range(
       let Some((prefix, exact)) = like_prefix(pattern) else {
         return Ok(None);
       };
-      let prefix_value = RangeValue::Bytes(Vec::from(prefix.as_bytes()));
+      let prefix_value = RangeValue::Raw(Vec::from(prefix.as_bytes()));
       let Some(lower) = encode_value(scope_id, col_ty, &prefix_value)? else {
         return Ok(None);
       };
       let end = strinc(prefix.as_bytes()).and_then(|next| {
-        encode_value(scope_id, col_ty, &RangeValue::Bytes(next))
+        encode_value(scope_id, col_ty, &RangeValue::Raw(next))
           .ok()
           .flatten()
       });
@@ -464,13 +464,13 @@ enum RangeValue {
   Int(i128),
   Uint(u128),
   Float(f64),
-  Bytes(Vec<u8>),
+  Raw(Vec<u8>),
 }
 
 impl RangeValue {
   fn as_text(&self) -> Option<&str> {
     match self {
-      Self::Bytes(raw) => str::from_utf8(raw).ok(),
+      Self::Raw(raw) => str::from_utf8(raw).ok(),
       _ => None,
     }
   }
@@ -480,7 +480,7 @@ impl RangeValue {
       Self::Int(value) => value.checked_neg().map(Self::Int),
       Self::Float(value) => Some(Self::Float(-value)),
       Self::Uint(value) => i128::try_from(value).ok().map(|value| Self::Int(-value)),
-      Self::Bool(_) | Self::Bytes(_) => None,
+      Self::Bool(_) | Self::Raw(_) => None,
     }
   }
 }
@@ -500,7 +500,7 @@ fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
     ExprNode::Uint128(value) => Some(RangeValue::Uint(value.get())),
     ExprNode::Float4(value) => Some(RangeValue::Float(f64::from(*value))),
     ExprNode::Float8(value) => Some(RangeValue::Float(*value)),
-    ExprNode::Text(value) => Some(RangeValue::Bytes(Vec::from(value.as_bytes()))),
+    ExprNode::Text(value) => Some(RangeValue::Raw(Vec::from(value.as_bytes()))),
     // A cast is only peeled when it does not reinterpret the literal; a
     // `CAST('5' AS int8)` must keep its integer key encoding or stay unpruned.
     ExprNode::Cast { arg, to } => cast_value(literal_value(plan, *arg)?, *to),
@@ -509,8 +509,8 @@ fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
       arg,
     } => literal_value(plan, *arg)?.negate(),
     ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-      Slot::Literal(BoundValue::Text(text)) => Some(RangeValue::Bytes(Vec::from(text.as_bytes()))),
-      Slot::Literal(BoundValue::Bytea(raw)) => Some(RangeValue::Bytes(raw.clone())),
+      Slot::Literal(BoundValue::Text(text)) => Some(RangeValue::Raw(Vec::from(text.as_bytes()))),
+      Slot::Literal(BoundValue::Bytea(raw)) => Some(RangeValue::Raw(raw.clone())),
       // `numeric` and temporal bounds need their TiKV payload, so they are not
       // pruned rather than encoded incorrectly.
       Slot::Literal(BoundValue::Numeric(_)) | Slot::Literal(BoundValue::Temporal(_)) => None,
@@ -541,7 +541,7 @@ fn cast_value(value: RangeValue, to: SqlType) -> Option<RangeValue> {
     (RangeValue::Uint(value), ty) if is_int_type(ty) => {
       unsigned_fits_signed(ty, value).then_some(RangeValue::Int(value as i128))
     }
-    (RangeValue::Bytes(value), ty) if is_text_type(ty) => Some(RangeValue::Bytes(value)),
+    (RangeValue::Raw(value), ty) if is_text_type(ty) => Some(RangeValue::Raw(value)),
     (RangeValue::Int(value), SqlType::Int128) => Some(RangeValue::Int(value)),
     (RangeValue::Uint(value), SqlType::Int128) => i128::try_from(value).ok().map(RangeValue::Int),
     (RangeValue::Int(value), SqlType::Uint128) => u128::try_from(value).ok().map(RangeValue::Uint),
@@ -663,7 +663,7 @@ fn key_datum<'a>(col_ty: SqlType, value: &'a RangeValue) -> Option<KeyDatum<'a>>
     (ty, RangeValue::Float(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value)),
     (ty, RangeValue::Int(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value as f64)),
     (ty, RangeValue::Uint(value)) if is_float_type(ty) => Some(KeyDatum::Float(*value as f64)),
-    (ty, RangeValue::Bytes(value)) if is_text_type(ty) => {
+    (ty, RangeValue::Raw(value)) if is_text_type(ty) => {
       Some(KeyDatum::Bytea(Cow::Borrowed(value.as_slice())))
     }
     _ => None,

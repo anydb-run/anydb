@@ -328,7 +328,7 @@ pub(crate) fn collect_in_key(
         }
         let col_ty = plan.expr_ty(column_expr).sql_type;
         match literal_key_bytes(plan, col_ty, value) {
-          Some(bytes) => key_li.push(bytes),
+          Some(raw) => key_li.push(raw),
           None => return false,
         }
       }

@@ -1,3 +1,5 @@
+use anydb_kv::ExecNode;
+
 /// Maximum handles remembered by the streamed index dedupe window.
 ///
 /// Index entries arrive ordered by key, so a repeated handle is normally close
@@ -93,7 +95,7 @@ impl IndexSide {
     }
     let index = &self.meta;
     let (column_info_li, out_ty, primary_wire_li) =
-      index_scan_columns(table, &index.key_col_li, &self.pk_col_li)?;
+      index_scan_col_li(table, &index.key_col_li, &self.pk_col_li)?;
     self.key_cnt = index.key_col_li.len();
     self.field_li = out_ty.iter().map(|ty| field_type(*ty)).collect();
     self.out_ty = out_ty;
@@ -106,7 +108,7 @@ impl IndexSide {
       primary_wire_li,
     );
     if self.reverse
-      && let anydb_kv::ExecNode::IndexScan { desc, .. } = &mut dag.root
+      && let ExecNode::IndexScan { desc, .. } = &mut dag.root
     {
       *desc = true;
     }
@@ -117,6 +119,7 @@ impl IndexSide {
   async fn pull_dag_page<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     table: &TableMeta,
+    txn: &Rc<Mutex<SqlTxn>>,
     start_ts: u64,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<Vec<Handle>>> {
@@ -139,6 +142,16 @@ impl IndexSide {
         self.done = true;
         return Ok(None);
       };
+      // Record the table predicate epoch once when the stream opens. The
+      // index side can return no row at all, so a serializable scan that only
+      // waits for handles would never track the epoch it read.
+      {
+        let mut txn = ctx.race(txn.lock()).await?;
+        ctx
+          .race(txn.track_epoch(table.phys_table_id, table.scope_id))
+          .await?
+          .map_err(Error::Store)?;
+      }
       let page_size = u64::try_from(self.page_size.max(1)).unwrap_or(u64::MAX);
       let run = CoprRun {
         plan,
@@ -465,7 +478,11 @@ impl IndexLookUpExec {
     if !self.pending.is_empty() {
       return Ok(());
     }
-    if self.index.as_ref().is_some_and(|index| index.copr.is_some()) {
+    if self
+      .index
+      .as_ref()
+      .is_some_and(|index| index.copr.is_some())
+    {
       return self.fill_pending_dag(ctx).await;
     }
     let Some(index) = &mut self.index else {
@@ -551,13 +568,14 @@ impl IndexLookUpExec {
       let txn = ctx.race(self.txn.lock()).await?;
       txn.start_ts()
     };
+    let txn = Rc::clone(&self.txn);
     let table = self.store.meta().clone();
     let Some(index) = self.index.as_mut() else {
       return Ok(());
     };
     while self.pending.is_empty() && !index.done {
       ctx.checkpoint().await?;
-      let Some(page) = index.pull_dag_page(&table, start_ts, ctx).await? else {
+      let Some(page) = index.pull_dag_page(&table, &txn, start_ts, ctx).await? else {
         break;
       };
       self.pending.extend(page);
@@ -571,4 +589,3 @@ impl IndexLookUpExec {
     Ok(())
   }
 }
-

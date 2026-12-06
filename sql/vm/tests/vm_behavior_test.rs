@@ -7,11 +7,11 @@ use core::{
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_vm::{
-  ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
-  FetchCursorStmt, ForStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp,
-  OpenCursorStmt, RaiseLevel, RaiseStmt, Result, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock,
-  RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace, RoutineStmt,
-  RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
+  ArithOp, AssignStmt, CompareOp, DiagField, Diagnostic, Error, ExceptionHandler, ExceptionWhen,
+  ExecuteStmt, FetchCursorStmt, ForStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt,
+  LogicalOp, OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, Result, ReturnQueryStmt,
+  ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
+  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
 };
 use hio::sync::AbortSource;
 
@@ -657,14 +657,8 @@ fn get_diag_reads_the_caught_condition() {
     body_li: vec![
       RoutineStmt::GetDiag(Box::new(GetDiagStmt {
         item_li: vec![
-          (
-            anydb_sql_vm::DiagField::MessageText,
-            RoutinePlace::Variable("msg".into()),
-          ),
-          (
-            anydb_sql_vm::DiagField::SqlState,
-            RoutinePlace::Variable("state".into()),
-          ),
+          (DiagField::MessageText, RoutinePlace::Variable("msg".into())),
+          (DiagField::SqlState, RoutinePlace::Variable("state".into())),
         ],
       })),
       RoutineStmt::Execute(Box::new(ExecuteStmt {
@@ -698,7 +692,7 @@ fn get_diag_reads_the_caught_condition() {
 fn notice_level_raise_reaches_the_host() {
   let body = block(vec![RoutineStmt::Raise(Box::new(RaiseStmt {
     level: RaiseLevel::Warning,
-    format: anydb_sql_vm::RaiseFormat::Message,
+    format: RaiseFormat::Message,
     condition: None,
     message: Some(text("value % is %")),
     arg_li: vec![int(1), text("bad")],

@@ -12,13 +12,15 @@ use core::{
 };
 
 use anydb_sql_dialect::{CaseFold, LiteralEscape, QuoteStyle, SqlDialect};
+use itoa::Buffer as ItoaBuffer;
+use zmij::Buffer as ZmijBuffer;
 
 /// Stack-formatted integer backed by `itoa`.
 pub(crate) struct IntText<T: itoa::Integer>(pub T);
 
 impl<T: itoa::Integer> fmt::Display for IntText<T> {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut buffer = itoa::Buffer::new();
+    let mut buffer = ItoaBuffer::new();
     formatter.write_str(buffer.format(self.0))
   }
 }
@@ -35,7 +37,7 @@ impl fmt::Display for FloatText {
     match formatter.precision() {
       Some(precision) => write!(formatter, "{value:.precision$}"),
       None => {
-        let mut buffer = zmij::Buffer::new();
+        let mut buffer = ZmijBuffer::new();
         formatter.write_str(buffer.format_finite(value))
       }
     }
@@ -111,14 +113,14 @@ impl<D: SqlDialect> SqlWriter<D> {
   /// Appends an integer through `itoa`.
   #[inline]
   pub fn int<T: itoa::Integer>(&mut self, value: T) {
-    let mut buffer = itoa::Buffer::new();
+    let mut buffer = ItoaBuffer::new();
     self.out.push_str(buffer.format(value));
   }
 
   /// Appends a finite float through `zmij`.
   #[inline]
   pub fn float(&mut self, value: f64) {
-    let mut buffer = zmij::Buffer::new();
+    let mut buffer = ZmijBuffer::new();
     self.out.push_str(buffer.format_finite(finite(value)));
   }
 

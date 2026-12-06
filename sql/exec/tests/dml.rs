@@ -24,7 +24,7 @@ use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use anydb_sql_ir::MergeMatch;
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
+use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;

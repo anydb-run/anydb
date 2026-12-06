@@ -95,6 +95,28 @@ fn fm_sketch_estimates_ndv_from_the_rank_mask() -> TestResult {
 }
 
 #[test]
+fn fm_sketch_from_mask_ranks_the_lowest_set_bit() {
+  // Bit 0 is an observed rank, not an empty sketch: the local sketch stores
+  // the rank one past the hash's trailing zeros, so `from_mask(1)` must keep a
+  // non-zero estimate.
+  let lowest = FmSketch::from_mask(1).ndv();
+  assert!(
+    lowest >= 1,
+    "single-bit mask must estimate at least one value"
+  );
+  assert!(
+    FmSketch::from_mask(0b11).ndv() > lowest,
+    "a higher set bit must raise the estimate"
+  );
+  // Additional lower bits do not change the highest rank the mask represents.
+  assert_eq!(
+    FmSketch::from_mask(0b1010).ndv(),
+    FmSketch::from_mask(0b1010 | 0b1).ndv()
+  );
+  assert!(FmSketch::from_mask(0b1010).ndv() > lowest);
+}
+
+#[test]
 fn native_responses_merge_histograms_and_heavy_hitters() -> TestResult {
   let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], 100, vec![SqlType::Text]);
   let raw_li = vec![

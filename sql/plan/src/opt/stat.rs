@@ -283,9 +283,9 @@ impl ColumnStat {
         .histogram
         .as_ref()
         .map_or(self.ndv, |histogram| histogram.total.max(1));
-      let hits = sketch.estimate(&cms_key(value)) as f64;
-      if hits > 0.0 {
-        hits / sample_cnt as f64
+      let hit_cnt = sketch.estimate(&cms_key(value)) as f64;
+      if hit_cnt > 0.0 {
+        hit_cnt / sample_cnt as f64
       } else {
         1.0 / self.ndv.max(1) as f64
       }

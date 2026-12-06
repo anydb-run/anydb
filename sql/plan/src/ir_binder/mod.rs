@@ -232,24 +232,24 @@ fn mixed_integer_type(
   right_rank: u8,
   right_signed: bool,
 ) -> SqlType {
-  let left_bits = rank_bits(left_rank);
-  let right_bits = rank_bits(right_rank);
+  let left_bit = rank_bit(left_rank);
+  let right_bit = rank_bit(right_rank);
   if left_signed && right_signed {
-    return signed_type(left_bits.max(right_bits));
+    return signed_type(left_bit.max(right_bit));
   }
   if !left_signed && !right_signed {
-    return unsigned_type(left_bits.max(right_bits));
+    return unsigned_type(left_bit.max(right_bit));
   }
   let (signed_bits, unsigned_bits) = if left_signed {
-    (left_bits, right_bits)
+    (left_bit, right_bit)
   } else {
-    (right_bits, left_bits)
+    (right_bit, left_bit)
   };
   signed_type(signed_bits.max(unsigned_bits.saturating_add(1)))
 }
 
 /// Bit width of one integer width rank.
-const fn rank_bits(rank: u8) -> u16 {
+const fn rank_bit(rank: u8) -> u16 {
   match rank {
     1 => 8,
     2 => 16,

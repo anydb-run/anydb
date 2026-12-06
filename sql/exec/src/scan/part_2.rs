@@ -81,8 +81,14 @@ impl PointGetExec {
           else {
             continue;
           };
+          // `ctid` is one-based on both the locked and unlocked paths.
           if let Some(row) =
-            decode_and_filter_row(&decode_spec, &raw, u64::try_from(idx).unwrap_or(0), ctx)?
+            decode_and_filter_row(
+              &decode_spec,
+              &raw,
+              u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
+              ctx,
+            )?
           {
             row_li.push(row);
           }

@@ -193,7 +193,7 @@ pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
 ) -> Result<Option<(Handle, DataRow)>> {
   unique_conflict_detail(store, txn, probe, ctx)
     .await
-    .map(|found| found.map(|(handle, row, _)| (handle, row)))
+    .map(|found| found.map(|(handle, fresh, _)| (handle, fresh.row)))
 }
 
 /// Builds the index entry keys one row must lock before probing for conflicts.
@@ -227,12 +227,17 @@ pub(crate) fn unique_probe_key_li(
 }
 
 /// Finds an existing colliding row plus the colliding index's sorted key columns.
+///
+/// The row is re-read through [`fresh_row`], which locks it at the transaction
+/// `for_update_ts`. A plain snapshot read would miss a row committed after
+/// `read_ts` under `READ COMMITTED`, letting a concurrent unique insert slip
+/// through the probe.
 async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
   store: &TableStore,
   txn: &mut SqlTxn,
   probe: ConflictProbe<'_>,
   ctx: &mut ExecContext<D, P>,
-) -> Result<Option<(Handle, DataRow, Vec<ColId>)>> {
+) -> Result<Option<(Handle, FreshRow, Vec<ColId>)>> {
   let ConflictProbe {
     probe_li,
     own_handle,
@@ -270,14 +275,10 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     if Some(&decoded.handle) == own_handle {
       continue;
     }
-    if let Some(value_li) = ctx
-      .race(store.get(txn, &decoded.handle, projection))
-      .await?
-      .map_err(Error::Store)?
-    {
+    if let Some(fresh) = fresh_row(store, txn, &decoded.handle, projection, ctx).await? {
       return Ok(Some((
         decoded.handle,
-        project_row(&value_li, projection),
+        fresh,
         probe.meta.key_col_li.clone(),
       )));
     }

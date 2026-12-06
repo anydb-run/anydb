@@ -68,16 +68,24 @@ impl fmt::Display for SqlState {
 pub struct SqlClass([u8; 2]);
 
 impl SqlClass {
-  /// Builds a class from a two-character ASCII prefix.
+  /// Builds a class from a two-character ASCII prefix or a five-character
+  /// `XX000` class code.
   ///
-  /// A malformed or empty prefix becomes zero bytes, which matches no state
-  /// instead of acting as a wildcard.
+  /// `"00000"` and any other five-character code whose class prefix is
+  /// `"00"` become zero bytes, which match no state instead of acting as a
+  /// wildcard; malformed input does the same.
   pub fn new(code: &str) -> Self {
     let raw = code.as_bytes();
-    if raw.len() != 2 || !raw.is_ascii() {
+    if !raw.is_ascii() {
       return Self([0, 0]);
     }
-    Self([raw[0], raw[1]])
+    match raw {
+      [first, second] => Self([*first, *second]),
+      [first, second, b'0', b'0', b'0'] if *first != b'0' || *second != b'0' => {
+        Self([*first, *second])
+      }
+      _ => Self([0, 0]),
+    }
   }
 
   /// Whether `state` belongs to this class.
@@ -231,7 +239,18 @@ impl ExceptionWhen {
       return false;
     }
     match self {
-      Self::SqlState(expected) => *expected == state,
+      Self::SqlState(expected) => {
+        let code = expected.0;
+        // A five-character class code such as `22000` names its whole class,
+        // while `00000` is successful completion rather than a wildcard.
+        let is_class_code = code[2] == b'0' && code[3] == b'0' && code[4] == b'0';
+        let has_known_class = code[0] != b'0' || code[1] != b'0';
+        if is_class_code && has_known_class {
+          state.0[0] == code[0] && state.0[1] == code[1]
+        } else {
+          *expected == state
+        }
+      }
       Self::Class(class) => class.contains(state),
       Self::CatchAll => true,
     }

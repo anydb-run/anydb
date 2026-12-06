@@ -129,24 +129,25 @@ impl VarScope {
     }
   }
 
-  /// Declares a variable in the innermost frame.
+  /// Declares a variable in the innermost frame and returns its slot index.
   pub fn declare(
     &mut self,
     name: impl Into<LocalHipStr<'static>>,
     value: VarValue,
     constant: bool,
-  ) -> Result<()> {
+  ) -> Result<usize> {
     let name = name.into();
     let base = self.frame_base_li.last().copied().unwrap_or(0);
     if self.slot_li[base..].iter().any(|slot| slot.name == name) {
       return Err(Error::DuplicateVar(name));
     }
+    let index = self.slot_li.len();
     self.slot_li.push(VarSlot {
       name,
       value,
       constant,
     });
-    Ok(())
+    Ok(index)
   }
 
   /// Slots of the root frame, which outlive every nested block.

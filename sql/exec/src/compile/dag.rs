@@ -10,6 +10,9 @@ use anydb_sql_ir::SortDir;
 use core::ops::Range;
 
 
+/// Compiled scan executor, one-row types and logical output width.
+type CompiledScan = (DagPlan, Vec<SqlType>, usize);
+
 /// One compiled coprocessor plan plus the request options the splitter chose.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledDag {
@@ -179,7 +182,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let scan = exec_iter
       .next()
       .ok_or(Error::Invalid("pushed DAG has no scan operator"))?;
-    let (mut dag, mut row_ty) = self.compile_dag_scan(pushdown, scan, table)?;
+    let (mut dag, mut row_ty, mut logical_cnt) = self.compile_dag_scan(pushdown, scan, table)?;
     for op in exec_iter {
       let next_ty = match op {
         TiKvExec::Selection { pred_li } => {
@@ -200,6 +203,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             .map(|expr| self.plan.expr_ty(*expr).sql_type)
             .collect();
           dag = dag.with_projection(compiled_li);
+          logical_cnt = expr_li.len();
           out_ty
         }
         TiKvExec::PartialAgg {
@@ -238,6 +242,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             out_ty.push(self.plan.expr_ty(*expr).sql_type);
           }
           dag = dag.with_aggregation(group_compiled_li, agg_compiled_li, *streamed);
+          // `avg` expands to a `(count, sum)` pair on the wire, so the logical
+          // output is narrower than the wire width.
+          logical_cnt = group_by_li.len() + agg_li.len();
           out_ty
         }
         TiKvExec::TopN {
@@ -274,8 +281,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       };
       row_ty = next_ty;
     }
-    let out_cnt = u32::try_from(dag.out_col_cnt()).unwrap_or(u32::MAX);
-    if pushdown.output_offset_li.len() != out_cnt as usize {
+    // The splitter records the offsets over its logical output width. That
+    // width differs from the DAG wire width when `avg` expands to `(count,
+    // sum)` or a lookup index scan exposes only its key and handle columns
+    // before the local table projection, so compare against the logical count
+    // instead of `dag.out_col_cnt()`.
+    if pushdown.output_offset_li.len() != logical_cnt {
       return Err(Error::Invalid("pushed output offsets do not match the DAG"));
     }
     let paging_size = if CompiledDag::paging_blocked(&dag) {
@@ -286,13 +297,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     Ok(CompiledDag { plan: dag, paging_size })
   }
 
-  /// Builds the scan executor and the type of one scan row.
+  /// Builds the scan executor, the type of one scan row and the logical number
+  /// of columns the scan exposes before any local projection.
   fn compile_dag_scan(
     &self,
     pushdown: &PushdownPlan,
     scan: &TiKvExec,
     table: &TableMeta,
-  ) -> Result<(DagPlan, Vec<SqlType>)> {
+  ) -> Result<CompiledScan> {
     let node = pushdown
       .scan_plan_id
       .and_then(|id| self.plan.node(id))
@@ -316,6 +328,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         Ok((
           DagPlan::table_scan(table.phys_table_id, column_info_li),
           row_ty,
+          scan_node_col_cnt(node),
         ))
       }
       TiKvExec::IndexScan {
@@ -323,12 +336,18 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         index_id,
         primary_col_id_li,
         ..
-      } => self.compile_dag_index(table, node, *desc, *index_id, primary_col_id_li),
+      } => {
+        let (dag, row_ty) = self.compile_dag_index(table, node, *desc, *index_id, primary_col_id_li)?;
+        Ok((dag, row_ty, scan_node_col_cnt(node)))
+      }
       TiKvExec::IndexLookUp {
         index_id,
         primary_col_id_li,
         ..
-      } => self.compile_dag_index(table, node, false, *index_id, primary_col_id_li),
+      } => {
+        let (dag, row_ty) = self.compile_dag_index(table, node, false, *index_id, primary_col_id_li)?;
+        Ok((dag, row_ty, scan_node_col_cnt(node)))
+      }
       _ => Err(Error::Invalid("pushed DAG does not start with a scan")),
     }
   }
@@ -351,7 +370,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       .find(|index| index.index_id == index_id)
       .ok_or(Error::Invalid("pushed index is missing from the table"))?;
     let (column_info_li, row_ty, primary_wire_li) =
-      index_scan_columns(table, &index.key_col_li, primary_col_id_li)?;
+      index_scan_col_li(table, &index.key_col_li, primary_col_id_li)?;
     let mut dag = DagPlan::index_scan(
       table.phys_table_id,
       i64::try_from(index_id.get())
@@ -379,5 +398,18 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       .filter(|col_li| !col_li.is_empty())
       .map(<[ColId]>::to_vec)
       .ok_or(Error::Invalid("pushed scan has no columns"))
+  }
+}
+
+/// Number of logical output columns one pushed scan node exposes.
+///
+/// A lookup index scan yields the table columns named by its plan node, which
+/// can be wider than the `(key, handle)` wire columns the index DAG returns
+/// before the local table projection.
+fn scan_node_col_cnt(node: &PlanNode) -> usize {
+  match node {
+    PlanNode::Scan(scan) => scan.col_li.end.saturating_sub(scan.col_li.start) as usize,
+    PlanNode::IndexScan(scan) => scan.col_li.end.saturating_sub(scan.col_li.start) as usize,
+    _ => 0,
   }
 }

@@ -1,4 +1,6 @@
+use itoa::Buffer as ItoaBuffer;
 use prost::Message;
+use zmij::Buffer as ZmijBuffer;
 
 /// Decodes one statistics payload.
 pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
@@ -164,10 +166,7 @@ fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> An
     },
     |collector| u64::try_from(collector.count.max(0)).unwrap_or(0),
   );
-  let pk_hist = resp
-    .pk_hist
-    .as_deref()
-    .and_then(tipb_histogram_to_local);
+  let pk_hist = resp.pk_hist.as_deref().and_then(tipb_histogram_to_local);
   let column_li = plan
     .column_id_li
     .iter()
@@ -223,7 +222,11 @@ fn native_index_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeIndexResp) -> Analy
       ndv,
       histogram: (position == 0).then(|| histogram.clone()).flatten(),
       sketch: sketch.clone(),
-      mcv_li: if position == 0 { mcv_li.clone() } else { Vec::new() },
+      mcv_li: if position == 0 {
+        mcv_li.clone()
+      } else {
+        Vec::new()
+      },
     })
     .collect();
   AnalyzeResp {
@@ -352,9 +355,7 @@ fn tipb_datum(raw: &[u8]) -> Option<TipbDatum<'_>> {
         let bytes = raw.get(pos..pos.checked_add(8)?)?;
         pos += 8;
         if field == 5 {
-          value = Some(TipbDatum::Float(f64::from_le_bytes(
-            bytes.try_into().ok()?,
-          )));
+          value = Some(TipbDatum::Float(f64::from_le_bytes(bytes.try_into().ok()?)));
         }
       }
       2 => {
@@ -411,9 +412,9 @@ fn tipb_datum_f64(raw: &[u8]) -> Option<f64> {
 /// Textual rendering of one protobuf `tipb.Datum` heavy hitter.
 fn tipb_datum_text(raw: &[u8]) -> String {
   match tipb_datum(raw) {
-    Some(TipbDatum::Int(value)) => itoa::Buffer::new().format(value).to_owned(),
-    Some(TipbDatum::Uint(value)) => itoa::Buffer::new().format(value).to_owned(),
-    Some(TipbDatum::Float(value)) => zmij::Buffer::new().format(value).to_owned(),
+    Some(TipbDatum::Int(value)) => ItoaBuffer::new().format(value).to_owned(),
+    Some(TipbDatum::Uint(value)) => ItoaBuffer::new().format(value).to_owned(),
+    Some(TipbDatum::Float(value)) => ZmijBuffer::new().format(value).to_owned(),
     Some(TipbDatum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
     None => String::new(),
   }

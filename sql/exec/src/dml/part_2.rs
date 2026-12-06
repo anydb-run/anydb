@@ -314,7 +314,7 @@ impl InsertExec {
       }
       return Ok(Some((handle.clone(), fresh)));
     }
-    let Some((found_handle, _, mut key_col_li)) = unique_conflict_detail(
+    let Some((found_handle, fresh, mut key_col_li)) = unique_conflict_detail(
       &self.store,
       &mut txn,
       ConflictProbe {
@@ -336,9 +336,6 @@ impl InsertExec {
         return Err(Error::DuplicateKey);
       }
     }
-    let fresh = fresh_row(&self.store, &mut txn, &found_handle, &projection, ctx)
-      .await?
-      .ok_or(Error::Invalid("conflicting row disappeared after locking"))?;
     Ok(Some((found_handle, fresh)))
   }
 

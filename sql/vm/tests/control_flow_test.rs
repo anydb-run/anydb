@@ -723,3 +723,54 @@ fn execute_into_without_a_row_assigns_null() {
   assert!(!vm.found());
   assert!(vm.host().closed_li.contains(&"SELECT missing".to_owned()));
 }
+
+#[test]
+fn five_character_class_code_matches_its_class() {
+  let body = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("22P02", "invalid text representation"),
+    )))],
+    handler_li: vec![ExceptionHandler {
+      kind: HandlerKind::Exit,
+      when: ExceptionWhen::SqlState(SqlState::new("22000")),
+      body: Box::new(block(vec![exec("caught")])),
+    }],
+  };
+  let mut vm = RoutineVm::new(DemoHost::default());
+  block_on(vm.run(&body)).expect("class code catches its own class");
+  assert_eq!(vm.host().count("caught"), 1);
+  assert!(ExceptionWhen::Class(SqlClass::new("22000")).matches(SqlState::new("22P02")));
+  assert!(!ExceptionWhen::Class(SqlClass::new("22000")).matches(SqlState::new("23505")));
+}
+
+#[test]
+fn successful_completion_is_not_a_wildcard() {
+  let raised = SqlState::new("22012");
+  assert!(!ExceptionWhen::Class(SqlClass::new("00000")).matches(raised));
+  assert!(!ExceptionWhen::SqlState(SqlState::new("00000")).matches(raised));
+  assert!(ExceptionWhen::SqlState(SqlState::new("00000")).matches(SqlState::new("00000")));
+}
+
+#[test]
+fn fatal_condition_stays_uncatchable_through_class_code() {
+  let cancelled = SqlState::new("57014");
+  assert!(!ExceptionWhen::SqlState(SqlState::new("57000")).matches(cancelled));
+  assert!(!ExceptionWhen::Class(SqlClass::new("57000")).matches(cancelled));
+  let body = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+      Diagnostic::new("57014", "canceling statement due to user request"),
+    )))],
+    handler_li: vec![ExceptionHandler {
+      kind: HandlerKind::Exit,
+      when: ExceptionWhen::SqlState(SqlState::new("57000")),
+      body: Box::new(block(vec![exec("swallowed")])),
+    }],
+  };
+  let mut vm = RoutineVm::new(DemoHost::default());
+  assert!(matches!(block_on(vm.run(&body)), Err(Error::Raised(_))));
+  assert_eq!(vm.host().count("swallowed"), 0);
+}

@@ -61,8 +61,8 @@ pub fn schema_signature(table: &TableSnapshot) -> u64 {
     for col in &index.include_col_li {
       hasher.write_u32(col.get());
     }
-    hash_opt_bytes(&mut hasher, index.expr_raw.as_deref());
-    hash_opt_bytes(&mut hasher, index.pred_raw.as_deref());
+    hash_opt_raw(&mut hasher, index.expr_raw.as_deref());
+    hash_opt_raw(&mut hasher, index.pred_raw.as_deref());
   }
   for policy in &table.policy_li {
     hasher.write_u64(policy.table_id.get());
@@ -122,7 +122,7 @@ fn hash_opt_u32(hasher: &mut IHasher, value: Option<u32>) {
   }
 }
 
-fn hash_opt_bytes(hasher: &mut IHasher, value: Option<&[u8]>) {
+fn hash_opt_raw(hasher: &mut IHasher, value: Option<&[u8]>) {
   match value {
     Some(value) => {
       hasher.write_u8(1);

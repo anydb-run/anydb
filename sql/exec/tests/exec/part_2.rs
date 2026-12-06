@@ -1,3 +1,5 @@
+use anydb_plan::SystemColumn;
+
 #[test]
 fn pk_lookup_join_exec_handles_single_null_swap_and_residuals() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -307,8 +309,8 @@ fn blob_response(cell_li: &[Vec<u8>]) -> tipb::SelectResponse {
 fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
   let uuid_text = "550e8400-e29b-41d4-a716-446655440000";
   let uuid_raw = [
-    0x55_u8, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-    0x00, 0x00,
+    0x55_u8, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+    0x00,
   ];
   let jsonb_bin = JsonbDoc::from_json_str("{\"a\":1}").expect("jsonb");
   // `inet` travels as `TP_BLOB`; `SqlType::Inet` alone maps to a text field.
@@ -329,7 +331,11 @@ fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
       SqlType::Jsonb,
       SqlType::Jsonb,
       b"{\"b\":[1,2]}".to_vec(),
-      OwnedDatum::Jsonb(JsonbDoc::from_json_str("{\"b\":[1,2]}").expect("jsonb").into_bytes()),
+      OwnedDatum::Jsonb(
+        JsonbDoc::from_json_str("{\"b\":[1,2]}")
+          .expect("jsonb")
+          .into_bytes(),
+      ),
     ),
     (
       SqlType::Json,
@@ -378,11 +384,7 @@ fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
     cell_li.push(cell);
     expect_li.push(expect);
   }
-  let row_li = decode_response(
-    &blob_response(&cell_li).encode_to_vec(),
-    &field_li,
-    &ty_li,
-  )?;
+  let row_li = decode_response(&blob_response(&cell_li).encode_to_vec(), &field_li, &ty_li)?;
   assert_eq!(row_li, vec![expect_li]);
   Ok(())
 }
@@ -431,11 +433,7 @@ fn select_response_keeps_undecodable_blob_payloads() -> TestResult {
     cell_li.push(cell);
     expect_li.push(expect);
   }
-  let row_li = decode_response(
-    &blob_response(&cell_li).encode_to_vec(),
-    &field_li,
-    &ty_li,
-  )?;
+  let row_li = decode_response(&blob_response(&cell_li).encode_to_vec(), &field_li, &ty_li)?;
   assert_eq!(row_li, vec![expect_li]);
 
   // An invalid JSONB payload is a storage/protocol fault, not SQL `NULL`: it
@@ -495,8 +493,8 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let uuid_raw = [
-      0x55_u8, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-      0x00, 0x00,
+      0x55_u8, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+      0x00,
     ];
     let jsonb = JsonbDoc::from_json_str("{\"k\":[1]}").expect("jsonb");
     cluster.seed_table(
@@ -533,7 +531,11 @@ fn tikv_dag_decodes_blob_cells_by_target_type() -> TestResult {
     assert_eq!(
       row_li,
       vec![vec![
-        OwnedDatum::Uuid("550e8400-e29b-41d4-a716-446655440000".parse().expect("uuid")),
+        OwnedDatum::Uuid(
+          "550e8400-e29b-41d4-a716-446655440000"
+            .parse()
+            .expect("uuid")
+        ),
         OwnedDatum::Jsonb(jsonb.into_bytes()),
         OwnedDatum::Text("{\"j\":0}".into()),
         OwnedDatum::Inet("10.0.0.0/8".parse().expect("inet")),
@@ -668,11 +670,14 @@ fn table_scan_ctid_never_restarts_at_a_page_boundary() -> TestResult {
       vec![ColId::new(1)],
       vec![SqlType::Int8, SqlType::Text],
     )
-    .with_sys_col_li(vec![anydb_plan::SystemColumn::Ctid]);
+    .with_sys_col_li(vec![SystemColumn::Ctid]);
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), row_cnt);
-    assert_eq!(row_li[DEFAULT_CHUNK_ROW_CNT - 1][1], OwnedDatum::Text("(0,1024)".into()));
+    assert_eq!(
+      row_li[DEFAULT_CHUNK_ROW_CNT - 1][1],
+      OwnedDatum::Text("(0,1024)".into())
+    );
     assert_eq!(
       row_li[DEFAULT_CHUNK_ROW_CNT][1],
       OwnedDatum::Text("(0,1025)".into())
@@ -681,6 +686,41 @@ fn table_scan_ctid_never_restarts_at_a_page_boundary() -> TestResult {
       row_li[row_cnt - 1][1],
       OwnedDatum::Text(format!("(0,{row_cnt})").into())
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn locked_point_get_reports_the_same_one_based_ctid() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(7),
+      &[
+        (ColId::new(1), OwnedDatum::Int8(7)),
+        (ColId::new(2), OwnedDatum::Text("x".into())),
+      ],
+    )?;
+    let txn = Rc::new(Mutex::new(txn));
+    // `SKIP LOCKED` decodes the row through the locked path.
+    let exec = PointGetExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      txn,
+      vec![Handle::Int(7)],
+      vec![ColId::new(1)],
+      vec![SqlType::Int8, SqlType::Text],
+    )
+    .with_sys_col_li(vec![SystemColumn::Ctid])
+    .with_lock(LockStrength::Update, LockWait::SkipLocked);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Point(exec)));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0][1], OwnedDatum::Text("(0,1)".into()));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

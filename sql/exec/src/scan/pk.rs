@@ -294,18 +294,18 @@ pub(crate) fn column_info_of(
 }
 
 /// Wire columns, row types and handle identifiers of one pushed index scan.
-pub(crate) type IndexScanColumns = (Vec<ColumnInfo>, Vec<SqlType>, Vec<i64>);
+pub(crate) type IndexScanColLi = (Vec<ColumnInfo>, Vec<SqlType>, Vec<i64>);
 
 /// Wire columns, row types and handle identifiers of one pushed index scan.
 ///
 /// A signed integer primary key is not stored in a secondary index entry, so
 /// TiKV exposes it through the synthetic column `-1` and expects no
 /// `primary_column_ids` list; every other key appends its real handle columns.
-pub(crate) fn index_scan_columns(
+pub(crate) fn index_scan_col_li(
   table: &TableMeta,
   key_col_li: &[ColId],
   primary_col_id_li: &[ColId],
-) -> Result<IndexScanColumns> {
+) -> Result<IndexScanColLi> {
   let mut column_info_li = Vec::with_capacity(key_col_li.len() + primary_col_id_li.len());
   let mut row_ty = Vec::with_capacity(key_col_li.len() + primary_col_id_li.len());
   for col in key_col_li {

@@ -1,6 +1,8 @@
 //! Binder semantics: folding, symmetric BETWEEN, limit scope and types.
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{
+  DatabaseId, EngineKind, Error as BaseError, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
@@ -8,10 +10,14 @@ use anydb_plan::{
   opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter, scope_range},
   test_support::{SharedTableSpec, shared_table},
 };
-use anydb_sql_dialect::{MariaDbDialect, PgDialect, SqlDialect, SysViewProviderSpi};
+use anydb_sql_dialect::{
+  CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
+  MariaDbDialect, NamespaceModel, OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SqlDialect,
+  SysViewProviderSpi, TriggerOrder, TxnDdlMode,
+};
 use anydb_sql_ir::{
-  BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, NullOrder, ObjectName, OrderByItem,
-  QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
+  BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, JoinCondition, JoinKind, NullOrder,
+  ObjectName, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir,
 };
 use hipstr::LocalHipStr;
 
@@ -389,4 +395,99 @@ fn non_postgres_system_schema_routes_to_the_provider() {
     .expect("system view scan");
   assert_eq!(scan.view_id, 42);
   assert_eq!(scan.db_filter, None, "tenant-wide views span databases");
+}
+
+/// MariaDB policy with case-insensitive relation names.
+///
+/// No shipped dialect pairs a case-preserving fold with case-insensitive
+/// table lookup, so this marker supplies that combination for binding checks.
+struct CaseInsensitiveTableDialect;
+
+impl SqlDialect for CaseInsensitiveTableDialect {
+  const KIND: EngineKind = MariaDbDialect::KIND;
+  const QUOTE_STYLE: QuoteStyle = MariaDbDialect::QUOTE_STYLE;
+  const UNQUOTED_FOLD: CaseFold = MariaDbDialect::UNQUOTED_FOLD;
+  const TABLE_CASE_SENSITIVE: bool = false;
+  const COLUMN_CASE_SENSITIVE: bool = MariaDbDialect::COLUMN_CASE_SENSITIVE;
+  const EMPTY_STR_IS_NULL: bool = MariaDbDialect::EMPTY_STR_IS_NULL;
+  const CONCAT_NULL_PROPAGATES: bool = MariaDbDialect::CONCAT_NULL_PROPAGATES;
+  const CONCAT_FN_NULL_PROPAGATES: bool = MariaDbDialect::CONCAT_FN_NULL_PROPAGATES;
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str] = MariaDbDialect::IMPLICIT_SYS_COL_LI;
+  const LITERAL_ESCAPE: LiteralEscape = MariaDbDialect::LITERAL_ESCAPE;
+  const INT_AS_BOOL: bool = MariaDbDialect::INT_AS_BOOL;
+  const AVG_INT_SCALE: u8 = MariaDbDialect::AVG_INT_SCALE;
+  const BOOL_TEXT: (&'static str, &'static str) = MariaDbDialect::BOOL_TEXT;
+  const FLOAT_NAN_HIGH: bool = MariaDbDialect::FLOAT_NAN_HIGH;
+  const TRIGGER_ORDER: TriggerOrder = MariaDbDialect::TRIGGER_ORDER;
+  const ASC_DEFAULT_NULL: DefaultNullOrder = MariaDbDialect::ASC_DEFAULT_NULL;
+  const DESC_DEFAULT_NULL: DefaultNullOrder = MariaDbDialect::DESC_DEFAULT_NULL;
+  const NAMESPACE_MODEL: NamespaceModel = MariaDbDialect::NAMESPACE_MODEL;
+  const TXN_DDL_MODE: TxnDdlMode = MariaDbDialect::TXN_DDL_MODE;
+  const DIV_BY_ZERO: DivByZeroMode = MariaDbDialect::DIV_BY_ZERO;
+  const OVERFLOW_MODE: OverflowMode = MariaDbDialect::OVERFLOW_MODE;
+  const DML_OVERFLOW_MODE: DmlCoercion = MariaDbDialect::DML_OVERFLOW_MODE;
+
+  fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
+    MariaDbDialect::tikv_pushdown_safe(feature)
+  }
+
+  fn map_error(err: &BaseError) -> DialectDiag {
+    MariaDbDialect::map_error(err)
+  }
+}
+
+fn output_name_li(plan: &PlanIr) -> Vec<&str> {
+  let plan = plan.as_ref();
+  (0..plan.output_li.len())
+    .filter_map(|index| plan.output_name(index))
+    .collect()
+}
+
+#[test]
+fn using_join_hides_right_column_under_case_insensitive_columns() {
+  let fixture = Fixture::new();
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![item(IrExpr::Star)],
+      from_li: vec![FromItem::Join {
+        kind: JoinKind::Inner,
+        left: Box::new(FromItem::Table {
+          name: ObjectName::simple("t"),
+          alias: None,
+        }),
+        right: Box::new(FromItem::Table {
+          name: ObjectName::simple("np"),
+          alias: None,
+        }),
+        condition: JoinCondition::Using(vec![Ident::new("ID")]),
+      }],
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
+  }));
+  // `USING (ID)` folds to `ID` while the right column is stored as `id`; the
+  // case-insensitive column rule must still hide the right copy from `*`.
+  let plan = bind::<MariaDbDialect>(&fixture, "public", &stmt).expect("bind");
+  assert_eq!(output_name_li(&plan), ["ID", "name"]);
+}
+
+#[test]
+fn qualified_star_matches_alias_under_case_insensitive_tables() {
+  let fixture = Fixture::new();
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![item(IrExpr::QualifiedStar {
+        qualifier_li: vec![Ident::new("t")],
+      })],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("t"),
+        alias: Some(Ident::new("T")),
+      }],
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
+  }));
+  // `t.*` must match the alias `T` because relation lookup ignores case.
+  let plan = bind::<CaseInsensitiveTableDialect>(&fixture, "public", &stmt).expect("bind");
+  assert_eq!(output_name_li(&plan), ["ID", "name"]);
 }

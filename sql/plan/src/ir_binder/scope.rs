@@ -235,7 +235,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         // `USING` merges equal key columns: the right copies stay reachable by
         // qualification but disappear from unqualified lookup and `*`.
         for col in &mut right_scope.col_li {
-          if using_li.iter().any(|ident| fold::<D>(ident) == col.name) {
+          if using_li
+            .iter()
+            .any(|ident| ident_eq(D::COLUMN_CASE_SENSITIVE, &fold::<D>(ident), &col.name))
+          {
             col.hidden = true;
             col.star_hidden = true;
           }
@@ -349,11 +352,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             .last()
             .map(|ident| fold::<D>(ident))
             .unwrap_or_default();
-          for col in scope
-            .col_li
-            .iter()
-            .filter(|col| !col.hidden && !col.star_hidden && col.alias == qualifier)
-          {
+          for col in scope.col_li.iter().filter(|col| {
+            !col.hidden
+              && !col.star_hidden
+              && ident_eq(D::TABLE_CASE_SENSITIVE, &col.alias, &qualifier)
+          }) {
             let expr = self.plan.push_expr(
               ExprNode::Column(col.slot),
               ExprTy {

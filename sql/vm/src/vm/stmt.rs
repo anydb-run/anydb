@@ -94,7 +94,10 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       Some(expr) => VarValue::Scalar(self.eval_value(expr).await?),
       None => VarValue::Scalar(OwnedDatum::Null),
     };
-    self.scope.declare(decl.name.clone(), value, decl.constant)
+    self
+      .scope
+      .declare(decl.name.clone(), value, decl.constant)
+      .map(|_| ())
   }
 
   async fn exec_stmt<'a>(
@@ -482,9 +485,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
                 VarValue::Scalar(OwnedDatum::Null),
                 false,
               )
-              .map(|()| {
-                state.slot = self.scope.slot_of(state.var).unwrap_or(0);
-              });
+              .map(|slot| state.slot = slot);
           }
           if state.finished {
             finish = true;

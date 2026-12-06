@@ -168,9 +168,9 @@ impl RoleContext {
 
 /// Resolves a possibly default sort direction and null placement for `D`.
 #[inline]
-pub const fn resolve_null_order<D: SqlDialect>(dir: SortDir, nulls: NullOrder) -> NullOrder {
-  if !matches!(nulls, NullOrder::Default) {
-    return nulls;
+pub const fn resolve_null_order<D: SqlDialect>(dir: SortDir, null_order: NullOrder) -> NullOrder {
+  if !matches!(null_order, NullOrder::Default) {
+    return null_order;
   }
   let order = match dir {
     SortDir::Desc => D::DESC_DEFAULT_NULL,

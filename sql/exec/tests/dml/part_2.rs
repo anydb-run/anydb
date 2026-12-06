@@ -197,6 +197,61 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
   Ok(())
 }
 
+#[test]
+fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cfg = SqlTxnCfg::new()
+      .pessimistic()
+      .with_isolation(IsolationLevel::ReadCommitted);
+    let mut reader = begin(&cluster, cfg).await?;
+    // Pin the statement snapshot before the competing insert commits, so a
+    // snapshot probe would miss the row a lock at `for_update_ts` recovers.
+    reader.begin_stmt_snapshot().await?;
+
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    TableStore::new(meta_with_unique(), ColId::new(1))?.insert(
+      &mut writer,
+      &Handle::Int(1),
+      &[
+        (ColId::new(1), int(1)),
+        (ColId::new(2), text("x")),
+        (ColId::new(3), int(0)),
+      ],
+    )?;
+    writer.commit().await?;
+
+    let txn = Rc::new(Mutex::new(reader));
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(2), text("x")]],
+    )));
+    let mut exec = PhysExec::Insert(
+      InsertExec::new(
+        TableStore::new(meta_with_unique(), ColId::new(1))?,
+        Rc::clone(&txn),
+        input,
+        insert_cfg(Vec::new()),
+      )?
+      .with_conflict(ConflictSpec {
+        action: ConflictActionSpec::Nothing,
+        using_filter: None,
+        check: None,
+      }),
+    );
+    let chunk = exec
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
+      .await?;
+    assert!(chunk.is_none(), "the late commit must be absorbed");
+    // Absorbing the conflict leaves no buffered insert; a missed conflict
+    // would stage a second `x` entry and fail the commit's unique assertion.
+    txn.lock().await.commit().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 fn meta_from(_id: i64) -> TableMeta {
   let mut index = IndexMeta::new(
     IndexId::new(1),

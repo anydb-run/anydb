@@ -9,10 +9,13 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
-use anydb_exec::{ExecContext, IndexLookUpExec, NoSysViewProvider, PhysExec, Result as ExecResult};
+use anydb_exec::{
+  ExecContext, IndexLookUpExec, NoSysViewProvider, PhysExec, Result as ExecResult, ScanExec,
+};
+use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::{CoprClient, CoprRow, CoprValue, ExecNode, KvBackend, MockCluster, MockTiKvClient};
 use anydb_sql_dialect::PgDialect;
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
+use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -62,6 +65,20 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new()).await?)
+}
+
+async fn begin_cfg(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn error::Error>> {
+  let codec = cluster.codec("anydb")?;
+  Ok(SqlTxn::begin_mock(cluster.clone(), codec, cfg).await?)
+}
+
+/// Table meta with one extra non-indexed column.
+fn wide_table_meta(pk_col_li: Vec<ColId>) -> TableMeta {
+  let mut meta = table_meta(pk_col_li, None);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(3), "age", SqlType::Int8));
+  meta
 }
 
 fn copr(cluster: &MockCluster) -> CoprResult {
@@ -200,7 +217,7 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     for (id, name) in [(1_i64, "a"), (2, "b")] {
       store.insert(
         &mut txn,
-        &anydb_index::Handle::Int(id),
+        &Handle::Int(id),
         &[
           (ColId::new(1), OwnedDatum::Int8(id)),
           (ColId::new(2), OwnedDatum::Text(name.into())),
@@ -213,7 +230,7 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     // clip regions against the requested index range.
     let table = table_meta(vec![ColId::new(1)], None);
     let index = table.index_li[0].clone();
-    let spec = anydb_index::IndexSpec::from_meta(
+    let spec = IndexSpec::from_meta(
       table.tenant_id,
       table.phys_table_id,
       table.scope_id,
@@ -223,11 +240,11 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     )?;
     let mut row_li = Vec::new();
     for (id, name) in [(1_i64, "a"), (2, "b")] {
-      let index_row = anydb_index::Row::new()
+      let index_row = Row::new()
         .with_field(ColId::new(1), OwnedDatum::Int8(id))
         .with_field(ColId::new(2), OwnedDatum::Text(name.into()));
       let entry = spec
-        .entry(&index_row, &anydb_index::Handle::Int(id))?
+        .entry(&index_row, &Handle::Int(id))?
         .ok_or("missing index entry")?;
       row_li.push(CoprRow::new(
         entry.key,
@@ -237,7 +254,7 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     cluster.seed_table(1024, row_li);
     let txn = Rc::new(Mutex::new(txn));
     let exec = lookup(store, txn, &cluster)?;
-    let mut exec = PhysExec::Scan(Box::new(anydb_exec::ScanExec::IndexLookUp(exec)));
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
     let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -246,6 +263,117 @@ fn pushed_index_scan_feeds_the_handle_lookup() -> TestResult {
     assert_eq!(row_li.len(), 2);
     assert_eq!(row_li[0][0], OwnedDatum::Text("a".into()));
     assert_eq!(row_li[1][0], OwnedDatum::Text("b".into()));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster).await?;
+    let store = TableStore::new(wide_table_meta(vec![ColId::new(1)]), ColId::new(1))?;
+    for (id, name, age) in [(1_i64, "a", 10_i64), (2, "b", 20)] {
+      store.insert(
+        &mut txn,
+        &Handle::Int(id),
+        &[
+          (ColId::new(1), OwnedDatum::Int8(id)),
+          (ColId::new(2), OwnedDatum::Text(name.into())),
+          (ColId::new(3), OwnedDatum::Int8(age)),
+        ],
+      )?;
+    }
+    // The DAG index side emits only `(index key, handle)`; the projected
+    // column is fetched from the base table in the second stage.
+    let table = wide_table_meta(vec![ColId::new(1)]);
+    let index = table.index_li[0].clone();
+    let spec = IndexSpec::from_meta(
+      table.tenant_id,
+      table.phys_table_id,
+      table.scope_id,
+      &index,
+      None,
+      None,
+    )?;
+    let mut row_li = Vec::new();
+    for (id, name) in [(1_i64, "a"), (2, "b")] {
+      let index_row = Row::new()
+        .with_field(ColId::new(1), OwnedDatum::Int8(id))
+        .with_field(ColId::new(2), OwnedDatum::Text(name.into()));
+      let entry = spec
+        .entry(&index_row, &Handle::Int(id))?
+        .ok_or("missing index entry")?;
+      row_li.push(CoprRow::new(
+        entry.key,
+        vec![CoprValue::Text(name.into()), CoprValue::Int(id)],
+      ));
+    }
+    cluster.seed_table(1024, row_li);
+    let txn = Rc::new(Mutex::new(txn));
+    let exec = IndexLookUpExec::from_index(
+      TableStore::new(wide_table_meta(vec![ColId::new(1)]), ColId::new(1))?,
+      txn,
+      index,
+      vec![ColId::new(3)],
+      vec![SqlType::Int8],
+    )?
+    .with_copr(copr(&cluster)?);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    let mut row_li = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      row_li.extend(chunk.into_row_li());
+    }
+    assert_eq!(row_li.len(), 2);
+    assert_eq!(row_li[0][0], OwnedDatum::Int8(10));
+    assert_eq!(row_li[1][0], OwnedDatum::Int8(20));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn empty_serializable_dag_lookup_tracks_the_table_epoch() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let serial = || {
+      SqlTxnCfg::new()
+        .optimistic()
+        .with_isolation(IsolationLevel::Serializable)
+    };
+    let reader = begin_cfg(&cluster, serial()).await?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let txn = Rc::new(Mutex::new(reader));
+    let exec = lookup(store, Rc::clone(&txn), &cluster)?;
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty());
+    // The index side is empty, so only opening the stream can record the
+    // predicate epoch the serializable scan depends on.
+    assert!(exec.next_chunk(&mut ctx).await?.is_none());
+
+    let mut writer = begin_cfg(&cluster, serial()).await?;
+    TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?.insert(
+      &mut writer,
+      &Handle::Int(1),
+      &[
+        (ColId::new(1), OwnedDatum::Int8(1)),
+        (ColId::new(2), OwnedDatum::Text("x".into())),
+      ],
+    )?;
+    writer.commit().await?;
+
+    let err = txn
+      .lock()
+      .await
+      .commit()
+      .await
+      .err()
+      .ok_or("expected a predicate conflict")?;
+    assert_eq!(err.sqlstate(), "40001");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
