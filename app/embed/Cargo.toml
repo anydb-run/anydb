@@ -37,9 +37,19 @@ pg = [
   "dep:anydb_pg_server",
   "dep:anydb_sql_dialect",
   "dep:anydb_sql_ir",
-  "dep:anydb_sql_vm",
   "dep:anydb_plugin",
-  "dep:anydb_plugin_spi"
+  "dep:anydb_plugin_spi",
+  "dep:anydb_expr",
+  "dep:anydb_fts_core",
+  "dep:anydb_index",
+  "dep:anydb_kv_proto",
+  "dep:anydb_tuple",
+  "dep:hio",
+  "dep:hipstr",
+  "dep:ihash",
+  "dep:itoa",
+  "dep:log",
+  "dep:zmij"
 ]
 mariadb = []
 oracle = []
@@ -69,7 +79,7 @@ hstore = ["anydb_plugin?/hstore"]
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
-hio = { workspace = true, default-features = false, features = [
+hio = { workspace = true, default-features = false, optional = true, features = [
   "chan",
   "fs",
   "sync",
@@ -77,27 +87,26 @@ hio = { workspace = true, default-features = false, features = [
 ] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
-hio_trait.workspace = true
-hipstr = "0.8.2"
-ihash = "0.2.5"
-itoa = "1.0.19"
-log = "0.4.35"
-zmij = "1.0.23"
+hipstr = { version = "0.8.2", optional = true }
+ihash = { version = "0.2.5", optional = true }
+itoa = { version = "1.0.19", optional = true }
+log = { version = "0.4.35", optional = true }
+zmij = { version = "1.0.23", optional = true }
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_tuple.workspace = true
+anydb_tuple = { workspace = true, optional = true }
 anydb_cdc = { workspace = true, optional = true }
 anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec = { workspace = true, optional = true }
-anydb_expr.workspace = true
+anydb_expr = { workspace = true, optional = true }
 anydb_fts = { workspace = true, optional = true }
-anydb_fts_core.workspace = true
+anydb_fts_core = { workspace = true, optional = true }
 anydb_gen = { workspace = true, optional = true }
-anydb_index.workspace = true
+anydb_index = { workspace = true, optional = true }
 anydb_kv.workspace = true
-anydb_kv_proto.workspace = true
+anydb_kv_proto = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
@@ -107,7 +116,6 @@ anydb_pg_binder = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }
 anydb_sql_dialect = { workspace = true, optional = true }
 anydb_sql_ir = { workspace = true, optional = true }
-anydb_sql_vm = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
 anydb_pg_repl = { workspace = true, optional = true }
 anydb_plan = { workspace = true, optional = true }
@@ -122,11 +130,8 @@ anydb_usage.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
-anydb_fts_core.workspace = true
-ctor = "1.0.14"
+anydb_sql_vm.workspace = true
 hio = { workspace = true, features = ["mock"] }
-hio_mock.workspace = true
-log_init = "0.1.40"
 
 # The embedded engine surface only exists behind the PostgreSQL feature, so the
 # integration suites that drive it must not build under mariadb/oracle/valkey.

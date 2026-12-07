@@ -32,8 +32,8 @@ use topology::{
   CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
 };
 pub use topology::{
-  CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_plugins,
-  run_topology_with_plugins_and_usage,
+  CoreBoot, CoreRole, CoreSpec, InvalidationRx, run_topology, run_topology_with_plugin_set,
+  run_topology_with_plugin_set_and_usage,
 };
 
 use crate::{
@@ -199,7 +199,7 @@ impl AnyDbBuilder {
 
   /// Controls whether feature-enabled built-in extensions (`pg_trgm`, `pgvector`, etc.) are included.
   #[must_use]
-  pub fn with_default_builtins(mut self, enabled: bool) -> Self {
+  pub fn with_default_builtin_li(mut self, enabled: bool) -> Self {
     if enabled {
       self.plugin_set = anydb_plugin::builtin_plugin_set();
     } else {
@@ -283,7 +283,7 @@ impl AnyDbBuilder {
   ///
   /// Returns a configuration, topology, catalog, plugin or watcher failure.
   pub async fn build(self) -> Result<AnyDbInstance> {
-    AnyDbInstance::build_with_plugins(self.cfg, &self.plugin_set).await
+    AnyDbInstance::build_with_plugin_set(self.cfg, &self.plugin_set).await
   }
 }
 
@@ -306,7 +306,7 @@ impl AnyDbInstance {
   }
 
   /// Boots an embedded instance applying `plugin_set` during engine initialization.
-  async fn build_with_plugins(cfg: AnyDbConfig, plugin_set: &PluginSet) -> Result<Self> {
+  async fn build_with_plugin_set(cfg: AnyDbConfig, plugin_set: &PluginSet) -> Result<Self> {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;

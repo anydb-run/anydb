@@ -28,7 +28,7 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
   ColId, DatabaseId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TenantId,
-  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, UsageSlice, now_us,
+  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice, now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
@@ -2858,9 +2858,11 @@ impl EmbedSqlSession {
           })?;
         let record = SnapshotRecord::decode(&raw)
           .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
-        if record.db_id != self.auth.db_id.get()
-          || !record.is_live(u64::try_from(now_us()).unwrap_or(0))
-        {
+        // `SnapshotRecord.ttl_ms` is stored in PD TSO physical milliseconds, so
+        // the liveness check must read the same clock: the active TSO source is
+        // the mock cluster in tests and PD in a real deployment.
+        let now_ms = Tso::new(self.engine.tso.tso().await.map_err(store_diag)?).physical_ms();
+        if record.db_id != self.auth.db_id.get() || !record.is_live(now_ms) {
           return Err(pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             format!("invalid snapshot identifier \"{snap_name}\""),

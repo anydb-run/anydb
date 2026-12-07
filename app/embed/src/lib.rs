@@ -63,7 +63,7 @@ pub use error::{Error, Result};
 #[cfg(feature = "pg")]
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, WorkerReq, own_output,
-  run_topology, run_topology_with_plugins, run_topology_with_plugins_and_usage,
+  run_topology, run_topology_with_plugin_set, run_topology_with_plugin_set_and_usage,
 };
 pub use metric::RuntimeMetric;
 #[cfg(feature = "mariadb")]

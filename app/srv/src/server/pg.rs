@@ -279,7 +279,7 @@ pub(crate) fn topology_until_with_plugin_set(
   let _ = usage_recv_tx.try_send(usage_receiver);
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
-  let boot_li = anydb::run_topology_with_plugins_and_usage(
+  let boot_li = anydb::run_topology_with_plugin_set_and_usage(
     engine_cfg,
     plugin_set,
     &infra_stop_rx,

@@ -157,7 +157,7 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let plugins = anydb_plugin::builtin_plugin_set();
-  run_topology_with_plugins(cfg, &plugins, stop, source, worker)
+  run_topology_with_plugin_set(cfg, &plugins, stop, source, worker)
 }
 
 /// Runs the `worker_core_cnt + 1` pinned topology applying `plugin_set` to every SQL worker core.
@@ -165,7 +165,7 @@ where
 /// # Errors
 ///
 /// Returns a configuration, topology, engine, watcher or worker failure.
-pub fn run_topology_with_plugins<W, Fut>(
+pub fn run_topology_with_plugin_set<W, Fut>(
   cfg: AnyDbConfig,
   plugin_set: &PluginSet,
   stop: &StopRx,
@@ -176,7 +176,7 @@ where
   W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  run_topology_with_plugins_and_usage(cfg, plugin_set, stop, source, None, worker)
+  run_topology_with_plugin_set_and_usage(cfg, plugin_set, stop, source, None, worker)
 }
 
 /// Runs the pinned topology and mirrors every usage slice to `usage_mirror`.
@@ -184,7 +184,7 @@ where
 /// # Errors
 ///
 /// Returns a configuration, topology, engine, watcher or worker failure.
-pub fn run_topology_with_plugins_and_usage<W, Fut>(
+pub fn run_topology_with_plugin_set_and_usage<W, Fut>(
   cfg: AnyDbConfig,
   plugin_set: &PluginSet,
   stop: &StopRx,
