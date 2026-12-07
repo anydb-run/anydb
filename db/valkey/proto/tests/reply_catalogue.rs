@@ -1,7 +1,7 @@
 //! Official error replies and RESP2/RESP3 typed response writers.
 
 use anydb_valkey_proto::{
-  ErrReply, RespDecoder, RespFrame, RespVersion, Result, put_array_len, put_attribute_len,
+  ErrReply, Error, RespDecoder, RespFrame, RespVersion, Result, put_array_len, put_attribute_len,
   put_bignum, put_blob_error, put_bool, put_bulk, put_busy, put_busygroup, put_busykey, put_double,
   put_err_code, put_err_msg, put_err_reply, put_error, put_integer, put_loading, put_map_len,
   put_misconf, put_noauth, put_noperm, put_noproto, put_null, put_ok, put_pong, put_push_len,
@@ -154,9 +154,10 @@ fn resp2_downgrades_resp3_shape() {
     wire(|out| put_bignum(out, RespVersion::Resp2, b"123")).as_slice(),
     b"$3\r\n123\r\n"
   );
+  // RESP2 has no verbatim type: the `fmt:` tag is dropped, matching Valkey.
   assert_eq!(
     wire(|out| put_verbatim(out, RespVersion::Resp2, b"txt:body")).as_slice(),
-    b"$8\r\ntxt:body\r\n"
+    b"$4\r\nbody\r\n"
   );
   assert_eq!(
     wire(|out| put_blob_error(out, RespVersion::Resp2, b"ERR blob")).as_slice(),
@@ -212,6 +213,85 @@ fn set_push_and_attribute_header_follows_the_dialect() {
     b"|2\r\n"
   );
   assert!(wire(|out| put_attribute_len(out, RespVersion::Resp2, 2)).is_empty());
+}
+
+#[test]
+fn single_line_writers_reject_crlf_injection() {
+  let mut out = LocalBufMut::new();
+  assert!(matches!(
+    put_simple(&mut out, b"OK\r\n+INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_error(&mut out, b"ERR bad\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_err_code(&mut out, b"ERR\r\n", b"msg"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_err_code(&mut out, b"ERR", b"bad\r\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_err_msg(&mut out, b"bad\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_noperm(&mut out, b"no\r\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_busy(&mut out, b"script\r\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_busygroup(&mut out, b"group\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_misconf(&mut out, b"disk\r\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_loading(&mut out, b"valkey\r\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_bignum(&mut out, RespVersion::Resp3, b"1\r\n+INJECTED"),
+    Err(Error::Newline)
+  ));
+  assert!(matches!(
+    put_bignum(&mut out, RespVersion::Resp2, b"1\n-INJECTED"),
+    Err(Error::Newline)
+  ));
+}
+
+#[test]
+fn verbatim_requires_a_format_prefix_in_both_dialects() {
+  let mut out = LocalBufMut::new();
+  assert!(matches!(
+    put_verbatim(&mut out, RespVersion::Resp3, b"body"),
+    Err(Error::Length)
+  ));
+  assert!(matches!(
+    put_verbatim(&mut out, RespVersion::Resp2, b"body"),
+    Err(Error::Length)
+  ));
+}
+
+#[test]
+fn blob_error_resp2_sanitizes_line_breaks() {
+  assert_eq!(
+    wire(|out| put_blob_error(out, RespVersion::Resp2, b"ERR bad\r\n+INJECTED")).as_slice(),
+    b"-ERR bad  +INJECTED\r\n"
+  );
+  // RESP3 blob errors are length-prefixed, so raw bytes stay intact.
+  assert_eq!(
+    wire(|out| put_blob_error(out, RespVersion::Resp3, b"ERR bad\r\n")).as_slice(),
+    b"!9\r\nERR bad\r\n\r\n"
+  );
 }
 
 #[test]

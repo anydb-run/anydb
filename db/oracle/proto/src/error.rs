@@ -16,6 +16,9 @@ pub enum Error {
   /// The buffer cannot hold a complete packet header.
   #[error("TNS packet header truncated: got {0} bytes")]
   ShortHeader(usize),
+  /// The declared packet length cannot cover the header itself.
+  #[error("TNS packet length {0} is shorter than the header")]
+  BadLength(u16),
   /// The declared payload is longer than the supplied buffer.
   #[error("TNS packet truncated: need {need} bytes, got {got}")]
   TruncatedPacket {
@@ -34,7 +37,9 @@ impl From<Error> for BaseError {
         OracleError::Base(err) => err,
         OracleError::Native { message, .. } => Self::Protocol(message),
       },
-      Error::ShortHeader(_) | Error::TruncatedPacket { .. } => Self::Protocol("TNS: bad packet"),
+      Error::ShortHeader(_) | Error::BadLength(_) | Error::TruncatedPacket { .. } => {
+        Self::Protocol("TNS: bad packet")
+      }
     }
   }
 }

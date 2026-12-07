@@ -72,6 +72,38 @@ fn resp3_double_specials_decode_back_to_specials() {
 }
 
 #[test]
+fn resp3_double_rejects_alternative_spellings_and_non_finite_values() {
+  for wire in [
+    b",infinity\r\n".as_slice(),
+    b",NaN\r\n",
+    b",-nan\r\n",
+    b",INF\r\n",
+    b",Infinity\r\n",
+  ] {
+    assert!(
+      matches!(RespDecoder::new(wire).next_frame(), Err(Error::Double)),
+      "{}",
+      String::from_utf8_lossy(wire)
+    );
+  }
+}
+
+#[test]
+fn single_line_frames_reject_crlf_injection() {
+  let frame_li = [
+    RespFrame::Simple(b"OK\r\n+INJECTED"),
+    RespFrame::Error(b"ERR\r\n-INJECTED"),
+    RespFrame::BigNumber(b"1\r\n+INJECTED"),
+  ];
+  for frame in frame_li {
+    assert!(
+      matches!(encode_vec(&frame, RespVersion::Resp3), Err(Error::Newline)),
+      "{frame:?}"
+    );
+  }
+}
+
+#[test]
 fn resp3_aggregates_round_trip() {
   let map = RespFrame::Map(Some(vec![
     (

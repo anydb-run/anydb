@@ -63,6 +63,53 @@ fn hello_rejects_bad_option() {
 }
 
 #[test]
+fn hello_maps_decimal_versions_outside_two_and_three_to_noproto() {
+  for line in [
+    b"HELLO -1".as_slice(),
+    b"HELLO 0",
+    b"HELLO 4",
+    b"HELLO 5000000000",
+    b"HELLO 18446744073709551616",
+  ] {
+    let cmd = CmdArgList::from_inline(line).unwrap();
+    assert!(
+      matches!(cmd.parse_core(), Err(Error::ProtoVersion)),
+      "{}",
+      String::from_utf8_lossy(line)
+    );
+  }
+  for line in [
+    b"HELLO two".as_slice(),
+    b"HELLO 3x",
+    b"HELLO +3",
+    b"HELLO -",
+  ] {
+    let cmd = CmdArgList::from_inline(line).unwrap();
+    assert!(
+      matches!(cmd.parse_core(), Err(Error::Integer)),
+      "{}",
+      String::from_utf8_lossy(line)
+    );
+  }
+}
+
+#[test]
+fn hello_rejects_duplicate_auth_and_setname() {
+  for line in [
+    b"HELLO 3 AUTH alice secret AUTH bob hunter2".as_slice(),
+    b"HELLO 3 SETNAME conn1 SETNAME conn2",
+    b"HELLO 3 SETNAME conn1 AUTH alice secret SETNAME conn2",
+  ] {
+    let cmd = CmdArgList::from_inline(line).unwrap();
+    assert!(
+      matches!(cmd.parse_core(), Err(Error::Command)),
+      "{}",
+      String::from_utf8_lossy(line)
+    );
+  }
+}
+
+#[test]
 fn ping_and_auth_arity() {
   with_core(b"PING", |cmd| {
     assert_eq!(cmd, CoreCmd::Ping(PingArg { msg: None }));

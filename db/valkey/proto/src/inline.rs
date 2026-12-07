@@ -258,7 +258,22 @@ impl<'a> RequestDecoder<'a> {
   }
 
   /// Decodes the next request, or `None` at the buffer end.
+  ///
+  /// A partial request returns [`Error::Incomplete`] and leaves the position
+  /// at the request start, even when blank inline lines preceded it, so the
+  /// caller can append bytes and retry from the same offset.
   pub fn next_request(&mut self) -> Result<Option<Request<'a>>> {
+    let start = self.pos;
+    match self.decode_request() {
+      Err(Error::Incomplete) => {
+        self.pos = start;
+        Err(Error::Incomplete)
+      }
+      other => other,
+    }
+  }
+
+  fn decode_request(&mut self) -> Result<Option<Request<'a>>> {
     loop {
       let Some(rest) = self.raw.get(self.pos..) else {
         return Ok(None);
@@ -275,12 +290,17 @@ impl<'a> RequestDecoder<'a> {
         return Ok(Some(Request::Frame(frame)));
       }
       let Some(nl) = rest.iter().position(|&byte| byte == b'\n') else {
-        if rest.len() > INLINE_MAX_BYTES {
+        // A trailing CR may be the first half of the line terminator, so it
+        // does not count against the payload limit yet.
+        let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
+        if pending > INLINE_MAX_BYTES {
           return Err(Error::InlineTooLong);
         }
         return Err(Error::Incomplete);
       };
-      let arg_li = parse_inline(&rest[..nl])?;
+      // Include the terminator so `parse_inline` strips a full CRLF instead
+      // of leaving the CR to inflate the measured payload length.
+      let arg_li = parse_inline(&rest[..=nl])?;
       self.pos += nl + 1;
       if arg_li.is_empty() {
         continue;

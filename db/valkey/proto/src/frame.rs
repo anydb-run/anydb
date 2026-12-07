@@ -162,11 +162,13 @@ fn encode_depth(
   }
   match frame {
     RespFrame::Simple(raw) => {
+      reject_crlf(raw)?;
       out.put_u8(b'+');
       out.put_slice(raw);
       out.put_slice(CRLF);
     }
     RespFrame::Error(raw) => {
+      reject_crlf(raw)?;
       out.put_u8(b'-');
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -228,6 +230,7 @@ fn encode_depth(
     }
     RespFrame::BigNumber(raw) => {
       require_resp3(version)?;
+      reject_crlf(raw)?;
       out.put_u8(b'(');
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -303,6 +306,18 @@ pub(crate) fn validate_verbatim(raw: &[u8]) -> Result<()> {
     return Err(Error::Length);
   }
   Ok(())
+}
+
+/// Rejects CR or LF inside a payload that is not length-prefixed.
+///
+/// Simple strings, simple errors and big numbers end at the first CRLF, so a
+/// payload carrying either byte would let a caller inject an extra frame.
+pub(crate) fn reject_crlf(raw: &[u8]) -> Result<()> {
+  if raw.iter().any(|&byte| byte == b'\r' || byte == b'\n') {
+    Err(Error::Newline)
+  } else {
+    Ok(())
+  }
 }
 
 #[inline]
@@ -561,6 +576,11 @@ impl<'a> RespDecoder<'a> {
       _ => {
         let text = str::from_utf8(raw).map_err(|_| Error::Double)?;
         let value = text.parse::<f64>().map_err(|_| Error::Double)?;
+        // Alternative spellings such as `infinity`, `INF` or `NaN` parse to a
+        // non-finite value; the wire only allows the exact spellings above.
+        if !value.is_finite() {
+          return Err(Error::Double);
+        }
         Ok(RespFrame::Double(value))
       }
     }

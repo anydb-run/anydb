@@ -9,7 +9,7 @@ use hio_buf::LocalBufMut;
 
 use crate::{
   error::{Error, Result},
-  frame::{CRLF, RespVersion, put_double_text, put_i64, put_len, validate_verbatim},
+  frame::{CRLF, RespVersion, put_double_text, put_i64, put_len, reject_crlf, validate_verbatim},
 };
 
 /// Fixed error bodies shared by the Valkey command implementations.
@@ -95,6 +95,8 @@ pub fn put_err_reply(out: &mut LocalBufMut, reply: ErrReply) -> Result<()> {
 
 /// Writes `-<code> <msg>\r\n`; the space is omitted when `msg` is empty.
 pub fn put_err_code(out: &mut LocalBufMut, code: &[u8], msg: &[u8]) -> Result<()> {
+  reject_crlf(code)?;
+  reject_crlf(msg)?;
   out.put_u8(b'-');
   out.put_slice(code);
   if !msg.is_empty() {
@@ -152,6 +154,7 @@ pub fn put_misconf(out: &mut LocalBufMut, msg: &[u8]) -> Result<()> {
 
 /// Writes `-LOADING <name> is loading the dataset in memory`.
 pub fn put_loading(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
+  reject_crlf(name)?;
   out.put_slice(b"-LOADING ");
   out.put_slice(name);
   out.put_slice(b" is loading the dataset in memory");
@@ -161,6 +164,7 @@ pub fn put_loading(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
 
 /// Writes a simple string frame.
 pub fn put_simple(out: &mut LocalBufMut, raw: &[u8]) -> Result<()> {
+  reject_crlf(raw)?;
   out.put_u8(b'+');
   out.put_slice(raw);
   out.put_slice(CRLF);
@@ -169,6 +173,7 @@ pub fn put_simple(out: &mut LocalBufMut, raw: &[u8]) -> Result<()> {
 
 /// Writes a simple error frame whose body is already complete.
 pub fn put_error(out: &mut LocalBufMut, raw: &[u8]) -> Result<()> {
+  reject_crlf(raw)?;
   out.put_u8(b'-');
   out.put_slice(raw);
   out.put_slice(CRLF);
@@ -235,6 +240,7 @@ pub fn put_double(out: &mut LocalBufMut, version: RespVersion, value: f64) -> Re
 
 /// Writes a big number, downgrading to a bulk string under RESP2.
 pub fn put_bignum(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
+  reject_crlf(raw)?;
   match version {
     RespVersion::Resp3 => {
       out.put_u8(b'(');
@@ -258,7 +264,12 @@ pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> 
       out.put_slice(CRLF);
       Ok(())
     }
-    RespVersion::Resp2 => put_bulk(out, Some(raw)),
+    // RESP2 has no verbatim type: Valkey's `addReplyVerbatim` drops the
+    // three-byte format tag and its colon, keeping only the body.
+    RespVersion::Resp2 => {
+      let body = raw.get(4..).ok_or(Error::Length)?;
+      put_bulk(out, Some(body))
+    }
   }
 }
 
@@ -273,7 +284,20 @@ pub fn put_blob_error(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -
       out.put_slice(CRLF);
       Ok(())
     }
-    RespVersion::Resp2 => put_error(out, raw),
+    // RESP2 errors are single-line, so CR and LF become spaces instead of
+    // terminating the error early and injecting another frame.
+    RespVersion::Resp2 => {
+      out.put_u8(b'-');
+      for &byte in raw {
+        out.put_u8(if byte == b'\r' || byte == b'\n' {
+          b' '
+        } else {
+          byte
+        });
+      }
+      out.put_slice(CRLF);
+      Ok(())
+    }
   }
 }
 

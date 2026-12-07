@@ -3,9 +3,11 @@
 use core::net::SocketAddr;
 
 use anydb_base::{EngineKind, Error, Tso};
+use anydb_catalog::repl_snapshot_key;
 use anydb_cdc::PipelineCfg;
 use anydb_engine_spi::{LogicalBatch, ReplSourceSpi, ReplicaTag};
 use anydb_net::NetConn;
+use anydb_store::row_prefix;
 use hio_sync::AbortToken;
 
 /// Oracle system change number of a committed stream position.
@@ -102,11 +104,11 @@ pub const fn pipeline_cfg(start_ts: Tso) -> PipelineCfg {
 /// Durable checkpoint row key of one replication stream.
 #[must_use]
 pub fn checkpoint_key(tenant_id: u64, db_id: u64, scn: OracleScn) -> Vec<u8> {
-  anydb_catalog::repl_snapshot_key(tenant_id, db_id, scn.get())
+  repl_snapshot_key(tenant_id, db_id, scn.get())
 }
 
 /// Replay row prefix of one Oracle table.
 #[must_use]
 pub fn replay_prefix(phys_table_id: i64) -> Vec<u8> {
-  anydb_store::row_prefix(phys_table_id, None)
+  row_prefix(phys_table_id, None)
 }

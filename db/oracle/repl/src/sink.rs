@@ -50,10 +50,10 @@ impl ReplSinkSpi for OracleReplSink {
       payload.extend_from_slice(&key_len.to_be_bytes());
       payload.extend_from_slice(mutation.key);
     }
-    let payload_len = u16::try_from(payload.len())
+    let total_len = u16::try_from(TNS_HEADER_LEN + payload.len())
       .map_err(|_| Error::Protocol("oracle replication batch exceeds one TNS packet"))?;
     let mut bytes = vec![0_u8; TNS_HEADER_LEN];
-    TnsHeader::new(TNS_DATA, payload_len).encode(&mut bytes)?;
+    TnsHeader::new(TNS_DATA, total_len).encode(&mut bytes)?;
     bytes.extend_from_slice(&payload);
     Ok(Some(TnsFrame {
       wire: bytes,

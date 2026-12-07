@@ -66,7 +66,9 @@ fn sink_encodes_mutation_keys_as_one_tns_packet() {
     .expect("non-empty batch");
   assert_eq!(frame.mutation_cnt, 1);
   let (header, body) = split_packet(&frame.wire).expect("complete packet");
-  assert_eq!(header, TnsHeader::new(TNS_DATA, 8));
+  assert_eq!(header, TnsHeader::new(TNS_DATA, 16));
+  assert_eq!(usize::from(header.total_len), frame.wire.len());
+  assert_eq!(header.payload_len(), body.len());
   assert_eq!(frame.wire.len(), TNS_HEADER_LEN + body.len());
   assert_eq!(&body[..2], &6_u16.to_be_bytes());
   assert_eq!(&body[2..], b"HR.EMP");

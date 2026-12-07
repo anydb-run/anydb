@@ -105,6 +105,38 @@ fn partial_resp_frame_keeps_the_position() {
 }
 
 #[test]
+fn inline_limit_accepts_a_maximal_payload_with_crlf() {
+  let mut wire = vec![b'a'; INLINE_MAX_BYTES];
+  wire.extend_from_slice(b"\r\n");
+  let mut decoder = RequestDecoder::new(&wire);
+  let Some(Request::Inline(arg_li)) = decoder.next_request().unwrap() else {
+    panic!("expected one maximal inline request");
+  };
+  assert_eq!(arg_li.len(), 1);
+  assert_eq!(arg_li[0].as_bytes().len(), INLINE_MAX_BYTES);
+  assert_eq!(decoder.position(), wire.len());
+
+  // A pending CR may still gain its LF, so it does not exceed the limit yet.
+  let mut decoder = RequestDecoder::new(&wire[..=INLINE_MAX_BYTES]);
+  assert!(matches!(decoder.next_request(), Err(Error::Incomplete)));
+  assert_eq!(decoder.position(), 0);
+}
+
+#[test]
+fn blank_lines_do_not_advance_the_position_before_a_complete_request() {
+  let mut decoder = RequestDecoder::new(b"\r\nPING");
+  assert!(matches!(decoder.next_request(), Err(Error::Incomplete)));
+  assert_eq!(decoder.position(), 0);
+
+  let mut decoder = RequestDecoder::new(b"\r\n\r\nPING\r\n");
+  assert!(matches!(
+    decoder.next_request().unwrap(),
+    Some(Request::Inline(_))
+  ));
+  assert_eq!(decoder.position(), 10);
+}
+
+#[test]
 fn oversized_inline_input_is_rejected_before_the_terminator() {
   let growing = vec![b'a'; INLINE_MAX_BYTES + 1];
   let mut decoder = RequestDecoder::new(&growing);

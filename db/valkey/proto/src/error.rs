@@ -42,6 +42,9 @@ pub enum Error {
   /// `HELLO` requested a protocol version outside `2..=3`.
   #[error("unsupported HELLO protocol version")]
   ProtoVersion,
+  /// A single-line payload carries a CR or LF byte that would inject a frame.
+  #[error("RESP line contains a CR or LF byte")]
+  Newline,
   /// An engine error surfaced while converting a frame.
   #[error(transparent)]
   Engine(#[from] EngineError),
@@ -66,6 +69,7 @@ impl From<Error> for EngineError {
       Error::Inline => Self::Protocol("invalid inline command"),
       Error::InlineTooLong => Self::Protocol("inline command exceeds the length limit"),
       Error::ProtoVersion => Self::Protocol("unsupported HELLO protocol version"),
+      Error::Newline => Self::Protocol("RESP line contains a CR or LF byte"),
     }
   }
 }

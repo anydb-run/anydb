@@ -19,6 +19,7 @@ use core::net::SocketAddr;
 use anydb_base::EngineKind;
 use anydb_net::NetConn;
 pub use error::{Error, Result};
+use hio_tls::ktls_compiled;
 pub use packet::{
   TNS_ACCEPT, TNS_ACK, TNS_CONNECT, TNS_DATA, TNS_HEADER_LEN, TNS_MARKER, TNS_NULL, TNS_REFUSE,
   TnsHeader, split_packet,
@@ -31,7 +32,7 @@ pub const ENGINE: EngineKind = EngineKind::Oracle;
 pub const DEFAULT_PORT: u16 = ENGINE.default_port();
 
 /// Whether this build can offload TNS record protection to the Linux kernel.
-pub const KTLS_COMPILED: bool = hio_tls::ktls_compiled();
+pub const KTLS_COMPILED: bool = ktls_compiled();
 
 /// Peer address of one TNS transport, or `None` for a local socket.
 #[inline]

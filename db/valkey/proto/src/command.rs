@@ -208,11 +208,7 @@ pub struct InfoArg<'a> {
 
 fn parse_hello<'a>(rest: &'a [CmdArg<'a>]) -> Result<HelloArg<'a>> {
   let (version, mut idx) = match rest.first() {
-    Some(arg) => {
-      let requested = parse_u32(arg.as_bytes())?;
-      let version = RespVersion::from_hello_ver(requested).ok_or(Error::ProtoVersion)?;
-      (Some(version), 1)
-    }
+    Some(arg) => (Some(parse_hello_ver(arg.as_bytes())?), 1),
     None => (None, 0),
   };
   let mut auth = None;
@@ -221,6 +217,9 @@ fn parse_hello<'a>(rest: &'a [CmdArg<'a>]) -> Result<HelloArg<'a>> {
     let option = arg.as_bytes();
     idx += 1;
     if option.eq_ignore_ascii_case(b"AUTH") {
+      if auth.is_some() {
+        return Err(Error::Command);
+      }
       let Some(user) = rest.get(idx) else {
         return Err(Error::Arity);
       };
@@ -233,6 +232,9 @@ fn parse_hello<'a>(rest: &'a [CmdArg<'a>]) -> Result<HelloArg<'a>> {
       });
       idx += 2;
     } else if option.eq_ignore_ascii_case(b"SETNAME") {
+      if setname.is_some() {
+        return Err(Error::Command);
+      }
       let Some(name) = rest.get(idx) else {
         return Err(Error::Arity);
       };
@@ -323,6 +325,29 @@ fn parse_u64(raw: &[u8]) -> Result<u64> {
   Ok(value)
 }
 
-fn parse_u32(raw: &[u8]) -> Result<u32> {
-  u32::try_from(parse_u64(raw)?).map_err(|_| Error::Integer)
+/// Parses the `HELLO` protocol version.
+///
+/// A well-formed decimal — including a negative one or a value above `u32` —
+/// is a version request the server cannot satisfy, so it maps to
+/// [`Error::ProtoVersion`] and the caller answers `-NOPROTO`. Only text that
+/// is not decimal digits at all is an [`Error::Integer`].
+fn parse_hello_ver(raw: &[u8]) -> Result<RespVersion> {
+  let (negative, digits) = match raw.split_first() {
+    Some((b'-', rest)) => (true, rest),
+    _ => (false, raw),
+  };
+  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    return Err(Error::Integer);
+  }
+  if negative {
+    return Err(Error::ProtoVersion);
+  }
+  let mut value = 0_u32;
+  for &byte in digits {
+    value = value
+      .checked_mul(10)
+      .and_then(|acc| acc.checked_add(u32::from(byte - b'0')))
+      .ok_or(Error::ProtoVersion)?;
+  }
+  RespVersion::from_hello_ver(value).ok_or(Error::ProtoVersion)
 }
