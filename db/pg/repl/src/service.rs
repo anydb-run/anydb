@@ -29,13 +29,13 @@ use crate::{
 const LEASE_ATTEMPT_CNT: usize = 4;
 
 /// Replication command handler for one database.
-pub struct PgReplService<B: ReplBackend> {
+pub struct PgReplService<B: ReplBackend + 'static> {
   backend: B,
   cfg: ReplConfig,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
 }
 
-impl<B: ReplBackend> PgReplService<B> {
+impl<B: ReplBackend + 'static> PgReplService<B> {
   /// Creates a handler bound to one backend and database.
   #[must_use]
   pub fn new(backend: B, cfg: ReplConfig) -> Self {
@@ -353,7 +353,7 @@ impl<B: ReplBackend> PgReplService<B> {
   }
 }
 
-impl<B: ReplBackend> ReplHandlerSpi for PgReplService<B> {
+impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
   type Stream = PgReplStream<B>;
 
   async fn handle_command<'s>(

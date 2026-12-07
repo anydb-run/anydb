@@ -12,14 +12,14 @@ use hio_sync::AbortToken;
 
 use crate::{
   error::Error,
-  subscriber::{InboundSink, InboundState},
+  subscriber::{decode::InboundSink, state::InboundState},
 };
 
 /// Non-zero `txn_source` low byte written by every inbound replication txn.
 ///
 /// TiKV CDC drops events whose `txn_source & 0xFF != 0` when loop filtering is
 /// on, which is what keeps two-way replication from echoing forever.
-pub const REPL_SOURCE_TAG: u8 = 1;
+pub const REPL_SOURCE_TAG: u8 = ReplicaTag::MIN.get();
 
 /// TiKV `txn_source` value of one inbound replication transaction.
 pub const REPL_INBOUND_SOURCE: u64 = REPL_SOURCE_TAG as u64;
@@ -70,7 +70,7 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
 
   #[inline]
   fn txn_source_tag(&self) -> ReplicaTag {
-    ReplicaTag::new(REPL_SOURCE_TAG).expect("the PostgreSQL replica tag is in 1..=15")
+    ReplicaTag::MIN
   }
 
   async fn apply_batch<'b>(

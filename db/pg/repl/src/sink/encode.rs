@@ -1,0 +1,129 @@
+//! `ReplSinkSpi` entry points over the shared `engine/cdc` batch contract.
+
+use anydb_base::{EngineKind, TimeoutBudget, Tso};
+use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
+use hio_sync::AbortToken;
+
+use crate::{
+  error::{Error, Result},
+  lsn::LsnTsoCodec,
+  sink::{PgReplSink, ReplBackend, RowChange},
+};
+
+impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
+  const ENGINE: EngineKind = EngineKind::Pg;
+
+  type Frame<'a>
+    = Vec<Vec<u8>>
+  where
+    B: 'a;
+
+  async fn encode_batch<'b>(
+    &mut self,
+    batch: &'b LogicalBatch<'b>,
+    _timeout: TimeoutBudget,
+    abort: &'b AbortToken,
+  ) -> anydb_base::Result<Option<Vec<Vec<u8>>>> {
+    if abort.is_aborted() {
+      // A transaction whose `Begin` left in an earlier batch is already on the
+      // wire; closing it keeps the subscriber out of an unterminated frame.
+      if let Some(open) = self.open_commit_ts {
+        if self.begun_commit_ts == Some(open) {
+          self.commit_txn(open)?;
+          self.open_commit_ts = None;
+          return Ok(self.take_queued());
+        }
+        self.abandon_txn(open);
+        self.open_commit_ts = None;
+      }
+      return Ok(None);
+    }
+    if batch.engine != Self::ENGINE {
+      return Err(Error::Protocol("logical batch belongs to another engine".into()).into());
+    }
+    let mutation_li = batch.mutation_li;
+    let resolved_ts = batch.resolved_ts.get();
+    let mut index = 0_usize;
+    let mut txn_frame_base = 0_usize;
+    while index < mutation_li.len() {
+      let commit_ts = mutation_li[index].commit_ts.get();
+      let start_ts = mutation_li[index].start_ts.get();
+      let resumed = self.open_commit_ts == Some(commit_ts);
+      if !resumed {
+        if let Some(open) = self.open_commit_ts {
+          self.commit_txn(open)?;
+        }
+        self.begin_txn(commit_ts, start_ts)?;
+        self.open_commit_ts = Some(commit_ts);
+        txn_frame_base = self.queued.len();
+      }
+      while index < mutation_li.len() && mutation_li[index].commit_ts.get() == commit_ts {
+        let change = RowChange::from_mutation(&mutation_li[index]);
+        self.apply_row(commit_ts, &change).await?;
+        index += 1;
+        if abort.is_aborted() {
+          self.close_cancelled_txn(commit_ts, txn_frame_base, resumed)?;
+          return Ok(self.take_queued());
+        }
+      }
+    }
+    // A transaction whose commit is still below the resolved watermark is
+    // complete; one that reaches it may continue in the next batch, so key the
+    // open transaction by `commit_ts` and emit `Commit` exactly once.
+    if let Some(open) = self.open_commit_ts
+      && open <= resolved_ts
+    {
+      self.commit_txn(open)?;
+      self.open_commit_ts = None;
+    }
+    Ok(self.take_queued())
+  }
+
+  async fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> anydb_base::Result<()> {
+    let flush_lsn = LsnTsoCodec::commit_lsn(confirmed_ts.get());
+    self.confirm(flush_lsn).await?;
+    Ok(())
+  }
+}
+
+impl<B: ReplBackend + 'static> PgReplSink<B> {
+  /// Closes or discards the transaction interrupted by an abort.
+  ///
+  /// `resumed` marks a transaction whose `Begin` was returned by an earlier
+  /// `encode_batch` call. Such a frame cannot be retracted, so the only legal
+  /// closure is a `Commit`; a transaction that started inside this call is
+  /// dropped from `base` instead, so no `Begin` frame ever reaches the wire.
+  fn close_cancelled_txn(&mut self, commit_ts: u64, base: usize, resumed: bool) -> Result<()> {
+    if resumed && self.begun_commit_ts == Some(commit_ts) {
+      self.commit_txn(commit_ts)?;
+    } else {
+      self.truncate_queued(base);
+      self.abandon_txn(commit_ts);
+    }
+    self.open_commit_ts = None;
+    Ok(())
+  }
+
+  /// Drops queued frames above `base` and releases their byte budget.
+  fn truncate_queued(&mut self, base: usize) {
+    while self.queued.len() > base {
+      if let Some(body) = self.queued.pop_back() {
+        self.pending_byte_cnt = self.pending_byte_cnt.saturating_sub(body.len());
+      }
+    }
+  }
+
+  /// Drains every queued frame into the SPI result.
+  fn take_queued(&mut self) -> Option<Vec<Vec<u8>>> {
+    let mut frame_li = Vec::with_capacity(self.queued.len());
+    while let Some(body) = self.pop_queued() {
+      frame_li.push(body);
+    }
+    (!frame_li.is_empty()).then_some(frame_li)
+  }
+}

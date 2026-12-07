@@ -1,6 +1,6 @@
 //! `ReplSinkSpi` and `ReplSourceSpi` contract over the shared `engine/cdc` types.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, slice};
 use std::rc::Rc;
 
 use anydb_base::{
@@ -13,7 +13,7 @@ use anydb_engine_spi::{
 };
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
-  ChangeBatch, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
+  ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
   PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, ReplWrite,
   Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
@@ -30,6 +30,8 @@ type SafePointRecord = (Vec<u8>, u64, i64);
 struct MockState {
   row_map: HashMap<Vec<u8>, Vec<u8>>,
   safe_li: Vec<SafePointRecord>,
+  tso: u64,
+  cas_fail: bool,
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +51,18 @@ impl MockBackend {
 
   fn safe_cnt(&self) -> usize {
     self.inner.borrow().safe_li.len()
+  }
+
+  fn safe_li(&self) -> Vec<SafePointRecord> {
+    self.inner.borrow().safe_li.clone()
+  }
+
+  fn set_tso(&self, ts: u64) {
+    self.inner.borrow_mut().tso = ts;
+  }
+
+  fn fail_next_cas(&self) {
+    self.inner.borrow_mut().cas_fail = true;
   }
 
   fn slot(&self, name: &str) -> SlotState {
@@ -74,7 +88,7 @@ impl ReplBackend for MockBackend {
   }
 
   async fn current_tso(&self) -> Result<u64> {
-    Ok(0)
+    Ok(self.inner.borrow().tso)
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -92,6 +106,10 @@ impl ReplBackend for MockBackend {
 
   async fn compare_and_put(&self, key: &[u8], expected: Option<&[u8]>, new: &[u8]) -> Result<bool> {
     let mut state = self.inner.borrow_mut();
+    if state.cas_fail {
+      state.cas_fail = false;
+      return Ok(false);
+    }
     if state.row_map.get(key).map(Vec::as_slice) != expected {
       return Ok(false);
     }
@@ -399,4 +417,122 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
       .block_on(source.apply_batch(&local_batch, &abort))
       .is_err()
   );
+}
+
+fn frame_message_li(body_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {
+  body_li
+    .iter()
+    .map(|body| match ReplMsg::parse(body).expect("repl frame") {
+      ReplMsg::XLogData { data, .. } => {
+        PgOutputMsg::parse(PgOutputVersion::V4, data).expect("pgoutput")
+      }
+      _ => panic!("expected XLogData"),
+    })
+    .collect()
+}
+
+#[test]
+fn maintain_installs_the_pd_safe_point_after_the_slot_cas() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot
+    .acknowledge(LsnTsoCodec::commit_lsn(200))
+    .expect("confirmed");
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  backend.set_tso(2_000);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  runtime.block_on(sink.maintain()).expect("maintain");
+  let safe_li = backend.safe_li();
+  assert_eq!(safe_li.len(), 1);
+  assert_eq!(safe_li[0].1, 199);
+}
+
+#[test]
+fn fenced_maintain_never_touches_the_pd_safe_point() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  backend.set_tso(2_000);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  backend.fail_next_cas();
+  let result = runtime.block_on(sink.maintain());
+  assert!(matches!(result, Err(Error::LeaseFenced(..))));
+  assert_eq!(backend.safe_cnt(), 0);
+}
+
+#[test]
+fn cancelled_resumed_transaction_is_closed_with_commit() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  backend.seed_slot(&slot);
+  let mut sink = PgReplSink::new(backend, config(), slot, setup());
+  let key = row_key();
+  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let mutation = LogicalMutation {
+    op: ChangeOp::Put,
+    key: &key,
+    value: Some(&value),
+    old_value: None,
+    start_ts: Tso::new(10),
+    commit_ts: Tso::new(100),
+    origin: CdcOrigin::Local,
+  };
+  let abort = AbortSource::new();
+  let first_batch = LogicalBatch {
+    engine: EngineKind::Pg,
+    resolved_ts: Tso::new(50),
+    mutation_li: slice::from_ref(&mutation),
+  };
+  let first_body_li = runtime.block_on(async {
+    sink
+      .encode_batch(&first_batch, TimeoutBudget::empty(), &abort.token())
+      .await
+      .expect("encode")
+      .expect("frames")
+  });
+  let first_message_li = frame_message_li(&first_body_li);
+  assert!(matches!(
+    first_message_li.first(),
+    Some(PgOutputMsg::Begin { .. })
+  ));
+  assert!(
+    first_message_li
+      .iter()
+      .all(|message| !matches!(message, PgOutputMsg::Commit { .. }))
+  );
+
+  // The next batch continues the same transaction, but the session is already
+  // cancelled; the `Begin` on the wire must still be closed.
+  abort.abort();
+  let second_batch = LogicalBatch {
+    engine: EngineKind::Pg,
+    resolved_ts: Tso::new(100),
+    mutation_li: slice::from_ref(&mutation),
+  };
+  let second_body_li = runtime.block_on(async {
+    sink
+      .encode_batch(&second_batch, TimeoutBudget::empty(), &abort.token())
+      .await
+      .expect("encode")
+      .expect("frames")
+  });
+  let second_message_li = frame_message_li(&second_body_li);
+  assert!(
+    second_message_li
+      .iter()
+      .any(|message| matches!(message, PgOutputMsg::Commit { .. }))
+  );
+  assert!(
+    second_message_li
+      .iter()
+      .all(|message| !matches!(message, PgOutputMsg::Begin { .. }))
+  );
+  assert_eq!(sink.queued_cnt(), 0);
 }
