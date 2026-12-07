@@ -143,30 +143,30 @@ impl<C: CatalogView> Binder<'_, C> {
     if is_grouped && !dep_col_li.is_empty() {
       let mut needed_dep_li = Vec::new();
       for &expr in &target_expr_li {
-        self.collect_dep_cols_in_expr(expr, &dep_col_li, &mut needed_dep_li);
+        self.collect_dep_col_li_in_expr(expr, &dep_col_li, &mut needed_dep_li);
       }
       for item in &hidden_item_li {
-        self.collect_dep_cols_in_expr(item.expr, &dep_col_li, &mut needed_dep_li);
+        self.collect_dep_col_li_in_expr(item.expr, &dep_col_li, &mut needed_dep_li);
       }
       if let Some(having) = having {
-        self.collect_dep_cols_in_expr(having, &dep_col_li, &mut needed_dep_li);
+        self.collect_dep_col_li_in_expr(having, &dep_col_li, &mut needed_dep_li);
       }
       if let Some(qualify) = qualify {
-        self.collect_dep_cols_in_expr(qualify, &dep_col_li, &mut needed_dep_li);
+        self.collect_dep_col_li_in_expr(qualify, &dep_col_li, &mut needed_dep_li);
       }
       for &win_idx in &window_index_li {
         if let Some(win) = self.plan.window_item_li.get(win_idx as usize).cloned() {
           if let Some(arg) = win.arg {
-            self.collect_dep_cols_in_expr(arg, &dep_col_li, &mut needed_dep_li);
+            self.collect_dep_col_li_in_expr(arg, &dep_col_li, &mut needed_dep_li);
           }
           for idx in win.partition_li.start..win.partition_li.end {
             if let Some(&expr) = self.plan.expr_ref_li.get(idx as usize) {
-              self.collect_dep_cols_in_expr(expr, &dep_col_li, &mut needed_dep_li);
+              self.collect_dep_col_li_in_expr(expr, &dep_col_li, &mut needed_dep_li);
             }
           }
           for idx in win.order_li.start..win.order_li.end {
             if let Some(key) = self.plan.sort_key_li.get(idx as usize) {
-              self.collect_dep_cols_in_expr(key.expr, &dep_col_li, &mut needed_dep_li);
+              self.collect_dep_col_li_in_expr(key.expr, &dep_col_li, &mut needed_dep_li);
             }
           }
         }

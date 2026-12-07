@@ -66,7 +66,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Collects column slots from `dep_col_li` referenced in `id`.
-  pub(crate) fn collect_dep_cols_in_expr(
+  pub(crate) fn collect_dep_col_li_in_expr(
     &self,
     id: ExprId,
     dep_col_li: &[u32],
@@ -82,28 +82,28 @@ impl<C: CatalogView> Binder<'_, C> {
         }
       }
       ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        self.collect_dep_cols_in_expr(*arg, dep_col_li, out);
+        self.collect_dep_col_li_in_expr(*arg, dep_col_li, out);
       }
       ExprNode::Binary { left, right, .. }
       | ExprNode::And(left, right)
       | ExprNode::Or(left, right)
       | ExprNode::IsDistinct { left, right, .. }
       | ExprNode::NullIf(left, right) => {
-        self.collect_dep_cols_in_expr(*left, dep_col_li, out);
-        self.collect_dep_cols_in_expr(*right, dep_col_li, out);
+        self.collect_dep_col_li_in_expr(*left, dep_col_li, out);
+        self.collect_dep_col_li_in_expr(*right, dep_col_li, out);
       }
       ExprNode::Case { when_li, default } => {
         for index in when_li.start..when_li.end {
           if let Some(&arg) = self.plan.expr_arg_li.get(index as usize) {
-            self.collect_dep_cols_in_expr(arg, dep_col_li, out);
+            self.collect_dep_col_li_in_expr(arg, dep_col_li, out);
           }
         }
-        self.collect_dep_cols_in_expr(*default, dep_col_li, out);
+        self.collect_dep_col_li_in_expr(*default, dep_col_li, out);
       }
       ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
         for index in range.start..range.end {
           if let Some(&arg) = self.plan.expr_arg_li.get(index as usize) {
-            self.collect_dep_cols_in_expr(arg, dep_col_li, out);
+            self.collect_dep_col_li_in_expr(arg, dep_col_li, out);
           }
         }
       }

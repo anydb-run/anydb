@@ -257,3 +257,6 @@ const PG_ERRMSG_BUCKET_RANGE_LI: &[(usize, usize)] = &[
   (1911, 1911),
   (1911, 1911),
 ];
+
+/// Entry range of placeholder rules without a literal prefix.
+const PG_ERRMSG_ANY_RANGE: (usize, usize) = (1911, 2001);

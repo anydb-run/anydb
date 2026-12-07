@@ -188,6 +188,33 @@ fn install_delta_rolls_back_registered_object() {
 }
 
 #[test]
+fn oid_exhaustion_leaves_no_contributions() {
+  let scope = PluginScope::new(TenantId::new(7), DatabaseId::new(7));
+  let mut registry = registry_with("exhausted_ext");
+  registry.set_next_oid(u32::MAX);
+
+  assert!(
+    registry
+      .install_builtin_in(scope, "exhausted_ext", opt(), None)
+      .is_err(),
+    "OID exhaustion must fail the install"
+  );
+  assert!(!registry.is_installed_in(scope, "exhausted_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "exhausted_ext_identity", 1)
+      .is_none(),
+    "no contributed function may leak"
+  );
+  assert!(
+    registry
+      .resolve_type_in(scope, "exhausted_ext_type")
+      .is_none(),
+    "no contributed type may leak"
+  );
+}
+
+#[test]
 fn savepoint_rollback_keeps_earlier_install() {
   let scope = PluginScope::new(TenantId::new(3), DatabaseId::new(5));
   let mut registry = registry_with("first_ext");

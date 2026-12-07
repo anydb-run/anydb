@@ -112,7 +112,7 @@ impl<C: CatalogView> Binder<'_, C> {
       DropKind::Extension => DdlKind::DropExtension,
       _ => {
         for &node_id in arena.list_slice(drop.name_li) {
-          let Some(part_li) = relation_name_parts(arena, node_id) else {
+          let Some(part_li) = relation_name_part_li(arena, node_id) else {
             continue;
           };
           self.reject_virtual_target_list(
@@ -273,7 +273,7 @@ impl<C: CatalogView> Binder<'_, C> {
 }
 
 /// Extracts the name parts of one `DROP` target node.
-fn relation_name_parts<'p>(arena: &'p AstArena<'_>, node_id: NodeId) -> Option<Vec<&'p str>> {
+fn relation_name_part_li<'p>(arena: &'p AstArena<'_>, node_id: NodeId) -> Option<Vec<&'p str>> {
   match arena.node(node_id) {
     Node::Name { part_li, .. } => Some(name_text(arena, *part_li)),
     Node::Ident(ident) => Some(vec![ident.as_str()]),

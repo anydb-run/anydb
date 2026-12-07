@@ -349,11 +349,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       if !index.unique || !index.state.is_public() {
         continue;
       }
-      if let Some(pred_bytes) = &index.pred_raw {
+      if let Some(pred_byte_li) = &index.pred_raw {
         if arbiter_pred_li.is_empty() {
           continue;
         }
-        let pred_sql = format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_bytes));
+        let pred_sql = format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_byte_li));
         let Ok(parsed) = parse(&pred_sql) else {
           continue;
         };

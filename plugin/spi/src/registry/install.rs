@@ -181,6 +181,9 @@ impl PluginRegistry {
       .map(str::to_owned)
       .or(manifest.schema.clone())
       .unwrap_or_else(|| String::from("public"));
+    // Allocate before mutating the scope so an exhausted OID space leaves no
+    // contributed functions, operators, types, GUCs or index AMs behind.
+    let oid = self.alloc_oid()?;
     let contribution = register_contribution_into(self.state_in_mut(scope), &entry.plugin);
     if let Some(sql_host) = ctx.host.as_deref_mut()
       && let Err(err) = entry.plugin.on_install(sql_host)
@@ -196,7 +199,6 @@ impl PluginRegistry {
       guc_name_li,
       index_am_li,
     } = contribution;
-    let oid = self.alloc_oid()?;
     self.state_in_mut(scope).insert(InstalledExtension {
       oid,
       name: key.to_owned(),

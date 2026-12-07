@@ -42,9 +42,6 @@ const PG_ERRMSG_TPL_SHARD_LI: &[&[PgErrmsgRule]] = &[TPL_A, TPL_B, TPL_C];
 #[cfg(feature = "errmsg-lookup")]
 include!("errmsg_bucket.rs");
 
-#[cfg(feature = "errmsg-lookup")]
-const PG_ERRMSG_ANY_RANGE: (usize, usize) = (1911, 2001);
-
 /// Total template entries across the shards.
 #[cfg(feature = "errmsg-lookup")]
 const TPL_ENTRY_CNT: usize = TPL_A.len() + TPL_B.len() + TPL_C.len();
