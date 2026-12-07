@@ -19,6 +19,12 @@ pub mod error;
 pub mod metric;
 pub mod module;
 
+// The native C-ABI host is only reachable through `plugin_host` on the
+// PostgreSQL path, but the Cargo feature still links the crate when `pg` is
+// disabled; bind it so the dependency stays intentional in every feature set.
+#[cfg(feature = "pg_abi")]
+use anydb_pg_abi as _;
+
 #[cfg(feature = "pg")]
 pub mod auth;
 #[cfg(feature = "pg")]

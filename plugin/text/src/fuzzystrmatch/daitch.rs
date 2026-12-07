@@ -8,10 +8,9 @@
 mod table;
 
 use anydb_base::{OwnedDatum, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlArray};
-use anydb_plugin_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
 
 use self::table::{DmCodeSet, END_CODE_SET, ISO_8859_1_TO_UPPER, RULE_LI};
-use crate::datum::{arity_err, datum_str};
 
 /// Substitute character for code points that are not encodable.
 const NOT_AVAILABLE: u8 = 0x1a;

@@ -7,12 +7,12 @@
 //! document trigrams. The compact representation avoids heap allocation per
 //! trigram and keeps the window scan linear instead of cubic.
 
-use core::{cmp::Ordering, str::from_utf8};
+use core::cmp::Ordering;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArrayBuilder, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginVolatility, Result, plugin_err,
+  PluginVolatility, Result, arity_err, datum_str, plugin_err,
 };
 use ihash::{HashMap, HashMapExt};
 use zmij::Buffer as ZmijBuffer;
@@ -442,35 +442,16 @@ fn trigram_word_similarity(
   best
 }
 
-fn datum_str(datum: &OwnedDatum) -> Result<&str> {
-  match datum {
-    OwnedDatum::Text(s) => Ok(s.as_str()),
-    OwnedDatum::Bytea(b) => from_utf8(b.as_slice())
-      .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid UTF-8 argument")),
-    _ => Err(plugin_err(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "expected text argument",
-    )),
-  }
-}
-
-fn arity_err(name: &str, expected: usize, actual: usize) -> anydb_plugin_spi::PluginErr {
-  plugin_err(
-    SQLSTATE_INVALID_PARAMETER_VALUE,
-    format!("function {name} expects {expected} argument(s), got {actual}"),
-  )
-}
-
 fn text_pair<'a>(arg_li: &'a [OwnedDatum], name: &str) -> Result<(&'a str, &'a str)> {
   let [left, right] = arg_li else {
-    return Err(arity_err(name, 2, arg_li.len()));
+    return Err(arity_err(name, arg_li.len()));
   };
   Ok((datum_str(left)?, datum_str(right)?))
 }
 
 fn text_one<'a>(arg_li: &'a [OwnedDatum], name: &str) -> Result<&'a str> {
   let [value] = arg_li else {
-    return Err(arity_err(name, 1, arg_li.len()));
+    return Err(arity_err(name, arg_li.len()));
   };
   datum_str(value)
 }
@@ -632,7 +613,7 @@ fn fn_show_limit(_arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<Ow
 
 fn fn_set_limit(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
-    return Err(arity_err("set_limit", 1, arg_li.len()));
+    return Err(arity_err("set_limit", arg_li.len()));
   };
   let mut val = match value {
     OwnedDatum::Float4(value) => *value,

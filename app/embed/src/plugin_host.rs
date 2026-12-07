@@ -4,27 +4,41 @@ use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId};
+#[cfg(feature = "pg_abi")]
+use anydb_pg_abi::{CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "pg_abi")]
-use anydb_plugin::pg_abi::{CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
-#[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::PluginVolatility;
 use anydb_plugin_spi::{
-  AvailableExtension, InstalledExtension, PluginRegistry, PluginSet, normalize_ext_name,
+  AvailableExtension, InstalledExtension, PluginRegistry, PluginScope, PluginSet,
+  normalize_ext_name,
 };
 use ihash::HashMap;
 
-/// `(tenant, database, lower-case object name)` key of one extension record.
-type ExtKey = (TenantId, DatabaseId, String);
 /// Persisted `(schema, object)` locator of one extension object.
 type MetaLoc = (SchemaId, u64);
-/// Extension records keyed by [`ExtKey`].
-type ExtMap = HashMap<ExtKey, PersistedExtension>;
-/// Extension locators keyed by [`ExtKey`].
-type MetaLocMap = HashMap<ExtKey, MetaLoc>;
+/// Extension records of one database keyed by lower-case extension name.
+type ExtMap = HashMap<String, PersistedExtension>;
+/// Extension locators of one database keyed by lower-case object name.
+type MetaLocMap = HashMap<String, MetaLoc>;
+
+/// Runtime extension state owned by exactly one [`PluginScope`].
+///
+/// The compiled-in [`anydb_plugin_spi::BuiltinCatalog`] is shared by every
+/// database on a worker core; everything that can differ per database lives
+/// here so no record, locator or loaded C function leaks across scopes.
+#[derive(Default)]
+pub(crate) struct EmbedDbState {
+  /// Full local installation records.
+  ext_map: ExtMap,
+  /// Persisted extension locators.
+  ext_meta_map: MetaLocMap,
+  /// Persisted C-function locators.
+  c_func_meta_map: MetaLocMap,
+}
 /// Persisted extension row `(tenant, database, schema, object id, record)`.
 pub(crate) type ExtRow = (TenantId, DatabaseId, SchemaId, u64, PersistedExtension);
 /// Persisted C-language function row `(tenant, database, schema, object id, record)`.
@@ -87,10 +101,8 @@ pub struct EmbedPluginHost {
   abi: RefCell<PgAbiHost>,
   native_abi_enabled: Cell<bool>,
   c_func_li: RefCell<Vec<PersistedCFunc>>,
-  /// Full local installation records per `(tenant, database, name)`.
-  ext_map: RefCell<ExtMap>,
-  ext_meta_map: RefCell<MetaLocMap>,
-  c_func_meta_map: RefCell<MetaLocMap>,
+  /// Per-`(tenant, database)` runtime extension state.
+  state_map: RefCell<HashMap<PluginScope, EmbedDbState>>,
 }
 
 impl Default for EmbedPluginHost {
@@ -110,9 +122,7 @@ impl EmbedPluginHost {
       abi,
       native_abi_enabled: Cell::new(cfg!(feature = "pg_abi")),
       c_func_li: RefCell::new(Vec::new()),
-      ext_map: RefCell::new(HashMap::default()),
-      ext_meta_map: RefCell::new(HashMap::default()),
-      c_func_meta_map: RefCell::new(HashMap::default()),
+      state_map: RefCell::new(HashMap::default()),
     }
   }
 
@@ -285,22 +295,31 @@ impl EmbedPluginHost {
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> Vec<InstalledExtension> {
-    let local = self.ext_meta_map.borrow();
-    let records = self.ext_map.borrow();
+    let scope = PluginScope::new(tenant_id, db_id);
+    let state_map = self.state_map.borrow();
     registry
       .installed_li()
       .into_iter()
       .filter(|ext| {
         let key = normalize_ext_name(&ext.name);
-        if local.contains_key(&(tenant_id, db_id, key.clone())) {
+        if state_map
+          .get(&scope)
+          .is_some_and(|state| state.ext_meta_map.contains_key(&key))
+        {
           return true;
         }
         // Auto-installed plugins never write a catalog row, so they have no
         // owning database and stay visible everywhere.
-        !local.keys().any(|(_, _, name)| *name == key)
+        !state_map
+          .values()
+          .any(|state| state.ext_meta_map.contains_key(&key))
       })
       .map(|mut ext| {
-        if let Some(record) = records.get(&(tenant_id, db_id, normalize_ext_name(&ext.name))) {
+        let key = normalize_ext_name(&ext.name);
+        if let Some(record) = state_map
+          .get(&scope)
+          .and_then(|state| state.ext_map.get(&key))
+        {
           ext.schema.clone_from(&record.schema);
           ext.version.clone_from(&record.version);
           ext.relocatable = record.relocatable;
@@ -318,10 +337,14 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     ext: &PersistedExtension,
   ) {
-    self.ext_map.borrow_mut().insert(
-      (tenant_id, db_id, normalize_ext_name(&ext.name)),
-      ext.clone(),
-    );
+    let scope = PluginScope::new(tenant_id, db_id);
+    self
+      .state_map
+      .borrow_mut()
+      .entry(scope)
+      .or_default()
+      .ext_map
+      .insert(normalize_ext_name(&ext.name), ext.clone());
   }
 
   /// Removes one local installation record.
@@ -331,10 +354,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .ext_map
+      .state_map
       .borrow_mut()
-      .remove(&(tenant_id, db_id, normalize_ext_name(name)))
+      .get_mut(&scope)
+      .and_then(|state| state.ext_map.remove(&normalize_ext_name(name)))
   }
 
   /// Returns the local installation record of one extension.
@@ -344,10 +369,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .ext_map
+      .state_map
       .borrow()
-      .get(&(tenant_id, db_id, normalize_ext_name(name)))
+      .get(&scope)
+      .and_then(|state| state.ext_map.get(&normalize_ext_name(name)))
       .cloned()
   }
 
@@ -361,32 +388,14 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     registry: &mut PluginRegistry,
   ) {
-    let ext_name_li: Vec<String> = self
-      .ext_meta_map
-      .borrow()
-      .keys()
-      .filter(|(tid, db, _)| *tid == tenant_id && *db == db_id)
-      .map(|(_, _, name)| name.clone())
-      .collect();
-    let c_func_name_li: Vec<String> = self
-      .c_func_meta_map
-      .borrow()
-      .keys()
-      .filter(|(tid, db, _)| *tid == tenant_id && *db == db_id)
-      .map(|(_, _, name)| name.clone())
-      .collect();
-    self
-      .ext_meta_map
+    let scope = PluginScope::new(tenant_id, db_id);
+    let removed = self
+      .state_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
-    self
-      .ext_map
-      .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
-    self
-      .c_func_meta_map
-      .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .remove(&scope)
+      .unwrap_or_default();
+    let ext_name_li: Vec<String> = removed.ext_meta_map.into_keys().collect();
+    let c_func_name_li: Vec<String> = removed.c_func_meta_map.into_keys().collect();
     for name in ext_name_li {
       if !self.other_db_ext_reference(tenant_id, db_id, &name) {
         let _ = registry.drop_extension(&name, true);
@@ -406,10 +415,13 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
+    let scope = PluginScope::new(tenant_id, db_id);
+    let key = normalize_ext_name(name);
     self
-      .ext_meta_map
+      .state_map
       .borrow()
-      .contains_key(&(tenant_id, db_id, normalize_ext_name(name)))
+      .get(&scope)
+      .is_some_and(|state| state.ext_meta_map.contains_key(&key))
   }
 
   /// Whether any other database still references the extension `name`.
@@ -419,12 +431,13 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
+    let scope = PluginScope::new(tenant_id, db_id);
     let key = normalize_ext_name(name);
     self
-      .ext_meta_map
+      .state_map
       .borrow()
-      .keys()
-      .any(|(tid, db, ext)| *ext == key && !(*tid == tenant_id && *db == db_id))
+      .iter()
+      .any(|(other, state)| *other != scope && state.ext_meta_map.contains_key(&key))
   }
 
   /// Whether any other database still references the C function `name`.
@@ -434,12 +447,13 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
+    let scope = PluginScope::new(tenant_id, db_id);
     let key = name.to_ascii_lowercase();
     self
-      .c_func_meta_map
+      .state_map
       .borrow()
-      .keys()
-      .any(|(tid, db, func)| *func == key && !(*tid == tenant_id && *db == db_id))
+      .iter()
+      .any(|(other, state)| *other != scope && state.c_func_meta_map.contains_key(&key))
   }
 
   /// Available extensions merged across built-in Rust plugins and discovered `.control` manifests.
@@ -476,10 +490,14 @@ impl EmbedPluginHost {
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    self.ext_meta_map.borrow_mut().insert(
-      (tenant_id, db_id, normalize_ext_name(name)),
-      (schema_id, object_id),
-    );
+    let scope = PluginScope::new(tenant_id, db_id);
+    self
+      .state_map
+      .borrow_mut()
+      .entry(scope)
+      .or_default()
+      .ext_meta_map
+      .insert(normalize_ext_name(name), (schema_id, object_id));
   }
 
   /// Returns `(schema_id, object_id)` of a persisted extension.
@@ -489,10 +507,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .ext_meta_map
+      .state_map
       .borrow()
-      .get(&(tenant_id, db_id, normalize_ext_name(name)))
+      .get(&scope)
+      .and_then(|state| state.ext_meta_map.get(&normalize_ext_name(name)))
       .copied()
   }
 
@@ -503,10 +523,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .ext_meta_map
+      .state_map
       .borrow_mut()
-      .remove(&(tenant_id, db_id, normalize_ext_name(name)))
+      .get_mut(&scope)
+      .and_then(|state| state.ext_meta_map.remove(&normalize_ext_name(name)))
   }
 
   /// Lists `(name, object_id)` of every extension installed in one schema.
@@ -516,13 +538,19 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    self
-      .ext_meta_map
-      .borrow()
-      .iter()
-      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
-      .map(|((_, _, name), (_, oid))| (name.clone(), *oid))
-      .collect()
+    let scope = PluginScope::new(tenant_id, db_id);
+    let state_map = self.state_map.borrow();
+    state_map
+      .get(&scope)
+      .map(|state| {
+        state
+          .ext_meta_map
+          .iter()
+          .filter(|(_, (sid, _))| *sid == schema_id)
+          .map(|(name, (_, oid))| (name.clone(), *oid))
+          .collect()
+      })
+      .unwrap_or_default()
   }
 
   /// Records `(schema_id, object_id)` of a persisted C function.
@@ -534,10 +562,14 @@ impl EmbedPluginHost {
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    self.c_func_meta_map.borrow_mut().insert(
-      (tenant_id, db_id, name.to_ascii_lowercase()),
-      (schema_id, object_id),
-    );
+    let scope = PluginScope::new(tenant_id, db_id);
+    self
+      .state_map
+      .borrow_mut()
+      .entry(scope)
+      .or_default()
+      .c_func_meta_map
+      .insert(name.to_ascii_lowercase(), (schema_id, object_id));
   }
 
   /// Returns `(schema_id, object_id)` of a persisted C function.
@@ -547,10 +579,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .c_func_meta_map
+      .state_map
       .borrow()
-      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
+      .get(&scope)
+      .and_then(|state| state.c_func_meta_map.get(&name.to_ascii_lowercase()))
       .copied()
   }
 
@@ -561,10 +595,12 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
+    let scope = PluginScope::new(tenant_id, db_id);
     self
-      .c_func_meta_map
+      .state_map
       .borrow_mut()
-      .remove(&(tenant_id, db_id, name.to_ascii_lowercase()))
+      .get_mut(&scope)
+      .and_then(|state| state.c_func_meta_map.remove(&name.to_ascii_lowercase()))
   }
 
   /// Lists `(name, object_id)` of every C function registered in one schema.
@@ -574,13 +610,19 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    self
-      .c_func_meta_map
-      .borrow()
-      .iter()
-      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
-      .map(|((_, _, name), (_, oid))| (name.clone(), *oid))
-      .collect()
+    let scope = PluginScope::new(tenant_id, db_id);
+    let state_map = self.state_map.borrow();
+    state_map
+      .get(&scope)
+      .map(|state| {
+        state
+          .c_func_meta_map
+          .iter()
+          .filter(|(_, (sid, _))| *sid == schema_id)
+          .map(|(name, (_, oid))| (name.clone(), *oid))
+          .collect()
+      })
+      .unwrap_or_default()
   }
 
   /// Removes one loaded C function from the host records.
@@ -596,21 +638,30 @@ impl EmbedPluginHost {
     c_li: &[CFuncRow],
     registry: &mut PluginRegistry,
   ) {
-    let mut prev_ext = self.ext_meta_map.borrow_mut();
-    for ((_, _, name), _) in prev_ext.drain() {
-      let still_present = ext_li
-        .iter()
-        .any(|(_, _, _, _, ext)| normalize_ext_name(&ext.name) == name);
-      if !still_present {
-        let _ = registry.drop_extension(&name, true);
+    let mut fresh: HashMap<PluginScope, EmbedDbState> = HashMap::default();
+    for (tenant_id, db_id, schema_id, object_id, ext) in ext_li {
+      let state = fresh
+        .entry(PluginScope::new(*tenant_id, *db_id))
+        .or_default();
+      let key = normalize_ext_name(&ext.name);
+      state
+        .ext_meta_map
+        .insert(key.clone(), (*schema_id, *object_id));
+      state.ext_map.insert(key, ext.clone());
+    }
+    let live_name_li: Vec<String> = fresh
+      .values()
+      .flat_map(|state| state.ext_meta_map.keys().cloned())
+      .collect();
+    for state in self.state_map.replace(fresh).into_values() {
+      for name in state.ext_meta_map.into_keys() {
+        if !live_name_li.contains(&name) {
+          let _ = registry.drop_extension(&name, true);
+        }
       }
     }
-    let mut ext_records = self.ext_map.borrow_mut();
-    ext_records.clear();
-    for (tenant_id, db_id, schema_id, object_id, ext) in ext_li {
+    for (_, _, _, _, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
-      prev_ext.insert((*tenant_id, *db_id, key.clone()), (*schema_id, *object_id));
-      ext_records.insert((*tenant_id, *db_id, key.clone()), ext.clone());
       if ext.from_native_abi {
         if let Some(existing) = registry.installed(&key)
           && (existing.schema != ext.schema || existing.version != ext.version)
@@ -647,16 +698,18 @@ impl EmbedPluginHost {
         }
       }
     }
-    drop(prev_ext);
-
     self.c_func_li.borrow_mut().clear();
-    let mut cf_map = self.c_func_meta_map.borrow_mut();
-    cf_map.clear();
-    for (tenant_id, db_id, schema_id, object_id, cf) in c_li {
-      cf_map.insert(
-        (*tenant_id, *db_id, cf.name.to_ascii_lowercase()),
-        (*schema_id, *object_id),
-      );
+    {
+      let mut state_map = self.state_map.borrow_mut();
+      for (tenant_id, db_id, schema_id, object_id, cf) in c_li {
+        state_map
+          .entry(PluginScope::new(*tenant_id, *db_id))
+          .or_default()
+          .c_func_meta_map
+          .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
+      }
+    }
+    for (_, _, _, _, cf) in c_li {
       let _ = self.load_c_func(
         CFuncLoadReq {
           sql_name: cf.name.clone(),

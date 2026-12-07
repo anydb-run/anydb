@@ -2,8 +2,6 @@
 
 #[cfg(feature = "citext")]
 mod citext;
-#[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
-mod datum;
 #[cfg(feature = "fuzzystrmatch")]
 mod fuzzystrmatch;
 #[cfg(feature = "unaccent")]

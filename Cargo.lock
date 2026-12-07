@@ -96,6 +96,7 @@ dependencies = [
  "anydb_net",
  "anydb_parser",
  "anydb_partition",
+ "anydb_pg_abi",
  "anydb_pg_binder",
  "anydb_pg_err",
  "anydb_pg_proto",
@@ -576,6 +577,7 @@ dependencies = [
  "cc",
  "hipstr",
  "ihash",
+ "itoa",
  "libc",
  "thiserror 2.0.21",
  "uuid",
@@ -761,7 +763,6 @@ dependencies = [
 name = "anydb_plugin"
 version = "0.1.0"
 dependencies = [
- "anydb_pg_abi",
  "anydb_plugin_crypto",
  "anydb_plugin_hstore",
  "anydb_plugin_spi",
@@ -778,6 +779,7 @@ dependencies = [
  "anydb_plugin_spi",
  "getrandom 0.4.3",
  "hmac 0.13.0",
+ "itoa",
  "md-5 0.11.0",
  "pbkdf2",
  "pwhash",

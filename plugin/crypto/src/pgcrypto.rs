@@ -21,7 +21,8 @@ use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, arity_err,
+  datum_i32, datum_str, plugin_err,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use md5::{Digest as _, Md5};
@@ -30,10 +31,7 @@ use pwhash::unix::crypt as crypt_password;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use uuid::Uuid;
 
-use super::{
-  datum::{arity_err, datum_i32, datum_raw, datum_str},
-  sha1,
-};
+use super::{datum::datum_raw, sha1};
 
 /// PBKDF2 iteration count for the symmetric PGP key derivation.
 const PBKDF2_ITER_CNT: u32 = 10_000;

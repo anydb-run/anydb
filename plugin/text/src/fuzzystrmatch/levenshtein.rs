@@ -8,9 +8,7 @@
 use core::mem::swap;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE};
-use anydb_plugin_spi::{PluginHost, Result, plugin_err};
-
-use crate::datum::{arity_err, datum_i32, datum_str};
+use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_i32, datum_str, plugin_err};
 
 /// PostgreSQL's hard input limit for the Levenshtein family.
 const MAX_STRLEN: usize = 255;

@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 
 const DIR = import.meta.dirname,
-  RS_PATH = join(DIR, '..', 'src', 'matrix.rs'),
+  RS_PATH = join(DIR, '..', 'src', 'matrix', 'generated.rs'),
   SQL_PATH = join(DIR, '..', 'sql', 'anydb_pgext.sql'),
   // Type categories.
   KIND_INT = 0,

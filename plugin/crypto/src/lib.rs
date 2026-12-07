@@ -5,7 +5,7 @@
 //! focused submodules so a build that enables one extension never compiles the
 //! other.
 
-#[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
+#[cfg(feature = "pgcrypto")]
 mod datum;
 #[cfg(feature = "pgcrypto")]
 mod pgcrypto;

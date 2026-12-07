@@ -56,7 +56,7 @@ builtin_all = [
 ]
 # Weak activation: these extensions only exist on the PostgreSQL path, so they
 # must not pull `anydb_plugin` in when `pg` is disabled.
-pg_abi = ["anydb_plugin?/pg_abi"]
+pg_abi = ["dep:anydb_pg_abi", "anydb_plugin?/pg_abi"]
 pg_trgm = ["anydb_plugin?/pg_trgm"]
 pgcrypto = ["anydb_plugin?/pgcrypto"]
 uuid_ossp = ["anydb_plugin?/uuid_ossp"]
@@ -101,6 +101,7 @@ anydb_kv_proto.workspace = true
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
+anydb_pg_abi = { workspace = true, optional = true }
 anydb_pg_err = { workspace = true, optional = true }
 anydb_pg_binder = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }

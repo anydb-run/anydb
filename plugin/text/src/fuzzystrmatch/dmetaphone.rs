@@ -4,9 +4,7 @@
 //! capped at four ASCII bytes, matching `dmetaphone()`/`dmetaphone_alt()`.
 
 use anydb_base::OwnedDatum;
-use anydb_plugin_spi::{PluginHost, Result};
-
-use crate::datum::{arity_err, datum_str};
+use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str};
 
 /// Output buffer length (the algorithm truncates both codes to four bytes).
 const CODE_LEN: usize = 4;

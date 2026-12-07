@@ -10,15 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result, arity_err,
+  datum_str, plugin_err,
 };
 use md5::{Digest as _, Md5};
 use uuid::Uuid;
 
-use super::{
-  datum::{arity_err, datum_str},
-  sha1,
-};
+use super::sha1;
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.
 const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;

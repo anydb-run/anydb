@@ -7,12 +7,14 @@ pub(crate) mod control;
 pub(crate) mod cryptohash;
 pub mod error;
 pub(crate) mod error_shim;
+pub mod ffi;
 pub(crate) mod fmgr;
 pub(crate) mod guc;
 pub(crate) mod hash;
 pub(crate) mod loader;
 pub(crate) mod memctx;
 pub(crate) mod misc;
+pub mod scope;
 pub(crate) mod script;
 pub(crate) mod spi_shim;
 pub(crate) mod srf;
@@ -51,6 +53,7 @@ use crate::{
 pub use crate::{
   error::{AbiError, Result},
   loader::ensure_abi_symbol_link,
+  scope::{AbiScope, AbiScopeGuard},
 };
 
 /// Parsed `.control` metadata and SQL installation statements ready for async execution.
@@ -178,7 +181,11 @@ impl PgAbiHost {
     build_artifact_path("upstream", true)
   }
 
-  /// Initializes the ABI host with standard `$ANYDB_EXT_DIR` and PostgreSQL system directories.
+  /// Initializes the ABI host from the explicit `$ANYDB_EXT_DIR` search path.
+  ///
+  /// Every search directory is configured explicitly, either through the
+  /// environment or [`Self::add_search_dir`]; the host never probes a host
+  /// PostgreSQL installation behind the deployment's back.
   #[must_use]
   pub fn new() -> Self {
     ensure_abi_symbol_link();
@@ -188,30 +195,6 @@ impl PgAbiHost {
       for part in custom.split(':').filter(|s| !s.is_empty()) {
         let p = PathBuf::from(part);
         control_dir_li.push(p.clone());
-        lib_dir_li.push(p);
-      }
-    }
-    for candidate in [
-      "/usr/share/postgresql/19/extension",
-      "/usr/share/postgresql/18/extension",
-      "/usr/share/postgresql/17/extension",
-      "/usr/share/postgresql/16/extension",
-      "/usr/local/pgsql/share/extension",
-    ] {
-      let p = PathBuf::from(candidate);
-      if p.is_dir() {
-        control_dir_li.push(p);
-      }
-    }
-    for candidate in [
-      "/usr/lib/postgresql/19/lib",
-      "/usr/lib/postgresql/18/lib",
-      "/usr/lib/postgresql/17/lib",
-      "/usr/lib/postgresql/16/lib",
-      "/usr/local/pgsql/lib",
-    ] {
-      let p = PathBuf::from(candidate);
-      if p.is_dir() {
         lib_dir_li.push(p);
       }
     }

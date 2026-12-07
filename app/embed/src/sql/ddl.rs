@@ -30,6 +30,8 @@ use anydb_partition::{
   BoundValue, DetachPhase, DetachPoll, PartBound, PartValue, Partition, PartitionMeta,
   PartitionStrategy, begin_detach, poll_detach,
 };
+#[cfg(feature = "pg_abi")]
+use anydb_pg_abi::parse_created_type_def;
 use anydb_pg_binder::{
   bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
   rls::{PolicyCmd, RlsPolicy},
@@ -46,8 +48,6 @@ use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
 };
-#[cfg(feature = "pg_abi")]
-use anydb_plugin::pg_abi::parse_created_type_def;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};

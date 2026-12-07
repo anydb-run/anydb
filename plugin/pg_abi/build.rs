@@ -203,67 +203,26 @@ fn compile_upstream_contrib(out_dir: &Path) {
   ));
 }
 
-/// Locates the mirrored upstream `contrib` tree, allowing an explicit override.
+/// Locates the mirrored upstream `contrib` tree named by `PG_ABI_PG19_CONTRIB`.
+///
+/// The path is explicit so a shared `target` directory reused from another
+/// worktree can never pick up an unrelated source tree.
 fn upstream_contrib_dir() -> Option<PathBuf> {
-  if let Some(path) = var_os_path("PG_ABI_PG19_CONTRIB")
-    && path.is_dir()
-  {
-    return Some(path);
-  }
-  let manifest_dir = var_os_path("CARGO_MANIFEST_DIR")?;
-  // `anydb/plugin/pg_abi` -> repository root -> `ref/protocol/postgres/contrib`.
-  let candidate = manifest_dir
-    .join("..")
-    .join("..")
-    .join("..")
-    .join("ref")
-    .join("protocol")
-    .join("postgres")
-    .join("contrib");
-  candidate.is_dir().then_some(candidate)
+  var_os_path("PG_ABI_PG19_CONTRIB").filter(|path| path.is_dir())
 }
 
-/// Locates a PostgreSQL 19 server include directory (`postgres.h` + `pg_config.h`).
+/// Locates the PostgreSQL 19 server include directory named by an explicit
+/// environment variable (`postgres.h` + `pg_config.h` must both exist).
+///
+/// The build script never probes the host filesystem: an operator building the
+/// upstream `contrib` fixtures must name the include tree explicitly.
 fn pg19_include_dir() -> Option<PathBuf> {
-  let mut candidate_li = Vec::new();
-  for key in ["PG_ABI_PG19_INCLUDE", "PG19_INCLUDE", "PG_INCLUDE_SERVER"] {
-    if let Some(path) = var_os_path(key) {
-      candidate_li.push(path);
-    }
-  }
-  if let Some(home) = var_os_path("HOME") {
-    candidate_li.push(
-      home
-        .join(".jcode")
-        .join("scratch")
-        .join("pg19")
-        .join("include")
-        .join("postgresql")
-        .join("server"),
-    );
-    candidate_li.push(home.join("pgsql19").join("include").join("server"));
-    candidate_li.push(
-      home
-        .join(".local")
-        .join("pgsql19")
-        .join("include")
-        .join("server"),
-    );
-  }
-  candidate_li.extend(
-    [
-      "/usr/include/postgresql/19/server",
-      "/usr/include/postgresql/server",
-      "/usr/local/pgsql/include/server",
-      "/usr/local/include/postgresql/server",
-      "/opt/homebrew/opt/postgresql@19/include/server",
-      "/opt/postgresql/19/include/server",
-    ]
-    .map(PathBuf::from),
-  );
-  candidate_li.into_iter().find(|path| {
-    path.join("postgres.h").is_file() && path.join("pg_config.h").is_file() && is_pg19(path)
-  })
+  ["PG_ABI_PG19_INCLUDE", "PG19_INCLUDE", "PG_INCLUDE_SERVER"]
+    .into_iter()
+    .filter_map(var_os_path)
+    .find(|path| {
+      path.join("postgres.h").is_file() && path.join("pg_config.h").is_file() && is_pg19(path)
+    })
 }
 
 /// Whether `pg_config.h` under `include_dir` targets PostgreSQL 19 or newer.
