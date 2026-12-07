@@ -8,7 +8,7 @@ use anydb_sql_vm::{
 use super::{Compiler, stmt::assign};
 use crate::{
   Result,
-  builtin::{LobKind, proc_out_mask},
+  builtin::{LobKind, normalize, proc_out_mask},
   lex::TokenKind,
   marker::{call_marker, record_set_marker},
 };
@@ -164,7 +164,7 @@ impl Compiler<'_> {
     }
     self.expect_symbol(";")?;
     if !into_li.is_empty() {
-      if crate::builtin::normalize(&name) == "DBMS_LOB.CREATETEMPORARY" {
+      if normalize(&name) == "DBMS_LOB.CREATETEMPORARY" {
         let kind = into_li
           .first()
           .and_then(|place| match place {
