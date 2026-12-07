@@ -26,6 +26,10 @@ pub type SetPluginFn =
 pub type SetPluginFnPtr = fn(&[OwnedDatum], &mut dyn PluginHost) -> Result<Vec<Vec<OwnedDatum>>>;
 
 /// Callable implementation of one registered plugin function.
+///
+/// Built-in extensions use the bare function-pointer variants on every call
+/// path. The capturing-closure variants exist only for foreign handlers that
+/// must keep per-install state alive (native C symbols and SQL UDF bodies).
 #[derive(Clone)]
 pub enum PluginFuncHandler {
   /// Single-value scalar function backed by a capturing closure.

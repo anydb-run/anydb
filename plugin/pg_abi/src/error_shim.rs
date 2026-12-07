@@ -16,7 +16,7 @@ use crate::error::AbiError;
 pub const PG_ERROR_LEVEL: c_int = 21;
 
 unsafe extern "C" {
-  fn anydb_abi_longjmp();
+  fn anydb_abi_longjmp() -> !;
 }
 
 #[derive(Default)]
@@ -148,8 +148,7 @@ pub unsafe fn raise_pg_error_owned(sqlstate: &'static str, message: String) -> !
     };
   });
   // SAFETY: Unwinds to the enclosing `anydb_abi_call_v1` trampoline.
-  unsafe { anydb_abi_longjmp() };
-  unreachable!("PostgreSQL error trampoline returned control to the shim")
+  unsafe { anydb_abi_longjmp() }
 }
 
 unsafe fn cstr_to_string(msg: *const c_char) -> String {

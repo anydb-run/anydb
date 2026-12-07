@@ -25,6 +25,7 @@ use crate::{
   },
   func::{PluginFuncDef, func_key},
   host::{PluginHost, Result, plugin_err},
+  scope::{BuiltinCatalog, PluginDelta, PluginScope, PluginUndoOp},
   set::PgPlugin,
 };
 
@@ -40,21 +41,6 @@ pub struct FuncSig {
   pub arg_ty_li: Vec<SqlType>,
   /// Whether the function accepts trailing extra arguments.
   pub variadic: bool,
-}
-
-/// Immutable built-in catalog entry: provider plus its captured manifest.
-#[derive(Clone)]
-struct BuiltinEntry {
-  plugin: Rc<dyn PgPlugin>,
-  manifest: PluginManifest,
-}
-
-impl fmt::Debug for BuiltinEntry {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("BuiltinEntry")
-      .field("name", &self.manifest.name)
-      .finish_non_exhaustive()
-  }
 }
 
 /// Contributions registered into the runtime maps by one extension install.
@@ -130,7 +116,7 @@ pub struct InstallExtOpt<'a> {
 /// Single-core extension & custom C-function registry shared across SQL bind and execution.
 pub struct PluginRegistry {
   next_oid: u32,
-  builtin_map: HashMap<String, BuiltinEntry>,
+  builtin: BuiltinCatalog,
   installed_map: HashMap<String, InstalledExtension>,
   /// Lower-case function name -> candidate overloads.
   func_map: HashMap<String, Vec<PluginFuncDef>>,
@@ -151,7 +137,7 @@ impl Default for PluginRegistry {
 impl fmt::Debug for PluginRegistry {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("PluginRegistry")
-      .field("builtin_cnt", &self.builtin_map.len())
+      .field("builtin_cnt", &self.builtin.len())
       .field("installed_cnt", &self.installed_map.len())
       .field("func_cnt", &self.func_map.len())
       .finish_non_exhaustive()
@@ -166,7 +152,7 @@ impl PluginRegistry {
   pub fn new() -> Self {
     Self {
       next_oid: Self::FIRST_EXT_OID,
-      builtin_map: HashMap::new(),
+      builtin: BuiltinCatalog::new(),
       installed_map: HashMap::new(),
       func_map: HashMap::new(),
       op_map: HashMap::new(),
@@ -216,24 +202,25 @@ impl PluginRegistry {
     manifest: PluginManifest,
   ) {
     let key = normalize_ext_name(&name.into());
-    self
-      .builtin_map
-      .insert(key, BuiltinEntry { plugin, manifest });
+    self.builtin.register(key, plugin, manifest);
+  }
+
+  /// Borrows the immutable compiled-in catalog shared by every database.
+  #[inline]
+  pub const fn builtin_catalog(&self) -> &BuiltinCatalog {
+    &self.builtin
   }
 
   /// Returns whether a built-in Rust plugin with `name` is compiled in and available.
   pub fn has_builtin(&self, name: &str) -> bool {
     let key = normalize_ext_name(name);
-    self.builtin_map.contains_key(&key)
+    self.builtin.contains(&key)
   }
 
   /// Looks up a built-in manifest without installing it.
   pub fn builtin_manifest(&self, name: &str) -> Option<PluginManifest> {
     let key = normalize_ext_name(name);
-    self
-      .builtin_map
-      .get(&key)
-      .map(|entry| entry.manifest.clone())
+    self.builtin.get(&key).map(|entry| entry.manifest.clone())
   }
 
   /// Returns whether an extension is already installed in this database/instance.
@@ -311,7 +298,7 @@ impl PluginRegistry {
     host: &mut Option<&mut dyn PluginHost>,
     in_progress: &mut Vec<String>,
   ) -> Result<bool> {
-    let entry = self.builtin_map.get(key).cloned().ok_or_else(|| {
+    let entry = self.builtin.get(key).cloned().ok_or_else(|| {
       plugin_err(
         SQLSTATE_UNDEFINED_OBJECT,
         format!("extension \"{key}\" is not available"),
@@ -583,7 +570,7 @@ impl PluginRegistry {
     for ext in installed_li {
       let key = normalize_ext_name(&ext.name);
       if !ext.from_native_abi
-        && let Some(entry) = self.builtin_map.get(&key).cloned()
+        && let Some(entry) = self.builtin.get(&key).cloned()
       {
         register_into(&mut rebuilt, &entry.plugin);
       }
@@ -671,7 +658,7 @@ impl PluginRegistry {
         self.drop_extension_cascade(&dependent, true, None, true)?;
       }
     }
-    if let Some(plugin) = self.builtin_map.get(&key).map(|entry| entry.plugin.clone())
+    if let Some(plugin) = self.builtin.get(&key).map(|entry| entry.plugin.clone())
       && let Some(sql_host) = host.as_mut()
     {
       plugin.on_drop(&mut **sql_host)?;
@@ -896,8 +883,8 @@ impl PluginRegistry {
 
   /// Lists every built-in and installed extension sorted by name (`pg_available_extensions`).
   pub fn available_li(&self) -> Vec<AvailableExtension> {
-    let mut out = Vec::with_capacity(self.builtin_map.len() + self.installed_map.len());
-    for (name, entry) in &self.builtin_map {
+    let mut out = Vec::with_capacity(self.builtin.len() + self.installed_map.len());
+    for (name, entry) in self.builtin.iter() {
       let installed = self.installed_map.get(name);
       out.push(AvailableExtension {
         name: name.clone(),
@@ -907,7 +894,7 @@ impl PluginRegistry {
       });
     }
     for (name, installed) in &self.installed_map {
-      if !self.builtin_map.contains_key(name) {
+      if !self.builtin.contains(name) {
         out.push(AvailableExtension {
           name: name.clone(),
           default_version: installed.version.clone(),
@@ -928,6 +915,99 @@ impl PluginRegistry {
     }
     out.sort_by(|left, right| left.name.cmp(&right.name));
     out
+  }
+
+  /// Opens a transactional undo log bound to one database scope.
+  #[must_use]
+  pub fn begin_delta(&self, scope: PluginScope) -> PluginDelta {
+    PluginDelta::new(scope)
+  }
+
+  /// Applies the recorded reverse operations and empties `delta`.
+  pub fn rollback_delta(&mut self, delta: &mut PluginDelta) {
+    let op_li = delta.take_all();
+    self.apply_undo_li(op_li);
+  }
+
+  /// Installs a built-in plugin while recording the transaction undo operation.
+  pub fn install_builtin_recorded(
+    &mut self,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    host: Option<&mut dyn PluginHost>,
+    delta: &mut PluginDelta,
+  ) -> Result<bool> {
+    let before_li: Vec<String> = self.installed_map.keys().cloned().collect();
+    let installed = self.install_builtin_with_host(name, opt, host)?;
+    if installed {
+      // Record cascaded prerequisites too, in installation order; the delta
+      // replays reverse operations, so dependents unload before their deps.
+      for ext in self.installed_li() {
+        if !before_li.contains(&ext.name) {
+          delta.push(PluginUndoOp::RemoveInstalled(ext.name));
+        }
+      }
+    }
+    Ok(installed)
+  }
+
+  /// Drops an extension while recording the transaction undo operation.
+  pub fn drop_extension_recorded(
+    &mut self,
+    name: &str,
+    if_exists: bool,
+    host: Option<&mut dyn PluginHost>,
+    delta: &mut PluginDelta,
+  ) -> Result<bool> {
+    let prev = self.installed(name).cloned();
+    let dropped = self.drop_extension_with_host(name, if_exists, host)?;
+    if dropped && let Some(ext) = prev {
+      delta.push(PluginUndoOp::RestoreInstalled(ext));
+    }
+    Ok(dropped)
+  }
+
+  /// Applies reverse operations in the order supplied by [`PluginDelta`].
+  pub fn apply_undo_li(&mut self, op_li: Vec<PluginUndoOp>) {
+    for op in op_li {
+      match op {
+        PluginUndoOp::RemoveFunc(func) => {
+          self.remove_func_sig(&FuncSig {
+            name: func.name,
+            arg_ty_li: func.arg_ty_li,
+            variadic: func.variadic,
+          });
+        }
+        PluginUndoOp::RestoreFunc(func) => self.register_func(func),
+        PluginUndoOp::RemoveOp(op) => self.remove_op(&op),
+        PluginUndoOp::RestoreOp(op) => self.register_op(op),
+        PluginUndoOp::RemoveType(name) => {
+          self.type_map.remove(&normalize_type_key(&name));
+        }
+        PluginUndoOp::RestoreType(ty) => self.register_type(ty),
+        PluginUndoOp::RemoveGuc(name) => {
+          let key = normalize_type_key(&name);
+          self.guc_map.remove(&key);
+          self.guc_def_map.remove(&key);
+        }
+        PluginUndoOp::RestoreGuc(guc) => self.register_guc(guc),
+        PluginUndoOp::RemoveIndexAm(am) => self.remove_index_am(&am),
+        PluginUndoOp::RestoreIndexAm(am) => self.merge_index_am(&am),
+        PluginUndoOp::RemoveInstalled(name) => {
+          let key = normalize_ext_name(&name);
+          if let Some(ext) = self.installed_map.remove(&key) {
+            self.remove_owned(&ext);
+          }
+        }
+        PluginUndoOp::RestoreInstalled(ext) => {
+          let key = normalize_ext_name(&ext.name);
+          if let Some(entry) = self.builtin.get(&key).cloned() {
+            self.register_contribution(&entry.plugin);
+          }
+          self.installed_map.insert(key, ext);
+        }
+      }
+    }
   }
 }
 

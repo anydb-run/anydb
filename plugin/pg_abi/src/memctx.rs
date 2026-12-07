@@ -8,7 +8,7 @@ use core::{
   cell::RefCell,
   cmp::min,
   ffi::{c_char, c_int, c_void},
-  mem::{MaybeUninit, take},
+  mem::take,
   ptr::{copy_nonoverlapping, null_mut, write_bytes},
   slice,
 };
@@ -19,7 +19,6 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{array::MAX_ALLOC_SIZE, error_shim::raise_now};
 
-const HEADER_MAGIC: u64 = 0x5047_5449_4B56_4D43;
 const ALLOC_ALIGN: usize = 16;
 const MCXT_ALLOC_HUGE: c_int = 0x01;
 const MCXT_ALLOC_NO_OOM: c_int = 0x02;
@@ -31,14 +30,6 @@ unsafe extern "C" {
   fn anydb_abi_set_top_mcxt(cxt: *mut c_void);
 }
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct AllocHeader {
-  magic: u64,
-  user_size: usize,
-  ctx_id: u64,
-}
-
 #[repr(C)]
 struct MemoryContextHandle {
   ctx_id: u64,
@@ -47,6 +38,7 @@ struct MemoryContextHandle {
 struct ChunkEntry {
   base_ptr: *mut u8,
   layout: Layout,
+  user_size: usize,
 }
 
 struct ContextArena {
@@ -107,12 +99,35 @@ impl MemRuntime {
   fn c_active_id(&self) -> Option<u64> {
     // SAFETY: Reads exported C pointer global.
     let c_cur = unsafe { anydb_abi_get_current_mcxt() };
-    if c_cur.is_null() {
+    self.ctx_id_of_handle(c_cur)
+  }
+
+  /// Maps a `MemoryContext` handle back to its arena id without dereferencing it.
+  ///
+  /// The registry is the sole authority: a pointer that does not match a live
+  /// `MemoryContextHandle` address is never treated as a context.
+  fn ctx_id_of_handle(&self, ptr: *mut c_void) -> Option<u64> {
+    if ptr.is_null() {
       return None;
     }
-    // SAFETY: Any non-null pointer written by our arena points to a live MemoryContextHandle.
-    let cid = unsafe { (*c_cur.cast::<MemoryContextHandle>()).ctx_id };
-    self.ctx_map.contains_key(&cid).then_some(cid)
+    self.ctx_map.iter().find_map(|(&ctx_id, arena)| {
+      let handle_ptr = (&raw const *arena.handle).cast_mut().cast::<c_void>();
+      (handle_ptr == ptr).then_some(ctx_id)
+    })
+  }
+
+  /// Finds a tracked allocation by user pointer without reading its header first.
+  fn chunk_lookup(&self, user_ptr: *mut c_void) -> Option<(u64, usize)> {
+    if user_ptr.is_null() {
+      return None;
+    }
+    let key = user_ptr as usize;
+    self.ctx_map.iter().find_map(|(&ctx_id, arena)| {
+      arena
+        .chunk_map
+        .get(&key)
+        .map(|entry| (ctx_id, entry.user_size))
+    })
   }
 
   fn create_context(&mut self, parent_id: u64) -> *mut c_void {
@@ -150,30 +165,17 @@ impl MemRuntime {
           .map_or(self.top_id, |_| self.current_id)
       });
     }
-    // SAFETY: Opaque `MemoryContext` pointers originate from `MemoryContextHandle`.
-    let cid = unsafe { (*cxt.cast::<MemoryContextHandle>()).ctx_id };
-    if self.ctx_map.contains_key(&cid) {
-      cid
-    } else {
-      self.current_id
-    }
+    self.ctx_id_of_handle(cxt).unwrap_or(self.current_id)
   }
 
   fn alloc_in(&mut self, ctx_id: u64, size: usize, zeroed: bool, no_oom: bool) -> *mut c_void {
-    let header_size = size_of::<AllocHeader>();
-    // Resolve the owning arena before recording it in the header, so `pfree` always hits.
+    // Resolve the owning arena before recording the chunk, so `pfree` always hits.
     let arena_id = if self.ctx_map.contains_key(&ctx_id) {
       ctx_id
     } else {
       self.top_id
     };
-    let actual_size = size.max(1);
-    let Some(total) = header_size.checked_add(actual_size) else {
-      if no_oom {
-        return null_mut();
-      }
-      raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "palloc size overflow");
-    };
+    let total = size.max(1);
     if size > MAX_ALLOC_SIZE {
       if no_oom {
         return null_mut();
@@ -203,34 +205,26 @@ impl MemRuntime {
       }
       raise_now(SQLSTATE_OUT_OF_MEMORY, "out of memory");
     }
-    let hdr = AllocHeader {
-      magic: HEADER_MAGIC,
-      user_size: size,
-      ctx_id: arena_id,
-    };
-    // SAFETY: `base_ptr` holds at least `header_size` bytes aligned to 16.
-    unsafe {
-      copy_nonoverlapping((&raw const hdr).cast::<u8>(), base_ptr, header_size);
-    }
-    // SAFETY: Adding `header_size` stays strictly within the allocated region.
-    let user_ptr = unsafe { base_ptr.add(header_size) };
     if let Some(arena) = self.ctx_map.get_mut(&arena_id) {
-      arena
-        .chunk_map
-        .insert(user_ptr as usize, ChunkEntry { base_ptr, layout });
+      arena.chunk_map.insert(
+        base_ptr as usize,
+        ChunkEntry {
+          base_ptr,
+          layout,
+          user_size: size,
+        },
+      );
     }
-    user_ptr.cast::<c_void>()
+    base_ptr.cast::<c_void>()
   }
 
   fn free_ptr(&mut self, user_ptr: *mut c_void) {
-    if user_ptr.is_null() {
-      return;
-    }
-    let Some(hdr) = read_header(user_ptr) else {
+    let key = user_ptr as usize;
+    let Some((ctx_id, _)) = self.chunk_lookup(user_ptr) else {
       return;
     };
-    if let Some(arena) = self.ctx_map.get_mut(&hdr.ctx_id)
-      && let Some(entry) = arena.chunk_map.remove(&(user_ptr as usize))
+    if let Some(arena) = self.ctx_map.get_mut(&ctx_id)
+      && let Some(entry) = arena.chunk_map.remove(&key)
     {
       // SAFETY: Matches the exact `Layout` returned from `alloc` / `alloc_zeroed`.
       unsafe { dealloc(entry.base_ptr, entry.layout) };
@@ -241,14 +235,14 @@ impl MemRuntime {
     if user_ptr.is_null() {
       return self.alloc_in(self.current_id, new_size, false, false);
     }
-    let Some(hdr) = read_header(user_ptr) else {
+    let Some((ctx_id, user_size)) = self.chunk_lookup(user_ptr) else {
       return null_mut();
     };
-    let dst = self.alloc_in(hdr.ctx_id, new_size, false, false);
+    let dst = self.alloc_in(ctx_id, new_size, false, false);
     if dst.is_null() {
       return null_mut();
     }
-    let copy_len = min(hdr.user_size, new_size);
+    let copy_len = min(user_size, new_size);
     if copy_len > 0 {
       // SAFETY: Source and freshly allocated destination do not overlap and fit `copy_len`.
       unsafe {
@@ -296,21 +290,6 @@ impl MemRuntime {
       }
     }
   }
-}
-
-fn read_header(user_ptr: *mut c_void) -> Option<AllocHeader> {
-  let mut hdr = MaybeUninit::<AllocHeader>::uninit();
-  // SAFETY: Copies preceding `AllocHeader` bytes from a valid `palloc` pointer.
-  let hdr = unsafe {
-    let hdr_ptr = user_ptr.cast::<u8>().sub(size_of::<AllocHeader>());
-    copy_nonoverlapping(
-      hdr_ptr,
-      hdr.as_mut_ptr().cast::<u8>(),
-      size_of::<AllocHeader>(),
-    );
-    hdr.assume_init()
-  };
-  (hdr.magic == HEADER_MAGIC).then_some(hdr)
 }
 
 thread_local! {
@@ -602,10 +581,11 @@ pub unsafe extern "C" fn alloc_set_context_create_internal(
 /// `pointer` must be null or previously returned by `palloc`.
 #[unsafe(export_name = "GetMemoryChunkSpace")]
 pub unsafe extern "C" fn get_memory_chunk_space(pointer: *mut c_void) -> usize {
-  if pointer.is_null() {
-    return 0;
-  }
-  read_header(pointer).map_or(0, |hdr| hdr.user_size + size_of::<AllocHeader>())
+  MEM_RUNTIME.with(|rt| {
+    rt.borrow()
+      .chunk_lookup(pointer)
+      .map_or(0, |(_, user_size)| user_size)
+  })
 }
 
 /// Callback used by `csrc/pg_trampoline.c::psprintf` to allocate NUL-terminated formatted strings.
@@ -624,5 +604,32 @@ pub unsafe extern "C" fn anydb_abi_palloc_fmt(buf: *const c_char, len: c_int) ->
     }
     write_bytes(dst.add(n), 0, 1);
     dst.cast::<c_void>()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn foreign_pointer_is_never_dereferenced() {
+    let mut local = 0_u8;
+    let foreign = (&raw mut local).cast::<c_void>();
+    // SAFETY: The registry must reject the unregistered pointer before dereferencing it.
+    assert_eq!(unsafe { get_memory_chunk_space(foreign) }, 0);
+    // SAFETY: Freeing an unregistered pointer is a no-op, not a header read.
+    unsafe { pfree(foreign) };
+    assert_eq!(local, 0);
+  }
+
+  #[test]
+  fn allocated_pointer_reports_its_tracked_size() {
+    // SAFETY: The call runs on the test thread with an initialized arena.
+    let ptr = unsafe { palloc(64) };
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` came from `palloc` and is still live.
+    assert!(unsafe { get_memory_chunk_space(ptr) } >= 64);
+    // SAFETY: Returns the same live allocation exactly once.
+    unsafe { pfree(ptr) };
   }
 }

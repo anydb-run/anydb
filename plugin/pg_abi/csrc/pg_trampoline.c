@@ -24,7 +24,34 @@ extern void *anydb_abi_palloc_fmt(const char *buf, int len);
 sigjmp_buf *PG_exception_stack = NULL;
 void *error_context_stack = NULL;
 static _Thread_local sigjmp_buf *anydb_tls_jmp_stack = NULL;
+/* Rust `AbiScope` mirrors `(tenant, database)` into these thread-local slots,
+ * so every C-side jump frame, error buffer and memory arena stays scoped to the
+ * database that entered the call chain. */
+static _Thread_local uint64_t anydb_tls_scope_tenant = 0;
+static _Thread_local uint64_t anydb_tls_scope_db = 0;
+static _Thread_local int anydb_tls_scope_active = 0;
 volatile int InterruptPending = 0;
+
+void anydb_abi_scope_set(uint64_t tenant_id, uint64_t db_id) {
+  anydb_tls_scope_tenant = tenant_id;
+  anydb_tls_scope_db = db_id;
+  anydb_tls_scope_active = 1;
+}
+
+void anydb_abi_scope_clear(void) {
+  anydb_tls_scope_tenant = 0;
+  anydb_tls_scope_db = 0;
+  anydb_tls_scope_active = 0;
+}
+
+int anydb_abi_scope_current(uint64_t *tenant_id, uint64_t *db_id) {
+  if (tenant_id == NULL || db_id == NULL) {
+    return 0;
+  }
+  *tenant_id = anydb_tls_scope_tenant;
+  *db_id = anydb_tls_scope_db;
+  return anydb_tls_scope_active;
+}
 
 /* Core global pointers exported for PostgreSQL extensions. */
 void *TopMemoryContext = NULL;
@@ -79,7 +106,7 @@ int anydb_abi_call_init(void (*fn)(void)) {
   return 1;
 }
 
-void anydb_abi_longjmp(void) {
+_Noreturn void anydb_abi_longjmp(void) {
   sigjmp_buf *target = anydb_tls_jmp_stack != NULL ? anydb_tls_jmp_stack : PG_exception_stack;
   if (target != NULL) {
     siglongjmp(*target, 1);

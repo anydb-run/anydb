@@ -1,11 +1,13 @@
-//! Shared argument conversions for the text extensions.
+//! Shared argument conversions for built-in and native plugin handlers.
 
 use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_plugin_spi::{PluginErr, Result, plugin_err};
+
+use crate::host::{PluginErr, Result, plugin_err};
 
 /// Borrows a UTF-8 string from a `text` or `bytea` datum.
+#[inline]
 pub fn datum_str(datum: &OwnedDatum) -> Result<&str> {
   match datum {
     OwnedDatum::Text(text) => Ok(text.as_str()),
@@ -19,7 +21,7 @@ pub fn datum_str(datum: &OwnedDatum) -> Result<&str> {
 }
 
 /// Borrows an `int2`/`int4`/`int8` value as `i32`.
-#[cfg(feature = "fuzzystrmatch")]
+#[inline]
 pub fn datum_i32(datum: &OwnedDatum) -> Result<i32> {
   match datum {
     OwnedDatum::Int2(value) => Ok(i32::from(*value)),
@@ -34,6 +36,7 @@ pub fn datum_i32(datum: &OwnedDatum) -> Result<i32> {
 }
 
 /// Builds the diagnostic returned by a handler whose argument count is wrong.
+#[inline]
 pub fn arity_err(name: &str, got: usize) -> PluginErr {
   plugin_err(
     SQLSTATE_INVALID_PARAMETER_VALUE,

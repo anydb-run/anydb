@@ -24,7 +24,9 @@ builtin_all = [
   "pgvector",
   "hstore"
 ]
-pg_abi = ["dep:anydb_pg_abi"]
+# The native C-ABI host lives in `anydb_pg_abi`; enabling this feature only
+# advertises native discovery to `builtin_plugin_set`.
+pg_abi = []
 pg_trgm = ["dep:anydb_plugin_trgm"]
 pgcrypto = ["dep:anydb_plugin_crypto", "anydb_plugin_crypto/pgcrypto"]
 uuid_ossp = ["dep:anydb_plugin_crypto", "anydb_plugin_crypto/uuid_ossp"]
@@ -36,7 +38,6 @@ hstore = ["dep:anydb_plugin_hstore"]
 
 [dependencies]
 anydb_plugin_spi.workspace = true
-anydb_pg_abi = { workspace = true, optional = true }
 anydb_plugin_trgm = { workspace = true, optional = true }
 anydb_plugin_crypto = { workspace = true, optional = true, default-features = false }
 anydb_plugin_text = { workspace = true, optional = true, default-features = false }

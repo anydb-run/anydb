@@ -6,10 +6,8 @@ use std::borrow::Cow;
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginTypeDef, Result,
-  ScalarPluginFnPtr,
+  ScalarPluginFnPtr, arity_err, datum_str,
 };
-
-use super::datum::{arity_err, datum_str};
 
 /// PostgreSQL `citext` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]

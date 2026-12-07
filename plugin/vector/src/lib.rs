@@ -16,7 +16,7 @@ use anydb_base::{
 };
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginTypeDef, Result, plugin_err,
+  PluginTypeDef, Result, arity_err, plugin_err,
 };
 use anydb_tuple::{Error, VectorFloat32Ref};
 
@@ -275,14 +275,8 @@ fn tuple_err(error: anydb_tuple::Error) -> anydb_plugin_spi::PluginErr {
   plugin_err(sqlstate, error.to_string())
 }
 
-fn arity_err(name: &str, expected: usize, actual: usize) -> anydb_plugin_spi::PluginErr {
-  plugin_err(
-    SQLSTATE_INVALID_PARAMETER_VALUE,
-    format!("function {name} expects {expected} argument(s), got {actual}"),
-  )
-}
-
-/// Validates dimension bounds and element finiteness, normalizing `-0.0`.
+/// Validates dimension bounds and element finiteness for handlers that do not
+/// borrow the vector through [`VectorFloat32Ref`].
 fn check_vec(value: &[f32]) -> Result<()> {
   if value.len() < MIN_DIM {
     return Err(min_dim_err());
@@ -325,11 +319,20 @@ fn parse_vec_text(raw: &str) -> Result<Vec<f32>> {
 }
 
 fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
+  let value = datum_vec_inner(datum)?;
+  check_vec(&value)?;
+  Ok(value)
+}
+
+/// Borrows a vector for distance kernels that validate it once in
+/// [`VectorFloat32Ref::from_f32`], avoiding a second element scan here.
+fn datum_vec_kernel(datum: &OwnedDatum) -> Result<VecCow<'_>> {
+  datum_vec_inner(datum)
+}
+
+fn datum_vec_inner(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   match datum {
-    OwnedDatum::Vector(value) => {
-      check_vec(value)?;
-      Ok(Cow::Borrowed(value.as_slice()))
-    }
+    OwnedDatum::Vector(value) => Ok(Cow::Borrowed(value.as_slice())),
     OwnedDatum::Text(text) => Ok(Cow::Owned(parse_vec_text(text.as_str())?)),
     _ => Err(plugin_err(
       SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -340,9 +343,9 @@ fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
 
 fn vector_pair<'a>(arg_li: &'a [OwnedDatum], name: &str) -> Result<VecPair<'a>> {
   let [left, right] = arg_li else {
-    return Err(arity_err(name, 2, arg_li.len()));
+    return Err(arity_err(name, arg_li.len()));
   };
-  Ok((datum_vec(left)?, datum_vec(right)?))
+  Ok((datum_vec_kernel(left)?, datum_vec_kernel(right)?))
 }
 
 fn check_same_dim(left: &[f32], right: &[f32]) -> Result<()> {
@@ -413,7 +416,7 @@ fn fn_l1_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
 
 fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
-    return Err(arity_err("vector_dims", 1, arg_li.len()));
+    return Err(arity_err("vector_dims", arg_li.len()));
   };
   let value = datum_vec(value)?;
   let dim = i32::try_from(value.len())
@@ -423,17 +426,17 @@ fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
 
 fn fn_vector_norm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
-    return Err(arity_err("vector_norm", 1, arg_li.len()));
+    return Err(arity_err("vector_norm", arg_li.len()));
   };
-  let value = datum_vec(value)?;
+  let value = datum_vec_kernel(value)?;
   Ok(OwnedDatum::Float8(to_ref(&value)?.l2_norm()))
 }
 
 fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
-    return Err(arity_err("l2_normalize", 1, arg_li.len()));
+    return Err(arity_err("l2_normalize", arg_li.len()));
   };
-  let value = datum_vec(value)?;
+  let value = datum_vec_kernel(value)?;
   let norm = to_ref(&value)?.l2_norm();
   if norm == 0.0 {
     return Ok(OwnedDatum::Vector(vec![0.0_f32; value.len()]));
@@ -467,7 +470,7 @@ fn int_arg(datum: &OwnedDatum, label: &str) -> Result<i32> {
 
 fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value, start_datum, count_datum] = arg_li else {
-    return Err(arity_err("subvector", 3, arg_li.len()));
+    return Err(arity_err("subvector", arg_li.len()));
   };
   let value = datum_vec(value)?;
   let start = int_arg(start_datum, "start")?;
@@ -494,7 +497,7 @@ fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
 
 fn fn_binary_quantize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
-    return Err(arity_err("binary_quantize", 1, arg_li.len()));
+    return Err(arity_err("binary_quantize", arg_li.len()));
   };
   let value = datum_vec(value)?;
   let mut bit_str = String::with_capacity(value.len());

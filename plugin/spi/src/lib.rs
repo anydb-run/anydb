@@ -12,12 +12,15 @@
 //! - `set`: thread-safe plugin recipes populated per worker core;
 //! - `registry`: the per-core built-in catalog and installed extension views.
 
+mod datum;
 mod def;
 mod func;
 mod host;
 mod registry;
+mod scope;
 mod set;
 
+pub use datum::{arity_err, datum_i32, datum_str};
 pub use def::{
   PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginSqlResult, PluginSqlRow,
   PluginTypeDef, PluginVolatility, ascii_lower, normalize_ext_name,
@@ -30,4 +33,5 @@ pub use host::{LocalPluginCallCtx, PluginErr, PluginHost, Result, plugin_err};
 pub use registry::{
   AvailableExtension, FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry,
 };
+pub use scope::{BuiltinCatalog, DbPluginState, PluginDelta, PluginScope, PluginUndoOp};
 pub use set::{PgPlugin, PluginFactory, PluginSet};
