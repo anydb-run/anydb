@@ -29,7 +29,7 @@ use anydb_mariadb_psm as _;
 #[cfg(feature = "mariadb")]
 use anydb_mariadb_repl::{MariaDbReplSink, MariaDbReplSource};
 #[cfg(feature = "mariadb")]
-use anydb_mariadb_server::MariaDbServer;
+use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
 #[cfg(feature = "mariadb")]
 use anydb_mariadb_sysview as _;
 use hio_sync::AbortToken;
@@ -216,7 +216,7 @@ pub struct MariaDbModule;
 #[cfg(feature = "mariadb")]
 impl EngineModuleSpi for MariaDbModule {
   const KIND: EngineKind = EngineKind::MariaDb;
-  type Auth = ModuleAuth<1>;
+  type Auth = MariaDbAuth;
   type ReplSource = MariaDbReplSource;
   type ReplSink = MariaDbReplSink;
   type Server = MariaDbServer;
