@@ -40,6 +40,10 @@ use crate::{
 #[path = "mariadb.rs"]
 mod mariadb;
 
+#[cfg(feature = "valkey")]
+#[path = "valkey.rs"]
+mod valkey;
+
 /// One spawned listener task and the description it serves.
 type ListenerHandle = JoinHandle<Result<()>>;
 
@@ -149,6 +153,16 @@ pub(crate) fn spawn_module_listener_li(
     #[cfg(feature = "mariadb")]
     if desc.kind == EngineKind::MariaDb {
       handle_li.extend(mariadb::spawn_listener_li(
+        cfg,
+        engine_cfg,
+        &mut tls_slot,
+        stop,
+      )?);
+      continue;
+    }
+    #[cfg(feature = "valkey")]
+    if desc.kind == EngineKind::Valkey {
+      handle_li.extend(valkey::spawn_listener_li(
         cfg,
         engine_cfg,
         &mut tls_slot,

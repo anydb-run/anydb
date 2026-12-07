@@ -8,12 +8,23 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod acl;
+mod acl_category;
+mod acl_host;
 mod auth;
+mod command;
 mod error;
 mod module;
 mod server;
+mod session;
+mod wire;
 
-pub use auth::{ValkeyAclUser, ValkeyAuth};
+pub use acl::{ACL_FLAG_ALLOW, AclPolicy};
+pub use acl_category::CommandCategory;
+pub use auth::{AclUserRecord, ValkeyAclUser, ValkeyAuth, constant_time_eq, sha256};
+pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyCore, ValkeyModule};
 pub use server::{ValkeyConn, ValkeyIdle, ValkeyServer, core_cfg};
+pub use session::ValkeySession;
+pub use wire::{MAX_INLINE_LINE, MAX_PACKET_LEN};

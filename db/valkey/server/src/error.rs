@@ -1,4 +1,7 @@
+//! Valkey server failures crossing the listener, session and ACL layers.
+
 use core::result::Result as CoreResult;
+use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_proto::Error as RespError;
@@ -13,15 +16,27 @@ pub enum Error {
   /// RESP framing rejected a client frame.
   #[error(transparent)]
   Resp(#[from] RespError),
+  /// The transport failed.
+  #[error(transparent)]
+  Io(#[from] IoError),
   /// The listener received a login for another engine.
   #[error("valkey listener received a foreign engine login")]
   ForeignEngine,
-  /// The transport is not served by the Valkey listener yet.
-  #[error("valkey UDS transport lands with the session wave")]
+  /// The transport is not served by the Valkey listener.
+  #[error("valkey UDS transport is not wired yet")]
   Uds,
-  /// Idle resumption is not wired before the session wave.
-  #[error("valkey idle resumption lands with the session wave")]
+  /// Idle resumption is not wired.
+  #[error("valkey idle resumption is not wired yet")]
   Resume,
+  /// The RESP stream violated a protocol invariant.
+  #[error("valkey protocol violation: {0}")]
+  Protocol(&'static str),
+  /// The supplied credential did not verify.
+  #[error("valkey authentication failed")]
+  Auth,
+  /// The authenticated user lacks the requested privilege.
+  #[error("valkey permission denied")]
+  Permission,
 }
 
 /// Result alias for Valkey server operations.
@@ -32,9 +47,13 @@ impl From<Error> for BaseError {
     match err {
       Error::Base(err) => err,
       Error::Resp(err) => err.into(),
+      Error::Io(err) => Self::Io(err),
       Error::ForeignEngine => Self::Protocol("valkey listener received a foreign engine login"),
-      Error::Uds => Self::Unsupported("valkey UDS transport lands with the session wave"),
-      Error::Resume => Self::Unsupported("valkey idle resumption lands with the session wave"),
+      Error::Uds => Self::Unsupported("valkey UDS transport is not wired yet"),
+      Error::Resume => Self::Unsupported("valkey idle resumption is not wired yet"),
+      Error::Protocol(msg) => Self::Protocol(msg),
+      Error::Auth => Self::Auth,
+      Error::Permission => Self::Permission,
     }
   }
 }

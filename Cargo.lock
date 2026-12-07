@@ -1082,6 +1082,7 @@ dependencies = [
  "anydb_plugin_spi",
  "anydb_tenant",
  "anydb_usage",
+ "anydb_valkey_server",
  "clap_args",
  "hio",
  "hio_req",
@@ -1285,8 +1286,13 @@ dependencies = [
  "anydb_valkey_repl",
  "anydb_valkey_search",
  "anydb_valkey_store",
+ "getrandom 0.4.3",
  "hio",
+ "hio_buf",
  "hio_sync",
+ "hipstr",
+ "ihash",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 

@@ -1,64 +1,437 @@
-//! Valkey `AUTH`/ACL login resolution and connection-slot leases.
+//! Multi-tenant Valkey login resolution and connection-slot leases.
+//!
+//! [`ValkeyAuth`] reuses the frozen [`anydb_tenant::TenantPlane`] for
+//! `<prefix>_sys` role metadata, `EngineKind::Valkey`,
+//! `AuthCredential::ValkeySha256`, TLS policy and `SYS_CONN_LEASE` accounting.
+//! On top of the plane it indexes `SYS_TENANT_ACL` rows into [`AclPolicy`]
+//! values, so key patterns, command categories and peer-host restrictions are
+//! enforced without a second system table.
 
-use anydb_base::{AuthCredential, DatabaseId, EngineKind, Error, RoleId, TenantId, TimeoutBudget};
-use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
+use core::{cell::RefCell, fmt, result::Result as CoreResult};
+
+use anydb_base::{
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, TenantId, TimeoutBudget,
+};
+use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_tenant::{
+  AclRecord, AuthLookup, ConnLeaseStore, LocalLeaseStore, NoopLoader, TenantLoader, TenantPlane,
+  TenantSnapshot,
+};
 use hio_sync::AbortToken;
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
+use sha2::{Digest, Sha256};
 
-use crate::error::Error as ValkeyError;
+use crate::{acl::AclPolicy, acl_host::canonical_host, error::Error};
 
-/// Resolved ACL user bound to one login attempt.
-#[derive(Debug, Clone, Default)]
-pub struct ValkeyAclUser {
-  /// Tenant owning the ACL user.
-  pub tenant_id: TenantId,
-  /// Selected logical database.
-  pub db_id: DatabaseId,
-  /// ACL user identifier.
-  pub role_id: RoleId,
-  /// Password verifier.
-  pub credential: AuthCredential,
+/// SHA-256 digest of one plaintext password.
+#[must_use]
+pub fn sha256(raw: &[u8]) -> [u8; 32] {
+  let digest = Sha256::digest(raw);
+  let mut out = [0_u8; 32];
+  out.copy_from_slice(&digest);
+  out
 }
 
-/// Valkey login resolver and connection-slot accounting.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ValkeyAuth;
+/// Constant-time equality of two SHA-256 verifiers.
+#[must_use]
+pub fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+  left
+    .iter()
+    .zip(right)
+    .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+    == 0
+}
 
-impl EngineAuthSpi for ValkeyAuth {
+/// Resolved ACL user bound to one login attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValkeyAclUser {
+  /// Tenant, database, role and timeout metadata resolved from `<prefix>_sys`.
+  pub auth: AuthLookup,
+  /// Verifier selected for this login after the ACL override.
+  pub credential: AuthCredential,
+  /// Compiled key, command and host policy.
+  pub policy: AclPolicy,
+}
+
+impl ValkeyAclUser {
+  /// Tenant owning the ACL user.
+  #[inline]
+  #[must_use]
+  pub fn tenant_id(&self) -> TenantId {
+    self.auth.identity.tenant_id
+  }
+
+  /// Selected logical database.
+  #[inline]
+  #[must_use]
+  pub fn db_id(&self) -> DatabaseId {
+    self.auth.identity.db_id
+  }
+
+  /// ACL user identifier.
+  #[inline]
+  #[must_use]
+  pub fn role_id(&self) -> RoleId {
+    self.auth.identity.role_id
+  }
+}
+
+/// One runtime ACL user created by `ACL SETUSER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclUserRecord {
+  /// Tenant the user belongs to.
+  pub tenant_name: LocalHipStr<'static>,
+  /// User name inside the tenant.
+  pub name: LocalHipStr<'static>,
+  /// Whether the user may log in.
+  pub enabled: bool,
+  /// Compiled key, command and host policy.
+  pub policy: AclPolicy,
+  /// Per-user verifier, or `None` to inherit the `SYS_TENANT_ROLE` verifier.
+  pub credential: Option<AuthCredential>,
+}
+
+/// One indexed `SYS_TENANT_ACL` view of a resident role.
+#[derive(Debug, Clone)]
+struct AclBinding {
+  tenant_name: LocalHipStr<'static>,
+  role_id: RoleId,
+  role_name: LocalHipStr<'static>,
+  policy: AclPolicy,
+}
+
+/// Key of one runtime ACL user: tenant name and user name.
+type UserKey = (LocalHipStr<'static>, LocalHipStr<'static>);
+
+/// Runtime ACL users of one core.
+type UserMap = HashMap<UserKey, AclUserRecord>;
+
+/// Valkey login resolver and connection-slot accounting.
+pub struct ValkeyAuth<L = NoopLoader, S = LocalLeaseStore> {
+  plane: Option<TenantPlane<L, S>>,
+  binding_li: RefCell<Vec<AclBinding>>,
+  user_map: RefCell<UserMap>,
+  default_tenant: Option<LocalHipStr<'static>>,
+}
+
+impl<L, S> Default for ValkeyAuth<L, S> {
+  #[inline]
+  fn default() -> Self {
+    Self {
+      plane: None,
+      binding_li: RefCell::new(Vec::new()),
+      user_map: RefCell::new(UserMap::new()),
+      default_tenant: None,
+    }
+  }
+}
+
+impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
+  #[inline]
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ValkeyAuth")
+      .field("binding_cnt", &self.binding_li.borrow().len())
+      .field("user_cnt", &self.user_map.borrow().len())
+      .finish_non_exhaustive()
+  }
+}
+
+impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
+  /// Creates a plane that only serves snapshots installed by its owner.
+  ///
+  /// # Errors
+  ///
+  /// Returns the tenant cache construction failure.
+  pub fn local(cap: usize) -> CoreResult<Self, Error> {
+    let plane = TenantPlane::local(cap).map_err(BaseError::from)?;
+    Ok(Self::new(plane))
+  }
+}
+
+impl<L, S> ValkeyAuth<L, S> {
+  /// Binds the resolver to one per-core tenant plane.
+  #[must_use]
+  pub fn new(plane: TenantPlane<L, S>) -> Self {
+    Self {
+      plane: Some(plane),
+      binding_li: RefCell::new(Vec::new()),
+      user_map: RefCell::new(UserMap::new()),
+      default_tenant: None,
+    }
+  }
+
+  /// Binds a deployment tenant used when no routing hint is present.
+  #[must_use]
+  pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
+    self.default_tenant = Some(tenant.into());
+    self
+  }
+
+  /// Deployment default tenant, when configured.
+  #[inline]
+  #[must_use]
+  pub fn default_tenant(&self) -> Option<&str> {
+    self.default_tenant.as_ref().map(LocalHipStr::as_str)
+  }
+
+  /// Builds the routing request with the deployment default tenant filled in.
+  fn effective_req<'a>(&'a self, req: &'a EngineLoginReq<'a>) -> EngineLoginReq<'a> {
+    EngineLoginReq {
+      default_tenant: req.default_tenant.or(self.default_tenant()),
+      ..*req
+    }
+  }
+
+  /// ACL users of one tenant: resident roles first, runtime overrides after.
+  #[must_use]
+  pub fn user_li(&self, tenant_name: &str) -> Vec<AclUserRecord> {
+    let mut user_li = Vec::new();
+    for binding in self
+      .binding_li
+      .borrow()
+      .iter()
+      .filter(|binding| binding.tenant_name.as_str() == tenant_name)
+    {
+      user_li.push(AclUserRecord {
+        tenant_name: binding.tenant_name.clone(),
+        name: binding.role_name.clone(),
+        enabled: true,
+        policy: binding.policy.clone(),
+        credential: None,
+      });
+    }
+    for record in self
+      .user_map
+      .borrow()
+      .values()
+      .filter(|record| record.tenant_name.as_str() == tenant_name)
+    {
+      match user_li.iter_mut().find(|entry| entry.name == record.name) {
+        Some(entry) => *entry = record.clone(),
+        None => user_li.push(record.clone()),
+      }
+    }
+    user_li
+  }
+
+  /// Runtime ACL user of one tenant.
+  #[must_use]
+  pub fn user(&self, tenant_name: &str, name: &str) -> Option<AclUserRecord> {
+    self
+      .user_map
+      .borrow()
+      .get(&(
+        LocalHipStr::from(tenant_name.to_owned()),
+        LocalHipStr::from(name.to_owned()),
+      ))
+      .cloned()
+  }
+
+  /// Applies one `ACL SETUSER` invocation.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] for a malformed clause.
+  pub fn set_user(
+    &self,
+    tenant_name: &str,
+    name: &str,
+    clause_li: &[Vec<u8>],
+  ) -> Result<(), Error> {
+    let key = (
+      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(name.to_owned()),
+    );
+    let mut map = self.user_map.borrow_mut();
+    let record = map.entry(key).or_insert_with(|| AclUserRecord {
+      tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+      name: LocalHipStr::from(name.to_owned()),
+      enabled: true,
+      policy: AclPolicy::default(),
+      credential: None,
+    });
+    for clause in clause_li {
+      if clause.eq_ignore_ascii_case(b"on") {
+        record.enabled = true;
+      } else if clause.eq_ignore_ascii_case(b"off") {
+        record.enabled = false;
+      } else if clause.eq_ignore_ascii_case(b"nopass") {
+        record.credential = Some(AuthCredential::None);
+      } else if let Some(password) = clause.strip_prefix(b">") {
+        record.credential = Some(AuthCredential::ValkeySha256(sha256(password)));
+      } else if clause.eq_ignore_ascii_case(b"reset") {
+        record.enabled = true;
+        record.policy = AclPolicy::default();
+        record.credential = None;
+      } else {
+        record.policy.apply_clause(clause)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Removes one runtime ACL user.
+  #[must_use]
+  pub fn del_user(&self, tenant_name: &str, name: &str) -> bool {
+    self
+      .user_map
+      .borrow_mut()
+      .remove(&(
+        LocalHipStr::from(tenant_name.to_owned()),
+        LocalHipStr::from(name.to_owned()),
+      ))
+      .is_some()
+  }
+}
+
+impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
+  /// Installs one `<prefix>_sys` snapshot and indexes its Valkey ACL rows.
+  ///
+  /// A replacement snapshot first drops every indexed binding and runtime user
+  /// of the same tenant, so a revoked pattern can never survive a reload.
+  pub fn install_snapshot(&self, snapshot: TenantSnapshot) {
+    let tenant_name = snapshot.meta.name.clone();
+    let mut binding_li = Vec::with_capacity(snapshot.role_li.len());
+    for role in &snapshot.role_li {
+      if role.engine != EngineKind::Valkey {
+        continue;
+      }
+      let acl_li: Vec<AclRecord> = snapshot
+        .acl_li
+        .iter()
+        .filter(|acl| acl.engine == EngineKind::Valkey && acl.role_id == role.role_id)
+        .cloned()
+        .collect();
+      binding_li.push(AclBinding {
+        tenant_name: tenant_name.clone(),
+        role_id: role.role_id,
+        role_name: role.name.clone(),
+        policy: AclPolicy::from_record_li(&acl_li),
+      });
+    }
+    {
+      let mut slot = self.binding_li.borrow_mut();
+      slot.retain(|binding| binding.tenant_name != tenant_name);
+      slot.extend(binding_li);
+    }
+    self
+      .user_map
+      .borrow_mut()
+      .retain(|(tenant, _), _| tenant != &tenant_name);
+    if let Some(plane) = &self.plane {
+      plane.install_snapshot(snapshot);
+    }
+  }
+
+  /// Resolves one login together with its peer-host restriction.
+  ///
+  /// `peer_host` is canonicalized before matching, so an IPv4-mapped IPv6 peer
+  /// reaches the same CIDR rule as its IPv4 form.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Auth`] for a foreign engine, a disabled runtime user, a
+  /// missing verifier or a peer outside every host rule.
+  pub async fn resolve_with_host(
+    &self,
+    req: &EngineLoginReq<'_>,
+    peer_host: Option<&str>,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> CoreResult<ValkeyAclUser, Error> {
+    if req.engine != EngineKind::Valkey {
+      return Err(Error::ForeignEngine);
+    }
+    if abort.is_aborted() {
+      return Err(BaseError::Canceled.into());
+    }
+    let Some(plane) = self.plane.as_ref() else {
+      return Err(Error::Auth);
+    };
+    let effective = self.effective_req(req);
+    let auth = EngineAuthSpi::resolve_auth(plane, &effective, timeout, abort)
+      .await
+      .map_err(Error::from)?;
+    let tenant_name = auth.identity.tenant_name.clone();
+    let role_name = auth.identity.role_name.clone();
+    let runtime = self
+      .user_map
+      .borrow()
+      .get(&(tenant_name.clone(), role_name))
+      .cloned();
+    let (credential, policy) = match runtime {
+      Some(record) => {
+        if !record.enabled {
+          return Err(Error::Auth);
+        }
+        (
+          record.credential.unwrap_or_else(|| auth.credential.clone()),
+          record.policy,
+        )
+      }
+      None => {
+        let policy = self
+          .binding_li
+          .borrow()
+          .iter()
+          .find(|binding| {
+            binding.tenant_name == tenant_name && binding.role_id == auth.identity.role_id
+          })
+          .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
+        (auth.credential.clone(), policy)
+      }
+    };
+    let host = peer_host.map(canonical_host);
+    if !policy.allows_host(host.as_deref()) {
+      return Err(Error::Auth);
+    }
+    Ok(ValkeyAclUser {
+      auth,
+      credential,
+      policy,
+    })
+  }
+
+  /// Identity of one resolved lookup, kept for callers that only need routing.
+  #[inline]
+  #[must_use]
+  pub fn identity_of(lookup: &ValkeyAclUser) -> &SessionIdentity {
+    &lookup.auth.identity
+  }
+}
+
+impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
   type Lookup = ValkeyAclUser;
 
   async fn resolve_auth(
     &self,
     req: &EngineLoginReq<'_>,
-    _timeout: TimeoutBudget,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<Self::Lookup, Error> {
-    abort.check().map_err(|_| Error::Canceled)?;
-    if req.engine != EngineKind::Valkey {
-      return Err(ValkeyError::ForeignEngine.into());
-    }
-    let login = req.resolve();
-    if login.role_name.is_empty() {
-      return Err(Error::Auth);
-    }
-    Ok(ValkeyAclUser::default())
+  ) -> CoreResult<Self::Lookup, BaseError> {
+    self
+      .resolve_with_host(req, None, timeout, abort)
+      .await
+      .map_err(BaseError::from)
   }
 
   async fn acquire_conn_lease(
     &self,
     lookup: &Self::Lookup,
-    _timeout: TimeoutBudget,
+    timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<ConnLease, Error> {
-    abort.check().map_err(|_| Error::Canceled)?;
-    Ok(ConnLease::new(
-      EngineKind::Valkey,
-      lookup.tenant_id,
-      lookup.db_id,
-      lookup.role_id,
-    ))
+  ) -> CoreResult<ConnLease, BaseError> {
+    let Some(plane) = self.plane.as_ref() else {
+      return Err(BaseError::Auth);
+    };
+    EngineAuthSpi::acquire_conn_lease(plane, &lookup.auth, timeout, abort).await
   }
 
-  async fn release_conn_lease(&self, _lease: ConnLease) -> Result<(), Error> {
-    Ok(())
+  async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
+    let Some(plane) = self.plane.as_ref() else {
+      return Err(BaseError::Auth);
+    };
+    EngineAuthSpi::release_conn_lease(plane, lease).await
   }
 }
