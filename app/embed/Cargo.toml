@@ -51,7 +51,15 @@ pg = [
   "dep:log",
   "dep:zmij"
 ]
-mariadb = []
+mariadb = [
+  "dep:anydb_mariadb_err",
+  "dep:anydb_mariadb_proto",
+  "dep:anydb_mariadb_parser",
+  "dep:anydb_mariadb_sysview",
+  "dep:anydb_mariadb_psm",
+  "dep:anydb_mariadb_repl",
+  "dep:anydb_mariadb_server",
+]
 oracle = []
 valkey = []
 builtin_all = [
@@ -107,6 +115,13 @@ anydb_gen = { workspace = true, optional = true }
 anydb_index = { workspace = true, optional = true }
 anydb_kv.workspace = true
 anydb_kv_proto = { workspace = true, optional = true }
+anydb_mariadb_err = { workspace = true, optional = true }
+anydb_mariadb_parser = { workspace = true, optional = true }
+anydb_mariadb_proto = { workspace = true, optional = true }
+anydb_mariadb_psm = { workspace = true, optional = true }
+anydb_mariadb_repl = { workspace = true, optional = true }
+anydb_mariadb_server = { workspace = true, optional = true }
+anydb_mariadb_sysview = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }

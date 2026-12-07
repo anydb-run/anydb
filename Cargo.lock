@@ -93,6 +93,13 @@ dependencies = [
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
+ "anydb_mariadb_err",
+ "anydb_mariadb_parser",
+ "anydb_mariadb_proto",
+ "anydb_mariadb_psm",
+ "anydb_mariadb_repl",
+ "anydb_mariadb_server",
+ "anydb_mariadb_sysview",
  "anydb_net",
  "anydb_parser",
  "anydb_partition",
@@ -506,6 +513,8 @@ dependencies = [
 name = "anydb_mariadb_err"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_sql_dialect",
  "thiserror 2.0.21",
 ]
 
@@ -513,6 +522,10 @@ dependencies = [
 name = "anydb_mariadb_parser"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_mariadb_err",
+ "anydb_sql_dialect",
+ "anydb_sql_ir",
  "thiserror 2.0.21",
 ]
 
@@ -520,6 +533,8 @@ dependencies = [
 name = "anydb_mariadb_proto"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_mariadb_err",
  "thiserror 2.0.21",
 ]
 
@@ -527,6 +542,12 @@ dependencies = [
 name = "anydb_mariadb_psm"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_mariadb_err",
+ "anydb_sql_dialect",
+ "anydb_sql_ir",
+ "anydb_sql_vm",
+ "anydb_trigger",
  "thiserror 2.0.21",
 ]
 
@@ -534,6 +555,13 @@ dependencies = [
 name = "anydb_mariadb_repl"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_cdc",
+ "anydb_engine_spi",
+ "anydb_mariadb_err",
+ "anydb_mariadb_proto",
+ "anydb_net",
+ "hio_sync",
  "thiserror 2.0.21",
 ]
 
@@ -541,6 +569,19 @@ dependencies = [
 name = "anydb_mariadb_server"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_engine_spi",
+ "anydb_mariadb_err",
+ "anydb_mariadb_parser",
+ "anydb_mariadb_proto",
+ "anydb_mariadb_psm",
+ "anydb_mariadb_repl",
+ "anydb_mariadb_sysview",
+ "anydb_net",
+ "anydb_tenant",
+ "anydb_usage",
+ "hio",
+ "hio_sync",
  "thiserror 2.0.21",
 ]
 
@@ -548,6 +589,9 @@ dependencies = [
 name = "anydb_mariadb_sysview"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_mariadb_err",
+ "anydb_sql_dialect",
  "thiserror 2.0.21",
 ]
 

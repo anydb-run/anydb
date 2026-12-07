@@ -1,8 +1,8 @@
 [package]
 name = "anydb_mariadb_parser"
-description = "anydb_mariadb_parser"
-keywords = ["anydb"]
-categories = ["database"]
+description = "MariaDB 13 SQL front end over the shared dialect and IR"
+keywords = ["mariadb", "sql-parser", "lexer", "ast"]
+categories = ["database", "parser-implementations"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,8 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_mariadb_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
 thiserror = "2.0.21"
