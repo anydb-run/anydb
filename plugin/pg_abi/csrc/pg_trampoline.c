@@ -15,6 +15,7 @@ extern int anydb_abi_set_errhint(const char *msg);
 extern void anydb_abi_elog_finish(int elevel, const char *msg);
 extern void anydb_abi_strinfo_append(void *str, const char *buf, int len);
 extern void *anydb_abi_palloc_fmt(const char *buf, int len);
+extern void pfree(void *pointer);
 
 /*
  * PG_exception_stack and error_context_stack are plain non-TLS globals in PostgreSQL headers,
@@ -229,6 +230,8 @@ void appendStringInfo(void *str, const char *fmt, ...) {
   va_end(ap);
   if (buf != NULL) {
     anydb_abi_strinfo_append(str, buf, (int)strlen(buf));
+    /* The formatted copy is only a temporary; release it instead of leaking into the arena. */
+    pfree(buf);
   }
 }
 

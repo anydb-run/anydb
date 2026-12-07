@@ -27,12 +27,6 @@ pub const NAMEDATALEN: c_int = 64;
 /// PostgreSQL `MAXIMUM_ALIGNOF` on 64-bit platforms.
 pub const MAXIMUM_ALIGNOF: usize = 8;
 
-/// PostgreSQL `MAXALIGN` rounding.
-#[inline]
-pub const fn maxalign(len: usize) -> usize {
-  (len + MAXIMUM_ALIGNOF - 1) & !(MAXIMUM_ALIGNOF - 1)
-}
-
 /// PostgreSQL C V1 function entry point signature (`PGFunction`).
 pub type PgV1Fn = unsafe extern "C" fn(*mut FunctionCallInfoBaseData) -> PgDatum;
 

@@ -7,7 +7,7 @@ use core::{
   slice,
 };
 
-use crate::memctx::palloc;
+use crate::{ffi::ffi_guard, memctx::palloc};
 
 /// PostgreSQL `pg_locale_t`; AnyDB folds with the deterministic built-in rules.
 type PgLocale = *mut c_void;
@@ -33,7 +33,7 @@ fn fold_byte(byte: u8, dst: &mut [u8], out: &mut usize) {
 /// Exported PostgreSQL `pg_database_locale`.
 #[unsafe(export_name = "pg_database_locale")]
 pub extern "C" fn pg_database_locale() -> PgLocale {
-  null_mut()
+  ffi_guard(null_mut(), null_mut)
 }
 
 /// Exported PostgreSQL `pg_mblen_cstr`: byte length of the codepoint starting at `mbstr`.
@@ -42,12 +42,14 @@ pub extern "C" fn pg_database_locale() -> PgLocale {
 /// `mbstr` must point to at least one readable byte.
 #[unsafe(export_name = "pg_mblen_cstr")]
 pub unsafe extern "C" fn pg_mblen_cstr(mbstr: *const c_char) -> c_int {
-  if mbstr.is_null() {
-    return 0;
-  }
-  // SAFETY: Caller guarantees a readable first byte.
-  let first = unsafe { *mbstr.cast::<u8>() };
-  utf8_char_len(first) as c_int
+  ffi_guard(0, || {
+    if mbstr.is_null() {
+      return 0;
+    }
+    // SAFETY: Caller guarantees a readable first byte.
+    let first = unsafe { *mbstr.cast::<u8>() };
+    utf8_char_len(first) as c_int
+  })
 }
 
 /// Exported PostgreSQL `pg_mblen_range`: byte length clamped to `end`.
@@ -56,13 +58,15 @@ pub unsafe extern "C" fn pg_mblen_cstr(mbstr: *const c_char) -> c_int {
 /// `mbstr` must not be beyond `end`; both must be readable when the range is non-empty.
 #[unsafe(export_name = "pg_mblen_range")]
 pub unsafe extern "C" fn pg_mblen_range(mbstr: *const c_char, end: *const c_char) -> c_int {
-  if mbstr.is_null() || end.is_null() || mbstr >= end {
-    return 0;
-  }
-  // SAFETY: `mbstr < end` proves the first byte is readable.
-  let first = unsafe { *mbstr.cast::<u8>() };
-  let avail = (end as usize).saturating_sub(mbstr as usize);
-  utf8_char_len(first).min(avail) as c_int
+  ffi_guard(0, || {
+    if mbstr.is_null() || end.is_null() || mbstr >= end {
+      return 0;
+    }
+    // SAFETY: `mbstr < end` proves the first byte is readable.
+    let first = unsafe { *mbstr.cast::<u8>() };
+    let avail = (end as usize).saturating_sub(mbstr as usize);
+    utf8_char_len(first).min(avail) as c_int
+  })
 }
 
 /// Exported PostgreSQL `t_isalnum_cstr`: ASCII alphanumeric or any non-ASCII codepoint.
@@ -71,12 +75,14 @@ pub unsafe extern "C" fn pg_mblen_range(mbstr: *const c_char, end: *const c_char
 /// `ptr` must point to at least one readable byte.
 #[unsafe(export_name = "t_isalnum_cstr")]
 pub unsafe extern "C" fn t_isalnum_cstr(ptr: *const c_char) -> c_int {
-  if ptr.is_null() {
-    return 0;
-  }
-  // SAFETY: Caller guarantees a readable first byte.
-  let first = unsafe { *ptr.cast::<u8>() };
-  c_int::from(first.is_ascii_alphanumeric() || first >= 0x80)
+  ffi_guard(0, || {
+    if ptr.is_null() {
+      return 0;
+    }
+    // SAFETY: Caller guarantees a readable first byte.
+    let first = unsafe { *ptr.cast::<u8>() };
+    c_int::from(first.is_ascii_alphanumeric() || first >= 0x80)
+  })
 }
 
 /// Exported PostgreSQL `pg_strfold`: case-fold `srclen` bytes into `dst`, returning the length.
@@ -91,26 +97,28 @@ pub unsafe extern "C" fn pg_strfold(
   srclen: usize,
   _locale: PgLocale,
 ) -> usize {
-  // The folded length is always returned, even when the destination is too small; callers use it
-  // to resize and retry (`pg_locale.h`: "If dstsize is zero, dst may be NULL").
-  if src.is_null() {
-    return 0;
-  }
-  if dst.is_null() || dstsize == 0 || srclen >= dstsize {
-    return srclen;
-  }
-  let cap = dstsize - 1;
-  // SAFETY: Caller guarantees `srclen` readable bytes from `src`.
-  let input = unsafe { slice::from_raw_parts(src.cast::<u8>(), srclen) };
-  // SAFETY: Caller guarantees `dstsize` writable bytes; we write at most `cap`.
-  let output = unsafe { slice::from_raw_parts_mut(dst.cast::<u8>(), cap) };
-  let mut out = 0usize;
-  for &byte in input.iter().take(cap) {
-    fold_byte(byte, output, &mut out);
-  }
-  // SAFETY: `out <= cap < dstsize` and the buffer is writable.
-  unsafe { *dst.cast::<u8>().add(out) = 0 };
-  srclen
+  ffi_guard(0, || {
+    // The folded length is always returned, even when the destination is too small; callers use it
+    // to resize and retry (`pg_locale.h`: "If dstsize is zero, dst may be NULL").
+    if src.is_null() {
+      return 0;
+    }
+    if dst.is_null() || dstsize == 0 || srclen >= dstsize {
+      return srclen;
+    }
+    let cap = dstsize - 1;
+    // SAFETY: Caller guarantees `srclen` readable bytes from `src`.
+    let input = unsafe { slice::from_raw_parts(src.cast::<u8>(), srclen) };
+    // SAFETY: Caller guarantees `dstsize` writable bytes; we write at most `cap`.
+    let output = unsafe { slice::from_raw_parts_mut(dst.cast::<u8>(), cap) };
+    let mut out = 0usize;
+    for &byte in input.iter().take(cap) {
+      fold_byte(byte, output, &mut out);
+    }
+    // SAFETY: `out <= cap < dstsize` and the buffer is writable.
+    unsafe { *dst.cast::<u8>().add(out) = 0 };
+    srclen
+  })
 }
 
 /// Exported PostgreSQL `str_tolower`: allocate a lower-cased copy of `buff`.
@@ -123,25 +131,27 @@ pub unsafe extern "C" fn str_tolower(
   nbytes: usize,
   _collid: u32,
 ) -> *mut c_char {
-  if buff.is_null() {
-    return null_mut();
-  }
-  // SAFETY: Caller guarantees `nbytes` readable bytes.
-  let input = unsafe { slice::from_raw_parts(buff.cast::<u8>(), nbytes) };
-  // SAFETY: Allocates `nbytes + 1` bytes in the active `MemoryContext`.
-  let out = unsafe { palloc(nbytes.saturating_add(1)).cast::<u8>() };
-  if out.is_null() {
-    return null_mut();
-  }
-  let mut len = 0usize;
-  // SAFETY: `out` owns `nbytes + 1` writable bytes.
-  let output = unsafe { slice::from_raw_parts_mut(out, nbytes) };
-  for &byte in input {
-    fold_byte(byte, output, &mut len);
-  }
-  // SAFETY: `len <= nbytes`, leaving room for the terminator.
-  unsafe { *out.add(len) = 0 };
-  out.cast::<c_char>()
+  ffi_guard(null_mut(), || {
+    if buff.is_null() {
+      return null_mut();
+    }
+    // SAFETY: Caller guarantees `nbytes` readable bytes.
+    let input = unsafe { slice::from_raw_parts(buff.cast::<u8>(), nbytes) };
+    // SAFETY: Allocates `nbytes + 1` bytes in the active `MemoryContext`.
+    let out = unsafe { palloc(nbytes.saturating_add(1)).cast::<u8>() };
+    if out.is_null() {
+      return null_mut();
+    }
+    let mut len = 0usize;
+    // SAFETY: `out` owns `nbytes + 1` writable bytes.
+    let output = unsafe { slice::from_raw_parts_mut(out, nbytes) };
+    for &byte in input {
+      fold_byte(byte, output, &mut len);
+    }
+    // SAFETY: `len <= nbytes`, leaving room for the terminator.
+    unsafe { *out.add(len) = 0 };
+    out.cast::<c_char>()
+  })
 }
 
 /// Exported PostgreSQL `varstr_cmp`: byte-wise comparison following the built-in C collation.
@@ -156,21 +166,23 @@ pub unsafe extern "C" fn varstr_cmp(
   len2: c_int,
   _collid: u32,
 ) -> c_int {
-  let left = if arg1.is_null() || len1 <= 0 {
-    &[][..]
-  } else {
-    // SAFETY: Caller guarantees `len1` readable bytes.
-    unsafe { slice::from_raw_parts(arg1.cast::<u8>(), len1 as usize) }
-  };
-  let right = if arg2.is_null() || len2 <= 0 {
-    &[][..]
-  } else {
-    // SAFETY: Caller guarantees `len2` readable bytes.
-    unsafe { slice::from_raw_parts(arg2.cast::<u8>(), len2 as usize) }
-  };
-  match left.cmp(right) {
-    Ordering::Less => -1,
-    Ordering::Equal => 0,
-    Ordering::Greater => 1,
-  }
+  ffi_guard(0, || {
+    let left = if arg1.is_null() || len1 <= 0 {
+      &[][..]
+    } else {
+      // SAFETY: Caller guarantees `len1` readable bytes.
+      unsafe { slice::from_raw_parts(arg1.cast::<u8>(), len1 as usize) }
+    };
+    let right = if arg2.is_null() || len2 <= 0 {
+      &[][..]
+    } else {
+      // SAFETY: Caller guarantees `len2` readable bytes.
+      unsafe { slice::from_raw_parts(arg2.cast::<u8>(), len2 as usize) }
+    };
+    match left.cmp(right) {
+      Ordering::Less => -1,
+      Ordering::Equal => 0,
+      Ordering::Greater => 1,
+    }
+  })
 }

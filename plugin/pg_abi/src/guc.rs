@@ -12,6 +12,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error_shim::raise_pg_error_owned,
+  ffi::ffi_guard,
   memctx::{memory_context_alloc, pfree},
 };
 
@@ -274,102 +275,104 @@ pub struct DefineCustomGucReq {
 /// `req` must point to a valid [`DefineCustomGucReq`].
 #[unsafe(export_name = "anydb_abi_define_custom_guc")]
 pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGucReq) {
-  if req.is_null() {
-    return;
-  }
-  // SAFETY: Caller passes valid `DefineCustomGucReq` constructed on C stack.
-  let r = unsafe { &*req };
-  match r.kind {
-    0 => {
-      let ptr = r.value_addr.cast::<c_int>();
-      let boot = r.int_boot as c_int;
-      if !ptr.is_null() {
-        // SAFETY: Seeds boot default into extension's C int variable.
-        unsafe { *ptr = boot };
-      }
-      register_entry(
-        r.name,
-        r.short_desc,
-        boot.to_string(),
-        GucTarget::Int(ptr),
-        GucLimits {
-          int_min: r.int_min,
-          int_max: r.int_max,
-          ..GucLimits::default()
-        },
-        null_mut(),
-      );
+  ffi_guard((), || {
+    if req.is_null() {
+      return;
     }
-    1 => {
-      let ptr = r.value_addr.cast::<f64>();
-      if !ptr.is_null() {
-        // SAFETY: Seeds boot default into extension's C double variable.
-        unsafe { *ptr = r.real_boot };
+    // SAFETY: Caller passes valid `DefineCustomGucReq` constructed on C stack.
+    let r = unsafe { &*req };
+    match r.kind {
+      0 => {
+        let ptr = r.value_addr.cast::<c_int>();
+        let boot = r.int_boot as c_int;
+        if !ptr.is_null() {
+          // SAFETY: Seeds boot default into extension's C int variable.
+          unsafe { *ptr = boot };
+        }
+        register_entry(
+          r.name,
+          r.short_desc,
+          boot.to_string(),
+          GucTarget::Int(ptr),
+          GucLimits {
+            int_min: r.int_min,
+            int_max: r.int_max,
+            ..GucLimits::default()
+          },
+          null_mut(),
+        );
       }
-      register_entry(
-        r.name,
-        r.short_desc,
-        r.real_boot.to_string(),
-        GucTarget::Real(ptr),
-        GucLimits {
-          real_min: r.real_min,
-          real_max: r.real_max,
-          ..GucLimits::default()
-        },
-        null_mut(),
-      );
-    }
-    2 => {
-      let ptr = r.value_addr.cast::<bool>();
-      if !ptr.is_null() {
-        // SAFETY: Seeds boot default into extension's C bool variable.
-        unsafe { *ptr = r.bool_boot };
+      1 => {
+        let ptr = r.value_addr.cast::<f64>();
+        if !ptr.is_null() {
+          // SAFETY: Seeds boot default into extension's C double variable.
+          unsafe { *ptr = r.real_boot };
+        }
+        register_entry(
+          r.name,
+          r.short_desc,
+          r.real_boot.to_string(),
+          GucTarget::Real(ptr),
+          GucLimits {
+            real_min: r.real_min,
+            real_max: r.real_max,
+            ..GucLimits::default()
+          },
+          null_mut(),
+        );
       }
-      register_entry(
-        r.name,
-        r.short_desc,
-        String::from(if r.bool_boot { "on" } else { "off" }),
-        GucTarget::Bool(ptr),
-        GucLimits::default(),
-        null_mut(),
-      );
-    }
-    3 => {
-      let ptr = r.value_addr.cast::<*mut c_char>();
-      // SAFETY: `cstr_opt` guards null.
-      let boot = unsafe { cstr_opt(r.str_boot) }.unwrap_or_default();
-      // SAFETY: Allocates the boot string in TopMemoryContext so it outlives the call arena.
-      let owned = unsafe { top_cstr(&boot) };
-      if !ptr.is_null() {
-        // SAFETY: Writes the top-context boot string pointer into the extension variable.
-        unsafe { *ptr = owned };
+      2 => {
+        let ptr = r.value_addr.cast::<bool>();
+        if !ptr.is_null() {
+          // SAFETY: Seeds boot default into extension's C bool variable.
+          unsafe { *ptr = r.bool_boot };
+        }
+        register_entry(
+          r.name,
+          r.short_desc,
+          String::from(if r.bool_boot { "on" } else { "off" }),
+          GucTarget::Bool(ptr),
+          GucLimits::default(),
+          null_mut(),
+        );
       }
-      register_entry(
-        r.name,
-        r.short_desc,
-        boot,
-        GucTarget::Str(ptr),
-        GucLimits::default(),
-        owned,
-      );
-    }
-    _ => {
-      let ptr = r.value_addr.cast::<c_int>();
-      let boot = r.int_boot as c_int;
-      if !ptr.is_null() {
-        // SAFETY: Seeds boot enum value into extension's C int variable.
-        unsafe { *ptr = boot };
+      3 => {
+        let ptr = r.value_addr.cast::<*mut c_char>();
+        // SAFETY: `cstr_opt` guards null.
+        let boot = unsafe { cstr_opt(r.str_boot) }.unwrap_or_default();
+        // SAFETY: Allocates the boot string in TopMemoryContext so it outlives the call arena.
+        let owned = unsafe { top_cstr(&boot) };
+        if !ptr.is_null() {
+          // SAFETY: Writes the top-context boot string pointer into the extension variable.
+          unsafe { *ptr = owned };
+        }
+        register_entry(
+          r.name,
+          r.short_desc,
+          boot,
+          GucTarget::Str(ptr),
+          GucLimits::default(),
+          owned,
+        );
       }
-      register_entry(
-        r.name,
-        r.short_desc,
-        boot.to_string(),
-        GucTarget::Enum(ptr),
-        GucLimits::default(),
-        null_mut(),
-      );
+      _ => {
+        let ptr = r.value_addr.cast::<c_int>();
+        let boot = r.int_boot as c_int;
+        if !ptr.is_null() {
+          // SAFETY: Seeds boot enum value into extension's C int variable.
+          unsafe { *ptr = boot };
+        }
+        register_entry(
+          r.name,
+          r.short_desc,
+          boot.to_string(),
+          GucTarget::Enum(ptr),
+          GucLimits::default(),
+          null_mut(),
+        );
+      }
     }
-  }
+  });
 }
 
 /// Exported PostgreSQL `GetConfigOptionByName`.
@@ -382,30 +385,32 @@ pub unsafe extern "C" fn get_config_option_by_name(
   varname_out: *mut *const c_char,
   missing_ok: bool,
 ) -> *const c_char {
-  // SAFETY: `cstr_opt` validates non-null pointer.
-  let Some(name_str) = (unsafe { cstr_opt(name) }) else {
-    return null();
-  };
-  let Some(val) = get_abi_guc(&name_str) else {
-    if !missing_ok {
-      // SAFETY: Raised inside the enclosing C trampoline frame.
-      unsafe {
-        raise_pg_error_owned(
-          "42704",
-          format!("unrecognized configuration parameter \"{name_str}\""),
-        )
-      };
+  ffi_guard(null(), || {
+    // SAFETY: `cstr_opt` validates non-null pointer.
+    let Some(name_str) = (unsafe { cstr_opt(name) }) else {
+      return null();
+    };
+    let Some(val) = get_abi_guc(&name_str) else {
+      if !missing_ok {
+        // SAFETY: Raised inside the enclosing C trampoline frame.
+        unsafe {
+          raise_pg_error_owned(
+            "42704",
+            format!("unrecognized configuration parameter \"{name_str}\""),
+          )
+        };
+      }
+      return null();
+    };
+    if !varname_out.is_null() {
+      // SAFETY: Canonical lower-case name allocated in TopMemoryContext so it outlives the call.
+      let canonical = unsafe { top_cstr(&name_str.to_ascii_lowercase()) };
+      // SAFETY: `varname_out` was checked non-null and is writable per the C ABI contract.
+      unsafe { *varname_out = canonical };
     }
-    return null();
-  };
-  if !varname_out.is_null() {
-    // SAFETY: Canonical lower-case name allocated in TopMemoryContext so it outlives the call.
-    let canonical = unsafe { top_cstr(&name_str.to_ascii_lowercase()) };
-    // SAFETY: `varname_out` was checked non-null and is writable per the C ABI contract.
-    unsafe { *varname_out = canonical };
-  }
-  // SAFETY: Allocates NUL-terminated copy in TopMemoryContext.
-  unsafe { top_cstr(&val) }
+    // SAFETY: Allocates NUL-terminated copy in TopMemoryContext.
+    unsafe { top_cstr(&val) }
+  })
 }
 
 /// Exported PostgreSQL `SetConfigOption` / `set_config_option`.
@@ -423,13 +428,15 @@ pub unsafe extern "C" fn set_config_option(
   _elevel: c_int,
   _is_reload: bool,
 ) -> c_int {
-  // SAFETY: `cstr_opt` checks non-null.
-  let Some(name_str) = (unsafe { cstr_opt(name) }) else {
-    return 0;
-  };
-  // SAFETY: `cstr_opt` checks non-null.
-  let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
-  c_int::from(set_abi_guc(&name_str, &val_str))
+  ffi_guard(0, || {
+    // SAFETY: `cstr_opt` checks non-null.
+    let Some(name_str) = (unsafe { cstr_opt(name) }) else {
+      return 0;
+    };
+    // SAFETY: `cstr_opt` checks non-null.
+    let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
+    c_int::from(set_abi_guc(&name_str, &val_str))
+  })
 }
 
 /// Exported PostgreSQL `SetConfigOption` (legacy backend spelling).
@@ -443,8 +450,10 @@ pub unsafe extern "C" fn set_config_option_legacy(
   context: c_int,
   source: c_int,
 ) {
-  // SAFETY: Forwards the legacy four-argument call to the full PostgreSQL 19 entry point.
-  let _ = unsafe { set_config_option(name, value, context, source, 0, true, 0, false) };
+  ffi_guard((), || {
+    // SAFETY: Forwards the legacy four-argument call to the full PostgreSQL 19 entry point.
+    let _ = unsafe { set_config_option(name, value, context, source, 0, true, 0, false) };
+  });
 }
 
 /// Exported PostgreSQL `EmitWarningsOnPlaceholders` no-op shim.
@@ -452,11 +461,15 @@ pub unsafe extern "C" fn set_config_option_legacy(
 /// # Safety
 /// `prefix` may be null or a valid C string.
 #[unsafe(export_name = "EmitWarningsOnPlaceholders")]
-pub unsafe extern "C" fn emit_warnings_on_placeholders(_prefix: *const c_char) {}
+pub unsafe extern "C" fn emit_warnings_on_placeholders(_prefix: *const c_char) {
+  ffi_guard((), || {});
+}
 
 /// Exported PostgreSQL `MarkGUCPrefixReserved` no-op shim.
 ///
 /// # Safety
 /// `prefix` may be null or a valid C string.
 #[unsafe(export_name = "MarkGUCPrefixReserved")]
-pub unsafe extern "C" fn mark_guc_prefix_reserved(_prefix: *const c_char) {}
+pub unsafe extern "C" fn mark_guc_prefix_reserved(_prefix: *const c_char) {
+  ffi_guard((), || {});
+}
