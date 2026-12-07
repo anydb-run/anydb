@@ -1,0 +1,106 @@
+//! Table creation entry points.
+
+use super::*;
+
+impl EngineCtx {
+  /// Registers one table descriptor with optional embedded extensions under `budget`.
+  pub(crate) async fn create_table_with_ext(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    spec: CreateTableSpec,
+    ext: TableExt<'_>,
+    budget: TimeoutBudget,
+  ) -> Result<TableMeta> {
+    let CreateTableSpec {
+      schema_id,
+      name,
+      column_li,
+      constraint_li,
+      index_li,
+      owner,
+      temporary,
+      unlogged,
+    } = spec;
+    let TableExt {
+      identity_col,
+      fk_li,
+    } = ext;
+    // Coarse refill hint for the distributed allocator; ordering is CAS-based.
+    let now = now_ms();
+    let table_id = self
+      .sys_id
+      .next_table_id(now, budget)
+      .await
+      .map_err(Error::AutoId)?;
+    let phys_table_id = self
+      .sys_id
+      .next_phys_table_id(now, budget)
+      .await
+      .map_err(Error::AutoId)?;
+    let pg_oid = self
+      .sys_id
+      .next_oid(tenant_id, db_id, now, budget)
+      .await
+      .map_err(Error::AutoId)?;
+    let meta = TableMeta {
+      tenant_id,
+      db_id,
+      schema_id,
+      table_id,
+      name: LocalHipStr::from(name.as_str()),
+      pg_oid,
+      phys_table_id,
+      scope_id: None,
+      temporary,
+      unlogged,
+      replica_identity: ReplicaIdentity::Default,
+      relallfrozen: 0,
+      table_version: 1,
+      column_li,
+      constraint_li,
+      index_li,
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner,
+    };
+    let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None, &[], &[]);
+    self
+      .catalog
+      .register_table_with_ext(&meta, self.catalog_epoch.get(), &ext_li, budget)
+      .await?;
+    Ok(meta)
+  }
+
+  /// Registers one table descriptor and returns it.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write failure.
+  pub async fn create_table(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    spec: CreateTableSpec,
+  ) -> Result<TableMeta> {
+    self
+      .create_table_with_ext(
+        tenant_id,
+        db_id,
+        spec,
+        TableExt {
+          identity_col: None,
+          fk_li: &[],
+        },
+        TimeoutBudget::empty(),
+      )
+      .await
+  }
+
+  /// Builds the default `id int8` column list for a test table.
+  #[must_use]
+  pub fn default_column_li() -> Vec<ColumnMeta> {
+    vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]
+  }
+}

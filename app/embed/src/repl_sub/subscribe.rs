@@ -1,0 +1,294 @@
+//! Subscription worker loop and initial copy replay.
+
+use super::*;
+
+/// Spawns one local inbound replication worker task for an enabled subscription.
+///
+/// The task exits automatically when aborted via [`EngineCtx::stop_subscription`]
+/// or when [`EngineCtx`] drops.
+pub(crate) fn spawn_subscription(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  entry: &SubscriptionEntry,
+) {
+  if !entry.enabled || entry.conninfo.trim().is_empty() {
+    return;
+  }
+  let conn_spec = match parse_conninfo(&entry.conninfo) {
+    Ok(spec) => spec,
+    Err(err) => {
+      warn!("subscription `{}` has invalid conninfo: {err}", entry.name);
+      return;
+    }
+  };
+  let (run_id, abort) = engine.register_subscription_abort(auth.tenant_id, auth.db_id, &entry.name);
+  let sink = EmbedInboundSink::new(
+    InboundSinkStorage {
+      cluster: engine.cluster.clone(),
+      real_client: engine.real_client.clone(),
+      keyspace: engine.keyspace.clone(),
+    },
+    Rc::clone(&engine.dir),
+    auth.tenant_id,
+    auth.db_id,
+    Rc::clone(&engine.auto_id),
+  )
+  .with_tier2(engine.tier2.clone_repl_handle());
+  let sub_entry = entry.clone();
+  let weak_sub = Rc::downgrade(&engine.sub_abort);
+
+  spawn_local(async move {
+    run_subscription_loop(conn_spec, sub_entry, sink, abort).await;
+    if let Some(sub_map) = weak_sub.upgrade() {
+      sub_map.borrow_mut().retain(|_, (id, _)| *id != run_id);
+    }
+  });
+}
+
+async fn run_subscription_loop(
+  conn_spec: ConnInfoSpec,
+  entry: SubscriptionEntry,
+  mut sink: EmbedInboundSink,
+  abort: AbortToken,
+) {
+  let mut cfg = SubscriberCfg::new(
+    &conn_spec.host,
+    conn_spec.port,
+    &conn_spec.user,
+    &conn_spec.database,
+    &conn_spec.password,
+    &entry.slot_name,
+  );
+  cfg.ssl_mode = conn_spec.ssl_mode;
+  cfg.application_name = conn_spec.application_name;
+  cfg.proto_version = PgOutputVersion::V4;
+  cfg.publication_li = entry.pub_li.clone();
+  cfg.binary = entry.binary;
+
+  let mut copy_pending = entry.copy_data;
+  let mut create_slot_pending = entry.create_slot;
+  let mut recreate_slot = false;
+  let mut start_lsn = 0_u64;
+  let mut init_fail_cnt = 0_u32;
+
+  while !abort.is_aborted() {
+    let mut sub = match select(abort.aborted(), PgReplSubscriber::connect(cfg.clone())).await {
+      Either::Left(()) => break,
+      Either::Right(Ok(sub)) => {
+        init_fail_cnt = 0;
+        sub
+      }
+      Either::Right(Err(err)) => {
+        init_fail_cnt = init_fail_cnt.saturating_add(1);
+        debug!(
+          "subscription `{}` connect error (attempt {init_fail_cnt}): {err}",
+          entry.name
+        );
+        if start_lsn == 0 && init_fail_cnt >= 5 {
+          warn!(
+            "subscription `{}` gave up connecting after {init_fail_cnt} attempts: {err}",
+            entry.name
+          );
+          break;
+        }
+        if wait_or_abort(&abort, Duration::from_millis(200)).await {
+          break;
+        }
+        continue;
+      }
+    };
+
+    if let Err(err) = sub.identify_system().await {
+      warn!(
+        "subscription `{}` IDENTIFY_SYSTEM failed: {err}",
+        entry.name
+      );
+      if wait_or_abort(&abort, Duration::from_millis(200)).await {
+        break;
+      }
+      continue;
+    }
+
+    if let Err(err) = sub.load_remote_extension_type().await {
+      warn!(
+        "subscription `{}` extension type discovery failed: {err}",
+        entry.name
+      );
+      if wait_or_abort(&abort, Duration::from_millis(200)).await {
+        break;
+      }
+      continue;
+    }
+    sink.set_oid_map(sub.oid_map().clone());
+
+    let discovered_table_li = if copy_pending {
+      match sub.discover_publication_table_li().await {
+        Ok(table_li) => Some(table_li),
+        Err(err) => {
+          warn!(
+            "subscription `{}` publication discovery failed: {err}",
+            entry.name
+          );
+          None
+        }
+      }
+    } else {
+      None
+    };
+
+    let mut exported_snapshot: Option<String> = None;
+    if create_slot_pending {
+      if recreate_slot {
+        let _ = sub.drop_replication_slot().await;
+        recreate_slot = false;
+      }
+      match sub.create_replication_slot().await {
+        Ok(created) => {
+          create_slot_pending = false;
+          if start_lsn == 0 {
+            start_lsn = created.consistent_point;
+          }
+          exported_snapshot = created.snapshot_name;
+        }
+        Err(err) => {
+          let msg = err.to_string();
+          if msg.contains("already exists") {
+            create_slot_pending = false;
+          } else {
+            warn!("subscription `{}` slot creation failed: {msg}", entry.name);
+          }
+        }
+      }
+    }
+
+    if copy_pending {
+      let table_li = match discovered_table_li {
+        Some(list) => Ok(list),
+        None => sub.discover_publication_table_li().await,
+      };
+      match table_li {
+        Ok(tbl_li) => {
+          match run_initial_copy(&mut sub, &mut sink, exported_snapshot.as_deref(), tbl_li).await {
+            Ok(()) => {
+              sink.set_oid_map(sub.oid_map().clone());
+              copy_pending = false;
+            }
+            Err(err) => {
+              warn!("subscription `{}` initial copy failed: {err}", entry.name);
+              // Re-export a consistent snapshot on retry if this subscription owns the slot.
+              if entry.create_slot && !create_slot_pending {
+                recreate_slot = true;
+                create_slot_pending = true;
+                start_lsn = 0;
+              }
+              if wait_or_abort(&abort, Duration::from_millis(250)).await {
+                break;
+              }
+              continue;
+            }
+          }
+        }
+        Err(err) => {
+          warn!(
+            "subscription `{}` publication discovery failed: {err}",
+            entry.name
+          );
+          if wait_or_abort(&abort, Duration::from_millis(250)).await {
+            break;
+          }
+          continue;
+        }
+      }
+    }
+
+    if let Err(err) = sub.start_replication(start_lsn).await {
+      warn!(
+        "subscription `{}` START_REPLICATION failed: {err}",
+        entry.name
+      );
+      if wait_or_abort(&abort, Duration::from_millis(250)).await {
+        break;
+      }
+      continue;
+    }
+
+    let res = sub.run(&mut sink, &abort).await;
+    if sub.applied_lsn() > start_lsn {
+      start_lsn = sub.applied_lsn();
+    }
+    if abort.is_aborted() {
+      break;
+    }
+    if let Err(err) = res {
+      warn!(
+        "subscription `{}` stream ended with error: {err}",
+        entry.name
+      );
+    }
+    if wait_or_abort(&abort, Duration::from_millis(200)).await {
+      break;
+    }
+  }
+}
+
+async fn run_initial_copy(
+  sub: &mut PgReplSubscriber,
+  sink: &mut EmbedInboundSink,
+  snapshot_name: Option<&str>,
+  table_li: Vec<(String, String)>,
+) -> ReplResult<()> {
+  let target_li: Vec<(String, String)> = table_li
+    .into_iter()
+    .filter(|(_, t)| sink.has_local_table(t))
+    .collect();
+  if target_li.is_empty() {
+    return Ok(());
+  }
+
+  let using_snapshot = if let Some(snap) = snapshot_name
+    && !snap.is_empty()
+  {
+    let begin_ok = sub
+      .exec_sql("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+      .await
+      .is_ok();
+    if begin_ok {
+      let snap_lit = snap.replace('\'', "''");
+      let snap_ok = sub
+        .exec_sql(&format!("SET TRANSACTION SNAPSHOT '{snap_lit}'"))
+        .await
+        .is_ok();
+      if snap_ok {
+        true
+      } else {
+        let _ = sub.exec_sql("ROLLBACK").await;
+        false
+      }
+    } else {
+      false
+    }
+  } else {
+    false
+  };
+
+  for (schema, table) in &target_li {
+    if let Err(err) = sub.copy_initial_table(schema, table, sink).await {
+      if using_snapshot {
+        let _ = sub.exec_sql("ROLLBACK").await;
+      }
+      return Err(err);
+    }
+  }
+
+  if using_snapshot {
+    let _ = sub.exec_sql("COMMIT").await;
+  }
+  Ok(())
+}
+
+async fn wait_or_abort(abort: &AbortToken, dur: Duration) -> bool {
+  if abort.is_aborted() {
+    return true;
+  }
+  matches!(select(abort.aborted(), sleep(dur)).await, Either::Left(()))
+}

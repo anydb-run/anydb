@@ -1,0 +1,418 @@
+//! Type definitions shared by Tier-2 modules.
+
+use super::*;
+
+/// Messages raised by one `DO` block.
+pub type NoticeList = Vec<(NoticeLevel, String)>;
+
+/// Failure of a Tier-2 host operation.
+#[derive(Debug)]
+pub enum Tier2Error {
+  /// A human-readable failure.
+  Message(String),
+  /// A synchronous `nextval` awaits a distributed reservation.
+  ///
+  /// The async trigger path reserves the value and reruns the failed phase;
+  /// this variant never reaches a client diagnostic.
+  SequenceRefill,
+}
+
+impl Tier2Error {
+  /// Builds one message failure.
+  pub(crate) fn message(message: impl Into<String>) -> Self {
+    Self::Message(message.into())
+  }
+
+  /// Maps one PL/pgSQL failure, preserving the cooperative refill signal.
+  pub(crate) fn from_pl(error: anydb_plpgsql::Error) -> Self {
+    match error {
+      Error::SequenceRefill => Self::SequenceRefill,
+      other => Self::Message(other.to_string()),
+    }
+  }
+}
+
+impl fmt::Display for Tier2Error {
+  fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Message(message) => out.write_str(message),
+      Self::SequenceRefill => out.write_str("sequence refill required"),
+    }
+  }
+}
+
+impl CoreError for Tier2Error {}
+
+impl HostFailure for Tier2Error {
+  fn sqlstate(&self) -> &'static str {
+    "XX000"
+  }
+}
+
+/// Target child partition selected by routing a tuple key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionRoute {
+  /// Child partition table name.
+  pub child_name: String,
+  /// Child logical table identifier.
+  pub table_id: u64,
+  /// Child physical table identifier.
+  pub phys_table_id: i64,
+}
+
+/// Registered declarative partition scheme and its child partitions.
+pub(crate) struct PartitionEntry {
+  pub(crate) dir: PartitionDirectory,
+  pub(crate) tenant_id: u64,
+  pub(crate) db_id: u64,
+  pub(crate) root_table_id: u64,
+  pub(crate) root_phys_table_id: i64,
+  pub(crate) key_col_li: Vec<ColId>,
+  pub(crate) strategy: PartitionStrategy,
+  pub(crate) child_li: Vec<(String, PartitionMeta, PartBound)>,
+}
+
+/// Inverted `ShardedGin` index state for one indexed text column.
+pub(crate) struct GinEntry {
+  pub(crate) gin: Rc<ShardedGin>,
+  pub(crate) col_id: ColId,
+  pub(crate) phys_table_id: i64,
+  pub(crate) tokenizer: TsConfig,
+  /// Whether the column value is raw text tokenized by `tokenizer`.
+  ///
+  /// Expression indexes and plain text columns hold raw documents, while a
+  /// stored `tsvector` column already holds a serialized vector to parse.
+  pub(crate) expression: bool,
+  pub(crate) index_name: String,
+}
+
+/// One GIN index selected for an upsert and the text it indexes.
+pub(crate) struct GinTextEntry {
+  /// Index operator.
+  pub(crate) gin: Rc<ShardedGin>,
+  /// Tokenizer of the indexed column.
+  pub(crate) tokenizer: TsConfig,
+  /// Whether the column value is raw text.
+  pub(crate) expression: bool,
+  /// Captured column value.
+  pub(crate) text: String,
+}
+
+/// Snapshot of one declarative partition scheme.
+pub(crate) struct PartEntrySnapshot {
+  pub parent: String,
+  pub root_table_id: u64,
+  pub root_phys_table_id: i64,
+  pub key_col_li: Vec<ColId>,
+  pub strategy: PartitionStrategy,
+  pub schema_epoch: u64,
+  pub child_li: Vec<(String, PartitionMeta, PartBound)>,
+}
+
+/// Snapshot of one registered GIN index definition.
+pub(crate) struct GinEntrySnapshot {
+  pub table_id: u64,
+  pub index_id: u64,
+  pub phys_table_id: i64,
+  pub col_id: ColId,
+  pub tokenizer: TsConfig,
+  pub index_name: String,
+}
+
+/// Snapshot of one registered HNSW index definition.
+pub(crate) struct HnswEntrySnapshot {
+  pub table_id: u64,
+  pub index_id: u64,
+  pub phys_table_id: i64,
+  pub scope_id: Option<ScopeId>,
+  pub col_id: ColId,
+  pub metric: VectorMetric,
+  pub index_name: String,
+}
+
+/// Argument type pair `(base_type, optional_array_element_type)` in routine signatures.
+pub(crate) type SigArgTy = (SqlType, Option<SqlType>);
+
+/// Canonical overload key `(schema, name, arg_ty_li)` for user routines.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncSigKey {
+  /// Lower-case schema name (default `"public"`).
+  pub schema: String,
+  /// Lower-case routine name.
+  pub name: String,
+  /// Argument `(SqlType, element_type)` pairs.
+  pub arg_ty_li: Vec<SigArgTy>,
+}
+
+impl FuncSigKey {
+  /// Canonical string representation used for `func_src_map` and runtime dispatch.
+  pub fn sig_text(&self) -> String {
+    let mut out = String::with_capacity(self.schema.len() + self.name.len() + 16);
+    out.push_str(&self.schema);
+    out.push('.');
+    out.push_str(&self.name);
+    out.push('(');
+    for (idx, (ty, elem)) in self.arg_ty_li.iter().enumerate() {
+      if idx != 0 {
+        out.push(',');
+      }
+      if *ty == SqlType::AnyArray
+        && let Some(elem_ty) = elem
+      {
+        out.push_str(elem_ty.name());
+        out.push_str("[]");
+      } else {
+        out.push_str(ty.name());
+      }
+    }
+    out.push(')');
+    out
+  }
+}
+
+/// Maps `(SqlType, Option<elem>)` to the PostgreSQL `pg_type.oid`, preserving typed arrays.
+pub(crate) fn type_pg_oid(ty: SqlType, elem: Option<SqlType>) -> u32 {
+  if ty == SqlType::AnyArray {
+    elem
+      .and_then(OidMap::array_oid)
+      .unwrap_or_else(|| OidMap::oid(ty))
+      .0
+  } else {
+    OidMap::oid(ty).0
+  }
+}
+
+/// One registered `LANGUAGE sql` routine.
+#[derive(Debug, Clone)]
+pub struct SqlRoutine {
+  /// Lower-case schema name (default `"public"`).
+  pub schema: String,
+  /// Lower-case function name.
+  pub name: String,
+  /// Argument names used by named-parameter substitution.
+  pub arg_name_li: Vec<String>,
+  /// Declared argument types.
+  pub arg_ty_li: Vec<SqlType>,
+  /// Element types when an argument is `SqlType::AnyArray`.
+  pub arg_elem_ty_li: Vec<Option<SqlType>>,
+  /// Declared result type.
+  pub ret_ty: SqlType,
+  /// Element type when result is `SqlType::AnyArray`.
+  pub ret_elem_ty: Option<SqlType>,
+  /// Multi-column output schema for `RETURNS TABLE(...)`.
+  pub out_col_li: Vec<(String, SqlType)>,
+  /// Whether `RETURNS SETOF` or `RETURNS TABLE` was declared.
+  pub returns_set: bool,
+  /// PostgreSQL `STRICT` (`RETURNS NULL ON NULL INPUT`).
+  pub strict: bool,
+  /// Volatility marker (`'i'`, `'s'`, `'v'`).
+  pub volatile: char,
+  /// Raw SQL body from `CREATE FUNCTION ... AS ...`.
+  pub body: String,
+  /// Normalized SQL body using `$1..$N` positional parameters.
+  pub exec_body: String,
+  /// Original `CREATE FUNCTION` text.
+  pub src: String,
+}
+
+impl SqlRoutine {
+  /// Normalized overload signature key.
+  pub fn sig_key(&self) -> FuncSigKey {
+    let arg_ty_li = self
+      .arg_ty_li
+      .iter()
+      .copied()
+      .enumerate()
+      .map(|(idx, ty)| (ty, self.arg_elem_ty_li.get(idx).copied().flatten()))
+      .collect();
+    FuncSigKey {
+      schema: self.schema.clone(),
+      name: self.name.clone(),
+      arg_ty_li,
+    }
+  }
+
+  /// Canonical signature string.
+  pub fn sig_text(&self) -> String {
+    self.sig_key().sig_text()
+  }
+
+  /// Unique runtime dispatch key stored in `PlanIr` and `PluginRegistry`.
+  pub fn runtime_key(&self) -> String {
+    format!("__sql_udf:{}", self.sig_text())
+  }
+
+  /// PostgreSQL `pg_type.oid` list for arguments, preserving typed arrays.
+  pub fn pg_arg_oid_li(&self) -> Vec<u32> {
+    self
+      .arg_ty_li
+      .iter()
+      .copied()
+      .enumerate()
+      .map(|(idx, ty)| type_pg_oid(ty, self.arg_elem_ty_li.get(idx).copied().flatten()))
+      .collect()
+  }
+
+  /// PostgreSQL `pg_type.oid` for return type, preserving typed arrays.
+  pub fn pg_ret_oid(&self) -> u32 {
+    type_pg_oid(self.ret_ty, self.ret_elem_ty)
+  }
+
+  /// Converts metadata into a [`PluginFuncDef`] for binder resolution.
+  pub fn to_plugin_def(&self) -> PluginFuncDef {
+    let vol = match self.volatile {
+      'i' => PluginVolatility::Immutable,
+      's' => PluginVolatility::Stable,
+      _ => PluginVolatility::Volatile,
+    };
+    let mut def = if self.returns_set {
+      PluginFuncDef::set_fn(
+        self.runtime_key(),
+        self.arg_ty_li.clone(),
+        self.ret_ty,
+        |_, _| Ok(Vec::new()),
+      )
+      .with_out_col_li(self.out_col_li.clone())
+    } else {
+      PluginFuncDef::scalar_fn(
+        self.runtime_key(),
+        self.arg_ty_li.clone(),
+        self.ret_ty,
+        |_, _| Ok(OwnedDatum::Null),
+      )
+    };
+    def = def.with_strict(self.strict).with_volatility(vol);
+    def
+  }
+}
+
+pub(crate) type GinKey = (u64, u64);
+
+/// `(tenant, database, object name)` key of one Tier-2 object.
+pub(crate) type ScopeKey = (TenantId, DatabaseId, String);
+/// Compiled PL/pgSQL routines keyed by routine name.
+pub(crate) type FuncMap = HashMap<ScopeKey, CompiledFunction>;
+/// Raw routine definitions keyed by canonical signature.
+pub(crate) type FuncSrcMap = HashMap<ScopeKey, String>;
+/// SQL-language routines keyed by `(tenant, database, signature)`.
+pub(crate) type SqlFuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>;
+/// Persisted `(schema, object)` locators keyed by routine signature.
+pub(crate) type RoutineMetaMap = HashMap<ScopeKey, (SchemaId, u64)>;
+/// Catalog object identifiers keyed by `(table_id, lower_name)`.
+pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
+/// Declarative partition schemes keyed by parent table.
+pub(crate) type PartMap = HashMap<ScopeKey, PartitionEntry>;
+
+/// Arguments for firing statement-level triggers with an external [`PlSessionHost`].
+pub(crate) struct StmtTriggerReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub timing: Timing,
+  pub host: &'a mut PlSessionHost,
+  pub capture: Option<&'a mut TransitionCapture>,
+  pub spill: &'a mut HioSpill,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
+}
+
+/// Arguments for firing `BEFORE` row triggers.
+pub(crate) struct BeforeRowReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub old: Option<&'a RowImage>,
+  pub new: RowImage,
+  pub target_col_li: &'a [ColId],
+  pub host: &'a mut PlSessionHost,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
+}
+
+/// Arguments for firing `AFTER` row triggers.
+pub(crate) struct AfterRowReq<'a> {
+  pub table_id: u64,
+  pub meta: &'a TableMeta,
+  pub event: Event,
+  pub old: Option<&'a RowImage>,
+  pub new: Option<&'a RowImage>,
+  pub target_col_li: &'a [ColId],
+  pub host: &'a mut PlSessionHost,
+  pub capture: Option<&'a mut TransitionCapture>,
+  pub spill: &'a mut HioSpill,
+  pub engine: &'a EngineCtx,
+  pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
+}
+
+/// One statement-trigger phase invocation.
+pub(crate) struct StatementFire<'a> {
+  pub(crate) set: &'a TriggerSet,
+  pub(crate) meta: &'a TableMeta,
+  pub(crate) event: Event,
+  pub(crate) timing: Timing,
+  pub(crate) host: &'a mut PlSessionHost,
+  pub(crate) capture: Option<&'a TransitionCapture>,
+  pub(crate) spill: &'a mut HioSpill,
+  pub(crate) abort: &'a AbortToken,
+  pub(crate) budget: TimeoutBudget,
+}
+
+/// Root relation of one declarative partition scheme.
+#[derive(Clone, Copy)]
+pub struct PartitionRoot<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Parent relation name.
+  pub table: &'a str,
+  /// Logical id of the parent relation.
+  pub root_table_id: u64,
+  /// Physical id of the parent relation.
+  pub root_phys_table_id: i64,
+}
+
+/// One child partition attached to a declarative scheme.
+pub struct PartitionChild {
+  /// Child relation name.
+  pub name: String,
+  /// Logical id of the child relation.
+  pub table_id: u64,
+  /// Physical id of the child relation.
+  pub phys_table_id: i64,
+  /// Partition bound of the child.
+  pub bound: PartBound,
+}
+
+/// Pre-built KV HNSW index registration.
+pub(crate) struct HnswBuiltReq {
+  /// Owning table id.
+  pub table_id: u64,
+  /// Owning index id.
+  pub index_id: u64,
+  /// Indexed column.
+  pub col_id: ColId,
+  /// Distance metric.
+  pub metric: VectorMetric,
+  /// Index name.
+  pub index_name: String,
+  /// Built index instance.
+  pub index: KvHnswIndex<KvBackend>,
+}
+
+/// One GIN index lookup.
+pub struct GinSearchReq<'a> {
+  /// Owning table id.
+  pub table_id: u64,
+  /// Indexed column.
+  pub col_id: ColId,
+  /// Optional text-search configuration required by the caller.
+  pub cfg: Option<TsConfig>,
+  /// Parsed text-search query.
+  pub query: &'a TsQuery,
+  /// Statement timeout budget.
+  pub budget: TimeoutBudget,
+}
