@@ -376,10 +376,14 @@ pub fn set_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec
   chunk_end(tenant_id, db_id, version)
 }
 
-/// Builds one `I` sampling-index row from its random rank and member hash.
+/// Builds one `I` sampling-index row from its random rank, member hash and
+/// member bytes.
 ///
 /// The random rank prefixes the member hash so every index row of a version is
 /// uniformly spread over the 64-bit rank space for O(1) random `Seek` sampling.
+/// The member bytes terminate the payload, so two distinct members that share a
+/// rank and a 64-bit hash still occupy two distinct rows instead of overwriting
+/// each other.
 #[must_use]
 pub fn set_index_key(
   tenant_id: TenantId,
@@ -387,10 +391,12 @@ pub fn set_index_key(
   version: u64,
   rank_be: &[u8; 8],
   hash8: &[u8; KEY_HASH_LEN],
+  member: &[u8],
 ) -> Vec<u8> {
-  let mut payload = [0_u8; 16];
-  payload[..8].copy_from_slice(rank_be);
-  payload[8..].copy_from_slice(hash8);
+  let mut payload = Vec::with_capacity(16 + member.len());
+  payload.extend_from_slice(rank_be);
+  payload.extend_from_slice(hash8);
+  payload.extend_from_slice(member);
   sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
 }
 

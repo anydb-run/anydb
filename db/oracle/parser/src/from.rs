@@ -7,8 +7,8 @@
 use anydb_sql_ir::{FromItem, Ident, JoinCondition, JoinKind, Result as IrResult};
 
 use crate::{
-  expr::{parse_expr, parse_expr_li},
   lexer::TokenKind,
+  outer_mark::{parse_expr_checked, parse_expr_li_checked},
   stmt::Parser,
 };
 
@@ -37,7 +37,7 @@ fn parse_from_item_inner(parser: &mut Parser<'_>) -> IrResult<FromItem> {
     let condition = if natural {
       JoinCondition::Natural
     } else if parser.eat_word("ON") {
-      JoinCondition::On(Box::new(parse_expr(parser)?))
+      JoinCondition::On(Box::new(parse_expr_checked(parser, "JOIN ON")?))
     } else if parser.eat_word("USING") {
       parser.expect_symbol("(")?;
       let mut column_li = vec![parser.ident()?];
@@ -143,7 +143,7 @@ fn parse_primary(parser: &mut Parser<'_>) -> IrResult<FromItem> {
     let arg_li = if parser.at_symbol(")") {
       Vec::new()
     } else {
-      parse_expr_li(parser)?
+      parse_expr_li_checked(parser, "table function")?
     };
     parser.expect_symbol(")")?;
     let alias = parse_alias(parser)?;

@@ -5,12 +5,13 @@
 //! value from the input, so the handshake allocates only the node tree needed
 //! to map the grammar.
 
-use core::str::from_utf8;
-
+pub use crate::descriptor::ConnectDescriptor;
 use crate::{
   Error, MAX_TNS_CONNECT_DATA, MAX_TNS_PACKET, Reader, Result, TNS_CHARSET_AL32UTF8,
   TNS_DEFAULT_SDU, TNS_DEFAULT_TDU, TNS_HEADER_LEN, TNS_VERSION_315, TNS_VERSION_COMPAT,
-  TNS_VERSION_DESIRED, TnsHeader, TnsKind, Writer, split_packet_kind, write_packet,
+  TNS_VERSION_DESIRED, TnsHeader, TnsKind, Writer,
+  descriptor::{SexpNode, field},
+  split_packet_kind, write_packet,
 };
 
 /// Fixed handshake header length shared by `CONNECT` and `ACCEPT` packets.
@@ -371,11 +372,10 @@ fn decode_handshake(buf: &[u8], kind: TnsKind) -> Result<(ConnectHeader, &[u8])>
   }
   let end = start
     .checked_add(len)
-    .ok_or(Error::ConnectDataTooLarge(len))?;
-  let connect_data = payload.get(start..end).ok_or(Error::TruncatedPacket {
-    need: end + TNS_HEADER_LEN,
-    got: buf.len(),
-  })?;
+    .ok_or(Error::MalformedPacket("connect data range overflows"))?;
+  let connect_data = payload.get(start..end).ok_or(Error::MalformedPacket(
+    "connect data range exceeds the packet payload",
+  ))?;
   Ok((header, connect_data))
 }
 
@@ -438,7 +438,7 @@ impl<'a> Address<'a> {
     matches!(self.protocol, Some(protocol) if protocol.eq_ignore_ascii_case("TCPS"))
   }
 
-  fn from_node(node: &SexpNode<'a>) -> Result<Self> {
+  pub(crate) fn from_node(node: &SexpNode<'a>) -> Result<Self> {
     let port = field(node, "PORT")
       .map(|raw| {
         raw
@@ -471,7 +471,7 @@ pub struct ConnectData<'a> {
 }
 
 impl<'a> ConnectData<'a> {
-  fn from_node(node: &SexpNode<'a>) -> Self {
+  pub(crate) fn from_node(node: &SexpNode<'a>) -> Self {
     let service_name = field(node, "SERVICE_NAME");
     let (tenant, pdb) = match service_name {
       Some(name) => {
@@ -487,64 +487,6 @@ impl<'a> ConnectData<'a> {
       tenant,
       pdb,
     }
-  }
-}
-
-/// Parsed connect descriptor.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ConnectDescriptor<'a> {
-  /// Root description value, empty when the root carries only children.
-  pub name: Option<&'a str>,
-  /// Every `ADDRESS` entry found in the descriptor.
-  pub address_li: Vec<Address<'a>>,
-  /// Parsed `CONNECT_DATA` section.
-  pub connect_data: Option<ConnectData<'a>>,
-}
-
-impl<'a> ConnectDescriptor<'a> {
-  /// Parses one connect descriptor.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::BadUtf8`] for non-UTF-8 input or
-  /// [`Error::BadDescriptor`] for a grammar violation.
-  pub fn parse(buf: &'a [u8]) -> Result<Self> {
-    let text = from_utf8(buf).map_err(|_| Error::BadUtf8)?;
-    let root = SexpParser::new(text.as_bytes()).parse()?;
-    if !root.key.eq_ignore_ascii_case("DESCRIPTION")
-      && !root.key.eq_ignore_ascii_case("DESCRIPTION_LIST")
-    {
-      return Err(Error::BadDescriptor("root is not DESCRIPTION"));
-    }
-    let mut address_li = Vec::new();
-    collect_address(&root, &mut address_li)?;
-    let connect_data = find_descendant(&root, "CONNECT_DATA").map(ConnectData::from_node);
-    Ok(Self {
-      name: root.value,
-      address_li,
-      connect_data,
-    })
-  }
-
-  /// Tenant selected by `SERVICE_NAME=<tenant>/<pdb>`.
-  #[inline]
-  #[must_use]
-  pub fn tenant(&self) -> Option<&'a str> {
-    self.connect_data.and_then(|data| data.tenant)
-  }
-
-  /// Pluggable database selected by `SERVICE_NAME=<tenant>/<pdb>`.
-  #[inline]
-  #[must_use]
-  pub fn pdb(&self) -> Option<&'a str> {
-    self.connect_data.and_then(|data| data.pdb)
-  }
-
-  /// Oracle system identifier selected by `(SID=...)`.
-  #[inline]
-  #[must_use]
-  pub fn sid(&self) -> Option<&'a str> {
-    self.connect_data.and_then(|data| data.sid)
   }
 }
 
@@ -595,160 +537,4 @@ pub fn parse_user_at_tenant(raw: &str) -> Result<UserAtTenant<'_>> {
       tenant: None,
     }),
   }
-}
-
-/// One node of the s-expression descriptor grammar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SexpNode<'a> {
-  key: &'a str,
-  value: Option<&'a str>,
-  child_li: Vec<SexpNode<'a>>,
-}
-
-struct SexpParser<'a> {
-  buf: &'a [u8],
-  pos: usize,
-}
-
-impl<'a> SexpParser<'a> {
-  fn new(buf: &'a [u8]) -> Self {
-    Self { buf, pos: 0 }
-  }
-
-  fn parse(mut self) -> Result<SexpNode<'a>> {
-    let node = self.node()?;
-    self.skip_space();
-    if self.pos != self.buf.len() {
-      return Err(Error::BadDescriptor("trailing bytes"));
-    }
-    Ok(node)
-  }
-
-  fn node(&mut self) -> Result<SexpNode<'a>> {
-    self.skip_space();
-    self.expect_open()?;
-    let key = self.key_token()?;
-    self.skip_space();
-    let value = if self.peek() == Some(b'=') {
-      self.pos += 1;
-      self.skip_space();
-      if self.peek() == Some(b'(') {
-        None
-      } else {
-        Some(self.value_token()?)
-      }
-    } else {
-      None
-    };
-    let mut child_li = Vec::new();
-    loop {
-      self.skip_space();
-      match self.peek() {
-        Some(b'(') => child_li.push(self.node()?),
-        Some(b')') => {
-          self.pos += 1;
-          break;
-        }
-        Some(_) => return Err(Error::BadDescriptor("unexpected token")),
-        None => return Err(Error::BadDescriptor("unbalanced parentheses")),
-      }
-    }
-    Ok(SexpNode {
-      key,
-      value,
-      child_li,
-    })
-  }
-
-  fn expect_open(&mut self) -> Result<()> {
-    if self.peek() == Some(b'(') {
-      self.pos += 1;
-      return Ok(());
-    }
-    Err(Error::BadDescriptor("expected '('"))
-  }
-
-  fn key_token(&mut self) -> Result<&'a str> {
-    let start = self.pos;
-    while let Some(byte) = self.peek() {
-      if byte == b'=' || byte == b'(' || byte == b')' || byte.is_ascii_whitespace() {
-        break;
-      }
-      self.pos += 1;
-    }
-    let raw = self
-      .buf
-      .get(start..self.pos)
-      .ok_or(Error::BadDescriptor("truncated key"))?;
-    let text = from_utf8(raw).map_err(|_| Error::BadUtf8)?;
-    if text.is_empty() {
-      return Err(Error::BadDescriptor("empty key"));
-    }
-    Ok(text)
-  }
-
-  fn value_token(&mut self) -> Result<&'a str> {
-    let start = self.pos;
-    while let Some(byte) = self.peek() {
-      if byte == b'(' || byte == b')' {
-        break;
-      }
-      self.pos += 1;
-    }
-    let raw = self
-      .buf
-      .get(start..self.pos)
-      .ok_or(Error::BadDescriptor("truncated value"))?;
-    let text = from_utf8(raw).map_err(|_| Error::BadUtf8)?;
-    let text = text.trim();
-    if text.is_empty() {
-      return Err(Error::BadDescriptor("empty value"));
-    }
-    Ok(text)
-  }
-
-  fn skip_space(&mut self) {
-    while let Some(byte) = self.peek() {
-      if !byte.is_ascii_whitespace() {
-        break;
-      }
-      self.pos += 1;
-    }
-  }
-
-  fn peek(&self) -> Option<u8> {
-    self.buf.get(self.pos).copied()
-  }
-}
-
-fn field<'a>(node: &SexpNode<'a>, key: &str) -> Option<&'a str> {
-  node
-    .child_li
-    .iter()
-    .find(|child| child.key.eq_ignore_ascii_case(key))
-    .and_then(|child| child.value)
-}
-
-fn find_descendant<'n, 'a>(node: &'n SexpNode<'a>, key: &str) -> Option<&'n SexpNode<'a>> {
-  node
-    .child_li
-    .iter()
-    .find(|child| child.key.eq_ignore_ascii_case(key))
-    .or_else(|| {
-      node
-        .child_li
-        .iter()
-        .find_map(|child| find_descendant(child, key))
-    })
-}
-
-fn collect_address<'a>(node: &SexpNode<'a>, out: &mut Vec<Address<'a>>) -> Result<()> {
-  for child in &node.child_li {
-    if child.key.eq_ignore_ascii_case("ADDRESS") {
-      out.push(Address::from_node(child)?);
-    } else {
-      collect_address(child, out)?;
-    }
-  }
-  Ok(())
 }

@@ -111,8 +111,20 @@ impl OracleVerifier {
   /// is the executor's job, because only it owns the verifier semantics.
   #[must_use]
   pub fn matches_session(&self, response: &AuthResponse<'_>) -> bool {
-    response.mode == self.mode && response.session_key == self.session_key.as_slice()
+    response.mode == self.mode && ct_eq(response.session_key, &self.session_key)
   }
+}
+
+/// Compares two byte strings without short-circuiting on the first mismatch.
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+  if left.len() != right.len() {
+    return false;
+  }
+  let mut diff = 0_u8;
+  for (a, b) in left.iter().zip(right) {
+    diff |= a ^ b;
+  }
+  diff == 0
 }
 
 /// Challenge frame sent by the server.

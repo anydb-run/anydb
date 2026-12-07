@@ -76,6 +76,13 @@ fn o7logon_response_round_trip_and_extracts_tenant() {
     ..response
   };
   assert!(!verifier.matches_session(&mismatched));
+
+  let wrong_key = AuthResponse {
+    mode: LogonMode::O7,
+    session_key: b"short",
+    ..response
+  };
+  assert!(!verifier.matches_session(&wrong_key));
 }
 
 #[test]

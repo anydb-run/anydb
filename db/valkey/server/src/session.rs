@@ -27,6 +27,11 @@ pub const CLIENT_NAME_MAX_BYTE: usize = 64;
 pub struct ValkeySession {
   /// Authenticated identity, or `None` before a successful `AUTH`.
   pub identity: Option<SessionIdentity>,
+  /// Whether the deployment default user requires an explicit `AUTH`.
+  ///
+  /// A resolved `default` user without a verifier is installed during the
+  /// handshake and leaves this flag clear, so the connection stays usable.
+  pub auth_required: bool,
   /// Compiled ACL policy of the authenticated user.
   pub policy: AclPolicy,
   /// Negotiated RESP dialect.
@@ -83,6 +88,7 @@ impl ValkeySession {
     usage.window_start_ms = now_ms();
     Self {
       identity: None,
+      auth_required: false,
       policy: AclPolicy::default(),
       version,
       db_id: DatabaseId::new(0),
@@ -138,8 +144,12 @@ impl ValkeySession {
 
   /// Installs one resolved identity and policy.
   pub fn authenticate(&mut self, lookup: ValkeyAclUser) {
+    // Pending counters belong to the previous identity and must reach the
+    // billing ring before the accumulator is re-scoped.
+    self.flush_usage();
     let identity = lookup.auth.identity;
     self.db_id = identity.db_id;
+    self.db_name = identity.db_name.clone();
     self.effective = EffectiveTimeout::resolve(
       TimeoutCfg::default(),
       identity.tenant_ceiling,
@@ -149,17 +159,17 @@ impl ValkeySession {
     self.reset_usage(identity.tenant_id, identity.db_id, identity.role_id);
     self.identity = Some(identity);
     self.policy = lookup.policy;
+    self.auth_required = false;
   }
 
   /// Switches the selected database.
   pub fn select(&mut self, db: u64) {
+    // Attribute every pending operation to the database that served it.
+    self.flush_usage();
     self.db_id = DatabaseId::new(db);
     self.db_name = LocalHipStr::from(db.to_string());
     self.usage.db_id = db;
-    if let Some(identity) = &mut self.identity {
-      identity.db_id = DatabaseId::new(db);
-      identity.db_name = self.db_name.clone();
-    }
+    self.sync_identity_db();
   }
 
   /// Sets the negotiated RESP dialect.
@@ -184,7 +194,7 @@ impl ValkeySession {
     if let Some(sink) = &self.usage_sink {
       let _ = sink.record_slice(self.usage);
     }
-    let (tenant_id, db_id, role_id) = self.usage_ids();
+    let (tenant_id, db_id, role_id) = self.usage_id_li();
     self.reset_usage(tenant_id, db_id, role_id);
   }
 
@@ -197,7 +207,7 @@ impl ValkeySession {
     }
     let mut slice = self.usage;
     slice.window_start_ms = window_start_ms;
-    let (tenant_id, db_id, role_id) = self.usage_ids();
+    let (tenant_id, db_id, role_id) = self.usage_id_li();
     self.reset_usage(tenant_id, db_id, role_id);
     Some(slice)
   }
@@ -275,6 +285,7 @@ impl ValkeySession {
     self.db_id = DatabaseId::new(db_id);
     self.db_name = LocalHipStr::from(db_id.to_string());
     self.usage.db_id = db_id;
+    self.sync_identity_db();
     self.client_id = client_id;
     self.client_name = if name_len == 0 {
       None
@@ -287,7 +298,7 @@ impl ValkeySession {
   }
 
   /// Tenant, database and role of the accumulated usage window.
-  fn usage_ids(&self) -> (TenantId, DatabaseId, RoleId) {
+  fn usage_id_li(&self) -> (TenantId, DatabaseId, RoleId) {
     match &self.identity {
       Some(identity) => (
         identity.tenant_id,
@@ -299,6 +310,14 @@ impl ValkeySession {
         DatabaseId::new(self.usage.db_id),
         RoleId::new(self.usage.role_id),
       ),
+    }
+  }
+
+  /// Mirrors the selected database into the authenticated identity.
+  fn sync_identity_db(&mut self) {
+    if let Some(identity) = &mut self.identity {
+      identity.db_id = self.db_id;
+      identity.db_name = self.db_name.clone();
     }
   }
 

@@ -44,6 +44,9 @@ pub enum Error {
   /// The connect data offset points inside the fixed handshake header.
   #[error("TNS connect data offset {0} is invalid")]
   BadConnectOffset(u16),
+  /// A framed packet contradicts its own length or offset fields.
+  #[error("malformed TNS packet: {0}")]
+  MalformedPacket(&'static str),
   /// The connect descriptor is not well formed.
   #[error("malformed TNS connect descriptor: {0}")]
   BadDescriptor(&'static str),
@@ -104,6 +107,7 @@ impl From<Error> for BaseError {
       | Error::PacketTooLarge { .. }
       | Error::ConnectDataTooLarge(_)
       | Error::BadConnectOffset(_)
+      | Error::MalformedPacket(_)
       | Error::BadDescriptor(_)
       | Error::BadSdu(_)
       | Error::BadTtcKind(_)

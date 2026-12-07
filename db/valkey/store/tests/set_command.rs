@@ -2,14 +2,15 @@ use core::{
   cell::Cell,
   future::Future,
   pin::pin,
+  slice::from_ref,
   task::{Context, Poll, Waker},
 };
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
-  set_data_key, set_index_end, set_index_start,
+  Error, GcDrain, KeyValue, SRandMember, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
+  decode_meta, meta_key, set_data_key, set_index_end, set_index_start,
 };
 
 thread_local! {
@@ -302,6 +303,62 @@ fn smove_promotes_the_destination_when_needed() {
   assert_eq!(meta.encoding_tag(), 1);
   assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 43);
   assert!(block_on(f.store.sismember(b"dst", b"moved")).unwrap());
+}
+
+#[test]
+fn index_rows_are_keyed_by_member_across_sampling_commands() {
+  let f = fixture();
+  let seed_li = member_li("m", 100);
+  block_on(f.store.sadd(b"s", &seed_li)).unwrap();
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+
+  let first = seed_li[0].clone();
+  let second = seed_li[1].clone();
+  let index_li = f.index_pair_li(meta.version);
+  assert_eq!(index_li.len(), seed_li.len());
+  let first_key = index_li
+    .iter()
+    .find(|(_, value)| value == &first)
+    .map(|(key, _)| key.clone())
+    .expect("first member index row");
+  let second_key = index_li
+    .iter()
+    .find(|(_, value)| value == &second)
+    .map(|(key, _)| key.clone())
+    .expect("second member index row");
+  assert!(first_key.ends_with(&first));
+  assert!(second_key.ends_with(&second));
+  assert_ne!(first_key, second_key);
+
+  let sampled = match block_on(f.store.srandmember(b"s", Some(200))).unwrap() {
+    SRandMember::MemberList(member_li) => member_li,
+    SRandMember::Member(_) => Vec::new(),
+  };
+  assert_eq!(sampled.len(), seed_li.len());
+
+  assert_eq!(block_on(f.store.srem(b"s", from_ref(&first))).unwrap(), 1);
+  let index_li = f.index_pair_li(meta.version);
+  assert_eq!(index_li.len(), seed_li.len() - 1);
+  assert!(!index_li.iter().any(|(_, value)| value == &first));
+  assert!(index_li.iter().any(|(_, value)| value == &second));
+  assert!(block_on(f.store.sismember(b"s", &second)).unwrap());
+  assert!(!block_on(f.store.sismember(b"s", &first)).unwrap());
+
+  assert_eq!(block_on(f.store.sadd(b"s", from_ref(&first))).unwrap(), 1);
+  let popped = match block_on(f.store.spop(b"s", Some(1))).unwrap() {
+    SRandMember::MemberList(member_li) => member_li,
+    SRandMember::Member(_) => Vec::new(),
+  };
+  assert_eq!(popped.len(), 1);
+  let index_li = f.index_pair_li(meta.version);
+  assert_eq!(index_li.len(), seed_li.len() - 1);
+  assert!(
+    index_li
+      .iter()
+      .any(|(_, value)| value == &first || value == &second)
+  );
+  assert!(!index_li.iter().any(|(_, value)| value == &popped[0]));
 }
 
 #[test]

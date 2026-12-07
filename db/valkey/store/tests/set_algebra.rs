@@ -7,7 +7,7 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
-use anydb_valkey_store::{Error, SetCfg, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_store::{Error, KeyValue, SetCfg, ValkeyKeyspace, ValkeyStore};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -61,6 +61,49 @@ fn sorted(mut item_li: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 fn seed(store: &ValkeyStore<MockTiKvClient>, key: &[u8], item_li: &[&[u8]]) {
   block_on(store.sadd(key, &byte_li(item_li))).unwrap();
+}
+
+fn pair(field: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>) {
+  (field.to_vec(), value.to_vec())
+}
+
+#[derive(Clone, Copy)]
+enum DstKind {
+  StrInline,
+  StrExt,
+  HashInline,
+  HashExt,
+}
+
+impl DstKind {
+  const ALL: [Self; 4] = [
+    Self::StrInline,
+    Self::StrExt,
+    Self::HashInline,
+    Self::HashExt,
+  ];
+
+  fn seed(self, store: &ValkeyStore<MockTiKvClient>, key: &[u8]) {
+    block_on(store.del(&[key.to_vec()])).unwrap();
+    match self {
+      Self::StrInline => {
+        block_on(store.set(key, b"value", SetCfg::default())).unwrap();
+      }
+      Self::StrExt => {
+        let value = vec![b'x'; 300];
+        block_on(store.set(key, &value, SetCfg::default())).unwrap();
+      }
+      Self::HashInline => {
+        block_on(store.hset(key, &[pair(b"f", b"v")])).unwrap();
+      }
+      Self::HashExt => {
+        let pair_li: Vec<KeyValue> = (0..16)
+          .map(|idx| (format!("f{idx:02}").into_bytes(), b"value".to_vec()))
+          .collect();
+        block_on(store.hset(key, &pair_li)).unwrap();
+      }
+    }
+  }
 }
 
 #[test]
@@ -170,22 +213,67 @@ fn empty_store_result_deletes_the_destination() {
 }
 
 #[test]
-fn store_rejects_a_wrong_type_destination() {
+fn store_overwrites_non_set_destinations() {
+  let f = fixture();
+  seed(&f.store, b"a", &[b"1", b"2", b"3"]);
+  seed(&f.store, b"b", &[b"2", b"3", b"4"]);
+  let ab = vec![b"a".to_vec(), b"b".to_vec()];
+  for kind in DstKind::ALL {
+    kind.seed(&f.store, b"dst");
+    assert_eq!(block_on(f.store.sinterstore(b"dst", &ab)).unwrap(), 2);
+    assert_eq!(
+      sorted(block_on(f.store.smembers(b"dst")).unwrap()),
+      byte_li(&[b"2", b"3"])
+    );
+    assert!(matches!(
+      block_on(f.store.get(b"dst")),
+      Err(Error::WrongType)
+    ));
+
+    kind.seed(&f.store, b"dst");
+    assert_eq!(block_on(f.store.sunionstore(b"dst", &ab)).unwrap(), 4);
+    assert_eq!(
+      sorted(block_on(f.store.smembers(b"dst")).unwrap()),
+      byte_li(&[b"1", b"2", b"3", b"4"])
+    );
+
+    kind.seed(&f.store, b"dst");
+    assert_eq!(block_on(f.store.sdiffstore(b"dst", &ab)).unwrap(), 1);
+    assert_eq!(
+      block_on(f.store.smembers(b"dst")).unwrap(),
+      byte_li(&[b"1"])
+    );
+  }
+}
+
+#[test]
+fn empty_store_result_deletes_non_set_destinations() {
   let f = fixture();
   seed(&f.store, b"a", &[b"1"]);
-  block_on(f.store.set(b"str", b"v", SetCfg::default())).unwrap();
-  assert!(matches!(
-    block_on(f.store.sinterstore(b"str", &[b"a".to_vec()])),
-    Err(Error::WrongType)
-  ));
-  assert!(matches!(
-    block_on(f.store.sunionstore(b"str", &[b"a".to_vec()])),
-    Err(Error::WrongType)
-  ));
-  assert!(matches!(
-    block_on(f.store.sdiffstore(b"str", &[b"a".to_vec()])),
-    Err(Error::WrongType)
-  ));
+  let missing = vec![b"a".to_vec(), b"missing".to_vec()];
+  for kind in DstKind::ALL {
+    kind.seed(&f.store, b"dst");
+    assert_eq!(block_on(f.store.sinterstore(b"dst", &missing)).unwrap(), 0);
+    assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 0);
+    assert_eq!(block_on(f.store.get(b"dst")).unwrap(), None);
+    assert_eq!(block_on(f.store.hlen(b"dst")).unwrap(), 0);
+  }
+}
+
+#[test]
+fn overwriting_external_non_set_destination_queues_gc() {
+  let f = fixture();
+  seed(&f.store, b"a", &[b"1"]);
+  let key_li = vec![b"a".to_vec()];
+  for kind in [DstKind::StrExt, DstKind::HashExt] {
+    kind.seed(&f.store, b"dst");
+    assert_eq!(block_on(f.store.sunionstore(b"dst", &key_li)).unwrap(), 1);
+    assert_eq!(
+      block_on(f.store.smembers(b"dst")).unwrap(),
+      byte_li(&[b"1"])
+    );
+    assert!(block_on(f.store.drain_gc(16)).unwrap().key_cnt > 0);
+  }
 }
 
 #[test]

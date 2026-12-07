@@ -9,14 +9,14 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, Error as BaseError, TimeoutBudget};
+use anydb_base::{AuthCredential, DatabaseId, EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq,
   IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
 use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
-use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, RespVersion, put_bulk, put_pong};
+use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, RespVersion, put_pong};
 use getrandom::fill as fill_random;
 use hio::{Either, select, sync::AbortToken, time::timeout};
 use hio_buf::LocalBufMut;
@@ -123,9 +123,7 @@ impl IdleSessionSpi for ValkeyIdle {
     };
     if payload.is_empty() {
       session.version = self.version;
-      session.db_id = self.db_id;
-      session.db_name = LocalHipStr::from(self.db_id.get().to_string());
-      session.usage.db_id = self.db_id.get();
+      session.select(self.db_id.get());
       return Ok(());
     }
     session.restore_overlay(payload).map_err(BaseError::from)
@@ -300,8 +298,8 @@ impl ValkeyServer {
     let client_id = self.next_client_id();
     let mut token = [0_u8; CANCEL_SECRET_BYTE];
     if fill_random(&mut token).is_err() {
-      token[..8].copy_from_slice(&client_id.to_le_bytes());
-      token[8..].copy_from_slice(&client_id.rotate_left(17).to_le_bytes());
+      // A predictable cancel secret would let a peer cancel foreign queries.
+      return Err(Error::Auth);
     }
     let mut session = Box::new(ValkeySession::new(
       self.version,
@@ -336,13 +334,22 @@ impl ValkeyServer {
       .resolve_with_host(&req, peer_host.as_deref(), budget, abort)
       .await
     else {
+      // The deployment default user is not usable for this peer, so the
+      // connection must authenticate explicitly.
+      conn.session.auth_required = true;
       return;
     };
+    if !matches!(&lookup.credential, AuthCredential::None) {
+      // A verifier-protected default user is never installed implicitly.
+      conn.session.auth_required = true;
+      return;
+    }
     let Ok(lease) = self
       .auth
       .acquire_conn_lease(&lookup, TimeoutBudget::empty(), abort)
       .await
     else {
+      conn.session.auth_required = true;
       return;
     };
     conn.session.authenticate(lookup);
@@ -576,8 +583,11 @@ impl ProtocolServerSpi for ValkeyServer {
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
-    if slot.session.is_none() {
+    let Some(session) = slot.session.as_deref() else {
       return InlineOutcome::Close;
+    };
+    if !session.authenticated() {
+      return InlineOutcome::Unpark;
     }
     let mut decoder = RequestDecoder::new(rx_buf);
     let request = match decoder.next_request() {
@@ -602,20 +612,20 @@ impl ProtocolServerSpi for ValkeyServer {
     let Some(name) = arg_li.first() else {
       return InlineOutcome::Unpark;
     };
-    if name.eq_ignore_ascii_case(b"PING") {
-      let mut out = LocalBufMut::new();
-      let result = if let Some(msg) = arg_li.get(1) {
-        put_bulk(&mut out, Some(msg))
-      } else {
-        put_pong(&mut out)
-      };
-      if result.is_err() {
-        return InlineOutcome::Close;
-      }
-      tx_buf.extend_from_slice(out.as_slice());
-      return InlineOutcome::Handled { consumed };
+    if !name.eq_ignore_ascii_case(b"PING")
+      || arg_li.len() != 1
+      || !session.policy.allows_command(b"PING")
+    {
+      // A message argument or a denied PING must reach the normal handler so
+      // the echo and the ACL verdict stay identical to the active path.
+      return InlineOutcome::Unpark;
     }
-    InlineOutcome::Unpark
+    let mut out = LocalBufMut::new();
+    if put_pong(&mut out).is_err() {
+      return InlineOutcome::Close;
+    }
+    tx_buf.extend_from_slice(out.as_slice());
+    InlineOutcome::Handled { consumed }
   }
 
   fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {

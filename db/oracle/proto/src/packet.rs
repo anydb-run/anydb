@@ -330,7 +330,7 @@ pub fn split_packet_checked(buf: &[u8]) -> Result<(TnsHeader, &[u8])> {
 ///
 /// Adds [`Error::PacketTooLarge`] to the failures of [`split_packet`].
 pub fn split_packet_bounded(buf: &[u8], max_len: usize) -> Result<(TnsHeader, &[u8])> {
-  let (header, body) = split_packet(buf)?;
+  let header = TnsHeader::parse(buf)?;
   let total_len = usize::from(header.total_len);
   if total_len > max_len {
     return Err(Error::PacketTooLarge {
@@ -338,6 +338,12 @@ pub fn split_packet_bounded(buf: &[u8], max_len: usize) -> Result<(TnsHeader, &[
       max: max_len,
     });
   }
+  let body = buf
+    .get(TNS_HEADER_LEN..total_len)
+    .ok_or(Error::TruncatedPacket {
+      need: total_len,
+      got: buf.len(),
+    })?;
   Ok((header, body))
 }
 
@@ -383,7 +389,8 @@ pub fn write_packet(kind: TnsKind, payload: &[u8], out: &mut Vec<u8>) -> Result<
 ///
 /// Returns the same failures as [`write_packet`].
 pub fn encode_packet(kind: TnsKind, payload: &[u8]) -> Result<Vec<u8>> {
-  let mut out = Vec::with_capacity(TNS_HEADER_LEN + payload.len());
+  let header = TnsHeader::for_payload(kind, payload.len())?;
+  let mut out = Vec::with_capacity(usize::from(header.total_len));
   write_packet(kind, payload, &mut out)?;
   Ok(out)
 }
@@ -402,7 +409,7 @@ pub fn fragment_into(
   sdu: usize,
   out: &mut Vec<u8>,
 ) -> Result<usize> {
-  if sdu <= TNS_HEADER_LEN || sdu > MAX_TNS_PACKET {
+  if sdu <= TNS_HEADER_LEN || sdu > MAX_TNS_PACKET.min(usize::from(u16::MAX)) {
     return Err(Error::BadSdu(sdu));
   }
   let chunk_len = sdu - TNS_HEADER_LEN;

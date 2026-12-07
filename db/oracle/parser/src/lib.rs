@@ -38,6 +38,7 @@ mod expr;
 mod from;
 mod lexer;
 mod outer_join;
+mod outer_mark;
 mod parser;
 mod query;
 mod sql_type;

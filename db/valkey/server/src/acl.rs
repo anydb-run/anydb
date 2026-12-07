@@ -37,22 +37,53 @@ struct KeyRule {
   allow: bool,
 }
 
-/// One command-category rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CategoryRule {
-  /// Category the rule covers.
-  category: CommandCategory,
-  /// Whether commands in the category are allowed.
+/// One command or command-category rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandTarget {
+  /// Every command of one category.
+  Category(CommandCategory),
+  /// One command name, optionally narrowed to one subcommand.
+  Command {
+    /// Upper-case command name.
+    name: Vec<u8>,
+    /// Upper-case subcommand when the rule uses `cmd|sub`.
+    sub: Option<Vec<u8>>,
+  },
+}
+
+/// One command-category or command-name rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandRule {
+  /// Command surface the rule covers.
+  target: CommandTarget,
+  /// Whether a matching command is allowed.
   allow: bool,
 }
 
-/// One exact command-name rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CommandRule {
-  /// Upper-case command name.
-  name: Vec<u8>,
-  /// Whether the command is allowed.
-  allow: bool,
+impl CommandRule {
+  /// Whether this rule matches one command invocation.
+  fn matches(&self, name: &[u8], category_li: &[CommandCategory], sub: Option<&[u8]>) -> bool {
+    match &self.target {
+      CommandTarget::Category(category) => category_li.contains(category),
+      CommandTarget::Command {
+        name: rule_name,
+        sub: rule_sub,
+      } => {
+        if !name.eq_ignore_ascii_case(rule_name) {
+          return false;
+        }
+        match rule_sub {
+          None => true,
+          Some(rule_sub) => sub.is_some_and(|sub| sub.eq_ignore_ascii_case(rule_sub)),
+        }
+      }
+    }
+  }
+
+  /// Whether this rule covers a whole category.
+  fn is_category(&self) -> bool {
+    matches!(&self.target, CommandTarget::Category(_))
+  }
 }
 
 /// One peer-host rule.
@@ -72,7 +103,6 @@ struct HostRule {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AclPolicy {
   key_rule_li: Vec<KeyRule>,
-  category_rule_li: Vec<CategoryRule>,
   command_rule_li: Vec<CommandRule>,
   host_rule_li: Vec<HostRule>,
 }
@@ -92,10 +122,13 @@ impl AclPolicy {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::Protocol`] for an empty or unknown clause.
+  /// Returns [`Error::Protocol`] for an empty, control-byte or unknown clause.
   pub fn apply_clause(&mut self, raw: &[u8]) -> Result<(), Error> {
     if raw.is_empty() {
       return Err(Error::Protocol("empty ACL clause"));
+    }
+    if raw.iter().any(u8::is_ascii_control) {
+      return Err(Error::Protocol("ACL clause contains a control byte"));
     }
     if raw.eq_ignore_ascii_case(b"reset") {
       *self = Self::default();
@@ -110,57 +143,39 @@ impl AclPolicy {
     }
     if raw.eq_ignore_ascii_case(b"allcommands") || raw.eq_ignore_ascii_case(b"+@all") {
       for category in CommandCategory::ALL {
-        self.category_rule_li.push(CategoryRule {
-          category,
-          allow: true,
-        });
+        self.push_category(category, true);
       }
       return Ok(());
     }
     if raw.eq_ignore_ascii_case(b"nocommands") || raw.eq_ignore_ascii_case(b"-@all") {
       for category in CommandCategory::ALL {
-        self.category_rule_li.push(CategoryRule {
-          category,
-          allow: false,
-        });
+        self.push_category(category, false);
       }
       return Ok(());
     }
     if let Some(rest) = raw.strip_prefix(b"~!") {
-      self.push_key(rest, false);
-      return Ok(());
+      return self.push_key(rest, false);
     }
     if let Some(rest) = raw.strip_prefix(b"~") {
-      self.push_key(rest, true);
-      return Ok(());
+      return self.push_key(rest, true);
     }
     if let Some(rest) = raw.strip_prefix(b"+@") {
-      return self.push_category(rest, true);
+      return self.push_category_clause(rest, true);
     }
     if let Some(rest) = raw.strip_prefix(b"-@") {
-      return self.push_category(rest, false);
+      return self.push_category_clause(rest, false);
     }
     if let Some(rest) = raw.strip_prefix(b"!host:") {
-      self.host_rule_li.push(HostRule {
-        pattern: LocalHipStr::from(String::from_utf8_lossy(rest).into_owned()),
-        allow: false,
-      });
-      return Ok(());
+      return self.push_host(rest, false);
     }
     if let Some(rest) = raw.strip_prefix(b"host:") {
-      self.host_rule_li.push(HostRule {
-        pattern: LocalHipStr::from(String::from_utf8_lossy(rest).into_owned()),
-        allow: true,
-      });
-      return Ok(());
+      return self.push_host(rest, true);
     }
     if let Some(rest) = raw.strip_prefix(b"+") {
-      self.push_command(rest, true);
-      return Ok(());
+      return self.push_command(rest, true);
     }
     if let Some(rest) = raw.strip_prefix(b"-") {
-      self.push_command(rest, false);
-      return Ok(());
+      return self.push_command(rest, false);
     }
     Err(Error::Protocol("unknown ACL clause"))
   }
@@ -187,33 +202,37 @@ impl AclPolicy {
   /// Whether `name` is runnable under this policy.
   #[must_use]
   pub fn allows_command(&self, name: &[u8]) -> bool {
-    let mut command_decision = None;
-    for rule in &self.command_rule_li {
-      if name.eq_ignore_ascii_case(&rule.name) {
-        command_decision = Some(rule.allow);
-      }
-    }
-    if let Some(allow) = command_decision {
-      return allow;
-    }
-    if self.category_rule_li.is_empty() && self.command_rule_li.is_empty() {
+    self.allows_command_sub(name, None)
+  }
+
+  /// Whether one command invocation is runnable under this policy.
+  ///
+  /// Command and category rules are evaluated in their declared order, so
+  /// `+get -@read` and `-@read +get` reach different verdicts. A `cmd|sub`
+  /// rule only matches the invocation carrying that exact subcommand.
+  #[must_use]
+  pub fn allows_command_sub(&self, name: &[u8], sub: Option<&[u8]>) -> bool {
+    if self.command_rule_li.is_empty() {
       return true;
     }
     let category_li = command_category_li(name);
-    let has_allow = self.category_rule_li.iter().any(|rule| rule.allow)
-      || self.command_rule_li.iter().any(|rule| rule.allow);
-    if category_li.is_empty() {
-      return !has_allow && self.category_rule_li.is_empty();
-    }
-    let mut matched = false;
-    let mut allow = false;
-    for rule in &self.category_rule_li {
-      if category_li.contains(&rule.category) {
-        matched = true;
-        allow = rule.allow;
+    let mut decision = None;
+    let mut has_allow = false;
+    let mut has_category = false;
+    for rule in &self.command_rule_li {
+      has_allow |= rule.allow;
+      has_category |= rule.is_category();
+      if rule.matches(name, category_li, sub) {
+        decision = Some(rule.allow);
       }
     }
-    if matched { allow } else { !has_allow }
+    if let Some(allow) = decision {
+      return allow;
+    }
+    if category_li.is_empty() && has_category {
+      return false;
+    }
+    !has_allow
   }
 
   /// Whether a peer address is reachable under this policy.
@@ -242,10 +261,7 @@ impl AclPolicy {
   /// Whether the policy restricts any dimension.
   #[must_use]
   pub fn is_unrestricted(&self) -> bool {
-    self.key_rule_li.is_empty()
-      && self.category_rule_li.is_empty()
-      && self.command_rule_li.is_empty()
-      && self.host_rule_li.is_empty()
+    self.key_rule_li.is_empty() && self.command_rule_li.is_empty() && self.host_rule_li.is_empty()
   }
 
   /// Renders the `ACL LIST` line of one user.
@@ -262,19 +278,30 @@ impl AclPolicy {
       text.push_str(if rule.allow { "~" } else { "~!" });
       text.push_str(&String::from_utf8_lossy(&rule.glob));
     }
-    if self.category_rule_li.is_empty() && self.command_rule_li.is_empty() {
+    if self.command_rule_li.is_empty() {
       text.push_str(" +@all");
-    }
-    for rule in &self.category_rule_li {
-      text.push(' ');
-      text.push(if rule.allow { '+' } else { '-' });
-      text.push('@');
-      text.push_str(rule.category.name());
     }
     for rule in &self.command_rule_li {
       text.push(' ');
       text.push(if rule.allow { '+' } else { '-' });
-      text.push_str(&String::from_utf8_lossy(&rule.name));
+      match &rule.target {
+        CommandTarget::Category(category) => {
+          text.push('@');
+          text.push_str(category.name());
+        }
+        CommandTarget::Command { name, sub } => {
+          text.push_str(&String::from_utf8_lossy(name));
+          if let Some(sub) = sub {
+            text.push('|');
+            text.push_str(&String::from_utf8_lossy(sub));
+          }
+        }
+      }
+    }
+    for rule in &self.host_rule_li {
+      text.push(' ');
+      text.push_str(if rule.allow { "host:" } else { "!host:" });
+      text.push_str(rule.pattern.as_str());
     }
     text
   }
@@ -288,7 +315,7 @@ impl AclPolicy {
     credential: &AuthCredential,
   ) -> Vec<AclRecord> {
     let mut record_li = Vec::with_capacity(
-      self.key_rule_li.len() + self.category_rule_li.len() + self.command_rule_li.len(),
+      self.key_rule_li.len() + self.command_rule_li.len() + self.host_rule_li.len(),
     );
     for rule in &self.key_rule_li {
       let mut pattern = String::from(if rule.allow { "~" } else { "~!" });
@@ -301,27 +328,36 @@ impl AclPolicy {
         credential,
       ));
     }
-    for rule in &self.category_rule_li {
-      let mut pattern = String::from(if rule.allow { "+@" } else { "-@" });
-      pattern.push_str(rule.category.name());
-      record_li.push(acl_record(
-        tenant_id,
-        role_id,
-        pattern,
-        ACL_FLAG_CATEGORY | flag_allow(rule.allow),
-        credential,
-      ));
-    }
     for rule in &self.command_rule_li {
-      let mut pattern = String::from(if rule.allow { "+" } else { "-" });
-      pattern.push_str(&String::from_utf8_lossy(&rule.name));
-      record_li.push(acl_record(
-        tenant_id,
-        role_id,
-        pattern,
-        ACL_FLAG_COMMAND | flag_allow(rule.allow),
-        credential,
-      ));
+      let mut pattern = String::new();
+      pattern.push(if rule.allow { '+' } else { '-' });
+      match &rule.target {
+        CommandTarget::Category(category) => {
+          pattern.push('@');
+          pattern.push_str(category.name());
+          record_li.push(acl_record(
+            tenant_id,
+            role_id,
+            pattern,
+            ACL_FLAG_CATEGORY | flag_allow(rule.allow),
+            credential,
+          ));
+        }
+        CommandTarget::Command { name, sub } => {
+          pattern.push_str(&String::from_utf8_lossy(name));
+          if let Some(sub) = sub {
+            pattern.push('|');
+            pattern.push_str(&String::from_utf8_lossy(sub));
+          }
+          record_li.push(acl_record(
+            tenant_id,
+            role_id,
+            pattern,
+            ACL_FLAG_COMMAND | flag_allow(rule.allow),
+            credential,
+          ));
+        }
+      }
     }
     for rule in &self.host_rule_li {
       let mut pattern = String::from(if rule.allow { "host:" } else { "!host:" });
@@ -337,24 +373,69 @@ impl AclPolicy {
     record_li
   }
 
-  fn push_key(&mut self, glob: &[u8], allow: bool) {
+  fn push_key(&mut self, glob: &[u8], allow: bool) -> Result<(), Error> {
+    if glob.is_empty() {
+      return Err(Error::Protocol("empty ACL key pattern"));
+    }
     self.key_rule_li.push(KeyRule {
       glob: glob.to_vec(),
       allow,
     });
-  }
-
-  fn push_category(&mut self, raw: &[u8], allow: bool) -> Result<(), Error> {
-    let category =
-      CommandCategory::from_name(raw).ok_or(Error::Protocol("unknown ACL command category"))?;
-    self.category_rule_li.push(CategoryRule { category, allow });
     Ok(())
   }
 
-  fn push_command(&mut self, raw: &[u8], allow: bool) {
-    let mut name = raw.to_vec();
+  fn push_category_clause(&mut self, raw: &[u8], allow: bool) -> Result<(), Error> {
+    let category =
+      CommandCategory::from_name(raw).ok_or(Error::Protocol("unknown ACL command category"))?;
+    self.push_category(category, allow);
+    Ok(())
+  }
+
+  fn push_category(&mut self, category: CommandCategory, allow: bool) {
+    self.command_rule_li.push(CommandRule {
+      target: CommandTarget::Category(category),
+      allow,
+    });
+  }
+
+  fn push_host(&mut self, pattern: &[u8], allow: bool) -> Result<(), Error> {
+    if pattern.is_empty() {
+      return Err(Error::Protocol("empty ACL host pattern"));
+    }
+    self.host_rule_li.push(HostRule {
+      pattern: LocalHipStr::from(String::from_utf8_lossy(pattern).into_owned()),
+      allow,
+    });
+    Ok(())
+  }
+
+  fn push_command(&mut self, raw: &[u8], allow: bool) -> Result<(), Error> {
+    if raw.is_empty() {
+      return Err(Error::Protocol("empty ACL command pattern"));
+    }
+    let (name, sub) = match raw.iter().position(|byte| *byte == b'|') {
+      Some(idx) => {
+        let name = raw.get(..idx).unwrap_or(&[]);
+        let sub = raw.get(idx + 1..).unwrap_or(&[]);
+        if name.is_empty() || sub.is_empty() || sub.contains(&b'|') {
+          return Err(Error::Protocol("invalid ACL command pattern"));
+        }
+        (name, Some(sub))
+      }
+      None => (raw, None),
+    };
+    let mut name = name.to_vec();
     name.make_ascii_uppercase();
-    self.command_rule_li.push(CommandRule { name, allow });
+    let sub = sub.map(|sub| {
+      let mut out = sub.to_vec();
+      out.make_ascii_uppercase();
+      out
+    });
+    self.command_rule_li.push(CommandRule {
+      target: CommandTarget::Command { name, sub },
+      allow,
+    });
+    Ok(())
   }
 }
 

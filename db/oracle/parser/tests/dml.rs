@@ -190,3 +190,73 @@ fn merge_subquery_source_requires_and_keeps_its_alias() {
 fn merge_without_when_clause_is_rejected() {
   assert!(try_parse("MERGE INTO tgt t USING src s ON (t.id = s.id)").is_err());
 }
+
+#[test]
+fn insert_all_accepts_else_into() {
+  let stmt_li = parse(
+    "INSERT ALL WHEN x > 10 THEN INTO big VALUES (x) \
+     ELSE INTO small VALUES (x) SELECT x FROM src",
+  );
+  assert_eq!(stmt_li.len(), 2);
+  let guard_li = stmt_li
+    .iter()
+    .map(|stmt| {
+      let IrStmt::Insert(stmt) = stmt else {
+        panic!("expected an insert arm");
+      };
+      let InsertSource::Query(query) = &stmt.source else {
+        panic!("expected a query source");
+      };
+      let SetExpr::Select(core) = &query.body else {
+        panic!("expected a select core");
+      };
+      core.where_clause.clone()
+    })
+    .collect::<Vec<_>>();
+  assert!(guard_li[0].is_some());
+  assert!(matches!(
+    guard_li[1].as_deref(),
+    Some(IrExpr::Unary {
+      op: UnaryOp::Not,
+      ..
+    })
+  ));
+}
+
+#[test]
+fn insert_all_else_requires_a_when() {
+  assert!(try_parse("INSERT ALL ELSE INTO t VALUES (x) SELECT x FROM src").is_err());
+}
+
+#[test]
+fn insert_all_else_excludes_every_when_branch() {
+  let stmt_li = parse(
+    "INSERT ALL WHEN x > 10 THEN INTO big VALUES (x) \
+     WHEN x > 20 THEN INTO huge VALUES (x) \
+     ELSE INTO small VALUES (x) SELECT x FROM src",
+  );
+  assert_eq!(stmt_li.len(), 3);
+  let IrStmt::Insert(else_arm) = &stmt_li[2] else {
+    panic!("expected the ELSE arm");
+  };
+  let InsertSource::Query(query) = &else_arm.source else {
+    panic!("expected a query source");
+  };
+  let SetExpr::Select(core) = &query.body else {
+    panic!("expected a select core");
+  };
+  let Some(IrExpr::Unary {
+    op: UnaryOp::Not,
+    expr,
+  }) = core.where_clause.as_deref()
+  else {
+    panic!("expected a negated guard");
+  };
+  assert!(matches!(
+    expr.as_ref(),
+    IrExpr::Binary {
+      op: BinaryOp::Or,
+      ..
+    }
+  ));
+}

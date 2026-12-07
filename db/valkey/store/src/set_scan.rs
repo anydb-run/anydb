@@ -120,7 +120,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `SRANDMEMBER`: returns one member, a distinct sample or a repeated sample.
   pub async fn srandmember(&self, key: &[u8], count: Option<i64>) -> Result<SRandMember> {
-    if count.is_some_and(|cnt| cnt.unsigned_abs() > SRANDMEMBER_MAX) {
+    if count.is_some_and(|cnt| cnt < 0 && cnt.unsigned_abs() > SRANDMEMBER_MAX) {
       return Err(Error::TooLarge);
     }
     let txn = self.begin_txn().await?;
@@ -271,9 +271,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let max_attempt = take
       .saturating_mul(SAMPLE_ATTEMPT_FACTOR)
       .saturating_add(SAMPLE_ATTEMPT_BASE);
-    let mut attempts = 0_usize;
-    while out.len() < take && attempts < max_attempt {
-      attempts += 1;
+    let mut attempt = 0_usize;
+    while out.len() < take && attempt < max_attempt {
+      attempt += 1;
       match self.set_seek_one(view, meta, state).await? {
         Some(member) => {
           if seen.insert(member.clone()) {

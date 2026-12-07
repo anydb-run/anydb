@@ -134,18 +134,6 @@ fn acl_administration_command_work() {
   let (out, _) = run(
     &server,
     &mut session,
-    &["ACL", "SETUSER", "alice", "~app:*", "+@read"],
-  );
-  assert_eq!(out, b"+OK\r\n");
-  let (out, _) = run(&server, &mut session, &["GET", "app:1"]);
-  assert!(text(&out).starts_with("-ERR unknown command"));
-  let (out, _) = run(&server, &mut session, &["GET", "other:1"]);
-  assert!(text(&out).starts_with("-NOPERM"));
-  let (out, _) = run(&server, &mut session, &["SET", "app:1", "value"]);
-  assert!(text(&out).starts_with("-NOPERM"));
-  let (out, _) = run(
-    &server,
-    &mut session,
     &["ACL", "SETUSER", "bob", "~bob:*", "+@read"],
   );
   assert_eq!(out, b"+OK\r\n");
@@ -166,6 +154,22 @@ fn acl_administration_command_work() {
     &["ACL", "SETUSER", "bob", "not-a-clause"],
   );
   assert!(text(&out).starts_with("-ERR"));
+  // Restricting the authenticated user closes the ACL surface for it: the
+  // admin command is no longer reachable after the policy swap.
+  let (out, _) = run(
+    &server,
+    &mut session,
+    &["ACL", "SETUSER", "alice", "~app:*", "+@read"],
+  );
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run(&server, &mut session, &["GET", "app:1"]);
+  assert!(text(&out).starts_with("-ERR unknown command"));
+  let (out, _) = run(&server, &mut session, &["GET", "other:1"]);
+  assert!(text(&out).starts_with("-NOPERM"));
+  let (out, _) = run(&server, &mut session, &["SET", "app:1", "value"]);
+  assert!(text(&out).starts_with("-NOPERM"));
+  let (out, _) = run(&server, &mut session, &["ACL", "SETUSER", "alice", "+@all"]);
+  assert!(text(&out).starts_with("-NOPERM"));
 }
 
 #[test]

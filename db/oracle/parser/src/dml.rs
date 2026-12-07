@@ -13,8 +13,8 @@ use anydb_sql_ir::{
 };
 
 use crate::{
-  expr::{parse_expr, parse_expr_li},
   lexer::TokenKind,
+  outer_mark::{parse_expr_checked, parse_expr_li_checked},
   stmt::Parser,
 };
 
@@ -79,7 +79,7 @@ fn parse_multi_insert(parser: &mut Parser<'_>, first: bool) -> IrResult<Vec<IrSt
   let mut seen_li: Vec<IrExpr> = Vec::new();
   loop {
     if parser.eat_word("WHEN") {
-      let condition = parse_expr(parser)?;
+      let condition = parse_expr_checked(parser, "INSERT condition")?;
       parser.expect_word("THEN")?;
       // INSERT FIRST takes the first matching arm only, so every later guard
       // excludes all earlier conditions.
@@ -93,9 +93,7 @@ fn parse_multi_insert(parser: &mut Parser<'_>, first: bool) -> IrResult<Vec<IrSt
       continue;
     }
     if parser.eat_word("ELSE") {
-      if !first {
-        return parser.error("ELSE is only valid in INSERT FIRST");
-      }
+      // Both INSERT ALL and INSERT FIRST run ELSE only when no WHEN matched.
       let Some(condition) = negate_or(&seen_li) else {
         return parser.error("ELSE requires a preceding WHEN");
       };
@@ -242,7 +240,7 @@ fn parse_row_paren(parser: &mut Parser<'_>) -> IrResult<Vec<IrExpr>> {
   let row = if parser.at_symbol(")") {
     Vec::new()
   } else {
-    parse_expr_li(parser)?
+    parse_expr_li_checked(parser, "VALUES")?
   };
   parser.expect_symbol(")")?;
   Ok(row)
@@ -256,7 +254,7 @@ pub(crate) fn parse_update(parser: &mut Parser<'_>) -> IrResult<UpdateStmt> {
   parser.expect_word("SET")?;
   let set_li = parse_assignment_li(parser)?;
   let where_clause = if parser.eat_word("WHERE") {
-    Some(Box::new(parse_expr(parser)?))
+    Some(Box::new(parse_expr_checked(parser, "UPDATE")?))
   } else {
     None
   };
@@ -278,7 +276,7 @@ pub(crate) fn parse_delete(parser: &mut Parser<'_>) -> IrResult<DeleteStmt> {
   let table = parser.object_name()?;
   let alias = parse_optional_alias(parser)?;
   let where_clause = if parser.eat_word("WHERE") {
-    Some(Box::new(parse_expr(parser)?))
+    Some(Box::new(parse_expr_checked(parser, "DELETE")?))
   } else {
     None
   };
@@ -303,7 +301,7 @@ pub(crate) fn parse_merge(parser: &mut Parser<'_>) -> IrResult<MergeStmt> {
   parser.expect_word("USING")?;
   let source = parse_merge_source(parser)?;
   parser.expect_word("ON")?;
-  let on = parse_expr(parser)?;
+  let on = parse_expr_checked(parser, "MERGE ON")?;
   let mut when_li = Vec::new();
   while parser.eat_word("WHEN") {
     parse_merge_when(parser, &mut when_li)?;
@@ -383,7 +381,7 @@ fn parse_merge_when(parser: &mut Parser<'_>, when_li: &mut Vec<MergeWhen>) -> Ir
       return Ok(());
     }
     parser.expect_word("WHERE")?;
-    let condition = parse_expr(parser)?;
+    let condition = parse_expr_checked(parser, "MERGE DELETE WHERE")?;
     // Oracle updates every matched row and then deletes the rows that satisfy
     // `DELETE WHERE`. The executor picks the first matching arm, so the delete
     // arm must precede the update arm and the update keeps the complement.
@@ -423,7 +421,7 @@ fn parse_assignment_li(parser: &mut Parser<'_>) -> IrResult<Vec<Assignment>> {
       target = parser.ident()?;
     }
     parser.expect_symbol("=")?;
-    let value = parse_expr(parser)?;
+    let value = parse_expr_checked(parser, "SET")?;
     assignment_li.push(Assignment { target, value });
     if !parser.eat_symbol(",") {
       break;

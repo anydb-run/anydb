@@ -13,10 +13,11 @@ use anydb_sql_ir::{
 };
 
 use crate::{
-  expr::{call, parse_expr, parse_expr_li, parse_order_li},
+  expr::{call, parse_expr},
   from::parse_from_li,
   lexer::TokenKind,
-  outer_join,
+  outer_join::lower,
+  outer_mark::{parse_expr_checked, parse_expr_li_checked, parse_order_li_checked},
   stmt::Parser,
 };
 
@@ -43,7 +44,7 @@ impl Parser<'_> {
     let order_by_li = if self.eat_word("ORDER") {
       self.eat_word("SIBLINGS");
       self.expect_word("BY")?;
-      parse_order_li(self)?
+      parse_order_li_checked(self, "ORDER BY")?
     } else {
       Vec::new()
     };
@@ -171,7 +172,7 @@ impl Parser<'_> {
       let row = if self.at_symbol(")") {
         Vec::new()
       } else {
-        parse_expr_li(self)?
+        parse_expr_li_checked(self, "VALUES")?
       };
       self.expect_symbol(")")?;
       row_li.push(row);
@@ -207,16 +208,16 @@ impl Parser<'_> {
     if is_single_dual(&from_li) {
       from_li.clear();
     }
-    let (from_li, where_clause) = outer_join::lower(from_li, where_clause, where_pos)?;
+    let (from_li, where_clause) = lower(from_li, where_clause, where_pos)?;
     let where_clause = append_filter(where_clause, hierarchy_li);
     let group_by_li = if self.eat_word("GROUP") {
       self.expect_word("BY")?;
-      parse_expr_li(self)?
+      parse_expr_li_checked(self, "GROUP BY")?
     } else {
       Vec::new()
     };
     let having = if self.eat_word("HAVING") {
-      Some(Box::new(parse_expr(self)?))
+      Some(Box::new(parse_expr_checked(self, "HAVING")?))
     } else {
       None
     };
@@ -236,14 +237,14 @@ impl Parser<'_> {
     loop {
       if self.eat_word("START") {
         self.expect_word("WITH")?;
-        let predicate = parse_expr(self)?;
+        let predicate = parse_expr_checked(self, "START WITH or CONNECT BY")?;
         clause_li.push(call("start_with", vec![predicate]));
         continue;
       }
       if self.eat_word("CONNECT") {
         self.expect_word("BY")?;
         let nocycle = self.eat_word("NOCYCLE");
-        let predicate = parse_expr(self)?;
+        let predicate = parse_expr_checked(self, "START WITH or CONNECT BY")?;
         let name = if nocycle {
           "connect_by_nocycle"
         } else {
@@ -264,7 +265,7 @@ impl Parser<'_> {
     }
     let mut item_li = Vec::new();
     loop {
-      let expr = parse_expr(self)?;
+      let expr = parse_expr_checked(self, "SELECT list")?;
       let alias = self.parse_select_alias()?;
       item_li.push(SelectItem { expr, alias });
       if !self.eat_symbol(",") {
@@ -314,7 +315,7 @@ impl Parser<'_> {
   fn parse_offset_fetch(&mut self) -> IrResult<FetchClause> {
     let mut offset = None;
     if self.eat_word("OFFSET") {
-      let value = parse_expr(self)?;
+      let value = parse_expr_checked(self, "OFFSET or FETCH")?;
       self.expect_row_keyword()?;
       offset = Some(Box::new(value));
     }
@@ -323,7 +324,7 @@ impl Parser<'_> {
       if !self.eat_word("FIRST") && !self.eat_word("NEXT") {
         return self.error("expected FIRST or NEXT after FETCH");
       }
-      let value = parse_expr(self)?;
+      let value = parse_expr_checked(self, "OFFSET or FETCH")?;
       let percent = self.eat_word("PERCENT");
       self.expect_row_keyword()?;
       let with_ties = if self.eat_word("WITH") {
@@ -385,7 +386,7 @@ impl Parser<'_> {
         LockWait::SkipLocked
       } else {
         if self.eat_word("WAIT") {
-          let _ = parse_expr(self)?;
+          let _ = parse_expr_checked(self, "row-locking clause")?;
         }
         LockWait::Block
       };

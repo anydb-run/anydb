@@ -152,6 +152,81 @@ fn malformed_descriptor_is_rejected() {
 }
 
 #[test]
+fn quoted_values_keep_slashes_spaces_and_parens() {
+  let raw = b"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"db(1).local\")(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=\"acme/pdb1\")))";
+  let descriptor = ConnectDescriptor::parse(raw).expect("parse");
+  assert_eq!(descriptor.address_li[0].host, Some("db(1).local"));
+  let data = descriptor.connect_data.expect("connect data");
+  assert_eq!(data.service_name, Some("acme/pdb1"));
+  assert_eq!(descriptor.tenant(), Some("acme"));
+  assert_eq!(descriptor.pdb(), Some("pdb1"));
+
+  let raw = b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME='acme/pdb 1')))";
+  let descriptor = ConnectDescriptor::parse(raw).expect("parse single quotes");
+  let data = descriptor.connect_data.expect("connect data");
+  assert_eq!(data.service_name, Some("acme/pdb 1"));
+  assert_eq!(descriptor.tenant(), Some("acme"));
+  assert_eq!(descriptor.pdb(), Some("pdb 1"));
+}
+
+#[test]
+fn doubled_and_escaped_quotes_do_not_end_the_value() {
+  let raw = b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=\"acme\"\"pdb\")))";
+  let descriptor = ConnectDescriptor::parse(raw).expect("parse doubled quote");
+  let data = descriptor.connect_data.expect("connect data");
+  assert_eq!(data.service_name, Some("acme\"\"pdb"));
+
+  let raw = b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME='acme\\'pdb')))";
+  let descriptor = ConnectDescriptor::parse(raw).expect("parse escaped quote");
+  let data = descriptor.connect_data.expect("connect data");
+  assert_eq!(data.service_name, Some("acme\\'pdb"));
+}
+
+#[test]
+fn unterminated_quoted_values_are_rejected() {
+  let case_li: &[&[u8]] = &[
+    b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=\"acme/pdb1)))",
+    b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME='acme/pdb1)))",
+    b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=\"acme\\\")))",
+  ];
+  for raw in case_li {
+    assert!(
+      matches!(ConnectDescriptor::parse(raw), Err(Error::BadDescriptor(_))),
+      "expected rejection for {raw:?}"
+    );
+  }
+}
+
+#[test]
+fn oversized_descriptor_is_rejected_before_parsing() {
+  let oversized = vec![b'x'; MAX_TNS_CONNECT_DATA + 1];
+  assert!(matches!(
+    ConnectDescriptor::parse(&oversized),
+    Err(Error::ConnectDataTooLarge(len)) if len == oversized.len()
+  ));
+}
+
+#[test]
+fn deeply_nested_descriptor_is_rejected_without_overflow() {
+  let depth = 10_000;
+  let mut raw = Vec::with_capacity(32 + depth * 4);
+  raw.extend_from_slice(b"(DESCRIPTION=");
+  for _ in 0..depth {
+    raw.extend_from_slice(b"(A=");
+  }
+  raw.push(b'x');
+  raw.resize(raw.len() + depth, b')');
+  raw.push(b')');
+  assert!(matches!(
+    ConnectDescriptor::parse(&raw),
+    Err(Error::BadDescriptor("descriptor nesting too deep"))
+  ));
+
+  let nested_open = vec![b'('; 20_000];
+  assert!(ConnectDescriptor::parse(&nested_open).is_err());
+}
+
+#[test]
 fn connect_data_ceiling_and_offset_are_enforced() {
   let oversized = vec![b'x'; MAX_TNS_CONNECT_DATA + 1];
   assert!(matches!(
@@ -178,5 +253,22 @@ fn connect_data_ceiling_and_offset_are_enforced() {
   assert!(matches!(
     ConnectHeader::default().encode_into(&mut short),
     Err(Error::NeedBytes { .. })
+  ));
+}
+
+#[test]
+fn connect_data_range_beyond_the_packet_is_malformed() {
+  let packet = ConnectPacket::new(b"x").expect("connect packet");
+  let mut wire = Vec::new();
+  packet.encode_into(&mut wire).expect("encode");
+  let length_at = TNS_HEADER_LEN + 32;
+  wire[length_at..length_at + 2].copy_from_slice(&100_u16.to_be_bytes());
+  assert!(matches!(
+    ConnectPacket::decode(&wire),
+    Err(Error::MalformedPacket(_))
+  ));
+  assert!(matches!(
+    AcceptPacket::decode(&wire),
+    Err(Error::BadPacketType(_))
   ));
 }

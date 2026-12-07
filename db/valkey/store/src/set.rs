@@ -4,10 +4,12 @@
 //! read costs one metadata `Get`. A larger set promotes once to one
 //! `SubTag::Data` membership row per member plus one `SubTag::Index` sampling
 //! row per member, salted by the container version and ordered by a uniformly
-//! mixed 64-bit rank. A random `Seek` on that index reaches one member in O(1)
-//! regardless of the set size, which is what `SRANDMEMBER` and `SPOP` rely on.
-//! Sixty-four `SubTag::Counter` shards carry the cardinality so single-member
-//! writes never serialise on one hot metadata field.
+//! mixed 64-bit rank. Each index row also carries its member bytes, so two
+//! members with the same rank and hash never share a row. A random `Seek` on
+//! that index reaches one member in O(1) regardless of the set size, which is
+//! what `SRANDMEMBER` and `SPOP` rely on. Sixty-four `SubTag::Counter` shards
+//! carry the cardinality so single-member writes never serialise on one hot
+//! metadata field.
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, HashSet, hash64};
@@ -191,7 +193,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) fn set_index_key_of_member(&self, version: u64, member: &[u8]) -> Vec<u8> {
     let rank = set_member_rank(version, member);
     let hash8 = key_hash8(member);
-    set_index_key(self.tenant_id, self.db_id, version, &rank, &hash8)
+    set_index_key(self.tenant_id, self.db_id, version, &rank, &hash8, member)
+  }
+
+  /// Loads the metadata of an `*STORE` destination without a type check.
+  ///
+  /// `*STORE` overwrites any existing destination key, so only source keys are
+  /// validated as sets. An already expired destination is dropped lazily and
+  /// reported as missing.
+  pub(crate) async fn set_load_dst_view(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<Option<ValkeyMeta>> {
+    let (mut meta_li, expired_li) = self.load_meta_view(view, &[key.to_vec()]).await?;
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, mutation_li)?;
+    }
+    Ok(meta_li.pop().flatten())
   }
 
   /// Builds a random `Seek` point of one set sampling index.
@@ -398,12 +418,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
   }
 
-  /// Stores a complete set body.
+  /// Stores a complete set body over any previous container.
   ///
   /// A small body stays inline in the metadata row. Any body that no longer
   /// fits, and every rewrite of an already external set, allocates a fresh
   /// version and rewrites every member as an external row. An external set
-  /// never demotes back to inline.
+  /// never demotes back to inline. A destination of another type is replaced:
+  /// its metadata row is deleted and its external rows are queued for GC.
   pub(crate) async fn set_store(
     &self,
     key: &[u8],
@@ -420,26 +441,28 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(());
     }
     let inline = set_inline_fits(&member_li);
-    if inline && old.is_none_or(set_is_inline) {
-      return match old {
-        Some(meta) => {
-          let mut next = meta.clone();
-          next.expire_at_ms = expire_at_ms;
-          next.encoding = SET_ENC_INLINE;
-          next.len_mode = 0;
-          next.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
-          next.ext_header = set_inline_encode(&member_li)?;
-          self.push_meta(key, &next, mutation_li)
-        }
-        None => {
-          let version = self.set_next_version(None).await?;
-          let mut meta = ValkeyMeta::new(ValkeyType::Set, version);
-          meta.expire_at_ms = expire_at_ms;
-          meta.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
-          meta.ext_header = set_inline_encode(&member_li)?;
-          self.push_meta(key, &meta, mutation_li)
-        }
-      };
+    let keep_external =
+      old.is_some_and(|meta| meta.kind == ValkeyType::Set && !set_is_inline(meta));
+    if inline && !keep_external {
+      if let Some(meta) = old.filter(|meta| meta.kind == ValkeyType::Set && set_is_inline(meta)) {
+        let mut next = meta.clone();
+        next.expire_at_ms = expire_at_ms;
+        next.encoding = SET_ENC_INLINE;
+        next.len_mode = 0;
+        next.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
+        next.ext_header = set_inline_encode(&member_li)?;
+        return self.push_meta(key, &next, mutation_li);
+      }
+      let version = self.set_next_version(old).await?;
+      let mut meta = ValkeyMeta::new(ValkeyType::Set, version);
+      meta.expire_at_ms = expire_at_ms;
+      meta.exact_len = i64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
+      meta.ext_header = set_inline_encode(&member_li)?;
+      self.push_meta(key, &meta, mutation_li)?;
+      if let Some(old) = old {
+        self.push_gc(old, mutation_li)?;
+      }
+      return Ok(());
     }
     self
       .set_write_external(key, old, &member_li, expire_at_ms, mutation_li)

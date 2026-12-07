@@ -28,6 +28,7 @@
 
 mod buf;
 mod connect;
+mod descriptor;
 mod error;
 mod logon;
 mod packet;

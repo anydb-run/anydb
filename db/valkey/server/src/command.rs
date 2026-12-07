@@ -11,18 +11,20 @@ use std::time::Instant;
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CommandArg, CoreCmd, ErrReply, Error as ProtoError, HelloArg,
-  InfoArg, SubArg, put_array_len, put_bulk, put_err_code, put_err_msg, put_err_reply, put_integer,
-  put_map_len, put_noauth, put_noperm, put_ok, put_pong,
+  AuthArg, CmdArg, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, SubArg, put_array_len,
+  put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
 use crate::{
+  acl::AclPolicy,
   acl_category::{COMMAND_TABLE, CommandCategory, command_category_li},
   auth::{constant_time_eq, sha256},
+  command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
   error::Result,
+  key_meta::keys_allowed,
   server::ValkeyServer,
   session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
@@ -77,6 +79,23 @@ impl ValkeyServer {
       put_ok(out)?;
       return Ok(SessionControl::Close);
     }
+    let core = list.parse_core();
+    let sub = match core.as_ref() {
+      Ok(CoreCmd::Acl(arg)) | Ok(CoreCmd::Client(arg)) => Some(arg.sub),
+      Ok(CoreCmd::Command(arg)) => arg.sub,
+      _ => None,
+    };
+    match access(session, name, sub, core.as_ref().ok()) {
+      Access::Allow => {}
+      Access::NoAuth => {
+        put_noauth(out)?;
+        return Ok(SessionControl::Continue);
+      }
+      Access::NoPerm => {
+        put_noperm_reply(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+    }
     if name.eq_ignore_ascii_case(b"ECHO") {
       match list.rest() {
         [msg] => put_bulk(out, Some(msg.as_bytes()))?,
@@ -85,7 +104,7 @@ impl ValkeyServer {
       return Ok(SessionControl::Continue);
     }
     let started = Instant::now();
-    let control = match list.parse_core() {
+    let control = match core {
       Ok(CoreCmd::Hello(arg)) => self.cmd_hello(session, arg, out, abort).await?,
       Ok(CoreCmd::Ping(arg)) => {
         match arg.msg {
@@ -208,7 +227,11 @@ impl ValkeyServer {
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<bool> {
-    if spec.user.is_empty() {
+    if !valid_login_text(spec.user.as_bytes())
+      || spec
+        .tenant_hint
+        .is_some_and(|tenant| !valid_login_text(tenant.as_bytes()))
+    {
       put_wrongpass(out)?;
       return Ok(false);
     }
@@ -247,13 +270,22 @@ impl ValkeyServer {
     if session.driver_id != 0 {
       self.release_guard(session.driver_id).await;
     }
-    let Ok(lease) = self
+    let lease = match self
       .auth()
       .acquire_conn_lease(&lookup, TimeoutBudget::empty(), abort)
       .await
-    else {
-      put_err_msg(out, b"max number of clients reached")?;
-      return Ok(false);
+    {
+      Ok(lease) => lease,
+      Err(_) => {
+        // The previous slot is already gone, so fail closed instead of
+        // leaving an authenticated session without a connection lease.
+        session.identity = None;
+        session.policy = AclPolicy::default();
+        session.lease = None;
+        session.auth_required = true;
+        put_err_msg(out, b"max number of clients reached")?;
+        return Ok(false);
+      }
     };
     session.authenticate(lookup);
     session.lease = Some(lease);
@@ -482,25 +514,9 @@ impl ValkeyServer {
     list: &CmdArgList<'_>,
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    if !session.policy.allows_command(name) {
+    if !keys_allowed(&session.policy, name, list.arg_li()) {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
-    }
-    if let Some((start, end)) = key_span(name) {
-      let arg_li = list.arg_li();
-      let stop = if end == usize::MAX {
-        arg_li.len()
-      } else {
-        end.saturating_add(1).min(arg_li.len())
-      };
-      for idx in start..stop {
-        if let Some(arg) = arg_li.get(idx)
-          && !session.policy.allows_key(arg.as_bytes())
-        {
-          put_noperm_reply(out, name)?;
-          return Ok(SessionControl::Continue);
-        }
-      }
     }
     put_err_msg(out, b"unknown command")?;
     Ok(SessionControl::Continue)
@@ -520,35 +536,6 @@ fn put_wrongpass(out: &mut LocalBufMut) -> Result<()> {
     b"WRONGPASS",
     b"invalid username-password pair or user is disabled.",
   )?;
-  Ok(())
-}
-
-/// Writes `-NOPERM this user has no permissions to run the '<name>' command`.
-fn put_noperm_reply(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
-  let mut msg = Vec::with_capacity(name.len() + 48);
-  msg.extend_from_slice(b"this user has no permissions to run the '");
-  msg.extend_from_slice(name);
-  msg.extend_from_slice(b"' command");
-  put_noperm(out, &msg)?;
-  Ok(())
-}
-
-/// Writes the RESP error of one malformed core command.
-fn put_parse_error(out: &mut LocalBufMut, name: &[u8], err: &ProtoError) -> Result<()> {
-  match err {
-    ProtoError::ProtoVersion => put_err_reply(out, ErrReply::NoProto)?,
-    ProtoError::Arity => {
-      let mut msg = Vec::with_capacity(name.len() + 40);
-      msg.extend_from_slice(b"wrong number of arguments for '");
-      msg.extend_from_slice(name);
-      msg.extend_from_slice(b"' command");
-      put_err_msg(out, &msg)?;
-    }
-    ProtoError::Inline | ProtoError::InlineTooLong => {
-      put_err_msg(out, b"Protocol error")?;
-    }
-    _ => put_err_msg(out, b"syntax error")?,
-  }
   Ok(())
 }
 
@@ -625,35 +612,6 @@ fn protocol_text(raw: &[u8], max: usize) -> Option<&str> {
     return None;
   }
   from_utf8(raw).ok()
-}
-
-/// Key argument span of one data command, or `None` when it has no key.
-fn key_span(name: &[u8]) -> Option<(usize, usize)> {
-  if name.eq_ignore_ascii_case(b"MGET")
-    || name.eq_ignore_ascii_case(b"DEL")
-    || name.eq_ignore_ascii_case(b"UNLINK")
-    || name.eq_ignore_ascii_case(b"EXISTS")
-    || name.eq_ignore_ascii_case(b"SDIFF")
-    || name.eq_ignore_ascii_case(b"SINTER")
-    || name.eq_ignore_ascii_case(b"SUNION")
-    || name.eq_ignore_ascii_case(b"PFCOUNT")
-    || name.eq_ignore_ascii_case(b"WATCH")
-  {
-    return Some((1, usize::MAX));
-  }
-  if name.eq_ignore_ascii_case(b"RENAME")
-    || name.eq_ignore_ascii_case(b"RENAMENX")
-    || name.eq_ignore_ascii_case(b"SMOVE")
-    || name.eq_ignore_ascii_case(b"LMOVE")
-    || name.eq_ignore_ascii_case(b"COPY")
-    || name.eq_ignore_ascii_case(b"ZRANGESTORE")
-  {
-    return Some((1, 2));
-  }
-  if command_category_li(name).contains(&CommandCategory::KeySpace) {
-    return Some((1, 1));
-  }
-  None
 }
 
 /// Verifies one password against the stored Valkey verifier.

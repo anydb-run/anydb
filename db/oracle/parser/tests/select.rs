@@ -66,7 +66,7 @@ fn pseudocolumns_stay_plain_column_references() {
 }
 
 #[test]
-fn legacy_outer_join_markers_fold_into_left_and_right_joins() {
+fn legacy_outer_join_markers_fold_into_left_joins() {
   let left = query("SELECT * FROM emp e, dept d WHERE e.deptno = d.deptno(+)");
   let [
     FromItem::Join {
@@ -93,7 +93,7 @@ fn legacy_outer_join_markers_fold_into_left_and_right_joins() {
   let [FromItem::Join { kind, .. }] = core(&right).from_li.as_slice() else {
     panic!("expected one join");
   };
-  assert_eq!(*kind, JoinKind::Right);
+  assert_eq!(*kind, JoinKind::Left);
 }
 
 #[test]

@@ -76,20 +76,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Computes one algebra result and stores it into `dst` atomically.
+  ///
+  /// Only the source keys are type checked. The destination may hold any type:
+  /// its metadata is deleted and its external rows are queued for GC when the
+  /// computed set replaces or empties it.
   async fn set_store_op(&self, dst: &[u8], key_li: &[Vec<u8>], op: SetOp) -> Result<u64> {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
-    let mut load_key_li = key_li.to_vec();
-    load_key_li.push(dst.to_vec());
-    let meta_li = self
-      .set_load_key_li(&view, &load_key_li, &mut mutation_li)
+    let src_meta_li = self
+      .set_load_key_li(&view, key_li, &mut mutation_li)
       .await?;
-    let src_len = key_li.len();
-    let dst_meta = meta_li.get(src_len).cloned().flatten();
-    let src_meta_li = meta_li.get(..src_len).ok_or(Error::CorruptMeta)?;
-    let member_li = self.set_compute(&view, src_meta_li, op).await?;
+    let member_li = self.set_compute(&view, &src_meta_li, op).await?;
     let cnt = u64::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
+    let dst_meta = self.set_load_dst_view(&view, dst, &mut mutation_li).await?;
     self
       .set_store(dst, dst_meta.as_ref(), member_li, 0, &mut mutation_li)
       .await?;

@@ -159,6 +159,36 @@ fn invalid_sdu_is_rejected() {
     fragment_into(TnsKind::Data, b"x", MAX_TNS_PACKET + 1, &mut Vec::new()),
     Err(Error::BadSdu(_))
   ));
+  let over_wire_sdu = usize::from(u16::MAX) + 1;
+  assert!(matches!(
+    fragment_into(TnsKind::Data, b"x", over_wire_sdu, &mut Vec::new()),
+    Err(Error::BadSdu(_))
+  ));
+  let mut out = Vec::new();
+  let cnt = fragment_into(TnsKind::Data, b"x", usize::from(u16::MAX), &mut out).expect("max sdu");
+  assert_eq!(cnt, 1);
+  assert_eq!(out.len(), TNS_HEADER_LEN + 1);
+}
+
+#[test]
+fn bounded_split_checks_the_header_before_truncation() {
+  let mut buf = [0_u8; TNS_HEADER_LEN];
+  TnsHeader::new(TNS_DATA, 100)
+    .encode(&mut buf)
+    .expect("buffer fits a header");
+  assert!(matches!(
+    split_packet_bounded(&buf, 64),
+    Err(Error::PacketTooLarge { len: 100, max: 64 })
+  ));
+  assert!(matches!(
+    split_packet_bounded(&buf, 200),
+    Err(Error::TruncatedPacket { need: 100, got: 8 })
+  ));
+  buf[..2].copy_from_slice(&7_u16.to_be_bytes());
+  assert!(matches!(
+    split_packet_bounded(&buf, 200),
+    Err(Error::BadLength(7))
+  ));
 }
 
 #[test]

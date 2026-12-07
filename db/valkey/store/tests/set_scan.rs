@@ -242,6 +242,28 @@ fn srandmember_external_count_shapes() {
 }
 
 #[test]
+fn srandmember_positive_count_above_the_negative_cap_returns_every_member() {
+  let store = store();
+  let seed_li = member_li("m", 5);
+  block_on(store.sadd(b"s", &seed_li)).unwrap();
+  let mut all = list(block_on(store.srandmember(b"s", Some(2_000_000))).unwrap());
+  all.sort();
+  assert_eq!(all, seed_li);
+
+  let large_li = member_li("x", 200);
+  block_on(store.sadd(b"ext", &large_li)).unwrap();
+  let mut all = list(block_on(store.srandmember(b"ext", Some(2_000_000))).unwrap());
+  all.sort();
+  assert_eq!(all, large_li);
+
+  assert!(list(block_on(store.srandmember(b"missing", Some(2_000_000))).unwrap()).is_empty());
+  assert!(matches!(
+    block_on(store.srandmember(b"s", Some(-1_000_001))),
+    Err(Error::TooLarge)
+  ));
+}
+
+#[test]
 fn spop_removes_every_member_exactly_once() {
   let store = store();
   let seed_li = member_li("m", 100);

@@ -9,7 +9,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_base::{EngineKind, TimeoutBudget};
+use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::{CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
@@ -24,7 +24,7 @@ use hio::{
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{USER, auth_with_limit},
+  snapshot::{DEFAULT_USER, TENANT, USER, auth_with_limit, snapshot},
 };
 
 /// Grace period that keeps a session active between two commands.
@@ -52,6 +52,22 @@ fn idle_cfg() -> CoreCfg {
     idle_batch: 16,
     shutdown_grace: Duration::ZERO,
   }
+}
+
+fn auth_default_nopass() -> ValkeyAuth {
+  let auth = ValkeyAuth::local(8)
+    .expect("auth plane")
+    .with_default_tenant(TENANT);
+  let mut snapshot = snapshot(&[]);
+  if let Some(role) = snapshot
+    .role_li
+    .iter_mut()
+    .find(|role| role.name.as_str() == DEFAULT_USER)
+  {
+    role.credential = AuthCredential::None;
+  }
+  auth.install_snapshot(snapshot);
+  auth
 }
 
 fn spawn_server(auth: Rc<ValkeyAuth>, cfg: CoreCfg) -> io::Result<ServerHandle> {
@@ -116,6 +132,23 @@ async fn call(io: &mut TcpStream, buf: &mut Vec<u8>, arg_li: &[&str]) -> io::Res
   reply(io, buf).await
 }
 
+async fn call_chunked(
+  io: &mut TcpStream,
+  buf: &mut Vec<u8>,
+  arg_li: &[&str],
+  chunk_byte: usize,
+) -> io::Result<Vec<u8>> {
+  let raw = encode_command(arg_li);
+  for part in raw.chunks(chunk_byte) {
+    io.write_all(part.to_vec())
+      .await
+      .0
+      .map_err(io::Error::from)?;
+    io.flush().await.map_err(io::Error::from)?;
+  }
+  reply(io, buf).await
+}
+
 async fn wait_idle(stat: &CoreStat) {
   for _ in 0..400 {
     if stat.idle() == 1 {
@@ -147,11 +180,15 @@ async fn hello_and_multi_tenant_auth_reach_the_wire() {
   let out = call(&mut io, &mut buf, &["HELLO", "3"])
     .await
     .expect("hello");
-  assert!(out.starts_with(b"%"));
+  assert_eq!(out, b"-NOAUTH Authentication required.\r\n");
   let out = call(&mut io, &mut buf, &["AUTH", "alice@acme", "secret"])
     .await
     .expect("auth");
   assert_eq!(out, b"+OK\r\n");
+  let out = call(&mut io, &mut buf, &["HELLO", "3"])
+    .await
+    .expect("hello");
+  assert!(out.starts_with(b"%"));
   let out = call(&mut io, &mut buf, &["SELECT", "300"])
     .await
     .expect("select");
@@ -225,4 +262,48 @@ async fn shutdown_drain_releases_the_connection_slot() {
   }
   let lease = lease.expect("the shutdown drain must release the slot");
   block_on(EngineAuthSpi::release_conn_lease(auth.as_ref(), lease)).expect("release slot");
+}
+
+#[hio::test]
+async fn passwordless_default_user_is_installed_implicitly() {
+  let auth = Rc::new(auth_default_nopass());
+  let server = spawn_server(Rc::clone(&auth), active_cfg()).expect("server");
+  let mut io = TcpStream::connect(current_net_core(), server.addr)
+    .await
+    .expect("dial");
+  let mut buf = Vec::new();
+  let out = call(&mut io, &mut buf, &["PING"]).await.expect("ping");
+  assert_eq!(out, b"+PONG\r\n");
+  let out = call(&mut io, &mut buf, &["ACL", "WHOAMI"])
+    .await
+    .expect("whoami");
+  assert_eq!(out, b"$7\r\ndefault\r\n");
+  let out = call(&mut io, &mut buf, &["QUIT"]).await.expect("quit");
+  assert_eq!(out, b"+OK\r\n");
+  wait_drained(&server.stat).await;
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn fragmented_large_command_is_reassembled() {
+  let auth = Rc::new(auth_with_limit(&[], 0));
+  let server = spawn_server(Rc::clone(&auth), active_cfg()).expect("server");
+  let mut io = TcpStream::connect(current_net_core(), server.addr)
+    .await
+    .expect("dial");
+  let mut buf = Vec::new();
+  let out = call(&mut io, &mut buf, &["AUTH", "alice@acme", "secret"])
+    .await
+    .expect("auth");
+  assert_eq!(out, b"+OK\r\n");
+  let message = "x".repeat(20_000);
+  let out = call_chunked(&mut io, &mut buf, &["PING", message.as_str()], 512)
+    .await
+    .expect("fragmented ping");
+  let expected = format!("${}\r\n{}\r\n", message.len(), message);
+  assert_eq!(out, expected.as_bytes());
+  let out = call(&mut io, &mut buf, &["QUIT"]).await.expect("quit");
+  assert_eq!(out, b"+OK\r\n");
+  wait_drained(&server.stat).await;
+  server.stop.trigger();
 }

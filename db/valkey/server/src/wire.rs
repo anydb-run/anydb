@@ -9,7 +9,9 @@ use core::mem::take;
 use std::{io::Error as StdIoError, net::SocketAddr};
 
 use anydb_engine_spi::IdleTls;
-use anydb_valkey_proto::{CmdArgList, INLINE_MAX_BYTES, Request, RequestDecoder};
+use anydb_valkey_proto::{
+  CmdArgList, Error as RespError, INLINE_MAX_BYTES, Request, RequestDecoder,
+};
 use hio::{
   IoError as HioError,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -242,6 +244,9 @@ impl ValkeyWire {
         self.advance(consumed);
         return Ok(None);
       }
+      // The frame continues past the buffered prefix; the caller reads the
+      // remaining TCP chunks and retries from the same offset.
+      Err(RespError::Incomplete) => return Ok(None),
       Err(err) => return Err(err.into()),
     };
     let consumed = decoder.position();

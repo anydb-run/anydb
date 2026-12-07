@@ -239,16 +239,33 @@ impl<L, S> ValkeyAuth<L, S> {
     name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<(), Error> {
+    if clause_li
+      .iter()
+      .any(|clause| clause.iter().any(u8::is_ascii_control))
+    {
+      return Err(Error::Protocol("ACL clause contains a control byte"));
+    }
     let key = (
       LocalHipStr::from(tenant_name.to_owned()),
       LocalHipStr::from(name.to_owned()),
     );
+    // A new override starts from the role binding installed by `<prefix>_sys`,
+    // so an `ACL SETUSER` that only adds key patterns keeps the host and
+    // category restrictions of the resident role.
+    let seed = self
+      .binding_li
+      .borrow()
+      .iter()
+      .find(|binding| {
+        binding.tenant_name.as_str() == tenant_name && binding.role_name.as_str() == name
+      })
+      .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
     let mut map = self.user_map.borrow_mut();
-    let record = map.entry(key).or_insert_with(|| AclUserRecord {
+    let record = map.entry(key).or_insert_with(move || AclUserRecord {
       tenant_name: LocalHipStr::from(tenant_name.to_owned()),
       name: LocalHipStr::from(name.to_owned()),
       enabled: true,
-      policy: AclPolicy::default(),
+      policy: seed,
       credential: None,
     });
     for clause in clause_li {

@@ -15,13 +15,22 @@ pub fn canonical_host(host: &str) -> String {
 ///
 /// A pattern carrying a `/` is first interpreted as a CIDR network; a malformed
 /// network falls back to wildcard matching, so a host name containing a slash
-/// keeps its glob semantics.
+/// keeps its glob semantics. Both the peer and an IP-literal pattern are
+/// canonicalized first, so an IPv4-mapped IPv6 peer reaches the same rule as
+/// its IPv4 form.
 #[must_use]
 pub fn host_match(pattern: &str, host: &str) -> bool {
+  let host = canonical_host(host);
   if pattern.contains('/')
-    && let Some(matched) = cidr_match(pattern, host)
+    && let Some(matched) = cidr_match(pattern, &host)
   {
     return matched;
+  }
+  if let Ok(pattern_ip) = pattern.parse::<IpAddr>() {
+    return match host.parse::<IpAddr>() {
+      Ok(host_ip) => pattern_ip.to_canonical() == host_ip.to_canonical(),
+      Err(_) => false,
+    };
   }
   host_glob_match(pattern.as_bytes(), host.as_bytes())
 }
@@ -30,8 +39,19 @@ pub fn host_match(pattern: &str, host: &str) -> bool {
 fn cidr_match(pattern: &str, host: &str) -> Option<bool> {
   let (network, prefix) = pattern.split_once('/')?;
   let network: IpAddr = network.parse().ok()?;
-  let prefix: u8 = prefix.parse().ok()?;
+  let mut prefix: u8 = prefix.parse().ok()?;
   let host: IpAddr = host.parse().ok()?;
+  let mapped = matches!(&network, IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some());
+  let network = network.to_canonical();
+  let host = host.to_canonical();
+  if mapped {
+    // An IPv4-mapped network uses 96 leading bits for the mapping, so its
+    // canonical IPv4 prefix is measured after dropping those bits.
+    let Some(adjusted) = prefix.checked_sub(96) else {
+      return Some(false);
+    };
+    prefix = adjusted;
+  }
   match (network, host) {
     (IpAddr::V4(network), IpAddr::V4(host)) if prefix <= 32 => {
       let mask = if prefix == 0 {
@@ -55,16 +75,18 @@ fn cidr_match(pattern: &str, host: &str) -> Option<bool> {
 
 /// Linear wildcard match supporting `*`, `?` and backslash escapes.
 fn host_glob_match(pattern: &[u8], raw: &[u8]) -> bool {
-  wildcard_match(pattern, raw, b'*', b'?')
+  wildcard_match(pattern, raw, b'*', b'?', true)
 }
 
 /// Linear key-pattern match supporting `*`, `?` and backslash escapes.
+///
+/// Key patterns are case-sensitive, unlike host patterns.
 pub(crate) fn key_glob_match(pattern: &[u8], raw: &[u8]) -> bool {
-  wildcard_match(pattern, raw, b'*', b'?')
+  wildcard_match(pattern, raw, b'*', b'?', false)
 }
 
 /// Shared linear wildcard matcher.
-fn wildcard_match(pattern: &[u8], raw: &[u8], star: u8, one: u8) -> bool {
+fn wildcard_match(pattern: &[u8], raw: &[u8], star: u8, one: u8, ignore_case: bool) -> bool {
   let (mut pi, mut hi) = (0_usize, 0_usize);
   let mut backtrack: Option<(usize, usize)> = None;
   while hi < raw.len() {
@@ -82,14 +104,14 @@ fn wildcard_match(pattern: &[u8], raw: &[u8], star: u8, one: u8) -> bool {
       }
       if byte == b'\\' {
         match pattern.get(pi + 1) {
-          Some(&literal) if literal.eq_ignore_ascii_case(&raw[hi]) => {
+          Some(&literal) if byte_eq(literal, raw[hi], ignore_case) => {
             pi += 2;
             hi += 1;
             continue;
           }
           _ => {}
         }
-      } else if byte.eq_ignore_ascii_case(&raw[hi]) {
+      } else if byte_eq(byte, raw[hi], ignore_case) {
         pi += 1;
         hi += 1;
         continue;
@@ -112,4 +134,14 @@ fn wildcard_match(pattern: &[u8], raw: &[u8], star: u8, one: u8) -> bool {
     }
   }
   true
+}
+
+/// Compares two pattern bytes, optionally ignoring ASCII case.
+#[inline]
+fn byte_eq(left: u8, right: u8, ignore_case: bool) -> bool {
+  if ignore_case {
+    left.eq_ignore_ascii_case(&right)
+  } else {
+    left == right
+  }
 }

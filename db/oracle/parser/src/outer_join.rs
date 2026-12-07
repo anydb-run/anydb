@@ -1,31 +1,56 @@
 //! Legacy Oracle `(+)` outer-join lowering.
 //!
 //! The expression parser records every `(+)` operand as a `$oracle_outer$`
-//! call. This pass splits the filter on `AND`, classifies each marked
-//! comparison, rejects two-sided and same-table markers, folds the comparison
-//! into the matching join step and leaves unmarked predicates in `WHERE`.
+//! call. [`lower`] splits a `SELECT ... WHERE` filter on `AND`, classifies each
+//! marked predicate, rejects two-sided and unsupported markers, and rewrites
+//! the `FROM` list into a left-deep join tree.
 //!
 //! Oracle semantics: the table whose column carries `(+)` supplies NULL rows.
-//! When that table is the right input of the join step the result is a `LEFT`
-//! join, otherwise it is a `RIGHT` join.
+//! Join predicates define directed dependencies from the base table to the
+//! NULL-supplying table, so the table order is a topological order of those
+//! dependencies. That order always places the marked table on the right input,
+//! therefore every folded predicate becomes a `LEFT JOIN ... ON` condition.
+//!
+//! The companion `outer_mark` module rejects leftover markers in every clause
+//! that cannot host a legacy marker, so the internal `$oracle_outer$` sentinel
+//! never leaves the parser.
 
 use anydb_sql_ir::{
   BinaryOp, Error as IrError, FromItem, FuncCall, Ident, IrExpr, JoinCondition, JoinKind,
-  Result as IrResult,
+  OrderByItem, Result as IrResult, WindowFrameBound, WindowSpec,
 };
 
-use crate::expr::MARK_OUTER;
+use crate::outer_mark::{contains_marker, is_outer};
 
 /// Rewritten `FROM` list and the remaining filter.
 type Lowered = (Vec<FromItem>, Option<Box<IrExpr>>);
+
+/// One classified `(+)` predicate.
+struct OuterPredicate {
+  /// Index of the NULL-supplying table.
+  outer: usize,
+  /// Index of the base table when the other operand references one.
+  base: Option<usize>,
+  /// Predicate with every `(+)` marker removed.
+  condition: IrExpr,
+}
+
+/// Join tree order and the condition attached to each table.
+struct JoinPlan {
+  /// Tables in dependency order.
+  order_li: Vec<usize>,
+  /// Per-table `ON` condition.
+  slot_li: Vec<Option<IrExpr>>,
+}
 
 /// Rewrites legacy `(+)` predicates into a join tree.
 ///
 /// # Errors
 ///
 /// Reports a syntax diagnostic at `offset` when a marker is two-sided,
-/// references one table on both sides, appears without two base tables, or
-/// conflicts with an explicit ANSI join.
+/// references one table on both sides, appears without two base tables,
+/// conflicts with an explicit ANSI join, depends on an unsupported expression,
+/// or forms a dependency cycle.
 pub(crate) fn lower(
   from_li: Vec<FromItem>,
   where_clause: Option<Box<IrExpr>>,
@@ -34,7 +59,7 @@ pub(crate) fn lower(
   let Some(where_clause) = where_clause else {
     return Ok((from_li, None));
   };
-  if !has_marker(&where_clause) {
+  if !contains_marker(&where_clause) {
     return Ok((from_li, Some(where_clause)));
   }
   if from_li.len() < 2 {
@@ -55,214 +80,497 @@ pub(crate) fn lower(
   let mut conjunct_li = Vec::new();
   split_and(*where_clause, &mut conjunct_li);
   let mut keep_li = Vec::new();
-  let mut step_li = vec![None; from_li.len()];
+  let mut predicate_li = Vec::new();
   for conjunct in conjunct_li {
-    if !has_marker(&conjunct) {
+    if !contains_marker(&conjunct) {
       keep_li.push(conjunct);
       continue;
     }
-    let (step, kind, condition) = classify(&conjunct, &from_li, offset)?;
-    merge_step(&mut step_li[step], kind, condition, offset)?;
+    predicate_li.push(classify(&conjunct, &from_li, offset)?);
   }
-  let mut item_li = from_li.into_iter();
-  let Some(first) = item_li.next() else {
-    return Err(syntax(
-      offset,
-      "outer join operator (+) requires two tables",
-    ));
-  };
-  let mut tree = first;
-  for (position, right) in item_li.enumerate() {
-    let step = position + 1;
-    let (kind, condition) = match step_li[step].take() {
-      Some((kind, condition)) => (kind, JoinCondition::On(Box::new(condition))),
-      None => (JoinKind::Cross, JoinCondition::None),
-    };
-    tree = FromItem::Join {
-      kind,
-      left: Box::new(tree),
-      right: Box::new(right),
-      condition,
-    };
-  }
+  let plan = plan_joins(&from_li, &predicate_li, offset)?;
+  let item_li = from_li.into_iter().map(Some).collect();
+  let tree = plan.build(item_li, offset)?;
   Ok((vec![tree], join_and(keep_li)))
 }
 
-/// Classifies one marked conjunct into its join step, direction and condition.
-fn classify(
+/// Classifies one marked conjunct into its dependency and join condition.
+fn classify(conjunct: &IrExpr, from_li: &[FromItem], offset: usize) -> IrResult<OuterPredicate> {
+  match conjunct {
+    IrExpr::Binary { op, .. } if is_comparison(*op) => {
+      classify_comparison(conjunct, from_li, offset)
+    }
+    IrExpr::IsNull { expr, negated } => {
+      let outer = marked_table(expr, from_li, offset)?;
+      Ok(OuterPredicate {
+        outer,
+        base: None,
+        condition: IrExpr::IsNull {
+          expr: Box::new(strip_marker((**expr).clone())),
+          negated: *negated,
+        },
+      })
+    }
+    IrExpr::Like {
+      expr,
+      pattern,
+      escape,
+      negated,
+      case_insensitive,
+    } => {
+      if contains_marker(pattern) || escape.as_deref().is_some_and(contains_marker) {
+        return Err(syntax(
+          offset,
+          "outer join operator (+) must appear on exactly one side",
+        ));
+      }
+      let outer = marked_table(expr, from_li, offset)?;
+      let mut table_li = Vec::new();
+      collect_table_li(pattern, from_li, offset, &mut table_li)?;
+      if let Some(escape) = escape {
+        collect_table_li(escape, from_li, offset, &mut table_li)?;
+      }
+      let base = single_table(&table_li, offset)?;
+      if base == Some(outer) {
+        return Err(syntax(
+          offset,
+          "(+) cannot reference the same table on both sides",
+        ));
+      }
+      Ok(OuterPredicate {
+        outer,
+        base,
+        condition: IrExpr::Like {
+          expr: Box::new(strip_marker((**expr).clone())),
+          pattern: pattern.clone(),
+          escape: escape.clone(),
+          negated: *negated,
+          case_insensitive: *case_insensitive,
+        },
+      })
+    }
+    IrExpr::Between {
+      expr,
+      low,
+      high,
+      negated,
+      symmetric,
+    } => {
+      if contains_marker(low) || contains_marker(high) {
+        return Err(syntax(
+          offset,
+          "outer join operator (+) must appear on exactly one side",
+        ));
+      }
+      let outer = marked_table(expr, from_li, offset)?;
+      let mut table_li = Vec::new();
+      collect_table_li(low, from_li, offset, &mut table_li)?;
+      collect_table_li(high, from_li, offset, &mut table_li)?;
+      let base = single_table(&table_li, offset)?;
+      if base == Some(outer) {
+        return Err(syntax(
+          offset,
+          "(+) cannot reference the same table on both sides",
+        ));
+      }
+      Ok(OuterPredicate {
+        outer,
+        base,
+        condition: IrExpr::Between {
+          expr: Box::new(strip_marker((**expr).clone())),
+          low: low.clone(),
+          high: high.clone(),
+          negated: *negated,
+          symmetric: *symmetric,
+        },
+      })
+    }
+    IrExpr::InList {
+      expr,
+      item_li,
+      negated,
+    } => {
+      if item_li.iter().any(contains_marker) {
+        return Err(syntax(offset, "(+) must wrap the tested column of IN"));
+      }
+      let outer = marked_table(expr, from_li, offset)?;
+      let mut table_li = Vec::new();
+      for item in item_li {
+        collect_table_li(item, from_li, offset, &mut table_li)?;
+      }
+      let base = single_table(&table_li, offset)?;
+      if base == Some(outer) {
+        return Err(syntax(
+          offset,
+          "(+) cannot reference the same table on both sides",
+        ));
+      }
+      Ok(OuterPredicate {
+        outer,
+        base,
+        condition: IrExpr::InList {
+          expr: Box::new(strip_marker((**expr).clone())),
+          item_li: item_li.clone(),
+          negated: *negated,
+        },
+      })
+    }
+    _ => Err(syntax(
+      offset,
+      "(+) requires a comparison, LIKE, BETWEEN, IS NULL or IN predicate",
+    )),
+  }
+}
+
+/// Classifies a marked comparison between two operands.
+fn classify_comparison(
   conjunct: &IrExpr,
   from_li: &[FromItem],
   offset: usize,
-) -> IrResult<(usize, JoinKind, IrExpr)> {
-  let IrExpr::Binary { op, left, right } = conjunct else {
+) -> IrResult<OuterPredicate> {
+  let IrExpr::Binary { left, right, .. } = conjunct else {
     return Err(syntax(offset, "(+) requires a comparison predicate"));
   };
-  if !matches!(
-    op,
-    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
-  ) {
-    return Err(syntax(offset, "(+) requires a comparison predicate"));
-  }
-  let left_mark = has_marker(left);
-  let right_mark = has_marker(right);
+  let left_mark = contains_marker(left);
+  let right_mark = contains_marker(right);
   if left_mark == right_mark {
     return Err(syntax(
       offset,
       "outer join operator (+) must appear on exactly one side",
     ));
   }
-  let marked = if left_mark { left } else { right };
-  let other = if left_mark { right } else { left };
-  let Some(mark_idx) = marker_table(marked, from_li) else {
-    return Err(syntax(offset, "(+) column does not resolve to a table"));
+  let (marked, other) = if left_mark {
+    (left, right)
+  } else {
+    (right, left)
   };
-  let Some(other_idx) = outside_table(other, from_li) else {
-    return Err(syntax(offset, "(+) predicate must compare two tables"));
-  };
-  if mark_idx == other_idx {
+  let outer = marked_table(marked, from_li, offset)?;
+  let base = operand_table(other, from_li, offset)?;
+  if base == Some(outer) {
     return Err(syntax(
       offset,
       "(+) cannot reference the same table on both sides",
     ));
   }
-  let step = mark_idx.max(other_idx);
-  let kind = if mark_idx == step {
-    JoinKind::Left
-  } else {
-    JoinKind::Right
-  };
-  Ok((step, kind, strip_marker(conjunct.clone())))
+  Ok(OuterPredicate {
+    outer,
+    base,
+    condition: strip_marker(conjunct.clone()),
+  })
 }
 
-/// Merges one predicate into a join step, rejecting conflicting directions.
-fn merge_step(
-  slot: &mut Option<(JoinKind, IrExpr)>,
-  kind: JoinKind,
-  condition: IrExpr,
-  offset: usize,
-) -> IrResult<()> {
-  match slot.take() {
-    None => {
-      *slot = Some((kind, condition));
-      Ok(())
-    }
-    Some((existing_kind, existing)) => {
-      if existing_kind != kind {
-        *slot = Some((existing_kind, existing));
-        return Err(syntax(
-          offset,
-          "conflicting (+) outer join directions on one table",
-        ));
-      }
-      *slot = Some((
-        existing_kind,
-        IrExpr::Binary {
-          op: BinaryOp::And,
-          left: Box::new(existing),
-          right: Box::new(condition),
-        },
-      ));
-      Ok(())
-    }
+/// Returns whether a binary operator is a supported comparison.
+fn is_comparison(op: BinaryOp) -> bool {
+  matches!(
+    op,
+    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+  )
+}
+
+/// Resolves the table index of a marker that wraps a column reference.
+fn marked_table(expr: &IrExpr, from_li: &[FromItem], offset: usize) -> IrResult<usize> {
+  let IrExpr::FuncCall(call) = expr else {
+    return Err(syntax(offset, "(+) must wrap a column reference"));
+  };
+  if !is_outer(call) {
+    return Err(syntax(offset, "(+) must wrap a column reference"));
+  }
+  let [operand] = call.arg_li.as_slice() else {
+    return Err(syntax(offset, "(+) must wrap a column reference"));
+  };
+  let IrExpr::Column { .. } = operand else {
+    return Err(syntax(offset, "(+) must wrap a column reference"));
+  };
+  item_index(from_li, operand)
+    .ok_or_else(|| syntax(offset, "(+) column does not resolve to a table"))
+}
+
+/// Resolves the single table referenced by the unmarked operand, if any.
+fn operand_table(expr: &IrExpr, from_li: &[FromItem], offset: usize) -> IrResult<Option<usize>> {
+  let mut table_li = Vec::new();
+  collect_table_li(expr, from_li, offset, &mut table_li)?;
+  single_table(&table_li, offset)
+}
+
+/// Reduces the referenced table set to an optional single table.
+fn single_table(table_li: &[usize], offset: usize) -> IrResult<Option<usize>> {
+  match table_li {
+    [] => Ok(None),
+    [index] => Ok(Some(*index)),
+    _ => Err(syntax(
+      offset,
+      "(+) predicate compares more than two tables",
+    )),
   }
 }
 
-/// Whether the expression carries at least one `(+)` marker.
-fn has_marker(expr: &IrExpr) -> bool {
+/// Collects every distinct table index referenced by an expression.
+fn collect_table_li(
+  expr: &IrExpr,
+  from_li: &[FromItem],
+  offset: usize,
+  out_li: &mut Vec<usize>,
+) -> IrResult<()> {
   match expr {
-    IrExpr::Binary { left, right, .. } => has_marker(left) || has_marker(right),
-    IrExpr::Unary { expr, .. } | IrExpr::IsNull { expr, .. } | IrExpr::Cast { expr, .. } => {
-      has_marker(expr)
+    IrExpr::Column { .. } => {
+      let Some(index) = item_index(from_li, expr) else {
+        return Err(syntax(
+          offset,
+          "(+) predicate column does not resolve to a table",
+        ));
+      };
+      if !out_li.contains(&index) {
+        out_li.push(index);
+      }
+    }
+    IrExpr::Binary { left, right, .. } => {
+      collect_table_li(left, from_li, offset, out_li)?;
+      collect_table_li(right, from_li, offset, out_li)?;
+    }
+    IrExpr::Unary { expr, .. } | IrExpr::Cast { expr, .. } | IrExpr::IsNull { expr, .. } => {
+      collect_table_li(expr, from_li, offset, out_li)?;
     }
     IrExpr::Like {
       expr,
       pattern,
       escape,
       ..
-    } => has_marker(expr) || has_marker(pattern) || escape.as_deref().is_some_and(has_marker),
+    } => {
+      collect_table_li(expr, from_li, offset, out_li)?;
+      collect_table_li(pattern, from_li, offset, out_li)?;
+      if let Some(escape) = escape {
+        collect_table_li(escape, from_li, offset, out_li)?;
+      }
+    }
     IrExpr::Between {
       expr, low, high, ..
-    } => has_marker(expr) || has_marker(low) || has_marker(high),
-    IrExpr::InList { expr, item_li, .. } => has_marker(expr) || item_li.iter().any(has_marker),
-    IrExpr::InSubquery { expr, .. } => has_marker(expr),
+    } => {
+      collect_table_li(expr, from_li, offset, out_li)?;
+      collect_table_li(low, from_li, offset, out_li)?;
+      collect_table_li(high, from_li, offset, out_li)?;
+    }
+    IrExpr::InList { expr, item_li, .. } => {
+      collect_table_li(expr, from_li, offset, out_li)?;
+      for item in item_li {
+        collect_table_li(item, from_li, offset, out_li)?;
+      }
+    }
+    IrExpr::InSubquery { expr, .. } => {
+      collect_table_li(expr, from_li, offset, out_li)?;
+    }
     IrExpr::FuncCall(call) => {
-      is_outer(call)
-        || call.arg_li.iter().any(has_marker)
-        || call.filter.as_deref().is_some_and(has_marker)
-        || call.order_by_li.iter().any(|item| has_marker(&item.expr))
+      if is_outer(call) {
+        return Err(syntax(
+          offset,
+          "outer join operator (+) must appear on exactly one side",
+        ));
+      }
+      for arg in &call.arg_li {
+        collect_table_li(arg, from_li, offset, out_li)?;
+      }
+      if let Some(filter) = &call.filter {
+        collect_table_li(filter, from_li, offset, out_li)?;
+      }
+      for item in &call.order_by_li {
+        collect_table_li(&item.expr, from_li, offset, out_li)?;
+      }
+      if let Some(over) = &call.over {
+        collect_window_li(over, from_li, offset, out_li)?;
+      }
     }
     IrExpr::Case {
       operand,
       when_li,
       else_expr,
     } => {
-      operand.as_deref().is_some_and(has_marker)
-        || when_li
-          .iter()
-          .any(|clause| has_marker(&clause.when) || has_marker(&clause.then))
-        || else_expr.as_deref().is_some_and(has_marker)
-    }
-    IrExpr::Row { field_li } => field_li.iter().any(has_marker),
-    IrExpr::Array { elem_li } => elem_li.iter().any(has_marker),
-    _ => false,
-  }
-}
-
-/// Returns the first plain column reference outside any `(+)` marker.
-fn find_plain_column(expr: &IrExpr) -> Option<&IrExpr> {
-  match expr {
-    IrExpr::Column { .. } => Some(expr),
-    IrExpr::Binary { left, right, .. } => {
-      find_plain_column(left).or_else(|| find_plain_column(right))
-    }
-    IrExpr::Unary { expr, .. } | IrExpr::IsNull { expr, .. } | IrExpr::Cast { expr, .. } => {
-      find_plain_column(expr)
-    }
-    IrExpr::FuncCall(call) => {
-      if is_outer(call) {
-        return None;
+      if let Some(operand) = operand {
+        collect_table_li(operand, from_li, offset, out_li)?;
       }
-      call
-        .arg_li
-        .iter()
-        .find_map(find_plain_column)
-        .or_else(|| call.filter.as_deref().and_then(find_plain_column))
-    }
-    _ => None,
-  }
-}
-
-/// Returns the column wrapped by the first `(+)` marker.
-fn find_marker_column(expr: &IrExpr) -> Option<&IrExpr> {
-  match expr {
-    IrExpr::FuncCall(call) => {
-      if is_outer(call) {
-        return call.arg_li.first();
+      for clause in when_li {
+        collect_table_li(&clause.when, from_li, offset, out_li)?;
+        collect_table_li(&clause.then, from_li, offset, out_li)?;
       }
-      call
-        .arg_li
-        .iter()
-        .find_map(find_marker_column)
-        .or_else(|| call.filter.as_deref().and_then(find_marker_column))
+      if let Some(else_expr) = else_expr {
+        collect_table_li(else_expr, from_li, offset, out_li)?;
+      }
     }
-    IrExpr::Binary { left, right, .. } => {
-      find_marker_column(left).or_else(|| find_marker_column(right))
+    IrExpr::Row { field_li } => {
+      for field in field_li {
+        collect_table_li(field, from_li, offset, out_li)?;
+      }
     }
-    IrExpr::Unary { expr, .. } | IrExpr::IsNull { expr, .. } | IrExpr::Cast { expr, .. } => {
-      find_marker_column(expr)
+    IrExpr::Array { elem_li } => {
+      for elem in elem_li {
+        collect_table_li(elem, from_li, offset, out_li)?;
+      }
     }
-    _ => None,
+    _ => {}
+  }
+  Ok(())
+}
+
+/// Collects the tables referenced by one window specification.
+fn collect_window_li(
+  spec: &WindowSpec,
+  from_li: &[FromItem],
+  offset: usize,
+  out_li: &mut Vec<usize>,
+) -> IrResult<()> {
+  for expr in &spec.partition_by_li {
+    collect_table_li(expr, from_li, offset, out_li)?;
+  }
+  for item in &spec.order_by_li {
+    collect_table_li(&item.expr, from_li, offset, out_li)?;
+  }
+  if let Some(bound) = &spec.start {
+    collect_bound_li(bound, from_li, offset, out_li)?;
+  }
+  if let Some(bound) = &spec.end {
+    collect_bound_li(bound, from_li, offset, out_li)?;
+  }
+  Ok(())
+}
+
+/// Collects the tables referenced by one window frame bound.
+fn collect_bound_li(
+  bound: &WindowFrameBound,
+  from_li: &[FromItem],
+  offset: usize,
+  out_li: &mut Vec<usize>,
+) -> IrResult<()> {
+  match bound {
+    WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
+      collect_table_li(expr, from_li, offset, out_li)
+    }
+    _ => Ok(()),
   }
 }
 
-/// Resolves the table index of a marked column.
-fn marker_table(expr: &IrExpr, from_li: &[FromItem]) -> Option<usize> {
-  item_index(from_li, find_marker_column(expr)?)
+/// Builds the dependency graph, rejects cycles and orders the join tree.
+fn plan_joins(
+  from_li: &[FromItem],
+  predicate_li: &[OuterPredicate],
+  offset: usize,
+) -> IrResult<JoinPlan> {
+  let table_cnt = from_li.len();
+  let mut marked_li = vec![false; table_cnt];
+  for predicate in predicate_li {
+    marked_li[predicate.outer] = true;
+  }
+  let mut edge_li = Vec::new();
+  for predicate in predicate_li {
+    if let Some(base) = predicate.base {
+      push_edge(&mut edge_li, base, predicate.outer);
+    }
+  }
+  for index in 0..table_cnt {
+    let mut has_constant = false;
+    let mut has_table = false;
+    for predicate in predicate_li {
+      if predicate.outer == index {
+        if predicate.base.is_some() {
+          has_table = true;
+        } else {
+          has_constant = true;
+        }
+      }
+    }
+    if !has_constant || has_table {
+      continue;
+    }
+    let mut source_li = Vec::new();
+    for (other, &marked) in marked_li.iter().enumerate() {
+      if other != index && !marked {
+        source_li.push(other);
+      }
+    }
+    if source_li.is_empty() {
+      return Err(syntax(offset, "conflicting (+) outer join directions"));
+    }
+    for source in source_li {
+      push_edge(&mut edge_li, source, index);
+    }
+  }
+  let order_li = topo_order(table_cnt, &edge_li, offset)?;
+  let mut slot_li = vec![None; table_cnt];
+  for predicate in predicate_li {
+    let slot = &mut slot_li[predicate.outer];
+    let existing = slot.take();
+    *slot = Some(match existing {
+      Some(existing) => IrExpr::Binary {
+        op: BinaryOp::And,
+        left: Box::new(existing),
+        right: Box::new(predicate.condition.clone()),
+      },
+      None => predicate.condition.clone(),
+    });
+  }
+  Ok(JoinPlan { order_li, slot_li })
 }
 
-/// Resolves the table index of the first unmarked column.
-fn outside_table(expr: &IrExpr, from_li: &[FromItem]) -> Option<usize> {
-  item_index(from_li, find_plain_column(expr)?)
+/// Adds an edge unless the same dependency is already present.
+fn push_edge(edge_li: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+  let edge = (from, to);
+  if !edge_li.contains(&edge) {
+    edge_li.push(edge);
+  }
+}
+
+/// Orders tables so every base table precedes the table it outer-joins.
+fn topo_order(table_cnt: usize, edge_li: &[(usize, usize)], offset: usize) -> IrResult<Vec<usize>> {
+  let mut indegree_li = vec![0usize; table_cnt];
+  let mut next_li: Vec<Vec<usize>> = vec![Vec::new(); table_cnt];
+  for &(from, to) in edge_li {
+    indegree_li[to] += 1;
+    next_li[from].push(to);
+  }
+  let mut done_li = vec![false; table_cnt];
+  let mut order_li = Vec::with_capacity(table_cnt);
+  while order_li.len() < table_cnt {
+    let next = (0..table_cnt).find(|&index| !done_li[index] && indegree_li[index] == 0);
+    let Some(index) = next else {
+      return Err(syntax(offset, "(+) outer joins form a dependency cycle"));
+    };
+    done_li[index] = true;
+    order_li.push(index);
+    for &child in &next_li[index] {
+      indegree_li[child] -= 1;
+    }
+  }
+  Ok(order_li)
+}
+
+impl JoinPlan {
+  /// Builds the left-deep join tree in dependency order.
+  fn build(mut self, mut item_li: Vec<Option<FromItem>>, offset: usize) -> IrResult<FromItem> {
+    let mut order = self.order_li.into_iter();
+    let Some(first) = order.next() else {
+      return Err(syntax(
+        offset,
+        "outer join operator (+) requires two tables",
+      ));
+    };
+    let Some(first_item) = item_li.get_mut(first).and_then(Option::take) else {
+      return Err(syntax(offset, "invalid outer join plan"));
+    };
+    let mut tree = first_item;
+    for index in order {
+      let Some(right) = item_li.get_mut(index).and_then(Option::take) else {
+        return Err(syntax(offset, "invalid outer join plan"));
+      };
+      let (kind, condition) = match self.slot_li[index].take() {
+        Some(condition) => (JoinKind::Left, JoinCondition::On(Box::new(condition))),
+        None => (JoinKind::Cross, JoinCondition::None),
+      };
+      tree = FromItem::Join {
+        kind,
+        left: Box::new(tree),
+        right: Box::new(right),
+        condition,
+      };
+    }
+    Ok(tree)
+  }
 }
 
 /// Resolves a column qualifier to a table factor index.
@@ -305,21 +613,15 @@ fn strip_marker(expr: IrExpr) -> IrExpr {
       let filter = call
         .filter
         .map(|predicate| Box::new(strip_marker(*predicate)));
-      let order_by_li = call
-        .order_by_li
-        .into_iter()
-        .map(|mut item| {
-          item.expr = strip_marker(item.expr);
-          item
-        })
-        .collect();
+      let order_by_li = call.order_by_li.into_iter().map(strip_order_item).collect();
+      let over = call.over.map(|spec| Box::new(strip_window(*spec)));
       IrExpr::FuncCall(Box::new(FuncCall {
         name: call.name,
         arg_li,
         distinct: call.distinct,
         filter,
         order_by_li,
-        over: call.over,
+        over,
       }))
     }
     IrExpr::Binary { op, left, right } => IrExpr::Binary {
@@ -375,6 +677,15 @@ fn strip_marker(expr: IrExpr) -> IrExpr {
       item_li: item_li.into_iter().map(strip_marker).collect(),
       negated,
     },
+    IrExpr::InSubquery {
+      expr,
+      query,
+      negated,
+    } => IrExpr::InSubquery {
+      expr: Box::new(strip_marker(*expr)),
+      query,
+      negated,
+    },
     IrExpr::Row { field_li } => IrExpr::Row {
       field_li: field_li.into_iter().map(strip_marker).collect(),
     },
@@ -385,12 +696,28 @@ fn strip_marker(expr: IrExpr) -> IrExpr {
   }
 }
 
-/// Whether one call node is the `(+)` marker.
-fn is_outer(call: &FuncCall) -> bool {
-  call
-    .name
-    .last()
-    .is_some_and(|part| part.as_str() == MARK_OUTER)
+/// Strips markers from one `ORDER BY` item.
+fn strip_order_item(mut item: OrderByItem) -> OrderByItem {
+  item.expr = strip_marker(item.expr);
+  item
+}
+
+/// Strips markers from one window specification.
+fn strip_window(mut spec: WindowSpec) -> WindowSpec {
+  spec.partition_by_li = spec.partition_by_li.into_iter().map(strip_marker).collect();
+  spec.order_by_li = spec.order_by_li.into_iter().map(strip_order_item).collect();
+  spec.start = spec.start.map(strip_bound);
+  spec.end = spec.end.map(strip_bound);
+  spec
+}
+
+/// Strips markers from one window frame bound.
+fn strip_bound(bound: WindowFrameBound) -> WindowFrameBound {
+  match bound {
+    WindowFrameBound::Preceding(expr) => WindowFrameBound::Preceding(Box::new(strip_marker(*expr))),
+    WindowFrameBound::Following(expr) => WindowFrameBound::Following(Box::new(strip_marker(*expr))),
+    other => other,
+  }
 }
 
 /// Splits a predicate into its top-level `AND` conjuncts.
