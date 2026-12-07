@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginTypeDef, Result,
-  ScalarPluginFnPtr, arity_err, datum_str,
+  ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
 };
 
 /// PostgreSQL `citext` built-in extension provider.
@@ -92,11 +92,7 @@ fn plugin_fn2(name: &str, ret_ty: SqlType, handler: ScalarPluginFnPtr) -> Plugin
 /// Folds an ASCII string without allocating when it is already lower case.
 fn fold_ci(input: &str) -> Cow<'_, str> {
   if input.is_ascii() {
-    if input.bytes().any(|byte| byte.is_ascii_uppercase()) {
-      Cow::Owned(input.to_ascii_lowercase())
-    } else {
-      Cow::Borrowed(input)
-    }
+    ascii_lower(input)
   } else {
     Cow::Owned(input.chars().flat_map(char::to_lowercase).collect())
   }

@@ -7,6 +7,8 @@
 #[path = "daitch_table.rs"]
 mod table;
 
+use core::str::from_utf8;
+
 use anydb_base::{OwnedDatum, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlArray};
 use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
 
@@ -28,7 +30,7 @@ struct Node {
   next_code_digit_li: [u8; 2],
   prev_code_index: i32,
   next_code_index: i32,
-  children: [Option<usize>; 10],
+  child_li: [Option<usize>; 10],
   next: [Option<usize>; 2],
 }
 
@@ -44,7 +46,7 @@ impl Node {
       next_code_digit_li: [0; 2],
       prev_code_index: 0,
       next_code_index: 0,
-      children: [None; 10],
+      child_li: [None; 10],
       next: [None; 2],
     }
   }
@@ -97,7 +99,7 @@ impl Coder {
 
   fn find_or_create_child(&mut self, parent: usize, digit: u8) -> Option<usize> {
     let slot = (digit - b'0') as usize;
-    if let Some(child) = self.arena[parent].children[slot] {
+    if let Some(child) = self.arena[parent].child_li[slot] {
       return ((self.arena[child].soundex_len as usize) < CODE_LEN).then_some(child);
     }
     let mut node = Node::start();
@@ -109,7 +111,7 @@ impl Coder {
     node.next_code_index = self.arena[parent].prev_code_index;
     let index = self.arena.len();
     self.arena.push(node);
-    self.arena[parent].children[slot] = Some(index);
+    self.arena[parent].child_li[slot] = Some(index);
     if (self.arena[index].soundex_len as usize) < CODE_LEN {
       Some(index)
     } else {
@@ -174,8 +176,8 @@ impl Coder {
     &mut self,
     ix_node: &mut usize,
     letter_no: i32,
-    codes: &DmCodeSet,
-    next_codes: &DmCodeSet,
+    code_set: &DmCodeSet,
+    next_code_set: &DmCodeSet,
   ) {
     let ix_next = (*ix_node + 1) & 1;
     self.first[ix_next] = None;
@@ -185,12 +187,12 @@ impl Coder {
     let mut cursor = self.first[*ix_node];
     while let Some(node) = cursor {
       cursor = self.arena[node].next[*ix_node];
-      for code in codes {
+      for code in code_set {
         if code[0].is_empty() {
           continue;
         }
         self.cur_prev_index = if code[0].as_bytes()[0] > b'1' { 2 } else { 1 };
-        for next_code in next_codes {
+        for next_code in next_code_set {
           if next_code[0].is_empty() {
             continue;
           }
@@ -215,7 +217,7 @@ impl Coder {
 
   fn run(mut self, word: &[u8]) -> Option<Vec<[u8; CODE_LEN]>> {
     let mut pos = 0;
-    let mut codes = read_letter(word, &mut pos)?;
+    let mut code_set = read_letter(word, &mut pos)?;
     self.first[0] = Some(0);
     let mut ix_node = 0;
     let mut letter_no = 0;
@@ -224,13 +226,13 @@ impl Coder {
       self.update_leaf_li(
         &mut ix_node,
         letter_no,
-        codes,
+        code_set,
         next_code.unwrap_or(&END_CODE_SET),
       );
       let Some(next) = next_code else {
         break;
       };
-      codes = next;
+      code_set = next;
       letter_no += 1;
     }
 
@@ -288,40 +290,38 @@ fn read_letter(word: &[u8], pos: &mut usize) -> Option<&'static DmCodeSet> {
   }
   let rest = &word[*pos..];
   let mut best: Option<(usize, &DmCodeSet)> = None;
-  for (seq, codes) in RULE_LI {
+  for (seq, code_set) in RULE_LI {
     if rest.starts_with(seq) && best.is_none_or(|(len, _)| seq.len() > len) {
-      best = Some((seq.len(), codes));
+      best = Some((seq.len(), code_set));
     }
   }
-  let (len, codes) = best?;
+  let (len, code_set) = best?;
   *pos += len;
-  Some(codes)
+  Some(code_set)
 }
 
 /// Computes every Daitch-Mokotoff code or `None` when nothing is encodable.
-pub fn daitch_mokotoff_code_li(input: &str) -> Option<Vec<String>> {
+fn daitch_mokotoff_code_li(input: &str) -> Option<Vec<[u8; CODE_LEN]>> {
   let word = filter_word(input);
   if word.is_empty() {
     return None;
   }
-  let code_li = Coder::new().run(&word)?;
-  Some(
-    code_li
-      .iter()
-      .map(|code| String::from_utf8_lossy(code).into_owned())
-      .collect(),
-  )
+  Coder::new().run(&word)
 }
 
 pub fn fn_daitch_mokotoff(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("daitch_mokotoff", arg_li.len()));
   };
-  let Some(code_li) = daitch_mokotoff_code_li(datum_str(input)?) else {
+  let Some(byte_li) = daitch_mokotoff_code_li(datum_str(input)?) else {
     return Ok(OwnedDatum::Null);
   };
-  let slice: Vec<&str> = code_li.iter().map(String::as_str).collect();
-  SqlArray::from_text_slice(&slice)
+  // Emitted codes are ASCII digits, so UTF-8 validation always succeeds.
+  let text_li: Vec<&str> = byte_li
+    .iter()
+    .map(|code| from_utf8(code).unwrap_or(""))
+    .collect();
+  SqlArray::from_text_slice(&text_li)
     .map(OwnedDatum::Array)
     .map_err(|_| {
       plugin_err(

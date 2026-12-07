@@ -19,7 +19,7 @@ fn soundex_code(byte: u8) -> u8 {
 
 /// Computes the four-byte Soundex code; an input without ASCII letters yields
 /// four NUL bytes, matching PostgreSQL.
-pub fn soundex_encode(input: &str) -> [u8; 4] {
+fn soundex_encode(input: &str) -> [u8; 4] {
   let raw = input.as_bytes();
   let mut idx = 0;
   while idx < raw.len() && !raw[idx].is_ascii_alphabetic() {
