@@ -1,10 +1,23 @@
 //! Node-level cluster listener construction hooks.
 
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+use anydb_net::{CancelHub, CancelRegistry, Shutdown};
+use anydb_pg_net::Listener;
 use anydb_pg_server::{
-  Result, Server,
+  CancelCfg, Result, Server, ServerCfg,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
 };
-use support::{auth::MockAuth, harness::cfg, repl::MockRepl, session::MockSession};
+use hio::time::sleep;
+use support::{
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg},
+  repl::{MockOpen, MockRepl, TerminateOpen},
+  session::MockSession,
+  wire::error_response,
+};
 
 use crate::support;
 
@@ -56,4 +69,221 @@ fn custom_hook_builds_both_listeners() {
       .with_cluster_hook(TestHook);
   assert!(server.build_notify_listener().is_some());
   assert!(server.build_cancel_listener().is_some());
+}
+
+/// Listener that counts the polls and pid drains of one server core.
+#[derive(Clone)]
+struct CountingNotify {
+  poll_cnt: Rc<Cell<u32>>,
+}
+
+impl NotifyListenerSpi for CountingNotify {
+  async fn poll(&mut self) -> Result<()> {
+    self.poll_cnt.set(self.poll_cnt.get().saturating_add(1));
+    Ok(())
+  }
+}
+
+/// Cancel listener that also counts `take_pid_li` drains.
+#[derive(Clone)]
+struct CountingCancel {
+  poll_cnt: Rc<Cell<u32>>,
+  drain_cnt: Rc<Cell<u32>>,
+}
+
+impl CancelListenerSpi for CountingCancel {
+  async fn poll(&mut self) -> Result<()> {
+    self.poll_cnt.set(self.poll_cnt.get().saturating_add(1));
+    Ok(())
+  }
+
+  fn take_pid_li(&mut self) -> Vec<u32> {
+    self.drain_cnt.set(self.drain_cnt.get().saturating_add(1));
+    Vec::new()
+  }
+}
+
+/// Hook wiring the two counting listeners.
+struct CountingHook {
+  notify_cnt: Rc<Cell<u32>>,
+  cancel_cnt: Rc<Cell<u32>>,
+  drain_cnt: Rc<Cell<u32>>,
+}
+
+impl ClusterHookSpi for CountingHook {
+  type Notify = CountingNotify;
+  type Cancel = CountingCancel;
+
+  fn notify_listener(&mut self) -> Option<Self::Notify> {
+    Some(CountingNotify {
+      poll_cnt: Rc::clone(&self.notify_cnt),
+    })
+  }
+
+  fn cancel_listener(&mut self) -> Option<Self::Cancel> {
+    Some(CountingCancel {
+      poll_cnt: Rc::clone(&self.cancel_cnt),
+      drain_cnt: Rc::clone(&self.drain_cnt),
+    })
+  }
+}
+
+#[hio::test]
+async fn server_run_polls_cluster_listeners() {
+  let stop = Shutdown::new();
+  let listener = bind(&cfg(false), None).expect("bind");
+  let notify_cnt = Rc::new(Cell::new(0));
+  let cancel_cnt = Rc::new(Cell::new(0));
+  let drain_cnt = Rc::new(Cell::new(0));
+  let hook = CountingHook {
+    notify_cnt: Rc::clone(&notify_cnt),
+    cancel_cnt: Rc::clone(&cancel_cnt),
+    drain_cnt: Rc::clone(&drain_cnt),
+  };
+  let server = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
+    .expect("server")
+    .with_cluster_hook(hook);
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, MockOpen)
+      .await
+      .expect("server run");
+  };
+  let monitor = async {
+    sleep(Duration::from_millis(120)).await;
+    assert!(
+      notify_cnt.get() > 0,
+      "Server::run must poll the notify listener"
+    );
+    assert!(
+      cancel_cnt.get() > 0,
+      "Server::run must poll the cancel listener"
+    );
+    assert!(
+      drain_cnt.get() > 0,
+      "Server::run must drain the cancel listener pids"
+    );
+    stop.trigger();
+  };
+  hio::join(server_task, monitor).await;
+}
+
+/// Builds one listener with a single cancel inbox.
+fn cancel_listener(config: &ServerCfg) -> (CancelCfg, Listener) {
+  let (hub, port_li) = CancelHub::new(1);
+  let cancel = CancelCfg {
+    hub,
+    port: port_li.into_iter().next().expect("one cancel port"),
+    core: 0,
+  };
+  let listener = bind(config, Some(cancel.clone())).expect("bind");
+  (cancel, listener)
+}
+
+#[hio::test]
+async fn plain_cancel_while_idle_keeps_the_connection() {
+  let mut config = cfg(false);
+  config.idle_sweep = Duration::from_millis(10);
+  let (cancel, listener) = cancel_listener(&config);
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server =
+    Server::<MockSession, MockRepl, MockAuth>::new(config, MockAuth::new(), Some(cancel))
+      .expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, MockOpen)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    // Let the session settle into a blocking frame read.
+    sleep(Duration::from_millis(20)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+    sleep(Duration::from_millis(50)).await;
+    // A plain cancel is statement-scoped: the idle session must stay usable.
+    client
+      .query("SELECT 1")
+      .await
+      .expect("query after an idle cancel");
+    let frames = client.until_ready().await.expect("response after cancel");
+    assert_eq!(frames.first().expect("first frame").tag(), b'T');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn terminate_while_idle_sends_fatal_and_closes() {
+  let mut config = cfg(false);
+  config.idle_sweep = Duration::from_millis(10);
+  let (cancel, listener) = cancel_listener(&config);
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server =
+    Server::<MockSession, MockRepl, MockAuth>::new(config, MockAuth::new(), Some(cancel))
+      .expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, TerminateOpen)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    // The mock only reports a terminate after it observed one statement token.
+    client.query("SELECT 1").await.expect("select");
+    client.until_ready().await.expect("select response");
+    sleep(Duration::from_millis(20)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("terminate request");
+    let frame = client.frame().await.expect("fatal frame");
+    assert_eq!(frame.tag(), b'E');
+    assert_eq!(error_response(&frame).sqlstate.as_str(), "57P01");
+    assert!(
+      client.frame().await.is_err(),
+      "an administrator terminate must close the connection"
+    );
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+/// One shared-registry smoke check: two server instances built over the same
+/// registry must see a session registered by either one.
+#[test]
+fn shared_cancel_registry_reaches_sibling_servers() {
+  let registry = CancelRegistry::new().expect("registry");
+  let first = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
+    .expect("first")
+    .with_cancel_registry(registry.clone());
+  let second = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
+    .expect("second")
+    .with_cancel_registry(registry.clone());
+  let pid = 4242;
+  let registrar = first.cancel_registry();
+  let watcher = second.cancel_registry();
+  let token = registrar.register(pid, b"shar");
+  // The second server's shared handle observes and wakes the first's session.
+  assert!(watcher.contains(pid));
+  watcher.abort(pid);
+  assert!(token.is_aborted());
+  assert!(registry.contains(pid));
 }

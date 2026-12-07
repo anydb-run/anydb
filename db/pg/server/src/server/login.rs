@@ -158,10 +158,13 @@ where
     let session_bypass_rls = lookup.bypass_rls;
     let guard_map = Rc::clone(&self.guard_map);
     let idle_cancel = Rc::clone(&self.idle_cancel);
+    let registry = self.registry.clone();
     let pid = self.pid.borrow_mut().next(
       self.cancel.as_ref().map(|cancel| &cancel.hub),
       |candidate| {
-        guard_map.borrow().contains_key(&candidate) || idle_cancel.borrow().contains_key(&candidate)
+        registry.contains(candidate)
+          || guard_map.borrow().contains_key(&candidate)
+          || idle_cancel.borrow().contains_key(&candidate)
       },
     );
     let conn_epoch = cancel::random_u64();

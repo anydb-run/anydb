@@ -200,6 +200,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         if self.shutdown_terminate().await? {
           return Ok(Control::Close);
         }
+        // The executor may surface a cancel as an ordinary error instead of
+        // the raced abort; disarm the token so the next read is not mistaken
+        // for a terminate and the connection stays open.
+        self.rearm_cancel();
         encode::send_error(&mut self.conn, &query::offset_diag(*diag, char_base))?;
         self.sync_txn();
         Ok(Control::StopBatch)

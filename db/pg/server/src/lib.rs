@@ -46,9 +46,9 @@ mod timeout;
 /// `FATAL` message sent to every backend during administrator shutdown.
 pub(crate) const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
 
-pub use cancel::CancelCfg;
 #[doc(hidden)]
 pub use cancel::CancelSecret;
+pub use cancel::{CancelCfg, is_local_pid, pid_core, pid_node_id, pid_slot};
 pub use error::{Error, Result};
 pub use idle::{OVERLAY_INITIAL_CAPACITY, PgIdleSession};
 #[doc(hidden)]

@@ -27,7 +27,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }
-      timeout::Race::Done(Err(diag)) => self.pipeline_error(diag),
+      timeout::Race::Done(Err(diag)) => {
+        // An administrator terminate ends the connection with the
+        // administrator FATAL instead of an ordinary extended-query error.
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        // The executor may report a cancel as a plain parse error instead of
+        // the raced abort; disarm the token so the next read stays open.
+        self.rearm_cancel();
+        self.pipeline_error(diag)
+      }
       timeout::Race::Abort => {
         if self.shutdown_terminate().await? {
           return Ok(Control::Close);
@@ -213,7 +223,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.sync_txn();
         Ok(Control::Continue)
       }
-      timeout::Race::Done(Err(diag)) => self.pipeline_error(diag),
+      timeout::Race::Done(Err(diag)) => {
+        // An administrator terminate ends the connection with the
+        // administrator FATAL instead of an ordinary extended-query error.
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        // Disarm a cancel the executor reported as a plain execution error so
+        // the session does not look terminated on the next read.
+        self.rearm_cancel();
+        self.pipeline_error(diag)
+      }
       timeout::Race::Abort => {
         if self.shutdown_terminate().await? {
           return Ok(Control::Close);

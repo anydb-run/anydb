@@ -215,6 +215,15 @@ pub trait SqlSessionSpi {
   /// tables, `WITH HOLD` cursors or active `LISTEN` registrations.
   fn can_dehydrate(&self) -> bool;
 
+  /// Whether an administrator terminated this session.
+  ///
+  /// When it returns `true` the server reports the next aborted operation as
+  /// `FATAL 57P01` (`admin_shutdown`) and closes the connection instead of
+  /// keeping the session alive with the ordinary `57014` query cancellation.
+  fn is_terminated(&self) -> bool {
+    false
+  }
+
   /// Executes one fragment produced by the server's simple-query splitter.
   ///
   /// The server splits a multi-statement `SimpleQuery` on top-level semicolons

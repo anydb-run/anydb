@@ -48,8 +48,9 @@ pub use key::{
   trigger_prefix, view_key, view_prefix,
 };
 pub use lease::{
-  ADVISORY_LOCK_LEN, AdvisoryLock, CANCEL_SIGNAL_LEN, CancelReason, CancelSignal, DDL_LEASE_LEN,
-  DdlLease, GC_LEASE_LEN, GcLease, NODE_LEASE_LEN, NodeLease, SUB_LEASE_LEN, SubLease,
+  ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, AdvisoryLockId, CANCEL_SIGNAL_LEN, CancelReason,
+  CancelSignal, DDL_LEASE_LEN, DdlLease, GC_LEASE_LEN, GcLease, NODE_LEASE_LEN, NodeLease,
+  SUB_LEASE_LEN, SubLease,
 };
 pub use lru::BoundedLru;
 pub use model::{

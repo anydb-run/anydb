@@ -38,10 +38,10 @@ use anydb_fts::TiKvGinStore;
 use anydb_parser::{Expr, Parsed, Stmt, StmtId, WithClause, parse};
 use anydb_pg_binder::{bind_sql, rls::Cmd as RlsCmd};
 use anydb_pg_err::{
-  OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
-  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+  OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, DATE_STYLE, DecodeBuf, ExecOutput, FieldDescription,
@@ -51,7 +51,9 @@ use anydb_pg_proto::{
   encode_datum_text, encode_datum_typed,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
-use anydb_pg_server::notify::{Notification, NotifyBuffer, encode_notification, notify_log_key};
+use anydb_pg_server::notify::{
+  Notification, NotifyBuffer, NotifySender, encode_notification_tagged, notify_log_key,
+};
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, opt::prune_columns,
@@ -65,7 +67,7 @@ use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOut
 use anydb_sysview::ReplicationSlotMeta;
 use anydb_usage::UsageSink;
 use hio::{
-  select, spawn_local,
+  Either, select, spawn_local,
   sync::Mutex,
   time::{sleep, timeout_at},
   try_current_driver, yield_now,
@@ -814,6 +816,450 @@ impl EmbedSqlSession {
     u64::try_from(self.backend_pid()).unwrap_or(0)
   }
 
+  /// Cancel token of this session, used to interrupt executor waits.
+  fn cancel_token(&self) -> Option<AbortToken> {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.session_cancel_token(pid)
+  }
+
+  /// Consumes one delivered cancel and installs a fresh source for later ones.
+  fn rearm_session_cancel(&mut self) {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    if let Some(cancel) = self.cancel.as_mut() {
+      cancel.take_cancelled(&self.engine, pid);
+    }
+  }
+
+  /// Whether `sql` observes cluster state that the cached view must refresh.
+  fn needs_cluster_view(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    lower.contains("pg_stat_activity")
+      || lower.contains("pg_stat_replication")
+      || lower.contains("pg_cancel_backend")
+      || lower.contains("pg_terminate_backend")
+  }
+
+  /// SQL text of one portal, used for the `pg_stat_activity` query column.
+  fn portal_sql_text(&self, portal: &str) -> Rc<str> {
+    self
+      .portal
+      .get(portal)
+      .and_then(|bound| self.prepared.get(&bound.stmt))
+      .map_or_else(|| Rc::from(""), |prepared| Rc::clone(&prepared.trimmed_sql))
+  }
+
+  /// Diagnostic for a remote cancel or administrator terminate.
+  fn remote_cancel_diag(&self) -> Box<PgDiag> {
+    if self.is_terminated() {
+      Box::new(PgDiag::new(
+        SQLSTATE_ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command",
+      ))
+    } else {
+      Box::new(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"))
+    }
+  }
+
+  /// Marks the backend active and applies the per-statement cluster hooks.
+  ///
+  /// Both simple and extended query execution go through this path, so
+  /// `pg_stat_activity`, advisory renewal and cancel delivery observe the same
+  /// state transitions.
+  async fn begin_execution(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let remote_cancel = self
+      .cancel
+      .as_mut()
+      .is_some_and(|cancel| cancel.take_cancelled(&self.engine, session_pid));
+    if remote_cancel || self.is_terminated() {
+      return Err(self.remote_cancel_diag());
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(pg_error(kind.sqlstate(), kind.message()));
+    }
+    self.engine.mark_session(session_pid, "active", sql);
+    if let Some(application_name) = self.guc.get("application_name") {
+      self
+        .engine
+        .set_session_application(session_pid, application_name);
+    }
+    if Self::needs_cluster_view(sql) {
+      let _ = self.engine.refresh_cluster_view(budget).await;
+    }
+    if self.engine.advisory.held_cnt() > 0 {
+      let _ = self.engine.advisory.renew_all(budget).await;
+    }
+    Ok(())
+  }
+
+  /// Flushes staged cluster work and returns the backend to `idle`.
+  ///
+  /// Called on both the success and error paths so an early failure never
+  /// strands the session as `active` in `pg_stat_activity`.
+  async fn finish_execution(engine: &EngineCtx, session_pid: u32, budget: TimeoutBudget) {
+    if !engine.signal_li.borrow().is_empty() {
+      let _ = engine.flush_cancel_signal_li(budget).await;
+    }
+    engine.mark_session(session_pid, "idle", "");
+  }
+
+  /// Runs one portal after [`Self::begin_execution`] marked it active.
+  async fn execute_portal_inner<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    Box::pin(async move {
+      let started = Instant::now();
+      let budget = stricter(timeout, self.budget_at(started));
+      if self.txn_state == TransactionStatus::FailedTransaction {
+        return Err(failed_txn_diag());
+      }
+      // A cancel that arrived before the portal runs must win over both a
+      // fresh execution and a suspended-portal fetch.
+      if abort.is_aborted() {
+        let _ = self.abort_statement().await;
+        return Err(self.remote_cancel_diag());
+      }
+      self.sync_plugin_scope();
+      let need_run = self
+        .portal
+        .get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
+        .cache
+        .is_none();
+
+      if need_run {
+        let (
+          stmt_name,
+          trimmed_sql,
+          can_fast_exec,
+          cached_plan,
+          param_oid_li,
+          col_name_li,
+          col_ty_li,
+          param_fmt_li,
+          param_val_li,
+          result_fmt_li,
+        ) = {
+          let bound = self
+            .portal
+            .get(portal)
+            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+          let prepared = self
+            .prepared
+            .get(&bound.stmt)
+            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+          let epoch = self.engine.catalog_epoch();
+          let hit = prepared.cached_plan.as_ref().and_then(|cached| {
+            (cached.epoch == epoch
+              && cached.role_id == self.auth.role_id
+              && cached.bypass_rls == self.bypass_rls)
+              .then(|| Rc::clone(&cached.plan))
+          });
+          (
+            bound.stmt.clone(),
+            Rc::clone(&prepared.trimmed_sql),
+            prepared.can_fast_exec,
+            hit,
+            Rc::clone(&prepared.param_oid_li),
+            Rc::clone(&prepared.col_name_li),
+            Rc::clone(&prepared.col_ty_li),
+            bound.param_format_li.clone(),
+            bound.param_val_li.clone(),
+            bound.result_format_li.clone(),
+          )
+        };
+        if can_fast_exec {
+          if self.txn_state == TransactionStatus::FailedTransaction {
+            return Err(failed_txn_diag());
+          }
+          self.reset_output();
+          let catalog = self.catalog_snapshot(budget).await?;
+          let plan = match cached_plan {
+            Some(hit) => hit,
+            None => {
+              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+              let bound_plan = Rc::clone(&entry.plan);
+              let epoch = self.engine.catalog_epoch();
+              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                prepared.cached_plan = Some(CachedPlan {
+                  epoch,
+                  role_id: self.auth.role_id,
+                  bypass_rls: self.bypass_rls,
+                  plan: Rc::clone(&bound_plan),
+                });
+              }
+              bound_plan
+            }
+          };
+          let param_li = if !param_val_li.is_empty() {
+            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+          } else {
+            Vec::new()
+          };
+          let outcome = match self.cancel_token() {
+            Some(token) => {
+              match select(
+                Box::pin(self.run_plan(PlanRunArgs {
+                  sql: &trimmed_sql,
+                  plan,
+                  col_name_li: Some(col_name_li),
+                  col_ty_li: Some(col_ty_li),
+                  budget,
+                  abort,
+                  max_row: None,
+                  param_li,
+                  result_fmt_li: &result_fmt_li,
+                  catalog,
+                })),
+                token.aborted(),
+              )
+              .await
+              {
+                Either::Left(outcome) => outcome,
+                Either::Right(()) => {
+                  let _ = self.abort_statement().await;
+                  return Err(self.remote_cancel_diag());
+                }
+              }
+            }
+            None => {
+              Box::pin(self.run_plan(PlanRunArgs {
+                sql: &trimmed_sql,
+                plan,
+                col_name_li: Some(col_name_li),
+                col_ty_li: Some(col_ty_li),
+                budget,
+                abort,
+                max_row: None,
+                param_li,
+                result_fmt_li: &result_fmt_li,
+                catalog,
+              }))
+              .await
+            }
+          };
+          if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
+            let _ = self.abort_statement().await;
+          }
+          outcome?;
+        } else {
+          let catalog = self.catalog_snapshot(budget).await?;
+          let param_li = if !param_val_li.is_empty() {
+            match cached_plan {
+              Some(hit) => {
+                Self::decode_param_li(&hit, &param_oid_li, &param_fmt_li, &param_val_li)?
+              }
+              None => match self.bind_cached(&catalog, &trimmed_sql) {
+                Ok(entry) => {
+                  Self::decode_param_li(&entry.plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+                }
+                // Data-modifying CTEs bind only after their `RETURNING`
+                // columns are materialized, so the declared parameter types
+                // drive the initial decode.
+                Err(_) => Self::decode_param_li_oid(&param_oid_li, &param_fmt_li, &param_val_li)?,
+              },
+            }
+          } else {
+            Vec::new()
+          };
+          let result = match self.cancel_token() {
+            Some(token) => {
+              match select(
+                Box::pin(self.dispatch(DispatchReq {
+                  sql: &trimmed_sql,
+                  budget,
+                  abort,
+                  max_row: None,
+                  param_li,
+                  result_fmt_li: &result_fmt_li,
+                })),
+                token.aborted(),
+              )
+              .await
+              {
+                Either::Left(result) => result,
+                Either::Right(()) => {
+                  let _ = self.abort_statement().await;
+                  return Err(self.remote_cancel_diag());
+                }
+              }
+            }
+            None => {
+              Box::pin(self.dispatch(DispatchReq {
+                sql: &trimmed_sql,
+                budget,
+                abort,
+                max_row: None,
+                param_li,
+                result_fmt_li: &result_fmt_li,
+              }))
+              .await
+            }
+          };
+          result?;
+        }
+        let built = PortalCache {
+          col_name_li: take(&mut self.col_name_li),
+          col_ty_li: take(&mut self.col_ty_li),
+          col_fmt_li: take(&mut self.col_fmt_li),
+          row_li: take(&mut self.out_row_li),
+          flat_buf: take(&mut self.out_flat_buf),
+          flat_span_li: take(&mut self.out_flat_span_li),
+          flat_row_cnt: take(&mut self.out_flat_row_cnt),
+          flat_col_cnt: take(&mut self.out_flat_col_cnt),
+          tag: take(&mut self.out_tag),
+          copy_out: take(&mut self.out_copy),
+          copy_in: take(&mut self.out_copy_in),
+        };
+        if let Some(bound) = self.portal.get_mut(portal) {
+          bound.row_off = 0;
+          bound.cache = Some(built);
+        }
+      }
+
+      let (offset, total, end, suspended) = {
+        let bound = self
+          .portal
+          .get(portal)
+          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+        let Some(cache) = bound.cache.as_ref() else {
+          return Err(internal("portal cache is missing"));
+        };
+        let total = cache.row_cnt();
+        let offset = bound.row_off;
+        let limit = if max_row == 0 {
+          total
+        } else {
+          max_row as usize
+        };
+        let end = offset.saturating_add(limit).min(total);
+        (offset, total, end, end < total)
+      };
+      if let Some(bound) = self.portal.get_mut(portal) {
+        bound.row_off = end;
+      }
+      self.flush_usage();
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      if let Some(cache) = self
+        .portal
+        .get_mut(portal)
+        .and_then(|bound| bound.cache.as_mut())
+        && let Some(copy) = cache.copy_out.as_mut()
+      {
+        self.active_copy_out = take(&mut copy.chunk_li);
+      }
+      let bound = self
+        .portal
+        .get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+      let Some(cache) = bound.cache.as_ref() else {
+        return Err(internal("portal cache is missing"));
+      };
+      Ok(cache.to_output(offset.min(total), end, suspended))
+    })
+    .await
+  }
+
+  /// Runs the statement batch after [`Self::begin_execution`] marked it active.
+  async fn execute_simple_inner<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Vec<ExecOutput<'s>>> {
+    Box::pin(async move {
+      let stmt_li = split_statement(sql);
+      self.multi_out.clear();
+      self.multi_out.reserve(stmt_li.len().max(1));
+      for text in stmt_li {
+        self.reset_output();
+        if abort.is_aborted() || self.cancel_token().is_some_and(|token| token.is_aborted()) {
+          let _ = pinned(|| self.abort_statement()).await;
+          return Err(self.remote_cancel_diag());
+        }
+        let started = Instant::now();
+        let budget = stricter(timeout, self.budget_at(started));
+        let result = match self.cancel_token() {
+          Some(token) => {
+            match select(
+              Box::pin(self.dispatch(DispatchReq {
+                sql: text,
+                budget,
+                abort,
+                max_row: None,
+                param_li: Vec::new(),
+                result_fmt_li: &[],
+              })),
+              token.aborted(),
+            )
+            .await
+            {
+              Either::Left(result) => result,
+              Either::Right(()) => {
+                let _ = pinned(|| self.abort_statement()).await;
+                return Err(self.remote_cancel_diag());
+              }
+            }
+          }
+          None => {
+            Box::pin(self.dispatch(DispatchReq {
+              sql: text,
+              budget,
+              abort,
+              max_row: None,
+              param_li: Vec::new(),
+              result_fmt_li: &[],
+            }))
+            .await
+          }
+        };
+        result?;
+        let out = MultiOut {
+          col_name_li: take(&mut self.col_name_li),
+          col_ty_li: take(&mut self.col_ty_li),
+          col_fmt_li: take(&mut self.col_fmt_li),
+          row_li: take(&mut self.out_row_li),
+          flat_buf: take(&mut self.out_flat_buf),
+          flat_span_li: take(&mut self.out_flat_span_li),
+          flat_row_cnt: take(&mut self.out_flat_row_cnt),
+          flat_col_cnt: take(&mut self.out_flat_col_cnt),
+          tag: take(&mut self.out_tag),
+          copy_out: take(&mut self.out_copy),
+          copy_in: take(&mut self.out_copy_in),
+        };
+        self.multi_out.push(out);
+      }
+      self.flush_usage();
+      // Move COPY TO chunks into the streaming cursor before rendering the
+      // borrowed output headers.
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      for entry in &mut self.multi_out {
+        if let Some(copy) = entry.copy_out.as_mut() {
+          self.active_copy_out = take(&mut copy.chunk_li);
+          break;
+        }
+      }
+      Ok(
+        self
+          .multi_out
+          .iter()
+          .map(|out| out.to_output(0, out.row_cnt(), false))
+          .collect(),
+      )
+    })
+    .await
+  }
+
   /// Appends committed notifications to the durable `SYS_NOTIFY_LOG`.
   ///
   /// The log is written in its own auxiliary transaction so a cross-node
@@ -838,8 +1284,13 @@ impl EmbedSqlSession {
         ts,
         u64::try_from(seq).unwrap_or(0),
       );
+      let sender = NotifySender {
+        node_id: self.engine.node_id,
+        core_id: u32::try_from(self.engine.core_id.get()).unwrap_or(u32::MAX),
+        pid,
+      };
       if txn
-        .put(&key, &encode_notification(pid, notification))
+        .put(&key, &encode_notification_tagged(sender, notification))
         .is_err()
       {
         return;
@@ -872,7 +1323,12 @@ impl EmbedSqlSession {
         start_ts,
         u64::try_from(seq).unwrap_or(0),
       );
-      if let Err(err) = txn.put(&key, &encode_notification(pid, notification)) {
+      let sender = NotifySender {
+        node_id: self.engine.node_id,
+        core_id: u32::try_from(self.engine.core_id.get()).unwrap_or(u32::MAX),
+        pid,
+      };
+      if let Err(err) = txn.put(&key, &encode_notification_tagged(sender, notification)) {
         let _ = txn.rollback().await;
         if let Some(guard) = guard {
           guard.abort();
@@ -1255,7 +1711,7 @@ impl EmbedSqlSession {
           self
             .engine
             .tier2
-            .unlisten(self.tier2_id, None)
+            .unlisten(self.tier2_id, self.auth.tenant_id, self.auth.db_id, None)
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
           let _ = self
             .engine
@@ -1587,7 +2043,12 @@ impl EmbedSqlSession {
       self
         .engine
         .tier2
-        .listen(self.tier2_id, &channel)
+        .listen(
+          self.tier2_id,
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &channel,
+        )
         .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err))?;
       self.out_tag = String::from("LISTEN");
       return Ok(true);
@@ -1598,7 +2059,7 @@ impl EmbedSqlSession {
       self
         .engine
         .tier2
-        .unlisten(self.tier2_id, channel)
+        .unlisten(self.tier2_id, self.auth.tenant_id, self.auth.db_id, channel)
         .map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err))?;
       self.out_tag = String::from("UNLISTEN");
       return Ok(true);
@@ -1615,10 +2076,12 @@ impl EmbedSqlSession {
       if self.txn_state == TransactionStatus::Idle {
         let committed = self.notify_buf.commit();
         self.persist_notify_log(&committed).await;
-        self
-          .engine
-          .tier2
-          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
       }
       self.out_tag = String::from("NOTIFY");
       return Ok(true);
@@ -1713,28 +2176,32 @@ impl EmbedSqlSession {
       (Ok(scalar), host.txn_commit, host.txn_rollback)
     };
     if host_rollback {
-      self.release_xact_advisory().await;
       if let Some(rc) = self.txn.take() {
         let _ = rc.lock().await.rollback().await;
       }
+      self.release_xact_advisory().await;
       self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
     } else if host_commit || !explicit {
-      self.release_xact_advisory().await;
       if let Some(rc) = self.txn.take()
         && let Err(err) = self.commit_txn(rc, budget).await
       {
+        self.release_xact_advisory().await;
         self.gin_discard();
         return Err(store_error_diag(err));
       }
+      // Transaction-level locks are released only once the commit is durable.
+      self.release_xact_advisory().await;
       if host_commit {
         let committed = self.notify_buf.commit();
-        self
-          .engine
-          .tier2
-          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
         self.txn_start = None;
         self.txn_state = TransactionStatus::Idle;
       }
@@ -1768,6 +2235,7 @@ impl EmbedSqlSession {
           if let Some(txn_rc) = self.txn.take()
             && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
           {
+            self.release_xact_advisory().await;
             self.txn_state = TransactionStatus::Idle;
             return Err(store_error_diag(err));
           }
@@ -2086,19 +2554,13 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors close when their transaction ends.
     self.cursor.clear();
-    let _ = self
-      .engine
-      .advisory
-      .release_xact(
-        self.auth.tenant_id,
-        self.auth.db_id,
-        self.advisory_session(),
-      )
-      .await;
     if self.txn_state == TransactionStatus::FailedTransaction {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
+      // Transaction-level advisory locks are released only after the rollback
+      // completed, so a waiter never observes the lock before the abort.
+      self.release_xact_advisory().await;
       self.gin_discard();
       self.notify_buf.rollback();
       self.restore_local_guc();
@@ -2111,6 +2573,7 @@ impl EmbedSqlSession {
     if let Some(txn_rc) = self.txn.take()
       && let Err(err) = self.commit_txn(txn_rc, budget).await
     {
+      self.release_xact_advisory().await;
       self.gin_discard();
       self.notify_buf.rollback();
       self.restore_local_guc();
@@ -2119,14 +2582,19 @@ impl EmbedSqlSession {
       self.txn_state = TransactionStatus::Idle;
       return Err(store_error_diag(err));
     }
+    // The commit is durable before the transaction-level locks disappear, so
+    // a waiter that acquires them observes this transaction's writes.
+    self.release_xact_advisory().await;
     self.finish_plugin_txn(true, budget).await;
     self.restore_local_guc();
     self.txn_read_only = false;
     let committed = self.notify_buf.commit();
-    self
-      .engine
-      .tier2
-      .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+    self.engine.tier2.deliver_from(
+      u32::try_from(self.backend_pid()).unwrap_or(0),
+      self.auth.tenant_id,
+      self.auth.db_id,
+      &committed,
+    );
     self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("COMMIT");
     Ok(())
@@ -2136,20 +2604,14 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors close when their transaction ends.
     self.cursor.clear();
-    let _ = self
-      .engine
-      .advisory
-      .release_xact(
-        self.auth.tenant_id,
-        self.auth.db_id,
-        self.advisory_session(),
-      )
-      .await;
     let rollback_err = if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.err()
     } else {
       None
     };
+    // Release only after the rollback settled, so an aborted transaction never
+    // drops its locks before its writes are discarded.
+    self.release_xact_advisory().await;
     // A failed rollback must not leave staged mutations or session state for
     // the next statement, so reset everything before reporting the error.
     self.gin_discard();
@@ -3024,16 +3486,19 @@ impl EmbedSqlSession {
             if let Some(txn_rc) = self.txn.take()
               && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
             {
+              self.release_xact_advisory().await;
               self.gin_discard();
               self.notify_buf.rollback();
               return Err(store_error_diag(err));
             }
             self.release_xact_advisory().await;
             let committed = self.notify_buf.commit();
-            self
-              .engine
-              .tier2
-              .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+            self.engine.tier2.deliver_from(
+              u32::try_from(self.backend_pid()).unwrap_or(0),
+              self.auth.tenant_id,
+              self.auth.db_id,
+              &committed,
+            );
           }
           self.metric.record_request();
           self.metric.record_auto_id(auto_id_fetch_cnt);
@@ -3122,11 +3587,11 @@ impl EmbedSqlSession {
           if explicit {
             self.txn_state = TransactionStatus::FailedTransaction;
           } else {
-            self.release_xact_advisory().await;
             if let Some(txn_rc) = self.txn.take() {
               let mut guard = txn_rc.lock().await;
               let _ = pinned(|| guard.rollback()).await;
             }
+            self.release_xact_advisory().await;
             self.gin_discard();
             self.notify_buf.rollback();
             self.txn_start = None;
@@ -3155,15 +3620,20 @@ impl EmbedSqlSession {
   }
 
   async fn abort_statement(&mut self) -> PgResult<()> {
+    // A cancel delivered mid-statement has been consumed; arm a fresh source
+    // so a later statement is not immediately cancelled again.
+    self.rearm_session_cancel();
     let explicit = self.txn_state == TransactionStatus::InTransaction
       || self.txn_state == TransactionStatus::FailedTransaction;
     if explicit {
       self.txn_state = TransactionStatus::FailedTransaction;
     } else {
-      self.release_xact_advisory().await;
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
+      // Releasing after the rollback keeps an aborted statement from exposing
+      // its transaction-level locks before its writes are gone.
+      self.release_xact_advisory().await;
       self.gin_discard();
       self.notify_buf.rollback();
       self.txn_start = None;
@@ -3370,13 +3840,16 @@ impl EmbedSqlSession {
       match (&result, txn) {
         (Ok(()), Some(txn)) => {
           if let Err(err) = self.commit_txn(txn, budget).await {
+            self.release_xact_advisory().await;
             self.gin_discard();
             self.notify_buf.rollback();
             return Err(store_error_diag(err));
           }
+          self.release_xact_advisory().await;
         }
         (Err(_), Some(txn)) => {
           let _ = txn.lock().await.rollback().await;
+          self.release_xact_advisory().await;
           self.gin_discard();
           self.notify_buf.rollback();
         }
@@ -3608,6 +4081,11 @@ impl SqlSessionSpi for EmbedSqlSession {
       )
   }
 
+  fn is_terminated(&self) -> bool {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.session_terminated(pid)
+  }
+
   async fn execute_simple<'s>(
     &'s mut self,
     sql: &str,
@@ -3617,88 +4095,21 @@ impl SqlSessionSpi for EmbedSqlSession {
     Box::pin(async move {
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      let remote_cancel = self
-        .cancel
-        .as_mut()
-        .is_some_and(|cancel| cancel.take_cancelled(&self.engine, session_pid));
-      if remote_cancel || abort.is_aborted() {
+      if let Err(diag) = self.begin_execution(session_pid, sql, timeout).await {
         let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(diag);
+      }
+      if abort.is_aborted() {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
         return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
-      if let Some(kind) = timeout.expired_kind(Instant::now()) {
-        let _ = pinned(|| self.abort_statement()).await;
-        return Err(pg_error(kind.sqlstate(), kind.message()));
-      }
-      self.engine.mark_session(session_pid, "active", sql);
-      let lower = sql.to_ascii_lowercase();
-      if lower.contains("pg_stat_activity")
-        || lower.contains("pg_stat_replication")
-        || lower.contains("pg_cancel_backend")
-        || lower.contains("pg_terminate_backend")
-      {
-        let _ = self.engine.refresh_cluster_view(timeout).await;
-      }
-      if self.engine.advisory.held_cnt() > 0 {
-        let _ = self.engine.advisory.renew_all(timeout).await;
-      }
-      let stmt_li = split_statement(sql);
-      self.multi_out.clear();
-      self.multi_out.reserve(stmt_li.len().max(1));
-      for text in stmt_li {
-        self.reset_output();
-        if abort.is_aborted() {
-          let _ = pinned(|| self.abort_statement()).await;
-          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
-        }
-        let started = Instant::now();
-        let budget = stricter(timeout, self.budget_at(started));
-        Box::pin(self.dispatch(DispatchReq {
-          sql: text,
-          budget,
-          abort,
-          max_row: None,
-          param_li: Vec::new(),
-          result_fmt_li: &[],
-        }))
-        .await?;
-        let out = MultiOut {
-          col_name_li: take(&mut self.col_name_li),
-          col_ty_li: take(&mut self.col_ty_li),
-          col_fmt_li: take(&mut self.col_fmt_li),
-          row_li: take(&mut self.out_row_li),
-          flat_buf: take(&mut self.out_flat_buf),
-          flat_span_li: take(&mut self.out_flat_span_li),
-          flat_row_cnt: take(&mut self.out_flat_row_cnt),
-          flat_col_cnt: take(&mut self.out_flat_col_cnt),
-          tag: take(&mut self.out_tag),
-          copy_out: take(&mut self.out_copy),
-          copy_in: take(&mut self.out_copy_in),
-        };
-        self.multi_out.push(out);
-      }
-      self.flush_usage();
-      if !self.engine.signal_li.borrow().is_empty() {
-        let _ = self.engine.flush_cancel_signals(timeout).await;
-      }
-      self.engine.mark_session(session_pid, "idle", "");
-      // Move COPY TO chunks into the streaming cursor before rendering the
-      // borrowed output headers.
-      self.active_copy_out.clear();
-      self.copy_out_off = 0;
-      for entry in &mut self.multi_out {
-        if let Some(copy) = entry.copy_out.as_mut() {
-          self.active_copy_out = take(&mut copy.chunk_li);
-          break;
-        }
-      }
-      Ok(
-        self
-          .multi_out
-          .iter()
-          .map(|out| out.to_output(0, out.row_cnt(), false))
-          .collect(),
-      )
+      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort)).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
     })
     .await
   }
@@ -3724,6 +4135,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     if commit {
       if let Some(txn_rc) = self.txn.take() {
         if let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
+          self.release_xact_advisory().await;
           self.gin_discard();
           self.notify_buf.rollback();
           self.txn_start = None;
@@ -3731,10 +4143,12 @@ impl SqlSessionSpi for EmbedSqlSession {
           return Err(store_error_diag(err));
         }
         let committed = self.notify_buf.commit();
-        self
-          .engine
-          .tier2
-          .deliver_from(u32::try_from(self.backend_pid()).unwrap_or(0), &committed);
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
       }
     } else {
       if let Some(txn_rc) = self.txn.take() {
@@ -3985,202 +4399,25 @@ impl SqlSessionSpi for EmbedSqlSession {
     Box::pin(async move {
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      let sql_text = self.portal_sql_text(portal);
+      if let Err(diag) = self
+        .begin_execution(session_pid, sql_text.as_ref(), timeout)
+        .await
+      {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(diag);
+      }
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
-        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(self.remote_cancel_diag());
       }
-      if let Some(kind) = timeout.expired_kind(Instant::now()) {
-        let _ = pinned(|| self.abort_statement()).await;
-        return Err(pg_error(kind.sqlstate(), kind.message()));
-      }
-      let started = Instant::now();
-      let budget = stricter(timeout, self.budget_at(started));
-      if self.txn_state == TransactionStatus::FailedTransaction {
-        return Err(failed_txn_diag());
-      }
-      self.sync_plugin_scope();
-      let need_run = self
-        .portal
-        .get(portal)
-        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
-        .cache
-        .is_none();
-
-      if need_run {
-        let (
-          stmt_name,
-          trimmed_sql,
-          can_fast_exec,
-          cached_plan,
-          param_oid_li,
-          col_name_li,
-          col_ty_li,
-          param_fmt_li,
-          param_val_li,
-          result_fmt_li,
-        ) = {
-          let bound = self
-            .portal
-            .get(portal)
-            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-          let prepared = self
-            .prepared
-            .get(&bound.stmt)
-            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
-          let epoch = self.engine.catalog_epoch();
-          let hit = prepared.cached_plan.as_ref().and_then(|cached| {
-            (cached.epoch == epoch
-              && cached.role_id == self.auth.role_id
-              && cached.bypass_rls == self.bypass_rls)
-              .then(|| Rc::clone(&cached.plan))
-          });
-          (
-            bound.stmt.clone(),
-            Rc::clone(&prepared.trimmed_sql),
-            prepared.can_fast_exec,
-            hit,
-            Rc::clone(&prepared.param_oid_li),
-            Rc::clone(&prepared.col_name_li),
-            Rc::clone(&prepared.col_ty_li),
-            bound.param_format_li.clone(),
-            bound.param_val_li.clone(),
-            bound.result_format_li.clone(),
-          )
-        };
-        if can_fast_exec {
-          if self.txn_state == TransactionStatus::FailedTransaction {
-            return Err(failed_txn_diag());
-          }
-          self.reset_output();
-          let catalog = self.catalog_snapshot(budget).await?;
-          let plan = match cached_plan {
-            Some(hit) => hit,
-            None => {
-              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
-              let bound_plan = Rc::clone(&entry.plan);
-              let epoch = self.engine.catalog_epoch();
-              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-                prepared.cached_plan = Some(CachedPlan {
-                  epoch,
-                  role_id: self.auth.role_id,
-                  bypass_rls: self.bypass_rls,
-                  plan: Rc::clone(&bound_plan),
-                });
-              }
-              bound_plan
-            }
-          };
-          let param_li = if !param_val_li.is_empty() {
-            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
-          } else {
-            Vec::new()
-          };
-          let outcome = Box::pin(self.run_plan(PlanRunArgs {
-            sql: &trimmed_sql,
-            plan,
-            col_name_li: Some(col_name_li),
-            col_ty_li: Some(col_ty_li),
-            budget,
-            abort,
-            max_row: None,
-            param_li,
-            result_fmt_li: &result_fmt_li,
-            catalog,
-          }))
-          .await;
-          if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
-            let _ = self.abort_statement().await;
-          }
-          outcome?;
-        } else {
-          let catalog = self.catalog_snapshot(budget).await?;
-          let param_li = if !param_val_li.is_empty() {
-            match cached_plan {
-              Some(hit) => {
-                Self::decode_param_li(&hit, &param_oid_li, &param_fmt_li, &param_val_li)?
-              }
-              None => match self.bind_cached(&catalog, &trimmed_sql) {
-                Ok(entry) => {
-                  Self::decode_param_li(&entry.plan, &param_oid_li, &param_fmt_li, &param_val_li)?
-                }
-                // Data-modifying CTEs bind only after their `RETURNING`
-                // columns are materialized, so the declared parameter types
-                // drive the initial decode.
-                Err(_) => Self::decode_param_li_oid(&param_oid_li, &param_fmt_li, &param_val_li)?,
-              },
-            }
-          } else {
-            Vec::new()
-          };
-          Box::pin(self.dispatch(DispatchReq {
-            sql: &trimmed_sql,
-            budget,
-            abort,
-            max_row: None,
-            param_li,
-            result_fmt_li: &result_fmt_li,
-          }))
-          .await?;
-        }
-        let built = PortalCache {
-          col_name_li: take(&mut self.col_name_li),
-          col_ty_li: take(&mut self.col_ty_li),
-          col_fmt_li: take(&mut self.col_fmt_li),
-          row_li: take(&mut self.out_row_li),
-          flat_buf: take(&mut self.out_flat_buf),
-          flat_span_li: take(&mut self.out_flat_span_li),
-          flat_row_cnt: take(&mut self.out_flat_row_cnt),
-          flat_col_cnt: take(&mut self.out_flat_col_cnt),
-          tag: take(&mut self.out_tag),
-          copy_out: take(&mut self.out_copy),
-          copy_in: take(&mut self.out_copy_in),
-        };
-        if let Some(bound) = self.portal.get_mut(portal) {
-          bound.row_off = 0;
-          bound.cache = Some(built);
-        }
-      }
-
-      let (offset, total, end, suspended) = {
-        let bound = self
-          .portal
-          .get(portal)
-          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-        let Some(cache) = bound.cache.as_ref() else {
-          return Err(internal("portal cache is missing"));
-        };
-        let total = cache.row_cnt();
-        let offset = bound.row_off;
-        let limit = if max_row == 0 {
-          total
-        } else {
-          max_row as usize
-        };
-        let end = offset.saturating_add(limit).min(total);
-        (offset, total, end, end < total)
-      };
-      if let Some(bound) = self.portal.get_mut(portal) {
-        bound.row_off = end;
-      }
-      self.flush_usage();
-      self.active_copy_out.clear();
-      self.copy_out_off = 0;
-      if let Some(cache) = self
-        .portal
-        .get_mut(portal)
-        .and_then(|bound| bound.cache.as_mut())
-        && let Some(copy) = cache.copy_out.as_mut()
-      {
-        self.active_copy_out = take(&mut copy.chunk_li);
-      }
-      let bound = self
-        .portal
-        .get(portal)
-        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-      let Some(cache) = bound.cache.as_ref() else {
-        return Err(internal("portal cache is missing"));
-      };
-      Ok(cache.to_output(offset.min(total), end, suspended))
+      let result = Box::pin(self.execute_portal_inner(portal, max_row, timeout, abort)).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
     })
     .await
   }
@@ -4331,10 +4568,10 @@ impl SqlSessionSpi for EmbedSqlSession {
   async fn abort_and_rollback(&mut self) -> PgResult<()> {
     self.portal.clear();
     self.reset_output();
-    self.release_xact_advisory().await;
     if let Some(txn_rc) = self.txn.take() {
       let _ = txn_rc.lock().await.rollback().await;
     }
+    self.release_xact_advisory().await;
     // Rolled-back writes must never reach a later statement's GIN commit.
     self.gin_discard();
     self.notify_buf.rollback();

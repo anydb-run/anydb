@@ -17,9 +17,9 @@ use anydb_base::{
   TimeoutCeiling, Tso, UsageSlice, now_ms,
 };
 use anydb_catalog::{
-  Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
-  FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, TableExtList, TableMeta,
-  TenantMeta,
+  CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
+  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, TableExtList,
+  TableMeta, TenantMeta,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
@@ -30,6 +30,7 @@ use anydb_kv::{
   LocalRegionCache, MockCluster, MockTiKvClient, PdClient, TiKvClient, TiKvTransport, TsoBatcher,
   connect_transport, resolve_keyspace,
 };
+use anydb_pg_server::{is_local_pid, pid_core};
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };
@@ -1171,6 +1172,12 @@ type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, A
 pub struct EngineCtx {
   /// Node identifier stamped into usage messages.
   pub node_id: u32,
+  /// Worker core index of this engine inside its compute node.
+  ///
+  /// Sibling cores share `node_id` but differ here, so a cluster listener can
+  /// suppress only the echo of its own core while still delivering a notice
+  /// published on another core of the same node.
+  pub core_id: Cell<usize>,
   /// Catalog bound to this core's TiKV client.
   pub catalog: Rc<Catalog<KvBackend>>,
   /// Per-core auto-increment windows.
@@ -1237,6 +1244,13 @@ pub struct EngineCtx {
   pub activity_map: RefCell<HashMap<u32, SessionActivity>>,
   /// Local backends that a cross-node cancel signal can abort.
   pub(crate) cancel_map: RefCell<HashMap<u32, Rc<AbortSource>>>,
+  /// Reason of the latest cancel signal delivered to each local backend.
+  pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
+  /// Core count of the cancel hub that allocated this node's wire pids.
+  ///
+  /// Zero means sessions use the embedded pid layout instead of a server
+  /// allocator, so node ownership is decoded from the high bits.
+  pid_route_core_cnt: Cell<usize>,
   /// Sequence counters shared by every session of this core.
   pub sequence: Rc<RefCell<SequenceState>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
@@ -1309,6 +1323,7 @@ impl EngineCtx {
     let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), 1));
     Ok(Self {
       node_id: 1,
+      core_id: Cell::new(0),
       catalog,
       auto_id,
       sys_id,
@@ -1340,6 +1355,8 @@ impl EngineCtx {
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
       cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1418,6 +1435,7 @@ impl EngineCtx {
     let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
     let ctx = Self {
       node_id,
+      core_id: Cell::new(0),
       catalog,
       auto_id,
       sys_id,
@@ -1449,6 +1467,8 @@ impl EngineCtx {
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
       cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1477,6 +1497,7 @@ impl EngineCtx {
     let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
     Ok(Self {
       node_id,
+      core_id: Cell::new(0),
       catalog,
       auto_id: Rc::new(AutoIdCache::TiKv(
         BoundedAutoIdCache::new(
@@ -1520,6 +1541,8 @@ impl EngineCtx {
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
       cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1728,6 +1751,57 @@ impl EngineCtx {
     self.sequence_runtime().refill_pending(budget).await
   }
 
+  /// Records the cancel-hub width used by this node's server-allocated pids.
+  pub fn set_pid_route_core_cnt(&self, core_cnt: usize) {
+    self.pid_route_core_cnt.set(core_cnt);
+  }
+
+  /// Records the worker core index of this engine inside its compute node.
+  pub fn set_core_id(&self, core_id: usize) {
+    self.core_id.set(core_id);
+  }
+
+  /// Whether the wire `pid` was allocated by the server core `core`.
+  ///
+  /// Without cancel routing every embedded pid belongs to this core. With a
+  /// routed hub, the pid stores its owner in `pid % core_cnt`, so a listener
+  /// claims only the cancel rows of its own listener core.
+  pub(crate) fn owns_wire_pid(&self, core: usize, pid: u32) -> bool {
+    let core_cnt = self.pid_route_core_cnt.get();
+    if core_cnt <= 1 {
+      return true;
+    }
+    pid_core(core_cnt, pid)
+      .and_then(|owner| usize::try_from(owner).ok())
+      .is_some_and(|owner| owner == core)
+  }
+
+  /// Whether `pid` was allocated by a server of this compute node.
+  ///
+  /// Server pids embed the node id in the routed slot, while sessions opened
+  /// without a server use [`embedded_pid`] and carry the node id in the high
+  /// bits. Either layout lets a listener suppress its own node's echo even
+  /// after the sending backend disconnected.
+  pub(crate) fn owns_backend_pid(&self, pid: u32) -> bool {
+    if pid == 0 {
+      return false;
+    }
+    let core_cnt = self.pid_route_core_cnt.get();
+    if core_cnt == 0 {
+      return ((pid >> 16) & 0x7fff) == (self.node_id & 0x7fff);
+    }
+    is_local_pid(core_cnt, self.node_id, pid)
+  }
+
+  /// Cancel token of the local backend `pid`, when it is still registered.
+  pub(crate) fn session_cancel_token(&self, pid: u32) -> Option<AbortToken> {
+    self
+      .cancel_map
+      .borrow()
+      .get(&pid)
+      .map(|source| source.token())
+  }
+
   /// Builds the cluster advisory facade attached to one session's `SysContext`.
   pub(crate) fn advisory_remote(
     &self,
@@ -1736,7 +1810,8 @@ impl EngineCtx {
     session: u64,
     budget: TimeoutBudget,
   ) -> Rc<AdvisoryRemote> {
-    self.advisory.remote(tenant, db, session, budget)
+    let cancel = self.session_cancel_token(u32::try_from(session).unwrap_or(0));
+    self.advisory.remote(tenant, db, session, budget, cancel)
   }
 
   /// Builds the callback a system-function host uses to reserve sequence values.

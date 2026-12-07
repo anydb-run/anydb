@@ -89,23 +89,82 @@ pub fn idle_cancel_map() -> IdleCancelMap {
   Rc::new(RefCell::new(HashMap::default()))
 }
 
+/// Number of low bits of a wire pid that carry the compute node id.
+///
+/// Wire pids must stay positive 31-bit signed integers, so the remaining bits
+/// are shared by the core routing stride and the local allocation sequence.
+pub const PID_NODE_BITS: u32 = 10;
+/// Mask of the node-id bits inside a wire pid.
+pub const PID_NODE_MASK: u32 = (1 << PID_NODE_BITS) - 1;
+
+/// Sequential routing slot carried by one wire pid.
+///
+/// The slot is the value [`CancelHub::pid_for`] encodes, which keeps the core
+/// routing (`pid % core_cnt`) recoverable without the allocator state.
+#[must_use]
+pub fn pid_slot(core_cnt: usize, pid: u32) -> Option<u32> {
+  if pid == 0 || pid > i32::MAX as u32 {
+    return None;
+  }
+  let stride = u32::try_from(core_cnt.clamp(1, i32::MAX as usize)).unwrap_or(i32::MAX as u32);
+  let round_cnt = (i32::MAX as u32) / stride;
+  let core = pid % stride;
+  let slot = if core == 0 {
+    (pid / stride).checked_sub(1)?
+  } else {
+    (pid - core) / stride
+  };
+  (slot < round_cnt).then_some(slot)
+}
+
+/// Compute node id embedded in one wire pid, or `None` for an invalid pid.
+#[must_use]
+pub fn pid_node_id(core_cnt: usize, pid: u32) -> Option<u32> {
+  Some(pid_slot(core_cnt, pid)? & PID_NODE_MASK)
+}
+
+/// Listener core that owns one wire pid, or `None` for an invalid pid.
+///
+/// A pid allocated by a `core_cnt` hub is routed to `pid % core_cnt`, which is
+/// how a cross-core cancel listener recognises the rows of its own listener.
+#[must_use]
+pub fn pid_core(core_cnt: usize, pid: u32) -> Option<u32> {
+  if pid == 0 || pid > i32::MAX as u32 {
+    return None;
+  }
+  let stride = u32::try_from(core_cnt.clamp(1, i32::MAX as usize)).unwrap_or(i32::MAX as u32);
+  Some(pid % stride)
+}
+
+/// Whether `pid` was allocated by the compute node `node_id`.
+///
+/// Only the low [`PID_NODE_BITS`] bits of the node id fit the wire pid; the
+/// check compares exactly the bits the allocator embedded.
+#[must_use]
+pub fn is_local_pid(core_cnt: usize, node_id: u32, pid: u32) -> bool {
+  pid_node_id(core_cnt, pid).is_some_and(|node| node == node_id & PID_NODE_MASK)
+}
+
 /// Allocates backend process ids.
 #[derive(Debug, Clone)]
 pub struct PidAlloc {
   /// Core that owns every allocated pid.
   core: usize,
+  /// Compute node stamped into every allocated pid.
+  node_id: u32,
   /// Next allocation sequence.
   seq: u32,
 }
 
 impl PidAlloc {
-  /// Creates an allocator for `core`.
+  /// Creates an allocator for `core` on compute node `node_id`.
   #[inline]
-  pub fn new(core: usize) -> Self {
+  pub fn new(core: usize, node_id: u32) -> Self {
     // A random starting sequence keeps two server generations from issuing the
     // same pid to a client that reuses a cached `BackendKeyData`.
     Self {
       core,
+      node_id,
       seq: fastrand::u32(..),
     }
   }
@@ -120,16 +179,35 @@ impl PidAlloc {
     for _ in 0..1024 {
       let seq = self.seq;
       self.seq = self.seq.wrapping_add(1);
-      let pid = match hub {
-        Some(hub) if self.core < hub.core_cnt() => hub.pid_for(self.core, seq).max(1),
-        _ => (seq & 0x7fff_ffff).max(1),
-      };
+      let pid = self.pid_for(hub, seq);
       if !is_used(pid) {
         return pid;
       }
       last = pid;
     }
     last
+  }
+
+  /// Builds one routed pid carrying the node id and local sequence.
+  fn pid_for(&self, hub: Option<&CancelHub>, seq: u32) -> u32 {
+    let node = self.node_id & PID_NODE_MASK;
+    match hub {
+      Some(hub) if self.core < hub.core_cnt() => {
+        let stride = u32::try_from(hub.core_cnt()).unwrap_or(i32::MAX as u32);
+        let round_cnt = (i32::MAX as u32) / stride;
+        let local_max = (round_cnt >> PID_NODE_BITS).max(1);
+        let slot = ((seq % local_max) << PID_NODE_BITS) | node;
+        hub.pid_for(self.core, slot).max(1)
+      }
+      _ => {
+        // A standalone core has no router; mimic the one-core `pid_for`
+        // layout so ownership decoding stays consistent.
+        let round_cnt = i32::MAX as u32;
+        let local_max = (round_cnt >> PID_NODE_BITS).max(1);
+        let slot = ((seq % local_max) << PID_NODE_BITS) | node;
+        (slot + 1).min(i32::MAX as u32)
+      }
+    }
   }
 }
 
@@ -215,5 +293,63 @@ pub fn dispatch(req: &CancelReq, registry: &CancelRegistry, idle: &IdleCancelMap
     CancelMatch::Idle
   } else {
     CancelMatch::Miss
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn embeds_node_id_in_positive_31_bit_pids() {
+    let (hub, _port_li) = CancelHub::new(4);
+    for core in 0..4 {
+      let mut alloc = PidAlloc::new(core, 7);
+      for _ in 0..16 {
+        let pid = alloc.next(Some(&hub), |_| false);
+        assert!(pid > 0, "pid {pid} must be positive");
+        assert!(pid <= i32::MAX as u32, "pid {pid} must fit a signed int4");
+        assert_eq!(hub.owner_of(pid), core);
+        assert_eq!(pid_node_id(4, pid), Some(7));
+        assert!(is_local_pid(4, 7, pid));
+        assert!(!is_local_pid(4, 8, pid));
+      }
+    }
+  }
+
+  #[test]
+  fn nodes_allocate_disjoint_pid_spaces() {
+    let (hub, _port_li) = CancelHub::new(1);
+    let mut node_a = PidAlloc::new(0, 1);
+    let mut node_b = PidAlloc::new(0, 2);
+    let pid_a = node_a.next(Some(&hub), |_| false);
+    let pid_b = node_b.next(Some(&hub), |_| false);
+    assert_ne!(pid_a, pid_b);
+    assert!(is_local_pid(1, 1, pid_a));
+    assert!(!is_local_pid(1, 1, pid_b));
+    assert_eq!(hub.owner_of(pid_a), 0);
+    assert_eq!(hub.owner_of(pid_b), 0);
+  }
+
+  #[test]
+  fn allocates_without_a_hub() {
+    let mut alloc = PidAlloc::new(0, 5);
+    let pid = alloc.next(None, |_| false);
+    assert!(pid > 0 && pid <= i32::MAX as u32);
+    assert_eq!(pid_node_id(1, pid), Some(5));
+    assert!(is_local_pid(1, 5, pid));
+  }
+
+  #[test]
+  fn node_id_wraps_to_the_wire_field() {
+    assert_eq!(PID_NODE_MASK, 1023);
+    assert_eq!(pid_node_id(1, 0), None);
+    assert_eq!(pid_node_id(1, i32::MAX as u32 + 1), None);
+    let (hub, _port_li) = CancelHub::new(1);
+    let mut alloc = PidAlloc::new(0, 1025);
+    let pid = alloc.next(Some(&hub), |_| false);
+    assert_eq!(pid_node_id(1, pid), Some(1));
+    assert!(is_local_pid(1, 1, pid));
+    assert!(!is_local_pid(1, 2, pid));
   }
 }

@@ -8,9 +8,11 @@ use anydb::{
   cluster::{EmbedCancelListener, EmbedClusterHook, EmbedNotifyListener},
   own_output,
 };
-use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
-use anydb_catalog::repl_slot_key;
+use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms};
+use anydb_catalog::{AdvisoryKind, AdvisoryLockId, CancelReason, CancelSignal, repl_slot_key};
+use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_net::CancelRegistry;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_repl::SlotState;
@@ -144,7 +146,12 @@ fn advisory_leases_are_visible_across_nodes() -> TestResult {
       assert_eq!(node_a.advisory.held_cnt(), 1);
       let lease = node_a
         .catalog
-        .get_advisory_lock(tid.get(), did.get(), 42, TimeoutBudget::empty())
+        .get_advisory_lock(
+          tid.get(),
+          did.get(),
+          AdvisoryLockId::new(AdvisoryKind::Big, 42),
+          TimeoutBudget::empty(),
+        )
         .await?;
       assert_eq!(lease.map(|lock| lock.lock_id), Some(42));
 
@@ -156,7 +163,7 @@ fn advisory_leases_are_visible_across_nodes() -> TestResult {
       let out = exec(&mut sess_b, "SELECT pg_try_advisory_lock(42)").await?;
       assert_eq!(cell(&out, 0, 0), "t");
       exec(&mut sess_b, "SELECT pg_advisory_unlock_all()").await?;
-      assert_eq!(node_a.advisory.held_cnt(), 0);
+      assert_eq!(node_b.advisory.held_cnt(), 0);
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -176,8 +183,6 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
         .seed("can_t", "can_db", "can_u", TimeoutCeiling::default())
         .await?;
       assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
-      let tid = tenant.tenant_id;
-      let did = db.db_id;
       let mut auth = auth_lookup(tenant, db, role).identity.clone();
       auth.is_superuser = true;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -193,11 +198,13 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
       .await?;
       assert_eq!(cell(&out, 0, 0), "t");
 
+      // Node activity rows live in the system scope, so a broadcast to the
+      // node pid records its signal under `(0, 0)`.
       let signal = node_a
         .catalog
         .get_cancel_signal(
-          tid.get(),
-          did.get(),
+          0,
+          0,
           u32::try_from(target).unwrap_or(0),
           TimeoutBudget::empty(),
         )
@@ -210,6 +217,49 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
         .await
         .expect_err("target backend must observe the cancel");
       assert_eq!(err.sqlstate, "57014");
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn cross_node_terminate_marks_the_target_session() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let (tenant, db, role) = node_a
+        .seed("term_t", "term_db", "term_u", TimeoutCeiling::default())
+        .await?;
+      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      let tid = tenant.tenant_id;
+      let did = db.db_id;
+      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
+
+      // Pin the wire backend pid so the cross-node signal targets this
+      // session and its local cancel registration.
+      sess_b.set_backend_pid(4242);
+      let ts = node_a.tso.tso().await?;
+      let signal = CancelSignal {
+        origin_id: LeaseOwnerId::default(),
+        expire_ts_ms: tso_physical_ms(ts).saturating_add(30_000),
+        pid: 4242,
+        reason: CancelReason::Terminate,
+      };
+      node_a
+        .catalog
+        .put_cancel_signal(tid.get(), did.get(), 4242, &signal, TimeoutBudget::empty())
+        .await?;
+
+      let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
+      listener.poll().await?;
+      assert!(sess_b.is_terminated());
+      assert_eq!(listener.take_pid_li(), vec![4242]);
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -239,10 +289,10 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       let mut listener = EmbedNotifyListener::new(Rc::clone(&node_a));
       listener.poll().await?;
       let start = node_a.tso.tso().await?;
-      let mut raw = anydb_cdc::CdcPipeline::new(
+      let mut raw = CdcPipeline::new(
         node_a.cluster.clone(),
         node_a.keyspace.clone(),
-        anydb_cdc::PipelineCfg::new(anydb_base::EngineKind::Pg, anydb_base::Tso::new(start)),
+        PipelineCfg::new(EngineKind::Pg, Tso::new(start)),
       );
       raw.poll().await?;
       exec(&mut sess_b, "NOTIFY seal_chan, 'hello'").await?;
@@ -291,13 +341,153 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
 }
 
 #[test]
+fn notify_delivers_across_cores_of_one_node() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let mut core_a = EngineCtx::new_mock(&cfg)?;
+      core_a.node_id = 0x0000_002a;
+      core_a.set_core_id(0);
+      let core_a = Rc::new(core_a);
+      let mut core_b = core_a.clone_mock(&cfg)?;
+      // Sibling cores of one compute node share the node id but not the core.
+      core_b.node_id = 0x0000_002a;
+      core_b.set_core_id(1);
+      let core_b = Rc::new(core_b);
+      let (tenant, db, role) = core_a
+        .seed("core_t", "core_db", "core_u", TimeoutCeiling::default())
+        .await?;
+      assert!(core_b.reload_catalog(TimeoutBudget::empty()).await?);
+      let auth = auth_lookup(tenant, db, role).identity;
+      let mut listener_sess = EmbedSqlSession::new(Rc::clone(&core_b), auth.clone());
+      let mut sender = EmbedSqlSession::new(Rc::clone(&core_a), auth);
+
+      exec(&mut listener_sess, "LISTEN core_chan").await?;
+      let mut listener = EmbedNotifyListener::new(Rc::clone(&core_b));
+      listener.poll().await?;
+      exec(&mut sender, "NOTIFY core_chan, 'cross'").await?;
+      listener.poll().await?;
+      assert_eq!(
+        listener_sess.take_notification_li(),
+        vec![(String::from("core_chan"), String::from("cross"))],
+        "a notice published on another core of the same node must be delivered"
+      );
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn notify_ignores_low_pid_bit_collisions_between_full_node_ids() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let mut node_a = EngineCtx::new_mock(&cfg)?;
+      node_a.node_id = 0x0001_0001;
+      let node_a = Rc::new(node_a);
+      let mut node_b = node_a.clone_mock(&cfg)?;
+      // Both ids end in 0x001, the low ten bits the wire pid can carry.
+      node_b.node_id = 0x0002_0001;
+      let node_b = Rc::new(node_b);
+      let (tenant, db, role) = node_a
+        .seed("coll_t", "coll_db", "coll_u", TimeoutCeiling::default())
+        .await?;
+      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      let auth = auth_lookup(tenant, db, role).identity;
+      let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
+      let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
+
+      exec(&mut listener_sess, "LISTEN coll_chan").await?;
+      let mut listener = EmbedNotifyListener::new(Rc::clone(&node_b));
+      listener.poll().await?;
+      exec(&mut sender, "NOTIFY coll_chan, 'distinct'").await?;
+      listener.poll().await?;
+      assert_eq!(
+        listener_sess.take_notification_li(),
+        vec![(String::from("coll_chan"), String::from("distinct"))],
+        "truncating a node id to the low pid bits must not suppress the notice"
+      );
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
+      let node_b = Rc::new(node_a.clone_mock(&cfg)?);
+      let (tenant, db, role) = node_a
+        .seed("sib_t", "sib_db", "sib_u", TimeoutCeiling::default())
+        .await?;
+      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      let auth = auth_lookup(tenant, db, role).identity;
+      let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
+      let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
+
+      exec(&mut listener_sess, "LISTEN sib_chan").await?;
+      let mut primary = EmbedClusterHook::new(Rc::clone(&node_b));
+      let mut sibling = EmbedClusterHook::new(Rc::clone(&node_b)).without_notify();
+      let mut notify = primary.notify_listener().expect("primary notify listener");
+      assert!(
+        sibling.notify_listener().is_none(),
+        "a sibling listener of the same engine must not build a second CDC pipeline"
+      );
+      // Cancellation stays per listener, so a sibling still routes its own
+      // signals even without the notification pipeline.
+      assert!(primary.cancel_listener().is_some());
+      assert!(sibling.cancel_listener().is_some());
+
+      notify.poll().await?;
+      exec(&mut sender, "NOTIFY sib_chan, 'once'").await?;
+      notify.poll().await?;
+      assert_eq!(
+        listener_sess.take_notification_li(),
+        vec![(String::from("sib_chan"), String::from("once"))],
+        "one remote notice must reach the local listener exactly once"
+      );
+
+      // Both listeners of the engine share one registry, so a wake sent
+      // through either handle reaches a session accepted on the other one.
+      let registry = CancelRegistry::new().map_err(|err| err.to_string())?;
+      let first = registry.clone();
+      let second = registry.clone();
+      let first_token = first.register(4101, b"sibc");
+      let second_token = second.register(4102, b"sibc");
+      assert!(second.abort(4101));
+      assert!(first_token.is_aborted());
+      assert!(!second_token.is_aborted());
+      assert!(first.abort(4102));
+      assert!(second_token.is_aborted());
+      assert!(registry.contains(4101));
+      assert!(registry.contains(4102));
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
 fn cluster_hook_builds_both_listeners() {
   let rt = MockRuntime::new().expect("runtime");
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(EngineCtx::new_mock(&cfg).expect("engine"));
-    let mut hook = EmbedClusterHook::new(engine);
+    let mut hook = EmbedClusterHook::new(Rc::clone(&engine));
     assert!(hook.notify_listener().is_some());
     assert!(hook.cancel_listener().is_some());
+    let mut sibling = EmbedClusterHook::new(engine).without_notify();
+    assert!(sibling.notify_listener().is_none());
+    assert!(sibling.cancel_listener().is_some());
   }));
 }

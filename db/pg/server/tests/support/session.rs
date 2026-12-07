@@ -59,6 +59,8 @@ pub struct MockSession {
   last_abort: Option<AbortToken>,
   /// Wake handle that resolves `wait_notification` without a cancellation.
   pub notify: Option<Rc<Notify>>,
+  /// Report an administrator terminate once the last statement's token fires.
+  pub terminate_on_abort: bool,
   /// Notification frames waiting to be drained.
   pub notification_li: Vec<NotificationItem>,
   /// Optional observation sink shared with the test.
@@ -83,6 +85,7 @@ impl MockSession {
       portal_pos: HashMap::default(),
       last_abort: None,
       notify: None,
+      terminate_on_abort: false,
       notification_li: Vec::new(),
       probe: None,
     }
@@ -135,6 +138,10 @@ impl MockSession {
 impl SqlSessionSpi for MockSession {
   fn txn_status(&self) -> TransactionStatus {
     self.txn
+  }
+
+  fn is_terminated(&self) -> bool {
+    self.terminate_on_abort && self.last_abort.as_ref().is_some_and(AbortToken::is_aborted)
   }
 
   async fn execute_simple<'s>(

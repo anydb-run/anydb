@@ -420,11 +420,11 @@ impl<B: KvClient> Catalog<B> {
     &self,
     tenant_id: u64,
     db_id: u64,
-    lock_id: u64,
+    id: AdvisoryLockId,
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     let raw = self
-      .get_raw(&advisory_lock_key(tenant_id, db_id, lock_id), budget)
+      .get_raw(&advisory_lock_key(tenant_id, db_id, id), budget)
       .await?;
     raw.map(|raw| AdvisoryLock::decode(&raw)).transpose()
   }
@@ -439,11 +439,11 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     check_ttl(ttl_ms)?;
-    let lock_id = template.lock_id;
+    let id = template.id();
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(tenant_id, db_id, lock_id);
+    let key = advisory_lock_key(tenant_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let current = current_raw
       .as_deref()
@@ -458,7 +458,8 @@ impl<B: KvClient> Catalog<B> {
     let next = AdvisoryLock {
       owner_id,
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      lock_id,
+      kind: id.kind,
+      lock_id: id.value,
     };
     if !self
       .cas_put_raw(
@@ -485,11 +486,11 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     check_ttl(ttl_ms)?;
-    let lock_id = template.lock_id;
+    let id = template.id();
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(tenant_id, db_id, lock_id);
+    let key = advisory_lock_key(tenant_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw
       .as_deref()
@@ -525,12 +526,12 @@ impl<B: KvClient> Catalog<B> {
     &self,
     tenant_id: u64,
     db_id: u64,
-    lock_id: u64,
+    id: AdvisoryLockId,
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     let start_ts = self.backend.tso().await?;
-    let key = advisory_lock_key(tenant_id, db_id, lock_id);
+    let key = advisory_lock_key(tenant_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw
       .as_deref()

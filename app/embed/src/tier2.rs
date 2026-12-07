@@ -531,6 +531,11 @@ pub struct Tier2State {
   next_gin_inflight_token: Cell<u64>,
 }
 
+/// One `(tenant, database, channel)` listener key.
+type ListenKey = (TenantId, DatabaseId, Box<str>);
+/// Listener set of one session.
+type ListenSet = HashSet<ListenKey>;
+
 /// One commit whose GIN mutations are not applied yet.
 struct GinInflight {
   /// Registration token owned by the commit guard.
@@ -798,8 +803,8 @@ impl Tier2State {
 
 /// Notification state of one session.
 struct SessionTier2 {
-  /// Channels this session listens on.
-  listen: HashSet<Box<str>>,
+  /// Channels this session listens on, scoped by `(tenant, database)`.
+  listen: ListenSet,
   /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
   pending: Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)>,
   /// Event-driven wake handle observed by the session's notification waiter.
@@ -881,11 +886,17 @@ impl Tier2State {
   /// # Errors
   ///
   /// Rejects an empty or overlong channel name.
-  pub fn listen(&self, session: u64, channel: &str) -> Result<(), String> {
+  pub fn listen(
+    &self,
+    session: u64,
+    tenant: TenantId,
+    db: DatabaseId,
+    channel: &str,
+  ) -> Result<(), String> {
     Notification::validate_channel(channel).map_err(|err| err.to_string())?;
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
-    state.listen.insert(channel.into());
+    state.listen.insert((tenant, db, channel.into()));
     Ok(())
   }
 
@@ -894,28 +905,53 @@ impl Tier2State {
   /// # Errors
   ///
   /// Rejects an invalid channel name.
-  pub fn unlisten(&self, session: u64, channel: Option<&str>) -> Result<(), String> {
+  pub fn unlisten(
+    &self,
+    session: u64,
+    tenant: TenantId,
+    db: DatabaseId,
+    channel: Option<&str>,
+  ) -> Result<(), String> {
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
     match channel {
       Some(channel) => {
         Notification::validate_channel(channel).map_err(|err| err.to_string())?;
-        state.listen.remove(channel);
+        state.listen.remove(&(tenant, db, channel.into()));
       }
-      None => state.listen.clear(),
+      None => state
+        .listen
+        .retain(|(listen_tenant, listen_db, _)| *listen_tenant != tenant || *listen_db != db),
     }
     Ok(())
   }
 
-  /// Fans committed notifications raised by `pid` out to every listening session.
-  pub fn deliver_from(&self, pid: u32, notification_li: &[Notification]) {
+  /// Fans committed notifications of `(tenant, db)` out to matching listeners.
+  ///
+  /// A session listening on the same channel name in a different tenant or
+  /// database never receives the row.
+  pub fn deliver_from(
+    &self,
+    pid: u32,
+    tenant: TenantId,
+    db: DatabaseId,
+    notification_li: &[Notification],
+  ) {
     if notification_li.is_empty() {
       return;
     }
     let mut map = self.session_map.borrow_mut();
     for state in map.values_mut() {
       for notification in notification_li {
-        if state.listen.contains(notification.channel()) {
+        if state
+          .listen
+          .iter()
+          .any(|(listen_tenant, listen_db, listen_channel)| {
+            *listen_tenant == tenant
+              && *listen_db == db
+              && listen_channel.as_ref() == notification.channel()
+          })
+        {
           state.pending.push((
             pid,
             LocalHipStr::from(notification.channel().to_owned()),

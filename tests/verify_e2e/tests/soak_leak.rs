@@ -17,8 +17,8 @@ use std::{
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::Tier2State};
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TimeoutBudget, TimeoutCeiling,
+  DatabaseId, LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
@@ -298,10 +298,12 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let tier2 = Tier2State::new();
+    let tenant = TenantId::new(1);
+    let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {
       let session = tier2.new_session();
-      tier2.listen(session, "soak_chan")?;
-      tier2.unlisten(session, None)?;
+      tier2.listen(session, tenant, db, "soak_chan")?;
+      tier2.unlisten(session, tenant, db, None)?;
       if step % 7 == 0 {
         tier2.drop_session(session);
       }

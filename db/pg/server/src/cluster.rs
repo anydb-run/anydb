@@ -36,6 +36,15 @@ pub trait CancelListenerSpi {
   ///
   /// Returns the catalog read failure that ends the poll.
   fn poll(&mut self) -> impl Future<Output = Result<()>>;
+
+  /// Drains the local backend pids aborted by the latest [`Self::poll`].
+  ///
+  /// The server aborts its per-core [`CancelRegistry`](anydb_net::CancelRegistry)
+  /// for every returned pid, so a signal interrupts both an in-flight query
+  /// and a session parked on `LISTEN`.
+  fn take_pid_li(&mut self) -> Vec<u32> {
+    Vec::new()
+  }
 }
 
 /// Builds the optional node-level listeners of one server core.

@@ -2029,7 +2029,11 @@ fn make_leaf_fn(
           TableFunc::JsonbObjectKeys => {
             vec![jsonb_object_key_li(eval_arg_li.first().cloned())?]
           }
-          TableFunc::ExtSrf => unreachable!(),
+          TableFunc::ExtSrf => {
+            return Err(ExecError::Unsupported(
+              "extension set-returning function reached the builtin table-function path",
+            ));
+          }
         };
         let row_cnt = col_li.iter().map(Vec::len).max().unwrap_or(0);
         let col_cnt = (col_li.len() + usize::from(func.ordinality)).max(func.col_len as usize);

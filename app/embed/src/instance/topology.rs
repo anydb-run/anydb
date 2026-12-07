@@ -14,10 +14,10 @@ use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
 };
 use hio::{
-  CoreCtx, CoreState,
+  CoreCtx, CoreState, Either,
   chan::{MAsyncRx, MAsyncTx, TryRecvErr, mpmc},
   rt::PlatWake,
-  spawn_local,
+  select, spawn_local,
   time::{sleep, timeout},
   topo::{Placement, Topology, pin_verify, probe},
 };
@@ -28,6 +28,7 @@ use super::{
   advance_drain_queue, cdc,
 };
 use crate::{
+  advisory::ADVISORY_LOCK_TTL_MS,
   cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
   engine::{EngineCtx, RuntimeInvalidation},
@@ -117,6 +118,8 @@ struct SqlChannel<'a> {
   usage: &'a UsageSender,
   wake: &'a MAsyncTx<mpmc::Ring<WakePair>>,
   done: &'a DoneTx,
+  /// Shutdown receiver observed by the core's background advisory renewal.
+  stop: &'a StopRx,
 }
 
 /// Inputs of the dedicated Infra core.
@@ -255,6 +258,7 @@ where
           usage: usage_sender,
           wake: wake_tx,
           done: done_tx,
+          stop,
         };
         Box::pin(sql_core(cfg, plugin_set, &ctx, worker, &channel)).await
       };
@@ -325,6 +329,30 @@ where
     }
   };
   engine.set_usage_sink(channel.usage.sink());
+  {
+    let renew_engine = Rc::clone(&engine);
+    let renew_stop = channel.stop.clone();
+    spawn_local(async move {
+      loop {
+        match select(
+          sleep(Duration::from_millis(ADVISORY_LOCK_TTL_MS / 3)),
+          renew_stop.recv(),
+        )
+        .await
+        {
+          Either::Right(_) => break,
+          Either::Left(()) => {
+            if renew_engine.advisory.held_cnt() > 0 {
+              let _ = renew_engine
+                .advisory
+                .renew_all(TimeoutBudget::empty())
+                .await;
+            }
+          }
+        }
+      }
+    });
+  }
   let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
     Ok(Ok(endpoint)) => endpoint,
     Ok(Err(err)) => {
@@ -579,6 +607,9 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     }
     sleep(Duration::from_millis(10)).await;
   }
+  // A clean shutdown drops the node heartbeat immediately instead of leaving
+  // it to expire after the lease TTL.
+  let _ = engine.release_node_lease(TimeoutBudget::empty()).await;
   if let Some(feed) = cdc.as_mut() {
     feed.abort();
   }

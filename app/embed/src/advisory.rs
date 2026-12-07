@@ -17,13 +17,17 @@ use std::{
 };
 
 use anydb_base::{DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget};
-use anydb_catalog::{AdvisoryLock, Catalog, Error as CatalogError, Result as CatalogResult};
+use anydb_catalog::{
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error as CatalogError,
+  Result as CatalogResult,
+};
 use anydb_kv::KvBackend;
 use anydb_sysview::{
   AdvisoryCall, AdvisoryFuture, AdvisoryKey, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
-  Error as SysviewError,
+  Error as SysviewError, Result as SysviewResult,
 };
 use hio::time::sleep;
+use hio_sync::AbortToken;
 use ihash::HashMap;
 
 /// Lease lifetime granted to one advisory-lock owner.
@@ -31,8 +35,10 @@ pub(crate) const ADVISORY_LOCK_TTL_MS: u64 = 60_000;
 /// Interval between retries of a blocking advisory-lock acquisition.
 const ADVISORY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// `(tenant, database, lock)` identity of one advisory lease.
-type HeldKey = (u64, u64, u64);
+/// `(tenant, database, key space, lock)` identity of one advisory lease.
+type HeldKey = (u64, u64, AdvisoryKind, u64);
+/// One held lease and its owner session, used by the renewal sweep.
+type RenewScope = (u64, u64, AdvisoryKind, u64, u64);
 /// Held-lease table of one core.
 type HeldMap = HashMap<HeldKey, HeldLock>;
 /// One held lease and its acquisition counts.
@@ -46,6 +52,35 @@ pub(crate) struct LockScope {
   db: DatabaseId,
   /// Session requesting the key.
   session: u64,
+}
+
+/// Arguments of one acquisition attempt.
+struct AcquireArgs<'a> {
+  /// Requested advisory key.
+  key: AdvisoryKey,
+  /// Whether the acquisition belongs to the current transaction.
+  xact: bool,
+  /// Whether to wait for a conflicting owner instead of returning `Denied`.
+  blocking: bool,
+  /// Statement budget of the caller.
+  budget: TimeoutBudget,
+  /// Cancel token that interrupts a blocking wait.
+  cancel: Option<&'a AbortToken>,
+}
+
+/// Session and namespace context of one remote advisory facade.
+#[derive(Clone)]
+struct RemoteScope {
+  /// Tenant owning the keys.
+  tenant: TenantId,
+  /// Database owning the keys.
+  db: DatabaseId,
+  /// Session requesting the keys.
+  session: u64,
+  /// Statement budget of the session.
+  budget: TimeoutBudget,
+  /// Cancel token that interrupts a blocking wait.
+  cancel: Option<AbortToken>,
 }
 
 /// Acquisition counts of one advisory-lock lease held by one session.
@@ -94,7 +129,7 @@ impl AdvisoryCoordinator {
       let held_map = self.held_map.borrow();
       held_map
         .iter()
-        .filter(|((tenant_id, db_id, _), entry)| {
+        .filter(|((tenant_id, db_id, ..), entry)| {
           entry.session == session && *tenant_id == tenant.get() && *db_id == db.get()
         })
         .map(|(key, _)| *key)
@@ -116,10 +151,16 @@ impl AdvisoryCoordinator {
   /// Returns the first catalog lease-store failure.
   pub async fn flush_pending_release(&self, budget: TimeoutBudget) -> CatalogResult<()> {
     let pending_li: Vec<HeldEntry> = self.pending_release_li.borrow_mut().drain(..).collect();
-    for ((tenant, db, lock_id), entry) in pending_li {
+    for ((tenant, db, kind, lock_id), entry) in pending_li {
       self
         .catalog
-        .release_advisory_lock(tenant, db, lock_id, self.owner(entry.session), budget)
+        .release_advisory_lock(
+          tenant,
+          db,
+          AdvisoryLockId::new(kind, lock_id),
+          self.owner(entry.session),
+          budget,
+        )
         .await?;
     }
     Ok(())
@@ -141,20 +182,25 @@ impl AdvisoryCoordinator {
   /// # Errors
   ///
   /// Returns the catalog lease-store failure.
-  pub(crate) async fn acquire(
+  async fn acquire(
     &self,
     scope: LockScope,
-    key: AdvisoryKey,
-    xact: bool,
-    blocking: bool,
-    budget: TimeoutBudget,
-  ) -> CatalogResult<bool> {
+    args: AcquireArgs<'_>,
+  ) -> CatalogResult<AcquireOutcome> {
+    let AcquireArgs {
+      key,
+      xact,
+      blocking,
+      budget,
+      cancel,
+    } = args;
     self.flush_pending_release(TimeoutBudget::empty()).await?;
-    let lock_id = lock_id_of(key);
-    let held_key = (scope.tenant.get(), scope.db.get(), lock_id);
+    let (kind, lock_id) = lock_id_of(key);
+    let held_key = (scope.tenant.get(), scope.db.get(), kind, lock_id);
     let template = AdvisoryLock {
       owner_id: self.owner(scope.session),
       expire_ts_ms: 0,
+      kind,
       lock_id,
     };
     loop {
@@ -188,10 +234,13 @@ impl AdvisoryCoordinator {
         } else {
           entry.session_cnt = entry.session_cnt.saturating_add(1);
         }
-        return Ok(true);
+        return Ok(AcquireOutcome::Granted);
+      }
+      if cancel.is_some_and(AbortToken::is_aborted) {
+        return Ok(AcquireOutcome::Cancelled);
       }
       if !blocking || budget.expired_kind(Instant::now()).is_some() {
-        return Ok(false);
+        return Ok(AcquireOutcome::Denied);
       }
       sleep(ADVISORY_POLL_INTERVAL).await;
     }
@@ -210,8 +259,8 @@ impl AdvisoryCoordinator {
     key: AdvisoryKey,
   ) -> CatalogResult<bool> {
     self.flush_pending_release(TimeoutBudget::empty()).await?;
-    let lock_id = lock_id_of(key);
-    let scope = (tenant.get(), db.get(), lock_id);
+    let (kind, lock_id) = lock_id_of(key);
+    let scope = (tenant.get(), db.get(), kind, lock_id);
     let Some(mut entry) = self.held_map.borrow_mut().get(&scope).copied() else {
       return Ok(false);
     };
@@ -278,17 +327,18 @@ impl AdvisoryCoordinator {
   /// Returns the catalog lease-store failure.
   pub async fn renew_all(&self, budget: TimeoutBudget) -> CatalogResult<()> {
     self.flush_pending_release(TimeoutBudget::empty()).await?;
-    let scope_li: Vec<(u64, u64, u64, u64)> = {
+    let scope_li: Vec<RenewScope> = {
       let held_map = self.held_map.borrow();
       held_map
         .iter()
-        .map(|((tenant, db, lock_id), entry)| (*tenant, *db, *lock_id, entry.session))
+        .map(|((tenant, db, kind, lock_id), entry)| (*tenant, *db, *kind, *lock_id, entry.session))
         .collect()
     };
-    for (tenant, db, lock_id, session) in scope_li {
+    for (tenant, db, kind, lock_id, session) in scope_li {
       let template = AdvisoryLock {
         owner_id: self.owner(session),
         expire_ts_ms: 0,
+        kind,
         lock_id,
       };
       if self
@@ -297,7 +347,10 @@ impl AdvisoryCoordinator {
         .await?
         .is_none()
       {
-        self.held_map.borrow_mut().remove(&(tenant, db, lock_id));
+        self
+          .held_map
+          .borrow_mut()
+          .remove(&(tenant, db, kind, lock_id));
       }
     }
     Ok(())
@@ -314,7 +367,7 @@ impl AdvisoryCoordinator {
       .held_map
       .borrow()
       .iter()
-      .any(|((tenant_id, db_id, _), entry)| {
+      .any(|((tenant_id, db_id, ..), entry)| {
         *tenant_id == tenant.get() && *db_id == db.get() && entry.session == session
       })
   }
@@ -326,55 +379,66 @@ impl AdvisoryCoordinator {
     db: DatabaseId,
     session: u64,
     budget: TimeoutBudget,
+    cancel: Option<AbortToken>,
   ) -> Rc<AdvisoryRemote> {
     let this = Rc::clone(self);
+    let context = RemoteScope {
+      tenant,
+      db,
+      session,
+      budget,
+      cancel,
+    };
     let call = AdvisoryCall::new(Rc::new(move |op| {
       let this = Rc::clone(&this);
-      Box::pin(async move { this.run(tenant, db, session, op, budget).await }) as AdvisoryFuture
+      let context = context.clone();
+      Box::pin(async move { this.run(&context, op).await }) as AdvisoryFuture
     }));
     Rc::new(AdvisoryRemote::new(call))
   }
 
   /// Dispatches one parked request against the catalog lease store.
-  async fn run(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    session: u64,
-    op: AdvisoryOp,
-    budget: TimeoutBudget,
-  ) -> anydb_sysview::Result<AdvisoryReply> {
+  async fn run(&self, scope: &RemoteScope, op: AdvisoryOp) -> SysviewResult<AdvisoryReply> {
     match op {
       AdvisoryOp::Acquire {
         key,
         xact,
         blocking,
       } => {
-        let scope = LockScope {
-          tenant,
-          db,
-          session,
+        let lock_scope = LockScope {
+          tenant: scope.tenant,
+          db: scope.db,
+          session: scope.session,
         };
-        let granted = self
-          .acquire(scope, key, xact, blocking, budget)
+        match self
+          .acquire(
+            lock_scope,
+            AcquireArgs {
+              key,
+              xact,
+              blocking,
+              budget: scope.budget,
+              cancel: scope.cancel.as_ref(),
+            },
+          )
           .await
-          .map_err(SysviewError::Catalog)?;
-        Ok(if granted {
-          AdvisoryReply::Granted
-        } else {
-          AdvisoryReply::Denied
-        })
+          .map_err(SysviewError::Catalog)?
+        {
+          AcquireOutcome::Granted => Ok(AdvisoryReply::Granted),
+          AcquireOutcome::Denied => Ok(AdvisoryReply::Denied),
+          AcquireOutcome::Cancelled => Err(SysviewError::Cancelled),
+        }
       }
       AdvisoryOp::Unlock { key } => {
         let released = self
-          .release(tenant, db, session, key)
+          .release(scope.tenant, scope.db, scope.session, key)
           .await
           .map_err(SysviewError::Catalog)?;
         Ok(AdvisoryReply::Unlocked(released))
       }
       AdvisoryOp::UnlockAll => {
         self
-          .release_session(tenant, db, session)
+          .release_session(scope.tenant, scope.db, scope.session)
           .await
           .map_err(SysviewError::Catalog)?;
         Ok(AdvisoryReply::Unlocked(true))
@@ -399,7 +463,7 @@ impl AdvisoryCoordinator {
         .map(|(key, entry)| (*key, *entry))
         .collect()
     };
-    for ((tenant_id, db_id, lock_id), mut entry) in affected_li {
+    for ((tenant_id, db_id, kind, lock_id), mut entry) in affected_li {
       if tenant_id != tenant.get() || db_id != db.get() {
         continue;
       }
@@ -412,7 +476,7 @@ impl AdvisoryCoordinator {
         }
       }
       self
-        .commit_count(tenant, db, (tenant_id, db_id, lock_id), entry)
+        .commit_count(tenant, db, (tenant_id, db_id, kind, lock_id), entry)
         .await?;
     }
     Ok(())
@@ -426,14 +490,14 @@ impl AdvisoryCoordinator {
     scope: HeldKey,
     entry: HeldLock,
   ) -> CatalogResult<()> {
-    let (_, _, lock_id) = scope;
+    let (_, _, kind, lock_id) = scope;
     if entry.is_empty() {
       self
         .catalog
         .release_advisory_lock(
           tenant.get(),
           db.get(),
-          lock_id,
+          AdvisoryLockId::new(kind, lock_id),
           self.owner(entry.session),
           TimeoutBudget::empty(),
         )
@@ -444,6 +508,7 @@ impl AdvisoryCoordinator {
     let template = AdvisoryLock {
       owner_id: self.owner(entry.session),
       expire_ts_ms: 0,
+      kind,
       lock_id,
     };
     // Renew instead of leaving the shortened lease to expire while the session
@@ -467,6 +532,17 @@ impl AdvisoryCoordinator {
   }
 }
 
+/// Outcome of one blocking or non-blocking acquisition attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquireOutcome {
+  /// The lease is now held by the requesting session.
+  Granted,
+  /// Another owner holds the lease and the caller did not block.
+  Denied,
+  /// The owning session was cancelled while waiting.
+  Cancelled,
+}
+
 /// Acquisition classes released at one transaction or session boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseScope {
@@ -478,11 +554,46 @@ enum ReleaseScope {
   All,
 }
 
-/// Stable 64-bit identity of one advisory key.
+/// Key space and raw 64-bit identity of one advisory key.
+///
+/// The discriminant keeps one-argument `bigint` keys and two-argument `int4`
+/// keys apart even when their 64-bit encodings are identical; the pair
+/// `(1, 2)` and the `bigint` `0x0000_0001_0000_0002` therefore never share a
+/// lease.
 #[inline]
-fn lock_id_of(key: AdvisoryKey) -> u64 {
+fn lock_id_of(key: AdvisoryKey) -> (AdvisoryKind, u64) {
   match key {
-    AdvisoryKey::Big(value) => value as u64,
-    AdvisoryKey::Pair(left, right) => (u64::from(left as u32) << 32) | u64::from(right as u32),
+    AdvisoryKey::Big(value) => (AdvisoryKind::Big, value as u64),
+    AdvisoryKey::Pair(left, right) => (
+      AdvisoryKind::Pair,
+      (u64::from(left as u32) << 32) | u64::from(right as u32),
+    ),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn big_and_pair_key_spaces_do_not_collide() {
+    let raw = 0x0000_0001_0000_0002_u64;
+    let big = lock_id_of(AdvisoryKey::Big(raw as i64));
+    let pair = lock_id_of(AdvisoryKey::Pair(1, 2));
+    assert_eq!(big, (AdvisoryKind::Big, raw));
+    assert_eq!(pair, (AdvisoryKind::Pair, raw));
+    assert_ne!(big, pair);
+  }
+
+  #[test]
+  fn identical_raw_values_stay_in_their_own_space() {
+    assert_ne!(
+      lock_id_of(AdvisoryKey::Big(-1)),
+      lock_id_of(AdvisoryKey::Pair(-1, -1))
+    );
+    assert_ne!(
+      lock_id_of(AdvisoryKey::Big(0)),
+      lock_id_of(AdvisoryKey::Pair(0, 0))
+    );
   }
 }

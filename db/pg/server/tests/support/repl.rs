@@ -96,6 +96,28 @@ impl SessionOpenSpi for MockOpen {
   }
 }
 
+/// Opens a mock executor that reports an administrator terminate after a cancel.
+pub struct TerminateOpen;
+
+impl SessionOpenSpi for TerminateOpen {
+  type Session = MockSession;
+  type Repl = MockRepl;
+
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
+    let mut session = MockSession::new();
+    session.terminate_on_abort = true;
+    Ok(session)
+  }
+
+  async fn open_repl(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
+    Ok(MockRepl)
+  }
+}
+
 /// Opens the mock executor and a replication handler gated by a shared flag.
 ///
 /// The gate lets a test prove that `CopyBothResponse` was flushed before the

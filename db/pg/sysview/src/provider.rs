@@ -169,17 +169,26 @@ impl SysViewHostSpi for PgSysViewProvider {
     if let Some(state) = &self.ctx.sequence {
       state.borrow_mut().begin_eval();
     }
+    if let Some(remote) = &self.ctx.advisory_remote {
+      remote.reset_eval();
+    }
   }
 
   fn reset_eval_cursor(&self) {
     if let Some(state) = &self.ctx.sequence {
       state.borrow_mut().reset_eval_cursor();
     }
+    if let Some(remote) = &self.ctx.advisory_remote {
+      remote.reset_cursor();
+    }
   }
 
   fn finish_eval(&self) {
     if let Some(state) = &self.ctx.sequence {
       state.borrow_mut().finish_eval();
+    }
+    if let Some(remote) = &self.ctx.advisory_remote {
+      remote.reset_eval();
     }
   }
 }

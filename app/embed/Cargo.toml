@@ -290,3 +290,8 @@ path = "tests/config_test.rs"
 name = "cluster_seal_test"
 path = "tests/cluster_seal_test.rs"
 required-features = ["pg"]
+
+[[test]]
+name = "cluster_advisory_test"
+path = "tests/cluster_advisory_test.rs"
+required-features = ["pg"]

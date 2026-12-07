@@ -5,7 +5,7 @@ mod session;
 mod topology;
 
 use core::{cell::RefCell, mem::take};
-use std::{path::PathBuf, rc::Rc};
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, RoleMeta, TenantMeta};
@@ -20,8 +20,10 @@ use anydb_plugin_spi::PluginSet;
 use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};
 use cdc::CdcFeed;
 use hio::{
-  IoResult, RemoteWake,
+  Either, IoResult, RemoteWake,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, mpmc, mpsc},
+  select, spawn_local,
+  time::sleep,
   topo::{Placement, Topology, pin_verify, probe},
 };
 use hio_sync::{AbortSource, AbortToken};
@@ -35,6 +37,7 @@ pub use topology::{
 };
 
 use crate::{
+  advisory::ADVISORY_LOCK_TTL_MS,
   auth::{PgTenantAuth, auth_diag, session_identity},
   cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
@@ -158,6 +161,8 @@ pub struct AnyDbInstance {
   usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Cancellation source bounding each usage flush.
   usage_abort: AbortSource,
+  /// Cancellation source stopping the background advisory-lease renewal.
+  advisory_abort: AbortSource,
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Catalog CDC feed of the Infra core.
@@ -348,6 +353,33 @@ impl AnyDbInstance {
     let usage_store = engine.usage_store();
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
     let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
+    // Advisory leases outlive individual statements, so this core renews them
+    // on the engine lifecycle instead of only at statement boundaries.
+    let advisory_abort = AbortSource::new();
+    {
+      let renew_engine = Rc::clone(&engine);
+      let renew_token = advisory_abort.token();
+      spawn_local(async move {
+        loop {
+          match select(
+            sleep(Duration::from_millis(ADVISORY_LOCK_TTL_MS / 3)),
+            renew_token.aborted(),
+          )
+          .await
+          {
+            Either::Right(()) => break,
+            Either::Left(()) => {
+              if renew_engine.advisory.held_cnt() > 0 {
+                let _ = renew_engine
+                  .advisory
+                  .renew_all(TimeoutBudget::empty())
+                  .await;
+              }
+            }
+          }
+        }
+      });
+    }
     Ok(Self {
       cfg,
       core_li,
@@ -363,6 +395,7 @@ impl AnyDbInstance {
       usage_store,
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       usage_abort: AbortSource::new(),
+      advisory_abort,
       control_tx,
       control_rx,
       cdc,
@@ -661,11 +694,15 @@ impl AnyDbInstance {
     }
     let _ = self.flush_usage_store().await?;
     self.usage_abort.abort();
+    self.advisory_abort.abort();
     if let Some(feed) = self.cdc.as_mut() {
       feed.abort();
     }
     let _ = self.drain_worker_req();
     self.engine.stop_all_subscription();
+    // A clean shutdown removes this node from `pg_stat_activity` immediately
+    // instead of waiting for the lease TTL.
+    let _ = self.engine.release_node_lease(TimeoutBudget::empty()).await;
     self.shutdown = true;
     Ok(())
   }
@@ -751,6 +788,7 @@ impl AnyDbInstance {
 impl Drop for AnyDbInstance {
   fn drop(&mut self) {
     self.usage_abort.abort();
+    self.advisory_abort.abort();
     if let Some(feed) = self.cdc.as_mut() {
       feed.abort();
     }

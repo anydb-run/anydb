@@ -4,7 +4,7 @@ use core::result::Result as CoreResult;
 
 use anydb_base::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 
@@ -37,6 +37,9 @@ pub enum Error {
   /// A distributed sequence has no pre-allocated value yet.
   #[error("distributed sequence refill is required")]
   SequenceRefill,
+  /// The owning session was cancelled while waiting for a catalog resource.
+  #[error("canceling statement")]
+  Cancelled,
   /// A shared `EXPLAIN` or writer failure.
   #[error(transparent)]
   Gen(#[from] anydb_gen::Error),
@@ -59,6 +62,7 @@ impl Error {
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SequenceRefill => anydb_base::SQLSTATE_INTERNAL_ERROR,
+      Self::Cancelled => SQLSTATE_QUERY_CANCELED,
       Self::Gen(err) => err.sqlstate(),
       Self::PgGen(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),

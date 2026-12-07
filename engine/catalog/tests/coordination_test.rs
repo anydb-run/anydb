@@ -7,12 +7,12 @@ use anydb_base::{
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
-  AdvisoryLock, CancelReason, CancelSignal, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta,
-  DatabaseMeta, DdlLease, FIRST_USER_OID, MetaKind, MetaObject, NodeLease, PgTableExt,
-  ReplicaIdentity, SchemaDiff, SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList,
-  TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key, oid_key, policy_key, pub_key,
-  repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key,
-  trigger_key, view_key,
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelReason, CancelSignal, Catalog, CatalogCache,
+  CatalogInvalidation, ColumnMeta, DatabaseMeta, DdlLease, FIRST_USER_OID, MetaKind, MetaObject,
+  NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff, SchemaDiffKind, SchemaVer, SubLease,
+  TableExt, TableExtList, TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key, oid_key,
+  policy_key, pub_key, repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key,
+  schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -359,6 +359,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
         AdvisoryLock {
           owner_id: owner,
           expire_ts_ms: 0,
+          kind: AdvisoryKind::Big,
           lock_id: 77,
         },
         60_000,
@@ -369,13 +370,24 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     assert_eq!(advisory.lock_id, 77);
     assert_eq!(
       catalog
-        .get_advisory_lock(1, 2, 77, TimeoutBudget::empty())
+        .get_advisory_lock(
+          1,
+          2,
+          AdvisoryLockId::new(AdvisoryKind::Big, 77),
+          TimeoutBudget::empty()
+        )
         .await?,
       Some(advisory)
     );
     assert!(
       catalog
-        .release_advisory_lock(1, 2, 77, owner, TimeoutBudget::empty())
+        .release_advisory_lock(
+          1,
+          2,
+          AdvisoryLockId::new(AdvisoryKind::Big, 77),
+          owner,
+          TimeoutBudget::empty()
+        )
         .await?
     );
 

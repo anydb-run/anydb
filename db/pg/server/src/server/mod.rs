@@ -27,9 +27,9 @@ use anydb_pg_proto::{
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  Either, select,
+  Either, select, spawn_local,
   sync::{AbortSource, AbortToken, Mutex},
-  time::timeout,
+  time::{sleep, timeout},
 };
 use ihash::HashMap;
 
@@ -38,7 +38,7 @@ use crate::{
   cancel::{
     self, CancelCfg, CancelMatch, IdleCancelMap, PidAlloc, idle_cancel_map, register_active,
   },
-  cluster::{ClusterHookSpi, NoClusterHook},
+  cluster::{CancelListenerSpi, ClusterHookSpi, NoClusterHook, NotifyListenerSpi},
   encode,
   error::{Error, Result},
   guc::{GUC_OFF, GucState, ON_CONFLICT_DEFER_AUTOID},
@@ -131,6 +131,8 @@ const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 const MIN_FRAME_LEN: usize = 4;
 /// Bounded time allowed to write a rejection diagnostic to a slow peer.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval between node-level listener polls.
+const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
@@ -139,6 +141,8 @@ type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
 pub struct Server<S, R, A, H = NoClusterHook> {
   /// Listener and session policy.
   cfg: ServerCfg,
+  /// Compute node id stamped into wire backend pids.
+  node_id: u32,
   /// Login metadata resolver shared by every handshake of this core.
   auth: A,
   /// Cancel router and inbox.
@@ -172,15 +176,17 @@ where
   /// Creates a server on the calling core with no cluster listeners.
   pub fn new(cfg: ServerCfg, auth: A, cancel: Option<CancelCfg>) -> Result<Self> {
     let core = cancel.as_ref().map_or(0, |cancel| cancel.core);
+    let node_id = cfg.node_id;
     let registry =
       CancelRegistry::new().map_err(|_| Error::State("operating-system CSPRNG unavailable"))?;
     Ok(Self {
       cfg,
+      node_id,
       auth,
       cancel,
       registry,
       idle_cancel: idle_cancel_map(),
-      pid: RefCell::new(PidAlloc::new(core)),
+      pid: RefCell::new(PidAlloc::new(core, node_id)),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
       id_pid: Rc::new(RefCell::new(HashMap::default())),
       stat: CoreStat::new(),
@@ -209,6 +215,7 @@ where
   {
     let Self {
       cfg,
+      node_id,
       auth,
       cancel,
       registry,
@@ -223,6 +230,7 @@ where
     } = self;
     Server {
       cfg,
+      node_id,
       auth,
       cancel,
       registry,
@@ -237,6 +245,25 @@ where
     }
   }
 
+  /// Shares one cancel registry across sibling listeners of the same core.
+  ///
+  /// Plain TCP, TLS TCP and the Unix socket of one worker core run on one
+  /// engine. Sharing the registry lets a cancel row consumed by any of their
+  /// listeners wake a session registered by another, and keeps their wire pid
+  /// spaces disjoint.
+  #[must_use]
+  pub fn with_cancel_registry(mut self, registry: CancelRegistry) -> Self {
+    self.registry = registry;
+    self
+  }
+
+  /// Cancel registry shared with the sibling listeners of this core.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn cancel_registry(&self) -> CancelRegistry {
+    self.registry.clone()
+  }
+
   /// Builds the node-level notification listener, or `None` when unwired.
   pub fn build_notify_listener(&mut self) -> Option<H::Notify> {
     self.cluster.notify_listener()
@@ -245,6 +272,12 @@ where
   /// Builds the cross-node cancel-signal listener, or `None` when unwired.
   pub fn build_cancel_listener(&mut self) -> Option<H::Cancel> {
     self.cluster.cancel_listener()
+  }
+
+  /// Compute node id stamped into every wire backend pid.
+  #[inline]
+  pub const fn node_id(&self) -> u32 {
+    self.node_id
   }
 
   /// Number of connections currently parked in the idle set.
@@ -260,10 +293,12 @@ where
   }
 
   /// Serves accepted connections until shutdown.
-  pub async fn run<O>(self, listener: Listener, stop: Shutdown, open: O) -> Result<()>
+  pub async fn run<O>(mut self, listener: Listener, stop: Shutdown, open: O) -> Result<()>
   where
     O: SessionOpenSpi<Session = S, Repl = R> + 'static,
   {
+    let notify_listener = self.build_notify_listener();
+    let cancel_listener = self.build_cancel_listener();
     let (net_listener, net_cfg) = listener.into_raw();
     let cancel_port = self.cancel.as_ref().map(|cancel| cancel.port.clone());
     let stat = self.stat.clone();
@@ -274,6 +309,7 @@ where
       idle_batch: self.cfg.idle_batch,
       shutdown_grace: self.cfg.shutdown_grace,
     };
+    let listener_stop = stop.clone();
     let server = Rc::new(self);
     let handler = PgHandler {
       server: Rc::clone(&server),
@@ -289,6 +325,8 @@ where
       core = core.with_cancel(port);
     }
     core = core.with_stat(stat);
+    spawn_notify_listener(notify_listener, listener_stop.clone());
+    spawn_cancel_listener(cancel_listener, Rc::clone(&server), listener_stop);
     core.run().await.map_err(from_net_err)
   }
 
@@ -424,6 +462,74 @@ where
       }
     }
   }
+}
+
+/// Drives one optional node-level notification listener until shutdown.
+fn spawn_notify_listener<N>(listener: Option<N>, stop: Shutdown)
+where
+  N: NotifyListenerSpi + 'static,
+{
+  let Some(mut listener) = listener else {
+    return;
+  };
+  spawn_local(async move {
+    loop {
+      // The CDC pipeline's future is far larger than a worker stack frame, so
+      // keep it on the heap instead of inline in this task's state machine.
+      let poll = Box::pin(listener.poll());
+      match select(poll, stop.wait()).await {
+        Either::Left(Ok(())) => {}
+        Either::Left(Err(err)) => {
+          log::debug!("anydb_pg_server: notify listener poll failed: {err:?}");
+        }
+        Either::Right(()) => break,
+      }
+      if stop.hit() {
+        break;
+      }
+      sleep(CLUSTER_POLL_INTERVAL).await;
+    }
+  });
+}
+
+/// Drives one optional cross-node cancel listener and forwards its pids.
+fn spawn_cancel_listener<S, R, A, H, C>(
+  listener: Option<C>,
+  server: Rc<Server<S, R, A, H>>,
+  stop: Shutdown,
+) where
+  C: CancelListenerSpi + 'static,
+{
+  let Some(mut listener) = listener else {
+    return;
+  };
+  let registry = server.registry.clone();
+  let idle_cancel = Rc::clone(&server.idle_cancel);
+  spawn_local(async move {
+    loop {
+      // The catalog scan and delete futures are large; box them so the task
+      // state machine stays within a default worker stack frame.
+      let poll = Box::pin(listener.poll());
+      match select(poll, stop.wait()).await {
+        Either::Left(Ok(())) => {
+          for pid in listener.take_pid_li() {
+            registry.abort(pid);
+            if let Some(entry) = idle_cancel.borrow().get(&pid) {
+              entry.source.abort();
+            }
+          }
+        }
+        Either::Left(Err(err)) => {
+          log::debug!("anydb_pg_server: cancel listener poll failed: {err:?}");
+        }
+        Either::Right(()) => break,
+      }
+      if stop.hit() {
+        break;
+      }
+      sleep(CLUSTER_POLL_INTERVAL).await;
+    }
+  });
 }
 
 /// Converts a network-layer failure into the shared engine error.

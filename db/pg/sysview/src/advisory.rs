@@ -11,7 +11,7 @@
 //! executor's builtin SPI can call; the host backs it with that lease store.
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   fmt::{self, Formatter, Result as FmtResult},
   future::Future,
   pin::Pin,
@@ -119,19 +119,23 @@ impl fmt::Debug for AdvisoryCall {
 
 /// One parked operation waiting for the executor retry hook.
 type PendingSlot = RefCell<Option<AdvisoryOp>>;
-/// One resolved operation and its replayable reply.
-type ReplySlot = RefCell<Option<(AdvisoryOp, AdvisoryReply)>>;
+/// Ordered log of resolved operations and their replayable replies.
+type ReplyLog = RefCell<Vec<(AdvisoryOp, AdvisoryReply)>>;
 
 /// Cluster-backed advisory operations of one session.
 ///
 /// A parked operation is consumed by [`Self::run_pending`] from the executor's
-/// [`AdvisoryLockWait`](crate::Error::LockNotAvailable) retry hook, and the
-/// reply is replayed on the next synchronous evaluation of the same expression.
+/// [`AdvisoryLockWait`](crate::Error::LockNotAvailable) retry hook. Every
+/// resolved operation is appended to an ordered replay log, and the next
+/// synchronous evaluation of the same expression replays the log from the
+/// cursor. A single slot would drop the earlier replies of a multi-call
+/// expression such as `SELECT pg_advisory_lock(1), pg_advisory_lock(2)`.
 #[derive(Debug, Clone)]
 pub struct AdvisoryRemote {
   call: AdvisoryCall,
   pending: Rc<PendingSlot>,
-  reply: Rc<ReplySlot>,
+  reply_li: Rc<ReplyLog>,
+  cursor: Rc<Cell<usize>>,
 }
 
 impl AdvisoryRemote {
@@ -140,17 +144,37 @@ impl AdvisoryRemote {
     Self {
       call,
       pending: Rc::new(RefCell::new(None)),
-      reply: Rc::new(RefCell::new(None)),
+      reply_li: Rc::new(RefCell::new(Vec::new())),
+      cursor: Rc::new(Cell::new(0)),
     }
   }
 
-  /// Consumes a reply produced for exactly `op`.
+  /// Consumes the reply at the replay cursor when it was produced for `op`.
+  ///
+  /// Calls are replayed in expression order, so a mismatch means the current
+  /// attempt reached a call that has not been resolved yet.
   pub fn take_reply(&self, op: AdvisoryOp) -> Option<AdvisoryReply> {
-    let mut slot = self.reply.borrow_mut();
-    if slot.as_ref().is_some_and(|(done, _)| *done == op) {
-      return slot.take().map(|(_, reply)| reply);
+    let cursor = self.cursor.get();
+    let log = self.reply_li.borrow();
+    let (done, reply) = *log.get(cursor)?;
+    if done != op {
+      return None;
     }
-    None
+    drop(log);
+    self.cursor.set(cursor.saturating_add(1));
+    Some(reply)
+  }
+
+  /// Rewinds the replay cursor before re-evaluating an expression.
+  pub fn reset_cursor(&self) {
+    self.cursor.set(0);
+  }
+
+  /// Clears the replay log and any parked request after one expression ends.
+  pub fn reset_eval(&self) {
+    self.reply_li.borrow_mut().clear();
+    *self.pending.borrow_mut() = None;
+    self.cursor.set(0);
   }
 
   /// Parks `op` for the executor retry hook.
@@ -164,7 +188,7 @@ impl AdvisoryRemote {
     )))
   }
 
-  /// Resolves the parked operation and stores its reply for replay.
+  /// Resolves the parked operation and appends its reply to the replay log.
   ///
   /// # Errors
   ///
@@ -174,7 +198,7 @@ impl AdvisoryRemote {
       return Ok(());
     };
     let reply = self.call.call(op).await?;
-    *self.reply.borrow_mut() = Some((op, reply));
+    self.reply_li.borrow_mut().push((op, reply));
     Ok(())
   }
 
@@ -386,5 +410,91 @@ impl AdvisoryLockState {
       .values()
       .map(|holder_li| holder_li.len())
       .sum()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+  };
+
+  use super::*;
+
+  /// Operations observed by the test host callback.
+  type SeenOpLi = Rc<RefCell<Vec<AdvisoryOp>>>;
+
+  fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+      match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => return value,
+        Poll::Pending => {}
+      }
+    }
+  }
+
+  fn remote(reply: AdvisoryReply) -> (AdvisoryRemote, SeenOpLi) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&seen);
+    let call = AdvisoryCall::new(Rc::new(move |op| {
+      recorded.borrow_mut().push(op);
+      Box::pin(async move { Ok(reply) }) as AdvisoryFuture
+    }));
+    (AdvisoryRemote::new(call), seen)
+  }
+
+  #[test]
+  fn replays_multiple_advisory_operations_across_suspends() {
+    let (remote, seen) = remote(AdvisoryReply::Granted);
+    let first = AdvisoryOp::Acquire {
+      key: AdvisoryKey::Big(1),
+      xact: false,
+      blocking: true,
+    };
+    let second = AdvisoryOp::Acquire {
+      key: AdvisoryKey::Big(2),
+      xact: false,
+      blocking: true,
+    };
+
+    assert_eq!(remote.take_reply(first), None);
+    assert!(remote.request(first).is_err());
+    block_on(remote.run_pending()).expect("first operation resolves");
+    assert_eq!(seen.borrow().as_slice(), &[first]);
+
+    remote.reset_cursor();
+    assert_eq!(remote.take_reply(first), Some(AdvisoryReply::Granted));
+    assert_eq!(remote.take_reply(second), None);
+    assert!(remote.request(second).is_err());
+    block_on(remote.run_pending()).expect("second operation resolves");
+    assert_eq!(seen.borrow().as_slice(), &[first, second]);
+
+    remote.reset_cursor();
+    assert_eq!(remote.take_reply(first), Some(AdvisoryReply::Granted));
+    assert_eq!(remote.take_reply(second), Some(AdvisoryReply::Granted));
+    assert_eq!(remote.take_reply(second), None);
+
+    remote.reset_eval();
+    assert!(!remote.has_pending());
+    assert_eq!(remote.take_reply(first), None);
+  }
+
+  #[test]
+  fn reset_cursor_replays_the_same_reply_again() {
+    let (remote, seen) = remote(AdvisoryReply::Denied);
+    let op = AdvisoryOp::Unlock {
+      key: AdvisoryKey::Pair(1, 2),
+    };
+    assert!(remote.request(op).is_err());
+    block_on(remote.run_pending()).expect("operation resolves");
+    remote.reset_cursor();
+    assert_eq!(remote.take_reply(op), Some(AdvisoryReply::Denied));
+    remote.reset_cursor();
+    assert_eq!(remote.take_reply(op), Some(AdvisoryReply::Denied));
+    assert_eq!(seen.borrow().len(), 1);
   }
 }

@@ -29,7 +29,7 @@ use crate::{
     role_row_prefix, schema_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
     schema_ver_key, sub_lease_key, tenant_key, tenant_prefix,
   },
-  lease::{AdvisoryLock, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
+  lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
     DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, RoleMemberMeta, RoleMeta, SchemaDiff,
     SchemaVer, TableExtList, TableKey, TableMeta, TenantMeta,

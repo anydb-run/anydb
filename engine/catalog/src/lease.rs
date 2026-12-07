@@ -14,7 +14,7 @@ pub const NODE_LEASE_LEN: usize = 48;
 /// Encoded width of one online DDL lease row.
 pub const DDL_LEASE_LEN: usize = 40;
 /// Encoded width of one advisory lock lease row.
-pub const ADVISORY_LOCK_LEN: usize = 32;
+pub const ADVISORY_LOCK_LEN: usize = 33;
 /// Encoded width of one subscription lease row.
 pub const SUB_LEASE_LEN: usize = 32;
 /// Encoded width of one cancel signal row.
@@ -157,6 +157,56 @@ impl DdlLease {
   }
 }
 
+/// Key space of one PostgreSQL advisory lock.
+///
+/// PostgreSQL exposes one-argument `bigint` keys and two-argument `int4` keys
+/// through the same function family, but their raw 64-bit encodings overlap
+/// (`bigint 0x0000_0001_0000_0002` equals the pair `(1, 2)`). The key space is
+/// therefore stored explicitly so the two families never share a lease row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum AdvisoryKind {
+  /// One 64-bit `bigint` key.
+  #[default]
+  Big = 0,
+  /// Two 32-bit `int4` keys packed big-endian.
+  Pair = 1,
+}
+
+impl AdvisoryKind {
+  /// Raw discriminant stored in the key and lease value.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  /// Decodes a raw discriminant.
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      0 => Some(Self::Big),
+      1 => Some(Self::Pair),
+      _ => None,
+    }
+  }
+}
+
+/// Stable identity of one advisory lock inside its key space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AdvisoryLockId {
+  /// Key space of `value`.
+  pub kind: AdvisoryKind,
+  /// Raw key in the `kind` key space.
+  pub value: u64,
+}
+
+impl AdvisoryLockId {
+  /// Builds one fully-qualified advisory key identity.
+  #[inline]
+  pub const fn new(kind: AdvisoryKind, value: u64) -> Self {
+    Self { kind, value }
+  }
+}
+
 /// Advisory lock lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdvisoryLock {
@@ -164,17 +214,26 @@ pub struct AdvisoryLock {
   pub owner_id: LeaseOwnerId,
   /// PD TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
-  /// Stable hash of the advisory lock key.
+  /// Key space of `lock_id`.
+  pub kind: AdvisoryKind,
+  /// Raw key in the `kind` key space.
   pub lock_id: u64,
 }
 
 impl AdvisoryLock {
+  /// Identity of this lease's key.
+  #[inline]
+  pub const fn id(&self) -> AdvisoryLockId {
+    AdvisoryLockId::new(self.kind, self.lock_id)
+  }
+
   /// Encodes the fixed-width lease value.
   pub fn encode(&self) -> [u8; ADVISORY_LOCK_LEN] {
     let mut out = [0_u8; ADVISORY_LOCK_LEN];
     out[..16].copy_from_slice(self.owner_id.as_bytes());
     out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[24..].copy_from_slice(&self.lock_id.to_be_bytes());
+    out[24..32].copy_from_slice(&self.lock_id.to_be_bytes());
+    out[32] = self.kind.as_u8();
     out
   }
 
@@ -186,6 +245,8 @@ impl AdvisoryLock {
     Ok(Self {
       owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
       expire_ts_ms: read_u64_at(raw, 16)?,
+      kind: AdvisoryKind::from_u8(*raw.get(32).ok_or(Error::CorruptValue)?)
+        .ok_or(Error::CorruptValue)?,
       lock_id: read_u64_at(raw, 24)?,
     })
   }

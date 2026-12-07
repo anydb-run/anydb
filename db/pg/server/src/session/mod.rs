@@ -363,11 +363,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               if self.shutting_down.get() || self.driver_abort.is_aborted() {
                 return Ok(LoopEnd::Idle);
               }
-              // A cancel request on an idle listener is reported as a
-              // cancelled statement and closes the connection.
-              encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-              self.conn.flush().await?;
-              return Ok(LoopEnd::Closed);
+              // An administrator terminate ends the connection with the
+              // administrator FATAL instead of an ordinary query error.
+              if self.shutdown_terminate().await? {
+                return Ok(LoopEnd::Closed);
+              }
+              // A cancel request on an idle listener is statement-scoped, so
+              // disarm it and keep the connection parked on its subscriptions.
+              self.rearm_cancel();
+              continue;
             }
             // A notification wake-up is not a cancellation: deliver the queued
             // frames and keep the connection parked on its subscriptions.
@@ -403,7 +407,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           // Keep the hot session for a short grace period: a follow-up query
           // is answered in place instead of paying park/unpark and overlay
-          // serialization. A cancel during the wait closes the connection.
+          // serialization. A plain cancel during the wait is disarmed in place.
           let abort = self.cancel.token.clone();
           let driver_abort = self.driver_abort.clone();
           match select(
@@ -425,11 +429,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
                 // The session sends `FATAL 57P01` itself instead of parking.
                 return Ok(LoopEnd::Idle);
               }
-              // A cancel on an idle hot session is reported like a cancelled
-              // statement and closes the connection.
-              encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-              self.conn.flush().await?;
-              return Ok(LoopEnd::Closed);
+              if self.shutdown_terminate().await? {
+                return Ok(LoopEnd::Closed);
+              }
+              // A cancel on an idle hot session is statement-scoped: disarm it
+              // and keep the connection open.
+              self.rearm_cancel();
+              continue;
             }
           }
         }
@@ -462,7 +468,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         ReadOut::Eof => return Ok(LoopEnd::Closed),
         ReadOut::Abort => {
           // A blocked read awakened by the shutdown grace token simply closes;
-          // the driver already owns the socket lifecycle at that point.
+          // the driver already owns the socket lifecycle at that point. An
+          // administrator terminate still carries the `FATAL 57P01` diagnostic.
+          self.terminate_if_requested().await;
           return Ok(LoopEnd::Closed);
         }
         ReadOut::Deadline(kind) => {
@@ -573,33 +581,54 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
+  /// Whether an abort wake means the connection must close.
+  ///
+  /// A plain `pg_cancel_backend` is a statement-scoped event: when it arrives
+  /// while the backend is idle it must be disarmed instead of closing the
+  /// socket. Only an administrator terminate or shutdown ends the connection.
+  fn abort_closes(&self) -> bool {
+    self.session.is_terminated() || self.shutting_down.get() || self.driver_abort.is_aborted()
+  }
+
   /// Reads the next frame, applying the deadlines and the abort token.
   async fn read_frame(&mut self) -> Result<ReadOut> {
-    let abort = self.cancel.token.clone();
-    if abort.is_aborted() {
-      return Ok(ReadOut::Abort);
-    }
-    if self.txn == TransactionStatus::Idle {
-      let deadline = self.timeout.idle_session_deadline(self.last_activity);
-      return match self.read_bounded(deadline, &abort).await? {
-        ReadWait::Frame(Some(tag)) => Ok(ReadOut::Frame(tag)),
-        ReadWait::Frame(None) => Ok(ReadOut::Eof),
-        ReadWait::Deadline => Ok(ReadOut::Deadline(TimeoutKind::IdleSession)),
-        ReadWait::Abort => Ok(ReadOut::Abort),
+    loop {
+      let abort = self.cancel.token.clone();
+      if abort.is_aborted() {
+        if self.abort_closes() {
+          return Ok(ReadOut::Abort);
+        }
+        self.rearm_cancel();
+        continue;
+      }
+      let out = if self.txn == TransactionStatus::Idle {
+        let deadline = self.timeout.idle_session_deadline(self.last_activity);
+        match self.read_bounded(deadline, &abort).await? {
+          ReadWait::Frame(Some(tag)) => ReadOut::Frame(tag),
+          ReadWait::Frame(None) => ReadOut::Eof,
+          ReadWait::Deadline => ReadOut::Deadline(TimeoutKind::IdleSession),
+          ReadWait::Abort => ReadOut::Abort,
+        }
+      } else {
+        // Waiting for the next command inside a transaction.
+        let (deadline, kind) = match self.timeout.wait_deadline(self.last_activity) {
+          Some((deadline, kind)) => (Some(deadline), Some(kind)),
+          None => (None, None),
+        };
+        match self.read_bounded(deadline, &abort).await? {
+          ReadWait::Frame(Some(tag)) => ReadOut::Frame(tag),
+          ReadWait::Frame(None) => ReadOut::Eof,
+          ReadWait::Deadline => ReadOut::Deadline(kind.unwrap_or(TimeoutKind::IdleInTransaction)),
+          ReadWait::Abort => ReadOut::Abort,
+        }
       };
-    }
-    // Waiting for the next command inside a transaction.
-    let (deadline, kind) = match self.timeout.wait_deadline(self.last_activity) {
-      Some((deadline, kind)) => (Some(deadline), Some(kind)),
-      None => (None, None),
-    };
-    match self.read_bounded(deadline, &abort).await? {
-      ReadWait::Frame(Some(tag)) => Ok(ReadOut::Frame(tag)),
-      ReadWait::Frame(None) => Ok(ReadOut::Eof),
-      ReadWait::Deadline => Ok(ReadOut::Deadline(
-        kind.unwrap_or(TimeoutKind::IdleInTransaction),
-      )),
-      ReadWait::Abort => Ok(ReadOut::Abort),
+      if matches!(out, ReadOut::Abort) && !self.abort_closes() {
+        // A late cancel raced the read: disarm it and keep waiting so the
+        // client keeps its connection.
+        self.rearm_cancel();
+        continue;
+      }
+      return Ok(out);
     }
   }
 
@@ -667,7 +696,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   ///
   /// Returns `true` when the control flow must close the connection.
   async fn shutdown_terminate(&mut self) -> Result<bool> {
-    if !self.shutting_down.get() && !self.driver_abort.is_aborted() {
+    let terminated = self.session.is_terminated();
+    if !terminated && !self.shutting_down.get() && !self.driver_abort.is_aborted() {
       return Ok(false);
     }
     self.rollback().await;
@@ -675,6 +705,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);
     let _ = self.conn.flush().await;
     Ok(true)
+  }
+
+  /// Sends `FATAL 57P01` when an administrator terminated this session.
+  async fn terminate_if_requested(&mut self) {
+    if !self.session.is_terminated() {
+      return;
+    }
+    let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+    let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);
+    let _ = self.conn.flush().await;
   }
 
   /// Marks an active explicit transaction aborted or rolls back an implicit statement.

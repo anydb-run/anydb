@@ -6,14 +6,16 @@ use anydb::{
   AnyDbConfig, AnyDbInstance, QueryOutcome,
   tier2::{PartitionRoot, Tier2State},
 };
+use anydb_base::{DatabaseId, TenantId};
 use anydb_pg_binder::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
+use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::Notification;
 use anydb_trigger::{Event as TriggerEvent, Timing as TriggerTiming};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
+fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
@@ -423,8 +425,10 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
   let tier2 = Tier2State::new();
   let session = tier2.new_session();
   let channel = "self_events";
-  tier2.listen(session, channel)?;
-  tier2.deliver_from(4242, &[Notification::new(channel, "own")?]);
+  let tenant = TenantId::new(1);
+  let db = DatabaseId::new(2);
+  tier2.listen(session, tenant, db, channel)?;
+  tier2.deliver_from(4242, tenant, db, &[Notification::new(channel, "own")?]);
   assert_eq!(
     tier2
       .take_pending(session)
@@ -435,8 +439,8 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
   );
   assert!(tier2.take_pending(session).is_empty());
 
-  tier2.unlisten(session, Some(channel))?;
-  tier2.deliver_from(4242, &[Notification::new(channel, "late")?]);
+  tier2.unlisten(session, tenant, db, Some(channel))?;
+  tier2.deliver_from(4242, tenant, db, &[Notification::new(channel, "late")?]);
   assert!(tier2.take_pending(session).is_empty());
   Ok(())
 }
@@ -543,8 +547,6 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
 
 #[test]
 fn partition_invalidation_drops_affected_scheme() -> TestResult {
-  use anydb_base::{DatabaseId, TenantId};
-
   let state = Tier2State::new();
   let tenant_id = TenantId::new(1);
   let db_id = DatabaseId::new(2);

@@ -5,23 +5,29 @@
 //! `pg_stat_replication` and cross-node `pg_cancel_backend` without blocking a
 //! statement on a lease read. [`EngineCtx::refresh_cluster_view`] refreshes the
 //! cache from `SYS_NODE_LEASE` and `SYS_REPL_SLOT`, and
-//! [`EngineCtx::flush_cancel_signals`] persists staged backend signals to
+//! [`EngineCtx::flush_cancel_signal_li`] persists staged backend signals to
 //! `SYS_CANCEL_SIGNAL`.
 
-use core::slice::from_ref;
+use core::{mem::take, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms,
+};
 use anydb_catalog::{
   CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_REPL_SLOT, table_boundary,
   table_prefix_with,
 };
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_cdc::{
+  CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
+};
+use anydb_engine_spi::ChangeOp;
+use anydb_kv::{GrpcCdcSource, KvClient, MockCluster, ReadMode, ScanReq};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
-  Result as ServerResult,
+  Error as AnydbPgServerError, Result as ServerResult,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
-  notify::{decode_notification, parse_notify_log_key},
+  notify::{decode_notification_tag, parse_notify_log_key},
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 use hio_sync::AbortSource;
@@ -186,13 +192,9 @@ impl EngineCtx {
   }
 
   /// Activity rows visible to `(tenant, db)`, including local backends.
-  pub fn cluster_activity_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ActivityMeta> {
+  pub fn cluster_activity_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<ActivityMeta> {
     let view = self.cluster_view.borrow();
-    let mut row_li: Vec<ActivityMeta> = view
-      .node_lease_li
-      .iter()
-      .map(|lease| node_activity(lease, tenant, db))
-      .collect();
+    let mut row_li: Vec<ActivityMeta> = view.node_lease_li.iter().map(node_activity).collect();
     let reg = self.activity_map.borrow();
     for (pid, activity) in reg.iter() {
       row_li.push(local_activity(*pid, activity));
@@ -216,7 +218,7 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns the TSO or catalog write failure.
-  pub async fn flush_cancel_signals(&self, budget: TimeoutBudget) -> Result<()> {
+  pub async fn flush_cancel_signal_li(&self, budget: TimeoutBudget) -> Result<()> {
     let staged_li: Vec<BackendSignal> = self.signal_li.borrow_mut().drain(..).collect();
     if staged_li.is_empty() {
       return Ok(());
@@ -247,6 +249,22 @@ impl EngineCtx {
     Ok(())
   }
 
+  /// Deletes this node's heartbeat lease during a clean shutdown.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog lease-store failure.
+  pub async fn release_node_lease(&self, budget: TimeoutBudget) -> Result<()> {
+    let Some(node_id) = NodeId::new(u64::from(self.node_id)) else {
+      return Ok(());
+    };
+    let _ = self
+      .catalog
+      .release_node_lease(node_id.get(), self.advisory_origin(), budget)
+      .await?;
+    Ok(())
+  }
+
   /// Registers one local backend for the activity view and cancel routing.
   pub(crate) fn register_session(
     &self,
@@ -262,6 +280,7 @@ impl EngineCtx {
   pub(crate) fn unregister_session(&self, pid: u32) {
     self.activity_map.borrow_mut().remove(&pid);
     self.cancel_map.borrow_mut().remove(&pid);
+    self.cancel_reason_map.borrow_mut().remove(&pid);
   }
 
   /// Updates the query text and state rendered for one local backend.
@@ -276,12 +295,31 @@ impl EngineCtx {
     }
   }
 
+  /// Updates the client application name rendered for one local backend.
+  pub(crate) fn set_session_application(&self, pid: u32, application_name: &str) {
+    if let Some(activity) = self.activity_map.borrow_mut().get_mut(&pid) {
+      activity.application_name.clear();
+      activity.application_name.push_str(application_name);
+    }
+  }
+
   /// Aborts one local backend, or every local backend for this node's pid.
   pub fn cancel_backend(&self, pid: i32) -> bool {
+    self.cancel_backend_with(pid, CancelReason::Cancel)
+  }
+
+  /// Aborts one local backend and records why the signal was delivered.
+  pub(crate) fn cancel_backend_with(&self, pid: i32, reason: CancelReason) -> bool {
     let Ok(pid) = u32::try_from(pid) else {
       return false;
     };
     if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
+      let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
+      let mut reason_map = self.cancel_reason_map.borrow_mut();
+      for local_pid in pid_li {
+        reason_map.insert(local_pid, reason);
+      }
+      drop(reason_map);
       for source in self.cancel_map.borrow().values() {
         source.abort();
       }
@@ -290,8 +328,14 @@ impl EngineCtx {
     let Some(source) = self.cancel_map.borrow().get(&pid).cloned() else {
       return false;
     };
+    self.cancel_reason_map.borrow_mut().insert(pid, reason);
     source.abort();
     true
+  }
+
+  /// Whether an administrator terminated the local backend `pid`.
+  pub(crate) fn session_terminated(&self, pid: u32) -> bool {
+    self.cancel_reason_map.borrow().get(&pid) == Some(&CancelReason::Terminate)
   }
 
   /// Owner nonce stamped on cancel signals emitted by this core.
@@ -308,11 +352,14 @@ impl EngineCtx {
 }
 
 /// One `pg_stat_activity` row per live compute node.
-fn node_activity(lease: &NodeLease, tenant: TenantId, db: DatabaseId) -> ActivityMeta {
+///
+/// Node rows are cluster-wide, so they are stamped with the reserved system
+/// scope instead of whichever tenant happened to refresh the view first.
+fn node_activity(lease: &NodeLease) -> ActivityMeta {
   let pid = node_pid_of(u32::try_from(lease.node_id.get()).unwrap_or(u32::MAX));
   ActivityMeta {
-    tenant_id: tenant,
-    db_id: db,
+    tenant_id: TenantId::new(0),
+    db_id: DatabaseId::new(0),
     datid: 0,
     datname: String::new(),
     pid,
@@ -426,17 +473,17 @@ impl EmbedNotifyListener {
   }
 
   /// Opens the ordered CDC pipeline on first poll.
-  async fn ensure_cdc(&mut self) -> anydb_cdc::Result<()> {
+  async fn ensure_cdc(&mut self) -> CdcResult<()> {
     if self.cdc.is_some() {
       return Ok(());
     }
-    let start = anydb_base::Tso::new(
+    let start = Tso::new(
       self
         .engine
         .tso
         .tso()
         .await
-        .map_err(|_| anydb_cdc::Error::Aborted)?,
+        .map_err(|_| AnydbCdcError::Aborted)?,
     );
     self.cdc = Some(EmbedClusterCdc::open(&self.engine, start));
     Ok(())
@@ -451,26 +498,43 @@ impl NotifyListenerSpi for EmbedNotifyListener {
     };
     let batch = cdc.poll().await?;
     for change in &batch.change_li {
-      if change.op != anydb_engine_spi::ChangeOp::Put {
+      if change.op != ChangeOp::Put {
         continue;
       }
       let Some(value) = change.value.as_deref() else {
         continue;
       };
-      if parse_notify_log_key(&change.key).is_none() {
-        continue;
-      }
-      let Ok((sender_pid, notification)) = decode_notification(value) else {
+      let Some(parsed) = parse_notify_log_key(&change.key) else {
         continue;
       };
-      // The publisher's own node fanned the notice out synchronously at commit.
-      if self.engine.activity_map.borrow().contains_key(&sender_pid) {
+      let Ok((sender_pid, sender, notification)) = decode_notification_tag(value) else {
         continue;
+      };
+      match sender {
+        Some(sender) => {
+          // The publisher's own core fanned the notice out synchronously at
+          // commit. Full node and core ids are compared so neither a sibling
+          // core of the same node nor a node whose low pid bits collide can be
+          // mistaken for the publisher.
+          if sender.node_id == self.engine.node_id
+            && u32::try_from(self.engine.core_id.get()).ok() == Some(sender.core_id)
+          {
+            continue;
+          }
+        }
+        // A legacy row carries no core id, so fall back to node ownership.
+        None => {
+          if self.engine.owns_backend_pid(sender_pid) {
+            continue;
+          }
+        }
       }
-      self
-        .engine
-        .tier2
-        .deliver_from(sender_pid, from_ref(&notification));
+      self.engine.tier2.deliver_from(
+        sender_pid,
+        parsed.tenant,
+        parsed.db,
+        from_ref(&notification),
+      );
     }
     Ok(())
   }
@@ -479,12 +543,30 @@ impl NotifyListenerSpi for EmbedNotifyListener {
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
 pub struct EmbedCancelListener {
   engine: Rc<EngineCtx>,
+  /// Local backend pids aborted by the latest poll.
+  pid_li: Vec<u32>,
+  /// Cancel-hub core of the server that owns this listener.
+  ///
+  /// When set, a row is claimed only when its wire pid routes to this core, so
+  /// sibling listener cores never race over each other's cancel signals.
+  core_id: Option<usize>,
 }
 
 impl EmbedCancelListener {
   /// Builds one listener over a core engine.
   pub fn new(engine: Rc<EngineCtx>) -> Self {
-    Self { engine }
+    Self {
+      engine,
+      pid_li: Vec::new(),
+      core_id: None,
+    }
+  }
+
+  /// Restricts this listener to the rows owned by one cancel-hub core.
+  #[must_use]
+  pub fn with_core(mut self, core_id: usize) -> Self {
+    self.core_id = Some(core_id);
+    self
   }
 }
 
@@ -495,7 +577,7 @@ impl CancelListenerSpi for EmbedCancelListener {
       .tso
       .tso()
       .await
-      .map_err(|_| anydb_pg_server::Error::State("cancel signal timestamp failed"))?;
+      .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
     let now_ms = tso_physical_ms(ts);
     let begin = table_prefix_with(SYS_CANCEL_SIGNAL, 0);
     let end = table_boundary(SYS_CANCEL_SIGNAL.saturating_add(1));
@@ -516,38 +598,91 @@ impl CancelListenerSpi for EmbedCancelListener {
         now: Instant::now(),
       })
       .await
-      .map_err(|_| anydb_pg_server::Error::State("cancel signal scan failed"))?;
+      .map_err(|_| AnydbPgServerError::State("cancel signal scan failed"))?;
+    let node_pid = u32::try_from(self.engine.node_pid()).unwrap_or(0);
+    let mut delete_li = Vec::new();
     for (key, raw) in pair_li {
       let Ok(signal) = CancelSignal::decode(&raw) else {
+        // A corrupt row can never become actionable, so it is reclaimed too.
+        delete_li.push(key);
         continue;
       };
       if !signal.is_live(now_ms) {
+        delete_li.push(key);
         continue;
       }
+      // A node-wide broadcast belongs to every listener; a session signal is
+      // claimed only by the listener core that allocated its wire pid.
+      if signal.pid != node_pid
+        && let Some(core) = self.core_id
+        && !self.engine.owns_wire_pid(core, signal.pid)
+      {
+        continue;
+      }
+      let affected_li: Vec<u32> = if signal.pid == node_pid {
+        self.engine.cancel_map.borrow().keys().copied().collect()
+      } else {
+        vec![signal.pid]
+      };
       let handled = self
         .engine
-        .cancel_backend(i32::try_from(signal.pid).unwrap_or(0));
+        .cancel_backend_with(i32::try_from(signal.pid).unwrap_or(0), signal.reason);
       if handled {
-        let _ = self
-          .engine
-          .catalog
-          .delete_raw_li(&[key], TimeoutBudget::empty())
-          .await;
+        self.pid_li.extend(affected_li);
+        delete_li.push(key);
       }
     }
+    if !delete_li.is_empty() {
+      let _ = self
+        .engine
+        .catalog
+        .delete_raw_li(&delete_li, TimeoutBudget::empty())
+        .await;
+    }
     Ok(())
+  }
+
+  fn take_pid_li(&mut self) -> Vec<u32> {
+    take(&mut self.pid_li)
   }
 }
 
 /// Node-level cluster hook assembled from the embedded engine.
 pub struct EmbedClusterHook {
   engine: Rc<EngineCtx>,
+  /// Cancel-hub core of the listener server built by this hook.
+  cancel_core: Option<usize>,
+  /// Whether this hook builds the notification pipeline of its engine.
+  notify: bool,
 }
 
 impl EmbedClusterHook {
   /// Builds the hook over one core engine.
   pub fn new(engine: Rc<EngineCtx>) -> Self {
-    Self { engine }
+    Self {
+      engine,
+      cancel_core: None,
+      notify: true,
+    }
+  }
+
+  /// Restricts the cancel listener to the rows of one cancel-hub core.
+  #[must_use]
+  pub fn with_cancel_core(mut self, cancel_core: usize) -> Self {
+    self.cancel_core = Some(cancel_core);
+    self
+  }
+
+  /// Leaves the node notification pipeline to the primary listener.
+  ///
+  /// Every listener sharing one [`EngineCtx`] would otherwise poll its own copy
+  /// of the `SYS_NOTIFY_LOG` stream and deliver each remote notice once per
+  /// listener. A sibling listener must disable this and let the primary
+  /// listener of the same engine own the only pipeline.
+  #[must_use]
+  pub fn without_notify(mut self) -> Self {
+    self.notify = false;
+    self
   }
 }
 
@@ -556,27 +691,32 @@ impl ClusterHookSpi for EmbedClusterHook {
   type Cancel = EmbedCancelListener;
 
   fn notify_listener(&mut self) -> Option<Self::Notify> {
+    if !self.notify {
+      return None;
+    }
     Some(EmbedNotifyListener::new(Rc::clone(&self.engine)))
   }
 
   fn cancel_listener(&mut self) -> Option<Self::Cancel> {
-    Some(EmbedCancelListener::new(Rc::clone(&self.engine)))
+    let listener = EmbedCancelListener::new(Rc::clone(&self.engine));
+    Some(match self.cancel_core {
+      Some(core) => listener.with_core(core),
+      None => listener,
+    })
   }
 }
 
 /// Ordered CDC pipeline of the embedded cluster listeners.
 enum EmbedClusterCdc {
   /// In-memory mock CDC stream.
-  Mock(Box<anydb_cdc::CdcPipeline<anydb_kv::MockCluster>>),
+  Mock(Box<CdcPipeline<MockCluster>>),
   /// Real gRPC TiCDC stream.
-  Grpc(Box<anydb_cdc::CdcPipeline<anydb_kv::GrpcCdcSource>>),
+  Grpc(Box<CdcPipeline<GrpcCdcSource>>),
 }
 
 impl EmbedClusterCdc {
   /// Opens one ordered feed at `start`.
-  fn open(engine: &EngineCtx, start: anydb_base::Tso) -> Self {
-    use anydb_base::EngineKind;
-    use anydb_cdc::{CdcPipeline, PipelineCfg};
+  fn open(engine: &EngineCtx, start: Tso) -> Self {
     let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
     cfg.old_value = false;
     cfg.filter_loop = false;
@@ -592,7 +732,7 @@ impl EmbedClusterCdc {
   }
 
   /// Polls the next ordered batch.
-  async fn poll(&mut self) -> anydb_cdc::Result<anydb_cdc::CdcChangeBatch> {
+  async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
     match self {
       Self::Mock(pipeline) => pipeline.poll().await,
       Self::Grpc(pipeline) => pipeline.poll().await,

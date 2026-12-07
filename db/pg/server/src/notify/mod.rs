@@ -363,7 +363,31 @@ pub fn parse_notify_log_key(key: &[u8]) -> Option<NotifyLogKey> {
   })
 }
 
+/// Full sender identity stamped into a tagged notification value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotifySender {
+  /// Complete 32-bit compute node id, never truncated to the wire-pid bits.
+  pub node_id: u32,
+  /// Worker core index inside that node.
+  pub core_id: u32,
+  /// Wire backend pid of the notifying session.
+  pub pid: u32,
+}
+
+/// Magic prefix marking a value that carries the full sender identity.
+///
+/// Legacy values start with a wire pid, and every allocator keeps pids at or
+/// below [`i32::MAX`], so this value can never be mistaken for a legacy pid.
+const NOTIFY_SENDER_TAG: u32 = u32::MAX;
+
+/// Decoded notification head: sender pid, optional full sender, and body.
+type DecodedNotification = (u32, Option<NotifySender>, Notification);
+
 /// Encodes one notification value with the notifying backend PID.
+///
+/// This is the compact legacy layout used by the standalone server hub. The
+/// embedded cluster publishes [`encode_notification_tagged`] instead so a
+/// multi-core node can suppress only its own echo across all cores.
 pub fn encode_notification(sender_pid: u32, notification: &Notification) -> Vec<u8> {
   let channel_len = u32::try_from(notification.channel().len()).unwrap_or(u32::MAX);
   let mut out = Vec::with_capacity(8 + notification.channel().len() + notification.payload().len());
@@ -374,16 +398,63 @@ pub fn encode_notification(sender_pid: u32, notification: &Notification) -> Vec<
   out
 }
 
+/// Encodes one notification value with its full sender identity.
+///
+/// The full node id and core index survive even when two nodes share the low
+/// [`PID_NODE_BITS`](crate::PID_NODE_BITS) of their identifiers.
+pub fn encode_notification_tagged(sender: NotifySender, notification: &Notification) -> Vec<u8> {
+  let channel_len = u32::try_from(notification.channel().len()).unwrap_or(u32::MAX);
+  let mut out =
+    Vec::with_capacity(20 + notification.channel().len() + notification.payload().len());
+  out.extend_from_slice(&NOTIFY_SENDER_TAG.to_be_bytes());
+  out.extend_from_slice(&sender.node_id.to_be_bytes());
+  out.extend_from_slice(&sender.core_id.to_be_bytes());
+  out.extend_from_slice(&sender.pid.to_be_bytes());
+  out.extend_from_slice(&channel_len.to_be_bytes());
+  out.extend_from_slice(notification.channel().as_bytes());
+  out.extend_from_slice(notification.payload().as_bytes());
+  out
+}
+
 /// Decodes one notification value and its notifying backend PID.
 pub fn decode_notification(raw: &[u8]) -> Result<(u32, Notification)> {
-  let (pid_raw, tail) = raw
+  let (sender_pid, _, notification) = split_notification(raw)?;
+  Ok((sender_pid, notification))
+}
+
+/// Decodes one notification value into its pid, optional sender and body.
+///
+/// A value written by [`encode_notification`] carries no node or core id and
+/// yields `None`, so the listener falls back to node-level ownership.
+pub fn decode_notification_tag(raw: &[u8]) -> Result<DecodedNotification> {
+  split_notification(raw)
+}
+
+/// Splits either notification layout into its pid, optional sender and body.
+fn split_notification(raw: &[u8]) -> Result<DecodedNotification> {
+  let (head, tail) = raw
     .split_at_checked(4)
     .ok_or(Error::CorruptRow("notification value header"))?;
-  let sender_pid = u32::from_be_bytes(
-    pid_raw
-      .try_into()
-      .map_err(|_| Error::CorruptRow("notification sender pid"))?,
-  );
+  let first = read_u32(head)?;
+  let (sender_pid, sender, tail) = if first == NOTIFY_SENDER_TAG {
+    let (node_raw, tail) = tail
+      .split_at_checked(4)
+      .ok_or(Error::CorruptRow("notification sender node"))?;
+    let (core_raw, tail) = tail
+      .split_at_checked(4)
+      .ok_or(Error::CorruptRow("notification sender core"))?;
+    let (pid_raw, tail) = tail
+      .split_at_checked(4)
+      .ok_or(Error::CorruptRow("notification sender pid"))?;
+    let sender = NotifySender {
+      node_id: read_u32(node_raw)?,
+      core_id: read_u32(core_raw)?,
+      pid: read_u32(pid_raw)?,
+    };
+    (sender.pid, Some(sender), tail)
+  } else {
+    (first, None, tail)
+  };
   let (len_raw, tail) = tail
     .split_at_checked(4)
     .ok_or(Error::CorruptRow("notification value header"))?;
@@ -397,7 +468,16 @@ pub fn decode_notification(raw: &[u8]) -> Result<(u32, Notification)> {
     .ok_or(Error::CorruptRow("notification channel body"))?;
   let channel = from_utf8(channel).map_err(|_| Error::CorruptRow("channel text"))?;
   let payload = from_utf8(payload).map_err(|_| Error::CorruptRow("payload text"))?;
-  Ok((sender_pid, Notification::new(channel, payload)?))
+  Ok((sender_pid, sender, Notification::new(channel, payload)?))
+}
+
+/// Reads one big-endian `u32`.
+#[inline]
+fn read_u32(raw: &[u8]) -> Result<u32> {
+  raw
+    .try_into()
+    .map(u32::from_be_bytes)
+    .map_err(|_| Error::CorruptRow("notification value field"))
 }
 
 /// Reads one big-endian `u64`.

@@ -10,6 +10,7 @@ use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc, time::Instant};
 
 use anydb::{
   AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
+  cluster::EmbedClusterHook,
   instance::{
     DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE, InvalidationRx,
   },
@@ -18,7 +19,8 @@ use anydb_base::{EngineKind, TimeoutBudget, now_ms};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::{
-  CancelHub, CancelPort, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
+  CancelHub, CancelPort, CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot,
+  TlsMode, TlsSource,
 };
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::{PgResult, ServerSecret};
@@ -212,6 +214,10 @@ struct WorkerCtx {
   net_cfg: Option<NetCfg>,
   tls_cfg: Option<(NetCfg, ServerCfg)>,
   cancel: WorkerCancel,
+  /// Cancel registry shared by every listener bound to `engine`.
+  registry: CancelRegistry,
+  /// Whether this worker owns the notification pipeline of `engine`.
+  notify: bool,
   stop: Shutdown,
   /// Per-core connection counters shared with the admin endpoint.
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
@@ -351,9 +357,18 @@ pub(crate) fn topology_until_with_plugin_set(
                 seed_mock_password(&engine).await?;
               }
               let cancel = plan.for_worker(local);
+              // One engine context per worker core, so every listener of this
+              // core shares its cancel registry and its notification pipeline.
+              let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
+              // Let cluster listeners decode wire pids allocated by this
+              // node's cancel hub.
+              engine.set_pid_route_core_cnt(plan.hub.core_cnt());
+              // Sibling cores share the node id but are distinct engines, so
+              // the notice echo of one core is not suppressed on another.
+              engine.set_core_id(local);
               let (net, tls) = if pg_enabled {
-                let net = net_cfg(&worker_cfg)?;
-                let tls = tls_listener_cfg(&worker_cfg, &net)?;
+                let net = net_cfg(&worker_cfg, engine.node_id)?;
+                let tls = tls_listener_cfg(&worker_cfg, &net, engine.node_id)?;
                 (Some(net), tls)
               } else {
                 (None, None)
@@ -392,6 +407,9 @@ pub(crate) fn topology_until_with_plugin_set(
                 net_cfg: net,
                 tls_cfg: tls,
                 cancel,
+                registry,
+                // Each worker core owns a distinct engine context here.
+                notify: true,
                 stop: stop.clone(),
                 stat_li,
                 inv: Some(inv),
@@ -470,6 +488,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
   let (hub, port_li) = CancelHub::new(server_cnt);
+  // The same engine serves every listener in this process, so one hub width
+  // decodes all wire pids allocated here.
+  engine.set_pid_route_core_cnt(server_cnt);
   let plan = CancelPlan {
     hub,
     port_li,
@@ -479,12 +500,12 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     uds_enabled,
   };
   let net = if pg_enabled {
-    Some(net_cfg(&cfg)?)
+    Some(net_cfg(&cfg, engine.node_id)?)
   } else {
     None
   };
   let tls_cfg = match &net {
-    Some(net) => tls_listener_cfg(&cfg, net)?,
+    Some(net) => tls_listener_cfg(&cfg, net, engine.node_id)?,
     None => None,
   };
   let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
@@ -545,11 +566,15 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   });
 
   let failure = Rc::new(RefCell::new(None));
+  // Every worker of this instance shares one engine context, so their
+  // listeners must share one cancel registry and one notification pipeline.
+  let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
   let mut handle_li = Vec::with_capacity(worker_cnt);
   for local in 0..worker_cnt {
     let cancel = plan.for_worker(local);
     let worker_cfg = cfg.clone();
     let worker_engine = Rc::clone(&engine);
+    let worker_registry = registry.clone();
     let worker_stop = stop.clone();
     let worker_stat = Rc::clone(&stat_li);
     let worker_failure = Rc::clone(&failure);
@@ -566,6 +591,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
             net_cfg: worker_net,
             tls_cfg: worker_tls,
             cancel,
+            registry: worker_registry,
+            // All workers share one engine, so only the first owns the pipeline.
+            notify: local == 0,
             stop: worker_stop.clone(),
             stat_li: worker_stat,
             inv: None,
@@ -796,6 +824,8 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     net_cfg,
     tls_cfg,
     cancel,
+    registry,
+    notify,
     stop,
     stat_li,
     inv,
@@ -803,6 +833,11 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   } = ctx;
   let core = current_net_core();
   let mut handle_li = Vec::new();
+  // Plain TCP, TLS TCP and the Unix socket share one worker core and one
+  // engine, so they also share the caller-provided cancel registry: a session
+  // accepted on one listener has to be wakeable by whichever sibling listener
+  // consumes its `SYS_CANCEL_SIGNAL` row. The shared registry also keeps the
+  // wire pids of the three allocators disjoint.
 
   if let Some(inv_rx) = inv {
     let inv_engine = Rc::clone(&engine);
@@ -831,8 +866,21 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         return Err(Error::PgNet(err));
       }
     };
-    let server = TikvServer::new(server_cfg(&cfg), auth.clone(), Some(plain_cancel))
-      .map_err(|err| Error::Server(err.to_string()))?;
+    let plain_core = plain_cancel.core;
+    let plain_hook = EmbedClusterHook::new(Rc::clone(&engine)).with_cancel_core(plain_core);
+    let plain_hook = if notify {
+      plain_hook
+    } else {
+      plain_hook.without_notify()
+    };
+    let server = TikvServer::new(
+      server_cfg(&cfg, engine.node_id),
+      auth.clone(),
+      Some(plain_cancel),
+    )
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_cancel_registry(registry.clone())
+    .with_cluster_hook(plain_hook);
     stat_li.borrow_mut().push(server.stat());
     let opener = TikvOpener::new(Rc::clone(&engine));
     let plain_stop = stop.clone();
@@ -871,6 +919,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         return Err(Error::PgNet(err));
       }
     };
+    let tls_core = tls_cancel.core;
     let tls_server = TikvServer::new(
       ServerCfg {
         tls_mode: TlsMode::Require,
@@ -879,7 +928,13 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
       auth.clone(),
       Some(tls_cancel),
     )
-    .map_err(|err| Error::Server(err.to_string()))?;
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_cancel_registry(registry.clone())
+    .with_cluster_hook(
+      EmbedClusterHook::new(Rc::clone(&engine))
+        .with_cancel_core(tls_core)
+        .without_notify(),
+    );
     stat_li.borrow_mut().push(tls_server.stat());
     let tls_opener = TikvOpener::new(Rc::clone(&engine));
     let tls_stop = stop.clone();
@@ -905,6 +960,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     let uds_cfg = cfg.clone();
     let uds_stop = stop.clone();
     let uds_stat = Rc::clone(&stat_li);
+    let uds_registry = registry.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
       let result = serve_uds(UdsCtx {
@@ -915,6 +971,7 @@ async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         stop: uds_stop,
         stat_li: uds_stat,
         cancel: uds_cancel,
+        registry: uds_registry,
       })
       .await;
       if result.is_err() {
@@ -961,6 +1018,8 @@ struct UdsCtx {
   stat_li: Rc<RefCell<Vec<ServerStat>>>,
   /// Cancel inbox of the local socket.
   cancel: CancelCfg,
+  /// Cancel registry shared with the TCP listeners of the same worker core.
+  registry: CancelRegistry,
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
@@ -973,17 +1032,27 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
     stop,
     stat_li,
     cancel,
+    registry,
   } = ctx;
   let core = current_net_core();
-  let mut local_cfg = server_cfg(&cfg);
+  let mut local_cfg = server_cfg(&cfg, engine.node_id);
   // A Unix socket never upgrades to TLS, so a `require` policy must not reject
   // every local connection.
   local_cfg.tls_mode = TlsMode::Disabled;
   let mut net_cfg = local_cfg.listener_cfg(NetCfg::default());
   net_cfg.cancel = Some(cancel.hub.clone());
+  let cancel_core = cancel.core;
   let listener = Listener::bind_uds(core, path, net_cfg).map_err(Error::PgNet)?;
-  let server =
-    TikvServer::new(local_cfg, auth, Some(cancel)).map_err(|err| Error::Server(err.to_string()))?;
+  // The plain TCP listener of this engine is the primary one, so the local
+  // socket only contributes a cancel listener.
+  let server = TikvServer::new(local_cfg, auth, Some(cancel))
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_cancel_registry(registry)
+    .with_cluster_hook(
+      EmbedClusterHook::new(Rc::clone(&engine))
+        .with_cancel_core(cancel_core)
+        .without_notify(),
+    );
   stat_li.borrow_mut().push(server.stat());
   let opener = TikvOpener::new(engine);
   server
@@ -1027,8 +1096,9 @@ fn spawn_lease_renew_task(auth: PgTenantAuth, stop: &Shutdown) {
 }
 
 /// Builds the session-server policy from the daemon configuration.
-fn server_cfg(cfg: &DaemonCfg) -> ServerCfg {
+fn server_cfg(cfg: &DaemonCfg, node_id: u32) -> ServerCfg {
   ServerCfg {
+    node_id,
     tls_mode: cfg.engine.tls_mode,
     shutdown_grace: Duration::from_millis(cfg.shutdown_grace_ms.max(1)),
     ..ServerCfg::default()
@@ -1036,8 +1106,8 @@ fn server_cfg(cfg: &DaemonCfg) -> ServerCfg {
 }
 
 /// Builds the transport configuration and installs the TLS acceptor, if any.
-fn net_cfg(cfg: &DaemonCfg) -> Result<NetCfg> {
-  let mut net = server_cfg(cfg).listener_cfg(NetCfg::default());
+fn net_cfg(cfg: &DaemonCfg, node_id: u32) -> Result<NetCfg> {
+  let mut net = server_cfg(cfg, node_id).listener_cfg(NetCfg::default());
   tune_tcp(&mut net);
   if let (Some(cert), Some(key), TlsMode::Allow | TlsMode::Require) = (
     &cfg.engine.tls_cert,
@@ -1059,7 +1129,11 @@ fn net_cfg(cfg: &DaemonCfg) -> Result<NetCfg> {
 }
 
 /// Builds the dedicated TLS listener configuration when one is requested.
-fn tls_listener_cfg(cfg: &DaemonCfg, net: &NetCfg) -> Result<Option<(NetCfg, ServerCfg)>> {
+fn tls_listener_cfg(
+  cfg: &DaemonCfg,
+  net: &NetCfg,
+  node_id: u32,
+) -> Result<Option<(NetCfg, ServerCfg)>> {
   if cfg
     .engine_cfg(EngineKind::Pg)
     .and_then(|cfg| cfg.tls_listen)
@@ -1077,7 +1151,7 @@ fn tls_listener_cfg(cfg: &DaemonCfg, net: &NetCfg) -> Result<Option<(NetCfg, Ser
   tls_net.tls = Some(slot);
   let server = ServerCfg {
     tls_mode: TlsMode::Require,
-    ..server_cfg(cfg)
+    ..server_cfg(cfg, node_id)
   };
   Ok(Some((tls_net, server)))
 }

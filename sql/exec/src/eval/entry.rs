@@ -346,6 +346,9 @@ pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, T>(
           return Err(Error::AdvisoryLockWait);
         };
         ctx.race(host.wait_advisory()).await??;
+        // Re-evaluating the expression must replay the advisory replies already
+        // granted during the failed attempt instead of requesting them again.
+        host.reset_eval_cursor();
       }
       Err(Error::SequenceRefill) => {
         let Some(host) = ctx.sys_host.clone() else {

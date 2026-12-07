@@ -19,6 +19,8 @@ use crate::error::{Error, Result};
 /// Listener and session tuning owned by the server.
 #[derive(Debug, Clone)]
 pub struct ServerCfg {
+  /// Compute node id stamped into every wire backend pid.
+  pub node_id: u32,
   /// Transport security the server enforces after negotiation.
   pub tls_mode: TlsMode,
   /// Tenant used when the client names none.
@@ -53,6 +55,7 @@ impl Default for ServerCfg {
   #[inline]
   fn default() -> Self {
     Self {
+      node_id: 0,
       tls_mode: TlsMode::Allow,
       default_tenant: None,
       idle_sweep: Duration::from_secs(1),

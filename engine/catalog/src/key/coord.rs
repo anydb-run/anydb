@@ -5,6 +5,7 @@
 //! metadata cache.
 
 use super::*;
+use crate::lease::AdvisoryLockId;
 
 /// Key of one cluster-wide compute node lease.
 pub fn node_lease_key(node_id: u64) -> Vec<u8> {
@@ -27,11 +28,16 @@ pub fn ddl_shard_lease_key(shard: u16) -> Vec<u8> {
 }
 
 /// Key of one advisory lock lease.
-pub fn advisory_lock_key(tenant_id: u64, db_id: u64, lock_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADVISORY_LOCK, ID_LEN * 3);
+///
+/// The key space discriminant sits between the database and the raw key, so a
+/// one-argument `bigint` key and a two-argument `(int4, int4)` key with the same
+/// 64-bit encoding still address distinct rows.
+pub fn advisory_lock_key(tenant_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADVISORY_LOCK, ID_LEN * 3 + 1);
   push_u64(&mut out, tenant_id);
   push_u64(&mut out, db_id);
-  push_u64(&mut out, lock_id);
+  out.push(id.kind.as_u8());
+  push_u64(&mut out, id.value);
   out
 }
 

@@ -380,6 +380,12 @@ impl CancelRegistry {
     self.map.borrow_mut().remove(&pid).is_some()
   }
 
+  /// Whether `pid` currently has a registered session.
+  #[inline]
+  pub fn contains(&self, pid: u32) -> bool {
+    self.map.borrow().contains_key(&pid)
+  }
+
   /// Aborts every registered session, for example during shutdown.
   pub fn abort_all(&self) {
     for entry in self.map.borrow().values() {
