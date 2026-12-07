@@ -1,6 +1,7 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
 use std::{
+  cell::RefCell,
   rc::Rc,
   str::from_utf8,
   time::{Duration, Instant},
@@ -31,6 +32,8 @@ use anydb_partition::{
   PartitionStrategy, begin_detach, poll_detach,
 };
 #[cfg(feature = "pg_abi")]
+use anydb_pg_abi::AbiScope;
+#[cfg(feature = "pg_abi")]
 use anydb_pg_abi::parse_created_type_def;
 use anydb_pg_binder::{
   bind_sql, canonical_index_elem, encode_index_expr_raw, index_elem_attr,
@@ -48,7 +51,9 @@ use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
 };
-use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
+use anydb_plugin_spi::{
+  InstallExtOpt, PluginDelta, PluginRegistry, PluginScope, PluginUndoOp, normalize_ext_name,
+};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
 use anydb_sql_ir::PolicyCommand;
@@ -73,7 +78,8 @@ use crate::{
     SequenceEntry, SubscriptionEntry, TableExt, TableRef, ViewEntry,
   },
   partition_host::EmbedPartitionHost,
-  plugin_host::{CFuncLoadReq, PersistedCFunc, PersistedExtension},
+  plugin_host::{PersistedCFunc, PersistedExtension},
+  plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
@@ -259,19 +265,33 @@ struct DdlCtx<'a, 'ast> {
   budget: TimeoutBudget,
 }
 
+/// Plugin state shared by every DDL path that may mutate extensions.
+#[derive(Clone, Copy)]
+pub(crate) struct PluginDdl<'a> {
+  pub(crate) engine: &'a EngineCtx,
+  pub(crate) auth: &'a SessionIdentity,
+  pub(crate) txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
+  pub(crate) budget: TimeoutBudget,
+}
+
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
 /// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL
 /// (so normal DML / query / session commands proceed cleanly).
 pub(crate) async fn try_exec_ddl(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  plugin: PluginDdl<'_>,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &EmbedCatalog,
   bridge: Option<&BridgeCtx<'_>>,
   sql: &str,
 ) -> PgResult<Option<String>> {
   Box::pin(async move {
+    let PluginDdl {
+      engine,
+      auth,
+      txn: plugin_txn,
+      budget,
+    } = plugin;
     let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
     let trimmed = sql.trim_start();
     if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
@@ -297,7 +317,6 @@ pub(crate) async fn try_exec_ddl(
       return Ok(None);
     };
     let arena = &parsed.arena;
-    let budget = bridge.map_or_else(TimeoutBudget::empty, |ctx| ctx.budget);
     let search_li = super::util::effective_search_path(bridge.map(|ctx| ctx.guc));
     let ctx = DdlCtx {
       engine,
@@ -637,7 +656,9 @@ pub(crate) async fn try_exec_ddl(
         }
         // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
         // binds native V1 `.so` symbols; PL/pgSQL falls through.
-        CreateObject::Function(def) => pinned(|| exec_create_function(&ctx, def)).await?,
+        CreateObject::Function(def) => {
+          pinned(|| exec_create_function(&ctx, def, plugin_txn)).await?
+        }
         CreateObject::Extension(def) => {
           Box::pin(exec_create_extension(ExtCreateArgs {
             engine,
@@ -648,6 +669,7 @@ pub(crate) async fn try_exec_ddl(
             arena,
             def,
             sql,
+            plugin_txn,
             budget,
           }))
           .await?;
@@ -852,6 +874,7 @@ pub(crate) async fn try_exec_ddl(
             arena,
             def,
             sql,
+            plugin_txn,
             budget,
           }))
           .await?;
@@ -870,7 +893,7 @@ pub(crate) async fn try_exec_ddl(
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else {
-          exec_drop(&ctx, drop).await?;
+          exec_drop(&ctx, drop, plugin_txn).await?;
         }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
@@ -1251,6 +1274,7 @@ async fn drop_schema(
   auth: &SessionIdentity,
   name: &str,
   stmt: &anydb_parser::DropStmt,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   if check_schema_name(name).is_err() {
@@ -1387,28 +1411,16 @@ async fn drop_schema(
     .tier2
     .drop_schema_routine_li(auth.tenant_id, auth.db_id, schema_id);
   for (ext_name, _) in ext_li {
-    if !engine
-      .plugin_host
-      .other_db_ext_reference(auth.tenant_id, auth.db_id, &ext_name)
-    {
-      let _ = engine
-        .plugin_reg
-        .borrow_mut()
-        .drop_extension(&ext_name, true);
-    }
-    let _ = engine
-      .plugin_host
-      .take_ext_meta(auth.tenant_id, auth.db_id, &ext_name);
-    let _ = engine
-      .plugin_host
-      .take_ext_record(auth.tenant_id, auth.db_id, &ext_name);
+    drop_extension_scope(engine, auth, plugin_txn, &ext_name, false, budget).await?;
   }
   for (func_name, _) in c_func_li {
     if !engine
       .plugin_host
       .other_db_c_func_reference(auth.tenant_id, auth.db_id, &func_name)
     {
-      engine.plugin_host.remove_c_func(&func_name);
+      engine
+        .plugin_host
+        .remove_c_func(PluginScope::new(auth.tenant_id, auth.db_id), &func_name);
     }
     let _ = engine
       .plugin_host
@@ -4690,7 +4702,149 @@ async fn exec_drop_role(
   Ok(())
 }
 
-async fn exec_drop(ctx: &DdlCtx<'_, '_>, drop: &anydb_parser::DropStmt) -> PgResult<()> {
+/// Collects the extension drop order (dependents first) for `key`.
+fn collect_extension_drop_li(
+  registry: &PluginRegistry,
+  scope: PluginScope,
+  key: &str,
+  out: &mut Vec<String>,
+) {
+  let dependent_li: Vec<String> = registry
+    .installed_li_in(scope)
+    .into_iter()
+    .filter(|ext| {
+      ext.name != key
+        && ext
+          .require_li
+          .iter()
+          .any(|req| normalize_ext_name(req) == key)
+    })
+    .map(|ext| ext.name)
+    .collect();
+  for dependent in dependent_li {
+    collect_extension_drop_li(registry, scope, &dependent, out);
+  }
+  if !out.iter().any(|item| item == key) {
+    out.push(key.to_owned());
+  }
+}
+
+/// Returns the persisted record of `name`, falling back to the registry view.
+fn persisted_ext_record(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  name: &str,
+) -> Option<PersistedExtension> {
+  if let Some(record) = engine
+    .plugin_host
+    .ext_record_of(auth.tenant_id, auth.db_id, name)
+  {
+    return Some(record);
+  }
+  engine
+    .plugin_reg
+    .borrow()
+    .installed_in(PluginScope::new(auth.tenant_id, auth.db_id), name)
+    .map(|ext| PersistedExtension {
+      name: ext.name.clone(),
+      schema: ext.schema.clone(),
+      version: ext.version.clone(),
+      relocatable: ext.relocatable,
+      comment: ext.comment.clone(),
+      from_native_abi: ext.from_native_abi,
+    })
+}
+
+/// Drops one extension from the in-memory views and its catalog row.
+///
+/// Inside an explicit transaction the registry snapshot and the previous
+/// `SYS_META_EXT` record are pushed to the undo log so `ROLLBACK` restores
+/// both built-in and native ABI objects.
+async fn drop_extension_scope(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  name: &str,
+  cascade: bool,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let mut order_li = Vec::new();
+  {
+    let registry = engine.plugin_reg.borrow();
+    if registry.is_installed_in(scope, name) {
+      collect_extension_drop_li(&registry, scope, &normalize_ext_name(name), &mut order_li);
+    }
+  }
+  if order_li.is_empty() {
+    order_li.push(normalize_ext_name(name));
+  }
+  type ExtPrevRecord = Option<(SchemaId, u64, PersistedExtension)>;
+  let prev_li: Vec<(String, ExtPrevRecord)> = order_li
+    .iter()
+    .map(|key| {
+      let prev = engine
+        .plugin_host
+        .ext_meta_of(auth.tenant_id, auth.db_id, key)
+        .and_then(|(schema_id, object_id)| {
+          persisted_ext_record(engine, auth, key).map(|record| (schema_id, object_id, record))
+        });
+      (key.clone(), prev)
+    })
+    .collect();
+  match plugin_txn {
+    Some(state_rc) => {
+      let mut state = state_rc.borrow_mut();
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .drop_extension_recorded(name, true, cascade, None, &mut state.delta)
+        .map_err(|err| *err)?;
+    }
+    None => {
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .drop_extension_cascade_in(scope, name, true, None, cascade)
+        .map_err(|err| *err)?;
+    }
+  }
+  for (key, prev) in prev_li {
+    if let Some((schema_id, object_id, _)) = &prev {
+      catalog_store::delete_ext_row(
+        &engine.catalog,
+        auth.tenant_id,
+        auth.db_id,
+        *schema_id,
+        *object_id,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+    }
+    if let Some(state_rc) = plugin_txn {
+      state_rc.borrow_mut().db_undo_li.push(DbUndoOp::Ext {
+        scope,
+        name: key.clone(),
+        prev,
+        next: None,
+      });
+    }
+    let _ = engine
+      .plugin_host
+      .take_ext_meta(auth.tenant_id, auth.db_id, &key);
+    let _ = engine
+      .plugin_host
+      .take_ext_record(auth.tenant_id, auth.db_id, &key);
+  }
+  Ok(())
+}
+
+async fn exec_drop(
+  ctx: &DdlCtx<'_, '_>,
+  drop: &anydb_parser::DropStmt,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -5077,7 +5231,7 @@ async fn exec_drop(ctx: &DdlCtx<'_, '_>, drop: &anydb_parser::DropStmt) -> PgRes
     }
     DropKind::Schema => {
       for name in &name_li {
-        drop_schema(engine, auth, name, drop, budget).await?;
+        drop_schema(engine, auth, name, drop, plugin_txn, budget).await?;
       }
     }
     DropKind::Type | DropKind::Domain => {
@@ -5219,7 +5373,18 @@ async fn exec_drop(ctx: &DdlCtx<'_, '_>, drop: &anydb_parser::DropStmt) -> PgRes
       }
     }
     DropKind::Function => {
-      exec_drop_function(engine, auth, arena, drop, sql, budget).await?;
+      exec_drop_function(
+        PluginDdl {
+          engine,
+          auth,
+          txn: plugin_txn,
+          budget,
+        },
+        arena,
+        drop,
+        sql,
+      )
+      .await?;
     }
     DropKind::Extension => {
       // Validate every target against this database's own installation before
@@ -5263,58 +5428,9 @@ async fn exec_drop(ctx: &DdlCtx<'_, '_>, drop: &anydb_parser::DropStmt) -> PgRes
           }
         }
       }
+      let cascade = matches!(drop.behavior, Some(DropBehavior::Cascade));
       for name in &name_li {
-        if let Some((schema_id, object_id)) =
-          engine
-            .plugin_host
-            .ext_meta_of(auth.tenant_id, auth.db_id, name)
-        {
-          catalog_store::delete_ext_row(
-            &engine.catalog,
-            auth.tenant_id,
-            auth.db_id,
-            schema_id,
-            object_id,
-            budget,
-          )
-          .await
-          .map_err(store_diag)?;
-        }
-      }
-      {
-        let mut reg = engine.plugin_reg.borrow_mut();
-        for name in &name_li {
-          // Another database may still have this extension installed from the
-          // shared registry; only unload it once the last reference is gone.
-          if !engine
-            .plugin_host
-            .other_db_ext_reference(auth.tenant_id, auth.db_id, name)
-          {
-            reg
-              .drop_extension_with_host(name, true, None)
-              .map_err(|err| *err)?;
-          }
-        }
-      }
-      for name in &name_li {
-        let _ = engine
-          .plugin_host
-          .take_ext_meta(auth.tenant_id, auth.db_id, name);
-        let _ = engine
-          .plugin_host
-          .take_ext_record(auth.tenant_id, auth.db_id, name);
-        if !engine
-          .plugin_host
-          .other_db_c_func_reference(auth.tenant_id, auth.db_id, name)
-        {
-          engine.plugin_host.remove_c_func(name);
-        }
-        let _ = engine
-          .plugin_host
-          .take_c_func_meta(auth.tenant_id, auth.db_id, name);
-        let _ = engine
-          .plugin_host
-          .take_ext_record(auth.tenant_id, auth.db_id, name);
+        drop_extension_scope(engine, auth, plugin_txn, name, cascade, budget).await?;
       }
     }
     _ => {}
@@ -6797,13 +6913,17 @@ pub(crate) async fn persist_routine_obj(
 }
 
 async fn exec_drop_function(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  plugin: PluginDdl<'_>,
   arena: &AstArena<'_>,
   drop: &anydb_parser::DropStmt,
   sql: &str,
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let PluginDdl {
+    engine,
+    auth,
+    txn: plugin_txn,
+    budget,
+  } = plugin;
   for &id in arena.list_slice(drop.name_li) {
     let parts = node_id_parts(arena, id);
     let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].as_str());
@@ -6871,13 +6991,44 @@ async fn exec_drop_function(
         .tier2
         .take_routine_meta(auth.tenant_id, auth.db_id, &sig_text);
     }
-    if c_func.is_some() {
-      if !engine
+    if let Some(prev_meta) = c_func {
+      let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+      let prev_loaded = engine
         .plugin_host
-        .other_db_c_func_reference(auth.tenant_id, auth.db_id, name)
-      {
-        engine.plugin_host.remove_c_func(name);
+        .c_func_record_of(auth.tenant_id, auth.db_id, name);
+      let func = prev_loaded.as_ref().and_then(|record| {
+        engine
+          .plugin_reg
+          .borrow()
+          .resolve_func_typed_in(scope, name, &record.arg_ty_li)
+          .cloned()
+      });
+      if let Some(state_rc) = plugin_txn {
+        let mut state = state_rc.borrow_mut();
+        state.db_undo_li.push(DbUndoOp::CFuncMeta {
+          scope,
+          name: name.to_ascii_lowercase(),
+          prev: Some(prev_meta),
+          next: None,
+        });
+        state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+          scope,
+          name: name.to_ascii_lowercase(),
+          prev: prev_loaded.clone(),
+        });
+        if let Some(func) = func.as_ref() {
+          state.delta.push(PluginUndoOp::RestoreFunc(func.clone()));
+        }
       }
+      // The registry must stop resolving the dropped overload immediately;
+      // the transaction delta above restores it if the statement rolls back.
+      if let Some(func) = func {
+        engine
+          .plugin_reg
+          .borrow_mut()
+          .apply_undo_li_in(scope, vec![PluginUndoOp::RemoveFunc(func)]);
+      }
+      engine.plugin_host.remove_c_func(scope, name);
       let _ = engine
         .plugin_host
         .take_c_func_meta(auth.tenant_id, auth.db_id, name);
@@ -6886,7 +7037,11 @@ async fn exec_drop_function(
   Ok(())
 }
 
-async fn exec_create_function(ctx: &DdlCtx<'_, '_>, def: &FunctionDef) -> PgResult<Option<String>> {
+async fn exec_create_function(
+  ctx: &DdlCtx<'_, '_>,
+  def: &FunctionDef,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+) -> PgResult<Option<String>> {
   let DdlCtx {
     engine,
     auth,
@@ -6897,7 +7052,7 @@ async fn exec_create_function(ctx: &DdlCtx<'_, '_>, def: &FunctionDef) -> PgResu
   } = *ctx;
   let default_schema = default_routine_schema(engine, auth, search_li);
   let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
-    return exec_create_c_function(ctx, def).await;
+    return exec_create_c_function(ctx, def, plugin_txn).await;
   };
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   let src = routine.src.clone();
@@ -6950,6 +7105,7 @@ async fn exec_create_function(ctx: &DdlCtx<'_, '_>, def: &FunctionDef) -> PgResu
 async fn exec_create_c_function(
   ctx: &DdlCtx<'_, '_>,
   def: &FunctionDef,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<Option<String>> {
   let DdlCtx {
     engine,
@@ -7036,10 +7192,15 @@ async fn exec_create_c_function(
     strict: def.strict,
     volatility: def.volatility,
   };
+  let prev_c_func =
+    engine
+      .plugin_host
+      .c_func_record_of(auth.tenant_id, auth.db_id, &persisted.name);
   if let Some(object_id) = live_object_id {
-    engine.plugin_host.record_c_func_meta(
-      auth.tenant_id,
-      auth.db_id,
+    record_c_func_meta_scope(
+      engine,
+      auth,
+      plugin_txn,
       &persisted.name,
       schema_id,
       object_id,
@@ -7083,18 +7244,39 @@ async fn exec_create_c_function(
       strict: def.strict,
       returns_set: def.returns_set,
       volatility: def.volatility,
+      db_scope: PluginScope::new(auth.tenant_id, auth.db_id),
+      #[cfg(feature = "pg_abi")]
+      scope: AbiScope::new(auth.tenant_id, auth.db_id),
     },
     &mut reg,
     true,
   )?;
   drop(reg);
-  engine.plugin_host.record_c_func_meta(
-    auth.tenant_id,
-    auth.db_id,
+  record_c_func_meta_scope(
+    engine,
+    auth,
+    plugin_txn,
     &persisted.name,
     schema_id,
     object_id,
   );
+  if let Some(state_rc) = plugin_txn {
+    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+    let mut state = state_rc.borrow_mut();
+    state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+      scope,
+      name: persisted.name.clone(),
+      prev: prev_c_func,
+    });
+    if let Some(func) = engine
+      .plugin_reg
+      .borrow()
+      .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+      .cloned()
+    {
+      state.delta.push(PluginUndoOp::RemoveFunc(func));
+    }
+  }
   Ok(Some(String::from("CREATE FUNCTION")))
 }
 
@@ -7112,6 +7294,134 @@ pub(crate) fn schema_id_for_name(
     .ok_or_else(|| pg_error("3F000", format!("schema \"{schema}\" does not exist")))
 }
 
+/// Installs one built-in extension and commits its catalog row atomically.
+///
+/// The in-memory install is recorded in the transaction delta (or a local
+/// delta for implicit statements). If writing `SYS_META_EXT` fails, the
+/// recorded install is rolled back so no extension object or row leaks.
+async fn install_builtin_scope(
+  plugin: PluginDdl<'_>,
+  name: &str,
+  opt: InstallExtOpt<'_>,
+  pext: &PersistedExtension,
+) -> PgResult<()> {
+  let PluginDdl {
+    engine,
+    auth,
+    txn: plugin_txn,
+    budget,
+  } = plugin;
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let mut local_delta = PluginDelta::new(scope);
+  let mark = plugin_txn.map(|state| state.borrow().delta.savepoint());
+  {
+    let mut registry = engine.plugin_reg.borrow_mut();
+    if !registry.is_installed_in(scope, name) {
+      match plugin_txn {
+        Some(state_rc) => {
+          let mut state = state_rc.borrow_mut();
+          registry
+            .install_builtin_recorded(name, opt, None, &mut state.delta)
+            .map_err(|err| *err)?;
+        }
+        None => {
+          registry
+            .install_builtin_recorded(name, opt, None, &mut local_delta)
+            .map_err(|err| *err)?;
+        }
+      }
+    }
+  }
+  if let Err(err) = persist_extension_record(engine, auth, pext, plugin_txn, budget).await {
+    let mut registry = engine.plugin_reg.borrow_mut();
+    match plugin_txn {
+      Some(state_rc) => {
+        let mut state = state_rc.borrow_mut();
+        let undo_li = state.delta.rollback_to(mark.unwrap_or(0));
+        registry.apply_undo_li_in(scope, undo_li);
+      }
+      None => {
+        let undo_li = local_delta.take_all();
+        registry.apply_undo_li_in(scope, undo_li);
+      }
+    }
+    return Err(err);
+  }
+  Ok(())
+}
+
+/// Queues the pre-ALTER extension snapshot so a rollback restores it.
+fn record_extension_snapshot(
+  engine: &EngineCtx,
+  scope: PluginScope,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  name: &str,
+) {
+  let Some(state_rc) = plugin_txn else {
+    return;
+  };
+  let snapshot = engine
+    .plugin_reg
+    .borrow()
+    .installed_snapshot_in(scope, name);
+  if let Some(snapshot) = snapshot {
+    state_rc
+      .borrow_mut()
+      .delta
+      .push(PluginUndoOp::RestoreInstalled(Box::new(snapshot)));
+  }
+}
+
+/// Records one native ABI extension and queues its unload on rollback.
+#[cfg(feature = "pg_abi")]
+fn record_installed_scope(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  ext: InstalledExtension,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+) -> PgResult<()> {
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let key = normalize_ext_name(&ext.name);
+  engine
+    .plugin_reg
+    .borrow_mut()
+    .record_installed_in(scope, ext)
+    .map_err(|err| *err)?;
+  if let Some(state_rc) = plugin_txn {
+    state_rc
+      .borrow_mut()
+      .delta
+      .push(PluginUndoOp::RemoveInstalled(key));
+  }
+  Ok(())
+}
+
+/// Records one C-function locator and queues its previous value on rollback.
+fn record_c_func_meta_scope(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  name: &str,
+  schema_id: SchemaId,
+  object_id: u64,
+) {
+  if let Some(state_rc) = plugin_txn {
+    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+    let prev = engine
+      .plugin_host
+      .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+    state_rc.borrow_mut().db_undo_li.push(DbUndoOp::CFuncMeta {
+      scope,
+      name: name.to_ascii_lowercase(),
+      prev,
+      next: Some((schema_id, object_id)),
+    });
+  }
+  engine
+    .plugin_host
+    .record_c_func_meta(auth.tenant_id, auth.db_id, name, schema_id, object_id);
+}
+
 /// Commits one extension record before any in-memory registry mutation.
 ///
 /// When the extension moved to another schema, the updated row is written in
@@ -7120,6 +7430,7 @@ async fn persist_extension_record(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   ext: &PersistedExtension,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let schema_id = schema_id_for_name(engine, auth, &ext.schema)?;
@@ -7135,6 +7446,20 @@ async fn persist_extension_record(
         .map_err(store_diag)?,
     ),
   };
+  if let Some(state_rc) = plugin_txn {
+    let prev = existing.and_then(|(prev_schema, prev_object)| {
+      engine
+        .plugin_host
+        .ext_record_of(auth.tenant_id, auth.db_id, &ext.name)
+        .map(|record| (prev_schema, prev_object, record))
+    });
+    state_rc.borrow_mut().db_undo_li.push(DbUndoOp::Ext {
+      scope: PluginScope::new(auth.tenant_id, auth.db_id),
+      name: normalize_ext_name(&ext.name),
+      prev,
+      next: Some((schema_id, object_id)),
+    });
+  }
   let obj = catalog_store::extension_object(auth.tenant_id, auth.db_id, schema_id, object_id, ext);
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
@@ -7233,6 +7558,7 @@ struct ExtCreateArgs<'a> {
   arena: &'a AstArena<'a>,
   def: &'a CreateExtensionDef,
   sql: &'a str,
+  plugin_txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 }
 
@@ -7246,6 +7572,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
     arena,
     def,
     sql,
+    plugin_txn,
     budget,
   } = args;
   let name = node_list_name(arena, def.name)?;
@@ -7304,8 +7631,6 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         manifest.map(|m| m.comment).unwrap_or_default(),
       )
     };
-    // Commit the catalog row before touching the shared registry, so a failed
-    // write never leaves an in-memory-only installation behind.
     let pext = PersistedExtension {
       name: name.clone(),
       schema: schema_name,
@@ -7314,23 +7639,23 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
       comment,
       from_native_abi: false,
     };
-    persist_extension_record(engine, auth, &pext, budget).await?;
-    if !engine.plugin_reg.borrow().is_installed(&name) {
-      engine
-        .plugin_reg
-        .borrow_mut()
-        .install_builtin_with_host(
-          &name,
-          InstallExtOpt {
-            schema: Some(pext.schema.as_str()),
-            version: Some(pext.version.as_str()),
-            if_not_exists: true,
-            cascade: def.cascade,
-          },
-          None,
-        )
-        .map_err(|err| *err)?;
-    }
+    install_builtin_scope(
+      PluginDdl {
+        engine,
+        auth,
+        txn: plugin_txn,
+        budget,
+      },
+      &name,
+      InstallExtOpt {
+        schema: Some(pext.schema.as_str()),
+        version: Some(pext.version.as_str()),
+        if_not_exists: true,
+        cascade: def.cascade,
+      },
+      &pext,
+    )
+    .await?;
     return Ok(());
   }
 
@@ -7384,6 +7709,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
           name: dep,
           schema: Some(prepared.schema.as_str()),
           cascade: true,
+          plugin_txn,
           budget,
         }))
         .await?;
@@ -7399,24 +7725,52 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
     };
     // Run the install script first: if it fails no `SYS_META_EXT` row exists,
     // so the extension never appears installed without its objects.
-    let needs_script = !engine.plugin_reg.borrow().is_installed(&name);
+    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+    let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, &name);
     let before_func_li = needs_script.then(|| {
       engine
         .plugin_reg
         .borrow()
-        .all_func_li()
+        .all_func_li_in(scope)
         .into_iter()
         .map(|f| f.name)
         .collect::<Vec<String>>()
     });
     if needs_script {
-      run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+      run_extension_script_li(
+        PluginDdl {
+          engine,
+          auth,
+          txn: plugin_txn,
+          budget,
+        },
+        txn,
+        catalog,
+        bridge,
+        &prepared.stmt_li,
+      )
+      .await?;
     }
-    persist_extension_record(engine, auth, &pext, budget).await?;
+    // Script-declared types are registered before the catalog row so a later
+    // failure can undo them through the same delta as every other object.
+    let (type_name_li, mut local_delta) = if needs_script {
+      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+    } else {
+      (Vec::new(), PluginDelta::new(scope))
+    };
+    if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
+      if plugin_txn.is_none() {
+        let undo_li = local_delta.take_all();
+        engine
+          .plugin_reg
+          .borrow_mut()
+          .apply_undo_li_in(scope, undo_li);
+      }
+      return Err(err);
+    }
     if let Some(before_func_li) = before_func_li {
-      let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
       let mut new_func_li = Vec::new();
-      for f in engine.plugin_reg.borrow().all_func_li() {
+      for f in engine.plugin_reg.borrow().all_func_li_in(scope) {
         if !before_func_li.contains(&f.name) && !new_func_li.contains(&f.name) {
           new_func_li.push(f.name);
         }
@@ -7437,7 +7791,37 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         index_am_li: Vec::new(),
         require_li: Vec::new(),
       };
-      let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
+      if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+        if plugin_txn.is_none() {
+          let undo_li = local_delta.take_all();
+          engine
+            .plugin_reg
+            .borrow_mut()
+            .apply_undo_li_in(scope, undo_li);
+          if let Some((schema_id, object_id)) =
+            engine
+              .plugin_host
+              .ext_meta_of(auth.tenant_id, auth.db_id, &name)
+          {
+            let _ = catalog_store::delete_ext_row(
+              &engine.catalog,
+              auth.tenant_id,
+              auth.db_id,
+              schema_id,
+              object_id,
+              budget,
+            )
+            .await;
+            let _ = engine
+              .plugin_host
+              .take_ext_meta(auth.tenant_id, auth.db_id, &name);
+            let _ = engine
+              .plugin_host
+              .take_ext_record(auth.tenant_id, auth.db_id, &name);
+          }
+        }
+        return Err(err);
+      }
     }
     Ok(())
   }
@@ -7452,8 +7836,17 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
 }
 
 /// Registers every `CREATE TYPE` declared by a native extension script and returns its names.
+///
+/// The registrations are queued on the transaction delta when one is active.
+/// Without a transaction the returned local delta lets the caller undo a
+/// failed native install before it leaks a script-declared type.
 #[cfg(feature = "pg_abi")]
-fn register_script_type_li(engine: &EngineCtx, stmt_li: &[String]) -> Vec<String> {
+fn register_script_type_li(
+  engine: &EngineCtx,
+  scope: PluginScope,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  stmt_li: &[String],
+) -> (Vec<String>, PluginDelta) {
   let mut type_li: Vec<PluginTypeDef> = Vec::new();
   for stmt in stmt_li {
     let Some(def) = parse_created_type_def(stmt) else {
@@ -7466,13 +7859,19 @@ fn register_script_type_li(engine: &EngineCtx, stmt_li: &[String]) -> Vec<String
       None => type_li.push(def),
     }
   }
+  let mut local_delta = PluginDelta::new(scope);
   {
     let mut registry = engine.plugin_reg.borrow_mut();
     for ty in &type_li {
-      registry.register_type(ty.clone());
+      registry.register_type_in(scope, ty.clone());
+      let undo = PluginUndoOp::RemoveType(ty.name.clone());
+      match plugin_txn {
+        Some(state_rc) => state_rc.borrow_mut().delta.push(undo),
+        None => local_delta.push(undo),
+      }
     }
   }
-  type_li.into_iter().map(|ty| ty.name).collect()
+  (type_li.into_iter().map(|ty| ty.name).collect(), local_delta)
 }
 
 #[cfg(feature = "pg_abi")]
@@ -7485,6 +7884,7 @@ struct ExtNameReq<'a> {
   name: &'a str,
   schema: Option<&'a str>,
   cascade: bool,
+  plugin_txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 }
 
@@ -7499,6 +7899,7 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     name,
     schema,
     cascade,
+    plugin_txn,
     budget,
   } = req;
   if engine
@@ -7534,23 +7935,23 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
       comment,
       from_native_abi: false,
     };
-    persist_extension_record(engine, auth, &pext, budget).await?;
-    if !engine.plugin_reg.borrow().is_installed(name) {
-      engine
-        .plugin_reg
-        .borrow_mut()
-        .install_builtin_with_host(
-          name,
-          InstallExtOpt {
-            schema: Some(pext.schema.as_str()),
-            version: Some(pext.version.as_str()),
-            if_not_exists: true,
-            cascade,
-          },
-          None,
-        )
-        .map_err(|err| *err)?;
-    }
+    install_builtin_scope(
+      PluginDdl {
+        engine,
+        auth,
+        txn: plugin_txn,
+        budget,
+      },
+      name,
+      InstallExtOpt {
+        schema: Some(pext.schema.as_str()),
+        version: Some(pext.version.as_str()),
+        if_not_exists: true,
+        cascade,
+      },
+      &pext,
+    )
+    .await?;
     return Ok(());
   }
   let prepared = engine
@@ -7566,13 +7967,41 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
   };
   // Run the install script before writing the catalog row so a failing native
   // extension never shows up as installed in `SYS_META_EXT`.
-  let needs_script = !engine.plugin_reg.borrow().is_installed(name);
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, name);
   if needs_script {
-    run_extension_script_li(engine, auth, txn, catalog, bridge, &prepared.stmt_li).await?;
+    run_extension_script_li(
+      PluginDdl {
+        engine,
+        auth,
+        txn: plugin_txn,
+        budget,
+      },
+      txn,
+      catalog,
+      bridge,
+      &prepared.stmt_li,
+    )
+    .await?;
   }
-  persist_extension_record(engine, auth, &pext, budget).await?;
+  // Register script types before persisting so every later failure can undo
+  // them through the transaction delta or the local fallback delta.
+  let (type_name_li, mut local_delta) = if needs_script {
+    register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+  } else {
+    (Vec::new(), PluginDelta::new(scope))
+  };
+  if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
+    if plugin_txn.is_none() {
+      let undo_li = local_delta.take_all();
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .apply_undo_li_in(scope, undo_li);
+    }
+    return Err(err);
+  }
   if needs_script {
-    let type_name_li = register_script_type_li(engine, &prepared.stmt_li);
     let ext = InstalledExtension {
       oid: 0,
       name: prepared.name,
@@ -7589,15 +8018,44 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
       index_am_li: Vec::new(),
       require_li: Vec::new(),
     };
-    let _ = engine.plugin_reg.borrow_mut().record_installed(ext);
+    if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+      if plugin_txn.is_none() {
+        let undo_li = local_delta.take_all();
+        engine
+          .plugin_reg
+          .borrow_mut()
+          .apply_undo_li_in(scope, undo_li);
+        if let Some((schema_id, object_id)) =
+          engine
+            .plugin_host
+            .ext_meta_of(auth.tenant_id, auth.db_id, name)
+        {
+          let _ = catalog_store::delete_ext_row(
+            &engine.catalog,
+            auth.tenant_id,
+            auth.db_id,
+            schema_id,
+            object_id,
+            budget,
+          )
+          .await;
+          let _ = engine
+            .plugin_host
+            .take_ext_meta(auth.tenant_id, auth.db_id, name);
+          let _ = engine
+            .plugin_host
+            .take_ext_record(auth.tenant_id, auth.db_id, name);
+        }
+      }
+      return Err(err);
+    }
   }
   Ok(())
 }
 
 #[cfg(feature = "pg_abi")]
 async fn run_extension_script_li(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  plugin: PluginDdl<'_>,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   catalog: &EmbedCatalog,
   bridge: Option<&BridgeCtx<'_>>,
@@ -7612,15 +8070,7 @@ async fn run_extension_script_li(
     if upper.starts_with("COMMENT ") || upper.starts_with("SET ") || upper.starts_with("GRANT ") {
       continue;
     }
-    let _ = Box::pin(try_exec_ddl(
-      engine,
-      auth,
-      txn.clone(),
-      catalog,
-      bridge,
-      trimmed,
-    ))
-    .await?;
+    let _ = Box::pin(try_exec_ddl(plugin, txn.clone(), catalog, bridge, trimmed)).await?;
   }
   Ok(())
 }
@@ -7634,6 +8084,7 @@ struct ExtAlterArgs<'a> {
   arena: &'a AstArena<'a>,
   def: &'a AlterExtensionDef,
   sql: &'a str,
+  plugin_txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 }
 
@@ -7694,6 +8145,7 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
     arena,
     def,
     sql,
+    plugin_txn,
     budget,
   } = args;
   let name = node_list_name(arena, def.name)?;
@@ -7713,19 +8165,26 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
         comment: existing.comment,
         from_native_abi: existing.from_native_abi,
       };
-      persist_extension_record(engine, auth, &pext, budget).await?;
-      // The registry entry is shared by every database, so only relocate it
-      // when this database is the last reference; each database still renders
-      // its own schema from the per-database record.
-      if !engine
-        .plugin_host
-        .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
-        && engine.plugin_reg.borrow().is_installed(&name)
+      persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
+      if engine
+        .plugin_reg
+        .borrow()
+        .is_installed_in(PluginScope::new(auth.tenant_id, auth.db_id), &name)
       {
+        record_extension_snapshot(
+          engine,
+          PluginScope::new(auth.tenant_id, auth.db_id),
+          plugin_txn,
+          &name,
+        );
         engine
           .plugin_reg
           .borrow_mut()
-          .rename_extension_schema(&name, &new_schema)
+          .rename_extension_schema_in(
+            PluginScope::new(auth.tenant_id, auth.db_id),
+            &name,
+            &new_schema,
+          )
           .map_err(|err| *err)?;
       }
     }
@@ -7742,7 +8201,19 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
           target_ver.as_deref(),
           &existing.schema,
         )?;
-        run_extension_script_li(engine, auth, txn, catalog, bridge, &stmt_li).await?;
+        run_extension_script_li(
+          PluginDdl {
+            engine,
+            auth,
+            txn: plugin_txn,
+            budget,
+          },
+          txn,
+          catalog,
+          bridge,
+          &stmt_li,
+        )
+        .await?;
         let pext = PersistedExtension {
           name: existing.name.clone(),
           schema: existing.schema.clone(),
@@ -7751,16 +8222,22 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
           comment: existing.comment.clone(),
           from_native_abi: existing.from_native_abi,
         };
-        persist_extension_record(engine, auth, &pext, budget).await?;
-        if !engine
-          .plugin_host
-          .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
-          && engine.plugin_reg.borrow().is_installed(&name)
+        persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
+        if engine
+          .plugin_reg
+          .borrow()
+          .is_installed_in(PluginScope::new(auth.tenant_id, auth.db_id), &name)
         {
+          record_extension_snapshot(
+            engine,
+            PluginScope::new(auth.tenant_id, auth.db_id),
+            plugin_txn,
+            &name,
+          );
           engine
             .plugin_reg
             .borrow_mut()
-            .update_extension_version(&name, &dest)
+            .update_extension_version_in(PluginScope::new(auth.tenant_id, auth.db_id), &name, &dest)
             .map_err(|err| *err)?;
         }
         return Ok(());
@@ -7776,16 +8253,22 @@ async fn exec_alter_extension(args: ExtAlterArgs<'_>) -> PgResult<()> {
           comment: existing.comment.clone(),
           from_native_abi: existing.from_native_abi,
         };
-        persist_extension_record(engine, auth, &pext, budget).await?;
-        if !engine
-          .plugin_host
-          .other_db_ext_reference(auth.tenant_id, auth.db_id, &name)
-          && engine.plugin_reg.borrow().is_installed(&name)
+        persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
+        if engine
+          .plugin_reg
+          .borrow()
+          .is_installed_in(PluginScope::new(auth.tenant_id, auth.db_id), &name)
         {
+          record_extension_snapshot(
+            engine,
+            PluginScope::new(auth.tenant_id, auth.db_id),
+            plugin_txn,
+            &name,
+          );
           engine
             .plugin_reg
             .borrow_mut()
-            .update_extension_version(&name, &dest)
+            .update_extension_version_in(PluginScope::new(auth.tenant_id, auth.db_id), &name, &dest)
             .map_err(|err| *err)?;
         }
       }

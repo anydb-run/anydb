@@ -286,6 +286,14 @@ Datum memctx_roundtrip(FunctionCallInfo fcinfo) {
   return (Datum)(int64_t)1;
 }
 
+EXPORT_V1(alloc_overflow)
+Datum alloc_overflow(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  /* One byte past PostgreSQL's MaxAllocSize forces errstart/errfinish + siglongjmp. */
+  void *ptr = palloc((size_t)0x40000000);
+  return (Datum)(ptr != NULL);
+}
+
 EXPORT_V1(spi_eval_int)
 Datum spi_eval_int(FunctionCallInfo fcinfo) {
   char *sql = (char *)text_to_cstring((const void *)fcinfo->args[0].value);

@@ -8,7 +8,9 @@
 use anydb_parser::{CreateObject, Node, NodeId};
 use anydb_pg_proto::pg_error;
 
-use crate::catalog_store::live_routine_sig_li;
+use crate::catalog_store::{
+  MetaKey, delete_ext_row, extension_object, live_routine_sig_li, persist_c_func_row,
+};
 mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
@@ -55,6 +57,7 @@ use anydb_plpgsql::{
   ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
   Stmt as PlStmt,
 };
+use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use anydb_sysview::ReplicationSlotMeta;
 use anydb_usage::UsageSink;
@@ -82,6 +85,7 @@ use self::{
 use crate::{
   engine::{CatalogDirectory, EmbedCatalog, EngineCtx, SequenceEvalGuard},
   metric::RuntimeMetric,
+  plugin_txn::{DbUndoOp, PluginTxnState, apply_db_undo_op},
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
 
@@ -521,6 +525,10 @@ pub struct EmbedSqlSession {
   local_guc_undo_li: Vec<LocalGucUndo>,
   /// Undo-log length at each open savepoint, keyed by savepoint name.
   guc_savepoint_li: Vec<(String, usize)>,
+  /// Transaction-scoped plugin undo log, present only inside `BEGIN`.
+  plugin_txn: Option<Rc<RefCell<PluginTxnState>>>,
+  /// Registry/database-view undo marks of each open plugin savepoint.
+  plugin_savepoint_li: Vec<(String, usize, usize)>,
   /// Whether the current transaction rejects writes.
   txn_read_only: bool,
   /// Isolation level applied to the next explicit transaction.
@@ -541,6 +549,7 @@ enum LocalGucUndo {
 
 impl Drop for EmbedSqlSession {
   fn drop(&mut self) {
+    self.rollback_plugin_in_memory();
     self.engine.tier2.drop_session(self.tier2_id);
     self
       .engine
@@ -647,6 +656,8 @@ impl EmbedSqlSession {
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
       local_guc_undo_li: Vec::new(),
       guc_savepoint_li: Vec::new(),
+      plugin_txn: None,
+      plugin_savepoint_li: Vec::new(),
       txn_read_only: false,
       default_isolation: None,
       simple_batch_budget: TimeoutBudget::empty(),
@@ -1091,6 +1102,7 @@ impl EmbedSqlSession {
       let stripped = strip_comment(sql);
       let text = stripped.trim().trim_end_matches(';').trim();
       self.reset_output();
+      self.sync_plugin_scope();
       if text.is_empty() {
         return Ok(());
       }
@@ -1294,8 +1306,12 @@ impl EmbedSqlSession {
             effect: Rc::new(RefCell::new(EvalEffect::default())),
           });
           Box::pin(try_exec_ddl(
-            &self.engine,
-            &self.auth,
+            ddl::PluginDdl {
+              engine: &self.engine,
+              auth: &self.auth,
+              txn: self.plugin_txn.as_ref(),
+              budget,
+            },
             txn_rc,
             catalog.as_ref(),
             bridge_owned.as_ref(),
@@ -1771,6 +1787,182 @@ impl EmbedSqlSession {
     Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
   }
 
+  /// Database scope owned by this authenticated session.
+  fn plugin_scope(&self) -> PluginScope {
+    PluginScope::new(self.auth.tenant_id, self.auth.db_id)
+  }
+
+  /// Selects this session's database view for scope-less registry lookups.
+  fn sync_plugin_scope(&self) {
+    self
+      .engine
+      .plugin_reg
+      .borrow_mut()
+      .set_scope(self.plugin_scope());
+  }
+
+  /// Ensures an explicit transaction owns a plugin undo log.
+  fn ensure_plugin_txn(&mut self) {
+    let scope = self.plugin_scope();
+    if self.plugin_txn.is_none() {
+      self.plugin_txn = Some(Rc::new(RefCell::new(PluginTxnState::new(scope))));
+    }
+    self.sync_plugin_scope();
+  }
+
+  /// Applies every plugin undo operation after `delta_mark`/`db_mark`.
+  async fn rollback_plugin_to(&mut self, delta_mark: usize, db_mark: usize, budget: TimeoutBudget) {
+    let Some(state_rc) = self.plugin_txn.as_ref().map(Rc::clone) else {
+      return;
+    };
+    let mut undone_li: Vec<DbUndoOp> = Vec::new();
+    {
+      let mut state = state_rc.borrow_mut();
+      let scope = state.delta.scope();
+      let registry_op_li = state.delta.rollback_to(delta_mark);
+      self
+        .engine
+        .plugin_reg
+        .borrow_mut()
+        .apply_undo_li_in(scope, registry_op_li);
+      while state.db_undo_li.len() > db_mark {
+        if let Some(op) = state.db_undo_li.pop() {
+          undone_li.push(op);
+        }
+      }
+    }
+    for op in &undone_li {
+      apply_db_undo_op(&self.engine.plugin_host, op);
+    }
+    self.reconcile_plugin_catalog(&undone_li, budget).await;
+  }
+
+  /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
+  async fn reconcile_plugin_catalog(&self, undone_li: &[DbUndoOp], budget: TimeoutBudget) {
+    for op in undone_li {
+      match op {
+        DbUndoOp::Ext {
+          scope,
+          name: _,
+          prev,
+          next,
+        } => match prev {
+          Some((schema_id, object_id, record)) => {
+            let obj =
+              extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
+            let _ = self.engine.catalog.put_extension(&obj, budget).await;
+            if let Some((next_schema, next_object)) = next
+              && (*next_schema, *next_object) != (*schema_id, *object_id)
+            {
+              let _ = delete_ext_row(
+                &self.engine.catalog,
+                scope.tenant_id,
+                scope.db_id,
+                *next_schema,
+                *next_object,
+                budget,
+              )
+              .await;
+            }
+          }
+          None => {
+            if let Some((schema_id, object_id)) = next {
+              let _ = delete_ext_row(
+                &self.engine.catalog,
+                scope.tenant_id,
+                scope.db_id,
+                *schema_id,
+                *object_id,
+                budget,
+              )
+              .await;
+            }
+          }
+        },
+        DbUndoOp::CFuncMeta {
+          scope,
+          name,
+          prev,
+          next,
+        } => match prev {
+          // A dropped function must reappear in `SYS_META_EXT`: the restored
+          // in-memory record is re-encoded at its original locator so a later
+          // catalog reload keeps the function alive.
+          Some((schema_id, object_id)) => {
+            if let Some(record) =
+              self
+                .engine
+                .plugin_host
+                .c_func_record_of(scope.tenant_id, scope.db_id, name)
+            {
+              let key = MetaKey {
+                tenant_id: scope.tenant_id,
+                db_id: scope.db_id,
+                schema_id: *schema_id,
+                object_id: *object_id,
+              };
+              let _ = persist_c_func_row(&self.engine.catalog, key, &record, budget).await;
+            }
+            if let Some((next_schema, next_object)) = next
+              && (*next_schema, *next_object) != (*schema_id, *object_id)
+            {
+              let _ = delete_ext_row(
+                &self.engine.catalog,
+                scope.tenant_id,
+                scope.db_id,
+                *next_schema,
+                *next_object,
+                budget,
+              )
+              .await;
+            }
+          }
+          None => {
+            if let Some((schema_id, object_id)) = next {
+              let _ = delete_ext_row(
+                &self.engine.catalog,
+                scope.tenant_id,
+                scope.db_id,
+                *schema_id,
+                *object_id,
+                budget,
+              )
+              .await;
+            }
+          }
+        },
+        DbUndoOp::CFuncLoaded { .. } => {}
+      }
+    }
+  }
+
+  /// Reverts the whole plugin transaction without awaiting catalog cleanup.
+  fn rollback_plugin_in_memory(&mut self) {
+    let Some(state_rc) = self.plugin_txn.as_ref().map(Rc::clone) else {
+      return;
+    };
+    let mut state = state_rc.borrow_mut();
+    let scope = state.delta.scope();
+    let registry_op_li = state.delta.take_all();
+    self
+      .engine
+      .plugin_reg
+      .borrow_mut()
+      .apply_undo_li_in(scope, registry_op_li);
+    while let Some(op) = state.db_undo_li.pop() {
+      apply_db_undo_op(&self.engine.plugin_host, &op);
+    }
+  }
+
+  /// Ends the plugin transaction, rolling it back when requested.
+  async fn finish_plugin_txn(&mut self, commit: bool, budget: TimeoutBudget) {
+    if !commit {
+      self.rollback_plugin_to(0, 0, budget).await;
+    }
+    self.plugin_txn = None;
+    self.plugin_savepoint_li.clear();
+  }
+
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
   async fn exec_begin(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
     if self.txn.is_none() {
@@ -1791,7 +1983,10 @@ impl EmbedSqlSession {
       let txn = self.begin_txn_with(effective_budget, isolation).await?;
       self.txn_start = Some(txn_start);
       self.txn = Some(Rc::new(Mutex::new(txn)));
+      // A nested `BEGIN` is a no-op in PostgreSQL and must keep savepoints.
+      self.plugin_savepoint_li.clear();
     }
+    self.ensure_plugin_txn();
     self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("BEGIN");
     Ok(())
@@ -1815,6 +2010,14 @@ impl EmbedSqlSession {
     self
       .guc_savepoint_li
       .push((name.to_owned(), self.local_guc_undo_li.len()));
+    self.ensure_plugin_txn();
+    let (delta_mark, db_mark) = self
+      .plugin_txn
+      .as_ref()
+      .map_or((0, 0), |state| state.borrow().mark());
+    self
+      .plugin_savepoint_li
+      .push((name.to_owned(), delta_mark, db_mark));
     self.out_tag = String::from("SAVEPOINT");
     Ok(())
   }
@@ -1841,6 +2044,13 @@ impl EmbedSqlSession {
     {
       self.guc_savepoint_li.remove(pos);
     }
+    if let Some(pos) = self
+      .plugin_savepoint_li
+      .iter()
+      .rposition(|(saved, ..)| saved == name)
+    {
+      self.plugin_savepoint_li.remove(pos);
+    }
     self.out_tag = String::from("RELEASE");
     Ok(())
   }
@@ -1862,6 +2072,19 @@ impl EmbedSqlSession {
       .rollback_to_savepoint(name)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     self.rollback_local_guc_to(name);
+    let mark = self
+      .plugin_savepoint_li
+      .iter()
+      .rposition(|(saved, ..)| saved == name);
+    if let Some(pos) = mark {
+      let (_, delta_mark, db_mark) = self.plugin_savepoint_li[pos];
+      self
+        .rollback_plugin_to(delta_mark, db_mark, TimeoutBudget::empty())
+        .await;
+      // PostgreSQL discards every savepoint established after the target, so
+      // stale child marks must not survive a nested `ROLLBACK TO`.
+      self.plugin_savepoint_li.truncate(pos + 1);
+    }
     self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("ROLLBACK");
     Ok(())
@@ -1883,6 +2106,7 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.notify_buf.rollback();
       self.restore_local_guc();
+      self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
       self.txn_state = TransactionStatus::Idle;
       self.out_tag = String::from("ROLLBACK");
@@ -1894,10 +2118,12 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.notify_buf.rollback();
       self.restore_local_guc();
+      self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
       self.txn_state = TransactionStatus::Idle;
       return Err(store_error_diag(err));
     }
+    self.finish_plugin_txn(true, budget).await;
     self.restore_local_guc();
     self.txn_read_only = false;
     let committed = self.notify_buf.commit();
@@ -1929,6 +2155,7 @@ impl EmbedSqlSession {
     self.gin_discard();
     self.notify_buf.rollback();
     self.restore_local_guc();
+    self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
     self.txn_read_only = false;
     self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("ROLLBACK");
@@ -3512,6 +3739,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     if abort.is_aborted() {
       return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
     }
+    self.sync_plugin_scope();
     let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
     let param_oid_li = raw_oid_li.as_slice();
     let stripped = strip_comment(sql);
@@ -3649,6 +3877,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       param_val_li,
       result_format_li,
     } = req;
+    self.sync_plugin_scope();
     if !self.prepared.contains_key(stmt) {
       return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -3748,6 +3977,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       if self.txn_state == TransactionStatus::FailedTransaction {
         return Err(failed_txn_diag());
       }
+      self.sync_plugin_scope();
       let need_run = self
         .portal
         .get(portal)

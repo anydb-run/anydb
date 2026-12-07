@@ -33,5 +33,7 @@ pub use host::{LocalPluginCallCtx, PluginErr, PluginHost, Result, plugin_err};
 pub use registry::{
   AvailableExtension, FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry,
 };
-pub use scope::{BuiltinCatalog, DbPluginState, PluginDelta, PluginScope, PluginUndoOp};
+pub use scope::{
+  BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp,
+};
 pub use set::{PgPlugin, PluginFactory, PluginSet};

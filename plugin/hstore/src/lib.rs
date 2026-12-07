@@ -4,17 +4,17 @@
 //! operation parses the canonical pair text with a single-pass byte state
 //! machine that mirrors `contrib/hstore/hstore_io.c`.
 
-use core::{cmp::Ordering, str::from_utf8};
+use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use anydb_base::{
   Datum, JsonbDoc, OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR,
-  SqlArray, SqlArrayBuilder, SqlArrayRef, SqlType, jsonb_build_object, write_datum_json,
+  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR, SqlArray, SqlArrayBuilder,
+  SqlArrayRef, SqlType, jsonb_build_object, write_datum_json,
 };
 use anydb_plugin_spi::{
   PgPlugin, PluginErr, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginTypeDef, Result, arity_err, plugin_err,
+  PluginTypeDef, Result, arity_err, datum_str, plugin_err,
 };
 use ihash::{HashSet, HashSetExt};
 
@@ -532,18 +532,6 @@ fn format_pair_li(pair_li: &[Pair<'_>]) -> String {
   out
 }
 
-fn text_arg(datum: &OwnedDatum) -> Result<&str> {
-  match datum {
-    OwnedDatum::Text(text) => Ok(text.as_str()),
-    OwnedDatum::Bytea(raw) => from_utf8(raw.as_slice())
-      .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid UTF-8 string")),
-    _ => Err(plugin_err(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "expected text argument",
-    )),
-  }
-}
-
 fn ensure_text_array(array: SqlArrayRef<'_>) -> Result<()> {
   if !array.is_empty() && !is_text_elem(array.elem_type()) {
     return Err(plugin_err(
@@ -570,7 +558,7 @@ fn fn_hstore_in(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   let [raw] = arg_li else {
     return Err(arity_err("hstore_in", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(OwnedDatum::Text(format_pair_li(&pair_li).into()))
 }
 
@@ -578,7 +566,7 @@ fn fn_hstore_out(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   let [raw] = arg_li else {
     return Err(arity_err("hstore_out", arg_li.len()));
   };
-  Ok(OwnedDatum::Text(text_arg(raw)?.to_owned().into()))
+  Ok(OwnedDatum::Text(datum_str(raw)?.to_owned().into()))
 }
 
 fn fn_hstore_kv(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -591,9 +579,9 @@ fn fn_hstore_kv(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   let value = if value.is_null() {
     None
   } else {
-    Some(Cow::Borrowed(text_arg(value)?))
+    Some(Cow::Borrowed(datum_str(value)?))
   };
-  let pair = (Cow::Borrowed(text_arg(key)?), value);
+  let pair = (Cow::Borrowed(datum_str(key)?), value);
   Ok(OwnedDatum::Text(format_pair_li(&[pair]).into()))
 }
 
@@ -655,7 +643,7 @@ fn fn_akeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
   let [raw] = arg_li else {
     return Err(arity_err("akeys", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let key_li: Vec<&str> = pair_li.iter().map(|(key, _)| key.as_ref()).collect();
   SqlArray::from_text_slice(&key_li)
     .map(OwnedDatum::Array)
@@ -666,7 +654,7 @@ fn fn_avals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
   let [raw] = arg_li else {
     return Err(arity_err("avals", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let has_null = pair_li.iter().any(|(_, value)| value.is_none());
   let blob_hint: usize = pair_li
     .iter()
@@ -696,7 +684,7 @@ fn fn_skeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Vec<Vec
   let [raw] = arg_li else {
     return Err(arity_err("skeys", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(
     pair_li
       .into_iter()
@@ -709,7 +697,7 @@ fn fn_svals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Vec<Vec
   let [raw] = arg_li else {
     return Err(arity_err("svals", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(
     pair_li
       .into_iter()
@@ -722,7 +710,7 @@ fn fn_each(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Vec<Vec<
   let [raw] = arg_li else {
     return Err(arity_err("each", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(
     pair_li
       .into_iter()
@@ -838,7 +826,7 @@ fn fn_hstore_to_json(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Resul
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(OwnedDatum::Text(hstore_json_text(&pair_li)?.into()))
 }
 
@@ -849,7 +837,7 @@ fn fn_hstore_to_json_loose(
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json_loose", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(OwnedDatum::Text(hstore_json_loose_text(&pair_li)?.into()))
 }
 
@@ -857,7 +845,7 @@ fn fn_hstore_to_jsonb(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Resu
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let entry_li: Vec<(&str, Datum<'_>)> = pair_li
     .iter()
     .map(|(key, value)| {
@@ -877,7 +865,7 @@ fn fn_hstore_to_jsonb_loose(
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb_loose", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let json = hstore_json_loose_text(&pair_li)?;
   let doc = JsonbDoc::from_json_str(&json)
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to encode hstore as jsonb"))?;
@@ -888,8 +876,8 @@ fn fn_exist(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("exist", arg_li.len()));
   };
-  let key_arg = text_arg(key_arg)?;
-  let mut parser = HstoreParser::new(text_arg(raw)?);
+  let key_arg = datum_str(key_arg)?;
+  let mut parser = HstoreParser::new(datum_str(raw)?);
   while let Some((key, _)) = parser.next_pair()? {
     if key.as_ref() == key_arg {
       return Ok(OwnedDatum::Bool(true));
@@ -902,8 +890,8 @@ fn fn_defined(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("defined", arg_li.len()));
   };
-  let key_arg = text_arg(key_arg)?;
-  let mut parser = HstoreParser::new(text_arg(raw)?);
+  let key_arg = datum_str(key_arg)?;
+  let mut parser = HstoreParser::new(datum_str(raw)?);
   while let Some((key, value)) = parser.next_pair()? {
     if key.as_ref() == key_arg {
       return Ok(OwnedDatum::Bool(value.is_some()));
@@ -916,8 +904,8 @@ fn fn_delete(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedD
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("delete", arg_li.len()));
   };
-  let key_arg = text_arg(key_arg)?;
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let key_arg = datum_str(key_arg)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let kept: Vec<Pair<'_>> = pair_li
     .into_iter()
     .filter(|(key, _)| key.as_ref() != key_arg)
@@ -943,7 +931,7 @@ fn fn_slice(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDa
       key_set.insert(key);
     }
   }
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let selected: Vec<Pair<'_>> = pair_li
     .into_iter()
     .filter(|(key, _)| key_set.contains(key.as_ref()))
@@ -967,7 +955,7 @@ fn fn_slice_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   if ndim == 0 {
     return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
   }
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let mut dim_li = Vec::with_capacity(ndim);
   let mut lbound_li = Vec::with_capacity(ndim);
   for dim in 0..ndim {
@@ -1017,8 +1005,8 @@ fn fn_fetchval(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owne
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("fetchval", arg_li.len()));
   };
-  let key_arg = text_arg(key_arg)?;
-  let mut parser = HstoreParser::new(text_arg(raw)?);
+  let key_arg = datum_str(key_arg)?;
+  let mut parser = HstoreParser::new(datum_str(raw)?);
   while let Some((key, value)) = parser.next_pair()? {
     if key.as_ref() == key_arg {
       return Ok(owned_value(value));
@@ -1039,7 +1027,7 @@ fn fn_exists_any(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   };
   let array = array.as_ref();
   ensure_text_array(array)?;
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let mut key_set: HashSet<&str> = HashSet::with_capacity(pair_li.len());
   for (key, _) in &pair_li {
     key_set.insert(key.as_ref());
@@ -1066,7 +1054,7 @@ fn fn_exists_all(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   };
   let array = array.as_ref();
   ensure_text_array(array)?;
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let mut key_set: HashSet<&str> = HashSet::with_capacity(pair_li.len());
   for (key, _) in &pair_li {
     key_set.insert(key.as_ref());
@@ -1085,8 +1073,8 @@ fn fn_hs_contains(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   let [left, right] = arg_li else {
     return Err(arity_err("hs_contains", arg_li.len()));
   };
-  let left = sorted_pair_li(text_arg(left)?)?;
-  let right = sorted_pair_li(text_arg(right)?)?;
+  let left = sorted_pair_li(datum_str(left)?)?;
+  let right = sorted_pair_li(datum_str(right)?)?;
   Ok(OwnedDatum::Bool(is_subset(&right, &left)))
 }
 
@@ -1094,8 +1082,8 @@ fn fn_hs_contained(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<
   let [left, right] = arg_li else {
     return Err(arity_err("hs_contained", arg_li.len()));
   };
-  let left = sorted_pair_li(text_arg(left)?)?;
-  let right = sorted_pair_li(text_arg(right)?)?;
+  let left = sorted_pair_li(datum_str(left)?)?;
+  let right = sorted_pair_li(datum_str(right)?)?;
   Ok(OwnedDatum::Bool(is_subset(&left, &right)))
 }
 
@@ -1125,8 +1113,8 @@ fn fn_hs_concat(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   let [left, right] = arg_li else {
     return Err(arity_err("hs_concat", arg_li.len()));
   };
-  let left = sorted_pair_li(text_arg(left)?)?;
-  let right = sorted_pair_li(text_arg(right)?)?;
+  let left = sorted_pair_li(datum_str(left)?)?;
+  let right = sorted_pair_li(datum_str(right)?)?;
   let mut out = Vec::with_capacity(left.len() + right.len());
   let mut left_idx = 0;
   let mut right_idx = 0;
@@ -1156,7 +1144,7 @@ fn fn_hstore_to_array(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Resu
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_array", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(OwnedDatum::Array(hstore_to_array_internal(&pair_li, 1)?))
 }
 
@@ -1164,7 +1152,7 @@ fn fn_hstore_to_matrix(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_matrix", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(text_arg(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(raw)?)?;
   Ok(OwnedDatum::Array(hstore_to_array_internal(&pair_li, 2)?))
 }
 

@@ -2,9 +2,9 @@
 //!
 //! The registry splits cleanly into three layers:
 //! 1. an immutable built-in catalog (manifests captured once at boot);
-//! 2. per-database installed extension views recorded from catalog snapshots;
-//! 3. the registries (functions/operators/types/GUCs/index AMs) derived from the
-//!    installed views and rebuilt atomically on multi-node reloads.
+//! 2. per-database runtime views keyed by [`PluginScope`];
+//! 3. the per-view registries (functions/operators/types/GUCs/index AMs)
+//!    derived from the installed views inside each [`DbPluginState`].
 //!
 //! Runtime session GUC overrides do not live here; callers pass them through
 //! [`crate::PluginHost`] so concurrent sessions never share mutable GUC state.
@@ -16,7 +16,7 @@ use anydb_base::{
   SQLSTATE_DATA_EXCEPTION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT, SqlDiag, SqlType,
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   def::{
@@ -25,12 +25,19 @@ use crate::{
   },
   func::{PluginFuncDef, func_key},
   host::{PluginHost, Result, plugin_err},
-  scope::{BuiltinCatalog, PluginDelta, PluginScope, PluginUndoOp},
+  scope::{
+    BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp,
+  },
   set::PgPlugin,
 };
 
 /// SQLSTATE `dependent_objects_still_exist` (`DROP EXTENSION` without `CASCADE`).
 const SQLSTATE_DEPENDENT_OBJECTS_EXIST: &str = "2BP01";
+
+/// View shared by every scope for auto-installed providers.
+fn global_scope() -> PluginScope {
+  PluginScope::default()
+}
 
 /// Exact function signature owned by an installed extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +48,14 @@ pub struct FuncSig {
   pub arg_ty_li: Vec<SqlType>,
   /// Whether the function accepts trailing extra arguments.
   pub variadic: bool,
+}
+
+/// Mutable state threaded through a recursive built-in install.
+struct InstallCtx<'h, 'd> {
+  scope: PluginScope,
+  host: Option<&'h mut dyn PluginHost>,
+  in_progress: Vec<String>,
+  delta: Option<&'d mut PluginDelta>,
 }
 
 /// Contributions registered into the runtime maps by one extension install.
@@ -117,15 +132,10 @@ pub struct InstallExtOpt<'a> {
 pub struct PluginRegistry {
   next_oid: u32,
   builtin: BuiltinCatalog,
-  installed_map: HashMap<String, InstalledExtension>,
-  /// Lower-case function name -> candidate overloads.
-  func_map: HashMap<String, Vec<PluginFuncDef>>,
-  /// Operator symbol -> candidate operand-type overloads.
-  op_map: HashMap<String, Vec<PluginOpDef>>,
-  type_map: HashMap<String, PluginTypeDef>,
-  guc_map: HashMap<String, String>,
-  guc_def_map: HashMap<String, PluginGucDef>,
-  index_am_map: HashMap<String, PluginIndexAmDef>,
+  /// Database view selected by scope-less lookups.
+  active_scope: PluginScope,
+  /// Per-`(tenant, database)` runtime object views.
+  db_map: HashMap<PluginScope, DbPluginState>,
 }
 
 impl Default for PluginRegistry {
@@ -136,10 +146,12 @@ impl Default for PluginRegistry {
 
 impl fmt::Debug for PluginRegistry {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let state = self.state();
     f.debug_struct("PluginRegistry")
       .field("builtin_cnt", &self.builtin.len())
-      .field("installed_cnt", &self.installed_map.len())
-      .field("func_cnt", &self.func_map.len())
+      .field("scope_cnt", &self.db_map.len())
+      .field("installed_cnt", &state.map_or(0, DbPluginState::len))
+      .field("func_cnt", &state.map_or(0, |state| state.func_map.len()))
       .finish_non_exhaustive()
   }
 }
@@ -148,19 +160,26 @@ impl PluginRegistry {
   /// First synthetic `pg_extension.oid` assigned to installed extensions.
   const FIRST_EXT_OID: u32 = 16_384;
 
-  /// Creates an empty registry.
+  /// Creates an empty registry bound to the global scope.
   pub fn new() -> Self {
     Self {
       next_oid: Self::FIRST_EXT_OID,
       builtin: BuiltinCatalog::new(),
-      installed_map: HashMap::new(),
-      func_map: HashMap::new(),
-      op_map: HashMap::new(),
-      type_map: HashMap::new(),
-      guc_map: HashMap::new(),
-      guc_def_map: HashMap::new(),
-      index_am_map: HashMap::new(),
+      active_scope: global_scope(),
+      db_map: HashMap::new(),
     }
+  }
+
+  /// Scope-less lookups operate on this database view.
+  #[inline]
+  pub const fn active_scope(&self) -> PluginScope {
+    self.active_scope
+  }
+
+  /// Selects the database view used by scope-less lookups.
+  #[inline]
+  pub fn set_scope(&mut self, scope: PluginScope) {
+    self.active_scope = scope;
   }
 
   /// Current next candidate extension OID (catalog-assigned OIDs should be seeded here).
@@ -185,6 +204,41 @@ impl PluginRegistry {
     })?;
     self.next_oid = next;
     Ok(oid)
+  }
+
+  fn state(&self) -> Option<&DbPluginState> {
+    self.db_map.get(&self.active_scope)
+  }
+
+  fn state_mut(&mut self) -> &mut DbPluginState {
+    let scope = self.active_scope;
+    self
+      .db_map
+      .entry(scope)
+      .or_insert_with(|| DbPluginState::new(scope))
+  }
+
+  fn state_in(&self, scope: PluginScope) -> Option<&DbPluginState> {
+    self.db_map.get(&scope)
+  }
+
+  fn state_in_mut(&mut self, scope: PluginScope) -> &mut DbPluginState {
+    self
+      .db_map
+      .entry(scope)
+      .or_insert_with(|| DbPluginState::new(scope))
+  }
+
+  /// Looks up one map in `scope`, falling back to the global auto-install view.
+  fn func_cand_li<'a>(&'a self, scope: PluginScope, key: &str) -> Option<&'a Vec<PluginFuncDef>> {
+    self
+      .state_in(scope)
+      .and_then(|state| state.func_map.get(key))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.func_map.get(key))
+      })
   }
 
   /// Registers an available built-in Rust [`PgPlugin`] provider, capturing its manifest once.
@@ -223,13 +277,27 @@ impl PluginRegistry {
     self.builtin.get(&key).map(|entry| entry.manifest.clone())
   }
 
-  /// Returns whether an extension is already installed in this database/instance.
+  /// Returns whether an extension is installed in the active database.
   pub fn is_installed(&self, name: &str) -> bool {
-    let key = normalize_ext_name(name);
-    self.installed_map.contains_key(&key)
+    self.is_installed_in(self.active_scope, name)
   }
 
-  /// Installs a compiled-in Rust plugin, returning `Ok(true)` if newly installed or `Ok(false)` when `if_not_exists` skipped it.
+  /// Returns whether an extension is installed in `scope`.
+  ///
+  /// The global auto-install view is consulted as a fallback so plugins loaded
+  /// without `CREATE EXTENSION` stay visible to every database.
+  pub fn is_installed_in(&self, scope: PluginScope, name: &str) -> bool {
+    let key = normalize_ext_name(name);
+    self
+      .state_in(scope)
+      .is_some_and(|state| state.installed_map.contains_key(&key))
+      || (scope != global_scope()
+        && self
+          .state_in(global_scope())
+          .is_some_and(|state| state.installed_map.contains_key(&key)))
+  }
+
+  /// Installs a compiled-in Rust plugin into the active database.
   pub fn install_builtin(
     &mut self,
     name: &str,
@@ -238,18 +306,37 @@ impl PluginRegistry {
     if_not_exists: bool,
     cascade: bool,
   ) -> Result<bool> {
-    let mut no_host: Option<&mut dyn PluginHost> = None;
-    self.install_builtin_inner(
-      name,
-      InstallExtOpt {
-        schema,
-        version,
-        if_not_exists,
-        cascade,
-      },
-      &mut no_host,
-      &mut Vec::new(),
-    )
+    let opt = InstallExtOpt {
+      schema,
+      version,
+      if_not_exists,
+      cascade,
+    };
+    self.install_builtin_in(self.active_scope, name, opt, None)
+  }
+
+  /// Installs a compiled-in Rust plugin into `scope`, executing its
+  /// [`PgPlugin::on_install`] hook when `host` is active.
+  pub fn install_builtin_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    host: Option<&mut dyn PluginHost>,
+  ) -> Result<bool> {
+    let mut scratch = PluginDelta::new(scope);
+    let mut ctx = InstallCtx {
+      scope,
+      host,
+      in_progress: Vec::new(),
+      delta: Some(&mut scratch),
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = scratch.take_all();
+      self.apply_undo_li_in(scope, undo_li);
+    }
+    outcome
   }
 
   /// Installs a compiled-in Rust plugin, executing its [`PgPlugin::on_install`] hook when `host` is active.
@@ -257,20 +344,23 @@ impl PluginRegistry {
     &mut self,
     name: &str,
     opt: InstallExtOpt<'_>,
-    mut host: Option<&mut dyn PluginHost>,
+    host: Option<&mut dyn PluginHost>,
   ) -> Result<bool> {
-    self.install_builtin_inner(name, opt, &mut host, &mut Vec::new())
+    self.install_builtin_in(self.active_scope, name, opt, host)
   }
 
   fn install_builtin_inner(
     &mut self,
     name: &str,
     opt: InstallExtOpt<'_>,
-    host: &mut Option<&mut dyn PluginHost>,
-    in_progress: &mut Vec<String>,
+    ctx: &mut InstallCtx<'_, '_>,
   ) -> Result<bool> {
+    let scope = ctx.scope;
     let key = normalize_ext_name(name);
-    if self.installed_map.contains_key(&key) {
+    if self
+      .state_in(scope)
+      .is_some_and(|state| state.installed_map.contains_key(&key))
+    {
       if opt.if_not_exists {
         return Ok(false);
       }
@@ -279,15 +369,15 @@ impl PluginRegistry {
         format!("extension \"{key}\" already exists"),
       ));
     }
-    if in_progress.iter().any(|item| item == &key) {
+    if ctx.in_progress.iter().any(|item| item == &key) {
       return Err(plugin_err(
         SQLSTATE_DATA_EXCEPTION,
         format!("extension dependency cycle detected at \"{key}\""),
       ));
     }
-    in_progress.push(key.clone());
-    let outcome = self.install_builtin_checked(&key, opt, host, in_progress);
-    in_progress.pop();
+    ctx.in_progress.push(key.clone());
+    let outcome = self.install_builtin_checked(&key, opt, ctx);
+    ctx.in_progress.pop();
     outcome
   }
 
@@ -295,9 +385,9 @@ impl PluginRegistry {
     &mut self,
     key: &str,
     opt: InstallExtOpt<'_>,
-    host: &mut Option<&mut dyn PluginHost>,
-    in_progress: &mut Vec<String>,
+    ctx: &mut InstallCtx<'_, '_>,
   ) -> Result<bool> {
+    let scope = ctx.scope;
     let entry = self.builtin.get(key).cloned().ok_or_else(|| {
       plugin_err(
         SQLSTATE_UNDEFINED_OBJECT,
@@ -315,7 +405,10 @@ impl PluginRegistry {
     }
     for req in &manifest.require_li {
       let req_key = normalize_ext_name(req);
-      if !self.installed_map.contains_key(&req_key) {
+      let present = self
+        .state_in(scope)
+        .is_some_and(|state| state.installed_map.contains_key(&req_key));
+      if !present {
         if opt.cascade {
           self.install_builtin_inner(
             &req_key,
@@ -325,8 +418,7 @@ impl PluginRegistry {
               if_not_exists: true,
               cascade: true,
             },
-            host,
-            in_progress,
+            ctx,
           )?;
         } else {
           return Err(Box::new(
@@ -345,12 +437,11 @@ impl PluginRegistry {
       .map(str::to_owned)
       .or(manifest.schema.clone())
       .unwrap_or_else(|| String::from("public"));
-    let oid = self.alloc_oid()?;
-    let contribution = self.register_contribution(&entry.plugin);
-    if let Some(sql_host) = host.as_mut().map(|inner| &mut **inner)
+    let contribution = register_contribution_into(self.state_in_mut(scope), &entry.plugin);
+    if let Some(sql_host) = ctx.host.as_deref_mut()
       && let Err(err) = entry.plugin.on_install(sql_host)
     {
-      self.undo_contribution(&contribution);
+      undo_contribution_in(self.state_in_mut(scope), &contribution);
       return Err(err);
     }
     let Contribution {
@@ -361,234 +452,88 @@ impl PluginRegistry {
       guc_name_li,
       index_am_li,
     } = contribution;
-    self.installed_map.insert(
-      key.to_owned(),
-      InstalledExtension {
-        oid,
-        name: key.to_owned(),
-        schema: target_schema,
-        version: opt
-          .version
-          .map(str::to_owned)
-          .unwrap_or(manifest.default_version),
-        relocatable: manifest.relocatable,
-        comment: manifest.comment,
-        from_native_abi: false,
-        func_name_li,
-        func_sig_li,
-        type_name_li,
-        op_def_li,
-        guc_name_li,
-        index_am_li,
-        require_li: manifest.require_li,
-      },
-    );
+    let oid = self.alloc_oid()?;
+    self.state_in_mut(scope).insert(InstalledExtension {
+      oid,
+      name: key.to_owned(),
+      schema: target_schema,
+      version: opt
+        .version
+        .map(str::to_owned)
+        .unwrap_or(manifest.default_version),
+      relocatable: manifest.relocatable,
+      comment: manifest.comment,
+      from_native_abi: false,
+      func_name_li,
+      func_sig_li,
+      type_name_li,
+      op_def_li,
+      guc_name_li,
+      index_am_li,
+      require_li: manifest.require_li,
+    });
+    if let Some(delta) = ctx.delta.as_mut() {
+      delta.push(PluginUndoOp::RemoveInstalled(key.to_owned()));
+    }
     Ok(true)
-  }
-
-  /// Registers every object contributed by `plugin`, recording exact ownership.
-  fn register_contribution(&mut self, plugin: &Rc<dyn PgPlugin>) -> Contribution {
-    let mut contribution = Contribution::default();
-    for func in plugin.func_li() {
-      let sig = FuncSig {
-        name: func.name.clone(),
-        arg_ty_li: func.arg_ty_li.clone(),
-        variadic: func.variadic,
-      };
-      if !contribution.func_name_li.contains(&func.name) {
-        contribution.func_name_li.push(func.name.clone());
-      }
-      self.register_func(func);
-      contribution.func_sig_li.push(sig);
-    }
-    for op in plugin.op_li() {
-      self.register_op(op.clone());
-      contribution.op_def_li.push(op);
-    }
-    for ty in plugin.type_li() {
-      contribution.type_name_li.push(ty.name.clone());
-      self.register_type(ty);
-    }
-    for guc in plugin.guc_li() {
-      contribution.guc_name_li.push(guc.name.clone());
-      self.register_guc(guc);
-    }
-    for am in plugin.index_am_li() {
-      self.merge_index_am(&am);
-      contribution.index_am_li.push(am);
-    }
-    contribution
-  }
-
-  fn undo_contribution(&mut self, contribution: &Contribution) {
-    for sig in &contribution.func_sig_li {
-      self.remove_func_sig(sig);
-    }
-    for op in &contribution.op_def_li {
-      self.remove_op(op);
-    }
-    for name in &contribution.type_name_li {
-      self.type_map.remove(&normalize_type_key(name));
-    }
-    for name in &contribution.guc_name_li {
-      let key = normalize_type_key(name);
-      self.guc_map.remove(&key);
-      self.guc_def_map.remove(&key);
-    }
-    for am in &contribution.index_am_li {
-      self.remove_index_am(am);
-    }
-  }
-
-  /// Registers a scalar or set-returning function (used by both built-in plugins and `LANGUAGE C`).
-  pub fn register_func(&mut self, mut func: PluginFuncDef) {
-    func.name = func.name.to_ascii_lowercase();
-    let entry = self.func_map.entry(func.name.clone()).or_default();
-    if let Some(existing) = entry
-      .iter_mut()
-      .find(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
-    {
-      *existing = func;
-    } else {
-      entry.push(func);
-    }
-  }
-
-  fn remove_func_sig(&mut self, sig: &FuncSig) {
-    let key = sig.name.to_ascii_lowercase();
-    let empty = if let Some(entry) = self.func_map.get_mut(&key) {
-      entry.retain(|func| !(func.arg_ty_li == sig.arg_ty_li && func.variadic == sig.variadic));
-      entry.is_empty()
-    } else {
-      false
-    };
-    if empty {
-      self.func_map.remove(&key);
-    }
-  }
-
-  /// Registers an operator backed by a plugin function; duplicate keys overwrite.
-  pub fn register_op(&mut self, op: PluginOpDef) {
-    let entry = self.op_map.entry(op.symbol.clone()).or_default();
-    if let Some(existing) = entry
-      .iter_mut()
-      .find(|prev| prev.left_ty == op.left_ty && prev.right_ty == op.right_ty)
-    {
-      *existing = op;
-    } else {
-      entry.push(op);
-    }
-  }
-
-  fn remove_op(&mut self, op: &PluginOpDef) {
-    let empty = if let Some(entry) = self.op_map.get_mut(&op.symbol) {
-      entry.retain(|item| !(item.left_ty == op.left_ty && item.right_ty == op.right_ty));
-      entry.is_empty()
-    } else {
-      false
-    };
-    if empty {
-      self.op_map.remove(&op.symbol);
-    }
-  }
-
-  /// Registers a custom plugin SQL type.
-  pub fn register_type(&mut self, mut ty: PluginTypeDef) {
-    ty.name = ty.name.to_ascii_lowercase();
-    self.type_map.insert(ty.name.clone(), ty);
-  }
-
-  /// Registers a custom plugin GUC variable, seeding its default when unset.
-  pub fn register_guc(&mut self, mut guc: PluginGucDef) {
-    guc.name = guc.name.to_ascii_lowercase();
-    self
-      .guc_map
-      .entry(guc.name.clone())
-      .or_insert_with(|| guc.default_val.clone());
-    self.guc_def_map.insert(guc.name.clone(), guc);
-  }
-
-  /// Merges the opclasses contributed by `am` into the access method registry.
-  fn merge_index_am(&mut self, am: &PluginIndexAmDef) {
-    let key = am.name.to_ascii_lowercase();
-    let entry = self
-      .index_am_map
-      .entry(key.clone())
-      .or_insert_with(|| PluginIndexAmDef {
-        name: key,
-        opclass_li: Vec::new(),
-      });
-    for opclass in &am.opclass_li {
-      if !entry.opclass_li.contains(opclass) {
-        entry.opclass_li.push(opclass.clone());
-      }
-    }
-  }
-
-  fn remove_index_am(&mut self, owned: &PluginIndexAmDef) {
-    let key = owned.name.to_ascii_lowercase();
-    let empty = if let Some(entry) = self.index_am_map.get_mut(&key) {
-      entry
-        .opclass_li
-        .retain(|opclass| !owned.opclass_li.contains(opclass));
-      entry.opclass_li.is_empty()
-    } else {
-      false
-    };
-    if empty {
-      self.index_am_map.remove(&key);
-    }
   }
 
   /// Records an installed extension (including extensions loaded via `plugin/pg_abi`).
   ///
   /// Returns the assigned OID, or a `program_limit_exceeded` error when the OID
   /// space is exhausted rather than silently wrapping.
-  pub fn record_installed(&mut self, mut ext: InstalledExtension) -> Result<u32> {
+  pub fn record_installed(&mut self, ext: InstalledExtension) -> Result<u32> {
+    self.record_installed_in(self.active_scope, ext)
+  }
+
+  /// Records an installed extension inside `scope`.
+  pub fn record_installed_in(
+    &mut self,
+    scope: PluginScope,
+    mut ext: InstalledExtension,
+  ) -> Result<u32> {
     if ext.oid == 0 {
       ext.oid = self.alloc_oid()?;
     } else if ext.oid >= self.next_oid {
       self.next_oid = ext.oid.saturating_add(1);
     }
     let key = normalize_ext_name(&ext.name);
-    ext.name = key.clone();
+    ext.name = key;
     let oid = ext.oid;
-    self.installed_map.insert(key, ext);
+    self.state_in_mut(scope).insert(ext);
     Ok(oid)
   }
 
-  /// Atomically replaces the installed view from a TiKV catalog snapshot.
-  ///
-  /// Built-in contributions are re-registered from the captured manifests; native
-  /// C-function handlers must be re-registered by `plugin/pg_abi` before calling
-  /// this method. The rebuild is done into fresh maps so readers never observe a
-  /// partially loaded catalog.
+  /// Atomically replaces the active database view from a TiKV catalog snapshot.
   pub fn reconcile(&mut self, installed_li: Vec<InstalledExtension>) -> Result<()> {
-    let mut installed_map: HashMap<String, InstalledExtension> =
-      HashMap::with_capacity(installed_li.len());
-    let mut rebuilt = RegistryMap::default();
+    let scope = self.active_scope;
+    let mut state = DbPluginState::new(scope);
     for ext in installed_li {
       let key = normalize_ext_name(&ext.name);
       if !ext.from_native_abi
         && let Some(entry) = self.builtin.get(&key).cloned()
       {
-        register_into(&mut rebuilt, &entry.plugin);
+        register_contribution_into(&mut state, &entry.plugin);
       }
-      installed_map.insert(key, ext);
+      state.insert(ext);
     }
-    self.installed_map = installed_map;
-    self.func_map = rebuilt.func_map;
-    self.op_map = rebuilt.op_map;
-    self.type_map = rebuilt.type_map;
-    self.guc_map = rebuilt.guc_map;
-    self.guc_def_map = rebuilt.guc_def_map;
-    self.index_am_map = rebuilt.index_am_map;
+    self.db_map.insert(scope, state);
     Ok(())
   }
 
   /// Removes an installed extension and any functions/operators/types/GUCs/opclasses it owns.
   pub fn drop_extension(&mut self, name: &str, if_exists: bool) -> Result<bool> {
-    self.drop_extension_cascade(name, if_exists, None, false)
+    self.drop_extension_cascade_in(self.active_scope, name, if_exists, None, false)
+  }
+
+  /// Removes an installed extension inside `scope` without cascading.
+  pub fn drop_extension_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    if_exists: bool,
+  ) -> Result<bool> {
+    self.drop_extension_cascade_in(scope, name, if_exists, None, false)
   }
 
   /// Removes an installed extension, running [`PgPlugin::on_drop`] when `host` is supplied.
@@ -598,7 +543,7 @@ impl PluginRegistry {
     if_exists: bool,
     host: Option<&mut dyn PluginHost>,
   ) -> Result<bool> {
-    self.drop_extension_cascade(name, if_exists, host, false)
+    self.drop_extension_cascade_in(self.active_scope, name, if_exists, host, false)
   }
 
   /// Removes an installed extension, optionally cascading through dependent extensions.
@@ -606,11 +551,26 @@ impl PluginRegistry {
     &mut self,
     name: &str,
     if_exists: bool,
-    mut host: Option<&mut dyn PluginHost>,
+    host: Option<&mut dyn PluginHost>,
+    cascade: bool,
+  ) -> Result<bool> {
+    self.drop_extension_cascade_in(self.active_scope, name, if_exists, host, cascade)
+  }
+
+  /// Removes an installed extension inside `scope`, optionally cascading.
+  pub fn drop_extension_cascade_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    if_exists: bool,
+    host: Option<&mut dyn PluginHost>,
     cascade: bool,
   ) -> Result<bool> {
     let key = normalize_ext_name(name);
-    if !self.installed_map.contains_key(&key) {
+    if !self
+      .state_in(scope)
+      .is_some_and(|state| state.installed_map.contains_key(&key))
+    {
       if if_exists {
         return Ok(false);
       }
@@ -619,16 +579,13 @@ impl PluginRegistry {
         format!("extension \"{key}\" does not exist"),
       ));
     }
+    let mut order_li = Vec::new();
+    self.drop_order_in(scope, &key, &mut order_li);
     if !cascade
-      && let Some(dependent) = self.installed_map.values().find(|ext| {
-        ext.name != key
-          && ext
-            .require_li
-            .iter()
-            .any(|req| normalize_ext_name(req) == key)
-      })
+      && order_li.len() > 1
+      && let Some(dependent) = order_li.first()
     {
-      let dependent = dependent.name.clone();
+      let dependent = dependent.clone();
       return Err(Box::new(
         SqlDiag::new(
           SQLSTATE_DEPENDENT_OBJECTS_EXIST,
@@ -639,73 +596,90 @@ impl PluginRegistry {
         .with_hint("Use CASCADE to drop the dependent extension as well."),
       ));
     }
-    if cascade {
-      let dependent_li: Vec<String> = self
-        .installed_map
-        .values()
-        .filter(|ext| {
-          ext.name != key
-            && ext
-              .require_li
-              .iter()
-              .any(|req| normalize_ext_name(req) == key)
-        })
-        .map(|ext| ext.name.clone())
-        .collect();
-      // Cascaded dependents are removed without lifecycle hooks; their own
-      // plugins observe the drop through the catalog reload that follows.
-      for dependent in dependent_li {
-        self.drop_extension_cascade(&dependent, true, None, true)?;
-      }
+    let mut host = host;
+    for drop_key in order_li {
+      self.drop_one_in(scope, &drop_key, &mut host)?;
     }
-    if let Some(plugin) = self.builtin.get(&key).map(|entry| entry.plugin.clone())
+    Ok(true)
+  }
+
+  /// Extensions that must be dropped before `key`, deepest dependents first.
+  fn drop_order_in(&self, scope: PluginScope, key: &str, out: &mut Vec<String>) {
+    let Some(state) = self.state_in(scope) else {
+      return;
+    };
+    let dependent_li: Vec<String> = state
+      .installed_map
+      .values()
+      .filter(|ext| {
+        ext.name != key
+          && ext
+            .require_li
+            .iter()
+            .any(|req| normalize_ext_name(req) == key)
+      })
+      .map(|ext| ext.name.clone())
+      .collect();
+    for dependent in dependent_li {
+      self.drop_order_in(scope, &dependent, out);
+    }
+    if !out.iter().any(|item| item == key) {
+      out.push(key.to_owned());
+    }
+  }
+
+  /// Removes one extension from `scope`, running its lifecycle hook when present.
+  fn drop_one_in(
+    &mut self,
+    scope: PluginScope,
+    key: &str,
+    host: &mut Option<&mut dyn PluginHost>,
+  ) -> Result<Option<InstalledSnapshot>> {
+    let Some(ext) = self
+      .state_in(scope)
+      .and_then(|state| state.get(key))
+      .cloned()
+    else {
+      return Ok(None);
+    };
+    let snapshot = self.state_in(scope).map_or_else(
+      || DbPluginState::new(scope).snapshot_of(&ext),
+      |state| state.snapshot_of(&ext),
+    );
+    if let Some(plugin) = self.builtin.get(key).map(|entry| entry.plugin.clone())
       && let Some(sql_host) = host.as_mut()
     {
       plugin.on_drop(&mut **sql_host)?;
     }
-    let ext = self
-      .installed_map
-      .remove(&key)
-      .ok_or_else(|| plugin_err(SQLSTATE_UNDEFINED_OBJECT, "extension disappeared"))?;
-    self.remove_owned(&ext);
-    Ok(true)
+    if let Some(removed) = self.state_in_mut(scope).remove(key) {
+      self.state_in_mut(scope).remove_owned(&removed);
+    }
+    Ok(Some(snapshot))
   }
 
-  fn remove_owned(&mut self, ext: &InstalledExtension) {
-    if ext.func_sig_li.is_empty() {
-      for name in &ext.func_name_li {
-        self.func_map.remove(&name.to_ascii_lowercase());
-      }
-    } else {
-      for sig in &ext.func_sig_li {
-        self.remove_func_sig(sig);
-      }
-    }
-    for op in &ext.op_def_li {
-      self.remove_op(op);
-    }
-    for name in &ext.type_name_li {
-      self.type_map.remove(&normalize_type_key(name));
-    }
-    for name in &ext.guc_name_li {
-      let key = normalize_type_key(name);
-      self.guc_map.remove(&key);
-      self.guc_def_map.remove(&key);
-    }
-    for am in &ext.index_am_li {
-      self.remove_index_am(am);
-    }
-  }
-
-  /// Moves a relocatable installed extension to `new_schema`.
+  /// Moves a relocatable installed extension of the active database to `new_schema`.
   pub fn rename_extension_schema(&mut self, name: &str, new_schema: &str) -> Result<()> {
+    self.rename_extension_schema_in(self.active_scope, name, new_schema)
+  }
+
+  /// Moves a relocatable installed extension inside `scope` to `new_schema`.
+  pub fn rename_extension_schema_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    new_schema: &str,
+  ) -> Result<()> {
     let key = normalize_ext_name(name);
-    let Some(ext) = self.installed_map.get_mut(&key) else {
-      return Err(plugin_err(
-        SQLSTATE_UNDEFINED_OBJECT,
-        format!("extension \"{key}\" does not exist"),
-      ));
-    };
+    let ext = self
+      .db_map
+      .get_mut(&scope)
+      .and_then(|state| state.installed_map.get_mut(&key))
+      .ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" does not exist"),
+        )
+      })?;
     if !ext.relocatable {
       return Err(plugin_err(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -718,20 +692,46 @@ impl PluginRegistry {
 
   /// Updates an installed extension's recorded version string.
   pub fn update_extension_version(&mut self, name: &str, new_version: &str) -> Result<()> {
+    self.update_extension_version_in(self.active_scope, name, new_version)
+  }
+
+  /// Updates an installed extension's version inside `scope`.
+  pub fn update_extension_version_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    new_version: &str,
+  ) -> Result<()> {
     let key = normalize_ext_name(name);
-    let Some(ext) = self.installed_map.get_mut(&key) else {
-      return Err(plugin_err(
-        SQLSTATE_UNDEFINED_OBJECT,
-        format!("extension \"{key}\" does not exist"),
-      ));
-    };
+    let ext = self
+      .db_map
+      .get_mut(&scope)
+      .and_then(|state| state.installed_map.get_mut(&key))
+      .ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" does not exist"),
+        )
+      })?;
     ext.version = new_version.to_owned();
     Ok(())
   }
 
-  /// Looks up a registered custom index access method by name.
+  /// Looks up a registered custom index access method in the active database.
   pub fn index_am(&self, name: &str) -> Option<&PluginIndexAmDef> {
-    self.index_am_map.get(ascii_lower(name).as_ref())
+    self.index_am_in(self.active_scope, name)
+  }
+
+  /// Looks up a registered custom index access method in `scope`.
+  pub fn index_am_in(&self, scope: PluginScope, name: &str) -> Option<&PluginIndexAmDef> {
+    self
+      .state_in(scope)
+      .and_then(|state| state.index_am_map.get(ascii_lower(name).as_ref()))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.index_am_map.get(ascii_lower(name).as_ref()))
+      })
   }
 
   /// Returns whether a custom index access method is currently registered.
@@ -741,25 +741,68 @@ impl PluginRegistry {
 
   /// Looks up the registered definition of a custom GUC.
   pub fn guc_def(&self, name: &str) -> Option<&PluginGucDef> {
-    self.guc_def_map.get(ascii_lower(name).as_ref())
+    self.guc_def_in(self.active_scope, name)
   }
 
-  /// Iterates every registered custom GUC definition.
+  /// Looks up a custom GUC definition inside `scope`.
+  pub fn guc_def_in(&self, scope: PluginScope, name: &str) -> Option<&PluginGucDef> {
+    let key = ascii_lower(name);
+    self
+      .state_in(scope)
+      .and_then(|state| state.guc_def_map.get(key.as_ref()))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.guc_def_map.get(key.as_ref()))
+      })
+  }
+
+  /// Iterates every registered custom GUC definition visible in the active database.
   pub fn guc_def_iter(&self) -> impl Iterator<Item = &PluginGucDef> {
-    self.guc_def_map.values()
+    let mut out: Vec<&PluginGucDef> = Vec::new();
+    for scope in [self.active_scope, global_scope()] {
+      if let Some(state) = self.state_in(scope) {
+        for guc in state.guc_def_map.values() {
+          if !out.iter().any(|existing| existing.name == guc.name) {
+            out.push(guc);
+          }
+        }
+      }
+    }
+    out.into_iter()
   }
 
   /// Looks up a single installed extension record by name.
   pub fn installed(&self, name: &str) -> Option<&InstalledExtension> {
-    let key = normalize_ext_name(name);
-    self.installed_map.get(&key)
+    self.installed_in(self.active_scope, name)
   }
 
-  /// Resolves a plugin function matching `name` and `arg_cnt`, without silently
-  /// falling back to an arbitrary overload on arity mismatch.
+  /// Looks up a single installed extension record inside `scope`.
+  pub fn installed_in(&self, scope: PluginScope, name: &str) -> Option<&InstalledExtension> {
+    self
+      .state_in(scope)
+      .and_then(|state| state.get(name))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.get(name))
+      })
+  }
+
+  /// Resolves a plugin function matching `name` and `arg_cnt` in the active database.
   pub fn resolve_func(&self, name: &str, arg_cnt: usize) -> Option<&PluginFuncDef> {
+    self.resolve_func_in(self.active_scope, name, arg_cnt)
+  }
+
+  /// Resolves a plugin function matching `name` and `arg_cnt` inside `scope`.
+  pub fn resolve_func_in(
+    &self,
+    scope: PluginScope,
+    name: &str,
+    arg_cnt: usize,
+  ) -> Option<&PluginFuncDef> {
     let key = func_key(name);
-    let cand_li = self.func_map.get(key.as_ref())?;
+    let cand_li = self.func_cand_li(scope, key.as_ref())?;
     cand_li
       .iter()
       .find(|func| func.arg_ty_li.len() == arg_cnt)
@@ -770,11 +813,20 @@ impl PluginRegistry {
       })
   }
 
-  /// Resolves a plugin function by exact argument types, handling polymorphic
-  /// (`anyelement`/`anynonarray`) and implicit `unknown`/`varchar` coercions.
+  /// Resolves a plugin function by exact argument types in the active database.
   pub fn resolve_func_typed(&self, name: &str, arg_ty_li: &[SqlType]) -> Option<&PluginFuncDef> {
+    self.resolve_func_typed_in(self.active_scope, name, arg_ty_li)
+  }
+
+  /// Resolves a plugin function by exact argument types inside `scope`.
+  pub fn resolve_func_typed_in(
+    &self,
+    scope: PluginScope,
+    name: &str,
+    arg_ty_li: &[SqlType],
+  ) -> Option<&PluginFuncDef> {
     let key = func_key(name);
-    let cand_li = self.func_map.get(key.as_ref())?;
+    let cand_li = self.func_cand_li(scope, key.as_ref())?;
     let mut best: Option<(u32, &PluginFuncDef)> = None;
     for func in cand_li {
       let Some(score) = func_match_score(arg_ty_li, func) else {
@@ -787,14 +839,32 @@ impl PluginRegistry {
     best.map(|(_, func)| func)
   }
 
-  /// Resolves a plugin operator by token and operand types, including polymorphic fallbacks.
+  /// Resolves a plugin operator by token and operand types in the active database.
   pub fn resolve_op(
     &self,
     symbol: &str,
     left_ty: Option<SqlType>,
     right_ty: SqlType,
   ) -> Option<&PluginOpDef> {
-    let cand_li = self.op_map.get(symbol)?;
+    self.resolve_op_in(self.active_scope, symbol, left_ty, right_ty)
+  }
+
+  /// Resolves a plugin operator by token and operand types inside `scope`.
+  pub fn resolve_op_in(
+    &self,
+    scope: PluginScope,
+    symbol: &str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+  ) -> Option<&PluginOpDef> {
+    let cand_li = self
+      .state_in(scope)
+      .and_then(|state| state.op_map.get(symbol))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.op_map.get(symbol))
+      })?;
     cand_li
       .iter()
       .find(|op| op.left_ty == left_ty && op.right_ty == right_ty)
@@ -836,56 +906,123 @@ impl PluginRegistry {
       })
   }
 
-  /// Resolves a custom type registered by an installed extension.
+  /// Resolves a custom type registered by an installed extension in the active database.
   pub fn resolve_type(&self, name: &str) -> Option<&PluginTypeDef> {
-    self.type_map.get(ascii_lower(name).as_ref())
+    self.resolve_type_in(self.active_scope, name)
   }
 
-  /// Reads a registered extension GUC value.
-  pub fn get_guc(&self, name: &str) -> Option<&str> {
+  /// Resolves a custom type registered inside `scope`.
+  pub fn resolve_type_in(&self, scope: PluginScope, name: &str) -> Option<&PluginTypeDef> {
     self
-      .guc_map
-      .get(ascii_lower(name).as_ref())
+      .state_in(scope)
+      .and_then(|state| state.type_map.get(ascii_lower(name).as_ref()))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.type_map.get(ascii_lower(name).as_ref()))
+      })
+  }
+
+  /// Reads a registered extension GUC value in the active database.
+  pub fn get_guc(&self, name: &str) -> Option<&str> {
+    self.get_guc_in(self.active_scope, name)
+  }
+
+  /// Reads a registered extension GUC value inside `scope`.
+  pub fn get_guc_in(&self, scope: PluginScope, name: &str) -> Option<&str> {
+    self
+      .state_in(scope)
+      .and_then(|state| state.guc_map.get(ascii_lower(name).as_ref()))
+      .or_else(|| {
+        self
+          .state_in(global_scope())
+          .and_then(|state| state.guc_map.get(ascii_lower(name).as_ref()))
+      })
       .map(String::as_str)
   }
 
-  /// Updates an extension GUC value.
-  ///
-  /// Session-scoped callers should prefer routing writes through
-  /// [`PluginHost::set_guc`] so overrides stay isolated per session.
+  /// Updates an extension GUC value in the active database.
   pub fn set_guc(&mut self, name: &str, value: impl Into<String>) {
+    self.set_guc_in(self.active_scope, name, value);
+  }
+
+  /// Updates an extension GUC value inside `scope`.
+  pub fn set_guc_in(&mut self, scope: PluginScope, name: &str, value: impl Into<String>) {
     self
+      .state_in_mut(scope)
       .guc_map
       .insert(ascii_lower(name).into_owned(), value.into());
   }
 
-  /// Direct mutable access to the internal GUC map for building [`crate::LocalPluginCallCtx`].
+  /// Direct mutable access to the active GUC map for building [`crate::LocalPluginCallCtx`].
   pub fn guc_map_mut(&mut self) -> &mut HashMap<String, String> {
-    &mut self.guc_map
+    &mut self.state_mut().guc_map
   }
 
-  /// Borrows every installed extension record.
+  /// Borrows every installed extension record visible in the active database.
   pub fn installed_iter(&self) -> impl Iterator<Item = &InstalledExtension> {
-    self.installed_map.values()
+    let mut out: Vec<&InstalledExtension> = Vec::new();
+    for scope in [self.active_scope, global_scope()] {
+      if let Some(state) = self.state_in(scope) {
+        for ext in state.installed_map.values() {
+          if !out.iter().any(|existing| existing.name == ext.name) {
+            out.push(ext);
+          }
+        }
+      }
+    }
+    out.into_iter()
   }
 
-  /// Borrows every registered function overload.
+  /// Borrows every registered function overload visible in the active database.
   pub fn func_iter(&self) -> impl Iterator<Item = &PluginFuncDef> {
-    self.func_map.values().flatten()
+    let mut out: Vec<&PluginFuncDef> = Vec::new();
+    for scope in [self.active_scope, global_scope()] {
+      if let Some(state) = self.state_in(scope) {
+        for cand_li in state.func_map.values() {
+          for func in cand_li {
+            if !out.iter().any(|existing| same_overload(existing, func)) {
+              out.push(func);
+            }
+          }
+        }
+      }
+    }
+    out.into_iter()
   }
 
   /// Lists every installed extension sorted by OID (`pg_extension`).
   pub fn installed_li(&self) -> Vec<InstalledExtension> {
-    let mut out: Vec<InstalledExtension> = self.installed_map.values().cloned().collect();
+    self.installed_li_in(self.active_scope)
+  }
+
+  /// Lists every installed extension visible inside `scope`, sorted by OID.
+  pub fn installed_li_in(&self, scope: PluginScope) -> Vec<InstalledExtension> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for view in [scope, global_scope()] {
+      if let Some(state) = self.state_in(view) {
+        for ext in state.installed_map.values() {
+          if seen.insert(ext.name.clone()) {
+            out.push(ext.clone());
+          }
+        }
+      }
+    }
     out.sort_by_key(|ext| ext.oid);
     out
   }
 
   /// Lists every built-in and installed extension sorted by name (`pg_available_extensions`).
   pub fn available_li(&self) -> Vec<AvailableExtension> {
-    let mut out = Vec::with_capacity(self.builtin.len() + self.installed_map.len());
+    self.available_li_in(self.active_scope)
+  }
+
+  /// Lists every built-in and installed extension visible inside `scope`.
+  pub fn available_li_in(&self, scope: PluginScope) -> Vec<AvailableExtension> {
+    let mut out = Vec::with_capacity(self.builtin.len());
     for (name, entry) in self.builtin.iter() {
-      let installed = self.installed_map.get(name);
+      let installed = self.installed_in(scope, name);
       out.push(AvailableExtension {
         name: name.clone(),
         default_version: entry.manifest.default_version.clone(),
@@ -893,14 +1030,20 @@ impl PluginRegistry {
         comment: entry.manifest.comment.clone(),
       });
     }
-    for (name, installed) in &self.installed_map {
-      if !self.builtin.contains(name) {
-        out.push(AvailableExtension {
-          name: name.clone(),
-          default_version: installed.version.clone(),
-          installed_version: Some(installed.version.clone()),
-          comment: installed.comment.clone(),
-        });
+    let mut seen: HashSet<String> = HashSet::new();
+    for view in [scope, global_scope()] {
+      if let Some(state) = self.state_in(view) {
+        for (name, installed) in &state.installed_map {
+          if self.builtin.contains(name) || !seen.insert(name.clone()) {
+            continue;
+          }
+          out.push(AvailableExtension {
+            name: name.clone(),
+            default_version: installed.version.clone(),
+            installed_version: Some(installed.version.clone()),
+            comment: installed.comment.clone(),
+          });
+        }
       }
     }
     out.sort_by(|left, right| left.name.cmp(&right.name));
@@ -909,12 +1052,97 @@ impl PluginRegistry {
 
   /// Lists every registered plugin function across all installed extensions.
   pub fn all_func_li(&self) -> Vec<PluginFuncDef> {
-    let mut out = Vec::with_capacity(self.func_map.values().map(Vec::len).sum());
-    for list in self.func_map.values() {
-      out.extend(list.iter().cloned());
+    self.all_func_li_in(self.active_scope)
+  }
+
+  /// Lists every registered plugin function visible inside `scope`.
+  pub fn all_func_li_in(&self, scope: PluginScope) -> Vec<PluginFuncDef> {
+    let mut out: Vec<PluginFuncDef> = Vec::new();
+    for view in [scope, global_scope()] {
+      if let Some(state) = self.state_in(view) {
+        for cand_li in state.func_map.values() {
+          for func in cand_li {
+            if !out.iter().any(|existing| same_overload(existing, func)) {
+              out.push(func.clone());
+            }
+          }
+        }
+      }
     }
     out.sort_by(|left, right| left.name.cmp(&right.name));
     out
+  }
+
+  /// Builds an isolated read view of `scope` for one query.
+  ///
+  /// The returned registry shares the immutable built-in catalog but owns a
+  /// private copy of the scope's installed extensions, functions, operators,
+  /// types and GUCs, so query-time mutation cannot leak across databases.
+  #[must_use]
+  pub fn scoped_view(&self, scope: PluginScope) -> PluginRegistry {
+    let mut out = Self::new();
+    out.builtin = self.builtin.clone();
+    out.next_oid = self.next_oid;
+    let mut state = DbPluginState::new(scope);
+    if let Some(source) = self.state_in(scope) {
+      state.merge_from(source);
+    }
+    if scope != global_scope()
+      && let Some(global) = self.state_in(global_scope())
+    {
+      state.merge_absent(global);
+    }
+    out.db_map.insert(scope, state);
+    out.active_scope = scope;
+    out
+  }
+
+  /// Registers a scalar or set-returning function in the active database.
+  pub fn register_func(&mut self, func: PluginFuncDef) {
+    register_func_into(self.state_mut(), func);
+  }
+
+  /// Registers a scalar or set-returning function inside `scope`.
+  pub fn register_func_in(&mut self, scope: PluginScope, func: PluginFuncDef) {
+    register_func_into(self.state_in_mut(scope), func);
+  }
+
+  /// Registers an operator backed by a plugin function in the active database.
+  pub fn register_op(&mut self, op: PluginOpDef) {
+    register_op_into(self.state_mut(), op);
+  }
+
+  /// Registers an operator inside `scope`; duplicate keys overwrite.
+  pub fn register_op_in(&mut self, scope: PluginScope, op: PluginOpDef) {
+    register_op_into(self.state_in_mut(scope), op);
+  }
+
+  /// Registers a custom plugin SQL type in the active database.
+  pub fn register_type(&mut self, ty: PluginTypeDef) {
+    register_type_into(self.state_mut(), ty);
+  }
+
+  /// Registers a custom plugin SQL type inside `scope`.
+  pub fn register_type_in(&mut self, scope: PluginScope, ty: PluginTypeDef) {
+    register_type_into(self.state_in_mut(scope), ty);
+  }
+
+  /// Registers a custom plugin GUC variable in the active database.
+  pub fn register_guc(&mut self, guc: PluginGucDef) {
+    register_guc_into(self.state_mut(), guc);
+  }
+
+  /// Registers a custom plugin GUC variable inside `scope`.
+  pub fn register_guc_in(&mut self, scope: PluginScope, guc: PluginGucDef) {
+    register_guc_into(self.state_in_mut(scope), guc);
+  }
+
+  /// Captures the exact objects of one installed extension inside `scope`.
+  #[must_use]
+  pub fn installed_snapshot_in(&self, scope: PluginScope, name: &str) -> Option<InstalledSnapshot> {
+    let state = self.state_in(scope)?;
+    let ext = state.get(name)?;
+    Some(state.snapshot_of(ext))
   }
 
   /// Opens a transactional undo log bound to one database scope.
@@ -926,10 +1154,14 @@ impl PluginRegistry {
   /// Applies the recorded reverse operations and empties `delta`.
   pub fn rollback_delta(&mut self, delta: &mut PluginDelta) {
     let op_li = delta.take_all();
-    self.apply_undo_li(op_li);
+    self.apply_undo_li_in(delta.scope(), op_li);
   }
 
-  /// Installs a built-in plugin while recording the transaction undo operation.
+  /// Installs a built-in plugin into `delta.scope()` and records every undo op.
+  ///
+  /// Prerequisites installed by `CASCADE` are recorded as they succeed. If any
+  /// later step fails the operations queued by this call are rolled back, so a
+  /// failed cascade install leaves no extension behind.
   pub fn install_builtin_recorded(
     &mut self,
     name: &str,
@@ -937,82 +1169,269 @@ impl PluginRegistry {
     host: Option<&mut dyn PluginHost>,
     delta: &mut PluginDelta,
   ) -> Result<bool> {
-    let before_li: Vec<String> = self.installed_map.keys().cloned().collect();
-    let installed = self.install_builtin_with_host(name, opt, host)?;
-    if installed {
-      // Record cascaded prerequisites too, in installation order; the delta
-      // replays reverse operations, so dependents unload before their deps.
-      for ext in self.installed_li() {
-        if !before_li.contains(&ext.name) {
-          delta.push(PluginUndoOp::RemoveInstalled(ext.name));
-        }
-      }
+    let scope = delta.scope();
+    let mark = delta.savepoint();
+    let mut ctx = InstallCtx {
+      scope,
+      host,
+      in_progress: Vec::new(),
+      delta: Some(delta),
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = delta.rollback_to(mark);
+      self.apply_undo_li_in(scope, undo_li);
     }
-    Ok(installed)
+    outcome
   }
 
-  /// Drops an extension while recording the transaction undo operation.
+  /// Drops extensions inside `delta.scope()` and records their full snapshots.
+  ///
+  /// With `cascade` every dependent extension is dropped as well, and rolling
+  /// the delta back restores both built-in and native ABI objects.
   pub fn drop_extension_recorded(
     &mut self,
     name: &str,
     if_exists: bool,
+    cascade: bool,
     host: Option<&mut dyn PluginHost>,
     delta: &mut PluginDelta,
   ) -> Result<bool> {
-    let prev = self.installed(name).cloned();
-    let dropped = self.drop_extension_with_host(name, if_exists, host)?;
-    if dropped && let Some(ext) = prev {
-      delta.push(PluginUndoOp::RestoreInstalled(ext));
+    let scope = delta.scope();
+    let key = normalize_ext_name(name);
+    if !self
+      .state_in(scope)
+      .is_some_and(|state| state.installed_map.contains_key(&key))
+    {
+      if if_exists {
+        return Ok(false);
+      }
+      return Err(plugin_err(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!("extension \"{key}\" does not exist"),
+      ));
     }
-    Ok(dropped)
+    let mut order_li = Vec::new();
+    self.drop_order_in(scope, &key, &mut order_li);
+    if !cascade
+      && order_li.len() > 1
+      && let Some(dependent) = order_li.first()
+    {
+      let dependent = dependent.clone();
+      return Err(Box::new(
+        SqlDiag::new(
+          SQLSTATE_DEPENDENT_OBJECTS_EXIST,
+          format!(
+            "cannot drop extension \"{key}\" because extension \"{dependent}\" depends on it"
+          ),
+        )
+        .with_hint("Use CASCADE to drop the dependent extension as well."),
+      ));
+    }
+    let mark = delta.savepoint();
+    let mut host = host;
+    for drop_key in order_li {
+      match self.drop_one_in(scope, &drop_key, &mut host) {
+        Ok(Some(snapshot)) => delta.push(PluginUndoOp::RestoreInstalled(Box::new(snapshot))),
+        Ok(None) => {}
+        Err(err) => {
+          let undo_li = delta.rollback_to(mark);
+          self.apply_undo_li_in(scope, undo_li);
+          return Err(err);
+        }
+      }
+    }
+    Ok(true)
   }
 
   /// Applies reverse operations in the order supplied by [`PluginDelta`].
   pub fn apply_undo_li(&mut self, op_li: Vec<PluginUndoOp>) {
+    self.apply_undo_li_in(self.active_scope, op_li);
+  }
+
+  /// Applies reverse operations to exactly one database scope.
+  pub fn apply_undo_li_in(&mut self, scope: PluginScope, op_li: Vec<PluginUndoOp>) {
     for op in op_li {
       match op {
         PluginUndoOp::RemoveFunc(func) => {
-          self.remove_func_sig(&FuncSig {
-            name: func.name,
-            arg_ty_li: func.arg_ty_li,
-            variadic: func.variadic,
-          });
+          self
+            .state_in_mut(scope)
+            .remove_func_sig(&func.name, &func.arg_ty_li, func.variadic);
         }
-        PluginUndoOp::RestoreFunc(func) => self.register_func(func),
-        PluginUndoOp::RemoveOp(op) => self.remove_op(&op),
-        PluginUndoOp::RestoreOp(op) => self.register_op(op),
+        PluginUndoOp::RestoreFunc(func) => register_func_into(self.state_in_mut(scope), func),
+        PluginUndoOp::RemoveOp(op) => self.state_in_mut(scope).remove_op(&op),
+        PluginUndoOp::RestoreOp(op) => register_op_into(self.state_in_mut(scope), op),
         PluginUndoOp::RemoveType(name) => {
-          self.type_map.remove(&normalize_type_key(&name));
+          self
+            .state_in_mut(scope)
+            .type_map
+            .remove(&normalize_type_key(&name));
         }
-        PluginUndoOp::RestoreType(ty) => self.register_type(ty),
+        PluginUndoOp::RestoreType(ty) => register_type_into(self.state_in_mut(scope), ty),
         PluginUndoOp::RemoveGuc(name) => {
           let key = normalize_type_key(&name);
-          self.guc_map.remove(&key);
-          self.guc_def_map.remove(&key);
+          let state = self.state_in_mut(scope);
+          state.guc_map.remove(&key);
+          state.guc_def_map.remove(&key);
         }
-        PluginUndoOp::RestoreGuc(guc) => self.register_guc(guc),
-        PluginUndoOp::RemoveIndexAm(am) => self.remove_index_am(&am),
-        PluginUndoOp::RestoreIndexAm(am) => self.merge_index_am(&am),
+        PluginUndoOp::RestoreGuc(guc) => register_guc_into(self.state_in_mut(scope), guc),
+        PluginUndoOp::RemoveIndexAm(am) => self.state_in_mut(scope).remove_index_am(&am),
+        PluginUndoOp::RestoreIndexAm(am) => merge_index_am_into(self.state_in_mut(scope), &am),
         PluginUndoOp::RemoveInstalled(name) => {
           let key = normalize_ext_name(&name);
-          if let Some(ext) = self.installed_map.remove(&key) {
-            self.remove_owned(&ext);
+          if let Some(ext) = self.state_in_mut(scope).remove(&key) {
+            self.state_in_mut(scope).remove_owned(&ext);
           }
         }
-        PluginUndoOp::RestoreInstalled(ext) => {
-          let key = normalize_ext_name(&ext.name);
-          if let Some(entry) = self.builtin.get(&key).cloned() {
-            self.register_contribution(&entry.plugin);
-          }
-          self.installed_map.insert(key, ext);
-        }
+        PluginUndoOp::RestoreInstalled(snapshot) => restore_snapshot_into(self, scope, *snapshot),
       }
     }
   }
 }
 
-fn normalize_type_key(name: &str) -> String {
+fn restore_snapshot_into(
+  registry: &mut PluginRegistry,
+  scope: PluginScope,
+  snapshot: InstalledSnapshot,
+) {
+  let state = registry.state_in_mut(scope);
+  for func in snapshot.func_li {
+    register_func_into(state, func);
+  }
+  for op in snapshot.op_li {
+    register_op_into(state, op);
+  }
+  for ty in snapshot.type_li {
+    register_type_into(state, ty);
+  }
+  for guc in snapshot.guc_li {
+    register_guc_into(state, guc);
+  }
+  for am in &snapshot.index_am_li {
+    merge_index_am_into(state, am);
+  }
+  state.insert(snapshot.ext);
+}
+
+fn register_func_into(state: &mut DbPluginState, mut func: PluginFuncDef) {
+  func.name = func.name.to_ascii_lowercase();
+  let entry = state.func_map.entry(func.name.clone()).or_default();
+  if let Some(existing) = entry
+    .iter_mut()
+    .find(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
+  {
+    *existing = func;
+  } else {
+    entry.push(func);
+  }
+}
+
+fn register_op_into(state: &mut DbPluginState, op: PluginOpDef) {
+  let entry = state.op_map.entry(op.symbol.clone()).or_default();
+  if let Some(existing) = entry
+    .iter_mut()
+    .find(|prev| prev.left_ty == op.left_ty && prev.right_ty == op.right_ty)
+  {
+    *existing = op;
+  } else {
+    entry.push(op);
+  }
+}
+
+fn register_type_into(state: &mut DbPluginState, mut ty: PluginTypeDef) {
+  ty.name = ty.name.to_ascii_lowercase();
+  state.type_map.insert(ty.name.clone(), ty);
+}
+
+fn register_guc_into(state: &mut DbPluginState, mut guc: PluginGucDef) {
+  guc.name = guc.name.to_ascii_lowercase();
+  state
+    .guc_map
+    .entry(guc.name.clone())
+    .or_insert_with(|| guc.default_val.clone());
+  state.guc_def_map.insert(guc.name.clone(), guc);
+}
+
+fn merge_index_am_into(state: &mut DbPluginState, am: &PluginIndexAmDef) {
+  let key = am.name.to_ascii_lowercase();
+  let entry = state
+    .index_am_map
+    .entry(key.clone())
+    .or_insert_with(|| PluginIndexAmDef {
+      name: key,
+      opclass_li: Vec::new(),
+    });
+  for opclass in &am.opclass_li {
+    if !entry.opclass_li.contains(opclass) {
+      entry.opclass_li.push(opclass.clone());
+    }
+  }
+}
+
+/// Registers every object contributed by `plugin`, recording exact ownership.
+fn register_contribution_into(
+  state: &mut DbPluginState,
+  plugin: &Rc<dyn PgPlugin>,
+) -> Contribution {
+  let mut contribution = Contribution::default();
+  for func in plugin.func_li() {
+    let sig = FuncSig {
+      name: func.name.clone(),
+      arg_ty_li: func.arg_ty_li.clone(),
+      variadic: func.variadic,
+    };
+    if !contribution.func_name_li.contains(&func.name) {
+      contribution.func_name_li.push(func.name.clone());
+    }
+    register_func_into(state, func);
+    contribution.func_sig_li.push(sig);
+  }
+  for op in plugin.op_li() {
+    register_op_into(state, op.clone());
+    contribution.op_def_li.push(op);
+  }
+  for ty in plugin.type_li() {
+    contribution.type_name_li.push(ty.name.clone());
+    register_type_into(state, ty);
+  }
+  for guc in plugin.guc_li() {
+    contribution.guc_name_li.push(guc.name.clone());
+    register_guc_into(state, guc);
+  }
+  for am in plugin.index_am_li() {
+    merge_index_am_into(state, &am);
+    contribution.index_am_li.push(am);
+  }
+  contribution
+}
+
+fn undo_contribution_in(state: &mut DbPluginState, contribution: &Contribution) {
+  for sig in &contribution.func_sig_li {
+    state.remove_func_sig(&sig.name, &sig.arg_ty_li, sig.variadic);
+  }
+  for op in &contribution.op_def_li {
+    state.remove_op(op);
+  }
+  for name in &contribution.type_name_li {
+    state.type_map.remove(&normalize_type_key(name));
+  }
+  for name in &contribution.guc_name_li {
+    let key = normalize_type_key(name);
+    state.guc_map.remove(&key);
+    state.guc_def_map.remove(&key);
+  }
+  for am in &contribution.index_am_li {
+    state.remove_index_am(am);
+  }
+}
+
+pub(crate) fn normalize_type_key(name: &str) -> String {
   name.to_ascii_lowercase()
+}
+
+/// Whether two function definitions name the same overload.
+fn same_overload(left: &PluginFuncDef, right: &PluginFuncDef) -> bool {
+  left.name == right.name && left.arg_ty_li == right.arg_ty_li && left.variadic == right.variadic
 }
 
 /// Scores how well `actual_li` matches one function signature; `None` means no match.
@@ -1047,69 +1466,5 @@ fn type_match_score(actual: SqlType, target: SqlType) -> Option<u32> {
     | SqlType::AnyCompatibleNonArray => Some(1),
     SqlType::Text if matches!(actual, SqlType::Unknown | SqlType::Varchar) => Some(2),
     _ => None,
-  }
-}
-
-/// Fresh registries staged by [`PluginRegistry::reconcile`] before atomic swap.
-#[derive(Default)]
-struct RegistryMap {
-  func_map: HashMap<String, Vec<PluginFuncDef>>,
-  op_map: HashMap<String, Vec<PluginOpDef>>,
-  type_map: HashMap<String, PluginTypeDef>,
-  guc_map: HashMap<String, String>,
-  guc_def_map: HashMap<String, PluginGucDef>,
-  index_am_map: HashMap<String, PluginIndexAmDef>,
-}
-
-fn register_into(map: &mut RegistryMap, plugin: &Rc<dyn PgPlugin>) {
-  for mut func in plugin.func_li() {
-    func.name = func.name.to_ascii_lowercase();
-    let entry = map.func_map.entry(func.name.clone()).or_default();
-    if let Some(existing) = entry
-      .iter_mut()
-      .find(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
-    {
-      *existing = func;
-    } else {
-      entry.push(func);
-    }
-  }
-  for op in plugin.op_li() {
-    let entry = map.op_map.entry(op.symbol.clone()).or_default();
-    if let Some(existing) = entry
-      .iter_mut()
-      .find(|prev| prev.left_ty == op.left_ty && prev.right_ty == op.right_ty)
-    {
-      *existing = op;
-    } else {
-      entry.push(op);
-    }
-  }
-  for mut ty in plugin.type_li() {
-    ty.name = ty.name.to_ascii_lowercase();
-    map.type_map.insert(ty.name.clone(), ty);
-  }
-  for mut guc in plugin.guc_li() {
-    guc.name = guc.name.to_ascii_lowercase();
-    map
-      .guc_map
-      .entry(guc.name.clone())
-      .or_insert_with(|| guc.default_val.clone());
-    map.guc_def_map.insert(guc.name.clone(), guc);
-  }
-  for am in plugin.index_am_li() {
-    let key = am.name.to_ascii_lowercase();
-    let entry = map
-      .index_am_map
-      .entry(key.clone())
-      .or_insert_with(|| PluginIndexAmDef {
-        name: key,
-        opclass_li: Vec::new(),
-      });
-    for opclass in &am.opclass_li {
-      if !entry.opclass_li.contains(opclass) {
-        entry.opclass_li.push(opclass.clone());
-      }
-    }
   }
 }

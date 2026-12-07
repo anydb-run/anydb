@@ -94,6 +94,8 @@ pub struct CFuncSpec<'a> {
   pub returns_set: bool,
   /// Volatility tag.
   pub volatility: PluginVolatility,
+  /// `(tenant, database)` scope installed around every C ABI invocation of this function.
+  pub scope: AbiScope,
 }
 
 /// Request parameters for installing a `.control` + `.sql` extension.
@@ -207,9 +209,8 @@ impl PgAbiHost {
 
   /// Registers an additional filesystem search directory for `.control`, `.sql`, and `.so` files.
   ///
-  /// Explicit caller directories take precedence over the built-in PostgreSQL system
-  /// directories, so a test or deployment can load its own build of an extension even when
-  /// the host distribution ships another version.
+  /// Explicit caller directories take precedence over environment-provided search roots, so a
+  /// test or deployment can load its own build of an extension when several roots are visible.
   pub fn add_search_dir(&mut self, dir: impl Into<PathBuf>) {
     let path = dir.into();
     if !self.control_dir_li.contains(&path) {
@@ -319,12 +320,14 @@ impl PgAbiHost {
     let arg_ty_for_call = spec.arg_ty_li.clone();
     let ret_ty = spec.ret_ty;
     let strict = spec.strict;
+    let scope = spec.scope;
     let lib_keepalive = Rc::clone(&lib);
 
     let handler = if spec.returns_set {
       let out_ty_li = vec![ret_ty];
       PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
+        let _scope = scope.enter();
         run_with_host(host, || {
           invoke_v1_srf(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, &out_ty_li, strict)
             .map_err(PluginErr::from)
@@ -334,7 +337,7 @@ impl PgAbiHost {
       PluginFuncHandler::Scalar(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
         run_with_host(host, || {
-          invoke_v1_scalar(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, strict)
+          invoke_v1_scalar(scope, fn_ptr, arg_li, &arg_ty_for_call, ret_ty, strict)
             .map_err(PluginErr::from)
         })
       }))

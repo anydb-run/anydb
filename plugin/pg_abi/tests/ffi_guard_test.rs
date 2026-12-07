@@ -2,11 +2,12 @@
 
 use std::panic::panic_any;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_pg_abi::{
-  AbiScope,
+  AbiScope, CFuncSpec, PgAbiHost,
   ffi::{ffi_guard, ffi_guard_with},
 };
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, PluginVolatility};
 
 #[test]
 fn guard_returns_inner_value() {
@@ -48,4 +49,64 @@ fn abi_scope_mirrors_and_restores_nested_scopes() {
   assert_eq!(AbiScope::current(), Some(outer));
   drop(outer_guard);
   assert_eq!(AbiScope::current(), None);
+}
+
+#[test]
+fn alloc_overflow_longjmp_releases_arena_and_keeps_palloc_working() {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return;
+  };
+  let so_path_str = so_path.to_str().expect("fixture path is UTF-8");
+  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(so_path.parent().expect("fixture parent directory"));
+  let mut registry = PluginRegistry::new();
+
+  let overflow = abi
+    .load_c_func(
+      CFuncSpec {
+        sql_name: "c_alloc_overflow",
+        mod_spec: so_path_str,
+        link_symbol: "alloc_overflow",
+        arg_ty_li: Vec::new(),
+        ret_ty: SqlType::Void,
+        strict: true,
+        returns_set: false,
+        volatility: PluginVolatility::Immutable,
+        scope,
+      },
+      &mut registry,
+    )
+    .expect("load alloc_overflow fixture");
+  let add = abi
+    .load_c_func(
+      CFuncSpec {
+        sql_name: "c_add_mul",
+        mod_spec: so_path_str,
+        link_symbol: "add_mul",
+        arg_ty_li: vec![SqlType::Int4, SqlType::Int4],
+        ret_ty: SqlType::Int4,
+        strict: true,
+        returns_set: false,
+        volatility: PluginVolatility::Immutable,
+        scope,
+      },
+      &mut registry,
+    )
+    .expect("load add_mul fixture");
+
+  let mut host = LocalPluginCallCtx::default();
+  let error = overflow
+    .eval_scalar(&[], &mut host)
+    .expect_err("oversized palloc must raise");
+  assert_eq!(error.sqlstate, "54000");
+
+  // `CallArenaGuard::drop` already ran; a leaked `RefMut` would have panicked with
+  // `BorrowMutError` here instead of performing the next allocation.
+  assert_eq!(
+    add
+      .eval_scalar(&[OwnedDatum::Int4(1), OwnedDatum::Int4(2)], &mut host)
+      .expect("subsequent allocation must work"),
+    OwnedDatum::Int4(30)
+  );
 }

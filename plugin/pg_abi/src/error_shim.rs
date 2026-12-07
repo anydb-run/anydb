@@ -10,7 +10,7 @@ use core::{
 
 use anydb_pg_err::{PG_ERR_TABLE, PgDiag, SQLSTATE_INTERNAL_ERROR};
 
-use crate::error::AbiError;
+use crate::{error::AbiError, ffi::ffi_guard};
 
 /// PostgreSQL `ERROR` severity level (`elog.h`).
 pub const PG_ERROR_LEVEL: c_int = 21;
@@ -176,18 +176,20 @@ pub unsafe fn raise_error(sqlstate: &[u8; 5], message: &str) -> ! {
 /// Standard C ABI entry point invoked by PostgreSQL `ereport` macros.
 #[unsafe(export_name = "errstart")]
 pub unsafe extern "C" fn errstart(elevel: c_int, _domain: *const c_char) -> bool {
-  if elevel >= PG_ERROR_LEVEL {
-    ERR_STATE.with(|st| {
-      *st.borrow_mut() = PendingError {
-        elevel,
-        ..PendingError::default()
-      };
-    });
-    return true;
-  }
-  // Non-ERROR levels are dropped: they must neither clobber an outer pending ERROR nor
-  // trigger the `siglongjmp` path in `errfinish`.
-  false
+  ffi_guard(false, || {
+    if elevel >= PG_ERROR_LEVEL {
+      ERR_STATE.with(|st| {
+        *st.borrow_mut() = PendingError {
+          elevel,
+          ..PendingError::default()
+        };
+      });
+      return true;
+    }
+    // Non-ERROR levels are dropped: they must neither clobber an outer pending ERROR nor
+    // trigger the `siglongjmp` path in `errfinish`.
+    false
+  })
 }
 
 /// Exported PostgreSQL `errstart_cold`.
@@ -196,8 +198,10 @@ pub unsafe extern "C" fn errstart(elevel: c_int, _domain: *const c_char) -> bool
 /// Standard C ABI entry point invoked by PostgreSQL `ereport` macros.
 #[unsafe(export_name = "errstart_cold")]
 pub unsafe extern "C" fn errstart_cold(elevel: c_int, domain: *const c_char) -> bool {
-  // SAFETY: Delegates directly to `errstart`.
-  unsafe { errstart(elevel, domain) }
+  ffi_guard(false, || {
+    // SAFETY: Delegates directly to `errstart`.
+    unsafe { errstart(elevel, domain) }
+  })
 }
 
 /// Exported PostgreSQL `errcode`.
@@ -206,12 +210,14 @@ pub unsafe extern "C" fn errstart_cold(elevel: c_int, domain: *const c_char) -> 
 /// Called inside an active `ereport(...)` frame.
 #[unsafe(export_name = "errcode")]
 pub unsafe extern "C" fn errcode(sqlerrcode: c_int) -> c_int {
-  ERR_STATE.with(|st| {
-    let mut st = st.borrow_mut();
-    st.sqlstate = unpack_sqlstate(sqlerrcode);
-    st.has_sqlstate = true;
-  });
-  0
+  ffi_guard(0, || {
+    ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      st.sqlstate = unpack_sqlstate(sqlerrcode);
+      st.has_sqlstate = true;
+    });
+    0
+  })
 }
 
 /// Exported PostgreSQL `errfinish`.
@@ -224,21 +230,24 @@ pub unsafe extern "C" fn errfinish(
   _lineno: c_int,
   _funcname: *const c_char,
 ) {
-  let should_jump = ERR_STATE.with(|st| {
-    let mut st = st.borrow_mut();
-    if st.elevel >= PG_ERROR_LEVEL {
-      let diag = build_diag(&mut st);
-      st.committed = Some(diag);
-      true
-    } else {
-      *st = PendingError::default();
-      false
+  ffi_guard((), || {
+    let should_jump = ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      if st.elevel >= PG_ERROR_LEVEL {
+        let diag = build_diag(&mut st);
+        st.committed = Some(diag);
+        true
+      } else {
+        *st = PendingError::default();
+        false
+      }
+    });
+    if should_jump {
+      // SAFETY: Jumps cleanly back to C `anydb_abi_call_v1` `sigsetjmp` frame without
+      // unwinding Rust frames.
+      unsafe { anydb_abi_longjmp() };
     }
   });
-  if should_jump {
-    // SAFETY: Jumps cleanly back to C `anydb_abi_call_v1` `sigsetjmp` frame without unwinding Rust frames.
-    unsafe { anydb_abi_longjmp() };
-  }
 }
 
 /// Exported PostgreSQL `elog_start`.
@@ -251,6 +260,7 @@ pub unsafe extern "C" fn elog_start(
   _lineno: c_int,
   _funcname: *const c_char,
 ) {
+  ffi_guard((), || {});
 }
 
 /// Exported PostgreSQL 19 `errsave_start`.
@@ -263,8 +273,10 @@ pub unsafe extern "C" fn elog_start(
 /// `domain` must be null or a valid C string.
 #[unsafe(export_name = "errsave_start")]
 pub unsafe extern "C" fn errsave_start(_context: *mut c_void, domain: *const c_char) -> bool {
-  // SAFETY: Delegates to the `ereport` state machine with the `ERROR` level.
-  unsafe { errstart(PG_ERROR_LEVEL, domain) }
+  ffi_guard(false, || {
+    // SAFETY: Delegates to the `ereport` state machine with the `ERROR` level.
+    unsafe { errstart(PG_ERROR_LEVEL, domain) }
+  })
 }
 
 /// Exported PostgreSQL 19 `errsave_finish`.
@@ -278,8 +290,10 @@ pub unsafe extern "C" fn errsave_finish(
   lineno: c_int,
   funcname: *const c_char,
 ) {
-  // SAFETY: Reuses the hard-error finish path with the same diagnostic fields.
-  unsafe { errfinish(filename, lineno, funcname) };
+  ffi_guard((), || {
+    // SAFETY: Reuses the hard-error finish path with the same diagnostic fields.
+    unsafe { errfinish(filename, lineno, funcname) };
+  });
 }
 
 /// Callback used by `csrc/pg_trampoline.c::errmsg` / `errmsg_internal`.
@@ -288,10 +302,12 @@ pub unsafe extern "C" fn errsave_finish(
 /// `msg` must be null or NUL-terminated.
 #[unsafe(export_name = "anydb_abi_set_errmsg")]
 pub unsafe extern "C" fn anydb_abi_set_errmsg(msg: *const c_char) -> c_int {
-  // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
-  let text = unsafe { cstr_to_string(msg) };
-  ERR_STATE.with(|st| st.borrow_mut().message = text);
-  0
+  ffi_guard(0, || {
+    // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
+    let text = unsafe { cstr_to_string(msg) };
+    ERR_STATE.with(|st| st.borrow_mut().message = text);
+    0
+  })
 }
 
 /// Callback used by `csrc/pg_trampoline.c::errdetail`.
@@ -300,10 +316,12 @@ pub unsafe extern "C" fn anydb_abi_set_errmsg(msg: *const c_char) -> c_int {
 /// `msg` must be null or NUL-terminated.
 #[unsafe(export_name = "anydb_abi_set_errdetail")]
 pub unsafe extern "C" fn anydb_abi_set_errdetail(msg: *const c_char) -> c_int {
-  // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
-  let text = unsafe { cstr_to_string(msg) };
-  ERR_STATE.with(|st| st.borrow_mut().detail = Some(text));
-  0
+  ffi_guard(0, || {
+    // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
+    let text = unsafe { cstr_to_string(msg) };
+    ERR_STATE.with(|st| st.borrow_mut().detail = Some(text));
+    0
+  })
 }
 
 /// Callback used by `csrc/pg_trampoline.c::errhint`.
@@ -312,10 +330,12 @@ pub unsafe extern "C" fn anydb_abi_set_errdetail(msg: *const c_char) -> c_int {
 /// `msg` must be null or NUL-terminated.
 #[unsafe(export_name = "anydb_abi_set_errhint")]
 pub unsafe extern "C" fn anydb_abi_set_errhint(msg: *const c_char) -> c_int {
-  // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
-  let text = unsafe { cstr_to_string(msg) };
-  ERR_STATE.with(|st| st.borrow_mut().hint = Some(text));
-  0
+  ffi_guard(0, || {
+    // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
+    let text = unsafe { cstr_to_string(msg) };
+    ERR_STATE.with(|st| st.borrow_mut().hint = Some(text));
+    0
+  })
 }
 
 /// Callback used by `csrc/pg_trampoline.c::elog_finish`.
@@ -324,13 +344,15 @@ pub unsafe extern "C" fn anydb_abi_set_errhint(msg: *const c_char) -> c_int {
 /// `msg` must be null or NUL-terminated; unwinds via `siglongjmp` when `elevel >= ERROR`.
 #[unsafe(export_name = "anydb_abi_elog_finish")]
 pub unsafe extern "C" fn anydb_abi_elog_finish(elevel: c_int, msg: *const c_char) {
-  // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
-  let text = unsafe { cstr_to_string(msg) };
-  ERR_STATE.with(|st| {
-    let mut st = st.borrow_mut();
-    st.elevel = elevel;
-    st.message = text;
+  ffi_guard((), || {
+    // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
+    let text = unsafe { cstr_to_string(msg) };
+    ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      st.elevel = elevel;
+      st.message = text;
+    });
+    // SAFETY: Reuses `errfinish` logic to either log or commit & `siglongjmp`.
+    unsafe { errfinish(null(), 0, null()) };
   });
-  // SAFETY: Reuses `errfinish` logic to either log or commit & `siglongjmp`.
-  unsafe { errfinish(null(), 0, null()) };
 }

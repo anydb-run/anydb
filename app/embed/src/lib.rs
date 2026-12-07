@@ -40,6 +40,8 @@ pub(crate) mod pl_host;
 #[cfg(feature = "pg")]
 pub mod plugin_host;
 #[cfg(feature = "pg")]
+pub(crate) mod plugin_txn;
+#[cfg(feature = "pg")]
 pub mod repl;
 #[cfg(feature = "pg")]
 pub mod repl_sub;

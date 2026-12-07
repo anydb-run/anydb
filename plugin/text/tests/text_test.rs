@@ -6,7 +6,12 @@ use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
 use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRegistry, Result};
-use anydb_plugin_text::{CitextPlugin, FuzzyStrMatchPlugin, UnaccentPlugin};
+#[cfg(feature = "citext")]
+use anydb_plugin_text::CitextPlugin;
+#[cfg(feature = "fuzzystrmatch")]
+use anydb_plugin_text::FuzzyStrMatchPlugin;
+#[cfg(feature = "unaccent")]
+use anydb_plugin_text::UnaccentPlugin;
 
 fn all_registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
@@ -47,6 +52,7 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
+#[cfg(any(feature = "unaccent", feature = "fuzzystrmatch"))]
 fn int(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)
 }
@@ -58,6 +64,7 @@ fn as_text(datum: OwnedDatum) -> String {
   }
 }
 
+#[cfg(any(feature = "citext", feature = "fuzzystrmatch"))]
 fn as_int(datum: OwnedDatum) -> i32 {
   match datum {
     OwnedDatum::Int4(value) => value,
@@ -65,6 +72,7 @@ fn as_int(datum: OwnedDatum) -> i32 {
   }
 }
 
+#[cfg(feature = "citext")]
 fn as_bool(datum: OwnedDatum) -> bool {
   match datum {
     OwnedDatum::Bool(value) => value,
@@ -72,6 +80,7 @@ fn as_bool(datum: OwnedDatum) -> bool {
   }
 }
 
+#[cfg(feature = "fuzzystrmatch")]
 fn as_array(datum: OwnedDatum) -> Vec<String> {
   match datum {
     OwnedDatum::Array(array) => {

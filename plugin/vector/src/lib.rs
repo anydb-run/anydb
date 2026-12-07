@@ -324,10 +324,17 @@ fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   Ok(value)
 }
 
-/// Borrows a vector for distance kernels that validate it once in
-/// [`VectorFloat32Ref::from_f32`], avoiding a second element scan here.
+/// Borrows a vector for distance kernels, enforcing the pgvector length bounds
+/// in O(1) so `VectorFloat32Ref::from_f32` remains the single element scan.
 fn datum_vec_kernel(datum: &OwnedDatum) -> Result<VecCow<'_>> {
-  datum_vec_inner(datum)
+  let value = datum_vec_inner(datum)?;
+  if value.len() < MIN_DIM {
+    return Err(min_dim_err());
+  }
+  if value.len() > MAX_DIM {
+    return Err(max_dim_err());
+  }
+  Ok(value)
 }
 
 fn datum_vec_inner(datum: &OwnedDatum) -> Result<VecCow<'_>> {

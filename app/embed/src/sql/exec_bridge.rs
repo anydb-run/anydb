@@ -48,7 +48,8 @@ use anydb_plan::{
 };
 use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
 use anydb_plugin_spi::{
-  PluginFuncDef, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, plugin_err,
+  PluginFuncDef, PluginRegistry, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
+  plugin_err,
 };
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
@@ -1203,17 +1204,23 @@ fn build_plugin_reg_for_query(
   pl_host_cell: Option<Rc<RefCell<PlSessionHost>>>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
+  let scope = PluginScope::new(tenant_id, db_id);
   let sql_li = engine.tier2.sql_function_li(tenant_id, db_id);
   if sql_li.is_empty() && guc.is_empty() {
-    return Rc::clone(&engine.plugin_reg);
-  }
-  let mut merged = PluginRegistry::new();
-  {
     let base = engine.plugin_reg.borrow();
-    for func in base.all_func_li() {
-      merged.register_func(func);
+    if base.active_scope() == scope {
+      drop(base);
+      return Rc::clone(&engine.plugin_reg);
     }
+    // The shared registry currently points at another database, so this query
+    // still needs an isolated view of its own scope.
+    return Rc::new(RefCell::new(base.scoped_view(scope)));
   }
+  // Build the query view from the exact scope's state instead of the
+  // scope-selected function list, so operators, types, GUCs, index access
+  // methods and installations stay available even when the shared registry's
+  // `active_scope` currently points at another database.
+  let mut merged = engine.plugin_reg.borrow().scoped_view(scope);
   for routine in sql_li {
     merged.register_func(build_sql_udf_plugin_def(&routine, pl_host_cell.clone()));
   }

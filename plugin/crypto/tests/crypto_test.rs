@@ -5,8 +5,14 @@
 use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
-use anydb_plugin_crypto::{PgCryptoPlugin, UuidOsspPlugin};
-use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRegistry, Result};
+#[cfg(feature = "pgcrypto")]
+use anydb_plugin_crypto::PgCryptoPlugin;
+#[cfg(feature = "uuid_ossp")]
+use anydb_plugin_crypto::UuidOsspPlugin;
+#[cfg(feature = "pgcrypto")]
+use anydb_plugin_spi::PluginFuncHandler;
+use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry, Result};
+#[cfg(feature = "uuid_ossp")]
 use uuid::Uuid;
 
 fn registry<P: PgPlugin + 'static>(plugin: P, name: &str) -> PluginRegistry {
@@ -34,10 +40,12 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
+#[cfg(feature = "pgcrypto")]
 fn raw(value: &[u8]) -> OwnedDatum {
   OwnedDatum::Bytea(value.to_vec().into())
 }
 
+#[cfg(feature = "pgcrypto")]
 fn as_raw(datum: OwnedDatum) -> Vec<u8> {
   match datum {
     OwnedDatum::Bytea(value) => value.as_slice().to_vec(),
@@ -45,6 +53,7 @@ fn as_raw(datum: OwnedDatum) -> Vec<u8> {
   }
 }
 
+#[cfg(feature = "pgcrypto")]
 fn hex(value: &[u8]) -> String {
   let mut out = String::with_capacity(value.len() * 2);
   for byte in value {
@@ -208,6 +217,7 @@ fn bcrypt_salt_is_unique_and_round_trip() {
   assert_eq!(verified, hash_a);
 }
 
+#[cfg(feature = "pgcrypto")]
 type CryptCase<'a> = (&'a str, Option<i32>, &'a str);
 
 #[cfg(feature = "pgcrypto")]
@@ -469,7 +479,7 @@ fn gen_random_uuid_is_version_4() {
   assert_eq!(value.get_version_num(), 4);
 }
 
-#[cfg(feature = "pgcrypto")]
+#[cfg(all(feature = "pgcrypto", feature = "uuid_ossp"))]
 #[test]
 fn uuid_and_pgcrypto_plugin_are_usable_together() {
   let mut registry = PluginRegistry::new();

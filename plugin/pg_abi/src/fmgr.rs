@@ -18,7 +18,9 @@ use crate::{
   },
   error::{AbiError, Result},
   error_shim::{raise_pg_error, reset_pending_error, take_pending_error},
+  ffi::ffi_guard,
   memctx::CallArenaGuard,
+  scope::AbiScope,
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
 
@@ -85,12 +87,14 @@ pub fn deregister_library_fns(lib_path: &Path) {
 
 /// Invokes a PostgreSQL V1 scalar C function inside a protected `sigsetjmp` frame and call `MemoryContext`.
 pub fn invoke_v1_scalar(
+  scope: AbiScope,
   func: PgV1Fn,
   arg_li: &[OwnedDatum],
   arg_ty_li: &[SqlType],
   ret_ty: SqlType,
   strict: bool,
 ) -> Result<OwnedDatum> {
+  let _scope = scope.enter();
   if strict && arg_li.iter().any(OwnedDatum::is_null) {
     return Ok(OwnedDatum::Null);
   }
@@ -160,26 +164,28 @@ unsafe fn direct_call_coll(func: PgV1Fn, collation: PgOid, arg_li: &[PgDatum]) -
 /// `fcinfo` must contain valid `flinfo->fn_addr`.
 #[unsafe(export_name = "FunctionCallInvoke")]
 pub unsafe extern "C" fn function_call_invoke(fcinfo: *mut FunctionCallInfoBaseData) -> PgDatum {
-  if fcinfo.is_null() {
-    return 0;
-  }
-  // SAFETY: Reads `fcinfo->flinfo->fn_addr` and invokes it.
-  unsafe {
-    let flinfo = (*fcinfo).flinfo;
-    if flinfo.is_null() {
-      raise_pg_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
-        "FunctionCallInvoke without FmgrInfo",
-      );
+  ffi_guard(0, || {
+    if fcinfo.is_null() {
+      return 0;
     }
-    match (*flinfo).fn_addr {
-      Some(func) => func(fcinfo),
-      None => raise_pg_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
-        "FmgrInfo has no function address",
-      ),
+    // SAFETY: Reads `fcinfo->flinfo->fn_addr` and invokes it.
+    unsafe {
+      let flinfo = (*fcinfo).flinfo;
+      if flinfo.is_null() {
+        raise_pg_error(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          "FunctionCallInvoke without FmgrInfo",
+        );
+      }
+      match (*flinfo).fn_addr {
+        Some(func) => func(fcinfo),
+        None => raise_pg_error(
+          SQLSTATE_UNDEFINED_FUNCTION,
+          "FmgrInfo has no function address",
+        ),
+      }
     }
-  }
+  })
 }
 
 /// Exported PostgreSQL `fmgr_info`.
@@ -188,25 +194,27 @@ pub unsafe extern "C" fn function_call_invoke(fcinfo: *mut FunctionCallInfoBaseD
 /// `finfo` must point to writable `FmgrInfo`.
 #[unsafe(export_name = "fmgr_info")]
 pub unsafe extern "C" fn fmgr_info(function_id: PgOid, finfo: *mut FmgrInfo) {
-  if finfo.is_null() {
-    return;
-  }
-  let Some(addr) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
-    // SAFETY: Raised inside the enclosing C trampoline frame.
-    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
-  };
-  // SAFETY: Initializes fields of caller-provided `FmgrInfo`.
-  unsafe {
-    (*finfo).fn_addr = Some(addr);
-    (*finfo).fn_oid = function_id;
-    (*finfo).fn_nargs = 0;
-    (*finfo).fn_strict = true;
-    (*finfo).fn_retset = false;
-    (*finfo).fn_stats = 0;
-    (*finfo).fn_extra = null_mut();
-    (*finfo).fn_mcxt = null_mut();
-    (*finfo).fn_expr = null_mut();
-  }
+  ffi_guard((), || {
+    if finfo.is_null() {
+      return;
+    }
+    let Some(addr) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+      // SAFETY: Raised inside the enclosing C trampoline frame.
+      unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+    };
+    // SAFETY: Initializes fields of caller-provided `FmgrInfo`.
+    unsafe {
+      (*finfo).fn_addr = Some(addr);
+      (*finfo).fn_oid = function_id;
+      (*finfo).fn_nargs = 0;
+      (*finfo).fn_strict = true;
+      (*finfo).fn_retset = false;
+      (*finfo).fn_stats = 0;
+      (*finfo).fn_extra = null_mut();
+      (*finfo).fn_mcxt = null_mut();
+      (*finfo).fn_expr = null_mut();
+    }
+  });
 }
 
 /// Exported PostgreSQL `fmgr_info_cxt`.
@@ -219,13 +227,15 @@ pub unsafe extern "C" fn fmgr_info_cxt(
   finfo: *mut FmgrInfo,
   mcxt: *mut c_void,
 ) {
-  // SAFETY: Delegates to `fmgr_info` then sets `fn_mcxt`.
-  unsafe {
-    fmgr_info(function_id, finfo);
-    if !finfo.is_null() {
-      (*finfo).fn_mcxt = mcxt;
+  ffi_guard((), || {
+    // SAFETY: Delegates to `fmgr_info` then sets `fn_mcxt`.
+    unsafe {
+      fmgr_info(function_id, finfo);
+      if !finfo.is_null() {
+        (*finfo).fn_mcxt = mcxt;
+      }
     }
-  }
+  });
 }
 
 /// Exported PostgreSQL `DirectFunctionCall1Coll`.
@@ -238,8 +248,10 @@ pub unsafe extern "C" fn direct_function_call_1_coll(
   collation: PgOid,
   arg1: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Invokes `func` with 1 datum.
-  unsafe { direct_call_coll(func, collation, &[arg1]) }
+  ffi_guard(0, || {
+    // SAFETY: Invokes `func` with 1 datum.
+    unsafe { direct_call_coll(func, collation, &[arg1]) }
+  })
 }
 
 /// Exported PostgreSQL `DirectFunctionCall2Coll`.
@@ -253,8 +265,10 @@ pub unsafe extern "C" fn direct_function_call_2_coll(
   arg1: PgDatum,
   arg2: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Invokes `func` with 2 datums.
-  unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
+  ffi_guard(0, || {
+    // SAFETY: Invokes `func` with 2 datums.
+    unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
+  })
 }
 
 /// Exported PostgreSQL `DirectFunctionCall3Coll`.
@@ -269,8 +283,10 @@ pub unsafe extern "C" fn direct_function_call_3_coll(
   arg2: PgDatum,
   arg3: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Invokes `func` with 3 datums.
-  unsafe { direct_call_coll(func, collation, &[arg1, arg2, arg3]) }
+  ffi_guard(0, || {
+    // SAFETY: Invokes `func` with 3 datums.
+    unsafe { direct_call_coll(func, collation, &[arg1, arg2, arg3]) }
+  })
 }
 
 /// Exported PostgreSQL `DirectFunctionCall4Coll`.
@@ -286,8 +302,10 @@ pub unsafe extern "C" fn direct_function_call_4_coll(
   arg3: PgDatum,
   arg4: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Invokes `func` with 4 datums.
-  unsafe { direct_call_coll(func, collation, &[arg1, arg2, arg3, arg4]) }
+  ffi_guard(0, || {
+    // SAFETY: Invokes `func` with 4 datums.
+    unsafe { direct_call_coll(func, collation, &[arg1, arg2, arg3, arg4]) }
+  })
 }
 
 /// Callback invoked by C trampoline for `DirectFunctionCall5Coll` / `DirectFunctionCall6Coll`.
@@ -301,18 +319,20 @@ pub unsafe extern "C" fn anydb_abi_direct_call_n(
   args: *const PgDatum,
   nargs: usize,
 ) -> PgDatum {
-  if args.is_null() && nargs > 0 {
-    return 0;
-  }
-  // SAFETY: Caller passes valid `nargs` argument slice on stack.
-  unsafe {
-    let slice = if nargs == 0 {
-      &[]
-    } else {
-      slice::from_raw_parts(args, nargs)
-    };
-    direct_call_coll(func, collation, slice)
-  }
+  ffi_guard(0, || {
+    if args.is_null() && nargs > 0 {
+      return 0;
+    }
+    // SAFETY: Caller passes valid `nargs` argument slice on stack.
+    unsafe {
+      let slice = if nargs == 0 {
+        &[]
+      } else {
+        slice::from_raw_parts(args, nargs)
+      };
+      direct_call_coll(func, collation, slice)
+    }
+  })
 }
 
 /// Callback invoked by C trampoline for `FunctionCall5Coll` / `FunctionCall6Coll`.
@@ -326,18 +346,20 @@ pub unsafe extern "C" fn anydb_abi_flinfo_call_n(
   args: *const PgDatum,
   nargs: usize,
 ) -> PgDatum {
-  if args.is_null() && nargs > 0 {
-    return 0;
-  }
-  // SAFETY: Caller passes valid `nargs` argument slice on stack.
-  unsafe {
-    let slice = if nargs == 0 {
-      &[]
-    } else {
-      slice::from_raw_parts(args, nargs)
-    };
-    call_flinfo_coll(flinfo, collation, slice)
-  }
+  ffi_guard(0, || {
+    if args.is_null() && nargs > 0 {
+      return 0;
+    }
+    // SAFETY: Caller passes valid `nargs` argument slice on stack.
+    unsafe {
+      let slice = if nargs == 0 {
+        &[]
+      } else {
+        slice::from_raw_parts(args, nargs)
+      };
+      call_flinfo_coll(flinfo, collation, slice)
+    }
+  })
 }
 
 pub(crate) unsafe fn call_flinfo_coll(
@@ -383,8 +405,10 @@ pub unsafe extern "C" fn function_call_1_coll(
   collation: PgOid,
   arg1: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Delegates to `call_flinfo_coll`.
-  unsafe { call_flinfo_coll(flinfo, collation, &[arg1]) }
+  ffi_guard(0, || {
+    // SAFETY: Delegates to `call_flinfo_coll`.
+    unsafe { call_flinfo_coll(flinfo, collation, &[arg1]) }
+  })
 }
 
 /// Exported PostgreSQL `FunctionCall2Coll`.
@@ -398,8 +422,10 @@ pub unsafe extern "C" fn function_call_2_coll(
   arg1: PgDatum,
   arg2: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Delegates to `call_flinfo_coll`.
-  unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2]) }
+  ffi_guard(0, || {
+    // SAFETY: Delegates to `call_flinfo_coll`.
+    unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2]) }
+  })
 }
 
 /// Exported PostgreSQL `FunctionCall3Coll`.
@@ -414,8 +440,10 @@ pub unsafe extern "C" fn function_call_3_coll(
   arg2: PgDatum,
   arg3: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Delegates to `call_flinfo_coll`.
-  unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2, arg3]) }
+  ffi_guard(0, || {
+    // SAFETY: Delegates to `call_flinfo_coll`.
+    unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2, arg3]) }
+  })
 }
 
 /// Exported PostgreSQL `FunctionCall4Coll`.
@@ -431,8 +459,10 @@ pub unsafe extern "C" fn function_call_4_coll(
   arg3: PgDatum,
   arg4: PgDatum,
 ) -> PgDatum {
-  // SAFETY: Delegates to `call_flinfo_coll`.
-  unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2, arg3, arg4]) }
+  ffi_guard(0, || {
+    // SAFETY: Delegates to `call_flinfo_coll`.
+    unsafe { call_flinfo_coll(flinfo, collation, &[arg1, arg2, arg3, arg4]) }
+  })
 }
 
 /// Exported PostgreSQL `OidFunctionCall1Coll`.
@@ -445,12 +475,14 @@ pub unsafe extern "C" fn oid_function_call_1_coll(
   collation: PgOid,
   arg1: PgDatum,
 ) -> PgDatum {
-  let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
-    // SAFETY: Raised inside the enclosing C trampoline frame.
-    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
-  };
-  // SAFETY: Registered V1 function takes 1 datum.
-  unsafe { direct_call_coll(func, collation, &[arg1]) }
+  ffi_guard(0, || {
+    let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+      // SAFETY: Raised inside the enclosing C trampoline frame.
+      unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+    };
+    // SAFETY: Registered V1 function takes 1 datum.
+    unsafe { direct_call_coll(func, collation, &[arg1]) }
+  })
 }
 
 /// Exported PostgreSQL `OidFunctionCall2Coll`.
@@ -464,12 +496,14 @@ pub unsafe extern "C" fn oid_function_call_2_coll(
   arg1: PgDatum,
   arg2: PgDatum,
 ) -> PgDatum {
-  let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
-    // SAFETY: Raised inside the enclosing C trampoline frame.
-    unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
-  };
-  // SAFETY: Registered V1 function takes 2 datums.
-  unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
+  ffi_guard(0, || {
+    let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+      // SAFETY: Raised inside the enclosing C trampoline frame.
+      unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
+    };
+    // SAFETY: Registered V1 function takes 2 datums.
+    unsafe { direct_call_coll(func, collation, &[arg1, arg2]) }
+  })
 }
 
 /// Exported PostgreSQL `get_fn_expr_argtype`.
@@ -478,7 +512,7 @@ pub unsafe extern "C" fn oid_function_call_2_coll(
 /// Safe to inspect null `flinfo`.
 #[unsafe(export_name = "get_fn_expr_argtype")]
 pub unsafe extern "C" fn get_fn_expr_argtype(_flinfo: *mut FmgrInfo, _argnum: c_int) -> PgOid {
-  0
+  ffi_guard(0, || 0)
 }
 
 /// Exported PostgreSQL `get_fn_expr_rettype`.
@@ -487,5 +521,5 @@ pub unsafe extern "C" fn get_fn_expr_argtype(_flinfo: *mut FmgrInfo, _argnum: c_
 /// Safe to inspect null `flinfo`.
 #[unsafe(export_name = "get_fn_expr_rettype")]
 pub unsafe extern "C" fn get_fn_expr_rettype(_flinfo: *mut FmgrInfo) -> PgOid {
-  0
+  ffi_guard(0, || 0)
 }

@@ -10,14 +10,22 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType};
+use anydb_base::{
+  DatabaseId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType, TenantId,
+};
 use anydb_pg_abi::{
-  CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, error::AbiError,
+  AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
+  error::AbiError,
 };
 use anydb_plugin_spi::{
   PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility,
   Result as SpiResult,
 };
+
+/// Scope installed around every C ABI call from this test binary.
+fn test_scope() -> AbiScope {
+  AbiScope::new(TenantId::new(1), DatabaseId::new(1))
+}
 
 struct MockSqlHost {
   executed_sql_li: Vec<String>,
@@ -122,6 +130,7 @@ fn parse_fixture_create_fn(
         strict: true,
         returns_set,
         volatility: PluginVolatility::Immutable,
+        scope: test_scope(),
       },
       reg,
     )
@@ -219,6 +228,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
       strict: true,
       returns_set: false,
       volatility: PluginVolatility::Immutable,
+      scope: test_scope(),
     },
     &mut host.registry,
   )?;
@@ -232,6 +242,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
       strict: true,
       returns_set: false,
       volatility: PluginVolatility::Immutable,
+      scope: test_scope(),
     },
     &mut host.registry,
   )?;
@@ -245,6 +256,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
       strict: true,
       returns_set: false,
       volatility: PluginVolatility::Immutable,
+      scope: test_scope(),
     },
     &mut host.registry,
   )?;
@@ -258,6 +270,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
       strict: true,
       returns_set: false,
       volatility: PluginVolatility::Volatile,
+      scope: test_scope(),
     },
     &mut host.registry,
   )?;

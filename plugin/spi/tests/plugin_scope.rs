@@ -1,12 +1,13 @@
-//! Verifies `PluginScope`, shared `BuiltinCatalog` and transactional
-//! `PluginDelta` savepoint rollback.
+//! Verifies `PluginScope`, shared `BuiltinCatalog`, per-scope isolation and
+//! transactional `PluginDelta` savepoint rollback.
 
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_plugin_spi::{
-  DbPluginState, InstallExtOpt, InstalledExtension, PgPlugin, PluginDelta, PluginFuncDef,
-  PluginHost, PluginManifest, PluginRegistry, PluginScope, PluginTypeDef, Result as PluginResult,
+  DbPluginState, FuncSig, InstallExtOpt, InstalledExtension, LocalPluginCallCtx, PgPlugin,
+  PluginDelta, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
+  PluginOpDef, PluginRegistry, PluginScope, PluginTypeDef, Result as PluginResult,
 };
 
 fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
@@ -17,6 +18,7 @@ fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<O
 struct ScopePlugin {
   manifest: PluginManifest,
   fn_name: String,
+  fail_install: bool,
 }
 
 impl ScopePlugin {
@@ -24,11 +26,17 @@ impl ScopePlugin {
     Self {
       manifest: PluginManifest::simple(name, "1.0", name),
       fn_name: format!("{name}_identity"),
+      fail_install: false,
     }
   }
 
   fn with_require(mut self, require_li: &[&str]) -> Self {
     self.manifest.require_li = require_li.iter().map(|name| (*name).to_owned()).collect();
+    self
+  }
+
+  fn failing(mut self) -> Self {
+    self.fail_install = true;
     self
   }
 }
@@ -56,6 +64,13 @@ impl PgPlugin for ScopePlugin {
       output_func: None,
     }]
   }
+
+  fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+    if self.fail_install {
+      return Err(anydb_plugin_spi::plugin_err("22000", "install hook failed"));
+    }
+    Ok(())
+  }
 }
 
 fn opt() -> InstallExtOpt<'static> {
@@ -71,21 +86,6 @@ fn registry_with(name: &str) -> PluginRegistry {
   let mut registry = PluginRegistry::new();
   registry.register_builtin(Rc::new(ScopePlugin::new(name)));
   registry
-}
-
-#[test]
-fn scope_keeps_tenant_and_database_apart() {
-  let scope = PluginScope::new(TenantId::new(1), DatabaseId::new(2));
-  assert_eq!(scope.tenant_id, TenantId::new(1));
-  assert_eq!(scope.db_id, DatabaseId::new(2));
-  assert_ne!(
-    scope,
-    PluginScope::new(TenantId::new(1), DatabaseId::new(3)),
-    "databases of one tenant stay isolated"
-  );
-  let delta = PluginDelta::new(scope);
-  assert_eq!(delta.scope(), scope);
-  assert!(delta.is_empty());
 }
 
 fn installed(name: &str, oid: u32) -> InstalledExtension {
@@ -105,6 +105,21 @@ fn installed(name: &str, oid: u32) -> InstalledExtension {
     index_am_li: Vec::new(),
     require_li: Vec::new(),
   }
+}
+
+#[test]
+fn scope_keeps_tenant_and_database_apart() {
+  let scope = PluginScope::new(TenantId::new(1), DatabaseId::new(2));
+  assert_eq!(scope.tenant_id, TenantId::new(1));
+  assert_eq!(scope.db_id, DatabaseId::new(2));
+  assert_ne!(
+    scope,
+    PluginScope::new(TenantId::new(1), DatabaseId::new(3)),
+    "databases of one tenant stay isolated"
+  );
+  let delta = PluginDelta::new(scope);
+  assert_eq!(delta.scope(), scope);
+  assert!(delta.is_empty());
 }
 
 #[test]
@@ -152,15 +167,23 @@ fn install_delta_rolls_back_registered_objects() {
       .install_builtin_recorded("scope_ext", opt(), None, &mut delta)
       .expect("install")
   );
-  assert!(registry.is_installed("scope_ext"));
-  assert!(registry.resolve_func("scope_ext_identity", 1).is_some());
-  assert!(registry.resolve_type("scope_ext_type").is_some());
+  assert!(registry.is_installed_in(scope, "scope_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "scope_ext_identity", 1)
+      .is_some()
+  );
+  assert!(registry.resolve_type_in(scope, "scope_ext_type").is_some());
   assert_eq!(delta.len(), 1);
 
   registry.rollback_delta(&mut delta);
-  assert!(!registry.is_installed("scope_ext"));
-  assert!(registry.resolve_func("scope_ext_identity", 1).is_none());
-  assert!(registry.resolve_type("scope_ext_type").is_none());
+  assert!(!registry.is_installed_in(scope, "scope_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "scope_ext_identity", 1)
+      .is_none()
+  );
+  assert!(registry.resolve_type_in(scope, "scope_ext_type").is_none());
   assert!(delta.is_empty());
 }
 
@@ -178,17 +201,17 @@ fn savepoint_rollback_keeps_earlier_installs() {
   registry
     .install_builtin_recorded("second_ext", opt(), None, &mut delta)
     .expect("install second");
-  assert!(registry.is_installed("first_ext"));
-  assert!(registry.is_installed("second_ext"));
+  assert!(registry.is_installed_in(scope, "first_ext"));
+  assert!(registry.is_installed_in(scope, "second_ext"));
 
   let undo_li = delta.rollback_to(savepoint);
   assert_eq!(undo_li.len(), 1);
-  registry.apply_undo_li(undo_li);
-  assert!(registry.is_installed("first_ext"));
-  assert!(!registry.is_installed("second_ext"));
+  registry.apply_undo_li_in(scope, undo_li);
+  assert!(registry.is_installed_in(scope, "first_ext"));
+  assert!(!registry.is_installed_in(scope, "second_ext"));
 
   registry.rollback_delta(&mut delta);
-  assert!(!registry.is_installed("first_ext"));
+  assert!(!registry.is_installed_in(scope, "first_ext"));
 }
 
 #[test]
@@ -196,22 +219,26 @@ fn drop_delta_restores_the_installed_extension() {
   let scope = PluginScope::new(TenantId::new(4), DatabaseId::new(4));
   let mut registry = registry_with("drop_ext");
   registry
-    .install_builtin("drop_ext", None, None, false, false)
+    .install_builtin_in(scope, "drop_ext", opt(), None)
     .expect("install");
   let mut delta = registry.begin_delta(scope);
 
   assert!(
     registry
-      .drop_extension_recorded("drop_ext", false, None, &mut delta)
+      .drop_extension_recorded("drop_ext", false, false, None, &mut delta)
       .expect("drop")
   );
-  assert!(!registry.is_installed("drop_ext"));
+  assert!(!registry.is_installed_in(scope, "drop_ext"));
   assert_eq!(delta.len(), 1);
 
   registry.rollback_delta(&mut delta);
-  assert!(registry.is_installed("drop_ext"));
-  assert!(registry.resolve_func("drop_ext_identity", 1).is_some());
-  assert!(registry.resolve_type("drop_ext_type").is_some());
+  assert!(registry.is_installed_in(scope, "drop_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "drop_ext_identity", 1)
+      .is_some()
+  );
+  assert!(registry.resolve_type_in(scope, "drop_ext_type").is_some());
 }
 
 #[test]
@@ -235,13 +262,251 @@ fn recorded_install_unloads_cascaded_prerequisites_on_rollback() {
       &mut delta,
     )
     .expect("cascade install");
-  assert!(registry.is_installed("base_ext"));
-  assert!(registry.is_installed("main_ext"));
+  assert!(registry.is_installed_in(scope, "base_ext"));
+  assert!(registry.is_installed_in(scope, "main_ext"));
   assert_eq!(delta.len(), 2);
 
   registry.rollback_delta(&mut delta);
-  assert!(!registry.is_installed("main_ext"));
-  assert!(!registry.is_installed("base_ext"));
+  assert!(!registry.is_installed_in(scope, "main_ext"));
+  assert!(!registry.is_installed_in(scope, "base_ext"));
+}
+
+#[test]
+fn failed_cascade_install_leaks_no_prerequisite() {
+  let scope = PluginScope::new(TenantId::new(7), DatabaseId::new(1));
+  let mut registry = PluginRegistry::new();
+  registry.register_builtin(Rc::new(ScopePlugin::new("prereq_ext")));
+  registry.register_builtin(Rc::new(
+    ScopePlugin::new("broken_ext")
+      .with_require(&["prereq_ext"])
+      .failing(),
+  ));
+  let mut delta = registry.begin_delta(scope);
+  let mut host = LocalPluginCallCtx::new(None);
+
+  let err = registry
+    .install_builtin_recorded(
+      "broken_ext",
+      InstallExtOpt {
+        cascade: true,
+        ..opt()
+      },
+      Some(&mut host),
+      &mut delta,
+    )
+    .expect_err("install hook must fail");
+  assert_eq!(err.sqlstate, "22000");
+  assert!(
+    !registry.is_installed_in(scope, "prereq_ext"),
+    "failed cascade leaked its prerequisite"
+  );
+  assert!(!registry.is_installed_in(scope, "broken_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "prereq_ext_identity", 1)
+      .is_none()
+  );
+  assert!(delta.is_empty());
+}
+
+#[test]
+fn cascade_drop_restores_builtin_and_native_objects() {
+  let scope = PluginScope::new(TenantId::new(8), DatabaseId::new(2));
+  let mut registry = PluginRegistry::new();
+  registry.register_builtin(Rc::new(ScopePlugin::new("base_ext")));
+  registry.register_builtin(Rc::new(
+    ScopePlugin::new("native_dep").with_require(&["base_ext"]),
+  ));
+  registry
+    .install_builtin_in(scope, "base_ext", opt(), None)
+    .expect("install base");
+  // Register a native ABI extension with objects that no built-in provider owns.
+  registry.register_func_in(
+    scope,
+    PluginFuncDef::scalar_fn("native_add", vec![SqlType::Int4], SqlType::Int4, identity),
+  );
+  registry.register_type_in(
+    scope,
+    PluginTypeDef {
+      name: String::from("native_ty"),
+      base_ty: SqlType::Int4,
+      case_insensitive: false,
+      input_func: None,
+      output_func: None,
+    },
+  );
+  registry.register_guc_in(
+    scope,
+    PluginGucDef {
+      name: String::from("native_ext.limit"),
+      default_val: String::from("7"),
+      short_desc: String::new(),
+    },
+  );
+  registry.register_op_in(
+    scope,
+    PluginOpDef {
+      symbol: String::from("@@"),
+      left_ty: Some(SqlType::Int4),
+      right_ty: SqlType::Int4,
+      ret_ty: SqlType::Int4,
+      func_name: String::from("native_add"),
+    },
+  );
+  let am = PluginIndexAmDef {
+    name: String::from("native_am"),
+    opclass_li: vec![String::from("native_ops")],
+  };
+  let mut native = installed("native_dep", 0);
+  native.from_native_abi = true;
+  native.func_name_li = vec![String::from("native_add")];
+  native.func_sig_li = vec![FuncSig {
+    name: String::from("native_add"),
+    arg_ty_li: vec![SqlType::Int4],
+    variadic: false,
+  }];
+  native.type_name_li = vec![String::from("native_ty")];
+  native.guc_name_li = vec![String::from("native_ext.limit")];
+  native.op_def_li = vec![PluginOpDef {
+    symbol: String::from("@@"),
+    left_ty: Some(SqlType::Int4),
+    right_ty: SqlType::Int4,
+    ret_ty: SqlType::Int4,
+    func_name: String::from("native_add"),
+  }];
+  native.index_am_li = vec![am];
+  native.require_li = vec![String::from("base_ext")];
+  registry
+    .record_installed_in(scope, native)
+    .expect("record native extension");
+
+  let mut delta = registry.begin_delta(scope);
+  assert!(
+    registry
+      .drop_extension_recorded("base_ext", false, true, None, &mut delta)
+      .expect("cascade drop")
+  );
+  assert_eq!(delta.len(), 2, "base and its dependent are both recorded");
+  assert!(!registry.is_installed_in(scope, "base_ext"));
+  assert!(!registry.is_installed_in(scope, "native_dep"));
+  assert!(registry.resolve_func_in(scope, "native_add", 1).is_none());
+  assert!(registry.resolve_type_in(scope, "native_ty").is_none());
+  assert!(registry.get_guc_in(scope, "native_ext.limit").is_none());
+  assert!(registry.index_am_in(scope, "native_am").is_none());
+
+  registry.rollback_delta(&mut delta);
+  assert!(registry.is_installed_in(scope, "base_ext"));
+  assert!(registry.is_installed_in(scope, "native_dep"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "base_ext_identity", 1)
+      .is_some()
+  );
+  assert!(registry.resolve_func_in(scope, "native_add", 1).is_some());
+  assert_eq!(
+    registry
+      .resolve_type_in(scope, "native_ty")
+      .map(|ty| ty.base_ty),
+    Some(SqlType::Int4)
+  );
+  assert_eq!(registry.get_guc_in(scope, "native_ext.limit"), Some("7"));
+  assert!(registry.index_am_in(scope, "native_am").is_some());
+}
+
+#[test]
+fn scoped_view_keeps_scope_state_when_active_scope_differs() {
+  let left = PluginScope::new(TenantId::new(11), DatabaseId::new(1));
+  let right = PluginScope::new(TenantId::new(11), DatabaseId::new(2));
+  let mut registry = registry_with("view_ext");
+  registry
+    .install_builtin_in(left, "view_ext", opt(), None)
+    .expect("install left");
+  registry.register_op_in(
+    left,
+    PluginOpDef {
+      symbol: String::from("?#"),
+      left_ty: Some(SqlType::Int4),
+      right_ty: SqlType::Int4,
+      ret_ty: SqlType::Int4,
+      func_name: String::from("view_ext_identity"),
+    },
+  );
+  registry.register_guc_in(
+    left,
+    PluginGucDef {
+      name: String::from("view_ext.limit"),
+      default_val: String::from("7"),
+      short_desc: String::new(),
+    },
+  );
+
+  // The shared registry is currently pointing at another database.
+  registry.set_scope(right);
+  let view = registry.scoped_view(left);
+
+  assert_eq!(view.active_scope(), left);
+  assert!(view.is_installed_in(left, "view_ext"));
+  assert!(view.resolve_func_in(left, "view_ext_identity", 1).is_some());
+  assert!(view.resolve_type_in(left, "view_ext_type").is_some());
+  assert!(
+    view
+      .resolve_op_in(left, "?#", Some(SqlType::Int4), SqlType::Int4)
+      .is_some()
+  );
+  assert_eq!(view.get_guc_in(left, "view_ext.limit"), Some("7"));
+  assert!(!view.is_installed_in(right, "view_ext"));
+}
+
+#[test]
+fn cross_scope_installs_stay_invisible() {
+  let left = PluginScope::new(TenantId::new(1), DatabaseId::new(1));
+  let right = PluginScope::new(TenantId::new(1), DatabaseId::new(2));
+  let other_tenant = PluginScope::new(TenantId::new(2), DatabaseId::new(1));
+  let mut registry = registry_with("shared_ext");
+  registry.register_builtin(Rc::new(ScopePlugin::new("other_ext")));
+
+  let mut left_delta = registry.begin_delta(left);
+  registry
+    .install_builtin_recorded("shared_ext", opt(), None, &mut left_delta)
+    .expect("install left");
+  registry
+    .install_builtin_in(right, "other_ext", opt(), None)
+    .expect("install right");
+
+  assert!(registry.is_installed_in(left, "shared_ext"));
+  assert!(!registry.is_installed_in(right, "shared_ext"));
+  assert!(!registry.is_installed_in(other_tenant, "shared_ext"));
+  assert!(
+    registry
+      .resolve_func_in(left, "shared_ext_identity", 1)
+      .is_some()
+  );
+  assert!(
+    registry
+      .resolve_func_in(right, "shared_ext_identity", 1)
+      .is_none()
+  );
+  assert!(registry.is_installed_in(right, "other_ext"));
+  assert!(!registry.is_installed_in(left, "other_ext"));
+  assert_eq!(registry.installed_li_in(left).len(), 1);
+  assert_eq!(registry.installed_li_in(right).len(), 1);
+
+  // Scope-less lookups follow the active scope, never another database.
+  registry.set_scope(left);
+  assert!(registry.is_installed("shared_ext"));
+  assert!(!registry.is_installed("other_ext"));
+  registry.set_scope(right);
+  assert!(!registry.is_installed("shared_ext"));
+  assert!(registry.is_installed("other_ext"));
+
+  let mut right_delta = registry.begin_delta(right);
+  registry
+    .drop_extension_recorded("other_ext", false, false, None, &mut right_delta)
+    .expect("drop right");
+  assert!(registry.is_installed_in(left, "shared_ext"));
+  assert!(!registry.is_installed_in(right, "other_ext"));
+  registry.rollback_delta(&mut right_delta);
+  assert!(registry.is_installed_in(right, "other_ext"));
 }
 
 #[test]

@@ -653,3 +653,139 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
     Ok(())
   })
 }
+
+#[cfg(feature = "builtin_all")]
+async fn ext_count(
+  session: &mut anydb::SessionHandle,
+  name: &str,
+) -> Result<usize, Box<dyn error::Error>> {
+  let out = sql(
+    session
+      .execute(&format!(
+        "SELECT count(*) FROM pg_extension WHERE extname = '{name}'"
+      ))
+      .await,
+  )?;
+  Ok(cell_text(&out, 0, 0).parse()?)
+}
+
+#[cfg(feature = "builtin_all")]
+fn assert_undefined(out: PgResult<QueryOutcome>) -> TestResult {
+  let diag = out.err().ok_or("statement unexpectedly succeeded")?;
+  assert!(
+    matches!(diag.sqlstate, "42704" | "42883"),
+    "unexpected sqlstate {}: {}",
+    diag.sqlstate,
+    diag.message
+  );
+  Ok(())
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn extension_state_is_database_scoped() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut db1 = instance.session()?;
+    sql(db1.execute("CREATE DATABASE iso_other").await)?;
+    sql(db1.execute("CREATE EXTENSION hstore").await)?;
+    let mut db2 = sql(instance.session_as("anydb", "iso_other", "anydb").await)?;
+
+    assert_eq!(ext_count(&mut db1, "hstore").await?, 1);
+    assert_eq!(
+      ext_count(&mut db2, "hstore").await?,
+      0,
+      "database A leaked hstore"
+    );
+    assert_undefined(db2.execute("SELECT hstore(ARRAY['a', '1'])").await)?;
+    sql(db1.execute("SELECT hstore(ARRAY['a', '1'])").await)?;
+
+    sql(db2.execute("CREATE EXTENSION pg_trgm").await)?;
+    assert_eq!(ext_count(&mut db2, "pg_trgm").await?, 1);
+    assert_eq!(
+      ext_count(&mut db1, "pg_trgm").await?,
+      0,
+      "database B leaked pg_trgm"
+    );
+    assert_undefined(db1.execute("SELECT similarity('a', 'ab')").await)?;
+    sql(db2.execute("SELECT similarity('a', 'ab')").await)?;
+    Ok(())
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn extension_install_rolls_back_with_the_transaction() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(session.execute("BEGIN").await)?;
+    sql(session.execute("CREATE EXTENSION hstore").await)?;
+    sql(session.execute("SELECT hstore(ARRAY['a', '1'])").await)?;
+    sql(session.execute("ROLLBACK").await)?;
+    assert_eq!(ext_count(&mut session, "hstore").await?, 0);
+    assert_undefined(session.execute("SELECT hstore(ARRAY['a', '1'])").await)?;
+
+    sql(session.execute("BEGIN").await)?;
+    sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
+    sql(session.execute("SAVEPOINT sp").await)?;
+    sql(session.execute("CREATE EXTENSION hstore").await)?;
+    sql(session.execute("SELECT hstore(ARRAY['a', '1'])").await)?;
+    sql(session.execute("ROLLBACK TO SAVEPOINT sp").await)?;
+    assert_eq!(ext_count(&mut session, "hstore").await?, 0);
+    assert_eq!(ext_count(&mut session, "pg_trgm").await?, 1);
+    sql(session.execute("SELECT similarity('a', 'ab')").await)?;
+
+    sql(session.execute("SAVEPOINT sp2").await)?;
+    sql(session.execute("DROP EXTENSION pg_trgm").await)?;
+    assert_eq!(ext_count(&mut session, "pg_trgm").await?, 0);
+    sql(session.execute("ROLLBACK TO SAVEPOINT sp2").await)?;
+    assert_eq!(ext_count(&mut session, "pg_trgm").await?, 1);
+    sql(session.execute("SELECT similarity('a', 'ab')").await)?;
+    sql(session.execute("ROLLBACK").await)?;
+    assert_eq!(ext_count(&mut session, "pg_trgm").await?, 0);
+    assert_undefined(session.execute("SELECT similarity('a', 'ab')").await)?;
+    Ok(())
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn failed_extension_install_leaks_nothing() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_plugin_factory(|| DepBasePlugin)
+      .with_plugin_factory(|| DepUserPlugin)
+      .build()
+      .await?;
+    let mut session = instance.session()?;
+
+    // Missing dependency fails before any row or object is written.
+    let diag = session
+      .execute("CREATE EXTENSION dep_user")
+      .await
+      .expect_err("dependency check must fail");
+    assert_eq!(diag.sqlstate, "42704");
+    assert_eq!(ext_count(&mut session, "dep_user").await?, 0);
+    assert_eq!(ext_count(&mut session, "dep_base").await?, 0);
+
+    // Invalid version fails before the catalog row exists.
+    let diag = session
+      .execute("CREATE EXTENSION pg_trgm VERSION '9.9'")
+      .await
+      .expect_err("version check must fail");
+    assert_eq!(diag.sqlstate, "22000");
+    assert_eq!(ext_count(&mut session, "pg_trgm").await?, 0);
+    assert_undefined(session.execute("SELECT similarity('a', 'ab')").await)?;
+
+    // A valid install still succeeds afterwards.
+    sql(session.execute("CREATE EXTENSION dep_user CASCADE").await)?;
+    assert_eq!(ext_count(&mut session, "dep_user").await?, 1);
+    assert_eq!(ext_count(&mut session, "dep_base").await?, 1);
+    Ok(())
+  })
+}

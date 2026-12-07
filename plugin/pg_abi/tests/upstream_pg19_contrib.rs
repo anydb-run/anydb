@@ -24,10 +24,10 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SqlDiag, SqlType};
+use anydb_base::{DatabaseId, OwnedDatum, SqlDiag, SqlType, TenantId};
 use anydb_pg_abi::{
-  CFuncSpec, ControlInstallReq, PgAbiHost, PgSharedLib, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
-  error::AbiError, parse_created_type_def,
+  AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PgSharedLib, UPSTREAM_EXT_BUILD,
+  UPSTREAM_EXT_NAME_LI, error::AbiError, parse_created_type_def,
 };
 use anydb_plugin_spi::{
   InstalledExtension, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
@@ -36,6 +36,11 @@ use anydb_plugin_spi::{
 use ihash::{HashMap, HashMapExt};
 
 type TestResult = Result<(), Box<dyn StdError>>;
+
+/// Scope installed around every C ABI call from this test binary.
+fn test_scope() -> AbiScope {
+  AbiScope::new(TenantId::new(1), DatabaseId::new(1))
+}
 
 /// Temporary extension directory holding copied `.so` files plus `.control`/`.sql` assets.
 struct TempExtDir {
@@ -355,6 +360,7 @@ fn parse_create_function(
     strict,
     returns_set,
     volatility,
+    scope: test_scope(),
   };
   let def = abi.load_c_func(spec, registry).map_err(PluginErr::from)?;
   registry.register_func(def);
@@ -1020,6 +1026,7 @@ fn earthdistance_contrib_live_point_and_math() -> TestResult {
         strict: true,
         returns_set: false,
         volatility: PluginVolatility::Immutable,
+        scope: test_scope(),
       },
       &mut host.registry,
     )
@@ -1073,6 +1080,7 @@ fn btree_gin_contrib_live_operator_classes_and_consistency() -> TestResult {
         strict: false,
         returns_set: false,
         volatility: PluginVolatility::Immutable,
+        scope: test_scope(),
       },
       &mut host.registry,
     )
@@ -1132,6 +1140,7 @@ fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
         strict: false,
         returns_set: false,
         volatility: PluginVolatility::Volatile,
+        scope: test_scope(),
       },
       &mut host.registry,
     )
@@ -1162,6 +1171,7 @@ fn pg_stat_statements_contrib_live_load_guc_and_preload_error() -> TestResult {
         strict: true,
         returns_set: true,
         volatility: PluginVolatility::Volatile,
+        scope: test_scope(),
       },
       &mut host.registry,
     )

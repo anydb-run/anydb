@@ -171,6 +171,11 @@ path = "tests/plugin_ext_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "plugin_txn_test"
+path = "tests/plugin_txn_test.rs"
+required-features = ["pg"]
+
+[[test]]
 name = "portal_test"
 path = "tests/portal_test.rs"
 required-features = ["pg"]

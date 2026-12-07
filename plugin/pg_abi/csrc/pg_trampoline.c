@@ -168,6 +168,10 @@ static char *format_alloc(const char *fmt, va_list ap) {
     free(heap_buf);
     return NULL;
   }
+  /* The second format call cannot need more than the probed length. */
+  if ((size_t)m > (size_t)n) {
+    m = n;
+  }
   char *out = (char *)anydb_abi_palloc_fmt(heap_buf, m);
   free(heap_buf);
   return out;
@@ -236,11 +240,30 @@ char *psprintf(const char *fmt, ...) {
   return buf;
 }
 
+/*
+ * PostgreSQL's `pg_sprintf` has no destination size in its ABI, so format into a
+ * bounded scratch buffer and copy at most that many bytes plus the terminator.
+ * Extensions size their destination from `pg_snprintf(NULL, 0, ...)`, which keeps
+ * the copy within the caller's buffer while removing the unbounded `vsprintf`.
+ */
+#define PG_SPRINTF_CAP 8192
+
 int pg_sprintf(char *buf, const char *fmt, ...) {
+  char scratch[PG_SPRINTF_CAP];
   va_list ap;
   va_start(ap, fmt);
-  int n = vsprintf(buf, fmt, ap);
+  int n = vsnprintf(scratch, sizeof(scratch), fmt, ap);
   va_end(ap);
+  if (buf == NULL) {
+    return n < 0 ? 0 : n;
+  }
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  size_t copy_len = (size_t)n < sizeof(scratch) ? (size_t)n : sizeof(scratch) - 1;
+  memcpy(buf, scratch, copy_len);
+  buf[copy_len] = '\0';
   return n;
 }
 

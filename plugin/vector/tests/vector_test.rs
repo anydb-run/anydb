@@ -1,6 +1,6 @@
 //! Integration tests for the built-in `vector` (`pgvector`) extension provider.
 
-use std::rc::Rc;
+use std::{rc::Rc, slice::from_ref};
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, Result};
@@ -162,6 +162,43 @@ fn parse_and_validation_error_code() {
     )),
     "22000"
   );
+}
+
+#[test]
+fn kernel_rejects_empty_and_oversized_dimension() {
+  let registry = registry();
+  let empty = vec(&[]);
+  let oversized = vec(&[1.0; 16_001]);
+
+  for name in ["l2_distance", "cosine_distance"] {
+    assert_eq!(
+      sqlstate(eval(&registry, name, &[empty.clone(), empty.clone()])),
+      "22000",
+      "{name} must reject empty vectors"
+    );
+    assert_eq!(
+      sqlstate(eval(
+        &registry,
+        name,
+        &[oversized.clone(), oversized.clone()]
+      )),
+      "54000",
+      "{name} must reject oversized vectors"
+    );
+  }
+
+  for name in ["vector_norm", "l2_normalize"] {
+    assert_eq!(
+      sqlstate(eval(&registry, name, from_ref(&empty))),
+      "22000",
+      "{name} must reject empty vectors"
+    );
+    assert_eq!(
+      sqlstate(eval(&registry, name, from_ref(&oversized))),
+      "54000",
+      "{name} must reject oversized vectors"
+    );
+  }
 }
 
 #[test]
