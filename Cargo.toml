@@ -69,6 +69,13 @@ members = [
   "db/valkey/search",
   "db/valkey/json",
   "db/valkey/repl",
+  "db/oracle/err",
+  "db/oracle/parser",
+  "db/oracle/proto",
+  "db/oracle/server",
+  "db/oracle/sysview",
+  "db/oracle/plsql",
+  "db/oracle/repl",
   "tests/diff_tier1",
   "tests/verify_e2e"
 ]
@@ -354,6 +361,34 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_valkey_repl]
 path = "db/valkey/repl"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_err]
+path = "db/oracle/err"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_parser]
+path = "db/oracle/parser"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_proto]
+path = "db/oracle/proto"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_server]
+path = "db/oracle/server"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_sysview]
+path = "db/oracle/sysview"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_plsql]
+path = "db/oracle/plsql"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_oracle_repl]
+path = "db/oracle/repl"
 version = "0.1.0"
 
 # Application shells.
