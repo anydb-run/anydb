@@ -1,6 +1,6 @@
 //! `TlsMode` negotiation: zero-certificate plaintext, mixed, and TLS-only.
 
-use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
@@ -38,18 +38,12 @@ impl Material {
   }
 }
 
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(material: &Material) -> Arc<ClientConfig> {
+fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
-  Arc::new(
-    ClientConfig::builder()
-      .with_root_certificates(root)
-      .with_no_client_auth(),
-  )
+  ClientConfig::builder()
+    .with_root_certificates(root)
+    .with_no_client_auth()
 }
 
 fn startup_message() -> Vec<u8> {
@@ -274,7 +268,7 @@ async fn allow_mode_serves_plaintext_and_tls_on_one_listener() -> io::Result<()>
     let IoStream::Tcp(tcp) = stream.into_inner() else {
       return Err(io::Error::other("plain transport"));
     };
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(&name, tcp)
       .await
       .map_err(io::Error::other)?;
@@ -399,7 +393,7 @@ async fn idle_tls_stream_with_buffered_records_is_not_dehydrated() -> io::Result
     let IoStream::Tcp(tcp) = stream.into_inner() else {
       return Err(io::Error::other("plain transport"));
     };
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(&name, tcp)
       .await
       .map_err(io::Error::other)?;
