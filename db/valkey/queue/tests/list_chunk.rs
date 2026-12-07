@@ -1,0 +1,179 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, encode_i64};
+use anydb_valkey_store::{ValkeyKeyspace, ValkeyMeta, decode_meta, meta_key};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let queue = ValkeyQueue::new(
+    client,
+    keyspace.clone(),
+    tenant(),
+    db(),
+    QueueCfg::default(),
+  )
+  .unwrap()
+  .with_clock(now_ms);
+  (queue, cluster, keyspace)
+}
+
+fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  cluster
+    .get_value(&physical, cluster.tso_one())
+    .map(|raw| decode_meta(&raw).unwrap())
+}
+
+fn chunk_value(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  version: u64,
+  seq: i64,
+) -> Option<Vec<u8>> {
+  let physical = chunk_key(keyspace, tenant(), db(), version, seq);
+  cluster.get_value(&physical, cluster.tso_one())
+}
+
+fn item(idx: usize) -> Vec<u8> {
+  format!("v{idx}").into_bytes()
+}
+
+#[test]
+fn small_list_stays_inline() {
+  let (queue, cluster, keyspace) = setup();
+  let item_li = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+  assert_eq!(block_on(queue.rpush(b"l", &item_li)).unwrap(), 3);
+  let meta = meta_of(&cluster, &keyspace, b"l").unwrap();
+  assert_eq!(meta.encoding_tag(), 0);
+  assert_eq!(meta.exact_len, 3);
+  assert_eq!(
+    block_on(queue.lindex(b"l", 0)).unwrap(),
+    Some(b"a".to_vec())
+  );
+  assert_eq!(
+    block_on(queue.lindex(b"l", -1)).unwrap(),
+    Some(b"c".to_vec())
+  );
+  assert_eq!(block_on(queue.lpop(b"l", 1)).unwrap(), vec![b"a".to_vec()]);
+  assert_eq!(block_on(queue.llen(b"l")).unwrap(), 2);
+  assert_eq!(
+    block_on(queue.rpop(b"l", 9)).unwrap(),
+    vec![b"c".to_vec(), b"b".to_vec()]
+  );
+  assert!(meta_of(&cluster, &keyspace, b"l").is_none());
+}
+
+#[test]
+fn large_list_splits_and_coalesces_chunks() {
+  let (queue, cluster, keyspace) = setup();
+  let item_li: Vec<Vec<u8>> = (0..130).map(item).collect();
+  assert_eq!(block_on(queue.rpush(b"l", &item_li)).unwrap(), 130);
+  let meta = meta_of(&cluster, &keyspace, b"l").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(meta.exact_len, 130);
+  assert_eq!(block_on(queue.llen(b"l")).unwrap(), 130);
+  let version = meta.version;
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+  assert!(chunk_value(&cluster, &keyspace, version, 1).is_some());
+  assert!(chunk_value(&cluster, &keyspace, version, 2).is_some());
+  assert!(chunk_value(&cluster, &keyspace, version, 3).is_none());
+  assert_eq!(block_on(queue.lindex(b"l", 0)).unwrap(), Some(item(0)));
+  assert_eq!(block_on(queue.lindex(b"l", -1)).unwrap(), Some(item(129)));
+  let range = block_on(queue.lrange(b"l", -3, -1)).unwrap();
+  assert_eq!(range, vec![item(127), item(128), item(129)]);
+  let popped = block_on(queue.lpop(b"l", 70)).unwrap();
+  assert_eq!(popped.len(), 70);
+  assert_eq!(popped.first(), Some(&item(0)));
+  assert_eq!(popped.last(), Some(&item(69)));
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  assert!(chunk_value(&cluster, &keyspace, version, 1).is_some());
+  assert_eq!(block_on(queue.llen(b"l")).unwrap(), 60);
+  let rest = block_on(queue.rpop(b"l", 60)).unwrap();
+  assert_eq!(rest.len(), 60);
+  assert_eq!(rest.first(), Some(&item(129)));
+  assert_eq!(rest.last(), Some(&item(70)));
+  assert!(meta_of(&cluster, &keyspace, b"l").is_none());
+}
+
+#[test]
+fn lpush_crosses_chunk_boundaries_in_reverse_order() {
+  let (queue, ..) = setup();
+  let item_li: Vec<Vec<u8>> = (0..100).map(item).collect();
+  block_on(queue.rpush(b"l", &item_li)).unwrap();
+  let added = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+  assert_eq!(block_on(queue.lpush(b"l", &added)).unwrap(), 103);
+  let all = block_on(queue.lrange(b"l", 0, -1)).unwrap();
+  assert_eq!(all.len(), 103);
+  assert_eq!(all[0], b"c".to_vec());
+  assert_eq!(all[1], b"b".to_vec());
+  assert_eq!(all[2], b"a".to_vec());
+  assert_eq!(all[3], item(0));
+  assert_eq!(all[102], item(99));
+}
+
+#[test]
+fn head_rewrite_after_pop_keeps_positions() {
+  let (queue, ..) = setup();
+  let item_li: Vec<Vec<u8>> = (0..80).map(item).collect();
+  block_on(queue.rpush(b"l", &item_li)).unwrap();
+  assert_eq!(
+    block_on(queue.lpop(b"l", 3)).unwrap(),
+    vec![item(0), item(1), item(2)]
+  );
+  assert_eq!(block_on(queue.lpush(b"l", &[b"x".to_vec()])).unwrap(), 78);
+  let all = block_on(queue.lrange(b"l", 0, 4)).unwrap();
+  assert_eq!(all, vec![b"x".to_vec(), item(3), item(4), item(5), item(6)]);
+  assert_eq!(block_on(queue.llen(b"l")).unwrap(), 78);
+}
+
+#[test]
+fn encoded_chunk_keys_sort_numerically() {
+  let (_, _, keyspace) = setup();
+  let low = chunk_key(&keyspace, tenant(), db(), 1, -3);
+  let high = chunk_key(&keyspace, tenant(), db(), 1, 3);
+  assert!(low < high);
+  let encoded = keyspace.pack(&anydb_valkey_store::sub_key(
+    tenant(),
+    db(),
+    1,
+    anydb_valkey_store::SubTag::Data,
+    &encode_i64(-3),
+  ));
+  assert_eq!(low, encoded);
+}
