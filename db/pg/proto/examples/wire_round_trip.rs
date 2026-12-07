@@ -2,8 +2,8 @@
 
 use anydb_base::{Datum, SqlType};
 use anydb_pg_proto::{
-  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, FrameDecoder, ProtocolVersion, Result,
-  StartupParamBuilder, encode_array_binary, encode_datum_binary,
+  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, FrameDecoder, ProtoError, ProtocolVersion,
+  Result, StartupParamBuilder, encode_array_binary, encode_datum_binary,
 };
 
 fn main() -> Result<()> {
@@ -20,11 +20,8 @@ fn main() -> Result<()> {
   let mut wire = Vec::new();
   startup.encode(&mut wire)?;
   let mut input = wire.as_slice();
-  assert_eq!(
-    FeStartupPacket::parse(&mut input)?.unwrap(),
-    startup,
-    "startup packet round trip"
-  );
+  let parsed = FeStartupPacket::parse(&mut input)?.ok_or(ProtoError::BadValue("startup packet"))?;
+  assert_eq!(parsed, startup, "startup packet round trip");
 
   // Query and Sync arrive as two coalesced frames; the decoder yields them one
   // at a time even when the read is split at an arbitrary byte boundary.
@@ -39,11 +36,15 @@ fn main() -> Result<()> {
     decoder.feed(chunk)?;
   }
   {
-    let message = decoder.take_fe(AuthKind::Password)?.unwrap();
+    let message = decoder
+      .take_fe(AuthKind::Password)?
+      .ok_or(ProtoError::BadValue("query frame"))?;
     assert_eq!(message, FeMessage::Query { query: "SELECT 1" });
   }
   {
-    let message = decoder.take_fe(AuthKind::Password)?.unwrap();
+    let message = decoder
+      .take_fe(AuthKind::Password)?
+      .ok_or(ProtoError::BadValue("sync frame"))?;
     assert_eq!(message, FeMessage::Sync);
   }
 

@@ -5,7 +5,7 @@ use anydb_int::ExtIntError;
 use pgrx::{PgSqlErrorCode, ereport};
 
 fn raise(code: PgSqlErrorCode, message: String) -> ! {
-  ereport!(ERROR, code, message)
+  ereport!(ERROR, code, message);
 }
 
 /// Raises `22003` for an arithmetic result outside the target range.

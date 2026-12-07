@@ -1,10 +1,9 @@
 //! Compiler diagnostics and anonymous `DO` blocks.
 
-mod support;
-
 use anydb_base::OwnedDatum;
 use anydb_plpgsql::{CallCfg, compile_create, compile_do_block, invoke, invoke_do};
-use support::MockHost;
+
+use crate::support::MockHost;
 
 #[test]
 fn unknown_variable_is_a_compile_error() {

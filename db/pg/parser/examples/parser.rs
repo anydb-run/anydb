@@ -1,6 +1,12 @@
 //! Parse a query and a data-modification statement, then inspect the arena.
 
-use anydb_parser::{Node, SetExpr, Stmt, parse};
+use anydb_parser::{Error, Node, SetExpr, Stmt, parse};
+
+/// Builds a diagnostic for an arena invariant that the parser should have
+/// guaranteed.
+fn missing(sql: &str, what: &str) -> Error {
+  Error::semantic(sql, 0, format!("expected {what}"))
+}
 
 fn main() -> anydb_parser::Result<()> {
   let sql = "WITH RECURSIVE t(n) AS \
@@ -8,26 +14,48 @@ fn main() -> anydb_parser::Result<()> {
              SELECT * FROM t";
   let parsed = parse(sql)?;
 
-  let stmt = parsed.stmt(parsed.stmt_li[0]).as_select().unwrap();
-  let with = stmt.with.as_ref().unwrap();
+  let stmt_id = *parsed
+    .stmt_li
+    .first()
+    .ok_or_else(|| missing(sql, "a statement"))?;
+  let stmt = parsed
+    .stmt(stmt_id)
+    .as_select()
+    .ok_or_else(|| missing(sql, "a SELECT statement"))?;
+  let with = stmt
+    .with
+    .as_ref()
+    .ok_or_else(|| missing(sql, "a WITH clause"))?;
   assert!(with.recursive);
-  let Node::Cte(cte) = parsed.arena.node(parsed.arena.list_slice(with.cte_li)[0]) else {
-    unreachable!();
+  let cte_id = *parsed
+    .arena
+    .list_slice(with.cte_li)
+    .first()
+    .ok_or_else(|| missing(sql, "a common table expression"))?;
+  let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+    return Err(missing(sql, "a CTE node"));
   };
   assert_eq!(cte.name.as_str(), "t");
 
-  let inner = parsed.arena.stmt(cte.query).as_select().unwrap();
+  let inner = parsed
+    .arena
+    .stmt(cte.query)
+    .as_select()
+    .ok_or_else(|| missing(sql, "an inner SELECT"))?;
   let Node::SetExpr(SetExpr::SetOp { all, .. }) = parsed.arena.node(inner.body) else {
-    unreachable!();
+    return Err(missing(sql, "a set operation"));
   };
   assert!(all);
 
-  let parsed = parse(
-    "INSERT INTO t (a, b) VALUES (1, 2), (3, 4) \
-     ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *",
-  )?;
-  let Stmt::Insert(insert) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!();
+  let insert_sql = "INSERT INTO t (a, b) VALUES (1, 2), (3, 4) \
+                    ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *";
+  let parsed = parse(insert_sql)?;
+  let insert_id = *parsed
+    .stmt_li
+    .first()
+    .ok_or_else(|| missing(insert_sql, "a statement"))?;
+  let Stmt::Insert(insert) = parsed.stmt(insert_id) else {
+    return Err(missing(insert_sql, "an INSERT statement"));
   };
   assert!(insert.on_conflict.is_some());
   assert!(!parsed.arena.list_slice(insert.returning_li).is_empty());

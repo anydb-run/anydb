@@ -1,7 +1,5 @@
 //! Shared mock host for the integration tests.
 
-#![expect(dead_code, reason = "shared test support used by several test files")]
-
 use std::collections::VecDeque;
 
 use anydb_base::OwnedDatum;

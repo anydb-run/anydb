@@ -1,10 +1,9 @@
 //! Parameter, return-mode and set-returning integration tests.
 
-mod support;
-
 use anydb_base::{OwnedDatum, SqlArray};
 use anydb_plpgsql::{CallCfg, invoke};
-use support::{MockHost, compile, outcome};
+
+use crate::support::{MockHost, compile, outcome};
 
 fn int(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)

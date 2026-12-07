@@ -1,14 +1,13 @@
 //! Inline-eligibility analyzer and per-core LRU cache tests.
 
-mod support;
-
 use std::{rc::Rc, slice};
 
 use anydb_plpgsql::{
   CallGraph, FnCache, FnProfile, InlineBlocker, InlineEligibility, Volatility, key_for_oid,
   key_for_source,
 };
-use support::compile;
+
+use crate::support::compile;
 
 #[test]
 fn simple_stable_function_is_inline_eligible() {

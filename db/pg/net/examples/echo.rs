@@ -73,7 +73,7 @@ async fn main(ctx: CoreCtx) -> io::Result<Pass> {
     stop.trigger();
   }
   if let Some(task) = uds_task {
-    task.await.expect("join local listener")?;
+    task.await??;
   }
   tcp?;
   Ok(Pass)
