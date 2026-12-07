@@ -593,10 +593,15 @@ dependencies = [
  "anydb_mariadb_repl",
  "anydb_mariadb_sysview",
  "anydb_net",
+ "anydb_sql_ir",
  "anydb_tenant",
  "anydb_usage",
  "hio",
  "hio_sync",
+ "hipstr",
+ "ihash",
+ "rcgen",
+ "rustls",
  "thiserror 2.0.21",
 ]
 
@@ -1066,6 +1071,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_cli",
  "anydb_engine_spi",
+ "anydb_mariadb_server",
  "anydb_net",
  "anydb_pg_net",
  "anydb_pg_proto",

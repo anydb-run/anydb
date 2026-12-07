@@ -1,0 +1,228 @@
+//! Command dispatch, session variables and prepared statement framing tests.
+
+use core::time::Duration;
+use std::time::Instant;
+
+use anydb_mariadb_proto::{AuthPlugin, BinaryValue, ErrPacket};
+
+use crate::support::{
+  client::{Client, LoginOpt, result_row},
+  harness,
+  snapshot::{DATABASE, Identity, PASSWORD, USER},
+};
+
+/// Builds one plaintext login option.
+fn opt() -> LoginOpt<'static> {
+  LoginOpt {
+    user: USER,
+    db: DATABASE,
+    password: PASSWORD,
+    claim: None,
+    tenant_attr: Some("acme"),
+    is_tls: false,
+  }
+}
+
+/// Returns the native errno of one ERR response frame.
+fn errno(frame: &[u8]) -> u16 {
+  ErrPacket::decode(frame).expect("error packet").code
+}
+
+#[hio::test]
+async fn ping_init_db_and_reset_are_ok() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+
+  assert_eq!(client.ping().await.expect("ping")[0], 0x00);
+  assert_eq!(client.init_db("other").await.expect("init db")[0], 0x00);
+  let row_li = client
+    .query_row("SELECT DATABASE()")
+    .await
+    .expect("database");
+  assert_eq!(row_li[0][0].as_deref(), Some(b"other".as_slice()));
+  assert_eq!(client.reset_connection().await.expect("reset")[0], 0x00);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn field_list_returns_an_eof_frame() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let frame = client.field_list("t").await.expect("field list");
+  assert_eq!(frame.first(), Some(&0xfe));
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn query_select_literal_returns_a_text_row() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let row_li = client.query_row("SELECT 1").await.expect("select");
+  assert_eq!(row_li.len(), 1);
+  assert_eq!(row_li[0][0].as_deref(), Some(b"1".as_slice()));
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn query_parse_error_keeps_the_native_errno() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let frame_li = client.query("SELEC 1").await.expect("query");
+  assert_eq!(frame_li.len(), 1);
+  assert_eq!(errno(&frame_li[0]), 1064);
+  assert_eq!(client.ping().await.expect("ping")[0], 0x00);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn set_and_show_session_variable() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let frame_li = client
+    .query("SET max_execution_time = 50")
+    .await
+    .expect("set");
+  assert_eq!(frame_li.len(), 1);
+  assert_eq!(frame_li[0][0], 0x00);
+  let row_li = client
+    .query_row("SHOW max_execution_time")
+    .await
+    .expect("show");
+  assert_eq!(row_li[0][0].as_deref(), Some(b"50".as_slice()));
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn prepared_statement_frames_round_trip() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let prepared = client.prepare("SELECT ?").await.expect("prepare");
+  assert_eq!(prepared.param_cnt, 1);
+  assert_eq!(prepared.column_cnt, 1);
+
+  let frame_li = client
+    .execute(prepared.stmt_id, &[BinaryValue::Raw(b"hello")])
+    .await
+    .expect("execute");
+  let row_li = result_row(frame_li, true);
+  assert_eq!(row_li[0][0].as_deref(), Some(b"hello".as_slice()));
+
+  assert_eq!(
+    client
+      .stmt_reset(prepared.stmt_id)
+      .await
+      .expect("reset statement")[0],
+    0x00
+  );
+  let frame_li = client
+    .execute(prepared.stmt_id, &[BinaryValue::Raw(b"world")])
+    .await
+    .expect("execute after reset");
+  let row_li = result_row(frame_li, true);
+  assert_eq!(row_li[0][0].as_deref(), Some(b"world".as_slice()));
+
+  client.stmt_close(prepared.stmt_id).await.expect("close");
+  let frame_li = client
+    .execute(prepared.stmt_id, &[BinaryValue::Raw(b"gone")])
+    .await
+    .expect("execute after close");
+  assert_eq!(errno(&frame_li[0]), 1243);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn reset_connection_drops_prepared_statements() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let prepared = client.prepare("SELECT 1").await.expect("prepare");
+  assert_eq!(client.reset_connection().await.expect("reset")[0], 0x00);
+  let frame_li = client
+    .execute(prepared.stmt_id, &[])
+    .await
+    .expect("execute after reset");
+  assert_eq!(errno(&frame_li[0]), 1243);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn max_execution_time_interrupts_a_long_statement() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  assert_eq!(
+    client
+      .query("SET max_execution_time = 20")
+      .await
+      .expect("set")[0][0],
+    0x00
+  );
+  let started = Instant::now();
+  let frame_li = client.query("SELECT SLEEP(0.2)").await.expect("sleep");
+  assert!(started.elapsed() < Duration::from_millis(180));
+  assert_eq!(errno(&frame_li[0]), 1969);
+
+  // The connection survives a statement timeout and accepts a new deadline.
+  assert_eq!(
+    client
+      .query("SET max_execution_time = 0")
+      .await
+      .expect("clear")[0][0],
+    0x00
+  );
+  let row_li = client
+    .query_row("SELECT SLEEP(0.01)")
+    .await
+    .expect("short sleep");
+  assert_eq!(row_li[0][0].as_deref(), Some(b"0".as_slice()));
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn tenant_ceiling_clamps_the_session_deadline() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(
+    harness::auth_with_statement(&identity, 10),
+    harness::active_cfg(),
+  )
+  .expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  assert_eq!(
+    client
+      .query("SET max_execution_time = 1000")
+      .await
+      .expect("set")[0][0],
+    0x00
+  );
+  let started = Instant::now();
+  let frame_li = client.query("SELECT SLEEP(0.1)").await.expect("sleep");
+  assert!(started.elapsed() < Duration::from_millis(80));
+  assert_eq!(errno(&frame_li[0]), 1969);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn quit_closes_the_connection() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  client.quit().await.expect("quit");
+  harness::wait_drained(&server.stat).await;
+  server.stop.trigger();
+}
