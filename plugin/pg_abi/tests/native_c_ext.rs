@@ -18,9 +18,10 @@ use anydb_pg_abi::{
   error::AbiError,
 };
 use anydb_plugin_spi::{
-  PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility,
-  Result as SpiResult,
+  LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry, PluginScope, PluginSqlResult,
+  PluginSqlRow, PluginVolatility, Result as SpiResult,
 };
+use ihash::HashMap;
 
 /// Scope installed around every C ABI call from this test binary.
 fn test_scope() -> AbiScope {
@@ -74,7 +75,7 @@ impl PluginHost for MockSqlHost {
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
-    let _ = self.abi.update_guc(name, value, &mut self.registry);
+    let _ = self.abi.update_guc(name, value);
     self.registry.set_guc(name, value);
     Ok(())
   }
@@ -348,5 +349,238 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
 
   let _ = remove_dir_all(&tmp_dir);
   let _ = AbiError::ControlParse(String::new());
+  Ok(())
+}
+
+/// `SPI_freetuptable` must clear the exported `SPI_tuptable` so extension code
+/// never observes a freed table.
+#[test]
+fn spi_freetuptable_clears_published_pointer() -> Result<(), Box<dyn StdError>> {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return Ok(());
+  };
+  let so_path_str = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
+  let fixture_dir = so_path.parent().ok_or("fixture path has no parent")?;
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(fixture_dir);
+  let mut registry = PluginRegistry::new();
+  let free_fn = abi.load_c_func(
+    CFuncSpec {
+      sql_name: "c_spi_free_tuptable",
+      mod_spec: so_path_str,
+      link_symbol: "spi_free_tuptable_clears",
+      arg_ty_li: Vec::new(),
+      ret_ty: SqlType::Int4,
+      strict: true,
+      returns_set: false,
+      volatility: PluginVolatility::Immutable,
+      scope: test_scope(),
+    },
+    &mut registry,
+  )?;
+  let mut host = MockSqlHost::new(fixture_dir);
+  assert_eq!(
+    free_fn
+      .eval_scalar(&[], &mut host)
+      .map_err(AbiError::from)?,
+    OwnedDatum::Int4(1)
+  );
+  Ok(())
+}
+
+/// Loading one library into a second scope must install only that library's
+/// GUCs with their defaults, never another tenant's current value.
+#[test]
+fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn StdError>> {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return Ok(());
+  };
+  let so_path_str = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
+  let fixture_dir = so_path.parent().ok_or("fixture path has no parent")?;
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(fixture_dir);
+  let mut registry = PluginRegistry::new();
+  let scope_a = PluginScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope_b = PluginScope::new(TenantId::new(2), DatabaseId::new(2));
+  let spec = |scope| CFuncSpec {
+    sql_name: "c_add_mul",
+    mod_spec: so_path_str,
+    link_symbol: "add_mul",
+    arg_ty_li: vec![SqlType::Int4, SqlType::Int4],
+    ret_ty: SqlType::Int4,
+    strict: true,
+    returns_set: false,
+    volatility: PluginVolatility::Immutable,
+    scope,
+  };
+
+  registry.set_scope(scope_a);
+  abi.load_c_func(
+    spec(AbiScope::new(TenantId::new(1), DatabaseId::new(1))),
+    &mut registry,
+  )?;
+  assert_eq!(
+    registry.get_guc_in(scope_a, "c_ext_fixture.multiplier"),
+    Some("10")
+  );
+  assert!(
+    registry
+      .get_guc_in(scope_b, "c_ext_fixture.multiplier")
+      .is_none()
+  );
+
+  assert!(abi.update_guc("c_ext_fixture.multiplier", "3"));
+  registry.set_guc_in(scope_a, "c_ext_fixture.multiplier", "3");
+
+  registry.set_scope(scope_b);
+  abi.load_c_func(
+    spec(AbiScope::new(TenantId::new(2), DatabaseId::new(2))),
+    &mut registry,
+  )?;
+  assert_eq!(
+    registry.get_guc_in(scope_b, "c_ext_fixture.multiplier"),
+    Some("10"),
+    "the second scope inherited another tenant's value"
+  );
+  assert_eq!(
+    registry.get_guc_in(scope_a, "c_ext_fixture.multiplier"),
+    Some("3"),
+    "the first scope's value changed while loading another scope"
+  );
+  Ok(())
+}
+
+/// Two sessions sharing one `.so` must each see their own GUC value on every
+/// native call, even after the other session updated the C global.
+#[test]
+fn native_calls_restore_the_calling_session_guc() -> Result<(), Box<dyn StdError>> {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return Ok(());
+  };
+  let so_path_str = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
+  let fixture_dir = so_path.parent().ok_or("fixture path has no parent")?;
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(fixture_dir);
+  let mut registry = PluginRegistry::new();
+  let load = |abi: &mut PgAbiHost,
+              registry: &mut PluginRegistry,
+              sql_name: &str,
+              scope: AbiScope|
+   -> Result<PluginFuncDef, Box<dyn StdError>> {
+    Ok(abi.load_c_func(
+      CFuncSpec {
+        sql_name,
+        mod_spec: so_path_str,
+        link_symbol: "add_mul",
+        arg_ty_li: vec![SqlType::Int4, SqlType::Int4],
+        ret_ty: SqlType::Int4,
+        strict: true,
+        returns_set: false,
+        volatility: PluginVolatility::Immutable,
+        scope,
+      },
+      registry,
+    )?)
+  };
+  let func_a = load(
+    &mut abi,
+    &mut registry,
+    "c_add_mul_a",
+    AbiScope::new(TenantId::new(1), DatabaseId::new(1)),
+  )?;
+  let func_b = load(
+    &mut abi,
+    &mut registry,
+    "c_add_mul_b",
+    AbiScope::new(TenantId::new(2), DatabaseId::new(2)),
+  )?;
+  let mut map_a = HashMap::default();
+  map_a.insert(String::from("c_ext_fixture.multiplier"), String::from("3"));
+  let mut map_b = HashMap::default();
+  map_b.insert(String::from("c_ext_fixture.multiplier"), String::from("7"));
+  let mut host_a = LocalPluginCallCtx::new(Some(&mut map_a));
+  let mut host_b = LocalPluginCallCtx::new(Some(&mut map_b));
+  let arg_li = [OwnedDatum::Int4(1), OwnedDatum::Int4(2)];
+
+  assert_eq!(
+    func_a
+      .eval_scalar(&arg_li, &mut host_a)
+      .map_err(AbiError::from)?,
+    OwnedDatum::Int4(9)
+  );
+  assert_eq!(
+    func_b
+      .eval_scalar(&arg_li, &mut host_b)
+      .map_err(AbiError::from)?,
+    OwnedDatum::Int4(21)
+  );
+  assert_eq!(
+    func_a
+      .eval_scalar(&arg_li, &mut host_a)
+      .map_err(AbiError::from)?,
+    OwnedDatum::Int4(9),
+    "the first session observed the second session's GUC value"
+  );
+  Ok(())
+}
+
+/// `SetConfigOption` called from extension code must update the calling
+/// session's GUC map, not just the shared C variable.
+#[test]
+fn c_set_config_option_updates_the_host_guc() -> Result<(), Box<dyn StdError>> {
+  let Some(so_path) = PgAbiHost::fixture_so_path() else {
+    return Ok(());
+  };
+  let so_path_str = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
+  let fixture_dir = so_path.parent().ok_or("fixture path has no parent")?;
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(fixture_dir);
+  let mut registry = PluginRegistry::new();
+  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let set_fn = abi.load_c_func(
+    CFuncSpec {
+      sql_name: "c_set_multiplier",
+      mod_spec: so_path_str,
+      link_symbol: "set_multiplier",
+      arg_ty_li: vec![SqlType::Int4],
+      ret_ty: SqlType::Int4,
+      strict: true,
+      returns_set: false,
+      volatility: PluginVolatility::Immutable,
+      scope,
+    },
+    &mut registry,
+  )?;
+  let add_fn = abi.load_c_func(
+    CFuncSpec {
+      sql_name: "c_add_after_set",
+      mod_spec: so_path_str,
+      link_symbol: "add_mul",
+      arg_ty_li: vec![SqlType::Int4, SqlType::Int4],
+      ret_ty: SqlType::Int4,
+      strict: true,
+      returns_set: false,
+      volatility: PluginVolatility::Immutable,
+      scope,
+    },
+    &mut registry,
+  )?;
+  let mut map = HashMap::default();
+  map.insert(String::from("c_ext_fixture.multiplier"), String::from("3"));
+  let mut host = LocalPluginCallCtx::new(Some(&mut map));
+
+  set_fn
+    .eval_scalar(&[OwnedDatum::Int4(7)], &mut host)
+    .map_err(AbiError::from)?;
+  assert_eq!(
+    host.get_guc("c_ext_fixture.multiplier").as_deref(),
+    Some("7")
+  );
+  assert_eq!(
+    add_fn
+      .eval_scalar(&[OwnedDatum::Int4(1), OwnedDatum::Int4(2)], &mut host)
+      .map_err(AbiError::from)?,
+    OwnedDatum::Int4(21)
+  );
   Ok(())
 }

@@ -17,7 +17,7 @@ mod undo;
 use core::fmt;
 use std::rc::Rc;
 
-use anydb_base::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
+use anydb_base::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType};
 use ihash::{HashMap, HashMapExt};
 pub use resolve::{AvailableExtension, FuncSig, InstalledExtension};
 pub(crate) use undo::normalize_type_key;
@@ -230,6 +230,19 @@ impl PluginRegistry {
   /// Registers a scalar or set-returning function inside `scope`.
   pub fn register_func_in(&mut self, scope: PluginScope, func: PluginFuncDef) {
     register_func_into(self.state_in_mut(scope), func);
+  }
+
+  /// Removes one exact function signature inside `scope`.
+  pub fn remove_func_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    arg_ty_li: &[SqlType],
+    variadic: bool,
+  ) {
+    if let Some(state) = self.db_map.get_mut(&scope) {
+      state.remove_func_sig(name, arg_ty_li, variadic);
+    }
   }
 
   /// Registers an operator backed by a plugin function in the active database.

@@ -123,6 +123,8 @@ extern int SPI_connect(void);
 extern int SPI_finish(void);
 extern int SPI_execute(const char *src, bool read_only, int64_t count);
 extern char *SPI_getvalue(void *tuple, void *tupdesc, int fnumber);
+extern void SPI_freetuptable(SPITupleTable *tuptable);
+extern int SetConfigOption(const char *name, const char *value, int context, int source);
 extern uint64_t SPI_processed;
 extern SPITupleTable *SPI_tuptable;
 extern void *CurrentMemoryContext;
@@ -313,4 +315,31 @@ Datum spi_eval_int(FunctionCallInfo fcinfo) {
   int32_t out = val_str ? (int32_t)strtol(val_str, NULL, 10) : 0;
   SPI_finish();
   return (Datum)(int64_t)out;
+}
+
+EXPORT_V1(set_multiplier)
+Datum set_multiplier(FunctionCallInfo fcinfo) {
+  int32_t value = (int32_t)fcinfo->args[0].value;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d", value);
+  int rc = SetConfigOption("c_ext_fixture.multiplier", buf, 0, 0);
+  return (Datum)(int64_t)rc;
+}
+
+EXPORT_V1(spi_free_tuptable_clears)
+Datum spi_free_tuptable_clears(FunctionCallInfo fcinfo) {
+  (void)fcinfo;
+  if (SPI_connect() < 0) {
+    return (Datum)(int64_t)0;
+  }
+  int rc = SPI_execute("SELECT count(*) FROM items", true, 1);
+  if (rc < 0 || SPI_tuptable == NULL) {
+    SPI_finish();
+    return (Datum)(int64_t)0;
+  }
+  /* PostgreSQL clears the published pointer so a second free is a no-op. */
+  SPI_freetuptable(SPI_tuptable);
+  int cleared = SPI_tuptable == NULL;
+  SPI_finish();
+  return (Datum)(int64_t)cleared;
 }

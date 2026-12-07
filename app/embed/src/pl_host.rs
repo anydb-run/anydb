@@ -957,6 +957,19 @@ impl PlSessionHost {
     }
   }
 
+  /// Snapshot of the scoped extension GUCs visible to this PL session.
+  fn plugin_guc_map(&self) -> Option<HashMap<String, String>> {
+    let reg = self.catalog.plugin_reg.as_ref()?;
+    let reg = reg.borrow();
+    let mut map = HashMap::default();
+    for def in reg.guc_def_iter() {
+      if let Some(value) = reg.get_guc(&def.name) {
+        map.insert(def.name.clone(), value.to_owned());
+      }
+    }
+    Some(map)
+  }
+
   fn eval_ext_scalar(&mut self, fname: &str, arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
     // Dialect system functions are emitted as extension nodes by the binder;
     // they are evaluated by the session host rather than the routine catalog.
@@ -994,7 +1007,8 @@ impl PlSessionHost {
       .as_ref()
       .and_then(|reg| reg.borrow().resolve_func(fname, arg_li.len()).cloned())
       .ok_or_else(|| PlError::raise("42883", format!("function \"{fname}\" does not exist")))?;
-    let mut call_ctx = LocalPluginCallCtx::new(None);
+    let mut guc_map = self.plugin_guc_map();
+    let mut call_ctx = LocalPluginCallCtx::new(guc_map.as_mut());
     func_def
       .eval_scalar(arg_li, &mut call_ctx)
       .map_err(|err| PlError::raise(err.sqlstate, err.message.clone()))
@@ -1019,7 +1033,8 @@ impl PlSessionHost {
       .as_ref()
       .and_then(|reg| reg.borrow().resolve_func(fname, arg_li.len()).cloned())
       .ok_or_else(|| PlError::raise("42883", format!("function \"{fname}\" does not exist")))?;
-    let mut call_ctx = LocalPluginCallCtx::new(None);
+    let mut guc_map = self.plugin_guc_map();
+    let mut call_ctx = LocalPluginCallCtx::new(guc_map.as_mut());
     func_def
       .eval_set(arg_li, &mut call_ctx)
       .map_err(|err| PlError::raise(err.sqlstate, err.message.clone()))
