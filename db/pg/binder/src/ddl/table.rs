@@ -1,0 +1,344 @@
+//! `CREATE TABLE` materialization.
+
+use anydb_base::{ColId, RoleId, ScopeId, TableId, TierPolicy};
+use anydb_catalog::{
+  ColumnMeta, ConstraintKind, ConstraintMeta, Error as AnyDbCatalogError, FIRST_USER_OID,
+  GeneratedKind, IndexState, ReplicaIdentity, TableMeta,
+};
+use anydb_parser::{Constraint, Literal, Node, Parsed, StmtOptionValue, TableConstraint, TableDef};
+use anydb_plan::{DefaultValue, Error, ForeignKey, Result, TableSnapshot};
+
+use super::{Builder, hip, name_text, type_text};
+
+impl Builder {
+  pub(super) fn create_table(
+    &mut self,
+    parsed: &Parsed<'_>,
+    def: &TableDef,
+    sql: &str,
+  ) -> Result<()> {
+    let part_li = name_text(parsed, def.name);
+    let (schema_id, table_name) = self.resolve_schema(&part_li)?;
+    if self.table_index(schema_id, &table_name).is_some() {
+      if def.if_not_exists {
+        return Ok(());
+      }
+      return Err(Error::Catalog(AnyDbCatalogError::InvalidTable {
+        reason: "table already exists",
+      }));
+    }
+    let table_id = TableId::new(u64::from(self.next_table));
+    self.next_table = self.next_table.saturating_add(1);
+    let pg_oid = FIRST_USER_OID + table_id.get() as u32;
+    let mut column_li: Vec<ColumnMeta> = Vec::new();
+    let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
+    let mut fk_li: Vec<ForeignKey> = Vec::new();
+    let mut auto_id_col_li: Vec<ColId> = Vec::new();
+    let mut column_pk_li: Vec<ColId> = Vec::new();
+    for &element_id in parsed.arena.list_slice(def.element_li) {
+      match parsed.arena.node(element_id) {
+        Node::Column(column) => {
+          let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
+          let mut not_null = false;
+          let mut attgenerated = GeneratedKind::None;
+          let mut identity = false;
+          for &constraint_id in parsed.arena.list_slice(column.constraint_li) {
+            let Node::Constraint { node, .. } = parsed.arena.node(constraint_id) else {
+              continue;
+            };
+            match node {
+              Constraint::NotNull => not_null = true,
+              Constraint::PrimaryKey => {
+                not_null = true;
+                column_pk_li.push(col_id);
+              }
+              Constraint::Generated { stored, .. } => {
+                attgenerated = match stored {
+                  Some(false) => GeneratedKind::Virtual,
+                  _ => GeneratedKind::Stored,
+                };
+              }
+              Constraint::Identity { .. } => identity = true,
+              Constraint::Unique => constraint_li.push(ConstraintMeta {
+                name: hip(format!("{}_{}_key", table_name, column.name.as_str())),
+                pg_oid: 0,
+                kind: ConstraintKind::Unique,
+                conenforced: true,
+                conperiod: false,
+                col_li: vec![col_id],
+                expr_raw: None,
+              }),
+              Constraint::Default(_) => {
+                self.default_li.push(DefaultValue {
+                  table_id,
+                  col_id,
+                  expr: String::from("DEFAULT"),
+                });
+              }
+              Constraint::References { table, column_li } => {
+                let fk_name = hip(format!("{}_fkey", column.name.as_str()));
+                constraint_li.push(ConstraintMeta {
+                  name: fk_name.clone(),
+                  pg_oid: 0,
+                  kind: ConstraintKind::ForeignKey,
+                  conenforced: true,
+                  conperiod: false,
+                  col_li: vec![col_id],
+                  expr_raw: None,
+                });
+                fk_li.push(ForeignKey {
+                  name: fk_name,
+                  col_li: vec![col_id],
+                  ref_table: hip(
+                    name_text(parsed, *table)
+                      .last()
+                      .copied()
+                      .unwrap_or_default(),
+                  ),
+                  ref_schema: name_text(parsed, *table)
+                    .get(name_text(parsed, *table).len().saturating_sub(2))
+                    .map(|name| hip(*name)),
+                  ref_col_name_li: name_text(parsed, *column_li).into_iter().map(hip).collect(),
+                });
+              }
+              _ => {}
+            }
+          }
+          let serial = match parsed.arena.node(column.type_name) {
+            Node::Type(ty) => matches!(
+              type_text(parsed, ty).to_ascii_lowercase().as_str(),
+              "serial" | "serial4" | "bigserial" | "serial8" | "smallserial" | "serial2"
+            ),
+            _ => false,
+          };
+          if identity || serial {
+            auto_id_col_li.push(col_id);
+          }
+          let (pg_type, elem_type, enum_type_oid) =
+            self.type_and_elem_of(parsed, column.type_name)?;
+          column_li.push(ColumnMeta {
+            col_id,
+            name: hip(column.name.as_str()),
+            pg_type,
+            elem_type,
+            typmod: -1,
+            not_null,
+            default_val: None,
+            attgenerated,
+            dropped: false,
+            enum_type_oid,
+            state: IndexState::Public,
+          });
+        }
+        Node::TableConstraint(table) => {
+          Self::apply_table_constraint(
+            parsed,
+            table,
+            &mut column_li,
+            &mut constraint_li,
+            &mut fk_li,
+            sql,
+          )?;
+        }
+        _ => {}
+      }
+    }
+    if !column_pk_li.is_empty()
+      && !constraint_li
+        .iter()
+        .any(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    {
+      constraint_li.push(ConstraintMeta {
+        name: hip(format!("{table_name}_pkey")),
+        pg_oid: 0,
+        kind: ConstraintKind::PrimaryKey,
+        conenforced: true,
+        conperiod: false,
+        col_li: column_pk_li,
+        expr_raw: None,
+      });
+    }
+    let pk_col_li: Vec<ColId> = constraint_li
+      .iter()
+      .filter(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+      .flat_map(|constraint| constraint.col_li.iter().copied())
+      .collect();
+    for col in &mut column_li {
+      if pk_col_li.contains(&col.col_id) {
+        col.not_null = true;
+      }
+    }
+    // PostgreSQL 17+ exposes a first-class `NOT NULL` constraint for every
+    // not-null column, including the ones implied by the primary key.
+    for col in &column_li {
+      if !col.not_null {
+        continue;
+      }
+      let covered = constraint_li.iter().any(|constraint| {
+        constraint.kind == ConstraintKind::NotNull && constraint.col_li == [col.col_id]
+      });
+      if !covered {
+        constraint_li.push(ConstraintMeta::not_null(
+          &format!("{}_{}_not_null", table_name, col.name.as_str()),
+          vec![col.col_id],
+        ));
+      }
+    }
+    for constraint in &mut constraint_li {
+      if constraint.pg_oid == 0 {
+        constraint.pg_oid = self.alloc_oid();
+      }
+    }
+    let (scope_id, phys_table_id) = table_layout(parsed, def, table_id)?;
+    let meta = TableMeta {
+      tenant_id: self.tenant_id,
+      db_id: self.db_id,
+      schema_id,
+      table_id,
+      name: hip(&table_name),
+      pg_oid,
+      phys_table_id,
+      scope_id,
+      temporary: def.temporary,
+      unlogged: def.unlogged,
+      replica_identity: ReplicaIdentity::Default,
+      relallfrozen: 0,
+      table_version: 1,
+      column_li,
+      constraint_li,
+      index_li: Vec::new(),
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    };
+    self.table_li.push(TableSnapshot {
+      meta,
+      policy_li: Vec::new(),
+      fk_li,
+      auto_id_col_li,
+    });
+    Ok(())
+  }
+
+  pub(super) fn apply_table_constraint(
+    parsed: &Parsed<'_>,
+    table: &TableConstraint<'_>,
+    col_li: &mut [ColumnMeta],
+    constraint_li: &mut Vec<ConstraintMeta>,
+    fk_li: &mut Vec<ForeignKey>,
+    sql: &str,
+  ) -> Result<()> {
+    let name_li = name_text(parsed, table.column_li);
+    let col_id_li: Vec<ColId> = name_li
+      .iter()
+      .filter_map(|name| {
+        col_li
+          .iter()
+          .find(|col| col.name.as_str() == *name)
+          .map(|col| col.col_id)
+      })
+      .collect();
+    let name = table
+      .name
+      .as_ref()
+      .map(|ident| String::from(ident.as_str()))
+      .unwrap_or_else(|| format!("constraint_{}", constraint_li.len()));
+    match &table.constraint {
+      Constraint::PrimaryKey => {
+        for col in col_li.iter_mut() {
+          if col_id_li.contains(&col.col_id) {
+            col.not_null = true;
+          }
+        }
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: 0,
+          kind: ConstraintKind::PrimaryKey,
+          conenforced: true,
+          conperiod: false,
+          col_li: col_id_li,
+          expr_raw: None,
+        });
+      }
+      Constraint::Unique => constraint_li.push(ConstraintMeta {
+        name: hip(&name),
+        pg_oid: 0,
+        kind: ConstraintKind::Unique,
+        conenforced: true,
+        conperiod: false,
+        col_li: col_id_li,
+        expr_raw: None,
+      }),
+      Constraint::Check(_) => constraint_li.push(ConstraintMeta {
+        name: hip(&name),
+        pg_oid: 0,
+        kind: ConstraintKind::Check,
+        conenforced: true,
+        conperiod: false,
+        col_li: col_id_li,
+        expr_raw: Some(Vec::from(sql.as_bytes())),
+      }),
+      Constraint::References {
+        table: ref_table,
+        column_li,
+      } => {
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: 0,
+          kind: ConstraintKind::ForeignKey,
+          conenforced: true,
+          conperiod: false,
+          col_li: col_id_li.clone(),
+          expr_raw: None,
+        });
+        let ref_name_li = name_text(parsed, *ref_table);
+        fk_li.push(ForeignKey {
+          name: hip(&name),
+          col_li: col_id_li,
+          ref_table: hip(ref_name_li.last().copied().unwrap_or_default()),
+          ref_schema: ref_name_li
+            .get(ref_name_li.len().saturating_sub(2))
+            .map(|schema| hip(*schema)),
+          ref_col_name_li: name_text(parsed, *column_li).into_iter().map(hip).collect(),
+        });
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+}
+
+pub(super) fn table_layout(
+  parsed: &Parsed<'_>,
+  def: &TableDef,
+  table_id: TableId,
+) -> Result<(Option<ScopeId>, i64)> {
+  let mut scope_id = None;
+  let mut phys_table_id = None;
+  for &option_id in parsed.arena.list_slice(def.option_li) {
+    let Node::Option(option) = parsed.arena.node(option_id) else {
+      continue;
+    };
+    let name = option.name.as_str().to_ascii_lowercase();
+    let Some(value) = &option.value else {
+      continue;
+    };
+    let text = match value {
+      StmtOptionValue::Name(ident) => ident.as_str().to_owned(),
+      StmtOptionValue::Literal(Literal::Number { text, .. }) => String::from(*text),
+      _ => continue,
+    };
+    let raw: i64 = text
+      .trim_matches('\'')
+      .parse()
+      .map_err(|_| Error::InvalidParameter("invalid table storage option"))?;
+    if name == "scope_id" || name == "scope" {
+      scope_id = Some(ScopeId::new(raw.max(0) as u64));
+    } else if name == "phys_table_id" || name == "phys" {
+      phys_table_id = Some(raw);
+    }
+  }
+  let phys = phys_table_id.unwrap_or(1_024 + table_id.get() as i64);
+  Ok((scope_id, phys))
+}
