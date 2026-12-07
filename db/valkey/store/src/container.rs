@@ -362,7 +362,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await
   }
 
-  fn push_meta(
+  pub(crate) fn push_meta(
     &self,
     key: &[u8],
     meta: &ValkeyMeta,

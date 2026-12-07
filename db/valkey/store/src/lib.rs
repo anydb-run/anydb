@@ -1,10 +1,12 @@
-//! Valkey 9 versioned container metadata, physical key layout and String engine.
+//! Valkey 9 versioned container metadata, physical key layout and String/Hash engines.
 //!
 //! A container owns one meta key plus a contiguous versioned sub-key interval
 //! for its data, secondary index, BCT bucket, counter and stream group rows.
 //! Lazy GC only has to destroy `[V{ver}, V{ver + 1})`, so `DEL` stays O(1) in
 //! the foreground regardless of container size. Strings up to 256 bytes live
 //! inline in the metadata row; larger values are split into 64 KiB chunk rows.
+//! Hashes keep up to 64 small fields inline and otherwise promote to one data
+//! row per field plus 64 length-counter shards carrying field-level TTLs.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -12,9 +14,14 @@ mod container;
 mod error;
 mod gc;
 mod glob;
+mod hash;
+mod hash_command;
+mod hash_scan;
+mod hash_ttl;
 mod key;
 mod keyspace;
 mod meta;
+mod number;
 mod store;
 mod string;
 mod usage;
@@ -22,12 +29,16 @@ mod usage;
 pub use container::{ScanCfg, ScanCursor, ScanPage};
 pub use error::{Error, Result};
 pub use gc::{GC_DELETE_BATCH, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
+pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg};
+pub use hash_scan::{
+  HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
+};
 pub use key::{
   ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, KEY_HASH_LEN, KeyValue,
   STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SubTag, ValkeyType,
-  chunk_key, counter_shard_key, counter_shard_of, db_end, db_prefix, gc_key, gc_queue_end,
-  gc_queue_prefix, key_hash8, meta_db_end, meta_db_prefix, meta_key, sub_key, version_end,
-  version_start,
+  chunk_key, counter_shard_key, counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key,
+  gc_queue_end, gc_queue_prefix, hash_data_end, hash_data_start, hash_field_key, key_hash8,
+  meta_db_end, meta_db_prefix, meta_key, sub_key, version_end, version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{BCT_ENABLED_FLAG, ENCODING_MASK, ValkeyMeta, decode_meta, encode_meta};

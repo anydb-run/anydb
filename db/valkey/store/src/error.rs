@@ -23,6 +23,9 @@ pub enum Error {
   /// A chunked string row is missing, duplicated or out of order.
   #[error("corrupt valkey string chunk")]
   CorruptChunk,
+  /// A hash field payload is malformed or out of bounds.
+  #[error("corrupt valkey hash field payload")]
+  CorruptHash,
   /// The container type tag is unknown.
   #[error("unknown valkey container type tag: {0}")]
   TypeTag(u8),

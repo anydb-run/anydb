@@ -10,10 +10,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta,
   gc::GcTask,
+  hash::HASH_ENC_EXTERNAL,
   key::{
     INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES,
     SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
@@ -121,7 +123,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Reads one batch of logical user rows through `view`.
-  async fn view_get_li(
+  pub(crate) async fn view_get_li(
     &self,
     view: &View<'_, B>,
     key_li: Vec<Vec<u8>>,
@@ -554,11 +556,26 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 pub(crate) type MetaSplit<'a> = ([u8; KEY_HASH_LEN], &'a [u8]);
 
 /// Whether a stored version owns rows outside its metadata row.
-///
-/// The String engine is the only writer in this issue; later container types
-/// register their own external row families here when they land.
 pub(crate) fn owns_external_row(meta: &ValkeyMeta) -> bool {
-  meta.kind == ValkeyType::String && meta.encoding_tag() == STRING_ENC_CHUNKED
+  match meta.kind {
+    ValkeyType::String => meta.encoding_tag() == STRING_ENC_CHUNKED,
+    ValkeyType::Hash => meta.encoding_tag() == HASH_ENC_EXTERNAL,
+    _ => false,
+  }
+}
+
+/// Last occurrence index of every distinct key in one multi-key write.
+///
+/// Valkey applies duplicate keys in argument order and keeps the last value,
+/// so callers only materialise the final occurrence of each key.
+pub(crate) fn pair_last_index_li(pair_li: &[KeyValue]) -> Vec<usize> {
+  let mut last_idx: HashMap<&[u8], usize> = HashMap::with_capacity(pair_li.len());
+  for (idx, (key, _)) in pair_li.iter().enumerate() {
+    last_idx.insert(key.as_slice(), idx);
+  }
+  let mut idx_li: Vec<usize> = last_idx.into_values().collect();
+  idx_li.sort_unstable();
+  idx_li
 }
 
 /// Whether one container TTL already elapsed.
