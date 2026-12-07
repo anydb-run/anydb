@@ -114,4 +114,10 @@ impl LuaTable {
   pub fn value_li(&self) -> impl Iterator<Item = &LuaValue> {
     self.entry.values()
   }
+
+  /// Iterates field pairs in map order.
+  #[inline]
+  pub fn entry_li(&self) -> impl Iterator<Item = (&str, &LuaValue)> {
+    self.entry.iter().map(|(key, value)| (key.as_ref(), value))
+  }
 }

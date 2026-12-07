@@ -1,0 +1,90 @@
+use anydb_valkey_lua::{LuaValue, LuaVm};
+use hio_sync::AbortSource;
+
+fn eval(src: &str) -> LuaValue {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  vm.eval(src.as_bytes(), &abort)
+    .unwrap_or_else(|err| panic!("eval failed: {err}\n{src}"))
+}
+
+fn text(src: &str) -> Box<str> {
+  match eval(src) {
+    LuaValue::Str(raw) => raw,
+    other => panic!("expected string, got {other:?}"),
+  }
+}
+
+#[test]
+fn pcall_returns_status_and_values() {
+  let out = text(
+    "local ok, a, b = pcall(function() return 1, 2 end) return tostring(ok) .. ':' .. a .. ':' .. b",
+  );
+  assert_eq!(out, Box::from("true:1:2"));
+  let out = text(
+    "local ok, err = pcall(function() error('boom') end) return tostring(ok) .. ':' .. type(err)",
+  );
+  assert_eq!(out, Box::from("false:string"));
+  assert_eq!(
+    text("local ok = pcall(function() local x = nil return x.y end) return tostring(ok)"),
+    Box::from("false")
+  );
+}
+
+#[test]
+fn xpcall_runs_the_handler() {
+  let out = text(
+    "local ok, msg = xpcall(function() error('boom') end, function(e) return 'handled' end) return tostring(ok) .. ':' .. msg",
+  );
+  assert_eq!(out, Box::from("false:handled"));
+  let out = text(
+    "local ok, v = xpcall(function(a) return a * 2 end, tostring, 21) return tostring(ok) .. ':' .. v",
+  );
+  assert_eq!(out, Box::from("true:42"));
+}
+
+#[test]
+fn assert_and_error_propagate() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(vm.eval(b"assert(false, 'nope')", &abort).is_err());
+  assert!(vm.eval(b"error('bad')", &abort).is_err());
+  let value = eval("assert(true, 'unused') return 42");
+  assert_eq!(value, LuaValue::Number(42.0));
+}
+
+#[test]
+fn pcall_catches_nested_metamethod_errors() {
+  let out = text(
+    "local t = setmetatable({}, {__index = function() error('meta') end}) local ok, err = pcall(function() return t.x end) return tostring(ok) .. ':' .. type(err)",
+  );
+  assert_eq!(out, Box::from("false:string"));
+}
+
+#[test]
+fn runtime_errors_are_errors() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(vm.eval(b"local x = nil return x.y", &abort).is_err());
+  assert!(vm.eval(b"return 1 + {}", &abort).is_err());
+  assert!(vm.eval(b"return 'a' < 1", &abort).is_err());
+}
+
+#[test]
+fn pcall_preserves_non_string_error_values() {
+  let out = text(
+    "local ok, e = pcall(function() error({code = 7}) end) return tostring(ok) .. ':' .. type(e) .. ':' .. e.code",
+  );
+  assert_eq!(out, Box::from("false:table:7"));
+  let out = text(
+    "local ok, e = pcall(function() error(42) end) return tostring(ok) .. ':' .. type(e) .. ':' .. e",
+  );
+  assert_eq!(out, Box::from("false:number:42"));
+  let out = text(
+    "local ok, e = xpcall(function() error({code = 9}) end, function(v) return type(v) .. v.code end) return tostring(ok) .. ':' .. e",
+  );
+  assert_eq!(out, Box::from("false:table9"));
+}
