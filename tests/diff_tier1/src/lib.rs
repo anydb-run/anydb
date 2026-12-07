@@ -10,14 +10,17 @@
 //! The host `/usr/bin/psql` client is exercised separately by
 //! `tests/live_psql.rs` against an in-process loopback server.
 //!
-//! Regenerate `pg_regress_case.rs` with
+//! Regenerate the case entries with
 //! `bun tool/pgRustGen.js --suite insert_conflict --out-dir <tmp> --write` and
-//! copy the case artifact here; the parser gate is refreshed in place under
-//! `db/pg/parser/tests/`.
+//! re-split them across the `pg_regress_case/` topic modules in source order;
+//! the parser gate is refreshed in place under `db/pg/parser/tests/`.
 
 pub mod pg_regress_case;
 
-use std::error::Error as StdError;
+use std::{
+  error::Error,
+  fmt::{self, Display, Formatter},
+};
 
 use anydb::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::TimeoutBudget;
@@ -37,13 +40,33 @@ pub type Row = Vec<Cell>;
 /// One result row rendered as text.
 pub type TextRow = Vec<String>;
 
-/// Result alias used by the differential tests.
-pub type TestResult = Result<(), Box<dyn StdError>>;
+/// Failure raised by a differential-test helper.
+#[derive(Debug)]
+pub enum TestError {
+  /// A PostgreSQL diagnostic carrying its five-character SQLSTATE.
+  Diag(Box<PgDiag>),
+  /// A helper-contract violation.
+  Message(&'static str),
+}
 
-/// Converts one diagnostic into a boxed error carrying its SQLSTATE.
+impl Display for TestError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Diag(diag) => write!(f, "{} ({})", diag.message, diag.sqlstate),
+      Self::Message(message) => f.write_str(message),
+    }
+  }
+}
+
+impl Error for TestError {}
+
+/// Result alias used by the differential tests.
+pub type TestResult = Result<(), TestError>;
+
+/// Converts one diagnostic into a typed error carrying its SQLSTATE.
 #[must_use]
-pub fn diag_error(diag: Box<PgDiag>) -> Box<dyn StdError> {
-  format!("{} ({})", diag.message, diag.sqlstate).into()
+pub fn diag_error(diag: Box<PgDiag>) -> TestError {
+  TestError::Diag(diag)
 }
 
 /// Unwraps a successful engine result or forwards the PostgreSQL diagnostic.
@@ -51,7 +74,7 @@ pub fn diag_error(diag: Box<PgDiag>) -> Box<dyn StdError> {
 /// # Errors
 ///
 /// Returns the diagnostic of the failed statement.
-pub fn value<T>(out: PgResult<T>) -> Result<T, Box<dyn StdError>> {
+pub fn value<T>(out: PgResult<T>) -> Result<T, TestError> {
   out.map_err(diag_error)
 }
 
@@ -60,9 +83,11 @@ pub fn value<T>(out: PgResult<T>) -> Result<T, Box<dyn StdError>> {
 /// # Errors
 ///
 /// Returns an error when the statement unexpectedly succeeded.
-pub fn fail<T>(out: PgResult<T>) -> Result<PgDiag, Box<dyn StdError>> {
+pub fn fail<T>(out: PgResult<T>) -> Result<PgDiag, TestError> {
   match out {
-    Ok(_) => Err("the statement must fail with a PostgreSQL diagnostic".into()),
+    Ok(_) => Err(TestError::Message(
+      "the statement must fail with a PostgreSQL diagnostic",
+    )),
     Err(diag) => Ok(*diag),
   }
 }

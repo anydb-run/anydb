@@ -3,7 +3,9 @@
 //! Covers every Issue 45 Phase II verification item end to end through [`EmbedSqlSession`],
 //! [`SecurityBarrier`] and the stateless global id allocator.
 
-use std::{error, rc::Rc};
+mod test_support;
+
+use std::rc::Rc;
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
@@ -15,8 +17,9 @@ use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_pg_binder::rls::{RlsExpr, SecurityBarrier};
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use hio::MockRuntime;
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// Opens a mock engine and default superuser login for Phase II parity tests.
 async fn new_seed() -> Result<
@@ -27,7 +30,7 @@ async fn new_seed() -> Result<
     anydb_catalog::TenantMeta,
     anydb_catalog::DatabaseMeta,
   ),
-  Box<dyn error::Error>,
+  TestError,
 > {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
@@ -42,7 +45,7 @@ async fn new_seed() -> Result<
 async fn run(
   session: &mut EmbedSqlSession,
   sql: &str,
-) -> Result<(String, Vec<String>, Vec<Vec<String>>), Box<dyn error::Error>> {
+) -> Result<(String, Vec<String>, Vec<Vec<String>>), TestError> {
   let out = value(execute(session, sql).await)?;
   let col_li = column_li(&out);
   let row_li = text_row_li(&out);
@@ -50,7 +53,7 @@ async fn run(
 }
 
 /// Executes one statement that is expected to succeed.
-async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn error::Error>> {
+async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> Result<(), TestError> {
   let _ = value(execute(session, sql).await)?;
   Ok(())
 }
@@ -58,8 +61,8 @@ async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn
 #[test]
 fn pg19_timestamptz_and_catalog_view_match_contract() -> TestResult {
   // PG 19 wire text format appends `+00` for UTC timestamps.
-  let mut dec = DecodeBuf::new();
-  let ts_datum = dec.decode(
+  let mut decoder = DecodeBuf::new();
+  let ts_datum = decoder.decode(
     SqlType::TimestampTz,
     FormatCode::Text,
     b"2026-01-02 03:04:05+00",
@@ -76,8 +79,7 @@ fn pg19_timestamptz_and_catalog_view_match_contract() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (_engine, auth, _lookup, ..) = new_seed().await?;
-    let engine = Rc::clone(&_engine);
+    let (engine, auth, _lookup, ..) = new_seed().await?;
     let mut session = EmbedSqlSession::new(engine, auth);
 
     let (_, _, ts_row_li) =
@@ -121,7 +123,7 @@ fn pg19_timestamptz_and_catalog_view_match_contract() -> TestResult {
       !nn_row_li.is_empty(),
       "pg_constraint(contype='n') must expose NOT NULL constraints"
     );
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
@@ -192,7 +194,7 @@ fn subquery_grouping_set_returning_old_new_and_lock_timeout() -> TestResult {
     exec_ok(&mut session, "SET lock_timeout = '1ms'").await?;
     let (_, _, select_row_li) = run(&mut session, "SELECT salary FROM emp WHERE id = 11").await?;
     assert_eq!(select_row_li, vec![vec!["250"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
@@ -263,7 +265,7 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 
     let (_, _, bob_row_li) = run(&mut bob_session, "SELECT id FROM rls_doc ORDER BY id").await?;
     assert_eq!(bob_row_li, vec![vec!["1"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
@@ -300,7 +302,7 @@ fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
       assert!(next_id >= FIRST_USER_PHYS_TABLE_ID);
       assert!(!seen_a.contains(&next_id));
     }
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -423,7 +425,7 @@ fn plpgsql_exception_trigger_partition_row_move_matview_and_ddl() -> TestResult 
     exec_ok(&mut session, "ALTER TABLE ddl_item DROP COLUMN note").await?;
     let (_, _, final_row_li) = run(&mut session, "SELECT count(*) FROM ddl_item").await?;
     assert_eq!(final_row_li, vec![vec!["3"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
