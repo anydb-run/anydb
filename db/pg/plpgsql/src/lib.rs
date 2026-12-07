@@ -1,46 +1,48 @@
-//! PL/pgSQL compiler and interpreter for PostgreSQL 19.
+//! PL/pgSQL compiler for PostgreSQL 19 on top of the shared `sql/vm` routine
+//! interpreter.
 //!
-//! A `CREATE FUNCTION ... LANGUAGE plpgsql` body is compiled once into a
-//! per-core cached plan and then run on the owning `hio` reactor. Variable
-//! slots are indexed at compile time, so a statement reads its locals straight
-//! out of one `Vec<OwnedDatum>` without name lookup.
+//! A `CREATE FUNCTION ... LANGUAGE plpgsql` body is parsed once, lowered to an
+//! `anydb_sql_vm::RoutineBlock`, and cached per core. Execution then runs that
+//! block on `RoutineVm<H, PgDialect>`; this crate owns only parsing, lowering
+//! and the synchronous host adapter. Variable scoping, loop control, exception
+//! dispatch and savepoint placement all come from the shared VM.
 //!
-//! A `BEGIN ... EXCEPTION` block pushes an implicit savepoint on entry. When it
-//! catches an error it drops only its own writes and newly acquired pessimistic
-//! locks, restores the outer transaction to a usable state, and fills
-//! `GET STACKED DIAGNOSTICS`.
+//! A `BEGIN ... EXCEPTION` block pushes an implicit subtransaction on entry.
+//! When it catches an error the VM drops only that block's writes, restores the
+//! outer transaction and fills `GET STACKED DIAGNOSTICS`.
 //!
-//! Besides `core/base`, `db/pg/err`, `db/pg/parser` and `hio_slab`, the crate
-//! links the shared `sql/vm` control-flow model through [`LoweredRoutine`].
-//! That boundary carries no `db/*` storage type, so the routine stays on the
-//! owning `hio` reactor.
+//! The host seam stays `!Send`: every session, cached plan and storage handle
+//! is owned by one `hio` reactor, so no `Arc`, lock or atomic reaches the
+//! routine path.
 
 mod ast;
 mod cache;
+mod call;
 mod compile;
 mod error;
-mod exec;
 mod host;
 mod inline;
 mod ir;
 mod lex;
 mod lower;
 mod parse;
+mod run;
 mod value;
 
 pub use ast::{
-  BlockAst, ExprAst, FunctionAst, FunctionKind, ParamAst, ParamMode, RaiseLevel, RaiseOption,
-  ReturnAst, SqlAst, SqlPiece, Stmt, Volatility,
+  BlockAst, ExprAst, ExprKind, FunctionAst, FunctionKind, ParamAst, ParamMode, RaiseLevel,
+  RaiseOption, ReturnAst, SqlAst, SqlPiece, Stmt, Volatility,
 };
 pub use cache::{FnCache, key_for_oid, key_for_source};
+pub use call::{CallCfg, CallResult, Record};
 pub use compile::compile_function;
 pub use error::{Diag, Error, Result, condition_sqlstate, is_txn_failure, sqlstate_match};
-pub use exec::{CallCfg, CallResult, Record, invoke, invoke_do, invoke_trigger};
-pub use host::{ColumnDesc, Notice, NoticeLevel, PlSqlHost, SqlOutcome, format_raise};
+pub use host::{ColumnDesc, Notice, NoticeLevel, PlSqlHost, SqlOutcome};
 pub use inline::{CallGraph, FnProfile, InlineBlocker, InlineEligibility};
-pub use ir::{CompiledFunction, ExprNode, Instr, Place, RetKind, SlotDef, SlotKind, SqlSpec};
+pub use ir::{CompiledFunction, OutCol, ParamDef, RetKind};
 pub use lower::LoweredRoutine;
 pub use parse::{parse_body, parse_do, parse_function};
+pub use run::{invoke, invoke_do, invoke_trigger};
 
 /// Parses and compiles one `CREATE FUNCTION` / `CREATE PROCEDURE` statement.
 pub fn compile_create(src: &str) -> Result<CompiledFunction> {
