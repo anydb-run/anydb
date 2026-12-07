@@ -47,12 +47,12 @@ fn hstore_in(registry: &PluginRegistry, raw: &str) -> String {
   text_of(&out).to_owned()
 }
 
-fn array(values: &[Option<&str>]) -> OwnedDatum {
-  let has_null = values.iter().any(Option::is_none);
-  let blob_hint: usize = values.iter().flatten().map(|value| value.len()).sum();
+fn array(value_li: &[Option<&str>]) -> OwnedDatum {
+  let has_null = value_li.iter().any(Option::is_none);
+  let blob_hint: usize = value_li.iter().flatten().map(|value| value.len()).sum();
   let mut builder =
-    SqlArrayBuilder::with_capacity(SqlType::Text, values.len(), has_null, blob_hint).unwrap();
-  for value in values {
+    SqlArrayBuilder::with_capacity(SqlType::Text, value_li.len(), has_null, blob_hint).unwrap();
+  for value in value_li {
     match value {
       Some(item) => builder.push_varlen_bytes(item.as_bytes()).unwrap(),
       None => builder.push_null().unwrap(),
@@ -133,25 +133,25 @@ fn hstore_kv_is_not_strict() {
 }
 
 #[test]
-fn avals_preserves_nulls_and_akeys_is_sorted() {
+fn avals_preserve_null_and_akeys_is_sorted() {
   let registry = registry();
   let raw = text(r#"a=>NULL, b=>"""#);
-  let avals = eval(&registry, "avals", from_ref(&raw));
-  let OwnedDatum::Array(avals) = avals else {
+  let value = eval(&registry, "avals", from_ref(&raw));
+  let OwnedDatum::Array(value_li) = value else {
     panic!("expected text array");
   };
-  let avals = avals.as_ref();
-  assert_eq!(avals.len(), 2);
-  assert!(avals.is_null(0));
-  assert_eq!(avals.get_str(1), Some(""));
+  let value_li = value_li.as_ref();
+  assert_eq!(value_li.len(), 2);
+  assert!(value_li.is_null(0));
+  assert_eq!(value_li.get_str(1), Some(""));
 
-  let akeys = eval(&registry, "akeys", &[raw]);
-  let OwnedDatum::Array(akeys) = akeys else {
+  let key = eval(&registry, "akeys", &[raw]);
+  let OwnedDatum::Array(key_li) = key else {
     panic!("expected text array");
   };
-  let akeys = akeys.as_ref();
-  assert_eq!(akeys.get_str(0), Some("a"));
-  assert_eq!(akeys.get_str(1), Some("b"));
+  let key_li = key_li.as_ref();
+  assert_eq!(key_li.get_str(0), Some("a"));
+  assert_eq!(key_li.get_str(1), Some("b"));
 }
 
 #[test]
@@ -204,26 +204,26 @@ fn hstore_from_array_validates_shape_and_type() {
     .unwrap_err();
   assert_eq!(err.sqlstate, SQLSTATE_NULL_VALUE_NOT_ALLOWED);
 
-  let pairs = array(&[Some("a"), Some("1"), Some("b"), None]);
+  let pair_li = array(&[Some("a"), Some("1"), Some("b"), None]);
   assert_eq!(
     text_of(
       &registry
         .resolve_func("hstore", 1)
         .unwrap()
-        .eval_scalar(&[pairs], &mut ctx)
+        .eval_scalar(&[pair_li], &mut ctx)
         .unwrap()
     ),
     r#""a"=>"1", "b"=>NULL"#
   );
 
-  let two_columns =
+  let two_col =
     OwnedDatum::Array(SqlArray::parse_pg_text(SqlType::Text, b"{{a,1},{b,2}}").unwrap());
   assert_eq!(
     text_of(
       &registry
         .resolve_func("hstore", 1)
         .unwrap()
-        .eval_scalar(&[two_columns], &mut ctx)
+        .eval_scalar(&[two_col], &mut ctx)
         .unwrap()
     ),
     r#""a"=>"1", "b"=>"2""#
@@ -231,7 +231,7 @@ fn hstore_from_array_validates_shape_and_type() {
 }
 
 #[test]
-fn slice_rejects_non_text_and_ignores_null_keys() {
+fn slice_rejects_non_text_and_ignores_null_key() {
   let registry = registry();
   let hs = text(r#"a=>1, b=>2"#);
   let mut ctx = LocalPluginCallCtx::default();
@@ -282,7 +282,7 @@ fn slice_rejects_non_text_and_ignores_null_keys() {
 }
 
 #[test]
-fn exists_any_all_handle_null_and_empty_keys() {
+fn exists_any_all_handle_null_and_empty_key() {
   let registry = registry();
   let hs = text(r#"a=>1, b=>2"#);
   let mut ctx = LocalPluginCallCtx::default();
@@ -305,7 +305,7 @@ fn exists_any_all_handle_null_and_empty_keys() {
 }
 
 #[test]
-fn contains_contained_and_concat_preserve_null_semantics() {
+fn contains_contained_and_concat_preserve_null_semantic() {
   let registry = registry();
   let mut ctx = LocalPluginCallCtx::default();
   let mut call = |func: &str, left: &str, right: &str| {
@@ -409,7 +409,7 @@ fn json_conversions_use_shared_escaping() {
 }
 
 #[test]
-fn hstore_to_array_and_matrix_keep_nulls() {
+fn hstore_to_array_and_matrix_keep_null() {
   let registry = registry();
   let hs = text(r#"a=>1, b=>NULL"#);
   let mut ctx = LocalPluginCallCtx::default();

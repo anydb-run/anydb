@@ -8,7 +8,13 @@
 #[cfg(feature = "pgcrypto")]
 mod datum;
 #[cfg(feature = "pgcrypto")]
+mod hash;
+#[cfg(feature = "pgcrypto")]
 mod pgcrypto;
+#[cfg(feature = "pgcrypto")]
+mod pgp;
+#[cfg(feature = "pgcrypto")]
+mod rng;
 #[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 mod sha1;
 #[cfg(feature = "uuid_ossp")]

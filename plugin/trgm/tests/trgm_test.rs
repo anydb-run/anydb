@@ -121,7 +121,7 @@ fn strict_word_similarity_spans_multi_word() {
 }
 
 #[test]
-fn distance_kernels_and_commutator() {
+fn distance_kernel_and_commutator() {
   let registry = registry();
 
   let direct = as_f32(eval(
