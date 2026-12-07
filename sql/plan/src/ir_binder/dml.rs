@@ -175,6 +175,129 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     })
   }
 
+  pub(super) fn bind_merge(&mut self, merge: &MergeStmt) -> Result<SelectOut> {
+    if merge.with.is_some() {
+      return Err(Error::Unsupported("WITH clause over the generic binder"));
+    }
+    let table = self.resolve_base_table(&merge.target.name)?;
+    let alias = alias_of::<D>(merge.target.alias.as_ref(), &table);
+    let target_scope = self.scope_of_table(&table, alias.clone());
+    let source_item = match &merge.source {
+      MergeSource::Table(TableRef { name, alias }) => FromItem::Table {
+        name: name.clone(),
+        alias: alias.clone(),
+      },
+      MergeSource::Subquery { query, alias } => FromItem::Subquery {
+        query: query.clone(),
+        alias: Some(alias.clone()),
+      },
+    };
+    let (source, source_scope) = self.bind_from_li(&[source_item])?;
+    let mut combined = target_scope;
+    let offset = combined.width();
+    combined.append(&source_scope, offset);
+    let (on, _) = self.lower_expr(&merge.on, &combined)?;
+    let when_start = self.plan.mark_merge_when();
+    for when in &merge.when_li {
+      self.bind_merge_when(&table, when, &combined, &source_scope)?;
+    }
+    let when_li = self.plan.merge_range_tail(when_start)?;
+    let (returning_li, out_li) = self.bind_returning(&table, alias, &merge.returning_li)?;
+    self.plan.push_source(SourceRef {
+      table_id: table.meta.table_id,
+      schema_sig: table.meta.table_version,
+      scope_id: table.meta.scope_id,
+    });
+    let fk_li = self.bind_fk_li(&table)?;
+    let node = self.plan.push_node(PlanNode::Merge(Box::new(MergeNode {
+      table_id: table.meta.table_id,
+      schema_sig: table.meta.table_version,
+      scope_id: table.meta.scope_id,
+      source,
+      on,
+      using_filter: None,
+      when_li,
+      returning_li,
+      returning_old_new: None,
+      fk_li,
+    })))?;
+    Ok(SelectOut {
+      plan: node,
+      col_li: out_li,
+    })
+  }
+
+  fn bind_merge_when(
+    &mut self,
+    table: &TableSnapshot,
+    when: &MergeWhen,
+    scope: &Scope,
+    source_scope: &Scope,
+  ) -> Result<()> {
+    let condition = match &when.condition {
+      Some(expr) => Some(self.lower_expr(expr, scope)?.0),
+      None => None,
+    };
+    let action = match &when.action {
+      MergeAction::DoNothing => MergeActionPlan::Nothing,
+      MergeAction::Delete => MergeActionPlan::Delete,
+      MergeAction::Update { set_li } => {
+        let start = self.plan.mark_assignment();
+        for assignment in set_li {
+          let name = fold::<D>(&assignment.target);
+          let col =
+            col_by_name::<D>(table, &name).ok_or_else(|| Error::UndefinedColumn { name })?;
+          let (value, _) = self.lower_expr(&assignment.value, scope)?;
+          self.plan.push_assignment(Assignment {
+            col_id: col.col_id,
+            value,
+          })?;
+        }
+        MergeActionPlan::Update {
+          assignment_li: self.plan.assignment_range_tail(start)?,
+        }
+      }
+      MergeAction::Insert {
+        column_li,
+        value_li,
+      } => {
+        let col_start = self.plan.mark_col_ref();
+        if column_li.is_empty() {
+          for col in table.active_col_li() {
+            self.plan.push_col_ref(col.col_id)?;
+          }
+        } else {
+          for ident in column_li {
+            let name = fold::<D>(ident);
+            let col =
+              col_by_name::<D>(table, &name).ok_or_else(|| Error::UndefinedColumn { name })?;
+            self.plan.push_col_ref(col.col_id)?;
+          }
+        }
+        let col_range = self.plan.col_range_tail(col_start)?;
+        let value_start = self.plan.mark_expr_ref();
+        // `INSERT` values read the source row; the executor evaluates them
+        // against the source side even when the target row is absent.
+        for expr in value_li {
+          let (id, _) = self.lower_expr(expr, source_scope)?;
+          self.plan.push_expr_ref(id)?;
+        }
+        MergeActionPlan::Insert {
+          col_li: col_range,
+          value_li: self.plan.range_tail(value_start)?,
+        }
+      }
+    };
+    self.plan.push_merge_when(MergeWhenPlan {
+      matched: when.match_kind,
+      condition,
+      using_filter: None,
+      check: None,
+      action,
+    })?;
+    Ok(())
+  }
+
   fn bind_returning(
     &mut self,
     table: &TableSnapshot,

@@ -238,6 +238,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   fn build(&mut self, id: PlanId) -> Result<PhysExec> {
+    // Dialect side tables replace the carrier node before ordinary lowering.
+    if let Some(hierarchy) = self.plan.hierarchy_of(id).cloned() {
+      return self.build_hierarchy_exec(&hierarchy);
+    }
+    if let Some(sequence) = self.plan.sequence_of(id).cloned() {
+      return self.build_sequence_exec(&sequence);
+    }
     // Non-recursive CTE references reuse the CTE plan directly, so detect a
     // data-modifying root before any ordinary lowering.
     if let Some(out_ty) = self

@@ -16,6 +16,16 @@ impl PlanIr {
     }
   }
 
+  /// Records one hierarchical plan on its carrier node.
+  pub fn push_hierarchy(&mut self, carrier: PlanId, plan: HierarchyPlan) {
+    self.hierarchy_li.push((carrier, plan));
+  }
+
+  /// Records one sequence projection on its carrier node.
+  pub fn push_sequence(&mut self, carrier: PlanId, plan: SequencePlan) {
+    self.sequence_li.push((carrier, plan));
+  }
+
   /// Records one row-locking request.
   pub fn push_lock(&mut self, lock: LockSpec) {
     if !self.lock_li.contains(&lock) {

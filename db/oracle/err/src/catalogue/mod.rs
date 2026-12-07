@@ -42,6 +42,13 @@ const CONDITION_SHARD_LI: &[&[(&str, u32)]] = &[CONDITION_A, CONDITION_B, CONDIT
 /// Total number of catalogue entries.
 pub const ORA_CNT: usize = ORA_A.len() + ORA_B.len() + ORA_C.len();
 
+/// `CONNECT BY` loop without `NOCYCLE`.
+pub const ORA_CONNECT_BY_LOOP: u32 = 1_436;
+/// `CURRVAL` before the sequence advanced in this session.
+pub const ORA_SEQUENCE_NOT_YET_DEFINED: u32 = 8_002;
+/// `MERGE` observed an unstable duplicate source row set.
+pub const ORA_MERGE_SOURCE_UNSTABLE: u32 = 30_926;
+
 /// Looks up one definition by numeric `ORA` code.
 #[must_use]
 pub fn lookup_ora(ora: u32) -> Option<&'static OraSpec> {

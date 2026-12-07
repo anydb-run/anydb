@@ -522,6 +522,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   fn plan_width(&self, id: PlanId) -> Option<usize> {
+    if let Some(hierarchy) = self.plan.hierarchy_of(id) {
+      return Some(hierarchy.out_width());
+    }
+    if let Some(sequence) = self.plan.sequence_of(id) {
+      return self
+        .plan_width(sequence.input)
+        .map(|width| width.saturating_add(sequence.width()));
+    }
     let node = self.plan.node(id)?;
     match node {
       PlanNode::SingleRow => Some(0),

@@ -16,9 +16,9 @@ use std::{
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
-  AggFunc, AggregateNode, FrameBoundKind, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot,
-  SortKey, SubqueryKind, SubqueryRef, WindowFrame, WindowFunc, WindowItem, WindowNode,
-  opt::DagRuntimeStat,
+  AggFunc, AggregateNode, FrameBoundKind, HierarchyPlan, JoinNode, PlanId, PlanIr, PlanNode,
+  PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFrame, WindowFunc,
+  WindowItem, WindowNode, opt::DagRuntimeStat,
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};
@@ -34,6 +34,7 @@ use crate::{
     eval_expr_env, next_plan_seq,
   },
   expr::{Predicate, ScalarExpr, SlotLane},
+  hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey},
   operator::{
     CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
     CorrelatedSubquerySpec, CteExec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec,
@@ -45,6 +46,7 @@ use crate::{
   scan::{
     ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64, index_scan_col_li, pk_col_li,
   },
+  sequence::SequenceExec,
   spill::{HioSpillDevice, SpillBackend, SpillManager},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
 };
@@ -52,6 +54,8 @@ use crate::{
 include!("compile/entry.rs");
 
 include!("compile/lower.rs");
+
+include!("compile/oracle.rs");
 
 include!("compile/join.rs");
 

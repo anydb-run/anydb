@@ -184,6 +184,18 @@ pub enum Error {
   /// async operator reserves a value before retrying.
   #[error("distributed sequence refill is required")]
   SequenceRefill,
+
+  /// `CONNECT BY` reached a row that is its own ancestor without `NOCYCLE`.
+  #[error("user data in CONNECT BY loop")]
+  HierarchyCycle,
+
+  /// `CONNECT BY` exceeded the bounded traversal depth.
+  #[error("hierarchical query exceeded the maximum traversal depth")]
+  HierarchyDepth,
+
+  /// `CURRVAL` ran before any `NEXTVAL` in the session.
+  #[error("sequence {0} CURRVAL has not been defined in this session")]
+  CurrvalBeforeNextval(String),
 }
 
 impl Error {
@@ -218,6 +230,9 @@ impl Error {
       Self::InvalidWindowFrame(_) => "22013",
       Self::AdvisoryLockWait => anydb_base::SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SequenceRefill => "XX000",
+      Self::HierarchyCycle => "54001",
+      Self::HierarchyDepth => "54001",
+      Self::CurrvalBeforeNextval(_) => "55000",
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,

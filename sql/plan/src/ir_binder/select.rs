@@ -1,6 +1,14 @@
 //! SELECT lowering.
 
-use super::*;
+use core::mem::take;
+
+use super::{
+  oracle::{
+    collect_sequence_call_li, has_rownum, rownum_name, split_hierarchy_where, split_rownum_where,
+    split_sibling_order,
+  },
+  *,
+};
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
   pub(super) fn bind_select(&mut self, select: &QueryStmt) -> Result<SelectOut> {
@@ -28,12 +36,95 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if !core.group_by_li.is_empty() || core.having.is_some() {
       return Err(Error::Unsupported("GROUP BY over the generic binder"));
     }
-    let (mut plan, scope) = self.bind_from_li(&core.from_li)?;
-    if let Some(predicate) = &core.where_clause {
+    let prev_hier = self.hier_out.clone();
+    let prev_path = take(&mut self.path_li);
+    let prev_prior = self.prior_offset;
+    let prev_seq = self.seq_slot.take();
+    let (sibling_order, mut order_item_li) = split_sibling_order(&select.order_by_li);
+    let (mut plan, mut scope) = self.bind_from_li(&core.from_li)?;
+    let (residual_where, hierarchy) = split_hierarchy_where(core.where_clause.as_deref())?;
+    if let Some(clause) = hierarchy {
+      let sibling_key_li: &[OrderByItem] = if sibling_order { &order_item_li } else { &[] };
+      let (next, out_scope) =
+        self.build_hierarchy(plan, &scope, clause, sibling_key_li, &core.item_li)?;
+      plan = next;
+      scope = out_scope;
+      if sibling_order {
+        // `ORDER SIBLINGS BY` orders the traversal, not the final result.
+        order_item_li.clear();
+      }
+    } else if sibling_order {
+      // `ORDER SIBLINGS BY` outside a hierarchy has no sibling scope; the
+      // shared sort list already carries the keys.
+    }
+    let (residual_where, rownum_present, rownum_bound) = split_rownum_where(residual_where)?;
+    if let Some(predicate) = &residual_where {
       let (pred, _) = self.lower_expr(predicate, &scope)?;
       plan = self
         .plan
         .push_node(PlanNode::Filter { input: plan, pred })?;
+    }
+    if rownum_present {
+      // Oracle assigns `ROWNUM` before the projection and stops at the first
+      // bound. A lower bound above one can never be satisfied because the
+      // counter only advances after a row passes the whole filter.
+      let limit = if rownum_bound.impossible {
+        0
+      } else {
+        rownum_bound.limit.unwrap_or(u64::MAX)
+      };
+      if limit != u64::MAX {
+        let (value, _) = self.lower_int(i128::from(limit))?;
+        plan = self.plan.push_node(PlanNode::Limit {
+          input: plan,
+          limit: Some(value),
+          offset: None,
+        })?;
+      }
+    }
+    let rownum_in_target = core.item_li.iter().any(|item| has_rownum(&item.expr));
+    if rownum_in_target {
+      let width = scope.width();
+      let window_start = self.plan.mark_window_ref();
+      let item = self.plan.push_window_item(WindowItem {
+        func: WindowFunc::RowNumber,
+        arg: None,
+        offset: None,
+        default: None,
+        partition_li: 0..0,
+        order_li: 0..0,
+        frame: None,
+      })?;
+      self.plan.push_window_ref(item)?;
+      let window_li = self.plan.window_range_tail(window_start)?;
+      plan = self.plan.push_node(PlanNode::Window(WindowNode {
+        input: plan,
+        window_li,
+        input_col_len: width,
+        qualify: None,
+      }))?;
+      scope.push_hidden(rownum_name(), width, SqlType::Int8);
+    }
+    let seq_call_li = collect_sequence_call_li(&core.item_li);
+    if !seq_call_li.is_empty() {
+      let width = scope.width();
+      let carrier = self.plan.push_node(PlanNode::Lateral {
+        input: plan,
+        depth: 0,
+      })?;
+      self.plan.push_sequence(
+        carrier,
+        SequencePlan {
+          input: plan,
+          call_li: seq_call_li.clone(),
+        },
+      );
+      plan = carrier;
+      self.seq_slot = Some(SequenceSlot {
+        base: width,
+        call_li: seq_call_li,
+        cursor: 0,
+      });
     }
     let (item_li, col_li) = self.bind_target_li(&core.item_li, &scope)?;
     let visible_cnt = item_li.len();
@@ -42,9 +133,9 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       self.plan.push_project_item(item)?;
     }
     let out_scope = self.output_scope(&col_li)?;
-    let mut sort_expr_li = Vec::with_capacity(select.order_by_li.len());
+    let mut sort_expr_li = Vec::with_capacity(order_item_li.len());
     let mut hidden_cnt = 0usize;
-    for item in &select.order_by_li {
+    for item in &order_item_li {
       let expr = match self.lower_expr(&item.expr, &out_scope) {
         Ok((expr, _)) => expr,
         Err(Error::UndefinedColumn { .. } | Error::MissingFromEntry { .. }) => {
@@ -135,6 +226,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         offset,
       })?;
     }
+    self.hier_out = prev_hier;
+    self.path_li = prev_path;
+    self.prior_offset = prev_prior;
+    self.seq_slot = prev_seq;
     Ok(SelectOut { plan, col_li })
   }
 }

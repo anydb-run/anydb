@@ -1,14 +1,15 @@
 //! Oracle `ORA-xxxxx` catalogue coverage and deterministic ordering.
 
 use anydb_oracle_err::{
-  ORA_CNT, format_ora_code, lookup_condition, lookup_ora, lookup_sqlstate, ora_iter,
+  ORA_CNT, ORA_CONNECT_BY_LOOP, ORA_MERGE_SOURCE_UNSTABLE, ORA_SEQUENCE_NOT_YET_DEFINED,
+  format_ora_code, lookup_condition, lookup_ora, lookup_sqlstate, ora_iter,
 };
 
 /// Codes the Oracle front end, dialect policy and PL/SQL runtime emit.
 const REQUIRED_ORA_LI: &[u32] = &[
   1, 18, 36, 54, 60, 600, 900, 904, 923, 932, 933, 942, 955, 1013, 1017, 1031, 1400, 1403, 1422,
-  1426, 1453, 1476, 1722, 1830, 2091, 2290, 2291, 2292, 2396, 3001, 3113, 6502, 6511, 6512, 6550,
-  6572, 6578, 8177, 12514, 12592, 20000,
+  1426, 1436, 1453, 1476, 1722, 1830, 2091, 2290, 2291, 2292, 2396, 3001, 3113, 6502, 6511, 6512,
+  6550, 6572, 6578, 8002, 8177, 12514, 12592, 20000, 30926,
 ];
 
 /// `ORA-xxxxx` codes IvorySQL 6 (including `contrib/ivorysql_ora`) or orafce
@@ -36,6 +37,29 @@ fn upstream_referenced_code_is_catalogued() {
   for ora in UPSTREAM_ORA_LI {
     assert!(lookup_ora(*ora).is_some(), "missing ORA-{ora:05}");
   }
+}
+
+#[test]
+fn runtime_diagnostics_have_named_codes() {
+  for (ora, code) in [
+    (ORA_CONNECT_BY_LOOP, "ORA-01436"),
+    (ORA_SEQUENCE_NOT_YET_DEFINED, "ORA-08002"),
+    (ORA_MERGE_SOURCE_UNSTABLE, "ORA-30926"),
+  ] {
+    let Some(spec) = lookup_ora(ora) else {
+      panic!("missing {code}");
+    };
+    assert_eq!(spec.code, code);
+    assert_eq!(spec.sqlstate.len(), 5);
+  }
+}
+
+#[test]
+fn sequence_prerequisite_sqlstate_resolves_to_ora_08002() {
+  let Some(spec) = lookup_sqlstate("55000") else {
+    panic!("missing SQLSTATE 55000");
+  };
+  assert_eq!(spec.ora, ORA_SEQUENCE_NOT_YET_DEFINED);
 }
 
 #[test]

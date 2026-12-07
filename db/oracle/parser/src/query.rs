@@ -8,8 +8,8 @@
 
 use anydb_base::{LockStrength, LockWait};
 use anydb_sql_ir::{
-  BinaryOp, Cte, FromItem, Ident, IrExpr, IrStmt, LockingClause, QueryStmt, Result as IrResult,
-  SelectCore, SelectItem, SetExpr, SetOpKind, WithClause,
+  BinaryOp, Cte, FromItem, Ident, IrExpr, IrStmt, LockingClause, NullOrder, OrderByItem, QueryStmt,
+  Result as IrResult, SelectCore, SelectItem, SetExpr, SetOpKind, SortDir, WithClause,
 };
 
 use crate::{
@@ -42,9 +42,22 @@ impl Parser<'_> {
     };
     let body = self.parse_set_expr()?;
     let order_by_li = if self.eat_word("ORDER") {
-      self.eat_word("SIBLINGS");
+      let siblings = self.eat_word("SIBLINGS");
       self.expect_word("BY")?;
-      parse_order_li_checked(self, "ORDER BY")?
+      let mut item_li = parse_order_li_checked(self, "ORDER BY")?;
+      if siblings {
+        // The shared IR has no sibling-order marker, so a leading pseudo key
+        // carries it to the binder, which folds it into the hierarchy plan.
+        item_li.insert(
+          0,
+          OrderByItem {
+            expr: call("$oracle_order_siblings$", Vec::new()),
+            direction: SortDir::Default,
+            null_order: NullOrder::Default,
+          },
+        );
+      }
+      item_li
     } else {
       Vec::new()
     };

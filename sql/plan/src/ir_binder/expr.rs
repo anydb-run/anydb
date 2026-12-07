@@ -1,6 +1,9 @@
 //! Expression lowering for the shared IR binder.
 
-use super::*;
+use super::{
+  oracle::{prior_operand, pseudo_fn_slot, sequence_call},
+  *,
+};
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
   // --- expressions --------------------------------------------------------
@@ -49,7 +52,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           sql_type: col.sql_type,
           nullable: col.nullable,
         };
-        let id = self.plan.push_expr(ExprNode::Column(col.slot), ty)?;
+        // Inside a `PRIOR` operand every column reads the parent row, which
+        // the hierarchy operator appends after the child columns.
+        let slot = col.slot.saturating_add(self.prior_offset.unwrap_or(0));
+        let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
         Ok((id, ty))
       }
       IrExpr::Param(reference) => {
@@ -180,6 +186,68 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         Ok((id, bool_ty))
       }
       IrExpr::FuncCall(call) => {
+        if let Some(operand) = prior_operand(call) {
+          let Some(hier) = self.hier_out.as_ref() else {
+            return Err(Error::Unsupported("PRIOR outside CONNECT BY"));
+          };
+          let shift = hier.base_width;
+          let previous = self.prior_offset.replace(shift);
+          let out = self.lower_expr_at(operand, scope, next);
+          self.prior_offset = previous;
+          return out;
+        }
+        if let Some(name) = call.name.last() {
+          let text = name.as_str();
+          let pseudo = self
+            .hier_out
+            .as_ref()
+            .and_then(|hier| pseudo_fn_slot(hier, text));
+          if let Some((slot, sql_type)) = pseudo {
+            let ty = ExprTy {
+              sql_type,
+              nullable: true,
+            };
+            let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
+            return Ok((id, ty));
+          }
+          let path_slot = self.path_slot(call, scope)?;
+          if let Some(slot) = path_slot {
+            let ty = ExprTy {
+              sql_type: SqlType::Text,
+              nullable: true,
+            };
+            let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
+            return Ok((id, ty));
+          }
+          if let Some((kind, seq_name)) = sequence_call(call) {
+            let slot = {
+              let Some(seq) = self.seq_slot.as_mut() else {
+                return Err(Error::Unsupported(
+                  "sequence pseudocolumn outside a target list",
+                ));
+              };
+              let index = seq.cursor;
+              let Some(expected) = seq.call_li.get(index) else {
+                return Err(Error::Unsupported(
+                  "sequence pseudocolumn occurrence exceeds the plan",
+                ));
+              };
+              if expected.kind != kind || expected.name != seq_name {
+                return Err(Error::Unsupported(
+                  "sequence pseudocolumn order differs from the plan",
+                ));
+              }
+              seq.cursor = seq.cursor.saturating_add(1);
+              seq.base.saturating_add(index as u32)
+            };
+            let ty = ExprTy {
+              sql_type: SqlType::Int8,
+              nullable: true,
+            };
+            let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
+            return Ok((id, ty));
+          }
+        }
         if call.distinct
           || call.arg_li.is_empty()
           || call.filter.is_some()

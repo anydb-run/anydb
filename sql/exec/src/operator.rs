@@ -41,8 +41,10 @@ use crate::{
   error::{Error, Result},
   eval::{OuterRowCell, SubqueryCell, SysViewHostSpi, eval_row_async},
   expr::{Predicate, ScalarExpr, cmp_datum},
+  hierarchy::HierarchyExec,
   runtime_filter::{RuntimeFilter, canonical_encode},
   scan::{ScanExec, encode_pk_handle_ordered},
+  sequence::SequenceExec,
   spill::{MemSpillDevice, RunFilterKind, SpillBackend, SpillManager, SpillRunReader},
   window::WindowExec,
 };
