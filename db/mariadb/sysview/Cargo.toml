@@ -15,6 +15,8 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+anydb_catalog.workspace = true
 anydb_mariadb_err.workspace = true
 anydb_sql_dialect.workspace = true
+anydb_usage.workspace = true
 thiserror = "2.0.21"

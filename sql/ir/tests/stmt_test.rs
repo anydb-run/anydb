@@ -333,12 +333,15 @@ fn show_distinguishes_scalar_and_list_targets() {
   let show = anydb_sql_ir::ShowStmt {
     target: ShowTarget::TableList {
       schema: Some(Ident::new("public")),
+      full: false,
     },
     filter: Some("user%".into()),
+    where_clause: None,
   };
   match &show.target {
-    ShowTarget::TableList { schema } => {
+    ShowTarget::TableList { schema, full } => {
       assert_eq!(schema.as_ref().map(Ident::as_str), Some("public"));
+      assert!(!full);
     }
     _ => panic!("expected SHOW TABLES"),
   }

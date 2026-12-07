@@ -181,3 +181,46 @@ fn snapshot_with_policy(
     binding_li: Vec::new(),
   }
 }
+
+/// Builds one tenant snapshot with an explicit tenant, account and role scope.
+pub fn snapshot_for(
+  identity: &Identity,
+  tenant_id: u64,
+  tenant_name: &str,
+  user: &str,
+  role_id: u64,
+  scope: RoleScope,
+) -> TenantSnapshot {
+  let tenant_id = TenantId::new(tenant_id);
+  let role_id = RoleId::new(role_id);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::MariaDb);
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from(tenant_name),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
+    role_li: vec![TenantRole {
+      tenant_id,
+      role_id,
+      engine: EngineKind::MariaDb,
+      name: LocalHipStr::from(user),
+      credential: identity.credential.clone(),
+      scope,
+      can_login: true,
+      bypass_rls: false,
+      can_replicate: false,
+      conn_limit: -1,
+      valid_until_us: None,
+      timeout_ceiling: TimeoutCeiling::default(),
+    }],
+    acl_li: Vec::new(),
+    binding_li: Vec::new(),
+  }
+}

@@ -1,0 +1,408 @@
+//! Tenant-scoped account and privilege store.
+//!
+//! Every listener keeps one in-memory ACL snapshot per served tenant. Accounts
+//! are keyed by `(tenant_id, user, host)`, so a name created by one tenant is
+//! never visible to another. The virtual `mysql.*` and
+//! `information_schema.*_PRIVILEGES` views render this snapshot on demand.
+
+use anydb_base::{PrivFlag, RoleId, RoleScope, TenantId};
+use anydb_engine_spi::SessionIdentity;
+use anydb_mariadb_sysview::{DictGrant, DictScope, DictUser, priv_name_li};
+
+use crate::engine::SqlErr;
+
+/// One stored account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclAccount {
+  /// Tenant owning the account.
+  pub tenant_id: TenantId,
+  /// Account name.
+  pub name: String,
+  /// Account host pattern.
+  pub host: String,
+  /// Authenticated role.
+  pub role_id: RoleId,
+  /// Authentication plugin.
+  pub plugin: String,
+  /// Stored authentication string.
+  pub authentication: String,
+  /// Global privileges.
+  pub global_priv: PrivFlag,
+  /// Whether the account may grant its privileges.
+  pub grant_option: bool,
+  /// Whether the account is locked.
+  pub locked: bool,
+}
+
+impl AclAccount {
+  /// Builds one dictionary user row from this account.
+  #[must_use]
+  pub fn dict_user(&self) -> DictUser {
+    DictUser {
+      tenant_id: self.tenant_id,
+      name: self.name.clone(),
+      host: self.host.clone(),
+      role_id: self.role_id,
+      plugin: self.plugin.clone(),
+      authentication: self.authentication.clone(),
+      global_priv: self.global_priv,
+      grant_option: self.grant_option,
+      locked: self.locked,
+    }
+  }
+}
+
+/// One privilege grant request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantReq {
+  /// Object scope.
+  pub scope: DictScope,
+  /// Granted privileges.
+  pub priv_flag: PrivFlag,
+  /// Whether the grantee may grant the privileges onward.
+  pub grant_option: bool,
+}
+
+/// Accounts and privilege grants of every tenant served by one listener.
+#[derive(Debug, Default)]
+pub struct AclStore {
+  account_li: Vec<AclAccount>,
+  grant_li: Vec<DictGrant>,
+}
+
+impl AclStore {
+  /// Creates an empty store.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Installs the login account of one authenticated session.
+  ///
+  /// A database-scoped role receives an implicit `ALL` grant on its own
+  /// database; an administrative role receives global `ALL`.
+  pub fn ensure_login(&mut self, identity: &SessionIdentity, host: &str) {
+    let tenant_id = identity.tenant_id;
+    let name = identity.role_name.as_str();
+    if self
+      .account_li
+      .iter()
+      .any(|account| account.tenant_id == tenant_id && account.name == name && account.host == host)
+    {
+      return;
+    }
+    // The authenticated login owns every object of its own tenant. Account
+    // administration still requires an administrative role, so a
+    // database-scoped login can read and write its tenant without being able
+    // to create or grant accounts.
+    let admin = is_admin(identity);
+    self.account_li.push(AclAccount {
+      tenant_id,
+      name: name.to_owned(),
+      host: host.to_owned(),
+      role_id: identity.role_id,
+      plugin: String::from("mysql_native_password"),
+      authentication: String::new(),
+      global_priv: PrivFlag::ALL,
+      grant_option: admin,
+      locked: false,
+    });
+    self.grant(
+      tenant_id,
+      name,
+      host,
+      GrantReq {
+        scope: DictScope::Global,
+        priv_flag: PrivFlag::ALL,
+        grant_option: admin,
+      },
+    );
+    if !identity.db_name.is_empty() {
+      self.grant(
+        tenant_id,
+        name,
+        host,
+        GrantReq {
+          scope: DictScope::Database(identity.db_name.as_str().to_owned()),
+          priv_flag: PrivFlag::ALL,
+          grant_option: admin,
+        },
+      );
+    }
+  }
+
+  /// Creates one account.
+  ///
+  /// # Errors
+  ///
+  /// Returns `1396` when the account exists and `IF NOT EXISTS` is unset.
+  pub fn create_user(
+    &mut self,
+    tenant_id: TenantId,
+    name: &str,
+    host: &str,
+    password: Option<&str>,
+    if_not_exists: bool,
+  ) -> Result<(), SqlErr> {
+    if self.find(tenant_id, name, host).is_some() {
+      if if_not_exists {
+        return Ok(());
+      }
+      return Err(SqlErr::new(
+        1396,
+        "HY000",
+        format!("Operation CREATE USER failed for '{name}'@'{host}'"),
+      ));
+    }
+    self.account_li.push(AclAccount {
+      tenant_id,
+      name: name.to_owned(),
+      host: host.to_owned(),
+      role_id: RoleId::default(),
+      plugin: String::from("mysql_native_password"),
+      authentication: password.unwrap_or_default().to_owned(),
+      global_priv: PrivFlag::NONE,
+      grant_option: false,
+      locked: false,
+    });
+    Ok(())
+  }
+
+  /// Alters the password of one account.
+  ///
+  /// # Errors
+  ///
+  /// Returns `1396` when the account does not exist.
+  pub fn alter_user(
+    &mut self,
+    tenant_id: TenantId,
+    name: &str,
+    host: &str,
+    password: Option<&str>,
+  ) -> Result<(), SqlErr> {
+    let Some(account) = self.find_mut(tenant_id, name, host) else {
+      return Err(operation_err("ALTER USER", name, host));
+    };
+    if let Some(password) = password {
+      account.authentication = password.to_owned();
+    }
+    Ok(())
+  }
+
+  /// Drops one account and every grant it holds.
+  ///
+  /// # Errors
+  ///
+  /// Returns `1396` when the account is missing and `IF EXISTS` is unset.
+  pub fn drop_user(
+    &mut self,
+    tenant_id: TenantId,
+    name: &str,
+    host: &str,
+    if_exists: bool,
+  ) -> Result<(), SqlErr> {
+    let before = self.account_li.len();
+    self.account_li.retain(|account| {
+      !(account.tenant_id == tenant_id && account.name == name && account.host == host)
+    });
+    if self.account_li.len() == before {
+      if if_exists {
+        return Ok(());
+      }
+      return Err(operation_err("DROP USER", name, host));
+    }
+    self
+      .grant_li
+      .retain(|grant| !(grant.tenant_id == tenant_id && grant.user == name && grant.host == host));
+    Ok(())
+  }
+
+  /// Adds one privilege grant.
+  pub fn grant(&mut self, tenant_id: TenantId, name: &str, host: &str, req: GrantReq) {
+    if let Some(grant) = self.grant_li.iter_mut().find(|grant| {
+      grant.tenant_id == tenant_id
+        && grant.user == name
+        && grant.host == host
+        && grant.scope == req.scope
+    }) {
+      grant.priv_flag |= req.priv_flag;
+      grant.grant_option |= req.grant_option;
+      return;
+    }
+    self.grant_li.push(DictGrant {
+      tenant_id,
+      user: name.to_owned(),
+      host: host.to_owned(),
+      scope: req.scope,
+      priv_flag: req.priv_flag,
+      grant_option: req.grant_option,
+    });
+  }
+
+  /// Removes privileges from one grant.
+  pub fn revoke(
+    &mut self,
+    tenant_id: TenantId,
+    name: &str,
+    host: &str,
+    scope: &DictScope,
+    priv_flag: PrivFlag,
+  ) {
+    let mut drop_row = false;
+    for grant in &mut self.grant_li {
+      if grant.tenant_id != tenant_id
+        || grant.user != name
+        || grant.host != host
+        || &grant.scope != scope
+      {
+        continue;
+      }
+      grant.priv_flag &= !priv_flag;
+      drop_row = grant.priv_flag.is_empty();
+    }
+    if drop_row {
+      self.grant_li.retain(|grant| {
+        !(grant.tenant_id == tenant_id
+          && grant.user == name
+          && grant.host == host
+          && &grant.scope == scope)
+      });
+    }
+  }
+
+  /// Whether `(tenant, user, host)` holds every privilege in `need` on `db`.
+  #[must_use]
+  pub fn has_priv(
+    &self,
+    tenant_id: TenantId,
+    name: &str,
+    host: &str,
+    db_name: &str,
+    need: PrivFlag,
+  ) -> bool {
+    self.grant_li.iter().any(|grant| {
+      grant.tenant_id == tenant_id
+        && grant.user == name
+        && grant.host == host
+        && grant.priv_flag.contains(need)
+        && match &grant.scope {
+          DictScope::Global => true,
+          DictScope::Database(db) => db.eq_ignore_ascii_case(db_name),
+          DictScope::Table(..) => false,
+        }
+    })
+  }
+
+  /// Dictionary users of every tenant.
+  #[must_use]
+  pub fn dict_user_li(&self) -> Vec<DictUser> {
+    self.account_li.iter().map(AclAccount::dict_user).collect()
+  }
+
+  /// Privilege grants of every tenant.
+  #[must_use]
+  pub fn grant_li(&self) -> &[DictGrant] {
+    &self.grant_li
+  }
+
+  /// Whether one account exists inside `tenant_id`.
+  #[must_use]
+  pub fn has_account(&self, tenant_id: TenantId, name: &str, host: &str) -> bool {
+    self.find(tenant_id, name, host).is_some()
+  }
+
+  /// `GRANT` statements of one account.
+  #[must_use]
+  pub fn grant_sql_li(&self, tenant_id: TenantId, name: &str, host: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut global = PrivFlag::NONE;
+    let mut global_grant = false;
+    for grant in &self.grant_li {
+      if grant.tenant_id != tenant_id || grant.user != name || grant.host != host {
+        continue;
+      }
+      if grant.scope == DictScope::Global {
+        global |= grant.priv_flag;
+        global_grant |= grant.grant_option;
+      } else {
+        out.push(grant_sql(grant));
+      }
+    }
+    if global.is_empty() {
+      out.insert(0, format!("GRANT USAGE ON *.* TO '{}'@'{}'", name, host));
+    } else {
+      out.insert(0, global_sql(name, host, global, global_grant));
+    }
+    out
+  }
+
+  /// Borrows one account.
+  fn find(&self, tenant_id: TenantId, name: &str, host: &str) -> Option<&AclAccount> {
+    self.account_li.iter().find(|account| {
+      account.tenant_id == tenant_id && account.name == name && account.host == host
+    })
+  }
+
+  /// Mutably borrows one account.
+  fn find_mut(&mut self, tenant_id: TenantId, name: &str, host: &str) -> Option<&mut AclAccount> {
+    self.account_li.iter_mut().find(|account| {
+      account.tenant_id == tenant_id && account.name == name && account.host == host
+    })
+  }
+}
+
+/// Whether one identity is administratively privileged.
+#[must_use]
+pub fn is_admin(identity: &SessionIdentity) -> bool {
+  identity.is_superuser || identity.scope != RoleScope::DatabaseScoped
+}
+
+/// Native `1396` diagnostic of one failed account operation.
+fn operation_err(operation: &str, name: &str, host: &str) -> SqlErr {
+  SqlErr::new(
+    1396,
+    "HY000",
+    format!("Operation {operation} failed for '{name}'@'{host}'"),
+  )
+}
+
+/// Renders one `GRANT ... ON <scope>` statement.
+fn grant_sql(grant: &DictGrant) -> String {
+  let target = format!("'{}'@'{}'", grant.user, grant.host);
+  let scope = match &grant.scope {
+    DictScope::Global => String::from("*.*"),
+    DictScope::Database(db) => format!("`{db}`.*"),
+    DictScope::Table(db, table) => format!("`{db}`.`{table}`"),
+  };
+  let priv_text = priv_text(grant.priv_flag);
+  let option = if grant.grant_option {
+    " WITH GRANT OPTION"
+  } else {
+    ""
+  };
+  format!("GRANT {priv_text} ON {scope} TO {target}{option}")
+}
+
+/// Renders one global grant.
+fn global_sql(name: &str, host: &str, priv_flag: PrivFlag, grant_option: bool) -> String {
+  let option = if grant_option {
+    " WITH GRANT OPTION"
+  } else {
+    ""
+  };
+  format!(
+    "GRANT {} ON *.* TO '{}'@'{}'{}",
+    priv_text(priv_flag),
+    name,
+    host,
+    option
+  )
+}
+
+/// Renders one privilege list.
+fn priv_text(flag: PrivFlag) -> String {
+  if flag.contains(PrivFlag::ALL) {
+    return String::from("ALL PRIVILEGES");
+  }
+  priv_name_li(flag).join(", ")
+}

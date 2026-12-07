@@ -7,7 +7,7 @@
 //! name table and identifier allocation of one listener.
 
 use core::{
-  cell::{Cell, Ref, RefCell},
+  cell::{Cell, Ref, RefCell, RefMut},
   result::Result as CoreResult,
 };
 use std::rc::Rc;
@@ -31,7 +31,7 @@ use anydb_sql_ir::{
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hipstr::LocalHipStr;
 
-use crate::error::Error;
+use crate::{acl::AclStore, error::Error};
 
 /// Default keyspace of the deterministic mock backend.
 const MOCK_KEYSPACE: &str = "anydb";
@@ -84,6 +84,18 @@ pub struct Directory {
 }
 
 impl Directory {
+  /// Databases of every tenant served by this listener.
+  #[must_use]
+  pub fn database_li(&self) -> &[(TenantId, DatabaseMeta)] {
+    &self.db_li
+  }
+
+  /// Tables of every database.
+  #[must_use]
+  pub fn table_snapshot_li(&self) -> &[TableSnapshot] {
+    &self.table_li
+  }
+
   /// Looks up one database of `tenant_id` by name.
   pub fn database(&self, tenant_id: TenantId, name: &str) -> Option<&DatabaseMeta> {
     self
@@ -227,6 +239,7 @@ pub struct CreateTableReq<'a> {
 /// One listener's shared storage handles.
 pub struct MariaDbEngine {
   cluster: MockCluster,
+  acl: RefCell<AclStore>,
   codec: KeyspaceCodec,
   catalog: Catalog<KvBackend>,
   auto_id: Rc<AutoIdCache>,
@@ -254,6 +267,7 @@ impl MariaDbEngine {
     ));
     Some(Self {
       cluster,
+      acl: RefCell::new(AclStore::new()),
       codec,
       catalog,
       auto_id,
@@ -290,6 +304,18 @@ impl MariaDbEngine {
   /// Shared auto-increment cache of this listener.
   pub fn auto_id(&self) -> Rc<AutoIdCache> {
     Rc::clone(&self.auto_id)
+  }
+
+  /// Shared account and privilege snapshot.
+  #[must_use]
+  pub(crate) fn acl(&self) -> Ref<'_, AclStore> {
+    self.acl.borrow()
+  }
+
+  /// Mutable account and privilege snapshot.
+  #[must_use]
+  pub(crate) fn acl_mut(&self) -> RefMut<'_, AclStore> {
+    self.acl.borrow_mut()
   }
 
   /// Looks up one database of `tenant_id` by name.

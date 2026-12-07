@@ -145,6 +145,37 @@ impl Default for SequenceDef {
   }
 }
 
+/// One `'user'@'host'` account reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserIdent {
+  /// Account name.
+  pub user: Ident,
+  /// Account host; `None` means the wildcard `%`.
+  pub host: Option<String>,
+}
+
+/// One account created or altered by `CREATE USER` / `ALTER USER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSpec {
+  /// Account name.
+  pub user: Ident,
+  /// Account host; `None` means the wildcard `%`.
+  pub host: Option<String>,
+  /// Optional plaintext password carried by `IDENTIFIED BY`.
+  pub password: Option<String>,
+}
+
+/// Object scope of one `GRANT` or `REVOKE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantScope {
+  /// `ON *.*`.
+  Global,
+  /// `ON db.*`.
+  Database(Ident),
+  /// `ON db.table`.
+  Table(ObjectName),
+}
+
 /// One `ALTER TABLE` action.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
@@ -315,6 +346,47 @@ pub enum DdlAction {
     /// Whether identity columns restart from their seed.
     restart_identity: bool,
   },
+  /// `CREATE USER`.
+  CreateUser {
+    /// Whether `IF NOT EXISTS` was present.
+    if_not_exists: bool,
+    /// Created accounts.
+    user_li: Vec<UserSpec>,
+  },
+  /// `ALTER USER`.
+  AlterUser {
+    /// Altered accounts.
+    user_li: Vec<UserSpec>,
+  },
+  /// `DROP USER`.
+  DropUser {
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+    /// Dropped accounts.
+    user_li: Vec<UserIdent>,
+  },
+  /// `GRANT <privs> ON <scope> TO <user>`.
+  Grant {
+    /// Granted privilege names.
+    priv_li: Vec<String>,
+    /// Object scope.
+    scope: GrantScope,
+    /// Granted accounts.
+    user_li: Vec<UserIdent>,
+    /// Whether `WITH GRANT OPTION` was present.
+    with_grant_option: bool,
+  },
+  /// `REVOKE <privs> ON <scope> FROM <user>`.
+  Revoke {
+    /// Revoked privilege names.
+    priv_li: Vec<String>,
+    /// Object scope.
+    scope: GrantScope,
+    /// Revoked accounts.
+    user_li: Vec<UserIdent>,
+  },
+  /// `FLUSH PRIVILEGES`.
+  FlushPrivileges,
 }
 
 /// Dialect-neutral DDL statement.

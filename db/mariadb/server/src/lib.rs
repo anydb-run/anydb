@@ -9,6 +9,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod acl;
 mod auth;
 mod command;
 pub mod engine;
@@ -19,6 +20,7 @@ mod idle;
 mod module;
 mod server;
 mod session;
+mod sysview;
 mod wire;
 
 pub use auth::{MariaDbAuth, MariaDbLogin};
