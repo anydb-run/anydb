@@ -337,6 +337,11 @@ pub struct SqlAst {
   pub piece_li: Vec<SqlPiece>,
   /// `INTO` target list.
   pub into: Option<IntoAst>,
+  /// Output column names inferred for a static `SELECT` / `RETURNING`.
+  ///
+  /// Lowering uses this to give a `record` variable the schema a `FOR` or
+  /// `INTO` assignment installs. Dynamic SQL leaves it empty.
+  pub out_col_li: Vec<String>,
 }
 
 /// `INTO [STRICT] target, ...`.

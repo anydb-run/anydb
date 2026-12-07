@@ -7,7 +7,7 @@
 
 use anydb_base::OwnedDatum;
 
-use crate::{error::Result, value::format_datum};
+use crate::error::Result;
 
 /// Severity of a `RAISE` notice that does not abort the block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub struct SqlOutcome {
   pub tag: String,
   /// Result columns; empty for statements without a result set.
   pub column_li: Vec<ColumnDesc>,
-  /// Materialized rows.
+  /// Materialized row_li.
   pub row_li: Vec<Vec<OwnedDatum>>,
 }
 
@@ -91,7 +91,7 @@ impl SqlOutcome {
   /// Rows affected or returned, as reported by `GET DIAGNOSTICS ROW_COUNT`.
   ///
   /// Command tags such as `UPDATE 3` or `INSERT 0 1` carry the count for DML;
-  /// a result set without one falls back to the number of rows.
+  /// a result set without one falls back to the number of row_li.
   pub fn row_count(&self) -> usize {
     for token in self.tag.split_ascii_whitespace().rev() {
       if let Ok(value) = token.parse::<usize>() {
@@ -167,34 +167,4 @@ pub trait PlSqlHost {
   /// The host owns delivery: a server forwards the notice to the client, and
   /// a test host records it.
   fn notice(&mut self, notice: &Notice<'_>);
-}
-
-/// Formats a raised message with PostgreSQL's `%` placeholders.
-///
-/// `%%` emits one percent sign and each remaining `%` consumes the next
-/// argument. Extra arguments are ignored, and a missing argument prints
-/// nothing, matching the forgiving behaviour PostgreSQL uses for notices.
-pub fn format_raise(format: &str, arg_li: &[OwnedDatum]) -> String {
-  let mut out = String::with_capacity(format.len());
-  let mut arg_iter = arg_li.iter();
-  let mut char_iter = format.chars().peekable();
-  while let Some(ch) = char_iter.next() {
-    if ch != '%' {
-      out.push(ch);
-      continue;
-    }
-    if char_iter.peek() == Some(&'%') {
-      char_iter.next();
-      out.push('%');
-      continue;
-    }
-    if let Some(value) = arg_iter.next() {
-      if value.is_null() {
-        out.push_str("<NULL>");
-      } else {
-        out.push_str(&format_datum(value));
-      }
-    }
-  }
-  out
 }
