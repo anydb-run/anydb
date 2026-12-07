@@ -21,6 +21,7 @@ use crate::{
     SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
+  set::SET_ENC_EXTERNAL,
 };
 
 /// Engine bound to one tenant and database of a Valkey keyspace.
@@ -560,6 +561,7 @@ pub(crate) fn owns_external_row(meta: &ValkeyMeta) -> bool {
   match meta.kind {
     ValkeyType::String => meta.encoding_tag() == STRING_ENC_CHUNKED,
     ValkeyType::Hash => meta.encoding_tag() == HASH_ENC_EXTERNAL,
+    ValkeyType::Set => meta.encoding_tag() == SET_ENC_EXTERNAL,
     _ => false,
   }
 }

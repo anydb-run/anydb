@@ -17,6 +17,7 @@ use crate::{
     hash_is_inline, hash_live, hash_row_decode,
   },
   key::{KeyValue, counter_shard_of},
+  rand::rand_below,
   store::View,
 };
 
@@ -331,21 +332,4 @@ fn rand_list(field_li: Vec<HashField>, with_value: bool) -> HRandField {
   } else {
     HRandField::FieldList(field_li.into_iter().map(|field| field.field).collect())
   }
-}
-
-fn rand_below(state: &mut u64, bound: usize) -> usize {
-  if bound <= 1 {
-    return 0;
-  }
-  let bound = u64::try_from(bound).unwrap_or(u64::MAX);
-  usize::try_from(rand_next(state) % bound).unwrap_or(0)
-}
-
-fn rand_next(state: &mut u64) -> u64 {
-  let mut value = *state;
-  value ^= value << 13;
-  value ^= value >> 7;
-  value ^= value << 17;
-  *state = value;
-  value
 }
