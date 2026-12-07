@@ -5,7 +5,9 @@
 //! [`EmbedSqlSession`]. Rows are compared in engine order; statements that have
 //! no natural order carry an explicit `ORDER BY` so the comparison is stable.
 
-use std::{error, rc::Rc};
+mod test_support;
+
+use std::rc::Rc;
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
@@ -18,11 +20,12 @@ use anydb_parser::parse;
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
 use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
 use hio::MockRuntime;
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// Opens a fresh mock engine and its default authenticated login.
-async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), Box<dyn error::Error>> {
+async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), TestError> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
@@ -34,13 +37,13 @@ async fn new_seed() -> Result<(Rc<EngineCtx>, SessionIdentity), Box<dyn error::E
 }
 
 /// Opens a fresh mock engine and one authenticated session.
-async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession, TestError> {
   let (engine, auth) = new_seed().await?;
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
 /// Runs one `AggregateExec` over the three-row grouping-set input.
-async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestError> {
   let input = vec![
     vec![OwnedDatum::Text("a".into()), OwnedDatum::Int8(1)],
     vec![OwnedDatum::Text("b".into()), OwnedDatum::Int8(2)],
@@ -56,9 +59,9 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, Box<dy
     vec![AggSpec::count_star()],
     vec![SqlType::Text, SqlType::Int8],
   ));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut exec_ctx = ExecContext::new(TimeoutBudget::empty());
   let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+  while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
     out.extend(chunk.into_row_li());
   }
   Ok(out)
@@ -68,11 +71,11 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, Box<dy
 async fn run(
   session: &mut EmbedSqlSession,
   sql: &str,
-) -> Result<(String, Vec<String>, Vec<Vec<String>>), Box<dyn error::Error>> {
+) -> Result<(String, Vec<String>, Vec<Vec<String>>), TestError> {
   let out = value(execute(session, sql).await)?;
-  let col = column_li(&out);
-  let row = text_row_li(&out);
-  Ok((out.tag, col, row))
+  let col_li = column_li(&out);
+  let row_li = text_row_li(&out);
+  Ok((out.tag, col_li, row_li))
 }
 
 #[test]
@@ -157,7 +160,7 @@ fn numeric_boundary_and_three_valued_logic() -> TestResult {
         "NULL", "t", "f", "NULL", "NULL", "NULL", "NULL", "NULL"
       ]]
     );
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -329,7 +332,7 @@ fn join_aggregate_window_cte_and_set_operation() -> TestResult {
     ] {
       assert!(parse(sql).is_err(), "must be rejected: {sql}");
     }
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -391,7 +394,7 @@ fn merge_copy_update_delete_and_row_count() -> TestResult {
     let (tag, _, row) = run(&mut session, "DELETE FROM t WHERE id = 99 RETURNING id").await?;
     assert_eq!(tag, "DELETE 0");
     assert!(row.is_empty());
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -566,7 +569,7 @@ fn on_conflict_do_select_and_returning_with_alias() -> TestResult {
     )?;
     assert_eq!(diag.sqlstate, "21000");
     assert_eq!(diag.message, "MERGE command cannot affect row a second time");
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -659,7 +662,7 @@ fn transaction_state_failed_block_and_sqlstate_contract() -> TestResult {
       "could not serialize access due to read/write dependencies among transactions"
     );
     assert_eq!(right.txn_status(), TransactionStatus::Idle);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }

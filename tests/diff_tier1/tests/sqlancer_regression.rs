@@ -1,16 +1,19 @@
 //! SQLancer oracle regressions: correlated subqueries in aggregate arguments
 //! and `IN (subquery)` numeric coercion.
 
-use std::{error, rc::Rc};
+mod test_support;
+
+use std::rc::Rc;
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::TimeoutCeiling;
 use anydb_diff_tier1::{execute, text_row_li, value};
 use hio::MockRuntime;
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
-async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession, TestError> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed(
@@ -26,10 +29,7 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
   ))
 }
 
-async fn run(
-  session: &mut EmbedSqlSession,
-  sql: &str,
-) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
+async fn run(session: &mut EmbedSqlSession, sql: &str) -> Result<Vec<Vec<String>>, TestError> {
   let out = value(execute(session, sql).await)?;
   Ok(text_row_li(&out))
 }
@@ -53,8 +53,8 @@ async fn fixture(session: &mut EmbedSqlSession) -> TestResult {
 
 #[test]
 fn aggregate_argument_correlated_subqueries() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
     let mut session = new_session().await?;
     fixture(&mut session).await?;
 
@@ -100,14 +100,14 @@ fn aggregate_argument_correlated_subqueries() -> TestResult {
         vec![String::from("4"), String::from("0")],
       ]
     );
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
 #[test]
 fn tlp_aggregate_partitions_recombine() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
     let mut session = new_session().await?;
     fixture(&mut session).await?;
 
@@ -129,14 +129,14 @@ fn tlp_aggregate_partitions_recombine() -> TestResult {
       .await?,
       vec![vec![String::from("60")]]
     );
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
 #[test]
 fn in_subquery_numeric_coercion() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
     let mut session = new_session().await?;
     fixture(&mut session).await?;
 
@@ -161,6 +161,6 @@ fn in_subquery_numeric_coercion() -> TestResult {
         "{sql}"
       );
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }

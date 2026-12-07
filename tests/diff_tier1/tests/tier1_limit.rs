@@ -5,8 +5,9 @@
 //! to the owning tenant; a database-scoped role may not read the tenant-wide
 //! metering view.
 
+mod test_support;
+
 use std::{
-  error,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -17,8 +18,9 @@ use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::{MockRuntime, sync::AbortSource};
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// Opens one session for an already seeded tenant, database and role.
 fn session_for(
@@ -32,7 +34,7 @@ fn session_for(
 }
 
 /// Reads one `SHOW` value.
-async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, Box<dyn error::Error>> {
+async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, TestError> {
   let out = value(execute(session, &format!("SHOW {key}")).await)?;
   let row = text_row_li(&out);
   row
@@ -43,7 +45,7 @@ async fn show(session: &mut EmbedSqlSession, key: &str) -> Result<String, Box<dy
 }
 
 /// Runs one statement and returns its completion tag.
-async fn tag(session: &mut EmbedSqlSession, sql: &str) -> Result<String, Box<dyn error::Error>> {
+async fn tag(session: &mut EmbedSqlSession, sql: &str) -> Result<String, TestError> {
   Ok(value(execute(session, sql).await)?.tag)
 }
 
@@ -195,7 +197,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     assert_eq!(resolved.idle_in_txn_ms, 3_000);
     assert_eq!(resolved.lock_ms, 4_000);
     assert_eq!(resolved.idle_session_ms, 5_000);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -313,7 +315,7 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
       );
     }
 
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }

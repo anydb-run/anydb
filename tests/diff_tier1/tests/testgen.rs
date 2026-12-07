@@ -9,7 +9,9 @@
 //! ignored. All `ON CONFLICT DO SELECT` cases must still be classified, and the
 //! runtime `21000` second-hit conflicts must match exactly.
 
-use std::{error, rc::Rc};
+mod test_support;
+
+use std::rc::Rc;
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
@@ -17,8 +19,9 @@ use anydb_diff_tier1::pg_regress_case::{PG_REGRESS_CASE_LI, PgRegressCase};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::{MockRuntime, sync::AbortSource};
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// Parser gate generated from the same fixture snapshot.
 const PARSER_GATE: &str = include_str!("../../../db/pg/parser/tests/pg_regress_gen.rs");
@@ -98,7 +101,7 @@ enum SkipKind {
 }
 
 /// Opens one authenticated mock session.
-async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession, TestError> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
@@ -269,7 +272,7 @@ fn generated_case_data_executes_with_pg19_outcomes() -> TestResult {
     assert!(PARSER_GATE.contains("INSERT_CONFLICT_PARSE_ERR_LI"));
     assert!(!PARSER_GATE.contains("unwrap("));
     assert!(!PARSER_GATE.contains("#[allow("));
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }

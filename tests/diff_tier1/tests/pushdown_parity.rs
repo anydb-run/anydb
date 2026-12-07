@@ -13,7 +13,9 @@
 //! Filters, SQL three-valued logic, arithmetic, aggregates, `ORDER BY` and
 //! `LIMIT` must produce byte-identical rows on both paths.
 
-use std::{error, rc::Rc};
+mod test_support;
+
+use std::rc::Rc;
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
@@ -37,8 +39,9 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// Physical table identifier seeded into the mock TiKV cluster.
 const PHYS_TABLE_ID: i64 = 1_024;
@@ -54,7 +57,7 @@ fn dataset_ty() -> Vec<SqlType> {
 }
 
 /// Catalog facts shared by the hot and cold bindings.
-fn snapshot(cold: bool) -> Result<SchemaSnapshot, Box<dyn error::Error>> {
+fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
   let mut table = shared_table(SharedTableSpec {
     tenant_id: TenantId::new(1),
     db_id: DatabaseId::new(1),
@@ -82,7 +85,7 @@ fn snapshot(cold: bool) -> Result<SchemaSnapshot, Box<dyn error::Error>> {
 }
 
 /// Binds one statement against a detached catalog snapshot.
-fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Box<dyn error::Error>> {
+fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, TestError> {
   let ctx = BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
   Ok(bind_sql(
     snapshot,
@@ -165,7 +168,7 @@ fn local_dataset() -> Vec<DataRow> {
 }
 
 /// Builds a DAG pull rooted at one plan over the seeded mock cluster.
-fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, Box<dyn error::Error>> {
+fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, TestError> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb")?;
   cluster.seed_table(PHYS_TABLE_ID, copr_row_li());
@@ -182,25 +185,22 @@ fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec, Box<dyn err
 }
 
 /// Pulls every row of one operator tree.
-async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, TestError> {
+  let mut exec_ctx = ExecContext::new(TimeoutBudget::empty());
   let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+  while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
     out.extend(chunk.into_row_li());
   }
   Ok(out)
 }
 
 /// Runs one statement on the embedded session and owns its first output.
-async fn run_sql(
-  session: &mut EmbedSqlSession,
-  sql: &str,
-) -> Result<QueryOutcome, Box<dyn error::Error>> {
-  value(Box::pin(execute(session, sql)).await)
+async fn run_sql(session: &mut EmbedSqlSession, sql: &str) -> Result<QueryOutcome, TestError> {
+  Ok(value(Box::pin(execute(session, sql)).await)?)
 }
 
 /// Opens the embedded session with the shared four-row table.
-async fn seeded_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
+async fn seeded_session() -> Result<EmbedSqlSession, TestError> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
@@ -379,7 +379,7 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
     )
     .await?;
     assert_eq!(text_row_li(&out), vec![vec!["2", "3"], vec!["4", "5"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
@@ -433,7 +433,7 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
     )
     .await?;
     assert_eq!(text_row_li(&out), vec![vec!["4", "40.0", "5.0", "20.0"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }
@@ -484,7 +484,7 @@ fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
     let out = run_sql(&mut session, "SELECT id FROM m ORDER BY id DESC LIMIT 2").await?;
     assert_eq!(column_li(&out), vec!["id"]);
     assert_eq!(text_row_li(&out), vec![vec!["4"], vec!["3"]]);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   }))?;
   Ok(())
 }

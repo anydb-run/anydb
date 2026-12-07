@@ -1,6 +1,8 @@
 //! Live PostgreSQL 19 wire compatibility with the host `/usr/bin/psql`.
 
-use std::{error, process::Command, rc::Rc, time::Duration};
+mod test_support;
+
+use std::{process::Command, rc::Rc, time::Duration};
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, PgTenantAuth};
 use anydb_base::TimeoutBudget;
@@ -10,8 +12,9 @@ use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Server, ServerCfg};
 use anydb_srv::server::TikvOpener;
 use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
+use test_support::TestError;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = Result<(), TestError>;
 
 /// One captured `psql` invocation.
 #[derive(Debug, Clone)]
@@ -76,9 +79,7 @@ fn psql_script(port: u16, sslmode: &str, query_li: &[&'static str]) -> Vec<PsqlO
 }
 
 /// Starts the in-process server and returns its loopback port.
-async fn start_server(
-  tls: TlsMode,
-) -> Result<(u16, Shutdown, AnyDbInstance), Box<dyn error::Error>> {
+async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), TestError> {
   let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
   let engine = instance.engine_handle();
   let tenant_id = engine
@@ -183,7 +184,7 @@ fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
       "psql error output: {:?}",
       out_li[8]
     );
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
@@ -209,7 +210,7 @@ fn psql_talks_pg19_wire_over_required_tls() -> TestResult {
     }
     assert_eq!(out_li[0].stdout.trim(), "19.0");
     assert_eq!(out_li[1].stdout.trim(), "tls");
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), TestError>(())
   })?;
   Ok(())
 }
