@@ -1,7 +1,6 @@
 //! PostgreSQL extension `.sql` installation & upgrade script preprocessor and splitter.
 
 use std::{
-  collections::VecDeque,
   fs::{read_dir, read_to_string},
   path::{Path, PathBuf},
 };
@@ -107,7 +106,8 @@ pub fn find_upgrade_chain(
   }
 
   // Parent backpointers avoid cloning the whole path vector at every BFS edge.
-  let mut queue: VecDeque<String> = VecDeque::new();
+  let mut queue_li: Vec<String> = Vec::new();
+  let mut head = 0;
   let mut visited: HashSet<String> = HashSet::new();
   let mut parent: HashMap<String, (String, PathBuf)> = HashMap::new();
   let mut base_parent: HashMap<String, (Option<String>, PathBuf)> = HashMap::new();
@@ -116,7 +116,7 @@ pub fn find_upgrade_chain(
       return Ok(Vec::new());
     }
     visited.insert(start.to_owned());
-    queue.push_back(start.to_owned());
+    queue_li.push(start.to_owned());
   } else {
     base_li.sort_by(|a, b| a.0.cmp(&b.0));
     for (ver, path) in base_li {
@@ -125,13 +125,15 @@ pub fn find_upgrade_chain(
       }
       if visited.insert(ver.clone()) {
         base_parent.insert(ver.clone(), (None, path));
-        queue.push_back(ver);
+        queue_li.push(ver);
       }
     }
   }
 
   let mut reached: Option<String> = None;
-  while let Some(cur_ver) = queue.pop_front() {
+  while head < queue_li.len() {
+    let cur_ver = queue_li[head].clone();
+    head += 1;
     let Some(next_li) = edge_map.get(&cur_ver) else {
       continue;
     };
@@ -143,7 +145,7 @@ pub fn find_upgrade_chain(
       }
       if visited.insert(next_ver.clone()) {
         parent.insert(next_ver.clone(), (cur_ver.clone(), edge_path.clone()));
-        queue.push_back(next_ver.clone());
+        queue_li.push(next_ver.clone());
       }
     }
     if reached.is_some() {

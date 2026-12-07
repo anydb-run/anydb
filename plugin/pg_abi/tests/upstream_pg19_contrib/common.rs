@@ -279,7 +279,7 @@ impl PluginHost for ContribHost {
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
-    let _ = self.abi.update_guc(name, value, &mut self.registry);
+    let _ = self.abi.update_guc(name, value);
     self.registry.set_guc(name, value);
     Ok(())
   }

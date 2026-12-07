@@ -7,13 +7,14 @@ use core::{
 };
 use std::path::{Path, PathBuf};
 
-use anydb_plugin_spi::{PluginGucDef, PluginRegistry};
+use anydb_plugin_spi::{PluginGucDef, PluginHost, PluginRegistry};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error_shim::raise_pg_error_owned,
   ffi::ffi_guard,
   memctx::{MemErr, pfree, try_memory_context_alloc},
+  spi_shim::notify_host_guc,
 };
 
 unsafe extern "C" {
@@ -111,14 +112,61 @@ unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
   )
 }
 
-/// Synchronizes all custom C-extension GUCs into `registry` after `_PG_init()`.
-pub fn sync_guc_to_registry(registry: &mut PluginRegistry) {
+/// Registers the custom GUCs owned by `owner` into the active registry scope.
+///
+/// Only definitions are copied, and only when the scope does not already know
+/// them; the value starts at the manifest default so one tenant's `SET` can
+/// never seed another tenant's session state.
+pub fn sync_library_guc_to_registry(owner: &Path, registry: &mut PluginRegistry) {
+  sync_library_guc(owner, registry, false);
+}
+
+/// Registers a freshly opened library's GUCs, preserving values set from its
+/// `_PG_init` hook instead of resetting them to the manifest default.
+pub fn sync_opened_library_guc_to_registry(owner: &Path, registry: &mut PluginRegistry) {
+  sync_library_guc(owner, registry, true);
+}
+
+fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: bool) {
+  let scope = registry.active_scope();
   GUC_STORE.with(|store| {
     for entry in store.borrow().values() {
-      registry.register_guc(entry.def.clone());
-      registry.set_guc(&entry.def.name, &entry.val);
+      if entry.owner.as_deref() != Some(owner)
+        || registry.guc_def_in(scope, &entry.def.name).is_some()
+      {
+        continue;
+      }
+      let value = if keep_current {
+        entry.val.as_str()
+      } else {
+        entry.def.default_val.as_str()
+      };
+      registry.register_guc_in(scope, entry.def.clone());
+      registry.set_guc_in(scope, &entry.def.name, value);
     }
   });
+}
+
+/// Restores every registered GUC's session value into its C variable.
+///
+/// A single `.so` is shared by every tenant on a worker core, so the C global
+/// must be re-seeded from the calling session before each native invocation.
+/// Hosts with no session GUC context leave the current C value untouched.
+pub fn apply_host_guc(host: &dyn PluginHost) {
+  let value_li: Vec<(String, String)> = GUC_STORE.with(|store| {
+    store
+      .borrow()
+      .values()
+      .filter_map(|entry| {
+        host
+          .get_guc(&entry.def.name)
+          .map(|value| (entry.def.name.clone(), value.into_owned()))
+      })
+      .collect()
+  });
+  for (name, value) in value_li {
+    let _ = set_abi_guc(&name, &value);
+  }
 }
 
 /// Updates both `GUC_STORE` and the C extension's underlying variable pointer when set via SQL `SET`.
@@ -471,7 +519,12 @@ pub unsafe extern "C" fn set_config_option(
     // SAFETY: `cstr_opt` checks non-null.
     let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
     match set_abi_guc(&name_str, &val_str) {
-      Ok(updated) => c_int::from(updated),
+      Ok(updated) => {
+        if updated {
+          notify_host_guc(&name_str, &val_str);
+        }
+        c_int::from(updated)
+      }
       Err(err) => {
         // `err.raise` longjmps and would skip both drops.
         drop(name_str);

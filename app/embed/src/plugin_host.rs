@@ -26,6 +26,8 @@ type MetaLoc = (SchemaId, u64);
 type ExtMap = HashMap<String, PersistedExtension>;
 /// Extension locators of one database keyed by lower-case object name.
 type MetaLocMap = HashMap<String, MetaLoc>;
+/// Snapshot key of one persisted C function: scope, name and argument types.
+type CFuncSigKey = (PluginScope, String, Vec<SqlType>);
 
 /// Runtime extension state owned by exactly one [`PluginScope`].
 ///
@@ -247,13 +249,16 @@ impl EmbedPluginHost {
   }
 
   /// Synchronizes a GUC mutation into registered C extension variables when loaded.
-  pub fn sync_guc_to_abi(&self, name: &str, value: &str, registry: &mut PluginRegistry) {
+  ///
+  /// Scoped registry state is owned by the caller; this only updates the
+  /// extension's own C storage.
+  pub fn sync_guc_to_abi(&self, name: &str, value: &str) {
     #[cfg(feature = "pg_abi")]
     if self.native_abi_enabled() {
-      let _ = self.abi.borrow().update_guc(name, value, registry);
+      let _ = self.abi.borrow().update_guc(name, value);
     }
     #[cfg(not(feature = "pg_abi"))]
-    let _ = (name, value, registry);
+    let _ = (name, value);
   }
 
   /// Prepares installation metadata and SQL statements from a `.control` + `--ver.sql` bundle.
@@ -677,7 +682,27 @@ impl EmbedPluginHost {
         .insert(key.clone(), (*schema_id, *object_id));
       state.ext_map.insert(key, ext.clone());
     }
+    let live_sig_li: Vec<CFuncSigKey> = c_li
+      .iter()
+      .map(|(tenant_id, db_id, _, _, cf)| {
+        (
+          PluginScope::new(*tenant_id, *db_id),
+          cf.name.to_ascii_lowercase(),
+          cf.arg_ty_li.clone(),
+        )
+      })
+      .collect();
     for (removed_scope, state) in self.state_map.replace(fresh) {
+      // Reload is the only path that observes a remote `DROP FUNCTION`; a
+      // still-live row keeps its handler until the snapshot re-applies it.
+      for cf in &state.c_func_li {
+        let live = live_sig_li.iter().any(|(scope, name, arg_ty_li)| {
+          *scope == removed_scope && name.as_str() == cf.name.as_str() && arg_ty_li == &cf.arg_ty_li
+        });
+        if !live {
+          registry.remove_func_in(removed_scope, &cf.name, &cf.arg_ty_li, false);
+        }
+      }
       for name in state.ext_meta_map.into_keys() {
         let still_live = self
           .state_map

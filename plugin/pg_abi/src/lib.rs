@@ -44,7 +44,9 @@ pub use crate::loader::PgSharedLib;
 use crate::{
   control::PgControl,
   fmgr::{alloc_fn_oid, invoke_v1_scalar, register_oid_v1_fn_for_lib},
-  guc::{set_abi_guc, sync_guc_to_registry},
+  guc::{
+    apply_host_guc, set_abi_guc, sync_library_guc_to_registry, sync_opened_library_guc_to_registry,
+  },
   loader::PgSharedLib as SharedLib,
   script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li},
   spi_shim::SpiHostGuard,
@@ -232,17 +234,15 @@ impl PgAbiHost {
     PgControl::find(name, &self.control_dir_li)
   }
 
-  /// Synchronizes any `DefineCustom*Variable` GUCs from loaded C modules into `registry`, returning
-  /// `true` if `name` matched an ABI-managed GUC when updating via SQL `SET`.
-  pub fn update_guc(&self, name: &str, value: &str, registry: &mut PluginRegistry) -> bool {
-    let updated = match set_abi_guc(name, value) {
+  /// Updates the C variable behind an ABI-managed GUC when it exists.
+  ///
+  /// Session-visible state lives in the caller's scoped registry; this only
+  /// mirrors the value into the extension's own storage.
+  pub fn update_guc(&self, name: &str, value: &str) -> bool {
+    match set_abi_guc(name, value) {
       Ok(updated) => updated,
       Err(err) => err.raise(),
-    };
-    if updated {
-      sync_guc_to_registry(registry);
     }
-    updated
   }
 
   /// Resolves an extension shared library path (`$libdir/foo`, relative name, or explicit `.so`).
@@ -301,10 +301,12 @@ impl PgAbiHost {
   ) -> Result<Rc<SharedLib>> {
     let path = self.resolve_so_path(mod_spec)?;
     if let Some(cached) = self.lib_map.get(&path) {
-      return Ok(Rc::clone(cached));
+      let cached = Rc::clone(cached);
+      sync_library_guc_to_registry(&path, registry);
+      return Ok(cached);
     }
     let lib = Rc::new(SharedLib::open(&path)?);
-    sync_guc_to_registry(registry);
+    sync_opened_library_guc_to_registry(&path, registry);
     self.lib_map.insert(path, Rc::clone(&lib));
     Ok(lib)
   }
@@ -331,6 +333,7 @@ impl PgAbiHost {
       PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
         let _scope = scope.enter();
+        apply_host_guc(host);
         run_with_host(host, || {
           invoke_v1_srf(fn_ptr, arg_li, &arg_ty_for_call, ret_ty, &out_ty_li, strict)
             .map_err(PluginErr::from)
@@ -339,6 +342,7 @@ impl PgAbiHost {
     } else {
       PluginFuncHandler::Scalar(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
+        apply_host_guc(host);
         run_with_host(host, || {
           invoke_v1_scalar(scope, fn_ptr, arg_li, &arg_ty_for_call, ret_ty, strict)
             .map_err(PluginErr::from)

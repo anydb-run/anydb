@@ -51,11 +51,11 @@ use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
 };
+#[cfg(feature = "pg_abi")]
+use anydb_plugin_spi::{FuncSig, InstalledExtension, PluginTypeDef};
 use anydb_plugin_spi::{
   InstallExtOpt, PluginDelta, PluginRegistry, PluginScope, PluginUndoOp, normalize_ext_name,
 };
-#[cfg(feature = "pg_abi")]
-use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
 use anydb_sql_ir::PolicyCommand;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
 use anydb_sysview::relation as sysview_relation;
@@ -7233,6 +7233,14 @@ async fn exec_create_c_function(
   )
   .await
   .map_err(store_diag)?;
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let prev_func = prev_c_func.as_ref().and_then(|record| {
+    engine
+      .plugin_reg
+      .borrow()
+      .resolve_func_typed_in(scope, &record.name, &record.arg_ty_li)
+      .cloned()
+  });
   let mut reg = engine.plugin_reg.borrow_mut();
   engine.plugin_host.load_c_func(
     CFuncLoadReq {
@@ -7261,20 +7269,24 @@ async fn exec_create_c_function(
     object_id,
   );
   if let Some(state_rc) = plugin_txn {
-    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
     let mut state = state_rc.borrow_mut();
     state.db_undo_li.push(DbUndoOp::CFuncLoaded {
       scope,
       name: persisted.name.clone(),
       prev: prev_c_func,
     });
-    if let Some(func) = engine
-      .plugin_reg
-      .borrow()
-      .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
-      .cloned()
-    {
-      state.delta.push(PluginUndoOp::RemoveFunc(func));
+    match prev_func {
+      Some(func) => state.delta.push(PluginUndoOp::RestoreFunc(func)),
+      None => {
+        if let Some(func) = engine
+          .plugin_reg
+          .borrow()
+          .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+          .cloned()
+        {
+          state.delta.push(PluginUndoOp::RemoveFunc(func));
+        }
+      }
     }
   }
   Ok(Some(String::from("CREATE FUNCTION")))
@@ -7733,11 +7745,15 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         .borrow()
         .all_func_li_in(scope)
         .into_iter()
-        .map(|f| f.name)
-        .collect::<Vec<String>>()
+        .map(|f| FuncSig {
+          name: f.name,
+          arg_ty_li: f.arg_ty_li,
+          variadic: f.variadic,
+        })
+        .collect::<Vec<FuncSig>>()
     });
-    if needs_script {
-      run_extension_script_li(
+    if needs_script
+      && let Err(err) = Box::pin(run_extension_script_li(
         PluginDdl {
           engine,
           auth,
@@ -7748,8 +7764,27 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         catalog,
         bridge,
         &prepared.stmt_li,
-      )
-      .await?;
+      ))
+      .await
+    {
+      if plugin_txn.is_none() {
+        // Autocommit scripts have no delta, so drop every function the
+        // partial script registered before the failing statement.
+        let before_li = before_func_li.as_deref().unwrap_or_default();
+        let new_func_li = engine.plugin_reg.borrow().all_func_li_in(scope);
+        let mut reg = engine.plugin_reg.borrow_mut();
+        for func in new_func_li {
+          let sig = FuncSig {
+            name: func.name,
+            arg_ty_li: func.arg_ty_li,
+            variadic: func.variadic,
+          };
+          if !before_li.contains(&sig) {
+            reg.remove_func_in(scope, &sig.name, &sig.arg_ty_li, sig.variadic);
+          }
+        }
+      }
+      return Err(err);
     }
     // Script-declared types are registered before the catalog row so a later
     // failure can undo them through the same delta as every other object.
@@ -7770,10 +7805,20 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
     }
     if let Some(before_func_li) = before_func_li {
       let mut new_func_li = Vec::new();
+      let mut new_func_sig_li = Vec::new();
       for f in engine.plugin_reg.borrow().all_func_li_in(scope) {
-        if !before_func_li.contains(&f.name) && !new_func_li.contains(&f.name) {
+        let sig = FuncSig {
+          name: f.name.clone(),
+          arg_ty_li: f.arg_ty_li,
+          variadic: f.variadic,
+        };
+        if before_func_li.contains(&sig) {
+          continue;
+        }
+        if !new_func_li.contains(&f.name) {
           new_func_li.push(f.name);
         }
+        new_func_sig_li.push(sig);
       }
       let ext = InstalledExtension {
         oid: 0,
@@ -7784,7 +7829,7 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
         comment: prepared.comment,
         from_native_abi: true,
         func_name_li: new_func_li,
-        func_sig_li: Vec::new(),
+        func_sig_li: new_func_sig_li,
         type_name_li,
         op_def_li: Vec::new(),
         guc_name_li: Vec::new(),

@@ -42,8 +42,16 @@ pub const SPI_OK_INSERT: c_int = 7;
 pub const SPI_OK_DELETE: c_int = 8;
 /// `SPI_execute` UPDATE success.
 pub const SPI_OK_UPDATE: c_int = 9;
+/// `SPI_execute` INSERT ... RETURNING success.
+pub const SPI_OK_INSERT_RETURNING: c_int = 11;
+/// `SPI_execute` DELETE ... RETURNING success.
+pub const SPI_OK_DELETE_RETURNING: c_int = 12;
+/// `SPI_execute` UPDATE ... RETURNING success.
+pub const SPI_OK_UPDATE_RETURNING: c_int = 13;
 /// `SPI_execute` MERGE success.
 pub const SPI_OK_MERGE: c_int = 18;
+/// `SPI_execute` MERGE ... RETURNING success.
+pub const SPI_OK_MERGE_RETURNING: c_int = 19;
 /// Generic SPI connection failure.
 pub const SPI_ERROR_CONNECT: c_int = -1;
 /// SPI failure when no host is attached.
@@ -102,6 +110,17 @@ unsafe fn call_host_exec(
 
 thread_local! {
   static SPI_CTX: RefCell<Option<ActiveSpiState>> = const { RefCell::new(None) };
+}
+
+/// Forwards a GUC change made inside C extension code to the active SQL host.
+pub(crate) fn notify_host_guc(name: &str, value: &str) {
+  let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
+  let Some(host_ptr) = host_ptr else {
+    return;
+  };
+  // SAFETY: `SpiHostGuard` keeps the borrowed host alive on this stack.
+  let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
+  let _ = (*host).set_guc(name, value);
 }
 
 /// Scopes an active [`PluginHost`] onto the current thread for C `SPI_*` calls.
@@ -316,11 +335,19 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
   })
 }
 
+/// Whether the statement carries a `RETURNING` clause (case-insensitive).
+fn sql_has_returning(sql: &str) -> bool {
+  const NEEDLE: &[u8] = b"returning";
+  sql
+    .as_bytes()
+    .windows(NEEDLE.len())
+    .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
 /// Classifies the statement result following PostgreSQL's `_SPI_execute_plan` return codes.
 fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
-  if row_cnt > 0 {
-    return SPI_OK_SELECT;
-  }
+  let has_row = row_cnt > 0;
+  let has_returning = sql_has_returning(sql);
   // Zero-alloc verb prefix check: only the leading token is lowercased.
   let verb_src = sql.trim_start();
   let verb_len = verb_src
@@ -336,9 +363,13 @@ fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
     *dst = src.to_ascii_lowercase();
   }
   match &slot[..] {
+    b"insert" if has_returning => SPI_OK_INSERT_RETURNING,
     b"insert" => SPI_OK_INSERT,
+    b"update" if has_returning => SPI_OK_UPDATE_RETURNING,
     b"update" => SPI_OK_UPDATE,
+    b"delete" if has_returning => SPI_OK_DELETE_RETURNING,
     b"delete" => SPI_OK_DELETE,
+    b"merge" if has_returning => SPI_OK_MERGE_RETURNING,
     b"merge" => SPI_OK_MERGE,
     b"with" => {
       if processed > 0 {
@@ -347,8 +378,8 @@ fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
         SPI_OK_UTILITY
       }
     }
-    b"select" | b"values" => SPI_OK_SELECT,
-    b"table" => SPI_OK_SELECT,
+    b"select" | b"values" | b"table" => SPI_OK_SELECT,
+    _ if has_row => SPI_OK_SELECT,
     _ => SPI_OK_UTILITY,
   }
 }
@@ -541,6 +572,10 @@ pub unsafe extern "C" fn spi_freetuptable(tuptable: *mut PgSpiTupTable) {
         if let Some(st) = cell.borrow_mut().as_mut() {
           if st.last_tuptable == tuptable {
             st.last_tuptable = null_mut();
+            // Clear the C-visible pointer too; PostgreSQL extensions read
+            // `SPI_tuptable` directly after freeing it.
+            // SAFETY: Only the published slot is rewritten, and the table is gone.
+            anydb_abi_set_spi_state(st.last_processed, null_mut(), st.last_result);
           }
           st.tuptable_li.retain(|&ptr| ptr != tuptable);
         }
@@ -587,7 +622,11 @@ pub unsafe extern "C" fn spi_result_code_string(res: c_int) -> *const c_char {
     SPI_OK_INSERT => c"SPI_OK_INSERT".as_ptr(),
     SPI_OK_DELETE => c"SPI_OK_DELETE".as_ptr(),
     SPI_OK_UPDATE => c"SPI_OK_UPDATE".as_ptr(),
+    SPI_OK_INSERT_RETURNING => c"SPI_OK_INSERT_RETURNING".as_ptr(),
+    SPI_OK_DELETE_RETURNING => c"SPI_OK_DELETE_RETURNING".as_ptr(),
+    SPI_OK_UPDATE_RETURNING => c"SPI_OK_UPDATE_RETURNING".as_ptr(),
     SPI_OK_MERGE => c"SPI_OK_MERGE".as_ptr(),
+    SPI_OK_MERGE_RETURNING => c"SPI_OK_MERGE_RETURNING".as_ptr(),
     SPI_ERROR_CONNECT => c"SPI_ERROR_CONNECT".as_ptr(),
     SPI_ERROR_UNCONNECTED => c"SPI_ERROR_UNCONNECTED".as_ptr(),
     SPI_ERROR_ARGUMENT => c"SPI_ERROR_ARGUMENT".as_ptr(),

@@ -340,7 +340,12 @@ impl PgSharedLib {
     // Read `len` first: PG 15-17 magic blocks are only 56 bytes and lack `name`/`version`.
     // SAFETY: The first four bytes of every `Pg_magic_struct` are `len`.
     let magic_len = unsafe { read(magic_ptr.cast::<i32>()) };
-    if (magic_len as usize) < MAGIC_MIN_LEN {
+    let Ok(magic_len_usize) = usize::try_from(magic_len) else {
+      return Err(AbiError::MagicMismatch(format!(
+        "extension magic block reports an invalid length ({magic_len} bytes)"
+      )));
+    };
+    if magic_len_usize < MAGIC_MIN_LEN {
       return Err(AbiError::MagicMismatch(format!(
         "extension magic block is too short ({magic_len} bytes, need >= {MAGIC_MIN_LEN})"
       )));

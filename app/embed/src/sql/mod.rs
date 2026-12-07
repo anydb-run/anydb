@@ -754,8 +754,7 @@ impl EmbedSqlSession {
     if self.engine.plugin_host.native_abi_enabled()
       && (key.contains('.') || self.engine.plugin_reg.borrow().get_guc(&key).is_some())
     {
-      let mut reg = self.engine.plugin_reg.borrow_mut();
-      self.engine.plugin_host.sync_guc_to_abi(&key, val, &mut reg);
+      self.engine.plugin_host.sync_guc_to_abi(&key, val);
     }
     self.guc.insert(key, val.to_owned());
     Ok(())

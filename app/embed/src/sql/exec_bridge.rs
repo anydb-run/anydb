@@ -1371,11 +1371,9 @@ pub(crate) fn build_sys_host_for_parts(
     .with_advisory(Rc::clone(&engine.advisory))
     .with_sequence(Rc::clone(&engine.sequence))
     .with_sequence_refill(engine.sequence_refill_hook(budget));
-  let reg_guc = Rc::clone(&engine.plugin_reg);
   let host_guc = Rc::clone(&engine.plugin_host);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
-    let mut reg = reg_guc.borrow_mut();
-    host_guc.sync_guc_to_abi(name, value, &mut reg);
+    host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, None, guc);
   let host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
@@ -1392,7 +1390,6 @@ fn build_sys_host_with_pl(
   let catalog = ctx.catalog?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog);
   let host_guc = Rc::clone(&ctx.engine.plugin_host);
-  let reg_for_abi = Rc::clone(&ctx.engine.plugin_reg);
   let staged_guc = Rc::clone(&ctx.guc_update_li);
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
     // Never write the core-shared registry: stage the assignment so the
@@ -1400,8 +1397,7 @@ fn build_sys_host_with_pl(
     staged_guc
       .borrow_mut()
       .push((name.to_owned(), value.to_owned()));
-    let mut reg = reg_for_abi.borrow_mut();
-    host_guc.sync_guc_to_abi(name, value, &mut reg);
+    host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,
