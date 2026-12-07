@@ -61,6 +61,14 @@ members = [
   "db/mariadb/sysview",
   "db/mariadb/psm",
   "db/mariadb/repl",
+  "db/valkey/proto",
+  "db/valkey/server",
+  "db/valkey/store",
+  "db/valkey/queue",
+  "db/valkey/lua",
+  "db/valkey/search",
+  "db/valkey/json",
+  "db/valkey/repl",
   "tests/diff_tier1",
   "tests/verify_e2e"
 ]
@@ -314,6 +322,38 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_mariadb_repl]
 path = "db/mariadb/repl"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_proto]
+path = "db/valkey/proto"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_server]
+path = "db/valkey/server"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_store]
+path = "db/valkey/store"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_queue]
+path = "db/valkey/queue"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_lua]
+path = "db/valkey/lua"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_search]
+path = "db/valkey/search"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_json]
+path = "db/valkey/json"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_valkey_repl]
+path = "db/valkey/repl"
 version = "0.1.0"
 
 # Application shells.
