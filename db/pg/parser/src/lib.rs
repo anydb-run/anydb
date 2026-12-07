@@ -25,23 +25,36 @@ mod span;
 mod token;
 
 pub use ast::{
-  Alias, AlterAction, AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject,
-  AlterPublication, AlterStmt, AlterSubscription, AlterTable, AlterTenant, AnalyzeStmt, Assign,
-  AstArena, CallStmt, ColumnDef, CommentStmt, ConflictAction, ConflictTarget, Constraint,
-  CopyDirection, CopyOption, CopyStmt, CopyTarget, CopyValue, CreateExtensionDef, CreateObject,
-  CreateStmt, Cte, DatabaseDef, DeallocateStmt, DeleteStmt, DiscardKind, DiscardStmt, Distinct,
-  DoStmt, DropBehavior, DropKind, DropStmt, ExecuteStmt, ExplainOption, ExplainStmt, Expr,
-  ExprAstId, FetchClause, FrameBound, FrameClause, FromItem, FromKind, FunctionArg, FunctionDef,
-  GenericDef, GenericStmt, GrantObject, GrantStmt, GroupingSet, Ident, IndexDef, IndexElem,
-  InsertSource, InsertStmt, Join, Limit, ListenStmt, Literal, LockingClause, MergeAction,
-  MergeSource, MergeStmt, MergeWhen, Node, NodeId, NodeList, NotifyStmt, OnConflict, OrderByItem,
-  Parsed, PolicyDef, PrepareStmt, PublicationAction, PublicationDef, PublicationTable,
-  RefreshMatViewStmt, ResetStmt, Returning, RoleDef, SchemaDef, SelectCore, SelectStmt,
-  SelectTarget, SequenceDef, SetExpr, SetOp, SetStmt, ShowStmt, Stmt, StmtId, StmtOption,
-  StmtOptionValue, SubscriptionAction, SubscriptionDef, TableConstraint, TableDef, TenantAction,
-  TenantDef, TransactionKind, TransactionStmt, TriggerDef, TriggerTiming, TruncateStmt, TypeDef,
-  TypeDefKind, TypeName, UnaryOp, UnlistenStmt, UpdateStmt, UseTenantStmt, VacuumStmt, ViewDef,
-  WhenClause, WindowDef, WithClause,
+  AstArena, ExprAstId, Ident, Node, NodeId, NodeList, Parsed, StmtId,
+  alter::{
+    AlterAction, AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject,
+    AlterPublication, AlterStmt, AlterSubscription, AlterTable, AlterTenant, DropBehavior,
+    DropKind, DropStmt, PublicationAction, SubscriptionAction, TenantAction,
+  },
+  ddl::{
+    ColumnDef, Constraint, CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, FunctionArg,
+    FunctionDef, IndexDef, IndexElem, PolicyDef, PublicationDef, PublicationTable, RoleDef,
+    SchemaDef, SequenceDef, SubscriptionDef, TableConstraint, TableDef, TenantDef, TriggerDef,
+    TriggerTiming, TypeDef, TypeDefKind, ViewDef,
+  },
+  dml::{
+    Assign, ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget,
+    CopyValue, DeleteStmt, InsertSource, InsertStmt, MergeAction, MergeSource, MergeStmt,
+    MergeWhen, OnConflict, Returning, UpdateStmt,
+  },
+  expr::{Expr, Literal, UnaryOp},
+  select::{
+    Alias, Cte, Distinct, FetchClause, FrameBound, FrameClause, FromItem, FromKind, GroupingSet,
+    Join, Limit, LockingClause, OrderByItem, SelectCore, SelectStmt, SelectTarget, SetExpr, SetOp,
+    TypeName, WhenClause, WindowDef, WithClause,
+  },
+  stmt::{
+    AnalyzeStmt, CallStmt, CommentStmt, DeallocateStmt, DiscardKind, DiscardStmt, DoStmt,
+    ExecuteStmt, ExplainOption, ExplainStmt, GenericDef, GenericStmt, GrantObject, GrantStmt,
+    ListenStmt, NotifyStmt, PrepareStmt, RefreshMatViewStmt, ResetStmt, SetStmt, ShowStmt, Stmt,
+    StmtOption, StmtOptionValue, TransactionKind, TransactionStmt, TruncateStmt, UnlistenStmt,
+    UseTenantStmt, VacuumStmt,
+  },
 };
 pub use error::{Error, ErrorKind, Result};
 pub use ir::{PgParser, parse_ir};

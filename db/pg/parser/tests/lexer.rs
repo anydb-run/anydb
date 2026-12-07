@@ -6,33 +6,33 @@ use anydb_parser::{ErrorKind, KeywordCategory, Lexer, NumKind, StrKind, Tag, Tok
 
 fn lex(src: &str) -> Vec<Token<'_>> {
   let mut lexer = Lexer::new(src);
-  let mut tokens = Vec::new();
+  let mut token_li = Vec::new();
   loop {
     let token = lexer.next_token().expect("lexer error");
     let end = matches!(token.kind, TokenKind::Eof);
-    tokens.push(token);
+    token_li.push(token);
     if end {
-      return tokens;
+      return token_li;
     }
   }
 }
 
 #[test]
 fn keywords_and_identifiers_fold_ascii() {
-  let tokens = lex("SeLeCt AbC \"AbC\"");
+  let token_li = lex("SeLeCt AbC \"AbC\"");
   assert!(matches!(
-    &tokens[0].kind,
+    &token_li[0].kind,
     TokenKind::Keyword {
       text: "select",
       info
     } if info.category == KeywordCategory::Reserved
   ));
-  let TokenKind::Ident { name, quoted } = &tokens[1].kind else {
+  let TokenKind::Ident { name, quoted } = &token_li[1].kind else {
     panic!("expected folded identifier");
   };
   assert_eq!(name.as_str(), "abc");
   assert!(!quoted);
-  let TokenKind::Ident { name, quoted } = &tokens[2].kind else {
+  let TokenKind::Ident { name, quoted } = &token_li[2].kind else {
     panic!("expected quoted identifier");
   };
   assert_eq!(name.as_str(), "AbC");
@@ -41,87 +41,87 @@ fn keywords_and_identifiers_fold_ascii() {
 
 #[test]
 fn numeric_forms_and_separators() {
-  let tokens = lex("0xFF_FF 1_000_000 0o7_7 0b1010 1.5e-3 .5 1..2");
+  let token_li = lex("0xFF_FF 1_000_000 0o7_7 0b1010 1.5e-3 .5 1..2");
   assert!(matches!(
-    &tokens[0].kind,
+    &token_li[0].kind,
     TokenKind::Number {
       text: "0xFF_FF",
       kind: NumKind::Hex
     }
   ));
   assert!(matches!(
-    &tokens[1].kind,
+    &token_li[1].kind,
     TokenKind::Number {
       text: "1_000_000",
       kind: NumKind::Int
     }
   ));
   assert!(matches!(
-    &tokens[2].kind,
+    &token_li[2].kind,
     TokenKind::Number {
       kind: NumKind::Oct,
       ..
     }
   ));
   assert!(matches!(
-    &tokens[3].kind,
+    &token_li[3].kind,
     TokenKind::Number {
       kind: NumKind::Bin,
       ..
     }
   ));
   assert!(matches!(
-    &tokens[4].kind,
+    &token_li[4].kind,
     TokenKind::Number {
       kind: NumKind::Float,
       ..
     }
   ));
   assert!(matches!(
-    &tokens[5].kind,
+    &token_li[5].kind,
     TokenKind::Number {
       kind: NumKind::Float,
       ..
     }
   ));
   assert!(matches!(
-    tokens[6].kind,
+    token_li[6].kind,
     TokenKind::Number { text: "1", .. }
   ));
-  assert!(matches!(tokens[7].kind, TokenKind::DotDot));
+  assert!(matches!(token_li[7].kind, TokenKind::DotDot));
   assert!(matches!(
-    tokens[8].kind,
+    token_li[8].kind,
     TokenKind::Number { text: "2", .. }
   ));
 }
 
 #[test]
 fn strings_and_escapes() {
-  let tokens = lex(r#"'it''s' E'a\nb' $$raw $x$ text$$ $tag$body$tag$ U&'\0041'"#);
+  let token_li = lex(r#"'it''s' E'a\nb' $$raw $x$ text$$ $tag$body$tag$ U&'\0041'"#);
   assert!(matches!(
-    &tokens[0].kind,
+    &token_li[0].kind,
     TokenKind::String {
       value,
       kind: StrKind::Standard
     } if value.as_str() == "it's"
   ));
   assert!(matches!(
-    &tokens[1].kind,
+    &token_li[1].kind,
     TokenKind::String {
       value,
       kind: StrKind::Escape
     } if value.as_str() == "a\nb"
   ));
   assert!(matches!(
-    &tokens[2].kind,
+    &token_li[2].kind,
     TokenKind::String { value, .. } if value.as_str() == "raw $x$ text"
   ));
   assert!(matches!(
-    &tokens[3].kind,
+    &token_li[3].kind,
     TokenKind::String { value, .. } if value.as_str() == "body"
   ));
   assert!(matches!(
-    &tokens[4].kind,
+    &token_li[4].kind,
     TokenKind::String {
       value,
       kind: StrKind::Unicode
@@ -131,10 +131,10 @@ fn strings_and_escapes() {
 
 #[test]
 fn named_parameters_avoid_casts_and_slices() {
-  let tokens = lex(":name :: u64 a[lo:hi] :2");
-  let tags: Vec<Tag> = tokens.iter().map(|token| token.tag()).collect();
+  let token_li = lex(":name :: u64 a[lo:hi] :2");
+  let tag_li: Vec<Tag> = token_li.iter().map(|token| token.tag()).collect();
   assert_eq!(
-    tags,
+    tag_li,
     [
       Tag::NamedParam,
       Tag::Typecast,
@@ -150,22 +150,22 @@ fn named_parameters_avoid_casts_and_slices() {
       Tag::Eof,
     ]
   );
-  assert!(matches!(&tokens[0].kind, TokenKind::NamedParam(name) if name.as_str() == "name"));
+  assert!(matches!(&token_li[0].kind, TokenKind::NamedParam(name) if name.as_str() == "name"));
 }
 
 #[test]
 fn quoted_named_parameters_strip_the_delimiter() {
-  let tokens = lex(r#":'name' :"other""#);
-  assert!(matches!(&tokens[0].kind, TokenKind::NamedParam(name) if name.as_str() == "name"));
-  assert!(matches!(&tokens[1].kind, TokenKind::NamedParam(name) if name.as_str() == "other"));
+  let token_li = lex(r#":'name' :"other""#);
+  assert!(matches!(&token_li[0].kind, TokenKind::NamedParam(name) if name.as_str() == "name"));
+  assert!(matches!(&token_li[1].kind, TokenKind::NamedParam(name) if name.as_str() == "other"));
 }
 
 #[test]
 fn comments_nest_and_operators_stop_before_them() {
-  let tokens = lex("a /* x /* y */ z */ +-- rest\nb +/*c*/d");
-  let tags: Vec<Tag> = tokens.iter().map(|token| token.tag()).collect();
+  let token_li = lex("a /* x /* y */ z */ +-- rest\nb +/*c*/d");
+  let tag_li: Vec<Tag> = token_li.iter().map(|token| token.tag()).collect();
   assert_eq!(
-    tags,
+    tag_li,
     [
       Tag::Ident,
       Tag::Plus,
@@ -201,13 +201,13 @@ fn unterminated_tokens_report_positions() {
 
 #[test]
 fn unicode_escapes_and_large_parameters() {
-  let tokens = lex(r#"E'\uD83D\uDE00' U&'a\\b'"#);
+  let token_li = lex(r#"E'\uD83D\uDE00' U&'a\\b'"#);
   assert!(matches!(
-    &tokens[0].kind,
+    &token_li[0].kind,
     TokenKind::String { value, .. } if value.as_str() == "\u{1f600}"
   ));
   assert!(matches!(
-    &tokens[1].kind,
+    &token_li[1].kind,
     TokenKind::String { value, .. } if value.as_str() == "a\\b"
   ));
 

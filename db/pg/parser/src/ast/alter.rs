@@ -1,0 +1,310 @@
+//! ALTER, DROP and privilege statement nodes.
+
+use super::{
+  ExprAstId, NodeId, NodeList,
+  ddl::{DatabaseDef, FunctionDef, PolicyDef, RoleDef, SchemaDef},
+  stmt::GenericDef,
+};
+use crate::span::Span;
+
+/// `ALTER` statement.
+#[derive(Debug, Clone)]
+pub struct AlterStmt {
+  /// Altered object.
+  pub object: AlterObject,
+  /// Whether `IF EXISTS` was present.
+  pub if_exists: bool,
+  /// Source span.
+  pub span: Span,
+}
+
+/// Altered object.
+#[derive(Debug, Clone)]
+pub enum AlterObject {
+  /// Tenant.
+  Tenant(AlterTenant),
+  /// Database.
+  Database(DatabaseDef),
+  /// Schema.
+  Schema(SchemaDef),
+  /// Table.
+  Table(AlterTable),
+  /// Index.
+  Index(AlterTable),
+  /// View.
+  View(AlterTable),
+  /// Sequence.
+  Sequence(AlterTable),
+  /// Type.
+  Type(AlterTable),
+  /// Role.
+  Role(RoleDef),
+  /// Policy.
+  Policy(PolicyDef),
+  /// Function.
+  Function(FunctionDef),
+  /// Publication.
+  Publication(AlterPublication),
+  /// Subscription.
+  Subscription(AlterSubscription),
+  /// Extension.
+  Extension(AlterExtensionDef),
+  /// Object kind outside the modelled grammar.
+  Generic(GenericDef),
+}
+
+/// `ALTER EXTENSION` action.
+#[derive(Debug, Clone)]
+pub enum AlterExtensionAction {
+  /// `UPDATE [TO version]`.
+  Update(Option<ExprAstId>),
+  /// `SET SCHEMA new_schema`.
+  SetSchema(NodeList),
+  /// Unmodelled `ALTER EXTENSION` action.
+  Generic,
+}
+
+/// `ALTER EXTENSION` body.
+#[derive(Debug, Clone)]
+pub struct AlterExtensionDef {
+  /// Extension name.
+  pub name: NodeList,
+  /// Alteration action.
+  pub action: AlterExtensionAction,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `ALTER TENANT` body.
+#[derive(Debug, Clone)]
+pub struct AlterTenant {
+  /// Tenant name.
+  pub name: NodeList,
+  /// Action family.
+  pub action: TenantAction,
+  /// Option nodes of `SET (...)`.
+  pub option_li: NodeList,
+  /// New name of `RENAME TO`.
+  pub new_name: Option<NodeList>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `ALTER TENANT` action family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantAction {
+  /// `SET (...)`.
+  Set,
+  /// `RENAME TO`.
+  Rename,
+  /// Unmodelled action.
+  Generic,
+}
+
+/// `ALTER PUBLICATION` body.
+#[derive(Debug, Clone)]
+pub struct AlterPublication {
+  /// Publication name.
+  pub name: NodeList,
+  /// Action family.
+  pub action: PublicationAction,
+  /// Whether `ALL TABLES` was present.
+  pub all_relation: bool,
+  /// Whether `ALL SEQUENCES` was present.
+  pub all_sequence: bool,
+  /// Table entries added, replaced or dropped.
+  pub table_li: NodeList,
+  /// Schema entries added, replaced or dropped.
+  pub schema_li: NodeList,
+  /// Tables excluded by `EXCEPT (TABLE ...)`.
+  pub except_li: NodeList,
+  /// Option nodes of `SET (...)`.
+  pub option_li: NodeList,
+  /// New owner of `OWNER TO`.
+  pub owner: Option<NodeList>,
+  /// New name of `RENAME TO`.
+  pub new_name: Option<NodeList>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `ALTER PUBLICATION` action family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationAction {
+  /// `ADD TABLE`.
+  AddTable,
+  /// `SET TABLE`.
+  SetTable,
+  /// `DROP TABLE`.
+  DropTable,
+  /// `SET (...)`.
+  SetOption,
+  /// `OWNER TO`.
+  Owner,
+  /// `RENAME TO`.
+  Rename,
+  /// Unmodelled action.
+  Generic,
+}
+
+/// `ALTER SUBSCRIPTION` body.
+#[derive(Debug, Clone)]
+pub struct AlterSubscription {
+  /// Subscription name.
+  pub name: NodeList,
+  /// Action family.
+  pub action: SubscriptionAction,
+  /// New connection string of `CONNECTION`.
+  pub conninfo: Option<ExprAstId>,
+  /// Publication names of `SET PUBLICATION`.
+  pub publication_li: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// New owner of `OWNER TO`.
+  pub owner: Option<NodeList>,
+  /// New name of `RENAME TO`.
+  pub new_name: Option<NodeList>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `ALTER SUBSCRIPTION` action family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionAction {
+  /// `CONNECTION`.
+  Connection,
+  /// `SET PUBLICATION`.
+  SetPublication,
+  /// `REFRESH PUBLICATION`.
+  RefreshPublication,
+  /// `ENABLE`.
+  Enable,
+  /// `DISABLE`.
+  Disable,
+  /// `SET (...)`.
+  SetOption,
+  /// `OWNER TO`.
+  Owner,
+  /// `RENAME TO`.
+  Rename,
+  /// Unmodelled action.
+  Generic,
+}
+
+/// `ALTER TABLE` body.
+#[derive(Debug, Clone)]
+pub struct AlterTable {
+  /// Relation name.
+  pub name: NodeList,
+  /// Actions.
+  pub action_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One `ALTER TABLE` action.
+#[derive(Debug, Clone)]
+pub struct AlterAction {
+  /// Action family.
+  pub kind: AlterActionKind,
+  /// Affected column or constraint name.
+  pub name: NodeList,
+  /// Parsed column or constraint definition, when available.
+  pub definition: Option<NodeId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `ALTER TABLE` action family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterActionKind {
+  /// `ADD COLUMN`.
+  AddColumn,
+  /// `DROP COLUMN`.
+  DropColumn,
+  /// `ALTER COLUMN`.
+  AlterColumn,
+  /// `ADD` table constraint.
+  AddConstraint,
+  /// `DROP CONSTRAINT`.
+  DropConstraint,
+  /// `ENABLE`/`FORCE`/`DISABLE ROW LEVEL SECURITY`.
+  RowLevelSecurity,
+  /// Trigger or rule state change.
+  TriggerState,
+  /// `OWNER TO`.
+  Owner,
+  /// `RENAME`.
+  Rename,
+  /// `SET`.
+  Set,
+  /// `RESET`.
+  Reset,
+  /// Unmodelled action.
+  Generic,
+}
+
+/// `DROP` statement.
+#[derive(Debug, Clone)]
+pub struct DropStmt {
+  /// Object kind.
+  pub kind: DropKind,
+  /// Whether `IF EXISTS` was present.
+  pub if_exists: bool,
+  /// Dropped object names.
+  pub name_li: NodeList,
+  /// `CASCADE`/`RESTRICT`.
+  pub behavior: Option<DropBehavior>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// Dropped object kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropKind {
+  /// `TENANT`.
+  Tenant,
+  /// `DATABASE`.
+  Database,
+  /// `SCHEMA`.
+  Schema,
+  /// `TABLE`.
+  Table,
+  /// `INDEX`.
+  Index,
+  /// `VIEW`.
+  View,
+  /// `MATERIALIZED VIEW`.
+  MaterializedView,
+  /// `SEQUENCE`.
+  Sequence,
+  /// `TYPE`.
+  Type,
+  /// `DOMAIN`.
+  Domain,
+  /// `ROLE`/`USER`.
+  Role,
+  /// `POLICY`.
+  Policy,
+  /// `TRIGGER`.
+  Trigger,
+  /// `FUNCTION`.
+  Function,
+  /// `PUBLICATION`.
+  Publication,
+  /// `SUBSCRIPTION`.
+  Subscription,
+  /// `EXTENSION`.
+  Extension,
+  /// Unmodelled kind.
+  Generic,
+}
+
+/// Drop behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropBehavior {
+  /// `CASCADE`.
+  Cascade,
+  /// `RESTRICT`.
+  Restrict,
+}

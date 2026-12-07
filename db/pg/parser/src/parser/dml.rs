@@ -6,11 +6,9 @@ use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
-  ast::{
-    ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget, CopyValue,
-    DeleteStmt, Ident, InsertSource, InsertStmt, MergeAction, MergeSource, MergeStmt, MergeWhen,
-    Node, NodeId, NodeList, OnConflict, Stmt, StmtId, UpdateStmt, WithClause,
-  },
+  ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget, CopyValue,
+  DeleteStmt, Ident, InsertSource, InsertStmt, MergeAction, MergeSource, MergeStmt, MergeWhen,
+  Node, NodeId, NodeList, OnConflict, Stmt, StmtId, UpdateStmt, WithClause,
   error::{Error, Result},
   keyword::word,
   token::{Tag, TokenKind},
