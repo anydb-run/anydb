@@ -48,7 +48,7 @@ use crate::{
   loader::PgSharedLib as SharedLib,
   script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li},
   spi_shim::SpiHostGuard,
-  srf::invoke_v1_srf,
+  srf::context::invoke_v1_srf,
 };
 pub use crate::{
   error::{AbiError, Result},

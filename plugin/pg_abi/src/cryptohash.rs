@@ -6,9 +6,11 @@
 
 use core::{
   ffi::{c_char, c_int, c_void},
-  ptr::{copy_nonoverlapping, null_mut},
+  ptr::{copy_nonoverlapping, null, null_mut},
   slice,
 };
+
+use crate::ffi::ffi_guard;
 
 /// PostgreSQL `PG_MD5` enum value.
 const PG_MD5: c_int = 0;
@@ -337,8 +339,10 @@ fn sha1_process(state: &mut [u32; 5], block: &[u8; 64]) {
 /// Exported PostgreSQL `pg_cryptohash_create`.
 #[unsafe(export_name = "pg_cryptohash_create")]
 pub extern "C" fn pg_cryptohash_create(kind: c_int) -> *mut c_void {
-  HashCtx::new(kind).map_or(null_mut(), |ctx| {
-    Box::into_raw(Box::new(ctx)).cast::<c_void>()
+  ffi_guard(null_mut(), || {
+    HashCtx::new(kind).map_or(null_mut(), |ctx| {
+      Box::into_raw(Box::new(ctx)).cast::<c_void>()
+    })
   })
 }
 
@@ -348,12 +352,14 @@ pub extern "C" fn pg_cryptohash_create(kind: c_int) -> *mut c_void {
 /// `ctx` must be null or a live handle returned by `pg_cryptohash_create`.
 #[unsafe(export_name = "pg_cryptohash_init")]
 pub unsafe extern "C" fn pg_cryptohash_init(ctx: *mut c_void) -> c_int {
-  if ctx.is_null() {
-    return -1;
-  }
-  // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
-  unsafe { &mut *ctx.cast::<HashCtx>() }.reset();
-  0
+  ffi_guard(-1, || {
+    if ctx.is_null() {
+      return -1;
+    }
+    // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
+    unsafe { &mut *ctx.cast::<HashCtx>() }.reset();
+    0
+  })
 }
 
 /// Exported PostgreSQL `pg_cryptohash_update`.
@@ -366,20 +372,22 @@ pub unsafe extern "C" fn pg_cryptohash_update(
   data: *const u8,
   len: usize,
 ) -> c_int {
-  if ctx.is_null() || (data.is_null() && len > 0) {
-    return -1;
-  }
-  // SAFETY: Caller guarantees a live handle and `len` readable bytes.
-  let input = unsafe {
-    if len == 0 || data.is_null() {
-      &[][..]
-    } else {
-      slice::from_raw_parts(data, len)
+  ffi_guard(-1, || {
+    if ctx.is_null() || (data.is_null() && len > 0) {
+      return -1;
     }
-  };
-  // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
-  unsafe { &mut *ctx.cast::<HashCtx>() }.update(input);
-  0
+    // SAFETY: Caller guarantees a live handle and `len` readable bytes.
+    let input = unsafe {
+      if len == 0 || data.is_null() {
+        &[][..]
+      } else {
+        slice::from_raw_parts(data, len)
+      }
+    };
+    // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
+    unsafe { &mut *ctx.cast::<HashCtx>() }.update(input);
+    0
+  })
 }
 
 /// Exported PostgreSQL `pg_cryptohash_final`.
@@ -388,21 +396,23 @@ pub unsafe extern "C" fn pg_cryptohash_update(
 /// `ctx` must be a live handle; `dest` must reference `len` writable bytes.
 #[unsafe(export_name = "pg_cryptohash_final")]
 pub unsafe extern "C" fn pg_cryptohash_final(ctx: *mut c_void, dest: *mut u8, len: usize) -> c_int {
-  if ctx.is_null() || dest.is_null() {
-    return -1;
-  }
-  // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
-  let handle = unsafe { &mut *ctx.cast::<HashCtx>() };
-  // PostgreSQL checks the destination size before finalizing; short buffers return -1 without
-  // writing and oversize buffers receive exactly `digest_size` bytes (no trailing zero padding).
-  let digest_size = if handle.kind == PG_SHA1 { 20 } else { 16 };
-  if len < digest_size {
-    return -1;
-  }
-  let digest = handle.finish();
-  // SAFETY: `dest` references `len >= digest_size` writable bytes.
-  unsafe { copy_nonoverlapping(digest.as_ptr(), dest, digest_size) };
-  0
+  ffi_guard(-1, || {
+    if ctx.is_null() || dest.is_null() {
+      return -1;
+    }
+    // SAFETY: Caller guarantees a live handle from `pg_cryptohash_create`.
+    let handle = unsafe { &mut *ctx.cast::<HashCtx>() };
+    // PostgreSQL checks the destination size before finalizing; short buffers return -1 without
+    // writing and oversize buffers receive exactly `digest_size` bytes (no trailing zero padding).
+    let digest_size = if handle.kind == PG_SHA1 { 20 } else { 16 };
+    if len < digest_size {
+      return -1;
+    }
+    let digest = handle.finish();
+    // SAFETY: `dest` references `len >= digest_size` writable bytes.
+    unsafe { copy_nonoverlapping(digest.as_ptr(), dest, digest_size) };
+    0
+  })
 }
 
 /// Exported PostgreSQL `pg_cryptohash_free`.
@@ -411,11 +421,13 @@ pub unsafe extern "C" fn pg_cryptohash_final(ctx: *mut c_void, dest: *mut u8, le
 /// `ctx` must be null or a handle created by `pg_cryptohash_create` and not yet freed.
 #[unsafe(export_name = "pg_cryptohash_free")]
 pub unsafe extern "C" fn pg_cryptohash_free(ctx: *mut c_void) {
-  if ctx.is_null() {
-    return;
-  }
-  // SAFETY: Reclaims the `Box` created by `pg_cryptohash_create`.
-  drop(unsafe { Box::from_raw(ctx.cast::<HashCtx>()) });
+  ffi_guard((), || {
+    if ctx.is_null() {
+      return;
+    }
+    // SAFETY: Reclaims the `Box` created by `pg_cryptohash_create`.
+    unsafe { drop(Box::from_raw(ctx.cast::<HashCtx>())) };
+  });
 }
 
 /// Exported PostgreSQL `pg_cryptohash_error`.
@@ -424,5 +436,5 @@ pub unsafe extern "C" fn pg_cryptohash_free(ctx: *mut c_void) {
 /// `ctx` is accepted for ABI compatibility and never dereferenced.
 #[unsafe(export_name = "pg_cryptohash_error")]
 pub unsafe extern "C" fn pg_cryptohash_error(_ctx: *mut c_void) -> *const c_char {
-  c"cryptohash failure".as_ptr()
+  ffi_guard(null(), || c"cryptohash failure".as_ptr())
 }
