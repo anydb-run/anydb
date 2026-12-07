@@ -8,7 +8,9 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
-use anydb_valkey_store::{GcTask, ValkeyKeyspace, ValkeyMeta, ValkeyType, encode_meta, meta_key};
+use anydb_valkey_store::{
+  GcTask, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, meta_key,
+};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -180,11 +182,8 @@ fn lmpop_linsert_and_lrem() {
   block_on(queue.rpush(b"l", &[v("a"), v("c")])).unwrap();
   assert_eq!(block_on(queue.linsert(b"l", true, b"c", b"b")).unwrap(), 3);
   assert_eq!(block_on(queue.linsert(b"l", false, b"c", b"d")).unwrap(), 4);
-  assert_eq!(block_on(queue.linsert(b"l", true, b"z", b"x")).unwrap(), 0);
-  assert_eq!(
-    block_on(queue.linsert(b"no", true, b"a", b"x")).unwrap(),
-    -1
-  );
+  assert_eq!(block_on(queue.linsert(b"l", true, b"z", b"x")).unwrap(), -1);
+  assert_eq!(block_on(queue.linsert(b"no", true, b"a", b"x")).unwrap(), 0);
   assert_eq!(
     block_on(queue.lrange(b"l", 0, -1)).unwrap(),
     vec![v("a"), v("b"), v("c"), v("d")]
@@ -235,7 +234,7 @@ fn del_enqueues_one_version_gc_task() {
   let raw = cluster
     .get_value(&meta_key_physical, cluster.tso_one())
     .unwrap();
-  let meta = anydb_valkey_store::decode_meta(&raw).unwrap();
+  let meta = decode_meta(&raw).unwrap();
 
   assert_eq!(block_on(queue.del(&[b"l".to_vec()])).unwrap(), 1);
   assert!(

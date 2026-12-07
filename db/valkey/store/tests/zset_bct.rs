@@ -5,11 +5,11 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg, TxnMode};
 use anydb_valkey_store::{
-  GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy,
-  ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+  Error, GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem,
+  ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
 };
 
 thread_local! {
@@ -363,4 +363,165 @@ fn rank_stays_exact_across_add_update_remove_and_pop() {
   assert_eq!(drained.task_cnt, 1);
   assert!(f.tag_pair_li(meta.version, SubTag::Bct).is_empty());
   assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+}
+
+#[test]
+fn rank_trim_keeps_partial_bucket_shard_counts_exact() {
+  let f = fixture();
+  let mut seed_li: Vec<ZItem> = (0..4_100)
+    .map(|idx| ZItem::new(0.0, format!("a{idx:05}").into_bytes()))
+    .collect();
+  seed_li.extend((0..4_100).map(|idx| ZItem::new(1_000.0, format!("b{idx:05}").into_bytes())));
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+
+  // Rank 16..31 removes a00016..a00031 only: every touched (level, bucket,
+  // shard) row still holds many other members of the same score bucket.
+  assert_eq!(block_on(f.store.zremrangebyrank(b"z", 16, 31)).unwrap(), 16);
+  assert!(f.meta(b"z").unwrap().bct_enabled());
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_184);
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"a00015"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    15
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"a00032"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    16
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"b00000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    4_084
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"b02000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    6_084
+  );
+  assert_eq!(
+    block_on(f.store.zrevrank(b"z", b"b02000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    2_099
+  );
+  let page_li = block_on(f.store.zrange(
+    b"z",
+    &ZRangeBy::Index {
+      start: 4_080,
+      stop: 4_088,
+    },
+    ZRangeCfg::default(),
+  ))
+  .unwrap();
+  let member_li: Vec<&[u8]> = page_li.iter().map(|item| item.member.as_slice()).collect();
+  assert_eq!(
+    member_li,
+    vec![
+      b"a04096".as_slice(),
+      b"a04097",
+      b"a04098",
+      b"a04099",
+      b"b00000",
+      b"b00001",
+      b"b00002",
+      b"b00003",
+      b"b00004",
+    ]
+  );
+}
+
+fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
+  let codec = f.cluster.codec("anydb").unwrap();
+  let guard_key = meta_key(tenant(), db(), b"z");
+  let mut guard = block_on(TiKvTxn::begin_mock(
+    f.cluster.clone(),
+    codec,
+    TxnCfg {
+      mode: TxnMode::Pessimistic,
+      wait_on_active_lock: true,
+      ..TxnCfg::new()
+    },
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  guard.ensure_primary(&guard_key);
+  block_on(guard.lock(&[guard_key], false)).unwrap();
+  guard
+}
+
+#[test]
+fn external_writes_conflict_with_uncommitted_materialization() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  assert!(!f.meta(b"z").unwrap().bct_enabled());
+
+  // An uncommitted materialization holds the metadata row exclusively.
+  let mut guard = hold_meta_lock(&f);
+  let zadd_out = block_on(f.store.zadd(
+    b"z",
+    &[ZItem::new(9_000.0, b"fresh".to_vec())],
+    ZAddCfg::default(),
+  ));
+  assert!(matches!(zadd_out, Err(Error::Kv(KvError::Conflict))));
+  block_on(guard.rollback()).unwrap();
+  let out = block_on(f.store.zadd(
+    b"z",
+    &[ZItem::new(9_000.0, b"fresh".to_vec())],
+    ZAddCfg::default(),
+  ))
+  .unwrap();
+  assert_eq!(out.added, 1);
+
+  let mut guard = hold_meta_lock(&f);
+  assert!(matches!(
+    block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+  assert_eq!(
+    block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])).unwrap(),
+    1
+  );
+
+  // Materializing after the retry must produce an exact tree.
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00001"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    0
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q05000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    4_999
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"fresh"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_199
+  );
+  assert_eq!(
+    block_on(f.store.zrevrank(b"z", b"q00001"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_199
+  );
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_200);
 }

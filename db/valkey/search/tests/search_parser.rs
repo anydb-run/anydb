@@ -1,7 +1,7 @@
 use anydb_base::KeyspaceId;
 use anydb_fts_core::TsConfig;
 use anydb_valkey_search::{
-  Error, IndexSchema, MAX_QUERY_TOKEN, ParamBag, ParsedQuery, SearchEngine, VectorAlgo,
+  Error, IndexSchema, MAX_QUERY_TOKEN, ParamBag, ParsedQuery, QueryExpr, SearchEngine, VectorAlgo,
   VectorMetric,
 };
 use anydb_valkey_store::ValkeyKeyspace;
@@ -53,6 +53,25 @@ fn rejects_malformed_queries() {
   ] {
     assert!(ParsedQuery::parse(raw).is_err(), "query should fail: {raw}");
   }
+}
+
+fn tag_li(raw: &str) -> Vec<String> {
+  match ParsedQuery::parse(raw).unwrap().filter {
+    QueryExpr::TagAny { tag_li, .. } => tag_li.into_iter().map(String::from).collect(),
+    other => panic!("expected a tag query, got {other:?}"),
+  }
+}
+
+#[test]
+fn parses_escaped_and_punctuated_tag_values() {
+  assert_eq!(tag_li(r"@color:{a\|b}"), ["a|b"]);
+  assert_eq!(tag_li(r"@color:{a\-b}"), ["a-b"]);
+  assert_eq!(tag_li(r"@color:{-foo}"), ["-foo"]);
+  assert_eq!(tag_li(r"@color:{c++}"), ["c++"]);
+  assert_eq!(tag_li(r"@color:{ns:val}"), ["ns:val"]);
+  assert_eq!(tag_li(r"@color:{a\|b|plain}"), ["a|b", "plain"]);
+  assert_eq!(tag_li(r"@color:{a\}b}"), ["a}b"]);
+  assert!(ParsedQuery::parse(r"@color:{a\|b").is_err());
 }
 
 #[test]

@@ -6,7 +6,8 @@ use core::{
 };
 use std::time::{Duration, Instant};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::ValkeyKeyspace;
@@ -394,4 +395,25 @@ fn handoff_only_retargets_the_key_that_triggered_the_wake() {
   .unwrap();
   assert_eq!(pop.key, b"a".to_vec());
   assert_eq!(pop.item_li, vec![v("for-a")]);
+}
+
+#[test]
+fn watch_event_wakes_a_blocked_consumer() {
+  let (queue, ..) = setup();
+  let key_li = [b"q".to_vec()];
+  let mut waiting = pin!(queue.blpop(&key_li, None));
+  assert!(poll_until_blocked(&mut waiting, &queue, 1));
+
+  let event = WatchEvent {
+    payload: WatchPayload::Key(b"q".to_vec()),
+    resolved_ts: Tso::ZERO,
+    kind: WatchKind::BlockingList,
+  };
+  assert_eq!(queue.on_watch_event(&event), 1);
+  assert_eq!(queue.blocked_cnt(), 0);
+  let other = WatchEvent {
+    kind: WatchKind::Generic,
+    ..event
+  };
+  assert_eq!(queue.on_watch_event(&other), 0);
 }

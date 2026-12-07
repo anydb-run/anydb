@@ -218,7 +218,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       .list_rewrite_txn(&mut ctx, key, &meta, &item_li)
       .await?;
     self.finish_txn(txn, mutation_li).await?;
-    self.dispatch_key(key, 1);
     Ok(())
   }
 
@@ -230,12 +229,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut ctx = TxnCtx::new(&view, &mut mutation_li);
     let Some(meta) = self.list_load_meta(&mut ctx, key).await? else {
       self.finish_txn(txn, mutation_li).await?;
-      return Ok(-1);
+      return Ok(0);
     };
     let mut item_li = self.list_read_all(&mut ctx, &meta).await?;
     let Some(pos) = item_li.iter().position(|item| item.as_slice() == pivot) else {
       self.finish_txn(txn, mutation_li).await?;
-      return Ok(0);
+      return Ok(-1);
     };
     let at = if before { pos } else { pos + 1 };
     item_li.insert(at, value.to_vec());
@@ -258,12 +257,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(0);
     };
     let item_li = self.list_read_all(&mut ctx, &meta).await?;
-    let removed = remove_matches(item_li, count, element);
+    let removed = remove_match_li(item_li, count, element);
     self
       .list_rewrite_txn(&mut ctx, key, &meta, &removed.item_li)
       .await?;
     self.finish_txn(txn, mutation_li).await?;
-    self.dispatch_key(key, 1);
     Ok(removed.cnt)
   }
 
@@ -410,7 +408,7 @@ struct Removed {
   cnt: u64,
 }
 
-fn remove_matches(item_li: Vec<Vec<u8>>, count: i64, element: &[u8]) -> Removed {
+fn remove_match_li(item_li: Vec<Vec<u8>>, count: i64, element: &[u8]) -> Removed {
   let limit = if count == 0 {
     usize::MAX
   } else {

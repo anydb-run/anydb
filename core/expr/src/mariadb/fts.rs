@@ -3,8 +3,8 @@
 //! The operator reuses the shared `anydb_fts_core` tokenizer (`mcut` + `lexf`)
 //! instead of carrying a second full-text implementation. Boolean mode maps
 //! the MariaDB `+`/`-`/`~`/`>`/`<` markers and `"phrase"`/`term*` operators onto
-//! the shared [`TsQuery`] tree; natural language mode delegates to
-//! [`plainto_tsquery`].
+//! the shared [`TsQuery`] tree; natural language mode scores the union of the
+//! normalized query tokens.
 
 use anydb_base::Datum;
 use anydb_fts_core::{
@@ -23,6 +23,9 @@ pub const MODE_NATURAL: &str = "natural";
 pub const MODE_BOOLEAN: &str = "boolean";
 /// `IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION`.
 pub const MODE_EXPANSION: &str = "natural_expansion";
+
+/// Maximum nesting depth of parenthesized boolean groups.
+const MAX_BOOLEAN_DEPTH: usize = 64;
 
 /// Relevance of one `MATCH ... AGAINST` expression.
 ///
@@ -45,12 +48,23 @@ pub fn evaluate(column_li: &[&str], query: &str, mode: &str) -> Result<f64> {
   }
 }
 
-/// Natural language relevance.
+/// Natural language relevance as an `OR` over the normalized query tokens.
+///
+/// Tokenization is delegated to [`to_tsvector`] so the query and the document
+/// share one `mcut` + `lexf` pipeline. Every token contributes independently,
+/// and a document matching more tokens ranks higher through [`ts_rank`].
 fn natural_score(query: &str, vector: &TsVector) -> Result<f64> {
   if query.trim().is_empty() {
     return Ok(0.0);
   }
-  let query = plainto_tsquery(query, TsConfig::Auto);
+  let query_vector = to_tsvector(query, TsConfig::Auto);
+  let mut lexeme_li = Vec::with_capacity(query_vector.lexeme_li().len());
+  for lexeme in query_vector.lexeme_li() {
+    lexeme_li.push(TsQuery::lexeme(lexeme.text()));
+  }
+  let Some(query) = combine_or(lexeme_li) else {
+    return Ok(0.0);
+  };
   if !query.matches(vector) {
     return Ok(0.0);
   }
@@ -111,21 +125,69 @@ fn boolean_score(query: &str, vector: &TsVector) -> Result<f64> {
   Ok(f64::from(score))
 }
 
+/// Combines operands with `OR`, returning `None` for an empty list.
+fn combine_or(item_li: Vec<TsQuery>) -> Option<TsQuery> {
+  let mut combined: Option<TsQuery> = None;
+  for item in item_li {
+    combined = Some(match combined {
+      Some(previous) => previous | item,
+      None => item,
+    });
+  }
+  combined
+}
+
+/// Folds one closed group into a single operand carrying the group modifier.
+///
+/// Required members gate the group and optional members only affect rank;
+/// excluded members must be absent. A group with no positive member still
+/// matches nowhere, so it is dropped instead of producing a vacuous `AND`.
+fn combine_group(kind: BooleanKind, child_li: Vec<BooleanItem>) -> Option<BooleanItem> {
+  let mut required_li = Vec::new();
+  let mut optional_li = Vec::new();
+  let mut excluded_li = Vec::new();
+  for item in child_li {
+    match item.kind {
+      BooleanKind::Required => required_li.push(item.query),
+      BooleanKind::Optional => optional_li.push(item.query),
+      BooleanKind::Excluded => excluded_li.push(item.query),
+    }
+  }
+  let mut query_li = if required_li.is_empty() {
+    vec![combine_or(optional_li)?]
+  } else {
+    vec![TsQuery::and_li(required_li)]
+  };
+  query_li.extend(excluded_li.into_iter().map(|query| !query));
+  Some(BooleanItem {
+    kind,
+    query: TsQuery::and_li(query_li),
+  })
+}
+
+/// Pushes one operand into the innermost open group.
+fn push_item(group_li: &mut [(BooleanKind, Vec<BooleanItem>)], item: BooleanItem) {
+  if let Some((_, item_li)) = group_li.last_mut() {
+    item_li.push(item);
+  }
+}
+
 /// Parses the MariaDB boolean-mode query syntax.
+///
+/// The parser is iterative so arbitrarily nested groups cannot overflow the
+/// stack, and the explicit group stack carries each `+`/`-` modifier down to the
+/// group it prefixes.
 fn parse_boolean(raw: &str) -> Result<Vec<BooleanItem>> {
   let byte_li = raw.as_bytes();
   let mut index = 0_usize;
-  let mut item_li = Vec::new();
+  let mut group_li: Vec<(BooleanKind, Vec<BooleanItem>)> =
+    vec![(BooleanKind::Optional, Vec::new())];
   while index < byte_li.len() {
     while index < byte_li.len() && byte_li[index].is_ascii_whitespace() {
       index += 1;
     }
     if index >= byte_li.len() {
       break;
-    }
-    if matches!(byte_li[index], b'(' | b')') {
-      index += 1;
-      continue;
     }
     let mut kind = BooleanKind::Optional;
     while index < byte_li.len() {
@@ -146,46 +208,81 @@ fn parse_boolean(raw: &str) -> Result<Vec<BooleanItem>> {
     if index >= byte_li.len() {
       break;
     }
-    if matches!(byte_li[index], b'(' | b')') {
-      index += 1;
-      continue;
-    }
-    if byte_li[index] == b'"' {
-      index += 1;
-      let start = index;
-      while index < byte_li.len() && byte_li[index] != b'"' {
+    match byte_li[index] {
+      b'(' => {
         index += 1;
+        if group_li.len() >= MAX_BOOLEAN_DEPTH {
+          return Err(Error::InvalidArgument("MATCH AGAINST group is too deep"));
+        }
+        group_li.push((kind, Vec::new()));
       }
-      if index >= byte_li.len() {
-        return Err(Error::InvalidArgument("unterminated MATCH AGAINST phrase"));
+      b')' => {
+        index += 1;
+        if group_li.len() == 1 {
+          return Err(Error::InvalidArgument(
+            "unmatched MATCH AGAINST closing parenthesis",
+          ));
+        }
+        if let Some((group_kind, child_li)) = group_li.pop()
+          && let Some(item) = combine_group(group_kind, child_li)
+        {
+          push_item(&mut group_li, item);
+        }
       }
-      let phrase = &raw[start..index];
-      index += 1;
-      item_li.push(BooleanItem {
-        kind,
-        query: phraseto_tsquery(phrase, TsConfig::Auto),
-      });
-      continue;
+      b'"' => {
+        index += 1;
+        let start = index;
+        while index < byte_li.len() && byte_li[index] != b'"' {
+          index += 1;
+        }
+        if index >= byte_li.len() {
+          return Err(Error::InvalidArgument("unterminated MATCH AGAINST phrase"));
+        }
+        let phrase = &raw[start..index];
+        index += 1;
+        let query = phraseto_tsquery(phrase, TsConfig::Auto);
+        push_item(&mut group_li, BooleanItem { kind, query });
+      }
+      _ => {
+        let start = index;
+        while index < byte_li.len()
+          && !byte_li[index].is_ascii_whitespace()
+          && !matches!(byte_li[index], b'(' | b')')
+        {
+          index += 1;
+        }
+        let Some(query) = term_query(&raw[start..index]) else {
+          continue;
+        };
+        push_item(&mut group_li, BooleanItem { kind, query });
+      }
     }
-    let start = index;
-    while index < byte_li.len()
-      && !byte_li[index].is_ascii_whitespace()
-      && !matches!(byte_li[index], b'(' | b')')
-    {
-      index += 1;
-    }
-    let term = &raw[start..index];
-    if term.is_empty() {
-      continue;
-    }
-    let query = match term.strip_suffix('*') {
-      Some(prefix) if !prefix.is_empty() => TsQuery::prefix(prefix),
-      Some(_) => continue,
-      None => plainto_tsquery(term, TsConfig::Auto),
-    };
-    item_li.push(BooleanItem { kind, query });
   }
-  Ok(item_li)
+  if group_li.len() != 1 {
+    return Err(Error::InvalidArgument("unterminated MATCH AGAINST group"));
+  }
+  Ok(group_li.pop().map_or_else(Vec::new, |(_, item_li)| item_li))
+}
+
+/// Builds one term query, stripping punctuation while preserving `term*`.
+///
+/// Trailing punctuation around a `*` is dropped before the prefix is taken, so
+/// `run*,` still parses as the prefix `run:*`.
+fn term_query(term: &str) -> Option<TsQuery> {
+  let trimmed = term.trim_matches(|ch: char| is_term_punctuation(ch) && ch != '*');
+  if trimmed.is_empty() {
+    return None;
+  }
+  let Some(prefix) = trimmed.strip_suffix('*') else {
+    return Some(plainto_tsquery(trimmed, TsConfig::Auto));
+  };
+  let prefix = prefix.trim_end_matches(is_term_punctuation);
+  (!prefix.is_empty()).then_some(TsQuery::prefix(prefix))
+}
+
+/// Whether `ch` is punctuation that may surround a boolean-mode term.
+fn is_term_punctuation(ch: char) -> bool {
+  ch.is_ascii_punctuation()
 }
 
 /// Evaluates the MariaDB `match_against` scalar built-in.

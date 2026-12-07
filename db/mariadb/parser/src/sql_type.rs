@@ -59,7 +59,10 @@ fn classify(word: &str) -> IrResult<(SqlType, &'static str, ModKind)> {
     "bool" | "boolean" => (SqlType::Bool, "bool", ModKind::None),
     "tinyint" => (SqlType::Int1, "tinyint", ModKind::Int),
     "smallint" => (SqlType::Int2, "smallint", ModKind::Int),
-    "mediumint" | "int" | "integer" => (SqlType::Int4, "int", ModKind::Int),
+    // `MEDIUMINT` keeps its own base name so the runtime can recover the
+    // 24-bit range through `MariaDbInt::from_name`.
+    "mediumint" => (SqlType::Int4, "mediumint", ModKind::Int),
+    "int" | "integer" => (SqlType::Int4, "int", ModKind::Int),
     "bigint" => (SqlType::Int8, "bigint", ModKind::Int),
     "serial" => (SqlType::Uint8, "bigint", ModKind::Int),
     "decimal" | "numeric" | "dec" | "fixed" => (SqlType::Numeric, "decimal", ModKind::Decimal),
@@ -152,6 +155,7 @@ fn parse_modifier(parser: &mut Parser<'_>, kind: ModKind) -> IrResult<TypeMod> {
           "SET has more than 64 members",
         )));
       }
+      ensure_unique_member_li(&member_li)?;
       TypeMod::MemberList(member_li)
     }
     ModKind::None | ModKind::Int | ModKind::Ignored => {
@@ -160,6 +164,21 @@ fn parse_modifier(parser: &mut Parser<'_>, kind: ModKind) -> IrResult<TypeMod> {
     }
   };
   Ok(typmod)
+}
+
+/// Rejects member labels that duplicate an earlier label ignoring ASCII case.
+fn ensure_unique_member_li<T: AsRef<str>>(member_li: &[T]) -> IrResult<()> {
+  for (index, member) in member_li.iter().enumerate() {
+    if member_li[..index]
+      .iter()
+      .any(|prev| prev.as_ref().eq_ignore_ascii_case(member.as_ref()))
+    {
+      return Err(IrError::InvalidLiteral(String::from(
+        "duplicate member label",
+      )));
+    }
+  }
+  Ok(())
 }
 
 /// Consumes tokens through the matching closing parenthesis.

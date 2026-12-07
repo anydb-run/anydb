@@ -154,6 +154,21 @@ fn indexes_and_removes_documents() {
 }
 
 #[test]
+fn rejects_extra_dropindex_arguments() {
+  let mut engine = engine();
+  engine.create_index(simple_schema()).unwrap();
+  assert!(matches!(
+    engine.ft_dropindex(&["idx", "DD", "EXTRA"]),
+    Err(Error::InvalidArg(_))
+  ));
+  assert!(matches!(
+    engine.ft_dropindex(&["idx", "EXTRA"]),
+    Err(Error::InvalidArg(_))
+  ));
+  assert!(engine.ft_info("idx").is_ok());
+}
+
+#[test]
 fn rejects_non_finite_and_mistyped_values() {
   let mut engine = engine();
   engine.create_index(simple_schema()).unwrap();

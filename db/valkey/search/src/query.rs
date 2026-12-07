@@ -168,7 +168,22 @@ enum Token {
   Plus,
   Arrow,
   Word(Box<str>),
+  Prefix(Box<str>),
   Quoted(Box<str>),
+}
+
+/// Appends one tag word, separated from a preceding word by a space.
+fn push_tag_part(current: &mut String, text: &str, glue: bool) {
+  if !glue && !current.is_empty() {
+    current.push(' ');
+  }
+  current.push_str(text);
+}
+
+/// Appends one literal tag punctuation char and glues the next word to it.
+fn push_tag_punct(current: &mut String, ch: char, glue: &mut bool) {
+  current.push(ch);
+  *glue = true;
 }
 
 fn lex(raw: &str) -> Result<Vec<Token>> {
@@ -259,9 +274,23 @@ fn lex(raw: &str) -> Result<Vec<Token>> {
         Token::Quoted(Box::from(out))
       }
       _ => {
-        let start = pos;
+        let mut out = String::new();
+        let mut prefix = false;
         while pos < char_li.len() {
           let current = char_li[pos];
+          // A backslash escapes the next character outside quotes too, so a
+          // tag label can carry `|`, `}`, or other separators literally.
+          if current == '\\' {
+            pos += 1;
+            match char_li.get(pos) {
+              Some(escaped) => {
+                out.push(*escaped);
+                pos += 1;
+              }
+              None => out.push('\\'),
+            }
+            continue;
+          }
           if current.is_whitespace()
             || matches!(current, '(' | ')' | '[' | ']' | '{' | '}' | ':' | '|' | '"')
             || (current == '=' && char_li.get(pos + 1) == Some(&'>'))
@@ -280,15 +309,23 @@ fn lex(raw: &str) -> Result<Vec<Token>> {
               )));
             }
             pos += 1;
+            prefix = true;
             break;
           }
+          out.push(current);
           pos += 1;
         }
-        if pos == start {
+        if out.is_empty() && !prefix {
           return Err(Error::QuerySyntax(Box::from("unexpected character")));
         }
-        let word: String = char_li[start..pos].iter().collect();
-        Token::Word(Box::from(word))
+        if prefix {
+          if out.is_empty() {
+            return Err(Error::QuerySyntax(Box::from("empty prefix")));
+          }
+          Token::Prefix(Box::from(out))
+        } else {
+          Token::Word(Box::from(out))
+        }
       }
     };
     token_li.push(token);
@@ -392,7 +429,9 @@ impl Parser {
 
   fn starts_primary(&self) -> bool {
     match self.peek() {
-      Some(Token::LParen | Token::Star | Token::Quoted(_) | Token::Minus) => true,
+      Some(Token::LParen | Token::Star | Token::Quoted(_) | Token::Minus | Token::Prefix(_)) => {
+        true
+      }
       Some(Token::Word(word)) => word.as_ref() != "AND" && word.as_ref() != "OR",
       _ => false,
     }
@@ -433,6 +472,13 @@ impl Parser {
           kind: TextKind::Phrase(text),
         })
       }
+      Some(Token::Prefix(prefix)) => {
+        self.node()?;
+        Ok(QueryExpr::Text {
+          field: None,
+          kind: TextKind::Prefix(prefix),
+        })
+      }
       Some(Token::Word(word)) => self.parse_word(word),
       _ => Err(Error::QuerySyntax(Box::from("unexpected token"))),
     }
@@ -449,15 +495,6 @@ impl Parser {
       }
     } else if word.as_ref() == "AND" || word.as_ref() == "OR" || word.as_ref() == "NOT" {
       Err(Error::QuerySyntax(Box::from("dangling boolean operator")))
-    } else if let Some(prefix) = word.strip_suffix('*') {
-      if prefix.is_empty() {
-        return Err(Error::QuerySyntax(Box::from("empty prefix")));
-      }
-      self.node()?;
-      Ok(QueryExpr::Text {
-        field: None,
-        kind: TextKind::Prefix(Box::from(prefix)),
-      })
     } else {
       self.node()?;
       Ok(QueryExpr::Text {
@@ -502,20 +539,22 @@ impl Parser {
         }
         _ => Err(Error::QuerySyntax(Box::from("invalid phrase field"))),
       },
-      Some(Token::Word(_)) => match self.bump() {
-        Some(Token::Word(word)) => {
-          let kind = if let Some(prefix) = word.strip_suffix('*') {
-            if prefix.is_empty() {
-              return Err(Error::QuerySyntax(Box::from("empty prefix")));
-            }
-            TextKind::Prefix(Box::from(prefix))
-          } else {
-            TextKind::Term(word)
-          };
+      Some(Token::Prefix(_)) => match self.bump() {
+        Some(Token::Prefix(prefix)) => {
           self.node()?;
           Ok(QueryExpr::Text {
             field: Some(field),
-            kind,
+            kind: TextKind::Prefix(prefix),
+          })
+        }
+        _ => Err(Error::QuerySyntax(Box::from("invalid field prefix"))),
+      },
+      Some(Token::Word(_)) => match self.bump() {
+        Some(Token::Word(word)) => {
+          self.node()?;
+          Ok(QueryExpr::Text {
+            field: Some(field),
+            kind: TextKind::Term(word),
           })
         }
         _ => Err(Error::QuerySyntax(Box::from("invalid field value"))),
@@ -586,11 +625,13 @@ impl Parser {
   fn parse_tag_li(&mut self) -> Result<Vec<Box<str>>> {
     let mut tag_li = Vec::new();
     let mut current = String::new();
+    // Punctuation glues the next tag word to the current label.
+    let mut glue = false;
     loop {
       match self.bump() {
         Some(Token::RBrace) => {
           if !current.is_empty() {
-            tag_li.push(Box::from(current));
+            tag_li.push(Box::from(take(&mut current)));
           }
           break;
         }
@@ -598,19 +639,29 @@ impl Parser {
           if !current.is_empty() {
             tag_li.push(Box::from(take(&mut current)));
           }
+          glue = false;
         }
         Some(Token::Word(word)) => {
-          if !current.is_empty() {
-            current.push(' ');
-          }
-          current.push_str(&word);
+          push_tag_part(&mut current, &word, glue);
+          glue = false;
+        }
+        Some(Token::Prefix(word)) => {
+          push_tag_part(&mut current, &word, glue);
+          current.push('*');
+          glue = false;
         }
         Some(Token::Quoted(word)) => {
-          if !current.is_empty() {
-            current.push(' ');
-          }
-          current.push_str(&word);
+          push_tag_part(&mut current, &word, glue);
+          glue = false;
         }
+        Some(Token::Minus) => push_tag_punct(&mut current, '-', &mut glue),
+        Some(Token::Plus) => push_tag_punct(&mut current, '+', &mut glue),
+        Some(Token::Colon) => push_tag_punct(&mut current, ':', &mut glue),
+        Some(Token::Star) => push_tag_punct(&mut current, '*', &mut glue),
+        Some(Token::LParen) => push_tag_punct(&mut current, '(', &mut glue),
+        Some(Token::RParen) => push_tag_punct(&mut current, ')', &mut glue),
+        Some(Token::LBracket) => push_tag_punct(&mut current, '[', &mut glue),
+        Some(Token::RBracket) => push_tag_punct(&mut current, ']', &mut glue),
         _ => return Err(Error::QuerySyntax(Box::from("unterminated tag union"))),
       }
     }

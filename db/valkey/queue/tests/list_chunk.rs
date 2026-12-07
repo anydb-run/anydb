@@ -8,7 +8,7 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, encode_i64};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyMeta, decode_meta, meta_key};
+use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyMeta, decode_meta, meta_key, sub_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -168,12 +168,6 @@ fn encoded_chunk_keys_sort_numerically() {
   let low = chunk_key(&keyspace, tenant(), db(), 1, -3);
   let high = chunk_key(&keyspace, tenant(), db(), 1, 3);
   assert!(low < high);
-  let encoded = keyspace.pack(&anydb_valkey_store::sub_key(
-    tenant(),
-    db(),
-    1,
-    SubTag::Data,
-    &encode_i64(-3),
-  ));
+  let encoded = keyspace.pack(&sub_key(tenant(), db(), 1, SubTag::Data, &encode_i64(-3)));
   assert_eq!(low, encoded);
 }

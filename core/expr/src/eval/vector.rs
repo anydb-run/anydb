@@ -27,10 +27,22 @@ pub(crate) fn call<'a>(
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.l2_distance(right)?))
     }
-    FuncId::VecCosineDistance | FuncId::VecDistanceCosine => {
+    FuncId::VecCosineDistance => {
       let left = vector(arg_li, 0, id)?;
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.cosine_distance(right)?))
+    }
+    FuncId::VecDistanceCosine => {
+      let left = vector(arg_li, 0, id)?;
+      let right = vector(arg_li, 1, id)?;
+      let distance = left.cosine_distance(right)?;
+      // MariaDB returns NULL when cosine similarity is undefined, which is the
+      // case whenever either operand is an all-zero vector.
+      if distance.is_nan() {
+        Ok(Datum::Null)
+      } else {
+        Ok(Datum::Float8(distance))
+      }
     }
     FuncId::VecNegativeInnerProduct => {
       let left = vector(arg_li, 0, id)?;

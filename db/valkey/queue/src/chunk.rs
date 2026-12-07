@@ -26,7 +26,7 @@ pub(crate) struct ListChunk {
 pub(crate) fn encode_list_chunk(chunk: &ListChunk) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(1 + LEN_BYTE_CNT + chunk.item_li.len() * LEN_BYTE_CNT);
   body.push(chunk.start_off);
-  encode_items_body(&chunk.item_li, &mut body)?;
+  encode_item_body(&chunk.item_li, &mut body)?;
   Ok(Frame::pack_adaptive(&body)?)
 }
 
@@ -40,39 +40,39 @@ pub(crate) fn decode_list_chunk(raw: &[u8]) -> Result<ListChunk> {
   let start_off = *off_raw.first().ok_or(Error::CorruptChunk)?;
   Ok(ListChunk {
     start_off,
-    item_li: decode_items_body(items_raw)?,
+    item_li: decode_item_body(items_raw)?,
   })
 }
 
 /// Encodes a list chunk into an adaptive Fory frame.
 pub fn encode_chunk(item_li: &[Vec<u8>]) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(LEN_BYTE_CNT + item_li.len() * LEN_BYTE_CNT);
-  encode_items_body(item_li, &mut body)?;
+  encode_item_body(item_li, &mut body)?;
   Ok(Frame::pack_adaptive(&body)?)
 }
 
 /// Decodes a chunk produced by [`encode_chunk`].
 pub fn decode_chunk(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   let body = Frame::unpack(raw)?;
-  decode_items_body(FrameBody::as_ref(&body))
+  decode_item_body(FrameBody::as_ref(&body))
 }
 
 /// Encodes the inline item sequence carried inside `ValkeyMeta::ext_header`.
-pub(crate) fn encode_inline_items(item_li: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(crate) fn encode_inline_item_li(item_li: &[Vec<u8>]) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(LEN_BYTE_CNT + item_li.len() * LEN_BYTE_CNT);
-  encode_items_body(item_li, &mut body)?;
+  encode_item_body(item_li, &mut body)?;
   Ok(body)
 }
 
-/// Decodes an inline item sequence produced by [`encode_inline_items`].
-pub(crate) fn decode_inline_items(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+/// Decodes an inline item sequence produced by [`encode_inline_item_li`].
+pub(crate) fn decode_inline_item_li(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   if raw.is_empty() {
     return Ok(Vec::new());
   }
-  decode_items_body(raw)
+  decode_item_body(raw)
 }
 
-fn encode_items_body(item_li: &[Vec<u8>], out: &mut Vec<u8>) -> Result<()> {
+fn encode_item_body(item_li: &[Vec<u8>], out: &mut Vec<u8>) -> Result<()> {
   let cnt = u32::try_from(item_li.len()).map_err(|_| Error::ChunkLimit)?;
   out.extend_from_slice(&cnt.to_be_bytes());
   for item in item_li {
@@ -83,7 +83,7 @@ fn encode_items_body(item_li: &[Vec<u8>], out: &mut Vec<u8>) -> Result<()> {
   Ok(())
 }
 
-fn decode_items_body(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+fn decode_item_body(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   let mut reader = ChunkReader { raw, pos: 0 };
   let cnt = reader.read_u32()? as usize;
   // Every element costs at least its four-byte length header, so a declared

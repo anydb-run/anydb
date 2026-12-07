@@ -1,12 +1,32 @@
+use core::cell::Cell;
+
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, Tso};
-use anydb_cdc::WatchKind;
+use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_fory::Frame;
 use anydb_valkey_queue::{
-  QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk, decode_i64,
-  encode_chunk, encode_i64, queue_seq_key, watch_cfg,
+  KeyWakeInbox, QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk,
+  decode_i64, encode_chunk, encode_i64, queue_seq_key, watch_cfg,
 };
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use hio::IoResult;
 use hio_sync::AbortSource;
+
+thread_local! {
+  static REMOTE_WAKE_CNT: Cell<u32> = const { Cell::new(0) };
+}
+
+fn remote_wake() -> IoResult<()> {
+  REMOTE_WAKE_CNT.with(|cnt| cnt.set(cnt.get().saturating_add(1)));
+  Ok(())
+}
+
+fn watch_event(key: &[u8]) -> WatchEvent {
+  WatchEvent {
+    payload: WatchPayload::Key(key.to_vec()),
+    resolved_ts: Tso::ZERO,
+    kind: WatchKind::BlockingList,
+  }
+}
 
 #[test]
 fn chunk_round_trips_multiple_rows() {
@@ -89,4 +109,28 @@ fn keys_and_watch_cfg_target_valkey() {
   assert_eq!(blocking_watch_kind(), WatchKind::BlockingList);
   let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
   assert_eq!(seq.seq_id(), 9);
+}
+
+#[test]
+fn remote_sleep_gate_wakes_a_parked_inbox() {
+  REMOTE_WAKE_CNT.with(|cnt| cnt.set(0));
+  let inbox = KeyWakeInbox::new().with_remote(remote_wake);
+  assert!(inbox.prepare_sleep(|| false));
+  inbox.handle().wake(b"q", 1);
+  assert_eq!(REMOTE_WAKE_CNT.with(Cell::get), 1);
+  inbox.finish_sleep();
+  assert!(inbox.has_pending());
+  assert!(!inbox.prepare_sleep(|| true));
+}
+
+#[test]
+fn watch_event_routes_only_blocking_list_keys() {
+  let inbox = KeyWakeInbox::new();
+  assert!(inbox.apply_watch_event(&watch_event(b"q")));
+  assert!(inbox.has_pending());
+  let other = WatchEvent {
+    kind: WatchKind::Generic,
+    ..watch_event(b"q")
+  };
+  assert!(!inbox.apply_watch_event(&other));
 }

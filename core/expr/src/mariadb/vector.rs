@@ -1,6 +1,6 @@
 //! MariaDB 13 `VECTOR(N)` literal, dimension and text conversion helpers.
 
-use anydb_base::{Datum, MAX_VECTOR_DIM};
+use anydb_base::{Datum, validate_vector_dim};
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
@@ -23,19 +23,18 @@ pub fn parse_literal(raw: &str) -> Result<Vec<f32>> {
         .and_then(|rest| rest.strip_suffix(')'))
     })
     .ok_or(Error::InvalidArgument("vector literal must be bracketed"))?;
-  if inner.trim().is_empty() {
-    return Ok(Vec::new());
-  }
   let mut value_li = Vec::new();
-  for part in inner.split(',') {
-    let value = part
-      .trim()
-      .parse::<f32>()
-      .map_err(|_| Error::InvalidArgument("vector element is not a number"))?;
-    if !value.is_finite() {
-      return Err(Error::InvalidArgument("vector element must be finite"));
+  if !inner.trim().is_empty() {
+    for part in inner.split(',') {
+      let value = part
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| Error::InvalidArgument("vector element is not a number"))?;
+      if !value.is_finite() {
+        return Err(Error::InvalidArgument("vector element must be finite"));
+      }
+      value_li.push(if value == 0.0 { 0.0 } else { value });
     }
-    value_li.push(if value == 0.0 { 0.0 } else { value });
   }
   validate_dim(&value_li, None)?;
   Ok(value_li)
@@ -49,7 +48,9 @@ pub fn validate_dim(value_li: &[f32], expected: Option<u32>) -> Result<()> {
     }
     return Ok(());
   }
-  if value_li.len() > MAX_VECTOR_DIM as usize {
+  let dim =
+    u32::try_from(value_li.len()).map_err(|_| Error::NumericOutOfRange("vector dimension"))?;
+  if validate_vector_dim(dim).is_none() {
     return Err(Error::NumericOutOfRange("vector dimension"));
   }
   Ok(())

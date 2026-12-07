@@ -12,21 +12,23 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_autoid::{BoundedAutoIdCache, MemAutoIdStore};
+use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Error as StoreError, GcTask, SYS_VALKEY_GC, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyType,
-  counter_slot_key, decode_meta, encode_meta, hash_data_end, meta_key, set_index_end, sub_key,
+  Error as StoreError, GcTask, SYS_VALKEY_GC, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
+  ValkeyType, ZSET_ENC_EXTERNAL, counter_slot_key, decode_meta, encode_meta, hash_data_end,
+  meta_key, sub_key,
 };
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   block::{BlockGuard, BlockState},
-  cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, QueueCfg, ZSET_ENC_EXTERNAL},
+  cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, QueueCfg},
   error::Result,
-  wake::{KeyWakeHandle, KeyWakeInbox},
+  wake::{KeyWakeHandle, KeyWakeInbox, WakeSlot},
 };
 
 /// One logical key/value pair returned by a range scan.
@@ -60,9 +62,10 @@ pub struct ValkeyQueue<B: KvClient + 'static> {
   pub(crate) cfg: QueueCfg,
   clock: fn() -> u64,
   pub(crate) block: Rc<RefCell<BlockState>>,
-  pub(crate) key_wake: &'static KeyWakeInbox,
+  pub(crate) key_wake: WakeSlot,
   pub(crate) fanout: Vec<KeyWakeHandle<'static>>,
-  pub(crate) autoid: BoundedAutoIdCache<MemAutoIdStore>,
+  pub(crate) store: ValkeyStore<B>,
+  pub(crate) autoid: BoundedAutoIdCache<TiKvAutoIdStore<B>>,
   pub(crate) append_cnt: RefCell<HashMap<[u8; 8], u64>>,
 }
 
@@ -80,7 +83,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(StoreError::Namespace.into());
     }
     cfg.validate()?;
-    let autoid = BoundedAutoIdCache::new(MemAutoIdStore::new(), cfg.autoid)?;
+    let store = ValkeyStore::new(backend.clone(), keyspace.clone(), tenant_id, db_id)?;
+    let autoid =
+      BoundedAutoIdCache::new(TiKvAutoIdStore::new(Rc::new(backend.clone())), cfg.autoid)?;
     Ok(Self {
       backend,
       keyspace,
@@ -89,8 +94,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       cfg,
       clock: unix_ms,
       block: Rc::new(RefCell::new(BlockState::new())),
-      key_wake: Box::leak(Box::new(KeyWakeInbox::new())),
+      key_wake: WakeSlot::Owned(Box::default()),
       fanout: Vec::new(),
+      store,
       autoid,
       append_cnt: RefCell::new(HashMap::with_capacity(16)),
     })
@@ -100,6 +106,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   #[must_use]
   pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
     self.clock = clock;
+    self.store = self.store.with_clock(clock);
     self
   }
 
@@ -189,20 +196,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(view.0.scan(begin, end, limit).await?)
   }
 
-  /// Scans one logical user range in descending key order through `view`.
-  ///
-  /// Like [`Self::view_scan`], it reads the snapshot only and must not be used
-  /// after buffering a write to the same version.
-  pub(crate) async fn view_scan_reverse(
-    &self,
-    view: &View<'_, B>,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> Result<Vec<Pair>> {
-    Ok(view.0.scan_reverse(begin, end, limit).await?)
-  }
-
   /// Loads metadata rows through `view`, splitting out expired containers.
   pub(crate) async fn load_meta_view(
     &self,
@@ -250,6 +243,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
+    self.forget_append(key);
     let meta_key = self.meta_key_of(key);
     mutation_li.push(MutationEntry::delete(&meta_key));
     self.push_gc(meta, mutation_li)
@@ -304,16 +298,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     hash_data_end(self.tenant_id, self.db_id, version)
   }
 
-  /// Logical start of the index rows of one version.
-  pub(crate) fn index_start(&self, version: u64) -> Vec<u8> {
-    sub_key(self.tenant_id, self.db_id, version, SubTag::Index, b"")
-  }
-
-  /// Logical end of every index row of one version.
-  pub(crate) fn index_end(&self, version: u64) -> Vec<u8> {
-    set_index_end(self.tenant_id, self.db_id, version)
-  }
-
   /// Logical key of one counter shard.
   pub(crate) fn counter_key(&self, version: u64, slot: u8) -> Vec<u8> {
     counter_slot_key(self.tenant_id, self.db_id, version, slot)
@@ -321,19 +305,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// Replaces the per-core wake inbox with one owned by the server arena.
   ///
-  /// A leaked inbox gives every other core a `'static` producer handle before
-  /// this engine moves onto its own worker.
+  /// An arena-owned inbox gives every other core a `'static` producer handle
+  /// before this engine moves onto its own worker. When it is not supplied the
+  /// engine keeps its own inbox and returns handles borrowed from itself.
   #[must_use]
   pub fn with_wake_inbox(mut self, inbox: &'static KeyWakeInbox) -> Self {
-    self.key_wake = inbox;
+    self.key_wake = WakeSlot::Borrowed(inbox);
     self
   }
 
   /// Thread-safe handle that any core can use to wake this core.
   #[inline]
   #[must_use]
-  pub fn wake_handle(&self) -> KeyWakeHandle<'static> {
-    self.key_wake.handle()
+  pub fn wake_handle(&self) -> KeyWakeHandle<'_> {
+    self.key_wake.get().handle()
   }
 
   /// Installs the producer handles of the other worker cores.
@@ -352,7 +337,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   #[inline]
   #[must_use]
   pub fn wake_pending(&self) -> bool {
-    self.key_wake.has_pending()
+    self.key_wake.get().has_pending()
   }
 
   /// Drains cross-core notifications and resolves the matching local waiters.
@@ -371,7 +356,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       if abort.is_some_and(|abort| abort.check().is_err()) {
         break;
       }
-      let Some((hash, wake_cnt)) = self.key_wake.try_pop() else {
+      let Some((hash, wake_cnt)) = self.key_wake.get().try_pop() else {
         break;
       };
       let wake_cnt = usize::try_from(wake_cnt).unwrap_or(usize::MAX);
@@ -391,6 +376,21 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       handle.wake(key, cnt);
     }
     self.pump_wake();
+  }
+
+  /// Translates one CDC key event into local waiter wakeups.
+  ///
+  /// Only blocking list consumers are routed; a metadata invalidation or an
+  /// unrelated consumer class is ignored. Returns the number of events handled.
+  pub fn on_watch_event(&self, event: &WatchEvent) -> usize {
+    if event.kind != WatchKind::BlockingList {
+      return 0;
+    }
+    let Some(key) = event.key() else {
+      return 0;
+    };
+    self.dispatch_key(key, 1);
+    1
   }
 
   /// Registers one waiter and returns its RAII guard.
@@ -458,9 +458,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
     }
     self.finish_txn(txn, mutation_li).await?;
-    for key in &unique_key_li {
-      self.dispatch_key(key, 1);
-    }
     Ok(cnt)
   }
 }

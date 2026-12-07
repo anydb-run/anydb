@@ -3,15 +3,31 @@
 //! A blocked consumer parks on a one-shot channel; the writer pushes a wake
 //! entry into the per-core mesh inbox of the owner core. The consumer core
 //! drains the inbox and resolves exactly the matching waiter, so an idle queue
-//! never burns CPU on polling.
+//! never burns CPU on polling. An optional remote sleep gate additionally wakes
+//! the owner core when the inbox is drained by a parked loop.
 
+use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_valkey_store::key_hash8;
-use hio::chan::oneshot::{OneshotRx, OneshotTx, channel};
-use hio_mesh::{MpscInbox, MpscPush};
+use hio::{
+  IoResult, RemoteWake,
+  chan::oneshot::{OneshotRx, OneshotTx, channel},
+};
+use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 use hio_sync::AbortToken;
 
 /// One cross-core notification: key hash and the number of elements pushed.
 pub type KeyWakeMsg = ([u8; 8], u32);
+
+/// Portable remote wake backed by a plain function pointer.
+#[derive(Clone, Copy)]
+struct RemoteWakeFn(fn() -> IoResult<()>);
+
+impl RemoteWake for RemoteWakeFn {
+  #[inline]
+  fn wake(&self) -> IoResult<()> {
+    (self.0)()
+  }
+}
 
 /// One-shot wake handle held by a parked consumer.
 pub struct Waiter {
@@ -131,6 +147,7 @@ impl Default for WakeInbox {
 /// another core is woken without polling.
 pub struct KeyWakeInbox {
   inbox: MpscInbox<KeyWakeMsg>,
+  remote: Option<CoreWakeGate<RemoteWakeFn>>,
 }
 
 impl KeyWakeInbox {
@@ -140,7 +157,18 @@ impl KeyWakeInbox {
   pub fn new() -> Self {
     Self {
       inbox: MpscInbox::new(),
+      remote: None,
     }
+  }
+
+  /// Attaches the remote sleep gate of the owner core.
+  ///
+  /// The wake function is invoked only while the owner core is parked, so a
+  /// running core never pays a system call for a cross-core notification.
+  #[must_use]
+  pub fn with_remote(mut self, wake: fn() -> IoResult<()>) -> Self {
+    self.remote = Some(CoreWakeGate::new(RemoteWakeFn(wake)));
+    self
   }
 
   /// Creates a thread-safe producer handle for one owner core.
@@ -149,6 +177,7 @@ impl KeyWakeInbox {
   pub fn handle(&self) -> KeyWakeHandle<'_> {
     KeyWakeHandle {
       push: self.inbox.producer(),
+      remote: self.remote.as_ref(),
     }
   }
 
@@ -164,6 +193,39 @@ impl KeyWakeInbox {
   pub fn has_pending(&self) -> bool {
     self.inbox.has_pending()
   }
+
+  /// Translates one CDC key event into a local waiter wake.
+  ///
+  /// Only blocking list consumers are routed; a metadata invalidation or an
+  /// unrelated consumer class is ignored.
+  pub fn apply_watch_event(&self, event: &WatchEvent) -> bool {
+    if event.kind != WatchKind::BlockingList {
+      return false;
+    }
+    let Some(key) = event.key() else {
+      return false;
+    };
+    self.handle().wake(key, 1);
+    true
+  }
+
+  /// Arms the owner core for sleep and rechecks the inbox under a full barrier.
+  ///
+  /// Returns `true` when the core may park; the caller must then call
+  /// [`Self::finish_sleep`] after the park returns.
+  pub fn prepare_sleep(&self, has_pending: impl FnOnce() -> bool) -> bool {
+    match &self.remote {
+      Some(remote) => remote.prepare_sleep(has_pending),
+      None => !has_pending(),
+    }
+  }
+
+  /// Restores the running state after a parked core wakes up.
+  pub fn finish_sleep(&self) {
+    if let Some(remote) = &self.remote {
+      remote.finish_sleep();
+    }
+  }
 }
 
 impl Default for KeyWakeInbox {
@@ -173,9 +235,29 @@ impl Default for KeyWakeInbox {
   }
 }
 
+/// Owned or arena-borrowed per-core key-wake inbox.
+pub(crate) enum WakeSlot {
+  /// Inbox owned by the engine itself.
+  Owned(Box<KeyWakeInbox>),
+  /// Inbox owned by a server arena that outlives the engine.
+  Borrowed(&'static KeyWakeInbox),
+}
+
+impl WakeSlot {
+  /// Borrows the bound inbox.
+  #[inline]
+  pub(crate) fn get(&self) -> &KeyWakeInbox {
+    match self {
+      Self::Owned(inbox) => inbox.as_ref(),
+      Self::Borrowed(inbox) => inbox,
+    }
+  }
+}
+
 /// Thread-safe producer half of one [`KeyWakeInbox`].
 pub struct KeyWakeHandle<'a> {
   push: MpscPush<'a, KeyWakeMsg>,
+  remote: Option<&'a CoreWakeGate<RemoteWakeFn>>,
 }
 
 impl KeyWakeHandle<'_> {
@@ -187,6 +269,9 @@ impl KeyWakeHandle<'_> {
     }
     let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
     self.push.push((key_hash8(key), cnt));
+    if let Some(remote) = self.remote {
+      let _ = remote.notify();
+    }
   }
 }
 

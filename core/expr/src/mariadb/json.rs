@@ -23,7 +23,13 @@ pub fn type_name(raw: &str) -> Result<&'static str> {
   Ok(match value.get_type() {
     JsonType::Null => "NULL",
     JsonType::Boolean => "BOOLEAN",
-    JsonType::Number => "INTEGER",
+    JsonType::Number => {
+      if value.is_i64() || value.is_u64() {
+        "INTEGER"
+      } else {
+        "DOUBLE"
+      }
+    }
     JsonType::String => "STRING",
     JsonType::Object => "OBJECT",
     JsonType::Array => "ARRAY",

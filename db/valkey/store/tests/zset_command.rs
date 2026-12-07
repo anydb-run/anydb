@@ -9,7 +9,8 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, SetCfg, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg,
-  ZItem, ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+  ZAddOutcome, ZItem, ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key,
+  version_end,
 };
 
 thread_local! {
@@ -340,6 +341,23 @@ fn wrong_type_is_rejected_on_every_command() {
     Err(Error::WrongType)
   ));
   assert!(matches!(
+    block_on(f.store.zadd(b"str", &[], ZAddCfg::default())),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.zpopmin(b"str", Some(0))),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.zpopmax(b"str", Some(0))),
+    Err(Error::WrongType)
+  ));
+  assert!(
+    block_on(f.store.zpopmin(b"absent", Some(0)))
+      .unwrap()
+      .is_empty()
+  );
+  assert!(matches!(
     block_on(f.store.zscore(b"str", b"a")),
     Err(Error::WrongType)
   ));
@@ -390,4 +408,36 @@ fn del_queues_the_whole_version_for_lazy_gc() {
   assert_eq!(drain.task_cnt, 1);
   assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
   assert!(f.tag_pair_li(meta.version, SubTag::Data).is_empty());
+}
+
+#[test]
+fn zadd_xx_on_a_missing_key_writes_nothing() {
+  let f = fixture();
+  let xx = ZAddCfg {
+    xx: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(1.0, b"a")], xx)).unwrap();
+  assert_eq!(out, ZAddOutcome::default());
+  assert!(f.meta(b"z").is_none());
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 0);
+
+  let xx_ch = ZAddCfg {
+    xx: true,
+    ch: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(1.0, b"a")], xx_ch)).unwrap();
+  assert_eq!(out, ZAddOutcome::default());
+  assert!(f.meta(b"z").is_none());
+
+  let xx_incr = ZAddCfg {
+    xx: true,
+    incr: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(1.0, b"a")], xx_incr)).unwrap();
+  assert_eq!(out, ZAddOutcome::default());
+  assert_eq!(out.score, None);
+  assert!(f.meta(b"z").is_none());
 }

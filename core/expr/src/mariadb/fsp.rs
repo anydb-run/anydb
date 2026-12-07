@@ -19,14 +19,24 @@ pub const fn validate_fsp(fsp: u32) -> Result<u8> {
   }
 }
 
-/// Truncates a microsecond timestamp to `fsp` fractional digits.
+/// Rounds a microsecond timestamp to `fsp` fractional digits.
 ///
-/// Values are truncated toward zero, matching MariaDB's storage rounding when
-/// the extra digits are discarded.
-pub fn truncate_micros(timestamp_micro: i64, fsp: u8) -> Result<i64> {
+/// Sub-precision microseconds are rounded half away from zero, matching the
+/// rounding MariaDB applies when a value has more fractional digits than the
+/// `DATETIME(p)` / `TIMESTAMP(p)` column stores.
+pub fn round_micros(timestamp_micro: i64, fsp: u8) -> Result<i64> {
   let fsp = validate_fsp(u32::from(fsp))?;
+  if fsp == MAX_FSP {
+    return Ok(timestamp_micro);
+  }
   let unit = 10_i64.pow(u32::from(MAX_FSP - fsp));
-  Ok(timestamp_micro / unit * unit)
+  let half = unit / 2;
+  let rounded = if timestamp_micro >= 0 {
+    timestamp_micro.saturating_add(half) / unit * unit
+  } else {
+    timestamp_micro.saturating_sub(half) / unit * unit
+  };
+  Ok(rounded)
 }
 
 /// Splits a microsecond timestamp into whole seconds and its fractional part.

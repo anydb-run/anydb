@@ -126,11 +126,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   async fn zset_pop(&self, key: &[u8], count: Option<i64>, max: bool) -> Result<Vec<ZItem>> {
-    let cnt = match count.unwrap_or(1) {
-      value if value < 0 => return Err(Error::BadCount),
-      0 => return Ok(Vec::new()),
-      value => usize::try_from(value).unwrap_or(usize::MAX),
-    };
+    let raw_cnt = count.unwrap_or(1);
+    if raw_cnt < 0 {
+      return Err(Error::BadCount);
+    }
+    let cnt = usize::try_from(raw_cnt).unwrap_or(usize::MAX);
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -138,6 +138,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
+    if cnt == 0 {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(Vec::new());
+    }
     let (popped_li, kept_li) = if zset_is_inline(&meta) {
       let mut item_li = self.zset_item_li(&view, &meta).await?;
       zset_item_sort(&mut item_li);
@@ -185,10 +189,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     view: &View<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
-    bounds: (ZScoreBound, ZScoreBound),
+    bound: (ZScoreBound, ZScoreBound),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
-    let (min, max) = bounds;
+    let (min, max) = bound;
     let item_li = self.zset_item_li(view, meta).await?;
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li
@@ -209,10 +213,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     view: &View<'_, B>,
     key: &[u8],
     meta: &ValkeyMeta,
-    bounds: (&ZLexBound, &ZLexBound),
+    bound: (&ZLexBound, &ZLexBound),
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
-    let (min, max) = bounds;
+    let (min, max) = bound;
     let item_li = self.zset_item_li(view, meta).await?;
     let total = item_li.len();
     let kept: Vec<ZItem> = item_li

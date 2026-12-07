@@ -139,12 +139,12 @@ pub const fn normalize_year(raw: i32) -> Option<i32> {
 /// the four-digit zero year.
 pub fn normalize_year_text(raw: &str) -> Option<i32> {
   let text = raw.trim();
-  let digits = text.strip_prefix('+').unwrap_or(text);
-  if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+  let digit_str = text.strip_prefix('+').unwrap_or(text);
+  if digit_str.is_empty() || !digit_str.bytes().all(|byte| byte.is_ascii_digit()) {
     return None;
   }
-  let value: i32 = digits.parse().ok()?;
-  match digits.len() {
+  let value: i32 = digit_str.parse().ok()?;
+  match digit_str.len() {
     1 | 2 => {
       if value == 0 {
         Some(2000)
@@ -152,7 +152,9 @@ pub fn normalize_year_text(raw: &str) -> Option<i32> {
         normalize_year(value)
       }
     }
-    4 => normalize_year(value),
+    // Only the literal zero year and an in-range four-digit year are stored
+    // verbatim; the two-digit pivot must not reinterpret `0001..=0099`.
+    4 => (value == 0 || (MIN_YEAR..=MAX_YEAR).contains(&value)).then_some(value),
     _ => None,
   }
 }

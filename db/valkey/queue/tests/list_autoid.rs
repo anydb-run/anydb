@@ -30,6 +30,33 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
+fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+  let mut a = pin!(a);
+  let mut b = pin!(b);
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut a_out = None;
+  let mut b_out = None;
+  loop {
+    if a_out.is_none()
+      && let Poll::Ready(value) = a.as_mut().poll(&mut cx)
+    {
+      a_out = Some(value);
+    }
+    if b_out.is_none()
+      && let Poll::Ready(value) = b.as_mut().poll(&mut cx)
+    {
+      b_out = Some(value);
+    }
+    match (a_out, b_out) {
+      (Some(a_value), Some(b_value)) => return (a_value, b_value),
+      (a_value, b_value) => {
+        a_out = a_value;
+        b_out = b_value;
+      }
+    }
+  }
+}
+
 fn tenant() -> TenantId {
   TenantId::new(1)
 }
@@ -180,4 +207,62 @@ fn autoid_mode_survives_random_access_rewrites() {
   let meta = meta_of(&cluster, &keyspace, b"q").unwrap();
   assert_eq!(meta.encoding_tag(), 2);
   assert_eq!(block_on(queue.llen(b"q")).unwrap(), 100);
+}
+
+#[test]
+fn two_engines_reserve_disjoint_autoid_windows() {
+  let cfg = QueueCfg {
+    autoid_promote_append_cnt: 2,
+    ..QueueCfg::default()
+  };
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let first = ValkeyQueue::new(
+    MockTiKvClient::new(cluster.clone(), codec.clone()),
+    keyspace.clone(),
+    tenant(),
+    db(),
+    cfg.clone(),
+  )
+  .unwrap()
+  .with_clock(now_ms);
+  let second = ValkeyQueue::new(
+    MockTiKvClient::new(cluster.clone(), codec),
+    keyspace.clone(),
+    tenant(),
+    db(),
+    cfg,
+  )
+  .unwrap()
+  .with_clock(now_ms);
+
+  let seed_li: Vec<Vec<u8>> = (0..70).map(item).collect();
+  block_on(first.rpush(b"q", &seed_li)).unwrap();
+  block_on(first.rpush(b"q", &seed_li)).unwrap();
+  assert_eq!(
+    meta_of(&cluster, &keyspace, b"q").unwrap().encoding_tag(),
+    2
+  );
+
+  let first_li: Vec<Vec<u8>> = (0..70).map(|idx| format!("a{idx}").into_bytes()).collect();
+  let second_li: Vec<Vec<u8>> = (0..70).map(|idx| format!("b{idx}").into_bytes()).collect();
+  let (first_len, second_len) = join2(first.rpush(b"q", &first_li), second.rpush(b"q", &second_li));
+  first_len.unwrap();
+  second_len.unwrap();
+
+  let meta = meta_of(&cluster, &keyspace, b"q").unwrap();
+  assert_eq!(meta.encoding_tag(), 2);
+  assert_eq!(shard_sum(&cluster, &keyspace, meta.version), 280);
+  assert_eq!(block_on(first.llen(b"q")).unwrap(), 280);
+  let all = block_on(second.lrange(b"q", 0, -1)).unwrap();
+  assert_eq!(all.len(), 280);
+  assert_eq!(
+    all.iter().filter(|item| item.as_slice() == b"a0").count(),
+    1
+  );
+  assert_eq!(
+    all.iter().filter(|item| item.as_slice() == b"b0").count(),
+    1
+  );
 }

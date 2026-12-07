@@ -26,11 +26,6 @@ pub(crate) const LIST_ENC_AUTOID: u8 = 2;
 /// Length mode of a list whose length lives in the 64 counter shards.
 pub(crate) const LIST_LEN_MODE_SHARDED: u8 = 1;
 
-/// Encoding tag of a sorted set stored inline in its metadata row.
-pub(crate) const ZSET_ENC_INLINE: u8 = 0;
-/// Encoding tag of a sorted set stored in versioned member and index rows.
-pub(crate) const ZSET_ENC_EXTERNAL: u8 = 1;
-
 /// Runtime tunables of the queue subsystem on one worker core.
 #[derive(Debug, Clone)]
 pub struct QueueCfg {

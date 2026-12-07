@@ -60,10 +60,47 @@ fn boolean_mode_supports_phrases_and_prefixes() -> Result<()> {
 }
 
 #[test]
+fn boolean_mode_propagates_group_modifiers() -> Result<()> {
+  assert!(score("pear apple", "+pear +(apple banana)", MODE_BOOLEAN)? > 0.0);
+  assert!(score("pear banana", "+pear +(apple banana)", MODE_BOOLEAN)? > 0.0);
+  assert_eq!(
+    score("pear kiwi", "+pear +(apple banana)", MODE_BOOLEAN)?,
+    0.0
+  );
+  assert_eq!(score("apple pie", "-(apple banana)", MODE_BOOLEAN)?, 0.0);
+  assert_eq!(score("banana bread", "-(apple banana)", MODE_BOOLEAN)?, 0.0);
+  assert!(score("pear pie", "pear -(apple banana)", MODE_BOOLEAN)? > 0.0);
+  assert_eq!(
+    score("pear apple", "pear -(apple banana)", MODE_BOOLEAN)?,
+    0.0
+  );
+  Ok(())
+}
+
+#[test]
+fn boolean_mode_keeps_prefixes_after_stripping_punctuation() -> Result<()> {
+  assert!(score("running fox", "run*,", MODE_BOOLEAN)? > 0.0);
+  assert_eq!(score("walking fox", "run*,", MODE_BOOLEAN)?, 0.0);
+  Ok(())
+}
+
+#[test]
 fn natural_language_mode_matches_plain_query_terms() -> Result<()> {
   assert!(score("the quick brown fox", "quick fox", MODE_NATURAL)? > 0.0);
   assert_eq!(score("slow turtle", "quick fox", MODE_NATURAL)?, 0.0);
   assert!(score("quick response", "quick", MODE_EXPANSION)? > 0.0);
+  Ok(())
+}
+
+#[test]
+fn natural_language_mode_scores_any_matching_token() -> Result<()> {
+  let one_token = score("quick turtle", "quick fox", MODE_NATURAL)?;
+  assert!(one_token > 0.0);
+  let both_tokens = score("quick fox", "quick fox", MODE_NATURAL)?;
+  assert!(
+    both_tokens > one_token,
+    "{both_tokens} should outrank {one_token}"
+  );
   Ok(())
 }
 

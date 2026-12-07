@@ -69,6 +69,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if item_li.is_empty() {
       return self.auto_len(ctx, meta).await;
     }
+    let meta_key = self.meta_key_of(key);
+    if !ctx.mutation_li.iter().any(|entry| entry.key == meta_key) {
+      // A shared lock lets concurrent appends commit together while an empty
+      // pop deleting the metadata row still conflicts with every in-flight
+      // append instead of dropping chunks of a replaced version.
+      ctx.mutation_li.push(MutationEntry::shared_lock(&meta_key));
+    }
     let width = usize::try_from(self.chunk()).map_err(|_| Error::CorruptList)?;
     let group_cnt = item_li.len().div_ceil(width);
     let queue_seq = u64::from_be_bytes(key_hash8(key));
@@ -209,6 +216,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self
       .auto_push_txn(ctx, key, &meta, ListSide::Right, item_li)
       .await?;
+    self.forget_append(key);
     Ok(())
   }
 

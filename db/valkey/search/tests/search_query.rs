@@ -217,6 +217,44 @@ fn supports_bm25_and_tfidf_scoring() {
 }
 
 #[test]
+fn scores_prefix_terms_consistently() {
+  let mut engine = engine();
+  let mut schema = IndexSchema::new("prefix", TsConfig::Auto).unwrap();
+  schema.add_text("title", 1.0).unwrap();
+  engine.create_index(schema).unwrap();
+  engine
+    .add_document(
+      "prefix",
+      Document::new(1, "doc:1").text("title", "running theme"),
+    )
+    .unwrap();
+  for raw in ["running*", "THE*"] {
+    let reply = engine
+      .ft_search("prefix", raw, &["WITHSCORES"], &ParamBag::new())
+      .unwrap();
+    assert_eq!(reply.total, 1, "prefix should match one document: {raw}");
+    let score = reply.hit_li[0].score;
+    assert!(score.is_finite(), "score should be finite: {raw}");
+    assert!(score > 0.0, "score should be positive: {raw}");
+  }
+}
+
+#[test]
+fn return_zero_projects_no_fields() {
+  let engine = corpus();
+  let reply = engine
+    .ft_search(
+      "idx",
+      "hello",
+      &["RETURN", "0", "LIMIT", "0", "1"],
+      &ParamBag::new(),
+    )
+    .unwrap();
+  assert_eq!(reply.hit_li.len(), 1);
+  assert!(reply.hit_li[0].field_li.is_empty());
+}
+
+#[test]
 fn tokenizes_multilingual_documents() {
   let mut engine = engine();
   let mut schema = IndexSchema::new("zh", TsConfig::Chinese).unwrap();

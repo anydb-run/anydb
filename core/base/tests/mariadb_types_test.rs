@@ -99,7 +99,9 @@ fn year_normalization_covers_two_digit_four_digit_and_zero_year() {
   ] {
     assert_eq!(normalize_year_text(raw), Some(expected), "text {raw}");
   }
-  for raw in ["", "  ", "19x1", "100", "1900", "2156", "10000"] {
+  for raw in [
+    "", "  ", "19x1", "100", "0001", "0099", "1900", "2156", "10000",
+  ] {
     assert_eq!(normalize_year_text(raw), None, "text {raw}");
   }
 }

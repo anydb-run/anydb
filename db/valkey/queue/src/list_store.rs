@@ -14,12 +14,15 @@ use crate::{
     chunk_start_of, list_chunk_key,
   },
   chunk::{
-    ListChunk, decode_inline_items, decode_list_chunk, encode_inline_items, encode_list_chunk,
+    ListChunk, decode_inline_item_li, decode_list_chunk, encode_inline_item_li, encode_list_chunk,
   },
   engine::{TxnCtx, ValkeyQueue, View},
   error::{Error, Result},
   list::{ListPop, ListSide, head_tail, inline_fits, list_check, set_head_tail},
 };
+
+/// Largest number of keys whose append count stays resident.
+pub(crate) const MAX_APPEND_TRACK_KEY: usize = 1 << 14;
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Loads one list metadata row and drops it when it already expired.
@@ -44,10 +47,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     meta: &ValkeyMeta,
   ) -> Result<usize> {
     match meta.encoding_tag() {
-      LIST_ENC_INLINE => Ok(decode_inline_items(&meta.ext_header)?.len()),
+      LIST_ENC_INLINE => Ok(decode_inline_item_li(&meta.ext_header)?.len()),
       LIST_ENC_CHUNKED => {
         let (head, tail) = head_tail(meta)?;
-        usize::try_from(tail - head).map_err(|_| Error::CorruptList)
+        let span = tail.checked_sub(head).ok_or(Error::CorruptList)?;
+        usize::try_from(span).map_err(|_| Error::CorruptList)
       }
       LIST_ENC_AUTOID => self.auto_len(ctx, meta).await,
       _ => Err(Error::CorruptList),
@@ -61,7 +65,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     meta: &ValkeyMeta,
   ) -> Result<Vec<Vec<u8>>> {
     match meta.encoding_tag() {
-      LIST_ENC_INLINE => decode_inline_items(&meta.ext_header),
+      LIST_ENC_INLINE => decode_inline_item_li(&meta.ext_header),
       LIST_ENC_CHUNKED => {
         let (head, tail) = head_tail(meta)?;
         self.list_read_range_i64(ctx, meta, head, tail).await
@@ -81,7 +85,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   ) -> Result<Vec<Vec<u8>>> {
     match meta.encoding_tag() {
       LIST_ENC_INLINE => {
-        let item_li = decode_inline_items(&meta.ext_header)?;
+        let item_li = decode_inline_item_li(&meta.ext_header)?;
         Ok(item_li.get(begin..end).ok_or(Error::BadIndex)?.to_vec())
       }
       LIST_ENC_CHUNKED => {
@@ -110,7 +114,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     index: usize,
   ) -> Result<Option<Vec<u8>>> {
     match meta.encoding_tag() {
-      LIST_ENC_INLINE => Ok(decode_inline_items(&meta.ext_header)?.get(index).cloned()),
+      LIST_ENC_INLINE => Ok(decode_inline_item_li(&meta.ext_header)?.get(index).cloned()),
       LIST_ENC_CHUNKED => {
         let (head, _tail) = head_tail(meta)?;
         let pos = head
@@ -134,7 +138,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   ) -> Result<()> {
     match meta.encoding_tag() {
       LIST_ENC_INLINE => {
-        let mut item_li = decode_inline_items(&meta.ext_header)?;
+        let mut item_li = decode_inline_item_li(&meta.ext_header)?;
         let slot = item_li.get_mut(index).ok_or(Error::BadIndex)?;
         *slot = value.to_vec();
         let mut next = meta.clone();
@@ -142,7 +146,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         next.encoding = LIST_ENC_INLINE;
         next.len_mode = 0;
         next.exact_len = i64::try_from(item_li.len()).map_err(|_| Error::BadCount)?;
-        next.ext_header = encode_inline_items(&item_li)?;
+        next.ext_header = encode_inline_item_li(&item_li)?;
         self.push_meta(key, &next, ctx.mutation_li)
       }
       LIST_ENC_CHUNKED => {
@@ -212,7 +216,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let expire_at_ms = old.map_or(0, |meta| meta.expire_at_ms);
     let chunk = self.chunk();
     if inline_fits(item_li, self.cfg.inline_max_bytes, chunk) {
-      let ext_header = encode_inline_items(item_li)?;
+      let ext_header = encode_inline_item_li(item_li)?;
       let same_version = old.is_some_and(|meta| meta.encoding_tag() == LIST_ENC_INLINE);
       if same_version {
         let mut next = old.ok_or(Error::CorruptList)?.clone();
@@ -246,7 +250,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       0,
       i64::try_from(len).map_err(|_| Error::BadCount)?,
     );
-    self.write_all_chunks(ctx, version, item_li)?;
+    self.write_chunk_li(ctx, version, item_li)?;
     self.push_meta(key, &meta, ctx.mutation_li)?;
     if let Some(old) = old {
       self.push_gc(old, ctx.mutation_li)?;
@@ -348,7 +352,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     item_li: &[Vec<u8>],
   ) -> Result<usize> {
     if meta.encoding_tag() == LIST_ENC_INLINE {
-      let merged_item_li = ordered_push(decode_inline_items(&meta.ext_header)?, side, item_li);
+      let merged_item_li = ordered_push(decode_inline_item_li(&meta.ext_header)?, side, item_li);
       return self
         .list_store_txn(ctx, key, Some(meta), &merged_item_li)
         .await;
@@ -375,21 +379,22 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     match side {
       ListSide::Right => {
         self
-          .list_rpush_chunks(ctx, meta.version, tail, item_li)
+          .list_rpush_chunk_li(ctx, meta.version, tail, item_li)
           .await?;
       }
       ListSide::Left => {
         self
-          .list_lpush_chunks(ctx, meta.version, head, item_li)
+          .list_lpush_chunk_li(ctx, meta.version, head, item_li)
           .await?;
       }
     }
+    let span = new_tail.checked_sub(new_head).ok_or(Error::BadCount)?;
     let mut next = meta.clone();
     next.kind = ValkeyType::List;
-    next.exact_len = new_tail - new_head;
+    next.exact_len = span;
     set_head_tail(&mut next, new_head, new_tail);
     self.push_meta(key, &next, ctx.mutation_li)?;
-    Ok(usize::try_from(new_tail - new_head).unwrap_or(usize::MAX))
+    Ok(usize::try_from(span).unwrap_or(usize::MAX))
   }
 
   /// Removes up to `count` elements from one side.
@@ -413,7 +418,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let take = usize::try_from(count).unwrap_or(usize::MAX);
     let out = match meta.encoding_tag() {
       LIST_ENC_INLINE => {
-        let mut rest_item_li = decode_inline_items(&meta.ext_header)?;
+        let mut rest_item_li = decode_inline_item_li(&meta.ext_header)?;
         let take = take.min(rest_item_li.len());
         let out = if side.is_left() {
           rest_item_li.drain(..take).collect()
@@ -428,7 +433,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         } else {
           let mut next = meta.clone();
           next.exact_len = i64::try_from(rest_item_li.len()).map_err(|_| Error::BadCount)?;
-          next.ext_header = encode_inline_items(&rest_item_li)?;
+          next.ext_header = encode_inline_item_li(&rest_item_li)?;
           self.push_meta(key, &next, ctx.mutation_li)?;
         }
         out
@@ -521,8 +526,9 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     if head >= tail {
       self.push_drop(key, meta, ctx.mutation_li)?;
     } else {
+      let span = tail.checked_sub(head).ok_or(Error::CorruptList)?;
       let mut next = meta.clone();
-      next.exact_len = tail - head;
+      next.exact_len = span;
       set_head_tail(&mut next, head, tail);
       self.push_meta(key, &next, ctx.mutation_li)?;
     }
@@ -593,7 +599,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(off.and_then(|off| chunk.item_li.get(off).cloned()))
   }
 
-  async fn list_rpush_chunks(
+  async fn list_rpush_chunk_li(
     &self,
     ctx: &mut TxnCtx<'_, '_, B>,
     version: u64,
@@ -629,7 +635,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(())
   }
 
-  async fn list_lpush_chunks(
+  async fn list_lpush_chunk_li(
     &self,
     ctx: &mut TxnCtx<'_, '_, B>,
     version: u64,
@@ -717,7 +723,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 
-  fn write_all_chunks(
+  fn write_chunk_li(
     &self,
     ctx: &mut TxnCtx<'_, '_, B>,
     version: u64,
@@ -739,9 +745,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   pub(crate) fn tick_append(&self, key: &[u8]) -> u64 {
     let hash = key_hash8(key);
     let mut map = self.append_cnt.borrow_mut();
+    if !map.contains_key(&hash)
+      && map.len() >= MAX_APPEND_TRACK_KEY
+      && let Some(victim) = map.keys().next().copied()
+    {
+      map.remove(&victim);
+    }
     let cnt = map.entry(hash).or_insert(0);
     *cnt = cnt.saturating_add(1);
     *cnt
+  }
+
+  /// Drops the append counter of one key once its container is gone.
+  pub(crate) fn forget_append(&self, key: &[u8]) {
+    self.append_cnt.borrow_mut().remove(&key_hash8(key));
   }
 }
 

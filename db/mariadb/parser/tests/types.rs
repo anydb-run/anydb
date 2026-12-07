@@ -2,7 +2,7 @@
 
 mod common;
 
-use anydb_base::SqlType;
+use anydb_base::{MariaDbInt, SqlType};
 use anydb_mariadb_parser::MariaDbParser;
 use anydb_sql_ir::{DdlAction, IrStmt, SqlParserSpi, TableDef, TypeMod};
 
@@ -53,9 +53,16 @@ fn temporal_fractional_precision_and_vector_dimension_are_modelled() {
 
 #[test]
 fn mediumint_unsigned_and_year_keep_their_ranges() {
-  let def = table_def("CREATE TABLE t (a MEDIUMINT UNSIGNED, b YEAR)");
-  assert_eq!(def.column_li[0].type_name.sql_type, SqlType::Uint4);
-  assert_eq!(def.column_li[1].type_name.sql_type, SqlType::Year);
+  let def = table_def("CREATE TABLE t (a MEDIUMINT, b MEDIUMINT UNSIGNED, c YEAR)");
+  let medium = &def.column_li[0].type_name;
+  assert_eq!(medium.sql_type, SqlType::Int4);
+  let name = medium.name.as_ref().expect("mediumint name");
+  assert_eq!(
+    MariaDbInt::from_name(name.as_str()),
+    Some(MariaDbInt::Medium)
+  );
+  assert_eq!(def.column_li[1].type_name.sql_type, SqlType::Uint4);
+  assert_eq!(def.column_li[2].type_name.sql_type, SqlType::Year);
 }
 
 #[test]
@@ -79,4 +86,10 @@ fn invalid_precision_dimension_and_member_lists_are_rejected() {
     member_li.push_str(&format!("'m{index}'"));
   }
   parse_err(&format!("CREATE TABLE t (a SET({member_li}))"));
+}
+
+#[test]
+fn case_insensitive_duplicate_members_are_rejected() {
+  parse_err("CREATE TABLE t (a ENUM('red','RED'))");
+  parse_err("CREATE TABLE t (a SET('a','A'))");
 }

@@ -70,8 +70,9 @@ pub struct SearchOption {
   pub sort_by: Option<SortSpec>,
   /// Result window.
   pub limit: Limit,
-  /// Returned fields; empty means every stored field.
-  pub return_li: Vec<ReturnSpec>,
+  /// Explicit `RETURN` selection; `None` means every stored field and
+  /// `Some(Vec::new())` (`RETURN 0`) means no fields.
+  pub return_li: Option<Vec<ReturnSpec>>,
   /// Suppress stored field content.
   pub no_content: bool,
   /// Append the relevance score.
@@ -85,7 +86,7 @@ impl Default for SearchOption {
     Self {
       sort_by: None,
       limit: Limit::default(),
-      return_li: Vec::new(),
+      return_li: None,
       no_content: false,
       with_score: false,
       scoring: ScoringMode::Bm25,
@@ -140,37 +141,38 @@ impl SearchOption {
   }
 
   fn parse_return(&mut self, arg_li: &[&str], pos: &mut usize) -> Result<()> {
+    let mut item_li = Vec::new();
     if let Some(raw) = arg_li.get(*pos)
       && let Ok(cnt) = raw.parse::<usize>()
     {
       *pos += 1;
       for _ in 0..cnt {
-        self.push_return(arg_li, pos)?;
+        item_li.push(parse_return_spec(arg_li, pos)?);
       }
-      return Ok(());
+    } else {
+      while *pos < arg_li.len() && !is_option(arg_li[*pos]) {
+        item_li.push(parse_return_spec(arg_li, pos)?);
+      }
     }
-    while *pos < arg_li.len() && !is_option(arg_li[*pos]) {
-      self.push_return(arg_li, pos)?;
-    }
+    self.return_li.get_or_insert_with(Vec::new).extend(item_li);
     Ok(())
   }
+}
 
-  fn push_return(&mut self, arg_li: &[&str], pos: &mut usize) -> Result<()> {
-    let field = next_arg(arg_li, pos, "RETURN field")?;
-    let mut alias = Box::from(field);
-    if arg_li
-      .get(*pos)
-      .is_some_and(|value| value.eq_ignore_ascii_case("AS"))
-    {
-      *pos += 1;
-      alias = Box::from(next_arg(arg_li, pos, "RETURN alias")?);
-    }
-    self.return_li.push(ReturnSpec {
-      field: Box::from(field),
-      alias,
-    });
-    Ok(())
+fn parse_return_spec(arg_li: &[&str], pos: &mut usize) -> Result<ReturnSpec> {
+  let field = next_arg(arg_li, pos, "RETURN field")?;
+  let mut alias = Box::from(field);
+  if arg_li
+    .get(*pos)
+    .is_some_and(|value| value.eq_ignore_ascii_case("AS"))
+  {
+    *pos += 1;
+    alias = Box::from(next_arg(arg_li, pos, "RETURN alias")?);
   }
+  Ok(ReturnSpec {
+    field: Box::from(field),
+    alias,
+  })
 }
 
 /// One returned hit.
@@ -531,23 +533,26 @@ fn build_hit(
   let doc = index.doc_map.get(&doc_id)?;
   let mut field_li = Vec::new();
   if !opt.no_content {
-    if opt.return_li.is_empty() {
-      for (name, value) in &doc.field_map {
-        field_li.push((name.clone(), value.clone()));
+    match &opt.return_li {
+      None => {
+        for (name, value) in &doc.field_map {
+          field_li.push((name.clone(), value.clone()));
+        }
       }
-    } else {
-      for spec in &opt.return_li {
-        if let Some(value) = doc.field_map.get(&spec.field) {
-          field_li.push((spec.alias.clone(), value.clone()));
+      Some(return_li) => {
+        for spec in return_li {
+          if let Some(value) = doc.field_map.get(&spec.field) {
+            field_li.push((spec.alias.clone(), value.clone()));
+          }
         }
       }
     }
     if let Some(alias) = knn_alias
-      && (opt.return_li.is_empty()
-        || opt
-          .return_li
+      && opt.return_li.as_ref().is_none_or(|return_li| {
+        return_li
           .iter()
-          .any(|spec| spec.field.as_ref() == alias || spec.alias.as_ref() == alias))
+          .any(|spec| spec.field.as_ref() == alias || spec.alias.as_ref() == alias)
+      })
     {
       field_li.push((Box::from(alias), FieldValue::Number(score)));
     }

@@ -27,28 +27,30 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub async fn zadd(&self, key: &[u8], item_li: &[ZItem], cfg: ZAddCfg) -> Result<ZAddOutcome> {
     zset_add_cfg_check(cfg, item_li.len())?;
     let item_li = zset_item_last(item_li)?;
-    if item_li.is_empty() {
-      return Ok(ZAddOutcome::default());
-    }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.zset_load_view(&view, key, &mut mutation_li).await?;
-    let outcome = match meta.as_ref() {
-      None => {
-        self
-          .zset_add_new(key, &item_li, cfg, &mut mutation_li)
-          .await?
-      }
-      Some(meta) if zset_is_inline(meta) => {
-        self
-          .zset_add_inline(key, meta, &item_li, cfg, &mut mutation_li)
-          .await?
-      }
-      Some(meta) => {
-        self
-          .zset_add_external(&view, key, meta, (&item_li, cfg), &mut mutation_li)
-          .await?
+    let outcome = if item_li.is_empty() {
+      ZAddOutcome::default()
+    } else {
+      match meta.as_ref() {
+        None if cfg.xx => ZAddOutcome::default(),
+        None => {
+          self
+            .zset_add_new(key, &item_li, cfg, &mut mutation_li)
+            .await?
+        }
+        Some(meta) if zset_is_inline(meta) => {
+          self
+            .zset_add_inline(key, meta, &item_li, cfg, &mut mutation_li)
+            .await?
+        }
+        Some(meta) => {
+          self
+            .zset_add_external(&view, key, meta, (&item_li, cfg), &mut mutation_li)
+            .await?
+        }
       }
     };
     self.finish_txn(txn, mutation_li).await?;
@@ -282,6 +284,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         incr_score = Some(next);
       }
     }
+    if added > 0 || changed > 0 {
+      self.zset_share_meta(key, meta, mutation_li);
+    }
     let remain = if delta_by_slot.is_empty() {
       0
     } else {
@@ -352,6 +357,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       removed += 1;
     }
     if removed > 0 {
+      self.zset_share_meta(key, meta, mutation_li);
       let remain = self
         .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
         .await?;
@@ -362,6 +368,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     Ok(removed)
+  }
+
+  /// Shares the metadata row when external rows change without rewriting it.
+  ///
+  /// A concurrent lazy materialization rewrites `meta_key` exclusively. The
+  /// shared lock makes the two conflict under snapshot isolation, while
+  /// concurrent writers of external rows still coexist. Once the tree exists
+  /// the deltas themselves are the conflict surface, so no lock is needed.
+  fn zset_share_meta(&self, key: &[u8], meta: &ValkeyMeta, mutation_li: &mut Vec<MutationEntry>) {
+    if !meta.bct_enabled() {
+      mutation_li.push(MutationEntry::shared_lock(&self.meta_key_of(key)));
+    }
   }
 }
 

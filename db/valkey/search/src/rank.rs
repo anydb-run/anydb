@@ -1,6 +1,6 @@
 //! BM25 and TF-IDF scoring over the resident posting statistics.
 
-use anydb_fts_core::to_tsvector;
+use anydb_fts_core::{TsQuery, to_tsvector};
 
 use crate::{
   error::Result,
@@ -103,7 +103,7 @@ fn leaf_score(
         }
       }
       TextKind::Prefix(prefix) => {
-        let prefix = prefix_term(index, prefix);
+        let prefix = prefix_term(prefix);
         let (doc_freq, term_freq) = text_field.prefix_freq(&prefix, doc_id);
         if term_freq > 0 && doc_freq > 0 {
           total += term_score(mode, doc_cnt, doc_freq, term_freq, doc_len, avg_len)
@@ -123,11 +123,14 @@ fn average_len(field: &TextFieldIndex) -> f64 {
   (total as f64) / (field.doc_len_map.len() as f64)
 }
 
-fn prefix_term(index: &SearchIndex, prefix: &str) -> Box<str> {
-  to_tsvector(prefix, index.schema().tokenizer)
-    .lexeme_li()
-    .first()
-    .map_or_else(|| Box::from(prefix), |lexeme| Box::from(lexeme.text()))
+/// Normalizes a prefix exactly as the query filter does: lowercase the
+/// surface without stemming or stop-word removal, so ranking aggregates the
+/// same posting entries that selected the document.
+fn prefix_term(prefix: &str) -> Box<str> {
+  match TsQuery::prefix(prefix) {
+    TsQuery::Prefix(normalized) => normalized,
+    _ => Box::from(prefix),
+  }
 }
 
 fn text_term_li(index: &SearchIndex, text: &str) -> Vec<Box<str>> {

@@ -9,7 +9,9 @@ use std::time::Duration;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
-use anydb_valkey_store::{ValkeyKeyspace, decode_meta, meta_key};
+use anydb_valkey_store::{
+  ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, decode_meta, meta_key,
+};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -108,6 +110,24 @@ fn v(text: &str) -> Vec<u8> {
 
 fn pair(score: f64, member: &str) -> (f64, Vec<u8>) {
   (score, v(member))
+}
+
+fn item(score: f64, member: &str) -> ZItem {
+  ZItem::new(score, v(member))
+}
+
+fn store_for(cluster: &MockCluster, keyspace: &ValkeyKeyspace) -> ValkeyStore<MockTiKvClient> {
+  let codec = cluster.codec("anydb").unwrap();
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms)
+}
+
+fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
+  decode_meta(&raw).unwrap()
 }
 
 #[test]
@@ -238,4 +258,128 @@ fn bzmpop_waits_and_expires() {
   let timeout =
     block_on(queue.bzpopmax(&[b"empty".to_vec()], Some(Duration::from_millis(5)))).unwrap();
   assert!(timeout.is_none());
+}
+
+#[test]
+fn inline_store_rows_pop_through_the_queue() {
+  let (queue, cluster, keyspace) = setup();
+  let store = store_for(&cluster, &keyspace);
+  let item_li = [item(1.0, "a"), item(2.0, "b"), item(3.0, "c")];
+  assert_eq!(
+    block_on(store.zadd(b"z", &item_li, ZAddCfg::default()))
+      .unwrap()
+      .added,
+    3
+  );
+  assert_eq!(block_on(queue.zcard(b"z")).unwrap(), 3);
+  assert_eq!(
+    block_on(queue.zpopmin(b"z", 1)).unwrap(),
+    vec![pair(1.0, "a")]
+  );
+  assert_eq!(
+    block_on(queue.zpopmax(b"z", 1)).unwrap(),
+    vec![pair(3.0, "c")]
+  );
+  assert_eq!(block_on(queue.zcard(b"z")).unwrap(), 1);
+  assert_eq!(block_on(store.zscore(b"z", b"b")).unwrap(), Some(2.0));
+  assert_eq!(
+    block_on(store.zrank(b"z", b"b"))
+      .unwrap()
+      .map(|rank| rank.rank),
+    Some(0)
+  );
+}
+
+#[test]
+fn external_store_rows_pop_through_the_queue() {
+  let (queue, cluster, keyspace) = setup();
+  let store = store_for(&cluster, &keyspace);
+  let item_li: Vec<ZItem> = (0..100)
+    .map(|idx| item(f64::from(idx), &format!("m{idx}")))
+    .collect();
+  block_on(store.zadd(b"z", &item_li, ZAddCfg::default())).unwrap();
+  assert_eq!(meta_of(&cluster, &keyspace, b"z").encoding_tag(), 1);
+
+  assert_eq!(
+    block_on(queue.zpopmin(b"z", 2)).unwrap(),
+    vec![pair(0.0, "m0"), pair(1.0, "m1")]
+  );
+  assert_eq!(
+    block_on(queue.zpopmax(b"z", 2)).unwrap(),
+    vec![pair(99.0, "m99"), pair(98.0, "m98")]
+  );
+  assert_eq!(block_on(queue.zcard(b"z")).unwrap(), 96);
+  assert_eq!(block_on(store.zscore(b"z", b"m50")).unwrap(), Some(50.0));
+  assert_eq!(
+    block_on(store.zrank(b"z", b"m50"))
+      .unwrap()
+      .map(|rank| rank.rank),
+    Some(48)
+  );
+}
+
+#[test]
+fn bct_store_rows_pop_through_the_queue() {
+  let (queue, cluster, keyspace) = setup();
+  let store = store_for(&cluster, &keyspace);
+  let item_li: Vec<ZItem> = (0..8_200)
+    .map(|idx| item(f64::from(idx), &format!("m{idx:05}")))
+    .collect();
+  block_on(store.zadd(b"z", &item_li, ZAddCfg::default())).unwrap();
+  assert!(block_on(store.zrank(b"z", b"m04000")).unwrap().is_some());
+  assert!(meta_of(&cluster, &keyspace, b"z").bct_enabled());
+
+  assert_eq!(
+    block_on(queue.zpopmin(b"z", 1)).unwrap(),
+    vec![pair(0.0, "m00000")]
+  );
+  assert_eq!(
+    block_on(queue.zpopmax(b"z", 1)).unwrap(),
+    vec![pair(8199.0, "m08199")]
+  );
+  assert_eq!(block_on(queue.zcard(b"z")).unwrap(), 8_198);
+  assert_eq!(
+    block_on(store.zscore(b"z", b"m04000")).unwrap(),
+    Some(4000.0)
+  );
+  assert_eq!(
+    block_on(store.zrank(b"z", b"m04000"))
+      .unwrap()
+      .map(|rank| rank.rank),
+    Some(3_999)
+  );
+}
+
+#[test]
+fn negative_zero_is_normalized_across_store_and_queue() {
+  let (queue, cluster, keyspace) = setup();
+  let store = store_for(&cluster, &keyspace);
+  block_on(store.zadd(b"z", &[item(-0.0, "z")], ZAddCfg::default())).unwrap();
+  let score = block_on(store.zscore(b"z", b"z")).unwrap().unwrap();
+  assert_eq!(score.to_bits(), 0.0_f64.to_bits());
+  let popped = block_on(queue.zpopmin(b"z", 1)).unwrap();
+  assert_eq!(popped, vec![pair(0.0, "z")]);
+  assert!(popped[0].0.is_sign_positive());
+}
+
+#[test]
+fn blocking_pops_read_store_rows() {
+  let (queue, cluster, keyspace) = setup();
+  let store = store_for(&cluster, &keyspace);
+  block_on(store.zadd(
+    b"z",
+    &[item(1.0, "low"), item(5.0, "high")],
+    ZAddCfg::default(),
+  ))
+  .unwrap();
+  let key_li = [b"z".to_vec()];
+  let pop = block_on(queue.bzpopmin(&key_li, Some(Duration::from_millis(50))))
+    .unwrap()
+    .unwrap();
+  assert_eq!(pop.pair_li, vec![pair(1.0, "low")]);
+  let pop = block_on(queue.bzmpop(&key_li, false, 1, Some(Duration::from_millis(50))))
+    .unwrap()
+    .unwrap();
+  assert_eq!(pop.pair_li, vec![pair(5.0, "high")]);
+  assert_eq!(block_on(store.zcard(b"z")).unwrap(), 0);
 }

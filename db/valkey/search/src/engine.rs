@@ -101,16 +101,16 @@ impl SearchEngine {
     Ok(())
   }
 
-  /// `FT.DROPINDEX` argument parser; an optional `DD` flag is accepted.
+  /// `FT.DROPINDEX` argument parser; an optional `DD` flag is accepted and
+  /// every other trailing argument is rejected.
   pub fn ft_dropindex(&mut self, arg_li: &[&str]) -> Result<()> {
-    let name = arg_li
-      .first()
-      .copied()
+    let (name, flag_li) = arg_li
+      .split_first()
       .ok_or_else(|| Error::InvalidArg(Box::from("missing index name")))?;
-    let delete_document = match arg_li.get(1) {
-      None => false,
-      Some(value) if value.eq_ignore_ascii_case("DD") => true,
-      Some(_) => return Err(Error::InvalidArg(Box::from("unknown FT.DROPINDEX flag"))),
+    let delete_document = match flag_li {
+      [] => false,
+      [flag] if flag.eq_ignore_ascii_case("DD") => true,
+      _ => return Err(Error::InvalidArg(Box::from("unknown FT.DROPINDEX flag"))),
     };
     self.drop_index(name, delete_document)
   }

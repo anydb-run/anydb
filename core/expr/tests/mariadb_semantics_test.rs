@@ -7,7 +7,7 @@ use anydb_expr::{
   mariadb::{
     arith::{MariaDbDifference, check_integer_range, integer_divide, unsigned_subtract},
     enum_set::{enum_index, enum_text, set_index_li, set_mask, set_text},
-    fsp::{split_micros, truncate_micros, validate_fsp},
+    fsp::{round_micros, split_micros, validate_fsp},
     json,
     vector::{parse_literal, to_text},
     year::{year, year_text},
@@ -67,6 +67,8 @@ fn integer_division_yields_decimal_instead_of_truncating() -> Result<()> {
 fn enum_and_set_round_trip_through_index_and_bitmask() -> Result<()> {
   let member_li = ["red", "green", "blue"];
   assert_eq!(enum_index(&member_li, "green")?, 2);
+  assert_eq!(enum_index(&member_li, "RED")?, 1);
+  assert_eq!(enum_index(&member_li, "Blue")?, 3);
   assert!(enum_index(&member_li, "pink").is_err());
   assert_eq!(enum_text(&member_li, 3)?, "blue");
   assert!(enum_text(&member_li, 0).is_err());
@@ -74,12 +76,32 @@ fn enum_and_set_round_trip_through_index_and_bitmask() -> Result<()> {
 
   let mask = set_mask(&member_li, "blue, red")?;
   assert_eq!(mask, 0b101);
+  assert_eq!(set_mask(&member_li, "RED,BLUE")?, 0b101);
   assert_eq!(set_mask(&member_li, "")?, 0);
   assert!(set_mask(&member_li, "pink").is_err());
   assert_eq!(set_text(&member_li, mask)?, "red,blue");
   assert_eq!(set_index_li(&member_li, mask)?, vec![1_u16, 3]);
   assert!(set_text(&member_li, 1 << 3).is_err());
+  assert!(set_index_li(&member_li, 1 << 3).is_err());
   Ok(())
+}
+
+#[test]
+fn enum_and_set_reject_case_insensitive_duplicate_members() {
+  assert!(enum_index(&["red", "RED"], "red").is_err());
+  assert!(enum_text(&["red", "RED"], 1).is_err());
+  assert!(set_mask(&["red", "RED"], "red").is_err());
+  assert!(set_text(&["red", "RED"], 0).is_err());
+  assert!(set_index_li(&["red", "RED"], 1).is_err());
+}
+
+#[test]
+fn set_rejects_more_than_64_members_at_runtime() {
+  let member_li: Vec<String> = (0..65).map(|index| format!("m{index}")).collect();
+  let ref_li: Vec<&str> = member_li.iter().map(String::as_str).collect();
+  assert!(set_mask(&ref_li, "m0").is_err());
+  assert!(set_text(&ref_li, 0).is_err());
+  assert!(set_index_li(&ref_li, 1).is_err());
 }
 
 #[test]
@@ -92,6 +114,12 @@ fn year_normalizes_two_digit_and_four_digit_inputs() {
   assert!(year(2156).is_err());
   assert_eq!(year_text("99").ok(), Some(1999));
   assert_eq!(year_text("0000").ok(), Some(0));
+  assert_eq!(year_text("1901").ok(), Some(1901));
+  assert_eq!(year_text("2155").ok(), Some(2155));
+  assert!(year_text("0001").is_err());
+  assert!(year_text("0099").is_err());
+  assert!(year_text("1900").is_err());
+  assert!(year_text("2156").is_err());
   assert!(year_text("19x1").is_err());
 }
 
@@ -101,8 +129,11 @@ fn fractional_seconds_precision_accepts_zero_to_six() {
     assert_eq!(validate_fsp(fsp).ok(), Some(fsp as u8));
   }
   assert!(validate_fsp(7).is_err());
-  assert_eq!(truncate_micros(1_234_567, 3).ok(), Some(1_234_000));
-  assert_eq!(truncate_micros(1_234_567, 0).ok(), Some(1_000_000));
+  assert_eq!(round_micros(1_234_567, 3).ok(), Some(1_235_000));
+  assert_eq!(round_micros(1_234_499, 3).ok(), Some(1_234_000));
+  assert_eq!(round_micros(1_234_500, 3).ok(), Some(1_235_000));
+  assert_eq!(round_micros(-1_234_500, 3).ok(), Some(-1_235_000));
+  assert_eq!(round_micros(1_234_567, 0).ok(), Some(1_000_000));
   assert_eq!(split_micros(1_234_567), (1, 234_567));
 }
 
@@ -112,6 +143,8 @@ fn vector_literals_reject_non_finite_and_unbracketed_input() -> Result<()> {
   assert_eq!(parse_literal("(3,4)")?, [3.0, 4.0]);
   assert!(parse_literal("[NaN]").is_err());
   assert!(parse_literal("[inf]").is_err());
+  assert!(parse_literal("[]").is_err());
+  assert!(parse_literal("()").is_err());
   assert!(parse_literal("1,2").is_err());
   assert_eq!(to_text(&[1.0, -2.5]), "[1.0,-2.5]");
   Ok(())
@@ -124,6 +157,10 @@ fn json_helpers_validate_type_and_unquote() -> Result<()> {
   assert_eq!(json::type_name(r#"{"a":1}"#)?, "OBJECT");
   assert_eq!(json::type_name("[1,2]")?, "ARRAY");
   assert_eq!(json::type_name("\"text\"")?, "STRING");
+  assert_eq!(json::type_name("42")?, "INTEGER");
+  assert_eq!(json::type_name("-7")?, "INTEGER");
+  assert_eq!(json::type_name("1.5")?, "DOUBLE");
+  assert_eq!(json::type_name("42.0")?, "DOUBLE");
   assert_eq!(json::unquote("\"a\\nb\"")?, "a\nb");
   assert_eq!(json::unquote("42")?, "42");
   assert!(json::unquote("{").is_err());
@@ -182,5 +219,46 @@ fn maria_db_vector_builtins_resolve_and_evaluate() -> Result<()> {
   let ir = ExprIr::new(&node_li, &[ExprId(0)]);
   let text = eval_row(&ir, ExprId(1), &ctx)?.into_owned();
   assert_eq!(text, OwnedDatum::Text("[3.0,4.0]".into()));
+  Ok(())
+}
+
+/// Evaluates one binary vector built-in over two vector columns.
+fn eval_vector_fn(id: FuncId, left: &[f32], right: &[f32]) -> Result<OwnedDatum> {
+  let col_li = [Datum::Vector(left), Datum::Vector(right)];
+  let ctx = EvalCtx::new(&col_li, &[]);
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall { id, arg_li: 0..2 },
+  ];
+  let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
+  Ok(eval_row(&ir, ExprId(2), &ctx)?.into_owned())
+}
+
+#[test]
+fn maria_db_vector_distances_handle_zero_norm_vectors() -> Result<()> {
+  assert_eq!(
+    eval_vector_fn(FuncId::VecDistanceCosine, &[1.0, 0.0], &[1.0, 0.0])?,
+    OwnedDatum::Float8(0.0)
+  );
+  assert_eq!(
+    eval_vector_fn(FuncId::VecDistanceCosine, &[0.0, 0.0], &[1.0, 0.0])?,
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval_vector_fn(FuncId::VecDistanceCosine, &[1.0, 0.0], &[0.0, 0.0])?,
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval_vector_fn(FuncId::VecDistanceEuclidean, &[0.0, 0.0], &[3.0, 4.0])?,
+    OwnedDatum::Float8(5.0)
+  );
+  // PostgreSQL keeps the raw cosine result, including `NaN`.
+  let OwnedDatum::Float8(pg_value) =
+    eval_vector_fn(FuncId::VecCosineDistance, &[0.0, 0.0], &[1.0, 0.0])?
+  else {
+    panic!("expected a float result");
+  };
+  assert!(pg_value.is_nan());
   Ok(())
 }

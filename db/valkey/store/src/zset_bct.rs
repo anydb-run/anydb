@@ -8,7 +8,7 @@
 //! spread over [`ZSET_BCT_SHARD_CNT`] member-hashed shards and folded lazily
 //! when a rank is read, which keeps a hot bucket from serializing on one row.
 
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::{KvClient, MutOp, MutationEntry};
 use ihash::HashMap;
 
 use crate::{
@@ -198,29 +198,64 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         );
       }
     }
-    if delta_by_row.is_empty() {
+    let entry_li: Vec<BucketDeltaEntry> = delta_by_row
+      .into_iter()
+      .filter(|(_, delta)| *delta != 0)
+      .collect();
+    if entry_li.is_empty() {
       return Ok(());
     }
-    let entry_li: Vec<BucketDeltaEntry> = delta_by_row.into_iter().collect();
-    let key_li: Vec<Vec<u8>> = entry_li
-      .iter()
-      .map(|((level, bucket, shard), _)| {
-        zset_bct_key(
-          self.tenant_id,
-          self.db_id,
-          meta.version,
-          *level,
-          *bucket,
-          *shard,
-        )
-      })
-      .collect();
-    let value_li = self.view_get_li(view, key_li).await?;
-    for (((level, bucket, shard), delta), value) in entry_li.into_iter().zip(value_li) {
-      let cur = match value {
-        Some(raw) => zset_count_decode(&raw)?,
-        None => 0,
+    // A row materialized earlier in this transaction is invisible to the
+    // snapshot, so the newest pending batch entry takes precedence over a
+    // database read. Without this, a lazy materialization followed by a rank
+    // trim in the same transaction would delete the freshly written counts.
+    let mut latest_by_key: HashMap<&[u8], usize> = HashMap::default();
+    for (idx, entry) in mutation_li.iter().enumerate() {
+      latest_by_key.insert(entry.key.as_slice(), idx);
+    }
+    let mut cur_li: Vec<Option<u64>> = Vec::with_capacity(entry_li.len());
+    let mut fetch_key_li = Vec::new();
+    let mut fetch_pos_li = Vec::new();
+    for (pos, ((level, bucket, shard), _)) in entry_li.iter().enumerate() {
+      let key = zset_bct_key(
+        self.tenant_id,
+        self.db_id,
+        meta.version,
+        *level,
+        *bucket,
+        *shard,
+      );
+      let pending = latest_by_key
+        .get(key.as_slice())
+        .and_then(|idx| mutation_li.get(*idx));
+      let base = match pending {
+        Some(entry) => match entry.op {
+          MutOp::Put => Some(zset_count_decode(&entry.value)?),
+          MutOp::Delete => Some(0),
+          MutOp::Lock | MutOp::SharedLock => None,
+        },
+        None => None,
       };
+      if base.is_none() {
+        fetch_key_li.push(key);
+        fetch_pos_li.push(pos);
+      }
+      cur_li.push(base);
+    }
+    if !fetch_key_li.is_empty() {
+      let value_li = self.view_get_li(view, fetch_key_li).await?;
+      for (pos, value) in fetch_pos_li.into_iter().zip(value_li) {
+        let cur = match value {
+          Some(raw) => zset_count_decode(&raw)?,
+          None => 0,
+        };
+        if let Some(slot) = cur_li.get_mut(pos) {
+          *slot = Some(cur);
+        }
+      }
+    }
+    for (((level, bucket, shard), delta), cur) in entry_li.into_iter().zip(cur_li) {
+      let cur = cur.ok_or(Error::CorruptZSet)?;
       let next = zset_count_shift(cur, delta);
       let key = zset_bct_key(
         self.tenant_id,
