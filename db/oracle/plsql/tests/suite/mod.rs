@@ -1,4 +1,11 @@
 mod block;
+mod builtin_dispatch;
+mod builtin_lob;
+mod builtin_lock;
+mod builtin_output;
+mod builtin_random;
+mod builtin_raw;
+mod builtin_sql;
 mod cursor;
 mod dynamic;
 mod exception;
@@ -6,3 +13,4 @@ mod lexer;
 mod package;
 mod routine;
 mod state;
+mod trigger;

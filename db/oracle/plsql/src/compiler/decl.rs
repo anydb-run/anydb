@@ -10,6 +10,7 @@ use anydb_sql_vm::{
 use super::{Bind, Compiler, CursorDef, TypeShape, VarInfo, cursor_state_name, param_var_name};
 use crate::{
   Error, Result,
+  builtin::LobKind,
   compile::{Param, ParamMode},
   lex::TokenKind,
 };
@@ -55,7 +56,16 @@ impl Compiler<'_> {
   pub(crate) fn parse_variable_decl(&mut self) -> Result<(String, DeclareStmt, VarInfo)> {
     let name = self.expect_name()?;
     let constant = self.eat_word("CONSTANT");
+    let type_name = self.peek_name();
     let shape = self.parse_type_shape(Some(&name))?;
+    match type_name.as_deref().and_then(lob_kind_of) {
+      Some(kind) => {
+        self.lob_var_li.insert(name.clone(), kind);
+      }
+      None => {
+        self.lob_var_li.remove(&name);
+      }
+    }
     let mut not_null = false;
     if self.eat_word("NOT") {
       self.expect_word("NULL")?;
@@ -399,7 +409,17 @@ impl Compiler<'_> {
     loop {
       let name = self.expect_name()?;
       let mode = self.parse_param_mode();
+      let type_name = self.peek_name();
       let shape = self.parse_type_shape(Some(&name))?;
+      let vm_name = param_var_name(&name);
+      match type_name.as_deref().and_then(lob_kind_of) {
+        Some(kind) => {
+          self.lob_var_li.insert(vm_name.clone(), kind);
+        }
+        None => {
+          self.lob_var_li.remove(&vm_name);
+        }
+      }
       let rowtype = shape.rowtype;
       let default = if self.eat_symbol(":=") || self.eat_word("DEFAULT") {
         let mut prelude = Vec::new();
@@ -413,7 +433,7 @@ impl Compiler<'_> {
         None
       };
       param_li.push(Param {
-        vm_name: param_var_name(&name),
+        vm_name,
         name,
         mode,
         default,
@@ -523,6 +543,14 @@ pub(crate) fn exception_state(sqlcode: i32) -> SqlState {
     return SqlState::new(USER_EXCEPTION_STATE);
   }
   SqlState::new("HY000")
+}
+
+fn lob_kind_of(type_name: &str) -> Option<LobKind> {
+  match type_name {
+    "BLOB" => Some(LobKind::Blob),
+    "CLOB" | "NCLOB" | "LONG" => Some(LobKind::Clob),
+    _ => None,
+  }
 }
 
 fn hidden_decl(name: String, value: OwnedDatum) -> DeclareStmt {

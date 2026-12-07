@@ -38,6 +38,9 @@ pub const BULK_FETCH_HEAD: &str = "\u{1}bf:";
 /// Marker head of a `LIKE` predicate: `\u{1}like:<negated>`.
 pub const LIKE_HEAD: &str = "\u{1}like:";
 
+/// Marker head of a package procedure with `OUT` parameters: `\u{1}call:<name>`.
+pub const CALL_MARKER_HEAD: &str = "\u{1}call:";
+
 /// Builds a function-call marker for `name`.
 #[must_use]
 pub fn func_marker(name: &str) -> String {
@@ -72,4 +75,10 @@ pub fn bulk_fetch_marker(sql: &str) -> String {
 #[must_use]
 pub fn like_marker(negated: bool) -> String {
   format!("{LIKE_HEAD}{}", u8::from(negated))
+}
+
+/// Builds a package `OUT`-parameter call marker.
+#[must_use]
+pub fn call_marker(name: &str) -> String {
+  format!("{CALL_MARKER_HEAD}{name}")
 }

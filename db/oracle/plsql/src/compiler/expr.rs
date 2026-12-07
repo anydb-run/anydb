@@ -339,6 +339,7 @@ impl Compiler<'_> {
         self.expect_symbol(")")?;
         Ok(value)
       }
+      TokenKind::Symbol if token.text == ":" => self.consume_trigger_ref(),
       TokenKind::Eof => Err(self.syntax("unexpected end of expression")),
       TokenKind::Symbol => Err(self.syntax("unexpected operator in expression")),
     }
@@ -368,6 +369,9 @@ impl Compiler<'_> {
     prelude_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
+    if let Some(value) = self.trigger_named_expr(&name)? {
+      return Ok(value);
+    }
     if name == "SQL" && self.eat_symbol("%") {
       return self.sql_attr();
     }

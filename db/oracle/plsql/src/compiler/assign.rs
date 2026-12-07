@@ -1,11 +1,17 @@
 //! Assignment, record/collection target and procedure-call lowering.
 
+use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   AssignStmt, DeclareStmt, ExecuteStmt, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource,
 };
 
 use super::{Compiler, stmt::assign};
-use crate::{Result, lex::TokenKind, marker::record_set_marker};
+use crate::{
+  Result,
+  builtin::{LobKind, proc_out_mask},
+  lex::TokenKind,
+  marker::{call_marker, record_set_marker},
+};
 
 /// Assignment target shape.
 enum Target {
@@ -46,6 +52,9 @@ impl Compiler<'_> {
     prelude_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<Option<Target>> {
+    if self.at_symbol(":") {
+      return self.trigger_place().map(|place| Some(Target::Place(place)));
+    }
     if !matches!(self.cur().kind, TokenKind::Word | TokenKind::Quoted) {
       return Ok(None);
     }
@@ -131,10 +140,21 @@ impl Compiler<'_> {
       name.push('.');
       name.push_str(&self.expect_name()?);
     }
+    let out_mask = proc_out_mask(&name);
     let mut arg_li = Vec::new();
+    let mut into_li = Vec::new();
     if self.eat_symbol("(") && !self.eat_symbol(")") {
+      let mut index = 0_usize;
       loop {
-        arg_li.push(self.parse_expr(body_li, decl_li)?);
+        let is_out = out_mask.is_some_and(|mask| mask.get(index).copied().unwrap_or(false));
+        if is_out {
+          let place = self.parse_place(body_li, decl_li)?;
+          arg_li.push(place_value(&place));
+          into_li.push(place);
+        } else {
+          arg_li.push(self.parse_expr(body_li, decl_li)?);
+        }
+        index = index.saturating_add(1);
         if self.eat_symbol(",") {
           continue;
         }
@@ -143,6 +163,29 @@ impl Compiler<'_> {
       }
     }
     self.expect_symbol(";")?;
+    if !into_li.is_empty() {
+      if name == "DBMS_LOB.CREATETEMPORARY" {
+        let kind = into_li
+          .first()
+          .and_then(|place| match place {
+            RoutinePlace::Variable(vm_name) => self.lob_var_li.get(vm_name.as_str()).copied(),
+            RoutinePlace::Field { .. } | RoutinePlace::Index { .. } => None,
+          })
+          .unwrap_or(LobKind::Clob);
+        let tag = match kind {
+          LobKind::Blob => "BLOB",
+          LobKind::Clob => "CLOB",
+        };
+        arg_li.push(RoutineExpr::Constant(OwnedDatum::Text(tag.into())));
+      }
+      body_li.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
+        source: SqlSource::Static(call_marker(&name).into()),
+        arg_li,
+        into_li,
+        strict: false,
+      })));
+      return Ok(());
+    }
     let mut sql = format!("CALL {name}");
     if !arg_li.is_empty() {
       sql.push('(');
@@ -162,5 +205,20 @@ impl Compiler<'_> {
       strict: false,
     })));
     Ok(())
+  }
+}
+
+/// Current value expression of an `IN OUT` place.
+fn place_value(place: &RoutinePlace) -> RoutineExpr {
+  match place {
+    RoutinePlace::Variable(name) => RoutineExpr::Variable(name.clone()),
+    RoutinePlace::Field { base, field } => RoutineExpr::Field {
+      base: Box::new(place_value(base)),
+      field: field.clone(),
+    },
+    RoutinePlace::Index { base, index } => RoutineExpr::Index {
+      base: Box::new(place_value(base)),
+      index: index.clone(),
+    },
   }
 }

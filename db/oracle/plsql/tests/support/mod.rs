@@ -11,6 +11,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_oracle_plsql::{
   COLLECTION_APPEND, COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET, EXPR_MARKER, FUNC_HEAD,
   LIKE_HEAD, RECORD_GET_HEAD,
+  builtin::{BuiltinHost, MemoryLobStore, MemoryLockStore, ScalarCursorSpi},
 };
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostExpr, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
@@ -51,6 +52,27 @@ impl RoutineCursorSpi for MockCursor {
   fn row_count(&self) -> u64 {
     self.index as u64
   }
+}
+
+impl ScalarCursorSpi for MockCursor {
+  fn from_scalar_row(row_li: Vec<OwnedDatum>) -> Self {
+    Self {
+      row_li: vec![row_li],
+      index: 0,
+    }
+  }
+}
+
+/// Host wrapper that dispatches the Oracle built-in packages.
+pub type BuiltinMockHost = BuiltinHost<MockHost, MemoryLockStore, MemoryLobStore>;
+
+/// Creates one built-in host over a fresh mock host.
+pub fn builtin_host() -> BuiltinMockHost {
+  BuiltinHost::new(
+    MockHost::new(),
+    MemoryLockStore::new(),
+    MemoryLobStore::new(),
+  )
 }
 
 /// Host that records calls, replays queued rows and interprets markers.
