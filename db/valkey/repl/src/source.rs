@@ -4,7 +4,7 @@ use core::{net::SocketAddr, result::Result as CoreResult};
 
 use anydb_base::{DatabaseId, EngineKind, Error, TenantId, Tso};
 use anydb_cdc::PipelineCfg;
-use anydb_engine_spi::{LogicalBatch, ReplSourceSpi, ReplicaTag};
+use anydb_engine_spi::{CdcOrigin, LogicalBatch, ReplSourceSpi, ReplicaTag};
 use anydb_net::NetConn;
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 use hio_sync::AbortToken;
@@ -96,6 +96,22 @@ impl ReplSourceSpi for ValkeyReplSource {
     abort: &'b AbortToken,
   ) -> CoreResult<Self::Checkpoint, Error> {
     abort.check().map_err(|_| Error::Canceled)?;
+    if batch.engine != EngineKind::Valkey {
+      return Err(Error::Scope("inbound batch belongs to another engine"));
+    }
+    // Every upstream write must carry this applier's anti-loop tag. A local
+    // origin here would be replayed by the outbound CDC feed and echo back to
+    // the primary, so the batch is rejected instead of applied untagged.
+    let tagged = CdcOrigin::Replica(self.txn_source_tag());
+    if batch
+      .mutation_li
+      .iter()
+      .any(|mutation| mutation.origin != tagged)
+    {
+      return Err(Error::Scope(
+        "inbound valkey batch is missing its replica anti-loop tag",
+      ));
+    }
     self.checkpoint.offset = batch.resolved_ts.get();
     Ok(self.checkpoint)
   }

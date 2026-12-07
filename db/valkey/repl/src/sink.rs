@@ -65,17 +65,24 @@ impl ReplSinkSpi for ValkeyReplSink {
     abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, Error> {
     abort.check().map_err(|_| Error::Canceled)?;
-    if batch.mutation_li.is_empty() {
+    // Replica-origin mutations already arrived from an upstream primary and
+    // must never be handed back to one, so they are dropped here as well.
+    let local_li: Vec<_> = batch
+      .mutation_li
+      .iter()
+      .filter(|mutation| !mutation.origin.is_replica())
+      .collect();
+    if local_li.is_empty() {
       return Ok(None);
     }
-    let mut frame_li = Vec::with_capacity(batch.mutation_li.len());
-    for mutation in batch.mutation_li {
+    let mut frame_li = Vec::with_capacity(local_li.len());
+    for mutation in &local_li {
       frame_li.push(RespFrame::Bulk(Some(mutation.key)));
     }
     let frame = RespFrame::Array(Some(frame_li));
     Ok(Some(RespFrameBytes {
       bytes: encode_vec(&frame, self.version)?,
-      mutation_cnt: batch.mutation_li.len(),
+      mutation_cnt: local_li.len(),
     }))
   }
 

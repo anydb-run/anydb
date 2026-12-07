@@ -48,6 +48,15 @@ pub enum Error {
   /// The caller cancelled a streaming operation.
   #[error("replication operation cancelled")]
   Canceled,
+  /// A timeout budget expired before the operation finished.
+  #[error("replication operation timed out")]
+  Timeout,
+  /// The replica link could not be established or maintained.
+  #[error("valkey replica link failed: {0}")]
+  Link(&'static str),
+  /// An AOF frame or record is malformed.
+  #[error("invalid AOF payload: {0}")]
+  Aof(&'static str),
 }
 
 /// Result alias for Valkey replication operations.

@@ -654,3 +654,34 @@ fn replica_origin_rows_are_not_echoed() {
     .unwrap();
   assert!(frame.is_none());
 }
+
+#[test]
+fn replica_origin_metadata_never_teaches_the_projector() {
+  let mut encoder = encoder();
+  let meta = meta_key(tenant(), db(), b"user:h");
+  let meta_value = external_meta(ValkeyType::Hash, 42);
+  let field = hash_field_key(tenant(), db(), 42, b"f1");
+  let replica = CdcOrigin::Replica(ReplicaTag::new(4).unwrap());
+  let meta_row = LogicalMutation {
+    origin: replica,
+    ..put(&meta, &meta_value)
+  };
+  assert!(
+    encoder
+      .encode_batch(&batch(EngineKind::Valkey, &[meta_row]))
+      .unwrap()
+      .is_none()
+  );
+
+  // Without the replica metadata the version is unknown, so a later local
+  // sub-row must stay off the wire instead of resolving through it.
+  let mut value = 0_u64.to_be_bytes().to_vec();
+  value.extend_from_slice(b"v1");
+  let field_row = put(&field, &value);
+  assert!(
+    encoder
+      .encode_batch(&batch(EngineKind::Valkey, &[field_row]))
+      .unwrap()
+      .is_none()
+  );
+}
