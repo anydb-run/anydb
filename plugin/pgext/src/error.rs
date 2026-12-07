@@ -2,16 +2,10 @@
 //! type to PostgreSQL.
 
 use anydb_int::ExtIntError;
-use pgrx::{
-  PgSqlErrorCode,
-  pg_sys::{elog::PgLogLevel, panic::ErrorReport},
-};
-
-const EXTENSION_NAME: &str = "anydb_pgext";
+use pgrx::{PgSqlErrorCode, ereport};
 
 fn raise(code: PgSqlErrorCode, message: String) -> ! {
-  ErrorReport::new(code, message, EXTENSION_NAME).report(PgLogLevel::ERROR);
-  unreachable!("ErrorReport::report always raises")
+  ereport!(ERROR, code, message)
 }
 
 /// Raises `22003` for an arithmetic result outside the target range.
