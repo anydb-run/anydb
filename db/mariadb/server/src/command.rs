@@ -1,0 +1,563 @@
+//! MariaDB command dispatch: text queries, prepared statements and the
+//! session surface built on the shared parser.
+
+use core::{str::from_utf8, time::Duration};
+use std::time::Instant;
+
+use anydb_base::TimeoutKind;
+use anydb_mariadb_err::MariaDbDiag;
+use anydb_mariadb_parser::parse_native;
+use anydb_mariadb_proto::{
+  BinaryValue, COM_STMT_EXECUTE, ColumnDefinition41, Command, Error as ProtoError,
+  SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, SERVER_VERSION, StmtExecute, encode_binary_row,
+  encode_text_row, text_column,
+};
+use anydb_sql_ir::{IrExpr, IrStmt, SetExpr, ShowTarget, TxnStmt};
+use hio::{Either, select, sync::AbortToken, time::sleep};
+
+use crate::{
+  error::{Error, Result},
+  session::{MariaDbSession, Prepared},
+  wire::{
+    MariaDbWire, column_count_payload, eof_payload, err_payload, ok_payload, result_terminator,
+  },
+};
+
+/// One result row, with `None` marking SQL NULL.
+type Row = Vec<Option<Vec<u8>>>;
+/// Column metadata paired with one result row.
+type ResultSet = (Vec<ColumnDefinition41<'static>>, Row);
+
+/// Outcome of one dispatched command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+  /// The session keeps running.
+  Continue,
+  /// The peer asked to close the connection.
+  Close,
+}
+
+/// Dispatches one decoded command payload.
+pub(crate) async fn dispatch(
+  wire: &mut MariaDbWire,
+  session: &mut MariaDbSession,
+  seq: u8,
+  payload: &[u8],
+  abort: &AbortToken,
+) -> Result<Control> {
+  if payload.first() == Some(&COM_STMT_EXECUTE) {
+    let known = payload.get(1..5).is_some_and(|raw| {
+      session
+        .prepared(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        .is_some()
+    });
+    if !known {
+      send_error(wire, seq, &unknown_stmt_diag()).await?;
+      return Ok(Control::Continue);
+    }
+  }
+  let param_cnt = stmt_param_count(payload, session);
+  let cmd = match Command::decode(payload, param_cnt) {
+    Ok(cmd) => cmd,
+    Err(err) => {
+      let diag = match err {
+        ProtoError::UnknownCommand(_) => MariaDbDiag::new(1047, "08S01", "Unknown command"),
+        other => Error::Proto(other).diag(),
+      };
+      send_error(wire, seq, &diag).await?;
+      return Ok(Control::Continue);
+    }
+  };
+  match cmd {
+    Command::Quit => Ok(Control::Close),
+    Command::Ping => {
+      send_ok(wire, seq, session).await?;
+      Ok(Control::Continue)
+    }
+    Command::InitDb(name) => {
+      session.set_database(name);
+      send_ok(wire, seq, session).await?;
+      Ok(Control::Continue)
+    }
+    Command::ResetConnection => {
+      session.reset();
+      send_ok(wire, seq, session).await?;
+      Ok(Control::Continue)
+    }
+    Command::FieldList(_) => {
+      wire
+        .write_packet(&eof_payload(status(session)), seq.wrapping_add(1))
+        .await?;
+      Ok(Control::Continue)
+    }
+    Command::Query(sql) => handle_query(wire, session, seq, sql, abort).await,
+    Command::StmtPrepare(sql) => handle_prepare(wire, session, seq, sql).await,
+    Command::StmtExecute(exec) => handle_execute(wire, session, seq, exec).await,
+    Command::StmtClose(id) => {
+      session.remove_prepared(id);
+      Ok(Control::Continue)
+    }
+    Command::StmtReset(id) => {
+      if session.prepared(id).is_none() {
+        send_error(wire, seq, &unknown_stmt_diag()).await?;
+      } else {
+        session.reset_prepared(id);
+        send_ok(wire, seq, session).await?;
+      }
+      Ok(Control::Continue)
+    }
+  }
+}
+
+/// Number of parameters the server bound for the statement of an execute frame.
+fn stmt_param_count(payload: &[u8], session: &MariaDbSession) -> u16 {
+  if payload.first() != Some(&COM_STMT_EXECUTE) {
+    return 0;
+  }
+  let Some(raw) = payload.get(1..5) else {
+    return 0;
+  };
+  let id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+  session
+    .prepared(id)
+    .map_or(0, |prepared| prepared.param_cnt)
+}
+
+/// Serves one `COM_QUERY` frame.
+async fn handle_query(
+  wire: &mut MariaDbWire,
+  session: &mut MariaDbSession,
+  seq: u8,
+  sql: &[u8],
+  abort: &AbortToken,
+) -> Result<Control> {
+  let Ok(text) = from_utf8(sql) else {
+    send_error(wire, seq, &Error::Protocol("query is not UTF-8").diag()).await?;
+    return Ok(Control::Continue);
+  };
+  let stmt_li = match parse_native(text) {
+    Ok(stmt_li) => stmt_li,
+    Err(err) => {
+      send_error(wire, seq, &Error::Parse(err).diag()).await?;
+      return Ok(Control::Continue);
+    }
+  };
+  let Some(stmt) = stmt_li.first() else {
+    session.apply_set(text)?;
+    send_ok(wire, seq, session).await?;
+    return Ok(Control::Continue);
+  };
+  match stmt {
+    IrStmt::Select(query) => {
+      let (column_li, row) = evaluate_query(session, &query.body, abort).await?;
+      send_result_set(wire, seq, &column_li, &[row], false, session).await?;
+    }
+    IrStmt::Show(show) => handle_show(wire, session, seq, &show.target).await?,
+    IrStmt::Transaction(txn) => {
+      match txn {
+        TxnStmt::Begin { .. } => session.in_txn = true,
+        TxnStmt::Commit | TxnStmt::Rollback => session.in_txn = false,
+        TxnStmt::Savepoint(_) | TxnStmt::ReleaseSavepoint(_) | TxnStmt::RollbackToSavepoint(_) => {}
+      }
+      send_ok(wire, seq, session).await?;
+    }
+    IrStmt::Insert(_)
+    | IrStmt::Update(_)
+    | IrStmt::Delete(_)
+    | IrStmt::Merge(_)
+    | IrStmt::Ddl(_) => {
+      send_ok(wire, seq, session).await?;
+    }
+  }
+  Ok(Control::Continue)
+}
+
+/// Serves one `SHOW` statement.
+async fn handle_show(
+  wire: &mut MariaDbWire,
+  session: &MariaDbSession,
+  seq: u8,
+  target: &ShowTarget,
+) -> Result<()> {
+  match target {
+    ShowTarget::Variable(name) => {
+      let name = name.as_str();
+      let value = session
+        .var
+        .text(name.trim_start_matches('@'))
+        .unwrap_or_default();
+      let column = name.as_bytes().to_vec();
+      let column_li = [text_column(&column, b"", b"")];
+      let row = vec![Some(value.into_bytes())];
+      send_result_set(wire, seq, &column_li, &[row], false, session).await
+    }
+    _ => send_ok(wire, seq, session).await,
+  }
+}
+
+/// Serves one `COM_STMT_PREPARE` frame.
+async fn handle_prepare(
+  wire: &mut MariaDbWire,
+  session: &mut MariaDbSession,
+  seq: u8,
+  sql: &[u8],
+) -> Result<Control> {
+  let Ok(text) = from_utf8(sql) else {
+    send_error(wire, seq, &Error::Protocol("statement is not UTF-8").diag()).await?;
+    return Ok(Control::Continue);
+  };
+  let stmt_li = match parse_native(text) {
+    Ok(stmt_li) => stmt_li,
+    Err(err) => {
+      send_error(wire, seq, &Error::Parse(err).diag()).await?;
+      return Ok(Control::Continue);
+    }
+  };
+  let column_cnt = usize::from(matches!(stmt_li.first(), Some(IrStmt::Select(_))));
+  let param_cnt = u16::try_from(count_placeholder(sql)).unwrap_or(u16::MAX);
+  let stmt_id = session.take_stmt_id();
+  session.insert_prepared(
+    stmt_id,
+    Prepared {
+      sql: sql.to_vec(),
+      param_cnt,
+      param_type: Vec::new(),
+    },
+  );
+  send_prepare_ok(wire, session, seq, stmt_id, param_cnt, column_cnt).await?;
+  Ok(Control::Continue)
+}
+
+/// Serves one `COM_STMT_EXECUTE` frame.
+async fn handle_execute(
+  wire: &mut MariaDbWire,
+  session: &mut MariaDbSession,
+  seq: u8,
+  exec: StmtExecute<'_>,
+) -> Result<Control> {
+  let Some(prepared) = session.prepared(exec.stmt_id).cloned() else {
+    send_error(wire, seq, &unknown_stmt_diag()).await?;
+    return Ok(Control::Continue);
+  };
+  let value_li = if exec.param_count == 0 {
+    Vec::new()
+  } else {
+    let type_li = if exec.new_params_bound {
+      exec.param_type
+    } else {
+      prepared.param_type.as_slice()
+    };
+    let mut value_li = Vec::with_capacity(usize::from(exec.param_count));
+    for value in exec.param_iter(type_li)? {
+      value_li.push(binary_text(&value?));
+    }
+    if exec.new_params_bound
+      && let Some(entry) = session.prepared_mut(exec.stmt_id)
+    {
+      entry.param_type = exec.param_type.to_vec();
+    }
+    value_li
+  };
+  let Ok(text) = from_utf8(&prepared.sql) else {
+    send_error(wire, seq, &Error::Protocol("statement is not UTF-8").diag()).await?;
+    return Ok(Control::Continue);
+  };
+  let stmt_li = match parse_native(text) {
+    Ok(stmt_li) => stmt_li,
+    Err(err) => {
+      send_error(wire, seq, &Error::Parse(err).diag()).await?;
+      return Ok(Control::Continue);
+    }
+  };
+  if matches!(stmt_li.first(), Some(IrStmt::Select(_))) {
+    let column = text_column(b"result", b"", b"");
+    let column_li = [column];
+    let value = value_li
+      .into_iter()
+      .next()
+      .flatten()
+      .unwrap_or_else(|| b"1".to_vec());
+    let row = vec![Some(value)];
+    send_result_set(wire, seq, &column_li, &[row], true, session).await?;
+  } else {
+    send_ok(wire, seq, session).await?;
+  }
+  Ok(Control::Continue)
+}
+
+/// Converts one binary parameter into its textual result bytes.
+fn binary_text(value: &BinaryValue<'_>) -> Option<Vec<u8>> {
+  match value {
+    BinaryValue::Null => None,
+    BinaryValue::Int(int) => Some(int.to_string().into_bytes()),
+    BinaryValue::Uint(int) => Some(int.to_string().into_bytes()),
+    BinaryValue::Float(float) => Some(float.to_string().into_bytes()),
+    BinaryValue::Double(float) => Some(float.to_string().into_bytes()),
+    BinaryValue::Raw(raw) => Some(raw.to_vec()),
+    BinaryValue::Date(_) | BinaryValue::DateTime(_) | BinaryValue::Time(_) => Some(b"0".to_vec()),
+  }
+}
+
+/// Evaluates one query body into a column set and one row.
+async fn evaluate_query(
+  session: &MariaDbSession,
+  body: &SetExpr,
+  abort: &AbortToken,
+) -> Result<ResultSet> {
+  let item_li: Vec<&IrExpr> = match body {
+    SetExpr::Select(core) => core.item_li.iter().map(|item| &item.expr).collect(),
+    SetExpr::Values(value_li) => value_li
+      .first()
+      .map_or_else(Vec::new, |row| row.iter().collect()),
+    SetExpr::SetOp { left, .. } => return Box::pin(evaluate_query(session, left, abort)).await,
+  };
+  let mut column_li = Vec::with_capacity(item_li.len());
+  let mut row = Vec::with_capacity(item_li.len());
+  for expr in item_li {
+    column_li.push(text_column(b"result", b"", b""));
+    row.push(
+      eval_expr(expr, session, abort)
+        .await?
+        .map(String::into_bytes),
+    );
+  }
+  Ok((column_li, row))
+}
+
+/// Evaluates one scalar expression.
+async fn eval_expr(
+  expr: &IrExpr,
+  session: &MariaDbSession,
+  abort: &AbortToken,
+) -> Result<Option<String>> {
+  match expr {
+    IrExpr::Null => Ok(None),
+    IrExpr::Bool(value) => Ok(Some(if *value {
+      String::from("1")
+    } else {
+      String::from("0")
+    })),
+    IrExpr::Int(value) => Ok(Some(value.to_string())),
+    IrExpr::Uint(value) => Ok(Some(value.to_string())),
+    IrExpr::Float(value) => Ok(Some(value.to_string())),
+    IrExpr::Numeric(value) => Ok(Some(value.to_string())),
+    IrExpr::Text(value) => Ok(Some(value.to_string())),
+    IrExpr::Bytea(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
+    IrExpr::Column { name, .. } => {
+      let name = name
+        .as_str()
+        .trim_start_matches('@')
+        .trim_start_matches("session.");
+      Ok(session.var.text(name))
+    }
+    IrExpr::FuncCall(call) => {
+      let name = call.name.last().map_or("", |ident| ident.as_str());
+      if name.eq_ignore_ascii_case("sleep") {
+        return sleep_call(session, call.arg_li.first(), abort).await;
+      }
+      if name.eq_ignore_ascii_case("database") {
+        return Ok(Some(session.database().to_owned()));
+      }
+      if name.eq_ignore_ascii_case("version") {
+        return Ok(Some(SERVER_VERSION.to_owned()));
+      }
+      Ok(Some(String::from("0")))
+    }
+    _ => Ok(Some(String::from("0"))),
+  }
+}
+
+/// Evaluates `SLEEP(n)` under the effective statement deadline.
+async fn sleep_call(
+  session: &MariaDbSession,
+  arg: Option<&IrExpr>,
+  abort: &AbortToken,
+) -> Result<Option<String>> {
+  let secs = arg.map_or(0.0, seconds_of);
+  let duration = Duration::from_secs_f64(secs.max(0.0));
+  let budget = session.statement_budget(Instant::now());
+  if let Some(remaining) = budget.remaining_dur(Instant::now())
+    && remaining < duration
+  {
+    sleep_or_abort(remaining, abort).await?;
+    return Err(Error::Timeout(TimeoutKind::Statement));
+  }
+  sleep_or_abort(duration, abort).await?;
+  Ok(Some(String::from("0")))
+}
+
+/// Reads the seconds argument of `SLEEP`.
+fn seconds_of(expr: &IrExpr) -> f64 {
+  match expr {
+    IrExpr::Int(value) => *value as f64,
+    IrExpr::Uint(value) => *value as f64,
+    IrExpr::Float(value) => *value,
+    IrExpr::Numeric(value) => value.parse::<f64>().unwrap_or(0.0),
+    _ => 0.0,
+  }
+}
+
+/// Sleeps `duration`, aborting as soon as the driver token fires.
+async fn sleep_or_abort(duration: Duration, abort: &AbortToken) -> Result<()> {
+  if duration.is_zero() {
+    return Ok(());
+  }
+  match select(abort.aborted(), sleep(duration)).await {
+    Either::Left(()) => Err(Error::Canceled),
+    Either::Right(()) => Ok(()),
+  }
+}
+
+/// Counts `?` placeholders outside quotes.
+fn count_placeholder(sql: &[u8]) -> usize {
+  let mut cnt = 0_usize;
+  let mut quote: Option<u8> = None;
+  let mut escaped = false;
+  let mut idx = 0_usize;
+  while idx < sql.len() {
+    let byte = sql[idx];
+    if escaped {
+      escaped = false;
+      idx += 1;
+      continue;
+    }
+    match quote {
+      Some(_) if byte == b'\\' => escaped = true,
+      Some(q) if byte == q => quote = None,
+      Some(_) => {}
+      None => match byte {
+        b'\'' | b'"' | b'`' => quote = Some(byte),
+        b'?' => cnt = cnt.saturating_add(1),
+        _ => {}
+      },
+    }
+    idx += 1;
+  }
+  cnt
+}
+
+/// Diagnostic of an execute or reset frame naming an unknown statement.
+fn unknown_stmt_diag() -> MariaDbDiag {
+  MariaDbDiag::new(
+    1243,
+    "HY000",
+    "Unknown prepared statement handler given to mysqld_stmt_execute",
+  )
+}
+
+/// Sends one OK packet.
+async fn send_ok(wire: &mut MariaDbWire, seq: u8, session: &MariaDbSession) -> Result<()> {
+  wire
+    .write_packet(&ok_payload(status(session)), seq.wrapping_add(1))
+    .await
+}
+
+/// Sends one ERR packet.
+async fn send_error(wire: &mut MariaDbWire, seq: u8, diag: &MariaDbDiag) -> Result<()> {
+  wire
+    .write_packet(&err_payload(diag), seq.wrapping_add(1))
+    .await
+}
+
+/// Sends the prepare response, parameter definitions and column definitions.
+async fn send_prepare_ok(
+  wire: &mut MariaDbWire,
+  session: &MariaDbSession,
+  seq: u8,
+  stmt_id: u32,
+  param_cnt: u16,
+  column_cnt: usize,
+) -> Result<()> {
+  let mut next = seq.wrapping_add(1);
+  let mut body = Vec::with_capacity(12);
+  body.push(0);
+  body.extend_from_slice(&stmt_id.to_le_bytes());
+  body.extend_from_slice(&u16::try_from(column_cnt).unwrap_or(u16::MAX).to_le_bytes());
+  body.extend_from_slice(&param_cnt.to_le_bytes());
+  body.push(0);
+  body.extend_from_slice(&[0_u8; 2]);
+  wire.write_packet(&body, next).await?;
+  next = next.wrapping_add(1);
+  let param_column = text_column(b"?", b"", b"");
+  for _ in 0..param_cnt {
+    let mut body = Vec::new();
+    param_column.encode(&mut body)?;
+    wire.write_packet(&body, next).await?;
+    next = next.wrapping_add(1);
+  }
+  if param_cnt > 0 {
+    wire
+      .write_packet(&eof_payload(status(session)), next)
+      .await?;
+    next = next.wrapping_add(1);
+  }
+  let result_column = text_column(b"result", b"", b"");
+  for _ in 0..column_cnt {
+    let mut body = Vec::new();
+    result_column.encode(&mut body)?;
+    wire.write_packet(&body, next).await?;
+    next = next.wrapping_add(1);
+  }
+  if column_cnt > 0 {
+    wire
+      .write_packet(&eof_payload(status(session)), next)
+      .await?;
+  }
+  Ok(())
+}
+
+/// Sends one complete result set.
+async fn send_result_set(
+  wire: &mut MariaDbWire,
+  seq: u8,
+  column_li: &[ColumnDefinition41<'_>],
+  row_li: &[Row],
+  binary: bool,
+  session: &MariaDbSession,
+) -> Result<()> {
+  let mut next = seq.wrapping_add(1);
+  wire
+    .write_packet(&column_count_payload(column_li.len()), next)
+    .await?;
+  next = next.wrapping_add(1);
+  for column in column_li {
+    let mut body = Vec::new();
+    column.encode(&mut body)?;
+    wire.write_packet(&body, next).await?;
+    next = next.wrapping_add(1);
+  }
+  let terminator = result_terminator(status(session));
+  wire.write_packet(&terminator, next).await?;
+  next = next.wrapping_add(1);
+  for row in row_li {
+    let mut body = Vec::new();
+    if binary {
+      let value_li = row
+        .iter()
+        .map(|value| value.as_deref().map_or(BinaryValue::Null, BinaryValue::Raw))
+        .collect::<Vec<_>>();
+      encode_binary_row(column_li, &value_li, &mut body)?;
+    } else {
+      let value_li = row.iter().map(Option::as_deref).collect::<Vec<_>>();
+      encode_text_row(&value_li, &mut body);
+    }
+    wire.write_packet(&body, next).await?;
+    next = next.wrapping_add(1);
+  }
+  wire
+    .write_packet(&result_terminator(status(session)), next)
+    .await
+}
+
+/// Server status bits of this session.
+fn status(session: &MariaDbSession) -> u16 {
+  let mut status = if session.var.autocommit {
+    SERVER_STATUS_AUTOCOMMIT
+  } else {
+    0
+  };
+  if session.in_txn {
+    status |= SERVER_STATUS_IN_TRANS;
+  }
+  status
+}

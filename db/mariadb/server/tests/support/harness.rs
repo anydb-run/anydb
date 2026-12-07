@@ -1,0 +1,136 @@
+//! Loopback listener harness for the MariaDB wire tests.
+
+use std::{
+  io,
+  net::{Ipv4Addr, SocketAddr},
+  time::Duration,
+};
+
+use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
+use anydb_net::{
+  CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot,
+};
+use hio::{net::current_net_core, spawn_local, time::sleep};
+
+use super::snapshot::{
+  Identity, snapshot, snapshot_with_acl, snapshot_with_limit, snapshot_with_statement,
+};
+
+/// Grace period that keeps a session active between two test commands.
+pub const ACTIVE_GRACE: Duration = Duration::from_secs(5);
+
+/// Handler of one running test listener.
+pub struct ServerHandle {
+  /// Bound loopback address.
+  pub addr: SocketAddr,
+  /// Live connection counters of the listener.
+  pub stat: CoreStat,
+  /// Shutdown latch of the listener.
+  pub stop: Shutdown,
+}
+
+/// Configuration that keeps a connection active between commands.
+#[must_use]
+pub fn active_cfg() -> CoreCfg {
+  CoreCfg {
+    idle_park_delay: ACTIVE_GRACE,
+    ..CoreCfg::default()
+  }
+}
+
+/// Configuration that parks every connection at the next clean boundary.
+#[must_use]
+pub fn idle_cfg() -> CoreCfg {
+  CoreCfg {
+    idle_park_delay: Duration::ZERO,
+    idle_sweep: Duration::from_millis(10),
+    deep_idle: Duration::from_secs(30),
+    idle_batch: 16,
+    shutdown_grace: Duration::ZERO,
+  }
+}
+
+/// Builds an auth plane serving one account snapshot.
+pub fn auth(identity: &Identity) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot(identity));
+  auth
+}
+
+/// Builds an auth plane serving one host-restricted account snapshot.
+pub fn auth_with_acl(identity: &Identity, pattern_li: &[&str]) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_with_acl(identity, pattern_li));
+  auth
+}
+
+/// Builds an auth plane whose tenant caps the statement deadline.
+pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_with_statement(identity, &[], statement_ms));
+  auth
+}
+
+/// Builds an auth plane whose tenant caps the connection count.
+pub fn auth_with_limit(identity: &Identity, max_conn: u32) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_with_limit(identity, max_conn));
+  auth
+}
+
+/// Binds and serves one MariaDB listener on the calling core.
+pub fn spawn(auth: MariaDbAuth, cfg: CoreCfg) -> io::Result<ServerHandle> {
+  spawn_server(MariaDbServer::new(auth), cfg)
+}
+
+/// Serves one already configured MariaDB server on a fresh loopback listener.
+pub fn spawn_server(server: MariaDbServer, cfg: CoreCfg) -> io::Result<ServerHandle> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let stop = Shutdown::new();
+  let hook = server.hook();
+  let mut core =
+    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).map_err(io::Error::other)?;
+  let stat = core.stat();
+  spawn_local(async move {
+    let _ = core.run().await;
+  });
+  Ok(ServerHandle { addr, stat, stop })
+}
+
+/// Builds a TLS acceptor for one certificate and key in DER form.
+pub fn tls_acceptor(host: &str) -> io::Result<(TlsAcceptorSlot, Vec<u8>)> {
+  let material =
+    rcgen::generate_simple_self_signed(vec![host.to_owned()]).map_err(io::Error::other)?;
+  let cert = material.cert.der().to_vec();
+  let source = anydb_net::TlsSource::der(cert.clone(), material.signing_key.serialize_der());
+  let slot = TlsAcceptorSlot::new(source).map_err(io::Error::other)?;
+  Ok((slot, cert))
+}
+
+/// Waits until the listener reported one parked connection.
+pub async fn wait_idle(stat: &CoreStat) {
+  for _ in 0..400 {
+    if stat.idle() == 1 {
+      return;
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+  panic!("connection did not park");
+}
+
+/// Waits until the listener reported no active and no parked connection.
+pub async fn wait_drained(stat: &CoreStat) {
+  for _ in 0..400 {
+    if stat.active() == 0 && stat.idle() == 0 {
+      return;
+    }
+    sleep(Duration::from_millis(5)).await;
+  }
+  panic!("connection did not drain");
+}

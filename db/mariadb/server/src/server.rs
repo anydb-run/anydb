@@ -1,45 +1,416 @@
-use core::time::Duration;
+//! Per-core MariaDB listener over the shared `anydb_net` driver.
 
-use anydb_base::Error;
-use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, ProtocolServerSpi, RawConn, ResumedConn,
-  RunOutcome,
+use core::{
+  cell::{Cell, RefCell},
+  result::Result as CoreResult,
+  time::Duration,
 };
-use anydb_net::CoreCfg;
-use hio::tcp::TcpStream;
-use hio_sync::AbortToken;
+use std::{rc::Rc, time::Instant};
 
-/// Active MariaDB session transport.
-pub type MariaDbConn = TcpStream;
+use anydb_base::{EngineKind, Error as BaseError, TimeoutBudget, now_us};
+use anydb_engine_spi::{
+  ConnLease, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, InlineOutcome,
+  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+};
+use anydb_mariadb_err::MariaDbDiag;
+use anydb_mariadb_proto::{
+  AUTH_MYSQL_NATIVE_PASSWORD, AuthPlugin, CLIENT_MULTI_STATEMENTS, CLIENT_SSL, COM_PING, COM_QUIT,
+  HandshakeResponse41, HandshakeV10, PacketHeader, SERVER_CAPABILITY, SERVER_STATUS_AUTOCOMMIT,
+  SERVER_VERSION, SSL_REQUEST_LEN, SslRequest, sha256_digest, verify_credential,
+};
+use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
+use anydb_usage::UsageSender;
+use hio::{Either, select, sync::AbortToken, time::timeout};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
 
-/// Idle MariaDB session state kept while a socket rests in the idle pool.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MariaDbIdle;
+use crate::{
+  auth::MariaDbAuth,
+  command::{self, Control},
+  error::{Error, Result},
+  host::{TENANT_ATTR, connect_attr},
+  idle::MariaDbIdle,
+  session::MariaDbSession,
+  wire::{MariaDbIo, MariaDbWire, auth_switch_payload, err_payload, ok_payload},
+};
 
-impl IdleSessionSpi for MariaDbIdle {
-  fn can_dehydrate(&self) -> bool {
-    true
-  }
+/// Bound on one complete login negotiation.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Capability bits this listener advertises.
+///
+/// Multi-statement scripts are not wired yet, so the bit is cleared before it
+/// reaches the client.
+const HANDSHAKE_CAPABILITY: u32 = SERVER_CAPABILITY & !CLIENT_MULTI_STATEMENTS;
 
-  fn idle_timeout_ms(&self) -> u64 {
-    0
-  }
-
-  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
-    None
-  }
-
-  fn rehydrate_overlay(&mut self, _epoch: u64, _payload: &[u8]) -> Result<(), Error> {
-    Ok(())
-  }
+/// Active MariaDB session transport and state.
+pub struct MariaDbConn {
+  /// Buffered wire transport.
+  pub(crate) wire: MariaDbWire,
+  /// Session state.
+  pub(crate) session: Box<MariaDbSession>,
+  /// Reserved connection slot until the driver reports the identifier.
+  pub(crate) lease: Option<ConnLease>,
+  /// Driver connection identifier; zero before `conn_started`.
+  pub(crate) id: u64,
 }
 
 /// Per-core MariaDB protocol server.
+pub struct MariaDbServer {
+  /// Login resolver and connection-slot accounting.
+  auth: Rc<MariaDbAuth>,
+  /// Reserved connection slot of every live driver identifier.
+  guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
+  /// TLS acceptor of this listener, when the daemon configured one.
+  tls: Option<TlsAcceptorSlot>,
+  /// Whether the listener expects TLS before the MariaDB handshake.
+  tls_immediate: bool,
+  /// Deployment default tenant used when no routing hint is present.
+  default_tenant: Option<LocalHipStr<'static>>,
+  /// Billing ring shared with the Infra core.
+  usage: Option<UsageSender>,
+  /// Cluster node identifier stamped into usage slices.
+  node_id: u64,
+  /// Next wire connection identifier.
+  conn_id: Cell<u32>,
+  /// Scramble generator counter.
+  scramble_seed: Cell<u64>,
+}
+
+impl MariaDbServer {
+  /// Builds a plaintext listener with the given login resolver.
+  #[must_use]
+  pub fn new(auth: MariaDbAuth) -> Self {
+    Self::from_shared(Rc::new(auth))
+  }
+
+  /// Builds a listener sharing an existing per-core auth plane.
+  #[must_use]
+  pub fn from_shared(auth: Rc<MariaDbAuth>) -> Self {
+    Self {
+      auth,
+      guard: Rc::new(RefCell::new(HashMap::new())),
+      tls: None,
+      tls_immediate: false,
+      default_tenant: None,
+      usage: None,
+      node_id: 0,
+      conn_id: Cell::new(0),
+      scramble_seed: Cell::new(0),
+    }
+  }
+
+  /// Binds a deployment tenant used when no routing hint is present.
+  #[must_use]
+  pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
+    self.default_tenant = Some(tenant.into());
+    self
+  }
+
+  /// Attaches the billing ring of the owning worker core.
+  #[must_use]
+  pub fn with_usage(mut self, sender: UsageSender) -> Self {
+    self.usage = Some(sender);
+    self
+  }
+
+  /// Stamps the cluster node identifier into every usage slice.
+  #[must_use]
+  pub fn with_node_id(mut self, node_id: u64) -> Self {
+    self.node_id = node_id;
+    self
+  }
+
+  /// Builds the driver hook that releases parked connection slots.
+  #[must_use]
+  pub fn hook(&self) -> MariaDbHook {
+    MariaDbHook {
+      auth: Rc::clone(&self.auth),
+      guard: Rc::clone(&self.guard),
+    }
+  }
+
+  /// Enables TLS negotiation.
+  ///
+  /// `immediate` listeners expect the TLS handshake before the MariaDB
+  /// handshake; a plaintext listener upgrades on an `SslRequest` frame.
+  #[must_use]
+  pub fn with_tls(mut self, slot: TlsAcceptorSlot, immediate: bool) -> Self {
+    self.tls = Some(slot);
+    self.tls_immediate = immediate;
+    self
+  }
+
+  /// Capability bits of this listener.
+  fn capability(&self) -> u32 {
+    if self.tls.is_some() {
+      HANDSHAKE_CAPABILITY | CLIENT_SSL
+    } else {
+      HANDSHAKE_CAPABILITY
+    }
+  }
+
+  /// Allocates the next wire connection identifier.
+  fn next_conn_id(&self) -> u32 {
+    let id = self.conn_id.get().wrapping_add(1);
+    self.conn_id.set(id);
+    id
+  }
+
+  /// Generates `len` scramble bytes.
+  fn scramble(&self, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len.next_multiple_of(32));
+    let mut counter = self.scramble_seed.get();
+    while out.len() < len {
+      let now = u64::try_from(now_us()).unwrap_or(0);
+      let mut seed = Vec::with_capacity(24);
+      seed.extend_from_slice(&counter.to_le_bytes());
+      seed.extend_from_slice(&now.to_le_bytes());
+      seed.extend_from_slice(&u64::from(self.conn_id.get()).to_le_bytes());
+      out.extend_from_slice(&sha256_digest(&seed));
+      counter = counter.wrapping_add(1);
+    }
+    self.scramble_seed.set(counter);
+    out.truncate(len);
+    // A scramble travels through NUL-terminated handshake fields, so a zero
+    // byte would be lost by peers that treat the field as a C string.
+    for byte in &mut out {
+      if *byte == 0 {
+        *byte = 1;
+      }
+    }
+    out
+  }
+
+  /// Negotiates one accepted transport into an authenticated connection.
+  async fn login(&self, raw: RawConn, abort: AbortToken) -> Result<MariaDbConn> {
+    ensure_alive(&abort)?;
+    let (stream, peer) = match raw {
+      RawConn::Tcp(stream, peer) => (stream, Some(peer)),
+      RawConn::Uds(_) => {
+        return Err(Error::Unsupported("MariaDB UDS transport is not wired yet"));
+      }
+    };
+    let mut sni: Option<Box<str>> = None;
+    let mut wire = if self.tls_immediate {
+      let slot = self
+        .tls
+        .as_ref()
+        .ok_or(Error::Unsupported("TLS listener without certificate"))?;
+      let (tls, captured) = slot
+        .get()
+        .accept_with_sni(stream)
+        .await
+        .map_err(|_| Error::Protocol("TLS handshake failed"))?;
+      sni = captured;
+      MariaDbWire::new(MariaDbIo::Tls(tls), peer)
+    } else {
+      MariaDbWire::new(MariaDbIo::Tcp(stream), peer)
+    };
+
+    let (mut scramble, mut seq, mut packet) = self.send_handshake(&mut wire, &abort).await?;
+    if !self.tls_immediate && packet.len() == SSL_REQUEST_LEN {
+      let ssl = SslRequest::decode(&packet)?;
+      if ssl.capability & CLIENT_SSL == 0 {
+        return Err(Error::Protocol("SSL request without CLIENT_SSL"));
+      }
+      let slot = self
+        .tls
+        .as_ref()
+        .ok_or(Error::Unsupported("SSL request on a plaintext listener"))?;
+      let stream = wire.into_tcp()?;
+      let (tls, captured) = slot
+        .get()
+        .accept_with_sni(stream)
+        .await
+        .map_err(|_| Error::Protocol("TLS handshake failed"))?;
+      sni = captured;
+      wire = MariaDbWire::new(MariaDbIo::Tls(tls), peer);
+      let (next_seq, next_packet) = read_packet_abort(&mut wire, &abort).await?;
+      seq = next_seq;
+      packet = next_packet;
+    }
+    if abort.is_aborted() {
+      return Err(Error::Canceled);
+    }
+
+    let response = HandshakeResponse41::decode(&packet)?;
+    let username = response.username.to_owned();
+    let database = response.database.unwrap_or("").to_owned();
+    let plugin_name = response
+      .auth_plugin_name
+      .unwrap_or(AUTH_MYSQL_NATIVE_PASSWORD)
+      .to_owned();
+    let mut client_response = response.auth_response.to_vec();
+    let tenant_hint = response
+      .connect_attr
+      .and_then(|raw| connect_attr(raw, TENANT_ATTR))
+      .map(str::to_owned);
+    let peer_host = wire.peer().map(|addr| addr.ip().to_string());
+    let login_req = EngineLoginReq {
+      engine: EngineKind::MariaDb,
+      role_name: &username,
+      database_name: &database,
+      tenant_hint: tenant_hint.as_deref(),
+      sni_host: sni.as_deref(),
+      is_tls: wire.is_tls(),
+      default_tenant: self.default_tenant.as_ref().map(|name| name.as_str()),
+    };
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let budget = TimeoutBudget::new(Some(deadline), None, None);
+    let login = match self
+      .auth
+      .resolve_with_host(&login_req, peer_host.as_deref(), budget, &abort)
+      .await
+    {
+      Ok(login) => login,
+      Err(err) => {
+        let diag = access_denied(&username, peer_host.as_deref().unwrap_or(""));
+        let _ = send_error(&mut wire, seq, &diag).await;
+        return Err(Error::from(err));
+      }
+    };
+
+    let client_plugin = if plugin_name.is_empty() {
+      AuthPlugin::MysqlNativePassword
+    } else {
+      AuthPlugin::from_name(plugin_name.as_bytes()).map_err(|_| Error::Auth)?
+    };
+    if client_plugin != login.plugin {
+      let switched = self.scramble(login.plugin.scramble_len());
+      wire
+        .write_packet(
+          &auth_switch_payload(login.plugin, &switched),
+          seq.wrapping_add(1),
+        )
+        .await?;
+      let (next_seq, next_packet) = read_packet_abort(&mut wire, &abort).await?;
+      seq = next_seq;
+      client_response = next_packet;
+      scramble = switched;
+    }
+    if !verify_credential(&login.credential, &scramble, &client_response) {
+      let diag = access_denied(&username, peer_host.as_deref().unwrap_or(""));
+      let _ = send_error(&mut wire, seq, &diag).await;
+      return Err(Error::Auth);
+    }
+
+    let lease = match self
+      .auth
+      .acquire_conn_lease(&login, TimeoutBudget::empty(), &abort)
+      .await
+    {
+      Ok(lease) => lease,
+      Err(err) => {
+        let diag = MariaDbDiag::from_error(&err);
+        let _ = send_error(&mut wire, seq, &diag).await;
+        return Err(Error::from(err));
+      }
+    };
+    if abort.is_aborted() {
+      let _ = self.auth.release_conn_lease(lease).await;
+      return Err(Error::Canceled);
+    }
+    let usage_sink = self.usage.as_ref().map(UsageSender::sink);
+    let session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
+    if let Err(err) = wire
+      .write_packet(&ok_payload(SERVER_STATUS_AUTOCOMMIT), seq.wrapping_add(1))
+      .await
+    {
+      let _ = self.auth.release_conn_lease(lease).await;
+      return Err(err);
+    }
+    Ok(MariaDbConn {
+      wire,
+      session: Box::new(session),
+      lease: Some(lease),
+      id: 0,
+    })
+  }
+
+  /// Sends the initial handshake and reads the first client packet.
+  async fn send_handshake(
+    &self,
+    wire: &mut MariaDbWire,
+    abort: &AbortToken,
+  ) -> Result<(Vec<u8>, u8, Vec<u8>)> {
+    let capability = self.capability();
+    let scramble = self.scramble(AuthPlugin::MysqlNativePassword.scramble_len());
+    let mut body = Vec::with_capacity(96);
+    HandshakeV10::new(
+      SERVER_VERSION,
+      self.next_conn_id(),
+      &scramble,
+      AUTH_MYSQL_NATIVE_PASSWORD,
+      capability,
+    )
+    .encode(&mut body)?;
+    wire.write_packet(&body, 0).await?;
+    let (seq, packet) = read_packet_abort(wire, abort).await?;
+    Ok((scramble, seq, packet))
+  }
+
+  /// Releases the reserved slot of one closed connection.
+  async fn close_conn(&self, mut conn: MariaDbConn) {
+    conn.session.flush_usage();
+    if let Some(lease) = conn.lease.take() {
+      let _ = self.auth.release_conn_lease(lease).await;
+    }
+    self.release_guard(conn.id).await;
+  }
+
+  /// Releases the slot reserved for one driver connection identifier.
+  async fn release_guard(&self, id: u64) {
+    let lease = self.guard.borrow_mut().remove(&id);
+    if let Some(lease) = lease {
+      let _ = self.auth.release_conn_lease(lease).await;
+    }
+  }
+
+  /// Parks one connection at a clean boundary.
+  ///
+  /// The reserved slot stays in the driver guard map, so a later close or
+  /// shutdown drain releases it even though the parked state carries no lease.
+  fn park_conn(&self, mut conn: MariaDbConn, abort: AbortToken) -> RunOutcome<MariaDbIdle> {
+    conn.session.flush_usage();
+    let peer = conn.wire.peer();
+    let (io, tls) = conn.wire.into_idle();
+    RunOutcome::Idle(Box::new(IdleParkReq {
+      io,
+      tls,
+      abort,
+      session: MariaDbIdle::new(conn.session, peer),
+      deep_delay_ms: 0,
+    }))
+  }
+}
+
+/// Driver hook that releases the connection slot of a parked socket.
 ///
-/// The wire state machine lands with the session wave; this scaffold accepts
-/// plain TCP transports and rejects everything it cannot serve yet.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MariaDbServer;
+/// The driver never reopens the executor of a parked connection it closes, so
+/// the durable `SYS_CONN_LEASE` row must be released here instead of in
+/// [`MariaDbIdle`].
+pub struct MariaDbHook {
+  /// Shared per-core login resolver.
+  auth: Rc<MariaDbAuth>,
+  /// Reserved connection slot of every live driver identifier.
+  guard: Rc<RefCell<HashMap<u64, ConnLease>>>,
+}
+
+impl CoreHook<MariaDbServer> for MariaDbHook {
+  fn conn_started(&self, id: u64, conn: &mut MariaDbConn) {
+    conn.id = id;
+    if let Some(lease) = conn.lease.take() {
+      self.guard.borrow_mut().insert(id, lease);
+    }
+  }
+
+  async fn conn_closed(&self, id: u64) {
+    let lease = self.guard.borrow_mut().remove(&id);
+    if let Some(lease) = lease {
+      let _ = self.auth.release_conn_lease(lease).await;
+    }
+  }
+}
 
 impl ProtocolServerSpi for MariaDbServer {
   type Conn = MariaDbConn;
@@ -49,34 +420,187 @@ impl ProtocolServerSpi for MariaDbServer {
     &self,
     raw: RawConn,
     abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, Error> {
-    abort.check().map_err(|_| Error::Canceled)?;
-    match raw {
-      RawConn::Tcp(stream, _peer) => Ok(HandshakeOutcome::Conn(stream)),
-      RawConn::Uds(_) => Err(Error::Unsupported(
-        "MariaDB UDS transport lands with the session wave",
-      )),
-    }
+  ) -> CoreResult<HandshakeOutcome<Self::Conn>, BaseError> {
+    self
+      .login(raw, abort)
+      .await
+      .map(HandshakeOutcome::Conn)
+      .map_err(BaseError::from)
   }
 
   async fn run_active(
     &self,
-    _conn: Self::Conn,
-    _abort: AbortToken,
-    _idle_park_delay: Duration,
+    conn: Self::Conn,
+    abort: AbortToken,
+    idle_park_delay: Duration,
   ) -> RunOutcome<Self::Idle> {
-    RunOutcome::Closed
+    let mut conn = conn;
+    let mut handled = false;
+    loop {
+      if abort.is_aborted() {
+        self.close_conn(conn).await;
+        return RunOutcome::Closed;
+      }
+      // An explicit transaction keeps the session hot: dehydrating it would
+      // lose the open transaction, so the loop waits for the next command.
+      let can_park = !conn.session.in_txn;
+      if handled && can_park && idle_park_delay.is_zero() && conn.wire.buffered() == 0 {
+        return self.park_conn(conn, abort);
+      }
+      let read = if handled && can_park {
+        match timeout(idle_park_delay, conn.wire.read_packet()).await {
+          Ok(Ok(Some(packet))) => Some(packet),
+          Ok(Ok(None) | Err(_)) => None,
+          Err(_) => return self.park_conn(conn, abort),
+        }
+      } else {
+        match select(abort.aborted(), conn.wire.read_packet()).await {
+          Either::Left(()) => None,
+          Either::Right(Ok(Some(packet))) => Some(packet),
+          Either::Right(Ok(None) | Err(_)) => None,
+        }
+      };
+      let Some((seq, payload)) = read else {
+        self.close_conn(conn).await;
+        return RunOutcome::Closed;
+      };
+      handled = true;
+      let started = Instant::now();
+      match command::dispatch(&mut conn.wire, &mut conn.session, seq, &payload, &abort).await {
+        Ok(Control::Continue) => {
+          let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+          let net_byte = conn
+            .wire
+            .take_tx_byte()
+            .saturating_add(payload.len() as u64);
+          conn.session.add_usage(net_byte, 1, elapsed);
+        }
+        Ok(Control::Close) => {
+          self.close_conn(conn).await;
+          return RunOutcome::Closed;
+        }
+        Err(err) => {
+          if abort.is_aborted() {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+          let _ = send_error(&mut conn.wire, seq, &err.diag()).await;
+          if matches!(err, Error::Io(_) | Error::Proto(_) | Error::Canceled) {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+        }
+      }
+    }
   }
 
   async fn resume(
     &self,
-    _idle: ResumedConn<Self::Idle>,
-    _abort: AbortToken,
-  ) -> Result<Self::Conn, Error> {
-    Err(Error::Unsupported(
-      "MariaDB idle resumption lands with the session wave",
-    ))
+    idle: ResumedConn<Self::Idle>,
+    abort: AbortToken,
+  ) -> CoreResult<Self::Conn, BaseError> {
+    let ResumedConn {
+      io,
+      tls,
+      session,
+      rx_prefix,
+      ..
+    } = idle;
+    let MariaDbIdle { session, peer, .. } = session;
+    let Some(session) = session else {
+      return Err(BaseError::Protocol("MariaDB idle session state is gone"));
+    };
+    if abort.is_aborted() {
+      return Err(BaseError::Canceled);
+    }
+    Ok(MariaDbConn {
+      wire: MariaDbWire::with_prefix(MariaDbIo::from_idle(io, tls), peer, &rx_prefix),
+      session,
+      lease: None,
+      id: 0,
+    })
   }
+
+  fn try_inline_idle(
+    &self,
+    slot: &mut Self::Idle,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    let Ok(header) = PacketHeader::decode(rx_buf) else {
+      return InlineOutcome::Unpark;
+    };
+    let end = header.frame_len();
+    let Some(payload) = rx_buf.get(4..end) else {
+      return InlineOutcome::Unpark;
+    };
+    match payload {
+      [COM_QUIT] => InlineOutcome::Close,
+      [COM_PING] => {
+        let status = slot
+          .session
+          .as_deref()
+          .map_or(SERVER_STATUS_AUTOCOMMIT, |session| {
+            if session.var.autocommit {
+              SERVER_STATUS_AUTOCOMMIT
+            } else {
+              0
+            }
+          });
+        let body = ok_payload(status);
+        let reply = PacketHeader {
+          payload_len: body.len() as u32,
+          sequence_id: header.sequence_id.wrapping_add(1),
+        };
+        tx_buf.extend_from_slice(&reply.encode());
+        tx_buf.extend_from_slice(&body);
+        InlineOutcome::Handled { consumed: end }
+      }
+      _ => InlineOutcome::Unpark,
+    }
+  }
+}
+
+/// Rejects one handshake step when the driver began draining the core.
+fn ensure_alive(abort: &AbortToken) -> Result<()> {
+  if abort.is_aborted() {
+    Err(Error::Canceled)
+  } else {
+    Ok(())
+  }
+}
+
+/// Reads one exact handshake packet while racing the shutdown token.
+async fn read_packet_abort(wire: &mut MariaDbWire, abort: &AbortToken) -> Result<(u8, Vec<u8>)> {
+  ensure_alive(abort)?;
+  match select(
+    abort.aborted(),
+    timeout(STARTUP_TIMEOUT, wire.read_packet_exact()),
+  )
+  .await
+  {
+    Either::Left(()) => Err(Error::Canceled),
+    Either::Right(Err(_)) => Err(Error::Protocol("handshake timed out")),
+    Either::Right(Ok(Ok(Some(packet)))) => Ok(packet),
+    Either::Right(Ok(Ok(None))) => Err(Error::Protocol("peer closed during handshake")),
+    Either::Right(Ok(Err(err))) => Err(err),
+  }
+}
+
+/// Sends one ERR packet.
+async fn send_error(wire: &mut MariaDbWire, seq: u8, diag: &MariaDbDiag) -> Result<()> {
+  wire
+    .write_packet(&err_payload(diag), seq.wrapping_add(1))
+    .await
+}
+
+/// Builds the access-denied diagnostic of one rejected login.
+fn access_denied(user: &str, host: &str) -> MariaDbDiag {
+  MariaDbDiag::new(
+    1045,
+    "28000",
+    format!("Access denied for user '{user}'@'{host}' (using password: YES)"),
+  )
 }
 
 /// Network tunables a MariaDB core listener starts with.

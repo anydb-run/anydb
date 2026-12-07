@@ -1,0 +1,9 @@
+//! Wire-level test modules of the MariaDB listener.
+
+pub mod auth;
+pub mod command;
+pub mod idle;
+pub mod lease;
+pub mod module;
+pub mod tls;
+pub mod usage;

@@ -2,18 +2,25 @@
 //!
 //! The crate binds the MariaDB front ends into the shared static-dispatch
 //! contracts: [`anydb_engine_spi::EngineModuleSpi`] for module registration,
-//! [`anydb_engine_spi::ProtocolServerSpi`] for the listener seam and
+//! [`anydb_engine_spi::ProtocolServerSpi`] for the listener seam,
+//! [`anydb_engine_spi::EngineAuthSpi`] for `'user'@'host'` login resolution and
 //! [`anydb_engine_spi::IdleSessionSpi`] for idle dehydration. The generic
 //! `anydb_net::CoreServer` drives acceptance and parking.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod auth;
+mod command;
 mod error;
+mod host;
+mod idle;
 mod module;
 mod server;
+mod session;
+mod wire;
 
-pub use auth::MariaDbAuth;
+pub use auth::{MariaDbAuth, MariaDbLogin};
 pub use error::{Error, Result};
+pub use idle::MariaDbIdle;
 pub use module::{LISTEN_PORT, MariaDbCore, MariaDbModule, parser, psm, sysview};
-pub use server::{MariaDbConn, MariaDbIdle, MariaDbServer, core_cfg};
+pub use server::{MariaDbConn, MariaDbHook, MariaDbServer, core_cfg};

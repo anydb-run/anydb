@@ -36,6 +36,10 @@ use crate::{
   net_tune::listener_cfg,
 };
 
+#[cfg(feature = "mariadb")]
+#[path = "mariadb.rs"]
+mod mariadb;
+
 /// One spawned listener task and the description it serves.
 type ListenerHandle = JoinHandle<Result<()>>;
 
@@ -105,6 +109,25 @@ fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
   }
 }
 
+/// Returns the acceptor slot shared by every TLS listener of this core.
+///
+/// The certificate material is identical across engines, so the SIGHUP reload
+/// watch is armed exactly once per core.
+pub(crate) fn tls_acceptor(
+  cfg: &DaemonCfg,
+  slot: &mut Option<TlsAcceptorSlot>,
+) -> Result<TlsAcceptorSlot> {
+  if let Some(slot) = slot {
+    return Ok(slot.clone());
+  }
+  let acceptor = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
+  if let Err(err) = acceptor.arm_reload() {
+    log::warn!("anydbd: TLS hot reload is unavailable: {err}");
+  }
+  *slot = Some(acceptor.clone());
+  Ok(acceptor)
+}
+
 /// Binds one listener per enabled engine module, skipping the PostgreSQL module
 /// because its wire server owns that port.
 pub(crate) fn spawn_module_listener_li(
@@ -123,21 +146,19 @@ pub(crate) fn spawn_module_listener_li(
     if !engine_cfg.enabled {
       continue;
     }
+    #[cfg(feature = "mariadb")]
+    if desc.kind == EngineKind::MariaDb {
+      handle_li.extend(mariadb::spawn_listener_li(
+        cfg,
+        engine_cfg,
+        &mut tls_slot,
+        stop,
+      )?);
+      continue;
+    }
     handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
     if let Some(addr) = engine_cfg.tls_listen {
-      // One acceptor slot per core serves every engine's TLS listener; the
-      // certificate material is identical, so the SIGHUP watch is armed once.
-      let slot = match &tls_slot {
-        Some(slot) => slot.clone(),
-        None => {
-          let slot = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
-          if let Err(err) = slot.arm_reload() {
-            log::warn!("anydbd: TLS hot reload is unavailable: {err}");
-          }
-          tls_slot = Some(slot.clone());
-          slot
-        }
-      };
+      let slot = tls_acceptor(cfg, &mut tls_slot)?;
       handle_li.push(spawn_tls_listener(addr, slot, stop)?);
     }
   }

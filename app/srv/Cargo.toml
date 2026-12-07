@@ -28,7 +28,7 @@ pg = [
   "dep:anydb_plugin_spi",
   "dep:anydb_tenant"
 ]
-mariadb = ["anydb/mariadb"]
+mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server"]
 oracle = ["anydb/oracle"]
 valkey = ["anydb/valkey"]
 builtin_all = [
@@ -78,6 +78,7 @@ anydb = { workspace = true, default-features = false }
 anydb_base.workspace = true
 anydb_catalog = { workspace = true, optional = true }
 anydb_engine_spi = { workspace = true, optional = true }
+anydb_mariadb_server = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
