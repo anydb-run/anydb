@@ -75,10 +75,7 @@ pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
 }
 
 /// Builds an auth plane serving several roles of one tenant.
-pub fn auth_with_roles(
-  identity: &Identity,
-  role_li: &[(&str, u64, RoleScope)],
-) -> MariaDbAuth {
+pub fn auth_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> MariaDbAuth {
   let auth = MariaDbAuth::local(8).expect("auth plane");
   auth.install_snapshot(snapshot_with_roles(identity, role_li));
   auth

@@ -545,10 +545,7 @@ async fn eval_expr(
     IrExpr::Numeric(value) => Ok(Some(value.to_string())),
     IrExpr::Text(value) => Ok(Some(value.to_string())),
     IrExpr::Bytea(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
-    IrExpr::Column {
-      qualifier_li,
-      name,
-    } => {
+    IrExpr::Column { qualifier_li, name } => {
       // `@@GLOBAL.VERSION` arrives as qualifier `@@GLOBAL` plus name
       // `VERSION`; joining them lets `SessionVar::text` strip the sigil and
       // the scope prefix case-insensitively.

@@ -272,8 +272,7 @@ impl<'a> DictCatalog<'a> {
   /// both match the real peer address, mirroring login resolution.
   pub(crate) fn user_visible(&self, user: &DictUser, session: &DictSession<'_>) -> bool {
     user.tenant_id == session.tenant_id
-      && (session.is_admin
-        || (user.name == session.user && host_match(&user.host, session.host)))
+      && (session.is_admin || (user.name == session.user && host_match(&user.host, session.host)))
   }
 
   /// Visible grants of the caller's tenant.

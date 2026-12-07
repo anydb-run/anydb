@@ -234,8 +234,13 @@ async fn host_wildcards_and_table_grants_limit_privileges() {
       .any(|sql| sql.contains("GRANT SELECT ON `appdb`.*"))
   );
   assert!(
-    first_col(admin.query("SELECT user FROM mysql.user").await.expect("users"))
-      .contains(&String::from("ghost"))
+    first_col(
+      admin
+        .query("SELECT user FROM mysql.user")
+        .await
+        .expect("users")
+    )
+    .contains(&String::from("ghost"))
   );
 
   // An administrator whose account is stored under a wildcard host can still
@@ -265,7 +270,8 @@ async fn host_wildcards_and_table_grants_limit_privileges() {
 #[hio::test]
 async fn qualified_ddl_rejects_an_unknown_database() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
-  let server = harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
+  let server =
+    harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
   client
     .login(&identity, &opt("alice", "acme", "appdb"))
@@ -300,7 +306,8 @@ async fn qualified_ddl_rejects_an_unknown_database() {
 #[hio::test]
 async fn qualified_ddl_targets_the_named_database() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
-  let server = harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
+  let server =
+    harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
   client
     .login(&identity, &opt("alice", "acme", "appdb"))
@@ -418,7 +425,10 @@ async fn at_variables_are_case_insensitive_and_bad_set_keeps_the_session() {
   let (server, mut client) = spawn_alice().await;
   assert!(
     cell(
-      &client.query("SELECT @@SQL_MODE").await.expect("upper sql mode"),
+      &client
+        .query("SELECT @@SQL_MODE")
+        .await
+        .expect("upper sql mode"),
       0,
       0
     )

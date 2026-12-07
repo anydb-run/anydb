@@ -110,10 +110,10 @@ async fn target_db(
 ) -> Result<DatabaseMeta> {
   let qualified = name.part_li.len() > 1;
   let db_name = if qualified {
-    name
-      .part_li
-      .get(name.part_li.len() - 2)
-      .map_or_else(|| session.database().to_owned(), |part| part.as_str().to_owned())
+    name.part_li.get(name.part_li.len() - 2).map_or_else(
+      || session.database().to_owned(),
+      |part| part.as_str().to_owned(),
+    )
   } else {
     session.database().to_owned()
   };

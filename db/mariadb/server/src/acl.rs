@@ -100,9 +100,7 @@ impl AclStore {
     let tenant_id = identity.tenant_id;
     let name = identity.role_name.as_str();
     if self.account_li.iter().any(|account| {
-      account.tenant_id == tenant_id
-        && account.name == name
-        && host_match(&account.host, host)
+      account.tenant_id == tenant_id && account.name == name && host_match(&account.host, host)
     }) {
       return;
     }

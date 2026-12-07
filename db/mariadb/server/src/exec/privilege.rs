@@ -120,7 +120,9 @@ pub(crate) fn require_ddl(
       require_table(session, engine, &def.table, current_db, PrivFlag::CREATE)
     }
     DdlAction::DropTable { table_li, .. }
-    | DdlAction::DropView { view_li: table_li, .. }
+    | DdlAction::DropView {
+      view_li: table_li, ..
+    }
     | DdlAction::DropSequence {
       sequence_li: table_li,
       ..
@@ -299,12 +301,7 @@ fn collect_stmt(stmt: &IrStmt, current_db: &str, cte_name_li: &[String], out: &m
 }
 
 /// Collects the targets of one query body.
-fn collect_body(
-  body: &SetExpr,
-  current_db: &str,
-  cte_name_li: &[String],
-  out: &mut Vec<Target>,
-) {
+fn collect_body(body: &SetExpr, current_db: &str, cte_name_li: &[String], out: &mut Vec<Target>) {
   match body {
     SetExpr::Select(core) => {
       for item in &core.item_li {
@@ -338,12 +335,7 @@ fn collect_body(
 }
 
 /// Collects the targets reachable through one `FROM` item.
-fn collect_from(
-  item: &FromItem,
-  current_db: &str,
-  cte_name_li: &[String],
-  out: &mut Vec<Target>,
-) {
+fn collect_from(item: &FromItem, current_db: &str, cte_name_li: &[String], out: &mut Vec<Target>) {
   match item {
     FromItem::Table { name, .. } => push_table(name, current_db, cte_name_li, out),
     FromItem::Subquery { query, .. } => collect_query(query, current_db, cte_name_li, out),
@@ -368,12 +360,7 @@ fn collect_from(
 }
 
 /// Collects the targets reachable through one scalar expression.
-fn collect_expr(
-  expr: &IrExpr,
-  current_db: &str,
-  cte_name_li: &[String],
-  out: &mut Vec<Target>,
-) {
+fn collect_expr(expr: &IrExpr, current_db: &str, cte_name_li: &[String], out: &mut Vec<Target>) {
   match expr {
     IrExpr::Unary { expr, .. } | IrExpr::Cast { expr, .. } | IrExpr::IsNull { expr, .. } => {
       collect_expr(expr, current_db, cte_name_li, out);
@@ -464,12 +451,7 @@ fn collect_expr(
 }
 
 /// Pushes one table reference unless it names a visible CTE.
-fn push_table(
-  name: &ObjectName,
-  current_db: &str,
-  cte_name_li: &[String],
-  out: &mut Vec<Target>,
-) {
+fn push_table(name: &ObjectName, current_db: &str, cte_name_li: &[String], out: &mut Vec<Target>) {
   let table_name = name
     .part_li
     .last()

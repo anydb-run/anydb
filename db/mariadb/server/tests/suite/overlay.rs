@@ -58,7 +58,10 @@ fn overlay_accepts_exactly_the_byte_limit() {
 
   let mut restored = MariaDbSession::new(identity(), 0, None);
   restored.restore_overlay(&payload).expect("round trip");
-  assert_eq!(restored.prepared(1).map(|entry| entry.sql.len()), Some(sql_len));
+  assert_eq!(
+    restored.prepared(1).map(|entry| entry.sql.len()),
+    Some(sql_len)
+  );
 }
 
 #[test]
