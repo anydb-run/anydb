@@ -12,7 +12,7 @@ use anydb_mariadb_proto::{
   SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, SERVER_VERSION, StmtExecute, encode_binary_row,
   encode_text_row, text_column,
 };
-use anydb_sql_ir::{FromItem, IrExpr, IrStmt, SelectCore, SetExpr, ShowTarget};
+use anydb_sql_ir::{FromItem, IrExpr, IrStmt, SelectCore, SetExpr, ShowStmt};
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
@@ -159,8 +159,7 @@ async fn handle_query(
     return Ok(Control::Continue);
   };
   if let IrStmt::Show(show) = stmt {
-    handle_show(wire, session, seq, &show.target).await?;
-    return Ok(Control::Continue);
+    return serve_show(wire, session, seq, show).await;
   }
   if let IrStmt::Select(query) = stmt
     && (is_sleep_query(text) || is_session_function_query(text))
@@ -221,7 +220,8 @@ fn is_session_function_query(text: &str) -> bool {
   !lowered.contains(" from ")
     && (lowered.contains("database()")
       || lowered.contains("version()")
-      || lowered.contains("last_insert_id()"))
+      || lowered.contains("last_insert_id()")
+      || lowered.contains("@@"))
 }
 
 /// Parses one `USE <database>` statement.
@@ -277,26 +277,17 @@ async fn send_outcome(
 }
 
 /// Serves one `SHOW` statement.
-async fn handle_show(
+async fn serve_show(
   wire: &mut MariaDbWire,
-  session: &MariaDbSession,
+  session: &mut MariaDbSession,
   seq: u8,
-  target: &ShowTarget,
-) -> Result<()> {
-  match target {
-    ShowTarget::Variable(name) => {
-      let name = name.as_str();
-      let value = session
-        .var
-        .text(name.trim_start_matches('@'))
-        .unwrap_or_default();
-      let column = name.as_bytes().to_vec();
-      let column_li = [text_column(&column, b"", b"")];
-      let row = vec![Some(value.into_bytes())];
-      send_result_set(wire, seq, &column_li, &[row], false, session).await
-    }
-    _ => send_ok(wire, seq, session).await,
+  show: &ShowStmt,
+) -> Result<Control> {
+  match exec::show::run(session, show) {
+    Ok(outcome) => send_outcome(wire, seq, session, &outcome, false).await?,
+    Err(err) => send_error(wire, seq, &err.diag()).await?,
   }
+  Ok(Control::Continue)
 }
 
 /// Serves one `COM_STMT_PREPARE` frame.
@@ -409,8 +400,7 @@ async fn handle_execute(
     return Ok(Control::Continue);
   };
   if let IrStmt::Show(show) = stmt {
-    handle_show(wire, session, seq, &show.target).await?;
-    return Ok(Control::Continue);
+    return serve_show(wire, session, seq, show).await;
   }
   if let IrStmt::Select(query) = stmt
     && (is_sleep_query(&text) || is_session_function_query(&text))

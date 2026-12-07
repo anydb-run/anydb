@@ -23,6 +23,7 @@ use crate::{
   engine::{SqlErr, TenantCatalog},
   error::{Error, Result},
   exec::{QueryCtx, util::plan_err},
+  sysview::{self, MariaDbSysCatalog},
 };
 
 /// One base-table scan materialized before plan compilation.
@@ -36,9 +37,13 @@ pub(crate) async fn materialize(
   let view = TenantCatalog::new(ctx.dir, ctx.tenant_id);
   let bind_ctx =
     BindContext::<MariaDbDialect>::new(ctx.tenant_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
-  let plan = IrBinder::<_, MariaDbDialect>::new(&view, bind_ctx, RoleContext::role(ctx.role_id))
-    .bind(stmt)
-    .map_err(|err| Error::from(plan_err(&err)))?;
+  let plan = IrBinder::<_, MariaDbDialect, MariaDbSysCatalog>::new(
+    &view,
+    bind_ctx,
+    RoleContext::role(ctx.role_id),
+  )
+  .bind(stmt)
+  .map_err(|err| Error::from(plan_err(&err)))?;
   let scan_li = read_scan_li(&view, ctx, &plan).await?;
   let plan_rc = Rc::new(plan);
   let name_li = plan_rc
@@ -119,6 +124,16 @@ async fn read_scan_li(
 ) -> Result<Vec<ScanRows>> {
   let mut out = Vec::new();
   for (idx, node) in plan.node_li.iter().enumerate() {
+    if let PlanNode::SysViewScan(scan) = node {
+      let plan_id = PlanId(u32::try_from(idx).unwrap_or(u32::MAX));
+      let Some((out_ty, row_li)) = sysview::render_view_id(ctx, scan.view_id) else {
+        return Err(Error::from(SqlErr::internal(
+          "unknown virtual system relation",
+        )));
+      };
+      out.push((plan_id, row_li, out_ty));
+      continue;
+    }
     let PlanNode::Scan(scan) = node else {
       continue;
     };

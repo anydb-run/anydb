@@ -1,7 +1,7 @@
 mod common;
 
 use anydb_mariadb_parser::{ParseError, parse_native};
-use anydb_sql_ir::{IrStmt, ShowStmt, ShowTarget};
+use anydb_sql_ir::{Ident, IrStmt, ObjectName, ShowStmt, ShowTarget};
 
 fn show(sql: &str) -> ShowStmt {
   let mut stmt_li = common::parse(sql);
@@ -17,7 +17,8 @@ fn show_tables_carries_schema_and_like_filter() {
   assert_eq!(
     show.target,
     ShowTarget::TableList {
-      schema: Some("app".into())
+      schema: Some("app".into()),
+      full: false
     }
   );
   assert_eq!(show.filter.as_deref(), Some("user%"));
@@ -26,7 +27,12 @@ fn show_tables_carries_schema_and_like_filter() {
 #[test]
 fn show_variables_uses_the_variable_list_target() {
   let show = show("SHOW VARIABLES LIKE 'max%'");
-  assert_eq!(show.target, ShowTarget::VariableList);
+  assert_eq!(
+    show.target,
+    ShowTarget::VariableList {
+      scope: anydb_sql_ir::ShowScope::Session
+    }
+  );
   assert_eq!(show.filter.as_deref(), Some("max%"));
 }
 
@@ -74,10 +80,82 @@ fn show_single_variable_is_lowered_to_a_variable_target() {
 }
 
 #[test]
+fn diagnostic_show_classes_are_lowered() {
+  assert_eq!(show("SHOW WARNINGS").target, ShowTarget::WarningList);
+  assert_eq!(show("SHOW ERRORS").target, ShowTarget::ErrorList);
+  assert_eq!(
+    show("SHOW FULL PROCESSLIST").target,
+    ShowTarget::ProcessList { full: true }
+  );
+  assert_eq!(
+    show("SHOW GLOBAL STATUS LIKE 'Threads%'").target,
+    ShowTarget::StatusList {
+      scope: anydb_sql_ir::ShowScope::Global
+    }
+  );
+  assert_eq!(show("SHOW ENGINES").target, ShowTarget::EngineList);
+}
+
+#[test]
+fn column_and_index_show_carry_the_relation() {
+  assert_eq!(
+    show("SHOW FULL COLUMNS FROM user FROM app").target,
+    ShowTarget::ColumnList {
+      table: ObjectName::simple("user"),
+      schema: Some("app".into()),
+      full: true,
+    }
+  );
+  assert_eq!(
+    show("SHOW INDEX FROM app.user").target,
+    ShowTarget::IndexList {
+      table: ObjectName::new(vec![Ident::new("app"), Ident::new("user")]),
+      schema: None,
+    }
+  );
+}
+
+#[test]
+fn current_user_grant_list_names_the_session() {
+  assert_eq!(
+    show("SHOW GRANTS FOR CURRENT_USER()").target,
+    ShowTarget::GrantList {
+      user: None,
+      host: None,
+    }
+  );
+}
+
+#[test]
+fn account_and_privilege_statements_are_lowered() {
+  for (sql, marker) in [
+    (
+      "CREATE USER IF NOT EXISTS 'bob'@'%' IDENTIFIED BY 'pw'",
+      "CreateUser",
+    ),
+    (
+      "ALTER USER 'bob'@'localhost' IDENTIFIED BY 'pw2'",
+      "AlterUser",
+    ),
+    ("DROP USER IF EXISTS 'bob'@'%'", "DropUser"),
+    ("GRANT SELECT, INSERT ON app.* TO 'bob'@'%'", "Grant"),
+    ("REVOKE SELECT ON app.* FROM 'bob'@'%'", "Revoke"),
+    ("FLUSH PRIVILEGES", "FlushPrivileges"),
+  ] {
+    let stmt_li = common::parse(sql);
+    let IrStmt::Ddl(ddl) = &stmt_li[0] else {
+      panic!("expected a DDL statement for {sql}");
+    };
+    let rendered = format!("{:?}", ddl.action);
+    assert!(rendered.contains(marker), "{sql}: {rendered}");
+  }
+}
+
+#[test]
 fn unimplemented_show_class_reports_a_front_end_gap() {
-  match parse_native("SHOW WARNINGS") {
-    Err(ParseError::NotImplemented(feature)) => assert_eq!(feature, "SHOW WARNINGS"),
-    _ => panic!("expected SHOW WARNINGS to be unsupported"),
+  match parse_native("SHOW PLUGINS") {
+    Err(ParseError::NotImplemented(feature)) => assert_eq!(feature, "SHOW PLUGINS"),
+    _ => panic!("expected SHOW PLUGINS to be unsupported"),
   }
 }
 

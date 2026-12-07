@@ -400,19 +400,55 @@ pub struct MergeStmt {
   pub returning_li: Vec<SelectItem>,
 }
 
+/// Scope of one `SHOW VARIABLES` or `SHOW STATUS` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowScope {
+  /// Session-scoped values (the default).
+  #[default]
+  Session,
+  /// Server-wide values.
+  Global,
+}
+
 /// Target of a `SHOW` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShowTarget {
   /// One configuration variable.
   Variable(Ident),
-  /// All configuration variables.
-  VariableList,
+  /// All configuration variables of one scope.
+  VariableList {
+    /// Requested scope.
+    scope: ShowScope,
+  },
+  /// All server status counters of one scope.
+  StatusList {
+    /// Requested scope.
+    scope: ShowScope,
+  },
   /// All databases.
   DatabaseList,
   /// All schemas.
   SchemaList,
   /// All tables, optionally filtered by schema.
   TableList {
+    /// Optional schema restriction.
+    schema: Option<Ident>,
+    /// Whether `FULL` asked for the table type column.
+    full: bool,
+  },
+  /// Columns of one relation.
+  ColumnList {
+    /// Inspected relation.
+    table: ObjectName,
+    /// Optional schema restriction.
+    schema: Option<Ident>,
+    /// Whether `FULL` asked for collation and comment columns.
+    full: bool,
+  },
+  /// Indexes of one relation.
+  IndexList {
+    /// Inspected relation.
+    table: ObjectName,
     /// Optional schema restriction.
     schema: Option<Ident>,
   },
@@ -423,6 +459,41 @@ pub enum ShowTarget {
   },
   /// The `CREATE TABLE` text of one relation.
   CreateTable(ObjectName),
+  /// The `CREATE DATABASE` text of one database.
+  CreateDatabase(Ident),
+  /// Supported storage engines.
+  EngineList,
+  /// Supported character sets.
+  CharsetList {
+    /// Optional `LIKE` pattern.
+    pattern: Option<String>,
+  },
+  /// Supported collations.
+  CollationList {
+    /// Optional `LIKE` pattern.
+    pattern: Option<String>,
+  },
+  /// Triggers of one schema.
+  TriggerList {
+    /// Optional schema restriction.
+    schema: Option<Ident>,
+  },
+  /// Connected session list.
+  ProcessList {
+    /// Whether `FULL` was present.
+    full: bool,
+  },
+  /// Grants of one account, or of the current session.
+  GrantList {
+    /// Optional account name.
+    user: Option<Ident>,
+    /// Optional account host.
+    host: Option<String>,
+  },
+  /// Diagnostics of the previous statement.
+  WarningList,
+  /// Error diagnostics of the previous statement.
+  ErrorList,
 }
 
 /// Dialect-neutral `SHOW` statement.
@@ -432,6 +503,8 @@ pub struct ShowStmt {
   pub target: ShowTarget,
   /// Optional `LIKE` filter.
   pub filter: Option<String>,
+  /// Optional `WHERE` predicate over the rendered result columns.
+  pub where_clause: Option<Box<IrExpr>>,
 }
 
 /// One parsed statement in the shared representation.

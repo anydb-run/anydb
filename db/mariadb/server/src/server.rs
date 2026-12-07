@@ -366,6 +366,7 @@ impl MariaDbServer {
     let usage_sink = self.usage.as_ref().map(UsageSender::sink);
     let mut session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
     session.client_deprecate_eof = response.capability & CLIENT_DEPRECATE_EOF != 0;
+    session.peer_host = peer_host.map(LocalHipStr::from);
     session.engine = Some(self.engine()?);
     if let Err(err) = wire
       .write_packet(&ok_payload(SERVER_STATUS_AUTOCOMMIT), seq.wrapping_add(1))
@@ -454,6 +455,7 @@ pub struct MariaDbHook {
 impl CoreHook<MariaDbServer> for MariaDbHook {
   fn conn_started(&self, id: u64, conn: &mut MariaDbConn) {
     conn.id = id;
+    conn.session.connection_id = id;
     if let Some(lease) = conn.lease.take() {
       self.guard.borrow_mut().insert(id, lease);
     }

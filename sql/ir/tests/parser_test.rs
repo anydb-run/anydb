@@ -17,8 +17,12 @@ impl SqlParserSpi for DemoParser {
     let lowered = trimmed.to_ascii_lowercase();
     match lowered.as_str() {
       "show tables" => Ok(vec![IrStmt::Show(Box::new(ShowStmt {
-        target: ShowTarget::TableList { schema: None },
+        target: ShowTarget::TableList {
+          schema: None,
+          full: false,
+        },
         filter: None,
+        where_clause: None,
       }))]),
       "select 1" => Ok(vec![IrStmt::Select(Box::new(QueryStmt {
         body: SetExpr::Select(Box::new(SelectCore {
@@ -59,7 +63,13 @@ fn dispatches_to_the_selected_parser() {
 
   let show_li = parse_sql::<DemoParser>("  SHOW TABLES  ").expect("trimmed input is accepted");
   match &show_li[0] {
-    IrStmt::Show(show) => assert_eq!(show.target, ShowTarget::TableList { schema: None }),
+    IrStmt::Show(show) => assert_eq!(
+      show.target,
+      ShowTarget::TableList {
+        schema: None,
+        full: false
+      }
+    ),
     _ => panic!("expected a SHOW statement"),
   }
 }

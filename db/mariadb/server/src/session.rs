@@ -24,40 +24,13 @@ pub const OVERLAY_INITIAL_CAPACITY: usize = 112;
 /// Hard ceiling of one dehydrated MariaDB session overlay.
 pub const MAX_USERLAND_OVERLAY_BYTE: usize = 112;
 
-/// Session variables MariaDB clients can change at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionVar {
-  /// `max_execution_time`, in milliseconds; zero disables the limit.
-  pub max_execution_time_ms: u64,
-  /// `autocommit` mode.
-  pub autocommit: bool,
-}
+mod var;
 
-impl Default for SessionVar {
-  #[inline]
-  fn default() -> Self {
-    Self {
-      max_execution_time_ms: 0,
-      autocommit: true,
-    }
-  }
-}
-
-impl SessionVar {
-  /// Textual value of one session variable.
-  #[must_use]
-  pub fn text(&self, name: &str) -> Option<String> {
-    match name {
-      "max_execution_time" => Some(self.max_execution_time_ms.to_string()),
-      "autocommit" => Some(if self.autocommit {
-        String::from("ON")
-      } else {
-        String::from("OFF")
-      }),
-      _ => None,
-    }
-  }
-}
+pub use var::{CHARSET_LI, COLLATION_LI, IsolationKind, SessionVar, TIME_ZONE_LI, VAR_NAME_LI};
+use var::{
+  charset_index, collation_index, isolation_code, isolation_from, parse_bool, sql_mode_mask,
+  unquote,
+};
 
 /// One prepared statement retained by a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,13 +71,17 @@ pub struct MariaDbSession {
   pub last_insert_id: u64,
   /// `affected_row_cnt` of the most recent statement.
   pub affected_row_cnt: u64,
+  /// Peer host of the connection, when the transport exposes one.
+  pub peer_host: Option<LocalHipStr<'static>>,
+  /// Driver connection identifier; zero before `conn_started`.
+  pub connection_id: u64,
 }
 
 impl MariaDbSession {
   /// Creates a zeroed session with default variables.
   #[must_use]
   pub fn new(identity: SessionIdentity, node_id: u64, usage_sink: Option<UsageSink>) -> Self {
-    let effective = resolve_timeout(SessionVar::default(), &identity);
+    let effective = resolve_timeout(&SessionVar::default(), &identity);
     let mut usage = UsageSlice::new(
       EngineKind::MariaDb,
       node_id,
@@ -127,6 +104,8 @@ impl MariaDbSession {
       txn: None,
       last_insert_id: 0,
       affected_row_cnt: 0,
+      peer_host: None,
+      connection_id: 0,
     }
   }
 
@@ -169,7 +148,7 @@ impl MariaDbSession {
 
   /// Recomputes the effective timeouts after a `SET` statement.
   pub fn recompute_timeout(&mut self) {
-    self.effective = resolve_timeout(self.var, &self.identity);
+    self.effective = resolve_timeout(&self.var, &self.identity);
   }
 
   /// Applies a parsed `SET` statement to the session variables.
@@ -187,11 +166,18 @@ impl MariaDbSession {
     while let Some(after) = strip_modifier(rest) {
       rest = after.trim_start();
     }
-    if starts_word(rest, "NAMES")
-      || starts_word(rest, "CHARACTER")
-      || starts_word(rest, "PASSWORD")
-      || starts_word(rest, "TRANSACTION")
-    {
+    if let Some(after) = strip_word(rest, "NAMES") {
+      return self.apply_names(after);
+    }
+    if let Some(after) = strip_word(rest, "CHARACTER") {
+      let after = strip_word(after.trim_start(), "SET").unwrap_or(after);
+      return self.apply_character_set(after);
+    }
+    if let Some(after) = strip_word(rest, "TRANSACTION") {
+      self.apply_transaction(after);
+      return Ok(());
+    }
+    if starts_word(rest, "PASSWORD") {
       return Ok(());
     }
     for part in split_top_level(rest, b',') {
@@ -201,6 +187,48 @@ impl MariaDbSession {
       apply_assignment(self, normalize_target(target), value.trim())?;
     }
     Ok(())
+  }
+
+  /// Applies `SET NAMES <charset> [COLLATE <collation>]`.
+  fn apply_names(&mut self, rest: &str) -> Result<()> {
+    let mut part_li = rest.split_whitespace();
+    let Some(charset) = part_li.next().map(unquote) else {
+      return Ok(());
+    };
+    let index = charset_index(charset).ok_or(Error::Protocol("unknown character set"))?;
+    self.var.charset_client = index;
+    self.var.charset_connection = index;
+    self.var.charset_results = index;
+    if part_li
+      .next()
+      .is_some_and(|word| word.eq_ignore_ascii_case("COLLATE"))
+      && let Some(collation) = part_li.next().map(unquote)
+      && let Some(index) = collation_index(collation)
+    {
+      self.var.collation_connection = index;
+    }
+    Ok(())
+  }
+
+  /// Applies `SET CHARACTER SET <charset>`.
+  fn apply_character_set(&mut self, rest: &str) -> Result<()> {
+    let Some(charset) = rest.split_whitespace().next().map(unquote) else {
+      return Ok(());
+    };
+    let index = charset_index(charset).ok_or(Error::Protocol("unknown character set"))?;
+    self.var.charset_client = index;
+    self.var.charset_connection = index;
+    self.var.charset_results = index;
+    Ok(())
+  }
+
+  /// Applies `SET TRANSACTION ISOLATION LEVEL <level>`.
+  fn apply_transaction(&mut self, rest: &str) {
+    let lowered = rest.trim();
+    let level = strip_prefix_ascii(lowered, "ISOLATION LEVEL ").unwrap_or(lowered);
+    if let Some(isolation) = IsolationKind::parse(level) {
+      self.var.isolation = isolation;
+    }
   }
 
   /// Restores default variables and drops every prepared statement.
@@ -269,7 +297,28 @@ impl MariaDbSession {
     let mut out = Vec::with_capacity(OVERLAY_INITIAL_CAPACITY);
     out.push(u8::from(self.var.autocommit));
     out.extend_from_slice(&self.var.max_execution_time_ms.to_le_bytes());
+    out.extend_from_slice(&self.var.sql_mode.to_le_bytes());
+    out.push(isolation_code(self.var.isolation));
+    out.push(self.var.time_zone);
+    out.push(self.var.charset_client);
+    out.push(self.var.charset_connection);
+    out.push(self.var.charset_results);
+    out.push(self.var.collation_connection);
+    out.push(self.var.collation_server);
+    out.extend_from_slice(&self.var.interactive_timeout.to_le_bytes());
+    out.extend_from_slice(&self.var.wait_timeout.to_le_bytes());
+    out.extend_from_slice(&self.var.net_write_timeout.to_le_bytes());
+    out.extend_from_slice(&self.var.net_read_timeout.to_le_bytes());
+    out.extend_from_slice(&self.var.max_allowed_packet.to_le_bytes());
+    out.push(u8::from(self.var.sql_auto_is_null));
+    out.push(self.var.lower_case_table_names);
+    let init_len = u16::try_from(self.var.init_connect.len()).ok()?;
+    out.extend_from_slice(&init_len.to_le_bytes());
+    out.extend_from_slice(self.var.init_connect.as_bytes());
     out.extend_from_slice(&self.last_insert_id.to_le_bytes());
+    if out.len() > MAX_USERLAND_OVERLAY_BYTE {
+      return None;
+    }
     let cnt = u16::try_from(self.prep.len()).ok()?;
     out.extend_from_slice(&cnt.to_le_bytes());
     for (id, entry) in &self.prep {
@@ -307,6 +356,24 @@ impl MariaDbSession {
     };
     let autocommit = cur.u8()? != 0;
     let max_execution_time_ms = cur.u64_le()?;
+    let sql_mode = cur.u16_le()?;
+    let isolation = isolation_from(cur.u8()?);
+    let time_zone = cur.u8()?;
+    let charset_client = cur.u8()?;
+    let charset_connection = cur.u8()?;
+    let charset_results = cur.u8()?;
+    let collation_connection = cur.u8()?;
+    let collation_server = cur.u8()?;
+    let interactive_timeout = cur.u32_le()?;
+    let wait_timeout = cur.u32_le()?;
+    let net_write_timeout = cur.u32_le()?;
+    let net_read_timeout = cur.u32_le()?;
+    let max_allowed_packet = cur.u32_le()?;
+    let sql_auto_is_null = cur.u8()? != 0;
+    let lower_case_table_names = cur.u8()?;
+    let init_len = usize::from(cur.u16_le()?);
+    let init_connect = String::from_utf8(cur.take(init_len)?.to_vec())
+      .map_err(|_| Error::Protocol("invalid init_connect"))?;
     let last_insert_id = cur.u64_le()?;
     let cnt = usize::from(cur.u16_le()?);
     let mut prep = HashMap::with_capacity(cnt);
@@ -332,6 +399,22 @@ impl MariaDbSession {
     self.var = SessionVar {
       max_execution_time_ms,
       autocommit,
+      sql_mode,
+      isolation,
+      time_zone,
+      charset_client,
+      charset_connection,
+      charset_results,
+      collation_connection,
+      collation_server,
+      interactive_timeout,
+      wait_timeout,
+      net_write_timeout,
+      net_read_timeout,
+      max_allowed_packet,
+      sql_auto_is_null,
+      lower_case_table_names,
+      init_connect: LocalHipStr::from(init_connect),
     };
     self.prep = prep;
     self.next_stmt = self.next_stmt.max(max_id.saturating_add(1));
@@ -381,7 +464,7 @@ impl MariaDbSession {
 }
 
 /// Resolves the four-level timeout clamp of one identity.
-fn resolve_timeout(var: SessionVar, identity: &SessionIdentity) -> EffectiveTimeout {
+fn resolve_timeout(var: &SessionVar, identity: &SessionIdentity) -> EffectiveTimeout {
   let session = TimeoutCfg {
     statement_ms: var.max_execution_time_ms,
     ..TimeoutCfg::default()
@@ -396,33 +479,86 @@ fn resolve_timeout(var: SessionVar, identity: &SessionIdentity) -> EffectiveTime
 
 /// Applies one `name = value` assignment.
 fn apply_assignment(session: &mut MariaDbSession, name: String, value: &str) -> Result<()> {
+  let raw = unquote(value);
   match name.as_str() {
     "max_execution_time" => {
-      let ms = value
-        .trim_matches(|ch| ch == '\'' || ch == '"')
+      session.var.max_execution_time_ms = raw
         .parse::<u64>()
         .map_err(|_| Error::Protocol("invalid max_execution_time"))?;
-      session.var.max_execution_time_ms = ms;
       session.recompute_timeout();
     }
     "autocommit" => {
       session.var.autocommit = parse_bool(value).ok_or(Error::Protocol("invalid autocommit"))?;
+    }
+    "sql_mode" => {
+      session.var.sql_mode = sql_mode_mask(raw);
+    }
+    "transaction_isolation" | "tx_isolation" => {
+      if let Some(isolation) = IsolationKind::parse(raw) {
+        session.var.isolation = isolation;
+      }
+    }
+    "character_set_client" => {
+      session.var.charset_client =
+        charset_index(raw).ok_or(Error::Protocol("unknown character set"))?;
+    }
+    "character_set_connection" => {
+      session.var.charset_connection =
+        charset_index(raw).ok_or(Error::Protocol("unknown character set"))?;
+    }
+    "character_set_results" => {
+      session.var.charset_results =
+        charset_index(raw).ok_or(Error::Protocol("unknown character set"))?;
+    }
+    "collation_connection" => {
+      session.var.collation_connection =
+        collation_index(raw).ok_or(Error::Protocol("unknown collation"))?;
+    }
+    "collation_server" => {
+      session.var.collation_server =
+        collation_index(raw).ok_or(Error::Protocol("unknown collation"))?;
+    }
+    "time_zone" => {
+      session.var.time_zone = TIME_ZONE_LI
+        .iter()
+        .position(|zone| zone.eq_ignore_ascii_case(raw))
+        .map_or(0, |index| u8::try_from(index).unwrap_or(0));
+    }
+    "init_connect" => {
+      session.var.init_connect = LocalHipStr::from(raw.to_owned());
+    }
+    "interactive_timeout" => {
+      session.var.interactive_timeout = parse_u32(raw, "interactive_timeout")?;
+    }
+    "wait_timeout" => {
+      session.var.wait_timeout = parse_u32(raw, "wait_timeout")?;
+    }
+    "net_write_timeout" => {
+      session.var.net_write_timeout = parse_u32(raw, "net_write_timeout")?;
+    }
+    "net_read_timeout" => {
+      session.var.net_read_timeout = parse_u32(raw, "net_read_timeout")?;
+    }
+    "max_allowed_packet" => {
+      session.var.max_allowed_packet = parse_u32(raw, "max_allowed_packet")?;
+    }
+    "sql_auto_is_null" => {
+      session.var.sql_auto_is_null =
+        parse_bool(value).ok_or(Error::Protocol("invalid sql_auto_is_null"))?;
+    }
+    "lower_case_table_names" => {
+      session.var.lower_case_table_names = raw
+        .parse::<u8>()
+        .map_err(|_| Error::Protocol("invalid lower_case_table_names"))?;
     }
     _ => {}
   }
   Ok(())
 }
 
-/// Parses a boolean session value.
-fn parse_bool(raw: &str) -> Option<bool> {
-  let text = raw.trim_matches(|ch| ch == '\'' || ch == '"');
-  if text == "1" || text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") {
-    return Some(true);
-  }
-  if text == "0" || text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false") {
-    return Some(false);
-  }
-  None
+/// Parses one unsigned session counter.
+fn parse_u32(raw: &str, name: &'static str) -> Result<u32> {
+  raw.parse::<u32>().map_err(|_| Error::Protocol(name))
 }
 
 /// Strips one leading keyword when it is followed by a boundary.

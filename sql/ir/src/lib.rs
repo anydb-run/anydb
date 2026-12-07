@@ -18,8 +18,9 @@ mod shared;
 mod stmt;
 
 pub use ddl::{
-  AlterTableAction, ColumnDef, ConstraintKind, DdlAction, DdlStmt, IndexColumn, IndexDef,
-  ReferentialAction, SequenceDef, TableConstraint, TableDef, ViewDef,
+  AlterTableAction, ColumnDef, ConstraintKind, DdlAction, DdlStmt, GrantScope, IndexColumn,
+  IndexDef, ReferentialAction, SequenceDef, TableConstraint, TableDef, UserIdent, UserSpec,
+  ViewDef,
 };
 pub use error::{Error, Result};
 pub use expr::{
@@ -35,5 +36,5 @@ pub use stmt::{
   Assignment, ConflictAction, ConflictClause, ConflictTarget, Cte, DeleteStmt, FromItem,
   InsertSource, InsertStmt, IrStmt, IsolationLevel, JoinCondition, LockingClause, MergeAction,
   MergeSource, MergeStmt, MergeWhen, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr,
-  ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
+  ShowScope, ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
 };

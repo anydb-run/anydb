@@ -619,8 +619,10 @@ name = "anydb_mariadb_sysview"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_catalog",
  "anydb_mariadb_err",
  "anydb_sql_dialect",
+ "anydb_usage",
  "thiserror 2.0.21",
 ]
 

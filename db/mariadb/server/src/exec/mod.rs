@@ -9,25 +9,28 @@
 mod ddl;
 mod dml;
 pub(crate) mod select;
+pub(crate) mod show;
+mod user;
 mod util;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{RoleId, TenantId, TimeoutBudget};
+use anydb_base::{PrivFlag, RoleId, TenantId, TimeoutBudget, UsageSlice};
 use anydb_catalog::DatabaseMeta;
 use anydb_exec::ddl_implicit_commit;
 use anydb_sql_dialect::MariaDbDialect;
-use anydb_sql_ir::{IrStmt, TxnStmt};
+use anydb_sql_ir::{DdlAction, IrStmt, TxnStmt};
 use anydb_store::SqlTxn;
 use hio::sync::Mutex;
 use hio_sync::AbortToken;
 pub(crate) use util::{placeholder_pos_li, substitute_param_li};
 
 use crate::{
+  acl::is_admin,
   engine::{Directory, MariaDbEngine, SqlErr},
   error::{Error, Result},
   exec::util::datum_raw,
-  session::MariaDbSession,
+  session::{MariaDbSession, SessionVar},
 };
 
 /// Owned result of one executed statement.
@@ -59,6 +62,16 @@ pub(crate) struct QueryCtx<'a> {
   pub user: &'a str,
   /// Authenticated role.
   pub role_id: RoleId,
+  /// Peer host of the connection.
+  pub host: &'a str,
+  /// Whether the caller is administratively privileged.
+  pub is_admin: bool,
+  /// Driver connection identifier.
+  pub connection_id: u64,
+  /// Session billing counters.
+  pub usage: &'a UsageSlice,
+  /// Session variables.
+  pub var: &'a SessionVar,
   /// Active storage transaction.
   pub txn: &'a Rc<Mutex<SqlTxn>>,
   /// Statement deadline budget.
@@ -74,6 +87,9 @@ pub(crate) async fn run(
   raw: &str,
   abort: &AbortToken,
 ) -> Result<Outcome> {
+  let engine = session.engine()?;
+  let host = session.peer_host.as_deref().unwrap_or("%");
+  engine.acl_mut().ensure_login(&session.identity, host);
   match stmt {
     IrStmt::Transaction(txn_stmt) => run_txn(session, txn_stmt).await,
     IrStmt::Ddl(ddl_stmt) => {
@@ -82,7 +98,7 @@ pub(crate) async fn run(
       if implicit {
         implicit_commit(session).await?;
       }
-      let outcome = ddl::run(&engine, session, &ddl_stmt.action, raw).await?;
+      let outcome = run_ddl(&engine, session, &ddl_stmt.action, raw).await?;
       if implicit {
         implicit_commit(session).await?;
       }
@@ -92,6 +108,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
+      check_priv(session, &engine, PrivFlag::SELECT)?;
       let outcome = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -100,6 +117,11 @@ pub(crate) async fn run(
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
+          host: session.peer_host.as_deref().unwrap_or("%"),
+          is_admin: is_admin(&session.identity),
+          connection_id: session.connection_id,
+          usage: &session.usage,
+          var: &session.var,
           txn: &txn,
           budget,
           abort,
@@ -124,6 +146,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
+      check_priv(session, &engine, PrivFlag::INSERT)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -132,6 +155,11 @@ pub(crate) async fn run(
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
+          host: session.peer_host.as_deref().unwrap_or("%"),
+          is_admin: is_admin(&session.identity),
+          connection_id: session.connection_id,
+          usage: &session.usage,
+          var: &session.var,
           txn: &txn,
           budget,
           abort,
@@ -150,6 +178,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
+      check_priv(session, &engine, PrivFlag::UPDATE)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -158,6 +187,11 @@ pub(crate) async fn run(
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
+          host: session.peer_host.as_deref().unwrap_or("%"),
+          is_admin: is_admin(&session.identity),
+          connection_id: session.connection_id,
+          usage: &session.usage,
+          var: &session.var,
           txn: &txn,
           budget,
           abort,
@@ -175,6 +209,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
+      check_priv(session, &engine, PrivFlag::DELETE)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -183,6 +218,11 @@ pub(crate) async fn run(
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
+          host: session.peer_host.as_deref().unwrap_or("%"),
+          is_admin: is_admin(&session.identity),
+          connection_id: session.connection_id,
+          usage: &session.usage,
+          var: &session.var,
           txn: &txn,
           budget,
           abort,
@@ -201,8 +241,64 @@ pub(crate) async fn run(
       "42000",
       "MERGE is not supported by MariaDB",
     ))),
-    IrStmt::Show(_) => Ok(Outcome::default()),
+    IrStmt::Show(show) => show::run(session, show),
   }
+}
+
+/// Dispatches one DDL action, routing account statements to the ACL store.
+async fn run_ddl(
+  engine: &MariaDbEngine,
+  session: &mut MariaDbSession,
+  action: &DdlAction,
+  raw: &str,
+) -> Result<Outcome> {
+  match action {
+    DdlAction::CreateUser { .. }
+    | DdlAction::AlterUser { .. }
+    | DdlAction::DropUser { .. }
+    | DdlAction::Grant { .. }
+    | DdlAction::Revoke { .. }
+    | DdlAction::FlushPrivileges => user::run(engine, session, action),
+    DdlAction::CreateTable { .. } => {
+      check_priv(session, engine, PrivFlag::CREATE)?;
+      ddl::run(engine, session, action, raw).await
+    }
+    DdlAction::DropTable { .. } => {
+      check_priv(session, engine, PrivFlag::TRUNCATE)?;
+      ddl::run(engine, session, action, raw).await
+    }
+    _ => ddl::run(engine, session, action, raw).await,
+  }
+}
+
+/// Rejects one statement whose account lacks `need` on the current database.
+fn check_priv(session: &MariaDbSession, engine: &MariaDbEngine, need: PrivFlag) -> Result<()> {
+  if is_admin(&session.identity) {
+    return Ok(());
+  }
+  let db_name = session.database();
+  if db_name.is_empty() {
+    return Ok(());
+  }
+  let host = session.peer_host.as_deref().unwrap_or("%");
+  if engine.acl().has_priv(
+    session.identity.tenant_id,
+    session.identity.role_name.as_str(),
+    host,
+    db_name,
+    need,
+  ) {
+    return Ok(());
+  }
+  Err(Error::from(SqlErr::new(
+    1142,
+    "42000",
+    format!(
+      "Access denied for user '{}'@'{}' to database '{db_name}'",
+      session.identity.role_name.as_str(),
+      host
+    ),
+  )))
 }
 
 /// Switches the session database to an existing one.

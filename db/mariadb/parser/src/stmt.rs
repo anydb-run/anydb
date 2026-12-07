@@ -7,7 +7,7 @@ use anydb_sql_ir::{
 use crate::{
   ParseOpt, ddl, dml,
   lexer::{Token, TokenKind, decode_ident, decode_string, tokenize},
-  show, source,
+  show, source, user,
 };
 
 /// Recursive-descent cursor over one statement token stream.
@@ -254,6 +254,18 @@ impl<'a> Parser<'a> {
       let stmt = dml::parse_delete(self)?;
       self.expect_eof()?;
       return Ok(vec![IrStmt::Delete(Box::new(stmt))]);
+    }
+    if (self.at_word("CREATE") || self.at_word("ALTER") || self.at_word("DROP"))
+      && self.word_at(1, "USER")
+    {
+      let stmt = user::parse_user_admin(self)?;
+      self.expect_eof()?;
+      return Ok(vec![stmt]);
+    }
+    if self.at_word("GRANT") || self.at_word("REVOKE") || self.at_word("FLUSH") {
+      let stmt = user::parse_user_admin(self)?;
+      self.expect_eof()?;
+      return Ok(vec![stmt]);
     }
     if self.at_word("CREATE")
       || self.at_word("ALTER")
