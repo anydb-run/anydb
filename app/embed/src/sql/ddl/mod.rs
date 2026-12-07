@@ -1,8 +1,9 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
+#[cfg(feature = "pg_abi")]
+use std::mem;
 use std::{
   cell::RefCell,
-  mem,
   rc::Rc,
   str::from_utf8,
   time::{Duration, Instant},
@@ -72,6 +73,8 @@ use super::{
   pinned, resolve_drop_arg_type, resolve_type_and_elem,
   util::{has_kw_prefix, pg_config_name, split_top_level, unix_now_ms},
 };
+#[cfg(feature = "pg_abi")]
+use crate::plugin_txn::apply_db_undo_op;
 use crate::{
   catalog_store,
   engine::{
@@ -80,7 +83,7 @@ use crate::{
   },
   partition_host::EmbedPartitionHost,
   plugin_host::{PersistedCFunc, PersistedExtension},
-  plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState, apply_db_undo_op},
+  plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
@@ -7104,6 +7107,7 @@ async fn exec_create_function(
 }
 
 /// Reverts a statement-scoped plugin log, including its `SYS_META_EXT` rows.
+#[cfg(feature = "pg_abi")]
 async fn rollback_statement_plugin_txn(
   engine: &EngineCtx,
   state_rc: &Rc<RefCell<PluginTxnState>>,

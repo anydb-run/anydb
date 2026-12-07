@@ -7,7 +7,7 @@ use anydb::{
   AnyDbConfig, EmbedInboundSink, EmbedReplBackend, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup, parse_conninfo,
 };
-use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, now_us};
+use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_fts::TiKvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
@@ -632,19 +632,37 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
     let snap_ts = engine.cluster.tso_one();
     let backend = engine.repl_backend(tenant.tenant_id.get(), database.db_id.get());
+    let snap_now_ms = Tso::new(snap_ts).physical_ms();
     let snap_rec = SnapshotRecord::new(
       "slot_snap",
       snap_ts,
       1,
-      u64::try_from(now_us())
-        .unwrap_or(0)
-        .saturating_add(60_000_000),
+      snap_now_ms.saturating_add(60_000),
       database.db_id.get(),
     );
     backend
       .put(
         &snapshot_key(tenant.tenant_id.get(), database.db_id.get(), "slot_snap"),
         &snap_rec.encode(),
+      )
+      .await?;
+    // Expiry is measured in PD TSO physical milliseconds: a record whose TTL
+    // equals the current physical time is already dead.
+    let expired_rec = SnapshotRecord::new(
+      "slot_expired",
+      snap_ts,
+      1,
+      snap_now_ms,
+      database.db_id.get(),
+    );
+    backend
+      .put(
+        &snapshot_key(
+          tenant.tenant_id.get(),
+          database.db_id.get(),
+          "slot_expired",
+        ),
+        &expired_rec.encode(),
       )
       .await?;
     // Commit another row strictly AFTER `snap_ts`.
@@ -662,6 +680,13 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     let err = run_sql(&mut session, "SET TRANSACTION SNAPSHOT 'no_such_snap'")
       .await
       .expect_err("unknown snapshot must fail")
+      .to_string();
+    assert!(err.contains("22023"), "{err}");
+    run_sql(&mut session, "ROLLBACK").await?;
+    run_sql(&mut session, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ").await?;
+    let err = run_sql(&mut session, "SET TRANSACTION SNAPSHOT 'slot_expired'")
+      .await
+      .expect_err("expired snapshot must fail")
       .to_string();
     assert!(err.contains("22023"), "{err}");
     run_sql(&mut session, "ROLLBACK").await?;

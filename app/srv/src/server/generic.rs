@@ -16,8 +16,6 @@ use anydb::RuntimeMetric;
 use anydb::module_li;
 use anydb_base::EngineKind;
 use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource};
-#[cfg(not(feature = "pg"))]
-use anydb_plugin_spi::PluginSet;
 use hio::{Either, JoinHandle, net::current_net_core, select, spawn_local};
 #[cfg(not(feature = "pg"))]
 use hio::{
@@ -167,17 +165,7 @@ async fn serve_core(cfg: &DaemonCfg, stop: &Shutdown) -> Result<()> {
 ///
 /// Each configured worker core gets its own `SO_REUSEPORT` listener per
 /// protocol, mirroring the PostgreSQL worker layout.
-pub(crate) async fn serve_with_plugin_set(
-  cfg: DaemonCfg,
-  plugin_set: &PluginSet,
-  stop: Shutdown,
-) -> Result<()> {
-  if !plugin_set.is_empty() {
-    log::warn!(
-      "anydbd: {} Rust plugin entries require the pg feature and are not applied",
-      plugin_set.len()
-    );
-  }
+pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let metrics = Rc::new(RuntimeMetric::new());
   let stat_li = Rc::new(RefCell::new(Vec::new()));
   let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
@@ -249,18 +237,8 @@ pub(crate) async fn serve_with_plugin_set(
 #[cfg(not(feature = "pg"))]
 /// Boots one pinned worker core per `worker_core_cnt` and serves the enabled
 /// engine listeners until `stop_rx` closes or a signal hits.
-pub(crate) fn topology_until_with_plugin_set(
-  cfg: DaemonCfg,
-  plugin_set: &PluginSet,
-  stop_rx: MAsyncRx<mpmc::Null>,
-) -> Result<()> {
+pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
-  if !plugin_set.is_empty() {
-    log::warn!(
-      "anydbd: {} Rust plugin entries require the pg feature and are not applied",
-      plugin_set.len()
-    );
-  }
   let mut stop_tx_li = Vec::with_capacity(worker_cnt);
   let mut stop_pair_li = Vec::with_capacity(worker_cnt);
   for _ in 0..worker_cnt {

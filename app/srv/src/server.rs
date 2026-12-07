@@ -7,7 +7,9 @@
 //! loop.
 
 use anydb_net::Shutdown;
+#[cfg(feature = "pg")]
 use anydb_plugin::builtin_plugin_set;
+#[cfg(feature = "pg")]
 use anydb_plugin_spi::PluginSet;
 use hio::chan::{MAsyncRx, mpmc};
 
@@ -25,7 +27,18 @@ pub use pg::TikvOpener;
 ///
 /// Returns the first listener or server failure.
 pub async fn run(cfg: DaemonCfg) -> Result<()> {
-  run_with_plugin_set(cfg, builtin_plugin_set()).await
+  #[cfg(feature = "pg")]
+  {
+    run_with_plugin_set(cfg, builtin_plugin_set()).await
+  }
+  #[cfg(not(feature = "pg"))]
+  {
+    let stop = Shutdown::new();
+    if !install_control(stop.clone()) {
+      log::warn!("anydbd: no signal driver; SIGTERM handling is unavailable");
+    }
+    generic::serve(cfg, stop).await
+  }
 }
 
 /// Runs the daemon until a shutdown signal or manual trigger with custom `plugin_set`.
@@ -33,6 +46,7 @@ pub async fn run(cfg: DaemonCfg) -> Result<()> {
 /// # Errors
 ///
 /// Returns the first listener or server failure.
+#[cfg(feature = "pg")]
 pub async fn run_with_plugin_set(cfg: DaemonCfg, plugin_set: PluginSet) -> Result<()> {
   let stop = Shutdown::new();
   if !install_control(stop.clone()) {
@@ -47,8 +61,16 @@ pub async fn run_with_plugin_set(cfg: DaemonCfg, plugin_set: PluginSet) -> Resul
 ///
 /// Returns a topology, listener, server or admin failure.
 pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
-  let plugin_set = builtin_plugin_set();
-  run_topology_with_plugin_set(cfg, &plugin_set)
+  #[cfg(feature = "pg")]
+  {
+    let plugin_set = builtin_plugin_set();
+    run_topology_with_plugin_set(cfg, &plugin_set)
+  }
+  #[cfg(not(feature = "pg"))]
+  {
+    let (_stop_close, stop_rx) = mpmc::null_async();
+    generic::topology_until(cfg, stop_rx)
+  }
 }
 
 /// Boots the non-mock daemon on the pinned topology applying `plugin_set` per worker core.
@@ -56,19 +78,27 @@ pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
 /// # Errors
 ///
 /// Returns a topology, listener, server or admin failure.
+#[cfg(feature = "pg")]
 pub fn run_topology_with_plugin_set(cfg: DaemonCfg, plugin_set: &PluginSet) -> Result<()> {
   let (_stop_close, stop_rx) = mpmc::null_async();
   run_topology_until_with_plugin_set(cfg, plugin_set, stop_rx)
 }
 
-/// Boots the pinned topology with default plugins and shuts down when `stop_rx` closes or a signal hits.
+/// Boots the pinned topology and shuts down when `stop_rx` closes or a signal hits.
 ///
 /// # Errors
 ///
 /// Returns a topology, listener, server or admin failure.
 pub fn run_topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
-  let plugin_set = builtin_plugin_set();
-  run_topology_until_with_plugin_set(cfg, &plugin_set, stop_rx)
+  #[cfg(feature = "pg")]
+  {
+    let plugin_set = builtin_plugin_set();
+    run_topology_until_with_plugin_set(cfg, &plugin_set, stop_rx)
+  }
+  #[cfg(not(feature = "pg"))]
+  {
+    generic::topology_until(cfg, stop_rx)
+  }
 }
 
 /// Boots the pinned topology with `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
@@ -76,19 +106,13 @@ pub fn run_topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Resu
 /// # Errors
 ///
 /// Returns a topology, listener, server or admin failure.
+#[cfg(feature = "pg")]
 pub fn run_topology_until_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: &PluginSet,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
-  #[cfg(feature = "pg")]
-  {
-    pg::topology_until_with_plugin_set(cfg, plugin_set, stop_rx)
-  }
-  #[cfg(not(feature = "pg"))]
-  {
-    generic::topology_until_with_plugin_set(cfg, plugin_set, stop_rx)
-  }
+  pg::topology_until_with_plugin_set(cfg, plugin_set, stop_rx)
 }
 
 /// Serves the enabled engine listeners until `stop` becomes hit with default built-in plugins.
@@ -97,7 +121,14 @@ pub fn run_topology_until_with_plugin_set(
 ///
 /// Returns the first listener or server failure.
 pub async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
-  serve_with_plugin_set(cfg, builtin_plugin_set(), stop).await
+  #[cfg(feature = "pg")]
+  {
+    serve_with_plugin_set(cfg, builtin_plugin_set(), stop).await
+  }
+  #[cfg(not(feature = "pg"))]
+  {
+    generic::serve(cfg, stop).await
+  }
 }
 
 /// Serves the enabled engine listeners applying `plugin_set` until `stop` hits.
@@ -105,19 +136,13 @@ pub async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
 /// # Errors
 ///
 /// Returns the first listener or server failure.
+#[cfg(feature = "pg")]
 pub async fn serve_with_plugin_set(
   cfg: DaemonCfg,
   plugin_set: PluginSet,
   stop: Shutdown,
 ) -> Result<()> {
-  #[cfg(feature = "pg")]
-  {
-    pg::serve_with_plugin_set(cfg, plugin_set, stop).await
-  }
-  #[cfg(not(feature = "pg"))]
-  {
-    generic::serve_with_plugin_set(cfg, &plugin_set, stop).await
-  }
+  pg::serve_with_plugin_set(cfg, plugin_set, stop).await
 }
 
 /// Arms the process shutdown signals on the current core.

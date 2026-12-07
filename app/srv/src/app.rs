@@ -2,19 +2,25 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
+#[cfg(feature = "pg")]
 use anydb_plugin::builtin_plugin_set;
+#[cfg(feature = "pg")]
 use anydb_plugin_spi::{PgPlugin, PluginSet};
 use hio::Runtime;
 
+#[cfg(not(feature = "pg"))]
+use crate::server::{run, run_topology};
+#[cfg(feature = "pg")]
+use crate::server::{run_topology_with_plugin_set, run_with_plugin_set};
 use crate::{
   config::{self, DaemonCfg},
   error::{Error, Result},
-  server::{run_topology_with_plugin_set, run_with_plugin_set},
 };
 
 /// Declarative daemon builder allowing custom [`PgPlugin`] registration in `main.rs`.
 pub struct ServerApp {
   cfg: Option<DaemonCfg>,
+  #[cfg(feature = "pg")]
   plugin_set: PluginSet,
 }
 
@@ -30,6 +36,7 @@ impl ServerApp {
   pub fn new() -> Self {
     Self {
       cfg: None,
+      #[cfg(feature = "pg")]
       plugin_set: builtin_plugin_set(),
     }
   }
@@ -39,6 +46,7 @@ impl ServerApp {
   pub fn empty() -> Self {
     Self {
       cfg: None,
+      #[cfg(feature = "pg")]
       plugin_set: PluginSet::new(),
     }
   }
@@ -51,6 +59,7 @@ impl ServerApp {
   }
 
   /// Registers a custom Rust [`PgPlugin`] as available for `CREATE EXTENSION`.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
@@ -61,6 +70,7 @@ impl ServerApp {
   }
 
   /// Registers a custom Rust [`PgPlugin`] and automatically installs it on core boot.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
@@ -71,6 +81,7 @@ impl ServerApp {
   }
 
   /// Registers a per-core factory for `!Send` / `Rc` plugins.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
@@ -82,6 +93,7 @@ impl ServerApp {
   }
 
   /// Registers a per-core factory whose plugin is automatically installed on core boot.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_auto_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
@@ -93,6 +105,7 @@ impl ServerApp {
   }
 
   /// Replaces the configured [`PluginSet`].
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_plugin_set(mut self, plugin_set: PluginSet) -> Self {
     self.plugin_set = plugin_set;
@@ -100,6 +113,7 @@ impl ServerApp {
   }
 
   /// Enables or disables loading native PG 19 `.control`/`.so` extensions.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_native_abi(mut self, enabled: bool) -> Self {
     self.plugin_set = self.plugin_set.with_native_abi(enabled);
@@ -107,6 +121,7 @@ impl ServerApp {
   }
 
   /// Appends a search directory containing `.control`, `--ver.sql`, and `.so` artifacts.
+  #[cfg(feature = "pg")]
   #[must_use]
   pub fn with_native_dir(mut self, dir: impl Into<PathBuf>) -> Self {
     self.plugin_set = self.plugin_set.with_native_dir(dir);
@@ -136,6 +151,7 @@ impl ServerApp {
     };
     let app = Self {
       cfg: Some(cfg),
+      #[cfg(feature = "pg")]
       plugin_set: self.plugin_set,
     };
     match app.run() {
@@ -158,10 +174,21 @@ impl ServerApp {
         "ServerApp::run requires with_config(...); use run_cli() for CLI arguments",
       ))
     })?;
-    if !cfg.engine.is_mock() {
-      return run_topology_with_plugin_set(cfg, &self.plugin_set);
+    #[cfg(feature = "pg")]
+    {
+      if !cfg.engine.is_mock() {
+        return run_topology_with_plugin_set(cfg, &self.plugin_set);
+      }
+      let runtime = Runtime::new()?;
+      runtime.block_on(run_with_plugin_set(cfg, self.plugin_set))
     }
-    let runtime = Runtime::new()?;
-    runtime.block_on(run_with_plugin_set(cfg, self.plugin_set))
+    #[cfg(not(feature = "pg"))]
+    {
+      if !cfg.engine.is_mock() {
+        return run_topology(cfg);
+      }
+      let runtime = Runtime::new()?;
+      runtime.block_on(run(cfg))
+    }
   }
 }

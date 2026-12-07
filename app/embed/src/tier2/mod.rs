@@ -28,10 +28,7 @@ use anydb_fts::{
   Result as GinResult,
   gin::{GinConfig, GinDocAlloc, GinDocKey, GinStore, GinWriteKey, ShardedGin},
 };
-use anydb_fts_core::{
-  TsConfig, TsQuery, TsVector, parse_or_tokenize_vector, phraseto_tsquery, plainto_tsquery,
-  to_tsquery, websearch_to_tsquery,
-};
+use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_kv::KvBackend;
 use anydb_parser::{
@@ -69,7 +66,7 @@ use crate::{
   sql::{
     dml::coerce_for_column,
     resolve_type_and_elem,
-    util::{parse_dollar_tag, pg_config_name, split_top_level},
+    util::{parse_dollar_tag, split_top_level},
   },
 };
 
@@ -3032,72 +3029,6 @@ impl Tier2State {
     });
     out_li
   }
-}
-
-/// Evaluates `to_tsvector(...) @@ <query_fn>(...)` in a simple query.
-///
-/// Returns `None` when the statement is not a text-search predicate.
-#[must_use]
-pub fn eval_ts_query(sql: &str) -> Option<Result<bool, String>> {
-  let (left, right) = sql.split_once("@@")?;
-  let vector = ts_vector_arg(left)?;
-  Some(ts_query_arg(right)?.map(|query| query.matches(&vector)))
-}
-
-/// Parses the argument of `to_tsvector([cfg,] 'text')`.
-fn ts_vector_arg(text: &str) -> Option<TsVector> {
-  let (cfg, body) = ts_call_arg(text, "to_tsvector")?;
-  Some(TsVector::from_text(&body, cfg))
-}
-
-/// Parses `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`.
-fn ts_query_arg(text: &str) -> Option<Result<TsQuery, String>> {
-  if let Some((cfg, body)) = ts_call_arg(text, "websearch_to_tsquery") {
-    return Some(Ok(websearch_to_tsquery(&body, cfg)));
-  }
-  if let Some((cfg, body)) = ts_call_arg(text, "phraseto_tsquery") {
-    return Some(Ok(phraseto_tsquery(&body, cfg)));
-  }
-  if let Some((cfg, body)) = ts_call_arg(text, "plainto_tsquery") {
-    return Some(Ok(plainto_tsquery(&body, cfg)));
-  }
-  if let Some((cfg, body)) = ts_call_arg(text, "to_tsquery") {
-    return Some(to_tsquery(&body, cfg).map_err(|err| err.to_string()));
-  }
-  None
-}
-
-/// Extracts an optional configuration and a quoted literal from a call.
-///
-/// Arguments are split on top-level commas only: a comma inside a string
-/// literal (`'hello, world'`) or a nested call belongs to the same argument.
-fn ts_call_arg(text: &str, name: &str) -> Option<(TsConfig, String)> {
-  let lower = text.to_ascii_lowercase();
-  let start = lower.find(name)? + name.len();
-  let open = text[start..].find('(')? + start;
-  let close = text[open..].rfind(')')? + open;
-  let raw = &text[open + 1..close];
-  let mut literal_li = split_top_level(raw, ',')
-    .into_iter()
-    .map(str::trim)
-    .filter(|part| !part.is_empty())
-    .map(unquote_text);
-  let first = literal_li.next()?;
-  let (cfg, body) = match literal_li.next() {
-    Some(body) => (TsConfig::from_name(pg_config_name(&first))?, body),
-    None => (TsConfig::Auto, first),
-  };
-  Some((cfg, body))
-}
-
-/// Removes one pair of SQL single quotes.
-fn unquote_text(text: &str) -> String {
-  let text = text.trim();
-  text
-    .strip_prefix('\'')
-    .and_then(|rest| rest.strip_suffix('\''))
-    .unwrap_or(text)
-    .replace("''", "'")
 }
 
 /// Evaluates generated columns on `row` through `host`.

@@ -1265,7 +1265,7 @@ pub struct EngineCtx {
   tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane>>>,
 }
 
-fn init_plugins() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
+fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
   let set = builtin_plugin_set();
   let mut reg = PluginRegistry::new();
   let host = EmbedPluginHost::new();
@@ -1319,7 +1319,7 @@ impl EngineCtx {
     );
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
-    let (plugin_reg, plugin_host) = init_plugins();
+    let (plugin_reg, plugin_host) = init_plugin_set();
     let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), 1));
     Ok(Self {
       node_id: 1,
@@ -1430,7 +1430,7 @@ impl EngineCtx {
     let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
     let cluster = MockCluster::new();
     let tso = EmbedTso::Real(transport.clone());
-    let (plugin_reg, plugin_host) = init_plugins();
+    let (plugin_reg, plugin_host) = init_plugin_set();
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
     let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
     let ctx = Self {
@@ -1489,7 +1489,7 @@ impl EngineCtx {
   ///
   /// Returns a catalog or auto-increment configuration failure.
   pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
-    let (plugin_reg, plugin_host) = init_plugins();
+    let (plugin_reg, plugin_host) = init_plugin_set();
     // Each cloned context models an independent compute node sharing the
     // same storage cluster, so it must carry its own node identity.
     let node_id = unique_node_id();

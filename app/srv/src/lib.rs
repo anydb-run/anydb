@@ -16,7 +16,9 @@ pub use admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
 pub use app::ServerApp;
 pub use config::{DaemonCfg, build_cfg, configure_cmd, load_file_cfg, parse_arg};
 pub use error::{Error, Result};
+pub use server::{run, run_topology, run_topology_until, serve};
+#[cfg(feature = "pg")]
 pub use server::{
-  run, run_topology, run_topology_until, run_topology_until_with_plugin_set,
-  run_topology_with_plugin_set, run_with_plugin_set, serve, serve_with_plugin_set,
+  run_topology_until_with_plugin_set, run_topology_with_plugin_set, run_with_plugin_set,
+  serve_with_plugin_set,
 };
