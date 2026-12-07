@@ -1,0 +1,447 @@
+//! Top-level DDL statement dispatch over the parsed AST.
+
+use super::{
+  alter_object::{exec_alter_sequence, parse_alter_i64},
+  alter_table::exec_alter_table,
+  context::{
+    DdlCtx, PluginDdl, check_schema_name, node_list_part_li, resolve_create_schema,
+    resolve_object_schema,
+  },
+  database_role::{
+    exec_alter_database, exec_alter_role, exec_create_role, exec_drop_database, exec_drop_role,
+  },
+  drop::{exec_drop, exec_truncate},
+  extension::{ExtCreateReq, exec_create_extension},
+  extension_install::{ExtAlterReq, exec_alter_extension},
+  index::exec_create_index,
+  parse_util::node_list_name,
+  policy_trigger::{exec_create_policy, exec_create_trigger},
+  prelude::*,
+  pubsub::{
+    exec_alter_publication, exec_alter_subscription, exec_create_publication,
+    exec_create_subscription,
+  },
+  routine::exec_create_function,
+  schema_type::{exec_alter_type, exec_create_enum, exec_create_schema},
+  table::exec_create_table,
+  view::{CreateViewReq, exec_create_view, exec_refresh_matview},
+};
+
+/// Attempts to execute a DDL statement directly from its parsed AST.
+///
+/// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL
+/// (so normal DML / query / session commands proceed cleanly).
+pub(crate) async fn try_exec_ddl(
+  plugin: PluginDdl<'_>,
+  txn: Option<Rc<Mutex<SqlTxn>>>,
+  catalog: &EmbedCatalog,
+  bridge: Option<&BridgeCtx<'_>>,
+  sql: &str,
+) -> PgResult<Option<String>> {
+  Box::pin(async move {
+    let PluginDdl {
+      engine,
+      auth,
+      txn: plugin_txn,
+      budget,
+    } = plugin;
+    let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
+    let trimmed = sql.trim_start();
+    if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
+      let kw_end = trimmed
+        .as_bytes()
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        .unwrap_or(trimmed.len());
+      let kw = &trimmed[..kw_end];
+      if !kw.eq_ignore_ascii_case("create")
+        && !kw.eq_ignore_ascii_case("alter")
+        && !kw.eq_ignore_ascii_case("drop")
+        && !kw.eq_ignore_ascii_case("truncate")
+        && !kw.eq_ignore_ascii_case("refresh")
+      {
+        return Ok(None);
+      }
+    }
+    let Ok(parsed) = parse(sql) else {
+      return Ok(None);
+    };
+    let Some(&stmt_id) = parsed.stmt_li.first() else {
+      return Ok(None);
+    };
+    let arena = &parsed.arena;
+    let search_li = effective_search_path(bridge.map(|ctx| ctx.guc));
+    let ctx = DdlCtx {
+      engine,
+      auth,
+      arena,
+      sql,
+      search_li: &search_li,
+      budget,
+    };
+    // Keep a handle for the fence refresh even though the DDL arms move `txn`.
+    let fence_txn = txn.clone();
+    // Descriptor versions this transaction planned against, captured before the
+    // DDL mutates them, so same-transaction fences can be refreshed afterwards.
+    let version_snapshot_li: Vec<(TableId, u64)> = engine
+      .dir
+      .borrow()
+      .table_li(auth.tenant_id, auth.db_id)
+      .map(|(_, embed)| (embed.meta.table_id, embed.meta.table_version))
+      .collect();
+    let tag = match parsed.stmt(stmt_id) {
+      Stmt::Create(create) => match &create.object {
+        CreateObject::Tenant(def) => {
+          let name = node_list_name(arena, def.name)?;
+          pinned(|| engine.create_tenant_budget(&name, engine.default_tenant_timeout, budget))
+            .await
+            .map_err(store_diag)?;
+          Some(String::from("CREATE TENANT"))
+        }
+        CreateObject::Database(def) => {
+          let name = node_list_name(arena, def.name)?;
+          if engine
+            .dir
+            .borrow()
+            .database(auth.tenant_id, &name)
+            .is_some()
+          {
+            return Err(pg_error(
+              SQLSTATE_DUPLICATE_DATABASE,
+              format!("database \"{name}\" already exists"),
+            ));
+          }
+          pinned(|| engine.create_database_budget(auth.tenant_id, &name, auth.role_id, budget))
+            .await
+            .map_err(store_diag)?;
+          Some(String::from("CREATE DATABASE"))
+        }
+        CreateObject::Schema(def) => {
+          pinned(|| exec_create_schema(engine, auth, arena, def, budget)).await?;
+          Some(String::from("CREATE SCHEMA"))
+        }
+        CreateObject::Type(def) if def.kind == TypeDefKind::Enum => {
+          pinned(|| exec_create_enum(engine, auth, arena, def, &search_li, budget)).await?;
+          Some(String::from("CREATE TYPE"))
+        }
+        CreateObject::Role(def) => {
+          pinned(|| exec_create_role(engine, auth, arena, def, budget)).await?;
+          Some(String::from("CREATE ROLE"))
+        }
+        CreateObject::Table(def) => {
+          pinned(|| exec_create_table(&ctx, def)).await?;
+          Some(String::from("CREATE TABLE"))
+        }
+        CreateObject::Index(def) => {
+          pinned(|| exec_create_index(&ctx, txn, def)).await?;
+          Some(String::from("CREATE INDEX"))
+        }
+        CreateObject::View(def) => {
+          pinned(|| {
+            exec_create_view(CreateViewReq {
+              engine,
+              auth,
+              bypass_rls,
+              txn,
+              bridge,
+              catalog,
+              arena,
+              def,
+              sql,
+              search_li: &search_li,
+              budget,
+            })
+          })
+          .await?;
+          Some(if def.materialized {
+            String::from("CREATE MATERIALIZED VIEW")
+          } else {
+            String::from("CREATE VIEW")
+          })
+        }
+        CreateObject::Sequence(def) => {
+          let parts = node_list_part_li(arena, def.name);
+          let (schema_id, name) = resolve_create_schema(engine, auth, &parts, &search_li)?;
+          let exists_in_dir = engine
+            .dir
+            .borrow()
+            .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+            .is_some();
+          let live_exists = !exists_in_dir
+            && pinned(|| {
+              engine
+                .catalog
+                .list_seq_li(auth.tenant_id, auth.db_id, schema_id, budget)
+            })
+            .await
+            .map_err(store_diag)?
+            .iter()
+            .any(|obj| obj.name.as_str().eq_ignore_ascii_case(&name));
+          if exists_in_dir || live_exists {
+            if def.if_not_exists {
+              return Ok(Some(String::from("CREATE SEQUENCE")));
+            }
+            return Err(pg_error(
+              "42P07",
+              format!("relation \"{name}\" already exists"),
+            ));
+          }
+          let option_text = def.span.slice(sql);
+          let lower_options = option_text.to_ascii_lowercase();
+          let increment_by = parse_alter_i64(option_text, "increment").unwrap_or(1);
+          if increment_by == 0 {
+            return Err(pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "INCREMENT must not be zero",
+            ));
+          }
+          let start_val = parse_alter_i64(option_text, "start").unwrap_or(1);
+          let min_value = if lower_options.contains("no minvalue") {
+            i64::MIN
+          } else {
+            parse_alter_i64(option_text, "minvalue").unwrap_or(1)
+          };
+          let max_value = if lower_options.contains("no maxvalue") {
+            i64::MAX
+          } else {
+            parse_alter_i64(option_text, "maxvalue").unwrap_or(i64::MAX)
+          };
+          let pg_oid = pinned(|| engine.alloc_oid(auth.tenant_id, auth.db_id, budget))
+            .await
+            .map_err(store_diag)?;
+          let entry = SequenceEntry {
+            meta: SequenceMeta {
+              pg_oid,
+              schema_id,
+              name: LocalHipStr::from(name.as_str()),
+            },
+            current_val: start_val,
+            increment_by,
+            min_value,
+            max_value,
+            called: false,
+          };
+          pinned(|| {
+            catalog_store::persist_sequence_row(
+              &engine.catalog,
+              auth.tenant_id,
+              auth.db_id,
+              &entry,
+              budget,
+            )
+          })
+          .await
+          .map_err(store_diag)?;
+          if start_val != 1 || increment_by != 1 {
+            let (key, kind) = engine
+              .sequence_auto_key(auth.tenant_id, auth.db_id, schema_id, &name, pg_oid)
+              .map_err(store_diag)?;
+            engine
+              .auto_id
+              .force_rebase_budget(key, kind, start_val.saturating_sub(1), budget)
+              .await
+              .map_err(store_diag)?;
+          }
+          engine
+            .sequence
+            .borrow_mut()
+            .invalidate_seq(auth.tenant_id, auth.db_id, schema_id, &name);
+          engine
+            .dir
+            .borrow_mut()
+            .insert_sequence(auth.tenant_id, auth.db_id, entry);
+          Some(String::from("CREATE SEQUENCE"))
+        }
+        CreateObject::Policy(def) => {
+          pinned(|| exec_create_policy(&ctx, def)).await?;
+          Some(String::from("CREATE POLICY"))
+        }
+        CreateObject::Trigger(def) => {
+          pinned(|| exec_create_trigger(&ctx, def)).await?;
+          Some(String::from("CREATE TRIGGER"))
+        }
+        CreateObject::Publication(def) => {
+          pinned(|| exec_create_publication(&ctx, def)).await?;
+          Some(String::from("CREATE PUBLICATION"))
+        }
+        CreateObject::Subscription(def) => {
+          pinned(|| exec_create_subscription(&ctx, def)).await?;
+          Some(String::from("CREATE SUBSCRIPTION"))
+        }
+        // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
+        // binds native V1 `.so` symbols; PL/pgSQL falls through.
+        CreateObject::Function(def) => {
+          pinned(|| exec_create_function(&ctx, def, plugin_txn)).await?
+        }
+        CreateObject::Extension(def) => {
+          Box::pin(exec_create_extension(ExtCreateReq {
+            engine,
+            auth,
+            txn,
+            catalog,
+            bridge,
+            arena,
+            def,
+            sql,
+            plugin_txn,
+            budget,
+          }))
+          .await?;
+          Some(String::from("CREATE EXTENSION"))
+        }
+        // Extended statistics are planner-only hints that cannot change query
+        // results, so accept registration without storing a definition.
+        CreateObject::Generic(def)
+          if node_list_name(arena, def.kind)
+            .is_ok_and(|kind| kind.eq_ignore_ascii_case("statistics")) =>
+        {
+          Some(String::from("CREATE STATISTICS"))
+        }
+        _ => None,
+      },
+      Stmt::Alter(alter) => match &alter.object {
+        AlterObject::Table(tbl) => {
+          pinned(|| exec_alter_table(&ctx, tbl)).await?;
+          Some(String::from("ALTER TABLE"))
+        }
+        AlterObject::Type(tbl) => {
+          pinned(|| exec_alter_type(&ctx, tbl)).await?;
+          Some(String::from("ALTER TYPE"))
+        }
+        AlterObject::Schema(def) => {
+          let name = node_list_name(arena, def.name)?;
+          check_schema_name(&name)?;
+          Some(String::from("ALTER SCHEMA"))
+        }
+        AlterObject::Database(def) => {
+          let name = node_list_name(arena, def.name)?;
+          pinned(|| exec_alter_database(engine, auth, &name, sql, budget)).await?;
+          Some(String::from("ALTER DATABASE"))
+        }
+        AlterObject::Role(def) => {
+          let name = node_list_name(arena, def.name)?;
+          pinned(|| exec_alter_role(engine, auth, &name, sql, budget)).await?;
+          Some(String::from("ALTER ROLE"))
+        }
+        AlterObject::Publication(def) => {
+          pinned(|| exec_alter_publication(&ctx, def)).await?;
+          Some(String::from("ALTER PUBLICATION"))
+        }
+        AlterObject::Subscription(def) => {
+          pinned(|| exec_alter_subscription(&ctx, def)).await?;
+          Some(String::from("ALTER SUBSCRIPTION"))
+        }
+        AlterObject::Extension(def) => {
+          Box::pin(exec_alter_extension(ExtAlterReq {
+            engine,
+            auth,
+            txn,
+            catalog,
+            bridge,
+            arena,
+            def,
+            sql,
+            plugin_txn,
+            budget,
+          }))
+          .await?;
+          Some(String::from("ALTER EXTENSION"))
+        }
+        AlterObject::Sequence(def) => {
+          pinned(|| exec_alter_sequence(&ctx, def)).await?;
+          Some(String::from("ALTER SEQUENCE"))
+        }
+        AlterObject::Tenant(_) => Some(String::from("ALTER TENANT")),
+        _ => None,
+      },
+      Stmt::Drop(drop) => {
+        if drop.kind == DropKind::Database {
+          pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
+        } else if drop.kind == DropKind::Role {
+          pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
+        } else {
+          exec_drop(&ctx, drop, plugin_txn).await?;
+        }
+        let tag = match drop.kind {
+          DropKind::Tenant => "DROP TENANT",
+          DropKind::Database => "DROP DATABASE",
+          DropKind::Schema => "DROP SCHEMA",
+          DropKind::Table => "DROP TABLE",
+          DropKind::Index => "DROP INDEX",
+          DropKind::View => "DROP VIEW",
+          DropKind::MaterializedView => "DROP MATERIALIZED VIEW",
+          DropKind::Sequence => "DROP SEQUENCE",
+          DropKind::Type => "DROP TYPE",
+          DropKind::Policy => "DROP POLICY",
+          DropKind::Trigger => "DROP TRIGGER",
+          DropKind::Function => {
+            if has_kw_prefix(sql, &["DROP", "PROCEDURE"]) {
+              "DROP PROCEDURE"
+            } else {
+              "DROP FUNCTION"
+            }
+          }
+          DropKind::Publication => "DROP PUBLICATION",
+          DropKind::Subscription => "DROP SUBSCRIPTION",
+          DropKind::Role => "DROP ROLE",
+          DropKind::Extension => "DROP EXTENSION",
+          _ => "DROP",
+        };
+        Some(String::from(tag))
+      }
+      Stmt::Truncate(trunc) => {
+        pinned(|| exec_truncate(&ctx, txn, trunc)).await?;
+        Some(String::from("TRUNCATE TABLE"))
+      }
+      Stmt::RefreshMaterializedView(refresh) => {
+        let parts = node_list_part_li(arena, refresh.name);
+        let name = parts.last().cloned().unwrap_or_default();
+        let _ = resolve_object_schema(engine, auth, &parts, &search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        });
+        pinned(|| exec_refresh_matview(engine, auth, txn, bridge, catalog, &name)).await?;
+        Some(String::from("REFRESH MATERIALIZED VIEW"))
+      }
+      _ => None,
+    };
+    // A same-transaction DDL commits its catalog rows immediately, while the
+    // statement plan still carries the pre-DDL fence. Refresh every descriptor
+    // this transaction advanced to its committed version, and drop the fence
+    // of a table the DDL removed so the transaction can commit cleanly.
+    if tag.is_some()
+      && let Some(txn_rc) = fence_txn.as_ref()
+    {
+      // Collect first so no `RefCell` borrow is held across the lock await.
+      let fence_reset_li: Vec<(TableId, Option<TableMeta>)> = {
+        let dir = engine.dir.borrow();
+        version_snapshot_li
+          .into_iter()
+          .filter_map(|(table_id, planned_version)| {
+            match dir.table_by_id(auth.tenant_id, auth.db_id, table_id) {
+              Some(embed) if embed.meta.table_version != planned_version => {
+                Some((table_id, Some(embed.meta.clone())))
+              }
+              Some(_) => None,
+              None => Some((table_id, None)),
+            }
+          })
+          .collect()
+      };
+      let mut guard = txn_rc.lock().await;
+      for (table_id, meta) in fence_reset_li {
+        guard.clear_schema_fence(table_id);
+        if let Some(meta) = meta {
+          guard.set_schema_fence(SchemaFence::from_meta(&meta));
+        }
+      }
+    }
+    // The caller advances the catalog epoch only after the DDL transaction
+    // commits, so a failed auto-commit never publishes a phantom epoch.
+    Ok(tag)
+  })
+  .await
+}

@@ -1,0 +1,501 @@
+//! CREATE TABLE element parsing.
+
+use super::{
+  context::node_list_part_li,
+  parse_util::{collect_ident_list, column_type, node_list_name, node_name},
+  prelude::*,
+};
+
+// --- parsing helpers -------------------------------------------------------
+
+pub(super) struct ParsedTable {
+  pub(super) name: String,
+  pub(super) column_li: Vec<ColumnMeta>,
+  pub(super) constraint_li: Vec<ConstraintMeta>,
+  pub(super) index_li: Vec<IndexMeta>,
+  pub(super) identity_col: Option<ColId>,
+  pub(super) fk_li: Vec<ForeignKey>,
+}
+
+/// Key columns plus the optional user-visible constraint name.
+pub(super) type UniqueSpec = (Vec<ColId>, Option<String>);
+
+/// Whether one column type has a comparable index key encoding.
+///
+/// `numeric`, `inet`, `jsonb` and the range families are encoded by
+/// `anydb_index::key::encode_key_col_into`, so unique constraints over them are
+/// enforced rather than silently skipped. Types outside this set still skip
+/// non-unique index registration; a unique index over them fails loudly at DDL
+/// time.
+pub(super) fn index_key_supported(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Int2
+      | SqlType::Int4
+      | SqlType::Int8
+      | SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Numeric
+      | SqlType::Money
+      | SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Bpchar
+      | SqlType::Name
+      | SqlType::Bytea
+      | SqlType::Uuid
+      | SqlType::Inet
+      | SqlType::Cidr
+      | SqlType::Jsonb
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Oid
+      | SqlType::Vector
+      | SqlType::AnyRange
+      | SqlType::Int4Range
+      | SqlType::Int8Range
+      | SqlType::NumRange
+      | SqlType::TsRange
+      | SqlType::TsTzRange
+      | SqlType::DateRange
+      | SqlType::Int4MultiRange
+      | SqlType::Int8MultiRange
+      | SqlType::NumMultiRange
+      | SqlType::TsMultiRange
+      | SqlType::TsTzMultiRange
+      | SqlType::DateMultiRange
+  )
+}
+
+/// Diagnostic for a unique index whose key type has no encoding.
+pub(super) fn unsupported_unique_key(ty: SqlType) -> Box<PgDiag> {
+  pg_error(
+    SQLSTATE_FEATURE_NOT_SUPPORTED,
+    format!(
+      "cannot cast data type \"{}\" to a unique index key",
+      ty.name()
+    ),
+  )
+}
+
+/// Whether `text` contains `name` as a whole identifier, case-insensitively.
+pub(super) fn ident_in_text(text: &str, name: &str) -> bool {
+  if name.is_empty() {
+    return false;
+  }
+  let text = text.to_ascii_lowercase();
+  let bytes = text.as_bytes();
+  let mut start = 0;
+  while let Some(pos) = text.get(start..).and_then(|tail| tail.find(name)) {
+    let idx = start + pos;
+    let end = idx + name.len();
+    let before = idx == 0 || !is_ident_byte(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !is_ident_byte(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      return true;
+    }
+    start = idx + 1;
+  }
+  false
+}
+
+/// Whether `byte` continues a SQL identifier.
+pub(super) const fn is_ident_byte(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Replaces whole-identifier occurrences of `from` with `to`.
+///
+/// `LIKE` copies expressions that keep the source table qualifier, so the
+/// cloned constraint or generated expression must point at the new relation.
+pub(super) fn replace_ident(text: &str, from: &str, to: &str) -> String {
+  if from.is_empty() || from.eq_ignore_ascii_case(to) {
+    return String::from(text);
+  }
+  let lower = text.to_ascii_lowercase();
+  let needle = from.to_ascii_lowercase();
+  let bytes = lower.as_bytes();
+  let mut out = String::with_capacity(text.len());
+  let mut start = 0;
+  while let Some(pos) = lower.get(start..).and_then(|tail| tail.find(&needle)) {
+    let idx = start + pos;
+    let end = idx + needle.len();
+    let before = idx == 0 || !is_ident_byte(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !is_ident_byte(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      if let Some(prefix) = text.get(start..idx) {
+        out.push_str(prefix);
+      }
+      out.push_str(to);
+      start = end;
+    } else {
+      start = idx + 1;
+    }
+  }
+  if let Some(tail) = text.get(start..) {
+    out.push_str(tail);
+  }
+  out
+}
+
+/// Extracts the source relation of a parenthesized `LIKE` element.
+pub(super) fn like_source_name(raw: &str) -> Option<String> {
+  let upper = raw.to_ascii_uppercase();
+  let bytes = upper.as_bytes();
+  let mut search = 0;
+  while let Some(rel) = upper.get(search..).and_then(|tail| tail.find("LIKE")) {
+    let pos = search + rel;
+    let before = bytes.get(pos.wrapping_sub(1)).copied();
+    let after = bytes.get(pos + 4).copied();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    if before.is_some_and(ident) || after.is_some_and(ident) {
+      search = pos + 4;
+      continue;
+    }
+    let rest = raw.get(pos + 4..)?.trim_start();
+    let mut name = String::new();
+    let mut in_quote = false;
+    for ch in rest.chars() {
+      if ch == '"' {
+        in_quote = !in_quote;
+        name.push(ch);
+        continue;
+      }
+      if !in_quote && (ch.is_whitespace() || ch == ',' || ch == ')') {
+        break;
+      }
+      name.push(ch);
+    }
+    let name = name.trim().trim_matches('"');
+    if !name.is_empty() {
+      return Some(String::from(name));
+    }
+    search = pos + 4;
+  }
+  None
+}
+
+#[inline(never)]
+pub(super) fn parse_table_def<F>(
+  arena: &AstArena<'_>,
+  def: &TableDef,
+  sql: &str,
+  plugin_reg: &PluginRegistry,
+  enum_oid: F,
+) -> PgResult<ParsedTable>
+where
+  F: Fn(&[&str]) -> Option<u32>,
+{
+  let table_name = node_list_name(arena, def.name)?;
+  let mut column_li: Vec<ColumnMeta> = Vec::new();
+  let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
+  let mut fk_li: Vec<ForeignKey> = Vec::new();
+  let mut identity_col = None;
+  let mut inline_pk_li = Vec::new();
+  let mut table_pk_li = Vec::new();
+  let mut table_pk_name = None;
+  let mut unique_li: Vec<UniqueSpec> = Vec::new();
+
+  for id in arena.list_slice(def.element_li) {
+    match arena.node(*id) {
+      Node::Column(column) => {
+        let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
+        let (mut ty, elem_type, serial, enum_type_oid) = match arena.node(column.type_name) {
+          Node::Type(type_name) => {
+            let (ty, elem, serial) = column_type(arena, type_name, Some(plugin_reg));
+            let enum_type_oid = if type_name.builtin.is_none() {
+              let part_li = node_list_part_li(arena, type_name.name);
+              let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+              enum_oid(&ref_li)
+            } else {
+              None
+            };
+            (ty, elem, serial, enum_type_oid)
+          }
+          _ => (SqlType::Text, None, false, None),
+        };
+        if ty == SqlType::AnyArray
+          && let Some(elem) = elem_type
+        {
+          // Keep the concrete array OID so drivers decode elements correctly.
+          ty = elem.array_of();
+        }
+        let mut meta = ColumnMeta::new(col_id, column.name.name.as_str(), ty);
+        if let Some(elem) = elem_type {
+          meta = meta.with_elem_type(elem);
+        }
+        meta.enum_type_oid = enum_type_oid;
+        let mut identity = serial;
+        let mut primary = false;
+        for constraint_id in arena.list_slice(column.constraint_li) {
+          let Node::Constraint { node, .. } = arena.node(*constraint_id) else {
+            continue;
+          };
+          match node {
+            Constraint::NotNull => meta.not_null = true,
+            Constraint::Identity { .. } => identity = true,
+            Constraint::PrimaryKey => primary = true,
+            Constraint::Unique => unique_li.push((vec![col_id], None)),
+            Constraint::Check(expr_id) => {
+              let expr_sql = arena.expr(*expr_id).span().slice(sql);
+              constraint_li.push(ConstraintMeta {
+                name: LocalHipStr::from(format!(
+                  "{table_name}_{}_check",
+                  column.name.name.as_str()
+                )),
+                pg_oid: 0,
+                kind: ConstraintKind::Check,
+                conenforced: true,
+                conperiod: false,
+                col_li: vec![col_id],
+                expr_raw: Some(expr_sql.as_bytes().to_vec()),
+              });
+            }
+            Constraint::Generated { expr, stored } => {
+              meta.attgenerated = match stored {
+                Some(false) => GeneratedKind::Virtual,
+                _ => GeneratedKind::Stored,
+              };
+              let gen_sql = arena.expr(*expr).span().slice(sql);
+              meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(gen_sql)));
+            }
+            Constraint::Default(expr) => {
+              // A plain default keeps its source expression; the insert path
+              // evaluates it once per row so volatile defaults stay correct.
+              let default_sql = arena.expr(*expr).span().slice(sql);
+              meta.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+            }
+            Constraint::References { table, column_li } => {
+              let ref_tbl = node_list_name(arena, *table).unwrap_or_default();
+              let ref_col_li: Vec<LocalHipStr<'static>> = collect_ident_list(arena, *column_li)
+                .into_iter()
+                .map(LocalHipStr::from)
+                .collect();
+              let fk_name = LocalHipStr::from(format!("{}_fkey", column.name.name.as_str()));
+              constraint_li.push(ConstraintMeta {
+                name: fk_name.clone(),
+                pg_oid: 0,
+                kind: ConstraintKind::ForeignKey,
+                conenforced: true,
+                conperiod: false,
+                col_li: vec![col_id],
+                expr_raw: None,
+              });
+              fk_li.push(ForeignKey {
+                name: fk_name,
+                col_li: vec![col_id],
+                ref_table: LocalHipStr::from(ref_tbl),
+                ref_schema: None,
+                ref_col_name_li: ref_col_li,
+              });
+            }
+            _ => {}
+          }
+        }
+        if primary {
+          meta.not_null = true;
+          inline_pk_li.push(col_id);
+        }
+        if identity {
+          meta.not_null = true;
+          identity_col = Some(col_id);
+        }
+        column_li.push(meta);
+      }
+      Node::TableConstraint(constraint) => {
+        let key_li: Vec<ColId> = arena
+          .list_slice(constraint.column_li)
+          .iter()
+          .filter_map(|cid| node_name(arena, *cid))
+          .filter_map(|name| {
+            column_li
+              .iter()
+              .find(|c| c.name.as_str() == name)
+              .map(|c| c.col_id)
+          })
+          .collect();
+        let explicit_name = constraint
+          .name
+          .as_ref()
+          .map(|ident| ident.as_str().to_owned());
+        match &constraint.constraint {
+          Constraint::PrimaryKey => {
+            table_pk_li = key_li;
+            table_pk_name = explicit_name;
+          }
+          Constraint::Unique => unique_li.push((key_li, explicit_name)),
+          Constraint::Check(expr_id) => {
+            let expr_sql = arena.expr(*expr_id).span().slice(sql);
+            constraint_li.push(ConstraintMeta {
+              name: LocalHipStr::from(
+                explicit_name
+                  .unwrap_or_else(|| format!("{table_name}_check_{}", constraint_li.len())),
+              ),
+              pg_oid: 0,
+              kind: ConstraintKind::Check,
+              conenforced: true,
+              conperiod: false,
+              col_li: Vec::new(),
+              expr_raw: Some(expr_sql.as_bytes().to_vec()),
+            });
+          }
+          Constraint::References {
+            table,
+            column_li: ref_col_node_li,
+          } => {
+            let ref_tbl = node_list_name(arena, *table).unwrap_or_default();
+            let ref_col_name_li: Vec<LocalHipStr<'static>> =
+              collect_ident_list(arena, *ref_col_node_li)
+                .into_iter()
+                .map(LocalHipStr::from)
+                .collect();
+            let fk_name = LocalHipStr::from(
+              explicit_name.unwrap_or_else(|| format!("{table_name}_fkey_{}", fk_li.len())),
+            );
+            constraint_li.push(ConstraintMeta {
+              name: fk_name.clone(),
+              pg_oid: 0,
+              kind: ConstraintKind::ForeignKey,
+              conenforced: true,
+              conperiod: false,
+              col_li: key_li.clone(),
+              expr_raw: None,
+            });
+            fk_li.push(ForeignKey {
+              name: fk_name,
+              col_li: key_li,
+              ref_table: LocalHipStr::from(ref_tbl),
+              ref_schema: None,
+              ref_col_name_li,
+            });
+          }
+          _ => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  if column_li
+    .iter()
+    .any(|col| col.attgenerated != GeneratedKind::None)
+  {
+    let generated_name_li: Vec<String> = column_li
+      .iter()
+      .filter(|col| col.attgenerated != GeneratedKind::None)
+      .map(|col| col.name.as_str().to_ascii_lowercase())
+      .collect();
+    for col in &column_li {
+      if col.attgenerated == GeneratedKind::None {
+        continue;
+      }
+      let Some(OwnedDatum::Text(expr)) = col.default_val.as_ref() else {
+        continue;
+      };
+      if generated_name_li
+        .iter()
+        .any(|name| ident_in_text(expr.as_str(), name))
+      {
+        return Err(pg_error(
+          "42P17",
+          "A generated column cannot reference another generated column.",
+        ));
+      }
+    }
+  }
+  if column_li.is_empty() && def.query.is_none() && like_source_name(def.span.slice(sql)).is_none()
+  {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "CREATE TABLE has no columns",
+    ));
+  }
+  let pk_li = if inline_pk_li.is_empty() {
+    table_pk_li
+  } else {
+    inline_pk_li
+  };
+  if !pk_li.is_empty() {
+    for col in &mut column_li {
+      if pk_li.contains(&col.col_id) {
+        col.not_null = true;
+      }
+    }
+    constraint_li.push(ConstraintMeta {
+      name: LocalHipStr::from(table_pk_name.unwrap_or_else(|| format!("{table_name}_pkey"))),
+      pg_oid: 0,
+      kind: ConstraintKind::PrimaryKey,
+      conenforced: true,
+      conperiod: false,
+      col_li: pk_li,
+      expr_raw: None,
+    });
+  }
+  for col in &column_li {
+    if col.not_null {
+      constraint_li.push(ConstraintMeta::not_null(
+        &format!("{}_{}_not_null", table_name, col.name.as_str()),
+        vec![col.col_id],
+      ));
+    }
+  }
+
+  let mut index_li = Vec::new();
+  for (key_li, explicit_name) in unique_li {
+    if key_li.is_empty() {
+      continue;
+    }
+    let mut unsupported_ty = None;
+    for col_id in &key_li {
+      match column_li.iter().find(|col| col.col_id == *col_id) {
+        Some(col) if index_key_supported(col.pg_type) => {}
+        Some(col) => {
+          unsupported_ty.get_or_insert(col.pg_type);
+          break;
+        }
+        None => {
+          unsupported_ty.get_or_insert(SqlType::Unknown);
+          break;
+        }
+      }
+    }
+    if let Some(ty) = unsupported_ty {
+      // A `UNIQUE` constraint must never succeed without an enforceable index.
+      return Err(unsupported_unique_key(ty));
+    }
+    let suffix = key_li
+      .iter()
+      .map(|col| col.get().to_string())
+      .collect::<Vec<_>>()
+      .join("_");
+    let index_name = explicit_name.unwrap_or_else(|| format!("{table_name}_u{suffix}"));
+    constraint_li.push(ConstraintMeta {
+      name: LocalHipStr::from(index_name.as_str()),
+      pg_oid: 0,
+      kind: ConstraintKind::Unique,
+      conenforced: true,
+      conperiod: false,
+      col_li: key_li.clone(),
+      expr_raw: None,
+    });
+    let mut index = IndexMeta::new(IndexId::new(0), index_name.as_str(), 0, key_li);
+    index.unique = true;
+    index_li.push(index);
+  }
+  Ok(ParsedTable {
+    name: table_name,
+    column_li,
+    constraint_li,
+    index_li,
+    identity_col,
+    fk_li,
+  })
+}

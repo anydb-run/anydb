@@ -1,0 +1,552 @@
+//! Function and routine DDL.
+
+use super::{
+  context::{DdlCtx, PluginDdl, node_id_part_li, node_list_part_li, resolve_create_schema},
+  extension::record_c_func_meta_scope,
+  parse_util::{column_type, node_list_name},
+  prelude::*,
+};
+use crate::sql::reconcile_plugin_undo;
+
+pub(super) fn expr_unquoted_text(
+  arena: &AstArena<'_>,
+  expr_opt: Option<ExprAstId>,
+  sql: &str,
+) -> Option<String> {
+  let expr_id = expr_opt?;
+  let raw = arena.expr(expr_id).span().slice(sql).trim();
+  Some(
+    raw
+      .strip_prefix('\'')
+      .and_then(|s| s.strip_suffix('\''))
+      .unwrap_or(raw)
+      .replace("''", "'"),
+  )
+}
+
+pub(super) fn default_routine_schema(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  search_li: &[String],
+) -> String {
+  let dir = engine.dir.borrow();
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
+      return schema.name.as_str().to_owned();
+    }
+  }
+  String::from("public")
+}
+
+pub(super) fn parse_drop_func_sig(raw: &str) -> Option<Vec<SigArgTy>> {
+  let open = raw.find('(')?;
+  let close = raw.rfind(')')?;
+  if close <= open {
+    return None;
+  }
+  let inner = raw[open + 1..close].trim();
+  if inner.is_empty() {
+    return Some(Vec::new());
+  }
+  let mut out = Vec::new();
+  for part in split_top_level(inner, ',') {
+    if let Some(sig) = resolve_drop_arg_type(part) {
+      out.push(sig);
+    }
+  }
+  Some(out)
+}
+
+pub(crate) async fn persist_routine_obj(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  sig_text: &str,
+  src: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let schema_name = sig_text.split('.').next().unwrap_or("public");
+  let schema_id = schema_id_for_name(engine, auth, schema_name)?;
+  let existing = engine
+    .tier2
+    .routine_meta_of(auth.tenant_id, auth.db_id, sig_text);
+  let object_id = match existing {
+    Some((_, object_id)) => object_id,
+    None => u64::from(
+      engine
+        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .await
+        .map_err(store_diag)?,
+    ),
+  };
+  let obj = catalog_store::routine_object(
+    auth.tenant_id,
+    auth.db_id,
+    schema_id,
+    object_id,
+    sig_text,
+    src,
+  );
+  match existing {
+    Some((old_schema, _)) if old_schema != schema_id => {
+      engine
+        .catalog
+        .move_meta_object(MetaKind::Extension, old_schema, &obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+    _ => {
+      engine
+        .catalog
+        .put_extension(&obj, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+  }
+  engine
+    .tier2
+    .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
+  Ok(())
+}
+
+pub(super) async fn exec_drop_function(
+  plugin: PluginDdl<'_>,
+  arena: &AstArena<'_>,
+  drop: &DropStmt,
+  sql: &str,
+) -> PgResult<()> {
+  let PluginDdl {
+    engine,
+    auth,
+    txn: plugin_txn,
+    budget,
+  } = plugin;
+  for &id in arena.list_slice(drop.name_li) {
+    let parts = node_id_part_li(arena, id);
+    let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].as_str());
+    let name = parts.last().map(String::as_str).unwrap_or_default();
+    let raw = match arena.node(id) {
+      Node::Name { span, .. } => span.slice(sql),
+      _ => name,
+    };
+    let arg_sig = parse_drop_func_sig(raw);
+    let sig_li = engine
+      .tier2
+      .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
+      .map_err(|err| pg_error("42725", err))?;
+    let c_func = engine
+      .plugin_host
+      .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+    if sig_li.is_empty() && c_func.is_none() && !drop.if_exists {
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        format!("function {raw} does not exist"),
+      ));
+    }
+    // Delete persisted rows first, then evict in-memory entries.
+    for sig_text in &sig_li {
+      if let Some((schema_id, object_id)) =
+        engine
+          .tier2
+          .routine_meta_of(auth.tenant_id, auth.db_id, sig_text)
+      {
+        catalog_store::delete_ext_row(
+          &engine.catalog,
+          auth.tenant_id,
+          auth.db_id,
+          schema_id,
+          object_id,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      }
+    }
+    if let Some((schema_id, object_id)) = c_func {
+      catalog_store::delete_ext_row(
+        &engine.catalog,
+        auth.tenant_id,
+        auth.db_id,
+        schema_id,
+        object_id,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+    }
+    if !sig_li.is_empty() {
+      let _ = engine.tier2.drop_function_sig_li(
+        auth.tenant_id,
+        auth.db_id,
+        schema,
+        name,
+        arg_sig.as_deref(),
+      );
+    }
+    for sig_text in sig_li {
+      let _ = engine
+        .tier2
+        .take_routine_meta(auth.tenant_id, auth.db_id, &sig_text);
+    }
+    if let Some(prev_meta) = c_func {
+      let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+      let prev_loaded = engine
+        .plugin_host
+        .c_func_record_of(auth.tenant_id, auth.db_id, name);
+      let func = prev_loaded.as_ref().and_then(|record| {
+        engine
+          .plugin_reg
+          .borrow()
+          .resolve_func_typed_in(scope, name, &record.arg_ty_li)
+          .cloned()
+      });
+      if let Some(state_rc) = plugin_txn {
+        let mut state = state_rc.borrow_mut();
+        state.db_undo_li.push(DbUndoOp::CFuncMeta {
+          scope,
+          name: name.to_ascii_lowercase(),
+          prev: Some(prev_meta),
+          next: None,
+        });
+        state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+          scope,
+          name: name.to_ascii_lowercase(),
+          prev: prev_loaded.clone(),
+        });
+        if let Some(func) = func.as_ref() {
+          state.delta.push(PluginUndoOp::RestoreFunc(func.clone()));
+        }
+      }
+      // The registry must stop resolving the dropped overload immediately;
+      // the transaction delta above restores it if the statement rolls back.
+      if let Some(func) = func {
+        engine
+          .plugin_reg
+          .borrow_mut()
+          .apply_undo_li_in(scope, vec![PluginUndoOp::RemoveFunc(func)]);
+      }
+      engine.plugin_host.remove_c_func(scope, name);
+      let _ = engine
+        .plugin_host
+        .take_c_func_meta(auth.tenant_id, auth.db_id, name);
+    }
+  }
+  Ok(())
+}
+
+pub(super) async fn exec_create_function(
+  ctx: &DdlCtx<'_, '_>,
+  def: &FunctionDef,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+) -> PgResult<Option<String>> {
+  let DdlCtx {
+    engine,
+    auth,
+    sql,
+    search_li,
+    budget,
+    ..
+  } = *ctx;
+  let default_schema = default_routine_schema(engine, auth, search_li);
+  let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
+    return exec_create_c_function(ctx, def, plugin_txn).await;
+  };
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let src = routine.src.clone();
+  let sig = routine.sig_key();
+  let sig_text = sig.sig_text();
+  let local_exists = engine
+    .tier2
+    .routine_sig_exists(auth.tenant_id, auth.db_id, &sig);
+  let routine_schema_id = schema_id_for_name(engine, auth, &routine.schema)?;
+  let live_object_id = if local_exists {
+    None
+  } else {
+    catalog_store::live_routine_sig_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      routine_schema_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(stored_sig, _)| stored_sig.eq_ignore_ascii_case(&sig_text))
+    .map(|(_, oid)| oid)
+  };
+  if !replace && (local_exists || live_object_id.is_some()) {
+    return Err(pg_error(
+      "42723",
+      format!("function \"{}\" already exists", routine.name),
+    ));
+  }
+  if let Some(object_id) = live_object_id {
+    engine.tier2.record_routine_meta(
+      auth.tenant_id,
+      auth.db_id,
+      &sig_text,
+      routine_schema_id,
+      object_id,
+    );
+  }
+  // Persist first, then apply to the in-memory registry.
+  persist_routine_obj(engine, auth, &sig_text, &src, budget).await?;
+  engine
+    .tier2
+    .register_sql_function_sig(auth.tenant_id, auth.db_id, routine, true)
+    .map_err(|err| pg_error("42723", err))?;
+  Ok(Some(String::from("CREATE FUNCTION")))
+}
+
+/// Reverts a statement-scoped plugin log, including its `SYS_META_EXT` rows.
+#[cfg(feature = "pg_abi")]
+pub(super) async fn rollback_statement_plugin_txn(
+  engine: &EngineCtx,
+  state_rc: &Rc<RefCell<PluginTxnState>>,
+  budget: TimeoutBudget,
+) {
+  let (scope, reg_op_li, db_op_li) = {
+    let mut state = state_rc.borrow_mut();
+    let scope = state.delta.scope();
+    let reg_op_li = state.delta.take_all();
+    let mut db_op_li = mem::take(&mut state.db_undo_li);
+    // Replay in reverse creation order: undoing a replacement before the
+    // mutation it replaced restores the pre-statement view, matching the
+    // transaction rollback path in `rollback_plugin_to`.
+    db_op_li.reverse();
+    (scope, reg_op_li, db_op_li)
+  };
+  engine
+    .plugin_reg
+    .borrow_mut()
+    .apply_undo_li_in(scope, reg_op_li);
+  for op in &db_op_li {
+    apply_db_undo_op(&engine.plugin_host, op);
+  }
+  reconcile_plugin_undo(engine, &db_op_li, budget).await;
+}
+
+pub(super) async fn exec_create_c_function(
+  ctx: &DdlCtx<'_, '_>,
+  def: &FunctionDef,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+) -> PgResult<Option<String>> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
+  let lang = node_list_name(arena, def.language).unwrap_or_default();
+  if !lang.eq_ignore_ascii_case("c") {
+    return Ok(None);
+  }
+  let parts = node_list_part_li(arena, def.name);
+  let (schema_id, sql_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let module_path = expr_unquoted_text(arena, def.body, sql).ok_or_else(|| {
+    PgDiag::new(
+      SQLSTATE_INVALID_OBJECT_DEFINITION,
+      "C function requires AS 'obj_file', 'link_symbol'",
+    )
+  })?;
+  let link_symbol =
+    expr_unquoted_text(arena, def.link_symbol, sql).unwrap_or_else(|| sql_name.clone());
+  let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let local_exists = engine
+    .plugin_host
+    .c_func_meta_of(auth.tenant_id, auth.db_id, &sql_name)
+    .is_some();
+  let live_object_id = if local_exists {
+    None
+  } else {
+    catalog_store::live_c_func_name_li(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      schema_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .into_iter()
+    .find(|(stored, _)| stored.eq_ignore_ascii_case(&sql_name))
+    .map(|(_, oid)| oid)
+  };
+  if !replace && (local_exists || live_object_id.is_some()) {
+    return Err(pg_error(
+      "42723",
+      format!("function \"{sql_name}\" already exists"),
+    ));
+  }
+
+  let (arg_ty_li, ret_ty) = {
+    let reg = engine.plugin_reg.borrow();
+    let mut arg_ty_li = Vec::new();
+    for &arg_id in arena.list_slice(def.arg_li) {
+      if let Node::FuncArg(farg) = arena.node(arg_id) {
+        if farg
+          .mode
+          .as_ref()
+          .is_some_and(|m| m.name.as_str().eq_ignore_ascii_case("out"))
+        {
+          continue;
+        }
+        let ty = match arena.node(farg.type_name) {
+          Node::Type(tn) => column_type(arena, tn, Some(&reg)).0,
+          _ => SqlType::Unknown,
+        };
+        arg_ty_li.push(ty);
+      }
+    }
+    let ret_ty = match def.return_type.map(|id| arena.node(id)) {
+      Some(Node::Type(tn)) => column_type(arena, tn, Some(&reg)).0,
+      _ => SqlType::Unknown,
+    };
+    (arg_ty_li, ret_ty)
+  };
+  let persisted = PersistedCFunc {
+    name: sql_name.to_ascii_lowercase(),
+    module_path: module_path.clone(),
+    symbol: link_symbol.clone(),
+    arg_ty_li: arg_ty_li.clone(),
+    ret_ty,
+    returns_set: def.returns_set,
+    strict: def.strict,
+    volatility: def.volatility,
+  };
+  let prev_c_func =
+    engine
+      .plugin_host
+      .c_func_record_of(auth.tenant_id, auth.db_id, &persisted.name);
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let prev_func = prev_c_func.as_ref().and_then(|record| {
+    engine
+      .plugin_reg
+      .borrow()
+      .resolve_func_typed_in(scope, &record.name, &record.arg_ty_li)
+      .cloned()
+  });
+  // Resolve the locator before loading so an existing live row is reused.
+  let object_id = match live_object_id.or_else(|| {
+    engine
+      .plugin_host
+      .c_func_meta_of(auth.tenant_id, auth.db_id, &persisted.name)
+      .map(|(_, oid)| oid)
+  }) {
+    Some(oid) => oid,
+    None => u64::from(
+      engine
+        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .await
+        .map_err(store_diag)?,
+    ),
+  };
+  // Resolve and validate the C symbol before writing the catalog row: a
+  // missing symbol must not leave `SYS_META_EXT` or host state behind.
+  {
+    let mut reg = engine.plugin_reg.borrow_mut();
+    engine.plugin_host.load_c_func(
+      CFuncLoadReq {
+        sql_name: sql_name.clone(),
+        module_path,
+        link_symbol,
+        arg_ty_li,
+        ret_ty,
+        strict: def.strict,
+        returns_set: def.returns_set,
+        volatility: def.volatility,
+        db_scope: PluginScope::new(auth.tenant_id, auth.db_id),
+        #[cfg(feature = "pg_abi")]
+        scope: AbiScope::new(auth.tenant_id, auth.db_id),
+      },
+      &mut reg,
+      true,
+    )?;
+  }
+  if let Err(err) = catalog_store::persist_c_func_row(
+    &engine.catalog,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id,
+      object_id,
+    },
+    &persisted,
+    budget,
+  )
+  .await
+  .map_err(store_diag)
+  {
+    // The loaded handler has no durable row now, so undo both in-memory
+    // mutations before reporting the persistence failure.
+    let undo_li = match &prev_func {
+      Some(func) => vec![PluginUndoOp::RestoreFunc(func.clone())],
+      None => engine
+        .plugin_reg
+        .borrow()
+        .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+        .cloned()
+        .map(|func| vec![PluginUndoOp::RemoveFunc(func)])
+        .unwrap_or_default(),
+    };
+    engine
+      .plugin_reg
+      .borrow_mut()
+      .apply_undo_li_in(scope, undo_li);
+    engine
+      .plugin_host
+      .restore_c_func_record(scope, &persisted.name, prev_c_func.clone());
+    return Err(err);
+  }
+  record_c_func_meta_scope(
+    engine,
+    auth,
+    plugin_txn,
+    &persisted.name,
+    schema_id,
+    object_id,
+  );
+  if let Some(state_rc) = plugin_txn {
+    let mut state = state_rc.borrow_mut();
+    state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+      scope,
+      name: persisted.name.clone(),
+      prev: prev_c_func,
+    });
+    match prev_func {
+      Some(func) => state.delta.push(PluginUndoOp::RestoreFunc(func)),
+      None => {
+        if let Some(func) = engine
+          .plugin_reg
+          .borrow()
+          .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+          .cloned()
+        {
+          state.delta.push(PluginUndoOp::RemoveFunc(func));
+        }
+      }
+    }
+  }
+  Ok(Some(String::from("CREATE FUNCTION")))
+}
+
+/// Resolves one schema name inside the current database, raising `3F000`.
+pub(crate) fn schema_id_for_name(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  schema: &str,
+) -> PgResult<SchemaId> {
+  engine
+    .dir
+    .borrow()
+    .schema(auth.tenant_id, auth.db_id, schema)
+    .map(|meta| meta.schema_id)
+    .ok_or_else(|| pg_error("3F000", format!("schema \"{schema}\" does not exist")))
+}
