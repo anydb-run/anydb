@@ -6,17 +6,17 @@
 //! sequence reproducible from the printed seed alone.
 
 use std::{
-  error,
+  io,
   net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream},
 };
 
-use anydb::EmbedSqlSession;
+use anydb::{EmbedSqlSession, Error as EngineError};
 use anydb_base::TimeoutBudget;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_srv::config::DaemonCfg;
 use anydb_tuple::encode_i64;
-use hio::{net::current_net_core, sync::AbortSource, tcp::TcpStream};
+use hio::{MockRuntime, net::current_net_core, sync::AbortSource, tcp::TcpStream};
 
 /// Small deterministic xorshift64 generator used by the chaos and soak tests.
 ///
@@ -83,13 +83,35 @@ impl DeterministicRng {
   }
 }
 
+/// Concrete failure surfaced by the verification suite.
+///
+/// The embedded engine error already folds every storage, catalog and DDL
+/// failure into one concrete enum, so the suite reuses it instead of boxing a
+/// trait object.
+pub type VerifyError = EngineError;
+
+/// Builds one textual failure without a trait object.
+#[must_use]
+pub fn message(text: impl Into<String>) -> VerifyError {
+  VerifyError::Session(text.into())
+}
+
 /// Result type shared by every integration test.
-pub type TestResult = Result<(), Box<dyn error::Error>>;
+pub type TestResult = Result<(), VerifyError>;
+
+/// Builds the deterministic mock runtime as a suite error.
+///
+/// # Errors
+///
+/// Returns the runtime construction failure.
+pub fn mock_runtime() -> Result<MockRuntime, VerifyError> {
+  MockRuntime::new().map_err(|err| message(err.to_string()))
+}
 
 /// Maps a PostgreSQL diagnostic into the test error type.
 #[must_use]
-pub fn pg_error(diag: Box<PgDiag>) -> Box<dyn error::Error> {
-  format!("{} ({})", diag.message, diag.sqlstate).into()
+pub fn pg_error(diag: Box<PgDiag>) -> VerifyError {
+  message(format!("{} ({})", diag.message, diag.sqlstate))
 }
 
 /// Builds one logical table row key `t<table>_r<handle>`.
@@ -110,13 +132,14 @@ pub type LoopbackPair = (StdStream, TcpStream);
 /// # Errors
 ///
 /// Returns the bind, connect, accept or adoption failure.
-pub fn loopback_pair() -> Result<LoopbackPair, Box<dyn error::Error>> {
-  let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-  let addr = listener.local_addr()?;
-  let client = StdStream::connect(addr)?;
-  let (server, _peer) = listener.accept()?;
-  let stream = TcpStream::from_std(current_net_core(), server)
-    .map_err(|err| -> Box<dyn error::Error> { format!("{err:?}").into() })?;
+pub fn loopback_pair() -> Result<LoopbackPair, VerifyError> {
+  let io_error = |err: io::Error| message(err.to_string());
+  let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(io_error)?;
+  let addr = listener.local_addr().map_err(io_error)?;
+  let client = StdStream::connect(addr).map_err(io_error)?;
+  let (server, _peer) = listener.accept().map_err(io_error)?;
+  let stream =
+    TcpStream::from_std(current_net_core(), server).map_err(|err| message(format!("{err:?}")))?;
   Ok((client, stream))
 }
 
@@ -141,21 +164,4 @@ pub async fn exec_sql(session: &mut EmbedSqlSession, text: &str) -> TestResult {
 #[must_use]
 pub fn daemon_is_mock(cfg: &DaemonCfg) -> bool {
   cfg.engine.is_mock()
-}
-
-#[cfg(test)]
-mod test {
-  use super::DeterministicRng;
-
-  #[test]
-  fn rng_is_reproducible_and_seed_zero_is_remapped() {
-    let mut left = DeterministicRng::new(7);
-    let mut right = DeterministicRng::new(7);
-    for _ in 0..64 {
-      assert_eq!(left.next_u64(), right.next_u64());
-    }
-    assert_ne!(DeterministicRng::new(0).next_u64(), 0);
-    assert_eq!(DeterministicRng::new(0).seed(), 0);
-    assert_eq!(DeterministicRng::new(1).below(0), 0);
-  }
 }

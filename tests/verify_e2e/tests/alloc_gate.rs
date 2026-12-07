@@ -34,8 +34,8 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::{LocalRegionCache, MockCluster, TiKvTxn, TxnCfg};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tuple::encode_memcmp;
-use anydb_verify_e2e::loopback_pair;
-use hio::{MockRuntime, idle::idle_set_with};
+use anydb_verify_e2e::{loopback_pair, mock_runtime};
+use hio::idle::idle_set_with;
 
 // Thread-local allocation counter, incremented by `CountingAlloc`.
 thread_local! {
@@ -174,7 +174,7 @@ fn mock_point_get_allocates_only_the_returned_value() {
 
 #[test]
 fn warm_sql_txn_point_get_stays_bounded() {
-  let rt = MockRuntime::new().expect("mock runtime");
+  let rt = mock_runtime().expect("mock runtime");
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("keyspace");

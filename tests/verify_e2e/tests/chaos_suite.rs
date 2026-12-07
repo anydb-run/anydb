@@ -6,7 +6,7 @@
 //! without any external Docker container.
 
 use core::cell::Cell;
-use std::{collections::BTreeMap, error, rc::Rc, slice, time::Instant};
+use std::{collections::BTreeMap, rc::Rc, slice, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
@@ -19,8 +19,10 @@ use anydb_kv::{
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
 use anydb_store::{SqlTxn, SqlTxnCfg};
-use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, pg_error, row_key};
-use hio::{MockRuntime, sync::AbortSource};
+use anydb_verify_e2e::{
+  DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
+};
+use hio::sync::AbortSource;
 
 /// TSO source that fails a fixed number of batches before delegating to PD.
 struct FlakyTso {
@@ -56,7 +58,7 @@ impl TsoSource for FlakyTso {
 
 #[test]
 fn tso_reconnects_monotonically_after_a_transient_pd_failure() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let source = Rc::new(FlakyTso::new(MockCluster::new(), 1));
     // A retry window that hides the single transient failure from the caller.
@@ -73,10 +75,10 @@ fn tso_reconnects_monotonically_after_a_transient_pd_failure() -> TestResult {
       }
     }
     let first = first.ok_or_else(|| {
-      format!(
+      message(format!(
         "TSO did not recover inside the retry window: {}",
         last_error.unwrap_or_default()
-      )
+      ))
     })?;
     assert!(first > 0);
     assert_eq!(
@@ -93,15 +95,15 @@ fn tso_reconnects_monotonically_after_a_transient_pd_failure() -> TestResult {
       assert!(pair[0] < pair[1], "recovered TSO regressed");
     }
     assert!(ts_li.iter().all(|ts| *ts > first));
-    assert!(batcher.last_ts() >= *ts_li.last().ok_or("empty TSO batch")?);
-    Ok::<(), Box<dyn error::Error>>(())
+    assert!(batcher.last_ts() >= *ts_li.last().ok_or_else(|| message("empty TSO batch"))?);
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn stale_read_and_region_split_recover_in_place() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -118,7 +120,7 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     // refilling recovers both routing entries without a cross-region read.
     assert!(cluster.split_region(&codec.pack_key(b"chaos/m")).is_some());
     let Some(stale_id) = cache.find(&key).map(|meta| meta.id) else {
-      return Err("key must be cached before the split".into());
+      return Err(message("key must be cached before the split"));
     };
     cache.invalidate(stale_id);
     cluster.fill_cache(&mut cache);
@@ -151,14 +153,14 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
     .await?;
     assert_eq!(reader.get(logical).await?, Some(b"fresh".to_vec()));
     assert!(cluster.stale_fallback_cnt() >= 1);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn injected_write_conflict_recovers_on_retry() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -190,7 +192,7 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
       SqlTxn::begin_mock(cluster.clone(), codec, SqlTxnCfg::new().optimistic()).await?;
     retry.put(b"chaos/conflict", b"retry")?;
     retry.commit().await?;
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
@@ -200,7 +202,7 @@ async fn resolve_pessimistic_primary(
   cluster: &MockCluster,
   codec: &KeyspaceCodec,
   seed: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), VerifyError> {
   let key = row_key(1024, &seed.to_le_bytes());
   let mode = if seed % 2 == 0 {
     TxnMode::Optimistic
@@ -216,7 +218,7 @@ async fn resolve_pessimistic_primary(
   owner.put(&key, b"v")?;
   owner.lock(slice::from_ref(&key), false).await?;
   let Some(locked) = cluster.txn_lock_li(owner.start_ts()).into_iter().next() else {
-    return Err("missing lock".into());
+    return Err(message("missing lock"));
   };
   cluster.expire_lock(owner.start_ts());
   let client = MockTiKvClient::new(cluster.clone(), codec.clone());
@@ -234,7 +236,7 @@ async fn resolve_async_secondary(
   cluster: &MockCluster,
   codec: &KeyspaceCodec,
   seed: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), VerifyError> {
   let primary = row_key(1024, &seed.to_le_bytes());
   let secondary = row_key(1025, &seed.to_le_bytes());
   let mut owner = TiKvTxn::begin_mock(
@@ -254,7 +256,7 @@ async fn resolve_async_secondary(
     .await?;
   let start_ts = owner.start_ts();
   let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
-    return Err("missing async lock".into());
+    return Err(message("missing async lock"));
   };
   locked.use_async_commit = true;
   locked.secondary_li = vec![codec.pack_key(&secondary)];
@@ -268,7 +270,7 @@ async fn resolve_async_secondary(
     .await?;
   match outcome {
     ResolveOutcome::Committed(ts) => assert_eq!(ts, start_ts + 7),
-    other => return Err(format!("async commit resolved as {other:?}").into()),
+    other => return Err(message(format!("async commit resolved as {other:?}"))),
   }
   assert_eq!(cluster.lock_cnt(), 0);
   Ok(())
@@ -279,7 +281,7 @@ async fn force_lock_and_resolve(
   cluster: &MockCluster,
   codec: &KeyspaceCodec,
   seed: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), VerifyError> {
   let key = row_key(1026, &seed.to_le_bytes());
   let mut owner = TiKvTxn::begin_mock(
     cluster.clone(),
@@ -321,7 +323,7 @@ async fn force_lock_and_resolve(
   );
   cluster.expire_lock(contender_ts);
   let Some(locked) = cluster.txn_lock_li(contender_ts).into_iter().next() else {
-    return Err("missing force lock".into());
+    return Err(message("missing force lock"));
   };
   let client = MockTiKvClient::new(cluster.clone(), codec.clone());
   let resolver = LockResolver::new(client);
@@ -334,7 +336,7 @@ async fn force_lock_and_resolve(
 
 #[test]
 fn lock_resolver_cleans_every_stale_lock_shape() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -349,14 +351,14 @@ fn lock_resolver_cleans_every_stale_lock_shape() -> TestResult {
       force_lock_and_resolve(&cluster, &codec, rng.next_u64()).await?;
     }
     assert_eq!(cluster.lock_cnt(), 0, "lock resolver leaked a lock");
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn undetermined_write_is_verified_through_the_primary() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -384,7 +386,7 @@ fn undetermined_write_is_verified_through_the_primary() -> TestResult {
       })
       .await?;
     assert_eq!(status.commit_ts, commit_ts);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
@@ -410,7 +412,7 @@ fn apply_batch(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: CdcBatch) -> usize {
 async fn drain_cdc(
   client: &mut CdcClient<MockCluster>,
   map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Result<(u64, usize), Box<dyn error::Error>> {
+) -> Result<(u64, usize), VerifyError> {
   let mut applied = 0;
   let mut idle = 0;
   for _ in 0..200 {
@@ -430,7 +432,7 @@ async fn drain_cdc(
 
 #[test]
 fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
@@ -539,7 +541,10 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     .with_dir(Rc::clone(&engine.dir));
     let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
-    service.assert_startup().await?;
+    service
+      .assert_startup()
+      .await
+      .map_err(|err| message(err.to_string()))?;
     let abort = AbortSource::new();
     let token = abort.token();
     let outcome = service
@@ -565,7 +570,7 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
         .await
         .map_err(pg_error)?;
       let ReplOutcome::Stream(mut stream) = outcome else {
-        return Err(format!("round {round} did not start a stream").into());
+        return Err(message(format!("round {round} did not start a stream")));
       };
       // The mock backend never reports end-of-stream while its resolved
       // watermark keeps moving, so finish this session through the documented
@@ -585,14 +590,15 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       stream.finish(&token).await.map_err(pg_error)?;
     }
     let parsed =
-      parse("START_REPLICATION SLOT verify_slot LOGICAL 0/0 (proto_version '4', origin 'none')")?;
+      parse("START_REPLICATION SLOT verify_slot LOGICAL 0/0 (proto_version '4', origin 'none')")
+        .map_err(|err| message(err.to_string()))?;
     match parsed {
       ReplCommand::StartReplication(req) => {
         assert_eq!(req.option.origin, Origin::None);
       }
-      _ => return Err("origin command parsed as a different command".into()),
+      _ => return Err(message("origin command parsed as a different command")),
     }
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }

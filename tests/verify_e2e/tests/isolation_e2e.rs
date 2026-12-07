@@ -6,7 +6,7 @@
 //! writes the same logical key into two API v2 keyspaces and proves scans,
 //! destroy-range and GC safe points never cross the physical prefix.
 
-use std::{error, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 use anydb::{AnyDbConfig, EngineCtx, PgTenantAuth, engine::seed_id};
 use anydb_base::{
@@ -27,8 +27,8 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sysview::{BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, is_billing_view};
-use anydb_verify_e2e::{TestResult, row_key};
-use hio::{MockRuntime, sync::AbortSource};
+use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, row_key};
+use hio::sync::AbortSource;
 
 const TENANT_CEILING: TimeoutCeiling = TimeoutCeiling {
   statement_ms: 5_000,
@@ -137,7 +137,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
 
 #[test]
 fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
     let (tenant, database, _role) = engine
@@ -147,7 +147,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
       .catalog
       .get_database(tenant.tenant_id, database.db_id, TimeoutBudget::empty())
       .await?
-      .ok_or("seeded database missing")?;
+      .ok_or_else(|| message("seeded database missing"))?;
     let wider = TimeoutCeiling {
       statement_ms: TENANT_CEILING.statement_ms + 1,
       ..TENANT_CEILING
@@ -158,7 +158,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
       .update_database(tenant.tenant_id, &database_meta, TimeoutBudget::empty())
       .await
       .err()
-      .ok_or("wider database ceiling was accepted")?;
+      .ok_or_else(|| message("wider database ceiling was accepted"))?;
     assert!(matches!(error, CatalogError::LimitExceedsTenant { .. }));
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
 
@@ -167,23 +167,23 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
       .catalog
       .get_role(tenant.tenant_id, _role.role_id, TimeoutBudget::empty())
       .await?
-      .ok_or("seeded role missing")?;
+      .ok_or_else(|| message("seeded role missing"))?;
     role_meta.timeout_ceiling.lock_ms = TENANT_CEILING.lock_ms + 1;
     let error = engine
       .catalog
       .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
-      .ok_or("wider role ceiling was accepted")?;
+      .ok_or_else(|| message("wider role ceiling was accepted"))?;
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
     let (tenant_a, database_a, _role_a) = engine
@@ -291,7 +291,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       .await;
     match denied {
       Err(err) => assert_eq!(err.sqlstate(), "28000"),
-      Ok(_) => return Err("cross-tenant login was accepted".into()),
+      Ok(_) => return Err(message("cross-tenant login was accepted")),
     }
     // The same role succeeds when routed to its own tenant through either the
     // startup `tenant` hint or the `role@tenant` compound form.
@@ -345,13 +345,13 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       .await
       .map_err(auth_error)?;
     assert_eq!(sni.identity.role_id, role_b.role_id);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
-fn auth_error(err: BaseError) -> Box<dyn error::Error> {
-  format!("{err} ({})", err.sqlstate()).into()
+fn auth_error(err: BaseError) -> VerifyError {
+  message(format!("{err} ({})", err.sqlstate()))
 }
 
 fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr, PlanError> {
@@ -362,7 +362,8 @@ fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr,
 
 #[test]
 fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
-  let schema = SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);")?;
+  let schema = SchemaSnapshot::from_ddl("CREATE TABLE plain (id int8, name text);")
+    .map_err(|err| message(err.to_string()))?;
   let superuser = RoleContext::superuser(RoleId::new(1));
   assert!(is_billing_view(BILLING_CURRENT_OID));
   assert!(is_billing_view(BILLING_USAGE_HOURLY_OID));
@@ -406,8 +407,10 @@ fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
     &schema,
     database_role,
     "SELECT tenant_id FROM pg_billing_current",
-  )?;
-  let view = sys_view_scan(&plan, plan.root()).ok_or("missing billing view scan")?;
+  )
+  .map_err(|err| message(err.to_string()))?;
+  let view =
+    sys_view_scan(&plan, plan.root()).ok_or_else(|| message("missing billing view scan"))?;
   assert_eq!(view.db_filter, Some(DatabaseId::new(1)));
   Ok(())
 }
@@ -426,7 +429,7 @@ fn sys_view_scan(plan: &PlanIr, id: PlanId) -> Option<&SysViewScanNode> {
 
 #[test]
 fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     cluster.add_keyspace("ks_alpha");
@@ -494,7 +497,7 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     for physical in remaining {
       assert!(beta.strip_key(&physical).is_ok(), "beta data disappeared");
     }
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }

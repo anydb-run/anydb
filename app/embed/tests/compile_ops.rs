@@ -17,8 +17,8 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn values(ty: Vec<SqlType>, rows: Vec<DataRow>) -> Box<PhysExec> {
-  Box::new(PhysExec::Values(ValuesExec::new(ty, rows)))
+fn value_exec(type_li: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+  Box::new(PhysExec::Values(ValuesExec::new(type_li, row_li)))
 }
 
 fn int(value: i64) -> OwnedDatum {
@@ -27,10 +27,10 @@ fn int(value: i64) -> OwnedDatum {
 
 async fn collect(
   exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysViewProvider>,
+  context: &mut ExecContext<PgDialect, NoSysViewProvider>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(ctx).await? {
+  while let Some(chunk) = exec.next_chunk(context).await? {
     out.extend(chunk.into_row_li());
   }
   Ok(out)
@@ -40,7 +40,7 @@ async fn collect(
 fn sum_keeps_exact_wide_integer_total() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input = values(
+    let input = value_exec(
       vec![SqlType::Int8],
       vec![vec![int(i64::MAX)], vec![int(i64::MAX - 1)]],
     );
@@ -52,8 +52,8 @@ fn sum_keeps_exact_wide_integer_total() -> TestResult {
       vec![SqlType::Numeric],
     );
     let mut exec = PhysExec::Aggregate(exec);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li.len(), 1);
     match &row_li[0][0] {
       OwnedDatum::Numeric(value) => {
@@ -70,7 +70,7 @@ fn sum_keeps_exact_wide_integer_total() -> TestResult {
 fn top_n_keeps_only_the_smallest_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input = values(
+    let input = value_exec(
       vec![SqlType::Int8],
       vec![
         vec![int(5)],
@@ -87,8 +87,8 @@ fn top_n_keeps_only_the_smallest_rows() -> TestResult {
     }];
     let mut exec =
       PhysExec::Sort(SortedExec::new(input, vec![SqlType::Int8], key_li).with_limit(3));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     let value_li: Vec<i64> = row_li
       .iter()
       .map(|row| match row[0] {
@@ -107,7 +107,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE a (x int8); CREATE TABLE b (y int8);")?;
-    let ctx = BindContext::<PgDialect>::new(
+    let context = BindContext::<PgDialect>::new(
       TenantId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
@@ -115,7 +115,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
     );
     let plan = bind_sql(
       &schema,
-      ctx,
+      context,
       RoleContext::role(RoleId::new(1)),
       "SELECT * FROM a JOIN b ON a.x = b.y",
     )?;
@@ -134,8 +134,8 @@ fn compiler_join_rebases_right_keys() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(7), int(7)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -145,7 +145,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
 #[test]
 fn compiler_rejects_invalid_window_frame() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8);")?;
-  let ctx = BindContext::<PgDialect>::new(
+  let context = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -153,7 +153,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
   );
   let plan = bind_sql(
     &schema,
-    ctx,
+    context,
     RoleContext::role(RoleId::new(1)),
     "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t",
   )?;
@@ -173,7 +173,7 @@ fn compiler_rejects_invalid_window_frame() -> TestResult {
 fn sum_float4_stays_float4() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input = values(
+    let input = value_exec(
       vec![SqlType::Float4],
       vec![vec![OwnedDatum::Float4(1.5)], vec![OwnedDatum::Float4(2.5)]],
     );
@@ -185,8 +185,8 @@ fn sum_float4_stays_float4() -> TestResult {
       vec![SqlType::Float4],
     );
     let mut exec = PhysExec::Aggregate(exec);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert!(matches!(row_li[0][0], OwnedDatum::Float4(value) if value == 4.0));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -196,7 +196,7 @@ fn sum_float4_stays_float4() -> TestResult {
 #[test]
 fn compiler_lowers_pure_operators() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (id int8);")?;
-  let ctx = BindContext::<PgDialect>::new(
+  let context = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -204,7 +204,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
   );
   let plan = bind_sql(
     &schema,
-    ctx,
+    context,
     RoleContext::role(RoleId::new(1)),
     "SELECT id + 1 FROM t",
   )?;
@@ -223,7 +223,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
 
 fn bind_plan(ddl: &str, sql: &str) -> Result<anydb_plan::PlanIr, Box<dyn error::Error>> {
   let schema = SchemaSnapshot::from_ddl(ddl)?;
-  let ctx = BindContext::<PgDialect>::new(
+  let context = BindContext::<PgDialect>::new(
     TenantId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
@@ -231,7 +231,7 @@ fn bind_plan(ddl: &str, sql: &str) -> Result<anydb_plan::PlanIr, Box<dyn error::
   );
   Ok(bind_sql(
     &schema,
-    ctx,
+    context,
     RoleContext::role(RoleId::new(1)),
     sql,
   )?)
@@ -273,8 +273,8 @@ fn compiler_applies_having_over_aggregate_results() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(1), int(2)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -317,8 +317,8 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(1)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -361,8 +361,8 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
       .iter()
       .map(|row| match (&row[0], &row[1]) {
@@ -382,7 +382,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8); CREATE TABLE s (x int8);")?;
-    let ctx = BindContext::<PgDialect>::new(
+    let context = BindContext::<PgDialect>::new(
       TenantId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
@@ -390,7 +390,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
     );
     let plan = bind_sql(
       &schema,
-      ctx,
+      context,
       RoleContext::role(RoleId::new(1)),
       "SELECT x FROM t WHERE x = (SELECT max(x) FROM s)",
     )?;
@@ -410,7 +410,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
           Some(PlanNode::Scan(scan)) => scan.table_id,
           _ => return Ok(None),
         };
-        let rows = if table_id == t_id {
+        let row_li = if table_id == t_id {
           vec![
             vec![
               int(5),
@@ -445,13 +445,13 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
         };
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
-          rows,
+          row_li,
         )))))
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(5)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -462,7 +462,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
 fn sum_smallint_widens_to_int8() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input = values(
+    let input = value_exec(
       vec![SqlType::Int2],
       vec![
         vec![OwnedDatum::Int2(30_000)],
@@ -477,8 +477,8 @@ fn sum_smallint_widens_to_int8() -> TestResult {
       vec![SqlType::Int8],
     );
     let mut exec = PhysExec::Aggregate(exec);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(60_000)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -515,8 +515,8 @@ fn compiler_reexecutes_correlated_lateral_per_row() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     let mut pair_li: Vec<(i64, i64)> = row_li
       .iter()
       .map(|row| match (&row[0], &row[1]) {
@@ -544,8 +544,8 @@ fn compiler_iterates_recursive_cte_work_table() -> TestResult {
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| Ok(None),
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     let value_li: Vec<i64> = row_li
       .iter()
       .map(|row| match row[0] {
@@ -595,8 +595,8 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
       },
     ));
     let mut exec = compile::<PgDialect, NoSysViewProvider, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let row_li = collect(&mut exec, &mut ctx).await?;
+    let mut context = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(
       row_li,
       vec![

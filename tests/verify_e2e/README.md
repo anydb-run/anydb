@@ -14,11 +14,11 @@ CARGO_TARGET_DIR=/tmp/anydb_w_d3 \
   cargo nextest run --offline --no-fail-fast -p anydb_verify_e2e
 ```
 
-2026-12-03 实测结果：
+2026-12-07 实测结果：
 
 ```text
-Starting 24 tests across 6 binaries
-Summary [0.097s] 24 tests run: 24 passed, 0 skipped
+Starting 47 tests across 12 binaries
+Summary 47 tests run: 47 passed, 0 skipped
 clippy: exit 0（零 warning、零 `#[allow]`）
 ```
 
@@ -105,3 +105,25 @@ clippy: exit 0（零 warning、零 `#[allow]`）
   测试明确输出 `pgAdmin/Playwright live checks skipped`，不伪造通过。
   `sh/pgadmin_live.sh` 在容器缺失时同样以 0 退出并打印缺项；容器就绪时
   直接转发到 `tool/pgadmin_e2e/run_e2e.sh`。
+
+## 6. 无状态多节点零通讯（`tests/multi_node_*.rs`）
+
+2 至 3 个独立的 `EngineCtx` 节点只共享同一个 `MockCluster`，节点之间不建立
+任何网络连接。用例分别覆盖：
+
+- `multi_node_mvcc.rs`：跨节点 `RC` / `RR` / `SSI` 写偏斜，`FOR UPDATE
+  NOWAIT` 行锁竞争与解锁唤醒，`FOR KEY SHARE` 共享锁共存且排斥
+  `FOR UPDATE`，以及保存点回滚的跨节点可见性。
+- `multi_node_id.rs`：`SysIdAllocator` 与 `AutoIdCache` 在三个节点上的 OID、
+  逻辑表号、物理表号、行句柄、GIN 文档号零冲突；按库、按租户失效互不影响；
+  共享水位重设后失效窗口重新分配。
+- `multi_node_ddl.rs`：三节点 F1 五态在线 DDL 收敛到 `Public`，唯一索引构建
+  中途失败时所有节点都不残留部分描述符，索引 DDL 收敛后可被对端使用。
+- `multi_node_cluster.rs`：跨节点 `LISTEN` / `NOTIFY`、分布式咨询锁阻塞与
+  唤醒、`pg_cancel_backend` 与 `pg_terminate_backend`、节点租约活动视图。
+- `multi_node_index_gc.rs`：双节点写入后 GIN 查询结果一致，HNSW 定义与向量
+  数据跨节点收敛，9 轮 GC 租约接管严格提升代号并拒绝活租约抢占，最后由
+  租约持有者安装 PD 9 GC Barrier。
+
+`tests/support/mod.rs` 只放五个套件共用的节点、执行与断言夹具；
+`tests/rng_reproducibility.rs` 承接原 `src/lib.rs` 中的确定性随机数单元测试。

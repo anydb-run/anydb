@@ -8,7 +8,6 @@
 //! the configured cap.
 
 use std::{
-  error,
   rc::Rc,
   slice,
   time::{Duration, Instant},
@@ -22,8 +21,10 @@ use anydb_base::{
 };
 use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
-use anydb_verify_e2e::{DeterministicRng, TestResult, exec_sql, loopback_pair};
-use hio::{MockRuntime, idle::idle_set_with, slab::SLOT_PER_PAGE};
+use anydb_verify_e2e::{
+  DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
+};
+use hio::{idle::idle_set_with, slab::SLOT_PER_PAGE};
 
 /// Builds one logical soak key without a per-iteration heap string.
 fn soak_key(slot: u16, out: &mut Vec<u8>) {
@@ -38,7 +39,7 @@ async fn savepoint_round_trip(
   codec: &KeyspaceCodec,
   key: &[u8],
   seq: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), VerifyError> {
   let mut txn = SqlTxn::begin_mock(cluster.clone(), codec.clone(), SqlTxnCfg::new()).await?;
   txn.put(key, b"outer")?;
   txn.savepoint("s1")?;
@@ -52,7 +53,7 @@ async fn savepoint_round_trip(
 
 #[test]
 fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
     let (tenant, database, role) = engine
@@ -161,14 +162,14 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     drop(listener_session);
     drop(ddl_session);
     assert_eq!(engine.tier2.session_cnt(), 0, "Tier-2 session leaked");
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -198,7 +199,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
         .get(b"soak/timeout")
         .await
         .err()
-        .ok_or("missing timeout")?;
+        .ok_or_else(|| message("missing timeout"))?;
       assert_eq!(err.sqlstate(), code);
       txn.rollback().await?;
       assert_eq!(cluster.lock_cnt(), 0);
@@ -213,7 +214,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .get(b"soak/idle")
       .await
       .err()
-      .ok_or("missing idle timeout")?;
+      .ok_or_else(|| message("missing idle timeout"))?;
     assert_eq!(err.sqlstate(), SQLSTATE_IDLE_IN_TXN_TIMEOUT);
     txn.rollback().await?;
 
@@ -267,7 +268,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       )
       .await
       .err()
-      .ok_or("missing lock timeout")?;
+      .ok_or_else(|| message("missing lock timeout"))?;
     assert_eq!(err.sqlstate(), SQLSTATE_LOCK_NOT_AVAILABLE);
     // A failed lock attempt keeps the pessimistic locks acquired by earlier
     // statements; they are released only when the transaction rolls back. The
@@ -288,22 +289,24 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     assert_eq!(cluster.lock_cnt(), 1);
     owner.rollback().await?;
     assert_eq!(cluster.lock_cnt(), 0, "dangling pessimistic lock");
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
 fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = mock_runtime()?;
   rt.block_on(async {
     let tier2 = Tier2State::new();
     let tenant = TenantId::new(1);
     let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {
       let session = tier2.new_session();
-      tier2.listen(session, tenant, db, "soak_chan")?;
-      tier2.unlisten(session, tenant, db, None)?;
+      tier2
+        .listen(session, tenant, db, "soak_chan")
+        .map_err(message)?;
+      tier2.unlisten(session, tenant, db, None).map_err(message)?;
       if step % 7 == 0 {
         tier2.drop_session(session);
       }
@@ -344,7 +347,7 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
     let reclaimed = cache.reclaim(0);
     assert_eq!(reclaimed, before);
     assert_eq!(cache.len(), 0);
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }

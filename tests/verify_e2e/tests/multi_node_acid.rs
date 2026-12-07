@@ -1,40 +1,36 @@
 //! Multi-node ACID verification: two independent engines over one storage
 //! cluster with zero node-to-node communication.
 
-use std::{error, rc::Rc, thread::Builder, time::Instant};
+use std::{rc::Rc, thread::Builder, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_proto::SqlSessionSpi;
-use hio::{MockRuntime, sync::AbortSource};
-
-type TestResult = Result<(), Box<dyn error::Error>>;
+use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, pg_error};
+use hio::sync::AbortSource;
 
 const TEST_STACK: usize = 32 * 1024 * 1024;
 
 fn on_test_stack<F>(body: F) -> TestResult
 where
-  F: FnOnce() -> Result<(), String> + Send + 'static,
+  F: FnOnce() -> TestResult + Send + 'static,
 {
   Builder::new()
     .stack_size(TEST_STACK)
-    .spawn(body)?
+    .spawn(body)
+    .map_err(|err| message(err.to_string()))?
     .join()
-    .map_err(|_| String::from("test thread panicked"))?
-    .map_err(Into::into)
+    .map_err(|_| message("test thread panicked"))?
 }
 
-async fn exec(
-  session: &mut EmbedSqlSession,
-  query: &str,
-) -> Result<QueryOutcome, Box<dyn error::Error>> {
+async fn exec(session: &mut EmbedSqlSession, query: &str) -> Result<QueryOutcome, VerifyError> {
   let abort = AbortSource::new();
   let token = abort.token();
   let budget = session.budget_at(Instant::now());
   let out_li = session
     .execute_simple(query, budget, &token)
     .await
-    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    .map_err(pg_error)?;
   Ok(
     out_li
       .into_iter()
@@ -55,7 +51,7 @@ fn scalar(res: &QueryOutcome) -> String {
 #[test]
 fn two_nodes_share_storage_without_talking() -> TestResult {
   on_test_stack(|| {
-    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    let rt = mock_runtime()?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(EngineCtx::new_mock(&cfg)?);
@@ -106,8 +102,7 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         scalar(&exec(&mut sess_a, "SELECT count(*) FROM acid_rows").await?),
         "2"
       );
-      Ok::<(), Box<dyn error::Error>>(())
+      Ok::<(), VerifyError>(())
     }))
-    .map_err(|err| err.to_string())
   })
 }

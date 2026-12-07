@@ -8,7 +8,7 @@
 //! wire-level smoke queries. No external container or network is involved.
 
 use std::{
-  env, error,
+  env,
   fs::{self, File},
   io::{self, Write},
   path::Path,
@@ -26,6 +26,7 @@ use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::{Server, ServerCfg, SessionOpenSpi};
 use anydb_srv::config::EngineCfg;
+use anydb_verify_e2e::{VerifyError, message};
 use hio::{Runtime, join, net::current_net_core, time::sleep};
 
 /// Password seeded into the ephemeral mock role.
@@ -69,17 +70,18 @@ impl SessionOpenSpi for ProbeOpener {
 }
 
 /// Builds a deterministic mock engine with a password-authenticated role.
-async fn probe_engine() -> Result<Rc<EngineCtx>, Box<dyn error::Error>> {
+async fn probe_engine() -> Result<Rc<EngineCtx>, VerifyError> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, _database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)?;
+  let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)
+    .map_err(|err| message(err.to_string()))?;
   let mut role = engine
     .catalog
     .get_role(tenant.tenant_id, role.role_id, TimeoutBudget::empty())
     .await?
-    .ok_or("seeded role missing")?;
+    .ok_or_else(|| message("seeded role missing"))?;
   role.scram_verifier = Some(secret.encode().into_bytes());
   engine.alter_role(&role).await?;
   Ok(engine)
@@ -95,9 +97,9 @@ fn spawn_psql(
   sql_li: &[&str],
   stdout_path: &Path,
   stderr_path: &Path,
-) -> Result<Child, Box<dyn error::Error>> {
-  let stdout = File::create(stdout_path)?;
-  let stderr = File::create(stderr_path)?;
+) -> Result<Child, VerifyError> {
+  let stdout = File::create(stdout_path).map_err(|err| message(err.to_string()))?;
+  let stderr = File::create(stderr_path).map_err(|err| message(err.to_string()))?;
   let mut command = Command::new(PSQL);
   command
     .args([
@@ -125,18 +127,18 @@ fn spawn_psql(
   for sql in sql_li {
     command.arg("-c").arg(sql);
   }
-  Ok(command.spawn()?)
+  command.spawn().map_err(|err| message(err.to_string()))
 }
 
 /// Waits for `child` while yielding to the `hio` server task.
-async fn wait_child(child: &mut Child) -> Result<ExitStatus, Box<dyn error::Error>> {
+async fn wait_child(child: &mut Child) -> Result<ExitStatus, VerifyError> {
   for _ in 0..500 {
-    if let Some(status) = child.try_wait()? {
+    if let Some(status) = child.try_wait().map_err(|err| message(err.to_string()))? {
       return Ok(status);
     }
     sleep(Duration::from_millis(10)).await;
   }
-  Err("psql did not finish within the probe window".into())
+  Err(message("psql did not finish within the probe window"))
 }
 
 /// Runs one psql command and returns `(exit_ok, stdout, stderr)`.
@@ -144,10 +146,7 @@ async fn wait_child(child: &mut Child) -> Result<ExitStatus, Box<dyn error::Erro
 /// Output goes to per-run temp files rather than pipes, so a large result can
 /// never fill a pipe and deadlock the child before it exits. A timed-out child
 /// is killed and reaped before the error is returned.
-async fn run_psql(
-  port: u16,
-  sql_li: &[&str],
-) -> Result<(bool, String, String), Box<dyn error::Error>> {
+async fn run_psql(port: u16, sql_li: &[&str]) -> Result<(bool, String, String), VerifyError> {
   let stamp = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|elapsed| elapsed.as_nanos())
@@ -166,8 +165,8 @@ async fn run_psql(
       return Err(err);
     }
   };
-  let stdout = fs::read_to_string(&stdout_path)?;
-  let stderr = fs::read_to_string(&stderr_path)?;
+  let stdout = fs::read_to_string(&stdout_path).map_err(|err| message(err.to_string()))?;
+  let stderr = fs::read_to_string(&stderr_path).map_err(|err| message(err.to_string()))?;
   let _ = fs::remove_file(&stdout_path);
   let _ = fs::remove_file(&stderr_path);
   Ok((status.success(), stdout, stderr))
@@ -263,16 +262,16 @@ fn docker_compose_state_is_reported_accurately() {
 }
 
 #[test]
-fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn error::Error>> {
+fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError> {
   if !Path::new(PSQL).exists() {
     emit("psql: /usr/bin/psql missing; loopback wire smoke skipped");
     return Ok(());
   }
-  let runtime = Runtime::new()?;
+  let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
     let engine = probe_engine().await?;
-    let auth =
-      PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme")).map_err(|err| err.to_string())?;
+    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))
+      .map_err(|err| message(err.to_string()))?;
     let cfg = ServerCfg {
       tls_mode: TlsMode::Disabled,
       default_tenant: Some("acme".into()),
@@ -282,9 +281,12 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn erro
       current_net_core(),
       "127.0.0.1:0",
       cfg.listener_cfg(NetCfg::default()),
-    )?;
-    let addr = listener.tcp_addr()?;
-    let server = Server::new(cfg, auth, None)?;
+    )
+    .map_err(|err| message(err.to_string()))?;
+    let addr = listener
+      .tcp_addr()
+      .map_err(|err| message(err.to_string()))?;
+    let server = Server::new(cfg, auth, None).map_err(|err| message(err.to_string()))?;
     let stop = Shutdown::new();
     let server_stop = stop.clone();
     let client_stop = stop.clone();
@@ -330,7 +332,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn erro
           "missing SQLSTATE in psql stderr: {stderr}"
         );
         emit(&format!("psql: SQLSTATE error path passed ({stderr:?})"));
-        Ok::<(), Box<dyn error::Error>>(())
+        Ok::<(), VerifyError>(())
       }
       .await;
       client_stop.trigger();
@@ -338,10 +340,10 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), Box<dyn erro
     };
     let (server_result, client_result) = join(server_task, client_task).await;
     if let Err(err) = server_result {
-      return Err(format!("server run failed: {err}").into());
+      return Err(message(format!("server run failed: {err}")));
     }
     client_result?;
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
