@@ -1,4 +1,4 @@
-//! Valkey 9 versioned container metadata, physical key layout and String/Hash engines.
+//! Valkey 9 versioned container metadata, physical key layout and container engines.
 //!
 //! A container owns one meta key plus a contiguous versioned sub-key interval
 //! for its data, secondary index, BCT bucket, counter and stream group rows.
@@ -7,18 +7,30 @@
 //! inline in the metadata row; larger values are split into 64 KiB chunk rows.
 //! Hashes keep a serialized metadata payload of at most 256 bytes inline and
 //! otherwise promote to one data row per field plus 64 length-counter shards
-//! and an ordered expiry index carrying field-level TTLs.
+//! and an ordered expiry index carrying field-level TTLs. Sparse bitmaps keep
+//! only their non-zero 4 KiB chunks, geo indexes reuse sorted-set score rows
+//! and HyperLogLogs pack 16,384 registers into three 4 KiB dense chunks.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod bitmap;
+mod bitmap_command;
+mod bitmap_field;
+mod bitmap_op;
+mod bitmap_store;
 mod container;
 mod error;
 mod gc;
+mod geo;
+mod geo_command;
+mod geo_search;
 mod glob;
 mod hash;
 mod hash_command;
 mod hash_scan;
 mod hash_ttl;
+mod hll;
+mod hll_command;
 mod key;
 mod keyspace;
 mod meta;
@@ -40,13 +52,22 @@ mod zset_scan;
 mod zset_store;
 mod zset_trim;
 
+pub use bitmap::{
+  BITMAP_CHUNK_BYTES, BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp,
+  BitOverflow, BitUnit, bitmap_chunk_key,
+};
 pub use container::{ScanCfg, ScanCursor, ScanPage};
 pub use error::{Error, Result};
 pub use gc::{GC_DELETE_BATCH, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
+pub use geo::{
+  GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoFrom, GeoItem, GeoPos,
+  GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
+};
 pub use hash::{FieldExpireCond, HRandField, HRandFieldCfg};
 pub use hash_scan::{
   HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
 };
+pub use hll::{HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HLL_SPARSE_MAX_BYTES};
 pub use key::{
   ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, KEY_HASH_LEN, KeyValue,
   STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SubTag, ValkeyType,

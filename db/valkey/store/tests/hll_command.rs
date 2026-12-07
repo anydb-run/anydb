@@ -1,0 +1,242 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  ops::Range,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  Error, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, chunk_key, decode_meta, meta_key,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  (store, cluster, keyspace)
+}
+
+fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  cluster
+    .get_value(&physical, cluster.tso_one())
+    .map(|raw| decode_meta(&raw).unwrap())
+}
+
+fn chunk_value(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  version: u64,
+  idx: u32,
+) -> Option<Vec<u8>> {
+  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  cluster.get_value(&physical, cluster.tso_one())
+}
+
+fn item_li(range: Range<u64>, salt: u64) -> Vec<Vec<u8>> {
+  range
+    .map(|idx| {
+      let mut raw = Vec::with_capacity(16);
+      raw.extend_from_slice(&salt.to_be_bytes());
+      raw.extend_from_slice(&idx.to_be_bytes());
+      raw
+    })
+    .collect()
+}
+
+fn add_many(store: &ValkeyStore<MockTiKvClient>, key: &[u8], range: Range<u64>, salt: u64) {
+  let end = range.end;
+  for batch in range.step_by(1_000) {
+    let last = (batch + 1_000).min(end);
+    let batch_li = item_li(batch..last, salt);
+    block_on(store.pfadd(key, &batch_li)).unwrap();
+  }
+}
+
+fn relative_error(estimate: u64, expected: u64) -> f64 {
+  (estimate as f64 - expected as f64).abs() / expected as f64
+}
+
+#[test]
+fn pfadd_and_pfcount_roundtrip() {
+  let (store, cluster, keyspace) = store();
+  let one = vec![b"alpha".to_vec()];
+  assert!(block_on(store.pfadd(b"hll", &one)).unwrap());
+  assert!(!block_on(store.pfadd(b"hll", &one)).unwrap());
+  let count = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert_eq!(count, 1);
+  assert!(meta_of(&cluster, &keyspace, b"hll").is_some());
+  assert!(block_on(store.pfadd(b"empty", &[])).unwrap());
+  assert_eq!(block_on(store.pfcount(&[b"empty".to_vec()])).unwrap(), 0);
+  assert_eq!(block_on(store.pfcount(&[b"absent".to_vec()])).unwrap(), 0);
+  assert_eq!(block_on(store.pfcount(&[])).unwrap(), 0);
+}
+
+#[test]
+fn sparse_sketch_promotes_to_dense_chunks() {
+  let (store, cluster, keyspace) = store();
+  add_many(&store, b"hll", 0..2_000, 7);
+  let meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
+  assert_eq!(meta.encoding_tag(), HLL_ENC_DENSE);
+  for idx in 0..3 {
+    let chunk = chunk_value(&cluster, &keyspace, meta.version, idx).unwrap();
+    assert_eq!(chunk.len(), HLL_DENSE_BYTES / 3);
+  }
+  let extra_li = item_li(5_000..5_100, 7);
+  assert!(block_on(store.pfadd(b"hll", &extra_li)).unwrap());
+  let next_meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
+  assert_eq!(next_meta.version, meta.version);
+  let count = block_on(store.pfcount(&[b"hll".to_vec()])).unwrap();
+  assert!(relative_error(count, 2_100) < 0.03);
+}
+
+#[test]
+fn small_sketch_stays_sparse_inline() {
+  let (store, cluster, keyspace) = store();
+  block_on(store.pfadd(b"hll", &[b"only".to_vec()])).unwrap();
+  let meta = meta_of(&cluster, &keyspace, b"hll").unwrap();
+  assert_eq!(meta.encoding_tag(), HLL_ENC_SPARSE);
+  assert!(!meta.ext_header.is_empty());
+  assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_none());
+}
+
+#[test]
+fn pfcount_merges_multi_key_without_mutating_inputs() {
+  let (store, ..) = store();
+  add_many(&store, b"left", 0..3_000, 1);
+  add_many(&store, b"right", 1_500..4_500, 1);
+  let left = block_on(store.pfcount(&[b"left".to_vec()])).unwrap();
+  let right = block_on(store.pfcount(&[b"right".to_vec()])).unwrap();
+  let union = block_on(store.pfcount(&[b"left".to_vec(), b"right".to_vec()])).unwrap();
+  assert!(relative_error(union, 4_500) < 0.03);
+  assert!(union >= left.max(right));
+  assert_eq!(block_on(store.pfcount(&[b"left".to_vec()])).unwrap(), left);
+  assert_eq!(
+    block_on(store.pfcount(&[b"right".to_vec()])).unwrap(),
+    right
+  );
+  let with_missing =
+    block_on(store.pfcount(&[b"left".to_vec(), b"absent".to_vec(), b"right".to_vec()])).unwrap();
+  assert_eq!(with_missing, union);
+}
+
+#[test]
+fn pfmerge_unions_and_overwrites_the_destination() {
+  let (store, ..) = store();
+  add_many(&store, b"left", 0..2_000, 2);
+  add_many(&store, b"right", 1_000..3_000, 2);
+  let left_count = block_on(store.pfcount(&[b"left".to_vec()])).unwrap();
+  block_on(store.pfmerge(b"dst", &[b"left".to_vec(), b"right".to_vec()])).unwrap();
+  let merged = block_on(store.pfcount(&[b"dst".to_vec()])).unwrap();
+  assert!(relative_error(merged, 3_000) < 0.03);
+  assert_eq!(
+    block_on(store.pfcount(&[b"left".to_vec()])).unwrap(),
+    left_count
+  );
+
+  block_on(store.pfmerge(b"dst", &[b"left".to_vec()])).unwrap();
+  let again = block_on(store.pfcount(&[b"dst".to_vec()])).unwrap();
+  assert_eq!(again, merged);
+
+  block_on(store.pfmerge(b"empty", &[])).unwrap();
+  assert_eq!(block_on(store.pfcount(&[b"empty".to_vec()])).unwrap(), 0);
+}
+
+#[test]
+fn pfmerge_rejects_non_hll_keys() {
+  let (store, ..) = store();
+  block_on(store.set(b"text", b"plain", SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.pfmerge(b"dst", &[b"text".to_vec()])),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(store.pfmerge(b"text", &[])),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(store.pfadd(b"text", &[b"x".to_vec()])),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(store.pfcount(&[b"text".to_vec()])),
+    Err(Error::WrongType)
+  ));
+}
+
+#[test]
+fn ttl_survives_updates() {
+  let (store, ..) = store();
+  block_on(store.pfadd(b"hll", &[b"a".to_vec()])).unwrap();
+  assert!(block_on(store.expire(b"hll", 60)).unwrap());
+  assert!(block_on(store.pttl(b"hll")).unwrap() > 0);
+  assert!(block_on(store.pfadd(b"hll", &[b"b".to_vec()])).unwrap());
+  assert!(block_on(store.pttl(b"hll")).unwrap() > 0);
+}
+
+#[test]
+fn del_queues_the_dense_version() {
+  let (store, cluster, keyspace) = store();
+  add_many(&store, b"hll", 0..2_000, 3);
+  let version = meta_of(&cluster, &keyspace, b"hll").unwrap().version;
+  assert_eq!(block_on(store.del(&[b"hll".to_vec()])).unwrap(), 1);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
+  let drain = block_on(store.drain_gc(8)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert!(drain.key_cnt >= 3);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  assert!(chunk_value(&cluster, &keyspace, version, 2).is_none());
+}
+
+#[test]
+fn estimate_stays_within_one_percent() {
+  let (store, ..) = store();
+  for (idx, size) in [10_000_u64, 50_000, 100_000].into_iter().enumerate() {
+    let mut error_li = Vec::new();
+    for salt in 0..20_u64 {
+      let key = format!("hll{idx}_{salt}");
+      add_many(&store, key.as_bytes(), 0..size, salt + 11);
+      let estimate = block_on(store.pfcount(&[key.as_bytes().to_vec()])).unwrap();
+      error_li.push(relative_error(estimate, size));
+    }
+    let mean = error_li.iter().sum::<f64>() / error_li.len() as f64;
+    let rms =
+      (error_li.iter().map(|error| error * error).sum::<f64>() / error_li.len() as f64).sqrt();
+    assert!(mean < 0.01, "size {size} mean error {mean}");
+    assert!(rms < 0.01, "size {size} rms error {rms}");
+  }
+}
