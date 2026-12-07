@@ -27,6 +27,64 @@ pub enum Error {
     /// Bytes actually available.
     got: usize,
   },
+  /// The packet type is not one the TNS envelope defines.
+  #[error("unknown TNS packet type {0}")]
+  BadPacketType(u8),
+  /// One packet exceeds the negotiated or absolute ceiling.
+  #[error("TNS packet length {len} exceeds the ceiling {max}")]
+  PacketTooLarge {
+    /// Declared packet length.
+    len: usize,
+    /// Maximum accepted length.
+    max: usize,
+  },
+  /// The connect descriptor exceeds the pre-allocation ceiling.
+  #[error("TNS connect descriptor length {0} exceeds the ceiling")]
+  ConnectDataTooLarge(usize),
+  /// The connect data offset points inside the fixed handshake header.
+  #[error("TNS connect data offset {0} is invalid")]
+  BadConnectOffset(u16),
+  /// The connect descriptor is not well formed.
+  #[error("malformed TNS connect descriptor: {0}")]
+  BadDescriptor(&'static str),
+  /// A login name is not a valid `user@tenant` form.
+  #[error("malformed Oracle login name: {0}")]
+  BadLogin(&'static str),
+  /// The requested SDU cannot carry a packet header and payload.
+  #[error("invalid TNS SDU {0}")]
+  BadSdu(usize),
+  /// A TTC message type byte is unknown.
+  #[error("unknown TTC message type {0}")]
+  BadTtcKind(u8),
+  /// A TTC length prefix cannot describe its message.
+  #[error("malformed TTC length prefix")]
+  BadTtcLength,
+  /// One TTC message exceeds the absolute ceiling.
+  #[error("TTC message length {0} exceeds the ceiling")]
+  TtcFrameTooLarge(usize),
+  /// A TTC function opcode is unknown.
+  #[error("unknown TTC function {0}")]
+  BadFunction(u8),
+  /// A TTC data type byte is unknown.
+  #[error("unknown TTC data type {0}")]
+  BadDty(u8),
+  /// A TTC error packet carries an invalid SQLSTATE.
+  #[error("malformed Oracle SQLSTATE: {0}")]
+  BadSqlstate(&'static str),
+  /// A text field is not valid UTF-8.
+  #[error("invalid UTF-8 in an Oracle wire field")]
+  BadUtf8,
+  /// The buffer ends before a requested field completes.
+  #[error("input truncated: need {need} bytes, got {got}")]
+  NeedBytes {
+    /// Bytes the current field requires.
+    need: usize,
+    /// Bytes still available.
+    got: usize,
+  },
+  /// The operating-system entropy source is unavailable.
+  #[error("operating-system entropy source unavailable")]
+  Entropy,
 }
 
 impl From<Error> for BaseError {
@@ -37,9 +95,25 @@ impl From<Error> for BaseError {
         OracleError::Base(err) => err,
         OracleError::Native { message, .. } => Self::Protocol(message),
       },
-      Error::ShortHeader(_) | Error::BadLength(_) | Error::TruncatedPacket { .. } => {
-        Self::Protocol("TNS: bad packet")
-      }
+      Error::BadLogin(_) => Self::Auth,
+      Error::Entropy => Self::Internal("oracle protocol: entropy unavailable"),
+      Error::ShortHeader(_)
+      | Error::BadLength(_)
+      | Error::TruncatedPacket { .. }
+      | Error::BadPacketType(_)
+      | Error::PacketTooLarge { .. }
+      | Error::ConnectDataTooLarge(_)
+      | Error::BadConnectOffset(_)
+      | Error::BadDescriptor(_)
+      | Error::BadSdu(_)
+      | Error::BadTtcKind(_)
+      | Error::BadTtcLength
+      | Error::TtcFrameTooLarge(_)
+      | Error::BadFunction(_)
+      | Error::BadDty(_)
+      | Error::BadSqlstate(_)
+      | Error::BadUtf8
+      | Error::NeedBytes { .. } => Self::Protocol("TNS: bad packet"),
     }
   }
 }
