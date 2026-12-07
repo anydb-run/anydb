@@ -1,5 +1,7 @@
 //! Table-function, extended-function and subquery evaluation.
 
+use anydb_base::now_us;
+
 use super::*;
 
 impl PlSessionHost {
@@ -108,7 +110,7 @@ impl PlSessionHost {
         let env = EvalEnv {
           host: Some(host.as_ref()),
           policy: dialect_policy::<PgDialect>(),
-          now_micro: Some(anydb_base::now_us()),
+          now_micro: Some(now_us()),
           effect: host.effect(),
         };
         return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env).map_err(pl_host_error);

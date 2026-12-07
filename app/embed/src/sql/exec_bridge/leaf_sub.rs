@@ -12,6 +12,8 @@ pub(super) struct SubLeafCfg<'a> {
   pub(super) sys_ctx: Option<&'a SysContext>,
   pub(super) param_owned: &'a [OwnedDatum],
   pub(super) sys_host: Option<Rc<PgHost>>,
+  /// Statement timestamp shared by nested scans.
+  pub(super) now_micro: i64,
 }
 
 pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder + 'static>> {
@@ -24,6 +26,7 @@ pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
   let sys_host = cfg.sys_host;
+  let now_micro = cfg.now_micro;
   Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
@@ -81,6 +84,7 @@ pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
         sys_host: sys_host.clone(),
+        now_micro,
       })
       .map(|exec| Some(Box::new(exec))),
       _ => Ok(None),
@@ -98,6 +102,8 @@ pub(super) struct SysScanCfg<'a> {
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) param_owned: &'a [OwnedDatum],
   pub(super) sys_host: Option<Rc<PgHost>>,
+  /// Statement timestamp shared by the system-view filter.
+  pub(super) now_micro: i64,
 }
 
 pub(super) fn expr_has_column(ir: &ExprIr<'_>, id: ExprId) -> bool {
@@ -280,7 +286,7 @@ pub(super) fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecE
     let env = EvalEnv {
       host: cfg.sys_host.as_deref(),
       policy: dialect_policy::<PgDialect>(),
-      now_micro: Some(now_us()),
+      now_micro: Some(cfg.now_micro),
       effect: cfg.sys_host.as_ref().and_then(|host| host.effect()),
     };
     extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)

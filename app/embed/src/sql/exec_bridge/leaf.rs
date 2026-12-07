@@ -36,6 +36,7 @@ pub(super) fn make_leaf_fn(
   let bypass_rls = ctx.bypass_rls;
   let search_li = util::effective_search_path(Some(ctx.guc));
   let param_owned = param_li.to_vec();
+  let stmt_now_micro = ctx.stmt_now_micro;
   let plan_for_leaf = Rc::clone(plan_rc);
   let pushdown_clone = pushdown.clone();
   let dir = Rc::clone(&ctx.engine.dir);
@@ -512,6 +513,7 @@ pub(super) fn make_leaf_fn(
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
         sys_host: sys_host.clone(),
+        now_micro: stmt_now_micro,
       })
       .map(|exec| Some(Box::new(exec))),
       PlanNode::TableFunc(func) => {
@@ -523,7 +525,7 @@ pub(super) fn make_leaf_fn(
         let env = EvalEnv {
           host: sys_host.as_deref(),
           policy: dialect_policy::<PgDialect>(),
-          now_micro: Some(now_us()),
+          now_micro: Some(stmt_now_micro),
           effect: sys_host.as_ref().and_then(|host| host.effect()),
         };
         let mut eval_arg_li = Vec::with_capacity(arg_li.len());
@@ -698,6 +700,7 @@ pub(super) fn make_leaf_fn(
             sys_ctx: sys_ctx.as_ref(),
             param_owned: &param_owned,
             sys_host: sys_host.clone(),
+            now_micro: stmt_now_micro,
           });
           let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(sub_rc, sub_leaf)
             .with_param_li(param_owned.clone());

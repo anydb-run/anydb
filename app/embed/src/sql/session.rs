@@ -34,6 +34,7 @@ impl EmbedSqlSession {
       session_timeout: TimeoutCfg::default(),
       txn: None,
       txn_start: None,
+      stmt_now_micro: now_us(),
       txn_state: TransactionStatus::Idle,
       guc: HashMap::new(),
       prepared: HashMap::new(),

@@ -39,7 +39,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
     let env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
-      now_micro: Some(now_us()),
+      now_micro: Some(bridge.stmt_now_micro),
       effect: sys_host.and_then(|host| host.effect()),
     };
     for chunk in expr_li.chunks(width) {
@@ -353,6 +353,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
               plan_ref,
               slot,
               sys_host,
+              now_micro: bridge.stmt_now_micro,
               range: insert.returning_li.clone(),
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
@@ -532,6 +533,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
               plan_ref,
               slot,
               sys_host,
+              now_micro: bridge.stmt_now_micro,
               range: insert.returning_li.clone(),
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
@@ -646,6 +648,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
         plan_ref,
         slot,
         sys_host,
+        now_micro: bridge.stmt_now_micro,
         range: insert.returning_li.clone(),
         returning_old_new: insert.returning_old_new.as_ref(),
         old_row: Some(&empty_row_val_li),

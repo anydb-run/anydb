@@ -16,6 +16,9 @@ impl EmbedSqlSession {
       } = req;
       let stripped = strip_comment(sql);
       let text = stripped.trim().trim_end_matches(';').trim();
+      // `now()` is fixed for the whole statement, including every row a DML
+      // statement evaluates.
+      self.stmt_now_micro = now_us();
       self.reset_output();
       self.sync_plugin_scope();
       if text.is_empty() {
@@ -213,6 +216,7 @@ impl EmbedSqlSession {
             txn: Rc::clone(rc),
             overlay_empty,
             txn_start_ts,
+            stmt_now_micro: self.stmt_now_micro,
             gin_pending: Rc::clone(&self.gin_pending),
             gin_pushdown_ok: false,
             catalog: Some(catalog.as_ref()),

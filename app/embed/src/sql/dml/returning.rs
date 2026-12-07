@@ -12,6 +12,8 @@ pub(super) struct ReturningReq<'a> {
   pub(super) old_row: Option<&'a [(ColId, OwnedDatum)]>,
   pub(super) new_row: &'a [(ColId, OwnedDatum)],
   pub(super) default_to_old: bool,
+  /// Statement timestamp shared by every row of one `RETURNING` projection.
+  pub(super) now_micro: i64,
 }
 
 pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
@@ -24,6 +26,7 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
     old_row,
     new_row,
     default_to_old,
+    now_micro,
   } = req;
   let expr_li = expr_ref_li(plan_ref, range)?;
   let explicit_old_new = returning_old_new.is_some_and(|cfg| cfg.explicit);
@@ -42,7 +45,7 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
   let eval_env = EvalEnv {
     host: sys_host,
     policy: dialect_policy::<PgDialect>(),
-    now_micro: Some(now_us()),
+    now_micro: Some(now_micro),
     effect: sys_host.and_then(|host| host.effect()),
   };
   let mut out = Vec::with_capacity(expr_li.len());

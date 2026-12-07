@@ -14,8 +14,7 @@ use std::rc::Rc;
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
   ColId, LockStrength as ParserLockStrength, LockStrength as StoreLockStrength, LockWait,
-  OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, Tso, now_us,
-  strinc,
+  OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget, Tso, strinc,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, DatabaseMeta, EnumTypeMeta, GeneratedKind, IndexKind, IndexMeta,
