@@ -5,10 +5,8 @@ use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
-  ast::{
-    Assign, Expr, ExprAstId, Ident, IndexElem, Literal, Node, NodeId, NodeList, Returning,
-    StmtOption, StmtOptionValue,
-  },
+  Assign, Expr, ExprAstId, Ident, IndexElem, Literal, Node, NodeId, NodeList, Returning,
+  StmtOption, StmtOptionValue,
   error::{Error, Result},
   keyword::word,
   token::{Tag, TokenKind},
@@ -100,7 +98,7 @@ impl<'a> Parser<'a> {
     } else {
       SortDir::Default
     };
-    let nulls = if self.eat_kw(word::NULLS)? {
+    let null_order = if self.eat_kw(word::NULLS)? {
       if self.eat_kw(word::FIRST)? {
         NullOrder::First
       } else {
@@ -115,7 +113,7 @@ impl<'a> Parser<'a> {
       collation,
       opclass,
       dir,
-      nulls,
+      nulls: null_order,
       span: self.span_from(start),
     })))
   }

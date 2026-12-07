@@ -7,7 +7,7 @@ use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use crate::{
-  ast::{AstArena, Expr, ExprAstId, Ident, Literal, Node, NodeId, NodeList, Parsed, TypeName},
+  AstArena, Expr, ExprAstId, Ident, Literal, Node, NodeId, NodeList, Parsed, TypeName,
   error::{Error, Result},
   keyword::{KeywordInfo, word},
   lexer::Lexer,
@@ -27,7 +27,7 @@ mod util;
 ///
 /// A parenthesized sub-select costs about 8.7 KiB of debug-profile stack per
 /// level across the parser frames, so the limit keeps the worst-case descent
-/// inside the default 2 MiB test-thread stack instead of overflowing it.
+/// far inside the 8 MiB stack of one worker core instead of overflowing it.
 pub const DEFAULT_MAX_DEPTH: u16 = 192;
 
 /// Per-session parser options frozen for the PostgreSQL front end.
@@ -65,7 +65,7 @@ impl Default for ParseOpt {
 /// The syntactic depth count alone cannot bound the stack: a nested function
 /// call costs several times the frames of a parenthesized sub-select. The
 /// parser therefore also checks how far its stack pointer has moved and
-/// rejects the statement before the default 2 MiB thread stack is exhausted.
+/// rejects the statement long before the 8 MiB worker-core stack is exhausted.
 const MAX_PARSE_STACK: usize = 1024 * 1024;
 
 /// `OR` precedence.
@@ -201,7 +201,7 @@ impl<'a> Parser<'a> {
     }
     match &self.look {
       Some(token) => Ok(token),
-      None => unreachable!("lookahead token was just filled"),
+      None => Err(self.unexpected()),
     }
   }
 
@@ -474,6 +474,11 @@ impl<'a> Parser<'a> {
 
   /// Parses a type name such as `u64`, `varchar(10)` or `text[]`.
   pub(crate) fn parse_type_name(&mut self) -> Result<NodeId> {
+    self.guard(|parser| parser.parse_type_name_inner())
+  }
+
+  /// Parses a type name below the nesting-depth guard.
+  fn parse_type_name_inner(&mut self) -> Result<NodeId> {
     let start = self.cur.span.start();
     let mut part_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     let first = self.parse_ident_where(KeywordInfo::is_type_func_name)?;

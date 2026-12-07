@@ -1,0 +1,466 @@
+//! CREATE object bodies and table, column and constraint nodes.
+
+use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
+
+use super::{ExprAstId, Ident, NodeId, NodeList, StmtId, stmt::GenericDef};
+use crate::span::Span;
+
+/// `CREATE` statement.
+#[derive(Debug, Clone)]
+pub struct CreateStmt {
+  /// Created object.
+  pub object: CreateObject,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Source span.
+  pub span: Span,
+}
+
+/// Created object.
+#[derive(Debug, Clone)]
+pub enum CreateObject {
+  /// Tenant.
+  Tenant(TenantDef),
+  /// Database.
+  Database(DatabaseDef),
+  /// Schema.
+  Schema(SchemaDef),
+  /// Table.
+  Table(TableDef),
+  /// Index.
+  Index(IndexDef),
+  /// View or materialized view.
+  View(ViewDef),
+  /// Sequence.
+  Sequence(SequenceDef),
+  /// Type, domain or enum.
+  Type(TypeDef),
+  /// Role or user.
+  Role(RoleDef),
+  /// Row-level security policy.
+  Policy(PolicyDef),
+  /// Trigger.
+  Trigger(TriggerDef),
+  /// Function or procedure.
+  Function(FunctionDef),
+  /// Publication.
+  Publication(PublicationDef),
+  /// Subscription.
+  Subscription(SubscriptionDef),
+  /// Extension.
+  Extension(CreateExtensionDef),
+  /// Object kind outside the modelled grammar.
+  Generic(GenericDef),
+}
+
+/// `CREATE EXTENSION` body.
+#[derive(Debug, Clone)]
+pub struct CreateExtensionDef {
+  /// Extension name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Optional target schema (`SCHEMA`).
+  pub schema: Option<NodeList>,
+  /// Optional version (`VERSION`).
+  pub version: Option<ExprAstId>,
+  /// Whether `CASCADE` was present.
+  pub cascade: bool,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE TENANT` body.
+#[derive(Debug, Clone)]
+pub struct TenantDef {
+  /// Tenant name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE DATABASE` body.
+#[derive(Debug, Clone)]
+pub struct DatabaseDef {
+  /// Database name.
+  pub name: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE SCHEMA` body.
+#[derive(Debug, Clone)]
+pub struct SchemaDef {
+  /// Schema name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// `AUTHORIZATION` role.
+  pub authorization: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE TABLE` body.
+#[derive(Debug, Clone)]
+pub struct TableDef {
+  /// Table name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Whether `TEMP`/`TEMPORARY` was present.
+  pub temporary: bool,
+  /// Whether `UNLOGGED` was present.
+  pub unlogged: bool,
+  /// Column and table-constraint nodes.
+  pub element_li: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// `CREATE TABLE ... AS` query.
+  pub query: Option<StmtId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE INDEX` body.
+#[derive(Debug, Clone)]
+pub struct IndexDef {
+  /// Optional index name.
+  pub name: Option<NodeList>,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Indexed relation.
+  pub table: NodeList,
+  /// Whether `ONLY` was present.
+  pub only: bool,
+  /// Whether `UNIQUE` was present.
+  pub unique: bool,
+  /// Whether `CONCURRENTLY` was present.
+  pub concurrently: bool,
+  /// Whether `NULLS NOT DISTINCT` was present.
+  pub nulls_not_distinct: bool,
+  /// Access method.
+  pub method: NodeList,
+  /// Index elements.
+  pub element_li: NodeList,
+  /// `INCLUDE` columns.
+  pub include_li: NodeList,
+  /// Partial-index predicate.
+  pub where_clause: Option<ExprAstId>,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE VIEW` body.
+#[derive(Debug, Clone)]
+pub struct ViewDef {
+  /// View name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Column aliases.
+  pub column_li: NodeList,
+  /// Whether the view is materialized.
+  pub materialized: bool,
+  /// Defining query.
+  pub query: Option<StmtId>,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE SEQUENCE` body.
+#[derive(Debug, Clone)]
+pub struct SequenceDef {
+  /// Sequence name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE TYPE` body.
+#[derive(Debug, Clone)]
+pub struct TypeDef {
+  /// Type name.
+  pub name: NodeList,
+  /// Whether `IF NOT EXISTS` was present.
+  pub if_not_exists: bool,
+  /// Type flavour.
+  pub kind: TypeDefKind,
+  /// Base type of a domain.
+  pub base_type: Option<NodeId>,
+  /// Enum labels or attributes.
+  pub element_li: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE TYPE` flavour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeDefKind {
+  /// `ENUM`.
+  Enum,
+  /// `DOMAIN`.
+  Domain,
+  /// Composite attributes.
+  Composite,
+  /// `RANGE`.
+  Range,
+  /// Shell type.
+  Shell,
+  /// Unmodelled flavour.
+  Generic,
+}
+
+/// `CREATE ROLE`/`CREATE USER` body.
+#[derive(Debug, Clone)]
+pub struct RoleDef {
+  /// Role name.
+  pub name: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE POLICY` body.
+#[derive(Debug, Clone)]
+pub struct PolicyDef {
+  /// Policy name.
+  pub name: NodeList,
+  /// Target table.
+  pub table: NodeList,
+  /// Whether `AS PERMISSIVE` (`Some(true)`) or `RESTRICTIVE` was present.
+  pub permissive: Option<bool>,
+  /// Command this policy applies to.
+  pub command: Option<PolicyCommand>,
+  /// Roles.
+  pub role_li: NodeList,
+  /// `USING` predicate.
+  pub using: Option<ExprAstId>,
+  /// `WITH CHECK` predicate.
+  pub check: Option<ExprAstId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE TRIGGER` body.
+#[derive(Debug, Clone)]
+pub struct TriggerDef {
+  /// Trigger name.
+  pub name: NodeList,
+  /// Target table.
+  pub table: NodeList,
+  /// Timing.
+  pub timing: Option<TriggerTiming>,
+  /// Event names.
+  pub event_li: NodeList,
+  /// Whether `FOR EACH ROW` was present.
+  pub for_each_row: bool,
+  /// Trigger function call name.
+  pub function: NodeList,
+  /// `WHEN` predicate.
+  pub when: Option<ExprAstId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// Trigger timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+  /// `BEFORE`.
+  Before,
+  /// `AFTER`.
+  After,
+  /// `INSTEAD OF`.
+  InsteadOf,
+}
+
+/// `CREATE FUNCTION` body.
+#[derive(Debug, Clone)]
+pub struct FunctionDef {
+  /// Function name.
+  pub name: NodeList,
+  /// Arguments.
+  pub arg_li: NodeList,
+  /// Return type.
+  pub return_type: Option<NodeId>,
+  /// Whether `RETURNS SETOF` or `RETURNS TABLE` was present.
+  pub returns_set: bool,
+  /// `LANGUAGE` name.
+  pub language: NodeList,
+  /// Function body or object pathname expression.
+  pub body: Option<ExprAstId>,
+  /// Second `AS 'obj_file', 'link_symbol'` expression for C-language functions.
+  pub link_symbol: Option<ExprAstId>,
+  /// `STRICT` / `RETURNS NULL ON NULL INPUT` flag.
+  pub strict: bool,
+  /// Volatility (`0` = Immutable, `1` = Stable, `2` = Volatile).
+  pub volatility: u8,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One function argument.
+#[derive(Debug, Clone)]
+pub struct FunctionArg<'a> {
+  /// `IN`, `OUT`, `INOUT` or `VARIADIC`.
+  pub mode: Option<Ident<'a>>,
+  /// Argument name.
+  pub name: Option<Ident<'a>>,
+  /// Argument type.
+  pub type_name: NodeId,
+  /// Default expression.
+  pub default: Option<ExprAstId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One table column definition.
+#[derive(Debug, Clone)]
+pub struct ColumnDef<'a> {
+  /// Column name.
+  pub name: Ident<'a>,
+  /// Column type.
+  pub type_name: NodeId,
+  /// Column constraints.
+  pub constraint_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One column or table constraint.
+#[derive(Debug, Clone)]
+pub enum Constraint {
+  /// `NOT NULL`.
+  NotNull,
+  /// `NULL`.
+  Null,
+  /// `DEFAULT expr`.
+  Default(ExprAstId),
+  /// `PRIMARY KEY`.
+  PrimaryKey,
+  /// `UNIQUE`.
+  Unique,
+  /// `CHECK (expr)`.
+  Check(ExprAstId),
+  /// `REFERENCES table [(columns)]`.
+  References {
+    /// Referenced table.
+    table: NodeList,
+    /// Referenced columns.
+    column_li: NodeList,
+  },
+  /// `GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`.
+  Generated {
+    /// Generation expression.
+    expr: ExprAstId,
+    /// `Some(true)` for `STORED`, `Some(false)` for `VIRTUAL`.
+    stored: Option<bool>,
+  },
+  /// `GENERATED ... AS IDENTITY`.
+  Identity {
+    /// Whether `ALWAYS` was used instead of `BY DEFAULT`.
+    always: bool,
+  },
+  /// `COLLATE collation`.
+  Collate(NodeList),
+  /// `CONSTRAINT name` wrapper is flattened; other clauses.
+  Generic,
+}
+
+/// One table constraint.
+#[derive(Debug, Clone)]
+pub struct TableConstraint<'a> {
+  /// Optional constraint name.
+  pub name: Option<Ident<'a>>,
+  /// Constraint body.
+  pub constraint: Constraint,
+  /// Index elements for key constraints.
+  pub column_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE PUBLICATION` body.
+#[derive(Debug, Clone)]
+pub struct PublicationDef {
+  /// Publication name.
+  pub name: NodeList,
+  /// Whether `ALL TABLES` was present.
+  pub all_relation: bool,
+  /// Whether `ALL SEQUENCES` was present.
+  pub all_sequence: bool,
+  /// `TABLE` entries.
+  pub table_li: NodeList,
+  /// `TABLES IN SCHEMA` schemas.
+  pub schema_li: NodeList,
+  /// Tables excluded by `EXCEPT (TABLE ...)`.
+  pub except_li: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One table listed by a publication statement.
+#[derive(Debug, Clone)]
+pub struct PublicationTable {
+  /// Table name.
+  pub table: NodeList,
+  /// Published columns.
+  pub column_li: NodeList,
+  /// `WHERE (expr)` row filter.
+  pub where_clause: Option<ExprAstId>,
+  /// Source span.
+  pub span: Span,
+}
+
+/// `CREATE SUBSCRIPTION` body.
+#[derive(Debug, Clone)]
+pub struct SubscriptionDef {
+  /// Subscription name.
+  pub name: NodeList,
+  /// Connection string literal.
+  pub conninfo: Option<ExprAstId>,
+  /// Published publication names.
+  pub publication_li: NodeList,
+  /// Option nodes.
+  pub option_li: NodeList,
+  /// Source span.
+  pub span: Span,
+}
+
+/// One index element.
+#[derive(Debug, Clone)]
+pub struct IndexElem {
+  /// Indexed expression.
+  pub expr: ExprAstId,
+  /// Optional collation.
+  pub collation: NodeList,
+  /// Optional operator class.
+  pub opclass: NodeList,
+  /// Sort direction.
+  pub dir: SortDir,
+  /// Null placement.
+  pub nulls: NullOrder,
+  /// Source span.
+  pub span: Span,
+}

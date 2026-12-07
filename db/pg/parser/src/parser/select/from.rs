@@ -1,0 +1,341 @@
+//! FROM items, join chains and table aliases.
+
+use anydb_sql_ir::JoinKind;
+use hipstr::LocalHipStr;
+use smallvec::SmallVec;
+
+use super::Parser;
+use crate::{
+  Alias, FromItem, FromKind, Ident, Join, Node, NodeId, NodeList,
+  error::{ErrorKind, Result},
+  keyword::word,
+  token::Tag,
+};
+
+impl<'a> Parser<'a> {
+  /// Parses a comma-separated `FROM` list.
+  pub(crate) fn parse_from_list(&mut self) -> Result<NodeList> {
+    let mut item_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    loop {
+      item_li.push(self.parse_from_item()?);
+      if !self.eat_tag(Tag::Comma)? {
+        break;
+      }
+    }
+    Ok(self.arena.push_list(item_li))
+  }
+
+  /// Parses one `FROM` item and its join chain.
+  pub(crate) fn parse_from_item(&mut self) -> Result<NodeId> {
+    self.guard(|parser| parser.parse_from_item_inner())
+  }
+
+  /// Parses a `FROM` item below the depth guard.
+  fn parse_from_item_inner(&mut self) -> Result<NodeId> {
+    let start = self.cur.span.start();
+    let left = self.parse_from_primary()?;
+    self.parse_join_chain(start, left)
+  }
+
+  /// Whether the current token begins another join.
+  fn starts_join(&self) -> bool {
+    self.is_kw(word::JOIN)
+      || self.is_kw(word::INNER)
+      || self.is_kw(word::CROSS)
+      || self.is_kw(word::LEFT)
+      || self.is_kw(word::RIGHT)
+      || self.is_kw(word::FULL)
+      || self.is_kw(word::NATURAL)
+  }
+
+  /// Parses the join chain rooted at `left`.
+  ///
+  /// `a JOIN b JOIN c ON inner ON outer` binds right, so an inner join chain
+  /// becomes the right operand before the outer `ON` is consumed.
+  fn parse_join_chain(&mut self, start: u32, left: NodeId) -> Result<NodeId> {
+    self.guard(|parser| parser.parse_join_chain_inner(start, left))
+  }
+
+  /// Parses the join chain below the nesting-depth guard.
+  fn parse_join_chain_inner(&mut self, start: u32, mut left: NodeId) -> Result<NodeId> {
+    while self.starts_join() {
+      let join_start = self.arena.node(left).span().start();
+      let natural = self.eat_kw(word::NATURAL)?;
+      let kind = if self.eat_kw(word::JOIN)? {
+        JoinKind::Inner
+      } else if self.eat_kw(word::INNER)? {
+        self.expect_kw(word::JOIN)?;
+        JoinKind::Inner
+      } else if self.eat_kw(word::CROSS)? {
+        self.expect_kw(word::JOIN)?;
+        JoinKind::Cross
+      } else if self.eat_kw(word::LEFT)? {
+        self.eat_kw(word::OUTER)?;
+        self.expect_kw(word::JOIN)?;
+        JoinKind::Left
+      } else if self.eat_kw(word::RIGHT)? {
+        self.eat_kw(word::OUTER)?;
+        self.expect_kw(word::JOIN)?;
+        JoinKind::Right
+      } else if self.eat_kw(word::FULL)? {
+        self.eat_kw(word::OUTER)?;
+        self.expect_kw(word::JOIN)?;
+        JoinKind::Full
+      } else {
+        return Err(self.unexpected());
+      };
+      let mut right = self.parse_from_primary()?;
+      if !natural && !matches!(kind, JoinKind::Cross) && self.starts_join() {
+        let right_start = self.arena.node(right).span().start();
+        right = self.parse_join_chain(right_start, right)?;
+      }
+      let on = if self.eat_kw(word::ON)? {
+        Some(self.parse_expr()?)
+      } else {
+        None
+      };
+      let mut using_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+      if self.eat_kw(word::USING)? {
+        self.expect_tag(Tag::LParen)?;
+        loop {
+          let column = self.parse_ident()?;
+          using_li.push(self.arena.push_ident(column));
+          if !self.eat_tag(Tag::Comma)? {
+            break;
+          }
+        }
+        self.expect_tag(Tag::RParen)?;
+      }
+      let using_li = self.arena.push_list(using_li);
+      let join = self.arena.push(Node::Join(Join {
+        kind,
+        natural,
+        left,
+        right,
+        on,
+        using_li,
+        span: self.span_from(join_start),
+      }));
+      let alias = self.parse_alias_opt()?;
+      left = self.arena.push(Node::From(FromItem {
+        kind: FromKind::Join(join),
+        alias,
+        lateral: false,
+        with_ordinality: false,
+        span: self.span_from(start),
+      }));
+    }
+    Ok(left)
+  }
+
+  /// Parses one `FROM` item without a following join.
+  fn parse_from_primary(&mut self) -> Result<NodeId> {
+    let start = self.cur.span.start();
+    let lateral = self.eat_kw(word::LATERAL)?;
+    let mut with_ordinality = false;
+    let kind = if self.eat_tag(Tag::LParen)? {
+      if self.starts_query() || self.tag() == Tag::LParen {
+        let save = self.snapshot();
+        let attempt = self.parse_select_stmt_id().and_then(|query| {
+          self.expect_tag(Tag::RParen)?;
+          Ok(query)
+        });
+        match attempt {
+          Ok(query) => FromKind::Subquery(query),
+          Err(error) if !matches!(error.kind, ErrorKind::Limit) => {
+            self.restore(save)?;
+            let inner = self.parse_from_item()?;
+            self.expect_tag(Tag::RParen)?;
+            FromKind::Paren(inner)
+          }
+          Err(error) => return Err(error),
+        }
+      } else {
+        let inner = self.parse_from_item()?;
+        self.expect_tag(Tag::RParen)?;
+        FromKind::Paren(inner)
+      }
+    } else if self.is_kw(word::ROWS) && self.peek_is_kw(word::FROM)? {
+      self.bump()?;
+      self.bump()?;
+      self.expect_tag(Tag::LParen)?;
+      let mut func_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+      loop {
+        func_li.push(self.parse_expr()?.node());
+        let _ = self.parse_alias_opt()?;
+        if !self.eat_tag(Tag::Comma)? {
+          break;
+        }
+      }
+      self.expect_tag(Tag::RParen)?;
+      if self.eat_kw(word::WITH)? {
+        self.expect_word(word::ORDINALITY)?;
+        with_ordinality = true;
+      }
+      FromKind::RowsFrom(self.arena.push_list(func_li))
+    } else if self.is_kw(word::VALUES) {
+      self.bump()?;
+      FromKind::Values(self.parse_value(start)?)
+    } else if self.starts_special_from_expr()
+      || ((self.tag() == Tag::Ident || self.tag() == Tag::Keyword) && self.peek_is(Tag::LParen)?)
+    {
+      FromKind::Function(self.parse_expr()?)
+    } else {
+      let save = self.snapshot();
+      self.eat_kw(word::ONLY)?;
+      let relation = self.parse_name()?;
+      if self.tag() == Tag::LParen {
+        self.restore(save)?;
+        FromKind::Function(self.parse_expr()?)
+      } else {
+        let _ = self.eat_tag(Tag::Star)?;
+        FromKind::Relation(relation)
+      }
+    };
+    if matches!(&kind, FromKind::Function(_)) && !with_ordinality && self.eat_kw(word::WITH)? {
+      self.expect_word(word::ORDINALITY)?;
+      with_ordinality = true;
+    }
+    let alias = self.parse_alias_opt()?;
+    if self.eat_word(word::TABLESAMPLE)? {
+      let _ = self.parse_name_any()?;
+      self.skip_balanced_paren()?;
+      if self.eat_word(word::REPEATABLE)? {
+        self.skip_balanced_paren()?;
+      }
+    }
+    Ok(self.arena.push(Node::From(FromItem {
+      kind,
+      alias,
+      lateral,
+      with_ordinality,
+      span: self.span_from(start),
+    })))
+  }
+
+  /// Whether the current token starts a special expression usable as a
+  /// `FROM` function item, such as `COLLATION FOR (...)` or `CURRENT_DATE`.
+  fn starts_special_from_expr(&self) -> bool {
+    matches!(
+      self.current_keyword(),
+      word::COLLATION
+        | word::CURRENT_DATE
+        | word::CURRENT_TIME
+        | word::CURRENT_TIMESTAMP
+        | word::LOCALTIME
+        | word::LOCALTIMESTAMP
+        | word::DATE
+        | word::TIME
+        | word::TIMESTAMP
+        | word::INTERVAL
+        | word::CURRENT_CATALOG
+        | word::CURRENT_ROLE
+        | word::CURRENT_SCHEMA
+        | word::CURRENT_USER
+        | word::SESSION_USER
+        | word::SYSTEM_USER
+        | word::USER
+    )
+  }
+
+  /// Parses an optional alias for DML targets, rejecting clause keywords.
+  ///
+  /// PostgreSQL forbids a column list on a DML target alias, so `INSERT INTO
+  /// t AS alias (b, a)` must keep `(b, a)` for the INSERT column list.
+  pub(crate) fn parse_dml_alias(&mut self) -> Result<Option<Alias<'a>>> {
+    let start = self.cur.span.start();
+    let name = if self.eat_kw(word::AS)? {
+      Some(self.parse_col_label()?)
+    } else if self.tag() == Tag::Ident {
+      Some(self.parse_ident()?)
+    } else if self.tag() == Tag::Keyword && !self.is_dml_clause_keyword() {
+      Some(self.parse_ident_any()?)
+    } else {
+      None
+    };
+    Ok(name.map(|name| Alias {
+      name,
+      column_li: NodeList::EMPTY,
+      span: self.span_from(start),
+    }))
+  }
+
+  /// Whether the current keyword starts a DML clause instead of an alias.
+  fn is_dml_clause_keyword(&self) -> bool {
+    matches!(
+      self.current_word().as_deref(),
+      Some(
+        "set"
+          | "values"
+          | "default"
+          | "overriding"
+          | "using"
+          | "on"
+          | "where"
+          | "returning"
+          | "from"
+          | "select"
+          | "with"
+          | "table"
+      )
+    )
+  }
+
+  /// Parses an optional table alias.
+  pub(crate) fn parse_alias_opt(&mut self) -> Result<Option<Alias<'a>>> {
+    let start = self.cur.span.start();
+    let as_kw = self.eat_kw(word::AS)?;
+    let name = if as_kw {
+      if self.tag() == Tag::LParen {
+        None
+      } else {
+        Some(self.parse_col_label()?)
+      }
+    } else if self.is_soft_kw(word::QUALIFY) {
+      None
+    } else if matches!(self.tag(), Tag::Ident) || self.keyword_info().is_some_and(|i| i.is_col_id())
+    {
+      Some(self.parse_ident()?)
+    } else {
+      None
+    };
+    let name = match name {
+      Some(name) => name,
+      None if as_kw && self.tag() == Tag::LParen => Ident {
+        name: LocalHipStr::borrowed(""),
+        quoted: false,
+        span: self.cur.span,
+      },
+      None => return Ok(None),
+    };
+    let column_li = self.parse_alias_column_li()?;
+    Ok(Some(Alias {
+      name,
+      column_li,
+      span: self.span_from(start),
+    }))
+  }
+
+  /// Parses an optional `(name [type], ...)` alias column list.
+  fn parse_alias_column_li(&mut self) -> Result<NodeList> {
+    if !self.eat_tag(Tag::LParen)? {
+      return Ok(NodeList::EMPTY);
+    }
+    let mut column_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    loop {
+      if self.eat_tag(Tag::RParen)? {
+        break;
+      }
+      let column = self.parse_ident_any()?;
+      column_li.push(self.arena.push_ident(column));
+      if !matches!(self.tag(), Tag::Comma | Tag::RParen) {
+        let _ = self.parse_type_name()?;
+      }
+      if !self.eat_tag(Tag::Comma)? {
+        self.expect_tag(Tag::RParen)?;
+        break;
+      }
+    }
+    Ok(self.arena.push_list(column_li))
+  }
+}
