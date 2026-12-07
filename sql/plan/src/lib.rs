@@ -28,10 +28,11 @@ pub use error::{Error, Result};
 pub use ir::{
   AggFunc, AggItem, AggregateNode, Assignment, BoundValue, ConflictAction, CopyNode, DdlKind,
   DdlNode, DeferredAutoIdCol, DeleteNode, ExplainNode, ExprTy, FkScan, FrameBoundKind,
-  IndexScanNode, InsertNode, JoinNode, LockSpec, MergeActionPlan, MergeNode, MergeWhenPlan, Name,
-  OnConflictPlan, OuterRef, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem,
-  ReturningOldNew, ScanNode, ScanRoute, Slot, SortKey, SourceRef, StmtKind, SubqueryKind,
-  SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode, ValuesNode,
-  ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
+  HierarchyPath, HierarchyPlan, IndexScanNode, InsertNode, JoinNode, LockSpec, MergeActionPlan,
+  MergeNode, MergeWhenPlan, Name, OnConflictPlan, OuterRef, OutputCol, ParamInfo, PlanId, PlanIr,
+  PlanNode, PlanRef, ProjectItem, ReturningOldNew, ScanNode, ScanRoute, SequenceCall,
+  SequenceCallKind, SequencePlan, Slot, SortKey, SourceRef, StmtKind, SubqueryKind, SubqueryRef,
+  SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode, ValuesNode, ViewScanNode,
+  WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
 pub use ir_binder::IrBinder;

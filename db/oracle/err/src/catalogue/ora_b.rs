@@ -4,6 +4,7 @@ const ORA_B: &[OraSpec] = &[
   OraSpec { ora: 1426, code: "ORA-01426", sqlstate: "22003", condition: "", message: "numeric overflow" },
   OraSpec { ora: 1427, code: "ORA-01427", sqlstate: "21000", condition: "", message: "single-row subquery returns more than one row" },
   OraSpec { ora: 1428, code: "ORA-01428", sqlstate: "22023", condition: "", message: "argument 'string' is out of range" },
+  OraSpec { ora: 1436, code: "ORA-01436", sqlstate: "42000", condition: "", message: "CONNECT BY loop in user data" },
   OraSpec { ora: 1438, code: "ORA-01438", sqlstate: "22003", condition: "", message: "value larger than specified precision allowed for this column" },
   OraSpec { ora: 1453, code: "ORA-01453", sqlstate: "25000", condition: "", message: "SET TRANSACTION must be first statement of transaction" },
   OraSpec { ora: 1476, code: "ORA-01476", sqlstate: "22012", condition: "ZERO_DIVIDE", message: "divisor is equal to zero" },

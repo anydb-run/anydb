@@ -25,7 +25,8 @@ mod diag;
 mod error;
 
 pub use catalogue::{
-  ANSI_NO_DATA_FOUND, ORA_CNT, OraSpec, PRAGMA_EXCLUDED_SQLCODE, PRAGMA_MIN_SQLCODE,
+  ANSI_NO_DATA_FOUND, ORA_CNT, ORA_CONNECT_BY_LOOP, ORA_MERGE_SOURCE_UNSTABLE,
+  ORA_SEQUENCE_NOT_YET_DEFINED, OraSpec, PRAGMA_EXCLUDED_SQLCODE, PRAGMA_MIN_SQLCODE,
   lookup_condition, lookup_ora, lookup_sqlstate, ora_iter, validate_pragma_exception_init,
 };
 pub use diag::{OracleDiag, OracleErr, format_ora_code, map_base_error};

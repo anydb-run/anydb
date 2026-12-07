@@ -3,6 +3,7 @@
 use super::*;
 
 /// Column visible to name resolution while binding one query.
+#[derive(Clone)]
 pub(super) struct ScopeCol {
   pub(super) name: String,
   pub(super) alias: String,
@@ -16,14 +17,14 @@ pub(super) struct ScopeCol {
 }
 
 /// One query scope.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Scope {
   col_li: Vec<ScopeCol>,
 }
 
 impl Scope {
   /// Width of one row in slots.
-  fn width(&self) -> u32 {
+  pub(super) fn width(&self) -> u32 {
     self
       .col_li
       .iter()
@@ -32,8 +33,21 @@ impl Scope {
       .unwrap_or(0)
   }
 
+  /// Appends one pseudo column that only qualified or explicit lookup sees.
+  pub(super) fn push_hidden(&mut self, name: &str, slot: u32, sql_type: SqlType) {
+    self.col_li.push(ScopeCol {
+      name: String::from(name),
+      alias: String::new(),
+      slot,
+      sql_type,
+      nullable: true,
+      hidden: false,
+      star_hidden: true,
+    });
+  }
+
   /// Appends `right` after shifting every slot by `offset`.
-  fn append(&mut self, right: &Scope, offset: u32) {
+  pub(super) fn append(&mut self, right: &Scope, offset: u32) {
     for col in &right.col_li {
       self.col_li.push(ScopeCol {
         name: col.name.clone(),

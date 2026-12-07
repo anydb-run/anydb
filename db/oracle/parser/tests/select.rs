@@ -182,7 +182,12 @@ fn hierarchical_queries_lower_to_filter_annotations() {
     .expect("hierarchy filter");
   assert!(contains_call(filter, "start_with"), "{filter:?}");
   assert!(contains_call(filter, "connect_by_nocycle"), "{filter:?}");
-  assert_eq!(parsed.order_by_li.len(), 1);
+  // The sibling-order marker leads the sort list, followed by the real keys.
+  assert_eq!(parsed.order_by_li.len(), 2);
+  assert!(contains_call(
+    &parsed.order_by_li[0].expr,
+    "$oracle_order_siblings$"
+  ));
   assert!(matches!(core(&parsed).item_li[1].expr, IrExpr::FuncCall(_)));
 }
 

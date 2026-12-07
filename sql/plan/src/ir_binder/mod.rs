@@ -13,8 +13,9 @@ use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, SqlDialect};
 use anydb_sql_ir::{
-  BinaryOp, DeleteStmt, FromItem, InsertSource, InsertStmt, IrExpr, IrStmt, JoinCondition,
-  JoinKind, ObjectName, ParamRef, QueryStmt, SelectItem, SetExpr, UnaryOp, UpdateStmt,
+  BinaryOp, DeleteStmt, FromItem, FuncCall, Ident, InsertSource, InsertStmt, IrExpr, IrStmt,
+  JoinCondition, JoinKind, MergeAction, MergeSource, MergeStmt, MergeWhen, ObjectName, OrderByItem,
+  ParamRef, QueryStmt, SelectItem, SetExpr, TableRef, UnaryOp, UpdateStmt,
 };
 
 use crate::{
@@ -22,9 +23,11 @@ use crate::{
   catalog::{NoSysCatalog, SysCatalogProvider, TableSnapshot, ViewMeta},
   context::resolve_null_order,
   ir::{
-    Assignment, BoundValue, DeleteNode, ExprTy, FkScan, InsertNode, JoinNode, OutputCol, ParamInfo,
-    PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, Slot, SortKey, SourceRef, StmtKind,
-    SysViewScanNode, SystemColumn, UpdateNode, ViewScanNode,
+    Assignment, BoundValue, DeleteNode, ExprTy, FkScan, HierarchyPath, HierarchyPlan, InsertNode,
+    JoinNode, MergeActionPlan, MergeNode, MergeWhenPlan, OutputCol, ParamInfo, PlanId, PlanIr,
+    PlanNode, ProjectItem, ScanNode, SequenceCall, SequenceCallKind, SequencePlan, Slot, SortKey,
+    SourceRef, StmtKind, SysViewScanNode, SystemColumn, UpdateNode, ViewScanNode, WindowFunc,
+    WindowItem, WindowNode,
   },
 };
 
@@ -119,6 +122,29 @@ struct SelectOut {
   col_li: Vec<OutputCol>,
 }
 
+/// Output pseudo column slots of one hierarchical query.
+#[derive(Clone)]
+pub(super) struct HierarchyOut {
+  /// Number of base columns before the pseudo columns.
+  pub(super) base_width: u32,
+  /// `CONNECT_BY_ISLEAF` slot.
+  pub(super) isleaf: u32,
+  /// `CONNECT_BY_ISCYCLE` slot.
+  pub(super) iscycle: u32,
+  /// One slot per `SYS_CONNECT_BY_PATH` projection.
+  pub(super) path_li: Vec<u32>,
+}
+
+/// Pending sequence pseudocolumn slots of one target list.
+pub(super) struct SequenceSlot {
+  /// First appended column.
+  pub(super) base: u32,
+  /// Occurrences in binding order.
+  pub(super) call_li: Vec<SequenceCall>,
+  /// Next occurrence to hand out.
+  pub(super) cursor: usize,
+}
+
 /// Shared IR binder parameterized over the dialect policy and system catalog.
 pub struct IrBinder<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider = NoSysCatalog> {
   catalog: &'c C,
@@ -127,6 +153,14 @@ pub struct IrBinder<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider = N
   plan: PlanIr,
   query_depth: u16,
   sys: PhantomData<S>,
+  /// Pseudo column slots visible inside a hierarchical query.
+  hier_out: Option<HierarchyOut>,
+  /// Column offset applied to every `PRIOR` operand of the current predicate.
+  prior_offset: Option<u32>,
+  /// `SYS_CONNECT_BY_PATH` projections known to the current query.
+  path_li: Vec<HierarchyPath>,
+  /// One slot per sequence pseudocolumn of the current target list.
+  seq_slot: Option<SequenceSlot>,
 }
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
@@ -139,6 +173,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       plan: PlanIr::new(),
       query_depth: 0,
       sys: PhantomData,
+      hier_out: None,
+      prior_offset: None,
+      path_li: Vec::new(),
+      seq_slot: None,
     }
   }
 
@@ -161,7 +199,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         let out = self.bind_delete(delete)?;
         (out.plan, out.col_li, StmtKind::Delete)
       }
-      IrStmt::Merge(_) | IrStmt::Ddl(_) | IrStmt::Show(_) | IrStmt::Transaction(_) => {
+      IrStmt::Merge(merge) => {
+        let out = self.bind_merge(merge)?;
+        (out.plan, out.col_li, StmtKind::Merge)
+      }
+      IrStmt::Ddl(_) | IrStmt::Show(_) | IrStmt::Transaction(_) => {
         return Err(Error::Unsupported(
           "shared IR statement family over the generic binder",
         ));
@@ -435,6 +477,7 @@ const fn lower_binary_op(op: BinaryOp) -> PlanBinaryOp {
 mod catalog;
 mod dml;
 mod expr;
+mod oracle;
 mod scope;
 mod select;
 

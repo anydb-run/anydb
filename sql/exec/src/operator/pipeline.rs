@@ -70,6 +70,10 @@ pub enum PhysExec {
   Merge(Box<MergeExec>),
   /// `ANALYZE`.
   Analyze(Box<AnalyzeExec>),
+  /// `START WITH ... CONNECT BY` traversal.
+  Hierarchy(Box<HierarchyExec>),
+  /// Dialect sequence pseudocolumn projection.
+  Sequence(SequenceExec),
 }
 
 /// Boxes one child pull.
@@ -156,6 +160,8 @@ impl PhysExec {
       Self::Delete(exec) => box_delete(exec, ctx).await,
       Self::Merge(exec) => box_merge(exec, ctx).await,
       Self::Analyze(exec) => box_analyze(exec, ctx).await,
+      Self::Hierarchy(exec) => box_hierarchy(exec, ctx).await,
+      Self::Sequence(exec) => box_sequence(exec, ctx).await,
     }
   }
 
@@ -200,6 +206,22 @@ fn box_merge<'a, D: SqlDialect, P: SysViewHostSpi>(
 #[inline(never)]
 fn box_analyze<'a, D: SqlDialect, P: SysViewHostSpi>(
   exec: &'a mut AnalyzeExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_hierarchy<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut HierarchyExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_sequence<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut SequenceExec,
   ctx: &'a mut ExecContext<D, P>,
 ) -> PullFut<'a> {
   Box::pin(exec.next_chunk(ctx))

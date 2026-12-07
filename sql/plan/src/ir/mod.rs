@@ -11,11 +11,13 @@ mod agg;
 mod builder;
 mod dml;
 mod node;
+mod oracle;
 mod slot;
 
 pub use agg::*;
 pub use dml::*;
 pub use node::*;
+pub use oracle::*;
 pub use slot::*;
 
 /// Owned flat plan produced by the binder.
@@ -49,6 +51,10 @@ pub struct PlanIr {
   pub recursive_cte_li: Vec<(PlanId, PlanId)>,
   /// Data-modifying CTE roots executed once before the main query.
   pub dml_cte_li: Vec<(PlanId, Vec<SqlType>)>,
+  /// Hierarchical plans keyed by their carrier node.
+  pub hierarchy_li: Vec<(PlanId, HierarchyPlan)>,
+  /// Sequence projections keyed by their carrier node.
+  pub sequence_li: Vec<(PlanId, SequencePlan)>,
   pub name_li: Vec<Name>,
   pub func_name_li: Vec<Name>,
   pub func_name_index: Vec<Option<u32>>,
@@ -117,6 +123,24 @@ impl PlanIr {
     self.stmt_kind
   }
 
+  /// Hierarchical plan carried by `id`, if any.
+  #[inline]
+  pub fn hierarchy_of(&self, id: PlanId) -> Option<&HierarchyPlan> {
+    self
+      .hierarchy_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
+  /// Sequence projection carried by `id`, if any.
+  #[inline]
+  pub fn sequence_of(&self, id: PlanId) -> Option<&SequencePlan> {
+    self
+      .sequence_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
   /// Borrows a plan node.
   #[inline]
   pub fn node(&self, id: PlanId) -> Option<&PlanNode> {
@@ -179,6 +203,8 @@ impl PlanIr {
       lock_li: &self.lock_li,
       recursive_cte_li: &self.recursive_cte_li,
       dml_cte_li: &self.dml_cte_li,
+      hierarchy_li: &self.hierarchy_li,
+      sequence_li: &self.sequence_li,
       name_li: &self.name_li,
       func_name_index: &self.func_name_index,
       func_name_li: &self.func_name_li,
@@ -237,6 +263,10 @@ pub struct PlanRef<'a> {
   pub recursive_cte_li: &'a [(PlanId, PlanId)],
   /// Data-modifying CTE roots executed once before the main query.
   pub dml_cte_li: &'a [(PlanId, Vec<SqlType>)],
+  /// Hierarchical plans keyed by their carrier node.
+  pub hierarchy_li: &'a [(PlanId, HierarchyPlan)],
+  /// Sequence projections keyed by their carrier node.
+  pub sequence_li: &'a [(PlanId, SequencePlan)],
   /// Name table.
   pub name_li: &'a [Name],
   /// Mapping from [`ExprId`] to canonical function name slot.
@@ -260,6 +290,24 @@ impl<'a> PlanRef<'a> {
   #[inline]
   pub fn is_rls_scan(&self, id: PlanId) -> bool {
     self.rls_scan_li.contains(&id)
+  }
+
+  /// Hierarchical plan carried by `id`, if any.
+  #[inline]
+  pub fn hierarchy_of(&self, id: PlanId) -> Option<&'a HierarchyPlan> {
+    self
+      .hierarchy_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
+  /// Sequence projection carried by `id`, if any.
+  #[inline]
+  pub fn sequence_of(&self, id: PlanId) -> Option<&'a SequencePlan> {
+    self
+      .sequence_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
   }
 
   /// Whether residual GIN predicates may be elided for `scan_id`.

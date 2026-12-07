@@ -16,6 +16,7 @@ const ORA_C: &[OraSpec] = &[
   OraSpec { ora: 6572, code: "ORA-06572", sqlstate: "65000", condition: "", message: "Function string has out arguments." },
   OraSpec { ora: 6578, code: "ORA-06578", sqlstate: "65000", condition: "", message: "output parameter cannot be a duplicate bind" },
   OraSpec { ora: 6592, code: "ORA-06592", sqlstate: "20000", condition: "CASE_NOT_FOUND", message: "CASE not found while executing CASE expression" },
+  OraSpec { ora: 8002, code: "ORA-08002", sqlstate: "55000", condition: "", message: "sequence string.CURRVAL is not yet defined in this session" },
   OraSpec { ora: 8177, code: "ORA-08177", sqlstate: "40001", condition: "", message: "can't serialize access for this transaction" },
   OraSpec { ora: 12505, code: "ORA-12505", sqlstate: "08001", condition: "", message: "TNS:listener does not currently know of SID given in connect descriptor" },
   OraSpec { ora: 12514, code: "ORA-12514", sqlstate: "08001", condition: "", message: "TNS:listener does not currently know of service requested in connect descriptor" },
@@ -31,4 +32,5 @@ const ORA_C: &[OraSpec] = &[
   OraSpec { ora: 29262, code: "ORA-29262", sqlstate: "22023", condition: "BAD_URL", message: "bad URL" },
   OraSpec { ora: 29274, code: "ORA-29274", sqlstate: "22023", condition: "BAD_FIXED_WIDTH_CHARSET", message: "fixed-width multibyte character set not allowed for a character stream" },
   OraSpec { ora: 30625, code: "ORA-30625", sqlstate: "22000", condition: "SELF_IS_NULL", message: "method dispatch on NULL SELF argument is disallowed" },
+  OraSpec { ora: 30926, code: "ORA-30926", sqlstate: "21000", condition: "", message: "unable to get a stable set of rows in the source tables" },
 ];

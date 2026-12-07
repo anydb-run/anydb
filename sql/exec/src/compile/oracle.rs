@@ -1,0 +1,47 @@
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+  /// Compiles the hierarchy side table carried by `id`.
+  fn build_hierarchy_exec(&mut self, hierarchy: &HierarchyPlan) -> Result<PhysExec> {
+    let child = self.build(hierarchy.input)?;
+    let mut out_ty = child.schema().to_vec();
+    out_ty.push(SqlType::Int8);
+    out_ty.push(SqlType::Bool);
+    out_ty.push(SqlType::Bool);
+    for _ in &hierarchy.path_li {
+      out_ty.push(SqlType::Text);
+    }
+    let start_with = hierarchy.start_with.map(|expr| self.pred(expr));
+    let connect_by = self.pred(hierarchy.connect_by);
+    let mut sibling_key_li = Vec::with_capacity(hierarchy.sibling_key_li.len());
+    for key in &hierarchy.sibling_key_li {
+      sibling_key_li.push(SiblingKey {
+        expr: self.expr(key.expr),
+        dir: key.dir,
+        null_order: key.null_order,
+      });
+    }
+    Ok(PhysExec::Hierarchy(Box::new(HierarchyExec::new(
+      Box::new(child),
+      HierarchyCfg {
+        out_ty,
+        base_width: hierarchy.base_width as usize,
+        start_with,
+        connect_by,
+        nocycle: hierarchy.nocycle,
+        path_li: hierarchy.path_li.clone(),
+        sibling_key_li,
+        max_depth: hierarchy.max_depth,
+      },
+    ))))
+  }
+
+  /// Compiles the sequence side table carried by `id`.
+  fn build_sequence_exec(&mut self, sequence: &SequencePlan) -> Result<PhysExec> {
+    let child = self.build(sequence.input)?;
+    let out_ty = SequenceExec::output_ty(child.schema(), sequence.call_li.len());
+    Ok(PhysExec::Sequence(SequenceExec::new(
+      Box::new(child),
+      out_ty,
+      sequence.call_li.clone(),
+    )?))
+  }
+}

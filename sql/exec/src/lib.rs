@@ -24,9 +24,11 @@ pub(crate) mod dml;
 pub(crate) mod error;
 pub(crate) mod eval;
 pub(crate) mod expr;
+pub(crate) mod hierarchy;
 pub(crate) mod operator;
 pub(crate) mod runtime_filter;
 pub(crate) mod scan;
+pub(crate) mod sequence;
 pub(crate) mod spill;
 pub(crate) mod window;
 
@@ -67,6 +69,7 @@ pub use eval::{
   eval_plugin_srf, eval_row_async, predicate_holds, predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum, datum_text};
+pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedScalarAgg, DeltaExec, DistinctExec,
@@ -86,6 +89,7 @@ pub use scan::{
   decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_for_col_li,
   encode_pk_handle_ordered, pk_col_li, pk_handle_of_value, project_row,
 };
+pub use sequence::{SequenceExec, SequenceState};
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
   SpillRun, SpillRunReader, decode_row_li, encode_row_li, sorted_key,
