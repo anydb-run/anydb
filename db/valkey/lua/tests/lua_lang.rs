@@ -1,0 +1,364 @@
+use anydb_valkey_lua::{LuaValue, LuaVm};
+use hio_sync::AbortSource;
+
+fn eval(src: &str) -> LuaValue {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  vm.eval(src.as_bytes(), &abort)
+    .unwrap_or_else(|err| panic!("eval failed: {err}\n{src}"))
+}
+
+fn number(src: &str) -> f64 {
+  match eval(src) {
+    LuaValue::Number(raw) => raw,
+    other => panic!("expected number, got {other:?}"),
+  }
+}
+
+#[test]
+fn arithmetic_precedence_and_associativity() {
+  assert_eq!(number("return 1 + 2 * 3"), 7.0);
+  assert_eq!(number("return (1 + 2) * 3"), 9.0);
+  assert_eq!(number("return 2 ^ 3 ^ 2"), 512.0);
+  assert_eq!(number("return 10 - 3 - 2"), 5.0);
+  assert_eq!(number("return 7 % 4"), 3.0);
+  assert_eq!(number("return -2 ^ 2"), -4.0);
+  assert_eq!(number("return #'hello'"), 5.0);
+}
+
+#[test]
+fn strings_and_comments() {
+  assert_eq!(
+    eval("return 'a' .. 'b' .. 'c'"),
+    LuaValue::Str(Box::from("abc"))
+  );
+  assert_eq!(
+    eval("return [[long\nstring]]"),
+    LuaValue::Str(Box::from("long\nstring"))
+  );
+  assert_eq!(
+    eval("return [==[a]=]b]==]"),
+    LuaValue::Str(Box::from("a]=]b"))
+  );
+  assert_eq!(number("--[[ comment ]] return 0x10"), 16.0);
+  assert_eq!(number("-- line\nreturn 1e2"), 100.0);
+  assert_eq!(number("return .5 + 0.25"), 0.75);
+  assert_eq!(number("--[==[ nested ]=] comment ]==] return 3"), 3.0);
+  assert_eq!(
+    eval("return [[\nfirst line]]"),
+    LuaValue::Str(Box::from("first line"))
+  );
+  assert_eq!(eval("return '\\65\\66'"), LuaValue::Str(Box::from("AB")));
+}
+
+#[test]
+fn conditionals_and_boolean_logic() {
+  assert_eq!(
+    number("if false then return 1 elseif true then return 2 else return 3 end"),
+    2.0
+  );
+  assert_eq!(number("return nil or 4"), 4.0);
+  assert_eq!(number("return 5 and 6"), 6.0);
+  assert_eq!(number("return not nil and 7"), 7.0);
+  assert_eq!(
+    number("return 1 < 2 and 2 <= 2 and 3 > 2 and 4 >= 4 and 1 ~= 2 and 1 == 1 and 1"),
+    1.0
+  );
+}
+
+#[test]
+fn while_repeat_and_break() {
+  assert_eq!(
+    number("local i, s = 0, 0 while i < 5 do i = i + 1 s = s + i end return s"),
+    15.0
+  );
+  assert_eq!(
+    number("local i, s = 0, 0 repeat i = i + 1 s = s + i until i >= 3 return s"),
+    6.0
+  );
+  assert_eq!(
+    number(
+      "local i, s = 0, 0 while true do i = i + 1 if i > 3 then break end s = s + i end return s"
+    ),
+    6.0
+  );
+}
+
+#[test]
+fn numeric_for_and_generic_for() {
+  assert_eq!(
+    number("local s = 0 for i = 1, 5 do s = s + i end return s"),
+    15.0
+  );
+  assert_eq!(
+    number("local s = 0 for i = 5, 1, -1 do s = s + i end return s"),
+    15.0
+  );
+  assert_eq!(
+    number("local s = 0 for _, v in ipairs({1, 2, 3}) do s = s + v end return s"),
+    6.0
+  );
+  assert_eq!(
+    number("local s = 0 for k, v in pairs({a = 1, b = 2}) do s = s + v end return s"),
+    3.0
+  );
+}
+
+#[test]
+fn functions_varargs_and_multi_return() {
+  assert_eq!(
+    number("local function add(a, b) return a + b end return add(2, 3)"),
+    5.0
+  );
+  assert_eq!(
+    number("local function pick(...) return select('#', ...) end return pick(1, nil, 3)"),
+    3.0
+  );
+  assert_eq!(
+    number("local function swap(a, b) return b, a end local x, y = swap(1, 2) return x * 10 + y"),
+    21.0
+  );
+  assert_eq!(
+    number("local t = {1, 2, 3} local a, b = unpack(t) return a * 10 + b"),
+    12.0
+  );
+}
+
+#[test]
+fn tables_and_indexing() {
+  assert_eq!(number("local t = {a = 2, b = 3} return t.a + t['b']"), 5.0);
+  assert_eq!(number("local t = {1, 2, 3} return #t + t[2]"), 5.0);
+  assert_eq!(
+    number("local t = {} t.x = 4 t[2] = 5 return t.x + t[2]"),
+    9.0
+  );
+  assert_eq!(
+    number("local t = {f = function(self, n) return self.v + n end, v = 10} return t:f(5)"),
+    15.0
+  );
+}
+
+#[test]
+fn recursive_fibonacci() {
+  assert_eq!(
+    number(
+      "local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end return fib(12)"
+    ),
+    144.0
+  );
+}
+
+#[test]
+fn closures_capture_upvalues() {
+  assert_eq!(
+    number(
+      "local function counter() local n = 0 return function() n = n + 1 return n end end local c = counter() c() c() return c()"
+    ),
+    3.0
+  );
+  assert_eq!(
+    number("local n = 1 local f = function() return n end n = 7 return f()"),
+    7.0
+  );
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 3 do t[i] = function() return i end end return t[1]() * 100 + t[3]()"
+    ),
+    103.0
+  );
+}
+
+#[test]
+fn method_and_function_declaration() {
+  assert_eq!(
+    number("local obj = {v = 4} function obj:get() return self.v end return obj:get()"),
+    4.0
+  );
+  assert_eq!(
+    number("local ns = {} function ns.add(a, b) return a + b end return ns.add(3, 4)"),
+    7.0
+  );
+}
+
+#[test]
+fn multiple_assignment_and_swap() {
+  assert_eq!(
+    number("local a, b = 1, 2 a, b = b, a return a * 10 + b"),
+    21.0
+  );
+  assert_eq!(number("local a, b, c = 1 return a + 10"), 11.0);
+}
+
+#[test]
+fn upvalues_close_on_scope_exit() {
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 3 do local x = i t[i] = function() return x end end return t[1]() * 100 + t[3]()"
+    ),
+    103.0
+  );
+  assert_eq!(
+    number("local t = {} do local x = 9 t.f = function() return x end end return t.f()"),
+    9.0
+  );
+}
+
+#[test]
+fn loop_variable_captures_are_per_iteration() {
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 3 do t[i] = function() return i end end return t[1]() * 100 + t[3]()"
+    ),
+    103.0
+  );
+}
+
+#[test]
+fn repeat_condition_sees_body_locals() {
+  assert_eq!(
+    number("local n = 0 repeat local done = n >= 2 n = n + 1 until done return n"),
+    3.0
+  );
+}
+
+#[test]
+fn trailing_calls_expand_in_tables_and_assignments() {
+  assert_eq!(
+    number(
+      "local function f() return 4, 5, 6 end local a, b, c = 1, f() return a * 100 + b * 10 + c"
+    ),
+    145.0
+  );
+  assert_eq!(
+    number("local function f() return 2, 3 end local t = {1, f()} return #t * 10 + t[3]"),
+    33.0
+  );
+}
+
+#[test]
+fn constructor_list_fields_win_over_explicit_numeric_keys() {
+  assert_eq!(
+    eval("return ({[1] = 'a', 'b'})[1]"),
+    LuaValue::Str(Box::from("b"))
+  );
+  assert_eq!(
+    eval("return ({'b', [1] = 'a'})[1]"),
+    LuaValue::Str(Box::from("b"))
+  );
+}
+
+#[test]
+fn version_and_math_constants_are_visible() {
+  assert_eq!(eval("return _VERSION"), LuaValue::Str(Box::from("Lua 5.1")));
+  assert_eq!(number("return math.huge > 1e300 and 1 or 0"), 1.0);
+  assert_eq!(
+    number("return math.pi > 3.14 and math.pi < 3.15 and 1 or 0"),
+    1.0
+  );
+}
+
+#[test]
+fn empty_and_implicit_returns_are_nil() {
+  assert_eq!(eval("local function f() end return f()"), LuaValue::Nil);
+  assert_eq!(eval("return"), LuaValue::Nil);
+}
+
+#[test]
+fn select_index_semantics() {
+  assert_eq!(
+    eval("return select(-1, 'a', 'b', 'c')"),
+    LuaValue::Str(Box::from("c"))
+  );
+  assert_eq!(
+    eval("return select(2, 'a', 'b', 'c')"),
+    LuaValue::Str(Box::from("b"))
+  );
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(vm.eval(b"return select(0, 'a')", &abort).is_err());
+}
+
+#[test]
+fn call_sugar_and_parameter_capture() {
+  assert_eq!(
+    number("local function id(t) return t.x end return id{x = 3}"),
+    3.0
+  );
+  assert_eq!(
+    number("local function outer(a) return function() return a end end return outer(3)()"),
+    3.0
+  );
+}
+
+#[test]
+fn pairs_returns_identity_keys() {
+  assert_eq!(
+    number(
+      "local k = {} local t = {[k] = 'v'} for key, val in pairs(t) do return key == k and val == 'v' and 1 or 0 end return 0"
+    ),
+    1.0
+  );
+}
+
+#[test]
+fn repeat_closes_body_upvalues_each_iteration() {
+  assert_eq!(
+    number(
+      "local t, i = {}, 0 repeat i = i + 1 local x = i t[i] = function() return x end until i >= 3 return t[1]() * 100 + t[3]()"
+    ),
+    103.0
+  );
+}
+
+#[test]
+fn nil_keys_read_as_nil_but_writes_error() {
+  assert_eq!(number("local t = {} return t[nil] == nil and 1 or 0"), 1.0);
+  assert_eq!(
+    number("local t = setmetatable({}, {__index = function() return 5 end}) return t[nil]"),
+    5.0
+  );
+  assert_eq!(
+    number("local t = {} return rawget(t, nil) == nil and 1 or 0"),
+    1.0
+  );
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(vm.eval(b"local t = {} t[nil] = 1", &abort).is_err());
+}
+
+#[test]
+fn vararg_outside_a_vararg_function_is_rejected() {
+  assert!(anydb_valkey_lua::compile_source(b"local function f() return ... end").is_err());
+  assert!(anydb_valkey_lua::compile_source(b"local function f(...) return ... end").is_ok());
+}
+
+#[test]
+fn metatable_protection_is_honored() {
+  assert_eq!(
+    number(
+      "local t = setmetatable({}, {__metatable = 'locked'}) return getmetatable(t) == 'locked' and 1 or 0"
+    ),
+    1.0
+  );
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(
+    vm.eval(
+      b"local t = setmetatable({}, {__metatable = 'locked'}) setmetatable(t, {})",
+      &abort
+    )
+    .is_err()
+  );
+}
+
+#[test]
+fn long_strings_normalize_line_endings() {
+  assert_eq!(
+    eval("return [[a\r\nb\rc\nd]]"),
+    LuaValue::Str(Box::from("a\nb\nc\nd"))
+  );
+}

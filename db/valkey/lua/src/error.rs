@@ -3,6 +3,8 @@ use core::result::Result as CoreResult;
 use anydb_base::Error as BaseError;
 use thiserror::Error;
 
+use crate::value::LuaValue;
+
 /// Lua bytecode runtime failures.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -12,6 +14,15 @@ pub enum Error {
   /// A script executed an invalid operation.
   #[error("lua runtime: {0}")]
   Runtime(&'static str),
+  /// A script raised a dynamic error value.
+  #[error("lua error: {0}")]
+  Raised(Box<str>),
+  /// A script raised an arbitrary Lua value.
+  #[error("lua error value: {0:?}")]
+  RaisedValue(LuaValue),
+  /// The source does not parse as Lua 5.1.
+  #[error("lua syntax: {0}")]
+  Syntax(Box<str>),
   /// The instruction quota of one `EVAL` call is exhausted.
   #[error("lua instruction budget exhausted")]
   BudgetExhausted,

@@ -1,0 +1,526 @@
+//! Instruction dispatch and call/return machinery.
+
+use std::rc::Rc;
+
+use super::{
+  CallSpec, Ctx, ExecState, drive_until, frame, frame_mut,
+  meta::{self, arith, compare, concat, get_table, len_value, set_table, unary_minus},
+  native::invoke_native,
+  reg, set_reg,
+};
+use crate::{
+  Error, Result,
+  builtin::Native,
+  host::LuaHostSpi,
+  proto::{Instr, MAX_CALL_DEPTH, MAX_STACK, UpDesc, is_multi, multi_fixed},
+  rt::{Closure, Frame, Key, ResumeSlot, RetTarget, Table, Thread, ThreadStatus, Value},
+};
+
+pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+  if thread.status == ThreadStatus::Dead {
+    return Ok(ExecState::Done);
+  }
+  if thread.frame_li.is_empty() {
+    thread.status = ThreadStatus::Dead;
+    return Ok(ExecState::Done);
+  }
+  ctx.charge()?;
+  let fetched = {
+    let Some(current) = thread.frame_li.last_mut() else {
+      return Ok(ExecState::Done);
+    };
+    match current.proto.code.get(current.pc).copied() {
+      Some(instr) => {
+        current.pc += 1;
+        Some((instr, Rc::clone(&current.proto), current.pc - 1))
+      }
+      None => None,
+    }
+  };
+  let Some((instr, proto, old_pc)) = fetched else {
+    return finish_return(thread, Vec::new());
+  };
+  match instr {
+    Instr::LoadNil(dst) => set_reg(thread, dst, Value::Nil)?,
+    Instr::LoadBool(dst, raw) => set_reg(thread, dst, Value::Bool(raw))?,
+    Instr::LoadInt(dst, raw) => set_reg(thread, dst, Value::Number(raw as f64))?,
+    Instr::LoadConst(dst, kidx) => {
+      let value = proto
+        .const_li
+        .get(kidx as usize)
+        .ok_or(Error::Constant(kidx as usize))?;
+      set_reg(thread, dst, Value::from_public(value))?;
+    }
+    Instr::Move(dst, src) => {
+      let value = reg(thread, src)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Add(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Add, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Sub(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Sub, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Mul(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Mul, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Div(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Div, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Mod(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Mod, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Pow(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = arith(thread, ctx, meta::ArithOp::Pow, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Eq(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = compare(thread, ctx, meta::CmpOp::Eq, left, right)?;
+      set_reg(thread, dst, Value::Bool(value))?;
+    }
+    Instr::Lt(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = compare(thread, ctx, meta::CmpOp::Lt, left, right)?;
+      set_reg(thread, dst, Value::Bool(value))?;
+    }
+    Instr::Le(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = compare(thread, ctx, meta::CmpOp::Le, left, right)?;
+      set_reg(thread, dst, Value::Bool(value))?;
+    }
+    Instr::Not(dst, src) => {
+      let value = reg(thread, src)?;
+      set_reg(thread, dst, Value::Bool(!value.truthy()))?;
+    }
+    Instr::Unm(dst, src) => {
+      let value = reg(thread, src)?;
+      let value = unary_minus(thread, ctx, value)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Len(dst, src) => {
+      let value = reg(thread, src)?;
+      let value = len_value(thread, ctx, value)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Concat(dst, lhs, rhs) => {
+      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
+      let value = concat(thread, ctx, left, right)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::GetGlobal(dst, kidx) => {
+      let value = proto
+        .const_li
+        .get(kidx as usize)
+        .ok_or(Error::Constant(kidx as usize))?;
+      let key = Key::from_value(&Value::from_public(value))
+        .ok_or(Error::Runtime("global name must be a string"))?;
+      let value = ctx.global().borrow().raw_get(&key);
+      set_reg(thread, dst, value)?;
+    }
+    Instr::SetGlobal(kidx, src) => {
+      let value = proto
+        .const_li
+        .get(kidx as usize)
+        .ok_or(Error::Constant(kidx as usize))?;
+      let key = Key::from_value(&Value::from_public(value))
+        .ok_or(Error::Runtime("global name must be a string"))?;
+      let value = reg(thread, src)?;
+      ctx.global().borrow_mut().raw_set(key, value);
+    }
+    Instr::GetTable(dst, table, key) => {
+      let (table, key) = (reg(thread, table)?, reg(thread, key)?);
+      let value = get_table(thread, ctx, table, key)?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::SetTable(table, key, value) => {
+      let (table, key, value) = (reg(thread, table)?, reg(thread, key)?, reg(thread, value)?);
+      set_table(thread, ctx, table, key, value)?;
+    }
+    Instr::GetUpval(dst, idx) => {
+      let value = frame(thread)?
+        .up_li
+        .get(idx as usize)
+        .map(|cell| cell.borrow().clone())
+        .ok_or(Error::Runtime("upvalue index is out of range"))?;
+      set_reg(thread, dst, value)?;
+    }
+    Instr::SetUpval(idx, src) => {
+      let value = reg(thread, src)?;
+      let cell = frame(thread)?
+        .up_li
+        .get(idx as usize)
+        .cloned()
+        .ok_or(Error::Runtime("upvalue index is out of range"))?;
+      *cell.borrow_mut() = value;
+    }
+    Instr::NewTable(dst) => set_reg(thread, dst, Value::Table(Table::new_shared()))?,
+    Instr::TableAppend(dst, start, cnt) => {
+      let table = reg(thread, dst)?;
+      let Value::Table(table) = table else {
+        return Err(Error::Runtime("table append on a non-table"));
+      };
+      let total = if is_multi(cnt) {
+        multi_fixed(cnt) + thread.multi_cnt
+      } else {
+        cnt
+      }
+      .min(MAX_STACK as u32);
+      let mut item_li = Vec::with_capacity(total as usize);
+      for idx in 0..total {
+        item_li.push(reg(thread, start + idx)?);
+      }
+      let mut table = table.borrow_mut();
+      let first = table.length() + 1;
+      for (offset, item) in item_li.into_iter().enumerate() {
+        table.raw_set(
+          Key::Number(f64::from(first + offset as u32).to_bits()),
+          item,
+        );
+      }
+    }
+    Instr::SetList(dst, start, cnt, base) => {
+      let table = reg(thread, dst)?;
+      let Value::Table(table) = table else {
+        return Err(Error::Runtime("list store on a non-table"));
+      };
+      let total = if is_multi(cnt) {
+        multi_fixed(cnt) + thread.multi_cnt
+      } else {
+        cnt
+      }
+      .min(MAX_STACK as u32);
+      let mut item_li = Vec::with_capacity(total as usize);
+      for idx in 0..total {
+        item_li.push(reg(thread, start + idx)?);
+      }
+      let mut table = table.borrow_mut();
+      for (offset, item) in item_li.into_iter().enumerate() {
+        table.raw_set(Key::Number(f64::from(base + offset as u32).to_bits()), item);
+      }
+    }
+    Instr::Closure(dst, child_idx) => {
+      let child = proto
+        .child_li
+        .get(child_idx as usize)
+        .cloned()
+        .ok_or(Error::Runtime("child prototype index is out of range"))?;
+      let mut up_li = Vec::with_capacity(child.up_desc_li.len());
+      for desc in &child.up_desc_li {
+        match desc {
+          UpDesc::Local(idx) => {
+            let cell = frame_mut(thread)?.capture(*idx)?;
+            up_li.push(cell);
+          }
+          UpDesc::Upval(idx) => {
+            let cell = frame(thread)?
+              .up_li
+              .get(*idx as usize)
+              .cloned()
+              .ok_or(Error::Runtime("upvalue index is out of range"))?;
+            up_li.push(cell);
+          }
+        }
+      }
+      let closure = Closure {
+        proto: child,
+        up_li,
+      };
+      set_reg(thread, dst, Value::Func(Rc::new(closure)))?;
+    }
+    Instr::Call(dst, func, base, argc, retc) => {
+      let spec = CallSpec {
+        dst,
+        func,
+        base,
+        argc,
+        retc,
+      };
+      if do_call(thread, ctx, spec)? {
+        return Ok(ExecState::Yielded);
+      }
+    }
+    Instr::Vararg(dst, cnt) => {
+      let var_arg_li = frame(thread)?.var_arg_li.clone();
+      let total = if is_multi(cnt) {
+        thread.multi_cnt = var_arg_li.len() as u32;
+        var_arg_li.len()
+      } else {
+        cnt as usize
+      };
+      for idx in 0..total {
+        let value = var_arg_li.get(idx).cloned().unwrap_or_default();
+        frame_mut(thread)?.set_reg_grow(dst + idx as u32, value)?;
+      }
+    }
+    Instr::Pick(dst, start, idx) => {
+      let value = if idx < thread.multi_cnt {
+        reg(thread, start + idx)?
+      } else {
+        Value::Nil
+      };
+      set_reg(thread, dst, value)?;
+    }
+    Instr::Return(src) => {
+      let value = reg(thread, src)?;
+      return finish_return(thread, vec![value]);
+    }
+    Instr::ReturnRange(start, cnt) => {
+      let total = if is_multi(cnt) {
+        multi_fixed(cnt) + thread.multi_cnt
+      } else {
+        cnt
+      }
+      .min(MAX_STACK as u32);
+      let mut value_li = Vec::with_capacity(total as usize);
+      for idx in 0..total {
+        value_li.push(reg(thread, start + idx)?);
+      }
+      return finish_return(thread, value_li);
+    }
+    Instr::Jump(target) => {
+      frame_mut(thread)?.pc = target as usize;
+      if (target as usize) <= old_pc {
+        ctx.back_edge()?;
+      }
+    }
+    Instr::JumpIfFalse(cond, target) => {
+      if !reg(thread, cond)?.truthy() {
+        frame_mut(thread)?.pc = target as usize;
+        if (target as usize) <= old_pc {
+          ctx.back_edge()?;
+        }
+      }
+    }
+    Instr::JumpIfTrue(cond, target) => {
+      if reg(thread, cond)?.truthy() {
+        frame_mut(thread)?.pc = target as usize;
+        if (target as usize) <= old_pc {
+          ctx.back_edge()?;
+        }
+      }
+    }
+    Instr::JumpIfNil(cond, target) => {
+      if matches!(reg(thread, cond)?, Value::Nil) {
+        frame_mut(thread)?.pc = target as usize;
+        if (target as usize) <= old_pc {
+          ctx.back_edge()?;
+        }
+      }
+    }
+    Instr::Close(from) => frame_mut(thread)?.close(from),
+  }
+  Ok(ExecState::Running)
+}
+
+fn write_results(
+  target: &mut Frame,
+  dst: u32,
+  cnt: u32,
+  value_li: &[Value],
+  multi_cnt: &mut u32,
+) -> Result<()> {
+  if cnt == 0 {
+    *multi_cnt = 0;
+    return Ok(());
+  }
+  if is_multi(cnt) {
+    *multi_cnt = value_li.len() as u32;
+    if value_li.is_empty() {
+      target.set_reg_grow(dst, Value::Nil)?;
+    }
+    for (idx, value) in value_li.iter().enumerate() {
+      target.set_reg_grow(dst + idx as u32, value.clone())?;
+    }
+    return Ok(());
+  }
+  *multi_cnt = 0;
+  for idx in 0..cnt {
+    let value = value_li.get(idx as usize).cloned().unwrap_or_default();
+    target.set_reg_grow(dst + idx, value)?;
+  }
+  Ok(())
+}
+
+fn finish_return(thread: &mut Thread, value_li: Vec<Value>) -> Result<ExecState> {
+  let Some(callee) = thread.frame_li.pop() else {
+    thread.status = ThreadStatus::Dead;
+    return Ok(ExecState::Done);
+  };
+  if let RetTarget::Capture(slot) = callee.ret {
+    if let Some(entry) = thread.capture_li.get_mut(slot) {
+      *entry = value_li;
+    }
+    return Ok(ExecState::Running);
+  }
+  let RetTarget::Register { dst, cnt } = callee.ret else {
+    return Ok(ExecState::Running);
+  };
+  let Thread {
+    frame_li,
+    multi_cnt,
+    ret_li,
+    status,
+    ..
+  } = thread;
+  let Some(caller) = frame_li.last_mut() else {
+    *ret_li = value_li;
+    *status = ThreadStatus::Dead;
+    return Ok(ExecState::Done);
+  };
+  write_results(caller, dst, cnt, &value_li, multi_cnt)?;
+  Ok(ExecState::Running)
+}
+
+fn arg_count(thread: &Thread, argc: u32) -> u32 {
+  if is_multi(argc) {
+    multi_fixed(argc) + thread.multi_cnt
+  } else {
+    argc
+  }
+}
+
+fn do_call<H: LuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  spec: CallSpec,
+) -> Result<bool> {
+  let CallSpec {
+    dst,
+    func: func_reg,
+    base,
+    argc,
+    retc,
+  } = spec;
+  let func = reg(thread, func_reg)?;
+  let total = arg_count(thread, argc).min(MAX_STACK as u32);
+  let mut arg_li = Vec::with_capacity(total as usize);
+  for idx in 0..total {
+    arg_li.push(reg(thread, base + idx)?);
+  }
+  if matches!(func, Value::Native(Native::CoroutineYield)) {
+    let frame_idx = thread.frame_li.len() - 1;
+    thread.yield_li = arg_li;
+    thread.resume = Some(ResumeSlot {
+      frame: frame_idx,
+      dst,
+      cnt: retc,
+    });
+    thread.status = ThreadStatus::Suspended;
+    return Ok(true);
+  }
+  match func.clone() {
+    Value::Native(native) => {
+      let value_li = invoke_native(thread, ctx, native, &arg_li)?;
+      let Thread {
+        frame_li,
+        multi_cnt,
+        ..
+      } = thread;
+      let Some(caller) = frame_li.last_mut() else {
+        return Err(Error::Runtime("lua frame stack is empty"));
+      };
+      write_results(caller, dst, retc, &value_li, multi_cnt)?;
+      Ok(false)
+    }
+    Value::Func(closure) => {
+      if thread.frame_li.len() >= MAX_CALL_DEPTH {
+        return Err(Error::StackOverflow);
+      }
+      let frame = Frame::new(
+        Rc::clone(&closure.proto),
+        arg_li,
+        closure.up_li.clone(),
+        RetTarget::Register { dst, cnt: retc },
+      )?;
+      thread.frame_li.push(frame);
+      Ok(false)
+    }
+    Value::Table(_) => {
+      let meta = meta::metamethod(ctx, &func, "__call")
+        .ok_or(Error::Runtime("attempt to call a table value"))?;
+      let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
+      call_arg.push(func);
+      call_arg.extend(arg_li);
+      let value_li = call_sync(thread, ctx, meta, call_arg)?;
+      let Thread {
+        frame_li,
+        multi_cnt,
+        ..
+      } = thread;
+      let Some(caller) = frame_li.last_mut() else {
+        return Err(Error::Runtime("lua frame stack is empty"));
+      };
+      write_results(caller, dst, retc, &value_li, multi_cnt)?;
+      Ok(false)
+    }
+    Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
+      Err(Error::Runtime("attempt to call a non-function value"))
+    }
+  }
+}
+
+pub(super) fn call_sync<H: LuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  func: Value,
+  arg_li: Vec<Value>,
+) -> Result<Vec<Value>> {
+  match func {
+    Value::Native(native) => invoke_native(thread, ctx, native, &arg_li),
+    Value::Func(closure) => {
+      if thread.frame_li.len() >= MAX_CALL_DEPTH {
+        return Err(Error::StackOverflow);
+      }
+      let depth = thread.frame_li.len();
+      let slot = thread.capture_li.len();
+      thread.capture_li.push(Vec::new());
+      let frame = Frame::new(
+        Rc::clone(&closure.proto),
+        arg_li,
+        closure.up_li.clone(),
+        RetTarget::Capture(slot),
+      )?;
+      thread.frame_li.push(frame);
+      match drive_until(thread, ctx, depth) {
+        Ok(ExecState::Yielded) => {
+          thread.frame_li.truncate(depth);
+          thread.capture_li.truncate(slot);
+          Err(Error::Runtime("attempt to yield across a C-call boundary"))
+        }
+        Ok(_) => {
+          let out = thread.capture_li.get(slot).cloned().unwrap_or_default();
+          thread.capture_li.truncate(slot);
+          Ok(out)
+        }
+        Err(err) => {
+          thread.frame_li.truncate(depth);
+          thread.capture_li.truncate(slot);
+          Err(err)
+        }
+      }
+    }
+    Value::Table(_) => {
+      let meta = meta::metamethod(ctx, &func, "__call")
+        .ok_or(Error::Runtime("attempt to call a table value"))?;
+      let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
+      call_arg.push(func);
+      call_arg.extend(arg_li);
+      call_sync(thread, ctx, meta, call_arg)
+    }
+    Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
+      Err(Error::Runtime("attempt to call a non-function value"))
+    }
+  }
+}
