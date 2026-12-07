@@ -1,5 +1,6 @@
 //! Shared SQL helper utilities reused across embedded execution, DDL, DML, and Tier-2 modules.
 
+use anydb_base::now_ms;
 use anydb_parser::parse;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
@@ -305,7 +306,7 @@ pub(crate) fn split_sql_stmt_li(sql: &str) -> Vec<&str> {
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
 pub(crate) fn unix_now_ms() -> u64 {
-  anydb_base::now_ms()
+  now_ms()
 }
 
 /// Parses a PostgreSQL duration literal such as `'500ms'`, `'5s'`, `'2min'`, or plain milliseconds.

@@ -1,0 +1,552 @@
+//! `SqlSessionSpi` implementation for the embedded session.
+
+use super::{prelude::*, *};
+
+impl SqlSessionSpi for EmbedSqlSession {
+  fn txn_status(&self) -> TransactionStatus {
+    self.txn_state
+  }
+
+  fn can_dehydrate(&self) -> bool {
+    self.txn_state == TransactionStatus::Idle
+      && self.copy_in_state.is_none()
+      && !self.engine.tier2.is_listening(self.tier2_id)
+      && self.cursor.is_empty()
+      && !self.engine.advisory.session_holds(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
+  }
+
+  fn is_terminated(&self) -> bool {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.session_terminated(pid)
+  }
+
+  async fn execute_simple<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Vec<ExecOutput<'s>>> {
+    Box::pin(async move {
+      let metric = Rc::clone(&self.metric);
+      let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      if let Err(diag) = self.begin_execution(session_pid, sql, timeout).await {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(diag);
+      }
+      if abort.is_aborted() {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+      }
+      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort)).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
+    })
+    .await
+  }
+
+  async fn begin_simple_batch(
+    &mut self,
+    timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<()> {
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(timeout, IsolationLevel::ReadCommitted)
+        .await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+      self.txn_start = Some(Instant::now());
+    }
+    self.simple_batch_budget = timeout;
+    self.txn_state = TransactionStatus::InTransaction;
+    Ok(())
+  }
+
+  async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
+    if commit {
+      if let Some(txn_rc) = self.txn.take() {
+        if let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
+          self.release_xact_advisory().await;
+          self.gin_discard();
+          self.clear_pending_routine();
+          self.notify_buf.rollback();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+          return Err(err);
+        }
+        let committed = self.notify_buf.commit();
+        self.engine.tier2.deliver_from(
+          u32::try_from(self.backend_pid()).unwrap_or(0),
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &committed,
+        );
+      }
+    } else {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      self.gin_discard();
+      self.clear_pending_routine();
+      self.notify_buf.rollback();
+    }
+    self.release_xact_advisory().await;
+    self.txn_start = None;
+    self.txn_state = TransactionStatus::Idle;
+    Ok(())
+  }
+
+  async fn parse(
+    &mut self,
+    name: &str,
+    sql: &str,
+    param_oid_li: &[Oid],
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+    }
+    self.sync_plugin_scope();
+    let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
+    let param_oid_li = raw_oid_li.as_slice();
+    let stripped = strip_comment(sql);
+    let text = stripped.trim().trim_end_matches(';').trim();
+    self
+      .engine
+      .sync_catalog_if_dirty_budget(timeout)
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.catalog_epoch();
+    if let Some(entry) = self.lookup_plan_cache(epoch, text) {
+      let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
+      let cached_plan = Some(CachedPlan {
+        epoch,
+        role_id: self.auth.role_id,
+        bypass_rls: self.bypass_rls,
+        plan: Rc::clone(&entry.plan),
+      });
+      if let Some(slot) = self.prepared.get_mut(name) {
+        slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
+        slot.can_fast_exec = entry.can_fast_exec;
+        slot.param_oid_li = merged_param_oid_li;
+        slot.col_name_li = Rc::clone(&entry.col_name_li);
+        slot.col_ty_li = Rc::clone(&entry.col_ty_li);
+        slot.cached_plan = cached_plan;
+      } else {
+        self.prepared.insert(
+          name.to_owned(),
+          Prepared {
+            trimmed_sql: Rc::clone(&entry.trimmed_sql),
+            can_fast_exec: entry.can_fast_exec,
+            param_oid_li: merged_param_oid_li,
+            col_name_li: Rc::clone(&entry.col_name_li),
+            col_ty_li: Rc::clone(&entry.col_ty_li),
+            cached_plan,
+          },
+        );
+      }
+      return Ok(());
+    }
+
+    let is_query_or_dml = if text.is_empty() {
+      false
+    } else {
+      let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      parsed.stmt_li.first().is_some_and(|&stmt_id| {
+        matches!(
+          parsed.stmt(stmt_id),
+          Stmt::Select(_)
+            | Stmt::Insert(_)
+            | Stmt::Update(_)
+            | Stmt::Delete(_)
+            | Stmt::Merge(_)
+            | Stmt::Copy(_)
+        )
+      })
+    };
+    let catalog = self.catalog_snapshot(timeout).await?;
+    if let Some((inferred_param_li, col_name_li, col_ty_li)) =
+      self.cte_dml_describe(&catalog, text).await?
+    {
+      let slot = Prepared {
+        trimmed_sql: Rc::from(text),
+        can_fast_exec: false,
+        param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
+        col_name_li,
+        col_ty_li,
+        cached_plan: None,
+      };
+      if let Some(existing) = self.prepared.get_mut(name) {
+        *existing = slot;
+      } else {
+        self.prepared.insert(name.to_owned(), slot);
+      }
+      return Ok(());
+    }
+    let epoch = self.engine.catalog_epoch();
+    let (trimmed_sql, col_name_li, col_ty_li, inferred_param_li, can_fast_exec, cached_plan) =
+      match self.bind_cached(&catalog, text) {
+        Ok(entry) => {
+          let cached = Some(CachedPlan {
+            epoch,
+            role_id: self.auth.role_id,
+            bypass_rls: self.bypass_rls,
+            plan: Rc::clone(&entry.plan),
+          });
+          (
+            Rc::clone(&entry.trimmed_sql),
+            Rc::clone(&entry.col_name_li),
+            Rc::clone(&entry.col_ty_li),
+            Rc::clone(&entry.inferred_param_li),
+            entry.can_fast_exec,
+            cached,
+          )
+        }
+        Err(diag) if is_query_or_dml => return Err(diag),
+        Err(_) => (
+          Rc::from(text),
+          Rc::new(Vec::new()),
+          Rc::new(Vec::new()),
+          Rc::new(Vec::new()),
+          false,
+          None,
+        ),
+      };
+    let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
+    if let Some(slot) = self.prepared.get_mut(name) {
+      slot.trimmed_sql = trimmed_sql;
+      slot.can_fast_exec = can_fast_exec;
+      slot.param_oid_li = merged_param_oid_li;
+      slot.col_name_li = col_name_li;
+      slot.col_ty_li = col_ty_li;
+      slot.cached_plan = cached_plan;
+    } else {
+      self.prepared.insert(
+        name.to_owned(),
+        Prepared {
+          trimmed_sql,
+          can_fast_exec,
+          param_oid_li: merged_param_oid_li,
+          col_name_li,
+          col_ty_li,
+          cached_plan,
+        },
+      );
+    }
+    Ok(())
+  }
+
+  async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
+    let BindReq {
+      portal,
+      stmt,
+      param_format_li,
+      param_val_li,
+      result_format_li,
+    } = req;
+    self.sync_plugin_scope();
+    if !self.prepared.contains_key(stmt) {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "unknown statement",
+      ));
+    }
+    let parsed_param_fmt = expand_format_code_li(param_format_li, param_val_li.len())?;
+    let col_cnt = self.prepared.get(stmt).map_or(0, |p| p.col_ty_li.len());
+    let parsed_result_fmt = expand_format_code_li(result_format_li, col_cnt)?;
+    let param_val_li = param_val_li
+      .iter()
+      .map(|value| value.map(<[u8]>::to_vec))
+      .collect();
+    self.portal.insert(
+      portal.to_owned(),
+      Portal {
+        stmt: stmt.to_owned(),
+        param_format_li: parsed_param_fmt,
+        param_val_li,
+        result_format_li: parsed_result_fmt,
+        row_off: 0,
+        cache: None,
+      },
+    );
+    Ok(())
+  }
+
+  async fn describe_stmt<'s>(&'s self, stmt: &str) -> PgResult<StmtDescription<'s>> {
+    let prepared = self
+      .prepared
+      .get(stmt)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+    let col_li = prepared
+      .col_name_li
+      .iter()
+      .zip(prepared.col_ty_li.iter())
+      .map(|(name, ty)| FieldDescription::new(name, *ty, FormatCode::Text))
+      .collect();
+    Ok(StmtDescription {
+      param_oid_li: prepared
+        .param_oid_li
+        .iter()
+        .copied()
+        .map(Oid::new)
+        .collect(),
+      field_li: col_li,
+    })
+  }
+
+  async fn describe_portal<'s>(&'s self, portal: &str) -> PgResult<Vec<FieldDescription<'s>>> {
+    let bound = self
+      .portal
+      .get(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    let prepared = self
+      .prepared
+      .get(&bound.stmt)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+    Ok(
+      prepared
+        .col_name_li
+        .iter()
+        .zip(prepared.col_ty_li.iter())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+          let fmt = bound
+            .result_format_li
+            .get(i)
+            .copied()
+            .unwrap_or(FormatCode::Text);
+          FieldDescription::new(name, *ty, fmt)
+        })
+        .collect(),
+    )
+  }
+
+  async fn execute_portal<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    Box::pin(async move {
+      let metric = Rc::clone(&self.metric);
+      let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      let sql_text = self.portal_sql_text(portal);
+      if let Err(diag) = self
+        .begin_execution(session_pid, sql_text.as_ref(), timeout)
+        .await
+      {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(diag);
+      }
+      if abort.is_aborted() {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(self.remote_cancel_diag());
+      }
+      let result = Box::pin(self.execute_portal_inner(portal, max_row, timeout, abort)).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
+    })
+    .await
+  }
+
+  async fn copy_in_data(
+    &mut self,
+    data: &[u8],
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      self.copy_in_state = None;
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
+    }
+    let Some(state) = self.copy_in_state.as_mut() else {
+      return Err(pg_error(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        "COPY data outside COPY FROM STDIN",
+      ));
+    };
+    state.buf.extend_from_slice(data);
+    Ok(())
+  }
+
+  async fn next_copy_out(
+    &mut self,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Option<Vec<u8>>> {
+    if abort.is_aborted() {
+      self.active_copy_out.clear();
+      self.copy_out_off = 0;
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
+    }
+    let Some(chunk) = self.active_copy_out.get_mut(self.copy_out_off) else {
+      return Ok(None);
+    };
+    self.copy_out_off = self.copy_out_off.saturating_add(1);
+    Ok(Some(take(chunk)))
+  }
+
+  async fn wait_notification(&mut self, abort: &AbortToken) {
+    let wake = Rc::clone(&self.notify_wake);
+    let _ = select(wake.notified(), abort.aborted()).await;
+  }
+
+  async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
+    Box::pin(async move {
+      let Some(state) = self.copy_in_state.take() else {
+        return Err(pg_error(
+          SQLSTATE_PROTOCOL_VIOLATION,
+          "COPY FROM STDIN is not active",
+        ));
+      };
+      let binary = state.payload.binary;
+      let row_li = if binary {
+        decode_copy_binary(&state.buf, state.payload.col_cnt)?
+      } else {
+        decode_copy_text(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
+      };
+      self
+        .insert_copy_row_li(&state.payload.insert_sql, binary, &row_li, timeout, abort)
+        .await
+    })
+    .await
+  }
+
+  async fn copy_in_abort(&mut self) -> PgResult<()> {
+    self.copy_in_state = None;
+    if self.txn_state == TransactionStatus::InTransaction {
+      self.mark_failed().await?;
+    } else {
+      self.exec_rollback().await?;
+    }
+    Ok(())
+  }
+
+  fn take_notification_li(&mut self) -> Vec<NotificationItem> {
+    self
+      .engine
+      .tier2
+      .take_pending(self.tier2_id)
+      .into_iter()
+      .map(|(pid, channel, payload)| NotificationItem {
+        process_id: i32::try_from(pid).unwrap_or(i32::MAX),
+        channel,
+        payload,
+      })
+      .collect()
+  }
+
+  fn has_listen(&self) -> bool {
+    self.engine.tier2.is_listening(self.tier2_id)
+  }
+
+  fn set_backend_pid(&mut self, pid: u32) {
+    let old_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.backend_pid = pid;
+    let new_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    let Some(cancel) = self.cancel.as_mut() else {
+      return;
+    };
+    let activity = SessionActivity {
+      tenant_id: self.auth.tenant_id,
+      db_id: self.auth.db_id,
+      datid: u32::try_from(self.auth.db_id.get()).unwrap_or(u32::MAX),
+      datname: self.auth.db_name.to_string(),
+      usename: self.auth.role_name.to_string(),
+      usesysid: u32::try_from(self.auth.role_id.get()).unwrap_or(u32::MAX),
+      application_name: String::new(),
+      backend_start: now_us() / 1_000_000,
+      query: String::new(),
+      state: String::from("idle"),
+    };
+    cancel.rebind(&self.engine, old_pid, new_pid, activity);
+  }
+
+  async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
+    self.prepared.remove(stmt);
+    self.portal.retain(|_, portal| portal.stmt != stmt);
+    Ok(())
+  }
+
+  async fn close_portal(&mut self, portal: &str) -> PgResult<()> {
+    self.portal.remove(portal);
+    Ok(())
+  }
+
+  async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
+    self.apply_guc(key, val, false).await
+  }
+
+  fn get_guc(&self, key: &str) -> Option<Cow<'_, str>> {
+    let key = key.to_ascii_lowercase();
+    if let Some(val) = self.guc.get(&key) {
+      return Some(Cow::Borrowed(val.as_str()));
+    }
+    if let Some(val) = self.engine.plugin_reg.borrow().get_guc(&key) {
+      return Some(Cow::Owned(val.to_owned()));
+    }
+    Some(Cow::Owned(self.default_guc(&key)))
+  }
+
+  fn timeout_cfg(&self) -> TimeoutCfg {
+    self.session_timeout
+  }
+
+  async fn abort_and_rollback(&mut self) -> PgResult<()> {
+    self.portal.clear();
+    self.reset_output();
+    if let Some(txn_rc) = self.txn.take() {
+      let _ = txn_rc.lock().await.rollback().await;
+    }
+    self.release_xact_advisory().await;
+    // Rolled-back writes must never reach a later statement's GIN commit.
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.notify_buf.rollback();
+    self.txn_start = None;
+    self.txn_state = TransactionStatus::Idle;
+    Ok(())
+  }
+
+  async fn mark_failed(&mut self) -> PgResult<()> {
+    self.portal.clear();
+    self.reset_output();
+    self.abort_statement().await
+  }
+
+  fn guc_delta(&self) -> GucDelta {
+    GucDelta {
+      setting_li: self
+        .guc
+        .iter()
+        .map(|(key, val)| GucSetting {
+          key: LocalHipStr::from(key.clone()),
+          val: LocalHipStr::from(val.clone()),
+        })
+        .collect(),
+    }
+  }
+
+  async fn restore_guc_delta(&mut self, delta: &GucDelta) -> PgResult<()> {
+    for setting in &delta.setting_li {
+      self
+        .set_guc(setting.key.as_str(), setting.val.as_str())
+        .await?;
+    }
+    self.epoch = self.epoch.saturating_add(1);
+    Ok(())
+  }
+}

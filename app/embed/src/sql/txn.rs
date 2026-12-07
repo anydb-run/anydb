@@ -1,0 +1,587 @@
+//! Transaction lifecycle, savepoints and routine staging.
+
+use super::{prelude::*, *};
+
+impl EmbedSqlSession {
+  pub(super) async fn release_xact_advisory(&self) {
+    let _ = self
+      .engine
+      .advisory
+      .release_xact(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
+      .await;
+  }
+
+  /// Backend process id exposed to `pg_backend_pid` and advisory locks.
+  pub(super) fn backend_pid(&self) -> i32 {
+    if self.backend_pid != 0 {
+      return i32::try_from(self.backend_pid).unwrap_or(i32::MAX).max(1);
+    }
+    i32::try_from(embedded_pid(self.engine.node_id, self.tier2_id))
+      .unwrap_or(i32::MAX)
+      .max(1)
+  }
+
+  /// Advisory lock session identifier matching [`Self::backend_pid`].
+  pub(super) fn advisory_session(&self) -> u64 {
+    u64::try_from(self.backend_pid()).unwrap_or(0)
+  }
+
+  /// Cancel token of this session, used to interrupt executor waits.
+  pub(super) fn cancel_token(&self) -> Option<AbortToken> {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.session_cancel_token(pid)
+  }
+
+  /// Consumes one delivered cancel and installs a fresh source for later ones.
+  pub(super) fn rearm_session_cancel(&mut self) {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    if let Some(cancel) = self.cancel.as_mut() {
+      cancel.take_cancelled(&self.engine, pid);
+    }
+  }
+
+  /// Whether `sql` observes cluster state that the cached view must refresh.
+  pub(super) fn needs_cluster_view(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    lower.contains("pg_stat_activity")
+      || lower.contains("pg_stat_replication")
+      || lower.contains("pg_cancel_backend")
+      || lower.contains("pg_terminate_backend")
+  }
+
+  /// SQL text of one portal, used for the `pg_stat_activity` query column.
+  pub(super) fn portal_sql_text(&self, portal: &str) -> Rc<str> {
+    self
+      .portal
+      .get(portal)
+      .and_then(|bound| self.prepared.get(&bound.stmt))
+      .map_or_else(|| Rc::from(""), |prepared| Rc::clone(&prepared.trimmed_sql))
+  }
+
+  /// Diagnostic for a remote cancel or administrator terminate.
+  pub(super) fn remote_cancel_diag(&self) -> Box<PgDiag> {
+    if self.is_terminated() {
+      Box::new(PgDiag::new(
+        SQLSTATE_ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command",
+      ))
+    } else {
+      Box::new(PgDiag::new(SQLSTATE_QUERY_CANCELED, "canceling statement"))
+    }
+  }
+
+  /// Marks the backend active and applies the per-statement cluster hooks.
+  ///
+  /// Both simple and extended query execution go through this path, so
+  /// `pg_stat_activity`, advisory renewal and cancel delivery observe the same
+  /// state transitions.
+  pub(super) async fn begin_execution(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let remote_cancel = self
+      .cancel
+      .as_mut()
+      .is_some_and(|cancel| cancel.take_cancelled(&self.engine, session_pid));
+    if remote_cancel || self.is_terminated() {
+      return Err(self.remote_cancel_diag());
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(pg_error(kind.sqlstate(), kind.message()));
+    }
+    self.engine.mark_session(session_pid, "active", sql);
+    if let Some(application_name) = self.guc.get("application_name") {
+      self
+        .engine
+        .set_session_application(session_pid, application_name);
+    }
+    if Self::needs_cluster_view(sql) {
+      let _ = self.engine.refresh_cluster_view(budget).await;
+    }
+    if self.engine.advisory.held_cnt() > 0 {
+      let _ = self.engine.advisory.renew_all(budget).await;
+    }
+    Ok(())
+  }
+
+  /// Flushes staged cluster work and returns the backend to `idle`.
+  ///
+  /// Called on both the success and error paths so an early failure never
+  /// strands the session as `active` in `pg_stat_activity`.
+  pub(super) async fn finish_execution(
+    engine: &EngineCtx,
+    session_pid: u32,
+    budget: TimeoutBudget,
+  ) {
+    if !engine.signal_li.borrow().is_empty() {
+      let _ = engine.flush_cancel_signal_li(budget).await;
+    }
+    engine.mark_session(session_pid, "idle", "");
+  }
+
+  /// Commits one transaction while publishing its GIN in-flight window.
+  ///
+  /// The registration is armed before `commit().await` and outlives the KV
+  /// durability point, so a concurrent snapshot reader never sees committed
+  /// rows while the index update is still pending. The commit then yields once
+  /// so such a reader can evaluate residual predicates against the durable row
+  /// set, and the registration is released only after the staged mutations
+  /// reach `gin_map`.
+  pub(super) async fn commit_txn(
+    &mut self,
+    txn_rc: Rc<Mutex<SqlTxn>>,
+    budget: TimeoutBudget,
+  ) -> PgResult<TxnOutcome> {
+    let mut txn = txn_rc.lock().await;
+    let guard = self.gin_commit_guard(&txn);
+    let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
+    let start_ts = txn.start_ts();
+    for (seq, notification) in self.notify_buf.pending_li().enumerate() {
+      let key = notify_log_key(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        start_ts,
+        u64::try_from(seq).unwrap_or(0),
+      );
+      let sender = NotifySender {
+        node_id: self.engine.node_id,
+        core_id: u32::try_from(self.engine.core_id.get()).unwrap_or(u32::MAX),
+        pid,
+      };
+      if let Err(err) = txn.put(&key, &encode_notification_tagged(sender, notification)) {
+        let _ = txn.rollback().await;
+        if let Some(guard) = guard {
+          guard.abort();
+        }
+        return Err(store_error_diag(err));
+      }
+    }
+    let commit_res = txn.commit().await;
+    drop(txn);
+    let outcome = match commit_res {
+      Ok(outcome) => outcome,
+      Err(err) => {
+        if let Some(guard) = guard {
+          guard.abort();
+        }
+        return Err(store_error_diag(err));
+      }
+    };
+    if guard.is_some() {
+      // Hand the core to concurrent readers before the index catches up.
+      yield_now().await;
+    }
+    Box::pin(self.gin_commit(guard, outcome.commit_ts, budget)).await;
+    self.flush_pending_routine_li(budget).await?;
+    Ok(outcome)
+  }
+
+  /// Opens the transaction that owns a staged routine definition.
+  pub(super) async fn begin_routine_stage(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    if self.txn.is_none() {
+      let txn = self
+        .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+        .await?;
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+    }
+    Ok(())
+  }
+
+  /// Persists and registers every routine staged by the committing transaction.
+  pub(super) async fn flush_pending_routine_li(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    if self.pending_routine_li.is_empty() {
+      self.routine_savepoint_li.clear();
+      return Ok(());
+    }
+    let pending_li = take(&mut self.pending_routine_li);
+    self.routine_savepoint_li.clear();
+    for item in pending_li {
+      // A function persisted by another node keeps its catalog identity so
+      // `OR REPLACE` updates that row instead of allocating a duplicate.
+      if let Some(object_id) = item.live_object_id {
+        self.engine.tier2.record_routine_meta(
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &item.sig_text,
+          item.schema_id,
+          object_id,
+        );
+      }
+      ddl::persist_routine_obj(&self.engine, &self.auth, &item.sig_text, &item.text, budget)
+        .await?;
+      self
+        .engine
+        .tier2
+        .register_function_sig(self.auth.tenant_id, self.auth.db_id, &item.text, true)
+        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+    }
+    self.engine.bump_catalog_epoch();
+    self.cached_catalog = None;
+    Ok(())
+  }
+
+  /// Drops routine definitions staged by a rolled-back transaction.
+  pub(super) fn clear_pending_routine(&mut self) {
+    self.pending_routine_li.clear();
+    self.routine_savepoint_li.clear();
+  }
+
+  /// Arms an in-flight registration when a GIN mutation is staged.
+  pub(super) fn gin_commit_guard(&self, txn: &SqlTxn) -> Option<GinInflightGuard> {
+    (!self.gin_pending.borrow().is_empty())
+      .then(|| self.engine.tier2.gin_inflight_begin(txn.start_ts()))
+  }
+
+  /// Applies staged GIN mutations in an independent system transaction and
+  /// releases their in-flight registration.
+  ///
+  /// The staged buffer is drained on every successful data commit so savepoint
+  /// records never leak into the next transaction, even without GIN mutations.
+  /// Until the auxiliary transaction commits, the in-flight guard keeps
+  /// residual elision disabled.
+  pub(super) async fn gin_commit(
+    &self,
+    guard: Option<GinInflightGuard>,
+    commit_ts: u64,
+    budget: TimeoutBudget,
+  ) {
+    let op_li = self.gin_pending.borrow_mut().take();
+    let Some(guard) = guard else {
+      return;
+    };
+    if !op_li.is_empty() && Box::pin(self.apply_gin_op_li(op_li, budget)).await.is_err() {
+      // A partial apply leaves the index inconsistent; dropping the unresolved
+      // guard marks the core stale and keeps residual elision disabled.
+      return;
+    }
+    guard.finish(commit_ts);
+  }
+
+  /// Writes one batch of GIN mutations through a dedicated transaction.
+  pub(super) async fn apply_gin_op_li(
+    &self,
+    op_li: Vec<GinOp>,
+    budget: TimeoutBudget,
+  ) -> Result<(), String> {
+    let mut txn = self
+      .engine
+      .begin_aux_txn(budget)
+      .await
+      .map_err(|err| err.to_string())?;
+    let ctx = GinWriteCtx {
+      tenant_id: self.auth.tenant_id,
+      db_id: self.auth.db_id,
+      now_ms: util::unix_now_ms(),
+      budget,
+    };
+    {
+      let mut store = TiKvGinStore::new(&mut txn);
+      let alloc = GinDocAllocator::new(&self.engine.auto_id);
+      self
+        .engine
+        .tier2
+        .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+        .await?;
+    }
+    txn.commit().await.map_err(|err| err.to_string())?;
+    Ok(())
+  }
+
+  /// Drops staged GIN mutations after a rollback or statement failure.
+  pub(super) fn gin_discard(&self) {
+    self.gin_pending.borrow_mut().clear();
+  }
+
+  /// Starts or keeps the transaction of an explicit `BEGIN` block.
+  pub(super) async fn exec_begin(&mut self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
+    if self.txn.is_none() {
+      let txn_start = Instant::now();
+      let anchored = TimeoutBudget::new(
+        budget.stmt_deadline,
+        deadline(self.effective_timeout().transaction_ms, txn_start),
+        budget.lock_deadline,
+      );
+      let effective_budget = stricter(anchored, self.budget_at(txn_start));
+      let isolation = if contains_ci(text, "ISOLATION") {
+        isolation_of(text)
+      } else {
+        self
+          .default_isolation
+          .unwrap_or(IsolationLevel::ReadCommitted)
+      };
+      let txn = self.begin_txn_with(effective_budget, isolation).await?;
+      self.txn_start = Some(txn_start);
+      self.txn = Some(Rc::new(Mutex::new(txn)));
+      // A nested `BEGIN` is a no-op in PostgreSQL and must keep savepoints.
+      self.plugin_savepoint_li.clear();
+      self.routine_savepoint_li.clear();
+    }
+    self.ensure_plugin_txn();
+    self.txn_state = TransactionStatus::InTransaction;
+    self.out_tag = String::from("BEGIN");
+    Ok(())
+  }
+
+  pub(super) async fn exec_savepoint(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "SAVEPOINT")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .savepoint(name)
+      .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().savepoint(name);
+    self
+      .notify_buf
+      .savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    self
+      .guc_savepoint_li
+      .push((name.to_owned(), self.local_guc_undo_li.len()));
+    self.ensure_plugin_txn();
+    let (delta_mark, db_mark) = self
+      .plugin_txn
+      .as_ref()
+      .map_or((0, 0), |state| state.borrow().mark());
+    self
+      .plugin_savepoint_li
+      .push((name.to_owned(), delta_mark, db_mark));
+    self
+      .routine_savepoint_li
+      .push((name.to_owned(), self.pending_routine_li.len()));
+    self.out_tag = String::from("SAVEPOINT");
+    Ok(())
+  }
+
+  pub(super) async fn exec_release(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "RELEASE")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("RELEASE SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .release_savepoint(name)
+      .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().release(name);
+    self
+      .notify_buf
+      .release_savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    if let Some(pos) = self
+      .guc_savepoint_li
+      .iter()
+      .rposition(|(saved, _)| saved == name)
+    {
+      self.guc_savepoint_li.remove(pos);
+    }
+    if let Some(pos) = self
+      .plugin_savepoint_li
+      .iter()
+      .rposition(|(saved, ..)| saved == name)
+    {
+      self.plugin_savepoint_li.remove(pos);
+    }
+    if let Some(pos) = self
+      .routine_savepoint_li
+      .iter()
+      .rposition(|(saved, _)| saved == name)
+    {
+      self.routine_savepoint_li.remove(pos);
+    }
+    self.out_tag = String::from("RELEASE");
+    Ok(())
+  }
+
+  pub(super) async fn exec_rollback_to(&mut self, text: &str) -> PgResult<()> {
+    let name = savepoint_name(text, "ROLLBACK TO")?;
+    let Some(txn_rc) = self.txn.as_ref() else {
+      return Err(no_txn_diag("ROLLBACK TO SAVEPOINT"));
+    };
+    txn_rc
+      .lock()
+      .await
+      .rollback_to_savepoint(name)
+      .await
+      .map_err(store_error_diag)?;
+    self.gin_pending.borrow_mut().rollback_to(name);
+    self
+      .notify_buf
+      .rollback_to_savepoint(name)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    self.rollback_local_guc_to(name);
+    if let Some(pos) = self
+      .routine_savepoint_li
+      .iter()
+      .rposition(|(saved, _)| saved == name)
+    {
+      let (_, pending_mark) = self.routine_savepoint_li[pos];
+      self.pending_routine_li.truncate(pending_mark);
+      self.routine_savepoint_li.truncate(pos + 1);
+    }
+    let mark = self
+      .plugin_savepoint_li
+      .iter()
+      .rposition(|(saved, ..)| saved == name);
+    if let Some(pos) = mark {
+      let (_, delta_mark, db_mark) = self.plugin_savepoint_li[pos];
+      self
+        .rollback_plugin_to(delta_mark, db_mark, TimeoutBudget::empty())
+        .await;
+      // PostgreSQL discards every savepoint established after the target, so
+      // stale child marks must not survive a nested `ROLLBACK TO`.
+      self.plugin_savepoint_li.truncate(pos + 1);
+    }
+    self.txn_state = TransactionStatus::InTransaction;
+    self.out_tag = String::from("ROLLBACK");
+    Ok(())
+  }
+
+  pub(super) async fn exec_commit(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    self.txn_start = None;
+    // Non-holdable cursors close when their transaction ends.
+    self.cursor.clear();
+    if self.txn_state == TransactionStatus::FailedTransaction {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      // Transaction-level advisory locks are released only after the rollback
+      // completed, so a waiter never observes the lock before the abort.
+      self.release_xact_advisory().await;
+      self.gin_discard();
+      self.clear_pending_routine();
+      self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.finish_plugin_txn(false, budget).await;
+      self.txn_read_only = false;
+      self.txn_state = TransactionStatus::Idle;
+      self.out_tag = String::from("ROLLBACK");
+      return Ok(());
+    }
+    if let Some(txn_rc) = self.txn.take()
+      && let Err(err) = self.commit_txn(txn_rc, budget).await
+    {
+      self.release_xact_advisory().await;
+      self.gin_discard();
+      self.clear_pending_routine();
+      self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.finish_plugin_txn(false, budget).await;
+      self.txn_read_only = false;
+      self.txn_state = TransactionStatus::Idle;
+      return Err(err);
+    }
+    // The commit is durable before the transaction-level locks disappear, so
+    // a waiter that acquires them observes this transaction's writes.
+    self.release_xact_advisory().await;
+    self.finish_plugin_txn(true, budget).await;
+    self.restore_local_guc();
+    self.txn_read_only = false;
+    let committed = self.notify_buf.commit();
+    self.engine.tier2.deliver_from(
+      u32::try_from(self.backend_pid()).unwrap_or(0),
+      self.auth.tenant_id,
+      self.auth.db_id,
+      &committed,
+    );
+    self.txn_state = TransactionStatus::Idle;
+    self.out_tag = String::from("COMMIT");
+    Ok(())
+  }
+
+  pub(super) async fn exec_rollback(&mut self) -> PgResult<()> {
+    self.txn_start = None;
+    // Non-holdable cursors close when their transaction ends.
+    self.cursor.clear();
+    let rollback_err = if let Some(txn_rc) = self.txn.take() {
+      txn_rc.lock().await.rollback().await.err()
+    } else {
+      None
+    };
+    // Release only after the rollback settled, so an aborted transaction never
+    // drops its locks before its writes are discarded.
+    self.release_xact_advisory().await;
+    // A failed rollback must not leave staged mutations or session state for
+    // the next statement, so reset everything before reporting the error.
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.notify_buf.rollback();
+    self.restore_local_guc();
+    self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
+    self.txn_read_only = false;
+    self.txn_state = TransactionStatus::Idle;
+    self.out_tag = String::from("ROLLBACK");
+    if let Some(err) = rollback_err {
+      return Err(store_diag(err));
+    }
+    Ok(())
+  }
+
+  pub(super) async fn abort_statement(&mut self) -> PgResult<()> {
+    // A cancel delivered mid-statement has been consumed; arm a fresh source
+    // so a later statement is not immediately cancelled again.
+    self.rearm_session_cancel();
+    let explicit = self.txn_state == TransactionStatus::InTransaction
+      || self.txn_state == TransactionStatus::FailedTransaction;
+    if explicit {
+      self.txn_state = TransactionStatus::FailedTransaction;
+    } else {
+      if let Some(txn_rc) = self.txn.take() {
+        let _ = txn_rc.lock().await.rollback().await;
+      }
+      // Releasing after the rollback keeps an aborted statement from exposing
+      // its transaction-level locks before its writes are gone.
+      self.release_xact_advisory().await;
+      self.gin_discard();
+      self.clear_pending_routine();
+      self.notify_buf.rollback();
+      self.txn_start = None;
+      self.txn_state = TransactionStatus::Idle;
+    }
+    Ok(())
+  }
+
+  pub(super) async fn begin_txn_with(
+    &self,
+    budget: TimeoutBudget,
+    isolation: IsolationLevel,
+  ) -> PgResult<SqlTxn> {
+    self.begin_txn_with_snapshot(budget, isolation, None).await
+  }
+
+  pub(super) async fn begin_txn_with_snapshot(
+    &self,
+    budget: TimeoutBudget,
+    isolation: IsolationLevel,
+    snapshot_ts: Option<u64>,
+  ) -> PgResult<SqlTxn> {
+    let mut cfg = SqlTxnCfg::new()
+      .with_budget(budget)
+      .with_lock_wait_ms(self.effective_timeout().lock_ms)
+      .with_isolation(isolation)
+      .with_rc_check_ts(self.engine.enable_rc_check_ts);
+    if let Some(ts) = snapshot_ts {
+      cfg = cfg.with_snapshot_ts(ts);
+    }
+    match &self.engine.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
+        .await
+        .map_err(store_diag),
+      None => SqlTxn::begin_mock(
+        self.engine.cluster.clone(),
+        self.engine.keyspace.clone(),
+        cfg,
+      )
+      .await
+      .map_err(store_diag),
+    }
+  }
+}

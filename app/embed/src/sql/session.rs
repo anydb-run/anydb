@@ -1,0 +1,420 @@
+//! Session construction, timeouts and catalog snapshots.
+
+use super::{prelude::*, *};
+
+impl EmbedSqlSession {
+  /// Opens a session for one authenticated login.
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
+    let defer_autoid = engine.on_conflict_defer_autoid;
+    let metric = Rc::clone(&engine.metric);
+    let usage_sink = engine.usage_sink.borrow().clone();
+    let tier2_id = engine.tier2.new_session();
+    let notify_wake = engine.tier2.wake_handle(tier2_id);
+    let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
+    let bypass_rls = auth.is_superuser;
+    let session_pid = embedded_pid(engine.node_id, tier2_id);
+    let activity = SessionActivity {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      datid: u32::try_from(auth.db_id.get()).unwrap_or(u32::MAX),
+      datname: auth.db_name.to_string(),
+      usename: auth.role_name.to_string(),
+      usesysid: u32::try_from(auth.role_id.get()).unwrap_or(u32::MAX),
+      application_name: String::new(),
+      backend_start: now_us() / 1_000_000,
+      query: String::new(),
+      state: String::from("idle"),
+    };
+    let cancel = Some(SessionCancel::register(&engine, session_pid, activity));
+    Self {
+      engine,
+      auth,
+      bypass_rls,
+      session_timeout: TimeoutCfg::default(),
+      txn: None,
+      txn_start: None,
+      txn_state: TransactionStatus::Idle,
+      guc: HashMap::new(),
+      prepared: HashMap::new(),
+      portal: HashMap::new(),
+      cursor: HashMap::new(),
+      epoch: 1,
+      cached_epoch: 0,
+      cached_catalog: None,
+      plan_cache_epoch: 0,
+      plan_cache,
+      plan_key_buf: String::with_capacity(256),
+      col_name_li: Vec::new(),
+      col_ty_li: Vec::new(),
+      col_fmt_li: Vec::new(),
+      out_row_li: Vec::new(),
+      out_flat_buf: Vec::new(),
+      out_flat_span_li: Vec::new(),
+      out_flat_row_cnt: 0,
+      out_flat_col_cnt: 0,
+      out_tag: String::new(),
+      out_copy: None,
+      out_copy_in: None,
+      active_copy_out: Vec::new(),
+      copy_out_off: 0,
+      copy_in_state: None,
+      out_suspended: false,
+      multi_out: Vec::new(),
+      usage_sink,
+      usage: UsageAccumulator::new(),
+      window_start_ms: util::unix_now_ms(),
+      auto_id_fetch_cnt: 0,
+      defer_autoid,
+      metric,
+      tier2_id,
+      notify_wake,
+      backend_pid: 0,
+      cancel,
+      notify_buf: NotifyBuffer::new(),
+      gin_pending: Rc::new(RefCell::new(GinPending::default())),
+      local_guc_undo_li: Vec::new(),
+      guc_savepoint_li: Vec::new(),
+      plugin_txn: None,
+      plugin_savepoint_li: Vec::new(),
+      pending_routine_li: Vec::new(),
+      routine_savepoint_li: Vec::new(),
+      txn_read_only: false,
+      default_isolation: None,
+      simple_batch_budget: TimeoutBudget::empty(),
+    }
+  }
+
+  /// Overrides the row-level security bypass privilege resolved at login.
+  ///
+  /// The direct constructor derives it from the superuser flag, which matches
+  /// a seeded superuser; the wire server always passes the explicit catalog
+  /// privilege so a non-superuser role with `BYPASSRLS` keeps its exemption.
+  #[must_use]
+  pub fn with_bypass_rls(mut self, bypass_rls: bool) -> Self {
+    self.bypass_rls = bypass_rls;
+    self
+  }
+
+  /// Applies one undo entry recorded by `SET LOCAL`.
+  pub(super) fn apply_local_undo(&mut self, item: LocalGucUndo) {
+    match item {
+      LocalGucUndo::Guc { key, old } => match old {
+        Some(value) => {
+          self.guc.insert(key, value);
+        }
+        None => {
+          self.guc.remove(&key);
+        }
+      },
+      LocalGucUndo::Timeout(old) => self.session_timeout = old,
+      LocalGucUndo::DeferAutoId(old) => self.defer_autoid = old,
+    }
+  }
+
+  /// Restores every `SET LOCAL` change at transaction end.
+  pub(super) fn restore_local_guc(&mut self) {
+    while let Some(item) = self.local_guc_undo_li.pop() {
+      self.apply_local_undo(item);
+    }
+    self.guc_savepoint_li.clear();
+  }
+
+  /// Rolls back `SET LOCAL` changes made inside the named savepoint.
+  pub(super) fn rollback_local_guc_to(&mut self, name: &str) {
+    let Some(mark) = self
+      .guc_savepoint_li
+      .iter()
+      .rev()
+      .find(|(saved, _)| saved == name)
+      .map(|(_, mark)| *mark)
+    else {
+      return;
+    };
+    while self.local_guc_undo_li.len() > mark {
+      if let Some(item) = self.local_guc_undo_li.pop() {
+        self.apply_local_undo(item);
+      }
+    }
+  }
+
+  /// Applies one GUC assignment, recording an undo entry for `SET LOCAL`.
+  pub(super) async fn apply_guc(&mut self, key: &str, val: &str, is_local: bool) -> PgResult<()> {
+    let key = key.to_ascii_lowercase();
+    if !is_local {
+      // A session-level SET supersedes an earlier SET LOCAL on the same key,
+      // so the transaction end must not revert it.
+      self
+        .local_guc_undo_li
+        .retain(|item| !matches!(item, LocalGucUndo::Guc { key: saved, .. } if saved == &key));
+    }
+    if is_timeout_guc(&key) {
+      if is_local {
+        self
+          .local_guc_undo_li
+          .push(LocalGucUndo::Timeout(self.session_timeout));
+      }
+      self.set_timeout_guc(&key, util::parse_duration_ms(val)?)?;
+    }
+    if key == ON_CONFLICT_DEFER_AUTOID {
+      if is_local {
+        self
+          .local_guc_undo_li
+          .push(LocalGucUndo::DeferAutoId(self.defer_autoid));
+      }
+      self.defer_autoid = parse_bool_text(val)?;
+    }
+    if is_local {
+      self.local_guc_undo_li.push(LocalGucUndo::Guc {
+        key: key.clone(),
+        old: self.guc.get(&key).cloned(),
+      });
+    }
+    // Session GUCs live only in this session's map. The core-shared registry
+    // is never mutated, so one tenant cannot observe another tenant's value.
+    if self.engine.plugin_host.native_abi_enabled()
+      && (key.contains('.') || self.engine.plugin_reg.borrow().get_guc(&key).is_some())
+    {
+      self.engine.plugin_host.sync_guc_to_abi(&key, val);
+    }
+    self.guc.insert(key, val.to_owned());
+    Ok(())
+  }
+
+  /// Routes one key through the partition directory of `table`.
+  pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
+    self
+      .engine
+      .tier2
+      .partition_for(self.auth.tenant_id, self.auth.db_id, table, key)
+  }
+
+  /// Evaluates the row-security policies of `table` for the session role.
+  pub fn rls_visible(
+    &self,
+    table: &str,
+    cmd: RlsCmd,
+    pred_li: &[(&str, bool)],
+  ) -> Option<Result<bool, String>> {
+    let table_id = self
+      .engine
+      .dir
+      .borrow()
+      .table(self.auth.tenant_id, self.auth.db_id, table)
+      .map(|embed| embed.meta.table_id.get())?;
+    Some(
+      self
+        .engine
+        .tier2
+        .rls_visible(table_id, self.auth.role_id, cmd, pred_li),
+    )
+  }
+
+  /// Authentication facts of the session.
+  #[inline]
+  pub const fn auth(&self) -> &SessionIdentity {
+    &self.auth
+  }
+
+  /// Durable auto-increment reservations issued by this session.
+  #[inline]
+  pub const fn auto_id_fetch_cnt(&self) -> u64 {
+    self.auto_id_fetch_cnt
+  }
+
+  /// Drains the billing slice accumulated since the previous call and reports
+  /// every non-zero delta through the worker sink.
+  pub fn take_usage(&mut self, node_id: u64) -> UsageSlice {
+    let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
+    let mut slice = UsageSlice::new(
+      EngineKind::Pg,
+      node_id,
+      self.auth.tenant_id,
+      self.auth.db_id,
+      self.auth.role_id,
+    );
+    slice.sql_cpu_us = delta.sql_cpu_us;
+    slice.tikv_cpu_us = delta.tikv_cpu_us;
+    slice.read_op_cnt = delta.processed_key_cnt;
+    slice.processed_byte_cnt = delta.processed_byte_cnt;
+    slice.write_byte_cnt = delta.write_byte_cnt;
+    slice.window_start_ms = self.window_start_ms;
+    if !slice.is_zero()
+      && let Some(sink) = &self.usage_sink
+    {
+      let _ = sink.record_slice(slice);
+    }
+    self.window_start_ms = util::unix_now_ms();
+    self.metric.record_usage_flush();
+    slice
+  }
+
+  /// Effective deadlines after the tenant, database, role and session layers.
+  #[must_use]
+  pub fn effective_timeout(&self) -> EffectiveTimeout {
+    EffectiveTimeout::resolve(
+      self.session_timeout,
+      self.auth.tenant_ceiling,
+      self.auth.db_ceiling,
+      self.auth.role_ceiling,
+    )
+  }
+
+  /// Budget from the effective policy, anchoring `transaction_timeout` at `BEGIN`.
+  ///
+  /// `lock_timeout` only counts while a statement is waiting on a lock, so it
+  /// stays `None` on the general statement budget and is armed around
+  /// `SqlTxn::lock_key_li` via [`SqlTxnCfg::with_lock_wait_ms`].
+  #[must_use]
+  pub fn budget_at(&self, now: Instant) -> TimeoutBudget {
+    let eff = self.effective_timeout();
+    let txn_anchor = self.txn_start.unwrap_or(now);
+    TimeoutBudget::new(
+      deadline(eff.statement_ms, now),
+      deadline(eff.transaction_ms, txn_anchor),
+      None,
+    )
+  }
+
+  pub(super) fn set_timeout_guc(&mut self, key: &str, ms: u64) -> PgResult<()> {
+    let kind = match key {
+      GUC_STMT => TimeoutKind::Statement,
+      GUC_TXN => TimeoutKind::Transaction,
+      GUC_LOCK => TimeoutKind::Lock,
+      GUC_IDLE_SESSION => TimeoutKind::IdleSession,
+      GUC_IDLE_TXN => TimeoutKind::IdleInTransaction,
+      _ => return Ok(()),
+    };
+    let parent = self.auth.tenant_ceiling.limit(kind);
+    TimeoutCeiling::validate_explicit_set(kind, ms, parent).map_err(|_| {
+      PgDiag::new(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "timeout exceeds tenant limit",
+      )
+    })?;
+    match kind {
+      TimeoutKind::Statement => self.session_timeout.statement_ms = ms,
+      TimeoutKind::Transaction => self.session_timeout.transaction_ms = ms,
+      TimeoutKind::Lock => self.session_timeout.lock_ms = ms,
+      TimeoutKind::IdleSession => self.session_timeout.idle_session_ms = ms,
+      TimeoutKind::IdleInTransaction => self.session_timeout.idle_in_txn_ms = ms,
+    }
+    Ok(())
+  }
+
+  pub(super) fn reset_guc(&mut self, key: &str) {
+    match key {
+      GUC_STMT => self.session_timeout.statement_ms = 0,
+      GUC_TXN => self.session_timeout.transaction_ms = 0,
+      GUC_LOCK => self.session_timeout.lock_ms = 0,
+      GUC_IDLE_SESSION => self.session_timeout.idle_session_ms = 0,
+      GUC_IDLE_TXN => self.session_timeout.idle_in_txn_ms = 0,
+      _ => {}
+    }
+    self.guc.remove(key);
+  }
+
+  pub(super) async fn catalog_snapshot(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> PgResult<Rc<EmbedCatalog>> {
+    self
+      .engine
+      .sync_catalog_if_dirty_budget(budget)
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.catalog_epoch();
+    if self.cached_epoch == epoch
+      && let Some(cached) = &self.cached_catalog
+    {
+      return Ok(Rc::clone(cached));
+    }
+    let tenant_id = self.auth.tenant_id;
+    let db_id = self.auth.db_id;
+    let database = self
+      .engine
+      .catalog
+      .get_database(tenant_id, db_id, budget)
+      .await
+      .map_err(store_diag)?
+      .unwrap_or_else(|| DatabaseMeta {
+        pg_oid: db_id.get() as u32,
+        db_id,
+        owner_role_id: self.auth.role_id,
+        name: LocalHipStr::from(self.auth.db_name.as_str()),
+        datlocale: LocalHipStr::from("C"),
+        datlocprovider: 'c',
+        encoding: 6,
+        collate: LocalHipStr::from("C"),
+        ctype: LocalHipStr::from("C"),
+        timeout_ceiling: self.auth.db_ceiling,
+        max_conn: 0,
+      });
+    let role_li = self
+      .engine
+      .catalog
+      .list_role_li(tenant_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let raw_member_li = self
+      .engine
+      .catalog
+      .list_role_member_li(tenant_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+    for role in &role_li {
+      role_name_by_id.insert(role.role_id, role.name.clone());
+    }
+    let role_member_li = raw_member_li
+      .into_iter()
+      .filter_map(|(member_id, grant_id, _)| {
+        let grant_name = role_name_by_id.get(&grant_id)?.clone();
+        let member_name = role_name_by_id.get(&member_id)?.clone();
+        Some((grant_name, member_name))
+      })
+      .collect();
+    let db_oid = database.pg_oid;
+    let db_name = database.name.to_string();
+    let mut built =
+      self
+        .engine
+        .build_catalog_snapshot(tenant_id, db_id, database, self.auth.role_id);
+    built.role_member_li = role_member_li;
+    built.role_li = role_li;
+    built.replication_slot_li = self
+      .engine
+      .repl_backend(tenant_id.get(), db_id.get())
+      .list_repl_slot_li()
+      .await
+      .map_err(store_diag)?
+      .into_iter()
+      .map(|slot| ReplicationSlotMeta {
+        name: slot.name,
+        plugin: slot.plugin,
+        slot_type: String::from("logical"),
+        datoid: db_oid,
+        database: Some(db_name.clone()),
+        temporary: slot.temporary,
+        active: slot.lease_owner != 0,
+        active_pid: None,
+        restart_lsn: slot.restart_lsn,
+        confirmed_flush_lsn: slot.confirmed_flush_lsn,
+        two_phase: slot.two_phase,
+        failover: slot.failover,
+        inactive_since: None,
+      })
+      .collect();
+    let built = Rc::new(built);
+    self.cached_epoch = epoch;
+    self.cached_catalog = Some(Rc::clone(&built));
+    Ok(built)
+  }
+
+  pub(super) fn flush_usage(&mut self) {
+    if self.usage_sink.is_none() {
+      return;
+    }
+    let _ = self.take_usage(u64::from(self.engine.node_id));
+  }
+}
