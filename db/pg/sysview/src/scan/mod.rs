@@ -1,0 +1,453 @@
+//! Streaming virtual system table scanner.
+//!
+//! [`VirtualSysTableScan`] resolves an OID or `(relnamespace, relname)`
+//! predicate to a single catalog point read before producing any row. Without
+//! such a predicate it walks scopes one object at a time, emitting bounded
+//! chunks, so memory stays constant while a schema with millions of tables is
+//! enumerated.
+
+use core::{
+  cell::RefCell,
+  fmt::{self, Write as _},
+  future::Future,
+  mem::{replace, take},
+  pin::Pin,
+};
+use std::rc::Rc;
+
+use anydb_base::{
+  DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
+};
+use anydb_catalog::{
+  ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta,
+  oid_key,
+};
+use anydb_pg_err::OidMap;
+use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
+use anydb_sql_ir::PolicyCommand;
+use hio::sync::Notify;
+use ihash::{HashMap, HashSet};
+
+use crate::{
+  advisory::AdvisoryLockState,
+  datum::{self, Row},
+  dict::{self, DictRowList, PROC_LI, type_by_oid},
+  error::{Error, Result},
+  guc::GucState,
+  oid::{DerivedOidMap, snapshot_oid_map},
+  relation::{
+    BillingKind, CatalogKind, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI,
+    RelKind, RelSource, RelationSpec, relation, relation_by_oid, relation_in,
+  },
+  source::{
+    ActivityMeta, ExtensionMeta, MetaSource, ReplicationMeta, RoutineMeta, SessionAuth,
+    TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+  },
+  usage,
+};
+
+/// Future returned by one distributed sequence reservation.
+pub type SequenceRefillFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+/// Hook reserving values for queued sequence requests.
+#[derive(Clone)]
+pub struct SequenceRefillHook(Rc<dyn Fn() -> SequenceRefillFuture>);
+
+impl SequenceRefillHook {
+  /// Wraps one reservation callback.
+  pub fn new(callback: Rc<dyn Fn() -> SequenceRefillFuture>) -> Self {
+    Self(callback)
+  }
+
+  /// Runs the wrapped reservation callback.
+  pub fn call(&self) -> SequenceRefillFuture {
+    (self.0)()
+  }
+}
+
+impl fmt::Debug for SequenceRefillHook {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("SequenceRefillHook")
+  }
+}
+
+/// Session-local metadata the scanner needs beyond the catalog.
+#[derive(Debug, Clone)]
+pub struct SysContext {
+  /// Immutable authenticated identity and its physical clamp.
+  pub session: SessionAuth,
+  /// Current wall clock in seconds since the Unix epoch.
+  pub now_ts: i64,
+  /// Backend process id.
+  pub backend_pid: i32,
+  /// Current GUC values.
+  pub setting_li: Vec<(String, String)>,
+  /// Shared session and transaction-local GUC overlay.
+  pub(crate) guc: Rc<RefCell<GucState>>,
+  /// Metering counters.
+  pub usage: UsageSnapshot,
+  /// Advisory lock table of the owning engine core.
+  pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
+  /// Sequence counters of the owning engine core.
+  pub sequence: Option<Rc<RefCell<crate::SequenceState>>>,
+  /// Contended advisory lock notifier stashed for the async executor.
+  pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
+  /// Callback reserving distributed sequence values on demand.
+  pub(crate) sequence_refill: Option<SequenceRefillHook>,
+}
+
+impl SysContext {
+  /// Builds a context with the default settings a fresh session sees.
+  pub fn new(session: SessionAuth, now_ts: i64, backend_pid: i32) -> Self {
+    Self {
+      session,
+      now_ts,
+      backend_pid,
+      setting_li: vec![
+        (String::from("server_version"), String::from("19.0")),
+        (String::from("server_version_num"), String::from("190000")),
+        (String::from("server_encoding"), String::from("UTF8")),
+        (String::from("client_encoding"), String::from("UTF8")),
+        (String::from("DateStyle"), String::from("ISO, MDY")),
+        (String::from("TimeZone"), String::from("UTC")),
+        (String::from("search_path"), String::from("public")),
+        (
+          String::from("standard_conforming_strings"),
+          String::from("on"),
+        ),
+        (String::from("integer_datetimes"), String::from("on")),
+        (String::from("max_identifier_length"), String::from("63")),
+        (
+          String::from("transaction_isolation"),
+          String::from("read committed"),
+        ),
+        (
+          String::from("default_transaction_isolation"),
+          String::from("read committed"),
+        ),
+        (String::from("transaction_read_only"), String::from("off")),
+        (
+          String::from("default_transaction_read_only"),
+          String::from("off"),
+        ),
+        (
+          String::from("session_replication_role"),
+          String::from("origin"),
+        ),
+        (String::from("max_connections"), String::from("100")),
+        (String::from("application_name"), String::new()),
+      ],
+      guc: Rc::new(RefCell::new(GucState::default())),
+      usage: UsageSnapshot::default(),
+      advisory: None,
+      sequence: None,
+      advisory_wait: Rc::new(RefCell::new(None)),
+      sequence_refill: None,
+    }
+  }
+
+  /// Attaches the per-core advisory lock table.
+  #[must_use]
+  pub fn with_advisory(mut self, advisory: Rc<RefCell<AdvisoryLockState>>) -> Self {
+    self.advisory = Some(advisory);
+    self
+  }
+
+  /// Attaches the per-core sequence counters.
+  #[must_use]
+  pub fn with_sequence(mut self, sequence: Rc<RefCell<crate::SequenceState>>) -> Self {
+    self.sequence = Some(sequence);
+    self
+  }
+
+  /// Attaches the distributed sequence reservation callback.
+  #[must_use]
+  pub fn with_sequence_refill(mut self, hook: SequenceRefillHook) -> Self {
+    self.sequence_refill = Some(hook);
+    self
+  }
+
+  /// Replaces the GUC list.
+  pub fn with_setting_li(mut self, setting_li: Vec<(String, String)>) -> Self {
+    self.setting_li = setting_li;
+    self.guc = Rc::new(RefCell::new(GucState::default()));
+    self
+  }
+
+  /// Attaches metering counters.
+  pub fn with_usage(mut self, usage: UsageSnapshot) -> Self {
+    self.usage = usage;
+    self
+  }
+
+  /// One visible `(tenant, database)` pair.
+  pub(crate) fn scope_li<S: MetaSource>(&self, source: &S) -> Vec<(TenantId, DatabaseId)> {
+    let clamp = self.session.clamp();
+    let mut scope_li = Vec::new();
+    match self.session.scope {
+      RoleScope::ClusterSuperuser => {
+        let mut tenant_index = 0;
+        while let Some(tenant) = source.tenant_at(tenant_index) {
+          let mut db_index = 0;
+          while let Some(db) = source.database_at(tenant, db_index) {
+            scope_li.push((tenant, db.db_id));
+            db_index += 1;
+          }
+          tenant_index += 1;
+        }
+      }
+      RoleScope::TenantAdmin => {
+        let mut db_index = 0;
+        while let Some(db) = source.database_at(self.session.tenant_id, db_index) {
+          scope_li.push((self.session.tenant_id, db.db_id));
+          db_index += 1;
+        }
+        if scope_li.is_empty() {
+          scope_li.push((self.session.tenant_id, self.session.db_id));
+        }
+      }
+      RoleScope::DatabaseScoped => {
+        if clamp.admits(self.session.tenant_id, self.session.db_id) {
+          scope_li.push((self.session.tenant_id, self.session.db_id));
+        }
+      }
+    }
+    scope_li
+  }
+}
+
+/// Predicate facts pushed into the scanner before any row is produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lookup {
+  /// `WHERE oid = $1`.
+  pub oid: Option<u32>,
+  /// `WHERE attrelid = $1`.
+  pub attrelid: Option<u32>,
+  /// `WHERE relname = $1`.
+  pub relname: Option<String>,
+  /// `WHERE relnamespace = $1`.
+  pub relnamespace: Option<u32>,
+}
+
+impl Lookup {
+  /// No predicate pushed down.
+  pub const fn none() -> Self {
+    Self {
+      oid: None,
+      attrelid: None,
+      relname: None,
+      relnamespace: None,
+    }
+  }
+
+  /// `WHERE oid = oid`.
+  pub const fn by_oid(oid: u32) -> Self {
+    let mut lookup = Self::none();
+    lookup.oid = Some(oid);
+    lookup
+  }
+
+  /// `WHERE attrelid = attrelid`.
+  pub const fn by_attrelid(attrelid: u32) -> Self {
+    let mut lookup = Self::none();
+    lookup.attrelid = Some(attrelid);
+    lookup
+  }
+
+  /// `WHERE relname = name AND relnamespace = oid`.
+  pub fn by_name(name: impl Into<String>, relnamespace: u32) -> Self {
+    Self {
+      oid: None,
+      attrelid: None,
+      relname: Some(name.into()),
+      relnamespace: Some(relnamespace),
+    }
+  }
+
+  /// Whether this lookup can resolve one object without enumeration.
+  pub const fn is_point(&self) -> bool {
+    self.oid.is_some()
+      || self.attrelid.is_some()
+      || (self.relname.is_some() && self.relnamespace.is_some())
+  }
+
+  /// Physical `SYS_META_OID` key that the point lookup must read.
+  pub fn sys_meta_oid_key(&self, tenant: TenantId, db: DatabaseId) -> Option<Vec<u8>> {
+    self
+      .oid
+      .or(self.attrelid)
+      .map(|oid| oid_key(tenant.get(), db.get(), oid))
+  }
+}
+
+/// Predicate expression the binder can hand to the scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SysPredicate {
+  /// Always true.
+  True,
+  /// `oid = value`.
+  OidEq(u32),
+  /// `attrelid = value`.
+  AttrelidEq(u32),
+  /// `relname = name`.
+  RelnameEq(String),
+  /// `relnamespace = oid`.
+  RelnamespaceEq(u32),
+  /// Conjunction.
+  And(Vec<SysPredicate>),
+  /// Disjunction; never used for point pruning by itself.
+  Or(Vec<SysPredicate>),
+}
+
+impl SysPredicate {
+  /// Extracts the facts a scan may use for point pruning.
+  pub fn lookup(&self) -> Lookup {
+    let mut lookup = Lookup::none();
+    self.accumulate(&mut lookup);
+    lookup
+  }
+
+  fn accumulate(&self, lookup: &mut Lookup) {
+    match self {
+      Self::True | Self::Or(_) => {}
+      Self::OidEq(oid) => lookup.oid = Some(*oid),
+      Self::AttrelidEq(oid) => lookup.attrelid = Some(*oid),
+      Self::RelnameEq(name) => lookup.relname = Some(name.clone()),
+      Self::RelnamespaceEq(oid) => lookup.relnamespace = Some(*oid),
+      Self::And(item_li) => {
+        for item in item_li {
+          item.accumulate(lookup);
+        }
+      }
+    }
+  }
+}
+
+/// One resolved `(tenant, database)` scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scope {
+  tenant: TenantId,
+  db: DatabaseId,
+}
+
+/// Cursor over one relation.
+#[derive(Debug, Clone)]
+enum State {
+  /// Pre-materialized small row set (point lookups and single-row views).
+  Buffer { row_li: Vec<Row>, next: usize },
+  /// Static dictionary slice.
+  Dict { row_li: DictRowList, index: usize },
+  /// `pg_database`.
+  Database {
+    tenant_index: usize,
+    db_index: usize,
+  },
+  /// Schema enumeration.
+  Schema { scope: usize, index: usize },
+  /// Table enumeration with an inner row index.
+  Table {
+    kind: CatalogKind,
+    scope: usize,
+    index: usize,
+    table: Option<TableSnapshot>,
+    inner: usize,
+  },
+  /// View enumeration.
+  View {
+    kind: CatalogKind,
+    scope: usize,
+    index: usize,
+  },
+  /// Sequence enumeration.
+  Sequence {
+    kind: CatalogKind,
+    scope: usize,
+    index: usize,
+  },
+  /// `information_schema` table enumeration.
+  Info {
+    kind: InfoKind,
+    scope: usize,
+    index: usize,
+    table: Option<TableSnapshot>,
+    inner: usize,
+  },
+  /// `information_schema.schemata`.
+  InfoSchema { scope: usize, index: usize },
+  /// `information_schema.views`.
+  InfoView { scope: usize, index: usize },
+  /// Settings view enumeration.
+  Setting { index: usize },
+  /// `pg_stat_database` enumeration, one row per visible database.
+  StatDatabase { scope: usize },
+  /// Nothing to emit.
+  Done,
+}
+
+impl State {
+  /// Rewrites the scope cursor of a per-scope state.
+  fn with_scope(self, scope: usize) -> Self {
+    match self {
+      Self::Schema { index, .. } => Self::Schema { scope, index },
+      Self::View { kind, index, .. } => Self::View { kind, scope, index },
+      Self::Sequence { kind, index, .. } => Self::Sequence { kind, scope, index },
+      Self::InfoSchema { index, .. } => Self::InfoSchema { scope, index },
+      Self::InfoView { index, .. } => Self::InfoView { scope, index },
+      Self::Table {
+        kind,
+        index,
+        table,
+        inner,
+        ..
+      } => Self::Table {
+        kind,
+        scope,
+        index,
+        table,
+        inner,
+      },
+      Self::Info {
+        kind,
+        index,
+        table,
+        inner,
+        ..
+      } => Self::Info {
+        kind,
+        scope,
+        index,
+        table,
+        inner,
+      },
+      other => other,
+    }
+  }
+}
+
+/// Streaming scan over one virtual relation.
+pub struct VirtualSysTableScan<'s, S: MetaSource> {
+  source: &'s S,
+  ctx: &'s SysContext,
+  spec: &'static RelationSpec,
+  scope_li: Vec<Scope>,
+  lookup: Lookup,
+  state: State,
+  point: bool,
+  oid_map: DerivedOidMap,
+}
+
+mod billing;
+mod catalog_row;
+mod cluster;
+mod info_row;
+mod oid_state;
+mod replication;
+mod stream;
+mod type_row;
+
+pub(crate) use self::catalog_row::effective_index_li;
+pub use self::info_row::{billing_scan, count_row};
+use self::{
+  billing::*, catalog_row::*, cluster::*, info_row::*, oid_state::*, replication::*, stream::*,
+  type_row::*,
+};
