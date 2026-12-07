@@ -1,19 +1,36 @@
-//! Oracle virtual system catalog.
+//! Oracle virtual system catalog and data dictionary.
 //!
-//! `SYS`, `SYSTEM` and the `ALL_*`, `DBA_*`, `USER_*` and `V$*` views are
-//! synthesized from engine metadata instead of stored as ordinary tables. The
-//! crate implements the compile-time
+//! `SYS`, `SYSTEM` and the `ALL_*`, `DBA_*`, `USER_*`, `V$*` and `NLS_*` views
+//! are synthesized from engine metadata instead of stored as ordinary tables.
+//! The crate implements the compile-time
 //! [`anydb_sql_dialect::SysViewProviderSpi`] classification so the planner can
-//! resolve them without session state.
+//! resolve them without session state, and exposes [`DictCatalog`] for the
+//! executor to render virtual rows on demand.
+//!
+//! # Isolation
+//!
+//! Every scan is clamped to the caller's [`DictSession::tenant_id`] and
+//! [`DictSession::db_id`]. `USER_*` relations only expose objects owned by the
+//! caller schema, `ALL_*` relations expose schemas the caller was granted, and
+//! `DBA_*` relations require [`DictSession::is_dba`] and never cross the tenant
+//! boundary. No per-tenant catalog copy table exists: the shared snapshot is
+//! rendered per query.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 
+mod dict;
 mod error;
 mod view;
 
+pub use dict::{
+  DictCatalog, DictColumn, DictConstraint, DictDatabase, DictIndex, DictObject, DictObjectKind,
+  DictRow, DictRowList, DictSequence, DictSession, DictSourceLine, DictSynonym, DictTable,
+  DictTrigger, DictUsage, DictUser, DictValue, ORACLE_BANNER, ORACLE_BANNER_FULL, ORACLE_VERSION,
+};
 pub use error::{Error, Result};
 pub use view::{
-  BILLING_VIEW_BEGIN, BILLING_VIEW_END, OracleSysView, SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID,
-  SYSTEM_SCHEMA_LI, SYSTEM_VIEW_LI, USAGE_TABLE_ID_LI, canonical_view,
+  BILLING_VIEW_BEGIN, BILLING_VIEW_END, DictKind, FixedKind, OracleSysView, ResolvedView,
+  SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID, SYSTEM_SCHEMA_LI, SYSTEM_VIEW_LI, USAGE_TABLE_ID_LI,
+  ViewFamily, canonical_view, is_view_name, resolve_view,
 };
