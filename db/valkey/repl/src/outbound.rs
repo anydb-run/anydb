@@ -9,6 +9,7 @@ use anydb_valkey_store::{KEY_HASH_LEN, SubTag, ValkeyMeta, ValkeyType, db_prefix
 
 use crate::{
   error::{Error, Result},
+  score::score_text,
   sink::RespFrameBytes,
 };
 
@@ -198,9 +199,16 @@ impl ValkeyCdcEncoder {
   }
 
   /// Learns every metadata row of the batch before sub-rows are projected.
+  ///
+  /// Replica-origin rows are skipped here as well as in [`Self::project`], so a
+  /// tagged inbound write can neither reach the wire nor teach the projector a
+  /// container that a later local sub-row could resolve through.
   fn collect_container(&mut self, batch: &LogicalBatch<'_>) -> Result<()> {
     for mutation in batch.mutation_li {
-      if mutation.op != ChangeOp::Put || !self.in_scope(mutation.key) {
+      if mutation.op != ChangeOp::Put
+        || mutation.origin.is_replica()
+        || !self.in_scope(mutation.key)
+      {
         continue;
       }
       if mutation.key.get(DB_PREFIX_LEN) != Some(&META_TAG) {
@@ -361,7 +369,7 @@ impl ValkeyCdcEncoder {
         if item_li.is_empty() {
           return Ok(0);
         }
-        let score_text_li: Vec<String> = item_li.iter().map(|item| format_score(item.0)).collect();
+        let score_text_li: Vec<String> = item_li.iter().map(|item| score_text(item.0)).collect();
         let mut arg_li = Vec::with_capacity(2 + item_li.len() * 2);
         arg_li.push(CMD_ZADD);
         arg_li.push(key);
@@ -469,10 +477,10 @@ impl ValkeyCdcEncoder {
       }
       ValkeyType::ZSet => {
         let score = read_le_f64(value)?;
-        let score_text = format_score(score);
+        let score_raw = score_text(score);
         push_command(
           frame_li,
-          &[CMD_ZADD, key, score_text.as_bytes(), payload],
+          &[CMD_ZADD, key, score_raw.as_bytes(), payload],
           self.cfg.version,
         )?;
         Ok(1)
@@ -637,15 +645,6 @@ fn normalize_score(score: f64) -> Result<f64> {
     return Err(Error::Protocol("NaN sorted-set score"));
   }
   Ok(if score == 0.0 { 0.0 } else { score })
-}
-
-/// Formats one sorted-set score the way the store renders it.
-fn format_score(score: f64) -> String {
-  if score == 0.0 {
-    String::from("0")
-  } else {
-    format!("{score}")
-  }
 }
 
 /// Encodes one command and appends it to the outbound frame list.

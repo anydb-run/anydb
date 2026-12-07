@@ -6,7 +6,7 @@ use core::{
 
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, TimeoutBudget, Tso};
 use anydb_engine_spi::{
-  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi,
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{
@@ -77,6 +77,81 @@ fn empty_batch_emits_no_frame() {
   let mut sink = ValkeyReplSink::default();
   assert!(
     block_on(sink.encode_batch(&batch(&[]), TimeoutBudget::empty(), &abort,))
+      .unwrap()
+      .is_none()
+  );
+}
+
+fn tagged_mutation<'a>(key: &'a [u8], tag: ReplicaTag) -> LogicalMutation<'a> {
+  LogicalMutation {
+    op: ChangeOp::Put,
+    key,
+    value: Some(b"value"),
+    old_value: None,
+    start_ts: Tso::new(1),
+    commit_ts: Tso::new(2),
+    origin: CdcOrigin::Replica(tag),
+  }
+}
+
+#[test]
+fn source_rejects_an_untagged_local_batch() {
+  let source = AbortSource::new();
+  let mutation_li = [LogicalMutation {
+    origin: CdcOrigin::Local,
+    ..tagged_mutation(b"user:1", source_tag())
+  }];
+  let mut applier = ValkeyReplSource::default();
+  assert!(
+    block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).is_err(),
+    "an inbound batch without the replica tag must not be applied"
+  );
+}
+
+#[test]
+fn source_rejects_a_foreign_replica_tag_and_accepts_its_own() {
+  let source = AbortSource::new();
+  let foreign = ReplicaTag::new(source_tag().get() % 15 + 1).unwrap();
+  let mutation_li = [tagged_mutation(b"user:1", foreign)];
+  let mut applier = ValkeyReplSource::default();
+  assert!(block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).is_err());
+
+  let mutation_li = [tagged_mutation(b"user:1", source_tag())];
+  let checkpoint = block_on(applier.apply_batch(&batch(&mutation_li), &source.token())).unwrap();
+  assert_eq!(checkpoint.offset, 9);
+}
+
+#[test]
+fn sink_drops_replica_origin_mutations() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mutation_li = [
+    LogicalMutation {
+      op: ChangeOp::Put,
+      key: b"local:1",
+      value: Some(b"v"),
+      old_value: None,
+      start_ts: Tso::new(1),
+      commit_ts: Tso::new(2),
+      origin: CdcOrigin::Local,
+    },
+    tagged_mutation(b"replica:1", source_tag()),
+  ];
+  let mut sink = ValkeyReplSink::new(RespVersion::Resp2);
+  let frame = block_on(sink.encode_batch(&batch(&mutation_li), TimeoutBudget::empty(), &abort))
+    .unwrap()
+    .unwrap();
+  assert_eq!(frame.mutation_cnt, 1);
+  let mut decoder = RespDecoder::new(&frame.bytes);
+  let decoded = decoder.next_frame().unwrap().unwrap();
+  assert_eq!(
+    decoded,
+    RespFrame::Array(Some(vec![RespFrame::Bulk(Some(b"local:1"))]))
+  );
+
+  let mutation_li = [tagged_mutation(b"replica:1", source_tag())];
+  assert!(
+    block_on(sink.encode_batch(&batch(&mutation_li), TimeoutBudget::empty(), &abort))
       .unwrap()
       .is_none()
   );

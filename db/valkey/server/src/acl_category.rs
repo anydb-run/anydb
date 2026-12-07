@@ -366,6 +366,7 @@ pub const COMMAND_TABLE: &[(&str, &[CommandCategory])] = &[
   ("CLIENT", ADMIN),
   ("COMMAND", ADMIN),
   ("INFO", ADMIN),
+  ("ROLE", ADMIN),
   ("SLOWLOG", ADMIN),
   ("LATENCY", ADMIN),
   ("MEMORY", ADMIN),

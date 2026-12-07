@@ -32,6 +32,7 @@ use crate::{
   command::SessionControl,
   error::{Error, Result},
   pubsub_hub::{PubSubHub, PubSubInbox},
+  repl_command::ReplPlane,
   session::{OVERLAY_MAX_BYTE, ValkeySession},
   txn::WatchStore,
   wire::{MAX_INLINE_LINE, ValkeyIo, ValkeyWire},
@@ -158,6 +159,8 @@ pub struct ValkeyServer {
   pub(crate) mesh_in: Rc<PubSubInbox>,
   /// Watched-key snapshot stamps.
   pub(crate) watch: Rc<RefCell<WatchStore>>,
+  /// Per-tenant inbound replication links.
+  pub(crate) repl: RefCell<ReplPlane>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Next wire connection identifier.
@@ -210,6 +213,7 @@ impl ValkeyServer {
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
       mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
+      repl: RefCell::new(ReplPlane::new()),
       node_id: 0,
       conn_id: Cell::new(0),
     }

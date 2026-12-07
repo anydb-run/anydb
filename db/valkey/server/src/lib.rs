@@ -21,6 +21,7 @@ mod module;
 mod pubsub;
 mod pubsub_command;
 mod pubsub_hub;
+mod repl_command;
 mod server;
 mod session;
 mod txn;

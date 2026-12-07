@@ -216,13 +216,14 @@ impl ValkeyServer {
       .as_ref()
       .map_or("default", |identity| identity.role_name.as_str());
     let resp = session.version.hello_ver();
+    let replication = self.replication_info(session);
     let text = format!(
       "# Server\r\nredis_version:{SERVER_VERSION}\r\nvalkey_version:{SERVER_VERSION}\r\nresp:{resp}\r\n\
        # Clients\r\nconnected_clients:1\r\nblocked_clients:0\r\n\
        # Memory\r\nused_memory:0\r\n\
        # Persistence\r\nloading:0\r\n\
        # Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:1\r\n\
-       # Replication\r\nrole:master\r\nconnected_slaves:0\r\n\
+       # Replication\r\n{replication}\
        # CPU\r\nused_cpu_sys:0.0\r\nused_cpu_user:0.0\r\n\
        # Keyspace\r\ndb{}:keys=0,expires=0,avg_ttl=0\r\n\
        # Users\r\nuser:{name}\r\n",

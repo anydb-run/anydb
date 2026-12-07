@@ -272,6 +272,12 @@ impl ValkeyServer {
       put_ok(out)?;
       return Ok(SessionControl::Continue);
     }
+    if name.eq_ignore_ascii_case(b"REPLICAOF") || name.eq_ignore_ascii_case(b"SLAVEOF") {
+      return self.cmd_replicaof(session, list, out);
+    }
+    if name.eq_ignore_ascii_case(b"ROLE") {
+      return self.cmd_role(session, out);
+    }
     if name.eq_ignore_ascii_case(b"ECHO") {
       match list.rest() {
         [msg] => put_bulk(out, Some(msg.as_bytes()))?,
@@ -403,7 +409,12 @@ impl ValkeyServer {
     put_str(out, "mode")?;
     put_str(out, "standalone")?;
     put_str(out, "role")?;
-    put_str(out, "master")?;
+    let role = if self.repl.borrow().is_replica(session.tenant_id()) {
+      "slave"
+    } else {
+      "master"
+    };
+    put_str(out, role)?;
     put_str(out, "modules")?;
     put_array_len(out, Some(0))?;
     Ok(SessionControl::Continue)

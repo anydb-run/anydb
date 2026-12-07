@@ -19,6 +19,8 @@ pub const RDB_OPCODE_AUX: u8 = 0xFA;
 pub const RDB_OPCODE_RESIZEDB: u8 = 0xFB;
 /// Millisecond expiry opcode.
 pub const RDB_OPCODE_EXPIRETIME_MS: u8 = 0xFC;
+/// Legacy second expiry opcode.
+pub const RDB_OPCODE_EXPIRETIME: u8 = 0xFD;
 /// Database selector opcode.
 pub const RDB_OPCODE_SELECTDB: u8 = 0xFE;
 /// End-of-file opcode.
@@ -47,7 +49,7 @@ pub const RDB_MAGIC_LEN: usize = 9;
 pub const RDB_CHECKSUM_LEN: usize = 8;
 
 /// Sentinel deadline of a persistent hash field, stored as `-1` milliseconds.
-const EXPIRY_NONE: u64 = u64::MAX;
+pub const EXPIRY_NONE: u64 = u64::MAX;
 
 /// RDB dialect written for a PSYNC2 snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,18 @@ impl RdbVersion {
   #[must_use]
   pub const fn supports_field_ttl(self) -> bool {
     matches!(self, Self::V11)
+  }
+
+  /// Resolves the dialect declared by a nine-byte magic header.
+  #[must_use]
+  pub fn from_magic(magic: &[u8]) -> Option<Self> {
+    if magic == Self::V10.magic().as_slice() {
+      Some(Self::V10)
+    } else if magic == Self::V11.magic().as_slice() {
+      Some(Self::V11)
+    } else {
+      None
+    }
   }
 }
 
