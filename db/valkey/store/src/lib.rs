@@ -31,6 +31,14 @@ mod set_scan;
 mod store;
 mod string;
 mod usage;
+mod zset;
+mod zset_algebra;
+mod zset_bct;
+mod zset_command;
+mod zset_query;
+mod zset_scan;
+mod zset_store;
+mod zset_trim;
 
 pub use container::{ScanCfg, ScanCursor, ScanPage};
 pub use error::{Error, Result};
@@ -57,3 +65,11 @@ pub use set_scan::{
 pub use store::ValkeyStore;
 pub use string::{Expire, SetCfg, SetOutcome};
 pub use usage::{usage_cfg, usage_key};
+pub use zset::{
+  ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
+  ZRankOutcome, ZSET_BCT_LEVEL_ONE, ZSET_BCT_LEVEL_TWO, ZSET_BCT_MIN_CARD, ZSET_BCT_SHARD_CNT,
+  ZSET_ENC_EXTERNAL, ZSET_ENC_INLINE, ZScanCfg, ZScanCursor, ZScanPage, ZScoreBound, zset_bct_key,
+  zset_data_end, zset_data_key, zset_data_start, zset_index_end, zset_index_key, zset_index_start,
+  zset_sortable_decode, zset_sortable_encode,
+};
+pub use zset_scan::{ZSCAN_DEFAULT_COUNT, ZSCAN_MAX_COUNT};

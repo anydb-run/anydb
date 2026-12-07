@@ -1,0 +1,366 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  GcDrain, KeyValue, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy,
+  ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+struct Fixture {
+  store: ValkeyStore<MockTiKvClient>,
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+}
+
+fn fixture() -> Fixture {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  Fixture {
+    store,
+    cluster,
+    keyspace,
+  }
+}
+
+impl Fixture {
+  fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| decode_meta(&raw).unwrap())
+  }
+
+  fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
+    let begin = sub_key(tenant(), db(), version, tag, b"");
+    let end = version_end(tenant(), db(), version);
+    let physical_begin = self.keyspace.pack(&begin);
+    let physical_end = self.keyspace.pack(&end);
+    self
+      .cluster
+      .scan_range(
+        &physical_begin,
+        &physical_end,
+        self.cluster.tso_one(),
+        1_000_000,
+      )
+      .into_iter()
+      .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
+      .filter(|(key, _)| key.get(26) == Some(&tag.tag()))
+      .collect()
+  }
+}
+
+fn drain_all(store: &ValkeyStore<MockTiKvClient>) -> GcDrain {
+  let mut total = GcDrain::default();
+  for _ in 0..512 {
+    let drain = block_on(store.drain_gc(16)).unwrap();
+    total.task_cnt += drain.task_cnt;
+    total.key_cnt += drain.key_cnt;
+    if drain.task_cnt == 0 && drain.key_cnt == 0 {
+      break;
+    }
+  }
+  total
+}
+
+fn scale_li(cnt: usize) -> Vec<ZItem> {
+  (0..cnt)
+    .map(|idx| ZItem::new(idx as f64, format!("q{idx:05}").into_bytes()))
+    .collect()
+}
+
+fn rank_of(item_li: &mut [ZItem], member: &[u8]) -> u64 {
+  item_li.sort_by(|left, right| {
+    left
+      .score
+      .total_cmp(&right.score)
+      .then_with(|| left.member.cmp(&right.member))
+  });
+  u64::try_from(
+    item_li
+      .iter()
+      .position(|item| item.member == member)
+      .unwrap(),
+  )
+  .unwrap()
+}
+
+#[test]
+fn queue_workload_keeps_the_tree_absent_until_a_rank_query() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert!(!meta.bct_enabled());
+  assert!(f.tag_pair_li(meta.version, SubTag::Bct).is_empty());
+
+  let by_score = block_on(f.store.zrange(
+    b"z",
+    &ZRangeBy::Score {
+      min: ZScoreBound::NegInf,
+      max: ZScoreBound::PosInf,
+    },
+    ZRangeCfg::default(),
+  ))
+  .unwrap();
+  assert_eq!(by_score.len(), 8_200);
+  let popped = block_on(f.store.zpopmin(b"z", Some(1))).unwrap();
+  assert_eq!(popped[0].member, b"q00000");
+  let meta = f.meta(b"z").unwrap();
+  assert!(!meta.bct_enabled());
+  assert!(f.tag_pair_li(meta.version, SubTag::Bct).is_empty());
+}
+
+#[test]
+fn rank_queries_materialize_l1_l2_and_fold_sixteen_shards() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  block_on(f.store.zpopmin(b"z", Some(1))).unwrap();
+
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00001"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    0
+  );
+  let meta = f.meta(b"z").unwrap();
+  assert!(meta.bct_enabled());
+  let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
+  assert!(!tree_li.is_empty());
+  let level_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[27]).collect();
+  assert!(level_li.contains(&1));
+  assert!(level_li.contains(&2));
+  let shard_li: Vec<u8> = tree_li.iter().map(|(key, _)| key[32]).collect();
+  let mut shard_set = shard_li;
+  shard_set.sort_unstable();
+  shard_set.dedup();
+  assert_eq!(shard_set.len(), 16);
+
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_199);
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q04000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    3_999
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q08199"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_198
+  );
+  assert_eq!(
+    block_on(f.store.zrevrank(b"z", b"q00001"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_198
+  );
+  assert_eq!(
+    block_on(f.store.zrange(
+      b"z",
+      &ZRangeBy::Index { start: 0, stop: 2 },
+      ZRangeCfg::default(),
+    ))
+    .unwrap()
+    .iter()
+    .map(|item| item.member.clone())
+    .collect::<Vec<_>>(),
+    vec![b"q00001".to_vec(), b"q00002".to_vec(), b"q00003".to_vec()]
+  );
+}
+
+#[test]
+fn first_rank_query_is_exact_after_materialization() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  assert!(!f.meta(b"z").unwrap().bct_enabled());
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q05000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    5_000
+  );
+  assert!(f.meta(b"z").unwrap().bct_enabled());
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q05000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    5_000
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q08199"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_199
+  );
+  assert_eq!(
+    block_on(f.store.zrevrank(b"z", b"q05000"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    3_199
+  );
+}
+
+#[test]
+fn rank_trim_materializes_and_keeps_counts_exact() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  assert_eq!(
+    block_on(f.store.zremrangebyrank(b"z", 100, 199)).unwrap(),
+    100
+  );
+  assert!(f.meta(b"z").unwrap().bct_enabled());
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_100);
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00099"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    99
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00200"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    100
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q08199"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    8_099
+  );
+  assert_eq!(
+    block_on(f.store.zrem(b"z", &[b"q00200".to_vec()])).unwrap(),
+    1
+  );
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00201"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    100
+  );
+}
+
+#[test]
+fn rank_stays_exact_across_add_update_remove_and_pop() {
+  let f = fixture();
+  let seed_li = scale_li(8_200);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  block_on(f.store.zpopmin(b"z", Some(1))).unwrap();
+  assert_eq!(
+    block_on(f.store.zrank(b"z", b"q00001"))
+      .unwrap()
+      .unwrap()
+      .rank,
+    0
+  );
+
+  assert_eq!(
+    block_on(f.store.zincrby(b"z", b"q00001", 100_000.0)).unwrap(),
+    100_001.0
+  );
+  block_on(f.store.zadd(
+    b"z",
+    &[ZItem::new(5_000.5, b"q99999".to_vec())],
+    ZAddCfg::default(),
+  ))
+  .unwrap();
+  assert_eq!(
+    block_on(f.store.zrem(b"z", &[b"q04000".to_vec()])).unwrap(),
+    1
+  );
+  let popped = block_on(f.store.zpopmin(b"z", Some(1))).unwrap();
+  assert_eq!(popped[0].member, b"q00002");
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 8_198);
+
+  let mut expected: Vec<ZItem> = (1..8_200)
+    .filter(|idx| *idx != 1 && *idx != 4_000 && *idx != 2)
+    .map(|idx| ZItem::new(idx as f64, format!("q{idx:05}").into_bytes()))
+    .collect();
+  expected.push(ZItem::new(100_001.0, b"q00001".to_vec()));
+  expected.push(ZItem::new(5_000.5, b"q99999".to_vec()));
+  let sample_li: [&[u8]; 6] = [
+    b"q00001", b"q00003", b"q04001", b"q05001", b"q08199", b"q99999",
+  ];
+  let card = block_on(f.store.zcard(b"z")).unwrap();
+  for member in sample_li {
+    let expected_rank = rank_of(&mut expected.clone(), member);
+    let outcome = block_on(f.store.zrank(b"z", member)).unwrap().unwrap();
+    assert_eq!(
+      outcome.rank, expected_rank,
+      "ascending rank of {:?}",
+      member
+    );
+    let rev = block_on(f.store.zrevrank(b"z", member)).unwrap().unwrap();
+    assert_eq!(
+      rev.rank,
+      card - 1 - expected_rank,
+      "descending rank of {:?}",
+      member
+    );
+  }
+
+  let meta = f.meta(b"z").unwrap();
+  assert!(meta.bct_enabled());
+  let drained = {
+    assert_eq!(block_on(f.store.del(&[b"z".to_vec()])).unwrap(), 1);
+    drain_all(&f.store)
+  };
+  assert_eq!(drained.task_cnt, 1);
+  assert!(f.tag_pair_li(meta.version, SubTag::Bct).is_empty());
+  assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+}
