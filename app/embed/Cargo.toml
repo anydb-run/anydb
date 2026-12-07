@@ -285,3 +285,8 @@ required-features = ["pg"]
 [[test]]
 name = "config_test"
 path = "tests/config_test.rs"
+
+[[test]]
+name = "cluster_seal_test"
+path = "tests/cluster_seal_test.rs"
+required-features = ["pg"]

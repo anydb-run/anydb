@@ -22,7 +22,10 @@ mod sequence;
 mod source;
 mod usage;
 
-pub use advisory::{AdvisoryKey, AdvisoryLockState, AdvisoryScope};
+pub use advisory::{
+  AdvisoryCall, AdvisoryFuture, AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote,
+  AdvisoryReply, AdvisoryScope,
+};
 pub use dict::{
   DictRowList, INT4_ARRAY, NAME_ARRAY, PROC_LI, PgProcRow, PgTypeRow, TYPE_LI, dict_row_li,
   proc_by_name, proc_by_oid, type_by_name, type_by_oid,

@@ -139,7 +139,12 @@ impl BridgeCtx<'_> {
     }
     base
       .with_usage(self.usage_snapshot.clone())
-      .with_advisory(Rc::clone(&self.engine.advisory))
+      .with_advisory_remote(self.engine.advisory_remote(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        advisory_session_of(self.backend_pid),
+        self.budget,
+      ))
       .with_sequence(Rc::clone(&self.engine.sequence))
       .with_sequence_refill(self.engine.sequence_refill_hook(self.budget))
   }
@@ -1195,6 +1200,14 @@ fn build_snapshot_source(
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
     .with_routine_li(routine_li)
+    .with_activity_li(engine.cluster_activity_li(auth.tenant_id, auth.db_id))
+    .with_replication_li(engine.cluster_replication_li())
+    .with_signal_li(Rc::clone(&engine.signal_li))
+}
+
+/// Advisory session identity matching the synchronous builtin facade.
+fn advisory_session_of(backend_pid: i32) -> u64 {
+  u64::try_from(backend_pid.max(1)).unwrap_or(0)
 }
 
 fn build_plugin_reg_for_query(
@@ -1357,7 +1370,12 @@ pub(crate) fn build_sys_host_for_parts(
   }
   let sys_ctx = sys_ctx
     .with_usage(UsageSnapshot::default())
-    .with_advisory(Rc::clone(&engine.advisory))
+    .with_advisory_remote(engine.advisory_remote(
+      auth.tenant_id,
+      auth.db_id,
+      advisory_session_of(backend_pid),
+      budget,
+    ))
     .with_sequence(Rc::clone(&engine.sequence))
     .with_sequence_refill(engine.sequence_refill_hook(budget));
   let host_guc = Rc::clone(&engine.plugin_host);

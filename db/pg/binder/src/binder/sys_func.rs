@@ -125,6 +125,10 @@ pub(crate) enum PgSysFunc {
   PgAdvisoryXactLock,
   /// `pg_try_advisory_xact_lock`
   PgTryAdvisoryXactLock,
+  /// `pg_cancel_backend`
+  PgCancelBackend,
+  /// `pg_terminate_backend`
+  PgTerminateBackend,
 }
 
 impl PgSysFunc {
@@ -188,6 +192,8 @@ impl PgSysFunc {
       Self::PgAdvisoryUnlockAll => "pg_advisory_unlock_all",
       Self::PgAdvisoryXactLock => "pg_advisory_xact_lock",
       Self::PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock",
+      Self::PgCancelBackend => "pg_cancel_backend",
+      Self::PgTerminateBackend => "pg_terminate_backend",
     }
   }
 
@@ -479,6 +485,11 @@ impl PgSysFunc {
         ret: SqlType::Bool,
         variadic: true,
       },
+      Self::PgCancelBackend | Self::PgTerminateBackend => FuncSig {
+        arg_li: &[SqlType::Int4],
+        ret: SqlType::Bool,
+        variadic: false,
+      },
     }
   }
 
@@ -652,4 +663,6 @@ static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
   "pg_advisory_unlock_all" => PgSysFunc::PgAdvisoryUnlockAll,
   "pg_advisory_xact_lock" => PgSysFunc::PgAdvisoryXactLock,
   "pg_try_advisory_xact_lock" => PgSysFunc::PgTryAdvisoryXactLock,
+  "pg_cancel_backend" => PgSysFunc::PgCancelBackend,
+  "pg_terminate_backend" => PgSysFunc::PgTerminateBackend,
 };

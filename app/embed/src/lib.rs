@@ -26,9 +26,13 @@ pub mod module;
 use anydb_pg_abi as _;
 
 #[cfg(feature = "pg")]
+mod advisory;
+#[cfg(feature = "pg")]
 pub mod auth;
 #[cfg(feature = "pg")]
 mod catalog_store;
+#[cfg(feature = "pg")]
+pub mod cluster;
 #[cfg(feature = "pg")]
 pub mod engine;
 #[cfg(feature = "pg")]

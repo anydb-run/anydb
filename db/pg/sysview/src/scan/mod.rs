@@ -88,6 +88,8 @@ pub struct SysContext {
   pub usage: UsageSnapshot,
   /// Advisory lock table of the owning engine core.
   pub advisory: Option<Rc<RefCell<AdvisoryLockState>>>,
+  /// Cluster lease-store facade used instead of the local table.
+  pub(crate) advisory_remote: Option<Rc<crate::AdvisoryRemote>>,
   /// Sequence counters of the owning engine core.
   pub sequence: Option<Rc<RefCell<crate::SequenceState>>>,
   /// Contended advisory lock notifier stashed for the async executor.
@@ -140,6 +142,7 @@ impl SysContext {
       guc: Rc::new(RefCell::new(GucState::default())),
       usage: UsageSnapshot::default(),
       advisory: None,
+      advisory_remote: None,
       sequence: None,
       advisory_wait: Rc::new(RefCell::new(None)),
       sequence_refill: None,
@@ -150,6 +153,13 @@ impl SysContext {
   #[must_use]
   pub fn with_advisory(mut self, advisory: Rc<RefCell<AdvisoryLockState>>) -> Self {
     self.advisory = Some(advisory);
+    self
+  }
+
+  /// Attaches the cluster lease-store facade that supersedes the local table.
+  #[must_use]
+  pub fn with_advisory_remote(mut self, advisory_remote: Rc<crate::AdvisoryRemote>) -> Self {
+    self.advisory_remote = Some(advisory_remote);
     self
   }
 
