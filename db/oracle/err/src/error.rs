@@ -1,8 +1,13 @@
+//! Canonical Oracle failure shared by the parser, protocol, PL/SQL, system-view,
+//! replication and server crates.
+
 use core::result;
 
 use anydb_base::Error as BaseError;
 use anydb_sql_dialect::{DialectDiag, OracleDialect, SqlDialect};
 use thiserror::Error;
+
+use crate::{OracleDiag, OracleErr, map_base_error};
 
 /// Failure surfaced to an Oracle client or an internal caller.
 #[derive(Debug, Error)]
@@ -29,20 +34,16 @@ impl Error {
     Self::from(OracleDialect::map_error(err))
   }
 
-  /// Native diagnostic carried by this failure.
+  /// Fully resolved diagnostic carried by this failure.
   #[must_use]
-  pub fn diag(&self) -> DialectDiag {
+  pub fn diag(&self) -> OracleDiag {
     match self {
-      Self::Base(err) => OracleDialect::map_error(err),
+      Self::Base(err) => map_base_error(err),
       Self::Native {
         code,
         vendor_errno,
         message,
-      } => DialectDiag {
-        code,
-        vendor_errno: *vendor_errno,
-        message,
-      },
+      } => OracleDiag::from_native(code, *vendor_errno, message),
     }
   }
 }
@@ -53,6 +54,30 @@ impl From<DialectDiag> for Error {
       code: diag.code,
       vendor_errno: diag.vendor_errno,
       message: diag.message,
+    }
+  }
+}
+
+/// Converts a resolved diagnostic into the canonical failure.
+///
+/// [`Error::Native`] stores only the code, number and message, so
+/// [`Error::diag`] re-derives SQLSTATE and condition from the catalogue.
+impl From<OracleDiag> for Error {
+  fn from(diag: OracleDiag) -> Self {
+    Self::Native {
+      code: diag.code,
+      vendor_errno: diag.vendor_errno,
+      message: diag.message,
+    }
+  }
+}
+
+impl From<OracleErr> for Error {
+  fn from(err: OracleErr) -> Self {
+    Self::Native {
+      code: err.code(),
+      vendor_errno: err.vendor_errno(),
+      message: err.message(),
     }
   }
 }
