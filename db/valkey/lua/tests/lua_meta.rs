@@ -1,4 +1,4 @@
-use anydb_valkey_lua::{LuaValue, LuaVm};
+use anydb_valkey_lua::{Error, LuaValue, LuaVm};
 use hio_sync::AbortSource;
 
 fn eval(src: &str) -> LuaValue {
@@ -150,7 +150,7 @@ fn newindex_cycles_stop_with_a_runtime_error() {
       &abort,
     )
     .expect_err("a __newindex cycle must not recurse");
-  assert!(matches!(err, anydb_valkey_lua::Error::Runtime(_)));
+  assert!(matches!(err, Error::Runtime(_)));
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn call_cycles_stop_with_a_runtime_error() {
   let err = vm
     .eval(b"local t = {} setmetatable(t, {__call = t}) t()", &abort)
     .expect_err("a __call cycle must not recurse");
-  assert!(matches!(err, anydb_valkey_lua::Error::Runtime(_)));
+  assert!(matches!(err, Error::Runtime(_)));
 }
 
 #[test]
