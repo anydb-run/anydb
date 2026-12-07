@@ -10,6 +10,7 @@ use anydb_exec::{
   Compiler, DataRow, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec, SequenceState,
   ValuesExec,
 };
+use anydb_expr::ExprNode;
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, ExprTy, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_TENANT_ID, PlanId, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaMeta, Slot,
@@ -19,6 +20,7 @@ use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
   FromItem, FuncCall, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore, SelectItem, SetExpr,
 };
+use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -174,7 +176,7 @@ async fn run<L: LeafBuilder + 'static>(
 
 #[test]
 fn session_sequence_state_continues_across_statements() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let state = Rc::new(RefCell::new(SequenceState::new()));
     let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty())
@@ -210,7 +212,7 @@ fn session_sequence_state_continues_across_statements() -> TestResult {
 
 #[test]
 fn empty_text_column_reads_as_null_under_oracle() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let table_li = [table("T", 3, &[("NAME", SqlType::Text)])];
     let stmt = select(
@@ -237,12 +239,12 @@ fn empty_text_column_reads_as_null_under_oracle() -> TestResult {
 
 #[test]
 fn empty_text_literal_parameter_reads_as_null_under_oracle() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut plan = PlanIr::new();
     let slot = plan.push_slot(Slot::Literal(BoundValue::Text(String::new())))?;
     let expr = plan.push_expr(
-      anydb_expr::ExprNode::Param(slot),
+      ExprNode::Param(slot),
       ExprTy {
         sql_type: SqlType::Text,
         nullable: true,
@@ -264,7 +266,7 @@ fn empty_text_literal_parameter_reads_as_null_under_oracle() -> TestResult {
 
 #[test]
 fn compiler_sequence_state_alone_keeps_nextval_monotonic() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let state = Rc::new(RefCell::new(SequenceState::new()));
     let plan = bind(

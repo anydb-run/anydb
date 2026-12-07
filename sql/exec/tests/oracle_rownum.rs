@@ -7,7 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  DataRow, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec, ValuesExec, compile,
+  DataRow, Error, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec, ValuesExec, compile,
 };
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
@@ -18,6 +18,7 @@ use anydb_sql_ir::{
   BinaryOp, FromItem, Ident, IrExpr, IrStmt, NullOrder, ObjectName, OrderByItem, QueryStmt,
   SelectCore, SelectItem, SetExpr, SortDir,
 };
+use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -39,7 +40,7 @@ impl LeafBuilder for FixtureLeaf {
     let (ty, row_li) = self
       .source_li
       .pop_front()
-      .ok_or(anydb_exec::Error::Invalid("missing fixture source"))?;
+      .ok_or(Error::Invalid("missing fixture source"))?;
     Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
       ty, row_li,
     )))))
@@ -160,7 +161,7 @@ fn int_row(value: i64) -> DataRow {
 
 #[test]
 fn rownum_not_equal_stops_before_the_rejected_row() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let table_li = [table("T", 3, &[("ID", SqlType::Int8)])];
     let row_li: Vec<DataRow> = (1..=5).map(int_row).collect();
@@ -197,7 +198,7 @@ fn rownum_not_equal_stops_before_the_rejected_row() -> TestResult {
 
 #[test]
 fn rownum_in_order_by_is_assigned_before_the_sort() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let table_li = [table("T", 4, &[("ID", SqlType::Int8)])];
     let row_li: Vec<DataRow> = (1..=5).map(int_row).collect();

@@ -7,8 +7,8 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  DataRow, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder, NoSysViewProvider, PhysExec,
-  Predicate, ValuesExec, compile,
+  DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder, NoSysViewProvider,
+  PhysExec, Predicate, ValuesExec, compile,
 };
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
@@ -19,6 +19,7 @@ use anydb_sql_ir::{
   BinaryOp, FromItem, FuncCall, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore,
   SelectItem, SetExpr,
 };
+use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -40,7 +41,7 @@ impl LeafBuilder for FixtureLeaf {
     let (ty, row_li) = self
       .source_li
       .pop_front()
-      .ok_or(anydb_exec::Error::Invalid("missing fixture source"))?;
+      .ok_or(Error::Invalid("missing fixture source"))?;
     Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
       ty, row_li,
     )))))
@@ -181,7 +182,7 @@ fn emp_row(empno: i64, mgr: Option<i64>, name: &str) -> DataRow {
 
 #[test]
 fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let table_li = [table(
       "EMP",
@@ -253,7 +254,7 @@ fn prior_in_select_and_where_reads_parent_columns() -> TestResult {
 
 #[test]
 fn connect_by_without_prior_fans_out_levels_instead_of_cycling() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let connect = call(
       "connect_by",
@@ -272,7 +273,7 @@ fn connect_by_without_prior_fans_out_levels_instead_of_cycling() -> TestResult {
 
 #[test]
 fn a_leaf_at_the_depth_limit_is_not_an_error() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8],

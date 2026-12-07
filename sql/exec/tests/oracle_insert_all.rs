@@ -21,6 +21,7 @@ use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
   BinaryOp, FromItem, Ident, IrExpr, IrStmt, ObjectName, QueryStmt, SelectCore, SelectItem, SetExpr,
 };
+use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -102,7 +103,7 @@ fn bind(table_li: &[TableSnapshot], stmt: &IrStmt) -> PlanIr {
 
 #[test]
 fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let table_li = [table("SRC", 20, &[("X", SqlType::Int8)])];
     let column = IrExpr::Column {

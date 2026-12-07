@@ -5,7 +5,8 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::ExprNode;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, MergeActionPlan, OFFLINE_DB_ID,
-  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, RoleContext, SchemaMeta, StmtKind, TableSnapshot,
+  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, StmtKind,
+  TableSnapshot,
   opt::{SplitterCtx, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::OracleDialect;
@@ -602,9 +603,9 @@ fn insert_values_sequence_rows_use_one_carrier_per_row() {
     plan
       .node_li
       .iter()
-      .any(|node| matches!(node, anydb_plan::PlanNode::SetOp { .. }))
+      .any(|node| matches!(node, PlanNode::SetOp { .. }))
   );
-  let Some(anydb_plan::PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
     panic!("expected an insert root");
   };
   assert!(insert.source_plan.is_some());
