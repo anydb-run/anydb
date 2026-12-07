@@ -68,6 +68,18 @@ pub enum Error {
   /// A count argument is negative where only non-negative values are valid.
   #[error("valkey count must be non-negative")]
   BadCount,
+  /// A bitmap bit offset leaves the 512 MiB address space.
+  #[error("valkey bit offset is out of range")]
+  BitOffset,
+  /// A bitmap chunk row is malformed or has an unexpected length.
+  #[error("corrupt valkey bitmap chunk")]
+  CorruptBitmap,
+  /// A HyperLogLog register payload is malformed.
+  #[error("corrupt valkey hyperloglog payload")]
+  CorruptHll,
+  /// A geohash coordinate is outside the WGS-84 indexable area.
+  #[error("invalid valkey geohash coordinate")]
+  BadGeo,
 }
 
 /// Result alias for Valkey store operations.

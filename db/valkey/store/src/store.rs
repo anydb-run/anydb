@@ -13,9 +13,12 @@ use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnC
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta,
+  Error, Result, ValkeyKeyspace, ValkeyMeta, ValkeyType,
+  bitmap::BITMAP_ENC_EXTERNAL,
+  decode_meta, encode_meta,
   gc::GcTask,
   hash::HASH_ENC_EXTERNAL,
+  hll::HLL_ENC_DENSE,
   key::{
     INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES,
     SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
@@ -117,6 +120,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
       .await?,
     )
+  }
+
+  /// Allocates one container version newer than the replaced metadata.
+  pub(crate) async fn next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
+    let version = self.backend.tso().await?;
+    if version == 0 || old.is_some_and(|meta| version <= meta.version) {
+      return Err(Error::VersionReuse);
+    }
+    Ok(version)
   }
 
   /// Captures one standalone read snapshot.
@@ -564,6 +576,8 @@ pub(crate) fn owns_external_row(meta: &ValkeyMeta) -> bool {
     ValkeyType::Hash => meta.encoding_tag() == HASH_ENC_EXTERNAL,
     ValkeyType::Set => meta.encoding_tag() == SET_ENC_EXTERNAL,
     ValkeyType::ZSet => meta.encoding_tag() == ZSET_ENC_EXTERNAL,
+    ValkeyType::Bitmap => meta.encoding_tag() == BITMAP_ENC_EXTERNAL,
+    ValkeyType::Hll => meta.encoding_tag() == HLL_ENC_DENSE,
     _ => false,
   }
 }

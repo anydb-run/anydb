@@ -332,10 +332,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Allocates one container version newer than the replaced metadata.
   pub(crate) async fn zset_next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
-    let version = self.backend.tso().await?;
-    if version == 0 || old.is_some_and(|meta| version <= meta.version) {
-      return Err(Error::VersionReuse);
-    }
-    Ok(version)
+    self.next_version(old).await
   }
 }
