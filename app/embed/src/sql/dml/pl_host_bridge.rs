@@ -395,20 +395,12 @@ struct FlushReq<'a> {
   mem_table: &'a PlMemTable,
 }
 
-/// Last write of `handle` already staged in the transaction overlay.
-///
-/// `Some(true)` is a live value, `Some(false)` a delete. A row the main
-/// statement already wrote must not be reverted by the PL host snapshot.
-fn overlay_mutation(txn: &SqlTxn, store: &TableStore, handle: &Handle) -> Option<bool> {
-  let key = store.row_key(handle);
-  txn
-    .overlay()
-    .get(key.as_slice())
-    .and_then(|stack| stack.last())
-    .map(|entry| entry.value.is_some())
-}
-
 /// Reconciles a fully loaded table against storage, writing only changed rows.
+///
+/// The scan is the transaction state as the PL snapshot first observed it: for
+/// `DO` blocks and PL routines the host writes stay in memory until this flush,
+/// so earlier statements of the same transaction are part of the baseline and
+/// must not suppress the host's own changes.
 async fn flush_full_table(req: FlushReq<'_>) -> PgResult<()> {
   let keyed = pk_col_li(req.meta).is_some_and(|li| !li.is_empty());
   if keyed {
@@ -563,23 +555,14 @@ async fn flush_keyed_table(req: FlushReq<'_>) -> PgResult<()> {
     };
     match existing_map.remove(&handle.encode_handle()) {
       Some((_, existing_val_li)) => {
-        if !value_row_eq(&row_value_li(&value_li), &row_value_li(&existing_val_li))
-          && overlay_mutation(txn, store, &handle).is_none()
-        {
+        if !value_row_eq(&row_value_li(&value_li), &row_value_li(&existing_val_li)) {
           update_li.push((handle, value_li, ord_row));
         }
       }
-      None => {
-        if overlay_mutation(txn, store, &handle) != Some(false) {
-          insert_li.push((handle, value_li, ord_row));
-        }
-      }
+      None => insert_li.push((handle, value_li, ord_row)),
     }
   }
   for (_, (handle, _)) in existing_map {
-    if overlay_mutation(txn, store, &handle) == Some(true) {
-      continue;
-    }
     store.delete(txn, &handle).await.map_err(store_diag)?;
     gin_pending
       .borrow_mut()
@@ -647,9 +630,6 @@ async fn flush_content_table(req: FlushReq<'_>) -> PgResult<()> {
   }
   for (_, handle_li) in existing_map {
     for handle in handle_li {
-      if overlay_mutation(txn, store, &handle) == Some(true) {
-        continue;
-      }
       store.delete(txn, &handle).await.map_err(store_diag)?;
       gin_pending
         .borrow_mut()

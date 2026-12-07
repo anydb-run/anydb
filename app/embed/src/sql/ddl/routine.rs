@@ -6,6 +6,7 @@ use super::{
   parse_util::{column_type, node_list_name},
   prelude::*,
 };
+#[cfg(feature = "pg_abi")]
 use crate::sql::reconcile_plugin_undo;
 
 pub(super) fn expr_unquoted_text(

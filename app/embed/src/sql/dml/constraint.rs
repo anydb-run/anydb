@@ -161,29 +161,16 @@ pub(super) async fn validate_row_constraint(req: ValidateReq<'_>) -> PgResult<()
         None,
       )
       .map_err(store_diag)?;
-      let mut key_buf = IndexKeyBuf::new();
-      index_prefix_into(
-        spec.phys_table_id,
-        spec.index_id,
-        spec.scope_id,
-        &mut key_buf,
-      )
-      .map_err(store_diag)?;
-      for cid in &spec.key_col_li {
-        let Some(pos) = ref_col_li.iter().position(|col| col == cid) else {
-          break;
-        };
-        encode_key_col_into(fk_val_li[pos].as_datum(), &mut key_buf).map_err(store_diag)?;
-      }
-      let start = key_buf.into_vec();
-      if let Some(stop) = strinc(&start) {
-        !txn
-          .scan(&start, &stop, 1)
-          .await
-          .map_err(store_diag)?
-          .is_empty()
-      } else {
-        false
+      match fk_index_probe_key(&ref_meta, &spec, &ref_col_li, &fk_val_li)? {
+        Some(start) => match strinc(&start) {
+          Some(stop) => !txn
+            .scan(&start, &stop, 1)
+            .await
+            .map_err(store_diag)?
+            .is_empty(),
+          None => false,
+        },
+        None => false,
       }
     } else {
       let existing = ref_store
@@ -214,6 +201,42 @@ pub(super) async fn validate_row_constraint(req: ValidateReq<'_>) -> PgResult<()
   }
 
   Ok(())
+}
+
+/// Encodes the b-tree probe key of one foreign-key lookup.
+///
+/// Index entries store the referenced column's own storage type, so every child
+/// value is coerced to that type before encoding; otherwise a cross-type key
+/// (for example `INT4` into a `NUMERIC` unique index) would carry a different
+/// typed tag and miss the stored entry. `None` means the child value cannot be
+/// represented in the referenced type and therefore cannot match any row.
+fn fk_index_probe_key(
+  ref_meta: &TableMeta,
+  spec: &IndexSpec,
+  ref_col_li: &[ColId],
+  fk_val_li: &[OwnedDatum],
+) -> PgResult<Option<Vec<u8>>> {
+  let mut key_buf = IndexKeyBuf::new();
+  index_prefix_into(
+    spec.phys_table_id,
+    spec.index_id,
+    spec.scope_id,
+    &mut key_buf,
+  )
+  .map_err(store_diag)?;
+  for cid in &spec.key_col_li {
+    let Some(pos) = ref_col_li.iter().position(|col| col == cid) else {
+      return Ok(None);
+    };
+    let Some(col) = ref_meta.column(*cid) else {
+      return Ok(None);
+    };
+    let Ok(value) = coerce_for_column(col, fk_val_li[pos].clone()) else {
+      return Ok(None);
+    };
+    encode_key_col_into(value.as_datum(), &mut key_buf).map_err(store_diag)?;
+  }
+  Ok(Some(key_buf.into_vec()))
 }
 
 /// Finds a maintained b-tree index whose key columns cover `ref_col_li`.

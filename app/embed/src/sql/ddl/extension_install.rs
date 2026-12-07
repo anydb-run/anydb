@@ -1,16 +1,14 @@
 //! Extension install, update and ALTER EXTENSION execution.
 
 #[cfg(feature = "pg_abi")]
-use super::extension::record_installed_scope;
-#[cfg(feature = "pg_abi")]
-use super::routine::rollback_statement_plugin_txn;
 use super::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
-  extension::{
-    install_builtin_scope, persist_extension_record, record_extension_snapshot,
-    validate_builtin_install,
-  },
+  extension::{install_builtin_scope, record_installed_scope, validate_builtin_install},
+  routine::rollback_statement_plugin_txn,
+};
+use super::{
+  extension::{persist_extension_record, record_extension_snapshot},
   parse_util::node_list_name,
   prelude::*,
   routine::{expr_unquoted_text, schema_id_for_name},
