@@ -17,6 +17,7 @@ mod error;
 mod expr;
 mod from;
 mod lexer;
+mod match_against;
 mod parser;
 mod query;
 mod show;

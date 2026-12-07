@@ -18,6 +18,7 @@ mod identity;
 mod json;
 mod key;
 mod lock;
+mod mariadb;
 mod numeric;
 mod scope;
 mod sql_type;
@@ -50,6 +51,10 @@ pub use json::{
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
+pub use mariadb::{
+  MAX_VECTOR_DIM, MAX_YEAR, MIN_YEAR, MariaDbInt, normalize_year, normalize_year_text,
+  validate_vector_dim,
+};
 pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
 pub use scope::{KeyspaceId, RootScope};
 pub use sql_type::SqlType;

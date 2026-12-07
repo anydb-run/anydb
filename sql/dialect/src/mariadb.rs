@@ -4,6 +4,7 @@ use anydb_base::{EngineKind, Error, TimeoutKind};
 
 use crate::{
   keyword::is_mariadb_reserved,
+  mariadb_mode::MariaDbSqlMode,
   policy::{
     CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
     NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
@@ -14,6 +15,18 @@ use crate::{
 /// Zero-sized marker selecting MariaDB / MySQL dialect semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MariaDbDialect;
+
+impl MariaDbDialect {
+  /// TiKV pushdown safety under an explicit session `sql_mode`.
+  ///
+  /// [`SqlDialect::tikv_pushdown_safe`] keeps the same table for the default
+  /// mode, while a session that changes `PIPES_AS_CONCAT` or strictness may
+  /// enable or disable a feature through this entry point.
+  #[inline]
+  pub const fn pushdown_safe(mode: MariaDbSqlMode, feature: PushdownFeature) -> bool {
+    mode.pushdown_safe(feature)
+  }
+}
 
 impl SqlDialect for MariaDbDialect {
   const KIND: EngineKind = EngineKind::MariaDb;
@@ -46,19 +59,10 @@ impl SqlDialect for MariaDbDialect {
 
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
-    match feature {
-      // MariaDB `/` performs DECIMAL division on integers, but the TiKV
-      // Coprocessor lowers integer `/` to `IntDivideInt`; keep division on the
-      // host until the lowering matches MariaDB.
-      PushdownFeature::ConcatExpr
-      | PushdownFeature::EmptyStringNull
-      | PushdownFeature::UnsignedInt => true,
-      PushdownFeature::DivExpr
-      | PushdownFeature::CaseInsensitiveLike
-      | PushdownFeature::FloatOrderNaN
-      | PushdownFeature::NonBinaryCollation
-      | PushdownFeature::IntDiv => false,
-    }
+    // MariaDB `/` performs DECIMAL division on integers, but the TiKV
+    // Coprocessor lowers integer `/` to `IntDivideInt`; `||` is logical `OR`
+    // unless `PIPES_AS_CONCAT` is set. Both stay on the host by default.
+    Self::pushdown_safe(MariaDbSqlMode::DEFAULT, feature)
   }
 
   fn map_error(err: &Error) -> DialectDiag {

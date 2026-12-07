@@ -3,26 +3,31 @@
 use anydb_base::Datum;
 use anydb_tuple::VectorFloat32Ref;
 
-use super::type_name;
+use super::{EvalCtx, func_call::arg, op::as_text, type_name};
 use crate::{
   error::{Error, Result},
   func::FuncId,
+  mariadb::vector as maria_vector,
 };
 
 /// Dispatches one vector built-in.
-pub(crate) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+pub(crate) fn call<'a>(
+  id: FuncId,
+  arg_li: &[Datum<'a>],
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
   match id {
     FuncId::VecL1Distance => {
       let left = vector(arg_li, 0, id)?;
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.l1_distance(right)?))
     }
-    FuncId::VecL2Distance => {
+    FuncId::VecL2Distance | FuncId::VecDistanceEuclidean => {
       let left = vector(arg_li, 0, id)?;
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.l2_distance(right)?))
     }
-    FuncId::VecCosineDistance => {
+    FuncId::VecCosineDistance | FuncId::VecDistanceCosine => {
       let left = vector(arg_li, 0, id)?;
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.cosine_distance(right)?))
@@ -37,6 +42,23 @@ pub(crate) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
       let dim = vector(arg_li, 0, id)?.dim();
       let dim = i32::try_from(dim).map_err(|_| Error::NumericOutOfRange("vector dimension"))?;
       Ok(Datum::Int4(dim))
+    }
+    FuncId::VecFromText => {
+      let raw = as_text(arg(arg_li, 0, id)?)?;
+      maria_vector::from_text(raw, ctx)
+    }
+    FuncId::VecToText => {
+      let datum = arg(arg_li, 0, id)?;
+      vector(arg_li, 0, id)?;
+      match datum {
+        Datum::Vector(value_li) => Ok(Datum::Text(
+          ctx.alloc_text_owned(maria_vector::to_text(value_li)),
+        )),
+        other => Err(Error::TypeMismatch {
+          expected: "vector",
+          actual: type_name(other),
+        }),
+      }
     }
     _ => Err(Error::InvalidArgument("not a vector function")),
   }

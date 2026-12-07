@@ -1,0 +1,227 @@
+//! MariaDB `MATCH(col, ...) AGAINST(expr ...)` evaluation.
+//!
+//! The operator reuses the shared `anydb_fts_core` tokenizer (`mcut` + `lexf`)
+//! instead of carrying a second full-text implementation. Boolean mode maps
+//! the MariaDB `+`/`-`/`~`/`>`/`<` markers and `"phrase"`/`term*` operators onto
+//! the shared [`TsQuery`] tree; natural language mode delegates to
+//! [`plainto_tsquery`].
+
+use anydb_base::Datum;
+use anydb_fts_core::{
+  TsConfig, TsQuery, TsVector, phraseto_tsquery, plainto_tsquery, to_tsvector, ts_rank,
+};
+
+use crate::{
+  error::{Error, Result},
+  eval::op::as_text,
+  func::FuncId,
+};
+
+/// Default natural language mode.
+pub const MODE_NATURAL: &str = "natural";
+/// `IN BOOLEAN MODE`.
+pub const MODE_BOOLEAN: &str = "boolean";
+/// `IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION`.
+pub const MODE_EXPANSION: &str = "natural_expansion";
+
+/// Relevance of one `MATCH ... AGAINST` expression.
+///
+/// A zero result means the document does not satisfy the query. Natural
+/// language query expansion shares the `Auto` stem expansion because a scalar
+/// evaluation has no corpus statistics to feed back into the query.
+pub fn evaluate(column_li: &[&str], query: &str, mode: &str) -> Result<f64> {
+  let mut document = String::new();
+  for (index, column) in column_li.iter().enumerate() {
+    if index != 0 {
+      document.push(' ');
+    }
+    document.push_str(column);
+  }
+  let vector = to_tsvector(&document, TsConfig::Auto);
+  match mode {
+    MODE_BOOLEAN => boolean_score(query, &vector),
+    MODE_NATURAL | MODE_EXPANSION => natural_score(query, &vector),
+    _ => Err(Error::InvalidArgument("unknown MATCH AGAINST mode")),
+  }
+}
+
+/// Natural language relevance.
+fn natural_score(query: &str, vector: &TsVector) -> Result<f64> {
+  if query.trim().is_empty() {
+    return Ok(0.0);
+  }
+  let query = plainto_tsquery(query, TsConfig::Auto);
+  if !query.matches(vector) {
+    return Ok(0.0);
+  }
+  Ok(f64::from(ts_rank(&query, vector)))
+}
+
+/// Whether one boolean operand is required, optional or excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BooleanKind {
+  /// `+term`.
+  Required,
+  /// Unmarked terms and `~`/`>`/`<` terms.
+  Optional,
+  /// `-term`.
+  Excluded,
+}
+
+/// One parsed boolean operand.
+struct BooleanItem {
+  kind: BooleanKind,
+  query: TsQuery,
+}
+
+/// Boolean mode relevance.
+fn boolean_score(query: &str, vector: &TsVector) -> Result<f64> {
+  let item_li = parse_boolean(query)?;
+  let mut required_li = Vec::new();
+  let mut optional_li = Vec::new();
+  let mut excluded_li = Vec::new();
+  for item in item_li {
+    match item.kind {
+      BooleanKind::Required => required_li.push(item.query),
+      BooleanKind::Optional => optional_li.push(item.query),
+      BooleanKind::Excluded => excluded_li.push(item.query),
+    }
+  }
+  if required_li.is_empty() && optional_li.is_empty() {
+    return Ok(0.0);
+  }
+  if excluded_li.iter().any(|item| item.matches(vector)) {
+    return Ok(0.0);
+  }
+  let matched = if required_li.is_empty() {
+    optional_li.iter().any(|item| item.matches(vector))
+  } else {
+    required_li.iter().all(|item| item.matches(vector))
+  };
+  if !matched {
+    return Ok(0.0);
+  }
+  // Boolean mode sums the contribution of every positive operand; combining
+  // them with `AND` would drop the score of an optional term that matched when
+  // another optional term is absent.
+  let mut score = 0.0_f32;
+  for query in required_li.iter().chain(optional_li.iter()) {
+    score += ts_rank(query, vector);
+  }
+  Ok(f64::from(score))
+}
+
+/// Parses the MariaDB boolean-mode query syntax.
+fn parse_boolean(raw: &str) -> Result<Vec<BooleanItem>> {
+  let byte_li = raw.as_bytes();
+  let mut index = 0_usize;
+  let mut item_li = Vec::new();
+  while index < byte_li.len() {
+    while index < byte_li.len() && byte_li[index].is_ascii_whitespace() {
+      index += 1;
+    }
+    if index >= byte_li.len() {
+      break;
+    }
+    if matches!(byte_li[index], b'(' | b')') {
+      index += 1;
+      continue;
+    }
+    let mut kind = BooleanKind::Optional;
+    while index < byte_li.len() {
+      match byte_li[index] {
+        b'+' => {
+          kind = BooleanKind::Required;
+          index += 1;
+        }
+        b'-' => {
+          kind = BooleanKind::Excluded;
+          index += 1;
+        }
+        // `~` lowers relevance and `>`/`<` tune it; neither changes membership.
+        b'~' | b'>' | b'<' => index += 1,
+        _ => break,
+      }
+    }
+    if index >= byte_li.len() {
+      break;
+    }
+    if matches!(byte_li[index], b'(' | b')') {
+      index += 1;
+      continue;
+    }
+    if byte_li[index] == b'"' {
+      index += 1;
+      let start = index;
+      while index < byte_li.len() && byte_li[index] != b'"' {
+        index += 1;
+      }
+      if index >= byte_li.len() {
+        return Err(Error::InvalidArgument("unterminated MATCH AGAINST phrase"));
+      }
+      let phrase = &raw[start..index];
+      index += 1;
+      item_li.push(BooleanItem {
+        kind,
+        query: phraseto_tsquery(phrase, TsConfig::Auto),
+      });
+      continue;
+    }
+    let start = index;
+    while index < byte_li.len()
+      && !byte_li[index].is_ascii_whitespace()
+      && !matches!(byte_li[index], b'(' | b')')
+    {
+      index += 1;
+    }
+    let term = &raw[start..index];
+    if term.is_empty() {
+      continue;
+    }
+    let query = match term.strip_suffix('*') {
+      Some(prefix) if !prefix.is_empty() => TsQuery::prefix(prefix),
+      Some(_) => continue,
+      None => plainto_tsquery(term, TsConfig::Auto),
+    };
+    item_li.push(BooleanItem { kind, query });
+  }
+  Ok(item_li)
+}
+
+/// Evaluates the MariaDB `match_against` scalar built-in.
+///
+/// Arguments are `(column..., query, mode)`; the mode literal is appended by
+/// the MariaDB parser so the IR stays a plain function call.
+pub(crate) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  if id != FuncId::MatchAgainst {
+    return Err(Error::InvalidArgument("not MATCH AGAINST"));
+  }
+  if arg_li.len() < 3 {
+    return Err(Error::ArgLen {
+      name: id.sql_name(),
+      expected: 3,
+      actual: arg_li.len(),
+    });
+  }
+  let Some((mode_datum, rest)) = arg_li.split_last() else {
+    return Err(Error::ArgLen {
+      name: id.sql_name(),
+      expected: 3,
+      actual: arg_li.len(),
+    });
+  };
+  let Some((query_datum, column_datum_li)) = rest.split_last() else {
+    return Err(Error::ArgLen {
+      name: id.sql_name(),
+      expected: 3,
+      actual: arg_li.len(),
+    });
+  };
+  let mode = as_text(*mode_datum)?;
+  let query = as_text(*query_datum)?;
+  let mut column_li = Vec::with_capacity(column_datum_li.len());
+  for datum in column_datum_li {
+    column_li.push(as_text(*datum)?);
+  }
+  Ok(Datum::Float8(evaluate(&column_li, query, mode)?))
+}

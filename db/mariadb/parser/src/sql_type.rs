@@ -1,11 +1,12 @@
 //! MariaDB type spelling to shared [`TypeName`] lowering.
 
-use anydb_base::SqlType;
+use anydb_base::{MAX_VECTOR_DIM, SqlType};
 use anydb_sql_ir::{Error as IrError, Result as IrResult, TypeMod, TypeName};
 
 use crate::{lexer::TokenKind, stmt::Parser};
 
 /// How a parenthesised type argument is interpreted.
+#[derive(Clone, Copy)]
 enum ModKind {
   /// No argument.
   None,
@@ -17,8 +18,12 @@ enum ModKind {
   Length,
   /// Fractional seconds precision.
   Temporal,
-  /// `ENUM` / `SET` member list.
-  Member,
+  /// `ENUM` member list.
+  EnumMember,
+  /// `SET` member list, bounded by its 64-bit mask.
+  SetMember,
+  /// `VECTOR(N)` dimension.
+  VectorDim,
   /// Parenthesised list that is parsed but not modelled.
   Ignored,
 }
@@ -73,9 +78,9 @@ fn classify(word: &str) -> IrResult<(SqlType, &'static str, ModKind)> {
     "json" => (SqlType::Json, "json", ModKind::None),
     "uuid" => (SqlType::Uuid, "uuid", ModKind::None),
     "bit" => (SqlType::Bit, "bit", ModKind::Length),
-    "vector" => (SqlType::Vector, "vector", ModKind::Length),
-    "enum" => (SqlType::Text, "enum", ModKind::Member),
-    "set" => (SqlType::Text, "set", ModKind::Member),
+    "vector" => (SqlType::Vector, "vector", ModKind::VectorDim),
+    "enum" => (SqlType::Text, "enum", ModKind::EnumMember),
+    "set" => (SqlType::Set64, "set", ModKind::SetMember),
     other => {
       return Err(IrError::Unsupported(format!("MariaDB type {other}").into()));
     }
@@ -99,13 +104,35 @@ fn parse_modifier(parser: &mut Parser<'_>, kind: ModKind) -> IrResult<TypeMod> {
         .map_err(|_| IrError::InvalidLiteral(format!("precision {precision}")))?;
       TypeMod::PrecisionScale { precision, scale }
     }
-    ModKind::Length | ModKind::Temporal => {
+    ModKind::Length => {
       let raw = parser.integer()?;
       parser.expect_symbol(")")?;
       let len = u32::try_from(raw).map_err(|_| IrError::InvalidLiteral(format!("length {raw}")))?;
       TypeMod::Length(len)
     }
-    ModKind::Member => {
+    ModKind::Temporal => {
+      let raw = parser.integer()?;
+      parser.expect_symbol(")")?;
+      let fsp =
+        u8::try_from(raw).map_err(|_| IrError::InvalidLiteral(format!("precision {raw}")))?;
+      if fsp > 6 {
+        return Err(IrError::InvalidLiteral(format!(
+          "fractional seconds precision {fsp}"
+        )));
+      }
+      TypeMod::Length(u32::from(fsp))
+    }
+    ModKind::VectorDim => {
+      let raw = parser.integer()?;
+      parser.expect_symbol(")")?;
+      let dim =
+        u32::try_from(raw).map_err(|_| IrError::InvalidLiteral(format!("dimension {raw}")))?;
+      if !(1..=MAX_VECTOR_DIM).contains(&dim) {
+        return Err(IrError::InvalidLiteral(format!("vector dimension {dim}")));
+      }
+      TypeMod::Length(dim)
+    }
+    ModKind::EnumMember | ModKind::SetMember => {
       let mut member_li = Vec::new();
       while !parser.at_symbol(")") {
         if parser.at_eof() {
@@ -117,6 +144,14 @@ fn parse_modifier(parser: &mut Parser<'_>, kind: ModKind) -> IrResult<TypeMod> {
         }
       }
       parser.expect_symbol(")")?;
+      if member_li.is_empty() {
+        return Err(IrError::InvalidLiteral(String::from("empty member list")));
+      }
+      if matches!(kind, ModKind::SetMember) && member_li.len() > 64 {
+        return Err(IrError::InvalidLiteral(String::from(
+          "SET has more than 64 members",
+        )));
+      }
       TypeMod::MemberList(member_li)
     }
     ModKind::None | ModKind::Int | ModKind::Ignored => {
