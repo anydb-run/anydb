@@ -1,0 +1,358 @@
+//! Row encoding, column remapping and value coercion shared by every DML path.
+
+use super::*;
+
+/// Builds the full projection-order row from supplied columns, filling omitted
+/// columns from their stored default expression text.
+pub(super) fn full_row(
+  table: &TableMeta,
+  projection: &[ColId],
+  supplied: &[(ColId, OwnedDatum)],
+) -> PgResult<Vec<(ColId, OwnedDatum)>> {
+  let mut row = Vec::with_capacity(projection.len());
+  for col in projection {
+    let value = if let Some(raw) = supplied
+      .iter()
+      .rev()
+      .find(|(id, _)| id == col)
+      .map(|(_, value)| value.clone())
+    {
+      if let Some(meta) = table.column(*col) {
+        coerce_for_column(meta, raw)?
+      } else {
+        raw
+      }
+    } else {
+      table
+        .column(*col)
+        .and_then(|meta| meta.default_val.clone())
+        .unwrap_or(OwnedDatum::Null)
+    };
+    row.push((*col, value));
+  }
+  Ok(row)
+}
+
+/// Coerces one value to the storage representation of `col`.
+pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
+  if value.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  if col.pg_type == SqlType::AnyArray {
+    return match value {
+      OwnedDatum::Array(arr) => {
+        let Some(target_elem) = col.elem_type else {
+          return Ok(OwnedDatum::Array(arr));
+        };
+        let arr_ref = arr.as_ref();
+        if arr_ref.elem_type() == target_elem {
+          return Ok(OwnedDatum::Array(arr));
+        }
+        if arr_ref.is_empty() {
+          return Ok(OwnedDatum::Array(SqlArray::empty(target_elem)));
+        }
+        let ndim = arr_ref.ndim();
+        let mut dim_li = Vec::with_capacity(ndim);
+        let mut lbound_li = Vec::with_capacity(ndim);
+        for d in 0..ndim {
+          dim_li.push(arr_ref.dim_len(d).unwrap_or(0));
+          lbound_li.push(arr_ref.lbound(d).unwrap_or(1));
+        }
+        let elem_col = ColumnMeta::new(col.col_id, col.name.as_str(), target_elem);
+        let len = arr_ref.len();
+        let mut coerced_li = Vec::with_capacity(len);
+        for idx in 0..len {
+          let item = arr_ref.get_owned(idx).unwrap_or(OwnedDatum::Null);
+          if item.is_null() {
+            coerced_li.push(OwnedDatum::Null);
+            continue;
+          }
+          let coerced = coerce_for_column(&elem_col, item)?;
+          if !coerced
+            .as_datum()
+            .sql_type()
+            .is_some_and(|actual| datum_matches(target_elem, actual))
+          {
+            return Err(pg_error("42804", "array element type mismatch"));
+          }
+          coerced_li.push(coerced);
+        }
+        let has_null = coerced_li.iter().any(OwnedDatum::is_null);
+        let mut builder =
+          SqlArrayBuilder::with_dim_li(target_elem, &dim_li, &lbound_li, has_null, 0)
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        for item in coerced_li {
+          builder
+            .push_datum(item.as_datum())
+            .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        }
+        let array = builder
+          .finish()
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        Ok(OwnedDatum::Array(array))
+      }
+      OwnedDatum::Text(text) => {
+        let elem = col.elem_type.unwrap_or(SqlType::Text);
+        let arr = decode_pg_array_text(elem, text.as_bytes())
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        Ok(OwnedDatum::Array(arr))
+      }
+      _ => Err(pg_error("42804", "column requires an array value")),
+    };
+  }
+  if col.pg_type == SqlType::Vector {
+    return match value {
+      OwnedDatum::Vector(mut vec) => {
+        for val in &mut vec {
+          if !val.is_finite() {
+            return Err(pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "vector element must be finite",
+            ));
+          }
+          if *val == 0.0 {
+            *val = 0.0;
+          }
+        }
+        Ok(OwnedDatum::Vector(vec))
+      }
+      OwnedDatum::Text(text) => {
+        let mut buf = DecodeBuf::new();
+        let datum = buf
+          .decode_text(SqlType::Vector, text.as_bytes())
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        Ok(OwnedDatum::from(datum))
+      }
+      other => Ok(other),
+    };
+  }
+  if col.pg_type.is_integer() {
+    return coerce_integer_datum(col.pg_type, value);
+  }
+  if matches!(col.pg_type, SqlType::Numeric | SqlType::Money) {
+    if matches!(&value, OwnedDatum::Numeric(_)) {
+      return Ok(value);
+    }
+    let numeric = match &value {
+      OwnedDatum::Int1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(*v, 0))),
+      OwnedDatum::Uint1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
+      OwnedDatum::Uint128(v) => i128::try_from(*v)
+        .ok()
+        .map(|coef| OwnedDatum::Numeric(SqlDecimal::small(coef, 0))),
+      OwnedDatum::Float4(v) => SqlDecimal::from_str(&v.to_string())
+        .ok()
+        .map(OwnedDatum::Numeric),
+      OwnedDatum::Float8(v) => SqlDecimal::from_str(&v.to_string())
+        .ok()
+        .map(OwnedDatum::Numeric),
+      _ => None,
+    };
+    if let Some(numeric) = numeric {
+      return Ok(numeric);
+    }
+  }
+  if let OwnedDatum::Text(text) = &value
+    && !matches!(
+      col.pg_type,
+      SqlType::Text
+        | SqlType::Varchar
+        | SqlType::Bpchar
+        | SqlType::Char
+        | SqlType::Name
+        | SqlType::Cstring
+        | SqlType::Unknown
+    )
+  {
+    let mut buf = DecodeBuf::new();
+    if let Ok(datum) = buf.decode_text(col.pg_type, text.as_bytes()) {
+      return Ok(OwnedDatum::from(datum));
+    }
+  }
+  Ok(value)
+}
+
+fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDatum> {
+  if let OwnedDatum::Text(text) = &value {
+    let mut buf = DecodeBuf::new();
+    let datum = buf
+      .decode_text(target, text.as_bytes())
+      .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+    return Ok(OwnedDatum::from(datum));
+  }
+  let range_err = || {
+    exec_diag(AnyDbExecError::Expr(AnyDbExprError::NumericOutOfRange(
+      "integer",
+    )))
+  };
+  if matches!(
+    target,
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
+  ) {
+    let unsigned: u128 = match &value {
+      OwnedDatum::Uint1(v) => u128::from(*v),
+      OwnedDatum::Uint2(v) => u128::from(*v),
+      OwnedDatum::Uint4(v) => u128::from(*v),
+      OwnedDatum::Uint8(v) => u128::from(*v),
+      OwnedDatum::Uint128(v) => *v,
+      OwnedDatum::Int1(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Int2(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Int4(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Int8(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Int128(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Float4(v) => {
+        let r = f64::from(*v).round();
+        if !r.is_finite() || r < 0.0 || r >= 128.0_f64.exp2() {
+          return Err(range_err());
+        }
+        r as u128
+      }
+      OwnedDatum::Float8(v) => {
+        let r = v.round();
+        if !r.is_finite() || r < 0.0 || r >= 128.0_f64.exp2() {
+          return Err(range_err());
+        }
+        r as u128
+      }
+      OwnedDatum::Numeric(num) => num.to_u128_trunc().ok_or_else(range_err)?,
+      _ => return Ok(value),
+    };
+    return Ok(match target {
+      SqlType::Uint1 => OwnedDatum::Uint1(u8::try_from(unsigned).map_err(|_| range_err())?),
+      SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(unsigned).map_err(|_| range_err())?),
+      SqlType::Uint4 => OwnedDatum::Uint4(u32::try_from(unsigned).map_err(|_| range_err())?),
+      SqlType::Uint8 => OwnedDatum::Uint8(u64::try_from(unsigned).map_err(|_| range_err())?),
+      SqlType::Uint128 => OwnedDatum::Uint128(unsigned),
+      _ => value,
+    });
+  }
+  let signed: i128 = match &value {
+    OwnedDatum::Int1(v) => i128::from(*v),
+    OwnedDatum::Int2(v) => i128::from(*v),
+    OwnedDatum::Int4(v) => i128::from(*v),
+    OwnedDatum::Int8(v) => i128::from(*v),
+    OwnedDatum::Int128(v) => *v,
+    OwnedDatum::Uint1(v) => i128::from(*v),
+    OwnedDatum::Uint2(v) => i128::from(*v),
+    OwnedDatum::Uint4(v) => i128::from(*v),
+    OwnedDatum::Uint8(v) => i128::from(*v),
+    OwnedDatum::Uint128(v) => i128::try_from(*v).map_err(|_| range_err())?,
+    OwnedDatum::Float4(v) => {
+      let r = f64::from(*v).round();
+      if !r.is_finite() || r < i128::MIN as f64 || r >= -(i128::MIN as f64) {
+        return Err(range_err());
+      }
+      r as i128
+    }
+    OwnedDatum::Float8(v) => {
+      let r = v.round();
+      if !r.is_finite() || r < i128::MIN as f64 || r >= -(i128::MIN as f64) {
+        return Err(range_err());
+      }
+      r as i128
+    }
+    OwnedDatum::Numeric(num) => num.to_i128_trunc().ok_or_else(range_err)?,
+    _ => return Ok(value),
+  };
+  Ok(match target {
+    SqlType::Int1 => OwnedDatum::Int1(i8::try_from(signed).map_err(|_| range_err())?),
+    SqlType::Int2 => OwnedDatum::Int2(i16::try_from(signed).map_err(|_| range_err())?),
+    SqlType::Int4 => OwnedDatum::Int4(i32::try_from(signed).map_err(|_| range_err())?),
+    SqlType::Int8 => OwnedDatum::Int8(i64::try_from(signed).map_err(|_| range_err())?),
+    SqlType::Int128 => OwnedDatum::Int128(signed),
+    _ => value,
+  })
+}
+
+/// Remaps a row from the bound table into a partition child by column name.
+pub(crate) fn remap_row_if_needed(
+  src: &TableMeta,
+  dst: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> Vec<(ColId, OwnedDatum)> {
+  if src.table_id == dst.table_id {
+    return row.to_vec();
+  }
+  let mut out = Vec::with_capacity(dst.column_li.len());
+  for dcol in &dst.column_li {
+    if dcol.dropped {
+      continue;
+    }
+    let val = src
+      .column_li
+      .iter()
+      .find(|scol| !scol.dropped && scol.name.as_str().eq_ignore_ascii_case(dcol.name.as_str()))
+      .map_or(OwnedDatum::Null, |scol| col_value(row, scol.col_id));
+    out.push((dcol.col_id, val));
+  }
+  out
+}
+
+/// Projects a column-id keyed row into its dense value list.
+pub(super) fn row_value_li(row: &[(ColId, OwnedDatum)]) -> Vec<OwnedDatum> {
+  row.iter().map(|(_, value)| value.clone()).collect()
+}
+
+/// Reads one column value out of a column-id keyed row.
+pub(super) fn col_value(row: &[(ColId, OwnedDatum)], col: ColId) -> OwnedDatum {
+  row
+    .iter()
+    .find(|(id, _)| *id == col)
+    .map_or(OwnedDatum::Null, |(_, value)| value.clone())
+}
+
+/// Whether two column lists name the same set of columns.
+pub(super) fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
+  left.len() == right.len() && left.iter().all(|col| right.contains(col))
+}
+
+/// Sorted, deduplicated column set used to match an arbiter target.
+pub(super) fn col_set(col_li: &[ColId]) -> Vec<ColId> {
+  let mut out = col_li.to_vec();
+  out.sort_unstable();
+  out.dedup();
+  out
+}
+
+/// Remaps a column list from the bound table onto a partition child by name.
+pub(super) fn remap_col_li(src: &TableMeta, dst: &TableMeta, col_li: &[ColId]) -> Vec<ColId> {
+  if src.table_id == dst.table_id {
+    return col_li.to_vec();
+  }
+  col_li
+    .iter()
+    .filter_map(|col| {
+      let name = src.column(*col)?.name.as_str();
+      dst
+        .column_li
+        .iter()
+        .find(|dcol| !dcol.dropped && dcol.name.as_str().eq_ignore_ascii_case(name))
+        .map(|dcol| dcol.col_id)
+    })
+    .collect()
+}
+
+/// Maps every live column id to its ordinal in `meta.column_li`.
+pub(crate) fn col_pos_map(table: &TableMeta) -> Vec<(ColId, usize)> {
+  table
+    .column_li
+    .iter()
+    .enumerate()
+    .map(|(ord, col)| (col.col_id, ord))
+    .collect()
+}
+
+/// Whether two dense value rows compare equal column by column.
+pub(super) fn value_row_eq(left: &[OwnedDatum], right: &[OwnedDatum]) -> bool {
+  left.len() == right.len()
+    && left
+      .iter()
+      .zip(right)
+      .all(|(l, r)| cmp_datum(l, r) == Ordering::Equal)
+}
