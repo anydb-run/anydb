@@ -254,6 +254,25 @@ fn unaccent_uses_static_rule_without_decomposing_cjk() {
     "й"
   );
 
+  // Exercise both sides of every stored table slice boundary.
+  let boundary_li = [
+    ("\u{a1}", "!"),
+    ("\u{1e49}", "n"),
+    ("\u{1e4a}", "N"),
+    ("\u{2c6c}", "z"),
+    ("\u{2c6e}", "M"),
+    ("\u{1d537}", "z"),
+    ("\u{1d538}", "A"),
+    ("\u{1f129}", "(Z)"),
+  ];
+  for (input, expected) in boundary_li {
+    assert_eq!(
+      as_text(eval(&registry, "unaccent", &[text(input)], &mut host).unwrap()),
+      expected,
+      "{input}"
+    );
+  }
+
   assert_eq!(
     as_text(
       eval(

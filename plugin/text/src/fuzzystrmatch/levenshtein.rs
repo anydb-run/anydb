@@ -50,8 +50,8 @@ fn check_cost(ins: i32, del: i32, sub: i32) -> Result<Cost> {
 
 fn to_char_buf(input: &str, out: &mut [char; STACK_LEN]) -> usize {
   let mut len = 0;
-  for ch in input.chars() {
-    out[len] = ch;
+  for (slot, ch) in out.iter_mut().zip(input.chars()) {
+    *slot = ch;
     len += 1;
   }
   len

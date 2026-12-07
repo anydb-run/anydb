@@ -3,95 +3,20 @@
 //! The original perl-derived implementation is ported rule for rule. Codes are
 //! capped at four ASCII bytes, matching `dmetaphone()`/`dmetaphone_alt()`.
 
+mod meta;
+
 use anydb_base::OwnedDatum;
 use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str};
 
-/// Output buffer length (the algorithm truncates both codes to four bytes).
-const CODE_LEN: usize = 4;
-
-struct MetaString {
-  bytes: Vec<u8>,
-  len: usize,
-}
-
-impl MetaString {
-  fn new(input: &[u8]) -> Self {
-    let mut bytes = Vec::with_capacity(input.len() + 6);
-    for &byte in input {
-      bytes.push(byte.to_ascii_uppercase());
-    }
-    let len = bytes.len();
-    bytes.extend_from_slice(b"     ");
-    Self { bytes, len }
-  }
-
-  fn len(&self) -> usize {
-    self.len
-  }
-
-  fn get(&self, pos: i64) -> u8 {
-    if pos < 0 || pos as usize >= self.len {
-      return 0;
-    }
-    self.bytes[pos as usize]
-  }
-
-  fn is_vowel(&self, pos: i64) -> bool {
-    matches!(self.get(pos), b'A' | b'E' | b'I' | b'O' | b'U' | b'Y')
-  }
-
-  fn slavo_germanic(&self) -> bool {
-    self.bytes[..self.len]
-      .windows(1)
-      .any(|window| window == b"W" || window == b"K")
-      || self.bytes[..self.len]
-        .windows(2)
-        .any(|window| window == b"CZ")
-      || self.bytes[..self.len]
-        .windows(4)
-        .any(|window| window == b"WITZ")
-  }
-
-  fn string_at(&self, start: i64, length: usize, list: &[&[u8]]) -> bool {
-    if start < 0 || start as usize >= self.len {
-      return false;
-    }
-    let begin = start as usize;
-    let Some(end) = begin.checked_add(length) else {
-      return false;
-    };
-    if end > self.bytes.len() {
-      return false;
-    }
-    list
-      .iter()
-      .any(|test| test.len() == length && &self.bytes[begin..end] == *test)
-  }
-}
-
-struct CodePair {
-  primary: [u8; CODE_LEN],
-  primary_len: usize,
-  secondary: [u8; CODE_LEN],
-  secondary_len: usize,
-}
-
-fn push_code(code: &mut [u8; CODE_LEN], len: &mut usize, text: &[u8]) {
-  for &byte in text {
-    if *len < CODE_LEN {
-      code[*len] = byte;
-      *len += 1;
-    }
-  }
-}
+use self::meta::{CODE_LEN, CodeBuf, CodePair, MetaString};
 
 fn double_metaphone(input: &str) -> CodePair {
   let original = MetaString::new(input.as_bytes());
   let length = original.len() as i64;
   let last = length - 1;
   let mut current: i64 = 0;
-  let mut primary: Vec<u8> = Vec::new();
-  let mut secondary: Vec<u8> = Vec::new();
+  let mut primary = CodeBuf::new();
+  let mut secondary = CodeBuf::new();
 
   if original.string_at(0, 2, &[b"GN", b"KN", b"PN", b"WR", b"PS"]) {
     current += 1;
@@ -780,43 +705,20 @@ fn double_metaphone(input: &str) -> CodePair {
       _ => current += 1,
     }
   }
-
-  let mut code_pair = CodePair {
-    primary: [0; CODE_LEN],
-    primary_len: 0,
-    secondary: [0; CODE_LEN],
-    secondary_len: 0,
-  };
-  push_code(&mut code_pair.primary, &mut code_pair.primary_len, &primary);
-  push_code(
-    &mut code_pair.secondary,
-    &mut code_pair.secondary_len,
-    &secondary,
-  );
-  code_pair
-}
-
-/// Returns the primary and alternate codes as ASCII strings.
-pub fn dmetaphone_encode(input: &str) -> (String, String) {
-  let code_pair = double_metaphone(input);
-  (
-    code_string(&code_pair.primary, code_pair.primary_len),
-    code_string(&code_pair.secondary, code_pair.secondary_len),
-  )
-}
-
-fn code_string(code: &[u8; CODE_LEN], len: usize) -> String {
-  code[..len].iter().map(|byte| char::from(*byte)).collect()
+  CodePair { primary, secondary }
 }
 
 fn handler(arg_li: &[OwnedDatum], alt: bool, name: &str) -> Result<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
-  let (primary, secondary) = dmetaphone_encode(datum_str(input)?);
-  Ok(OwnedDatum::Text(
-    if alt { secondary } else { primary }.into(),
-  ))
+  let code_pair = double_metaphone(datum_str(input)?);
+  let code = if alt {
+    &code_pair.secondary
+  } else {
+    &code_pair.primary
+  };
+  Ok(OwnedDatum::Text(code.string().into()))
 }
 
 pub fn fn_dmetaphone(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {

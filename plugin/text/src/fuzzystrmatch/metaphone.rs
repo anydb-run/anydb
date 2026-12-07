@@ -14,14 +14,14 @@ const MAX_METAPHONE_STRLEN: usize = 255;
 const SQLSTATE_2200F: &str = "2200F";
 
 /// Metaphone bit flags indexed by `A`-`Z`.
-const CODES: [u8; 26] = [
+const CODE_TABLE: [u8; 26] = [
   1, 16, 4, 16, 9, 2, 4, 16, 9, 2, 0, 2, 2, 2, 1, 4, 0, 2, 4, 4, 1, 0, 0, 0, 8, 0,
 ];
 
 fn getcode(byte: u8) -> u8 {
   let upper = byte.to_ascii_uppercase();
   if upper.is_ascii_uppercase() {
-    CODES[(upper - b'A') as usize]
+    CODE_TABLE[(upper - b'A') as usize]
   } else {
     0
   }
@@ -86,7 +86,7 @@ fn push(out: &mut [u8; MAX_METAPHONE_STRLEN], len: &mut usize, byte: u8, max_len
 }
 
 /// Computes the Metaphone code into a stack buffer; returns its valid length.
-pub fn metaphone_encode(input: &str, max_len: usize) -> ([u8; MAX_METAPHONE_STRLEN], usize) {
+fn metaphone_encode(input: &str, max_len: usize) -> ([u8; MAX_METAPHONE_STRLEN], usize) {
   let raw = input.as_bytes();
   let mut out = [0_u8; MAX_METAPHONE_STRLEN];
   let mut out_len = 0;
