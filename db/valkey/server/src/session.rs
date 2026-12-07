@@ -16,6 +16,8 @@ use crate::{
   acl::AclPolicy,
   auth::ValkeyAclUser,
   error::{Error, Result},
+  pubsub::PubSubState,
+  txn::TxnState,
 };
 
 /// Upper bound of one dehydrated overlay.
@@ -64,6 +66,10 @@ pub struct ValkeySession {
   pub in_multi: bool,
   /// Whether the session holds a pub/sub subscription.
   pub subscribed: bool,
+  /// Pub/sub subscriptions and out-of-band message queue.
+  pub pubsub: PubSubState,
+  /// Optimistic transaction state.
+  pub txn: TxnState,
   /// Bytes of a partially received command still buffered.
   pub buffered_byte: usize,
   /// Whether the buffered bytes end in a partial RESP frame.
@@ -105,6 +111,8 @@ impl ValkeySession {
       usage_sink: None,
       in_multi: false,
       subscribed: false,
+      pubsub: PubSubState::new(),
+      txn: TxnState::new(),
       buffered_byte: 0,
       partial_frame: false,
       node_id,
@@ -139,7 +147,11 @@ impl ValkeySession {
   /// Whether the session sits at a clean dehydration boundary.
   #[must_use]
   pub fn is_clean_idle(&self) -> bool {
-    !self.in_multi && !self.subscribed && self.buffered_byte == 0 && !self.partial_frame
+    !self.in_multi
+      && !self.subscribed
+      && !self.txn.has_watch()
+      && self.buffered_byte == 0
+      && !self.partial_frame
   }
 
   /// Installs one resolved identity and policy.
