@@ -7,19 +7,21 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{EngineKind, Error as BaseError, TimeoutBudget, now_us};
+use anydb_base::{EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, InlineOutcome,
   ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_proto::{
-  AUTH_MYSQL_NATIVE_PASSWORD, AuthPlugin, CLIENT_MULTI_STATEMENTS, CLIENT_SSL, COM_PING, COM_QUIT,
-  HandshakeResponse41, HandshakeV10, PacketHeader, SERVER_CAPABILITY, SERVER_STATUS_AUTOCOMMIT,
-  SERVER_VERSION, SSL_REQUEST_LEN, SslRequest, sha256_digest, verify_credential,
+  AUTH_MYSQL_NATIVE_PASSWORD, AuthPlugin, CLIENT_DEPRECATE_EOF, CLIENT_MULTI_STATEMENTS,
+  CLIENT_SSL, COM_PING, COM_QUIT, HandshakeResponse41, HandshakeV10, PacketHeader,
+  SERVER_CAPABILITY, SERVER_STATUS_AUTOCOMMIT, SERVER_VERSION, SSL_REQUEST_LEN, SslRequest,
+  caching_sha2_password, verify_credential,
 };
 use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
+use getrandom::fill as fill_random;
 use hio::{Either, select, sync::AbortToken, time::timeout};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -41,6 +43,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Multi-statement scripts are not wired yet, so the bit is cleared before it
 /// reaches the client.
 const HANDSHAKE_CAPABILITY: u32 = SERVER_CAPABILITY & !CLIENT_MULTI_STATEMENTS;
+/// `AuthMoreData` payload acknowledging `caching_sha2_password` fast auth.
+const AUTH_MORE_DATA_FAST_OK: [u8; 2] = [0x01, 0x03];
+/// `AuthMoreData` payload requesting the plaintext password over TLS.
+const AUTH_MORE_DATA_FULL_AUTH: [u8; 2] = [0x01, 0x04];
 
 /// Active MariaDB session transport and state.
 pub struct MariaDbConn {
@@ -72,8 +78,6 @@ pub struct MariaDbServer {
   node_id: u64,
   /// Next wire connection identifier.
   conn_id: Cell<u32>,
-  /// Scramble generator counter.
-  scramble_seed: Cell<u64>,
 }
 
 impl MariaDbServer {
@@ -95,7 +99,6 @@ impl MariaDbServer {
       usage: None,
       node_id: 0,
       conn_id: Cell::new(0),
-      scramble_seed: Cell::new(0),
     }
   }
 
@@ -156,29 +159,26 @@ impl MariaDbServer {
     id
   }
 
-  /// Generates `len` scramble bytes.
-  fn scramble(&self, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len.next_multiple_of(32));
-    let mut counter = self.scramble_seed.get();
-    while out.len() < len {
-      let now = u64::try_from(now_us()).unwrap_or(0);
-      let mut seed = Vec::with_capacity(24);
-      seed.extend_from_slice(&counter.to_le_bytes());
-      seed.extend_from_slice(&now.to_le_bytes());
-      seed.extend_from_slice(&u64::from(self.conn_id.get()).to_le_bytes());
-      out.extend_from_slice(&sha256_digest(&seed));
-      counter = counter.wrapping_add(1);
-    }
-    self.scramble_seed.set(counter);
-    out.truncate(len);
-    // A scramble travels through NUL-terminated handshake fields, so a zero
-    // byte would be lost by peers that treat the field as a C string.
-    for byte in &mut out {
-      if *byte == 0 {
-        *byte = 1;
+  /// Generates the challenge nonce of one authentication plugin.
+  ///
+  /// The nonce comes from the operating system CSPRNG, so a captured challenge
+  /// never repeats. `mysql_native_password` and `caching_sha2_password` travel
+  /// through NUL-terminated handshake fields, so every zero byte is mapped into
+  /// `1..=255`; `client_ed25519` carries an exact byte string and keeps the raw
+  /// random bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Auth`] when the OS entropy source fails.
+  fn scramble(plugin: AuthPlugin) -> Result<Vec<u8>> {
+    let mut raw = vec![0_u8; plugin.scramble_len()];
+    fill_random(&mut raw).map_err(|_| Error::Auth)?;
+    if plugin != AuthPlugin::ClientEd25519 {
+      for byte in &mut raw {
+        *byte = (*byte % 255) + 1;
       }
     }
-    out
+    Ok(raw)
   }
 
   /// Negotiates one accepted transport into an authenticated connection.
@@ -245,7 +245,8 @@ impl MariaDbServer {
       .connect_attr
       .and_then(|raw| connect_attr(raw, TENANT_ATTR))
       .map(str::to_owned);
-    let peer_host = wire.peer().map(|addr| addr.ip().to_string());
+    // An IPv4-mapped IPv6 peer must match the same ACL as its IPv4 form.
+    let peer_host = wire.peer().map(|addr| addr.ip().to_canonical().to_string());
     let login_req = EngineLoginReq {
       engine: EngineKind::MariaDb,
       role_name: &username,
@@ -270,13 +271,17 @@ impl MariaDbServer {
       }
     };
 
+    // An empty plugin name means the client did not negotiate `CLIENT_PLUGIN_AUTH`
+    // and therefore uses the plugin advertised by the handshake. Any other name
+    // is compared with the resolved plugin; an unknown one is switched like a
+    // known mismatch instead of failing before negotiation.
     let client_plugin = if plugin_name.is_empty() {
-      AuthPlugin::MysqlNativePassword
+      Some(AuthPlugin::MysqlNativePassword)
     } else {
-      AuthPlugin::from_name(plugin_name.as_bytes()).map_err(|_| Error::Auth)?
+      AuthPlugin::from_name(plugin_name.as_bytes()).ok()
     };
-    if client_plugin != login.plugin {
-      let switched = self.scramble(login.plugin.scramble_len());
+    if client_plugin != Some(login.plugin) {
+      let switched = Self::scramble(login.plugin)?;
       wire
         .write_packet(
           &auth_switch_payload(login.plugin, &switched),
@@ -288,7 +293,33 @@ impl MariaDbServer {
       client_response = next_packet;
       scramble = switched;
     }
-    if !verify_credential(&login.credential, &scramble, &client_response) {
+    if login.plugin == AuthPlugin::CachingSha2Password {
+      if verify_credential(&login.credential, &scramble, &client_response) {
+        wire
+          .write_packet(&AUTH_MORE_DATA_FAST_OK, seq.wrapping_add(1))
+          .await?;
+        seq = seq.wrapping_add(1);
+      } else if wire.is_tls() {
+        wire
+          .write_packet(&AUTH_MORE_DATA_FULL_AUTH, seq.wrapping_add(1))
+          .await?;
+        let (next_seq, password) = read_packet_abort(&mut wire, &abort).await?;
+        seq = next_seq;
+        let password = password.strip_suffix(&[0]).unwrap_or(&password);
+        let token = caching_sha2_password(password, &scramble);
+        if !verify_credential(&login.credential, &scramble, &token) {
+          let diag = access_denied(&username, peer_host.as_deref().unwrap_or(""));
+          let _ = send_error(&mut wire, seq, &diag).await;
+          return Err(Error::Auth);
+        }
+      } else {
+        // A plaintext peer cannot be asked for the password; reject it instead
+        // of sending the full-auth request in the clear.
+        let diag = access_denied(&username, peer_host.as_deref().unwrap_or(""));
+        let _ = send_error(&mut wire, seq, &diag).await;
+        return Err(Error::Auth);
+      }
+    } else if !verify_credential(&login.credential, &scramble, &client_response) {
       let diag = access_denied(&username, peer_host.as_deref().unwrap_or(""));
       let _ = send_error(&mut wire, seq, &diag).await;
       return Err(Error::Auth);
@@ -311,7 +342,8 @@ impl MariaDbServer {
       return Err(Error::Canceled);
     }
     let usage_sink = self.usage.as_ref().map(UsageSender::sink);
-    let session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
+    let mut session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
+    session.client_deprecate_eof = response.capability & CLIENT_DEPRECATE_EOF != 0;
     if let Err(err) = wire
       .write_packet(&ok_payload(SERVER_STATUS_AUTOCOMMIT), seq.wrapping_add(1))
       .await
@@ -334,7 +366,7 @@ impl MariaDbServer {
     abort: &AbortToken,
   ) -> Result<(Vec<u8>, u8, Vec<u8>)> {
     let capability = self.capability();
-    let scramble = self.scramble(AuthPlugin::MysqlNativePassword.scramble_len());
+    let scramble = Self::scramble(AuthPlugin::MysqlNativePassword)?;
     let mut body = Vec::with_capacity(96);
     HandshakeV10::new(
       SERVER_VERSION,
@@ -443,15 +475,26 @@ impl ProtocolServerSpi for MariaDbServer {
       }
       // An explicit transaction keeps the session hot: dehydrating it would
       // lose the open transaction, so the loop waits for the next command.
+      // Parking also drops every buffered byte, so a pipelined command or a
+      // partial frame must first be drained to a clean message boundary.
       let can_park = !conn.session.in_txn;
-      if handled && can_park && idle_park_delay.is_zero() && conn.wire.buffered() == 0 {
+      if handled && can_park && idle_park_delay.is_zero() && conn.wire.is_clean_idle() {
         return self.park_conn(conn, abort);
       }
       let read = if handled && can_park {
         match timeout(idle_park_delay, conn.wire.read_packet()).await {
           Ok(Ok(Some(packet))) => Some(packet),
           Ok(Ok(None) | Err(_)) => None,
-          Err(_) => return self.park_conn(conn, abort),
+          Err(_) if conn.wire.is_clean_idle() => return self.park_conn(conn, abort),
+          Err(_) => {
+            // The idle window closed in the middle of a frame; finish it before
+            // the next parking decision instead of dropping its bytes.
+            match select(abort.aborted(), conn.wire.read_packet()).await {
+              Either::Left(()) => None,
+              Either::Right(Ok(Some(packet))) => Some(packet),
+              Either::Right(Ok(None) | Err(_)) => None,
+            }
+          }
         }
       } else {
         match select(abort.aborted(), conn.wire.read_packet()).await {
@@ -537,16 +580,13 @@ impl ProtocolServerSpi for MariaDbServer {
     match payload {
       [COM_QUIT] => InlineOutcome::Close,
       [COM_PING] => {
-        let status = slot
-          .session
-          .as_deref()
-          .map_or(SERVER_STATUS_AUTOCOMMIT, |session| {
-            if session.var.autocommit {
-              SERVER_STATUS_AUTOCOMMIT
-            } else {
-              0
-            }
-          });
+        // The live session variables may already be dehydrated, so the parked
+        // copy is the authoritative autocommit bit.
+        let status = if slot.autocommit {
+          SERVER_STATUS_AUTOCOMMIT
+        } else {
+          0
+        };
         let body = ok_payload(status);
         let reply = PacketHeader {
           payload_len: body.len() as u32,

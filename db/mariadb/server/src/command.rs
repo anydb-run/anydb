@@ -85,9 +85,8 @@ pub(crate) async fn dispatch(
       Ok(Control::Continue)
     }
     Command::FieldList(_) => {
-      wire
-        .write_packet(&eof_payload(status(session)), seq.wrapping_add(1))
-        .await?;
+      let terminator = result_terminator(status(session), session.client_deprecate_eof);
+      wire.write_packet(&terminator, seq.wrapping_add(1)).await?;
       Ok(Control::Continue)
     }
     Command::Query(sql) => handle_query(wire, session, seq, sql, abort).await,
@@ -247,9 +246,22 @@ async fn handle_execute(
     } else {
       prepared.param_type.as_slice()
     };
+    let param_iter = match exec.param_iter(type_li) {
+      Ok(param_iter) => param_iter,
+      Err(err) => {
+        send_error(wire, seq, &Error::Proto(err).diag()).await?;
+        return Ok(Control::Continue);
+      }
+    };
     let mut value_li = Vec::with_capacity(usize::from(exec.param_count));
-    for value in exec.param_iter(type_li)? {
-      value_li.push(binary_text(&value?));
+    for value in param_iter {
+      match value {
+        Ok(value) => value_li.push(binary_text(&value)),
+        Err(err) => {
+          send_error(wire, seq, &Error::Proto(err).diag()).await?;
+          return Ok(Control::Continue);
+        }
+      }
     }
     if exec.new_params_bound
       && let Some(entry) = session.prepared_mut(exec.stmt_id)
@@ -526,7 +538,8 @@ async fn send_result_set(
     wire.write_packet(&body, next).await?;
     next = next.wrapping_add(1);
   }
-  let terminator = result_terminator(status(session));
+  let status = status(session);
+  let terminator = result_terminator(status, session.client_deprecate_eof);
   wire.write_packet(&terminator, next).await?;
   next = next.wrapping_add(1);
   for row in row_li {
@@ -545,7 +558,10 @@ async fn send_result_set(
     next = next.wrapping_add(1);
   }
   wire
-    .write_packet(&result_terminator(status(session)), next)
+    .write_packet(
+      &result_terminator(status, session.client_deprecate_eof),
+      next,
+    )
     .await
 }
 

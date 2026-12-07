@@ -9,6 +9,9 @@ use crate::{
   rt::{Key, TableRef, Thread, Value, number_text},
 };
 
+/// Maximum metamethod hops followed without executing a new instruction.
+pub(super) const MAX_META_DEPTH: usize = 200;
+
 /// Arithmetic operations with metamethod fallbacks.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ArithOp {
@@ -250,7 +253,7 @@ pub(super) fn get_table<H: LuaHostSpi>(
   mut table: Value,
   key: Value,
 ) -> Result<Value> {
-  for _ in 0..200 {
+  for _ in 0..MAX_META_DEPTH {
     match table {
       Value::Table(shared) => {
         let raw = match Key::from_value(&key) {
@@ -309,35 +312,40 @@ pub(super) fn set_table<H: LuaHostSpi>(
   key: Value,
   value: Value,
 ) -> Result<()> {
-  let Value::Table(shared) = table else {
+  if !matches!(table, Value::Table(_)) {
     if let Some(meta) = metamethod(ctx, &table, "__newindex") {
       let _ = call_sync(thread, ctx, meta, vec![table, key, value])?;
       return Ok(());
     }
     return Err(Error::Runtime("attempt to index a non-table value"));
-  };
+  }
   let Some(index) = Key::from_value(&key) else {
     return Err(Error::Runtime("table index is nil"));
   };
-  let exists = !matches!(shared.borrow().raw_get(&index), Value::Nil);
-  if exists {
-    shared.borrow_mut().raw_set(index, value);
-    return Ok(());
-  }
-  let table_value = Value::Table(Rc::clone(&shared));
-  if let Some(meta) = metamethod(ctx, &table_value, "__newindex") {
-    match meta {
-      Value::Table(target) => {
-        return set_table(thread, ctx, Value::Table(target), key, value);
-      }
-      _ => {
+  let mut current = table;
+  for _ in 0..MAX_META_DEPTH {
+    let Value::Table(shared) = current else {
+      return Err(Error::Runtime("attempt to index a non-table value"));
+    };
+    let exists = !matches!(shared.borrow().raw_get(&index), Value::Nil);
+    if exists {
+      shared.borrow_mut().raw_set(index.clone(), value);
+      return Ok(());
+    }
+    let table_value = Value::Table(Rc::clone(&shared));
+    match metamethod(ctx, &table_value, "__newindex") {
+      Some(Value::Table(target)) => current = Value::Table(target),
+      Some(meta) => {
         let _ = call_sync(thread, ctx, meta, vec![table_value, key, value])?;
+        return Ok(());
+      }
+      None => {
+        shared.borrow_mut().raw_set(index, value);
         return Ok(());
       }
     }
   }
-  shared.borrow_mut().raw_set(index, value);
-  Ok(())
+  Err(Error::Runtime("metamethod chain is too deep"))
 }
 
 /// Projects any value to text, honoring `__tostring`.

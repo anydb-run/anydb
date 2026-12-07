@@ -15,6 +15,9 @@ use crate::{
   value::LuaValue,
 };
 
+/// Positional constructor fields flushed per `SetList` instruction.
+const TABLE_BATCH: u32 = 50;
+
 /// Compiles one parsed chunk into its top-level prototype.
 pub fn compile(body: &FuncBody) -> Result<LuaProto> {
   let mut cx = Compiler {
@@ -324,12 +327,12 @@ impl Compiler {
 
   fn block(&mut self, f: usize, body: &Block) -> Result<()> {
     self.push_scope(f);
-    self.stmts(f, body)?;
+    self.stmt_li(f, body)?;
     self.pop_scope(f);
     Ok(())
   }
 
-  fn stmts(&mut self, f: usize, body: &Block) -> Result<()> {
+  fn stmt_li(&mut self, f: usize, body: &Block) -> Result<()> {
     for stmt in body {
       self.stmt(f, stmt)?;
     }
@@ -417,8 +420,10 @@ impl Compiler {
 
   fn call_expr(&mut self, f: usize, expr: &Expr, dst: u32, mode: RetMode) -> Result<()> {
     match expr {
-      Expr::Call(func, args) => self.call(f, CallTarget::Plain(func), args, dst, mode),
-      Expr::Method(obj, name, args) => self.call(f, CallTarget::Method(obj, name), args, dst, mode),
+      Expr::Call(func, arg_li) => self.call(f, CallTarget::Plain(func), arg_li, dst, mode),
+      Expr::Method(obj, name, arg_li) => {
+        self.call(f, CallTarget::Method(obj, name), arg_li, dst, mode)
+      }
       _ => Err(Error::Syntax(Box::from("expected a function call"))),
     }
   }
@@ -427,7 +432,7 @@ impl Compiler {
     &mut self,
     f: usize,
     target: CallTarget<'_>,
-    args: &[Expr],
+    arg_li: &[Expr],
     dst: u32,
     mode: RetMode,
   ) -> Result<()> {
@@ -451,9 +456,9 @@ impl Compiler {
         fixed = 0;
       }
     }
-    let n = args.len();
+    let n = arg_li.len();
     let mut expand = false;
-    for (idx, arg) in args.iter().enumerate() {
+    for (idx, arg) in arg_li.iter().enumerate() {
       let reg = if fixed == 0 && idx == 0 {
         base
       } else {
@@ -484,12 +489,21 @@ impl Compiler {
   fn table(&mut self, f: usize, field_li: &[Field], dst: u32) -> Result<()> {
     self.emit(f, Instr::NewTable(dst));
     let mark = self.func_li[f].next_reg;
-    let mut list_li = Vec::new();
+    let mut batch_start = mark;
+    let mut batch_cnt = 0u32;
+    let mut list_cnt = 0u32;
     let mut tail = None;
     let n = field_li.len();
     for (idx, field) in field_li.iter().enumerate() {
       match field {
         Field::Pos(expr) if idx + 1 == n && can_multi(expr) => {
+          if batch_cnt > 0 {
+            self.emit(f, Instr::SetList(dst, batch_start, batch_cnt, list_cnt + 1));
+            list_cnt += batch_cnt;
+            batch_cnt = 0;
+            self.func_li[f].next_reg = mark;
+            batch_start = mark;
+          }
           let reg = self.alloc(f)?;
           self.expr_expand(f, expr, reg)?;
           tail = Some(reg);
@@ -497,7 +511,14 @@ impl Compiler {
         Field::Pos(expr) => {
           let reg = self.alloc(f)?;
           self.expr_to(f, expr, reg)?;
-          list_li.push(reg);
+          batch_cnt += 1;
+          if batch_cnt >= TABLE_BATCH {
+            self.emit(f, Instr::SetList(dst, batch_start, batch_cnt, list_cnt + 1));
+            list_cnt += batch_cnt;
+            batch_cnt = 0;
+            self.func_li[f].next_reg = mark;
+            batch_start = mark;
+          }
         }
         Field::Named(name, expr) => {
           let top = self.func_li[f].next_reg;
@@ -520,9 +541,9 @@ impl Compiler {
         }
       }
     }
-    let list_cnt = list_li.len() as u32;
-    if list_cnt > 0 {
-      self.emit(f, Instr::SetList(dst, mark, list_cnt, 1));
+    if batch_cnt > 0 {
+      self.emit(f, Instr::SetList(dst, batch_start, batch_cnt, list_cnt + 1));
+      list_cnt += batch_cnt;
     }
     if let Some(reg) = tail {
       let base = list_cnt + 1;

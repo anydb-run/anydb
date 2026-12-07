@@ -26,6 +26,7 @@ anydb_net.workspace = true
 anydb_sql_ir.workspace = true
 anydb_tenant.workspace = true
 anydb_usage.workspace = true
+getrandom = "0.4.3"
 hio = { workspace = true, features = ["tcp", "tls", "sync"] }
 hipstr.workspace = true
 hio_sync.workspace = true

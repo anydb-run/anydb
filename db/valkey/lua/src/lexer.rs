@@ -402,7 +402,7 @@ impl<'a> Lexer<'a> {
       let raw = self.src.get(digits..self.pos).unwrap_or(&[]);
       let text = String::from_utf8_lossy(raw);
       let value =
-        i64::from_str_radix(&text, 16).map_err(|_| self.err("malformed hexadecimal number"))?;
+        u64::from_str_radix(&text, 16).map_err(|_| self.err("malformed hexadecimal number"))?;
       return Ok(value as f64);
     }
     while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
@@ -436,7 +436,7 @@ impl<'a> Lexer<'a> {
 
   fn short_str(&mut self, quote: u8) -> Result<Box<str>> {
     self.pos += 1;
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     loop {
       let Some(byte) = self.peek() else {
         return Err(self.err("unfinished string"));
@@ -447,33 +447,49 @@ impl<'a> Lexer<'a> {
           self.line += 1;
           return Err(self.err("unfinished string"));
         }
-        raw if raw == quote => return Ok(out.into_boxed_str()),
+        b'\r' => return Err(self.err("unfinished string")),
+        raw if raw == quote => return self.finish_string(out),
         b'\\' => self.escape(&mut out)?,
-        raw => out.push(char::from(raw)),
+        raw => out.push(raw),
       }
     }
   }
 
-  fn escape(&mut self, out: &mut String) -> Result<()> {
+  fn finish_string(&self, out: Vec<u8>) -> Result<Box<str>> {
+    String::from_utf8(out)
+      .map(String::into_boxed_str)
+      .map_err(|_| self.err("string escape does not form valid UTF-8"))
+  }
+
+  fn escape(&mut self, out: &mut Vec<u8>) -> Result<()> {
     let Some(byte) = self.peek() else {
       return Err(self.err("unfinished escape"));
     };
     self.pos += 1;
     match byte {
-      b'a' => out.push('\u{7}'),
-      b'b' => out.push('\u{8}'),
-      b'f' => out.push('\u{c}'),
-      b'n' => out.push('\n'),
-      b'r' => out.push('\r'),
-      b't' => out.push('\t'),
-      b'v' => out.push('\u{b}'),
+      b'a' => out.push(0x07),
+      b'b' => out.push(0x08),
+      b'f' => out.push(0x0c),
+      b'n' => out.push(b'\n'),
+      b'r' => out.push(b'\r'),
+      b't' => out.push(b'\t'),
+      b'v' => out.push(0x0b),
       b'\n' => {
-        out.push('\n');
+        out.push(b'\n');
         self.line += 1;
       }
-      b'\\' => out.push('\\'),
-      b'"' => out.push('"'),
-      b'\'' => out.push('\''),
+      b'\r' => {
+        if self.peek() == Some(b'\n') {
+          self.pos += 1;
+        }
+        out.push(b'\n');
+        self.line += 1;
+      }
+      b'\\' => out.push(b'\\'),
+      b'"' => out.push(b'"'),
+      b'\'' => out.push(b'\''),
+      b'[' => out.push(b'['),
+      b']' => out.push(b']'),
       b'0'..=b'9' => {
         let mut code = u32::from(byte - b'0');
         let mut cnt = 1;
@@ -486,8 +502,10 @@ impl<'a> Lexer<'a> {
           code = code * 10 + u32::from(next - b'0');
           cnt += 1;
         }
-        let ch = char::from_u32(code).unwrap_or('\u{fffd}');
-        out.push(ch);
+        if code > 255 {
+          return Err(self.err("decimal escape is too large"));
+        }
+        out.push(code as u8);
       }
       _ => return Err(self.err("invalid escape sequence")),
     }

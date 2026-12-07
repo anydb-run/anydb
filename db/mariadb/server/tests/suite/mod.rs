@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod command;
+pub mod host;
 pub mod idle;
 pub mod lease;
 pub mod module;

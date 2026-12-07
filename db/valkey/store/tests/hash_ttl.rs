@@ -484,6 +484,95 @@ fn field_ttl_commands_reject_other_types() {
 }
 
 #[test]
+fn hset_overwrite_clears_field_ttl() {
+  let f = fixture();
+  let base = now_ms();
+
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1")])).unwrap();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"a".to_vec()], 2_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hset(b"h", &[pair(b"a", b"2")])).unwrap(),
+    0
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![-1]
+  );
+  set_now(base + 2_001);
+  assert_eq!(
+    block_on(f.store.hget(b"h", b"a")).unwrap(),
+    Some(b"2".to_vec())
+  );
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 1);
+
+  set_now(base);
+  block_on(f.store.hset(b"e", &field_pair_li("f", 65))).unwrap();
+  let version = f.meta(b"e").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"e", &[b"f00".to_vec()], 2_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hset(b"e", &[pair(b"f00", b"new")])).unwrap(),
+    0
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"e", &[b"f00".to_vec()])).unwrap(),
+    vec![-1]
+  );
+  set_now(base + 2_001);
+  assert_eq!(
+    block_on(f.store.hget(b"e", b"f00")).unwrap(),
+    Some(b"new".to_vec())
+  );
+  // The cleared deadline must also disappear from the expiry index, otherwise
+  // `HLEN` would subtract the field twice.
+  assert_eq!(block_on(f.store.hlen(b"e")).unwrap(), 65);
+  assert_eq!(f.counter_sum(version), 65);
+}
+
+#[test]
+fn hdel_ttl_hash_touches_only_requested_rows() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"f00".to_vec()], 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(base + 1_001);
+  // Counting the expired index entry keeps `HLEN` O(1) and leaves data rows.
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+  assert!(f.row(version, b"f00").is_some());
+
+  // The expired field is removed physically but does not count toward the reply.
+  assert_eq!(block_on(f.store.hdel(b"h", &[b"f00".to_vec()])).unwrap(), 0);
+  assert!(f.row(version, b"f00").is_none());
+  assert_eq!(f.counter_sum(version), 64);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+
+  assert_eq!(block_on(f.store.hdel(b"h", &[b"f01".to_vec()])).unwrap(), 1);
+  assert_eq!(f.counter_sum(version), 63);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 63);
+}
+
+#[test]
 fn promotion_preserves_field_ttl() {
   let f = fixture();
   let base = now_ms();

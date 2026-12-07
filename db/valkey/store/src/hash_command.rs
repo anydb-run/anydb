@@ -56,6 +56,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             .iter_mut()
             .find(|item| item.field.as_slice() == field.as_slice())
           {
+            // `HSET` overwrites the value and clears any field-level TTL.
+            existing.expire_at_ms = 0;
             existing.value = value.clone();
           } else {
             field_li.push(HashField {
@@ -120,8 +122,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .flatten();
       match row {
         Some((expire, value)) if hash_live(expire, now) => Some(value),
-        Some(_) => {
-          self.push_row_delete(meta.version, field, &mut mutation_li);
+        Some((expire, _)) => {
+          self.push_row_cleanup(meta.version, expire, field, &mut mutation_li);
           let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
           *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
           self
@@ -169,8 +171,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       for (field, row) in unique_li.iter().zip(row_li) {
         match row {
           Some((expire, value)) if hash_live(expire, now) => value_li.push(Some(value)),
-          Some(_) => {
-            self.push_row_delete(meta.version, field, &mut mutation_li);
+          Some((expire, _)) => {
+            self.push_row_cleanup(meta.version, expire, field, &mut mutation_li);
             *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
             value_li.push(None);
           }
@@ -272,15 +274,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         meta: &meta,
         now,
       };
-      if hash_has_ttl(&meta) {
-        self
-          .hdel_external_ttl(&ctx, &requested, &mut mutation_li)
-          .await?
-      } else {
-        self
-          .hdel_external(&ctx, &requested, &mut mutation_li)
-          .await?
-      }
+      self
+        .hdel_external(&ctx, &requested, &mut mutation_li)
+        .await?
     };
     self.finish_txn(txn, mutation_li).await?;
     Ok(cnt)
@@ -405,7 +401,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     };
     self.finish_txn(txn, mutation_li).await?;
-    Ok(next)
+    Ok(normalize_zero(next))
   }
 
   /// `HEXISTS`: whether one field is live.
@@ -429,10 +425,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?;
       u64::try_from(live.len()).map_err(|_| Error::TooLarge)?
     } else if hash_has_ttl(&meta) {
-      let live = self
-        .hash_external_live(&view, key, &meta, now, &mut mutation_li)
-        .await?;
-      u64::try_from(live.len()).map_err(|_| Error::TooLarge)?
+      // The counters include every stored row; only the bounded expired index
+      // prefix has to be read to discard fields whose deadline already passed.
+      let total = self.hash_counter_total(&view, meta.version).await?;
+      let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
+      let live = total.saturating_sub(expired);
+      if live == 0 {
+        self.push_drop(key, &meta, &mut mutation_li)?;
+      }
+      live
     } else {
       self.hash_counter_total(&view, meta.version).await?
     };
@@ -495,12 +496,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for (position, idx) in idx_li.iter().enumerate() {
       let (field, value) = &pair_li[*idx];
       match row_li.get(position).and_then(Option::as_ref) {
-        Some((expire, _)) if hash_live(*expire, ctx.now) => {
-          self.hash_put_row(ctx.meta.version, field, *expire, value, mutation_li);
-        }
-        Some(_) => {
+        Some((expire, _)) => {
+          // `HSET` overwrites the value and clears any field-level TTL.
+          if *expire > 0 {
+            self.push_index_delete(ctx.meta.version, *expire, field, mutation_li);
+          }
           self.hash_put_row(ctx.meta.version, field, 0, value, mutation_li);
-          cnt += 1;
+          if !hash_live(*expire, ctx.now) {
+            cnt += 1;
+          }
         }
         None => {
           self.hash_put_row(ctx.meta.version, field, 0, value, mutation_li);
@@ -532,7 +536,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .flatten();
     match row {
       Some((expire, _)) if hash_live(expire, ctx.now) => Ok(false),
-      Some(_) => {
+      Some((expire, _)) => {
+        if expire > 0 {
+          self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
+        }
         self.hash_put_row(ctx.meta.version, field, 0, value, mutation_li);
         Ok(true)
       }
@@ -568,6 +575,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(cnt)
   }
 
+  /// Deletes only the requested field rows, never sweeping the whole hash.
+  ///
+  /// Rows whose deadline already passed are removed as well, but only live
+  /// fields count toward the reply; every removed row also removes its expiry
+  /// index entry and decrements the owning counter shard.
   async fn hdel_external(
     &self,
     ctx: &HashViewCtx<'_, '_, B>,
@@ -581,9 +593,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
     let mut cnt = 0_u64;
     for (field, row) in field_li.iter().zip(row_li) {
-      if row.is_some() {
-        self.push_row_delete(ctx.meta.version, field, mutation_li);
-        *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
+      let Some((expire, _)) = row else {
+        continue;
+      };
+      self.push_row_cleanup(ctx.meta.version, expire, field, mutation_li);
+      *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
+      if hash_live(expire, ctx.now) {
         cnt += 1;
       }
     }
@@ -591,33 +606,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self
         .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;
-    }
-    Ok(cnt)
-  }
-
-  async fn hdel_external_ttl(
-    &self,
-    ctx: &HashViewCtx<'_, '_, B>,
-    requested: &HashSet<&[u8]>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<u64> {
-    let scan = self
-      .hash_live_scan(ctx.view, ctx.meta, ctx.now, mutation_li)
-      .await?;
-    let mut kept = Vec::with_capacity(scan.field_li.len());
-    let mut cnt = 0_u64;
-    for field in scan.field_li {
-      if requested.contains(field.field.as_slice()) {
-        self.push_row_delete(ctx.meta.version, &field.field, mutation_li);
-        cnt += 1;
-      } else {
-        kept.push(field);
-      }
-    }
-    if kept.is_empty() {
-      self.push_drop(ctx.key, ctx.meta, mutation_li)?;
-    } else {
-      self.hash_counter_rewrite(ctx.meta.version, &kept, mutation_li);
     }
     Ok(cnt)
   }
@@ -649,7 +637,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         );
         Ok(next)
       }
-      Some(_) => {
+      Some((expire, _)) => {
+        if expire > 0 {
+          self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
+        }
         self.hash_put_row(
           ctx.meta.version,
           field,
@@ -703,9 +694,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           format_float(next).as_bytes(),
           mutation_li,
         );
-        Ok(next)
+        Ok(normalize_zero(next))
       }
-      Some(_) => {
+      Some((expire, _)) => {
+        if expire > 0 {
+          self.push_index_delete(ctx.meta.version, expire, field, mutation_li);
+        }
         self.hash_put_row(
           ctx.meta.version,
           field,
@@ -713,7 +707,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           format_float(delta).as_bytes(),
           mutation_li,
         );
-        Ok(delta)
+        Ok(normalize_zero(delta))
       }
       None => {
         self.hash_put_row(
@@ -728,7 +722,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         self
           .hash_counter_update(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
           .await?;
-        Ok(delta)
+        Ok(normalize_zero(delta))
       }
     }
   }
@@ -742,4 +736,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key = self.hash_field_key_of(version, field);
     mutation_li.push(MutationEntry::delete(&key));
   }
+}
+
+/// Maps negative zero onto positive zero so no caller observes `-0.0`.
+fn normalize_zero(value: f64) -> f64 {
+  if value == 0.0 { 0.0 } else { value }
 }

@@ -1,13 +1,13 @@
 /// Oracle error shard `B`, sorted by `ORA` number.
 #[rustfmt::skip]
 const ORA_B: &[OraSpec] = &[
-  OraSpec { ora: 1422, code: "ORA-01422", sqlstate: "21000", condition: "TOO_MANY_ROWS", message: "exact fetch returns more than requested number of rows" },
   OraSpec { ora: 1426, code: "ORA-01426", sqlstate: "22003", condition: "", message: "numeric overflow" },
   OraSpec { ora: 1427, code: "ORA-01427", sqlstate: "21000", condition: "", message: "single-row subquery returns more than one row" },
   OraSpec { ora: 1428, code: "ORA-01428", sqlstate: "22023", condition: "", message: "argument 'string' is out of range" },
   OraSpec { ora: 1438, code: "ORA-01438", sqlstate: "22003", condition: "", message: "value larger than specified precision allowed for this column" },
   OraSpec { ora: 1453, code: "ORA-01453", sqlstate: "25000", condition: "", message: "SET TRANSACTION must be first statement of transaction" },
   OraSpec { ora: 1476, code: "ORA-01476", sqlstate: "22012", condition: "ZERO_DIVIDE", message: "divisor is equal to zero" },
+  OraSpec { ora: 1482, code: "ORA-01482", sqlstate: "0A000", condition: "", message: "unsupported character set" },
   OraSpec { ora: 1489, code: "ORA-01489", sqlstate: "22001", condition: "", message: "result of string concatenation is too long" },
   OraSpec { ora: 1652, code: "ORA-01652", sqlstate: "53100", condition: "", message: "unable to extend temp segment by string in tablespace string" },
   OraSpec { ora: 1705, code: "ORA-01705", sqlstate: "42000", condition: "", message: "an outer join cannot be specified on a correlation column" },
@@ -30,4 +30,5 @@ const ORA_B: &[OraSpec] = &[
   OraSpec { ora: 4061, code: "ORA-04061", sqlstate: "65000", condition: "", message: "existing state of package body string has been invalidated" },
   OraSpec { ora: 4063, code: "ORA-04063", sqlstate: "42000", condition: "", message: "string has errors" },
   OraSpec { ora: 4068, code: "ORA-04068", sqlstate: "65000", condition: "", message: "existing state of packages string has been discarded" },
+  OraSpec { ora: 6500, code: "ORA-06500", sqlstate: "65000", condition: "STORAGE_ERROR", message: "PL/SQL: storage error" },
 ];

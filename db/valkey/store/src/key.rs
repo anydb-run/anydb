@@ -321,6 +321,30 @@ pub fn hash_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Ve
   chunk_end(tenant_id, db_id, version)
 }
 
+/// Builds one secondary field-expiry index row of a hash version.
+///
+/// The big-endian deadline prefixes the field bytes so every expiring field of
+/// one version forms the ordered interval `[I{0}, I{now + 1})` for expired rows.
+#[must_use]
+pub fn hash_index_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  expire_at_ms: u64,
+  field: &[u8],
+) -> Vec<u8> {
+  let mut payload = Vec::with_capacity(8 + field.len());
+  payload.extend_from_slice(&expire_at_ms.to_be_bytes());
+  payload.extend_from_slice(field);
+  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+}
+
+/// Builds the inclusive start of every field-expiry index row of one version.
+#[must_use]
+pub fn hash_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+}
+
 /// Builds the counter row of one explicit shard slot.
 #[must_use]
 pub fn counter_slot_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, slot: u8) -> Vec<u8> {

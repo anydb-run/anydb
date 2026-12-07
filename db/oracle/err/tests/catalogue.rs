@@ -11,9 +11,11 @@ const REQUIRED_ORA_LI: &[u32] = &[
   6572, 6578, 8177, 12514, 12592, 20000,
 ];
 
-/// `ORA-xxxxx` codes IvorySQL 6 or orafce reference verbatim.
+/// `ORA-xxxxx` codes IvorySQL 6 (including `contrib/ivorysql_ora`) or orafce
+/// reference verbatim.
 const UPSTREAM_ORA_LI: &[u32] = &[
-  923, 1428, 1489, 1705, 1719, 1760, 1799, 1830, 2303, 4063, 6502, 6572, 6578, 23322,
+  923, 932, 1001, 1403, 1422, 1428, 1476, 1482, 1489, 1705, 1719, 1760, 1799, 1830, 1843, 1861,
+  2303, 4063, 6502, 6510, 6512, 6572, 6578, 23322, 29262, 29274,
 ];
 
 #[test]

@@ -15,6 +15,11 @@ pub struct MariaDbIdle {
   pub(crate) peer: Option<SocketAddr>,
   /// Relative idle-session timeout carried by the session.
   pub(crate) idle_timeout_ms: u64,
+  /// Autocommit bit of the parked session.
+  ///
+  /// Dehydration resets the live session variables, so the inline `COM_PING`
+  /// path reads this copy instead of the default `autocommit = true`.
+  pub(crate) autocommit: bool,
 }
 
 impl MariaDbIdle {
@@ -22,10 +27,12 @@ impl MariaDbIdle {
   #[must_use]
   pub(crate) fn new(session: Box<MariaDbSession>, peer: Option<SocketAddr>) -> Self {
     let idle_timeout_ms = session.idle_timeout_ms();
+    let autocommit = session.var.autocommit;
     Self {
       session: Some(session),
       peer,
       idle_timeout_ms,
+      autocommit,
     }
   }
 }
@@ -46,6 +53,7 @@ impl IdleSessionSpi for MariaDbIdle {
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     let session = self.session.as_mut()?;
     let payload = session.encode_overlay()?;
+    self.autocommit = session.var.autocommit;
     session.clear_dehydrated();
     Some(DehydratedOverlay {
       epoch: 0,
@@ -57,9 +65,14 @@ impl IdleSessionSpi for MariaDbIdle {
     if payload.is_empty() {
       return Ok(());
     }
-    let Some(session) = self.session.as_mut() else {
-      return Err(Error::Protocol("MariaDB idle session state is gone"));
+    let autocommit = {
+      let Some(session) = self.session.as_mut() else {
+        return Err(Error::Protocol("MariaDB idle session state is gone"));
+      };
+      session.restore_overlay(payload).map_err(Error::from)?;
+      session.var.autocommit
     };
-    session.restore_overlay(payload).map_err(Error::from)
+    self.autocommit = autocommit;
+    Ok(())
   }
 }

@@ -30,4 +30,5 @@ const ORA_A: &[OraSpec] = &[
   OraSpec { ora: 1403, code: "ORA-01403", sqlstate: "02000", condition: "NO_DATA_FOUND", message: "no data found" },
   OraSpec { ora: 1405, code: "ORA-01405", sqlstate: "22004", condition: "", message: "fetched column value is NULL" },
   OraSpec { ora: 1410, code: "ORA-01410", sqlstate: "22000", condition: "SYS_INVALID_ROWID", message: "invalid ROWID" },
+  OraSpec { ora: 1422, code: "ORA-01422", sqlstate: "21000", condition: "TOO_MANY_ROWS", message: "exact fetch returns more than requested number of rows" },
 ];

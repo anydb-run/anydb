@@ -1,6 +1,6 @@
 //! Statement compilation.
 
-use super::{Compiler, LoopCtx, RetMode, Target, ValList, can_multi};
+use super::{Compiler, LoopCtx, RetMode, Target, ValList, VarRef, can_multi};
 use crate::{
   Error, Result,
   ast::{Block, Expr, FuncBody, Stmt},
@@ -99,7 +99,7 @@ impl Compiler {
     self.push_loop(f);
     self.push_scope(f);
     let start = self.here(f);
-    self.stmts(f, body)?;
+    self.stmt_li(f, body)?;
     let mark = self.func_li[f].next_reg;
     let cond_reg = self.alloc(f)?;
     self.expr_to(f, cond, cond_reg)?;
@@ -157,18 +157,21 @@ impl Compiler {
     let (start, stop, step) = range;
     self.push_loop(f);
     self.push_scope(f);
+    let zero = self.alloc(f)?;
+    self.emit(f, Instr::LoadInt(zero, 0));
     let init = self.alloc(f)?;
     self.expr_to(f, start, init)?;
+    self.emit(f, Instr::Add(init, init, zero));
     let limit = self.alloc(f)?;
     self.expr_to(f, stop, limit)?;
+    self.emit(f, Instr::Add(limit, limit, zero));
     let step_reg = self.alloc(f)?;
     if let Some(expr) = step {
       self.expr_to(f, expr, step_reg)?;
     } else {
       self.emit(f, Instr::LoadInt(step_reg, 1));
     }
-    let zero = self.alloc(f)?;
-    self.emit(f, Instr::LoadInt(zero, 0));
+    self.emit(f, Instr::Add(step_reg, step_reg, zero));
     let neg = self.alloc(f)?;
     let cmp = self.alloc(f)?;
     let check = self.here(f);
@@ -188,7 +191,7 @@ impl Compiler {
     self.push_scope(f);
     self.emit(f, Instr::Close(var));
     self.emit(f, Instr::Move(var, init));
-    self.stmts(f, body)?;
+    self.stmt_li(f, body)?;
     self.pop_scope(f);
     self.emit(f, Instr::Add(init, init, step_reg));
     self.emit(f, Instr::Jump(check as u32));
@@ -234,7 +237,7 @@ impl Compiler {
       self.emit(f, Instr::Pick(var, result, idx as u32));
     }
     self.push_scope(f);
-    self.stmts(f, body)?;
+    self.stmt_li(f, body)?;
     self.pop_scope(f);
     self.emit(f, Instr::Close(var_base));
     self.emit(f, Instr::Jump(loop_start as u32));
@@ -307,9 +310,9 @@ impl Compiler {
   fn target(&mut self, f: usize, expr: &Expr) -> Result<Target> {
     match expr {
       Expr::Name(name) => Ok(match self.resolve(f, name) {
-        super::VarRef::Local(reg) => Target::Local(reg),
-        super::VarRef::Upval(idx) => Target::Upval(idx),
-        super::VarRef::Global => Target::Global(self.const_str(f, name)?),
+        VarRef::Local(reg) => Target::Local(reg),
+        VarRef::Upval(idx) => Target::Upval(idx),
+        VarRef::Global => Target::Global(self.const_str(f, name)?),
       }),
       Expr::Index(obj, key) => {
         let table = self.alloc(f)?;

@@ -89,11 +89,16 @@ impl<L: TenantLoader, S: ConnLeaseStore> MariaDbAuth<L, S> {
   ///
   /// A replacement snapshot first drops every ACL of the same tenant, so a
   /// revoked host pattern can never survive a reload.
+  ///
+  /// A snapshot reloaded by a [`TenantLoader`] lands in the shared plane cache,
+  /// which does not expose its ACL rows. A loader-backed deployment must route
+  /// the loaded snapshot through this method as well, so the host ACL index and
+  /// the resident snapshot never diverge.
   pub fn install_snapshot(&self, snapshot: TenantSnapshot) {
     let tenant_id = snapshot.meta.tenant_id;
+    self.remove_tenant(tenant_id);
     {
       let mut acl_li = self.host_acl_li.borrow_mut();
-      acl_li.retain(|acl| acl.tenant_id != tenant_id);
       for acl in &snapshot.acl_li {
         if acl.engine == EngineKind::MariaDb {
           acl_li.push(HostAcl {
@@ -106,6 +111,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> MariaDbAuth<L, S> {
       }
     }
     self.plane.install_snapshot(snapshot);
+  }
+
+  /// Drops every indexed host ACL of one tenant.
+  ///
+  /// Call this whenever the owning plane evicts or invalidates the tenant, so
+  /// a removed snapshot cannot keep admitting a revoked host pattern.
+  pub fn remove_tenant(&self, tenant_id: TenantId) {
+    self
+      .host_acl_li
+      .borrow_mut()
+      .retain(|acl| acl.tenant_id != tenant_id);
   }
 
   /// Resolves one login against the local snapshot and the peer host.
@@ -133,8 +149,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> MariaDbAuth<L, S> {
       return Err(BaseError::Canceled);
     }
     let auth = EngineAuthSpi::resolve_auth(&self.plane, req, timeout, abort).await?;
-    let plugin = plugin_of(&auth.credential).ok_or(BaseError::Auth)?;
+    // The host ACL may override both the verifier and its plugin, and a role
+    // without a credential can still log in through a per-host credential.
     let credential = self.host_credential(&auth, peer_host)?;
+    let plugin = plugin_of(&credential).ok_or(BaseError::Auth)?;
     Ok(MariaDbLogin {
       auth,
       credential,

@@ -21,6 +21,7 @@ mod wire;
 
 pub use auth::{MariaDbAuth, MariaDbLogin};
 pub use error::{Error, Result};
+pub use host::host_match;
 pub use idle::MariaDbIdle;
 pub use module::{LISTEN_PORT, MariaDbCore, MariaDbModule, parser, psm, sysview};
 pub use server::{MariaDbConn, MariaDbHook, MariaDbServer, core_cfg};

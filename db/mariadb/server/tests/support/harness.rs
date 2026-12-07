@@ -6,14 +6,17 @@ use std::{
   time::Duration,
 };
 
+use anydb_base::AuthCredential;
 use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
 use anydb_net::{
-  CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot,
+  CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource,
 };
 use hio::{net::current_net_core, spawn_local, time::sleep};
+use rcgen::generate_simple_self_signed;
 
 use super::snapshot::{
-  Identity, snapshot, snapshot_with_acl, snapshot_with_limit, snapshot_with_statement,
+  Identity, snapshot, snapshot_with_acl, snapshot_with_credentials, snapshot_with_limit,
+  snapshot_with_statement,
 };
 
 /// Grace period that keeps a session active between two test commands.
@@ -64,6 +67,23 @@ pub fn auth_with_acl(identity: &Identity, pattern_li: &[&str]) -> MariaDbAuth {
   auth
 }
 
+/// Builds an auth plane with explicit role and per-host ACL credentials.
+pub fn auth_with_credentials(
+  identity: &Identity,
+  role_credential: AuthCredential,
+  pattern: &str,
+  acl_credential: AuthCredential,
+) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_with_credentials(
+    identity,
+    role_credential,
+    pattern,
+    acl_credential,
+  ));
+  auth
+}
+
 /// Builds an auth plane whose tenant caps the statement deadline.
 pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MariaDbAuth {
   let auth = MariaDbAuth::local(8).expect("auth plane");
@@ -105,10 +125,9 @@ pub fn spawn_server(server: MariaDbServer, cfg: CoreCfg) -> io::Result<ServerHan
 
 /// Builds a TLS acceptor for one certificate and key in DER form.
 pub fn tls_acceptor(host: &str) -> io::Result<(TlsAcceptorSlot, Vec<u8>)> {
-  let material =
-    rcgen::generate_simple_self_signed(vec![host.to_owned()]).map_err(io::Error::other)?;
+  let material = generate_simple_self_signed(vec![host.to_owned()]).map_err(io::Error::other)?;
   let cert = material.cert.der().to_vec();
-  let source = anydb_net::TlsSource::der(cert.clone(), material.signing_key.serialize_der());
+  let source = TlsSource::der(cert.clone(), material.signing_key.serialize_der());
   let slot = TlsAcceptorSlot::new(source).map_err(io::Error::other)?;
   Ok((slot, cert))
 }

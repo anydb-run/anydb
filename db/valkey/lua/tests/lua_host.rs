@@ -1,5 +1,6 @@
 use core::mem::take;
 
+use anydb_base::{Error as BaseError, TimeoutKind};
 use anydb_valkey_lua::{Error, LuaHostSpi, LuaValue, LuaVm, NoopLuaHost, Result};
 use hio_sync::AbortSource;
 
@@ -27,6 +28,29 @@ impl LuaHostSpi for TestHost {
 
   fn sha1hex(&mut self, raw: &[u8]) -> Result<Box<str>> {
     Ok(Box::from(format!("{}!", raw.len())))
+  }
+}
+
+struct FatalHost {
+  err: Option<Error>,
+}
+
+impl LuaHostSpi for FatalHost {
+  fn call(&mut self, _cmd: &str, _arg_li: &[LuaValue]) -> Result<LuaValue> {
+    Err(Error::Runtime("unused"))
+  }
+
+  fn pcall(&mut self, _cmd: &str, _arg_li: &[LuaValue]) -> Result<LuaValue> {
+    match self.err.take() {
+      Some(err) => Err(err),
+      None => Err(Error::Runtime("no configured error")),
+    }
+  }
+
+  fn log(&mut self, _level: i32, _msg: &str) {}
+
+  fn sha1hex(&mut self, _raw: &[u8]) -> Result<Box<str>> {
+    Ok(Box::from(""))
   }
 }
 
@@ -61,6 +85,29 @@ fn redis_call_errors_propagate_but_pcall_returns_text() {
   }
   let (out, _) = eval_with_host("return redis.call('MISSING')");
   assert!(out.is_err());
+}
+
+fn redis_pcall_with(err: Error) -> Result<LuaValue> {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::with_host(FatalHost { err: Some(err) });
+  vm.eval(b"return redis.pcall('GET', 'k')", &abort)
+}
+
+#[test]
+fn redis_pcall_does_not_swallow_fatal_errors() {
+  assert!(matches!(
+    redis_pcall_with(Error::BudgetExhausted),
+    Err(Error::BudgetExhausted)
+  ));
+  assert!(matches!(
+    redis_pcall_with(Error::Base(BaseError::Canceled)),
+    Err(Error::Base(BaseError::Canceled))
+  ));
+  assert!(matches!(
+    redis_pcall_with(Error::Base(BaseError::Timeout(TimeoutKind::Statement))),
+    Err(Error::Base(BaseError::Timeout(TimeoutKind::Statement)))
+  ));
 }
 
 #[test]

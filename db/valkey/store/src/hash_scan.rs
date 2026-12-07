@@ -273,8 +273,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         last = Some(field.clone());
         let (expire, value) = hash_row_decode(&raw)?;
         if !hash_live(expire, ctx.now) {
-          let row_key = self.hash_field_key_of(ctx.meta.version, &field);
-          mutation_li.push(MutationEntry::delete(&row_key));
+          self.push_row_cleanup(ctx.meta.version, expire, &field, mutation_li);
           *delta_by_slot.entry(counter_shard_of(&field)).or_insert(0) -= 1;
           continue;
         }

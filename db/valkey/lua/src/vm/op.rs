@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use super::{
   CallSpec, Ctx, ExecState, drive_until, frame, frame_mut,
-  meta::{self, arith, compare, concat, get_table, len_value, set_table, unary_minus},
+  meta::{
+    ArithOp, CmpOp, MAX_META_DEPTH, arith, compare, concat, get_table, len_value, metamethod,
+    set_table, unary_minus,
+  },
   native::invoke_native,
   reg, set_reg,
 };
@@ -57,47 +60,47 @@ pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> 
     }
     Instr::Add(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Add, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Add, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Sub(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Sub, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Sub, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Mul(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Mul, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Mul, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Div(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Div, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Div, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Mod(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Mod, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Mod, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Pow(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, meta::ArithOp::Pow, left, right)?;
+      let value = arith(thread, ctx, ArithOp::Pow, left, right)?;
       set_reg(thread, dst, value)?;
     }
     Instr::Eq(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, meta::CmpOp::Eq, left, right)?;
+      let value = compare(thread, ctx, CmpOp::Eq, left, right)?;
       set_reg(thread, dst, Value::Bool(value))?;
     }
     Instr::Lt(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, meta::CmpOp::Lt, left, right)?;
+      let value = compare(thread, ctx, CmpOp::Lt, left, right)?;
       set_reg(thread, dst, Value::Bool(value))?;
     }
     Instr::Le(dst, lhs, rhs) => {
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, meta::CmpOp::Le, left, right)?;
+      let value = compare(thread, ctx, CmpOp::Le, left, right)?;
       set_reg(thread, dst, Value::Bool(value))?;
     }
     Instr::Not(dst, src) => {
@@ -290,31 +293,35 @@ pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> 
       return finish_return(thread, value_li);
     }
     Instr::Jump(target) => {
-      frame_mut(thread)?.pc = target as usize;
-      if (target as usize) <= old_pc {
+      let target = check_jump(proto.code.len(), target)?;
+      frame_mut(thread)?.pc = target;
+      if target <= old_pc {
         ctx.back_edge()?;
       }
     }
     Instr::JumpIfFalse(cond, target) => {
       if !reg(thread, cond)?.truthy() {
-        frame_mut(thread)?.pc = target as usize;
-        if (target as usize) <= old_pc {
+        let target = check_jump(proto.code.len(), target)?;
+        frame_mut(thread)?.pc = target;
+        if target <= old_pc {
           ctx.back_edge()?;
         }
       }
     }
     Instr::JumpIfTrue(cond, target) => {
       if reg(thread, cond)?.truthy() {
-        frame_mut(thread)?.pc = target as usize;
-        if (target as usize) <= old_pc {
+        let target = check_jump(proto.code.len(), target)?;
+        frame_mut(thread)?.pc = target;
+        if target <= old_pc {
           ctx.back_edge()?;
         }
       }
     }
     Instr::JumpIfNil(cond, target) => {
       if matches!(reg(thread, cond)?, Value::Nil) {
-        frame_mut(thread)?.pc = target as usize;
-        if (target as usize) <= old_pc {
+        let target = check_jump(proto.code.len(), target)?;
+        frame_mut(thread)?.pc = target;
+        if target <= old_pc {
           ctx.back_edge()?;
         }
       }
@@ -322,6 +329,14 @@ pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> 
     Instr::Close(from) => frame_mut(thread)?.close(from),
   }
   Ok(ExecState::Running)
+}
+
+fn check_jump(code_len: usize, target: u32) -> Result<usize> {
+  let target = target as usize;
+  if target >= code_len {
+    return Err(Error::Runtime("bytecode jump target is out of range"));
+  }
+  Ok(target)
 }
 
 fn write_results(
@@ -448,12 +463,7 @@ fn do_call<H: LuaHostSpi>(
       Ok(false)
     }
     Value::Table(_) => {
-      let meta = meta::metamethod(ctx, &func, "__call")
-        .ok_or(Error::Runtime("attempt to call a table value"))?;
-      let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
-      call_arg.push(func);
-      call_arg.extend(arg_li);
-      let value_li = call_sync(thread, ctx, meta, call_arg)?;
+      let value_li = call_sync(thread, ctx, func, arg_li)?;
       let Thread {
         frame_li,
         multi_cnt,
@@ -474,53 +484,61 @@ fn do_call<H: LuaHostSpi>(
 pub(super) fn call_sync<H: LuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
-  func: Value,
-  arg_li: Vec<Value>,
+  mut func: Value,
+  mut arg_li: Vec<Value>,
 ) -> Result<Vec<Value>> {
-  match func {
-    Value::Native(native) => invoke_native(thread, ctx, native, &arg_li),
-    Value::Func(closure) => {
-      if thread.frame_li.len() >= MAX_CALL_DEPTH {
-        return Err(Error::StackOverflow);
+  for _ in 0..MAX_META_DEPTH {
+    match func {
+      Value::Native(native) => return invoke_native(thread, ctx, native, &arg_li),
+      Value::Func(closure) => {
+        if thread.frame_li.len() >= MAX_CALL_DEPTH {
+          return Err(Error::StackOverflow);
+        }
+        let depth = thread.frame_li.len();
+        let slot = thread.capture_li.len();
+        thread.capture_li.push(Vec::new());
+        let frame = Frame::new(
+          Rc::clone(&closure.proto),
+          arg_li,
+          closure.up_li.clone(),
+          RetTarget::Capture(slot),
+        )?;
+        thread.frame_li.push(frame);
+        return match drive_until(thread, ctx, depth) {
+          Ok(ExecState::Yielded) => {
+            thread.frame_li.truncate(depth);
+            thread.capture_li.truncate(slot);
+            thread.status = ThreadStatus::Running;
+            thread.resume = None;
+            thread.yield_li.clear();
+            Err(Error::Runtime("attempt to yield across a C-call boundary"))
+          }
+          Ok(_) => {
+            let out = thread.capture_li.get(slot).cloned().unwrap_or_default();
+            thread.capture_li.truncate(slot);
+            Ok(out)
+          }
+          Err(err) => {
+            thread.frame_li.truncate(depth);
+            thread.capture_li.truncate(slot);
+            Err(err)
+          }
+        };
       }
-      let depth = thread.frame_li.len();
-      let slot = thread.capture_li.len();
-      thread.capture_li.push(Vec::new());
-      let frame = Frame::new(
-        Rc::clone(&closure.proto),
-        arg_li,
-        closure.up_li.clone(),
-        RetTarget::Capture(slot),
-      )?;
-      thread.frame_li.push(frame);
-      match drive_until(thread, ctx, depth) {
-        Ok(ExecState::Yielded) => {
-          thread.frame_li.truncate(depth);
-          thread.capture_li.truncate(slot);
-          Err(Error::Runtime("attempt to yield across a C-call boundary"))
-        }
-        Ok(_) => {
-          let out = thread.capture_li.get(slot).cloned().unwrap_or_default();
-          thread.capture_li.truncate(slot);
-          Ok(out)
-        }
-        Err(err) => {
-          thread.frame_li.truncate(depth);
-          thread.capture_li.truncate(slot);
-          Err(err)
-        }
+      Value::Table(_) => {
+        ctx.charge()?;
+        let meta = metamethod(ctx, &func, "__call")
+          .ok_or(Error::Runtime("attempt to call a table value"))?;
+        let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
+        call_arg.push(func);
+        call_arg.extend(arg_li);
+        arg_li = call_arg;
+        func = meta;
       }
-    }
-    Value::Table(_) => {
-      let meta = meta::metamethod(ctx, &func, "__call")
-        .ok_or(Error::Runtime("attempt to call a table value"))?;
-      let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
-      call_arg.push(func);
-      call_arg.extend(arg_li);
-      call_sync(thread, ctx, meta, call_arg)
-    }
-    Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
-      Err(Error::Runtime("attempt to call a non-function value"))
+      Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
+        return Err(Error::Runtime("attempt to call a non-function value"));
+      }
     }
   }
+  Err(Error::Runtime("metamethod chain is too deep"))
 }

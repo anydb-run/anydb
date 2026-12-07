@@ -168,35 +168,39 @@ fn hset_counts_only_new_fields_and_keeps_the_last_value() {
 }
 
 #[test]
-fn inline_hash_promotes_at_the_item_limit() {
+fn inline_hash_promotes_at_the_metadata_byte_limit() {
   let f = fixture();
-  let first = field_pair_li("f", 64);
-  assert_eq!(block_on(f.store.hset(b"h", &first)).unwrap(), 64);
+  // Each inline entry costs 12 header bytes plus field and value bytes, so 15
+  // three-byte fields serialize to 242 bytes and still fit the 256-byte cap.
+  let first = field_pair_li("f", 15);
+  assert_eq!(block_on(f.store.hset(b"h", &first)).unwrap(), 15);
   let inline = f.meta(b"h").unwrap();
-  assert_eq!(inline.exact_len, 64);
+  assert_eq!(inline.exact_len, 15);
   assert!(f.row(inline.version, b"f00").is_none());
 
   assert_eq!(
-    block_on(f.store.hset(b"h", &[pair(b"f64", b"v")])).unwrap(),
+    block_on(f.store.hset(b"h", &[pair(b"f15", b"v")])).unwrap(),
     1
   );
   let external = f.meta(b"h").unwrap();
   assert_eq!(external.exact_len, -1);
   assert_ne!(external.version, inline.version);
   assert!(f.row(external.version, b"f00").is_some());
-  assert!(f.row(external.version, b"f64").is_some());
+  assert!(f.row(external.version, b"f15").is_some());
 
   let counter_li = f.counter_li(external.version);
   assert_eq!(counter_li.len(), usize::from(COUNTER_SHARD_CNT));
-  assert_eq!(counter_li.iter().sum::<u64>(), 65);
+  assert_eq!(counter_li.iter().sum::<u64>(), 16);
   assert!(counter_li.iter().filter(|value| **value > 0).count() > 1);
-  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 65);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 16);
 }
 
 #[test]
-fn inline_hash_promotes_at_the_byte_limit() {
+fn inline_hash_promotes_at_the_value_byte_limit() {
   let f = fixture();
-  let value = vec![b'x'; 255];
+  // A one-byte field and a 240-byte value serialize to 255 bytes including the
+  // per-entry headers, which still fits the metadata cap.
+  let value = vec![b'x'; 240];
   assert_eq!(
     block_on(f.store.hset(b"h", &[pair(b"a", &value)])).unwrap(),
     1
@@ -210,6 +214,27 @@ fn inline_hash_promotes_at_the_byte_limit() {
   let external = f.meta(b"h").unwrap();
   assert_eq!(external.exact_len, -1);
   assert_eq!(f.counter_li(external.version).iter().sum::<u64>(), 2);
+}
+
+#[test]
+fn oversized_field_and_value_promote_to_external_rows() {
+  let f = fixture();
+  // Both the field and the value exceed the u16 inline length limit, so a new
+  // hash must promote straight to external rows instead of failing.
+  let field = vec![b'f'; 65_537];
+  let value = vec![b'v'; 65_537];
+  assert_eq!(
+    block_on(f.store.hset(b"h", &[pair(&field, &value)])).unwrap(),
+    1
+  );
+  let external = f.meta(b"h").unwrap();
+  assert_eq!(external.exact_len, -1);
+  assert!(f.row(external.version, &field).is_some());
+  assert_eq!(
+    block_on(f.store.hget(b"h", &field)).unwrap(),
+    Some(value.clone())
+  );
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 1);
 }
 
 #[test]
@@ -355,6 +380,17 @@ fn hash_commands_reject_other_types_and_zero_tenants() {
     ValkeyStore::new(client, keyspace, TenantId::new(0), db()),
     Err(Error::ZeroTenant)
   ));
+}
+
+#[test]
+fn hincrbyfloat_normalizes_negative_zero() {
+  let f = fixture();
+  let inline = block_on(f.store.hincrbyfloat(b"h", b"z", -0.0)).unwrap();
+  assert_eq!(inline.to_bits(), 0.0_f64.to_bits());
+
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  let external = block_on(f.store.hincrbyfloat(b"h", b"z2", -0.0)).unwrap();
+  assert_eq!(external.to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]

@@ -93,6 +93,41 @@ fn self_resume_is_rejected_instead_of_panicking() {
 }
 
 #[test]
+fn native_entry_errors_return_false_and_kill_the_coroutine() {
+  let out = text(
+    "local co = coroutine.create(error) \
+     local ok, err = coroutine.resume(co) \
+     return tostring(ok) .. ':' .. coroutine.status(co) .. ':' .. tostring(err == nil)",
+  );
+  assert_eq!(out, Box::from("false:dead:true"));
+}
+
+#[test]
+fn pcall_catching_a_cross_boundary_yield_restores_running_state() {
+  let out = text(
+    "local co co = coroutine.create(function() \
+       local ok, err = pcall(function() coroutine.yield(1) end) \
+       return tostring(ok) .. ':' .. coroutine.status(co) \
+     end) \
+     local _, state = coroutine.resume(co) return state",
+  );
+  assert_eq!(out, Box::from("false:running"));
+}
+
+#[test]
+fn resume_without_arguments_nils_the_pending_results() {
+  let out = text(
+    "local co = coroutine.create(function() \
+       local a, b = coroutine.yield() \
+       return tostring(a) .. ':' .. tostring(b) \
+     end) \
+     coroutine.resume(co) \
+     local _, value = coroutine.resume(co) return value",
+  );
+  assert_eq!(out, Box::from("nil:nil"));
+}
+
+#[test]
 fn running_returns_the_current_thread() {
   assert_eq!(
     text(

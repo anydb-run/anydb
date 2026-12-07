@@ -102,6 +102,32 @@ pub fn snapshot_with_limit(identity: &Identity, max_conn: u32) -> TenantSnapshot
   snapshot_with_policy(identity, &[], 0, max_conn)
 }
 
+/// Builds one tenant snapshot with explicit role and per-host ACL credentials.
+///
+/// This models an account whose password is disabled at the role level and a
+/// per-host record that supplies its own verifier, including a plugin that
+/// differs from the role credential's plugin.
+pub fn snapshot_with_credentials(
+  identity: &Identity,
+  role_credential: AuthCredential,
+  pattern: &str,
+  acl_credential: AuthCredential,
+) -> TenantSnapshot {
+  let mut snapshot = snapshot_with_policy(identity, &[], 0, 0);
+  if let Some(role) = snapshot.role_li.first_mut() {
+    role.credential = role_credential;
+  }
+  snapshot.acl_li = vec![AclRecord {
+    tenant_id: TenantId::new(TENANT_ID),
+    engine: EngineKind::MariaDb,
+    role_id: RoleId::new(ROLE_ID),
+    pattern: LocalHipStr::from(pattern),
+    flag: 0,
+    credential: acl_credential,
+  }];
+  snapshot
+}
+
 /// Builds one tenant snapshot from its policy fields.
 fn snapshot_with_policy(
   identity: &Identity,

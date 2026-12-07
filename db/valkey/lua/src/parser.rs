@@ -136,7 +136,23 @@ impl<'a> Parser<'a> {
     loop {
       match self.peek()? {
         Token::Eof | Token::End | Token::Else | Token::Elseif | Token::Until => break,
-        _ => stmt_li.push(self.stmt()?),
+        _ => {}
+      }
+      let stmt = self.stmt()?;
+      let last = matches!(stmt, Stmt::Return(_) | Stmt::Break);
+      if matches!(stmt, Stmt::Break) {
+        let _ = self.eat(&Token::Semi)?;
+      }
+      stmt_li.push(stmt);
+      if last {
+        match self.peek()? {
+          Token::Eof | Token::End | Token::Else | Token::Elseif | Token::Until => break,
+          _ => {
+            return Err(
+              self.err("'return' or 'break' must be the last statement in a block".to_owned()),
+            );
+          }
+        }
       }
     }
     self.leave();
@@ -446,12 +462,12 @@ impl<'a> Parser<'a> {
         Token::Colon => {
           self.bump()?;
           let name = self.expect_name()?;
-          let args = self.call_args()?;
-          expr = Expr::Method(Box::new(expr), name, args);
+          let arg_li = self.call_args()?;
+          expr = Expr::Method(Box::new(expr), name, arg_li);
         }
         Token::LParen | Token::LBrace | Token::Str(_) => {
-          let args = self.call_args()?;
-          expr = Expr::Call(Box::new(expr), args);
+          let arg_li = self.call_args()?;
+          expr = Expr::Call(Box::new(expr), arg_li);
         }
         _ => break,
       }
@@ -466,9 +482,9 @@ impl<'a> Parser<'a> {
         if self.eat(&Token::RParen)? {
           return Ok(Vec::new());
         }
-        let args = self.expr_list()?;
+        let arg_li = self.expr_list()?;
         self.expect(&Token::RParen)?;
-        Ok(args)
+        Ok(arg_li)
       }
       Token::LBrace => Ok(vec![self.table()?]),
       Token::Str(raw) => {

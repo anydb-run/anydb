@@ -78,7 +78,7 @@ impl Value {
       Self::Str(raw) => {
         let text = raw.trim();
         if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-          return i64::from_str_radix(hex, 16).ok().map(|raw| raw as f64);
+          return u64::from_str_radix(hex, 16).ok().map(|raw| raw as f64);
         }
         text.parse::<f64>().ok()
       }

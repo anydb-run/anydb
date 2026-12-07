@@ -3,7 +3,10 @@
 use core::mem::take;
 use std::{cell::RefCell, rc::Rc};
 
-use super::{Ctx, drive, fatal_error, native::error_value};
+use super::{
+  Ctx, ExecState, drive, fatal_error,
+  native::{error_value, invoke_native},
+};
 use crate::{
   Error, Result,
   builtin::Native,
@@ -12,8 +15,8 @@ use crate::{
   rt::{Frame, RetTarget, Thread, ThreadStatus, Value},
 };
 
-fn arg(args: &[Value], idx: usize) -> Value {
-  args.get(idx).cloned().unwrap_or_default()
+fn arg(arg_li: &[Value], idx: usize) -> Value {
+  arg_li.get(idx).cloned().unwrap_or_default()
 }
 
 /// Dispatches one coroutine builtin; `None` means the native is unrelated.
@@ -21,11 +24,11 @@ pub(super) fn invoke<H: LuaHostSpi>(
   _thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
-  args: &[Value],
+  arg_li: &[Value],
 ) -> Result<Option<Vec<Value>>> {
   match native {
     Native::CoroutineCreate => {
-      let entry = arg(args, 0);
+      let entry = arg(arg_li, 0);
       if !matches!(entry, Value::Func(_) | Value::Native(_)) {
         return Err(Error::Runtime("coroutine.create expects a function"));
       }
@@ -33,14 +36,14 @@ pub(super) fn invoke<H: LuaHostSpi>(
       Ok(Some(vec![Value::Thread(co)]))
     }
     Native::CoroutineResume => {
-      let Value::Thread(co) = arg(args, 0) else {
+      let Value::Thread(co) = arg(arg_li, 0) else {
         return Err(Error::Runtime("coroutine.resume expects a coroutine"));
       };
-      let rest = args.get(1..).unwrap_or_default().to_vec();
+      let rest = arg_li.get(1..).unwrap_or_default().to_vec();
       Ok(Some(resume(ctx, &co, rest)?))
     }
     Native::CoroutineStatus => {
-      let Value::Thread(co) = arg(args, 0) else {
+      let Value::Thread(co) = arg(arg_li, 0) else {
         return Err(Error::Runtime("coroutine.status expects a coroutine"));
       };
       let is_running = ctx
@@ -111,6 +114,9 @@ fn resume_active<H: LuaHostSpi>(
           frame.set_reg_grow(slot.dst + idx as u32, value.clone())?;
         }
         co.multi_cnt = arg_li.len() as u32;
+        if arg_li.is_empty() {
+          frame.set_reg_grow(slot.dst, Value::Nil)?;
+        }
       } else {
         for idx in 0..slot.cnt {
           let value = arg_li.get(idx as usize).cloned().unwrap_or_default();
@@ -143,12 +149,24 @@ fn resume_active<H: LuaHostSpi>(
         co.frame_li.push(frame);
       }
       Value::Native(native) => {
-        let value_li = super::native::invoke_native(co, ctx, native, &arg_li)?;
-        co.status = ThreadStatus::Dead;
-        let mut out = Vec::with_capacity(value_li.len() + 1);
-        out.push(Value::Bool(true));
-        out.extend(value_li);
-        return Ok(out);
+        return match invoke_native(co, ctx, native, &arg_li) {
+          Ok(value_li) => {
+            co.status = ThreadStatus::Dead;
+            let mut out = Vec::with_capacity(value_li.len() + 1);
+            out.push(Value::Bool(true));
+            out.extend(value_li);
+            Ok(out)
+          }
+          Err(err) => {
+            co.status = ThreadStatus::Dead;
+            co.frame_li.clear();
+            if fatal_error(&err) {
+              Err(err)
+            } else {
+              Ok(vec![Value::Bool(false), error_value(&err)])
+            }
+          }
+        };
       }
       _ => {
         co.status = ThreadStatus::Dead;
@@ -160,21 +178,21 @@ fn resume_active<H: LuaHostSpi>(
     }
   }
   match drive(co, ctx) {
-    Ok(super::ExecState::Done) => {
+    Ok(ExecState::Done) => {
       co.status = ThreadStatus::Dead;
       let mut out = Vec::with_capacity(co.ret_li.len() + 1);
       out.push(Value::Bool(true));
       out.extend(take(&mut co.ret_li));
       Ok(out)
     }
-    Ok(super::ExecState::Yielded) => {
+    Ok(ExecState::Yielded) => {
       co.status = ThreadStatus::Suspended;
       let mut out = Vec::with_capacity(co.yield_li.len() + 1);
       out.push(Value::Bool(true));
       out.extend(take(&mut co.yield_li));
       Ok(out)
     }
-    Ok(super::ExecState::Running) => {
+    Ok(ExecState::Running) => {
       co.status = ThreadStatus::Dead;
       Ok(vec![
         Value::Bool(false),

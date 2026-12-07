@@ -6,8 +6,8 @@ use std::{io::Error as StdIoError, net::SocketAddr};
 use anydb_engine_spi::IdleTls;
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_proto::{
-  AuthPlugin, EOF_HEADER, ER_UNKNOWN_ERROR, ErrPacket, HEADER_LEN, MAX_PAYLOAD_LEN, OkPacket,
-  PacketHeader, PacketSplitter,
+  AuthPlugin, EOF_HEADER, ER_UNKNOWN_ERROR, EofPacket, ErrPacket, Error as ProtoError, HEADER_LEN,
+  MAX_PAYLOAD_LEN, OkPacket, PacketHeader, PacketSplitter,
 };
 use hio::{
   IoError as HioError,
@@ -20,6 +20,16 @@ use crate::error::{Error, Result};
 
 /// Bytes of one socket read used to refill the frame buffer.
 const READ_CHUNK_BYTE: usize = 8 * 1024;
+
+/// Largest packet accepted during the login handshake.
+///
+/// The handshake carries only fixed fields, the user, the database, the plugin
+/// name and the connection attributes, so an unauthenticated peer must never be
+/// able to trigger a larger allocation.
+const MAX_HANDSHAKE_PACKET: usize = 64 * 1024;
+
+/// Largest logical message reassembled from several physical frames.
+const MAX_REASSEMBLED_MESSAGE: usize = 32 * 1024 * 1024;
 
 /// One physical frame decoded from the receive buffer.
 type Frame = (PacketHeader, Vec<u8>);
@@ -162,11 +172,14 @@ impl MariaDbWire {
     self.io.is_tls()
   }
 
-  /// Bytes received but not yet decoded as a command.
+  /// Whether the wire holds no buffered bytes and no partial message.
+  ///
+  /// Only such a connection can be dehydrated: parking it drops `buf` and
+  /// `piece`, so a pipelined command or half a frame would be lost.
   #[inline]
   #[must_use]
-  pub fn buffered(&self) -> usize {
-    self.buf.len()
+  pub fn is_clean_idle(&self) -> bool {
+    self.buf.is_empty() && self.piece.is_none()
   }
 
   /// Detaches the transport for idle parking.
@@ -178,25 +191,44 @@ impl MariaDbWire {
   /// Reads one complete logical packet, returning its last sequence id.
   ///
   /// Returns `None` at a clean end of stream. A payload split over several
-  /// physical frames is reassembled before it is returned.
+  /// physical frames is reassembled before it is returned, with every
+  /// continuation validating the sequence id the previous frame announced and
+  /// the reassembled message staying below [`MAX_REASSEMBLED_MESSAGE`].
   ///
   /// # Errors
   ///
-  /// Returns a transport failure or a malformed frame header.
+  /// Returns a transport failure, a malformed frame header or a broken
+  /// continuation chain.
   pub async fn read_packet(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
     loop {
       while let Some((header, payload)) = self.take_frame()? {
         let more = header.payload_len as usize == MAX_PAYLOAD_LEN;
-        if let Some((mut piece, first_seq)) = self.piece.take() {
+        if let Some((mut piece, expected_seq)) = self.piece.take() {
+          if header.sequence_id != expected_seq {
+            return Err(Error::Proto(ProtoError::SequenceMismatch {
+              expected: expected_seq,
+              got: header.sequence_id,
+            }));
+          }
+          let total = piece.len().saturating_add(payload.len());
+          if total > MAX_REASSEMBLED_MESSAGE {
+            return Err(Error::Protocol("reassembled message is too large"));
+          }
           piece.extend_from_slice(&payload);
           if more {
-            self.piece = Some((piece, first_seq));
+            self.piece = Some((piece, header.sequence_id.wrapping_add(1)));
           } else {
             return Ok(Some((header.sequence_id, piece)));
           }
         } else if more {
-          self.piece = Some((payload, header.sequence_id));
+          if payload.len() > MAX_REASSEMBLED_MESSAGE {
+            return Err(Error::Protocol("reassembled message is too large"));
+          }
+          self.piece = Some((payload, header.sequence_id.wrapping_add(1)));
         } else {
+          if payload.len() > MAX_REASSEMBLED_MESSAGE {
+            return Err(Error::Protocol("reassembled message is too large"));
+          }
           return Ok(Some((header.sequence_id, payload)));
         }
       }
@@ -212,10 +244,14 @@ impl MariaDbWire {
   ///
   /// This is the handshake variant: the caller may hand the plain transport to
   /// a TLS acceptor afterwards, so no ciphertext may sit in the frame buffer.
+  /// The announced length is capped at [`MAX_HANDSHAKE_PACKET`] before any
+  /// payload allocation, so an unauthenticated peer cannot request a 16 MiB
+  /// buffer.
   ///
   /// # Errors
   ///
-  /// Returns a transport failure or a malformed frame header.
+  /// Returns a transport failure, a malformed frame header or an oversized
+  /// handshake packet.
   pub async fn read_packet_exact(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
     if !self.buf.is_empty() || self.piece.is_some() {
       return Err(Error::Protocol("handshake buffer is not empty"));
@@ -223,6 +259,9 @@ impl MariaDbWire {
     let head = self.io.read_exact(vec![0_u8; HEADER_LEN]).await?;
     let header = PacketHeader::decode(&head)?;
     let len = header.payload_len as usize;
+    if len > MAX_HANDSHAKE_PACKET {
+      return Err(Error::Protocol("handshake packet is too large"));
+    }
     if len == 0 {
       return Ok(Some((header.sequence_id, Vec::new())));
     }
@@ -296,16 +335,20 @@ pub fn ok_payload(status: u16) -> Vec<u8> {
 #[must_use]
 pub fn eof_payload(status: u16) -> Vec<u8> {
   let mut out = Vec::with_capacity(5);
-  anydb_mariadb_proto::EofPacket::new(0, status).encode(&mut out);
+  EofPacket::new(0, status).encode(&mut out);
   out
 }
 
-/// Builds the result-set terminator used when `CLIENT_DEPRECATE_EOF` is on.
+/// Builds the result-set terminator of one negotiated capability set.
 ///
-/// The payload stays at least nine bytes so a peer never mistakes it for a
-/// legacy EOF packet.
+/// A peer that did not negotiate `CLIENT_DEPRECATE_EOF` still expects the
+/// five-byte legacy EOF packet. The deprecate-EOF variant stays at least nine
+/// bytes so a peer never mistakes it for a legacy EOF packet.
 #[must_use]
-pub fn result_terminator(status: u16) -> Vec<u8> {
+pub fn result_terminator(status: u16, deprecate_eof: bool) -> Vec<u8> {
+  if !deprecate_eof {
+    return eof_payload(status);
+  }
   let packet = OkPacket {
     header: EOF_HEADER,
     affected_row: 0,
@@ -354,15 +397,19 @@ pub fn column_count_payload(count: usize) -> Vec<u8> {
 }
 
 /// Builds one `AuthSwitchRequest` payload.
+///
+/// The plugin data is a `string[EOF]`. `client_ed25519` requires its nonce as an
+/// exact 32-byte string, so it is never NUL terminated; the password plugins
+/// keep MySQL's 20-byte scramble followed by one NUL byte.
 #[must_use]
 pub fn auth_switch_payload(plugin: AuthPlugin, scramble: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(plugin.name().len() + scramble.len() + 3);
   out.push(EOF_HEADER);
   out.extend_from_slice(plugin.name().as_bytes());
   out.push(0);
-  // The scramble never contains a zero byte, so a NUL terminator is safe and
-  // keeps C-string parsers interoperable; `string[EOF]` peers ignore it.
   out.extend_from_slice(scramble);
-  out.push(0);
+  if plugin != AuthPlugin::ClientEd25519 {
+    out.push(0);
+  }
   out
 }

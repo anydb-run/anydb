@@ -596,6 +596,7 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_tenant",
  "anydb_usage",
+ "getrandom 0.4.3",
  "hio",
  "hio_sync",
  "hipstr",

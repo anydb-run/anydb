@@ -53,6 +53,82 @@ fn strings_and_comments() {
 }
 
 #[test]
+fn short_strings_preserve_utf8_and_byte_escapes() {
+  assert_eq!(number("return \"你好\" == [[你好]] and 1 or 0"), 1.0);
+  assert_eq!(
+    eval("return '\\228\\189\\160'"),
+    LuaValue::Str(Box::from("你"))
+  );
+  assert_eq!(eval("return '\\[x\\]'"), LuaValue::Str(Box::from("[x]")));
+  assert_eq!(eval("return \"a\\\nb\""), LuaValue::Str(Box::from("a\nb")));
+  assert_eq!(
+    eval("return \"a\\\r\nb\""),
+    LuaValue::Str(Box::from("a\nb"))
+  );
+  assert_eq!(eval("return \"a\\\rb\""), LuaValue::Str(Box::from("a\nb")));
+  assert!(anydb_valkey_lua::compile_source(b"return '\\256'").is_err());
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = LuaVm::new();
+  assert!(vm.eval(b"return \"a\rb\"", &abort).is_err());
+}
+
+#[test]
+fn large_hex_literals_parse_as_unsigned() {
+  assert_eq!(
+    number("return 0x8000000000000000"),
+    9_223_372_036_854_775_808.0
+  );
+  assert_eq!(number("return 0xffffffffffffffff"), u64::MAX as f64);
+  assert_eq!(
+    number("return tonumber('0xffffffffffffffff')"),
+    u64::MAX as f64
+  );
+}
+
+#[test]
+fn numeric_for_coerces_string_bounds() {
+  assert_eq!(
+    number("local s = 0 for i = '2', '10' do s = s + i end return s"),
+    54.0
+  );
+  assert_eq!(
+    number("local s = 0 for i = '1', '5', '2' do s = s + i end return s"),
+    9.0
+  );
+}
+
+#[test]
+fn large_array_constructors_compile_and_build() {
+  let mut src = String::from("local t = {");
+  for idx in 1..=300 {
+    if idx > 1 {
+      src.push(',');
+    }
+    src.push_str(&idx.to_string());
+  }
+  src.push_str("} return #t * 1000 + t[300]");
+  assert_eq!(number(&src), 300_300.0);
+
+  let mut src = String::from("local function f() return 4, 5 end local t = {");
+  for idx in 1..=300 {
+    src.push_str(&idx.to_string());
+    src.push(',');
+  }
+  src.push_str("f()} return #t * 1000 + t[301] * 10 + t[302]");
+  assert_eq!(number(&src), 302_045.0);
+}
+
+#[test]
+fn return_and_break_must_end_a_block() {
+  assert!(anydb_valkey_lua::compile_source(b"do return 1 print(2) end").is_err());
+  assert!(anydb_valkey_lua::compile_source(b"while true do break print(1) end").is_err());
+  assert!(anydb_valkey_lua::compile_source(b"return 1 return 2").is_err());
+  assert!(anydb_valkey_lua::compile_source(b"while true do break; end").is_ok());
+  assert!(anydb_valkey_lua::compile_source(b"do return 1; end").is_ok());
+}
+
+#[test]
 fn conditionals_and_boolean_logic() {
   assert_eq!(
     number("if false then return 1 elseif true then return 2 else return 3 end"),

@@ -2,7 +2,7 @@
 
 use anydb_base::{AuthCredential, EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_mariadb_proto::AuthPlugin;
+use anydb_mariadb_proto::{AuthPlugin, verify_client_ed25519};
 use anydb_mariadb_server::MariaDbServer;
 use hio_sync::AbortSource;
 
@@ -24,6 +24,7 @@ fn opt<'a>(
     db,
     password: PASSWORD,
     claim,
+    claim_name: None,
     tenant_attr: tenant,
     is_tls: false,
   }
@@ -256,9 +257,77 @@ fn ed25519_verifier_accepts_a_switch_scramble() {
   let AuthCredential::Ed25519(public) = identity.credential else {
     panic!("expected ed25519 credential");
   };
-  assert!(anydb_mariadb_proto::verify_client_ed25519(
-    &public, &scramble, &response
-  ));
+  assert!(verify_client_ed25519(&public, &scramble, &response));
+}
+
+#[hio::test]
+async fn role_without_credential_logs_in_through_an_ed25519_host_acl() {
+  let identity = Identity::new(AuthPlugin::ClientEd25519);
+  let acl_credential = identity.credential.clone();
+  let auth =
+    harness::auth_with_credentials(&identity, AuthCredential::None, "127.0.0.1", acl_credential);
+  let server = harness::spawn(auth, harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  assert_eq!(
+    client
+      .login(&identity, &opt(USER, DATABASE, Some("acme"), None))
+      .await
+      .expect("login"),
+    None
+  );
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn role_without_credential_logs_in_through_a_native_host_acl() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let acl_credential = identity.credential.clone();
+  let auth =
+    harness::auth_with_credentials(&identity, AuthCredential::None, "127.0.0.1", acl_credential);
+  let server = harness::spawn(auth, harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  assert_eq!(
+    client
+      .login(&identity, &opt(USER, DATABASE, Some("acme"), None))
+      .await
+      .expect("login"),
+    None
+  );
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn host_acl_plugin_overrides_a_native_role_plugin() {
+  let identity = Identity::new(AuthPlugin::ClientEd25519);
+  let role_credential = Identity::new(AuthPlugin::MysqlNativePassword).credential;
+  let acl_credential = identity.credential.clone();
+  let auth =
+    harness::auth_with_credentials(&identity, role_credential, "127.0.0.1", acl_credential);
+  let server = harness::spawn(auth, harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  assert_eq!(
+    client
+      .login(&identity, &opt(USER, DATABASE, Some("acme"), None))
+      .await
+      .expect("login"),
+    None
+  );
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn unknown_client_plugin_falls_back_to_an_auth_switch() {
+  let identity = Identity::new(AuthPlugin::ClientEd25519);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  let mut claimed = opt(USER, DATABASE, Some("acme"), None);
+  claimed.claim_name = Some("unsupported_plugin");
+  assert_eq!(
+    client.login(&identity, &claimed).await.expect("login"),
+    None
+  );
+  assert_eq!(client.ping().await.expect("ping")[0], 0x00);
+  server.stop.trigger();
 }
 
 #[hio::test]

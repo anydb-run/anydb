@@ -8,7 +8,10 @@
 //!
 //! Every field row carries its own absolute expiry deadline in milliseconds;
 //! zero means persistent. Reads filter logically expired fields and the
-//! container is dropped as soon as it has no live field left.
+//! container is dropped as soon as it has no live field left. Every expiring
+//! external field also owns one ordered `SubTag::Index` row keyed by its
+//! deadline, which lets `HLEN` count expired fields without sweeping the data
+//! rows and lets point lookups clean both rows together.
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashMap;
@@ -17,7 +20,8 @@ use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
     COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, KeyValue, counter_shard_of,
-    counter_slot_key, hash_data_end, hash_data_start, hash_field_key,
+    counter_slot_key, hash_data_end, hash_data_start, hash_field_key, hash_index_key,
+    hash_index_start,
   },
   store::View,
 };
@@ -110,21 +114,35 @@ pub(crate) fn hash_live(expire_at_ms: u64, now_ms: u64) -> bool {
   expire_at_ms == 0 || expire_at_ms > now_ms
 }
 
-/// Total raw field and value bytes of one hash.
-pub(crate) fn hash_payload_len(field_li: &[HashField]) -> usize {
-  field_li.iter().fold(0_usize, |sum, field| {
-    sum
+/// Serialized byte count of the inline field sequence carried in `ext_header`.
+///
+/// Saturating arithmetic keeps an oversized field or value on the external
+/// path instead of failing the whole command.
+pub(crate) fn hash_inline_encoded_len(field_li: &[HashField]) -> usize {
+  let mut len = 2_usize;
+  for field in field_li {
+    len = len
+      .saturating_add(8)
+      .saturating_add(2)
       .saturating_add(field.field.len())
-      .saturating_add(field.value.len())
-  })
+      .saturating_add(2)
+      .saturating_add(field.value.len());
+  }
+  len
 }
 
 /// Whether one hash still fits inline.
-pub(crate) fn hash_inline_fits(field_cnt: usize, payload: usize) -> bool {
-  field_cnt <= INLINE_MAX_ITEMS && payload <= INLINE_MAX_BYTES
+///
+/// Both the item cap and the serialized `ext_header` byte cap must hold, so a
+/// metadata row never carries a payload larger than [`INLINE_MAX_BYTES`].
+pub(crate) fn hash_inline_fits(field_li: &[HashField]) -> bool {
+  field_li.len() <= INLINE_MAX_ITEMS && hash_inline_encoded_len(field_li) <= INLINE_MAX_BYTES
 }
 
 /// Encodes the inline field sequence carried inside `ext_header`.
+///
+/// Only called once [`hash_inline_fits`] returned `true`, so every length is at
+/// most [`INLINE_MAX_BYTES`] and fits a `u16`.
 pub(crate) fn hash_inline_encode(field_li: &[HashField]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(field_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(2 + field_li.len() * 8);
@@ -322,6 +340,49 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     hash_field_key(self.tenant_id, self.db_id, version, field)
   }
 
+  /// Builds one hash field-expiry index key.
+  pub(crate) fn hash_index_key_of(&self, version: u64, expire_at_ms: u64, field: &[u8]) -> Vec<u8> {
+    hash_index_key(self.tenant_id, self.db_id, version, expire_at_ms, field)
+  }
+
+  /// Buffers one field-expiry index row.
+  pub(crate) fn push_index_put(
+    &self,
+    version: u64,
+    expire_at_ms: u64,
+    field: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    let key = self.hash_index_key_of(version, expire_at_ms, field);
+    mutation_li.push(MutationEntry::put(&key, &[]));
+  }
+
+  /// Deletes one field-expiry index row.
+  pub(crate) fn push_index_delete(
+    &self,
+    version: u64,
+    expire_at_ms: u64,
+    field: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    let key = self.hash_index_key_of(version, expire_at_ms, field);
+    mutation_li.push(MutationEntry::delete(&key));
+  }
+
+  /// Deletes one field row plus its expiry index row when it had a deadline.
+  pub(crate) fn push_row_cleanup(
+    &self,
+    version: u64,
+    expire_at_ms: u64,
+    field: &[u8],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    self.push_row_delete(version, field, mutation_li);
+    if expire_at_ms > 0 {
+      self.push_index_delete(version, expire_at_ms, field, mutation_li);
+    }
+  }
+
   /// Builds one hash counter shard key.
   pub(crate) fn hash_counter_key_of(&self, version: u64, slot: u8) -> Vec<u8> {
     counter_slot_key(self.tenant_id, self.db_id, version, slot)
@@ -397,37 +458,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(value_li.into_iter().fold(0_u64, u64::saturating_add))
   }
 
-  /// Applies per-shard deltas to the length counters.
-  pub(crate) async fn hash_counter_apply(
-    &self,
-    view: &View<'_, B>,
-    version: u64,
-    delta_by_slot: &HashMap<u8, i64>,
-    mutation_li: &mut Vec<MutationEntry>,
-  ) -> Result<()> {
-    if delta_by_slot.is_empty() {
-      return Ok(());
-    }
-    let slot_li: Vec<u8> = delta_by_slot.keys().copied().collect();
-    let key_li: Vec<Vec<u8>> = slot_li
-      .iter()
-      .map(|slot| self.hash_counter_key_of(version, *slot))
-      .collect();
-    let value_li = self.view_get_li(view, key_li).await?;
-    for (slot, raw) in slot_li.into_iter().zip(value_li) {
-      let cur = match raw {
-        Some(raw) => hash_counter_decode(&raw)?,
-        None => 0,
-      };
-      let delta = delta_by_slot.get(&slot).copied().unwrap_or(0);
-      let next = hash_counter_shift(cur, delta);
-      let key = self.hash_counter_key_of(version, slot);
-      mutation_li.push(MutationEntry::put(&key, &hash_counter_encode(next)));
-    }
-    Ok(())
-  }
-
   /// Applies counter deltas and drops the container when no field is left.
+  ///
+  /// All 64 shard values are read once: the same batch yields the current total
+  /// for the empty-container decision and the base values the touched deltas
+  /// are applied to, so no second read is issued.
   pub(crate) async fn hash_counter_update(
     &self,
     view: &View<'_, B>,
@@ -439,7 +474,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if delta_by_slot.is_empty() {
       return Ok(());
     }
-    let total = self.hash_counter_total(view, meta.version).await?;
+    let value_li = self.hash_counter_value_li(view, meta.version).await?;
+    let total = value_li
+      .iter()
+      .fold(0_u64, |sum, value| sum.saturating_add(*value));
     let delta_sum: i128 = delta_by_slot
       .values()
       .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
@@ -447,9 +485,45 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.push_drop(key, meta, mutation_li)?;
       return Ok(());
     }
-    self
-      .hash_counter_apply(view, meta.version, delta_by_slot, mutation_li)
-      .await
+    for (slot, delta) in delta_by_slot {
+      let cur = value_li.get(usize::from(*slot)).copied().unwrap_or(0);
+      let next = hash_counter_shift(cur, *delta);
+      let key = self.hash_counter_key_of(meta.version, *slot);
+      mutation_li.push(MutationEntry::put(&key, &hash_counter_encode(next)));
+    }
+    Ok(())
+  }
+
+  /// Counts the field-expiry index rows whose deadline is not after `now`.
+  ///
+  /// The scan is bounded to `[I{0}, I{now + 1})`, so a persistent hash or one
+  /// with only future deadlines touches no data rows at all.
+  pub(crate) async fn hash_expired_cnt(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    now: u64,
+  ) -> Result<u64> {
+    let begin = hash_index_start(self.tenant_id, self.db_id, version);
+    let end = self.hash_index_key_of(version, now.saturating_add(1), b"");
+    let mut cursor = begin;
+    let mut cnt = 0_u64;
+    loop {
+      let pair_li = self.view_scan(view, &cursor, &end, HASH_SWEEP_PAGE).await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      cnt = cnt.saturating_add(u64::try_from(page_len).map_err(|_| Error::TooLarge)?);
+      if page_len < HASH_SWEEP_PAGE as usize {
+        break;
+      }
+      if let Some((key, _)) = pair_li.last() {
+        cursor = key.clone();
+        cursor.push(0);
+      }
+    }
+    Ok(cnt)
   }
 
   /// Rewrites all 64 length counters from one live field sequence.
@@ -525,8 +599,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if hash_live(field.expire_at_ms, now) {
         live.push(field);
       } else {
-        let key = self.hash_field_key_of(meta.version, &field.field);
-        mutation_li.push(MutationEntry::delete(&key));
+        self.push_row_cleanup(meta.version, field.expire_at_ms, &field.field, mutation_li);
       }
     }
     let changed = live.len() != total;
@@ -618,8 +691,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       return Ok(());
     }
-    let payload = hash_payload_len(&field_li);
-    let inline = hash_inline_fits(field_li.len(), payload);
+    let inline = hash_inline_fits(&field_li);
     if inline && old.is_none_or(hash_is_inline) {
       return match old {
         Some(meta) => {
@@ -660,7 +732,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let row_key = self.hash_field_key_of(version, &field.field);
       let raw = hash_row_encode(field.expire_at_ms, &field.value);
       mutation_li.push(MutationEntry::put(&row_key, &raw));
-      ttl |= field.expire_at_ms != 0;
+      if field.expire_at_ms != 0 {
+        self.push_index_put(version, field.expire_at_ms, &field.field, mutation_li);
+        ttl = true;
+      }
     }
     self.hash_counter_rewrite(version, field_li, mutation_li);
     let mut ext_header = Vec::with_capacity(1);

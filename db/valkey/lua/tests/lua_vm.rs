@@ -26,6 +26,18 @@ fn executes_arithmetic_bytecode() {
 }
 
 #[test]
+fn out_of_range_jump_targets_are_rejected() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let proto = LuaProto::new(vec![Instr::Jump(9)], Vec::new(), 1);
+  let mut vm = LuaVm::new();
+  assert!(matches!(
+    vm.execute(&proto, &abort),
+    Err(Error::Runtime("bytecode jump target is out of range"))
+  ));
+}
+
+#[test]
 fn instruction_budget_stops_runaway_chunk() {
   let source = AbortSource::new();
   let abort = source.token();

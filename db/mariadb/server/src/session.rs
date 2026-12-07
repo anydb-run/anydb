@@ -81,6 +81,8 @@ pub struct MariaDbSession {
   pub usage_sink: Option<UsageSink>,
   /// Whether an explicit transaction is open.
   pub in_txn: bool,
+  /// Whether the client negotiated `CLIENT_DEPRECATE_EOF`.
+  pub client_deprecate_eof: bool,
 }
 
 impl MariaDbSession {
@@ -105,6 +107,7 @@ impl MariaDbSession {
       usage,
       usage_sink,
       in_txn: false,
+      client_deprecate_eof: false,
     }
   }
 

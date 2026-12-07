@@ -54,6 +54,8 @@ pub struct LoginOpt<'a> {
   pub password: &'a str,
   /// Plugin the client claims, overriding the account plugin.
   pub claim: Option<AuthPlugin>,
+  /// Raw plugin name sent to the server; overrides [`Self::claim`] on the wire.
+  pub claim_name: Option<&'a str>,
   /// Explicit tenant carried in `CLIENT_CONNECT_ATTRS`.
   pub tenant_attr: Option<&'a str>,
   /// Whether the transport is already protected by TLS.
@@ -181,13 +183,14 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
       .map(|info| info.scramble.clone())
       .ok_or_else(|| proto_err("missing handshake"))?;
     let plugin = opt.claim.unwrap_or(identity.plugin);
+    let claim_name = opt.claim_name.unwrap_or_else(|| plugin.name());
     let response = auth_response(identity, plugin, &scramble, opt.password)?;
     let capability = client_capability(opt.is_tls);
     let attr_payload = connect_attr_payload(opt.tenant_attr);
     let mut message =
       HandshakeResponse41::new(capability, MAX_PACKET, CHARSET, opt.user, &response);
     message.database = Some(opt.db);
-    message.auth_plugin_name = Some(plugin.name());
+    message.auth_plugin_name = Some(claim_name);
     message.connect_attr = Some(&attr_payload);
     let mut body = Vec::with_capacity(96);
     message.encode(&mut body).map_err(proto_err)?;
@@ -203,11 +206,21 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
           return Ok(Some(err.code));
         }
         Some(&0xfe) => {
-          let (name, scramble) = auth_switch(&reply)?;
-          let plugin = AuthPlugin::from_name(name).map_err(proto_err)?;
+          let (plugin, scramble) = auth_switch(&reply)?;
           let response = auth_response(identity, plugin, scramble, opt.password)?;
           self.write_packet(&response, seq.wrapping_add(1)).await?;
         }
+        Some(&0x01) => match reply.get(1) {
+          // Fast-authentication success; the final OK follows.
+          Some(&0x03) => {}
+          // Full authentication: the server only asks this over TLS.
+          Some(&0x04) if opt.is_tls => {
+            let mut password = opt.password.as_bytes().to_vec();
+            password.push(0);
+            self.write_packet(&password, seq.wrapping_add(1)).await?;
+          }
+          _ => return Err(proto_err("unexpected auth more data")),
+        },
         _ => return Err(proto_err("unexpected login reply")),
       }
     }
@@ -362,8 +375,9 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
   async fn response(&mut self) -> io::Result<Vec<Vec<u8>>> {
     let first = self.read_packet().await?.1;
     match first.first() {
-      Some(&0x00) | Some(&0xff) => return Ok(vec![first]),
-      Some(&0xfe) if first.len() < 9 => return Ok(vec![first]),
+      // OK, ERR and both EOF forms (legacy five-byte EOF and the nine-byte
+      // deprecate-EOF OK) terminate a response on their own.
+      Some(&0x00) | Some(&0xff) | Some(&0xfe) => return Ok(vec![first]),
       _ => {}
     }
     let column_cnt = usize::from(first[0]);
@@ -432,15 +446,20 @@ fn push_lenenc(out: &mut Vec<u8>, value: &[u8]) {
   out.extend_from_slice(value);
 }
 
-/// Splits one `AuthSwitchRequest` into plugin name and scramble.
-fn auth_switch(payload: &[u8]) -> io::Result<BytePair<'_>> {
+/// Splits one `AuthSwitchRequest` into plugin and exact-length scramble.
+///
+/// `client_ed25519` sends an exact 32-byte nonce without a NUL terminator; the
+/// password plugins send their 20-byte scramble followed by one NUL byte.
+fn auth_switch(payload: &[u8]) -> io::Result<(AuthPlugin, &[u8])> {
   let rest = payload
     .get(1..)
     .ok_or_else(|| proto_err("short auth switch"))?;
   let (name, rest) = split_cstr(rest)?;
-  // The scramble is `string[EOF]`; tolerate a trailing NUL from older servers.
-  let scramble = rest.strip_suffix(&[0]).unwrap_or(rest);
-  Ok((name, scramble))
+  let plugin = AuthPlugin::from_name(name).map_err(proto_err)?;
+  let scramble = rest
+    .get(..plugin.scramble_len())
+    .ok_or_else(|| proto_err("short auth switch scramble"))?;
+  Ok((plugin, scramble))
 }
 
 /// Splits one NUL-terminated byte string.

@@ -3,12 +3,13 @@
 //! Each enabled listener binds its configured address and runs the generic
 //! [`CoreServer`] over [`MariaDbServer`]. The TLS listener completes the
 //! handshake before the MariaDB handshake, while the plaintext listener
-//! accepts an explicit `SslRequest` upgrade.
+//! accepts an explicit `SslRequest` upgrade whenever certificate material is
+//! configured.
 
 use std::net::SocketAddr;
 
 use anydb_mariadb_server::{MariaDbAuth, MariaDbServer, core_cfg};
-use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot};
+use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot, TlsMode};
 use hio::{JoinHandle, net::current_net_core, spawn_local};
 
 use super::tls_acceptor;
@@ -33,11 +34,19 @@ pub(crate) fn spawn_listener_li(
 ) -> Result<Vec<Handle>> {
   let mut handle_li = Vec::new();
   let node_id = u64::from(cfg.engine.node_id.unwrap_or(0));
-  handle_li.push(spawn_listener(
-    engine_cfg.plain_listen,
-    build_server(None, node_id)?,
-    stop,
-  )?);
+  // The plaintext listener upgrades on an explicit `SslRequest` whenever TLS
+  // is enabled and certificate material is present, so clients can request TLS
+  // on the plain port.
+  let plain_server = if cfg.engine.tls_mode != TlsMode::Disabled
+    && cfg.engine.tls_cert.is_some()
+    && cfg.engine.tls_key.is_some()
+  {
+    let slot = tls_acceptor(cfg, tls_slot)?;
+    build_server(None, node_id)?.with_tls(slot, false)
+  } else {
+    build_server(None, node_id)?
+  };
+  handle_li.push(spawn_listener(engine_cfg.plain_listen, plain_server, stop)?);
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, tls_slot)?;
     handle_li.push(spawn_listener(

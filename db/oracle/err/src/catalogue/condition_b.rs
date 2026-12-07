@@ -1,6 +1,7 @@
 /// Condition index shard `B`, sorted by uppercase condition name.
 #[rustfmt::skip]
 const CONDITION_B: &[(&str, u32)] = &[
+  ("INVALID_NUMBER", 1722),
   ("LOGIN_DENIED", 1017),
   ("NOT_LOGGED_ON", 1012),
   ("NO_DATA_FOUND", 1403),

@@ -247,7 +247,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if let Some((expire, _)) = row
         && !hash_live(*expire, ctx.now)
       {
-        self.push_row_delete(ctx.meta.version, &unique_li[idx], mutation_li);
+        self.push_row_cleanup(ctx.meta.version, *expire, &unique_li[idx], mutation_li);
         *delta_by_slot
           .entry(counter_shard_of(&unique_li[idx]))
           .or_insert(0) -= 1;
@@ -269,11 +269,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         continue;
       }
       if deadline == 0 || deadline <= ctx.now {
-        self.push_row_delete(ctx.meta.version, field, mutation_li);
+        self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
         *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
         row_li[idx] = None;
         status_li.push(2);
       } else {
+        if current != deadline {
+          if current > 0 {
+            self.push_index_delete(ctx.meta.version, current, field, mutation_li);
+          }
+          self.push_index_put(ctx.meta.version, deadline, field, mutation_li);
+        }
         if let Some(slot) = row_li[idx].as_mut() {
           slot.0 = deadline;
         }
@@ -390,8 +396,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         Some((expire, _)) if hash_live(expire, ctx.now) => {
           value_li.push(ttl_value(kind, expire, ctx.now));
         }
-        Some(_) => {
-          self.push_row_delete(ctx.meta.version, &unique_li[idx], mutation_li);
+        Some((expire, _)) => {
+          self.push_row_cleanup(ctx.meta.version, expire, &unique_li[idx], mutation_li);
           *delta_by_slot
             .entry(counter_shard_of(&unique_li[idx]))
             .or_insert(0) -= 1;
@@ -472,13 +478,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         continue;
       };
       if !hash_live(current, ctx.now) {
-        self.push_row_delete(ctx.meta.version, field, mutation_li);
+        self.push_row_cleanup(ctx.meta.version, current, field, mutation_li);
         *delta_by_slot.entry(counter_shard_of(field)).or_insert(0) -= 1;
         row_li[idx] = None;
         status_li.push(-2);
       } else if current == 0 {
         status_li.push(-1);
       } else {
+        self.push_index_delete(ctx.meta.version, current, field, mutation_li);
         if let Some(slot) = row_li[idx].as_mut() {
           slot.0 = 0;
         }
@@ -550,7 +557,9 @@ fn ttl_value(kind: HashTtlKind, expire_at_ms: u64, now: u64) -> i64 {
       i64::try_from(remaining.saturating_add(500) / 1_000).unwrap_or(i64::MAX)
     }
     HashTtlKind::RemainingMs => i64::try_from(expire_at_ms.saturating_sub(now)).unwrap_or(i64::MAX),
-    HashTtlKind::AbsSec => i64::try_from(expire_at_ms / 1_000).unwrap_or(i64::MAX),
+    HashTtlKind::AbsSec => {
+      i64::try_from(expire_at_ms.saturating_add(500) / 1_000).unwrap_or(i64::MAX)
+    }
     HashTtlKind::AbsMs => i64::try_from(expire_at_ms).unwrap_or(i64::MAX),
   }
 }

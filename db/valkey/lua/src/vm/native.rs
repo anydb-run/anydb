@@ -4,7 +4,8 @@ use core::{f64::consts::PI, fmt::Write};
 use std::rc::Rc;
 
 use super::{
-  Ctx, coroutine, fatal_error, meta::value_text, op::call_sync, value_internal, value_public,
+  Ctx, coroutine::invoke as coroutine_invoke, fatal_error, meta::value_text, op::call_sync,
+  value_internal, value_public,
 };
 use crate::{
   Error, Result,
@@ -132,24 +133,24 @@ pub(super) fn install_global(global: &TableRef) -> Option<TableRef> {
   Some(str_meta)
 }
 
-fn arg(args: &[Value], idx: usize) -> Value {
-  args.get(idx).cloned().unwrap_or_default()
+fn arg(arg_li: &[Value], idx: usize) -> Value {
+  arg_li.get(idx).cloned().unwrap_or_default()
 }
 
-fn number_arg(args: &[Value], idx: usize) -> Result<f64> {
-  arg(args, idx)
+fn number_arg(arg_li: &[Value], idx: usize) -> Result<f64> {
+  arg(arg_li, idx)
     .to_number()
     .ok_or(Error::Runtime("number expected"))
 }
 
-fn text_arg(args: &[Value], idx: usize) -> Result<String> {
-  arg(args, idx)
+fn text_arg(arg_li: &[Value], idx: usize) -> Result<String> {
+  arg(arg_li, idx)
     .to_text()
     .ok_or(Error::Runtime("string expected"))
 }
 
-fn table_arg(args: &[Value], idx: usize) -> Result<TableRef> {
-  match arg(args, idx) {
+fn table_arg(arg_li: &[Value], idx: usize) -> Result<TableRef> {
+  match arg(arg_li, idx) {
     Value::Table(table) => Ok(table),
     _ => Err(Error::Runtime("table expected")),
   }
@@ -171,20 +172,20 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
-  args: &[Value],
+  arg_li: &[Value],
 ) -> Result<Vec<Value>> {
-  if let Some(out) = coroutine::invoke(thread, ctx, native, args)? {
+  if let Some(out) = coroutine_invoke(thread, ctx, native, arg_li)? {
     return Ok(out);
   }
   match native {
-    Native::Type => Ok(vec![string_value(arg(args, 0).type_name().to_owned())]),
+    Native::Type => Ok(vec![string_value(arg(arg_li, 0).type_name().to_owned())]),
     Native::ToString => {
-      let text = value_text(thread, ctx, &arg(args, 0))?;
+      let text = value_text(thread, ctx, &arg(arg_li, 0))?;
       Ok(vec![string_value(text)])
     }
     Native::ToNumber => {
-      let value = arg(args, 0);
-      if let Some(base) = args.get(1) {
+      let value = arg(arg_li, 0);
+      if let Some(base) = arg_li.get(1) {
         let base = base.to_number().unwrap_or(10.0) as u32;
         if !(2..=36).contains(&base) {
           return Err(Error::Runtime("tonumber base is out of range"));
@@ -200,14 +201,14 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![value.to_number().map_or(Value::Nil, Value::Number)])
     }
     Native::Pairs => {
-      let table = arg(args, 0);
+      let table = arg(arg_li, 0);
       if !matches!(table, Value::Table(_)) {
         return Err(Error::Runtime("pairs expects a table"));
       }
       Ok(vec![Value::Native(Native::Next), table, Value::Nil])
     }
     Native::IPairs => {
-      let table = arg(args, 0);
+      let table = arg(arg_li, 0);
       if !matches!(table, Value::Table(_)) {
         return Err(Error::Runtime("ipairs expects a table"));
       }
@@ -218,8 +219,8 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       ])
     }
     Native::Next => {
-      let table = table_arg(args, 0)?;
-      let key = arg(args, 1);
+      let table = table_arg(arg_li, 0)?;
+      let key = arg(arg_li, 1);
       let key_li = table.borrow().key_li();
       let start = if matches!(key, Value::Nil) {
         0
@@ -239,8 +240,8 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![next_key, value])
     }
     Native::IPairsIter => {
-      let table = table_arg(args, 0)?;
-      let idx = number_arg(args, 1)? as u32 + 1;
+      let table = table_arg(arg_li, 0)?;
+      let idx = number_arg(arg_li, 1)? as u32 + 1;
       let key = Key::Number(f64::from(idx).to_bits());
       let value = table.borrow().raw_get(&key);
       if matches!(value, Value::Nil) {
@@ -250,14 +251,14 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       }
     }
     Native::Select => {
-      let selector = arg(args, 0);
+      let selector = arg(arg_li, 0);
       if matches!(&selector, Value::Str(raw) if raw.as_ref() == "#") {
-        return Ok(vec![Value::Number((args.len() - 1) as f64)]);
+        return Ok(vec![Value::Number((arg_li.len() - 1) as f64)]);
       }
       let raw = selector
         .to_number()
         .ok_or(Error::Runtime("select expects a number"))?;
-      let total = args.len() as i64;
+      let total = arg_li.len() as i64;
       let index = if raw < 0.0 {
         total + raw as i64
       } else {
@@ -266,13 +267,13 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       if index < 1 {
         return Err(Error::Runtime("select index is out of range"));
       }
-      Ok(args[index as usize..].to_vec())
+      Ok(arg_li[index as usize..].to_vec())
     }
     Native::Unpack => {
-      let table = table_arg(args, 0)?;
+      let table = table_arg(arg_li, 0)?;
       let len = table.borrow().length();
-      let start = args.get(1).and_then(Value::to_number).unwrap_or(1.0) as u32;
-      let end = (args
+      let start = arg_li.get(1).and_then(Value::to_number).unwrap_or(1.0) as u32;
+      let end = (arg_li
         .get(2)
         .and_then(Value::to_number)
         .unwrap_or(f64::from(len)) as u32)
@@ -286,26 +287,26 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(out)
     }
     Native::RawGet => {
-      let table = table_arg(args, 0)?;
-      let Some(key) = Key::from_value(&arg(args, 1)) else {
+      let table = table_arg(arg_li, 0)?;
+      let Some(key) = Key::from_value(&arg(arg_li, 1)) else {
         return Ok(vec![Value::Nil]);
       };
       Ok(vec![table.borrow().raw_get(&key)])
     }
     Native::RawSet => {
-      let table = table_arg(args, 0)?;
-      let key = Key::from_value(&arg(args, 1)).ok_or(Error::Runtime("table index is nil"))?;
-      table.borrow_mut().raw_set(key, arg(args, 2));
+      let table = table_arg(arg_li, 0)?;
+      let key = Key::from_value(&arg(arg_li, 1)).ok_or(Error::Runtime("table index is nil"))?;
+      table.borrow_mut().raw_set(key, arg(arg_li, 2));
       Ok(vec![Value::Table(table)])
     }
-    Native::RawEqual => Ok(vec![Value::Bool(arg(args, 0).raw_eq(&arg(args, 1)))]),
-    Native::RawLen => match arg(args, 0) {
+    Native::RawEqual => Ok(vec![Value::Bool(arg(arg_li, 0).raw_eq(&arg(arg_li, 1)))]),
+    Native::RawLen => match arg(arg_li, 0) {
       Value::Table(table) => Ok(vec![Value::Number(f64::from(table.borrow().length()))]),
       Value::Str(raw) => Ok(vec![Value::Number(raw.len() as f64)]),
       _ => Err(Error::Runtime("rawlen expects a table or string")),
     },
     Native::SetMetaTable => {
-      let table = table_arg(args, 0)?;
+      let table = table_arg(arg_li, 0)?;
       let current = table.borrow().meta();
       if let Some(current) = current {
         let shield = current.borrow().raw_get(&Key::Str(Rc::from("__metatable")));
@@ -313,7 +314,7 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
           return Err(Error::Runtime("cannot change a protected metatable"));
         }
       }
-      let meta = match arg(args, 1) {
+      let meta = match arg(arg_li, 1) {
         Value::Nil => None,
         Value::Table(meta) => Some(meta),
         _ => return Err(Error::Runtime("metatable must be a table or nil")),
@@ -322,7 +323,7 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![Value::Table(table)])
     }
     Native::GetMetaTable => {
-      let meta = match arg(args, 0) {
+      let meta = match arg(arg_li, 0) {
         Value::Table(table) => table.borrow().meta(),
         Value::Str(_) => ctx.str_meta.clone(),
         _ => None,
@@ -338,8 +339,8 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![meta.map_or(Value::Nil, Value::Table)])
     }
     Native::PCall => {
-      let func = arg(args, 0);
-      let rest = args.get(1..).unwrap_or_default().to_vec();
+      let func = arg(arg_li, 0);
+      let rest = arg_li.get(1..).unwrap_or_default().to_vec();
       match call_sync(thread, ctx, func, rest) {
         Ok(mut value_li) => {
           let mut out = Vec::with_capacity(value_li.len() + 1);
@@ -356,9 +357,9 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       }
     }
     Native::Xpcall => {
-      let func = arg(args, 0);
-      let handler = arg(args, 1);
-      let rest = args.get(2..).unwrap_or_default().to_vec();
+      let func = arg(arg_li, 0);
+      let handler = arg(arg_li, 1);
+      let rest = arg_li.get(2..).unwrap_or_default().to_vec();
       match call_sync(thread, ctx, func, rest) {
         Ok(mut value_li) => {
           let mut out = Vec::with_capacity(value_li.len() + 1);
@@ -379,19 +380,19 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
         }
       }
     }
-    Native::ErrorFn => Err(Error::RaisedValue(arg(args, 0).to_public())),
+    Native::ErrorFn => Err(Error::RaisedValue(arg(arg_li, 0).to_public())),
     Native::Assert => {
-      if arg(args, 0).truthy() {
-        return Ok(args.to_vec());
+      if arg(arg_li, 0).truthy() {
+        return Ok(arg_li.to_vec());
       }
-      if args.len() > 1 {
-        return Err(Error::RaisedValue(arg(args, 1).to_public()));
+      if arg_li.len() > 1 {
+        return Err(Error::RaisedValue(arg(arg_li, 1).to_public()));
       }
       Err(Error::Raised(Box::from("assertion failed!")))
     }
     Native::Print => {
       let mut out = String::new();
-      for (idx, value) in args.iter().enumerate() {
+      for (idx, value) in arg_li.iter().enumerate() {
         if idx > 0 {
           out.push('\t');
         }
@@ -400,19 +401,19 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       ctx.host.log(0, &out);
       Ok(Vec::new())
     }
-    Native::MathFloor => Ok(vec![Value::Number(number_arg(args, 0)?.floor())]),
-    Native::MathCeil => Ok(vec![Value::Number(number_arg(args, 0)?.ceil())]),
-    Native::MathAbs => Ok(vec![Value::Number(number_arg(args, 0)?.abs())]),
-    Native::MathSqrt => Ok(vec![Value::Number(number_arg(args, 0)?.sqrt())]),
+    Native::MathFloor => Ok(vec![Value::Number(number_arg(arg_li, 0)?.floor())]),
+    Native::MathCeil => Ok(vec![Value::Number(number_arg(arg_li, 0)?.ceil())]),
+    Native::MathAbs => Ok(vec![Value::Number(number_arg(arg_li, 0)?.abs())]),
+    Native::MathSqrt => Ok(vec![Value::Number(number_arg(arg_li, 0)?.sqrt())]),
     Native::MathPow => Ok(vec![Value::Number(
-      number_arg(args, 0)?.powf(number_arg(args, 1)?),
+      number_arg(arg_li, 0)?.powf(number_arg(arg_li, 1)?),
     )]),
     Native::MathFmod => Ok(vec![Value::Number(
-      number_arg(args, 0)? % number_arg(args, 1)?,
+      number_arg(arg_li, 0)? % number_arg(arg_li, 1)?,
     )]),
     Native::MathMax => {
-      let mut best = number_arg(args, 0)?;
-      for value in args.iter().skip(1) {
+      let mut best = number_arg(arg_li, 0)?;
+      for value in arg_li.iter().skip(1) {
         let raw = value.to_number().ok_or(Error::Runtime("number expected"))?;
         if raw > best {
           best = raw;
@@ -421,8 +422,8 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![Value::Number(best)])
     }
     Native::MathMin => {
-      let mut best = number_arg(args, 0)?;
-      for value in args.iter().skip(1) {
+      let mut best = number_arg(arg_li, 0)?;
+      for value in arg_li.iter().skip(1) {
         let raw = value.to_number().ok_or(Error::Runtime("number expected"))?;
         if raw < best {
           best = raw;
@@ -430,12 +431,12 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       }
       Ok(vec![Value::Number(best)])
     }
-    Native::StringLen => Ok(vec![Value::Number(text_arg(args, 0)?.len() as f64)]),
-    Native::StringUpper => Ok(vec![string_value(text_arg(args, 0)?.to_uppercase())]),
-    Native::StringLower => Ok(vec![string_value(text_arg(args, 0)?.to_lowercase())]),
+    Native::StringLen => Ok(vec![Value::Number(text_arg(arg_li, 0)?.len() as f64)]),
+    Native::StringUpper => Ok(vec![string_value(text_arg(arg_li, 0)?.to_uppercase())]),
+    Native::StringLower => Ok(vec![string_value(text_arg(arg_li, 0)?.to_lowercase())]),
     Native::StringRep => {
-      let text = text_arg(args, 0)?;
-      let cnt = number_arg(args, 1)?;
+      let text = text_arg(arg_li, 0)?;
+      let cnt = number_arg(arg_li, 1)?;
       if cnt < 0.0 {
         return Err(Error::Runtime("string repetition count is negative"));
       }
@@ -450,11 +451,11 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![string_value(text.repeat(cnt))])
     }
     Native::StringSub => {
-      let text = text_arg(args, 0)?;
+      let text = text_arg(arg_li, 0)?;
       let bytes = text.as_bytes();
       let len = bytes.len() as i64;
-      let mut first = number_arg(args, 1)? as i64;
-      let mut last = args.get(2).and_then(Value::to_number).unwrap_or(-1.0) as i64;
+      let mut first = number_arg(arg_li, 1)? as i64;
+      let mut last = arg_li.get(2).and_then(Value::to_number).unwrap_or(-1.0) as i64;
       if first < 0 {
         first += len + 1;
       }
@@ -474,11 +475,11 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       )])
     }
     Native::StringByte => {
-      let text = text_arg(args, 0)?;
+      let text = text_arg(arg_li, 0)?;
       let bytes = text.as_bytes();
       let len = bytes.len() as i64;
-      let mut first = number_arg(args, 1).unwrap_or(1.0) as i64;
-      let mut last = args
+      let mut first = number_arg(arg_li, 1).unwrap_or(1.0) as i64;
+      let mut last = arg_li
         .get(2)
         .and_then(Value::to_number)
         .unwrap_or(first as f64) as i64;
@@ -500,7 +501,7 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
     }
     Native::StringChar => {
       let mut out = String::new();
-      for value in args {
+      for value in arg_li {
         let code = value.to_number().ok_or(Error::Runtime("number expected"))? as u32;
         if let Some(ch) = char::from_u32(code) {
           out.push(ch);
@@ -509,16 +510,16 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![string_value(out)])
     }
     Native::StringFormat => {
-      let fmt = text_arg(args, 0)?;
-      Ok(vec![string_value(format_text(&fmt, &args[1..])?)])
+      let fmt = text_arg(arg_li, 0)?;
+      Ok(vec![string_value(format_text(&fmt, &arg_li[1..])?)])
     }
     Native::TableInsert => {
-      let table = table_arg(args, 0)?;
+      let table = table_arg(arg_li, 0)?;
       let len = table.borrow().length();
-      let (pos, value) = if args.len() >= 3 {
-        (number_arg(args, 1)? as u32, arg(args, 2))
+      let (pos, value) = if arg_li.len() >= 3 {
+        (number_arg(arg_li, 1)? as u32, arg(arg_li, 2))
       } else {
-        (len + 1, arg(args, 1))
+        (len + 1, arg(arg_li, 1))
       };
       let mut table = table.borrow_mut();
       let mut idx = len + 1;
@@ -533,9 +534,9 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(Vec::new())
     }
     Native::TableRemove => {
-      let table = table_arg(args, 0)?;
+      let table = table_arg(arg_li, 0)?;
       let len = table.borrow().length();
-      let pos = args
+      let pos = arg_li
         .get(1)
         .and_then(Value::to_number)
         .unwrap_or(f64::from(len)) as u32;
@@ -556,11 +557,11 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![value])
     }
     Native::TableConcat => {
-      let table = table_arg(args, 0)?;
-      let sep = args.get(1).and_then(Value::to_text).unwrap_or_default();
+      let table = table_arg(arg_li, 0)?;
+      let sep = arg_li.get(1).and_then(Value::to_text).unwrap_or_default();
       let len = table.borrow().length();
-      let start = args.get(2).and_then(Value::to_number).unwrap_or(1.0) as u32;
-      let end = args
+      let start = arg_li.get(2).and_then(Value::to_number).unwrap_or(1.0) as u32;
+      let end = arg_li
         .get(3)
         .and_then(Value::to_number)
         .unwrap_or(f64::from(len)) as u32;
@@ -581,26 +582,31 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
       Ok(vec![string_value(out)])
     }
     Native::RedisCall | Native::RedisPCall => {
-      let cmd = text_arg(args, 0)?;
-      let host_arg_li: Vec<LuaValue> = args[1..].iter().map(value_public).collect();
+      let cmd = text_arg(arg_li, 0)?;
+      let host_arg_li: Vec<LuaValue> = arg_li[1..].iter().map(value_public).collect();
       let raw = if matches!(native, Native::RedisCall) {
         ctx.host.call(&cmd, &host_arg_li)?
       } else {
         match ctx.host.pcall(&cmd, &host_arg_li) {
           Ok(raw) => raw,
-          Err(err) => return Ok(vec![error_value(&err)]),
+          Err(err) => {
+            if fatal_error(&err) {
+              return Err(err);
+            }
+            return Ok(vec![error_value(&err)]);
+          }
         }
       };
       Ok(vec![value_internal(&raw)])
     }
     Native::RedisLog => {
-      let level = number_arg(args, 0)? as i32;
-      let msg = text_arg(args, 1)?;
+      let level = number_arg(arg_li, 0)? as i32;
+      let msg = text_arg(arg_li, 1)?;
       ctx.host.log(level, &msg);
       Ok(Vec::new())
     }
     Native::RedisSha1Hex => {
-      let text = text_arg(args, 0)?;
+      let text = text_arg(arg_li, 0)?;
       let digest = ctx.host.sha1hex(text.as_bytes())?;
       Ok(vec![Value::Str(Rc::from(&*digest))])
     }
@@ -612,7 +618,7 @@ pub(super) fn invoke_native<H: LuaHostSpi>(
   }
 }
 
-fn format_text(fmt: &str, args: &[Value]) -> Result<String> {
+fn format_text(fmt: &str, arg_li: &[Value]) -> Result<String> {
   let mut out = String::new();
   let mut arg_idx = 0usize;
   let mut char_li = fmt.chars().peekable();
@@ -634,7 +640,7 @@ fn format_text(fmt: &str, args: &[Value]) -> Result<String> {
       out.push_str(&spec);
       break;
     };
-    let value = args.get(arg_idx).cloned().unwrap_or_default();
+    let value = arg_li.get(arg_idx).cloned().unwrap_or_default();
     let zero_pad = spec.starts_with('0');
     let width = spec
       .trim_start_matches('-')

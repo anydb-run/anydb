@@ -1,11 +1,11 @@
 /// Oracle error shard `C`, sorted by `ORA` number.
 #[rustfmt::skip]
 const ORA_C: &[OraSpec] = &[
-  OraSpec { ora: 6500, code: "ORA-06500", sqlstate: "65000", condition: "STORAGE_ERROR", message: "PL/SQL: storage error" },
   OraSpec { ora: 6501, code: "ORA-06501", sqlstate: "65000", condition: "PROGRAM_ERROR", message: "PL/SQL: program error" },
   OraSpec { ora: 6502, code: "ORA-06502", sqlstate: "65000", condition: "VALUE_ERROR", message: "PL/SQL: numeric or value error: string" },
   OraSpec { ora: 6504, code: "ORA-06504", sqlstate: "65000", condition: "ROWTYPE_MISMATCH", message: "PL/SQL: Return types of Result Set variables or query do not match" },
   OraSpec { ora: 6508, code: "ORA-06508", sqlstate: "65000", condition: "", message: "PL/SQL: could not find program unit being called: string" },
+  OraSpec { ora: 6510, code: "ORA-06510", sqlstate: "P0001", condition: "", message: "PL/SQL: unhandled user-defined exception" },
   OraSpec { ora: 6511, code: "ORA-06511", sqlstate: "24000", condition: "CURSOR_ALREADY_OPEN", message: "PL/SQL: cursor already open" },
   OraSpec { ora: 6512, code: "ORA-06512", sqlstate: "65000", condition: "", message: "at string line string" },
   OraSpec { ora: 6530, code: "ORA-06530", sqlstate: "22000", condition: "ACCESS_INTO_NULL", message: "reference to uninitialized composite" },
@@ -28,5 +28,7 @@ const ORA_C: &[OraSpec] = &[
   OraSpec { ora: 23322, code: "ORA-23322", sqlstate: "42501", condition: "", message: "user does not have privileges for reading the pipe" },
   OraSpec { ora: 28000, code: "ORA-28000", sqlstate: "28000", condition: "", message: "the account is locked" },
   OraSpec { ora: 28001, code: "ORA-28001", sqlstate: "28001", condition: "", message: "password has expired" },
+  OraSpec { ora: 29262, code: "ORA-29262", sqlstate: "22023", condition: "BAD_URL", message: "bad URL" },
+  OraSpec { ora: 29274, code: "ORA-29274", sqlstate: "22023", condition: "BAD_FIXED_WIDTH_CHARSET", message: "fixed-width multibyte character set not allowed for a character stream" },
   OraSpec { ora: 30625, code: "ORA-30625", sqlstate: "22000", condition: "SELF_IS_NULL", message: "method dispatch on NULL SELF argument is disallowed" },
 ];

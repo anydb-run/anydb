@@ -1,6 +1,7 @@
 /// SQLSTATE index shard `C`, sorted by SQLSTATE then `ORA` number.
 #[rustfmt::skip]
 const SQLSTATE_C: &[(&str, u32)] = &[
+  ("42000", 942),
   ("42000", 955),
   ("42000", 979),
   ("42000", 1031),
@@ -28,5 +29,6 @@ const SQLSTATE_C: &[(&str, u32)] = &[
   ("65000", 6578),
   ("72000", 1017),
   ("HY000", 20000),
+  ("P0001", 6510),
   ("XX000", 600),
 ];

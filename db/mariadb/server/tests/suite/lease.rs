@@ -23,6 +23,7 @@ fn opt() -> LoginOpt<'static> {
     db: DATABASE,
     password: PASSWORD,
     claim: None,
+    claim_name: None,
     tenant_attr: Some("acme"),
     is_tls: false,
   }
