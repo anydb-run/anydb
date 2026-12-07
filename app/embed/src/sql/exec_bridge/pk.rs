@@ -1,0 +1,381 @@
+//! Primary-key point and range extraction.
+
+use super::{prelude::*, *};
+
+pub(super) struct PkBranchCtx<'a> {
+  pub(super) plan: &'a PlanRef<'a>,
+  pub(super) meta: &'a TableMeta,
+  pub(super) projection: Option<&'a [ColId]>,
+  pub(super) slot: &'a SlotValue,
+  pub(super) pk_li: &'a [ColId],
+}
+
+pub(super) fn collect_pk_handle_branch_li(
+  ctx: &PkBranchCtx<'_>,
+  pred_li: &[ExprId],
+  prefix_eq_li: &[(ColId, OwnedDatum)],
+  out_li: &mut Vec<Handle>,
+) -> bool {
+  let PkBranchCtx {
+    plan,
+    meta,
+    projection,
+    slot,
+    pk_li,
+  } = *ctx;
+  let mut eq_li = prefix_eq_li.to_vec();
+  let mut or_li = Vec::new();
+  for expr in collect_conjunct_li(&plan.expr, pred_li) {
+    if matches!(plan.expr.node(expr), Some(ExprNode::Or(..))) {
+      or_li.push(expr);
+      continue;
+    }
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(expr)
+    else {
+      continue;
+    };
+    let (cid, val_expr) = if let Some(cid) = unwrap_same_family_col(plan, *left, meta, projection) {
+      (cid, *right)
+    } else if let Some(cid) = unwrap_same_family_col(plan, *right, meta, projection) {
+      (cid, *left)
+    } else {
+      continue;
+    };
+    if !pk_li.contains(&cid)
+      || eq_li.iter().any(|(existing, _)| *existing == cid)
+      || expr_has_column(&plan.expr, val_expr)
+    {
+      continue;
+    }
+    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+      continue;
+    };
+    if !val.is_null() {
+      eq_li.push((cid, val));
+    }
+  }
+  if pk_li
+    .iter()
+    .all(|pk| eq_li.iter().any(|(cid, _)| cid == pk))
+  {
+    if out_li.len() >= MAX_POINT_GET_KEY_CNT {
+      return false;
+    }
+    let Some(handle) = encode_pk_handle(meta, &eq_li) else {
+      return false;
+    };
+    out_li.push(handle);
+    return true;
+  }
+  for or_expr in or_li {
+    let branch_li = collect_disjunct_li(&plan.expr, or_expr);
+    let mut local_li = Vec::with_capacity(branch_li.len());
+    let mut ok = !branch_li.is_empty();
+    for branch in branch_li {
+      if !collect_pk_handle_branch_li(ctx, &[branch], &eq_li, &mut local_li)
+        || out_li.len().saturating_add(local_li.len()) > MAX_POINT_GET_KEY_CNT
+      {
+        ok = false;
+        break;
+      }
+    }
+    if ok {
+      out_li.extend(local_li);
+      return true;
+    }
+  }
+  false
+}
+
+/// Extracts exact single-column or composite primary-key [`Handle`]s from `AND`/`OR` PK equalities.
+pub(crate) fn extract_pk_point_handle_li(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  meta: &TableMeta,
+  projection: Option<&[ColId]>,
+  slot: &SlotValue,
+) -> Option<Vec<Handle>> {
+  extract_pk_point_handle_li_with_prefix(plan, pred_li, meta, projection, slot, &[])
+}
+
+pub(super) fn extract_pk_point_handle_li_with_prefix(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  meta: &TableMeta,
+  projection: Option<&[ColId]>,
+  slot: &SlotValue,
+  prefix_eq_li: &[(ColId, OwnedDatum)],
+) -> Option<Vec<Handle>> {
+  let pk_li = pk_col_li(meta)?;
+  let ctx = PkBranchCtx {
+    plan,
+    meta,
+    projection,
+    slot,
+    pk_li,
+  };
+  let filtered_prefix: Vec<(ColId, OwnedDatum)> = prefix_eq_li
+    .iter()
+    .filter(|(cid, _)| pk_li.contains(cid))
+    .cloned()
+    .collect();
+  let mut handle_li = Vec::new();
+  if !collect_pk_handle_branch_li(&ctx, pred_li, &filtered_prefix, &mut handle_li)
+    || handle_li.is_empty()
+  {
+    return None;
+  }
+  if handle_li.len() > 1 {
+    let mut seen = HashSet::with_capacity(handle_li.len());
+    handle_li.retain(|handle| seen.insert(handle.clone()));
+  }
+  Some(handle_li)
+}
+
+pub(super) struct PredTarget<'a> {
+  pub(super) plan: &'a PlanRef<'a>,
+  pub(super) meta: &'a TableMeta,
+  pub(super) projection: Option<&'a [ColId]>,
+  pub(super) slot: &'a SlotValue,
+}
+
+pub(super) struct OrRangeCtx<'a> {
+  pub(super) target: PredTarget<'a>,
+  pub(super) pk_key_li: &'a [ColId],
+  pub(super) base_ctx: &'a ScanPredContext,
+}
+
+pub(super) fn merge_key_range_li(mut range_li: TableRangeLi) -> TableRangeLi {
+  range_li.retain(|(start, stop)| match (start, stop) {
+    (Some(s), Some(e)) => s < e,
+    _ => true,
+  });
+  range_li.sort_by(|(sa, ea), (sb, eb)| {
+    sa.cmp(sb).then_with(|| match (ea, eb) {
+      (None, None) => Ordering::Equal,
+      (None, Some(_)) => Ordering::Greater,
+      (Some(_), None) => Ordering::Less,
+      (Some(a), Some(b)) => a.cmp(b),
+    })
+  });
+  let mut merged: TableRangeLi = Vec::with_capacity(range_li.len());
+  for (start, stop) in range_li {
+    if let Some((_, prev_stop)) = merged.last_mut() {
+      let overlap = match (prev_stop.as_ref(), start.as_ref()) {
+        (None, _) | (Some(_), None) => true,
+        (Some(ps), Some(s)) => s.as_slice() <= ps.as_slice(),
+      };
+      if overlap {
+        *prev_stop = match (prev_stop.take(), stop) {
+          (None, _) | (_, None) => None,
+          (Some(ps), Some(e)) => Some(if ps >= e { ps } else { e }),
+        };
+        continue;
+      }
+    }
+    merged.push((start, stop));
+  }
+  merged
+}
+
+pub(super) fn collect_binary_preds_into(
+  target: &PredTarget<'_>,
+  root_expr: ExprId,
+  eq_li: &mut Vec<(ColId, OwnedDatum)>,
+  range_li: &mut Vec<(ColId, BinaryOp, OwnedDatum)>,
+) -> bool {
+  let PredTarget {
+    plan,
+    meta,
+    projection,
+    slot,
+  } = *target;
+  for expr in collect_conjunct_li(&plan.expr, &[root_expr]) {
+    let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(expr) else {
+      continue;
+    };
+    let (norm_op, cid, val_expr) =
+      if let Some(cid) = unwrap_same_family_col(plan, *left, meta, projection) {
+        (*op, cid, *right)
+      } else if let Some(cid) = unwrap_same_family_col(plan, *right, meta, projection) {
+        (flip_range_op(*op), cid, *left)
+      } else {
+        continue;
+      };
+    if !matches!(
+      norm_op,
+      BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
+    ) || expr_has_column(&plan.expr, val_expr)
+    {
+      continue;
+    }
+    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+      continue;
+    };
+    if val.is_null() {
+      return false;
+    }
+    if norm_op == BinaryOp::Eq {
+      if !eq_li.iter().any(|(existing, _)| *existing == cid) {
+        eq_li.push((cid, val));
+      }
+    } else {
+      range_li.push((cid, norm_op, val));
+    }
+  }
+  true
+}
+
+pub(super) fn extract_or_pk_range_li(
+  ctx: &OrRangeCtx<'_>,
+  pred_li: &[ExprId],
+) -> Option<TableRangeLi> {
+  for expr in collect_conjunct_li(&ctx.target.plan.expr, pred_li) {
+    let Some(ExprNode::Or(..)) = ctx.target.plan.expr.node(expr) else {
+      continue;
+    };
+    let branch_li = collect_disjunct_li(&ctx.target.plan.expr, expr);
+    if branch_li.is_empty() {
+      continue;
+    }
+    let mut raw_range_li: TableRangeLi = Vec::with_capacity(branch_li.len());
+    let mut bounded = true;
+    for branch in branch_li {
+      let mut eq_li = ctx.base_ctx.eq_li.clone();
+      let mut range_li = ctx.base_ctx.range_li.clone();
+      if !collect_binary_preds_into(&ctx.target, branch, &mut eq_li, &mut range_li) {
+        // An equality/range against NULL makes this OR branch unsatisfiable.
+        continue;
+      }
+      let branch_ctx = ScanPredContext {
+        eq_li,
+        range_li,
+        in_eq_li: Vec::new(),
+        direct_pred_li: Vec::new(),
+        crossed_join: ctx.base_ctx.crossed_join,
+      };
+      let bound = if let [single_pk] = ctx.pk_key_li {
+        extract_single_pk_bound(ctx.target.meta, *single_pk, &branch_ctx)
+      } else {
+        build_composite_key_bound(&[], ctx.pk_key_li, ctx.target.meta, &branch_ctx, true)
+      };
+      if !bound.range_li.is_empty() {
+        raw_range_li.extend(bound.range_li);
+      } else if bound.start.is_some() || bound.stop.is_some() {
+        raw_range_li.push((bound.start, bound.stop));
+      } else {
+        bounded = false;
+        break;
+      }
+      if raw_range_li.len() > MAX_POINT_GET_KEY_CNT {
+        bounded = false;
+        break;
+      }
+    }
+    if bounded && !raw_range_li.is_empty() {
+      let merged = merge_key_range_li(raw_range_li);
+      if !merged.is_empty() {
+        return Some(merged);
+      }
+    }
+  }
+  None
+}
+
+pub(super) fn collect_dml_pred_ctx(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> ScanPredContext {
+  let mut eq_li = Vec::new();
+  let mut range_li = Vec::new();
+  let target = PredTarget {
+    plan,
+    meta,
+    projection: None,
+    slot,
+  };
+  collect_binary_preds_into(&target, filter, &mut eq_li, &mut range_li);
+  ScanPredContext {
+    eq_li,
+    range_li,
+    in_eq_li: Vec::new(),
+    direct_pred_li: vec![filter],
+    crossed_join: false,
+  }
+}
+
+pub(crate) fn extract_dml_pk_range_li(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> Option<TableRangeLi> {
+  let pk_key_li = pk_col_li(meta)?;
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let bound = if let [single_pk] = pk_key_li {
+    extract_single_pk_bound(meta, *single_pk, &pred_ctx)
+  } else {
+    build_composite_key_bound(&[], pk_key_li, meta, &pred_ctx, true)
+  };
+  if !bound.range_li.is_empty() {
+    let merged = merge_key_range_li(bound.range_li);
+    return (!merged.is_empty()).then_some(merged);
+  }
+  if bound.start.is_some() || bound.stop.is_some() {
+    return Some(vec![(bound.start, bound.stop)]);
+  }
+  extract_or_pk_range_li(
+    &OrRangeCtx {
+      target: PredTarget {
+        plan,
+        meta,
+        projection: None,
+        slot,
+      },
+      pk_key_li,
+      base_ctx: &pred_ctx,
+    },
+    &[filter],
+  )
+}
+
+pub(crate) fn select_dml_secondary_index(
+  plan: &PlanRef<'_>,
+  filter: ExprId,
+  meta: &TableMeta,
+  slot: &SlotValue,
+) -> Option<DmlSecondaryIndex> {
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let mut best: Option<(DmlIndexScore, DmlSecondaryIndex)> = None;
+  for index in &meta.index_li {
+    if !is_plain_btree_index(index) {
+      continue;
+    }
+    let Ok(base_prefix) = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id) else {
+      continue;
+    };
+    let bound = build_composite_key_bound(&base_prefix, &index.key_col_li, meta, &pred_ctx, false);
+    let score = (bound.eq_prefix_len, bound.has_range);
+    if score == (0, false) {
+      continue;
+    }
+    let cand = DmlSecondaryIndex {
+      index: index.clone(),
+      start: bound.start.unwrap_or(base_prefix),
+      stop: bound.stop.unwrap_or_default(),
+    };
+    if best
+      .as_ref()
+      .is_none_or(|(best_score, _)| score > *best_score)
+    {
+      best = Some((score, cand));
+    }
+  }
+  best.map(|(_, pick)| pick)
+}

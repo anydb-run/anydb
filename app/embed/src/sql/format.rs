@@ -1,0 +1,116 @@
+//! Wire format codes and datum text rendering.
+
+use super::*;
+
+pub(super) fn expand_format_code_li(
+  raw_li: &[FormatCode],
+  slot_cnt: usize,
+) -> PgResult<Vec<FormatCode>> {
+  let parsed = raw_li.to_vec();
+  if slot_cnt == 0 {
+    if parsed.len() > 1 {
+      return Err(pg_error(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        format!("bind supplies {} format codes for 0 slots", parsed.len()),
+      ));
+    }
+    return Ok(parsed);
+  }
+  match parsed.as_slice() {
+    [] => Ok(vec![FormatCode::Text; slot_cnt]),
+    [single] => Ok(vec![*single; slot_cnt]),
+    many if many.len() == slot_cnt => Ok(parsed),
+    _ => Err(pg_error(
+      SQLSTATE_PROTOCOL_VIOLATION,
+      format!(
+        "bind supplies {} format codes for {slot_cnt} slots",
+        parsed.len()
+      ),
+    )),
+  }
+}
+
+pub(super) fn resolve_col_fmt_li(col_ty_li: &[SqlType], req: &[FormatCode]) -> Vec<FormatCode> {
+  match req {
+    [] => vec![FormatCode::Text; col_ty_li.len()],
+    [single] => vec![*single; col_ty_li.len()],
+    many => (0..col_ty_li.len())
+      .map(|i| many.get(i).copied().unwrap_or(FormatCode::Text))
+      .collect(),
+  }
+}
+
+pub(super) fn encode_row_cell_into(
+  buf: &mut Vec<u8>,
+  val: &OwnedDatum,
+  col_ty: SqlType,
+  fmt: FormatCode,
+) {
+  if fmt == FormatCode::Text && matches!(val, OwnedDatum::Float4(_) | OwnedDatum::Float8(_)) {
+    push_datum_text_into(buf, val);
+    return;
+  }
+  let start = buf.len();
+  let effective_ty = if col_ty == SqlType::Unknown {
+    val.as_datum().sql_type().unwrap_or(SqlType::Text)
+  } else {
+    col_ty
+  };
+  if encode_datum_typed(effective_ty, val.as_datum(), fmt, buf).is_ok() {
+    return;
+  }
+  buf.truncate(start);
+  push_datum_text_into(buf, val);
+}
+
+pub(super) fn value_type(value: &OwnedDatum) -> SqlType {
+  value.as_datum().sql_type().unwrap_or(SqlType::Text)
+}
+
+pub(super) fn push_datum_text_into(out: &mut Vec<u8>, value: &OwnedDatum) {
+  match value {
+    OwnedDatum::Null => {}
+    OwnedDatum::Bool(v) => out.push(if *v { b't' } else { b'f' }),
+    OwnedDatum::Int1(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint1(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int2(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint2(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int4(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint4(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int8(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint8(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Int128(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Uint128(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Float4(v) => out.extend_from_slice(ZmijBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Float8(v) => out.extend_from_slice(ZmijBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Oid(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
+    OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
+    OwnedDatum::Bytea(v) => out.extend_from_slice(v.as_slice()),
+    other => {
+      if encode_datum_text(other.as_datum(), out).is_err() {
+        out.extend_from_slice(format!("{other:?}").as_bytes());
+      }
+    }
+  }
+}
+
+pub(crate) fn datum_text(value: &OwnedDatum) -> Option<Vec<u8>> {
+  if value.is_null() {
+    return None;
+  }
+  let mut out = Vec::new();
+  push_datum_text_into(&mut out, value);
+  Some(out)
+}
+
+pub(super) fn u64_text(value: u64) -> String {
+  ItoaBuffer::new().format(value).to_owned()
+}
+
+pub(super) fn command_tag(prefix: &str, count: usize) -> String {
+  let mut tag = String::with_capacity(prefix.len() + 8);
+  tag.push_str(prefix);
+  tag.push(' ');
+  tag.push_str(ItoaBuffer::new().format(count));
+  tag
+}

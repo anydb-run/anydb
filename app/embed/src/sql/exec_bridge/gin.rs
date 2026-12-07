@@ -1,0 +1,289 @@
+//! GIN candidate pushdown and text-search predicate matching.
+
+use super::{prelude::*, *};
+
+/// GIN candidate handles and covered conjuncts collected for one plan.
+#[derive(Default)]
+pub(super) struct GinPushdown {
+  /// Candidate handles per scan node.
+  pub(super) cand_map: HashMap<PlanId, Vec<Handle>>,
+  /// `(filter owner, covered conjunct)` pairs that the index answers exactly.
+  pub(super) cover_li: Vec<(PlanId, ExprId)>,
+}
+
+/// Whether a plan contains a `tsvector @@ tsquery` predicate worth inspecting.
+pub(super) fn plan_has_tsvector_match(plan: &PlanRef<'_>) -> bool {
+  plan.expr.node_li().iter().any(|node| {
+    matches!(
+      node,
+      ExprNode::FuncCall {
+        id: FuncId::TsvectorMatch,
+        ..
+      }
+    )
+  })
+}
+
+/// Collects exact GIN index answers plus the predicates they fully cover.
+pub(super) async fn build_gin_pushdown(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanRef<'_>,
+  param_li: &[OwnedDatum],
+) -> GinPushdown {
+  // GIN entries become visible only after commit, so an uncommitted overlay, a
+  // multi-statement transaction or a snapshot older than the newest commit
+  // cannot use the index to elide residual predicates.
+  if !ctx.gin_pushdown_ok || !ctx.overlay_empty {
+    return GinPushdown::default();
+  }
+  let mut ref_table_id_li: Vec<TableId> = Vec::new();
+  for node in plan.node_li {
+    if let PlanNode::Scan(scan) = node
+      && !ref_table_id_li.contains(&scan.table_id)
+    {
+      ref_table_id_li.push(scan.table_id);
+    }
+  }
+  let table_map: HashMap<TableId, TableMeta> = {
+    let dir = ctx.engine.dir.borrow();
+    dir
+      .table_li(ctx.auth.tenant_id, ctx.auth.db_id)
+      .filter(|(_, embed)| ref_table_id_li.contains(&embed.meta.table_id))
+      .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
+      .collect()
+  };
+  let eval_slot = eval_slot_val(param_li);
+  let tier2 = &ctx.engine.tier2;
+  // The index is read from the caller's snapshot, so the search binds directly
+  // to the open transaction instead of a process-local copy.
+  let mut txn = ctx.txn.lock().await;
+  let mut store = TiKvGinStore::new(&mut txn);
+  let mut cand_map: HashMap<PlanId, Vec<Handle>> = HashMap::default();
+  let mut cover_li: Vec<(PlanId, ExprId)> = Vec::new();
+  for (idx, node) in plan.node_li.iter().enumerate() {
+    let PlanNode::Scan(scan) = node else {
+      continue;
+    };
+    let Some(meta) = table_map.get(&scan.table_id) else {
+      continue;
+    };
+    // A partitioned scan keeps the predicate: its leaf path does not consume
+    // GIN candidates.
+    if tier2.is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str()) {
+      continue;
+    }
+    let scan_id = PlanId(u32::try_from(idx).unwrap_or(u32::MAX));
+    let pred_li = collect_scan_pred_owner_li(plan, scan_id, scan.filter);
+    if pred_li.is_empty() {
+      continue;
+    }
+    let Ok(scan_proj) = extract_col_ref_li(plan, scan.col_li.clone()) else {
+      continue;
+    };
+    let Some(cand) = extract_gin_handle_li(
+      &mut store,
+      plan,
+      scan_id,
+      &pred_li,
+      meta,
+      (&scan_proj, tier2, &eval_slot, ctx.budget),
+    )
+    .await
+    else {
+      continue;
+    };
+    cand_map.insert(scan_id, cand.handle_li);
+    if let Some(covered) = cand.covered {
+      cover_li.push(covered);
+    }
+  }
+  GinPushdown { cand_map, cover_li }
+}
+
+/// One GIN candidate set and the conjunct it fully answers.
+pub(super) struct GinCandidate {
+  /// Candidate row handles.
+  pub(super) handle_li: Vec<Handle>,
+  /// `(owner, conjunct)` when the index reproduces the expression exactly.
+  pub(super) covered: Option<(PlanId, ExprId)>,
+}
+
+/// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
+pub(super) async fn extract_gin_handle_li(
+  store: &mut impl GinStore,
+  plan: &PlanRef<'_>,
+  scan_id: PlanId,
+  pred_li: &[(PlanId, ExprId)],
+  table: &TableMeta,
+  opt: (&[ColId], &Tier2State, &SlotValue, TimeoutBudget),
+) -> Option<GinCandidate> {
+  let (projection, tier2, eval_slot, budget) = opt;
+  for (owner, root) in pred_li {
+    let mut stack = vec![*root];
+    while let Some(id) = stack.pop() {
+      let Some(node) = plan.expr.node(id) else {
+        continue;
+      };
+      match node {
+        ExprNode::And(left, right) => {
+          stack.push(*right);
+          stack.push(*left);
+        }
+        ExprNode::FuncCall {
+          id: FuncId::TsvectorMatch,
+          arg_li,
+        } => {
+          let Some(arg_slice) = plan.expr.arg_slice(arg_li.clone()) else {
+            continue;
+          };
+          let [vec_expr, query_expr] = arg_slice else {
+            continue;
+          };
+          let Some((col_slot, req_cfg)) = tsvector_col_slot(plan, *vec_expr, eval_slot) else {
+            continue;
+          };
+          let Some(col_id) = resolve_col_id(
+            col_slot,
+            table,
+            (!projection.is_empty()).then_some(projection),
+          ) else {
+            continue;
+          };
+          let Some(query) = extract_ts_query(plan, *query_expr, eval_slot) else {
+            continue;
+          };
+          if let Some(Ok(handle_li)) = tier2
+            .gin_search_cfg(
+              store,
+              GinSearchReq {
+                table_id: table.table_id.get(),
+                col_id,
+                cfg: req_cfg,
+                query: &query,
+                budget,
+              },
+            )
+            .await
+          {
+            // A stored `tsvector` column has no known build config and a
+            // row-security scan must keep its predicate, so both stay as
+            // residuals. The guard checks the underlying scan, not the outer
+            // `Filter` that owns the conjunct. An expression vector is exact
+            // only when the index matched the same config.
+            let covered = match req_cfg {
+              Some(_) if plan.gin_elision_allowed(scan_id) => Some((*owner, id)),
+              _ => None,
+            };
+            return Some(GinCandidate { handle_li, covered });
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  None
+}
+
+/// Whether a SQL type is natively text-searchable.
+pub(super) const fn text_search_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::TsVector
+  )
+}
+
+/// Whether a cast target is part of the text family that can be stripped.
+pub(super) const fn text_cast_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar
+  )
+}
+
+/// Resolves the target column slot and optional text-search config from a `tsvector` expression.
+pub(super) fn tsvector_col_slot(
+  plan: &PlanRef<'_>,
+  mut expr: ExprId,
+  eval_slot: &SlotValue,
+) -> Option<(u32, Option<TsConfig>)> {
+  while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr) {
+    // A cast only forwards text-search semantics when the underlying value is
+    // natively text/tsvector; `jsonb::text` (or any other cast to text) does
+    // not make the column indexable as a text-search vector.
+    if matches!(to, SqlType::Text | SqlType::TsVector)
+      && text_search_type(plan.expr_ty(*arg).sql_type)
+    {
+      expr = *arg;
+    } else {
+      break;
+    }
+  }
+  match plan.expr.node(expr)? {
+    ExprNode::Column(slot) if plan.expr_ty(expr).sql_type == SqlType::TsVector => {
+      Some((*slot, None))
+    }
+    ExprNode::FuncCall {
+      id: FuncId::ToTsvector,
+      arg_li,
+    } => {
+      let sliced_arg_li = plan.expr.arg_slice(arg_li.clone())?;
+      let (cfg_opt, mut col_expr) = match sliced_arg_li {
+        [single] => (Some(TsConfig::Auto), *single),
+        [cfg_expr, doc] => {
+          let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+          (Some(TsConfig::from_name(pg_config_name(&cfg_name))?), *doc)
+        }
+        _ => return None,
+      };
+      while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(col_expr) {
+        if text_cast_type(*to) && text_search_type(plan.expr_ty(*arg).sql_type) {
+          col_expr = *arg;
+        } else {
+          break;
+        }
+      }
+      match plan.expr.node(col_expr)? {
+        ExprNode::Column(slot) => Some((*slot, cfg_opt)),
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}
+
+/// Extracts a constant [`TsQuery`] and its tokenizer config from a query-builder function call.
+pub(super) fn extract_ts_query(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  eval_slot: &SlotValue,
+) -> Option<TsQuery> {
+  let ExprNode::FuncCall { id: func, arg_li } = plan.expr.node(expr)? else {
+    return None;
+  };
+  let sliced_arg_li = plan.expr.arg_slice(arg_li.clone())?;
+  let (cfg, raw) = match sliced_arg_li {
+    [doc] => (TsConfig::Auto, eval_const_text(plan, *doc, eval_slot)?),
+    [cfg_expr, doc] => {
+      let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+      (
+        TsConfig::from_name(pg_config_name(&cfg_name))?,
+        eval_const_text(plan, *doc, eval_slot)?,
+      )
+    }
+    _ => return None,
+  };
+  match func {
+    FuncId::ToTsquery => to_tsquery(&raw, cfg).ok(),
+    FuncId::PlaintoTsquery => Some(plainto_tsquery(&raw, cfg)),
+    FuncId::PhrasetoTsquery => Some(phraseto_tsquery(&raw, cfg)),
+    FuncId::WebsearchToTsquery => Some(websearch_to_tsquery(&raw, cfg)),
+    _ => None,
+  }
+}
+
+pub(super) fn eval_slot_val(param_li: &[OwnedDatum]) -> SlotValue {
+  SlotValue {
+    param_li: param_li.to_vec(),
+    ..SlotValue::default()
+  }
+}

@@ -1,0 +1,337 @@
+//! Physical plan execution and result encoding.
+
+use super::{prelude::*, *};
+
+impl EmbedSqlSession {
+  pub(super) async fn run_plan(&mut self, args: PlanRunReq<'_>) -> PgResult<()> {
+    Box::pin(async move {
+      let PlanRunReq {
+        sql,
+        plan,
+        col_name_li,
+        col_ty_li,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+        catalog,
+      } = args;
+      let stmt_kind = plan.stmt_kind();
+      let (name_li, col_ty_li) = match (col_name_li, col_ty_li) {
+        (Some(names), Some(tys)) => ((*names).clone(), (*tys).clone()),
+        _ => {
+          let output_li = plan.output_li();
+          let names = output_li
+            .iter()
+            .map(|out| {
+              plan
+                .name_li()
+                .get(out.name_id as usize)
+                .map_or_else(String::new, |name| name.as_str().to_owned())
+            })
+            .collect();
+          let tys = output_li.iter().map(|out| out.sql_type).collect();
+          (names, tys)
+        }
+      };
+      let out_col_cnt = col_ty_li.len();
+      let explicit = self.txn_state == TransactionStatus::InTransaction;
+      let schema_fence = plan_schema_fence(&plan, catalog.as_ref());
+      if self.txn.is_none() {
+        self.txn = Some(Rc::new(Mutex::new(
+          self
+            .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+            .await?,
+        )));
+      }
+      let Some(txn_rc) = self.txn.clone() else {
+        return Err(internal("transaction was not started"));
+      };
+      let (overlay_empty, txn_start_ts) = {
+        let mut guard = txn_rc.lock().await;
+        guard.set_budget(budget);
+        guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
+        if let Some(fence) = schema_fence {
+          guard.set_schema_fence(fence);
+        }
+        (guard.overlay().is_empty(), guard.start_ts())
+      };
+      // GIN entries are published at commit only. A multi-statement
+      // transaction has no index view of its own writes, and a snapshot older
+      // than the newest applied commit cannot trust the candidate set.
+      let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(txn_start_ts);
+      let started = Instant::now();
+      let backend_pid = self.backend_pid();
+      let usage_snapshot = build_usage_snapshot(
+        &self.engine,
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.usage.pending().sql_cpu_us,
+      );
+      let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
+      let guc_update_li = Rc::new(RefCell::new(Vec::new()));
+      let bridge = BridgeCtx {
+        engine: &self.engine,
+        auth: &self.auth,
+        bypass_rls: self.bypass_rls,
+        txn: txn_rc,
+        overlay_empty,
+        txn_start_ts,
+        gin_pending: Rc::clone(&self.gin_pending),
+        gin_pushdown_ok,
+        catalog: Some(catalog.as_ref()),
+        guc: &self.guc,
+        guc_update_li: Rc::clone(&guc_update_li),
+        budget,
+        abort,
+        backend_pid,
+        usage_snapshot,
+        effect: Rc::clone(&eval_effect),
+      };
+
+      let root = plan.root();
+      let defer_autoid = self.defer_autoid;
+      let exec_fut = async {
+        match plan.node(root) {
+          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
+          Some(PlanNode::Explain(node)) => {
+            let text = Box::pin(execute_explain(
+              &bridge,
+              &plan,
+              &node.option_li,
+              node.input,
+              param_li,
+            ))
+            .await?;
+            Ok((
+              Vec::new(),
+              0usize,
+              String::from("EXPLAIN"),
+              0u64,
+              Some(text),
+              None,
+              None,
+            ))
+          }
+          Some(PlanNode::Insert(_))
+          | Some(PlanNode::Update(_))
+          | Some(PlanNode::Delete(_))
+          | Some(PlanNode::Merge(_))
+          | Some(PlanNode::Copy(_)) => {
+            let out =
+              pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid, sql)).await?;
+            Ok((
+              out.row_li,
+              out.affected_cnt,
+              out.tag,
+              out.auto_id_fetch_cnt,
+              None,
+              out.copy_out,
+              out.copy_in,
+            ))
+          }
+          _ => {
+            let row_li = Box::pin(execute_query_plan_rc(
+              &bridge,
+              Rc::clone(&plan),
+              param_li,
+              None,
+            ))
+            .await?;
+            let cnt = row_li.len();
+            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+          }
+        }
+      };
+
+      let outcome = match budget.effective_deadline() {
+        Some(deadline) => match timeout_at(deadline, exec_fut).await {
+          Ok(res) => res,
+          Err(_) => {
+            let kind = budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Statement);
+            Err(pg_error(kind.sqlstate(), kind.message()))
+          }
+        },
+        None => exec_fut.await,
+      };
+      drop(bridge);
+      for (key, value) in guc_update_li.borrow_mut().drain(..) {
+        self.guc.insert(key, value);
+      }
+      // CPU accounting excludes the deferred sleep below.
+      let elapsed = started.elapsed();
+      self
+        .usage
+        .record_sql_cpu(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+
+      // `pg_notify` stages in the transaction and `pg_sleep` runs after the
+      // rows are materialized, so both stay cancellable and rollback-safe.
+      let outcome = match outcome {
+        Ok(tuple) => {
+          let (staged, sleep_sec) = {
+            let effect = eval_effect.borrow();
+            (self.stage_eval_notify(&effect), effect.sleep_sec)
+          };
+          match staged {
+            Ok(()) => match delay_abortable(sleep_sec, abort).await {
+              Ok(()) => Ok(tuple),
+              Err(diag) => Err(diag),
+            },
+            Err(diag) => Err(diag),
+          }
+        }
+        Err(diag) => Err(diag),
+      };
+
+      match outcome {
+        Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
+          if !explicit {
+            if let Some(txn_rc) = self.txn.take()
+              && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
+            {
+              self.release_xact_advisory().await;
+              self.gin_discard();
+              self.clear_pending_routine();
+              self.notify_buf.rollback();
+              return Err(err);
+            }
+            self.release_xact_advisory().await;
+            let committed = self.notify_buf.commit();
+            self.engine.tier2.deliver_from(
+              u32::try_from(self.backend_pid()).unwrap_or(0),
+              self.auth.tenant_id,
+              self.auth.db_id,
+              &committed,
+            );
+          }
+          self.metric.record_request();
+          self.metric.record_auto_id(auto_id_fetch_cnt);
+          self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
+          if let Some(copy) = copy_out {
+            self.out_copy = Some(copy);
+            self.out_tag = tag;
+            return Ok(());
+          }
+          if let Some(copy) = copy_in {
+            self.copy_in_state = Some(CopyInState {
+              payload: copy.clone(),
+              buf: Vec::new(),
+            });
+            self.out_copy_in = Some(copy);
+            return Ok(());
+          }
+          if let Some(text) = explain_text {
+            self.col_name_li = vec![String::from("QUERY PLAN")];
+            self.col_ty_li = vec![SqlType::Text];
+            self.col_fmt_li = vec![FormatCode::Text];
+            self.out_row_li = text
+              .lines()
+              .map(|line| vec![Some(line.as_bytes().to_vec())])
+              .collect();
+            self.out_tag = String::from("EXPLAIN");
+            return Ok(());
+          }
+          if stmt_kind == StmtKind::Copy {
+            self.col_name_li = vec![String::from("COPY")];
+            self.col_ty_li = vec![SqlType::Text];
+            self.col_fmt_li = vec![FormatCode::Text];
+            self.out_row_li = row_li
+              .drain(..)
+              .map(|row| row.iter().map(datum_text).collect())
+              .collect();
+          } else if !col_ty_li.is_empty() {
+            let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+            self.col_name_li = name_li;
+            self.out_flat_buf.clear();
+            self.out_flat_span_li.clear();
+            self
+              .out_flat_span_li
+              .reserve(row_li.len().saturating_mul(out_col_cnt));
+            for row in row_li.drain(..) {
+              for i in 0..out_col_cnt {
+                let Some(val) = row.get(i).filter(|v| !v.is_null()) else {
+                  self.out_flat_span_li.push((FLAT_NULL_START, 0));
+                  continue;
+                };
+                let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+                let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+                let start = self.out_flat_buf.len();
+                encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt);
+                let len = self.out_flat_buf.len() - start;
+                let start = u32::try_from(start)
+                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+                let len = u32::try_from(len)
+                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+                self.out_flat_span_li.push((start, len));
+              }
+              self.out_flat_row_cnt += 1;
+            }
+            self.out_flat_col_cnt = out_col_cnt;
+            self.col_ty_li = col_ty_li;
+            self.col_fmt_li = col_fmt_li;
+          } else {
+            self.out_row_li.clear();
+            self.col_fmt_li.clear();
+          }
+          self.out_tag = match stmt_kind {
+            StmtKind::Select => command_tag("SELECT", row_cnt),
+            StmtKind::Insert => command_tag("INSERT 0", row_cnt),
+            StmtKind::Update => command_tag("UPDATE", row_cnt),
+            StmtKind::Delete => command_tag("DELETE", row_cnt),
+            StmtKind::Merge => command_tag("MERGE", row_cnt),
+            _ => tag,
+          };
+          if let Some(limit) = max_row {
+            self.apply_portal_limit(limit);
+          }
+          Ok(())
+        }
+        Err(diag) => {
+          // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
+          if explicit {
+            self.txn_state = TransactionStatus::FailedTransaction;
+          } else {
+            if let Some(txn_rc) = self.txn.take() {
+              let mut guard = txn_rc.lock().await;
+              let _ = pinned(|| guard.rollback()).await;
+            }
+            self.release_xact_advisory().await;
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.notify_buf.rollback();
+            self.txn_start = None;
+            self.txn_state = TransactionStatus::Idle;
+          }
+          Err(diag)
+        }
+      }
+    })
+    .await
+  }
+}
+/// Granularity at which `pg_sleep` observes a cancel request.
+pub(super) const PG_SLEEP_STEP: Duration = Duration::from_millis(10);
+
+/// Sleeps for `sec` seconds while yielding to a cancel request.
+pub(super) async fn delay_abortable(sec: f64, abort: &AbortToken) -> PgResult<()> {
+  if !sec.is_finite() || sec <= 0.0 {
+    return Ok(());
+  }
+  let deadline = Instant::now() + Duration::from_secs_f64(sec.min(86_400.0));
+  loop {
+    if abort.is_aborted() {
+      return Err(pg_error(
+        SQLSTATE_QUERY_CANCELED,
+        "canceling statement due to user request",
+      ));
+    }
+    let now = Instant::now();
+    if now >= deadline {
+      return Ok(());
+    }
+    sleep((deadline - now).min(PG_SLEEP_STEP)).await;
+  }
+}

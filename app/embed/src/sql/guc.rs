@@ -1,0 +1,251 @@
+//! `SET` / `RESET` / `SHOW` and session GUC state.
+
+use super::{prelude::*, *};
+
+impl EmbedSqlSession {
+  pub(super) async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
+    let mut rest = sql[3..].trim();
+    let lower = rest.to_ascii_lowercase();
+    let is_local = if lower.starts_with("local ") {
+      rest = rest[6..].trim_start();
+      true
+    } else if lower.starts_with("session ") {
+      rest = rest[8..].trim_start();
+      false
+    } else {
+      false
+    };
+    if rest
+      .get(..11)
+      .is_some_and(|head| head.eq_ignore_ascii_case("search_path"))
+    {
+      let mut tail = rest.get(11..).unwrap_or_default().trim_start();
+      if let Some(inner) = tail.strip_prefix('=') {
+        tail = inner.trim_start();
+      } else if tail
+        .get(..3)
+        .is_some_and(|head| head.eq_ignore_ascii_case("to "))
+      {
+        tail = tail.get(3..).unwrap_or_default().trim_start();
+      }
+      let tail = tail.trim_end_matches(';').trim();
+      if is_local {
+        self.local_guc_undo_li.push(LocalGucUndo::Guc {
+          key: String::from("search_path"),
+          old: self.guc.get("search_path").cloned(),
+        });
+      }
+      if tail.eq_ignore_ascii_case("default") {
+        self.guc.remove("search_path");
+      } else {
+        self.guc.insert(
+          String::from("search_path"),
+          util::canonical_search_path(tail),
+        );
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
+    if eq_kw(rest, "TRANSACTION")
+      || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
+    {
+      // PostgreSQL treats `SET TRANSACTION` outside a block as a no-op, so the
+      // read-only flag must only change for an open transaction.
+      if self.txn_state == TransactionStatus::InTransaction {
+        if contains_ci(rest, "READ ONLY") {
+          self.txn_read_only = true;
+        } else if contains_ci(rest, "READ WRITE") {
+          self.txn_read_only = false;
+        }
+      }
+      if contains_ci(rest, "ISOLATION LEVEL") {
+        let isolation = isolation_of(rest);
+        self.default_isolation = Some(isolation);
+        if self.txn_state == TransactionStatus::InTransaction {
+          let overlay_empty = match self.txn.as_ref() {
+            Some(rc) => rc.lock().await.overlay().is_empty(),
+            None => true,
+          };
+          if !overlay_empty {
+            return Err(pg_error(
+              "25001",
+              "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+            ));
+          }
+          if let Some(rc) = self.txn.take() {
+            rc.lock().await.rollback().await.map_err(store_diag)?;
+            self.gin_discard();
+            self.clear_pending_routine();
+          }
+          let txn = self.begin_txn_with(budget, isolation).await?;
+          self.txn = Some(Rc::new(Mutex::new(txn)));
+        }
+      }
+      if contains_ci(rest, "SNAPSHOT") {
+        if self.txn_state != TransactionStatus::InTransaction {
+          return Err(pg_error(
+            "25001",
+            "SET TRANSACTION SNAPSHOT can only be used in a transaction block",
+          ));
+        }
+        let snap_name = extract_snapshot_name(rest).ok_or_else(|| {
+          PgDiag::new(
+            SQLSTATE_SYNTAX_ERROR,
+            "SET TRANSACTION SNAPSHOT requires a quoted snapshot identifier",
+          )
+        })?;
+        let key = snapshot_key(self.auth.tenant_id.get(), self.auth.db_id.get(), &snap_name);
+        let raw = self
+          .engine
+          .catalog
+          .get_raw(&key, budget)
+          .await
+          .map_err(store_diag)?
+          .ok_or_else(|| {
+            PgDiag::new(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              format!("invalid snapshot identifier \"{snap_name}\""),
+            )
+          })?;
+        let record = SnapshotRecord::decode(&raw)
+          .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+        // `SnapshotRecord.ttl_ms` is stored in PD TSO physical milliseconds, so
+        // the liveness check must read the same clock: the active TSO source is
+        // the mock cluster in tests and PD in a real deployment.
+        let now_ms = Tso::new(self.engine.tso.tso().await.map_err(store_diag)?).physical_ms();
+        if record.db_id != self.auth.db_id.get() || !record.is_live(now_ms) {
+          return Err(pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid snapshot identifier \"{snap_name}\""),
+          ));
+        }
+        let isolation = if let Some(txn_rc) = self.txn.take() {
+          let mut guard = txn_rc.lock().await;
+          if !guard.overlay().is_empty() {
+            self.txn = Some(Rc::clone(&txn_rc));
+            return Err(pg_error(
+              "25001",
+              "SET TRANSACTION SNAPSHOT must be called before any query",
+            ));
+          }
+          let iso = guard.isolation();
+          if let Err(err) = guard.rollback().await {
+            self.gin_discard();
+            self.clear_pending_routine();
+            return Err(store_diag(err));
+          }
+          self.gin_discard();
+          self.clear_pending_routine();
+          iso
+        } else {
+          IsolationLevel::ReadCommitted
+        };
+        let pinned = self
+          .begin_txn_with_snapshot(budget, isolation, Some(record.snapshot_ts))
+          .await?;
+        self.txn = Some(Rc::new(Mutex::new(pinned)));
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
+    if rest
+      .get(..9)
+      .is_some_and(|head| head.eq_ignore_ascii_case("time zone"))
+      && rest.as_bytes().get(9).is_some_and(u8::is_ascii_whitespace)
+    {
+      let tail = rest[9..].trim().trim_end_matches(';').trim();
+      if tail.eq_ignore_ascii_case("local") || tail.eq_ignore_ascii_case("default") {
+        if is_local {
+          self.local_guc_undo_li.push(LocalGucUndo::Guc {
+            key: String::from("timezone"),
+            old: self.guc.get("timezone").cloned(),
+          });
+        }
+        self.reset_guc("timezone");
+      } else {
+        self
+          .apply_guc("timezone", util::unquote(tail), is_local)
+          .await?;
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
+    let (key, value) = split_assignment(rest)
+      .or_else(|| split_to_assignment(rest))
+      .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
+    let value = util::unquote(value.trim());
+    self.apply_guc(key.trim(), value, is_local).await?;
+    self.out_tag = String::from("SET");
+    Ok(())
+  }
+
+  pub(super) fn exec_reset(&mut self, sql: &str) -> PgResult<()> {
+    let key = sql[5..].trim().to_ascii_lowercase();
+    if key == "all" {
+      self.session_timeout = TimeoutCfg::default();
+      self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      self.guc.clear();
+    } else {
+      self.reset_guc(&key);
+      if key == ON_CONFLICT_DEFER_AUTOID {
+        self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      }
+    }
+    self.out_tag = String::from("RESET");
+    Ok(())
+  }
+
+  pub(super) fn exec_show(&mut self, sql: &str) -> PgResult<()> {
+    let raw_key = sql[4..].trim().to_ascii_lowercase();
+    let key = if raw_key == "time zone" {
+      String::from("timezone")
+    } else {
+      raw_key
+    };
+    let value = self
+      .guc
+      .get(&key)
+      .cloned()
+      .or_else(|| {
+        self
+          .engine
+          .plugin_reg
+          .borrow()
+          .get_guc(&key)
+          .map(str::to_owned)
+      })
+      .unwrap_or_else(|| self.default_guc(&key));
+    self.set_single_text_column(&key, &value);
+    self.out_tag = String::from("SHOW");
+    Ok(())
+  }
+
+  pub(super) fn default_guc(&self, key: &str) -> String {
+    if let Some(val) = self.engine.plugin_reg.borrow().get_guc(key) {
+      return val.to_owned();
+    }
+    match key {
+      GUC_STMT => u64_text(self.effective_timeout().statement_ms),
+      GUC_TXN => u64_text(self.effective_timeout().transaction_ms),
+      GUC_LOCK => u64_text(self.effective_timeout().lock_ms),
+      GUC_IDLE_SESSION => u64_text(self.effective_timeout().idle_session_ms),
+      GUC_IDLE_TXN => u64_text(self.effective_timeout().idle_in_txn_ms),
+      ON_CONFLICT_DEFER_AUTOID => if self.defer_autoid { "on" } else { "off" }.to_owned(),
+      "server_version" => String::from(SERVER_VERSION),
+      "server_version_num" => String::from(SERVER_VERSION_NUM),
+      "server_encoding" => String::from(SERVER_ENCODING),
+      "client_encoding" => String::from(CLIENT_ENCODING),
+      "standard_conforming_strings" => String::from(STANDARD_CONFORMING_STRINGS),
+      "integer_datetimes" => String::from(INTEGER_DATETIMES),
+      "datestyle" => String::from(DATE_STYLE),
+      "timezone" => String::from(TIME_ZONE),
+      "search_path" => String::from("\"$user\", public"),
+      "transaction_isolation" | "default_transaction_isolation" => String::from("read committed"),
+      "transaction_read_only" | "default_transaction_read_only" => String::from("off"),
+      "max_identifier_length" => String::from("63"),
+      "session_replication_role" => String::from("origin"),
+      "is_superuser" => if self.auth.is_superuser { "on" } else { "off" }.into(),
+      _ => String::new(),
+    }
+  }
+}
