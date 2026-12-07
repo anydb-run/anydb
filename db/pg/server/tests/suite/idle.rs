@@ -1,7 +1,5 @@
 //! Idle parking, rehydration and deep-idle overlay serialization.
 
-mod support;
-
 use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
@@ -24,6 +22,8 @@ use support::{
   session::MockSession,
   wire::{expect_command, expect_ready, expect_tag, expect_value},
 };
+
+use crate::support;
 
 /// Executor opener that records how many sessions were created.
 struct CountingOpen {

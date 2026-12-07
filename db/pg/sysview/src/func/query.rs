@@ -628,27 +628,34 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     } else {
       BackendSignalKind::Cancel
     };
-    if pid == self.ctx.backend_pid {
-      return Ok(OwnedDatum::Bool(true));
+    let activity_li = self.source.activity_li();
+    if let Some(target) = activity_li.iter().find(|item| item.pid == pid) {
+      if !self.signal_allowed(target) {
+        return Ok(OwnedDatum::Bool(false));
+      }
+      let request = BackendSignal {
+        tenant_id: target.tenant_id,
+        db_id: target.db_id,
+        pid,
+        kind,
+      };
+      return Ok(OwnedDatum::Bool(self.source.signal_backend(request)));
     }
-    let Some(target) = self
-      .source
-      .activity_li()
-      .into_iter()
-      .find(|item| item.pid == pid)
-    else {
-      return Ok(OwnedDatum::Bool(false));
-    };
-    if !self.signal_allowed(&target) {
+    if pid != self.ctx.backend_pid {
       return Ok(OwnedDatum::Bool(false));
     }
+    // A self-signal still goes through the cluster hook so a wired source can
+    // observe the request. Only an offline catalog may answer it locally.
     let request = BackendSignal {
-      tenant_id: target.tenant_id,
-      db_id: target.db_id,
+      tenant_id: self.ctx.session.tenant_id,
+      db_id: self.ctx.session.db_id,
       pid,
       kind,
     };
-    Ok(OwnedDatum::Bool(self.source.signal_backend(request)))
+    if self.source.signal_backend(request) {
+      return Ok(OwnedDatum::Bool(true));
+    }
+    Ok(OwnedDatum::Bool(activity_li.is_empty()))
   }
 
   /// Whether the session may signal one backend of the cluster evidence.

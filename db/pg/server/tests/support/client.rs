@@ -35,14 +35,6 @@ impl Frame {
   pub fn be(&self) -> BeMessage<'_> {
     BeMessage::parse_frame(&self.raw).expect("valid backend frame")
   }
-
-  /// Decodes the SQLSTATE of an `ErrorResponse`.
-  pub fn sqlstate(&self) -> Option<String> {
-    match self.be() {
-      BeMessage::ErrorResponse(response) => Some(response.sqlstate.as_str().to_owned()),
-      _ => None,
-    }
-  }
 }
 
 /// Blocking-free loopback client over the real `pg/net` transport.
@@ -55,11 +47,6 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
   /// Wraps an already connected transport, for a TLS client.
   pub fn new(io: S) -> Self {
     Self { io }
-  }
-
-  /// Borrows the underlying transport.
-  pub fn io_mut(&mut self) -> &mut S {
-    &mut self.io
   }
 
   /// Consumes the client and returns the transport.
@@ -126,13 +113,6 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
         return Ok(out);
       }
     }
-  }
-
-  /// Reads one `ReadyForQuery` status byte.
-  pub async fn ready_status(&mut self) -> io::Result<u8> {
-    let frame = self.frame().await?;
-    assert_eq!(frame.tag(), b'Z');
-    Ok(frame.body()[0])
   }
 
   /// Performs SCRAM login and returns the backend key and parameters.

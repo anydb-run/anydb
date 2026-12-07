@@ -1,7 +1,5 @@
 //! Startup negotiation, login routing and the PostgreSQL 19 parameter burst.
 
-mod support;
-
 use core::{cell::RefCell, str::from_utf8};
 use std::{rc::Rc, time::Duration};
 
@@ -22,6 +20,8 @@ use support::{
     error_response, expect_command, expect_ready, expect_row_description, expect_tag, expect_value,
   },
 };
+
+use crate::support;
 
 #[hio::test]
 async fn plain_login_and_parameter_burst() {

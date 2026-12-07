@@ -2,6 +2,7 @@
 
 use std::{
   cell::RefCell,
+  mem,
   rc::Rc,
   str::from_utf8,
   time::{Duration, Instant},
@@ -79,7 +80,7 @@ use crate::{
   },
   partition_host::EmbedPartitionHost,
   plugin_host::{PersistedCFunc, PersistedExtension},
-  plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState},
+  plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState, apply_db_undo_op},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
@@ -7102,6 +7103,33 @@ async fn exec_create_function(
   Ok(Some(String::from("CREATE FUNCTION")))
 }
 
+/// Reverts a statement-scoped plugin log, including its `SYS_META_EXT` rows.
+async fn rollback_statement_plugin_txn(
+  engine: &EngineCtx,
+  state_rc: &Rc<RefCell<PluginTxnState>>,
+  budget: TimeoutBudget,
+) {
+  let (scope, reg_op_li, db_op_li) = {
+    let mut state = state_rc.borrow_mut();
+    let scope = state.delta.scope();
+    let reg_op_li = state.delta.take_all();
+    let mut db_op_li = mem::take(&mut state.db_undo_li);
+    // Replay in reverse creation order: undoing a replacement before the
+    // mutation it replaced restores the pre-statement view, matching the
+    // transaction rollback path in `rollback_plugin_to`.
+    db_op_li.reverse();
+    (scope, reg_op_li, db_op_li)
+  };
+  engine
+    .plugin_reg
+    .borrow_mut()
+    .apply_undo_li_in(scope, reg_op_li);
+  for op in &db_op_li {
+    apply_db_undo_op(&engine.plugin_host, op);
+  }
+  super::reconcile_plugin_undo(engine, &db_op_li, budget).await;
+}
+
 async fn exec_create_c_function(
   ctx: &DdlCtx<'_, '_>,
   def: &FunctionDef,
@@ -7196,31 +7224,52 @@ async fn exec_create_c_function(
     engine
       .plugin_host
       .c_func_record_of(auth.tenant_id, auth.db_id, &persisted.name);
-  if let Some(object_id) = live_object_id {
-    record_c_func_meta_scope(
-      engine,
-      auth,
-      plugin_txn,
-      &persisted.name,
-      schema_id,
-      object_id,
-    );
-  }
-  let object_id =
-    match engine
+  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let prev_func = prev_c_func.as_ref().and_then(|record| {
+    engine
+      .plugin_reg
+      .borrow()
+      .resolve_func_typed_in(scope, &record.name, &record.arg_ty_li)
+      .cloned()
+  });
+  // Resolve the locator before loading so an existing live row is reused.
+  let object_id = match live_object_id.or_else(|| {
+    engine
       .plugin_host
       .c_func_meta_of(auth.tenant_id, auth.db_id, &persisted.name)
-    {
-      Some((_, oid)) => oid,
-      None => u64::from(
-        engine
-          .alloc_oid(auth.tenant_id, auth.db_id, budget)
-          .await
-          .map_err(store_diag)?,
-      ),
-    };
-  // Persist the catalog row before registering the function in memory.
-  catalog_store::persist_c_func_row(
+      .map(|(_, oid)| oid)
+  }) {
+    Some(oid) => oid,
+    None => u64::from(
+      engine
+        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .await
+        .map_err(store_diag)?,
+    ),
+  };
+  // Resolve and validate the C symbol before writing the catalog row: a
+  // missing symbol must not leave `SYS_META_EXT` or host state behind.
+  {
+    let mut reg = engine.plugin_reg.borrow_mut();
+    engine.plugin_host.load_c_func(
+      CFuncLoadReq {
+        sql_name: sql_name.clone(),
+        module_path,
+        link_symbol,
+        arg_ty_li,
+        ret_ty,
+        strict: def.strict,
+        returns_set: def.returns_set,
+        volatility: def.volatility,
+        db_scope: PluginScope::new(auth.tenant_id, auth.db_id),
+        #[cfg(feature = "pg_abi")]
+        scope: AbiScope::new(auth.tenant_id, auth.db_id),
+      },
+      &mut reg,
+      true,
+    )?;
+  }
+  if let Err(err) = catalog_store::persist_c_func_row(
     &engine.catalog,
     catalog_store::MetaKey {
       tenant_id: auth.tenant_id,
@@ -7232,34 +7281,29 @@ async fn exec_create_c_function(
     budget,
   )
   .await
-  .map_err(store_diag)?;
-  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
-  let prev_func = prev_c_func.as_ref().and_then(|record| {
+  .map_err(store_diag)
+  {
+    // The loaded handler has no durable row now, so undo both in-memory
+    // mutations before reporting the persistence failure.
+    let undo_li = match &prev_func {
+      Some(func) => vec![PluginUndoOp::RestoreFunc(func.clone())],
+      None => engine
+        .plugin_reg
+        .borrow()
+        .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+        .cloned()
+        .map(|func| vec![PluginUndoOp::RemoveFunc(func)])
+        .unwrap_or_default(),
+    };
     engine
       .plugin_reg
-      .borrow()
-      .resolve_func_typed_in(scope, &record.name, &record.arg_ty_li)
-      .cloned()
-  });
-  let mut reg = engine.plugin_reg.borrow_mut();
-  engine.plugin_host.load_c_func(
-    CFuncLoadReq {
-      sql_name: sql_name.clone(),
-      module_path,
-      link_symbol,
-      arg_ty_li,
-      ret_ty,
-      strict: def.strict,
-      returns_set: def.returns_set,
-      volatility: def.volatility,
-      db_scope: PluginScope::new(auth.tenant_id, auth.db_id),
-      #[cfg(feature = "pg_abi")]
-      scope: AbiScope::new(auth.tenant_id, auth.db_id),
-    },
-    &mut reg,
-    true,
-  )?;
-  drop(reg);
+      .borrow_mut()
+      .apply_undo_li_in(scope, undo_li);
+    engine
+      .plugin_host
+      .restore_c_func_record(scope, &persisted.name, prev_c_func.clone());
+    return Err(err);
+  }
   record_c_func_meta_scope(
     engine,
     auth,
@@ -7673,202 +7717,220 @@ async fn exec_create_extension(args: ExtCreateArgs<'_>) -> PgResult<()> {
 
   #[cfg(feature = "pg_abi")]
   {
-    let local_exists = engine
-      .plugin_host
-      .is_ext_installed(auth.tenant_id, auth.db_id, &name);
-    let live_exists = !local_exists
-      && pinned(|| {
-        catalog_store::live_extension_name_db_li(
-          &engine.catalog,
-          auth.tenant_id,
-          auth.db_id,
-          budget,
-        )
-      })
-      .await
-      .map_err(store_diag)?
-      .iter()
-      .any(|ext| ext.eq_ignore_ascii_case(&name));
-    if local_exists || live_exists {
-      if def.if_not_exists {
-        return Ok(());
-      }
-      return Err(pg_error(
-        "42710",
-        format!("extension \"{name}\" already exists"),
-      ));
-    }
-    let prepared = engine.plugin_host.prepare_control_install(
-      &name,
-      schema.as_deref(),
-      version.as_deref(),
-      def.cascade,
-    )?;
-    for dep in &prepared.require_li {
-      if !extension_installed_in_db(engine, auth, dep, budget).await? {
-        if !def.cascade {
-          return Err(pg_error(
-            SQLSTATE_UNDEFINED_OBJECT,
-            format!("required extension \"{dep}\" is not installed"),
-          ));
-        }
-        Box::pin(install_named_extension(ExtNameReq {
-          engine,
-          auth,
-          txn: txn.clone(),
-          catalog,
-          bridge,
-          name: dep,
-          schema: Some(prepared.schema.as_str()),
-          cascade: true,
-          plugin_txn,
-          budget,
-        }))
-        .await?;
-      }
-    }
-    let pext = PersistedExtension {
-      name: prepared.name.clone(),
-      schema: prepared.schema.clone(),
-      version: prepared.version.clone(),
-      relocatable: prepared.relocatable,
-      comment: prepared.comment.clone(),
-      from_native_abi: true,
-    };
-    // Run the install script first: if it fails no `SYS_META_EXT` row exists,
-    // so the extension never appears installed without its objects.
-    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
-    let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, &name);
-    let before_func_li = needs_script.then(|| {
-      engine
-        .plugin_reg
-        .borrow()
-        .all_func_li_in(scope)
-        .into_iter()
-        .map(|f| FuncSig {
-          name: f.name,
-          arg_ty_li: f.arg_ty_li,
-          variadic: f.variadic,
-        })
-        .collect::<Vec<FuncSig>>()
+    // Autocommit has no session plugin log, so the whole native install runs
+    // against a statement-scoped log that is rolled back as one unit.
+    let statement_txn = plugin_txn.is_none().then(|| {
+      Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
+        auth.tenant_id,
+        auth.db_id,
+      ))))
     });
-    if needs_script
-      && let Err(err) = Box::pin(run_extension_script_li(
-        PluginDdl {
-          engine,
-          auth,
-          txn: plugin_txn,
-          budget,
-        },
-        txn,
-        catalog,
-        bridge,
-        &prepared.stmt_li,
-      ))
-      .await
-    {
-      if plugin_txn.is_none() {
-        // Autocommit scripts have no delta, so drop every function the
-        // partial script registered before the failing statement.
-        let before_li = before_func_li.as_deref().unwrap_or_default();
-        let new_func_li = engine.plugin_reg.borrow().all_func_li_in(scope);
-        let mut reg = engine.plugin_reg.borrow_mut();
-        for func in new_func_li {
-          let sig = FuncSig {
-            name: func.name,
-            arg_ty_li: func.arg_ty_li,
-            variadic: func.variadic,
-          };
-          if !before_li.contains(&sig) {
-            reg.remove_func_in(scope, &sig.name, &sig.arg_ty_li, sig.variadic);
+    let plugin_txn = plugin_txn.or(statement_txn.as_ref());
+    let result: PgResult<()> = async {
+      let local_exists = engine
+        .plugin_host
+        .is_ext_installed(auth.tenant_id, auth.db_id, &name);
+      let live_exists = !local_exists
+        && pinned(|| {
+          catalog_store::live_extension_name_db_li(
+            &engine.catalog,
+            auth.tenant_id,
+            auth.db_id,
+            budget,
+          )
+        })
+        .await
+        .map_err(store_diag)?
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(&name));
+      if local_exists || live_exists {
+        if def.if_not_exists {
+          return Ok(());
+        }
+        return Err(pg_error(
+          "42710",
+          format!("extension \"{name}\" already exists"),
+        ));
+      }
+      let prepared = engine.plugin_host.prepare_control_install(
+        &name,
+        schema.as_deref(),
+        version.as_deref(),
+        def.cascade,
+      )?;
+      for dep in &prepared.require_li {
+        if !extension_installed_in_db(engine, auth, dep, budget).await? {
+          if !def.cascade {
+            return Err(pg_error(
+              SQLSTATE_UNDEFINED_OBJECT,
+              format!("required extension \"{dep}\" is not installed"),
+            ));
           }
+          Box::pin(install_named_extension(ExtNameReq {
+            engine,
+            auth,
+            txn: txn.clone(),
+            catalog,
+            bridge,
+            name: dep,
+            schema: Some(prepared.schema.as_str()),
+            cascade: true,
+            plugin_txn,
+            budget,
+          }))
+          .await?;
         }
       }
-      return Err(err);
-    }
-    // Script-declared types are registered before the catalog row so a later
-    // failure can undo them through the same delta as every other object.
-    let (type_name_li, mut local_delta) = if needs_script {
-      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
-    } else {
-      (Vec::new(), PluginDelta::new(scope))
-    };
-    if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
-      if plugin_txn.is_none() {
-        let undo_li = local_delta.take_all();
+      let pext = PersistedExtension {
+        name: prepared.name.clone(),
+        schema: prepared.schema.clone(),
+        version: prepared.version.clone(),
+        relocatable: prepared.relocatable,
+        comment: prepared.comment.clone(),
+        from_native_abi: true,
+      };
+      // Run the install script first: if it fails no `SYS_META_EXT` row exists,
+      // so the extension never appears installed without its objects.
+      let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+      let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, &name);
+      let before_func_li = needs_script.then(|| {
         engine
           .plugin_reg
-          .borrow_mut()
-          .apply_undo_li_in(scope, undo_li);
-      }
-      return Err(err);
-    }
-    if let Some(before_func_li) = before_func_li {
-      let mut new_func_li = Vec::new();
-      let mut new_func_sig_li = Vec::new();
-      for f in engine.plugin_reg.borrow().all_func_li_in(scope) {
-        let sig = FuncSig {
-          name: f.name.clone(),
-          arg_ty_li: f.arg_ty_li,
-          variadic: f.variadic,
-        };
-        if before_func_li.contains(&sig) {
-          continue;
+          .borrow()
+          .all_func_li_in(scope)
+          .into_iter()
+          .map(|f| FuncSig {
+            name: f.name,
+            arg_ty_li: f.arg_ty_li,
+            variadic: f.variadic,
+          })
+          .collect::<Vec<FuncSig>>()
+      });
+      if needs_script
+        && let Err(err) = Box::pin(run_extension_script_li(
+          PluginDdl {
+            engine,
+            auth,
+            txn: plugin_txn,
+            budget,
+          },
+          txn,
+          catalog,
+          bridge,
+          &prepared.stmt_li,
+        ))
+        .await
+      {
+        if plugin_txn.is_none() {
+          // Autocommit scripts have no delta, so drop every function the
+          // partial script registered before the failing statement.
+          let before_li = before_func_li.as_deref().unwrap_or_default();
+          let new_func_li = engine.plugin_reg.borrow().all_func_li_in(scope);
+          let mut reg = engine.plugin_reg.borrow_mut();
+          for func in new_func_li {
+            let sig = FuncSig {
+              name: func.name,
+              arg_ty_li: func.arg_ty_li,
+              variadic: func.variadic,
+            };
+            if !before_li.contains(&sig) {
+              reg.remove_func_in(scope, &sig.name, &sig.arg_ty_li, sig.variadic);
+            }
+          }
         }
-        if !new_func_li.contains(&f.name) {
-          new_func_li.push(f.name);
-        }
-        new_func_sig_li.push(sig);
+        return Err(err);
       }
-      let ext = InstalledExtension {
-        oid: 0,
-        name: prepared.name,
-        schema: prepared.schema,
-        version: prepared.version,
-        relocatable: prepared.relocatable,
-        comment: prepared.comment,
-        from_native_abi: true,
-        func_name_li: new_func_li,
-        func_sig_li: new_func_sig_li,
-        type_name_li,
-        op_def_li: Vec::new(),
-        guc_name_li: Vec::new(),
-        index_am_li: Vec::new(),
-        require_li: Vec::new(),
+      // Script-declared types are registered before the catalog row so a later
+      // failure can undo them through the same delta as every other object.
+      let (type_name_li, mut local_delta) = if needs_script {
+        register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+      } else {
+        (Vec::new(), PluginDelta::new(scope))
       };
-      if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+      if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
         if plugin_txn.is_none() {
           let undo_li = local_delta.take_all();
           engine
             .plugin_reg
             .borrow_mut()
             .apply_undo_li_in(scope, undo_li);
-          if let Some((schema_id, object_id)) =
-            engine
-              .plugin_host
-              .ext_meta_of(auth.tenant_id, auth.db_id, &name)
-          {
-            let _ = catalog_store::delete_ext_row(
-              &engine.catalog,
-              auth.tenant_id,
-              auth.db_id,
-              schema_id,
-              object_id,
-              budget,
-            )
-            .await;
-            let _ = engine
-              .plugin_host
-              .take_ext_meta(auth.tenant_id, auth.db_id, &name);
-            let _ = engine
-              .plugin_host
-              .take_ext_record(auth.tenant_id, auth.db_id, &name);
-          }
         }
         return Err(err);
       }
+      if let Some(before_func_li) = before_func_li {
+        let mut new_func_li = Vec::new();
+        let mut new_func_sig_li = Vec::new();
+        for f in engine.plugin_reg.borrow().all_func_li_in(scope) {
+          let sig = FuncSig {
+            name: f.name.clone(),
+            arg_ty_li: f.arg_ty_li,
+            variadic: f.variadic,
+          };
+          if before_func_li.contains(&sig) {
+            continue;
+          }
+          if !new_func_li.contains(&f.name) {
+            new_func_li.push(f.name);
+          }
+          new_func_sig_li.push(sig);
+        }
+        let ext = InstalledExtension {
+          oid: 0,
+          name: prepared.name,
+          schema: prepared.schema,
+          version: prepared.version,
+          relocatable: prepared.relocatable,
+          comment: prepared.comment,
+          from_native_abi: true,
+          func_name_li: new_func_li,
+          func_sig_li: new_func_sig_li,
+          type_name_li,
+          op_def_li: Vec::new(),
+          guc_name_li: Vec::new(),
+          index_am_li: Vec::new(),
+          require_li: Vec::new(),
+        };
+        if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+          if plugin_txn.is_none() {
+            let undo_li = local_delta.take_all();
+            engine
+              .plugin_reg
+              .borrow_mut()
+              .apply_undo_li_in(scope, undo_li);
+            if let Some((schema_id, object_id)) =
+              engine
+                .plugin_host
+                .ext_meta_of(auth.tenant_id, auth.db_id, &name)
+            {
+              let _ = catalog_store::delete_ext_row(
+                &engine.catalog,
+                auth.tenant_id,
+                auth.db_id,
+                schema_id,
+                object_id,
+                budget,
+              )
+              .await;
+              let _ = engine
+                .plugin_host
+                .take_ext_meta(auth.tenant_id, auth.db_id, &name);
+              let _ = engine
+                .plugin_host
+                .take_ext_record(auth.tenant_id, auth.db_id, &name);
+            }
+          }
+          return Err(err);
+        }
+      }
+      Ok(())
     }
-    Ok(())
+    .await;
+    if result.is_err()
+      && let Some(state_rc) = &statement_txn
+    {
+      rollback_statement_plugin_txn(engine, state_rc, budget).await;
+    }
+    result
   }
   #[cfg(not(feature = "pg_abi"))]
   {
@@ -7999,103 +8061,121 @@ async fn install_named_extension(req: ExtNameReq<'_>) -> PgResult<()> {
     .await?;
     return Ok(());
   }
-  let prepared = engine
-    .plugin_host
-    .prepare_control_install(name, schema, None, cascade)?;
-  let pext = PersistedExtension {
-    name: prepared.name.clone(),
-    schema: prepared.schema.clone(),
-    version: prepared.version.clone(),
-    relocatable: prepared.relocatable,
-    comment: prepared.comment.clone(),
-    from_native_abi: true,
-  };
-  // Run the install script before writing the catalog row so a failing native
-  // extension never shows up as installed in `SYS_META_EXT`.
-  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
-  let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, name);
-  if needs_script {
-    run_extension_script_li(
-      PluginDdl {
-        engine,
-        auth,
-        txn: plugin_txn,
-        budget,
-      },
-      txn,
-      catalog,
-      bridge,
-      &prepared.stmt_li,
-    )
-    .await?;
-  }
-  // Register script types before persisting so every later failure can undo
-  // them through the transaction delta or the local fallback delta.
-  let (type_name_li, mut local_delta) = if needs_script {
-    register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
-  } else {
-    (Vec::new(), PluginDelta::new(scope))
-  };
-  if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
-    if plugin_txn.is_none() {
-      let undo_li = local_delta.take_all();
-      engine
-        .plugin_reg
-        .borrow_mut()
-        .apply_undo_li_in(scope, undo_li);
-    }
-    return Err(err);
-  }
-  if needs_script {
-    let ext = InstalledExtension {
-      oid: 0,
-      name: prepared.name,
-      schema: prepared.schema,
-      version: prepared.version,
+  // Autocommit has no session plugin log, so the whole native install runs
+  // against a statement-scoped log that is rolled back as one unit.
+  let statement_txn = plugin_txn.is_none().then(|| {
+    Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
+      auth.tenant_id,
+      auth.db_id,
+    ))))
+  });
+  let plugin_txn = plugin_txn.or(statement_txn.as_ref());
+  let result: PgResult<()> = async {
+    let prepared = engine
+      .plugin_host
+      .prepare_control_install(name, schema, None, cascade)?;
+    let pext = PersistedExtension {
+      name: prepared.name.clone(),
+      schema: prepared.schema.clone(),
+      version: prepared.version.clone(),
       relocatable: prepared.relocatable,
-      comment: prepared.comment,
+      comment: prepared.comment.clone(),
       from_native_abi: true,
-      func_name_li: Vec::new(),
-      func_sig_li: Vec::new(),
-      type_name_li,
-      op_def_li: Vec::new(),
-      guc_name_li: Vec::new(),
-      index_am_li: Vec::new(),
-      require_li: Vec::new(),
     };
-    if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+    // Run the install script before writing the catalog row so a failing native
+    // extension never shows up as installed in `SYS_META_EXT`.
+    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+    let needs_script = !engine.plugin_reg.borrow().is_installed_in(scope, name);
+    if needs_script {
+      run_extension_script_li(
+        PluginDdl {
+          engine,
+          auth,
+          txn: plugin_txn,
+          budget,
+        },
+        txn,
+        catalog,
+        bridge,
+        &prepared.stmt_li,
+      )
+      .await?;
+    }
+    // Register script types before persisting so every later failure can undo
+    // them through the transaction delta or the local fallback delta.
+    let (type_name_li, mut local_delta) = if needs_script {
+      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+    } else {
+      (Vec::new(), PluginDelta::new(scope))
+    };
+    if let Err(err) = persist_extension_record(engine, auth, &pext, plugin_txn, budget).await {
       if plugin_txn.is_none() {
         let undo_li = local_delta.take_all();
         engine
           .plugin_reg
           .borrow_mut()
           .apply_undo_li_in(scope, undo_li);
-        if let Some((schema_id, object_id)) =
-          engine
-            .plugin_host
-            .ext_meta_of(auth.tenant_id, auth.db_id, name)
-        {
-          let _ = catalog_store::delete_ext_row(
-            &engine.catalog,
-            auth.tenant_id,
-            auth.db_id,
-            schema_id,
-            object_id,
-            budget,
-          )
-          .await;
-          let _ = engine
-            .plugin_host
-            .take_ext_meta(auth.tenant_id, auth.db_id, name);
-          let _ = engine
-            .plugin_host
-            .take_ext_record(auth.tenant_id, auth.db_id, name);
-        }
       }
       return Err(err);
     }
+    if needs_script {
+      let ext = InstalledExtension {
+        oid: 0,
+        name: prepared.name,
+        schema: prepared.schema,
+        version: prepared.version,
+        relocatable: prepared.relocatable,
+        comment: prepared.comment,
+        from_native_abi: true,
+        func_name_li: Vec::new(),
+        func_sig_li: Vec::new(),
+        type_name_li,
+        op_def_li: Vec::new(),
+        guc_name_li: Vec::new(),
+        index_am_li: Vec::new(),
+        require_li: Vec::new(),
+      };
+      if let Err(err) = record_installed_scope(engine, auth, ext, plugin_txn) {
+        if plugin_txn.is_none() {
+          let undo_li = local_delta.take_all();
+          engine
+            .plugin_reg
+            .borrow_mut()
+            .apply_undo_li_in(scope, undo_li);
+          if let Some((schema_id, object_id)) =
+            engine
+              .plugin_host
+              .ext_meta_of(auth.tenant_id, auth.db_id, name)
+          {
+            let _ = catalog_store::delete_ext_row(
+              &engine.catalog,
+              auth.tenant_id,
+              auth.db_id,
+              schema_id,
+              object_id,
+              budget,
+            )
+            .await;
+            let _ = engine
+              .plugin_host
+              .take_ext_meta(auth.tenant_id, auth.db_id, name);
+            let _ = engine
+              .plugin_host
+              .take_ext_record(auth.tenant_id, auth.db_id, name);
+          }
+        }
+        return Err(err);
+      }
+    }
+    Ok(())
   }
-  Ok(())
+  .await;
+  if result.is_err()
+    && let Some(state_rc) = &statement_txn
+  {
+    rollback_statement_plugin_txn(engine, state_rc, budget).await;
+  }
+  result
 }
 
 #[cfg(feature = "pg_abi")]

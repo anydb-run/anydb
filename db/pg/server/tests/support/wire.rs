@@ -84,11 +84,6 @@ pub fn flush_frame() -> Vec<u8> {
   fe(&FeMessage::Flush)
 }
 
-/// Builds a `Terminate` frame.
-pub fn terminate_frame() -> Vec<u8> {
-  fe(&FeMessage::Terminate)
-}
-
 /// Reads one frame and asserts its tag.
 pub async fn expect_tag(client: &mut Client, tag: u8) -> Frame {
   let frame = client.frame().await.expect("frame");
@@ -143,9 +138,4 @@ pub fn error_response(frame: &Frame) -> ErrorResponse<'_> {
     BeMessage::ErrorResponse(response) => *response,
     other => panic!("expected an ErrorResponse, got {other:?}"),
   }
-}
-
-/// Returns the severity text of an error frame.
-pub fn error_severity(frame: &Frame) -> &'static str {
-  error_response(frame).severity.as_str()
 }

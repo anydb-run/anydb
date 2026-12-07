@@ -1,9 +1,6 @@
 //! Allocation gate: steady-state wire dispatch, frame encoding and the inline
 //! idle scratch buffer stay off the heap.
 
-use anydb_base::EngineKind;
-mod support;
-
 use core::{
   alloc::{GlobalAlloc, Layout},
   cell::{Cell, RefCell},
@@ -11,7 +8,7 @@ use core::{
 };
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
-use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
+use anydb_base::{EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_engine_spi::{
   DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
   IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
@@ -33,6 +30,8 @@ use hio::{
   time::{sleep, timeout},
   try_join,
 };
+
+use crate::support;
 
 thread_local! {
   /// Whether the current thread records allocation events.

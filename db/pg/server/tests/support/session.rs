@@ -55,8 +55,6 @@ pub struct MockSession {
   bind_li: ihash::HashMap<String, String>,
   /// Rows already returned by each suspended portal.
   portal_pos: ihash::HashMap<String, usize>,
-  /// Immutable epoch.
-  epoch: u64,
   /// Cancellation token of the last statement.
   last_abort: Option<AbortToken>,
   /// Wake handle that resolves `wait_notification` without a cancellation.
@@ -83,7 +81,6 @@ impl MockSession {
       parse_li: HashMap::default(),
       bind_li: HashMap::default(),
       portal_pos: HashMap::default(),
-      epoch: fastrand::u64(..),
       last_abort: None,
       notify: None,
       notification_li: Vec::new(),

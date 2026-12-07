@@ -1,8 +1,6 @@
 //! Cancelled `COPY FROM STDIN` releases the executor stream before the
 //! front-end state is cleared.
 
-mod support;
-
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anydb_engine_spi::SessionIdentity;
@@ -20,6 +18,8 @@ use support::{
   session::{MockSession, Probe},
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
 };
+
+use crate::support;
 
 /// Opens the delayed-copy executor and records its abort calls.
 struct CopyOpen {

@@ -1206,20 +1206,9 @@ fn build_plugin_reg_for_query(
 ) -> Rc<RefCell<PluginRegistry>> {
   let scope = PluginScope::new(tenant_id, db_id);
   let sql_li = engine.tier2.sql_function_li(tenant_id, db_id);
-  if sql_li.is_empty() && guc.is_empty() {
-    let base = engine.plugin_reg.borrow();
-    if base.active_scope() == scope {
-      drop(base);
-      return Rc::clone(&engine.plugin_reg);
-    }
-    // The shared registry currently points at another database, so this query
-    // still needs an isolated view of its own scope.
-    return Rc::new(RefCell::new(base.scoped_view(scope)));
-  }
-  // Build the query view from the exact scope's state instead of the
-  // scope-selected function list, so operators, types, GUCs, index access
-  // methods and installations stay available even when the shared registry's
-  // `active_scope` currently points at another database.
+  // Always hand the query an isolated view: `set_limit` and `SetConfigOption`
+  // mutate the registry of the call context, and a clone of the shared core
+  // registry would let one session's GUC escape into sibling sessions.
   let mut merged = engine.plugin_reg.borrow().scoped_view(scope);
   for routine in sql_li {
     merged.register_func(build_sql_udf_plugin_def(&routine, pl_host_cell.clone()));

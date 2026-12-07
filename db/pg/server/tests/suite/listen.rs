@@ -1,8 +1,6 @@
 //! `LISTEN` idle wait: a notification wake-up keeps the connection, while a
 //! driver shutdown still reports `FATAL 57P01`.
 
-mod support;
-
 use std::{rc::Rc, time::Duration};
 
 use anydb_engine_spi::SessionIdentity;
@@ -19,6 +17,8 @@ use support::{
   session::MockSession,
   wire::{assert_sqlstate, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
+
+use crate::support;
 
 /// Opens a session that listens on one channel and wakes on `notify`.
 struct ListenOpen {

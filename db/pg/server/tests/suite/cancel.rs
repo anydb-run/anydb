@@ -1,7 +1,5 @@
 //! Cancel-request routing for active and parked sessions.
 
-mod support;
-
 use std::{rc::Rc, time::Duration};
 
 use anydb_net::{CancelHub, Shutdown};
@@ -15,6 +13,8 @@ use support::{
   harness::{bind, cfg},
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
+
+use crate::support;
 
 fn cancel_cfg() -> (CancelCfg, Shutdown, Listener) {
   let (hub, port_li) = CancelHub::new(1);

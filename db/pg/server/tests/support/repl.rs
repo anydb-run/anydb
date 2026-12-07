@@ -104,6 +104,8 @@ impl SessionOpenSpi for MockOpen {
 pub struct GatedOpen {
   /// Set by the client once it observed `CopyBothResponse`.
   pub gate: Rc<Cell<bool>>,
+  /// Number of `finish` calls observed by the stream.
+  pub finish_cnt: Rc<Cell<usize>>,
 }
 
 impl SessionOpenSpi for GatedOpen {
@@ -121,6 +123,7 @@ impl SessionOpenSpi for GatedOpen {
   async fn open_repl(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
     Ok(GatedRepl {
       gate: Rc::clone(&self.gate),
+      finish_cnt: Rc::clone(&self.finish_cnt),
     })
   }
 }
@@ -129,6 +132,8 @@ impl SessionOpenSpi for GatedOpen {
 pub struct GatedRepl {
   /// Gate set by the client.
   gate: Rc<Cell<bool>>,
+  /// Number of `finish` calls observed by the stream.
+  finish_cnt: Rc<Cell<usize>>,
 }
 
 impl ReplHandlerSpi for GatedRepl {
@@ -149,6 +154,7 @@ impl ReplHandlerSpi for GatedRepl {
       return Ok(ReplOutcome::Stream(GatedStream {
         step: 0,
         gate: Rc::clone(&self.gate),
+        finish_cnt: Rc::clone(&self.finish_cnt),
       }));
     }
     Ok(ReplOutcome::Done { tag: "OK" })
@@ -161,6 +167,8 @@ pub struct GatedStream {
   step: usize,
   /// Gate set by the client.
   gate: Rc<Cell<bool>>,
+  /// Number of `finish` calls observed by the stream.
+  finish_cnt: Rc<Cell<usize>>,
 }
 
 impl ReplStreamSpi for GatedStream {
@@ -188,6 +196,89 @@ impl ReplStreamSpi for GatedStream {
   }
 
   async fn finish(&mut self, _abort: &AbortToken) -> PgResult<()> {
+    self.finish_cnt.set(self.finish_cnt.get().saturating_add(1));
+    Ok(())
+  }
+}
+
+/// Opens a replication handler whose command parks until the session aborts.
+pub struct AbortGateOpen {
+  /// Set once `START_REPLICATION` is waiting on the cancel token.
+  pub started: Rc<Cell<bool>>,
+  /// Number of `finish` calls observed by the stream.
+  pub finish_cnt: Rc<Cell<usize>>,
+}
+
+impl SessionOpenSpi for AbortGateOpen {
+  type Session = MockSession;
+  type Repl = AbortGateRepl;
+
+  async fn open_session(
+    &mut self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
+    Ok(MockSession::new())
+  }
+
+  async fn open_repl(&mut self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
+    Ok(AbortGateRepl {
+      started: Rc::clone(&self.started),
+      finish_cnt: Rc::clone(&self.finish_cnt),
+    })
+  }
+}
+
+/// Replication handler that releases its stream only after a cancel.
+pub struct AbortGateRepl {
+  /// Set once `START_REPLICATION` is waiting on the cancel token.
+  started: Rc<Cell<bool>>,
+  /// Number of `finish` calls observed by the stream.
+  finish_cnt: Rc<Cell<usize>>,
+}
+
+impl ReplHandlerSpi for AbortGateRepl {
+  type Stream = AbortGateStream;
+
+  async fn handle_command<'s>(
+    &'s mut self,
+    _session: &SessionIdentity,
+    cmd: &str,
+    _timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ReplOutcome<'s, Self::Stream>> {
+    if cmd
+      .trim()
+      .to_ascii_uppercase()
+      .starts_with("START_REPLICATION")
+    {
+      self.started.set(true);
+      abort.aborted().await;
+      return Ok(ReplOutcome::Stream(AbortGateStream {
+        finish_cnt: Rc::clone(&self.finish_cnt),
+      }));
+    }
+    Ok(ReplOutcome::Done { tag: "OK" })
+  }
+}
+
+/// Stream that exists only to observe the abort-before-loop cleanup.
+pub struct AbortGateStream {
+  /// Number of `finish` calls observed by the stream.
+  finish_cnt: Rc<Cell<usize>>,
+}
+
+impl ReplStreamSpi for AbortGateStream {
+  async fn next_frame<'s>(&'s mut self, _abort: &AbortToken) -> PgResult<Option<ReplFrame<'s>>> {
+    Ok(None)
+  }
+
+  async fn on_standby_status(&mut self, _data: &[u8], _abort: &AbortToken) -> PgResult<()> {
+    Ok(())
+  }
+
+  async fn finish(&mut self, _abort: &AbortToken) -> PgResult<()> {
+    self.finish_cnt.set(self.finish_cnt.get().saturating_add(1));
     Ok(())
   }
 }

@@ -1,7 +1,5 @@
 //! Simple-query batching, extended-query pipelines and diagnostic encoding.
 
-mod support;
-
 use anydb_pg_proto::{FeMessage, StatementOrPortal};
 use anydb_pg_server::Server;
 use support::{
@@ -14,6 +12,8 @@ use support::{
     expect_ready, expect_tag, expect_value, flush_frame, parse_frame, sync_frame, tx_status,
   },
 };
+
+use crate::support;
 
 #[hio::test]
 async fn multi_statement_stops_on_error_and_encodes_field_li() {

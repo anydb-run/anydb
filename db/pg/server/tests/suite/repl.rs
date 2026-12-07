@@ -1,22 +1,22 @@
 //! Per-frame mixed routing of `replication=database` connections.
 
-mod support;
-
 use core::cell::Cell;
 use std::{io::ErrorKind, rc::Rc, time::Duration};
 
-use anydb_net::Shutdown;
+use anydb_net::{CancelHub, Shutdown};
 use anydb_pg_proto::FeMessage;
-use anydb_pg_server::Server;
+use anydb_pg_server::{CancelCfg, Server};
 use hio::time::sleep;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg, serve_one},
-  repl::GatedOpen,
+  repl::{AbortGateOpen, GatedOpen},
   wire::{expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
+
+use crate::support;
 
 #[hio::test]
 async fn mixed_sql_and_replication_command_share_one_connection() {
@@ -132,7 +132,10 @@ async fn replication_flushes_copy_both_and_accepts_chunked_status() {
   let server_gate = Rc::clone(&gate);
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = GatedOpen { gate: server_gate };
+    let open = GatedOpen {
+      gate: server_gate,
+      finish_cnt: Rc::new(Cell::new(0)),
+    };
     server
       .run(listener, server_stop, open)
       .await
@@ -213,7 +216,10 @@ async fn client_copy_done_finishes_the_stream() {
   let server_gate = Rc::clone(&gate);
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = GatedOpen { gate: server_gate };
+    let open = GatedOpen {
+      gate: server_gate,
+      finish_cnt: Rc::new(Cell::new(0)),
+    };
     server
       .run(listener, server_stop, open)
       .await
@@ -266,6 +272,70 @@ async fn client_copy_done_finishes_the_stream() {
 }
 
 #[hio::test]
+async fn cancel_before_stream_loop_finishes_the_stream_once() {
+  let (hub, port_li) = CancelHub::new(1);
+  let cancel = CancelCfg {
+    hub,
+    port: port_li.into_iter().next().expect("one cancel port"),
+    core: 0,
+  };
+  let config = cfg(true);
+  let listener = bind(&config, Some(cancel.clone())).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let started = Rc::new(Cell::new(false));
+  let finish_cnt = Rc::new(Cell::new(0usize));
+  let server_started = Rc::clone(&started);
+  let server_finish = Rc::clone(&finish_cnt);
+  let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
+  let server_task = async move {
+    let open = AbortGateOpen {
+      started: server_started,
+      finish_cnt: server_finish,
+    };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("replication", "database"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("replication login");
+    client
+      .query("START_REPLICATION SLOT s LOGICAL 0/0")
+      .await
+      .expect("start replication");
+    while !started.get() {
+      sleep(Duration::from_millis(1)).await;
+    }
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+    let ended = frame_timeout(&mut client, Duration::from_secs(2)).await;
+    match ended {
+      Err(err) => assert_eq!(err.kind(), ErrorKind::UnexpectedEof),
+      Ok(frame) => panic!("unexpected frame after cancel: {:#04x}", frame.tag()),
+    }
+    assert_eq!(finish_cnt.get(), 1, "finish must release the lease once");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
 async fn terminate_closes_a_replication_stream() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
@@ -276,7 +346,10 @@ async fn terminate_closes_a_replication_stream() {
   let server_gate = Rc::clone(&gate);
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = GatedOpen { gate: server_gate };
+    let open = GatedOpen {
+      gate: server_gate,
+      finish_cnt: Rc::new(Cell::new(0)),
+    };
     server
       .run(listener, server_stop, open)
       .await

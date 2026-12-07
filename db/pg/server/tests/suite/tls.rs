@@ -1,7 +1,5 @@
 //! TLS negotiation modes, direct TLS and SNI-based tenant routing.
 
-mod support;
-
 use std::{net::Ipv4Addr, time::Duration};
 
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
@@ -19,6 +17,8 @@ use support::{
   harness::{cfg, serve_one},
   repl::MockOpen,
 };
+
+use crate::support;
 
 /// Host name covered by the generated certificate.
 const HOST: &str = "acme.example.com";

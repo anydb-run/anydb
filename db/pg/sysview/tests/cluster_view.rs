@@ -180,6 +180,21 @@ fn backend_signal_checks_tenant_and_role_evidence() {
 }
 
 #[test]
+fn self_pid_signal_is_delegated_to_the_source() {
+  let (source, ctx) = setup();
+  let log = Rc::new(RefCell::new(Vec::new()));
+  let source = source.with_signal_li(log.clone());
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  assert!(call(&mut eval, "pg_cancel_backend", ctx.backend_pid));
+  let signal_li = log.borrow();
+  assert_eq!(signal_li.len(), 1);
+  assert_eq!(signal_li[0].pid, ctx.backend_pid);
+  assert_eq!(signal_li[0].tenant_id, TenantId::new(1));
+  assert_eq!(signal_li[0].db_id, DatabaseId::new(1));
+  assert_eq!(signal_li[0].kind, BackendSignalKind::Cancel);
+}
+
+#[test]
 fn cluster_superuser_signals_any_tenant() {
   let (source, _) = setup();
   let log = Rc::new(RefCell::new(Vec::new()));

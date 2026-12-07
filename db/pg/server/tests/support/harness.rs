@@ -4,7 +4,6 @@ use std::{io, net::Ipv4Addr};
 
 use anydb_net::TlsMode;
 use anydb_pg_net::{Incoming, Listener, NetCfg};
-use anydb_pg_proto::TransactionStatus;
 use anydb_pg_server::{CancelCfg, Server, ServerCfg};
 use hio::{net::current_net_core, sync::AbortSource};
 
@@ -59,16 +58,4 @@ pub async fn serve_one(
     .serve_conn(*conn, sni, &abort.token(), &mut open)
     .await
     .expect("serve connection");
-}
-
-/// Waits for the event loop to poll spawned tasks.
-pub async fn pump() {
-  for _ in 0..8 {
-    hio::yield_now().await;
-  }
-}
-
-/// Returns the transaction status expected by the mock.
-pub fn proto_status(state: TransactionStatus) -> TransactionStatus {
-  state
 }

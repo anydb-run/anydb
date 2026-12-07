@@ -1,7 +1,5 @@
 //! Graceful shutdown: parked `FATAL 57P01` and a grace-bounded abort.
 
-mod support;
-
 use core::cell::RefCell;
 use std::{rc::Rc, time::Duration};
 
@@ -17,6 +15,8 @@ use support::{
   session::Probe,
   wire::{assert_sqlstate, frame_timeout},
 };
+
+use crate::support;
 
 #[hio::test]
 async fn shutdown_sends_fatal_to_a_parked_connection() {

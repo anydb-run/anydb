@@ -6,6 +6,14 @@
 use std::error;
 #[cfg(feature = "pg_abi")]
 use std::path::Path;
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+use std::{
+  env::temp_dir,
+  fs::{create_dir_all, remove_dir_all, write},
+  path::PathBuf,
+  process::id as process_id,
+  time::{SystemTime, UNIX_EPOCH},
+};
 #[cfg(feature = "builtin_all")]
 use std::{rc::Rc, thread::Builder, time::Instant};
 
@@ -21,7 +29,7 @@ use anydb_pg_err::PgDiag;
 use anydb_pg_proto::PgResult;
 #[cfg(feature = "builtin_all")]
 use anydb_pg_proto::SqlSessionSpi;
-#[cfg(feature = "builtin_all")]
+#[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::PluginScope;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use anydb_plugin_spi::PluginSet;
@@ -46,9 +54,23 @@ fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
     .unwrap_or_default()
 }
 
-#[cfg(feature = "builtin_all")]
-fn ext_count(out: &QueryOutcome) -> Result<usize, Box<dyn error::Error>> {
-  Ok(cell_text(out, 0, 0).parse()?)
+/// Compiled C fixture path paired with its native search directory.
+#[cfg(feature = "pg_abi")]
+type FixturePaths = (String, PathBuf);
+
+/// Returns the compiled C fixture path and its native search directory.
+#[cfg(feature = "pg_abi")]
+fn fixture_paths() -> Result<FixturePaths, Box<dyn error::Error>> {
+  let so_path = PgAbiHost::fixture_so_path()
+    .ok_or("the C ABI fixture was not compiled by plugin/pg_abi/build.rs")?
+    .to_str()
+    .ok_or("fixture path is not valid UTF-8")?
+    .to_owned();
+  let dir = Path::new(&so_path)
+    .parent()
+    .ok_or("fixture path has no parent directory")?
+    .to_path_buf();
+  Ok((so_path, dir))
 }
 
 #[cfg(feature = "builtin_all")]
@@ -99,7 +121,18 @@ async fn ext_in_session(
     &format!("SELECT count(*) FROM pg_extension WHERE extname = '{name}'"),
   )
   .await?;
-  Ok(ext_count(&out)? == 1)
+  Ok(cell_text(&out, 0, 0).parse::<usize>()? == 1)
+}
+
+/// Counts `pg_extension` rows named `name` in the session's database.
+#[cfg(feature = "builtin_all")]
+async fn session_ext_count(
+  session: &mut anydb::SessionHandle,
+  name: &str,
+) -> Result<usize, Box<dyn error::Error>> {
+  let query = format!("SELECT count(*) FROM pg_extension WHERE extname = '{name}'");
+  let out = sql(session.execute(&query).await)?;
+  Ok(cell_text(&out, 0, 0).parse()?)
 }
 
 /// Dropping one database must release its own view even when another database
@@ -312,60 +345,25 @@ fn nested_savepoint_rollback_truncates_child_plugin_marks() -> TestResult {
     sql(session.execute("SAVEPOINT sp2").await)?;
     sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
     sql(session.execute("ROLLBACK TO SAVEPOINT sp1").await)?;
-    assert_eq!(
-      ext_count(&sql(
-        session
-          .execute("SELECT count(*) FROM pg_extension WHERE extname = 'hstore'")
-          .await
-      )?)?,
-      0
-    );
-    assert_eq!(
-      ext_count(&sql(
-        session
-          .execute("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")
-          .await
-      )?)?,
-      0
-    );
+    assert_eq!(session_ext_count(&mut session, "hstore").await?, 0);
+    assert_eq!(session_ext_count(&mut session, "pg_trgm").await?, 0);
 
     // The rolled-back child name may be reused at the surviving depth.
     sql(session.execute("SAVEPOINT sp2").await)?;
     sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
     sql(session.execute("ROLLBACK TO SAVEPOINT sp2").await)?;
-    assert_eq!(
-      ext_count(&sql(
-        session
-          .execute("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")
-          .await
-      )?)?,
-      0
-    );
+    assert_eq!(session_ext_count(&mut session, "pg_trgm").await?, 0);
 
     sql(session.execute("SAVEPOINT sp2").await)?;
     sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
     sql(session.execute("ROLLBACK TO SAVEPOINT sp1").await)?;
-    assert_eq!(
-      ext_count(&sql(
-        session
-          .execute("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")
-          .await
-      )?)?,
-      0
-    );
+    assert_eq!(session_ext_count(&mut session, "pg_trgm").await?, 0);
 
     // A nested `BEGIN` is a no-op and must not discard `sp1`.
     sql(session.execute("CREATE EXTENSION hstore").await)?;
     sql(session.execute("BEGIN").await)?;
     sql(session.execute("ROLLBACK TO SAVEPOINT sp1").await)?;
-    assert_eq!(
-      ext_count(&sql(
-        session
-          .execute("SELECT count(*) FROM pg_extension WHERE extname = 'hstore'")
-          .await
-      )?)?,
-      0
-    );
+    assert_eq!(session_ext_count(&mut session, "hstore").await?, 0);
     sql(session.execute("ROLLBACK").await)?;
     Ok(())
   })
@@ -376,13 +374,7 @@ fn nested_savepoint_rollback_truncates_child_plugin_marks() -> TestResult {
 #[cfg(feature = "pg_abi")]
 #[test]
 fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
-  let Some(so_path) = PgAbiHost::fixture_so_path() else {
-    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
-  };
-  let so_path = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
-  let fixture_dir = Path::new(so_path)
-    .parent()
-    .ok_or("fixture path has no parent directory")?;
+  let (so_path, fixture_dir) = fixture_paths()?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = AnyDbInstance::builder(AnyDbConfig::default())
@@ -456,13 +448,7 @@ fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
 #[cfg(feature = "pg_abi")]
 #[test]
 fn rollback_restores_replaced_c_func_handler() -> TestResult {
-  let Some(so_path) = PgAbiHost::fixture_so_path() else {
-    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
-  };
-  let so_path = so_path.to_str().ok_or("fixture path is not valid UTF-8")?;
-  let fixture_dir = Path::new(so_path)
-    .parent()
-    .ok_or("fixture path has no parent directory")?;
+  let (so_path, fixture_dir) = fixture_paths()?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = AnyDbInstance::builder(AnyDbConfig::default())
@@ -513,17 +499,7 @@ fn rollback_restores_replaced_c_func_handler() -> TestResult {
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 #[test]
 fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
-  let Some(so_path) = PgAbiHost::fixture_so_path() else {
-    return Err("the C ABI fixture was not compiled by plugin/pg_abi/build.rs".into());
-  };
-  let so_path = so_path
-    .to_str()
-    .ok_or("fixture path is not valid UTF-8")?
-    .to_owned();
-  let fixture_dir = Path::new(&so_path)
-    .parent()
-    .ok_or("fixture path has no parent directory")?
-    .to_path_buf();
+  let (so_path, fixture_dir) = fixture_paths()?;
   on_test_stack(move || {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
@@ -585,5 +561,200 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn query_scoped_set_limit_does_not_leak() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(session.execute("CREATE EXTENSION pg_trgm").await)?;
+    let baseline = cell_text(&sql(session.execute("SELECT show_limit()").await)?, 0, 0);
+    let core_guc = || {
+      instance
+        .engine()
+        .plugin_reg
+        .borrow()
+        .get_guc("pg_trgm.similarity_threshold")
+        .map(str::to_owned)
+    };
+    let engine_before = core_guc();
+    sql(session.execute("SELECT set_limit(0.9)").await)?;
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT show_limit()").await)?, 0, 0),
+      "0.9",
+      "set_limit must stay visible inside the issuing session"
+    );
+    assert_eq!(
+      core_guc(),
+      engine_before,
+      "set_limit mutated the core-shared registry"
+    );
+    let mut sibling = instance.session()?;
+    assert_eq!(
+      cell_text(&sql(sibling.execute("SELECT show_limit()").await)?, 0, 0),
+      baseline,
+      "set_limit leaked into a sibling session"
+    );
+    sql(session.execute("DISCARD ALL").await)?;
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT show_limit()").await)?, 0, 0),
+      baseline,
+      "DISCARD ALL must clear the session override"
+    );
+    Ok(())
+  })
+}
+
+/// A failed C-function load must leave no row, handler or callable signature.
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+#[test]
+fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
+  let (so_path, fixture_dir) = fixture_paths()?;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_native_dir(fixture_dir)
+      .build()
+      .await?;
+    let mut session = instance.session()?;
+    let create = format!(
+      "CREATE FUNCTION txn_missing(int4, int4) RETURNS int4 AS '{so_path}', 'missing_symbol' LANGUAGE C STRICT"
+    );
+    session
+      .execute(&create)
+      .await
+      .expect_err("the missing symbol must fail the load");
+    assert!(session.execute("SELECT txn_missing(2, 3)").await.is_err());
+    let scope = PluginScope::new(session.auth().tenant_id, session.auth().db_id);
+    assert!(
+      instance
+        .engine()
+        .plugin_reg
+        .borrow()
+        .resolve_func_in(scope, "txn_missing", 2)
+        .is_none()
+    );
+    assert!(instance.engine().reload_catalog(TimeoutBudget::empty()).await?);
+    let proc = sql(
+      session
+        .execute("SELECT count(*) FROM pg_proc WHERE proname = 'txn_missing'")
+        .await,
+    )?;
+    assert_eq!(cell_text(&proc, 0, 0), "0");
+
+    // The same signature still loads once the symbol exists.
+    let create = format!(
+      "CREATE FUNCTION txn_missing(int4, int4) RETURNS int4 AS '{so_path}', 'add_mul' LANGUAGE C STRICT"
+    );
+    sql(session.execute(&create).await)?;
+    assert_eq!(
+      cell_text(
+        &sql(session.execute("SELECT txn_missing(2, 3)").await)?,
+        0,
+        0
+      ),
+      "50"
+    );
+    Ok(())
+  })
+}
+
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+struct TempExtDir {
+  path: PathBuf,
+}
+
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+impl TempExtDir {
+  fn create() -> Self {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let path = temp_dir().join(format!("anydb_ext_fixture_{}_{}", process_id(), nanos));
+    create_dir_all(&path).expect("create temp extension dir");
+    Self { path }
+  }
+}
+
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+impl Drop for TempExtDir {
+  fn drop(&mut self) {
+    let _ = remove_dir_all(&self.path);
+  }
+}
+
+/// An autocommit script that replaces one C function and then fails must undo
+/// every host and `SYS_META_EXT` record in LIFO order, and a retry must work.
+#[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
+#[test]
+fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestResult {
+  let (so_path, fixture_dir) = fixture_paths()?;
+  let ext_dir = TempExtDir::create();
+  let script = ext_dir.path.join("lifo_demo--1.0.sql");
+  write(
+    ext_dir.path.join("lifo_demo.control"),
+    format!(
+      "comment = 'LIFO fixture'\ndefault_version = '1.0'\nmodule_pathname = '{so_path}'\nrelocatable = true\n"
+    ),
+  )?;
+  write(
+    &script,
+    "CREATE FUNCTION lifo_fn(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;\nCREATE OR REPLACE FUNCTION lifo_fn(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;\nCREATE FUNCTION lifo_bad(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'missing_symbol' LANGUAGE C STRICT;\n",
+  )?;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+      .with_native_dir(&ext_dir.path)
+      .with_native_dir(&fixture_dir)
+      .build()
+      .await?;
+    let mut session = instance.session()?;
+    session
+      .execute("CREATE EXTENSION lifo_demo")
+      .await
+      .expect_err("the missing symbol must fail the install script");
+    let scope = PluginScope::new(session.auth().tenant_id, session.auth().db_id);
+    let schema_id = instance
+      .engine()
+      .dir
+      .borrow()
+      .schema(scope.tenant_id, scope.db_id, "public")
+      .map(|schema| schema.schema_id)
+      .ok_or("missing public schema")?;
+    let rows = instance
+      .engine()
+      .catalog
+      .list_extension_li(scope.tenant_id, scope.db_id, schema_id, TimeoutBudget::empty())
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      rows.iter().all(|obj| !obj.name.as_str().starts_with("lifo")),
+      "SYS_META_EXT kept a stale row"
+    );
+    let resolves =
+      || instance.engine().plugin_reg.borrow().resolve_func_in(scope, "lifo_fn", 2).is_some();
+    assert!(!resolves(), "the registry kept the rolled-back handler");
+    assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
+    assert!(instance.engine().reload_catalog(TimeoutBudget::empty()).await?);
+    assert!(!resolves(), "the reload revived the rolled-back handler");
+    let query = "SELECT count(*) FROM pg_proc WHERE proname LIKE 'lifo%'";
+    let proc = sql(session.execute(query).await)?;
+    assert_eq!(cell_text(&proc, 0, 0), "0", "the reload kept a stale row");
+    assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
+    // Fixing the script must let the same install succeed.
+    write(
+      &script,
+      "CREATE FUNCTION lifo_fn(int4, int4) RETURNS int4 AS 'MODULE_PATHNAME', 'add_mul' LANGUAGE C STRICT;\n",
+    )?;
+    sql(session.execute("CREATE EXTENSION lifo_demo").await)?;
+    assert_eq!(
+      cell_text(&sql(session.execute("SELECT lifo_fn(2, 3)").await)?, 0, 0),
+      "50"
+    );
+    Ok(())
   })
 }

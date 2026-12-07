@@ -1838,101 +1838,7 @@ impl EmbedSqlSession {
 
   /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
   async fn reconcile_plugin_catalog(&self, undone_li: &[DbUndoOp], budget: TimeoutBudget) {
-    for op in undone_li {
-      match op {
-        DbUndoOp::Ext {
-          scope,
-          name: _,
-          prev,
-          next,
-        } => match prev {
-          Some((schema_id, object_id, record)) => {
-            let obj =
-              extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
-            let _ = self.engine.catalog.put_extension(&obj, budget).await;
-            if let Some((next_schema, next_object)) = next
-              && (*next_schema, *next_object) != (*schema_id, *object_id)
-            {
-              let _ = delete_ext_row(
-                &self.engine.catalog,
-                scope.tenant_id,
-                scope.db_id,
-                *next_schema,
-                *next_object,
-                budget,
-              )
-              .await;
-            }
-          }
-          None => {
-            if let Some((schema_id, object_id)) = next {
-              let _ = delete_ext_row(
-                &self.engine.catalog,
-                scope.tenant_id,
-                scope.db_id,
-                *schema_id,
-                *object_id,
-                budget,
-              )
-              .await;
-            }
-          }
-        },
-        DbUndoOp::CFuncMeta {
-          scope,
-          name,
-          prev,
-          next,
-        } => match prev {
-          // A dropped function must reappear in `SYS_META_EXT`: the restored
-          // in-memory record is re-encoded at its original locator so a later
-          // catalog reload keeps the function alive.
-          Some((schema_id, object_id)) => {
-            if let Some(record) =
-              self
-                .engine
-                .plugin_host
-                .c_func_record_of(scope.tenant_id, scope.db_id, name)
-            {
-              let key = MetaKey {
-                tenant_id: scope.tenant_id,
-                db_id: scope.db_id,
-                schema_id: *schema_id,
-                object_id: *object_id,
-              };
-              let _ = persist_c_func_row(&self.engine.catalog, key, &record, budget).await;
-            }
-            if let Some((next_schema, next_object)) = next
-              && (*next_schema, *next_object) != (*schema_id, *object_id)
-            {
-              let _ = delete_ext_row(
-                &self.engine.catalog,
-                scope.tenant_id,
-                scope.db_id,
-                *next_schema,
-                *next_object,
-                budget,
-              )
-              .await;
-            }
-          }
-          None => {
-            if let Some((schema_id, object_id)) = next {
-              let _ = delete_ext_row(
-                &self.engine.catalog,
-                scope.tenant_id,
-                scope.db_id,
-                *schema_id,
-                *object_id,
-                budget,
-              )
-              .await;
-            }
-          }
-        },
-        DbUndoOp::CFuncLoaded { .. } => {}
-      }
-    }
+    reconcile_plugin_undo(&self.engine, undone_li, budget).await;
   }
 
   /// Reverts the whole plugin transaction without awaiting catalog cleanup.
@@ -5849,4 +5755,101 @@ fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
     out.push(row);
   }
   Ok(out)
+}
+
+/// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
+async fn reconcile_plugin_undo(engine: &EngineCtx, undone_li: &[DbUndoOp], budget: TimeoutBudget) {
+  for op in undone_li {
+    match op {
+      DbUndoOp::Ext {
+        scope,
+        name: _,
+        prev,
+        next,
+      } => match prev {
+        Some((schema_id, object_id, record)) => {
+          let obj = extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
+          let _ = engine.catalog.put_extension(&obj, budget).await;
+          if let Some((next_schema, next_object)) = next
+            && (*next_schema, *next_object) != (*schema_id, *object_id)
+          {
+            let _ = delete_ext_row(
+              &engine.catalog,
+              scope.tenant_id,
+              scope.db_id,
+              *next_schema,
+              *next_object,
+              budget,
+            )
+            .await;
+          }
+        }
+        None => {
+          if let Some((schema_id, object_id)) = next {
+            let _ = delete_ext_row(
+              &engine.catalog,
+              scope.tenant_id,
+              scope.db_id,
+              *schema_id,
+              *object_id,
+              budget,
+            )
+            .await;
+          }
+        }
+      },
+      DbUndoOp::CFuncMeta {
+        scope,
+        name,
+        prev,
+        next,
+      } => match prev {
+        // A dropped function must reappear in `SYS_META_EXT`: the restored
+        // in-memory record is re-encoded at its original locator so a later
+        // catalog reload keeps the function alive.
+        Some((schema_id, object_id)) => {
+          if let Some(record) =
+            engine
+              .plugin_host
+              .c_func_record_of(scope.tenant_id, scope.db_id, name)
+          {
+            let key = MetaKey {
+              tenant_id: scope.tenant_id,
+              db_id: scope.db_id,
+              schema_id: *schema_id,
+              object_id: *object_id,
+            };
+            let _ = persist_c_func_row(&engine.catalog, key, &record, budget).await;
+          }
+          if let Some((next_schema, next_object)) = next
+            && (*next_schema, *next_object) != (*schema_id, *object_id)
+          {
+            let _ = delete_ext_row(
+              &engine.catalog,
+              scope.tenant_id,
+              scope.db_id,
+              *next_schema,
+              *next_object,
+              budget,
+            )
+            .await;
+          }
+        }
+        None => {
+          if let Some((schema_id, object_id)) = next {
+            let _ = delete_ext_row(
+              &engine.catalog,
+              scope.tenant_id,
+              scope.db_id,
+              *schema_id,
+              *object_id,
+              budget,
+            )
+            .await;
+          }
+        }
+      },
+      DbUndoOp::CFuncLoaded { .. } => {}
+    }
+  }
 }

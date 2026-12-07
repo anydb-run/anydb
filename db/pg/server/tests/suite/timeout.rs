@@ -1,7 +1,5 @@
 //! The five PostgreSQL session timeouts, resolved without a global cap.
 
-mod support;
-
 use core::cell::RefCell;
 use std::{io::ErrorKind, rc::Rc, time::Duration};
 
@@ -18,6 +16,8 @@ use support::{
   session::Probe,
   wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
 };
+
+use crate::support;
 
 #[hio::test]
 async fn statement_timeout_cancels_only_the_statement() {

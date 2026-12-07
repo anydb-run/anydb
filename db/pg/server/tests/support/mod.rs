@@ -1,5 +1,4 @@
 //! Shared mocks and loopback client used by the integration tests.
-#![expect(dead_code, reason = "shared test harness")]
 
 /// Login role of the mock tenant.
 pub const USER: &str = "alice";

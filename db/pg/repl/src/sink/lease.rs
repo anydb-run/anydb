@@ -134,7 +134,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         ReplWrite::Delete { key: snapshot },
       ];
       let guard_li = [(self.slot_key.clone(), Some(raw))];
-      self.backend.write_atomic(&guard_li, &write_li).await?;
+      if !self.backend.write_atomic(&guard_li, &write_li).await? {
+        // A new owner replaced the lease between the read and the CAS; its PD
+        // safe point must survive this fenced cleanup.
+        self.lease_active = false;
+        return self.fenced_error().await;
+      }
       self
         .backend
         .delete_service_safe_point(&self.service_id)
@@ -245,7 +250,9 @@ impl<B: ReplBackend + 'static> Drop for PgReplSink<B> {
           ReplWrite::Delete { key: snapshot },
         ];
         let guard_li = [(key, Some(raw))];
-        let _ = backend.write_atomic(&guard_li, &write_li).await;
+        let Ok(true) = backend.write_atomic(&guard_li, &write_li).await else {
+          return;
+        };
         let _ = backend.delete_service_safe_point(&service_id).await;
       } else {
         let mut released = local;

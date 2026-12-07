@@ -30,8 +30,10 @@ type SafePointRecord = (Vec<u8>, u64, i64);
 struct MockState {
   row_map: HashMap<Vec<u8>, Vec<u8>>,
   safe_li: Vec<SafePointRecord>,
+  delete_li: Vec<String>,
   tso: u64,
   cas_fail: bool,
+  atomic_fail: bool,
 }
 
 #[derive(Clone, Default)]
@@ -63,6 +65,14 @@ impl MockBackend {
 
   fn fail_next_cas(&self) {
     self.inner.borrow_mut().cas_fail = true;
+  }
+
+  fn fail_next_atomic(&self) {
+    self.inner.borrow_mut().atomic_fail = true;
+  }
+
+  fn delete_li(&self) -> Vec<String> {
+    self.inner.borrow().delete_li.clone()
   }
 
   fn slot(&self, name: &str) -> SlotState {
@@ -128,6 +138,10 @@ impl ReplBackend for MockBackend {
     write_li: &[ReplWrite],
   ) -> Result<bool> {
     let mut state = self.inner.borrow_mut();
+    if state.atomic_fail {
+      state.atomic_fail = false;
+      return Ok(false);
+    }
     for (key, expected) in guard_li {
       if state.row_map.get(key) != expected.as_ref() {
         return Ok(false);
@@ -172,7 +186,12 @@ impl ReplBackend for MockBackend {
     Ok(())
   }
 
-  async fn delete_service_safe_point(&self, _service_id: &str) -> Result<()> {
+  async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
+    self
+      .inner
+      .borrow_mut()
+      .delete_li
+      .push(service_id.to_owned());
     Ok(())
   }
 
@@ -464,6 +483,43 @@ fn fenced_maintain_never_touches_the_pd_safe_point() {
   let result = runtime.block_on(sink.maintain());
   assert!(matches!(result, Err(Error::LeaseFenced(..))));
   assert_eq!(backend.safe_cnt(), 0);
+}
+
+#[test]
+fn fenced_finish_keeps_the_new_owner_safe_point() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.temporary = true;
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  // The guarded delete loses the race with a new owner.
+  backend.fail_next_atomic();
+  let result = runtime.block_on(sink.persist_finish());
+  assert!(matches!(result, Err(Error::LeaseFenced(..))));
+  assert!(backend.delete_li().is_empty());
+  assert!(backend.slot("slot_a").temporary);
+}
+
+#[test]
+fn fenced_drop_keeps_the_new_owner_safe_point() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.temporary = true;
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  backend.fail_next_atomic();
+  runtime.block_on(async {
+    let sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    drop(sink);
+    hio::yield_now().await;
+  });
+  assert!(backend.delete_li().is_empty());
+  assert!(backend.slot("slot_a").temporary);
 }
 
 #[test]

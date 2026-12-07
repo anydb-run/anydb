@@ -1,12 +1,12 @@
 //! Node-level cluster listener construction hooks.
 
-mod support;
-
 use anydb_pg_server::{
   Result, Server,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
 };
 use support::{auth::MockAuth, harness::cfg, repl::MockRepl, session::MockSession};
+
+use crate::support;
 
 /// Listener used by the custom hook of this test.
 struct TestListener;

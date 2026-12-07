@@ -335,13 +335,103 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
   })
 }
 
-/// Whether the statement carries a `RETURNING` clause (case-insensitive).
+/// Whether the statement carries an unquoted `RETURNING` keyword.
+///
+/// The scanner skips single-quoted literals, double-quoted identifiers, line
+/// comments, and nested block comments so their contents never count.
 fn sql_has_returning(sql: &str) -> bool {
   const NEEDLE: &[u8] = b"returning";
-  sql
-    .as_bytes()
-    .windows(NEEDLE.len())
-    .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+  let bytes = sql.as_bytes();
+  let mut idx = 0;
+  while idx < bytes.len() {
+    match bytes[idx] {
+      b'\'' => idx = skip_single_quoted(bytes, idx + 1),
+      b'"' => idx = skip_double_quoted(bytes, idx + 1),
+      b'-' if bytes.get(idx + 1) == Some(&b'-') => {
+        idx += 2;
+        while idx < bytes.len() && bytes[idx] != b'\n' {
+          idx += 1;
+        }
+      }
+      b'/' if bytes.get(idx + 1) == Some(&b'*') => {
+        idx = skip_block_comment(bytes, idx + 2);
+      }
+      byte if byte.eq_ignore_ascii_case(&b'r') => {
+        let end = idx + NEEDLE.len();
+        if end <= bytes.len()
+          && bytes[idx..end].eq_ignore_ascii_case(NEEDLE)
+          && sql_word_boundary(bytes, idx, end)
+        {
+          return true;
+        }
+        idx += 1;
+      }
+      _ => idx += 1,
+    }
+  }
+  false
+}
+
+/// Skips a `'...'` literal, honoring `''` escapes.
+fn skip_single_quoted(bytes: &[u8], mut idx: usize) -> usize {
+  while idx < bytes.len() {
+    if bytes[idx] == b'\'' {
+      if bytes.get(idx + 1) == Some(&b'\'') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  idx
+}
+
+/// Skips a `"..."` identifier, honoring `""` escapes.
+fn skip_double_quoted(bytes: &[u8], mut idx: usize) -> usize {
+  while idx < bytes.len() {
+    if bytes[idx] == b'"' {
+      if bytes.get(idx + 1) == Some(&b'"') {
+        idx += 2;
+        continue;
+      }
+      return idx + 1;
+    }
+    idx += 1;
+  }
+  idx
+}
+
+/// Skips a `/* ... */` comment, including nested comments.
+fn skip_block_comment(bytes: &[u8], mut idx: usize) -> usize {
+  let mut depth = 1usize;
+  while idx < bytes.len() {
+    if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+      depth += 1;
+      idx += 2;
+    } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+      depth -= 1;
+      idx += 2;
+      if depth == 0 {
+        return idx;
+      }
+    } else {
+      idx += 1;
+    }
+  }
+  idx
+}
+
+/// Whether `keyword` at `start..end` is not part of a longer identifier.
+fn sql_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
+  let left_ok = start == 0 || !sql_word_byte(bytes[start - 1]);
+  let right_ok = end == bytes.len() || !sql_word_byte(bytes[end]);
+  left_ok && right_ok
+}
+
+/// Whether `byte` may continue an unquoted SQL identifier.
+fn sql_word_byte(byte: u8) -> bool {
+  byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// Classifies the statement result following PostgreSQL's `_SPI_execute_plan` return codes.
@@ -632,4 +722,27 @@ pub unsafe extern "C" fn spi_result_code_string(res: c_int) -> *const c_char {
     SPI_ERROR_ARGUMENT => c"SPI_ERROR_ARGUMENT".as_ptr(),
     _ => c"SPI_ERROR".as_ptr(),
   })
+}
+
+#[cfg(test)]
+mod scan {
+  use super::sql_has_returning;
+
+  #[test]
+  fn returning_scanner_ignores_quoted_text_and_comment() {
+    assert!(!sql_has_returning("INSERT INTO t VALUES ('returning')"));
+    assert!(!sql_has_returning(
+      "INSERT INTO t (returning_id) VALUES (1)"
+    ));
+    assert!(!sql_has_returning(
+      "/* returning */ INSERT INTO t VALUES (1)"
+    ));
+    assert!(sql_has_returning("INSERT INTO t VALUES (1) RETURNING id"));
+    assert!(!sql_has_returning("-- returning\nINSERT INTO t VALUES (1)"));
+    assert!(!sql_has_returning("INSERT INTO \"returning\" VALUES (1)"));
+    assert!(sql_has_returning("insert into t values (1) returning id"));
+    assert!(!sql_has_returning(
+      "/* outer /* returning */ still */ INSERT INTO t VALUES (1)"
+    ));
+  }
 }
