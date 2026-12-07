@@ -453,6 +453,46 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     Ok((project_li, out_li))
   }
 
+  /// Binds a `LISTAGG` target list from the aggregate result columns.
+  ///
+  /// The aggregate node emits one result column per `LISTAGG`, so each target
+  /// item reads its own column with a known text type.
+  pub(super) fn bind_agg_target_li(
+    &mut self,
+    item_li: &[SelectItem],
+    slot_li: &[Option<u32>],
+  ) -> Result<TargetOut> {
+    let mut project_li = Vec::with_capacity(item_li.len());
+    let mut out_li = Vec::with_capacity(item_li.len());
+    for (item, slot) in item_li.iter().zip(slot_li.iter()) {
+      let Some(slot) = *slot else {
+        return Err(Error::Unsupported(
+          "non-aggregate target expression with LISTAGG",
+        ));
+      };
+      let ty = ExprTy {
+        sql_type: SqlType::Text,
+        nullable: true,
+      };
+      let expr = self.plan.push_expr(ExprNode::Column(slot), ty)?;
+      let name = match &item.alias {
+        Some(alias) => fold::<D>(alias),
+        None => output_name::<D>(&item.expr),
+      };
+      self.push_projection_expr(
+        OutSpec {
+          expr,
+          sql_type: ty.sql_type,
+          nullable: ty.nullable,
+          name,
+        },
+        &mut project_li,
+        &mut out_li,
+      )?;
+    }
+    Ok((project_li, out_li))
+  }
+
   fn push_projection_expr(
     &mut self,
     spec: OutSpec,

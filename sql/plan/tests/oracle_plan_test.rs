@@ -2,12 +2,12 @@
 
 use anydb_base::{ColId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_expr::ExprNode;
+use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{
-  BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, MergeActionPlan, OFFLINE_DB_ID,
-  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, StmtKind,
-  TableSnapshot,
-  opt::{SplitterCtx, TiKvPushdownSplitter},
+  AggFunc, BindContext, BoundValue, CatalogSnapshotView, Error as PlanError, IrBinder,
+  MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, PlanNode,
+  RoleContext, SchemaMeta, Slot, StmtKind, TableSnapshot,
+  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
@@ -81,6 +81,10 @@ fn qcol(qualifier: &str, name: &str) -> IrExpr {
 
 fn int(value: i128) -> IrExpr {
   IrExpr::Int(value)
+}
+
+fn text(value: &str) -> IrExpr {
+  IrExpr::Text(LocalHipStr::from(String::from(value)))
 }
 
 fn binary(op: BinaryOp, left: IrExpr, right: IrExpr) -> IrExpr {
@@ -577,6 +581,120 @@ fn merge_insert_value_count_must_match_the_target_columns() {
     returning_li: Vec::new(),
   };
   assert!(try_bind_stmt(&table_li, &IrStmt::Merge(Box::new(merge))).is_err());
+}
+
+#[test]
+fn oracle_builtin_names_lower_to_dedicated_ids() {
+  let table_li = [table("T", 20, &[("X", SqlType::Int8)])];
+  let case_li = [
+    (call("NVL", vec![col("X"), int(0)]), FuncId::Nvl),
+    (call("NVL2", vec![col("X"), int(1), int(0)]), FuncId::Nvl2),
+    (
+      call("DECODE", vec![col("X"), int(1), text("a"), text("b")]),
+      FuncId::OracleDecode,
+    ),
+    (
+      call("SUBSTR", vec![col("X"), int(1), int(2)]),
+      FuncId::OracleSubstr,
+    ),
+    (call("INSTR", vec![col("X"), text("a")]), FuncId::Instr),
+    (
+      call("CONTAINS", vec![col("X"), text("a")]),
+      FuncId::Contains,
+    ),
+    (
+      call("TO_CHAR", vec![col("X"), text("9999")]),
+      FuncId::OracleToChar,
+    ),
+  ];
+  for (expr, expected) in case_li {
+    let stmt = IrStmt::Select(Box::new(query(
+      vec![item(expr)],
+      vec![table_from("T")],
+      None,
+    )));
+    let plan = bind_stmt(&table_li, &stmt);
+    assert!(
+      plan.expr_node_li.iter().any(|node| matches!(
+        node,
+        ExprNode::FuncCall { id, .. } if *id == expected
+      )),
+      "expected {expected:?}"
+    );
+  }
+}
+
+#[test]
+fn listagg_lowers_to_one_string_aggregate() {
+  let table_li = [table("T", 21, &[("X", SqlType::Text)])];
+  let listagg = IrExpr::FuncCall(Box::new(FuncCall {
+    name: ObjectName::simple("LISTAGG"),
+    arg_li: vec![col("X"), text(",")],
+    distinct: true,
+    filter: None,
+    order_by_li: vec![OrderByItem {
+      expr: col("X"),
+      direction: SortDir::Asc,
+      null_order: NullOrder::Default,
+    }],
+    over: None,
+  }));
+  let stmt = IrStmt::Select(Box::new(query(
+    vec![item(listagg)],
+    vec![table_from("T")],
+    None,
+  )));
+  let plan = bind_stmt(&table_li, &stmt);
+  assert!(
+    plan
+      .node_li
+      .iter()
+      .any(|node| matches!(node, PlanNode::Aggregate(_)))
+  );
+  let item = plan
+    .agg_item_li
+    .iter()
+    .find(|item| item.func == AggFunc::StringAgg)
+    .expect("LISTAGG aggregate item");
+  assert!(item.distinct);
+  assert!(item.delim.is_some());
+  assert_eq!(item.order_li.end - item.order_li.start, 1);
+}
+
+#[test]
+fn sys_context_folds_to_the_session_user() {
+  let stmt = IrStmt::Select(Box::new(query(
+    vec![item(call(
+      "SYS_CONTEXT",
+      vec![text("USERENV"), text("CURRENT_USER")],
+    ))],
+    Vec::new(),
+    None,
+  )));
+  let plan = bind_stmt(&[], &stmt);
+  assert!(plan.slot_li.iter().any(|slot| matches!(
+    slot,
+    Slot::Literal(BoundValue::Text(value)) if value.as_str() == "ALICE"
+  )));
+}
+
+#[test]
+fn oracle_only_functions_stay_out_of_tikv_selection() {
+  let table_li = [table("T", 22, &[("X", SqlType::Text)])];
+  let stmt = IrStmt::Select(Box::new(query(
+    vec![item(col("X"))],
+    vec![table_from("T")],
+    Some(call("CONTAINS", vec![col("X"), text("foo")])),
+  )));
+  let plan = bind_stmt(&table_li, &stmt);
+  let split = TiKvPushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split(plan.root())
+    .expect("split");
+  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(
+    split
+      .has_local(|exec| matches!(exec, LocalExec::LocalFilter { pred_li } if !pred_li.is_empty()))
+  );
 }
 
 #[test]

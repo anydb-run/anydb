@@ -590,13 +590,31 @@ fn parse_call_after_open(parser: &mut Parser<'_>, part_li: Vec<Ident>) -> IrResu
       arg_li.push(parse_expr(parser)?);
     }
   }
-  let order_by_li = if parser.eat_word("ORDER") {
+  let mut order_by_li = if parser.eat_word("ORDER") {
     parser.expect_word("BY")?;
     parse_order_li(parser)?
   } else {
     Vec::new()
   };
+  // Oracle places `ON OVERFLOW` inside the argument list, after the optional
+  // delimiter. Both overflow policies are accepted and do not alter the IR.
+  if parser.at_word("ON") {
+    parse_overflow(parser)?;
+  }
   parser.expect_symbol(")")?;
+  // `LISTAGG(...) WITHIN GROUP (ORDER BY ...)` carries its ordering outside
+  // the argument list.
+  if parser.eat_word("WITHIN") {
+    parser.expect_word("GROUP")?;
+    parser.expect_symbol("(")?;
+    parser.expect_word("ORDER")?;
+    parser.expect_word("BY")?;
+    order_by_li = parse_order_li(parser)?;
+    parser.expect_symbol(")")?;
+  }
+  if parser.at_word("ON") {
+    parse_overflow(parser)?;
+  }
   let filter = if parser.eat_word("FILTER") {
     parser.expect_symbol("(")?;
     parser.expect_word("WHERE")?;
@@ -615,6 +633,23 @@ fn parse_call_after_open(parser: &mut Parser<'_>, part_li: Vec<Ident>) -> IrResu
     order_by_li,
     over,
   })))
+}
+
+/// Parses the optional `ON OVERFLOW ERROR|TRUNCATE` clause.
+fn parse_overflow(parser: &mut Parser<'_>) -> IrResult<()> {
+  parser.expect_word("ON")?;
+  parser.expect_word("OVERFLOW")?;
+  if parser.eat_word("ERROR") {
+    return Ok(());
+  }
+  parser.expect_word("TRUNCATE")?;
+  if parser.peek().kind == TokenKind::Str {
+    let _fill = parser.string()?;
+  }
+  if parser.eat_word("WITH") {
+    parser.expect_word("COUNT")?;
+  }
+  Ok(())
 }
 
 /// Parses an optional `OVER (...)` window specification.

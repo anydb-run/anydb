@@ -508,6 +508,7 @@ mod conflict;
 mod dml;
 mod expr;
 mod oracle;
+mod oracle_func;
 mod scope;
 mod select;
 

@@ -25,6 +25,7 @@ mod func_call;
 mod json;
 mod math;
 pub(crate) mod op;
+mod oracle;
 mod regex_cache;
 mod row;
 pub(crate) mod text;
@@ -65,6 +66,16 @@ impl EvalPolicy {
   pub const PG: Self = Self {
     empty_str_is_null: false,
     concat_null_propagates: true,
+    concat_fn_null_propagates: false,
+    div_by_zero_null: false,
+    overflow_saturate: false,
+  };
+
+  /// Oracle semantics: the empty string is `NULL` and `||` treats `NULL` as
+  /// the empty string.
+  pub const ORACLE: Self = Self {
+    empty_str_is_null: true,
+    concat_null_propagates: false,
     concat_fn_null_propagates: false,
     div_by_zero_null: false,
     overflow_saturate: false,

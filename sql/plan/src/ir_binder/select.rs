@@ -7,8 +7,13 @@ use super::{
     collect_sequence_call_li, has_rownum, is_oracle, rownum_name, split_hierarchy_where,
     split_rownum_where, split_sibling_order,
   },
+  oracle_func::is_listagg,
   *,
 };
+use crate::ir::{AggFunc, AggItem, AggregateNode};
+
+/// Lowered plan and the aggregate-result column of every target item.
+type AggSlotOut = (PlanId, Vec<Option<u32>>);
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
   pub(super) fn bind_select(&mut self, select: &QueryStmt) -> Result<SelectOut> {
@@ -151,7 +156,17 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         cursor: 0,
       });
     }
-    let (item_li, col_li) = self.bind_target_li(&core.item_li, &scope)?;
+    let (next_plan, agg_slot_li) = if oracle {
+      self.bind_listagg(plan, &core.item_li, &scope)?
+    } else {
+      (plan, Vec::new())
+    };
+    plan = next_plan;
+    let (item_li, col_li) = if agg_slot_li.iter().any(Option::is_some) {
+      self.bind_agg_target_li(&core.item_li, &agg_slot_li)?
+    } else {
+      self.bind_target_li(&core.item_li, &scope)?
+    };
     let visible_cnt = item_li.len();
     let item_start = self.plan.mark_project_item();
     for item in item_li {
@@ -256,5 +271,84 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     self.prior_offset = prev_prior;
     self.seq_slot = prev_seq;
     Ok(SelectOut { plan, col_li })
+  }
+
+  /// Lowers a `LISTAGG` target list onto one whole-table aggregate node.
+  ///
+  /// Oracle `LISTAGG` is the only aggregate the generic binder handles, so a
+  /// query that mixes it with a non-aggregate target expression is rejected
+  /// instead of producing a grouping the executor cannot evaluate.
+  fn bind_listagg(
+    &mut self,
+    plan: PlanId,
+    item_li: &[SelectItem],
+    scope: &Scope,
+  ) -> Result<AggSlotOut> {
+    let mut slot_li = vec![None; item_li.len()];
+    let agg_start = self.plan.mark_agg_ref();
+    let mut agg_cnt = 0u32;
+    let mut found = false;
+    for (index, item) in item_li.iter().enumerate() {
+      let IrExpr::FuncCall(call) = &item.expr else {
+        continue;
+      };
+      if !call
+        .name
+        .last()
+        .is_some_and(|name| is_listagg(name.as_str()))
+      {
+        continue;
+      }
+      if call.over.is_some()
+        || call.filter.is_some()
+        || call.arg_li.is_empty()
+        || call.arg_li.len() > 2
+      {
+        return Err(Error::Unsupported("LISTAGG modifiers"));
+      }
+      let (arg, _) = self.lower_expr(&call.arg_li[0], scope)?;
+      let delim = match call.arg_li.get(1) {
+        Some(expr) => Some(self.lower_expr(expr, scope)?.0),
+        // An omitted delimiter joins the values with no separator.
+        None => Some(self.lower_text("")?.0),
+      };
+      let order_start = self.plan.mark_sort_key();
+      for order in &call.order_by_li {
+        let (expr, _) = self.lower_expr(&order.expr, scope)?;
+        self.plan.push_sort_key(SortKey {
+          expr,
+          dir: order.direction,
+          null_order: resolve_null_order::<D>(order.direction, order.null_order),
+        })?;
+      }
+      let order_li = self.plan.sort_range_tail(order_start)?;
+      let agg_index = self.plan.push_agg_item(AggItem {
+        func: AggFunc::StringAgg,
+        arg: Some(arg),
+        delim,
+        distinct: call.distinct,
+        filter: None,
+        order_li,
+      })?;
+      self.plan.push_agg_ref(agg_index)?;
+      slot_li[index] = Some(agg_cnt);
+      agg_cnt = agg_cnt.saturating_add(1);
+      found = true;
+    }
+    if !found {
+      return Ok((plan, slot_li));
+    }
+    if slot_li.iter().any(Option::is_none) {
+      return Err(Error::Unsupported("mixed aggregate target list"));
+    }
+    let agg_li = self.plan.agg_range_tail(agg_start)?;
+    let plan = self.plan.push_node(PlanNode::Aggregate(AggregateNode {
+      input: plan,
+      group_li: 0..0,
+      agg_li,
+      having: None,
+      grouping_set_li: Vec::new(),
+    }))?;
+    Ok((plan, slot_li))
   }
 }

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
   EvalCtx, array, fts, json, math, op,
   op::{as_f64, as_i64, as_text},
-  text, time, vector,
+  oracle, text, time, vector,
 };
 use crate::{
   error::{Error, Result},
@@ -43,6 +43,10 @@ pub(crate) fn call<'a>(
       | FuncId::JsonbInsert
       | FuncId::Greatest
       | FuncId::Least
+      | FuncId::Nvl
+      | FuncId::Nvl2
+      | FuncId::Coalesce
+      | FuncId::OracleDecode
   );
   if !tolerant && arg_li.iter().any(|datum| datum.is_null()) {
     return Ok(Datum::Null);
@@ -247,6 +251,28 @@ pub(crate) fn call<'a>(
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
     FuncId::MatchAgainst => maria_fts::call(id, arg_li),
+    FuncId::Nvl
+    | FuncId::Nvl2
+    | FuncId::Coalesce
+    | FuncId::OracleDecode
+    | FuncId::OracleToChar
+    | FuncId::OracleToDate
+    | FuncId::OracleToTimestamp
+    | FuncId::OracleToNumber
+    | FuncId::Sysdate
+    | FuncId::Systimestamp
+    | FuncId::AddMonths
+    | FuncId::MonthsBetween
+    | FuncId::OracleTrunc
+    | FuncId::Instr
+    | FuncId::OracleSubstr
+    | FuncId::OracleRegexpLike
+    | FuncId::RegexpSubstr
+    | FuncId::OracleRegexpReplace
+    | FuncId::User
+    | FuncId::Uid
+    | FuncId::SysContext
+    | FuncId::Contains => oracle::call(id, arg_li, ctx),
     FuncId::Sleep => {
       ctx.effect_sleep(as_f64(arg(arg_li, 0, id)?)?)?;
       Ok(Datum::Null)

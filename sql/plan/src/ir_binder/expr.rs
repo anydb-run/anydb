@@ -2,6 +2,7 @@
 
 use super::{
   oracle::{is_oracle, prior_operand, pseudo_fn_slot, sequence_call},
+  oracle_func::{SessionValue, oracle_func_id, session_value},
   *,
 };
 
@@ -245,9 +246,20 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
             return Ok((id, ty));
           }
+          let uid = i64::try_from(self.role.role_id.get()).unwrap_or(1);
+          if let Some(value) = session_value::<D>(
+            call,
+            self.ctx.user_name.as_str(),
+            self.ctx.current_db_name.as_str(),
+            uid,
+          ) {
+            return match value? {
+              SessionValue::Text(text) => self.lower_text(&text),
+              SessionValue::Int(value) => self.lower_int(value),
+            };
+          }
         }
         if call.distinct
-          || call.arg_li.is_empty()
           || call.filter.is_some()
           || !call.order_by_li.is_empty()
           || call.over.is_some()
@@ -260,8 +272,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         };
         // Built-in function names are case-insensitive regardless of the
         // dialect's identifier folding, so a preserve-case dialect such as
-        // MariaDB must still resolve `LOWER` to `lower`.
-        let Some(func) = FuncId::from_name(&name_text.to_ascii_lowercase()) else {
+        // MariaDB must still resolve `LOWER` to `lower`. Oracle-only names
+        // that collide with a PostgreSQL built-in keep a dedicated id.
+        let Some(func) = oracle_func_id::<D>(&name_text)
+          .or_else(|| FuncId::from_name(&name_text.to_ascii_lowercase()))
+        else {
           return Err(Error::Unsupported("unknown function"));
         };
         let mut arg_expr_li = Vec::with_capacity(arg_li.len());
@@ -269,13 +284,23 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           arg_expr_li.push(self.lower_expr_at(arg, scope, next)?.0);
         }
         let start = self.plan.mark_expr_arg();
-        for arg in arg_expr_li {
+        for &arg in &arg_expr_li {
           self.plan.push_expr_arg(arg)?;
         }
         let arg_range = self.plan.expr_arg_range_tail(start)?;
         let sig = func.signature();
+        // `ADD_MONTHS` and `TRUNC` preserve the calendar type of their first
+        // operand, so a `date` stays a `date` and a `timestamp` stays a
+        // `timestamp`.
+        let ret = if matches!(func, FuncId::AddMonths | FuncId::OracleTrunc) {
+          arg_expr_li
+            .first()
+            .map_or(sig.ret, |expr| self.plan.expr_ty(*expr).sql_type)
+        } else {
+          sig.ret
+        };
         let ty = ExprTy {
-          sql_type: sig.ret,
+          sql_type: ret,
           nullable: true,
         };
         let id = self.plan.push_expr(

@@ -163,6 +163,34 @@ fn aggregates_and_window_specs_keep_their_modifiers() {
 }
 
 #[test]
+fn listagg_keeps_within_group_order_and_overflow() {
+  for sql in [
+    "SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x) FROM t",
+    "SELECT LISTAGG(x, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY x) FROM t",
+    "SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY x DESC) FROM t",
+  ] {
+    let IrExpr::FuncCall(call) = item_expr(sql) else {
+      panic!("expected a LISTAGG call for {sql}");
+    };
+    assert!(
+      call
+        .name
+        .last()
+        .is_some_and(|name| name.as_str() == "LISTAGG")
+    );
+    assert_eq!(call.arg_li.len(), 2, "{sql}");
+    assert_eq!(call.order_by_li.len(), 1, "{sql}");
+    assert_eq!(
+      call.order_by_li[0].expr,
+      IrExpr::Column {
+        qualifier_li: Vec::new(),
+        name: anydb_sql_ir::Ident::new("X"),
+      }
+    );
+  }
+}
+
+#[test]
 fn window_frames_lower_to_the_shared_spec() {
   let IrExpr::FuncCall(call) = item_expr(
     "SELECT SUM(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
