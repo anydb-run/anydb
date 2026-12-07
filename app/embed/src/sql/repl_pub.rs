@@ -452,11 +452,11 @@ fn extract_eq_literal(sql: &str, prefix: &str) -> Option<String> {
   let rest = sql[pos + prefix.len()..].trim_start();
   let after_quote = rest.strip_prefix('\'')?;
   let mut val = String::new();
-  let mut chars = after_quote.chars();
-  while let Some(ch) = chars.next() {
+  let mut char_li = after_quote.chars();
+  while let Some(ch) = char_li.next() {
     if ch == '\'' {
-      if chars.clone().next() == Some('\'') {
-        let _ = chars.next();
+      if char_li.clone().next() == Some('\'') {
+        let _ = char_li.next();
         val.push('\'');
         continue;
       }

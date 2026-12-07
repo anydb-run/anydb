@@ -211,9 +211,9 @@ pub(super) fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRow
   if buf.len() < HEADER_LEN || &buf[..SIGNATURE.len()] != SIGNATURE {
     return Err(pg_error(SQLSTATE_BAD_COPY, "invalid binary COPY header"));
   }
-  let flags = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
+  let flag_li = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
   let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]);
-  if flags & 0x7fff_0000 != 0 {
+  if flag_li & 0x7fff_0000 != 0 {
     return Err(pg_error(SQLSTATE_BAD_COPY, "unsupported binary COPY flags"));
   }
   let mut pos = HEADER_LEN
@@ -243,14 +243,14 @@ pub(super) fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRow
     }
     let mut row = Vec::with_capacity(col_cnt);
     for _ in 0..col_cnt {
-      let Some(bytes) = buf.get(pos..pos + 4) else {
+      let Some(byte_li) = buf.get(pos..pos + 4) else {
         return Err(pg_error(
           SQLSTATE_BAD_COPY,
           "truncated binary COPY field length",
         ));
       };
       pos += 4;
-      let len = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+      let len = i32::from_be_bytes([byte_li[0], byte_li[1], byte_li[2], byte_li[3]]);
       if len == -1 {
         row.push(None);
         continue;

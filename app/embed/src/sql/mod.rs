@@ -252,7 +252,7 @@ fn render_output_slice<'a>(
     (start..end)
       .map(|row_idx| {
         let base = row_idx * col_cnt;
-        let fields: Vec<Option<&[u8]>> = out.flat_span_li[base..base + col_cnt]
+        let field_li: Vec<Option<&[u8]>> = out.flat_span_li[base..base + col_cnt]
           .iter()
           .map(|&(pos, len)| {
             if pos == FLAT_NULL_START {
@@ -263,7 +263,7 @@ fn render_output_slice<'a>(
             }
           })
           .collect();
-        Cow::Owned(fields)
+        Cow::Owned(field_li)
       })
       .collect()
   } else {
@@ -640,7 +640,7 @@ mod guc;
 mod maintenance;
 mod notify;
 mod output;
-mod params;
+mod param;
 mod plan_cache;
 mod plan_run;
 mod plugin;
@@ -649,14 +649,15 @@ mod prelude;
 mod session;
 mod simple_exec;
 mod spi;
+mod sql_type;
 mod text;
 mod tier2;
 mod txn;
-mod types;
 
+#[cfg(feature = "pg_abi")]
+pub(crate) use self::plugin::reconcile_plugin_undo;
 pub(crate) use self::{
   format::datum_text,
-  plugin::reconcile_plugin_undo,
+  sql_type::{resolve_drop_arg_type, resolve_type_and_elem},
   text::clean_ident,
-  types::{resolve_drop_arg_type, resolve_type_and_elem},
 };

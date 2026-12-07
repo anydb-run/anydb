@@ -182,7 +182,7 @@ pub(super) fn merge_key_range_li(mut range_li: TableRangeLi) -> TableRangeLi {
   merged
 }
 
-pub(super) fn collect_binary_preds_into(
+pub(super) fn collect_binary_pred_into(
   target: &PredTarget<'_>,
   root_expr: ExprId,
   eq_li: &mut Vec<(ColId, OwnedDatum)>,
@@ -247,7 +247,7 @@ pub(super) fn extract_or_pk_range_li(
     for branch in branch_li {
       let mut eq_li = ctx.base_ctx.eq_li.clone();
       let mut range_li = ctx.base_ctx.range_li.clone();
-      if !collect_binary_preds_into(&ctx.target, branch, &mut eq_li, &mut range_li) {
+      if !collect_binary_pred_into(&ctx.target, branch, &mut eq_li, &mut range_li) {
         // An equality/range against NULL makes this OR branch unsatisfiable.
         continue;
       }
@@ -300,7 +300,7 @@ pub(super) fn collect_dml_pred_ctx(
     projection: None,
     slot,
   };
-  collect_binary_preds_into(&target, filter, &mut eq_li, &mut range_li);
+  collect_binary_pred_into(&target, filter, &mut eq_li, &mut range_li);
   ScanPredContext {
     eq_li,
     range_li,

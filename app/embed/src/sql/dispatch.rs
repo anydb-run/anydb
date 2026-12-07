@@ -85,6 +85,8 @@ impl EmbedSqlSession {
           self.defer_autoid = self.engine.on_conflict_defer_autoid;
           self.local_guc_undo_li.clear();
           self.guc_savepoint_li.clear();
+          self.pending_routine_li.clear();
+          self.routine_savepoint_li.clear();
           self.txn_read_only = false;
           self
             .engine

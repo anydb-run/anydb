@@ -18,7 +18,7 @@ pub(super) fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> Option<usize> {
       Some((scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len())
     }
     PlanNode::IndexScan(scan) => Some((scan.col_li.end - scan.col_li.start) as usize),
-    PlanNode::Values(vals) => Some(vals.col_len as usize),
+    PlanNode::Values(val_li) => Some(val_li.col_len as usize),
     PlanNode::TableFunc(tf) => Some(tf.col_len as usize),
     PlanNode::Filter { input, .. }
     | PlanNode::Limit { input, .. }
@@ -150,10 +150,10 @@ pub(super) fn collect_scan_context_pred(
   projection: &[ColId],
   slot: &SlotValue,
 ) -> ScanPredContext {
-  let mut frames: Vec<(Vec<ExprId>, usize)> = Vec::new();
+  let mut frame_li: Vec<(Vec<ExprId>, usize)> = Vec::new();
   let mut direct_pred_li = Vec::new();
   if let Some(f) = scan_filter {
-    frames.push((vec![f], 0));
+    frame_li.push((vec![f], 0));
     direct_pred_li.push(f);
   }
   let mut cur = scan_id;
@@ -165,7 +165,7 @@ pub(super) fn collect_scan_context_pred(
         if cur == scan_id {
           direct_pred_li.push(*pred);
         }
-        frames.push((vec![*pred], cur_offset));
+        frame_li.push((vec![*pred], cur_offset));
         cur = parent_id;
       }
       Some(PlanNode::Join(join))
@@ -179,7 +179,7 @@ pub(super) fn collect_scan_context_pred(
           cur_offset = cur_offset.saturating_add(left_len);
         }
         if let Some(on) = join.on {
-          frames.push((vec![on], cur_offset));
+          frame_li.push((vec![on], cur_offset));
         }
         crossed_join = true;
         cur = parent_id;
@@ -190,16 +190,16 @@ pub(super) fn collect_scan_context_pred(
   let top_offset = cur_offset;
   let scan_width = projection.len();
   let mut const_map: HashMap<usize, OwnedDatum> = HashMap::new();
-  let mut eq_pairs: Vec<(usize, usize)> = Vec::new();
+  let mut eq_pair_li: Vec<(usize, usize)> = Vec::new();
   let mut top_range_li: Vec<(usize, BinaryOp, OwnedDatum)> = Vec::new();
   let mut top_in_li: Vec<(usize, Vec<OwnedDatum>)> = Vec::new();
 
-  for (root_li, offset_at_node) in frames {
+  for (root_li, offset_at_node) in frame_li {
     let shift = top_offset.saturating_sub(offset_at_node);
     for expr in collect_conjunct_li(&plan.expr, &root_li) {
       if matches!(plan.expr.node(expr), Some(ExprNode::Or(..))) {
-        if let Some((slot_idx, vals)) = collect_single_col_or_eq(plan, expr, shift, slot) {
-          top_in_li.push((slot_idx, vals));
+        if let Some((slot_idx, val_li)) = collect_single_col_or_eq(plan, expr, shift, slot) {
+          top_in_li.push((slot_idx, val_li));
         }
         continue;
       }
@@ -214,7 +214,7 @@ pub(super) fn collect_scan_context_pred(
         let a = ls + shift;
         let b = rs + shift;
         if a != b {
-          eq_pairs.push((a, b));
+          eq_pair_li.push((a, b));
         }
         continue;
       }
@@ -252,7 +252,7 @@ pub(super) fn collect_scan_context_pred(
   let mut changed = true;
   while changed {
     changed = false;
-    for &(a, b) in &eq_pairs {
+    for &(a, b) in &eq_pair_li {
       if !const_map.contains_key(&a)
         && let Some(v) = const_map.get(&b).cloned()
       {
@@ -291,9 +291,9 @@ pub(super) fn collect_scan_context_pred(
     }
   }
   let mut in_eq_li = Vec::new();
-  for (s, vals) in top_in_li {
+  for (s, val_li) in top_in_li {
     if let Some(cid) = map_local(s) {
-      in_eq_li.push((cid, vals));
+      in_eq_li.push((cid, val_li));
     }
   }
 

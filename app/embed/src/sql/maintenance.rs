@@ -124,9 +124,9 @@ pub(super) fn parse_analyze_spec(text: &str) -> PgResult<Vec<AnalyzeSpec>> {
         "ANALYZE relation name is empty",
       ));
     };
-    let mut col_li = Vec::new();
-    if let Some(cols) = col_raw {
-      for col in util::split_top_level(cols, ',') {
+    let mut col_name_li = Vec::new();
+    if let Some(col_li) = col_raw {
+      for col in util::split_top_level(col_li, ',') {
         let col = col.trim();
         if col.is_empty() {
           continue;
@@ -137,10 +137,13 @@ pub(super) fn parse_analyze_spec(text: &str) -> PgResult<Vec<AnalyzeSpec>> {
             "ANALYZE column name is empty",
           ));
         };
-        col_li.push(name);
+        col_name_li.push(name);
       }
     }
-    out.push(AnalyzeSpec { part_li, col_li });
+    out.push(AnalyzeSpec {
+      part_li,
+      col_li: col_name_li,
+    });
   }
   Ok(out)
 }
@@ -153,13 +156,13 @@ pub(super) fn split_analyze_column_li(part: &str) -> PgResult<(&str, Option<&str
       b'"' => quoted = !quoted,
       b'(' if !quoted => {
         let tail = &part[idx + 1..];
-        let Some(cols) = tail.trim_end().strip_suffix(')') else {
+        let Some(col_li) = tail.trim_end().strip_suffix(')') else {
           return Err(pg_error(
             SQLSTATE_SYNTAX_ERROR,
             "ANALYZE column list is not closed",
           ));
         };
-        return Ok((part[..idx].trim(), Some(cols)));
+        return Ok((part[..idx].trim(), Some(col_li)));
       }
       _ => {}
     }

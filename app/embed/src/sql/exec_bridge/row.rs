@@ -108,7 +108,7 @@ pub(crate) fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
 }
 
 /// Encodes a single column value into memcomparable key bytes matching `col_ty`.
-pub(crate) fn encode_pk_col_bytes(
+pub(crate) fn encode_pk_col_byte_li(
   val: &OwnedDatum,
   col_ty: SqlType,
   out: &mut IndexKeyBuf,
@@ -171,7 +171,7 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
   let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
   for (&cid, &val) in pk_li.iter().zip(&val_li) {
     let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
-    encode_pk_col_bytes(val, col_ty, &mut buf)?;
+    encode_pk_col_byte_li(val, col_ty, &mut buf)?;
   }
   if buf.len() == size_of::<i64>() {
     buf.push(0xff);
@@ -208,7 +208,7 @@ pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
   }
   let col_ty = value.sql_type().unwrap_or(SqlType::Unknown);
   let mut buf = IndexKeyBuf::with_capacity(16);
-  if encode_pk_col_bytes(value, col_ty, &mut buf).is_some() {
+  if encode_pk_col_byte_li(value, col_ty, &mut buf).is_some() {
     if buf.len() == size_of::<i64>() {
       buf.push(0xff);
     }

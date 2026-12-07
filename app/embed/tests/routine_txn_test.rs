@@ -1,5 +1,7 @@
 //! Transaction-scoped visibility of `CREATE FUNCTION` / `CREATE PROCEDURE`.
 
+#![cfg(feature = "pg")]
+
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance};

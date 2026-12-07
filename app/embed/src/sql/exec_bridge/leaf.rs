@@ -96,7 +96,7 @@ pub(super) fn make_leaf_fn(
   };
 
   // Pre-collect partition child maps per scan node in this query.
-  let mut part_children_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
+  let mut part_child_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
   for node in plan_ref_scan.node_li.iter() {
     if let PlanNode::Scan(scan) = node
       && let Some(meta) = table_map.get(&scan.table_id)
@@ -119,7 +119,7 @@ pub(super) fn make_leaf_fn(
           child_li.push(child.meta.clone());
         }
       }
-      part_children_map.insert(meta.table_id, child_li);
+      part_child_map.insert(meta.table_id, child_li);
     }
   }
 
@@ -156,7 +156,7 @@ pub(super) fn make_leaf_fn(
             },
           })
         });
-        let child_meta_li = part_children_map.get(&scan.table_id);
+        let child_meta_li = part_child_map.get(&scan.table_id);
         let is_partitioned = child_meta_li.is_some();
         let scan_lock = plan
           .lock_li

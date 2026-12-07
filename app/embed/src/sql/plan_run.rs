@@ -3,7 +3,7 @@
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
-  pub(super) async fn run_plan(&mut self, args: PlanRunReq<'_>) -> PgResult<()> {
+  pub(super) async fn run_plan(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
     Box::pin(async move {
       let PlanRunReq {
         sql,
@@ -16,13 +16,13 @@ impl EmbedSqlSession {
         param_li,
         result_fmt_li,
         catalog,
-      } = args;
+      } = req;
       let stmt_kind = plan.stmt_kind();
       let (name_li, col_ty_li) = match (col_name_li, col_ty_li) {
-        (Some(names), Some(tys)) => ((*names).clone(), (*tys).clone()),
+        (Some(name_li), Some(ty_li)) => ((*name_li).clone(), (*ty_li).clone()),
         _ => {
           let output_li = plan.output_li();
-          let names = output_li
+          let name_li = output_li
             .iter()
             .map(|out| {
               plan
@@ -31,8 +31,8 @@ impl EmbedSqlSession {
                 .map_or_else(String::new, |name| name.as_str().to_owned())
             })
             .collect();
-          let tys = output_li.iter().map(|out| out.sql_type).collect();
-          (names, tys)
+          let ty_li = output_li.iter().map(|out| out.sql_type).collect();
+          (name_li, ty_li)
         }
       };
       let out_col_cnt = col_ty_li.len();

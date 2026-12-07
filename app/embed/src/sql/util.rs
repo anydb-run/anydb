@@ -75,11 +75,11 @@ pub(crate) fn unquote(value: &str) -> &str {
 
 /// Parses a `$tag$` dollar-quote delimiter at the start of `s`, returning its byte length.
 pub(crate) fn parse_dollar_tag(s: &str) -> Option<usize> {
-  let bytes = s.as_bytes();
-  if bytes.first() != Some(&b'$') {
+  let byte_li = s.as_bytes();
+  if byte_li.first() != Some(&b'$') {
     return None;
   }
-  for (idx, b) in bytes.iter().enumerate().skip(1) {
+  for (idx, b) in byte_li.iter().enumerate().skip(1) {
     if *b == b'$' {
       return Some(idx + 1);
     }
@@ -93,28 +93,28 @@ pub(crate) fn parse_dollar_tag(s: &str) -> Option<usize> {
 /// Checks whether `text` begins with the sequence of ASCII keywords `kw_li`,
 /// allowing arbitrary whitespace and SQL comments between tokens.
 pub(crate) fn has_kw_prefix(text: &str, kw_li: &[&str]) -> bool {
-  let bytes = text.as_bytes();
+  let byte_li = text.as_bytes();
   let mut idx = 0;
   for (pos, kw) in kw_li.iter().enumerate() {
     loop {
-      while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+      while idx < byte_li.len() && byte_li[idx].is_ascii_whitespace() {
         idx += 1;
       }
-      if bytes.get(idx) == Some(&b'-') && bytes.get(idx + 1) == Some(&b'-') {
+      if byte_li.get(idx) == Some(&b'-') && byte_li.get(idx + 1) == Some(&b'-') {
         idx += 2;
-        while idx < bytes.len() && bytes[idx] != b'\n' {
+        while idx < byte_li.len() && byte_li[idx] != b'\n' {
           idx += 1;
         }
         continue;
       }
-      if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'*') {
+      if byte_li.get(idx) == Some(&b'/') && byte_li.get(idx + 1) == Some(&b'*') {
         idx += 2;
         let mut depth = 1_u32;
-        while idx < bytes.len() && depth > 0 {
-          if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+        while idx < byte_li.len() && depth > 0 {
+          if byte_li[idx] == b'/' && byte_li.get(idx + 1) == Some(&b'*') {
             depth = depth.saturating_add(1);
             idx += 2;
-          } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+          } else if byte_li[idx] == b'*' && byte_li.get(idx + 1) == Some(&b'/') {
             depth -= 1;
             idx += 2;
           } else {
@@ -126,14 +126,14 @@ pub(crate) fn has_kw_prefix(text: &str, kw_li: &[&str]) -> bool {
       break;
     }
     let start = idx;
-    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+    while idx < byte_li.len() && (byte_li[idx].is_ascii_alphanumeric() || byte_li[idx] == b'_') {
       idx += 1;
     }
     if !text[start..idx].eq_ignore_ascii_case(kw) {
       return false;
     }
     if pos + 1 == kw_li.len() {
-      return bytes
+      return byte_li
         .get(idx)
         .is_none_or(|b| b.is_ascii_whitespace() || matches!(*b, b'(' | b'$' | b';'));
     }

@@ -28,9 +28,9 @@ pub(crate) struct DmlSecondaryIndex {
   pub stop: Vec<u8>,
 }
 
-pub(super) fn prefix_next(bytes: &[u8]) -> Option<Vec<u8>> {
-  let pos = bytes.iter().rposition(|&b| b < 0xff)?;
-  let mut out = bytes[..=pos].to_vec();
+pub(super) fn prefix_next(byte_li: &[u8]) -> Option<Vec<u8>> {
+  let pos = byte_li.iter().rposition(|&b| b < 0xff)?;
+  let mut out = byte_li[..=pos].to_vec();
   out[pos] = out[pos].saturating_add(1);
   Some(out)
 }
@@ -236,7 +236,7 @@ pub(super) fn resolve_scan_order_limit(
 pub(super) struct CompositeBound {
   pub(super) eq_prefix_len: usize,
   pub(super) has_range: bool,
-  pub(super) all_bounds_exact: bool,
+  pub(super) every_bound_exact: bool,
   pub(super) upper_only_nullable: bool,
   pub(super) start: Option<Vec<u8>>,
   pub(super) stop: Option<Vec<u8>>,
@@ -252,16 +252,16 @@ pub(super) fn build_composite_key_bound(
 ) -> CompositeBound {
   let mut prefix = IndexKeyBuf::from_slice(base_prefix);
   let mut eq_prefix_len = 0usize;
-  let mut all_bounds_exact = true;
+  let mut every_bound_exact = true;
   for &cid in key_col_li {
     let Some((_, val)) = pred_ctx.eq_li.iter().find(|(c, _)| *c == cid) else {
       break;
     };
     let col_ty = meta.column(cid).map_or(SqlType::Unknown, |c| c.pg_type);
-    if encode_pk_col_bytes(val, col_ty, &mut prefix).is_some() {
+    if encode_pk_col_byte_li(val, col_ty, &mut prefix).is_some() {
       eq_prefix_len += 1;
     } else {
-      all_bounds_exact = false;
+      every_bound_exact = false;
       break;
     }
   }
@@ -277,7 +277,7 @@ pub(super) fn build_composite_key_bound(
     return CompositeBound {
       eq_prefix_len,
       has_range: false,
-      all_bounds_exact,
+      every_bound_exact,
       upper_only_nullable: false,
       start,
       stop,
@@ -296,12 +296,12 @@ pub(super) fn build_composite_key_bound(
       continue;
     }
     if !index_key_order_preserving(next_ty) {
-      all_bounds_exact = false;
+      every_bound_exact = false;
       continue;
     }
     let mut col_buf = prefix.clone();
-    if encode_pk_col_bytes(val, next_ty, &mut col_buf).is_none() {
-      all_bounds_exact = false;
+    if encode_pk_col_byte_li(val, next_ty, &mut col_buf).is_none() {
+      every_bound_exact = false;
       continue;
     }
     has_range = true;
@@ -318,7 +318,7 @@ pub(super) fn build_composite_key_bound(
             local_start = Some(b);
           }
         } else {
-          all_bounds_exact = false;
+          every_bound_exact = false;
         }
       }
       BinaryOp::Lt => {
@@ -333,7 +333,7 @@ pub(super) fn build_composite_key_bound(
             local_stop = Some(b);
           }
         } else {
-          all_bounds_exact = false;
+          every_bound_exact = false;
         }
       }
       _ => {}
@@ -345,9 +345,9 @@ pub(super) fn build_composite_key_bound(
     let last_col = eq_prefix_len + 1 == key_col_li.len();
     for val in val_li {
       let mut k = prefix.clone();
-      if encode_pk_col_bytes(val, next_ty, &mut k).is_none() {
+      if encode_pk_col_byte_li(val, next_ty, &mut k).is_none() {
         multi_li.clear();
-        all_bounds_exact = false;
+        every_bound_exact = false;
         break;
       }
       let start_b = k.to_vec();
@@ -389,7 +389,7 @@ pub(super) fn build_composite_key_bound(
   CompositeBound {
     eq_prefix_len,
     has_range,
-    all_bounds_exact,
+    every_bound_exact,
     upper_only_nullable,
     start,
     stop,
@@ -458,7 +458,7 @@ pub(super) fn extract_single_pk_bound(
     return CompositeBound {
       eq_prefix_len: 0,
       has_range: false,
-      all_bounds_exact: false,
+      every_bound_exact: false,
       upper_only_nullable: false,
       start: None,
       stop: None,
@@ -475,7 +475,7 @@ pub(super) fn extract_single_pk_bound(
   );
   let mut start: Option<Vec<u8>> = None;
   let mut stop: Option<Vec<u8>> = None;
-  let mut all_bounds_exact = true;
+  let mut every_bound_exact = true;
   let mut has_range = false;
   let mut eq_prefix_len = 0usize;
 
@@ -507,7 +507,7 @@ pub(super) fn extract_single_pk_bound(
               start = Some(bound);
             }
           } else {
-            all_bounds_exact = false;
+            every_bound_exact = false;
           }
         }
         BinaryOp::Lt => {
@@ -523,10 +523,10 @@ pub(super) fn extract_single_pk_bound(
               stop = Some(bound);
             }
           } else {
-            all_bounds_exact = false;
+            every_bound_exact = false;
           }
         }
-        _ => all_bounds_exact = false,
+        _ => every_bound_exact = false,
       }
       continue;
     }
@@ -542,11 +542,11 @@ pub(super) fn extract_single_pk_bound(
         start = Some(bound);
       }
       if *op == BinaryOp::Gt {
-        all_bounds_exact = false;
+        every_bound_exact = false;
       }
       continue;
     }
-    all_bounds_exact = false;
+    every_bound_exact = false;
   }
   let mut range_li: TableRangeLi = Vec::new();
   if eq_prefix_len == 0
@@ -566,7 +566,7 @@ pub(super) fn extract_single_pk_bound(
   CompositeBound {
     eq_prefix_len,
     has_range,
-    all_bounds_exact,
+    every_bound_exact,
     upper_only_nullable: false,
     start,
     stop,
@@ -610,10 +610,10 @@ pub(super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) -> RangeLimi
   {
     bound.range_li = range_li;
     bound.has_range = true;
-    bound.all_bounds_exact = false;
+    bound.every_bound_exact = false;
   }
   let covered_len = (bound.eq_prefix_len + usize::from(bound.has_range)).min(pk_key_li.len());
-  let all_exact = bound.all_bounds_exact
+  let all_exact = bound.every_bound_exact
     && conjuncts_all_covered_by_key(ctx, pk_key_li, covered_len, !bound.range_li.is_empty());
   let (reverse, limit_opt, matches_sort) =
     if !ctx.pred_ctx.crossed_join && bound.range_li.len() <= 1 {
@@ -648,7 +648,7 @@ pub(super) fn build_index_lookup_hint(
   );
   let covered_len =
     (bound.eq_prefix_len + usize::from(bound.has_range)).min(index.key_col_li.len());
-  let all_exact = bound.all_bounds_exact
+  let all_exact = bound.every_bound_exact
     && !bound.upper_only_nullable
     && bound.range_li.is_empty()
     && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
@@ -714,7 +714,7 @@ pub(super) fn select_best_secondary_index(
     }
     let covered_len =
       (bound.eq_prefix_len + usize::from(bound.has_range)).min(index.key_col_li.len());
-    let all_exact = bound.all_bounds_exact
+    let all_exact = bound.every_bound_exact
       && !bound.upper_only_nullable
       && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
     let pick = SecondaryIndexPick {

@@ -309,7 +309,7 @@ pub(super) fn build_sql_udf_plugin_def(
           row_li
             .drain(..)
             .next()
-            .and_then(|mut cols| cols.drain(..).next())
+            .and_then(|mut col_li| col_li.drain(..).next())
             .unwrap_or(OwnedDatum::Null),
         )
       }),

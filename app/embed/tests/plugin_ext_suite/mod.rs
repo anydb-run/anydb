@@ -1,5 +1,7 @@
 //! Native C-ABI extension fixture cases.
 
+#![cfg(feature = "pg_abi")]
+
 use super::*;
 
 #[cfg(feature = "pg_abi")]

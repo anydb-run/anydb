@@ -16,16 +16,16 @@ impl PlSessionHost {
     }
     self.sql_call_depth = self.sql_call_depth.saturating_add(1);
     let res = (|| {
-      let mut last_rows = Vec::new();
+      let mut last_row_li = Vec::new();
       for stmt in split_sql_stmt_li(body) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {
           continue;
         }
         let outcome = self.execute_sql(trimmed, arg_li)?;
-        last_rows = outcome.row_li;
+        last_row_li = outcome.row_li;
       }
-      Ok(last_rows)
+      Ok(last_row_li)
     })();
     self.sql_call_depth = self.sql_call_depth.saturating_sub(1);
     res

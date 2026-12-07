@@ -4,8 +4,6 @@ use super::*;
 
 type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
 
-/// Applies replicated changes from a remote publisher straight into local
-/// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
 /// Storage binding of one inbound replication sink.
 pub struct InboundSinkStorage {
   /// Local cluster handle used for mock transactions.
@@ -16,6 +14,8 @@ pub struct InboundSinkStorage {
   pub keyspace: KeyspaceCodec,
 }
 
+/// Applies replicated changes from a remote publisher straight into local
+/// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
 pub struct EmbedInboundSink {
   cluster: MockCluster,
   real_client: Option<TiKvClient>,

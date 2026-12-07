@@ -88,10 +88,6 @@ pub const PUBLIC_SCHEMA_ID: u64 = 1;
 /// Default schema identifier used by embedded DDL.
 pub const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
 
-/// Name index that maps the login namespace onto numeric identifiers.
-///
-/// The catalog keys tenants and databases by id, while a login names them. The
-/// directory is the single mutable name table of one core.
 /// Registered view or materialized view inside one database.
 #[derive(Debug, Clone)]
 pub struct ViewEntry {
@@ -165,6 +161,10 @@ type TableIdKey = (TenantId, DatabaseId, TableId);
 /// Schema plus unqualified name of one table.
 type TableName = (SchemaId, LocalHipStr<'static>);
 
+/// Name index that maps the login namespace onto numeric identifiers.
+///
+/// The catalog keys tenants and databases by id, while a login names them. The
+/// directory is the single mutable name table of one core.
 #[derive(Debug, Default)]
 pub struct CatalogDirectory {
   tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,

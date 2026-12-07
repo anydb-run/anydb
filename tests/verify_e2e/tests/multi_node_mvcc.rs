@@ -2,8 +2,11 @@
 
 mod support;
 
+use std::time::Duration;
+
 use anydb::QueryOutcome;
-use anydb_verify_e2e::{TestResult, mock_runtime};
+use anydb_verify_e2e::{TestResult, VerifyError, mock_runtime};
+use hio::{join, time::sleep};
 use support::{NodeSet, exec, on_test_stack, scalar};
 
 /// Renders every cell of the first row.
@@ -153,6 +156,64 @@ fn for_update_nowait_conflicts_and_wakes_after_the_owner_commits() -> TestResult
       .await?;
       assert_eq!(first_row_text(&woken), vec![String::from("1")]);
       exec(&mut waiter, "COMMIT").await?;
+      Ok(())
+    }))
+  })
+}
+
+#[test]
+fn for_update_blocks_across_nodes_until_the_owner_commits() -> TestResult {
+  on_test_stack(|| {
+    let rt = mock_runtime()?;
+    rt.block_on(Box::pin(async {
+      let set = NodeSet::new(2).await?;
+      let mut owner = set.session(0);
+      let mut waiter = set.session(1);
+      exec(
+        &mut owner,
+        "CREATE TABLE blocking_jobs (id int8 PRIMARY KEY, state text)",
+      )
+      .await?;
+      exec(&mut owner, "INSERT INTO blocking_jobs VALUES (1, 'ready')").await?;
+      set.reload_all().await?;
+
+      exec(&mut owner, "BEGIN").await?;
+      exec(
+        &mut owner,
+        "SELECT id FROM blocking_jobs WHERE id = 1 FOR UPDATE",
+      )
+      .await?;
+      exec(&mut waiter, "BEGIN").await?;
+
+      // The waiter has no NOWAIT clause, so it must park on the owner's row
+      // lock across nodes until the owner writes and commits the fresh value.
+      let release = async {
+        sleep(Duration::from_millis(10)).await;
+        exec(
+          &mut owner,
+          "UPDATE blocking_jobs SET state = 'done' WHERE id = 1",
+        )
+        .await?;
+        exec(&mut owner, "COMMIT").await?;
+        Ok::<(), VerifyError>(())
+      };
+      let acquire = async {
+        let woken = exec(
+          &mut waiter,
+          "SELECT id, state FROM blocking_jobs WHERE id = 1 FOR UPDATE",
+        )
+        .await?;
+        assert_eq!(
+          first_row_text(&woken),
+          vec![String::from("1"), String::from("done")],
+          "the woken waiter must observe the owner's committed row"
+        );
+        exec(&mut waiter, "COMMIT").await?;
+        Ok::<(), VerifyError>(())
+      };
+      let (release_res, acquire_res) = join(release, acquire).await;
+      release_res?;
+      acquire_res?;
       Ok(())
     }))
   })

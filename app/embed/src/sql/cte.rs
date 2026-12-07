@@ -41,7 +41,7 @@ impl EmbedSqlSession {
       self.txn = Some(Rc::new(Mutex::new(txn)));
       self.txn_state = TransactionStatus::InTransaction;
     }
-    let result = Box::pin(self.run_cte_dml_phases(
+    let result = Box::pin(self.run_cte_dml_phase_li(
       &parsed,
       CteDmlReq {
         text,
@@ -134,7 +134,7 @@ impl EmbedSqlSession {
       };
       let entry = self.bind_cached(catalog, &standalone)?;
       merge_param_oid_into(&mut inferred, &entry.inferred_param_li);
-      let def = cte_types_def(cte.name.as_str(), &entry.col_name_li, &entry.col_ty_li);
+      let def = cte_type_def(cte.name.as_str(), &entry.col_name_li, &entry.col_ty_li);
       def_li.push(def.clone());
       replacement_li.push((cte.span.start() as usize, cte.span.end() as usize, def));
     }
@@ -150,7 +150,7 @@ impl EmbedSqlSession {
   }
 
   /// Runs the two phases of [`Self::exec_cte_dml`] inside one transaction.
-  pub(super) async fn run_cte_dml_phases(
+  pub(super) async fn run_cte_dml_phase_li(
     &mut self,
     parsed: &Parsed<'_>,
     req: CteDmlReq<'_>,
@@ -390,7 +390,7 @@ pub(super) fn cte_values_def(name: &str, out: CteOutput<'_>) -> String {
 }
 
 /// Builds `name (cols) AS (SELECT NULL::type ... WHERE false)` for type probing.
-pub(super) fn cte_types_def(name: &str, col_name_li: &[String], col_ty_li: &[SqlType]) -> String {
+pub(super) fn cte_type_def(name: &str, col_name_li: &[String], col_ty_li: &[SqlType]) -> String {
   let mut def = String::with_capacity(48 + col_ty_li.len() * 12);
   def.push_str(name);
   if !col_name_li.is_empty() {

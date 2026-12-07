@@ -203,7 +203,6 @@ pub(crate) fn datum_to_i64(datum: &OwnedDatum) -> Option<i64> {
   }
 }
 
-/// Renders a row image as a single typed `SELECT ...` projection (`WITH new AS (...)`).
 /// Whether `text` contains `word` as a whole identifier, case-insensitively.
 pub(crate) fn word_in_text(text: &str, word: &str) -> bool {
   if word.is_empty() {
@@ -226,6 +225,7 @@ pub(crate) fn word_in_text(text: &str, word: &str) -> bool {
   false
 }
 
+/// Renders a row image as a single typed `SELECT ...` projection (`WITH new AS (...)`).
 pub(crate) fn select_row_sql(meta: &TableMeta, img: &RowImage) -> String {
   let mut part_li = Vec::new();
   for (idx, col) in meta.column_li.iter().enumerate() {

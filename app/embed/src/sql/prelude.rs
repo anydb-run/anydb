@@ -7,7 +7,7 @@ pub(super) use super::{
     command_tag, datum_text, encode_row_cell_into, expand_format_code_li, resolve_col_fmt_li,
     u64_text, value_type,
   },
-  params::merge_param_oid_li,
+  param::merge_param_oid_li,
   text::{
     clean_ident, command_starts, contains_ci, eq_kw, extract_snapshot_name, failed_txn_diag,
     find_keyword, ident_after, is_ddl_keyword, is_plpgsql_routine, is_query_or_dml_plan,

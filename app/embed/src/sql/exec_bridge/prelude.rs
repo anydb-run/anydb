@@ -27,7 +27,7 @@ pub(super) use super::{
     is_plain_btree_index, select_best_secondary_index,
   },
   row::{
-    encode_pk_col_bytes, encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col,
+    encode_pk_col_byte_li, encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col,
     handle_of, pk_col_li, table_meta_for,
   },
   srf::{

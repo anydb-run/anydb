@@ -125,6 +125,17 @@ impl EmbedSqlSession {
     engine.mark_session(session_pid, "idle", "");
   }
 
+  /// Persists one transaction and, once durable, registers its staged routines.
+  pub(super) async fn commit_txn(
+    &mut self,
+    txn_rc: Rc<Mutex<SqlTxn>>,
+    budget: TimeoutBudget,
+  ) -> PgResult<TxnOutcome> {
+    let outcome = self.commit_txn_durable(txn_rc, budget).await?;
+    self.flush_pending_routine_li(budget).await?;
+    Ok(outcome)
+  }
+
   /// Commits one transaction while publishing its GIN in-flight window.
   ///
   /// The registration is armed before `commit().await` and outlives the KV
@@ -133,7 +144,7 @@ impl EmbedSqlSession {
   /// so such a reader can evaluate residual predicates against the durable row
   /// set, and the registration is released only after the staged mutations
   /// reach `gin_map`.
-  pub(super) async fn commit_txn(
+  async fn commit_txn_durable(
     &mut self,
     txn_rc: Rc<Mutex<SqlTxn>>,
     budget: TimeoutBudget,
@@ -178,7 +189,6 @@ impl EmbedSqlSession {
       yield_now().await;
     }
     Box::pin(self.gin_commit(guard, outcome.commit_ts, budget)).await;
-    self.flush_pending_routine_li(budget).await?;
     Ok(outcome)
   }
 
@@ -195,13 +205,16 @@ impl EmbedSqlSession {
 
   /// Persists and registers every routine staged by the committing transaction.
   pub(super) async fn flush_pending_routine_li(&mut self, budget: TimeoutBudget) -> PgResult<()> {
-    if self.pending_routine_li.is_empty() {
-      self.routine_savepoint_li.clear();
+    // Detach the whole batch before awaiting so no routine can survive an
+    // error and remain stranded after the transaction returns to `Idle`.
+    let item_li = take(&mut self.pending_routine_li);
+    self.routine_savepoint_li.clear();
+    if item_li.is_empty() {
       return Ok(());
     }
-    let pending_li = take(&mut self.pending_routine_li);
-    self.routine_savepoint_li.clear();
-    for item in pending_li {
+    let mut registered = false;
+    let mut result = Ok(());
+    for item in item_li {
       // A function persisted by another node keeps its catalog identity so
       // `OR REPLACE` updates that row instead of allocating a duplicate.
       if let Some(object_id) = item.live_object_id {
@@ -213,17 +226,30 @@ impl EmbedSqlSession {
           object_id,
         );
       }
-      ddl::persist_routine_obj(&self.engine, &self.auth, &item.sig_text, &item.text, budget)
-        .await?;
-      self
-        .engine
-        .tier2
-        .register_function_sig(self.auth.tenant_id, self.auth.db_id, &item.text, true)
-        .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
+      if let Err(err) =
+        ddl::persist_routine_obj(&self.engine, &self.auth, &item.sig_text, &item.text, budget).await
+      {
+        result = Err(err);
+        break;
+      }
+      // The catalog row is durable now, so the epoch must advance even if a
+      // later routine in this batch fails to register.
+      registered = true;
+      if let Err(err) = self.engine.tier2.register_function_sig(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        &item.text,
+        true,
+      ) {
+        result = Err(pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err));
+        break;
+      }
     }
-    self.engine.bump_catalog_epoch();
-    self.cached_catalog = None;
-    Ok(())
+    if registered {
+      self.engine.bump_catalog_epoch();
+      self.cached_catalog = None;
+    }
+    result
   }
 
   /// Drops routine definitions staged by a rolled-back transaction.
@@ -466,18 +492,22 @@ impl EmbedSqlSession {
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
     }
-    if let Some(txn_rc) = self.txn.take()
-      && let Err(err) = self.commit_txn(txn_rc, budget).await
-    {
-      self.release_xact_advisory().await;
-      self.gin_discard();
-      self.clear_pending_routine();
-      self.notify_buf.rollback();
-      self.restore_local_guc();
-      self.finish_plugin_txn(false, budget).await;
-      self.txn_read_only = false;
-      self.txn_state = TransactionStatus::Idle;
-      return Err(err);
+    let mut routine_err = None;
+    if let Some(txn_rc) = self.txn.take() {
+      if let Err(err) = self.commit_txn_durable(txn_rc, budget).await {
+        self.release_xact_advisory().await;
+        self.gin_discard();
+        self.clear_pending_routine();
+        self.notify_buf.rollback();
+        self.restore_local_guc();
+        self.finish_plugin_txn(false, budget).await;
+        self.txn_read_only = false;
+        self.txn_state = TransactionStatus::Idle;
+        return Err(err);
+      }
+      // The storage commit is durable: a routine registration failure must
+      // not roll back the transaction nor discard committed session state.
+      routine_err = self.flush_pending_routine_li(budget).await.err();
     }
     // The commit is durable before the transaction-level locks disappear, so
     // a waiter that acquires them observes this transaction's writes.
@@ -494,7 +524,10 @@ impl EmbedSqlSession {
     );
     self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("COMMIT");
-    Ok(())
+    match routine_err {
+      Some(err) => Err(err),
+      None => Ok(()),
+    }
   }
 
   pub(super) async fn exec_rollback(&mut self) -> PgResult<()> {
