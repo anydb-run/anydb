@@ -236,7 +236,7 @@ fn labelled_loop_honours_continue_and_exit() {
 
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false, false)
     .expect("counter declaration succeeds");
   assert_eq!(
     block_on(vm.run(&body)).expect("loop terminates"),
@@ -302,7 +302,7 @@ fn while_loop_observes_three_valued_condition() {
 
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("i", VarValue::Scalar(OwnedDatum::Int8(0)), false)
+    .declare("i", VarValue::Scalar(OwnedDatum::Int8(0)), false, false)
     .expect("counter declaration succeeds");
   block_on(vm.run(&body)).expect("while loop terminates");
   assert_eq!(
@@ -349,8 +349,10 @@ fn exception_handler_sees_block_variable_and_rolls_back() {
     label: None,
     decl_li: vec![anydb_sql_vm::DeclareStmt {
       name: "v".into(),
+      kind: anydb_sql_vm::VarKind::Scalar,
       value: Some(int(7)),
       constant: false,
+      not_null: false,
     }],
     body_li: vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
       Diagnostic::new("22012", "division by zero"),
@@ -507,10 +509,10 @@ fn cursor_fetch_updates_found_and_target() {
 
   let mut vm = RoutineVm::new(host);
   vm.scope_mut()
-    .declare("a", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("a", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   vm.scope_mut()
-    .declare("b", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("b", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   block_on(vm.run(&body)).expect("cursor lifecycle succeeds");
   // `Execute` updates FOUND from the affected row count (the two bound args).
@@ -544,7 +546,7 @@ fn cursor_error_is_reported_and_open_cursor_is_released_on_error() {
   let host = DemoHost::with_row_li(vec![vec![OwnedDatum::Int8(1), OwnedDatum::Int8(2)]]);
   let mut vm = RoutineVm::new(host);
   vm.scope_mut()
-    .declare("only", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("only", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   assert_eq!(
     block_on(vm.run(&body)),
@@ -578,7 +580,7 @@ fn for_loop_handles_i64_max_without_false_overflow() {
   )]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false, false)
     .expect("counter declaration succeeds");
   block_on(vm.run(&body)).expect("boundary loop terminates");
   assert_eq!(
@@ -621,10 +623,10 @@ fn null_propagation_and_short_circuit_avoid_division_by_zero() {
   ]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("x", VarValue::Scalar(OwnedDatum::Int8(0)), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(0)), false, false)
     .expect("x declaration succeeds");
   vm.scope_mut()
-    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false)
+    .declare("n", VarValue::Scalar(OwnedDatum::Int8(0)), false, false)
     .expect("n declaration succeeds");
   block_on(vm.run(&body)).expect("guard prevents division by zero");
   assert_eq!(vm.host().count("guarded"), 0);
@@ -648,7 +650,7 @@ fn mixed_width_integer_arithmetic_promotes_the_narrow_operand() {
   )]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("s", VarValue::Scalar(OwnedDatum::Int4(0)), false)
+    .declare("s", VarValue::Scalar(OwnedDatum::Int4(0)), false, false)
     .expect("s declaration succeeds");
   block_on(vm.run(&body)).expect("mixed width arithmetic succeeds");
   assert_eq!(
@@ -713,7 +715,7 @@ fn execute_into_without_a_row_assigns_null() {
   }))]);
   let mut vm = RoutineVm::new(DemoHost::default());
   vm.scope_mut()
-    .declare("v", VarValue::Scalar(OwnedDatum::Int8(5)), false)
+    .declare("v", VarValue::Scalar(OwnedDatum::Int8(5)), false, false)
     .expect("target declaration succeeds");
   block_on(vm.run(&body)).expect("empty SELECT INTO succeeds");
   assert_eq!(

@@ -12,12 +12,12 @@ use anydb_base::{LockStrength, LockWait};
 use anydb_parser::{
   Alias, AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, ConflictAction,
   ConflictTarget, Constraint, CreateObject, Distinct, DropBehavior, DropKind, DropStmt, Expr,
-  ExprAstId, FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind, FunctionArg,
-  GroupingSet, IndexElem, InsertSource, Join, JoinKind, Limit, Literal, MergeAction, MergeMatch,
-  MergeSource, MergeStmt, Node, NodeId, NodeList, NullOrder, OrderByItem, SelectCore, SelectStmt,
-  SetExpr, SetOp, SortDir, Stmt, StmtId, StrKind, TableConstraint, TenantAction, TriggerTiming,
-  TruncateStmt, TypeName, UnaryOp, WindowDef, parse,
+  ExprAstId, FrameBound, FrameClause, FromItem, FromKind, FunctionArg, GroupingSet, IndexElem,
+  InsertSource, Join, Limit, Literal, MergeAction, MergeSource, MergeStmt, Node, NodeId, NodeList,
+  OrderByItem, SelectCore, SelectStmt, SetExpr, SetOp, Stmt, StmtId, StrKind, TableConstraint,
+  TenantAction, TriggerTiming, TruncateStmt, TypeName, UnaryOp, WindowDef, parse,
 };
+use anydb_sql_ir::{FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, SortDir};
 
 use crate::{
   Error, Result,
@@ -50,10 +50,10 @@ static BUILTIN_FUNC: phf::Set<&'static str> = phf::phf_set! {
 };
 
 /// Deparses one expression into fresh SQL text.
-pub fn deparse_expr(arena: &anydb_parser::AstArena, id: ExprAstId) -> String {
+pub fn deparse_expr(arena: &anydb_parser::AstArena, id: ExprAstId) -> Result<String> {
   let mut out = SqlWriter::new();
   write_expr(arena, id, &mut out);
-  out.finish()
+  Ok(out.finish())
 }
 
 /// Deparses one statement into fresh SQL text.
@@ -76,14 +76,14 @@ pub fn deparse_sql(sql: &str) -> Result<String> {
 pub fn deparse_expr_sql(sql: &str) -> Result<String> {
   let (arena, expr) =
     anydb_parser::parse_expression(sql).map_err(|err| Error::Parse(err.to_string()))?;
-  Ok(deparse_expr(&arena, expr))
+  deparse_expr(&arena, expr)
 }
 
 /// Deparses one `SELECT` node.
-pub fn deparse_select(arena: &anydb_parser::AstArena, select: &SelectStmt) -> String {
+pub fn deparse_select(arena: &anydb_parser::AstArena, select: &SelectStmt) -> Result<String> {
   let mut out = SqlWriter::with_capacity(128);
   write_select(arena, select, &mut out);
-  out.finish()
+  Ok(out.finish())
 }
 
 // --- expressions -----------------------------------------------------------

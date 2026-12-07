@@ -9,12 +9,13 @@ use super::{
 use crate::{
   Error, Result,
   diagnostic::{Diagnostic, SqlState},
-  expr::{RoutineExpr, as_i64},
+  expr::{RoutineExpr, as_i64, one_based_index},
   host::{RoutineCursorSpi, RoutineHostSpi},
-  scope::{RoutinePlace, VarValue},
+  scope::{RecordValue, RoutinePlace, VarValue},
   stmt::{
     DeclareStmt, DiagField, ExecuteStmt, FetchCursorStmt, ForStmt, GetDiagStmt, IfBranch,
-    OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, RoutineBlock, RoutineStmt, SqlSource,
+    OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, RoutineBlock, RoutineStmt,
+    SqlSource, VarKind,
   },
 };
 
@@ -90,13 +91,31 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
   }
 
   async fn exec_decl(&mut self, decl: &DeclareStmt) -> Result<()> {
-    let value = match &decl.value {
-      Some(expr) => VarValue::Scalar(self.eval_value(expr).await?),
-      None => VarValue::Scalar(OwnedDatum::Null),
+    let value = match &decl.kind {
+      VarKind::Scalar => match &decl.value {
+        Some(expr) => VarValue::Scalar(self.eval_value(expr).await?),
+        None => VarValue::Scalar(OwnedDatum::Null),
+      },
+      VarKind::Record { field_li } => {
+        if decl.value.is_some() {
+          return Err(Error::TypeMismatch);
+        }
+        VarValue::Record(RecordValue::all_null(field_li.clone()))
+      }
+      VarKind::Array => {
+        let value = match &decl.value {
+          Some(expr) => self.eval_value(expr).await?,
+          None => OwnedDatum::Null,
+        };
+        match value {
+          OwnedDatum::Null => VarValue::Array(Vec::new()),
+          _ => return Err(Error::TypeMismatch),
+        }
+      }
     };
     self
       .scope
-      .declare(decl.name.clone(), value, decl.constant)
+      .declare(decl.name.clone(), value, decl.constant, decl.not_null)
       .map(|_| ())
   }
 
@@ -154,9 +173,12 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         };
         Ok(Step::Flow(Flow::Return(value)))
       }
-      RoutineStmt::ReturnNext(expr) => {
-        let value = self.eval_value(expr).await?;
-        self.output_row_li.push(vec![value]);
+      RoutineStmt::ReturnNext(row) => {
+        let mut field_li = Vec::with_capacity(row.field_li.len());
+        for expr in &row.field_li {
+          field_li.push(self.eval_value(expr).await?);
+        }
+        self.output_row_li.push(field_li);
         Ok(Step::Normal)
       }
       RoutineStmt::ReturnQuery(query) => {
@@ -238,9 +260,19 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     }
     let mut cursor = self.host.open_cursor(sql.as_str(), &arg_li).await?;
     let row = cursor.next_row().await;
+    // PostgreSQL raises `TOO_MANY_ROWS` as soon as a second row exists, whether
+    // or not the statement is `STRICT`.
+    let extra = match &row {
+      Ok(Some(_)) => cursor.next_row().await,
+      _ => Ok(None),
+    };
     let closed = self.host.close_cursor(cursor).await;
     let row = row?;
+    let extra = extra?;
     closed?;
+    if extra.is_some() {
+      return Err(Error::TooManyRows);
+    }
     match row {
       Some(row) => {
         if row.len() != execute.into_li.len() {
@@ -287,21 +319,30 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         let RoutinePlace::Variable(name) = base.as_ref() else {
           return Err(Error::BadPlace);
         };
-        let position = field
-          .parse::<usize>()
-          .ok()
-          .and_then(|pos| pos.checked_sub(1))
-          .ok_or(Error::BadPlace)?;
-        self.assign_element(name, position, value)
+        self.assign_field(name, field, value)
       }
       RoutinePlace::Index { base, index } => {
         let RoutinePlace::Variable(name) = base.as_ref() else {
           return Err(Error::BadPlace);
         };
         let position = as_i64(&self.eval_value(index).await?)?;
-        let position = usize::try_from(position).map_err(|_| Error::BadPlace)?;
+        let position = one_based_index(position)?;
         self.assign_element(name, position, value)
       }
+    }
+  }
+
+  fn assign_field(&mut self, name: &str, field: &str, value: OwnedDatum) -> Result<()> {
+    self.scope.check_assignable(name)?;
+    let Some(slot) = self.scope.lookup_mut(name) else {
+      return Err(Error::UndefinedVar(LocalHipStr::from(name.to_owned())));
+    };
+    match &mut slot.value {
+      VarValue::Record(record) => {
+        *record.field_mut(field).ok_or(Error::BadPlace)? = value;
+        Ok(())
+      }
+      VarValue::Scalar(_) | VarValue::Array(_) => Err(Error::NotScalar),
     }
   }
 
@@ -311,7 +352,11 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       return Err(Error::UndefinedVar(LocalHipStr::from(name.to_owned())));
     };
     match &mut slot.value {
-      VarValue::Record(item_li) | VarValue::Array(item_li) => {
+      VarValue::Record(record) => {
+        *record.item_li.get_mut(position).ok_or(Error::BadPlace)? = value;
+        Ok(())
+      }
+      VarValue::Array(item_li) => {
         *item_li.get_mut(position).ok_or(Error::BadPlace)? = value;
         Ok(())
       }
@@ -360,7 +405,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
   }
 
   async fn exec_raise<'a>(&mut self, raise: &RaiseStmt) -> Result<Step<'a>> {
-    let diagnostic = if let Some(condition) = &raise.condition {
+    let mut diagnostic = if let Some(condition) = &raise.condition {
       condition.clone()
     } else if raise.format == RaiseFormat::Bare {
       return match self.diag_stack.last().cloned() {
@@ -384,6 +429,23 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       };
       Diagnostic::new("P0001", message)
     };
+    for (option, expr) in &raise.using_li {
+      let value = self.eval_value(expr).await?;
+      let OwnedDatum::Text(text) = value else {
+        return Err(Error::TypeMismatch);
+      };
+      match option {
+        RaiseOption::Message => diagnostic.message = text,
+        RaiseOption::Detail => diagnostic.detail = Some(text),
+        RaiseOption::Hint => diagnostic.hint = Some(text),
+        RaiseOption::Errcode => diagnostic.sqlstate = SqlState::new(text.as_str()),
+        RaiseOption::Column => diagnostic.column_name = Some(text),
+        RaiseOption::Constraint => diagnostic.constraint_name = Some(text),
+        RaiseOption::Datatype => diagnostic.datatype_name = Some(text),
+        RaiseOption::Table => diagnostic.table_name = Some(text),
+        RaiseOption::Schema => diagnostic.schema_name = Some(text),
+      }
+    }
     if raise.level == RaiseLevel::Exception {
       return Err(Error::raised(diagnostic));
     }
@@ -392,11 +454,19 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
   }
 
   async fn get_diag(&mut self, get_diag: &GetDiagStmt) -> Result<()> {
-    let diagnostic = self
-      .diag_stack
-      .last()
-      .cloned()
-      .unwrap_or_else(|| Diagnostic::new("00000", "successful completion"));
+    let diagnostic = if get_diag.stacked {
+      self
+        .diag_stack
+        .last()
+        .cloned()
+        .ok_or(Error::StackedWithoutHandler)?
+    } else {
+      self
+        .diag_stack
+        .last()
+        .cloned()
+        .unwrap_or_else(|| Diagnostic::new("00000", "successful completion"))
+    };
     for (field, target) in &get_diag.item_li {
       let value = match field {
         DiagField::RowCount => OwnedDatum::Int8(i64::try_from(self.row_count).unwrap_or(i64::MAX)),
@@ -405,6 +475,9 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         DiagField::SqlState => OwnedDatum::Text(LocalHipStr::from(diagnostic.sqlstate.to_string())),
         DiagField::ColumnName => optional_text(diagnostic.column_name.clone()),
         DiagField::ConstraintName => optional_text(diagnostic.constraint_name.clone()),
+        DiagField::TableName => optional_text(diagnostic.table_name.clone()),
+        DiagField::SchemaName => optional_text(diagnostic.schema_name.clone()),
+        DiagField::DatatypeName => optional_text(diagnostic.datatype_name.clone()),
         DiagField::Detail => optional_text(diagnostic.detail.clone()),
         DiagField::Hint => optional_text(diagnostic.hint.clone()),
         DiagField::Context => optional_text(diagnostic.context.clone()),
@@ -483,6 +556,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
               .declare(
                 state.var.to_owned(),
                 VarValue::Scalar(OwnedDatum::Null),
+                false,
                 false,
               )
               .map(|slot| state.slot = slot);

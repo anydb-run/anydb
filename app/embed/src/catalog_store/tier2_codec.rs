@@ -5,12 +5,12 @@ use anydb_base::{
 };
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
-use anydb_parser::PolicyCommand;
 use anydb_partition::{
   BoundValue, DecimalKey, FloatKey, PartBound, PartValue, PartitionMeta, PartitionStrategy,
 };
 use anydb_pg_binder::rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred};
 use anydb_plan::{ForeignKey, PolicyMeta};
+use anydb_sql_ir::PolicyCommand;
 use anydb_trigger::{Enable, Event, EventSet, Level, Timing, TransitionName, TriggerMeta};
 use hipstr::LocalHipStr;
 

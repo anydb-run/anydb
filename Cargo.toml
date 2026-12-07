@@ -336,6 +336,9 @@ version = "0.1.5"
 [workspace.dependencies.hio_idle]
 version = "0.1.0"
 
+[workspace.dependencies.hipstr]
+version = "0.8.2"
+
 # Maximum speed, minimum size. std/core are rebuilt from source with these
 # settings (see `[unstable] build-std` in .cargo/config.toml), so LTO reaches
 # into std instead of linking a prebuilt, unwind-enabled copy.

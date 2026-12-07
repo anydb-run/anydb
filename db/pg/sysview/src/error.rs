@@ -6,9 +6,7 @@ use anydb_base::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
-
-/// SQLSTATE for an unknown database (`3D000`), not shared by other layers.
-pub const SQLSTATE_UNDEFINED_DATABASE: &str = "3D000";
+use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 
 /// Virtual catalog failure.
 #[derive(Debug, thiserror::Error)]

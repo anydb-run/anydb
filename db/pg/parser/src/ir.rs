@@ -11,7 +11,7 @@ use anydb_sql_ir as ir;
 use anydb_sql_ir::{
   Assignment, Cte, DeleteStmt, FromItem, FuncCall, InsertSource, InsertStmt, IrExpr, IrStmt,
   JoinCondition, JoinKind, ObjectName, ParamRef, QueryStmt, SelectCore, SelectItem, SetExpr,
-  SetOpKind, SortDir, TypeMod, UpdateStmt, WithClause,
+  SetOpKind, TypeMod, UpdateStmt, WithClause,
 };
 use hipstr::LocalHipStr;
 use ir::{BinaryOp, Error, UnaryOp as IrUnaryOp};
@@ -19,9 +19,9 @@ use ir::{BinaryOp, Error, UnaryOp as IrUnaryOp};
 use crate::{
   DeleteStmt as AstDeleteStmt, Distinct, Expr, ExprAstId, FromItem as AstFromItem, FromKind,
   InsertSource as AstInsertSource, InsertStmt as AstInsertStmt, Join, Limit, Literal, Node, NodeId,
-  NodeList, NumKind, OrderByItem, Parsed, SelectCore as AstSelectCore, SelectStmt as AstSelectStmt,
-  SelectTarget, SetExpr as AstSetExpr, SetOp, SortDir as AstSortDir, Stmt, StmtId,
-  TypeName as AstTypeName, UnaryOp, UpdateStmt as AstUpdateStmt, parse,
+  NodeList, NumKind, OrderByItem, ParseOpt, Parsed, SelectCore as AstSelectCore,
+  SelectStmt as AstSelectStmt, SelectTarget, SetExpr as AstSetExpr, SetOp, Stmt, StmtId,
+  TypeName as AstTypeName, UnaryOp, UpdateStmt as AstUpdateStmt, parse_with,
 };
 
 /// PostgreSQL front end implementing the shared parse contract.
@@ -29,10 +29,10 @@ use crate::{
 pub struct PgParser;
 
 impl ir::SqlParserSpi for PgParser {
-  type ParseOpt = ();
+  type ParseOpt = ParseOpt;
 
-  fn parse_sql_with(sql: &str, _opt: &Self::ParseOpt) -> ir::Result<Vec<IrStmt>> {
-    let parsed = parse(sql).map_err(syntax_error)?;
+  fn parse_sql_with(sql: &str, opt: &Self::ParseOpt) -> ir::Result<Vec<IrStmt>> {
+    let parsed = parse_with(sql, *opt).map_err(syntax_error)?;
     let mut out = Vec::with_capacity(parsed.stmt_li.len());
     for &stmt_id in &parsed.stmt_li {
       out.push(convert_stmt(&parsed, stmt_id)?);
@@ -299,11 +299,7 @@ fn convert_order_li(parsed: &Parsed<'_>, list: NodeList) -> ir::Result<Vec<ir::O
 fn convert_order(parsed: &Parsed<'_>, item: &OrderByItem<'_>) -> ir::Result<ir::OrderByItem> {
   Ok(ir::OrderByItem {
     expr: convert_expr(parsed, item.expr)?,
-    direction: match item.dir {
-      AstSortDir::Default => SortDir::Default,
-      AstSortDir::Asc => SortDir::Asc,
-      AstSortDir::Desc => SortDir::Desc,
-    },
+    direction: item.dir,
     null_order: item.nulls,
   })
 }

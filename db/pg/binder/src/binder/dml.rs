@@ -8,8 +8,7 @@ use anydb_expr::{CastContext, ExprId, ExprNode};
 use anydb_parser::{
   Assign, AstArena, ConflictAction as AstConflictAction, ConflictTarget, CopyDirection, CopyStmt,
   DeleteStmt, Expr, ExprAstId, IndexElem, InsertSource, InsertStmt, Literal, MergeAction,
-  MergeSource, MergeStmt, Node, NodeList, NullOrder, OnConflict, PolicyCommand, Returning, SetExpr,
-  SortDir, Stmt, UpdateStmt, parse,
+  MergeSource, MergeStmt, Node, NodeList, OnConflict, Returning, SetExpr, Stmt, UpdateStmt, parse,
 };
 use anydb_plan::{
   Error, Result,
@@ -20,6 +19,7 @@ use anydb_plan::{
     PlanNode, ProjectItem, ReturningOldNew, Slot, SourceRef, UpdateNode,
   },
 };
+use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
 
 use super::{
   Binder, BoundColumn, OutCol, RelationBinding, ResolvedRelation, Scope, column_name_text,

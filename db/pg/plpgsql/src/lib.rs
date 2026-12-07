@@ -10,8 +10,10 @@
 //! locks, restores the outer transaction to a usable state, and fills
 //! `GET STACKED DIAGNOSTICS`.
 //!
-//! The crate depends only on `core/base`, `db/pg/parser` and `hio_slab`, so this
-//! Wave 8 worker stays inside this directory.
+//! Besides `core/base`, `db/pg/err`, `db/pg/parser` and `hio_slab`, the crate
+//! links the shared `sql/vm` control-flow model through [`LoweredRoutine`].
+//! That boundary carries no `db/*` storage type, so the routine stays on the
+//! owning `hio` reactor.
 
 mod ast;
 mod cache;
@@ -22,6 +24,7 @@ mod host;
 mod inline;
 mod ir;
 mod lex;
+mod lower;
 mod parse;
 mod value;
 
@@ -31,15 +34,12 @@ pub use ast::{
 };
 pub use cache::{FnCache, key_for_oid, key_for_source};
 pub use compile::compile_function;
-pub use error::{
-  Diag, Error, Result, SQLSTATE_ASSERT_FAILURE, SQLSTATE_CASE_NOT_FOUND, SQLSTATE_NO_DATA_FOUND,
-  SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_RAISE_EXCEPTION, SQLSTATE_TOO_MANY_ROWS,
-  condition_sqlstate, is_txn_failure, sqlstate_match,
-};
+pub use error::{Diag, Error, Result, condition_sqlstate, is_txn_failure, sqlstate_match};
 pub use exec::{CallCfg, CallResult, Record, invoke, invoke_do, invoke_trigger};
 pub use host::{ColumnDesc, Notice, NoticeLevel, PlSqlHost, SqlOutcome, format_raise};
 pub use inline::{CallGraph, FnProfile, InlineBlocker, InlineEligibility};
 pub use ir::{CompiledFunction, ExprNode, Instr, Place, RetKind, SlotDef, SlotKind, SqlSpec};
+pub use lower::LoweredRoutine;
 pub use parse::{parse_body, parse_do, parse_function};
 
 /// Parses and compiles one `CREATE FUNCTION` / `CREATE PROCEDURE` statement.

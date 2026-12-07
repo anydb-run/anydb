@@ -7,11 +7,11 @@ use core::{
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_vm::{
-  ArithOp, AssignStmt, CompareOp, DiagField, Diagnostic, Error, ExceptionHandler, ExceptionWhen,
-  ExecuteStmt, FetchCursorStmt, ForStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt,
-  LogicalOp, OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, Result, ReturnQueryStmt,
-  ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
-  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
+  AssignStmt, CompareOp, DiagField, Diagnostic, Error, ExceptionHandler, ExceptionWhen,
+  ExecuteStmt, FetchCursorStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp,
+  OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, Result, ReturnQueryStmt, ReturnRecordStmt,
+  RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace,
+  RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
 };
 use hio::sync::AbortSource;
 
@@ -245,8 +245,10 @@ fn declaration_failure_bypasses_the_own_handler_and_leaks_no_scope() {
     label: None,
     decl_li: vec![anydb_sql_vm::DeclareStmt {
       name: "x".into(),
+      kind: anydb_sql_vm::VarKind::Scalar,
       value: Some(var("missing")),
       constant: false,
+      not_null: false,
     }],
     body_li: vec![exec("inner-body")],
     handler_li: vec![handler(
@@ -349,7 +351,7 @@ fn not_found_dispatch_walks_to_an_outer_block_and_closes_its_cursor() {
   };
   let mut vm = RoutineVm::new(TestHost::default());
   vm.scope_mut()
-    .declare("v", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("v", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   block_on(vm.run(&body)).expect("outer handler catches NOT FOUND");
   assert_eq!(vm.host().count("outer-catch"), 1);
@@ -456,14 +458,14 @@ fn record_array_field_and_index_read_and_write() {
     RoutineStmt::Assign(Box::new(AssignStmt {
       place: RoutinePlace::Field {
         base: Box::new(RoutinePlace::Variable("rec".into())),
-        field: "2".into(),
+        field: "name".into(),
       },
       value: text("y"),
     })),
     RoutineStmt::Assign(Box::new(AssignStmt {
       place: RoutinePlace::Index {
         base: Box::new(RoutinePlace::Variable("arr".into())),
-        index: Box::new(int(1)),
+        index: Box::new(int(2)),
       },
       value: int(99),
     })),
@@ -471,7 +473,7 @@ fn record_array_field_and_index_read_and_write() {
       place: RoutinePlace::Variable("out".into()),
       value: RoutineExpr::Index {
         base: Box::new(var("arr")),
-        index: Box::new(int(0)),
+        index: Box::new(int(1)),
       },
     })),
     RoutineStmt::Execute(Box::new(ExecuteStmt {
@@ -479,15 +481,15 @@ fn record_array_field_and_index_read_and_write() {
       arg_li: vec![
         RoutineExpr::Field {
           base: Box::new(var("rec")),
-          field: "2".into(),
-        },
-        RoutineExpr::Index {
-          base: Box::new(var("arr")),
-          index: Box::new(int(0)),
+          field: "name".into(),
         },
         RoutineExpr::Index {
           base: Box::new(var("arr")),
           index: Box::new(int(1)),
+        },
+        RoutineExpr::Index {
+          base: Box::new(var("arr")),
+          index: Box::new(int(2)),
         },
       ],
       into_li: Vec::new(),
@@ -498,7 +500,14 @@ fn record_array_field_and_index_read_and_write() {
   vm.scope_mut()
     .declare(
       "rec",
-      VarValue::Record(vec![OwnedDatum::Int8(1), text_value("x")]),
+      VarValue::Record(
+        anydb_sql_vm::RecordValue::new(
+          vec!["id".into(), "name".into()],
+          vec![OwnedDatum::Int8(1), text_value("x")],
+        )
+        .expect("record width matches"),
+      ),
+      false,
       false,
     )
     .expect("record declaration succeeds");
@@ -507,18 +516,22 @@ fn record_array_field_and_index_read_and_write() {
       "arr",
       VarValue::Array(vec![OwnedDatum::Int8(10), OwnedDatum::Int8(20)]),
       false,
+      false,
     )
     .expect("array declaration succeeds");
   vm.scope_mut()
-    .declare("out", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("out", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("output declaration succeeds");
   block_on(vm.run(&body)).expect("composite places update in order");
   assert_eq!(
     vm.scope().lookup("rec"),
-    Some(&VarValue::Record(vec![
-      OwnedDatum::Int8(1),
-      text_value("y")
-    ]))
+    Some(&VarValue::Record(
+      anydb_sql_vm::RecordValue::new(
+        vec!["id".into(), "name".into()],
+        vec![OwnedDatum::Int8(1), text_value("y")]
+      )
+      .expect("record width matches")
+    ))
   );
   assert_eq!(
     vm.scope().lookup("arr"),
@@ -559,10 +572,10 @@ fn dynamic_sql_cursor_and_strict_into_are_supported() {
   ]);
   let mut vm = RoutineVm::new(TestHost::with_row_li(vec![vec![OwnedDatum::Int8(7)]]));
   vm.scope_mut()
-    .declare("v", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("v", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   vm.scope_mut()
-    .declare("w", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("w", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("target declaration succeeds");
   block_on(vm.run(&body)).expect("dynamic SQL paths execute");
   assert_eq!(
@@ -594,8 +607,12 @@ fn dynamic_sql_cursor_and_strict_into_are_supported() {
 #[test]
 fn return_next_query_and_record_form_collect_output() {
   let set_body = block(vec![
-    RoutineStmt::ReturnNext(Box::new(int(1))),
-    RoutineStmt::ReturnNext(Box::new(int(2))),
+    RoutineStmt::ReturnNext(Box::new(anydb_sql_vm::ReturnNextStmt {
+      field_li: vec![int(1)],
+    })),
+    RoutineStmt::ReturnNext(Box::new(anydb_sql_vm::ReturnNextStmt {
+      field_li: vec![int(2)],
+    })),
   ]);
   let mut vm = RoutineVm::new(TestHost::default());
   assert_eq!(
@@ -645,17 +662,22 @@ fn get_diag_reads_the_caught_condition() {
     decl_li: vec![
       anydb_sql_vm::DeclareStmt {
         name: "msg".into(),
+        kind: anydb_sql_vm::VarKind::Scalar,
         value: None,
         constant: false,
+        not_null: false,
       },
       anydb_sql_vm::DeclareStmt {
         name: "state".into(),
+        kind: anydb_sql_vm::VarKind::Scalar,
         value: None,
         constant: false,
+        not_null: false,
       },
     ],
     body_li: vec![
       RoutineStmt::GetDiag(Box::new(GetDiagStmt {
+        stacked: true,
         item_li: vec![
           (DiagField::MessageText, RoutinePlace::Variable("msg".into())),
           (DiagField::SqlState, RoutinePlace::Variable("state".into())),
@@ -696,6 +718,7 @@ fn notice_level_raise_reaches_the_host() {
     condition: None,
     message: Some(text("value % is %")),
     arg_li: vec![int(1), text("bad")],
+    using_li: Vec::new(),
   }))]);
   let mut vm = RoutineVm::new(TestHost::default());
   block_on(vm.run(&body)).expect("warning is delivered");
@@ -755,7 +778,7 @@ fn nested_found_and_host_expression_is_evaluated() {
   ]);
   let mut vm = RoutineVm::new(TestHost::default());
   vm.scope_mut()
-    .declare("hit", VarValue::Scalar(OwnedDatum::Null), false)
+    .declare("hit", VarValue::Scalar(OwnedDatum::Null), false, false)
     .expect("hit declaration succeeds");
   block_on(vm.run(&body)).expect("nested FOUND and host expression succeed");
   assert!(vm.found());
@@ -763,30 +786,4 @@ fn nested_found_and_host_expression_is_evaluated() {
     vm.scope().lookup("hit"),
     Some(&VarValue::Scalar(OwnedDatum::Int8(1)))
   );
-}
-
-#[test]
-fn for_loop_rejects_non_positive_step() {
-  let make = |step: i64| {
-    block(vec![RoutineStmt::For(Box::new(ForStmt {
-      label: None,
-      var: "i".into(),
-      from: int(1),
-      to: int(3),
-      step: Some(RoutineExpr::Arithmetic {
-        op: ArithOp::Add,
-        left: Box::new(int(0)),
-        right: Box::new(int(step)),
-      }),
-      reverse: false,
-      body: Box::new(block(Vec::new())),
-    }))])
-  };
-  for step in [0, -1] {
-    let mut vm = RoutineVm::new(TestHost::default());
-    assert_eq!(
-      block_on(vm.run(&make(step))).expect_err("non-positive step is rejected"),
-      Error::ValueOutOfRange
-    );
-  }
 }

@@ -41,6 +41,10 @@ impl SqlState {
   pub const FEATURE_NOT_SUPPORTED: Self = Self(*b"0A000");
   /// `undefined_object`.
   pub const UNDEFINED_OBJECT: Self = Self(*b"42704");
+  /// `too_many_rows`.
+  pub const TOO_MANY_ROWS: Self = Self(*b"P0003");
+  /// `stacked_diagnostics_accessed_without_active_handler`.
+  pub const STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER: Self = Self(*b"0Z002");
 
   /// Builds a state from a five-character ASCII code, falling back to `XX000`.
   pub fn new(code: &str) -> Self {
@@ -227,6 +231,8 @@ pub enum ExceptionWhen {
   Class(SqlClass),
   /// Catch any remaining condition, matching `WHEN OTHERS`.
   CatchAll,
+  /// Match any of several conditions, matching `WHEN a OR b`.
+  AnyOf(Vec<Self>),
 }
 
 impl ExceptionWhen {
@@ -253,6 +259,20 @@ impl ExceptionWhen {
       }
       Self::Class(class) => class.contains(state),
       Self::CatchAll => true,
+      Self::AnyOf(cond_li) => cond_li.iter().any(|cond| cond.matches(state)),
+    }
+  }
+
+  /// Builds a predicate matching any of `cond_li`.
+  ///
+  /// The result is [`Self::CatchAll`] for an empty list so a lowered handler
+  /// never silently drops a condition.
+  #[must_use]
+  pub fn any_of(cond_li: Vec<Self>) -> Self {
+    if cond_li.is_empty() {
+      Self::CatchAll
+    } else {
+      Self::AnyOf(cond_li)
     }
   }
 }

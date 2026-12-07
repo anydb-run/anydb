@@ -9,6 +9,7 @@ use anydb_base::{
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
 };
 use anydb_gen::Error as GenError;
+use anydb_pg_err::SQLSTATE_STATEMENT_TOO_COMPLEX;
 use thiserror::Error;
 
 /// Deparser failure.
@@ -26,6 +27,9 @@ pub enum Error {
   /// A catalog object cannot produce the requested definition.
   #[error("cannot render definition for {0}")]
   UndefinedObject(String),
+  /// The AST is deeper than the deparser may walk on the fixed stack.
+  #[error("stack depth limit exceeded")]
+  DepthLimit,
 }
 
 impl Error {
@@ -36,6 +40,7 @@ impl Error {
       Self::InvalidExpression => SQLSTATE_INTERNAL_ERROR,
       Self::Parse(_) => SQLSTATE_SYNTAX_ERROR,
       Self::UndefinedObject(_) => SQLSTATE_UNDEFINED_OBJECT,
+      Self::DepthLimit => SQLSTATE_STATEMENT_TOO_COMPLEX,
     }
   }
 

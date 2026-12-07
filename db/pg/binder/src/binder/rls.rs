@@ -9,11 +9,12 @@ use core::mem;
 
 use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
-use anydb_parser::{PolicyCommand, parse_expression};
+use anydb_parser::parse_expression;
 use anydb_plan::{
   Result,
   catalog::{CatalogView, PolicyMeta, TableSnapshot},
 };
+use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
 
 use super::{Binder, BoundColumn, ExprTy, RelationBinding, Scope};

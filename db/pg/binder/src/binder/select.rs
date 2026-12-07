@@ -5,8 +5,8 @@ use anydb_catalog::ConstraintKind;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, can_cast};
 use anydb_parser::{
   AstArena, Cte, Distinct, Expr, ExprAstId, FetchClause, FromItem, FromKind, GroupingSet, Join,
-  JoinKind, Limit, Literal, Node, NodeId, NodeList, NumKind, OrderByItem, PolicyCommand,
-  SelectCore, SelectStmt, SetExpr, SetOp as AstSetOp, Stmt, StmtId, WithClause,
+  Limit, Literal, Node, NodeId, NodeList, NumKind, OrderByItem, SelectCore, SelectStmt, SetExpr,
+  SetOp as AstSetOp, Stmt, StmtId, WithClause,
 };
 use anydb_plan::{
   Error, Result,
@@ -17,7 +17,7 @@ use anydb_plan::{
     WindowNode,
   },
 };
-use anydb_sql_ir::SetOpKind;
+use anydb_sql_ir::{JoinKind, PolicyCommand, SetOpKind};
 use anydb_sysview::is_tenant_scope_view;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
@@ -1665,7 +1665,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   fn scan_relation(&mut self, table: &TableSnapshot, view_id: Option<u32>) -> Result<FromOut> {
-    let mut col_li = Vec::with_capacity(table.meta.column_li.len() + 2);
+    let mut col_li = Vec::with_capacity(table.meta.column_li.len() + 3);
     let mut slot = 0u32;
     for col in table.active_col_li() {
       col_li.push(BoundColumn {
@@ -1679,7 +1679,11 @@ impl<C: CatalogView> Binder<'_, C> {
       slot = slot.saturating_add(1);
     }
     let sys_col_li = if view_id.is_none() {
-      vec![SystemColumn::TableOid, SystemColumn::Xmin]
+      vec![
+        SystemColumn::TableOid,
+        SystemColumn::Xmin,
+        SystemColumn::Ctid,
+      ]
     } else {
       Vec::new()
     };

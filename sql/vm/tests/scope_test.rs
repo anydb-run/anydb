@@ -5,18 +5,19 @@ use anydb_sql_vm::{Error, VarScope, VarValue};
 fn frame_shadow_and_restore() {
   let mut scope = VarScope::new();
   scope
-    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false, false)
     .expect("root declaration succeeds");
   assert_eq!(scope.depth(), 1);
 
   scope.push_frame();
   scope
-    .declare("x", VarValue::Scalar(OwnedDatum::Int8(2)), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(2)), false, false)
     .expect("shadow declaration succeeds");
   scope
     .declare(
       "y",
       VarValue::Scalar(OwnedDatum::Text("inner".into())),
+      false,
       false,
     )
     .expect("inner declaration succeeds");
@@ -45,10 +46,10 @@ fn frame_shadow_and_restore() {
 fn assignment_rejects_duplicate_constant_and_missing_name() {
   let mut scope = VarScope::new();
   scope
-    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false, false)
     .expect("declaration succeeds");
   assert_eq!(
-    scope.declare("x", VarValue::Scalar(OwnedDatum::Int8(2)), false),
+    scope.declare("x", VarValue::Scalar(OwnedDatum::Int8(2)), false, false),
     Err(Error::DuplicateVar("x".into()))
   );
 
@@ -61,7 +62,7 @@ fn assignment_rejects_duplicate_constant_and_missing_name() {
   );
 
   scope
-    .declare("c", VarValue::Scalar(OwnedDatum::Int8(3)), true)
+    .declare("c", VarValue::Scalar(OwnedDatum::Int8(3)), true, false)
     .expect("constant declaration succeeds");
   assert_eq!(
     scope.assign("c", OwnedDatum::Int8(4)),
@@ -85,7 +86,7 @@ fn default_scope_matches_new_and_keeps_a_root_frame() {
   assert_eq!(scope.depth(), 1);
   scope.push_frame();
   scope
-    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false)
+    .declare("x", VarValue::Scalar(OwnedDatum::Int8(1)), false, false)
     .expect("frame declaration succeeds");
   scope.truncate_frame();
   assert_eq!(scope.depth(), 1);

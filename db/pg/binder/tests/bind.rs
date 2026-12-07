@@ -218,14 +218,15 @@ fn cross_database_reads_require_opt_in() -> Result<(), Error> {
 #[test]
 fn implicit_system_columns_are_exposed() -> Result<(), Error> {
   let schema = schema()?;
-  let plan = bind(&schema, "SELECT tableoid, xmin FROM plain")?;
-  assert_eq!(plan.output_li().len(), 2);
+  let plan = bind(&schema, "SELECT tableoid, xmin, ctid FROM plain")?;
+  assert_eq!(plan.output_li().len(), 3);
   assert_eq!(plan.output_li()[0].sql_type, SqlType::Oid);
   assert_eq!(plan.output_li()[1].sql_type, SqlType::Xid);
+  assert_eq!(plan.output_li()[2].sql_type, SqlType::Tid);
   let scan = find_scan(&plan, plan.root()).ok_or(Error::UndefinedTable {
     name: String::from("scan"),
   })?;
-  assert_eq!(scan.sys_col_li.len(), 2);
+  assert_eq!(scan.sys_col_li.len(), 3);
   Ok(())
 }
 

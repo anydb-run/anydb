@@ -2,17 +2,12 @@
 
 use core::result;
 
-use anydb_pg_err::PgDiag;
+use anydb_pg_err::{
+  PgDiag, SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_SYNTAX_ERROR,
+};
 use thiserror::Error;
 
 use crate::span::Span;
-
-/// SQLSTATE `syntax_error`.
-pub const SQLSTATE_SYNTAX_ERROR: &str = "42601";
-/// SQLSTATE `program_limit_exceeded`.
-pub const SQLSTATE_PROGRAM_LIMIT_EXCEEDED: &str = "54001";
-/// SQLSTATE `invalid_escape_sequence`.
-pub const SQLSTATE_INVALID_ESCAPE: &str = "22025";
 
 /// Result alias carrying [`struct@Error`].
 pub type Result<T> = result::Result<T, Error>;
@@ -112,8 +107,8 @@ impl Error {
   /// PostgreSQL SQLSTATE for this diagnostic.
   pub const fn sqlstate(&self) -> &'static str {
     match self.kind {
-      ErrorKind::Limit => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      ErrorKind::BadEscape => SQLSTATE_INVALID_ESCAPE,
+      ErrorKind::Limit => SQLSTATE_STATEMENT_TOO_COMPLEX,
+      ErrorKind::BadEscape => SQLSTATE_INVALID_ESCAPE_SEQUENCE,
       _ => SQLSTATE_SYNTAX_ERROR,
     }
   }

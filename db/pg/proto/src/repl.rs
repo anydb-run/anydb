@@ -11,8 +11,6 @@
 
 use core::{fmt, str::FromStr};
 
-/// Microseconds between the Unix epoch and the PostgreSQL epoch (2000-01-01).
-pub use crate::value::PG_EPOCH_UNIX_MICRO;
 use crate::{
   buf::{Reader, check_field_count, nullable_len, write},
   error::{ProtoError, Result},

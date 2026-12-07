@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
 use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
-use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, ProtoError, SSL_REQUEST_CODE};
+use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, SizeClass},
   net::{AsyncReadable, current_net_core},
@@ -55,6 +55,8 @@ impl Drop for TransferGuard<'_> {
 const KEEP_CHUNK_CNT: usize = 4;
 /// Class of a fresh receive or write block.
 const INITIAL_BLOCK: SizeClass = SizeClass::K4;
+/// Backend tag shared by every authentication request.
+const AUTH_TAG: u8 = b'R';
 
 /// One typed frame borrowed from the channel's read buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub struct PgStream<S> {
   wbuf_b: Option<RecvBuf>,
   /// Channel tuning.
   cfg: StreamCfg,
+  /// Set while inbound frames are still limited to [`MAX_UNAUTH_FRAME_LEN`].
+  unauth: bool,
   /// Set when a cancelled transfer lost buffered bytes.
   poisoned: Cell<bool>,
 }
@@ -134,6 +138,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
       wbuf: None,
       wbuf_b: None,
       cfg,
+      unauth: false,
       poisoned: Cell::new(false),
     }
   }
@@ -151,7 +156,37 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
       wbuf: None,
       wbuf_b: None,
       cfg,
+      unauth: false,
       poisoned: Cell::new(false),
+    }
+  }
+
+  /// Restricts inbound frames to [`MAX_UNAUTH_FRAME_LEN`] until the channel
+  /// writes `AuthenticationOk` or the session calls [`Self::mark_authenticated`].
+  ///
+  /// A listener calls this on every accepted session, so the password and SASL
+  /// exchange cannot make the server buffer a frame larger than 16 KiB.
+  #[inline]
+  pub fn limit_unauth(&mut self) {
+    self.unauth = true;
+  }
+
+  /// Lifts the pre-authentication frame cap.
+  ///
+  /// The server marks the session once the password exchange succeeded; a
+  /// channel that writes `AuthenticationOk` does the same automatically.
+  #[inline]
+  pub fn mark_authenticated(&mut self) {
+    self.unauth = false;
+  }
+
+  /// Per-frame byte limit of the current authentication stage.
+  #[inline]
+  fn frame_limit(&self) -> usize {
+    if self.unauth {
+      self.cfg.max_frame.min(MAX_UNAUTH_FRAME_LEN)
+    } else {
+      self.cfg.max_frame
     }
   }
 
@@ -310,6 +345,12 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
     self.ensure_live()?;
+    if tag == AUTH_TAG && body == [0, 0, 0, 0] {
+      // Every authentication request uses tag `R`; only `AuthenticationOk`
+      // carries the four-byte code zero. That message ends the password
+      // exchange, so the pre-auth frame cap no longer applies.
+      self.mark_authenticated();
+    }
     let len = body
       .len()
       .checked_add(LEN_FIELD_LEN)
@@ -507,8 +548,9 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
         let total = (len as usize)
           .checked_add(1)
           .ok_or(Error::FrameTooLarge(usize::MAX, self.cfg.max_frame))?;
-        if total > self.cfg.max_frame {
-          return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+        let limit = self.frame_limit();
+        if total > limit {
+          return Err(Error::FrameTooLarge(total, limit));
         }
         if avail >= total {
           let start = self.rpos + FRAME_HEADER_LEN;
@@ -529,8 +571,9 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
 
   /// Reads until at least `total` bytes are buffered.
   async fn need(&mut self, total: usize) -> Result<()> {
-    if total > self.cfg.max_frame {
-      return Err(Error::FrameTooLarge(total, self.cfg.max_frame));
+    let limit = self.frame_limit();
+    if total > limit {
+      return Err(Error::FrameTooLarge(total, limit));
     }
     while self.buffered_in() < total {
       let live = self.buffered_in();

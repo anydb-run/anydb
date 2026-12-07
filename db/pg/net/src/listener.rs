@@ -8,8 +8,8 @@ use anydb_net::{
   CancelReq, IoStream, ListenerCfg, NetConn, NetListener, Shutdown, TlsAcceptorSlot, TlsMode,
 };
 use anydb_pg_proto::{
-  CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, PROTOCOL_VERSION_3,
-  SSL_REQUEST_CODE,
+  CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,
+  PROTOCOL_VERSION_3, SSL_REQUEST_CODE,
 };
 use hio::{
   Either,
@@ -80,6 +80,15 @@ impl Conn {
   /// Forwards the framing and transport failures of the channel.
   pub async fn read_startup(&mut self) -> Result<StartupPacket<'_>> {
     self.stream.read_startup().await
+  }
+
+  /// Lifts the pre-authentication frame cap.
+  ///
+  /// The server calls this after the password exchange; writing
+  /// `AuthenticationOk` through [`Self::write_frame`] does the same.
+  #[inline]
+  pub fn mark_authenticated(&mut self) {
+    self.stream.mark_authenticated();
   }
 
   /// Reads the next typed frame.
@@ -419,7 +428,11 @@ async fn negotiate_tcp(
         if ctx.mode == TlsMode::Require && code != CANCEL_REQUEST_CODE {
           return Err(Error::TlsRequired);
         }
-        let max_startup = ctx.stream.max_frame.min(MAX_STARTUP_PACKET_LEN);
+        let max_startup = ctx
+          .stream
+          .max_frame
+          .min(MAX_STARTUP_PACKET_LEN)
+          .min(MAX_UNAUTH_FRAME_LEN);
         let kind = classify(&mut stream, head, max_startup).await?;
         return Ok(build(
           IoStream::Tcp(stream),
@@ -474,7 +487,11 @@ async fn negotiate_uds(mut stream: UnixStream, ctx: &AcceptCtx) -> Result<Incomi
       head = read_head(&mut stream).await?;
       continue;
     }
-    let max_startup = ctx.stream.max_frame.min(MAX_STARTUP_PACKET_LEN);
+    let max_startup = ctx
+      .stream
+      .max_frame
+      .min(MAX_STARTUP_PACKET_LEN)
+      .min(MAX_UNAUTH_FRAME_LEN);
     let kind = classify(&mut stream, head, max_startup).await?;
     return Ok(build(IoStream::Uds(stream), head, kind, None, None, ctx));
   }
@@ -491,12 +508,18 @@ fn build(
 ) -> Incoming {
   match kind {
     StartupKind::Cancel(req) => Incoming::Cancel(req),
-    StartupKind::Startup => Incoming::Conn(Box::new(Conn {
-      peer,
-      stream: PgStream::with_prelude(io, ctx.stream, Rc::clone(&ctx.pool), &head),
-      scratch: Vec::new(),
-      sni,
-    })),
+    StartupKind::Startup => {
+      let mut stream = PgStream::with_prelude(io, ctx.stream, Rc::clone(&ctx.pool), &head);
+      // Password and SASL frames must stay inside the pre-auth cap until the
+      // server has written `AuthenticationOk`.
+      stream.limit_unauth();
+      Incoming::Conn(Box::new(Conn {
+        peer,
+        stream,
+        scratch: Vec::new(),
+        sni,
+      }))
+    }
   }
 }
 

@@ -24,10 +24,11 @@ pub use expr::{
   ArithOp, CaseWhen, CompareOp, EvalPolicy, HostExpr, LogicalOp, RoutineExpr, TruthValue,
 };
 pub use host::{RoutineCursorSpi, RoutineHostSpi};
-pub use scope::{RoutinePlace, VarScope, VarSlot, VarValue};
+pub use scope::{RecordValue, RoutinePlace, VarScope, VarSlot, VarValue};
 pub use stmt::{
   AssignStmt, DeclareStmt, DiagField, ExceptionHandler, ExecuteStmt, FetchCursorStmt, ForStmt,
   GetDiagStmt, HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseFormat, RaiseLevel,
-  RaiseStmt, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock, RoutineStmt, SqlSource, WhileStmt,
+  RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock,
+  RoutineStmt, SqlSource, VarKind, WhileStmt,
 };
 pub use vm::{CallCfg, RoutineOutput, RoutineVm};

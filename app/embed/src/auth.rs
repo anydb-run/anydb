@@ -189,7 +189,7 @@ impl EngineAuthSpi for PgTenantAuth {
     let database = self
       .resolve_database(&role, req.database_name, tenant_id)
       .await?;
-    let role_cap = tenant_lookup.role_cap().unwrap_or(0);
+    let role_cap = tenant_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,
       db_name: database.name.clone(),
@@ -202,6 +202,7 @@ impl EngineAuthSpi for PgTenantAuth {
       credential: tenant_lookup.credential,
       bypass_rls: tenant_lookup.bypass_rls,
       tenant_cap: tenant_lookup.tenant_cap,
+      engine_cap: tenant_lookup.engine_cap,
       db_cap: database.max_conn,
       role_cap,
     })
@@ -221,7 +222,7 @@ impl EngineAuthSpi for PgTenantAuth {
       credential: lookup.credential.clone(),
       bypass_rls: lookup.bypass_rls,
       tenant_cap: lookup.tenant_cap,
-      engine_cap: 0,
+      engine_cap: lookup.engine_cap,
       db_cap: lookup.db_cap,
       role_conn_limit: role_conn_limit(lookup.role_cap),
     };
@@ -238,14 +239,26 @@ impl EngineAuthSpi for PgTenantAuth {
 
 /// Converts the normalized access-layer role cap back into `rolconnlimit`.
 ///
-/// The access layer folds a negative `rolconnlimit` into the unlimited `0`
-/// sentinel, so zero maps back onto the inheriting `-1`.
+/// `None` restores the inheriting `-1`, while `Some(0)` stays a denial and must
+/// never be widened to the unlimited sentinel.
 #[inline]
-fn role_conn_limit(role_cap: u32) -> i32 {
-  if role_cap == 0 {
-    -1
-  } else {
-    i32::try_from(role_cap).unwrap_or(i32::MAX)
+fn role_conn_limit(role_cap: Option<u32>) -> i32 {
+  match role_cap {
+    None => -1,
+    Some(cap) => i32::try_from(cap).unwrap_or(i32::MAX),
+  }
+}
+
+/// Normalizes one `pg_authid.rolconnlimit` value.
+///
+/// A negative value inherits the outer layers, zero forbids every login and a
+/// positive value is a hard cap.
+#[inline]
+fn role_cap_from_conn_limit(conn_limit: i32) -> Option<u32> {
+  match conn_limit {
+    0 => Some(0),
+    limit if limit > 0 => Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+    _ => None,
   }
 }
 
@@ -295,8 +308,9 @@ pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: RoleMeta) -
     credential,
     bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,
+    engine_cap: 0,
     db_cap: database.max_conn,
-    role_cap: u32::try_from(role.conn_limit).unwrap_or(0),
+    role_cap: role_cap_from_conn_limit(role.conn_limit),
   }
 }
 

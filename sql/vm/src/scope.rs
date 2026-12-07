@@ -3,14 +3,58 @@ use hipstr::LocalHipStr;
 
 use crate::{Error, Result, expr::RoutineExpr};
 
+/// One composite record with its declared field names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordValue {
+  /// Field names in declaration order.
+  pub name_li: Vec<LocalHipStr<'static>>,
+  /// Field values in declaration order.
+  pub item_li: Vec<OwnedDatum>,
+}
+
+impl RecordValue {
+  /// Builds a record from matching names and values.
+  pub fn new(name_li: Vec<LocalHipStr<'static>>, item_li: Vec<OwnedDatum>) -> Result<Self> {
+    if name_li.len() != item_li.len() {
+      return Err(Error::RowWidth {
+        got: item_li.len(),
+        want: name_li.len(),
+      });
+    }
+    Ok(Self { name_li, item_li })
+  }
+
+  /// Builds a record whose fields are all SQL `NULL`.
+  pub fn all_null(name_li: Vec<LocalHipStr<'static>>) -> Self {
+    let item_li = name_li.iter().map(|_| OwnedDatum::Null).collect();
+    Self { name_li, item_li }
+  }
+
+  /// Position of `field` in declaration order.
+  pub fn position(&self, field: &str) -> Option<usize> {
+    self.name_li.iter().position(|name| name == field)
+  }
+
+  /// Borrows `field` by name.
+  pub fn field(&self, field: &str) -> Option<&OwnedDatum> {
+    self.position(field).and_then(|pos| self.item_li.get(pos))
+  }
+
+  /// Mutably borrows `field` by name.
+  pub fn field_mut(&mut self, field: &str) -> Option<&mut OwnedDatum> {
+    let pos = self.position(field)?;
+    self.item_li.get_mut(pos)
+  }
+}
+
 /// Value held by one routine variable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VarValue {
   /// One scalar SQL value.
   Scalar(OwnedDatum),
   /// One composite record, in declaration order.
-  Record(Vec<OwnedDatum>),
-  /// One array value, in element order.
+  Record(RecordValue),
+  /// One array value, in one-based element order.
   Array(Vec<OwnedDatum>),
 }
 
@@ -38,6 +82,12 @@ impl VarValue {
       Self::Record(_) | Self::Array(_) => None,
     }
   }
+
+  /// Whether the value is SQL `NULL`.
+  #[inline]
+  pub fn is_null(&self) -> bool {
+    matches!(self, Self::Scalar(OwnedDatum::Null))
+  }
 }
 
 /// One addressed storage location of a routine variable.
@@ -56,7 +106,7 @@ pub enum RoutinePlace {
   Index {
     /// Addressed composite.
     base: Box<RoutinePlace>,
-    /// Zero-based element expression.
+    /// One-based element expression.
     index: Box<RoutineExpr>,
   },
 }
@@ -70,6 +120,8 @@ pub struct VarSlot {
   pub value: VarValue,
   /// Whether assignments are rejected.
   pub constant: bool,
+  /// Whether an assignment of SQL `NULL` is rejected.
+  pub not_null: bool,
 }
 
 /// Lexical variable scope backed by one flat slot vector.
@@ -135,8 +187,12 @@ impl VarScope {
     name: impl Into<LocalHipStr<'static>>,
     value: VarValue,
     constant: bool,
+    not_null: bool,
   ) -> Result<usize> {
     let name = name.into();
+    if not_null && value.is_null() {
+      return Err(Error::NullValueNotAllowed(name));
+    }
     let base = self.frame_base_li.last().copied().unwrap_or(0);
     if self.slot_li[base..].iter().any(|slot| slot.name == name) {
       return Err(Error::DuplicateVar(name));
@@ -146,6 +202,7 @@ impl VarScope {
       name,
       value,
       constant,
+      not_null,
     });
     Ok(index)
   }
@@ -197,11 +254,15 @@ impl VarScope {
     self.assign_value(name, VarValue::Scalar(value))
   }
 
-  /// Assigns a new value, rejecting constants and missing names.
+  /// Assigns a new value, rejecting constants, missing names and `NULL` on a
+  /// `NOT NULL` variable.
   pub fn assign_value(&mut self, name: &str, value: VarValue) -> Result<()> {
     match self.slot_of(name) {
       Some(index) if self.slot_li[index].constant => {
         Err(Error::ConstantVar(self.slot_li[index].name.clone()))
+      }
+      Some(index) if self.slot_li[index].not_null && value.is_null() => {
+        Err(Error::NullValueNotAllowed(self.slot_li[index].name.clone()))
       }
       Some(index) => {
         self.slot_li[index].value = value;

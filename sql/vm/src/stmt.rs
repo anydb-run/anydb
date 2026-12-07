@@ -6,15 +6,34 @@ use crate::{
   scope::RoutinePlace,
 };
 
+/// Storage shape declared by one variable.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum VarKind {
+  /// One scalar SQL value.
+  #[default]
+  Scalar,
+  /// One record with the declared field names.
+  Record {
+    /// Field names in declaration order.
+    field_li: Vec<LocalHipStr<'static>>,
+  },
+  /// One one-dimensional array.
+  Array,
+}
+
 /// One variable declaration executed when its block is entered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeclareStmt {
   /// Variable name.
   pub name: LocalHipStr<'static>,
+  /// Declared storage shape.
+  pub kind: VarKind,
   /// Initial value; `None` means SQL `NULL`.
   pub value: Option<RoutineExpr>,
   /// Whether assignments are rejected.
   pub constant: bool,
+  /// Whether an assignment of SQL `NULL` is rejected.
+  pub not_null: bool,
 }
 
 /// One block of statements with its declarations and exception handlers.
@@ -131,6 +150,13 @@ pub struct ReturnQueryStmt {
   pub arg_li: Vec<RoutineExpr>,
 }
 
+/// One `RETURN NEXT` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnNextStmt {
+  /// Row fields in declaration order.
+  pub field_li: Vec<RoutineExpr>,
+}
+
 /// One `RETURN <record>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReturnRecordStmt {
@@ -169,6 +195,29 @@ pub enum RaiseFormat {
   ConditionName,
 }
 
+/// One `USING` option of a `RAISE` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseOption {
+  /// `MESSAGE`.
+  Message,
+  /// `DETAIL`.
+  Detail,
+  /// `HINT`.
+  Hint,
+  /// `ERRCODE`.
+  Errcode,
+  /// `COLUMN`.
+  Column,
+  /// `CONSTRAINT`.
+  Constraint,
+  /// `DATATYPE`.
+  Datatype,
+  /// `TABLE`.
+  Table,
+  /// `SCHEMA`.
+  Schema,
+}
+
 impl RaiseStmt {
   /// Builds an `EXCEPTION` carrying `condition`.
   pub fn exception(condition: Diagnostic) -> Self {
@@ -178,6 +227,7 @@ impl RaiseStmt {
       condition: Some(condition),
       message: None,
       arg_li: Vec::new(),
+      using_li: Vec::new(),
     }
   }
 }
@@ -195,6 +245,8 @@ pub struct RaiseStmt {
   pub message: Option<RoutineExpr>,
   /// Format arguments applied to `message`.
   pub arg_li: Vec<RoutineExpr>,
+  /// `USING` options evaluated when the statement runs.
+  pub using_li: Vec<(RaiseOption, RoutineExpr)>,
 }
 
 /// One `GET DIAGNOSTICS` field.
@@ -212,6 +264,12 @@ pub enum DiagField {
   ColumnName,
   /// `CONSTRAINT_NAME`.
   ConstraintName,
+  /// `TABLE_NAME`.
+  TableName,
+  /// `SCHEMA_NAME`.
+  SchemaName,
+  /// `PG_DATATYPE_NAME`.
+  DatatypeName,
   /// `PG_EXCEPTION_DETAIL`.
   Detail,
   /// `PG_EXCEPTION_HINT`.
@@ -223,6 +281,8 @@ pub enum DiagField {
 /// One `GET DIAGNOSTICS` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetDiagStmt {
+  /// Whether the statement reads `STACKED` rather than `CURRENT`.
+  pub stacked: bool,
   /// Requested fields and their targets.
   pub item_li: Vec<(DiagField, RoutinePlace)>,
 }
@@ -291,7 +351,7 @@ pub enum RoutineStmt {
   /// Leave the routine, optionally producing a value.
   Return(Option<Box<RoutineExpr>>),
   /// Emit one `RETURN NEXT` row.
-  ReturnNext(Box<RoutineExpr>),
+  ReturnNext(Box<ReturnNextStmt>),
   /// Run one `RETURN QUERY`.
   ReturnQuery(Box<ReturnQueryStmt>),
   /// Return one record.

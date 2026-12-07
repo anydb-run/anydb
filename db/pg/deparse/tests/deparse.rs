@@ -6,14 +6,15 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, ReplicaIdentity, TableMeta,
 };
+use anydb_gen::SqlWriter;
 use anydb_parser::{AstArena, CreateObject, Node, SetExpr, Stmt, parse};
 use anydb_pg_gen::{
-  PartitionBound, PartitionStrategy, SqlWriter, TriggerEvent, TriggerMeta, TriggerTiming,
-  deparse_expr_sql, deparse_sql, format_type, pg_get_constraintdef, pg_get_expr, pg_get_indexdef,
+  PartitionBound, PartitionStrategy, TriggerEvent, TriggerMeta, TriggerTiming, deparse_expr_sql,
+  deparse_sql, format_type, pg_get_constraintdef, pg_get_expr, pg_get_indexdef,
   pg_get_partbounddef, pg_get_partkeydef, pg_get_triggerdef, pg_get_viewdef, quote_ident,
   quote_literal,
 };
-use hipstr::LocalHipStr;
+use anydb_sql_dialect::PgDialect;
 
 fn roundtrip_expr(sql: &str) {
   let first = deparse_expr_sql(sql).expect("first deparse");
@@ -76,7 +77,8 @@ fn view_definition_roundtrips_through_parser() {
       Some(select) => select,
       None => panic!("view query disappeared"),
     },
-  );
+  )
+  .expect("view deparse");
   assert!(
     text.contains("public"),
     "view must stay schema-qualified: {text}"
@@ -107,7 +109,7 @@ fn index_and_constraint_definition_parse() {
   assert_eq!(def, "NOT NULL id");
 
   let check = ConstraintMeta {
-    name: LocalHipStr::from("orders_positive"),
+    name: "orders_positive".into(),
     pg_oid: 0,
     kind: ConstraintKind::Check,
     conenforced: true,
@@ -192,7 +194,7 @@ fn sample_table() -> TableMeta {
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
-    name: LocalHipStr::from("orders"),
+    name: "orders".into(),
     pg_oid: 16_400,
     phys_table_id: 1024,
     scope_id: None,
@@ -219,7 +221,7 @@ fn select_expression_extraction_handles_writer() {
 }
 
 fn deparse_arena_expr(arena: &AstArena, expr: anydb_parser::ExprAstId) -> String {
-  let mut writer = SqlWriter::new();
+  let mut writer = SqlWriter::<PgDialect>::new();
   anydb_pg_gen::write_expr(arena, expr, &mut writer);
   writer.finish()
 }

@@ -23,8 +23,8 @@ use anydb_index::{Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, Vecto
 use anydb_parser::{
   AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject, AstArena, Constraint,
   CreateExtensionDef, CreateObject, DropBehavior, DropKind, Expr, ExprAstId, FunctionDef, Literal,
-  Node, NodeId, NodeList, PolicyCommand, PublicationAction, Stmt, StmtOptionValue,
-  SubscriptionAction, TableDef, TriggerTiming as ParserTriggerTiming, TypeDefKind, TypeName, parse,
+  Node, NodeId, NodeList, PublicationAction, Stmt, StmtOptionValue, SubscriptionAction, TableDef,
+  TriggerTiming as ParserTriggerTiming, TypeDefKind, TypeName, parse,
 };
 use anydb_partition::{
   BoundValue, DetachPhase, DetachPoll, PartBound, PartValue, Partition, PartitionMeta,
@@ -51,6 +51,7 @@ use anydb_plugin::pg_abi::parse_created_type_def;
 use anydb_plugin_spi::{InstallExtOpt, PluginRegistry};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_spi::{InstalledExtension, PluginTypeDef};
+use anydb_sql_ir::PolicyCommand;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
 use anydb_sysview::relation as sysview_relation;
 use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};

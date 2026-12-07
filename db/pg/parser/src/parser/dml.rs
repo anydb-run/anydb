@@ -1,5 +1,6 @@
 //! Data-modification statements: INSERT, UPDATE, DELETE, MERGE and COPY.
 
+use anydb_sql_ir::MergeMatch;
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
@@ -7,8 +8,8 @@ use super::Parser;
 use crate::{
   ast::{
     ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget, CopyValue,
-    DeleteStmt, Ident, InsertSource, InsertStmt, MergeAction, MergeMatch, MergeSource, MergeStmt,
-    MergeWhen, Node, NodeId, NodeList, OnConflict, Stmt, StmtId, UpdateStmt, WithClause,
+    DeleteStmt, Ident, InsertSource, InsertStmt, MergeAction, MergeSource, MergeStmt, MergeWhen,
+    Node, NodeId, NodeList, OnConflict, Stmt, StmtId, UpdateStmt, WithClause,
   },
   error::{Error, Result},
   keyword::word,

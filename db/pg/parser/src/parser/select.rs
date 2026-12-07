@@ -1,16 +1,16 @@
 //! PostgreSQL 19 SELECT, set-operation, FROM and window parsing.
 
 use anydb_base::{LockStrength, LockWait};
+use anydb_sql_ir::{FrameExclusion, FrameUnit, JoinKind, NullOrder, SortDir};
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
   ast::{
-    Alias, Cte, Distinct, Expr, FetchClause, FrameBound, FrameClause, FrameExclusion, FrameUnit,
-    FromItem, FromKind, GroupingSet, Ident, Join, JoinKind, Limit, LockingClause, Node, NodeId,
-    NodeList, NullOrder, OrderByItem, SelectCore, SelectStmt, SelectTarget, SetExpr, SetOp,
-    SortDir, Stmt, StmtId, WindowDef, WithClause,
+    Alias, Cte, Distinct, Expr, FetchClause, FrameBound, FrameClause, FromItem, FromKind,
+    GroupingSet, Ident, Join, Limit, LockingClause, Node, NodeId, NodeList, OrderByItem,
+    SelectCore, SelectStmt, SelectTarget, SetExpr, SetOp, Stmt, StmtId, WindowDef, WithClause,
   },
   error::{ErrorKind, Result},
   keyword::word,

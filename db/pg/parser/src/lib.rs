@@ -31,27 +31,25 @@ pub use ast::{
   CopyDirection, CopyOption, CopyStmt, CopyTarget, CopyValue, CreateExtensionDef, CreateObject,
   CreateStmt, Cte, DatabaseDef, DeallocateStmt, DeleteStmt, DiscardKind, DiscardStmt, Distinct,
   DoStmt, DropBehavior, DropKind, DropStmt, ExecuteStmt, ExplainOption, ExplainStmt, Expr,
-  ExprAstId, FetchClause, FrameBound, FrameClause, FrameExclusion, FrameUnit, FromItem, FromKind,
-  FunctionArg, FunctionDef, GenericDef, GenericStmt, GrantObject, GrantStmt, GroupingSet, Ident,
-  IndexDef, IndexElem, InsertSource, InsertStmt, Join, JoinKind, Limit, ListenStmt, Literal,
-  LockingClause, MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen, Node, NodeId,
-  NodeList, NotifyStmt, NullOrder, OnConflict, OrderByItem, Parsed, PolicyCommand, PolicyDef,
-  PrepareStmt, PublicationAction, PublicationDef, PublicationTable, RefreshMatViewStmt, ResetStmt,
-  Returning, RoleDef, SchemaDef, SelectCore, SelectStmt, SelectTarget, SequenceDef, SetExpr, SetOp,
-  SetStmt, ShowStmt, SortDir, Stmt, StmtId, StmtOption, StmtOptionValue, SubscriptionAction,
-  SubscriptionDef, TableConstraint, TableDef, TenantAction, TenantDef, TransactionKind,
-  TransactionStmt, TriggerDef, TriggerTiming, TruncateStmt, TypeDef, TypeDefKind, TypeName,
-  UnaryOp, UnlistenStmt, UpdateStmt, UseTenantStmt, VacuumStmt, ViewDef, WhenClause, WindowDef,
-  WithClause,
+  ExprAstId, FetchClause, FrameBound, FrameClause, FromItem, FromKind, FunctionArg, FunctionDef,
+  GenericDef, GenericStmt, GrantObject, GrantStmt, GroupingSet, Ident, IndexDef, IndexElem,
+  InsertSource, InsertStmt, Join, Limit, ListenStmt, Literal, LockingClause, MergeAction,
+  MergeSource, MergeStmt, MergeWhen, Node, NodeId, NodeList, NotifyStmt, OnConflict, OrderByItem,
+  Parsed, PolicyDef, PrepareStmt, PublicationAction, PublicationDef, PublicationTable,
+  RefreshMatViewStmt, ResetStmt, Returning, RoleDef, SchemaDef, SelectCore, SelectStmt,
+  SelectTarget, SequenceDef, SetExpr, SetOp, SetStmt, ShowStmt, Stmt, StmtId, StmtOption,
+  StmtOptionValue, SubscriptionAction, SubscriptionDef, TableConstraint, TableDef, TenantAction,
+  TenantDef, TransactionKind, TransactionStmt, TriggerDef, TriggerTiming, TruncateStmt, TypeDef,
+  TypeDefKind, TypeName, UnaryOp, UnlistenStmt, UpdateStmt, UseTenantStmt, VacuumStmt, ViewDef,
+  WhenClause, WindowDef, WithClause,
 };
-pub use error::{
-  Error, ErrorKind, Result, SQLSTATE_INVALID_ESCAPE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_SYNTAX_ERROR,
-};
+pub use error::{Error, ErrorKind, Result};
 pub use ir::{PgParser, parse_ir};
 pub use keyword::{KeywordCategory, KeywordInfo, lookup, word::*};
 pub use lexer::Lexer;
-pub use parser::{parse, parse_expression};
+pub use parser::{
+  DEFAULT_MAX_DEPTH, ParseOpt, parse, parse_expression, parse_expression_with, parse_with,
+};
 pub use repl::{
   CreateReplicationSlot, DropReplicationSlot, ReplicationCmd, ReplicationKind, ReplicationOption,
   StartReplication, parse_replication_cmd,
