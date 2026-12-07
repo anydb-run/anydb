@@ -1,8 +1,8 @@
 [package]
 name = "anydb_oracle_proto"
-description = "anydb_oracle_proto"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Oracle TNS Thin packet framing primitives"
+keywords = ["oracle", "tns", "wire-protocol", "packet"]
+categories = ["database", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,8 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_net.workspace = true
+anydb_oracle_err.workspace = true
+hio_tls.workspace = true
 thiserror = "2.0.21"

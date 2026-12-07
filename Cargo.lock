@@ -101,6 +101,13 @@ dependencies = [
  "anydb_mariadb_server",
  "anydb_mariadb_sysview",
  "anydb_net",
+ "anydb_oracle_err",
+ "anydb_oracle_parser",
+ "anydb_oracle_plsql",
+ "anydb_oracle_proto",
+ "anydb_oracle_repl",
+ "anydb_oracle_server",
+ "anydb_oracle_sysview",
  "anydb_parser",
  "anydb_partition",
  "anydb_pg_abi",
@@ -627,6 +634,8 @@ dependencies = [
 name = "anydb_oracle_err"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_sql_dialect",
  "thiserror 2.0.21",
 ]
 
@@ -634,6 +643,10 @@ dependencies = [
 name = "anydb_oracle_parser"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_oracle_err",
+ "anydb_sql_dialect",
+ "anydb_sql_ir",
  "thiserror 2.0.21",
 ]
 
@@ -641,6 +654,13 @@ dependencies = [
 name = "anydb_oracle_plsql"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_oracle_err",
+ "anydb_sql_dialect",
+ "anydb_sql_ir",
+ "anydb_sql_vm",
+ "anydb_trigger",
  "thiserror 2.0.21",
 ]
 
@@ -648,6 +668,10 @@ dependencies = [
 name = "anydb_oracle_proto"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_net",
+ "anydb_oracle_err",
+ "hio_tls",
  "thiserror 2.0.21",
 ]
 
@@ -655,6 +679,15 @@ dependencies = [
 name = "anydb_oracle_repl"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_cdc",
+ "anydb_engine_spi",
+ "anydb_net",
+ "anydb_oracle_err",
+ "anydb_oracle_proto",
+ "anydb_store",
+ "hio_sync",
  "thiserror 2.0.21",
 ]
 
@@ -662,6 +695,20 @@ dependencies = [
 name = "anydb_oracle_server"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_engine_spi",
+ "anydb_net",
+ "anydb_oracle_err",
+ "anydb_oracle_parser",
+ "anydb_oracle_plsql",
+ "anydb_oracle_proto",
+ "anydb_oracle_repl",
+ "anydb_oracle_sysview",
+ "anydb_sql_dialect",
+ "anydb_tenant",
+ "anydb_usage",
+ "hio",
+ "hio_sync",
  "thiserror 2.0.21",
 ]
 
@@ -669,6 +716,11 @@ dependencies = [
 name = "anydb_oracle_sysview"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_oracle_err",
+ "anydb_sql_dialect",
+ "anydb_usage",
  "thiserror 2.0.21",
 ]
 

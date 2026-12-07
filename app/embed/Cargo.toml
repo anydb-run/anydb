@@ -60,7 +60,15 @@ mariadb = [
   "dep:anydb_mariadb_repl",
   "dep:anydb_mariadb_server",
 ]
-oracle = []
+oracle = [
+  "dep:anydb_oracle_err",
+  "dep:anydb_oracle_parser",
+  "dep:anydb_oracle_plsql",
+  "dep:anydb_oracle_proto",
+  "dep:anydb_oracle_repl",
+  "dep:anydb_oracle_server",
+  "dep:anydb_oracle_sysview"
+]
 valkey = [
   "dep:anydb_valkey_json",
   "dep:anydb_valkey_lua",
@@ -140,6 +148,13 @@ anydb_valkey_search = { workspace = true, optional = true }
 anydb_valkey_server = { workspace = true, optional = true }
 anydb_valkey_store = { workspace = true, optional = true }
 anydb_net.workspace = true
+anydb_oracle_err = { workspace = true, optional = true }
+anydb_oracle_parser = { workspace = true, optional = true }
+anydb_oracle_plsql = { workspace = true, optional = true }
+anydb_oracle_proto = { workspace = true, optional = true }
+anydb_oracle_repl = { workspace = true, optional = true }
+anydb_oracle_server = { workspace = true, optional = true }
+anydb_oracle_sysview = { workspace = true, optional = true }
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }
 anydb_pg_abi = { workspace = true, optional = true }

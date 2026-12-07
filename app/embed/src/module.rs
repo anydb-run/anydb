@@ -32,6 +32,23 @@ use anydb_mariadb_repl::{MariaDbReplSink, MariaDbReplSource};
 use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
 #[cfg(feature = "mariadb")]
 use anydb_mariadb_sysview as _;
+// The Oracle descriptor binds its server and replication types directly; the
+// remaining front ends stay linked so the `oracle` feature keeps the whole
+// protocol stack intentional.
+#[cfg(feature = "oracle")]
+use anydb_oracle_err as _;
+#[cfg(feature = "oracle")]
+use anydb_oracle_parser as _;
+#[cfg(feature = "oracle")]
+use anydb_oracle_plsql as _;
+#[cfg(feature = "oracle")]
+use anydb_oracle_proto as _;
+#[cfg(feature = "oracle")]
+use anydb_oracle_repl::{OracleReplSink, OracleReplSource};
+#[cfg(feature = "oracle")]
+use anydb_oracle_server::{OracleAuth, OracleServer};
+#[cfg(feature = "oracle")]
+use anydb_oracle_sysview as _;
 // The Valkey descriptor binds its server and replication types directly; the
 // remaining front ends stay linked so the `valkey` feature keeps the whole
 // protocol stack intentional.
@@ -248,10 +265,10 @@ pub struct OracleModule;
 #[cfg(feature = "oracle")]
 impl EngineModuleSpi for OracleModule {
   const KIND: EngineKind = EngineKind::Oracle;
-  type Auth = ModuleAuth<2>;
-  type ReplSource = ModuleRepl<2>;
-  type ReplSink = ModuleRepl<2>;
-  type Server = ModuleServer<2>;
+  type Auth = OracleAuth;
+  type ReplSource = OracleReplSource;
+  type ReplSink = OracleReplSink;
+  type Server = OracleServer;
 }
 
 /// Statically registered Valkey module.
