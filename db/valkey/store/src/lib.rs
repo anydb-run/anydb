@@ -23,6 +23,11 @@ mod key;
 mod keyspace;
 mod meta;
 mod number;
+mod rand;
+mod set;
+mod set_algebra;
+mod set_command;
+mod set_scan;
 mod store;
 mod string;
 mod usage;
@@ -39,11 +44,16 @@ pub use key::{
   STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SubTag, ValkeyType,
   chunk_key, counter_shard_key, counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key,
   gc_queue_end, gc_queue_prefix, hash_data_end, hash_data_start, hash_field_key, hash_index_key,
-  hash_index_start, key_hash8, meta_db_end, meta_db_prefix, meta_key, sub_key, version_end,
-  version_start,
+  hash_index_start, key_hash8, meta_db_end, meta_db_prefix, meta_key, set_data_end, set_data_key,
+  set_data_start, set_index_end, set_index_key, set_index_seek_key, set_index_start, sub_key,
+  version_end, version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{BCT_ENABLED_FLAG, ENCODING_MASK, ValkeyMeta, decode_meta, encode_meta};
+pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE};
+pub use set_scan::{
+  SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,
+};
 pub use store::ValkeyStore;
 pub use string::{Expire, SetCfg, SetOutcome};
 pub use usage::{usage_cfg, usage_key};

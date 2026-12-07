@@ -26,6 +26,9 @@ pub enum Error {
   /// A hash field payload is malformed or out of bounds.
   #[error("corrupt valkey hash field payload")]
   CorruptHash,
+  /// A set member payload is malformed or out of bounds.
+  #[error("corrupt valkey set payload")]
+  CorruptSet,
   /// The container type tag is unknown.
   #[error("unknown valkey container type tag: {0}")]
   TypeTag(u8),
@@ -59,6 +62,9 @@ pub enum Error {
   /// The command options are mutually exclusive or malformed.
   #[error("invalid valkey command option")]
   BadOption,
+  /// A count argument is negative where only non-negative values are valid.
+  #[error("valkey count must be non-negative")]
+  BadCount,
 }
 
 /// Result alias for Valkey store operations.

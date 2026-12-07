@@ -19,6 +19,8 @@ pub(crate) const VERSION_TAG: u8 = b'V';
 pub(crate) const VERSION_END_TAG: u8 = b'W';
 /// End tag of the data sub-key family.
 pub(crate) const DATA_END_TAG: u8 = b'E';
+/// End tag of the secondary index sub-key family.
+pub(crate) const INDEX_END_TAG: u8 = b'J';
 /// Leading byte of every Valkey logical user key.
 pub(crate) const PREFIX: u8 = b'v';
 /// Width of the key hash embedded in a meta key.
@@ -349,6 +351,74 @@ pub fn hash_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) ->
 #[must_use]
 pub fn counter_slot_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, slot: u8) -> Vec<u8> {
   sub_key(tenant_id, db_id, version, SubTag::Counter, &[slot])
+}
+
+/// Builds the primary `D` membership row of one set member.
+#[must_use]
+pub fn set_data_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  member: &[u8],
+) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, member)
+}
+
+/// Builds the inclusive start of the set membership rows of one version.
+#[must_use]
+pub fn set_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+}
+
+/// Builds the exclusive end of the set membership rows of one version.
+#[must_use]
+pub fn set_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, db_id, version)
+}
+
+/// Builds one `I` sampling-index row from its random rank and member hash.
+///
+/// The random rank prefixes the member hash so every index row of a version is
+/// uniformly spread over the 64-bit rank space for O(1) random `Seek` sampling.
+#[must_use]
+pub fn set_index_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  rank_be: &[u8; 8],
+  hash8: &[u8; KEY_HASH_LEN],
+) -> Vec<u8> {
+  let mut payload = [0_u8; 16];
+  payload[..8].copy_from_slice(rank_be);
+  payload[8..].copy_from_slice(hash8);
+  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+}
+
+/// Builds the seek point of one random rank inside a set sampling index.
+#[must_use]
+pub fn set_index_seek_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  rank_be: &[u8; 8],
+) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Index, rank_be)
+}
+
+/// Builds the inclusive start of the set sampling index of one version.
+#[must_use]
+pub fn set_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+}
+
+/// Builds the exclusive end of the set sampling index of one version.
+#[must_use]
+pub fn set_index_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  let mut out = db_prefix(tenant_id, db_id);
+  out.push(VERSION_TAG);
+  out.extend_from_slice(&version.to_be_bytes());
+  out.push(INDEX_END_TAG);
+  out
 }
 
 /// Builds the GC queue prefix of one tenant and database.

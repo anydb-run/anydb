@@ -1,0 +1,321 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  Error, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
+  set_data_key, set_index_end, set_index_start,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn set_now(ms: u64) {
+  NOW_MS.with(|cell| cell.set(ms));
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+struct Fixture {
+  store: ValkeyStore<MockTiKvClient>,
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+}
+
+fn fixture() -> Fixture {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  Fixture {
+    store,
+    cluster,
+    keyspace,
+  }
+}
+
+impl Fixture {
+  fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| decode_meta(&raw).unwrap())
+  }
+
+  fn row(&self, version: u64, member: &[u8]) -> Option<Vec<u8>> {
+    let physical = self
+      .keyspace
+      .pack(&set_data_key(tenant(), db(), version, member));
+    self.cluster.get_value(&physical, self.cluster.tso_one())
+  }
+
+  fn index_pair_li(&self, version: u64) -> Vec<KeyValue> {
+    let begin = self
+      .keyspace
+      .pack(&set_index_start(tenant(), db(), version));
+    let end = self.keyspace.pack(&set_index_end(tenant(), db(), version));
+    self
+      .cluster
+      .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
+      .into_iter()
+      .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
+      .collect()
+  }
+}
+
+fn drain_all(store: &ValkeyStore<MockTiKvClient>) -> GcDrain {
+  let mut total = GcDrain::default();
+  for _ in 0..64 {
+    let drain = block_on(store.drain_gc(16)).unwrap();
+    total.task_cnt += drain.task_cnt;
+    total.key_cnt += drain.key_cnt;
+    if drain.task_cnt == 0 && drain.key_cnt == 0 {
+      break;
+    }
+  }
+  total
+}
+
+fn member_li(prefix: &str, cnt: usize) -> Vec<Vec<u8>> {
+  (0..cnt)
+    .map(|idx| format!("{prefix}{idx:03}").into_bytes())
+    .collect()
+}
+
+#[test]
+fn sadd_srem_membership_and_cardinality() {
+  let f = fixture();
+  let a = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+  assert_eq!(block_on(f.store.sadd(b"s", &a)).unwrap(), 3);
+  assert_eq!(block_on(f.store.sadd(b"s", &a)).unwrap(), 0);
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 3);
+  assert!(block_on(f.store.sismember(b"s", b"a")).unwrap());
+  assert!(!block_on(f.store.sismember(b"s", b"x")).unwrap());
+  assert_eq!(
+    block_on(
+      f.store
+        .smismember(b"s", &[b"a".to_vec(), b"x".to_vec(), b"c".to_vec()])
+    )
+    .unwrap(),
+    vec![true, false, true]
+  );
+  let mut live = block_on(f.store.smembers(b"s")).unwrap();
+  live.sort();
+  assert_eq!(live, a);
+  assert_eq!(
+    block_on(f.store.srem(b"s", &[b"a".to_vec(), b"x".to_vec()])).unwrap(),
+    1
+  );
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 2);
+}
+
+#[test]
+fn inline_set_promotes_past_the_byte_threshold() {
+  let f = fixture();
+  let small = member_li("m", 42);
+  assert_eq!(block_on(f.store.sadd(b"s", &small)).unwrap(), 42);
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(meta.encoding_tag(), 0);
+  assert_eq!(meta.exact_len, 42);
+
+  let extra = b"promote".to_vec();
+  let extra_li = [extra.clone()];
+  assert_eq!(block_on(f.store.sadd(b"s", &extra_li)).unwrap(), 1);
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(meta.exact_len, -1);
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 43);
+  assert!(f.row(meta.version, &extra).is_some());
+  let index_li = f.index_pair_li(meta.version);
+  assert_eq!(index_li.len(), 43);
+  assert!(index_li.iter().any(|(_, value)| value == &extra));
+  assert_eq!(
+    block_on(
+      f.store
+        .smismember(b"s", &[extra.clone(), small[0].clone(), b"absent".to_vec()])
+    )
+    .unwrap(),
+    vec![true, true, false]
+  );
+}
+
+#[test]
+fn oversized_member_promotes_without_a_u16_cast_error() {
+  let f = fixture();
+  let small = [b"small".to_vec()];
+  assert_eq!(block_on(f.store.sadd(b"big", &small)).unwrap(), 1);
+  assert_eq!(f.meta(b"big").unwrap().encoding_tag(), 0);
+
+  let big = vec![b'x'; 70_000];
+  let big_li = [big.clone()];
+  assert_eq!(block_on(f.store.sadd(b"big", &big_li)).unwrap(), 1);
+  let meta = f.meta(b"big").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(block_on(f.store.scard(b"big")).unwrap(), 2);
+  assert!(block_on(f.store.sismember(b"big", &big)).unwrap());
+  assert!(block_on(f.store.sismember(b"big", b"small")).unwrap());
+  assert_eq!(f.row(meta.version, &big), Some(Vec::new()));
+  let index_li = f.index_pair_li(meta.version);
+  assert_eq!(index_li.len(), 2);
+  assert!(index_li.iter().any(|(_, value)| value == &big));
+
+  let mut got = block_on(f.store.smembers(b"big")).unwrap();
+  got.sort();
+  let mut expected = vec![b"small".to_vec(), big.clone()];
+  expected.sort();
+  assert_eq!(got, expected);
+  assert_eq!(block_on(f.store.srem(b"big", &big_li)).unwrap(), 1);
+  assert_eq!(block_on(f.store.scard(b"big")).unwrap(), 1);
+  assert!(block_on(f.store.sismember(b"big", b"small")).unwrap());
+}
+
+#[test]
+fn wrong_type_is_rejected_on_every_command() {
+  let f = fixture();
+  block_on(f.store.set(b"str", b"v", SetCfg::default())).unwrap();
+  let pair = [b"a".to_vec()];
+  assert!(matches!(
+    block_on(f.store.sadd(b"str", &pair)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.srem(b"str", &pair)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.sismember(b"str", b"a")),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.smismember(b"str", &pair)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.scard(b"str")),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.smembers(b"str")),
+    Err(Error::WrongType)
+  ));
+
+  block_on(f.store.sadd(b"set", &pair)).unwrap();
+  assert!(matches!(
+    block_on(f.store.smove(b"set", b"str", b"a")),
+    Err(Error::WrongType)
+  ));
+}
+
+#[test]
+fn ttl_expiry_drops_the_container_and_queues_gc() {
+  let f = fixture();
+  let seed_li = member_li("t", 70);
+  block_on(f.store.sadd(b"s", &seed_li)).unwrap();
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert!(block_on(f.store.expire(b"s", 1)).unwrap());
+
+  set_now(now_ms() + 2_000);
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 0);
+  assert!(f.meta(b"s").is_none());
+
+  drain_all(&f.store);
+  assert!(f.index_pair_li(meta.version).is_empty());
+  set_now(1_700_000_000_000);
+}
+
+#[test]
+fn removing_the_last_member_drops_an_external_set() {
+  let f = fixture();
+  let seed_li = member_li("e", 70);
+  block_on(f.store.sadd(b"s", &seed_li)).unwrap();
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(block_on(f.store.srem(b"s", &seed_li)).unwrap(), 70);
+  assert!(f.meta(b"s").is_none());
+  assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 0);
+
+  drain_all(&f.store);
+  assert!(f.index_pair_li(meta.version).is_empty());
+}
+
+#[test]
+fn smove_moves_atomically_between_sets() {
+  let f = fixture();
+  block_on(f.store.sadd(b"src", &[b"a".to_vec(), b"b".to_vec()])).unwrap();
+  block_on(f.store.sadd(b"dst", &[b"c".to_vec()])).unwrap();
+
+  assert!(block_on(f.store.smove(b"src", b"dst", b"a")).unwrap());
+  assert!(!block_on(f.store.sismember(b"src", b"a")).unwrap());
+  assert!(block_on(f.store.sismember(b"dst", b"a")).unwrap());
+  assert_eq!(block_on(f.store.scard(b"src")).unwrap(), 1);
+  assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 2);
+
+  assert!(!block_on(f.store.smove(b"src", b"dst", b"missing")).unwrap());
+  assert!(!block_on(f.store.smove(b"gone", b"dst", b"a")).unwrap());
+  assert!(block_on(f.store.smove(b"src", b"src", b"b")).unwrap());
+  assert!(!block_on(f.store.smove(b"src", b"src", b"missing")).unwrap());
+
+  assert!(block_on(f.store.smove(b"src", b"dst", b"b")).unwrap());
+  assert!(f.meta(b"src").is_none());
+  assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 3);
+}
+
+#[test]
+fn smove_promotes_the_destination_when_needed() {
+  let f = fixture();
+  let fill = member_li("f", 42);
+  block_on(f.store.sadd(b"dst", &fill)).unwrap();
+  assert_eq!(f.meta(b"dst").unwrap().encoding_tag(), 0);
+  block_on(f.store.sadd(b"src", &[b"moved".to_vec()])).unwrap();
+  assert!(block_on(f.store.smove(b"src", b"dst", b"moved")).unwrap());
+  let meta = f.meta(b"dst").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(block_on(f.store.scard(b"dst")).unwrap(), 43);
+  assert!(block_on(f.store.sismember(b"dst", b"moved")).unwrap());
+}
+
+#[test]
+fn del_keeps_rows_until_the_bounded_gc_runs() {
+  let f = fixture();
+  let seed_li = member_li("d", 70);
+  block_on(f.store.sadd(b"s", &seed_li)).unwrap();
+  let meta = f.meta(b"s").unwrap();
+  assert_eq!(block_on(f.store.del(&[b"s".to_vec()])).unwrap(), 1);
+  assert!(f.meta(b"s").is_none());
+  assert!(!f.index_pair_li(meta.version).is_empty());
+
+  let drain = drain_all(&f.store);
+  assert_eq!(drain.task_cnt, 1);
+  assert!(f.index_pair_li(meta.version).is_empty());
+  assert!(f.row(meta.version, &seed_li[0]).is_none());
+}
