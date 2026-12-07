@@ -290,6 +290,23 @@ fn oversized_string_and_element_count_are_rejected() {
 }
 
 #[test]
+fn dangling_expiry_before_eof_is_rejected() {
+  let mut ms_body = vec![0xFC];
+  ms_body.extend_from_slice(&1_700_000_000_000_u64.to_le_bytes());
+  assert!(matches!(
+    decode_snapshot(&framed(&ms_body)),
+    Err(Error::Corrupt)
+  ));
+
+  let mut sec_body = vec![0xFD];
+  sec_body.extend_from_slice(&1_700_000_000_u32.to_le_bytes());
+  assert!(matches!(
+    decode_snapshot(&framed(&sec_body)),
+    Err(Error::Corrupt)
+  ));
+}
+
+#[test]
 fn double_expiry_before_a_key_is_rejected() {
   let mut body = vec![0xFC];
   body.extend_from_slice(&1_700_000_000_000_u64.to_le_bytes());

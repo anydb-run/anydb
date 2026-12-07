@@ -7,6 +7,24 @@ use anydb_sql_vm::CallCfg;
 use crate::support::{block_on, builtin_host, row};
 
 #[test]
+fn sys_qualified_create_temporary_keeps_the_blob_kind() {
+  let block = compile_block(
+    "DECLARE
+       b BLOB;
+       n NUMBER;
+     BEGIN
+       SYS.DBMS_LOB.CREATETEMPORARY(b, TRUE);
+       DBMS_LOB.WRITEAPPEND(b, 2, UTL_RAW.CAST_TO_RAW('ab'));
+       n := DBMS_LOB.GETLENGTH(b);
+     END;",
+  )
+  .expect("compiles");
+  let mut host = builtin_host();
+  let outcome = block_on(run_block(&block, &mut host, CallCfg::default())).expect("runs");
+  assert_eq!(outcome.value("N"), Some(&OwnedDatum::Int8(2)));
+}
+
+#[test]
 fn dbms_output_writes_through_the_marker_seam() {
   let block = compile_block(
     "BEGIN

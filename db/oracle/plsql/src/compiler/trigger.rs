@@ -162,7 +162,11 @@ impl Compiler<'_> {
     for name in ctx.event_var_li.keys() {
       pseudo_decl_li.push(hidden_bool(name.clone(), false));
     }
-    block.decl_li.extend(pseudo_decl_li.iter().cloned());
+    // Hidden row and event variables must precede user declarations so that
+    // a `DECLARE` initializer may reference `:NEW` or `:OLD`.
+    let mut decl_li = pseudo_decl_li.clone();
+    decl_li.append(&mut block.decl_li);
+    block.decl_li = decl_li;
     let event_var_li = ctx
       .event_var_li
       .into_iter()

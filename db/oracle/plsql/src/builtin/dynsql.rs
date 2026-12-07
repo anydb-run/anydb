@@ -125,13 +125,20 @@ impl DbmsSql {
   /// `BIND_VARIABLE`: records one named value.
   pub fn bind_variable(&mut self, id: i64, name: &str, value: OwnedDatum) -> Result<()> {
     let cursor = self.require_mut(id)?;
-    let name = name.to_ascii_uppercase();
-    if !cursor.bind_li.iter().any(|(key, _)| key == &name) && cursor.bind_li.len() >= MAX_BIND_CNT {
+    let key = name.trim();
+    let key = key.strip_prefix(':').unwrap_or(key).to_ascii_uppercase();
+    if !cursor.bind_li.iter().any(|(existing, _)| existing == &key)
+      && cursor.bind_li.len() >= MAX_BIND_CNT
+    {
       return Err(Error::builtin(6_502, "too many bind variables"));
     }
-    match cursor.bind_li.iter_mut().find(|(key, _)| key == &name) {
+    match cursor
+      .bind_li
+      .iter_mut()
+      .find(|(existing, _)| existing == &key)
+    {
       Some((_, slot)) => *slot = value,
-      None => cursor.bind_li.push((name, value)),
+      None => cursor.bind_li.push((key, value)),
     }
     Ok(())
   }

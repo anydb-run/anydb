@@ -456,6 +456,41 @@ fn updating_of_column_is_resolved_into_the_descriptor() {
 }
 
 #[test]
+fn declare_initializer_can_reference_new_values() {
+  let trigger = compile_trigger(
+    "CREATE OR REPLACE TRIGGER t_bi
+     BEFORE INSERT ON t
+     FOR EACH ROW
+     DECLARE
+       v NUMBER := :NEW.id;
+     BEGIN
+       :NEW.id := v + 1;
+     END;",
+  )
+  .expect("compiles");
+  let meta = table_meta();
+  let set = set_of(&trigger, &meta);
+  let mut host = OracleHost::new(vec![trigger], meta.clone());
+  let mut spill = TestSpill::default();
+  let guard = StackGuard::new(16);
+  let mut runner = TriggerRunner::<_, _, OracleDialect>::new(
+    &meta,
+    &set,
+    &mut host,
+    &mut spill,
+    &guard,
+    ReplRole::Origin,
+  );
+  let action = block_on(runner.before_row(Event::Insert, None, row(5, "x"), &[])).expect("fires");
+  match action.action {
+    Action::Proceed(rewritten) => {
+      assert_eq!(rewritten.val_li[0], OwnedDatum::Int8(6));
+    }
+    other => panic!("unexpected action {other:?}"),
+  }
+}
+
+#[test]
 fn statement_level_rejects_row_references() {
   let error = compile_trigger(
     "CREATE OR REPLACE TRIGGER t_bs

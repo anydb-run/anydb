@@ -83,6 +83,34 @@ fn role_reports_master_then_slave_for_the_same_tenant() {
 }
 
 #[test]
+fn info_replication_reports_ascii_zero_id_before_full_resync() {
+  let server = ValkeyServer::with_auth(auth(&[]));
+  let mut session = session();
+  assert_eq!(
+    run(&server, &mut session, &["AUTH", "alice@acme", "secret"]).0,
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run(&server, &mut session, &["REPLICAOF", "10.0.0.1", "6380"]).0,
+    "+OK\r\n"
+  );
+  let (out, _) = run(&server, &mut session, &["INFO", "replication"]);
+  assert!(
+    out.contains("master_replid:0000000000000000000000000000000000000000\r\n"),
+    "unexpected identifier field: {out:?}"
+  );
+  assert!(!out.contains('\0'), "identifier must not carry NUL bytes");
+}
+
+#[test]
+fn role_rejects_trailing_arguments() {
+  let server = ValkeyServer::default();
+  let mut session = session();
+  let (out, _) = run(&server, &mut session, &["ROLE", "extra"]);
+  assert!(out.starts_with("-ERR"), "expected arity error, got {out}");
+}
+
+#[test]
 fn replication_state_is_isolated_per_tenant() {
   let server = ValkeyServer::with_auth(auth_two_tenant());
   let mut alice = session();

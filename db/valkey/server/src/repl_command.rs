@@ -13,7 +13,7 @@ use anydb_base::TenantId;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
 };
-use anydb_valkey_repl::{ReplicaCfg, ReplicaClient, ReplicaState};
+use anydb_valkey_repl::{ReplicaCfg, ReplicaClient, ReplicaState, is_repl_id};
 use hio_buf::LocalBufMut;
 
 use crate::{
@@ -25,6 +25,9 @@ use crate::{
 
 /// Upper bound of one upstream host name.
 const MAX_REPLICA_HOST_BYTES: usize = 255;
+
+/// Identifier reported before the primary hands out a real one.
+const ZERO_REPL_ID: &str = "0000000000000000000000000000000000000000";
 
 /// One configured upstream link of a single tenant.
 #[derive(Debug)]
@@ -193,7 +196,12 @@ impl ValkeyServer {
       Some(upstream) => {
         let client = upstream.client();
         let link = if upstream.is_linked() { "up" } else { "down" };
-        let repl_id = String::from_utf8_lossy(client.repl_id()).into_owned();
+        let raw_repl_id = client.repl_id();
+        let repl_id = if is_repl_id(raw_repl_id) {
+          String::from_utf8_lossy(raw_repl_id).into_owned()
+        } else {
+          ZERO_REPL_ID.to_owned()
+        };
         let progress = match client.state() {
           ReplicaState::Snapshot => 1,
           _ => 0,

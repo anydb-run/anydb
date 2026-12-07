@@ -180,9 +180,12 @@ impl ReplicaClient {
   /// Rejects an empty host, a zero port and a non-hexadecimal checkpoint id.
   pub fn new(cfg: ReplicaCfg) -> Result<Self> {
     validate_cfg(&cfg)?;
+    // Before the first `+FULLRESYNC` the link reports the all-zero identifier
+    // Valkey renders in `INFO replication`. ASCII `0` bytes keep that field
+    // printable, unlike NUL padding, which clients truncate or reject.
     let (repl_id, offset) = match cfg.checkpoint {
       Some(pos) => (pos.repl_id, pos.offset),
-      None => ([0_u8; REPL_ID_LEN], 0),
+      None => ([b'0'; REPL_ID_LEN], 0),
     };
     Ok(Self {
       cfg,
@@ -396,6 +399,13 @@ impl ReplicaClient {
         Ok(true)
       }
       Payload::Fixed(remaining) => {
+        // A `$0` header closes the payload immediately. Waiting for a byte
+        // that never arrives would stall a truncated snapshot, so the trailer
+        // is validated now and a missing `EOF` record surfaces as corruption.
+        if remaining == 0 {
+          self.finish_snapshot()?;
+          return Ok(true);
+        }
         if self.input.is_empty() {
           return Ok(false);
         }

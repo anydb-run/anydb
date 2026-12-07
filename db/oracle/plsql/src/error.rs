@@ -1,6 +1,6 @@
 use core::result;
 
-use anydb_oracle_err::{Error as OracleError, format_ora_code};
+use anydb_oracle_err::{Error as OracleError, format_ora_code, lookup_ora};
 use anydb_sql_vm::Error as VmError;
 use thiserror::Error;
 
@@ -93,27 +93,52 @@ impl Error {
     }
   }
 
-  /// Numeric `ORA` code a client would observe for this failure.
+  /// Canonical `ORA-xxxxx` code a client would observe for this failure.
+  ///
+  /// The return type is a static string so callers can use it without
+  /// allocating. A built-in code outside the catalogue shares the canonical
+  /// spelling of its family; use [`Self::ora_code_text`] when the exact
+  /// numeric spelling matters.
   #[must_use]
-  pub fn ora_code(&self) -> String {
+  pub fn ora_code(&self) -> &'static str {
     match self {
-      Self::Db(err) => err.diag().code.to_owned(),
-      Self::InvalidErrorNumber => String::from("ORA-21000"),
+      Self::Db(err) => err.diag().code,
+      Self::InvalidErrorNumber => "ORA-21000",
       Self::Parse { .. } | Self::Limit { .. } | Self::DepthLimit | Self::DuplicateName(_) => {
-        String::from("ORA-06550")
+        "ORA-06550"
       }
-      Self::Unsupported(_) => String::from("ORA-00900"),
-      Self::UndefinedName(_) | Self::UndefinedCursor(_) => String::from("ORA-00904"),
+      Self::Unsupported(_) => "ORA-00900",
+      Self::UndefinedName(_) | Self::UndefinedCursor(_) => "ORA-00904",
       Self::Vm(_) | Self::StateCorrupt(_) | Self::StateTooLarge(_) | Self::StateDatum => {
-        String::from("ORA-06502")
+        "ORA-06502"
       }
-      Self::ArgCount { .. } => String::from("ORA-06553"),
-      Self::Builtin { code, .. } => format_ora_code(*code),
-      Self::TriggerNewImmutable => String::from("ORA-04084"),
-      Self::TriggerOldImmutable => String::from("ORA-04085"),
-      Self::TriggerRowRefStatement => String::from("ORA-04082"),
-      Self::TriggerRefOutside => String::from("ORA-06550"),
+      Self::ArgCount { .. } => "ORA-06553",
+      Self::Builtin { code, .. } => builtin_ora_code(*code),
+      Self::TriggerNewImmutable => "ORA-04084",
+      Self::TriggerOldImmutable => "ORA-04085",
+      Self::TriggerRowRefStatement => "ORA-04082",
+      Self::TriggerRefOutside => "ORA-06550",
     }
+  }
+
+  /// Fully spelled `ORA-xxxxx` code, including a non-catalogue built-in code.
+  #[must_use]
+  pub fn ora_code_text(&self) -> String {
+    match self {
+      Self::Builtin { code, .. } => format_ora_code(*code),
+      _ => self.ora_code().to_owned(),
+    }
+  }
+}
+
+/// Canonical static code of one built-in package diagnostic.
+fn builtin_ora_code(code: u32) -> &'static str {
+  match code {
+    20_000..=20_999 => "ORA-20000",
+    21_560 => "ORA-21560",
+    1_008 => "ORA-01008",
+    22_275 => "ORA-22275",
+    _ => lookup_ora(code).map_or("ORA-06502", |spec| spec.code),
   }
 }
 

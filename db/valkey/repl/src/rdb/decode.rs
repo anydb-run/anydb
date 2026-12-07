@@ -404,6 +404,11 @@ impl RdbDecoder {
           }));
         }
         RdbItem::Eof { checksum } => {
+          // An expiry opcode must be followed by the key it belongs to, so a
+          // dangling one right before `EOF` marks a truncated snapshot.
+          if self.expire_at_ms.is_some() {
+            return Err(Error::Corrupt);
+          }
           self.checksum = checksum;
           self.finished = true;
           return Ok(None);

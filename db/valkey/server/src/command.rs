@@ -276,6 +276,10 @@ impl ValkeyServer {
       return self.cmd_replicaof(session, list, out);
     }
     if name.eq_ignore_ascii_case(b"ROLE") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
       return self.cmd_role(session, out);
     }
     if name.eq_ignore_ascii_case(b"ECHO") {

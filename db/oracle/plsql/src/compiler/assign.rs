@@ -164,7 +164,7 @@ impl Compiler<'_> {
     }
     self.expect_symbol(";")?;
     if !into_li.is_empty() {
-      if name == "DBMS_LOB.CREATETEMPORARY" {
+      if crate::builtin::normalize(&name) == "DBMS_LOB.CREATETEMPORARY" {
         let kind = into_li
           .first()
           .and_then(|place| match place {

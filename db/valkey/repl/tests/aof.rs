@@ -234,6 +234,25 @@ fn malformed_commands_fail_with_corrupt() {
   ));
 }
 
+#[test]
+fn nan_sorted_set_score_is_rejected_by_the_writer() {
+  let source = AbortSource::new();
+  let mut writer = AofWriter::new();
+  let entry = AofEntry::Put {
+    db_id: 0,
+    key: b"zset".to_vec(),
+    expire_at_ms: None,
+    value: AofValue::ZSet(vec![ZSetItem {
+      member: b"m".to_vec(),
+      score: f64::NAN,
+    }]),
+  };
+  assert!(matches!(
+    writer.write(&entry, TimeoutBudget::empty(), &source.token()),
+    Err(Error::Aof("NaN sorted-set score"))
+  ));
+}
+
 fn command(arg_li: &[&[u8]]) -> Vec<u8> {
   let element_li = arg_li
     .iter()

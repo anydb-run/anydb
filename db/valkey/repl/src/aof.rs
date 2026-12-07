@@ -249,6 +249,11 @@ impl AofWriter {
         if item_li.is_empty() {
           return Ok(false);
         }
+        // `NaN` has no textual form the reader accepts, so writing it would
+        // emit a `ZADD` that replays as `Error::Corrupt` instead of a score.
+        if item_li.iter().any(|item| item.score.is_nan()) {
+          return Err(Error::Aof("NaN sorted-set score"));
+        }
         let score_li: Vec<String> = item_li.iter().map(|item| score_text(item.score)).collect();
         let mut arg_li = Vec::with_capacity(2 + item_li.len() * 2);
         arg_li.push(CMD_ZADD);

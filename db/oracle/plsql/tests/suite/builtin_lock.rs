@@ -5,8 +5,9 @@ use anydb_oracle_plsql::{
   Error,
   builtin::{DbmsLock, LockMode, LockTarget, MemoryLockStore},
 };
+use anydb_sql_vm::RoutineHostSpi;
 
-use crate::support::block_on;
+use crate::support::{BuiltinMockHost, block_on, builtin_host};
 
 fn owner(tag: u8) -> LeaseOwnerId {
   LeaseOwnerId::new([tag; 16])
@@ -129,6 +130,58 @@ fn abort_token_cancels_a_waiting_request() {
   let error = block_on(second.request(&LockTarget::Id(14), LockMode::Exclusive, 10_000, false))
     .expect_err("aborted");
   assert!(matches!(error, Error::Builtin { code: 1013, .. }));
+}
+
+fn builtin_session() -> (BuiltinMockHost, MemoryLockStore) {
+  let host = builtin_host();
+  let store = host.lock().store().clone();
+  (host, store)
+}
+
+#[test]
+fn requesting_any_held_mode_reports_already_held() {
+  let store = MemoryLockStore::new();
+  let mut session = lock(&store, 1);
+  assert_eq!(request(&mut session, 15, LockMode::Share), 0);
+  assert_eq!(request(&mut session, 15, LockMode::Exclusive), 4);
+  let mut other = lock(&store, 2);
+  assert_eq!(request(&mut other, 15, LockMode::Share), 0);
+}
+
+#[test]
+fn release_on_commit_drops_the_grant_at_commit() {
+  let (mut host, store) = builtin_session();
+  assert_eq!(
+    block_on(
+      host
+        .lock_mut()
+        .request(&LockTarget::Id(16), LockMode::Exclusive, 0, true)
+    )
+    .expect("request"),
+    0
+  );
+  let mut other = lock(&store, 2);
+  assert_eq!(request(&mut other, 16, LockMode::Exclusive), 1);
+  block_on(host.commit()).expect("commit");
+  assert_eq!(request(&mut other, 16, LockMode::Exclusive), 0);
+}
+
+#[test]
+fn release_on_commit_drops_the_grant_at_rollback() {
+  let (mut host, store) = builtin_session();
+  assert_eq!(
+    block_on(
+      host
+        .lock_mut()
+        .request(&LockTarget::Id(17), LockMode::Exclusive, 0, true)
+    )
+    .expect("request"),
+    0
+  );
+  let mut other = lock(&store, 2);
+  assert_eq!(request(&mut other, 17, LockMode::Exclusive), 1);
+  block_on(host.rollback()).expect("rollback");
+  assert_eq!(request(&mut other, 17, LockMode::Exclusive), 0);
 }
 
 #[test]

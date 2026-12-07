@@ -74,6 +74,26 @@ fn dml_reports_the_affected_row_count() {
 }
 
 #[test]
+fn bind_variable_accepts_a_leading_colon() {
+  let mut host = builtin_host();
+  let (sql, inner) = host.sql_host();
+  let id = sql.open_cursor().expect("open");
+  sql
+    .parse(id, "SELECT id FROM t WHERE id = :id")
+    .expect("parse");
+  sql
+    .bind_variable(id, ":id", OwnedDatum::Int8(7))
+    .expect("bind");
+  inner.set_row_li("SELECT", vec![row(7)]);
+  assert_eq!(block_on(sql.execute(inner, id)).expect("execute"), 0);
+  assert_eq!(sql.fetch(id).expect("fetch"), 1);
+  assert_eq!(
+    sql.column_value(id, 1).expect("column"),
+    OwnedDatum::Int8(7)
+  );
+}
+
+#[test]
 fn unbound_bind_variable_is_rejected() {
   let mut host = builtin_host();
   let (sql, inner) = host.sql_host();

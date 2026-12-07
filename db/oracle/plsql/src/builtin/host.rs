@@ -20,7 +20,7 @@ use super::{
   output::DbmsOutput,
   random::{DbmsRandom, StringOpt},
   raw,
-  value::{any_text, arg, conversion, int_arg, int_arg_or, text, text_arg, text_array},
+  value::{any_text, arg, conversion, int_arg, int_arg_or, raw_datum, text, text_arg, text_array},
 };
 use crate::{
   Error, Result,
@@ -510,11 +510,13 @@ where
   }
 
   async fn commit(&mut self) -> VmResult<()> {
-    self.inner.commit().await
+    self.inner.commit().await?;
+    self.lock.release_on_commit_grants().await.map_err(vm_error)
   }
 
   async fn rollback(&mut self) -> VmResult<()> {
-    self.inner.rollback().await
+    self.inner.rollback().await?;
+    self.lock.release_on_commit_grants().await.map_err(vm_error)
   }
 
   async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {
@@ -551,7 +553,7 @@ fn part_of(value: &OwnedDatum) -> Result<OwnedPart> {
 fn part_datum(part: OwnedPart) -> OwnedDatum {
   match part {
     OwnedPart::Text(value) => text(value),
-    OwnedPart::Raw(value) => super::value::raw_datum(value),
+    OwnedPart::Raw(value) => raw_datum(value),
   }
 }
 

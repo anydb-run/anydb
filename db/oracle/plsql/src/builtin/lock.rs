@@ -9,7 +9,11 @@
 //! node's lock.
 
 use core::{error::Error as CoreError, fmt, future::Future, result::Result as StdResult};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+  cell::RefCell,
+  collections::{BTreeMap, BTreeSet},
+  rc::Rc,
+};
 
 use anydb_base::LeaseOwnerId;
 use anydb_catalog::{
@@ -112,18 +116,16 @@ impl LockMode {
   /// Whether two modes may be held on one lock at the same time.
   #[must_use]
   pub const fn compatible(self, other: Self) -> bool {
-    use LockMode::{Exclusive, Null, RowExclusive, RowShare, Share, ShareRowExclusive};
     match (self, other) {
-      (Null, _) | (_, Null) => true,
-      (Exclusive, _) | (_, Exclusive) => false,
-      (RowShare, _) | (_, RowShare) => true,
-      (RowExclusive, RowExclusive) => true,
-      (RowExclusive, Share | ShareRowExclusive) | (Share | ShareRowExclusive, RowExclusive) => {
-        false
-      }
-      (Share, Share) => true,
-      (Share, ShareRowExclusive) | (ShareRowExclusive, Share) => false,
-      (ShareRowExclusive, ShareRowExclusive) => false,
+      (Self::Null, _) | (_, Self::Null) => true,
+      (Self::Exclusive, _) | (_, Self::Exclusive) => false,
+      (Self::RowShare, _) | (_, Self::RowShare) => true,
+      (Self::RowExclusive, Self::RowExclusive) => true,
+      (Self::RowExclusive, Self::Share | Self::ShareRowExclusive)
+      | (Self::Share | Self::ShareRowExclusive, Self::RowExclusive) => false,
+      (Self::Share, Self::Share) => true,
+      (Self::Share, Self::ShareRowExclusive) | (Self::ShareRowExclusive, Self::Share) => false,
+      (Self::ShareRowExclusive, Self::ShareRowExclusive) => false,
     }
   }
 }
@@ -360,6 +362,7 @@ pub struct DbmsLock<L: LockStore> {
   store: L,
   owner_id: LeaseOwnerId,
   handle_li: BTreeMap<String, u64>,
+  commit_li: BTreeSet<(u8, u64)>,
   ttl_ms: u64,
 }
 
@@ -370,6 +373,7 @@ impl<L: LockStore> DbmsLock<L> {
       store,
       owner_id,
       handle_li: BTreeMap::new(),
+      commit_li: BTreeSet::new(),
       ttl_ms: DEFAULT_LOCK_TTL_MS,
     }
   }
@@ -415,7 +419,7 @@ impl<L: LockStore> DbmsLock<L> {
     target: &LockTarget,
     mode: LockMode,
     timeout_ms: i64,
-    _release_on_commit: bool,
+    release_on_commit: bool,
   ) -> Result<i64> {
     let id = self.resolve(target)?;
     if mode == LockMode::Null {
@@ -425,7 +429,12 @@ impl<L: LockStore> DbmsLock<L> {
     for _ in 0..MAX_RETRY {
       self.check_abort()?;
       match self.try_grant(id, mode).await? {
-        GrantOutcome::Granted => return Ok(0),
+        GrantOutcome::Granted => {
+          if release_on_commit {
+            self.commit_li.insert((id.kind.as_u8(), id.value));
+          }
+          return Ok(0);
+        }
         GrantOutcome::AlreadyHeld => return Ok(4),
         GrantOutcome::Busy => {}
       }
@@ -497,6 +506,27 @@ impl<L: LockStore> DbmsLock<L> {
   /// `RELEASE`: drops every grant owned by this session.
   pub async fn release(&mut self, target: &LockTarget) -> Result<i64> {
     let id = self.resolve(target)?;
+    let status = self.release_id(id).await?;
+    if status == 0 {
+      self.commit_li.remove(&(id.kind.as_u8(), id.value));
+    }
+    Ok(status)
+  }
+
+  /// Releases every grant that asked to be freed on commit or rollback.
+  pub async fn release_on_commit_grants(&mut self) -> Result<()> {
+    let key_li: Vec<(u8, u64)> = self.commit_li.iter().copied().collect();
+    self.commit_li.clear();
+    for (kind, value) in key_li {
+      let Some(kind) = AdvisoryKind::from_u8(kind) else {
+        continue;
+      };
+      self.drop_grant(AdvisoryLockId::new(kind, value)).await?;
+    }
+    Ok(())
+  }
+
+  async fn release_id(&mut self, id: AdvisoryLockId) -> Result<i64> {
     for _ in 0..MAX_RELEASE_RETRY {
       self.check_abort()?;
       let now = self.now().await?;
@@ -518,6 +548,28 @@ impl<L: LockStore> DbmsLock<L> {
     Ok(1)
   }
 
+  /// Drops one grant without abort checks, for transaction-end cleanup.
+  async fn drop_grant(&mut self, id: AdvisoryLockId) -> Result<()> {
+    for _ in 0..MAX_RELEASE_RETRY {
+      let now = self.now().await?;
+      let current = self.load(id).await?;
+      let mut state = current.clone().unwrap_or_default();
+      state.prune(now);
+      if !state
+        .grant_li
+        .iter()
+        .any(|grant| grant.owner_id == self.owner_id)
+      {
+        return Ok(());
+      }
+      state.release(self.owner_id);
+      if self.cas(id, current.as_ref(), &state).await? {
+        return Ok(());
+      }
+    }
+    Ok(())
+  }
+
   /// `SLEEP`: waits for a bounded number of seconds.
   pub async fn sleep_seconds(&mut self, seconds: f64) -> Result<()> {
     if !seconds.is_finite() || seconds < 0.0 {
@@ -536,7 +588,11 @@ impl<L: LockStore> DbmsLock<L> {
     let current = self.load(id).await?;
     let mut state = current.clone().unwrap_or_default();
     state.prune(now);
-    if state.holds(self.owner_id, mode) {
+    if state
+      .grant_li
+      .iter()
+      .any(|grant| grant.owner_id == self.owner_id)
+    {
       return Ok(GrantOutcome::AlreadyHeld);
     }
     let next = if state.accepts(mode) {

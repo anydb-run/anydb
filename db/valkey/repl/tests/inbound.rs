@@ -304,6 +304,31 @@ fn oversized_line_and_bad_configuration_are_rejected() {
 }
 
 #[test]
+fn unbound_link_reports_the_all_zero_identifier() {
+  let client = ReplicaClient::new(ReplicaCfg::new("127.0.0.1", 6380, 7000)).unwrap();
+  // `INFO replication` copies these bytes verbatim, so they must be printable
+  // ASCII zeros rather than NUL padding.
+  assert_eq!(client.repl_id(), &[b'0'; 40]);
+  assert!(client.repl_id().iter().all(u8::is_ascii));
+}
+
+#[test]
+fn empty_snapshot_payload_fails_instead_of_stalling() {
+  let mut client = begin();
+  handshake(&mut client);
+  let payload = format!(
+    "+FULLRESYNC {} {}\r\n$0\r\n",
+    String::from_utf8_lossy(&REPL_ID),
+    MASTER_OFFSET
+  );
+  assert!(matches!(
+    client.feed(payload.as_bytes()),
+    Err(Error::Corrupt)
+  ));
+  assert_eq!(client.state(), ReplicaState::Snapshot);
+}
+
+#[test]
 fn stopped_link_rejects_further_bytes() {
   let mut client = begin();
   client.stop();
