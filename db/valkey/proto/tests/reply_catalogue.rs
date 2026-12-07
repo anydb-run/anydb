@@ -1,0 +1,236 @@
+//! Official error replies and RESP2/RESP3 typed response writers.
+
+use anydb_valkey_proto::{
+  ErrReply, RespDecoder, RespFrame, RespVersion, Result, put_array_len, put_attribute_len,
+  put_bignum, put_blob_error, put_bool, put_bulk, put_busy, put_busygroup, put_busykey, put_double,
+  put_err_code, put_err_msg, put_err_reply, put_error, put_integer, put_loading, put_map_len,
+  put_misconf, put_noauth, put_noperm, put_noproto, put_null, put_ok, put_pong, put_push_len,
+  put_queued, put_set_len, put_simple, put_verbatim, put_wrongtype,
+};
+use hio_buf::LocalBufMut;
+
+fn wire(write: impl FnOnce(&mut LocalBufMut) -> Result<()>) -> Vec<u8> {
+  let mut out = LocalBufMut::new();
+  write(&mut out).unwrap();
+  out.as_slice().to_vec()
+}
+
+#[test]
+fn fixed_error_body_matches_valkey() {
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::Err)).as_slice(),
+    b"-ERR\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::NoKey)).as_slice(),
+    b"-ERR no such key\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::Syntax)).as_slice(),
+    b"-ERR syntax error\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::WrongType)).as_slice(),
+    b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::NoAuth)).as_slice(),
+    b"-NOAUTH Authentication required.\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::BusyKey)).as_slice(),
+    b"-BUSYKEY Target key name already exists.\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::NoProto)).as_slice(),
+    b"-NOPROTO unsupported protocol version\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_reply(out, ErrReply::Oom)).as_slice(),
+    b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+  );
+}
+
+#[test]
+fn dedicated_error_helper_matches_the_catalogue() {
+  assert_eq!(
+    wire(put_wrongtype).as_slice(),
+    wire(|out| put_err_reply(out, ErrReply::WrongType)).as_slice()
+  );
+  assert_eq!(
+    wire(put_noauth).as_slice(),
+    wire(|out| put_err_reply(out, ErrReply::NoAuth)).as_slice()
+  );
+  assert_eq!(
+    wire(put_busykey).as_slice(),
+    wire(|out| put_err_reply(out, ErrReply::BusyKey)).as_slice()
+  );
+  assert_eq!(
+    wire(put_noproto).as_slice(),
+    wire(|out| put_err_reply(out, ErrReply::NoProto)).as_slice()
+  );
+  assert_eq!(
+    wire(|out| put_err_msg(out, b"bad request")).as_slice(),
+    b"-ERR bad request\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_err_code(out, b"ERR", b"")).as_slice(),
+    b"-ERR\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_noperm(out, b"no permission")).as_slice(),
+    b"-NOPERM no permission\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_loading(out, b"valkey")).as_slice(),
+    b"-LOADING valkey is loading the dataset in memory\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_busy(out, b"script")).as_slice(),
+    b"-BUSY script\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_busygroup(out, b"Consumer Group name already exists")).as_slice(),
+    b"-BUSYGROUP Consumer Group name already exists\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_misconf(out, b"no disk")).as_slice(),
+    b"-MISCONF no disk\r\n"
+  );
+}
+
+#[test]
+fn resp3_typed_writer_round_trips() {
+  let check = |raw: Vec<u8>, expected: RespFrame<'_>| {
+    let decoded = RespDecoder::new(&raw).next_frame().unwrap().unwrap();
+    assert_eq!(decoded, expected, "{}", String::from_utf8_lossy(&raw));
+  };
+  check(
+    wire(|out| put_bool(out, RespVersion::Resp3, true)),
+    RespFrame::Bool(true),
+  );
+  check(
+    wire(|out| put_double(out, RespVersion::Resp3, 1.5)),
+    RespFrame::Double(1.5),
+  );
+  check(
+    wire(|out| put_bignum(out, RespVersion::Resp3, b"1234567890")),
+    RespFrame::BigNumber(b"1234567890"),
+  );
+  check(
+    wire(|out| put_verbatim(out, RespVersion::Resp3, b"txt:body")),
+    RespFrame::Verbatim(b"txt:body"),
+  );
+  check(
+    wire(|out| put_blob_error(out, RespVersion::Resp3, b"ERR blob")),
+    RespFrame::BlobError(b"ERR blob"),
+  );
+  check(
+    wire(|out| put_null(out, RespVersion::Resp3)),
+    RespFrame::Null,
+  );
+  check(wire(|out| put_integer(out, -42)), RespFrame::Integer(-42));
+  check(
+    wire(|out| put_bulk(out, Some(b"hi"))),
+    RespFrame::Bulk(Some(b"hi")),
+  );
+}
+
+#[test]
+fn resp2_downgrades_resp3_shape() {
+  assert_eq!(
+    wire(|out| put_bool(out, RespVersion::Resp2, true)).as_slice(),
+    b":1\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_bool(out, RespVersion::Resp2, false)).as_slice(),
+    b":0\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_double(out, RespVersion::Resp2, 1.5)).as_slice(),
+    b"$3\r\n1.5\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_bignum(out, RespVersion::Resp2, b"123")).as_slice(),
+    b"$3\r\n123\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_verbatim(out, RespVersion::Resp2, b"txt:body")).as_slice(),
+    b"$8\r\ntxt:body\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_blob_error(out, RespVersion::Resp2, b"ERR blob")).as_slice(),
+    b"-ERR blob\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_null(out, RespVersion::Resp2)).as_slice(),
+    b"$-1\r\n"
+  );
+}
+
+#[test]
+fn map_downgrades_to_a_flat_array() {
+  let raw = wire(|out| {
+    put_map_len(out, RespVersion::Resp2, Some(2))?;
+    put_bulk(out, Some(b"a"))?;
+    put_integer(out, 1)?;
+    put_bulk(out, Some(b"b"))?;
+    put_integer(out, 2)
+  });
+  assert_eq!(raw.as_slice(), b"*4\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n:2\r\n");
+  let decoded = RespDecoder::new(&raw).next_frame().unwrap().unwrap();
+  assert!(matches!(decoded, RespFrame::Array(Some(arg_li)) if arg_li.len() == 4));
+
+  let raw = wire(|out| put_map_len(out, RespVersion::Resp3, Some(1)));
+  assert_eq!(raw.as_slice(), b"%1\r\n");
+  let raw = wire(|out| put_map_len(out, RespVersion::Resp2, None));
+  assert_eq!(raw.as_slice(), b"*-1\r\n");
+  let raw = wire(|out| put_map_len(out, RespVersion::Resp3, None));
+  assert_eq!(raw.as_slice(), b"%-1\r\n");
+}
+
+#[test]
+fn set_push_and_attribute_header_follows_the_dialect() {
+  assert_eq!(
+    wire(|out| put_set_len(out, RespVersion::Resp3, Some(3))).as_slice(),
+    b"~3\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_set_len(out, RespVersion::Resp2, Some(3))).as_slice(),
+    b"*3\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_push_len(out, RespVersion::Resp3, 2)).as_slice(),
+    b">2\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_push_len(out, RespVersion::Resp2, 2)).as_slice(),
+    b"*2\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_attribute_len(out, RespVersion::Resp3, 2)).as_slice(),
+    b"|2\r\n"
+  );
+  assert!(wire(|out| put_attribute_len(out, RespVersion::Resp2, 2)).is_empty());
+}
+
+#[test]
+fn scalar_reply_helper_is_exact() {
+  assert_eq!(wire(put_ok).as_slice(), b"+OK\r\n");
+  assert_eq!(wire(put_pong).as_slice(), b"+PONG\r\n");
+  assert_eq!(wire(put_queued).as_slice(), b"+QUEUED\r\n");
+  assert_eq!(
+    wire(|out| put_simple(out, b"custom")).as_slice(),
+    b"+custom\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_error(out, b"ERR custom")).as_slice(),
+    b"-ERR custom\r\n"
+  );
+  assert_eq!(wire(|out| put_bulk(out, None)).as_slice(), b"$-1\r\n");
+  assert_eq!(
+    wire(|out| put_array_len(out, Some(2))).as_slice(),
+    b"*2\r\n"
+  );
+  assert_eq!(wire(|out| put_array_len(out, None)).as_slice(), b"*-1\r\n");
+}

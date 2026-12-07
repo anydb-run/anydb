@@ -1,21 +1,36 @@
 //! Valkey 9 RESP2/RESP3 wire framing.
 //!
 //! The crate owns the byte-level dialect only: it decodes a receive buffer into
-//! borrowed [`RespFrame`] values and encodes replies into `hio_buf` buffers.
-//! Command dispatch, inline handling and authentication live in
-//! `anydb_valkey_server`.
+//! borrowed [`RespFrame`] values, encodes replies into `hio_buf` buffers,
+//! splits inline command lines, recognizes the core connection commands and
+//! carries the official Valkey error catalogue. Command dispatch, storage and
+//! authentication live in `anydb_valkey_server`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use anydb_base::EngineKind;
 
+mod command;
 mod error;
 mod frame;
+mod inline;
+mod reply;
 
+pub use command::{
+  AuthArg, AuthPair, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, PingArg, SelectArg, SubArg,
+};
 pub use error::{Error, Result};
 pub use frame::{
-  CRLF, MAX_DEPTH, RespArray, RespDecoder, RespFrame, RespMap, RespMapEntry, RespVersion, encode,
-  encode_vec,
+  CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespArray, RespDecoder, RespFrame, RespMap,
+  RespMapEntry, RespVersion, encode, encode_vec,
+};
+pub use inline::{CmdArg, Request, RequestDecoder, parse_inline};
+pub use reply::{
+  ErrReply, put_array_len, put_attribute_len, put_bignum, put_blob_error, put_bool, put_bulk,
+  put_busy, put_busygroup, put_busykey, put_double, put_err_code, put_err_msg, put_err_reply,
+  put_error, put_integer, put_loading, put_map_len, put_misconf, put_noauth, put_noperm,
+  put_noproto, put_null, put_ok, put_pong, put_push_len, put_queued, put_set_len, put_simple,
+  put_verbatim, put_wrongtype,
 };
 
 /// Default Valkey listener port (`6379`).
