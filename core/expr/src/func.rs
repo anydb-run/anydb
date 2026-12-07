@@ -182,6 +182,14 @@ func_table! {
   VecNegativeInnerProduct => "vec_negative_inner_product", [SqlType::Vector, SqlType::Vector], SqlType::Float8, false;
   VecL2Norm => "vec_l2_norm", [SqlType::Vector], SqlType::Float8, false;
   VecDims => "vec_dims", [SqlType::Vector], SqlType::Int4, false;
+  VecDistanceCosine => "vec_distance_cosine", [SqlType::Vector, SqlType::Vector], SqlType::Float8, false;
+  VecDistanceEuclidean => "vec_distance_euclidean", [SqlType::Vector, SqlType::Vector], SqlType::Float8, false;
+  VecFromText => "vec_from_text", [SqlType::Text], SqlType::Vector, false;
+  VecToText => "vec_to_text", [SqlType::Vector], SqlType::Text, false;
+  JsonValid => "json_valid", [SqlType::Text], SqlType::Bool, false;
+  JsonType => "json_type", [SqlType::Text], SqlType::Text, false;
+  JsonUnquote => "json_unquote", [SqlType::Text], SqlType::Text, false;
+  MatchAgainst => "match_against", [SqlType::Text], SqlType::Float8, true;
   TsvectorMatch => "tsvector_match", [SqlType::Text, SqlType::Text], SqlType::Bool, false;
   ToTsvector => "to_tsvector", [SqlType::Text], SqlType::Text, true;
   ToTsquery => "to_tsquery", [SqlType::Text], SqlType::Text, true;

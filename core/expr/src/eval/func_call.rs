@@ -14,6 +14,7 @@ use super::{
 use crate::{
   error::{Error, Result},
   func::FuncId,
+  mariadb::{fts as maria_fts, json as maria_json},
 };
 
 /// Invokes one built-in.
@@ -228,7 +229,12 @@ pub(crate) fn call<'a>(
     | FuncId::VecCosineDistance
     | FuncId::VecNegativeInnerProduct
     | FuncId::VecL2Norm
-    | FuncId::VecDims => vector::call(id, arg_li),
+    | FuncId::VecDims
+    | FuncId::VecDistanceCosine
+    | FuncId::VecDistanceEuclidean
+    | FuncId::VecFromText
+    | FuncId::VecToText => vector::call(id, arg_li, ctx),
+    FuncId::JsonValid | FuncId::JsonType | FuncId::JsonUnquote => maria_json::call(id, arg_li, ctx),
     FuncId::TsvectorMatch
     | FuncId::ToTsvector
     | FuncId::ToTsquery
@@ -240,6 +246,7 @@ pub(crate) fn call<'a>(
     | FuncId::Setweight
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
+    FuncId::MatchAgainst => maria_fts::call(id, arg_li),
     FuncId::Sleep => {
       ctx.effect_sleep(as_f64(arg(arg_li, 0, id)?)?)?;
       Ok(Datum::Null)

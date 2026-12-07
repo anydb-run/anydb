@@ -10,6 +10,7 @@ use anydb_sql_ir::{
 
 use crate::{
   lexer::{TokenKind, decode_string},
+  match_against::parse_match_against,
   sql_type::parse_type,
   stmt::Parser,
 };
@@ -75,7 +76,7 @@ pub(crate) fn parse_order_li(parser: &mut Parser<'_>) -> IrResult<Vec<OrderByIte
 }
 
 /// Parses one expression with the given minimum binding power.
-fn parse_bp(parser: &mut Parser<'_>, min_bp: u8) -> IrResult<IrExpr> {
+pub(crate) fn parse_bp(parser: &mut Parser<'_>, min_bp: u8) -> IrResult<IrExpr> {
   let mut lhs = parse_prefix(parser)?;
   loop {
     if parser.eat_word("COLLATE") {
@@ -441,6 +442,9 @@ fn parse_symbol_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
 
 /// Parses a word-led prefix: literal, function, case or column reference.
 fn parse_word_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
+  if parser.at_word("MATCH") {
+    return parse_match_against(parser);
+  }
   if parser.peek_at(1).kind == TokenKind::Str {
     let word = parser.peek().text;
     if word.eq_ignore_ascii_case("n") {

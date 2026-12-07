@@ -78,6 +78,39 @@ impl TypeName {
     self.array_dim = array_dim;
     self
   }
+
+  /// Fractional seconds precision of a temporal type, or `None`.
+  ///
+  /// MariaDB accepts `DATETIME(p)`, `TIMESTAMP(p)` and `TIME(p)` with
+  /// `p` in `0..=6`; any other modifier is not a fractional precision.
+  pub const fn fsp(&self) -> Option<u8> {
+    if !matches!(
+      self.sql_type,
+      SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time
+    ) {
+      return None;
+    }
+    match &self.typmod {
+      TypeMod::Length(value) if *value <= 6 => Some(*value as u8),
+      _ => None,
+    }
+  }
+
+  /// Declared dimension of a `VECTOR(N)` type, or `None`.
+  pub const fn vector_dim(&self) -> Option<u32> {
+    match (&self.sql_type, &self.typmod) {
+      (SqlType::Vector, TypeMod::Length(dim)) => Some(*dim),
+      _ => None,
+    }
+  }
+
+  /// `ENUM` or `SET` member list, or an empty slice for other types.
+  pub fn member_li(&self) -> &[LocalHipStr<'static>] {
+    match &self.typmod {
+      TypeMod::MemberList(member_li) => member_li,
+      _ => &[],
+    }
+  }
 }
 
 /// Prefix operator.

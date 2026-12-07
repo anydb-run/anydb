@@ -13,6 +13,7 @@ mod error;
 mod eval;
 mod func;
 mod ir;
+pub mod mariadb;
 mod pushdown;
 mod scratch;
 mod text;
