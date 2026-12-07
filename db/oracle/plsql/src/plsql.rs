@@ -7,8 +7,6 @@ use anydb_sql_ir::IrStmt;
 use anydb_sql_vm::{RoutineHostSpi, RoutineVm};
 use anydb_trigger::TriggerMask;
 
-use crate::{Error, Result};
-
 /// Engine owning these routines.
 pub const ENGINE: EngineKind = EngineKind::Oracle;
 
@@ -46,16 +44,4 @@ pub fn is_routine_sql(stmt: &IrStmt) -> bool {
 #[must_use]
 pub const fn trigger_dispatch(mask: TriggerMask) -> bool {
   !mask.is_empty()
-}
-
-/// Compiles an Oracle routine body into the shared VM statement model.
-///
-/// # Errors
-///
-/// The scaffold reports [`Error::NotImplemented`] until the PL/SQL compiler
-/// wave lands.
-pub fn compile(_stmt: &IrStmt) -> Result<()> {
-  Err(Error::NotImplemented(
-    "Oracle PL/SQL compiler lands with the stored-program wave",
-  ))
 }
