@@ -80,7 +80,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_command(&mut self.conn, tag)?;
         Ok(Control::Continue)
       }
-      ReplOutcome::Stream(mut stream) => self.stream_loop(&mut stream, abort).await,
+      ReplOutcome::Stream(mut stream) => {
+        if abort.is_aborted() {
+          // The stream acquired its replication slot lease together with the
+          // outcome; a session cancelled before the copy loop starts must
+          // release that lease instead of dropping it until its TTL expires.
+          let _ = stream.finish(abort).await;
+          self.sync_txn();
+          return Ok(Control::Close);
+        }
+        self.stream_loop(&mut stream, abort).await
+      }
     }
   }
 

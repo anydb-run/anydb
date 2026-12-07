@@ -138,7 +138,11 @@ impl PidAlloc {
 pub fn random_u64() -> u64 {
   anydb_pg_proto::random_nonce().map_or_else(
     |_| fastrand::u64(..).max(1),
-    |nonce| u64::from_be_bytes(nonce[..8].try_into().expect("nonce is 32 bytes")).max(1),
+    |nonce| {
+      nonce
+        .first_chunk::<8>()
+        .map_or(1, |raw| u64::from_be_bytes(*raw).max(1))
+    },
   )
 }
 

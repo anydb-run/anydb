@@ -1,0 +1,100 @@
+//! Session teardown and idle dehydration.
+
+use super::*;
+
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Dehydrates the session into an idle connection.
+  pub(super) async fn finish_idle(mut self) -> Result<RunEnd> {
+    if self.shutting_down.get() || self.driver_abort.is_aborted() {
+      // A session that goes idle after shutdown started is closed with the
+      // same `FATAL 57P01` the driver sends to every parked connection.
+      let pid = self.pid;
+      self.registry.remove(pid);
+      let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+      let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);
+      let _ = self.conn.flush().await;
+      let _ = self.conn.shutdown().await;
+      return Ok(RunEnd::Closed { pid });
+    }
+    let Self {
+      conn,
+      auth,
+      bypass_rls,
+      session,
+      repl,
+      pid,
+      conn_epoch,
+      proto_ver,
+      cancel,
+      timeout,
+      replication,
+      guc,
+      prep,
+      deep_idle,
+      registry,
+      idle_cancel,
+      ..
+    } = self;
+    registry.remove(pid);
+    drop(repl);
+    let mut guc_delta = session.guc_delta();
+    if !guc.on_conflict_defer_autoid {
+      guc::push_setting(&mut guc_delta, ON_CONFLICT_DEFER_AUTOID, GUC_OFF);
+    }
+    drop(session);
+    let secret = cancel.secret;
+    let peer = conn.peer;
+    let Ok(state) = conn.into_idle() else {
+      return Ok(RunEnd::Closed { pid });
+    };
+    let IdleState { io, tls, cfg, pool } = state;
+    let deep_delay_ms = u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX);
+    let prep = (!prep.is_empty()).then(|| Box::new(prep));
+    let source = AbortSource::new();
+    let abort = source.token();
+    idle_cancel
+      .borrow_mut()
+      .insert(pid, IdleCancel { source, secret });
+    Ok(RunEnd::Idle(Box::new(IdleParkReq {
+      io,
+      tls,
+      abort,
+      session: PgIdleSession {
+        pid,
+        conn_epoch,
+        proto_ver,
+        replication,
+        secret,
+        auth: Rc::new(auth),
+        bypass_rls,
+        guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
+        prep,
+        peer,
+        cfg,
+        pool,
+        idle_timeout_ms: timeout.effective.idle_session_ms,
+      },
+      deep_delay_ms,
+    })))
+  }
+
+  /// Ends a closed session.
+  pub(super) async fn finish_closed(mut self) -> Result<RunEnd> {
+    self.cleanup_closed().await;
+    Ok(RunEnd::Closed { pid: self.pid })
+  }
+
+  /// Releases every resource of a session that is ending for any reason.
+  pub(super) async fn cleanup_closed(&mut self) {
+    // A disconnect aborts in-flight work before the rollback can observe it,
+    // matching the cancel plane so no executor call keeps running.
+    self.registry.abort(self.pid);
+    if self.copy_in.is_some() {
+      let _ = self.session.copy_in_abort().await;
+      self.copy_in = None;
+    }
+    self.rollback().await;
+    self.registry.remove(self.pid);
+    let _ = self.conn.shutdown().await;
+  }
+}

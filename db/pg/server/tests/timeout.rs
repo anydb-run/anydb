@@ -10,8 +10,13 @@ use anydb_pg_proto::FeMessage;
 use anydb_pg_server::Server;
 use hio::time::sleep;
 use support::{
-  Client, MockAuth, PASSWORD, Probe, ProbeOpen, USER, bind, cfg, error_response, expect_command,
-  expect_ready, expect_tag, expect_value, serve_one,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg, serve_one},
+  repl::ProbeOpen,
+  session::Probe,
+  wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
 };
 
 #[hio::test]
@@ -202,7 +207,7 @@ async fn idle_session_timeout_is_fatal_57p05() {
   let server_stop = stop.clone();
   let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -231,7 +236,7 @@ async fn idle_session_timeout_is_fatal_57p05() {
     // A partial frame makes the pending read un-cancellable without poisoning
     // the channel, so the deadline may close the socket after the diagnostic or
     // before it; both outcomes end the connection.
-    match support::frame_timeout(&mut client, Duration::from_secs(5)).await {
+    match support::wire::frame_timeout(&mut client, Duration::from_secs(5)).await {
       Ok(frame) => {
         let response = error_response(&frame);
         assert_eq!(response.sqlstate.as_str(), "57P05");
@@ -259,14 +264,14 @@ async fn extended_protocol_set_updates_the_budget() {
       .expect("login");
 
     let mut batch = Vec::new();
-    batch.extend_from_slice(&support::parse_frame(
+    batch.extend_from_slice(&support::wire::parse_frame(
       "set_timeout",
       "SET statement_timeout = 50",
       &[],
     ));
-    batch.extend_from_slice(&support::bind_frame("p", "set_timeout"));
-    batch.extend_from_slice(&support::execute_frame("p", 0));
-    batch.extend_from_slice(&support::sync_frame());
+    batch.extend_from_slice(&support::wire::bind_frame("p", "set_timeout"));
+    batch.extend_from_slice(&support::wire::execute_frame("p", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
     client.write(&batch).await.expect("set batch");
     let frame_li = client.until_ready().await.expect("set batch");
     assert_eq!(frame_li[0].tag(), b'1');
@@ -293,7 +298,7 @@ async fn idle_session_timeout_covers_a_partial_frame() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -324,7 +329,7 @@ async fn idle_session_timeout_covers_a_partial_frame() {
     // A partial frame makes the pending read un-cancellable without poisoning
     // the channel, so the deadline may close the socket after the diagnostic or
     // before it; both outcomes end the connection.
-    match support::frame_timeout(&mut client, Duration::from_secs(5)).await {
+    match support::wire::frame_timeout(&mut client, Duration::from_secs(5)).await {
       Ok(frame) => {
         let response = error_response(&frame);
         assert_eq!(response.sqlstate.as_str(), "57P05");

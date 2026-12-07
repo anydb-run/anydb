@@ -9,8 +9,13 @@ use anydb_net::Shutdown;
 use anydb_pg_server::Server;
 use hio::time::sleep;
 use support::{
-  Client, MockAuth, MockOpen, PASSWORD, Probe, ProbeOpen, USER, assert_sqlstate, bind, cfg,
-  frame_timeout,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg},
+  repl::{MockOpen, ProbeOpen},
+  session::Probe,
+  wire::{assert_sqlstate, frame_timeout},
 };
 
 #[hio::test]

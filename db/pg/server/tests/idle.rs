@@ -16,8 +16,13 @@ use anydb_pg_server::{
 use hio::{buf::BufPool, time::sleep};
 use hipstr::LocalHipStr;
 use support::{
-  Client, MockAuth, MockRepl, MockSession, PASSWORD, USER, bind, cfg, expect_command, expect_ready,
-  expect_tag, expect_value,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg},
+  repl::MockRepl,
+  session::MockSession,
+  wire::{expect_command, expect_ready, expect_tag, expect_value},
 };
 
 /// Executor opener that records how many sessions were created.
@@ -120,7 +125,7 @@ async fn idle_set_rehydrates_and_restores_guc() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -174,7 +179,7 @@ async fn deep_idle_serializes_the_overlay_into_a_page() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -232,7 +237,7 @@ async fn parked_hangup_releases_the_connection_slot() {
   let stat = server.stat();
   let client_stat = stat.clone();
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -308,10 +313,10 @@ async fn parked_idle_deadline_reports_57p05_without_reopen() {
 
     // The parked deadline elapses: the protocol reports the fatal
     // `idle_session_timeout` diagnostic instead of reopening the executor.
-    let frame = support::frame_timeout(&mut client, Duration::from_secs(2))
+    let frame = support::wire::frame_timeout(&mut client, Duration::from_secs(2))
       .await
       .expect("idle timeout frame");
-    let response = support::error_response(&frame);
+    let response = support::wire::error_response(&frame);
     assert_eq!(response.sqlstate.as_str(), "57P05");
     assert_eq!(response.severity.as_str(), "FATAL");
     assert_eq!(
@@ -335,7 +340,7 @@ async fn prepared_stmt_survives_an_idle_cycle() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -350,8 +355,8 @@ async fn prepared_stmt_survives_an_idle_cycle() {
       .expect("login");
 
     let mut batch = Vec::new();
-    batch.extend_from_slice(&support::parse_frame("s", "SELECT 1", &[]));
-    batch.extend_from_slice(&support::sync_frame());
+    batch.extend_from_slice(&support::wire::parse_frame("s", "SELECT 1", &[]));
+    batch.extend_from_slice(&support::wire::sync_frame());
     client.write(&batch).await.expect("parse batch");
     assert_eq!(expect_tag(&mut client, b'1').await.tag(), b'1');
     assert_eq!(expect_ready(&mut client).await, b'I');
@@ -360,9 +365,9 @@ async fn prepared_stmt_survives_an_idle_cycle() {
 
     // The named statement was re-parsed during rehydration.
     let mut batch = Vec::new();
-    batch.extend_from_slice(&support::bind_frame("p", "s"));
-    batch.extend_from_slice(&support::execute_frame("p", 0));
-    batch.extend_from_slice(&support::sync_frame());
+    batch.extend_from_slice(&support::wire::bind_frame("p", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("p", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
     client.write(&batch).await.expect("execute batch");
     assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
     assert_eq!(expect_value(&mut client).await, "1");
@@ -372,9 +377,9 @@ async fn prepared_stmt_survives_an_idle_cycle() {
     // A second idle cycle must persist the table again, not drop it.
     sleep(Duration::from_millis(40)).await;
     let mut batch = Vec::new();
-    batch.extend_from_slice(&support::bind_frame("q", "s"));
-    batch.extend_from_slice(&support::execute_frame("q", 0));
-    batch.extend_from_slice(&support::sync_frame());
+    batch.extend_from_slice(&support::wire::bind_frame("q", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("q", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
     client.write(&batch).await.expect("second execute batch");
     assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
     assert_eq!(expect_value(&mut client).await, "1");
@@ -475,7 +480,7 @@ async fn parked_connection_answers_a_bare_sync_in_place() {
 
     // A bare `Sync` is served on the parked socket without rehydrating it.
     client
-      .write(&support::sync_frame())
+      .write(&support::wire::sync_frame())
       .await
       .expect("bare sync");
     assert_eq!(expect_ready(&mut client).await, b'I');

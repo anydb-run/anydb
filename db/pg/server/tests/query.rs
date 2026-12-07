@@ -5,9 +5,14 @@ mod support;
 use anydb_pg_proto::{FeMessage, StatementOrPortal};
 use anydb_pg_server::Server;
 use support::{
-  Client, MockAuth, PASSWORD, USER, bind, bind_frame, cfg, close_frame, describe_frame,
-  error_response, execute_frame, expect_command, expect_ready, expect_tag, expect_value,
-  flush_frame, parse_frame, serve_one, sync_frame, tx_status,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg, serve_one},
+  wire::{
+    bind_frame, close_frame, describe_frame, error_response, execute_frame, expect_command,
+    expect_ready, expect_tag, expect_value, flush_frame, parse_frame, sync_frame, tx_status,
+  },
 };
 
 #[hio::test]

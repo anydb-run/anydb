@@ -10,8 +10,12 @@ use anydb_pg_proto::FeMessage;
 use anydb_pg_server::Server;
 use hio::time::sleep;
 use support::{
-  Client, GatedOpen, MockAuth, PASSWORD, USER, bind, cfg, expect_command, expect_ready, expect_tag,
-  expect_value, frame_timeout, serve_one,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg, serve_one},
+  repl::GatedOpen,
+  wire::{expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
 
 #[hio::test]

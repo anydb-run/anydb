@@ -3,6 +3,17 @@
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Discards the open `COPY FROM STDIN` stream before clearing its state.
+  ///
+  /// A cancelled or expired copy must reach the executor, otherwise the open
+  /// copy cursor and its staging buffer outlive the front-end state.
+  pub(super) async fn abort_copy_in(&mut self) {
+    if self.copy_in.is_some() {
+      let _ = self.session.copy_in_abort().await;
+      self.copy_in = None;
+    }
+  }
+
   /// Handles one frontend frame of an open `COPY FROM STDIN` stream.
   pub(super) async fn handle_copy_in_frame(&mut self, message: FeMessage<'_>) -> Result<Control> {
     let extended = self.copy_in.unwrap_or(false);
@@ -20,7 +31,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           timeout::Race::Done(Ok(())) => Ok(Control::Continue),
           timeout::Race::Done(Err(diag)) => self.copy_in_failed(diag, extended).await,
           timeout::Race::Abort => {
-            self.copy_in = None;
+            self.abort_copy_in().await;
             if self.shutdown_terminate().await? {
               return Ok(Control::Close);
             }
@@ -31,7 +42,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             self.finish_copy_in_error(extended)
           }
           timeout::Race::Timeout(kind) => {
-            self.copy_in = None;
+            self.abort_copy_in().await;
             self.registry.abort(self.pid);
             if kind.is_fatal() {
               self.rollback().await;
@@ -70,7 +81,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           timeout::Race::Done(Err(diag)) => self.copy_in_failed(diag, extended).await,
           timeout::Race::Abort => {
-            self.copy_in = None;
+            self.abort_copy_in().await;
             if self.shutdown_terminate().await? {
               return Ok(Control::Close);
             }
@@ -81,7 +92,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             self.finish_copy_in_error(extended)
           }
           timeout::Race::Timeout(kind) => {
-            self.copy_in = None;
+            self.abort_copy_in().await;
             self.registry.abort(self.pid);
             if kind.is_fatal() {
               self.rollback().await;
