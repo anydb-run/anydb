@@ -45,7 +45,7 @@ use crate::{
   error::{Error, Result},
   guc::{self, GUC_OFF, GUC_ON, GucCmd, GucState, ON_CONFLICT_DEFER_AUTOID},
   idle::PgIdleSession,
-  query::{self, PrepEntry, PrepTable},
+  query::{self, PrepTable},
   timeout::{self, TimeoutState},
 };
 
@@ -61,65 +61,6 @@ const BUF_HIGH_WATER: usize = 256 * 1024;
 /// Capacity a reclaimed buffer shrinks back to.
 const BUF_LOW_WATER: usize = 64 * 1024;
 
-/// Whether one simple-query fragment may join an implicit batch transaction.
-fn sql_is_batchable(sql: &str) -> bool {
-  let first = sql
-    .trim_start()
-    .split(|ch: char| ch.is_whitespace() || ch == '(')
-    .next()
-    .unwrap_or("");
-  ![
-    "begin",
-    "start",
-    "commit",
-    "end",
-    "rollback",
-    "savepoint",
-    "release",
-    "copy",
-  ]
-  .iter()
-  .any(|verb| first.eq_ignore_ascii_case(verb))
-}
-
-/// Whether one statement changes a session GUC or transaction-local set.
-fn sql_syncs_guc(sql: &str) -> bool {
-  let text = sql.trim_start();
-  [
-    "SET",
-    "RESET",
-    "DISCARD",
-    "ROLLBACK",
-    "COMMIT",
-    "RELEASE",
-    "SAVEPOINT",
-  ]
-  .iter()
-  .any(|verb| {
-    text
-      .get(..verb.len())
-      .is_some_and(|head| head.eq_ignore_ascii_case(verb))
-  })
-}
-
-/// Whether one executor output changes a session GUC or transaction-local set.
-fn output_syncs_guc(out: &ExecOutput<'_>) -> bool {
-  let ExecOutput::Command { cmd_tag } = out else {
-    return false;
-  };
-  [
-    "SET",
-    "RESET",
-    "DISCARD",
-    "ROLLBACK",
-    "COMMIT",
-    "RELEASE",
-    "SAVEPOINT",
-  ]
-  .iter()
-  .any(|prefix| cmd_tag.starts_with(prefix))
-}
-
 /// Builds and boxes one session hand-off outside the caller's async frame.
 ///
 /// A debug-profile frame dispatch (simple query, parse, bind, execute) spans
@@ -133,113 +74,6 @@ where
   Fut: Future + 'a,
 {
   Box::pin(make())
-}
-
-/// Cancel material of one active session.
-pub struct ActiveCancel {
-  /// Secret the client may echo.
-  pub secret: CancelSecret,
-  /// Abort broadcast registered for the session.
-  pub token: AbortToken,
-}
-
-/// Everything needed to start one active session.
-pub struct SessionSeed<S, R> {
-  /// Negotiated transport.
-  pub conn: Conn,
-  /// Immutable authentication facts.
-  pub auth: SessionIdentity,
-  /// PostgreSQL row-level security bypass privilege of the role.
-  pub bypass_rls: bool,
-  /// Executor handle.
-  pub session: S,
-  /// Replication handler, present only for `replication=database`.
-  pub repl: Option<R>,
-  /// Backend process id.
-  pub pid: u32,
-  /// Cancellation generation.
-  pub conn_epoch: u64,
-  /// Negotiated protocol version.
-  pub proto_ver: u32,
-  /// Cancel registration.
-  pub cancel: ActiveCancel,
-  /// Cancel registry used to re-arm after a cancel.
-  pub registry: CancelRegistry,
-  /// Whether replication commands are accepted.
-  pub replication: bool,
-  /// Deep-idle threshold.
-  pub deep_idle: Duration,
-  /// Whether the session parks after `ReadyForQuery('I')`.
-  pub idle_park: bool,
-  /// Hot-connection grace period served in place before dehydration.
-  pub idle_park_delay: Duration,
-  /// Shared flag set when the core enters graceful shutdown.
-  pub shutting_down: Rc<Cell<bool>>,
-  /// Whether this run was rehydrated from the idle set.
-  pub resumed: bool,
-  /// Server-owned GUC values restored from the idle overlay.
-  pub guc: GucState,
-  /// Prepared statements restored from the idle overlay.
-  pub prep: PrepTable,
-  /// Whether reads use the driver's managed receive window.
-  pub managed_read: bool,
-  /// Cancel entries of the connections parked in this core.
-  pub idle_cancel: IdleCancelMap,
-  /// Abort broadcast owned by the core driver for graceful shutdown.
-  pub driver_abort: AbortToken,
-}
-
-/// What the session loop must do after one message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
-  /// Continue reading messages.
-  Continue,
-  /// Stop the current batch but keep the connection.
-  StopBatch,
-  /// Close the connection.
-  Close,
-}
-
-/// Internal loop outcome before the consuming cleanup runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoopEnd {
-  /// The session reached a clean idle boundary.
-  Idle,
-  /// The session closed.
-  Closed,
-}
-
-/// Outcome of a session run.
-pub enum RunEnd {
-  /// The session dehydrated into an idle connection.
-  Idle(Box<IdleParkReq<PgIdleSession>>),
-  /// The session closed; the core loop releases the slot of `pid`.
-  Closed {
-    /// Backend process id whose slot must be released.
-    pid: u32,
-  },
-}
-
-/// One guarded read result.
-enum ReadOut {
-  /// A complete frame whose payload sits in `read_buf`.
-  Frame(u8),
-  /// Clean end of stream.
-  Eof,
-  /// A session deadline expired.
-  Deadline(TimeoutKind),
-  /// The cancel or shutdown token aborted the pending read.
-  Abort,
-}
-
-/// Result of one bounded read before the idle/transaction classification.
-enum ReadWait {
-  /// One frame tag, or a clean end of stream; body is in `read_buf`.
-  Frame(Option<u8>),
-  /// The read deadline expired.
-  Deadline,
-  /// The abort token fired.
-  Abort,
 }
 
 /// One active PostgreSQL session.
@@ -306,8 +140,17 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
 
 mod copy;
 mod extended;
+mod finish;
 mod repl;
+pub(crate) mod seed;
 mod simple;
+pub(crate) mod text;
+
+use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
+use text::{
+  has_unquoted_semicolon, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
+  show_setting_key, sql_is_batchable, sql_syncs_guc,
+};
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Builds a session after authentication.
@@ -510,15 +353,27 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           Some(Either::Left(res)) => res?,
           Some(Either::Right(Either::Right(()))) => {
-            self.registry.abort(self.pid);
+            // The driver shutdown token fired: leave through the idle exit so
+            // `finish_idle` reports `FATAL 57P01` instead of dropping the
+            // socket without a diagnostic.
+            return Ok(LoopEnd::Idle);
           }
           Some(Either::Right(Either::Left(()))) => {
-            if self.shutting_down.get() {
-              return Ok(LoopEnd::Idle);
+            if abort.is_aborted() {
+              if self.shutting_down.get() || self.driver_abort.is_aborted() {
+                return Ok(LoopEnd::Idle);
+              }
+              // A cancel request on an idle listener is reported as a
+              // cancelled statement and closes the connection.
+              encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+              self.conn.flush().await?;
+              return Ok(LoopEnd::Closed);
             }
-            encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-            self.conn.flush().await?;
-            return Ok(LoopEnd::Closed);
+            // A notification wake-up is not a cancellation: deliver the queued
+            // frames and keep the connection parked on its subscriptions.
+            if self.send_notification_li()? {
+              self.conn.flush().await?;
+            }
           }
         }
       }
@@ -871,216 +726,4 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       self.auth.role_ceiling,
     );
   }
-
-  /// Dehydrates the session into an idle connection.
-  async fn finish_idle(mut self) -> Result<RunEnd> {
-    if self.shutting_down.get() {
-      // A session that goes idle after shutdown started is closed with the
-      // same `FATAL 57P01` the driver sends to every parked connection.
-      let pid = self.pid;
-      self.registry.remove(pid);
-      let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
-      let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);
-      let _ = self.conn.flush().await;
-      let _ = self.conn.shutdown().await;
-      return Ok(RunEnd::Closed { pid });
-    }
-    let Self {
-      conn,
-      auth,
-      bypass_rls,
-      session,
-      repl,
-      pid,
-      conn_epoch,
-      proto_ver,
-      cancel,
-      timeout,
-      replication,
-      guc,
-      prep,
-      deep_idle,
-      registry,
-      idle_cancel,
-      ..
-    } = self;
-    registry.remove(pid);
-    drop(repl);
-    let mut guc_delta = session.guc_delta();
-    if !guc.on_conflict_defer_autoid {
-      guc::push_setting(&mut guc_delta, ON_CONFLICT_DEFER_AUTOID, GUC_OFF);
-    }
-    drop(session);
-    let secret = cancel.secret;
-    let peer = conn.peer;
-    let Ok(state) = conn.into_idle() else {
-      return Ok(RunEnd::Closed { pid });
-    };
-    let IdleState { io, tls, cfg, pool } = state;
-    let deep_delay_ms = u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX);
-    let prep = (!prep.is_empty()).then(|| Box::new(prep));
-    let source = AbortSource::new();
-    let abort = source.token();
-    idle_cancel
-      .borrow_mut()
-      .insert(pid, IdleCancel { source, secret });
-    Ok(RunEnd::Idle(Box::new(IdleParkReq {
-      io,
-      tls,
-      abort,
-      session: PgIdleSession {
-        pid,
-        conn_epoch,
-        proto_ver,
-        replication,
-        secret,
-        auth: Rc::new(auth),
-        bypass_rls,
-        guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
-        prep,
-        peer,
-        cfg,
-        pool,
-        idle_timeout_ms: timeout.effective.idle_session_ms,
-      },
-      deep_delay_ms,
-    })))
-  }
-
-  /// Ends a closed session.
-  async fn finish_closed(mut self) -> Result<RunEnd> {
-    self.cleanup_closed().await;
-    Ok(RunEnd::Closed { pid: self.pid })
-  }
-
-  /// Releases every resource of a session that is ending for any reason.
-  async fn cleanup_closed(&mut self) {
-    // A disconnect aborts in-flight work before the rollback can observe it,
-    // matching the cancel plane so no executor call keeps running.
-    self.registry.abort(self.pid);
-    if self.copy_in.is_some() {
-      let _ = self.session.copy_in_abort().await;
-      self.copy_in = None;
-    }
-    self.rollback().await;
-    self.registry.remove(self.pid);
-    let _ = self.conn.shutdown().await;
-  }
-}
-
-/// Inserts or updates one prepared-statement entry.
-///
-/// The existing entry is probed before the owned key is built, so a client that
-/// re-parses the same name performs no heap work even when the statement text
-/// is longer than the inline string capacity.
-#[doc(hidden)]
-pub fn prep_upsert(prep: &mut PrepTable, stmt: &str, sql: &str, param_oid_li: &[Oid]) {
-  match prep.get_mut(stmt) {
-    Some(entry) => {
-      entry.sql.clear();
-      entry.sql.push_str(sql);
-      entry.param_oid_li.clear();
-      entry.param_oid_li.extend_from_slice(param_oid_li);
-    }
-    None => {
-      prep.insert(
-        LocalHipStr::from(stmt),
-        PrepEntry {
-          sql: sql.to_owned(),
-          param_oid_li: param_oid_li.to_vec(),
-        },
-      );
-    }
-  }
-}
-
-/// Sends a row description or `NoData` for one described object.
-fn send_field_list(conn: &mut Conn, field_li: &[FieldDescription<'_>]) -> Result<Control> {
-  if field_li.is_empty() {
-    encode::send_no_data(conn)?;
-  } else {
-    encode::send_row_description(conn, field_li)?;
-  }
-  Ok(Control::Continue)
-}
-
-/// Extracts the setting name from a `SHOW name` statement.
-///
-/// Returns `None` for other statements and for `SHOW ALL`, which returns a
-/// two-column row set that the executor still describes itself.
-#[must_use]
-pub fn show_setting_key(sql: &str) -> Option<String> {
-  let text = strip_sql_comments(sql);
-  let text = text.trim().trim_end_matches(';').trim();
-  let mut word_iter = text.split_whitespace();
-  if !word_iter.next()?.eq_ignore_ascii_case("show") {
-    return None;
-  }
-  let setting: Vec<&str> = word_iter.collect();
-  if setting.is_empty() || (setting.len() == 1 && setting[0].eq_ignore_ascii_case("all")) {
-    return None;
-  }
-  // PostgreSQL canonicalizes these multi-word names in its column header.
-  let joined = setting.join(" ").to_ascii_lowercase();
-  Some(match joined.as_str() {
-    "time zone" => String::from("timezone"),
-    "transaction isolation level" => String::from("transaction_isolation"),
-    _ => joined,
-  })
-}
-
-/// Removes SQL line and block comments before a cheap word scan.
-fn strip_sql_comments(sql: &str) -> String {
-  let raw = sql.as_bytes();
-  let mut out = String::with_capacity(sql.len());
-  let mut pos = 0;
-  while pos < raw.len() {
-    if raw[pos] == b'-' && raw.get(pos + 1) == Some(&b'-') {
-      while pos < raw.len() && raw[pos] != b'\n' {
-        pos += 1;
-      }
-    } else if raw[pos] == b'/' && raw.get(pos + 1) == Some(&b'*') {
-      pos += 2;
-      while pos + 1 < raw.len() && !(raw[pos] == b'*' && raw[pos + 1] == b'/') {
-        pos += 1;
-      }
-      pos = (pos + 2).min(raw.len());
-    } else {
-      out.push(raw[pos] as char);
-      pos += 1;
-    }
-  }
-  out
-}
-
-/// Sends the single text column a `SHOW` statement returns.
-fn send_show_description(conn: &mut Conn, name: &str) -> Result<Control> {
-  let field = FieldDescription::new(name, SqlType::Text, FormatCode::Text);
-  encode::send_row_description(conn, slice::from_ref(&field))?;
-  Ok(Control::Continue)
-}
-
-/// Returns true if `sql` contains `;` outside single- or double-quoted strings.
-fn has_unquoted_semicolon(sql: &str) -> bool {
-  let mut quote = 0_u8;
-  let raw = sql.as_bytes();
-  let mut idx = 0;
-  while idx < raw.len() {
-    let ch = raw[idx];
-    if quote != 0 {
-      if ch == quote {
-        if raw.get(idx + 1) == Some(&quote) {
-          idx += 2;
-          continue;
-        }
-        quote = 0;
-      }
-    } else if ch == b'\'' || ch == b'"' {
-      quote = ch;
-    } else if ch == b';' {
-      return true;
-    }
-    idx += 1;
-  }
-  false
 }

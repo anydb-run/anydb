@@ -326,7 +326,7 @@ const GATE_SQL: &str = "SELECT id FROM gate_table";
 
 /// Dispatches one extended-query pipeline through the session state machine.
 async fn gate_dispatch(
-  session: &mut ActiveSession<GateSession, support::MockRepl>,
+  session: &mut ActiveSession<GateSession, support::repl::MockRepl>,
   frame_li: &[(u8, Vec<u8>)],
 ) {
   for (tag, body) in frame_li {
@@ -338,27 +338,27 @@ async fn gate_dispatch(
 /// leading tag and length fields.
 fn gate_frame_li() -> Vec<(u8, Vec<u8>)> {
   let raw_li = [
-    support::fe(&FeMessage::Parse(ParseMessage {
+    support::wire::fe(&FeMessage::Parse(ParseMessage {
       statement: GATE_STMT,
       query: GATE_SQL,
       param_oid_li: Vec::new().into(),
     })),
-    support::fe(&FeMessage::Bind(BindMessage {
+    support::wire::fe(&FeMessage::Bind(BindMessage {
       portal: GATE_PORTAL,
       statement: GATE_STMT,
       param_format_li: Vec::new().into(),
       param_li: Vec::new().into(),
       result_format_li: Vec::new().into(),
     })),
-    support::fe(&FeMessage::Describe(DescribeMessage {
+    support::wire::fe(&FeMessage::Describe(DescribeMessage {
       target: StatementOrPortal::Portal,
       name: GATE_PORTAL,
     })),
-    support::fe(&FeMessage::Execute(ExecuteMessage {
+    support::wire::fe(&FeMessage::Execute(ExecuteMessage {
       portal: GATE_PORTAL,
       max_row: 0,
     })),
-    support::fe(&FeMessage::Sync),
+    support::wire::fe(&FeMessage::Sync),
   ];
   raw_li
     .into_iter()
@@ -368,9 +368,9 @@ fn gate_frame_li() -> Vec<(u8, Vec<u8>)> {
 
 #[hio::test]
 async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
-  let listener = support::bind(&support::cfg(false), None)?;
+  let listener = support::harness::bind(&support::harness::cfg(false), None)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
-  let mut client = support::Client::dial(addr).await?;
+  let mut client = support::client::Client::dial(addr).await?;
   client
     .startup(
       &[("user", support::USER)],
@@ -385,7 +385,7 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
     let _startup = conn.read_startup().await.map_err(io::Error::other)?;
   }
 
-  let auth = support::MockAuth::new();
+  let auth = support::auth::MockAuth::new();
   let abort = AbortSource::new();
   let token = abort.token();
   let lookup = auth
@@ -405,9 +405,12 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
     .await
     .expect("login metadata");
   let session_auth = lookup.identity;
-  let mut session =
-    ActiveSession::<GateSession, support::MockRepl>::for_gate(conn, session_auth, GateSession)
-      .expect("active session");
+  let mut session = ActiveSession::<GateSession, support::repl::MockRepl>::for_gate(
+    conn,
+    session_auth,
+    GateSession,
+  )
+  .expect("active session");
   let frame_li = gate_frame_li();
 
   // Warm the session scratch, the prepared table and the channel write buffer.

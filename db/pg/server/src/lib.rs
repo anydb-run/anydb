@@ -31,6 +31,7 @@
 
 mod auth;
 mod cancel;
+pub mod cluster;
 mod encode;
 mod error;
 mod guc;
@@ -56,6 +57,6 @@ pub use server::{Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]
-pub use session::prep_upsert;
-pub use session::show_setting_key;
+pub use session::text::prep_upsert;
+pub use session::text::show_setting_key;
 pub use startup::ServerCfg;

@@ -9,8 +9,11 @@ use anydb_pg_net::Listener;
 use anydb_pg_server::{CancelCfg, Server};
 use hio::{sync::Notify, time::sleep};
 use support::{
-  Client, MockAuth, PASSWORD, USER, bind, cfg, error_response, expect_command, expect_ready,
-  expect_tag, expect_value, frame_timeout,
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg},
+  wire::{error_response, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
 };
 
 fn cancel_cfg() -> (CancelCfg, Shutdown, Listener) {
@@ -35,7 +38,7 @@ async fn cancel_aborts_a_running_statement() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -77,7 +80,7 @@ async fn wrong_cancel_secret_is_ignored() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -110,7 +113,7 @@ async fn protocol_3_2_uses_a_long_secret() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -147,7 +150,7 @@ async fn cancel_wakes_a_parked_session() {
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), Some(cancel)).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await
@@ -189,7 +192,7 @@ async fn admission_limit_rejects_with_53300() {
   let server_stop = stop.clone();
   let server = Server::new(config, auth, None).expect("server");
   let server_task = async move {
-    let open = support::MockOpen;
+    let open = support::repl::MockOpen;
     server
       .run(listener, server_stop, open)
       .await

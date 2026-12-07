@@ -13,8 +13,14 @@ use hio::{
   time::{sleep, timeout},
 };
 use support::{
-  AuthProbe, Client, MockAuth, MockOpen, PASSWORD, TENANT, USER, bind, cfg, error_response,
-  expect_command, expect_ready, expect_row_description, expect_tag, expect_value, serve_one,
+  PASSWORD, TENANT, USER,
+  auth::{AuthProbe, MockAuth},
+  client::Client,
+  harness::{bind, cfg, serve_one},
+  repl::MockOpen,
+  wire::{
+    error_response, expect_command, expect_ready, expect_row_description, expect_tag, expect_value,
+  },
 };
 
 #[hio::test]

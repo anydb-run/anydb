@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, time::Duration};
 
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
@@ -12,7 +12,13 @@ use hio::{net::current_net_core, tcp::TcpStream, time::sleep};
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
-use support::{Client, MockAuth, MockOpen, PASSWORD, USER, cfg, serve_one};
+use support::{
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{cfg, serve_one},
+  repl::MockOpen,
+};
 
 /// Host name covered by the generated certificate.
 const HOST: &str = "acme.example.com";
@@ -47,18 +53,15 @@ impl Material {
 }
 
 /// Client trust anchor over the generated certificate.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(material: &Material) -> Arc<ClientConfig> {
+///
+/// The connector takes the rustls configuration by `Into`, so the test keeps
+/// the configuration value and never names the shared `Arc` itself.
+fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   root.add(material.cert.clone()).expect("trust anchor");
-  Arc::new(
-    ClientConfig::builder()
-      .with_root_certificates(root)
-      .with_no_client_auth(),
-  )
+  ClientConfig::builder()
+    .with_root_certificates(root)
+    .with_no_client_auth()
 }
 
 /// Binds a loopback listener with the supplied TLS material.
@@ -94,7 +97,7 @@ async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");
@@ -127,7 +130,7 @@ async fn direct_tls_client_hello_is_accepted() {
       .await
       .expect("connect");
     // PostgreSQL 17 direct TLS: no `SSLRequest` byte first.
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(HOST, tcp)
       .await
       .expect("direct tls handshake");
@@ -149,7 +152,7 @@ async fn disabled_mode_declines_ssl_and_stays_plaintext() {
     idle_park: false,
     ..cfg(false)
   };
-  let listener = support::bind(&config, None).expect("bind");
+  let listener = support::harness::bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
   let server = async move { serve_one(&listener, server, None).await };
@@ -194,7 +197,7 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");
@@ -247,7 +250,7 @@ async fn userspace_tls_idle_wake_preserves_the_frame_stream() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");
