@@ -728,3 +728,22 @@ fn insert_values_sequence_rows_use_one_carrier_per_row() {
   };
   assert!(insert.source_plan.is_some());
 }
+
+#[test]
+fn coalesce_lowers_to_the_short_circuit_node() {
+  let table_li = [table("T", 22, &[("X", SqlType::Int8)])];
+  let stmt = IrStmt::Select(Box::new(query(
+    vec![item(call("COALESCE", vec![col("X"), int(1)]))],
+    vec![table_from("T")],
+    None,
+  )));
+  let plan = bind_stmt(&table_li, &stmt);
+  assert!(
+    plan
+      .expr_node_li
+      .iter()
+      .any(|node| matches!(node, ExprNode::Coalesce(_)))
+  );
+  // The result carries the common argument type, never `AnyElement`.
+  assert_eq!(plan.output_li[0].sql_type, SqlType::Int8);
+}

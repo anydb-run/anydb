@@ -168,6 +168,7 @@ fn listagg_keeps_within_group_order_and_overflow() {
     "SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY x) FROM t",
     "SELECT LISTAGG(x, ',' ON OVERFLOW ERROR) WITHIN GROUP (ORDER BY x) FROM t",
     "SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY x DESC) FROM t",
+    "SELECT LISTAGG(x, ',' ON OVERFLOW TRUNCATE '...' WITHOUT COUNT) WITHIN GROUP (ORDER BY x DESC) FROM t",
   ] {
     let IrExpr::FuncCall(call) = item_expr(sql) else {
       panic!("expected a LISTAGG call for {sql}");

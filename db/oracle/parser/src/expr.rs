@@ -646,7 +646,7 @@ fn parse_overflow(parser: &mut Parser<'_>) -> IrResult<()> {
   if parser.peek().kind == TokenKind::Str {
     let _fill = parser.string()?;
   }
-  if parser.eat_word("WITH") {
+  if parser.eat_word("WITHOUT") || parser.eat_word("WITH") {
     parser.expect_word("COUNT")?;
   }
   Ok(())

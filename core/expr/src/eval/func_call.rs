@@ -47,6 +47,9 @@ pub(crate) fn call<'a>(
       | FuncId::Nvl2
       | FuncId::Coalesce
       | FuncId::OracleDecode
+      | FuncId::OracleRegexpLike
+      | FuncId::RegexpSubstr
+      | FuncId::OracleRegexpReplace
   );
   if !tolerant && arg_li.iter().any(|datum| datum.is_null()) {
     return Ok(Datum::Null);

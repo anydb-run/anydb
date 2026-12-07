@@ -17,6 +17,10 @@ use crate::{
 const MAX_DEPTH: u8 = 64;
 /// Default `NEAR` distance in lexeme positions.
 const NEAR_DISTANCE: u16 = 100;
+/// Largest explicit `NEAR` distance accepted; it bounds the operand tree.
+const MAX_NEAR_DISTANCE: u16 = 1_000;
+/// Maximum number of operands accepted inside one `NEAR` clause.
+const MAX_NEAR_OPERAND_CNT: usize = 8;
 
 /// Evaluates `CONTAINS(document, query [, label])`.
 pub(super) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
@@ -47,7 +51,7 @@ pub(super) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 
 /// Builds a `NEAR` operand, accepting any exact gap up to the bound.
 fn near_pair(left: TsQuery, right: TsQuery, distance: u16) -> TsQuery {
-  let limit = distance.clamp(1, NEAR_DISTANCE);
+  let limit = distance.max(1);
   let mut item_li = Vec::with_capacity(usize::from(limit));
   for gap in 1..=limit {
     item_li.push(left.clone().followed_by(right.clone(), gap));
@@ -57,6 +61,35 @@ fn near_pair(left: TsQuery, right: TsQuery, distance: u16) -> TsQuery {
   } else {
     TsQuery::Or(item_li)
   }
+}
+
+/// Builds the proximity test for one whole `NEAR` operand list.
+///
+/// Each pair is constrained independently, so the tree grows as
+/// `O(terms^2 * distance)` instead of the exponential `distance^(terms-1)`
+/// chain a left-to-right fold would clone. An unordered `NEAR` admits either
+/// orientation of every pair, which is Oracle's default.
+fn near_query(item_li: &[TsQuery], distance: u16, ordered: bool) -> TsQuery {
+  if item_li.len() == 1 {
+    return item_li[0].clone();
+  }
+  let mut pair_li = Vec::with_capacity(item_li.len().saturating_mul(item_li.len()));
+  for (left_index, left) in item_li.iter().enumerate() {
+    for right in &item_li[left_index + 1..] {
+      let forward = near_pair(left.clone(), right.clone(), distance);
+      // An unordered pair matches in either orientation, so the two
+      // directions are alternatives rather than simultaneous requirements.
+      pair_li.push(if ordered {
+        forward
+      } else {
+        TsQuery::Or(vec![
+          forward,
+          near_pair(right.clone(), left.clone(), distance),
+        ])
+      });
+    }
+  }
+  TsQuery::and_li(pair_li)
 }
 
 /// Recursive-descent parser for the Oracle Text query language.
@@ -150,36 +183,48 @@ impl<'a> QueryParser<'a> {
       if !self.eat_byte(b',') {
         break;
       }
-      if self.number_ahead() {
+      // In the non-nested form a trailing integer is the distance; inside the
+      // nested parentheses a leading digit is a normal search term.
+      if !nested && self.number_ahead() {
         self.pos = save;
         break;
       }
       item_li.push(self.parse_operand()?);
+      if item_li.len() > MAX_NEAR_OPERAND_CNT {
+        return Err(Error::InvalidArgument("too many NEAR operands"));
+      }
     }
     if nested {
       self.expect_byte(b')')?;
     }
     let distance = if self.eat_byte(b',') {
-      u16::try_from(self.read_integer()?).unwrap_or(NEAR_DISTANCE)
+      let raw = self.read_integer()?;
+      u16::try_from(raw).map_err(|_| Error::InvalidArgument("NEAR distance is too large"))?
     } else {
       NEAR_DISTANCE
     };
-    // Oracle accepts an optional third `FALSE|TRUE` direction flag.
+    if distance > MAX_NEAR_DISTANCE {
+      return Err(Error::InvalidArgument("NEAR distance is too large"));
+    }
+    // Oracle accepts an optional third `FALSE|TRUE` direction flag. Only
+    // `TRUE` requires the operands to appear in the written order.
+    let mut ordered = false;
     if self.eat_byte(b',') {
       self.skip_ws();
+      let flag_start = self.pos;
       while self
         .peek_byte()
         .is_some_and(|byte| byte.is_ascii_alphabetic())
       {
         self.pos += 1;
       }
+      ordered = self.source[flag_start..self.pos].eq_ignore_ascii_case("TRUE");
     }
     self.expect_byte(b')')?;
-    let mut iter = item_li.into_iter();
-    let Some(first) = iter.next() else {
+    if item_li.is_empty() {
       return Err(Error::InvalidArgument("empty NEAR query"));
-    };
-    Ok(iter.fold(first, |left, right| near_pair(left, right, distance)))
+    }
+    Ok(near_query(&item_li, distance, ordered))
   }
 
   /// Parses `ABOUT(text)`, treating the contents as an AND of plain terms.

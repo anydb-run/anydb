@@ -223,6 +223,41 @@ fn function_registry_round_trips_every_name() {
 }
 
 #[test]
+fn oracle_only_names_do_not_shadow_postgres_functions() {
+  // PostgreSQL user functions must be free to use these Oracle spellings.
+  for name in [
+    "user",
+    "uid",
+    "contains",
+    "instr",
+    "nvl",
+    "nvl2",
+    "sysdate",
+    "systimestamp",
+    "add_months",
+    "months_between",
+    "sys_context",
+  ] {
+    assert_eq!(FuncId::from_name(name), None, "{name}");
+  }
+  for (name, id) in [
+    ("oracle_user", FuncId::User),
+    ("oracle_uid", FuncId::Uid),
+    ("oracle_contains", FuncId::Contains),
+    ("oracle_instr", FuncId::Instr),
+    ("oracle_nvl", FuncId::Nvl),
+    ("oracle_nvl2", FuncId::Nvl2),
+    ("oracle_sysdate", FuncId::Sysdate),
+    ("oracle_systimestamp", FuncId::Systimestamp),
+    ("oracle_add_months", FuncId::AddMonths),
+    ("oracle_months_between", FuncId::MonthsBetween),
+    ("oracle_sys_context", FuncId::SysContext),
+  ] {
+    assert_eq!(FuncId::from_name(name), Some(id), "{name}");
+  }
+}
+
+#[test]
 fn expr_node_stays_compact() {
   // The 128-bit literals are packed into 8-byte-aligned integers, so one node
   // fits in three machine words and the flat IR stays cache friendly.

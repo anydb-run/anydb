@@ -2,7 +2,13 @@
 
 use itoa::Buffer;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  text,
+};
+
+/// Largest fraction width that still fits a `u64` and an `f64` scale factor.
+const MAX_SCALE: usize = 18;
 
 /// Strips an Oracle numeric mask from the input text.
 pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
@@ -27,8 +33,10 @@ pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
   for ch in format.chars() {
     match ch {
       'G' | 'g' | ',' => group_seen = true,
+      // `F`/`f` are consumed by the `FM` prefix and `l` is the lower-case
+      // currency symbol; none of them carry a value when cleaning the input.
       '9' | '0' | 'D' | 'd' | '.' | 'S' | 's' | 'M' | 'm' | 'I' | 'i' | 'P' | 'p' | 'R' | 'r'
-      | '$' | 'L' | ' ' => {}
+      | '$' | 'L' | 'l' | 'F' | 'f' | ' ' => {}
       _ => return Err(Error::InvalidArgument("unsupported number format")),
     }
   }
@@ -48,7 +56,7 @@ pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
 }
 
 /// Renders one numeric value under an Oracle format mask.
-pub(super) fn render_numeric(value: f64, format: &str) -> String {
+pub(super) fn render_numeric(value: f64, format: &str) -> Result<String> {
   let mut int_place = Vec::new();
   let mut frac_place = Vec::new();
   let mut after_decimal = false;
@@ -59,15 +67,15 @@ pub(super) fn render_numeric(value: f64, format: &str) -> String {
   let mut mi = false;
   let mut pr = false;
   let mut fill = false;
-  let mut chars = format.chars().peekable();
-  while let Some(ch) = chars.next() {
+  let mut char_iter = format.chars().peekable();
+  while let Some(ch) = char_iter.next() {
     match ch {
       'F' | 'f'
-        if chars
+        if char_iter
           .peek()
           .is_some_and(|next| *next == 'M' || *next == 'm') =>
       {
-        chars.next();
+        char_iter.next();
         fill = true;
       }
       '9' | '0' => {
@@ -92,14 +100,41 @@ pub(super) fn render_numeric(value: f64, format: &str) -> String {
       _ => {}
     }
   }
+  if !value.is_finite() {
+    return Ok(match value {
+      nan if nan.is_nan() => String::from("NaN"),
+      inf if inf.is_sign_negative() => String::from("-Infinity"),
+      _ => String::from("Infinity"),
+    });
+  }
+  if format.len() > text::MAX_RESULT {
+    return Err(Error::InvalidArgument("text result is too large"));
+  }
   let negative = value.is_sign_negative() && value != 0.0;
-  let scale = frac_place.len();
+  // The fraction width is bounded by the format, the `u64` used to carry the
+  // digits, and the remaining result budget.
+  let budget = text::MAX_RESULT
+    .saturating_sub(format.len())
+    .saturating_sub(format.len() / 2)
+    .saturating_sub(32);
+  let scale = frac_place.len().min(MAX_SCALE).min(budget);
   let factor = 10_f64.powi(i32::try_from(scale).unwrap_or(0));
-  let rounded = (value.abs() * factor).round() / factor;
+  let scaled = value.abs() * factor;
+  let rounded = if scaled.is_finite() {
+    scaled.round() / factor
+  } else {
+    value.abs()
+  };
   let integer = rounded.trunc();
   let fraction = ((rounded - integer) * factor).round() as u64;
-  let int_digits = if integer < 1.0 {
-    String::new()
+  // A value below one still owns the units slot, so a mask with an integer
+  // placeholder renders `0` instead of collapsing to an empty string.
+  let int_text = if integer < 1.0 {
+    if int_place.is_empty() {
+      String::new()
+    } else {
+      String::from("0")
+    }
   } else {
     let mut buf = Buffer::new();
     buf.format(integer as u64).to_owned()
@@ -107,10 +142,10 @@ pub(super) fn render_numeric(value: f64, format: &str) -> String {
   let width = int_place.len();
   let pad = if int_place.contains(&'0') { '0' } else { ' ' };
   let mut body = String::with_capacity(format.len() + 8);
-  for _ in int_digits.len()..width {
+  for _ in int_text.len()..width {
     body.push(pad);
   }
-  body.push_str(&int_digits);
+  body.push_str(&int_text);
   if group {
     body = group_digits(&body);
   }
@@ -154,19 +189,22 @@ pub(super) fn render_numeric(value: f64, format: &str) -> String {
       out.push(' ');
     }
   }
-  out
+  if out.len() > text::MAX_RESULT {
+    return Err(Error::InvalidArgument("text result is too large"));
+  }
+  Ok(out)
 }
 
 /// Inserts a thousands separator every three digits.
 fn group_digits(body: &str) -> String {
   let mut out = String::with_capacity(body.len() + body.len() / 3);
-  let digits: Vec<char> = body.chars().filter(|ch| ch.is_ascii_digit()).collect();
-  let lead = body.len().saturating_sub(digits.len());
+  let digit_li: Vec<char> = body.chars().filter(|ch| ch.is_ascii_digit()).collect();
+  let lead = body.len().saturating_sub(digit_li.len());
   for _ in 0..lead {
     out.push(' ');
   }
-  for (index, ch) in digits.iter().enumerate() {
-    if index > 0 && (digits.len() - index) % 3 == 0 {
+  for (index, ch) in digit_li.iter().enumerate() {
+    if index > 0 && (digit_li.len() - index) % 3 == 0 {
       out.push(',');
     }
     out.push(*ch);

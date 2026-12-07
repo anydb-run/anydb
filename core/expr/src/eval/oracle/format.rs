@@ -55,6 +55,9 @@ const DAY_FULL: [&str; 7] = [
 
 const DAY_ABBR: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
+/// Days from the Julian epoch to the Unix epoch (`1970-01-01`).
+const JULIAN_EPOCH_DAY_OFFSET: i64 = 2_440_588;
+
 /// Oracle `TO_CHAR`.
 pub(super) fn to_char<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let id = FuncId::OracleToChar;
@@ -86,7 +89,7 @@ pub(super) fn to_char<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<
     | Datum::Uint128(_)
     | Datum::Float4(_)
     | Datum::Float8(_)
-    | Datum::Numeric(_) => Ok(numfmt::render_numeric(numeric_as_f64(value)?, format)),
+    | Datum::Numeric(_) => numfmt::render_numeric(numeric_as_f64(value)?, format),
     other => Ok(text::datum_to_text(other).ok_or(Error::TypeMismatch {
       expected: "formattable",
       actual: type_name(other),
@@ -166,7 +169,9 @@ fn render_datetime(stamp: &Stamp, format: &str) -> Result<String> {
     match field {
       DtField::Year4 => push_padded(&mut out, &year.to_string(), 4, '0')?,
       DtField::Year3 => push_padded(&mut out, &(year.rem_euclid(1000)).to_string(), 3, '0')?,
-      DtField::Year2 => push_padded(&mut out, &(year.rem_euclid(100)).to_string(), 2, '0')?,
+      DtField::Year2 | DtField::YearRr => {
+        push_padded(&mut out, &(year.rem_euclid(100)).to_string(), 2, '0')?
+      }
       DtField::Month2 => push_digits(&mut out, month, 2, fill)?,
       DtField::MonAbbr => push_name(
         &mut out,
@@ -191,14 +196,14 @@ fn render_datetime(stamp: &Stamp, format: &str) -> Result<String> {
       }
       DtField::Minute => push_digits(&mut out, minute, 2, fill)?,
       DtField::Second => push_digits(&mut out, second, 2, fill)?,
-      DtField::Fraction(digits) => {
+      DtField::Fraction(digit_cnt) => {
         let frac = format!("{micro:06}");
-        let digits = usize::from(digits);
-        if digits <= 6 {
-          text::push_bounded(&mut out, &frac[..digits])?;
+        let digit_cnt = usize::from(digit_cnt);
+        if digit_cnt <= 6 {
+          text::push_bounded(&mut out, &frac[..digit_cnt])?;
         } else {
           text::push_bounded(&mut out, &frac)?;
-          for _ in 6..digits {
+          for _ in 6..digit_cnt {
             out.push('0');
           }
         }
@@ -224,7 +229,7 @@ fn render_datetime(stamp: &Stamp, format: &str) -> Result<String> {
           .timestamp()
           .as_microsecond()
           .div_euclid(MICRO_PER_DAY);
-        text::push_bounded(&mut out, &(day_cnt + 2_440_588).to_string())?;
+        text::push_bounded(&mut out, &(day_cnt + JULIAN_EPOCH_DAY_OFFSET).to_string())?;
       }
     }
     fill = false;
@@ -267,6 +272,7 @@ enum DtField {
   Year4,
   Year3,
   Year2,
+  YearRr,
   Month2,
   MonAbbr,
   MonFull,
@@ -305,7 +311,7 @@ fn dt_field(format: &str, index: usize) -> Option<(DtField, usize)> {
     ("DY", DtField::DayAbbr),
     ("YYY", DtField::Year3),
     ("YY", DtField::Year2),
-    ("RR", DtField::Year2),
+    ("RR", DtField::YearRr),
     ("MM", DtField::Month2),
     ("MI", DtField::Minute),
     ("SS", DtField::Second),
@@ -386,6 +392,12 @@ pub(super) fn parse_datetime(source: &str, format: &str, ctx: &EvalCtx<'_>) -> R
       DtField::Year4 => state.year = Some(cursor.read_i16(4)?),
       DtField::Year3 => state.year = Some(cursor.read_i16(3)?),
       DtField::Year2 => {
+        // `YY` always resolves inside the current century.
+        let raw = cursor.read_i16(2)?;
+        state.year = Some(2000 + raw);
+      }
+      DtField::YearRr => {
+        // `RR` uses the 50-year pivot shared by the two-digit year.
         let raw = cursor.read_i16(2)?;
         state.year = Some(if raw < 50 { 2000 + raw } else { 1900 + raw });
       }
@@ -397,17 +409,25 @@ pub(super) fn parse_datetime(source: &str, format: &str, ctx: &EvalCtx<'_>) -> R
       DtField::DayAbbr | DtField::DayFull => {
         cursor.read_alpha();
       }
-      DtField::Hour24 => state.hour = Some(cursor.read_i8(2)?),
-      DtField::Hour12 => state.hour = Some(cursor.read_i8(2)?),
-      DtField::Minute => state.minute = Some(cursor.read_i8(2)?),
-      DtField::Second => state.second = Some(cursor.read_i8(2)?),
-      DtField::Fraction(digits) => state.micro = Some(cursor.read_fraction(digits)?),
+      DtField::Hour24 => state.hour = Some(cursor.read_hour(false)?),
+      DtField::Hour12 => state.hour = Some(cursor.read_hour(true)?),
+      DtField::Minute => state.minute = Some(cursor.read_range(2, 59)?),
+      DtField::Second => state.second = Some(cursor.read_range(2, 59)?),
+      DtField::Fraction(digit_max) => state.micro = Some(cursor.read_fraction(digit_max)?),
       DtField::Meridiem(_) => state.pm = Some(cursor.read_meridiem()?),
-      DtField::TzHour | DtField::TzMin => cursor.read_offset(),
+      DtField::TzHour => state.tz_hour = Some(cursor.read_tz_hour()?),
+      DtField::TzMin => state.tz_min = Some(cursor.read_tz_min()?),
       DtField::Quarter | DtField::Week | DtField::IsoWeek | DtField::Julian => {
         cursor.read_digits(3);
       }
     }
+  }
+  // A 12-hour clock reading paired with `AM`/`PM` only accepts `1..=12`.
+  if state.pm.is_some() && state.hour.is_some_and(|hour| !(1..=12).contains(&hour)) {
+    return Err(Error::InvalidText {
+      ty: "date",
+      value: source.to_owned(),
+    });
   }
   state.build(ctx)
 }
@@ -424,6 +444,8 @@ struct ParseState {
   second: Option<i8>,
   micro: Option<i32>,
   pm: Option<bool>,
+  tz_hour: Option<i32>,
+  tz_min: Option<i32>,
 }
 
 impl ParseState {
@@ -464,8 +486,20 @@ impl ParseState {
       .to_zoned_datetime(TimeZone::UTC)?
       .timestamp()
       .as_microsecond();
+    // The offset converts the parsed wall-clock reading to UTC; the minute
+    // shares the sign of the hour component.
+    let minute = i64::from(self.tz_min.unwrap_or(0))
+      * if self.tz_hour.is_some_and(|hour| hour < 0) {
+        -1
+      } else {
+        1
+      };
+    let offset_micro = (i64::from(self.tz_hour.unwrap_or(0)) * 60 + minute)
+      .checked_mul(60_000_000)
+      .ok_or(Error::NumericOutOfRange("timestamp"))?;
     let micro = midnight
       .checked_add(tod)
+      .and_then(|value| value.checked_sub(offset_micro))
       .ok_or(Error::NumericOutOfRange("timestamp"))?;
     Ok(Timestamp::from_microsecond(micro)?)
   }
@@ -550,14 +584,38 @@ impl<'a> Cursor<'a> {
 
   /// Reads one required small integer field.
   fn read_i8(&mut self, max: usize) -> Result<i8> {
-    let raw = self.read_digits(max).ok_or(Error::InvalidText {
+    let raw = self.read_digits(max).ok_or_else(|| self.invalid())?;
+    raw.parse().map_err(|_| self.invalid())
+  }
+
+  /// Builds the error used for every malformed temporal input.
+  fn invalid(&self) -> Error {
+    Error::InvalidText {
       ty: "date",
       value: self.source.to_owned(),
-    })?;
-    raw.parse().map_err(|_| Error::InvalidText {
-      ty: "date",
-      value: self.source.to_owned(),
-    })
+    }
+  }
+
+  /// Reads one bounded two-digit field.
+  fn read_range(&mut self, max: usize, upper: i8) -> Result<i8> {
+    let value = self.read_i8(max)?;
+    if value < 0 || value > upper {
+      return Err(self.invalid());
+    }
+    Ok(value)
+  }
+
+  /// Reads one hour, enforcing `0..=23` or `1..=12` for a 12-hour clock.
+  fn read_hour(&mut self, hour12: bool) -> Result<i8> {
+    let value = self.read_i8(2)?;
+    if hour12 {
+      if !(1..=12).contains(&value) {
+        return Err(self.invalid());
+      }
+    } else if !(0..24).contains(&value) {
+      return Err(self.invalid());
+    }
+    Ok(value)
   }
 
   /// Reads a run of ASCII letters.
@@ -578,13 +636,13 @@ impl<'a> Cursor<'a> {
     self.skip_ws();
     let start = self.pos;
     let raw = if abbr {
-      let mut chars = 0usize;
-      while chars < 3 {
+      let mut char_cnt = 0usize;
+      while char_cnt < 3 {
         if let Some(byte) = self.source.as_bytes().get(self.pos)
           && byte.is_ascii_alphabetic()
         {
           self.pos += 1;
-          chars += 1;
+          char_cnt += 1;
           continue;
         }
         break;
@@ -609,18 +667,17 @@ impl<'a> Cursor<'a> {
   }
 
   /// Reads fractional seconds as microseconds.
-  fn read_fraction(&mut self, digits: u8) -> Result<i32> {
+  ///
+  /// `FF7`..`FF9` parse up to nine input digits but keep only the six that fit
+  /// a microsecond, so the result is always `0..=999_999`.
+  fn read_fraction(&mut self, digit_max: u8) -> Result<i32> {
     let raw = self
-      .read_digits(usize::from(digits.max(1)))
-      .ok_or(Error::InvalidText {
-        ty: "date",
-        value: self.source.to_owned(),
-      })?;
-    let mut value = raw.parse::<i32>().map_err(|_| Error::InvalidText {
-      ty: "date",
-      value: self.source.to_owned(),
-    })?;
-    for _ in raw.len()..6 {
+      .read_digits(usize::from(digit_max.max(1)))
+      .ok_or_else(|| self.invalid())?;
+    let take = raw.len().min(6);
+    let head = raw.get(..take).ok_or_else(|| self.invalid())?;
+    let mut value = head.parse::<i32>().map_err(|_| self.invalid())?;
+    for _ in take..6 {
       value *= 10;
     }
     Ok(value)
@@ -641,17 +698,29 @@ impl<'a> Cursor<'a> {
     }
   }
 
-  /// Consumes one numeric time-zone offset.
-  fn read_offset(&mut self) {
+  /// Reads a signed two-digit time-zone hour.
+  ///
+  /// `TZH` and `TZM` are parsed separately so a `TZH:TZM` mask consumes the
+  /// literal colon instead of letting `TZH` swallow the minutes.
+  fn read_tz_hour(&mut self) -> Result<i32> {
     self.skip_ws();
-    let bytes = self.source.as_bytes();
-    if matches!(bytes.get(self.pos), Some(b'+' | b'-')) {
-      self.pos += 1;
-    }
-    self.read_digits(2);
-    if bytes.get(self.pos) == Some(&b':') {
-      self.pos += 1;
-      self.read_digits(2);
-    }
+    let negative = match self.source.as_bytes().get(self.pos) {
+      Some(b'+') => {
+        self.pos += 1;
+        false
+      }
+      Some(b'-') => {
+        self.pos += 1;
+        true
+      }
+      _ => false,
+    };
+    let hour = i32::from(self.read_range(2, 23)?);
+    Ok(if negative { -hour } else { hour })
+  }
+
+  /// Reads the two-digit time-zone minutes that follow `TZH`.
+  fn read_tz_min(&mut self) -> Result<i32> {
+    Ok(i32::from(self.read_range(2, 59)?))
   }
 }

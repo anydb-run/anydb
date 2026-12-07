@@ -288,14 +288,41 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           self.plan.push_expr_arg(arg)?;
         }
         let arg_range = self.plan.expr_arg_range_tail(start)?;
+        // `COALESCE` is a short-circuit node, not an eager function call: the
+        // later arguments must not be evaluated once an earlier one is
+        // non-NULL.
+        if func == FuncId::Coalesce {
+          let mut result = SqlType::Unknown;
+          for &arg in &arg_expr_li {
+            result = common_binary_type(result, self.plan.expr_ty(arg).sql_type);
+          }
+          if result == SqlType::Unknown {
+            result = SqlType::Text;
+          }
+          let ty = ExprTy {
+            sql_type: result,
+            nullable: true,
+          };
+          let id = self.plan.push_expr(ExprNode::Coalesce(arg_range), ty)?;
+          return Ok((id, ty));
+        }
         let sig = func.signature();
-        // `ADD_MONTHS` and `TRUNC` preserve the calendar type of their first
-        // operand, so a `date` stays a `date` and a `timestamp` stays a
-        // `timestamp`.
-        let ret = if matches!(func, FuncId::AddMonths | FuncId::OracleTrunc) {
+        // `ADD_MONTHS` preserves the calendar type of its first operand, so a
+        // `date` stays a `date` and a `timestamp` stays a `timestamp`.
+        // Numeric `TRUNC` always yields `float8`, matching `trunc_number`.
+        let ret = if func == FuncId::AddMonths {
           arg_expr_li
             .first()
             .map_or(sig.ret, |expr| self.plan.expr_ty(*expr).sql_type)
+        } else if func == FuncId::OracleTrunc {
+          let first = arg_expr_li
+            .first()
+            .map_or(sig.ret, |expr| self.plan.expr_ty(*expr).sql_type);
+          if first.is_numeric() {
+            SqlType::Float8
+          } else {
+            first
+          }
         } else {
           sig.ret
         };

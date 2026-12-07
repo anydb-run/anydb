@@ -4,7 +4,10 @@ use anydb_base::{Datum, MICRO_PER_DAY};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 use super::{
-  super::op::{as_i64, as_text, type_name},
+  super::{
+    EvalCtx,
+    op::{as_i64, as_text, numeric_as_f64, type_name},
+  },
   format, req,
 };
 use crate::{
@@ -23,7 +26,7 @@ pub(super) struct Stamp {
 pub(super) fn call<'a>(
   id: FuncId,
   arg_li: &[Datum<'a>],
-  ctx: &'a super::super::EvalCtx<'a>,
+  ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match id {
     FuncId::Sysdate => sysdate(ctx),
@@ -40,14 +43,14 @@ pub(super) fn call<'a>(
 }
 
 /// Returns the current UTC day count.
-fn sysdate(ctx: &super::super::EvalCtx<'_>) -> Result<Datum<'static>> {
+fn sysdate(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
   let day = ctx.now_micro().div_euclid(MICRO_PER_DAY);
   let day = i32::try_from(day).map_err(|_| Error::NumericOutOfRange("date"))?;
   Ok(Datum::Date(day))
 }
 
 /// Returns the statement timestamp.
-fn systimestamp(ctx: &super::super::EvalCtx<'_>) -> Result<Datum<'static>> {
+fn systimestamp(ctx: &EvalCtx<'_>) -> Result<Datum<'static>> {
   Ok(Datum::Timestamp(Timestamp::from_microsecond(
     ctx.now_micro(),
   )?))
@@ -183,13 +186,20 @@ fn is_numeric(value: Datum<'_>) -> bool {
 /// Truncates a number toward zero at `decimals` places.
 fn trunc_number<'a>(arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let id = FuncId::OracleTrunc;
-  let value = super::super::op::numeric_as_f64(req(id, arg_li, 0)?)?;
+  let value = numeric_as_f64(req(id, arg_li, 0)?)?;
   let decimals = match arg_li.get(1) {
     Some(value) if !value.is_null() => as_i64(*value)?,
     _ => 0,
   };
   let factor = 10_f64.powi(i32::try_from(decimals.clamp(-308, 308)).unwrap_or(0));
-  let scaled = (value * factor).trunc() / factor;
+  let product = value * factor;
+  // Scaling past the `f64` range produces an infinity; truncating at that
+  // granularity leaves the value unchanged instead of yielding `NaN`.
+  let scaled = if product.is_finite() {
+    product.trunc() / factor
+  } else {
+    value
+  };
   Ok(Datum::Float8(scaled))
 }
 
@@ -254,11 +264,7 @@ pub(super) fn shift_day(date: Date, days: i64) -> Result<Date> {
 }
 
 /// Oracle `TO_DATE` and `TO_TIMESTAMP`.
-fn to_date<'a>(
-  arg_li: &[Datum<'a>],
-  ctx: &super::super::EvalCtx<'a>,
-  timestamp_out: bool,
-) -> Result<Datum<'a>> {
+fn to_date<'a>(arg_li: &[Datum<'a>], ctx: &EvalCtx<'a>, timestamp_out: bool) -> Result<Datum<'a>> {
   let id = if timestamp_out {
     FuncId::OracleToTimestamp
   } else {

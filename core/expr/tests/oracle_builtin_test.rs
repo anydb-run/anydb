@@ -34,13 +34,13 @@ fn format_node(
   node_li: &mut Vec<ExprNode>,
   value: ExprId,
   format: &'static str,
-  args: &mut Vec<ExprId>,
+  arg_id_li: &mut Vec<ExprId>,
 ) {
   let format_id = ExprId(u32::try_from(node_li.len()).unwrap_or(0));
   node_li.push(ExprNode::Text(format));
-  let start = u32::try_from(args.len()).unwrap_or(0);
-  args.push(value);
-  args.push(format_id);
+  let start = u32::try_from(arg_id_li.len()).unwrap_or(0);
+  arg_id_li.push(value);
+  arg_id_li.push(format_id);
   node_li.push(ExprNode::FuncCall {
     id: FuncId::OracleToChar,
     arg_li: start..start + 2,
@@ -159,12 +159,12 @@ fn conversion_and_date_arithmetic() {
         arg_li: 0..2,
       },
     ];
-    let mut args = vec![ExprId(1), ExprId(2)];
+    let mut arg_id_li = vec![ExprId(1), ExprId(2)];
     let added = ExprId(3);
-    format_node(&mut node_li, added, "YYYY-MM-DD", &mut args);
+    format_node(&mut node_li, added, "YYYY-MM-DD", &mut arg_id_li);
     let root = node_li.len() - 1;
     assert_eq!(
-      text_of(&eval_expr(&node_li, &args, root).unwrap()),
+      text_of(&eval_expr(&node_li, &arg_id_li, root).unwrap()),
       expected,
       "{source}"
     );
@@ -186,9 +186,9 @@ fn conversion_and_date_arithmetic() {
       arg_li: 0..2,
     },
   ];
-  let args = [ExprId(1), ExprId(3)];
+  let arg_id_li = [ExprId(1), ExprId(3)];
   assert_eq!(
-    eval_expr(&node_li, &args, 4).unwrap(),
+    eval_expr(&node_li, &arg_id_li, 4).unwrap(),
     OwnedDatum::Float8(2.0)
   );
 
@@ -211,12 +211,12 @@ fn conversion_and_date_arithmetic() {
         arg_li: 0..2,
       },
     ];
-    let mut args = vec![ExprId(1), ExprId(2)];
+    let mut arg_id_li = vec![ExprId(1), ExprId(2)];
     let truncated = ExprId(3);
-    format_node(&mut node_li, truncated, "YYYY-MM-DD", &mut args);
+    format_node(&mut node_li, truncated, "YYYY-MM-DD", &mut arg_id_li);
     let root = node_li.len() - 1;
     assert_eq!(
-      text_of(&eval_expr(&node_li, &args, root).unwrap()),
+      text_of(&eval_expr(&node_li, &arg_id_li, root).unwrap()),
       expected,
       "{field}"
     );
@@ -280,9 +280,9 @@ fn date_templates_render_the_standard_fields() {
       arg_li: 0..2,
     },
   ];
-  let args = [ExprId(1), ExprId(2)];
+  let arg_id_li = [ExprId(1), ExprId(2)];
   assert_eq!(
-    text_of(&eval_expr(&node_li, &args, 3).unwrap()),
+    text_of(&eval_expr(&node_li, &arg_id_li, 3).unwrap()),
     "2024/01/15"
   );
 
@@ -298,9 +298,9 @@ fn date_templates_render_the_standard_fields() {
       arg_li: 0..2,
     },
   ];
-  let args = [ExprId(1), ExprId(2)];
+  let arg_id_li = [ExprId(1), ExprId(2)];
   assert_eq!(
-    text_of(&eval_expr(&node_li, &args, 3).unwrap()),
+    text_of(&eval_expr(&node_li, &arg_id_li, 3).unwrap()),
     "JAN 15, 2024"
   );
 
@@ -321,9 +321,9 @@ fn date_templates_render_the_standard_fields() {
         arg_li: 0..2,
       },
     ];
-    let args = [ExprId(1), ExprId(2)];
+    let arg_id_li = [ExprId(1), ExprId(2)];
     assert_eq!(
-      text_of(&eval_expr(&node_li, &args, 3).unwrap()),
+      text_of(&eval_expr(&node_li, &arg_id_li, 3).unwrap()),
       expected,
       "{format}"
     );

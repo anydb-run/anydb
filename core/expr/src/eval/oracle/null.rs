@@ -52,10 +52,17 @@ pub(super) fn call<'a>(
 ///
 /// A `NULL` search value matches a `NULL` expression, unlike SQL `=`.
 fn decode<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  if arg_li.len() < 3 {
+    return Err(Error::ArgLen {
+      name: "decode",
+      expected: 3,
+      actual: arg_li.len(),
+    });
+  }
   let Some((subject, rest)) = arg_li.split_first() else {
     return Err(Error::ArgLen {
       name: "decode",
-      expected: 2,
+      expected: 3,
       actual: 0,
     });
   };

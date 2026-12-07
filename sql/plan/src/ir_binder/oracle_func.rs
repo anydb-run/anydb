@@ -31,6 +31,11 @@ pub(super) fn oracle_func_id<D: SqlDialect>(name: &str) -> Option<FuncId> {
     "months_between" => FuncId::MonthsBetween,
     "nvl" => FuncId::Nvl,
     "nvl2" => FuncId::Nvl2,
+    "user" => FuncId::User,
+    "uid" => FuncId::Uid,
+    "sys_context" => FuncId::SysContext,
+    "sysdate" => FuncId::Sysdate,
+    "systimestamp" => FuncId::Systimestamp,
     _ => return None,
   })
 }
