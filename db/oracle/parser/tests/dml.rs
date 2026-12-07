@@ -1,0 +1,192 @@
+use anydb_oracle_parser::OracleParser;
+use anydb_sql_ir::{
+  BinaryOp, InsertSource, IrExpr, IrStmt, MergeAction, MergeMatch, MergeSource, Result, SetExpr,
+  SqlParserSpi, UnaryOp,
+};
+
+/// Parses with default options and returns the shared failure.
+fn try_parse(sql: &str) -> Result<Vec<IrStmt>> {
+  OracleParser::parse_sql(sql)
+}
+
+/// Parses with default options and panics on failure.
+fn parse(sql: &str) -> Vec<IrStmt> {
+  try_parse(sql).expect("statement should parse")
+}
+
+#[test]
+fn single_table_insert_keeps_columns_and_rows() {
+  let stmt_li = parse("INSERT INTO t (a, b) VALUES (1, 2)");
+  let [IrStmt::Insert(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one insert");
+  };
+  assert_eq!(stmt.column_li.len(), 2);
+  let InsertSource::RowList(row_li) = &stmt.source else {
+    panic!("expected a row list");
+  };
+  assert_eq!(row_li[0], vec![IrExpr::Int(1), IrExpr::Int(2)]);
+}
+
+#[test]
+fn insert_select_and_basic_dml_parse() {
+  let stmt_li = parse("INSERT INTO t SELECT a FROM s");
+  let [IrStmt::Insert(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one insert");
+  };
+  assert!(matches!(stmt.source, InsertSource::Query(_)));
+
+  let stmt_li = parse("UPDATE t SET a = 1, b = a + 1 WHERE id = 2");
+  let [IrStmt::Update(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one update");
+  };
+  assert_eq!(stmt.set_li.len(), 2);
+  assert!(stmt.where_clause.is_some());
+
+  let stmt_li = parse("DELETE FROM t WHERE id = 2");
+  let [IrStmt::Delete(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one delete");
+  };
+  assert!(stmt.where_clause.is_some());
+}
+
+#[test]
+fn insert_all_becomes_one_statement_per_target() {
+  let stmt_li = parse(
+    "INSERT ALL INTO t1 (a) VALUES (x) INTO t2 (b) VALUES (y) \
+     SELECT x, y FROM src",
+  );
+  assert_eq!(stmt_li.len(), 2);
+  for (index, expected) in ["T1", "T2"].iter().enumerate() {
+    let IrStmt::Insert(stmt) = &stmt_li[index] else {
+      panic!("expected an insert arm");
+    };
+    assert_eq!(stmt.table.to_dotted(), *expected);
+    let InsertSource::Query(query) = &stmt.source else {
+      panic!("expected a query source");
+    };
+    let SetExpr::Select(core) = &query.body else {
+      panic!("expected a select core");
+    };
+    assert_eq!(core.from_li.len(), 1);
+    assert_eq!(core.item_li.len(), 1);
+  }
+}
+
+#[test]
+fn insert_first_carries_its_when_and_else_guards() {
+  let stmt_li = parse(
+    "INSERT FIRST WHEN x > 10 THEN INTO big VALUES (x) \
+     ELSE INTO small VALUES (x) SELECT x FROM src",
+  );
+  assert_eq!(stmt_li.len(), 2);
+  let guard_li = stmt_li
+    .iter()
+    .map(|stmt| {
+      let IrStmt::Insert(stmt) = stmt else {
+        panic!("expected an insert arm");
+      };
+      let InsertSource::Query(query) = &stmt.source else {
+        panic!("expected a query source");
+      };
+      let SetExpr::Select(core) = &query.body else {
+        panic!("expected a select core");
+      };
+      core.where_clause.is_some()
+    })
+    .collect::<Vec<_>>();
+  assert_eq!(guard_li, vec![true, true]);
+}
+
+#[test]
+fn insert_first_later_when_arms_exclude_earlier_conditions() {
+  let stmt_li = parse(
+    "INSERT FIRST WHEN x > 0 THEN INTO first_t VALUES (x) \
+     WHEN x > 10 THEN INTO second_t VALUES (x) SELECT x FROM src",
+  );
+  assert_eq!(stmt_li.len(), 2);
+  let IrStmt::Insert(second) = &stmt_li[1] else {
+    panic!("expected an insert arm");
+  };
+  let InsertSource::Query(query) = &second.source else {
+    panic!("expected a query source");
+  };
+  let SetExpr::Select(core) = &query.body else {
+    panic!("expected a select core");
+  };
+  let Some(IrExpr::Binary {
+    op: BinaryOp::And, ..
+  }) = core.where_clause.as_deref()
+  else {
+    panic!("expected a conjoined guard");
+  };
+}
+
+#[test]
+fn merge_lowers_update_and_insert_arms() {
+  let stmt_li = parse(
+    "MERGE INTO tgt t USING src s ON (t.id = s.id) \
+     WHEN MATCHED THEN UPDATE SET t.val = s.val \
+     WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)",
+  );
+  let [IrStmt::Merge(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one merge");
+  };
+  assert!(matches!(stmt.source, MergeSource::Table(_)));
+  assert_eq!(stmt.when_li.len(), 2);
+  assert_eq!(stmt.when_li[0].match_kind, MergeMatch::Matched);
+  assert!(matches!(stmt.when_li[0].action, MergeAction::Update { .. }));
+  assert_eq!(stmt.when_li[1].match_kind, MergeMatch::NotMatchedByTarget);
+  match &stmt.when_li[1].action {
+    MergeAction::Insert {
+      column_li,
+      value_li,
+    } => {
+      assert_eq!(column_li.len(), 2);
+      assert_eq!(value_li.len(), 2);
+    }
+    other => panic!("expected an insert action, got {other:?}"),
+  }
+}
+
+#[test]
+fn merge_update_delete_where_puts_the_delete_arm_first() {
+  let stmt_li = parse(
+    "MERGE INTO tgt t USING src s ON (t.id = s.id) \
+     WHEN MATCHED THEN UPDATE SET t.val = s.val DELETE WHERE s.val IS NULL",
+  );
+  let [IrStmt::Merge(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one merge");
+  };
+  assert_eq!(stmt.when_li.len(), 2);
+  assert!(matches!(stmt.when_li[0].action, MergeAction::Delete));
+  assert!(stmt.when_li[0].condition.is_some());
+  assert!(matches!(stmt.when_li[1].action, MergeAction::Update { .. }));
+  assert!(matches!(
+    stmt.when_li[1].condition.as_deref(),
+    Some(IrExpr::Unary {
+      op: UnaryOp::Not,
+      ..
+    })
+  ));
+}
+
+#[test]
+fn merge_subquery_source_requires_and_keeps_its_alias() {
+  let stmt_li = parse(
+    "MERGE INTO tgt t USING (SELECT id, val FROM src) s ON (t.id = s.id) \
+     WHEN MATCHED THEN DELETE",
+  );
+  let [IrStmt::Merge(stmt)] = stmt_li.as_slice() else {
+    panic!("expected one merge");
+  };
+  match &stmt.source {
+    MergeSource::Subquery { alias, .. } => assert_eq!(alias.as_str(), "S"),
+    other => panic!("expected a subquery source, got {other:?}"),
+  }
+  assert!(matches!(stmt.when_li[0].action, MergeAction::Delete));
+}
+
+#[test]
+fn merge_without_when_clause_is_rejected() {
+  assert!(try_parse("MERGE INTO tgt t USING src s ON (t.id = s.id)").is_err());
+}
