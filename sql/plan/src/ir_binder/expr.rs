@@ -1,7 +1,7 @@
 //! Expression lowering for the shared IR binder.
 
 use super::{
-  oracle::{prior_operand, pseudo_fn_slot, sequence_call},
+  oracle::{is_oracle, prior_operand, pseudo_fn_slot, sequence_call},
   *,
 };
 
@@ -186,22 +186,21 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         Ok((id, bool_ty))
       }
       IrExpr::FuncCall(call) => {
-        if let Some(operand) = prior_operand(call) {
-          let Some(hier) = self.hier_out.as_ref() else {
-            return Err(Error::Unsupported("PRIOR outside CONNECT BY"));
+        if is_oracle::<D>() {
+          if let Some(operand) = prior_operand(call) {
+            let Some(hier) = self.hier_out.as_ref() else {
+              return Err(Error::Unsupported("PRIOR outside CONNECT BY"));
+            };
+            let shift = hier.base_width;
+            let previous = self.prior_offset.replace(shift);
+            let out = self.lower_expr_at(operand, scope, next);
+            self.prior_offset = previous;
+            return out;
+          }
+          let pseudo = match self.hier_out.as_ref() {
+            Some(hier) => pseudo_fn_slot(hier, call)?,
+            None => None,
           };
-          let shift = hier.base_width;
-          let previous = self.prior_offset.replace(shift);
-          let out = self.lower_expr_at(operand, scope, next);
-          self.prior_offset = previous;
-          return out;
-        }
-        if let Some(name) = call.name.last() {
-          let text = name.as_str();
-          let pseudo = self
-            .hier_out
-            .as_ref()
-            .and_then(|hier| pseudo_fn_slot(hier, text));
           if let Some((slot, sql_type)) = pseudo {
             let ty = ExprTy {
               sql_type,
@@ -210,8 +209,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             let id = self.plan.push_expr(ExprNode::Column(slot), ty)?;
             return Ok((id, ty));
           }
-          let path_slot = self.path_slot(call, scope)?;
-          if let Some(slot) = path_slot {
+          if let Some(slot) = self.path_slot(call, scope)? {
             let ty = ExprTy {
               sql_type: SqlType::Text,
               nullable: true,

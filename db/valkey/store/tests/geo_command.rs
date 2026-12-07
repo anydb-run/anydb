@@ -167,6 +167,49 @@ fn geoadd_geopos_and_geodist_interoperate_with_zsets() {
 }
 
 #[test]
+fn geodist_between_antipodal_members_stays_finite() {
+  let store = store();
+  let item_li = [
+    GeoItem {
+      lon: 0.0,
+      lat: 0.0,
+      member: b"origin".to_vec(),
+    },
+    GeoItem {
+      lon: 180.0,
+      lat: 0.0,
+      member: b"antipode".to_vec(),
+    },
+    GeoItem {
+      lon: -45.0,
+      lat: 45.0,
+      member: b"north".to_vec(),
+    },
+    GeoItem {
+      lon: 135.0,
+      lat: -45.0,
+      member: b"south".to_vec(),
+    },
+  ];
+  let added = block_on(store.geoadd(b"axis", &item_li, GeoAddCfg::default())).unwrap();
+  assert_eq!(added, 4);
+  let pair_li = [
+    (b"origin".as_slice(), b"antipode".as_slice()),
+    (b"north".as_slice(), b"south".as_slice()),
+  ];
+  for (first, second) in pair_li {
+    let dist = block_on(store.geodist(b"axis", first, second, GeoUnit::Meter))
+      .unwrap()
+      .unwrap();
+    assert!(dist.is_finite(), "antipodal distance is not finite");
+    assert!(
+      (19_000_000.0..=21_000_000.0).contains(&dist),
+      "{dist} is not near half the equator"
+    );
+  }
+}
+
+#[test]
 fn geoadd_honors_nx_xx_and_ch() {
   let store = store();
   add_sicily(&store);

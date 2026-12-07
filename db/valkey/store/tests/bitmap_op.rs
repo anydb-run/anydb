@@ -227,6 +227,54 @@ fn all_zero_result_keeps_a_logical_length() {
 }
 
 #[test]
+fn sparse_high_offset_operations_touch_only_populated_chunks() {
+  let (store, cluster, keyspace) = store();
+  let first = 3_000_000_000_u64;
+  fill(&store, b"left", &[first, first + 1]);
+  fill(&store, b"right", &[first + 1, first + 2]);
+  let both = vec![b"left".to_vec(), b"right".to_vec()];
+  let expected_len = (first + 2) / 8 + 1;
+  assert_eq!(expected_len, 375_000_001);
+
+  assert_eq!(
+    block_on(store.bit_op(BitOp::And, b"and", &both)).unwrap(),
+    expected_len
+  );
+  assert_eq!(count(&store, b"and"), 1);
+  assert!(block_on(store.get_bit(b"and", first + 1)).unwrap());
+  assert!(!block_on(store.get_bit(b"and", first)).unwrap());
+  assert!(!block_on(store.get_bit(b"and", first + 2)).unwrap());
+
+  assert_eq!(
+    block_on(store.bit_op(BitOp::Or, b"or", &both)).unwrap(),
+    expected_len
+  );
+  assert_eq!(count(&store, b"or"), 3);
+  assert!(block_on(store.get_bit(b"or", first)).unwrap());
+  assert!(block_on(store.get_bit(b"or", first + 1)).unwrap());
+  assert!(block_on(store.get_bit(b"or", first + 2)).unwrap());
+
+  assert_eq!(
+    block_on(store.bit_op(BitOp::Xor, b"xor", &both)).unwrap(),
+    expected_len
+  );
+  assert_eq!(count(&store, b"xor"), 2);
+  assert!(block_on(store.get_bit(b"xor", first)).unwrap());
+  assert!(!block_on(store.get_bit(b"xor", first + 1)).unwrap());
+  assert!(block_on(store.get_bit(b"xor", first + 2)).unwrap());
+
+  let chunk = first / 32_768;
+  assert_eq!(chunk, 91_552);
+  for key in [b"and".as_slice(), b"or".as_slice(), b"xor".as_slice()] {
+    let meta = meta_of(&cluster, &keyspace, key).unwrap();
+    assert!(chunk_value(&cluster, &keyspace, meta.version, chunk as u32).is_some());
+    assert!(chunk_value(&cluster, &keyspace, meta.version, 0).is_none());
+    assert!(chunk_value(&cluster, &keyspace, meta.version, chunk as u32 - 1).is_none());
+    assert!(chunk_value(&cluster, &keyspace, meta.version, chunk as u32 + 1).is_none());
+  }
+}
+
+#[test]
 fn overwriting_a_bitmap_queues_the_old_version() {
   let (store, cluster, keyspace) = store();
   fill(&store, b"dst", &[0]);

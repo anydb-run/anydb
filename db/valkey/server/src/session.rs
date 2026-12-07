@@ -127,6 +127,16 @@ impl ValkeySession {
     self.identity.is_some()
   }
 
+  /// Tenant owning the current identity, or the system tenant before login.
+  #[inline]
+  #[must_use]
+  pub fn tenant_id(&self) -> TenantId {
+    self
+      .identity
+      .as_ref()
+      .map_or(TenantId::new(0), |identity| identity.tenant_id)
+  }
+
   /// Relative `idle_session_timeout`, or `0` when unlimited.
   #[inline]
   #[must_use]

@@ -65,6 +65,58 @@ pub fn snapshot(acl_li: &[&str]) -> TenantSnapshot {
   }
 }
 
+/// Builds one tenant snapshot holding a single named login role.
+#[must_use]
+pub fn tenant_snapshot(
+  tenant: &str,
+  tenant_id_raw: u64,
+  role_id_raw: u64,
+  user: &str,
+  acl_li: &[&str],
+) -> TenantSnapshot {
+  let tenant_id = TenantId::new(tenant_id_raw);
+  let role_id = RoleId::new(role_id_raw);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  let acl_record_li = acl_li
+    .iter()
+    .map(|pattern| AclRecord {
+      tenant_id,
+      engine: EngineKind::Valkey,
+      role_id,
+      pattern: LocalHipStr::from((*pattern).to_owned()),
+      flag: 0,
+      credential: AuthCredential::None,
+    })
+    .collect();
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from(tenant.to_owned()),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![role(tenant_id, role_id, user)],
+    acl_li: acl_record_li,
+    binding_li: Vec::new(),
+  }
+}
+
+/// Builds a local auth plane with two tenants sharing one verifier.
+#[must_use]
+pub fn auth_two_tenant() -> ValkeyAuth {
+  let auth = ValkeyAuth::local(8)
+    .expect("auth plane")
+    .with_default_tenant(TENANT);
+  auth.install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]));
+  auth.install_snapshot(tenant_snapshot("globex", 8, 21, "bob", &[]));
+  auth
+}
+
 /// Builds one login role with the shared verifier.
 fn role(tenant_id: TenantId, role_id: RoleId, name: &str) -> TenantRole {
   TenantRole {

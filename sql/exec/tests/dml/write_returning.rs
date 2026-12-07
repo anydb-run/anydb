@@ -568,6 +568,7 @@ fn merge_when_update_insert() -> Vec<MergeWhen> {
       condition: None,
       using_filter: None,
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Update {
         set_li: vec![(1, ScalarExpr::Col(3))],
       },
@@ -577,9 +578,12 @@ fn merge_when_update_insert() -> Vec<MergeWhen> {
       condition: None,
       using_filter: None,
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Insert {
         col_li: vec![0, 1],
-        value_li: vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
+        // Insert values were bound against `target ++ source`, so the source
+        // columns start after the two target columns.
+        value_li: vec![ScalarExpr::Col(2), ScalarExpr::Col(3)],
       },
     },
   ]
@@ -695,6 +699,7 @@ fn merge_matched_delete_returns_the_old_row() -> TestResult {
       condition: None,
       using_filter: None,
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Delete,
     }];
     let mut exec = PhysExec::Merge(Box::new(

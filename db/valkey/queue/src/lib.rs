@@ -40,7 +40,8 @@ pub use list::{ListPop, ListSide};
 pub use stream::{
   AddId, ClaimedEntry, ConsumerInfo, ConsumerPending, GroupInfo, GroupReadId, GroupStart, IdBound,
   PendingEntry, PendingRangeCfg, PendingSummary, StreamEntry, StreamId, StreamInfo, StreamRead,
-  TrimBy, TrimCfg, XAddCfg, XAutoClaimCfg, XAutoClaimOutcome, XClaimCfg, XReadCfg, XReadGroupCfg,
+  StreamReadId, TrimBy, TrimCfg, XAddCfg, XAutoClaimCfg, XAutoClaimOutcome, XClaimCfg, XReadCfg,
+  XReadGroupCfg,
 };
 pub use wake::{KeyWakeHandle, KeyWakeInbox, KeyWakeMsg, QueueWake, Waiter, WakeInbox};
 pub use zset::{ZPair, ZSetPop, decode_score, encode_score};

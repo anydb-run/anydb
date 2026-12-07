@@ -116,6 +116,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
+    self.stream_share_meta(key, ctx.mutation_li);
     let state = self.stream_state(&meta)?;
     group_meta.last_id = match start {
       GroupStart::Last => {
@@ -157,6 +158,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(false);
     }
+    self.stream_share_meta(key, ctx.mutation_li);
     let now = self.now_ms();
     let consumer_meta = ConsumerMeta {
       seen_ms: now,
@@ -190,6 +192,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     }
+    self.stream_share_meta(key, ctx.mutation_li);
     let page = usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX);
     let group_ref = GroupRef {
       version: meta.version,
@@ -235,6 +238,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
+    self.stream_share_meta(key, ctx.mutation_li);
     let mut delta_by_consumer: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut removed = 0_u64;
     for id in unique_id_li(id_li) {

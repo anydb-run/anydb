@@ -187,11 +187,7 @@ fn field_decode(raw: u64, kind: BitFieldType) -> i64 {
 
 /// Encodes a `SET` value with the configured overflow policy.
 fn field_set(value: i64, kind: BitFieldType, overflow: BitOverflow) -> Option<u64> {
-  if kind.signed() {
-    signed_incr(value, 0, kind, overflow)
-  } else {
-    unsigned_incr(value as u64, 0, kind, overflow)
-  }
+  field_arith(i128::from(value), kind, overflow)
 }
 
 /// Applies one `INCRBY` with the configured overflow policy.
@@ -201,81 +197,28 @@ fn field_incr(
   kind: BitFieldType,
   overflow: BitOverflow,
 ) -> Option<u64> {
-  if kind.signed() {
-    signed_incr(current, increment, kind, overflow)
-  } else {
-    unsigned_incr(current as u64, increment, kind, overflow)
+  field_arith(i128::from(current) + i128::from(increment), kind, overflow)
+}
+
+/// Applies one wide result with the configured overflow policy.
+///
+/// The sum is computed in `i128`, so signed and unsigned fields share one
+/// exact range check and saturation path. `Wrap` keeps the low operand bits of
+/// the two's complement result, which is the modulo-`2^width` value.
+fn field_arith(value: i128, kind: BitFieldType, overflow: BitOverflow) -> Option<u64> {
+  let min = kind.min_value();
+  let max = kind.max_value();
+  if (min..=max).contains(&value) {
+    return Some(field_encode(value, kind));
+  }
+  match overflow {
+    BitOverflow::Wrap => Some(field_encode(value, kind)),
+    BitOverflow::Sat => Some(field_encode(value.clamp(min, max), kind)),
+    BitOverflow::Fail => None,
   }
 }
 
-/// Applies one unsigned operation, returning its resulting bit pattern.
-fn unsigned_incr(
-  value: u64,
-  increment: i64,
-  kind: BitFieldType,
-  overflow: BitOverflow,
-) -> Option<u64> {
-  let bits = kind.width();
-  let max = kind.mask();
-  let max_incr = max.wrapping_sub(value) as i64;
-  let min_incr = 0_u64.wrapping_sub(value) as i64;
-  let high = value > max || (increment > 0 && increment > max_incr);
-  let low = increment < 0 && increment < min_incr;
-  if high || low {
-    return match overflow {
-      BitOverflow::Wrap => {
-        let mask = u64::MAX << bits;
-        Some(value.wrapping_add(increment as u64) & !mask)
-      }
-      BitOverflow::Sat => Some(if high { max } else { 0 }),
-      BitOverflow::Fail => None,
-    };
-  }
-  Some(value.wrapping_add(increment as u64) & max)
-}
-
-/// Applies one signed operation, returning its resulting bit pattern.
-fn signed_incr(
-  value: i64,
-  increment: i64,
-  kind: BitFieldType,
-  overflow: BitOverflow,
-) -> Option<u64> {
-  let bits = kind.width();
-  let max = kind.max_value() as i64;
-  let min = kind.min_value() as i64;
-  let max_incr = (max as u64).wrapping_sub(value as u64) as i64;
-  let min_incr = (min as u64).wrapping_sub(value as u64) as i64;
-  let high = value > max
-    || (bits != 64 && increment > max_incr)
-    || (value >= 0 && increment > 0 && increment > max_incr);
-  let low = value < min
-    || (bits != 64 && increment < min_incr)
-    || (value < 0 && increment < 0 && increment < min_incr);
-  if high || low {
-    return match overflow {
-      BitOverflow::Wrap => Some(signed_wrap(value, increment, bits)),
-      BitOverflow::Sat => {
-        let bound = if high { max } else { min };
-        Some(bound as u64 & kind.mask())
-      }
-      BitOverflow::Fail => None,
-    };
-  }
-  Some(value.wrapping_add(increment) as u64 & kind.mask())
-}
-
-/// Wraps a signed addition into the operand width.
-fn signed_wrap(value: i64, increment: i64, bits: u8) -> u64 {
-  let sum = (value as u64).wrapping_add(increment as u64);
-  if bits == 64 {
-    return sum;
-  }
-  let msb = 1_u64 << (bits - 1);
-  let mask = u64::MAX << bits;
-  if sum & msb != 0 {
-    sum | mask
-  } else {
-    sum & !mask
-  }
+/// Encodes one integer as the low bits of the operand width.
+fn field_encode(value: i128, kind: BitFieldType) -> u64 {
+  (value as u64) & kind.mask()
 }

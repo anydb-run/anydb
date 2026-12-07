@@ -1,10 +1,17 @@
+/// Cached literal table and dialect rule of one fast leaf evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct LeafCfg<'a> {
+  pub cached_lit: Option<&'a [Option<OwnedDatum>]>,
+  pub empty_str_is_null: bool,
+}
+
 fn eval_leaf_fast(
   plan: &PlanRef<'_>,
   expr: ExprId,
   row: &[OwnedDatum],
   col_offset: usize,
   slot: &SlotValue,
-  cached_lit: Option<&[Option<OwnedDatum>]>,
+  cfg: LeafCfg<'_>,
 ) -> Result<Option<OwnedDatum>> {
   let Some(node) = plan.expr.node(expr) else {
     return Ok(None);
@@ -37,7 +44,8 @@ fn eval_leaf_fast(
         return Ok(Some(OwnedDatum::Null));
       };
       if let Slot::Literal(val) = entry {
-        if let Some(cached) = cached_lit
+        if let Some(cached) = cfg
+          .cached_lit
           .and_then(|li| li.get(idx))
           .and_then(Option::as_ref)
         {
@@ -50,6 +58,15 @@ fn eval_leaf_fast(
       }
     }
     _ => return Ok(None),
+  };
+  // Oracle folds the empty string to `NULL` for every leaf source, including
+  // literal parameters and scan columns, not only for `Text` expression nodes.
+  let out = if cfg.empty_str_is_null
+    && matches!(&out, OwnedDatum::Text(text) if text.as_str().is_empty())
+  {
+    OwnedDatum::Null
+  } else {
+    out
   };
   Ok(Some(out))
 }
@@ -401,7 +418,10 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
       row,
       col_offset,
       eval_input.slot,
-      Some(&scratch.literal_li),
+      LeafCfg {
+        cached_lit: Some(&scratch.literal_li),
+        empty_str_is_null: eval_input.env.policy.empty_str_is_null,
+      },
     )?
   {
     return Ok(fast);
@@ -415,7 +435,10 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
       row,
       col_offset,
       eval_input.slot,
-      Some(&scratch.literal_li),
+      LeafCfg {
+        cached_lit: Some(&scratch.literal_li),
+        empty_str_is_null: eval_input.env.policy.empty_str_is_null,
+      },
     )?
   {
     let ctx = EvalCtx::new(&[], &[])

@@ -5,13 +5,13 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_kv::{KvError, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_valkey_queue::{
   AddId, Error, GroupReadId, GroupStart, IdBound, PendingRangeCfg, QueueCfg, StreamId, ValkeyQueue,
   XAddCfg, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,
 };
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_store::{ValkeyKeyspace, meta_key};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -43,14 +43,35 @@ fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
-fn setup() -> ValkeyQueue<MockTiKvClient> {
+struct Fixture {
+  queue: ValkeyQueue<MockTiKvClient>,
+  cluster: MockCluster,
+}
+
+fn setup_fixture() -> Fixture {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  let client = MockTiKvClient::new(cluster, codec);
-  ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let queue = ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
     .unwrap()
-    .with_clock(now_ms)
+    .with_clock(now_ms);
+  Fixture { queue, cluster }
+}
+
+fn setup() -> ValkeyQueue<MockTiKvClient> {
+  setup_fixture().queue
+}
+
+fn optimistic_txn(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
+  let codec = fixture.cluster.codec("anydb").unwrap();
+  let client = MockTiKvClient::new(fixture.cluster.clone(), codec);
+  block_on(TiKvTxn::begin(
+    client,
+    TxnCfg::optimistic(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap()
 }
 
 fn v(text: &str) -> Vec<u8> {
@@ -588,4 +609,49 @@ fn xautoclaim_claims_idle_and_reports_deleted() {
     )),
     Err(Error::BadOption)
   ));
+}
+
+#[test]
+fn del_conflicts_with_in_flight_group_writes() {
+  let fixture = setup_fixture();
+  let queue = &fixture.queue;
+  add(queue, b"s", 1);
+  block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
+  assert_eq!(read_new(queue, b"s", "g", "c1").len(), 1);
+  add(queue, b"s", 2);
+  let meta = meta_key(tenant(), db(), b"s");
+
+  // An in-flight DEL already locked the metadata row but has not committed.
+  let mut del_txn = optimistic_txn(&fixture);
+  del_txn.ensure_primary(&meta);
+  block_on(del_txn.lock(&[meta], true)).unwrap();
+
+  // XACK and XREADGROUP only write group and pending rows, so their shared
+  // metadata lock is what turns the orphan row commit into a conflict.
+  assert!(matches!(
+    block_on(queue.xack(b"s", b"g", &[StreamId::new(1, 0)])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(queue.xreadgroup(
+      b"g",
+      b"c1",
+      &[b"s".to_vec()],
+      &[GroupReadId::New],
+      &XReadGroupCfg::default(),
+    )),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+
+  // Once the delete releases its lock, both commands commit normally.
+  block_on(del_txn.rollback()).unwrap();
+  assert_eq!(
+    block_on(queue.xack(b"s", b"g", &[StreamId::new(1, 0)])).unwrap(),
+    1
+  );
+  let delivered = read_new(queue, b"s", "g", "c1");
+  assert_eq!(
+    delivered.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+    vec![StreamId::new(2, 0)]
+  );
 }

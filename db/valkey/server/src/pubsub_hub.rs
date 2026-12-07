@@ -1,24 +1,32 @@
 //! Per-core pub/sub fan-out and cross-core delivery through `hio_mesh`.
 //!
-//! Subscribers are indexed by exact channel, glob pattern and shard channel.
-//! A local publish walks the matching indexes and pushes a typed message into
-//! every subscriber outbox. A publish that has to reach another worker core is
-//! copied into that core's `MpscInbox`; the owner drains it on its next command
-//! and resolves the local subscribers, so no lock or atomic sits on the hot
-//! path. A CDC [`WatchEvent`] reuses the shard channel as its invalidation
+//! Subscribers are indexed by tenant, exact channel, glob pattern and shard
+//! channel. A local publish walks the matching indexes of the publisher tenant
+//! and pushes a typed message into every subscriber outbox; it also notifies the
+//! session wake signal so a parked active loop flushes the frame at once. A
+//! publish that has to reach another worker core is copied into that core's
+//! `MpscInbox` and wakes the receiving core; the owner drains it on its next
+//! boundary and resolves the local subscribers, so no lock or atomic sits on the
+//! hot path. A CDC [`WatchEvent`] reuses the shard channel as its invalidation
 //! transport and also bumps the snapshot stamp of every watched key.
 
 use core::cell::RefCell;
 use std::rc::Rc;
 
+use anydb_base::TenantId;
 use anydb_cdc::{WatchEvent, WatchKind};
+use hio::select;
+use hio_buf::LocalBufMut;
 use hio_mesh::MpscInbox;
+use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   acl_host::key_glob_match,
+  error::Result,
   pubsub::{PubSubPush, SubKind},
   server::ValkeyServer,
+  session::ValkeySession,
 };
 
 /// One subscribed client and the outbox of its session.
@@ -28,11 +36,15 @@ pub(crate) struct PubSubSub {
   pub client_id: u64,
   /// Outbox shared with the session.
   pub outbox: Rc<RefCell<Vec<PubSubPush>>>,
+  /// Wake signal shared with the parked active loop of the session.
+  pub wake: Rc<Notify>,
 }
 
 /// One message crossing a core boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MeshPub {
+  /// Tenant owning both the publisher and the subscribers.
+  pub tenant_id: TenantId,
   /// Whether the channel is a shard channel.
   pub is_shard: bool,
   /// Published channel or shard channel.
@@ -44,20 +56,33 @@ pub(crate) struct MeshPub {
 /// Receive side of one worker core's mesh inbox.
 pub(crate) struct PubSubInbox {
   inbox: MpscInbox<MeshPub>,
+  wake: Rc<Notify>,
 }
 
 impl PubSubInbox {
-  /// Builds an empty inbox.
+  /// Builds an empty inbox that wakes a parked subscriber on arrival.
   #[must_use]
-  pub fn new() -> Self {
+  pub fn new(wake: Rc<Notify>) -> Self {
     Self {
       inbox: MpscInbox::new(),
+      wake,
     }
+  }
+
+  /// Wake signal shared with every active loop of the owning core.
+  #[inline]
+  pub(crate) fn wake(&self) -> &Notify {
+    &self.wake
   }
 
   /// Pushes one message into the owning core.
   fn push(&self, message: MeshPub) {
     self.inbox.push(message);
+    // A subscribed connection may be parked on its read side, so the mesh
+    // arrival itself has to wake the core before any command reaches it. One
+    // wake is enough: the connection that runs `pump_mesh` resolves every
+    // local subscriber and wakes their own session signals.
+    self.wake.notify_one();
   }
 
   /// Drains every queued message.
@@ -73,15 +98,31 @@ impl PubSubInbox {
 impl Default for PubSubInbox {
   #[inline]
   fn default() -> Self {
-    Self::new()
+    Self::new(Rc::new(Notify::new()))
+  }
+}
+
+/// Subscription indexes of one tenant.
+#[derive(Default)]
+struct SubIndex {
+  /// Exact channel subscriptions.
+  exact: HashMap<Vec<u8>, Vec<PubSubSub>>,
+  /// Glob pattern subscriptions.
+  pattern: HashMap<Vec<u8>, Vec<PubSubSub>>,
+  /// Shard channel subscriptions.
+  shard: HashMap<Vec<u8>, Vec<PubSubSub>>,
+}
+
+impl SubIndex {
+  /// Whether the tenant holds no subscription of any class.
+  fn is_empty(&self) -> bool {
+    self.exact.is_empty() && self.pattern.is_empty() && self.shard.is_empty()
   }
 }
 
 /// Subscription registry of one worker core.
 pub(crate) struct PubSubHub {
-  exact: HashMap<Vec<u8>, Vec<PubSubSub>>,
-  pattern: HashMap<Vec<u8>, Vec<PubSubSub>>,
-  shard: HashMap<Vec<u8>, Vec<PubSubSub>>,
+  tenant: HashMap<TenantId, SubIndex>,
   peer_li: Vec<Rc<PubSubInbox>>,
 }
 
@@ -90,48 +131,56 @@ impl PubSubHub {
   #[must_use]
   pub fn new() -> Self {
     Self {
-      exact: HashMap::new(),
-      pattern: HashMap::new(),
-      shard: HashMap::new(),
+      tenant: HashMap::new(),
       peer_li: Vec::new(),
     }
   }
 
-  /// Registers one subscription.
+  /// Registers one subscription under `tenant_id`.
   pub(crate) fn subscribe(
     &mut self,
     kind: SubKind,
-    client_id: u64,
-    outbox: Rc<RefCell<Vec<PubSubPush>>>,
+    tenant_id: TenantId,
     name: &[u8],
+    sub: PubSubSub,
   ) {
-    let map = self.map_mut(kind);
+    let map = self.map_mut(tenant_id, kind);
     let sub_li = map.entry(name.to_vec()).or_default();
-    if sub_li.iter().any(|sub| sub.client_id == client_id) {
+    if sub_li.iter().any(|held| held.client_id == sub.client_id) {
       return;
     }
-    sub_li.push(PubSubSub { client_id, outbox });
+    sub_li.push(sub);
   }
 
-  /// Removes one subscription.
-  pub(crate) fn unsubscribe(&mut self, kind: SubKind, client_id: u64, name: &[u8]) {
-    let map = self.map_mut(kind);
+  /// Removes one subscription of `tenant_id`.
+  pub(crate) fn unsubscribe(
+    &mut self,
+    kind: SubKind,
+    tenant_id: TenantId,
+    client_id: u64,
+    name: &[u8],
+  ) {
+    let map = self.map_mut(tenant_id, kind);
     if let Some(sub_li) = map.get_mut(name) {
       sub_li.retain(|sub| sub.client_id != client_id);
       if sub_li.is_empty() {
         map.remove(name);
       }
     }
+    self.prune(tenant_id);
   }
 
-  /// Removes every subscription of one client.
-  pub(crate) fn remove_client(&mut self, client_id: u64) {
-    for map in [&mut self.exact, &mut self.pattern, &mut self.shard] {
-      map.retain(|_, sub_li| {
-        sub_li.retain(|sub| sub.client_id != client_id);
-        !sub_li.is_empty()
-      });
+  /// Removes every subscription of one client inside one tenant.
+  pub(crate) fn remove_client(&mut self, tenant_id: TenantId, client_id: u64) {
+    if let Some(index) = self.tenant.get_mut(&tenant_id) {
+      for map in [&mut index.exact, &mut index.pattern, &mut index.shard] {
+        map.retain(|_, sub_li| {
+          sub_li.retain(|sub| sub.client_id != client_id);
+          !sub_li.is_empty()
+        });
+      }
     }
+    self.prune(tenant_id);
   }
 
   /// Adds one peer core inbox when it is not linked yet.
@@ -141,10 +190,17 @@ impl PubSubHub {
     }
   }
 
-  /// Publishes one message to the local core and every peer core.
-  pub(crate) fn publish(&mut self, is_shard: bool, channel: &[u8], payload: &[u8]) -> usize {
-    let local = self.deliver_local(is_shard, channel, payload);
+  /// Publishes one message to the local tenant and every peer core.
+  pub(crate) fn publish(
+    &mut self,
+    tenant_id: TenantId,
+    is_shard: bool,
+    channel: &[u8],
+    payload: &[u8],
+  ) -> usize {
+    let local = self.deliver_local(tenant_id, is_shard, channel, payload);
     let message = MeshPub {
+      tenant_id,
       is_shard,
       channel: channel.to_vec(),
       payload: payload.to_vec(),
@@ -156,22 +212,33 @@ impl PubSubHub {
   }
 
   /// Resolves the local subscribers of one published message.
-  pub(crate) fn deliver_local(&mut self, is_shard: bool, channel: &[u8], payload: &[u8]) -> usize {
+  pub(crate) fn deliver_local(
+    &mut self,
+    tenant_id: TenantId,
+    is_shard: bool,
+    channel: &[u8],
+    payload: &[u8],
+  ) -> usize {
+    let Some(index) = self.tenant.get_mut(&tenant_id) else {
+      return 0;
+    };
     if is_shard {
-      return deliver(&self.shard, channel, |sub| {
+      return deliver(&index.shard, channel, |sub| {
         sub.outbox.borrow_mut().push(PubSubPush::Shard {
           channel: channel.to_vec(),
           payload: payload.to_vec(),
         });
+        sub.wake.notify_one();
       });
     }
-    let mut cnt = deliver(&self.exact, channel, |sub| {
+    let mut cnt = deliver(&index.exact, channel, |sub| {
       sub.outbox.borrow_mut().push(PubSubPush::Message {
         channel: channel.to_vec(),
         payload: payload.to_vec(),
       });
+      sub.wake.notify_one();
     });
-    for (pattern, sub_li) in &self.pattern {
+    for (pattern, sub_li) in &index.pattern {
       if !key_glob_match(pattern, channel) {
         continue;
       }
@@ -181,43 +248,77 @@ impl PubSubHub {
           channel: channel.to_vec(),
           payload: payload.to_vec(),
         });
+        sub.wake.notify_one();
         cnt = cnt.saturating_add(1);
       }
     }
     cnt
   }
 
-  /// Exact channels with at least one subscriber, optionally filtered by glob.
-  pub(crate) fn channel_li(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
-    matching_name_li(&self.exact, pattern)
+  /// Exact channels of one tenant with at least one subscriber.
+  pub(crate) fn channel_li(&self, tenant_id: TenantId, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
+    self
+      .tenant
+      .get(&tenant_id)
+      .map_or_else(Vec::new, |index| matching_name_li(&index.exact, pattern))
   }
 
-  /// Shard channels with at least one subscriber, optionally filtered by glob.
-  pub(crate) fn shard_channel_li(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
-    matching_name_li(&self.shard, pattern)
+  /// Shard channels of one tenant with at least one subscriber.
+  pub(crate) fn shard_channel_li(
+    &self,
+    tenant_id: TenantId,
+    pattern: Option<&[u8]>,
+  ) -> Vec<Vec<u8>> {
+    self
+      .tenant
+      .get(&tenant_id)
+      .map_or_else(Vec::new, |index| matching_name_li(&index.shard, pattern))
   }
 
-  /// Subscribers of one exact channel.
-  pub(crate) fn channel_sub_cnt(&self, channel: &[u8]) -> usize {
-    self.exact.get(channel).map_or(0, Vec::len)
+  /// Subscribers of one exact channel inside one tenant.
+  pub(crate) fn channel_sub_cnt(&self, tenant_id: TenantId, channel: &[u8]) -> usize {
+    self
+      .tenant
+      .get(&tenant_id)
+      .and_then(|index| index.exact.get(channel))
+      .map_or(0, Vec::len)
   }
 
-  /// Subscribers of one shard channel.
-  pub(crate) fn shard_sub_cnt(&self, channel: &[u8]) -> usize {
-    self.shard.get(channel).map_or(0, Vec::len)
+  /// Subscribers of one shard channel inside one tenant.
+  pub(crate) fn shard_sub_cnt(&self, tenant_id: TenantId, channel: &[u8]) -> usize {
+    self
+      .tenant
+      .get(&tenant_id)
+      .and_then(|index| index.shard.get(channel))
+      .map_or(0, Vec::len)
   }
 
-  /// Number of distinct subscribed patterns.
-  pub(crate) fn pattern_cnt(&self) -> usize {
-    self.pattern.len()
+  /// Number of distinct subscribed patterns of one tenant.
+  pub(crate) fn pattern_cnt(&self, tenant_id: TenantId) -> usize {
+    self
+      .tenant
+      .get(&tenant_id)
+      .map_or(0, |index| index.pattern.len())
   }
 
-  /// Mutable index of one subscription class.
-  fn map_mut(&mut self, kind: SubKind) -> &mut HashMap<Vec<u8>, Vec<PubSubSub>> {
+  /// Mutable index of one subscription class inside one tenant.
+  fn map_mut(
+    &mut self,
+    tenant_id: TenantId,
+    kind: SubKind,
+  ) -> &mut HashMap<Vec<u8>, Vec<PubSubSub>> {
+    let index = self.tenant.entry(tenant_id).or_default();
     match kind {
-      SubKind::Chan => &mut self.exact,
-      SubKind::Pattern => &mut self.pattern,
-      SubKind::Shard => &mut self.shard,
+      SubKind::Chan => &mut index.exact,
+      SubKind::Pattern => &mut index.pattern,
+      SubKind::Shard => &mut index.shard,
+    }
+  }
+
+  /// Drops the tenant index once it holds no subscription.
+  fn prune(&mut self, tenant_id: TenantId) {
+    if self.tenant.get(&tenant_id).is_some_and(SubIndex::is_empty) {
+      self.tenant.remove(&tenant_id);
     }
   }
 }
@@ -273,28 +374,64 @@ impl ValkeyServer {
     }
     let mut hub = self.pubsub.borrow_mut();
     for message in &message_li {
-      hub.deliver_local(message.is_shard, &message.channel, &message.payload);
+      hub.deliver_local(
+        message.tenant_id,
+        message.is_shard,
+        &message.channel,
+        &message.payload,
+      );
     }
   }
 
-  /// Publishes one message from this core.
-  pub(crate) fn pubsub_publish(&self, is_shard: bool, channel: &[u8], payload: &[u8]) -> usize {
-    self.pubsub.borrow_mut().publish(is_shard, channel, payload)
+  /// Publishes one message from this core on behalf of one tenant.
+  pub(crate) fn pubsub_publish(
+    &self,
+    tenant_id: TenantId,
+    is_shard: bool,
+    channel: &[u8],
+    payload: &[u8],
+  ) -> usize {
+    self
+      .pubsub
+      .borrow_mut()
+      .publish(tenant_id, is_shard, channel, payload)
+  }
+
+  /// Resolves when the session or its core receives a pub/sub push.
+  ///
+  /// The future is used by the active loop, so a subscribed connection parked on
+  /// its read side wakes as soon as a local publish targets it or a peer core
+  /// pushes a message into this core's mesh inbox.
+  pub async fn await_push(&self, session: &ValkeySession) {
+    let session_wake = session.pubsub.wake();
+    let mesh_wake = self.mesh_in.wake();
+    select(session_wake.notified(), mesh_wake.notified()).await;
+  }
+
+  /// Applies cross-core messages and encodes every pending push of one session.
+  ///
+  /// # Errors
+  ///
+  /// Returns a reply-encoding failure.
+  pub fn take_push(&self, session: &mut ValkeySession, out: &mut LocalBufMut) -> Result<()> {
+    self.pump_mesh();
+    let version = session.version;
+    session.pubsub.drain(version, out)
   }
 
   /// Applies one CDC key event to the watch stamps and shard subscribers.
   ///
-  /// Every watched scope whose key bytes equal the event key is bumped, so a
-  /// later `EXEC` observes the conflict. A [`WatchKind::Generic`] event
-  /// additionally fans out an invalidation message on the shard channel named
-  /// by the key.
-  pub fn on_watch_event(&self, event: &WatchEvent) -> usize {
+  /// Every watched scope of `tenant_id` whose key bytes equal the event key is
+  /// bumped, so a later `EXEC` observes the conflict. A [`WatchKind::Generic`]
+  /// event additionally fans out an invalidation message on the shard channel
+  /// named by the key, restricted to the same tenant.
+  pub fn on_watch_event(&self, tenant_id: TenantId, event: &WatchEvent) -> usize {
     let Some(key) = event.key() else {
       return 0;
     };
-    self.watch.borrow_mut().touch_event(key);
+    self.watch.borrow_mut().touch_event(tenant_id, key);
     if event.kind == WatchKind::Generic {
-      return self.pubsub_publish(true, key, key);
+      return self.pubsub_publish(tenant_id, true, key, key);
     }
     0
   }

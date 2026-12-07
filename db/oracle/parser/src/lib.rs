@@ -18,8 +18,10 @@
 //!   lowers to the shared `ORDER BY` list; the IR has no sibling-local sort
 //!   marker.
 //! - `INSERT ALL` / `INSERT FIRST` and `MERGE` map onto the existing insert and
-//!   merge nodes. A `WHEN MATCHED` update followed by `DELETE WHERE` lowers to
-//!   a conditional delete arm and an update arm guarded by its complement.
+//!   merge nodes. A `WHEN MATCHED` update followed by `DELETE WHERE` stays one
+//!   update arm carrying the post-update predicate. `INSERT FIRST` and `ELSE`
+//!   guards use `IS DISTINCT FROM TRUE`, so a `NULL` condition behaves like
+//!   `FALSE` instead of propagating through `NOT`.
 //! - `CREATE SYNONYM` lowers to a pass-through view, with a `PUBLIC` name
 //!   qualifier for public synonyms, and `COMMENT ON` is validated without
 //!   emitting a statement, because the shared statement set has no synonym or

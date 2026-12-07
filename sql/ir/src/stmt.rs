@@ -356,6 +356,8 @@ pub enum MergeAction {
   Update {
     /// Assignments in source order.
     set_li: Vec<Assignment>,
+    /// Oracle `DELETE WHERE` evaluated on the updated target row.
+    delete_where: Option<Box<IrExpr>>,
   },
   /// Delete the matched target row.
   Delete,

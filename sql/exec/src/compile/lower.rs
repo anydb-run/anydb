@@ -24,6 +24,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       spill_dir: None,
       spill_work_mem: 0,
       dag_stat: None,
+      sequence_state: None,
       _dialect: PhantomData,
     }
   }
@@ -61,6 +62,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   /// Attaches the shared DAG runtime counter sink.
   pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
     self.dag_stat = Some(dag_stat);
+    self
+  }
+
+  /// Attaches the session sequence state shared across statements.
+  pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
+    self.sequence_state = Some(state);
     self
   }
 
@@ -140,6 +147,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
       dag_stat: shared.spill.dag_stat,
+      sequence_state: shared.sequence_state,
       _dialect: PhantomData,
     }
   }
@@ -171,6 +179,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
       dag_stat: shared.spill.dag_stat,
+      sequence_state: shared.sequence_state,
       _dialect: PhantomData,
     }
   }

@@ -26,6 +26,21 @@ impl PlanIr {
     self.sequence_li.push((carrier, plan));
   }
 
+  /// Records the sequence pseudocolumns of one DML node.
+  pub fn push_dml_sequence(&mut self, node: PlanId, plan: DmlSequencePlan) {
+    self.dml_sequence_li.push((node, plan));
+  }
+
+  /// Records the post-update `DELETE WHERE` predicate of one `MERGE` arm.
+  pub fn push_merge_delete_where(&mut self, node: PlanId, when_index: u32, expr: ExprId) {
+    self.merge_delete_where_li.push((node, when_index, expr));
+  }
+
+  /// Records the `ROWNUM` row limit of one `UPDATE` or `DELETE`.
+  pub fn push_dml_rownum_limit(&mut self, node: PlanId, limit: u64) {
+    self.dml_rownum_limit_li.push((node, limit));
+  }
+
   /// Records one row-locking request.
   pub fn push_lock(&mut self, lock: LockSpec) {
     if !self.lock_li.contains(&lock) {

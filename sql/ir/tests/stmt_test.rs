@@ -238,6 +238,7 @@ fn merge_keeps_match_classes_and_actions() {
             target: Ident::new("qty"),
             value: column("s_qty"),
           }],
+          delete_where: None,
         },
       },
       MergeWhen {

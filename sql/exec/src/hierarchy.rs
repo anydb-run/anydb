@@ -2,9 +2,10 @@
 //!
 //! The operator evaluates the parent-to-child predicate against a synthetic row
 //! `[child, parent, level, isleaf, iscycle, path...]`, so the binder can resolve
-//! `PRIOR` columns at a fixed offset. Output rows carry the child columns
-//! followed by `LEVEL`, `CONNECT_BY_ISLEAF`, `CONNECT_BY_ISCYCLE` and every
-//! requested path, matching the projection scope the binder exposed.
+//! `PRIOR` columns at a fixed offset. Output rows keep the same layout: the
+//! child columns, one NULL-or-parent column block, then `LEVEL`,
+//! `CONNECT_BY_ISLEAF`, `CONNECT_BY_ISCYCLE` and every requested path, matching
+//! the projection scope the binder exposed.
 
 use core::{cmp::Ordering, iter::repeat_n};
 
@@ -43,14 +44,14 @@ struct Pseudo {
 struct Frame {
   /// Input row index.
   node: usize,
+  /// Parent row index, absent for a root.
+  parent: Option<usize>,
   /// Depth below the virtual root; roots start at one.
   level: u32,
   /// Rendered path per `SYS_CONNECT_BY_PATH` projection.
   path_li: Vec<Option<String>>,
   /// Ancestor row indexes, including this node.
   ancestor_li: Vec<usize>,
-  /// Whether `NOCYCLE` reported this node as closing a cycle.
-  iscycle: bool,
 }
 
 /// Static configuration of one hierarchical traversal.
@@ -71,6 +72,11 @@ pub struct HierarchyCfg {
   pub sibling_key_li: Vec<SiblingKey>,
   /// Maximum traversal depth.
   pub max_depth: u32,
+  /// Whether the parent-to-child predicate mentions `PRIOR`.
+  ///
+  /// Without `PRIOR` revisiting an input row is a fan-out such as
+  /// `CONNECT BY LEVEL <= 5`, not a cycle.
+  pub uses_prior: bool,
 }
 
 /// Hierarchical traversal operator.
@@ -133,10 +139,10 @@ impl HierarchyExec {
       let path_li = self.root_path_li(&row_li[index]);
       stack.push(Frame {
         node: index,
+        parent: None,
         level: 1,
         path_li,
         ancestor_li: vec![index],
-        iscycle: false,
       });
     }
     while let Some(frame) = stack.pop() {
@@ -145,56 +151,60 @@ impl HierarchyExec {
         .get(frame.node)
         .ok_or(Error::Invalid("hierarchy row index is out of range"))?;
       let mut child_li = Vec::new();
-      if !frame.iscycle {
-        if frame.level >= self.cfg.max_depth {
-          return Err(Error::HierarchyDepth);
+      let mut iscycle = false;
+      for (index, candidate) in row_li.iter().enumerate() {
+        // `ROWNUM`-less fan-out queries such as `CONNECT BY LEVEL <= 5`
+        // deliberately revisit the same input row; only a predicate that
+        // follows `PRIOR` can close a cycle.
+        let cycle = self.cfg.uses_prior && frame.ancestor_li.contains(&index);
+        let path_li = self.child_path_li(&frame.path_li, candidate);
+        let pred_row = self.pred_row(
+          candidate,
+          Some(row),
+          Pseudo {
+            level: frame.level.saturating_add(1),
+            isleaf: false,
+            iscycle: cycle,
+          },
+          &path_li,
+        );
+        if !self.cfg.connect_by.matches_in(&pred_row, ctx)? {
+          continue;
         }
-        for (index, candidate) in row_li.iter().enumerate() {
-          let cycle = frame.ancestor_li.contains(&index);
-          let path_li = self.child_path_li(&frame.path_li, candidate);
-          let pred_row = self.pred_row(
-            candidate,
-            Some(row),
-            Pseudo {
-              level: frame.level.saturating_add(1),
-              isleaf: false,
-              iscycle: cycle,
-            },
-            &path_li,
-          );
-          if !self.cfg.connect_by.matches_in(&pred_row, ctx)? {
-            continue;
-          }
-          if cycle && !self.cfg.nocycle {
+        if cycle {
+          if !self.cfg.nocycle {
             return Err(Error::HierarchyCycle);
           }
-          child_li.push((index, cycle));
+          // `CONNECT_BY_ISCYCLE` marks the row whose child would close the
+          // cycle. That child is not emitted, and the parent still counts as a
+          // leaf when it produced no non-cycle child.
+          iscycle = true;
+          continue;
         }
-        if !self.cfg.sibling_key_li.is_empty() {
-          let mut index_li: Vec<usize> = child_li.iter().map(|(index, _)| *index).collect();
-          self.sort_sibling_li(&mut index_li, &row_li, ctx)?;
-          let mut sorted = Vec::with_capacity(child_li.len());
-          for index in index_li {
-            let cycle = child_li
-              .iter()
-              .find_map(|(candidate, cycle)| (*candidate == index).then_some(*cycle))
-              .unwrap_or(false);
-            sorted.push((index, cycle));
-          }
-          child_li = sorted;
-        }
+        child_li.push(index);
       }
+      // A leaf at the depth limit is legal; only expanding past it is not.
+      if frame.level >= self.cfg.max_depth && !child_li.is_empty() {
+        return Err(Error::HierarchyDepth);
+      }
+      if !self.cfg.sibling_key_li.is_empty() {
+        self.sort_sibling_li(&mut child_li, &row_li, ctx)?;
+      }
+      let parent_row = frame.parent.and_then(|index| row_li.get(index));
       out.push(self.output_row(
         row,
-        frame.level,
-        child_li.is_empty(),
-        frame.iscycle,
+        parent_row,
+        Pseudo {
+          level: frame.level,
+          isleaf: child_li.is_empty(),
+          iscycle,
+        },
         &frame.path_li,
       ));
       let mut next_ancestor = frame.ancestor_li;
       next_ancestor.push(usize::MAX);
       let level = frame.level.saturating_add(1);
-      for (index, cycle) in child_li.into_iter().rev() {
+      for index in child_li.into_iter().rev() {
         let mut ancestor_li = next_ancestor.clone();
         if let Some(last) = ancestor_li.last_mut() {
           *last = index;
@@ -207,10 +217,10 @@ impl HierarchyExec {
         );
         stack.push(Frame {
           node: index,
+          parent: Some(frame.node),
           level,
           path_li,
           ancestor_li,
-          iscycle: cycle,
         });
       }
     }
@@ -248,16 +258,20 @@ impl HierarchyExec {
   fn output_row(
     &self,
     child: &[OwnedDatum],
-    level: u32,
-    isleaf: bool,
-    iscycle: bool,
+    parent: Option<&DataRow>,
+    pseudo: Pseudo,
     path_li: &[Option<String>],
   ) -> DataRow {
-    let mut row = Vec::with_capacity(self.cfg.base_width.saturating_add(3 + path_li.len()));
-    row.extend(child.iter().take(self.cfg.base_width).cloned());
-    row.push(OwnedDatum::Int8(i64::from(level)));
-    row.push(OwnedDatum::Bool(isleaf));
-    row.push(OwnedDatum::Bool(iscycle));
+    let width = self.cfg.base_width;
+    let mut row = Vec::with_capacity(width.saturating_mul(2).saturating_add(3 + path_li.len()));
+    row.extend(child.iter().take(width).cloned());
+    match parent {
+      Some(parent) => row.extend(parent.iter().take(width).cloned()),
+      None => row.extend(repeat_n(OwnedDatum::Null, width)),
+    }
+    row.push(OwnedDatum::Int8(i64::from(pseudo.level)));
+    row.push(OwnedDatum::Bool(pseudo.isleaf));
+    row.push(OwnedDatum::Bool(pseudo.iscycle));
     for path in path_li {
       row.push(path.as_ref().map_or(OwnedDatum::Null, |text| {
         OwnedDatum::Text(text.as_str().into())

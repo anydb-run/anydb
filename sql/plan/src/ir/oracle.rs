@@ -38,6 +38,11 @@ pub struct HierarchyPlan {
   pub sibling_key_li: Vec<SortKey>,
   /// Maximum traversal depth before the executor aborts.
   pub max_depth: u32,
+  /// Whether the parent-to-child predicate mentions `PRIOR`.
+  ///
+  /// Without `PRIOR` the traversal never follows an edge, so revisiting the
+  /// same input row is a fan-out such as `CONNECT BY LEVEL <= 5`, not a cycle.
+  pub uses_prior: bool,
 }
 
 /// Sequence pseudocolumn requested by one expression.
@@ -82,7 +87,26 @@ impl HierarchyPlan {
   }
 
   /// Output width of the hierarchy operator.
+  ///
+  /// The child columns are followed by one parent-column block, then `LEVEL`,
+  /// `CONNECT_BY_ISLEAF`, `CONNECT_BY_ISCYCLE` and every path.
   pub fn out_width(&self) -> usize {
-    (self.base_width as usize).saturating_add(self.pseudo_width())
+    (self.base_width as usize)
+      .saturating_mul(2)
+      .saturating_add(self.pseudo_width())
   }
+}
+
+/// Sequence pseudocolumns evaluated once per DML row.
+///
+/// `UPDATE`, `DELETE` and `MERGE` carry no input plan that could hold the
+/// sequence projection, so the binder records the occurrences beside the DML
+/// node. The appended slots start after `base`, the width of the row the DML
+/// condition is evaluated on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmlSequencePlan {
+  /// Width of the DML row before the appended sequence columns.
+  pub base: u32,
+  /// Pseudocolumn occurrences in evaluation order.
+  pub call_li: Vec<SequenceCall>,
 }

@@ -8,7 +8,18 @@
 
 use core::mem::take;
 
+use anydb_base::EngineKind;
+
 use super::*;
+
+/// Whether the binder is lowering for the Oracle dialect.
+///
+/// Every Oracle-only marker below is meaningful only for Oracle identifiers.
+/// Other dialects may legally have user columns named `ROWNUM`, `LEVEL` or a
+/// user function named `NEXTVAL`, so the rules must stay behind this gate.
+pub(super) fn is_oracle<D: SqlDialect>() -> bool {
+  D::KIND == EngineKind::Oracle
+}
 
 /// Residual filter and extracted hierarchy clause.
 type HierarchySplit = (Option<IrExpr>, Option<HierarchyClause>);
@@ -277,10 +288,13 @@ fn rownum_comparison(expr: &IrExpr) -> Result<RownumBound> {
       }
     }
     BinaryOp::NotEq => {
-      if value == 1 {
-        impossible()
-      } else {
+      if value < 1 {
+        // Every row number is at least one, so the test never rejects a row.
         RownumBound::none()
+      } else {
+        // A rejected row does not consume a row number, so the first row that
+        // reaches `N` stops the scan: exactly `N - 1` rows are returned.
+        bounded(value.saturating_sub(1))
       }
     }
     BinaryOp::Gt => {
@@ -371,19 +385,52 @@ pub(super) fn sequence_call(call: &FuncCall) -> Option<(SequenceCallKind, String
   Some((kind, name.to_string()))
 }
 
+/// Collects sequence pseudocolumn occurrences from one expression.
+pub(super) fn collect_sequence_call_of_expr(expr: &IrExpr, out: &mut Vec<SequenceCall>) {
+  walk_expr(expr, &mut |node| {
+    if let IrExpr::FuncCall(call) = node
+      && let Some((kind, name)) = sequence_call(call)
+    {
+      out.push(SequenceCall { kind, name });
+    }
+  });
+}
+
 /// Collects sequence pseudocolumn occurrences from a target list.
 pub(super) fn collect_sequence_call_li(item_li: &[SelectItem]) -> Vec<SequenceCall> {
   let mut out = Vec::new();
   for item in item_li {
-    walk_expr(&item.expr, &mut |node| {
-      if let IrExpr::FuncCall(call) = node
-        && let Some((kind, name)) = sequence_call(call)
-      {
-        out.push(SequenceCall { kind, name });
-      }
-    });
+    collect_sequence_call_of_expr(&item.expr, &mut out);
   }
   out
+}
+
+/// Collects sequence pseudocolumn occurrences in binding evaluation order.
+pub(super) fn collect_sequence_call_li_of_exprs<'e>(
+  expr_li: impl IntoIterator<Item = &'e IrExpr>,
+) -> Vec<SequenceCall> {
+  let mut out = Vec::new();
+  for expr in expr_li {
+    collect_sequence_call_of_expr(expr, &mut out);
+  }
+  out
+}
+
+/// Whether `expr` mentions the `PRIOR` marker.
+///
+/// A `CONNECT BY` predicate without `PRIOR` never follows a parent-to-child
+/// edge, so revisiting an input row is an intentional fan-out rather than a
+/// cycle.
+pub(super) fn contains_prior(expr: &IrExpr) -> bool {
+  let mut found = false;
+  walk_expr(expr, &mut |node| {
+    if let IrExpr::FuncCall(call) = node
+      && prior_operand(call).is_some()
+    {
+      found = true;
+    }
+  });
+  found
 }
 
 /// Visits every subexpression that is not a nested query.
@@ -486,15 +533,39 @@ pub(super) fn prior_operand(call: &FuncCall) -> Option<&IrExpr> {
 }
 
 /// Lowered pseudo column slot of one built-in call.
-pub(super) fn pseudo_fn_slot(hier: &HierarchyOut, name: &str) -> Option<(u32, SqlType)> {
-  let lower = name.as_bytes();
-  if eq_ignore_case(lower, FN_ISLEAF.as_bytes()) {
-    return Some((hier.isleaf, SqlType::Bool));
+///
+/// `CONNECT_BY_ISLEAF` and `CONNECT_BY_ISCYCLE` are bare pseudocolumns: a
+/// distinct modifier, filter, ordering, window or any argument is a malformed
+/// hierarchical query rather than an ordinary function call.
+pub(super) fn pseudo_fn_slot(
+  hier: &HierarchyOut,
+  call: &FuncCall,
+) -> Result<Option<(u32, SqlType)>> {
+  let Some(name) = call.name.last() else {
+    return Ok(None);
+  };
+  let lower = name.as_str().as_bytes();
+  let is_isleaf = eq_ignore_case(lower, FN_ISLEAF.as_bytes());
+  let slot = if is_isleaf {
+    hier.isleaf
+  } else if eq_ignore_case(lower, FN_ISCYCLE.as_bytes()) {
+    hier.iscycle
+  } else {
+    return Ok(None);
+  };
+  if call.distinct
+    || !call.arg_li.is_empty()
+    || call.filter.is_some()
+    || !call.order_by_li.is_empty()
+    || call.over.is_some()
+  {
+    return Err(Error::Unsupported(if is_isleaf {
+      "CONNECT_BY_ISLEAF takes no arguments"
+    } else {
+      "CONNECT_BY_ISCYCLE takes no arguments"
+    }));
   }
-  if eq_ignore_case(lower, FN_ISCYCLE.as_bytes()) {
-    return Some((hier.iscycle, SqlType::Bool));
-  }
-  None
+  Ok(Some((slot, SqlType::Bool)))
 }
 
 fn eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
@@ -545,6 +616,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     for item in sibling_item_li {
       self.collect_path_li(&item.expr, base, &mut path_li)?;
     }
+    let uses_prior = contains_prior(&clause.connect_by);
     let (level, isleaf, iscycle) = pseudo_spec();
     let pred_base = base_width.saturating_mul(2);
     let mut pred_scope = base.clone();
@@ -593,19 +665,21 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         path_li: path_li.clone(),
         sibling_key_li,
         max_depth: MAX_HIER_DEPTH,
+        uses_prior,
       },
     );
+    let out_base = base_width.saturating_mul(2);
     let out_path_li: Vec<u32> = (0..path_li.len())
-      .map(|index| base_width.saturating_add(3).saturating_add(index as u32))
+      .map(|index| out_base.saturating_add(3).saturating_add(index as u32))
       .collect();
     let mut out_scope = base.clone();
-    out_scope.push_hidden(level, base_width, SqlType::Int8);
-    out_scope.push_hidden(isleaf, base_width.saturating_add(1), SqlType::Bool);
-    out_scope.push_hidden(iscycle, base_width.saturating_add(2), SqlType::Bool);
+    out_scope.push_hidden(level, out_base, SqlType::Int8);
+    out_scope.push_hidden(isleaf, out_base.saturating_add(1), SqlType::Bool);
+    out_scope.push_hidden(iscycle, out_base.saturating_add(2), SqlType::Bool);
     self.hier_out = Some(HierarchyOut {
       base_width,
-      isleaf: base_width.saturating_add(1),
-      iscycle: base_width.saturating_add(2),
+      isleaf: out_base.saturating_add(1),
+      iscycle: out_base.saturating_add(2),
       path_li: out_path_li,
     });
     self.path_li = path_li;

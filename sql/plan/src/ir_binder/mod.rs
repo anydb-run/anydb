@@ -15,7 +15,7 @@ use anydb_sql_dialect::{NamespaceModel, SqlDialect};
 use anydb_sql_ir::{
   BinaryOp, DeleteStmt, FromItem, FuncCall, Ident, InsertSource, InsertStmt, IrExpr, IrStmt,
   JoinCondition, JoinKind, MergeAction, MergeSource, MergeStmt, MergeWhen, ObjectName, OrderByItem,
-  ParamRef, QueryStmt, SelectItem, SetExpr, TableRef, UnaryOp, UpdateStmt,
+  ParamRef, QueryStmt, SelectItem, SetExpr, SetOpKind, TableRef, UnaryOp, UpdateStmt,
 };
 
 use crate::{
@@ -23,11 +23,11 @@ use crate::{
   catalog::{NoSysCatalog, SysCatalogProvider, TableSnapshot, ViewMeta},
   context::resolve_null_order,
   ir::{
-    Assignment, BoundValue, DeleteNode, ExprTy, FkScan, HierarchyPath, HierarchyPlan, InsertNode,
-    JoinNode, MergeActionPlan, MergeNode, MergeWhenPlan, OutputCol, ParamInfo, PlanId, PlanIr,
-    PlanNode, ProjectItem, ScanNode, SequenceCall, SequenceCallKind, SequencePlan, Slot, SortKey,
-    SourceRef, StmtKind, SysViewScanNode, SystemColumn, UpdateNode, ViewScanNode, WindowFunc,
-    WindowItem, WindowNode,
+    Assignment, BoundValue, DeleteNode, DmlSequencePlan, ExprTy, FkScan, HierarchyPath,
+    HierarchyPlan, InsertNode, JoinNode, MergeActionPlan, MergeNode, MergeWhenPlan, OutputCol,
+    ParamInfo, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, SequenceCall, SequenceCallKind,
+    SequencePlan, Slot, SortKey, SourceRef, StmtKind, SysViewScanNode, SystemColumn, UpdateNode,
+    ViewScanNode, WindowFunc, WindowItem, WindowNode,
   },
 };
 

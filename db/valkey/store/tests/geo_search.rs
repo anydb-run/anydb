@@ -280,6 +280,33 @@ fn geosearch_store_keeps_hashes_or_distances() {
 }
 
 #[test]
+fn geosearch_store_can_replace_its_own_source() {
+  let (store, ..) = store();
+  add_sicily(&store);
+  let search = cfg(
+    GeoFrom::LonLat {
+      lon: 13.361_389,
+      lat: 38.115_556,
+    },
+    GeoShape::Radius { radius: 200.0 },
+  );
+  assert_eq!(
+    block_on(store.geosearch_store(b"Sicily", b"Sicily", &search, false)).unwrap(),
+    2
+  );
+  assert_eq!(block_on(store.zcard(b"Sicily")).unwrap(), 2);
+  assert_eq!(
+    block_on(store.zscore(b"Sicily", b"Palermo")).unwrap(),
+    Some(geo_encode(13.361_389, 38.115_556).unwrap() as f64)
+  );
+  assert_eq!(block_on(store.zscore(b"Sicily", b"Far")).unwrap(), None);
+  assert!(matches!(
+    block_on(store.get(b"Sicily")),
+    Err(Error::WrongType)
+  ));
+}
+
+#[test]
 fn geosearch_store_overwrites_and_deletes_the_destination() {
   let (store, cluster, keyspace) = store();
   add_sicily(&store);

@@ -249,12 +249,32 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
   slot: &'a SlotValue,
   env: EvalEnv<'a, P>,
 ) -> Result<OwnedDatum> {
-  if let Some(fast) = eval_leaf_fast(plan, expr, row, col_offset, slot, None)? {
+  if let Some(fast) = eval_leaf_fast(
+    plan,
+    expr,
+    row,
+    col_offset,
+    slot,
+    LeafCfg {
+      cached_lit: None,
+      empty_str_is_null: env.policy.empty_str_is_null,
+    },
+  )? {
     return Ok(fast);
   }
   if let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr)
     && *to != SqlType::Regclass
-    && let Some(inner) = eval_leaf_fast(plan, *arg, row, col_offset, slot, None)?
+    && let Some(inner) = eval_leaf_fast(
+      plan,
+      *arg,
+      row,
+      col_offset,
+      slot,
+      LeafCfg {
+      cached_lit: None,
+      empty_str_is_null: env.policy.empty_str_is_null,
+    },
+    )?
   {
     return eval_synth_node(ExprNode::Cast { arg: *arg, to: *to }, &[inner], env);
   }

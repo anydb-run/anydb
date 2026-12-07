@@ -4,7 +4,8 @@
 //! other` keeps working. The result length is the longest source length in
 //! bytes; missing bytes read as zero and missing sources count as empty. A
 //! non-bitmap destination is overwritten, while a non-bitmap source is a
-//! `WRONGTYPE` error.
+//! `WRONGTYPE` error. Only chunk rows that can produce a non-zero result are
+//! scanned, so a high bit offset costs one chunk instead of the whole span.
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, HashMapExt};
@@ -48,16 +49,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let version = self.next_version(dst_meta.as_ref()).await?;
     let chunk_cnt = max_len.div_ceil(BITMAP_CHUNK_BYTES);
-    for chunk_idx in 0..chunk_cnt {
-      let chunk_idx = u32::try_from(chunk_idx).map_err(|_| Error::TooLarge)?;
-      let offset = usize::try_from(chunk_idx).map_err(|_| Error::TooLarge)? * BITMAP_CHUNK_BYTES;
-      let limit = (max_len - offset).min(BITMAP_CHUNK_BYTES);
-      let output = bitmap_combine(&src_chunk_li, op, chunk_idx, limit);
-      if bitmap_chunk_zero(&output) {
+    let chunk_li = bitmap_chunk_li(&src_chunk_li, op, chunk_cnt)?;
+    let mut scratch = vec![0_u8; BITMAP_CHUNK_BYTES];
+    for chunk_idx in chunk_li {
+      let offset = usize::try_from(chunk_idx)
+        .map_err(|_| Error::TooLarge)?
+        .checked_mul(BITMAP_CHUNK_BYTES)
+        .ok_or(Error::TooLarge)?;
+      let limit = max_len.saturating_sub(offset).min(BITMAP_CHUNK_BYTES);
+      if limit == 0 {
+        continue;
+      }
+      bitmap_combine_into(&mut scratch, &src_chunk_li, op, chunk_idx, limit);
+      if bitmap_chunk_zero(&scratch) {
         continue;
       }
       let key = bitmap_chunk_key(self.tenant_id, self.db_id, version, chunk_idx);
-      mutation_li.push(MutationEntry::put(&key, &output));
+      mutation_li.push(MutationEntry::put(&key, &scratch));
     }
     let meta = ValkeyMeta {
       kind: ValkeyType::Bitmap,
@@ -77,14 +85,42 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 }
 
-/// Combines one output chunk from every source chunk map.
-fn bitmap_combine(
+/// Chunk indexes that may produce a non-zero output chunk.
+///
+/// `AND` only keeps chunks present in every source; `OR` and `XOR` keep the
+/// union of populated chunks. `NOT` complements absent chunks into all-ones
+/// bytes, so it still walks the whole logical range.
+fn bitmap_chunk_li(
+  src_chunk_li: &[HashMap<u32, Vec<u8>>],
+  op: BitOp,
+  chunk_cnt: usize,
+) -> Result<Vec<u32>> {
+  let chunk_cnt = u32::try_from(chunk_cnt).map_err(|_| Error::TooLarge)?;
+  if op == BitOp::Not {
+    return Ok((0..chunk_cnt).collect());
+  }
+  let mut chunk_li: Vec<u32> = src_chunk_li
+    .iter()
+    .flat_map(|src| src.keys().copied())
+    .filter(|chunk| *chunk < chunk_cnt)
+    .collect();
+  chunk_li.sort_unstable();
+  chunk_li.dedup();
+  if op == BitOp::And {
+    chunk_li.retain(|chunk| src_chunk_li.iter().all(|src| src.contains_key(chunk)));
+  }
+  Ok(chunk_li)
+}
+
+/// Combines one output chunk from every source into a reusable buffer.
+fn bitmap_combine_into(
+  out: &mut [u8],
   src_chunk_li: &[HashMap<u32, Vec<u8>>],
   op: BitOp,
   chunk: u32,
   limit: usize,
-) -> Vec<u8> {
-  let mut out = vec![0_u8; BITMAP_CHUNK_BYTES];
+) {
+  out.fill(0);
   for (pos, byte) in out.iter_mut().enumerate().take(limit) {
     let mut value = if op == BitOp::And { 0xFF } else { 0 };
     for chunk_li in src_chunk_li {
@@ -105,5 +141,4 @@ fn bitmap_combine(
     }
     *byte = value;
   }
-  out
 }

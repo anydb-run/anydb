@@ -82,6 +82,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let cte_state = self.cte_state.clone();
+    let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
       dir: self.spill_dir.clone(),
       work_mem: self.spill_work_mem,
@@ -97,6 +98,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           sys_host: sys_host.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
+          sequence_state: sequence_state.clone(),
         },
       );
       let child = compiler.build(right)?;
@@ -132,6 +134,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     let param_li = self.param_li.clone();
     let sys_host = self.sys_host.clone();
     let cte_state = self.cte_state.clone();
+    let sequence_state = self.sequence_state.clone();
     let spill = SpillCfg {
       dir: self.spill_dir.clone(),
       work_mem: self.spill_work_mem,
@@ -149,6 +152,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           sys_host: sys_host.clone(),
           cte_state: cte_state.clone(),
           spill: spill.clone(),
+          sequence_state: sequence_state.clone(),
         },
       );
       compiler.cte_state = cte_state.clone();

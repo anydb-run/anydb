@@ -113,6 +113,10 @@ impl ValkeyServer {
     {
       return self.cmd_unsubscribe(session, kind, ack, rest, out);
     }
+    if rest.is_empty() {
+      put_arity(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
     self.cmd_subscribe(session, kind, ack, rest, out)
   }
 
@@ -125,10 +129,6 @@ impl ValkeyServer {
     rest: &[CmdArg<'_>],
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    if rest.is_empty() {
-      put_arity(out, b"subscribe")?;
-      return Ok(SessionControl::Continue);
-    }
     if !channel_allowed(&session.policy, rest) {
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
@@ -158,14 +158,19 @@ impl ValkeyServer {
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
     if rest.is_empty() {
+      let count = session.pubsub.ack_cnt(kind);
       let removed_li = session.pubsub.unsubscribe_all(kind);
       if removed_li.is_empty() {
         let version = session.version;
-        put_sub_ack(out, version, ack, None, session.pubsub.ack_cnt(kind))?;
+        put_sub_ack(out, version, ack, None, count)?;
       } else {
+        let mut remaining = count;
         for name in &removed_li {
+          // Every acknowledgement reports the count left after its own
+          // removal, so the zero-argument form counts down to zero.
+          remaining = remaining.saturating_sub(1);
           let version = session.version;
-          put_sub_ack(out, version, ack, Some(name), session.pubsub.ack_cnt(kind))?;
+          put_sub_ack(out, version, ack, Some(name), remaining)?;
         }
       }
     } else {
@@ -202,7 +207,12 @@ impl ValkeyServer {
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
-    let cnt = self.pubsub_publish(is_shard, channel.as_bytes(), payload.as_bytes());
+    let cnt = self.pubsub_publish(
+      session.tenant_id(),
+      is_shard,
+      channel.as_bytes(),
+      payload.as_bytes(),
+    );
     put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
     Ok(SessionControl::Continue)
   }
@@ -220,9 +230,10 @@ impl ValkeyServer {
     };
     let sub = sub.as_bytes();
     let arg_li = rest.get(1..).unwrap_or(&[]);
+    let tenant_id = session.tenant_id();
     if sub.eq_ignore_ascii_case(b"CHANNELS") {
       let pattern = arg_li.first().map(CmdArg::as_bytes);
-      let channel_li = self.pubsub.borrow().channel_li(pattern);
+      let channel_li = self.pubsub.borrow().channel_li(tenant_id, pattern);
       put_array_len(out, Some(channel_li.len()))?;
       for channel in &channel_li {
         put_bulk(out, Some(channel))?;
@@ -230,16 +241,19 @@ impl ValkeyServer {
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
       put_array_len(out, Some(arg_li.len().saturating_mul(2)))?;
       for channel in arg_li {
-        let cnt = self.pubsub.borrow().channel_sub_cnt(channel.as_bytes());
+        let cnt = self
+          .pubsub
+          .borrow()
+          .channel_sub_cnt(tenant_id, channel.as_bytes());
         put_bulk(out, Some(channel.as_bytes()))?;
         put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
       }
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") {
-      let cnt = self.pubsub.borrow().pattern_cnt();
+      let cnt = self.pubsub.borrow().pattern_cnt(tenant_id);
       put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
     } else if sub.eq_ignore_ascii_case(b"SHARDCHANNELS") {
       let pattern = arg_li.first().map(CmdArg::as_bytes);
-      let channel_li = self.pubsub.borrow().shard_channel_li(pattern);
+      let channel_li = self.pubsub.borrow().shard_channel_li(tenant_id, pattern);
       put_array_len(out, Some(channel_li.len()))?;
       for channel in &channel_li {
         put_bulk(out, Some(channel))?;
@@ -247,16 +261,20 @@ impl ValkeyServer {
     } else if sub.eq_ignore_ascii_case(b"SHARDNUMSUB") {
       put_array_len(out, Some(arg_li.len().saturating_mul(2)))?;
       for channel in arg_li {
-        let cnt = self.pubsub.borrow().shard_sub_cnt(channel.as_bytes());
+        let cnt = self
+          .pubsub
+          .borrow()
+          .shard_sub_cnt(tenant_id, channel.as_bytes());
         put_bulk(out, Some(channel.as_bytes()))?;
         put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
       }
     } else if !session.policy.allows_command_sub(b"PUBSUB", Some(sub)) {
       put_channel_noperm(out)?;
     } else {
+      let sub = sanitize_reply_text(sub);
       let mut msg = Vec::with_capacity(sub.len() + 64);
       msg.extend_from_slice(b"Unknown PUBSUB subcommand or wrong number of arguments for '");
-      msg.extend_from_slice(sub);
+      msg.extend_from_slice(&sub);
       msg.extend_from_slice(b"'");
       put_err_msg(out, &msg)?;
     }
@@ -289,7 +307,7 @@ fn put_arity(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
 }
 
 /// Writes the channel ACL rejection.
-fn put_channel_noperm(out: &mut LocalBufMut) -> Result<()> {
+pub(crate) fn put_channel_noperm(out: &mut LocalBufMut) -> Result<()> {
   put_noperm(
     out,
     b"this user has no permissions to access one of the channels used as arguments",

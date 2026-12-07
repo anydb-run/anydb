@@ -164,11 +164,15 @@ impl WatchStore {
     entry.version
   }
 
-  /// Bumps every watched scope whose key bytes equal `key`.
-  pub(crate) fn touch_event(&mut self, key: &[u8]) -> usize {
+  /// Bumps every watched scope of one tenant whose key bytes equal `key`.
+  ///
+  /// The tenant header of the scope key keeps an event of one tenant from
+  /// aborting a transaction watching the same key bytes in another tenant.
+  pub(crate) fn touch_event(&mut self, tenant_id: TenantId, key: &[u8]) -> usize {
+    let tenant_byte = tenant_id.get().to_le_bytes();
     let mut cnt = 0;
     for (scope, entry) in &mut self.entry {
-      if scope.get(SCOPE_HEADER..) == Some(key) {
+      if scope.starts_with(&tenant_byte) && scope.get(SCOPE_HEADER..) == Some(key) {
         entry.version = entry.version.saturating_add(1);
         cnt += 1;
       }

@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
-  AddId, Error, GroupStart, IdBound, QueueCfg, StreamId, TrimBy, TrimCfg, ValkeyQueue, XAddCfg,
-  XReadCfg,
+  AddId, Error, GroupStart, IdBound, QueueCfg, StreamId, StreamReadId, TrimBy, TrimCfg,
+  ValkeyQueue, XAddCfg, XReadCfg,
 };
 use anydb_valkey_store::{
   GcTask, ValkeyKeyspace, ValkeyMeta, ValkeyType, decode_meta, encode_meta, meta_key,
@@ -294,6 +294,100 @@ fn trim_drops_the_new_entry_when_its_own_id_is_rejected() {
 }
 
 #[test]
+fn approximate_trim_limit_keeps_the_new_entry_when_budget_runs_out() {
+  let (queue, ..) = setup();
+  for idx in 1..=5_u64 {
+    add(&queue, b"s", AddId::Explicit(StreamId::new(idx, 0)));
+  }
+  let maxlen = XAddCfg {
+    nomkstream: false,
+    trim: Some(TrimCfg {
+      by: TrimBy::MaxLen(0),
+      approx: true,
+      limit: Some(2),
+    }),
+  };
+  let id = block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(6, 0)),
+    &pair("f", "v"),
+    &maxlen,
+  ))
+  .unwrap()
+  .unwrap();
+  assert_eq!(id, StreamId::new(6, 0));
+  let entry_li = block_on(queue.xrange(b"s", IdBound::Minus, IdBound::Plus, None)).unwrap();
+  assert_eq!(
+    entry_id_li(&entry_li),
+    vec![
+      StreamId::new(3, 0),
+      StreamId::new(4, 0),
+      StreamId::new(5, 0),
+      StreamId::new(6, 0)
+    ]
+  );
+
+  let minid = XAddCfg {
+    nomkstream: false,
+    trim: Some(TrimCfg {
+      by: TrimBy::MinId(StreamId::new(9_999, 0)),
+      approx: true,
+      limit: Some(2),
+    }),
+  };
+  let id = block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(7, 0)),
+    &pair("f", "v"),
+    &minid,
+  ))
+  .unwrap()
+  .unwrap();
+  assert_eq!(id, StreamId::new(7, 0));
+  let entry_li = block_on(queue.xrange(b"s", IdBound::Minus, IdBound::Plus, None)).unwrap();
+  assert_eq!(
+    entry_id_li(&entry_li),
+    vec![
+      StreamId::new(5, 0),
+      StreamId::new(6, 0),
+      StreamId::new(7, 0)
+    ]
+  );
+}
+
+#[test]
+fn exact_maxlen_zero_records_the_new_id_as_deleted() {
+  let (queue, ..) = setup();
+  let maxlen_zero = XAddCfg {
+    nomkstream: false,
+    trim: Some(TrimCfg {
+      by: TrimBy::MaxLen(0),
+      approx: false,
+      limit: None,
+    }),
+  };
+  let id = block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(7, 0)),
+    &pair("f", "v"),
+    &maxlen_zero,
+  ))
+  .unwrap()
+  .unwrap();
+  assert_eq!(id, StreamId::new(7, 0));
+  let info = block_on(queue.xinfo_stream(b"s")).unwrap();
+  assert_eq!(info.len, 0);
+  assert_eq!(info.last_id, StreamId::new(7, 0));
+  assert_eq!(info.entries_added, 1);
+  assert_eq!(info.max_deleted_id, StreamId::new(7, 0));
+  assert!(
+    block_on(queue.xrange(b"s", IdBound::Minus, IdBound::Plus, None))
+      .unwrap()
+      .is_empty()
+  );
+}
+
+#[test]
 fn ranges_are_ordered_and_honor_exclusive_bounds() {
   let (queue, ..) = setup();
   for idx in 1..=5_u64 {
@@ -456,6 +550,11 @@ fn identifier_parsing_helpers() {
     GroupStart::parse(b"1-2").unwrap(),
     GroupStart::Id(StreamId::new(1, 2))
   );
+  assert_eq!(StreamReadId::parse(b"$").unwrap(), StreamReadId::Last);
+  assert_eq!(
+    StreamReadId::parse(b"1-2").unwrap(),
+    StreamReadId::Id(StreamId::new(1, 2))
+  );
 }
 
 #[test]
@@ -467,7 +566,10 @@ fn xread_multi_key_count_and_tail() {
   }
   let reads = block_on(queue.xread(
     &[b"s1".to_vec(), b"s2".to_vec()],
-    &[StreamId::ZERO, StreamId::new(1, 0)],
+    &[
+      StreamReadId::Id(StreamId::ZERO),
+      StreamReadId::Id(StreamId::new(1, 0)),
+    ],
     &XReadCfg {
       count: Some(2),
       block: None,
@@ -487,7 +589,7 @@ fn xread_multi_key_count_and_tail() {
   assert!(
     block_on(queue.xread(
       &[b"s1".to_vec()],
-      &[StreamId::new(3, 0)],
+      &[StreamReadId::Id(StreamId::new(3, 0))],
       &XReadCfg {
         count: None,
         block: None,

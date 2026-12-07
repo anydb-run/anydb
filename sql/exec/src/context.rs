@@ -18,6 +18,7 @@ use crate::{
   chunk::{DataChunk, DataRow},
   error::{Error, Result},
   eval::{NoSysViewProvider, SysEvalHost, SysViewHostSpi},
+  sequence::SequenceState,
 };
 
 /// One tenant-database usage bucket.
@@ -173,6 +174,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi> {
   pub sys_host: Option<Rc<SysEvalHost<P>>>,
   /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
+  /// Sequence values shared by consecutive statements of one session.
+  pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }
@@ -206,6 +209,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       policy: dialect_policy::<D>(),
       sys_host: None,
       effect: None,
+      sequence_state: None,
       _dialect: PhantomData,
     }
   }
@@ -222,6 +226,19 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   pub fn with_effect(mut self, effect: Rc<RefCell<EvalEffect>>) -> Self {
     self.effect = Some(effect);
     self
+  }
+
+  /// Attaches the session sequence state shared across statements.
+  #[must_use]
+  pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
+    self.sequence_state = Some(state);
+    self
+  }
+
+  /// Session sequence state of this context, if any.
+  #[inline]
+  pub fn sequence_state(&self) -> Option<&Rc<RefCell<SequenceState>>> {
+    self.sequence_state.as_ref()
   }
 
   /// Bound session effect collector.

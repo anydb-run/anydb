@@ -2,7 +2,13 @@
 
 mod support;
 
-use anydb_base::Tso;
+use core::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeyServer, ValkeySession};
@@ -159,7 +165,10 @@ fn cdc_event_fans_out_on_the_shard_channel() {
   let server = ValkeyServer::default();
   let mut sub = session(14);
   run(&server, &mut sub, &["SSUBSCRIBE", "invalidated"]);
-  assert_eq!(server.on_watch_event(&key_event(b"invalidated")), 1);
+  assert_eq!(
+    server.on_watch_event(TenantId::new(0), &key_event(b"invalidated")),
+    1
+  );
   let (out, _) = run(&server, &mut sub, &["PING"]);
   let body = text(&out);
   assert!(body.contains("smessage"));
@@ -195,4 +204,189 @@ fn shard_ack_counts_only_shard_subscriptions() {
   run(&server, &mut sub, &["SUBSCRIBE", "a"]);
   let (out, _) = run(&server, &mut sub, &["SSUBSCRIBE", "b"]);
   assert_eq!(out, b"*3\r\n$10\r\nssubscribe\r\n$1\r\nb\r\n:1\r\n");
+}
+
+#[test]
+fn channels_and_patterns_never_cross_a_tenant_boundary() {
+  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let mut sub_a = session(40);
+  let mut sub_b = session(41);
+  assert_eq!(
+    run(&server, &mut sub_a, &["AUTH", "alice@acme", "secret"]).0,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run(&server, &mut sub_b, &["AUTH", "bob@globex", "secret"]).0,
+    b"+OK\r\n"
+  );
+  run(&server, &mut sub_a, &["SUBSCRIBE", "news"]);
+  run(&server, &mut sub_b, &["SUBSCRIBE", "news"]);
+  run(&server, &mut sub_b, &["PSUBSCRIBE", "*"]);
+
+  let mut publisher = session(42);
+  run(&server, &mut publisher, &["AUTH", "alice@acme", "secret"]);
+  let (out, _) = run(&server, &mut publisher, &["PUBLISH", "news", "secret"]);
+  assert_eq!(out, b":1\r\n");
+
+  let (out, _) = run(&server, &mut sub_a, &["PING"]);
+  let body = text(&out);
+  assert!(body.contains("message"));
+  assert!(body.contains("secret"));
+  let (out, _) = run(&server, &mut sub_b, &["PING"]);
+  assert_eq!(out, b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+
+  let mut probe_a = session(54);
+  let mut probe_b = session(55);
+  run(&server, &mut probe_a, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut probe_b, &["AUTH", "bob@globex", "secret"]);
+  let (out, _) = run(&server, &mut probe_a, &["PUBSUB", "NUMPAT"]);
+  assert_eq!(out, b":0\r\n");
+  let (out, _) = run(&server, &mut probe_b, &["PUBSUB", "NUMPAT"]);
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run(&server, &mut probe_a, &["PUBSUB", "CHANNELS"]);
+  assert_eq!(out, b"*1\r\n$4\r\nnews\r\n");
+  let (out, _) = run(&server, &mut probe_b, &["PUBSUB", "NUMSUB", "news"]);
+  assert_eq!(out, b"*2\r\n$4\r\nnews\r\n:1\r\n");
+}
+
+#[test]
+fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
+  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let mut sub_a = session(43);
+  let mut sub_b = session(44);
+  run(&server, &mut sub_a, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut sub_b, &["AUTH", "bob@globex", "secret"]);
+  run(&server, &mut sub_a, &["SSUBSCRIBE", "left"]);
+  run(&server, &mut sub_b, &["SSUBSCRIBE", "right"]);
+
+  let mut probe_a = session(56);
+  let mut probe_b = session(57);
+  run(&server, &mut probe_a, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut probe_b, &["AUTH", "bob@globex", "secret"]);
+  let (out, _) = run(&server, &mut probe_a, &["PUBSUB", "SHARDCHANNELS"]);
+  assert_eq!(out, b"*1\r\n$4\r\nleft\r\n");
+  let (out, _) = run(&server, &mut probe_b, &["PUBSUB", "SHARDCHANNELS"]);
+  assert_eq!(out, b"*1\r\n$5\r\nright\r\n");
+  let (out, _) = run(&server, &mut probe_b, &["PUBSUB", "SHARDNUMSUB", "left"]);
+  assert_eq!(out, b"*2\r\n$4\r\nleft\r\n:0\r\n");
+
+  assert_eq!(
+    server.on_watch_event(TenantId::new(8), &key_event(b"left")),
+    0
+  );
+  let (out, _) = run(&server, &mut sub_a, &["PING"]);
+  assert_eq!(out, b"*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+}
+
+#[test]
+fn reauthentication_drops_subscriptions_of_the_previous_tenant() {
+  let server = ValkeyServer::with_auth(support::snapshot::auth_two_tenant());
+  let mut sub = session(45);
+  run(&server, &mut sub, &["HELLO", "3"]);
+  run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut sub, &["SUBSCRIBE", "news"]);
+  assert!(sub.subscribed);
+  assert_eq!(
+    run(&server, &mut sub, &["AUTH", "bob@globex", "secret"]).0,
+    b"+OK\r\n"
+  );
+  assert!(!sub.subscribed);
+  let (out, _) = run(&server, &mut sub, &["PUBSUB", "CHANNELS"]);
+  assert_eq!(out, b"*0\r\n");
+
+  let mut probe = session(46);
+  run(&server, &mut probe, &["AUTH", "alice@acme", "secret"]);
+  let (out, _) = run(&server, &mut probe, &["PUBSUB", "CHANNELS"]);
+  assert_eq!(out, b"*0\r\n");
+}
+
+#[test]
+fn idle_subscriber_is_woken_without_a_follow_up_command() {
+  let server = ValkeyServer::default();
+  let mut sub = session(47);
+  run(&server, &mut sub, &["SUBSCRIBE", "news"]);
+  let mut publisher = session(48);
+
+  let mut idle = pin!(async {
+    server.await_push(&sub).await;
+    let mut out = LocalBufMut::new();
+    server.take_push(&mut sub, &mut out).expect("drain push");
+    out.as_slice().to_vec()
+  });
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(idle.as_mut().poll(&mut cx).is_pending());
+
+  let (out, _) = run(&server, &mut publisher, &["PUBLISH", "news", "hi"]);
+  assert_eq!(out, b":1\r\n");
+  let Poll::Ready(frame) = idle.as_mut().poll(&mut cx) else {
+    panic!("the idle subscriber was not woken by the publish");
+  };
+  assert_eq!(frame, b"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n");
+}
+
+#[test]
+fn resp3_ping_while_subscribed_is_a_regular_reply() {
+  let server = ValkeyServer::default();
+  let mut sub = session(49);
+  run(&server, &mut sub, &["HELLO", "3"]);
+  run(&server, &mut sub, &["SUBSCRIBE", "news"]);
+  let (out, _) = run(&server, &mut sub, &["PING"]);
+  assert_eq!(out, b"+PONG\r\n");
+  let (out, _) = run(&server, &mut sub, &["PING", "hi"]);
+  assert_eq!(out, b"$2\r\nhi\r\n");
+}
+
+#[test]
+fn zero_arg_unsubscribe_counts_down_per_ack() {
+  let server = ValkeyServer::default();
+  let mut sub = session(50);
+  run(&server, &mut sub, &["SUBSCRIBE", "a", "b", "c"]);
+  let (out, _) = run(&server, &mut sub, &["UNSUBSCRIBE"]);
+  assert_eq!(
+    out,
+    b"*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:2\r\n\
+      *3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:1\r\n\
+      *3\r\n$11\r\nunsubscribe\r\n$1\r\nc\r\n:0\r\n"
+  );
+}
+
+#[test]
+fn exec_flushes_a_queued_publish_to_the_subscribed_session() {
+  let server = ValkeyServer::default();
+  let mut sub = session(52);
+  run(&server, &mut sub, &["HELLO", "3"]);
+  run(&server, &mut sub, &["SUBSCRIBE", "news"]);
+  run(&server, &mut sub, &["MULTI"]);
+  assert_eq!(
+    run(&server, &mut sub, &["PUBLISH", "news", "hi"]).0,
+    b"+QUEUED\r\n"
+  );
+  let (out, _) = run(&server, &mut sub, &["EXEC"]);
+  assert_eq!(
+    out,
+    b"*1\r\n:1\r\n>3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+  );
+}
+
+#[test]
+fn subscribe_arity_error_uses_the_invoked_name() {
+  let server = ValkeyServer::default();
+  let mut sub = session(53);
+  let (out, _) = run(&server, &mut sub, &["SSUBSCRIBE"]);
+  assert_eq!(
+    out,
+    b"-ERR wrong number of arguments for 'SSUBSCRIBE' command\r\n"
+  );
+}
+
+#[test]
+fn unknown_pubsub_subcommand_sanitizes_control_bytes() {
+  let server = ValkeyServer::default();
+  let mut probe = session(51);
+  let (out, control) = run(&server, &mut probe, &["PUBSUB", "BAD\r\nINJECT"]);
+  assert_eq!(
+    out,
+    b"-ERR Unknown PUBSUB subcommand or wrong number of arguments for 'BAD??INJECT'\r\n"
+  );
+  assert_eq!(control, SessionControl::Continue);
 }

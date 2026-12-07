@@ -4,8 +4,8 @@ use core::mem::take;
 
 use super::{
   oracle::{
-    collect_sequence_call_li, has_rownum, rownum_name, split_hierarchy_where, split_rownum_where,
-    split_sibling_order,
+    collect_sequence_call_li, has_rownum, is_oracle, rownum_name, split_hierarchy_where,
+    split_rownum_where, split_sibling_order,
   },
   *,
 };
@@ -40,9 +40,18 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let prev_path = take(&mut self.path_li);
     let prev_prior = self.prior_offset;
     let prev_seq = self.seq_slot.take();
-    let (sibling_order, mut order_item_li) = split_sibling_order(&select.order_by_li);
+    let oracle = is_oracle::<D>();
+    let (sibling_order, mut order_item_li) = if oracle {
+      split_sibling_order(&select.order_by_li)
+    } else {
+      (false, select.order_by_li.clone())
+    };
     let (mut plan, mut scope) = self.bind_from_li(&core.from_li)?;
-    let (residual_where, hierarchy) = split_hierarchy_where(core.where_clause.as_deref())?;
+    let (residual_where, hierarchy) = if oracle {
+      split_hierarchy_where(core.where_clause.as_deref())?
+    } else {
+      (core.where_clause.as_deref().cloned(), None)
+    };
     if let Some(clause) = hierarchy {
       let sibling_key_li: &[OrderByItem] = if sibling_order { &order_item_li } else { &[] };
       let (next, out_scope) =
@@ -54,24 +63,33 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         order_item_li.clear();
       }
     } else if sibling_order {
-      // `ORDER SIBLINGS BY` outside a hierarchy has no sibling scope; the
-      // shared sort list already carries the keys.
+      // Oracle only defines `ORDER SIBLINGS BY` for a hierarchical query.
+      return Err(Error::Unsupported(
+        "ORDER SIBLINGS BY requires a CONNECT BY query",
+      ));
     }
-    let (residual_where, rownum_present, rownum_bound) = split_rownum_where(residual_where)?;
+    let (residual_where, rownum_present, rownum_bound) = if oracle {
+      let (residual, present, bound) = split_rownum_where(residual_where)?;
+      (residual, present, Some(bound))
+    } else {
+      (residual_where, false, None)
+    };
     if let Some(predicate) = &residual_where {
       let (pred, _) = self.lower_expr(predicate, &scope)?;
       plan = self
         .plan
         .push_node(PlanNode::Filter { input: plan, pred })?;
     }
-    if rownum_present {
+    if let Some(bound) = rownum_bound
+      && rownum_present
+    {
       // Oracle assigns `ROWNUM` before the projection and stops at the first
       // bound. A lower bound above one can never be satisfied because the
       // counter only advances after a row passes the whole filter.
-      let limit = if rownum_bound.impossible {
+      let limit = if bound.impossible {
         0
       } else {
-        rownum_bound.limit.unwrap_or(u64::MAX)
+        bound.limit.unwrap_or(u64::MAX)
       };
       if limit != u64::MAX {
         let (value, _) = self.lower_int(i128::from(limit))?;
@@ -82,7 +100,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         })?;
       }
     }
-    let rownum_in_target = core.item_li.iter().any(|item| has_rownum(&item.expr));
+    let rownum_in_target = oracle
+      && (core.item_li.iter().any(|item| has_rownum(&item.expr))
+        || order_item_li.iter().any(|item| has_rownum(&item.expr))
+        || core.having.as_deref().is_some_and(has_rownum));
     if rownum_in_target {
       let width = scope.width();
       let window_start = self.plan.mark_window_ref();
@@ -105,7 +126,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }))?;
       scope.push_hidden(rownum_name(), width, SqlType::Int8);
     }
-    let seq_call_li = collect_sequence_call_li(&core.item_li);
+    let seq_call_li = if oracle {
+      collect_sequence_call_li(&core.item_li)
+    } else {
+      Vec::new()
+    };
     if !seq_call_li.is_empty() {
       let width = scope.width();
       let carrier = self.plan.push_node(PlanNode::Lateral {

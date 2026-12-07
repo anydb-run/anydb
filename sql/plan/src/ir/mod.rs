@@ -55,6 +55,13 @@ pub struct PlanIr {
   pub hierarchy_li: Vec<(PlanId, HierarchyPlan)>,
   /// Sequence projections keyed by their carrier node.
   pub sequence_li: Vec<(PlanId, SequencePlan)>,
+  /// Sequence pseudocolumns evaluated by a DML executor, keyed by DML node.
+  pub dml_sequence_li: Vec<(PlanId, DmlSequencePlan)>,
+  /// Post-update `MERGE ... DELETE WHERE` predicates keyed by DML node and
+  /// the zero-based `WHEN` clause that owns them.
+  pub merge_delete_where_li: Vec<(PlanId, u32, ExprId)>,
+  /// `ROWNUM` row limits of `UPDATE` / `DELETE`, keyed by DML node.
+  pub dml_rownum_limit_li: Vec<(PlanId, u64)>,
   pub name_li: Vec<Name>,
   pub func_name_li: Vec<Name>,
   pub func_name_index: Vec<Option<u32>>,
@@ -141,6 +148,33 @@ impl PlanIr {
       .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
   }
 
+  /// Sequence pseudocolumns the DML executor of `id` must evaluate per row.
+  #[inline]
+  pub fn dml_sequence_of(&self, id: PlanId) -> Option<&DmlSequencePlan> {
+    self
+      .dml_sequence_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
+  /// Post-update `MERGE ... DELETE WHERE` predicate of one `WHEN` clause.
+  #[inline]
+  pub fn merge_delete_where_of(&self, id: PlanId, when_index: u32) -> Option<ExprId> {
+    self
+      .merge_delete_where_li
+      .iter()
+      .find_map(|(carrier, index, expr)| (*carrier == id && *index == when_index).then_some(*expr))
+  }
+
+  /// `ROWNUM` row limit of one `UPDATE` or `DELETE`.
+  #[inline]
+  pub fn dml_rownum_limit_of(&self, id: PlanId) -> Option<u64> {
+    self
+      .dml_rownum_limit_li
+      .iter()
+      .find_map(|(carrier, limit)| (*carrier == id).then_some(*limit))
+  }
+
   /// Borrows a plan node.
   #[inline]
   pub fn node(&self, id: PlanId) -> Option<&PlanNode> {
@@ -205,6 +239,9 @@ impl PlanIr {
       dml_cte_li: &self.dml_cte_li,
       hierarchy_li: &self.hierarchy_li,
       sequence_li: &self.sequence_li,
+      dml_sequence_li: &self.dml_sequence_li,
+      merge_delete_where_li: &self.merge_delete_where_li,
+      dml_rownum_limit_li: &self.dml_rownum_limit_li,
       name_li: &self.name_li,
       func_name_index: &self.func_name_index,
       func_name_li: &self.func_name_li,
@@ -267,6 +304,12 @@ pub struct PlanRef<'a> {
   pub hierarchy_li: &'a [(PlanId, HierarchyPlan)],
   /// Sequence projections keyed by their carrier node.
   pub sequence_li: &'a [(PlanId, SequencePlan)],
+  /// Sequence pseudocolumns evaluated by a DML executor.
+  pub dml_sequence_li: &'a [(PlanId, DmlSequencePlan)],
+  /// Post-update `MERGE ... DELETE WHERE` predicates.
+  pub merge_delete_where_li: &'a [(PlanId, u32, ExprId)],
+  /// `ROWNUM` row limits of `UPDATE` / `DELETE`.
+  pub dml_rownum_limit_li: &'a [(PlanId, u64)],
   /// Name table.
   pub name_li: &'a [Name],
   /// Mapping from [`ExprId`] to canonical function name slot.
@@ -308,6 +351,33 @@ impl<'a> PlanRef<'a> {
       .sequence_li
       .iter()
       .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
+  /// Sequence pseudocolumns the DML executor of `id` must evaluate per row.
+  #[inline]
+  pub fn dml_sequence_of(&self, id: PlanId) -> Option<&'a DmlSequencePlan> {
+    self
+      .dml_sequence_li
+      .iter()
+      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+  }
+
+  /// Post-update `MERGE ... DELETE WHERE` predicate of one `WHEN` clause.
+  #[inline]
+  pub fn merge_delete_where_of(&self, id: PlanId, when_index: u32) -> Option<ExprId> {
+    self
+      .merge_delete_where_li
+      .iter()
+      .find_map(|(carrier, index, expr)| (*carrier == id && *index == when_index).then_some(*expr))
+  }
+
+  /// `ROWNUM` row limit of one `UPDATE` or `DELETE`.
+  #[inline]
+  pub fn dml_rownum_limit_of(&self, id: PlanId) -> Option<u64> {
+    self
+      .dml_rownum_limit_li
+      .iter()
+      .find_map(|(carrier, limit)| (*carrier == id).then_some(*limit))
   }
 
   /// Whether residual GIN predicates may be elided for `scan_id`.

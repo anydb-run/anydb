@@ -23,4 +23,6 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
 fn fixture_plane_build() {
   let _ = snapshot::auth(&[]);
   let _ = snapshot::auth_with_limit(&[], 1);
+  let _ = snapshot::auth_two_tenant();
+  let _ = snapshot::tenant_snapshot("fixture", 1, 1, "user", &[]);
 }

@@ -83,6 +83,12 @@ impl Fixture {
           "b",
           &[("x", SqlType::Int8)],
         ),
+        table(
+          SchemaId::new(1),
+          TableId::new(5),
+          "rt",
+          &[("rownum", SqlType::Int8), ("level", SqlType::Int8)],
+        ),
       ],
     }
   }
@@ -384,4 +390,44 @@ fn order_by_a_non_output_column_adds_a_hidden_projection() {
   // The trim projection above the Sort keeps exactly the visible column.
   let root = plan.node(plan.root()).expect("root");
   assert!(matches!(root, PlanNode::Project { .. }));
+}
+
+#[test]
+fn non_oracle_pseudocolumn_names_are_ordinary_columns() {
+  let fixture = Fixture::new();
+  // MariaDB has no `ROWNUM` or `LEVEL` pseudocolumns: user columns with those
+  // names must resolve normally instead of being captured by the Oracle binder.
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    body: SetExpr::Select(Box::new(SelectCore {
+      item_li: vec![SelectItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("rownum"),
+        },
+        alias: None,
+      }],
+      from_li: vec![FromItem::Table {
+        name: ObjectName::simple("rt"),
+        alias: None,
+      }],
+      where_clause: Some(Box::new(IrExpr::Binary {
+        op: BinaryOp::Gt,
+        left: Box::new(IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new("level"),
+        }),
+        right: Box::new(IrExpr::Int(0)),
+      })),
+      ..SelectCore::default()
+    })),
+    ..QueryStmt::default()
+  }));
+  let plan = bind::<MariaDbDialect>(&fixture, ctx("public", "alice"), &stmt).expect("mariadb bind");
+  assert_eq!(plan.output_li().len(), 1);
+  assert!(
+    !plan
+      .node_li
+      .iter()
+      .any(|node| matches!(node, PlanNode::Window(_) | PlanNode::Limit { .. }))
+  );
 }

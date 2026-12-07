@@ -26,7 +26,7 @@ enum ClaimOutcome {
 }
 
 /// Arguments of one ownership transfer.
-struct ClaimArgs<'a> {
+struct ClaimArg<'a> {
   /// Group name.
   group: &'a [u8],
   /// Claiming consumer.
@@ -84,12 +84,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
+    self.stream_share_meta(key, ctx.mutation_li);
     let now = self.now_ms();
     let delivery_ms = claim_time(cfg, now);
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut out = Vec::new();
     for id in unique_id_li(id_li) {
-      let args = ClaimArgs {
+      let arg = ClaimArg {
         group,
         consumer,
         id,
@@ -100,7 +101,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         justid: cfg.justid,
       };
       let outcome = self
-        .claim_one(&mut ctx, meta.version, &mut group_meta, &mut delta, &args)
+        .claim_one(&mut ctx, meta.version, &mut group_meta, &mut delta, &arg)
         .await?;
       if let ClaimOutcome::Claimed(entry) = outcome {
         out.push(entry);
@@ -155,6 +156,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let Some(mut group_meta) = self.stream_group_get(&mut ctx, meta.version, group).await? else {
       return Err(Error::NoGroup);
     };
+    self.stream_share_meta(key, ctx.mutation_li);
     let now = self.now_ms();
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut entry_li = Vec::new();
@@ -190,7 +192,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         if now.saturating_sub(pending.delivery_ms) < cfg.min_idle_ms {
           continue;
         }
-        let args = ClaimArgs {
+        let arg = ClaimArg {
           group,
           consumer,
           id,
@@ -201,7 +203,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           justid: cfg.justid,
         };
         let outcome = self
-          .claim_one(&mut ctx, meta.version, &mut group_meta, &mut delta, &args)
+          .claim_one(&mut ctx, meta.version, &mut group_meta, &mut delta, &arg)
           .await?;
         match outcome {
           ClaimOutcome::Claimed(entry) => {
@@ -254,77 +256,65 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     version: u64,
     group_meta: &mut GroupMeta,
     delta: &mut HashMap<Vec<u8>, i64>,
-    args: &ClaimArgs<'_>,
+    arg: &ClaimArg<'_>,
   ) -> Result<ClaimOutcome> {
-    let pending = self.pel_get(ctx, version, args.group, args.id).await?;
+    let pending = self.pel_get(ctx, version, arg.group, arg.id).await?;
     let Some(pending) = pending else {
-      if !args.force {
+      if !arg.force {
         return Ok(ClaimOutcome::Skipped);
       }
-      let Some(entry) = self.stream_entry_get(ctx, version, args.id).await? else {
+      let Some(entry) = self.stream_entry_get(ctx, version, arg.id).await? else {
         return Ok(ClaimOutcome::Skipped);
       };
       let next = PendingMeta {
-        consumer: args.consumer.to_vec(),
-        delivery_ms: args.delivery_ms,
-        delivery_cnt: args.retry_count.unwrap_or(1),
+        consumer: arg.consumer.to_vec(),
+        delivery_ms: arg.delivery_ms,
+        delivery_cnt: arg.retry_count.unwrap_or(1),
       };
       let group_ref = GroupRef {
         version,
-        group: args.group,
+        group: arg.group,
       };
-      self.pel_store(ctx, group_ref, args.consumer, args.id, &next)?;
+      self.pel_store(ctx, group_ref, arg.consumer, arg.id, &next)?;
       group_meta.pel_cnt = group_meta.pel_cnt.saturating_add(1);
-      add_consumer_delta(delta, args.consumer, 1);
+      add_consumer_delta(delta, arg.consumer, 1);
       return Ok(ClaimOutcome::Claimed(ClaimedEntry {
-        id: args.id,
-        entry: if args.justid { None } else { Some(entry) },
+        id: arg.id,
+        entry: if arg.justid { None } else { Some(entry) },
       }));
     };
     let idle = self.now_ms().saturating_sub(pending.delivery_ms);
-    if idle < args.min_idle_ms {
+    if idle < arg.min_idle_ms {
       return Ok(ClaimOutcome::Skipped);
     }
-    let Some(entry) = self.stream_entry_get(ctx, version, args.id).await? else {
-      self.pel_delete(
-        ctx,
-        version,
-        args.group,
-        pending.consumer.as_slice(),
-        args.id,
-      )?;
+    let Some(entry) = self.stream_entry_get(ctx, version, arg.id).await? else {
+      self.pel_delete(ctx, version, arg.group, pending.consumer.as_slice(), arg.id)?;
       group_meta.pel_cnt = group_meta.pel_cnt.saturating_sub(1);
       add_consumer_delta(delta, pending.consumer.as_slice(), -1);
-      return Ok(ClaimOutcome::Deleted(args.id));
+      return Ok(ClaimOutcome::Deleted(arg.id));
     };
-    if pending.consumer.as_slice() != args.consumer {
-      self.pel_delete(
-        ctx,
-        version,
-        args.group,
-        pending.consumer.as_slice(),
-        args.id,
-      )?;
+    if pending.consumer.as_slice() != arg.consumer {
+      self.pel_delete(ctx, version, arg.group, pending.consumer.as_slice(), arg.id)?;
       add_consumer_delta(delta, pending.consumer.as_slice(), -1);
-      add_consumer_delta(delta, args.consumer, 1);
+      add_consumer_delta(delta, arg.consumer, 1);
     }
     let next = PendingMeta {
-      consumer: args.consumer.to_vec(),
-      delivery_ms: args.delivery_ms,
-      delivery_cnt: match args.retry_count {
+      consumer: arg.consumer.to_vec(),
+      delivery_ms: arg.delivery_ms,
+      delivery_cnt: match arg.retry_count {
         Some(count) => count,
-        None if args.justid => pending.delivery_cnt,
+        None if arg.justid => pending.delivery_cnt,
         None => pending.delivery_cnt.saturating_add(1),
       },
     };
     let group_ref = GroupRef {
       version,
-      group: args.group,
+      group: arg.group,
     };
-    self.pel_store(ctx, group_ref, args.consumer, args.id, &next)?;
+    self.pel_store(ctx, group_ref, arg.consumer, arg.id, &next)?;
     Ok(ClaimOutcome::Claimed(ClaimedEntry {
-      id: args.id,
-      entry: if args.justid { None } else { Some(entry) },
+      id: arg.id,
+      entry: if arg.justid { None } else { Some(entry) },
     }))
   }
 

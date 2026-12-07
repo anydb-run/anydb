@@ -22,7 +22,7 @@ use crate::{
   command_acl::{put_noperm_reply, put_parse_error, sanitize_reply_text},
   error::Result,
   key_meta::keys_allowed,
-  pubsub_command::channel_allowed,
+  pubsub_command::{channel_allowed, put_channel_noperm},
   server::ValkeyServer,
   session::ValkeySession,
 };
@@ -57,11 +57,14 @@ impl ValkeyServer {
       put_parse_error(out, name, &ProtoError::Arity)?;
       return Ok(SessionControl::Continue);
     }
-    if !keys_allowed(&session.policy, name, list.arg_li())
-      || !pubsub_channel_allowed(session, name, list)
-    {
+    if !keys_allowed(&session.policy, name, list.arg_li()) {
       session.txn.dirty = true;
       put_noperm_reply(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    if !pubsub_channel_allowed(session, name, list) {
+      session.txn.dirty = true;
+      put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
     session.txn.queue_li.push(arg_li.to_vec());

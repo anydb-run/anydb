@@ -181,7 +181,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         state.shape_changed = true;
         Ok(state)
       }
-      PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => self.walk(*input, active),
+      PlanNode::Lateral { input, .. } => {
+        let mut state = self.walk(*input, active)?;
+        // A hierarchy or sequence carrier computes a row shape the coprocessor
+        // cannot reproduce: `LEVEL`, `PRIOR` and `NEXTVAL` must stay on the
+        // host. Treat the carrier as a barrier so no predicate or projection
+        // above it is pushed into the scan below.
+        if self.plan.hierarchy_of(id).is_some() || self.plan.sequence_of(id).is_some() {
+          state.shape_changed = true;
+          state.barrier = true;
+        }
+        Ok(state)
+      }
+      PlanNode::CteRef(input) => self.walk(*input, active),
       PlanNode::Join(join) => {
         let left = self.walk(join.left, active)?;
         let right = self.walk(join.right, active)?;

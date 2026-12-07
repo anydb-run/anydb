@@ -10,8 +10,8 @@ use anydb_base::{DatabaseId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
-  AddId, GroupReadId, GroupStart, KeyWakeInbox, QueueCfg, StreamId, ValkeyQueue, XAddCfg, XReadCfg,
-  XReadGroupCfg,
+  AddId, GroupReadId, GroupStart, KeyWakeInbox, QueueCfg, StreamId, StreamReadId, ValkeyQueue,
+  XAddCfg, XReadCfg, XReadGroupCfg,
 };
 use anydb_valkey_store::ValkeyKeyspace;
 
@@ -169,7 +169,7 @@ fn xread_wakes_on_xadd() {
   let key_li = [b"s".to_vec()];
   let consumer = queue.xread(
     &key_li,
-    &[StreamId::ZERO],
+    &[StreamReadId::Id(StreamId::ZERO)],
     &XReadCfg {
       count: None,
       block: Some(Duration::ZERO),
@@ -198,8 +198,8 @@ fn one_xadd_wakes_every_blocked_reader() {
     count: None,
     block: Some(Duration::ZERO),
   };
-  let mut first = pin!(queue.xread(&key_li, &[StreamId::ZERO], &cfg));
-  let mut second = pin!(queue.xread(&key_li, &[StreamId::ZERO], &cfg));
+  let mut first = pin!(queue.xread(&key_li, &[StreamReadId::Id(StreamId::ZERO)], &cfg));
+  let mut second = pin!(queue.xread(&key_li, &[StreamReadId::Id(StreamId::ZERO)], &cfg));
   assert!(poll_until_blocked(&mut first, &queue, 1));
   assert!(poll_until_blocked(&mut second, &queue, 2));
   block_on(queue.xadd(b"s", AddId::Auto, &[v("f"), v("v")], &XAddCfg::default())).unwrap();
@@ -226,7 +226,7 @@ fn xread_timeout_expires_without_an_append() {
   let started = Instant::now();
   let reads = block_on(queue.xread(
     &key_li,
-    &[StreamId::ZERO],
+    &[StreamReadId::Id(StreamId::ZERO)],
     &XReadCfg {
       count: None,
       block: Some(Duration::from_millis(5)),
@@ -244,7 +244,7 @@ fn xread_non_blocking_returns_immediately() {
   let key_li = [b"s".to_vec()];
   let reads = block_on(queue.xread(
     &key_li,
-    &[StreamId::ZERO],
+    &[StreamReadId::Id(StreamId::ZERO)],
     &XReadCfg {
       count: None,
       block: None,
@@ -256,12 +256,52 @@ fn xread_non_blocking_returns_immediately() {
 }
 
 #[test]
+fn xread_last_sentinel_receives_a_later_append() {
+  let (queue, ..) = setup();
+  block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(1, 0)),
+    &[v("old"), v("entry")],
+    &XAddCfg::default(),
+  ))
+  .unwrap();
+  let key_li = [b"s".to_vec()];
+  let mut waiting = pin!(queue.xread(
+    &key_li,
+    &[StreamReadId::Last],
+    &XReadCfg {
+      count: None,
+      block: Some(Duration::ZERO),
+    },
+  ));
+  assert!(poll_until_blocked(&mut waiting, &queue, 1));
+  block_on(queue.xadd(
+    b"s",
+    AddId::Explicit(StreamId::new(2, 0)),
+    &[v("f"), v("v")],
+    &XAddCfg::default(),
+  ))
+  .unwrap();
+  assert_eq!(queue.blocked_cnt(), 0);
+  let mut cx = Context::from_waker(Waker::noop());
+  let reads = loop {
+    if let Poll::Ready(value) = waiting.as_mut().poll(&mut cx) {
+      break value;
+    }
+  }
+  .unwrap()
+  .unwrap();
+  let id_li: Vec<_> = reads[0].entry_li.iter().map(|entry| entry.id).collect();
+  assert_eq!(id_li, vec![StreamId::new(2, 0)]);
+}
+
+#[test]
 fn cross_core_xread_wake_reaches_another_engine() {
   let (producer, consumer, _cluster, _keyspace) = setup_pair();
   let key_li = [b"s".to_vec()];
   let mut waiting = pin!(consumer.xread(
     &key_li,
-    &[StreamId::ZERO],
+    &[StreamReadId::Id(StreamId::ZERO)],
     &XReadCfg {
       count: None,
       block: Some(Duration::ZERO),
@@ -376,7 +416,7 @@ fn dropped_reader_unregisters_and_keeps_the_entry() {
   {
     let mut fut = pin!(queue.xread(
       &key_li,
-      &[StreamId::ZERO],
+      &[StreamReadId::Id(StreamId::ZERO)],
       &XReadCfg {
         count: None,
         block: Some(Duration::ZERO),
@@ -420,7 +460,7 @@ fn stream_watch_event_wakes_a_blocked_reader() {
   let key_li = [b"s".to_vec()];
   let mut waiting = pin!(queue.xread(
     &key_li,
-    &[StreamId::ZERO],
+    &[StreamReadId::Id(StreamId::ZERO)],
     &XReadCfg {
       count: None,
       block: Some(Duration::ZERO),

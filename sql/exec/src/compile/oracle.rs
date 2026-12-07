@@ -2,7 +2,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   /// Compiles the hierarchy side table carried by `id`.
   fn build_hierarchy_exec(&mut self, hierarchy: &HierarchyPlan) -> Result<PhysExec> {
     let child = self.build(hierarchy.input)?;
-    let mut out_ty = child.schema().to_vec();
+    let base_ty = child.schema().to_vec();
+    let mut out_ty = base_ty.clone();
+    // Parent columns let `PRIOR` read real parent values in the SELECT list
+    // and residual WHERE, not the pseudo columns that follow them.
+    out_ty.extend_from_slice(&base_ty);
     out_ty.push(SqlType::Int8);
     out_ty.push(SqlType::Bool);
     out_ty.push(SqlType::Bool);
@@ -30,6 +34,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         path_li: hierarchy.path_li.clone(),
         sibling_key_li,
         max_depth: hierarchy.max_depth,
+        uses_prior: hierarchy.uses_prior,
       },
     ))))
   }
@@ -38,10 +43,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   fn build_sequence_exec(&mut self, sequence: &SequencePlan) -> Result<PhysExec> {
     let child = self.build(sequence.input)?;
     let out_ty = SequenceExec::output_ty(child.schema(), sequence.call_li.len());
-    Ok(PhysExec::Sequence(SequenceExec::new(
-      Box::new(child),
-      out_ty,
-      sequence.call_li.clone(),
-    )?))
+    let exec = SequenceExec::new(Box::new(child), out_ty, sequence.call_li.clone())?;
+    let exec = match &self.sequence_state {
+      Some(state) => exec.with_state(Rc::clone(state)),
+      None => exec,
+    };
+    Ok(PhysExec::Sequence(exec))
   }
 }

@@ -151,12 +151,12 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let removed = self.stream_trim(&mut ctx, &mut meta, cfg).await?;
-    if removed > 0 {
+    let outcome = self.stream_trim(&mut ctx, &mut meta, cfg).await?;
+    if outcome.removed > 0 {
       self.push_meta(key, &meta, ctx.mutation_li)?;
     }
     self.finish_txn(txn, mutation_li).await?;
-    Ok(removed)
+    Ok(outcome.removed)
   }
 
   /// `XSETID`: overrides the last generated identifier and its counters.
@@ -351,6 +351,13 @@ async fn append_entry<B: KvClient + 'static>(
   let skip_entry =
     matches!(cfg.trim, Some(trim) if !trim.approx && matches!(trim.by, TrimBy::MaxLen(0)));
   let added = if skip_entry {
+    // An exact `MAXLEN 0` never stores the row, but it still counts as the
+    // newest deleted identifier, exactly like `MINID <future>`.
+    let mut state = queue.stream_state(meta)?;
+    if state.max_deleted_id < id {
+      state.max_deleted_id = id;
+    }
+    queue.stream_set_state(meta, &state);
     0
   } else {
     queue.stream_add_entry(ctx, meta.version, id, field_li)?;
@@ -358,14 +365,16 @@ async fn append_entry<B: KvClient + 'static>(
     1
   };
   if let Some(trim) = &cfg.trim {
-    queue.stream_trim(ctx, meta, trim).await?;
+    let outcome = queue.stream_trim(ctx, meta, trim).await?;
     let drop_new = match trim.by {
       TrimBy::MinId(min) => id < min,
       TrimBy::MaxLen(max) => max == 0,
     };
-    if added == 1 && drop_new {
-      // The new entry is the newest one, so the snapshot trim cannot see it;
-      // drop it explicitly when the criterion rejects its own identifier.
+    if added == 1 && drop_new && !outcome.exhausted {
+      // The snapshot trim cannot see the row added by this transaction, so
+      // drop it explicitly when the criterion rejects its own identifier. An
+      // exhausted work window means older rows still wait for a later trim, so
+      // deleting the newest row here would bypass the caller's `LIMIT`.
       queue.stream_delete_entry(ctx, meta.version, id);
       meta.exact_len = meta.exact_len.saturating_sub(1);
       let mut state = queue.stream_state(meta)?;

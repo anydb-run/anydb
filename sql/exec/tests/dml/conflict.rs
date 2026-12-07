@@ -24,6 +24,7 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
         ScalarExpr::Const(text("public")),
       )),
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Update {
         set_li: vec![(1, ScalarExpr::Col(3))],
       },

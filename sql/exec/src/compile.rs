@@ -46,7 +46,7 @@ use crate::{
   scan::{
     ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64, index_scan_col_li, pk_col_li,
   },
-  sequence::SequenceExec,
+  sequence::{SequenceExec, SequenceState},
   spill::{HioSpillDevice, SpillBackend, SpillManager},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
 };

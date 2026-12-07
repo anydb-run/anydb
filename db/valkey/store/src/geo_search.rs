@@ -5,7 +5,7 @@
 //! `DESC` order by distance, `COUNT` truncates the result, and `STOREDIST`
 //! stores the unit distance as the destination score instead of the geohash.
 
-use anydb_kv::KvClient;
+use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
   Error, Result, ValkeyStore,
@@ -43,6 +43,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `GEOSEARCHSTORE`: writes the matching elements into `dst`.
+  ///
+  /// The source read and the destination rewrite share one transaction, so a
+  /// `dst` equal to `src`, a non-sorted-set destination and an empty match that
+  /// drops `dst` all observe and replace the same snapshot.
   pub async fn geosearch_store(
     &self,
     dst: &[u8],
@@ -50,7 +54,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     cfg: &GeoSearchCfg,
     store_dist: bool,
   ) -> Result<u64> {
-    let point_li = self.geo_match_li(src, cfg).await?;
+    validate_from(&cfg.from)?;
+    validate_shape(cfg.shape)?;
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let point_li = self
+      .geo_match_view(&view, src, cfg, &mut mutation_li)
+      .await?;
     let item_li: Vec<ZItem> = point_li
       .into_iter()
       .map(|point| {
@@ -63,9 +74,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       })
       .collect();
     let count = u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
-    let txn = self.begin_txn().await?;
-    let view = View::Txn(&txn);
-    let mut mutation_li = Vec::new();
     let old = self
       .zset_load_dst_view(&view, dst, &mut mutation_li)
       .await?;
@@ -76,19 +84,35 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(count)
   }
 
-  /// Loads every ordered element and applies the search predicate.
+  /// Loads every ordered element in a fresh transaction and matches it.
   async fn geo_match_li(&self, key: &[u8], cfg: &GeoSearchCfg) -> Result<Vec<GeoPoint>> {
     validate_from(&cfg.from)?;
     validate_shape(cfg.shape)?;
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
-    let meta = self.zset_load_view(&view, key, &mut mutation_li).await?;
+    let point_li = self
+      .geo_match_view(&view, key, cfg, &mut mutation_li)
+      .await?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(point_li)
+  }
+
+  /// Loads every ordered element through `view` and applies the predicate.
+  ///
+  /// The caller validates the origin and shape before opening the transaction.
+  async fn geo_match_view(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    cfg: &GeoSearchCfg,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<Vec<GeoPoint>> {
+    let meta = self.zset_load_view(view, key, mutation_li).await?;
     let item_li = match &meta {
-      Some(meta) => self.zset_item_li(&view, meta).await?,
+      Some(meta) => self.zset_item_li(view, meta).await?,
       None => Vec::new(),
     };
-    self.finish_txn(txn, mutation_li).await?;
     if item_li.is_empty() {
       return Ok(Vec::new());
     }

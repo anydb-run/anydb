@@ -223,8 +223,11 @@ pub(crate) fn geo_distance_meters(lon1: f64, lat1: f64, lon2: f64, lat2: f64) ->
   let lat1r = lat1.to_radians();
   let lat2r = lat2.to_radians();
   let u = ((lat2r - lat1r) / 2.0).sin();
-  let a = u * u + lat1r.cos() * lat2r.cos() * v * v;
-  2.0 * EARTH_RADIUS_M * a.sqrt().asin()
+  // Floating-point rounding can push the haversine term just above one for
+  // near-antipodal points, and `asin` then yields NaN. Clamp it into its
+  // mathematical range before the square root and the arc sine.
+  let a = (u * u + lat1r.cos() * lat2r.cos() * v * v).clamp(0.0, 1.0);
+  2.0 * EARTH_RADIUS_M * a.sqrt().clamp(0.0, 1.0).asin()
 }
 
 /// Longitude distance in meters at one latitude.

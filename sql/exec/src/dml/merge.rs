@@ -115,7 +115,7 @@ impl MergeExec {
         }
         any_match = true;
         matched_li[index] = true;
-        let Some((action, using_filter, check, condition)) =
+        let Some((action, using_filter, check, condition, delete_where)) =
           self.pick_action(MergeMatch::Matched, &combined, ctx)?
         else {
           continue;
@@ -139,38 +139,46 @@ impl MergeExec {
               using_filter: using_filter.as_ref(),
               check: check.as_ref(),
               condition: condition.as_ref(),
+              delete_where: delete_where.as_ref(),
             },
             &mut out,
             ctx,
           )
           .await?;
       }
-      if !any_match
-        && let Some((action, using_filter, check, condition)) =
-          self.pick_action(MergeMatch::NotMatchedByTarget, source_row, ctx)?
-      {
-        self
-          .apply_action(
-            action,
-            MergeRow {
-              target: None,
-              source: Some(source_row),
-              combined: source_row,
-              using_filter: using_filter.as_ref(),
-              check: check.as_ref(),
-              condition: condition.as_ref(),
-            },
-            &mut out,
-            ctx,
-          )
-          .await?;
+      if !any_match {
+        // `WHEN NOT MATCHED` predicates and `INSERT` values bind against the
+        // same `target ++ source` layout as every other arm, so an absent
+        // target contributes NULLs instead of shifting the source columns.
+        let mut padded = vec![OwnedDatum::Null; self.cfg.target_projection.len()];
+        padded.extend(source_row.iter().cloned());
+        if let Some((action, using_filter, check, condition, delete_where)) =
+          self.pick_action(MergeMatch::NotMatchedByTarget, &padded, ctx)?
+        {
+          self
+            .apply_action(
+              action,
+              MergeRow {
+                target: None,
+                source: Some(source_row),
+                combined: &padded,
+                using_filter: using_filter.as_ref(),
+                check: check.as_ref(),
+                condition: condition.as_ref(),
+                delete_where: delete_where.as_ref(),
+              },
+              &mut out,
+              ctx,
+            )
+            .await?;
+        }
       }
     }
     for (index, target_row) in target_row_li.iter().enumerate() {
       if matched_li[index] {
         continue;
       }
-      let Some((action, using_filter, check, condition)) =
+      let Some((action, using_filter, check, condition, delete_where)) =
         self.pick_action(MergeMatch::NotMatchedBySource, target_row, ctx)?
       else {
         continue;
@@ -186,6 +194,7 @@ impl MergeExec {
             using_filter: using_filter.as_ref(),
             check: check.as_ref(),
             condition: condition.as_ref(),
+            delete_where: delete_where.as_ref(),
           },
           &mut out,
           ctx,
@@ -218,6 +227,7 @@ impl MergeExec {
         when.using_filter.clone(),
         when.check.clone(),
         when.condition.clone(),
+        when.delete_where.clone(),
       )));
     }
     Ok(None)
@@ -294,6 +304,39 @@ impl MergeExec {
           && !check.matches_in(&new_row, ctx)?
         {
           return Err(Error::PolicyViolation);
+        }
+        if let Some(delete_where) = row.delete_where {
+          // The predicate runs on the updated target row, not the pre-update
+          // one. Only `TRUE` deletes; `FALSE` and `NULL` keep the update.
+          let mut post = new_row.clone();
+          if let Some(source) = row.source {
+            post.extend(source.iter().cloned());
+          }
+          if delete_where.matches_in(&post, ctx)? {
+            let deleted = {
+              let mut txn = ctx.race(self.txn.lock()).await?;
+              ctx
+                .race(
+                  self
+                    .store
+                    .delete_with_old(&mut txn, &old_handle, Some(&fresh.raw)),
+                )
+                .await?
+                .map_err(Error::Store)?
+            };
+            if deleted {
+              let null_row = vec![OwnedDatum::Null; new_row.len()];
+              push_returning_row(
+                out,
+                self.returning.as_deref(),
+                &fresh_target,
+                &null_row,
+                BareSide::Old,
+                ctx,
+              )?;
+            }
+            return Ok(());
+          }
         }
         let updated = {
           let mut txn = ctx.race(self.txn.lock()).await?;
@@ -392,7 +435,9 @@ impl MergeExec {
         )?;
       }
       MergeActionSpec::Insert { col_li, value_li } => {
-        let value_row = row.source.map_or(row.combined, |source| source.as_slice());
+        // Values were bound against `target ++ source`; for an absent target
+        // the executor supplied a NULL-padded combined row.
+        let value_row = row.combined;
         let mut new_row = vec![OwnedDatum::Null; self.cfg.target_projection.len()];
         let mut store_value_li = Vec::with_capacity(col_li.len());
         for (slot, expr) in col_li.iter().zip(&value_li) {

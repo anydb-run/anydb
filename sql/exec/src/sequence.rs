@@ -4,7 +4,7 @@
 //! value this session handed out and rejects a sequence that never advanced
 //! with the `ORA-08002` diagnostic.
 
-use core::{cell::RefCell, iter::repeat_n};
+use core::{cell::RefCell, fmt, iter::repeat_n};
 use std::rc::Rc;
 
 use anydb_autoid::{
@@ -23,16 +23,42 @@ use crate::{
   operator::{ExecutorMeta, PhysExec, collect_all_async},
 };
 
-/// Last value each sequence handed out in this session.
-#[derive(Debug, Default)]
+/// Session sequence allocation and last-value state.
+///
+/// The auto-increment cache is session-scoped so a later `NEXTVAL` continues
+/// after the previous statement instead of restarting the in-memory watermark.
+#[derive(Default)]
 pub struct SequenceState {
   curr: HashMap<u64, i64>,
+  cache: Option<BoundedAutoIdCache<MemAutoIdStore>>,
+}
+
+impl fmt::Debug for SequenceState {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SequenceState")
+      .field("curr", &self.curr)
+      .field("has_cache", &self.cache.is_some())
+      .finish()
+  }
 }
 
 impl SequenceState {
   /// Creates an empty session state.
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// Takes the session auto-increment cache out for one allocation.
+  ///
+  /// The caller returns it with [`Self::restore_cache`] after the await, so no
+  /// `RefCell` borrow is held across an await point.
+  pub fn take_cache(&mut self) -> Option<BoundedAutoIdCache<MemAutoIdStore>> {
+    self.cache.take()
+  }
+
+  /// Returns the session auto-increment cache after one allocation.
+  pub fn restore_cache(&mut self, cache: BoundedAutoIdCache<MemAutoIdStore>) {
+    self.cache = Some(cache);
   }
 
   /// Reads the last value of one sequence.
@@ -65,7 +91,8 @@ pub struct SequenceExec {
   input: Box<PhysExec>,
   out_ty: Vec<SqlType>,
   call_li: Vec<SequenceCall>,
-  cache: BoundedAutoIdCache<MemAutoIdStore>,
+  /// Cache adopted into the session state on first allocation.
+  cache: Option<BoundedAutoIdCache<MemAutoIdStore>>,
   state: Rc<RefCell<SequenceState>>,
   done: bool,
 }
@@ -82,7 +109,7 @@ impl SequenceExec {
       input,
       out_ty,
       call_li,
-      cache,
+      cache: Some(cache),
       state: Rc::new(RefCell::new(SequenceState::new())),
       done: false,
     })
@@ -109,6 +136,14 @@ impl SequenceExec {
     self.done = true;
     let row_li = collect_all_async(&mut self.input, ctx).await?;
     let now_ms = u64::try_from(ctx.now_micro.max(0) / 1_000).unwrap_or(0);
+    // A session-owned context state wins so consecutive statements observe the
+    // same `CURRVAL` and a monotonically advancing `NEXTVAL`. On the first
+    // allocation the executor's cache is adopted into that state, which keeps a
+    // lone `SequenceExec::with_state` handle monotonic as well.
+    let state = ctx
+      .sequence_state
+      .as_ref()
+      .map_or_else(|| Rc::clone(&self.state), Rc::clone);
     let mut out = Vec::with_capacity(row_li.len());
     for row in row_li {
       ctx.checkpoint().await?;
@@ -117,13 +152,25 @@ impl SequenceExec {
         let value = match call.kind {
           SequenceCallKind::NextVal => {
             let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
-            let value = self.cache.alloc_one(key, AutoIdKind::Int8, now_ms).await?;
-            self.state.borrow_mut().store(key.seq_id(), value);
+            // No `RefCell` borrow may span the await: take the cache out,
+            // allocate, then put it back into the session state.
+            let cache = state
+              .borrow_mut()
+              .take_cache()
+              .or_else(|| self.cache.take());
+            let cache = match cache {
+              Some(cache) => cache,
+              None => BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?,
+            };
+            let allocated = cache.alloc_one(key, AutoIdKind::Int8, now_ms).await;
+            state.borrow_mut().restore_cache(cache);
+            let value = allocated?;
+            state.borrow_mut().store(key.seq_id(), value);
             value
           }
           SequenceCallKind::CurrVal => {
             let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
-            self.state.borrow().currval(key.seq_id(), &call.name)?
+            state.borrow().currval(key.seq_id(), &call.name)?
           }
         };
         extended.push(OwnedDatum::Int8(value));

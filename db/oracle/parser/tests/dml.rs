@@ -1,7 +1,7 @@
 use anydb_oracle_parser::OracleParser;
 use anydb_sql_ir::{
   BinaryOp, InsertSource, IrExpr, IrStmt, MergeAction, MergeMatch, MergeSource, Result, SetExpr,
-  SqlParserSpi, UnaryOp,
+  SqlParserSpi,
 };
 
 /// Parses with default options and returns the shared failure.
@@ -114,11 +114,22 @@ fn insert_first_later_when_arms_exclude_earlier_conditions() {
     panic!("expected a select core");
   };
   let Some(IrExpr::Binary {
-    op: BinaryOp::And, ..
+    op: BinaryOp::And,
+    right,
+    ..
   }) = core.where_clause.as_deref()
   else {
     panic!("expected a conjoined guard");
   };
+  // The later arm runs only when the earlier condition is not `TRUE`; a `NULL`
+  // earlier condition must therefore be treated like `FALSE`.
+  assert!(matches!(
+    right.as_ref(),
+    IrExpr::Binary {
+      op: BinaryOp::IsDistinctFrom,
+      ..
+    }
+  ));
 }
 
 #[test]
@@ -149,7 +160,7 @@ fn merge_lowers_update_and_insert_arms() {
 }
 
 #[test]
-fn merge_update_delete_where_puts_the_delete_arm_first() {
+fn merge_update_delete_where_keeps_one_post_update_arm() {
   let stmt_li = parse(
     "MERGE INTO tgt t USING src s ON (t.id = s.id) \
      WHEN MATCHED THEN UPDATE SET t.val = s.val DELETE WHERE s.val IS NULL",
@@ -157,16 +168,14 @@ fn merge_update_delete_where_puts_the_delete_arm_first() {
   let [IrStmt::Merge(stmt)] = stmt_li.as_slice() else {
     panic!("expected one merge");
   };
-  assert_eq!(stmt.when_li.len(), 2);
-  assert!(matches!(stmt.when_li[0].action, MergeAction::Delete));
-  assert!(stmt.when_li[0].condition.is_some());
-  assert!(matches!(stmt.when_li[1].action, MergeAction::Update { .. }));
+  assert_eq!(stmt.when_li.len(), 1);
+  assert!(stmt.when_li[0].condition.is_none());
+  let MergeAction::Update { delete_where, .. } = &stmt.when_li[0].action else {
+    panic!("expected one update action");
+  };
   assert!(matches!(
-    stmt.when_li[1].condition.as_deref(),
-    Some(IrExpr::Unary {
-      op: UnaryOp::Not,
-      ..
-    })
+    delete_where.as_deref(),
+    Some(IrExpr::IsNull { negated: false, .. })
   ));
 }
 
@@ -216,8 +225,8 @@ fn insert_all_accepts_else_into() {
   assert!(guard_li[0].is_some());
   assert!(matches!(
     guard_li[1].as_deref(),
-    Some(IrExpr::Unary {
-      op: UnaryOp::Not,
+    Some(IrExpr::Binary {
+      op: BinaryOp::IsDistinctFrom,
       ..
     })
   ));
@@ -245,18 +254,21 @@ fn insert_all_else_excludes_every_when_branch() {
   let SetExpr::Select(core) = &query.body else {
     panic!("expected a select core");
   };
-  let Some(IrExpr::Unary {
-    op: UnaryOp::Not,
-    expr,
+  let Some(IrExpr::Binary {
+    op: BinaryOp::IsDistinctFrom,
+    left,
+    right,
   }) = core.where_clause.as_deref()
   else {
-    panic!("expected a negated guard");
+    panic!("expected a three-valued negation guard");
   };
   assert!(matches!(
-    expr.as_ref(),
+    left.as_ref(),
     IrExpr::Binary {
       op: BinaryOp::Or,
       ..
     }
   ));
+  // `NULL` must be treated as "not matched" just like `FALSE`.
+  assert_eq!(right.as_ref(), &IrExpr::Bool(true));
 }

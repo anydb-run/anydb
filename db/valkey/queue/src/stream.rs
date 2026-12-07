@@ -147,6 +147,25 @@ impl AddId {
   }
 }
 
+/// Identifier supplied to `XREAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamReadId {
+  /// Read entries strictly after this identifier.
+  Id(StreamId),
+  /// Read only entries appended after the command starts, `$`.
+  Last,
+}
+
+impl StreamReadId {
+  /// Parses one textual read identifier.
+  pub fn parse(raw: &[u8]) -> Result<Self> {
+    if raw == b"$" {
+      return Ok(Self::Last);
+    }
+    Ok(Self::Id(StreamId::parse(raw)?))
+  }
+}
+
 /// Initial last-delivered identifier of a new consumer group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStart {
@@ -617,32 +636,32 @@ fn parse_u64(raw: &[u8]) -> Result<u64> {
 
 pub(crate) fn read_u16(raw: &[u8], off: usize) -> Result<u16> {
   let end = off.checked_add(2).ok_or(Error::CorruptStream)?;
-  let bytes: [u8; 2] = raw
+  let raw: [u8; 2] = raw
     .get(off..end)
     .ok_or(Error::CorruptStream)?
     .try_into()
     .map_err(|_| Error::CorruptStream)?;
-  Ok(u16::from_be_bytes(bytes))
+  Ok(u16::from_be_bytes(raw))
 }
 
 fn read_u64(raw: &[u8], off: usize) -> Result<u64> {
   let end = off.checked_add(8).ok_or(Error::CorruptStream)?;
-  let bytes: [u8; 8] = raw
+  let raw: [u8; 8] = raw
     .get(off..end)
     .ok_or(Error::CorruptStream)?
     .try_into()
     .map_err(|_| Error::CorruptStream)?;
-  Ok(u64::from_be_bytes(bytes))
+  Ok(u64::from_be_bytes(raw))
 }
 
 fn read_i64(raw: &[u8], off: usize) -> Result<i64> {
   let end = off.checked_add(8).ok_or(Error::CorruptStream)?;
-  let bytes: [u8; 8] = raw
+  let raw: [u8; 8] = raw
     .get(off..end)
     .ok_or(Error::CorruptStream)?
     .try_into()
     .map_err(|_| Error::CorruptStream)?;
-  Ok(i64::from_be_bytes(bytes))
+  Ok(i64::from_be_bytes(raw))
 }
 
 fn write_u64(out: &mut [u8], off: usize, value: u64) {

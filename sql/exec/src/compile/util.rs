@@ -135,6 +135,7 @@ fn expr_uses_outer_or_col(plan: &PlanRef<'_>, expr_id: ExprId) -> bool {
 /// Collects direct `ExprId`s and child `PlanId`s referenced by one `PlanNode`.
 fn visit_plan_node(
   plan: &PlanRef<'_>,
+  id: PlanId,
   node: &PlanNode,
   mut on_expr: impl FnMut(ExprId),
   stack: &mut Vec<PlanId>,
@@ -309,7 +310,19 @@ fn visit_plan_node(
       }
       stack.push(*input);
     }
-    PlanNode::Lateral { input, .. } | PlanNode::CteRef(input) => {
+    PlanNode::Lateral { input, .. } => {
+      if let Some(hierarchy) = plan.hierarchy_of(id) {
+        if let Some(expr) = hierarchy.start_with {
+          on_expr(expr);
+        }
+        on_expr(hierarchy.connect_by);
+        for key in &hierarchy.sibling_key_li {
+          on_expr(key.expr);
+        }
+      }
+      stack.push(*input);
+    }
+    PlanNode::CteRef(input) => {
       stack.push(*input);
     }
     PlanNode::SetOp { left, right, .. } => {
@@ -340,6 +353,7 @@ fn collect_plan_subquery_li(plan: &PlanRef<'_>, root: PlanId, out: &mut Vec<Subq
     };
     visit_plan_node(
       plan,
+      id,
       node,
       |expr| collect_expr_subquery_li(plan, expr, out),
       &mut stack,
@@ -387,7 +401,7 @@ fn plan_has_deep_outer(plan: &PlanRef<'_>, root: PlanId) -> bool {
     };
     let mut expr_li = Vec::new();
     let mut sub_li = Vec::new();
-    visit_plan_node(plan, node, |expr| expr_li.push(expr), &mut stack);
+    visit_plan_node(plan, id, node, |expr| expr_li.push(expr), &mut stack);
     for expr in expr_li {
       if expr_has_deep_outer(plan, expr) {
         return true;
@@ -416,7 +430,7 @@ fn plan_uses_outer(plan: &PlanRef<'_>, root: PlanId) -> bool {
     };
     let mut expr_li = Vec::new();
     let mut sub_li = Vec::new();
-    visit_plan_node(plan, node, |expr| expr_li.push(expr), &mut stack);
+    visit_plan_node(plan, id, node, |expr| expr_li.push(expr), &mut stack);
     for expr in expr_li {
       if expr_uses_outer(plan, expr) {
         return true;

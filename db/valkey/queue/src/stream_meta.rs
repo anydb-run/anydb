@@ -22,6 +22,15 @@ pub(crate) const STREAM_TRIM_WORK_MAX: usize = 1 << 14;
 /// Rows read by one page of an unbounded row sweep.
 pub(crate) const STREAM_SWEEP_PAGE: u32 = 1_024;
 
+/// Outcome of one bounded trimming call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrimOutcome {
+  /// Number of entries removed.
+  pub removed: u64,
+  /// Whether the work window was fully spent before the criterion was met.
+  pub exhausted: bool,
+}
+
 impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Loads one stream metadata row and drops it when it already expired.
   pub(crate) async fn stream_load_meta(
@@ -54,6 +63,18 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let mut meta = ValkeyMeta::new(ValkeyType::Stream, version);
     meta.ext_header = StreamState::new().encode().to_vec();
     meta
+  }
+
+  /// Shares one stream metadata row when a command writes only its sub-keys.
+  ///
+  /// Concurrent group and pending-list writers still commit together, while a
+  /// `DEL` that deletes the metadata row conflicts with every in-flight row
+  /// write instead of letting it commit orphan group or pending data.
+  pub(crate) fn stream_share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
+    let meta_key = self.meta_key_of(key);
+    if !mutation_li.iter().any(|entry| entry.key == meta_key) {
+      mutation_li.push(MutationEntry::shared_lock(&meta_key));
+    }
   }
 
   /// Reads one half-open entry range in stream or reverse order.
@@ -201,7 +222,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     ctx.mutation_li.push(MutationEntry::delete(&key));
   }
 
-  /// Trims one stream and returns the number of removed entries.
+  /// Trims one stream and reports how much of the work window it spent.
   ///
   /// The scan reads at most one work window of oldest rows, so a trimming
   /// command never turns into an unbounded sweep of a 100M-entry stream.
@@ -210,10 +231,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     ctx: &mut TxnCtx<'_, '_, B>,
     meta: &mut ValkeyMeta,
     cfg: &TrimCfg,
-  ) -> Result<u64> {
+  ) -> Result<TrimOutcome> {
     let work = trim_work(cfg)?;
     if work == 0 {
-      return Ok(0);
+      return Ok(TrimOutcome {
+        removed: 0,
+        exhausted: false,
+      });
     }
     let live = u64::try_from(meta.exact_len).unwrap_or(0);
     let take = match cfg.by {
@@ -224,7 +248,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       TrimBy::MinId(_) => work,
     };
     if take == 0 {
-      return Ok(0);
+      return Ok(TrimOutcome {
+        removed: 0,
+        exhausted: false,
+      });
     }
     let id_li = self.stream_id_window(ctx, meta.version, take).await?;
     let mut state = self.stream_state(meta)?;
@@ -245,7 +272,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       removed = removed.saturating_add(1);
     }
     self.stream_set_state(meta, &state);
-    Ok(removed)
+    let exhausted = removed == u64::try_from(take).unwrap_or(u64::MAX);
+    Ok(TrimOutcome { removed, exhausted })
   }
 
   /// Reads the smallest or largest pending identifier of one group.

@@ -3,13 +3,14 @@
 //!
 //! Oracle has no `INSERT ALL` node in the shared IR, so each `INTO` arm
 //! becomes its own `INSERT ... SELECT` statement. `WHEN MATCHED THEN UPDATE
-//! ... DELETE WHERE ...` becomes an `UPDATE` arm followed by a conditional
-//! `DELETE` arm, matching Oracle's evaluation order.
+//! ... DELETE WHERE ...` stays one `UPDATE` arm whose `delete_where` predicate
+//! the executor evaluates against the updated row, matching Oracle's
+//! update-then-delete order.
 
 use anydb_sql_ir::{
   Assignment, BinaryOp, DeleteStmt, FromItem, Ident, InsertSource, InsertStmt, IrExpr, IrStmt,
   MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen, ObjectName, QueryStmt,
-  Result as IrResult, SelectCore, SelectItem, SetExpr, TableRef, UnaryOp, UpdateStmt,
+  Result as IrResult, SelectCore, SelectItem, SetExpr, TableRef, UpdateStmt,
 };
 
 use crate::{
@@ -198,7 +199,7 @@ fn arm_query(
   }
 }
 
-/// Builds `condition AND NOT(seen...)` for an `INSERT FIRST` arm.
+/// Builds `condition AND <no earlier WHEN was TRUE>` for an `INSERT FIRST` arm.
 fn first_guard(condition: &IrExpr, seen_li: &[IrExpr]) -> IrExpr {
   match negate_or(seen_li) {
     Some(previous) => IrExpr::Binary {
@@ -210,7 +211,12 @@ fn first_guard(condition: &IrExpr, seen_li: &[IrExpr]) -> IrExpr {
   }
 }
 
-/// Negates the disjunction of every previously seen `WHEN` condition.
+/// Builds `<no earlier WHEN was TRUE>` for a later `INSERT FIRST` or `ELSE` arm.
+///
+/// Oracle treats a `WHEN` condition that evaluates to `NULL` as not matched, so
+/// the complement must treat `NULL` exactly like `FALSE`. `x IS DISTINCT FROM
+/// TRUE` has that three-valued behaviour, while `NOT x` would propagate `NULL`
+/// and silently drop every later arm.
 fn negate_or(cond_li: &[IrExpr]) -> Option<IrExpr> {
   let mut iter = cond_li.iter().cloned();
   let first = iter.next()?;
@@ -219,9 +225,10 @@ fn negate_or(cond_li: &[IrExpr]) -> Option<IrExpr> {
     left: Box::new(acc),
     right: Box::new(item),
   });
-  Some(IrExpr::Unary {
-    op: UnaryOp::Not,
-    expr: Box::new(any),
+  Some(IrExpr::Binary {
+    op: BinaryOp::IsDistinctFrom,
+    left: Box::new(any),
+    right: Box::new(IrExpr::Bool(true)),
   })
 }
 
@@ -372,32 +379,23 @@ fn parse_merge_when(parser: &mut Parser<'_>, when_li: &mut Vec<MergeWhen>) -> Ir
   if parser.eat_word("UPDATE") {
     parser.expect_word("SET")?;
     let set_li = parse_assignment_li(parser)?;
-    if !parser.eat_word("DELETE") {
-      when_li.push(MergeWhen {
-        match_kind: MergeMatch::Matched,
-        condition: None,
-        action: MergeAction::Update { set_li },
-      });
-      return Ok(());
-    }
-    parser.expect_word("WHERE")?;
-    let condition = parse_expr_checked(parser, "MERGE DELETE WHERE")?;
-    // Oracle updates every matched row and then deletes the rows that satisfy
-    // `DELETE WHERE`. The executor picks the first matching arm, so the delete
-    // arm must precede the update arm and the update keeps the complement.
-    let update_guard = IrExpr::Unary {
-      op: UnaryOp::Not,
-      expr: Box::new(condition.clone()),
+    let delete_where = if parser.eat_word("DELETE") {
+      parser.expect_word("WHERE")?;
+      Some(Box::new(parse_expr_checked(parser, "MERGE DELETE WHERE")?))
+    } else {
+      None
     };
+    // Oracle updates every matched row first and then deletes the updated rows
+    // that satisfy `DELETE WHERE`; the action keeps the post-update predicate so
+    // the executor can evaluate it against the updated row under three-valued
+    // logic instead of desugaring it into a pre-update delete arm.
     when_li.push(MergeWhen {
       match_kind: MergeMatch::Matched,
-      condition: Some(Box::new(condition)),
-      action: MergeAction::Delete,
-    });
-    when_li.push(MergeWhen {
-      match_kind: MergeMatch::Matched,
-      condition: Some(Box::new(update_guard)),
-      action: MergeAction::Update { set_li },
+      condition: None,
+      action: MergeAction::Update {
+        set_li,
+        delete_where,
+      },
     });
     return Ok(());
   }

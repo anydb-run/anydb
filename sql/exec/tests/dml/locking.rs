@@ -250,6 +250,7 @@ fn merge_rechecks_the_clause_condition_on_the_locked_row() -> TestResult {
       condition: Some(Predicate::eq_col(1, text("alice"))),
       using_filter: None,
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Update {
         set_li: vec![(1, ScalarExpr::Col(3))],
       },

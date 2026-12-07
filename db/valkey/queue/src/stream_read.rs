@@ -15,8 +15,8 @@ use crate::{
   engine::{TxnCtx, ValkeyQueue, View},
   error::{Error, Result},
   stream::{
-    GroupReadId, PendingMeta, StreamEntry, StreamId, StreamRead, XReadCfg, XReadGroupCfg,
-    add_consumer_delta, check_count,
+    GroupReadId, PendingMeta, StreamEntry, StreamId, StreamRead, StreamReadId, XReadCfg,
+    XReadGroupCfg, add_consumer_delta, check_count,
   },
   stream_group_store::{GroupRef, shift_count},
   stream_meta::STREAM_SWEEP_PAGE,
@@ -33,32 +33,43 @@ struct ConsumerRef<'a> {
 
 impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// `XREAD`: reads entries strictly after one identifier per key.
+  ///
+  /// The `$` sentinel resolves to the current stream tail exactly once, before
+  /// any blocking registration, so an append that lands after the command
+  /// starts is never skipped by a later re-resolution.
   pub async fn xread(
     &self,
     key_li: &[Vec<u8>],
-    last_id_li: &[StreamId],
+    read_id_li: &[StreamReadId],
     cfg: &XReadCfg,
   ) -> Result<Option<Vec<StreamRead>>> {
-    if key_li.is_empty() || key_li.len() != last_id_li.len() {
+    if key_li.is_empty() || key_li.len() != read_id_li.len() {
       return Err(Error::BadOption);
     }
     let count = check_count(cfg.count, self.cfg.max_item_cnt)?;
     if count == 0 {
       return Ok(None);
     }
+    let mut last_id_li = Vec::with_capacity(read_id_li.len());
+    for (key, read_id) in key_li.iter().zip(read_id_li) {
+      last_id_li.push(match read_id {
+        StreamReadId::Id(id) => *id,
+        StreamReadId::Last => self.stream_tail_id(key).await?,
+      });
+    }
     let blocking = cfg.block.is_some();
     let deadline = deadline_of(cfg.block);
     loop {
-      if let Some(reads) = self.stream_read_any(key_li, last_id_li, count).await? {
-        return Ok(Some(reads));
+      if let Some(read_li) = self.stream_read_any(key_li, &last_id_li, count).await? {
+        return Ok(Some(read_li));
       }
       if !blocking || deadline.is_some_and(|at| Instant::now() >= at) {
         return Ok(None);
       }
       let mut guard = self.register_guard(key_li);
-      if let Some(reads) = self.stream_read_any(key_li, last_id_li, count).await? {
+      if let Some(read_li) = self.stream_read_any(key_li, &last_id_li, count).await? {
         guard.mark_handled();
-        return Ok(Some(reads));
+        return Ok(Some(read_li));
       }
       let Some(mut rx) = guard.take_rx() else {
         guard.mark_handled();
@@ -69,6 +80,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
       }
     }
+  }
+
+  /// Resolves the `$` sentinel to one stream tail in its own snapshot.
+  async fn stream_tail_id(&self, key: &[u8]) -> Result<StreamId> {
+    let txn = self.begin_txn().await?;
+    let view = View(&txn);
+    let mut mutation_li = Vec::new();
+    let mut ctx = TxnCtx::new(&view, &mut mutation_li);
+    let last_id = match self.stream_load_meta(&mut ctx, key).await? {
+      Some(meta) => self.stream_state(&meta)?.last_id,
+      None => StreamId::ZERO,
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(last_id)
   }
 
   /// `XREADGROUP`: delivers new entries or one consumer pending history.
@@ -91,22 +116,22 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     let deadline = deadline_of(cfg.block);
     loop {
       let consumer_ref = ConsumerRef { group, consumer };
-      if let Some(reads) = self
+      if let Some(read_li) = self
         .stream_group_read_any(consumer_ref, key_li, id_li, count, cfg.noack)
         .await?
       {
-        return Ok(Some(reads));
+        return Ok(Some(read_li));
       }
       if !blocking || deadline.is_some_and(|at| Instant::now() >= at) {
         return Ok(None);
       }
       let mut guard = self.register_guard(key_li);
-      if let Some(reads) = self
+      if let Some(read_li) = self
         .stream_group_read_any(consumer_ref, key_li, id_li, count, cfg.noack)
         .await?
       {
         guard.mark_handled();
-        return Ok(Some(reads));
+        return Ok(Some(read_li));
       }
       let Some(mut rx) = guard.take_rx() else {
         guard.mark_handled();
@@ -213,6 +238,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(entry_li);
     }
+    self.stream_share_meta(key, ctx.mutation_li);
     let now = self.now_ms();
     let Some(last) = entry_li.last() else {
       self.finish_txn(txn, mutation_li).await?;
@@ -306,6 +332,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       version: meta.version,
       group,
     };
+    self.stream_share_meta(key, ctx.mutation_li);
     let page = usize::try_from(STREAM_SWEEP_PAGE).unwrap_or(usize::MAX);
     let mut cursor = after;
     let mut entry_li = Vec::new();

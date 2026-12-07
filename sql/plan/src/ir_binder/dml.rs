@@ -1,6 +1,11 @@
 //! INSERT, UPDATE, DELETE and RETURNING lowering.
 
-use super::*;
+use super::{
+  oracle::{
+    collect_sequence_call_li_of_exprs, collect_sequence_call_of_expr, is_oracle, split_rownum_where,
+  },
+  *,
+};
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
   pub(super) fn bind_insert(&mut self, insert: &InsertStmt) -> Result<SelectOut> {
@@ -34,7 +39,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         (Some(out.plan), 0..0, 0)
       }
       InsertSource::RowList(row_li) => {
-        let start = self.plan.mark_expr_ref();
         for row in row_li {
           if row.len() != target_cnt {
             return Err(Error::ColumnCount {
@@ -42,16 +46,26 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
               found: row.len(),
             });
           }
-          for expr in row {
-            let id = self.lower_expr(expr, &Scope::default())?.0;
-            self.plan.push_expr_ref(id)?;
-          }
         }
-        (
-          None,
-          self.plan.range_tail(start)?,
-          u32::try_from(target_cnt).map_err(|_| Error::Internal("insert width exceeds u32"))?,
-        )
+        if is_oracle::<D>() && self.row_list_has_sequence(row_li) {
+          // A sequence call must produce a fresh value for every source row.
+          // The expression-list form cannot carry that, so the rows become a
+          // union of single-row plans, each with its own sequence projection.
+          (Some(self.bind_row_list_plan(row_li)?), 0..0, 0)
+        } else {
+          let start = self.plan.mark_expr_ref();
+          for row in row_li {
+            for expr in row {
+              let id = self.lower_expr(expr, &Scope::default())?.0;
+              self.plan.push_expr_ref(id)?;
+            }
+          }
+          (
+            None,
+            self.plan.range_tail(start)?,
+            u32::try_from(target_cnt).map_err(|_| Error::Internal("insert width exceeds u32"))?,
+          )
+        }
       }
       InsertSource::DefaultRow => (Some(self.plan.push_node(PlanNode::SingleRow)?), 0..0, 0),
     };
@@ -84,6 +98,68 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     })
   }
 
+  /// Whether any `VALUES` row calls a sequence pseudocolumn.
+  fn row_list_has_sequence(&self, row_li: &[Vec<IrExpr>]) -> bool {
+    row_li
+      .iter()
+      .any(|row| !collect_sequence_call_li_of_exprs(row.iter()).is_empty())
+  }
+
+  /// Lowers a `VALUES` row list containing sequence calls into one plan.
+  ///
+  /// Each row is projected from its own sequence carrier so a multi-row insert
+  /// advances the sequence once per row instead of once per statement.
+  fn bind_row_list_plan(&mut self, row_li: &[Vec<IrExpr>]) -> Result<PlanId> {
+    let mut combined = None;
+    for row in row_li {
+      let base = self.plan.push_node(PlanNode::SingleRow)?;
+      let call_li = collect_sequence_call_li_of_exprs(row.iter());
+      let previous = self.seq_slot.take();
+      let input = if call_li.is_empty() {
+        base
+      } else {
+        let carrier = self.plan.push_node(PlanNode::Lateral {
+          input: base,
+          depth: 0,
+        })?;
+        self.plan.push_sequence(
+          carrier,
+          SequencePlan {
+            input: base,
+            call_li: call_li.clone(),
+          },
+        );
+        self.seq_slot = Some(SequenceSlot {
+          base: 0,
+          call_li,
+          cursor: 0,
+        });
+        carrier
+      };
+      let item_start = self.plan.mark_project_item();
+      for expr in row {
+        let (id, _) = self.lower_expr(expr, &Scope::default())?;
+        let name_id = self.plan.push_name("?column?")?;
+        self
+          .plan
+          .push_project_item(ProjectItem { expr: id, name_id })?;
+      }
+      self.seq_slot = previous;
+      let item_li = self.plan.project_range_tail(item_start)?;
+      let projected = self.plan.push_node(PlanNode::Project { input, item_li })?;
+      combined = Some(match combined {
+        Some(left) => self.plan.push_node(PlanNode::SetOp {
+          op: SetOpKind::Union,
+          all: true,
+          left,
+          right: projected,
+        })?,
+        None => projected,
+      });
+    }
+    combined.ok_or(Error::Internal("empty insert row list"))
+  }
+
   pub(super) fn bind_update(&mut self, update: &UpdateStmt) -> Result<SelectOut> {
     if update.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
@@ -98,6 +174,39 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let (returning_li, out_li) =
       self.bind_returning(&table, alias.clone(), &update.returning_li)?;
     let scope = self.scope_of_table(&table, alias);
+    let oracle = is_oracle::<D>();
+    let base = scope.width();
+    let (where_clause, rownum_limit) = if oracle {
+      let (residual, _, bound) = split_rownum_where(update.where_clause.as_deref().cloned())?;
+      let limit = if bound.impossible {
+        Some(0)
+      } else {
+        bound.limit
+      };
+      (residual, limit)
+    } else {
+      (update.where_clause.as_deref().cloned(), None)
+    };
+    let call_li = if oracle {
+      let mut out = Vec::new();
+      for assignment in &update.set_li {
+        collect_sequence_call_of_expr(&assignment.value, &mut out);
+      }
+      if let Some(expr) = &where_clause {
+        collect_sequence_call_of_expr(expr, &mut out);
+      }
+      out
+    } else {
+      Vec::new()
+    };
+    let previous = self.seq_slot.take();
+    if !call_li.is_empty() {
+      self.seq_slot = Some(SequenceSlot {
+        base,
+        call_li: call_li.clone(),
+        cursor: 0,
+      });
+    }
     let assign_start = self.plan.mark_assignment();
     for assignment in &update.set_li {
       let name = fold::<D>(&assignment.target);
@@ -109,10 +218,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       })?;
     }
     let assignment_li = self.plan.assignment_range_tail(assign_start)?;
-    let filter = match &update.where_clause {
+    let filter = match &where_clause {
       Some(expr) => Some(self.lower_expr(expr, &scope)?.0),
       None => None,
     };
+    self.seq_slot = previous;
     self.plan.push_source(SourceRef {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
@@ -131,6 +241,14 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       returning_old_new: None,
       fk_li,
     })))?;
+    if !call_li.is_empty() {
+      self
+        .plan
+        .push_dml_sequence(node, DmlSequencePlan { base, call_li });
+    }
+    if let Some(limit) = rownum_limit {
+      self.plan.push_dml_rownum_limit(node, limit);
+    }
     Ok(SelectOut {
       plan: node,
       col_li: out_li,
@@ -149,10 +267,40 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let (returning_li, out_li) =
       self.bind_returning(&table, alias.clone(), &delete.returning_li)?;
     let scope = self.scope_of_table(&table, alias);
-    let filter = match &delete.where_clause {
+    let oracle = is_oracle::<D>();
+    let base = scope.width();
+    let (where_clause, rownum_limit) = if oracle {
+      let (residual, _, bound) = split_rownum_where(delete.where_clause.as_deref().cloned())?;
+      let limit = if bound.impossible {
+        Some(0)
+      } else {
+        bound.limit
+      };
+      (residual, limit)
+    } else {
+      (delete.where_clause.as_deref().cloned(), None)
+    };
+    let call_li = match (&where_clause, oracle) {
+      (Some(expr), true) => {
+        let mut out = Vec::new();
+        collect_sequence_call_of_expr(expr, &mut out);
+        out
+      }
+      _ => Vec::new(),
+    };
+    let previous = self.seq_slot.take();
+    if !call_li.is_empty() {
+      self.seq_slot = Some(SequenceSlot {
+        base,
+        call_li: call_li.clone(),
+        cursor: 0,
+      });
+    }
+    let filter = match &where_clause {
       Some(expr) => Some(self.lower_expr(expr, &scope)?.0),
       None => None,
     };
+    self.seq_slot = previous;
     self.plan.push_source(SourceRef {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
@@ -169,6 +317,14 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       returning_old_new: None,
       fk_li,
     })))?;
+    if !call_li.is_empty() {
+      self
+        .plan
+        .push_dml_sequence(node, DmlSequencePlan { base, call_li });
+    }
+    if let Some(limit) = rownum_limit {
+      self.plan.push_dml_rownum_limit(node, limit);
+    }
     Ok(SelectOut {
       plan: node,
       col_li: out_li,
@@ -196,11 +352,51 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let mut combined = target_scope;
     let offset = combined.width();
     combined.append(&source_scope, offset);
+    let oracle = is_oracle::<D>();
+    let call_li = if oracle {
+      let mut out = Vec::new();
+      collect_sequence_call_of_expr(&merge.on, &mut out);
+      for when in &merge.when_li {
+        if let Some(condition) = &when.condition {
+          collect_sequence_call_of_expr(condition, &mut out);
+        }
+        match &when.action {
+          MergeAction::Update {
+            set_li,
+            delete_where,
+          } => {
+            for assignment in set_li {
+              collect_sequence_call_of_expr(&assignment.value, &mut out);
+            }
+            if let Some(delete_where) = delete_where {
+              collect_sequence_call_of_expr(delete_where, &mut out);
+            }
+          }
+          MergeAction::Insert { value_li, .. } => {
+            out.extend(collect_sequence_call_li_of_exprs(value_li.iter()));
+          }
+          MergeAction::Delete | MergeAction::DoNothing => {}
+        }
+      }
+      out
+    } else {
+      Vec::new()
+    };
+    let previous = self.seq_slot.take();
+    if !call_li.is_empty() {
+      self.seq_slot = Some(SequenceSlot {
+        base: combined.width(),
+        call_li: call_li.clone(),
+        cursor: 0,
+      });
+    }
     let (on, _) = self.lower_expr(&merge.on, &combined)?;
     let when_start = self.plan.mark_merge_when();
+    let mut delete_expr_li = Vec::with_capacity(merge.when_li.len());
     for when in &merge.when_li {
-      self.bind_merge_when(&table, when, &combined, &source_scope)?;
+      delete_expr_li.push(self.bind_merge_when(&table, when, &combined)?);
     }
+    self.seq_slot = previous;
     let when_li = self.plan.merge_range_tail(when_start)?;
     let (returning_li, out_li) = self.bind_returning(&table, alias, &merge.returning_li)?;
     self.plan.push_source(SourceRef {
@@ -221,6 +417,22 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       returning_old_new: None,
       fk_li,
     })))?;
+    for (index, delete_where) in delete_expr_li.into_iter().enumerate() {
+      if let Some(expr) = delete_where {
+        let index =
+          u32::try_from(index).map_err(|_| Error::Internal("MERGE arm count exceeds u32"))?;
+        self.plan.push_merge_delete_where(node, index, expr);
+      }
+    }
+    if !call_li.is_empty() {
+      self.plan.push_dml_sequence(
+        node,
+        DmlSequencePlan {
+          base: combined.width(),
+          call_li,
+        },
+      );
+    }
     Ok(SelectOut {
       plan: node,
       col_li: out_li,
@@ -232,16 +444,19 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     table: &TableSnapshot,
     when: &MergeWhen,
     scope: &Scope,
-    source_scope: &Scope,
-  ) -> Result<()> {
+  ) -> Result<Option<ExprId>> {
     let condition = match &when.condition {
       Some(expr) => Some(self.lower_expr(expr, scope)?.0),
       None => None,
     };
+    let mut delete_where = None;
     let action = match &when.action {
       MergeAction::DoNothing => MergeActionPlan::Nothing,
       MergeAction::Delete => MergeActionPlan::Delete,
-      MergeAction::Update { set_li } => {
+      MergeAction::Update {
+        set_li,
+        delete_where: update_delete_where,
+      } => {
         let start = self.plan.mark_assignment();
         for assignment in set_li {
           let name = fold::<D>(&assignment.target);
@@ -253,6 +468,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             value,
           })?;
         }
+        if let Some(predicate) = update_delete_where {
+          // Evaluated on `updated target ++ source`, which is exactly the
+          // `combined` slot layout the executor rebuilds after the update.
+          delete_where = Some(self.lower_expr(predicate, scope)?.0);
+        }
         MergeActionPlan::Update {
           assignment_li: self.plan.assignment_range_tail(start)?,
         }
@@ -261,6 +481,17 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         column_li,
         value_li,
       } => {
+        let target_col_cnt = if column_li.is_empty() {
+          table.active_col_li().count()
+        } else {
+          column_li.len()
+        };
+        if value_li.len() != target_col_cnt {
+          return Err(Error::ColumnCount {
+            expected: target_col_cnt,
+            found: value_li.len(),
+          });
+        }
         let col_start = self.plan.mark_col_ref();
         if column_li.is_empty() {
           for col in table.active_col_li() {
@@ -276,10 +507,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         }
         let col_range = self.plan.col_range_tail(col_start)?;
         let value_start = self.plan.mark_expr_ref();
-        // `INSERT` values read the source row; the executor evaluates them
-        // against the source side even when the target row is absent.
+        // `INSERT` values read the source columns at their `combined` offset,
+        // the same layout `condition` uses and the executor rebuilds by padding
+        // an absent target with NULLs.
         for expr in value_li {
-          let (id, _) = self.lower_expr(expr, source_scope)?;
+          let (id, _) = self.lower_expr(expr, scope)?;
           self.plan.push_expr_ref(id)?;
         }
         MergeActionPlan::Insert {
@@ -295,7 +527,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       check: None,
       action,
     })?;
-    Ok(())
+    Ok(delete_where)
   }
 
   fn bind_returning(

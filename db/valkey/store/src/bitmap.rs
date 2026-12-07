@@ -124,6 +124,10 @@ pub enum BitFieldOffset {
 
 impl BitFieldOffset {
   /// Resolves the absolute bit offset of one operand.
+  ///
+  /// Both forms must keep the whole field inside the bitmap: the start plus
+  /// the width may not exceed the exclusive bit limit, and the `#` multiplier
+  /// may not overflow.
   pub(crate) fn bit_offset(self, width: u8) -> Result<u64> {
     let raw = match self {
       Self::Index(value) => value,
@@ -131,7 +135,8 @@ impl BitFieldOffset {
         .checked_mul(u64::from(width))
         .ok_or(Error::BitOffset)?,
     };
-    if raw >= BITMAP_MAX_BITS {
+    let end = raw.checked_add(u64::from(width)).ok_or(Error::BitOffset)?;
+    if end > BITMAP_MAX_BITS {
       return Err(Error::BitOffset);
     }
     Ok(raw)

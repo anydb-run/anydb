@@ -2,7 +2,7 @@
 
 mod support;
 
-use anydb_base::Tso;
+use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_engine_spi::IdleSessionSpi;
 use anydb_valkey_proto::RespVersion;
@@ -111,7 +111,7 @@ fn cdc_event_aborts_a_watched_transaction() {
   run(&server, &mut session, &["WATCH", "k"]);
   run(&server, &mut session, &["MULTI"]);
   run(&server, &mut session, &["PING"]);
-  server.on_watch_event(&key_event(b"k"));
+  server.on_watch_event(TenantId::new(0), &key_event(b"k"));
   let (out, _) = run(&server, &mut session, &["EXEC"]);
   assert_eq!(out, b"*-1\r\n");
 }
@@ -226,6 +226,42 @@ fn subscription_commands_are_rejected_inside_multi() {
   run(&server, &mut session, &["MULTI"]);
   let (out, _) = run(&server, &mut session, &["SUBSCRIBE", "a", "b"]);
   assert_eq!(out, b"-ERR SUBSCRIBE is not allowed in transactions\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert!(text(&out).starts_with("-EXECABORT"));
+}
+
+#[test]
+fn quit_inside_multi_closes_without_queueing() {
+  let server = ValkeyServer::default();
+  let mut session = session(38);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, control) = run(&server, &mut session, &["QUIT"]);
+  assert_eq!(out, b"+OK\r\n");
+  assert_eq!(control, SessionControl::Close);
+}
+
+#[test]
+fn reset_with_extra_arguments_marks_the_transaction_dirty() {
+  let server = ValkeyServer::default();
+  let mut session = session(39);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["RESET", "extra"]);
+  assert!(text(&out).contains("wrong number of arguments"));
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert!(text(&out).starts_with("-EXECABORT"));
+}
+
+#[test]
+fn acl_denied_queued_channel_uses_the_channel_error() {
+  let server = ValkeyServer::with_auth(auth(&["~allowed:*"]));
+  let mut session = session(40);
+  run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["PUBLISH", "denied:1", "x"]);
+  assert_eq!(
+    out,
+    b"-NOPERM this user has no permissions to access one of the channels used as arguments\r\n"
+  );
   let (out, _) = run(&server, &mut session, &["EXEC"]);
   assert!(text(&out).starts_with("-EXECABORT"));
 }

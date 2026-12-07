@@ -512,6 +512,7 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
       condition: None,
       using_filter: None,
       check: None,
+      delete_where: None,
       action: MergeActionSpec::Update {
         set_li: vec![(1, ScalarExpr::Col(3))],
       },
@@ -720,6 +721,7 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
         item(col("EMPNO")),
         item(col("LEVEL")),
         item(call("CONNECT_BY_ISCYCLE", Vec::new())),
+        item(call("CONNECT_BY_ISLEAF", Vec::new())),
       ],
       vec![table_from("CY")],
       Some(binary(
@@ -742,19 +744,19 @@ fn connect_by_detects_cycles_and_nocycle_marks_them() -> TestResult {
     let plan = bind(&table_li, &nocycle)?;
     let out = run_plan(&plan, vec![SqlType::Int8, SqlType::Int8], row_li).await?;
     let expected = vec![
+      // The cycle-closing child is not emitted; the parent row carries both
+      // `CONNECT_BY_ISCYCLE` and, because it had no non-cycle child,
+      // `CONNECT_BY_ISLEAF`.
       vec![
         OwnedDatum::Int8(1),
         OwnedDatum::Int8(1),
+        OwnedDatum::Bool(false),
         OwnedDatum::Bool(false),
       ],
       vec![
         OwnedDatum::Int8(2),
         OwnedDatum::Int8(2),
-        OwnedDatum::Bool(false),
-      ],
-      vec![
-        OwnedDatum::Int8(1),
-        OwnedDatum::Int8(3),
+        OwnedDatum::Bool(true),
         OwnedDatum::Bool(true),
       ],
     ];

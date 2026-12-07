@@ -307,6 +307,224 @@ fn invalid_type_offset_and_wrong_type_are_rejected() {
 }
 
 #[test]
+fn fields_must_fit_inside_the_bitmap_limit() {
+  let (store, ..) = store();
+  let last = BitFieldOffset::Index(BITMAP_MAX_BITS - 8);
+  let write_li = [set(unsigned(8), last, 0xAB, BitOverflow::Wrap)];
+  assert_eq!(
+    block_on(store.bit_field(b"edge", &write_li)).unwrap(),
+    vec![Some(0)]
+  );
+  let read_li = [get(unsigned(8), last)];
+  assert_eq!(
+    block_on(store.bit_field(b"edge", &read_li)).unwrap(),
+    vec![Some(0xAB)]
+  );
+  assert_eq!(
+    block_on(store.bit_field_ro(b"edge", &read_li)).unwrap(),
+    vec![Some(0xAB)]
+  );
+
+  let over_u8 = [get(unsigned(8), BitFieldOffset::Index(BITMAP_MAX_BITS - 7))];
+  assert!(matches!(
+    block_on(store.bit_field(b"edge", &over_u8)),
+    Err(Error::BitOffset)
+  ));
+  assert!(matches!(
+    block_on(store.bit_field_ro(b"edge", &over_u8)),
+    Err(Error::BitOffset)
+  ));
+  let write_over = [set(
+    unsigned(8),
+    BitFieldOffset::Index(BITMAP_MAX_BITS - 7),
+    1,
+    BitOverflow::Wrap,
+  )];
+  assert!(matches!(
+    block_on(store.bit_field(b"edge", &write_over)),
+    Err(Error::BitOffset)
+  ));
+
+  let over_i64 = [get(signed(64), BitFieldOffset::Index(BITMAP_MAX_BITS - 1))];
+  assert!(matches!(
+    block_on(store.bit_field(b"edge", &over_i64)),
+    Err(Error::BitOffset)
+  ));
+  assert!(matches!(
+    block_on(store.bit_field_ro(b"edge", &over_i64)),
+    Err(Error::BitOffset)
+  ));
+  let last_i64 = [get(signed(64), BitFieldOffset::Index(BITMAP_MAX_BITS - 64))];
+  assert_eq!(
+    block_on(store.bit_field(b"edge", &last_i64)).unwrap(),
+    vec![Some(0xAB)]
+  );
+
+  let hash_overflow = [get(unsigned(8), BitFieldOffset::Mul(u64::MAX))];
+  assert!(matches!(
+    block_on(store.bit_field(b"edge", &hash_overflow)),
+    Err(Error::BitOffset)
+  ));
+  assert!(matches!(
+    block_on(store.bit_field_ro(b"edge", &hash_overflow)),
+    Err(Error::BitOffset)
+  ));
+}
+
+#[test]
+fn set_saturates_negative_and_out_of_range_values() {
+  let (store, ..) = store();
+  let op_li = [
+    set(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Sat),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+    set(unsigned(8), BitFieldOffset::Index(0), 300, BitOverflow::Sat),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+    set(
+      signed(8),
+      BitFieldOffset::Index(8),
+      i64::MIN,
+      BitOverflow::Sat,
+    ),
+    get(signed(8), BitFieldOffset::Index(8)),
+    set(
+      signed(8),
+      BitFieldOffset::Index(8),
+      i64::MAX,
+      BitOverflow::Sat,
+    ),
+    get(signed(8), BitFieldOffset::Index(8)),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &op_li)).unwrap(),
+    vec![
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(255),
+      Some(0),
+      Some(-128),
+      Some(-128),
+      Some(127),
+    ]
+  );
+}
+
+#[test]
+fn set_wrap_and_fail_cover_negative_unsigned_values() {
+  let (store, ..) = store();
+  let wrap_li = [
+    set(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Wrap),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+    set(
+      signed(8),
+      BitFieldOffset::Index(8),
+      i64::MIN,
+      BitOverflow::Wrap,
+    ),
+    get(signed(8), BitFieldOffset::Index(8)),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &wrap_li)).unwrap(),
+    vec![Some(0), Some(255), Some(0), Some(0)]
+  );
+  let fail_li = [
+    set(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Fail),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &fail_li)).unwrap(),
+    vec![None, Some(255)]
+  );
+}
+
+#[test]
+fn increments_saturate_and_wrap_negative_results() {
+  let (store, ..) = store();
+  let sat_li = [
+    incr(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Sat),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+    set(
+      unsigned(8),
+      BitFieldOffset::Index(0),
+      250,
+      BitOverflow::Wrap,
+    ),
+    incr(unsigned(8), BitFieldOffset::Index(0), 10, BitOverflow::Sat),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &sat_li)).unwrap(),
+    vec![Some(0), Some(0), Some(0), Some(255), Some(255)]
+  );
+
+  let signed_sat = [
+    set(signed(8), BitFieldOffset::Index(8), -100, BitOverflow::Wrap),
+    incr(signed(8), BitFieldOffset::Index(8), -100, BitOverflow::Sat),
+    set(signed(8), BitFieldOffset::Index(8), 100, BitOverflow::Wrap),
+    incr(signed(8), BitFieldOffset::Index(8), 100, BitOverflow::Sat),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &signed_sat)).unwrap(),
+    vec![Some(0), Some(-128), Some(-128), Some(127)]
+  );
+}
+
+#[test]
+fn increments_wrap_and_fail_at_the_width_boundaries() {
+  let (store, ..) = store();
+  let wrap_li = [
+    incr(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Wrap),
+    incr(unsigned(8), BitFieldOffset::Index(0), 1, BitOverflow::Wrap),
+    set(signed(8), BitFieldOffset::Index(8), -128, BitOverflow::Wrap),
+    incr(signed(8), BitFieldOffset::Index(8), -1, BitOverflow::Wrap),
+    set(
+      signed(64),
+      BitFieldOffset::Index(16),
+      i64::MIN,
+      BitOverflow::Wrap,
+    ),
+    incr(signed(64), BitFieldOffset::Index(16), -1, BitOverflow::Wrap),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &wrap_li)).unwrap(),
+    vec![
+      Some(255),
+      Some(0),
+      Some(0),
+      Some(127),
+      Some(0),
+      Some(i64::MAX)
+    ]
+  );
+
+  let fail_li = [
+    incr(unsigned(8), BitFieldOffset::Index(0), -1, BitOverflow::Fail),
+    get(unsigned(8), BitFieldOffset::Index(0)),
+    incr(signed(8), BitFieldOffset::Index(8), 1, BitOverflow::Fail),
+    get(signed(8), BitFieldOffset::Index(8)),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &fail_li)).unwrap(),
+    vec![None, Some(0), None, Some(127)]
+  );
+
+  let sat_li = [
+    set(
+      signed(64),
+      BitFieldOffset::Index(16),
+      i64::MAX,
+      BitOverflow::Wrap,
+    ),
+    incr(signed(64), BitFieldOffset::Index(16), 1, BitOverflow::Sat),
+    incr(signed(64), BitFieldOffset::Index(16), 1, BitOverflow::Wrap),
+  ];
+  assert_eq!(
+    block_on(store.bit_field(b"k", &sat_li)).unwrap(),
+    vec![Some(i64::MAX), Some(i64::MAX), Some(i64::MIN)]
+  );
+}
+
+#[test]
 fn failed_write_still_grows_the_logical_length() {
   let (store, cluster, keyspace) = store();
   let op_li = [set(

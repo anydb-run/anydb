@@ -4,14 +4,15 @@ use anydb_base::{ColId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy}
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::ExprNode;
 use anydb_plan::{
-  BindContext, CatalogSnapshotView, IrBinder, MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, RoleContext, SchemaMeta, StmtKind, TableSnapshot,
+  BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, MergeActionPlan, OFFLINE_DB_ID,
+  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, RoleContext, SchemaMeta, StmtKind, TableSnapshot,
+  opt::{SplitterCtx, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
-  Assignment, BinaryOp, FromItem, Ident, InsertSource, InsertStmt, IrExpr, IrStmt, MergeAction,
-  MergeMatch, MergeSource, MergeStmt, MergeWhen, ObjectName, QueryStmt, SelectCore, SelectItem,
-  SetExpr, TableRef, UnaryOp,
+  Assignment, BinaryOp, DeleteStmt, FromItem, FuncCall, Ident, InsertSource, InsertStmt, IrExpr,
+  IrStmt, MergeAction, MergeMatch, MergeSource, MergeStmt, MergeWhen, NullOrder, ObjectName,
+  OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr, SortDir, TableRef, UnaryOp, UpdateStmt,
 };
 use hipstr::LocalHipStr;
 
@@ -79,6 +80,67 @@ fn qcol(qualifier: &str, name: &str) -> IrExpr {
 
 fn int(value: i128) -> IrExpr {
   IrExpr::Int(value)
+}
+
+fn binary(op: BinaryOp, left: IrExpr, right: IrExpr) -> IrExpr {
+  IrExpr::Binary {
+    op,
+    left: Box::new(left),
+    right: Box::new(right),
+  }
+}
+
+fn call(name: &str, arg_li: Vec<IrExpr>) -> IrExpr {
+  IrExpr::FuncCall(Box::new(FuncCall {
+    name: ObjectName::simple(name),
+    arg_li,
+    distinct: false,
+    filter: None,
+    order_by_li: Vec::new(),
+    over: None,
+  }))
+}
+
+fn table_from(name: &str) -> FromItem {
+  FromItem::Table {
+    name: ObjectName::simple(name),
+    alias: None,
+  }
+}
+
+fn query(
+  item_li: Vec<SelectItem>,
+  from_li: Vec<FromItem>,
+  where_clause: Option<IrExpr>,
+) -> QueryStmt {
+  QueryStmt {
+    with: None,
+    body: SetExpr::Select(Box::new(SelectCore {
+      distinct: false,
+      item_li,
+      from_li,
+      where_clause: where_clause.map(Box::new),
+      group_by_li: Vec::new(),
+      having: None,
+    })),
+    order_by_li: Vec::new(),
+    limit: None,
+    offset: None,
+    locking_li: Vec::new(),
+  }
+}
+
+/// Binds one statement against `table_li`.
+fn try_bind_stmt(table_li: &[TableSnapshot], stmt: &IrStmt) -> Result<PlanIr, PlanError> {
+  let schema_li = [schema()];
+  let view = CatalogSnapshotView::new(&[], &schema_li, table_li, &[], &[]);
+  let ctx =
+    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+  IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
+}
+
+fn bind_stmt(table_li: &[TableSnapshot], stmt: &IrStmt) -> PlanIr {
+  try_bind_stmt(table_li, stmt).expect("bind statement")
 }
 
 fn item(expr: IrExpr) -> SelectItem {
@@ -203,6 +265,7 @@ fn merge_insert_values_read_the_source_row_only() {
             target: Ident::new("VAL"),
             value: qcol("S", "VAL"),
           }],
+          delete_where: None,
         },
       },
       MergeWhen {
@@ -238,7 +301,10 @@ fn merge_insert_values_read_the_source_row_only() {
       other => panic!("unexpected insert value {other:?}"),
     }
   }
-  assert_eq!(slot_li, vec![0, 1]);
+  // Insert values share the `target ++ source` layout with `ON` and the
+  // `WHEN` conditions, so the source columns start after the two target
+  // columns instead of at zero.
+  assert_eq!(slot_li, vec![2, 3]);
 }
 
 #[test]
@@ -267,4 +333,279 @@ fn dual_select_uses_the_single_row_source() {
     .expect("bind DUAL select");
   assert!(plan.output_li().len() == 1);
   assert_eq!(plan.param_li().len(), 0);
+}
+
+#[test]
+fn merge_update_delete_where_is_one_post_update_side_entry() {
+  let table_li = [
+    table("TGT", 6, &[("ID", SqlType::Int8), ("VAL", SqlType::Int8)]),
+    table("SRC_T", 7, &[("ID", SqlType::Int8), ("VAL", SqlType::Int8)]),
+  ];
+  let merge = MergeStmt {
+    with: None,
+    target: TableRef {
+      name: ObjectName::simple("TGT"),
+      alias: Some(Ident::new("T")),
+    },
+    source: MergeSource::Table(TableRef {
+      name: ObjectName::simple("SRC_T"),
+      alias: Some(Ident::new("S")),
+    }),
+    on: binary(BinaryOp::Eq, qcol("T", "ID"), qcol("S", "ID")),
+    when_li: vec![MergeWhen {
+      match_kind: MergeMatch::Matched,
+      condition: None,
+      action: MergeAction::Update {
+        set_li: vec![Assignment {
+          target: Ident::new("VAL"),
+          value: qcol("S", "VAL"),
+        }],
+        delete_where: Some(Box::new(binary(BinaryOp::Eq, qcol("S", "VAL"), int(5)))),
+      },
+    }],
+    returning_li: Vec::new(),
+  };
+  let plan = bind_stmt(&table_li, &IrStmt::Merge(Box::new(merge)));
+  assert_eq!(plan.merge_when_li.len(), 1);
+  assert!(matches!(
+    plan.merge_when_li[0].action,
+    MergeActionPlan::Update { .. }
+  ));
+  let delete_where = plan
+    .merge_delete_where_of(plan.root(), 0)
+    .expect("post-update delete predicate");
+  // The predicate is bound against `target ++ source`, so `S.VAL` sits after
+  // the two target columns.
+  let Some(ExprNode::Binary { left, .. }) = plan.expr_node_li.get(delete_where.index()) else {
+    panic!("expected a comparison");
+  };
+  assert!(matches!(
+    plan.expr_node_li.get(left.index()),
+    Some(ExprNode::Column(3))
+  ));
+}
+
+#[test]
+fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
+  let table_li = [table(
+    "T",
+    8,
+    &[("ID", SqlType::Int8), ("MGR", SqlType::Int8)],
+  )];
+  let start = call(
+    "start_with",
+    vec![IrExpr::IsNull {
+      expr: Box::new(col("MGR")),
+      negated: false,
+    }],
+  );
+  let connect = call(
+    "connect_by",
+    vec![binary(
+      BinaryOp::Eq,
+      call("$oracle_prior$", vec![col("ID")]),
+      col("MGR"),
+    )],
+  );
+  let hierarchy = IrStmt::Select(Box::new(query(
+    vec![item(col("ID")), item(col("LEVEL"))],
+    vec![table_from("T")],
+    Some(binary(BinaryOp::And, start, connect)),
+  )));
+  let sequence = IrStmt::Select(Box::new(query(
+    vec![item(call(
+      "NEXTVAL",
+      vec![IrExpr::Text(LocalHipStr::from(String::from("SEQ")))],
+    ))],
+    vec![table_from("T")],
+    None,
+  )));
+  for stmt in [hierarchy, sequence] {
+    let plan = bind_stmt(&table_li, &stmt);
+    let split = TiKvPushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
+      .split(plan.root())
+      .expect("split");
+    assert!(
+      !split.has_tikv(),
+      "a hierarchy or sequence carrier must keep the plan on the host"
+    );
+  }
+}
+
+#[test]
+fn rownum_update_and_delete_record_their_row_limits() {
+  let table_li = [table("T", 9, &[("ID", SqlType::Int8)])];
+  let update = UpdateStmt {
+    with: None,
+    table: ObjectName::simple("T"),
+    alias: None,
+    set_li: vec![Assignment {
+      target: Ident::new("ID"),
+      value: int(9),
+    }],
+    from_li: Vec::new(),
+    where_clause: Some(Box::new(binary(BinaryOp::LtEq, col("ROWNUM"), int(2)))),
+    returning_li: Vec::new(),
+  };
+  let plan = bind_stmt(&table_li, &IrStmt::Update(Box::new(update)));
+  assert_eq!(plan.dml_rownum_limit_of(plan.root()), Some(2));
+
+  let delete = DeleteStmt {
+    with: None,
+    table: ObjectName::simple("T"),
+    alias: None,
+    using_li: Vec::new(),
+    where_clause: Some(Box::new(binary(BinaryOp::NotEq, col("ROWNUM"), int(3)))),
+    returning_li: Vec::new(),
+  };
+  let plan = bind_stmt(&table_li, &IrStmt::Delete(Box::new(delete)));
+  // `ROWNUM != 3` stops after two rows.
+  assert_eq!(plan.dml_rownum_limit_of(plan.root()), Some(2));
+}
+
+#[test]
+fn sequence_calls_in_update_set_bind_to_the_dml_sequence_table() {
+  let table_li = [table("T", 10, &[("ID", SqlType::Int8)])];
+  let update = UpdateStmt {
+    with: None,
+    table: ObjectName::simple("T"),
+    alias: None,
+    set_li: vec![Assignment {
+      target: Ident::new("ID"),
+      value: call(
+        "NEXTVAL",
+        vec![IrExpr::Text(LocalHipStr::from(String::from("SEQ")))],
+      ),
+    }],
+    from_li: Vec::new(),
+    where_clause: None,
+    returning_li: Vec::new(),
+  };
+  let plan = bind_stmt(&table_li, &IrStmt::Update(Box::new(update)));
+  let sequence = plan
+    .dml_sequence_of(plan.root())
+    .expect("DML sequence entry");
+  assert_eq!(sequence.base, 1);
+  assert_eq!(sequence.call_li.len(), 1);
+}
+
+#[test]
+fn order_siblings_without_connect_by_is_rejected() {
+  let table_li = [table("T", 11, &[("ID", SqlType::Int8)])];
+  let stmt = IrStmt::Select(Box::new(QueryStmt {
+    with: None,
+    body: SetExpr::Select(Box::new(SelectCore {
+      distinct: false,
+      item_li: vec![item(col("ID"))],
+      from_li: vec![table_from("T")],
+      where_clause: None,
+      group_by_li: Vec::new(),
+      having: None,
+    })),
+    order_by_li: vec![OrderByItem {
+      expr: call("$oracle_order_siblings$", Vec::new()),
+      direction: SortDir::Default,
+      null_order: NullOrder::Default,
+    }],
+    limit: None,
+    offset: None,
+    locking_li: Vec::new(),
+  }));
+  assert!(try_bind_stmt(&table_li, &stmt).is_err());
+}
+
+#[test]
+fn connect_by_pseudo_functions_reject_arguments() {
+  let table_li = [table(
+    "T",
+    12,
+    &[("ID", SqlType::Int8), ("MGR", SqlType::Int8)],
+  )];
+  let start = call(
+    "start_with",
+    vec![IrExpr::IsNull {
+      expr: Box::new(col("MGR")),
+      negated: false,
+    }],
+  );
+  let connect = call(
+    "connect_by",
+    vec![binary(
+      BinaryOp::Eq,
+      call("$oracle_prior$", vec![col("ID")]),
+      col("MGR"),
+    )],
+  );
+  let stmt = IrStmt::Select(Box::new(query(
+    vec![item(call("CONNECT_BY_ISLEAF", vec![int(1)]))],
+    vec![table_from("T")],
+    Some(binary(BinaryOp::And, start, connect)),
+  )));
+  assert!(try_bind_stmt(&table_li, &stmt).is_err());
+}
+
+#[test]
+fn merge_insert_value_count_must_match_the_target_columns() {
+  let table_li = [
+    table("TGT", 13, &[("ID", SqlType::Int8), ("VAL", SqlType::Int8)]),
+    table(
+      "SRC_T",
+      14,
+      &[("ID", SqlType::Int8), ("VAL", SqlType::Int8)],
+    ),
+  ];
+  let merge = MergeStmt {
+    with: None,
+    target: TableRef {
+      name: ObjectName::simple("TGT"),
+      alias: Some(Ident::new("T")),
+    },
+    source: MergeSource::Table(TableRef {
+      name: ObjectName::simple("SRC_T"),
+      alias: Some(Ident::new("S")),
+    }),
+    on: binary(BinaryOp::Eq, qcol("T", "ID"), qcol("S", "ID")),
+    when_li: vec![MergeWhen {
+      match_kind: MergeMatch::NotMatchedByTarget,
+      condition: None,
+      action: MergeAction::Insert {
+        column_li: vec![Ident::new("ID"), Ident::new("VAL")],
+        value_li: vec![qcol("S", "ID")],
+      },
+    }],
+    returning_li: Vec::new(),
+  };
+  assert!(try_bind_stmt(&table_li, &IrStmt::Merge(Box::new(merge))).is_err());
+}
+
+#[test]
+fn insert_values_sequence_rows_use_one_carrier_per_row() {
+  let table_li = [table("TGT", 15, &[("ID", SqlType::Int8)])];
+  let nextval = || {
+    call(
+      "NEXTVAL",
+      vec![IrExpr::Text(LocalHipStr::from(String::from("SEQ")))],
+    )
+  };
+  let insert = InsertStmt {
+    with: None,
+    table: ObjectName::simple("TGT"),
+    alias: None,
+    column_li: vec![Ident::new("ID")],
+    source: InsertSource::RowList(vec![vec![nextval()], vec![nextval()]]),
+    on_conflict: None,
+    returning_li: Vec::new(),
+  };
+  let plan = bind_stmt(&table_li, &IrStmt::Insert(Box::new(insert)));
+  assert_eq!(plan.sequence_li.len(), 2);
+  assert!(
+    plan
+      .node_li
+      .iter()
+      .any(|node| matches!(node, anydb_plan::PlanNode::SetOp { .. }))
+  );
+  let Some(anydb_plan::PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    panic!("expected an insert root");
+  };
+  assert!(insert.source_plan.is_some());
 }

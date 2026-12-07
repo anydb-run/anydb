@@ -34,6 +34,8 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi> {
   pub cte_state: CteStateMap,
   /// Spill and statistics settings.
   pub spill: SpillCfg,
+  /// Session sequence state shared across statements and subplans.
+  pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
 }
 
 /// Builds one storage-backed or DML leaf.
@@ -115,6 +117,8 @@ pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> 
   spill_work_mem: usize,
   /// Shared DAG runtime counter sink.
   dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Session sequence state shared across statements and subplans.
+  sequence_state: Option<Rc<RefCell<SequenceState>>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }

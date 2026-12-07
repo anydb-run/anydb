@@ -18,7 +18,11 @@ use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, RespVersion, put_pong};
 use getrandom::fill as fill_random;
-use hio::{Either, select, sync::AbortToken, time::timeout};
+use hio::{
+  Either, select,
+  sync::{AbortToken, Notify},
+  time::timeout,
+};
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -204,7 +208,7 @@ impl ValkeyServer {
       default_tenant: None,
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
-      mesh_in: Rc::new(PubSubInbox::new()),
+      mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       node_id: 0,
       conn_id: Cell::new(0),
@@ -431,6 +435,24 @@ impl ValkeyServer {
       deep_delay_ms: 0,
     }))
   }
+
+  /// Flushes every push frame queued for one subscribed connection.
+  ///
+  /// Returns `false` when the reply or the outbox encoding failed, so the
+  /// caller closes the connection instead of dropping the frame silently.
+  async fn flush_push(&self, conn: &mut ValkeyConn) -> bool {
+    let mut out = LocalBufMut::new();
+    if self.take_push(&mut conn.session, &mut out).is_err() {
+      return false;
+    }
+    if out.is_empty() {
+      return true;
+    }
+    let write = conn.wire.write_reply(&mut out).await;
+    let reply_byte = conn.wire.take_tx_byte();
+    conn.session.add_usage(reply_byte, 0, 0, 0);
+    write.is_ok()
+  }
 }
 
 /// Driver hook that releases the connection slot of a parked socket.
@@ -491,6 +513,13 @@ impl ProtocolServerSpi for ValkeyServer {
         self.close_conn(conn).await;
         return RunOutcome::Closed;
       }
+      // The flush is unconditional because the connection that drained the
+      // mesh inbox may have unsubscribed between the wake and this boundary;
+      // its drain still has to deliver to every local subscriber.
+      if !self.flush_push(&mut conn).await {
+        self.close_conn(conn).await;
+        return RunOutcome::Closed;
+      }
       let clean = conn.is_clean_idle();
       if handled && clean && idle_park_delay.is_zero() {
         return self.park_conn(conn, abort);
@@ -506,6 +535,19 @@ impl ProtocolServerSpi for ValkeyServer {
             }
             Either::Right(result) => result,
           },
+        }
+      } else if conn.session.subscribed {
+        // A subscribed connection is never a clean idle one, so a publish that
+        // targets it has to interrupt the read instead of waiting for the next
+        // command, otherwise the push would sit in the outbox forever.
+        let wake = self.await_push(&conn.session);
+        match select(abort.aborted(), select(conn.wire.read_command(), wake)).await {
+          Either::Left(()) => {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+          Either::Right(Either::Left(result)) => result,
+          Either::Right(Either::Right(())) => continue,
         }
       } else {
         match select(abort.aborted(), conn.wire.read_command()).await {

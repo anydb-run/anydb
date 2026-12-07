@@ -89,7 +89,11 @@ impl ValkeyServer {
       .map(|raw| CmdArg::Borrowed(raw.as_slice()))
       .collect();
     let list = CmdArgList::from_arg_li(cmd_arg_li);
-    session.pubsub.attach(&self.pubsub, session.client_id);
+    let tenant_id = session.tenant_id();
+    session
+      .pubsub
+      .attach(&self.pubsub, session.client_id, tenant_id);
+    session.subscribed = session.pubsub.has_any();
     session.txn.attach_store(&self.watch);
     self.pump_mesh();
     let version = session.version;
@@ -127,9 +131,14 @@ impl ValkeyServer {
         core,
         list: &list,
       };
-      return self
+      let control = self
         .execute_in_multi(session, parsed, arg_li, out, abort)
-        .await;
+        .await?;
+      // A queued `PUBLISH` replayed by `EXEC` can feed this very session when
+      // it is subscribed in RESP3, so the push frames flush before the reply.
+      let version = session.version;
+      session.pubsub.drain(version, out)?;
+      return Ok(control);
     }
     if name.eq_ignore_ascii_case(b"MULTI") {
       if list.len() != 1 {
@@ -206,6 +215,12 @@ impl ValkeyServer {
     abort: &AbortToken,
   ) -> Result<SessionControl> {
     let name = parsed.name;
+    if name.eq_ignore_ascii_case(b"QUIT") {
+      // `QUIT` closes at once even when a transaction is open, so it never
+      // reaches the queue and never replays as an unknown command.
+      put_ok(out)?;
+      return Ok(SessionControl::Close);
+    }
     if name.eq_ignore_ascii_case(b"EXEC") {
       if parsed.list.len() != 1 {
         put_arity_error(out, name)?;
@@ -229,6 +244,11 @@ impl ValkeyServer {
       return Ok(SessionControl::Continue);
     }
     if name.eq_ignore_ascii_case(b"RESET") {
+      if parsed.list.len() != 1 {
+        session.txn.dirty = true;
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
       return self.cmd_reset(session, out);
     }
     self.cmd_queue(session, parsed, arg_li, out)
@@ -262,7 +282,10 @@ impl ValkeyServer {
     let control = match core {
       Ok(CoreCmd::Hello(arg)) => self.cmd_hello(session, arg, out, abort).await?,
       Ok(CoreCmd::Ping(arg)) => {
-        if session.subscribed {
+        if session.subscribed && session.version == RespVersion::Resp2 {
+          // The RESP2 subscribed dialect carries PING as a two-element array;
+          // RESP3 keeps the regular reply and uses push frames only for
+          // messages, so it must never turn PING into an out-of-band push.
           put_push_len(out, session.version, 2)?;
           put_bulk(out, Some(b"pong"))?;
           put_bulk(out, Some(arg.msg.unwrap_or(&[])))?;
@@ -315,6 +338,10 @@ impl ValkeyServer {
     let Some(name) = list.name() else {
       return Ok(SessionControl::Continue);
     };
+    if name.eq_ignore_ascii_case(b"QUIT") {
+      put_ok(out)?;
+      return Ok(SessionControl::Close);
+    }
     let core = list.parse_core();
     let sub = sub_of(name, core.as_ref().ok(), &list);
     match access(session, name, sub, core.as_ref().ok()) {
@@ -483,7 +510,15 @@ impl ValkeyServer {
         return Ok(false);
       }
     };
+    let old_tenant = session.tenant_id();
+    let new_tenant = lookup.auth.identity.tenant_id;
     session.authenticate(lookup);
+    if old_tenant != new_tenant {
+      // A subscription belongs to the identity that created it, so a login that
+      // lands in another tenant starts with an empty pub/sub state.
+      session.pubsub.detach_all();
+      session.subscribed = false;
+    }
     session.lease = Some(lease);
     Ok(true)
   }

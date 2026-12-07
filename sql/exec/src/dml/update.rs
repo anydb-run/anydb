@@ -139,6 +139,8 @@ pub struct UpdateExec {
   check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
   touched: HashSet<Vec<u8>>,
+  /// `ROWNUM` cap on the scanned rows, applied before any row is written.
+  row_limit: Option<u64>,
   done: bool,
 }
 
@@ -165,8 +167,15 @@ impl UpdateExec {
       check: None,
       probe_li,
       touched: HashSet::default(),
+      row_limit: None,
       done: false,
     })
+  }
+
+  /// Limits the statement to the first `limit` scanned rows (`ROWNUM`).
+  pub const fn with_row_limit(mut self, limit: u64) -> Self {
+    self.row_limit = Some(limit);
+    self
   }
 
   /// Attaches the assignments as `(row slot, expression)` pairs.
@@ -199,7 +208,10 @@ impl UpdateExec {
     let full = self.store.full_projection();
     // Snapshot the source rows before mutating so `UPDATE t SET pk = pk + 1`
     // cannot revisit rows it already rewrote.
-    let input_row_li = collect_all_async(&mut self.input, ctx).await?;
+    let mut input_row_li = collect_all_async(&mut self.input, ctx).await?;
+    if let Some(limit) = self.row_limit {
+      input_row_li.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
     let mut out = Vec::new();
     for old_row in input_row_li {
       ctx.checkpoint().await?;
@@ -336,6 +348,8 @@ pub struct DeleteExec {
   input: Box<PhysExec>,
   cfg: Box<DeleteCfg>,
   returning: Option<Box<ReturningSpec>>,
+  /// `ROWNUM` cap on the scanned rows, applied before any row is deleted.
+  row_limit: Option<u64>,
   done: bool,
 }
 
@@ -354,8 +368,15 @@ impl DeleteExec {
       input,
       cfg: Box::new(cfg),
       returning: None,
+      row_limit: None,
       done: false,
     }
+  }
+
+  /// Limits the statement to the first `limit` scanned rows (`ROWNUM`).
+  pub const fn with_row_limit(mut self, limit: u64) -> Self {
+    self.row_limit = Some(limit);
+    self
   }
 
   /// Attaches a `RETURNING` projection.
@@ -374,7 +395,10 @@ impl DeleteExec {
     self.done = true;
     ensure_writable(&self.store)?;
     let full = self.store.full_projection();
-    let row_li = collect_all_async(&mut self.input, ctx).await?;
+    let mut row_li = collect_all_async(&mut self.input, ctx).await?;
+    if let Some(limit) = self.row_limit {
+      row_li.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
     let mut out = Vec::new();
     for old_row in row_li {
       ctx.checkpoint().await?;
@@ -465,6 +489,7 @@ type PickedAction = (
   Option<Predicate>,
   Option<Predicate>,
   Option<Predicate>,
+  Option<Predicate>,
 );
 
 /// One bound `MERGE` `WHEN` clause.
@@ -478,6 +503,11 @@ pub struct MergeWhen {
   pub using_filter: Option<Predicate>,
   /// Row-security `WITH CHECK` over the rewritten target row.
   pub check: Option<Predicate>,
+  /// Oracle post-update `DELETE WHERE` predicate over `updated target ++ source`.
+  ///
+  /// The row is deleted only when the predicate is `TRUE`; `FALSE` and `NULL`
+  /// both keep the update.
+  pub delete_where: Option<Predicate>,
   /// Action taken when the clause is selected.
   pub action: MergeActionSpec,
 }
@@ -515,6 +545,8 @@ struct MergeRow<'a> {
   using_filter: Option<&'a Predicate>,
   check: Option<&'a Predicate>,
   condition: Option<&'a Predicate>,
+  /// Post-update `DELETE WHERE` predicate of an Oracle `MERGE`.
+  delete_where: Option<&'a Predicate>,
 }
 
 /// PG 19 `MERGE` executor.
