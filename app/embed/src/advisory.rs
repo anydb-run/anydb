@@ -570,30 +570,3 @@ fn lock_id_of(key: AdvisoryKey) -> (AdvisoryKind, u64) {
     ),
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn big_and_pair_key_spaces_do_not_collide() {
-    let raw = 0x0000_0001_0000_0002_u64;
-    let big = lock_id_of(AdvisoryKey::Big(raw as i64));
-    let pair = lock_id_of(AdvisoryKey::Pair(1, 2));
-    assert_eq!(big, (AdvisoryKind::Big, raw));
-    assert_eq!(pair, (AdvisoryKind::Pair, raw));
-    assert_ne!(big, pair);
-  }
-
-  #[test]
-  fn identical_raw_values_stay_in_their_own_space() {
-    assert_ne!(
-      lock_id_of(AdvisoryKey::Big(-1)),
-      lock_id_of(AdvisoryKey::Pair(-1, -1))
-    );
-    assert_ne!(
-      lock_id_of(AdvisoryKey::Big(0)),
-      lock_id_of(AdvisoryKey::Pair(0, 0))
-    );
-  }
-}

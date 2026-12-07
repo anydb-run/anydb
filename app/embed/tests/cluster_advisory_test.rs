@@ -142,6 +142,32 @@ fn big_and_pair_key_spaces_do_not_collide_end_to_end() -> TestResult {
       );
       exec(&mut probe, "SELECT pg_advisory_unlock(1, 2)").await?;
       exec(&mut holder, "SELECT pg_advisory_unlock(4294967298)").await?;
+
+      // Identical 64-bit encodings in opposite key spaces stay independent even
+      // when every bit is set or clear.
+      exec(&mut holder, "SELECT pg_advisory_lock(-1)").await?;
+      assert_eq!(
+        query_text(&mut probe, "SELECT pg_try_advisory_lock(-1, -1)").await?,
+        "t"
+      );
+      assert_eq!(
+        query_text(&mut probe, "SELECT pg_try_advisory_lock(-1)").await?,
+        "f"
+      );
+      exec(&mut probe, "SELECT pg_advisory_unlock(-1, -1)").await?;
+      exec(&mut holder, "SELECT pg_advisory_unlock(-1)").await?;
+
+      exec(&mut holder, "SELECT pg_advisory_lock(0)").await?;
+      assert_eq!(
+        query_text(&mut probe, "SELECT pg_try_advisory_lock(0, 0)").await?,
+        "t"
+      );
+      assert_eq!(
+        query_text(&mut probe, "SELECT pg_try_advisory_lock(0)").await?,
+        "f"
+      );
+      exec(&mut probe, "SELECT pg_advisory_unlock(0, 0)").await?;
+      exec(&mut holder, "SELECT pg_advisory_unlock(0)").await?;
       assert_eq!(engine.advisory.held_cnt(), 0);
       Ok::<(), Box<dyn error::Error>>(())
     }))
