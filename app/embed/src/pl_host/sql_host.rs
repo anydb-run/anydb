@@ -1,0 +1,146 @@
+//! `PlSqlHost` implementation backing the PL/pgSQL virtual machine.
+
+use super::*;
+
+impl PlSqlHost for PlSessionHost {
+  type Plan = u32;
+
+  fn prepare(&mut self, sql: &str) -> PlResult<Self::Plan> {
+    if let Some(&id) = self.plan_cache.get(sql) {
+      return Ok(id);
+    }
+    let plan = bind_sql(&self.catalog, self.bind_ctx.clone(), self.role_ctx, sql)
+      .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?;
+    let id = u32::try_from(self.plan_li.len()).unwrap_or(u32::MAX);
+    self.plan_li.push(plan);
+    self.plan_cache.insert(sql.to_owned(), id);
+    Ok(id)
+  }
+
+  fn execute(&mut self, plan_id: Self::Plan, param_li: &[OwnedDatum]) -> PlResult<SqlOutcome> {
+    let Some(plan) = self.plan_li.get(plan_id as usize).cloned() else {
+      return Err(PlError::raise("XX000", "unknown PL/pgSQL prepared plan"));
+    };
+    let plan_ref = PlanIr::as_ref(&plan);
+    let mut slot = SlotValue {
+      param_li: param_li.to_vec(),
+      ..SlotValue::default()
+    };
+    slot.subquery_li = self.eval_subquery_li(&plan_ref, &slot)?;
+    let col_li: Vec<ColumnDesc> = plan
+      .output_li()
+      .iter()
+      .map(|out| ColumnDesc {
+        name: plan
+          .name_li()
+          .get(out.name_id as usize)
+          .map_or_else(String::new, |n| n.as_str().to_owned()),
+        type_oid: OidMap::oid(out.sql_type).get(),
+      })
+      .collect();
+    let (tag, row_li) = self.eval_node(&plan_ref, plan.root(), &slot)?;
+    if plan.stmt_kind() == StmtKind::Select && !col_li.is_empty() {
+      Ok(SqlOutcome::result(col_li, row_li))
+    } else if !row_li.is_empty() && !col_li.is_empty() {
+      Ok(SqlOutcome {
+        tag,
+        column_li: col_li,
+        row_li,
+      })
+    } else {
+      Ok(SqlOutcome::tagged(tag))
+    }
+  }
+
+  fn eval_expr(&mut self, sql: &str, param_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
+    let wrapped = format!("SELECT ({sql})");
+    let outcome = self.execute_sql(&wrapped, param_li)?;
+    Ok(
+      outcome
+        .row_li
+        .first()
+        .and_then(|row| row.first())
+        .cloned()
+        .unwrap_or(OwnedDatum::Null),
+    )
+  }
+
+  fn push_savepoint(&mut self) -> PlResult<()> {
+    self.savepoint_li.push(self.undo_li.len());
+    Ok(())
+  }
+
+  fn release_savepoint(&mut self) -> PlResult<()> {
+    let _ = self.savepoint_li.pop();
+    Ok(())
+  }
+
+  fn rollback_savepoint(&mut self) -> PlResult<()> {
+    let target_len = self.savepoint_li.pop().unwrap_or(0);
+    while self.undo_li.len() > target_len {
+      let Some(op) = self.undo_li.pop() else {
+        break;
+      };
+      match op {
+        PlUndo::Insert { table, index } => {
+          if let Some(tbl) = self.table_map.get_mut(&table)
+            && index < tbl.row_li.len()
+          {
+            tbl.row_li.remove(index);
+          }
+        }
+        PlUndo::Update {
+          table,
+          index,
+          old_row,
+        } => {
+          if let Some(tbl) = self.table_map.get_mut(&table)
+            && index < tbl.row_li.len()
+          {
+            tbl.row_li[index] = old_row;
+          }
+        }
+        PlUndo::Delete {
+          table,
+          index,
+          old_row,
+        } => {
+          if let Some(tbl) = self.table_map.get_mut(&table) {
+            let pos = index.min(tbl.row_li.len());
+            tbl.row_li.insert(pos, old_row);
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+
+  fn savepoint_depth(&self) -> u32 {
+    u32::try_from(self.savepoint_li.len()).unwrap_or(u32::MAX)
+  }
+
+  fn commit(&mut self) -> PlResult<()> {
+    self.txn_commit = true;
+    self.txn_rollback = false;
+    self.savepoint_li.clear();
+    self.undo_li.clear();
+    Ok(())
+  }
+
+  fn rollback_txn(&mut self) -> PlResult<()> {
+    self.txn_rollback = true;
+    self.txn_commit = false;
+    while !self.savepoint_li.is_empty() {
+      self.rollback_savepoint()?;
+    }
+    self.savepoint_li.push(0);
+    self.rollback_savepoint()?;
+    Ok(())
+  }
+
+  fn notice(&mut self, notice: &Notice<'_>) {
+    self
+      .notice_li
+      .push((notice.level, notice.message.to_owned()));
+  }
+}

@@ -1,0 +1,275 @@
+//! Constraint, aggregate and literal helpers for host evaluation.
+
+use super::*;
+
+/// Checks whether `candidate` violates an active PK/unique constraint or plain unique index.
+pub(crate) fn has_unique_conflict(
+  meta: &TableMeta,
+  row_li: &[DataRow],
+  candidate: &[OwnedDatum],
+) -> bool {
+  for constraint in &meta.constraint_li {
+    if !constraint.conenforced
+      || !matches!(
+        constraint.kind,
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique
+      )
+    {
+      continue;
+    }
+    if let Some(idx_li) = resolve_col_idx_li(meta, &constraint.col_li)
+      && tuple_conflict(&idx_li, false, row_li, candidate)
+    {
+      return true;
+    }
+  }
+  for index in &meta.index_li {
+    if !index.unique
+      || !index.state.is_public()
+      || index.key_col_li.is_empty()
+      || index.expr_raw.is_some()
+      || index.pred_raw.is_some()
+    {
+      continue;
+    }
+    if let Some(idx_li) = resolve_col_idx_li(meta, &index.key_col_li)
+      && tuple_conflict(&idx_li, index.nulls_not_distinct, row_li, candidate)
+    {
+      return true;
+    }
+  }
+  false
+}
+
+pub(crate) fn resolve_col_idx_li(meta: &TableMeta, col_li: &[ColId]) -> Option<Vec<usize>> {
+  let mut idx_li = Vec::with_capacity(col_li.len());
+  for cid in col_li {
+    let idx = meta
+      .column_li
+      .iter()
+      .position(|c| !c.dropped && c.col_id == *cid)?;
+    idx_li.push(idx);
+  }
+  (!idx_li.is_empty()).then_some(idx_li)
+}
+
+pub(crate) fn tuple_conflict(
+  idx_li: &[usize],
+  nulls_not_distinct: bool,
+  row_li: &[DataRow],
+  candidate: &[OwnedDatum],
+) -> bool {
+  if !nulls_not_distinct
+    && idx_li
+      .iter()
+      .any(|&idx| candidate.get(idx).is_none_or(OwnedDatum::is_null))
+  {
+    return false;
+  }
+  row_li.iter().any(|existing| {
+    idx_li.iter().all(|&idx| {
+      existing.get(idx) == candidate.get(idx)
+        && (nulls_not_distinct || candidate.get(idx).is_some_and(|d| !d.is_null()))
+    })
+  })
+}
+
+pub(crate) fn slot_with_agg(
+  slot: &SlotValue,
+  group_cnt: usize,
+  ref_li: &[u32],
+  row: &[OwnedDatum],
+) -> SlotValue {
+  let mut row_slot = slot.clone();
+  for (offset, &agg_idx) in ref_li.iter().enumerate() {
+    let idx = agg_idx as usize;
+    if row_slot.agg_li.len() <= idx {
+      row_slot.agg_li.resize(idx + 1, OwnedDatum::Null);
+    }
+    row_slot.agg_li[idx] = row
+      .get(group_cnt.saturating_add(offset))
+      .cloned()
+      .unwrap_or(OwnedDatum::Null);
+  }
+  row_slot
+}
+
+pub(crate) fn agg_having_ok(
+  plan: &PlanRef<'_>,
+  having: Option<ExprId>,
+  ref_li: &[u32],
+  group_cnt: usize,
+  row: &[OwnedDatum],
+  slot: &SlotValue,
+) -> PlResult<bool> {
+  let Some(pred) = having else {
+    return Ok(true);
+  };
+  let row_slot = slot_with_agg(slot, group_cnt, ref_li, row);
+  predicate_holds(plan, pred, row, &row_slot).map_err(pl_host_error)
+}
+
+pub(crate) fn group_key_eq(left: &[OwnedDatum], right: &[OwnedDatum]) -> bool {
+  left.len() == right.len()
+    && left
+      .iter()
+      .zip(right)
+      .all(|(l, r)| cmp_datum(l, r) == Ordering::Equal)
+}
+
+pub(crate) fn eval_agg_item_li(
+  plan: &PlanRef<'_>,
+  ref_slice: &[u32],
+  row_li: &[DataRow],
+  slot: &SlotValue,
+) -> PlResult<Vec<OwnedDatum>> {
+  let mut out_row = Vec::with_capacity(ref_slice.len());
+  for &agg_idx in ref_slice {
+    let item = plan
+      .agg_item_li
+      .get(agg_idx as usize)
+      .ok_or_else(|| PlError::raise("XX000", "aggregate item invalid"))?;
+    let val = match item.func {
+      AggFunc::Count => {
+        let cnt = match item.arg {
+          None => row_li.len() as i64,
+          Some(expr) => row_li
+            .iter()
+            .filter(|r| {
+              eval_expr(plan, expr, r, slot)
+                .ok()
+                .is_some_and(|d| !d.is_null())
+            })
+            .count() as i64,
+        };
+        OwnedDatum::Int8(cnt)
+      }
+      AggFunc::Sum => {
+        let mut sum = 0_i64;
+        let mut any = false;
+        if let Some(expr) = item.arg {
+          for r in row_li {
+            if let Ok(d) = eval_expr(plan, expr, r, slot)
+              && let Some(n) = datum_to_i64(&d)
+            {
+              sum = sum.saturating_add(n);
+              any = true;
+            }
+          }
+        }
+        if any {
+          OwnedDatum::Int8(sum)
+        } else {
+          OwnedDatum::Null
+        }
+      }
+      AggFunc::Min | AggFunc::Max => {
+        let mut best: Option<OwnedDatum> = None;
+        if let Some(expr) = item.arg {
+          for r in row_li {
+            if let Ok(d) = eval_expr(plan, expr, r, slot)
+              && !d.is_null()
+            {
+              best = match best {
+                None => Some(d),
+                Some(cur) => {
+                  let ord = cmp_datum(&d, &cur);
+                  let better = if item.func == AggFunc::Min {
+                    ord == Ordering::Less
+                  } else {
+                    ord == Ordering::Greater
+                  };
+                  Some(if better { d } else { cur })
+                }
+              };
+            }
+          }
+        }
+        best.unwrap_or(OwnedDatum::Null)
+      }
+      _ => OwnedDatum::Null,
+    };
+    out_row.push(val);
+  }
+  Ok(out_row)
+}
+
+pub(crate) fn datum_to_i64(datum: &OwnedDatum) -> Option<i64> {
+  match datum {
+    OwnedDatum::Int2(v) => Some(i64::from(*v)),
+    OwnedDatum::Int4(v) => Some(i64::from(*v)),
+    OwnedDatum::Int8(v) => Some(*v),
+    _ => None,
+  }
+}
+
+/// Renders a row image as a single typed `SELECT ...` projection (`WITH new AS (...)`).
+/// Whether `text` contains `word` as a whole identifier, case-insensitively.
+pub(crate) fn word_in_text(text: &str, word: &str) -> bool {
+  if word.is_empty() {
+    return false;
+  }
+  let text = text.to_ascii_lowercase();
+  let bytes = text.as_bytes();
+  let mut start = 0;
+  while let Some(pos) = text.get(start..).and_then(|tail| tail.find(word)) {
+    let idx = start + pos;
+    let end = idx + word.len();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let before = idx == 0 || !ident(bytes.get(idx - 1).copied().unwrap_or(b' '));
+    let after = end == bytes.len() || !ident(bytes.get(end).copied().unwrap_or(b' '));
+    if before && after {
+      return true;
+    }
+    start = idx + 1;
+  }
+  false
+}
+
+pub(crate) fn select_row_sql(meta: &TableMeta, img: &RowImage) -> String {
+  let mut part_li = Vec::new();
+  for (idx, col) in meta.column_li.iter().enumerate() {
+    if col.dropped {
+      continue;
+    }
+    let val = img.val_li.get(idx).unwrap_or(&OwnedDatum::Null);
+    let lit = datum_sql_literal(val, col.pg_type);
+    part_li.push(format!("{lit} AS \"{}\"", col.name.replace('"', "\"\"")));
+  }
+  if part_li.is_empty() {
+    String::from("SELECT 1")
+  } else {
+    format!("SELECT {}", part_li.join(", "))
+  }
+}
+
+/// Formats an [`OwnedDatum`] into a SQL literal with an explicit type annotation.
+pub(crate) fn datum_sql_literal(datum: &OwnedDatum, ty: SqlType) -> String {
+  let ty_name = sql_type_keyword(ty);
+  match datum {
+    OwnedDatum::Null => format!("NULL::{ty_name}"),
+    OwnedDatum::Bool(true) => String::from("TRUE"),
+    OwnedDatum::Bool(false) => String::from("FALSE"),
+    OwnedDatum::Int2(v) => v.to_string(),
+    OwnedDatum::Int4(v) => v.to_string(),
+    OwnedDatum::Int8(v) => v.to_string(),
+    OwnedDatum::Float4(v) => format!("{v}::float4"),
+    OwnedDatum::Float8(v) => format!("{v}::float8"),
+    OwnedDatum::Text(v) => format!("'{}'", v.replace('\'', "''")),
+    OwnedDatum::Numeric(n) => n.to_string(),
+    other => format!("'{}'::{ty_name}", format!("{other:?}").replace('\'', "''")),
+  }
+}
+
+const fn sql_type_keyword(ty: SqlType) -> &'static str {
+  match ty {
+    SqlType::Bool => "bool",
+    SqlType::Int2 => "int2",
+    SqlType::Int4 => "int4",
+    SqlType::Int8 => "int8",
+    SqlType::Float4 => "float4",
+    SqlType::Float8 => "float8",
+    SqlType::Numeric => "numeric",
+    _ => "text",
+  }
+}

@@ -1,0 +1,312 @@
+//! Engine construction and core runtime plumbing.
+
+use super::*;
+
+impl EngineCtx {
+  /// Builds a mock-backed engine context.
+  ///
+  /// # Errors
+  ///
+  /// Returns a keyspace or auto-increment configuration failure.
+  pub fn new_mock(cfg: &AnyDbConfig) -> Result<Self> {
+    let cluster = MockCluster::new();
+    let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
+    let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
+    let auto_id = Rc::new(AutoIdCache::TiKv(
+      BoundedAutoIdCache::new(
+        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    ));
+    let sys_id = Rc::new(
+      SysIdAllocator::new(
+        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
+    let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
+    let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
+    let (plugin_reg, plugin_host) = init_plugin_set();
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), 1));
+    Ok(Self {
+      node_id: 1,
+      core_id: Cell::new(0),
+      catalog,
+      auto_id,
+      sys_id,
+      exec,
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster,
+      real_client: None,
+      real_transport: None,
+      copr_client: None,
+      real_pd: None,
+      keyspace,
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
+      region_cache: LocalRegionCache::new(1024),
+      tso,
+      table_store: RefCell::new(HashMap::default()),
+      metric: Rc::new(RuntimeMetric::new()),
+      usage_sink: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(1),
+      dir_dirty: Cell::new(false),
+      gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
+    })
+  }
+
+  /// Builds an engine over a real PD/TiKV cluster.
+  ///
+  /// Connects across all configured `pd_endpoint_li` until one responds,
+  /// discovers every live store in the cluster, and installs `.with_store_li`
+  /// on [`TiKvClient`] so range GC and multi-region routing cover the cluster.
+  ///
+  /// # Errors
+  ///
+  /// Returns the PD connection, keyspace resolution, store discovery, catalog
+  /// or auto-increment configuration failure.
+  pub async fn new_real(cfg: &AnyDbConfig) -> Result<Self> {
+    if cfg.pd_endpoint_li.is_empty() {
+      return Err(Error::Config(String::from(
+        "pd_endpoint_li must not be empty",
+      )));
+    }
+    let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
+      .await
+      .map_err(Error::Kv)?;
+    let compression = KvCompressionCfg {
+      mode: match cfg.grpc_compression.mode {
+        GrpcCompression::None => KvCompressionMode::None,
+        GrpcCompression::Gzip => KvCompressionMode::Gzip {
+          level: cfg.grpc_compression.gzip_level,
+          min_byte: cfg.grpc_compression.compress_min_byte,
+        },
+      },
+      max_decode_byte: cfg.grpc_compression.max_decode_byte,
+      accept_encoding: cfg.grpc_compression.accept_encoding,
+    };
+    let scope = match cfg.keyspace_id {
+      Some(id) => RootScope::Id(id),
+      None => RootScope::named(&cfg.keyspace)
+        .map_err(|err| Error::Config(format!("invalid keyspace: {err}")))?,
+    };
+    let keyspace = resolve_keyspace(&pd, &scope, cfg.auto_create_keyspace)
+      .await
+      .map_err(Error::Kv)?;
+    let pd = Rc::new(pd);
+    let transport = connect_transport(Rc::clone(&pd), compression)
+      .await
+      .map_err(Error::Kv)?;
+    // The embedded engine uses one resolved keyspace for both control-plane
+    // metadata and user data, so it occupies the system slot.
+    transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
+    let client = transport.client_for(keyspace.clone());
+    let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
+    let auto_id = Rc::new(AutoIdCache::TiKv(
+      BoundedAutoIdCache::new(
+        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    ));
+    let sys_id = Rc::new(
+      SysIdAllocator::new(
+        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
+        cfg.autoid,
+      )
+      .map_err(Error::AutoId)?,
+    );
+    let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
+    let cluster = MockCluster::new();
+    let tso = EmbedTso::Real(transport.clone());
+    let (plugin_reg, plugin_host) = init_plugin_set();
+    let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
+    let ctx = Self {
+      node_id,
+      core_id: Cell::new(0),
+      catalog,
+      auto_id,
+      sys_id,
+      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster,
+      real_client: Some(client),
+      real_transport: Some(transport),
+      copr_client: Some(copr_client),
+      real_pd: Some(Rc::clone(&pd)),
+      keyspace,
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
+      region_cache: LocalRegionCache::new(1024),
+      tso,
+      table_store: RefCell::new(HashMap::default()),
+      metric: Rc::new(RuntimeMetric::new()),
+      usage_sink: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(1),
+      dir_dirty: Cell::new(false),
+      gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
+    };
+    let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
+    Ok(ctx)
+  }
+
+  /// Creates a fresh mock context sharing `cluster`.
+  ///
+  /// Used to open an independent catalog cache for another logical core while
+  /// keeping one deterministic storage backend.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog or auto-increment configuration failure.
+  pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
+    let (plugin_reg, plugin_host) = init_plugin_set();
+    // Each cloned context models an independent compute node sharing the
+    // same storage cluster, so it must carry its own node identity.
+    let node_id = unique_node_id();
+    let catalog = Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?);
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
+    Ok(Self {
+      node_id,
+      core_id: Cell::new(0),
+      catalog,
+      auto_id: Rc::new(AutoIdCache::TiKv(
+        BoundedAutoIdCache::new(
+          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
+          cfg.autoid,
+        )
+        .map_err(Error::AutoId)?,
+      )),
+      sys_id: Rc::new(
+        SysIdAllocator::new(
+          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
+          cfg.autoid,
+        )
+        .map_err(Error::AutoId)?,
+      ),
+      exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
+      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      cluster: self.cluster.clone(),
+      real_client: self.real_client.clone(),
+      real_transport: self.real_transport.clone(),
+      copr_client: self.copr_client.clone(),
+      real_pd: self.real_pd.clone(),
+      keyspace: self.keyspace.clone(),
+      default_tenant_timeout: cfg.default_tenant_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.enable_rc_check_ts,
+      region_cache: LocalRegionCache::new(1024),
+      tso: self.tso.clone(),
+      table_store: RefCell::new(HashMap::default()),
+      metric: Rc::clone(&self.metric),
+      usage_sink: RefCell::new(None),
+      inv_tx: RefCell::new(None),
+      catalog_epoch: Cell::new(self.catalog_epoch.get()),
+      dir_dirty: Cell::new(true),
+      gc_queue: RefCell::new(GcQueue::new()),
+      ddl_exec: RefCell::new(None),
+      usage_committed: RefCell::new(BTreeMap::new()),
+      tier2: Tier2State::new(),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      pid_route_core_cnt: Cell::new(0),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      next_sub_id: Cell::new(0),
+      plugin_reg,
+      plugin_host,
+      tenant_plane_li: RefCell::new(Vec::new()),
+    })
+  }
+
+  /// Replaces the core's plugin configuration from a Rust [`PluginSet`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if an auto-installed plugin fails initialization.
+  pub fn apply_plugin_set(&self, set: &PluginSet) -> Result<()> {
+    let mut fresh = PluginRegistry::new();
+    set
+      .populate(&mut fresh)
+      .map_err(|err| Error::Config(err.message.to_string()))?;
+    *self.plugin_reg.borrow_mut() = fresh;
+    self.plugin_host.configure_from_set(set);
+    Ok(())
+  }
+
+  /// Current active KV backend (`TiKV` when connected to a real cluster, else mock).
+  #[must_use]
+  pub fn kv_backend(&self) -> KvBackend {
+    match &self.real_client {
+      Some(client) => KvBackend::TiKv(client.clone()),
+      None => mock_backend(&self.cluster, &self.keyspace),
+    }
+  }
+
+  /// Opens one independent system transaction on this core's storage.
+  ///
+  /// Used for auxiliary work such as GIN index maintenance that must become
+  /// durable after the user transaction commits without joining it. The
+  /// auxiliary transaction inherits the caller's statement budget so index
+  /// maintenance cannot outlive the user-visible deadline.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin failure.
+  pub async fn begin_aux_txn(&self, budget: TimeoutBudget) -> Result<SqlTxn> {
+    let cfg = SqlTxnCfg::new().with_budget(budget);
+    let txn = match &self.real_client {
+      Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
+      None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,
+    };
+    Ok(txn)
+  }
+
+  /// Queue of dropped physical ranges awaiting safe-point destruction.
+  #[inline]
+  pub const fn gc_queue(&self) -> &RefCell<GcQueue> {
+    &self.gc_queue
+  }
+}
