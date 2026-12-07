@@ -1237,11 +1237,13 @@ dependencies = [
  "anydb_base",
  "anydb_cdc",
  "anydb_fory",
+ "anydb_kv",
  "anydb_net",
  "anydb_valkey_store",
  "hio",
  "hio_mesh",
  "hio_sync",
+ "ihash",
  "thiserror 2.0.21",
 ]
 

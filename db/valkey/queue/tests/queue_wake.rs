@@ -1,6 +1,7 @@
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, Tso};
 use anydb_valkey_queue::{
-  QueueWake, Waiter, WakeInbox, chunk_key, decode_chunk, encode_chunk, queue_seq_key, watch_cfg,
+  QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk, decode_i64,
+  encode_chunk, encode_i64, queue_seq_key, watch_cfg,
 };
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 use hio_sync::AbortSource;
@@ -15,6 +16,27 @@ fn chunk_round_trips_multiple_rows() {
 #[test]
 fn corrupt_chunk_is_rejected() {
   assert!(decode_chunk(b"not-a-frame").is_err());
+}
+
+#[test]
+fn oversized_declared_count_is_rejected_before_allocating() {
+  let body = 1_000_u32.to_be_bytes();
+  let raw = anydb_fory::Frame::pack_adaptive(&body).unwrap();
+  assert!(decode_chunk(&raw).is_err());
+}
+
+#[test]
+fn signed_sequence_encoding_is_order_preserving() {
+  let value_li = [i64::MIN, -1_000, -1, 0, 1, 1_000, i64::MAX];
+  let mut prev = encode_i64(value_li[0]);
+  for value in &value_li[1..] {
+    let raw = encode_i64(*value);
+    assert!(prev < raw);
+    prev = raw;
+  }
+  for value in value_li {
+    assert_eq!(decode_i64(&encode_i64(value)), Some(value));
+  }
 }
 
 #[test]
@@ -58,10 +80,11 @@ fn keys_and_watch_cfg_target_valkey() {
     DatabaseId::new(2),
     3,
     SubTag::Data,
-    &(-1_i64).to_be_bytes(),
+    &encode_i64(-1),
   );
   assert_eq!(key, keyspace.pack(&logical));
   assert_eq!(watch_cfg(Tso::ZERO).engine(), Some(EngineKind::Valkey));
+  assert_eq!(blocking_watch_kind(), anydb_cdc::WatchKind::BlockingList);
   let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
   assert_eq!(seq.seq_id(), 9);
 }
