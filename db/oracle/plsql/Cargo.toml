@@ -22,3 +22,6 @@ anydb_sql_ir.workspace = true
 anydb_sql_vm.workspace = true
 anydb_trigger.workspace = true
 thiserror = "2.0.21"
+
+[dev-dependencies]
+hipstr.workspace = true

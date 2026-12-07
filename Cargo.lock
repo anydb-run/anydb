@@ -675,6 +675,7 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_sql_vm",
  "anydb_trigger",
+ "hipstr",
  "thiserror 2.0.21",
 ]
 
