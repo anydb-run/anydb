@@ -2,7 +2,10 @@
 
 use std::error;
 
-use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome, tier2::Tier2State};
+use anydb::{
+  AnyDbConfig, AnyDbInstance, QueryOutcome,
+  tier2::{PartitionRoot, Tier2State},
+};
 use anydb_pg_binder::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
 use anydb_pg_server::notify::Notification;
 use anydb_trigger::{Event as TriggerEvent, Timing as TriggerTiming};
@@ -545,9 +548,16 @@ fn partition_invalidation_drops_affected_scheme() -> TestResult {
   let state = Tier2State::new();
   let tenant_id = TenantId::new(1);
   let db_id = DatabaseId::new(2);
+  let root = PartitionRoot {
+    tenant_id,
+    db_id,
+    table: "parts",
+    root_table_id: 10,
+    root_phys_table_id: 1_000,
+  };
   for _ in 0..2 {
     state
-      .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+      .create_hash_partition(root, 2)
       .map_err(|err| format!("partition scheme: {err}"))?;
     assert!(state.is_partitioned(tenant_id, db_id, "parts"));
     assert_eq!(
@@ -558,16 +568,16 @@ fn partition_invalidation_drops_affected_scheme() -> TestResult {
     assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
   }
   state
-    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
   assert_eq!(state.invalidate_partition_db(tenant_id, db_id), 1);
   assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
   state
-    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
   assert_eq!(state.invalidate_partition_tenant(tenant_id), 1);
   state
-    .create_hash_partition(tenant_id, db_id, "parts", 10, 1_000, 2)
+    .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
   assert_eq!(state.clear_partition(), 1);
   assert!(!state.is_partitioned(tenant_id, db_id, "parts"));

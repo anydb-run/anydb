@@ -10,6 +10,8 @@ use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+/// One decoded result row: one optional encoded cell per column.
+type EncodedRow = Vec<Option<Vec<u8>>>;
 
 fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
@@ -27,7 +29,7 @@ async fn new_session() -> Result<EmbedSqlSession, Box<dyn error::Error>> {
 async fn run_row_li(
   session: &mut EmbedSqlSession,
   sql: &str,
-) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
+) -> Result<Vec<EncodedRow>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -59,7 +61,7 @@ async fn exec_ok(session: &mut EmbedSqlSession, sql: &str) -> Result<(), Box<dyn
   Ok(())
 }
 
-fn text_li(row_li: &[Vec<Option<Vec<u8>>>]) -> Vec<String> {
+fn text_li(row_li: &[EncodedRow]) -> Vec<String> {
   row_li
     .iter()
     .filter_map(|row| row.first().and_then(|cell| cell.as_deref()))

@@ -68,20 +68,23 @@ use super::{
 use crate::{
   catalog_store,
   engine::{
-    CreateTableSpec, DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PublicationEntry, SequenceEntry,
-    SubscriptionEntry, ViewEntry,
+    CreateRoleSpec, CreateTableSpec, DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PublicationEntry,
+    SequenceEntry, SubscriptionEntry, TableExt, TableRef, ViewEntry,
   },
   partition_host::EmbedPartitionHost,
   plugin_host::{CFuncLoadReq, PersistedCFunc, PersistedExtension},
   repl_sub::spawn_subscription,
   sql::EmbedTable,
   tier2::{
-    GinDocAllocator, GinEntrySnapshot, GinSpec, GinWriteCtx, HnswEntrySnapshot, SigArgTy,
-    TriggerSpec, build_trigger_spec, sql_routine_from_source_in,
+    GinDocAllocator, GinEntrySnapshot, GinSpec, GinWriteCtx, HnswBuiltReq, HnswEntrySnapshot,
+    PartitionChild, PartitionRoot, SigArgTy, TriggerSpec, build_trigger_spec,
+    sql_routine_from_source_in,
   },
 };
 
 const SCAN_LIMIT: u32 = u32::MAX;
+/// Encoded `(start, end)` key range of one index scope.
+type KeyPair = (Vec<u8>, Vec<u8>);
 /// Schema names created with every database.
 const SYSTEM_SCHEMA_NAME_LI: [&str; 2] = ["pg_catalog", "information_schema"];
 /// Backoff between two schema-barrier probes of a detaching partition.
@@ -238,6 +241,23 @@ fn check_schema_name(name: &str) -> PgResult<()> {
   Ok(())
 }
 
+/// Borrowed statement context shared by one DDL execution.
+#[derive(Clone, Copy)]
+struct DdlCtx<'a, 'ast> {
+  /// Engine catalog and runtime state.
+  engine: &'a EngineCtx,
+  /// Authenticated session identity.
+  auth: &'a SessionIdentity,
+  /// Parsed statement arena.
+  arena: &'a AstArena<'ast>,
+  /// Original SQL text.
+  sql: &'a str,
+  /// Effective search path.
+  search_li: &'a [String],
+  /// Statement timeout budget.
+  budget: TimeoutBudget,
+}
+
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
 /// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL
@@ -278,6 +298,14 @@ pub(crate) async fn try_exec_ddl(
     let arena = &parsed.arena;
     let budget = bridge.map_or_else(TimeoutBudget::empty, |ctx| ctx.budget);
     let search_li = super::util::effective_search_path(bridge.map(|ctx| ctx.guc));
+    let ctx = DdlCtx {
+      engine,
+      auth,
+      arena,
+      sql,
+      search_li: &search_li,
+      budget,
+    };
     // Keep a handle for the fence refresh even though the DDL arms move `txn`.
     let fence_txn = txn.clone();
     // Descriptor versions this transaction planned against, captured before the
@@ -335,19 +363,27 @@ pub(crate) async fn try_exec_ddl(
           };
           let name = node_list_name(arena, def.name)?;
           pinned(|| {
-            engine.create_role_budget(auth.tenant_id, auth.db_id, &name, scope, None, budget)
+            engine.create_role_budget(
+              CreateRoleSpec {
+                tenant_id: auth.tenant_id,
+                db_id: auth.db_id,
+                name: &name,
+                scope,
+                scram_verifier: None,
+              },
+              budget,
+            )
           })
           .await
           .map_err(store_diag)?;
           Some(String::from("CREATE ROLE"))
         }
         CreateObject::Table(def) => {
-          pinned(|| exec_create_table(engine, auth, arena, def, sql, &search_li, budget)).await?;
+          pinned(|| exec_create_table(&ctx, def)).await?;
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          pinned(|| exec_create_index(engine, auth, txn, arena, (def, &search_li), sql, budget))
-            .await?;
+          pinned(|| exec_create_index(&ctx, txn, def)).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {
@@ -467,11 +503,11 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE SEQUENCE"))
         }
         CreateObject::Policy(def) => {
-          pinned(|| exec_create_policy(engine, auth, arena, def, sql, &search_li, budget)).await?;
+          pinned(|| exec_create_policy(&ctx, def)).await?;
           Some(String::from("CREATE POLICY"))
         }
         CreateObject::Trigger(def) => {
-          pinned(|| exec_create_trigger(engine, auth, arena, def, sql, &search_li, budget)).await?;
+          pinned(|| exec_create_trigger(&ctx, def)).await?;
           Some(String::from("CREATE TRIGGER"))
         }
         CreateObject::Publication(def) => {
@@ -600,9 +636,7 @@ pub(crate) async fn try_exec_ddl(
         }
         // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
         // binds native V1 `.so` symbols; PL/pgSQL falls through.
-        CreateObject::Function(def) => {
-          pinned(|| exec_create_function(engine, auth, arena, def, sql, &search_li, budget)).await?
-        }
+        CreateObject::Function(def) => pinned(|| exec_create_function(&ctx, def)).await?,
         CreateObject::Extension(def) => {
           Box::pin(exec_create_extension(ExtCreateArgs {
             engine,
@@ -630,11 +664,11 @@ pub(crate) async fn try_exec_ddl(
       },
       Stmt::Alter(alter) => match &alter.object {
         AlterObject::Table(tbl) => {
-          pinned(|| exec_alter_table(engine, auth, arena, tbl, sql, &search_li, budget)).await?;
+          pinned(|| exec_alter_table(&ctx, tbl)).await?;
           Some(String::from("ALTER TABLE"))
         }
         AlterObject::Type(tbl) => {
-          pinned(|| exec_alter_type(engine, auth, arena, tbl, sql, &search_li, budget)).await?;
+          pinned(|| exec_alter_type(&ctx, tbl)).await?;
           Some(String::from("ALTER TYPE"))
         }
         AlterObject::Schema(def) => {
@@ -823,7 +857,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("ALTER EXTENSION"))
         }
         AlterObject::Sequence(def) => {
-          pinned(|| exec_alter_sequence(engine, auth, arena, def, sql, &search_li, budget)).await?;
+          pinned(|| exec_alter_sequence(&ctx, def)).await?;
           Some(String::from("ALTER SEQUENCE"))
         }
         AlterObject::Tenant(_) => Some(String::from("ALTER TENANT")),
@@ -835,7 +869,7 @@ pub(crate) async fn try_exec_ddl(
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else {
-          exec_drop(engine, auth, arena, drop, sql, &search_li, budget).await?;
+          exec_drop(&ctx, drop).await?;
         }
         let tag = match drop.kind {
           DropKind::Tenant => "DROP TENANT",
@@ -865,7 +899,7 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from(tag))
       }
       Stmt::Truncate(trunc) => {
-        pinned(|| exec_truncate(engine, auth, txn, arena, trunc, &search_li, budget)).await?;
+        pinned(|| exec_truncate(&ctx, txn, trunc)).await?;
         Some(String::from("TRUNCATE TABLE"))
       }
       Stmt::RefreshMaterializedView(refresh) => {
@@ -1066,15 +1100,15 @@ async fn exec_create_enum(
 }
 
 #[inline(never)]
-async fn exec_alter_type(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  tbl: &anydb_parser::AlterTable,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_alter_type(ctx: &DdlCtx<'_, '_>, tbl: &anydb_parser::AlterTable) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let parts = node_list_parts(arena, tbl.name);
   let (schema_id, type_name) =
     resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
@@ -1397,14 +1431,18 @@ async fn drop_schema(
 
 #[inline(never)]
 async fn drop_enum_type(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  ctx: &DdlCtx<'_, '_>,
   parts: &[String],
-  search_li: &[String],
   name: &str,
   stmt: &anydb_parser::DropStmt,
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    search_li,
+    budget,
+    ..
+  } = *ctx;
   let resolved = resolve_object_schema(engine, auth, parts, search_li, |schema_id, name| {
     engine
       .dir
@@ -1555,15 +1593,15 @@ fn value_anchor(text: &str) -> Option<(String, bool)> {
     .map(|anchor| (anchor, after))
 }
 
-async fn exec_create_table(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  def: &TableDef,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let raw_slice = def.span.slice(sql);
   // Check if this is a partition child declaration: `CREATE TABLE child PARTITION OF parent ...`.
   if let Some((child_name, parent_name, bound_str)) = parse_partition_of(raw_slice) {
@@ -1689,8 +1727,10 @@ async fn exec_create_table(
         temporary: def.temporary,
         unlogged: def.unlogged,
       },
-      parsed.identity_col,
-      &parsed.fk_li,
+      TableExt {
+        identity_col: parsed.identity_col,
+        fk_li: &parsed.fk_li,
+      },
       budget,
     )
     .await
@@ -1807,11 +1847,13 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
     engine
       .tier2
       .create_partition_scheme(
-        auth.tenant_id,
-        auth.db_id,
-        table_name,
-        meta.table_id.get(),
-        meta.phys_table_id,
+        PartitionRoot {
+          tenant_id: auth.tenant_id,
+          db_id: auth.db_id,
+          table: table_name,
+          root_table_id: meta.table_id.get(),
+          root_phys_table_id: meta.phys_table_id,
+        },
         key_col_li,
         PartitionStrategy::Hash { modulus: part_cnt },
       )
@@ -1822,15 +1864,21 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
       engine
         .tier2
         .attach_partition(
-          auth.tenant_id,
-          auth.db_id,
-          table_name,
-          child_name,
-          child_meta.table_id.get(),
-          child_meta.phys_table_id,
-          PartBound::Hash {
-            modulus: part_cnt,
-            remainder: rem,
+          PartitionRoot {
+            tenant_id: auth.tenant_id,
+            db_id: auth.db_id,
+            table: table_name,
+            root_table_id: meta.table_id.get(),
+            root_phys_table_id: meta.phys_table_id,
+          },
+          PartitionChild {
+            name: child_name,
+            table_id: child_meta.table_id.get(),
+            phys_table_id: child_meta.phys_table_id,
+            bound: PartBound::Hash {
+              modulus: part_cnt,
+              remainder: rem,
+            },
           },
         )
         .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
@@ -1848,11 +1896,13 @@ async fn register_partition_scheme(args: RegisterPartitionArgs<'_>) -> PgResult<
     engine
       .tier2
       .create_partition_scheme(
-        auth.tenant_id,
-        auth.db_id,
-        table_name,
-        meta.table_id.get(),
-        meta.phys_table_id,
+        PartitionRoot {
+          tenant_id: auth.tenant_id,
+          db_id: auth.db_id,
+          table: table_name,
+          root_table_id: meta.table_id.get(),
+          root_phys_table_id: meta.phys_table_id,
+        },
         key_col_li,
         strategy,
       )
@@ -1892,8 +1942,10 @@ async fn create_table_from_parent(
         temporary: false,
         unlogged: false,
       },
-      None,
-      &[],
+      TableExt {
+        identity_col: None,
+        fk_li: &[],
+      },
       budget,
     )
     .await
@@ -1938,13 +1990,19 @@ async fn create_partition_child(
   engine
     .tier2
     .attach_partition(
-      auth.tenant_id,
-      auth.db_id,
-      parent_name,
-      child_name.to_owned(),
-      child_meta.table_id.get(),
-      child_meta.phys_table_id,
-      bound,
+      PartitionRoot {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        table: parent_name,
+        root_table_id: parent_meta.table_id.get(),
+        root_phys_table_id: parent_meta.phys_table_id,
+      },
+      PartitionChild {
+        name: child_name.to_owned(),
+        table_id: child_meta.table_id.get(),
+        phys_table_id: child_meta.phys_table_id,
+        bound,
+      },
     )
     .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   engine
@@ -1974,15 +2032,18 @@ async fn create_partition_child(
 }
 
 async fn exec_create_index(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  ctx: &DdlCtx<'_, '_>,
   txn: Option<Rc<Mutex<SqlTxn>>>,
-  arena: &AstArena<'_>,
-  def: (&anydb_parser::IndexDef, &[String]),
-  sql: &str,
-  budget: TimeoutBudget,
+  def: &anydb_parser::IndexDef,
 ) -> PgResult<()> {
-  let (def, search_li) = def;
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let table_parts = node_list_parts(arena, def.table);
   let (schema_id, table_name) =
     resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
@@ -2307,14 +2368,7 @@ async fn exec_create_index(
         .tier2
         .hnsw_snapshot_li_for_table(table_meta.table_id.get());
       engine
-        .persist_table_index_ext(
-          auth.tenant_id,
-          auth.db_id,
-          &table_meta,
-          &gin_li,
-          &hnsw_li,
-          budget,
-        )
+        .persist_table_index_ext(&table_meta, &gin_li, &hnsw_li, budget)
         .await
         .map_err(store_diag)?;
       register_gin_index(
@@ -2420,24 +2474,17 @@ async fn exec_create_index(
         .tier2
         .gin_snapshot_li_for_table(table_meta.table_id.get());
       engine
-        .persist_table_index_ext(
-          auth.tenant_id,
-          auth.db_id,
-          &table_meta,
-          &gin_li,
-          &hnsw_li,
-          budget,
-        )
+        .persist_table_index_ext(&table_meta, &gin_li, &hnsw_li, budget)
         .await
         .map_err(store_diag)?;
-      engine.tier2.register_hnsw_built(
-        table_meta.table_id.get(),
-        new_index.index_id.get(),
+      engine.tier2.register_hnsw_built(HnswBuiltReq {
+        table_id: table_meta.table_id.get(),
+        index_id: new_index.index_id.get(),
         col_id,
-        hnsw_metric,
-        index_name.clone(),
-        hnsw,
-      );
+        metric: hnsw_metric,
+        index_name: index_name.clone(),
+        index: hnsw,
+      });
     } else if !use_ddl_executor
       && !new_index.key_col_li.is_empty()
       && new_index.expr_raw.is_none()
@@ -2489,14 +2536,7 @@ async fn exec_create_index(
       .tier2
       .hnsw_snapshot_li_for_table(table_meta.table_id.get());
     engine
-      .persist_table_index_ext(
-        auth.tenant_id,
-        auth.db_id,
-        &table_meta,
-        &gin_li,
-        &hnsw_li,
-        budget,
-      )
+      .persist_table_index_ext(&table_meta, &gin_li, &hnsw_li, budget)
       .await
       .map_err(store_diag)?;
     register_gin_index(
@@ -2525,24 +2565,17 @@ async fn exec_create_index(
       .tier2
       .gin_snapshot_li_for_table(table_meta.table_id.get());
     engine
-      .persist_table_index_ext(
-        auth.tenant_id,
-        auth.db_id,
-        &table_meta,
-        &gin_li,
-        &hnsw_li,
-        budget,
-      )
+      .persist_table_index_ext(&table_meta, &gin_li, &hnsw_li, budget)
       .await
       .map_err(store_diag)?;
-    engine.tier2.register_hnsw_built(
-      table_meta.table_id.get(),
-      new_index.index_id.get(),
+    engine.tier2.register_hnsw_built(HnswBuiltReq {
+      table_id: table_meta.table_id.get(),
+      index_id: new_index.index_id.get(),
       col_id,
-      hnsw_metric,
-      index_name.clone(),
-      hnsw,
-    );
+      metric: hnsw_metric,
+      index_name: index_name.clone(),
+      index: hnsw,
+    });
   }
 
   if use_ddl_executor && !is_only_part {
@@ -2862,8 +2895,10 @@ async fn exec_create_view(args: CreateViewArgs<'_>) -> PgResult<()> {
           temporary: false,
           unlogged: false,
         },
-        None,
-        &[],
+        TableExt {
+          identity_col: None,
+          fk_li: &[],
+        },
         budget,
       )
       .await
@@ -3039,15 +3074,15 @@ async fn exec_refresh_matview(
   Ok(())
 }
 
-async fn exec_create_policy(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  def: &anydb_parser::PolicyDef,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_create_policy(ctx: &DdlCtx<'_, '_>, def: &anydb_parser::PolicyDef) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let table_parts = node_list_parts(arena, def.table);
   let (schema_id, table_name) =
     resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
@@ -3147,10 +3182,12 @@ async fn exec_create_policy(
   };
   catalog_store::persist_policy_row(
     &engine.catalog,
-    auth.tenant_id,
-    auth.db_id,
-    schema_id,
-    pid,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id,
+      object_id: pid,
+    },
     &policy_meta,
     &pol,
     budget,
@@ -3180,15 +3217,15 @@ async fn exec_create_policy(
   Ok(())
 }
 
-async fn exec_create_trigger(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  def: &anydb_parser::TriggerDef,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_create_trigger(ctx: &DdlCtx<'_, '_>, def: &anydb_parser::TriggerDef) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let name = node_list_name(arena, def.name)?;
   let table_parts = node_list_parts(arena, def.table);
   let (table_schema, table) =
@@ -3297,10 +3334,12 @@ async fn exec_create_trigger(
   };
   catalog_store::persist_trigger_row(
     &engine.catalog,
-    auth.tenant_id,
-    auth.db_id,
-    table_schema,
-    trig_id,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id: table_schema,
+      object_id: trig_id,
+    },
     table_id,
     &meta,
     budget,
@@ -3365,15 +3404,15 @@ fn parse_trigger_transition(sql: &str) -> (Option<String>, Option<String>) {
   (old_alias, new_alias)
 }
 
-async fn exec_alter_table(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  tbl: &anydb_parser::AlterTable,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &anydb_parser::AlterTable) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let table_parts = node_list_parts(arena, tbl.name);
   let (schema_id, table_name) =
     resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
@@ -4140,10 +4179,12 @@ async fn alter_table_rename(
   if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
     engine
       .persist_table_with_part(
-        auth.tenant_id,
-        auth.db_id,
-        *parent_schema,
-        parent_name,
+        TableRef {
+          tenant_id: auth.tenant_id,
+          db_id: auth.db_id,
+          schema_id: *parent_schema,
+          name: parent_name,
+        },
         Some(snapshot),
         budget,
       )
@@ -4206,10 +4247,12 @@ async fn alter_table_set_schema(
   };
   engine
     .move_table_persisted(
-      auth.tenant_id,
-      auth.db_id,
-      src_schema,
-      table_name,
+      TableRef {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        schema_id: src_schema,
+        name: table_name,
+      },
       dst_schema,
       budget,
     )
@@ -4225,15 +4268,15 @@ async fn alter_table_set_schema(
 }
 
 /// Applies `ALTER SEQUENCE` options and persists the updated counter row.
-async fn exec_alter_sequence(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  def: &anydb_parser::AlterTable,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &anydb_parser::AlterTable) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let parts = node_list_parts(arena, def.name);
   let (schema_id, name) =
     resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
@@ -4646,15 +4689,15 @@ async fn exec_drop_role(
   Ok(())
 }
 
-async fn exec_drop(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  drop: &anydb_parser::DropStmt,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn exec_drop(ctx: &DdlCtx<'_, '_>, drop: &anydb_parser::DropStmt) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let part_li: Vec<Vec<String>> = arena
     .list_slice(drop.name_li)
     .iter()
@@ -4893,7 +4936,7 @@ async fn exec_drop(
           .collect();
         if range_li.is_empty() {
           engine
-            .persist_table_index_ext(auth.tenant_id, auth.db_id, &meta, &gin_li, &hnsw_li, budget)
+            .persist_table_index_ext(&meta, &gin_li, &hnsw_li, budget)
             .await
             .map_err(store_diag)?;
         } else {
@@ -5038,7 +5081,7 @@ async fn exec_drop(
     }
     DropKind::Type | DropKind::Domain => {
       for (parts, name) in part_li.iter().zip(&name_li) {
-        drop_enum_type(engine, auth, parts, search_li, name, drop, budget).await?;
+        drop_enum_type(ctx, parts, name, drop).await?;
       }
     }
     DropKind::Publication => {
@@ -5279,14 +5322,18 @@ async fn exec_drop(
 }
 
 async fn exec_truncate(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
+  ctx: &DdlCtx<'_, '_>,
   txn: Option<Rc<Mutex<SqlTxn>>>,
-  arena: &AstArena<'_>,
   trunc: &anydb_parser::TruncateStmt,
-  search_li: &[String],
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    search_li,
+    budget,
+    ..
+  } = *ctx;
   let Some(txn_rc) = txn else {
     return Err(internal("transaction missing for TRUNCATE"));
   };
@@ -6130,11 +6177,7 @@ fn physical_index_id_li(engine: &EngineCtx, meta: &TableMeta) -> Vec<i64> {
 }
 
 /// Encoded key range of one dropped secondary index.
-fn index_gc_range(
-  phys_table_id: i64,
-  scope_id: Option<ScopeId>,
-  index_id: i64,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+fn index_gc_range(phys_table_id: i64, scope_id: Option<ScopeId>, index_id: i64) -> Option<KeyPair> {
   let range = index_scope_range(phys_table_id, index_id, scope_id);
   let start = match range.begin {
     KeyBound::Included(key) | KeyBound::Excluded(key) => key.to_vec(),
@@ -6263,10 +6306,12 @@ async fn stage_partition_detach(
     .retain(|(name, ..)| !name.eq_ignore_ascii_case(table_name));
   engine
     .persist_table_with_part(
-      auth.tenant_id,
-      auth.db_id,
-      parent_schema,
-      &parent_name,
+      TableRef {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        schema_id: parent_schema,
+        name: &parent_name,
+      },
       Some(&snapshot),
       budget,
     )
@@ -6840,18 +6885,18 @@ async fn exec_drop_function(
   Ok(())
 }
 
-async fn exec_create_function(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  def: &FunctionDef,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
-) -> PgResult<Option<String>> {
+async fn exec_create_function(ctx: &DdlCtx<'_, '_>, def: &FunctionDef) -> PgResult<Option<String>> {
+  let DdlCtx {
+    engine,
+    auth,
+    sql,
+    search_li,
+    budget,
+    ..
+  } = *ctx;
   let default_schema = default_routine_schema(engine, auth, search_li);
   let Some(routine) = sql_routine_from_source_in(sql, &default_schema) else {
-    return exec_create_c_function(engine, auth, arena, def, sql, search_li, budget).await;
+    return exec_create_c_function(ctx, def).await;
   };
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   let src = routine.src.clone();
@@ -6902,14 +6947,17 @@ async fn exec_create_function(
 }
 
 async fn exec_create_c_function(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
+  ctx: &DdlCtx<'_, '_>,
   def: &FunctionDef,
-  sql: &str,
-  search_li: &[String],
-  budget: TimeoutBudget,
 ) -> PgResult<Option<String>> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let lang = node_list_name(arena, def.language).unwrap_or_default();
   if !lang.eq_ignore_ascii_case("c") {
     return Ok(None);
@@ -7012,10 +7060,12 @@ async fn exec_create_c_function(
   // Persist the catalog row before registering the function in memory.
   catalog_store::persist_c_func_row(
     &engine.catalog,
-    auth.tenant_id,
-    auth.db_id,
-    schema_id,
-    object_id,
+    catalog_store::MetaKey {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      schema_id,
+      object_id,
+    },
     &persisted,
     budget,
   )

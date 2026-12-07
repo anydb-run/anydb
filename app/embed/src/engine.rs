@@ -937,6 +937,41 @@ pub struct CreateTableSpec {
   pub unlogged: bool,
 }
 
+/// Fully-qualified name of one relation inside a tenant database.
+#[derive(Clone, Copy)]
+pub(crate) struct TableRef<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Owning schema.
+  pub schema_id: SchemaId,
+  /// Relation name.
+  pub name: &'a str,
+}
+
+/// Optional embedded extensions of one table descriptor.
+pub struct TableExt<'a> {
+  /// Identity column, when the table declares one.
+  pub identity_col: Option<ColId>,
+  /// Foreign-key constraints.
+  pub fk_li: &'a [ForeignKey],
+}
+
+/// Login role fields of one `CREATE ROLE`.
+pub struct CreateRoleSpec<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Default database of the role.
+  pub db_id: DatabaseId,
+  /// Role name.
+  pub name: &'a str,
+  /// Privilege scope.
+  pub scope: RoleScope,
+  /// SCRAM verifier, when the role can log in.
+  pub scram_verifier: Option<Vec<u8>>,
+}
+
 /// Builds the shared distributed identity of one serial column.
 ///
 /// Embedded tables carry 56-bit seeded logical ids, which cannot share the
@@ -1717,12 +1752,7 @@ impl EngineCtx {
     {
       let dir = self.dir.borrow();
       self.tier2.restore_catalog_state(
-        &loaded.routine_li,
-        loaded.trigger_li,
-        loaded.policy_li,
-        loaded.part_li,
-        loaded.gin_li,
-        loaded.hnsw_li,
+        loaded,
         |tenant_id, db_id, schema_id| {
           dir
             .schema_by_id(tenant_id, db_id, schema_id)
@@ -1819,17 +1849,14 @@ impl EngineCtx {
   /// in-memory partition scheme is mutated.
   pub(crate) async fn persist_table_with_part(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-    name: &str,
+    table: TableRef<'_>,
     part_entry: Option<&PartEntrySnapshot>,
     budget: TimeoutBudget,
   ) -> Result<()> {
     let Some(embed) = self
       .dir
       .borrow()
-      .table_in(tenant_id, db_id, schema_id, name)
+      .table_in(table.tenant_id, table.db_id, table.schema_id, table.name)
       .cloned()
     else {
       return Ok(());
@@ -1859,8 +1886,6 @@ impl EngineCtx {
   /// the new definition.
   pub(crate) async fn persist_table_index_ext(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
     meta: &TableMeta,
     gin_li: &[GinEntrySnapshot],
     hnsw_li: &[HnswEntrySnapshot],
@@ -1869,14 +1894,15 @@ impl EngineCtx {
     let Some(embed) = self
       .dir
       .borrow()
-      .table_by_id(tenant_id, db_id, meta.table_id)
+      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
       .cloned()
     else {
       return Ok(());
     };
-    let part_entry = self
-      .tier2
-      .part_snapshot_for_table(tenant_id, db_id, meta.table_id.get());
+    let part_entry =
+      self
+        .tier2
+        .part_snapshot_for_table(meta.tenant_id, meta.db_id, meta.table_id.get());
     let ext_li = catalog_store::encode_table_ext(
       embed.identity_col,
       &embed.fk_li,
@@ -2031,13 +2057,16 @@ impl EngineCtx {
   /// Moves one table across schemas in `SYS_META_OBJ`, `SYS_META_OID`, `SYS_META_POLICY`, and `SYS_META_TRIGGER`.
   pub(crate) async fn move_table_persisted(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    src_schema: SchemaId,
-    name: &str,
+    src: TableRef<'_>,
     dst_schema: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<Option<EmbedTable>> {
+    let TableRef {
+      tenant_id,
+      db_id,
+      schema_id: src_schema,
+      name,
+    } = src;
     let Some(mut embed) = self
       .dir
       .borrow()
@@ -2070,10 +2099,12 @@ impl EngineCtx {
         meta_move_li.push((
           MetaKind::Policy,
           catalog_store::meta_obj(
-            tenant_id,
-            db_id,
-            dst_schema,
-            pid,
+            catalog_store::MetaKey {
+              tenant_id,
+              db_id,
+              schema_id: dst_schema,
+              object_id: pid,
+            },
             policy_meta.name.as_str(),
             u32::try_from(pid).unwrap_or(0),
             catalog_store::encode_policy_payload(policy_meta, rls),
@@ -2085,10 +2116,12 @@ impl EngineCtx {
       meta_move_li.push((
         MetaKind::Trigger,
         catalog_store::meta_obj(
-          tenant_id,
-          db_id,
-          dst_schema,
-          tid_obj,
+          catalog_store::MetaKey {
+            tenant_id,
+            db_id,
+            schema_id: dst_schema,
+            object_id: tid_obj,
+          },
           trig.name.as_str(),
           u32::try_from(tid_obj).unwrap_or(0),
           catalog_store::encode_trigger_payload(table_id, &trig),
@@ -2688,11 +2721,13 @@ impl EngineCtx {
   ) -> Result<RoleMeta> {
     self
       .create_role_budget(
-        tenant_id,
-        db_id,
-        name,
-        scope,
-        scram_verifier,
+        CreateRoleSpec {
+          tenant_id,
+          db_id,
+          name,
+          scope,
+          scram_verifier,
+        },
         TimeoutBudget::empty(),
       )
       .await
@@ -2701,13 +2736,16 @@ impl EngineCtx {
   /// Creates one login role under an explicit statement budget.
   pub async fn create_role_budget(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-    scope: RoleScope,
-    scram_verifier: Option<Vec<u8>>,
+    spec: CreateRoleSpec<'_>,
     budget: TimeoutBudget,
   ) -> Result<RoleMeta> {
+    let CreateRoleSpec {
+      tenant_id,
+      db_id,
+      name,
+      scope,
+      scram_verifier,
+    } = spec;
     let role_id = RoleId::new(seed_id(&format!("{}.role", tenant_id.get()), name));
     let superuser = matches!(scope, RoleScope::ClusterSuperuser);
     let meta = RoleMeta {
@@ -2792,8 +2830,7 @@ impl EngineCtx {
     tenant_id: TenantId,
     db_id: DatabaseId,
     spec: CreateTableSpec,
-    identity_col: Option<ColId>,
-    fk_li: &[ForeignKey],
+    ext: TableExt<'_>,
     budget: TimeoutBudget,
   ) -> Result<TableMeta> {
     let CreateTableSpec {
@@ -2806,6 +2843,10 @@ impl EngineCtx {
       temporary,
       unlogged,
     } = spec;
+    let TableExt {
+      identity_col,
+      fk_li,
+    } = ext;
     let now = now_ms();
     let table_id = self
       .sys_id
@@ -2864,7 +2905,16 @@ impl EngineCtx {
     spec: CreateTableSpec,
   ) -> Result<TableMeta> {
     self
-      .create_table_with_ext(tenant_id, db_id, spec, None, &[], TimeoutBudget::empty())
+      .create_table_with_ext(
+        tenant_id,
+        db_id,
+        spec,
+        TableExt {
+          identity_col: None,
+          fk_li: &[],
+        },
+        TimeoutBudget::empty(),
+      )
       .await
   }
 

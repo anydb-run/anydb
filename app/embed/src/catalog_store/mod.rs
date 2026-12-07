@@ -28,10 +28,22 @@ pub(crate) use self::{
 use crate::{
   engine::{DEFAULT_SCHEMA_ID, PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
   error::Result,
-  plugin_host::{PersistedCFunc, PersistedExtension},
+  plugin_host::{CFuncRow, ExtRow, PersistedCFunc, PersistedExtension},
   sql::EmbedTable,
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
 };
+
+/// Address of one object-level catalog row.
+#[derive(Clone, Copy)]
+pub(crate) struct MetaKey {
+  pub tenant_id: TenantId,
+  pub db_id: DatabaseId,
+  pub schema_id: SchemaId,
+  pub object_id: u64,
+}
+
+/// Persisted routine row `(tenant, database, schema, object id, source)`.
+pub(crate) type RoutineRow = (TenantId, DatabaseId, SchemaId, u64, String);
 
 /// Decoded trigger entry bound to its owning table and object key identity.
 pub(crate) struct LoadedTrigger {
@@ -67,25 +79,17 @@ pub(crate) struct LoadedCatalog {
   /// Persisted HNSW index definitions.
   pub hnsw_li: Vec<HnswEntrySnapshot>,
   /// Stored routine sources scoped to their owning `(tenant, db, schema)`.
-  pub routine_li: Vec<(TenantId, DatabaseId, SchemaId, u64, String)>,
-  pub extension_li: Vec<(TenantId, DatabaseId, SchemaId, u64, PersistedExtension)>,
-  pub c_func_li: Vec<(TenantId, DatabaseId, SchemaId, u64, PersistedCFunc)>,
+  pub routine_li: Vec<RoutineRow>,
+  pub extension_li: Vec<ExtRow>,
+  pub c_func_li: Vec<CFuncRow>,
 }
 
-pub(crate) fn meta_obj(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
-  name: &str,
-  pg_oid: u32,
-  payload: Vec<u8>,
-) -> MetaObject {
+pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) -> MetaObject {
   MetaObject {
-    tenant_id,
-    db_id,
-    schema_id,
-    object_id,
+    tenant_id: key.tenant_id,
+    db_id: key.db_id,
+    schema_id: key.schema_id,
+    object_id: key.object_id,
     name: LocalHipStr::from(name),
     pg_oid,
     version: 1,
@@ -100,10 +104,12 @@ pub(crate) async fn persist_schema_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    schema.db_id,
-    schema.schema_id,
-    schema.schema_id.get(),
+    MetaKey {
+      tenant_id,
+      db_id: schema.db_id,
+      schema_id: schema.schema_id,
+      object_id: schema.schema_id.get(),
+    },
     schema.name.as_str(),
     0,
     encode_schema_payload(schema.owner_role_id),
@@ -120,10 +126,12 @@ pub(crate) async fn persist_view_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    entry.meta.schema_id,
-    u64::from(entry.meta.view_id),
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: entry.meta.schema_id,
+      object_id: u64::from(entry.meta.view_id),
+    },
     entry.meta.name.as_str(),
     entry.meta.view_id,
     encode_view_payload(entry),
@@ -154,10 +162,12 @@ pub(crate) async fn persist_sequence_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    entry.meta.schema_id,
-    u64::from(entry.meta.pg_oid),
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: entry.meta.schema_id,
+      object_id: u64::from(entry.meta.pg_oid),
+    },
     entry.meta.name.as_str(),
     entry.meta.pg_oid,
     encode_seq_payload(entry),
@@ -188,10 +198,12 @@ pub(crate) async fn persist_enum_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    item.schema_id,
-    u64::from(item.pg_oid),
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: item.schema_id,
+      object_id: u64::from(item.pg_oid),
+    },
     item.name.as_str(),
     item.pg_oid,
     encode_enum_payload(item),
@@ -216,21 +228,15 @@ pub(crate) async fn delete_enum_row(
 
 pub(crate) async fn persist_policy_row(
   catalog: &Catalog<KvBackend>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  policy_id: u64,
+  key: MetaKey,
   policy: &PolicyMeta,
   rls: &RlsPolicy,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    schema_id,
-    policy_id,
+    key,
     policy.name.as_str(),
-    u32::try_from(policy_id).unwrap_or(0),
+    u32::try_from(key.object_id).unwrap_or(0),
     encode_policy_payload(policy, rls),
   );
   catalog.put_policy(&obj, budget).await?;
@@ -253,21 +259,15 @@ pub(crate) async fn delete_policy_row(
 
 pub(crate) async fn persist_trigger_row(
   catalog: &Catalog<KvBackend>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  trigger_id: u64,
+  key: MetaKey,
   table_id: u64,
   trig: &TriggerMeta,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    schema_id,
-    trigger_id,
+    key,
     trig.name.as_str(),
-    u32::try_from(trigger_id).unwrap_or(0),
+    u32::try_from(key.object_id).unwrap_or(0),
     encode_trigger_payload(table_id, trig),
   );
   catalog.put_trigger(&obj, budget).await?;
@@ -296,10 +296,12 @@ pub(crate) async fn persist_publication_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    DEFAULT_SCHEMA_ID,
-    u64::from(entry.pg_oid),
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: DEFAULT_SCHEMA_ID,
+      object_id: u64::from(entry.pg_oid),
+    },
     &entry.name,
     entry.pg_oid,
     encode_publication_payload(entry),
@@ -335,10 +337,12 @@ pub(crate) async fn persist_subscription_row(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    DEFAULT_SCHEMA_ID,
-    u64::from(entry.pg_oid),
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: DEFAULT_SCHEMA_ID,
+      object_id: u64::from(entry.pg_oid),
+    },
     &entry.name,
     entry.pg_oid,
     encode_subscription_payload(entry),
@@ -519,10 +523,12 @@ pub(crate) fn extension_object(
   ext: &PersistedExtension,
 ) -> MetaObject {
   meta_obj(
-    tenant_id,
-    db_id,
-    schema_id,
-    object_id,
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id,
+      object_id,
+    },
     &ext.name,
     u32::try_from(object_id).unwrap_or(0),
     encode_extension_payload(ext),
@@ -531,20 +537,14 @@ pub(crate) fn extension_object(
 
 pub(crate) async fn persist_c_func_row(
   catalog: &Catalog<KvBackend>,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
+  key: MetaKey,
   cf: &PersistedCFunc,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
-    tenant_id,
-    db_id,
-    schema_id,
-    object_id,
+    key,
     &cf.name,
-    u32::try_from(object_id).unwrap_or(0),
+    u32::try_from(key.object_id).unwrap_or(0),
     encode_c_func_payload(cf),
   );
   catalog.put_extension(&obj, budget).await?;
@@ -561,10 +561,12 @@ pub(crate) fn routine_object(
   src: &str,
 ) -> MetaObject {
   meta_obj(
-    tenant_id,
-    db_id,
-    schema_id,
-    object_id,
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id,
+      object_id,
+    },
     sig_text,
     u32::try_from(object_id).unwrap_or(0),
     encode_routine_payload(src),

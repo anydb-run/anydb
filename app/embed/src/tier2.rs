@@ -61,7 +61,7 @@ use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 
 use crate::{
-  catalog_store::{LoadedPolicy, LoadedTrigger},
+  catalog_store::LoadedCatalog,
   engine::{EngineCtx, SequenceEvalGuard},
   pl_host::PlSessionHost,
   sql::{
@@ -357,6 +357,21 @@ impl SqlRoutine {
 
 type GinKey = (u64, u64);
 
+/// `(tenant, database, object name)` key of one Tier-2 object.
+type ScopeKey = (TenantId, DatabaseId, String);
+/// Compiled PL/pgSQL routines keyed by routine name.
+type FuncMap = HashMap<ScopeKey, CompiledFunction>;
+/// Raw routine definitions keyed by canonical signature.
+type FuncSrcMap = HashMap<ScopeKey, String>;
+/// SQL-language routines keyed by `(tenant, database, signature)`.
+type SqlFuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>;
+/// Persisted `(schema, object)` locators keyed by routine signature.
+type RoutineMetaMap = HashMap<ScopeKey, (SchemaId, u64)>;
+/// Catalog object identifiers keyed by `(table_id, lower_name)`.
+type ObjectIdMap = HashMap<(u64, String), u64>;
+/// Declarative partition schemes keyed by parent table.
+type PartMap = HashMap<ScopeKey, PartitionEntry>;
+
 /// Arguments for firing statement-level triggers with an external [`PlSessionHost`].
 pub(crate) struct StmtTriggerReq<'a> {
   pub table_id: u64,
@@ -396,6 +411,73 @@ pub(crate) struct AfterRowReq<'a> {
   pub budget: TimeoutBudget,
 }
 
+/// One statement-trigger phase invocation.
+struct StatementFire<'a> {
+  set: &'a TriggerSet,
+  meta: &'a TableMeta,
+  event: Event,
+  timing: Timing,
+  host: &'a mut PlSessionHost,
+  capture: Option<&'a TransitionCapture>,
+}
+
+/// Root relation of one declarative partition scheme.
+#[derive(Clone, Copy)]
+pub struct PartitionRoot<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Parent relation name.
+  pub table: &'a str,
+  /// Logical id of the parent relation.
+  pub root_table_id: u64,
+  /// Physical id of the parent relation.
+  pub root_phys_table_id: i64,
+}
+
+/// One child partition attached to a declarative scheme.
+pub struct PartitionChild {
+  /// Child relation name.
+  pub name: String,
+  /// Logical id of the child relation.
+  pub table_id: u64,
+  /// Physical id of the child relation.
+  pub phys_table_id: i64,
+  /// Partition bound of the child.
+  pub bound: PartBound,
+}
+
+/// Pre-built KV HNSW index registration.
+pub(crate) struct HnswBuiltReq {
+  /// Owning table id.
+  pub table_id: u64,
+  /// Owning index id.
+  pub index_id: u64,
+  /// Indexed column.
+  pub col_id: ColId,
+  /// Distance metric.
+  pub metric: VectorMetric,
+  /// Index name.
+  pub index_name: String,
+  /// Built index instance.
+  pub index: KvHnswIndex<KvBackend>,
+}
+
+/// One GIN index lookup.
+pub struct GinSearchReq<'a> {
+  /// Owning table id.
+  pub table_id: u64,
+  /// Indexed column.
+  pub col_id: ColId,
+  /// Optional text-search configuration required by the caller.
+  pub cfg: Option<TsConfig>,
+  /// Parsed text-search query.
+  pub query: &'a TsQuery,
+  /// Statement timeout budget.
+  pub budget: TimeoutBudget,
+}
+
 /// Process-local Tier-2 state owned by one engine core.
 #[derive(Default)]
 pub struct Tier2State {
@@ -404,27 +486,27 @@ pub struct Tier2State {
   /// Listener sets and pending deliveries, keyed by session identifier.
   session_map: RefCell<HashMap<u64, SessionTier2>>,
   /// Compiled PL/pgSQL routines, keyed by `(tenant, database, lower-case name)`.
-  func_map: RefCell<HashMap<(TenantId, DatabaseId, String), CompiledFunction>>,
+  func_map: RefCell<FuncMap>,
   /// Raw SQL definitions of compiled routines, keyed by
   /// `(tenant, database, canonical signature string)`.
-  func_src_map: RefCell<HashMap<(TenantId, DatabaseId, String), String>>,
+  func_src_map: RefCell<FuncSrcMap>,
   /// Registered `LANGUAGE sql` routines, keyed by
   /// `(tenant, database, schema, name, arg_ty_li)`.
-  sql_func_map: RefCell<HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>>,
+  sql_func_map: RefCell<SqlFuncMap>,
   /// Trigger descriptors of one table, keyed by logical table id.
   trigger_map: RefCell<HashMap<u64, Vec<TriggerMeta>>>,
   /// Object identifiers of persisted triggers, keyed by `(table_id, lower_name)`.
-  trigger_id_map: RefCell<HashMap<(u64, String), u64>>,
+  trigger_id_map: RefCell<ObjectIdMap>,
   /// Row-security policies of one table.
   policy_map: RefCell<HashMap<u64, Vec<RlsPolicy>>>,
   /// Object identifiers of persisted policies, keyed by `(table_id, lower_name)`.
-  policy_id_map: RefCell<HashMap<(u64, String), u64>>,
+  policy_id_map: RefCell<ObjectIdMap>,
   /// Persisted `(schema_id, object_id)` of registered routines, keyed by
   /// `(tenant_id, db_id, sig_text)`.
-  routine_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
+  routine_meta_map: RefCell<RoutineMetaMap>,
   /// Declarative partition schemes keyed by
   /// `(tenant_id, db_id, lower-case parent table name)`.
-  part_map: Rc<RefCell<HashMap<(TenantId, DatabaseId, String), PartitionEntry>>>,
+  part_map: Rc<RefCell<PartMap>>,
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
@@ -1135,7 +1217,7 @@ impl Tier2State {
       })
       .cloned()
       .collect();
-    let pl_match_li: Vec<((TenantId, DatabaseId, String), FuncSigKey)> = pl_map
+    let pl_match_li: Vec<(ScopeKey, FuncSigKey)> = pl_map
       .iter()
       .filter_map(|(k, func)| {
         if k.0 != tenant_id || k.1 != db_id {
@@ -1419,15 +1501,15 @@ impl Tier2State {
   }
 
   /// Fires one statement-trigger phase once against `host`.
-  async fn fire_statement_once(
-    &self,
-    set: &TriggerSet,
-    meta: &TableMeta,
-    event: Event,
-    timing: Timing,
-    host: &mut PlSessionHost,
-    capture: Option<&TransitionCapture>,
-  ) -> Result<u64, Tier2Error> {
+  async fn fire_statement_once(&self, fire: StatementFire<'_>) -> Result<u64, Tier2Error> {
+    let StatementFire {
+      set,
+      meta,
+      event,
+      timing,
+      host,
+      capture,
+    } = fire;
     let mut trig_host = TriggerHostImpl {
       func_li: &self.func_map,
       host,
@@ -1484,7 +1566,14 @@ impl Tier2State {
       // The savepoint discards the whole phase, so rerunning every trigger in
       // it cannot duplicate an earlier trigger's staged writes.
       let attempt = self
-        .fire_statement_once(&set, meta, event, timing, host, capture.as_deref())
+        .fire_statement_once(StatementFire {
+          set: &set,
+          meta,
+          event,
+          timing,
+          host,
+          capture: capture.as_deref(),
+        })
         .await;
       match attempt {
         Ok(fired) => {
@@ -1707,7 +1796,14 @@ impl Tier2State {
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
     let mut host = PlSessionHost::empty();
     self
-      .fire_statement_once(&set, meta, event, timing, &mut host, None)
+      .fire_statement_once(StatementFire {
+        set: &set,
+        meta,
+        event,
+        timing,
+        host: &mut host,
+        capture: None,
+      })
       .await
       .map_err(|err| err.to_string())
   }
@@ -1901,14 +1997,17 @@ impl Tier2State {
   /// Registers a declarative `RANGE`, `LIST`, or `HASH` partition scheme for `table`.
   pub fn create_partition_scheme(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table: &str,
-    root_table_id: u64,
-    root_phys_table_id: i64,
+    root: PartitionRoot<'_>,
     key_col_li: Vec<ColId>,
     strategy: PartitionStrategy,
   ) -> Result<(), String> {
+    let PartitionRoot {
+      tenant_id,
+      db_id,
+      table,
+      root_table_id,
+      root_phys_table_id,
+    } = root;
     let cfg = SchemeCfg::new(
       table,
       root_table_id,
@@ -1937,14 +2036,21 @@ impl Tier2State {
   /// Attaches one child partition (`CREATE TABLE child PARTITION OF parent ...`).
   pub fn attach_partition(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    parent: &str,
-    child_name: String,
-    child_table_id: u64,
-    child_phys_table_id: i64,
-    bound: PartBound,
+    root: PartitionRoot<'_>,
+    child: PartitionChild,
   ) -> Result<(), String> {
+    let PartitionRoot {
+      tenant_id,
+      db_id,
+      table: parent,
+      ..
+    } = root;
+    let PartitionChild {
+      name: child_name,
+      table_id: child_table_id,
+      phys_table_id: child_phys_table_id,
+      bound,
+    } = child;
     let mut map = self.part_map.borrow_mut();
     let entry = map
       .get_mut(&part_key(tenant_id, db_id, parent))
@@ -2141,32 +2247,30 @@ impl Tier2State {
   /// Returns the scheme-construction failure.
   pub fn create_hash_partition(
     &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table: &str,
-    root_table_id: u64,
-    root_phys_table_id: i64,
+    root: PartitionRoot<'_>,
     part_cnt: u32,
   ) -> Result<(), String> {
     let modulus = part_cnt.max(1);
-    self.create_partition_scheme(
-      tenant_id,
-      db_id,
-      table,
+    let PartitionRoot {
       root_table_id,
       root_phys_table_id,
+      table,
+      ..
+    } = root;
+    self.create_partition_scheme(
+      root,
       vec![ColId::new(1)],
       PartitionStrategy::Hash { modulus },
     )?;
     for remainder in 0..modulus {
       self.attach_partition(
-        tenant_id,
-        db_id,
-        table,
-        format!("{table}_p{remainder}"),
-        root_table_id + u64::from(remainder) + 1,
-        root_phys_table_id + i64::from(remainder) + 1,
-        PartBound::Hash { modulus, remainder },
+        root,
+        PartitionChild {
+          name: format!("{table}_p{remainder}"),
+          table_id: root_table_id + u64::from(remainder) + 1,
+          phys_table_id: root_phys_table_id + i64::from(remainder) + 1,
+          bound: PartBound::Hash { modulus, remainder },
+        },
       )?;
     }
     Ok(())
@@ -2411,22 +2515,14 @@ impl Tier2State {
   }
 
   /// Registers a pre-built KV HNSW index instance on `(table_id, index_id)`.
-  pub(crate) fn register_hnsw_built(
-    &self,
-    table_id: u64,
-    index_id: u64,
-    col_id: ColId,
-    metric: VectorMetric,
-    index_name: String,
-    index: KvHnswIndex<KvBackend>,
-  ) {
+  pub(crate) fn register_hnsw_built(&self, req: HnswBuiltReq) {
     self.hnsw_map.borrow_mut().insert(
-      (table_id, index_id),
+      (req.table_id, req.index_id),
       HnswEntry {
-        index,
-        col_id,
-        metric,
-        index_name,
+        index: req.index,
+        col_id: req.col_id,
+        metric: req.metric,
+        index_name: req.index_name,
       },
     );
   }
@@ -2496,25 +2592,29 @@ impl Tier2State {
   /// persisted.
   pub(crate) fn restore_catalog_state(
     &self,
-    routine_li: &[(TenantId, DatabaseId, SchemaId, u64, String)],
-    trigger_li: Vec<LoadedTrigger>,
-    policy_li: Vec<LoadedPolicy>,
-    part_li: Vec<(TenantId, DatabaseId, PartEntrySnapshot)>,
-    gin_li: Vec<GinEntrySnapshot>,
-    hnsw_li: Vec<HnswEntrySnapshot>,
+    state: LoadedCatalog,
     resolve_schema: impl Fn(TenantId, DatabaseId, SchemaId) -> String,
     expression_of: impl Fn(u64, ColId) -> bool,
     build_hnsw: impl Fn(HnswEntrySnapshot) -> Option<KvHnswIndex<KvBackend>>,
   ) {
+    let LoadedCatalog {
+      routine_li,
+      trigger_li,
+      policy_li,
+      part_li,
+      gin_li,
+      hnsw_li,
+      ..
+    } = state;
     self.func_map.borrow_mut().clear();
     self.sql_func_map.borrow_mut().clear();
     self.func_src_map.borrow_mut().clear();
     self.routine_meta_map.borrow_mut().clear();
     for (tenant_id, db_id, schema_id, object_id, src) in routine_li {
-      let schema_name = resolve_schema(*tenant_id, *db_id, *schema_id);
-      if let Ok(sig_text) = self.register_source_sig_in(*tenant_id, *db_id, src, &schema_name, true)
+      let schema_name = resolve_schema(tenant_id, db_id, schema_id);
+      if let Ok(sig_text) = self.register_source_sig_in(tenant_id, db_id, &src, &schema_name, true)
       {
-        self.record_routine_meta(*tenant_id, *db_id, &sig_text, *schema_id, *object_id);
+        self.record_routine_meta(tenant_id, db_id, &sig_text, schema_id, object_id);
       }
     }
 
@@ -2547,27 +2647,26 @@ impl Tier2State {
 
     self.part_map.borrow_mut().clear();
     for (tenant_id, db_id, part) in part_li {
+      let root = PartitionRoot {
+        tenant_id,
+        db_id,
+        table: &part.parent,
+        root_table_id: part.root_table_id,
+        root_phys_table_id: part.root_phys_table_id,
+      };
       if self
-        .create_partition_scheme(
-          tenant_id,
-          db_id,
-          &part.parent,
-          part.root_table_id,
-          part.root_phys_table_id,
-          part.key_col_li,
-          part.strategy,
-        )
+        .create_partition_scheme(root, part.key_col_li, part.strategy)
         .is_ok()
       {
         for (child_name, meta, bound) in part.child_li {
           let _ = self.attach_partition(
-            tenant_id,
-            db_id,
-            &part.parent,
-            child_name,
-            meta.table_id,
-            meta.phys_table_id,
-            bound,
+            root,
+            PartitionChild {
+              name: child_name,
+              table_id: meta.table_id,
+              phys_table_id: meta.phys_table_id,
+              bound,
+            },
           );
         }
       }
@@ -2595,7 +2694,14 @@ impl Tier2State {
       let metric = hnsw.metric;
       let index_name = hnsw.index_name.clone();
       if let Some(index) = build_hnsw(hnsw) {
-        self.register_hnsw_built(table_id, index_id, col_id, metric, index_name, index);
+        self.register_hnsw_built(HnswBuiltReq {
+          table_id,
+          index_id,
+          col_id,
+          metric,
+          index_name,
+          index,
+        });
       }
     }
   }
@@ -2787,7 +2893,16 @@ impl Tier2State {
     budget: TimeoutBudget,
   ) -> Option<Result<Vec<Handle>, String>> {
     self
-      .gin_search_cfg(store, table_id, col_id, None, query, budget)
+      .gin_search_cfg(
+        store,
+        GinSearchReq {
+          table_id,
+          col_id,
+          cfg: None,
+          query,
+          budget,
+        },
+      )
       .await
   }
 
@@ -2795,12 +2910,15 @@ impl Tier2State {
   pub async fn gin_search_cfg(
     &self,
     store: &mut impl GinStore,
-    table_id: u64,
-    col_id: ColId,
-    req_cfg: Option<TsConfig>,
-    query: &TsQuery,
-    budget: TimeoutBudget,
+    req: GinSearchReq<'_>,
   ) -> Option<Result<Vec<Handle>, String>> {
+    let GinSearchReq {
+      table_id,
+      col_id,
+      cfg: req_cfg,
+      query,
+      budget,
+    } = req;
     let gin = {
       let map = self.gin_map.borrow();
       map
@@ -2993,11 +3111,11 @@ fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
 struct TriggerHostImpl<'a> {
   /// Registered routines, scoped by tenant and database.
-  func_li: &'a RefCell<HashMap<(TenantId, DatabaseId, String), CompiledFunction>>,
+  func_li: &'a RefCell<FuncMap>,
   /// Transactional SQL host.
   host: &'a mut PlSessionHost,
   /// Declarative partition registry.
-  part_map: &'a RefCell<HashMap<(TenantId, DatabaseId, String), PartitionEntry>>,
+  part_map: &'a RefCell<PartMap>,
   /// Target relation metadata.
   meta: &'a TableMeta,
   /// Number of trigger functions invoked.

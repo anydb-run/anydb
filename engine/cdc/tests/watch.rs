@@ -48,10 +48,24 @@ impl RemoteWake for OriginWake {
 }
 
 /// Wake handle that fails a fixed number of notifications, then succeeds.
+///
+/// `RemoteWake` requires `Send + Sync + Clone`, so the injected failure counter
+/// must be shared across clones with an atomic. This is test-only state, not an
+/// engine hot-path primitive.
 #[derive(Clone)]
-struct FlakyWake(Arc<AtomicUsize>);
+struct FlakyWake(
+  #[expect(
+    clippy::disallowed_types,
+    reason = "test wake handle must share its failure counter across Send + Sync clones"
+  )]
+  Arc<AtomicUsize>,
+);
 
 impl FlakyWake {
+  #[expect(
+    clippy::disallowed_types,
+    reason = "test wake handle must share its failure counter across Send + Sync clones"
+  )]
   fn new(failures: usize) -> Self {
     Self(Arc::new(AtomicUsize::new(failures)))
   }

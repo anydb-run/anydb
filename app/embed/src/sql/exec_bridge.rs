@@ -68,7 +68,7 @@ use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
   sql::dml::{PlHostOpts, build_pl_host, flush_pl_host},
-  tier2::{GinPending, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
+  tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
 /// System-view host used by the embedded PostgreSQL engine.
@@ -2208,7 +2208,16 @@ async fn extract_gin_handle_li(
             continue;
           };
           if let Some(Ok(handle_li)) = tier2
-            .gin_search_cfg(store, table.table_id.get(), col_id, req_cfg, &query, budget)
+            .gin_search_cfg(
+              store,
+              GinSearchReq {
+                table_id: table.table_id.get(),
+                col_id,
+                cfg: req_cfg,
+                query: &query,
+                budget,
+              },
+            )
             .await
           {
             // A stored `tsvector` column has no known build config and a

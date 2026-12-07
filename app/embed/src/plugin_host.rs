@@ -17,6 +17,19 @@ use anydb_plugin_spi::{
 };
 use ihash::HashMap;
 
+/// `(tenant, database, lower-case object name)` key of one extension record.
+type ExtKey = (TenantId, DatabaseId, String);
+/// Persisted `(schema, object)` locator of one extension object.
+type MetaLoc = (SchemaId, u64);
+/// Extension records keyed by [`ExtKey`].
+type ExtMap = HashMap<ExtKey, PersistedExtension>;
+/// Extension locators keyed by [`ExtKey`].
+type MetaLocMap = HashMap<ExtKey, MetaLoc>;
+/// Persisted extension row `(tenant, database, schema, object id, record)`.
+pub(crate) type ExtRow = (TenantId, DatabaseId, SchemaId, u64, PersistedExtension);
+/// Persisted C-language function row `(tenant, database, schema, object id, record)`.
+pub(crate) type CFuncRow = (TenantId, DatabaseId, SchemaId, u64, PersistedCFunc);
+
 /// Persistent record of an installed extension stored inside `SYS_META_EXT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedExtension {
@@ -75,9 +88,9 @@ pub struct EmbedPluginHost {
   native_abi_enabled: Cell<bool>,
   c_func_li: RefCell<Vec<PersistedCFunc>>,
   /// Full local installation records per `(tenant, database, name)`.
-  ext_map: RefCell<HashMap<(TenantId, DatabaseId, String), PersistedExtension>>,
-  ext_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
-  c_func_meta_map: RefCell<HashMap<(TenantId, DatabaseId, String), (SchemaId, u64)>>,
+  ext_map: RefCell<ExtMap>,
+  ext_meta_map: RefCell<MetaLocMap>,
+  c_func_meta_map: RefCell<MetaLocMap>,
 }
 
 impl Default for EmbedPluginHost {
@@ -579,8 +592,8 @@ impl EmbedPluginHost {
   /// Reconciles persisted extensions and loaded C functions into `registry`.
   pub(crate) fn restore_catalog_ext_li(
     &self,
-    ext_li: &[(TenantId, DatabaseId, SchemaId, u64, PersistedExtension)],
-    c_li: &[(TenantId, DatabaseId, SchemaId, u64, PersistedCFunc)],
+    ext_li: &[ExtRow],
+    c_li: &[CFuncRow],
     registry: &mut PluginRegistry,
   ) {
     let mut prev_ext = self.ext_meta_map.borrow_mut();
