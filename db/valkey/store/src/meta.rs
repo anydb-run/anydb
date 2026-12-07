@@ -8,6 +8,15 @@ use anydb_fory::{Frame, FrameBody};
 
 use crate::{Error, Result, key::ValkeyType};
 
+/// Bit marking an adaptive BCT materialized on this container.
+pub const BCT_ENABLED_FLAG: u8 = 0x80;
+/// Mask selecting the container-specific encoding tag.
+pub const ENCODING_MASK: u8 = 0x7F;
+/// Encoding tag of an inline string.
+pub(crate) const STRING_ENC_INLINE: u8 = 0;
+/// Encoding tag of a chunked string.
+pub(crate) const STRING_ENC_CHUNKED: u8 = 1;
+
 const TYPE_OFF: usize = 0;
 const VERSION_OFF: usize = 1;
 const EXPIRE_OFF: usize = 9;
@@ -25,7 +34,7 @@ pub struct ValkeyMeta {
   pub version: u64,
   /// Expiry deadline in Unix milliseconds; zero means persistent.
   pub expire_at_ms: u64,
-  /// Container-specific encoding tag.
+  /// Container-specific encoding tag; bit 7 is the BCT-enabled flag.
   pub encoding: u8,
   /// Length representation tag for very large containers.
   pub len_mode: u8,
@@ -56,6 +65,38 @@ impl ValkeyMeta {
   #[must_use]
   pub fn with_ext_header(mut self, ext_header: Vec<u8>) -> Self {
     self.ext_header = ext_header;
+    self
+  }
+
+  /// Container-specific encoding tag without the BCT flag.
+  #[inline]
+  #[must_use]
+  pub const fn encoding_tag(&self) -> u8 {
+    self.encoding & ENCODING_MASK
+  }
+
+  /// Whether an adaptive bucket count tree is materialized.
+  #[inline]
+  #[must_use]
+  pub const fn bct_enabled(&self) -> bool {
+    self.encoding & BCT_ENABLED_FLAG != 0
+  }
+
+  /// Enables or disables the adaptive bucket count tree.
+  #[inline]
+  pub fn set_bct_enabled(&mut self, enabled: bool) {
+    if enabled {
+      self.encoding |= BCT_ENABLED_FLAG;
+    } else {
+      self.encoding &= !BCT_ENABLED_FLAG;
+    }
+  }
+
+  /// Returns this metadata with the BCT flag set or cleared.
+  #[inline]
+  #[must_use]
+  pub fn with_bct_enabled(mut self, enabled: bool) -> Self {
+    self.set_bct_enabled(enabled);
     self
   }
 }
