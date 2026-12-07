@@ -42,7 +42,7 @@ impl IdleSessionSpi for MariaDbIdle {
     self
       .session
       .as_deref()
-      .is_some_and(|session| !session.in_txn)
+      .is_some_and(MariaDbSession::is_clean_idle)
   }
 
   #[inline]

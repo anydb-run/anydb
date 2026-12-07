@@ -4,7 +4,7 @@
 use core::{str::from_utf8, time::Duration};
 use std::time::Instant;
 
-use anydb_base::TimeoutKind;
+use anydb_base::{SchemaId, TimeoutKind};
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_parser::parse_native;
 use anydb_mariadb_proto::{
@@ -12,14 +12,16 @@ use anydb_mariadb_proto::{
   SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, SERVER_VERSION, StmtExecute, encode_binary_row,
   encode_text_row, text_column,
 };
-use anydb_sql_ir::{IrExpr, IrStmt, SetExpr, ShowTarget, TxnStmt};
+use anydb_sql_ir::{FromItem, IrExpr, IrStmt, SelectCore, SetExpr, ShowTarget};
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
   error::{Error, Result},
+  exec::{self, Outcome, substitute_params},
   session::{MariaDbSession, Prepared},
   wire::{
-    MariaDbWire, column_count_payload, eof_payload, err_payload, ok_payload, result_terminator,
+    MariaDbWire, column_count_payload, eof_payload, err_payload, ok_payload, ok_payload_result,
+    result_terminator,
   },
 };
 
@@ -91,7 +93,7 @@ pub(crate) async fn dispatch(
     }
     Command::Query(sql) => handle_query(wire, session, seq, sql, abort).await,
     Command::StmtPrepare(sql) => handle_prepare(wire, session, seq, sql).await,
-    Command::StmtExecute(exec) => handle_execute(wire, session, seq, exec).await,
+    Command::StmtExecute(exec) => handle_execute(wire, session, seq, exec, abort).await,
     Command::StmtClose(id) => {
       session.remove_prepared(id);
       Ok(Control::Continue)
@@ -134,6 +136,13 @@ async fn handle_query(
     send_error(wire, seq, &Error::Protocol("query is not UTF-8").diag()).await?;
     return Ok(Control::Continue);
   };
+  if let Some(name) = parse_use(text) {
+    match exec::use_database(session, &name).await {
+      Ok(()) => send_ok(wire, seq, session).await?,
+      Err(err) => send_error(wire, seq, &err.diag()).await?,
+    }
+    return Ok(Control::Continue);
+  }
   let stmt_li = match parse_native(text) {
     Ok(stmt_li) => stmt_li,
     Err(err) => {
@@ -146,29 +155,122 @@ async fn handle_query(
     send_ok(wire, seq, session).await?;
     return Ok(Control::Continue);
   };
-  match stmt {
-    IrStmt::Select(query) => {
-      let (column_li, row) = evaluate_query(session, &query.body, abort).await?;
-      send_result_set(wire, seq, &column_li, &[row], false, session).await?;
-    }
-    IrStmt::Show(show) => handle_show(wire, session, seq, &show.target).await?,
-    IrStmt::Transaction(txn) => {
-      match txn {
-        TxnStmt::Begin { .. } => session.in_txn = true,
-        TxnStmt::Commit | TxnStmt::Rollback => session.in_txn = false,
-        TxnStmt::Savepoint(_) | TxnStmt::ReleaseSavepoint(_) | TxnStmt::RollbackToSavepoint(_) => {}
-      }
-      send_ok(wire, seq, session).await?;
-    }
-    IrStmt::Insert(_)
-    | IrStmt::Update(_)
-    | IrStmt::Delete(_)
-    | IrStmt::Merge(_)
-    | IrStmt::Ddl(_) => {
-      send_ok(wire, seq, session).await?;
-    }
+  if let IrStmt::Show(show) = stmt {
+    handle_show(wire, session, seq, &show.target).await?;
+    return Ok(Control::Continue);
+  }
+  if let IrStmt::Select(query) = stmt
+    && (is_sleep_query(text) || is_session_function_query(text))
+  {
+    let (column_li, row) = evaluate_query(session, &query.body, abort).await?;
+    send_result_set(wire, seq, &column_li, &[row], false, session).await?;
+    return Ok(Control::Continue);
+  }
+  match exec::run(session, stmt, text, abort).await {
+    Ok(outcome) => send_outcome(wire, seq, session, &outcome, false).await?,
+    Err(err) => send_error(wire, seq, &err.diag()).await?,
   }
   Ok(Control::Continue)
+}
+
+/// Number of result columns a `SELECT` body advertises at prepare time.
+fn result_column_cnt(session: &MariaDbSession, body: &SetExpr) -> usize {
+  match body {
+    SetExpr::Select(core) => core
+      .item_li
+      .iter()
+      .map(|item| match item.expr {
+        IrExpr::Star | IrExpr::QualifiedStar { .. } => star_column_cnt(session, core),
+        _ => 1,
+      })
+      .sum(),
+    SetExpr::Values(row_li) => row_li.first().map_or(0, Vec::len),
+    SetExpr::SetOp { left, .. } => result_column_cnt(session, left),
+  }
+}
+
+/// Number of columns a `*` expansion of the first target table produces.
+fn star_column_cnt(session: &MariaDbSession, core: &SelectCore) -> usize {
+  let Some(FromItem::Table { name, .. }) = core.from_li.first() else {
+    return 1;
+  };
+  let Some(engine) = session.engine.as_ref() else {
+    return 1;
+  };
+  let Some(db) = engine.database(session.identity.tenant_id, session.database()) else {
+    return 1;
+  };
+  let dir = engine.directory_snapshot();
+  let table_name = name.part_li.last().map_or("", |ident| ident.as_str());
+  dir
+    .table(SchemaId::new(db.db_id.get()), table_name)
+    .map_or(1, |table| table.active_col_li().count())
+}
+
+/// Whether the statement calls the cooperative `SLEEP` function.
+fn is_sleep_query(text: &str) -> bool {
+  text.to_ascii_lowercase().contains("sleep(")
+}
+
+/// Whether the statement evaluates only session-level scalar functions.
+fn is_session_function_query(text: &str) -> bool {
+  let lowered = text.to_ascii_lowercase();
+  !lowered.contains(" from ")
+    && (lowered.contains("database()")
+      || lowered.contains("version()")
+      || lowered.contains("last_insert_id()"))
+}
+
+/// Parses one `USE <database>` statement.
+fn parse_use(text: &str) -> Option<String> {
+  let trimmed = text.trim().trim_end_matches(';').trim();
+  let rest = trimmed.get(..3)?;
+  if !rest.eq_ignore_ascii_case("USE") {
+    return None;
+  }
+  let name = trimmed.get(3..)?.trim_start();
+  if !trimmed
+    .as_bytes()
+    .get(3)
+    .is_some_and(u8::is_ascii_whitespace)
+  {
+    return None;
+  }
+  let name = name.trim_matches(|ch| ch == '`' || ch == '"' || ch == '\'');
+  (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Sends one execution outcome over the wire.
+async fn send_outcome(
+  wire: &mut MariaDbWire,
+  seq: u8,
+  session: &mut MariaDbSession,
+  outcome: &Outcome,
+  binary: bool,
+) -> Result<()> {
+  if outcome.last_insert_id != 0 {
+    session.last_insert_id = outcome.last_insert_id;
+  }
+  session.affected_rows = outcome.affected_rows;
+  if outcome.has_row_set {
+    let column_li = outcome
+      .col_name_li
+      .iter()
+      .map(|name| text_column(name.as_bytes(), b"", b""))
+      .collect::<Vec<_>>();
+    send_result_set(wire, seq, &column_li, &outcome.row_li, binary, session).await
+  } else {
+    wire
+      .write_packet(
+        &ok_payload_result(
+          status(session),
+          outcome.affected_rows,
+          session.last_insert_id,
+        ),
+        seq.wrapping_add(1),
+      )
+      .await
+  }
 }
 
 /// Serves one `SHOW` statement.
@@ -212,7 +314,10 @@ async fn handle_prepare(
       return Ok(Control::Continue);
     }
   };
-  let column_cnt = usize::from(matches!(stmt_li.first(), Some(IrStmt::Select(_))));
+  let column_cnt = match stmt_li.first() {
+    Some(IrStmt::Select(query)) => result_column_cnt(session, &query.body),
+    _ => 0,
+  };
   let param_cnt = u16::try_from(count_placeholder(sql)).unwrap_or(u16::MAX);
   let stmt_id = session.take_stmt_id();
   session.insert_prepared(
@@ -233,6 +338,7 @@ async fn handle_execute(
   session: &mut MariaDbSession,
   seq: u8,
   exec: StmtExecute<'_>,
+  abort: &AbortToken,
 ) -> Result<Control> {
   let Some(prepared) = session.prepared(exec.stmt_id).cloned() else {
     send_error(wire, seq, &unknown_stmt_diag()).await?;
@@ -270,29 +376,32 @@ async fn handle_execute(
     }
     value_li
   };
-  let Ok(text) = from_utf8(&prepared.sql) else {
+  let Ok(raw) = from_utf8(&prepared.sql) else {
     send_error(wire, seq, &Error::Protocol("statement is not UTF-8").diag()).await?;
     return Ok(Control::Continue);
   };
-  let stmt_li = match parse_native(text) {
+  let text = match substitute_params(raw, &value_li) {
+    Ok(text) => text,
+    Err(err) => {
+      send_error(wire, seq, &err.diag()).await?;
+      return Ok(Control::Continue);
+    }
+  };
+  let stmt_li = match parse_native(&text) {
     Ok(stmt_li) => stmt_li,
     Err(err) => {
       send_error(wire, seq, &Error::Parse(err).diag()).await?;
       return Ok(Control::Continue);
     }
   };
-  if matches!(stmt_li.first(), Some(IrStmt::Select(_))) {
-    let column = text_column(b"result", b"", b"");
-    let column_li = [column];
-    let value = value_li
-      .into_iter()
-      .next()
-      .flatten()
-      .unwrap_or_else(|| b"1".to_vec());
-    let row = vec![Some(value)];
-    send_result_set(wire, seq, &column_li, &[row], true, session).await?;
-  } else {
+  let Some(stmt) = stmt_li.first() else {
+    session.apply_set(&text)?;
     send_ok(wire, seq, session).await?;
+    return Ok(Control::Continue);
+  };
+  match exec::run(session, stmt, &text, abort).await {
+    Ok(outcome) => send_outcome(wire, seq, session, &outcome, true).await?,
+    Err(err) => send_error(wire, seq, &err.diag()).await?,
   }
   Ok(Control::Continue)
 }
@@ -372,6 +481,9 @@ async fn eval_expr(
       }
       if name.eq_ignore_ascii_case("version") {
         return Ok(Some(SERVER_VERSION.to_owned()));
+      }
+      if name.eq_ignore_ascii_case("last_insert_id") {
+        return Ok(Some(session.last_insert_id.to_string()));
       }
       Ok(Some(String::from("0")))
     }

@@ -1,6 +1,7 @@
 //! INSERT, UPDATE, DELETE and RETURNING lowering.
 
 use super::{
+  conflict::{rewrite_values, synthetic_values_name},
   oracle::{
     collect_sequence_call_li_of_exprs, collect_sequence_call_of_expr, is_oracle, split_rownum_where,
   },
@@ -12,9 +13,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if insert.with.is_some() {
       return Err(Error::Unsupported("WITH clause over the generic binder"));
     }
-    if insert.on_conflict.is_some() {
-      return Err(Error::Unsupported("ON CONFLICT over the generic binder"));
-    }
     let table = self.resolve_base_table(&insert.table)?;
     let target_col_li = if insert.column_li.is_empty() {
       table.active_col_li().map(|col| col.col_id).collect()
@@ -22,9 +20,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       self.target_column_li(&table, &insert.column_li)?
     };
     let target_cnt = target_col_li.len();
+    let alias = alias_of::<D>(insert.alias.as_ref(), &table);
     let col_start = self.plan.mark_col_ref();
-    for col in target_col_li {
-      self.plan.push_col_ref(col)?;
+    for col in &target_col_li {
+      self.plan.push_col_ref(*col)?;
     }
     let col_li = self.plan.col_range_tail(col_start)?;
     let (source_plan, source_li, row_len) = match &insert.source {
@@ -69,8 +68,12 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
       InsertSource::DefaultRow => (Some(self.plan.push_node(PlanNode::SingleRow)?), 0..0, 0),
     };
-    let alias = alias_of::<D>(insert.alias.as_ref(), &table);
-    let (returning_li, out_li) = self.bind_returning(&table, alias, &insert.returning_li)?;
+    let (returning_li, out_li) =
+      self.bind_returning(&table, alias.clone(), &insert.returning_li)?;
+    let on_conflict = match &insert.on_conflict {
+      Some(clause) => Some(self.bind_conflict(&table, &alias, &target_col_li, clause)?),
+      None => None,
+    };
     self.plan.push_source(SourceRef {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
@@ -89,12 +92,88 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       returning_li,
       returning_old_new: None,
       deferred_auto_id_li: Vec::new(),
-      on_conflict: None,
+      on_conflict,
       fk_li,
     })))?;
     Ok(SelectOut {
       plan: node,
       col_li: out_li,
+    })
+  }
+
+  /// Lowers one `ON CONFLICT` / `ON DUPLICATE KEY UPDATE` clause.
+  ///
+  /// The executor evaluates conflict actions against `existing || proposed`,
+  /// where `proposed` is the full target row. Proposed values are therefore
+  /// bound at `existing_width + column_position`, and `VALUES(col)` is
+  /// rewritten to address that proposed slot.
+  fn bind_conflict(
+    &mut self,
+    table: &TableSnapshot,
+    alias: &str,
+    _target_col_li: &[ColId],
+    clause: &IrConflictClause,
+  ) -> Result<OnConflictPlan> {
+    let existing = self.scope_of_table(table, alias.to_owned());
+    let base = existing.width();
+    let mut proposed = Scope::default();
+    for (slot, col) in table.active_col_li().enumerate() {
+      let slot = u32::try_from(slot).map_err(|_| Error::Internal("table width exceeds u32"))?;
+      proposed.push_conflict_slot(
+        &synthetic_values_name::<D>(col.name.as_str()),
+        base.saturating_add(slot),
+        col.pg_type,
+        !col.not_null,
+      );
+    }
+    let mut combined = existing;
+    combined.append(&proposed, 0);
+    let set_start = self.plan.mark_assignment();
+    let action = match &clause.action {
+      IrConflictAction::DoNothing => PlanConflictAction::Nothing,
+      IrConflictAction::DoUpdate {
+        set_li,
+        where_clause,
+      } => {
+        for assignment in set_li {
+          let name = fold::<D>(&assignment.target);
+          let col =
+            col_by_name::<D>(table, &name).ok_or_else(|| Error::UndefinedColumn { name })?;
+          let rewritten = rewrite_values::<D>(&assignment.value, &proposed);
+          let (value, _) = self.lower_expr(&rewritten, &combined)?;
+          self.plan.push_assignment(Assignment {
+            col_id: col.col_id,
+            value,
+          })?;
+        }
+        let where_clause = where_clause
+          .as_deref()
+          .map(|expr| {
+            let rewritten = rewrite_values::<D>(expr, &proposed);
+            self.lower_expr(&rewritten, &combined).map(|(id, _)| id)
+          })
+          .transpose()?;
+        PlanConflictAction::Update {
+          set_li: self.plan.assignment_range_tail(set_start)?,
+          where_clause,
+        }
+      }
+    };
+    let target_start = self.plan.mark_col_ref();
+    if let IrConflictTarget::ColumnList { column_li, .. } = &clause.target {
+      for ident in column_li {
+        let name = fold::<D>(ident);
+        let col = col_by_name::<D>(table, &name).ok_or_else(|| Error::UndefinedColumn { name })?;
+        self.plan.push_col_ref(col.col_id)?;
+      }
+    }
+    Ok(OnConflictPlan {
+      target_li: self.plan.col_range_tail(target_start)?,
+      where_clause: None,
+      using_filter: None,
+      check: None,
+      action,
+      required_priv: PrivFlag::NONE,
     })
   }
 

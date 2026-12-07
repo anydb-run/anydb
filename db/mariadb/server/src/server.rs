@@ -29,6 +29,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   auth::MariaDbAuth,
   command::{self, Control},
+  engine::MariaDbEngine,
   error::{Error, Result},
   host::{TENANT_ATTR, connect_attr},
   idle::MariaDbIdle,
@@ -78,6 +79,8 @@ pub struct MariaDbServer {
   node_id: u64,
   /// Next wire connection identifier.
   conn_id: Cell<u32>,
+  /// Shared storage engine, created on first use.
+  engine: RefCell<Option<Rc<MariaDbEngine>>>,
 }
 
 impl MariaDbServer {
@@ -99,7 +102,26 @@ impl MariaDbServer {
       usage: None,
       node_id: 0,
       conn_id: Cell::new(0),
+      engine: RefCell::new(None),
     }
+  }
+
+  /// Shares an already built storage engine across every session.
+  #[must_use]
+  pub fn with_engine(mut self, engine: Rc<MariaDbEngine>) -> Self {
+    self.engine = RefCell::new(Some(engine));
+    self
+  }
+
+  /// Borrows or lazily creates the shared storage engine.
+  fn engine(&self) -> Result<Rc<MariaDbEngine>> {
+    if let Some(engine) = self.engine.borrow().as_ref() {
+      return Ok(Rc::clone(engine));
+    }
+    let engine =
+      Rc::new(MariaDbEngine::try_new().ok_or(Error::Protocol("storage engine is unavailable"))?);
+    *self.engine.borrow_mut() = Some(Rc::clone(&engine));
+    Ok(engine)
   }
 
   /// Binds a deployment tenant used when no routing hint is present.
@@ -344,6 +366,7 @@ impl MariaDbServer {
     let usage_sink = self.usage.as_ref().map(UsageSender::sink);
     let mut session = MariaDbSession::new(login.auth.identity, self.node_id, usage_sink);
     session.client_deprecate_eof = response.capability & CLIENT_DEPRECATE_EOF != 0;
+    session.engine = Some(self.engine()?);
     if let Err(err) = wire
       .write_packet(&ok_payload(SERVER_STATUS_AUTOCOMMIT), seq.wrapping_add(1))
       .await
@@ -477,7 +500,7 @@ impl ProtocolServerSpi for MariaDbServer {
       // lose the open transaction, so the loop waits for the next command.
       // Parking also drops every buffered byte, so a pipelined command or a
       // partial frame must first be drained to a clean message boundary.
-      let can_park = !conn.session.in_txn;
+      let can_park = conn.session.is_clean_idle();
       if handled && can_park && idle_park_delay.is_zero() && conn.wire.is_clean_idle() {
         return self.park_conn(conn, abort);
       }

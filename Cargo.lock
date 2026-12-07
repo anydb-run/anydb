@@ -584,8 +584,13 @@ dependencies = [
 name = "anydb_mariadb_server"
 version = "0.1.0"
 dependencies = [
+ "anydb_autoid",
  "anydb_base",
+ "anydb_catalog",
  "anydb_engine_spi",
+ "anydb_exec",
+ "anydb_expr",
+ "anydb_kv",
  "anydb_mariadb_err",
  "anydb_mariadb_parser",
  "anydb_mariadb_proto",
@@ -593,7 +598,10 @@ dependencies = [
  "anydb_mariadb_repl",
  "anydb_mariadb_sysview",
  "anydb_net",
+ "anydb_plan",
+ "anydb_sql_dialect",
  "anydb_sql_ir",
+ "anydb_store",
  "anydb_tenant",
  "anydb_usage",
  "getrandom 0.4.3",

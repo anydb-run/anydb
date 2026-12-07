@@ -8,14 +8,16 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, SqlDialect};
 use anydb_sql_ir::{
-  BinaryOp, DeleteStmt, FromItem, FuncCall, Ident, InsertSource, InsertStmt, IrExpr, IrStmt,
-  JoinCondition, JoinKind, MergeAction, MergeSource, MergeStmt, MergeWhen, ObjectName, OrderByItem,
-  ParamRef, QueryStmt, SelectItem, SetExpr, SetOpKind, TableRef, UnaryOp, UpdateStmt,
+  BinaryOp, ConflictAction as IrConflictAction, ConflictClause as IrConflictClause,
+  ConflictTarget as IrConflictTarget, DeleteStmt, FromItem, FuncCall, Ident, InsertSource,
+  InsertStmt, IrExpr, IrStmt, JoinCondition, JoinKind, MergeAction, MergeSource, MergeStmt,
+  MergeWhen, ObjectName, OrderByItem, ParamRef, QueryStmt, SelectItem, SetExpr, SetOpKind,
+  TableRef, UnaryOp, UpdateStmt, WhenClause,
 };
 
 use crate::{
@@ -23,11 +25,11 @@ use crate::{
   catalog::{NoSysCatalog, SysCatalogProvider, TableSnapshot, ViewMeta},
   context::resolve_null_order,
   ir::{
-    Assignment, BoundValue, DeleteNode, DmlSequencePlan, ExprTy, FkScan, HierarchyPath,
-    HierarchyPlan, InsertNode, JoinNode, MergeActionPlan, MergeNode, MergeWhenPlan, OutputCol,
-    ParamInfo, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, SequenceCall, SequenceCallKind,
-    SequencePlan, Slot, SortKey, SourceRef, StmtKind, SysViewScanNode, SystemColumn, UpdateNode,
-    ViewScanNode, WindowFunc, WindowItem, WindowNode,
+    Assignment, BoundValue, ConflictAction as PlanConflictAction, DeleteNode, DmlSequencePlan,
+    ExprTy, FkScan, HierarchyPath, HierarchyPlan, InsertNode, JoinNode, MergeActionPlan, MergeNode,
+    MergeWhenPlan, OnConflictPlan, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, ProjectItem,
+    ScanNode, SequenceCall, SequenceCallKind, SequencePlan, Slot, SortKey, SourceRef, StmtKind,
+    SysViewScanNode, SystemColumn, UpdateNode, ViewScanNode, WindowFunc, WindowItem, WindowNode,
   },
 };
 
@@ -475,6 +477,7 @@ const fn lower_binary_op(op: BinaryOp) -> PlanBinaryOp {
 }
 
 mod catalog;
+mod conflict;
 mod dml;
 mod expr;
 mod oracle;

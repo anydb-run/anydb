@@ -23,6 +23,8 @@ impl InsertExec {
       check: None,
       probe_li,
       touched: HashSet::default(),
+      inserted_cnt: 0,
+      updated_cnt: 0,
       done: false,
     })
   }
@@ -64,6 +66,18 @@ impl InsertExec {
   /// Number of durable AutoID reservations issued so far.
   pub fn auto_id_fetch_cnt(&self) -> u64 {
     self.auto_id.as_ref().map_or(0, |auto| auto.fetch_cnt())
+  }
+
+  /// Rows this statement inserted.
+  #[inline]
+  pub const fn inserted_cnt(&self) -> usize {
+    self.inserted_cnt
+  }
+
+  /// Rows this statement replaced through its conflict action.
+  #[inline]
+  pub const fn updated_cnt(&self) -> usize {
+    self.updated_cnt
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -157,6 +171,7 @@ impl InsertExec {
         }
         return Err(Error::Store(err));
       }
+      self.inserted_cnt = self.inserted_cnt.saturating_add(1);
       if self.returning.is_some() {
         // The inserted row is exactly `full_row`; re-reading it would add a
         // round trip without observing any other value.
@@ -411,6 +426,7 @@ impl InsertExec {
         if !replaced {
           return Ok(());
         }
+        self.updated_cnt = self.updated_cnt.saturating_add(1);
         self.push_returning(out, existing_row, &updated, ctx)
       }
       ConflictActionSpec::Select { lock, where_clause } => {
