@@ -10,6 +10,14 @@ pub enum ParseError {
   /// Shared Oracle diagnostic propagated from a lower layer.
   #[error(transparent)]
   Db(#[from] OracleError),
+  /// Lexical or grammatical failure with its byte offset in the script.
+  #[error("syntax error at byte {offset}: {message}")]
+  Syntax {
+    /// Byte offset of the offending token.
+    offset: usize,
+    /// Human-readable detail.
+    message: String,
+  },
   /// The statement is valid but this front end does not implement it yet.
   #[error("Oracle front end does not implement: {0}")]
   NotImplemented(String),
@@ -19,6 +27,10 @@ impl From<IrError> for ParseError {
   fn from(err: IrError) -> Self {
     match err {
       IrError::Unsupported(feature) => Self::NotImplemented(feature.into_owned()),
+      IrError::Syntax { offset, message } => Self::Syntax { offset, message },
+      IrError::InvalidIdent(message) | IrError::InvalidLiteral(message) => {
+        Self::Syntax { offset: 0, message }
+      }
       other => Self::Db(diagnose(&other)),
     }
   }
