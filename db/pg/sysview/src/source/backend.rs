@@ -1,0 +1,288 @@
+use super::*;
+
+impl MetaSource for SnapshotSource {
+  fn tenant_at(&self, index: usize) -> Option<TenantId> {
+    (index == 0).then_some(self.tenant_id)
+  }
+
+  fn database_at(&self, tenant: TenantId, index: usize) -> Option<DatabaseMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self.db_li.get(index).cloned()
+  }
+
+  fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta> {
+    let _ = tenant;
+    let index = self.db_index.get(&db.get()).copied()?;
+    self.db_li.get(index).cloned()
+  }
+
+  fn schema_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SchemaMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self
+      .schema_index
+      .get(&(tenant.get(), db.get()))?
+      .get(index)?;
+    self.schema_li.get(slot).cloned()
+  }
+
+  fn schema_by_id(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Option<SchemaMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot_li = self.schema_index.get(&(tenant.get(), db.get()))?;
+    slot_li
+      .iter()
+      .map(|slot| &self.schema_li[*slot])
+      .find(|schema| schema.schema_id == schema_id)
+      .cloned()
+  }
+
+  fn table_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<TableSnapshot> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self
+      .table_index
+      .get(&(tenant.get(), db.get()))?
+      .get(index)?;
+    self.table_li.get(slot).cloned()
+  }
+
+  fn table_count(&self, tenant: TenantId, db: DatabaseId) -> u64 {
+    if tenant != self.tenant_id {
+      return 0;
+    }
+    self
+      .table_index
+      .get(&(tenant.get(), db.get()))
+      .map_or(0, |table_li| table_li.len() as u64)
+  }
+
+  fn table_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<TableSnapshot> {
+    let index = self.oid_index.get(&(tenant.get(), db.get(), oid))?;
+    self.table_li.get(*index).cloned()
+  }
+
+  fn table_by_name(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<TableSnapshot> {
+    let item_li = self.name_index.get(&name_hash(name))?;
+    let slot = item_li
+      .iter()
+      .find(|(tenant_id, db_id, schema, table_name, _)| {
+        *tenant_id == tenant.get()
+          && *db_id == db.get()
+          && *schema == schema_id.get()
+          && table_name == name
+      })
+      .map(|(_, _, _, _, slot)| *slot)?;
+    self.table_li.get(slot).cloned()
+  }
+
+  fn view_definition(&self, tenant: TenantId, db: DatabaseId, view_id: u32) -> Option<String> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self.view_def.get(&(db.get(), view_id)).cloned()
+  }
+
+  fn view_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<ViewMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self.view_index.get(&(tenant.get(), db.get()))?.get(index)?;
+    self.view_li.get(slot).cloned()
+  }
+
+  fn view_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<ViewMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot_li = self.view_index.get(&(tenant.get(), db.get()))?;
+    slot_li
+      .iter()
+      .map(|slot| &self.view_li[*slot])
+      .find(|view| view.view_id == oid)
+      .cloned()
+  }
+
+  fn sequence_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<SequenceMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self
+      .sequence_index
+      .get(&(tenant.get(), db.get()))?
+      .get(index)?;
+    self.sequence_li.get(slot).cloned()
+  }
+
+  fn enum_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot = *self.enum_index.get(&(tenant.get(), db.get()))?.get(index)?;
+    self.enum_li.get(slot).cloned()
+  }
+
+  fn enum_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
+    slot_li
+      .iter()
+      .map(|slot| &self.enum_li[*slot])
+      .find(|item| item.pg_oid == oid || item.array_oid == oid)
+      .cloned()
+  }
+
+  fn enum_by_name(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EnumTypeMeta> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    let slot_li = self.enum_index.get(&(tenant.get(), db.get()))?;
+    slot_li
+      .iter()
+      .map(|slot| &self.enum_li[*slot])
+      .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
+      .cloned()
+  }
+
+  fn role_at(&self, tenant: TenantId, index: usize) -> Option<RoleMeta> {
+    let slot = *self.role_index.get(&tenant.get())?.get(index)?;
+    self.role_li.get(slot).cloned()
+  }
+
+  fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<RoleMeta> {
+    let slot = self.role_oid_index.get(&(tenant.get(), oid))?;
+    self.role_li.get(*slot).cloned()
+  }
+
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<RoleMeta> {
+    let slot = self.role_id_index.get(&(tenant.get(), role_id.get()))?;
+    self.role_li.get(*slot).cloned()
+  }
+
+  fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta> {
+    self
+      .trigger_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn trigger_li_for_table(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Vec<TriggerMeta> {
+    self
+      .trigger_table_map
+      .get(&(tenant.get(), db.get(), table_oid))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn trigger_by_oid(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    oid: u32,
+  ) -> Option<anydb_pg_gen::TriggerMeta> {
+    self
+      .trigger_map
+      .get(&(tenant.get(), db.get()))?
+      .iter()
+      .find(|trigger| trigger.oid == oid)
+      .map(trigger_deparse_meta)
+  }
+
+  fn publication_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<PublicationMeta> {
+    self
+      .publication_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn subscription_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<SubscriptionMeta> {
+    self
+      .subscription_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn replication_slot_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ReplicationSlotMeta> {
+    self
+      .replication_slot_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn routine_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<RoutineMeta> {
+    self
+      .routine_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn extension_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ExtensionMeta> {
+    self
+      .extension_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn available_extension_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+  ) -> Vec<AvailableExtensionMeta> {
+    self
+      .available_extension_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  fn activity_li(&self) -> Vec<ActivityMeta> {
+    self.activity_li.clone()
+  }
+
+  fn replication_li(&self) -> Vec<ReplicationMeta> {
+    self.replication_li.clone()
+  }
+
+  fn signal_backend(&self, request: BackendSignal) -> bool {
+    let Some(signal_li) = &self.signal_li else {
+      return false;
+    };
+    signal_li.borrow_mut().push(request);
+    true
+  }
+}

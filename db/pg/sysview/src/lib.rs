@@ -46,9 +46,9 @@ pub use scan::{
 };
 pub use sequence::{SequenceRequest, SequenceState};
 pub use source::{
-  AvailableExtensionMeta, ExtensionMeta, MetaSource, PhysicalClamp, PublicationMeta,
-  PublicationTableMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource,
-  SubscriptionMeta, TableUsage, TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot,
-  schema_pg_oid,
+  ActivityMeta, AvailableExtensionMeta, BackendSignal, BackendSignalKind, ExtensionMeta,
+  MetaSource, PhysicalClamp, PublicationMeta, PublicationTableMeta, ReplicationMeta,
+  ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource, SubscriptionMeta, TableUsage,
+  TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
 };
 pub use usage::{carried_byte_sec, pg_size_pretty};
