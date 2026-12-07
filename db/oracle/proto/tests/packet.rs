@@ -1,10 +1,12 @@
 use anydb_base::EngineKind;
 use anydb_oracle_proto::{
-  DEFAULT_PORT, ENGINE, Error, TNS_DATA, TNS_HEADER_LEN, TNS_NULL, TnsHeader, split_packet,
+  DEFAULT_PORT, ENGINE, Error, MAX_TNS_PACKET, TNS_DATA, TNS_HEADER_LEN, TNS_NULL, TnsHeader,
+  TnsKind, TnsPacket, encode_packet, fragment_into, split_packet, split_packet_bounded,
+  split_packet_checked, write_packet,
 };
 
 #[test]
-fn packet_header_round_trips_through_the_wire_layout() {
+fn packet_header_round_trip_through_the_wire_layout() {
   let total = u16::try_from(TNS_HEADER_LEN + 5).expect("packet length fits u16");
   let header = TnsHeader::new(TNS_DATA, total);
   let mut buf = [0_u8; TNS_HEADER_LEN + 5];
@@ -70,4 +72,114 @@ fn engine_and_port_follow_the_oracle_engine() {
   assert_eq!(ENGINE, EngineKind::Oracle);
   assert_eq!(DEFAULT_PORT, EngineKind::Oracle.default_port());
   assert_eq!(DEFAULT_PORT, 1521);
+}
+
+#[test]
+fn every_packet_kind_round_trip() {
+  let kind_li = [
+    TnsKind::Connect,
+    TnsKind::Accept,
+    TnsKind::Ack,
+    TnsKind::Refuse,
+    TnsKind::Redirect,
+    TnsKind::Data,
+    TnsKind::Null,
+    TnsKind::Abort,
+    TnsKind::Resend,
+    TnsKind::Marker,
+  ];
+  for kind in kind_li {
+    let wire = encode_packet(kind, b"payload").expect("packet fits");
+    let packet = TnsPacket::decode(&wire).expect("decode");
+    assert_eq!(packet.header.packet_kind(), Some(kind));
+    assert_eq!(packet.body, b"payload");
+    let mut again = Vec::new();
+    packet.encode_into(&mut again).expect("re-encode");
+    assert_eq!(again, wire);
+    assert_eq!(TnsKind::from_u8(kind.as_u8()), Some(kind));
+  }
+}
+
+#[test]
+fn unknown_packet_kind_is_rejected() {
+  let mut wire = [0_u8; TNS_HEADER_LEN];
+  TnsHeader::new(0x7f, TNS_HEADER_LEN as u16)
+    .encode(&mut wire)
+    .expect("buffer fits");
+  assert!(matches!(
+    split_packet_checked(&wire),
+    Err(Error::BadPacketType(0x7f))
+  ));
+  assert!(matches!(
+    TnsPacket::decode(&wire),
+    Err(Error::BadPacketType(0x7f))
+  ));
+}
+
+#[test]
+fn oversized_packet_is_rejected_before_allocation() {
+  let payload = vec![0_u8; MAX_TNS_PACKET];
+  assert!(matches!(
+    encode_packet(TnsKind::Data, &payload),
+    Err(Error::PacketTooLarge { .. })
+  ));
+  let wire = encode_packet(TnsKind::Data, b"0123456789").expect("packet fits");
+  assert!(matches!(
+    split_packet_bounded(&wire, 12),
+    Err(Error::PacketTooLarge { len: 18, max: 12 })
+  ));
+}
+
+#[test]
+fn fragmentation_splits_payload_at_the_sdu() {
+  let payload = vec![0x5a_u8; 20_000];
+  let mut out = Vec::new();
+  let cnt = fragment_into(TnsKind::Data, &payload, 8192, &mut out).expect("fragment");
+  assert_eq!(cnt, 3);
+  let mut rest = out.as_slice();
+  let mut joined = Vec::new();
+  while !rest.is_empty() {
+    let (header, body) = split_packet(rest).expect("complete fragment");
+    assert_eq!(header.kind, TNS_DATA);
+    assert!(usize::from(header.total_len) <= 8192);
+    joined.extend_from_slice(body);
+    rest = &rest[usize::from(header.total_len)..];
+  }
+  assert_eq!(joined, payload);
+  assert!(fragment_into(TnsKind::Data, &[], 8192, &mut Vec::new()).expect("empty") == 0);
+}
+
+#[test]
+fn invalid_sdu_is_rejected() {
+  assert!(matches!(
+    fragment_into(TnsKind::Data, b"x", TNS_HEADER_LEN, &mut Vec::new()),
+    Err(Error::BadSdu(8))
+  ));
+  assert!(matches!(
+    fragment_into(TnsKind::Data, b"x", MAX_TNS_PACKET + 1, &mut Vec::new()),
+    Err(Error::BadSdu(_))
+  ));
+}
+
+#[test]
+fn packet_builder_rejects_inconsistent_header() {
+  let packet = TnsPacket {
+    header: TnsHeader::new(TNS_DATA, 12),
+    body: b"longer than declared",
+  };
+  assert!(matches!(
+    packet.encode_into(&mut Vec::new()),
+    Err(Error::BadLength(12))
+  ));
+  let packet = TnsPacket {
+    header: TnsHeader::new(0x7f, 9),
+    body: b"x",
+  };
+  assert!(matches!(
+    packet.encode_into(&mut Vec::new()),
+    Err(Error::BadPacketType(0x7f))
+  ));
+  let mut out = Vec::new();
+  write_packet(TnsKind::Marker, b"", &mut out).expect("write");
+  assert_eq!(out.len(), TNS_HEADER_LEN);
 }
