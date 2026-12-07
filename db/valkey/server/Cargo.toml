@@ -26,6 +26,11 @@ anydb_valkey_queue.workspace = true
 anydb_valkey_repl.workspace = true
 anydb_valkey_search.workspace = true
 anydb_valkey_store.workspace = true
-hio = { workspace = true, features = ["tcp"] }
+getrandom = "0.4.3"
+hio = { workspace = true, features = ["tcp", "tls", "sync"] }
+hio_buf.workspace = true
 hio_sync.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+sha2 = "0.11.3"
 thiserror = "2.0.21"

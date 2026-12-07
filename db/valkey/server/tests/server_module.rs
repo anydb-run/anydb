@@ -1,70 +1,189 @@
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+//! Module registration, multi-tenant login resolution and idle dehydration.
 
-use anydb_base::{EngineKind, TimeoutBudget};
+mod support;
+
+use core::mem::size_of;
+
+use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, EngineModuleSpi, IdleSessionSpi};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_repl::source_tag;
-use anydb_valkey_server::{LISTEN_PORT, ValkeyAuth, ValkeyIdle, ValkeyModule, ValkeyServer};
+use anydb_valkey_server::{LISTEN_PORT, ValkeyIdle, ValkeyModule, ValkeyServer, ValkeySession};
 use hio_sync::AbortSource;
+use hipstr::LocalHipStr;
+use support::{
+  block_on,
+  snapshot::{ROLE_ID, TENANT_ID, USER, auth},
+};
 
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
-      return value;
-    }
+fn login_req<'a>(role_name: &'a str, database_name: &'a str) -> EngineLoginReq<'a> {
+  EngineLoginReq {
+    engine: EngineKind::Valkey,
+    role_name,
+    database_name,
+    tenant_hint: None,
+    sni_host: None,
+    is_tls: false,
+    default_tenant: None,
   }
 }
 
 #[test]
-fn module_binds_valkey_contracts() {
+fn module_binds_valkey_contract() {
   assert_eq!(ValkeyModule::KIND, EngineKind::Valkey);
   assert_eq!(ValkeyModule::DEFAULT_PORT, 6379);
   assert_eq!(LISTEN_PORT, 6379);
 }
 
 #[test]
-fn server_defaults_to_resp2_and_idle_can_dehydrate() {
+fn server_defaults_to_resp2() {
   let server = ValkeyServer::default();
   assert_eq!(server.version(), RespVersion::Resp2);
-  assert!(ValkeyIdle.can_dehydrate());
-  assert_eq!(ValkeyIdle.idle_timeout_ms(), 0);
 }
 
 #[test]
-fn auth_rejects_foreign_engine() {
+fn resolve_user_at_tenant_and_select_u64_database() {
+  let auth = auth(&[]);
   let source = AbortSource::new();
-  let abort = source.token();
-  let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: "default",
-    database_name: "0",
-    tenant_hint: None,
-    sni_host: None,
-    is_tls: false,
-    default_tenant: None,
-  };
-  assert!(block_on(ValkeyAuth.resolve_auth(&req, TimeoutBudget::empty(), &abort)).is_err());
+  let req = login_req("alice@acme", "4294967296");
+  let lookup = block_on(EngineAuthSpi::resolve_auth(
+    &auth,
+    &req,
+    TimeoutBudget::empty(),
+    &source.token(),
+  ))
+  .expect("login");
+  assert_eq!(lookup.tenant_id(), TenantId::new(TENANT_ID));
+  assert_eq!(lookup.role_id(), RoleId::new(ROLE_ID));
+  assert_eq!(lookup.db_id(), DatabaseId::new(4_294_967_296));
 }
 
 #[test]
-fn auth_resolves_valkey_login() {
+fn sni_routes_before_every_other_hint() {
+  let auth = auth(&[]);
   let source = AbortSource::new();
-  let abort = source.token();
   let req = EngineLoginReq {
     engine: EngineKind::Valkey,
-    role_name: "acl_user@tenant_a",
+    role_name: USER,
     database_name: "0",
-    tenant_hint: None,
-    sni_host: None,
-    is_tls: false,
-    default_tenant: None,
+    tenant_hint: Some("wrong"),
+    sni_host: Some("acme.example.com"),
+    is_tls: true,
+    default_tenant: Some("also-wrong"),
   };
-  assert!(block_on(ValkeyAuth.resolve_auth(&req, TimeoutBudget::empty(), &abort)).is_ok());
-  assert_eq!(source_tag().get(), 4);
+  let lookup = block_on(EngineAuthSpi::resolve_auth(
+    &auth,
+    &req,
+    TimeoutBudget::empty(),
+    &source.token(),
+  ))
+  .expect("sni login");
+  assert_eq!(lookup.tenant_id(), TenantId::new(TENANT_ID));
+}
+
+#[test]
+fn auth_rejects_foreign_engine_and_bad_database() {
+  let auth = auth(&[]);
+  let source = AbortSource::new();
+  let foreign = EngineLoginReq {
+    engine: EngineKind::Pg,
+    ..login_req(USER, "0")
+  };
+  assert!(
+    block_on(EngineAuthSpi::resolve_auth(
+      &auth,
+      &foreign,
+      TimeoutBudget::empty(),
+      &source.token()
+    ))
+    .is_err()
+  );
+  let bad_db = login_req(USER, "not-a-number");
+  assert!(
+    block_on(EngineAuthSpi::resolve_auth(
+      &auth,
+      &bad_db,
+      TimeoutBudget::empty(),
+      &source.token()
+    ))
+    .is_err()
+  );
+}
+
+#[test]
+fn connection_lease_round_trips() {
+  let auth = auth(&[]);
+  let source = AbortSource::new();
+  let req = login_req(USER, "0");
+  let lookup = block_on(EngineAuthSpi::resolve_auth(
+    &auth,
+    &req,
+    TimeoutBudget::empty(),
+    &source.token(),
+  ))
+  .expect("login");
+  let lease = block_on(EngineAuthSpi::acquire_conn_lease(
+    &auth,
+    &lookup,
+    TimeoutBudget::empty(),
+    &source.token(),
+  ))
+  .expect("lease");
+  assert_eq!(lease.engine(), EngineKind::Valkey);
+  assert_eq!(lease.tenant_id(), TenantId::new(TENANT_ID));
+  block_on(EngineAuthSpi::release_conn_lease(&auth, lease)).expect("release");
+}
+
+#[test]
+fn idle_state_fits_the_budget_and_round_trips() {
+  assert!(size_of::<ValkeyIdle>() <= 112);
+  let mut session = ValkeySession::new(RespVersion::Resp3, 9, [3; 16], 0);
+  session.select(42);
+  session.client_name = Some(LocalHipStr::from("worker"));
+  let mut idle = ValkeyIdle::new(Box::new(session), None, true);
+  assert!(idle.can_dehydrate());
+  let overlay = idle.dehydrate_overlay().expect("overlay");
+  assert!(!overlay.payload.is_empty());
+  let cleared = idle.session.as_deref().expect("session");
+  assert_eq!(cleared.version, RespVersion::Resp2);
+  assert_eq!(cleared.db_id, DatabaseId::new(0));
+  idle
+    .rehydrate_overlay(0, &overlay.payload)
+    .expect("rehydrate");
+  let restored = idle.session.as_deref().expect("session");
+  assert_eq!(restored.version, RespVersion::Resp3);
+  assert_eq!(restored.db_id, DatabaseId::new(42));
+  assert_eq!(
+    restored.client_name.as_ref().map(LocalHipStr::as_str),
+    Some("worker")
+  );
+}
+
+#[test]
+fn clean_idle_rejects_open_surface() {
+  let session = ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0);
+  assert!(session.is_clean_idle());
+  let mut idle = ValkeyIdle::new(Box::new(session), None, true);
+  assert!(idle.can_dehydrate());
+  let session = idle.session.as_mut().expect("session");
+  session.in_multi = true;
+  assert!(!idle.can_dehydrate());
+  let session = idle.session.as_mut().expect("session");
+  session.in_multi = false;
+  session.subscribed = true;
+  assert!(!idle.can_dehydrate());
+  let session = idle.session.as_mut().expect("session");
+  session.subscribed = false;
+  session.partial_frame = true;
+  assert!(!idle.can_dehydrate());
+  let session = idle.session.as_mut().expect("session");
+  session.partial_frame = false;
+  session.buffered_byte = 7;
+  assert!(!idle.can_dehydrate());
+  let wire_dirty = ValkeyIdle::new(
+    Box::new(ValkeySession::new(RespVersion::Resp2, 1, [0; 16], 0)),
+    None,
+    false,
+  );
+  assert!(!wire_dirty.can_dehydrate());
+  assert_eq!(wire_dirty.idle_timeout_ms(), 0);
 }

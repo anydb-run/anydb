@@ -1,0 +1,102 @@
+//! Tenant snapshots and verifier material shared by the Valkey suites.
+
+use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_tenant::{
+  AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
+};
+use anydb_valkey_server::{ValkeyAuth, sha256};
+use hipstr::LocalHipStr;
+
+/// Routing tenant of the fixture catalog.
+pub const TENANT: &str = "acme";
+/// Login role of the fixture catalog.
+pub const USER: &str = "alice";
+/// Default role of the fixture catalog.
+pub const DEFAULT_USER: &str = "default";
+/// Plain password behind every verifier.
+pub const PASSWORD: &str = "secret";
+/// Tenant identifier of the fixture catalog.
+pub const TENANT_ID: u64 = 7;
+/// Role identifier of the named account.
+pub const ROLE_ID: u64 = 11;
+/// Role identifier of the default account.
+pub const DEFAULT_ROLE_ID: u64 = 12;
+
+/// Stored SHA-256 verifier of [`PASSWORD`].
+#[must_use]
+pub fn credential() -> AuthCredential {
+  AuthCredential::ValkeySha256(sha256(PASSWORD.as_bytes()))
+}
+
+/// Builds one tenant snapshot with the given ACL clauses on [`USER`].
+#[must_use]
+pub fn snapshot(acl_li: &[&str]) -> TenantSnapshot {
+  let tenant_id = TenantId::new(TENANT_ID);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::Valkey);
+  let acl_record_li = acl_li
+    .iter()
+    .map(|pattern| AclRecord {
+      tenant_id,
+      engine: EngineKind::Valkey,
+      role_id: RoleId::new(ROLE_ID),
+      pattern: LocalHipStr::from((*pattern).to_owned()),
+      flag: 0,
+      credential: AuthCredential::None,
+    })
+    .collect();
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from(TENANT),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![
+      role(tenant_id, RoleId::new(ROLE_ID), USER),
+      role(tenant_id, RoleId::new(DEFAULT_ROLE_ID), DEFAULT_USER),
+    ],
+    acl_li: acl_record_li,
+    binding_li: Vec::new(),
+  }
+}
+
+/// Builds one login role with the shared verifier.
+fn role(tenant_id: TenantId, role_id: RoleId, name: &str) -> TenantRole {
+  TenantRole {
+    tenant_id,
+    role_id,
+    engine: EngineKind::Valkey,
+    name: LocalHipStr::from(name.to_owned()),
+    credential: credential(),
+    scope: RoleScope::DatabaseScoped,
+    can_login: true,
+    bypass_rls: false,
+    can_replicate: false,
+    conn_limit: -1,
+    valid_until_us: None,
+    timeout_ceiling: TimeoutCeiling::default(),
+  }
+}
+
+/// Builds a local auth plane serving the fixture snapshot.
+#[must_use]
+pub fn auth(acl_li: &[&str]) -> ValkeyAuth {
+  auth_with_limit(acl_li, 0)
+}
+
+/// Builds a local auth plane whose tenant caps its connection count.
+#[must_use]
+pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> ValkeyAuth {
+  let auth = ValkeyAuth::local(8)
+    .expect("auth plane")
+    .with_default_tenant(TENANT);
+  let mut snapshot = snapshot(acl_li);
+  snapshot.meta.max_conn = max_conn;
+  auth.install_snapshot(snapshot);
+  auth
+}

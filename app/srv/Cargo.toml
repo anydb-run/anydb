@@ -30,7 +30,7 @@ pg = [
 ]
 mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server"]
 oracle = ["anydb/oracle"]
-valkey = ["anydb/valkey"]
+valkey = ["anydb/valkey", "dep:anydb_valkey_server"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -80,6 +80,7 @@ anydb_catalog = { workspace = true, optional = true }
 anydb_engine_spi = { workspace = true, optional = true }
 anydb_mariadb_server = { workspace = true, optional = true }
 anydb_net.workspace = true
+anydb_valkey_server = { workspace = true, optional = true }
 anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_proto = { workspace = true, optional = true }
