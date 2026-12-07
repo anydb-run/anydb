@@ -4,13 +4,29 @@
 //! client expects and owns the canonical error type reused by the Oracle
 //! parser, protocol, system-view, PL/SQL, replication and server crates.
 //!
-//! [`Error::native`] renders an [`anydb_base::Error`] through
-//! [`anydb_sql_dialect::OracleDialect`], while [`Error::diag`] exposes the exact
-//! code, `ORA` number and message a TNS error packet carries.
+//! - [`OraSpec`] is one Oracle 19c/23ai catalogue definition: numeric `ORA`
+//!   number, `ORA-xxxxx` spelling, SQLSTATE, PL/SQL condition and message.
+//! - [`lookup_ora`], [`lookup_sqlstate`] and [`lookup_condition`] resolve the
+//!   catalogue; [`format_ora_code`] renders an arbitrary numeric code.
+//! - [`OracleDiag`] is a fully resolved diagnostic, while [`OracleErr`] binds a
+//!   catalogue row to a message for the PL/SQL runtime.
+//! - [`validate_pragma_exception_init`] mirrors IvorySQL's
+//!   `pl_exception_type.c` SQLCODE validation.
+//! - [`Error`] keeps the canonical engine failure and exposes [`Error::diag`].
+//!
+//! The generated catalogue lives in three sorted shards per index so no source
+//! file exceeds 800 lines.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 
+mod catalogue;
+mod diag;
 mod error;
 
+pub use catalogue::{
+  ANSI_NO_DATA_FOUND, ORA_CNT, OraSpec, PRAGMA_EXCLUDED_SQLCODE, PRAGMA_MIN_SQLCODE,
+  lookup_condition, lookup_ora, lookup_sqlstate, ora_iter, validate_pragma_exception_init,
+};
+pub use diag::{OracleDiag, OracleErr, format_ora_code, map_base_error};
 pub use error::{Error, Result};
