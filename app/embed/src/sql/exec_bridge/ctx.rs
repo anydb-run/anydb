@@ -114,7 +114,7 @@ pub(crate) async fn prepare_exec_host(
       ctx.auth,
       ctx.bypass_rls,
       &mut guard,
-      PlHostOpts {
+      PlHostCfg {
         full_snapshot: true,
         budget: ctx.budget,
       },

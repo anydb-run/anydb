@@ -374,12 +374,12 @@ pub(super) fn static_sqlstate(code: &str) -> &'static str {
   }
 }
 
-/// Builds a system function host from session parts, without a `BridgeCtx`.
+/// Builds a system function host from explicit session inputs, without a `BridgeCtx`.
 ///
 /// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
 /// `pg_backend_pid()` and other session functions work without a live
 /// transaction bridge.
-pub(crate) fn build_sys_host_for_parts(
+pub(crate) fn build_sys_host_for_part(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   catalog: &EmbedCatalog,

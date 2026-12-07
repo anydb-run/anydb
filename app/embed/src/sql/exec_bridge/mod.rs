@@ -69,7 +69,7 @@ use super::{datum_text, pinned, resolve_type_and_elem, util, util::pg_config_nam
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   pl_host::PlSessionHost,
-  sql::dml::{PlHostOpts, build_pl_host, flush_pl_host, run_dml},
+  sql::dml::{PlHostCfg, build_pl_host, flush_pl_host, run_dml},
   tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };
 
@@ -96,7 +96,7 @@ pub(crate) use self::{
   },
   diag::{exec_diag, internal, store_diag},
   explain::execute_explain,
-  host::build_sys_host_for_parts,
+  host::build_sys_host_for_part,
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, from_row_image,

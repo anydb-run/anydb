@@ -213,7 +213,7 @@ impl EmbedSqlSession {
         &self.auth,
         self.bypass_rls,
         &mut guard,
-        dml::PlHostOpts {
+        dml::PlHostCfg {
           full_snapshot: true,
           budget,
         },
@@ -253,7 +253,7 @@ impl EmbedSqlSession {
               &self.auth,
               self.bypass_rls,
               &mut guard,
-              dml::PlHostOpts {
+              dml::PlHostCfg {
                 full_snapshot: true,
                 budget,
               },

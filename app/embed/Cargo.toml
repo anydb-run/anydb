@@ -211,6 +211,11 @@ path = "tests/tier2_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "routine_txn_test"
+path = "tests/routine_txn_test.rs"
+required-features = ["pg"]
+
+[[test]]
 name = "pgadmin_compat_test"
 path = "tests/pgadmin_compat_test.rs"
 required-features = ["pg"]
