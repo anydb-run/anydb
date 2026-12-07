@@ -1,0 +1,529 @@
+//! Outbound `PSYNC2` coordinator for Valkey 9 replicas.
+
+use core::str;
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
+
+use crate::{
+  backlog::ReplBacklog,
+  error::{Error, Result},
+  replid::{ReplIdentity, is_repl_id},
+};
+
+/// Largest replication argument accepted before any allocation.
+pub const MAX_REPL_ARG_BYTES: usize = 1024;
+
+/// Tenant and database served by one outbound replication stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplScope {
+  /// Tenant owning the stream.
+  pub tenant_id: TenantId,
+  /// Database exported by the stream.
+  pub db_id: DatabaseId,
+}
+
+impl ReplScope {
+  /// Builds one scope.
+  #[inline]
+  #[must_use]
+  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+    Self { tenant_id, db_id }
+  }
+}
+
+/// Static configuration of one outbound stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplCfg {
+  /// Tenant and database exported by the primary.
+  pub scope: ReplScope,
+  /// Hard byte bound of the replication backlog.
+  pub max_backlog_bytes: usize,
+  /// RESP dialect used for replies.
+  pub version: RespVersion,
+}
+
+impl ReplCfg {
+  /// Builds the default RESP2 configuration of one scope.
+  #[inline]
+  #[must_use]
+  pub const fn new(scope: ReplScope, max_backlog_bytes: usize) -> Self {
+    Self {
+      scope,
+      max_backlog_bytes,
+      version: RespVersion::Resp2,
+    }
+  }
+}
+
+/// Per-connection replication state negotiated by `REPLCONF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplSession {
+  /// Scope this transport authenticated for.
+  pub scope: ReplScope,
+  /// Port announced by the replica, when any.
+  pub listening_port: Option<u16>,
+  /// Whether the replica negotiated the EOF-streamed RDB capability.
+  pub eof_cap: bool,
+  /// Whether the replica negotiated `PSYNC2`.
+  pub psync2_cap: bool,
+  /// Last offset acknowledged by the replica.
+  pub ack_offset: u64,
+}
+
+impl ReplSession {
+  /// Builds a session bound to one scope.
+  #[inline]
+  #[must_use]
+  pub const fn new(scope: ReplScope) -> Self {
+    Self {
+      scope,
+      listening_port: None,
+      eof_cap: false,
+      psync2_cap: false,
+      ack_offset: 0,
+    }
+  }
+}
+
+/// One attached replica as reported by `ROLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replica {
+  /// Monotonic attachment identifier.
+  pub id: u64,
+  /// Advertised address.
+  pub ip: String,
+  /// Advertised listening port.
+  pub port: u16,
+  /// Last acknowledged byte offset.
+  pub ack_offset: u64,
+}
+
+/// Result of one `PSYNC` or `SYNC` negotiation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResyncPlan {
+  /// `+FULLRESYNC` or `+CONTINUE` reply bytes.
+  pub reply: Vec<u8>,
+  /// Whether the backlog tail resumes the replica.
+  pub partial: bool,
+  /// Backlog bytes following the reply; empty for a full resync.
+  pub stream: Vec<u8>,
+  /// Primary offset at negotiation time.
+  pub offset: u64,
+}
+
+/// Reply produced by [`OutboundRepl::handle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplReply {
+  /// No reply is sent, as with `REPLCONF ACK`.
+  None,
+  /// Complete reply bytes.
+  Bytes(Vec<u8>),
+  /// Resync negotiation followed by an RDB snapshot or a backlog tail.
+  Resync(ResyncPlan),
+}
+
+/// Outbound replication state of one Valkey primary.
+#[derive(Debug)]
+pub struct OutboundRepl {
+  cfg: ReplCfg,
+  identity: ReplIdentity,
+  backlog: ReplBacklog,
+  replica_li: Vec<Replica>,
+  next_replica_id: u64,
+  aof_fsync: bool,
+}
+
+impl OutboundRepl {
+  /// Starts a primary with a fresh random identity.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an invalid backlog bound or an entropy-source failure.
+  pub fn new(cfg: ReplCfg) -> Result<Self> {
+    Self::with_identity(cfg, ReplIdentity::generate()?)
+  }
+
+  /// Starts a primary from a restored identity.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an invalid backlog bound.
+  pub fn with_identity(cfg: ReplCfg, identity: ReplIdentity) -> Result<Self> {
+    let mut backlog = ReplBacklog::new(cfg.max_backlog_bytes)?;
+    backlog.seek(identity.offset());
+    Ok(Self {
+      cfg,
+      identity,
+      backlog,
+      replica_li: Vec::new(),
+      next_replica_id: 0,
+      aof_fsync: false,
+    })
+  }
+
+  /// Current replication identity.
+  #[inline]
+  #[must_use]
+  pub const fn identity(&self) -> &ReplIdentity {
+    &self.identity
+  }
+
+  /// Retained backlog.
+  #[inline]
+  #[must_use]
+  pub const fn backlog(&self) -> &ReplBacklog {
+    &self.backlog
+  }
+
+  /// Attached replica list.
+  #[inline]
+  #[must_use]
+  pub fn replica_li(&self) -> &[Replica] {
+    &self.replica_li
+  }
+
+  /// Records that the local AOF is fsynced, which `WAITAOF` reports.
+  #[inline]
+  pub const fn set_aof_fsync(&mut self, enabled: bool) {
+    self.aof_fsync = enabled;
+  }
+
+  /// Appends emitted write-frame bytes to the stream.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an offset overflow.
+  pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
+    self.identity.advance(bytes.len())?;
+    self.backlog.push(bytes)
+  }
+
+  /// Rotates the identity after a restart and keeps the previous history slot.
+  ///
+  /// # Errors
+  ///
+  /// Forwards an entropy-source failure.
+  pub fn rotate(&mut self) -> Result<()> {
+    self.identity.rotate()
+  }
+
+  /// Registers one replica and returns its attachment identifier.
+  pub fn attach_replica(&mut self, ip: &str, port: u16) -> u64 {
+    self.next_replica_id = self.next_replica_id.saturating_add(1);
+    let id = self.next_replica_id;
+    self.replica_li.push(Replica {
+      id,
+      ip: ip.to_owned(),
+      port,
+      ack_offset: 0,
+    });
+    id
+  }
+
+  /// Removes one replica after its transport closes.
+  pub fn detach_replica(&mut self, id: u64) -> bool {
+    let Some(index) = self.replica_li.iter().position(|replica| replica.id == id) else {
+      return false;
+    };
+    self.replica_li.remove(index);
+    true
+  }
+
+  /// Advances the acknowledgement offset of one attached replica.
+  pub fn ack_replica(&mut self, id: u64, offset: u64) -> bool {
+    let Some(replica) = self.replica_li.iter_mut().find(|replica| replica.id == id) else {
+      return false;
+    };
+    replica.ack_offset = replica.ack_offset.max(offset);
+    true
+  }
+
+  /// Dispatches one replication command.
+  ///
+  /// # Errors
+  ///
+  /// Rejects a malformed command, an oversized or control-bearing argument,
+  /// and a request from another tenant or database.
+  pub fn handle(&mut self, session: &mut ReplSession, arg_li: &[&[u8]]) -> Result<ReplReply> {
+    let Some((command, rest)) = arg_li.split_first() else {
+      return Err(Error::Protocol("empty replication command"));
+    };
+    for arg in arg_li {
+      validate_arg(arg)?;
+    }
+    if command.eq_ignore_ascii_case(b"REPLCONF") {
+      self.replconf(session, rest)
+    } else if command.eq_ignore_ascii_case(b"PSYNC") {
+      self.psync(session, rest)
+    } else if command.eq_ignore_ascii_case(b"SYNC") {
+      self.sync(session, rest)
+    } else if command.eq_ignore_ascii_case(b"WAIT") {
+      self.wait(session, rest)
+    } else if command.eq_ignore_ascii_case(b"WAITAOF") {
+      self.wait_aof(session, rest)
+    } else if command.eq_ignore_ascii_case(b"ROLE") {
+      self.role(session, rest)
+    } else {
+      Err(Error::Protocol("unsupported replication command"))
+    }
+  }
+
+  /// Handles `REPLCONF` option pairs.
+  fn replconf(&mut self, session: &mut ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+      return Err(Error::Protocol("REPLCONF expects option/value pairs"));
+    }
+    let mut answer = false;
+    for pair in rest.as_chunks::<2>().0 {
+      let (name, value) = (pair[0], pair[1]);
+      if name.eq_ignore_ascii_case(b"listening-port") {
+        session.listening_port = Some(parse_port(value)?);
+        answer = true;
+      } else if name.eq_ignore_ascii_case(b"capa") {
+        if value.eq_ignore_ascii_case(b"eof") {
+          session.eof_cap = true;
+        } else if value.eq_ignore_ascii_case(b"psync2") {
+          session.psync2_cap = true;
+        } else {
+          return Err(Error::Protocol("unsupported replication capability"));
+        }
+        answer = true;
+      } else if name.eq_ignore_ascii_case(b"ack") {
+        session.ack_offset = parse_u64(value)?;
+      } else {
+        return Err(Error::Protocol("unsupported REPLCONF option"));
+      }
+    }
+    if answer {
+      let reply = encode_vec(&RespFrame::Simple(b"OK"), self.cfg.version)?;
+      Ok(ReplReply::Bytes(reply))
+    } else {
+      Ok(ReplReply::None)
+    }
+  }
+
+  /// Handles `PSYNC <replid> <offset>`.
+  ///
+  /// A replica announces the one-based position of the next byte it expects,
+  /// so `-1` and the `?` identifier force a full resync.
+  fn psync(&self, session: &ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if rest.len() != 2 {
+      return Err(Error::Protocol("PSYNC expects a replication id and offset"));
+    }
+    let repl_id = rest[0];
+    let offset = parse_psync_offset(rest[1])?;
+    if repl_id != b"?" && !is_repl_id(repl_id) {
+      return Err(Error::Protocol(
+        "replication id is not 40 hexadecimal bytes",
+      ));
+    }
+    let plan = match offset {
+      Some(offset) if repl_id != b"?" => match self.partial_stream(repl_id, offset) {
+        Some(stream) => self.partial_plan(stream)?,
+        None => self.full_plan()?,
+      },
+      _ => self.full_plan()?,
+    };
+    Ok(ReplReply::Resync(plan))
+  }
+
+  /// Handles legacy `SYNC`.
+  fn sync(&self, session: &ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if !rest.is_empty() {
+      return Err(Error::Protocol("SYNC takes no argument"));
+    }
+    // Legacy SYNC has no status line: the RDB payload follows immediately.
+    Ok(ReplReply::Resync(ResyncPlan {
+      reply: Vec::new(),
+      partial: false,
+      stream: Vec::new(),
+      offset: self.identity.offset(),
+    }))
+  }
+
+  /// Handles `WAIT <numreplicas> <timeout>`.
+  fn wait(&self, session: &ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if rest.len() != 2 {
+      return Err(Error::Protocol("WAIT expects a replica count and timeout"));
+    }
+    let _replicas = parse_u64(rest[0])?;
+    let _timeout = parse_u64(rest[1])?;
+    let acked = self.count_acked(self.identity.offset());
+    let reply = encode_vec(
+      &RespFrame::Integer(i64::try_from(acked).unwrap_or(i64::MAX)),
+      self.cfg.version,
+    )?;
+    Ok(ReplReply::Bytes(reply))
+  }
+
+  /// Handles `WAITAOF <numlocal> <numreplicas> <timeout>`.
+  fn wait_aof(&self, session: &ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if rest.len() != 3 {
+      return Err(Error::Protocol(
+        "WAITAOF expects local, replica and timeout counts",
+      ));
+    }
+    let local = parse_u64(rest[0])?;
+    let _replicas = parse_u64(rest[1])?;
+    let _timeout = parse_u64(rest[2])?;
+    let local_ok = if local == 0 || self.aof_fsync {
+      1_i64
+    } else {
+      0_i64
+    };
+    let acked = self.count_acked(self.identity.offset());
+    let frame_li = vec![
+      RespFrame::Integer(local_ok),
+      RespFrame::Integer(i64::try_from(acked).unwrap_or(i64::MAX)),
+    ];
+    let reply = encode_vec(&RespFrame::Array(Some(frame_li)), self.cfg.version)?;
+    Ok(ReplReply::Bytes(reply))
+  }
+
+  /// Handles `ROLE`.
+  fn role(&self, session: &ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
+    self.check_scope(session)?;
+    if !rest.is_empty() {
+      return Err(Error::Protocol("ROLE takes no argument"));
+    }
+    let port_text_li: Vec<String> = self
+      .replica_li
+      .iter()
+      .map(|replica| replica.port.to_string())
+      .collect();
+    let ack_text_li: Vec<String> = self
+      .replica_li
+      .iter()
+      .map(|replica| replica.ack_offset.to_string())
+      .collect();
+    let mut replica_frame_li = Vec::with_capacity(self.replica_li.len());
+    for ((replica, port_text), ack_text) in self
+      .replica_li
+      .iter()
+      .zip(port_text_li.iter())
+      .zip(ack_text_li.iter())
+    {
+      replica_frame_li.push(RespFrame::Array(Some(vec![
+        RespFrame::Bulk(Some(replica.ip.as_bytes())),
+        RespFrame::Bulk(Some(port_text.as_bytes())),
+        RespFrame::Bulk(Some(ack_text.as_bytes())),
+      ])));
+    }
+    let offset = i64::try_from(self.identity.offset()).unwrap_or(i64::MAX);
+    let frame = RespFrame::Array(Some(vec![
+      RespFrame::Bulk(Some(b"master")),
+      RespFrame::Integer(offset),
+      RespFrame::Array(Some(replica_frame_li)),
+    ]));
+    Ok(ReplReply::Bytes(encode_vec(&frame, self.cfg.version)?))
+  }
+
+  /// Rejects a session authenticated for another tenant or database.
+  fn check_scope(&self, session: &ReplSession) -> Result<()> {
+    if session.scope == self.cfg.scope {
+      Ok(())
+    } else {
+      Err(Error::Scope)
+    }
+  }
+
+  /// Returns the backlog tail for a valid partial resync.
+  ///
+  /// `request_offset` is the one-based next-byte position sent by the replica;
+  /// the backlog itself indexes bytes from zero, so the lookup subtracts one.
+  fn partial_stream(&self, repl_id: &[u8], request_offset: u64) -> Option<Vec<u8>> {
+    let current = repl_id == self.identity.repl_id();
+    let legacy = self.identity.second_repl_offset() != 0
+      && repl_id == self.identity.repl_id2()
+      && request_offset <= self.identity.second_repl_offset();
+    if !current && !legacy {
+      return None;
+    }
+    let offset = request_offset.checked_sub(1)?;
+    self.backlog.slice_from(offset)
+  }
+
+  /// Builds a `+FULLRESYNC` plan.
+  fn full_plan(&self) -> Result<ResyncPlan> {
+    let mut line = Vec::with_capacity(64);
+    line.extend_from_slice(b"FULLRESYNC ");
+    line.extend_from_slice(self.identity.repl_id());
+    line.push(b' ');
+    line.extend_from_slice(self.identity.offset().to_string().as_bytes());
+    let reply = encode_vec(&RespFrame::Simple(&line), self.cfg.version)?;
+    Ok(ResyncPlan {
+      reply,
+      partial: false,
+      stream: Vec::new(),
+      offset: self.identity.offset(),
+    })
+  }
+
+  /// Builds a `+CONTINUE` plan carrying the backlog tail.
+  fn partial_plan(&self, stream: Vec<u8>) -> Result<ResyncPlan> {
+    let mut line = Vec::with_capacity(48);
+    line.extend_from_slice(b"CONTINUE ");
+    line.extend_from_slice(self.identity.repl_id());
+    let reply = encode_vec(&RespFrame::Simple(&line), self.cfg.version)?;
+    Ok(ResyncPlan {
+      reply,
+      partial: true,
+      stream,
+      offset: self.identity.offset(),
+    })
+  }
+
+  /// Counts replicas that acknowledged at least `offset`.
+  fn count_acked(&self, offset: u64) -> usize {
+    self
+      .replica_li
+      .iter()
+      .filter(|replica| replica.ack_offset >= offset)
+      .count()
+  }
+}
+
+/// Rejects an oversized or control-bearing replication argument.
+fn validate_arg(arg: &[u8]) -> Result<()> {
+  if arg.len() > MAX_REPL_ARG_BYTES {
+    return Err(Error::Protocol("replication argument is too large"));
+  }
+  if arg.iter().any(|byte| *byte < 0x20 || *byte == 0x7F) {
+    return Err(Error::Protocol("control byte in replication argument"));
+  }
+  Ok(())
+}
+
+/// Parses one `PSYNC` offset, mapping the `-1` full-resync sentinel to `None`.
+fn parse_psync_offset(raw: &[u8]) -> Result<Option<u64>> {
+  if raw == b"-1" {
+    return Ok(None);
+  }
+  Ok(Some(parse_u64(raw)?))
+}
+
+/// Parses one unsigned decimal argument.
+fn parse_u64(raw: &[u8]) -> Result<u64> {
+  let text = str::from_utf8(raw).map_err(|_| Error::Protocol("argument is not ASCII"))?;
+  if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    return Err(Error::Protocol("argument is not an unsigned decimal"));
+  }
+  text
+    .parse::<u64>()
+    .map_err(|_| Error::Protocol("argument overflows a 64-bit offset"))
+}
+
+/// Parses one non-zero TCP port.
+fn parse_port(raw: &[u8]) -> Result<u16> {
+  let port = parse_u64(raw)?;
+  if port == 0 || port > u64::from(u16::MAX) {
+    return Err(Error::Protocol("replication port is out of range"));
+  }
+  Ok(port as u16)
+}
