@@ -250,7 +250,7 @@ pub struct OrderByItem<'a> {
   /// Direction.
   pub dir: SortDir,
   /// Null placement.
-  pub nulls: NullOrder,
+  pub null_order: NullOrder,
   /// `USING operator`.
   pub using_op: Option<LocalHipStr<'a>>,
   /// Source span.

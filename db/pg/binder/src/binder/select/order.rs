@@ -27,7 +27,7 @@ impl<C: CatalogView> Binder<'_, C> {
       key_li.push(SortKey {
         expr,
         dir: item.dir,
-        null_order: item.nulls,
+        null_order: item.null_order,
       });
     }
     if !key_li.is_empty() {

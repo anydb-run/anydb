@@ -470,7 +470,7 @@ pub(crate) fn write_index_elem_at(
     SortDir::Asc => out.push_str(" ASC"),
     SortDir::Desc => out.push_str(" DESC"),
   }
-  match elem.nulls {
+  match elem.null_order {
     NullOrder::Default => {}
     NullOrder::First => out.push_str(" NULLS FIRST"),
     NullOrder::Last => out.push_str(" NULLS LAST"),

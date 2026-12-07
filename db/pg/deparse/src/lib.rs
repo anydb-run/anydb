@@ -1,17 +1,17 @@
 //! PostgreSQL 19 AST deparsing and `pg_get_*` definition rendering.
 //!
 //! [`deparse`] turns a bound or freshly parsed [`anydb_parser`] arena into
-//! schema-qualified, fully parenthesized PostgreSQL 19 text. [`defs`] renders
+//! schema-qualified, fully parenthesized PostgreSQL 19 text. [`def`] renders
 //! the `pg_get_*` definitions from catalog descriptors. Both reuse the
 //! dialect-aware writer and `EXPLAIN` diagnostics of [`anydb_gen`], while the
 //! PostgreSQL-only failure kinds stay in this crate.
 
-mod defs;
+mod def;
 mod deparse;
 mod error;
 mod writer;
 
-pub use defs::{
+pub use def::{
   ArgMode, FunctionArgMeta, FunctionMeta, PartitionBound, PartitionStrategy, RuleAction, RuleMeta,
   TriggerEvent, TriggerMeta, TriggerTiming, pg_get_constraintdef, pg_get_expr,
   pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result,

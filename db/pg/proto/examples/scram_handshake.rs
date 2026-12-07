@@ -1,10 +1,8 @@
 //! Run one full SCRAM-SHA-256 handshake between the client and server sides.
 
-use std::error::Error;
+use anydb_pg_proto::{ClientExchange, ScramResult, ServerExchange, ServerSecret};
 
-use anydb_pg_proto::{ClientExchange, ServerExchange, ServerSecret};
-
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> ScramResult<()> {
   // A verifier is normally read from pg_authid; deriving one from a password
   // keeps this example self-contained.
   let salt = b"0123456789abcdef";

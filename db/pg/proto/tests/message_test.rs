@@ -244,7 +244,7 @@ fn startup_round_trip() {
   assert_eq!(param.len(), 4);
   assert_eq!(param.user(), Some("alice"));
   assert_eq!(param.database(), Some("app"));
-  assert_eq!(param.options(), Some("-c search_path=public"));
+  assert_eq!(param.option(), Some("-c search_path=public"));
   assert_eq!(param.application_name(), Some("anydb-cli"));
 
   let packet = FeStartupPacket::StartupMessage {

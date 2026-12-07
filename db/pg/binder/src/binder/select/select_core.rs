@@ -120,7 +120,7 @@ impl<C: CatalogView> Binder<'_, C> {
         sort_key_li.push(SortKey {
           expr: output,
           dir: item.dir,
-          null_order: item.nulls,
+          null_order: item.null_order,
         });
       }
     }

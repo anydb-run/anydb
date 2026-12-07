@@ -122,7 +122,7 @@ fn full_select_shape() {
     panic!("expected ORDER BY");
   };
   assert_eq!(first.dir, SortDir::Desc);
-  assert_eq!(first.nulls, NullOrder::First);
+  assert_eq!(first.null_order, NullOrder::First);
   let Node::OrderBy(second) = parsed.arena.node(parsed.arena.list_slice(stmt.order_li)[1]) else {
     panic!("expected ORDER BY");
   };
@@ -229,7 +229,7 @@ fn order_by_using_allows_nulls_and_locking_groups_names() {
   let Node::OrderBy(item) = parsed.arena.node(parsed.arena.list_slice(stmt.order_li)[0]) else {
     panic!("expected ORDER BY");
   };
-  assert_eq!(item.nulls, NullOrder::Last);
+  assert_eq!(item.null_order, NullOrder::Last);
   assert_eq!(item.using_op.as_ref().unwrap().as_str(), ">");
   let Node::Locking(locking) = parsed
     .arena
