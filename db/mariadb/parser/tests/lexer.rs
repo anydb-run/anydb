@@ -57,7 +57,7 @@ fn ansi_quotes_turn_double_quotes_into_identifiers() {
     ..ParseOpt::default()
   };
   let stmt_li = parse_opt(r#"SELECT "Col" FROM "T""#, opt);
-  let anydb_sql_ir::IrStmt::Select(query) = &stmt_li[0] else {
+  let IrStmt::Select(query) = &stmt_li[0] else {
     panic!("expected SELECT");
   };
   let IrExpr::Column { name, .. } = first_expr(query) else {
@@ -82,7 +82,7 @@ fn backslash_escapes_are_controlled_by_parse_options() {
     ..ParseOpt::default()
   };
   let raw = parse_opt(r"SELECT 'a\nb'", opt);
-  let anydb_sql_ir::IrStmt::Select(query) = &raw[0] else {
+  let IrStmt::Select(query) = &raw[0] else {
     panic!("expected SELECT");
   };
   assert_eq!(string_value(first_expr(query)), "a\\nb");
@@ -102,6 +102,62 @@ fn charset_introducers_and_bit_literals_are_decoded() {
 fn doubled_quotes_decode_to_one_quote() {
   let query = select(r"SELECT 'it''s'");
   assert_eq!(string_value(first_expr(&query)), "it's");
+}
+
+#[test]
+fn doubled_double_quotes_decode_to_one_double_quote() {
+  let query = select(r#"SELECT "it""s""#);
+  assert_eq!(string_value(first_expr(&query)), "it\"s");
+}
+
+#[test]
+fn unterminated_quotes_are_rejected() {
+  for sql in [
+    "SELECT 'abc",
+    r#"SELECT "abc"#,
+    "SELECT `abc",
+    "SELECT /*!40101 'abc */",
+  ] {
+    assert!(MariaDbParser::parse_sql(sql).is_err(), "{sql}");
+  }
+}
+
+#[test]
+fn versioned_comment_end_inside_a_string_does_not_truncate() {
+  let query = select("SELECT /*!40101 'a*/b' */");
+  assert_eq!(string_value(first_expr(&query)), "a*/b");
+}
+
+#[test]
+fn versioned_comment_body_supports_nested_comments() {
+  let query = select("SELECT /*!40101 /* inner */ 1 */");
+  assert!(matches!(first_expr(&query), IrExpr::Int(1)));
+}
+
+#[test]
+fn comments_above_the_server_version_are_ignored() {
+  for sql in [
+    "SELECT 1 /*!80011 + 2 */",
+    "SELECT 1 /*!999999 + 2 */",
+    "SELECT 1 /*M!130202 + 2 */",
+  ] {
+    let query = select(sql);
+    assert!(matches!(first_expr(&query), IrExpr::Int(1)), "{sql}");
+  }
+}
+
+#[test]
+fn comments_at_the_server_version_execute() {
+  let query = select("SELECT /*M!130201 3 */");
+  assert!(matches!(first_expr(&query), IrExpr::Int(3)));
+}
+
+#[test]
+fn delimiter_word_inside_a_statement_is_not_a_directive() {
+  let query = select("SELECT\ndelimiter AS d\nFROM t");
+  let item = &core(&query).item_li[0];
+  assert_eq!(column_name(&item.expr).0, "delimiter");
+  assert_eq!(item.alias.as_ref().map(|alias| alias.as_str()), Some("d"));
 }
 
 #[test]

@@ -1,9 +1,9 @@
 use anydb_mariadb_proto::{
   BinaryDate, BinaryDateTime, BinaryRow, BinaryTime, BinaryValue, COLUMN_FLAG_NOT_NULL,
   COLUMN_FLAG_PRIMARY_KEY, COLUMN_FLAG_UNSIGNED, ColumnDefinition41, Error, MYSQL_TYPE_BLOB,
-  MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG,
-  MYSQL_TYPE_LONGLONG, MYSQL_TYPE_TIME, MYSQL_TYPE_VAR_STRING, TextRow, encode_binary_row,
-  encode_text_row, text_column,
+  MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_INT24,
+  MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_TIME, MYSQL_TYPE_VAR_STRING, TextRow,
+  encode_binary_row, encode_text_row, text_column,
 };
 
 fn column(name: &'static [u8], column_type: u8, flag: u16) -> ColumnDefinition41<'static> {
@@ -123,6 +123,25 @@ fn binary_row_round_trips_every_value_family() {
   assert_eq!(row.len(), column_li.len());
   assert!(!row.is_null(0));
   assert!(row.is_null(9));
+  let decoded_li: Vec<_> = row
+    .value_iter()
+    .map(|value| value.expect("value decodes"))
+    .collect();
+  assert_eq!(decoded_li.as_slice(), value_li.as_slice());
+}
+
+#[test]
+fn binary_row_carries_mediumint_in_four_bytes() {
+  let column_li = [
+    column(b"s", MYSQL_TYPE_INT24, 0),
+    column(b"u", MYSQL_TYPE_INT24, COLUMN_FLAG_UNSIGNED),
+  ];
+  let value_li = [BinaryValue::Int(-8_388_608), BinaryValue::Uint(16_777_215)];
+  let mut wire = Vec::new();
+  encode_binary_row(&column_li, &value_li, &mut wire).expect("binary row encodes");
+  // One header byte, one bitmap byte and two four-byte integers.
+  assert_eq!(wire.len(), 1 + 1 + 4 + 4);
+  let row = BinaryRow::decode(&wire, &column_li).expect("binary row decodes");
   let decoded_li: Vec<_> = row
     .value_iter()
     .map(|value| value.expect("value decodes"))

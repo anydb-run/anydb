@@ -36,7 +36,7 @@ pub(crate) fn parse_type(parser: &mut Parser<'_>) -> IrResult<TypeName> {
   if parser.at_symbol("(") {
     typmod = parse_modifier(parser, kind)?;
   }
-  let unsigned = parse_suffix(parser);
+  let unsigned = parse_suffix(parser)?;
   let mut name = base.to_owned();
   let sql_type = if unsigned {
     name.push_str(" unsigned");
@@ -146,7 +146,7 @@ fn skip_until_close(parser: &mut Parser<'_>) -> IrResult<()> {
 }
 
 /// Consumes type suffixes and returns whether the type is unsigned.
-fn parse_suffix(parser: &mut Parser<'_>) -> bool {
+fn parse_suffix(parser: &mut Parser<'_>) -> IrResult<bool> {
   let mut unsigned = false;
   loop {
     if parser.eat_word("UNSIGNED") || parser.eat_word("ZEROFILL") {
@@ -157,16 +157,16 @@ fn parse_suffix(parser: &mut Parser<'_>) -> bool {
       continue;
     }
     if parser.eat_word("CHARACTER") {
-      parser.eat_word("SET");
-      let _ = parser.ident();
+      parser.expect_word("SET")?;
+      let _ = parser.ident()?;
       continue;
     }
     if parser.eat_word("CHARSET") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
       continue;
     }
     if parser.eat_word("COLLATE") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
       continue;
     }
     if parser.eat_word("PRECISION") {
@@ -174,7 +174,7 @@ fn parse_suffix(parser: &mut Parser<'_>) -> bool {
     }
     break;
   }
-  unsigned
+  Ok(unsigned)
 }
 
 /// Maps a signed integer scalar type to its unsigned counterpart.

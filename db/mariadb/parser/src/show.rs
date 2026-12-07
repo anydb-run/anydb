@@ -23,10 +23,10 @@ pub(crate) fn parse_show(parser: &mut Parser<'_>) -> IrResult<IrStmt> {
     ));
   }
   if parser.eat_word("DATABASES") {
-    return Ok(show(ShowTarget::DatabaseList, None));
+    return Ok(show(ShowTarget::DatabaseList, parse_filter(parser)?));
   }
   if parser.eat_word("SCHEMAS") {
-    return Ok(show(ShowTarget::SchemaList, None));
+    return Ok(show(ShowTarget::SchemaList, parse_filter(parser)?));
   }
   if parser.eat_word("TABLE") {
     parser.expect_word("STATUS")?;

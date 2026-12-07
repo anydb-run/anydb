@@ -37,6 +37,17 @@ fn show_database_and_schema_lists_are_distinct() {
 }
 
 #[test]
+fn show_database_and_schema_lists_carry_a_like_filter() {
+  let database = show("SHOW DATABASES LIKE 'app%'");
+  assert_eq!(database.target, ShowTarget::DatabaseList);
+  assert_eq!(database.filter.as_deref(), Some("app%"));
+
+  let schema = show("SHOW SCHEMAS LIKE 'tenant_%'");
+  assert_eq!(schema.target, ShowTarget::SchemaList);
+  assert_eq!(schema.filter.as_deref(), Some("tenant_%"));
+}
+
+#[test]
 fn show_table_status_keeps_the_schema() {
   let show = show("SHOW TABLE STATUS FROM app");
   assert_eq!(

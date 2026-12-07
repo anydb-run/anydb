@@ -4,9 +4,9 @@ use crate::{
   buf::{Reader, read_lenenc_value, write_lenenc_str, write_u16_le, write_u32_le, write_u64_le},
   error::{Error, Result},
   type_code::{
-    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_LONG,
-    MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP,
-    MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, is_string_type,
+    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_FLOAT, MYSQL_TYPE_INT24,
+    MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NULL, MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME,
+    MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, is_string_type,
   },
 };
 
@@ -104,7 +104,9 @@ impl<'a> BinaryValue<'a> {
           Ok(Self::Int(i64::from(r.u16_le()? as i16)))
         }
       }
-      MYSQL_TYPE_LONG => {
+      // MYSQL_TYPE_INT24 is transmitted in four bytes, exactly like
+      // MYSQL_TYPE_LONG.
+      MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
         if unsigned {
           Ok(Self::Uint(u64::from(r.u32_le()?)))
         } else {
@@ -146,7 +148,7 @@ impl<'a> BinaryValue<'a> {
       }
       MYSQL_TYPE_TINY => encode_int(*self, 1, out),
       MYSQL_TYPE_SHORT | MYSQL_TYPE_YEAR => encode_int(*self, 2, out),
-      MYSQL_TYPE_LONG => encode_int(*self, 4, out),
+      MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => encode_int(*self, 4, out),
       MYSQL_TYPE_LONGLONG => encode_int(*self, 8, out),
       MYSQL_TYPE_FLOAT => match self {
         Self::Float(value) => {

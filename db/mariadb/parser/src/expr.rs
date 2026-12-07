@@ -10,8 +10,8 @@ use anydb_sql_ir::{
 
 use crate::{
   lexer::{TokenKind, decode_string},
+  sql_type::parse_type,
   stmt::Parser,
-  types::parse_type,
 };
 
 const BP_OR: u8 = 1;
@@ -79,7 +79,7 @@ fn parse_bp(parser: &mut Parser<'_>, min_bp: u8) -> IrResult<IrExpr> {
   let mut lhs = parse_prefix(parser)?;
   loop {
     if parser.eat_word("COLLATE") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
       continue;
     }
     if parser.at_word("IS") {
@@ -347,8 +347,9 @@ fn parse_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
     }
     TokenKind::Str => {
       parser.advance();
+      let quote = parser.string_quote(token.pos);
       Ok(IrExpr::Text(
-        decode_string(token.text, parser.opt.backslash_escape).into(),
+        decode_string(token.text, quote, parser.opt.backslash_escape).into(),
       ))
     }
     TokenKind::Param => {
@@ -361,9 +362,16 @@ fn parse_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
     }
     TokenKind::Variable => {
       parser.advance();
+      let mut part_li = vec![Ident::new(token.text)];
+      while parser.eat_symbol(".") {
+        part_li.push(parser.ident()?);
+      }
+      let Some(name) = part_li.pop() else {
+        return parser.error("expected variable reference");
+      };
       Ok(IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new(token.text),
+        qualifier_li: part_li,
+        name,
       })
     }
     TokenKind::Quoted => parse_column_chain(parser),
@@ -441,11 +449,11 @@ fn parse_word_prefix(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
     }
     if word.eq_ignore_ascii_case("x") {
       parser.advance();
-      return Ok(IrExpr::Bytea(hex_bytes(&parser.string()?)?));
+      return Ok(IrExpr::Bytea(hex_byte_li(&parser.string()?)?));
     }
     if word.eq_ignore_ascii_case("b") {
       parser.advance();
-      return Ok(IrExpr::Bytea(bit_bytes(&parser.string()?)?));
+      return Ok(IrExpr::Bytea(bit_byte_li(&parser.string()?)?));
     }
     if let Some(charset) = word.strip_prefix('_') {
       parser.advance();
@@ -606,7 +614,7 @@ fn parse_convert(parser: &mut Parser<'_>) -> IrResult<IrExpr> {
   parser.expect_symbol("(")?;
   let expr = parse_expr(parser)?;
   let to = if parser.eat_word("USING") {
-    let _ = parser.ident();
+    let _ = parser.ident()?;
     TypeName::new(SqlType::Varchar)
   } else {
     parser.expect_symbol(",")?;
@@ -720,7 +728,7 @@ fn number_expr(text: &str) -> IrResult<IrExpr> {
 }
 
 /// Decodes an `X'...'` hexadecimal literal.
-fn hex_bytes(raw: &str) -> IrResult<Vec<u8>> {
+fn hex_byte_li(raw: &str) -> IrResult<Vec<u8>> {
   let byte_li = raw.as_bytes();
   if !byte_li.len().is_multiple_of(2) {
     return Err(IrError::InvalidLiteral(raw.to_owned()));
@@ -745,7 +753,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 /// Decodes a `B'...'` bit literal, padding the final byte on the right.
-fn bit_bytes(raw: &str) -> IrResult<Vec<u8>> {
+fn bit_byte_li(raw: &str) -> IrResult<Vec<u8>> {
   let mut out = Vec::new();
   let mut byte = 0u8;
   let mut bit_count = 0u32;

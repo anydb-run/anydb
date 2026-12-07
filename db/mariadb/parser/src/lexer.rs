@@ -60,7 +60,7 @@ pub(crate) fn tokenize<'a>(src: &'a str, opt: &ParseOpt) -> IrResult<Vec<Token<'
       continue;
     }
     if byte == b'\'' {
-      let (text, end) = scan_quote(src, i, b'\'', opt.backslash_escape);
+      let (text, end) = scan_quote(src, i, b'\'', opt.backslash_escape)?;
       token_li.push(Token {
         kind: TokenKind::Str,
         text,
@@ -71,9 +71,9 @@ pub(crate) fn tokenize<'a>(src: &'a str, opt: &ParseOpt) -> IrResult<Vec<Token<'
     }
     if byte == b'"' {
       let (text, end) = if opt.ansi_quote {
-        scan_quote(src, i, b'"', false)
+        scan_quote(src, i, b'"', false)?
       } else {
-        scan_quote(src, i, b'"', opt.backslash_escape)
+        scan_quote(src, i, b'"', opt.backslash_escape)?
       };
       let kind = if opt.ansi_quote {
         TokenKind::Quoted
@@ -85,7 +85,7 @@ pub(crate) fn tokenize<'a>(src: &'a str, opt: &ParseOpt) -> IrResult<Vec<Token<'
       continue;
     }
     if byte == b'`' {
-      let (text, end) = scan_quote(src, i, b'`', false);
+      let (text, end) = scan_quote(src, i, b'`', false)?;
       token_li.push(Token {
         kind: TokenKind::Quoted,
         text,
@@ -184,14 +184,16 @@ pub(crate) fn tokenize<'a>(src: &'a str, opt: &ParseOpt) -> IrResult<Vec<Token<'
   Ok(token_li)
 }
 
-/// Decodes the body of a character string literal.
-pub(crate) fn decode_string(raw: &str, backslash: bool) -> String {
+/// Decodes the body of a character string literal delimited by `quote`.
+///
+/// A doubled delimiter (`''` or `""`) decodes to one delimiter character.
+pub(crate) fn decode_string(raw: &str, quote: char, backslash: bool) -> String {
   let mut out = String::with_capacity(raw.len());
   let mut char_li = raw.chars();
   while let Some(ch) = char_li.next() {
-    if ch == '\'' {
-      if char_li.as_str().starts_with('\'') {
-        out.push('\'');
+    if ch == quote {
+      if char_li.as_str().starts_with(quote) {
+        out.push(quote);
         char_li.next();
       } else {
         out.push(ch);
@@ -239,7 +241,11 @@ pub(crate) fn decode_ident(raw: &str, quote: char) -> String {
 }
 
 /// Scans one quoted token and returns its inner text plus the end offset.
-fn scan_quote(src: &str, start: usize, quote: u8, backslash: bool) -> (&str, usize) {
+///
+/// # Errors
+///
+/// Returns a syntax error when the closing delimiter is missing.
+fn scan_quote(src: &str, start: usize, quote: u8, backslash: bool) -> IrResult<(&str, usize)> {
   let byte_li = src.as_bytes();
   let mut i = start + 1;
   while i < byte_li.len() {
@@ -253,11 +259,11 @@ fn scan_quote(src: &str, start: usize, quote: u8, backslash: bool) -> (&str, usi
         i += 2;
         continue;
       }
-      return (&src[start + 1..i], i + 1);
+      return Ok((&src[start + 1..i], i + 1));
     }
     i += 1;
   }
-  (&src[start + 1..], byte_li.len())
+  syntax(start, "unterminated quoted token")
 }
 
 /// Returns `true` when `--` starts a line comment at `start`.

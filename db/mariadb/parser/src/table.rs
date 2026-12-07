@@ -6,7 +6,7 @@ use anydb_sql_ir::{
   TableDef,
 };
 
-use crate::{expr::parse_expr, lexer::TokenKind, stmt::Parser, types::parse_type};
+use crate::{expr::parse_expr, lexer::TokenKind, sql_type::parse_type, stmt::Parser};
 
 /// One inline index collected while scanning a table definition.
 struct IndexAux {
@@ -60,9 +60,7 @@ pub(crate) fn parse_create_table(
     }
   }
   parser.expect_symbol(")")?;
-  while !parser.at_eof() {
-    parser.advance();
-  }
+  parse_table_option_li(parser)?;
   let mut stmt_li = vec![IrStmt::Ddl(Box::new(DdlStmt {
     action: DdlAction::CreateTable {
       table: table.clone(),
@@ -89,6 +87,72 @@ pub(crate) fn parse_create_table(
     })));
   }
   Ok(stmt_li)
+}
+
+/// Parses the table option list following a `CREATE TABLE` definition.
+fn parse_table_option_li(parser: &mut Parser<'_>) -> IrResult<()> {
+  loop {
+    if parser.at_eof() {
+      return Ok(());
+    }
+    if parser.at_word("PARTITION") {
+      parse_partition_clause(parser)?;
+      continue;
+    }
+    if parser.at_word("SELECT") || parser.eat_word("AS") {
+      let _ = parser.parse_query()?;
+      continue;
+    }
+    if parser.eat_word("DEFAULT") {
+      if parser.at_eof() {
+        return parser.error("expected table option after DEFAULT");
+      }
+      continue;
+    }
+    if parser.eat_word("ENGINE")
+      || parser.eat_word("ROW_FORMAT")
+      || parser.eat_word("CHARSET")
+      || parser.eat_word("COLLATE")
+    {
+      parser.eat_symbol("=");
+      let _ = parser.ident()?;
+    } else if parser.eat_word("CHARACTER") {
+      parser.expect_word("SET")?;
+      parser.eat_symbol("=");
+      let _ = parser.ident()?;
+    } else if parser.eat_word("COMMENT") {
+      parser.eat_symbol("=");
+      let _ = parser.string()?;
+    } else if parser.eat_word("AUTO_INCREMENT") || parser.eat_word("KEY_BLOCK_SIZE") {
+      parser.eat_symbol("=");
+      let _ = parser.integer()?;
+    } else if parser.eat_word("COMPRESSION") {
+      parser.eat_symbol("=");
+      parse_table_option_value(parser)?;
+    } else {
+      return parser.error("unexpected table option");
+    }
+  }
+}
+
+/// Parses a scalar table option value that may be a string or a word.
+fn parse_table_option_value(parser: &mut Parser<'_>) -> IrResult<()> {
+  if parser.peek().kind == TokenKind::Str {
+    let _ = parser.string()?;
+  } else {
+    let _ = parser.ident()?;
+  }
+  Ok(())
+}
+
+/// Parses a terminal `PARTITION BY ...` clause that the IR does not model.
+fn parse_partition_clause(parser: &mut Parser<'_>) -> IrResult<()> {
+  parser.expect_word("PARTITION")?;
+  parser.expect_word("BY")?;
+  while !parser.at_eof() {
+    parser.advance();
+  }
+  Ok(())
 }
 
 /// Parses one `ALTER TABLE ... ADD` action.
@@ -230,21 +294,24 @@ fn parse_column(parser: &mut Parser<'_>) -> IrResult<ColumnOut> {
       });
     } else if parser.eat_word("COMMENT") {
       def.comment = Some(parser.string()?.into());
+    } else if parser.eat_word("FIRST") {
+    } else if parser.eat_word("AFTER") {
+      let _ = parser.ident()?;
     } else if parser.eat_word("ON") {
       parser.expect_word("UPDATE")?;
-      let _ = parse_expr(parser)?;
+      parse_expr(parser)?;
     } else if parser.eat_word("GENERATED") {
       parser.eat_word("ALWAYS");
       parser.expect_word("AS")?;
       parser.expect_symbol("(")?;
-      let _ = parse_expr(parser)?;
+      parse_expr(parser)?;
       parser.expect_symbol(")")?;
       parser.eat_word("VIRTUAL");
       parser.eat_word("STORED");
       parser.eat_word("PERSISTENT");
     } else if parser.eat_word("AS") {
       parser.expect_symbol("(")?;
-      let _ = parse_expr(parser)?;
+      parse_expr(parser)?;
       parser.expect_symbol(")")?;
       parser.eat_word("VIRTUAL");
       parser.eat_word("STORED");
@@ -262,16 +329,16 @@ fn parse_column(parser: &mut Parser<'_>) -> IrResult<ColumnOut> {
     } else if parser.eat_word("REFERENCES") {
       constraint_li.push(parse_reference(parser, vec![name.clone()])?);
     } else if parser.eat_word("COLLATE") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
     } else if parser.eat_word("CHARACTER") {
-      parser.eat_word("SET");
-      let _ = parser.ident();
+      parser.expect_word("SET")?;
+      let _ = parser.ident()?;
     } else if parser.eat_word("CHARSET") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
     } else if parser.eat_word("SRID") {
-      let _ = parser.integer();
+      let _ = parser.integer()?;
     } else if parser.eat_word("COLUMN_FORMAT") || parser.eat_word("STORAGE") {
-      let _ = parser.ident();
+      let _ = parser.ident()?;
     } else if parser.eat_word("INVISIBLE")
       || parser.eat_word("VISIBLE")
       || parser.eat_word("VIRTUAL")
@@ -302,8 +369,9 @@ fn parse_table_constraint(
   }
   if parser.eat_word("PRIMARY") {
     parser.expect_word("KEY")?;
-    parse_index_method(parser);
+    let _ = parse_index_method(parser)?;
     let column_li = parse_ident_li(parser)?;
+    let _ = parse_index_option_li(parser)?;
     constraint_li.push(TableConstraint {
       name,
       kind: ConstraintKind::PrimaryKey(column_li),
@@ -313,9 +381,10 @@ fn parse_table_constraint(
   if parser.eat_word("UNIQUE") {
     parser.eat_word("KEY");
     parser.eat_word("INDEX");
-    let index_name = parse_optional_index_name(parser);
-    let method = parse_index_method(parser);
+    let index_name = parse_optional_index_name(parser)?;
+    let mut method = parse_index_method(parser)?;
     let column_li = parse_index_column_li(parser)?;
+    method = method.or(parse_index_option_li(parser)?);
     if name.is_none() && index_name.is_some() {
       index_li.push(IndexAux {
         name: index_name,
@@ -333,7 +402,7 @@ fn parse_table_constraint(
   }
   if parser.eat_word("FOREIGN") {
     parser.expect_word("KEY")?;
-    let _ = parse_optional_index_name(parser);
+    let _ = parse_optional_index_name(parser)?;
     let column_li = parse_ident_li(parser)?;
     let mut foreign = parse_reference(parser, column_li)?;
     foreign.name = name;
@@ -365,13 +434,10 @@ fn parse_table_constraint(
   } else {
     return parser.error("expected table constraint");
   };
-  let index_name = parse_optional_index_name(parser);
-  let method = method.or(parse_index_method(parser));
+  let index_name = parse_optional_index_name(parser)?;
+  let mut method = method.or(parse_index_method(parser)?);
   let column_li = parse_index_column_li(parser)?;
-  if parser.eat_word("WITH") {
-    parser.expect_word("PARSER")?;
-    let _ = parser.ident();
-  }
+  method = method.or(parse_index_option_li(parser)?);
   index_li.push(IndexAux {
     name: index_name,
     column_li,
@@ -480,31 +546,58 @@ pub(crate) fn parse_index_column_li(parser: &mut Parser<'_>) -> IrResult<Vec<Ind
 }
 
 /// Parses an optional `USING method` clause.
-fn parse_index_method(parser: &mut Parser<'_>) -> Option<&'static str> {
+fn parse_index_method(parser: &mut Parser<'_>) -> IrResult<Option<&'static str>> {
   if !parser.eat_word("USING") {
-    return None;
+    return Ok(None);
   }
+  Ok(Some(parse_using_kind(parser)?))
+}
+
+/// Parses `BTREE` or `HASH` after `USING`.
+fn parse_using_kind(parser: &mut Parser<'_>) -> IrResult<&'static str> {
   let token = parser.peek();
-  if token.kind == TokenKind::Word {
-    parser.advance();
-    if token.text.eq_ignore_ascii_case("BTREE") {
-      Some("btree")
-    } else if token.text.eq_ignore_ascii_case("HASH") {
-      Some("hash")
-    } else {
-      Some("btree")
-    }
-  } else {
-    None
+  if token.kind != TokenKind::Word {
+    return parser.error("expected BTREE or HASH");
   }
+  let method = if token.text.eq_ignore_ascii_case("HASH") {
+    "hash"
+  } else if token.text.eq_ignore_ascii_case("BTREE") {
+    "btree"
+  } else {
+    return parser.error("expected BTREE or HASH");
+  };
+  parser.advance();
+  Ok(method)
+}
+
+/// Parses trailing key options and returns the access method they declare.
+fn parse_index_option_li(parser: &mut Parser<'_>) -> IrResult<Option<&'static str>> {
+  let mut method = None;
+  loop {
+    if parser.eat_word("USING") {
+      method = Some(parse_using_kind(parser)?);
+    } else if parser.eat_word("COMMENT") {
+      let _ = parser.string()?;
+    } else if parser.eat_word("KEY_BLOCK_SIZE") {
+      parser.eat_symbol("=");
+      let _ = parser.integer()?;
+    } else if parser.eat_word("WITH") {
+      parser.expect_word("PARSER")?;
+      let _ = parser.ident()?;
+    } else if parser.eat_word("VISIBLE") || parser.eat_word("INVISIBLE") {
+    } else {
+      break;
+    }
+  }
+  Ok(method)
 }
 
 /// Parses an optional index name before a column list.
-fn parse_optional_index_name(parser: &mut Parser<'_>) -> Option<Ident> {
+fn parse_optional_index_name(parser: &mut Parser<'_>) -> IrResult<Option<Ident>> {
   if parser.at_symbol("(") || parser.at_word("USING") {
-    return None;
+    return Ok(None);
   }
-  parser.ident().ok()
+  Ok(Some(parser.ident()?))
 }
 
 /// Extracts identifier text from index expressions for a unique constraint.

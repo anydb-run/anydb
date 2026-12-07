@@ -200,7 +200,17 @@ impl<'a> Parser<'a> {
       return self.error("expected string literal");
     }
     let token = self.advance();
-    Ok(decode_string(token.text, self.opt.backslash_escape))
+    let quote = self.string_quote(token.pos);
+    Ok(decode_string(token.text, quote, self.opt.backslash_escape))
+  }
+
+  /// Returns the delimiter of the string token starting at `pos`.
+  pub(crate) fn string_quote(&self, pos: usize) -> char {
+    if self.src.as_bytes().get(pos) == Some(&b'"') {
+      '"'
+    } else {
+      '\''
+    }
   }
 
   /// Parses an unsigned decimal integer.
@@ -283,7 +293,7 @@ impl<'a> Parser<'a> {
   fn parse_transaction(&mut self) -> IrResult<TxnStmt> {
     if self.eat_word("BEGIN") {
       self.eat_word("WORK");
-      self.eat_work_qualifier();
+      self.eat_work_qualifier()?;
       return Ok(TxnStmt::Begin {
         isolation: IsolationLevel::Default,
         read_only: false,
@@ -291,7 +301,7 @@ impl<'a> Parser<'a> {
     }
     if self.eat_word("COMMIT") {
       self.eat_word("WORK");
-      self.eat_commit_qualifier();
+      self.eat_commit_qualifier()?;
       return Ok(TxnStmt::Commit);
     }
     if self.eat_word("ROLLBACK") {
@@ -300,7 +310,7 @@ impl<'a> Parser<'a> {
         self.eat_word("SAVEPOINT");
         return Ok(TxnStmt::RollbackToSavepoint(self.ident()?));
       }
-      self.eat_commit_qualifier();
+      self.eat_commit_qualifier()?;
       return Ok(TxnStmt::Rollback);
     }
     if self.eat_word("SAVEPOINT") {
@@ -312,7 +322,7 @@ impl<'a> Parser<'a> {
     }
     if self.eat_word("START") {
       self.expect_word("TRANSACTION")?;
-      self.eat_work_qualifier();
+      self.eat_work_qualifier()?;
       return Ok(TxnStmt::Begin {
         isolation: IsolationLevel::Default,
         read_only: false,
@@ -322,25 +332,29 @@ impl<'a> Parser<'a> {
   }
 
   /// Consumes optional `READ WRITE`, `READ ONLY` and `WITH CONSISTENT SNAPSHOT`.
-  fn eat_work_qualifier(&mut self) {
+  fn eat_work_qualifier(&mut self) -> IrResult<()> {
     if self.eat_word("WITH") {
-      self.eat_word("CONSISTENT");
-      self.eat_word("SNAPSHOT");
+      self.expect_word("CONSISTENT")?;
+      self.expect_word("SNAPSHOT")?;
     }
-    if self.eat_word("READ") {
-      self.eat_word("WRITE");
-      self.eat_word("ONLY");
+    if self.eat_word("READ") && !self.eat_word("WRITE") {
+      self.expect_word("ONLY")?;
     }
+    Ok(())
   }
 
   /// Consumes optional `AND [NO] CHAIN` and `[NO] RELEASE`.
-  fn eat_commit_qualifier(&mut self) {
+  fn eat_commit_qualifier(&mut self) -> IrResult<()> {
     if self.eat_word("AND") {
       self.eat_word("NO");
-      self.eat_word("CHAIN");
+      self.expect_word("CHAIN")?;
     }
-    let _ = self.eat_word("NO");
-    let _ = self.eat_word("RELEASE");
+    if self.eat_word("NO") {
+      self.expect_word("RELEASE")?;
+    } else {
+      self.eat_word("RELEASE");
+    }
+    Ok(())
   }
 
   /// Synthesises the end token used when the cursor runs past the stream.

@@ -123,7 +123,7 @@ fn parse_primary(parser: &mut Parser<'_>) -> IrResult<FromItem> {
     return Ok(item);
   }
   let name = parser.object_name()?;
-  parse_partition(parser);
+  parse_partition(parser)?;
   if parser.at_symbol("(") {
     parser.expect_symbol("(")?;
     let arg_li = if parser.at_symbol(")") {
@@ -139,7 +139,7 @@ fn parse_primary(parser: &mut Parser<'_>) -> IrResult<FromItem> {
       alias,
     });
   }
-  parse_index_hint(parser);
+  parse_index_hint(parser)?;
   let alias = parse_alias(parser)?;
   Ok(FromItem::Table { name, alias })
 }
@@ -155,21 +155,22 @@ fn apply_alias(item: &mut FromItem, alias: Ident) {
 }
 
 /// Parses `PARTITION (...)` and discards it.
-fn parse_partition(parser: &mut Parser<'_>) {
+fn parse_partition(parser: &mut Parser<'_>) -> IrResult<()> {
   if !parser.eat_word("PARTITION") {
-    return;
+    return Ok(());
   }
-  if !parser.eat_symbol("(") {
-    return;
-  }
-  while !parser.at_symbol(")") && !parser.at_eof() {
+  parser.expect_symbol("(")?;
+  while !parser.at_symbol(")") {
+    if parser.at_eof() {
+      return parser.error("unterminated PARTITION list");
+    }
     parser.advance();
   }
-  parser.eat_symbol(")");
+  parser.expect_symbol(")")
 }
 
 /// Parses and discards a table index hint.
-fn parse_index_hint(parser: &mut Parser<'_>) {
+fn parse_index_hint(parser: &mut Parser<'_>) -> IrResult<()> {
   loop {
     if !(parser.at_word("USE") || parser.at_word("FORCE") || parser.at_word("IGNORE")) {
       break;
@@ -179,19 +180,22 @@ fn parse_index_hint(parser: &mut Parser<'_>) {
     }
     parser.advance();
     parser.advance();
-    if parser.eat_word("FOR")
-      && !parser.eat_word("JOIN")
-      && (parser.eat_word("ORDER") || parser.eat_word("GROUP"))
-    {
-      parser.eat_word("BY");
-    }
-    if parser.eat_symbol("(") {
-      while !parser.at_symbol(")") && !parser.at_eof() {
-        parser.advance();
+    if parser.eat_word("FOR") && !parser.eat_word("JOIN") {
+      if !(parser.eat_word("ORDER") || parser.eat_word("GROUP")) {
+        return parser.error("expected JOIN, ORDER BY or GROUP BY");
       }
-      parser.eat_symbol(")");
+      parser.expect_word("BY")?;
     }
+    parser.expect_symbol("(")?;
+    while !parser.at_symbol(")") {
+      if parser.at_eof() {
+        return parser.error("unterminated index hint");
+      }
+      parser.advance();
+    }
+    parser.expect_symbol(")")?;
   }
+  Ok(())
 }
 
 /// Parses an optional table alias.

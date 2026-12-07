@@ -188,7 +188,7 @@ impl Parser<'_> {
       Vec::new()
     };
     if self.eat_word("WITH") {
-      self.eat_word("ROLLUP");
+      self.expect_word("ROLLUP")?;
     }
     let having = if self.eat_word("HAVING") {
       Some(Box::new(parse_expr(self)?))

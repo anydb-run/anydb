@@ -6,7 +6,7 @@ use anydb_sql_ir::{
 };
 
 use crate::{
-  expr::parse_expr,
+  expr::{parse_expr, parse_order_li},
   lexer::TokenKind,
   stmt::Parser,
   table::{parse_add_action, parse_column_action, parse_create_table, parse_index_column_li},
@@ -61,9 +61,7 @@ fn parse_create(parser: &mut Parser<'_>) -> IrResult<Vec<IrStmt>> {
   if parser.eat_word("DATABASE") || parser.eat_word("SCHEMA") {
     let if_not_exists = parse_if_not_exists(parser)?;
     let name = parser.object_name()?;
-    while !parser.at_eof() {
-      parser.advance();
-    }
+    parse_database_option_li(parser)?;
     return Ok(vec![ddl(DdlAction::CreateSchema {
       name,
       if_not_exists,
@@ -158,27 +156,61 @@ fn parse_sequence(parser: &mut Parser<'_>) -> IrResult<SequenceDef> {
       def.min_value = Some(parser.integer()?);
     } else if parser.eat_word("MAXVALUE") {
       def.max_value = Some(parser.integer()?);
+    } else if parser.eat_word("NOMINVALUE") {
+      def.min_value = None;
+    } else if parser.eat_word("NOMAXVALUE") {
+      def.max_value = None;
+    } else if parser.eat_word("CACHE") {
+      let _ = parser.integer()?;
+    } else if parser.eat_word("NOCACHE") {
     } else if parser.eat_word("CYCLE") {
       def.cycle = true;
-    } else if parser.eat_word("NOCYCLE")
-      || parser.eat_word("NOMINVALUE")
-      || parser.eat_word("NOMAXVALUE")
-    {
-    } else if parser.eat_word("CACHE") {
-      let _ = parser.integer();
+    } else if parser.eat_word("NOCYCLE") {
+      def.cycle = false;
     } else if parser.eat_word("NO") {
-      if parser.eat_word("CYCLE") {
+      if parser.eat_word("MINVALUE") {
+        def.min_value = None;
+      } else if parser.eat_word("MAXVALUE") {
+        def.max_value = None;
+      } else if parser.eat_word("CACHE") {
+      } else if parser.eat_word("CYCLE") {
         def.cycle = false;
       } else {
-        parser.eat_word("MINVALUE");
-        parser.eat_word("MAXVALUE");
-        parser.eat_word("CACHE");
+        return parser.error("unexpected sequence option after NO");
       }
     } else {
-      parser.advance();
+      return parser.error("unexpected sequence option");
     }
   }
   Ok(def)
+}
+
+/// Parses `CREATE DATABASE` options and rejects unknown trailing tokens.
+fn parse_database_option_li(parser: &mut Parser<'_>) -> IrResult<()> {
+  loop {
+    if parser.at_eof() {
+      return Ok(());
+    }
+    if parser.eat_word("DEFAULT") {
+      if parser.at_eof() {
+        return parser.error("expected database option after DEFAULT");
+      }
+      continue;
+    }
+    if parser.eat_word("CHARACTER") {
+      parser.expect_word("SET")?;
+      parser.eat_symbol("=");
+      let _ = parser.ident()?;
+    } else if parser.eat_word("CHARSET") || parser.eat_word("COLLATE") {
+      parser.eat_symbol("=");
+      let _ = parser.ident()?;
+    } else if parser.eat_word("COMMENT") || parser.eat_word("ENCRYPTION") {
+      parser.eat_symbol("=");
+      let _ = parser.string()?;
+    } else {
+      return parser.error("unexpected database option");
+    }
+  }
 }
 
 /// Parses an `ALTER TABLE` statement.
@@ -227,15 +259,60 @@ fn parse_alter_action(parser: &mut Parser<'_>) -> IrResult<Vec<AlterTableAction>
     return parse_alter_column(parser);
   }
   if parser.eat_word("CONVERT") {
-    while !parser.at_eof() && !parser.at_symbol(",") {
-      parser.advance();
+    parser.expect_word("TO")?;
+    parser.expect_word("CHARACTER")?;
+    parser.expect_word("SET")?;
+    let _ = parser.ident()?;
+    if parser.eat_word("COLLATE") {
+      let _ = parser.ident()?;
     }
     return Ok(Vec::new());
   }
-  while !parser.at_eof() && !parser.at_symbol(",") {
-    parser.advance();
+  if parser.eat_word("ALGORITHM") || parser.eat_word("LOCK") || parser.eat_word("ENGINE") {
+    parser.eat_symbol("=");
+    let _ = parser.ident()?;
+    return Ok(Vec::new());
   }
-  Ok(Vec::new())
+  if parser.eat_word("AUTO_INCREMENT") {
+    parser.eat_symbol("=");
+    let _ = parser.integer()?;
+    return Ok(Vec::new());
+  }
+  if parser.eat_word("ORDER") {
+    parser.expect_word("BY")?;
+    let _ = parse_order_li(parser)?;
+    return Ok(Vec::new());
+  }
+  if parser.eat_word("DISABLE") || parser.eat_word("ENABLE") {
+    parser.expect_word("KEYS")?;
+    return Ok(Vec::new());
+  }
+  if parser.eat_word("FORCE") {
+    return Ok(Vec::new());
+  }
+  if parser.at_word("DEFAULT")
+    || parser.at_word("CHARACTER")
+    || parser.at_word("CHARSET")
+    || parser.at_word("COLLATE")
+  {
+    parse_alter_table_option(parser)?;
+    return Ok(Vec::new());
+  }
+  parser.error("unsupported ALTER TABLE action")
+}
+
+/// Parses a `[DEFAULT] CHARSET|CHARACTER SET|COLLATE` alter option.
+fn parse_alter_table_option(parser: &mut Parser<'_>) -> IrResult<()> {
+  parser.eat_word("DEFAULT");
+  if parser.eat_word("CHARACTER") {
+    parser.expect_word("SET")?;
+  } else if parser.eat_word("CHARSET") || parser.eat_word("COLLATE") {
+  } else {
+    return parser.error("expected CHARACTER SET, CHARSET or COLLATE");
+  }
+  parser.eat_symbol("=");
+  let _ = parser.ident()?;
+  Ok(())
 }
 
 /// Parses `ALTER TABLE ... DROP ...`.

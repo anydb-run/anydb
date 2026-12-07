@@ -131,6 +131,32 @@ fn assembler_waits_for_a_partial_frame() {
 }
 
 #[test]
+fn splitter_and_assembler_wrap_the_sequence_id_across_three_frames() {
+  let payload: Vec<u8> = (0..MAX_PAYLOAD_LEN * 2 + 10)
+    .map(|index| (index.wrapping_mul(17) % 253) as u8)
+    .collect();
+  let frame_li: Vec<_> = PacketSplitter::new(&payload, 255).collect();
+  assert_eq!(frame_li.len(), 3);
+  assert_eq!(frame_li[0].header.sequence_id, 255);
+  assert_eq!(frame_li[1].header.sequence_id, 0);
+  assert_eq!(frame_li[2].header.sequence_id, 1);
+  assert_eq!(frame_li[2].header.payload_len as usize, 10);
+
+  let mut wire = Vec::new();
+  for frame in PacketSplitter::new(&payload, 255) {
+    frame.encode_into(&mut wire);
+  }
+  let mut assembler = PacketAssembler::new();
+  assembler.feed(&wire).expect("wire fits");
+  let body = assembler
+    .take_message()
+    .expect("frames are valid")
+    .expect("message completes");
+  assert_eq!(body, payload.as_slice());
+  assert_eq!(assembler.buffered_len(), 0);
+}
+
+#[test]
 fn assembler_rejects_a_broken_sequence_chain() {
   let payload = vec![1_u8; MAX_PAYLOAD_LEN];
   let mut wire = Vec::new();

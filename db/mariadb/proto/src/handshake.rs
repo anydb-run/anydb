@@ -154,7 +154,10 @@ impl<'a> HandshakeV10<'a> {
       out.push(0);
     }
     out.push(0);
-    write_cstr(out, self.auth_plugin_name.as_bytes())
+    if self.capability & CLIENT_PLUGIN_AUTH != 0 {
+      write_cstr(out, self.auth_plugin_name.as_bytes())?;
+    }
+    Ok(())
   }
 
   /// Decodes a packet body.

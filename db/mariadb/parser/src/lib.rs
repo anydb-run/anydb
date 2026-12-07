@@ -21,9 +21,9 @@ mod parser;
 mod query;
 mod show;
 mod source;
+mod sql_type;
 mod stmt;
 mod table;
-mod types;
 
 pub use error::{ParseError, Result};
 pub use parser::{ENGINE, MariaDbParser, ParseOpt, QUOTE_STYLE, parse_native};

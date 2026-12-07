@@ -69,6 +69,27 @@ fn handshake_v10_round_trips_the_ed25519_scramble() {
 }
 
 #[test]
+fn handshake_v10_round_trips_without_plugin_auth() {
+  let scramble = scramble_20();
+  let capability = SERVER_CAPABILITY & !CLIENT_PLUGIN_AUTH;
+  let handshake = HandshakeV10::new(
+    SERVER_VERSION,
+    7,
+    &scramble,
+    "mysql_native_password",
+    capability,
+  );
+  let mut wire = Vec::new();
+  handshake.encode(&mut wire).expect("handshake encodes");
+  let decoded = HandshakeV10::decode(&wire).expect("handshake decodes");
+  assert_eq!(decoded.auth_plugin_name, "");
+  assert_eq!(decoded.capability, capability);
+  assert_eq!(decoded.scramble_len(), 20);
+  assert!(decoded.scramble_eq(&scramble));
+  assert_eq!(wire.last(), Some(&0));
+}
+
+#[test]
 fn handshake_v10_rejects_a_wrong_protocol_version() {
   let scramble = scramble_20();
   let handshake = HandshakeV10::new(SERVER_VERSION, 1, &scramble, "mysql_native_password", 0);
