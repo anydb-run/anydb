@@ -13,6 +13,10 @@ pub enum VarKind {
   #[default]
   Scalar,
   /// One record with the declared field names.
+  ///
+  /// The VM never adds fields on assignment, so every field place must name an
+  /// entry of this list; lowering supplies the canonical (already folded)
+  /// spelling.
   Record {
     /// Field names in declaration order.
     field_li: Vec<LocalHipStr<'static>>,

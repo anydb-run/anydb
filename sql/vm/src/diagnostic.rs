@@ -13,6 +13,8 @@ impl SqlState {
   pub const DIVISION_BY_ZERO: Self = Self(*b"22012");
   /// `numeric_value_out_of_range`.
   pub const NUMERIC_OUT_OF_RANGE: Self = Self(*b"22003");
+  /// `invalid_parameter_value`.
+  pub const INVALID_PARAMETER_VALUE: Self = Self(*b"22023");
   /// `null_value_not_allowed`.
   pub const NULL_VALUE_NOT_ALLOWED: Self = Self(*b"22004");
   /// `datatype_mismatch`.

@@ -22,25 +22,27 @@ pub struct FrameDecoder {
   buf: Vec<u8>,
   head: usize,
   max_frame_len: usize,
+  /// Set while inbound frames are still limited to [`MAX_UNAUTH_FRAME_LEN`].
+  unauth: bool,
 }
 
 impl FrameDecoder {
-  /// Creates a decoder with an explicit per-frame limit.
+  /// Creates an authenticated decoder with an explicit per-frame limit.
   ///
   /// The limit applies to tagged messages. Startup packets always use
-  /// [`MAX_STARTUP_PACKET_LEN`], and frontend messages are additionally capped
-  /// at [`MAX_UNAUTH_FRAME_LEN`] because they are decoded before authentication
-  /// completes.
+  /// [`MAX_STARTUP_PACKET_LEN`]. A peer still in its password exchange must be
+  /// restricted with [`Self::limit_unauth`] first.
   #[inline]
   pub fn new(max_frame_len: usize) -> Self {
     Self {
       buf: Vec::new(),
       head: 0,
       max_frame_len,
+      unauth: false,
     }
   }
 
-  /// Creates a decoder with [`MAX_FRAME_LEN`].
+  /// Creates an authenticated decoder with [`MAX_FRAME_LEN`].
   #[inline]
   pub fn with_default_limit() -> Self {
     Self::new(MAX_FRAME_LEN)
@@ -52,10 +54,30 @@ impl FrameDecoder {
     self.max_frame_len
   }
 
-  /// Per-frame byte limit of the pre-authentication frontend path.
+  /// Restricts inbound frames to [`MAX_UNAUTH_FRAME_LEN`] until
+  /// [`Self::mark_authenticated`] lifts the cap.
+  ///
+  /// A listener calls this before the password and SASL exchange so a hostile
+  /// peer cannot make the decoder buffer an oversized frame.
   #[inline]
-  fn unauth_frame_limit(&self) -> usize {
-    self.max_frame_len.min(MAX_UNAUTH_FRAME_LEN)
+  pub fn limit_unauth(&mut self) {
+    self.unauth = true;
+  }
+
+  /// Lifts the pre-authentication frame cap.
+  #[inline]
+  pub fn mark_authenticated(&mut self) {
+    self.unauth = false;
+  }
+
+  /// Per-frame byte limit of the current authentication stage.
+  #[inline]
+  fn frame_limit(&self) -> usize {
+    if self.unauth {
+      self.max_frame_len.min(MAX_UNAUTH_FRAME_LEN)
+    } else {
+      self.max_frame_len
+    }
   }
 
   /// Appends bytes read from the socket.
@@ -69,7 +91,7 @@ impl FrameDecoder {
       self.head = 0;
     }
     let total = self.buf.len().saturating_add(chunk.len());
-    let cap = self.unauth_frame_limit().saturating_mul(2);
+    let cap = self.frame_limit().saturating_mul(2);
     if total > cap {
       return Err(ProtoError::LengthLimit {
         what: "buffered bytes",
@@ -104,7 +126,7 @@ impl FrameDecoder {
   /// Returns `Ok(None)` when no complete frame is buffered yet.
   pub fn take_frame(&mut self) -> Result<Option<&[u8]>> {
     let raw = &self.buf[self.head..];
-    let Some(total) = tagged_len(raw, self.max_frame_len)? else {
+    let Some(total) = tagged_len(raw, self.frame_limit())? else {
       return Ok(None);
     };
     let frame = &raw[..total];
@@ -114,12 +136,12 @@ impl FrameDecoder {
 
   /// Takes one complete frontend message.
   ///
-  /// Every frontend message decoded before authentication completes is capped
-  /// at [`MAX_UNAUTH_FRAME_LEN`], so a hostile peer cannot force a large
+  /// While the decoder is in pre-authentication mode every frontend message is
+  /// capped at [`MAX_UNAUTH_FRAME_LEN`], so a hostile peer cannot force a large
   /// allocation before the password exchange.
   pub fn take_fe(&mut self, auth: AuthKind) -> Result<Option<FeMessage<'_>>> {
     let raw = &self.buf[self.head..];
-    let Some(total) = tagged_len(raw, self.unauth_frame_limit())? else {
+    let Some(total) = tagged_len(raw, self.frame_limit())? else {
       return Ok(None);
     };
     let message = FeMessage::parse_body(raw[0], &raw[5..total], auth)?;
@@ -130,7 +152,7 @@ impl FrameDecoder {
   /// Takes one complete backend message.
   pub fn take_be(&mut self) -> Result<Option<BeMessage<'_>>> {
     let raw = &self.buf[self.head..];
-    let Some(total) = tagged_len(raw, self.max_frame_len)? else {
+    let Some(total) = tagged_len(raw, self.frame_limit())? else {
       return Ok(None);
     };
     let message = BeMessage::parse_body(raw[0], &raw[5..total])?;

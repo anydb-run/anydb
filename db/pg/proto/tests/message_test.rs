@@ -299,6 +299,7 @@ fn frame_decoder_handles_fragmentation_and_coalescing() {
   FeMessage::Sync.encode(&mut buf).unwrap();
 
   let mut decoder = FrameDecoder::with_default_limit();
+  decoder.limit_unauth();
   for chunk in buf.chunks(2) {
     decoder.feed(chunk).unwrap();
   }
@@ -320,6 +321,7 @@ fn frame_decoder_coalesces_frames_under_tight_limit() {
   FeMessage::Sync.encode(&mut buf).unwrap();
   FeMessage::Sync.encode(&mut buf).unwrap();
   let mut decoder = FrameDecoder::new(buf.len() / 2);
+  decoder.limit_unauth();
   decoder.feed(&buf).unwrap();
   {
     let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
@@ -394,6 +396,7 @@ fn frame_decoder_enforces_buffer_limit() {
   ));
 
   let mut decoder = FrameDecoder::with_default_limit();
+  decoder.limit_unauth();
   let raw = [b'Q', 0xff, 0xff, 0xff, 0xff];
   decoder.feed(&raw).unwrap();
   assert!(matches!(

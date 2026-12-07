@@ -34,6 +34,9 @@ fn main() -> Result<(), Box<dyn Error>> {
   FeMessage::Query { query: "SELECT 1" }.encode(&mut wire)?;
   FeMessage::Sync.encode(&mut wire)?;
   let mut decoder = FrameDecoder::with_default_limit();
+  // The query arrives before the password exchange completes, so the decoder
+  // still applies the pre-authentication frame cap.
+  decoder.limit_unauth();
   for chunk in wire.chunks(3) {
     decoder.feed(chunk)?;
   }

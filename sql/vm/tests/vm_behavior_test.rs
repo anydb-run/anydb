@@ -9,9 +9,9 @@ use anydb_sql_dialect::OracleDialect;
 use anydb_sql_vm::{
   AssignStmt, CompareOp, DiagField, Diagnostic, Error, ExceptionHandler, ExceptionWhen,
   ExecuteStmt, FetchCursorStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp,
-  OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, Result, ReturnQueryStmt, ReturnRecordStmt,
-  RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace,
-  RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
+  OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, RecordValue, Result, ReturnQueryStmt,
+  ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
+  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarKind, VarValue,
 };
 use hio::sync::AbortSource;
 
@@ -245,7 +245,7 @@ fn declaration_failure_bypasses_the_own_handler_and_leaks_no_scope() {
     label: None,
     decl_li: vec![anydb_sql_vm::DeclareStmt {
       name: "x".into(),
-      kind: anydb_sql_vm::VarKind::Scalar,
+      kind: VarKind::Scalar,
       value: Some(var("missing")),
       constant: false,
       not_null: false,
@@ -501,7 +501,7 @@ fn record_array_field_and_index_read_and_write() {
     .declare(
       "rec",
       VarValue::Record(
-        anydb_sql_vm::RecordValue::new(
+        RecordValue::new(
           vec!["id".into(), "name".into()],
           vec![OwnedDatum::Int8(1), text_value("x")],
         )
@@ -526,7 +526,7 @@ fn record_array_field_and_index_read_and_write() {
   assert_eq!(
     vm.scope().lookup("rec"),
     Some(&VarValue::Record(
-      anydb_sql_vm::RecordValue::new(
+      RecordValue::new(
         vec!["id".into(), "name".into()],
         vec![OwnedDatum::Int8(1), text_value("y")]
       )
@@ -662,14 +662,14 @@ fn get_diag_reads_the_caught_condition() {
     decl_li: vec![
       anydb_sql_vm::DeclareStmt {
         name: "msg".into(),
-        kind: anydb_sql_vm::VarKind::Scalar,
+        kind: VarKind::Scalar,
         value: None,
         constant: false,
         not_null: false,
       },
       anydb_sql_vm::DeclareStmt {
         name: "state".into(),
-        kind: anydb_sql_vm::VarKind::Scalar,
+        kind: VarKind::Scalar,
         value: None,
         constant: false,
         not_null: false,

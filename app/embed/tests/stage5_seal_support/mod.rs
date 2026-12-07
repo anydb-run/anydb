@@ -10,7 +10,7 @@ use anydb_sql_vm::{
   AssignStmt, DeclareStmt, Diagnostic, Error as VmError, ExceptionHandler, ExceptionWhen,
   ExecuteStmt, HandlerKind, HostExpr, RaiseStmt, Result as VmResult, RoutineBlock,
   RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace, RoutineStmt,
-  RoutineVm, SqlClass, SqlSource,
+  RoutineVm, SqlClass, SqlSource, VarKind,
 };
 use anydb_trigger::{
   Event, HostFailure, IndexEntry, RowImage, RowView, TransitionSpill, TransitionTable, TriggerHost,
@@ -404,7 +404,7 @@ pub fn routine_block() -> RoutineBlock {
     label: None,
     decl_li: vec![DeclareStmt {
       name: "v".into(),
-      kind: anydb_sql_vm::VarKind::Scalar,
+      kind: VarKind::Scalar,
       value: Some(RoutineExpr::Constant(OwnedDatum::Int8(0))),
       constant: false,
       not_null: false,
@@ -434,7 +434,7 @@ pub fn trigger_routine_block() -> RoutineBlock {
     label: None,
     decl_li: vec![DeclareStmt {
       name: "v".into(),
-      kind: anydb_sql_vm::VarKind::Scalar,
+      kind: VarKind::Scalar,
       value: Some(RoutineExpr::Constant(OwnedDatum::Int8(0))),
       constant: false,
       not_null: false,

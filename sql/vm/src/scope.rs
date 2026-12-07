@@ -4,6 +4,16 @@ use hipstr::LocalHipStr;
 use crate::{Error, Result, expr::RoutineExpr};
 
 /// One composite record with its declared field names.
+///
+/// Fields are addressed by exact name only: the VM performs no case folding
+/// and never appends a field on assignment, so an unknown field read or write
+/// fails with [`Error::BadPlace`]. Lowering therefore supplies the canonical
+/// spelling and the full schema at declaration time.
+///
+/// A record declared without an explicit field list is valid and starts with
+/// both vectors empty; PL/pgSQL lowers such an unassigned `RECORD` this way.
+/// The declaration is accepted, but the record has no writable field places
+/// until lowering installs a schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordValue {
   /// Field names in declaration order.
@@ -30,17 +40,17 @@ impl RecordValue {
     Self { name_li, item_li }
   }
 
-  /// Position of `field` in declaration order.
+  /// Position of the exact field name `field` in declaration order.
   pub fn position(&self, field: &str) -> Option<usize> {
     self.name_li.iter().position(|name| name == field)
   }
 
-  /// Borrows `field` by name.
+  /// Borrows `field` by exact name.
   pub fn field(&self, field: &str) -> Option<&OwnedDatum> {
     self.position(field).and_then(|pos| self.item_li.get(pos))
   }
 
-  /// Mutably borrows `field` by name.
+  /// Mutably borrows `field` by exact name.
   pub fn field_mut(&mut self, field: &str) -> Option<&mut OwnedDatum> {
     let pos = self.position(field)?;
     self.item_li.get_mut(pos)
@@ -50,6 +60,12 @@ impl RecordValue {
 /// Value held by one routine variable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VarValue {
+  /// Uninitialized value, treated as SQL `NULL`.
+  ///
+  /// An array declared without an initializer starts here instead of as an
+  /// empty (non-null) vector, so `NOT NULL` declarations reject it and
+  /// `IS NULL` observes SQL `NULL`.
+  Null,
   /// One scalar SQL value.
   Scalar(OwnedDatum),
   /// One composite record, in declaration order.
@@ -70,14 +86,17 @@ impl VarValue {
   pub const fn as_scalar(&self) -> Option<&OwnedDatum> {
     match self {
       Self::Scalar(value) => Some(value),
-      Self::Record(_) | Self::Array(_) => None,
+      Self::Null | Self::Record(_) | Self::Array(_) => None,
     }
   }
 
   /// Consumes the value into its scalar, if it is one.
+  ///
+  /// The [`Self::Null`] placeholder consumes into SQL `NULL`.
   #[inline]
   pub fn into_scalar(self) -> Option<OwnedDatum> {
     match self {
+      Self::Null => Some(OwnedDatum::Null),
       Self::Scalar(value) => Some(value),
       Self::Record(_) | Self::Array(_) => None,
     }
@@ -86,7 +105,7 @@ impl VarValue {
   /// Whether the value is SQL `NULL`.
   #[inline]
   pub fn is_null(&self) -> bool {
-    matches!(self, Self::Scalar(OwnedDatum::Null))
+    matches!(self, Self::Null | Self::Scalar(OwnedDatum::Null))
   }
 }
 

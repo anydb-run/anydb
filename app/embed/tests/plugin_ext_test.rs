@@ -11,7 +11,9 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+#[cfg(feature = "builtin_all")]
+use anydb_base::TimeoutBudget;
+use anydb_base::{OwnedDatum, SqlType};
 use anydb_pg_proto::PgResult;
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};

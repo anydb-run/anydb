@@ -9,8 +9,8 @@ use anydb_sql_vm::{
   ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
   FetchCursorStmt, ForStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
   RaiseStmt, Result, ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
-  RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarValue,
-  WhileStmt,
+  RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarKind,
+  VarValue, WhileStmt,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -349,7 +349,7 @@ fn exception_handler_sees_block_variable_and_rolls_back() {
     label: None,
     decl_li: vec![anydb_sql_vm::DeclareStmt {
       name: "v".into(),
-      kind: anydb_sql_vm::VarKind::Scalar,
+      kind: VarKind::Scalar,
       value: Some(int(7)),
       constant: false,
       not_null: false,

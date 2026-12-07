@@ -91,6 +91,7 @@ fn extended_frames_decode_without_allocating() {
 
   // Warm the decoder so its buffer capacity already holds the whole batch.
   let mut decoder = FrameDecoder::default();
+  decoder.limit_unauth();
   decoder.feed(&wire).unwrap();
   for _ in 0..3 {
     assert!(decoder.take_fe(AuthKind::Password).unwrap().is_some());

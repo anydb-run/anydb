@@ -94,6 +94,9 @@ pub enum Error {
   /// A `NOT NULL` variable was assigned SQL `NULL`.
   #[error("null value not allowed in variable `{0}`")]
   NullValueNotAllowed(LocalHipStr<'static>),
+  /// A `RAISE ... USING ERRCODE` value is not a five-character SQLSTATE.
+  #[error("invalid SQLSTATE `{0}`")]
+  InvalidSqlState(LocalHipStr<'static>),
 }
 
 impl Error {
@@ -121,6 +124,7 @@ impl Error {
       Self::UndefinedCondition(_) => SqlState::UNDEFINED_OBJECT,
       Self::StackedWithoutHandler => SqlState::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
       Self::NullValueNotAllowed(_) => SqlState::NULL_VALUE_NOT_ALLOWED,
+      Self::InvalidSqlState(_) => SqlState::INVALID_PARAMETER_VALUE,
     })
   }
 

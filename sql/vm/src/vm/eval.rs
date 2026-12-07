@@ -9,6 +9,7 @@ use crate::{
     bool_operand, compare, field_of, index_of, negate, text_of,
   },
   host::RoutineHostSpi,
+  scope::VarValue,
 };
 
 /// One pending task of the explicit expression evaluation stack.
@@ -72,7 +73,11 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
               let Some(value) = self.scope.lookup(name) else {
                 return Err(Error::UndefinedVar(name.clone()));
               };
-              value_li.push(value.as_scalar().cloned().ok_or(Error::NotScalar)?);
+              let scalar = match value {
+                VarValue::Null => OwnedDatum::Null,
+                other => other.as_scalar().cloned().ok_or(Error::NotScalar)?,
+              };
+              value_li.push(scalar);
             }
             RoutineExpr::HostExpr(host_expr) => {
               value_li.push(self.host.eval_expr(host_expr).await?);

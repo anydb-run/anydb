@@ -12,7 +12,7 @@ use anydb_parser::{CreateObject, Node, SetExpr, Stmt, parse, parse_expression};
 
 use crate::{
   Error, Result,
-  deparse::{deparse_expr_sql, write_expr, write_select, write_stmt},
+  deparse::{deparse_expr_sql, map_parse, write_expr, write_select, write_stmt},
   writer::{SqlWriter, format_type, quote_ident, write_ident, write_literal},
 };
 
@@ -236,13 +236,13 @@ pub fn pg_get_expr(raw: &[u8], _rel_oid: u32, pretty: bool) -> Result<String> {
 /// `pg_get_viewdef(view_raw, pretty)` returning the defining `SELECT`.
 pub fn pg_get_viewdef(raw: &[u8], pretty: bool) -> Result<String> {
   let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
-  let parsed = parse(text).map_err(|err| Error::Parse(err.to_string()))?;
+  let parsed = parse(text).map_err(map_parse)?;
   let Some(id) = parsed.stmt_li.first().copied() else {
     return Err(Error::Parse(String::from("empty view definition")));
   };
   let mut out = SqlWriter::with_capacity(text.len());
   match parsed.arena.stmt(id) {
-    Stmt::Select(select) => write_select(&parsed.arena, select, &mut out),
+    Stmt::Select(select) => write_select(&parsed.arena, select, &mut out)?,
     Stmt::Create(anydb_parser::CreateStmt {
       object: CreateObject::View(view),
       ..
@@ -742,10 +742,10 @@ pub fn write_stored_expr(
 ) -> Result<()> {
   let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
   if let Ok((arena, expr)) = parse_expression(text) {
-    write_expr(&arena, expr, out);
+    write_expr(&arena, expr, out)?;
     return Ok(());
   }
-  let parsed = parse(text).map_err(|err| Error::Parse(err.to_string()))?;
+  let parsed = parse(text).map_err(map_parse)?;
   let Some(id) = parsed.stmt_li.first().copied() else {
     return Err(Error::Parse(String::from("empty expression")));
   };
@@ -761,6 +761,6 @@ pub fn write_stored_expr(
   let Node::Target(target) = parsed.arena.node(first) else {
     return Err(Error::Parse(String::from("not a select target")));
   };
-  write_expr(&parsed.arena, target.expr, out);
+  write_expr(&parsed.arena, target.expr, out)?;
   Ok(())
 }

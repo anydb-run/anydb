@@ -222,7 +222,7 @@ fn select_expression_extraction_handles_writer() {
 
 fn deparse_arena_expr(arena: &AstArena, expr: anydb_parser::ExprAstId) -> String {
   let mut writer = SqlWriter::<PgDialect>::new();
-  anydb_pg_gen::write_expr(arena, expr, &mut writer);
+  anydb_pg_gen::write_expr(arena, expr, &mut writer).expect("write expr");
   writer.finish()
 }
 

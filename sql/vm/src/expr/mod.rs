@@ -199,6 +199,7 @@ impl RoutineExpr {
     match self {
       Self::Constant(value) => Ok(value.clone()),
       Self::Variable(name) => match scope.lookup(name) {
+        Some(VarValue::Null) => Ok(OwnedDatum::Null),
         Some(value) => value.as_scalar().cloned().ok_or(Error::NotScalar),
         None => Err(Error::UndefinedVar(name.clone())),
       },
@@ -358,7 +359,7 @@ pub(crate) fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> R
   match scope.lookup(name) {
     Some(VarValue::Record(record)) => record.item_li.get(position).cloned().ok_or(Error::BadPlace),
     Some(VarValue::Array(item_li)) => item_li.get(position).cloned().ok_or(Error::BadPlace),
-    Some(VarValue::Scalar(_)) | None => Err(Error::BadPlace),
+    Some(VarValue::Null | VarValue::Scalar(_)) | None => Err(Error::BadPlace),
   }
 }
 

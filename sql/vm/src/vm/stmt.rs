@@ -108,7 +108,9 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
           None => OwnedDatum::Null,
         };
         match value {
-          OwnedDatum::Null => VarValue::Array(Vec::new()),
+          // An uninitialized array is SQL `NULL`, not an empty vector, so a
+          // `NOT NULL` declaration rejects it and `IS NULL` observes it.
+          OwnedDatum::Null => VarValue::Null,
           _ => return Err(Error::TypeMismatch),
         }
       }
@@ -342,7 +344,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         *record.field_mut(field).ok_or(Error::BadPlace)? = value;
         Ok(())
       }
-      VarValue::Scalar(_) | VarValue::Array(_) => Err(Error::NotScalar),
+      VarValue::Null | VarValue::Scalar(_) | VarValue::Array(_) => Err(Error::NotScalar),
     }
   }
 
@@ -360,7 +362,8 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         *item_li.get_mut(position).ok_or(Error::BadPlace)? = value;
         Ok(())
       }
-      VarValue::Scalar(_) => Err(Error::NotScalar),
+      // An unassigned array has no storage to index yet.
+      VarValue::Null | VarValue::Scalar(_) => Err(Error::BadPlace),
     }
   }
 
@@ -431,19 +434,31 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     };
     for (option, expr) in &raise.using_li {
       let value = self.eval_value(expr).await?;
-      let OwnedDatum::Text(text) = value else {
-        return Err(Error::TypeMismatch);
+      // `USING` accepts any scalar and formats it as text; `NULL` leaves
+      // `MESSAGE` unchanged and clears the optional fields.
+      let text = if value.is_null() {
+        None
+      } else {
+        Some(datum_text(&value))
       };
       match option {
-        RaiseOption::Message => diagnostic.message = text,
-        RaiseOption::Detail => diagnostic.detail = Some(text),
-        RaiseOption::Hint => diagnostic.hint = Some(text),
-        RaiseOption::Errcode => diagnostic.sqlstate = SqlState::new(text.as_str()),
-        RaiseOption::Column => diagnostic.column_name = Some(text),
-        RaiseOption::Constraint => diagnostic.constraint_name = Some(text),
-        RaiseOption::Datatype => diagnostic.datatype_name = Some(text),
-        RaiseOption::Table => diagnostic.table_name = Some(text),
-        RaiseOption::Schema => diagnostic.schema_name = Some(text),
+        RaiseOption::Message => {
+          if let Some(text) = text {
+            diagnostic.message = text;
+          }
+        }
+        RaiseOption::Detail => diagnostic.detail = text,
+        RaiseOption::Hint => diagnostic.hint = text,
+        RaiseOption::Errcode => {
+          if let Some(code) = text {
+            diagnostic.sqlstate = parse_sqlstate(code.as_str())?;
+          }
+        }
+        RaiseOption::Column => diagnostic.column_name = text,
+        RaiseOption::Constraint => diagnostic.constraint_name = text,
+        RaiseOption::Datatype => diagnostic.datatype_name = text,
+        RaiseOption::Table => diagnostic.table_name = text,
+        RaiseOption::Schema => diagnostic.schema_name = text,
       }
     }
     if raise.level == RaiseLevel::Exception {
@@ -661,6 +676,27 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
 
 fn optional_text(value: Option<LocalHipStr<'static>>) -> OwnedDatum {
   value.map_or(OwnedDatum::Null, OwnedDatum::Text)
+}
+
+/// Formats one `RAISE USING` scalar as PostgreSQL text.
+fn datum_text(value: &OwnedDatum) -> LocalHipStr<'static> {
+  let mut out = LocalHipStr::from("");
+  push_datum_text(&mut out, value);
+  out
+}
+
+/// Validates one `RAISE USING ERRCODE` value.
+///
+/// A five-character ASCII code is uppercased and accepted. The dialect front
+/// end resolves named conditions to SQLSTATEs before lowering, so any other
+/// spelling is rejected instead of silently becoming `XX000`.
+fn parse_sqlstate(code: &str) -> Result<SqlState> {
+  let upper = code.to_ascii_uppercase();
+  if upper.len() == 5 && upper.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+    Ok(SqlState::new(upper.as_str()))
+  } else {
+    Err(Error::InvalidSqlState(LocalHipStr::from(code.to_owned())))
+  }
 }
 
 /// Expands the `%` placeholders of one `RAISE` message.
