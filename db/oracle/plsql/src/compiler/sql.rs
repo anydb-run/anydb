@@ -103,6 +103,11 @@ impl Compiler<'_> {
           _ => {}
         }
       }
+      if token.kind == TokenKind::Symbol && token.text == ":" && self.trigger.is_some() {
+        let expr = self.consume_trigger_ref()?;
+        push_bind(&mut out, &mut arg_li, expr);
+        continue;
+      }
       if handle_into && depth == 0 && token.kind == TokenKind::Word {
         if token.text.eq_ignore_ascii_case("BULK") && self.peek_word(1, "COLLECT") {
           self.bump();

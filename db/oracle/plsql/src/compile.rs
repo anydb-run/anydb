@@ -5,6 +5,7 @@ use anydb_sql_vm::{RoutineBlock, RoutineExpr};
 use crate::{
   Result, compiler,
   package::{PackageBody, PackageSpec},
+  trigger::CompiledTrigger,
 };
 
 /// One compiled PL/SQL program.
@@ -16,6 +17,8 @@ pub enum Program {
   Routine(CompiledRoutine),
   /// Package specification or package body.
   Package(PackageProgram),
+  /// `CREATE [OR REPLACE] TRIGGER` statement.
+  Trigger(Box<CompiledTrigger>),
 }
 
 /// One compiled package half.
@@ -173,4 +176,14 @@ pub fn compile_package(source: &str) -> Result<PackageProgram> {
 /// source is not a package body.
 pub fn compile_package_body(spec: &PackageSpec, source: &str) -> Result<PackageBody> {
   compiler::compile_package_body_source(spec, source)
+}
+
+/// Compiles one `CREATE [OR REPLACE] TRIGGER` statement.
+///
+/// # Errors
+///
+/// Returns [`crate::Error`] for malformed or oversized input and when the
+/// source is not an Oracle trigger.
+pub fn compile_trigger(source: &str) -> Result<CompiledTrigger> {
+  compiler::compile_trigger_source(source)
 }

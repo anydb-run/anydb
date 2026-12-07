@@ -13,6 +13,7 @@ mod package;
 mod sql;
 mod sqlstmt;
 mod stmt;
+mod trigger;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,9 +22,11 @@ use anydb_sql_vm::{DeclareStmt, RoutineBlock, RoutineExpr, SqlState, VarKind};
 
 use crate::{
   Error, Result,
+  builtin::LobKind,
   compile::{CompiledBlock, CompiledRoutine, PackageProgram, Program, RoutineKind},
   lex::{Token, TokenKind, decode_quoted, tokenize},
   package::{PackageBody, PackageSpec},
+  trigger::CompiledTrigger,
 };
 
 /// Default maximum recursion budget for nested blocks and expressions.
@@ -98,6 +101,8 @@ pub(crate) struct Compiler<'a> {
   pub(crate) type_li: BTreeMap<String, TypeShape>,
   pub(crate) pending_label: Option<String>,
   pub(crate) record_field_li: BTreeMap<String, Vec<String>>,
+  pub(crate) lob_var_li: BTreeMap<String, LobKind>,
+  pub(crate) trigger: Option<trigger::TriggerCtx>,
 }
 
 impl<'a> Compiler<'a> {
@@ -120,6 +125,8 @@ impl<'a> Compiler<'a> {
       type_li: BTreeMap::new(),
       pending_label: None,
       record_field_li,
+      lob_var_li: BTreeMap::new(),
+      trigger: None,
     })
   }
 
@@ -395,6 +402,7 @@ impl<'a> Compiler<'a> {
       || self.at_word("PACKAGE")
       || self.at_word("PROCEDURE")
       || self.at_word("FUNCTION")
+      || self.at_word("TRIGGER")
     {
       return Err(self.syntax("expected an anonymous PL/SQL block"));
     }
@@ -477,6 +485,7 @@ impl<'a> Compiler<'a> {
   ) -> Result<(RoutineBlock, bool)> {
     let saved_autonomous = self.autonomous;
     let saved_type_li = self.type_li.clone();
+    let saved_lob_li = self.lob_var_li.clone();
     self.autonomous = false;
     let result = self.guarded(|this| {
       this.push_scope();
@@ -517,6 +526,7 @@ impl<'a> Compiler<'a> {
     });
     self.autonomous = saved_autonomous;
     self.type_li = saved_type_li;
+    self.lob_var_li = saved_lob_li;
     result
   }
 
@@ -618,12 +628,18 @@ pub(crate) fn compile_program(src: &str) -> Result<Program> {
   if compiler.at_word("PACKAGE") {
     return compiler.compile_package().map(Program::Package);
   }
+  if compiler.at_word("TRIGGER") {
+    return compiler
+      .compile_trigger()
+      .map(Box::new)
+      .map(Program::Trigger);
+  }
   if compiler.at_word("PROCEDURE") || compiler.at_word("FUNCTION") {
     compiler.pos = 0;
     return compiler.compile_routine().map(Program::Routine);
   }
   if created {
-    return Err(compiler.syntax("expected PACKAGE, PROCEDURE or FUNCTION"));
+    return Err(compiler.syntax("expected PACKAGE, PROCEDURE, FUNCTION or TRIGGER"));
   }
   compiler.compile_anon().map(Program::Block)
 }
@@ -644,6 +660,12 @@ pub(crate) fn compile_routine_source(src: &str) -> Result<CompiledRoutine> {
 pub(crate) fn compile_package_source(src: &str) -> Result<PackageProgram> {
   let mut compiler = Compiler::new(src)?;
   compiler.compile_package()
+}
+
+/// Compiles one `CREATE TRIGGER` statement.
+pub(crate) fn compile_trigger_source(src: &str) -> Result<CompiledTrigger> {
+  let mut compiler = Compiler::new(src)?;
+  compiler.compile_trigger()
 }
 
 /// Compiles one package body seeded with `spec`'s public declarations.

@@ -155,6 +155,14 @@ impl Compiler<'_> {
   fn parse_package_var(&mut self, public: bool) -> Result<PackageVar> {
     let (name, decl, info) = self.parse_variable_decl()?;
     let vm_name = package_var_name(&name);
+    match self.lob_var_li.get(&name).copied() {
+      Some(kind) => {
+        self.lob_var_li.insert(vm_name.clone(), kind);
+      }
+      None => {
+        self.lob_var_li.remove(&vm_name);
+      }
+    }
     self.bind(
       name.clone(),
       Bind::Var(VarInfo {

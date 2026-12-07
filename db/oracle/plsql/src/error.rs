@@ -1,6 +1,6 @@
 use core::result;
 
-use anydb_oracle_err::Error as OracleError;
+use anydb_oracle_err::{Error as OracleError, format_ora_code};
 use anydb_sql_vm::Error as VmError;
 use thiserror::Error;
 
@@ -62,24 +62,57 @@ pub enum Error {
     /// Declared input parameter count.
     want: usize,
   },
+  /// A native Oracle diagnostic raised by a built-in package.
+  #[error("ORA-{code:05}: {message}")]
+  Builtin {
+    /// Numeric `ORA` code.
+    code: u32,
+    /// Diagnostic message without the code prefix.
+    message: String,
+  },
+  /// A trigger tried to assign `:NEW` outside a `BEFORE ... FOR EACH ROW` body.
+  #[error("cannot change NEW values for this trigger type")]
+  TriggerNewImmutable,
+  /// A trigger tried to assign an `:OLD` field.
+  #[error("cannot change the value of an OLD reference")]
+  TriggerOldImmutable,
+  /// A statement-level trigger referenced `:NEW` or `:OLD`.
+  #[error("NEW and OLD references are not valid in a statement-level trigger")]
+  TriggerRowRefStatement,
+  /// A trigger body used a `:NEW`/`:OLD` reference outside a trigger.
+  #[error("NEW and OLD references are only valid inside a trigger")]
+  TriggerRefOutside,
 }
 
 impl Error {
+  /// Builds one built-in package diagnostic.
+  pub(crate) fn builtin(code: u32, message: impl Into<String>) -> Self {
+    Self::Builtin {
+      code,
+      message: message.into(),
+    }
+  }
+
   /// Numeric `ORA` code a client would observe for this failure.
   #[must_use]
-  pub fn ora_code(&self) -> &'static str {
+  pub fn ora_code(&self) -> String {
     match self {
-      Self::Db(err) => err.diag().code,
-      Self::InvalidErrorNumber => "ORA-21000",
+      Self::Db(err) => err.diag().code.to_owned(),
+      Self::InvalidErrorNumber => String::from("ORA-21000"),
       Self::Parse { .. } | Self::Limit { .. } | Self::DepthLimit | Self::DuplicateName(_) => {
-        "ORA-06550"
+        String::from("ORA-06550")
       }
-      Self::Unsupported(_) => "ORA-00900",
-      Self::UndefinedName(_) | Self::UndefinedCursor(_) => "ORA-00904",
+      Self::Unsupported(_) => String::from("ORA-00900"),
+      Self::UndefinedName(_) | Self::UndefinedCursor(_) => String::from("ORA-00904"),
       Self::Vm(_) | Self::StateCorrupt(_) | Self::StateTooLarge(_) | Self::StateDatum => {
-        "ORA-06502"
+        String::from("ORA-06502")
       }
-      Self::ArgCount { .. } => "ORA-06553",
+      Self::ArgCount { .. } => String::from("ORA-06553"),
+      Self::Builtin { code, .. } => format_ora_code(*code),
+      Self::TriggerNewImmutable => String::from("ORA-04084"),
+      Self::TriggerOldImmutable => String::from("ORA-04085"),
+      Self::TriggerRowRefStatement => String::from("ORA-04082"),
+      Self::TriggerRefOutside => String::from("ORA-06550"),
     }
   }
 }

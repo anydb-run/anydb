@@ -263,7 +263,7 @@ fn is_scalar(decl: &DeclareStmt) -> bool {
   matches!(decl.kind, VarKind::Scalar)
 }
 
-fn append_capture(block: &mut RoutineBlock, capture_li: &[(String, String)]) {
+pub(crate) fn append_capture(block: &mut RoutineBlock, capture_li: &[(String, String)]) {
   if capture_li.is_empty() {
     return;
   }
