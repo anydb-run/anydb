@@ -61,7 +61,16 @@ mariadb = [
   "dep:anydb_mariadb_server",
 ]
 oracle = []
-valkey = []
+valkey = [
+  "dep:anydb_valkey_json",
+  "dep:anydb_valkey_lua",
+  "dep:anydb_valkey_proto",
+  "dep:anydb_valkey_queue",
+  "dep:anydb_valkey_repl",
+  "dep:anydb_valkey_search",
+  "dep:anydb_valkey_server",
+  "dep:anydb_valkey_store"
+]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -122,6 +131,14 @@ anydb_mariadb_psm = { workspace = true, optional = true }
 anydb_mariadb_repl = { workspace = true, optional = true }
 anydb_mariadb_server = { workspace = true, optional = true }
 anydb_mariadb_sysview = { workspace = true, optional = true }
+anydb_valkey_json = { workspace = true, optional = true }
+anydb_valkey_lua = { workspace = true, optional = true }
+anydb_valkey_proto = { workspace = true, optional = true }
+anydb_valkey_queue = { workspace = true, optional = true }
+anydb_valkey_repl = { workspace = true, optional = true }
+anydb_valkey_search = { workspace = true, optional = true }
+anydb_valkey_server = { workspace = true, optional = true }
+anydb_valkey_store = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_parser = { workspace = true, optional = true }
 anydb_partition = { workspace = true, optional = true }

@@ -1,8 +1,8 @@
 [package]
 name = "anydb_valkey_search"
-description = "anydb_valkey_search"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Valkey 9 FT.* full-text search over the shared GIN engine"
+keywords = ["valkey", "search", "full-text", "gin", "mcut"]
+categories = ["database", "text-processing"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,8 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_fts.workspace = true
+anydb_fts_core.workspace = true
+anydb_valkey_store.workspace = true
 thiserror = "2.0.21"

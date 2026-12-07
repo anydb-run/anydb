@@ -1,7 +1,7 @@
 [package]
 name = "anydb_valkey_store"
-description = "anydb_valkey_store"
-keywords = ["anydb"]
+description = "Valkey 9 versioned container metadata and storage keys"
+keywords = ["valkey", "storage", "keyspace", "metadata"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,9 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_fory.workspace = true
+anydb_kv.workspace = true
+anydb_usage.workspace = true
+ihash.workspace = true
 thiserror = "2.0.21"

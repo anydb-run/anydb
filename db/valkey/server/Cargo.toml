@@ -1,8 +1,8 @@
 [package]
 name = "anydb_valkey_server"
-description = "anydb_valkey_server"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Per-core Valkey 9 session, authentication and RESP dispatch"
+keywords = ["valkey", "server", "session", "resp", "thread-per-core"]
+categories = ["database", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,18 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_net.workspace = true
+anydb_tenant.workspace = true
+anydb_usage.workspace = true
+anydb_valkey_json.workspace = true
+anydb_valkey_lua.workspace = true
+anydb_valkey_proto.workspace = true
+anydb_valkey_queue.workspace = true
+anydb_valkey_repl.workspace = true
+anydb_valkey_search.workspace = true
+anydb_valkey_store.workspace = true
+hio = { workspace = true, features = ["tcp"] }
+hio_sync.workspace = true
 thiserror = "2.0.21"

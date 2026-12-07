@@ -1,8 +1,8 @@
 [package]
 name = "anydb_valkey_queue"
-description = "anydb_valkey_queue"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Valkey 9 list, stream and blocking-queue wake router"
+keywords = ["valkey", "queue", "stream", "blocking", "wake"]
+categories = ["database", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,13 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_cdc.workspace = true
+anydb_fory.workspace = true
+anydb_net.workspace = true
+anydb_valkey_store.workspace = true
+hio = { workspace = true, features = ["chan"] }
+hio_mesh.workspace = true
+hio_sync.workspace = true
 thiserror = "2.0.21"

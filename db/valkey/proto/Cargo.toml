@@ -1,8 +1,8 @@
 [package]
 name = "anydb_valkey_proto"
-description = "anydb_valkey_proto"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Valkey 9 RESP2/RESP3 wire frame codec"
+keywords = ["valkey", "redis", "resp", "wire-protocol", "framing"]
+categories = ["database", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+hio_buf.workspace = true
 thiserror = "2.0.21"
