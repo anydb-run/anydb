@@ -6,15 +6,13 @@
 //! version is handed to lazy GC. Every mutation reads and writes in one
 //! optimistic transaction so a concurrent writer forces a conflict.
 
-use core::str;
-
 use anydb_kv::KvClient;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
   Error, Result, ValkeyStore, ValkeyType,
   key::{KeyValue, STRING_MAX_BYTES},
-  store::View,
+  number::{format_float, parse_f64, parse_i64},
+  store::{View, pair_last_index_li},
 };
 
 /// Expiry form accepted by `SET`.
@@ -179,7 +177,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `MSET`: writes every pair atomically with no TTL.
   pub async fn mset(&self, pair_li: &[KeyValue]) -> Result<()> {
-    let idx_li = last_index_li(pair_li);
+    let idx_li = pair_last_index_li(pair_li);
     let key_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -202,7 +200,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if pair_li.is_empty() {
       return Ok(true);
     }
-    let idx_li = last_index_li(pair_li);
+    let idx_li = pair_last_index_li(pair_li);
     let key_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -439,53 +437,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
     let _ = self.purge_expired(&expired_li).await;
     Ok(len)
-  }
-}
-
-fn last_index_li(pair_li: &[KeyValue]) -> Vec<usize> {
-  let mut last_idx: HashMap<&[u8], usize> = HashMap::with_capacity(pair_li.len());
-  for (idx, (key, _)) in pair_li.iter().enumerate() {
-    last_idx.insert(key.as_slice(), idx);
-  }
-  let mut idx_li: Vec<usize> = last_idx.into_values().collect();
-  idx_li.sort_unstable();
-  idx_li
-}
-
-fn parse_i64(raw: &[u8]) -> Result<i64> {
-  let text = str::from_utf8(raw).map_err(|_| Error::BadInteger)?;
-  let bytes = text.as_bytes();
-  let (negative, digits) = match bytes.first() {
-    Some(b'-') => (true, bytes.get(1..).ok_or(Error::BadInteger)?),
-    Some(b'+') => return Err(Error::BadInteger),
-    Some(_) => (false, bytes),
-    None => return Err(Error::BadInteger),
-  };
-  if digits.is_empty()
-    || (digits.len() > 1 && digits.first() == Some(&b'0'))
-    || (negative && digits == b"0")
-    || !digits.iter().all(u8::is_ascii_digit)
-  {
-    return Err(Error::BadInteger);
-  }
-  text.parse::<i64>().map_err(|_| Error::BadInteger)
-}
-
-fn parse_f64(raw: &[u8]) -> Result<f64> {
-  let text = str::from_utf8(raw).map_err(|_| Error::BadFloat)?;
-  let value = text.parse::<f64>().map_err(|_| Error::BadFloat)?;
-  if value.is_finite() {
-    Ok(value)
-  } else {
-    Err(Error::BadFloat)
-  }
-}
-
-fn format_float(value: f64) -> String {
-  if value == 0.0 {
-    String::from("0")
-  } else {
-    format!("{value}")
   }
 }
 

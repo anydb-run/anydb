@@ -1,0 +1,508 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  COUNTER_SHARD_CNT, Error, FieldExpireCond, GcDrain, KeyValue, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, counter_slot_key, decode_meta, hash_field_key, meta_key,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn set_now(ms: u64) {
+  NOW_MS.with(|cell| cell.set(ms));
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+struct Fixture {
+  store: ValkeyStore<MockTiKvClient>,
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+}
+
+fn fixture() -> Fixture {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  Fixture {
+    store,
+    cluster,
+    keyspace,
+  }
+}
+
+impl Fixture {
+  fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| decode_meta(&raw).unwrap())
+  }
+
+  fn row(&self, version: u64, field: &[u8]) -> Option<Vec<u8>> {
+    let physical = self
+      .keyspace
+      .pack(&hash_field_key(tenant(), db(), version, field));
+    self.cluster.get_value(&physical, self.cluster.tso_one())
+  }
+
+  fn counter_sum(&self, version: u64) -> u64 {
+    (0..COUNTER_SHARD_CNT)
+      .map(|slot| {
+        let physical = self
+          .keyspace
+          .pack(&counter_slot_key(tenant(), db(), version, slot));
+        self
+          .cluster
+          .get_value(&physical, self.cluster.tso_one())
+          .map(|raw| u64::from_be_bytes(raw.try_into().unwrap()))
+          .unwrap_or(0)
+      })
+      .sum()
+  }
+}
+
+fn pair(field: &[u8], value: &[u8]) -> KeyValue {
+  (field.to_vec(), value.to_vec())
+}
+
+fn field_pair_li(prefix: &str, cnt: usize) -> Vec<KeyValue> {
+  (0..cnt)
+    .map(|idx| pair(format!("{prefix}{idx:02}").into_bytes().as_slice(), b"v"))
+    .collect()
+}
+
+#[test]
+fn field_ttl_status_codes_and_reads() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1"), pair(b"b", b"2")])).unwrap();
+  assert_eq!(
+    block_on(f.store.hexpire(
+      b"h",
+      &[b"a".to_vec(), b"b".to_vec()],
+      100,
+      FieldExpireCond::Always
+    ))
+    .unwrap(),
+    vec![1, 1]
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![100_000]
+  );
+  assert_eq!(
+    block_on(f.store.httl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![100]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpiretime(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![(base + 100_000) as i64]
+  );
+  assert_eq!(
+    block_on(f.store.hexpiretime(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![((base + 100_000) / 1_000) as i64]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hpersist(b"h", &[b"a".to_vec(), b"missing".to_vec()])
+    )
+    .unwrap(),
+    vec![1, -2]
+  );
+  assert_eq!(
+    block_on(f.store.hpersist(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![-1]
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![-1]
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"b".to_vec()])).unwrap(),
+    vec![100_000]
+  );
+}
+
+#[test]
+fn expire_conditions_nx_xx_gt_lt() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1")])).unwrap();
+  let field = [b"a".to_vec()];
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 10_000, FieldExpireCond::Nx)).unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 20_000, FieldExpireCond::Nx)).unwrap(),
+    vec![0]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 20_000, FieldExpireCond::Xx)).unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 15_000, FieldExpireCond::Gt)).unwrap(),
+    vec![0]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 25_000, FieldExpireCond::Gt)).unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 20_000, FieldExpireCond::Lt)).unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 30_000, FieldExpireCond::Lt)).unwrap(),
+    vec![0]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpiretime(b"h", &field)).unwrap(),
+    vec![(base + 20_000) as i64]
+  );
+
+  block_on(f.store.hpersist(b"h", &field)).unwrap();
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 10_000, FieldExpireCond::Nx)).unwrap(),
+    vec![1]
+  );
+  block_on(f.store.hpersist(b"h", &field)).unwrap();
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 10_000, FieldExpireCond::Gt)).unwrap(),
+    vec![0]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpire(b"h", &field, 10_000, FieldExpireCond::Lt)).unwrap(),
+    vec![1]
+  );
+}
+
+#[test]
+fn past_deadline_deletes_the_field() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1"), pair(b"b", b"2")])).unwrap();
+  assert_eq!(
+    block_on(
+      f.store
+        .hexpire(b"h", &[b"a".to_vec()], 0, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![2]
+  );
+  assert_eq!(block_on(f.store.hget(b"h", b"a")).unwrap(), None);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 1);
+  assert!(block_on(f.store.hexists(b"h", b"b")).unwrap());
+  assert_eq!(
+    block_on(
+      f.store
+        .hexpire_at(b"h", &[b"b".to_vec()], 0, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![2]
+  );
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
+  assert!(f.meta(b"h").is_none());
+}
+
+#[test]
+fn external_past_deadline_updates_counters() {
+  let f = fixture();
+  let pair_li = field_pair_li("f", 65);
+  block_on(f.store.hset(b"h", &pair_li)).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hexpire(b"h", &[b"f00".to_vec()], -1, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![2]
+  );
+  assert!(f.row(version, b"f00").is_none());
+  assert_eq!(f.counter_sum(version), 64);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+
+  block_on(
+    f.store
+      .hset(b"big", &[pair(b"only", vec![b'x'; 300].as_slice())]),
+  )
+  .unwrap();
+  let big_version = f.meta(b"big").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"big", &[b"only".to_vec()], 1, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(now_ms() + 2);
+  assert_eq!(block_on(f.store.hlen(b"big")).unwrap(), 0);
+  assert!(f.meta(b"big").is_none());
+  for _ in 0..4 {
+    if block_on(f.store.drain_gc(8)).unwrap() == GcDrain::default() {
+      break;
+    }
+  }
+  assert!(f.row(big_version, b"only").is_none());
+}
+
+#[test]
+fn ttl_commands_on_missing_key_report_minus_two() {
+  let f = fixture();
+  let field = [b"a".to_vec()];
+  assert_eq!(
+    block_on(
+      f.store
+        .hexpire(b"missing", &field, 10, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"missing", &field, 10, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hexpire_at(b"missing", &field, 10, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire_at(b"missing", &field, 10, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(f.store.httl(b"missing", &field)).unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"missing", &field)).unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(f.store.hexpiretime(b"missing", &field)).unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpiretime(b"missing", &field)).unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(f.store.hpersist(b"missing", &field)).unwrap(),
+    vec![-2]
+  );
+}
+
+#[test]
+fn absolute_deadline_commands() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1")])).unwrap();
+  let field = [b"a".to_vec()];
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire_at(b"h", &field, (base + 5_000) as i64, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpiretime(b"h", &field)).unwrap(),
+    vec![(base + 5_000) as i64]
+  );
+  assert_eq!(
+    block_on(f.store.hexpire_at(
+      b"h",
+      &field,
+      ((base + 9_000) / 1_000) as i64,
+      FieldExpireCond::Always
+    ))
+    .unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(f.store.hpexpiretime(b"h", &field)).unwrap(),
+    vec![(base + 9_000) as i64]
+  );
+}
+
+#[test]
+fn lazy_expiry_filters_inline_fields() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1"), pair(b"b", b"2")])).unwrap();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"a".to_vec()], 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(base + 1_001);
+  assert_eq!(block_on(f.store.hget(b"h", b"a")).unwrap(), None);
+  assert_eq!(block_on(f.store.hkeys(b"h")).unwrap(), vec![b"b".to_vec()]);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 1);
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![-2]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"b".to_vec()], 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(base + 2_002);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 0);
+  assert!(f.meta(b"h").is_none());
+}
+
+#[test]
+fn lazy_expiry_filters_external_fields() {
+  let f = fixture();
+  let base = now_ms();
+  let pair_li = field_pair_li("f", 65);
+  block_on(f.store.hset(b"h", &pair_li)).unwrap();
+  let version = f.meta(b"h").unwrap().version;
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"f00".to_vec()], 1_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  set_now(base + 1_001);
+  assert_eq!(block_on(f.store.hget(b"h", b"f00")).unwrap(), None);
+  assert!(f.row(version, b"f00").is_none());
+  assert_eq!(f.counter_sum(version), 64);
+  let pair_li = block_on(f.store.hgetall(b"h")).unwrap();
+  assert_eq!(pair_li.len(), 64);
+  assert!(!pair_li.iter().any(|(field, _)| field == b"f00"));
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+}
+
+#[test]
+fn hpersist_reports_status_codes_on_external_hash() {
+  let f = fixture();
+  block_on(f.store.hset(b"h", &field_pair_li("f", 65))).unwrap();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"f00".to_vec()], 10_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  assert_eq!(
+    block_on(
+      f.store
+        .hpersist(b"h", &[b"f00".to_vec(), b"missing".to_vec()])
+    )
+    .unwrap(),
+    vec![1, -2]
+  );
+  assert_eq!(
+    block_on(f.store.hpersist(b"h", &[b"f00".to_vec()])).unwrap(),
+    vec![-1]
+  );
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"f00".to_vec()])).unwrap(),
+    vec![-1]
+  );
+}
+
+#[test]
+fn field_ttl_commands_reject_other_types() {
+  let f = fixture();
+  block_on(f.store.set(b"str", b"v", SetCfg::default())).unwrap();
+  let field = [b"a".to_vec()];
+  assert!(matches!(
+    block_on(f.store.hexpire(b"str", &field, 1, FieldExpireCond::Always)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.httl(b"str", &field)),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.hpersist(b"str", &field)),
+    Err(Error::WrongType)
+  ));
+}
+
+#[test]
+fn promotion_preserves_field_ttl() {
+  let f = fixture();
+  let base = now_ms();
+  block_on(f.store.hset(b"h", &[pair(b"a", b"1")])).unwrap();
+  assert_eq!(
+    block_on(
+      f.store
+        .hpexpire(b"h", &[b"a".to_vec()], 5_000, FieldExpireCond::Always)
+    )
+    .unwrap(),
+    vec![1]
+  );
+  block_on(f.store.hset(b"h", &field_pair_li("f", 64))).unwrap();
+  assert_eq!(f.meta(b"h").unwrap().exact_len, -1);
+  assert_eq!(
+    block_on(f.store.hpttl(b"h", &[b"a".to_vec()])).unwrap(),
+    vec![5_000]
+  );
+  set_now(base + 5_001);
+  assert_eq!(block_on(f.store.hget(b"h", b"a")).unwrap(), None);
+  assert_eq!(block_on(f.store.hlen(b"h")).unwrap(), 64);
+}

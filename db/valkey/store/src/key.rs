@@ -298,6 +298,35 @@ pub fn counter_shard_key(
   )
 }
 
+/// Builds the data row of one hash field.
+#[must_use]
+pub fn hash_field_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  field: &[u8],
+) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, field)
+}
+
+/// Builds the inclusive start of the hash field rows of one version.
+#[must_use]
+pub fn hash_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+}
+
+/// Builds the exclusive end of every data row of one version.
+#[must_use]
+pub fn hash_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, db_id, version)
+}
+
+/// Builds the counter row of one explicit shard slot.
+#[must_use]
+pub fn counter_slot_key(tenant_id: TenantId, db_id: DatabaseId, version: u64, slot: u8) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Counter, &[slot])
+}
+
 /// Builds the GC queue prefix of one tenant and database.
 #[must_use]
 pub fn gc_queue_prefix(tenant_id: TenantId, db_id: DatabaseId) -> Vec<u8> {
