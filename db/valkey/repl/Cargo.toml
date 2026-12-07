@@ -1,8 +1,8 @@
 [package]
 name = "anydb_valkey_repl"
-description = "anydb_valkey_repl"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Valkey 9 PSYNC2 and AOF replication over TiKV CDC"
+keywords = ["valkey", "replication", "psync", "aof", "cdc"]
+categories = ["database", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi.workspace = true
+anydb_net.workspace = true
+anydb_valkey_proto.workspace = true
+anydb_valkey_store.workspace = true
+hio_sync.workspace = true
 thiserror = "2.0.21"

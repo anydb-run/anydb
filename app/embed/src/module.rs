@@ -32,6 +32,25 @@ use anydb_mariadb_repl::{MariaDbReplSink, MariaDbReplSource};
 use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
 #[cfg(feature = "mariadb")]
 use anydb_mariadb_sysview as _;
+// The Valkey descriptor binds its server and replication types directly; the
+// remaining front ends stay linked so the `valkey` feature keeps the whole
+// protocol stack intentional.
+#[cfg(feature = "valkey")]
+use anydb_valkey_json as _;
+#[cfg(feature = "valkey")]
+use anydb_valkey_lua as _;
+#[cfg(feature = "valkey")]
+use anydb_valkey_proto as _;
+#[cfg(feature = "valkey")]
+use anydb_valkey_queue as _;
+#[cfg(feature = "valkey")]
+use anydb_valkey_repl::{ValkeyReplSink, ValkeyReplSource};
+#[cfg(feature = "valkey")]
+use anydb_valkey_search as _;
+#[cfg(feature = "valkey")]
+use anydb_valkey_server::{ValkeyAuth, ValkeyServer};
+#[cfg(feature = "valkey")]
+use anydb_valkey_store as _;
 use hio_sync::AbortToken;
 
 /// Maps a module tag onto its [`EngineKind`].
@@ -242,10 +261,10 @@ pub struct ValkeyModule;
 #[cfg(feature = "valkey")]
 impl EngineModuleSpi for ValkeyModule {
   const KIND: EngineKind = EngineKind::Valkey;
-  type Auth = ModuleAuth<3>;
-  type ReplSource = ModuleRepl<3>;
-  type ReplSink = ModuleRepl<3>;
-  type Server = ModuleServer<3>;
+  type Auth = ValkeyAuth;
+  type ReplSource = ValkeyReplSource;
+  type ReplSink = ValkeyReplSink;
+  type Server = ValkeyServer;
 }
 
 /// Runtime-readable view of one statically registered engine module.
