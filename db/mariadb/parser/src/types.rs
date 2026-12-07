@@ -1,0 +1,189 @@
+//! MariaDB type spelling to shared [`TypeName`] lowering.
+
+use anydb_base::SqlType;
+use anydb_sql_ir::{Error as IrError, Result as IrResult, TypeMod, TypeName};
+
+use crate::{lexer::TokenKind, stmt::Parser};
+
+/// How a parenthesised type argument is interpreted.
+enum ModKind {
+  /// No argument.
+  None,
+  /// Integer display width, ignored.
+  Int,
+  /// Decimal precision and scale.
+  Decimal,
+  /// Fixed or maximum length.
+  Length,
+  /// Fractional seconds precision.
+  Temporal,
+  /// `ENUM` / `SET` member list.
+  Member,
+  /// Parenthesised list that is parsed but not modelled.
+  Ignored,
+}
+
+/// Parses one column type including its modifiers and suffixes.
+pub(crate) fn parse_type(parser: &mut Parser<'_>) -> IrResult<TypeName> {
+  let token = parser.peek();
+  if token.kind != TokenKind::Word {
+    return parser.error("expected type name");
+  }
+  parser.advance();
+  let word = token.text;
+  let (sql_type, base, kind) = classify(word)?;
+  let mut typmod = TypeMod::None;
+  if parser.at_symbol("(") {
+    typmod = parse_modifier(parser, kind)?;
+  }
+  let unsigned = parse_suffix(parser);
+  let mut name = base.to_owned();
+  let sql_type = if unsigned {
+    name.push_str(" unsigned");
+    unsigned_type(sql_type)
+  } else {
+    sql_type
+  };
+  Ok(TypeName::named(sql_type, name).with_typmod(typmod))
+}
+
+/// Maps a type word to its scalar type, canonical name and modifier kind.
+fn classify(word: &str) -> IrResult<(SqlType, &'static str, ModKind)> {
+  let lower = word.to_ascii_lowercase();
+  let entry = match lower.as_str() {
+    "bool" | "boolean" => (SqlType::Bool, "bool", ModKind::None),
+    "tinyint" => (SqlType::Int1, "tinyint", ModKind::Int),
+    "smallint" => (SqlType::Int2, "smallint", ModKind::Int),
+    "mediumint" | "int" | "integer" => (SqlType::Int4, "int", ModKind::Int),
+    "bigint" => (SqlType::Int8, "bigint", ModKind::Int),
+    "serial" => (SqlType::Uint8, "bigint", ModKind::Int),
+    "decimal" | "numeric" | "dec" | "fixed" => (SqlType::Numeric, "decimal", ModKind::Decimal),
+    "float" => (SqlType::Float4, "float", ModKind::Ignored),
+    "double" | "real" => (SqlType::Float8, "double", ModKind::Ignored),
+    "char" | "character" | "nchar" => (SqlType::Char, "char", ModKind::Length),
+    "varchar" | "nvarchar" => (SqlType::Varchar, "varchar", ModKind::Length),
+    "tinytext" | "text" | "mediumtext" | "longtext" => (SqlType::Text, "text", ModKind::Length),
+    "binary" | "varbinary" => (SqlType::Bytea, "varbinary", ModKind::Length),
+    "tinyblob" | "blob" | "mediumblob" | "longblob" => (SqlType::Blob, "blob", ModKind::None),
+    "date" => (SqlType::Date, "date", ModKind::None),
+    "time" => (SqlType::Time, "time", ModKind::Temporal),
+    "datetime" => (SqlType::Timestamp, "datetime", ModKind::Temporal),
+    "timestamp" => (SqlType::TimestampTz, "timestamp", ModKind::Temporal),
+    "year" => (SqlType::Year, "year", ModKind::None),
+    "json" => (SqlType::Json, "json", ModKind::None),
+    "uuid" => (SqlType::Uuid, "uuid", ModKind::None),
+    "bit" => (SqlType::Bit, "bit", ModKind::Length),
+    "vector" => (SqlType::Vector, "vector", ModKind::Length),
+    "enum" => (SqlType::Text, "enum", ModKind::Member),
+    "set" => (SqlType::Text, "set", ModKind::Member),
+    other => {
+      return Err(IrError::Unsupported(format!("MariaDB type {other}").into()));
+    }
+  };
+  Ok(entry)
+}
+
+/// Parses a parenthesised type modifier.
+fn parse_modifier(parser: &mut Parser<'_>, kind: ModKind) -> IrResult<TypeMod> {
+  parser.expect_symbol("(")?;
+  let typmod = match kind {
+    ModKind::Decimal => {
+      let precision = parser.integer()?;
+      let mut scale = 0i16;
+      if parser.eat_symbol(",") {
+        let raw = parser.integer()?;
+        scale = i16::try_from(raw).map_err(|_| IrError::InvalidLiteral(format!("scale {raw}")))?;
+      }
+      parser.expect_symbol(")")?;
+      let precision = u16::try_from(precision)
+        .map_err(|_| IrError::InvalidLiteral(format!("precision {precision}")))?;
+      TypeMod::PrecisionScale { precision, scale }
+    }
+    ModKind::Length | ModKind::Temporal => {
+      let raw = parser.integer()?;
+      parser.expect_symbol(")")?;
+      let len = u32::try_from(raw).map_err(|_| IrError::InvalidLiteral(format!("length {raw}")))?;
+      TypeMod::Length(len)
+    }
+    ModKind::Member => {
+      let mut member_li = Vec::new();
+      while !parser.at_symbol(")") {
+        if parser.at_eof() {
+          return parser.error("unterminated member list");
+        }
+        member_li.push(parser.string()?.into());
+        if !parser.eat_symbol(",") {
+          break;
+        }
+      }
+      parser.expect_symbol(")")?;
+      TypeMod::MemberList(member_li)
+    }
+    ModKind::None | ModKind::Int | ModKind::Ignored => {
+      skip_until_close(parser)?;
+      TypeMod::None
+    }
+  };
+  Ok(typmod)
+}
+
+/// Consumes tokens through the matching closing parenthesis.
+fn skip_until_close(parser: &mut Parser<'_>) -> IrResult<()> {
+  let mut depth = 1u32;
+  while depth > 0 {
+    if parser.at_eof() {
+      return parser.error("unterminated type modifier");
+    }
+    if parser.eat_symbol("(") {
+      depth += 1;
+    } else if parser.eat_symbol(")") {
+      depth -= 1;
+    } else {
+      parser.advance();
+    }
+  }
+  Ok(())
+}
+
+/// Consumes type suffixes and returns whether the type is unsigned.
+fn parse_suffix(parser: &mut Parser<'_>) -> bool {
+  let mut unsigned = false;
+  loop {
+    if parser.eat_word("UNSIGNED") || parser.eat_word("ZEROFILL") {
+      unsigned = true;
+      continue;
+    }
+    if parser.eat_word("SIGNED") || parser.eat_word("BINARY") {
+      continue;
+    }
+    if parser.eat_word("CHARACTER") {
+      parser.eat_word("SET");
+      let _ = parser.ident();
+      continue;
+    }
+    if parser.eat_word("CHARSET") {
+      let _ = parser.ident();
+      continue;
+    }
+    if parser.eat_word("COLLATE") {
+      let _ = parser.ident();
+      continue;
+    }
+    if parser.eat_word("PRECISION") {
+      continue;
+    }
+    break;
+  }
+  unsigned
+}
+
+/// Maps a signed integer scalar type to its unsigned counterpart.
+fn unsigned_type(sql_type: SqlType) -> SqlType {
+  match sql_type {
+    SqlType::Int1 => SqlType::Uint1,
+    SqlType::Int2 => SqlType::Uint2,
+    SqlType::Int4 => SqlType::Uint4,
+    SqlType::Int8 => SqlType::Uint8,
+    other => other,
+  }
+}
