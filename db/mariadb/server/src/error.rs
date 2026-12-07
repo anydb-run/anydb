@@ -8,6 +8,8 @@ use anydb_mariadb_proto::Error as ProtoError;
 use anydb_tenant::Error as TenantError;
 use thiserror::Error;
 
+use crate::engine::SqlErr;
+
 /// Native errno of `ER_PARSE_ERROR`.
 const ER_PARSE_ERROR: u32 = 1064;
 /// Native errno of `ER_ACCESS_DENIED_ERROR`.
@@ -51,6 +53,16 @@ pub enum Error {
   /// The requested transport or feature is unavailable.
   #[error("unsupported: {0}")]
   Unsupported(&'static str),
+  /// Engine-level SQL failure with a rendered diagnostic.
+  #[error("{message}")]
+  Sql {
+    /// Native `errno`.
+    code: u16,
+    /// Five-character `SQLSTATE`.
+    state: &'static str,
+    /// Rendered message.
+    message: String,
+  },
   /// The operation observed a cancellation token.
   #[error("operation canceled")]
   Canceled,
@@ -80,6 +92,11 @@ impl Error {
         "42000",
         "This version doesn't yet support this feature",
       ),
+      Self::Sql {
+        code,
+        state,
+        message,
+      } => MariaDbDiag::new(u32::from(*code), state, message.clone()),
       Self::Canceled => MariaDbDiag::new(
         ER_CONNECTION_KILLED,
         "70100",
@@ -144,8 +161,19 @@ impl From<Error> for BaseError {
       Error::Auth => BaseError::Auth,
       Error::Protocol(text) => BaseError::Protocol(text),
       Error::Unsupported(text) => BaseError::Unsupported(text),
+      Error::Sql { .. } => BaseError::Protocol("mariadb sql error"),
       Error::Canceled => BaseError::Canceled,
       Error::Timeout(kind) => BaseError::Timeout(kind),
+    }
+  }
+}
+
+impl From<SqlErr> for Error {
+  fn from(err: SqlErr) -> Self {
+    Self::Sql {
+      code: err.code,
+      state: err.state,
+      message: err.message,
     }
   }
 }

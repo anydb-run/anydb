@@ -11,7 +11,9 @@
 
 mod auth;
 mod command;
+pub mod engine;
 mod error;
+mod exec;
 mod host;
 mod idle;
 mod module;

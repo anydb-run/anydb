@@ -46,6 +46,33 @@ impl Scope {
     });
   }
 
+  /// Appends one hidden-from-`*` slot used by a proposed conflict row.
+  pub(super) fn push_conflict_slot(
+    &mut self,
+    name: &str,
+    slot: u32,
+    sql_type: SqlType,
+    nullable: bool,
+  ) {
+    self.col_li.push(ScopeCol {
+      name: String::from(name),
+      alias: String::new(),
+      slot,
+      sql_type,
+      nullable,
+      hidden: false,
+      star_hidden: true,
+    });
+  }
+
+  /// Whether `name` is addressable in this scope.
+  pub(super) fn has_name(&self, name: &str) -> bool {
+    self
+      .col_li
+      .iter()
+      .any(|col| col.name.eq_ignore_ascii_case(name))
+  }
+
   /// Appends `right` after shifting every slot by `offset`.
   pub(super) fn append(&mut self, right: &Scope, offset: u32) {
     for col in &right.col_li {

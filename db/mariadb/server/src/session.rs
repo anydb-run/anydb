@@ -2,15 +2,20 @@
 //! prepared statements and SaaS usage counters.
 
 use core::time::Duration;
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{EffectiveTimeout, EngineKind, TimeoutBudget, TimeoutCfg, UsageSlice, now_ms};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
+use anydb_store::SqlTxn;
 use anydb_usage::UsageSink;
+use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use crate::error::{Error, Result};
+use crate::{
+  engine::MariaDbEngine,
+  error::{Error, Result},
+};
 
 /// Initial capacity of a dehydrated session overlay.
 pub const OVERLAY_INITIAL_CAPACITY: usize = 112;
@@ -83,6 +88,14 @@ pub struct MariaDbSession {
   pub in_txn: bool,
   /// Whether the client negotiated `CLIENT_DEPRECATE_EOF`.
   pub client_deprecate_eof: bool,
+  /// Shared storage engine of the owning listener.
+  pub engine: Option<Rc<MariaDbEngine>>,
+  /// Active storage transaction for the session.
+  pub txn: Option<Rc<Mutex<SqlTxn>>>,
+  /// `LAST_INSERT_ID()` of the most recent statement.
+  pub last_insert_id: u64,
+  /// `affected_rows` of the most recent statement.
+  pub affected_rows: u64,
 }
 
 impl MariaDbSession {
@@ -108,7 +121,31 @@ impl MariaDbSession {
       usage_sink,
       in_txn: false,
       client_deprecate_eof: false,
+      engine: None,
+      txn: None,
+      last_insert_id: 0,
+      affected_rows: 0,
     }
+  }
+
+  /// Whether the session rests at a clean dehydration boundary.
+  #[inline]
+  #[must_use]
+  pub fn is_clean_idle(&self) -> bool {
+    !self.in_txn && self.txn.is_none()
+  }
+
+  /// Borrows the shared storage engine of the owning listener.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] when the listener never attached an engine.
+  pub fn engine(&self) -> Result<Rc<MariaDbEngine>> {
+    self
+      .engine
+      .as_ref()
+      .map(Rc::clone)
+      .ok_or(Error::Protocol("storage engine is unavailable"))
   }
 
   /// Relative `idle_session_timeout` of this session.
@@ -170,6 +207,9 @@ impl MariaDbSession {
     self.prep.clear();
     self.next_stmt = 1;
     self.in_txn = false;
+    self.txn = None;
+    self.last_insert_id = 0;
+    self.affected_rows = 0;
     self.recompute_timeout();
   }
 
@@ -221,6 +261,7 @@ impl MariaDbSession {
     let mut out = Vec::with_capacity(OVERLAY_INITIAL_CAPACITY);
     out.push(u8::from(self.var.autocommit));
     out.extend_from_slice(&self.var.max_execution_time_ms.to_le_bytes());
+    out.extend_from_slice(&self.last_insert_id.to_le_bytes());
     let cnt = u16::try_from(self.prep.len()).ok()?;
     out.extend_from_slice(&cnt.to_le_bytes());
     for (id, entry) in &self.prep {
@@ -258,6 +299,7 @@ impl MariaDbSession {
     };
     let autocommit = cur.u8()? != 0;
     let max_execution_time_ms = cur.u64_le()?;
+    let last_insert_id = cur.u64_le()?;
     let cnt = usize::from(cur.u16_le()?);
     let mut prep = HashMap::with_capacity(cnt);
     let mut max_id = 0_u32;
@@ -285,6 +327,7 @@ impl MariaDbSession {
     };
     self.prep = prep;
     self.next_stmt = self.next_stmt.max(max_id.saturating_add(1));
+    self.last_insert_id = last_insert_id;
     self.recompute_timeout();
     Ok(())
   }

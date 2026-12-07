@@ -258,6 +258,16 @@ impl EngineModuleSpi for MariaDbModule {
   type Server = MariaDbServer;
 }
 
+/// Assembles one MariaDB wire server over an already resolved auth plane.
+///
+/// The server owns the shared catalog and `AUTO_INCREMENT` cache of its
+/// listener, so every session created from it executes on the same storage.
+#[cfg(feature = "mariadb")]
+#[must_use]
+pub fn mariadb_server(auth: MariaDbAuth) -> MariaDbServer {
+  MariaDbServer::new(auth)
+}
+
 /// Statically registered Oracle module.
 #[cfg(feature = "oracle")]
 pub struct OracleModule;

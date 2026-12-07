@@ -141,6 +141,8 @@ pub struct UpdateExec {
   touched: HashSet<Vec<u8>>,
   /// `ROWNUM` cap on the scanned rows, applied before any row is written.
   row_limit: Option<u64>,
+  /// Rows this statement replaced.
+  affected_cnt: usize,
   done: bool,
 }
 
@@ -168,8 +170,15 @@ impl UpdateExec {
       probe_li,
       touched: HashSet::default(),
       row_limit: None,
+      affected_cnt: 0,
       done: false,
     })
+  }
+
+  /// Rows this statement replaced.
+  #[inline]
+  pub const fn affected_cnt(&self) -> usize {
+    self.affected_cnt
   }
 
   /// Limits the statement to the first `limit` scanned rows (`ROWNUM`).
@@ -286,6 +295,7 @@ impl UpdateExec {
       if !updated {
         continue;
       }
+      self.affected_cnt = self.affected_cnt.saturating_add(1);
       push_returning_row(
         &mut out,
         self.returning.as_deref(),
@@ -350,6 +360,8 @@ pub struct DeleteExec {
   returning: Option<Box<ReturningSpec>>,
   /// `ROWNUM` cap on the scanned rows, applied before any row is deleted.
   row_limit: Option<u64>,
+  /// Rows this statement deleted.
+  affected_cnt: usize,
   done: bool,
 }
 
@@ -369,8 +381,15 @@ impl DeleteExec {
       cfg: Box::new(cfg),
       returning: None,
       row_limit: None,
+      affected_cnt: 0,
       done: false,
     }
+  }
+
+  /// Rows this statement deleted.
+  #[inline]
+  pub const fn affected_cnt(&self) -> usize {
+    self.affected_cnt
   }
 
   /// Limits the statement to the first `limit` scanned rows (`ROWNUM`).
@@ -435,6 +454,7 @@ impl DeleteExec {
       if !deleted {
         continue;
       }
+      self.affected_cnt = self.affected_cnt.saturating_add(1);
       let new_row = vec![OwnedDatum::Null; old_proj.len()];
       push_returning_row(
         &mut out,

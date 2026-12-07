@@ -178,7 +178,7 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 anydb_sql_vm.workspace = true
-hio = { workspace = true, features = ["mock"] }
+hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
 
 # The embedded engine surface only exists behind the PostgreSQL feature, so the
 # integration suites that drive it must not build under mariadb/oracle/valkey.
@@ -352,3 +352,8 @@ required-features = ["pg"]
 name = "cluster_advisory_test"
 path = "tests/cluster_advisory_test.rs"
 required-features = ["pg"]
+
+[[test]]
+name = "mariadb_wire_test"
+path = "tests/mariadb_wire_test.rs"
+required-features = ["mariadb"]

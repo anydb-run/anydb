@@ -326,8 +326,14 @@ impl MariaDbWire {
 /// Builds one plain OK packet payload.
 #[must_use]
 pub fn ok_payload(status: u16) -> Vec<u8> {
-  let mut out = Vec::with_capacity(7);
-  OkPacket::new(0, 0, status).encode(&mut out);
+  ok_payload_result(status, 0, 0)
+}
+
+/// Builds one OK packet payload carrying statement counters.
+#[must_use]
+pub fn ok_payload_result(status: u16, affected_row: u64, last_insert_id: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(15);
+  OkPacket::new(affected_row, last_insert_id, status).encode(&mut out);
   out
 }
 

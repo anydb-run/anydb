@@ -66,8 +66,6 @@ pub use instance::{
   run_topology, run_topology_with_plugin_set, run_topology_with_plugin_set_and_usage,
 };
 pub use metric::RuntimeMetric;
-#[cfg(feature = "mariadb")]
-pub use module::MariaDbModule;
 #[cfg(feature = "oracle")]
 pub use module::OracleModule;
 #[cfg(feature = "pg")]
@@ -75,6 +73,8 @@ pub use module::PgModule;
 #[cfg(feature = "valkey")]
 pub use module::ValkeyModule;
 pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};
+#[cfg(feature = "mariadb")]
+pub use module::{MariaDbModule, mariadb_server};
 #[cfg(feature = "pg")]
 pub use repl::EmbedReplBackend;
 #[cfg(feature = "pg")]

@@ -426,5 +426,9 @@ pub struct InsertExec {
   check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
   touched: HashSet<Vec<u8>>,
+  /// Rows that were inserted by the statement.
+  inserted_cnt: usize,
+  /// Rows replaced by the conflict action of the statement.
+  updated_cnt: usize,
   done: bool,
 }
