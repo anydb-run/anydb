@@ -136,14 +136,14 @@ fn uuid_from_v1(state: V1State, multicast: bool) -> Uuid {
   if multicast {
     node[0] |= NODE_LOCAL_ADMIN;
   }
-  let mut bytes = [0_u8; 16];
-  bytes[..4].copy_from_slice(&time_low.to_be_bytes());
-  bytes[4..6].copy_from_slice(&time_mid.to_be_bytes());
-  bytes[6..8].copy_from_slice(&time_hi.to_be_bytes());
-  bytes[8] = ((clock_seq >> 8) as u8) | 0x80;
-  bytes[9] = clock_seq as u8;
-  bytes[10..].copy_from_slice(&node);
-  Uuid::from_bytes(bytes)
+  let mut byte_buf = [0_u8; 16];
+  byte_buf[..4].copy_from_slice(&time_low.to_be_bytes());
+  byte_buf[4..6].copy_from_slice(&time_mid.to_be_bytes());
+  byte_buf[6..8].copy_from_slice(&time_hi.to_be_bytes());
+  byte_buf[8] = ((clock_seq >> 8) as u8) | 0x80;
+  byte_buf[9] = clock_seq as u8;
+  byte_buf[10..].copy_from_slice(&node);
+  Uuid::from_bytes(byte_buf)
 }
 
 fn fn_uuid_v1(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -222,11 +222,11 @@ fn fn_uuid_v3(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   hasher.update(namespace.as_bytes());
   hasher.update(name.as_bytes());
   let digest = hasher.finalize();
-  let mut bytes = [0_u8; 16];
-  bytes.copy_from_slice(&digest[..16]);
-  bytes[6] = (bytes[6] & 0x0f) | 0x30;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  Ok(OwnedDatum::Uuid(Uuid::from_bytes(bytes)))
+  let mut byte_buf = [0_u8; 16];
+  byte_buf.copy_from_slice(&digest[..16]);
+  byte_buf[6] = (byte_buf[6] & 0x0f) | 0x30;
+  byte_buf[8] = (byte_buf[8] & 0x3f) | 0x80;
+  Ok(OwnedDatum::Uuid(Uuid::from_bytes(byte_buf)))
 }
 
 fn fn_uuid_v5(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -239,9 +239,9 @@ fn fn_uuid_v5(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   hasher.update(namespace.as_bytes());
   hasher.update(name.as_bytes());
   let digest = hasher.finalize();
-  let mut bytes = [0_u8; 16];
-  bytes.copy_from_slice(&digest[..16]);
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  Ok(OwnedDatum::Uuid(Uuid::from_bytes(bytes)))
+  let mut byte_buf = [0_u8; 16];
+  byte_buf.copy_from_slice(&digest[..16]);
+  byte_buf[6] = (byte_buf[6] & 0x0f) | 0x50;
+  byte_buf[8] = (byte_buf[8] & 0x3f) | 0x80;
+  Ok(OwnedDatum::Uuid(Uuid::from_bytes(byte_buf)))
 }

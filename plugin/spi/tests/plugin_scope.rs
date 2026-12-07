@@ -157,7 +157,7 @@ fn builtin_catalog_is_shared_independent_of_install_state() {
 }
 
 #[test]
-fn install_delta_rolls_back_registered_objects() {
+fn install_delta_rolls_back_registered_object() {
   let scope = PluginScope::new(TenantId::new(9), DatabaseId::new(9));
   let mut registry = registry_with("scope_ext");
   let mut delta = registry.begin_delta(scope);
@@ -188,7 +188,7 @@ fn install_delta_rolls_back_registered_objects() {
 }
 
 #[test]
-fn savepoint_rollback_keeps_earlier_installs() {
+fn savepoint_rollback_keeps_earlier_install() {
   let scope = PluginScope::new(TenantId::new(3), DatabaseId::new(5));
   let mut registry = registry_with("first_ext");
   registry.register_builtin(Rc::new(ScopePlugin::new("second_ext")));
@@ -310,7 +310,7 @@ fn failed_cascade_install_leaks_no_prerequisite() {
 }
 
 #[test]
-fn cascade_drop_restores_builtin_and_native_objects() {
+fn cascade_drop_restores_builtin_and_native_object() {
   let scope = PluginScope::new(TenantId::new(8), DatabaseId::new(2));
   let mut registry = PluginRegistry::new();
   registry.register_builtin(Rc::new(ScopePlugin::new("base_ext")));
@@ -510,7 +510,7 @@ fn cross_scope_installs_stay_invisible() {
 }
 
 #[test]
-fn separate_scopes_produce_independent_deltas() {
+fn separate_scope_produce_independent_delta() {
   let left_scope = PluginScope::new(TenantId::new(1), DatabaseId::new(1));
   let right_scope = PluginScope::new(TenantId::new(1), DatabaseId::new(2));
   let mut registry = registry_with("shared_ext");
@@ -525,4 +525,112 @@ fn separate_scopes_produce_independent_deltas() {
   assert!(right.is_empty());
   assert_eq!(left.scope().db_id, DatabaseId::new(1));
   assert_eq!(right.scope().db_id, DatabaseId::new(2));
+}
+
+#[test]
+fn savepoint_rollback_restores_only_the_later_drop() {
+  let scope = PluginScope::new(TenantId::new(12), DatabaseId::new(3));
+  let mut registry = registry_with("first_ext");
+  registry.register_builtin(Rc::new(ScopePlugin::new("second_ext")));
+  registry
+    .install_builtin_in(scope, "first_ext", opt(), None)
+    .expect("install first");
+  registry
+    .install_builtin_in(scope, "second_ext", opt(), None)
+    .expect("install second");
+  let mut delta = registry.begin_delta(scope);
+
+  registry
+    .drop_extension_recorded("first_ext", false, false, None, &mut delta)
+    .expect("drop first");
+  let savepoint = delta.savepoint();
+  registry
+    .drop_extension_recorded("second_ext", false, false, None, &mut delta)
+    .expect("drop second");
+  assert!(!registry.is_installed_in(scope, "first_ext"));
+  assert!(!registry.is_installed_in(scope, "second_ext"));
+
+  let undo_li = delta.rollback_to(savepoint);
+  registry.apply_undo_li_in(scope, undo_li);
+  assert!(!registry.is_installed_in(scope, "first_ext"));
+  assert!(registry.is_installed_in(scope, "second_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "second_ext_identity", 1)
+      .is_some()
+  );
+  assert!(registry.resolve_type_in(scope, "second_ext_type").is_some());
+
+  registry.rollback_delta(&mut delta);
+  assert!(registry.is_installed_in(scope, "first_ext"));
+  assert!(
+    registry
+      .resolve_func_in(scope, "first_ext_identity", 1)
+      .is_some()
+  );
+}
+
+#[test]
+fn same_extension_name_stays_isolated_across_tenants() {
+  let left = PluginScope::new(TenantId::new(21), DatabaseId::new(1));
+  let right = PluginScope::new(TenantId::new(22), DatabaseId::new(1));
+  let mut registry = registry_with("tenant_ext");
+  let mut left_delta = registry.begin_delta(left);
+
+  registry
+    .install_builtin_recorded("tenant_ext", opt(), None, &mut left_delta)
+    .expect("install left");
+  registry
+    .install_builtin_in(right, "tenant_ext", opt(), None)
+    .expect("install right");
+
+  assert!(registry.is_installed_in(left, "tenant_ext"));
+  assert!(registry.is_installed_in(right, "tenant_ext"));
+  assert_eq!(left_delta.scope(), left);
+  assert_eq!(left_delta.len(), 1);
+
+  registry
+    .drop_extension_in(right, "tenant_ext", false)
+    .expect("drop right");
+  assert!(registry.is_installed_in(left, "tenant_ext"));
+  assert!(!registry.is_installed_in(right, "tenant_ext"));
+  assert!(
+    registry
+      .resolve_func_in(left, "tenant_ext_identity", 1)
+      .is_some()
+  );
+  assert!(
+    registry
+      .resolve_func_in(right, "tenant_ext_identity", 1)
+      .is_none()
+  );
+
+  registry.rollback_delta(&mut left_delta);
+  assert!(!registry.is_installed_in(left, "tenant_ext"));
+}
+
+#[test]
+fn tenant_install_never_mutates_global_auto_install() {
+  let mut registry = registry_with("auto_ext");
+  registry
+    .install_builtin("auto_ext", None, None, true, true)
+    .expect("auto install into the global view");
+  let global = PluginScope::default();
+  assert!(registry.installed_snapshot_in(global, "auto_ext").is_some());
+
+  let scope = PluginScope::new(TenantId::new(31), DatabaseId::new(4));
+  registry
+    .install_builtin_in(scope, "auto_ext", opt(), None)
+    .expect("tenant install");
+  registry
+    .drop_extension_in(scope, "auto_ext", false)
+    .expect("tenant drop");
+
+  assert!(registry.installed_snapshot_in(scope, "auto_ext").is_none());
+  assert!(registry.installed_snapshot_in(global, "auto_ext").is_some());
+  assert!(
+    registry
+      .resolve_func_in(global, "auto_ext_identity", 1)
+      .is_some()
+  );
 }

@@ -48,14 +48,11 @@ impl Sha1 {
         self.block_len = 0;
       }
     }
-    while rest.len() >= BLOCK_LEN {
-      let (head, tail) = rest.split_at(BLOCK_LEN);
-      let block: &[u8; BLOCK_LEN] = head
-        .try_into()
-        .expect("split_at(BLOCK_LEN) always yields a full block");
+    let (block_li, tail) = rest.as_chunks::<BLOCK_LEN>();
+    for block in block_li {
       compress(&mut self.state, block);
-      rest = tail;
     }
+    rest = tail;
     if !rest.is_empty() {
       self.block[..rest.len()].copy_from_slice(rest);
       self.block_len = rest.len();
@@ -125,17 +122,17 @@ pub fn hmac(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
 }
 
 fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_LEN]) {
-  let mut words = [0_u32; 80];
-  for (dst, chunk) in words.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
+  let mut word_li = [0_u32; 80];
+  for (dst, chunk) in word_li.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
     *dst = u32::from_be_bytes(*chunk);
   }
   for idx in 16..80 {
-    words[idx] =
-      (words[idx - 3] ^ words[idx - 8] ^ words[idx - 14] ^ words[idx - 16]).rotate_left(1);
+    word_li[idx] =
+      (word_li[idx - 3] ^ word_li[idx - 8] ^ word_li[idx - 14] ^ word_li[idx - 16]).rotate_left(1);
   }
 
   let [mut a, mut b, mut c, mut d, mut e] = *state;
-  for (idx, &word) in words.iter().enumerate() {
+  for (idx, &word) in word_li.iter().enumerate() {
     let (f, k) = match idx {
       0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
       20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),

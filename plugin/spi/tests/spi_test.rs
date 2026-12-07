@@ -238,13 +238,13 @@ fn normalize_extension_alias() {
 }
 
 #[test]
-fn plugin_set_populates_and_auto_installs() -> PluginResult<()> {
+fn plugin_set_populates_and_auto_install() -> PluginResult<()> {
   let set = PluginSet::new()
     .with_plugin(MarkerPlugin::new("demo_ext"))
     .with_auto_plugin_factory(|| LocalStatePlugin {
       counter: Rc::new(Cell::new(0)),
     })
-    .with_native_dir("/tmp/custom_pg_ext");
+    .with_native_dir("custom_pg_ext");
 
   assert_eq!(set.len(), 2);
   assert!(set.native_abi_enabled());
@@ -267,7 +267,7 @@ fn plugin_set_populates_and_auto_installs() -> PluginResult<()> {
 }
 
 #[test]
-fn populate_handles_out_of_order_dependencies() -> PluginResult<()> {
+fn populate_handles_out_of_order_prereq() -> PluginResult<()> {
   let set = PluginSet::new()
     .with_auto_plugin(MarkerPlugin::new("dep_ext").with_require(&["base_ext"]))
     .with_plugin(MarkerPlugin::new("base_ext"));
@@ -362,7 +362,7 @@ fn resolve_func_rejects_wrong_arity() -> PluginResult<()> {
 }
 
 #[test]
-fn resolve_func_typed_prefers_exact_types() -> PluginResult<()> {
+fn resolve_func_typed_prefers_exact_type() -> PluginResult<()> {
   let mut plugin = TestPlugin::new("typed_ext");
   plugin.func_li = vec![
     PluginFuncDef::scalar_fn(
@@ -417,7 +417,7 @@ fn resolve_op_supports_left_anyelement() -> PluginResult<()> {
 }
 
 #[test]
-fn shared_index_am_keeps_foreign_opclasses() -> PluginResult<()> {
+fn shared_index_am_keeps_foreign_opclass() -> PluginResult<()> {
   let mut one = TestPlugin::new("am_one");
   one.am_li = vec![PluginIndexAmDef {
     name: String::from("gin"),
@@ -431,14 +431,14 @@ fn shared_index_am_keeps_foreign_opclasses() -> PluginResult<()> {
   let mut reg = PluginRegistry::new();
   install(&mut reg, one)?;
   install(&mut reg, two)?;
-  let classes = &reg.index_am("gin").expect("gin registered").opclass_li;
-  assert_eq!(classes.len(), 2);
+  let opclass_li = &reg.index_am("gin").expect("gin registered").opclass_li;
+  assert_eq!(opclass_li.len(), 2);
   reg.drop_extension("am_one", false)?;
-  let classes = &reg
+  let opclass_li = &reg
     .index_am("gin")
     .expect("gin still registered")
     .opclass_li;
-  assert_eq!(classes, &[String::from("two_ops")]);
+  assert_eq!(opclass_li, &[String::from("two_ops")]);
   reg.drop_extension("am_two", false)?;
   assert!(reg.index_am("gin").is_none());
   Ok(())
