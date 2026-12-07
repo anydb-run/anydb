@@ -516,3 +516,59 @@ fn backend_key_data_variable_secret() -> Result<()> {
   }
   Ok(())
 }
+
+#[test]
+fn pgoutput_tuple_slices_borrow_the_wire() -> Result<()> {
+  let tuple = TupleData {
+    col_li: vec![
+      TupleValue::Text(b"hello"),
+      TupleValue::Binary(b"\x00\x01\x02"),
+    ],
+  };
+  let msg = PgOutputMsg::Insert {
+    stream_xid: None,
+    rel_id: 9,
+    tuple,
+  };
+  let mut wire = Vec::new();
+  msg.encode(PgOutputVersion::V1, &mut wire)?;
+  let base = wire.as_ptr() as usize;
+  let end = base + wire.len();
+  let in_wire = |raw: &[u8]| {
+    let start = raw.as_ptr() as usize;
+    start >= base && start + raw.len() <= end
+  };
+  let PgOutputMsg::Insert { tuple, .. } = PgOutputMsg::parse(PgOutputVersion::V1, &wire)? else {
+    return Err(ProtoError::BadValue("insert message"));
+  };
+  match tuple.col_li.as_slice() {
+    [TupleValue::Text(text), TupleValue::Binary(raw)] => {
+      assert!(in_wire(text), "text value must borrow the frame");
+      assert!(in_wire(raw), "binary value must borrow the frame");
+      assert_eq!(*text, b"hello".as_slice());
+      assert_eq!(*raw, b"\x00\x01\x02".as_slice());
+    }
+    _ => return Err(ProtoError::BadValue("tuple value")),
+  }
+  Ok(())
+}
+
+#[test]
+fn pgoutput_truncated_frames_report_errors() -> Result<()> {
+  let msg = PgOutputMsg::Insert {
+    stream_xid: Some(3),
+    rel_id: 7,
+    tuple: TupleData {
+      col_li: vec![TupleValue::Text(b"abc"), TupleValue::Binary(b"\x00\x01")],
+    },
+  };
+  let mut wire = Vec::new();
+  msg.encode(PgOutputVersion::V2, &mut wire)?;
+  for cut in 0..wire.len() {
+    assert!(
+      PgOutputMsg::parse_in_stream(PgOutputVersion::V2, true, &wire[..cut]).is_err(),
+      "truncated at {cut} bytes must fail"
+    );
+  }
+  Ok(())
+}

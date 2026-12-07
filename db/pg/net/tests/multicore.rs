@@ -9,7 +9,7 @@ use std::{
   net::{Ipv4Addr, SocketAddr},
   path::PathBuf,
   process::{self, ExitCode, Termination},
-  sync::{Arc, OnceLock},
+  sync::OnceLock,
   time::Duration,
 };
 
@@ -164,20 +164,14 @@ async fn send<S: AsyncWriteRent>(io: &mut S, bytes: Vec<u8>) -> io::Result<()> {
 }
 
 /// Client trust anchor over one certificate.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(cert_der: &[u8]) -> Arc<ClientConfig> {
+fn client_cfg(cert_der: &[u8]) -> ClientConfig {
   let mut root = RootCertStore::empty();
   root
     .add(CertificateDer::from(cert_der.to_vec()))
     .expect("trust anchor");
-  Arc::new(
-    ClientConfig::builder()
-      .with_root_certificates(root)
-      .with_no_client_auth(),
-  )
+  ClientConfig::builder()
+    .with_root_certificates(root)
+    .with_no_client_auth()
 }
 
 /// Echoes one startup packet and one frame of a negotiated connection.
@@ -219,7 +213,7 @@ async fn tls_dial(
   let IoStream::Tcp(tcp) = stream.into_inner() else {
     return Err(Error::NotTcp);
   };
-  let tls = TlsConnector::new(client_cfg(cert_der))
+  let tls = TlsConnector::new(client_cfg(cert_der).into())
     .connect(name, tcp)
     .await?;
   let pool = current_net_core().shared_pool();

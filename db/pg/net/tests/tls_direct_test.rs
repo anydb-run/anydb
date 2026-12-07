@@ -1,7 +1,7 @@
 //! Direct TLS negotiation: the first byte is a ClientHello, not an
 //! `SSLRequest` packet.
 
-use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsSource};
 use anydb_pg_net::{Incoming, Listener, NetCfg, PgStream, StreamCfg};
@@ -62,18 +62,12 @@ fn startup_message() -> io::Result<Vec<u8>> {
 }
 
 /// Client trust anchor over one certificate.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(material: &Material) -> Arc<ClientConfig> {
+fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
-  Arc::new(
-    ClientConfig::builder()
-      .with_root_certificates(root)
-      .with_no_client_auth(),
-  )
+  ClientConfig::builder()
+    .with_root_certificates(root)
+    .with_no_client_auth()
 }
 
 #[hio::test]
@@ -124,7 +118,7 @@ async fn direct_tls_client_hello_upgrades_without_ssl_request() -> io::Result<()
 
   let client = async move {
     let tcp = connect(addr).await?;
-    let tls = TlsConnector::new(root)
+    let tls = TlsConnector::new(root.into())
       .connect(&name, tcp)
       .await
       .map_err(io::Error::other)?;

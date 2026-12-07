@@ -9,7 +9,6 @@ use std::{
   env, fs, io,
   net::{Ipv4Addr, SocketAddr},
   process,
-  sync::Arc,
   time::Duration,
 };
 
@@ -125,20 +124,14 @@ async fn recv_frame<S: AsyncReadRent>(io: &mut S) -> io::Result<(u8, Vec<u8>)> {
 }
 
 /// Client trust anchor over every supplied certificate.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(material_li: &[&Material]) -> Arc<ClientConfig> {
+fn client_cfg(material_li: &[&Material]) -> ClientConfig {
   let mut root = RootCertStore::empty();
   for material in material_li {
     root.add(material.cert.clone()).expect("trust anchor");
   }
-  Arc::new(
-    ClientConfig::builder()
-      .with_root_certificates(root)
-      .with_no_client_auth(),
-  )
+  ClientConfig::builder()
+    .with_root_certificates(root)
+    .with_no_client_auth()
 }
 
 /// Echoes one startup packet and one frame of a negotiated connection.
@@ -170,14 +163,10 @@ async fn query<S: AsyncReadRent + AsyncWriteRent + AsyncReadable>(
 }
 
 /// Dials TLS over Happy Eyeballs and returns the framed client channel.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 async fn tls_dial(
   addr: SocketAddr,
   material: &Material,
-  cfg: Arc<ClientConfig>,
+  cfg: ClientConfig,
 ) -> anydb_pg_net::Result<PgStream<IoStream>> {
   let host = addr.ip().to_string();
   let mut stream = connect_tcp(&host, addr.port(), StreamCfg::default()).await?;
@@ -185,7 +174,9 @@ async fn tls_dial(
   let IoStream::Tcp(tcp) = stream.into_inner() else {
     return Err(Error::NotTcp);
   };
-  let tls = TlsConnector::new(cfg).connect(&material.name, tcp).await?;
+  let tls = TlsConnector::new(cfg.into())
+    .connect(&material.name, tcp)
+    .await?;
   let pool = current_net_core().shared_pool();
   Ok(PgStream::with_pool(
     IoStream::Tls(tls),

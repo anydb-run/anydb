@@ -2,7 +2,7 @@
 
 use anydb_base::{Oid, SqlType};
 use anydb_pg_err::{
-  OidMap, PgDiag, PgErr, lookup_condition, lookup_errmsg_sqlstate, lookup_sqlstate,
+  OidMap, PG_ERR_TABLE, PgDiag, PgErr, lookup_condition, lookup_errmsg_sqlstate, lookup_sqlstate,
 };
 
 /// Every canonical constructor with the SQLSTATE PostgreSQL 19 raises.
@@ -178,4 +178,24 @@ fn oid_map_matches_pg19_catalogue() {
   assert_eq!(OidMap::TEXT_ARRAY, 1_009);
   assert_eq!(OidMap::INT8_ARRAY, 1_016);
   assert_eq!(OidMap::NUMERIC_ARRAY, 1_231);
+}
+
+#[test]
+fn class_indexed_catalogue_covers_every_sqlstate() {
+  let mut prev = "";
+  for def in PG_ERR_TABLE {
+    assert_eq!(def.sqlstate.len(), 5, "{}", def.sqlstate);
+    assert!(def.sqlstate > prev, "catalogue order at {}", def.sqlstate);
+    prev = def.sqlstate;
+    let want = (!def.spec_name.is_empty()).then_some(def.spec_name);
+    assert_eq!(
+      lookup_condition(def.sqlstate),
+      want,
+      "class lookup for {}",
+      def.sqlstate
+    );
+  }
+  for code in ["2201", "2201x", "22p01", "ZZ999", ""] {
+    assert_eq!(lookup_condition(code), None, "{code}");
+  }
 }
