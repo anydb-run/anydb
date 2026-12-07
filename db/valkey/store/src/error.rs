@@ -5,7 +5,7 @@ use anydb_fory::Error as ForyError;
 use anydb_kv::KvError;
 use thiserror::Error;
 
-/// Valkey store layout and codec failures.
+/// Valkey store layout, execution and codec failures.
 #[derive(Debug, Error)]
 pub enum Error {
   /// Engine-level validation failed.
@@ -20,12 +20,42 @@ pub enum Error {
   /// The metadata payload is shorter than its fixed header.
   #[error("corrupt valkey metadata payload")]
   CorruptMeta,
+  /// A chunked string row is missing, duplicated or out of order.
+  #[error("corrupt valkey string chunk")]
+  CorruptChunk,
   /// The container type tag is unknown.
   #[error("unknown valkey container type tag: {0}")]
   TypeTag(u8),
   /// The sub-key tag is unknown.
   #[error("unknown valkey sub-key tag: {0:#04x}")]
   SubTag(u8),
+  /// The tenant identifier is the reserved system value.
+  #[error("valkey operations require a non-zero tenant id")]
+  ZeroTenant,
+  /// A key or range left the tenant/database namespace.
+  #[error("key or range leaves the valkey namespace")]
+  Namespace,
+  /// The command does not apply to the stored container type.
+  #[error("operation is not valid for this valkey type")]
+  WrongType,
+  /// The stored bytes are not a signed 64-bit integer.
+  #[error("value is not an integer or is out of range")]
+  BadInteger,
+  /// The stored bytes are not a finite floating-point number.
+  #[error("value is not a finite float")]
+  BadFloat,
+  /// An arithmetic operation overflowed its result type.
+  #[error("valkey arithmetic overflow")]
+  Overflow,
+  /// A string value exceeds the supported size.
+  #[error("valkey string exceeds the supported size")]
+  TooLarge,
+  /// The cluster timestamp reused an existing container version.
+  #[error("valkey container version was reused")]
+  VersionReuse,
+  /// The command options are mutually exclusive or malformed.
+  #[error("invalid valkey command option")]
+  BadOption,
 }
 
 /// Result alias for Valkey store operations.

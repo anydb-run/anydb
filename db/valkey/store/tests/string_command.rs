@@ -1,0 +1,560 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  Error, Expire, INLINE_MAX_BYTES, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
+  ValkeyType, chunk_key, decode_meta, meta_key,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn set_now(ms: u64) {
+  NOW_MS.with(|cell| cell.set(ms));
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  (store, cluster, keyspace)
+}
+
+fn chunk_value(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  version: u64,
+  idx: u32,
+) -> Option<Vec<u8>> {
+  let physical = keyspace.pack(&chunk_key(tenant(), db(), version, idx));
+  cluster.get_value(&physical, cluster.tso_one())
+}
+
+fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
+  decode_meta(&raw).unwrap().version
+}
+
+#[test]
+fn kv_backend_enum_drives_the_engine() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let backend = KvBackend::Mock(MockTiKvClient::new(cluster, codec));
+  let store = ValkeyStore::new(backend, keyspace, tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v".to_vec()));
+}
+
+#[test]
+fn inline_value_stays_in_metadata() {
+  let (store, cluster, keyspace) = store();
+  let value = vec![b'a'; INLINE_MAX_BYTES];
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
+  assert_eq!(block_on(store.str_len(b"k")).unwrap(), value.len());
+  let version = version_of(&cluster, &keyspace, b"k");
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+}
+
+#[test]
+fn large_value_promotes_to_chunk() {
+  let (store, cluster, keyspace) = store();
+  let value = vec![b'b'; INLINE_MAX_BYTES + 1];
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
+  let version = version_of(&cluster, &keyspace, b"k");
+  assert_eq!(
+    chunk_value(&cluster, &keyspace, version, 0).map(|raw| raw.len()),
+    Some(value.len())
+  );
+  assert!(chunk_value(&cluster, &keyspace, version, 1).is_none());
+}
+
+#[test]
+fn multi_chunk_round_trip() {
+  let (store, cluster, keyspace) = store();
+  let value: Vec<u8> = (0..200_000).map(|idx| (idx % 251) as u8).collect();
+  block_on(store.set(b"big", &value, SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.get(b"big")).unwrap(), Some(value.clone()));
+  let version = version_of(&cluster, &keyspace, b"big");
+  let chunk_cnt = value.len().div_ceil(STRING_CHUNK_BYTES) as u32;
+  for idx in 0..chunk_cnt {
+    assert!(chunk_value(&cluster, &keyspace, version, idx).is_some());
+  }
+  assert!(chunk_value(&cluster, &keyspace, version, chunk_cnt).is_none());
+  assert_eq!(block_on(store.str_len(b"big")).unwrap(), value.len());
+}
+
+#[test]
+fn range_and_append_cross_chunk_boundary() {
+  let (store, ..) = store();
+  let mut value = vec![b'a'; STRING_CHUNK_BYTES];
+  value.extend_from_slice(b"0123456789");
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+
+  let window = block_on(store.get_range(
+    b"k",
+    (STRING_CHUNK_BYTES - 6) as i64,
+    (STRING_CHUNK_BYTES + 9) as i64,
+  ))
+  .unwrap();
+  assert_eq!(
+    window,
+    value[STRING_CHUNK_BYTES - 6..=STRING_CHUNK_BYTES + 9].to_vec()
+  );
+
+  let offset = STRING_CHUNK_BYTES - 2;
+  let replaced = block_on(store.set_range(b"k", offset, b"XYZW")).unwrap();
+  value[offset..offset + 4].copy_from_slice(b"XYZW");
+  assert_eq!(replaced, value.len());
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
+
+  let appended = block_on(store.append(b"k", &[b'z'; 300])).unwrap();
+  value.extend_from_slice(&[b'z'; 300]);
+  assert_eq!(appended, value.len());
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value));
+}
+
+#[test]
+fn get_range_handles_negative_and_out_of_bound_index() {
+  let (store, ..) = store();
+  block_on(store.set(b"k", b"Hello World", SetCfg::default())).unwrap();
+  let case_li = [
+    (0, -1, "Hello World"),
+    (0, -5, "Hello W"),
+    (0, -100, "H"),
+    (-5, -1, "World"),
+    (6, 3, ""),
+    (-100, 2, "Hel"),
+    (20, 30, ""),
+  ];
+  for (start, end, want) in case_li {
+    assert_eq!(
+      block_on(store.get_range(b"k", start, end)).unwrap(),
+      want.as_bytes()
+    );
+  }
+  assert!(
+    block_on(store.get_range(b"missing", 0, -1))
+      .unwrap()
+      .is_empty()
+  );
+}
+
+#[test]
+fn get_range_scans_only_the_overlapping_chunk() {
+  let (store, cluster, _) = store();
+  let value = vec![b'a'; 200_000];
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+  let start = STRING_CHUNK_BYTES as i64 + 10;
+  let slice = block_on(store.get_range(b"k", start, start + 5)).unwrap();
+  assert_eq!(slice.len(), 6);
+  assert_eq!(cluster.scan_limit_li().last().copied(), Some(1));
+}
+
+#[test]
+fn zero_absolute_deadline_deletes_the_key() {
+  let (store, ..) = store();
+  block_on(store.set(b"px", b"v1", SetCfg::default())).unwrap();
+  block_on(store.set(
+    b"px",
+    b"v2",
+    SetCfg {
+      expire: Some(Expire::PxAt(0)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(block_on(store.get(b"px")).unwrap(), None);
+
+  block_on(store.set(b"ex", b"v1", SetCfg::default())).unwrap();
+  block_on(store.set(
+    b"ex",
+    b"v2",
+    SetCfg {
+      expire: Some(Expire::ExAt(0)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(block_on(store.get(b"ex")).unwrap(), None);
+}
+
+#[test]
+fn set_get_returns_old_value_when_nx_aborts() {
+  let (store, ..) = store();
+  block_on(store.set(b"k", b"v1", SetCfg::default())).unwrap();
+  let outcome = block_on(store.set(
+    b"k",
+    b"v2",
+    SetCfg {
+      nx: true,
+      get: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(!outcome.applied);
+  assert_eq!(outcome.old, Some(b"v1".to_vec()));
+
+  let ok = block_on(store.set(
+    b"k",
+    b"v3",
+    SetCfg {
+      xx: true,
+      get: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(ok.applied);
+  assert_eq!(ok.old, Some(b"v1".to_vec()));
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v3".to_vec()));
+}
+
+#[test]
+fn set_range_pads_the_gap() {
+  let (store, ..) = store();
+  block_on(store.set(b"k", b"Hello", SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.set_range(b"k", 10, b"World")).unwrap(), 15);
+  assert_eq!(
+    block_on(store.get(b"k")).unwrap(),
+    Some(b"Hello\0\0\0\0\0World".to_vec())
+  );
+  assert_eq!(block_on(store.set_range(b"new", 2, b"abc")).unwrap(), 5);
+  assert_eq!(
+    block_on(store.get(b"new")).unwrap(),
+    Some(b"\0\0abc".to_vec())
+  );
+  assert_eq!(block_on(store.set_range(b"empty", 5, b"")).unwrap(), 0);
+  assert_eq!(block_on(store.get(b"empty")).unwrap(), None);
+}
+
+#[test]
+fn integer_arithmetic_and_overflow() {
+  let (store, ..) = store();
+  assert_eq!(block_on(store.incr(b"n")).unwrap(), 1);
+  assert_eq!(block_on(store.incr(b"n")).unwrap(), 2);
+  assert_eq!(block_on(store.incr_by(b"n", 10)).unwrap(), 12);
+  assert_eq!(block_on(store.decr(b"n")).unwrap(), 11);
+  assert_eq!(block_on(store.decr_by(b"n", 5)).unwrap(), 6);
+
+  block_on(store.set(b"bad", b"12x", SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.incr(b"bad")),
+    Err(Error::BadInteger)
+  ));
+
+  let max = i64::MAX.to_string();
+  block_on(store.set(b"max", max.as_bytes(), SetCfg::default())).unwrap();
+  assert!(matches!(block_on(store.incr(b"max")), Err(Error::Overflow)));
+}
+
+#[test]
+fn float_arithmetic_rejects_non_finite_value() {
+  let (store, ..) = store();
+  block_on(store.set(b"f", b"10.5", SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.incr_by_float(b"f", 0.25)).unwrap(), 10.75);
+  assert_eq!(block_on(store.get(b"f")).unwrap(), Some(b"10.75".to_vec()));
+
+  assert!(matches!(
+    block_on(store.incr_by_float(b"f", f64::NAN)),
+    Err(Error::BadFloat)
+  ));
+  assert!(matches!(
+    block_on(store.incr_by_float(b"f", f64::INFINITY)),
+    Err(Error::BadFloat)
+  ));
+
+  block_on(store.set(b"bad", b"nope", SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.incr_by_float(b"bad", 1.0)),
+    Err(Error::BadFloat)
+  ));
+
+  let max = f64::MAX.to_string();
+  block_on(store.set(b"huge", max.as_bytes(), SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.incr_by_float(b"huge", f64::MAX)),
+    Err(Error::Overflow)
+  ));
+}
+
+#[test]
+fn set_option_apply_nx_xx_keep_ttl_and_get() {
+  let (store, ..) = store();
+  let base = now_ms();
+
+  let first = block_on(store.set(
+    b"k",
+    b"v1",
+    SetCfg {
+      expire: Some(Expire::Px(5_000)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(first.applied);
+  assert_eq!(block_on(store.pttl(b"k")).unwrap(), 5_000);
+
+  let nx = block_on(store.set(
+    b"k",
+    b"v2",
+    SetCfg {
+      nx: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(!nx.applied);
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v1".to_vec()));
+
+  let missing_xx = block_on(store.set(
+    b"missing",
+    b"v",
+    SetCfg {
+      xx: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(!missing_xx.applied);
+
+  set_now(base + 1_000);
+  block_on(store.set(
+    b"k",
+    b"v3",
+    SetCfg {
+      keep_ttl: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(block_on(store.pttl(b"k")).unwrap(), 4_000);
+
+  let got = block_on(store.set(
+    b"k",
+    b"v4",
+    SetCfg {
+      get: true,
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(got.applied);
+  assert_eq!(got.old, Some(b"v3".to_vec()));
+  assert_eq!(block_on(store.pttl(b"k")).unwrap(), -1);
+}
+
+#[test]
+fn set_in_the_past_discards_the_key() {
+  let (store, ..) = store();
+  let now = now_ms();
+  block_on(store.set(b"k", b"v1", SetCfg::default())).unwrap();
+  let outcome = block_on(store.set(
+    b"k",
+    b"v2",
+    SetCfg {
+      expire: Some(Expire::PxAt(now - 1)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(outcome.applied);
+  assert_eq!(block_on(store.get(b"k")).unwrap(), None);
+}
+
+#[test]
+fn set_supports_every_expire_form() {
+  let (store, ..) = store();
+  let base = now_ms();
+  block_on(store.set(
+    b"ex",
+    b"v",
+    SetCfg {
+      expire: Some(Expire::Ex(10)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(block_on(store.pttl(b"ex")).unwrap(), 10_000);
+
+  block_on(store.set(
+    b"exat",
+    b"v",
+    SetCfg {
+      expire: Some(Expire::ExAt((base + 20_000) / 1000)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(block_on(store.pttl(b"exat")).unwrap() > 18_000);
+
+  block_on(store.set(
+    b"pxat",
+    b"v",
+    SetCfg {
+      expire: Some(Expire::PxAt(base + 30_000)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert!(block_on(store.pttl(b"pxat")).unwrap() > 28_000);
+
+  assert!(matches!(
+    block_on(store.set(
+      b"bad",
+      b"v",
+      SetCfg {
+        nx: true,
+        xx: true,
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::BadOption)
+  ));
+  assert!(matches!(
+    block_on(store.set(
+      b"bad",
+      b"v",
+      SetCfg {
+        keep_ttl: true,
+        expire: Some(Expire::Ex(1)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::BadOption)
+  ));
+}
+
+#[test]
+fn mset_mget_and_msetnx() {
+  let (store, ..) = store();
+  let pair_li = vec![
+    (b"a".to_vec(), b"1".to_vec()),
+    (b"b".to_vec(), b"2".to_vec()),
+    (b"c".to_vec(), b"3".to_vec()),
+  ];
+  block_on(store.mset(&pair_li)).unwrap();
+  assert_eq!(
+    block_on(store.mget(&[b"a".to_vec(), b"b".to_vec(), b"x".to_vec()])).unwrap(),
+    vec![Some(b"1".to_vec()), Some(b"2".to_vec()), None]
+  );
+  assert!(!block_on(store.msetnx(&[(b"a".to_vec(), b"9".to_vec())])).unwrap());
+  assert!(block_on(store.msetnx(&[(b"x".to_vec(), b"9".to_vec())])).unwrap());
+  assert_eq!(block_on(store.get(b"x")).unwrap(), Some(b"9".to_vec()));
+}
+
+#[test]
+fn mset_duplicate_key_keeps_the_last_value() {
+  let (store, cluster, keyspace) = store();
+  let pair_li = vec![
+    (b"k".to_vec(), vec![b'a'; 140_000]),
+    (b"k".to_vec(), vec![b'b'; 8]),
+  ];
+  block_on(store.mset(&pair_li)).unwrap();
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(vec![b'b'; 8]));
+  let version = version_of(&cluster, &keyspace, b"k");
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+}
+
+#[test]
+fn expiry_is_lazy_and_persist_clears_it() {
+  let (store, ..) = store();
+  let base = now_ms();
+  block_on(store.set(
+    b"k",
+    b"v",
+    SetCfg {
+      expire: Some(Expire::Px(1_000)),
+      ..SetCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(block_on(store.ttl(b"k")).unwrap(), 1);
+  assert_eq!(block_on(store.pttl(b"k")).unwrap(), 1_000);
+  assert!(block_on(store.persist(b"k")).unwrap());
+  assert_eq!(block_on(store.ttl(b"k")).unwrap(), -1);
+  assert!(!block_on(store.persist(b"k")).unwrap());
+
+  block_on(store.pexpire(b"k", 2_000)).unwrap();
+  assert_eq!(block_on(store.pttl(b"k")).unwrap(), 2_000);
+  set_now(base + 2_001);
+  assert_eq!(block_on(store.get(b"k")).unwrap(), None);
+  assert_eq!(block_on(store.ttl(b"k")).unwrap(), -2);
+}
+
+#[test]
+fn expire_relative_and_absolute_deadline() {
+  let (store, ..) = store();
+  let base = now_ms();
+  block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
+  assert!(block_on(store.expire(b"k", 10)).unwrap());
+  assert_eq!(block_on(store.ttl(b"k")).unwrap(), 10);
+  assert!(block_on(store.expire_at(b"k", ((base + 30_000) / 1000) as i64)).unwrap());
+  assert!(block_on(store.pttl(b"k")).unwrap() > 20_000);
+  assert!(block_on(store.pexpire_at(b"k", (base + 40_000) as i64)).unwrap());
+  assert!(block_on(store.pttl(b"k")).unwrap() > 30_000);
+  assert!(block_on(store.pexpire(b"k", 0)).unwrap());
+  assert_eq!(block_on(store.get(b"k")).unwrap(), None);
+  assert!(!block_on(store.expire(b"k", 1)).unwrap());
+}
+
+#[test]
+fn del_unlink_exists_and_type() {
+  let (store, ..) = store();
+  block_on(store.set(b"a", b"1", SetCfg::default())).unwrap();
+  block_on(store.set(b"b", b"2", SetCfg::default())).unwrap();
+  assert_eq!(
+    block_on(store.exists(&[b"a".to_vec(), b"b".to_vec(), b"a".to_vec()])).unwrap(),
+    3
+  );
+  assert_eq!(
+    block_on(store.type_of(b"a")).unwrap(),
+    Some(ValkeyType::String)
+  );
+  assert_eq!(block_on(store.type_of(b"missing")).unwrap(), None);
+  assert_eq!(
+    block_on(store.del(&[b"a".to_vec(), b"a".to_vec(), b"b".to_vec()])).unwrap(),
+    2
+  );
+  assert_eq!(block_on(store.exists(&[b"a".to_vec()])).unwrap(), 0);
+  assert_eq!(block_on(store.unlink(&[b"b".to_vec()])).unwrap(), 0);
+}
