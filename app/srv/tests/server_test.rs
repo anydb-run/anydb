@@ -81,11 +81,18 @@ fn http_get_with(
   path: &str,
   timeout: Duration,
 ) -> Result<String, Box<dyn error::Error>> {
+  http_raw(
+    addr,
+    &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    timeout,
+  )
+}
+
+fn http_raw(addr: &str, request: &str, timeout: Duration) -> Result<String, Box<dyn error::Error>> {
   let sock: SocketAddr = addr.parse()?;
   let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
   stream.set_read_timeout(Some(timeout))?;
-  let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-  stream.write_all(req.as_bytes())?;
+  stream.write_all(request.as_bytes())?;
   let mut body = String::new();
   stream.read_to_string(&mut body)?;
   Ok(body)
@@ -133,6 +140,7 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
     let mut admin_reservation = Some(admin_reservation);
     let mut failure: Option<Box<dyn error::Error>> = None;
     let mut metrics = String::new();
+    let mut oversized_head = String::new();
     if health.is_empty() {
       failure = Some(String::from("admin endpoint did not respond").into());
     } else {
@@ -143,6 +151,16 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
       match http_get(&admin_addr, "/metrics") {
         Ok(body) => metrics = body,
         Err(err) => failure = Some(err),
+      }
+      if failure.is_none() {
+        let overlong = format!(
+          "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Overlong: {}\r\n\r\n",
+          "a".repeat(9 * 1024)
+        );
+        match http_raw(&admin_addr, &overlong, Duration::from_secs(2)) {
+          Ok(head) => oversized_head = head,
+          Err(err) => failure = Some(err),
+        }
       }
     }
     // Every path drains the workers before releasing either reservation,
@@ -163,6 +181,10 @@ fn multicore_topology_aggregates_admin_metrics_and_drains() -> TestResult {
     assert!(
       metrics.contains("anydb_core_cnt{role=\"infra\"} 1"),
       "{metrics}"
+    );
+    assert!(
+      oversized_head.starts_with("HTTP/1.1 431 "),
+      "an overlong admin request head must be rejected explicitly: {oversized_head}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use anydb_srv::ServerApp;
+use anydb_srv::app::ServerApp;
 
 /// Resolves the configuration and boots `anydbd` with enabled built-in extensions.
 fn main() -> ExitCode {

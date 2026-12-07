@@ -9,7 +9,7 @@ use anydb_base::{OwnedDatum, SqlType};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginVolatility, Result as PluginResult,
 };
-use anydb_srv::ServerApp;
+use anydb_srv::app::ServerApp;
 
 /// Stateless extension auto-installed on every worker core.
 #[derive(Clone, Default)]

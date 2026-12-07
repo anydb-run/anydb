@@ -53,7 +53,7 @@ pub struct TikvFileCfg {
   /// Largest decoded response body.
   pub grpc_max_decode_byte: Option<usize>,
   /// Whether region buckets may split a scan.
-  pub enable_region_buckets: Option<bool>,
+  pub enable_region_bucket: Option<bool>,
   /// Busy threshold for replica reads.
   pub replica_read_busy_threshold_ms: Option<u64>,
   /// Whether a read check timestamp is sent.
@@ -71,14 +71,10 @@ pub struct TikvFileCfg {
 }
 
 /// Nested `.nt` keys of the auto-increment cache.
-///
-/// The Rust field is singular; `max_entries` is accepted as an alias so an
-/// operator can use either spelling in the file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AutoIdFileCfg {
   /// Hard upper bound on resident windows.
-  #[serde(alias = "max_entries")]
   pub max_entry: Option<usize>,
   /// First prefetch step.
   pub min_step: Option<u64>,
@@ -121,7 +117,6 @@ pub struct ColdStoreFileCfg {
 #[serde(default)]
 pub struct FileCfg {
   /// API v2 keyspace prefix shared by every engine.
-  #[serde(alias = "keyspace")]
   pub keyspace_prefix: Option<String>,
   /// Explicit 24-bit keyspace identifier.
   pub keyspace_id: Option<u32>,
@@ -141,10 +136,6 @@ pub struct FileCfg {
   pub tls_cert: Option<String>,
   /// Server key.
   pub tls_key: Option<String>,
-  /// Plaintext PostgreSQL listener kept as a legacy alias of `pg.plain_listen`.
-  pub plain_listen: Option<String>,
-  /// Dedicated PostgreSQL TLS listener kept as a legacy alias of `pg.tls_listen`.
-  pub tls_listen: Option<String>,
   /// Admin listener.
   pub admin_listen: Option<String>,
   /// PostgreSQL engine section.
@@ -218,7 +209,6 @@ pub fn configure_cmd(cmd: Command) -> Command {
       text_arg("config", "load a .nt configuration file"),
       Arg::new("keyspace-prefix")
         .long("keyspace-prefix")
-        .alias("keyspace")
         .num_args(1)
         .help("API v2 keyspace prefix shared by every engine"),
       text_arg("keyspace-id", "explicit 24-bit keyspace identifier"),
@@ -246,7 +236,7 @@ pub fn configure_cmd(cmd: Command) -> Command {
       text_arg("grpc-gzip-level", "gzip level"),
       text_arg("grpc-compress-min-byte", "minimum compressed body size"),
       text_arg("grpc-max-decode-byte", "largest decoded response body"),
-      text_arg("autoid-max-entry", "resident auto-increment windows").alias("autoid-max-entries"),
+      text_arg("autoid-max-entry", "resident auto-increment windows"),
       text_arg("autoid-min-step", "first auto-increment step"),
       text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
       text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
@@ -445,7 +435,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     tls_key,
     grpc_compression,
     autoid,
-    enable_region_bucket: tikv.enable_region_buckets.unwrap_or(true),
+    enable_region_bucket: tikv.enable_region_bucket.unwrap_or(true),
     replica_read_busy_threshold_ms: tikv.replica_read_busy_threshold_ms.unwrap_or(100),
     enable_rc_check_ts: tikv.enable_rc_check_ts.unwrap_or(true),
     resource_group_external: tikv
@@ -471,10 +461,15 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     ..base
   };
   let engine = engine.validate()?;
-  let pg_cfg = engine_cfg_of(&engine_li, EngineKind::Pg)
-    .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
-  let plain_listen = pg_cfg.plain_listen;
-  let tls_listen = pg_cfg.tls_listen;
+  // The PostgreSQL view of the listener set is kept until the remaining
+  // engines publish their own protocol servers; it must never make the
+  // PostgreSQL engine mandatory.
+  let pg_cfg = engine_cfg_of(&engine_li, EngineKind::Pg);
+  let plain_listen = pg_cfg.map_or_else(
+    || SocketAddr::from(([127, 0, 0, 1], EngineKind::Pg.default_port())),
+    |cfg| cfg.plain_listen,
+  );
+  let tls_listen = pg_cfg.and_then(|cfg| cfg.tls_listen);
   let admin_listen = parse_addr(
     text(matches, "admin-listen")
       .or(file.admin_listen)
@@ -513,9 +508,10 @@ pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&Engin
 
 /// Resolves every protocol engine listener with CLI > file section > default.
 ///
-/// The PostgreSQL listeners additionally accept the legacy top-level
-/// `--plain-listen`/`plain_listen` spellings, but the engine-scoped flag and
-/// section always win so a `.nt` file can never override the command line.
+/// The PostgreSQL listeners additionally accept the top-level
+/// `--plain-listen`/`--tls-listen` command-line spellings, but the
+/// engine-scoped flag and section always win so a `.nt` file can never
+/// override the command line.
 fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg>> {
   let mut engine_li = Vec::with_capacity(EngineKind::ALL.len());
   for kind in EngineKind::ALL {
@@ -529,13 +525,11 @@ fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg
     let plain_raw = text(matches, arg.plain_listen)
       .or_else(|| pg_compat.then(|| text(matches, "plain-listen")).flatten())
       .or_else(|| section.and_then(|cfg| cfg.plain_listen.clone()))
-      .or_else(|| pg_compat.then(|| file.plain_listen.clone()).flatten())
       .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
     let plain_listen = parse_addr(plain_raw, arg.plain_listen)?;
     let tls_raw = text(matches, arg.tls_listen)
       .or_else(|| pg_compat.then(|| text(matches, "tls-listen")).flatten())
-      .or_else(|| section.and_then(|cfg| cfg.tls_listen.clone()))
-      .or_else(|| pg_compat.then(|| file.tls_listen.clone()).flatten());
+      .or_else(|| section.and_then(|cfg| cfg.tls_listen.clone()));
     let tls_listen = match tls_raw {
       Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
       None => None,
