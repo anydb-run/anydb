@@ -117,10 +117,13 @@ impl PlSessionHost {
           .sort_key_li
           .get(key_li.start as usize..key_li.end as usize)
           .ok_or_else(|| PlError::raise("XX000", "sort key range invalid"))?;
+        let now_micro = self.stmt_now_micro;
         row_li.sort_by(|left, right| {
           for spec in slice {
-            let lv = eval_expr(plan, spec.expr, left, slot).unwrap_or(OwnedDatum::Null);
-            let rv = eval_expr(plan, spec.expr, right, slot).unwrap_or(OwnedDatum::Null);
+            let lv =
+              eval_expr_at(plan, spec.expr, left, slot, now_micro).unwrap_or(OwnedDatum::Null);
+            let rv =
+              eval_expr_at(plan, spec.expr, right, slot, now_micro).unwrap_or(OwnedDatum::Null);
             let ord = cmp_datum(&lv, &rv);
             if ord != Ordering::Equal {
               return if spec.dir == SortDir::Desc {
@@ -141,7 +144,7 @@ impl PlSessionHost {
       } => {
         let (_, row_li) = self.eval_node(plan, *input, slot)?;
         let off = offset
-          .and_then(|e| eval_expr(plan, e, &[], slot).ok())
+          .and_then(|e| self.eval_expr_in_host(plan, e, &[], slot).ok())
           .and_then(|d| match d {
             OwnedDatum::Int4(v) => Some(v.max(0) as usize),
             OwnedDatum::Int8(v) => Some(v.max(0) as usize),
@@ -149,7 +152,7 @@ impl PlSessionHost {
           })
           .unwrap_or(0);
         let lim = limit
-          .and_then(|e| eval_expr(plan, e, &[], slot).ok())
+          .and_then(|e| self.eval_expr_in_host(plan, e, &[], slot).ok())
           .and_then(|d| match d {
             OwnedDatum::Int4(v) => Some(v.max(0) as usize),
             OwnedDatum::Int8(v) => Some(v.max(0) as usize),
@@ -171,8 +174,26 @@ impl PlSessionHost {
           .ok_or_else(|| PlError::raise("XX000", "aggregate range invalid"))?;
         let mut out_row_li = Vec::new();
         if group_expr_li.is_empty() {
-          let out_row = eval_agg_item_li(plan, ref_slice, &row_li, slot)?;
-          if agg_having_ok(plan, agg.having, ref_slice, 0, &out_row, slot)? {
+          let out_row = eval_agg_item_li(
+            plan,
+            ref_slice,
+            &row_li,
+            AggEvalCtx {
+              slot,
+              now_micro: self.stmt_now_micro,
+            },
+          )?;
+          if agg_having_ok(
+            plan,
+            agg.having,
+            ref_slice,
+            0,
+            &out_row,
+            AggEvalCtx {
+              slot,
+              now_micro: self.stmt_now_micro,
+            },
+          )? {
             out_row_li.push(out_row);
           }
         } else {
@@ -184,7 +205,7 @@ impl PlSessionHost {
           for row in row_li {
             let mut key_li = Vec::with_capacity(group_expr_li.len());
             for &gexpr in group_expr_li {
-              key_li.push(eval_expr(plan, gexpr, &row, slot).map_err(pl_host_error)?);
+              key_li.push(self.eval_expr_in_host(plan, gexpr, &row, slot)?);
             }
             if let Some(bucket) = bucket_li
               .iter_mut()
@@ -199,11 +220,29 @@ impl PlSessionHost {
             }
           }
           for bucket in bucket_li {
-            let agg_val_li = eval_agg_item_li(plan, ref_slice, &bucket.row_li, slot)?;
+            let agg_val_li = eval_agg_item_li(
+              plan,
+              ref_slice,
+              &bucket.row_li,
+              AggEvalCtx {
+                slot,
+                now_micro: self.stmt_now_micro,
+              },
+            )?;
             let mut out_row = bucket.key_li;
             let agg_base = out_row.len();
             out_row.extend(agg_val_li);
-            if agg_having_ok(plan, agg.having, ref_slice, agg_base, &out_row, slot)? {
+            if agg_having_ok(
+              plan,
+              agg.having,
+              ref_slice,
+              agg_base,
+              &out_row,
+              AggEvalCtx {
+                slot,
+                now_micro: self.stmt_now_micro,
+              },
+            )? {
               out_row_li.push(out_row);
             }
           }
@@ -298,7 +337,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(eval_expr(plan, expr_id, &full_row, slot).map_err(pl_host_error)?);
+              row.push(self.eval_expr_in_host(plan, expr_id, &full_row, slot)?);
             }
             out_row_li.push(row);
           }
@@ -383,7 +422,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(eval_expr(plan, expr_id, &next_row, slot).map_err(pl_host_error)?);
+              row.push(self.eval_expr_in_host(plan, expr_id, &next_row, slot)?);
             }
             out_row_li.push(row);
           }
@@ -437,7 +476,7 @@ impl PlSessionHost {
           if !ret_li.is_empty() {
             let mut row = Vec::with_capacity(ret_li.len());
             for &expr_id in &ret_li {
-              row.push(eval_expr(plan, expr_id, &old_row, slot).map_err(pl_host_error)?);
+              row.push(self.eval_expr_in_host(plan, expr_id, &old_row, slot)?);
             }
             out_row_li.push(row);
           }

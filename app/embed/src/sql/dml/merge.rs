@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Slot and statement timestamp shared by MERGE action evaluation.
+#[derive(Clone, Copy)]
+pub(super) struct MergeEvalCtx<'a> {
+  pub(super) slot: &'a SlotValue,
+  pub(super) now_micro: i64,
+}
+
 pub(super) async fn run_merge(
   bridge: &BridgeCtx<'_>,
   plan: &PlanIr,
@@ -10,6 +17,8 @@ pub(super) async fn run_merge(
   param_li: &[OwnedDatum],
   merge: &MergeNode,
 ) -> PgResult<DmlOut> {
+  let now_micro = bridge.stmt_now_micro;
+  let eval = MergeEvalCtx { slot, now_micro };
   let table = bridge.table_meta(merge.table_id)?;
   let handle_id = handle_col(&table);
   let store = TableStore::new(table.clone(), handle_id).map_err(store_diag)?;
@@ -31,6 +40,7 @@ pub(super) async fn run_merge(
     txn: &mut txn,
     budget: bridge.budget,
     guc: bridge.guc,
+    now_micro: bridge.stmt_now_micro,
     loaded_name_li: &loaded_name_li,
     all_table_meta: need_host,
     trigger_table_id: need_host.then(|| table.table_id.get()),
@@ -45,7 +55,15 @@ pub(super) async fn run_merge(
   for (raw_key, value_li) in target_pair_li {
     if let Some(using_filter) = merge.using_filter {
       let target_val_li = row_value_li(&value_li);
-      if !predicate_holds(plan_ref, using_filter, &target_val_li, slot).map_err(exec_diag)? {
+      if !predicate_holds_env(
+        plan_ref,
+        using_filter,
+        &target_val_li,
+        slot,
+        dml_eval_env(None, now_micro),
+      )
+      .map_err(exec_diag)?
+      {
         continue;
       }
     }
@@ -71,12 +89,20 @@ pub(super) async fn run_merge(
     for (index, (key, target_row)) in target_row_li.iter().enumerate() {
       let mut combined = row_value_li(target_row);
       combined.extend(source_row.iter().cloned());
-      if !predicate_holds(plan_ref, merge.on, &combined, slot).map_err(exec_diag)? {
+      if !predicate_holds_env(
+        plan_ref,
+        merge.on,
+        &combined,
+        slot,
+        dml_eval_env(None, now_micro),
+      )
+      .map_err(exec_diag)?
+      {
         continue;
       }
       any_match = true;
       matched_li[index] = true;
-      let Some(when) = pick_merge_action(plan_ref, slot, &when_li, MergeMatch::Matched, &combined)?
+      let Some(when) = pick_merge_action(plan_ref, eval, &when_li, MergeMatch::Matched, &combined)?
       else {
         continue;
       };
@@ -97,8 +123,14 @@ pub(super) async fn run_merge(
         MergeActionPlan::Nothing => continue,
         MergeActionPlan::Delete => {
           if let Some(using_filter) = when.using_filter
-            && !predicate_holds(plan_ref, using_filter, &row_value_li(target_row), slot)
-              .map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              using_filter,
+              &row_value_li(target_row),
+              slot,
+              dml_eval_env(None, now_micro),
+            )
+            .map_err(exec_diag)?
           {
             return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -136,8 +168,14 @@ pub(super) async fn run_merge(
         }
         MergeActionPlan::Update { .. } => {
           if let Some(using_filter) = when.using_filter
-            && !predicate_holds(plan_ref, using_filter, &row_value_li(target_row), slot)
-              .map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              using_filter,
+              &row_value_li(target_row),
+              slot,
+              dml_eval_env(None, now_micro),
+            )
+            .map_err(exec_diag)?
           {
             return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -145,14 +183,20 @@ pub(super) async fn run_merge(
             ));
           }
           let mut updated =
-            merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
+            merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
           let mut img = to_row_image(&table, &updated);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           from_row_image(&table, &img, &mut updated);
           if let Some(check) = when.check
-            && !predicate_holds(plan_ref, check, &row_value_li(&updated), slot)
-              .map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              check,
+              &row_value_li(&updated),
+              slot,
+              dml_eval_env(None, now_micro),
+            )
+            .map_err(exec_diag)?
           {
             return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -216,14 +260,20 @@ pub(super) async fn run_merge(
         }
         MergeActionPlan::Insert { .. } => {
           let mut inserted =
-            merge_insert_row(plan_ref, slot, &projection, &table, action, &combined)?;
+            merge_insert_row(plan_ref, eval, &projection, &table, action, &combined)?;
           let mut img = to_row_image(&table, &inserted);
           recompute_generated_with_host(&table, &mut img, &mut pl_host)
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           from_row_image(&table, &img, &mut inserted);
           if let Some(check) = when.check
-            && !predicate_holds(plan_ref, check, &row_value_li(&inserted), slot)
-              .map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              check,
+              &row_value_li(&inserted),
+              slot,
+              dml_eval_env(None, now_micro),
+            )
+            .map_err(exec_diag)?
           {
             return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -274,20 +324,27 @@ pub(super) async fn run_merge(
       combined.extend(source_row.iter().cloned());
       if let Some(when) = pick_merge_action(
         plan_ref,
-        slot,
+        eval,
         &when_li,
         MergeMatch::NotMatchedByTarget,
         &combined,
       )? && matches!(when.action, MergeActionPlan::Insert { .. })
       {
         let mut inserted =
-          merge_insert_row(plan_ref, slot, &projection, &table, &when.action, &combined)?;
+          merge_insert_row(plan_ref, eval, &projection, &table, &when.action, &combined)?;
         let mut img = to_row_image(&table, &inserted);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut inserted);
         if let Some(check) = when.check
-          && !predicate_holds(plan_ref, check, &row_value_li(&inserted), slot).map_err(exec_diag)?
+          && !predicate_holds_env(
+            plan_ref,
+            check,
+            &row_value_li(&inserted),
+            slot,
+            dml_eval_env(None, now_micro),
+          )
+          .map_err(exec_diag)?
         {
           return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -340,7 +397,7 @@ pub(super) async fn run_merge(
     let combined = row_value_li(target_row);
     let Some(when) = pick_merge_action(
       plan_ref,
-      slot,
+      eval,
       &when_li,
       MergeMatch::NotMatchedBySource,
       &combined,
@@ -352,8 +409,14 @@ pub(super) async fn run_merge(
     match action {
       MergeActionPlan::Delete => {
         if let Some(using_filter) = when.using_filter
-          && !predicate_holds(plan_ref, using_filter, &row_value_li(target_row), slot)
-            .map_err(exec_diag)?
+          && !predicate_holds_env(
+            plan_ref,
+            using_filter,
+            &row_value_li(target_row),
+            slot,
+            dml_eval_env(None, now_micro),
+          )
+          .map_err(exec_diag)?
         {
           return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -383,8 +446,14 @@ pub(super) async fn run_merge(
       }
       MergeActionPlan::Update { .. } => {
         if let Some(using_filter) = when.using_filter
-          && !predicate_holds(plan_ref, using_filter, &row_value_li(target_row), slot)
-            .map_err(exec_diag)?
+          && !predicate_holds_env(
+            plan_ref,
+            using_filter,
+            &row_value_li(target_row),
+            slot,
+            dml_eval_env(None, now_micro),
+          )
+          .map_err(exec_diag)?
         {
           return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -392,13 +461,20 @@ pub(super) async fn run_merge(
           ));
         }
         let mut updated =
-          merge_updated_li(plan_ref, slot, &projection, target_row, action, &combined)?;
+          merge_updated_li(plan_ref, eval, &projection, target_row, action, &combined)?;
         let mut img = to_row_image(&table, &updated);
         recompute_generated_with_host(&table, &mut img, &mut pl_host)
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         from_row_image(&table, &img, &mut updated);
         if let Some(check) = when.check
-          && !predicate_holds(plan_ref, check, &row_value_li(&updated), slot).map_err(exec_diag)?
+          && !predicate_holds_env(
+            plan_ref,
+            check,
+            &row_value_li(&updated),
+            slot,
+            dml_eval_env(None, now_micro),
+          )
+          .map_err(exec_diag)?
         {
           return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -467,7 +543,7 @@ pub(super) async fn run_merge(
 
 pub(super) fn pick_merge_action<'a>(
   plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  eval: MergeEvalCtx<'_>,
   when_li: &'a [MergeWhenPlan],
   matched: MergeMatch,
   row: &[OwnedDatum],
@@ -477,7 +553,14 @@ pub(super) fn pick_merge_action<'a>(
       continue;
     }
     if let Some(condition) = when.condition
-      && !predicate_holds(plan_ref, condition, row, slot).map_err(exec_diag)?
+      && !predicate_holds_env(
+        plan_ref,
+        condition,
+        row,
+        eval.slot,
+        dml_eval_env(None, eval.now_micro),
+      )
+      .map_err(exec_diag)?
     {
       continue;
     }
@@ -488,7 +571,7 @@ pub(super) fn pick_merge_action<'a>(
 
 pub(super) fn merge_updated_li(
   plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  eval: MergeEvalCtx<'_>,
   projection: &[ColId],
   target_row: &[(ColId, OwnedDatum)],
   action: &MergeActionPlan,
@@ -502,7 +585,14 @@ pub(super) fn merge_updated_li(
   };
   let mut updated = target_row.to_vec();
   for assignment in assignment_li(plan_ref, range.clone())? {
-    let value = eval_expr(plan_ref, assignment.value, combined, slot).map_err(exec_diag)?;
+    let value = eval_expr_env(
+      plan_ref,
+      assignment.value,
+      combined,
+      eval.slot,
+      dml_eval_env(None, eval.now_micro),
+    )
+    .map_err(exec_diag)?;
     if let Some(pos) = projection.iter().position(|col| *col == assignment.col_id) {
       updated[pos].1 = value;
     }
@@ -512,7 +602,7 @@ pub(super) fn merge_updated_li(
 
 pub(super) fn merge_insert_row(
   plan_ref: &PlanRef<'_>,
-  slot: &SlotValue,
+  eval: MergeEvalCtx<'_>,
   projection: &[ColId],
   table: &TableMeta,
   action: &MergeActionPlan,
@@ -527,7 +617,14 @@ pub(super) fn merge_insert_row(
   for (col, expr) in target_col_li.iter().zip(expr_li) {
     supplied.push((
       *col,
-      eval_expr(plan_ref, expr, combined, slot).map_err(exec_diag)?,
+      eval_expr_env(
+        plan_ref,
+        expr,
+        combined,
+        eval.slot,
+        dml_eval_env(None, eval.now_micro),
+      )
+      .map_err(exec_diag)?,
     ));
   }
   full_row(table, projection, &supplied)

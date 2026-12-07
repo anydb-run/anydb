@@ -18,6 +18,8 @@ pub(super) struct TargetFetchReq<'a> {
   pub(super) filter_opt: Option<ExprId>,
   pub(super) allow_point_get: bool,
   pub(super) store_li: Vec<(String, TableMeta, TableStore)>,
+  /// Statement timestamp used by constant bounds and predicates.
+  pub(super) now_micro: i64,
 }
 
 pub(super) async fn load_dml_target_row_li(
@@ -31,11 +33,13 @@ pub(super) async fn load_dml_target_row_li(
     filter_opt,
     allow_point_get,
     store_li,
+    now_micro,
   } = req;
   if allow_point_get
     && store_li.len() == 1
     && let Some(filter) = filter_opt
-    && let Some(handle_li) = extract_pk_point_handle_li(plan_ref, &[filter], table, None, slot)
+    && let Some(handle_li) =
+      extract_pk_point_handle_li(plan_ref, &[filter], table, None, slot, Some(now_micro))
   {
     let (part_name, src_meta, src_store) = store_li
       .into_iter()
@@ -51,7 +55,7 @@ pub(super) async fn load_dml_target_row_li(
   if allow_point_get
     && store_li.len() == 1
     && let Some(filter) = filter_opt
-    && let Some(range_li) = extract_dml_pk_range_li(plan_ref, filter, table, slot)
+    && let Some(range_li) = extract_dml_pk_range_li(plan_ref, filter, table, slot, Some(now_micro))
   {
     let (part_name, src_meta, src_store) = store_li
       .into_iter()
@@ -71,7 +75,8 @@ pub(super) async fn load_dml_target_row_li(
   if allow_point_get
     && store_li.len() == 1
     && let Some(filter) = filter_opt
-    && let Some(idx_pick) = select_dml_secondary_index(plan_ref, filter, table, slot)
+    && let Some(idx_pick) =
+      select_dml_secondary_index(plan_ref, filter, table, slot, Some(now_micro))
   {
     let (part_name, src_meta, src_store) = store_li
       .into_iter()

@@ -49,6 +49,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       txn: &mut txn,
       budget: bridge.budget,
       guc: bridge.guc,
+      now_micro: bridge.stmt_now_micro,
       loaded_name_li: &loaded_name_li,
       all_table_meta: has_trigger,
       trigger_table_id: has_trigger.then(|| table.table_id.get()),
@@ -104,6 +105,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       filter_opt: delete.filter,
       allow_point_get: using_row_li.is_empty() && !is_partitioned,
       store_li,
+      now_micro: bridge.stmt_now_micro,
     },
   )
   .await?;

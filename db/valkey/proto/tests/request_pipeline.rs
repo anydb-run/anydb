@@ -137,6 +137,13 @@ fn blank_lines_do_not_advance_the_position_before_a_complete_request() {
 }
 
 #[test]
+fn blank_lines_before_an_incomplete_resp_frame_do_not_advance() {
+  let mut decoder = RequestDecoder::new(b"\r\n*2\r\n");
+  assert!(matches!(decoder.next_request(), Err(Error::Incomplete)));
+  assert_eq!(decoder.position(), 0);
+}
+
+#[test]
 fn oversized_inline_input_is_rejected_before_the_terminator() {
   let growing = vec![b'a'; INLINE_MAX_BYTES + 1];
   let mut decoder = RequestDecoder::new(&growing);

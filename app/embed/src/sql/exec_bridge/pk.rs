@@ -2,12 +2,20 @@
 
 use super::{prelude::*, *};
 
+/// Table metadata, projection and statement timestamp for point-key extraction.
+pub(super) struct PkPointCtx<'a> {
+  pub(super) meta: &'a TableMeta,
+  pub(super) projection: Option<&'a [ColId]>,
+  pub(super) now_micro: Option<i64>,
+}
+
 pub(super) struct PkBranchCtx<'a> {
   pub(super) plan: &'a PlanRef<'a>,
   pub(super) meta: &'a TableMeta,
   pub(super) projection: Option<&'a [ColId]>,
   pub(super) slot: &'a SlotValue,
   pub(super) pk_li: &'a [ColId],
+  pub(super) now_micro: Option<i64>,
 }
 
 pub(super) fn collect_pk_handle_branch_li(
@@ -22,6 +30,7 @@ pub(super) fn collect_pk_handle_branch_li(
     projection,
     slot,
     pk_li,
+    now_micro,
   } = *ctx;
   let mut eq_li = prefix_eq_li.to_vec();
   let mut or_li = Vec::new();
@@ -51,7 +60,7 @@ pub(super) fn collect_pk_handle_branch_li(
     {
       continue;
     }
-    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+    let Some(val) = eval_const_expr(plan, val_expr, slot, now_micro) else {
       continue;
     };
     if !val.is_null() {
@@ -98,18 +107,28 @@ pub(crate) fn extract_pk_point_handle_li(
   meta: &TableMeta,
   projection: Option<&[ColId]>,
   slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<Vec<Handle>> {
-  extract_pk_point_handle_li_with_prefix(plan, pred_li, meta, projection, slot, &[])
+  let point_ctx = PkPointCtx {
+    meta,
+    projection,
+    now_micro,
+  };
+  extract_pk_point_handle_li_with_prefix(plan, pred_li, &point_ctx, slot, &[])
 }
 
 pub(super) fn extract_pk_point_handle_li_with_prefix(
   plan: &PlanRef<'_>,
   pred_li: &[ExprId],
-  meta: &TableMeta,
-  projection: Option<&[ColId]>,
+  point_ctx: &PkPointCtx<'_>,
   slot: &SlotValue,
   prefix_eq_li: &[(ColId, OwnedDatum)],
 ) -> Option<Vec<Handle>> {
+  let PkPointCtx {
+    meta,
+    projection,
+    now_micro,
+  } = *point_ctx;
   let pk_li = pk_col_li(meta)?;
   let ctx = PkBranchCtx {
     plan,
@@ -117,6 +136,7 @@ pub(super) fn extract_pk_point_handle_li_with_prefix(
     projection,
     slot,
     pk_li,
+    now_micro,
   };
   let filtered_prefix: Vec<(ColId, OwnedDatum)> = prefix_eq_li
     .iter()
@@ -141,6 +161,7 @@ pub(super) struct PredTarget<'a> {
   pub(super) meta: &'a TableMeta,
   pub(super) projection: Option<&'a [ColId]>,
   pub(super) slot: &'a SlotValue,
+  pub(super) now_micro: Option<i64>,
 }
 
 pub(super) struct OrRangeCtx<'a> {
@@ -193,6 +214,7 @@ pub(super) fn collect_binary_pred_into(
     meta,
     projection,
     slot,
+    now_micro,
   } = *target;
   for expr in collect_conjunct_li(&plan.expr, &[root_expr]) {
     let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(expr) else {
@@ -213,7 +235,7 @@ pub(super) fn collect_binary_pred_into(
     {
       continue;
     }
-    let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+    let Some(val) = eval_const_expr(plan, val_expr, slot, now_micro) else {
       continue;
     };
     if val.is_null() {
@@ -291,6 +313,7 @@ pub(super) fn collect_dml_pred_ctx(
   filter: ExprId,
   meta: &TableMeta,
   slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> ScanPredContext {
   let mut eq_li = Vec::new();
   let mut range_li = Vec::new();
@@ -299,6 +322,7 @@ pub(super) fn collect_dml_pred_ctx(
     meta,
     projection: None,
     slot,
+    now_micro,
   };
   collect_binary_pred_into(&target, filter, &mut eq_li, &mut range_li);
   ScanPredContext {
@@ -315,9 +339,10 @@ pub(crate) fn extract_dml_pk_range_li(
   filter: ExprId,
   meta: &TableMeta,
   slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<TableRangeLi> {
   let pk_key_li = pk_col_li(meta)?;
-  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot, now_micro);
   let bound = if let [single_pk] = pk_key_li {
     extract_single_pk_bound(meta, *single_pk, &pred_ctx)
   } else {
@@ -337,6 +362,7 @@ pub(crate) fn extract_dml_pk_range_li(
         meta,
         projection: None,
         slot,
+        now_micro,
       },
       pk_key_li,
       base_ctx: &pred_ctx,
@@ -350,8 +376,9 @@ pub(crate) fn select_dml_secondary_index(
   filter: ExprId,
   meta: &TableMeta,
   slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<DmlSecondaryIndex> {
-  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot);
+  let pred_ctx = collect_dml_pred_ctx(plan, filter, meta, slot, now_micro);
   let mut best: Option<(DmlIndexScore, DmlSecondaryIndex)> = None;
   for index in &meta.index_li {
     if !is_plain_btree_index(index) {

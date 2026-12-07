@@ -172,6 +172,34 @@ fn zero_count_falls_back_to_the_default_page() {
 }
 
 #[test]
+fn selective_match_is_bounded_and_resumes() {
+  let store = store();
+  let noise: Vec<Vec<u8>> = (0..64)
+    .map(|idx| format!("noise:{idx:03}").into_bytes())
+    .collect();
+  let mut key_li: Vec<&[u8]> = noise.iter().map(|key| key.as_slice()).collect();
+  key_li.push(b"target:1");
+  insert(&store, &key_li);
+
+  let absent = ScanCfg {
+    pattern: Some(b"absent:*".to_vec()),
+    count: 2,
+  };
+  let page = block_on(store.scan(&ScanCursor::start(), &absent)).unwrap();
+  assert!(page.key_li.is_empty());
+  assert!(
+    !page.cursor.is_start(),
+    "a selective match must not exhaust the whole database in one call"
+  );
+
+  let target = ScanCfg {
+    pattern: Some(b"target:*".to_vec()),
+    count: 2,
+  };
+  assert_eq!(collect(&store, &target), sorted(&[b"target:1"]));
+}
+
+#[test]
 fn cursor_resumes_after_the_last_examined_row() {
   let store = store();
   let key_li: [&[u8]; 5] = [b"k1", b"k2", b"k3", b"k4", b"k5"];

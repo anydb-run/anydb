@@ -96,6 +96,24 @@ fn rejects_foreign_sys_prefix_in_gc_queue() {
 }
 
 #[test]
+fn gc_guards_reject_zero_tenant() {
+  let keyspace = keyspace();
+  let zero = TenantId::new(0);
+  let db = DatabaseId::new(2);
+  let task_key = gc_key(zero, db, 1);
+  assert!(matches!(
+    keyspace.guard_gc_key(zero, db, &task_key),
+    Err(Error::ZeroTenant)
+  ));
+  let begin = gc_queue_prefix(zero, db);
+  let end = gc_queue_end(zero, db);
+  assert!(matches!(
+    keyspace.guard_gc_range(zero, db, &begin, &end),
+    Err(Error::ZeroTenant)
+  ));
+}
+
+#[test]
 fn version_range_respects_namespace() {
   let keyspace = keyspace();
   let (tenant, db) = scope();

@@ -59,6 +59,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       txn: &mut txn,
       budget: bridge.budget,
       guc: bridge.guc,
+      now_micro: bridge.stmt_now_micro,
       loaded_name_li: &loaded_name_li,
       all_table_meta: has_trigger,
       trigger_table_id: has_trigger.then(|| table.table_id.get()),
@@ -136,6 +137,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       filter_opt: update.filter,
       allow_point_get: from_row_li.is_empty() && !is_partitioned,
       store_li,
+      now_micro: bridge.stmt_now_micro,
     },
   )
   .await?;
@@ -287,7 +289,15 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
 
       if let Some(check) = update.check {
         let new_val_li = row_value_li(&new_value_li);
-        if !predicate_holds(plan_ref, check, &new_val_li, slot).map_err(exec_diag)? {
+        if !predicate_holds_env(
+          plan_ref,
+          check,
+          &new_val_li,
+          slot,
+          dml_eval_env(sys_host, bridge.stmt_now_micro),
+        )
+        .map_err(exec_diag)?
+        {
           return Err(pg_error(
             SQLSTATE_INSUFFICIENT_PRIVILEGE,
             "new row violates row security policy",

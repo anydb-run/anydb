@@ -193,14 +193,15 @@ pub(super) fn make_leaf_fn(
         }
 
         // 2. Collect local + equivalence-propagated predicates across enclosing filters and inner joins.
-        let pred_ctx = collect_scan_context_pred(
+        let pred_ctx = collect_scan_context_pred(&ScanPredReq {
           plan,
-          id,
-          scan.filter,
-          &meta,
-          &projection,
-          &eval_slot_val(&param_owned),
-        );
+          scan_id: id,
+          scan_filter: scan.filter,
+          meta: &meta,
+          projection: &projection,
+          slot: &eval_slot_val(&param_owned),
+          now_micro: Some(stmt_now_micro),
+        });
         let eval_slot = SlotValue {
           param_li: param_owned.clone(),
           ..SlotValue::default()
@@ -209,8 +210,11 @@ pub(super) fn make_leaf_fn(
           && let Some(pk_handle_li) = extract_pk_point_handle_li_with_prefix(
             plan,
             &pred_ctx.direct_pred_li,
-            &meta,
-            Some(&projection),
+            &PkPointCtx {
+              meta: &meta,
+              projection: Some(&projection),
+              now_micro: Some(stmt_now_micro),
+            },
             &eval_slot,
             &pred_ctx.eq_li,
           )
@@ -234,6 +238,7 @@ pub(super) fn make_leaf_fn(
           meta: &meta,
           projection: &projection,
           slot: &eval_slot,
+          now_micro: Some(stmt_now_micro),
         };
         let range_hint = if !is_partitioned {
           extract_pk_range_and_limit_ctx(&hint_ctx)
@@ -440,8 +445,15 @@ pub(super) fn make_leaf_fn(
           .cloned()
         {
           let eval_slot = eval_slot_val(&param_owned);
-          let pred_ctx =
-            collect_scan_context_pred(plan, id, scan.filter, &meta, &projection, &eval_slot);
+          let pred_ctx = collect_scan_context_pred(&ScanPredReq {
+            plan,
+            scan_id: id,
+            scan_filter: scan.filter,
+            meta: &meta,
+            projection: &projection,
+            slot: &eval_slot,
+            now_micro: Some(stmt_now_micro),
+          });
           let mut lookup = IndexLookUpExec::from_index(
             store,
             Rc::clone(&txn),
@@ -463,6 +475,7 @@ pub(super) fn make_leaf_fn(
             meta: &meta,
             projection: &projection,
             slot: &eval_slot,
+            now_micro: Some(stmt_now_micro),
           };
           if index.pred_raw.is_none()
             && index.expr_raw.is_none()

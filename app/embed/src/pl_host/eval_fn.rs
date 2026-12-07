@@ -1,7 +1,5 @@
 //! Table-function, extended-function and subquery evaluation.
 
-use anydb_base::now_us;
-
 use super::*;
 
 impl PlSessionHost {
@@ -91,7 +89,7 @@ impl PlSessionHost {
     slot: &SlotValue,
   ) -> PlResult<bool> {
     if !expr_has_ext_func(plan, expr) {
-      return predicate_holds(plan, expr, row, slot).map_err(pl_host_error);
+      return predicate_holds_env(plan, expr, row, slot, self.eval_env()).map_err(pl_host_error);
     }
     let val = self.eval_expr_in_host(plan, expr, row, slot)?;
     Ok(matches!(val, OwnedDatum::Bool(true)))
@@ -105,17 +103,7 @@ impl PlSessionHost {
     slot: &SlotValue,
   ) -> PlResult<OwnedDatum> {
     if !expr_has_ext_func(plan, expr) {
-      if let Some(host) = self.sys_host.clone() {
-        let mut scratch = EvalScratch::new(plan);
-        let env = EvalEnv {
-          host: Some(host.as_ref()),
-          policy: dialect_policy::<PgDialect>(),
-          now_micro: Some(now_us()),
-          effect: host.effect(),
-        };
-        return eval_expr_with_env(plan, expr, row, slot, &mut scratch, env).map_err(pl_host_error);
-      }
-      return eval_expr(plan, expr, row, slot).map_err(pl_host_error);
+      return eval_expr_env(plan, expr, row, slot, self.eval_env()).map_err(pl_host_error);
     }
     let Some(node) = plan.expr.node(expr).cloned() else {
       return Ok(OwnedDatum::Null);
@@ -180,26 +168,35 @@ impl PlSessionHost {
       ExprNode::Unary { op, arg } => {
         let val = self.eval_expr_in_host(plan, arg, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![val], |_synth, p| ExprNode::Unary { op, arg: p[0] })
+        eval_synth_plan(ty, vec![val], self.stmt_now_micro, |_synth, p| {
+          ExprNode::Unary { op, arg: p[0] }
+        })
       }
       ExprNode::Not(arg) => {
         let val = self.eval_expr_in_host(plan, arg, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![val], |_, p| ExprNode::Not(p[0]))
+        eval_synth_plan(ty, vec![val], self.stmt_now_micro, |_, p| {
+          ExprNode::Not(p[0])
+        })
       }
       ExprNode::Cast { arg, to } => {
         let val = self.eval_expr_in_host(plan, arg, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![val], |_, p| ExprNode::Cast { arg: p[0], to })
+        eval_synth_plan(ty, vec![val], self.stmt_now_micro, |_, p| ExprNode::Cast {
+          arg: p[0],
+          to,
+        })
       }
       ExprNode::Binary { op, left, right } => {
         let lv = self.eval_expr_in_host(plan, left, row, slot)?;
         let rv = self.eval_expr_in_host(plan, right, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::Binary {
-          op,
-          left: p[0],
-          right: p[1],
+        eval_synth_plan(ty, vec![lv, rv], self.stmt_now_micro, |_, p| {
+          ExprNode::Binary {
+            op,
+            left: p[0],
+            right: p[1],
+          }
         })
       }
       ExprNode::IsDistinct {
@@ -210,17 +207,21 @@ impl PlSessionHost {
         let lv = self.eval_expr_in_host(plan, left, row, slot)?;
         let rv = self.eval_expr_in_host(plan, right, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::IsDistinct {
-          left: p[0],
-          right: p[1],
-          negated,
+        eval_synth_plan(ty, vec![lv, rv], self.stmt_now_micro, |_, p| {
+          ExprNode::IsDistinct {
+            left: p[0],
+            right: p[1],
+            negated,
+          }
         })
       }
       ExprNode::NullIf(left, right) => {
         let lv = self.eval_expr_in_host(plan, left, row, slot)?;
         let rv = self.eval_expr_in_host(plan, right, row, slot)?;
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, vec![lv, rv], |_, p| ExprNode::NullIf(p[0], p[1]))
+        eval_synth_plan(ty, vec![lv, rv], self.stmt_now_micro, |_, p| {
+          ExprNode::NullIf(p[0], p[1])
+        })
       }
       ExprNode::FuncCall { id, arg_li } => {
         let arg_id_li = plan.expr.arg_slice(arg_li).unwrap_or(&[]).to_vec();
@@ -229,7 +230,7 @@ impl PlSessionHost {
           arg_val_li.push(self.eval_expr_in_host(plan, arg_id, row, slot)?);
         }
         let ty = expr_ty_of(plan, expr);
-        eval_synth_plan(ty, arg_val_li, |synth, p| {
+        eval_synth_plan(ty, arg_val_li, self.stmt_now_micro, |synth, p| {
           let start = u32::try_from(synth.expr_arg_li.len()).unwrap_or(0);
           synth.expr_arg_li.extend_from_slice(p);
           let end = u32::try_from(synth.expr_arg_li.len()).unwrap_or(0);
@@ -239,7 +240,7 @@ impl PlSessionHost {
           }
         })
       }
-      _ => eval_expr(plan, expr, row, slot).map_err(pl_host_error),
+      _ => eval_expr_env(plan, expr, row, slot, self.eval_env()).map_err(pl_host_error),
     }
   }
 

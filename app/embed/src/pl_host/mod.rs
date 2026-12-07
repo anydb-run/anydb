@@ -20,8 +20,8 @@ use std::{collections::BTreeSet, rc::Rc};
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_exec::{
-  DataRow, Error, EvalEnv, EvalScratch, SlotValue, cmp_datum, dialect_policy, eval_expr,
-  eval_expr_with_env, predicate_holds,
+  DataRow, Error, EvalEnv, NoSysViewProvider, SlotValue, cmp_datum, dialect_policy, eval_expr_env,
+  predicate_holds_env,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
@@ -36,6 +36,7 @@ use anydb_plpgsql::{
 use anydb_plugin_spi::LocalPluginCallCtx;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::SortDir;
+use anydb_sysview::PgSysViewProvider;
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -82,6 +83,8 @@ pub(crate) struct PlSessionHost {
   plan_li: Vec<PlanIr>,
   plan_cache: HashMap<String, u32>,
   sys_host: Option<Rc<PgHost>>,
+  /// Statement timestamp shared by every expression this host evaluates.
+  stmt_now_micro: Option<i64>,
   pub notice_li: Vec<(NoticeLevel, String)>,
   pub txn_commit: bool,
   pub txn_rollback: bool,
@@ -91,6 +94,29 @@ pub(crate) struct PlSessionHost {
 impl Default for PlSessionHost {
   fn default() -> Self {
     Self::empty()
+  }
+}
+
+impl PlSessionHost {
+  /// Pins every expression evaluated by this host to one statement timestamp.
+  #[must_use]
+  pub fn with_now_micro(mut self, now_micro: i64) -> Self {
+    self.stmt_now_micro = Some(now_micro);
+    self
+  }
+
+  /// Evaluation environment shared by expression and predicate paths.
+  ///
+  /// The statement timestamp stays fixed for the whole host lifetime; a
+  /// standalone host without one keeps the legacy live-clock fallback.
+  pub(crate) fn eval_env(&self) -> EvalEnv<'_, PgSysViewProvider> {
+    let host = self.sys_host.as_deref();
+    EvalEnv {
+      host,
+      policy: dialect_policy::<PgDialect>(),
+      now_micro: self.stmt_now_micro,
+      effect: host.and_then(|host| host.effect()),
+    }
   }
 }
 

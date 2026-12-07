@@ -282,10 +282,23 @@ fn verbatim_requires_a_format_prefix_in_both_dialects() {
 }
 
 #[test]
+fn verbatim_resp2_bulk_keeps_binary_body_bytes() {
+  // The body is length-prefixed, so CR and LF need no sanitizing.
+  assert_eq!(
+    wire(|out| put_verbatim(out, RespVersion::Resp2, b"txt:a\r\nb")).as_slice(),
+    b"$4\r\na\r\nb\r\n"
+  );
+}
+
+#[test]
 fn blob_error_resp2_sanitizes_line_breaks() {
   assert_eq!(
     wire(|out| put_blob_error(out, RespVersion::Resp2, b"ERR bad\r\n+INJECTED")).as_slice(),
     b"-ERR bad  +INJECTED\r\n"
+  );
+  assert_eq!(
+    wire(|out| put_blob_error(out, RespVersion::Resp2, b"ERR\nbad")).as_slice(),
+    b"-ERR bad\r\n"
   );
   // RESP3 blob errors are length-prefixed, so raw bytes stay intact.
   assert_eq!(

@@ -28,6 +28,7 @@ pub(crate) async fn build_pl_host(
     txn,
     budget: host_cfg.budget,
     guc,
+    now_micro: host_cfg.now_micro,
     loaded_name_li: &loaded_name_li,
     all_table_meta: host_cfg.full_snapshot,
     trigger_table_id: None,
@@ -63,6 +64,8 @@ pub(super) struct PlHostBuildReq<'a> {
   pub(super) txn: &'a mut SqlTxn,
   pub(super) budget: TimeoutBudget,
   pub(super) guc: &'a HashMap<String, String>,
+  /// Statement timestamp shared by every expression the host evaluates.
+  pub(super) now_micro: i64,
   pub(super) loaded_name_li: &'a [String],
   /// Load metadata for every table (`TriggerHost` bodies may name any table).
   pub(super) all_table_meta: bool,
@@ -81,6 +84,7 @@ pub(super) async fn build_pl_host_scoped(
     txn,
     budget,
     guc,
+    now_micro,
     loaded_name_li,
     all_table_meta,
     trigger_table_id,
@@ -162,8 +166,9 @@ pub(super) async fn build_pl_host_scoped(
     table_map.insert(lower, PlMemTable { meta, row_li });
   }
   let sys_host = build_sys_host_for_part(engine, auth, &catalog, guc, 0, budget);
-  let host =
-    PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map).with_sys_host(Some(sys_host));
+  let host = PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map)
+    .with_sys_host(Some(sys_host))
+    .with_now_micro(now_micro);
   Ok((host, baseline))
 }
 

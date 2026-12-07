@@ -20,6 +20,13 @@ use crate::{
 const SCAN_DEFAULT_COUNT: usize = 10;
 /// Upper bound of one `SCAN` page, regardless of the requested `COUNT`.
 const SCAN_MAX_COUNT: usize = 4_096;
+/// Meta rows one `SCAN` call may examine per requested result.
+///
+/// A selective `MATCH` filter can reject many rows, so the work of one call is
+/// bounded independently from the page size. The returned cursor resumes after
+/// the last examined row, letting callers paginate instead of scanning the
+/// whole database in a single call.
+const SCAN_WORK_FACTOR: usize = 10;
 /// Meta rows deleted per `FLUSHDB` transaction.
 const FLUSH_BATCH: u32 = 256;
 
@@ -243,11 +250,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let end = meta_db_end(self.tenant_id, self.db_id);
     let now = self.now_ms();
+    let work_budget = count.saturating_mul(SCAN_WORK_FACTOR);
+    let mut scanned = 0_usize;
     let mut key_li = Vec::with_capacity(count);
     let mut last = ScanCursor::start();
     let mut exhausted = false;
-    while key_li.len() < count {
-      let need = u32::try_from(count - key_li.len()).unwrap_or(u32::MAX);
+    while key_li.len() < count && scanned < work_budget {
+      let need = (count - key_li.len()).min(work_budget - scanned);
+      let need = u32::try_from(need).unwrap_or(u32::MAX);
       let txn = self.begin_txn().await?;
       let view = View::Txn(&txn);
       let pair_li = self.view_scan(&view, &begin, &end, need).await?;
@@ -282,6 +292,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
       }
       let _ = self.finish_txn(txn, mutation_li).await;
+      scanned = scanned.saturating_add(page_len);
       if page_len < need as usize {
         exhausted = true;
         break;

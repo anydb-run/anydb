@@ -105,6 +105,7 @@ impl ValkeyKeyspace {
 
   /// Accepts only a task key of one tenant/database GC queue.
   pub fn guard_gc_key(&self, tenant_id: TenantId, db_id: DatabaseId, logical: &[u8]) -> Result<()> {
+    self.validate_tenant(tenant_id)?;
     let prefix = gc_queue_prefix(tenant_id, db_id);
     if logical.len() == prefix.len() + 8 && logical.starts_with(prefix.as_slice()) {
       Ok(())
@@ -121,6 +122,7 @@ impl ValkeyKeyspace {
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
+    self.validate_tenant(tenant_id)?;
     let prefix = gc_queue_prefix(tenant_id, db_id);
     let bound = gc_queue_end(tenant_id, db_id);
     if begin >= prefix.as_slice() && begin < end && end <= bound.as_slice() {

@@ -253,6 +253,9 @@ pub fn put_bignum(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Re
 }
 
 /// Writes a verbatim string, downgrading to a bulk string under RESP2.
+///
+/// The RESP2 fallback drops the `fmt:` prefix, matching Valkey's
+/// `addReplyVerbatim`.
 pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
   validate_verbatim(raw)?;
   match version {
@@ -274,6 +277,9 @@ pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> 
 }
 
 /// Writes a blob error, downgrading to a simple error under RESP2.
+///
+/// The RESP2 fallback turns CR and LF into spaces because a simple error is
+/// a single line.
 pub fn put_blob_error(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
   match version {
     RespVersion::Resp3 => {

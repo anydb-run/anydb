@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  Error, Expire, INLINE_MAX_BYTES, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
-  ValkeyType, chunk_key, decode_meta, meta_key,
+  Error, Expire, INLINE_MAX_BYTES, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyMeta,
+  ValkeyStore, ValkeyType, chunk_key, decode_meta, encode_meta, meta_key,
 };
 
 thread_local! {
@@ -67,6 +67,28 @@ fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u
   let physical = keyspace.pack(&meta_key(tenant(), db(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
+}
+
+fn seed_meta(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  key: &[u8],
+  kind: ValkeyType,
+  version: u64,
+  bct: bool,
+) {
+  let meta = ValkeyMeta::new(kind, version).with_bct_enabled(bct);
+  let raw = encode_meta(&meta).unwrap();
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let start_ts = cluster.tso_one();
+  let commit_ts = cluster.tso_one();
+  cluster.commit_write(vec![(physical, Some(raw))], start_ts, commit_ts, 0);
+}
+
+fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
+  let physical = keyspace.pack(&meta_key(tenant(), db(), key));
+  let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
+  decode_meta(&raw).unwrap()
 }
 
 #[test]
@@ -215,6 +237,111 @@ fn zero_absolute_deadline_deletes_the_key() {
   ))
   .unwrap();
   assert_eq!(block_on(store.get(b"ex")).unwrap(), None);
+}
+
+#[test]
+fn set_rejects_zero_relative_expire() {
+  let (store, ..) = store();
+  for expire in [Expire::Ex(0), Expire::Px(0)] {
+    assert!(matches!(
+      block_on(store.set(
+        b"k",
+        b"v",
+        SetCfg {
+          expire: Some(expire),
+          ..SetCfg::default()
+        },
+      )),
+      Err(Error::BadOption)
+    ));
+  }
+  assert_eq!(block_on(store.get(b"k")).unwrap(), None);
+
+  block_on(store.set(b"k", b"keep", SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.set(
+      b"k",
+      b"gone",
+      SetCfg {
+        expire: Some(Expire::Ex(0)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::BadOption)
+  ));
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"keep".to_vec()));
+}
+
+#[test]
+fn set_validates_expire_before_nx_xx_abort() {
+  let (store, ..) = store();
+  block_on(store.set(b"k", b"v1", SetCfg::default())).unwrap();
+  assert!(matches!(
+    block_on(store.set(
+      b"k",
+      b"v2",
+      SetCfg {
+        nx: true,
+        expire: Some(Expire::Ex(0)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::BadOption)
+  ));
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v1".to_vec()));
+
+  assert!(matches!(
+    block_on(store.set(
+      b"missing",
+      b"v",
+      SetCfg {
+        xx: true,
+        expire: Some(Expire::Px(0)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::BadOption)
+  ));
+  assert!(matches!(
+    block_on(store.set(
+      b"k",
+      b"v2",
+      SetCfg {
+        nx: true,
+        expire: Some(Expire::Ex(u64::MAX)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::Overflow)
+  ));
+  assert!(matches!(
+    block_on(store.set(
+      b"missing",
+      b"v",
+      SetCfg {
+        xx: true,
+        expire: Some(Expire::Px(u64::MAX)),
+        ..SetCfg::default()
+      },
+    )),
+    Err(Error::Overflow)
+  ));
+}
+
+#[test]
+fn overwriting_bct_container_with_string_clears_the_flag() {
+  let (store, cluster, keyspace) = store();
+  seed_meta(&cluster, &keyspace, b"set", ValkeyType::Hash, 1, true);
+  block_on(store.set(b"set", b"v", SetCfg::default())).unwrap();
+
+  seed_meta(&cluster, &keyspace, b"mset", ValkeyType::Hash, 1, true);
+  block_on(store.mset(&[(b"mset".to_vec(), b"v".to_vec())])).unwrap();
+
+  for key in [b"set".as_slice(), b"mset".as_slice()] {
+    let meta = meta_of(&cluster, &keyspace, key);
+    assert_eq!(meta.kind, ValkeyType::String);
+    assert!(!meta.bct_enabled());
+  }
 }
 
 #[test]

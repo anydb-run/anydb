@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Slot and statement timestamp shared by aggregate evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct AggEvalCtx<'a> {
+  pub(crate) slot: &'a SlotValue,
+  pub(crate) now_micro: Option<i64>,
+}
+
 /// Checks whether `candidate` violates an active PK/unique constraint or plain unique index.
 pub(crate) fn has_unique_conflict(
   meta: &TableMeta,
@@ -100,13 +107,13 @@ pub(crate) fn agg_having_ok(
   ref_li: &[u32],
   group_cnt: usize,
   row: &[OwnedDatum],
-  slot: &SlotValue,
+  eval: AggEvalCtx<'_>,
 ) -> PlResult<bool> {
   let Some(pred) = having else {
     return Ok(true);
   };
-  let row_slot = slot_with_agg(slot, group_cnt, ref_li, row);
-  predicate_holds(plan, pred, row, &row_slot).map_err(pl_host_error)
+  let row_slot = slot_with_agg(eval.slot, group_cnt, ref_li, row);
+  predicate_holds_at(plan, pred, row, &row_slot, eval.now_micro).map_err(pl_host_error)
 }
 
 pub(crate) fn group_key_eq(left: &[OwnedDatum], right: &[OwnedDatum]) -> bool {
@@ -121,7 +128,7 @@ pub(crate) fn eval_agg_item_li(
   plan: &PlanRef<'_>,
   ref_slice: &[u32],
   row_li: &[DataRow],
-  slot: &SlotValue,
+  eval: AggEvalCtx<'_>,
 ) -> PlResult<Vec<OwnedDatum>> {
   let mut out_row = Vec::with_capacity(ref_slice.len());
   for &agg_idx in ref_slice {
@@ -136,7 +143,7 @@ pub(crate) fn eval_agg_item_li(
           Some(expr) => row_li
             .iter()
             .filter(|r| {
-              eval_expr(plan, expr, r, slot)
+              eval_expr_at(plan, expr, r, eval.slot, eval.now_micro)
                 .ok()
                 .is_some_and(|d| !d.is_null())
             })
@@ -149,7 +156,7 @@ pub(crate) fn eval_agg_item_li(
         let mut any = false;
         if let Some(expr) = item.arg {
           for r in row_li {
-            if let Ok(d) = eval_expr(plan, expr, r, slot)
+            if let Ok(d) = eval_expr_at(plan, expr, r, eval.slot, eval.now_micro)
               && let Some(n) = datum_to_i64(&d)
             {
               sum = sum.saturating_add(n);
@@ -167,7 +174,7 @@ pub(crate) fn eval_agg_item_li(
         let mut best: Option<OwnedDatum> = None;
         if let Some(expr) = item.arg {
           for r in row_li {
-            if let Ok(d) = eval_expr(plan, expr, r, slot)
+            if let Ok(d) = eval_expr_at(plan, expr, r, eval.slot, eval.now_micro)
               && !d.is_null()
             {
               best = match best {

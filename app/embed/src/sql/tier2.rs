@@ -216,6 +216,7 @@ impl EmbedSqlSession {
         dml::PlHostCfg {
           full_snapshot: true,
           budget,
+          now_micro: self.stmt_now_micro,
         },
         &self.guc,
       )
@@ -256,6 +257,7 @@ impl EmbedSqlSession {
               dml::PlHostCfg {
                 full_snapshot: true,
                 budget,
+                now_micro: self.stmt_now_micro,
               },
               &self.guc,
             )

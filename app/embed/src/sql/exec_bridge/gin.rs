@@ -86,7 +86,13 @@ pub(super) async fn build_gin_pushdown(
       scan_id,
       &pred_li,
       meta,
-      (&scan_proj, tier2, &eval_slot, ctx.budget),
+      (
+        &scan_proj,
+        tier2,
+        &eval_slot,
+        ctx.budget,
+        Some(ctx.stmt_now_micro),
+      ),
     )
     .await
     else {
@@ -99,6 +105,15 @@ pub(super) async fn build_gin_pushdown(
   }
   GinPushdown { cand_map, cover_li }
 }
+
+/// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
+type GinExtractOpt<'a> = (
+  &'a [ColId],
+  &'a Tier2State,
+  &'a SlotValue,
+  TimeoutBudget,
+  Option<i64>,
+);
 
 /// One GIN candidate set and the conjunct it fully answers.
 pub(super) struct GinCandidate {
@@ -115,9 +130,9 @@ pub(super) async fn extract_gin_handle_li(
   scan_id: PlanId,
   pred_li: &[(PlanId, ExprId)],
   table: &TableMeta,
-  opt: (&[ColId], &Tier2State, &SlotValue, TimeoutBudget),
+  opt: GinExtractOpt<'_>,
 ) -> Option<GinCandidate> {
-  let (projection, tier2, eval_slot, budget) = opt;
+  let (projection, tier2, eval_slot, budget, now_micro) = opt;
   for (owner, root) in pred_li {
     let mut stack = vec![*root];
     while let Some(id) = stack.pop() {
@@ -139,7 +154,8 @@ pub(super) async fn extract_gin_handle_li(
           let [vec_expr, query_expr] = arg_slice else {
             continue;
           };
-          let Some((col_slot, req_cfg)) = tsvector_col_slot(plan, *vec_expr, eval_slot) else {
+          let Some((col_slot, req_cfg)) = tsvector_col_slot(plan, *vec_expr, eval_slot, now_micro)
+          else {
             continue;
           };
           let Some(col_id) = resolve_col_id(
@@ -149,7 +165,7 @@ pub(super) async fn extract_gin_handle_li(
           ) else {
             continue;
           };
-          let Some(query) = extract_ts_query(plan, *query_expr, eval_slot) else {
+          let Some(query) = extract_ts_query(plan, *query_expr, eval_slot, now_micro) else {
             continue;
           };
           if let Some(Ok(handle_li)) = tier2
@@ -205,6 +221,7 @@ pub(super) fn tsvector_col_slot(
   plan: &PlanRef<'_>,
   mut expr: ExprId,
   eval_slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<(u32, Option<TsConfig>)> {
   while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr) {
     // A cast only forwards text-search semantics when the underlying value is
@@ -230,7 +247,7 @@ pub(super) fn tsvector_col_slot(
       let (cfg_opt, mut col_expr) = match sliced_arg_li {
         [single] => (Some(TsConfig::Auto), *single),
         [cfg_expr, doc] => {
-          let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+          let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot, now_micro)?;
           (Some(TsConfig::from_name(pg_config_name(&cfg_name))?), *doc)
         }
         _ => return None,
@@ -256,18 +273,22 @@ pub(super) fn extract_ts_query(
   plan: &PlanRef<'_>,
   expr: ExprId,
   eval_slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<TsQuery> {
   let ExprNode::FuncCall { id: func, arg_li } = plan.expr.node(expr)? else {
     return None;
   };
   let sliced_arg_li = plan.expr.arg_slice(arg_li.clone())?;
   let (cfg, raw) = match sliced_arg_li {
-    [doc] => (TsConfig::Auto, eval_const_text(plan, *doc, eval_slot)?),
+    [doc] => (
+      TsConfig::Auto,
+      eval_const_text(plan, *doc, eval_slot, now_micro)?,
+    ),
     [cfg_expr, doc] => {
-      let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot)?;
+      let cfg_name = eval_const_text(plan, *cfg_expr, eval_slot, now_micro)?;
       (
         TsConfig::from_name(pg_config_name(&cfg_name))?,
-        eval_const_text(plan, *doc, eval_slot)?,
+        eval_const_text(plan, *doc, eval_slot, now_micro)?,
       )
     }
     _ => return None,

@@ -92,6 +92,8 @@ pub(super) struct ScanHintCtx<'a> {
   pub(super) meta: &'a TableMeta,
   pub(super) projection: &'a [ColId],
   pub(super) slot: &'a SlotValue,
+  /// Statement timestamp shared with the scan predicate collection.
+  pub(super) now_micro: Option<i64>,
 }
 
 pub(super) type IndexScore = (usize, bool, bool);
@@ -109,6 +111,7 @@ pub(super) fn resolve_scan_order_limit(
     meta,
     projection,
     slot,
+    now_micro,
   } = *ctx;
   let mut slot_map: Vec<Option<usize>> = (0..projection.len()).map(Some).collect();
   let mut cur = scan_id;
@@ -203,13 +206,12 @@ pub(super) fn resolve_scan_order_limit(
       }
       Some(PlanNode::Limit { limit, offset, .. }) => {
         if let Some(lim_expr) = limit
-          && let Ok(val) = eval_expr(plan, *lim_expr, &[], slot)
+          && let Some(val) = eval_const_expr(plan, *lim_expr, slot, now_micro)
           && let Some(lim_i64) = datum_to_i64(&val)
           && lim_i64 >= 0
         {
           let off_i64 = match offset {
-            Some(off_expr) => eval_expr(plan, *off_expr, &[], slot)
-              .ok()
+            Some(off_expr) => eval_const_expr(plan, *off_expr, slot, now_micro)
               .and_then(|v| datum_to_i64(&v))
               .unwrap_or(-1),
             None => 0,
@@ -408,12 +410,14 @@ pub(super) fn conjuncts_all_covered_by_key(
     pred_ctx,
     meta,
     projection,
+    now_micro,
     ..
   } = *ctx;
   for conjunct in collect_conjunct_li(&plan.expr, &pred_ctx.direct_pred_li) {
     if has_or_eq
       && matches!(plan.expr.node(conjunct), Some(ExprNode::Or(..)))
-      && let Some((s, _)) = collect_single_col_or_eq(plan, conjunct, 0, &SlotValue::default())
+      && let Some((s, _)) =
+        collect_single_col_or_eq(plan, conjunct, 0, &SlotValue::default(), now_micro)
       && let Some(cid) = resolve_col_id(s as u32, meta, Some(projection))
       && key_col_li[..covered_len].contains(&cid)
     {
@@ -601,6 +605,7 @@ pub(super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) -> RangeLimi
           meta: ctx.meta,
           projection: Some(ctx.projection),
           slot: ctx.slot,
+          now_micro: ctx.now_micro,
         },
         pk_key_li,
         base_ctx: ctx.pred_ctx,

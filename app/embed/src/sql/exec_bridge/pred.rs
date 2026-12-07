@@ -97,11 +97,24 @@ pub(super) const fn flip_range_op(op: BinaryOp) -> BinaryOp {
   }
 }
 
+/// Evaluates one constant expression under the statement timestamp.
+pub(super) fn eval_const_expr(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  slot: &SlotValue,
+  now_micro: Option<i64>,
+) -> Option<OwnedDatum> {
+  let mut env = EvalEnv::<NoSysViewProvider>::pg();
+  env.now_micro = now_micro;
+  eval_expr_env(plan, expr, &[], slot, env).ok()
+}
+
 pub(super) fn collect_single_col_or_eq(
   plan: &PlanRef<'_>,
   expr: ExprId,
   slot_offset: usize,
   eval_slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<(usize, Vec<OwnedDatum>)> {
   let disjunct_li = collect_disjunct_li(&plan.expr, expr);
   if disjunct_li.len() < 2 || disjunct_li.len() > 64 {
@@ -128,7 +141,7 @@ pub(super) fn collect_single_col_or_eq(
     if expr_has_column(&plan.expr, val_expr) {
       return None;
     }
-    let val = eval_expr(plan, val_expr, &[], eval_slot).ok()?;
+    let val = eval_const_expr(plan, val_expr, eval_slot, now_micro)?;
     if val.is_null() {
       return None;
     }
@@ -142,14 +155,27 @@ pub(super) fn collect_single_col_or_eq(
   target_slot.map(|s| (s, val_li))
 }
 
-pub(super) fn collect_scan_context_pred(
-  plan: &PlanRef<'_>,
-  scan_id: PlanId,
-  scan_filter: Option<ExprId>,
-  meta: &TableMeta,
-  projection: &[ColId],
-  slot: &SlotValue,
-) -> ScanPredContext {
+/// Inputs of one scan predicate collection.
+pub(super) struct ScanPredReq<'a> {
+  pub(super) plan: &'a PlanRef<'a>,
+  pub(super) scan_id: PlanId,
+  pub(super) scan_filter: Option<ExprId>,
+  pub(super) meta: &'a TableMeta,
+  pub(super) projection: &'a [ColId],
+  pub(super) slot: &'a SlotValue,
+  pub(super) now_micro: Option<i64>,
+}
+
+pub(super) fn collect_scan_context_pred(req: &ScanPredReq<'_>) -> ScanPredContext {
+  let ScanPredReq {
+    plan,
+    scan_id,
+    scan_filter,
+    meta,
+    projection,
+    slot,
+    now_micro,
+  } = *req;
   let mut frame_li: Vec<(Vec<ExprId>, usize)> = Vec::new();
   let mut direct_pred_li = Vec::new();
   if let Some(f) = scan_filter {
@@ -198,7 +224,9 @@ pub(super) fn collect_scan_context_pred(
     let shift = top_offset.saturating_sub(offset_at_node);
     for expr in collect_conjunct_li(&plan.expr, &root_li) {
       if matches!(plan.expr.node(expr), Some(ExprNode::Or(..))) {
-        if let Some((slot_idx, val_li)) = collect_single_col_or_eq(plan, expr, shift, slot) {
+        if let Some((slot_idx, val_li)) =
+          collect_single_col_or_eq(plan, expr, shift, slot, now_micro)
+        {
           top_in_li.push((slot_idx, val_li));
         }
         continue;
@@ -235,7 +263,7 @@ pub(super) fn collect_scan_context_pred(
       {
         continue;
       }
-      let Ok(val) = eval_expr(plan, val_expr, &[], slot) else {
+      let Some(val) = eval_const_expr(plan, val_expr, slot, now_micro) else {
         continue;
       };
       if val.is_null() {
@@ -310,11 +338,12 @@ pub(super) fn eval_const_text(
   plan: &PlanRef<'_>,
   expr: ExprId,
   slot: &SlotValue,
+  now_micro: Option<i64>,
 ) -> Option<String> {
   if expr_has_column(&plan.expr, expr) {
     return None;
   }
-  let datum = eval_expr(plan, expr, &[], slot).ok()?;
+  let datum = eval_const_expr(plan, expr, slot, now_micro)?;
   match datum {
     OwnedDatum::Text(s) => Some(s.as_str().to_owned()),
     _ => None,

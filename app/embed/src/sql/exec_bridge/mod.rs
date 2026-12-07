@@ -16,10 +16,10 @@ use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AnalyzeExec, CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow,
-  Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, PhysExec,
-  PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
-  SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan,
-  dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
+  Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder,
+  NoSysViewProvider, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec,
+  SlotValue, SpiExecFn, SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec,
+  ValuesExec, compile_dag_plan, dialect_policy, eval_expr_env, eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::{GinStore, TiKvGinStore};

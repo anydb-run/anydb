@@ -316,6 +316,146 @@ fn miniflux_compat_suite() -> TestResult {
       assert_eq!(scalar(&mut session, sql).await?, "1");
     }
 
+    // `TYPE ... USING` accepts newlines, tabs and a directly adjacent `(`,
+    // and never folds the conversion expression into the target type.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_using_ws (id int8, val text, col_using text)",
+        "ALTER TABLE app_using_ws ALTER COLUMN val TYPE text\nUSING(val::bigint)::text",
+        "ALTER TABLE app_using_ws ALTER COLUMN id TYPE text\tUSING (id::bigint)::text",
+        "ALTER TABLE app_using_ws ALTER COLUMN col_using SET DATA TYPE varchar(32) USING (col_using::int4)::text",
+      ],
+    )
+    .await?;
+    for (column, want) in [("id", "text"), ("val", "text"), ("col_using", "character varying")] {
+      let sql = format!(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_name = 'app_using_ws' AND column_name = '{column}'"
+      );
+      assert_eq!(scalar(&mut session, &sql).await?, want);
+    }
+
+    // A multi-row `INSERT` evaluates `DEFAULT now()` once for the statement.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_now_default (id int8, ts timestamptz DEFAULT now())",
+      ],
+    )
+    .await?;
+    let default_ts_li = first_col(
+      &mut session,
+      "INSERT INTO app_now_default (id) VALUES (1), (2), (3) RETURNING ts",
+    )
+    .await?;
+    assert_eq!(default_ts_li.len(), 3);
+    assert!(default_ts_li.iter().all(|ts| ts == &default_ts_li[0]));
+    assert_eq!(
+      scalar(&mut session, "SELECT count(DISTINCT ts) FROM app_now_default").await?,
+      "1"
+    );
+
+    // `ON CONFLICT ... DO UPDATE SET ts = now()` reuses one timestamp.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_now_conflict (id int8 primary key, ts timestamptz)",
+        "INSERT INTO app_now_conflict VALUES \
+         (1, '2000-01-01 00:00:00+00'::timestamptz), \
+         (2, '2000-01-01 00:00:00+00'::timestamptz)",
+      ],
+    )
+    .await?;
+    let conflict_ts_li = first_col(
+      &mut session,
+      "INSERT INTO app_now_conflict (id) VALUES (1), (2) \
+       ON CONFLICT (id) DO UPDATE SET ts = now() RETURNING ts",
+    )
+    .await?;
+    assert_eq!(conflict_ts_li.len(), 2);
+    assert!(conflict_ts_li.iter().all(|ts| ts == &conflict_ts_li[0]));
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(DISTINCT ts) FROM app_now_conflict"
+      )
+      .await?,
+      "1"
+    );
+
+    // `MERGE` update and insert branches share the statement timestamp.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_now_merge_src (id int8, ts timestamptz)",
+        "CREATE TABLE app_now_merge_dst (id int8 primary key, ts timestamptz)",
+        "INSERT INTO app_now_merge_dst VALUES (1, '2000-01-01 00:00:00+00'::timestamptz)",
+        "INSERT INTO app_now_merge_src VALUES (1, now()), (2, now())",
+      ],
+    )
+    .await?;
+    exec(
+      &mut session,
+      "MERGE INTO app_now_merge_dst AS tgt USING app_now_merge_src AS src \
+       ON tgt.id = src.id \
+       WHEN MATCHED THEN UPDATE SET ts = now() \
+       WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (src.id, now())",
+    )
+    .await?;
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(DISTINCT ts) FROM app_now_merge_dst"
+      )
+      .await?,
+      "1"
+    );
+
+    // Statement time stays consistent between scan bounds and residual
+    // predicates: the row written earlier in the same statement is exactly
+    // `now()`, so a `>= now()` primary-key range must keep it.
+    exec_all(
+      &mut session,
+      &["CREATE TABLE app_now_pk (ts timestamptz primary key)"],
+    )
+    .await?;
+    assert_eq!(
+      scalar(
+        &mut session,
+        "WITH ins AS (INSERT INTO app_now_pk (ts) VALUES (now()) RETURNING ts) \
+         SELECT count(*) FROM app_now_pk WHERE ts >= now()",
+      )
+      .await?,
+      "1"
+    );
+
+    // SQL and PL/pgSQL routines returning `now()` observe the caller's
+    // statement timestamp across every row of one query.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_now_rows (id int8)",
+        "INSERT INTO app_now_rows VALUES (1), (2), (3)",
+        "CREATE FUNCTION app_now_sql() RETURNS timestamptz LANGUAGE sql AS 'SELECT now()'",
+        "CREATE FUNCTION app_now_pl() RETURNS text LANGUAGE plpgsql AS \
+         $$ DECLARE same text; BEGIN \
+              SELECT (min(now()) = max(now()))::text INTO same FROM app_now_rows; \
+              RETURN same; END; $$",
+      ],
+    )
+    .await?;
+    for (sql, want) in [
+      ("SELECT count(DISTINCT app_now_sql()) FROM app_now_rows", "1"),
+      ("SELECT app_now_pl()", "true"),
+      (
+        "SELECT count(DISTINCT (SELECT app_now_sql())) FROM app_now_rows",
+        "1",
+      ),
+    ] {
+      assert_eq!(scalar(&mut session, sql).await?, want);
+    }
+
     Ok(())
   }))
 }

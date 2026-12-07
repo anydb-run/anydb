@@ -18,7 +18,7 @@ use crate::{
     INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES,
     SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
   },
-  meta::{BCT_ENABLED_FLAG, STRING_ENC_CHUNKED, STRING_ENC_INLINE},
+  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
 };
 
 /// Engine bound to one tenant and database of a Valkey keyspace.
@@ -457,14 +457,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let exact_len = i64::try_from(value.len()).map_err(|_| Error::TooLarge)?;
     let inline = value.len() <= INLINE_MAX_BYTES;
-    let mut encoding = if inline {
+    let encoding = if inline {
       STRING_ENC_INLINE
     } else {
       STRING_ENC_CHUNKED
     };
-    if old.is_some_and(ValkeyMeta::bct_enabled) {
-      encoding |= BCT_ENABLED_FLAG;
-    }
     let ext_header = if inline { value.to_vec() } else { Vec::new() };
     let meta = ValkeyMeta {
       kind: ValkeyType::String,

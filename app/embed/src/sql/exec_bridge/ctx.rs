@@ -119,6 +119,7 @@ pub(crate) async fn prepare_exec_host(
       PlHostCfg {
         full_snapshot: true,
         budget: ctx.budget,
+        now_micro: ctx.stmt_now_micro,
       },
       ctx.guc,
     )

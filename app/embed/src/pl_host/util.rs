@@ -62,6 +62,7 @@ pub(crate) fn expr_ty_of(plan: &PlanRef<'_>, expr: ExprId) -> ExprTy {
 pub(crate) fn eval_synth_plan(
   out_ty: ExprTy,
   param_val_li: Vec<OwnedDatum>,
+  now_micro: Option<i64>,
   build_node: impl FnOnce(&mut PlanIr, &[ExprId]) -> ExprNode,
 ) -> PlResult<OwnedDatum> {
   let mut synth = PlanIr::new();
@@ -92,5 +93,31 @@ pub(crate) fn eval_synth_plan(
     param_li: param_val_li,
     ..SlotValue::default()
   };
-  eval_expr(&synth_ref, root, &[], &slot).map_err(pl_host_error)
+  eval_expr_at(&synth_ref, root, &[], &slot, now_micro).map_err(pl_host_error)
+}
+
+/// Evaluates one expression without a system host under `now_micro`.
+pub(crate) fn eval_expr_at(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  row: &[OwnedDatum],
+  slot: &SlotValue,
+  now_micro: Option<i64>,
+) -> Result<OwnedDatum, Error> {
+  let mut env = EvalEnv::<NoSysViewProvider>::pg();
+  env.now_micro = now_micro;
+  eval_expr_env(plan, expr, row, slot, env)
+}
+
+/// Evaluates one predicate without a system host under `now_micro`.
+pub(crate) fn predicate_holds_at(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  row: &[OwnedDatum],
+  slot: &SlotValue,
+  now_micro: Option<i64>,
+) -> Result<bool, Error> {
+  let mut env = EvalEnv::<NoSysViewProvider>::pg();
+  env.now_micro = now_micro;
+  predicate_holds_env(plan, expr, row, slot, env)
 }

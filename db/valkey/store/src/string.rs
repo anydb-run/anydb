@@ -32,8 +32,12 @@ pub enum Expire {
 
 impl Expire {
   /// Converts this form into an absolute Unix-millisecond deadline.
+  ///
+  /// Relative zero TTLs are rejected like `SET ... EX 0` / `PX 0` in Valkey.
+  /// Absolute zero deadlines remain valid and expire the key immediately.
   pub fn deadline(self, now_ms: u64) -> Result<u64> {
     let deadline = match self {
+      Self::Ex(0) | Self::Px(0) => return Err(Error::BadOption),
       Self::Ex(sec) => sec
         .checked_mul(1000)
         .and_then(|delta| now_ms.checked_add(delta)),
@@ -113,6 +117,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       _ => None,
     };
     let exists = old_meta.is_some();
+    let now = self.now_ms();
+    let deadline = match cfg.expire {
+      Some(expire) => Some(expire.deadline(now)?),
+      None => None,
+    };
     if (cfg.nx && exists) || (cfg.xx && !exists) {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(SetOutcome {
@@ -120,11 +129,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         old: old_value,
       });
     }
-    let now = self.now_ms();
-    let deadline = match cfg.expire {
-      Some(expire) => Some(expire.deadline(now)?),
-      None => None,
-    };
     if deadline.is_some_and(|deadline| deadline <= now) {
       if let Some(meta) = &old_meta {
         self.push_drop(key, meta, &mut mutation_li)?;

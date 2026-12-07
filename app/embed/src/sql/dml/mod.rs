@@ -23,8 +23,7 @@ use anydb_catalog::{
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, cmp_datum,
-  copy_to_text_row_li, dialect_policy, eval_expr, eval_expr_env, eval_expr_with_env,
-  predicate_holds, predicate_holds_env,
+  copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env, predicate_holds_env,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId};
 use anydb_index::{
@@ -50,6 +49,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore, encode_row};
+use anydb_sysview::PgSysViewProvider;
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture, TriggerMeta};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -162,6 +162,22 @@ pub(crate) struct DmlOut {
   pub copy_in: Option<CopyInPayload>,
 }
 
+/// Evaluation environment pinned to the statement timestamp.
+///
+/// Every DML predicate and assignment must observe the same `now()` as the
+/// index bounds and projections of its statement.
+pub(super) fn dml_eval_env<'a>(
+  sys_host: Option<&'a PgHost>,
+  now_micro: i64,
+) -> EvalEnv<'a, PgSysViewProvider> {
+  EvalEnv {
+    host: sys_host,
+    policy: dialect_policy::<PgDialect>(),
+    now_micro: Some(now_micro),
+    effect: sys_host.and_then(|host| host.effect()),
+  }
+}
+
 /// Configuration for building one synchronous PL/pgSQL host.
 #[derive(Clone, Copy)]
 pub(crate) struct PlHostCfg {
@@ -169,6 +185,8 @@ pub(crate) struct PlHostCfg {
   pub full_snapshot: bool,
   /// Statement budget forwarded to catalog reads and sequence refills.
   pub budget: TimeoutBudget,
+  /// Statement timestamp shared by every host expression.
+  pub now_micro: i64,
 }
 
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.

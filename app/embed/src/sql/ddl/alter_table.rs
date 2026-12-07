@@ -174,18 +174,14 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           col.not_null = false;
         }
         // `SET DATA TYPE` / `TYPE` changes the declared type of the column.
-        let type_start = lower
-          .find("set data type")
+        // Both keywords and their `USING` suffix are matched on ASCII
+        // boundaries, so newlines, tabs and a directly adjacent `(` all work.
+        let type_start = find_kw_ci(&lower, "set data type", false)
           .map(|pos| pos + "set data type".len())
-          .or_else(|| lower.find(" type ").map(|pos| pos + " type ".len()));
+          .or_else(|| find_kw_ci(&lower, "type", false).map(|pos| pos + "type".len()));
         if let Some(start) = type_start {
           let rest = text.get(start..).unwrap_or_default().trim();
-          // ASCII lowercasing preserves byte offsets, so the optional `USING`
-          // suffix is located whatever its case without slicing `rest` on a
-          // Unicode-lowercase byte boundary.
-          let rest_low = rest.to_ascii_lowercase();
-          let type_src = rest_low
-            .find(" using ")
+          let type_src = find_kw_ci(rest, "using", true)
             .and_then(|pos| rest.get(..pos))
             .unwrap_or(rest)
             .trim();
@@ -677,4 +673,32 @@ pub(super) fn apply_column_constraint_li(
       _ => {}
     }
   }
+}
+
+/// Finds `keyword` case-insensitively at an ASCII token boundary.
+///
+/// The keyword must be preceded by ASCII whitespace (or the start of the text)
+/// and followed by ASCII whitespace, the end of the text, or an opening
+/// parenthesis when `open_paren` is set. Matching is confined to ASCII, so the
+/// returned byte offset stays valid in the original text.
+fn find_kw_ci(text: &str, keyword: &str, open_paren: bool) -> Option<usize> {
+  let bytes = text.as_bytes();
+  let key = keyword.as_bytes();
+  if key.is_empty() || bytes.len() < key.len() {
+    return None;
+  }
+  for start in 0..=bytes.len() - key.len() {
+    if !bytes[start..start + key.len()].eq_ignore_ascii_case(key) {
+      continue;
+    }
+    let before_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+    let after_ok = match bytes.get(start + key.len()) {
+      None => true,
+      Some(byte) => byte.is_ascii_whitespace() || (open_paren && *byte == b'('),
+    };
+    if before_ok && after_ok {
+      return Some(start);
+    }
+  }
+  None
 }

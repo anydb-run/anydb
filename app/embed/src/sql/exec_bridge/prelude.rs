@@ -15,11 +15,14 @@ pub(super) use super::{
     SubLeafCfg, SysScanCfg, build_sub_leaf, build_sys_scan_exec, collect_conjunct_li,
     collect_scan_pred_owner_li, dag_read_mode, expr_has_column,
   },
-  pk::{OrRangeCtx, PredTarget, extract_or_pk_range_li, extract_pk_point_handle_li_with_prefix},
+  pk::{
+    OrRangeCtx, PkPointCtx, PredTarget, extract_or_pk_range_li,
+    extract_pk_point_handle_li_with_prefix,
+  },
   pred::{
-    MAX_POINT_GET_KEY_CNT, ScanPredContext, collect_disjunct_li, collect_scan_context_pred,
-    collect_single_col_or_eq, eval_const_text, flip_range_op, resolve_col_id,
-    unwrap_same_family_col, unwrap_same_family_slot,
+    MAX_POINT_GET_KEY_CNT, ScanPredContext, ScanPredReq, collect_disjunct_li,
+    collect_scan_context_pred, collect_single_col_or_eq, eval_const_expr, eval_const_text,
+    flip_range_op, resolve_col_id, unwrap_same_family_col, unwrap_same_family_slot,
   },
   range::{
     DmlIndexScore, DmlSecondaryIndex, RangeLimitHint, ScanHintCtx, build_composite_key_bound,

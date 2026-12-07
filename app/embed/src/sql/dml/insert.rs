@@ -88,6 +88,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       txn: &mut txn,
       budget: bridge.budget,
       guc: bridge.guc,
+      now_micro: bridge.stmt_now_micro,
       loaded_name_li: &loaded_name_li,
       all_table_meta: has_trigger,
       trigger_table_id: has_trigger.then(|| table.table_id.get()),
@@ -317,7 +318,14 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       combined.extend(row_value_li(&row));
       if !matches!(conflict.action, ConflictAction::Nothing)
         && let Some(filter) = conflict.using_filter
-        && !predicate_holds(plan_ref, filter, &combined, slot).map_err(exec_diag)?
+        && !predicate_holds_env(
+          plan_ref,
+          filter,
+          &combined,
+          slot,
+          dml_eval_env(sys_host, bridge.stmt_now_micro),
+        )
+        .map_err(exec_diag)?
       {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -337,7 +345,14 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
             return Err(Box::new(PgErr::on_conflict_select_affects_row_twice()));
           }
           if let Some(where_clause) = where_clause
-            && !predicate_holds(plan_ref, *where_clause, &combined, slot).map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              *where_clause,
+              &combined,
+              slot,
+              dml_eval_env(sys_host, bridge.stmt_now_micro),
+            )
+            .map_err(exec_diag)?
           {
             continue;
           }
@@ -369,7 +384,14 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           where_clause,
         } => {
           if let Some(where_clause) = where_clause
-            && !predicate_holds(plan_ref, *where_clause, &combined, slot).map_err(exec_diag)?
+            && !predicate_holds_env(
+              plan_ref,
+              *where_clause,
+              &combined,
+              slot,
+              dml_eval_env(sys_host, bridge.stmt_now_micro),
+            )
+            .map_err(exec_diag)?
           {
             continue;
           }
@@ -395,8 +417,14 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           let upd_col_li: Vec<ColId> = upd_assign_li.iter().map(|a| a.col_id).collect();
           let mut updated_parent = existing_parent.clone();
           for assignment in &upd_assign_li {
-            let value =
-              eval_expr(plan_ref, assignment.value, &combined, slot).map_err(exec_diag)?;
+            let value = eval_expr_env(
+              plan_ref,
+              assignment.value,
+              &combined,
+              slot,
+              dml_eval_env(sys_host, bridge.stmt_now_micro),
+            )
+            .map_err(exec_diag)?;
             if let Some(pos) = full_projection
               .iter()
               .position(|col| *col == assignment.col_id)
@@ -444,7 +472,15 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           }
           if let Some(check) = insert.check {
             let updated_val_li = row_value_li(&updated_parent);
-            if !predicate_holds(plan_ref, check, &updated_val_li, slot).map_err(exec_diag)? {
+            if !predicate_holds_env(
+              plan_ref,
+              check,
+              &updated_val_li,
+              slot,
+              dml_eval_env(sys_host, bridge.stmt_now_micro),
+            )
+            .map_err(exec_diag)?
+            {
               return Err(pg_error(
                 SQLSTATE_INSUFFICIENT_PRIVILEGE,
                 "new row violates row security policy",
@@ -591,7 +627,15 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
     }
     if let Some(check) = insert.check {
       let row_val_li = row_value_li(&row);
-      if !predicate_holds(plan_ref, check, &row_val_li, slot).map_err(exec_diag)? {
+      if !predicate_holds_env(
+        plan_ref,
+        check,
+        &row_val_li,
+        slot,
+        dml_eval_env(sys_host, bridge.stmt_now_micro),
+      )
+      .map_err(exec_diag)?
+      {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
           "new row violates row security policy",
