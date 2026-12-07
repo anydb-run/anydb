@@ -20,11 +20,7 @@ pub use vector::Vector;
 
 pgrx::pg_module_magic!();
 
-pgrx::extension_sql_file!(
-  "../sql/anydb_pgext.sql",
-  name = "anydb_pgext_sql",
-  finalize
-);
+pgrx::extension_sql_file!("../sql/anydb_pgext.sql", name = "anydb_pgext_sql", finalize);
 
 /// Runtime hooks required by `cargo pgrx test`.
 #[cfg(test)]
@@ -42,5 +38,5 @@ pub mod pg_test {
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
-  include!("tests.rs");
+  include!("../tests/pg/pgext_sql.rs");
 }
