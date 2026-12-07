@@ -1,0 +1,386 @@
+//! ALTER rename, schema move and sequence option DDL.
+
+use super::{
+  context::{DdlCtx, node_list_part_li, resolve_object_schema},
+  prelude::*,
+};
+
+/// Extracts `(old, new)` from `RENAME [COLUMN] old TO new`.
+pub(super) fn rename_column_target(text: &str) -> Option<(String, String)> {
+  let part_li: Vec<&str> = text.split_whitespace().collect();
+  let (old_idx, to_idx) = match part_li.as_slice() {
+    [kw, _, to, _] if kw.eq_ignore_ascii_case("rename") && to.eq_ignore_ascii_case("to") => (1, 2),
+    [kw, column, _, to, _]
+      if kw.eq_ignore_ascii_case("rename")
+        && column.eq_ignore_ascii_case("column")
+        && to.eq_ignore_ascii_case("to") =>
+    {
+      (2, 3)
+    }
+    _ => return None,
+  };
+  let old_name = clean_ident(part_li.get(old_idx)?);
+  let new_name = clean_ident(part_li.get(to_idx + 1)?);
+  (!old_name.is_empty() && !new_name.is_empty()).then_some((old_name, new_name))
+}
+
+/// Extracts the destination name of `RENAME TO`, ignoring `RENAME COLUMN`.
+pub(super) fn rename_to_target(text: &str) -> Option<String> {
+  let mut part_li = text.split_whitespace();
+  if !part_li.next()?.eq_ignore_ascii_case("rename") || !part_li.next()?.eq_ignore_ascii_case("to")
+  {
+    return None;
+  }
+  let name = clean_ident(&part_li.collect::<Vec<_>>().join(" "));
+  (!name.is_empty()).then_some(name)
+}
+
+/// Renames one table while keeping its identifier, indexes and constraints.
+pub(super) async fn alter_table_rename(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  table_name: &str,
+  new_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if new_name == table_name {
+    return Ok(());
+  }
+  let embed = {
+    let dir = engine.dir.borrow();
+    if dir
+      .table_in(auth.tenant_id, auth.db_id, schema_id, new_name)
+      .is_some()
+    {
+      return Err(pg_error(
+        SQLSTATE_DUPLICATE_TABLE,
+        format!("relation \"{new_name}\" already exists"),
+      ));
+    }
+    dir
+      .table_in(auth.tenant_id, auth.db_id, schema_id, table_name)
+      .cloned()
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{table_name}\" does not exist"),
+        )
+      })?
+  };
+  let mut meta = embed.meta.clone();
+  meta.name = LocalHipStr::from(new_name);
+  meta.table_version = meta.table_version.saturating_add(1);
+  // Stage the parent partition snapshot with the renamed child before any
+  // in-memory mutation.
+  let parent_update = engine
+    .tier2
+    .parent_of_child(auth.tenant_id, auth.db_id, table_name)
+    .and_then(|parent_name| {
+      let parent = engine
+        .dir
+        .borrow()
+        .table(auth.tenant_id, auth.db_id, &parent_name)
+        .map(|entry| {
+          (
+            entry.meta.schema_id,
+            entry.meta.table_id.get(),
+            entry.meta.name.to_string(),
+          )
+        })?;
+      let (parent_schema, parent_id, parent_name) = parent;
+      let mut snapshot =
+        engine
+          .tier2
+          .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_id)?;
+      for (child_name, ..) in &mut snapshot.child_li {
+        if child_name.eq_ignore_ascii_case(table_name) {
+          *child_name = new_name.to_owned();
+        }
+      }
+      Some((parent_schema, parent_name, snapshot))
+    });
+  let mut self_part =
+    engine
+      .tier2
+      .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
+  if let Some(snapshot) = self_part.as_mut() {
+    // The partition scheme key is the parent name, which just changed.
+    snapshot.parent = new_name.to_owned();
+  }
+  engine
+    .persist_table_meta_with_part(
+      auth.tenant_id,
+      auth.db_id,
+      &meta,
+      self_part.as_ref(),
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+  if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
+    engine
+      .persist_table_with_part(
+        TableRef {
+          tenant_id: auth.tenant_id,
+          db_id: auth.db_id,
+          schema_id: *parent_schema,
+          name: parent_name,
+        },
+        Some(snapshot),
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
+  }
+  engine
+    .tier2
+    .rename_partition_table(auth.tenant_id, auth.db_id, table_name, new_name);
+  {
+    let mut dir = engine.dir.borrow_mut();
+    dir
+      .rename_table(auth.tenant_id, auth.db_id, schema_id, table_name, new_name)
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{table_name}\" does not exist"),
+        )
+      })?;
+    if let Some(slot) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, new_name) {
+      slot.meta = meta;
+    }
+  }
+  Ok(())
+}
+
+#[inline(never)]
+pub(super) async fn alter_table_set_schema(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  src_schema: SchemaId,
+  table_name: &str,
+  dst_schema_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let dst_schema = {
+    let dir = engine.dir.borrow();
+    let dst_schema = dir
+      .schema(auth.tenant_id, auth.db_id, dst_schema_name)
+      .map(|schema| schema.schema_id)
+      .ok_or_else(|| {
+        PgDiag::new(
+          "3F000",
+          format!("schema \"{dst_schema_name}\" does not exist"),
+        )
+      })?;
+    if dst_schema == src_schema {
+      return Ok(());
+    }
+    if dir
+      .table_in(auth.tenant_id, auth.db_id, dst_schema, table_name)
+      .is_some()
+    {
+      return Err(pg_error(
+        "42P07",
+        format!("relation \"{table_name}\" already exists in schema \"{dst_schema_name}\""),
+      ));
+    }
+    dst_schema
+  };
+  engine
+    .move_table_persisted(
+      TableRef {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        schema_id: src_schema,
+        name: table_name,
+      },
+      dst_schema,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
+  Ok(())
+}
+
+/// Applies `ALTER SEQUENCE` options and persists the updated counter row.
+pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
+  let parts = node_list_part_li(arena, def.name);
+  let (schema_id, name) =
+    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!(
+          "sequence \"{}\" does not exist",
+          parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
+  let Some(mut entry) = engine
+    .dir
+    .borrow()
+    .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+    .cloned()
+  else {
+    return Ok(());
+  };
+  let mut restart = None;
+  for &action_id in arena.list_slice(def.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    let text = action.span.slice(sql).trim();
+    let lower = text.to_ascii_lowercase();
+    if let Some(value) = parse_alter_i64(text, "increment") {
+      if value == 0 {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "INCREMENT must not be zero",
+        ));
+      }
+      entry.increment_by = value;
+    } else if lower.contains("no minvalue") {
+      entry.min_value = i64::MIN;
+    } else if let Some(value) = parse_alter_i64(text, "minvalue") {
+      entry.min_value = value;
+    } else if lower.contains("no maxvalue") {
+      entry.max_value = i64::MAX;
+    } else if let Some(value) = parse_alter_i64(text, "maxvalue") {
+      entry.max_value = value;
+    } else if lower.contains("restart") {
+      restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
+    }
+  }
+  if let Some(value) = restart {
+    entry.current_val = value;
+    entry.called = false;
+  }
+  // Persist the updated options before mutating in-memory sequence state.
+  catalog_store::persist_sequence_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
+    .await
+    .map_err(store_diag)?;
+  engine
+    .dir
+    .borrow_mut()
+    .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
+  if let Some(value) = restart {
+    let (key, kind) = engine
+      .sequence_auto_key(
+        auth.tenant_id,
+        auth.db_id,
+        schema_id,
+        &name,
+        entry.meta.pg_oid,
+      )
+      .map_err(store_diag)?;
+    engine
+      .auto_id
+      .force_rebase_budget(key, kind, value.saturating_sub(1), budget)
+      .await
+      .map_err(store_diag)?;
+    engine
+      .sequence
+      .borrow_mut()
+      .invalidate_seq(auth.tenant_id, auth.db_id, schema_id, &name);
+  }
+  Ok(())
+}
+
+/// Parses the first integer following `keyword` in one alter action.
+pub(super) fn parse_alter_i64(text: &str, keyword: &str) -> Option<i64> {
+  let lower = text.to_ascii_lowercase();
+  let pos = lower.find(keyword)?;
+  text
+    .get(pos + keyword.len()..)?
+    .split_whitespace()
+    .find_map(|token| {
+      token
+        .trim_matches(|ch: char| ch == ',' || ch == '\'' || ch == ';')
+        .parse::<i64>()
+        .ok()
+    })
+}
+
+pub(super) fn remap_index_for_child(
+  parent: &TableMeta,
+  child: &TableMeta,
+  index: &IndexMeta,
+) -> IndexMeta {
+  let mut out = index.clone();
+  out.key_col_li = index
+    .key_col_li
+    .iter()
+    .copied()
+    .map(|pid| map_parent_col_id(parent, child, pid))
+    .collect();
+  out.include_col_li = index
+    .include_col_li
+    .iter()
+    .copied()
+    .map(|pid| map_parent_col_id(parent, child, pid))
+    .collect();
+  out
+}
+
+pub(super) fn remap_constraint_for_child(
+  parent: &TableMeta,
+  child: &TableMeta,
+  constraint: &ConstraintMeta,
+) -> ConstraintMeta {
+  let mut out = constraint.clone();
+  out.col_li = constraint
+    .col_li
+    .iter()
+    .copied()
+    .map(|pid| map_parent_col_id(parent, child, pid))
+    .collect();
+  out
+}
+
+pub(super) fn map_parent_col_id(parent: &TableMeta, child: &TableMeta, pid: ColId) -> ColId {
+  parent
+    .column(pid)
+    .and_then(|pcol| {
+      child
+        .column_li
+        .iter()
+        .find(|ccol| !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str()))
+        .map(|ccol| ccol.col_id)
+    })
+    .unwrap_or(pid)
+}
+
+pub(super) fn parse_attach_partition(raw: &str) -> Option<(String, String)> {
+  let upper = raw.to_ascii_uppercase();
+  let pos = upper.find("ATTACH PARTITION")?;
+  let after = raw[pos + "ATTACH PARTITION".len()..].trim();
+  let after_upper = after.to_ascii_uppercase();
+  let (child_part, bound_part) = if let Some(fv) = after_upper.find("FOR VALUES") {
+    (&after[..fv], &after[fv + "FOR VALUES".len()..])
+  } else {
+    let def = after_upper.find("DEFAULT")?;
+    (&after[..def], "DEFAULT")
+  };
+  Some((clean_ident(child_part.trim()), bound_part.trim().to_owned()))
+}
