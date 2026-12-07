@@ -113,7 +113,7 @@ impl<'a> Parser<'a> {
       collation,
       opclass,
       dir,
-      nulls: null_order,
+      null_order,
       span: self.span_from(start),
     })))
   }

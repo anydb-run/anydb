@@ -474,7 +474,7 @@ fn write_order_item_at(
       SortDir::Desc => out.push_str(" DESC"),
     }
   }
-  match item.nulls {
+  match item.null_order {
     NullOrder::Default => {}
     NullOrder::First => out.push_str(" NULLS FIRST"),
     NullOrder::Last => out.push_str(" NULLS LAST"),

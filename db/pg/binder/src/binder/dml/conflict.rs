@@ -88,7 +88,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
               if element.dir != SortDir::Default {
                 return Err(Error::OnConflictOrderNotAllowed);
               }
-              if element.nulls != NullOrder::Default {
+              if element.null_order != NullOrder::Default {
                 return Err(Error::OnConflictNullsNotAllowed);
               }
               let (coll, opclass) = index_elem_attr(arena, element);

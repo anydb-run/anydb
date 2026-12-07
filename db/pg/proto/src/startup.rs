@@ -154,7 +154,7 @@ impl<'a> StartupParam<'a> {
 
   /// `options` parameter.
   #[inline]
-  pub fn options(&self) -> Option<&'a str> {
+  pub fn option(&self) -> Option<&'a str> {
     self.get("options")
   }
 

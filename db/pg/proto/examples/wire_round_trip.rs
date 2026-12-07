@@ -1,14 +1,12 @@
 //! Encode startup and query traffic, then decode it through the frame splitter.
 
-use std::error::Error;
-
 use anydb_base::{Datum, SqlType};
 use anydb_pg_proto::{
-  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, FrameDecoder, ProtocolVersion,
+  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, FrameDecoder, ProtocolVersion, Result,
   StartupParamBuilder, encode_array_binary, encode_datum_binary,
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<()> {
   // Startup parameters borrow the builder, so keep it alive while the packet
   // is encoded.
   let mut builder = StartupParamBuilder::new();

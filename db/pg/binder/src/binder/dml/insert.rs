@@ -242,13 +242,13 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           out.push(project.expr);
         }
       }
-      PlanNode::Values(values) => {
-        let col_len = values.col_len as usize;
+      PlanNode::Values(value_node) => {
+        let col_len = value_node.col_len as usize;
         if col_len == 0 || index >= col_len {
           return;
         }
-        let start = values.item_li.start as usize;
-        let end = values.item_li.end as usize;
+        let start = value_node.item_li.start as usize;
+        let end = value_node.item_li.end as usize;
         let mut row_start = start;
         while row_start.saturating_add(index) < end {
           if let Some(&expr) = self.plan.expr_ref_li.get(row_start + index) {

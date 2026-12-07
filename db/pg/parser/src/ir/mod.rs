@@ -304,7 +304,7 @@ fn convert_order(parsed: &Parsed<'_>, item: &OrderByItem<'_>) -> ir::Result<ir::
   Ok(ir::OrderByItem {
     expr: convert_expr(parsed, item.expr)?,
     direction: item.dir,
-    null_order: item.nulls,
+    null_order: item.null_order,
   })
 }
 

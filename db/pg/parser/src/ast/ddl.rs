@@ -460,7 +460,7 @@ pub struct IndexElem {
   /// Sort direction.
   pub dir: SortDir,
   /// Null placement.
-  pub nulls: NullOrder,
+  pub null_order: NullOrder,
   /// Source span.
   pub span: Span,
 }

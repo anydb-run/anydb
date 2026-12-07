@@ -219,8 +219,12 @@ impl<C: CatalogView> Binder<'_, C> {
           self.walk_group_expr(pred, group_col_li)?;
         }
       }
-      PlanNode::Values(values) => {
-        self.walk_group_range(values.item_li.start, values.item_li.end, group_col_li)?;
+      PlanNode::Values(value_node) => {
+        self.walk_group_range(
+          value_node.item_li.start,
+          value_node.item_li.end,
+          group_col_li,
+        )?;
       }
       PlanNode::TableFunc(func) => {
         self.walk_group_range(func.arg_li.start, func.arg_li.end, group_col_li)?;

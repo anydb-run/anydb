@@ -285,7 +285,7 @@ impl<'a> Parser<'a> {
       item_li.push(self.arena.push(Node::OrderBy(OrderByItem {
         expr,
         dir,
-        nulls: null_order,
+        null_order,
         using_op,
         span: self.span_from(start),
       })));
