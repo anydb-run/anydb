@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_net.workspace = true
 anydb_tenant.workspace = true
@@ -29,6 +30,7 @@ anydb_valkey_store.workspace = true
 getrandom = "0.4.3"
 hio = { workspace = true, features = ["tcp", "tls", "sync"] }
 hio_buf.workspace = true
+hio_mesh.workspace = true
 hio_sync.workspace = true
 hipstr.workspace = true
 ihash.workspace = true

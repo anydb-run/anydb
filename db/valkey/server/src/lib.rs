@@ -14,11 +14,17 @@ mod acl_host;
 mod auth;
 mod command;
 mod command_acl;
+mod command_admin;
 mod error;
 mod key_meta;
 mod module;
+mod pubsub;
+mod pubsub_command;
+mod pubsub_hub;
 mod server;
 mod session;
+mod txn;
+mod txn_command;
 mod wire;
 
 pub use acl::{ACL_FLAG_ALLOW, AclPolicy};

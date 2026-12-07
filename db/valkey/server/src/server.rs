@@ -27,7 +27,9 @@ use crate::{
   auth::ValkeyAuth,
   command::SessionControl,
   error::{Error, Result},
+  pubsub_hub::{PubSubHub, PubSubInbox},
   session::{OVERLAY_MAX_BYTE, ValkeySession},
+  txn::WatchStore,
   wire::{MAX_INLINE_LINE, ValkeyIo, ValkeyWire},
 };
 
@@ -146,6 +148,12 @@ pub struct ValkeyServer {
   default_tenant: Option<LocalHipStr<'static>>,
   /// Billing ring shared with the Infra core.
   usage: Option<UsageSender>,
+  /// Per-core pub/sub subscriber registry.
+  pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
+  /// Cross-core publish inbox of this worker core.
+  pub(crate) mesh_in: Rc<PubSubInbox>,
+  /// Watched-key snapshot stamps.
+  pub(crate) watch: Rc<RefCell<WatchStore>>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Next wire connection identifier.
@@ -195,6 +203,9 @@ impl ValkeyServer {
       tls: None,
       default_tenant: None,
       usage: None,
+      pubsub: Rc::new(RefCell::new(PubSubHub::new())),
+      mesh_in: Rc::new(PubSubInbox::new()),
+      watch: Rc::new(RefCell::new(WatchStore::new())),
       node_id: 0,
       conn_id: Cell::new(0),
     }

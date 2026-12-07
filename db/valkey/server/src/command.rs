@@ -4,15 +4,20 @@
 //! `PING`, `ACL`, `CLIENT`, `COMMAND`, `INFO`) are served here. Every other
 //! command passes through the compiled [`AclPolicy`] first, so a key-pattern or
 //! command-category denial yields `-NOPERM` before the storage wave sees it.
+//!
+//! This layer also owns the transaction gate: `MULTI` queues commands,
+//! `EXEC` replays them, and a subscribed RESP2 session is restricted to the
+//! pub/sub and connection commands the dialect allows.
 
-use core::{str::from_utf8, time::Duration};
-use std::time::Instant;
+use core::{result::Result as CoreResult, str::from_utf8};
+use std::time::{Duration, Instant};
 
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CommandArg, CoreCmd, HelloArg, InfoArg, SubArg, put_array_len,
+  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, put_array_len,
   put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
+  put_push_len,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -20,19 +25,21 @@ use hipstr::LocalHipStr;
 
 use crate::{
   acl::AclPolicy,
-  acl_category::{COMMAND_TABLE, CommandCategory, command_category_li},
+  acl_category::{CommandCategory, command_category_li},
   auth::{constant_time_eq, sha256},
   command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
+  command_admin::set_client_name,
   error::Result,
   key_meta::keys_allowed,
+  pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   server::ValkeyServer,
-  session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
+  session::ValkeySession,
 };
 
 /// Bound on one `AUTH` lookup.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Server version reported by `HELLO` and `INFO`.
-const SERVER_VERSION: &str = "9.0.0";
+pub(crate) const SERVER_VERSION: &str = "9.0.0";
 
 /// How the active session loop continues after one command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +48,16 @@ pub enum SessionControl {
   Continue,
   /// Close the connection after the reply is written.
   Close,
+}
+
+/// One parsed command handed to the shared dispatch path.
+pub(crate) struct Parsed<'a> {
+  /// Command name.
+  pub(crate) name: &'a [u8],
+  /// Core command parse result.
+  pub(crate) core: CoreResult<CoreCmd<'a>, ProtoError>,
+  /// Argument list.
+  pub(crate) list: &'a CmdArgList<'a>,
 }
 
 /// One login attempt parsed from `AUTH` or `HELLO`.
@@ -72,6 +89,11 @@ impl ValkeyServer {
       .map(|raw| CmdArg::Borrowed(raw.as_slice()))
       .collect();
     let list = CmdArgList::from_arg_li(cmd_arg_li);
+    session.pubsub.attach(&self.pubsub, session.client_id);
+    session.txn.attach_store(&self.watch);
+    self.pump_mesh();
+    let version = session.version;
+    session.pubsub.drain(version, out)?;
     let Some(name) = list.name() else {
       return Ok(SessionControl::Continue);
     };
@@ -80,11 +102,221 @@ impl ValkeyServer {
       return Ok(SessionControl::Close);
     }
     let core = list.parse_core();
-    let sub = match core.as_ref() {
-      Ok(CoreCmd::Acl(arg)) | Ok(CoreCmd::Client(arg)) => Some(arg.sub),
-      Ok(CoreCmd::Command(arg)) => arg.sub,
-      _ => None,
+    let sub = sub_of(name, core.as_ref().ok(), &list);
+    match access(session, name, sub, core.as_ref().ok()) {
+      Access::Allow => {}
+      Access::NoAuth => {
+        put_noauth(out)?;
+        return Ok(SessionControl::Continue);
+      }
+      Access::NoPerm => {
+        if session.in_multi {
+          session.txn.dirty = true;
+        }
+        put_noperm_reply(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+    }
+    if version == RespVersion::Resp2 && session.subscribed && !is_allowed_in_subscribed_mode(name) {
+      put_subscribed_error(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    if session.in_multi {
+      let parsed = Parsed {
+        name,
+        core,
+        list: &list,
+      };
+      return self
+        .execute_in_multi(session, parsed, arg_li, out, abort)
+        .await;
+    }
+    if name.eq_ignore_ascii_case(b"MULTI") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      session.in_multi = true;
+      session.txn.dirty = false;
+      put_ok(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"EXEC") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+      } else {
+        put_err_msg(out, b"EXEC without MULTI")?;
+      }
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"DISCARD") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+      } else {
+        put_err_msg(out, b"DISCARD without MULTI")?;
+      }
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"WATCH") {
+      return self.cmd_watch(session, &list, out);
+    }
+    if name.eq_ignore_ascii_case(b"UNWATCH") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      session.txn.release_watch();
+      put_ok(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"RESET") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      return self.cmd_reset(session, out);
+    }
+    let started = Instant::now();
+    let parsed = Parsed {
+      name,
+      core,
+      list: &list,
     };
+    let control = self.dispatch_command(session, parsed, out, abort).await?;
+    let category_li = command_category_li(name);
+    let read_op = u64::from(category_li.contains(&CommandCategory::Read));
+    let write_op = u64::from(
+      category_li.contains(&CommandCategory::Write)
+        || category_li.contains(&CommandCategory::Dangerous),
+    );
+    let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    session.add_usage(0, read_op, write_op, cpu_us);
+    let version = session.version;
+    session.pubsub.drain(version, out)?;
+    Ok(control)
+  }
+
+  /// Handles one command received while `MULTI` is open.
+  async fn execute_in_multi(
+    &self,
+    session: &mut ValkeySession,
+    parsed: Parsed<'_>,
+    arg_li: &[Vec<u8>],
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+  ) -> Result<SessionControl> {
+    let name = parsed.name;
+    if name.eq_ignore_ascii_case(b"EXEC") {
+      if parsed.list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      return self.cmd_exec(session, out, abort).await;
+    }
+    if name.eq_ignore_ascii_case(b"DISCARD") {
+      if parsed.list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      return self.cmd_discard(session, out);
+    }
+    if name.eq_ignore_ascii_case(b"MULTI") {
+      put_err_msg(out, b"MULTI calls can not be nested")?;
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"WATCH") {
+      put_err_msg(out, b"WATCH inside MULTI is not allowed")?;
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"RESET") {
+      return self.cmd_reset(session, out);
+    }
+    self.cmd_queue(session, parsed, arg_li, out)
+  }
+
+  /// Serves one command that passed the authentication, dialect and
+  /// transaction gates.
+  pub(crate) async fn dispatch_command(
+    &self,
+    session: &mut ValkeySession,
+    parsed: Parsed<'_>,
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+  ) -> Result<SessionControl> {
+    let Parsed { name, core, list } = parsed;
+    if is_pubsub_command(name) {
+      return self.cmd_pubsub(session, name, list, out);
+    }
+    if name.eq_ignore_ascii_case(b"UNWATCH") {
+      session.txn.release_watch();
+      put_ok(out)?;
+      return Ok(SessionControl::Continue);
+    }
+    if name.eq_ignore_ascii_case(b"ECHO") {
+      match list.rest() {
+        [msg] => put_bulk(out, Some(msg.as_bytes()))?,
+        _ => put_arity_error(out, name)?,
+      }
+      return Ok(SessionControl::Continue);
+    }
+    let control = match core {
+      Ok(CoreCmd::Hello(arg)) => self.cmd_hello(session, arg, out, abort).await?,
+      Ok(CoreCmd::Ping(arg)) => {
+        if session.subscribed {
+          put_push_len(out, session.version, 2)?;
+          put_bulk(out, Some(b"pong"))?;
+          put_bulk(out, Some(arg.msg.unwrap_or(&[])))?;
+        } else {
+          match arg.msg {
+            Some(msg) => put_bulk(out, Some(msg))?,
+            None => put_pong(out)?,
+          }
+        }
+        SessionControl::Continue
+      }
+      Ok(CoreCmd::Auth(arg)) => self.cmd_auth(session, arg, out, abort).await?,
+      Ok(CoreCmd::Select(arg)) => {
+        session.select(arg.db);
+        session.in_multi = false;
+        session.txn.clear();
+        put_ok(out)?;
+        SessionControl::Continue
+      }
+      Ok(CoreCmd::Acl(arg)) => self.cmd_acl(session, arg, out)?,
+      Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
+      Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
+      Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
+      Ok(CoreCmd::Other) => self.cmd_other(session, name, list, out)?,
+      Err(err) => {
+        put_parse_error(out, name, &err)?;
+        SessionControl::Continue
+      }
+    };
+    Ok(control)
+  }
+
+  /// Replays one queued command without re-entering the transaction gate.
+  ///
+  /// # Errors
+  ///
+  /// Returns a fatal transport or reply-encoding failure.
+  pub(crate) async fn dispatch_owned(
+    &self,
+    session: &mut ValkeySession,
+    owned: &[Vec<u8>],
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+  ) -> Result<SessionControl> {
+    let cmd_arg_li: Vec<CmdArg<'_>> = owned
+      .iter()
+      .map(|raw| CmdArg::Borrowed(raw.as_slice()))
+      .collect();
+    let list = CmdArgList::from_arg_li(cmd_arg_li);
+    let Some(name) = list.name() else {
+      return Ok(SessionControl::Continue);
+    };
+    let core = list.parse_core();
+    let sub = sub_of(name, core.as_ref().ok(), &list);
     match access(session, name, sub, core.as_ref().ok()) {
       Access::Allow => {}
       Access::NoAuth => {
@@ -96,48 +328,12 @@ impl ValkeyServer {
         return Ok(SessionControl::Continue);
       }
     }
-    if name.eq_ignore_ascii_case(b"ECHO") {
-      match list.rest() {
-        [msg] => put_bulk(out, Some(msg.as_bytes()))?,
-        _ => put_err_msg(out, b"wrong number of arguments")?,
-      }
-      return Ok(SessionControl::Continue);
-    }
-    let started = Instant::now();
-    let control = match core {
-      Ok(CoreCmd::Hello(arg)) => self.cmd_hello(session, arg, out, abort).await?,
-      Ok(CoreCmd::Ping(arg)) => {
-        match arg.msg {
-          Some(msg) => put_bulk(out, Some(msg))?,
-          None => put_pong(out)?,
-        }
-        SessionControl::Continue
-      }
-      Ok(CoreCmd::Auth(arg)) => self.cmd_auth(session, arg, out, abort).await?,
-      Ok(CoreCmd::Select(arg)) => {
-        session.select(arg.db);
-        put_ok(out)?;
-        SessionControl::Continue
-      }
-      Ok(CoreCmd::Acl(arg)) => self.cmd_acl(session, arg, out)?,
-      Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
-      Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
-      Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
-      Ok(CoreCmd::Other) => self.cmd_other(session, name, &list, out)?,
-      Err(err) => {
-        put_parse_error(out, name, &err)?;
-        SessionControl::Continue
-      }
+    let parsed = Parsed {
+      name,
+      core,
+      list: &list,
     };
-    let category_li = command_category_li(name);
-    let read_op = u64::from(category_li.contains(&CommandCategory::Read));
-    let write_op = u64::from(
-      category_li.contains(&CommandCategory::Write)
-        || category_li.contains(&CommandCategory::Dangerous),
-    );
-    let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    session.add_usage(0, read_op, write_op, cpu_us);
-    Ok(control)
+    self.dispatch_command(session, parsed, out, abort).await
   }
 
   /// Serves `HELLO [2|3] [AUTH user pass] [SETNAME name]`.
@@ -292,220 +488,6 @@ impl ValkeyServer {
     Ok(true)
   }
 
-  /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
-  fn cmd_acl(
-    &self,
-    session: &mut ValkeySession,
-    arg: SubArg<'_>,
-    out: &mut LocalBufMut,
-  ) -> Result<SessionControl> {
-    let Some(identity) = session.identity.as_ref() else {
-      put_noauth(out)?;
-      return Ok(SessionControl::Continue);
-    };
-    let tenant_name = identity.tenant_name.as_str();
-    if arg.sub.eq_ignore_ascii_case(b"WHOAMI") {
-      put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
-    } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
-      let record_li = self.auth().user_li(tenant_name);
-      put_array_len(out, Some(record_li.len()))?;
-      for record in record_li {
-        let line = record.policy.render(record.name.as_str(), record.enabled);
-        put_bulk(out, Some(line.as_bytes()))?;
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"CAT") {
-      match arg.arg_li.first() {
-        Some(category_arg) => {
-          let Some(category) = CommandCategory::from_name(category_arg.as_bytes()) else {
-            put_err_msg(out, b"unknown command category")?;
-            return Ok(SessionControl::Continue);
-          };
-          let command_li = category.command_li();
-          put_array_len(out, Some(command_li.len()))?;
-          for command in command_li {
-            put_bulk(out, Some(command.as_bytes()))?;
-          }
-        }
-        None => {
-          put_array_len(out, Some(CommandCategory::ALL.len()))?;
-          for category in CommandCategory::ALL {
-            put_bulk(out, Some(category.name().as_bytes()))?;
-          }
-        }
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"SETUSER") {
-      let Some(name) = arg.arg_li.first() else {
-        put_err_msg(out, b"wrong number of arguments")?;
-        return Ok(SessionControl::Continue);
-      };
-      let Some(name) = protocol_text(name.as_bytes(), CLIENT_NAME_MAX_BYTE) else {
-        put_err_msg(out, b"invalid user name")?;
-        return Ok(SessionControl::Continue);
-      };
-      let clause_li: Vec<Vec<u8>> = arg
-        .arg_li
-        .iter()
-        .skip(1)
-        .map(|clause| clause.as_bytes().to_vec())
-        .collect();
-      if let Err(err) = self.auth().set_user(tenant_name, name, &clause_li) {
-        put_err_msg(out, err.to_string().as_bytes())?;
-      } else {
-        let is_self = session
-          .identity
-          .as_ref()
-          .is_some_and(|identity| identity.role_name.as_str() == name);
-        if is_self && let Some(record) = self.auth().user(tenant_name, name) {
-          session.policy = record.policy;
-        }
-        put_ok(out)?;
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"DELUSER") {
-      let mut removed = 0_u64;
-      for name in arg.arg_li {
-        if let Ok(name) = from_utf8(name.as_bytes())
-          && self.auth().del_user(tenant_name, name)
-        {
-          removed = removed.saturating_add(1);
-        }
-      }
-      put_integer(out, clamp_i64(removed))?;
-    } else {
-      put_err_msg(out, b"unknown ACL subcommand")?;
-    }
-    Ok(SessionControl::Continue)
-  }
-
-  /// Serves `CLIENT SETNAME|GETNAME|ID|LIST|KILL`.
-  fn cmd_client(
-    &self,
-    session: &mut ValkeySession,
-    arg: SubArg<'_>,
-    out: &mut LocalBufMut,
-  ) -> Result<SessionControl> {
-    if arg.sub.eq_ignore_ascii_case(b"SETNAME") {
-      let Some(name) = arg.arg_li.first() else {
-        put_err_msg(out, b"wrong number of arguments")?;
-        return Ok(SessionControl::Continue);
-      };
-      if set_client_name(session, name.as_bytes()) {
-        put_ok(out)?;
-      } else {
-        put_err_msg(out, b"invalid client name")?;
-      }
-    } else if arg.sub.eq_ignore_ascii_case(b"GETNAME") {
-      put_bulk(
-        out,
-        session
-          .client_name
-          .as_ref()
-          .map(|name| name.as_str().as_bytes()),
-      )?;
-    } else if arg.sub.eq_ignore_ascii_case(b"ID") {
-      put_integer(out, clamp_i64(session.client_id))?;
-    } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
-      let line = client_line(session);
-      put_bulk(out, Some(line.as_bytes()))?;
-    } else if arg.sub.eq_ignore_ascii_case(b"KILL") {
-      let Some(id) = client_kill_id(arg.arg_li) else {
-        put_err_msg(out, b"syntax error")?;
-        return Ok(SessionControl::Continue);
-      };
-      if id == session.client_id {
-        put_integer(out, 1)?;
-        return Ok(SessionControl::Close);
-      }
-      put_integer(out, 0)?;
-    } else {
-      put_err_msg(out, b"unknown CLIENT subcommand")?;
-    }
-    Ok(SessionControl::Continue)
-  }
-
-  /// Serves `COMMAND [DOCS|INFO|COUNT]`.
-  fn cmd_command(
-    &self,
-    session: &ValkeySession,
-    arg: CommandArg<'_>,
-    out: &mut LocalBufMut,
-  ) -> Result<SessionControl> {
-    match arg.sub {
-      Some(sub) if sub.eq_ignore_ascii_case(b"COUNT") => {
-        put_integer(out, clamp_i64(COMMAND_TABLE.len() as u64))?;
-      }
-      Some(sub) if sub.eq_ignore_ascii_case(b"DOCS") => {
-        let name_li: Vec<&[u8]> = arg.arg_li.iter().map(CmdArg::as_bytes).collect();
-        put_map_len(out, session.version, Some(name_li.len()))?;
-        for name in name_li {
-          put_bulk(out, Some(name))?;
-          put_map_len(out, session.version, Some(2))?;
-          put_str(out, "summary")?;
-          put_bulk(out, Some(b"anydb valkey command"))?;
-          put_str(out, "since")?;
-          put_str(out, SERVER_VERSION)?;
-        }
-      }
-      Some(sub) if sub.eq_ignore_ascii_case(b"INFO") => {
-        let name_li: Vec<&[u8]> = arg.arg_li.iter().map(CmdArg::as_bytes).collect();
-        let entry_li: Vec<(&str, &[CommandCategory])> = if name_li.is_empty() {
-          COMMAND_TABLE.to_vec()
-        } else {
-          COMMAND_TABLE
-            .iter()
-            .copied()
-            .filter(|(name, _)| {
-              name_li
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(name.as_bytes()))
-            })
-            .collect()
-        };
-        put_array_len(out, Some(entry_li.len()))?;
-        for (name, _) in entry_li {
-          put_command_entry(out, name)?;
-        }
-      }
-      Some(_) => {
-        put_array_len(out, Some(0))?;
-      }
-      None => {
-        put_array_len(out, Some(COMMAND_TABLE.len()))?;
-        for (name, _) in COMMAND_TABLE {
-          put_command_entry(out, name)?;
-        }
-      }
-    }
-    Ok(SessionControl::Continue)
-  }
-
-  /// Serves `INFO [section ...]`.
-  fn cmd_info(
-    &self,
-    session: &ValkeySession,
-    _arg: InfoArg<'_>,
-    out: &mut LocalBufMut,
-  ) -> Result<SessionControl> {
-    let name = session
-      .identity
-      .as_ref()
-      .map_or("default", |identity| identity.role_name.as_str());
-    let resp = session.version.hello_ver();
-    let text = format!(
-      "# Server\r\nredis_version:{SERVER_VERSION}\r\nvalkey_version:{SERVER_VERSION}\r\nresp:{resp}\r\n\
-       # Clients\r\nconnected_clients:1\r\nblocked_clients:0\r\n\
-       # Memory\r\nused_memory:0\r\n\
-       # Persistence\r\nloading:0\r\n\
-       # Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:1\r\n\
-       # Replication\r\nrole:master\r\nconnected_slaves:0\r\n\
-       # CPU\r\nused_cpu_sys:0.0\r\nused_cpu_user:0.0\r\n\
-       # Keyspace\r\ndb{}:keys=0,expires=0,avg_ttl=0\r\n\
-       # Users\r\nuser:{name}\r\n",
-      session.db_id.get()
-    );
-    put_bulk(out, Some(text.as_bytes()))?;
-    Ok(SessionControl::Continue)
-  }
-
   /// Serves every command outside the core connection and introspection set.
   fn cmd_other(
     &self,
@@ -523,8 +505,28 @@ impl ValkeyServer {
   }
 }
 
+/// Subcommand used by the ACL rule of one invocation.
+fn sub_of<'a>(
+  name: &[u8],
+  core: Option<&CoreCmd<'a>>,
+  list: &'a CmdArgList<'a>,
+) -> Option<&'a [u8]> {
+  match core {
+    Some(CoreCmd::Acl(arg)) | Some(CoreCmd::Client(arg)) => Some(arg.sub),
+    Some(CoreCmd::Command(arg)) => arg.sub,
+    _ if name.eq_ignore_ascii_case(b"PUBSUB") => list.rest().first().map(CmdArg::as_bytes),
+    _ => None,
+  }
+}
+
+/// Writes the wrong-arity error of one command.
+pub(crate) fn put_arity_error(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
+  put_parse_error(out, name, &ProtoError::Arity)?;
+  Ok(())
+}
+
 /// Writes one bulk string from a static string.
-fn put_str(out: &mut LocalBufMut, raw: &str) -> Result<()> {
+pub(crate) fn put_str(out: &mut LocalBufMut, raw: &str) -> Result<()> {
   put_bulk(out, Some(raw.as_bytes()))?;
   Ok(())
 }
@@ -539,81 +541,6 @@ fn put_wrongpass(out: &mut LocalBufMut) -> Result<()> {
   Ok(())
 }
 
-/// Writes one `COMMAND` catalogue entry.
-fn put_command_entry(out: &mut LocalBufMut, name: &str) -> Result<()> {
-  put_array_len(out, Some(6))?;
-  put_bulk(out, Some(name.as_bytes()))?;
-  put_integer(out, -1)?;
-  put_array_len(out, Some(0))?;
-  put_integer(out, 0)?;
-  put_integer(out, 0)?;
-  put_integer(out, 0)?;
-  Ok(())
-}
-
-/// Stores one validated client name.
-fn set_client_name(session: &mut ValkeySession, raw: &[u8]) -> bool {
-  let Some(name) = protocol_text(raw, CLIENT_NAME_MAX_BYTE) else {
-    return false;
-  };
-  session.client_name = Some(LocalHipStr::from(name.to_owned()));
-  true
-}
-
-/// Renders the `CLIENT LIST` line of one session.
-fn client_line(session: &ValkeySession) -> String {
-  let name = session.client_name.as_ref().map_or("", LocalHipStr::as_str);
-  let identity = session
-    .identity
-    .as_ref()
-    .map_or("default", |identity| identity.role_name.as_str());
-  format!(
-    "id={} name={} user={} db={} resp={} flags=N",
-    session.client_id,
-    name,
-    identity,
-    session.db_id.get(),
-    session.version.hello_ver()
-  )
-}
-
-/// Parses the identifier of one `CLIENT KILL` invocation.
-fn client_kill_id(arg_li: &[CmdArg<'_>]) -> Option<u64> {
-  match arg_li {
-    [id] => parse_u64(id.as_bytes()),
-    [filter, id] if filter.as_bytes().eq_ignore_ascii_case(b"ID") => parse_u64(id.as_bytes()),
-    _ => None,
-  }
-}
-
-/// Parses a strict decimal `u64`.
-fn parse_u64(raw: &[u8]) -> Option<u64> {
-  if raw.is_empty() {
-    return None;
-  }
-  let mut value = 0_u64;
-  for byte in raw {
-    if !byte.is_ascii_digit() {
-      return None;
-    }
-    value = value
-      .checked_mul(10)
-      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))?;
-  }
-  Some(value)
-}
-
-/// Validates one printable protocol token.
-fn protocol_text(raw: &[u8], max: usize) -> Option<&str> {
-  if raw.is_empty() || raw.len() > max {
-    return None;
-  }
-  if raw.iter().any(|byte| *byte < 0x21 || *byte > 0x7e) {
-    return None;
-  }
-  from_utf8(raw).ok()
-}
-
 /// Verifies one password against the stored Valkey verifier.
 fn verify_credential(credential: &AuthCredential, password: &[u8]) -> bool {
   match credential {
@@ -624,6 +551,6 @@ fn verify_credential(credential: &AuthCredential, password: &[u8]) -> bool {
 }
 
 /// Clamps one unsigned counter into the RESP integer range.
-fn clamp_i64(raw: u64) -> i64 {
+pub(crate) fn clamp_i64(raw: u64) -> i64 {
   i64::try_from(raw).unwrap_or(i64::MAX)
 }

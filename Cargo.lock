@@ -1277,6 +1277,7 @@ name = "anydb_valkey_server"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_cdc",
  "anydb_engine_spi",
  "anydb_net",
  "anydb_tenant",
@@ -1291,6 +1292,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hio",
  "hio_buf",
+ "hio_mesh",
  "hio_sync",
  "hipstr",
  "ihash",

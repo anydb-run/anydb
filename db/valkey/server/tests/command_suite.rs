@@ -249,3 +249,13 @@ fn unknown_command_and_malformed_core_command() {
   let (out, _) = run(&server, &mut session, &["AUTH"]);
   assert!(text(&out).starts_with("-ERR"));
 }
+
+#[test]
+fn echo_round_trips_and_rejects_extra_arguments() {
+  let server = ValkeyServer::default();
+  let mut session = open_session();
+  let (out, _) = run(&server, &mut session, &["ECHO", "hi"]);
+  assert_eq!(out, b"$2\r\nhi\r\n");
+  let (out, _) = run(&server, &mut session, &["ECHO"]);
+  assert!(text(&out).starts_with("-ERR"));
+}

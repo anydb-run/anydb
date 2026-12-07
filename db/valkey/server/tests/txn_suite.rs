@@ -1,0 +1,246 @@
+//! Optimistic `WATCH`/`MULTI`/`EXEC`, dirty aborts and dehydration safety.
+
+mod support;
+
+use anydb_base::Tso;
+use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
+use anydb_engine_spi::IdleSessionSpi;
+use anydb_valkey_proto::RespVersion;
+use anydb_valkey_server::{SessionControl, ValkeyIdle, ValkeyServer, ValkeySession};
+use hio_buf::LocalBufMut;
+use hio_sync::AbortSource;
+use support::{block_on, snapshot::auth};
+
+fn session(id: u64) -> ValkeySession {
+  ValkeySession::new(RespVersion::Resp2, id, [2; 16], 0)
+}
+
+fn run(
+  server: &ValkeyServer,
+  session: &mut ValkeySession,
+  arg_li: &[&str],
+) -> (Vec<u8>, SessionControl) {
+  let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+  let source = AbortSource::new();
+  let mut out = LocalBufMut::new();
+  let control =
+    block_on(server.execute(session, &owned, &mut out, &source.token())).expect("execute");
+  (out.as_slice().to_vec(), control)
+}
+
+fn text(raw: &[u8]) -> String {
+  String::from_utf8_lossy(raw).into_owned()
+}
+
+fn key_event(key: &[u8]) -> WatchEvent {
+  WatchEvent {
+    payload: WatchPayload::Key(key.to_vec()),
+    resolved_ts: Tso::ZERO,
+    kind: WatchKind::Generic,
+  }
+}
+
+#[test]
+fn multi_exec_commits_queued_commands() {
+  let server = ValkeyServer::default();
+  let mut session = session(21);
+  assert_eq!(run(&server, &mut session, &["MULTI"]).0, b"+OK\r\n");
+  assert_eq!(run(&server, &mut session, &["PING"]).0, b"+QUEUED\r\n");
+  let (out, control) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+PONG\r\n");
+  assert_eq!(control, SessionControl::Continue);
+  assert!(!session.in_multi);
+}
+
+#[test]
+fn unknown_command_marks_the_transaction_dirty() {
+  let server = ValkeyServer::default();
+  let mut session = session(22);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["NOSUCHCOMMAND"]);
+  assert!(text(&out).starts_with("-ERR"));
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(
+    out,
+    b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+  );
+}
+
+#[test]
+fn arity_error_marks_the_transaction_dirty() {
+  let server = ValkeyServer::default();
+  let mut session = session(23);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["GET"]);
+  assert!(text(&out).contains("wrong number of arguments"));
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert!(text(&out).starts_with("-EXECABORT"));
+}
+
+#[test]
+fn watched_conflict_aborts_exec_with_a_null_array() {
+  let server = ValkeyServer::default();
+  let mut session = session(24);
+  assert_eq!(run(&server, &mut session, &["WATCH", "k"]).0, b"+OK\r\n");
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  server.mark_key_changed(0, 0, b"k");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*-1\r\n");
+  assert!(!session.txn.has_watch());
+  assert_eq!(server.watch_version(0, 0, b"k"), 0);
+}
+
+#[test]
+fn watched_conflict_aborts_exec_with_resp3_null() {
+  let server = ValkeyServer::default();
+  let mut session = session(25);
+  run(&server, &mut session, &["HELLO", "3"]);
+  run(&server, &mut session, &["WATCH", "k"]);
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  server.mark_key_changed(0, 0, b"k");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"_\r\n");
+}
+
+#[test]
+fn cdc_event_aborts_a_watched_transaction() {
+  let server = ValkeyServer::default();
+  let mut session = session(26);
+  run(&server, &mut session, &["WATCH", "k"]);
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  server.on_watch_event(&key_event(b"k"));
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*-1\r\n");
+}
+
+#[test]
+fn watch_inside_multi_is_rejected_without_aborting() {
+  let server = ValkeyServer::default();
+  let mut session = session(27);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["WATCH", "k"]);
+  assert_eq!(out, b"-ERR WATCH inside MULTI is not allowed\r\n");
+  run(&server, &mut session, &["PING"]);
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+PONG\r\n");
+}
+
+#[test]
+fn nested_multi_is_rejected() {
+  let server = ValkeyServer::default();
+  let mut session = session(28);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["MULTI"]);
+  assert_eq!(out, b"-ERR MULTI calls can not be nested\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*0\r\n");
+}
+
+#[test]
+fn discard_drops_the_queue_and_the_watch_set() {
+  let server = ValkeyServer::default();
+  let mut session = session(29);
+  run(&server, &mut session, &["WATCH", "k"]);
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  assert_eq!(run(&server, &mut session, &["DISCARD"]).0, b"+OK\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"-ERR EXEC without MULTI\r\n");
+  server.mark_key_changed(0, 0, b"k");
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+PONG\r\n");
+}
+
+#[test]
+fn unwatch_clears_every_watched_key() {
+  let server = ValkeyServer::default();
+  let mut session = session(30);
+  run(&server, &mut session, &["WATCH", "k"]);
+  assert_eq!(run(&server, &mut session, &["UNWATCH"]).0, b"+OK\r\n");
+  server.mark_key_changed(0, 0, b"k");
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+PONG\r\n");
+}
+
+#[test]
+fn queued_unwatch_replays_as_ok() {
+  let server = ValkeyServer::default();
+  let mut session = session(34);
+  run(&server, &mut session, &["MULTI"]);
+  assert_eq!(run(&server, &mut session, &["UNWATCH"]).0, b"+QUEUED\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+OK\r\n");
+}
+
+#[test]
+fn acl_denied_queued_command_marks_the_transaction_dirty() {
+  let server = ValkeyServer::with_auth(auth(&["-get"]));
+  let mut session = session(35);
+  run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["GET", "k"]);
+  assert!(text(&out).starts_with("-NOPERM"));
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert!(text(&out).starts_with("-EXECABORT"));
+}
+
+#[test]
+fn select_clears_the_transaction_and_watch_state() {
+  let server = ValkeyServer::default();
+  let mut session = session(31);
+  run(&server, &mut session, &["WATCH", "k"]);
+  run(&server, &mut session, &["SELECT", "1"]);
+  server.mark_key_changed(0, 0, b"k");
+  run(&server, &mut session, &["MULTI"]);
+  run(&server, &mut session, &["PING"]);
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert_eq!(out, b"*1\r\n+PONG\r\n");
+}
+
+#[test]
+fn open_transaction_and_watch_block_dehydration() {
+  let server = ValkeyServer::default();
+  let mut watcher = session(32);
+  assert!(watcher.is_clean_idle());
+  run(&server, &mut watcher, &["WATCH", "k"]);
+  assert!(!watcher.is_clean_idle());
+  let idle = ValkeyIdle::new(Box::new(watcher), None, true);
+  assert!(!idle.can_dehydrate());
+  let mut multi = session(33);
+  multi.in_multi = true;
+  let idle = ValkeyIdle::new(Box::new(multi), None, true);
+  assert!(!idle.can_dehydrate());
+}
+
+#[test]
+fn subscription_commands_are_rejected_inside_multi() {
+  let server = ValkeyServer::default();
+  let mut session = session(36);
+  run(&server, &mut session, &["MULTI"]);
+  let (out, _) = run(&server, &mut session, &["SUBSCRIBE", "a", "b"]);
+  assert_eq!(out, b"-ERR SUBSCRIBE is not allowed in transactions\r\n");
+  let (out, _) = run(&server, &mut session, &["EXEC"]);
+  assert!(text(&out).starts_with("-EXECABORT"));
+}
+
+#[test]
+fn reset_restores_the_initial_dialect_and_database() {
+  let server = ValkeyServer::default();
+  let mut session = session(37);
+  run(&server, &mut session, &["HELLO", "3"]);
+  run(&server, &mut session, &["SELECT", "2"]);
+  run(&server, &mut session, &["CLIENT", "SETNAME", "worker"]);
+  assert_eq!(run(&server, &mut session, &["RESET"]).0, b"+RESET\r\n");
+  assert_eq!(session.version, RespVersion::Resp2);
+  assert_eq!(session.db_id.get(), 0);
+  assert!(session.client_name.is_none());
+  let (out, _) = run(&server, &mut session, &["PING"]);
+  assert_eq!(out, b"+PONG\r\n");
+}

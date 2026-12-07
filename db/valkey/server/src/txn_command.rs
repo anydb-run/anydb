@@ -1,0 +1,252 @@
+//! `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` and the queue gate.
+//!
+//! A command received inside `MULTI` is validated first: a malformed or denied
+//! command marks the transaction dirty and `EXEC` then answers `-EXECABORT`.
+//! `EXEC` compares every watched snapshot stamp before replaying the queue, so
+//! a key changed by another session, another core or a CDC event aborts the
+//! commit with the dialect's null array.
+
+use core::mem::take;
+
+use anydb_base::TenantId;
+use anydb_valkey_proto::{
+  CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
+  put_ok, put_queued, put_simple,
+};
+use hio_buf::LocalBufMut;
+use hio_sync::AbortToken;
+
+use crate::{
+  acl_category::{CommandCategory, command_category_li},
+  command::{Parsed, SessionControl},
+  command_acl::{put_noperm_reply, put_parse_error, sanitize_reply_text},
+  error::Result,
+  key_meta::keys_allowed,
+  pubsub_command::channel_allowed,
+  server::ValkeyServer,
+  session::ValkeySession,
+};
+
+impl ValkeyServer {
+  /// Rejects or queues one command received inside `MULTI`.
+  pub(crate) fn cmd_queue(
+    &self,
+    session: &mut ValkeySession,
+    parsed: Parsed<'_>,
+    arg_li: &[Vec<u8>],
+    out: &mut LocalBufMut,
+  ) -> Result<SessionControl> {
+    let Parsed { name, core, list } = parsed;
+    if let Err(err) = core {
+      session.txn.dirty = true;
+      put_parse_error(out, name, &err)?;
+      return Ok(SessionControl::Continue);
+    }
+    if command_category_li(name).is_empty() {
+      session.txn.dirty = true;
+      put_err_msg(out, b"unknown command")?;
+      return Ok(SessionControl::Continue);
+    }
+    if is_no_multi(name) {
+      session.txn.dirty = true;
+      put_no_multi_error(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    if !arity_ok(name, list.len()) {
+      session.txn.dirty = true;
+      put_parse_error(out, name, &ProtoError::Arity)?;
+      return Ok(SessionControl::Continue);
+    }
+    if !keys_allowed(&session.policy, name, list.arg_li())
+      || !pubsub_channel_allowed(session, name, list)
+    {
+      session.txn.dirty = true;
+      put_noperm_reply(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    session.txn.queue_li.push(arg_li.to_vec());
+    put_queued(out)?;
+    Ok(SessionControl::Continue)
+  }
+
+  /// Serves `EXEC` and replays the queued commands as one array.
+  pub(crate) async fn cmd_exec(
+    &self,
+    session: &mut ValkeySession,
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+  ) -> Result<SessionControl> {
+    let dirty = session.txn.dirty;
+    let queue_li = take(&mut session.txn.queue_li);
+    session.in_multi = false;
+    if dirty {
+      session.txn.clear();
+      put_err_code(
+        out,
+        b"EXECABORT",
+        b"Transaction discarded because of previous errors.",
+      )?;
+      return Ok(SessionControl::Continue);
+    }
+    if self.watch.borrow().changed(&session.txn.watch_li) {
+      session.txn.clear();
+      match session.version {
+        RespVersion::Resp2 => put_array_len(out, None)?,
+        RespVersion::Resp3 => put_null(out, RespVersion::Resp3)?,
+      }
+      return Ok(SessionControl::Continue);
+    }
+    session.txn.clear();
+    put_array_len(out, Some(queue_li.len()))?;
+    let mut close = false;
+    for owned in &queue_li {
+      if self.dispatch_owned(session, owned, out, abort).await? == SessionControl::Close {
+        close = true;
+      }
+    }
+    Ok(if close {
+      SessionControl::Close
+    } else {
+      SessionControl::Continue
+    })
+  }
+
+  /// Serves `DISCARD`.
+  pub(crate) fn cmd_discard(
+    &self,
+    session: &mut ValkeySession,
+    out: &mut LocalBufMut,
+  ) -> Result<SessionControl> {
+    if !session.in_multi {
+      put_err_msg(out, b"DISCARD without MULTI")?;
+      return Ok(SessionControl::Continue);
+    }
+    session.in_multi = false;
+    session.txn.clear();
+    put_ok(out)?;
+    Ok(SessionControl::Continue)
+  }
+
+  /// Serves `WATCH key [key ...]`.
+  pub(crate) fn cmd_watch(
+    &self,
+    session: &mut ValkeySession,
+    list: &CmdArgList<'_>,
+    out: &mut LocalBufMut,
+  ) -> Result<SessionControl> {
+    let key_li = list.rest();
+    if key_li.is_empty() {
+      put_parse_error(out, b"WATCH", &ProtoError::Arity)?;
+      return Ok(SessionControl::Continue);
+    }
+    if !keys_allowed(&session.policy, b"WATCH", list.arg_li()) {
+      put_noperm_reply(out, b"WATCH")?;
+      return Ok(SessionControl::Continue);
+    }
+    let tenant_id = session
+      .identity
+      .as_ref()
+      .map_or(TenantId::new(0), |identity| identity.tenant_id);
+    for key in key_li {
+      session.txn.watch(tenant_id, session.db_id, key.as_bytes());
+    }
+    put_ok(out)?;
+    Ok(SessionControl::Continue)
+  }
+
+  /// Serves `RESET` by clearing every open session surface.
+  pub(crate) fn cmd_reset(
+    &self,
+    session: &mut ValkeySession,
+    out: &mut LocalBufMut,
+  ) -> Result<SessionControl> {
+    session.in_multi = false;
+    session.txn.clear();
+    session.pubsub.detach_all();
+    session.subscribed = false;
+    session.set_version(RespVersion::Resp2);
+    session.select(0);
+    session.client_name = None;
+    put_simple(out, b"RESET")?;
+    Ok(SessionControl::Continue)
+  }
+}
+
+/// Whether the channel arguments of one queued command are allowed.
+fn pubsub_channel_allowed(session: &ValkeySession, name: &[u8], list: &CmdArgList<'_>) -> bool {
+  if name.eq_ignore_ascii_case(b"PUBLISH") || name.eq_ignore_ascii_case(b"SPUBLISH") {
+    return list
+      .rest()
+      .first()
+      .is_none_or(|channel| session.policy.allows_key(channel.as_bytes()));
+  }
+  if name.eq_ignore_ascii_case(b"SUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
+  {
+    return !list.rest().is_empty() && channel_allowed(&session.policy, list.rest());
+  }
+  true
+}
+
+/// Whether one command must not be queued inside a transaction.
+fn is_no_multi(name: &[u8]) -> bool {
+  name.eq_ignore_ascii_case(b"SUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"UNSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PUNSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"SUNSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"HELLO")
+}
+
+/// Writes the rejection of one command that cannot be queued.
+fn put_no_multi_error(out: &mut LocalBufMut, name: &[u8]) -> Result<()> {
+  let name = sanitize_reply_text(name);
+  let mut msg = Vec::with_capacity(name.len() + 32);
+  msg.extend_from_slice(&name);
+  msg.extend_from_slice(b" is not allowed in transactions");
+  put_err_msg(out, &msg)?;
+  Ok(())
+}
+
+/// Whether one known command carries a plausible argument count.
+fn arity_ok(name: &[u8], len: usize) -> bool {
+  let category_li = command_category_li(name);
+  if name.eq_ignore_ascii_case(b"ECHO") {
+    return len == 2;
+  }
+  if name.eq_ignore_ascii_case(b"WATCH")
+    || name.eq_ignore_ascii_case(b"SUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PUBSUB")
+  {
+    return len >= 2;
+  }
+  if name.eq_ignore_ascii_case(b"PUBLISH") || name.eq_ignore_ascii_case(b"SPUBLISH") {
+    return len == 3;
+  }
+  if name.eq_ignore_ascii_case(b"UNSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"PUNSUBSCRIBE")
+    || name.eq_ignore_ascii_case(b"SUNSUBSCRIBE")
+  {
+    return true;
+  }
+  if name.eq_ignore_ascii_case(b"MULTI")
+    || name.eq_ignore_ascii_case(b"EXEC")
+    || name.eq_ignore_ascii_case(b"DISCARD")
+    || name.eq_ignore_ascii_case(b"UNWATCH")
+    || name.eq_ignore_ascii_case(b"RESET")
+    || name.eq_ignore_ascii_case(b"DBSIZE")
+  {
+    return len == 1;
+  }
+  if category_li.contains(&CommandCategory::Read)
+    || category_li.contains(&CommandCategory::Write)
+    || category_li.contains(&CommandCategory::KeySpace)
+  {
+    return len >= 2;
+  }
+  len >= 1
+}
