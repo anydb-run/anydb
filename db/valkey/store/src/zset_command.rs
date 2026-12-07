@@ -1,0 +1,437 @@
+//! Sorted-set membership and score commands.
+//!
+//! Every mutation runs in one optimistic transaction that also reads the
+//! metadata row, so a concurrent writer of the same container forces a
+//! prewrite conflict instead of losing an update. Score updates rewrite the
+//! value row and move the index row; a new member additionally bumps one of the
+//! 64 counter shards. The adaptive tree only receives deltas when it is already
+//! materialized, which keeps plain add/remove workloads free of tree writes.
+
+use anydb_kv::{KvClient, MutationEntry};
+use ihash::{HashMap, HashSet};
+
+use crate::{
+  Error, Result, ValkeyMeta, ValkeyStore,
+  key::counter_shard_of,
+  store::View,
+  zset::{
+    ZAddCfg, ZAddOutcome, ZItem, zset_inline_decode, zset_is_inline, zset_score_norm,
+    zset_sortable_encode,
+  },
+  zset_bct::ZBctChange,
+};
+
+/// Applies one `ZADD` call.
+impl<B: KvClient + 'static> ValkeyStore<B> {
+  /// `ZADD`: inserts or updates elements according to `cfg`.
+  pub async fn zadd(&self, key: &[u8], item_li: &[ZItem], cfg: ZAddCfg) -> Result<ZAddOutcome> {
+    zset_add_cfg_check(cfg, item_li.len())?;
+    let item_li = zset_item_last(item_li)?;
+    if item_li.is_empty() {
+      return Ok(ZAddOutcome::default());
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let meta = self.zset_load_view(&view, key, &mut mutation_li).await?;
+    let outcome = match meta.as_ref() {
+      None => {
+        self
+          .zset_add_new(key, &item_li, cfg, &mut mutation_li)
+          .await?
+      }
+      Some(meta) if zset_is_inline(meta) => {
+        self
+          .zset_add_inline(key, meta, &item_li, cfg, &mut mutation_li)
+          .await?
+      }
+      Some(meta) => {
+        self
+          .zset_add_external(&view, key, meta, (&item_li, cfg), &mut mutation_li)
+          .await?
+      }
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(outcome)
+  }
+
+  /// `ZINCRBY`: increments one member score by `delta`.
+  pub async fn zincrby(&self, key: &[u8], member: &[u8], delta: f64) -> Result<f64> {
+    let item_li = [ZItem::new(delta, member.to_vec())];
+    let cfg = ZAddCfg {
+      incr: true,
+      ..ZAddCfg::default()
+    };
+    let outcome = self.zadd(key, &item_li, cfg).await?;
+    outcome.score.ok_or(Error::BadOption)
+  }
+
+  /// `ZSCORE`: score of one member.
+  pub async fn zscore(&self, key: &[u8], member: &[u8]) -> Result<Option<f64>> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(None);
+    };
+    let score = if zset_is_inline(&meta) {
+      zset_inline_decode(&meta.ext_header)?
+        .into_iter()
+        .find(|item| item.member == member)
+        .map(|item| item.score)
+    } else {
+      self
+        .zset_score_li(&view, meta.version, &[member.to_vec()])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(score)
+  }
+
+  /// `ZMSCORE`: scores of several members, `None` for missing ones.
+  pub async fn zmscore(&self, key: &[u8], member_li: &[Vec<u8>]) -> Result<Vec<Option<f64>>> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      let out = vec![None; member_li.len()];
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(out);
+    };
+    let out = if zset_is_inline(&meta) {
+      let live = zset_inline_decode(&meta.ext_header)?;
+      let score_by_member: HashMap<Vec<u8>, f64> = live
+        .into_iter()
+        .map(|item| (item.member, item.score))
+        .collect();
+      member_li
+        .iter()
+        .map(|member| score_by_member.get(member).copied())
+        .collect()
+    } else {
+      self.zset_score_li(&view, meta.version, member_li).await?
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(out)
+  }
+
+  /// `ZCARD`: number of elements.
+  pub async fn zcard(&self, key: &[u8]) -> Result<u64> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(0);
+    };
+    let card = self.zset_card_view(&view, &meta).await?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(card)
+  }
+
+  /// `ZREM`: removes members and returns how many existed.
+  pub async fn zrem(&self, key: &[u8], member_li: &[Vec<u8>]) -> Result<u64> {
+    let member_li = zset_member_unique(member_li);
+    if member_li.is_empty() {
+      return Ok(0);
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let mut mutation_li = Vec::new();
+    let Some(meta) = self.zset_load_view(&view, key, &mut mutation_li).await? else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(0);
+    };
+    let removed = if zset_is_inline(&meta) {
+      self
+        .zset_remove_inline(key, &meta, &member_li, &mut mutation_li)
+        .await?
+    } else {
+      self
+        .zset_remove_external(&view, key, &meta, &member_li, &mut mutation_li)
+        .await?
+    };
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(removed)
+  }
+
+  /// Inserts the first version of one sorted set.
+  async fn zset_add_new(
+    &self,
+    key: &[u8],
+    item_li: &[ZItem],
+    cfg: ZAddCfg,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<ZAddOutcome> {
+    self
+      .zset_store(key, None, item_li.to_vec(), 0, mutation_li)
+      .await?;
+    Ok(ZAddOutcome {
+      added: u64::try_from(item_li.len()).map_err(|_| Error::TooLarge)?,
+      changed: 0,
+      score: cfg.incr.then(|| item_li[0].score),
+    })
+  }
+
+  /// Applies `ZADD` to one inline container.
+  async fn zset_add_inline(
+    &self,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    item_li: &[ZItem],
+    cfg: ZAddCfg,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<ZAddOutcome> {
+    let mut live = zset_inline_decode(&meta.ext_header)?;
+    let mut added = 0_u64;
+    let mut changed = 0_u64;
+    let mut incr_score = None;
+    for item in item_li {
+      let found = live.iter().position(|cur| cur.member == item.member);
+      let old = found.map(|idx| live[idx].score);
+      let next = zset_next_score(cfg, old, item.score)?;
+      if !zset_add_allowed(cfg, old, next) {
+        continue;
+      }
+      match found {
+        Some(idx) => {
+          if live[idx].score != next {
+            live[idx].score = next;
+            changed += 1;
+          }
+        }
+        None => {
+          live.push(ZItem::new(next, item.member.clone()));
+          added += 1;
+        }
+      }
+      if cfg.incr {
+        incr_score = Some(next);
+      }
+    }
+    if added > 0 || changed > 0 {
+      self
+        .zset_store(key, Some(meta), live, meta.expire_at_ms, mutation_li)
+        .await?;
+    }
+    Ok(ZAddOutcome {
+      added,
+      changed,
+      score: incr_score,
+    })
+  }
+
+  /// Applies `ZADD` to one external container.
+  async fn zset_add_external(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    batch: (&[ZItem], ZAddCfg),
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<ZAddOutcome> {
+    let (item_li, cfg) = batch;
+    let member_li: Vec<Vec<u8>> = item_li.iter().map(|item| item.member.clone()).collect();
+    let score_li = self.zset_score_li(view, meta.version, &member_li).await?;
+    let mut added = 0_u64;
+    let mut changed = 0_u64;
+    let mut incr_score = None;
+    let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut change_li = Vec::new();
+    for (item, old) in item_li.iter().zip(score_li) {
+      let next = zset_next_score(cfg, old, item.score)?;
+      if !zset_add_allowed(cfg, old, next) {
+        continue;
+      }
+      let next_sortable = zset_sortable_encode(next);
+      match old {
+        Some(old_score) => {
+          if old_score != next {
+            let old_sortable = zset_sortable_encode(old_score);
+            let old_index = self.zset_index_key_of(meta.version, old_sortable, &item.member);
+            mutation_li.push(MutationEntry::delete(&old_index));
+            let data_key = self.zset_data_key_of(meta.version, &item.member);
+            mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
+            let new_index = self.zset_index_key_of(meta.version, next_sortable, &item.member);
+            mutation_li.push(MutationEntry::put(&new_index, &[]));
+            change_li.push(ZBctChange::new(
+              Some(old_sortable),
+              Some(next_sortable),
+              &item.member,
+            ));
+            changed += 1;
+          }
+        }
+        None => {
+          let data_key = self.zset_data_key_of(meta.version, &item.member);
+          mutation_li.push(MutationEntry::put(&data_key, &next.to_le_bytes()));
+          let index_key = self.zset_index_key_of(meta.version, next_sortable, &item.member);
+          mutation_li.push(MutationEntry::put(&index_key, &[]));
+          change_li.push(ZBctChange::new(None, Some(next_sortable), &item.member));
+          *delta_by_slot
+            .entry(counter_shard_of(&item.member))
+            .or_insert(0) += 1;
+          added += 1;
+        }
+      }
+      if cfg.incr {
+        incr_score = Some(next);
+      }
+    }
+    let remain = if delta_by_slot.is_empty() {
+      0
+    } else {
+      self
+        .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+        .await?
+    };
+    if !change_li.is_empty() && (delta_by_slot.is_empty() || remain > 0) {
+      self
+        .zset_bct_apply(view, meta, &change_li, mutation_li)
+        .await?;
+    }
+    Ok(ZAddOutcome {
+      added,
+      changed,
+      score: incr_score,
+    })
+  }
+
+  /// Removes members from one inline container.
+  pub(crate) async fn zset_remove_inline(
+    &self,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    member_li: &[Vec<u8>],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<u64> {
+    let live = zset_inline_decode(&meta.ext_header)?;
+    let drop_set: HashSet<&[u8]> = member_li.iter().map(Vec::as_slice).collect();
+    let total = live.len();
+    let kept: Vec<ZItem> = live
+      .into_iter()
+      .filter(|item| !drop_set.contains(item.member.as_slice()))
+      .collect();
+    let removed = u64::try_from(total - kept.len()).map_err(|_| Error::TooLarge)?;
+    if removed > 0 {
+      self
+        .zset_store(key, Some(meta), kept, meta.expire_at_ms, mutation_li)
+        .await?;
+    }
+    Ok(removed)
+  }
+
+  /// Removes members from one external container.
+  pub(crate) async fn zset_remove_external(
+    &self,
+    view: &View<'_, B>,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    member_li: &[Vec<u8>],
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<u64> {
+    let score_li = self.zset_score_li(view, meta.version, member_li).await?;
+    let mut removed = 0_u64;
+    let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut change_li = Vec::new();
+    for (member, score) in member_li.iter().zip(score_li) {
+      let Some(score) = score else {
+        continue;
+      };
+      let sortable = zset_sortable_encode(score);
+      let data_key = self.zset_data_key_of(meta.version, member);
+      mutation_li.push(MutationEntry::delete(&data_key));
+      let index_key = self.zset_index_key_of(meta.version, sortable, member);
+      mutation_li.push(MutationEntry::delete(&index_key));
+      change_li.push(ZBctChange::new(Some(sortable), None, member));
+      *delta_by_slot.entry(counter_shard_of(member)).or_insert(0) -= 1;
+      removed += 1;
+    }
+    if removed > 0 {
+      let remain = self
+        .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
+        .await?;
+      if remain > 0 {
+        self
+          .zset_bct_apply(view, meta, &change_li, mutation_li)
+          .await?;
+      }
+    }
+    Ok(removed)
+  }
+}
+
+/// Validates one `ZADD` option set.
+fn zset_add_cfg_check(cfg: ZAddCfg, item_cnt: usize) -> Result<()> {
+  if (cfg.nx && cfg.xx)
+    || (cfg.gt && cfg.lt)
+    || (cfg.nx && (cfg.gt || cfg.lt))
+    || (cfg.incr && item_cnt != 1)
+  {
+    return Err(Error::BadOption);
+  }
+  Ok(())
+}
+
+/// Computes the score a `ZADD` item would store.
+fn zset_next_score(cfg: ZAddCfg, old: Option<f64>, raw: f64) -> Result<f64> {
+  if cfg.incr {
+    zset_score_norm(old.unwrap_or(0.0) + raw)
+  } else {
+    zset_score_norm(raw)
+  }
+}
+
+/// Whether one item passes the `NX`/`XX`/`GT`/`LT` conditions.
+fn zset_add_allowed(cfg: ZAddCfg, old: Option<f64>, next: f64) -> bool {
+  match old {
+    Some(old) => {
+      if cfg.nx {
+        return false;
+      }
+      if cfg.gt && next <= old {
+        return false;
+      }
+      if cfg.lt && next >= old {
+        return false;
+      }
+      true
+    }
+    None => !cfg.xx,
+  }
+}
+
+/// First occurrence of every distinct requested member.
+fn zset_member_unique(member_li: &[Vec<u8>]) -> Vec<Vec<u8>> {
+  let mut seen: HashSet<&[u8]> = HashSet::default();
+  let mut out = Vec::with_capacity(member_li.len());
+  for member in member_li {
+    if seen.insert(member.as_slice()) {
+      out.push(member.clone());
+    }
+  }
+  out
+}
+
+/// Last occurrence of every distinct element, preserving request order.
+fn zset_item_last(item_li: &[ZItem]) -> Result<Vec<ZItem>> {
+  let mut last_idx: HashMap<&[u8], usize> = HashMap::default();
+  for (idx, item) in item_li.iter().enumerate() {
+    last_idx.insert(item.member.as_slice(), idx);
+  }
+  let mut idx_li: Vec<usize> = last_idx.into_values().collect();
+  idx_li.sort_unstable();
+  let mut out = Vec::with_capacity(idx_li.len());
+  for idx in idx_li {
+    let item = item_li.get(idx).ok_or(Error::CorruptZSet)?;
+    out.push(ZItem::new(
+      zset_score_norm(item.score)?,
+      item.member.clone(),
+    ));
+  }
+  Ok(out)
+}

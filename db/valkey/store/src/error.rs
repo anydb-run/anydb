@@ -29,6 +29,9 @@ pub enum Error {
   /// A set member payload is malformed or out of bounds.
   #[error("corrupt valkey set payload")]
   CorruptSet,
+  /// A sorted-set payload is malformed or out of bounds.
+  #[error("corrupt valkey sorted-set payload")]
+  CorruptZSet,
   /// The container type tag is unknown.
   #[error("unknown valkey container type tag: {0}")]
   TypeTag(u8),

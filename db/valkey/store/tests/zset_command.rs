@@ -1,0 +1,393 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_kv::{MockCluster, MockTiKvClient};
+use anydb_valkey_store::{
+  Error, GcDrain, KeyValue, SetCfg, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg,
+  ZItem, ZRangeBy, ZRangeCfg, ZScoreBound, decode_meta, meta_key, sub_key, version_end,
+};
+
+thread_local! {
+  static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
+}
+
+fn now_ms() -> u64 {
+  NOW_MS.with(Cell::get)
+}
+
+fn set_now(ms: u64) {
+  NOW_MS.with(|cell| cell.set(ms));
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+      return value;
+    }
+  }
+}
+
+fn tenant() -> TenantId {
+  TenantId::new(1)
+}
+
+fn db() -> DatabaseId {
+  DatabaseId::new(2)
+}
+
+struct Fixture {
+  store: ValkeyStore<MockTiKvClient>,
+  cluster: MockCluster,
+  keyspace: ValkeyKeyspace,
+}
+
+fn fixture() -> Fixture {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms);
+  Fixture {
+    store,
+    cluster,
+    keyspace,
+  }
+}
+
+impl Fixture {
+  fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
+    let physical = self.keyspace.pack(&meta_key(tenant(), db(), key));
+    self
+      .cluster
+      .get_value(&physical, self.cluster.tso_one())
+      .map(|raw| decode_meta(&raw).unwrap())
+  }
+
+  fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
+    let begin = sub_key(tenant(), db(), version, tag, b"");
+    let end = version_end(tenant(), db(), version);
+    let physical_begin = self.keyspace.pack(&begin);
+    let physical_end = self.keyspace.pack(&end);
+    self
+      .cluster
+      .scan_range(
+        &physical_begin,
+        &physical_end,
+        self.cluster.tso_one(),
+        1_000_000,
+      )
+      .into_iter()
+      .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
+      .filter(|(key, _)| key.get(26) == Some(&tag.tag()))
+      .collect()
+  }
+}
+
+fn drain_all(store: &ValkeyStore<MockTiKvClient>) -> GcDrain {
+  let mut total = GcDrain::default();
+  for _ in 0..64 {
+    let drain = block_on(store.drain_gc(16)).unwrap();
+    total.task_cnt += drain.task_cnt;
+    total.key_cnt += drain.key_cnt;
+    if drain.task_cnt == 0 && drain.key_cnt == 0 {
+      break;
+    }
+  }
+  total
+}
+
+fn item(score: f64, member: &[u8]) -> ZItem {
+  ZItem::new(score, member.to_vec())
+}
+
+fn seed_li(cnt: usize) -> Vec<ZItem> {
+  (0..cnt)
+    .map(|idx| item(idx as f64, format!("m{idx:03}").as_bytes()))
+    .collect()
+}
+
+#[test]
+fn zadd_scores_updates_and_order() {
+  let f = fixture();
+  let seed_li = vec![item(2.0, b"b"), item(1.0, b"a"), item(3.0, b"c")];
+  let out = block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  assert_eq!(out.added, 3);
+  assert_eq!(out.changed, 0);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 3);
+  assert_eq!(block_on(f.store.zscore(b"z", b"a")).unwrap(), Some(1.0));
+  assert_eq!(block_on(f.store.zscore(b"z", b"missing")).unwrap(), None);
+  assert_eq!(
+    block_on(
+      f.store
+        .zmscore(b"z", &[b"c".to_vec(), b"missing".to_vec(), b"a".to_vec()])
+    )
+    .unwrap(),
+    vec![Some(3.0), None, Some(1.0)]
+  );
+  let range = block_on(f.store.zrange(
+    b"z",
+    &ZRangeBy::Index { start: 0, stop: -1 },
+    ZRangeCfg::default(),
+  ))
+  .unwrap();
+  let member_li: Vec<&[u8]> = range.iter().map(|entry| entry.member.as_slice()).collect();
+  assert_eq!(member_li, vec![b"a".as_slice(), b"b", b"c"]);
+}
+
+#[test]
+fn zadd_conditions_and_ch_counts() {
+  let f = fixture();
+  block_on(f.store.zadd(
+    b"z",
+    &[item(1.0, b"a"), item(2.0, b"b")],
+    ZAddCfg::default(),
+  ))
+  .unwrap();
+  let nx = ZAddCfg {
+    nx: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(9.0, b"a"), item(3.0, b"c")], nx)).unwrap();
+  assert_eq!(out.added, 1);
+  assert_eq!(block_on(f.store.zscore(b"z", b"a")).unwrap(), Some(1.0));
+  let xx = ZAddCfg {
+    xx: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(4.0, b"a"), item(5.0, b"d")], xx)).unwrap();
+  assert_eq!(out.added, 0);
+  assert_eq!(out.changed, 1);
+  let gt = ZAddCfg {
+    gt: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(3.0, b"a"), item(9.0, b"b")], gt)).unwrap();
+  assert_eq!(out.changed, 1);
+  let ch = ZAddCfg {
+    gt: true,
+    ch: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(7.0, b"a")], ch)).unwrap();
+  assert_eq!(out.changed, 1);
+  assert_eq!(block_on(f.store.zscore(b"z", b"a")).unwrap(), Some(7.0));
+  let lt = ZAddCfg {
+    lt: true,
+    ..ZAddCfg::default()
+  };
+  let out = block_on(f.store.zadd(b"z", &[item(8.0, b"a")], lt)).unwrap();
+  assert_eq!(out.changed, 0);
+  assert!(matches!(
+    block_on(f.store.zadd(
+      b"z",
+      &[item(1.0, b"a")],
+      ZAddCfg {
+        nx: true,
+        gt: true,
+        ..ZAddCfg::default()
+      }
+    )),
+    Err(Error::BadOption)
+  ));
+}
+
+#[test]
+fn infinity_scores_are_stored_and_ordered() {
+  let f = fixture();
+  let seed_li = [
+    item(f64::INFINITY, b"high"),
+    item(f64::NEG_INFINITY, b"low"),
+    item(0.0, b"mid"),
+  ];
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  assert_eq!(
+    block_on(f.store.zscore(b"z", b"high")).unwrap(),
+    Some(f64::INFINITY)
+  );
+  assert_eq!(
+    block_on(f.store.zscore(b"z", b"low")).unwrap(),
+    Some(f64::NEG_INFINITY)
+  );
+  let range = block_on(f.store.zrange(
+    b"z",
+    &ZRangeBy::Index { start: 0, stop: -1 },
+    ZRangeCfg::default(),
+  ))
+  .unwrap();
+  let member_li: Vec<&[u8]> = range.iter().map(|entry| entry.member.as_slice()).collect();
+  assert_eq!(member_li, vec![b"low".as_slice(), b"mid", b"high"]);
+  assert_eq!(
+    block_on(
+      f.store
+        .zcount(b"z", ZScoreBound::NegInf, ZScoreBound::PosInf)
+    )
+    .unwrap(),
+    3
+  );
+  assert_eq!(
+    block_on(f.store.zcount(
+      b"z",
+      ZScoreBound::Excl(f64::NEG_INFINITY),
+      ZScoreBound::PosInf
+    ))
+    .unwrap(),
+    2
+  );
+  assert!(matches!(
+    block_on(
+      f.store
+        .zcount(b"z", ZScoreBound::Incl(f64::NAN), ZScoreBound::PosInf)
+    ),
+    Err(Error::BadFloat)
+  ));
+}
+
+#[test]
+fn zincrby_updates_and_creates_scores() {
+  let f = fixture();
+  assert_eq!(block_on(f.store.zincrby(b"z", b"a", 2.5)).unwrap(), 2.5);
+  assert_eq!(block_on(f.store.zincrby(b"z", b"a", -0.5)).unwrap(), 2.0);
+  assert_eq!(block_on(f.store.zscore(b"z", b"a")).unwrap(), Some(2.0));
+  assert!(matches!(
+    block_on(f.store.zincrby(b"z", b"a", f64::NAN)),
+    Err(Error::BadFloat)
+  ));
+  assert!(matches!(
+    block_on(
+      f.store
+        .zadd(b"z", &[item(f64::NAN, b"x")], ZAddCfg::default())
+    ),
+    Err(Error::BadFloat)
+  ));
+}
+
+#[test]
+fn inline_container_promotes_past_the_byte_cap() {
+  let f = fixture();
+  let small = vec![item(1.0, b"a"), item(2.0, b"b"), item(3.0, b"c")];
+  block_on(f.store.zadd(b"z", &small, ZAddCfg::default())).unwrap();
+  assert_eq!(f.meta(b"z").unwrap().encoding_tag(), 0);
+  let more = seed_li(20);
+  block_on(f.store.zadd(b"z", &more, ZAddCfg::default())).unwrap();
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(meta.exact_len, -1);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 23);
+  assert_eq!(f.tag_pair_li(meta.version, SubTag::Index).len(), 23);
+  assert_eq!(f.tag_pair_li(meta.version, SubTag::Data).len(), 23);
+}
+
+#[test]
+fn oversized_member_promotes_without_a_narrow_cast() {
+  let f = fixture();
+  block_on(
+    f.store
+      .zadd(b"z", &[item(1.0, b"small")], ZAddCfg::default()),
+  )
+  .unwrap();
+  assert_eq!(f.meta(b"z").unwrap().encoding_tag(), 0);
+  let big = vec![b'x'; 70_000];
+  let big_li = [item(2.0, &big)];
+  let out = block_on(f.store.zadd(b"z", &big_li, ZAddCfg::default())).unwrap();
+  assert_eq!(out.added, 1);
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 2);
+  assert_eq!(block_on(f.store.zscore(b"z", &big)).unwrap(), Some(2.0));
+  assert_eq!(
+    block_on(f.store.zrem(
+      b"z",
+      &big_li.iter().map(|i| i.member.clone()).collect::<Vec<_>>()
+    ))
+    .unwrap(),
+    1
+  );
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 1);
+}
+
+#[test]
+fn zrem_drops_an_empty_external_container() {
+  let f = fixture();
+  let seed_li = seed_li(30);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  let member_li: Vec<Vec<u8>> = seed_li.iter().map(|entry| entry.member.clone()).collect();
+  assert_eq!(block_on(f.store.zrem(b"z", &member_li)).unwrap(), 30);
+  assert!(f.meta(b"z").is_none());
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 0);
+  drain_all(&f.store);
+  assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+  assert!(f.tag_pair_li(meta.version, SubTag::Data).is_empty());
+}
+
+#[test]
+fn wrong_type_is_rejected_on_every_command() {
+  let f = fixture();
+  block_on(f.store.set(b"str", b"v", SetCfg::default())).unwrap();
+  let pair = [item(1.0, b"a")];
+  assert!(matches!(
+    block_on(f.store.zadd(b"str", &pair, ZAddCfg::default())),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.zscore(b"str", b"a")),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.zcard(b"str")),
+    Err(Error::WrongType)
+  ));
+  assert!(matches!(
+    block_on(f.store.zrange(
+      b"str",
+      &ZRangeBy::Index { start: 0, stop: -1 },
+      ZRangeCfg::default()
+    )),
+    Err(Error::WrongType)
+  ));
+  assert_eq!(
+    block_on(f.store.zrem(b"absent", &[b"a".to_vec()])).unwrap(),
+    0
+  );
+}
+
+#[test]
+fn ttl_expiry_drops_the_container_and_queues_gc() {
+  let f = fixture();
+  let seed_li = seed_li(30);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(meta.encoding_tag(), 1);
+  assert!(block_on(f.store.expire(b"z", 1)).unwrap());
+  set_now(now_ms() + 2_000);
+  assert_eq!(block_on(f.store.zcard(b"z")).unwrap(), 0);
+  assert!(f.meta(b"z").is_none());
+  drain_all(&f.store);
+  assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+  set_now(1_700_000_000_000);
+}
+
+#[test]
+fn del_queues_the_whole_version_for_lazy_gc() {
+  let f = fixture();
+  let seed_li = seed_li(30);
+  block_on(f.store.zadd(b"z", &seed_li, ZAddCfg::default())).unwrap();
+  let meta = f.meta(b"z").unwrap();
+  assert_eq!(block_on(f.store.del(&[b"z".to_vec()])).unwrap(), 1);
+  assert!(f.meta(b"z").is_none());
+  assert!(!f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+  let drain = drain_all(&f.store);
+  assert_eq!(drain.task_cnt, 1);
+  assert!(f.tag_pair_li(meta.version, SubTag::Index).is_empty());
+  assert!(f.tag_pair_li(meta.version, SubTag::Data).is_empty());
+}

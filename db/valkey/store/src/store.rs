@@ -22,6 +22,7 @@ use crate::{
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
   set::SET_ENC_EXTERNAL,
+  zset::ZSET_ENC_EXTERNAL,
 };
 
 /// Engine bound to one tenant and database of a Valkey keyspace.
@@ -562,6 +563,7 @@ pub(crate) fn owns_external_row(meta: &ValkeyMeta) -> bool {
     ValkeyType::String => meta.encoding_tag() == STRING_ENC_CHUNKED,
     ValkeyType::Hash => meta.encoding_tag() == HASH_ENC_EXTERNAL,
     ValkeyType::Set => meta.encoding_tag() == SET_ENC_EXTERNAL,
+    ValkeyType::ZSet => meta.encoding_tag() == ZSET_ENC_EXTERNAL,
     _ => false,
   }
 }

@@ -1,0 +1,600 @@
+//! Valkey sorted-set layout, sortable scores, inline payloads and command types.
+//!
+//! A sorted set keeps two parallel rows per member. The `D` row
+//! `V{ver}D{member}` carries the raw little-endian score for O(1) `ZSCORE` and
+//! `ZINCRBY`; the `I` row `V{ver}I{sortable}{member}` carries an order-preserving
+//! IEEE-754 encoding of the same score, so the natural lexicographic order of
+//! the index rows is exactly the `(score, member)` order Valkey exposes. Small
+//! sets stay inline in the metadata extension until [`INLINE_MAX_BYTES`].
+//!
+//! An adaptive bucket count tree (`T` rows) is materialized lazily on the first
+//! rank query of a large set. Its bucket deltas are spread over
+//! [`ZSET_BCT_SHARD_CNT`] shards, which keeps hot score buckets from
+//! serializing on a single row.
+
+use anydb_base::{DatabaseId, TenantId};
+
+use crate::{
+  Error, Result, ValkeyMeta,
+  key::{
+    ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, SubTag, chunk_end,
+    counter_shard_of, set_index_end, sub_key,
+  },
+};
+
+/// Encoding tag of an inline sorted set.
+pub const ZSET_ENC_INLINE: u8 = 0;
+/// Encoding tag of an externally stored sorted set.
+pub const ZSET_ENC_EXTERNAL: u8 = 1;
+/// Largest cardinality that keeps the adaptive bucket count tree absent.
+pub const ZSET_BCT_MIN_CARD: u64 = 8_192;
+/// Number of shards one bucket count is spread over.
+pub const ZSET_BCT_SHARD_CNT: u8 = 16;
+/// Level tag of a coarse score bucket.
+pub const ZSET_BCT_LEVEL_ONE: u8 = 1;
+/// Level tag of a fine score bucket.
+pub const ZSET_BCT_LEVEL_TWO: u8 = 2;
+/// Length mode of a sorted set whose cardinality lives in 64 counter shards.
+pub(crate) const ZSET_LEN_MODE_SHARDED: u8 = 1;
+/// Rows read by one page of a full sorted-set sweep.
+pub(crate) const ZSET_SWEEP_PAGE: u32 = 1_024;
+/// Number of cardinality counter shards as a `usize`.
+pub(crate) const ZSET_SHARD_CNT: usize = COUNTER_SHARD_CNT as usize;
+/// Number of tree shards as a `usize`.
+pub(crate) const ZSET_BCT_SHARD_USIZE: usize = ZSET_BCT_SHARD_CNT as usize;
+
+/// One sorted-set element with its score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZItem {
+  /// Element score.
+  pub score: f64,
+  /// Element bytes.
+  pub member: Vec<u8>,
+}
+
+impl ZItem {
+  /// Builds one element.
+  #[inline]
+  #[must_use]
+  pub fn new(score: f64, member: Vec<u8>) -> Self {
+    Self { score, member }
+  }
+}
+
+/// Options of one `ZADD` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZAddCfg {
+  /// Only add members that do not exist yet.
+  pub nx: bool,
+  /// Only update members that already exist.
+  pub xx: bool,
+  /// Only update when the new score is greater than the current one.
+  pub gt: bool,
+  /// Only update when the new score is less than the current one.
+  pub lt: bool,
+  /// Count score updates as changes.
+  pub ch: bool,
+  /// Return the resulting score instead of a counter.
+  pub incr: bool,
+}
+
+/// Counters reported by one `ZADD` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ZAddOutcome {
+  /// Number of newly inserted members.
+  pub added: u64,
+  /// Number of members whose score actually changed.
+  pub changed: u64,
+  /// Resulting score of the single `INCR` element.
+  pub score: Option<f64>,
+}
+
+/// Inclusive or exclusive floating-point bound of a score range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZScoreBound {
+  /// Unbounded negative side.
+  NegInf,
+  /// Unbounded positive side.
+  PosInf,
+  /// Inclusive bound.
+  Incl(f64),
+  /// Exclusive bound.
+  Excl(f64),
+}
+
+/// Inclusive or exclusive byte bound of a lexicographic range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZLexBound {
+  /// Unbounded negative side.
+  NegInf,
+  /// Unbounded positive side.
+  PosInf,
+  /// Inclusive bound.
+  Incl(Vec<u8>),
+  /// Exclusive bound.
+  Excl(Vec<u8>),
+}
+
+/// Selector of one `ZRANGE` family call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZRangeBy {
+  /// Zero-based rank interval; negative values count from the end.
+  Index {
+    /// First rank.
+    start: i64,
+    /// Last rank.
+    stop: i64,
+  },
+  /// Score interval.
+  Score {
+    /// Lower bound.
+    min: ZScoreBound,
+    /// Upper bound.
+    max: ZScoreBound,
+  },
+  /// Member byte interval.
+  Lex {
+    /// Lower bound.
+    min: ZLexBound,
+    /// Upper bound.
+    max: ZLexBound,
+  },
+}
+
+/// Presentation options of one `ZRANGE` family call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZRangeCfg {
+  /// Return elements from the highest score down.
+  pub rev: bool,
+  /// Skip/take pair applied after ordering.
+  pub limit: Option<(usize, usize)>,
+  /// Whether a score is part of the wire reply.
+  pub with_score: bool,
+}
+
+/// Rank and score of one member.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZRankOutcome {
+  /// Zero-based rank in ascending order.
+  pub rank: u64,
+  /// Member score.
+  pub score: f64,
+}
+
+/// Aggregation used by the sorted-set algebra commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ZAggregate {
+  /// Add the weighted scores.
+  #[default]
+  Sum,
+  /// Keep the smallest weighted score.
+  Min,
+  /// Keep the largest weighted score.
+  Max,
+}
+
+/// Result shape of one `ZRANDMEMBER`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZRandMember {
+  /// Single element form, `None` when the key is missing.
+  Item(Option<ZItem>),
+  /// Element list form; a negative count repeats with replacement.
+  ItemList(Vec<ZItem>),
+}
+
+/// Opaque `ZSCAN` cursor built from the last examined index row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZScanCursor {
+  /// Last returned element; `None` starts a fresh scan.
+  pub after: Option<ZItem>,
+}
+
+impl ZScanCursor {
+  /// Cursor that starts a fresh scan.
+  #[inline]
+  #[must_use]
+  pub const fn start() -> Self {
+    Self { after: None }
+  }
+
+  /// Whether this cursor starts a fresh scan.
+  #[inline]
+  #[must_use]
+  pub fn is_start(&self) -> bool {
+    self.after.is_none()
+  }
+}
+
+/// Options of one `ZSCAN` page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZScanCfg {
+  /// Optional glob matched against element bytes.
+  pub pattern: Option<Vec<u8>>,
+  /// Maximum number of matched elements returned.
+  pub count: usize,
+}
+
+/// One `ZSCAN` page and its continuation cursor.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZScanPage {
+  /// Cursor to pass to the next call; [`ZScanCursor::start`] means finished.
+  pub cursor: ZScanCursor,
+  /// Matched elements of this page.
+  pub item_li: Vec<ZItem>,
+}
+
+/// Normalizes a score, rejecting `NaN` and collapsing negative zero.
+#[inline]
+pub(crate) fn zset_score_norm(score: f64) -> Result<f64> {
+  if score.is_nan() {
+    return Err(Error::BadFloat);
+  }
+  Ok(if score == 0.0 { 0.0 } else { score })
+}
+
+/// Maps a score onto the order-preserving unsigned 64-bit encoding.
+///
+/// Flipping every bit of a negative value and only the sign bit of a
+/// non-negative value turns IEEE-754 total order into unsigned integer order,
+/// so `-inf < finite < +inf` compares exactly like a big-endian byte string.
+#[inline]
+#[must_use]
+pub fn zset_sortable_encode(score: f64) -> u64 {
+  let bits = score.to_bits();
+  if bits & (1_u64 << 63) != 0 {
+    !bits
+  } else {
+    bits ^ (1_u64 << 63)
+  }
+}
+
+/// Inverse of [`zset_sortable_encode`].
+#[inline]
+#[must_use]
+pub fn zset_sortable_decode(sortable: u64) -> f64 {
+  let bits = if sortable & (1_u64 << 63) != 0 {
+    sortable ^ (1_u64 << 63)
+  } else {
+    !sortable
+  };
+  f64::from_bits(bits)
+}
+
+/// Coarse bucket index of one sortable score.
+#[inline]
+pub(crate) fn zset_bucket_one(sortable: u64) -> u64 {
+  sortable >> 48
+}
+
+/// Fine bucket index of one sortable score.
+#[inline]
+pub(crate) fn zset_bucket_two(sortable: u64) -> u64 {
+  sortable >> 32
+}
+
+/// Tree shard of one member, spread over [`ZSET_BCT_SHARD_CNT`] rows.
+#[inline]
+pub(crate) fn zset_bucket_shard(member: &[u8]) -> u8 {
+  counter_shard_of(member) % ZSET_BCT_SHARD_CNT
+}
+
+/// Whether one metadata row is an inline sorted set.
+#[inline]
+pub(crate) fn zset_is_inline(meta: &ValkeyMeta) -> bool {
+  meta.encoding_tag() == ZSET_ENC_INLINE
+}
+
+/// Whether one metadata row is an external sorted set.
+#[inline]
+pub(crate) fn zset_is_external(meta: &ValkeyMeta) -> bool {
+  meta.encoding_tag() == ZSET_ENC_EXTERNAL
+}
+
+/// Serialized byte count of the inline element sequence in `ext_header`.
+#[inline]
+pub(crate) fn zset_inline_encoded_len(item_li: &[ZItem]) -> usize {
+  item_li.iter().fold(4_usize, |len, item| {
+    len
+      .saturating_add(4)
+      .saturating_add(item.member.len())
+      .saturating_add(8)
+  })
+}
+
+/// Whether one sorted set still fits inline.
+///
+/// The member length is only compared as a `usize`, so a member larger than
+/// 64 KiB promotes to an external row instead of failing a `u16` cast.
+#[inline]
+pub(crate) fn zset_inline_fits(item_li: &[ZItem]) -> bool {
+  item_li.len() <= INLINE_MAX_ITEMS && zset_inline_encoded_len(item_li) <= INLINE_MAX_BYTES
+}
+
+/// Encodes the inline element sequence carried in `ext_header`.
+///
+/// Only called once [`zset_inline_fits`] returned `true`. Lengths use four
+/// bytes so a member is never limited by a narrow cast.
+pub(crate) fn zset_inline_encode(item_li: &[ZItem]) -> Result<Vec<u8>> {
+  let cnt = u32::try_from(item_li.len()).map_err(|_| Error::TooLarge)?;
+  let mut out = Vec::with_capacity(zset_inline_encoded_len(item_li));
+  out.extend_from_slice(&cnt.to_be_bytes());
+  for item in item_li {
+    let len = u32::try_from(item.member.len()).map_err(|_| Error::TooLarge)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&item.member);
+    out.extend_from_slice(&item.score.to_bits().to_be_bytes());
+  }
+  Ok(out)
+}
+
+/// Decodes an inline element sequence produced by [`zset_inline_encode`].
+pub(crate) fn zset_inline_decode(raw: &[u8]) -> Result<Vec<ZItem>> {
+  let mut idx = 0_usize;
+  let cnt = zset_read_u32(raw, &mut idx)?;
+  let cnt = usize::try_from(cnt).map_err(|_| Error::CorruptZSet)?;
+  let mut out = Vec::with_capacity(cnt.min(INLINE_MAX_ITEMS));
+  for _ in 0..cnt {
+    let len = usize::try_from(zset_read_u32(raw, &mut idx)?).map_err(|_| Error::CorruptZSet)?;
+    let member = zset_take(raw, &mut idx, len)?.to_vec();
+    let raw_bits = zset_take(raw, &mut idx, 8)?;
+    let bits: [u8; 8] = raw_bits.try_into().map_err(|_| Error::CorruptZSet)?;
+    let score = zset_score_norm(f64::from_bits(u64::from_be_bytes(bits)))?;
+    out.push(ZItem { score, member });
+  }
+  if idx != raw.len() {
+    return Err(Error::CorruptZSet);
+  }
+  Ok(out)
+}
+
+/// Sorts elements into the native `(score, member)` order.
+pub(crate) fn zset_item_sort(item_li: &mut [ZItem]) {
+  item_li.sort_by(|left, right| {
+    left
+      .score
+      .total_cmp(&right.score)
+      .then_with(|| left.member.cmp(&right.member))
+  });
+}
+
+/// Builds the primary `D` score row of one member.
+#[must_use]
+pub fn zset_data_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  member: &[u8],
+) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, member)
+}
+
+/// Builds one `I` score-order index row.
+#[must_use]
+pub fn zset_index_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  sortable: u64,
+  member: &[u8],
+) -> Vec<u8> {
+  let mut payload = Vec::with_capacity(8 + member.len());
+  payload.extend_from_slice(&sortable.to_be_bytes());
+  payload.extend_from_slice(member);
+  sub_key(tenant_id, db_id, version, SubTag::Index, &payload)
+}
+
+/// Builds the inclusive start of the score-order index of one version.
+#[must_use]
+pub fn zset_index_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Index, b"")
+}
+
+/// Builds the exclusive end of the score-order index of one version.
+#[must_use]
+pub fn zset_index_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  set_index_end(tenant_id, db_id, version)
+}
+
+/// Builds the inclusive start of the primary rows of one version.
+#[must_use]
+pub fn zset_data_start(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Data, b"")
+}
+
+/// Builds the exclusive end of the primary rows of one version.
+#[must_use]
+pub fn zset_data_end(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  chunk_end(tenant_id, db_id, version)
+}
+
+/// Builds one bucket count row of the adaptive tree.
+#[must_use]
+pub fn zset_bct_key(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  level: u8,
+  bucket: u64,
+  shard: u8,
+) -> Vec<u8> {
+  let mut payload = [0_u8; 6];
+  payload[0] = level;
+  payload[1..5].copy_from_slice(&(bucket as u32).to_be_bytes());
+  payload[5] = shard;
+  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+}
+
+/// Builds the common prefix of every bucket count row of one version.
+#[must_use]
+pub(crate) fn zset_bct_row_prefix(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Vec<u8> {
+  sub_key(tenant_id, db_id, version, SubTag::Bct, b"")
+}
+
+/// Builds the bucket prefix that bounds a tree range.
+#[must_use]
+pub(crate) fn zset_bct_prefix(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  level: u8,
+  bucket: u64,
+) -> Vec<u8> {
+  let mut payload = [0_u8; 5];
+  payload[0] = level;
+  payload[1..5].copy_from_slice(&(bucket as u32).to_be_bytes());
+  sub_key(tenant_id, db_id, version, SubTag::Bct, &payload)
+}
+
+/// Builds the lower score-order key of one fine bucket.
+pub(crate) fn zset_bucket_base(sortable: u64) -> u64 {
+  sortable & 0xFFFF_FFFF_0000_0000
+}
+
+/// Strips one index row into its sortable score and member bytes.
+pub(crate) fn zset_index_decode(prefix: &[u8], key: &[u8]) -> Result<(u64, Vec<u8>)> {
+  let payload = key.strip_prefix(prefix).ok_or(Error::CorruptZSet)?;
+  let raw_bits: [u8; 8] = payload
+    .get(..8)
+    .ok_or(Error::CorruptZSet)?
+    .try_into()
+    .map_err(|_| Error::CorruptZSet)?;
+  let member = payload.get(8..).ok_or(Error::CorruptZSet)?.to_vec();
+  Ok((u64::from_be_bytes(raw_bits), member))
+}
+
+/// Strips one tree row into its level and bucket index.
+pub(crate) fn zset_bct_decode(prefix: &[u8], key: &[u8]) -> Result<(u8, u64)> {
+  let payload = key.strip_prefix(prefix).ok_or(Error::CorruptZSet)?;
+  let level = *payload.first().ok_or(Error::CorruptZSet)?;
+  let raw: [u8; 4] = payload
+    .get(1..5)
+    .ok_or(Error::CorruptZSet)?
+    .try_into()
+    .map_err(|_| Error::CorruptZSet)?;
+  Ok((level, u64::from(u32::from_be_bytes(raw))))
+}
+
+/// Decodes one stored little-endian score.
+pub(crate) fn zset_score_decode(raw: &[u8]) -> Result<f64> {
+  let bits: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
+  Ok(f64::from_le_bytes(bits))
+}
+
+/// Decodes one bucket counter row.
+pub(crate) fn zset_count_decode(raw: &[u8]) -> Result<u64> {
+  let bits: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptZSet)?;
+  Ok(u64::from_be_bytes(bits))
+}
+
+/// Shifts one counter without wrapping below zero.
+#[inline]
+pub(crate) fn zset_count_shift(cur: u64, delta: i64) -> u64 {
+  if delta >= 0 {
+    cur.saturating_add(u64::try_from(delta).unwrap_or(u64::MAX))
+  } else {
+    cur.saturating_sub(delta.unsigned_abs())
+  }
+}
+
+/// Builds the score-order range of a `BYSCORE` selector.
+pub(crate) fn zset_score_range(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  min: ZScoreBound,
+  max: ZScoreBound,
+) -> Option<ByteRange> {
+  let start = zset_score_lower(tenant_id, db_id, version, min)?;
+  let end = zset_score_upper(tenant_id, db_id, version, max)?;
+  (start < end).then_some((start, end))
+}
+
+fn zset_score_lower(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  min: ZScoreBound,
+) -> Option<Vec<u8>> {
+  match min {
+    ZScoreBound::NegInf => Some(zset_index_start(tenant_id, db_id, version)),
+    ZScoreBound::PosInf => None,
+    ZScoreBound::Incl(score) => {
+      let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
+      Some(zset_index_key(tenant_id, db_id, version, sortable, b""))
+    }
+    ZScoreBound::Excl(score) => {
+      let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
+      let next = sortable.checked_add(1)?;
+      Some(zset_index_key(tenant_id, db_id, version, next, b""))
+    }
+  }
+}
+
+fn zset_score_upper(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  max: ZScoreBound,
+) -> Option<Vec<u8>> {
+  match max {
+    ZScoreBound::PosInf => Some(zset_index_end(tenant_id, db_id, version)),
+    ZScoreBound::NegInf => None,
+    ZScoreBound::Incl(score) => {
+      let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
+      match sortable.checked_add(1) {
+        Some(next) => Some(zset_index_key(tenant_id, db_id, version, next, b"")),
+        None => Some(zset_index_end(tenant_id, db_id, version)),
+      }
+    }
+    ZScoreBound::Excl(score) => {
+      let sortable = zset_sortable_encode(zset_score_norm(score).ok()?);
+      Some(zset_index_key(tenant_id, db_id, version, sortable, b""))
+    }
+  }
+}
+
+/// Builds the primary-row range of a `BYLEX` selector.
+pub(crate) fn zset_lex_range(
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  version: u64,
+  min: &ZLexBound,
+  max: &ZLexBound,
+) -> Option<ByteRange> {
+  let start = match min {
+    ZLexBound::NegInf => zset_data_start(tenant_id, db_id, version),
+    ZLexBound::PosInf => return None,
+    ZLexBound::Incl(member) => zset_data_key(tenant_id, db_id, version, member),
+    ZLexBound::Excl(member) => {
+      let mut key = zset_data_key(tenant_id, db_id, version, member);
+      key.push(0);
+      key
+    }
+  };
+  let end = match max {
+    ZLexBound::PosInf => zset_data_end(tenant_id, db_id, version),
+    ZLexBound::NegInf => return None,
+    ZLexBound::Incl(member) => {
+      let mut key = zset_data_key(tenant_id, db_id, version, member);
+      key.push(0);
+      key
+    }
+    ZLexBound::Excl(member) => zset_data_key(tenant_id, db_id, version, member),
+  };
+  (start < end).then_some((start, end))
+}
+
+fn zset_read_u32(raw: &[u8], idx: &mut usize) -> Result<u32> {
+  let end = idx.checked_add(4).ok_or(Error::CorruptZSet)?;
+  let bytes = raw.get(*idx..end).ok_or(Error::CorruptZSet)?;
+  *idx = end;
+  let arr: [u8; 4] = bytes.try_into().map_err(|_| Error::CorruptZSet)?;
+  Ok(u32::from_be_bytes(arr))
+}
+
+fn zset_take<'a>(raw: &'a [u8], idx: &mut usize, len: usize) -> Result<&'a [u8]> {
+  let end = idx.checked_add(len).ok_or(Error::CorruptZSet)?;
+  let bytes = raw.get(*idx..end).ok_or(Error::CorruptZSet)?;
+  *idx = end;
+  Ok(bytes)
+}
