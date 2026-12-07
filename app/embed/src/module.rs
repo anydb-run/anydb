@@ -14,6 +14,24 @@ use anydb_engine_spi::{
   IdleSessionSpi, LogicalBatch, ProtocolServerSpi, RawConn, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
   ResumedConn, RunOutcome,
 };
+// The MariaDB module descriptor owns the server and replication types
+// directly; the remaining front ends stay linked so the `mariadb` feature
+// keeps the whole protocol stack intentional even before the runtime wires
+// each seam.
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_err as _;
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_parser as _;
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_proto as _;
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_psm as _;
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_repl::{MariaDbReplSink, MariaDbReplSource};
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_server::MariaDbServer;
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_sysview as _;
 use hio_sync::AbortToken;
 
 /// Maps a module tag onto its [`EngineKind`].
@@ -199,9 +217,9 @@ pub struct MariaDbModule;
 impl EngineModuleSpi for MariaDbModule {
   const KIND: EngineKind = EngineKind::MariaDb;
   type Auth = ModuleAuth<1>;
-  type ReplSource = ModuleRepl<1>;
-  type ReplSink = ModuleRepl<1>;
-  type Server = ModuleServer<1>;
+  type ReplSource = MariaDbReplSource;
+  type ReplSink = MariaDbReplSink;
+  type Server = MariaDbServer;
 }
 
 /// Statically registered Oracle module.

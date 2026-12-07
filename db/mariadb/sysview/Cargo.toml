@@ -1,7 +1,7 @@
 [package]
 name = "anydb_mariadb_sysview"
-description = "anydb_mariadb_sysview"
-keywords = ["anydb"]
+description = "MariaDB 13 information_schema, mysql and performance_schema classification"
+keywords = ["mariadb", "catalog", "information-schema", "virtual-table"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_mariadb_err.workspace = true
+anydb_sql_dialect.workspace = true
 thiserror = "2.0.21"
