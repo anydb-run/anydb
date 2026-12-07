@@ -1,0 +1,299 @@
+//! Column references, `CASE`, type names and argument rendering.
+
+use anydb_base::SqlType;
+use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId};
+use anydb_parser::{AstArena, Expr, ExprAstId, Literal, Node, NodeId, NodeList, TypeName};
+use anydb_plan::{
+  Error, Result,
+  catalog::CatalogView,
+  ir::{BoundValue, ExprTy, OuterRef, Slot},
+};
+
+use super::{
+  Binder,
+  literal::{niladic_sys_func, strip_pg_catalog, system_column_const},
+};
+use crate::{
+  binder::{name_text, select::common_type, sys_func::PgSysFunc},
+  resolve_type_text,
+};
+
+impl<C: CatalogView> Binder<'_, C> {
+  pub(super) fn bind_column_ref(
+    &mut self,
+    arena: &AstArena<'_>,
+    field_li: NodeList,
+  ) -> Result<ExprId> {
+    if self.deny_excluded {
+      let text_li = name_text(arena, field_li);
+      let qualified = text_li.len() >= 2 && text_li.get(text_li.len() - 2) == Some(&"excluded");
+      let bare = text_li.len() == 1 && text_li.last() == Some(&"excluded");
+      if qualified || bare {
+        return Err(Error::ExcludedInReturning);
+      }
+    }
+    let has_star = arena
+      .list_slice(field_li)
+      .iter()
+      .any(|&id| matches!(arena.node(id), Node::Star(_)));
+    if has_star {
+      return Err(Error::Unsupported("star in a scalar expression"));
+    }
+    let col = match self.resolve_column(arena, field_li) {
+      Ok(col) => col,
+      Err(err @ Error::UndefinedColumn { .. }) => {
+        let text_li = name_text(arena, field_li);
+        if text_li.len() == 1 {
+          if let Some(func) = niladic_sys_func(text_li[0]) {
+            let sig = func.signature();
+            let start = self.plan.expr_arg_li.len();
+            let arg_li = self.plan.range_to(start, start)?;
+            let node = self.make_expr(
+              ExprNode::FuncCall { id: func, arg_li },
+              ExprTy {
+                sql_type: sig.ret,
+                nullable: false,
+              },
+            )?;
+            self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
+            return Ok(node);
+          }
+          let lower = text_li[0].to_ascii_lowercase();
+          if let Some(func) = PgSysFunc::from_name(&lower)
+            && func.is_niladic()
+          {
+            if let Some(expr) = self.bind_sys_niladic_const(func)? {
+              return Ok(expr);
+            }
+            return self.make_pg_sys_call(func, Vec::new());
+          }
+        }
+        // DML `RETURNING` scopes expose only the declared columns. PostgreSQL
+        // still accepts implicit system columns there; River reads `xmax` to
+        // tell whether an `ON CONFLICT` path updated an existing row.
+        if text_li.len() == 1
+          && let Some((node, ty)) = system_column_const(text_li[0])
+        {
+          return self.make_expr(node, ty);
+        }
+        return Err(err);
+      }
+      Err(err) => return Err(err),
+    };
+    if col.depth == 0 {
+      return self.make_expr(
+        ExprNode::Column(col.slot),
+        ExprTy {
+          sql_type: col.sql_type,
+          nullable: col.nullable,
+        },
+      );
+    }
+    self.uses_outer = true;
+    let slot = self.make_slot(Slot::OuterRef(OuterRef {
+      depth: col.depth,
+      col_slot: col.slot,
+    }))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        sql_type: col.sql_type,
+        nullable: col.nullable,
+      },
+    )
+  }
+
+  /// Strips a `pg_catalog.` qualifier from a literal text-search configuration.
+  ///
+  /// The engine-neutral expression kernel only knows bare configuration names,
+  /// so the PostgreSQL schema spelling is resolved here.
+  pub(super) fn strip_fts_config(&mut self, func: FuncId, arg_id_li: &[ExprId]) -> Result<()> {
+    if arg_id_li.len() != 2
+      || !matches!(
+        func,
+        FuncId::ToTsvector
+          | FuncId::ToTsquery
+          | FuncId::PlaintoTsquery
+          | FuncId::PhrasetoTsquery
+          | FuncId::WebsearchToTsquery
+      )
+    {
+      return Ok(());
+    }
+    let slot = match self.plan.expr_node_li.get(arg_id_li[0].index()) {
+      Some(ExprNode::Param(slot)) => *slot,
+      _ => return Ok(()),
+    };
+    let Some(Slot::Literal(BoundValue::Text(raw))) = self.plan.slot_li.get_mut(slot as usize)
+    else {
+      return Ok(());
+    };
+    let Some(text) = strip_pg_catalog(raw).map(str::to_owned) else {
+      return Ok(());
+    };
+    *raw = text;
+    Ok(())
+  }
+
+  pub(super) fn bind_case(
+    &mut self,
+    arena: &AstArena<'_>,
+    operand: Option<ExprAstId>,
+    when_li: NodeList,
+    else_expr: Option<ExprAstId>,
+  ) -> Result<ExprId> {
+    let operand = match operand {
+      Some(id) => Some(self.bind_expr(arena, id)?),
+      None => None,
+    };
+    let mut arm_li = Vec::new();
+    for &when_id in arena.list_slice(when_li) {
+      let Node::When(when) = arena.node(when_id) else {
+        continue;
+      };
+      let condition = self.bind_expr(arena, when.when)?;
+      let condition = match operand {
+        Some(operand) => {
+          let (left, right, _) =
+            self.unify_pair(operand, condition, CastContext::Implicit, None)?;
+          self.make_expr(
+            ExprNode::Binary {
+              op: BinaryOp::Eq,
+              left,
+              right,
+            },
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable: true,
+            },
+          )?
+        }
+        None => self.coerce_bool(condition)?,
+      };
+      let value = self.bind_expr(arena, when.then)?;
+      arm_li.push((condition, value));
+    }
+    let default = match else_expr {
+      Some(id) => self.bind_expr(arena, id)?,
+      None => self.make_expr(ExprNode::Null, ExprTy::UNKNOWN)?,
+    };
+    let mut result = self.ty_of(default).sql_type;
+    for (_, value) in &arm_li {
+      result = common_type(result, self.ty_of(*value).sql_type)?;
+    }
+    for (_, value) in &mut arm_li {
+      *value = self.cast_expr(*value, result, CastContext::Implicit)?;
+    }
+    let default = self.cast_expr(default, result, CastContext::Implicit)?;
+    let start = self.plan.expr_arg_li.len();
+    for (condition, value) in &arm_li {
+      self.plan.expr_arg_li.push(*condition);
+      self.plan.expr_arg_li.push(*value);
+    }
+    let when_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::Case { when_li, default },
+      ExprTy {
+        sql_type: result,
+        nullable: true,
+      },
+    )
+  }
+
+  pub(super) fn type_name_of(&self, arena: &AstArena<'_>, node_id: NodeId) -> Result<SqlType> {
+    let Node::Type(TypeName {
+      builtin,
+      name,
+      array_dim,
+      ..
+    }) = arena.node(node_id)
+    else {
+      return Err(Error::Internal("type name node expected"));
+    };
+    let base = match builtin {
+      Some(builtin) => *builtin,
+      None => {
+        let part_li = name_text(arena, *name);
+        if self.is_enum_type(&part_li) {
+          // User-defined enums keep the `text` wire representation.
+          return Ok(if *array_dim > 0 {
+            SqlType::Text.array_of()
+          } else {
+            SqlType::Text
+          });
+        }
+        let text = part_li.join(" ");
+        resolve_type_text(&text)
+          .or_else(|| self.catalog.plugin_type(&text).map(|t| t.base_ty))
+          .ok_or(Error::Unsupported("unresolved type name"))?
+      }
+    };
+    if *array_dim > 0 {
+      return Ok(match base {
+        SqlType::AclItem => SqlType::Text,
+        _ => base.array_of(),
+      });
+    }
+    Ok(base)
+  }
+
+  /// Resolves a (possibly qualified) type name through `search_path` to a
+  /// user-defined enum type.
+  pub(super) fn is_enum_type(&self, part_li: &[&str]) -> bool {
+    match part_li {
+      [name] => {
+        for entry in &self.ctx.search_path {
+          let raw = entry.as_str();
+          let schema_name = if raw == "\"$user\"" || raw == "$user" {
+            self.ctx.user_name.as_str()
+          } else {
+            raw
+          };
+          let Some(schema) = self.catalog.schema_by_name(self.ctx.db_id, schema_name) else {
+            continue;
+          };
+          if self.catalog.enum_by_name(schema.schema_id, name).is_some() {
+            return true;
+          }
+        }
+        false
+      }
+      [schema_name, name] => self
+        .catalog
+        .schema_by_name(self.ctx.db_id, schema_name)
+        .is_some_and(|schema| self.catalog.enum_by_name(schema.schema_id, name).is_some()),
+      [_db, _schema, _name] => false,
+      _ => false,
+    }
+  }
+
+  pub(super) fn arg_name_li(&self, arena: &AstArena<'_>, arg_li: NodeList) -> String {
+    let mut name_li = Vec::new();
+    for &item_id in arena.list_slice(arg_li) {
+      if let Node::Expr(expr) = arena.node(item_id) {
+        let name = match expr {
+          Expr::Cast { type_name, .. } => match arena.node(*type_name) {
+            Node::Type(ty) => ty
+              .builtin
+              .map(|ty| ty.name().to_owned())
+              .unwrap_or_else(|| String::from("?")),
+            _ => String::from("?"),
+          },
+          Expr::ColumnRef { field_li, .. } => name_text(arena, *field_li)
+            .last()
+            .map(|name| String::from(*name))
+            .unwrap_or_else(|| String::from("?")),
+          Expr::Literal { lit, .. } => match lit {
+            Literal::Number { .. } => String::from("integer"),
+            Literal::String { .. } => String::from("text"),
+            Literal::Bool(_) => String::from("bool"),
+            Literal::Null => String::from("unknown"),
+          },
+          _ => String::from("?"),
+        };
+        name_li.push(name);
+      }
+    }
+    name_li.join(", ")
+  }
+}

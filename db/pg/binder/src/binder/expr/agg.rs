@@ -1,0 +1,550 @@
+//! Aggregate and window binding.
+
+use core::ops::Range;
+
+use anydb_base::SqlType;
+use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
+use anydb_parser::{
+  AstArena, ExprAstId, FrameBound, FrameClause, Node, NodeId, NodeList, OrderByItem, WindowDef,
+};
+use anydb_plan::{
+  Error, Result,
+  catalog::CatalogView,
+  ir::{
+    AggFunc, AggItem, ExprTy, FrameBoundKind, Slot, SortKey, WindowFrame, WindowFunc, WindowItem,
+  },
+};
+
+use super::{Binder, CallMod};
+
+impl<C: CatalogView> Binder<'_, C> {
+  pub(super) fn bind_aggregate(
+    &mut self,
+    arena: &AstArena<'_>,
+    func: AggFunc,
+    arg_li: NodeList,
+    modifier: CallMod,
+  ) -> Result<ExprId> {
+    if self.agg_scope_li.is_empty() {
+      return Err(Error::Grouping {
+        name: String::from("aggregate"),
+      });
+    }
+    let mut arg_item_li = Vec::new();
+    for &item_id in arena.list_slice(arg_li) {
+      match arena.node(item_id) {
+        Node::Expr(_) => arg_item_li.push(Some(self.bind_expr(arena, ExprAstId(item_id.0))?)),
+        Node::Star(_) => arg_item_li.push(None),
+        _ => {}
+      }
+    }
+    let (min_arg, max_arg) = match func {
+      AggFunc::Count => (0, 1),
+      AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
+      _ => (1, 1),
+    };
+    if arg_item_li.len() < min_arg || arg_item_li.len() > max_arg {
+      return Err(self.aggregate_arg_error(arena, arg_li, func));
+    }
+    if arg_item_li
+      .iter()
+      .flatten()
+      .any(|expr| self.contains_aggregate(*expr))
+    {
+      return Err(Error::Grouping {
+        name: String::from("aggregate"),
+      });
+    }
+    let (arg, delim) = match func {
+      AggFunc::Count => (arg_item_li.first().copied().flatten(), None),
+      AggFunc::StringAgg => {
+        let value = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
+        let value = self.cast_expr(value, SqlType::Text, CastContext::Assignment)?;
+        let delim = self.aggregate_value(arena, arg_li, &arg_item_li, 1, func)?;
+        let delim = self.cast_expr(delim, SqlType::Text, CastContext::Assignment)?;
+        (Some(value), Some(delim))
+      }
+      AggFunc::JsonbObjectAgg => {
+        let key = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
+        let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
+        let value = self.aggregate_value(arena, arg_li, &arg_item_li, 1, func)?;
+        (Some(key), Some(value))
+      }
+      _ => {
+        let value = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
+        let value = match func {
+          AggFunc::Sum | AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => {
+            self.coerce_numeric(value)?
+          }
+          AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => self.coerce_bool(value)?,
+          AggFunc::BitAnd | AggFunc::BitOr => {
+            let ty = self.ty_of(value).sql_type;
+            if ty != SqlType::Unknown && !ty.is_integer() {
+              return Err(Error::TypeMismatch {
+                from: ty.name(),
+                to: SqlType::Int8.name(),
+              });
+            }
+            value
+          }
+          _ => value,
+        };
+        (Some(value), None)
+      }
+    };
+    let filter = match modifier.filter {
+      Some(expr) => {
+        let pred = self.bind_expr(arena, expr)?;
+        Some(self.coerce_bool(pred)?)
+      }
+      None => None,
+    };
+    let arg_ty = arg.map(|expr| self.ty_of(expr)).unwrap_or(ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: false,
+    });
+    let result = match func {
+      AggFunc::Count => SqlType::Int8,
+      AggFunc::Sum => sum_result_type(arg_ty.sql_type),
+      AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => match arg_ty.sql_type {
+        SqlType::Float4 | SqlType::Float8 => SqlType::Float8,
+        _ => SqlType::Numeric,
+      },
+      AggFunc::Min | AggFunc::Max | AggFunc::ArrayAgg => {
+        if arg_ty.sql_type == SqlType::Unknown {
+          SqlType::Text
+        } else {
+          arg_ty.sql_type
+        }
+      }
+      AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+      AggFunc::BitAnd | AggFunc::BitOr => {
+        if arg_ty.sql_type == SqlType::Unknown {
+          SqlType::Int8
+        } else {
+          arg_ty.sql_type
+        }
+      }
+      AggFunc::StringAgg => SqlType::Text,
+      AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+    };
+    let order_start = self.plan.mark_sort_key();
+    for &item_id in arena.list_slice(modifier.order_li) {
+      let Node::OrderBy(item) = arena.node(item_id) else {
+        continue;
+      };
+      let key = self.bind_order_item(arena, item)?;
+      self.plan.push_sort_key(key)?;
+    }
+    let order_li = self.plan.sort_range_tail(order_start)?;
+    let item = AggItem {
+      func,
+      arg,
+      delim,
+      distinct: modifier.distinct,
+      filter,
+      order_li,
+    };
+    let index = self.plan.push_agg_item(item)?;
+    self.record_agg(index)?;
+    let slot = self.make_slot(Slot::Aggregate(index))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        sql_type: result,
+        nullable: !matches!(func, AggFunc::Count),
+      },
+    )
+  }
+
+  pub(super) fn bind_window(
+    &mut self,
+    arena: &AstArena<'_>,
+    func_name: &str,
+    arg_li: NodeList,
+    modifier: CallMod,
+    over: NodeId,
+  ) -> Result<ExprId> {
+    if modifier.filter.is_some() {
+      return Err(Error::Unsupported("window FILTER"));
+    }
+    let distinct = modifier.distinct;
+    let Node::Window(window) = arena.node(over) else {
+      return Err(Error::Internal("window specification expected"));
+    };
+    let func = window_func(func_name).ok_or_else(|| Error::UndefinedFunction {
+      name: String::from(func_name),
+      arg_li: String::new(),
+    })?;
+    let mut arg = None;
+    let mut offset = None;
+    let mut default = None;
+    let mut arg_cnt = 0;
+    for &item_id in arena.list_slice(arg_li) {
+      if matches!(arena.node(item_id), Node::Expr(_)) {
+        arg_cnt += 1;
+        let bound = self.bind_expr(arena, ExprAstId(item_id.0))?;
+        match arg_cnt {
+          1 => arg = Some(bound),
+          2 => offset = Some(bound),
+          3 => {
+            default = Some(
+              if matches!(func, WindowFunc::Lag | WindowFunc::Lead)
+                && let Some(first) = arg
+              {
+                let target = self.ty_of(first).sql_type;
+                if target != SqlType::Unknown {
+                  self.cast_expr(bound, target, CastContext::Assignment)?
+                } else {
+                  bound
+                }
+              } else {
+                bound
+              },
+            );
+          }
+          _ => {}
+        }
+      }
+    }
+    match func {
+      WindowFunc::RowNumber
+      | WindowFunc::Rank
+      | WindowFunc::DenseRank
+      | WindowFunc::PercentRank
+      | WindowFunc::CumeDist => {
+        if arg_cnt != 0 {
+          return Err(Error::UndefinedFunction {
+            name: String::from(func_name),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        }
+      }
+      WindowFunc::Ntile => {
+        if arg_cnt != 1 {
+          return Err(Error::UndefinedFunction {
+            name: String::from(func_name),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        }
+      }
+      WindowFunc::Lag | WindowFunc::Lead => {
+        if !(1..=3).contains(&arg_cnt) {
+          return Err(Error::UndefinedFunction {
+            name: String::from(func_name),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        }
+      }
+      WindowFunc::Aggregate(agg) => {
+        let (min_arg, max_arg) = match agg {
+          AggFunc::Count => (0, 1),
+          AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
+          _ => (1, 1),
+        };
+        if arg_cnt < min_arg || arg_cnt > max_arg {
+          return Err(Error::UndefinedFunction {
+            name: String::from(func_name),
+            arg_li: self.arg_name_li(arena, arg_li),
+          });
+        }
+        match agg {
+          AggFunc::StringAgg => {
+            if let Some(first) = arg.as_mut() {
+              *first = self.cast_expr(*first, SqlType::Text, CastContext::Assignment)?;
+            }
+            if let Some(second) = offset.as_mut() {
+              *second = self.cast_expr(*second, SqlType::Text, CastContext::Assignment)?;
+            }
+          }
+          AggFunc::JsonbObjectAgg => {
+            if let Some(first) = arg.as_mut() {
+              *first = self.cast_expr(*first, SqlType::Text, CastContext::Assignment)?;
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    if distinct && !matches!(func, WindowFunc::Aggregate(_)) {
+      return Err(Error::Unsupported("DISTINCT window function"));
+    }
+    let partition_li = self.bind_window_partition(arena, window)?;
+    let order_range = self.bind_window_order(arena, window)?;
+    let frame = self.bind_frame(arena, window.frame)?;
+    let _ = modifier.order_li;
+    let result = match func {
+      WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::Ntile => {
+        SqlType::Int8
+      }
+      WindowFunc::PercentRank | WindowFunc::CumeDist => SqlType::Float8,
+      WindowFunc::Lag | WindowFunc::Lead => arg
+        .map(|expr| self.ty_of(expr).sql_type)
+        .unwrap_or(SqlType::Text),
+      WindowFunc::Aggregate(agg) => match agg {
+        AggFunc::Count => SqlType::Int8,
+        AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => SqlType::Numeric,
+        AggFunc::Sum => sum_result_type(
+          arg
+            .map(|expr| self.ty_of(expr).sql_type)
+            .unwrap_or(SqlType::Numeric),
+        ),
+        AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+        AggFunc::StringAgg => SqlType::Text,
+        AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+        _ => arg
+          .map(|expr| self.ty_of(expr).sql_type)
+          .unwrap_or(SqlType::Text),
+      },
+    };
+    let item = WindowItem {
+      func,
+      arg,
+      offset,
+      default,
+      partition_li,
+      order_li: order_range,
+      frame,
+    };
+    let index = self.plan.push_window_item(item)?;
+    self.record_window(index)?;
+    let slot = self.make_slot(Slot::Window(index))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        sql_type: result,
+        nullable: true,
+      },
+    )
+  }
+
+  pub(super) fn bind_window_partition(
+    &mut self,
+    arena: &AstArena<'_>,
+    window: &WindowDef<'_>,
+  ) -> Result<Range<u32>> {
+    let start = self.plan.mark_expr_ref();
+    for &item_id in arena.list_slice(window.partition_li) {
+      if matches!(arena.node(item_id), Node::Expr(_)) {
+        let expr = self.bind_expr(arena, ExprAstId(item_id.0))?;
+        self.plan.push_expr_ref(expr)?;
+      }
+    }
+    self.plan.range_tail(start)
+  }
+
+  pub(super) fn bind_window_order(
+    &mut self,
+    arena: &AstArena<'_>,
+    window: &WindowDef<'_>,
+  ) -> Result<Range<u32>> {
+    let start = self.plan.mark_sort_key();
+    for &item_id in arena.list_slice(window.order_li) {
+      let Node::OrderBy(item) = arena.node(item_id) else {
+        continue;
+      };
+      let expr = self.bind_order_item(arena, item)?;
+      self.plan.push_sort_key(expr)?;
+    }
+    self.plan.sort_range_tail(start)
+  }
+
+  pub(super) fn bind_order_item(
+    &mut self,
+    arena: &AstArena<'_>,
+    item: &OrderByItem<'_>,
+  ) -> Result<SortKey> {
+    let expr = self.bind_expr(arena, item.expr)?;
+    Ok(SortKey {
+      expr,
+      dir: item.dir,
+      null_order: item.nulls,
+    })
+  }
+
+  pub(super) fn bind_frame(
+    &mut self,
+    arena: &AstArena<'_>,
+    frame: Option<FrameClause>,
+  ) -> Result<Option<WindowFrame>> {
+    let Some(frame) = frame else {
+      return Ok(None);
+    };
+    let start = self.bind_frame_bound(arena, frame.start)?;
+    let end = match frame.end {
+      Some(bound) => Some(self.bind_frame_bound(arena, bound)?),
+      None => None,
+    };
+    Ok(Some(WindowFrame {
+      unit: frame.unit,
+      start,
+      end,
+      exclusion: frame.exclusion,
+    }))
+  }
+
+  pub(super) fn bind_frame_bound(
+    &mut self,
+    arena: &AstArena<'_>,
+    bound: FrameBound,
+  ) -> Result<FrameBoundKind> {
+    Ok(match bound {
+      FrameBound::UnboundedPreceding => FrameBoundKind::UnboundedPreceding,
+      FrameBound::Preceding(expr) => FrameBoundKind::Preceding(match expr {
+        Some(expr) => Some(self.bind_expr(arena, expr)?),
+        None => None,
+      }),
+      FrameBound::CurrentRow => FrameBoundKind::CurrentRow,
+      FrameBound::Following(expr) => FrameBoundKind::Following(match expr {
+        Some(expr) => Some(self.bind_expr(arena, expr)?),
+        None => None,
+      }),
+      FrameBound::UnboundedFollowing => FrameBoundKind::UnboundedFollowing,
+    })
+  }
+
+  /// Builds the error reported when an aggregate gets the wrong argument count.
+  pub(super) fn aggregate_arg_error(
+    &self,
+    arena: &AstArena<'_>,
+    arg_li: NodeList,
+    func: AggFunc,
+  ) -> Error {
+    Error::UndefinedFunction {
+      name: String::from(func.name()),
+      arg_li: self.arg_name_li(arena, arg_li),
+    }
+  }
+
+  /// Returns the bound argument at `index`, or an undefined-function error.
+  pub(super) fn aggregate_value(
+    &self,
+    arena: &AstArena<'_>,
+    arg_li: NodeList,
+    arg_item_li: &[Option<ExprId>],
+    index: usize,
+    func: AggFunc,
+  ) -> Result<ExprId> {
+    arg_item_li
+      .get(index)
+      .copied()
+      .flatten()
+      .ok_or_else(|| self.aggregate_arg_error(arena, arg_li, func))
+  }
+
+  /// Coerces an aggregate argument to a numeric type.
+  pub(super) fn coerce_numeric(&mut self, expr: ExprId) -> Result<ExprId> {
+    let ty = self.ty_of(expr);
+    if ty.sql_type == SqlType::Unknown {
+      return self.cast_expr(expr, SqlType::Numeric, CastContext::Implicit);
+    }
+    if !ty.sql_type.is_numeric() {
+      return Err(Error::TypeMismatch {
+        from: ty.sql_type.name(),
+        to: SqlType::Numeric.name(),
+      });
+    }
+    Ok(expr)
+  }
+
+  pub(super) fn contains_aggregate(&self, id: ExprId) -> bool {
+    let Some(node) = self.plan.expr_node_li.get(id.index()) else {
+      return false;
+    };
+    match node {
+      ExprNode::Param(slot) => matches!(
+        self.plan.slot_li.get(*slot as usize),
+        Some(Slot::Aggregate(_))
+      ),
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        self.contains_aggregate(*arg)
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        self.contains_aggregate(*left) || self.contains_aggregate(*right)
+      }
+      ExprNode::Case { when_li, default } => {
+        (when_li.start..when_li.end).any(|index| {
+          self
+            .plan
+            .expr_arg_li
+            .get(index as usize)
+            .is_some_and(|arg| self.contains_aggregate(*arg))
+        }) || self.contains_aggregate(*default)
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        (range.start..range.end).any(|index| {
+          self
+            .plan
+            .expr_arg_li
+            .get(index as usize)
+            .is_some_and(|arg| self.contains_aggregate(*arg))
+        })
+      }
+      _ => false,
+    }
+  }
+}
+
+/// Resolves a window function name.
+pub(super) fn window_func(name: &str) -> Option<WindowFunc> {
+  Some(match name {
+    "row_number" => WindowFunc::RowNumber,
+    "rank" => WindowFunc::Rank,
+    "dense_rank" => WindowFunc::DenseRank,
+    "percent_rank" => WindowFunc::PercentRank,
+    "cume_dist" => WindowFunc::CumeDist,
+    "ntile" => WindowFunc::Ntile,
+    "lag" => WindowFunc::Lag,
+    "lead" => WindowFunc::Lead,
+    other => WindowFunc::Aggregate(AggFunc::from_name(other)?),
+  })
+}
+
+/// PostgreSQL result type of `sum`: integer inputs widen to `int8`, and
+/// `int8`/`uint8`/`int128` inputs use exact `numeric`.
+pub(super) fn sum_result_type(arg: SqlType) -> SqlType {
+  match arg {
+    SqlType::Int1
+    | SqlType::Uint1
+    | SqlType::Int2
+    | SqlType::Uint2
+    | SqlType::Int4
+    | SqlType::Uint4 => SqlType::Int8,
+    SqlType::Float4 => SqlType::Float4,
+    SqlType::Float8 => SqlType::Float8,
+    _ => SqlType::Numeric,
+  }
+}
+
+pub(super) fn is_any(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
+  )
+}
+
+pub(super) fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {
+  match func_id {
+    FuncId::ToTsvector
+    | FuncId::ToTsquery
+    | FuncId::PlaintoTsquery
+    | FuncId::PhrasetoTsquery
+    | FuncId::WebsearchToTsquery => (1..=2).contains(&arg_cnt),
+    FuncId::TsRank | FuncId::TsRankCd => (2..=3).contains(&arg_cnt),
+    FuncId::JsonbSet | FuncId::JsonbInsert => (3..=4).contains(&arg_cnt),
+    FuncId::WidthBucket => (2..=4).contains(&arg_cnt),
+    FuncId::JsonbBuildObject => arg_cnt % 2 == 0,
+    FuncId::StringToArray | FuncId::ArrayToString => (2..=3).contains(&arg_cnt),
+    FuncId::Substr | FuncId::Substring => (2..=3).contains(&arg_cnt),
+    FuncId::Lpad | FuncId::Rpad => (2..=3).contains(&arg_cnt),
+    FuncId::Btrim | FuncId::Ltrim | FuncId::Rtrim => (1..=2).contains(&arg_cnt),
+    FuncId::Like | FuncId::LikeInsensitive => (2..=3).contains(&arg_cnt),
+    FuncId::Age => (1..=2).contains(&arg_cnt),
+    FuncId::Greatest | FuncId::Least => arg_cnt >= 1,
+    _ => true,
+  }
+}

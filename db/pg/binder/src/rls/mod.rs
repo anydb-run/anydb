@@ -1,0 +1,188 @@
+//! Row-level security policy composition and the `LEAKPROOF` pushdown barrier.
+//!
+//! PostgreSQL evaluates permissive policies with `OR`, restrictive policies
+//! with `AND`, and then `AND`s the two groups. A command without any
+//! contributing permissive policy is default-deny. `UPDATE` and
+//! `INSERT ... ON CONFLICT DO UPDATE` also require every affected sub-command's
+//! `WITH CHECK`, and a failed check raises SQLSTATE `42501`.
+//!
+//! Non-`LEAKPROOF` predicates must never run before the policy predicates:
+//! [`RlsExpr::split_pushdown`] keeps them above the security barrier, so a
+//! division-by-zero in a user qualifier cannot observe a row the policy hides.
+//! The Mode A `_scope_id` predicate is leakproof and stays below `BYPASSRLS`,
+//! because bypassing row policies never crosses a tenant boundary.
+
+use core::result::Result as CoreResult;
+
+use anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE;
+
+mod barrier;
+mod expr;
+mod plan;
+mod planner;
+mod policy;
+mod request;
+
+pub use barrier::{CheckBranch, FilterPlan, SecurityBarrier};
+pub use expr::RlsExpr;
+pub use plan::{RlsPlan, RlsRow};
+pub use planner::RlsPlanner;
+pub use policy::{RlsPolicy, SecurityMode};
+pub use request::{PlanCacheKey, RlsRequest};
+
+pub type RlsResult<T> = CoreResult<T, RlsError>;
+
+/// Failure raised while compiling or enforcing a row-security policy.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RlsError {
+  /// A policy rejected the new row during `WITH CHECK`.
+  #[error("row-level security policy {policy_id} rejected the row")]
+  PolicyViolation {
+    /// Identifier of the policy that failed its check expression.
+    policy_id: u64,
+  },
+
+  /// No permissive policy authorizes the command.
+  #[error("row-level security denies every row for this command")]
+  DefaultDeny,
+
+  /// The Mode A `_scope_id` predicate rejected the row.
+  #[error("row-level security scope check rejected the row")]
+  ScopeViolation,
+
+  /// A policy expression refers to a predicate the caller did not evaluate.
+  #[error("row-level security predicate {0:?} has no value")]
+  MissingPredicate(Box<str>),
+}
+
+impl RlsError {
+  /// PostgreSQL SQLSTATE exposed by the server layer.
+  #[inline]
+  pub const fn sqlstate(&self) -> &'static str {
+    SQLSTATE_INSUFFICIENT_PRIVILEGE
+  }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyCmd {
+  /// Every command.
+  All,
+  /// `SELECT`.
+  Select,
+  /// `INSERT`.
+  Insert,
+  /// `UPDATE`.
+  Update,
+  /// `DELETE`.
+  Delete,
+}
+
+impl PolicyCmd {
+  /// Whether this policy command participates in `op`.
+  #[inline]
+  pub const fn applies_to(self, op: Cmd) -> bool {
+    match op {
+      Cmd::Select => matches!(self, Self::All | Self::Select),
+      Cmd::Insert | Cmd::CopyFrom => matches!(self, Self::All | Self::Insert),
+      Cmd::Update => matches!(self, Self::All | Self::Update),
+      Cmd::Delete => matches!(self, Self::All | Self::Delete),
+      Cmd::Merge => matches!(
+        self,
+        Self::All | Self::Select | Self::Insert | Self::Update | Self::Delete
+      ),
+      Cmd::InsertOnConflictUpdate => {
+        matches!(self, Self::All | Self::Select | Self::Insert | Self::Update)
+      }
+    }
+  }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Cmd {
+  /// `SELECT`.
+  Select,
+  /// `INSERT`.
+  Insert,
+  /// `UPDATE`.
+  Update,
+  /// `DELETE`.
+  Delete,
+  /// `MERGE`, which can insert, update and delete.
+  Merge,
+  /// `COPY ... FROM`, which has `INSERT` semantics.
+  CopyFrom,
+  /// `INSERT ... ON CONFLICT DO UPDATE`.
+  InsertOnConflictUpdate,
+}
+
+impl Cmd {
+  /// Whether new rows are validated through `WITH CHECK`.
+  #[inline]
+  pub const fn needs_check(self) -> bool {
+    matches!(
+      self,
+      Self::Insert | Self::Update | Self::Merge | Self::CopyFrom | Self::InsertOnConflictUpdate
+    )
+  }
+
+  /// Actions whose `USING` predicate filters existing rows.
+  ///
+  /// An `UPDATE`, `DELETE` or `ON CONFLICT` that reads table columns also runs
+  /// the matching `FOR SELECT` policies, exactly as PostgreSQL 19 does.
+  #[inline]
+  pub const fn using_cmd_li(self, reads_column: bool) -> &'static [PolicyCmd] {
+    match self {
+      Self::Select => &[PolicyCmd::Select],
+      Self::Update => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Update]
+        } else {
+          &[PolicyCmd::Update]
+        }
+      }
+      Self::Delete => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Delete]
+        } else {
+          &[PolicyCmd::Delete]
+        }
+      }
+      Self::Merge => &[PolicyCmd::Select, PolicyCmd::Update, PolicyCmd::Delete],
+      Self::InsertOnConflictUpdate => {
+        if reads_column {
+          &[PolicyCmd::Select, PolicyCmd::Update]
+        } else {
+          &[PolicyCmd::Update]
+        }
+      }
+      Self::Insert | Self::CopyFrom => &[],
+    }
+  }
+
+  /// Actions whose `WITH CHECK` predicate validates new rows.
+  #[inline]
+  pub const fn check_cmd_li(self) -> &'static [PolicyCmd] {
+    match self {
+      Self::Insert | Self::CopyFrom => &[PolicyCmd::Insert],
+      Self::Update => &[PolicyCmd::Update],
+      Self::Merge | Self::InsertOnConflictUpdate => &[PolicyCmd::Insert, PolicyCmd::Update],
+      Self::Select | Self::Delete => &[],
+    }
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RlsPred {
+  /// Stable predicate name, unique inside one policy plan.
+  pub name: Box<str>,
+  /// Whether the expression is `LEAKPROOF`.
+  pub leakproof: bool,
+}
+
+impl RlsPred {
+  /// Builds one predicate.
+  #[inline]
+  pub fn new(name: impl Into<Box<str>>, leakproof: bool) -> Self {
+    Self {
+      name: name.into(),
+      leakproof,
+    }
+  }
+}

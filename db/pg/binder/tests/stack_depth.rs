@@ -72,6 +72,31 @@ fn nested_call_and_subselect_stop_before_overflow() {
 }
 
 #[test]
+fn row_security_policy_depth_is_bounded() {
+  let flat = format!("{}a = 0", "a = 0 AND ".repeat(50_000));
+  let nested = format!("{}a{}", "abs(".repeat(4_000), ")".repeat(4_000));
+  for using in [flat, nested] {
+    let ddl = format!(
+      "CREATE TABLE t (a int8);\
+       CREATE POLICY p ON t USING ({using});\
+       ALTER TABLE t ENABLE ROW LEVEL SECURITY;"
+    );
+    let sqlstate = match SchemaSnapshot::from_ddl(&ddl) {
+      Ok(schema) => bind_sql(
+        &schema,
+        ctx(),
+        RoleContext::role(RoleId::new(2)),
+        "SELECT a FROM t",
+      )
+      .expect_err("policy depth")
+      .sqlstate(),
+      Err(error) => error.sqlstate(),
+    };
+    assert_eq!(sqlstate, MAX_SQLSTATE);
+  }
+}
+
+#[test]
 fn ordinary_depth_still_binds() {
   let sql = format!("SELECT 1 FROM t WHERE {}a = 0", "a = 0 AND ".repeat(16));
   bind(&sql).expect("moderate depth");

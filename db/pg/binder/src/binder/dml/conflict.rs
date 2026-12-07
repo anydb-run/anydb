@@ -1,0 +1,429 @@
+//! `ON CONFLICT` target inference and action binding.
+
+use core::str::from_utf8;
+
+use anydb_base::ColId;
+use anydb_catalog::ConstraintKind;
+use anydb_parser::{
+  AstArena, ConflictAction as AstConflictAction, ConflictTarget, Expr, Node, OnConflict, SetExpr,
+  Stmt, parse,
+};
+use anydb_plan::{
+  Error, Result,
+  catalog::{CatalogView, TableSnapshot},
+  ir::{ConflictAction, DeferredAutoIdCol, OnConflictPlan},
+};
+use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
+
+use super::{
+  ArbiterSpec, Binder, ConflictOut, RelationBinding, Scope, canonical_expr_node,
+  canonical_index_elem, canonical_index_expr, canonical_pred_conjunct_li, conflict_priv,
+  elem_matches, expr_collation, index_elem_attr, name_text, plain_col_name, same_col_li,
+  split_elem,
+};
+
+impl<'c, C: CatalogView> Binder<'c, C> {
+  pub(super) fn bind_on_conflict(
+    &mut self,
+    arena: &AstArena<'_>,
+    on_conflict: Option<&OnConflict>,
+    table: &TableSnapshot,
+    alias: &str,
+    insert_col_li: &[ColId],
+  ) -> Result<ConflictOut> {
+    let Some(on_conflict) = on_conflict else {
+      return Ok((None, Vec::new()));
+    };
+    let action_name = match &on_conflict.action {
+      AstConflictAction::Update { .. } => "UPDATE",
+      AstConflictAction::Select { .. } => "SELECT",
+      AstConflictAction::Nothing => "NOTHING",
+    };
+    let mut target_col_attr_li: Vec<(String, String, String)> = Vec::new();
+    let mut target_expr_li = Vec::new();
+    let mut constraint_col_li = None;
+    let mut has_expr = false;
+    match &on_conflict.target {
+      ConflictTarget::Column(list) => {
+        for &node_id in arena.list_slice(*list) {
+          match arena.node(node_id) {
+            Node::Expr(Expr::ColumnRef { field_li, .. }) => {
+              if let Some(name) = name_text(arena, *field_li).last() {
+                target_col_attr_li.push((String::from(*name), String::new(), String::new()));
+              }
+            }
+            Node::Expr(Expr::Collate { expr, .. }) => {
+              let coll = match arena.node(node_id) {
+                Node::Expr(Expr::Collate { collation, .. }) => {
+                  let direct = name_text(arena, *collation)
+                    .last()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                  if direct.is_empty() {
+                    expr_collation(arena, *expr)
+                  } else {
+                    direct
+                  }
+                }
+                _ => String::new(),
+              };
+              if let Some(name) = plain_col_name(arena, *expr) {
+                target_col_attr_li.push((String::from(name), coll, String::new()));
+              } else {
+                has_expr = true;
+                target_expr_li.push(format!(
+                  "{}\x1f{coll}\x1f",
+                  canonical_index_expr(arena, *expr)
+                ));
+              }
+            }
+            Node::Expr(expr) => {
+              has_expr = true;
+              target_expr_li.push(format!("{}\x1f\x1f", canonical_expr_node(arena, expr)));
+            }
+            Node::Ident(ident) => {
+              target_col_attr_li.push((String::from(ident.as_str()), String::new(), String::new()));
+            }
+            Node::IndexElem(element) => {
+              if element.dir != SortDir::Default {
+                return Err(Error::OnConflictOrderNotAllowed);
+              }
+              if element.nulls != NullOrder::Default {
+                return Err(Error::OnConflictNullsNotAllowed);
+              }
+              let (coll, opclass) = index_elem_attr(arena, element);
+              if let Some(name) = plain_col_name(arena, element.expr) {
+                target_col_attr_li.push((String::from(name), coll, opclass));
+              } else {
+                has_expr = true;
+                target_expr_li.push(canonical_index_elem(arena, element));
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      ConflictTarget::Constraint(list) => {
+        let name = name_text(arena, *list).last().copied().unwrap_or_default();
+        let constraint = table
+          .meta
+          .constraint_li
+          .iter()
+          .find(|item| item.name.as_str() == name)
+          .ok_or_else(|| Error::ConstraintNotFound {
+            name: String::from(name),
+            table: String::from(table.meta.name.as_str()),
+          })?;
+        if constraint.kind == ConstraintKind::Exclusion
+          && matches!(
+            &on_conflict.action,
+            AstConflictAction::Update { .. } | AstConflictAction::Select { .. }
+          )
+        {
+          return Err(Error::OnConflictExclusion {
+            action: action_name,
+          });
+        }
+        if !matches!(
+          constraint.kind,
+          ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion
+        ) {
+          return Err(Error::OnConflictNoMatchingConstraint);
+        }
+        constraint_col_li = Some(constraint.col_li.clone());
+      }
+      ConflictTarget::None => {
+        if matches!(
+          &on_conflict.action,
+          AstConflictAction::Update { .. } | AstConflictAction::Select { .. }
+        ) {
+          return Err(Error::OnConflictMissingArbiter {
+            action: action_name,
+          });
+        }
+      }
+    }
+    let mut resolved_attr_li = Vec::with_capacity(target_col_attr_li.len());
+    let mut target_index_li = if let Some(col_li) = constraint_col_li {
+      col_li
+    } else {
+      let mut col_li = Vec::with_capacity(target_col_attr_li.len());
+      for (name, coll, opclass) in target_col_attr_li {
+        let col = table
+          .col_by_name(&name)
+          .ok_or_else(|| Error::UndefinedColumn { name })?;
+        col_li.push(col.col_id);
+        resolved_attr_li.push((col.col_id, coll, opclass));
+      }
+      col_li
+    };
+    let has_target = !matches!(on_conflict.target, ConflictTarget::None);
+    let arbiter_pred_li = on_conflict
+      .where_clause
+      .map(|expr| canonical_pred_conjunct_li(arena, expr))
+      .unwrap_or_default();
+    if has_target {
+      self.check_arbiter(
+        table,
+        &ArbiterSpec {
+          target_col_li: &target_index_li,
+          target_attr_li: &resolved_attr_li,
+          target_expr_li: &target_expr_li,
+          has_expr,
+          arbiter_pred_li: &arbiter_pred_li,
+          action: action_name,
+        },
+      )?;
+    }
+    for col_id in &target_index_li {
+      if table.col_by_id(*col_id).is_none() {
+        return Err(Error::Internal("arbiter column vanished"));
+      }
+    }
+    // PostgreSQL's inference allows repeated arbiter columns; plan keys stay
+    // deduplicated while the deparsed target keeps the user's spelling.
+    target_index_li.sort_unstable();
+    target_index_li.dedup();
+    let target_start = self.plan.mark_col_ref();
+    for col_id in &target_index_li {
+      self.plan.push_col_ref(*col_id)?;
+    }
+    let target_li = self.plan.col_range_tail(target_start)?;
+    let deferred_auto_id_li = if !has_target {
+      Vec::new()
+    } else {
+      table
+        .auto_id_col_li
+        .iter()
+        .filter(|col_id| !insert_col_li.contains(col_id) && !target_index_li.contains(col_id))
+        .map(|col_id| DeferredAutoIdCol { col_id: *col_id })
+        .collect()
+    };
+    let target_bound_li = Self::table_col_li(table);
+    let col_len = u32::try_from(target_bound_li.len()).unwrap_or(u32::MAX);
+    let mut excluded_li = target_bound_li.clone();
+    for col in &mut excluded_li {
+      col.slot = col.slot.saturating_add(col_len);
+      // PostgreSQL resolves unqualified `ON CONFLICT` references against the
+      // target row; `excluded` is only reachable through its qualifier.
+      col.hidden = true;
+    }
+    let mut scope_col_li = target_bound_li;
+    scope_col_li.extend(excluded_li);
+    let relation_li = vec![
+      Self::target_relation(table, alias),
+      RelationBinding {
+        alias: String::from("excluded"),
+        table_name: Some(String::from("excluded")),
+        col_start: col_len,
+        col_len,
+        table_id: None,
+      },
+    ];
+    self.push_scope(Scope {
+      col_li: scope_col_li,
+      relation_li,
+      query_level: self.query_level,
+    });
+    let where_clause = match on_conflict.where_clause {
+      Some(expr) => {
+        let pred = self.bind_expr(arena, expr)?;
+        Some(self.coerce_bool(pred)?)
+      }
+      None => None,
+    };
+    let action = match &on_conflict.action {
+      AstConflictAction::Nothing => ConflictAction::Nothing,
+      AstConflictAction::Update {
+        set_li,
+        where_clause,
+      } => {
+        let start = self.plan.mark_assignment();
+        for &node_id in arena.list_slice(*set_li) {
+          let Node::Assign(assign) = arena.node(node_id) else {
+            continue;
+          };
+          self.bind_assignment(arena, assign, table)?;
+        }
+        let set_li = self.plan.assignment_range_tail(start)?;
+        let where_clause = match where_clause {
+          Some(expr) => {
+            let pred = self.bind_expr(arena, *expr)?;
+            Some(self.coerce_bool(pred)?)
+          }
+          None => None,
+        };
+        ConflictAction::Update {
+          set_li,
+          where_clause,
+        }
+      }
+      AstConflictAction::Select {
+        lock_mode,
+        where_clause,
+      } => {
+        let where_clause = match where_clause {
+          Some(expr) => {
+            let pred = self.bind_expr(arena, *expr)?;
+            Some(self.coerce_bool(pred)?)
+          }
+          None => None,
+        };
+        ConflictAction::Select {
+          lock_mode: *lock_mode,
+          where_clause,
+        }
+      }
+    };
+    let (using_filter, check) = match action {
+      ConflictAction::Update { .. } => (
+        self.rls_using_pred(table, &Self::table_col_li(table), PolicyCommand::Update)?,
+        self.rls_check_pred(table, &Self::table_col_li(table), PolicyCommand::Update)?,
+      ),
+      ConflictAction::Select { .. } => (
+        self.rls_using_pred(table, &Self::table_col_li(table), PolicyCommand::Select)?,
+        None,
+      ),
+      ConflictAction::Nothing => (None, None),
+    };
+    let required_priv = conflict_priv(&action);
+    self.pop_scope()?;
+    Ok((
+      Some(OnConflictPlan {
+        target_li,
+        where_clause,
+        using_filter,
+        check,
+        action,
+        required_priv,
+      }),
+      deferred_auto_id_li,
+    ))
+  }
+
+  /// Rejects an arbiter that no unique or exclusion object can enforce.
+  pub(super) fn check_arbiter(&self, table: &TableSnapshot, spec: &ArbiterSpec<'_>) -> Result<()> {
+    let ArbiterSpec {
+      target_col_li,
+      target_attr_li,
+      target_expr_li,
+      has_expr,
+      arbiter_pred_li,
+      action,
+    } = spec;
+    let has_expr = *has_expr;
+    let has_custom_attr = target_attr_li
+      .iter()
+      .any(|(_, coll, opclass)| !coll.is_empty() || !opclass.is_empty());
+    let action = *action;
+    let mut target_li = target_col_li.to_vec();
+    target_li.sort_unstable();
+    target_li.dedup();
+    let arb_elem_li: Vec<(&str, &str, &str)> =
+      target_expr_li.iter().map(|s| split_elem(s)).collect();
+    let mut found = false;
+    // A plain column arbiter can never infer an expression index, and bare
+    // table constraints never carry an explicit custom collation or operator class.
+    if !has_expr && !has_custom_attr {
+      for constraint in &table.meta.constraint_li {
+        if !matches!(
+          constraint.kind,
+          ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion
+        ) {
+          continue;
+        }
+        if !same_col_li(&constraint.col_li, &target_li) {
+          continue;
+        }
+        if constraint.kind == ConstraintKind::Exclusion {
+          if action != "NOTHING" {
+            return Err(Error::OnConflictExclusion { action });
+          }
+          found = true;
+          continue;
+        }
+        found = true;
+      }
+    }
+    for index in &table.meta.index_li {
+      if !index.unique || !index.state.is_public() {
+        continue;
+      }
+      if let Some(pred_bytes) = &index.pred_raw {
+        if arbiter_pred_li.is_empty() {
+          continue;
+        }
+        let pred_sql = format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_bytes));
+        let Ok(parsed) = parse(&pred_sql) else {
+          continue;
+        };
+        let Some(&stmt_id) = parsed.stmt_li.first() else {
+          continue;
+        };
+        let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
+          continue;
+        };
+        let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
+          continue;
+        };
+        let Some(pred_expr) = core.where_clause else {
+          continue;
+        };
+        let idx_conjunct_li = canonical_pred_conjunct_li(&parsed.arena, pred_expr);
+        if idx_conjunct_li.is_empty()
+          || !idx_conjunct_li
+            .iter()
+            .all(|conj| arbiter_pred_li.contains(conj))
+        {
+          continue;
+        }
+      }
+      if !has_expr && index.expr_raw.is_some() {
+        continue;
+      }
+      if has_expr && index.expr_raw.is_none() {
+        continue;
+      }
+      if has_expr && let Some(raw) = &index.expr_raw {
+        let Ok(raw_str) = from_utf8(raw) else {
+          continue;
+        };
+        let idx_elem_li: Vec<(&str, &str, &str)> = raw_str.split('\0').map(split_elem).collect();
+        let all_idx_matched = idx_elem_li
+          .iter()
+          .all(|idx_e| arb_elem_li.iter().any(|arb_e| elem_matches(*idx_e, *arb_e)));
+        let all_arb_matched = arb_elem_li
+          .iter()
+          .all(|arb_e| idx_elem_li.iter().any(|idx_e| elem_matches(*idx_e, *arb_e)));
+        if !all_idx_matched || !all_arb_matched {
+          continue;
+        }
+      }
+      let attr_match = target_attr_li
+        .iter()
+        .all(|(arb_col, arb_coll, arb_opclass)| {
+          if arb_coll.is_empty() && arb_opclass.is_empty() {
+            return true;
+          }
+          index.key_col_li.iter().enumerate().any(|(pos, col_id)| {
+            if *col_id != *arb_col {
+              return false;
+            }
+            let (idx_coll, idx_opclass) = index.key_attr_li.get(pos).map_or(("", ""), |attr| {
+              (attr.collation.as_str(), attr.opclass.as_str())
+            });
+            (arb_coll.is_empty() || idx_coll == arb_coll.as_str())
+              && (arb_opclass.is_empty() || idx_opclass == arb_opclass.as_str())
+          })
+        });
+      if attr_match && same_col_li(&index.key_col_li, &target_li) {
+        found = true;
+      }
+    }
+    if found {
+      Ok(())
+    } else {
+      Err(Error::OnConflictNoMatchingConstraint)
+    }
+  }
+}

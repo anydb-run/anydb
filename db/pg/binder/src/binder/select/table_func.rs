@@ -1,0 +1,299 @@
+//! Set-returning functions in `FROM`.
+
+use anydb_base::SqlType;
+use anydb_expr::CastContext;
+use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
+use anydb_plan::{
+  Error, Result,
+  catalog::CatalogView,
+  ir::{PlanNode, TableFunc, TableFuncNode},
+};
+use hipstr::LocalHipStr;
+
+use super::{Binder, BoundColumn, FromOut, RelationBinding, ResolvedRelation, name_text};
+
+impl<C: CatalogView> Binder<'_, C> {
+  pub(super) fn bind_table_func_from(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    ordinality: bool,
+  ) -> Result<FromOut> {
+    let (schema_opt, name, raw_arg_li) = match arena.expr(expr) {
+      Expr::Func { name, arg_li, .. } => {
+        let part_li = name_text(arena, *name);
+        let schema_opt = if part_li.len() >= 2 {
+          part_li
+            .get(part_li.len() - 2)
+            .map(|s| s.to_ascii_lowercase())
+        } else {
+          None
+        };
+        let fn_name = part_li
+          .last()
+          .map(|name| name.to_ascii_lowercase())
+          .unwrap_or_default();
+        (schema_opt, fn_name, *arg_li)
+      }
+      _ => return Err(Error::Unsupported("set-returning function")),
+    };
+    let builtin_tf = schema_opt
+      .as_deref()
+      .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"));
+    // PostgreSQL exposes the same rows through `pg_show_all_settings()` and
+    // the `pg_settings` view; bind the function form as that view so both
+    // introspection styles observe identical columns and values.
+    if name == "pg_show_all_settings" && builtin_tf && arena.list_slice(raw_arg_li).is_empty() {
+      let part_li = vec!["pg_settings"];
+      let relation = self.resolve_relation(&part_li)?;
+      return match self.relation_of(&relation)? {
+        ResolvedRelation::Virtual(table) => self.scan_sys_view(&table),
+        ResolvedRelation::View(view) => self.scan_view(view),
+        ResolvedRelation::Table(_) => Err(Error::UndefinedTable {
+          name: String::from("pg_settings"),
+        }),
+      };
+    }
+    let func = match name.as_str() {
+      "unnest" if builtin_tf => TableFunc::Unnest,
+      "generate_series" if builtin_tf => TableFunc::GenerateSeries,
+      "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
+      "jsonb_each_text" if builtin_tf => TableFunc::JsonbEachText,
+      "jsonb_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
+      "jsonb_array_elements_text" if builtin_tf => TableFunc::JsonbArrayElementsText,
+      "jsonb_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
+      _ => TableFunc::ExtSrf,
+    };
+    let mut arg_id_li = Vec::new();
+    for &item_id in arena.list_slice(raw_arg_li) {
+      if matches!(arena.node(item_id), Node::Expr(_)) {
+        arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+      }
+    }
+    let ext_def = if func == TableFunc::ExtSrf {
+      let arg_ty_li: Vec<SqlType> = arg_id_li
+        .iter()
+        .map(|arg| self.ty_of(*arg).sql_type)
+        .collect();
+      let def = self
+        .resolve_plugin_func(schema_opt.as_deref(), &name, &arg_ty_li)
+        .filter(|d| d.returns_set())
+        .ok_or(Error::Unsupported("set-returning function"))?;
+      let fixed = def.arg_ty_li.len();
+      if arg_id_li.len() < fixed || (!def.variadic && arg_id_li.len() > fixed) {
+        return Err(Error::UndefinedFunction {
+          name,
+          arg_li: String::new(),
+        });
+      }
+      for (index, &target) in def.arg_ty_li.iter().enumerate() {
+        if let Some(arg) = arg_id_li.get_mut(index)
+          && !matches!(
+            target,
+            SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
+          )
+        {
+          *arg = self.cast_expr(*arg, target, CastContext::Implicit)?;
+        }
+      }
+      Some(def)
+    } else {
+      None
+    };
+    let start = self.plan.mark_expr_ref();
+    let arg_cnt = arg_id_li.len();
+    for arg in arg_id_li {
+      self.plan.push_expr_ref(arg)?;
+    }
+    let arg_li = self.plan.range_tail(start)?;
+    let mut col_li = Vec::new();
+    if let Some(def) = &ext_def {
+      if !def.out_col_li.is_empty() {
+        for (idx, (cname, cty)) in def.out_col_li.iter().enumerate() {
+          col_li.push(BoundColumn {
+            name: LocalHipStr::from(cname.as_str()),
+            sql_type: *cty,
+            nullable: true,
+            slot: u32::try_from(idx).unwrap_or(u32::MAX),
+            hidden: false,
+            system: false,
+          });
+        }
+      } else {
+        col_li.push(BoundColumn {
+          name: LocalHipStr::from(name.as_str()),
+          sql_type: def.ret_ty,
+          nullable: true,
+          slot: 0,
+          hidden: false,
+          system: false,
+        });
+      }
+    } else if matches!(func, TableFunc::JsonbEach | TableFunc::JsonbEachText) {
+      let value_ty = if func == TableFunc::JsonbEachText {
+        SqlType::Text
+      } else {
+        SqlType::Jsonb
+      };
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("key"),
+        sql_type: SqlType::Text,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("value"),
+        sql_type: value_ty,
+        nullable: true,
+        slot: 1,
+        hidden: false,
+        system: false,
+      });
+    } else if matches!(
+      func,
+      TableFunc::JsonbArrayElements | TableFunc::JsonbArrayElementsText
+    ) {
+      let value_ty = if func == TableFunc::JsonbArrayElementsText {
+        SqlType::Text
+      } else {
+        SqlType::Jsonb
+      };
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("value"),
+        sql_type: value_ty,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+    } else if func == TableFunc::JsonbObjectKeys {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("jsonb_object_keys"),
+        sql_type: SqlType::Text,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+    } else if func == TableFunc::GenerateSeries {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("generate_series"),
+        sql_type: SqlType::Int8,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
+    } else {
+      for index in 0..arg_cnt.max(1) {
+        col_li.push(BoundColumn {
+          name: LocalHipStr::from(if index == 0 {
+            String::from(name.as_str())
+          } else {
+            format!("{name}{}", index + 1)
+          }),
+          sql_type: SqlType::Text,
+          nullable: true,
+          slot: u32::try_from(index).unwrap_or(u32::MAX),
+          hidden: false,
+          system: false,
+        });
+      }
+    }
+    if ordinality {
+      let slot = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from(String::from("ordinality")),
+        sql_type: SqlType::Int8,
+        nullable: false,
+        slot,
+        hidden: false,
+        system: false,
+      });
+    }
+    let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
+    let plan = self.make_node(PlanNode::TableFunc(TableFuncNode {
+      func,
+      ext_func_name: ext_def.as_ref().map(|d| LocalHipStr::from(d.name.as_str())),
+      arg_li,
+      ordinality,
+      col_len,
+    }))?;
+    Ok(FromOut {
+      plan,
+      col_li,
+      relation_li: vec![RelationBinding {
+        alias: String::from(name.as_str()),
+        table_name: Some(String::from(name.as_str())),
+        col_start: 0,
+        col_len,
+        table_id: None,
+      }],
+      lateral: false,
+      uses_outer: false,
+    })
+  }
+
+  pub(super) fn bind_rows_from(
+    &mut self,
+    arena: &AstArena<'_>,
+    list: NodeList,
+    ordinality: bool,
+  ) -> Result<FromOut> {
+    let start = self.plan.mark_expr_ref();
+    let mut arg_cnt = 0;
+    for &item_id in arena.list_slice(list) {
+      if matches!(arena.node(item_id), Node::Expr(_)) {
+        let arg = self.bind_expr(arena, ExprAstId(item_id.0))?;
+        self.plan.push_expr_ref(arg)?;
+        arg_cnt += 1;
+      }
+    }
+    let arg_li = self.plan.range_tail(start)?;
+    let plan = self.make_node(PlanNode::TableFunc(TableFuncNode {
+      func: TableFunc::RowsFrom,
+      ext_func_name: None,
+      arg_li,
+      ordinality,
+      col_len: arg_cnt + u32::from(ordinality),
+    }))?;
+    let mut col_li = Vec::new();
+    for index in 0..arg_cnt.max(1) {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from(format!("column{}", index + 1)),
+        sql_type: SqlType::Text,
+        nullable: true,
+        slot: index,
+        hidden: false,
+        system: false,
+      });
+    }
+    if ordinality {
+      let slot = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from(String::from("ordinality")),
+        sql_type: SqlType::Int8,
+        nullable: false,
+        slot,
+        hidden: false,
+        system: false,
+      });
+    }
+    let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
+    Ok(FromOut {
+      plan,
+      col_li,
+      relation_li: vec![RelationBinding {
+        alias: String::from("rows_from"),
+        table_name: None,
+        col_start: 0,
+        col_len,
+        table_id: None,
+      }],
+      lateral: false,
+      uses_outer: false,
+    })
+  }
+}
