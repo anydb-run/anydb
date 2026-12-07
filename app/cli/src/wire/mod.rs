@@ -3,4 +3,4 @@
 mod client;
 mod tls;
 
-pub use client::{ClientCfg, HashPage, PgClient};
+pub use client::{ClientCfg, PgClient};

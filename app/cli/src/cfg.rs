@@ -145,7 +145,6 @@ pub struct CliFileCfg {
   /// Tenant selected for the session.
   pub tenant: Option<String>,
   /// API v2 keyspace prefix shared by every engine.
-  #[serde(alias = "keyspace")]
   pub keyspace_prefix: Option<String>,
   /// PD HTTP address.
   pub pd: Option<String>,

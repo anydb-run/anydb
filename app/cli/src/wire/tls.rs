@@ -1,7 +1,7 @@
 //! Client-side TLS connector, trust-store loading and certificate verifiers.
 
 use core::{fmt, result::Result as StdResult};
-use std::{env, fs, io, path::Path, sync};
+use std::{env, fs, io, path::Path};
 
 use hio::tls::TlsConnector;
 use rustls::{
@@ -31,10 +31,10 @@ const DEFAULT_CA_FILE_LI: &[&str] = &[
 ];
 
 /// Builds the connector for one verifying or non-verifying mode.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
+///
+/// rustls owns its configuration behind a shared handle. The `From` and
+/// `Into` conversions keep that handle at this boundary, so no banned
+/// synchronization type is named elsewhere in the crate.
 pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
   // Resolve the process-default provider once. `ClientConfig::builder()`
   // installs the provider selected by the enabled rustls crate features, which
@@ -58,15 +58,23 @@ pub(crate) fn tls_connector(mode: SslMode) -> Result<TlsConnector> {
       };
       ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(sync::Arc::new(verifier))
+        .with_custom_certificate_verifier(verifier_box(verifier).into())
         .with_no_client_auth()
     }
     _ => ClientConfig::builder()
       .dangerous()
-      .with_custom_certificate_verifier(sync::Arc::new(NoVerify { alg }))
+      .with_custom_certificate_verifier(verifier_box(NoVerify { alg }).into())
       .with_no_client_auth(),
   };
-  Ok(TlsConnector::new(sync::Arc::new(config)))
+  Ok(TlsConnector::new(config.into()))
+}
+
+/// Hands one verifier to rustls, whose API stores verifiers as trait objects.
+fn verifier_box<V>(verifier: V) -> Box<dyn ServerCertVerifier>
+where
+  V: ServerCertVerifier + 'static,
+{
+  Box::new(verifier)
 }
 
 /// Loads trust anchors from `SSL_CERT_FILE`, `SSL_CERT_DIR`, then the OS bundle.

@@ -149,7 +149,7 @@ fn global_flags_after_subcommand_are_seen() {
 }
 
 #[test]
-fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
+fn keyspace_prefix_selection_and_defaults() {
   let parsed = parse_match(&["--keyspace-prefix", "prod", "shell"]);
   let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("cli prefix");
   assert_eq!(cfg.keyspace_prefix, "prod");
@@ -166,6 +166,23 @@ fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
   let cfg = build_cfg(&parse_match(&["shell"]), CliFileCfg::default()).expect("default prefix");
   assert_eq!(cfg.keyspace_prefix, "anydb");
   assert!(!cfg.keyspace_prefix_explicit);
+}
+
+#[test]
+fn removed_keyspace_alias_is_rejected() {
+  let result = configure_cmd(Command::new("anydb")).try_get_matches_from([
+    "anydb",
+    "--keyspace",
+    "prod",
+    "shell",
+  ]);
+  assert!(result.is_err());
+
+  let path = temp_path("keyspace_alias");
+  fs::write(&path, "keyspace: prod\n").expect("write config");
+  let file = load_file_cfg(Some(&path)).expect("load config");
+  fs::remove_file(&path).expect("remove config");
+  assert_eq!(file.keyspace_prefix, None);
 }
 
 #[test]
