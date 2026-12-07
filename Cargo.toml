@@ -54,6 +54,13 @@ members = [
   "engine/cdc",
   "sql/ir",
   "sql/vm",
+  "db/mariadb/err",
+  "db/mariadb/proto",
+  "db/mariadb/parser",
+  "db/mariadb/server",
+  "db/mariadb/sysview",
+  "db/mariadb/psm",
+  "db/mariadb/repl",
   "tests/diff_tier1",
   "tests/verify_e2e"
 ]
@@ -279,6 +286,34 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_sql_vm]
 path = "sql/vm"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_err]
+path = "db/mariadb/err"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_proto]
+path = "db/mariadb/proto"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_parser]
+path = "db/mariadb/parser"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_server]
+path = "db/mariadb/server"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_sysview]
+path = "db/mariadb/sysview"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_psm]
+path = "db/mariadb/psm"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mariadb_repl]
+path = "db/mariadb/repl"
 version = "0.1.0"
 
 # Application shells.
