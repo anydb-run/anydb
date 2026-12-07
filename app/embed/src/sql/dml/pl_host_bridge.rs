@@ -13,10 +13,10 @@ pub(crate) async fn build_pl_host(
   auth: &SessionIdentity,
   bypass_rls: bool,
   txn: &mut SqlTxn,
-  host_opt: PlHostOpts,
+  host_cfg: PlHostCfg,
   guc: &HashMap<String, String>,
 ) -> PgResult<PlSessionHost> {
-  let loaded_name_li = if host_opt.full_snapshot {
+  let loaded_name_li = if host_cfg.full_snapshot {
     all_table_name_li(engine, auth)
   } else {
     Vec::new()
@@ -26,10 +26,10 @@ pub(crate) async fn build_pl_host(
     auth,
     bypass_rls,
     txn,
-    budget: host_opt.budget,
+    budget: host_cfg.budget,
     guc,
     loaded_name_li: &loaded_name_li,
-    all_table_meta: host_opt.full_snapshot,
+    all_table_meta: host_cfg.full_snapshot,
     trigger_table_id: None,
   })
   .await?;
@@ -161,7 +161,7 @@ pub(super) async fn build_pl_host_scoped(
     }
     table_map.insert(lower, PlMemTable { meta, row_li });
   }
-  let sys_host = build_sys_host_for_parts(engine, auth, &catalog, guc, 0, budget);
+  let sys_host = build_sys_host_for_part(engine, auth, &catalog, guc, 0, budget);
   let host =
     PlSessionHost::new(catalog, bind_ctx, role_ctx, table_map).with_sys_host(Some(sys_host));
   Ok((host, baseline))

@@ -59,7 +59,7 @@ use itoa::Buffer;
 
 use super::{
   exec_bridge::{
-    BridgeCtx, PgHost, assignment_li, build_sys_host_for_parts, col_ref_li, encode_pk_handle,
+    BridgeCtx, PgHost, assignment_li, build_sys_host_for_part, col_ref_li, encode_pk_handle,
     exec_diag, execute_query_plan, expr_ref_li, extract_dml_pk_range_li,
     extract_pk_point_handle_li, flush_exec_host, from_row_image, handle_col, internal, pk_col_li,
     prepare_exec_host, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
@@ -163,9 +163,9 @@ pub(crate) struct DmlOut {
   pub copy_in: Option<CopyInPayload>,
 }
 
-/// Options for building one synchronous PL/pgSQL host.
+/// Configuration for building one synchronous PL/pgSQL host.
 #[derive(Clone, Copy)]
-pub(crate) struct PlHostOpts {
+pub(crate) struct PlHostCfg {
   /// Whether to load every row of the database tables.
   pub full_snapshot: bool,
   /// Statement budget forwarded to catalog reads and sequence refills.
