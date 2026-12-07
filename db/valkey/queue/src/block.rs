@@ -18,7 +18,7 @@ use std::{collections::VecDeque, rc::Rc, time::Instant};
 
 use anydb_valkey_store::key_hash8;
 use hio::{
-  chan::oneshot::OneshotRx,
+  chan::{RecvTimeoutErr, oneshot::OneshotRx},
   time::{Sleep, sleep_until},
 };
 use ihash::{HashMap, HashMapExt};
@@ -243,4 +243,19 @@ pub(crate) enum BlockOutcome {
   TimedOut,
   /// The waiter channel closed.
   Closed,
+}
+
+/// Awaits one wake or the absolute client deadline.
+pub(crate) async fn await_wake(rx: &mut OneshotRx<()>, deadline: Option<Instant>) -> BlockOutcome {
+  match deadline {
+    Some(at) => match rx.recv_with_timer(DeadlineWait::new(at)).await {
+      Ok(()) => BlockOutcome::Woken,
+      Err(RecvTimeoutErr::Timeout) => BlockOutcome::TimedOut,
+      Err(RecvTimeoutErr::Closed) => BlockOutcome::Closed,
+    },
+    None => match rx.await {
+      Ok(()) => BlockOutcome::Woken,
+      Err(_) => BlockOutcome::Closed,
+    },
+  }
 }

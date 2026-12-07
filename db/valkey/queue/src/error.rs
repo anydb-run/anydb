@@ -34,6 +34,21 @@ pub enum Error {
   /// A sorted-set row is malformed or out of order.
   #[error("corrupt valkey sorted set")]
   CorruptZSet,
+  /// A stream row is malformed or out of order.
+  #[error("corrupt valkey stream")]
+  CorruptStream,
+  /// A stream identifier is malformed or violates monotonicity.
+  #[error("invalid valkey stream id")]
+  InvalidId,
+  /// The addressed stream does not exist.
+  #[error("valkey stream does not exist")]
+  NoStream,
+  /// The addressed consumer group does not exist.
+  #[error("valkey consumer group does not exist")]
+  NoGroup,
+  /// A consumer group with that name already exists.
+  #[error("valkey consumer group already exists")]
+  BusyGroup,
   /// One chunk exceeds the configured element ceiling.
   #[error("valkey queue chunk exceeds the element limit")]
   ChunkLimit,

@@ -7,10 +7,9 @@
 use std::time::{Duration, Instant};
 
 use anydb_kv::KvClient;
-use hio::chan::{RecvTimeoutErr, oneshot::OneshotRx};
 
 use crate::{
-  block::{BlockOutcome, DeadlineWait, deadline_of},
+  block::{BlockOutcome, await_wake, deadline_of},
   engine::ValkeyQueue,
   error::{Error, Result},
   list::{ListPop, ListSide},
@@ -143,20 +142,5 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
       }
     }
-  }
-}
-
-/// Awaits one wake or the absolute client deadline.
-async fn await_wake(rx: &mut OneshotRx<()>, deadline: Option<Instant>) -> BlockOutcome {
-  match deadline {
-    Some(at) => match rx.recv_with_timer(DeadlineWait::new(at)).await {
-      Ok(()) => BlockOutcome::Woken,
-      Err(RecvTimeoutErr::Timeout) => BlockOutcome::TimedOut,
-      Err(RecvTimeoutErr::Closed) => BlockOutcome::Closed,
-    },
-    None => match rx.await {
-      Ok(()) => BlockOutcome::Woken,
-      Err(_) => BlockOutcome::Closed,
-    },
   }
 }

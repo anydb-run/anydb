@@ -196,6 +196,17 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     Ok(view.0.scan(begin, end, limit).await?)
   }
 
+  /// Scans one logical user range in descending key order through `view`.
+  pub(crate) async fn view_scan_reverse(
+    &self,
+    view: &View<'_, B>,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> Result<Vec<Pair>> {
+    Ok(view.0.scan_reverse(begin, end, limit).await?)
+  }
+
   /// Loads metadata rows through `view`, splitting out expired containers.
   pub(crate) async fn load_meta_view(
     &self,
@@ -378,18 +389,28 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     self.pump_wake();
   }
 
+  /// Wakes every waiter registered on one key.
+  ///
+  /// Stream entries are retained after a read, so one append must let every
+  /// blocked reader recheck the key instead of serving only the oldest one.
+  pub(crate) fn dispatch_key_all(&self, key: &[u8]) {
+    self.dispatch_key(key, usize::MAX);
+  }
+
   /// Translates one CDC key event into local waiter wakeups.
   ///
-  /// Only blocking list consumers are routed; a metadata invalidation or an
-  /// unrelated consumer class is ignored. Returns the number of events handled.
+  /// Only blocking list and stream readers are routed; a metadata
+  /// invalidation or an unrelated consumer class is ignored. Returns the
+  /// number of events handled.
   pub fn on_watch_event(&self, event: &WatchEvent) -> usize {
-    if event.kind != WatchKind::BlockingList {
-      return 0;
-    }
     let Some(key) = event.key() else {
       return 0;
     };
-    self.dispatch_key(key, 1);
+    match event.kind {
+      WatchKind::BlockingList => self.dispatch_key(key, 1),
+      WatchKind::StreamRead => self.dispatch_key_all(key),
+      WatchKind::SysMeta | WatchKind::Generic => return 0,
+    }
     1
   }
 
@@ -470,7 +491,7 @@ pub(crate) fn owns_external(meta: &ValkeyMeta) -> bool {
   if meta.kind == ValkeyType::ZSet {
     return meta.encoding_tag() == ZSET_ENC_EXTERNAL;
   }
-  false
+  meta.kind == ValkeyType::Stream
 }
 
 /// Whether one container TTL already elapsed.

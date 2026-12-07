@@ -5,7 +5,7 @@ use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_fory::Frame;
 use anydb_valkey_queue::{
   KeyWakeInbox, QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk,
-  decode_i64, encode_chunk, encode_i64, queue_seq_key, watch_cfg,
+  decode_i64, encode_chunk, encode_i64, queue_seq_key, stream_watch_kind, watch_cfg,
 };
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 use hio::IoResult;
@@ -107,6 +107,7 @@ fn keys_and_watch_cfg_target_valkey() {
   assert_eq!(key, keyspace.pack(&logical));
   assert_eq!(watch_cfg(Tso::ZERO).engine(), Some(EngineKind::Valkey));
   assert_eq!(blocking_watch_kind(), WatchKind::BlockingList);
+  assert_eq!(stream_watch_kind(), WatchKind::StreamRead);
   let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
   assert_eq!(seq.seq_id(), 9);
 }
@@ -133,4 +134,9 @@ fn watch_event_routes_only_blocking_list_keys() {
     ..watch_event(b"q")
   };
   assert!(!inbox.apply_watch_event(&other));
+  let stream = WatchEvent {
+    kind: WatchKind::StreamRead,
+    ..watch_event(b"s")
+  };
+  assert!(inbox.apply_watch_event(&stream));
 }
