@@ -31,6 +31,25 @@ async fn exec_all(
   Ok(())
 }
 
+async fn first_col(
+  session: &mut SessionHandle,
+  sql: &str,
+) -> Result<Vec<String>, Box<dyn error::Error>> {
+  let out = exec(session, sql).await?;
+  Ok(
+    out
+      .row_li
+      .iter()
+      .filter_map(|row| row.first())
+      .map(|cell| {
+        cell.as_deref().map_or_else(String::new, |raw| {
+          from_utf8(raw).unwrap_or_default().to_owned()
+        })
+      })
+      .collect(),
+  )
+}
+
 async fn scalar(session: &mut SessionHandle, sql: &str) -> Result<String, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;
   Ok(
@@ -199,6 +218,60 @@ fn miniflux_compat_suite() -> TestResult {
       "2"
     );
 
+    // `USING` after `ALTER COLUMN ... TYPE` is case-insensitive, and the
+    // trailing expression must not be folded into the target type. Each
+    // expression names a different scalar type than the `text` target, so a
+    // case-sensitive split would misclassify the column.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_using (id int8, label text)",
+        "ALTER TABLE app_using ALTER COLUMN id TYPE text USING (id::bigint)::text",
+        "ALTER TABLE app_using ALTER COLUMN label SET DATA TYPE text USING (label::int4)::text",
+      ],
+    )
+    .await?;
+    for column in ["id", "label"] {
+      let sql = format!(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_name = 'app_using' AND column_name = '{column}'"
+      );
+      assert_eq!(scalar(&mut session, &sql).await?, "text");
+    }
+    exec(
+      &mut session,
+      "ALTER TABLE app_using ALTER COLUMN id SET DATA TYPE text Using (id::int8)::text",
+    )
+    .await?;
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_name = 'app_using' AND column_name = 'id'",
+      )
+      .await?,
+      "text"
+    );
+
+    // PostgreSQL 19 `extract(hour from interval)` keeps the hour carry.
+    for (sql, want) in [
+      (
+        "SELECT (extract(hour from interval '2 days 03:00:00') = 3)::text",
+        "true",
+      ),
+      (
+        "SELECT (extract(hour from interval '27 hours') = 27)::text",
+        "true",
+      ),
+      (
+        "SELECT (extract(hour from timestamp '2026-01-03 03:00:00' \
+         - timestamp '2026-01-01 00:00:00') = 3)::text",
+        "true",
+      ),
+    ] {
+      assert_eq!(scalar(&mut session, sql).await?, want);
+    }
+
     // `now()` is fixed for every row of one statement.
     exec_all(
       &mut session,
@@ -216,6 +289,32 @@ fn miniflux_compat_suite() -> TestResult {
       .await?,
       "1"
     );
+
+    // Multi-row `INSERT`/`UPDATE ... RETURNING now()` reuses one timestamp.
+    exec_all(
+      &mut session,
+      &[
+        "CREATE TABLE app_now_multi (id int8)",
+        "INSERT INTO app_now_multi (id) VALUES (1), (2), (3)",
+      ],
+    )
+    .await?;
+    for sql in [
+      "INSERT INTO app_now_multi (id) VALUES (4), (5), (6) RETURNING now()",
+      "UPDATE app_now_multi SET id = id + 10 WHERE id <= 3 RETURNING now()",
+    ] {
+      let ts_li = first_col(&mut session, sql).await?;
+      assert_eq!(ts_li.len(), 3);
+      assert!(ts_li.iter().all(|ts| ts == &ts_li[0]));
+    }
+    for sql in [
+      "WITH ins AS (INSERT INTO app_now_multi (id) VALUES (7), (8), (9) \
+       RETURNING now() AS ts) SELECT count(DISTINCT ts) FROM ins",
+      "WITH upd AS (UPDATE app_now_multi SET id = id + 100 \
+       RETURNING now() AS ts) SELECT count(DISTINCT ts) FROM upd",
+    ] {
+      assert_eq!(scalar(&mut session, sql).await?, "1");
+    }
 
     Ok(())
   }))

@@ -196,6 +196,8 @@ pub(super) struct LockRefreshReq<'a> {
   pub(super) extra: &'a [OwnedDatum],
   pub(super) snap_val_li: &'a [(ColId, OwnedDatum)],
   pub(super) snap_eval_row: DataRow,
+  /// Statement timestamp shared by the initial scan and the refresh.
+  pub(super) now_micro: i64,
 }
 
 pub(super) type RefreshedDmlRow = (Option<Vec<u8>>, Vec<(ColId, OwnedDatum)>, DataRow);
@@ -216,6 +218,7 @@ pub(super) async fn lock_and_refresh_dml_row(
     extra,
     snap_val_li,
     snap_eval_row,
+    now_micro,
   } = req;
   if !txn.isolation().is_read_committed() {
     txn
@@ -244,7 +247,7 @@ pub(super) async fn lock_and_refresh_dml_row(
     let eval_env = EvalEnv {
       host: sys_host,
       policy: dialect_policy::<PgDialect>(),
-      now_micro: Some(now_us()),
+      now_micro: Some(now_micro),
       effect: sys_host.and_then(|host| host.effect()),
     };
     if !predicate_holds_env(plan_ref, filter, &fresh_eval, slot, eval_env).map_err(exec_diag)? {

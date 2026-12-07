@@ -147,7 +147,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
-        now_micro: Some(now_us()),
+        now_micro: Some(bridge.stmt_now_micro),
         effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = delete.filter
@@ -168,6 +168,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           extra,
           snap_val_li: &value_li,
           snap_eval_row: eval_row,
+          now_micro: bridge.stmt_now_micro,
         },
       )
       .await?
@@ -231,6 +232,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           plan_ref,
           slot,
           sys_host,
+          now_micro: bridge.stmt_now_micro,
           range: delete.returning_li.clone(),
           returning_old_new: delete.returning_old_new.as_ref(),
           old_row: Some(&value_li),

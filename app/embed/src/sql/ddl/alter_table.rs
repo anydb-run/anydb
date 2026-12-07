@@ -180,9 +180,14 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           .or_else(|| lower.find(" type ").map(|pos| pos + " type ".len()));
         if let Some(start) = type_start {
           let rest = text.get(start..).unwrap_or_default().trim();
-          let type_src = rest
-            .split_once(" using ")
-            .map_or(rest, |(head, _)| head)
+          // ASCII lowercasing preserves byte offsets, so the optional `USING`
+          // suffix is located whatever its case without slicing `rest` on a
+          // Unicode-lowercase byte boundary.
+          let rest_low = rest.to_ascii_lowercase();
+          let type_src = rest_low
+            .find(" using ")
+            .and_then(|pos| rest.get(..pos))
+            .unwrap_or(rest)
             .trim();
           let (ty, elem) = resolve_type_and_elem(type_src);
           col.pg_type = ty;

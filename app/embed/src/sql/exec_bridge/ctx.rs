@@ -22,6 +22,8 @@ pub(crate) struct BridgeCtx<'a> {
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
   pub txn_start_ts: u64,
+  /// Wall-clock timestamp captured once at statement entry, in microseconds.
+  pub stmt_now_micro: i64,
   /// GIN mutations staged by the current transaction.
   pub gin_pending: Rc<RefCell<GinPending>>,
   /// Whether the GIN index is consistent with this statement's snapshot.
@@ -221,6 +223,8 @@ pub(crate) async fn execute_query_plan_rc(
     let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
       .with_abort(ctx.abort.clone())
       .with_effect(Rc::clone(&ctx.effect));
+    // Every operator of the statement observes the same `now()`.
+    exec_ctx.now_micro = ctx.stmt_now_micro;
     if let Some(host) = sys_host {
       exec_ctx = exec_ctx.with_sys_host(host);
     }

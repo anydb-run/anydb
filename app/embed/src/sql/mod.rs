@@ -478,6 +478,8 @@ pub struct EmbedSqlSession {
   session_timeout: TimeoutCfg,
   txn: Option<Rc<Mutex<SqlTxn>>>,
   txn_start: Option<Instant>,
+  /// Wall-clock timestamp fixed for the current statement, in microseconds.
+  stmt_now_micro: i64,
   txn_state: TransactionStatus,
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,

@@ -31,6 +31,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
+      self.stmt_now_micro = now_us();
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
@@ -337,6 +338,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
     Box::pin(async move {
+      self.stmt_now_micro = now_us();
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
