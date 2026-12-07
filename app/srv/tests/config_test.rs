@@ -1,4 +1,4 @@
-//! CLI and `.nt` precedence, aliases and validation.
+//! CLI and `.nt` precedence, legacy-key rejection and validation.
 
 use anydb_base::EngineKind;
 use anydb_net::TlsMode;
@@ -27,15 +27,15 @@ fn default_is_documented_value() {
 #[test]
 fn cli_overrides_file_and_file_overrides_default() {
   let file: FileCfg = serde_nt::from_str(
-    "keyspace: file_ks\nworker_core_cnt: 3\nautoid:\n  max_entries: 128\n  min_step: 4\n",
+    "keyspace_prefix: file_ks\nworker_core_cnt: 3\nautoid:\n  max_entry: 128\n  min_step: 4\n",
   )
   .expect("parse nested text");
   let cfg = config::build_cfg(
     &matches(&[
       "anydb",
-      "--keyspace",
+      "--keyspace-prefix",
       "cli_ks",
-      "--autoid-max-entries",
+      "--autoid-max-entry",
       "64",
     ]),
     file,
@@ -48,10 +48,11 @@ fn cli_overrides_file_and_file_overrides_default() {
 }
 
 #[test]
-fn autoid_accepts_both_singular_and_plural_key() {
-  let plural: FileCfg = serde_nt::from_str("autoid:\n  max_entries: 99\n").expect("plural alias");
+fn autoid_accepts_only_the_singular_key() {
+  let plural: FileCfg =
+    serde_nt::from_str("autoid:\n  max_entries: 99\n").expect("unknown key is ignored");
   let singular: FileCfg = serde_nt::from_str("autoid:\n  max_entry: 99\n").expect("singular key");
-  assert_eq!(plural.autoid.expect("plural").max_entry, Some(99));
+  assert_eq!(plural.autoid.expect("plural").max_entry, None);
   assert_eq!(singular.autoid.expect("singular").max_entry, Some(99));
 }
 
@@ -201,10 +202,17 @@ fn per_engine_cli_flags_override_the_file_section() {
 }
 
 #[test]
-fn keyspace_prefix_replaces_the_legacy_keyspace_key() {
-  let file: FileCfg = serde_nt::from_str("keyspace: legacy\n").expect("legacy alias");
+fn keyspace_prefix_is_the_only_keyspace_source() {
+  let file: FileCfg =
+    serde_nt::from_str("keyspace: legacy\n").expect("unknown top-level key is ignored");
   let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
-  assert_eq!(cfg.engine.keyspace, "legacy");
+  assert_eq!(cfg.engine.keyspace, "anydb");
+  assert!(
+    configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(["anydbd", "--keyspace", "legacy"])
+      .is_err(),
+    "the singular --keyspace alias must be rejected"
+  );
 
   let cfg = config::build_cfg(
     &matches(&["anydbd", "--keyspace-prefix", "modern"]),
@@ -247,6 +255,11 @@ fn engine_listener_precedence_is_cli_then_file() {
   )
   .expect("engine cli listener");
   assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:35432");
+
+  let file: FileCfg = serde_nt::from_str("plain_listen: 127.0.0.1:15432\n")
+    .expect("unknown top-level key is ignored");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("default listener");
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:5432");
 }
 
 #[test]
@@ -332,4 +345,41 @@ fn csv_list_is_trimmed() {
     cfg.engine.pd_endpoint_li,
     vec!["10.0.0.1:2379", "10.0.0.2:2379"]
   );
+}
+
+#[test]
+fn legacy_cli_aliases_are_rejected() {
+  for alias in ["--keyspace", "--autoid-max-entries"] {
+    assert!(
+      configure_cmd(Command::new("anydbd"))
+        .try_get_matches_from(["anydbd", alias, "64"])
+        .is_err(),
+      "the `{alias}` alias must be rejected"
+    );
+  }
+}
+
+#[test]
+fn region_bucket_file_key_is_singular() {
+  let file: FileCfg = serde_nt::from_str("tikv:\n  enable_region_bucket: false\n")
+    .expect("singular region bucket key");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("singular key");
+  assert!(!cfg.engine.enable_region_bucket);
+
+  let file: FileCfg = serde_nt::from_str("tikv:\n  enable_region_buckets: false\n")
+    .expect("unknown plural key is ignored");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("plural key is ignored");
+  assert!(cfg.engine.enable_region_bucket);
+}
+
+#[test]
+fn postgresql_engine_is_not_required() {
+  let file: FileCfg = serde_nt::from_str(
+    "pg:\n  enabled: false\nvalkey:\n  enabled: true\n  plain_listen: 127.0.0.1:16379\n",
+  )
+  .expect("engines without postgresql");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
+  assert!(!cfg.engine_cfg(EngineKind::Pg).expect("pg").enabled);
+  assert!(cfg.engine_cfg(EngineKind::Valkey).expect("valkey").enabled);
+  assert_eq!(cfg.plain_listen.to_string(), "127.0.0.1:5432");
 }

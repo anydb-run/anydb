@@ -18,6 +18,7 @@ use crate::{config::DaemonCfg, error::Result};
 mod generic;
 #[cfg(feature = "pg")]
 mod pg;
+pub(crate) mod stat;
 #[cfg(feature = "pg")]
 pub use pg::TikvOpener;
 

@@ -15,6 +15,8 @@ use std::rc::Rc;
 use anydb::RuntimeMetric;
 use anydb::module_li;
 use anydb_base::EngineKind;
+#[cfg(not(feature = "pg"))]
+use anydb_net::CoreStat as ServerStat;
 use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource};
 use hio::{Either, JoinHandle, net::current_net_core, select, spawn_local};
 #[cfg(not(feature = "pg"))]
@@ -24,7 +26,10 @@ use hio::{
 };
 
 #[cfg(not(feature = "pg"))]
-use crate::admin::{self, MetricsSnapshot};
+use crate::{
+  admin::{self, CoreStatReport, MetricsSnapshot},
+  server::stat::spawn_stat_reporter,
+};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
@@ -107,6 +112,7 @@ pub(crate) fn spawn_module_listener_li(
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
   let mut handle_li = Vec::new();
+  let mut tls_slot: Option<TlsAcceptorSlot> = None;
   for desc in module_li() {
     if desc.kind == EngineKind::Pg {
       continue;
@@ -119,10 +125,19 @@ pub(crate) fn spawn_module_listener_li(
     }
     handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
     if let Some(addr) = engine_cfg.tls_listen {
-      let slot = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
-      if let Err(err) = slot.arm_reload() {
-        log::warn!("anydbd: {} TLS hot reload is unavailable: {err}", desc.kind);
-      }
+      // One acceptor slot per core serves every engine's TLS listener; the
+      // certificate material is identical, so the SIGHUP watch is armed once.
+      let slot = match &tls_slot {
+        Some(slot) => slot.clone(),
+        None => {
+          let slot = TlsAcceptorSlot::new(tls_source(cfg)?).map_err(Error::Net)?;
+          if let Err(err) = slot.arm_reload() {
+            log::warn!("anydbd: TLS hot reload is unavailable: {err}");
+          }
+          tls_slot = Some(slot.clone());
+          slot
+        }
+      };
       handle_li.push(spawn_tls_listener(addr, slot, stop)?);
     }
   }
@@ -181,11 +196,9 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
   let admin_stop = stop.clone();
   let admin_err = Rc::clone(&admin_error);
   spawn_local(async move {
-    if let Err(err) = admin::serve(
+    if let Err(err) = admin::http::serve_with_report_and_usage(
       cfg.admin_listen,
-      snapshot,
-      metrics,
-      stat_li,
+      admin::http::AdminState::new(snapshot, Some(metrics), Some(stat_li), None, None),
       admin_stop.clone(),
     )
     .await
@@ -247,6 +260,10 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
     stop_pair_li.push(rx);
   }
   let stop_tx_share = stop_tx_li.clone();
+  // Every worker publishes its own runtime metrics to the core that owns the
+  // admin endpoint, so `/metrics` aggregates the live topology.
+  let (stat_tx, stat_rx) =
+    mpmc::bounded_async::<CoreStatReport>(worker_cnt.saturating_mul(16).max(16));
   let place = if cfg.engine.pin_cpu_li.is_empty() {
     Placement::Auto
   } else {
@@ -257,6 +274,8 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
     let external_rx = stop_rx.clone();
     let my_rx = stop_pair_li[ctx.core_idx].clone();
     let signal_tx_li = stop_tx_share.clone();
+    let stat_tx = stat_tx.clone();
+    let stat_rx = stat_rx.clone();
     async move {
       let stop = Shutdown::new();
       if ctx.core_idx == 0 {
@@ -282,6 +301,8 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         .await;
         local.trigger();
       });
+      let stat_li: Rc<RefCell<Vec<ServerStat>>> = Rc::new(RefCell::new(Vec::new()));
+      let metrics = Rc::new(RuntimeMetric::new());
       let mut admin_error = None;
       if ctx.core_idx == 0 {
         let snapshot = Rc::new(RefCell::new(MetricsSnapshot {
@@ -298,11 +319,11 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         let admin_err = Rc::clone(&error);
         let admin_addr = worker_cfg.admin_listen;
         spawn_local(async move {
-          if let Err(err) = admin::serve(
+          if let Err(err) = admin::http::serve_with_report_and_usage(
             admin_addr,
-            snapshot,
-            Rc::new(RuntimeMetric::new()),
-            Rc::new(RefCell::new(Vec::new())),
+            // The admin core renders the reports published by every worker,
+            // so it needs neither a private metric nor a private stat list.
+            admin::http::AdminState::new(snapshot, None, None, Some(stat_rx), None),
             admin_stop.clone(),
           )
           .await
@@ -317,7 +338,10 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
           }
         });
         admin_error = Some(error);
+      } else {
+        drop(stat_rx);
       }
+      spawn_stat_reporter(ctx.core_idx + 1, &metrics, &stat_li, stat_tx, &stop);
       let result = serve_core(&worker_cfg, &stop).await;
       if result.is_err() {
         for tx in &signal_tx_li {
