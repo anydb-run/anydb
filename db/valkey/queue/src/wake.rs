@@ -196,16 +196,17 @@ impl KeyWakeInbox {
 
   /// Translates one CDC key event into a local waiter wake.
   ///
-  /// Only blocking list consumers are routed; a metadata invalidation or an
-  /// unrelated consumer class is ignored.
+  /// Only blocking list and stream readers are routed; a metadata
+  /// invalidation or an unrelated consumer class is ignored.
   pub fn apply_watch_event(&self, event: &WatchEvent) -> bool {
-    if event.kind != WatchKind::BlockingList {
-      return false;
-    }
     let Some(key) = event.key() else {
       return false;
     };
-    self.handle().wake(key, 1);
+    match event.kind {
+      WatchKind::BlockingList => self.handle().wake(key, 1),
+      WatchKind::StreamRead => self.handle().wake(key, usize::MAX),
+      WatchKind::SysMeta | WatchKind::Generic => return false,
+    }
     true
   }
 

@@ -12,7 +12,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_store::{ZAddCfg, ZItem, zset_sortable_decode, zset_sortable_encode};
 
 use crate::{
-  block::{BlockOutcome, DeadlineWait, deadline_of},
+  block::{BlockOutcome, await_wake, deadline_of},
   engine::ValkeyQueue,
   error::{Error, Result},
 };
@@ -129,17 +129,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         guard.mark_handled();
         continue;
       };
-      let outcome = match deadline {
-        Some(at) => match rx.recv_with_timer(DeadlineWait::new(at)).await {
-          Ok(()) => BlockOutcome::Woken,
-          Err(_) => BlockOutcome::TimedOut,
-        },
-        None => match rx.await {
-          Ok(()) => BlockOutcome::Woken,
-          Err(_) => BlockOutcome::Closed,
-        },
-      };
-      match outcome {
+      match await_wake(&mut rx, deadline).await {
         BlockOutcome::Woken => guard.mark_handled(),
         BlockOutcome::TimedOut | BlockOutcome::Closed => return Ok(None),
       }

@@ -104,6 +104,13 @@ pub const fn blocking_watch_kind() -> WatchKind {
   WatchKind::BlockingList
 }
 
+/// CDC consumer kind of a blocked stream reader.
+#[inline]
+#[must_use]
+pub const fn stream_watch_kind() -> WatchKind {
+  WatchKind::StreamRead
+}
+
 /// Physical chunk key `v{tid}{did}V{ver}D{encode_i64(chunk_seq)}`.
 #[must_use]
 pub fn chunk_key(
