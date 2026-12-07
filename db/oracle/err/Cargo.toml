@@ -1,7 +1,7 @@
 [package]
 name = "anydb_oracle_err"
-description = "anydb_oracle_err"
-keywords = ["anydb"]
+description = "Oracle (IvorySQL semantics + TNS Thin) ORA- diagnostics"
+keywords = ["oracle", "diagnostics", "ora", "sqlstate"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_sql_dialect.workspace = true
 thiserror = "2.0.21"

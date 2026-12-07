@@ -1,7 +1,7 @@
 [package]
 name = "anydb_oracle_plsql"
-description = "anydb_oracle_plsql"
-keywords = ["anydb"]
+description = "Oracle PL/SQL front end over the shared routine VM"
+keywords = ["oracle", "plsql", "stored-procedure", "routine-vm"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_oracle_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
+anydb_sql_vm.workspace = true
+anydb_trigger.workspace = true
 thiserror = "2.0.21"

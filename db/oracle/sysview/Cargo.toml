@@ -1,7 +1,7 @@
 [package]
 name = "anydb_oracle_sysview"
-description = "anydb_oracle_sysview"
-keywords = ["anydb"]
+description = "Oracle ALL_, DBA_ and USER_ virtual system catalog classification"
+keywords = ["oracle", "catalog", "data-dictionary", "virtual-table"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,9 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_oracle_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_usage.workspace = true
 thiserror = "2.0.21"

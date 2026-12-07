@@ -1,8 +1,8 @@
 [package]
 name = "anydb_oracle_parser"
-description = "anydb_oracle_parser"
-keywords = ["anydb"]
-categories = ["database"]
+description = "Oracle SQL front end over the shared dialect and IR"
+keywords = ["oracle", "sql-parser", "lexer", "ast"]
+categories = ["database", "parser-implementations"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,8 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_oracle_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
 thiserror = "2.0.21"

@@ -1,10 +1,18 @@
-use std::result;
+use core::result;
 
+use anydb_oracle_err::Error as OracleError;
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+/// Oracle system-view failure.
+#[derive(Debug, Error)]
 pub enum Error {
-  // #[error(transparent)]
+  /// Native Oracle diagnostic propagated from a lower layer.
+  #[error(transparent)]
+  Db(#[from] OracleError),
+  /// The name is absent from the synthesized catalogue.
+  #[error("unknown Oracle system view: {0}")]
+  UnknownView(String),
 }
 
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
