@@ -1,0 +1,480 @@
+//! `FT.AGGREGATE`: grouping, reducers and the bounded pipeline stages.
+
+use core::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+  document::FieldValue,
+  error::{Error, Result},
+  expr::Expr,
+  index::SearchIndex,
+  query::ParsedQuery,
+  search::{Limit, SortOrder, SortSpec, matches_doc, validate_expr},
+  value::AggValue,
+};
+
+/// Supported reducer function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceFunc {
+  /// Number of rows.
+  Count,
+  /// Number of distinct field values.
+  CountDistinct,
+  /// Sum of numeric values.
+  Sum,
+  /// Arithmetic mean of numeric values.
+  Avg,
+  /// Minimum numeric value.
+  Min,
+  /// Maximum numeric value.
+  Max,
+}
+
+impl ReduceFunc {
+  /// Parses one `REDUCE` function name.
+  pub fn from_name(raw: &str) -> Option<Self> {
+    if raw.eq_ignore_ascii_case("COUNT") {
+      Some(Self::Count)
+    } else if raw.eq_ignore_ascii_case("COUNT_DISTINCT") {
+      Some(Self::CountDistinct)
+    } else if raw.eq_ignore_ascii_case("SUM") {
+      Some(Self::Sum)
+    } else if raw.eq_ignore_ascii_case("AVG") {
+      Some(Self::Avg)
+    } else if raw.eq_ignore_ascii_case("MIN") {
+      Some(Self::Min)
+    } else if raw.eq_ignore_ascii_case("MAX") {
+      Some(Self::Max)
+    } else {
+      None
+    }
+  }
+}
+
+/// One `REDUCE ... AS alias` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReduceSpec {
+  /// Reducer function.
+  pub func: ReduceFunc,
+  /// Field the reducer reads; `None` for `COUNT`.
+  pub field: Option<Box<str>>,
+  /// Output alias.
+  pub alias: Box<str>,
+}
+
+/// One pipeline stage.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggStage {
+  /// `GROUPBY` followed by its reducers.
+  Group {
+    /// Grouping fields.
+    field_li: Vec<Box<str>>,
+    /// Reducers applied to every group.
+    reduce_li: Vec<ReduceSpec>,
+  },
+  /// Reducers over the whole match set.
+  ReduceAll(Vec<ReduceSpec>),
+  /// `APPLY expr AS alias`.
+  Apply {
+    /// Output alias.
+    alias: Box<str>,
+    /// Computed expression.
+    expr: Expr,
+  },
+  /// `FILTER expr`.
+  Filter(Expr),
+  /// Multi-key sort.
+  Sort(Vec<SortSpec>),
+  /// Result window.
+  Limit(Limit),
+}
+
+/// Parsed aggregate pipeline.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AggPipeline {
+  /// Ordered stages.
+  pub stage_li: Vec<AggStage>,
+}
+
+impl AggPipeline {
+  /// Parses the argument tail of `FT.AGGREGATE`.
+  pub fn parse(arg_li: &[&str]) -> Result<Self> {
+    let mut pipeline = Self::default();
+    let mut pos = 0_usize;
+    while pos < arg_li.len() {
+      let stage = arg_li[pos];
+      pos += 1;
+      if stage.eq_ignore_ascii_case("GROUPBY") {
+        let cnt = parse_usize(
+          next_arg(arg_li, &mut pos, "GROUPBY count")?,
+          "GROUPBY count",
+        )?;
+        let mut field_li = Vec::new();
+        for _ in 0..cnt {
+          field_li.push(field_name(next_arg(arg_li, &mut pos, "GROUPBY field")?));
+        }
+        let mut reduce_li = Vec::new();
+        while pos < arg_li.len() && arg_li[pos].eq_ignore_ascii_case("REDUCE") {
+          pos += 1;
+          reduce_li.push(parse_reduce(arg_li, &mut pos)?);
+        }
+        pipeline.stage_li.push(AggStage::Group {
+          field_li,
+          reduce_li,
+        });
+      } else if stage.eq_ignore_ascii_case("REDUCE") {
+        let mut reduce_li = vec![parse_reduce(arg_li, &mut pos)?];
+        while pos < arg_li.len() && arg_li[pos].eq_ignore_ascii_case("REDUCE") {
+          pos += 1;
+          reduce_li.push(parse_reduce(arg_li, &mut pos)?);
+        }
+        pipeline.stage_li.push(AggStage::ReduceAll(reduce_li));
+      } else if stage.eq_ignore_ascii_case("APPLY") {
+        let raw = collect_until(arg_li, &mut pos, |token| token.eq_ignore_ascii_case("AS"))?;
+        if arg_li
+          .get(pos)
+          .is_some_and(|token| token.eq_ignore_ascii_case("AS"))
+        {
+          pos += 1;
+        } else {
+          return Err(Error::AggregateSyntax(Box::from("APPLY requires AS")));
+        }
+        let alias = next_arg(arg_li, &mut pos, "APPLY alias")?;
+        pipeline.stage_li.push(AggStage::Apply {
+          alias: Box::from(alias),
+          expr: Expr::parse(&raw)?,
+        });
+      } else if stage.eq_ignore_ascii_case("FILTER") {
+        let raw = collect_until(arg_li, &mut pos, is_stage_keyword)?;
+        pipeline.stage_li.push(AggStage::Filter(Expr::parse(&raw)?));
+      } else if stage.eq_ignore_ascii_case("SORTBY") {
+        pipeline
+          .stage_li
+          .push(AggStage::Sort(parse_sort(arg_li, &mut pos)?));
+      } else if stage.eq_ignore_ascii_case("LIMIT") {
+        let offset = parse_usize(next_arg(arg_li, &mut pos, "LIMIT offset")?, "LIMIT offset")?;
+        let num = parse_usize(next_arg(arg_li, &mut pos, "LIMIT num")?, "LIMIT num")?;
+        pipeline
+          .stage_li
+          .push(AggStage::Limit(Limit { offset, num }));
+      } else if stage.eq_ignore_ascii_case("LOAD") {
+        if arg_li
+          .get(pos)
+          .is_some_and(|token| token.eq_ignore_ascii_case("*"))
+        {
+          pos += 1;
+        } else {
+          let cnt = parse_usize(next_arg(arg_li, &mut pos, "LOAD count")?, "LOAD count")?;
+          for _ in 0..cnt {
+            next_arg(arg_li, &mut pos, "LOAD field")?;
+          }
+        }
+      } else {
+        return Err(Error::AggregateSyntax(Box::from(format!(
+          "unknown stage `{stage}`"
+        ))));
+      }
+    }
+    Ok(pipeline)
+  }
+}
+
+/// One aggregate output row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AggRow {
+  /// Output fields.
+  pub value_map: BTreeMap<Box<str>, AggValue>,
+}
+
+/// One `FT.AGGREGATE` reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateReply {
+  /// Pipeline output.
+  pub row_li: Vec<AggRow>,
+}
+
+/// Runs one aggregate pipeline over the query matches.
+pub fn aggregate(index: &SearchIndex, raw: &str, pipeline: &AggPipeline) -> Result<AggregateReply> {
+  let parsed = ParsedQuery::parse(raw)?;
+  validate_expr(index, &parsed.filter)?;
+  if parsed.knn.is_some() {
+    return Err(Error::AggregateSyntax(Box::from(
+      "KNN is not supported by FT.AGGREGATE",
+    )));
+  }
+  let mut row_li = Vec::new();
+  for (&doc_id, doc) in &index.doc_map {
+    if !matches_doc(index, &parsed.filter, doc_id)? {
+      continue;
+    }
+    let mut value_map = BTreeMap::new();
+    for (name, value) in &doc.field_map {
+      let value = match value {
+        FieldValue::Text(text) | FieldValue::Tag(text) => AggValue::Text(text.clone()),
+        FieldValue::Number(number) => AggValue::Number(*number),
+        FieldValue::Vector(_) => continue,
+      };
+      value_map.insert(name.clone(), value);
+    }
+    row_li.push(AggRow { value_map });
+  }
+  for stage in &pipeline.stage_li {
+    row_li = apply_stage(row_li, stage)?;
+  }
+  Ok(AggregateReply { row_li })
+}
+
+fn apply_stage(mut row_li: Vec<AggRow>, stage: &AggStage) -> Result<Vec<AggRow>> {
+  match stage {
+    AggStage::Group {
+      field_li,
+      reduce_li,
+    } => Ok(group_row_li(&row_li, field_li, reduce_li)),
+    AggStage::ReduceAll(reduce_li) => {
+      let mut value_map = BTreeMap::new();
+      for spec in reduce_li {
+        value_map.insert(spec.alias.clone(), reduce_value(spec, &row_li));
+      }
+      Ok(vec![AggRow { value_map }])
+    }
+    AggStage::Apply { alias, expr } => {
+      for row in &mut row_li {
+        let value = expr.eval(&row.value_map);
+        row.value_map.insert(alias.clone(), value);
+      }
+      Ok(row_li)
+    }
+    AggStage::Filter(expr) => {
+      row_li.retain(|row| expr.eval(&row.value_map).truthy());
+      Ok(row_li)
+    }
+    AggStage::Sort(sort_li) => {
+      row_li.sort_by(|left, right| compare_row(left, right, sort_li));
+      Ok(row_li)
+    }
+    AggStage::Limit(limit) => {
+      let page = row_li
+        .into_iter()
+        .skip(limit.offset)
+        .take(limit.num)
+        .collect();
+      Ok(page)
+    }
+  }
+}
+
+fn group_row_li(row_li: &[AggRow], field_li: &[Box<str>], reduce_li: &[ReduceSpec]) -> Vec<AggRow> {
+  let mut group_map: BTreeMap<Vec<AggValue>, Vec<AggRow>> = BTreeMap::new();
+  for row in row_li {
+    let key: Vec<AggValue> = field_li
+      .iter()
+      .map(|field| row.value_map.get(field).cloned().unwrap_or(AggValue::Null))
+      .collect();
+    group_map.entry(key).or_default().push(row.clone());
+  }
+  group_map
+    .into_iter()
+    .map(|(key, group_li)| {
+      let mut value_map = BTreeMap::new();
+      for (field, value) in field_li.iter().zip(key) {
+        value_map.insert(field.clone(), value);
+      }
+      for spec in reduce_li {
+        value_map.insert(spec.alias.clone(), reduce_value(spec, &group_li));
+      }
+      AggRow { value_map }
+    })
+    .collect()
+}
+
+fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
+  match spec.func {
+    ReduceFunc::Count => AggValue::Number(row_li.len() as f64),
+    ReduceFunc::CountDistinct => {
+      let Some(field) = &spec.field else {
+        return AggValue::Null;
+      };
+      let mut seen = BTreeSet::new();
+      for row in row_li {
+        if let Some(value) = row.value_map.get(field)
+          && !matches!(value, AggValue::Null)
+        {
+          seen.insert(value.clone());
+        }
+      }
+      AggValue::Number(seen.len() as f64)
+    }
+    ReduceFunc::Sum | ReduceFunc::Avg | ReduceFunc::Min | ReduceFunc::Max => {
+      let Some(field) = &spec.field else {
+        return AggValue::Null;
+      };
+      let mut total = 0.0_f64;
+      let mut cnt = 0_usize;
+      let mut extreme: Option<f64> = None;
+      for row in row_li {
+        let Some(value) = row.value_map.get(field).and_then(AggValue::as_number) else {
+          continue;
+        };
+        total += value;
+        cnt += 1;
+        extreme = Some(match (extreme, spec.func) {
+          (None, _) => value,
+          (Some(current), ReduceFunc::Min) => current.min(value),
+          (Some(current), ReduceFunc::Max) => current.max(value),
+          (Some(current), _) => current,
+        });
+      }
+      match spec.func {
+        ReduceFunc::Sum => AggValue::Number(total),
+        ReduceFunc::Avg if cnt > 0 => AggValue::Number(total / cnt as f64),
+        ReduceFunc::Min | ReduceFunc::Max => extreme.map_or(AggValue::Null, AggValue::Number),
+        _ => AggValue::Null,
+      }
+    }
+  }
+}
+
+fn compare_row(left: &AggRow, right: &AggRow, sort_li: &[SortSpec]) -> Ordering {
+  for spec in sort_li {
+    let left_value = left.value_map.get(&spec.field);
+    let right_value = right.value_map.get(&spec.field);
+    let order = match (left_value, right_value) {
+      (None, None) => Ordering::Equal,
+      (None, Some(_)) => Ordering::Greater,
+      (Some(_), None) => Ordering::Less,
+      (Some(left), Some(right)) => {
+        let order = left.cmp(right);
+        if spec.order == SortOrder::Desc {
+          order.reverse()
+        } else {
+          order
+        }
+      }
+    };
+    if order != Ordering::Equal {
+      return order;
+    }
+  }
+  Ordering::Equal
+}
+
+fn parse_reduce(arg_li: &[&str], pos: &mut usize) -> Result<ReduceSpec> {
+  let func_raw = next_arg(arg_li, pos, "REDUCE function")?;
+  let func = ReduceFunc::from_name(func_raw)
+    .ok_or_else(|| Error::AggregateSyntax(Box::from("unknown reducer")))?;
+  let cnt = parse_usize(next_arg(arg_li, pos, "REDUCE count")?, "REDUCE count")?;
+  let mut field = None;
+  for _ in 0..cnt {
+    let name = field_name(next_arg(arg_li, pos, "REDUCE field")?);
+    if field.is_none() {
+      field = Some(name);
+    }
+  }
+  if func != ReduceFunc::Count && field.is_none() {
+    return Err(Error::AggregateSyntax(Box::from(
+      "reducer requires a field",
+    )));
+  }
+  if arg_li
+    .get(*pos)
+    .is_some_and(|token| token.eq_ignore_ascii_case("AS"))
+  {
+    *pos += 1;
+  } else {
+    return Err(Error::AggregateSyntax(Box::from("REDUCE requires AS")));
+  }
+  let alias = next_arg(arg_li, pos, "REDUCE alias")?;
+  Ok(ReduceSpec {
+    func,
+    field,
+    alias: Box::from(alias),
+  })
+}
+
+fn parse_sort(arg_li: &[&str], pos: &mut usize) -> Result<Vec<SortSpec>> {
+  if let Some(raw) = arg_li.get(*pos)
+    && let Ok(cnt) = raw.parse::<usize>()
+  {
+    *pos += 1;
+    let end = (*pos).saturating_add(cnt);
+    if end > arg_li.len() {
+      return Err(Error::AggregateSyntax(Box::from("truncated SORTBY")));
+    }
+    let item_li = &arg_li[*pos..end];
+    *pos = end;
+    return parse_sort_item_li(item_li);
+  }
+  let start = *pos;
+  while *pos < arg_li.len() && !is_stage_keyword(arg_li[*pos]) {
+    *pos += 1;
+  }
+  parse_sort_item_li(&arg_li[start..*pos])
+}
+
+fn parse_sort_item_li(item_li: &[&str]) -> Result<Vec<SortSpec>> {
+  let mut sort_li = Vec::new();
+  let mut pos = 0_usize;
+  while pos < item_li.len() {
+    let field = item_li[pos];
+    if field.eq_ignore_ascii_case("ASC") || field.eq_ignore_ascii_case("DESC") {
+      return Err(Error::AggregateSyntax(Box::from(
+        "SORTBY direction without field",
+      )));
+    }
+    pos += 1;
+    let order = match item_li.get(pos) {
+      Some(value) if value.eq_ignore_ascii_case("ASC") => {
+        pos += 1;
+        SortOrder::Asc
+      }
+      Some(value) if value.eq_ignore_ascii_case("DESC") => {
+        pos += 1;
+        SortOrder::Desc
+      }
+      _ => SortOrder::Asc,
+    };
+    sort_li.push(SortSpec {
+      field: field_name(field),
+      order,
+    });
+  }
+  Ok(sort_li)
+}
+
+fn is_stage_keyword(raw: &str) -> bool {
+  [
+    "GROUPBY", "REDUCE", "APPLY", "FILTER", "SORTBY", "LIMIT", "LOAD",
+  ]
+  .iter()
+  .any(|keyword| raw.eq_ignore_ascii_case(keyword))
+}
+
+fn collect_until(arg_li: &[&str], pos: &mut usize, stop: impl Fn(&str) -> bool) -> Result<String> {
+  let start = *pos;
+  while *pos < arg_li.len() && !stop(arg_li[*pos]) {
+    *pos += 1;
+  }
+  if start == *pos {
+    return Err(Error::AggregateSyntax(Box::from("empty expression")));
+  }
+  Ok(arg_li[start..*pos].join(" "))
+}
+
+fn field_name(raw: &str) -> Box<str> {
+  Box::from(raw.strip_prefix('@').unwrap_or(raw))
+}
+
+fn next_arg<'a>(arg_li: &'a [&str], pos: &mut usize, what: &str) -> Result<&'a str> {
+  let value = arg_li
+    .get(*pos)
+    .copied()
+    .ok_or_else(|| Error::AggregateSyntax(Box::from(format!("missing {what}"))))?;
+  *pos += 1;
+  Ok(value)
+}
+
+fn parse_usize(raw: &str, what: &str) -> Result<usize> {
+  raw
+    .parse::<usize>()
+    .map_err(|_| Error::AggregateSyntax(Box::from(format!("invalid {what}"))))
+}
