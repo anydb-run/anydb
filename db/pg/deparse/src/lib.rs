@@ -16,14 +16,13 @@ pub use defs::{
   TriggerEvent, TriggerMeta, TriggerTiming, pg_get_constraintdef, pg_get_expr,
   pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result,
   pg_get_functiondef, pg_get_indexdef, pg_get_partbounddef, pg_get_partkeydef, pg_get_ruledef,
-  pg_get_triggerdef, pg_get_viewdef, regclass_literal, render_column_list, write_stored_expr,
+  pg_get_triggerdef, regclass_literal, render_column_list, write_stored_expr,
 };
 pub use deparse::{
-  column_ident, deparse_expr, deparse_expr_sql, deparse_select, deparse_sql, deparse_stmt,
-  write_expr, write_stmt, write_type,
+  deparse_expr, deparse_expr_sql, deparse_select, deparse_sql, deparse_stmt, pg_get_viewdef,
+  write_expr, write_stmt,
 };
 pub use error::{Error, Result};
 pub use writer::{
-  format_type, quote_ident, quote_literal, write_catalog_name, write_format_type, write_ident,
-  write_literal,
+  column_ident, format_type, quote_ident, quote_literal, write_ident, write_literal, write_type,
 };
