@@ -156,6 +156,11 @@ impl NotifyBuffer {
     self.entry_li.len()
   }
 
+  /// Staged notifications in issue order, without consuming them.
+  pub fn pending_li(&self) -> impl Iterator<Item = &Notification> {
+    self.entry_li.iter().map(|entry| &entry.notification)
+  }
+
   /// Whether no notification is staged.
   #[inline]
   pub fn is_empty(&self) -> bool {

@@ -8,8 +8,11 @@
 use anydb_parser::{CreateObject, Node, NodeId};
 use anydb_pg_proto::pg_error;
 
-use crate::catalog_store::{
-  MetaKey, delete_ext_row, extension_object, live_routine_sig_li, persist_c_func_row,
+use crate::{
+  catalog_store::{
+    MetaKey, delete_ext_row, extension_object, live_routine_sig_li, persist_c_func_row,
+  },
+  cluster::{SessionActivity, SessionCancel, embedded_pid},
 };
 mod ddl;
 pub(crate) mod dml;
@@ -48,7 +51,7 @@ use anydb_pg_proto::{
   encode_datum_text, encode_datum_typed,
 };
 use anydb_pg_repl::{SnapshotRecord, snapshot_key};
-use anydb_pg_server::notify::{Notification, NotifyBuffer};
+use anydb_pg_server::notify::{Notification, NotifyBuffer, encode_notification, notify_log_key};
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, opt::prune_columns,
@@ -517,6 +520,8 @@ pub struct EmbedSqlSession {
   notify_wake: Rc<Notify>,
   /// Wire backend process id published by the server.
   backend_pid: u32,
+  /// Local cancel source registered in the node-level activity view.
+  cancel: Option<SessionCancel>,
   /// Notifications staged inside the current transaction.
   notify_buf: NotifyBuffer,
   /// GIN mutations staged until the current transaction commits.
@@ -551,20 +556,27 @@ impl Drop for EmbedSqlSession {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
     self.engine.tier2.drop_session(self.tier2_id);
-    self
-      .engine
-      .advisory
-      .borrow_mut()
-      .release_all(self.advisory_session());
-    // A disconnected client must not leave TiKV pessimistic locks behind
-    // until their TTL expires, so roll the abandoned transaction back on the
-    // reactor that owns this session.
-    if let Some(txn_rc) = self.txn.take()
-      && try_current_driver().is_some()
-    {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.unregister_session(pid);
+    let advisory = Rc::clone(&self.engine.advisory);
+    let tenant = self.auth.tenant_id;
+    let db = self.auth.db_id;
+    let session = self.advisory_session();
+    // Stage the leases synchronously so the next advisory operation of this
+    // core deletes them before acquiring, even though `Drop` cannot await.
+    advisory.stage_release_all(tenant, db, session);
+    // A disconnected client must not leave advisory leases or TiKV pessimistic
+    // locks behind until their TTL expires, so flush them on the reactor that
+    // owns this session.
+    if try_current_driver().is_some() {
       spawn_local(async move {
-        let _ = txn_rc.lock().await.rollback().await;
+        let _ = advisory.flush_pending_release(TimeoutBudget::empty()).await;
       });
+      if let Some(txn_rc) = self.txn.take() {
+        spawn_local(async move {
+          let _ = txn_rc.lock().await.rollback().await;
+        });
+      }
     }
   }
 }
@@ -609,6 +621,20 @@ impl EmbedSqlSession {
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
     let bypass_rls = auth.is_superuser;
+    let session_pid = embedded_pid(engine.node_id, tier2_id);
+    let activity = SessionActivity {
+      tenant_id: auth.tenant_id,
+      db_id: auth.db_id,
+      datid: u32::try_from(auth.db_id.get()).unwrap_or(u32::MAX),
+      datname: auth.db_name.to_string(),
+      usename: auth.role_name.to_string(),
+      usesysid: u32::try_from(auth.role_id.get()).unwrap_or(u32::MAX),
+      application_name: String::new(),
+      backend_start: now_us() / 1_000_000,
+      query: String::new(),
+      state: String::from("idle"),
+    };
+    let cancel = Some(SessionCancel::register(&engine, session_pid, activity));
     Self {
       engine,
       auth,
@@ -652,6 +678,7 @@ impl EmbedSqlSession {
       tier2_id,
       notify_wake,
       backend_pid: 0,
+      cancel,
       notify_buf: NotifyBuffer::new(),
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
       local_guc_undo_li: Vec::new(),
@@ -760,12 +787,16 @@ impl EmbedSqlSession {
     Ok(())
   }
 
-  fn release_xact_advisory(&self) {
-    self
+  async fn release_xact_advisory(&self) {
+    let _ = self
       .engine
       .advisory
-      .borrow_mut()
-      .release_xact(self.advisory_session());
+      .release_xact(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
+      .await;
   }
 
   /// Backend process id exposed to `pg_backend_pid` and advisory locks.
@@ -773,7 +804,7 @@ impl EmbedSqlSession {
     if self.backend_pid != 0 {
       return i32::try_from(self.backend_pid).unwrap_or(i32::MAX).max(1);
     }
-    i32::try_from(self.tier2_id.saturating_add(1))
+    i32::try_from(embedded_pid(self.engine.node_id, self.tier2_id))
       .unwrap_or(i32::MAX)
       .max(1)
   }
@@ -781,6 +812,40 @@ impl EmbedSqlSession {
   /// Advisory lock session identifier matching [`Self::backend_pid`].
   fn advisory_session(&self) -> u64 {
     u64::try_from(self.backend_pid()).unwrap_or(0)
+  }
+
+  /// Appends committed notifications to the durable `SYS_NOTIFY_LOG`.
+  ///
+  /// The log is written in its own auxiliary transaction so a cross-node
+  /// listener observes the ordered `engine/cdc` change stream. Local sessions
+  /// are fanned out synchronously by the caller, so this path only feeds the
+  /// cluster stream.
+  async fn persist_notify_log(&self, notification_li: &[Notification]) {
+    if notification_li.is_empty() {
+      return;
+    }
+    let Ok(mut txn) = self.engine.begin_aux_txn(TimeoutBudget::empty()).await else {
+      return;
+    };
+    let Ok(ts) = self.engine.tso.tso().await else {
+      return;
+    };
+    let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
+    for (seq, notification) in notification_li.iter().enumerate() {
+      let key = notify_log_key(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        ts,
+        u64::try_from(seq).unwrap_or(0),
+      );
+      if txn
+        .put(&key, &encode_notification(pid, notification))
+        .is_err()
+      {
+        return;
+      }
+    }
+    let _ = txn.commit().await;
   }
 
   /// Commits one transaction while publishing its GIN in-flight window.
@@ -798,6 +863,23 @@ impl EmbedSqlSession {
   ) -> Result<TxnOutcome, StoreError> {
     let mut txn = txn_rc.lock().await;
     let guard = self.gin_commit_guard(&txn);
+    let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
+    let start_ts = txn.start_ts();
+    for (seq, notification) in self.notify_buf.pending_li().enumerate() {
+      let key = notify_log_key(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        start_ts,
+        u64::try_from(seq).unwrap_or(0),
+      );
+      if let Err(err) = txn.put(&key, &encode_notification(pid, notification)) {
+        let _ = txn.rollback().await;
+        if let Some(guard) = guard {
+          guard.abort();
+        }
+        return Err(err);
+      }
+    }
     let commit_res = txn.commit().await;
     drop(txn);
     let outcome = match commit_res {
@@ -1175,11 +1257,15 @@ impl EmbedSqlSession {
             .tier2
             .unlisten(self.tier2_id, None)
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-          self
+          let _ = self
             .engine
             .advisory
-            .borrow_mut()
-            .release_all(self.advisory_session());
+            .release_all(
+              self.auth.tenant_id,
+              self.auth.db_id,
+              self.advisory_session(),
+            )
+            .await;
           self.notify_buf.rollback();
           self.reset_output();
         }
@@ -1331,7 +1417,7 @@ impl EmbedSqlSession {
                 let _ = pinned(|| self.abort_statement()).await;
                 return Err(store_error_diag(err));
               }
-              self.release_xact_advisory();
+              self.release_xact_advisory().await;
             }
             // Publish the new epoch only after the storage commit succeeded.
             self.engine.bump_catalog_epoch();
@@ -1528,6 +1614,7 @@ impl EmbedSqlSession {
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       if self.txn_state == TransactionStatus::Idle {
         let committed = self.notify_buf.commit();
+        self.persist_notify_log(&committed).await;
         self
           .engine
           .tier2
@@ -1626,7 +1713,7 @@ impl EmbedSqlSession {
       (Ok(scalar), host.txn_commit, host.txn_rollback)
     };
     if host_rollback {
-      self.release_xact_advisory();
+      self.release_xact_advisory().await;
       if let Some(rc) = self.txn.take() {
         let _ = rc.lock().await.rollback().await;
       }
@@ -1635,7 +1722,7 @@ impl EmbedSqlSession {
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
     } else if host_commit || !explicit {
-      self.release_xact_advisory();
+      self.release_xact_advisory().await;
       if let Some(rc) = self.txn.take()
         && let Err(err) = self.commit_txn(rc, budget).await
       {
@@ -1684,7 +1771,7 @@ impl EmbedSqlSession {
             self.txn_state = TransactionStatus::Idle;
             return Err(store_error_diag(err));
           }
-          self.release_xact_advisory();
+          self.release_xact_advisory().await;
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
         }
@@ -1999,11 +2086,15 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors close when their transaction ends.
     self.cursor.clear();
-    self
+    let _ = self
       .engine
       .advisory
-      .borrow_mut()
-      .release_xact(self.advisory_session());
+      .release_xact(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
+      .await;
     if self.txn_state == TransactionStatus::FailedTransaction {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
@@ -2045,11 +2136,15 @@ impl EmbedSqlSession {
     self.txn_start = None;
     // Non-holdable cursors close when their transaction ends.
     self.cursor.clear();
-    self
+    let _ = self
       .engine
       .advisory
-      .borrow_mut()
-      .release_xact(self.advisory_session());
+      .release_xact(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
+      .await;
     let rollback_err = if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.err()
     } else {
@@ -2933,7 +3028,7 @@ impl EmbedSqlSession {
               self.notify_buf.rollback();
               return Err(store_error_diag(err));
             }
-            self.release_xact_advisory();
+            self.release_xact_advisory().await;
             let committed = self.notify_buf.commit();
             self
               .engine
@@ -3027,7 +3122,7 @@ impl EmbedSqlSession {
           if explicit {
             self.txn_state = TransactionStatus::FailedTransaction;
           } else {
-            self.release_xact_advisory();
+            self.release_xact_advisory().await;
             if let Some(txn_rc) = self.txn.take() {
               let mut guard = txn_rc.lock().await;
               let _ = pinned(|| guard.rollback()).await;
@@ -3065,7 +3160,7 @@ impl EmbedSqlSession {
     if explicit {
       self.txn_state = TransactionStatus::FailedTransaction;
     } else {
-      self.release_xact_advisory();
+      self.release_xact_advisory().await;
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
       }
@@ -3506,11 +3601,11 @@ impl SqlSessionSpi for EmbedSqlSession {
       && self.copy_in_state.is_none()
       && !self.engine.tier2.is_listening(self.tier2_id)
       && self.cursor.is_empty()
-      && !self
-        .engine
-        .advisory
-        .borrow()
-        .session_holds(self.advisory_session())
+      && !self.engine.advisory.session_holds(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        self.advisory_session(),
+      )
   }
 
   async fn execute_simple<'s>(
@@ -3522,13 +3617,30 @@ impl SqlSessionSpi for EmbedSqlSession {
     Box::pin(async move {
       let metric = Rc::clone(&self.metric);
       let _active = metric.enter_active();
-      if abort.is_aborted() {
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      let remote_cancel = self
+        .cancel
+        .as_mut()
+        .is_some_and(|cancel| cancel.take_cancelled(&self.engine, session_pid));
+      if remote_cancel || abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
         return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Some(kind) = timeout.expired_kind(Instant::now()) {
         let _ = pinned(|| self.abort_statement()).await;
         return Err(pg_error(kind.sqlstate(), kind.message()));
+      }
+      self.engine.mark_session(session_pid, "active", sql);
+      let lower = sql.to_ascii_lowercase();
+      if lower.contains("pg_stat_activity")
+        || lower.contains("pg_stat_replication")
+        || lower.contains("pg_cancel_backend")
+        || lower.contains("pg_terminate_backend")
+      {
+        let _ = self.engine.refresh_cluster_view(timeout).await;
+      }
+      if self.engine.advisory.held_cnt() > 0 {
+        let _ = self.engine.advisory.renew_all(timeout).await;
       }
       let stmt_li = split_statement(sql);
       self.multi_out.clear();
@@ -3566,6 +3678,10 @@ impl SqlSessionSpi for EmbedSqlSession {
         self.multi_out.push(out);
       }
       self.flush_usage();
+      if !self.engine.signal_li.borrow().is_empty() {
+        let _ = self.engine.flush_cancel_signals(timeout).await;
+      }
+      self.engine.mark_session(session_pid, "idle", "");
       // Move COPY TO chunks into the streaming cursor before rendering the
       // borrowed output headers.
       self.active_copy_out.clear();
@@ -3627,7 +3743,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       self.gin_discard();
       self.notify_buf.rollback();
     }
-    self.release_xact_advisory();
+    self.release_xact_advisory().await;
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;
     Ok(())
@@ -4161,7 +4277,25 @@ impl SqlSessionSpi for EmbedSqlSession {
   }
 
   fn set_backend_pid(&mut self, pid: u32) {
+    let old_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     self.backend_pid = pid;
+    let new_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    let Some(cancel) = self.cancel.as_mut() else {
+      return;
+    };
+    let activity = SessionActivity {
+      tenant_id: self.auth.tenant_id,
+      db_id: self.auth.db_id,
+      datid: u32::try_from(self.auth.db_id.get()).unwrap_or(u32::MAX),
+      datname: self.auth.db_name.to_string(),
+      usename: self.auth.role_name.to_string(),
+      usesysid: u32::try_from(self.auth.role_id.get()).unwrap_or(u32::MAX),
+      application_name: String::new(),
+      backend_start: now_us() / 1_000_000,
+      query: String::new(),
+      state: String::from("idle"),
+    };
+    cancel.rebind(&self.engine, old_pid, new_pid, activity);
   }
 
   async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
@@ -4197,7 +4331,7 @@ impl SqlSessionSpi for EmbedSqlSession {
   async fn abort_and_rollback(&mut self) -> PgResult<()> {
     self.portal.clear();
     self.reset_output();
-    self.release_xact_advisory();
+    self.release_xact_advisory().await;
     if let Some(txn_rc) = self.txn.take() {
       let _ = txn_rc.lock().await.rollback().await;
     }

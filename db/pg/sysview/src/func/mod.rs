@@ -19,7 +19,9 @@ use anydb_pg_gen::{
 };
 
 use crate::{
-  advisory::{AdvisoryKey, AdvisoryLockState, AdvisoryScope},
+  advisory::{
+    AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote, AdvisoryReply, AdvisoryScope,
+  },
   datum, dict,
   error::{Error, Result},
   oid::snapshot_oid_map,
@@ -408,6 +410,15 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           return Ok(OwnedDatum::Null);
         }
         let key = self.advisory_key("pg_advisory_unlock", arg_li)?;
+        if self.advisory_remote().is_some() {
+          let op = AdvisoryOp::Unlock { key };
+          return match self.advisory_remote_reply(op) {
+            Some(AdvisoryReply::Unlocked(released)) => Ok(OwnedDatum::Bool(released)),
+            _ => self
+              .advisory_remote_request(op)
+              .map(|()| OwnedDatum::Bool(false)),
+          };
+        }
         let state = self.advisory_state("pg_advisory_unlock")?;
         Ok(OwnedDatum::Bool(state.borrow_mut().release(
           self.advisory_scope(),
@@ -416,6 +427,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         )))
       }
       "pg_advisory_unlock_all" => {
+        if self.advisory_remote().is_some() {
+          let op = AdvisoryOp::UnlockAll;
+          return match self.advisory_remote_reply(op) {
+            Some(AdvisoryReply::Unlocked(_)) => Ok(OwnedDatum::Null),
+            _ => self.advisory_remote_request(op).map(|()| OwnedDatum::Null),
+          };
+        }
         let state = self.advisory_state("pg_advisory_unlock_all")?;
         state
           .borrow_mut()

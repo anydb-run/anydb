@@ -38,7 +38,7 @@ use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, Pl
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
-  AdvisoryLockState, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
+  AdvisoryRemote, BackendSignal, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
   ReplicationSlotMeta, SequenceRefillHook, SequenceState, SubscriptionMeta, TriggerMeta,
 };
 use anydb_tenant::{
@@ -54,8 +54,10 @@ use ihash::{HashMap, hash64};
 pub use invalidation::RuntimeInvalidation;
 
 use crate::{
+  advisory::AdvisoryCoordinator,
   auth::EmbedTenantPlane,
   catalog_store::{self, LoadedCatalog},
+  cluster::{ClusterViewState, SessionActivity},
   config::{AnyDbConfig, GrpcCompression},
   error::{Error, Result},
   metric::RuntimeMetric,
@@ -1225,8 +1227,16 @@ pub struct EngineCtx {
   usage_committed: RefCell<UsageBucketMap>,
   /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
   pub tier2: Tier2State,
-  /// Advisory lock table shared by every session of this core.
-  pub advisory: Rc<RefCell<AdvisoryLockState>>,
+  /// Cluster advisory-lock leases of every session of this core.
+  pub advisory: Rc<AdvisoryCoordinator>,
+  /// Cached cluster activity and replication rows.
+  pub cluster_view: RefCell<ClusterViewState>,
+  /// Backend signals staged for the asynchronous catalog writer.
+  pub signal_li: Rc<RefCell<Vec<BackendSignal>>>,
+  /// Local backend activity exposed by `pg_stat_activity`.
+  pub activity_map: RefCell<HashMap<u32, SessionActivity>>,
+  /// Local backends that a cross-node cancel signal can abort.
+  pub(crate) cancel_map: RefCell<HashMap<u32, Rc<AbortSource>>>,
   /// Sequence counters shared by every session of this core.
   pub sequence: Rc<RefCell<SequenceState>>,
   /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
@@ -1296,6 +1306,7 @@ impl EngineCtx {
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugins();
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), 1));
     Ok(Self {
       node_id: 1,
       catalog,
@@ -1324,7 +1335,11 @@ impl EngineCtx {
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
-      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1399,8 +1414,10 @@ impl EngineCtx {
     let cluster = MockCluster::new();
     let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugins();
+    let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
     let ctx = Self {
-      node_id: cfg.node_id.unwrap_or_else(unique_node_id),
+      node_id,
       catalog,
       auto_id,
       sys_id,
@@ -1427,7 +1444,11 @@ impl EngineCtx {
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
-      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1449,11 +1470,14 @@ impl EngineCtx {
   /// Returns a catalog or auto-increment configuration failure.
   pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
     let (plugin_reg, plugin_host) = init_plugins();
+    // Each cloned context models an independent compute node sharing the
+    // same storage cluster, so it must carry its own node identity.
+    let node_id = unique_node_id();
+    let catalog = Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?);
+    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
     Ok(Self {
-      // Each cloned context models an independent compute node sharing the
-      // same storage cluster, so it must carry its own node identity.
-      node_id: unique_node_id(),
-      catalog: Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?),
+      node_id,
+      catalog,
       auto_id: Rc::new(AutoIdCache::TiKv(
         BoundedAutoIdCache::new(
           TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
@@ -1491,7 +1515,11 @@ impl EngineCtx {
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
-      advisory: Rc::new(RefCell::new(AdvisoryLockState::new())),
+      advisory,
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
       sub_abort: Rc::new(RefCell::new(HashMap::default())),
       next_sub_id: Cell::new(0),
@@ -1698,6 +1726,17 @@ impl EngineCtx {
   /// Reserves every sequence value requested by a failed synchronous `nextval`.
   pub(crate) async fn refill_sequence_pending(&self, budget: TimeoutBudget) -> Result<()> {
     self.sequence_runtime().refill_pending(budget).await
+  }
+
+  /// Builds the cluster advisory facade attached to one session's `SysContext`.
+  pub(crate) fn advisory_remote(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    session: u64,
+    budget: TimeoutBudget,
+  ) -> Rc<AdvisoryRemote> {
+    self.advisory.remote(tenant, db, session, budget)
   }
 
   /// Builds the callback a system-function host uses to reserve sequence values.

@@ -10,6 +10,12 @@
 //! release on commit/abort. This type is the synchronous per-core facade the
 //! executor's builtin SPI can call; the host backs it with that lease store.
 
+use core::{
+  cell::RefCell,
+  fmt::{self, Formatter, Result as FmtResult},
+  future::Future,
+  pin::Pin,
+};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId};
@@ -48,6 +54,134 @@ impl AdvisoryScope {
 struct LockKey {
   scope: AdvisoryScope,
   key: AdvisoryKey,
+}
+
+/// One asynchronous advisory-lock request delegated to the host.
+///
+/// The synchronous builtin evaluator cannot await the cluster lease store, so
+/// an operation is parked in [`AdvisoryRemote::request`] and the executor
+/// retries the expression after [`AdvisoryRemote::run_pending`] resolves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryOp {
+  /// Acquires one key for the calling session.
+  Acquire {
+    /// Fully-qualified lock key.
+    key: AdvisoryKey,
+    /// Whether the acquisition is transaction-scoped.
+    xact: bool,
+    /// Whether the request blocks until the key is free.
+    blocking: bool,
+  },
+  /// Releases one session-level acquisition of a key.
+  Unlock {
+    /// Fully-qualified lock key.
+    key: AdvisoryKey,
+  },
+  /// Releases every session-level lock of the calling session.
+  UnlockAll,
+}
+
+/// Result of one host-delegated advisory-lock request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryReply {
+  /// The key is now held by the calling session.
+  Granted,
+  /// The key is held by another session.
+  Denied,
+  /// A session-level release reported whether the key was held.
+  Unlocked(bool),
+}
+
+/// Future returned by one host advisory-lock callback.
+pub type AdvisoryFuture = Pin<Box<dyn Future<Output = Result<AdvisoryReply>>>>;
+
+/// Host callback executing one advisory-lock request against the lease store.
+#[derive(Clone)]
+pub struct AdvisoryCall(Rc<dyn Fn(AdvisoryOp) -> AdvisoryFuture>);
+
+impl AdvisoryCall {
+  /// Wraps one request callback.
+  pub fn new(callback: Rc<dyn Fn(AdvisoryOp) -> AdvisoryFuture>) -> Self {
+    Self(callback)
+  }
+
+  /// Runs the wrapped callback.
+  pub fn call(&self, op: AdvisoryOp) -> AdvisoryFuture {
+    (self.0)(op)
+  }
+}
+
+impl fmt::Debug for AdvisoryCall {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.write_str("AdvisoryCall")
+  }
+}
+
+/// One parked operation waiting for the executor retry hook.
+type PendingSlot = RefCell<Option<AdvisoryOp>>;
+/// One resolved operation and its replayable reply.
+type ReplySlot = RefCell<Option<(AdvisoryOp, AdvisoryReply)>>;
+
+/// Cluster-backed advisory operations of one session.
+///
+/// A parked operation is consumed by [`Self::run_pending`] from the executor's
+/// [`AdvisoryLockWait`](crate::Error::LockNotAvailable) retry hook, and the
+/// reply is replayed on the next synchronous evaluation of the same expression.
+#[derive(Debug, Clone)]
+pub struct AdvisoryRemote {
+  call: AdvisoryCall,
+  pending: Rc<PendingSlot>,
+  reply: Rc<ReplySlot>,
+}
+
+impl AdvisoryRemote {
+  /// Builds one remote advisory facade over `call`.
+  pub fn new(call: AdvisoryCall) -> Self {
+    Self {
+      call,
+      pending: Rc::new(RefCell::new(None)),
+      reply: Rc::new(RefCell::new(None)),
+    }
+  }
+
+  /// Consumes a reply produced for exactly `op`.
+  pub fn take_reply(&self, op: AdvisoryOp) -> Option<AdvisoryReply> {
+    let mut slot = self.reply.borrow_mut();
+    if slot.as_ref().is_some_and(|(done, _)| *done == op) {
+      return slot.take().map(|(_, reply)| reply);
+    }
+    None
+  }
+
+  /// Parks `op` for the executor retry hook.
+  ///
+  /// Always returns [`Error::LockNotAvailable`] so the caller reports the same
+  /// cooperative retry signal the local lock table uses for contended waits.
+  pub fn request(&self, op: AdvisoryOp) -> Result<()> {
+    *self.pending.borrow_mut() = Some(op);
+    Err(Error::LockNotAvailable(String::from(
+      "advisory lock request pending",
+    )))
+  }
+
+  /// Resolves the parked operation and stores its reply for replay.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the host lease-store failure.
+  pub async fn run_pending(&self) -> Result<()> {
+    let Some(op) = self.pending.borrow_mut().take() else {
+      return Ok(());
+    };
+    let reply = self.call.call(op).await?;
+    *self.reply.borrow_mut() = Some((op, reply));
+    Ok(())
+  }
+
+  /// Whether one request is waiting for the executor retry hook.
+  pub fn has_pending(&self) -> bool {
+    self.pending.borrow().is_some()
+  }
 }
 
 /// One session holding a key, with its acquisition count.

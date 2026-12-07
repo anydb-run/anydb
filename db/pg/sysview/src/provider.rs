@@ -142,8 +142,12 @@ impl SysViewHostSpi for PgSysViewProvider {
   }
 
   fn wait_advisory(&self) -> impl Future<Output = ExecResult<()>> {
+    let remote = self.ctx.advisory_remote.clone();
     let notify = self.ctx.advisory_wait.borrow_mut().take();
     async move {
+      if let Some(remote) = remote {
+        return remote.run_pending().await.map_err(to_exec_error);
+      }
       if let Some(notify) = notify {
         notify.notified().await;
       }

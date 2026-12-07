@@ -556,6 +556,27 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       })
   }
 
+  /// Cluster lease-store facade attached to this session, when the host wires one.
+  pub(super) fn advisory_remote(&self) -> Option<&Rc<AdvisoryRemote>> {
+    self.ctx.advisory_remote.as_ref()
+  }
+
+  /// Replays one completed lease-store reply for the current expression.
+  pub(super) fn advisory_remote_reply(&self, op: AdvisoryOp) -> Option<AdvisoryReply> {
+    self.advisory_remote()?.take_reply(op)
+  }
+
+  /// Parks one lease-store request and reports the cooperative retry signal.
+  pub(super) fn advisory_remote_request(&self, op: AdvisoryOp) -> Result<()> {
+    let remote = self
+      .advisory_remote()
+      .ok_or_else(|| Error::InvalidArgument {
+        function: String::from("advisory lock"),
+        reason: "advisory lock table is not attached",
+      })?;
+    remote.request(op)
+  }
+
   pub(super) fn advisory_key(&self, function: &str, arg_li: &[OwnedDatum]) -> Result<AdvisoryKey> {
     match arg_li.len() {
       1 => Ok(AdvisoryKey::Big(self.int_arg(arg_li, 0, function)?)),
@@ -595,6 +616,28 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Ok(OwnedDatum::Null);
     }
     let key = self.advisory_key(fn_name, arg_li)?;
+    if self.advisory_remote().is_some() {
+      let op = AdvisoryOp::Acquire {
+        key,
+        xact,
+        blocking,
+      };
+      if let Some(reply) = self.advisory_remote_reply(op) {
+        return match reply {
+          AdvisoryReply::Granted => Ok(if blocking {
+            OwnedDatum::Null
+          } else {
+            OwnedDatum::Bool(true)
+          }),
+          AdvisoryReply::Denied if blocking => Err(Error::LockNotAvailable(String::from(
+            "advisory lock request superseded",
+          ))),
+          AdvisoryReply::Denied => Ok(OwnedDatum::Bool(false)),
+          AdvisoryReply::Unlocked(_) => self.advisory_remote_request(op).map(|()| OwnedDatum::Null),
+        };
+      }
+      return self.advisory_remote_request(op).map(|()| OwnedDatum::Null);
+    }
     let scope = self.advisory_scope();
     let state_rc = self.advisory_state(fn_name)?;
     let mut state = state_rc.borrow_mut();

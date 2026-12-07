@@ -28,6 +28,7 @@ use super::{
   advance_drain_queue, cdc,
 };
 use crate::{
+  cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
   engine::{EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
@@ -453,6 +454,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let mut last_usage_flush_ms = unix_now_ms();
   let mut last_prune_ms = last_usage_flush_ms;
   let mut last_gc_ms = 0_u64;
+  let mut last_node_lease_ms = 0_u64;
   let mut invalidation_li: Vec<InvalidationKey> = Vec::new();
   loop {
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
@@ -515,6 +517,11 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
       {
         log::debug!("anydb: infra periodic usage flush failed: {err}");
       }
+    }
+    if last_node_lease_ms == 0 || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
+    {
+      last_node_lease_ms = now_ms;
+      let _ = engine.publish_node_lease(TimeoutBudget::empty()).await;
     }
     if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
       last_prune_ms = now_ms;
