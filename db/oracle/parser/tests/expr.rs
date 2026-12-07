@@ -1,8 +1,8 @@
 use anydb_base::SqlType;
 use anydb_oracle_parser::OracleParser;
 use anydb_sql_ir::{
-  BinaryOp, FrameUnit, IrExpr, IrStmt, QueryStmt, SelectCore, SetExpr, SortDir, SqlParserSpi,
-  TypeMod, TypeName, WindowFrameBound,
+  BinaryOp, FrameUnit, Ident, IrExpr, IrStmt, QueryStmt, SelectCore, SetExpr, SortDir,
+  SqlParserSpi, TypeMod, TypeName, WindowFrameBound,
 };
 
 /// Parses one query and returns its outer node.
@@ -184,7 +184,7 @@ fn listagg_keeps_within_group_order_and_overflow() {
       call.order_by_li[0].expr,
       IrExpr::Column {
         qualifier_li: Vec::new(),
-        name: anydb_sql_ir::Ident::new("X"),
+        name: Ident::new("X"),
       }
     );
   }

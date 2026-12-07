@@ -1,3 +1,4 @@
+use anydb_sql_ir::ShowScope;
 mod common;
 
 use anydb_mariadb_parser::{ParseError, parse_native};
@@ -30,7 +31,7 @@ fn show_variables_uses_the_variable_list_target() {
   assert_eq!(
     show.target,
     ShowTarget::VariableList {
-      scope: anydb_sql_ir::ShowScope::Session
+      scope: ShowScope::Session
     }
   );
   assert_eq!(show.filter.as_deref(), Some("max%"));
@@ -90,7 +91,7 @@ fn diagnostic_show_classes_are_lowered() {
   assert_eq!(
     show("SHOW GLOBAL STATUS LIKE 'Threads%'").target,
     ShowTarget::StatusList {
-      scope: anydb_sql_ir::ShowScope::Global
+      scope: ShowScope::Global
     }
   );
   assert_eq!(show("SHOW ENGINES").target, ShowTarget::EngineList);

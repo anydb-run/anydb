@@ -1,5 +1,7 @@
 //! Oracle numeric format masks for `TO_CHAR` and `TO_NUMBER`.
 
+use itoa::Buffer;
+
 use crate::error::{Error, Result};
 
 /// Strips an Oracle numeric mask from the input text.
@@ -99,7 +101,7 @@ pub(super) fn render_numeric(value: f64, format: &str) -> String {
   let int_digits = if integer < 1.0 {
     String::new()
   } else {
-    let mut buf = itoa::Buffer::new();
+    let mut buf = Buffer::new();
     buf.format(integer as u64).to_owned()
   };
   let width = int_place.len();

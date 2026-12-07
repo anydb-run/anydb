@@ -5,7 +5,8 @@
 //! enforce tenant-scoped privileges without a MariaDB-only IR variant.
 
 use anydb_sql_ir::{
-  DdlAction, DdlStmt, GrantScope, Ident, IrStmt, Result as IrResult, UserIdent, UserSpec,
+  DdlAction, DdlStmt, GrantScope, Ident, IrStmt, ObjectName, Result as IrResult, UserIdent,
+  UserSpec,
 };
 
 use crate::{lexer::TokenKind, show::parse_account_host, stmt::Parser};
@@ -174,9 +175,7 @@ fn parse_scope(parser: &mut Parser<'_>) -> IrResult<GrantScope> {
   }
   let first = parser.ident()?;
   if !parser.eat_symbol(".") {
-    return Ok(GrantScope::Table(anydb_sql_ir::ObjectName::new(vec![
-      first,
-    ])));
+    return Ok(GrantScope::Table(ObjectName::new(vec![first])));
   }
   if parser.eat_symbol("*") {
     return Ok(GrantScope::Database(first));
@@ -185,5 +184,5 @@ fn parse_scope(parser: &mut Parser<'_>) -> IrResult<GrantScope> {
   while parser.eat_symbol(".") {
     part_li.push(parser.ident()?);
   }
-  Ok(GrantScope::Table(anydb_sql_ir::ObjectName::new(part_li)))
+  Ok(GrantScope::Table(ObjectName::new(part_li)))
 }

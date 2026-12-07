@@ -13,6 +13,7 @@ use anydb_mariadb_proto::{
   encode_text_row, text_column,
 };
 use anydb_sql_ir::{FromItem, IrExpr, IrStmt, SelectCore, SetExpr, ShowStmt};
+use exec::show::run;
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
@@ -283,7 +284,7 @@ async fn serve_show(
   seq: u8,
   show: &ShowStmt,
 ) -> Result<Control> {
-  match exec::show::run(session, show) {
+  match run(session, show) {
     Ok(outcome) => send_outcome(wire, seq, session, &outcome, false).await?,
     Err(err) => send_error(wire, seq, &err.diag()).await?,
   }
