@@ -48,15 +48,15 @@ pub use fe::{
 pub use frame::FrameDecoder;
 pub use limit::{
   MAX_ARRAY_LEN, MAX_FIELD_COUNT, MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD,
-  MAX_STARTUP_PACKET_LEN,
+  MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,
 };
 pub use oid::{
   DynamicOidMap, FormatCode, array_oid, element_oid, extension_array_element, extension_type,
   is_array_oid, type_from_oid, type_len, type_oid,
 };
 pub use repl::{
-  COLUMN_FLAG_PART_OF_KEY, OldTuple, PG_EPOCH_UNIX_MICRO, PgLsn, PgOutputColumn, PgOutputMsg,
-  PgOutputVersion, ReplMsg, TupleData, TupleValue,
+  COLUMN_FLAG_PART_OF_KEY, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg,
+  TupleData, TupleValue,
 };
 pub use scram::{
   ClientExchange, ClientFinalMessage, ClientFirstMessage, SCRAM_DEFAULT_ITERATION, SCRAM_KEY_LEN,
@@ -78,8 +78,8 @@ pub use startup::{
   StartupParamBuilder, TIME_ZONE,
 };
 pub use value::{
-  DecodeBuf, PG_EPOCH_UNIX_DAY, datum_matches, decode_array_binary, decode_array_text,
-  decode_jsonb_binary, decode_jsonb_text, decode_pg_array_binary, decode_pg_array_binary_with,
-  decode_pg_array_text, encode_array_binary, encode_array_text, encode_datum, encode_datum_binary,
-  encode_datum_text, encode_datum_typed, write_pg_array_binary,
+  DecodeBuf, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, datum_matches, decode_array_binary,
+  decode_array_text, decode_jsonb_binary, decode_jsonb_text, decode_pg_array_binary,
+  decode_pg_array_binary_with, decode_pg_array_text, encode_array_binary, encode_array_text,
+  encode_datum, encode_datum_binary, encode_datum_text, encode_datum_typed, write_pg_array_binary,
 };

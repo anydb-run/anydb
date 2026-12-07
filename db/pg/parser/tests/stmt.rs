@@ -3,9 +3,9 @@
 use anydb_base::LockStrength;
 use anydb_parser::{
   AlterObject, ConflictAction, ConflictTarget, CopyDirection, CopyTarget, CreateObject, DropKind,
-  ErrorKind, InsertSource, MergeMatch, Node, PolicyCommand, Stmt, TransactionKind, TriggerTiming,
-  parse,
+  ErrorKind, InsertSource, Node, Stmt, TransactionKind, TriggerTiming, parse,
 };
+use anydb_sql_ir::{MergeMatch, PolicyCommand};
 
 mod common;
 

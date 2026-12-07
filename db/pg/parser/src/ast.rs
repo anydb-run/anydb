@@ -7,7 +7,7 @@
 //! numbers borrow the source text directly.
 
 use anydb_base::{LockStrength, LockWait, SqlType};
-pub use anydb_sql_ir::{
+use anydb_sql_ir::{
   FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SortDir,
 };
 use hipstr::LocalHipStr;

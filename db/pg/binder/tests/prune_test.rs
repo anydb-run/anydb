@@ -55,7 +55,7 @@ fn prune_count_star_shrinks_scan_to_zero_columns() -> Result<(), Error> {
   let schema = wide_schema()?;
   let mut plan = bind_sql(&schema, ctx(), role(), "SELECT COUNT(*) FROM wide_tbl")?;
   assert_eq!(scan_col_li(&plan, 0).len(), 6);
-  assert_eq!(scan_sys_col_li(&plan, 0).len(), 2);
+  assert_eq!(scan_sys_col_li(&plan, 0).len(), 3);
   assert!(prune_columns(&mut plan));
   assert!(scan_col_li(&plan, 0).is_empty());
   assert!(scan_sys_col_li(&plan, 0).is_empty());

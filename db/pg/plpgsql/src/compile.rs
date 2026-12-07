@@ -2,6 +2,13 @@
 //!
 //! Scope resolution, label targets and savepoint placement all happen here.
 //! The interpreter then only follows jumps and indexes slots.
+//!
+//! [`compile_function`] is the frozen Stage 6A compilation entry. It is the only
+//! path from a parsed [`FunctionAst`] to an executable artifact, so the shared
+//! VM seal can replace the indexed IR with `anydb_sql_vm::{RoutineBlock,
+//! RoutineStmt, RoutineExpr}` inside this module without changing any caller.
+//! Every statement that reaches the shared VM keeps its handler conditions in
+//! `HandlerAst::cond_li` order.
 
 use anydb_base::OwnedDatum;
 
@@ -87,6 +94,10 @@ struct Compiler {
 }
 
 /// Compiles one parsed function header and body.
+///
+/// This is the frozen lowering entry: callers pass the parsed AST and receive
+/// the executable artifact, while the representation inside evolves toward the
+/// shared `anydb_sql_vm` routine model.
 pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunction> {
   let ret = ret_kind(ast);
   let mut compiler = Compiler {

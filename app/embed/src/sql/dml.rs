@@ -25,7 +25,7 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row as IndexRow};
-use anydb_parser::{CopyOption, CopyValue, MergeMatch, Node, Stmt, parse};
+use anydb_parser::{CopyOption, CopyValue, Node, Stmt, parse};
 use anydb_partition::PartValue;
 use anydb_pg_err::{
   PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -42,6 +42,7 @@ use anydb_plan::{
   UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
+use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_trigger::{Action, Event, RowImage, Timing, TransitionCapture};
 use hipstr::LocalHipStr;

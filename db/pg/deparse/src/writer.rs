@@ -5,8 +5,8 @@ use core::fmt::Write;
 use anydb_base::SqlType;
 use anydb_sql_dialect::PgDialect;
 
-/// SQL text buffer bound to [`PgDialect`].
-pub type SqlWriter = anydb_gen::SqlWriter<PgDialect>;
+/// SQL text buffer bound to [`PgDialect`], kept internal to this crate.
+pub(crate) type SqlWriter = anydb_gen::SqlWriter<PgDialect>;
 
 /// Writes `name` as a PostgreSQL identifier, quoting only when required.
 #[inline]

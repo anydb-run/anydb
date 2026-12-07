@@ -3,9 +3,8 @@
 mod common;
 
 use anydb_base::SqlType;
-use anydb_parser::{
-  AstArena, Expr, ExprAstId, FrameBound, FrameUnit, Node, UnaryOp, parse_expression,
-};
+use anydb_parser::{AstArena, Expr, ExprAstId, FrameBound, Node, UnaryOp, parse_expression};
+use anydb_sql_ir::FrameUnit;
 
 fn expr(src: &str) -> (AstArena<'_>, ExprAstId) {
   parse_expression(src).unwrap_or_else(|error| panic!("{src}: {error}"))

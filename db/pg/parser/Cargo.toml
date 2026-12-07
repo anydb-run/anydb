@@ -29,5 +29,3 @@ anydb_plan = { workspace = true, features = ["test-support"] }
 anydb_sql_dialect.workspace = true
 ctor = "1.0.14"
 log_init = "0.1.40"
-serde = { version = "1", features = ["derive"] }
-sonic-rs = "0.5.12"

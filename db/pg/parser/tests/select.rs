@@ -4,10 +4,8 @@ use anydb_parser::{ErrorKind, GroupingSet};
 mod common;
 
 use anydb_base::{LockStrength, LockWait, SqlType};
-use anydb_parser::{
-  Distinct, Expr, FrameBound, FromKind, JoinKind, Limit, Node, NullOrder, SetExpr, SetOp, SortDir,
-  parse,
-};
+use anydb_parser::{Distinct, Expr, FrameBound, FromKind, Limit, Node, SetExpr, SetOp, parse};
+use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 
 #[test]
 fn recursive_cte_and_set_operation() {

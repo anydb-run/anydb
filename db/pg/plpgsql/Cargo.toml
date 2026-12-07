@@ -15,9 +15,11 @@ workspace = true
 
 [dependencies]
 hio_slab.workspace = true
+hipstr.workspace = true
 ihash = "0.2.5"
-log = "0.4.35"
 anydb_base.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_vm.workspace = true
 thiserror = "2.0.21"

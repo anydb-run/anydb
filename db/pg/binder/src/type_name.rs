@@ -68,7 +68,6 @@ fn resolve_scalar_type(text: &str) -> Option<SqlType> {
     "text" => SqlType::Text,
     "bytea" => SqlType::Bytea,
     "uuid" => SqlType::Uuid,
-    other if other.ends_with("range") || other.ends_with("multirange") => SqlType::Text,
     other => SqlType::list().find(|ty| ty.name() == other)?,
   })
 }

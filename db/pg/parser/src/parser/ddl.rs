@@ -1,5 +1,6 @@
 //! DDL and privilege statements.
 
+use anydb_sql_ir::PolicyCommand;
 use smallvec::SmallVec;
 
 use super::Parser;
@@ -9,10 +10,9 @@ use crate::{
     AlterPublication, AlterStmt, AlterSubscription, AlterTable, AlterTenant, ColumnDef, Constraint,
     CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, DropBehavior, DropKind, DropStmt,
     ExprAstId, FunctionArg, FunctionDef, GenericDef, GrantObject, GrantStmt, IndexDef, Node,
-    NodeId, NodeList, PolicyCommand, PolicyDef, PublicationAction, PublicationDef,
-    PublicationTable, RoleDef, SchemaDef, SequenceDef, Stmt, StmtId, SubscriptionAction,
-    SubscriptionDef, TableConstraint, TableDef, TenantAction, TenantDef, TriggerDef, TriggerTiming,
-    TypeDef, TypeDefKind, ViewDef,
+    NodeId, NodeList, PolicyDef, PublicationAction, PublicationDef, PublicationTable, RoleDef,
+    SchemaDef, SequenceDef, Stmt, StmtId, SubscriptionAction, SubscriptionDef, TableConstraint,
+    TableDef, TenantAction, TenantDef, TriggerDef, TriggerTiming, TypeDef, TypeDefKind, ViewDef,
   },
   error::{ErrorKind, Result},
   keyword::{KeywordInfo, word},

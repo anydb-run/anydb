@@ -6,7 +6,6 @@
 //! savepoints; all PL/pgSQL bookkeeping stays here.
 
 use anydb_base::OwnedDatum;
-use log::{Level, log};
 
 use crate::{error::Result, value::format_datum};
 
@@ -165,11 +164,9 @@ pub trait PlSqlHost {
 
   /// Reports a non-fatal `RAISE` message.
   ///
-  /// The default writes to the process log; a server host forwards the notice
-  /// to the client instead.
-  fn notice(&mut self, notice: &Notice<'_>) {
-    log!(to_log_level(notice.level), "{}", notice.message);
-  }
+  /// The host owns delivery: a server forwards the notice to the client, and
+  /// a test host records it.
+  fn notice(&mut self, notice: &Notice<'_>);
 }
 
 /// Formats a raised message with PostgreSQL's `%` placeholders.
@@ -200,13 +197,4 @@ pub fn format_raise(format: &str, arg_li: &[OwnedDatum]) -> String {
     }
   }
   out
-}
-
-/// Maps a PL/pgSQL severity to the `log` crate level.
-fn to_log_level(level: NoticeLevel) -> Level {
-  match level {
-    NoticeLevel::Debug => Level::Debug,
-    NoticeLevel::Log | NoticeLevel::Info | NoticeLevel::Notice => Level::Info,
-    NoticeLevel::Warning => Level::Warn,
-  }
 }

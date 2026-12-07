@@ -404,8 +404,10 @@ pub fn routine_block() -> RoutineBlock {
     label: None,
     decl_li: vec![DeclareStmt {
       name: "v".into(),
+      kind: anydb_sql_vm::VarKind::Scalar,
       value: Some(RoutineExpr::Constant(OwnedDatum::Int8(0))),
       constant: false,
+      not_null: false,
     }],
     body_li: vec![
       exec_stmt("INSERT INTO pl_log VALUES (10)"),
@@ -432,8 +434,10 @@ pub fn trigger_routine_block() -> RoutineBlock {
     label: None,
     decl_li: vec![DeclareStmt {
       name: "v".into(),
+      kind: anydb_sql_vm::VarKind::Scalar,
       value: Some(RoutineExpr::Constant(OwnedDatum::Int8(0))),
       constant: false,
+      not_null: false,
     }],
     body_li: vec![
       RoutineStmt::Assign(Box::new(AssignStmt {

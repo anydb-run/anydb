@@ -6,6 +6,12 @@ pub const MAX_STARTUP_PACKET_LEN: usize = 10_000;
 /// Default cap on one tagged wire frame, including its tag and length field.
 pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
+/// Cap on one frame received before authentication completes.
+///
+/// Startup, password and SASL messages are tiny, so an unauthenticated peer
+/// must not be able to make the server buffer an arbitrarily large frame.
+pub const MAX_UNAUTH_FRAME_LEN: usize = 16 * 1024;
+
 /// Cap on parameters in one `Parse` or `Bind` message.
 ///
 /// PostgreSQL decodes the parameter and format counts as unsigned 16-bit

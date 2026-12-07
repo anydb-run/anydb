@@ -261,8 +261,13 @@ pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta
     credential,
     bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,
+    engine_cap: 0,
     db_cap: database.max_conn,
-    role_cap: u32::try_from(role.conn_limit).unwrap_or(0),
+    role_cap: match role.conn_limit {
+      0 => Some(0),
+      limit if limit > 0 => Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+      _ => None,
+    },
   }
 }
 

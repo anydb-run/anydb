@@ -5,7 +5,7 @@ use crate::{
   buf::{startup_len, tagged_len},
   error::{ProtoError, Result},
   fe::{AuthKind, FeMessage},
-  limit::{MAX_FRAME_LEN, MAX_STARTUP_PACKET_LEN},
+  limit::{MAX_FRAME_LEN, MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN},
   startup::FeStartupPacket,
 };
 
@@ -28,7 +28,9 @@ impl FrameDecoder {
   /// Creates a decoder with an explicit per-frame limit.
   ///
   /// The limit applies to tagged messages. Startup packets always use
-  /// [`MAX_STARTUP_PACKET_LEN`].
+  /// [`MAX_STARTUP_PACKET_LEN`], and frontend messages are additionally capped
+  /// at [`MAX_UNAUTH_FRAME_LEN`] because they are decoded before authentication
+  /// completes.
   #[inline]
   pub fn new(max_frame_len: usize) -> Self {
     Self {
@@ -50,6 +52,12 @@ impl FrameDecoder {
     self.max_frame_len
   }
 
+  /// Per-frame byte limit of the pre-authentication frontend path.
+  #[inline]
+  fn unauth_frame_limit(&self) -> usize {
+    self.max_frame_len.min(MAX_UNAUTH_FRAME_LEN)
+  }
+
   /// Appends bytes read from the socket.
   ///
   /// The backlog is capped at two frames so a peer cannot grow the buffer
@@ -61,7 +69,7 @@ impl FrameDecoder {
       self.head = 0;
     }
     let total = self.buf.len().saturating_add(chunk.len());
-    let cap = self.max_frame_len.saturating_mul(2);
+    let cap = self.unauth_frame_limit().saturating_mul(2);
     if total > cap {
       return Err(ProtoError::LengthLimit {
         what: "buffered bytes",
@@ -105,9 +113,13 @@ impl FrameDecoder {
   }
 
   /// Takes one complete frontend message.
+  ///
+  /// Every frontend message decoded before authentication completes is capped
+  /// at [`MAX_UNAUTH_FRAME_LEN`], so a hostile peer cannot force a large
+  /// allocation before the password exchange.
   pub fn take_fe(&mut self, auth: AuthKind) -> Result<Option<FeMessage<'_>>> {
     let raw = &self.buf[self.head..];
-    let Some(total) = tagged_len(raw, self.max_frame_len)? else {
+    let Some(total) = tagged_len(raw, self.unauth_frame_limit())? else {
       return Ok(None);
     };
     let message = FeMessage::parse_body(raw[0], &raw[5..total], auth)?;

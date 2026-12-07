@@ -172,6 +172,34 @@ fn connection_slot_respects_the_tenant_cap() -> TestResult {
 }
 
 #[test]
+fn zero_role_conn_limit_denies_every_login() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (_tenant, _database, mut role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    role.conn_limit = 0;
+    engine.alter_role(&role).await?;
+    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
+    assert_eq!(
+      info.role_cap,
+      Some(0),
+      "rolconnlimit = 0 must stay a denial, not become unlimited"
+    );
+    let abort = AbortSource::new();
+    let err = auth
+      .acquire_conn_lease(&info, TimeoutBudget::empty(), &abort.token())
+      .await
+      .expect_err("a zero role cap rejects the login");
+    assert!(matches!(err, BaseError::LimitExceeded(_)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn cancelled_acquire_does_not_leak_a_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

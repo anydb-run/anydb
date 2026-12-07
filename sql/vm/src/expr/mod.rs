@@ -114,7 +114,7 @@ pub enum RoutineExpr {
   Index {
     /// Addressed composite.
     base: Box<RoutineExpr>,
-    /// Zero-based element expression.
+    /// One-based element expression.
     index: Box<RoutineExpr>,
   },
   /// `expr IS [NOT] NULL`.
@@ -343,30 +343,29 @@ pub(crate) fn field_of(scope: &VarScope, base: &RoutineExpr, field: &str) -> Res
   let RoutineExpr::Variable(name) = base else {
     return Err(Error::BadPlace);
   };
-  let Some(VarValue::Record(field_li)) = scope.lookup(name) else {
+  let Some(VarValue::Record(record)) = scope.lookup(name) else {
     return Err(Error::BadPlace);
   };
-  let Some(position) = field
-    .parse::<usize>()
-    .ok()
-    .and_then(|pos| pos.checked_sub(1))
-  else {
-    return Err(Error::BadPlace);
-  };
-  field_li.get(position).cloned().ok_or(Error::BadPlace)
+  record.field(field).cloned().ok_or(Error::BadPlace)
 }
 
+/// Resolves one array or record element; subscripts are one-based.
 pub(crate) fn index_of(scope: &VarScope, base: &RoutineExpr, position: i64) -> Result<OwnedDatum> {
   let RoutineExpr::Variable(name) = base else {
     return Err(Error::BadPlace);
   };
-  let position = usize::try_from(position).map_err(|_| Error::BadPlace)?;
+  let position = one_based_index(position)?;
   match scope.lookup(name) {
-    Some(VarValue::Record(item_li) | VarValue::Array(item_li)) => {
-      item_li.get(position).cloned().ok_or(Error::BadPlace)
-    }
+    Some(VarValue::Record(record)) => record.item_li.get(position).cloned().ok_or(Error::BadPlace),
+    Some(VarValue::Array(item_li)) => item_li.get(position).cloned().ok_or(Error::BadPlace),
     Some(VarValue::Scalar(_)) | None => Err(Error::BadPlace),
   }
+}
+
+/// Converts one one-based SQL subscript into a zero-based vector position.
+pub(crate) fn one_based_index(position: i64) -> Result<usize> {
+  let position = usize::try_from(position).map_err(|_| Error::BadPlace)?;
+  position.checked_sub(1).ok_or(Error::BadPlace)
 }
 
 pub(crate) fn bool_operand(value: &OwnedDatum, policy: EvalPolicy) -> Result<Option<bool>> {

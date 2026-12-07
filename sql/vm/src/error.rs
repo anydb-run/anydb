@@ -82,9 +82,18 @@ pub enum Error {
   /// A strict `INTO` statement returned no row.
   #[error("INTO clause returned no row")]
   NoDataFound,
+  /// A non-strict `INTO` statement returned more than one row.
+  #[error("INTO clause returned more than one row")]
+  TooManyRows,
   /// A named condition is not declared in the routine.
   #[error("undefined condition `{0}`")]
   UndefinedCondition(LocalHipStr<'static>),
+  /// `GET STACKED DIAGNOSTICS` ran outside an active exception handler.
+  #[error("GET STACKED DIAGNOSTICS cannot be used outside an exception handler")]
+  StackedWithoutHandler,
+  /// A `NOT NULL` variable was assigned SQL `NULL`.
+  #[error("null value not allowed in variable `{0}`")]
+  NullValueNotAllowed(LocalHipStr<'static>),
 }
 
 impl Error {
@@ -108,7 +117,10 @@ impl Error {
       Self::NotScalar | Self::BadPlace => SqlState::DATATYPE_MISMATCH,
       Self::HostExprNeedsHost => SqlState::FEATURE_NOT_SUPPORTED,
       Self::NoDataFound => SqlState::NO_DATA_FOUND,
+      Self::TooManyRows => SqlState::TOO_MANY_ROWS,
       Self::UndefinedCondition(_) => SqlState::UNDEFINED_OBJECT,
+      Self::StackedWithoutHandler => SqlState::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
+      Self::NullValueNotAllowed(_) => SqlState::NULL_VALUE_NOT_ALLOWED,
     })
   }
 

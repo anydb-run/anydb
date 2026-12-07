@@ -19,7 +19,7 @@
 //!   db/pg/repl, db/pg/server, app/embed, app/srv
 //! ```
 
-use core::future::Future;
+use core::{future::Future, mem::size_of};
 use std::{borrow::Cow, result::Result as StdResult};
 
 use anydb_base::{AuthCredential, Oid, TimeoutBudget, TimeoutCfg};
@@ -36,6 +36,8 @@ use crate::{FormatCode, TransactionStatus};
 /// stops the payload from inflating each enclosing async state machine.
 pub type PgResult<T> = StdResult<T, Box<PgDiag>>;
 
+const _: () = assert!(size_of::<PgResult<()>>() == size_of::<usize>());
+
 /// Builds one boxed PostgreSQL diagnostic.
 #[inline]
 pub fn pg_error(code: &'static str, message: impl Into<LocalHipStr<'static>>) -> Box<PgDiag> {
@@ -49,8 +51,8 @@ pub fn pg_error(code: &'static str, message: impl Into<LocalHipStr<'static>>) ->
 /// Tenant, database and role facts resolved for one PostgreSQL login.
 ///
 /// The shared [`SessionIdentity`] replaces the former duplicated `SessionAuth`;
-/// the credential and the three policy-layer caps ride along so the connection
-/// lease no longer re-reads the catalog.
+/// the credential and every policy-layer cap ride along so the connection lease
+/// no longer re-reads the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthLookup {
   /// Authenticated identity and resolved timeout ceilings.
@@ -63,10 +65,16 @@ pub struct AuthLookup {
   pub bypass_rls: bool,
   /// Tenant `max_conn` cap (`0` disables the check).
   pub tenant_cap: u32,
+  /// Engine allocation `max_conn` cap (`0` inherits the tenant layer).
+  pub engine_cap: u32,
   /// Database `max_conn` cap (`0` disables the check).
   pub db_cap: u32,
-  /// Role `conn_limit` cap (`0` disables the check).
-  pub role_cap: u32,
+  /// Role `conn_limit` cap copied verbatim from `pg_authid.rolconnlimit`.
+  ///
+  /// `None` means the role inherits the outer layers, `Some(0)` forbids every
+  /// login of the role and `Some(n)` is a hard cap. The access layer must keep
+  /// `Some(0)` as a denial instead of folding it into the unlimited `None`.
+  pub role_cap: Option<u32>,
 }
 
 impl AuthLookup {

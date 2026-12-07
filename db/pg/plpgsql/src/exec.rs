@@ -8,13 +8,14 @@ use core::cmp::Ordering;
 use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
+use anydb_pg_err::{
+  SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_RAISE_EXCEPTION, SQLSTATE_TOO_MANY_ROWS,
+  SQLSTATE_UNDEFINED_COLUMN,
+};
 
 use crate::{
   ast::{DiagItem, FunctionKind, ParamMode, RaiseLevel, RaiseOption},
-  error::{
-    Diag, Error, Result, SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_RAISE_EXCEPTION,
-    SQLSTATE_TOO_MANY_ROWS, SQLSTATE_UNDEFINED_COLUMN, condition_sqlstate,
-  },
+  error::{Diag, Error, Result, condition_sqlstate},
   host::{Notice, NoticeLevel, PlSqlHost, SqlOutcome, format_raise},
   ir::{CompiledFunction, ExprId, ExprNode, Instr, Place, RaiseInstr, RetKind, SqlSpec},
   value::{BinOp, as_text, binary, bool3, compare, format_datum, like, to_i64, truth, unary},

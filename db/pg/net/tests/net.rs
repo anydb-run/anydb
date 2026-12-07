@@ -492,6 +492,7 @@ async fn large_frame_round_trip_and_small_frame_follows() -> io::Result<()> {
     };
     let mut conn = *conn;
     conn.read_startup().await?;
+    conn.mark_authenticated();
     let body = conn.read_frame().await?.expect("large frame").body.to_vec();
     assert_eq!(body, server_payload);
     conn.write_frame(b'Z', &body).await?;

@@ -22,12 +22,43 @@ mod select;
 mod stmt;
 mod util;
 
-/// Maximum recursive descent depth accepted before rejecting the statement.
+/// Default maximum recursive descent depth accepted before rejecting the
+/// statement.
 ///
 /// A parenthesized sub-select costs about 8.7 KiB of debug-profile stack per
 /// level across the parser frames, so the limit keeps the worst-case descent
 /// inside the default 2 MiB test-thread stack instead of overflowing it.
-const MAX_DEPTH: u16 = 192;
+pub const DEFAULT_MAX_DEPTH: u16 = 192;
+
+/// Per-session parser options frozen for the PostgreSQL front end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOpt {
+  /// Maximum recursive descent depth; zero restores [`DEFAULT_MAX_DEPTH`].
+  pub max_depth: u16,
+}
+
+impl ParseOpt {
+  /// Normalizes a zero depth to [`DEFAULT_MAX_DEPTH`].
+  #[inline]
+  pub const fn normalized(self) -> Self {
+    Self {
+      max_depth: if self.max_depth == 0 {
+        DEFAULT_MAX_DEPTH
+      } else {
+        self.max_depth
+      },
+    }
+  }
+}
+
+impl Default for ParseOpt {
+  #[inline]
+  fn default() -> Self {
+    Self {
+      max_depth: DEFAULT_MAX_DEPTH,
+    }
+  }
+}
 
 /// Stack bytes one parse may consume below its entry frame.
 ///
@@ -72,12 +103,17 @@ const BP_CAST: u8 = 18;
 /// Field-selection precedence.
 const BP_FIELD: u8 = 19;
 
-/// Parses one or more `;`-separated SQL statements.
+/// Parses one or more `;`-separated SQL statements with default options.
 pub fn parse(src: &str) -> Result<Parsed<'_>> {
+  parse_with(src, ParseOpt::default())
+}
+
+/// Parses one or more `;`-separated SQL statements under `opt`.
+pub fn parse_with(src: &str, opt: ParseOpt) -> Result<Parsed<'_>> {
   if src.len() > u32::MAX as usize {
     return Err(Error::too_large(src));
   }
-  let mut parser = Parser::new(src)?;
+  let mut parser = Parser::new(src, opt)?;
   let mut stmt_li = Vec::new();
   while parser.cur.tag() != Tag::Eof {
     if parser.eat_tag(Tag::Semicolon)? {
@@ -94,12 +130,17 @@ pub fn parse(src: &str) -> Result<Parsed<'_>> {
   })
 }
 
-/// Parses a single expression and returns its arena.
+/// Parses a single expression and returns its arena with default options.
 pub fn parse_expression(src: &str) -> Result<(AstArena<'_>, ExprAstId)> {
+  parse_expression_with(src, ParseOpt::default())
+}
+
+/// Parses a single expression and returns its arena under `opt`.
+pub fn parse_expression_with(src: &str, opt: ParseOpt) -> Result<(AstArena<'_>, ExprAstId)> {
   if src.len() > u32::MAX as usize {
     return Err(Error::too_large(src));
   }
-  let mut parser = Parser::new(src)?;
+  let mut parser = Parser::new(src, opt)?;
   let expr = parser.parse_expr()?;
   if parser.cur.tag() != Tag::Eof {
     return Err(parser.unexpected());
@@ -117,6 +158,7 @@ pub(crate) struct Parser<'a> {
   cur: Token<'a>,
   look: Option<Token<'a>>,
   depth: u16,
+  max_depth: u16,
   last_end: u32,
   /// Approximate address of the caller's stack frame at parser entry.
   stack_base: usize,
@@ -124,7 +166,7 @@ pub(crate) struct Parser<'a> {
 
 impl<'a> Parser<'a> {
   /// Creates a parser positioned on the first token.
-  fn new(src: &'a str) -> Result<Self> {
+  fn new(src: &'a str, opt: ParseOpt) -> Result<Self> {
     let mut lexer = Lexer::new(src);
     let cur = lexer.next_token()?;
     let anchor = 0u8;
@@ -136,6 +178,7 @@ impl<'a> Parser<'a> {
       cur,
       look: None,
       depth: 0,
+      max_depth: opt.normalized().max_depth,
       last_end: 0,
       stack_base,
     })
@@ -242,7 +285,7 @@ impl<'a> Parser<'a> {
   pub(crate) fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
     self.check_stack()?;
     self.depth += 1;
-    if self.depth > MAX_DEPTH {
+    if self.depth > self.max_depth {
       self.depth -= 1;
       return Err(Error::depth(self.src, self.cur.span.start() as usize));
     }

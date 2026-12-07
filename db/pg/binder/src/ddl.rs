@@ -14,14 +14,15 @@ use anydb_catalog::{
 };
 use anydb_parser::{
   AlterActionKind, AlterObject, Constraint, CreateObject, Expr, IndexDef, Literal, Node, NodeList,
-  Parsed, PolicyCommand, PolicyDef, SequenceDef, SetExpr, Stmt, StmtId, StmtOptionValue,
-  TableConstraint, TableDef, TypeDefKind, TypeName, ViewDef, parse,
+  Parsed, PolicyDef, SequenceDef, SetExpr, Stmt, StmtId, StmtOptionValue, TableConstraint,
+  TableDef, TypeDefKind, TypeName, ViewDef, parse,
 };
 use anydb_plan::{
   DefaultValue, Error, ForeignKey, PolicyMeta, Result, SchemaMeta, SchemaSnapshot,
   SchemaSnapshotContent, SequenceMeta, TableSnapshot, ViewColumn, ViewMeta,
   catalog::{OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, schema_signature},
 };
+use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
 
 use crate::{

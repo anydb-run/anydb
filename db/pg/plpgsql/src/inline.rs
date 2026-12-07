@@ -10,8 +10,7 @@ use core::result::Result as CoreResult;
 use ihash::{HashMap, HashMapExt};
 use thiserror::Error;
 
-/// Function volatility.
-pub use crate::ast::Volatility;
+use crate::ast::Volatility;
 
 /// One reason an inline rewrite is unsafe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

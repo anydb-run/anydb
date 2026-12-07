@@ -13,24 +13,9 @@ use anydb_base::{
 use anydb_parser::Error as ParseError;
 use anydb_pg_err::{
   SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_TRANSACTION_TERMINATION,
-  SQLSTATE_STATEMENT_TOO_COMPLEX, lookup_sqlstate,
+  SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_COLUMN, lookup_sqlstate,
 };
 use thiserror::Error;
-
-/// `raise_exception`, the default class of a bare `RAISE`.
-pub const SQLSTATE_RAISE_EXCEPTION: &str = "P0001";
-/// `no_data_found`.
-pub const SQLSTATE_NO_DATA_FOUND: &str = "P0002";
-/// `too_many_rows`.
-pub const SQLSTATE_TOO_MANY_ROWS: &str = "P0003";
-/// `assert_failure`.
-pub const SQLSTATE_ASSERT_FAILURE: &str = "P0004";
-/// `null_value_not_allowed`.
-pub const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
-/// `case_not_found`.
-pub const SQLSTATE_CASE_NOT_FOUND: &str = "20000";
-/// `undefined_column`.
-pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;

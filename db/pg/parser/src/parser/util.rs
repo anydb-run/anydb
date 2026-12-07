@@ -1,12 +1,13 @@
 //! Small shared parsing helpers for statement grammar.
 
+use anydb_sql_ir::{NullOrder, SortDir};
 use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
   ast::{
-    Assign, Expr, ExprAstId, Ident, IndexElem, Literal, Node, NodeId, NodeList, NullOrder,
-    Returning, SortDir, StmtOption, StmtOptionValue,
+    Assign, Expr, ExprAstId, Ident, IndexElem, Literal, Node, NodeId, NodeList, Returning,
+    StmtOption, StmtOptionValue,
   },
   error::{Error, Result},
   keyword::word,

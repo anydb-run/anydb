@@ -24,6 +24,6 @@ pub use deparse::{
 };
 pub use error::{Error, Result};
 pub use writer::{
-  SqlWriter, format_type, quote_ident, quote_literal, write_catalog_name, write_format_type,
-  write_ident, write_literal,
+  format_type, quote_ident, quote_literal, write_catalog_name, write_format_type, write_ident,
+  write_literal,
 };
