@@ -229,7 +229,7 @@ pub struct MariaDbEngine {
   cluster: MockCluster,
   codec: KeyspaceCodec,
   catalog: Catalog<KvBackend>,
-  auto_id: AutoIdCache,
+  auto_id: Rc<AutoIdCache>,
   dir: RefCell<Directory>,
   next_db: Cell<u64>,
   next_table: Cell<u64>,
@@ -249,8 +249,9 @@ impl MariaDbEngine {
     let catalog = Catalog::new(backend).ok()?;
     let auto_client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
     let auto_store = TiKvAutoIdStore::new(Rc::new(auto_client));
-    let auto_id =
-      AutoIdCache::TiKv(BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?);
+    let auto_id = Rc::new(AutoIdCache::TiKv(
+      BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?,
+    ));
     Some(Self {
       cluster,
       codec,
@@ -287,8 +288,8 @@ impl MariaDbEngine {
   }
 
   /// Shared auto-increment cache of this listener.
-  pub const fn auto_id(&self) -> &AutoIdCache {
-    &self.auto_id
+  pub fn auto_id(&self) -> Rc<AutoIdCache> {
+    Rc::clone(&self.auto_id)
   }
 
   /// Looks up one database of `tenant_id` by name.

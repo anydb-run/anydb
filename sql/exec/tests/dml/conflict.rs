@@ -169,6 +169,8 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
         action: ConflictActionSpec::Nothing,
         using_filter: None,
         check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
       }),
     );
     assert!(
@@ -239,6 +241,8 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
         action: ConflictActionSpec::Nothing,
         using_filter: None,
         check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
       }),
     );
     let chunk = exec
@@ -290,6 +294,8 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
           },
           using_filter: None,
           check: None,
+          skip_unchanged_update: false,
+          allow_repeat_update: false,
         })
         .with_returning(ReturningSpec {
           item_li: vec![ScalarExpr::Col(0)],
@@ -447,6 +453,8 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
         },
         using_filter: None,
         check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
       })
       .with_returning(ReturningSpec {
         item_li: vec![ScalarExpr::Col(1)],
@@ -518,6 +526,8 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
         },
         using_filter: None,
         check: Some(Predicate::eq_col(1, text("allowed"))),
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
       }),
     );
     let error = exec

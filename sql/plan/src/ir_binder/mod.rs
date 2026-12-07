@@ -8,7 +8,7 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, SqlDialect};
@@ -16,8 +16,8 @@ use anydb_sql_ir::{
   BinaryOp, ConflictAction as IrConflictAction, ConflictClause as IrConflictClause,
   ConflictTarget as IrConflictTarget, DeleteStmt, FromItem, FuncCall, Ident, InsertSource,
   InsertStmt, IrExpr, IrStmt, JoinCondition, JoinKind, MergeAction, MergeSource, MergeStmt,
-  MergeWhen, ObjectName, OrderByItem, ParamRef, QueryStmt, SelectItem, SetExpr, SetOpKind,
-  TableRef, UnaryOp, UpdateStmt, WhenClause,
+  MergeWhen, ObjectName, OrderByItem, ParamRef, QueryStmt, SelectCore, SelectItem, SetExpr,
+  SetOpKind, TableRef, UnaryOp, UpdateStmt, WhenClause,
 };
 
 use crate::{
@@ -380,6 +380,33 @@ fn system_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<SystemColumn> {
       .then_some(sys)
     })
     .collect()
+}
+
+/// Primary-key columns that back an internal row identifier but stay hidden
+/// from `*` expansion.
+///
+/// MariaDB stores a table declared without an explicit `PRIMARY KEY` under an
+/// implicit `_rowid` column whose lifecycle state is `Absent`. Data-modification
+/// statements still need to read and project that slot, so the binder exposes
+/// it as a star-hidden column while leaving user-visible queries unchanged.
+fn hidden_pk_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<&ColumnMeta> {
+  if D::KIND != EngineKind::MariaDb {
+    return Vec::new();
+  }
+  table
+    .meta
+    .constraint_li
+    .iter()
+    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    .map(|constraint| {
+      constraint
+        .col_li
+        .iter()
+        .filter_map(|col_id| table.meta.column(*col_id))
+        .filter(|col| !col.dropped && !col.state.is_public())
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Row slot of the leading primary-key column, or `None` without a primary key.

@@ -351,7 +351,7 @@ impl OutboundRepl {
     if rest.len() != 2 {
       return Err(Error::Protocol("WAIT expects a replica count and timeout"));
     }
-    let _replicas = parse_u64(rest[0])?;
+    let _replica_cnt = parse_u64(rest[0])?;
     let _timeout = parse_u64(rest[1])?;
     let acked = self.count_acked(self.identity.offset());
     let reply = encode_vec(
@@ -370,7 +370,7 @@ impl OutboundRepl {
       ));
     }
     let local = parse_u64(rest[0])?;
-    let _replicas = parse_u64(rest[1])?;
+    let _replica_cnt = parse_u64(rest[1])?;
     let _timeout = parse_u64(rest[2])?;
     let local_ok = if local == 0 || self.aof_fsync {
       1_i64

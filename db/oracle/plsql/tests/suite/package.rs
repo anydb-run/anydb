@@ -1,7 +1,7 @@
 use anydb_base::OwnedDatum;
 use anydb_oracle_plsql::{
   Error, PackageBody, PackageProgram, PackageRuntime, PackageSpec, compile_package,
-  compile_package_body,
+  compile_package_body, compile_routine,
 };
 use anydb_sql_vm::RoutineOutput;
 
@@ -140,4 +140,51 @@ fn missing_body_routine_is_rejected() {
   };
   let error = PackageRuntime::new(spec, body).expect_err("missing body is rejected");
   assert!(matches!(error, Error::UndefinedName(name) if name == "ABSENT"));
+}
+
+#[test]
+fn autonomous_pragma_is_scoped_per_routine() {
+  let body = match compile_package(
+    "CREATE OR REPLACE PACKAGE BODY pkg IS
+       PROCEDURE first IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+       BEGIN
+         COMMIT;
+       END;
+       PROCEDURE second IS
+       BEGIN
+         NULL;
+       END;
+     END pkg;",
+  )
+  .expect("body compiles")
+  {
+    PackageProgram::Body(body) => body,
+    PackageProgram::Spec(_) => panic!("expected a body"),
+  };
+  assert!(body.routine_li[0].autonomous);
+  assert!(!body.routine_li[1].autonomous);
+}
+
+#[test]
+fn nested_block_pragma_does_not_leak_to_the_routine() {
+  let routine = compile_routine(
+    "CREATE OR REPLACE PROCEDURE p IS
+     BEGIN
+       DECLARE
+         PRAGMA AUTONOMOUS_TRANSACTION;
+       BEGIN
+         NULL;
+       END;
+     END;",
+  )
+  .expect("routine compiles");
+  assert!(!routine.autonomous);
+}
+
+#[test]
+fn mismatched_package_end_tag_is_rejected() {
+  let error = compile_package("CREATE OR REPLACE PACKAGE p IS END q;")
+    .expect_err("mismatched package tag is rejected");
+  assert!(matches!(error, Error::Parse { .. }));
 }

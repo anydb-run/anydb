@@ -31,6 +31,6 @@ pub use dict::{
 pub use error::{Error, Result};
 pub use view::{
   BILLING_VIEW_BEGIN, BILLING_VIEW_END, DictKind, FixedKind, OracleSysView, ResolvedView,
-  SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID, SYSTEM_SCHEMA_LI, SYSTEM_VIEW_LI, USAGE_TABLE_ID_LI,
-  ViewFamily, canonical_view, is_view_name, resolve_view,
+  SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID, SYSTEM_SCHEMA_LI, SYSTEM_TABLE_LI, SYSTEM_VIEW_LI,
+  USAGE_TABLE_ID_LI, ViewFamily, canonical_view, is_system_table, is_view_name, resolve_view,
 };

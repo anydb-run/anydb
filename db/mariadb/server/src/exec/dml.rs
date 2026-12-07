@@ -10,12 +10,13 @@ use core::mem::take;
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ColId, OwnedDatum, SchemaId, SqlType, TableId, now_ms};
-use anydb_catalog::{DatabaseMeta, TableMeta};
+use anydb_base::{ColId, SqlType, TableId};
+use anydb_catalog::TableMeta;
 use anydb_exec::{
-  AutoIdCache, ConflictActionSpec, ConflictSpec, DataRow, DeleteCfg, DeleteExec, ExecContext,
-  InsertCfg, InsertExec, NoSysViewProvider, PhysExec, Predicate, ScalarExpr, SlotValue, UpdateCfg,
-  UpdateExec, ValuesExec, collect_all_async, pk_col_li,
+  ConflictActionSpec, ConflictSpec, DataRow, DeferredAutoId, DeleteCfg, DeleteExec,
+  Error as AnydbExecError, ExecContext, InsertCfg, InsertExec, NoSysViewProvider, PhysExec,
+  Predicate, ScalarExpr, SlotValue, UpdateCfg, UpdateExec, ValuesExec, collect_all_async,
+  deferred_auto_id, pk_col_li,
 };
 use anydb_expr::ExprId;
 use anydb_plan::{
@@ -38,7 +39,7 @@ use crate::{
 /// Result of one data-modifying statement.
 pub(crate) struct DmlOutcome {
   /// Rows the statement reported as affected.
-  pub affected_rows: u64,
+  pub affected_row_cnt: u64,
   /// First generated `AUTO_INCREMENT` value, or zero when none was generated.
   pub last_insert_id: u64,
 }
@@ -69,18 +70,10 @@ pub(crate) async fn run_insert(ctx: &QueryCtx<'_>, stmt: &InsertStmt) -> Result<
     .ok_or_else(|| Error::from(SqlErr::internal("insert column range is invalid")))?
     .to_vec();
   let auto_col = ctx.dir.auto_col(node.table_id);
-  let mut input_row_li = eval_source_li(&plan, &node, ctx).await?;
-  let (col_li, first_auto) = apply_auto_id(
-    ctx.engine.auto_id(),
-    &meta,
-    &target,
-    auto_col,
-    &mut input_row_li,
-  )
-  .await?;
-  let out_ty = input_types(&meta, &col_li);
+  let input_row_li = eval_source_li(&plan, &node, ctx).await?;
+  let out_ty = input_type_li(&meta, &target);
   let cfg = InsertCfg {
-    col_li,
+    col_li: target,
     table_col_li: full.clone(),
     pk_col_li: pk,
     out_ty: Vec::new(),
@@ -100,19 +93,75 @@ pub(crate) async fn run_insert(ctx: &QueryCtx<'_>, stmt: &InsertStmt) -> Result<
   {
     exec = exec.with_conflict(conflict);
   }
+  if let Some(auto_col) = auto_col
+    && let Some(deferred) = deferred_of(ctx, &meta, &full, auto_col)?
+  {
+    exec = exec.with_auto_id(deferred);
+  }
   let mut phys = PhysExec::Insert(exec);
   pull(&mut phys, ctx).await?;
-  let (inserted, updated) = match &phys {
-    PhysExec::Insert(exec) => (exec.inserted_cnt(), exec.updated_cnt()),
-    _ => (0, 0),
+  let (inserted, updated, first_auto) = match &phys {
+    PhysExec::Insert(exec) => (
+      exec.inserted_cnt(),
+      exec.updated_cnt(),
+      exec.first_inserted_auto_id(),
+    ),
+    _ => (0, 0, None),
   };
   let affected = u64::try_from(inserted)
     .unwrap_or(u64::MAX)
     .saturating_add(u64::try_from(updated).unwrap_or(0).saturating_mul(2));
   Ok(DmlOutcome {
-    affected_rows: affected,
-    last_insert_id: first_auto,
+    affected_row_cnt: affected,
+    last_insert_id: first_auto.map_or(0, |id| u64::try_from(id).unwrap_or(0)),
   })
+}
+
+/// Builds the deferred identity descriptor of one `AUTO_INCREMENT` column.
+fn deferred_of(
+  ctx: &QueryCtx<'_>,
+  meta: &TableMeta,
+  full: &[ColId],
+  auto_col: ColId,
+) -> Result<Option<DeferredAutoId>> {
+  let Some(column) = meta.column(auto_col) else {
+    return Ok(None);
+  };
+  let Some(position) = full.iter().position(|col| *col == auto_col) else {
+    return Ok(None);
+  };
+  let key = AutoIdKey::column(
+    meta.tenant_id.get(),
+    meta.db_id.get(),
+    meta.table_id.get(),
+    auto_col.get(),
+  )
+  .map_err(|err| Error::from(SqlErr::internal(format!("auto id key failed: {err}"))))?;
+  Ok(Some(
+    deferred_auto_id(
+      ctx.engine.auto_id(),
+      key,
+      auto_kind(column.pg_type),
+      position,
+      true,
+    )
+    .with_sql_type(column.pg_type)
+    .with_zero_auto(true),
+  ))
+}
+
+/// Sequence width of one `AUTO_INCREMENT` column.
+fn auto_kind(sql_type: SqlType) -> AutoIdKind {
+  match sql_type {
+    SqlType::Int1
+    | SqlType::Int2
+    | SqlType::Int4
+    | SqlType::Uint1
+    | SqlType::Uint2
+    | SqlType::Uint4
+    | SqlType::Year => AutoIdKind::Int4,
+    _ => AutoIdKind::Int8,
+  }
 }
 
 /// Executes one `UPDATE`.
@@ -126,10 +175,17 @@ pub(crate) async fn run_update(ctx: &QueryCtx<'_>, stmt: &UpdateStmt) -> Result<
   let handle = handle_col(&meta)?;
   let store = TableStore::new(meta.clone(), handle)
     .map_err(|err| Error::from(SqlErr::internal(format!("table store failed: {err}"))))?;
-  let projection = active_projection(&meta);
+  let projection = store.full_projection();
   let pk = pk_col_li(&meta).map_or_else(|| vec![handle], <[ColId]>::to_vec);
-  let row_li = target_rows(ctx, &stmt.table, stmt.where_clause.as_deref()).await?;
-  let out_ty = input_types(&meta, &projection);
+  let row_li = target_row_li(
+    ctx,
+    &stmt.table,
+    stmt.where_clause.as_deref(),
+    &meta,
+    &projection,
+  )
+  .await?;
+  let out_ty = input_type_li(&meta, &projection);
   let set_li = plan
     .assignment_li
     .get(node.assignment_li.start as usize..node.assignment_li.end as usize)
@@ -167,7 +223,7 @@ pub(crate) async fn run_update(ctx: &QueryCtx<'_>, stmt: &UpdateStmt) -> Result<
     _ => return Err(Error::from(SqlErr::internal("update operator is missing"))),
   };
   Ok(DmlOutcome {
-    affected_rows: u64::try_from(exec.affected_cnt()).unwrap_or(u64::MAX),
+    affected_row_cnt: u64::try_from(exec.affected_cnt()).unwrap_or(u64::MAX),
     last_insert_id: 0,
   })
 }
@@ -183,10 +239,17 @@ pub(crate) async fn run_delete(ctx: &QueryCtx<'_>, stmt: &DeleteStmt) -> Result<
   let handle = handle_col(&meta)?;
   let store = TableStore::new(meta.clone(), handle)
     .map_err(|err| Error::from(SqlErr::internal(format!("table store failed: {err}"))))?;
-  let projection = active_projection(&meta);
+  let projection = store.full_projection();
   let pk = pk_col_li(&meta).map_or_else(|| vec![handle], <[ColId]>::to_vec);
-  let row_li = target_rows(ctx, &stmt.table, stmt.where_clause.as_deref()).await?;
-  let out_ty = input_types(&meta, &projection);
+  let row_li = target_row_li(
+    ctx,
+    &stmt.table,
+    stmt.where_clause.as_deref(),
+    &meta,
+    &projection,
+  )
+  .await?;
+  let out_ty = input_type_li(&meta, &projection);
   let where_pred = node.filter.map(|expr| bound_predicate(&plan, expr));
   let cfg = DeleteCfg {
     projection,
@@ -202,7 +265,7 @@ pub(crate) async fn run_delete(ctx: &QueryCtx<'_>, stmt: &DeleteStmt) -> Result<
     _ => return Err(Error::from(SqlErr::internal("delete operator is missing"))),
   };
   Ok(DmlOutcome {
-    affected_rows: u64::try_from(exec.affected_cnt()).unwrap_or(u64::MAX),
+    affected_row_cnt: u64::try_from(exec.affected_cnt()).unwrap_or(u64::MAX),
     last_insert_id: 0,
   })
 }
@@ -249,18 +312,8 @@ fn handle_col(meta: &TableMeta) -> Result<ColId> {
     .ok_or_else(|| Error::from(SqlErr::internal("table has no columns")))
 }
 
-/// Public columns of one table in declaration order.
-fn active_projection(meta: &TableMeta) -> Vec<ColId> {
-  meta
-    .column_li
-    .iter()
-    .filter(|column| !column.dropped && column.state.is_public())
-    .map(|column| column.col_id)
-    .collect()
-}
-
 /// Column types aligned with `projection`.
-fn input_types(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlType> {
+fn input_type_li(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlType> {
   projection
     .iter()
     .map(|col_id| {
@@ -302,91 +355,6 @@ async fn eval_source_li(
   Ok(out)
 }
 
-/// Reserves `AUTO_INCREMENT` values for every source row.
-async fn apply_auto_id(
-  cache: &AutoIdCache,
-  meta: &TableMeta,
-  target: &[ColId],
-  auto_col: Option<ColId>,
-  row_li: &mut [DataRow],
-) -> Result<(Vec<ColId>, u64)> {
-  let Some(auto_col) = auto_col else {
-    return Ok((target.to_vec(), 0));
-  };
-  let Some(column) = meta.column(auto_col) else {
-    return Ok((target.to_vec(), 0));
-  };
-  let kind = if column.pg_type == SqlType::Int4 {
-    AutoIdKind::Int4
-  } else {
-    AutoIdKind::Int8
-  };
-  let key = AutoIdKey::column(
-    meta.tenant_id.get(),
-    meta.db_id.get(),
-    meta.table_id.get(),
-    auto_col.get(),
-  )
-  .map_err(|err| Error::from(SqlErr::internal(format!("auto id key failed: {err}"))))?;
-  let supplied = target.iter().position(|col| *col == auto_col);
-  let mut col_li = target.to_vec();
-  if supplied.is_none() {
-    col_li.push(auto_col);
-  }
-  let mut first = 0_u64;
-  for row in row_li.iter_mut() {
-    match supplied {
-      Some(position) => {
-        if row.get(position).is_some_and(OwnedDatum::is_null) {
-          let value = alloc(cache, key, kind).await?;
-          row[position] = OwnedDatum::Int8(value);
-          if first == 0 {
-            first = u64::try_from(value).unwrap_or(0);
-          }
-        } else if let Some(value) = row.get(position).and_then(int_of) {
-          cache
-            .rebase(key, kind, value, now_ms())
-            .await
-            .map_err(|err| {
-              Error::from(SqlErr::internal(format!("auto id rebase failed: {err}")))
-            })?;
-        }
-      }
-      None => {
-        let value = alloc(cache, key, kind).await?;
-        row.push(OwnedDatum::Int8(value));
-        if first == 0 {
-          first = u64::try_from(value).unwrap_or(0);
-        }
-      }
-    }
-  }
-  Ok((col_li, first))
-}
-
-/// Allocates one auto-increment value.
-async fn alloc(cache: &AutoIdCache, key: AutoIdKey, kind: AutoIdKind) -> Result<i64> {
-  cache
-    .alloc_one(key, kind, now_ms())
-    .await
-    .map_err(|err| Error::from(SqlErr::internal(format!("auto id failed: {err}"))))
-}
-
-/// Reads the integer value of one datum.
-fn int_of(value: &OwnedDatum) -> Option<i64> {
-  match value {
-    OwnedDatum::Int1(item) => Some(i64::from(*item)),
-    OwnedDatum::Int2(item) => Some(i64::from(*item)),
-    OwnedDatum::Int4(item) => Some(i64::from(*item)),
-    OwnedDatum::Int8(item) => Some(*item),
-    OwnedDatum::Uint1(item) => Some(i64::from(*item)),
-    OwnedDatum::Uint2(item) => Some(i64::from(*item)),
-    OwnedDatum::Uint4(item) => Some(i64::from(*item)),
-    OwnedDatum::Uint8(item) => i64::try_from(*item).ok(),
-    _ => None,
-  }
-}
-
 /// Builds the conflict action of one insert plan.
 fn conflict_spec(plan: &Rc<PlanIr>, full: &[ColId], conflict: &OnConflictPlan) -> ConflictSpec {
   let action = match &conflict.action {
@@ -424,6 +392,8 @@ fn conflict_spec(plan: &Rc<PlanIr>, full: &[ColId], conflict: &OnConflictPlan) -
     action,
     using_filter: None,
     check: None,
+    skip_unchanged_update: true,
+    allow_repeat_update: true,
   }
 }
 
@@ -437,42 +407,63 @@ fn bound_predicate(plan: &Rc<PlanIr>, expr: ExprId) -> Predicate {
 }
 
 /// Materializes the rows one `UPDATE` or `DELETE` targets.
-async fn target_rows(
+async fn target_row_li(
   ctx: &QueryCtx<'_>,
   table: &ObjectName,
   where_clause: Option<&IrExpr>,
+  meta: &TableMeta,
+  projection: &[ColId],
 ) -> Result<Vec<DataRow>> {
-  let query = target_query(ctx, table, where_clause)?;
+  let query = target_query(ctx, table, where_clause, meta, projection)?;
   let (_, _, row_li) = materialize(ctx, &IrStmt::Select(Box::new(query))).await?;
   Ok(row_li)
 }
 
 /// Builds the explicit-column `SELECT` over one target table.
+///
+/// The projection includes the hidden `_rowid` of a table declared without an
+/// explicit primary key, so the executor can address each target row.
 fn target_query(
   ctx: &QueryCtx<'_>,
   table: &ObjectName,
   where_clause: Option<&IrExpr>,
+  meta: &TableMeta,
+  projection: &[ColId],
 ) -> Result<QueryStmt> {
-  let name = table.part_li.last().map_or("", |ident| ident.as_str());
-  let db: &DatabaseMeta = ctx.db;
-  let schema_id = SchemaId::new(db.db_id.get());
-  let snapshot = ctx.dir.table(schema_id, name).ok_or_else(|| {
-    Error::from(SqlErr::new(
-      1146,
-      "42S02",
-      format!("Table '{}.{name}' doesn't exist", db.name.as_str()),
-    ))
-  })?;
-  let item_li = snapshot
-    .active_col_li()
-    .map(|column| SelectItem {
-      expr: IrExpr::Column {
-        qualifier_li: Vec::new(),
-        name: Ident::new(column.name.as_str()),
-      },
-      alias: None,
+  if table.part_li.len() >= 2
+    && let Some(qualifier) = table.part_li.get(table.part_li.len() - 2)
+    && ctx
+      .dir
+      .database(ctx.tenant_id, qualifier.as_str())
+      .is_none()
+  {
+    return Err(Error::from(SqlErr::new(
+      1049,
+      "42000",
+      format!("Unknown database '{}'", qualifier.as_str()),
+    )));
+  }
+  let item_li = projection
+    .iter()
+    .map(|col_id| {
+      let column = meta.column(*col_id)?;
+      Some(SelectItem {
+        expr: IrExpr::Column {
+          qualifier_li: Vec::new(),
+          name: Ident::new(column.name.as_str()),
+        },
+        alias: None,
+      })
     })
-    .collect();
+    .collect::<Option<Vec<_>>>()
+    .ok_or_else(|| {
+      let name = table.part_li.last().map_or("", |ident| ident.as_str());
+      Error::from(SqlErr::new(
+        1146,
+        "42S02",
+        format!("Table '{name}' doesn't exist"),
+      ))
+    })?;
   Ok(QueryStmt {
     body: SetExpr::Select(Box::new(SelectCore {
       item_li,
@@ -488,10 +479,10 @@ fn target_query(
 }
 
 /// Maps one executor failure onto a native diagnostic.
-fn dml_err(err: &anydb_exec::Error) -> SqlErr {
+fn dml_err(err: &AnydbExecError) -> SqlErr {
   match err {
-    anydb_exec::Error::DuplicateKey => SqlErr::new(1062, "23000", "Duplicate entry for key"),
-    anydb_exec::Error::Invalid(message) => SqlErr::new(1366, "HY000", *message),
+    AnydbExecError::DuplicateKey => SqlErr::new(1062, "23000", "Duplicate entry for key"),
+    AnydbExecError::Invalid(message) => SqlErr::new(1366, "HY000", *message),
     other => SqlErr::internal(format!("dml execution failed: {other}")),
   }
 }

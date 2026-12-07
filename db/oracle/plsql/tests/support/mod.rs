@@ -9,8 +9,8 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_oracle_plsql::{
-  COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET, EXPR_MARKER, FUNC_HEAD, LIKE_HEAD,
-  RECORD_GET_HEAD,
+  COLLECTION_APPEND, COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET, EXPR_MARKER, FUNC_HEAD,
+  LIKE_HEAD, RECORD_GET_HEAD,
 };
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostExpr, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
@@ -234,6 +234,9 @@ impl MockHost {
     if marker == COLLECTION_COUNT {
       return Ok(collection_count(arg_li));
     }
+    if marker == COLLECTION_APPEND {
+      return Ok(collection_append(arg_li));
+    }
     if let Some(rest) = marker.strip_prefix(LIKE_HEAD) {
       return Ok(like_eval(rest, arg_li));
     }
@@ -355,6 +358,24 @@ fn collection_count(arg_li: &[OwnedDatum]) -> OwnedDatum {
     }
     _ => OwnedDatum::Int8(0),
   }
+}
+
+fn collection_append(arg_li: &[OwnedDatum]) -> OwnedDatum {
+  let Some(value) = arg_li.get(1) else {
+    return OwnedDatum::Null;
+  };
+  let mut item_li = match arg_li.first() {
+    Some(OwnedDatum::Array(array)) => {
+      let reader = array.as_ref();
+      (0..reader.len())
+        .map(|index| reader.get_owned(index).unwrap_or(OwnedDatum::Null))
+        .collect()
+    }
+    Some(OwnedDatum::Null) | None => Vec::new(),
+    Some(_) => return OwnedDatum::Null,
+  };
+  item_li.push(value.clone());
+  pack_array(&item_li)
 }
 
 fn collection_set(arg_li: &[OwnedDatum]) -> OwnedDatum {

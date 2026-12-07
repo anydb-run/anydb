@@ -4,7 +4,9 @@
 use core::time::Duration;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{EffectiveTimeout, EngineKind, TimeoutBudget, TimeoutCfg, UsageSlice, now_ms};
+use anydb_base::{
+  DatabaseId, EffectiveTimeout, EngineKind, TimeoutBudget, TimeoutCfg, UsageSlice, now_ms,
+};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_store::SqlTxn;
 use anydb_usage::UsageSink;
@@ -94,8 +96,8 @@ pub struct MariaDbSession {
   pub txn: Option<Rc<Mutex<SqlTxn>>>,
   /// `LAST_INSERT_ID()` of the most recent statement.
   pub last_insert_id: u64,
-  /// `affected_rows` of the most recent statement.
-  pub affected_rows: u64,
+  /// `affected_row_cnt` of the most recent statement.
+  pub affected_row_cnt: u64,
 }
 
 impl MariaDbSession {
@@ -124,7 +126,7 @@ impl MariaDbSession {
       engine: None,
       txn: None,
       last_insert_id: 0,
-      affected_rows: 0,
+      affected_row_cnt: 0,
     }
   }
 
@@ -209,13 +211,19 @@ impl MariaDbSession {
     self.in_txn = false;
     self.txn = None;
     self.last_insert_id = 0;
-    self.affected_rows = 0;
+    self.affected_row_cnt = 0;
     self.recompute_timeout();
   }
 
   /// Replaces the selected database name.
   pub fn set_database(&mut self, name: &str) {
     self.identity.db_name = LocalHipStr::from(name.to_owned());
+  }
+
+  /// Clears the selected database after it is dropped.
+  pub fn clear_database(&mut self) {
+    self.identity.db_name = LocalHipStr::from(String::new());
+    self.identity.db_id = DatabaseId::default();
   }
 
   /// Currently selected database name.

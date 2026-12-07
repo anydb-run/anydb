@@ -46,6 +46,9 @@ pub const RDB_MAGIC_LEN: usize = 9;
 /// Trailer checksum width.
 pub const RDB_CHECKSUM_LEN: usize = 8;
 
+/// Sentinel deadline of a persistent hash field, stored as `-1` milliseconds.
+const EXPIRY_NONE: u64 = u64::MAX;
+
 /// RDB dialect written for a PSYNC2 snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdbVersion {
@@ -253,7 +256,13 @@ impl RdbWriter {
       self.raw_string(&field.field);
       self.raw_string(&field.value);
       if field_ttl {
-        self.emit(&field.expire_at_ms.unwrap_or(0).to_le_bytes());
+        // Valkey 9 reads a field deadline of -1 as persistent; an epoch-zero
+        // deadline would expire the field as soon as the replica loads it.
+        let expire_at_ms = match field.expire_at_ms {
+          Some(expire_at_ms) => expire_at_ms,
+          None => EXPIRY_NONE,
+        };
+        self.emit(&expire_at_ms.to_le_bytes());
       }
     }
     Ok(())

@@ -26,6 +26,9 @@ pub const COLLECTION_SET: &str = "\u{1}aset";
 /// Marker of one collection `COUNT`.
 pub const COLLECTION_COUNT: &str = "\u{1}acount";
 
+/// Marker of one collection element append.
+pub const COLLECTION_APPEND: &str = "\u{1}aappend";
+
 /// Marker head of a bulk-collect query: `\u{1}bc:<sql>`.
 pub const BULK_COLLECT_HEAD: &str = "\u{1}bc:";
 

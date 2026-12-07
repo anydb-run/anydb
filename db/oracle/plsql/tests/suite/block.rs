@@ -1,3 +1,4 @@
+use anydb_base::OwnedDatum;
 use anydb_oracle_plsql::{RunOutcome, compile_block, run_block};
 use anydb_sql_vm::CallCfg;
 
@@ -6,6 +7,15 @@ use crate::support::{MockHost, block_on, row, text};
 fn run(src: &str) -> (RunOutcome, MockHost) {
   let compiled = compile_block(src).expect("block compiles");
   let mut host = MockHost::new();
+  let outcome =
+    block_on(run_block(&compiled, &mut host, CallCfg::default())).expect("block executes");
+  (outcome, host)
+}
+
+fn run_with_rows(src: &str, row_li: Vec<Vec<OwnedDatum>>) -> (RunOutcome, MockHost) {
+  let compiled = compile_block(src).expect("block compiles");
+  let mut host = MockHost::new();
+  host.set_row_li("FROM t", row_li);
   let outcome =
     block_on(run_block(&compiled, &mut host, CallCfg::default())).expect("block executes");
   (outcome, host)
@@ -215,4 +225,68 @@ fn nested_select_uses_bound_variable() {
   let (sql, arg_li) = host.open_li.last().expect("one query opened");
   assert!(sql.contains("$1"));
   assert_eq!(arg_li.len(), 1);
+}
+
+#[test]
+fn while_null_condition_exits_immediately() {
+  let (outcome, _host) = run(
+    "DECLARE n NUMBER := 0;
+     BEGIN
+       WHILE NULL LOOP
+         n := n + 1;
+       END LOOP;
+     END;",
+  );
+  assert_eq!(val(&outcome, "N"), "0");
+}
+
+#[test]
+fn not_like_negates_exactly_once() {
+  let (outcome, _host) = run(
+    "DECLARE a BOOLEAN; b BOOLEAN; c BOOLEAN;
+     BEGIN
+       a := 'abcdef' NOT LIKE 'zzz';
+       b := 'abcdef' NOT LIKE 'cde';
+       c := NULL NOT LIKE 'cde';
+     END;",
+  );
+  assert_eq!(val(&outcome, "A"), "true");
+  assert_eq!(val(&outcome, "B"), "false");
+  assert_eq!(val(&outcome, "C"), "NULL");
+}
+
+#[test]
+fn labelled_cursor_for_loop_continues() {
+  let (outcome, _host) = run_with_rows(
+    "DECLARE
+       CURSOR c IS SELECT id FROM t;
+       sum NUMBER := 0;
+     BEGIN
+       <<outer>>
+       FOR rec IN c LOOP
+         CONTINUE outer WHEN rec.ID = 2;
+         sum := sum + rec.ID;
+       END LOOP outer;
+     END;",
+    vec![row(1), row(2), row(3)],
+  );
+  assert_eq!(val(&outcome, "SUM"), "4");
+}
+
+#[test]
+fn labelled_cursor_for_loop_exits() {
+  let (outcome, _host) = run_with_rows(
+    "DECLARE
+       CURSOR c IS SELECT id FROM t;
+       sum NUMBER := 0;
+     BEGIN
+       <<outer>>
+       FOR rec IN c LOOP
+         sum := sum + rec.ID;
+         EXIT outer WHEN rec.ID = 2;
+       END LOOP outer;
+     END;",
+    vec![row(1), row(2), row(3)],
+  );
+  assert_eq!(val(&outcome, "SUM"), "3");
 }

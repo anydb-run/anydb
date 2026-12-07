@@ -12,7 +12,7 @@ use anydb_sql_vm::{
   RoutinePlace, RoutineStmt, SqlSource, TruthValue, VarKind,
 };
 
-use super::{Compiler, sql_rowcount_name};
+use super::{Compiler, VarInfo, cursor_state_name, sql_rowcount_name};
 use crate::{
   Error, Result,
   lex::{TokenKind, decode_string},
@@ -73,11 +73,13 @@ impl Compiler<'_> {
     prelude_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
-    if self.eat_word("NOT") {
-      let value = self.parse_not(prelude_li, decl_li)?;
-      return Ok(RoutineExpr::Not(Box::new(value)));
-    }
-    self.parse_cmp(prelude_li, decl_li)
+    self.guarded(|this| {
+      if this.eat_word("NOT") {
+        let value = this.parse_not(prelude_li, decl_li)?;
+        return Ok(RoutineExpr::Not(Box::new(value)));
+      }
+      this.parse_cmp(prelude_li, decl_li)
+    })
   }
 
   fn parse_cmp(
@@ -119,12 +121,7 @@ impl Compiler<'_> {
       }
       if self.eat_word("LIKE") {
         let right = self.parse_concat(prelude_li, decl_li)?;
-        let marker = like_marker(negated);
-        let mut value = self.host_eval(marker, vec![left, right], prelude_li, decl_li)?;
-        if negated {
-          value = RoutineExpr::Not(Box::new(value));
-        }
-        left = value;
+        left = self.host_eval(like_marker(negated), vec![left, right], prelude_li, decl_li)?;
         continue;
       }
       if self.eat_word("BETWEEN") {
@@ -281,14 +278,16 @@ impl Compiler<'_> {
     prelude_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
-    if self.eat_symbol("-") {
-      let value = self.parse_unary(prelude_li, decl_li)?;
-      return Ok(RoutineExpr::Negate(Box::new(value)));
-    }
-    if self.eat_symbol("+") {
-      return self.parse_unary(prelude_li, decl_li);
-    }
-    self.parse_primary(prelude_li, decl_li)
+    self.guarded(|this| {
+      if this.eat_symbol("-") {
+        let value = this.parse_unary(prelude_li, decl_li)?;
+        return Ok(RoutineExpr::Negate(Box::new(value)));
+      }
+      if this.eat_symbol("+") {
+        return this.parse_unary(prelude_li, decl_li);
+      }
+      this.parse_primary(prelude_li, decl_li)
+    })
   }
 
   fn parse_primary(
@@ -306,6 +305,12 @@ impl Compiler<'_> {
         self.bump();
         Ok(RoutineExpr::Constant(OwnedDatum::Text(
           decode_string(token.text).into(),
+        )))
+      }
+      TokenKind::QStr => {
+        self.bump();
+        Ok(RoutineExpr::Constant(OwnedDatum::Text(
+          token.text.to_owned().into(),
         )))
       }
       TokenKind::Quoted => {
@@ -409,7 +414,7 @@ impl Compiler<'_> {
 
   fn field_expr(
     &mut self,
-    var: &super::VarInfo,
+    var: &VarInfo,
     base: RoutineExpr,
     field: &str,
     prelude_li: &mut Vec<RoutineStmt>,
@@ -447,8 +452,8 @@ impl Compiler<'_> {
   fn sql_attr(&mut self) -> Result<RoutineExpr> {
     let attr = self.expect_name()?;
     match attr.as_str() {
-      "FOUND" => Ok(RoutineExpr::Found),
-      "NOTFOUND" => Ok(RoutineExpr::Not(Box::new(RoutineExpr::Found))),
+      "FOUND" => Ok(sql_found_expr()),
+      "NOTFOUND" => Ok(RoutineExpr::Not(Box::new(sql_found_expr()))),
       "ROWCOUNT" => Ok(RoutineExpr::Variable(sql_rowcount_name().into())),
       "ISOPEN" => Ok(RoutineExpr::Constant(OwnedDatum::Bool(false))),
       _ => Err(Error::Unsupported("SQL cursor attribute")),
@@ -465,7 +470,7 @@ impl Compiler<'_> {
       "ISOPEN" => "open",
       "FOUND" => "found",
       "NOTFOUND" => {
-        let found = super::cursor_state_name(name, "found");
+        let found = cursor_state_name(name, "found");
         return Ok(RoutineExpr::Not(Box::new(RoutineExpr::Variable(
           found.into(),
         ))));
@@ -473,9 +478,7 @@ impl Compiler<'_> {
       "ROWCOUNT" => "count",
       _ => return Err(Error::Unsupported("cursor attribute")),
     };
-    Ok(RoutineExpr::Variable(
-      super::cursor_state_name(name, part).into(),
-    ))
+    Ok(RoutineExpr::Variable(cursor_state_name(name, part).into()))
   }
 
   fn parse_case_expr(
@@ -578,6 +581,15 @@ impl Compiler<'_> {
       prelude_li,
       decl_li,
     )
+  }
+}
+
+/// `SQL%FOUND` observed through the row count the last SQL statement recorded.
+fn sql_found_expr() -> RoutineExpr {
+  RoutineExpr::Compare {
+    op: CompareOp::Gt,
+    left: Box::new(RoutineExpr::Variable(sql_rowcount_name().into())),
+    right: Box::new(RoutineExpr::Constant(OwnedDatum::Int8(0))),
   }
 }
 

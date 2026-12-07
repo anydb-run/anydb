@@ -105,15 +105,19 @@ impl AutoIdCache {
 /// Deferred identity column and its sequence.
 pub struct DeferredAutoId {
   /// Cache serving the sequence.
-  pub cache: AutoIdCache,
+  pub cache: Rc<AutoIdCache>,
   /// Sequence identity.
   pub key: AutoIdKey,
   /// Signed width of the sequence.
   pub kind: AutoIdKind,
+  /// Declared column type of the generated identifier.
+  pub sql_type: SqlType,
   /// Column slot in the table row.
   pub col: usize,
   /// Whether allocation waits for the arbiter probe.
   pub defer: bool,
+  /// Whether an explicit zero asks for a generated identifier.
+  pub zero_is_auto: bool,
   /// Number of identifiers allocated through this deferred slot.
   fetch_cnt: Cell<u64>,
 }
@@ -122,6 +126,20 @@ impl DeferredAutoId {
   /// Number of identifiers allocated through this deferred slot.
   pub fn fetch_cnt(&self) -> u64 {
     self.fetch_cnt.get()
+  }
+
+  /// Declares the stored type of the generated identifier.
+  #[must_use]
+  pub const fn with_sql_type(mut self, sql_type: SqlType) -> Self {
+    self.sql_type = sql_type;
+    self
+  }
+
+  /// Treats an explicit zero as an auto-generation request.
+  #[must_use]
+  pub const fn with_zero_auto(mut self, zero_is_auto: bool) -> Self {
+    self.zero_is_auto = zero_is_auto;
+    self
   }
 }
 
@@ -334,6 +352,12 @@ pub struct ConflictSpec {
   pub using_filter: Option<Predicate>,
   /// Row-security `WITH CHECK` predicate over the replacement row.
   pub check: Option<Predicate>,
+  /// Whether an update that leaves the row unchanged is excluded from the
+  /// affected-row count, as MySQL and MariaDB require.
+  pub skip_unchanged_update: bool,
+  /// Whether a multi-row statement may update the same conflicting row more
+  /// than once instead of raising [`Error::DuplicateConflictRow`].
+  pub allow_repeat_update: bool,
 }
 
 /// `RETURNING` projection.
@@ -430,5 +454,7 @@ pub struct InsertExec {
   inserted_cnt: usize,
   /// Rows replaced by the conflict action of the statement.
   updated_cnt: usize,
+  /// First generated identifier that reached the target as a new row.
+  first_inserted_auto: Option<i64>,
   done: bool,
 }

@@ -45,6 +45,11 @@ pub(crate) async fn run(
       engine
         .drop_database(session.identity.tenant_id, target, *if_exists, budget)
         .await?;
+      if session.database() == target {
+        // A session cannot keep a dropped database selected: the next
+        // unqualified statement must report `1046` instead of recreating it.
+        session.clear_database();
+      }
     }
     DdlAction::CreateTable {
       table,
@@ -96,11 +101,14 @@ async fn current_db(
   session: &MariaDbSession,
   budget: TimeoutBudget,
 ) -> Result<DatabaseMeta> {
-  let name = if session.database().is_empty() {
-    "test"
-  } else {
-    session.database()
-  };
+  let name = session.database();
+  if name.is_empty() {
+    return Err(Error::from(SqlErr::new(
+      1046,
+      "3D000",
+      "No database selected",
+    )));
+  }
   engine
     .ensure_database(session.identity.tenant_id, name, budget)
     .await

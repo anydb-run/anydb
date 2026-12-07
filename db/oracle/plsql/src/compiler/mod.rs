@@ -65,6 +65,8 @@ pub(crate) struct TypeShape {
   pub(crate) record_known: bool,
   /// Whether the value is a host-evaluated collection.
   pub(crate) collection: bool,
+  /// Whether the declaration ended in `%ROWTYPE`.
+  pub(crate) rowtype: bool,
 }
 
 /// One declared cursor.
@@ -94,14 +96,18 @@ pub(crate) struct Compiler<'a> {
   pub(crate) package_name: Option<String>,
   pub(crate) package_public_li: BTreeSet<String>,
   pub(crate) type_li: BTreeMap<String, TypeShape>,
+  pub(crate) pending_label: Option<String>,
+  pub(crate) record_field_li: BTreeMap<String, Vec<String>>,
 }
 
 impl<'a> Compiler<'a> {
   /// Tokenizes `src` and creates one empty compiler.
   pub(crate) fn new(src: &'a str) -> Result<Self> {
+    let tok_li = tokenize(src)?;
+    let record_field_li = scan_record_field_li(&tok_li);
     Ok(Self {
       src,
-      tok_li: tokenize(src)?,
+      tok_li,
       pos: 0,
       depth: 0,
       max_depth: MAX_PARSE_DEPTH,
@@ -112,7 +118,14 @@ impl<'a> Compiler<'a> {
       package_name: None,
       package_public_li: BTreeSet::new(),
       type_li: BTreeMap::new(),
+      pending_label: None,
+      record_field_li,
     })
+  }
+
+  /// Fields pre-scanned for one opaque record declaration.
+  pub(crate) fn record_field_li(&self, name: &str) -> Option<&[String]> {
+    self.record_field_li.get(name).map(Vec::as_slice)
   }
 
   // ---- token cursor -----------------------------------------------------
@@ -372,12 +385,9 @@ impl<'a> Compiler<'a> {
 
   fn compile_top_block(&mut self) -> Result<CompiledBlock> {
     let declare_section = self.eat_word("DECLARE");
-    let block = self.compile_block_inner(true, declare_section)?;
+    let (block, autonomous) = self.compile_block_scoped(true, declare_section, None)?;
     self.expect_eof()?;
-    Ok(CompiledBlock {
-      block,
-      autonomous: self.autonomous,
-    })
+    Ok(CompiledBlock { block, autonomous })
   }
 
   pub(crate) fn compile_anon(&mut self) -> Result<CompiledBlock> {
@@ -431,14 +441,14 @@ impl<'a> Compiler<'a> {
       };
       self.bind(param.name.clone(), Bind::Var(info))?;
     }
-    let block = self.compile_block_inner(true, true)?;
+    let (block, autonomous) = self.compile_block_scoped(true, true, Some(name.as_str()))?;
     self.pop_scope();
     Ok(CompiledRoutine {
       name,
       kind,
       param_li,
       block,
-      autonomous: self.autonomous,
+      autonomous,
       return_type,
     })
   }
@@ -454,12 +464,21 @@ impl<'a> Compiler<'a> {
   }
 
   /// Compiles one block with optional declarations.
-  pub(crate) fn compile_block_inner(
+  ///
+  /// The `AUTONOMOUS_TRANSACTION` pragma and locally declared types are scoped
+  /// to this block: both are saved on entry and restored on exit so that a
+  /// nested block or a sibling routine can never inherit them. The returned
+  /// flag is this block's own pragma state.
+  pub(crate) fn compile_block_scoped(
     &mut self,
     top: bool,
     declare_section: bool,
-  ) -> Result<RoutineBlock> {
-    self.guarded(|this| {
+    end_tag: Option<&str>,
+  ) -> Result<(RoutineBlock, bool)> {
+    let saved_autonomous = self.autonomous;
+    let saved_type_li = self.type_li.clone();
+    self.autonomous = false;
+    let result = self.guarded(|this| {
       this.push_scope();
       let mut decl_li = Vec::new();
       if declare_section {
@@ -482,18 +501,36 @@ impl<'a> Compiler<'a> {
         Vec::new()
       };
       this.expect_word("END")?;
-      if matches!(this.cur().kind, TokenKind::Word | TokenKind::Quoted) {
-        this.bump();
-      }
+      this.expect_end_tag(end_tag)?;
       this.expect_symbol(";")?;
       this.pop_scope();
-      Ok(RoutineBlock {
-        label: None,
-        decl_li,
-        body_li,
-        handler_li,
-      })
-    })
+      let autonomous = this.autonomous;
+      Ok((
+        RoutineBlock {
+          label: None,
+          decl_li,
+          body_li,
+          handler_li,
+        },
+        autonomous,
+      ))
+    });
+    self.autonomous = saved_autonomous;
+    self.type_li = saved_type_li;
+    result
+  }
+
+  /// Consumes an optional `END` tag and checks it against the expected name.
+  fn expect_end_tag(&mut self, expected: Option<&str>) -> Result<()> {
+    if !matches!(self.cur().kind, TokenKind::Word | TokenKind::Quoted) {
+      return Ok(());
+    }
+    let tag = self.expect_name()?;
+    match expected {
+      Some(expected) if tag == expected => Ok(()),
+      Some(_) => Err(self.syntax("mismatched block tag after END")),
+      None => Err(self.syntax("unexpected tag after END")),
+    }
   }
 
   pub(crate) fn push_rowcount_decl(&mut self, decl_li: &mut Vec<DeclareStmt>) {
@@ -508,7 +545,11 @@ impl<'a> Compiler<'a> {
 
   pub(crate) fn compile_nested_block(&mut self) -> Result<RoutineBlock> {
     let declare_section = self.eat_word("DECLARE");
-    self.compile_block_inner(false, declare_section)
+    let label = self.pending_label.take();
+    let (mut block, _autonomous) =
+      self.compile_block_scoped(false, declare_section, label.as_deref())?;
+    block.label = label.map(Into::into);
+    Ok(block)
   }
 
   // ---- helpers used across submodules ----------------------------------
@@ -532,6 +573,39 @@ pub(crate) fn package_var_name(name: &str) -> String {
 /// Hidden routine parameter name.
 pub(crate) fn param_var_name(name: &str) -> String {
   format!("{HIDDEN}p:{name}")
+}
+
+/// Collects `name.field` pairs from the token stream.
+///
+/// Oracle `%ROWTYPE` declarations carry no column list, so field accesses are
+/// the only compile-time evidence of a record's shape. The map is keyed by the
+/// folded base identifier and keeps fields in first-use order.
+fn scan_record_field_li(tok_li: &[Token<'_>]) -> BTreeMap<String, Vec<String>> {
+  let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+  let mut index = 0;
+  while index + 2 < tok_li.len() {
+    let base = fold_ident(tok_li[index]);
+    let dot = tok_li[index + 1];
+    let field = fold_ident(tok_li[index + 2]);
+    if let (Some(base), TokenKind::Symbol, Some(field)) = (base, dot.kind, field)
+      && dot.text == "."
+    {
+      let field_li = map.entry(base).or_default();
+      if !field_li.iter().any(|item| item == &field) {
+        field_li.push(field);
+      }
+    }
+    index += 1;
+  }
+  map
+}
+
+fn fold_ident(token: Token<'_>) -> Option<String> {
+  match token.kind {
+    TokenKind::Word => Some(token.text.to_ascii_uppercase()),
+    TokenKind::Quoted => Some(decode_quoted(token.text)),
+    _ => None,
+  }
 }
 
 /// Compiles one PL/SQL unit, dispatching on its leading keyword.

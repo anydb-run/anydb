@@ -117,7 +117,16 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let existing = self.scope_of_table(table, alias.to_owned());
     let base = existing.width();
     let mut proposed = Scope::default();
-    for (slot, col) in table.active_col_li().enumerate() {
+    // The executor lays the proposed row out with the same width as the
+    // freshly locked row, which includes every non-dropped column such as the
+    // hidden `_rowid` of a table declared without a primary key.
+    for (slot, col) in table
+      .meta
+      .column_li
+      .iter()
+      .filter(|col| !col.dropped)
+      .enumerate()
+    {
       let slot = u32::try_from(slot).map_err(|_| Error::Internal("table width exceeds u32"))?;
       proposed.push_conflict_slot(
         &synthetic_values_name::<D>(col.name.as_str()),

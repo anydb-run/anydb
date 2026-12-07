@@ -51,7 +51,7 @@ impl Compiler<'_> {
       }
       var_li.push(self.parse_package_var(true)?);
     }
-    self.finish_package()?;
+    self.finish_package(&name)?;
     self.pop_scope();
     self.expect_eof()?;
     Ok(PackageSpec {
@@ -129,7 +129,7 @@ impl Compiler<'_> {
       }
       var_li.push(self.parse_package_var(false)?);
     }
-    self.finish_package()?;
+    self.finish_package(&name)?;
     self.pop_scope();
     self.expect_eof()?;
     Ok(PackageBody {
@@ -252,10 +252,13 @@ impl Compiler<'_> {
     })
   }
 
-  fn finish_package(&mut self) -> Result<()> {
+  fn finish_package(&mut self, expected: &str) -> Result<()> {
     self.expect_word("END")?;
     if self.peek_name().is_some() {
-      self.bump();
+      let tag = self.expect_name()?;
+      if tag != expected {
+        return Err(self.syntax("mismatched package tag after END"));
+      }
     }
     self.expect_symbol(";")
   }

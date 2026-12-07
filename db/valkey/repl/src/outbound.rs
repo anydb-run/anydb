@@ -294,7 +294,7 @@ impl ValkeyCdcEncoder {
         )?;
         Ok(1)
       }
-      ValkeyType::Hash if meta.ext_header.len() > 1 => {
+      ValkeyType::Hash if !meta.ext_header.is_empty() => {
         let field_li = decode_inline_hash(&meta.ext_header)?;
         if field_li.is_empty() {
           return Ok(0);
@@ -302,9 +302,42 @@ impl ValkeyCdcEncoder {
         let mut arg_li = Vec::with_capacity(2 + field_li.len() * 2);
         arg_li.push(CMD_HSET);
         arg_li.push(key);
-        for (field, value) in &field_li {
-          arg_li.push(field);
-          arg_li.push(value);
+        for field in &field_li {
+          arg_li.push(field.field.as_slice());
+          arg_li.push(field.value.as_slice());
+        }
+        push_command(frame_li, &arg_li, self.cfg.version)?;
+        let mut cnt = 1_usize;
+        for field in &field_li {
+          if field.expire_at_ms > 0 {
+            let expire_text = field.expire_at_ms.to_string();
+            push_command(
+              frame_li,
+              &[
+                CMD_HPEXPIREAT,
+                key,
+                expire_text.as_bytes(),
+                FIELD_TOKEN,
+                ONE_TOKEN,
+                field.field.as_slice(),
+              ],
+              self.cfg.version,
+            )?;
+            cnt += 1;
+          }
+        }
+        Ok(cnt)
+      }
+      ValkeyType::List if !meta.ext_header.is_empty() => {
+        let item_li = decode_inline_list(&meta.ext_header)?;
+        if item_li.is_empty() {
+          return Ok(0);
+        }
+        let mut arg_li = Vec::with_capacity(2 + item_li.len());
+        arg_li.push(CMD_RPUSH);
+        arg_li.push(key);
+        for item in &item_li {
+          arg_li.push(item.as_slice());
         }
         push_command(frame_li, &arg_li, self.cfg.version)?;
         Ok(1)
@@ -328,7 +361,7 @@ impl ValkeyCdcEncoder {
         if item_li.is_empty() {
           return Ok(0);
         }
-        let score_text_li: Vec<String> = item_li.iter().map(|item| item.0.to_string()).collect();
+        let score_text_li: Vec<String> = item_li.iter().map(|item| format_score(item.0)).collect();
         let mut arg_li = Vec::with_capacity(2 + item_li.len() * 2);
         arg_li.push(CMD_ZADD);
         arg_li.push(key);
@@ -436,7 +469,7 @@ impl ValkeyCdcEncoder {
       }
       ValkeyType::ZSet => {
         let score = read_le_f64(value)?;
-        let score_text = score.to_string();
+        let score_text = format_score(score);
         push_command(
           frame_li,
           &[CMD_ZADD, key, score_text.as_bytes(), payload],
@@ -527,9 +560,11 @@ impl ValkeyCdcEncoder {
 /// Whether a metadata row carries its whole body inline.
 fn is_inline(meta: &ValkeyMeta) -> bool {
   match meta.kind {
-    ValkeyType::String | ValkeyType::Hash | ValkeyType::Set | ValkeyType::ZSet => {
-      meta.encoding_tag() == INLINE_ENCODING
-    }
+    ValkeyType::String
+    | ValkeyType::Hash
+    | ValkeyType::List
+    | ValkeyType::Set
+    | ValkeyType::ZSet => meta.encoding_tag() == INLINE_ENCODING,
     _ => false,
   }
 }
@@ -540,15 +575,32 @@ fn decode_inline_hash(raw: &[u8]) -> Result<Vec<InlineHashField>> {
   let cnt = usize::from(cursor.u16()?);
   let mut field_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
   for _ in 0..cnt {
-    let _expire = cursor.u64()?;
+    let expire_at_ms = cursor.u64()?;
     let field_len = usize::from(cursor.u16()?);
     let field = cursor.take(field_len)?.to_vec();
     let value_len = usize::from(cursor.u16()?);
     let value = cursor.take(value_len)?.to_vec();
-    field_li.push((field, value));
+    field_li.push(InlineHashField {
+      expire_at_ms,
+      field,
+      value,
+    });
   }
   cursor.finish()?;
   Ok(field_li)
+}
+
+/// Decodes the inline list body carried inside a metadata row.
+fn decode_inline_list(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+  let mut cursor = Cursor::new(raw);
+  let cnt = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
+  let mut item_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
+  for _ in 0..cnt {
+    let len = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
+    item_li.push(cursor.take(len)?.to_vec());
+  }
+  cursor.finish()?;
+  Ok(item_li)
 }
 
 /// Decodes the inline set body carried inside a metadata row.
@@ -567,19 +619,33 @@ fn decode_inline_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// Decodes the inline sorted-set body carried inside a metadata row.
 fn decode_inline_zset(raw: &[u8]) -> Result<Vec<InlineZSetItem>> {
   let mut cursor = Cursor::new(raw);
-  let cnt = usize::try_from(cursor.u32()?).map_err(|_| Error::Protocol("zset is too large"))?;
+  let cnt = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
   let mut item_li = Vec::with_capacity(cnt.min(INLINE_PREALLOC_MAX));
   for _ in 0..cnt {
-    let len = usize::try_from(cursor.u32()?).map_err(|_| Error::Protocol("member is too large"))?;
+    let len = usize::try_from(cursor.u32()?).map_err(|_| Error::Corrupt)?;
     let member = cursor.take(len)?.to_vec();
-    let score = f64::from_bits(cursor.u64()?);
-    if !score.is_finite() {
-      return Err(Error::Protocol("non-finite sorted-set score"));
-    }
+    let score = normalize_score(f64::from_bits(cursor.u64()?))?;
     item_li.push((score, member));
   }
   cursor.finish()?;
   Ok(item_li)
+}
+
+/// Rejects a NaN score and folds negative zero into positive zero.
+fn normalize_score(score: f64) -> Result<f64> {
+  if score.is_nan() {
+    return Err(Error::Protocol("NaN sorted-set score"));
+  }
+  Ok(if score == 0.0 { 0.0 } else { score })
+}
+
+/// Formats one sorted-set score the way the store renders it.
+fn format_score(score: f64) -> String {
+  if score == 0.0 {
+    String::from("0")
+  } else {
+    format!("{score}")
+  }
 }
 
 /// Encodes one command and appends it to the outbound frame list.
@@ -614,16 +680,18 @@ fn read_le_f64(raw: &[u8]) -> Result<f64> {
   let bytes: [u8; 8] = raw
     .try_into()
     .map_err(|_| Error::Protocol("truncated sorted-set score"))?;
-  let score = f64::from_bits(u64::from_le_bytes(bytes));
-  if score.is_finite() {
-    Ok(score)
-  } else {
-    Err(Error::Protocol("non-finite sorted-set score"))
-  }
+  normalize_score(f64::from_bits(u64::from_le_bytes(bytes)))
 }
 
 /// One inline hash field decoded from metadata.
-type InlineHashField = (Vec<u8>, Vec<u8>);
+struct InlineHashField {
+  /// Absolute field deadline in milliseconds; zero means persistent.
+  expire_at_ms: u64,
+  /// Field name bytes.
+  field: Vec<u8>,
+  /// Field value bytes.
+  value: Vec<u8>,
+}
 
 /// One inline sorted-set item decoded from metadata.
 type InlineZSetItem = (f64, Vec<u8>);
@@ -643,41 +711,26 @@ impl<'a> Cursor<'a> {
 
   /// Reads one big-endian 16-bit integer.
   fn u16(&mut self) -> Result<u16> {
-    let bytes: [u8; 2] = self
-      .take(2)?
-      .try_into()
-      .map_err(|_| Error::Protocol("truncated inline container"))?;
+    let bytes: [u8; 2] = self.take(2)?.try_into().map_err(|_| Error::Corrupt)?;
     Ok(u16::from_be_bytes(bytes))
   }
 
   /// Reads one big-endian 32-bit integer.
   fn u32(&mut self) -> Result<u32> {
-    let bytes: [u8; 4] = self
-      .take(4)?
-      .try_into()
-      .map_err(|_| Error::Protocol("truncated inline container"))?;
+    let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| Error::Corrupt)?;
     Ok(u32::from_be_bytes(bytes))
   }
 
   /// Reads one big-endian 64-bit integer.
   fn u64(&mut self) -> Result<u64> {
-    let bytes: [u8; 8] = self
-      .take(8)?
-      .try_into()
-      .map_err(|_| Error::Protocol("truncated inline container"))?;
+    let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| Error::Corrupt)?;
     Ok(u64::from_be_bytes(bytes))
   }
 
   /// Borrows the next `len` bytes.
   fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let end = self
-      .pos
-      .checked_add(len)
-      .ok_or(Error::Protocol("inline container length overflow"))?;
-    let slice = self
-      .raw
-      .get(self.pos..end)
-      .ok_or(Error::Protocol("truncated inline container"))?;
+    let end = self.pos.checked_add(len).ok_or(Error::Corrupt)?;
+    let slice = self.raw.get(self.pos..end).ok_or(Error::Corrupt)?;
     self.pos = end;
     Ok(slice)
   }
@@ -687,7 +740,7 @@ impl<'a> Cursor<'a> {
     if self.pos == self.raw.len() {
       Ok(())
     } else {
-      Err(Error::Protocol("trailing bytes in inline container"))
+      Err(Error::Corrupt)
     }
   }
 }

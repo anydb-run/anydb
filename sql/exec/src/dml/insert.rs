@@ -25,6 +25,7 @@ impl InsertExec {
       touched: HashSet::default(),
       inserted_cnt: 0,
       updated_cnt: 0,
+      first_inserted_auto: None,
       done: false,
     })
   }
@@ -80,6 +81,12 @@ impl InsertExec {
     self.updated_cnt
   }
 
+  /// First generated identifier that was actually inserted as a new row.
+  #[inline]
+  pub const fn first_inserted_auto_id(&self) -> Option<i64> {
+    self.first_inserted_auto
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P>,
@@ -104,7 +111,6 @@ impl InsertExec {
       ctx.checkpoint().await?;
       let mut value_li = self.supplied_li(&input_row);
       let mut full_row = self.full_row(&value_li);
-      validate_not_null(&self.store, &self.cfg.table_col_li, &full_row)?;
       let auto_missing = self.auto_id.as_ref().is_some_and(|auto| {
         let auto_col = self.cfg.table_col_li.get(auto.col).copied();
         auto_col.is_none_or(|auto_col| {
@@ -153,6 +159,7 @@ impl InsertExec {
           .await?;
         continue;
       }
+      validate_not_null(&self.store, &self.cfg.table_col_li, &full_row)?;
       if let Some(check) = &self.check
         && !check.matches_in(&full_row, ctx)?
       {
@@ -172,6 +179,9 @@ impl InsertExec {
         return Err(Error::Store(err));
       }
       self.inserted_cnt = self.inserted_cnt.saturating_add(1);
+      if self.first_inserted_auto.is_none() {
+        self.first_inserted_auto = allocated;
+      }
       if self.returning.is_some() {
         // The inserted row is exactly `full_row`; re-reading it would add a
         // round trip without observing any other value.
@@ -245,7 +255,10 @@ impl InsertExec {
       .rev()
       .find(|(col, _)| *col == col_id)
       .map(|(_, value)| value.clone());
-    if let Some(value) = supplied.filter(|value| !value.is_null()) {
+    let explicit = supplied
+      .filter(|value| !value.is_null())
+      .filter(|value| !(auto_id.zero_is_auto && is_zero_integer(value)));
+    if let Some(value) = explicit {
       if let Some(id) = datum_to_i64(&value) {
         // `rebase` already advances the slot to `watermark + 1`, so the
         // explicit identifier is the watermark and not one past it.
@@ -265,13 +278,14 @@ impl InsertExec {
     auto_id
       .fetch_cnt
       .set(auto_id.fetch_cnt.get().saturating_add(1));
+    let datum = auto_datum(auto_id.sql_type, id);
     if let Some(slot) = value_li.iter_mut().find(|(col, _)| *col == col_id) {
-      slot.1 = OwnedDatum::Int8(id);
+      slot.1 = datum.clone();
     } else {
-      value_li.push((col_id, OwnedDatum::Int8(id)));
+      value_li.push((col_id, datum.clone()));
     }
     if let Some(slot) = full_row.get_mut(auto_id.col) {
-      *slot = OwnedDatum::Int8(id);
+      *slot = datum;
     }
     Ok(Some(id))
   }
@@ -389,7 +403,7 @@ impl InsertExec {
           return Ok(());
         }
         let key = self.store.row_key(handle);
-        if !self.touched.insert(key) {
+        if !conflict.allow_repeat_update && !self.touched.insert(key) {
           return Err(Error::DuplicateConflictRow);
         }
         let mut updated = existing_row.to_vec();
@@ -398,6 +412,9 @@ impl InsertExec {
           if let Some(slot) = updated.get_mut(*col) {
             *slot = value;
           }
+        }
+        if conflict.skip_unchanged_update && updated.as_slice() == existing_row {
+          return Ok(());
         }
         validate_not_null(&self.store, &self.store.full_projection(), &updated)?;
         if let Some(check) = &conflict.check
@@ -489,24 +506,57 @@ pub const fn defer_auto_id_default() -> bool {
 
 /// Builds one deferred identity descriptor.
 pub fn deferred_auto_id(
-  cache: AutoIdCache,
+  cache: impl Into<Rc<AutoIdCache>>,
   key: AutoIdKey,
   kind: AutoIdKind,
   col: usize,
   defer: bool,
 ) -> DeferredAutoId {
   DeferredAutoId {
-    cache,
+    cache: cache.into(),
     key,
     kind,
+    sql_type: SqlType::Int8,
     col,
     defer,
+    zero_is_auto: false,
     fetch_cnt: Cell::new(0),
   }
 }
 
 fn now_ms() -> u64 {
   u64::try_from(anydb_base::now_us() / 1_000).unwrap_or(0)
+}
+
+/// Whether an integer datum carries an explicit zero.
+fn is_zero_integer(value: &OwnedDatum) -> bool {
+  match value {
+    OwnedDatum::Int1(item) => *item == 0,
+    OwnedDatum::Int2(item) => *item == 0,
+    OwnedDatum::Int4(item) => *item == 0,
+    OwnedDatum::Int8(item) => *item == 0,
+    OwnedDatum::Uint1(item) => *item == 0,
+    OwnedDatum::Uint2(item) => *item == 0,
+    OwnedDatum::Uint4(item) => *item == 0,
+    OwnedDatum::Uint8(item) => *item == 0,
+    _ => false,
+  }
+}
+
+/// Builds a generated identifier in the declared integer type of its column.
+fn auto_datum(sql_type: SqlType, id: i64) -> OwnedDatum {
+  match sql_type {
+    SqlType::Int1 => i8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int1),
+    SqlType::Int2 | SqlType::Year => {
+      i16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int2)
+    }
+    SqlType::Int4 => i32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int4),
+    SqlType::Uint1 => u8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint1),
+    SqlType::Uint2 => u16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint2),
+    SqlType::Uint4 => u32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint4),
+    SqlType::Uint8 => u64::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint8),
+    _ => OwnedDatum::Int8(id),
+  }
 }
 
 /// Side a bare `RETURNING` projection reads when `OLD`/`NEW` is not explicit.

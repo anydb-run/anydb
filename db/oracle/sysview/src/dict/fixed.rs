@@ -79,13 +79,13 @@ pub(crate) fn nls_session_row_li<'a>() -> DictRowList<'a> {
 }
 
 /// Synthesizes `V$VERSION`.
-pub(crate) fn v_version_row_li<'a>() -> DictRowList<'a> {
+pub(crate) fn v_version_row_li<'a>(session: &DictSession) -> DictRowList<'a> {
   vec![
     DictRow::new()
       .text("BANNER", ORACLE_BANNER)
       .text("BANNER_FULL", ORACLE_BANNER_FULL)
       .text("BANNER_LEGACY", ORACLE_BANNER_FULL)
-      .int("CON_ID", 0),
+      .int("CON_ID", id_i64(session.db_id.get())),
   ]
 }
 
@@ -115,12 +115,12 @@ pub(crate) fn v_session_row_li<'a>(session: &DictSession) -> DictRowList<'a> {
       .int("LAST_CALL_ET", 0)
       .int("INST_ID", 1)
       .text("SERVICE_NAME", "anydb")
-      .int("CON_ID", 0),
+      .int("CON_ID", id_i64(session.db_id.get())),
   ]
 }
 
 /// Synthesizes `V$INSTANCE`.
-pub(crate) fn v_instance_row_li<'a>() -> DictRowList<'a> {
+pub(crate) fn v_instance_row_li<'a>(session: &DictSession) -> DictRowList<'a> {
   vec![
     DictRow::new()
       .int("INSTANCE_NUMBER", 1)
@@ -142,7 +142,7 @@ pub(crate) fn v_instance_row_li<'a>() -> DictRowList<'a> {
       .text("EDITION", "EE")
       .text("FAMILY", "RDBMS")
       .text("DATABASE_TYPE", "SINGLE")
-      .int("CON_ID", 0),
+      .int("CON_ID", id_i64(session.db_id.get())),
   ]
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn v_database_row_li<'a>(
       .text("LOGGING", "YES")
       .text("FS_FAILOVER_STATUS", "DISABLED")
       .text("CDB", "NO")
-      .int("CON_ID", 0)
+      .int("CON_ID", id_i64(session.db_id.get()))
       .int("PDB_COUNT", 0),
   ]
 }

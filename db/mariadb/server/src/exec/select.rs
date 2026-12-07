@@ -4,16 +4,18 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{ColId, SqlType};
+use anydb_base::{ColId, Error as BaseError, SqlType};
 use anydb_catalog::TableMeta;
 use anydb_exec::{
-  Compiler, DataRow, ExecContext, NoSysViewProvider, PhysExec, ValuesExec, collect_all_async,
-  pk_col_li,
+  Compiler, DataRow, Error as ExecError, ExecContext, NoSysViewProvider, PhysExec, ValuesExec,
+  collect_all_async, pk_col_li,
 };
+use anydb_expr::Error as ExprError;
+use anydb_mariadb_err::Error as MariaDbError;
 use anydb_plan::{
   BindContext, CatalogView, IrBinder, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
 };
-use anydb_sql_dialect::MariaDbDialect;
+use anydb_sql_dialect::{MariaDbDialect, SqlDialect};
 use anydb_sql_ir::IrStmt;
 use anydb_store::TableStore;
 
@@ -61,8 +63,35 @@ pub(crate) async fn materialize(
   exec_ctx.db_id = ctx.db.db_id;
   let row_li = collect_all_async(&mut exec, &mut exec_ctx)
     .await
-    .map_err(|err| Error::from(SqlErr::internal(format!("query execution failed: {err}"))))?;
+    .map_err(|err| query_err(&err))?;
   Ok((name_li, out_ty, row_li))
+}
+
+/// Maps one executor failure onto its native MariaDB diagnostic.
+fn query_err(err: &ExecError) -> Error {
+  match err {
+    ExecError::Base(base) => native_err(base),
+    ExecError::Expr(expr) => native_err(&base_of_expr(expr)),
+    ExecError::Canceled => native_err(&BaseError::Canceled),
+    ExecError::Timeout(kind) => native_err(&BaseError::Timeout(*kind)),
+    other => Error::from(SqlErr::internal(format!("query execution failed: {other}"))),
+  }
+}
+
+/// Renders one shared failure through the MariaDB dialect policy.
+fn native_err(err: &BaseError) -> Error {
+  Error::from(MariaDbError::from(MariaDbDialect::map_error(err)))
+}
+
+/// Rewrites one expression failure as the shared engine failure it mirrors.
+fn base_of_expr(err: &ExprError) -> BaseError {
+  match err {
+    ExprError::NumericOutOfRange(name) => BaseError::NumericOutOfRange(name),
+    ExprError::DivisionByZero => BaseError::DivisionByZero,
+    ExprError::NumericInvalid(name) => BaseError::NumericInvalid(name),
+    ExprError::InvalidText { ty, .. } => BaseError::InvalidText(ty),
+    _ => BaseError::Sql("invalid expression"),
+  }
 }
 
 /// Compiles one bound plan with its base-table scans backed by literal rows.

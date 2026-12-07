@@ -189,7 +189,7 @@ impl DictColumn {
     }
   }
 
-  /// Oracle `DATA_PRECISION`.
+  /// Oracle `DATA_PRECISION`, or `None` for an unconstrained number.
   #[must_use]
   pub fn precision(&self) -> Option<i32> {
     match self.sql_type {
@@ -197,38 +197,40 @@ impl DictColumn {
       SqlType::Int2 => Some(5),
       SqlType::Int4 => Some(10),
       SqlType::Int8 => Some(19),
-      SqlType::Numeric => Some(self.numeric_precision()),
+      SqlType::Numeric => self.numeric_precision(),
       _ => None,
     }
   }
 
-  /// Oracle `DATA_SCALE`.
+  /// Oracle `DATA_SCALE`, or `None` for an unconstrained number.
   #[must_use]
   pub fn scale(&self) -> Option<i32> {
     match self.sql_type {
       SqlType::Bool | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 => Some(0),
-      SqlType::Numeric => Some(self.numeric_scale()),
+      SqlType::Numeric => self.numeric_scale(),
       _ => None,
     }
   }
 
   /// Decodes PostgreSQL numeric precision from the type modifier.
-  fn numeric_precision(&self) -> i32 {
-    if self.typmod >= 4 {
-      ((self.typmod - 4) >> 16) & 0xffff
-    } else {
-      38
-    }
-    .max(1)
+  ///
+  /// A modifier below four means the column is an unconstrained `NUMBER`, which
+  /// Oracle reports as `NULL` precision rather than a default of 38.
+  fn numeric_precision(&self) -> Option<i32> {
+    (self.typmod >= 4)
+      .then(|| ((self.typmod - 4) >> 16) & 0xffff)
+      .map(|precision| precision.max(1))
   }
 
   /// Decodes PostgreSQL numeric scale from the type modifier.
-  fn numeric_scale(&self) -> i32 {
-    if self.typmod >= 4 {
-      (self.typmod - 4) & 0xffff
-    } else {
-      0
-    }
+  ///
+  /// The low 16 bits hold a signed value, so a negative scale such as
+  /// `NUMBER(5, -2)` decodes as `-2` instead of `65534`.
+  fn numeric_scale(&self) -> Option<i32> {
+    (self.typmod >= 4).then(|| {
+      let raw = (self.typmod - 4) & 0xffff;
+      i32::from((raw as u16) as i16)
+    })
   }
 }
 

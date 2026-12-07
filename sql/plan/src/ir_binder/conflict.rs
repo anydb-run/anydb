@@ -136,6 +136,151 @@ pub(super) fn rewrite_values<D: SqlDialect>(expr: &IrExpr, proposed: &Scope) -> 
         .collect(),
       negated: *negated,
     },
+    IrExpr::Array { elem_li } => IrExpr::Array {
+      elem_li: elem_li
+        .iter()
+        .map(|item| rewrite_values::<D>(item, proposed))
+        .collect(),
+    },
+    IrExpr::Row { field_li } => IrExpr::Row {
+      field_li: field_li
+        .iter()
+        .map(|item| rewrite_values::<D>(item, proposed))
+        .collect(),
+    },
+    IrExpr::InSubquery {
+      expr,
+      query,
+      negated,
+    } => IrExpr::InSubquery {
+      expr: Box::new(rewrite_values::<D>(expr, proposed)),
+      query: Box::new(rewrite_query::<D>(query, proposed)),
+      negated: *negated,
+    },
+    IrExpr::Exists { query, negated } => IrExpr::Exists {
+      query: Box::new(rewrite_query::<D>(query, proposed)),
+      negated: *negated,
+    },
+    IrExpr::Subquery(query) => IrExpr::Subquery(Box::new(rewrite_query::<D>(query, proposed))),
     other => other.clone(),
+  }
+}
+
+/// Rewrites `VALUES(col)` inside one nested query.
+fn rewrite_query<D: SqlDialect>(query: &QueryStmt, proposed: &Scope) -> QueryStmt {
+  QueryStmt {
+    with: query.with.clone(),
+    body: rewrite_set_expr::<D>(&query.body, proposed),
+    order_by_li: query
+      .order_by_li
+      .iter()
+      .map(|item| OrderByItem {
+        expr: rewrite_values::<D>(&item.expr, proposed),
+        ..item.clone()
+      })
+      .collect(),
+    limit: query
+      .limit
+      .as_ref()
+      .map(|expr| Box::new(rewrite_values::<D>(expr, proposed))),
+    offset: query
+      .offset
+      .as_ref()
+      .map(|expr| Box::new(rewrite_values::<D>(expr, proposed))),
+    locking_li: query.locking_li.clone(),
+  }
+}
+
+/// Rewrites `VALUES(col)` inside one query body.
+fn rewrite_set_expr<D: SqlDialect>(body: &SetExpr, proposed: &Scope) -> SetExpr {
+  match body {
+    SetExpr::Select(core) => SetExpr::Select(Box::new(SelectCore {
+      distinct: core.distinct,
+      item_li: core
+        .item_li
+        .iter()
+        .map(|item| SelectItem {
+          expr: rewrite_values::<D>(&item.expr, proposed),
+          alias: item.alias.clone(),
+        })
+        .collect(),
+      from_li: core
+        .from_li
+        .iter()
+        .map(|item| rewrite_from_item::<D>(item, proposed))
+        .collect(),
+      where_clause: core
+        .where_clause
+        .as_ref()
+        .map(|expr| Box::new(rewrite_values::<D>(expr, proposed))),
+      group_by_li: core
+        .group_by_li
+        .iter()
+        .map(|expr| rewrite_values::<D>(expr, proposed))
+        .collect(),
+      having: core
+        .having
+        .as_ref()
+        .map(|expr| Box::new(rewrite_values::<D>(expr, proposed))),
+    })),
+    SetExpr::SetOp {
+      op,
+      all,
+      left,
+      right,
+    } => SetExpr::SetOp {
+      op: *op,
+      all: *all,
+      left: Box::new(rewrite_set_expr::<D>(left, proposed)),
+      right: Box::new(rewrite_set_expr::<D>(right, proposed)),
+    },
+    SetExpr::Values(row_li) => SetExpr::Values(
+      row_li
+        .iter()
+        .map(|row| {
+          row
+            .iter()
+            .map(|expr| rewrite_values::<D>(expr, proposed))
+            .collect()
+        })
+        .collect(),
+    ),
+  }
+}
+
+/// Rewrites `VALUES(col)` inside one `FROM` item.
+fn rewrite_from_item<D: SqlDialect>(item: &FromItem, proposed: &Scope) -> FromItem {
+  match item {
+    FromItem::Table { .. } => item.clone(),
+    FromItem::Subquery { query, alias } => FromItem::Subquery {
+      query: Box::new(rewrite_query::<D>(query, proposed)),
+      alias: alias.clone(),
+    },
+    FromItem::FuncCall {
+      name,
+      arg_li,
+      alias,
+    } => FromItem::FuncCall {
+      name: name.clone(),
+      arg_li: arg_li
+        .iter()
+        .map(|expr| rewrite_values::<D>(expr, proposed))
+        .collect(),
+      alias: alias.clone(),
+    },
+    FromItem::Join {
+      kind,
+      left,
+      right,
+      condition,
+    } => FromItem::Join {
+      kind: *kind,
+      left: Box::new(rewrite_from_item::<D>(left, proposed)),
+      right: Box::new(rewrite_from_item::<D>(right, proposed)),
+      condition: match condition {
+        JoinCondition::On(expr) => JoinCondition::On(Box::new(rewrite_values::<D>(expr, proposed))),
+        other => other.clone(),
+      },
+    },
   }
 }

@@ -37,7 +37,18 @@ async fn ping_init_db_and_reset_are_ok() {
   client.login(&identity, &opt()).await.expect("login");
 
   assert_eq!(client.ping().await.expect("ping")[0], 0x00);
+  assert_eq!(
+    client
+      .query("CREATE DATABASE other")
+      .await
+      .expect("create other")[0][0],
+    0x00
+  );
   assert_eq!(client.init_db("other").await.expect("init db")[0], 0x00);
+  assert_eq!(
+    errno(&client.init_db("missing").await.expect("init missing")),
+    1049
+  );
   let row_li = client
     .query_row("SELECT DATABASE()")
     .await

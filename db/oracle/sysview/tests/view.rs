@@ -4,8 +4,8 @@ use anydb_base::SchemaId;
 use anydb_catalog::MetaKind;
 use anydb_oracle_sysview::{
   BILLING_VIEW_BEGIN, BILLING_VIEW_END, DictKind, Error, FixedKind, OracleSysView, ResolvedView,
-  SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID, SYSTEM_VIEW_LI, USAGE_TABLE_ID_LI, ViewFamily,
-  canonical_view, is_view_name, resolve_view,
+  SYSTEM_OBJECT_KIND, SYSTEM_SCHEMA_ID, SYSTEM_TABLE_LI, SYSTEM_VIEW_LI, USAGE_TABLE_ID_LI,
+  ViewFamily, canonical_view, is_system_table, is_view_name, resolve_view,
 };
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_usage::{SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY};
@@ -29,8 +29,17 @@ fn only_catalog_view_of_a_system_schema_is_a_system_relation() {
   assert!(OracleSysView::is_system_relation("sys", "all_tables"));
   assert!(OracleSysView::is_system_relation("SYSTEM", "USER_TABLES"));
   assert!(OracleSysView::is_system_relation("sys", "v$version"));
+  assert!(OracleSysView::is_system_relation("sys", "dual"));
+  assert!(!OracleSysView::is_system_relation("hr", "dual"));
   assert!(!OracleSysView::is_system_relation("sys", "emp"));
   assert!(!OracleSysView::is_system_relation("hr", "all_tables"));
+}
+
+#[test]
+fn dual_is_a_synthesized_system_table() {
+  assert_eq!(SYSTEM_TABLE_LI, ["DUAL"]);
+  assert!(is_system_table("dual"));
+  assert!(!is_system_table("all_tables"));
 }
 
 #[test]

@@ -2,18 +2,18 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  ArithOp, CompareOp, DeclareStmt, ExceptionHandler, ExceptionWhen, ExecuteStmt, FetchCursorStmt,
-  HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RoutineBlock, RoutineExpr, RoutinePlace,
-  RoutineStmt, SqlSource, SqlState, VarKind,
+  ArithOp, CompareOp, DeclareStmt, Diagnostic, ExceptionHandler, ExceptionWhen, FetchCursorStmt,
+  ForStmt, HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseStmt, RoutineBlock,
+  RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState, VarKind,
 };
 
 use super::{
-  Bind, Compiler, CursorDef, VarInfo, sql_rowcount_name,
+  Bind, Compiler, CursorDef, HIDDEN, VarInfo, cursor_state_name, sql_rowcount_name,
   stmt::{assign, block_of, hidden_bool, hidden_int, hidden_null, push_rowcount_get},
 };
 use crate::{
   Error, Result,
-  marker::{COLLECTION_COUNT, bulk_fetch_marker},
+  marker::{COLLECTION_APPEND, COLLECTION_COUNT},
 };
 
 impl Compiler<'_> {
@@ -22,7 +22,7 @@ impl Compiler<'_> {
     let col_name_li = self.select_col_name_li()?;
     let rendered = self.render_query_paren()?;
     Ok(CursorDef {
-      name: format!("{}fc:{}", super::HIDDEN, self.temp_cnt),
+      name: format!("{}fc:{}", HIDDEN, self.temp_cnt),
       sql: rendered.sql,
       arg_li: rendered.arg_li,
       col_name_li,
@@ -36,6 +36,7 @@ impl Compiler<'_> {
     decl_li: &mut Vec<DeclareStmt>,
     rec: &str,
     cursor: CursorDef,
+    label: Option<String>,
   ) -> Result<()> {
     if cursor.col_name_li.is_empty() {
       return Err(Error::Unsupported(
@@ -58,7 +59,8 @@ impl Compiler<'_> {
       self.bump();
     }
     self.expect_symbol(";")?;
-    let mut wrapper = self.build_cursor_loop(rec, &cursor, cursor.col_name_li.clone(), user_body);
+    let mut wrapper =
+      self.build_cursor_loop(rec, &cursor, cursor.col_name_li.clone(), user_body, label);
     decl_li.append(&mut wrapper.decl_li);
     body_li.push(RoutineStmt::Block(Box::new(wrapper)));
     Ok(())
@@ -70,10 +72,11 @@ impl Compiler<'_> {
     cursor: &CursorDef,
     field_li: Vec<String>,
     user_body: RoutineBlock,
+    label: Option<String>,
   ) -> RoutineBlock {
-    let open = super::cursor_state_name(&cursor.name, "open");
-    let found = super::cursor_state_name(&cursor.name, "found");
-    let count = super::cursor_state_name(&cursor.name, "count");
+    let open = cursor_state_name(&cursor.name, "open");
+    let found = cursor_state_name(&cursor.name, "found");
+    let count = cursor_state_name(&cursor.name, "count");
     let record_decl = DeclareStmt {
       name: rec.to_owned().into(),
       kind: VarKind::Record {
@@ -111,8 +114,10 @@ impl Compiler<'_> {
         arg_li: cursor.arg_li.clone(),
       })),
       assign(&open, RoutineExpr::Constant(OwnedDatum::Bool(true))),
+      assign(&found, RoutineExpr::Constant(OwnedDatum::Null)),
+      assign(&count, RoutineExpr::Constant(OwnedDatum::Int8(0))),
       RoutineStmt::Loop(Box::new(LoopStmt {
-        label: None,
+        label: label.map(Into::into),
         body: Box::new(block_of(loop_decl, loop_body)),
       })),
       RoutineStmt::CloseCursor {
@@ -159,8 +164,16 @@ impl Compiler<'_> {
       arg_li,
     })));
     body_li.push(assign(
-      &super::cursor_state_name(&name, "open"),
+      &cursor_state_name(&name, "open"),
       RoutineExpr::Constant(OwnedDatum::Bool(true)),
+    ));
+    body_li.push(assign(
+      &cursor_state_name(&name, "found"),
+      RoutineExpr::Constant(OwnedDatum::Null),
+    ));
+    body_li.push(assign(
+      &cursor_state_name(&name, "count"),
+      RoutineExpr::Constant(OwnedDatum::Int8(0)),
     ));
     Ok(())
   }
@@ -177,7 +190,7 @@ impl Compiler<'_> {
       name: name.clone().into(),
     });
     body_li.push(assign(
-      &super::cursor_state_name(&name, "open"),
+      &cursor_state_name(&name, "open"),
       RoutineExpr::Constant(OwnedDatum::Bool(false)),
     ));
     Ok(())
@@ -209,14 +222,20 @@ impl Compiler<'_> {
     }
     self.expect_symbol(";")?;
     body_li.push(RoutineStmt::Block(Box::new(fetch_block(&name, into_li))));
-    let found = super::cursor_state_name(&name, "found");
-    let count = super::cursor_state_name(&name, "count");
+    let found = cursor_state_name(&name, "found");
+    let count = cursor_state_name(&name, "count");
     body_li.push(assign(&found, RoutineExpr::Found));
     body_li.push(increment_when(found.as_str(), &count));
     push_rowcount_get(body_li);
     Ok(())
   }
 
+  /// Lowers `FETCH cursor BULK COLLECT INTO collection [LIMIT n]`.
+  ///
+  /// The rows are read from the cursor the VM opened, so repeated limited
+  /// fetches advance through one row stream instead of re-running the query.
+  /// A single-column cursor feeds a scalar collection; every fetch replaces the
+  /// collection before the loop starts.
   fn compile_bulk_fetch(
     &mut self,
     body_li: &mut Vec<RoutineStmt>,
@@ -225,25 +244,113 @@ impl Compiler<'_> {
   ) -> Result<()> {
     self.expect_word("INTO")?;
     let coll = self.parse_place(body_li, decl_li)?;
+    let RoutinePlace::Variable(coll_name) = &coll else {
+      return Err(Error::Unsupported(
+        "BULK COLLECT into a non-variable target",
+      ));
+    };
+    let coll_name = coll_name.as_str().to_owned();
     let limit = if self.eat_word("LIMIT") {
       Some(self.parse_expr(body_li, decl_li)?)
     } else {
       None
     };
     self.expect_symbol(";")?;
-    let mut arg_li = Vec::new();
-    if let Some(limit) = &limit {
-      arg_li.push(limit.clone());
-    }
-    arg_li.extend(cursor.arg_li.iter().cloned());
-    let marker = bulk_fetch_marker(&format!("{}:{}", u8::from(limit.is_some()), cursor.sql));
-    body_li.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
-      source: SqlSource::Static(marker.into()),
-      arg_li,
-      into_li: vec![coll.clone()],
-      strict: false,
+    let [field] = cursor.col_name_li.as_slice() else {
+      return Err(Error::Unsupported(
+        "BULK COLLECT cursor must return exactly one column",
+      ));
+    };
+    let field = field.clone();
+    self.mark_collection(&coll_name);
+    body_li.push(assign(&coll_name, RoutineExpr::Constant(OwnedDatum::Null)));
+    let record = self.fresh_temp();
+    decl_li.push(DeclareStmt {
+      name: record.clone().into(),
+      kind: VarKind::Record {
+        field_li: vec![field.as_str().into()],
+      },
+      value: None,
+      constant: false,
+      not_null: false,
+    });
+    let mut loop_body = vec![RoutineStmt::Block(Box::new(fetch_exit_block(
+      &cursor.name,
+      &record,
+      &field,
+    )))];
+    let updated = self.host_eval(
+      String::from(COLLECTION_APPEND),
+      vec![
+        RoutineExpr::Variable(coll_name.clone().into()),
+        RoutineExpr::Field {
+          base: Box::new(RoutineExpr::Variable(record.into())),
+          field: field.as_str().into(),
+        },
+      ],
+      &mut loop_body,
+      decl_li,
+    )?;
+    loop_body.push(assign(&coll_name, updated));
+    let body = block_of(Vec::new(), loop_body);
+    match limit {
+      Some(limit) => self.push_limited_bulk_loop(body_li, decl_li, limit, body),
+      None => {
+        body_li.push(RoutineStmt::Loop(Box::new(LoopStmt {
+          label: None,
+          body: Box::new(body),
+        })));
+        Ok(())
+      }
+    }?;
+    self.finish_bulk(body_li, decl_li, &coll, Some(&cursor.name))
+  }
+
+  /// Emits the guarded `FOR 1..LIMIT` wrapper around one bulk fetch body.
+  fn push_limited_bulk_loop(
+    &mut self,
+    body_li: &mut Vec<RoutineStmt>,
+    decl_li: &mut Vec<DeclareStmt>,
+    limit: RoutineExpr,
+    body: RoutineBlock,
+  ) -> Result<()> {
+    let limit_name = self.fresh_temp();
+    decl_li.push(DeclareStmt {
+      name: limit_name.clone().into(),
+      kind: VarKind::Scalar,
+      value: None,
+      constant: false,
+      not_null: false,
+    });
+    body_li.push(assign(&limit_name, limit));
+    let limit_expr = || RoutineExpr::Variable(limit_name.clone().into());
+    body_li.push(raise_when(
+      RoutineExpr::IsNull {
+        expr: Box::new(limit_expr()),
+        negated: false,
+      },
+      "22004",
+      "BULK COLLECT LIMIT cannot be NULL",
+    ));
+    body_li.push(raise_when(
+      RoutineExpr::Compare {
+        op: CompareOp::Lt,
+        left: Box::new(limit_expr()),
+        right: Box::new(RoutineExpr::Constant(OwnedDatum::Int8(0))),
+      },
+      "22003",
+      "BULK COLLECT LIMIT cannot be negative",
+    ));
+    let var = self.fresh_temp();
+    body_li.push(RoutineStmt::For(Box::new(ForStmt {
+      label: None,
+      var: var.into(),
+      from: RoutineExpr::Constant(OwnedDatum::Int8(1)),
+      to: limit_expr(),
+      step: None,
+      reverse: false,
+      body: Box::new(body),
     })));
-    self.finish_bulk(body_li, decl_li, &coll, Some(&cursor.name))?;
     Ok(())
   }
 
@@ -266,8 +373,8 @@ impl Compiler<'_> {
       decl_li,
     )?;
     if let Some(cursor_name) = cursor_name {
-      let found = super::cursor_state_name(cursor_name, "found");
-      let row_count = super::cursor_state_name(cursor_name, "count");
+      let found = cursor_state_name(cursor_name, "found");
+      let row_count = cursor_state_name(cursor_name, "count");
       body_li.push(assign(
         &found,
         RoutineExpr::Compare {
@@ -281,6 +388,45 @@ impl Compiler<'_> {
     body_li.push(assign(&sql_rowcount_name(), count));
     Ok(())
   }
+}
+
+/// Fetches one row and exits the enclosing loop when the cursor is exhausted.
+fn fetch_exit_block(name: &str, record: &str, field: &str) -> RoutineBlock {
+  RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
+      name: name.to_owned().into(),
+      into_li: vec![RoutinePlace::Field {
+        base: Box::new(RoutinePlace::Variable(record.to_owned().into())),
+        field: field.to_owned().into(),
+      }],
+    }))],
+    handler_li: vec![ExceptionHandler {
+      kind: HandlerKind::Exit,
+      when: ExceptionWhen::SqlState(SqlState::NO_DATA_FOUND),
+      body: Box::new(block_of(
+        Vec::new(),
+        vec![RoutineStmt::Exit { label: None }],
+      )),
+    }],
+  }
+}
+
+/// Raises `state` when `condition` holds.
+fn raise_when(condition: RoutineExpr, state: &'static str, message: &'static str) -> RoutineStmt {
+  RoutineStmt::If(Box::new(IfStmt {
+    branch_li: vec![IfBranch {
+      condition,
+      body: Box::new(block_of(
+        Vec::new(),
+        vec![RoutineStmt::Raise(Box::new(RaiseStmt::exception(
+          Diagnostic::new(state, message),
+        )))],
+      )),
+    }],
+    else_block: None,
+  }))
 }
 
 fn fetch_block(name: &str, into_li: Vec<RoutinePlace>) -> RoutineBlock {

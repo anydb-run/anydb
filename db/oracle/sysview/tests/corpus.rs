@@ -1,6 +1,6 @@
 mod support;
 
-use anydb_oracle_sysview::{DictRow, ORACLE_VERSION};
+use anydb_oracle_sysview::{DictRow, Error, ORACLE_VERSION};
 use support::{catalog, session_app, session_app_dba, session_hr, session_secret};
 
 fn find_row<'a>(row_li: &'a [DictRow<'a>], key: &str, value: &str) -> &'a DictRow<'a> {
@@ -16,15 +16,24 @@ fn tenant_isolation_holds_for_each_session() {
   let hr_li = cat
     .view_row_li("ALL_TABLES", &session_hr())
     .expect("ALL_TABLES");
-  assert_eq!(hr_li.len(), 1);
-  assert_eq!(hr_li[0].text_value("TABLE_NAME"), Some("JOB_HISTORY"));
+  let job_history = find_row(&hr_li, "TABLE_NAME", "JOB_HISTORY");
+  assert_eq!(job_history.text_value("OWNER"), Some("HR"));
+  assert!(
+    hr_li
+      .iter()
+      .all(|row| row.text_value("OWNER") != Some("SECRET"))
+  );
 
   let secret_li = cat
     .view_row_li("DBA_TABLES", &session_secret())
     .expect("DBA_TABLES");
-  assert_eq!(secret_li.len(), 1);
-  assert_eq!(secret_li[0].text_value("TABLE_NAME"), Some("HIDDEN"));
-  assert_eq!(secret_li[0].text_value("OWNER"), Some("SECRET"));
+  let hidden = find_row(&secret_li, "TABLE_NAME", "HIDDEN");
+  assert_eq!(hidden.text_value("OWNER"), Some("SECRET"));
+  assert!(
+    secret_li
+      .iter()
+      .all(|row| row.text_value("TABLE_NAME") != Some("EMP"))
+  );
 }
 
 #[test]
@@ -46,9 +55,14 @@ fn flyway_metadata_query_resolves() {
   assert_eq!(pk.text_value("CONSTRAINT_TYPE"), Some("P"));
   assert_eq!(pk.text_value("INDEX_NAME"), Some("PK_EMP"));
   assert_eq!(pk.text_value("STATUS"), Some("ENABLED"));
+  assert_eq!(pk.text_value("GENERATED"), Some("USER NAME"));
   let fk = find_row(&constraint_li, "CONSTRAINT_NAME", "FK_DEPT");
   assert_eq!(fk.text_value("CONSTRAINT_TYPE"), Some("R"));
   assert_eq!(fk.text_value("DELETE_RULE"), Some("NO ACTION"));
+  assert!(fk.is_null("INDEX_NAME"));
+  let uk = find_row(&constraint_li, "CONSTRAINT_NAME", "UK_ENAME");
+  assert_eq!(uk.text_value("GENERATED"), Some("USER NAME"));
+  assert!(uk.is_null("INDEX_NAME"));
 
   let version_li = cat.view_row_li("V$VERSION", &session).expect("V$VERSION");
   assert!(
@@ -56,6 +70,7 @@ fn flyway_metadata_query_resolves() {
       .text_value("BANNER")
       .is_some_and(|banner| banner.contains("19c"))
   );
+  assert_eq!(version_li[0].int_value("CON_ID"), Some(1));
 
   let nls_li = cat
     .view_row_li("NLS_DATABASE_PARAMETERS", &session)
@@ -81,8 +96,10 @@ fn liquibase_metadata_query_resolves() {
     .expect("ALL_INDEXES");
   let unique = find_row(&index_li, "INDEX_NAME", "PK_EMP");
   assert_eq!(unique.text_value("UNIQUENESS"), Some("UNIQUE"));
+  assert_eq!(unique.text_value("CONSTRAINT_INDEX"), Some("YES"));
   let normal = find_row(&index_li, "INDEX_NAME", "IDX_EMP_NAME");
   assert_eq!(normal.text_value("UNIQUENESS"), Some("NONUNIQUE"));
+  assert_eq!(normal.text_value("CONSTRAINT_INDEX"), Some("NO"));
   assert_eq!(normal.text_value("TABLE_NAME"), Some("EMP"));
 
   let ind_li = cat
@@ -123,6 +140,7 @@ fn hibernate_metadata_query_resolves() {
   assert_eq!(empno.int_value("DATA_PRECISION"), Some(4));
   assert_eq!(empno.int_value("DATA_SCALE"), Some(0));
   assert_eq!(empno.int_value("COLUMN_ID"), Some(1));
+  assert_eq!(empno.int_value("ORIGIN_CON_ID"), Some(1));
 
   let ename = column_li
     .iter()
@@ -215,6 +233,9 @@ fn sqlalchemy_metadata_query_resolves() {
   let synonym = find_row(&object_li, "OBJECT_NAME", "EMP_SYN");
   assert_eq!(synonym.text_value("OBJECT_TYPE"), Some("SYNONYM"));
   assert_eq!(synonym.int_value("OBJECT_ID"), Some(4001));
+  let dual = find_row(&object_li, "OBJECT_NAME", "DUAL");
+  assert_eq!(dual.text_value("OWNER"), Some("SYS"));
+  assert_eq!(dual.text_value("OBJECT_TYPE"), Some("TABLE"));
 
   let user_li = cat.view_row_li("ALL_USERS", &session).expect("ALL_USERS");
   assert_eq!(user_li.len(), 3);
@@ -231,18 +252,28 @@ fn dbeaver_probe_resolves() {
   assert_eq!(instance.text_value("STATUS"), Some("OPEN"));
   assert_eq!(instance.text_value("VERSION"), Some(ORACLE_VERSION));
   assert_eq!(instance.text_value("DATABASE_STATUS"), Some("ACTIVE"));
+  assert_eq!(instance.int_value("CON_ID"), Some(1));
 
-  let database_li = cat.view_row_li("V$DATABASE", &user).expect("V$DATABASE");
+  for view in ["V$DATABASE", "V$SESSION"] {
+    assert!(matches!(
+      cat.view_row_li(view, &user),
+      Err(Error::DbaRequired(name)) if name == view
+    ));
+  }
+
+  let database_li = cat.view_row_li("V$DATABASE", &dba).expect("V$DATABASE");
   let database = &database_li[0];
   assert_eq!(database.text_value("NAME"), Some("ORCL"));
   assert_eq!(database.text_value("OPEN_MODE"), Some("READ WRITE"));
   assert_eq!(database.int_value("DBID"), Some(1));
+  assert_eq!(database.int_value("CON_ID"), Some(1));
 
-  let session_li = cat.view_row_li("V$SESSION", &user).expect("V$SESSION");
+  let session_li = cat.view_row_li("V$SESSION", &dba).expect("V$SESSION");
   let caller = &session_li[0];
   assert_eq!(caller.text_value("USERNAME"), Some("APP"));
   assert_eq!(caller.text_value("SCHEMANAME"), Some("APP"));
   assert_eq!(caller.text_value("STATUS"), Some("ACTIVE"));
+  assert_eq!(caller.int_value("CON_ID"), Some(1));
 
   let db_nls_li = cat
     .view_row_li("NLS_DATABASE_PARAMETERS", &user)
@@ -271,7 +302,11 @@ fn dbeaver_probe_resolves() {
   );
 
   let table_li = cat.view_row_li("DBA_TABLES", &dba).expect("DBA_TABLES");
-  assert_eq!(table_li.len(), 3);
+  assert_eq!(table_li.len(), 4);
+  assert_eq!(
+    find_row(&table_li, "TABLE_NAME", "DUAL").text_value("OWNER"),
+    Some("SYS")
+  );
 
   let usage_li = cat
     .view_row_li("DBA_ANYDB_USAGE", &dba)

@@ -7,7 +7,7 @@ use anydb_sql_vm::{
   VarKind,
 };
 
-use super::{Bind, Compiler, CursorDef, TypeShape, VarInfo, cursor_state_name};
+use super::{Bind, Compiler, CursorDef, TypeShape, VarInfo, cursor_state_name, param_var_name};
 use crate::{
   Error, Result,
   compile::{Param, ParamMode},
@@ -55,7 +55,7 @@ impl Compiler<'_> {
   pub(crate) fn parse_variable_decl(&mut self) -> Result<(String, DeclareStmt, VarInfo)> {
     let name = self.expect_name()?;
     let constant = self.eat_word("CONSTANT");
-    let (kind, record_known, collection) = self.parse_type_shape()?;
+    let shape = self.parse_type_shape(Some(&name))?;
     let mut not_null = false;
     if self.eat_word("NOT") {
       self.expect_word("NULL")?;
@@ -75,21 +75,25 @@ impl Compiler<'_> {
     self.expect_symbol(";")?;
     let decl = DeclareStmt {
       name: name.clone().into(),
-      kind: kind.clone(),
+      kind: shape.kind.clone(),
       value,
       constant,
       not_null,
     };
     let info = VarInfo {
       vm_name: name.clone(),
-      record_known,
-      collection,
+      record_known: shape.record_known,
+      collection: shape.collection,
     };
     Ok((name, decl, info))
   }
 
   /// Parses one datatype and returns its storage shape.
-  pub(crate) fn parse_type_shape(&mut self) -> Result<(VarKind, bool, bool)> {
+  ///
+  /// `name` is the variable being declared, when known, so an opaque
+  /// `%ROWTYPE` can recover a field list from `name.field` accesses that were
+  /// pre-scanned over the token stream.
+  pub(crate) fn parse_type_shape(&mut self, name: Option<&str>) -> Result<TypeShape> {
     let first = self.expect_name()?;
     if self.eat_symbol(".") {
       let _column = self.expect_name()?;
@@ -103,18 +107,22 @@ impl Compiler<'_> {
             .iter()
             .map(|name| name.as_str().into())
             .collect();
-          return Ok((VarKind::Record { field_li }, true, false));
+          return Ok(TypeShape {
+            kind: VarKind::Record { field_li },
+            record_known: true,
+            collection: false,
+            rowtype: true,
+          });
         }
-        return Ok((
-          VarKind::Record {
-            field_li: Vec::new(),
-          },
-          false,
-          false,
-        ));
+        return Ok(self.record_shape(name, true));
       }
       if attr == "TYPE" {
-        return Ok((VarKind::Scalar, false, false));
+        return Ok(TypeShape {
+          kind: VarKind::Scalar,
+          record_known: false,
+          collection: false,
+          rowtype: false,
+        });
       }
       return Err(self.syntax("expected TYPE or ROWTYPE after `%`"));
     }
@@ -122,20 +130,46 @@ impl Compiler<'_> {
       self.skip_balanced_paren()?;
     }
     if let Some(shape) = self.type_li.get(&first) {
-      return Ok((shape.kind.clone(), shape.record_known, shape.collection));
+      return Ok(shape.clone());
     }
     match first.as_str() {
-      "RECORD" => Ok((
-        VarKind::Record {
-          field_li: Vec::new(),
-        },
-        false,
-        false,
-      )),
+      "RECORD" => Ok(self.record_shape(name, false)),
       "BOOLEAN" | "PLS_INTEGER" | "BINARY_INTEGER" | "NATURAL" | "POSITIVE" | "SIMPLE_INTEGER" => {
-        Ok((VarKind::Scalar, false, false))
+        Ok(TypeShape {
+          kind: VarKind::Scalar,
+          record_known: false,
+          collection: false,
+          rowtype: false,
+        })
       }
-      _ => Ok((VarKind::Scalar, false, false)),
+      _ => Ok(TypeShape {
+        kind: VarKind::Scalar,
+        record_known: false,
+        collection: false,
+        rowtype: false,
+      }),
+    }
+  }
+
+  /// Builds the shape of a record declaration with an unknown column list.
+  fn record_shape(&self, name: Option<&str>, rowtype: bool) -> TypeShape {
+    match name.and_then(|name| self.record_field_li(name)) {
+      Some(field_li) => TypeShape {
+        kind: VarKind::Record {
+          field_li: field_li.iter().map(|field| field.as_str().into()).collect(),
+        },
+        record_known: true,
+        collection: false,
+        rowtype,
+      },
+      // An opaque record is stored as a scalar so the host can own its
+      // representation; a VM record with no fields would reject every access.
+      None => TypeShape {
+        kind: VarKind::Scalar,
+        record_known: false,
+        collection: false,
+        rowtype,
+      },
     }
   }
 
@@ -200,10 +234,10 @@ impl Compiler<'_> {
     self.expect_word("IS")?;
     if self.eat_word("TABLE") {
       self.expect_word("OF")?;
-      self.parse_type_shape()?;
+      self.parse_type_shape(None)?;
       if self.eat_word("INDEX") {
         self.expect_word("BY")?;
-        self.parse_type_shape()?;
+        self.parse_type_shape(None)?;
       }
       self.expect_symbol(";")?;
       self.type_li.insert(
@@ -212,6 +246,7 @@ impl Compiler<'_> {
           kind: VarKind::Array,
           record_known: false,
           collection: true,
+          rowtype: false,
         },
       );
       return Ok(());
@@ -221,7 +256,7 @@ impl Compiler<'_> {
         self.skip_balanced_paren()?;
       }
       self.expect_word("OF")?;
-      self.parse_type_shape()?;
+      self.parse_type_shape(None)?;
       self.expect_symbol(";")?;
       self.type_li.insert(
         name,
@@ -229,6 +264,7 @@ impl Compiler<'_> {
           kind: VarKind::Array,
           record_known: false,
           collection: true,
+          rowtype: false,
         },
       );
       return Ok(());
@@ -238,7 +274,7 @@ impl Compiler<'_> {
       let mut field_li = Vec::new();
       while !self.at_symbol(")") {
         let field = self.expect_name()?;
-        self.parse_type_shape()?;
+        self.parse_type_shape(None)?;
         field_li.push(field.into());
         if !self.eat_symbol(",") {
           break;
@@ -252,6 +288,7 @@ impl Compiler<'_> {
           kind: VarKind::Record { field_li },
           record_known: true,
           collection: false,
+          rowtype: false,
         },
       );
       return Ok(());
@@ -306,13 +343,13 @@ impl Compiler<'_> {
     if token.kind != TokenKind::Number {
       return Err(self.syntax("expected an integer"));
     }
-    let digits = token
+    let digit_str = token
       .text
       .trim_end_matches(['f', 'F', 'd', 'D'])
       .split('.')
       .next()
       .unwrap_or(token.text);
-    let value: i32 = digits
+    let value: i32 = digit_str
       .parse()
       .map_err(|_| self.syntax("integer literal is out of range"))?;
     Ok(if negative { -value } else { value })
@@ -362,8 +399,8 @@ impl Compiler<'_> {
     loop {
       let name = self.expect_name()?;
       let mode = self.parse_param_mode();
-      let (kind, record_known, _collection) = self.parse_type_shape()?;
-      let rowtype = matches!(kind, VarKind::Record { .. }) && !record_known;
+      let shape = self.parse_type_shape(Some(&name))?;
+      let rowtype = shape.rowtype;
       let default = if self.eat_symbol(":=") || self.eat_word("DEFAULT") {
         let mut prelude = Vec::new();
         let mut decl_li = Vec::new();
@@ -376,7 +413,7 @@ impl Compiler<'_> {
         None
       };
       param_li.push(Param {
-        vm_name: super::param_var_name(&name),
+        vm_name: param_var_name(&name),
         name,
         mode,
         default,

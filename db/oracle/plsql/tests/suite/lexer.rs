@@ -83,3 +83,76 @@ fn comments_are_ignored() {
     block_on(run_block(&compiled, &mut host, CallCfg::default())).expect("block executes");
   assert_eq!(text(outcome.value("X").expect("captured")), "2");
 }
+
+#[test]
+fn chained_negation_hits_the_depth_limit() {
+  let not_src = format!(
+    "DECLARE b BOOLEAN; BEGIN b := {}TRUE; END;",
+    "NOT ".repeat(20_000)
+  );
+  assert!(matches!(compile_block(&not_src), Err(Error::DepthLimit)));
+
+  let minus_src = format!(
+    "DECLARE n NUMBER; BEGIN n := {}1; END;",
+    "- ".repeat(20_000)
+  );
+  assert!(matches!(compile_block(&minus_src), Err(Error::DepthLimit)));
+
+  let plus_src = format!(
+    "DECLARE n NUMBER; BEGIN n := {}1; END;",
+    "+ ".repeat(20_000)
+  );
+  assert!(matches!(compile_block(&plus_src), Err(Error::DepthLimit)));
+}
+
+#[test]
+fn alternative_quote_forms_are_literal() {
+  let compiled = compile_block(
+    "DECLARE
+       a VARCHAR2(40); b VARCHAR2(40); c VARCHAR2(40); d VARCHAR2(40);
+       e VARCHAR2(40); f VARCHAR2(40); g VARCHAR2(40); h VARCHAR2(40);
+     BEGIN
+       a := q'[abc]';
+       b := q'(abc)';
+       c := q'{abc}';
+       d := q'<abc>';
+       e := q'XabcX';
+       f := nq'[abc]';
+       g := q'[it''s]';
+       h := q'[你好]';
+     END;",
+  )
+  .expect("alternative quotes compile");
+  let mut host = MockHost::new();
+  let outcome =
+    block_on(run_block(&compiled, &mut host, CallCfg::default())).expect("block executes");
+  for name in ["A", "B", "C", "D", "E", "F"] {
+    assert_eq!(text(outcome.value(name).expect("captured")), "abc");
+  }
+  assert_eq!(text(outcome.value("G").expect("captured")), "it''s");
+  assert_eq!(text(outcome.value("H").expect("captured")), "你好");
+}
+
+#[test]
+fn unterminated_alternative_quote_is_rejected() {
+  assert!(matches!(
+    compile_block("BEGIN x := q'[abc; END;"),
+    Err(Error::Parse { .. })
+  ));
+  assert!(matches!(
+    compile_block("BEGIN x := q'abc' ; END;"),
+    Err(Error::Parse { .. })
+  ));
+}
+
+#[test]
+fn stray_tokens_after_end_are_rejected() {
+  assert!(matches!(
+    compile_block("BEGIN NULL; END IF;"),
+    Err(Error::Parse { .. })
+  ));
+  assert!(matches!(
+    compile_block("BEGIN NULL; END outer;"),
+    Err(Error::Parse { .. })
+  ));
+}

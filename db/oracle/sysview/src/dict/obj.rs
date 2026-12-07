@@ -1,7 +1,8 @@
 //! Row synthesis for object-level dictionary views.
 
 use super::{
-  DictCatalog, DictObject, DictObjectKind, DictRow, DictRowList, DictSession, model::id_i64,
+  DUAL_NAME, DUAL_OBJECT_ID, DUAL_OWNER, DictCatalog, DictObject, DictObjectKind, DictRow,
+  DictRowList, DictSession, DictUser, model::id_i64,
 };
 use crate::view::ViewFamily;
 
@@ -93,8 +94,42 @@ const OBJECT_COL_LI: &[&str] = &[
   "IMPORTANT",
 ];
 
-/// Columns of `*_USERS`.
-const USER_COL_LI: &[&str] = &[
+/// Columns of `ALL_USERS`, which intentionally excludes account attributes
+/// reserved for `USER_USERS` and `DBA_USERS`.
+const ALL_USER_COL_LI: &[&str] = &[
+  "USERNAME",
+  "USER_ID",
+  "CREATED",
+  "COMMON",
+  "ORACLE_MAINTAINED",
+  "INHERITED",
+  "DEFAULT_COLLATION",
+  "ORPHANED_ENTRIES",
+];
+
+/// Columns of `USER_USERS`.
+const USER_USER_COL_LI: &[&str] = &[
+  "USERNAME",
+  "USER_ID",
+  "ACCOUNT_STATUS",
+  "LOCK_DATE",
+  "EXPIRY_DATE",
+  "DEFAULT_TABLESPACE",
+  "TEMPORARY_TABLESPACE",
+  "CREATED",
+  "INITIAL_RSRC_CONSUMER_GROUP",
+  "EXTERNAL_NAME",
+  "PASSWORD_VERSIONS",
+  "EDITIONS_ENABLED",
+  "COMMON",
+  "ORACLE_MAINTAINED",
+  "INHERITED",
+  "DEFAULT_COLLATION",
+  "ORPHANED_ENTRIES",
+];
+
+/// Columns of `DBA_USERS`.
+const DBA_USER_COL_LI: &[&str] = &[
   "USERNAME",
   "USER_ID",
   "ACCOUNT_STATUS",
@@ -108,11 +143,10 @@ const USER_COL_LI: &[&str] = &[
   "EXTERNAL_NAME",
   "PASSWORD_VERSIONS",
   "EDITIONS_ENABLED",
+  "COMMON",
   "ORACLE_MAINTAINED",
   "INHERITED",
   "DEFAULT_COLLATION",
-  "COMMON",
-  "LAST_LOGIN",
   "ORPHANED_ENTRIES",
 ];
 
@@ -170,7 +204,7 @@ pub(crate) fn view_row_li<'a>(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(object.schema_id);
+      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
       let text = object
         .source_li
         .iter()
@@ -187,7 +221,7 @@ pub(crate) fn view_row_li<'a>(
         .text("READ_ONLY", "N")
         .text("CONTAINER_DATA", "NO")
         .text("BEQUEATH", "DEFINER")
-        .int("ORIGIN_CON_ID", 0)
+        .int("ORIGIN_CON_ID", id_i64(session.db_id.get()))
         .text("CONTAINERS_DEFAULT", "NO")
         .text("CONTAINER_MAP", "NO")
         .text("EXTENDABLE_COLUMN", "NO")
@@ -210,7 +244,7 @@ pub(crate) fn sequence_row_li<'a>(
     .filter(|object| object.kind == DictObjectKind::Sequence)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(object.schema_id);
+      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
       let seq = object.sequence.clone().unwrap_or_default();
       DictRow::new()
         .null_li(SEQUENCE_COL_LI)
@@ -228,7 +262,7 @@ pub(crate) fn sequence_row_li<'a>(
         .text("SHARDED_FLAG", "N")
         .text("SESSION_FLAG", "N")
         .text("KEEP_VALUE", "N")
-        .int("ORIGIN_CON_ID", 0)
+        .int("ORIGIN_CON_ID", id_i64(session.db_id.get()))
     })
     .collect()
 }
@@ -244,7 +278,7 @@ pub(crate) fn synonym_row_li<'a>(
     .iter()
     .filter(|synonym| cat.synonym_visible(synonym, family, session))
     .map(|synonym| {
-      let owner = cat.owner_name(synonym.schema_id);
+      let owner = cat.owner_name(session.tenant_id, session.db_id, synonym.schema_id);
       DictRow::new()
         .null_li(SYNONYM_COL_LI)
         .text("OWNER", owner)
@@ -252,7 +286,7 @@ pub(crate) fn synonym_row_li<'a>(
         .text("TABLE_OWNER", synonym.table_owner.as_str())
         .text("TABLE_NAME", synonym.table_name.as_str())
         .text_opt("DB_LINK", synonym.db_link.as_deref())
-        .int("ORIGIN_CON_ID", 0)
+        .int("ORIGIN_CON_ID", id_i64(session.db_id.get()))
     })
     .collect()
 }
@@ -269,7 +303,7 @@ pub(crate) fn object_row_li<'a>(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(table.schema_id);
+    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
     let object_id = id_i64(table.table_id.get());
     row_li.push(
       DictRow::new()
@@ -315,19 +349,22 @@ pub(crate) fn object_row_li<'a>(
       );
     }
   }
+  if matches!(family, ViewFamily::All | ViewFamily::Dba) {
+    row_li.push(dual_object_row());
+  }
   for object in cat
     .object_li
     .iter()
     .filter(|object| cat.object_visible(object, family, session))
   {
-    row_li.push(object_dictionary_row(cat, object));
+    row_li.push(object_dictionary_row(cat, object, session));
   }
   for synonym in cat
     .synonym_li
     .iter()
     .filter(|synonym| cat.synonym_visible(synonym, family, session))
   {
-    let owner = cat.owner_name(synonym.schema_id);
+    let owner = cat.owner_name(session.tenant_id, session.db_id, synonym.schema_id);
     row_li.push(
       DictRow::new()
         .null_li(OBJECT_COL_LI)
@@ -351,9 +388,35 @@ pub(crate) fn object_row_li<'a>(
   row_li
 }
 
+/// One synthesized `SYS.DUAL` row for `*_OBJECTS`.
+fn dual_object_row() -> DictRow<'static> {
+  DictRow::new()
+    .null_li(OBJECT_COL_LI)
+    .text("OWNER", DUAL_OWNER)
+    .text("OBJECT_NAME", DUAL_NAME)
+    .int("OBJECT_ID", id_i64(DUAL_OBJECT_ID))
+    .int("DATA_OBJECT_ID", id_i64(DUAL_OBJECT_ID))
+    .text("OBJECT_TYPE", "TABLE")
+    .text("STATUS", "VALID")
+    .text("TEMPORARY", "N")
+    .text("GENERATED", "N")
+    .text("SECONDARY", "N")
+    .int("NAMESPACE", 1)
+    .text("SHARING", "NONE")
+    .text("EDITIONABLE", "N")
+    .text("ORACLE_MAINTAINED", "Y")
+    .text("DUPLICATE", "N")
+    .text("SHARDED", "N")
+    .text("IMPORTANT", "N")
+}
+
 /// Builds one `*_OBJECTS` row for a view, sequence or trigger.
-fn object_dictionary_row<'a>(cat: &'a DictCatalog, object: &'a DictObject) -> DictRow<'a> {
-  let owner = cat.owner_name(object.schema_id);
+fn object_dictionary_row<'a>(
+  cat: &'a DictCatalog,
+  object: &'a DictObject,
+  session: &DictSession,
+) -> DictRow<'a> {
+  let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
   DictRow::new()
     .null_li(OBJECT_COL_LI)
     .text("OWNER", owner)
@@ -382,6 +445,35 @@ fn object_namespace(kind: DictObjectKind) -> i64 {
   }
 }
 
+/// Builds one `*_USERS` row with the columns of its visibility family.
+fn user_dictionary_row<'a>(user: &'a DictUser, family: ViewFamily) -> DictRow<'a> {
+  let col_li = match family {
+    ViewFamily::User => USER_USER_COL_LI,
+    ViewFamily::All => ALL_USER_COL_LI,
+    ViewFamily::Dba => DBA_USER_COL_LI,
+  };
+  let mut row = DictRow::new()
+    .null_li(col_li)
+    .text("USERNAME", user.name.as_str())
+    .int("USER_ID", id_i64(user.schema_id.get()))
+    .text("ORACLE_MAINTAINED", "N")
+    .text("INHERITED", "NO")
+    .text("COMMON", "NO")
+    .text("ORPHANED_ENTRIES", "NO");
+  if family != ViewFamily::All {
+    row = row
+      .text("ACCOUNT_STATUS", "OPEN")
+      .text("DEFAULT_TABLESPACE", "USERS")
+      .text("TEMPORARY_TABLESPACE", "TEMP")
+      .text("PASSWORD_VERSIONS", "11G 12C")
+      .text("EDITIONS_ENABLED", "Y");
+  }
+  if family == ViewFamily::Dba {
+    row = row.text("PROFILE", "DEFAULT");
+  }
+  row
+}
+
 /// Synthesizes `*_USERS`.
 pub(crate) fn user_row_li<'a>(
   cat: &'a DictCatalog,
@@ -392,22 +484,7 @@ pub(crate) fn user_row_li<'a>(
     .user_li
     .iter()
     .filter(|user| cat.user_visible(user, family, session))
-    .map(|user| {
-      DictRow::new()
-        .null_li(USER_COL_LI)
-        .text("USERNAME", user.name.as_str())
-        .int("USER_ID", id_i64(user.schema_id.get()))
-        .text("ACCOUNT_STATUS", "OPEN")
-        .text("DEFAULT_TABLESPACE", "USERS")
-        .text("TEMPORARY_TABLESPACE", "TEMP")
-        .text("PROFILE", "DEFAULT")
-        .text("PASSWORD_VERSIONS", "11G 12C")
-        .text("EDITIONS_ENABLED", "Y")
-        .text("ORACLE_MAINTAINED", "N")
-        .text("INHERITED", "NO")
-        .text("COMMON", "NO")
-        .text("ORPHANED_ENTRIES", "NO")
-    })
+    .map(|user| user_dictionary_row(user, family))
     .collect()
 }
 
@@ -424,7 +501,7 @@ pub(crate) fn source_row_li<'a>(
     .filter(|object| object.kind == DictObjectKind::Trigger)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(object.schema_id);
+    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
     for line in &object.source_li {
       row_li.push(
         DictRow::new()
@@ -434,7 +511,7 @@ pub(crate) fn source_row_li<'a>(
           .text("TYPE", object.kind.name())
           .int("LINE", i64::from(line.line))
           .text("TEXT", line.text.as_str())
-          .int("ORIGIN_CON_ID", 0),
+          .int("ORIGIN_CON_ID", id_i64(session.db_id.get())),
       );
     }
   }
@@ -453,7 +530,7 @@ pub(crate) fn trigger_row_li<'a>(
     .filter(|object| object.kind == DictObjectKind::Trigger)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(object.schema_id);
+      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
       let trigger = object.trigger.as_ref();
       DictRow::new()
         .null_li(TRIGGER_COL_LI)
@@ -495,7 +572,7 @@ pub(crate) fn trigger_row_li<'a>(
             "NO"
           },
         )
-        .int("ORIGIN_CON_ID", 0)
+        .int("ORIGIN_CON_ID", id_i64(session.db_id.get()))
     })
     .collect()
 }

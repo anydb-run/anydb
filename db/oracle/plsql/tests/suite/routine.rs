@@ -90,3 +90,42 @@ fn anonymous_block_exposes_variables_and_output() {
   assert_eq!(text(outcome.value("X").expect("captured")), "8");
   assert_eq!(outcome.output, RoutineOutput::Void);
 }
+
+#[test]
+fn anonymous_block_captures_mutations_after_early_return() {
+  let compiled = compile_block(
+    "DECLARE x NUMBER := 1;
+     BEGIN
+       x := 2;
+       RETURN;
+     END;",
+  )
+  .expect("block compiles");
+  let mut host = MockHost::new();
+  let outcome =
+    block_on(run_block(&compiled, &mut host, CallCfg::default())).expect("block executes");
+  assert_eq!(text(outcome.value("X").expect("captured")), "2");
+}
+
+#[test]
+fn omitted_input_without_default_is_rejected() {
+  let routine = compile_routine(
+    "CREATE OR REPLACE PROCEDURE p(a IN NUMBER, b IN NUMBER DEFAULT 2) IS
+     BEGIN
+       NULL;
+     END;",
+  )
+  .expect("routine compiles");
+  let mut host = MockHost::new();
+  let error = block_on(invoke(&routine, &mut host, &[])).expect_err("required argument is missing");
+  assert!(matches!(error, Error::ArgCount { got: 0, want: 2 }));
+}
+
+#[test]
+fn routine_end_tag_must_match_its_name() {
+  compile_routine("CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END p;")
+    .expect("matching tag compiles");
+  let error = compile_routine("CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END q;")
+    .expect_err("mismatched tag is rejected");
+  assert!(matches!(error, Error::Parse { .. }));
+}

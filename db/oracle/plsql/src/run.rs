@@ -4,6 +4,8 @@
 //! borrow the caller's host through [`HostBorrow`] instead of taking ownership.
 //! That keeps recorded side effects inspectable after one invocation.
 
+use core::mem;
+
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::{OracleDialect, SqlDialect};
 use anydb_sql_vm::{
@@ -181,7 +183,12 @@ pub(crate) async fn invoke_with_binding<H: RoutineHostSpi>(
           Some(expr) => {
             expr.eval_with(vm.scope(), EvalPolicy::for_dialect::<OracleDialect>(), 0)?
           }
-          None => OwnedDatum::Null,
+          None => {
+            return Err(Error::ArgCount {
+              got: supplied,
+              want: input_cnt,
+            });
+          }
         },
       }
     } else {
@@ -260,9 +267,50 @@ fn append_capture(block: &mut RoutineBlock, capture_li: &[(String, String)]) {
   if capture_li.is_empty() {
     return;
   }
+  // Copy before every `RETURN`, because leaving the routine skips the
+  // end-of-block copies below.
+  inject_capture_block(block, capture_li);
   append_capture_body(&mut block.body_li, capture_li);
   for handler in &mut block.handler_li {
     append_capture_body(&mut handler.body.body_li, capture_li);
+  }
+}
+
+fn inject_capture_block(block: &mut RoutineBlock, capture_li: &[(String, String)]) {
+  inject_capture_body(&mut block.body_li, capture_li);
+  for handler in &mut block.handler_li {
+    inject_capture_block(&mut handler.body, capture_li);
+  }
+}
+
+fn inject_capture_body(body_li: &mut Vec<RoutineStmt>, capture_li: &[(String, String)]) {
+  let stmt_li = mem::take(body_li);
+  let mut out_li = Vec::with_capacity(stmt_li.len().saturating_add(capture_li.len()));
+  for mut stmt in stmt_li {
+    instrument_stmt(&mut stmt, capture_li);
+    if matches!(stmt, RoutineStmt::Return(_)) {
+      append_capture_body(&mut out_li, capture_li);
+    }
+    out_li.push(stmt);
+  }
+  *body_li = out_li;
+}
+
+fn instrument_stmt(stmt: &mut RoutineStmt, capture_li: &[(String, String)]) {
+  match stmt {
+    RoutineStmt::If(if_stmt) => {
+      for branch in &mut if_stmt.branch_li {
+        inject_capture_block(&mut branch.body, capture_li);
+      }
+      if let Some(block) = &mut if_stmt.else_block {
+        inject_capture_block(block, capture_li);
+      }
+    }
+    RoutineStmt::While(while_stmt) => inject_capture_block(&mut while_stmt.body, capture_li),
+    RoutineStmt::Loop(loop_stmt) => inject_capture_block(&mut loop_stmt.body, capture_li),
+    RoutineStmt::For(for_stmt) => inject_capture_block(&mut for_stmt.body, capture_li),
+    RoutineStmt::Block(block) => inject_capture_block(block, capture_li),
+    _ => {}
   }
 }
 

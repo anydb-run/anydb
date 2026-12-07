@@ -74,6 +74,9 @@ pub const SYSTEM_VIEW_LI: [&str; 52] = [
   "DBA_ANYDB_USAGE",
 ];
 
+/// Synthesized Oracle system tables.
+pub const SYSTEM_TABLE_LI: [&str; 1] = ["DUAL"];
+
 /// Catalog object kind backing a synthesized Oracle view.
 pub const SYSTEM_OBJECT_KIND: MetaKind = MetaKind::View;
 
@@ -235,7 +238,7 @@ impl SysViewProviderSpi for OracleSysView {
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
-    Self::is_system_schema(schema) && is_view_name(name)
+    Self::is_system_schema(schema) && (is_view_name(name) || is_system_table(name))
   }
 
   fn is_billing_view(view_id: u32) -> bool {
@@ -261,6 +264,14 @@ pub fn is_view_name(name: &str) -> bool {
   SYSTEM_VIEW_LI
     .iter()
     .any(|view| name.eq_ignore_ascii_case(view))
+}
+
+/// Whether `name` is one of the synthesized system tables.
+#[must_use]
+pub fn is_system_table(name: &str) -> bool {
+  SYSTEM_TABLE_LI
+    .iter()
+    .any(|table| name.eq_ignore_ascii_case(table))
 }
 
 /// Resolves a synthesized data-dictionary view name.

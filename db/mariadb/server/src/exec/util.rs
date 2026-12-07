@@ -18,74 +18,116 @@ const ENGINE_KEYWORD: &str = "ENGINE";
 /// Storage engine used when `CREATE TABLE` omits `ENGINE`.
 pub(crate) const DEFAULT_ENGINE: &str = "InnoDB";
 
-/// Substitutes every `?` placeholder with its textual literal.
+/// Byte offsets of every `?` placeholder outside comments and quoted spans.
+///
+/// Line comments (`-- ...`, `# ...`), block comments (`/* ... */`) and the
+/// contents of string or identifier quotes never contribute a placeholder, so
+/// preparation and execution agree on the bound parameter count.
+#[must_use]
+pub(crate) fn placeholder_pos_li(sql: &[u8]) -> Vec<usize> {
+  let mut out = Vec::new();
+  let mut idx = 0_usize;
+  while idx < sql.len() {
+    match sql[idx] {
+      quote @ (b'\'' | b'"' | b'`') => idx = skip_quoted(sql, idx, quote),
+      b'#' => idx = skip_line(sql, idx.saturating_add(1)),
+      b'-'
+        if sql.get(idx.saturating_add(1)) == Some(&b'-')
+          && is_comment_boundary(sql.get(idx.saturating_add(2)).copied()) =>
+      {
+        idx = skip_line(sql, idx.saturating_add(2));
+      }
+      b'/' if sql.get(idx.saturating_add(1)) == Some(&b'*') => {
+        idx = skip_block(sql, idx.saturating_add(2));
+      }
+      b'?' => {
+        out.push(idx);
+        idx += 1;
+      }
+      _ => idx += 1,
+    }
+  }
+  out
+}
+
+/// Substitutes every `?` placeholder with its rendered SQL literal.
 ///
 /// # Errors
 ///
 /// Returns `1210` when the statement and the bound value count disagree.
-pub(crate) fn substitute_params(sql: &str, value_li: &[Option<Vec<u8>>]) -> Result<String> {
+pub(crate) fn substitute_param_li(sql: &str, literal_li: &[Vec<u8>]) -> Result<String> {
   let raw = sql.as_bytes();
-  let mut out = Vec::with_capacity(raw.len().saturating_add(32));
-  let mut idx = 0_usize;
-  let mut next = 0_usize;
-  let mut quote: Option<u8> = None;
-  let mut escaped = false;
-  while idx < raw.len() {
-    let byte = raw[idx];
-    if escaped {
-      escaped = false;
-      out.push(byte);
-      idx += 1;
-      continue;
-    }
-    match quote {
-      Some(_) if byte == b'\\' => {
-        escaped = true;
-        out.push(byte);
-      }
-      Some(current) if byte == current => {
-        quote = None;
-        out.push(byte);
-      }
-      Some(_) => out.push(byte),
-      None => match byte {
-        b'\'' | b'"' | b'`' => {
-          quote = Some(byte);
-          out.push(byte);
-        }
-        b'?' => {
-          let value = value_li.get(next).ok_or_else(|| {
-            Error::from(SqlErr::new(
-              1210,
-              "HY000",
-              "Incorrect arguments to mysqld_stmt_execute",
-            ))
-          })?;
-          append_literal(&mut out, value.as_deref());
-          next += 1;
-        }
-        _ => out.push(byte),
-      },
-    }
-    idx += 1;
+  let pos_li = placeholder_pos_li(raw);
+  if pos_li.len() != literal_li.len() {
+    return Err(stmt_args_err());
   }
+  let mut out = Vec::with_capacity(raw.len().saturating_add(32));
+  let mut last = 0_usize;
+  for (slot, pos) in pos_li.iter().enumerate() {
+    out.extend_from_slice(&raw[last..*pos]);
+    if let Some(literal) = literal_li.get(slot) {
+      out.extend_from_slice(literal);
+    }
+    last = pos.saturating_add(1);
+  }
+  out.extend_from_slice(&raw[last..]);
   Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Appends one SQL literal for a textual bound value.
-fn append_literal(out: &mut Vec<u8>, value: Option<&[u8]>) {
-  let Some(value) = value else {
-    out.extend_from_slice(b"NULL");
-    return;
-  };
-  out.push(b'\'');
-  for byte in value {
-    if *byte == b'\'' || *byte == b'\\' {
-      out.push(b'\\');
+/// Native `1210` failure of a malformed execute frame.
+fn stmt_args_err() -> Error {
+  Error::from(SqlErr::new(
+    1210,
+    "HY000",
+    "Incorrect arguments to mysqld_stmt_execute",
+  ))
+}
+
+/// Whether a byte can start the comment body of `--`.
+fn is_comment_boundary(byte: Option<u8>) -> bool {
+  byte.is_none_or(|byte| byte.is_ascii_whitespace())
+}
+
+/// Skips one quoted span and returns the offset just past its closing quote.
+fn skip_quoted(sql: &[u8], start: usize, quote: u8) -> usize {
+  let mut idx = start.saturating_add(1);
+  while idx < sql.len() {
+    let byte = sql[idx];
+    if byte == b'\\' && quote != b'`' {
+      idx = idx.saturating_add(2);
+      continue;
     }
-    out.push(*byte);
+    if byte == quote {
+      if sql.get(idx.saturating_add(1)) == Some(&quote) {
+        idx = idx.saturating_add(2);
+        continue;
+      }
+      return idx.saturating_add(1);
+    }
+    idx += 1;
   }
-  out.push(b'\'');
+  idx
+}
+
+/// Skips one line comment and returns the offset of its terminating newline.
+fn skip_line(sql: &[u8], start: usize) -> usize {
+  let mut idx = start;
+  while idx < sql.len() && sql[idx] != b'\n' {
+    idx += 1;
+  }
+  idx
+}
+
+/// Skips one block comment and returns the offset just past `*/`.
+fn skip_block(sql: &[u8], start: usize) -> usize {
+  let mut idx = start;
+  while idx < sql.len() {
+    if sql[idx] == b'*' && sql.get(idx.saturating_add(1)) == Some(&b'/') {
+      return idx.saturating_add(2);
+    }
+    idx += 1;
+  }
+  idx
 }
 
 /// Name of the column declared `AUTO_INCREMENT`, if any.
@@ -258,7 +300,7 @@ fn find_keyword(text: &str, keyword: &str) -> Option<usize> {
 
 /// Converts one owned datum into its wire text, or `None` for SQL `NULL`.
 #[must_use]
-pub(crate) fn datum_bytes(value: &OwnedDatum) -> Option<Vec<u8>> {
+pub(crate) fn datum_raw(value: &OwnedDatum) -> Option<Vec<u8>> {
   if value.is_null() {
     return None;
   }

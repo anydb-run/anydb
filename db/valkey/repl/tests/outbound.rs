@@ -1,7 +1,7 @@
 use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplicaTag};
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
-use anydb_valkey_repl::{OutboundCfg, ValkeyCdcEncoder};
+use anydb_valkey_repl::{Error, OutboundCfg, ValkeyCdcEncoder};
 use anydb_valkey_store::{
   SubTag, ValkeyMeta, ValkeyType, encode_meta, hash_field_key, meta_key, set_data_key, sub_key,
   zset_data_key,
@@ -20,6 +20,7 @@ fn encoder() -> ValkeyCdcEncoder {
 }
 
 type FieldPair<'a> = (&'a [u8], &'a [u8]);
+type FieldDeadline<'a> = (&'a [u8], &'a [u8], u64);
 
 fn string_meta(version: u64, value: &[u8], expire_at_ms: u64) -> Vec<u8> {
   encode_meta(&ValkeyMeta {
@@ -64,6 +65,60 @@ fn inline_hash_meta(version: u64, expire_at_ms: u64, field_li: &[FieldPair<'_>])
     encoding: 0,
     len_mode: 0,
     exact_len: field_li.len() as i64,
+    ext_header,
+  })
+  .unwrap()
+}
+
+fn inline_hash_ttl_meta(version: u64, field_li: &[FieldDeadline<'_>]) -> Vec<u8> {
+  let mut ext_header = Vec::new();
+  ext_header.extend_from_slice(&(field_li.len() as u16).to_be_bytes());
+  for (field, value, expire_at_ms) in field_li {
+    ext_header.extend_from_slice(&expire_at_ms.to_be_bytes());
+    ext_header.extend_from_slice(&(field.len() as u16).to_be_bytes());
+    ext_header.extend_from_slice(field);
+    ext_header.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    ext_header.extend_from_slice(value);
+  }
+  encode_meta(&ValkeyMeta {
+    kind: ValkeyType::Hash,
+    version,
+    expire_at_ms: 0,
+    encoding: 0,
+    len_mode: 0,
+    exact_len: field_li.len() as i64,
+    ext_header,
+  })
+  .unwrap()
+}
+
+fn inline_list_meta(version: u64, item_li: &[&[u8]]) -> Vec<u8> {
+  let mut ext_header = Vec::new();
+  ext_header.extend_from_slice(&(item_li.len() as u32).to_be_bytes());
+  for item in item_li {
+    ext_header.extend_from_slice(&(item.len() as u32).to_be_bytes());
+    ext_header.extend_from_slice(item);
+  }
+  encode_meta(&ValkeyMeta {
+    kind: ValkeyType::List,
+    version,
+    expire_at_ms: 0,
+    encoding: 0,
+    len_mode: 0,
+    exact_len: item_li.len() as i64,
+    ext_header,
+  })
+  .unwrap()
+}
+
+fn inline_body_meta(kind: ValkeyType, version: u64, ext_header: Vec<u8>) -> Vec<u8> {
+  encode_meta(&ValkeyMeta {
+    kind,
+    version,
+    expire_at_ms: 0,
+    encoding: 0,
+    len_mode: 0,
+    exact_len: 0,
     ext_header,
   })
   .unwrap()
@@ -344,6 +399,126 @@ fn projects_inline_set_and_zset_bodies() {
       cmd(&[b"ZADD", b"zset", b"3.5", b"m"]),
     ]
   );
+}
+
+#[test]
+fn inline_hash_field_deadlines_are_replicated() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"hash");
+  let value = inline_hash_ttl_meta(7, &[(b"f1", b"v1", 0), (b"f2", b"v2", 123)]);
+  let mutation_li = [put(&key, &value)];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"hash"]),
+      cmd(&[b"HSET", b"hash", b"f1", b"v1", b"f2", b"v2"]),
+      cmd(&[b"HPEXPIREAT", b"hash", b"123", b"FIELDS", b"1", b"f2"]),
+    ]
+  );
+}
+
+#[test]
+fn projects_inline_list_bodies() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"list");
+  let value = inline_list_meta(9, &[b"a", b"b"]);
+  let mutation_li = [put(&key, &value)];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"list"]),
+      cmd(&[b"RPUSH", b"list", b"a", b"b"]),
+    ]
+  );
+}
+
+#[test]
+fn truncated_inline_headers_are_corrupt() {
+  for kind in [
+    ValkeyType::Hash,
+    ValkeyType::List,
+    ValkeyType::Set,
+    ValkeyType::ZSet,
+  ] {
+    let mut encoder = encoder();
+    let key = meta_key(tenant(), db(), b"broken");
+    let value = inline_body_meta(kind, 7, vec![0]);
+    let result = encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&key, &value)]));
+    assert!(matches!(result, Err(Error::Corrupt)), "kind {kind:?}");
+  }
+}
+
+#[test]
+fn projects_infinite_and_negative_zero_scores() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"zset");
+  let value = inline_zset_meta(
+    12,
+    &[
+      (b"pos", f64::INFINITY),
+      (b"neg", f64::NEG_INFINITY),
+      (b"zero", -0.0),
+    ],
+  );
+  let mutation_li = [put(&key, &value)];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"zset"]),
+      cmd(&[
+        b"ZADD", b"zset", b"inf", b"pos", b"-inf", b"neg", b"0", b"zero"
+      ]),
+    ]
+  );
+}
+
+#[test]
+fn projects_external_infinite_scores() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"zset");
+  let value = external_meta(ValkeyType::ZSet, 8);
+  let member = zset_data_key(tenant(), db(), 8, b"m");
+  let score = f64::NEG_INFINITY.to_le_bytes();
+  let mutation_li = [put(&key, &value), put(&member, &score)];
+  let frame = encoder
+    .encode_batch(&batch(EngineKind::Valkey, &mutation_li))
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    decode_command_li(&frame.bytes),
+    vec![
+      cmd(&[b"SELECT", b"2"]),
+      cmd(&[b"DEL", b"zset"]),
+      cmd(&[b"ZADD", b"zset", b"-inf", b"m"]),
+    ]
+  );
+}
+
+#[test]
+fn rejects_nan_scores() {
+  let mut encoder = encoder();
+  let key = meta_key(tenant(), db(), b"zset");
+  let value = inline_zset_meta(12, &[(b"m", f64::NAN)]);
+  let result = encoder.encode_batch(&batch(EngineKind::Valkey, &[put(&key, &value)]));
+  assert!(matches!(
+    result,
+    Err(Error::Protocol("NaN sorted-set score"))
+  ));
 }
 
 #[test]

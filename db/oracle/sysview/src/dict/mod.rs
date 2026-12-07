@@ -11,7 +11,7 @@ mod obj;
 mod rel;
 mod row;
 
-use anydb_base::{DatabaseId, SchemaId};
+use anydb_base::{DatabaseId, SchemaId, TenantId};
 pub use fixed::{ORACLE_BANNER, ORACLE_BANNER_FULL, ORACLE_VERSION};
 pub use meta::{
   DictDatabase, DictObject, DictObjectKind, DictSequence, DictSession, DictSourceLine, DictSynonym,
@@ -24,6 +24,15 @@ use crate::{
   Error, Result, view,
   view::{DictKind, FixedKind, ResolvedView, ViewFamily},
 };
+
+/// Owner of the synthesized `DUAL` system table.
+pub(crate) const DUAL_OWNER: &str = "SYS";
+
+/// Name of the synthesized one-row system table.
+pub(crate) const DUAL_NAME: &str = "DUAL";
+
+/// Object identifier of `DUAL` in `*_OBJECTS`.
+pub(crate) const DUAL_OBJECT_ID: u64 = 1;
 
 /// Shared catalog snapshot backing every synthesized dictionary view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,13 +83,28 @@ impl DictCatalog {
     self.usage_li.push(usage);
   }
 
-  /// Looks up a canonical user name.
+  /// Looks up a canonical user name inside one tenant database.
+  ///
+  /// A schema identifier is only unique inside its owning tenant and database,
+  /// so both are part of the lookup key. Matching on the schema alone would
+  /// leak another tenant's user name.
   #[must_use]
-  pub fn user_name(&self, schema_id: SchemaId) -> Option<&str> {
+  pub fn user_name(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> Option<&str> {
     self
       .user_li
       .iter()
-      .find(|user| user.schema_id == schema_id)
+      .find(|user| {
+        user.tenant_id == tenant_id
+          && user
+            .db_id
+            .is_none_or(|user_db_id: DatabaseId| user_db_id == db_id)
+          && user.schema_id == schema_id
+      })
       .map(|user| user.name.as_str())
   }
 
@@ -89,7 +113,8 @@ impl DictCatalog {
   /// # Errors
   ///
   /// Returns [`Error::UnknownView`] for an unknown name and
-  /// [`Error::DbaRequired`] when a `DBA_*` view is read without the privilege.
+  /// [`Error::DbaRequired`] when a `DBA_*` view, `V$SESSION`, `V$DATABASE` or
+  /// the metering view is read without the privilege.
   pub fn view_row_li<'a>(&'a self, name: &str, session: &DictSession) -> Result<DictRowList<'a>> {
     match view::resolve_view(name)? {
       ResolvedView::Prefixed { family, kind } => {
@@ -99,7 +124,11 @@ impl DictCatalog {
         Ok(self.prefixed_row_li(kind, family, session))
       }
       ResolvedView::Fixed(kind) => {
-        if kind == FixedKind::AnyDbUsage && !session.is_dba {
+        let privileged = matches!(
+          kind,
+          FixedKind::VSession | FixedKind::VDatabase | FixedKind::AnyDbUsage
+        );
+        if privileged && !session.is_dba {
           return Err(Error::DbaRequired(name.to_owned()));
         }
         Ok(self.fixed_row_li(kind, session))
@@ -138,18 +167,26 @@ impl DictCatalog {
     match kind {
       FixedKind::NlsDatabaseParameter => fixed::nls_database_row_li(),
       FixedKind::NlsSessionParameter => fixed::nls_session_row_li(),
-      FixedKind::VVersion => fixed::v_version_row_li(),
+      FixedKind::VVersion => fixed::v_version_row_li(session),
       FixedKind::VSession => fixed::v_session_row_li(session),
-      FixedKind::VInstance => fixed::v_instance_row_li(),
+      FixedKind::VInstance => fixed::v_instance_row_li(session),
       FixedKind::VDatabase => fixed::v_database_row_li(self, session),
       FixedKind::AnyDbUsage => fixed::anydb_usage_row_li(self, session),
     }
   }
 
-  /// Canonical owner name, or an empty string when the schema is unknown.
+  /// Canonical owner name inside the caller's tenant database, or an empty
+  /// string when the schema is unknown.
   #[must_use]
-  pub(crate) fn owner_name(&self, schema_id: SchemaId) -> &str {
-    self.user_name(schema_id).unwrap_or_default()
+  pub(crate) fn owner_name(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+  ) -> &str {
+    self
+      .user_name(tenant_id, db_id, schema_id)
+      .unwrap_or_default()
   }
 
   /// Whether one table passes the tenant, database and family filters.

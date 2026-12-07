@@ -8,7 +8,7 @@
 
 use anydb_sql_vm::{DeclareStmt, RoutineExpr, RoutinePlace, RoutineStmt};
 
-use super::Compiler;
+use super::{Compiler, Token};
 use crate::{
   Error, Result,
   lex::{TokenKind, decode_quoted},
@@ -155,7 +155,7 @@ impl Compiler<'_> {
 
   fn substitute_bind(
     &mut self,
-    token: super::Token<'_>,
+    token: Token<'_>,
     out: &mut String,
     arg_li: &mut Vec<RoutineExpr>,
   ) -> Result<bool> {

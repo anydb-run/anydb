@@ -16,6 +16,8 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       },
       using_filter: None,
       check: None,
+      skip_unchanged_update: false,
+      allow_repeat_update: false,
     };
     let returning = ReturningSpec {
       item_li: vec![
@@ -84,6 +86,8 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
       },
       using_filter: None,
       check: None,
+      skip_unchanged_update: false,
+      allow_repeat_update: false,
     };
     let mut exec = PhysExec::Insert(
       InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?
@@ -124,6 +128,8 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
       action: ConflictActionSpec::Nothing,
       using_filter: None,
       check: None,
+      skip_unchanged_update: false,
+      allow_repeat_update: false,
     };
     let exec = InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?
       .with_conflict(conflict)

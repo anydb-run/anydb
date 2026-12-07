@@ -33,9 +33,10 @@ pub use compiler::MAX_PARSE_DEPTH;
 pub use error::{Error, Result};
 pub use lex::{MAX_INPUT_BYTES, MAX_TOKEN_CNT};
 pub use marker::{
-  BULK_COLLECT_HEAD, BULK_FETCH_HEAD, COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET,
-  EXPR_MARKER, FUNC_HEAD, LIKE_HEAD, RECORD_GET_HEAD, RECORD_SET_HEAD, bulk_collect_marker,
-  bulk_fetch_marker, func_marker, like_marker, record_get_marker, record_set_marker,
+  BULK_COLLECT_HEAD, BULK_FETCH_HEAD, COLLECTION_APPEND, COLLECTION_COUNT, COLLECTION_GET,
+  COLLECTION_SET, EXPR_MARKER, FUNC_HEAD, LIKE_HEAD, RECORD_GET_HEAD, RECORD_SET_HEAD,
+  bulk_collect_marker, bulk_fetch_marker, func_marker, like_marker, record_get_marker,
+  record_set_marker,
 };
 pub use package::{PackageBody, PackageRuntime, PackageSpec, PackageVar, RoutineSig};
 pub use plsql::{

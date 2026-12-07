@@ -23,6 +23,8 @@ pub(crate) enum TokenKind {
   Quoted,
   /// Single-quoted literal whose body still carries doubled quotes.
   Str,
+  /// Alternative-quoted literal whose body is already literal text.
+  QStr,
   /// Numeric literal.
   Number,
   /// Punctuation or operator.
@@ -72,34 +74,56 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>> {
     }
     if byte == b'\'' {
       let (text, end) = scan_quoted(src, i, b'\'', "unterminated string literal")?;
-      token_li.push(Token {
-        kind: TokenKind::Str,
-        text,
-        pos: i,
-        end,
-      });
+      push_token(
+        &mut token_li,
+        Token {
+          kind: TokenKind::Str,
+          text,
+          pos: i,
+          end,
+        },
+      )?;
       i = end;
       continue;
     }
     if byte == b'"' {
       let (text, end) = scan_quoted(src, i, b'"', "unterminated quoted identifier")?;
-      token_li.push(Token {
-        kind: TokenKind::Quoted,
-        text,
-        pos: i,
-        end,
-      });
+      push_token(
+        &mut token_li,
+        Token {
+          kind: TokenKind::Quoted,
+          text,
+          pos: i,
+          end,
+        },
+      )?;
+      i = end;
+      continue;
+    }
+    if let Some((text, end)) = scan_alt_quoted(src, i)? {
+      push_token(
+        &mut token_li,
+        Token {
+          kind: TokenKind::QStr,
+          text,
+          pos: i,
+          end,
+        },
+      )?;
       i = end;
       continue;
     }
     if byte.is_ascii_digit() || (byte == b'.' && starts_number(src, i)) {
       let end = number_end(src, i);
-      token_li.push(Token {
-        kind: TokenKind::Number,
-        text: &src[i..end],
-        pos: i,
-        end,
-      });
+      push_token(
+        &mut token_li,
+        Token {
+          kind: TokenKind::Number,
+          text: &src[i..end],
+          pos: i,
+          end,
+        },
+      )?;
       i = end;
       continue;
     }
@@ -107,26 +131,29 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>> {
       && is_word_start(ch)
     {
       let end = word_end(src, i);
-      token_li.push(Token {
-        kind: TokenKind::Word,
-        text: &src[i..end],
-        pos: i,
-        end,
-      });
+      push_token(
+        &mut token_li,
+        Token {
+          kind: TokenKind::Word,
+          text: &src[i..end],
+          pos: i,
+          end,
+        },
+      )?;
       i = end;
       continue;
     }
     let (symbol, size) = scan_symbol(src, i)?;
-    token_li.push(Token {
-      kind: TokenKind::Symbol,
-      text: symbol,
-      pos: i,
-      end: i + size,
-    });
+    push_token(
+      &mut token_li,
+      Token {
+        kind: TokenKind::Symbol,
+        text: symbol,
+        pos: i,
+        end: i + size,
+      },
+    )?;
     i += size;
-  }
-  if token_li.len() >= MAX_TOKEN_CNT {
-    return Err(Error::Limit { kind: "token" });
   }
   token_li.push(Token {
     kind: TokenKind::Eof,
@@ -135,6 +162,15 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>> {
     end: len,
   });
   Ok(token_li)
+}
+
+/// Appends one scanned token, reserving the final slot for `Eof`.
+fn push_token<'a>(token_li: &mut Vec<Token<'a>>, token: Token<'a>) -> Result<()> {
+  if token_li.len().saturating_add(1) >= MAX_TOKEN_CNT {
+    return Err(Error::Limit { kind: "token" });
+  }
+  token_li.push(token);
+  Ok(())
 }
 
 /// Collapses a doubled quote inside a quoted body.
@@ -189,6 +225,69 @@ fn scan_quoted<'a>(
     offset: quote,
     message: message.to_owned(),
   })
+}
+
+/// Scans one Oracle alternative-quoted literal such as `q'[...]'`.
+///
+/// The content is returned verbatim: quote doubling rules do not apply inside
+/// an alternative quote. Both the plain `q` prefix and the national `nq` prefix
+/// are accepted, and delimiters are matched on UTF-8 character boundaries.
+fn scan_alt_quoted(src: &str, start: usize) -> Result<Option<(&str, usize)>> {
+  let Some(open) = alt_quote_open(src, start) else {
+    return Ok(None);
+  };
+  let Some(open_ch) = src.get(open..).and_then(|rest| rest.chars().next()) else {
+    return Err(Error::Parse {
+      offset: start,
+      message: String::from("unterminated alternative quote"),
+    });
+  };
+  let close_ch = matching_delimiter(open_ch);
+  let content = open + open_ch.len_utf8();
+  let mut i = content;
+  while i < src.len() {
+    let Some(ch) = src.get(i..).and_then(|rest| rest.chars().next()) else {
+      break;
+    };
+    let after = i + ch.len_utf8();
+    if ch == close_ch && src.as_bytes().get(after) == Some(&b'\'') {
+      return Ok(Some((&src[content..i], after + 1)));
+    }
+    i = after;
+  }
+  Err(Error::Parse {
+    offset: start,
+    message: String::from("unterminated alternative quote"),
+  })
+}
+
+/// Byte offset one past the opening quote of `q'...` or `nq'...`.
+fn alt_quote_open(src: &str, start: usize) -> Option<usize> {
+  let byte_li = src.as_bytes();
+  let first = *byte_li.get(start)?;
+  let quote = if first == b'q' || first == b'Q' {
+    start + 1
+  } else if (first == b'n' || first == b'N')
+    && matches!(byte_li.get(start + 1), Some(&b'q') | Some(&b'Q'))
+  {
+    start + 2
+  } else {
+    return None;
+  };
+  if byte_li.get(quote) != Some(&b'\'') {
+    return None;
+  }
+  Some(quote + 1)
+}
+
+fn matching_delimiter(open: char) -> char {
+  match open {
+    '[' => ']',
+    '(' => ')',
+    '{' => '}',
+    '<' => '>',
+    other => other,
+  }
 }
 
 fn starts_number(src: &str, start: usize) -> bool {

@@ -42,13 +42,16 @@ fn all_view_follows_schema_grant() {
     .expect("ALL_TABLES");
   assert_eq!(
     text_column(&app_li, "TABLE_NAME"),
-    vec!["DEPT", "EMP", "JOB_HISTORY"]
+    vec!["DEPT", "DUAL", "EMP", "JOB_HISTORY"]
   );
 
   let hr_li = cat
     .view_row_li("ALL_TABLES", &session_hr())
     .expect("ALL_TABLES");
-  assert_eq!(text_column(&hr_li, "TABLE_NAME"), vec!["JOB_HISTORY"]);
+  assert_eq!(
+    text_column(&hr_li, "TABLE_NAME"),
+    vec!["DUAL", "JOB_HISTORY"]
+  );
 
   let view_li = cat
     .view_row_li("ALL_VIEWS", &session_app())
@@ -60,6 +63,12 @@ fn all_view_follows_schema_grant() {
 fn dba_view_requires_the_privilege() {
   let cat = catalog();
   for view in ["DBA_TABLES", "DBA_OBJECTS", "DBA_USERS"] {
+    assert!(matches!(
+      cat.view_row_li(view, &session_app()),
+      Err(Error::DbaRequired(name)) if name == view
+    ));
+  }
+  for view in ["V$SESSION", "V$DATABASE"] {
     assert!(matches!(
       cat.view_row_li(view, &session_app()),
       Err(Error::DbaRequired(name)) if name == view
@@ -79,7 +88,7 @@ fn dba_view_never_crosses_the_tenant_boundary() {
     .expect("DBA_TABLES");
   assert_eq!(
     text_column(&dba_li, "TABLE_NAME"),
-    vec!["DEPT", "EMP", "JOB_HISTORY"]
+    vec!["DEPT", "DUAL", "EMP", "JOB_HISTORY"]
   );
 
   let object_li = cat
@@ -92,7 +101,10 @@ fn dba_view_never_crosses_the_tenant_boundary() {
   let secret_li = cat
     .view_row_li("DBA_TABLES", &session_secret())
     .expect("DBA_TABLES");
-  assert_eq!(text_column(&secret_li, "TABLE_NAME"), vec!["HIDDEN"]);
+  assert_eq!(
+    text_column(&secret_li, "TABLE_NAME"),
+    vec!["DUAL", "HIDDEN"]
+  );
 }
 
 #[test]
@@ -122,6 +134,8 @@ fn user_view_scopes_the_user_itself() {
     .view_row_li("USER_USERS", &session_app())
     .expect("USER_USERS");
   assert_eq!(text_column(&user_li, "USERNAME"), vec!["APP"]);
+  assert_eq!(user_li[0].text_value("ACCOUNT_STATUS"), Some("OPEN"));
+  assert!(user_li[0].value("PROFILE").is_none());
 
   let all_li = cat
     .view_row_li("ALL_USERS", &session_app())
@@ -130,6 +144,15 @@ fn user_view_scopes_the_user_itself() {
     text_column(&all_li, "USERNAME"),
     vec!["APP", "HR", "REPORT"]
   );
+  for private in [
+    "ACCOUNT_STATUS",
+    "DEFAULT_TABLESPACE",
+    "TEMPORARY_TABLESPACE",
+    "PROFILE",
+    "PASSWORD_VERSIONS",
+  ] {
+    assert!(all_li[0].value(private).is_none(), "{private} leaked");
+  }
 
   let dba_li = cat
     .view_row_li("DBA_USERS", &session_app_dba())
@@ -138,6 +161,7 @@ fn user_view_scopes_the_user_itself() {
     text_column(&dba_li, "USERNAME"),
     vec!["APP", "HR", "REPORT"]
   );
+  assert_eq!(dba_li[0].text_value("PROFILE"), Some("DEFAULT"));
 }
 
 #[test]

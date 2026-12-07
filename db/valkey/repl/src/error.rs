@@ -33,6 +33,9 @@ pub enum Error {
   /// A replication command cannot be parsed.
   #[error("invalid replication protocol input: {0}")]
   Protocol(&'static str),
+  /// An inline container body is truncated or internally inconsistent.
+  #[error("corrupt valkey replication payload")]
+  Corrupt,
   /// A replication request belongs to another tenant or database.
   #[error("replication scope does not match this keyspace")]
   Scope,

@@ -1,8 +1,9 @@
 use anydb_base::Tso;
 use anydb_valkey_repl::{
-  Crc64, Error, HashField, RDB_OPCODE_EOF, RdbCfg, RdbStreamer, RdbVersion, RdbWriter,
-  SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer, StreamGroup,
-  StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64, encode_snapshot,
+  Crc64, Error, HashField, RDB_OPCODE_EOF, RDB_TYPE_HASH_2, RdbCfg, RdbStreamer, RdbVersion,
+  RdbWriter, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer,
+  StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64,
+  encode_snapshot,
 };
 use hio_sync::AbortSource;
 
@@ -178,7 +179,8 @@ fn parse_body(reader: &mut Reader<'_>, value_type: u8) -> Body {
             let field = reader.string();
             let value = reader.string();
             let expire = reader.le_u64();
-            (field, value, (expire > 0).then_some(expire))
+            // Valkey 9 writes -1 (u64::MAX) for a persistent field deadline.
+            (field, value, (expire != u64::MAX).then_some(expire))
           })
           .collect(),
       )
@@ -372,6 +374,43 @@ fn rdb_v11_frames_all_container_types_with_crc64() {
       group_cnt: 1,
       consumer_cnt: 1,
     }
+  );
+}
+
+#[test]
+fn rdb_v11_marks_persistent_hash_fields_with_the_expiry_none_sentinel() {
+  let entry_li = vec![SnapshotEntry {
+    db_id: 0,
+    key: b"hash".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::Hash(vec![
+      HashField {
+        field: b"f1".to_vec(),
+        value: b"v1".to_vec(),
+        expire_at_ms: None,
+      },
+      HashField {
+        field: b"f2".to_vec(),
+        value: b"v2".to_vec(),
+        expire_at_ms: Some(1_700_000_000_123),
+      },
+    ]),
+  }];
+  let raw = encode_snapshot(&entry_li, RdbVersion::V11, 1, 0).unwrap();
+  let parsed = parse(&raw);
+  assert_eq!(parsed.entry_li[0].3, RDB_TYPE_HASH_2);
+  assert_eq!(
+    parsed.entry_li[0].4,
+    Body::Hash(vec![
+      (b"f1".to_vec(), b"v1".to_vec(), None),
+      (b"f2".to_vec(), b"v2".to_vec(), Some(1_700_000_000_123)),
+    ])
+  );
+  assert!(
+    raw
+      .windows(8)
+      .any(|window| window == u64::MAX.to_le_bytes()),
+    "a persistent field must be encoded as -1, not epoch zero"
   );
 }
 

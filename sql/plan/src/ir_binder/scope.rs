@@ -336,6 +336,20 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       });
       slot = slot.saturating_add(1);
     }
+    // Hidden row-identifier columns are addressable for data-modification
+    // statements but never appear in `*` expansion.
+    for col in hidden_pk_col_li::<D>(table) {
+      scope.col_li.push(ScopeCol {
+        name: fold_name::<D>(col.name.as_str()),
+        alias: alias.clone(),
+        slot,
+        sql_type: col.pg_type,
+        nullable: false,
+        hidden: false,
+        star_hidden: true,
+      });
+      slot = slot.saturating_add(1);
+    }
     // PostgreSQL implicit system columns are addressable but never part of
     // `*`; other dialects do not expose them. A virtual catalog that already
     // declares the same name keeps its own column.

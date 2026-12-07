@@ -21,12 +21,12 @@ use anydb_sql_ir::{IrStmt, TxnStmt};
 use anydb_store::SqlTxn;
 use hio::sync::Mutex;
 use hio_sync::AbortToken;
-pub(crate) use util::substitute_params;
+pub(crate) use util::{placeholder_pos_li, substitute_param_li};
 
 use crate::{
   engine::{Directory, MariaDbEngine, SqlErr},
   error::{Error, Result},
-  exec::util::datum_bytes,
+  exec::util::datum_raw,
   session::MariaDbSession,
 };
 
@@ -40,7 +40,7 @@ pub(crate) struct Outcome {
   /// Whether the statement produced a result set.
   pub has_row_set: bool,
   /// Affected row count of the statement.
-  pub affected_rows: u64,
+  pub affected_row_cnt: u64,
   /// First generated `AUTO_INCREMENT` value.
   pub last_insert_id: u64,
 }
@@ -107,13 +107,13 @@ pub(crate) async fn run(
         let (col_name_li, _, row_li) = select::materialize(&ctx, stmt).await?;
         let row_li = row_li
           .iter()
-          .map(|row| row.iter().map(datum_bytes).collect())
+          .map(|row| row.iter().map(datum_raw).collect())
           .collect();
         Outcome {
           col_name_li,
           row_li,
           has_row_set: true,
-          affected_rows: 0,
+          affected_row_cnt: 0,
           last_insert_id: 0,
         }
       };
@@ -141,7 +141,7 @@ pub(crate) async fn run(
       finish_autocommit(session, &txn, result.is_ok()).await?;
       let out = result?;
       Ok(Outcome {
-        affected_rows: out.affected_rows,
+        affected_row_cnt: out.affected_row_cnt,
         last_insert_id: out.last_insert_id,
         ..Outcome::default()
       })
@@ -167,7 +167,7 @@ pub(crate) async fn run(
       finish_autocommit(session, &txn, result.is_ok()).await?;
       let out = result?;
       Ok(Outcome {
-        affected_rows: out.affected_rows,
+        affected_row_cnt: out.affected_row_cnt,
         ..Outcome::default()
       })
     }
@@ -192,7 +192,7 @@ pub(crate) async fn run(
       finish_autocommit(session, &txn, result.is_ok()).await?;
       let out = result?;
       Ok(Outcome {
-        affected_rows: out.affected_rows,
+        affected_row_cnt: out.affected_row_cnt,
         ..Outcome::default()
       })
     }
@@ -208,13 +208,14 @@ pub(crate) async fn run(
 /// Switches the session database to an existing one.
 pub(crate) async fn use_database(session: &mut MariaDbSession, name: &str) -> Result<()> {
   let engine = session.engine()?.clone();
-  if engine.database(session.identity.tenant_id, name).is_none() {
+  let Some(db) = engine.database(session.identity.tenant_id, name) else {
     return Err(Error::from(SqlErr::new(
       1049,
       "42000",
       format!("Unknown database '{name}'"),
     )));
-  }
+  };
+  session.identity.db_id = db.db_id;
   session.set_database(name);
   Ok(())
 }
@@ -229,15 +230,20 @@ async fn prepare(
   }
   let engine = session.engine()?.clone();
   let budget = session.statement_budget(Instant::now());
-  let name = if session.database().is_empty() {
-    "test"
-  } else {
-    session.database()
-  };
+  let name = session.database().to_owned();
+  if name.is_empty() {
+    return Err(no_database_err());
+  }
   let db = engine
-    .ensure_database(session.identity.tenant_id, name, budget)
+    .ensure_database(session.identity.tenant_id, &name, budget)
     .await?;
+  session.identity.db_id = db.db_id;
   Ok((engine, db, budget))
+}
+
+/// Native `1046` failure of a statement that needs a selected database.
+fn no_database_err() -> Error {
+  Error::from(SqlErr::new(1046, "3D000", "No database selected"))
 }
 
 /// Returns the session transaction, starting an autocommit one when absent.
@@ -276,29 +282,33 @@ async fn run_txn(session: &mut MariaDbSession, stmt: &TxnStmt) -> Result<Outcome
 
 /// Commits and drops the active transaction.
 async fn commit_session(session: &mut MariaDbSession) -> Result<()> {
-  if let Some(txn) = session.txn.take() {
-    txn
-      .lock()
-      .await
-      .commit()
-      .await
-      .map_err(|err| Error::from(SqlErr::internal(format!("commit failed: {err}"))))?;
-  }
+  let Some(txn) = session.txn.take() else {
+    session.in_txn = false;
+    return Ok(());
+  };
   session.in_txn = false;
+  txn
+    .lock()
+    .await
+    .commit()
+    .await
+    .map_err(|err| Error::from(SqlErr::internal(format!("commit failed: {err}"))))?;
   Ok(())
 }
 
 /// Rolls back and drops the active transaction.
 async fn rollback_session(session: &mut MariaDbSession) -> Result<()> {
-  if let Some(txn) = session.txn.take() {
-    txn
-      .lock()
-      .await
-      .rollback()
-      .await
-      .map_err(|err| Error::from(SqlErr::internal(format!("rollback failed: {err}"))))?;
-  }
+  let Some(txn) = session.txn.take() else {
+    session.in_txn = false;
+    return Ok(());
+  };
   session.in_txn = false;
+  txn
+    .lock()
+    .await
+    .rollback()
+    .await
+    .map_err(|err| Error::from(SqlErr::internal(format!("rollback failed: {err}"))))?;
   Ok(())
 }
 
@@ -318,6 +328,18 @@ async fn finish_autocommit(
   success: bool,
 ) -> Result<()> {
   if session.in_txn {
+    return Ok(());
+  }
+  if !session.var.autocommit {
+    if success {
+      // `SET autocommit = 0` keeps the statement transaction open until an
+      // explicit `COMMIT`, `ROLLBACK` or an implicit-commit DDL statement.
+      session.txn = Some(Rc::clone(txn));
+      session.in_txn = true;
+    } else {
+      let _ = txn.lock().await.rollback().await;
+      session.txn = None;
+    }
     return Ok(());
   }
   if success {

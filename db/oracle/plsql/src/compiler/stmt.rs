@@ -5,10 +5,10 @@ use core::mem::swap;
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   AssignStmt, CompareOp, DeclareStmt, DiagField, ForStmt, GetDiagStmt, IfBranch, IfStmt, LoopStmt,
-  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, VarKind,
+  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, TruthValue, VarKind,
 };
 
-use super::{Bind, Compiler, sql_rowcount_name};
+use super::{Bind, Compiler, VarInfo, sql_rowcount_name};
 use crate::{Error, Result};
 
 /// Builds one block from declarations and statements.
@@ -143,20 +143,24 @@ impl Compiler<'_> {
   ) -> Result<()> {
     let label = self.expect_name()?;
     self.expect_symbol(">>")?;
+    if !self.at_any_word(&["LOOP", "WHILE", "FOR", "BEGIN", "DECLARE"]) {
+      return Err(self.syntax("a label must prefix a loop or block"));
+    }
+    self.pending_label = Some(label);
     let mut inner_body = Vec::new();
     let mut inner_decl = Vec::new();
-    self.compile_stmt(&mut inner_body, &mut inner_decl)?;
+    let result = self.compile_stmt(&mut inner_body, &mut inner_decl);
+    let leftover = self.pending_label.take();
+    result?;
     decl_li.extend(inner_decl);
-    let mut label = Some(label);
-    if let Some(last) = inner_body.last_mut()
-      && apply_label(last, &mut label)
-    {
-      body_li.extend(inner_body);
-      return Ok(());
+    match leftover {
+      Some(label) => {
+        let mut block = block_of(Vec::new(), inner_body);
+        block.label = Some(label.into());
+        body_li.push(RoutineStmt::Block(Box::new(block)));
+      }
+      None => body_li.extend(inner_body),
     }
-    let mut block = block_of(Vec::new(), inner_body);
-    block.label = label.map(Into::into);
-    body_li.push(RoutineStmt::Block(Box::new(block)));
     Ok(())
   }
 
@@ -291,6 +295,7 @@ impl Compiler<'_> {
     body_li: &mut Vec<RoutineStmt>,
     _decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<()> {
+    let label = self.pending_label.take();
     self.expect_word("LOOP")?;
     let body = self.compile_body_until(&["END"])?;
     self.expect_word("END")?;
@@ -300,7 +305,7 @@ impl Compiler<'_> {
     }
     self.expect_symbol(";")?;
     body_li.push(RoutineStmt::Loop(Box::new(LoopStmt {
-      label: None,
+      label: label.map(Into::into),
       body: Box::new(body),
     })));
     Ok(())
@@ -311,9 +316,10 @@ impl Compiler<'_> {
     body_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<()> {
+    let label = self.pending_label.take();
     self.expect_word("WHILE")?;
     let mut prelude_li = Vec::new();
-    let mut cond = self.parse_expr(&mut prelude_li, decl_li)?;
+    let cond = self.parse_expr(&mut prelude_li, decl_li)?;
     self.expect_word("LOOP")?;
     let user_body = self.compile_body_until(&["END"])?;
     self.expect_word("END")?;
@@ -323,10 +329,15 @@ impl Compiler<'_> {
     }
     self.expect_symbol(";")?;
     let mut inner_li = prelude_li;
-    cond = RoutineExpr::Not(Box::new(cond));
+    // `SQL NULL` is not `TRUE`, so an unknown predicate must exit the loop.
+    let exit = RoutineExpr::IsTruth {
+      expr: Box::new(cond),
+      expected: TruthValue::True,
+      negated: true,
+    };
     inner_li.push(RoutineStmt::If(Box::new(IfStmt {
       branch_li: vec![IfBranch {
-        condition: cond,
+        condition: exit,
         body: Box::new(block_of(
           Vec::new(),
           vec![RoutineStmt::Exit { label: None }],
@@ -337,7 +348,7 @@ impl Compiler<'_> {
     inner_li.extend(user_body.body_li);
     let inner_decl = user_body.decl_li;
     body_li.push(RoutineStmt::Loop(Box::new(LoopStmt {
-      label: None,
+      label: label.map(Into::into),
       body: Box::new(block_of(inner_decl, inner_li)),
     })));
     Ok(())
@@ -348,6 +359,7 @@ impl Compiler<'_> {
     body_li: &mut Vec<RoutineStmt>,
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<()> {
+    let label = self.pending_label.take();
     self.expect_word("FOR")?;
     let var = self.expect_name()?;
     self.expect_word("IN")?;
@@ -355,14 +367,14 @@ impl Compiler<'_> {
     if self.at_symbol("(") {
       self.bump();
       let cursor = self.render_for_select()?;
-      return self.compile_for_cursor(body_li, decl_li, &var, cursor);
+      return self.compile_for_cursor(body_li, decl_li, &var, cursor, label);
     }
     let cursor = self
       .peek_name()
       .and_then(|name| self.lookup_cursor(&name).cloned());
     if let Some(cursor) = cursor {
       self.bump();
-      return self.compile_for_cursor(body_li, decl_li, &var, cursor);
+      return self.compile_for_cursor(body_li, decl_li, &var, cursor, label);
     }
     let mut prelude_li = Vec::new();
     let mut from = self.parse_expr(&mut prelude_li, decl_li)?;
@@ -375,7 +387,7 @@ impl Compiler<'_> {
     };
     self.expect_word("LOOP")?;
     self.push_scope();
-    let info = super::VarInfo {
+    let info = VarInfo {
       vm_name: var.clone(),
       record_known: false,
       collection: false,
@@ -394,7 +406,7 @@ impl Compiler<'_> {
     }
     body_li.extend(prelude_li);
     body_li.push(RoutineStmt::For(Box::new(ForStmt {
-      label: None,
+      label: label.map(Into::into),
       var: var.into(),
       from,
       to,
@@ -477,28 +489,6 @@ impl Compiler<'_> {
       label: label.map(Into::into),
     });
     Ok(())
-  }
-}
-
-fn apply_label(stmt: &mut RoutineStmt, label: &mut Option<String>) -> bool {
-  match stmt {
-    RoutineStmt::Loop(loop_stmt) if loop_stmt.label.is_none() => {
-      loop_stmt.label = label.take().map(Into::into);
-      true
-    }
-    RoutineStmt::While(while_stmt) if while_stmt.label.is_none() => {
-      while_stmt.label = label.take().map(Into::into);
-      true
-    }
-    RoutineStmt::For(for_stmt) if for_stmt.label.is_none() => {
-      for_stmt.label = label.take().map(Into::into);
-      true
-    }
-    RoutineStmt::Block(block) if block.label.is_none() => {
-      block.label = label.take().map(Into::into);
-      true
-    }
-    _ => false,
   }
 }
 

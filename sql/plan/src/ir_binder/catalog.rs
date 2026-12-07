@@ -5,7 +5,7 @@ use super::*;
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
   pub(super) fn scan_table(&mut self, table: &TableSnapshot) -> Result<PlanId> {
     let col_start = self.plan.mark_col_ref();
-    for col in table.active_col_li() {
+    for col in table.active_col_li().chain(hidden_pk_col_li::<D>(table)) {
       self.plan.push_col_ref(col.col_id)?;
     }
     let col_li = self.plan.col_range_tail(col_start)?;
