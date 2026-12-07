@@ -15,11 +15,11 @@ use crate::{
 };
 
 /// Runs one replication subcommand.
-pub async fn run(
+pub async fn run<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (kind, matches) = subcommand(sub)?;
   match kind {
@@ -68,11 +68,11 @@ pub async fn run(
   }
 }
 
-async fn verify(
+async fn verify<W: Write>(
   matches: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let table_li = split_li(text_li(matches, "table"));
   if table_li.is_empty() {
@@ -118,12 +118,12 @@ struct VerifyCtx<'a> {
   chunk: u64,
 }
 
-async fn compare_pair(
+async fn compare_pair<W: Write>(
   source: &mut PgClient,
   replica: &mut PgClient,
   ctx: &VerifyCtx<'_>,
   cfg: &GlobalCfg,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let mut row_li = Vec::with_capacity(ctx.table_li.len());
   let mut failed = false;

@@ -12,11 +12,11 @@ use crate::{
 };
 
 /// Runs one usage subcommand.
-pub async fn run(
+pub async fn run<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (kind, matches) = subcommand(sub)?;
   let mut client = connect(cfg, target).await?;
@@ -25,12 +25,12 @@ pub async fn run(
   result
 }
 
-async fn usage_cmd(
+async fn usage_cmd<W: Write>(
   kind: &str,
   matches: &ArgMatches,
   cfg: &GlobalCfg,
   client: &mut PgClient,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let filter = tenant_filter(matches)?;
   let sql = match kind {

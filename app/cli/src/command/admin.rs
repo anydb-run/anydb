@@ -26,7 +26,7 @@ enum Plan {
 }
 
 impl Plan {
-  async fn run(self, client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write) -> Result<()> {
+  async fn run<W: Write>(self, client: &mut PgClient, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
     match self {
       Self::One(sql) => execute_and_write(client, cfg, &sql, out).await,
       Self::Many(sql_li) => execute_many_and_write(client, cfg, &sql_li, out).await,
@@ -36,11 +36,11 @@ impl Plan {
 }
 
 /// Runs one tenant subcommand.
-pub async fn run_tenant(
+pub async fn run_tenant<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
   let plan = tenant_plan(name, matches, cfg)?;
@@ -95,11 +95,11 @@ fn tenant_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan
 }
 
 /// Runs one database subcommand.
-pub async fn run_database(
+pub async fn run_database<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
   let plan = database_plan(name, matches)?;
@@ -140,11 +140,11 @@ fn database_plan(name: &str, matches: &ArgMatches) -> Result<Plan> {
 }
 
 /// Runs one role subcommand.
-pub async fn run_role(
+pub async fn run_role<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
   let plan = role_plan(name, matches)?;

@@ -20,7 +20,7 @@ pub mod shell;
 pub mod usage;
 
 /// Dispatches one parsed subcommand.
-pub async fn dispatch(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut dyn Write) -> Result<()> {
+pub async fn dispatch<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
   let Some((name, sub)) = matches.subcommand() else {
     return Err(Error::Invalid(String::from("missing subcommand")));
   };
@@ -45,22 +45,22 @@ pub(crate) async fn connect(cfg: &GlobalCfg, target: &Target) -> Result<PgClient
 }
 
 /// Runs one statement and writes the result in the configured layout.
-pub(crate) async fn query_and_write(
+pub(crate) async fn query_and_write<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
   sql: &str,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let set = client.query(sql).await?;
   write_set(out, cfg.format, &set)
 }
 
 /// Writes one statement completion tag.
-pub(crate) async fn execute_and_write(
+pub(crate) async fn execute_and_write<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
   sql: &str,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let tag = client.execute(sql).await?;
   let set = ResultSet {
@@ -71,11 +71,11 @@ pub(crate) async fn execute_and_write(
 }
 
 /// Runs several statements and writes the final completion tag.
-pub(crate) async fn execute_many_and_write(
+pub(crate) async fn execute_many_and_write<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
   sql_li: &[String],
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let tag = client.execute_many(sql_li).await?;
   let set = ResultSet {
@@ -86,7 +86,11 @@ pub(crate) async fn execute_many_and_write(
 }
 
 /// Writes a result set in the configured layout.
-pub(crate) fn write_set(out: &mut dyn Write, format: OutputFormat, set: &ResultSet) -> Result<()> {
+pub(crate) fn write_set<W: Write>(
+  out: &mut W,
+  format: OutputFormat,
+  set: &ResultSet,
+) -> Result<()> {
   write_result(out, set, format)
 }
 

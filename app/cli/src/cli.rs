@@ -166,7 +166,6 @@ fn global_arg_li() -> Vec<Arg> {
     text_arg("tenant", "TENANT", "Tenant selected for the session"),
     Arg::new("keyspace-prefix")
       .long("keyspace-prefix")
-      .alias("keyspace")
       .value_name("PREFIX")
       .global(true)
       .help("API v2 keyspace prefix shared by every engine"),

@@ -19,11 +19,11 @@ use crate::{
 const DEFAULT_LIMIT: u64 = 100;
 
 /// Runs one billing subcommand.
-pub async fn run(
+pub async fn run<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let (kind, matches) = subcommand(sub)?;
   let mut client = connect(cfg, target).await?;
@@ -32,12 +32,12 @@ pub async fn run(
   result
 }
 
-async fn billing_cmd(
+async fn billing_cmd<W: Write>(
   kind: &str,
   matches: &ArgMatches,
   cfg: &GlobalCfg,
   client: &mut PgClient,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   match kind {
     "current" => {
@@ -67,11 +67,11 @@ async fn billing_cmd(
   }
 }
 
-async fn export(
+async fn export<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
   matches: &ArgMatches,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let kind = text(matches, "kind").unwrap_or_else(|| String::from("current"));
   let sql = match kind.as_str() {

@@ -18,11 +18,11 @@ const PROMPT: &str = "anydb=> ";
 const CONTINUATION: &str = "anydb-> ";
 
 /// Runs the shell subcommand.
-pub async fn run(
+pub async fn run<W: Write>(
   matches: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
-  out: &mut dyn Write,
+  out: &mut W,
 ) -> Result<()> {
   let mut client = connect(cfg, target).await?;
   let command_li = text_li(matches, "command");
@@ -44,7 +44,7 @@ pub async fn run(
   result
 }
 
-async fn interactive(client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write) -> Result<()> {
+async fn interactive<W: Write>(client: &mut PgClient, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
   let stdin = io::stdin();
   let mut line = String::new();
   let mut pending = String::new();
@@ -85,10 +85,10 @@ async fn interactive(client: &mut PgClient, cfg: &GlobalCfg, out: &mut dyn Write
 }
 
 /// Runs every statement left in `pending`, used when stdin reaches EOF.
-async fn run_pending(
+async fn run_pending<W: Write>(
   client: &mut PgClient,
   cfg: &GlobalCfg,
-  out: &mut dyn Write,
+  out: &mut W,
   pending: &str,
 ) -> Result<()> {
   if pending.trim().is_empty() {

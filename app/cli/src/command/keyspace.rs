@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Runs one keyspace subcommand.
-pub async fn run(sub: &ArgMatches, cfg: &GlobalCfg, out: &mut dyn Write) -> Result<()> {
+pub async fn run<W: Write>(sub: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
   match name {
     "list" => {

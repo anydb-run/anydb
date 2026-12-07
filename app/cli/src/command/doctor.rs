@@ -49,7 +49,7 @@ impl Check {
 }
 
 /// Runs the doctor subcommand.
-pub async fn run(cfg: &GlobalCfg, target: &Target, out: &mut dyn Write) -> Result<()> {
+pub async fn run<W: Write>(cfg: &GlobalCfg, target: &Target, out: &mut W) -> Result<()> {
   // Independent PD and PostgreSQL probes run concurrently; a dropped PD
   // packet no longer stalls the whole diagnosis for minutes.
   let (pd_group, store_pg) = hio::join(
@@ -109,7 +109,6 @@ async fn keyspace_report(cfg: &GlobalCfg) -> Check {
     }
   };
   let mut check = Check::default();
-  let mut missing_cnt = 0_usize;
   for (slot, name) in [
     ("sys", layout.sys_name()),
     ("pg", layout.engine_name(EngineKind::Pg)),
@@ -130,33 +129,17 @@ async fn keyspace_report(cfg: &GlobalCfg) -> Check {
         }
       }
       Ok(None) => {
-        missing_cnt += 1;
-        check = check.row(&format!("keyspace {slot}"), "missing", &name);
+        check = check
+          .row(&format!("keyspace {slot}"), "missing", &name)
+          .fail(Error::UnhealthyCluster(format!(
+            "keyspace `{name}` is missing"
+          )));
       }
       Err(error) => {
         check = check
           .row(&format!("keyspace {slot}"), "error", &error.to_string())
           .fail(error);
       }
-    }
-  }
-  if missing_cnt == 2 {
-    // Accept a deployment that still uses the bare pre-split keyspace.
-    match ks::load(&cfg.pd, &cfg.keyspace_prefix).await {
-      Ok(Some(info)) => {
-        check = check.row(
-          "keyspace legacy",
-          if info.is_enabled() { "ok" } else { "error" },
-          &format!("{} id={} state={}", info.name, info.id, info.state),
-        );
-      }
-      Ok(None) => {
-        check = check.fail(Error::UnhealthyCluster(format!(
-          "keyspace layout `{}` is missing",
-          layout.prefix()
-        )));
-      }
-      Err(error) => check = check.fail(error),
     }
   }
   check

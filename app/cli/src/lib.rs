@@ -21,7 +21,7 @@ pub mod sql;
 pub mod wire;
 
 /// Loads the configuration, resolves every global value and runs one command.
-pub async fn run(matches: &ArgMatches, out: &mut dyn Write) -> Result<()> {
+pub async fn run<W: Write>(matches: &ArgMatches, out: &mut W) -> Result<()> {
   let path = matches.get_one::<String>("config").map(PathBuf::from);
   let file = cli::load_file_cfg(path.as_deref())?;
   let cfg = cli::build_cfg(matches, file)?;

@@ -20,6 +20,8 @@ const VERSION_BODY: &str = r#"{"version":"8.5.0"}"#;
 /// A healthy keyspace reply.
 const KEYSPACE_BODY: &str =
   r#"{"keyspace":{"id":1,"name":"anydb","state":"ENABLED","created_at":0,"state_changed_at":0}}"#;
+/// Marker that makes the fake PD answer every keyspace lookup with 404.
+const KEYSPACE_MISSING: &str = "__missing__";
 /// A healthy region count reply.
 const REGION_BODY: &str = r#"{"count":5}"#;
 
@@ -61,9 +63,13 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<String> {
   String::from_utf8(acc).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-async fn reply(stream: &mut TcpStream, body: &str) -> io::Result<()> {
+async fn reply(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+  let reason = match status {
+    404 => "Not Found",
+    _ => "OK",
+  };
   let head = format!(
-    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
     body.len()
   );
   let mut raw = head.into_bytes();
@@ -78,18 +84,22 @@ async fn pd_server(listener: TcpListener, reply_body: PdReply) -> io::Result<()>
     let (mut stream, _peer) = listener.accept().await?;
     let request = read_request(&mut stream).await?;
     let path = request.split(' ').nth(1).unwrap_or_default();
-    let body = if path.starts_with("/pd/api/v1/version") {
-      reply_body.version
+    let (status, body) = if path.starts_with("/pd/api/v1/version") {
+      (200, reply_body.version)
     } else if path.starts_with("/pd/api/v2/keyspaces") {
-      reply_body.keyspace
+      if reply_body.keyspace == KEYSPACE_MISSING {
+        (404, "")
+      } else {
+        (200, reply_body.keyspace)
+      }
     } else if path.starts_with("/pd/api/v1/regions") {
-      reply_body.region
+      (200, reply_body.region)
     } else if path.starts_with("/pd/api/v1/stores") {
-      reply_body.stores
+      (200, reply_body.stores)
     } else {
-      ""
+      (200, "")
     };
-    reply(&mut stream, body).await?;
+    reply(&mut stream, status, body).await?;
   }
   Ok(())
 }
@@ -136,6 +146,20 @@ async fn run_doctor(reply_body: PdReply, sslmode: &str) -> io::Result<(String, S
     Ok(()) => Ok((String::new(), text)),
     Err(error) => Ok((error.to_string(), text)),
   }
+}
+
+#[hio::test]
+async fn missing_keyspace_fails_the_doctor() -> io::Result<()> {
+  let reply_body = PdReply {
+    version: VERSION_BODY,
+    keyspace: KEYSPACE_MISSING,
+    region: REGION_BODY,
+    stores: r#"{"stores":[]}"#,
+  };
+  let (error, text) = run_doctor(reply_body, "disable").await?;
+  assert!(error.contains("is missing"), "{error}");
+  assert!(text.contains("missing"), "unexpected output: {text}");
+  Ok(())
 }
 
 #[hio::test]
