@@ -718,7 +718,7 @@ fn handler(arg_li: &[OwnedDatum], alt: bool, name: &str) -> Result<OwnedDatum> {
   } else {
     &code_pair.primary
   };
-  Ok(OwnedDatum::Text(code.string().into()))
+  Ok(OwnedDatum::Text(code.as_str().into()))
 }
 
 pub fn fn_dmetaphone(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {

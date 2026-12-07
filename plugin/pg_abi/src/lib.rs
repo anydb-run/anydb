@@ -235,7 +235,10 @@ impl PgAbiHost {
   /// Synchronizes any `DefineCustom*Variable` GUCs from loaded C modules into `registry`, returning
   /// `true` if `name` matched an ABI-managed GUC when updating via SQL `SET`.
   pub fn update_guc(&self, name: &str, value: &str, registry: &mut PluginRegistry) -> bool {
-    let updated = set_abi_guc(name, value);
+    let updated = match set_abi_guc(name, value) {
+      Ok(updated) => updated,
+      Err(err) => err.raise(),
+    };
     if updated {
       sync_guc_to_registry(registry);
     }
@@ -509,13 +512,13 @@ impl PgAbiHost {
       registry.register_type(ty.clone());
     }
 
-    let mut new_funcs = Vec::new();
-    let mut new_sigs = Vec::new();
+    let mut new_func_li = Vec::new();
+    let mut new_sig_li = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for f in registry.all_func_li() {
       if !before_set.contains(&f.name) && seen.insert(f.name.clone()) {
-        new_funcs.push(f.name.clone());
-        new_sigs.push(FuncSig {
+        new_func_li.push(f.name.clone());
+        new_sig_li.push(FuncSig {
           name: f.name,
           arg_ty_li: f.arg_ty_li,
           variadic: f.variadic,
@@ -532,8 +535,8 @@ impl PgAbiHost {
       relocatable: prepared.relocatable,
       comment: prepared.comment,
       from_native_abi: true,
-      func_name_li: new_funcs,
-      func_sig_li: new_sigs,
+      func_name_li: new_func_li,
+      func_sig_li: new_sig_li,
       type_name_li,
       op_def_li: Vec::new(),
       guc_name_li: Vec::new(),

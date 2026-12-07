@@ -71,18 +71,28 @@ fn strip_accent(input: &str) -> Cow<'_, str> {
   out.map_or(Cow::Borrowed(input), Cow::Owned)
 }
 
+/// Clones the input text datum when the source already owns it.
+fn text_datum(input: &OwnedDatum, text: &str) -> OwnedDatum {
+  match input {
+    OwnedDatum::Text(value) => OwnedDatum::Text(value.clone()),
+    _ => OwnedDatum::Text(text.into()),
+  }
+}
+
+/// Applies accent stripping while borrowing the original datum when possible.
+fn strip_accent_datum(input: &OwnedDatum) -> Result<OwnedDatum> {
+  let text = datum_str(input)?;
+  match strip_accent(text) {
+    Cow::Borrowed(_) => Ok(text_datum(input, text)),
+    Cow::Owned(value) => Ok(OwnedDatum::Text(value.into())),
+  }
+}
+
 fn fn_unaccent(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("unaccent", arg_li.len()));
   };
-  let text = datum_str(input)?;
-  match strip_accent(text) {
-    Cow::Borrowed(_) => match input {
-      OwnedDatum::Text(value) => Ok(OwnedDatum::Text(value.clone())),
-      _ => Ok(OwnedDatum::Text(text.into())),
-    },
-    Cow::Owned(value) => Ok(OwnedDatum::Text(value.into())),
-  }
+  strip_accent_datum(input)
 }
 
 fn fn_unaccent_dict(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -102,12 +112,5 @@ fn fn_unaccent_dict(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result
       format!("text search dictionary \"{name}\" does not exist"),
     ));
   }
-  let text = datum_str(input)?;
-  if text.is_ascii() {
-    return match input {
-      OwnedDatum::Text(value) => Ok(OwnedDatum::Text(value.clone())),
-      _ => Ok(OwnedDatum::Text(text.into())),
-    };
-  }
-  Ok(OwnedDatum::Text(strip_accent(text).into_owned().into()))
+  strip_accent_datum(input)
 }

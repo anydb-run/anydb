@@ -81,6 +81,29 @@ pub struct PgReturnSetInfo {
   pub set_desc: *mut PgTupleDesc,
 }
 
+/// Runs [`srf_cleanup`] exactly once when the driver scope exits.
+struct SrfCleanupGuard {
+  flinfo: *mut FmgrInfo,
+  rsinfo: *mut PgReturnSetInfo,
+}
+
+impl SrfCleanupGuard {
+  /// Captures the stack locals owned for the rest of the driver scope.
+  fn new(flinfo: &mut FmgrInfo, rsinfo: &mut PgReturnSetInfo) -> Self {
+    Self {
+      flinfo: from_mut(flinfo),
+      rsinfo: from_mut(rsinfo),
+    }
+  }
+}
+
+impl Drop for SrfCleanupGuard {
+  fn drop(&mut self) {
+    // SAFETY: Both pointers target stack locals that outlive this guard.
+    unsafe { srf_cleanup(&mut *self.flinfo, &mut *self.rsinfo) };
+  }
+}
+
 /// Releases SRF-owned heap state whether the step completed or raised.
 fn srf_cleanup(flinfo: &mut FmgrInfo, rsinfo: &mut PgReturnSetInfo) {
   if !flinfo.fn_extra.is_null() {
@@ -141,6 +164,7 @@ pub fn invoke_v1_srf(
     let (raw, isnull) = owned_to_pg_datum(val, expected)?;
     frame.set_arg(idx, raw, isnull);
   }
+  let _cleanup = SrfCleanupGuard::new(&mut flinfo, &mut rsinfo);
 
   let mut row_li: Vec<Vec<OwnedDatum>> = Vec::new();
   loop {
@@ -154,15 +178,12 @@ pub fn invoke_v1_srf(
       if !rsinfo.set_result.is_null() {
         // SAFETY: Reclaims a materialized tuplestore on the error path.
         unsafe { drop(Box::from_raw(rsinfo.set_result)) };
-        rsinfo.set_result = null_mut();
       }
-      srf_cleanup(&mut flinfo, &mut rsinfo);
       return Err(err);
     }
     if rsinfo.return_mode == SFRM_MATERIALIZE && !rsinfo.set_result.is_null() {
       // SAFETY: Reads materialized rows produced by the extension's tuplestore.
       let store = unsafe { Box::from_raw(rsinfo.set_result) };
-      rsinfo.set_result = null_mut();
       row_li.extend(store.row_li);
       break;
     }
@@ -191,7 +212,6 @@ pub fn invoke_v1_srf(
     }
   }
 
-  srf_cleanup(&mut flinfo, &mut rsinfo);
   Ok(row_li)
 }
 

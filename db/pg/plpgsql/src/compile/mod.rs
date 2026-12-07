@@ -5,27 +5,32 @@
 //! statement to the shared VM's control-flow model. Record fields are folded to
 //! lower case because the VM addresses them by exact name.
 
+mod decl;
 mod dml;
 mod expr;
 mod for_loop;
+mod raise;
 mod scope;
 mod sql;
 mod stmt;
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, CompareOp, DeclareStmt, Diagnostic, IfBranch, IfStmt, LogicalOp, RaiseStmt,
-  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, VarKind,
+  AssignStmt, CompareOp, DeclareStmt, Diagnostic, HandlerKind, IfBranch, IfStmt, LogicalOp,
+  RaiseStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, VarKind,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use self::scope::{
-  ScopeFrame, Ty, VarBind, add_query_field_li, is_record_type, record_field_li_map,
-  record_name_set, vm_name,
+use self::{
+  decl::BlockLayer,
+  scope::{
+    ScopeFrame, Ty, VarBind, add_query_field_li, is_record_type, record_field_li_map,
+    record_name_set, vm_name,
+  },
 };
 use crate::{
-  ast::{AliasAst, BlockAst, DeclAst, FunctionAst, FunctionKind, ParamMode, ReturnAst, Stmt},
+  ast::{BlockAst, FunctionAst, FunctionKind, ParamMode, ReturnAst, Stmt},
   error::{Error, Result},
   ir::{CompiledFunction, MAX_RECURSION_DEPTH, OutCol, ParamDef, RetKind, record_marker},
 };
@@ -46,6 +51,7 @@ pub(super) struct Compiler {
   pub(super) out_col_li: Vec<OutCol>,
   pub(super) param_li: Vec<ParamDef>,
   pub(super) input_var_li: Vec<LocalHipStr<'static>>,
+  pub(super) input_ty_li: Vec<Ty>,
   pub(super) cursor_cnt: u16,
   pub(super) temp_cnt: u16,
   pub(super) depth: u16,
@@ -67,6 +73,7 @@ pub fn compile_function(ast: &FunctionAst, source: &str) -> Result<CompiledFunct
     out_col_li: Vec::new(),
     param_li: Vec::new(),
     input_var_li: Vec::new(),
+    input_ty_li: Vec::new(),
     cursor_cnt: 0,
     temp_cnt: 0,
     depth: 0,
@@ -115,9 +122,6 @@ impl Compiler {
         None if param.mode.is_input() => vm_name(&format!("__arg{input_idx}")),
         None => vm_name(&format!("__out{}", self.out_col_li.len() + 1)),
       };
-      if param.mode.is_input() {
-        self.input_var_li.push(var.clone());
-      }
       let ty = if param.mode == ParamMode::Variadic {
         Ty::Array
       } else if is_record_type(&param.type_name) {
@@ -125,6 +129,10 @@ impl Compiler {
       } else {
         Ty::from_type_name(&param.type_name)
       };
+      if param.mode.is_input() {
+        self.input_var_li.push(var.clone());
+        self.input_ty_li.push(ty);
+      }
       if let Some(name) = &param.name {
         self.bind(name, var.clone(), ty, false)?;
       }
@@ -293,7 +301,30 @@ impl Compiler {
   }
 
   pub(super) fn pop_scope(&mut self) {
-    self.scope_li.pop();
+    let Some(frame) = self.scope_li.pop() else {
+      return;
+    };
+    for (key, previous) in frame.record_flag_saved_li.into_iter().rev() {
+      match previous {
+        Some(flag) => {
+          self.record_flag_li.insert(key, flag);
+        }
+        None => {
+          self.record_flag_li.remove(&key);
+        }
+      }
+    }
+  }
+
+  /// Installs a record-assignment marker that this scope restores on exit.
+  pub(super) fn set_record_flag(&mut self, key: String, flag: LocalHipStr<'static>) -> Result<()> {
+    let previous = self.record_flag_li.insert(key.clone(), flag);
+    let frame = self
+      .scope_li
+      .last_mut()
+      .ok_or(Error::Internal("missing compile scope"))?;
+    frame.record_flag_saved_li.push((key, previous));
+    Ok(())
   }
 
   pub(super) fn bind(
@@ -341,6 +372,12 @@ impl Compiler {
       .get(idx)
       .cloned()
       .unwrap_or_else(|| vm_name(&format!("__arg{index}")))
+  }
+
+  /// Static category of one positional input parameter.
+  pub(super) fn param_ty(&self, index: u16) -> Ty {
+    let idx = usize::from(index.saturating_sub(1));
+    self.input_ty_li.get(idx).copied().unwrap_or(Ty::Unknown)
   }
 
   /// Builds a record field read, failing while the record is unassigned.
@@ -403,6 +440,24 @@ impl Compiler {
     name
   }
 
+  /// Declares one scalar temporary initialized with a boolean.
+  pub(super) fn fresh_flag(
+    &mut self,
+    temp_li: &mut Vec<DeclareStmt>,
+    value: bool,
+  ) -> LocalHipStr<'static> {
+    self.temp_cnt = self.temp_cnt.saturating_add(1);
+    let name = vm_name(&format!("__t{}", self.temp_cnt));
+    temp_li.push(DeclareStmt {
+      name: name.clone(),
+      kind: VarKind::Scalar,
+      value: Some(RoutineExpr::Constant(OwnedDatum::Bool(value))),
+      constant: false,
+      not_null: false,
+    });
+    name
+  }
+
   pub(super) fn fresh_cursor(&mut self) -> LocalHipStr<'static> {
     self.cursor_cnt = self.cursor_cnt.saturating_add(1);
     vm_name(&format!("__c{}", self.cursor_cnt))
@@ -421,17 +476,23 @@ impl Compiler {
 
   fn lower_block_inner(&mut self, block: &BlockAst) -> Result<RoutineBlock> {
     self.push_scope();
-    let mut body = Vec::new();
-    let mut temp_li = Vec::new();
+    // Each staged initializer opens a nested handler-free layer, so it runs
+    // before the block's own exception savepoint and in declaration order.
+    let mut layer_li = vec![BlockLayer::default()];
     for decl in &block.decl_li {
-      self.lower_decl(decl, &mut body, &mut temp_li)?;
+      self.lower_decl(decl, &mut layer_li)?;
     }
     let real_handler = !block.handler_li.is_empty();
     if real_handler {
       self.txn_forbidden = self.txn_forbidden.saturating_add(1);
     }
-    for stmt in &block.stmt_li {
-      self.lower_stmt(stmt, &mut body, &mut temp_li)?;
+    {
+      let layer = layer_li
+        .last_mut()
+        .ok_or(Error::Internal("missing block layer"))?;
+      for stmt in &block.stmt_li {
+        self.lower_stmt(stmt, &mut layer.body_li, &mut layer.decl_li)?;
+      }
     }
     if real_handler {
       self.txn_forbidden = self.txn_forbidden.saturating_sub(1);
@@ -447,7 +508,7 @@ impl Compiler {
       }
       self.txn_forbidden = self.txn_forbidden.saturating_sub(1);
       handler_li.push(anydb_sql_vm::ExceptionHandler {
-        kind: anydb_sql_vm::HandlerKind::Exit,
+        kind: HandlerKind::Exit,
         when,
         body: Box::new(RoutineBlock {
           label: None,
@@ -458,80 +519,45 @@ impl Compiler {
       });
     }
     self.pop_scope();
-    Ok(RoutineBlock {
-      label: block.label.as_deref().map(LocalHipStr::from),
-      decl_li: temp_li,
-      body_li: body,
-      handler_li,
-    })
+    let mut inner = {
+      let layer = layer_li
+        .pop()
+        .ok_or(Error::Internal("missing block layer"))?;
+      RoutineBlock {
+        label: block.label.as_deref().map(LocalHipStr::from),
+        decl_li: layer.decl_li,
+        body_li: layer.body_li,
+        handler_li,
+      }
+    };
+    while let Some(layer) = layer_li.pop() {
+      let mut body_li = layer.body_li;
+      body_li.push(RoutineStmt::Block(Box::new(inner)));
+      inner = RoutineBlock {
+        label: None,
+        decl_li: layer.decl_li,
+        body_li,
+        handler_li: Vec::new(),
+      };
+    }
+    Ok(inner)
   }
 
-  fn lower_decl(
+  /// Binds a non-trivial simple-`CASE` operand once, so no `WHEN` arm can
+  /// re-evaluate it.
+  pub(super) fn bind_operand_once(
     &mut self,
-    decl: &DeclAst,
+    operand: Option<RoutineExpr>,
     body: &mut Vec<RoutineStmt>,
     temp_li: &mut Vec<DeclareStmt>,
-  ) -> Result<()> {
-    if let Some(alias) = &decl.alias {
-      let (var, ty) = match alias {
-        AliasAst::Param(index) => (self.param_var(*index as u16), Ty::Unknown),
-        AliasAst::Var(name) => match self.lookup(name) {
-          Some(bind) => (bind.vm_name.clone(), bind.ty),
-          None => return Err(Error::UndefinedVar(name.clone())),
-        },
-      };
-      let constant = match alias {
-        AliasAst::Param(_) => false,
-        AliasAst::Var(name) => self.lookup(name).is_some_and(|bind| bind.constant),
-      };
-      return self.bind(&decl.name, var, ty, constant);
+  ) -> Option<RoutineExpr> {
+    let value = operand?;
+    if matches!(value, RoutineExpr::Constant(_) | RoutineExpr::Variable(_)) {
+      return Some(value);
     }
-    if decl.constant && decl.default.is_none() {
-      return Err(Error::raise(
-        "42601",
-        format!("variable \"{}\" must have an initial value", decl.name),
-      ));
-    }
-    let var = vm_name(&decl.name);
-    let ty = Ty::from_type_name(&decl.type_name);
-    let kind = if ty == Ty::Record {
-      VarKind::Record {
-        field_li: self.record_decl_field_li(&decl.name),
-      }
-    } else {
-      VarKind::Scalar
-    };
-    temp_li.push(DeclareStmt {
-      name: var.clone(),
-      kind,
-      value: None,
-      constant: decl.constant,
-      not_null: decl.not_null,
-    });
-    self.bind(&decl.name, var.clone(), ty, decl.constant)?;
-    if ty == Ty::Record {
-      let flag = self.fresh_temp(temp_li);
-      self
-        .record_flag_li
-        .insert(var.as_str().to_owned(), flag.clone());
-      body.push(RoutineStmt::Assign(Box::new(AssignStmt {
-        place: RoutinePlace::Variable(flag),
-        value: RoutineExpr::Constant(OwnedDatum::Bool(false)),
-      })));
-    }
-    if let Some(default) = &decl.default {
-      let value = self.lower_expr(default, body, temp_li)?;
-      body.push(RoutineStmt::Assign(Box::new(AssignStmt {
-        place: RoutinePlace::Variable(var),
-        value,
-      })));
-    } else if decl.not_null {
-      body.push(RoutineStmt::Assign(Box::new(AssignStmt {
-        place: RoutinePlace::Variable(var),
-        value: RoutineExpr::Constant(OwnedDatum::Null),
-      })));
-    }
-    Ok(())
+    let temp = self.fresh_temp(temp_li);
+    assign(body, &temp, value);
+    Some(RoutineExpr::Variable(temp))
   }
 
   /// Lowers a statement list into a fresh nested block with its own temporaries.
@@ -612,15 +638,6 @@ pub(super) fn append_sql(text: &mut String, raw: &str) {
 pub(super) fn equal_expr(left: RoutineExpr, right: RoutineExpr) -> RoutineExpr {
   RoutineExpr::Compare {
     op: CompareOp::Eq,
-    left: Box::new(left),
-    right: Box::new(right),
-  }
-}
-
-/// Builds a three-valued `OR`.
-pub(super) fn or_expr(left: RoutineExpr, right: RoutineExpr) -> RoutineExpr {
-  RoutineExpr::Logical {
-    op: LogicalOp::Or,
     left: Box::new(left),
     right: Box::new(right),
   }

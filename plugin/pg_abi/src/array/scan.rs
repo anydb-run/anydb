@@ -65,7 +65,10 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) {
   let base = req.array.cast::<u8>();
   let mut nelems = 1usize;
   for d in 0..ndim {
-    let Some(offset) = ARR_HDR_LEN.checked_add(d * 4) else {
+    let Some(offset) = d
+      .checked_mul(4)
+      .and_then(|bytes| ARR_HDR_LEN.checked_add(bytes))
+    else {
       // SAFETY: Valid output pointers per the C ABI contract.
       unsafe { publish_empty(req) };
       return;

@@ -2,8 +2,8 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, DeclareStmt, ExecuteStmt, GetDiagStmt, IfBranch, IfStmt, RoutineBlock, RoutineExpr,
-  RoutinePlace, RoutineStmt, SqlSource,
+  AssignStmt, CompareOp, DeclareStmt, DiagField, ExecuteStmt, GetDiagStmt, IfBranch, IfStmt,
+  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, TruthValue,
 };
 use hipstr::LocalHipStr;
 
@@ -76,6 +76,7 @@ impl Compiler {
         && let Some(bind) = self.lookup(name)
         && bind.ty == Ty::Record
       {
+        self.check_writable(bind, name)?;
         let field_li = if out_col_li.is_empty() {
           self.record_decl_field_li(name)
         } else {
@@ -98,12 +99,50 @@ impl Compiler {
       into_li.push(self.lower_place(target, body, temp_li)?);
     }
     if into_li.is_empty() {
+      // A record with no statically known fields still has to honour STRICT,
+      // so inspect the row count reported by the host.
       body.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
         source,
         arg_li,
         into_li: Vec::new(),
         strict: false,
       })));
+      if into.strict {
+        let count = self.fresh_temp(temp_li);
+        body.push(RoutineStmt::GetDiag(Box::new(GetDiagStmt {
+          stacked: false,
+          item_li: vec![(DiagField::RowCount, RoutinePlace::Variable(count.clone()))],
+        })));
+        body.push(RoutineStmt::If(Box::new(IfStmt {
+          branch_li: vec![
+            IfBranch {
+              condition: row_count_check(&count, CompareOp::Eq, 0),
+              body: Box::new(raise_block(
+                "P0002",
+                "query returned no rows for SELECT INTO STRICT",
+              )),
+            },
+            IfBranch {
+              condition: row_count_check(&count, CompareOp::Gt, 1),
+              body: Box::new(raise_block(
+                "P0003",
+                "query returned more than one row for SELECT INTO STRICT",
+              )),
+            },
+          ],
+          else_block: None,
+        })));
+        for flag in record_flag_li {
+          body.push(assign_stmt(
+            &flag,
+            RoutineExpr::Constant(OwnedDatum::Bool(true)),
+          ));
+        }
+      } else {
+        for flag in record_flag_li {
+          body.push(assign_stmt(&flag, RoutineExpr::Found));
+        }
+      }
       return Ok(());
     }
     if !into.strict {
@@ -125,27 +164,28 @@ impl Compiler {
         branch_li: vec![IfBranch {
           condition: RoutineExpr::IsTruth {
             expr: Box::new(RoutineExpr::Found),
-            expected: anydb_sql_vm::TruthValue::True,
+            expected: TruthValue::True,
             negated: true,
           },
-          body: Box::new(RoutineBlock {
-            label: None,
-            decl_li: Vec::new(),
-            body_li: vec![raise_diag(
-              "P0002",
-              LocalHipStr::from("query returned no row_li for SELECT INTO STRICT"),
-            )],
-            handler_li: Vec::new(),
-          }),
+          body: Box::new(raise_block(
+            "P0002",
+            "query returned no rows for SELECT INTO STRICT",
+          )),
         }],
         else_block: None,
       })));
-    }
-    for flag in record_flag_li {
-      body.push(assign_stmt(
-        &flag,
-        RoutineExpr::Constant(OwnedDatum::Bool(true)),
-      ));
+      for flag in record_flag_li {
+        body.push(assign_stmt(
+          &flag,
+          RoutineExpr::Constant(OwnedDatum::Bool(true)),
+        ));
+      }
+    } else {
+      // A zero-row non-strict `INTO` leaves the record unassigned so a later
+      // field read reports `42703`.
+      for flag in record_flag_li {
+        body.push(assign_stmt(&flag, RoutineExpr::Found));
+      }
     }
     Ok(())
   }
@@ -153,8 +193,8 @@ impl Compiler {
   pub(super) fn lower_place(
     &mut self,
     target: &Target,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
+    _body: &mut Vec<RoutineStmt>,
+    _temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutinePlace> {
     match target {
       Target::Var(name) => {
@@ -166,7 +206,6 @@ impl Compiler {
           Ty::Record => Err(Error::TypeMismatch(
             "a whole record can only be assigned by INTO".to_owned(),
           )),
-          Ty::Array => Err(Error::Unsupported("whole-array assignment")),
           _ => Ok(RoutinePlace::Variable(bind.vm_name.clone())),
         }
       }
@@ -185,7 +224,7 @@ impl Compiler {
           field: LocalHipStr::from(field.to_ascii_lowercase()),
         })
       }
-      Target::Index { base, index } => {
+      Target::Index { base, .. } => {
         let Some(bind) = self.lookup(base) else {
           return Err(Error::UndefinedVar(base.clone()));
         };
@@ -195,17 +234,14 @@ impl Compiler {
             "\"{base}\" is not an array variable"
           )));
         }
-        let vm_name = bind.vm_name.clone();
-        let index = self.lower_expr(index, body, temp_li)?;
-        Ok(RoutinePlace::Index {
-          base: Box::new(RoutinePlace::Variable(vm_name)),
-          index: Box::new(index),
-        })
+        Err(Error::Unsupported(
+          "array element assignment is only valid in an assignment statement",
+        ))
       }
     }
   }
 
-  fn check_writable(&self, bind: &super::scope::VarBind, name: &str) -> Result<()> {
+  pub(super) fn check_writable(&self, bind: &super::scope::VarBind, name: &str) -> Result<()> {
     if bind.constant {
       return Err(Error::raise(
         "42601",
@@ -291,18 +327,37 @@ fn assign_stmt_place(place: RoutinePlace, value: RoutineExpr) -> RoutineStmt {
   RoutineStmt::Assign(Box::new(AssignStmt { place, value }))
 }
 
+/// Compares the row count reported by `GET DIAGNOSTICS ROW_COUNT`.
+fn row_count_check(count: &LocalHipStr<'static>, op: CompareOp, value: i64) -> RoutineExpr {
+  RoutineExpr::Compare {
+    op,
+    left: Box::new(RoutineExpr::Variable(count.clone())),
+    right: Box::new(RoutineExpr::Constant(OwnedDatum::Int8(value))),
+  }
+}
+
+/// Builds a block that raises one diagnostic.
+fn raise_block(sqlstate: &str, message: &'static str) -> RoutineBlock {
+  RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![raise_diag(sqlstate, LocalHipStr::from(message))],
+    handler_li: Vec::new(),
+  }
+}
+
 fn diag_field(item: DiagItem) -> anydb_sql_vm::DiagField {
   match item {
-    DiagItem::ReturnedSqlstate => anydb_sql_vm::DiagField::SqlState,
-    DiagItem::MessageText => anydb_sql_vm::DiagField::MessageText,
-    DiagItem::ExceptionDetail => anydb_sql_vm::DiagField::Detail,
-    DiagItem::ExceptionHint => anydb_sql_vm::DiagField::Hint,
-    DiagItem::ExceptionContext => anydb_sql_vm::DiagField::Context,
-    DiagItem::ColumnName => anydb_sql_vm::DiagField::ColumnName,
-    DiagItem::ConstraintName => anydb_sql_vm::DiagField::ConstraintName,
-    DiagItem::DatatypeName => anydb_sql_vm::DiagField::DatatypeName,
-    DiagItem::TableName => anydb_sql_vm::DiagField::TableName,
-    DiagItem::SchemaName => anydb_sql_vm::DiagField::SchemaName,
-    DiagItem::RowCount => anydb_sql_vm::DiagField::RowCount,
+    DiagItem::ReturnedSqlstate => DiagField::SqlState,
+    DiagItem::MessageText => DiagField::MessageText,
+    DiagItem::ExceptionDetail => DiagField::Detail,
+    DiagItem::ExceptionHint => DiagField::Hint,
+    DiagItem::ExceptionContext => DiagField::Context,
+    DiagItem::ColumnName => DiagField::ColumnName,
+    DiagItem::ConstraintName => DiagField::ConstraintName,
+    DiagItem::DatatypeName => DiagField::DatatypeName,
+    DiagItem::TableName => DiagField::TableName,
+    DiagItem::SchemaName => DiagField::SchemaName,
+    DiagItem::RowCount => DiagField::RowCount,
   }
 }

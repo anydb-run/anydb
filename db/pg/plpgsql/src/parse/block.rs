@@ -37,7 +37,7 @@ impl<'a> Parser<'a> {
     };
     self.cursor.expect_word("end")?;
     let end_label = if self.cursor.word().is_some() && self.cursor.tag() != Tag::Semicolon {
-      Some(self.cursor.expect_ident()?)
+      Some(self.label_ident()?)
     } else {
       None
     };
@@ -52,6 +52,21 @@ impl<'a> Parser<'a> {
       decl_li,
       stmt_li,
       handler_li,
+    })
+  }
+
+  /// Reads one label, folding unquoted spellings to lower case.
+  ///
+  /// PostgreSQL compares unquoted labels case-insensitively, so `<<Outer>>`
+  /// and `END outer` name the same label. Quoted labels keep their exact
+  /// spelling.
+  pub(super) fn label_ident(&mut self) -> Result<String> {
+    let quoted = self.cursor.is_quoted();
+    let name = self.cursor.expect_ident()?;
+    Ok(if quoted {
+      name
+    } else {
+      name.to_ascii_lowercase()
     })
   }
 
@@ -223,7 +238,7 @@ impl<'a> Parser<'a> {
 
   pub(super) fn parse_labeled_stmt(&mut self) -> Result<Stmt> {
     self.cursor.bump()?;
-    let label = self.cursor.expect_ident()?;
+    let label = self.label_ident()?;
     if self.cursor.operator() == Some(">>") {
       self.cursor.bump()?;
     } else {
@@ -320,7 +335,7 @@ impl<'a> Parser<'a> {
     self.cursor.expect_word("end")?;
     self.cursor.expect_word("loop")?;
     let end_label = if self.cursor.word().is_some() && self.cursor.tag() != Tag::Semicolon {
-      Some(self.cursor.expect_ident()?)
+      Some(self.label_ident()?)
     } else {
       None
     };
@@ -397,7 +412,7 @@ impl<'a> Parser<'a> {
   pub(super) fn parse_exit(&mut self) -> Result<Stmt> {
     self.cursor.expect_word("exit")?;
     let label = if self.cursor.word().is_some() && !self.cursor.is_word("when") {
-      Some(self.cursor.expect_ident()?)
+      Some(self.label_ident()?)
     } else {
       None
     };
@@ -413,7 +428,7 @@ impl<'a> Parser<'a> {
   pub(super) fn parse_continue(&mut self) -> Result<Stmt> {
     self.cursor.expect_word("continue")?;
     let label = if self.cursor.word().is_some() && !self.cursor.is_word("when") {
-      Some(self.cursor.expect_ident()?)
+      Some(self.label_ident()?)
     } else {
       None
     };

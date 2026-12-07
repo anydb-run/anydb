@@ -66,7 +66,7 @@ pub struct SqlOutcome {
   pub tag: String,
   /// Result columns; empty for statements without a result set.
   pub column_li: Vec<ColumnDesc>,
-  /// Materialized row_li.
+  /// Materialized rows.
   pub row_li: Vec<Vec<OwnedDatum>>,
 }
 
@@ -91,7 +91,7 @@ impl SqlOutcome {
   /// Rows affected or returned, as reported by `GET DIAGNOSTICS ROW_COUNT`.
   ///
   /// Command tags such as `UPDATE 3` or `INSERT 0 1` carry the count for DML;
-  /// a result set without one falls back to the number of row_li.
+  /// a result set without one falls back to the number of rows.
   pub fn row_count(&self) -> usize {
     for token in self.tag.split_ascii_whitespace().rev() {
       if let Ok(value) = token.parse::<usize>() {

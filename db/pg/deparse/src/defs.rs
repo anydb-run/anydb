@@ -8,7 +8,7 @@
 use core::str::from_utf8;
 
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, TableMeta};
-use anydb_parser::{Node, SetExpr, Stmt, parse, parse_expression};
+use anydb_parser::{ErrorKind, Node, SetExpr, Stmt, parse, parse_expression};
 
 use crate::{
   Error, Result,
@@ -220,6 +220,12 @@ pub struct RuleMeta {
 
 // --- expressions -----------------------------------------------------------
 
+/// Parses one expression and appends its SQL form to `out`.
+fn write_expr_sql(text: &str, out: &mut SqlWriter) -> Result<()> {
+  let (arena, expr) = parse_expression(text).map_err(map_parse)?;
+  write_expr(&arena, expr, out)
+}
+
 /// `pg_get_expr(expr_raw, rel_oid, pretty)`.
 ///
 /// Stored expression bytes are UTF-8 SQL text; the text is re-parsed and
@@ -286,8 +292,7 @@ pub fn pg_get_indexdef(
   let key_len = index.key_col_li.len();
   if let Some(raw) = &index.expr_raw {
     let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
-    let expr = deparse_expr_sql(text)?;
-    out.push_str(&expr);
+    write_expr_sql(text, &mut out)?;
     if key_len > 1 {
       write_key_column_li(table, index, 1, &mut out, true);
     }
@@ -310,7 +315,7 @@ pub fn pg_get_indexdef(
   if let Some(raw) = &index.pred_raw {
     let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
     out.push_str(" WHERE ");
-    out.push_str(&deparse_expr_sql(text)?);
+    write_expr_sql(text, &mut out)?;
   }
   let mut text = out.finish();
   if pretty {
@@ -383,12 +388,12 @@ pub fn pg_get_constraintdef(
     }
     ConstraintKind::Check => {
       out.push_str("CHECK (");
-      out.push_str(&stored_expr(constraint)?);
+      write_stored_constraint_expr(constraint, &mut out)?;
       out.push_char(')');
     }
     ConstraintKind::Exclusion => {
       out.push_str("EXCLUDE USING btree (");
-      out.push_str(&stored_expr(constraint)?);
+      write_stored_constraint_expr(constraint, &mut out)?;
       out.push_char(')');
     }
     ConstraintKind::ForeignKey => {
@@ -399,7 +404,7 @@ pub fn pg_get_constraintdef(
         let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
         if !text.is_empty() {
           out.push_str(" REFERENCES ");
-          out.push_str(&deparse_expr_sql(text)?);
+          write_expr_sql(text, &mut out)?;
         }
       }
     }
@@ -429,14 +434,14 @@ fn write_constraint_column_li(table: &TableMeta, constraint: &ConstraintMeta, ou
   }
 }
 
-fn stored_expr(constraint: &ConstraintMeta) -> Result<String> {
+fn write_stored_constraint_expr(constraint: &ConstraintMeta, out: &mut SqlWriter) -> Result<()> {
   let Some(raw) = &constraint.expr_raw else {
     return Err(Error::UndefinedObject(String::from(
       "constraint expression",
     )));
   };
   let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
-  deparse_expr_sql(text)
+  write_expr_sql(text, out)
 }
 
 // --- partition, trigger, function, rule -------------------------------------
@@ -472,7 +477,14 @@ pub fn pg_get_partbounddef(bound: &PartitionBound) -> String {
     }
     PartitionBound::List(value_li) => {
       out.push_str("FOR VALUES IN (");
-      out.push_str(&value_li.join(", "));
+      let mut first = true;
+      for value in value_li {
+        if !first {
+          out.push_str(", ");
+        }
+        first = false;
+        out.push_str(value);
+      }
       out.push_char(')');
     }
     PartitionBound::Hash { modulus, remainder } => {
@@ -520,7 +532,14 @@ pub fn pg_get_triggerdef(trigger: &TriggerMeta, pretty: bool) -> String {
   out.push_str(" EXECUTE FUNCTION ");
   out.push_str(&trigger.function);
   out.push_char('(');
-  out.push_str(&trigger.arg_li.join(", "));
+  let mut first = true;
+  for arg in &trigger.arg_li {
+    if !first {
+      out.push_str(", ");
+    }
+    first = false;
+    out.push_str(arg);
+  }
   out.push_char(')');
   let text = out.finish();
   if pretty { wrap_pretty(&text) } else { text }
@@ -658,9 +677,10 @@ pub fn write_stored_expr(
   out: &mut SqlWriter,
 ) -> Result<()> {
   let text = from_utf8(raw).map_err(|_| Error::InvalidExpression)?;
-  if let Ok((arena, expr)) = parse_expression(text) {
-    write_expr(&arena, expr, out)?;
-    return Ok(());
+  match parse_expression(text) {
+    Ok((arena, expr)) => return write_expr(&arena, expr, out),
+    Err(error) if matches!(error.kind, ErrorKind::Limit) => return Err(Error::DepthLimit),
+    Err(_) => {}
   }
   let parsed = parse(text).map_err(map_parse)?;
   let Some(id) = parsed.stmt_li.first().copied() else {

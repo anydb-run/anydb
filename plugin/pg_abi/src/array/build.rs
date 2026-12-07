@@ -45,6 +45,10 @@ unsafe fn element_span(elmlen: i16, datum: PgDatum) -> Option<usize> {
       VARHDRSZ.checked_add(raw.len())
     }
     -2 => {
+      if datum == 0 {
+        // A null datum has no string; treat it as the empty cstring.
+        return Some(1);
+      }
       // SAFETY: Caller guarantees a NUL-terminated `cstring` for `-2` elements.
       let cstr = unsafe { CStr::from_ptr(datum as *const c_char) };
       Some(cstr.to_bytes_with_nul().len())
@@ -96,6 +100,12 @@ unsafe fn write_element(
     }
     Some(cursor.checked_add(vlen)?)
   } else if elmlen == -2 {
+    if datum == 0 {
+      // A null datum has no string; write the empty cstring terminator.
+      // SAFETY: The payload length pass reserved one byte for the empty cstring.
+      unsafe { *base.add(cursor) = 0 };
+      return cursor.checked_add(1);
+    }
     // SAFETY: Caller guarantees a NUL-terminated C string.
     let bytes = unsafe { CStr::from_ptr(datum as *const c_char) }.to_bytes_with_nul();
     // SAFETY: The payload length pass reserved exactly `bytes.len()` bytes.

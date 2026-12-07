@@ -72,9 +72,10 @@ impl Compiler {
       (Ty::Record, None) => Err(Error::Unsupported(
         "a whole record cannot be passed as an SQL parameter",
       )),
-      (Ty::Array, _) => Err(Error::Unsupported(
-        "arrays cannot be passed as SQL parameters",
-      )),
+      (Ty::Array, Some(_)) => Err(Error::TypeMismatch(format!(
+        "\"{name}\" is not a record variable"
+      ))),
+      (Ty::Array, None) => Ok(Some(RoutineExpr::Variable(vm_name))),
       (_, Some(_)) => Err(Error::TypeMismatch(format!(
         "\"{name}\" is not a record variable"
       ))),

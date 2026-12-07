@@ -59,12 +59,6 @@ pub fn quote_literal(text: &str) -> String {
   anydb_gen::quote_literal::<PgDialect>(text)
 }
 
-/// Names one column of a table by identifier.
-#[inline]
-pub fn column_ident(name: &str) -> String {
-  quote_ident(name)
-}
-
 /// Appends `pg_catalog.` plus a quoted builtin name.
 fn write_catalog_name(out: &mut SqlWriter, name: &str) {
   out.push_str("pg_catalog.");

@@ -2,26 +2,30 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, DeclareStmt, Diagnostic, ExceptionWhen, ExecuteStmt, IfBranch, IfStmt, LoopStmt,
-  RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt, RoutineBlock, RoutineExpr,
-  RoutineStmt, SqlClass, SqlSource, SqlState,
+  AssignStmt, DeclareStmt, Diagnostic, ExceptionWhen, ExecuteStmt, IfBranch, IfStmt, LogicalOp,
+  LoopStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt,
+  RoutineBlock, RoutineExpr, RoutineStmt, SqlClass, SqlSource, SqlState, TruthValue,
 };
 use hipstr::LocalHipStr;
 
 use super::{
-  Compiler,
+  Compiler, assign_stmt,
   dml::IntoSpec,
   equal_expr,
+  expr::StagedExpr,
   for_loop::{ForQuerySpec, ForRangeSpec},
-  or_expr, raise_diag,
+  raise::{map_errcode, static_raise_message},
+  raise_diag,
+  scope::Ty,
 };
 use crate::{
   ast::{
     CaseBranch, ExprAst, ExprKind, FunctionKind, QueryAst, RaiseAst, RaiseLevel as AstRaiseLevel,
-    RaiseOption as AstRaiseOption, Stmt,
+    RaiseOption as AstRaiseOption, Stmt, Target,
   },
   error::{Error, Result, condition_sqlstate},
-  ir::{RETURN_NEW_MARKER, RETURN_OLD_MARKER},
+  ir::{RETURN_NEW_MARKER, RETURN_OLD_MARKER, array_set_marker, format_marker},
+  parse::infer_dynamic_out_col_li,
 };
 
 type IfBranchAst<'a> = &'a [(ExprAst, Vec<Stmt>)];
@@ -45,6 +49,25 @@ impl Compiler {
   ) -> Result<()> {
     match stmt {
       Stmt::Assign { target, expr } => {
+        if let Target::Index { base, index } = target
+          && let Some(bind) = self.lookup(base)
+          && bind.ty == Ty::Array
+        {
+          // Arrays live in scalar storage, so a write rebuilds the array in
+          // the host adapter and assigns the result back as one value.
+          self.check_writable(bind, base)?;
+          let vm_name = bind.vm_name.clone();
+          let index = self.lower_expr(index, body, temp_li)?;
+          let value = self.lower_expr(expr, body, temp_li)?;
+          let updated = self.host_eval_marker(
+            array_set_marker(),
+            vec![RoutineExpr::Variable(vm_name.clone()), index, value],
+            body,
+            temp_li,
+          )?;
+          body.push(assign_stmt(&vm_name, updated));
+          return Ok(());
+        }
         let place = self.lower_place(target, body, temp_li)?;
         let value = self.lower_expr(expr, body, temp_li)?;
         body.push(RoutineStmt::Assign(Box::new(AssignStmt { place, value })));
@@ -138,6 +161,12 @@ impl Compiler {
         into,
         using_li,
       } => {
+        let inferred = match &sql.kind {
+          ExprKind::Const(OwnedDatum::Text(text)) => {
+            infer_dynamic_out_col_li(text.as_str()).unwrap_or_default()
+          }
+          _ => Vec::new(),
+        };
         let sql = self.lower_expr(sql, body, temp_li)?;
         let arg_li = self.lower_expr_li(using_li, body, temp_li)?;
         let source = SqlSource::Dynamic(Box::new(sql));
@@ -146,7 +175,7 @@ impl Compiler {
             IntoSpec {
               source,
               arg_li,
-              out_col_li: &[],
+              out_col_li: &inferred,
               into,
             },
             body,
@@ -195,24 +224,46 @@ impl Compiler {
     body: &mut Vec<RoutineStmt>,
     temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<()> {
-    let mut compiled = Vec::with_capacity(branch_li.len());
+    let mut arm_li = Vec::with_capacity(branch_li.len());
     for (cond, stmt_li) in branch_li {
-      let condition = self.lower_expr(cond, body, temp_li)?;
-      let branch = self.lower_stmt_li_block(stmt_li, None)?;
-      compiled.push(IfBranch {
+      // Stage each condition so an `ELSIF` guard only runs after every earlier
+      // arm failed.
+      let mut cond_body = Vec::new();
+      let mut cond_temp_li = Vec::new();
+      let condition = self.lower_expr(cond, &mut cond_body, &mut cond_temp_li)?;
+      let arm_body = self.lower_stmt_li_block(stmt_li, None)?;
+      arm_li.push(GuardedArm {
         condition,
-        body: Box::new(branch),
+        cond_body,
+        cond_temp_li,
+        body: arm_body,
       });
     }
-    let else_block = if else_li.is_empty() {
+    let mut tail = if else_li.is_empty() {
       None
     } else {
       Some(Box::new(self.lower_stmt_li_block(else_li, None)?))
     };
-    body.push(RoutineStmt::If(Box::new(IfStmt {
-      branch_li: compiled,
-      else_block,
-    })));
+    for arm in arm_li.into_iter().rev() {
+      let mut wrapper_body = arm.cond_body;
+      wrapper_body.push(RoutineStmt::If(Box::new(IfStmt {
+        branch_li: vec![IfBranch {
+          condition: arm.condition,
+          body: Box::new(arm.body),
+        }],
+        else_block: tail,
+      })));
+      tail = Some(Box::new(RoutineBlock {
+        label: None,
+        decl_li: arm.cond_temp_li,
+        body_li: wrapper_body,
+        handler_li: Vec::new(),
+      }));
+    }
+    if let Some(tail) = tail {
+      body.extend(tail.body_li);
+      temp_li.extend(tail.decl_li);
+    }
     Ok(())
   }
 
@@ -225,48 +276,83 @@ impl Compiler {
     temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<()> {
     let operand = match operand {
-      Some(operand) => {
-        let value = self.lower_expr(operand, body, temp_li)?;
-        Some(value)
-      }
+      Some(operand) => Some(self.lower_expr(operand, body, temp_li)?),
       None => None,
     };
-    let mut compiled = Vec::with_capacity(when_li.len());
+    let operand = self.bind_operand_once(operand, body, temp_li);
+    let mut arm_li = Vec::with_capacity(when_li.len());
     for (cond_li, stmt_li) in when_li {
       let mut condition = None;
+      let mut cond_body = Vec::new();
+      let mut cond_temp_li = Vec::new();
       for cond in cond_li {
-        let cond = self.lower_expr(cond, body, temp_li)?;
+        let mut item_body = Vec::new();
+        let mut item_temp_li = Vec::new();
+        let item = self.lower_expr(cond, &mut item_body, &mut item_temp_li)?;
         let test = match &operand {
-          Some(value) => equal_expr(value.clone(), cond),
-          None => cond,
+          Some(value) => equal_expr(value.clone(), item),
+          None => item,
         };
         condition = Some(match condition {
-          Some(prev) => or_expr(prev, test),
-          None => test,
+          None => {
+            cond_body.extend(item_body);
+            cond_temp_li.extend(item_temp_li);
+            test
+          }
+          Some(prev) => self.lower_logical_value(
+            LogicalOp::Or,
+            prev,
+            StagedExpr {
+              value: test,
+              body: item_body,
+              temp_li: item_temp_li,
+            },
+            &mut cond_body,
+            &mut cond_temp_li,
+          )?,
         });
       }
       let Some(condition) = condition else {
         continue;
       };
-      compiled.push(IfBranch {
+      let arm_body = self.lower_stmt_li_block(stmt_li, None)?;
+      arm_li.push(GuardedArm {
         condition,
-        body: Box::new(self.lower_stmt_li_block(stmt_li, None)?),
+        cond_body,
+        cond_temp_li,
+        body: arm_body,
       });
     }
-    let else_block = if else_li.is_empty() {
-      Some(Box::new(RoutineBlock {
+    let mut tail = Some(Box::new(if else_li.is_empty() {
+      RoutineBlock {
         label: None,
         decl_li: Vec::new(),
         body_li: vec![raise_diag("20000", LocalHipStr::from("case not found"))],
         handler_li: Vec::new(),
-      }))
+      }
     } else {
-      Some(Box::new(self.lower_stmt_li_block(else_li, None)?))
-    };
-    body.push(RoutineStmt::If(Box::new(IfStmt {
-      branch_li: compiled,
-      else_block,
-    })));
+      self.lower_stmt_li_block(else_li, None)?
+    }));
+    for arm in arm_li.into_iter().rev() {
+      let mut wrapper_body = arm.cond_body;
+      wrapper_body.push(RoutineStmt::If(Box::new(IfStmt {
+        branch_li: vec![IfBranch {
+          condition: arm.condition,
+          body: Box::new(arm.body),
+        }],
+        else_block: tail,
+      })));
+      tail = Some(Box::new(RoutineBlock {
+        label: None,
+        decl_li: arm.cond_temp_li,
+        body_li: wrapper_body,
+        handler_li: Vec::new(),
+      }));
+    }
+    if let Some(tail) = tail {
+      body.extend(tail.body_li);
+      temp_li.extend(tail.decl_li);
+    }
     Ok(())
   }
 
@@ -283,7 +369,7 @@ impl Compiler {
     let condition = self.lower_expr(cond, &mut loop_body, &mut loop_temp_li)?;
     let exit_when = RoutineExpr::IsTruth {
       expr: Box::new(condition),
-      expected: anydb_sql_vm::TruthValue::True,
+      expected: TruthValue::True,
       negated: true,
     };
     loop_body.push(RoutineStmt::If(Box::new(IfStmt {
@@ -493,9 +579,7 @@ impl Compiler {
     let level = raise_level(raise.level);
     let using_li = self.lower_raise_option_li(raise, body, temp_li)?;
     if raise.level == AstRaiseLevel::Exception {
-      if raise.arg_li.is_empty()
-        && let Some(message) = static_message(&raise.format)
-      {
+      if let Some(message) = static_raise_message(&raise.format, &raise.arg_li) {
         let sqlstate = raise
           .sqlstate
           .clone()
@@ -504,7 +588,7 @@ impl Compiler {
         let condition = Diagnostic::new(&sqlstate, message).with_context(context);
         body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
           level,
-          format: anydb_sql_vm::RaiseFormat::Condition,
+          format: RaiseFormat::Condition,
           condition: Some(condition),
           message: None,
           arg_li: Vec::new(),
@@ -512,17 +596,31 @@ impl Compiler {
         })));
         return Ok(());
       }
-      let message = match &raise.format {
-        Some(format) => Some(self.lower_expr(format, body, temp_li)?),
-        None => None,
+      // A runtime format cannot be folded, so expand it through the host
+      // adapter and keep the condition's context line.
+      let format_expr = match &raise.format {
+        Some(format) => self.lower_expr(format, body, temp_li)?,
+        None => RoutineExpr::Constant(OwnedDatum::Text(LocalHipStr::from("raised condition"))),
       };
-      let arg_li = self.lower_expr_li(&raise.arg_li, body, temp_li)?;
+      let mut marker_arg_li = Vec::with_capacity(raise.arg_li.len().saturating_add(1));
+      marker_arg_li.push(format_expr);
+      marker_arg_li.extend(self.lower_expr_li(&raise.arg_li, body, temp_li)?);
+      let message = self.host_eval_marker(format_marker(), marker_arg_li, body, temp_li)?;
+      let sqlstate = raise
+        .sqlstate
+        .clone()
+        .unwrap_or_else(|| String::from("P0001"));
+      let context = format!("PL/pgSQL function {}", self.display_name());
+      let condition = Diagnostic::new(&sqlstate, "raised condition").with_context(context);
+      let mut using_li = using_li;
+      // `USING MESSAGE` still wins because it is applied after this entry.
+      using_li.insert(0, (RaiseOption::Message, message));
       body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
         level,
-        format: anydb_sql_vm::RaiseFormat::Message,
-        condition: None,
-        message,
-        arg_li,
+        format: RaiseFormat::Condition,
+        condition: Some(condition),
+        message: None,
+        arg_li: Vec::new(),
         using_li,
       })));
       return Ok(());
@@ -539,7 +637,7 @@ impl Compiler {
     ));
     body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
       level,
-      format: anydb_sql_vm::RaiseFormat::Message,
+      format: RaiseFormat::Message,
       condition: None,
       message,
       arg_li,
@@ -557,6 +655,11 @@ impl Compiler {
     let mut option_li = Vec::with_capacity(raise.option_li.len());
     for (option, expr) in &raise.option_li {
       let value = self.lower_expr(expr, body, temp_li)?;
+      let value = if *option == AstRaiseOption::Errcode {
+        map_errcode(value)
+      } else {
+        value
+      };
       option_li.push((raise_option(*option), value));
     }
     Ok(option_li)
@@ -595,6 +698,14 @@ impl Compiler {
   }
 }
 
+/// One staged `IF` / `CASE` arm.
+struct GuardedArm {
+  condition: RoutineExpr,
+  cond_body: Vec<RoutineStmt>,
+  cond_temp_li: Vec<DeclareStmt>,
+  body: RoutineBlock,
+}
+
 fn handler_cond(name: &str) -> Result<ExceptionWhen> {
   if name.eq_ignore_ascii_case("others") {
     return Ok(ExceptionWhen::CatchAll);
@@ -612,16 +723,6 @@ fn handler_cond(name: &str) -> Result<ExceptionWhen> {
       "42704",
       format!("unrecognized exception condition \"{name}\""),
     )),
-  }
-}
-
-fn static_message(format: &Option<ExprAst>) -> Option<LocalHipStr<'static>> {
-  match format {
-    None => Some(LocalHipStr::from("raised condition")),
-    Some(expr) => match &expr.kind {
-      ExprKind::Const(OwnedDatum::Text(text)) => Some(text.clone()),
-      _ => None,
-    },
   }
 }
 

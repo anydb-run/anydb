@@ -301,7 +301,7 @@ fn scalar_function_without_return_is_an_error() {
 }
 
 #[test]
-fn declaration_initializer_is_inside_the_block_savepoint() {
+fn declaration_initializer_bypasses_the_block_handler() {
   let func = compile(
     r#"
     CREATE FUNCTION default_guard() RETURNS int LANGUAGE plpgsql AS $$
@@ -318,8 +318,66 @@ fn declaration_initializer_is_inside_the_block_savepoint() {
     "#,
   );
   let mut host = MockHost::new();
-  let result =
-    invoke(&func, &mut host, &[], CallCfg::nested()).expect("handler catches initializer");
+  // PostgreSQL runs declaration initializers before entering the block's
+  // exception scope, so this block's own handler cannot catch the error.
+  let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("propagates");
+  assert_eq!(error.sqlstate(), "22012");
+  assert_eq!(host.push_cnt, 0);
+  assert_eq!(host.depth, 0);
+}
+
+#[test]
+fn constant_and_not_null_initializers_run_before_the_body() {
+  let constant = compile(
+    r#"
+    CREATE FUNCTION constant_init() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE k CONSTANT int := 42;
+    BEGIN
+      RETURN k;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&constant, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(42)));
+
+  let not_null = compile(
+    r#"
+    CREATE FUNCTION not_null_init() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE x int NOT NULL := 1;
+    BEGIN
+      RETURN x;
+    END;
+    $$;
+    "#,
+  );
+  let result = invoke(&not_null, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(1)));
+}
+
+#[test]
+fn outer_handler_catches_a_declaration_initializer_error() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION outer_guard() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      BEGIN
+        DECLARE bad int := 1 / 0;
+        BEGIN
+          RETURN 0;
+        EXCEPTION WHEN division_by_zero THEN
+          RETURN 99;
+        END;
+      EXCEPTION WHEN division_by_zero THEN
+        RETURN 1;
+      END;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("outer catches");
   assert_eq!(result.scalar, Some(int(1)));
   assert_eq!(host.depth, 0);
 }
@@ -397,6 +455,97 @@ fn exit_leaves_a_labeled_block_from_its_handler() {
 }
 
 #[test]
+fn raise_using_a_named_condition_sets_its_sqlstate() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION named_errcode() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      BEGIN
+        RAISE EXCEPTION USING ERRCODE = 'division_by_zero', MESSAGE = 'named';
+      EXCEPTION WHEN division_by_zero THEN
+        RETURN 1;
+      END;
+      RETURN 0;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(1)));
+}
+
+#[test]
+fn raise_with_format_arguments_populates_the_context() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION formatted_raise() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE message text; context text;
+    BEGIN
+      BEGIN
+        RAISE EXCEPTION 'boom %', 7;
+      EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS message = MESSAGE_TEXT, context = PG_EXCEPTION_CONTEXT;
+      END;
+      RETURN message || '|' || context;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  match result.scalar {
+    Some(OwnedDatum::Text(value)) => {
+      let text = value.as_str();
+      assert!(text.starts_with("boom 7|"), "unexpected text: {text}");
+      assert!(
+        text.contains("PL/pgSQL function"),
+        "missing context: {text}"
+      );
+    }
+    other => panic!("unexpected result: {other:?}"),
+  }
+}
+
+#[test]
+fn runtime_raise_format_still_populates_the_context() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION dynamic_raise(fmt text, arg int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE message text; context text;
+    BEGIN
+      BEGIN
+        RAISE EXCEPTION fmt, arg;
+      EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS message = MESSAGE_TEXT, context = PG_EXCEPTION_CONTEXT;
+      END;
+      RETURN message || '|' || context;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(
+    &func,
+    &mut host,
+    &[text("boom %"), int(7)],
+    CallCfg::nested(),
+  )
+  .expect("runs");
+  match result.scalar {
+    Some(OwnedDatum::Text(value)) => {
+      let text = value.as_str();
+      assert!(text.starts_with("boom 7|"), "unexpected text: {text}");
+      assert!(
+        text.contains("PL/pgSQL function"),
+        "missing context: {text}"
+      );
+    }
+    other => panic!("unexpected result: {other:?}"),
+  }
+}
+
+#[test]
 fn bare_raise_outside_a_handler_is_an_error() {
   let func = compile(
     r#"
@@ -410,4 +559,128 @@ fn bare_raise_outside_a_handler_is_an_error() {
   let mut host = MockHost::new();
   let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("no exception");
   assert_eq!(error.sqlstate(), "P0001");
+}
+
+#[test]
+fn staged_constant_initializer_runs_at_declaration() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION staged_constant(x text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE k CONSTANT text := upper(x);
+    BEGIN
+      RETURN k;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[text("abc")], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(text("ABC")));
+}
+
+#[test]
+fn staged_not_null_initializer_is_checked_at_declaration() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION staged_not_null(x text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE k text NOT NULL := upper(x);
+    BEGIN
+      RETURN k;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[text("abc")], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(text("ABC")));
+}
+
+#[test]
+fn staged_not_null_initializer_rejects_null_before_the_handler() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION staged_not_null_null(x text) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      BEGIN
+        DECLARE k text NOT NULL := upper(x);
+        BEGIN
+          RETURN 0;
+        EXCEPTION WHEN null_value_not_allowed THEN
+          RETURN 2;
+        END;
+      EXCEPTION WHEN null_value_not_allowed THEN
+        RETURN 1;
+      END;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result =
+    invoke(&func, &mut host, &[OwnedDatum::Null], CallCfg::nested()).expect("outer catches");
+  assert_eq!(result.scalar, Some(int(1)));
+  assert_eq!(host.push_cnt, 1);
+}
+
+#[test]
+fn sequential_staged_initializers_see_earlier_variables() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION staged_chain(x text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+      a text := upper(x);
+      b CONSTANT text := a || '!';
+    BEGIN
+      RETURN b;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[text("abc")], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(text("ABC!")));
+}
+
+#[test]
+fn staged_initializer_error_bypasses_the_declaring_handler() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION staged_guard(x int) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      BEGIN
+        DECLARE bad int := (SELECT 1 / 0) + abs(x);
+        BEGIN
+          RETURN 0;
+        EXCEPTION WHEN division_by_zero THEN
+          RETURN 2;
+        END;
+      EXCEPTION WHEN division_by_zero THEN
+        RETURN 1;
+      END;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[int(-3)], CallCfg::nested()).expect("outer catches");
+  assert_eq!(result.scalar, Some(int(1)));
+  assert_eq!(host.push_cnt, 1);
+  assert_eq!(host.depth, 0);
+}
+
+#[test]
+fn constant_record_default_does_not_hit_a_constant_assignment() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION constant_record() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE r CONSTANT record := NULL;
+    BEGIN
+      RETURN 1;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(1)));
 }

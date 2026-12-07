@@ -14,7 +14,7 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::OwnedDatum;
+use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostExpr, RecordValue, Result as VmResult, RoutineCursorSpi,
@@ -134,13 +134,8 @@ fn build_vm<'h, H: PlSqlHost>(
       ParamMode::Variadic => {
         let rest = arg_li.get(arg_idx..).unwrap_or(&[]);
         arg_idx = arg_li.len();
-        let len = i32::try_from(rest.len()).unwrap_or(i32::MAX);
-        declare(
-          &mut vm,
-          &format!("__len_{}", param.var.as_str()),
-          VarValue::Scalar(OwnedDatum::Int4(len)),
-        )?;
-        VarValue::Array(rest.to_vec())
+        let elem_ty = array_elem_type(&param.type_name, rest);
+        VarValue::Scalar(pack_array(elem_ty, rest)?)
       }
       ParamMode::In | ParamMode::InOut => {
         let value = match arg_li.get(arg_idx) {
@@ -183,10 +178,41 @@ fn declare<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
     .map(|_| ())
     .map_err(|err| {
       Error::Internal(match err {
-        anydb_sql_vm::Error::DuplicateVar(_) => "duplicate routine binding",
+        VmError::DuplicateVar(_) => "duplicate routine binding",
         _ => "cannot bind routine variable",
       })
     })
+}
+
+/// Packs routine array elements into the engine's flat array representation.
+fn pack_array(elem_ty: SqlType, item_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+  SqlArray::from_owned_slice(elem_ty, item_li)
+    .map(OwnedDatum::Array)
+    .map_err(|_| Error::raise("42804", "cannot build array value"))
+}
+
+/// Projects the declared `VARIADIC` type text onto an element type.
+fn array_elem_type(type_name: &str, item_li: &[OwnedDatum]) -> SqlType {
+  let base = type_name
+    .trim()
+    .trim_end_matches("[]")
+    .trim_end_matches("array")
+    .trim()
+    .to_ascii_lowercase();
+  match base.as_str() {
+    "int" | "int4" | "integer" => SqlType::Int4,
+    "int2" | "smallint" => SqlType::Int2,
+    "int8" | "bigint" => SqlType::Int8,
+    "text" | "varchar" | "character" | "character varying" | "char" => SqlType::Text,
+    "bool" | "boolean" => SqlType::Bool,
+    "float4" | "real" => SqlType::Float4,
+    "float8" | "double precision" => SqlType::Float8,
+    "numeric" | "decimal" => SqlType::Numeric,
+    _ => item_li
+      .iter()
+      .find_map(OwnedDatum::sql_type)
+      .unwrap_or(SqlType::Text),
+  }
 }
 
 fn record_var(record: Option<&Record>) -> VarValue {
@@ -322,7 +348,16 @@ fn scalar_of<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
   match vm.scope().lookup(name) {
     Some(VarValue::Scalar(value)) => value.clone(),
     Some(VarValue::Null) | None => OwnedDatum::Null,
-    Some(VarValue::Record(_) | VarValue::Array(_)) => OwnedDatum::Null,
+    Some(VarValue::Array(item_li)) => {
+      let elem_ty = item_li
+        .iter()
+        .find_map(OwnedDatum::sql_type)
+        .unwrap_or(SqlType::Text);
+      SqlArray::from_owned_slice(elem_ty, item_li)
+        .map(OwnedDatum::Array)
+        .unwrap_or(OwnedDatum::Null)
+    }
+    Some(VarValue::Record(_)) => OwnedDatum::Null,
   }
 }
 
@@ -387,6 +422,23 @@ impl<H: PlSqlHost> RoutineHostSpi for VmHost<'_, H> {
       return Ok(MemCursor::one(
         arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null),
       ));
+    }
+    if let Some(rest) = sql.strip_prefix(&format!("{EXPR_MARKER}a:")) {
+      let value = match rest {
+        "get" => eval_array_get(arg_li)?,
+        "set" => eval_array_set(arg_li)?,
+        _ => {
+          return Err(VmError::raised(Diagnostic::new(
+            "XX000",
+            "unknown array marker",
+          )));
+        }
+      };
+      return Ok(MemCursor::one(value));
+    }
+    if sql.starts_with(&format!("{EXPR_MARKER}f:")) {
+      let value = eval_format(arg_li)?;
+      return Ok(MemCursor::one(value));
     }
     if sql.starts_with(&format!("{EXPR_MARKER}c:")) {
       let value = eval_concat(arg_li)?;
@@ -456,6 +508,133 @@ impl<H: PlSqlHost> RoutineHostSpi for VmHost<'_, H> {
 
   async fn checkpoint(&mut self) -> VmResult<()> {
     Ok(())
+  }
+}
+
+/// Expands the `%` placeholders of one runtime `RAISE` format.
+fn eval_format(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+  let template = match arg_li.first() {
+    Some(OwnedDatum::Text(text)) => text.as_str().to_owned(),
+    _ => String::from("raised condition"),
+  };
+  let value_li = arg_li.get(1..).unwrap_or(&[]);
+  let mut out = String::new();
+  let mut rest = template.as_str();
+  let mut index = 0usize;
+  while let Some(position) = rest.find('%') {
+    out.push_str(&rest[..position]);
+    let tail = &rest[position + 1..];
+    if let Some(tail) = tail.strip_prefix('%') {
+      out.push('%');
+      rest = tail;
+    } else if let Some(value) = value_li.get(index) {
+      if value.is_null() {
+        out.push_str("<NULL>");
+      } else {
+        out.push_str(&format_datum(value));
+      }
+      index += 1;
+      rest = tail;
+    } else {
+      out.push('%');
+      rest = tail;
+    }
+  }
+  out.push_str(rest);
+  Ok(OwnedDatum::Text(LocalHipStr::from(out)))
+}
+
+/// Reads one one-based array element, returning `NULL` outside the bounds.
+fn eval_array_get(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+  let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let index = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  if array.is_null() || index.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  let OwnedDatum::Array(array) = array else {
+    return Err(VmError::raised(Diagnostic::new(
+      "42804",
+      "cannot subscript a non-array value",
+    )));
+  };
+  let Some(position) = scalar_i64(&index) else {
+    return Err(VmError::raised(Diagnostic::new(
+      "42804",
+      "array subscript must be an integer",
+    )));
+  };
+  if position < 1 {
+    return Ok(OwnedDatum::Null);
+  }
+  let Ok(position) = usize::try_from(position - 1) else {
+    return Ok(OwnedDatum::Null);
+  };
+  Ok(
+    array
+      .as_ref()
+      .get_owned(position)
+      .unwrap_or(OwnedDatum::Null),
+  )
+}
+
+/// Rebuilds one array with a single element replaced, extending with `NULL`s.
+fn eval_array_set(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+  let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  let index = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
+  let value = arg_li.get(2).cloned().unwrap_or(OwnedDatum::Null);
+  let (mut item_li, elem_ty) = match &array {
+    OwnedDatum::Null => (Vec::new(), value.sql_type().unwrap_or(SqlType::Text)),
+    OwnedDatum::Array(array) => {
+      let reader = array.as_ref();
+      let item_li = (0..reader.len())
+        .map(|idx| reader.get_owned(idx).unwrap_or(OwnedDatum::Null))
+        .collect();
+      (item_li, reader.elem_type())
+    }
+    _ => {
+      return Err(VmError::raised(Diagnostic::new(
+        "42804",
+        "cannot subscript a non-array value",
+      )));
+    }
+  };
+  let Some(position) = scalar_i64(&index) else {
+    return Err(VmError::raised(Diagnostic::new(
+      "42804",
+      "array subscript must be an integer",
+    )));
+  };
+  if position < 1 {
+    return Err(VmError::raised(Diagnostic::new(
+      "2202E",
+      "array subscript out of range",
+    )));
+  }
+  let position = usize::try_from(position - 1)
+    .map_err(|_| VmError::raised(Diagnostic::new("2202E", "array subscript out of range")))?;
+  if item_li.len() <= position {
+    item_li.resize(position + 1, OwnedDatum::Null);
+  }
+  item_li[position] = value;
+  SqlArray::from_owned_slice(elem_ty, &item_li)
+    .map(OwnedDatum::Array)
+    .map_err(|_| VmError::raised(Diagnostic::new("42804", "cannot build array value")))
+}
+
+/// Converts one integer datum into an `i64` subscript.
+fn scalar_i64(value: &OwnedDatum) -> Option<i64> {
+  match value {
+    OwnedDatum::Int1(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int2(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int4(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Int8(inner) => Some(*inner),
+    OwnedDatum::Uint1(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint2(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint4(inner) => Some(i64::from(*inner)),
+    OwnedDatum::Uint8(inner) => i64::try_from(*inner).ok(),
+    OwnedDatum::Int128(inner) => i64::try_from(*inner).ok(),
+    OwnedDatum::Uint128(inner) => i64::try_from(*inner).ok(),
+    _ => None,
   }
 }
 

@@ -5,11 +5,12 @@ use core::{
   ffi::{CStr, c_char, c_int, c_void},
   mem::size_of,
   ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
+  result::Result as CoreResult,
   slice,
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
 use hipstr::{LocalHipByt, LocalHipStr};
 use uuid::Uuid;
 
@@ -19,7 +20,7 @@ use crate::{
   error::{AbiError, Result},
   error_shim::{raise_now, raise_pg_error_owned},
   ffi::ffi_guard,
-  memctx::{palloc, palloc0},
+  memctx::{MemErr, palloc, palloc0, try_palloc},
 };
 
 /// Header size of an uncompressed 4-byte PostgreSQL `varlena`.
@@ -68,24 +69,16 @@ pub unsafe fn varlena_to_bytes<'a>(ptr: *const c_void) -> &'a [u8] {
   unsafe { slice::from_raw_parts(ptr.cast::<u8>().add(VARHDRSZ), payload_len) }
 }
 
-/// Allocates a 4-byte uncompressed PostgreSQL `varlena*` containing `bytes` in the active `MemoryContext`.
-#[must_use]
-pub fn bytes_to_varlena(bytes: &[u8]) -> *mut c_void {
+/// Fallible `bytes_to_varlena` for callers that must drop heap locals before raising.
+pub(crate) fn try_bytes_to_varlena(bytes: &[u8]) -> CoreResult<*mut c_void, MemErr> {
   let Some(total) = VARHDRSZ.checked_add(bytes.len()) else {
-    raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, "varlena size overflow");
+    return Err(MemErr::ProgramLimit("varlena size overflow"));
   };
   // PostgreSQL stores the length in 30 bits after the 2-bit tag.
   if total > MAX_ALLOC_SIZE {
-    raise_now(
-      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      "varlena size exceeds 1 GiB",
-    );
+    return Err(MemErr::ProgramLimit("varlena size exceeds 1 GiB"));
   }
-  // SAFETY: Allocates `total` bytes in current thread's `MemoryContext`.
-  let mem = unsafe { palloc(total).cast::<u8>() };
-  if mem.is_null() {
-    return null_mut();
-  }
+  let mem = try_palloc(total)?.cast::<u8>();
   let hdr_bytes = ((total as u32) << 2).to_le_bytes();
   // SAFETY: `mem` holds at least `total >= 4` bytes; writes 4-byte LE header + payload.
   unsafe {
@@ -94,7 +87,16 @@ pub fn bytes_to_varlena(bytes: &[u8]) -> *mut c_void {
       copy_nonoverlapping(bytes.as_ptr(), mem.add(VARHDRSZ), bytes.len());
     }
   }
-  mem.cast::<c_void>()
+  Ok(mem.cast::<c_void>())
+}
+
+/// Allocates a 4-byte uncompressed PostgreSQL `varlena*` containing `bytes` in the active `MemoryContext`.
+#[must_use]
+pub fn bytes_to_varlena(bytes: &[u8]) -> *mut c_void {
+  match try_bytes_to_varlena(bytes) {
+    Ok(ptr) => ptr,
+    Err(err) => err.raise(),
+  }
 }
 
 /// Exported PostgreSQL `pg_detoast_datum`.
@@ -197,15 +199,19 @@ fn parse_uuid_text(raw: &str) -> Option<[u8; 16]> {
   Some(out)
 }
 
-/// Formats 16 UUID bytes as canonical lowercase `8-4-4-4-12` text.
-fn format_uuid_text(bytes: &[u8; 16]) -> String {
-  use core::fmt::Write as _;
-  let mut out = String::with_capacity(36);
+/// Formats 16 UUID bytes as canonical lowercase `8-4-4-4-12` text plus NUL.
+fn format_uuid_bytes(bytes: &[u8; 16]) -> [u8; 37] {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = [0u8; 37];
+  let mut pos = 0;
   for (idx, byte) in bytes.iter().enumerate() {
     if matches!(idx, 4 | 6 | 8 | 10) {
-      out.push('-');
+      out[pos] = b'-';
+      pos += 1;
     }
-    let _ = write!(out, "{byte:02x}");
+    out[pos] = HEX[usize::from(*byte >> 4)];
+    out[pos + 1] = HEX[usize::from(*byte & 0x0F)];
+    pos += 2;
   }
   out
 }
@@ -288,17 +294,14 @@ pub unsafe extern "C" fn uuid_out(fcinfo: *mut FunctionCallInfoBaseData) -> PgDa
     let mut bytes = [0u8; 16];
     // SAFETY: Caller guarantees 16 readable bytes.
     unsafe { copy_nonoverlapping(uuid.cast::<u8>(), bytes.as_mut_ptr(), 16) };
-    let text = format_uuid_text(&bytes);
-    // SAFETY: Allocates `text.len() + 1` bytes in the active `MemoryContext`.
-    let out = unsafe { palloc(text.len() + 1).cast::<u8>() };
+    let text = format_uuid_bytes(&bytes);
+    // SAFETY: Allocates 37 bytes in the active `MemoryContext`.
+    let out = unsafe { palloc(text.len()).cast::<u8>() };
     if out.is_null() {
       return 0;
     }
-    // SAFETY: `out` owns `text.len() + 1` writable bytes.
-    unsafe {
-      copy_nonoverlapping(text.as_ptr(), out, text.len());
-      *out.add(text.len()) = 0;
-    }
+    // SAFETY: `out` owns `text.len()` writable bytes and `text` ends with NUL.
+    unsafe { copy_nonoverlapping(text.as_ptr(), out, text.len()) };
     out as PgDatum
   })
 }

@@ -103,6 +103,9 @@ impl PlSqlHost for MockHost {
 
   fn eval_expr(&mut self, sql: &str, param_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     self.eval_li.push((sql.to_owned(), param_li.to_vec()));
+    if sql == "SELECT 1 / 0" {
+      return Err(Error::raise("22012", "division by zero"));
+    }
     if sql == "now()" {
       return Ok(OwnedDatum::Text("2026-01-01 00:00:00+00".into()));
     }

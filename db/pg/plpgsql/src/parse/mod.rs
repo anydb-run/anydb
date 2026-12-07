@@ -11,6 +11,7 @@ mod sql;
 use anydb_base::OwnedDatum;
 use anydb_parser::{NumKind, Tag, Token, TokenKind};
 
+pub(crate) use self::sql::infer_dynamic_out_col_li;
 use crate::{
   ast::{
     BlockAst, ColAst, FunctionAst, FunctionKind, ParamAst, ParamMode, ReturnAst, SqlAst, Volatility,
@@ -67,7 +68,7 @@ const FUNCTION_OPTION: &[&str] = &[
   "strict",
   "security",
   "cost",
-  "row_li",
+  "rows",
   "parallel",
   "leakproof",
   "window",
@@ -241,7 +242,7 @@ impl<'a> Parser<'a> {
           self.cursor.bump()?;
         }
       } else if self.cursor.eat_word("cost")?
-        || self.cursor.eat_word("row_li")?
+        || self.cursor.eat_word("rows")?
         || self.cursor.eat_word("parallel")?
       {
         self.cursor.bump()?;

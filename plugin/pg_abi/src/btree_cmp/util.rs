@@ -11,7 +11,7 @@ use std::net::IpAddr;
 
 use crate::{
   abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
-  varlena::{bytes_to_varlena, varlena_to_bytes},
+  varlena::{bytes_to_varlena, try_bytes_to_varlena, varlena_to_bytes},
 };
 
 /// PostgreSQL microseconds per day (`USECS_PER_DAY`).
@@ -417,7 +417,13 @@ pub(super) unsafe fn varbit_from_cstring(text: *const c_char) -> PgDatum {
       payload_li[4 + idx / 8] |= 0x80 >> (idx % 8);
     }
   }
-  bytes_to_varlena(&payload_li) as PgDatum
+  let result = try_bytes_to_varlena(&payload_li);
+  drop(bit_li);
+  drop(payload_li);
+  match result {
+    Ok(ptr) => ptr as PgDatum,
+    Err(err) => err.raise(),
+  }
 }
 
 /// Parses an `inet` literal (address plus optional `/prefix`).
@@ -440,20 +446,25 @@ pub(super) unsafe fn inet_from_cstring(text: *const c_char) -> PgDatum {
   let Ok(addr) = addr_part.parse::<IpAddr>() else {
     return 0;
   };
-  let (family, ip_byte_li, max_bits) = match addr {
-    IpAddr::V4(v4) => (PGSQL_AF_INET, v4.octets().to_vec(), 32u8),
-    IpAddr::V6(v6) => (PGSQL_AF_INET6, v6.octets().to_vec(), 128u8),
+  // PostgreSQL's `inet` payload is family, prefix bits, then 16 address bytes.
+  let mut payload = [0u8; 18];
+  let (family, max_bits) = match addr {
+    IpAddr::V4(v4) => {
+      payload[2..6].copy_from_slice(&v4.octets());
+      (PGSQL_AF_INET, 32u8)
+    }
+    IpAddr::V6(v6) => {
+      payload[2..18].copy_from_slice(&v6.octets());
+      (PGSQL_AF_INET6, 128u8)
+    }
   };
   let bits = bits_part
     .and_then(|bits| bits.parse::<u8>().ok())
     .filter(|bits| *bits <= max_bits)
     .unwrap_or(max_bits);
-  let mut payload_li = Vec::with_capacity(18);
-  payload_li.push(family);
-  payload_li.push(bits);
-  payload_li.resize(18, 0);
-  payload_li[2..2 + ip_byte_li.len()].copy_from_slice(&ip_byte_li);
-  bytes_to_varlena(&payload_li) as PgDatum
+  payload[0] = family;
+  payload[1] = bits;
+  bytes_to_varlena(&payload) as PgDatum
 }
 
 /// Compares the first `bits` bits of two equal-length network addresses (`bitncmp`).

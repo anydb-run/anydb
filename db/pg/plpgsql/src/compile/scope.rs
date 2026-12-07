@@ -1,9 +1,13 @@
 //! Compile-time bindings, static type categories and the record-field pre-scan.
 
+use anydb_base::OwnedDatum;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::ast::{BlockAst, ExprAst, ExprKind, QueryAst, RaiseAst, SqlAst, SqlPiece, Stmt, Target};
+use crate::{
+  ast::{BlockAst, ExprAst, ExprKind, QueryAst, RaiseAst, SqlAst, SqlPiece, Stmt, Target},
+  parse::infer_dynamic_out_col_li,
+};
 
 /// Coarse static category used only to choose native VM operators over the
 /// host-expression escape hatch.
@@ -89,6 +93,11 @@ pub(crate) struct VarBind {
 pub(crate) struct ScopeFrame {
   /// Bindings declared in this frame.
   pub(super) bind_li: Vec<VarBind>,
+  /// Record-assignment markers installed by this frame.
+  ///
+  /// Each entry stores the previous mapping so `pop_scope` restores an outer
+  /// record that an inner declaration shadowed.
+  pub(super) record_flag_saved_li: Vec<(String, Option<LocalHipStr<'static>>)>,
 }
 
 /// Whether a declared type text names a composite record.
@@ -480,14 +489,26 @@ fn add_query_field_li_stmt(
     }
     Stmt::Sql(sql) => add_sql_into_col_li(sql, record_set, map),
     Stmt::Execute {
-      into: Some(into), ..
+      sql,
+      into: Some(into),
+      ..
     } => {
+      // A constant dynamic statement still reveals its own column list, so a
+      // record declared for it does not have to carry every branch's fields.
+      let inferred = match &sql.kind {
+        ExprKind::Const(OwnedDatum::Text(text)) => {
+          infer_dynamic_out_col_li(text.as_str()).unwrap_or_default()
+        }
+        _ => Vec::new(),
+      };
       for target in &into.target_li {
         if let Target::Var(name) = target
           && record_set.contains(&name.to_ascii_lowercase())
         {
-          // Dynamic SQL has no compile-time column list; field usage wins.
           map.entry(name.to_ascii_lowercase()).or_default();
+          for col in &inferred {
+            push_field(map, name, col);
+          }
         }
       }
     }

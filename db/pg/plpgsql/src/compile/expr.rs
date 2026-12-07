@@ -7,16 +7,16 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  ArithOp, CaseWhen, CompareOp, DeclareStmt, ExecuteStmt, LogicalOp, RoutineExpr, RoutinePlace,
-  RoutineStmt, SqlSource, TruthValue,
+  ArithOp, CaseWhen, CompareOp, DeclareStmt, ExecuteStmt, HostExpr, IfBranch, IfStmt, LogicalOp,
+  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, TruthValue,
 };
 use hipstr::LocalHipStr;
 
-use super::{Compiler, and_expr, equal_expr, host_call_sql, or_expr, scope::Ty};
+use super::{Compiler, and_expr, assign_stmt, equal_expr, host_call_sql, scope::Ty};
 use crate::{
   ast::{ExprAst, ExprKind},
   error::{Error, Result},
-  ir::{concat_marker, host_marker, like_marker},
+  ir::{array_get_marker, concat_marker, host_marker, like_marker},
   value::{BinOp, UnOp},
 };
 
@@ -77,30 +77,14 @@ impl Compiler {
         }
         let vm_name = bind.vm_name.clone();
         let index = self.lower_expr(index, body, temp_li)?;
-        let len_var = LocalHipStr::from(format!("__len_{}", vm_name.as_str()));
-        let in_range = and_expr(
-          RoutineExpr::Compare {
-            op: CompareOp::Ge,
-            left: Box::new(index.clone()),
-            right: Box::new(RoutineExpr::Constant(OwnedDatum::Int4(1))),
-          },
-          RoutineExpr::Compare {
-            op: CompareOp::Le,
-            left: Box::new(index.clone()),
-            right: Box::new(RoutineExpr::Variable(len_var)),
-          },
-        );
-        Ok(RoutineExpr::Case {
-          operand: None,
-          when_li: vec![CaseWhen {
-            when: in_range,
-            then: RoutineExpr::Index {
-              base: Box::new(RoutineExpr::Variable(vm_name)),
-              index: Box::new(index),
-            },
-          }],
-          else_expr: Some(Box::new(RoutineExpr::Constant(OwnedDatum::Null))),
-        })
+        // Arrays live in scalar storage, so the host adapter performs the
+        // bounds check and element decode in one step.
+        self.host_eval_marker(
+          array_get_marker(),
+          vec![RoutineExpr::Variable(vm_name), index],
+          body,
+          temp_li,
+        )
       }
       ExprKind::Call(name, arg_li) => {
         let mut lowered = Vec::with_capacity(arg_li.len());
@@ -140,11 +124,28 @@ impl Compiler {
         let value = self.lower_expr(inner, body, temp_li)?;
         let mut combined = None;
         for item in list {
-          let item = self.lower_expr(item, body, temp_li)?;
+          let mut item_body = Vec::new();
+          let mut item_temp_li = Vec::new();
+          let item = self.lower_expr(item, &mut item_body, &mut item_temp_li)?;
           let test = equal_expr(value.clone(), item);
           combined = Some(match combined {
-            Some(prev) => or_expr(prev, test),
-            None => test,
+            None => {
+              // The first comparison always runs when the `IN` is evaluated.
+              body.extend(item_body);
+              temp_li.extend(item_temp_li);
+              test
+            }
+            Some(prev) => self.lower_logical_value(
+              LogicalOp::Or,
+              prev,
+              StagedExpr {
+                value: test,
+                body: item_body,
+                temp_li: item_temp_li,
+              },
+              body,
+              temp_li,
+            )?,
           });
         }
         let Some(combined) = combined else {
@@ -186,30 +187,13 @@ impl Compiler {
         operand,
         when_li,
         else_expr,
-      } => {
-        let operand = match operand {
-          Some(operand) => Some(Box::new(self.lower_expr(operand, body, temp_li)?)),
-          None => None,
-        };
-        let mut compiled = Vec::with_capacity(when_li.len());
-        for (cond, result) in when_li {
-          let cond = self.lower_expr(cond, body, temp_li)?;
-          let result = self.lower_expr(result, body, temp_li)?;
-          compiled.push(CaseWhen {
-            when: cond,
-            then: result,
-          });
-        }
-        let else_expr = match else_expr {
-          Some(else_expr) => Some(Box::new(self.lower_expr(else_expr, body, temp_li)?)),
-          None => None,
-        };
-        Ok(RoutineExpr::Case {
-          operand,
-          when_li: compiled,
-          else_expr,
-        })
-      }
+      } => self.lower_case_expr(
+        operand.as_deref(),
+        when_li,
+        else_expr.as_deref(),
+        body,
+        temp_li,
+      ),
     }
   }
 
@@ -224,18 +208,31 @@ impl Compiler {
     let left_ty = self.ty_of(lhs);
     let right_ty = self.ty_of(rhs);
     let left = self.lower_expr(lhs, body, temp_li)?;
+    if matches!(op, BinOp::And | BinOp::Or) {
+      // The right operand may emit host-evaluation statements; keep them in a
+      // scratch body so they run only when SQL short-circuiting reaches them.
+      let mut rhs_body = Vec::new();
+      let mut rhs_temp_li = Vec::new();
+      let right = self.lower_expr(rhs, &mut rhs_body, &mut rhs_temp_li)?;
+      let logical = if op == BinOp::And {
+        LogicalOp::And
+      } else {
+        LogicalOp::Or
+      };
+      return self.lower_logical_value(
+        logical,
+        left,
+        StagedExpr {
+          value: right,
+          body: rhs_body,
+          temp_li: rhs_temp_li,
+        },
+        body,
+        temp_li,
+      );
+    }
     let right = self.lower_expr(rhs, body, temp_li)?;
     match op {
-      BinOp::And => Ok(RoutineExpr::Logical {
-        op: LogicalOp::And,
-        left: Box::new(left),
-        right: Box::new(right),
-      }),
-      BinOp::Or => Ok(RoutineExpr::Logical {
-        op: LogicalOp::Or,
-        left: Box::new(left),
-        right: Box::new(right),
-      }),
       BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
         Ok(RoutineExpr::Compare {
           op: compare_op(op),
@@ -256,7 +253,218 @@ impl Compiler {
           right: Box::new(right),
         })
       }
+      BinOp::And | BinOp::Or => Err(Error::Internal("logical operator lowered twice")),
     }
+  }
+
+  /// Lowers `left AND right` / `left OR right` with SQL short-circuiting.
+  ///
+  /// Pure right operands stay in a native [`RoutineExpr::Logical`], which the
+  /// VM evaluates lazily. When lowering the right operand emitted statements,
+  /// those statements are staged inside `IF` branches so `FALSE AND ...` and
+  /// `TRUE OR ...` never run them.
+  pub(super) fn lower_logical_value(
+    &mut self,
+    op: LogicalOp,
+    left: RoutineExpr,
+    right: StagedExpr,
+    body: &mut Vec<RoutineStmt>,
+    temp_li: &mut Vec<DeclareStmt>,
+  ) -> Result<RoutineExpr> {
+    let StagedExpr {
+      value: right,
+      body: right_body,
+      temp_li: right_temp_li,
+    } = right;
+    if right_body.is_empty() {
+      temp_li.extend(right_temp_li);
+      return Ok(RoutineExpr::Logical {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+      });
+    }
+    let temp = self.fresh_temp(temp_li);
+    let left_true = truth_test(&left, true);
+    let left_false = truth_test(&left, false);
+    match op {
+      LogicalOp::And => {
+        let then_block = staged_block(
+          right_temp_li.clone(),
+          right_body.clone(),
+          &temp,
+          right.clone(),
+        );
+        let false_block = block_of(
+          Vec::new(),
+          vec![assign_stmt(
+            &temp,
+            RoutineExpr::Constant(OwnedDatum::Bool(false)),
+          )],
+        );
+        let else_block = {
+          let mut else_body = right_body;
+          let value = case_truth(&right, false, false);
+          else_body.push(assign_stmt(&temp, value));
+          block_of(right_temp_li, else_body)
+        };
+        body.push(RoutineStmt::If(Box::new(IfStmt {
+          branch_li: vec![
+            IfBranch {
+              condition: left_true,
+              body: Box::new(then_block),
+            },
+            IfBranch {
+              condition: left_false,
+              body: Box::new(false_block),
+            },
+          ],
+          else_block: Some(Box::new(else_block)),
+        })));
+      }
+      LogicalOp::Or => {
+        let true_block = block_of(
+          Vec::new(),
+          vec![assign_stmt(
+            &temp,
+            RoutineExpr::Constant(OwnedDatum::Bool(true)),
+          )],
+        );
+        let then_block = staged_block(
+          right_temp_li.clone(),
+          right_body.clone(),
+          &temp,
+          right.clone(),
+        );
+        let else_block = {
+          let mut else_body = right_body;
+          let value = case_truth(&right, true, true);
+          else_body.push(assign_stmt(&temp, value));
+          block_of(right_temp_li, else_body)
+        };
+        body.push(RoutineStmt::If(Box::new(IfStmt {
+          branch_li: vec![
+            IfBranch {
+              condition: left_true,
+              body: Box::new(true_block),
+            },
+            IfBranch {
+              condition: left_false,
+              body: Box::new(then_block),
+            },
+          ],
+          else_block: Some(Box::new(else_block)),
+        })));
+      }
+    }
+    Ok(RoutineExpr::Variable(temp))
+  }
+
+  /// Lowers an expression-level `CASE`, staging arm results behind guards.
+  fn lower_case_expr(
+    &mut self,
+    operand: Option<&ExprAst>,
+    when_li: &[(ExprAst, ExprAst)],
+    else_expr: Option<&ExprAst>,
+    body: &mut Vec<RoutineStmt>,
+    temp_li: &mut Vec<DeclareStmt>,
+  ) -> Result<RoutineExpr> {
+    let operand = match operand {
+      Some(operand) => Some(self.lower_expr(operand, body, temp_li)?),
+      None => None,
+    };
+    let operand = self.bind_operand_once(operand, body, temp_li);
+    let mut arm_li = Vec::with_capacity(when_li.len());
+    let mut effectful = false;
+    for (cond, result) in when_li {
+      let mut cond_body = Vec::new();
+      let mut cond_temp_li = Vec::new();
+      let cond_value = self.lower_expr(cond, &mut cond_body, &mut cond_temp_li)?;
+      let mut result_body = Vec::new();
+      let mut result_temp_li = Vec::new();
+      let result_value = self.lower_expr(result, &mut result_body, &mut result_temp_li)?;
+      effectful |= !cond_body.is_empty() || !result_body.is_empty();
+      arm_li.push(CaseArm {
+        condition: cond_value,
+        cond_body,
+        cond_temp_li,
+        result: result_value,
+        result_body,
+        result_temp_li,
+      });
+    }
+    let else_scratch = match else_expr {
+      Some(else_expr) => {
+        let mut else_body = Vec::new();
+        let mut else_temp_li = Vec::new();
+        let value = self.lower_expr(else_expr, &mut else_body, &mut else_temp_li)?;
+        effectful |= !else_body.is_empty();
+        Some((value, else_body, else_temp_li))
+      }
+      None => None,
+    };
+    if !effectful {
+      let mut compiled = Vec::with_capacity(arm_li.len());
+      for arm in arm_li {
+        temp_li.extend(arm.cond_temp_li);
+        temp_li.extend(arm.result_temp_li);
+        compiled.push(CaseWhen {
+          when: arm.condition,
+          then: arm.result,
+        });
+      }
+      let else_expr = match else_scratch {
+        Some((value, _body, else_temp_li)) => {
+          temp_li.extend(else_temp_li);
+          Some(Box::new(value))
+        }
+        None => None,
+      };
+      return Ok(RoutineExpr::Case {
+        operand: operand.map(Box::new),
+        when_li: compiled,
+        else_expr,
+      });
+    }
+    let result_var = self.fresh_temp(temp_li);
+    let mut tail = match else_scratch {
+      Some((value, mut else_body, else_temp_li)) => {
+        else_body.push(assign_stmt(&result_var, value));
+        Some(Box::new(block_of(else_temp_li, else_body)))
+      }
+      None => Some(Box::new(block_of(
+        Vec::new(),
+        vec![assign_stmt(
+          &result_var,
+          RoutineExpr::Constant(OwnedDatum::Null),
+        )],
+      ))),
+    };
+    for arm in arm_li.into_iter().rev() {
+      let condition = match &operand {
+        Some(operand) => equal_expr(operand.clone(), arm.condition),
+        None => arm.condition,
+      };
+      let then_block = staged_block(arm.result_temp_li, arm.result_body, &result_var, arm.result);
+      let mut wrapper_body = arm.cond_body;
+      wrapper_body.push(RoutineStmt::If(Box::new(IfStmt {
+        branch_li: vec![IfBranch {
+          condition,
+          body: Box::new(then_block),
+        }],
+        else_block: tail,
+      })));
+      tail = Some(Box::new(block_of(arm.cond_temp_li, wrapper_body)));
+    }
+    let Some(tail) = tail else {
+      return Ok(RoutineExpr::Constant(OwnedDatum::Null));
+    };
+    let RoutineBlock {
+      decl_li, body_li, ..
+    } = *tail;
+    body.extend(body_li);
+    temp_li.extend(decl_li);
+    Ok(RoutineExpr::Variable(result_var))
   }
 
   fn ty_of(&self, expr: &ExprAst) -> Ty {
@@ -302,7 +510,12 @@ impl Compiler {
     }
   }
 
-  /// Emits one host-evaluated scalar into a temporary and returns its read.
+  /// Lowers one host-evaluated scalar.
+  ///
+  /// An argument-free expression becomes a [`RoutineExpr::HostExpr`] so the VM
+  /// evaluates it lazily wherever it appears. Expressions that need bound
+  /// values use the synthetic `Execute` marker because the shared VM does not
+  /// evaluate `HostExpr::arg_li`.
   fn host_eval(
     &mut self,
     sql: String,
@@ -310,6 +523,12 @@ impl Compiler {
     body: &mut Vec<RoutineStmt>,
     temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
+    if arg_li.is_empty() {
+      return Ok(RoutineExpr::HostExpr(Box::new(HostExpr {
+        sql: LocalHipStr::from(sql),
+        arg_li: Vec::new(),
+      })));
+    }
     self.host_eval_marker(host_marker(&sql), arg_li, body, temp_li)
   }
 
@@ -330,6 +549,72 @@ impl Compiler {
       strict: false,
     })));
     Ok(RoutineExpr::Variable(temp))
+  }
+}
+
+/// One lowered value plus the statements and temporaries that compute it.
+pub(super) struct StagedExpr {
+  /// Lowered result expression.
+  pub(super) value: RoutineExpr,
+  /// Statements that must run before the value is read.
+  pub(super) body: Vec<RoutineStmt>,
+  /// Temporaries the statements declare.
+  pub(super) temp_li: Vec<DeclareStmt>,
+}
+
+/// One staged `CASE` arm: predicate, result and the statements needed for each.
+struct CaseArm {
+  condition: RoutineExpr,
+  cond_body: Vec<RoutineStmt>,
+  cond_temp_li: Vec<DeclareStmt>,
+  result: RoutineExpr,
+  result_body: Vec<RoutineStmt>,
+  result_temp_li: Vec<DeclareStmt>,
+}
+
+/// Builds one block with declarations and a statement list.
+fn block_of(decl_li: Vec<DeclareStmt>, body_li: Vec<RoutineStmt>) -> RoutineBlock {
+  RoutineBlock {
+    label: None,
+    decl_li,
+    body_li,
+    handler_li: Vec::new(),
+  }
+}
+
+/// Appends one assignment and wraps the staged statements in a block.
+fn staged_block(
+  decl_li: Vec<DeclareStmt>,
+  mut body_li: Vec<RoutineStmt>,
+  target: &LocalHipStr<'static>,
+  value: RoutineExpr,
+) -> RoutineBlock {
+  body_li.push(assign_stmt(target, value));
+  block_of(decl_li, body_li)
+}
+
+/// Builds `value IS TRUE` or `value IS FALSE`.
+fn truth_test(value: &RoutineExpr, expected: bool) -> RoutineExpr {
+  RoutineExpr::IsTruth {
+    expr: Box::new(value.clone()),
+    expected: if expected {
+      TruthValue::True
+    } else {
+      TruthValue::False
+    },
+    negated: false,
+  }
+}
+
+/// Builds `CASE WHEN value IS <expected> THEN <result> ELSE NULL END`.
+fn case_truth(value: &RoutineExpr, expected: bool, result: bool) -> RoutineExpr {
+  RoutineExpr::Case {
+    operand: None,
+    when_li: vec![CaseWhen {
+      when: truth_test(value, expected),
+      then: RoutineExpr::Constant(OwnedDatum::Bool(result)),
+    }],
+    else_expr: Some(Box::new(RoutineExpr::Constant(OwnedDatum::Null))),
   }
 }
 

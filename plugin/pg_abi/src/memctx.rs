@@ -31,7 +31,7 @@ const MCXT_ALLOC_ZERO: c_int = 0x04;
 /// borrow before it jumps, so a later `CallArenaGuard::drop` never observes a
 /// permanently borrowed runtime.
 #[derive(Clone, Copy)]
-enum MemErr {
+pub(crate) enum MemErr {
   /// Request exceeds PostgreSQL's `MaxAllocSize` or produces an invalid layout.
   ProgramLimit(&'static str),
   /// The backing allocator returned null for a required allocation.
@@ -40,7 +40,9 @@ enum MemErr {
 
 impl MemErr {
   /// Raises the deferred PostgreSQL `ERROR` after the runtime borrow is gone.
-  fn raise(self) -> ! {
+  ///
+  /// Callers must drop every heap local first: the jump skips Rust `Drop` frames.
+  pub(crate) fn raise(self) -> ! {
     match self {
       Self::ProgramLimit(message) => raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, message),
       Self::OutOfMemory => raise_now(SQLSTATE_OUT_OF_MEMORY, "out of memory"),
@@ -348,6 +350,27 @@ pub fn current_memory_context() -> *mut c_void {
   })
 }
 
+/// Fallible `palloc` for callers that drop heap locals before [`MemErr::raise`].
+pub(crate) fn try_palloc(size: usize) -> Result<*mut c_void, MemErr> {
+  MEM_RUNTIME.with(|rt| {
+    let mut rt = rt.borrow_mut();
+    let cid = rt.current_or_top_id();
+    rt.alloc_in(cid, size, false, false)
+  })
+}
+
+/// Fallible `MemoryContextAlloc` that returns the error instead of raising.
+pub(crate) fn try_memory_context_alloc(
+  context: *mut c_void,
+  size: usize,
+) -> Result<*mut c_void, MemErr> {
+  MEM_RUNTIME.with(|rt| {
+    let mut rt = rt.borrow_mut();
+    let cid = rt.alloc_target_id(context);
+    rt.alloc_in(cid, size, false, false)
+  })
+}
+
 /// RAII temporary call memory context protecting per-function C allocations (freed even after `siglongjmp`).
 pub struct CallArenaGuard {
   call_ctx: *mut c_void,
@@ -482,13 +505,16 @@ pub unsafe extern "C" fn pstrdup(src: *const c_char) -> *mut c_char {
     }
     // SAFETY: Computes the C string length with `strlen`.
     let len = unsafe { libc::strlen(src) };
-    // SAFETY: Allocates `len + 1` bytes in current context and copies including trailing NUL.
+    let Some(capacity) = len.checked_add(1) else {
+      return null_mut();
+    };
+    // SAFETY: Allocates `capacity` bytes in current context and copies including trailing NUL.
     unsafe {
-      let dst = palloc(len + 1).cast::<u8>();
+      let dst = palloc(capacity).cast::<u8>();
       if dst.is_null() {
         return null_mut();
       }
-      copy_nonoverlapping(src.cast::<u8>(), dst, len + 1);
+      copy_nonoverlapping(src.cast::<u8>(), dst, capacity);
       dst.cast::<c_char>()
     }
   })

@@ -17,7 +17,7 @@ use crate::{
   abi_type::{PgDatum, PgOid},
   error_shim::raise_pg_error_owned,
   ffi::ffi_guard,
-  memctx::{palloc, pfree},
+  memctx::{MemErr, palloc, pfree, try_palloc},
   srf::{
     desc::{
       PgTupleDesc, create_template_tuple_desc, form_attr_base, tuple_desc_free,
@@ -376,16 +376,34 @@ pub unsafe extern "C" fn spi_getvalue(
     let Some(text) = text_opt else {
       return null_mut();
     };
-    // SAFETY: Allocates NUL-terminated string via `palloc` matching PG `SPI_getvalue` semantics.
-    unsafe {
-      let buf = palloc(text.len() + 1).cast::<u8>();
-      if !buf.is_null() {
-        copy_nonoverlapping(text.as_ptr(), buf, text.len());
-        *buf.add(text.len()) = 0;
+    // SAFETY: Copies into a new NUL-terminated allocation matching `SPI_getvalue` semantics.
+    match unsafe { try_palloc_copy(&text) } {
+      Ok(buf) => buf,
+      Err(err) => {
+        drop(text);
+        err.raise()
       }
-      buf.cast::<c_char>()
     }
   })
+}
+
+/// Fallible `palloc` of `text` plus a trailing NUL.
+///
+/// Callers drop the source `String` before turning the error into [`MemErr::raise`].
+///
+/// # Safety
+/// Must be called from an initialized host thread.
+unsafe fn try_palloc_copy(text: &str) -> Result<*mut c_char, MemErr> {
+  let Some(size) = text.len().checked_add(1) else {
+    return Err(MemErr::ProgramLimit("SPI value size overflow"));
+  };
+  let buf = try_palloc(size)?.cast::<u8>();
+  // SAFETY: `buf` owns `size` writable bytes.
+  unsafe {
+    copy_nonoverlapping(text.as_ptr(), buf, text.len());
+    *buf.add(text.len()) = 0;
+  }
+  Ok(buf.cast::<c_char>())
 }
 
 fn datum_to_spi_text(val: &OwnedDatum) -> Option<String> {

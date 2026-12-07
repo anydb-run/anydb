@@ -33,7 +33,8 @@ fn integer_for_loop_and_if() {
   );
   let mut host = MockHost::new();
   let result = invoke(&func, &mut host, &[int(5)], CallCfg::nested()).expect("runs");
-  assert_eq!(result.scalar, Some(int(9)));
+  // The shared VM steps an `i128` counter and exposes it as `int8`.
+  assert_eq!(result.scalar, Some(OwnedDatum::Int8(9)));
 }
 
 #[test]
@@ -88,7 +89,7 @@ fn while_loop_and_reverse_range() {
   let mut host = MockHost::new();
   let result = invoke(&func, &mut host, &[int(3)], CallCfg::nested()).expect("runs");
   // 3,2,1 => 321, then two while iterations.
-  assert_eq!(result.scalar, Some(int(323)));
+  assert_eq!(result.scalar, Some(OwnedDatum::Int8(323)));
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn numeric_for_with_step_and_by_zero_error() {
   );
   let mut host = MockHost::new();
   let result = invoke(&func, &mut host, &[int(6)], CallCfg::nested()).expect("runs");
-  assert_eq!(result.scalar, Some(int(9)));
+  assert_eq!(result.scalar, Some(OwnedDatum::Int8(9)));
 
   let broken = compile(
     r#"
@@ -470,6 +471,146 @@ fn negative_for_step_is_rejected_before_reverse() {
 }
 
 #[test]
+fn inner_record_shadowing_restores_the_outer_flag() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION record_shadow() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE
+      r record;
+      total int := 0;
+    BEGIN
+      SELECT 1 AS a INTO r;
+      DECLARE
+        r record;
+      BEGIN
+        SELECT 2 AS b INTO r;
+        total := total + r.b;
+      END;
+      total := total + r.a;
+      RETURN total;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new()
+    .with_result(outcome(&["a"], vec![vec![int(1)]]))
+    .with_result(outcome(&["b"], vec![vec![int(2)]]));
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(3)));
+}
+
+#[test]
+fn and_short_circuits_a_local_division() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION guarded_and() RETURNS bool LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN false AND (1 / 0 = 1);
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("no division");
+  assert_eq!(result.scalar, Some(OwnedDatum::Bool(false)));
+  assert!(host.eval_li.is_empty());
+}
+
+#[test]
+fn or_short_circuits_a_host_subquery() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION guarded_or() RETURNS bool LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN true OR (SELECT 1 / 0) = 1;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("no subquery");
+  assert_eq!(result.scalar, Some(OwnedDatum::Bool(true)));
+  assert!(host.eval_li.is_empty());
+}
+
+#[test]
+fn elsif_condition_is_not_evaluated_after_a_match() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION guarded_elsif() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      IF true THEN
+        RETURN 1;
+      ELSIF (SELECT 1 / 0) = 1 THEN
+        RETURN 2;
+      END IF;
+      RETURN 3;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("no subquery");
+  assert_eq!(result.scalar, Some(int(1)));
+  assert!(host.eval_li.is_empty());
+}
+
+#[test]
+fn case_else_host_cast_is_lazy() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION guarded_case(v int) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN CASE WHEN v = 0 THEN 'ok' ELSE (10 / v)::text END;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[int(0)], CallCfg::nested()).expect("no division");
+  assert_eq!(result.scalar, Some(OwnedDatum::Text("ok".into())));
+}
+
+#[test]
+fn integer_for_loop_at_the_int4_boundary_runs_once() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION boundary_loop() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE total int := 0;
+    BEGIN
+      FOR i IN 2147483647..2147483647 LOOP
+        total := total + 1;
+      END LOOP;
+      RETURN total;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(1)));
+}
+
+#[test]
+fn unquoted_labels_are_case_insensitive() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION label_case() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      <<Outer>> LOOP
+        EXIT outer;
+      END LOOP Outer;
+      RETURN 1;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(1)));
+}
+
+#[test]
 fn like_honours_the_default_escape() {
   let func = compile(
     r#"
@@ -497,4 +638,64 @@ fn like_honours_the_default_escape() {
   )
   .expect("runs");
   assert_eq!(miss.scalar, Some(OwnedDatum::Bool(false)));
+}
+
+#[test]
+fn case_expression_evaluates_its_operand_once() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION case_operand_expr() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+      a text := 'x';
+      b text := 'y';
+    BEGIN
+      RETURN CASE now()
+        WHEN upper(a) THEN 'first'
+        WHEN upper(b) THEN 'second'
+        ELSE 'none'
+      END;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(OwnedDatum::Text("none".into())));
+  let count = host
+    .eval_li
+    .iter()
+    .filter(|(sql, _)| sql == "now()")
+    .count();
+  assert_eq!(count, 1, "simple CASE operand must be evaluated once");
+}
+
+#[test]
+fn case_statement_evaluates_its_operand_once() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION case_operand_stmt() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+      r text;
+      a text := 'x';
+      b text := 'y';
+    BEGIN
+      CASE now()
+      WHEN upper(a) THEN r := 'first';
+      WHEN upper(b) THEN r := 'second';
+      ELSE r := 'none';
+      END CASE;
+      RETURN r;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(OwnedDatum::Text("none".into())));
+  let count = host
+    .eval_li
+    .iter()
+    .filter(|(sql, _)| sql == "now()")
+    .count();
+  assert_eq!(count, 1, "simple CASE operand must be evaluated once");
 }

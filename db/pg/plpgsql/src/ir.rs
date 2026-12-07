@@ -42,6 +42,21 @@ pub fn record_marker(field: &str) -> String {
   format!("{EXPR_MARKER}r:{field}")
 }
 
+/// Marks one array element read handled by the host adapter.
+pub fn array_get_marker() -> String {
+  format!("{EXPR_MARKER}a:get")
+}
+
+/// Marks one array element write handled by the host adapter.
+pub fn array_set_marker() -> String {
+  format!("{EXPR_MARKER}a:set")
+}
+
+/// Marks one `RAISE` format expansion handled by the host adapter.
+pub fn format_marker() -> String {
+  format!("{EXPR_MARKER}f:")
+}
+
 /// Scalar marker returned by a lowering of `RETURN NEW` in a trigger.
 pub const RETURN_NEW_MARKER: &str = "\u{1}new";
 

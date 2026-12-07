@@ -3,6 +3,14 @@
 use anydb_plpgsql::{Volatility, compile_body, compile_create, condition_sqlstate, sqlstate_match};
 
 #[test]
+fn rows_option_is_parsed() {
+  compile_create(
+    "CREATE FUNCTION f() RETURNS SETOF int ROWS 100 LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; END; $$;",
+  )
+  .expect("the ROWS planner hint is accepted");
+}
+
+#[test]
 fn default_function_volatility_is_volatile() {
   let compiled = compile_create(
     "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END; $$;",

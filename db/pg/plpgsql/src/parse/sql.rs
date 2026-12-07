@@ -1,7 +1,7 @@
 //! Embedded SQL token collection and output-column inference.
 
 use anydb_base::OwnedDatum;
-use anydb_parser::{Span, Tag, Token, TokenKind};
+use anydb_parser::{Lexer, Span, Tag, Token, TokenKind};
 
 use super::{Parser, RELATION_POSITION, SELECT_BOUNDARY, token_word};
 use crate::{
@@ -276,6 +276,23 @@ fn parse_expr_text(src: &str, start: u32, end: u32) -> Result<ExprAst> {
   let text = &src[start as usize..end as usize];
   let mut parser = Parser::new(text)?;
   parser.parse_expr()
+}
+
+/// Infers output column names from a constant dynamic-SQL string.
+///
+/// Lowering uses this to give a record populated by `EXECUTE '...' INTO rec`
+/// the columns of that specific statement instead of the function-wide union.
+pub(crate) fn infer_dynamic_out_col_li(src: &str) -> Result<Vec<String>> {
+  let mut token_li = Vec::new();
+  let mut lexer = Lexer::new(src);
+  loop {
+    let token = lexer.next_token()?;
+    if token.tag() == Tag::Eof {
+      break;
+    }
+    token_li.push(token);
+  }
+  Ok(infer_out_col_li(&token_li, src))
 }
 
 /// Infers the output column names of a static `SELECT` or `RETURNING`.

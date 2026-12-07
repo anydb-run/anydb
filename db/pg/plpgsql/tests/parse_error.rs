@@ -274,3 +274,12 @@ $body$
 LANGUAGE 'plpgsql';";
   compile_do_block(sql).expect("migration DO block");
 }
+
+#[test]
+fn assignment_to_a_staged_constant_is_rejected() {
+  let error = compile_create(
+    "CREATE FUNCTION f(x text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE k CONSTANT text := upper(x); BEGIN k := 'y'; RETURN k; END; $$;",
+  )
+  .expect_err("staged constant assignment");
+  assert_eq!(error.sqlstate(), "42601");
+}

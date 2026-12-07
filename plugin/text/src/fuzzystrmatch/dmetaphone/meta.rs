@@ -1,5 +1,7 @@
 //! Scratch types shared by the Double Metaphone encoder.
 
+use core::str::from_utf8;
+
 /// Output buffer length (the algorithm truncates both codes to four bytes).
 pub(super) const CODE_LEN: usize = 4;
 
@@ -83,11 +85,9 @@ impl CodeBuf {
     }
   }
 
-  pub(super) fn string(&self) -> String {
-    self.byte_li[..self.len]
-      .iter()
-      .map(|byte| char::from(*byte))
-      .collect()
+  /// Emitted codes are ASCII, so UTF-8 validation always succeeds.
+  pub(super) fn as_str(&self) -> &str {
+    from_utf8(&self.byte_li[..self.len]).unwrap_or("")
   }
 }
 

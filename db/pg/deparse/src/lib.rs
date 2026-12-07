@@ -23,6 +23,4 @@ pub use deparse::{
   write_expr, write_stmt,
 };
 pub use error::{Error, Result};
-pub use writer::{
-  column_ident, format_type, quote_ident, quote_literal, write_ident, write_literal, write_type,
-};
+pub use writer::{format_type, quote_ident, quote_literal, write_ident, write_literal, write_type};

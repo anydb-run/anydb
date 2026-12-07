@@ -6,8 +6,12 @@
 //! error, and an AST that parses but is deeper than the deparser may walk must
 //! be rejected by the deparser itself.
 
+use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TierPolicy};
+use anydb_catalog::{ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_gen::SqlWriter;
-use anydb_pg_gen::{Error, deparse_expr_sql, deparse_sql, pg_get_viewdef, write_stored_expr};
+use anydb_pg_gen::{
+  Error, deparse_expr_sql, deparse_sql, pg_get_constraintdef, pg_get_viewdef, write_stored_expr,
+};
 use anydb_sql_dialect::PgDialect;
 
 /// Builds `((...(inner)...))` with `level_cnt` parentheses on each side.
@@ -75,6 +79,61 @@ fn parser_legal_but_deparser_deep_expression_reports_stack_limit() {
   // operand.
   let sql = added_term(400);
   let error = deparse_expr_sql(&sql).expect_err("deep operator chain must fail");
+  assert!(matches!(error, Error::DepthLimit), "{error}");
+  assert_eq!(error.sqlstate(), "54001");
+}
+
+/// Builds a table descriptor without columns; check constraints do not need them.
+fn empty_table() -> TableMeta {
+  TableMeta {
+    tenant_id: TenantId::new(1),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(1),
+    table_id: TableId::new(1),
+    name: "t".into(),
+    pg_oid: 16_400,
+    phys_table_id: 1024,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    column_li: Vec::new(),
+    constraint_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn deep_parenthesized_addend_reports_stack_limit() {
+  let (arena, _) = anydb_parser::parse_expression("1").expect("arena for stored expression");
+  let sql = format!("1 + {}", nested_paren("1", 400));
+  let mut writer = SqlWriter::<PgDialect>::new();
+  let error = write_stored_expr(&arena, sql.as_bytes(), &mut writer)
+    .expect_err("deep parenthesized addend must fail");
+  assert!(matches!(error, Error::DepthLimit), "{error}");
+  assert_eq!(error.sqlstate(), "54001");
+}
+
+#[test]
+fn deep_check_constraint_reports_stack_limit() {
+  let sql = format!("1 + {}", nested_paren("1", 400));
+  let constraint = ConstraintMeta {
+    name: "t_deep".into(),
+    pg_oid: 0,
+    kind: ConstraintKind::Check,
+    conenforced: true,
+    conperiod: false,
+    col_li: Vec::new(),
+    expr_raw: Some(sql.into_bytes()),
+  };
+  let error = pg_get_constraintdef("public", &empty_table(), &constraint, false)
+    .expect_err("deep check constraint must fail");
   assert!(matches!(error, Error::DepthLimit), "{error}");
   assert_eq!(error.sqlstate(), "54001");
 }

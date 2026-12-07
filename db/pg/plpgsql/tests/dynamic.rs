@@ -42,6 +42,85 @@ fn execute_with_using_and_into_record() {
 }
 
 #[test]
+fn execute_into_strict_record_without_fields_checks_row_count() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION strict_rec() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE rec record;
+    BEGIN
+      EXECUTE 'SELECT ' || 'v FROM t' INTO STRICT rec;
+      RETURN 0;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new().with_result(outcome(&["v"], Vec::new()));
+  let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("no rows");
+  assert_eq!(error.sqlstate(), "P0002");
+
+  let mut host = MockHost::new().with_result(outcome(&["v"], vec![vec![int(1)], vec![int(2)]]));
+  let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("too many rows");
+  assert_eq!(error.sqlstate(), "P0003");
+}
+
+#[test]
+fn zero_row_non_strict_into_leaves_the_record_unassigned() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION lost_rec() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE rec record;
+    BEGIN
+      EXECUTE 'SELECT v FROM t' INTO rec;
+      RETURN rec.v;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new().with_result(outcome(&["v"], Vec::new()));
+  let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("unassigned");
+  assert_eq!(error.sqlstate(), "42703");
+}
+
+#[test]
+fn dynamic_into_record_uses_the_branch_column_list() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION branch_rec(flag bool) RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE rec record;
+    BEGIN
+      IF flag THEN
+        EXECUTE 'SELECT 1 AS a' INTO rec;
+        RETURN rec.a;
+      ELSE
+        EXECUTE 'SELECT 2 AS a, 3 AS b' INTO rec;
+        RETURN rec.a + rec.b;
+      END IF;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new().with_result(outcome(&["a"], vec![vec![int(1)]]));
+  let result = invoke(
+    &func,
+    &mut host,
+    &[OwnedDatum::Bool(true)],
+    CallCfg::nested(),
+  )
+  .expect("one");
+  assert_eq!(result.scalar, Some(int(1)));
+
+  let mut host = MockHost::new().with_result(outcome(&["a", "b"], vec![vec![int(2), int(3)]]));
+  let result = invoke(
+    &func,
+    &mut host,
+    &[OwnedDatum::Bool(false)],
+    CallCfg::nested(),
+  )
+  .expect("two");
+  assert_eq!(result.scalar, Some(int(5)));
+}
+
+#[test]
 fn execute_strict_requires_one_row() {
   let func = compile(
     r#"

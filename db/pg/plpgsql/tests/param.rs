@@ -2,7 +2,7 @@
 
 mod support;
 
-use anydb_base::OwnedDatum;
+use anydb_base::{OwnedDatum, SqlArray};
 use anydb_plpgsql::{CallCfg, invoke};
 use support::{MockHost, compile, outcome};
 
@@ -70,6 +70,71 @@ fn variadic_argument_is_an_array_parameter() {
 }
 
 #[test]
+fn non_variadic_array_parameter_is_subscriptable() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION second(arr int[]) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN arr[2];
+    END;
+    $$;
+    "#,
+  );
+  let array = SqlArray::from_i32_slice(&[10, 20, 30]).expect("array");
+  let mut host = MockHost::new();
+  let result = invoke(
+    &func,
+    &mut host,
+    &[OwnedDatum::Array(array)],
+    CallCfg::nested(),
+  )
+  .expect("runs");
+  assert_eq!(result.scalar, Some(int(20)));
+}
+
+#[test]
+fn local_array_variable_supports_subscript_read_and_write() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION local_array() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE arr int[];
+    BEGIN
+      arr[2] := 42;
+      arr[1] := 7;
+      RETURN arr[1] + arr[2];
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(49)));
+}
+
+#[test]
+fn alias_for_a_variadic_array_parameter() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION aliased_array(VARIADIC nums int[]) RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE n ALIAS FOR $1;
+    BEGIN
+      RETURN n[1] + n[3];
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let result = invoke(
+    &func,
+    &mut host,
+    &[int(7), int(8), int(9)],
+    CallCfg::nested(),
+  )
+  .expect("runs");
+  assert_eq!(result.scalar, Some(int(16)));
+}
+
+#[test]
 fn setof_scalar_return_next() {
   let func = compile(
     r#"
@@ -87,7 +152,11 @@ fn setof_scalar_return_next() {
   let result = invoke(&func, &mut host, &[int(3)], CallCfg::nested()).expect("runs");
   assert_eq!(
     result.row_li,
-    vec![vec![int(1)], vec![int(2)], vec![int(3)]]
+    vec![
+      vec![OwnedDatum::Int8(1)],
+      vec![OwnedDatum::Int8(2)],
+      vec![OwnedDatum::Int8(3)]
+    ]
   );
 }
 
