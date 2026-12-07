@@ -11,7 +11,7 @@ use hio_sync::AbortToken;
 use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text},
-  source::{PgReplBatch, PgReplSource, REPL_SOURCE_TAG},
+  source::{PgReplBatch, PgReplSource},
   subscriber::{
     cfg::SubscriberCfg,
     copy::{BinaryCopyParser, CopyBatch, TextCopyParser},
@@ -505,8 +505,7 @@ impl PgReplSubscriber {
         ReplMsg::XLogData { data, .. } => {
           let record_li = [data];
           let batch = PgReplBatch {
-            source_tag: ReplicaTag::new(REPL_SOURCE_TAG)
-              .expect("the PostgreSQL replica tag is in 1..=15"),
+            source_tag: ReplicaTag::MIN,
             record_li: &record_li,
             // The publisher WAL position only seeds diagnostics; the durable
             // checkpoint comes from the applied commit records themselves.

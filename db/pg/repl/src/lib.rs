@@ -57,7 +57,11 @@ pub use slot::{
 pub use snapshot::{SnapshotAction, SnapshotRecord, snapshot_key};
 pub use source::{PgReplBatch, PgReplSource, REPL_INBOUND_SOURCE, REPL_SOURCE_TAG};
 pub use subscriber::{
-  InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState, InboundValue,
-  PgReplSubscriber, SlotCreated, SslMode, SubscriberCfg, SystemIdentity, decode_inbound_row,
-  parse_text_copy_line, standby_status,
+  cfg::{SslMode, SubscriberCfg},
+  client::{PgReplSubscriber, SlotCreated, SystemIdentity, standby_status},
+  decode::{
+    InboundColumn, InboundRelation, InboundRow, InboundSink, InboundValue, decode_inbound_row,
+    parse_text_copy_line,
+  },
+  state::InboundState,
 };

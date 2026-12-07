@@ -25,6 +25,11 @@ use crate::{
   slot::SlotState,
 };
 
+/// Heap start timestamp that orders a same-commit truncate after every DML of
+/// its transaction. A truncate retires the old scope, so letting it run first
+/// would suppress rows the transaction produced before the command.
+const META_LAST_TS: u64 = u64::MAX;
+
 /// One buffered event in publication order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StreamItem {
@@ -74,7 +79,7 @@ pub struct StreamSetup {
 }
 
 /// Outbound replication stream owned by one PostgreSQL session.
-pub struct PgReplStream<B: ReplBackend> {
+pub struct PgReplStream<B: ReplBackend + 'static> {
   sink: PgReplSink<B>,
   heap: ResolvedHeap<StreamItem>,
   resolved_ts: u64,
@@ -87,7 +92,7 @@ pub struct PgReplStream<B: ReplBackend> {
   frame_buf: Vec<u8>,
 }
 
-impl<B: ReplBackend> PgReplStream<B> {
+impl<B: ReplBackend + 'static> PgReplStream<B> {
   /// Creates a stream continuing `slot`.
   #[must_use]
   pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
@@ -158,7 +163,13 @@ impl<B: ReplBackend> PgReplStream<B> {
         .push(event.commit_ts, event.start_ts, StreamItem::Data(event));
     }
     for meta in batch.meta_li {
-      self.heap.push(meta.commit_ts(), 0, StreamItem::Meta(meta));
+      let start_ts = match &meta {
+        MetaEvent::Truncate { .. } => META_LAST_TS,
+        MetaEvent::Relation { .. } => 0,
+      };
+      self
+        .heap
+        .push(meta.commit_ts(), start_ts, StreamItem::Meta(meta));
     }
   }
 
@@ -183,15 +194,15 @@ impl<B: ReplBackend> PgReplStream<B> {
         continue;
       }
       // A metadata event shares its commit timestamp with the DML of the same
-      // transaction but carries `start_ts = 0`; keep the DML start timestamp so
-      // the synthesized xid stays stable.
+      // transaction; keep the DML start timestamp so the synthesized xid stays
+      // stable. A truncate-only transaction falls back to zero.
       let start_ts = item_li
         .iter()
         .find_map(|item| match item {
           StreamItem::Data(event) => Some(event.start_ts),
           StreamItem::Meta(_) => None,
         })
-        .unwrap_or(first.start_ts);
+        .unwrap_or(0);
       self.txn = Some(TxnPending {
         commit_ts,
         start_ts,
@@ -207,8 +218,21 @@ impl<B: ReplBackend> PgReplStream<B> {
   /// At most one item is applied per call, which lets `next_frame` drain the
   /// queued frames before the next item is encoded. The item is popped only
   /// after `apply_meta`/`apply_row` completes, so a cancelled future never
-  /// loses a row change.
-  async fn step_txn(&mut self) -> Result<()> {
+  /// loses a row change. The step races the abort token so a session shutdown
+  /// interrupts a slow catalog lookup instead of finishing the transaction.
+  async fn step_txn(&mut self, abort: &AbortToken) -> Result<()> {
+    if abort.is_aborted() {
+      return Ok(());
+    }
+    let step = pin!(self.step_txn_inner());
+    match select(step, abort.aborted()).await {
+      Either::Left(result) => result,
+      Either::Right(()) => Ok(()),
+    }
+  }
+
+  /// Applies exactly one step of the pending transaction.
+  async fn step_txn_inner(&mut self) -> Result<()> {
     let step = {
       let Some(txn) = self.txn.as_mut() else {
         return Ok(());
@@ -254,14 +278,18 @@ impl<B: ReplBackend> PgReplStream<B> {
         Ok(())
       }
       TxnStep::Commit { commit_ts } => {
+        // Persist the commit before dropping the cursor: a `BufferOverflow`
+        // error must leave the transaction pending so a retry can still close
+        // it instead of losing the whole batch state.
+        self.sink.commit_txn(commit_ts)?;
         self.txn = None;
-        self.sink.commit_txn(commit_ts)
+        Ok(())
       }
     }
   }
 }
 
-impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
+impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
   async fn next_frame(&mut self, abort: &AbortToken) -> PgResult<Option<ReplFrame<'_>>> {
     if !self.started {
       self.started = true;
@@ -293,7 +321,7 @@ impl<B: ReplBackend> ReplStreamSpi for PgReplStream<B> {
         .map_err(|err| Box::new(PgDiag::from(err)))?;
       if self.txn.is_some() {
         self
-          .step_txn()
+          .step_txn(abort)
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         continue;
