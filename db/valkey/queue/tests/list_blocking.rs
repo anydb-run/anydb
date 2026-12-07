@@ -10,6 +10,7 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::ValkeyKeyspace;
+use hio_sync::AbortSource;
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -296,7 +297,7 @@ fn cross_core_key_wake_reaches_another_engine() {
   assert!(waiting.as_mut().poll(&mut cx).is_pending());
   assert!(consumer.wake_pending());
 
-  let abort = hio_sync::AbortSource::new();
+  let abort = AbortSource::new();
   let token = abort.token();
   abort.abort();
   assert_eq!(consumer.pump_wake_abort(&token), 0);

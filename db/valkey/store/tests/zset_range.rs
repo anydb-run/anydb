@@ -8,7 +8,7 @@ use core::{
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  ValkeyKeyspace, ValkeyStore, ZAddCfg, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
+  Error, ValkeyKeyspace, ValkeyStore, ZAddCfg, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
   ZScanCfg, ZScanCursor, ZScoreBound,
 };
 
@@ -279,7 +279,7 @@ fn pop_min_and_max_respect_count_and_order() {
   assert_eq!(block_on(s.zcard(b"z")).unwrap(), 0);
   assert!(matches!(
     block_on(s.zpopmin(b"z", Some(-1))),
-    Err(anydb_valkey_store::Error::BadCount)
+    Err(Error::BadCount)
   ));
 }
 

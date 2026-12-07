@@ -183,13 +183,17 @@ fn default_null_ordering_follows_dialect() {
 #[test]
 fn splitter_uses_dialect_pushdown_safety() {
   let fixture = Fixture::new();
-  for (expected, split) in [
+  // `||` concatenates under PostgreSQL. MariaDB only agrees when
+  // `PIPES_AS_CONCAT` is set, so its default-mode `||` is logical `OR`; Oracle
+  // additionally treats the empty string as NULL. Both dialects must keep the
+  // predicate on the host instead of lowering it to the TiKV Coprocessor.
+  for (pushed, split) in [
     (
       true,
       split_filter::<PgDialect>(&fixture, OFFLINE_DB_NAME, "alice"),
     ),
     (
-      true,
+      false,
       split_filter::<MariaDbDialect>(&fixture, "public", "alice"),
     ),
     (
@@ -198,12 +202,10 @@ fn splitter_uses_dialect_pushdown_safety() {
     ),
   ] {
     let has_selection = split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. }));
-    assert_eq!(has_selection, expected);
+    let has_local = split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. }));
+    assert_eq!(has_selection, pushed);
+    assert_eq!(has_local, !pushed);
   }
-  assert!(
-    !split_filter::<MariaDbDialect>(&fixture, "public", "alice")
-      .has_local(|local| matches!(local, LocalExec::LocalFilter { .. }))
-  );
 }
 
 fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> PushdownPlan {

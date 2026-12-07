@@ -1,4 +1,6 @@
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, Tso};
+use anydb_cdc::WatchKind;
+use anydb_fory::Frame;
 use anydb_valkey_queue::{
   QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk, decode_i64,
   encode_chunk, encode_i64, queue_seq_key, watch_cfg,
@@ -21,7 +23,7 @@ fn corrupt_chunk_is_rejected() {
 #[test]
 fn oversized_declared_count_is_rejected_before_allocating() {
   let body = 1_000_u32.to_be_bytes();
-  let raw = anydb_fory::Frame::pack_adaptive(&body).unwrap();
+  let raw = Frame::pack_adaptive(&body).unwrap();
   assert!(decode_chunk(&raw).is_err());
 }
 
@@ -84,7 +86,7 @@ fn keys_and_watch_cfg_target_valkey() {
   );
   assert_eq!(key, keyspace.pack(&logical));
   assert_eq!(watch_cfg(Tso::ZERO).engine(), Some(EngineKind::Valkey));
-  assert_eq!(blocking_watch_kind(), anydb_cdc::WatchKind::BlockingList);
+  assert_eq!(blocking_watch_kind(), WatchKind::BlockingList);
   let seq = queue_seq_key(TenantId::new(1), DatabaseId::new(2), 9);
   assert_eq!(seq.seq_id(), 9);
 }
