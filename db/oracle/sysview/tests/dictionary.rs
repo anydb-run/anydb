@@ -1,0 +1,162 @@
+mod support;
+
+use anydb_oracle_sysview::{DictRow, Error, SYSTEM_VIEW_LI};
+use support::{catalog, session_app, session_app_dba, session_hr, session_secret};
+
+fn text_column<'a>(row_li: &'a [DictRow<'a>], key: &str) -> Vec<&'a str> {
+  let mut value_li: Vec<&str> = row_li
+    .iter()
+    .filter_map(|row| row.text_value(key))
+    .collect();
+  value_li.sort_unstable();
+  value_li
+}
+
+#[test]
+fn user_view_only_returns_owned_row() {
+  let cat = catalog();
+  let app_li = cat
+    .view_row_li("USER_TABLES", &session_app())
+    .expect("USER_TABLES");
+  assert_eq!(text_column(&app_li, "TABLE_NAME"), vec!["DEPT", "EMP"]);
+
+  let hr_li = cat
+    .view_row_li("USER_TABLES", &session_hr())
+    .expect("USER_TABLES");
+  assert_eq!(text_column(&hr_li, "TABLE_NAME"), vec!["JOB_HISTORY"]);
+
+  let column_li = cat
+    .view_row_li("USER_TAB_COLUMNS", &session_hr())
+    .expect("USER_TAB_COLUMNS");
+  assert_eq!(
+    text_column(&column_li, "TABLE_NAME"),
+    vec!["JOB_HISTORY", "JOB_HISTORY"]
+  );
+}
+
+#[test]
+fn all_view_follows_schema_grant() {
+  let cat = catalog();
+  let app_li = cat
+    .view_row_li("ALL_TABLES", &session_app())
+    .expect("ALL_TABLES");
+  assert_eq!(
+    text_column(&app_li, "TABLE_NAME"),
+    vec!["DEPT", "EMP", "JOB_HISTORY"]
+  );
+
+  let hr_li = cat
+    .view_row_li("ALL_TABLES", &session_hr())
+    .expect("ALL_TABLES");
+  assert_eq!(text_column(&hr_li, "TABLE_NAME"), vec!["JOB_HISTORY"]);
+
+  let view_li = cat
+    .view_row_li("ALL_VIEWS", &session_app())
+    .expect("ALL_VIEWS");
+  assert_eq!(text_column(&view_li, "VIEW_NAME"), vec!["V_EMP"]);
+}
+
+#[test]
+fn dba_view_requires_the_privilege() {
+  let cat = catalog();
+  for view in ["DBA_TABLES", "DBA_OBJECTS", "DBA_USERS"] {
+    assert!(matches!(
+      cat.view_row_li(view, &session_app()),
+      Err(Error::DbaRequired(name)) if name == view
+    ));
+  }
+  assert!(matches!(
+    cat.view_row_li("DBA_ANYDB_USAGE", &session_app()),
+    Err(Error::DbaRequired(name)) if name == "DBA_ANYDB_USAGE"
+  ));
+}
+
+#[test]
+fn dba_view_never_crosses_the_tenant_boundary() {
+  let cat = catalog();
+  let dba_li = cat
+    .view_row_li("DBA_TABLES", &session_app_dba())
+    .expect("DBA_TABLES");
+  assert_eq!(
+    text_column(&dba_li, "TABLE_NAME"),
+    vec!["DEPT", "EMP", "JOB_HISTORY"]
+  );
+
+  let object_li = cat
+    .view_row_li("DBA_OBJECTS", &session_app_dba())
+    .expect("DBA_OBJECTS");
+  let object_name_li = text_column(&object_li, "OBJECT_NAME");
+  assert!(object_name_li.contains(&"V_SECRET"));
+  assert!(!object_name_li.contains(&"HIDDEN"));
+
+  let secret_li = cat
+    .view_row_li("DBA_TABLES", &session_secret())
+    .expect("DBA_TABLES");
+  assert_eq!(text_column(&secret_li, "TABLE_NAME"), vec!["HIDDEN"]);
+}
+
+#[test]
+fn metering_view_is_privileged_and_tenant_scoped() {
+  let cat = catalog();
+  let dba_li = cat
+    .view_row_li("DBA_ANYDB_USAGE", &session_app_dba())
+    .expect("DBA_ANYDB_USAGE");
+  assert_eq!(dba_li.len(), 1);
+  assert_eq!(dba_li[0].int_value("TENANT_ID"), Some(7));
+  assert_eq!(dba_li[0].int_value("ROLE_ID"), Some(10));
+  assert_eq!(dba_li[0].int_value("SQL_CPU_US"), Some(1_000));
+  assert_eq!(dba_li[0].int_value("LOGICAL_BYTE_DELTA"), Some(-128));
+
+  let secret_li = cat
+    .view_row_li("DBA_ANYDB_USAGE", &session_secret())
+    .expect("DBA_ANYDB_USAGE");
+  assert_eq!(secret_li.len(), 1);
+  assert_eq!(secret_li[0].int_value("TENANT_ID"), Some(9));
+  assert_eq!(secret_li[0].int_value("ROLE_ID"), Some(20));
+}
+
+#[test]
+fn user_view_scopes_the_user_itself() {
+  let cat = catalog();
+  let user_li = cat
+    .view_row_li("USER_USERS", &session_app())
+    .expect("USER_USERS");
+  assert_eq!(text_column(&user_li, "USERNAME"), vec!["APP"]);
+
+  let all_li = cat
+    .view_row_li("ALL_USERS", &session_app())
+    .expect("ALL_USERS");
+  assert_eq!(
+    text_column(&all_li, "USERNAME"),
+    vec!["APP", "HR", "REPORT"]
+  );
+
+  let dba_li = cat
+    .view_row_li("DBA_USERS", &session_app_dba())
+    .expect("DBA_USERS");
+  assert_eq!(
+    text_column(&dba_li, "USERNAME"),
+    vec!["APP", "HR", "REPORT"]
+  );
+}
+
+#[test]
+fn every_canonical_view_is_synthesized() {
+  let cat = catalog();
+  let session = session_app_dba();
+  for view in SYSTEM_VIEW_LI {
+    let row_li = cat
+      .view_row_li(view, &session)
+      .unwrap_or_else(|error| panic!("{view}: {error}"));
+    assert!(!row_li.is_empty(), "{view} produced no row");
+  }
+}
+
+#[test]
+fn unknown_view_is_rejected() {
+  let cat = catalog();
+  assert!(matches!(
+    cat.view_row_li("ALL_MISSING", &session_app()),
+    Err(Error::UnknownView(name)) if name == "ALL_MISSING"
+  ));
+}

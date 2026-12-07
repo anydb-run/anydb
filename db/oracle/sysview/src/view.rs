@@ -1,4 +1,9 @@
-//! Oracle data-dictionary classification.
+//! Oracle data-dictionary classification and name resolution.
+//!
+//! Oracle exposes its dictionary through public synonyms such as `ALL_TABLES`
+//! and `USER_TABLES`. Every relation is synthesized from live catalog state, so
+//! this module only owns the compile-time classification and the canonical
+//! uppercase name table used by the row synthesizer.
 
 use anydb_base::SchemaId;
 use anydb_catalog::MetaKind;
@@ -13,13 +18,60 @@ pub const SYSTEM_SCHEMA_ID: u64 = 2;
 /// Synthesized Oracle system schemas.
 pub const SYSTEM_SCHEMA_LI: [&str; 2] = ["SYS", "SYSTEM"];
 
-/// Canonical synthesized data-dictionary views exposed by this scaffold.
-pub const SYSTEM_VIEW_LI: [&str; 5] = [
-  "ALL_TABLES",
-  "ALL_VIEWS",
-  "DBA_TABLES",
+/// Canonical synthesized data-dictionary views exposed by this crate.
+pub const SYSTEM_VIEW_LI: [&str; 52] = [
   "USER_TABLES",
+  "ALL_TABLES",
+  "DBA_TABLES",
+  "USER_TAB_COLUMNS",
+  "ALL_TAB_COLUMNS",
+  "DBA_TAB_COLUMNS",
+  "USER_TAB_COMMENTS",
+  "ALL_TAB_COMMENTS",
+  "DBA_TAB_COMMENTS",
+  "USER_COL_COMMENTS",
+  "ALL_COL_COMMENTS",
+  "DBA_COL_COMMENTS",
+  "USER_CONSTRAINTS",
+  "ALL_CONSTRAINTS",
+  "DBA_CONSTRAINTS",
+  "USER_CONS_COLUMNS",
+  "ALL_CONS_COLUMNS",
+  "DBA_CONS_COLUMNS",
+  "USER_INDEXES",
+  "ALL_INDEXES",
+  "DBA_INDEXES",
+  "USER_IND_COLUMNS",
+  "ALL_IND_COLUMNS",
+  "DBA_IND_COLUMNS",
+  "USER_VIEWS",
+  "ALL_VIEWS",
+  "DBA_VIEWS",
+  "USER_SEQUENCES",
+  "ALL_SEQUENCES",
+  "DBA_SEQUENCES",
+  "USER_SYNONYMS",
+  "ALL_SYNONYMS",
+  "DBA_SYNONYMS",
+  "USER_OBJECTS",
+  "ALL_OBJECTS",
+  "DBA_OBJECTS",
+  "USER_USERS",
+  "ALL_USERS",
+  "DBA_USERS",
+  "USER_SOURCE",
+  "ALL_SOURCE",
+  "DBA_SOURCE",
+  "USER_TRIGGERS",
+  "ALL_TRIGGERS",
+  "DBA_TRIGGERS",
+  "NLS_DATABASE_PARAMETERS",
+  "NLS_SESSION_PARAMETERS",
+  "V$VERSION",
   "V$SESSION",
+  "V$INSTANCE",
+  "V$DATABASE",
+  "DBA_ANYDB_USAGE",
 ];
 
 /// Catalog object kind backing a synthesized Oracle view.
@@ -42,6 +94,122 @@ pub const BILLING_VIEW_END: u32 = 0x8fff;
 
 /// Last tenant-scope metering view identifier.
 const TENANT_VIEW_END: u32 = 0x87ff;
+
+/// Visibility family selected by the `USER_`, `ALL_` or `DBA_` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewFamily {
+  /// Only objects owned by the caller schema.
+  User,
+  /// Objects the caller schema owns or was granted.
+  All,
+  /// Every object of the caller tenant; requires the DBA privilege.
+  Dba,
+}
+
+/// Dictionary relation synthesized once per visibility family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictKind {
+  /// `*_TABLES`.
+  Table,
+  /// `*_TAB_COLUMNS`.
+  TabColumn,
+  /// `*_TAB_COMMENTS`.
+  TabComment,
+  /// `*_COL_COMMENTS`.
+  ColComment,
+  /// `*_CONSTRAINTS`.
+  Constraint,
+  /// `*_CONS_COLUMNS`.
+  ConsColumn,
+  /// `*_INDEXES`.
+  Index,
+  /// `*_IND_COLUMNS`.
+  IndColumn,
+  /// `*_VIEWS`.
+  View,
+  /// `*_SEQUENCES`.
+  Sequence,
+  /// `*_SYNONYMS`.
+  Synonym,
+  /// `*_OBJECTS`.
+  Object,
+  /// `*_USERS`.
+  User,
+  /// `*_SOURCE`.
+  Source,
+  /// `*_TRIGGERS`.
+  Trigger,
+}
+
+/// Fixed relation whose meaning does not depend on a visibility prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedKind {
+  /// `NLS_DATABASE_PARAMETERS`.
+  NlsDatabaseParameter,
+  /// `NLS_SESSION_PARAMETERS`.
+  NlsSessionParameter,
+  /// `V$VERSION`.
+  VVersion,
+  /// `V$SESSION`.
+  VSession,
+  /// `V$INSTANCE`.
+  VInstance,
+  /// `V$DATABASE`.
+  VDatabase,
+  /// `DBA_ANYDB_USAGE`.
+  AnyDbUsage,
+}
+
+/// Resolved dictionary relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedView {
+  /// A relation selected by a `USER_`/`ALL_`/`DBA_` prefix.
+  Prefixed {
+    /// Visibility family.
+    family: ViewFamily,
+    /// Relation kind.
+    kind: DictKind,
+  },
+  /// A relation with a fixed name.
+  Fixed(FixedKind),
+}
+
+/// Prefix and family pairs in resolution order.
+const FAMILY_LI: [(&str, ViewFamily); 3] = [
+  ("USER_", ViewFamily::User),
+  ("ALL_", ViewFamily::All),
+  ("DBA_", ViewFamily::Dba),
+];
+
+/// Base names shared by the three visibility families.
+const BASE_LI: [(&str, DictKind); 15] = [
+  ("TABLES", DictKind::Table),
+  ("TAB_COLUMNS", DictKind::TabColumn),
+  ("TAB_COMMENTS", DictKind::TabComment),
+  ("COL_COMMENTS", DictKind::ColComment),
+  ("CONSTRAINTS", DictKind::Constraint),
+  ("CONS_COLUMNS", DictKind::ConsColumn),
+  ("INDEXES", DictKind::Index),
+  ("IND_COLUMNS", DictKind::IndColumn),
+  ("VIEWS", DictKind::View),
+  ("SEQUENCES", DictKind::Sequence),
+  ("SYNONYMS", DictKind::Synonym),
+  ("OBJECTS", DictKind::Object),
+  ("USERS", DictKind::User),
+  ("SOURCE", DictKind::Source),
+  ("TRIGGERS", DictKind::Trigger),
+];
+
+/// Fixed names and their kinds.
+const FIXED_LI: [(&str, FixedKind); 7] = [
+  ("NLS_DATABASE_PARAMETERS", FixedKind::NlsDatabaseParameter),
+  ("NLS_SESSION_PARAMETERS", FixedKind::NlsSessionParameter),
+  ("V$VERSION", FixedKind::VVersion),
+  ("V$SESSION", FixedKind::VSession),
+  ("V$INSTANCE", FixedKind::VInstance),
+  ("V$DATABASE", FixedKind::VDatabase),
+  ("DBA_ANYDB_USAGE", FixedKind::AnyDbUsage),
+];
 
 /// Zero-sized Oracle system-view provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,10 +235,7 @@ impl SysViewProviderSpi for OracleSysView {
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
-    Self::is_system_schema(schema)
-      && SYSTEM_VIEW_LI
-        .iter()
-        .any(|view| name.eq_ignore_ascii_case(view))
+    Self::is_system_schema(schema) && is_view_name(name)
   }
 
   fn is_billing_view(view_id: u32) -> bool {
@@ -90,15 +255,61 @@ impl SysViewProviderSpi for OracleSysView {
   }
 }
 
+/// Whether `name` is one of the canonical synthesized dictionary views.
+#[must_use]
+pub fn is_view_name(name: &str) -> bool {
+  SYSTEM_VIEW_LI
+    .iter()
+    .any(|view| name.eq_ignore_ascii_case(view))
+}
+
 /// Resolves a synthesized data-dictionary view name.
 ///
 /// # Errors
 ///
-/// Returns [`Error::UnknownView`] for names outside the scaffold catalogue.
+/// Returns [`Error::UnknownView`] for names outside the canonical catalogue.
 pub fn canonical_view(name: &str) -> Result<&'static str> {
   SYSTEM_VIEW_LI
     .iter()
     .copied()
     .find(|view| name.eq_ignore_ascii_case(view))
     .ok_or_else(|| Error::UnknownView(name.to_owned()))
+}
+
+/// Resolves one name into its visibility family and relation kind.
+///
+/// Fixed names are matched first so `DBA_ANYDB_USAGE` is never mistaken for a
+/// `DBA_`-prefixed base relation.
+///
+/// # Errors
+///
+/// Returns [`Error::UnknownView`] for names outside the canonical catalogue.
+pub fn resolve_view(name: &str) -> Result<ResolvedView> {
+  for (fixed, kind) in FIXED_LI {
+    if name.eq_ignore_ascii_case(fixed) {
+      return Ok(ResolvedView::Fixed(kind));
+    }
+  }
+  for (prefix, family) in FAMILY_LI {
+    let Some(base) = strip_prefix_ci(name, prefix) else {
+      continue;
+    };
+    for (base_name, kind) in BASE_LI {
+      if base.eq_ignore_ascii_case(base_name) {
+        return Ok(ResolvedView::Prefixed { family, kind });
+      }
+    }
+  }
+  Err(Error::UnknownView(name.to_owned()))
+}
+
+/// Strips an ASCII prefix case-insensitively without allocating.
+fn strip_prefix_ci<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+  let len = prefix.len();
+  let head = name.as_bytes().get(..len)?;
+  if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+    name.get(len..)
+  } else {
+    None
+  }
 }
