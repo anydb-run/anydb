@@ -8,18 +8,18 @@ use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops:
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, Error, JsonbDoc, JsonbRef, JsonbValRef,
+  ColId, DatabaseId, Datum, Error, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
-  LockWait, Oid, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TimeoutBudget,
+  LockWait, Oid, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow, Error as ExecError,
-  EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, PhysExec, PluginGucSyncFn,
-  PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec,
-  TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan, dialect_policy,
-  eval_expr, eval_expr_env, eval_plugin_srf,
+  AnalyzeExec, CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow,
+  Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, PhysExec,
+  PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec, SlotValue, SpiExecFn,
+  SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan,
+  dialect_policy, eval_expr, eval_expr_env, eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::{GinStore, TiKvGinStore};
@@ -30,7 +30,7 @@ use anydb_gen::{
   ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, TiKvDag, explain,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into, index_prefix};
-use anydb_kv::{KvBackend, ReadMode};
+use anydb_kv::ReadMode;
 use anydb_parser::{CreateObject, Node, Stmt, parse as parse_pg};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
@@ -42,8 +42,8 @@ use anydb_plan::{
   Assignment, BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, ScanRoute, Slot,
   SysViewScanNode, SystemColumn, TableFunc, TableFuncNode,
   opt::{
-    DagRuntimeStat, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
-    TiKvPushdownSplitter, elide_conjunct, prune_columns,
+    AnalyzePlan, DagRuntimeStat, LocalExec, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx,
+    StaleRead, TiKvExec, TiKvPushdownSplitter, elide_conjunct, prune_columns, scope_prefix,
   },
 };
 use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
@@ -59,6 +59,7 @@ use anydb_sysview::{
   UsageSnapshot, is_billing_view, relation_by_oid, schema_pg_oid,
 };
 use anydb_trigger::RowImage;
+use anydb_tuple::{INT_HANDLE_LEN, INT_TAG};
 use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -73,6 +74,12 @@ use crate::{
 
 /// System-view host used by the embedded PostgreSQL engine.
 pub(crate) type PgHost = SysEvalHost<PgSysViewProvider>;
+
+/// One half-open storage key span.
+type KeySpan = (Vec<u8>, Vec<u8>);
+
+/// Storage key spans of one pushed scan.
+type KeySpanLi = Vec<KeySpan>;
 
 /// Session GUC assignments staged by plugin calls during one statement.
 pub(crate) type GucUpdateLi = Rc<RefCell<Vec<(String, String)>>>;
@@ -409,6 +416,66 @@ pub(crate) async fn execute_explain(
   .await
 }
 
+/// Rows sampled per range by one embedded `ANALYZE`.
+const ANALYZE_SAMPLE_ROW_CNT: u64 = 10_000;
+
+/// One relation selected by `ANALYZE`, with its resolved column list.
+pub(crate) struct AnalyzeTarget {
+  /// Relation descriptor.
+  pub meta: TableMeta,
+  /// Analyzed columns in table order.
+  pub column_id_li: Vec<ColId>,
+}
+
+/// Collects statistics for every `ANALYZE` target and publishes them to
+/// `SYS_STATS`.
+///
+/// A real cluster answers through the native `REQ_TYPE_ANALYZE` coprocessor
+/// path; the mock backend and any cluster without an encoded plan fall back to
+/// the same local sampling over the open transaction.
+pub(crate) async fn execute_analyze(
+  engine: &EngineCtx,
+  txn: Rc<Mutex<SqlTxn>>,
+  target_li: &[AnalyzeTarget],
+  budget: TimeoutBudget,
+  abort: &hio_sync::AbortToken,
+) -> PgResult<()> {
+  let backend = engine.kv_backend();
+  for target in target_li {
+    let handle = handle_col(&target.meta);
+    let store = TableStore::new(target.meta.clone(), handle).map_err(store_diag)?;
+    let out_field_li = target
+      .column_id_li
+      .iter()
+      .map(|col_id| {
+        target
+          .meta
+          .column(*col_id)
+          .map_or(SqlType::Unknown, |col| col.pg_type)
+      })
+      .collect();
+    let plan = AnalyzePlan::column(
+      target.meta.phys_table_id,
+      target.column_id_li.clone(),
+      handle,
+      ANALYZE_SAMPLE_ROW_CNT,
+      out_field_li,
+    );
+    let mut exec = PhysExec::Analyze(Box::new(
+      AnalyzeExec::new(store, Rc::clone(&txn), plan).with_backend(backend.clone()),
+    ));
+    let mut exec_ctx =
+      ExecContext::<PgDialect, PgSysViewProvider>::new_in(budget).with_abort(abort.clone());
+    while exec
+      .next_chunk(&mut exec_ctx)
+      .await
+      .map_err(exec_diag)?
+      .is_some()
+    {}
+  }
+  Ok(())
+}
+
 /// Enforces AST/plan-based executor privilege guard for billing views.
 fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
@@ -497,45 +564,46 @@ fn compile_plan_rc_with_spi(
 /// Compiles the splitter's DAG once when the pushed pipeline is safe to run
 /// directly under the local plan.
 ///
-/// A `Projection` or `PartialAgg` changes the row shape the local plan already
-/// expects from its scan leaf, so those pipelines keep the local executor. A
-/// `Selection`, `TopN` or `Limit` only removes or truncates rows, which the
-/// local operators reapply idempotently. A shape the coprocessor cannot express
-/// still runs through the transactional local scan.
+/// The local plan is never rewritten, so only operators that preserve the row
+/// set and the scan column shape may run in TiKV. `Selection`, `TopN` and
+/// `Limit` only remove or truncate rows, which the local plan reapplies
+/// idempotently; an identity projection keeps every scan column in place. A
+/// shape-changing `Projection` or a `PartialAgg` ends the pushed prefix: the
+/// scan, predicates and any earlier operator still reach TiKV, while the local
+/// operator keeps producing the final shape.
 fn build_scan_dag(
   ctx: &BridgeCtx<'_>,
   plan_rc: &Rc<PlanIr>,
   pushdown: &PushdownPlan,
 ) -> PgResult<Option<(PlanId, CompiledDag)>> {
   if !pushdown.has_tikv()
-    || ctx.engine.real_client.is_none()
     || !ctx.overlay_empty
+    || pushdown.has_join
     || !matches!(pushdown.scan_route, ScanRoute::HotTiKv)
+    || (ctx.engine.real_client.is_none() && ctx.engine.copr_client.is_none())
   {
     return Ok(None);
   }
   let Some(scan_id) = pushdown.scan_plan_id else {
     return Ok(None);
   };
-  if !matches!(
-    pushdown.exec_li.first(),
-    Some(TiKvExec::TableScan { desc: false, .. })
-  ) || pushdown.exec_li.iter().any(|op| {
-    matches!(
-      op,
-      TiKvExec::Projection { .. } | TiKvExec::PartialAgg { .. }
-    )
-  }) {
+  // A local-only scan has no TiKV range to push; the splitter already decided
+  // the index or storage source cannot serve the request.
+  if pushdown.local_li.contains(&LocalExec::KvScan) {
     return Ok(None);
   }
   let plan = PlanIr::as_ref(plan_rc);
   let Some(PlanNode::Scan(scan)) = plan.node(scan_id) else {
     return Ok(None);
   };
-  if !scan.sys_col_li.is_empty()
-    || scan.filter.is_some()
-    || plan.lock_li.iter().any(|spec| spec.plan == scan_id)
-  {
+  // A row lock must stay on the coordinator. TiKV also cannot synthesize the
+  // implicit `tableoid` / `xmin` columns, so those scans only push when no
+  // expression reads a system column; the DAG then leaves them `NULL`.
+  if plan.lock_li.iter().any(|spec| spec.plan == scan_id) {
+    return Ok(None);
+  }
+  let scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start) as usize;
+  if plan_reads_sys_col(&plan, scan_col_cnt, scan.sys_col_li.len()) {
     return Ok(None);
   }
   let meta = ctx.table_meta(scan.table_id)?;
@@ -546,12 +614,251 @@ fn build_scan_dag(
   {
     return Ok(None);
   }
+  let Some((exec_li, mut logical_cnt)) = dag_prefix_exec_li(&plan, pushdown, scan_col_cnt) else {
+    return Ok(None);
+  };
+  let mut prefix = pushdown.clone();
+  prefix.exec_li = exec_li;
+  // The deterministic coprocessor does not implement every scalar cast the DAG
+  // compiler can emit, so a mock-backed engine keeps predicates local: the
+  // scan and its pruned range still reach TiKV, while the local plan reapplies
+  // every filter and any operator above it.
+  if ctx.engine.real_client.is_none()
+    && let Some(pos) = prefix
+      .exec_li
+      .iter()
+      .position(|op| matches!(op, TiKvExec::Selection { .. }))
+  {
+    prefix.exec_li.truncate(pos);
+    logical_cnt = scan_col_cnt;
+  }
+  prefix.output_offset_li = (0..u32::try_from(logical_cnt).unwrap_or(u32::MAX)).collect();
+  // A descending table scan has no TiKV DAG shape; an ascending scan is
+  // equivalent when a local `Sort` or a pushed `TopN` re-establishes the
+  // requested order.
+  let reordered = plan
+    .node_li
+    .iter()
+    .any(|node| matches!(node, PlanNode::Sort { .. }))
+    || prefix
+      .exec_li
+      .iter()
+      .any(|op| matches!(op, TiKvExec::TopN { .. }));
+  if let Some(TiKvExec::TableScan { desc, .. }) = prefix.exec_li.first_mut()
+    && *desc
+  {
+    if !reordered {
+      return Ok(None);
+    }
+    *desc = false;
+  }
   let Ok(compiled) =
-    compile_dag_plan::<PgDialect>(plan_rc.as_ref(), pushdown, DagCompileCtx::new(&meta))
+    compile_dag_plan::<PgDialect>(plan_rc.as_ref(), &prefix, DagCompileCtx::new(&meta))
   else {
     return Ok(None);
   };
   Ok(Some((scan_id, compiled)))
+}
+
+/// Builds the longest pushed prefix whose output shape matches the local scan.
+///
+/// Returns the operators and the logical output width of the prefix.
+fn dag_prefix_exec_li(
+  plan: &PlanRef<'_>,
+  pushdown: &PushdownPlan,
+  scan_col_cnt: usize,
+) -> Option<(Vec<TiKvExec>, usize)> {
+  let mut out = Vec::with_capacity(pushdown.exec_li.len());
+  let mut logical_cnt = scan_col_cnt;
+  for op in &pushdown.exec_li {
+    match op {
+      TiKvExec::TableScan { .. } | TiKvExec::IndexScan { .. } | TiKvExec::IndexLookUp { .. }
+        if out.is_empty() =>
+      {
+        out.push(op.clone());
+      }
+      TiKvExec::Selection { .. } if !out.is_empty() => out.push(op.clone()),
+      TiKvExec::Projection { expr_li } if !out.is_empty() => {
+        if !is_identity_projection(plan, expr_li, scan_col_cnt) {
+          break;
+        }
+        logical_cnt = expr_li.len();
+        out.push(op.clone());
+      }
+      // A partial aggregate changes the row shape, so the local `FinalAgg`
+      // must see the raw scan rows instead of the grouped output.
+      TiKvExec::PartialAgg { .. } => break,
+      TiKvExec::TopN { .. } | TiKvExec::Limit { .. } if !out.is_empty() => out.push(op.clone()),
+      _ => break,
+    }
+  }
+  (!out.is_empty()).then_some((out, logical_cnt))
+}
+
+/// Whether any plan expression reads an implicit system column of the scan.
+///
+/// System columns are appended after the user columns, so a single-scan plan
+/// cannot address that slot range for any other relation.
+fn plan_reads_sys_col(plan: &PlanRef<'_>, user_col_cnt: usize, sys_col_cnt: usize) -> bool {
+  if sys_col_cnt == 0 {
+    return false;
+  }
+  let start = u32::try_from(user_col_cnt).unwrap_or(u32::MAX);
+  let end = start.saturating_add(u32::try_from(sys_col_cnt).unwrap_or(u32::MAX));
+  plan
+    .expr
+    .node_li()
+    .iter()
+    .any(|node| matches!(node, ExprNode::Column(slot) if *slot >= start && *slot < end))
+}
+
+/// Whether `expr_li` re-projects every scan column in its scan slot order.
+fn is_identity_projection(plan: &PlanRef<'_>, expr_li: &[ExprId], scan_col_cnt: usize) -> bool {
+  expr_li.len() == scan_col_cnt
+    && expr_li.iter().enumerate().all(|(slot, expr)| {
+      matches!(
+        plan.expr.node(*expr),
+        Some(ExprNode::Column(column)) if usize::try_from(*column).ok() == Some(slot)
+      )
+    })
+}
+
+/// Converts splitter range bounds into base-table storage key spans.
+///
+/// Splitter ranges are memcomparable key-column bounds, while a row key uses
+/// the storage handle form. An integer handle drops its index tag; a Mode A
+/// range drops the leading scope datum; every other handle is already a
+/// memcomparable prefix. Bounds that cannot be proven are rejected so the
+/// caller keeps the locally derived range.
+fn pushdown_row_span_li(
+  store: &TableStore,
+  meta: &TableMeta,
+  range_li: &[KeyRange],
+) -> Option<KeySpanLi> {
+  if range_li.is_empty() {
+    return Some(Vec::new());
+  }
+  let int_handle = table_has_int_handle(meta);
+  let mut out = Vec::with_capacity(range_li.len());
+  for range in range_li {
+    let begin = match &range.begin {
+      KeyBound::Unbounded => None,
+      KeyBound::Included(key) | KeyBound::Excluded(key) => {
+        Some(range_key_suffix(meta, int_handle, key)?)
+      }
+    };
+    let end = match &range.end {
+      KeyBound::Unbounded => None,
+      KeyBound::Excluded(key) => Some(range_key_suffix(meta, int_handle, key)?),
+      KeyBound::Included(key) => {
+        let suffix = range_key_suffix(meta, int_handle, key)?;
+        strinc(&suffix)
+      }
+    };
+    let (start, stop) = store.row_span(begin.as_deref(), end.as_deref());
+    if stop.is_empty() || start < stop {
+      out.push((start, stop));
+    }
+  }
+  Some(out)
+}
+
+/// Converts one splitter range into the secondary index storage range.
+///
+/// The returned bounds are already prefixed with the index key prefix, so
+/// [`IndexLookUpExec::with_range`] can intersect them with its own base range.
+fn pushdown_index_range(
+  meta: &TableMeta,
+  index: &IndexMeta,
+  range_li: &[KeyRange],
+) -> Option<KeySpan> {
+  let [range] = range_li else {
+    return None;
+  };
+  if matches!(range.begin, KeyBound::Unbounded) && matches!(range.end, KeyBound::Unbounded) {
+    return None;
+  }
+  let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id).ok()?;
+  let start = match &range.begin {
+    KeyBound::Unbounded => Vec::new(),
+    KeyBound::Included(key) | KeyBound::Excluded(key) => {
+      let mut out = prefix.clone();
+      out.extend_from_slice(index_key_suffix(meta, key)?);
+      out
+    }
+  };
+  let stop = match &range.end {
+    KeyBound::Unbounded => Vec::new(),
+    KeyBound::Excluded(key) => {
+      let mut out = prefix;
+      out.extend_from_slice(index_key_suffix(meta, key)?);
+      out
+    }
+    KeyBound::Included(key) => {
+      let suffix = index_key_suffix(meta, key)?;
+      strinc(suffix).map(|next| {
+        let mut out = prefix;
+        out.extend_from_slice(&next);
+        out
+      })?
+    }
+  };
+  if !start.is_empty() && !stop.is_empty() && start >= stop {
+    return None;
+  }
+  Some((start, stop))
+}
+
+/// Whether the table row key stores a bare integer handle.
+fn table_has_int_handle(meta: &TableMeta) -> bool {
+  if meta.scope_id.is_some() {
+    return false;
+  }
+  let handle_col = handle_col(meta);
+  let int_type = meta.column(handle_col).is_some_and(|col| {
+    matches!(
+      col.pg_type,
+      SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Int4
+        | SqlType::Int8
+        | SqlType::Uint1
+        | SqlType::Uint2
+        | SqlType::Uint4
+        | SqlType::Uint8
+    )
+  });
+  int_type
+    && meta
+      .constraint_li
+      .iter()
+      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+      .is_none_or(|pk| pk.col_li.len() <= 1)
+}
+
+/// Converts one memcomparable key bound into a row handle suffix.
+fn range_key_suffix(meta: &TableMeta, int_handle: bool, key: &[u8]) -> Option<Vec<u8>> {
+  let suffix = match meta.scope_id {
+    Some(scope) => key.strip_prefix(scope_prefix(scope).as_slice())?,
+    None => key,
+  };
+  if !int_handle {
+    return Some(suffix.to_vec());
+  }
+  if let Some(rest) = suffix.strip_prefix(&[INT_TAG])
+    && rest.len() == INT_HANDLE_LEN
+  {
+    return Some(rest.to_vec());
+  }
+  (suffix.len() == INT_HANDLE_LEN).then(|| suffix.to_vec())
+}
+
+/// Converts one memcomparable key bound into an index key suffix.
+fn index_key_suffix<'a>(meta: &TableMeta, key: &'a [u8]) -> Option<&'a [u8]> {
+  match meta.scope_id {
+    Some(scope) => key.strip_prefix(scope_prefix(scope).as_slice()),
+    None => Some(key),
+  }
 }
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
@@ -1140,8 +1447,11 @@ fn make_leaf_fn(
     pushdown,
     scan_dag,
   } = leaf_plan;
-  let real_client = ctx.engine.real_client.clone();
+  let dag_backend = ctx.engine.kv_backend();
   let copr_client = ctx.engine.copr_client.clone();
+  // A mock-backed engine truncates the pushed pipeline before its `Selection`,
+  // so a scan-filter predicate must be reapplied locally above the DAG.
+  let dag_omits_selection = ctx.engine.real_client.is_none();
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let auth = ctx.auth.clone();
@@ -1352,65 +1662,8 @@ fn make_leaf_fn(
           RangeLimitHint::default()
         };
 
-        // 3. Real TiKV coprocessor DAG compiled once from the splitter output.
-        if let Some((dag_scan_id, compiled)) = &scan_dag
-          && *dag_scan_id == id
-          && !is_partitioned
-          && scan_lock.is_none()
-          && scan.sys_col_li.is_empty()
-        {
-          // Base-table row keys use the storage handle form, which is a bare
-          // `i64` for an integer primary key. The splitter's key encoding is
-          // the memcomparable index form, so the DAG range must come from the
-          // local handle bounds instead of `PushdownPlan::range_li`.
-          let dag_ranges = if !range_hint.range_li.is_empty() {
-            range_hint
-              .range_li
-              .iter()
-              .map(|(s, e)| store.row_span(s.as_deref(), e.as_deref()))
-              .filter(|(s, e)| e.is_empty() || s < e)
-              .collect()
-          } else {
-            let (s, e) = store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
-            if e.is_empty() || s < e {
-              vec![(s, e)]
-            } else {
-              Vec::new()
-            }
-          };
-          if dag_ranges.is_empty() {
-            return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-              out_ty,
-              Vec::new(),
-            )))));
-          }
-          let Some(client) = &real_client else {
-            return Err(ExecError::Invalid("pushed DAG requires a real TiKV client"));
-          };
-          let read_mode = dag_read_mode(pushdown_clone.read);
-          let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
-          let backend = KvBackend::TiKv(client.clone());
-          let mut dag = TiKvDagExec::new(
-            backend,
-            compiled.plan.clone(),
-            dag_ranges[0].0.clone(),
-            dag_ranges[0].1.clone(),
-            txn_start_ts,
-            out_ty,
-          )
-          .with_range_li(dag_ranges)
-          .with_cop_cache(pushdown_clone.read.cop_cache)
-          .with_read_mode(read_mode)
-          .with_busy_threshold_ms(busy_ms)
-          .with_paging_size(compiled.paging_size())
-          .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
-          if let Some(shared_copr) = &copr_client {
-            dag = dag.with_client(Rc::clone(shared_copr));
-          }
-          return Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))))));
-        }
-
-        // 4. Transactional PK range / multi-range / reverse / limit + automatic secondary B-Tree index selection.
+        // 3. Transactional secondary index lookup; the index side streams from
+        // TiKV through the shared coprocessor client when one exists.
         if !is_partitioned
           && scan.sys_col_li.is_empty()
           && scan_lock.is_none()
@@ -1423,6 +1676,11 @@ fn make_leaf_fn(
             projection,
             out_ty,
           )?;
+          if let Some(shared_copr) = &copr_client {
+            lookup = lookup.with_copr(Rc::clone(shared_copr));
+          }
+          // `pushdown.range_li` holds primary-key bounds derived from the scan
+          // key slot, not bounds of this locally chosen secondary index.
           lookup = lookup.with_range(idx_pick.start, idx_pick.stop);
           if idx_pick.reverse {
             lookup = lookup.with_reverse(true);
@@ -1436,6 +1694,84 @@ fn make_leaf_fn(
           return Ok(Some(Box::new(PhysExec::Scan(Box::new(
             ScanExec::IndexLookUp(lookup),
           )))));
+        }
+
+        // 4. Real TiKV coprocessor DAG compiled once from the splitter output.
+        if let Some((dag_scan_id, compiled)) = &scan_dag
+          && *dag_scan_id == id
+          && !is_partitioned
+          && scan_lock.is_none()
+        {
+          // Consume the splitter's pruned ranges wherever the storage handle
+          // form is known; the locally derived bounds cover the remaining
+          // shapes (for example a key bound that cannot be proven).
+          let dag_ranges = match pushdown_row_span_li(&store, &meta, &pushdown_clone.range_li) {
+            Some(range_li) if !range_li.is_empty() => range_li,
+            _ => {
+              if !range_hint.range_li.is_empty() {
+                range_hint
+                  .range_li
+                  .iter()
+                  .map(|(s, e)| store.row_span(s.as_deref(), e.as_deref()))
+                  .filter(|(s, e)| e.is_empty() || s < e)
+                  .collect()
+              } else {
+                let (s, e) =
+                  store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
+                if e.is_empty() || s < e {
+                  vec![(s, e)]
+                } else {
+                  Vec::new()
+                }
+              }
+            }
+          };
+          if dag_ranges.is_empty() {
+            return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+              out_ty,
+              Vec::new(),
+            )))));
+          }
+          // A pruned key range starts or ends on a row boundary. Paging
+          // resumes from a returned key, which would skip that boundary row,
+          // so only the full-table span keeps paging enabled.
+          let full_span = store.row_span(None, None);
+          let paging_size = if dag_ranges.len() == 1 && dag_ranges[0] == full_span {
+            compiled.paging_size()
+          } else {
+            0
+          };
+          let read_mode = dag_read_mode(pushdown_clone.read);
+          let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
+          let mut dag = TiKvDagExec::new(
+            dag_backend.clone(),
+            compiled.plan.clone(),
+            dag_ranges[0].0.clone(),
+            dag_ranges[0].1.clone(),
+            txn_start_ts,
+            out_ty.clone(),
+          )
+          .with_range_li(dag_ranges)
+          .with_cop_cache(pushdown_clone.read.cop_cache)
+          .with_read_mode(read_mode)
+          .with_busy_threshold_ms(busy_ms)
+          .with_paging_size(paging_size)
+          .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
+          if let Some(shared_copr) = &copr_client {
+            dag = dag.with_client(Rc::clone(shared_copr));
+          }
+          let exec: Box<PhysExec> = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))));
+          let needs_local_filter = dag_omits_selection
+            || pushdown_clone
+              .local_li
+              .iter()
+              .any(|local| matches!(local, LocalExec::LocalFilter { .. }));
+          if needs_local_filter && let Some(pred) = residual {
+            return Ok(Some(Box::new(PhysExec::Filter(FilterExec::new(
+              exec, pred, out_ty,
+            )))));
+          }
+          return Ok(Some(exec));
         }
         let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
           .with_sys_col_li(scan.sys_col_li.clone());
@@ -1534,6 +1870,13 @@ fn make_leaf_fn(
             projection.clone(),
             out_ty,
           )?;
+          if let Some(shared_copr) = &copr_client {
+            lookup = lookup.with_copr(Rc::clone(shared_copr));
+          }
+          if let Some((start, stop)) = pushdown_index_range(&meta, &index, &pushdown_clone.range_li)
+          {
+            lookup = lookup.with_range(start, stop);
+          }
           let hint_ctx = ScanHintCtx {
             plan,
             scan_id: id,

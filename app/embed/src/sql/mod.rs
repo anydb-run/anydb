@@ -22,8 +22,8 @@ use core::{
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TimeoutBudget,
-  TimeoutCeiling, TimeoutCfg, TimeoutKind, UsageSlice, now_us,
+  ColId, DatabaseId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SqlType, TenantId,
+  TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, UsageSlice, now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
@@ -36,6 +36,7 @@ use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
   SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, DATE_STYLE, DecodeBuf, ExecOutput, FieldDescription,
@@ -73,12 +74,13 @@ use self::{
   ddl::try_exec_ddl,
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
-    BridgeCtx, build_usage_snapshot, execute_explain, execute_query_plan_rc, store_diag,
+    AnalyzeTarget, BridgeCtx, build_usage_snapshot, execute_analyze, execute_explain,
+    execute_query_plan_rc, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
+  engine::{CatalogDirectory, EmbedCatalog, EngineCtx, SequenceEvalGuard},
   metric::RuntimeMetric,
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
@@ -1173,12 +1175,14 @@ impl EmbedSqlSession {
         self.out_tag = String::from("DISCARD");
         return Ok(());
       }
+      if command_starts(text, "ANALYZE") || command_starts(text, "ANALYSE") {
+        return pinned(|| self.exec_analyze(text, budget, abort)).await;
+      }
       // Maintenance and notification statements never change query results in
       // this embedded single-node engine, so acknowledge them without work.
       for (kw, tag) in [
         ("REINDEX", "REINDEX"),
         ("VACUUM", "VACUUM"),
-        ("ANALYZE", "ANALYZE"),
         ("CLUSTER", "CLUSTER"),
         ("COMMENT", "COMMENT"),
       ] {
@@ -2245,6 +2249,73 @@ impl EmbedSqlSession {
     }
     self.out_tag = String::from("RESET");
     Ok(())
+  }
+
+  /// Collects statistics for `ANALYZE` / `ANALYSE`.
+  ///
+  /// Statistics are maintenance data, so they commit through an auxiliary
+  /// transaction even when the statement runs inside an explicit transaction.
+  async fn exec_analyze(
+    &mut self,
+    text: &str,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+    }
+    let spec_li = parse_analyze_spec(text)?;
+    let target_li = self.analyze_target_li(&spec_li)?;
+    if target_li.is_empty() {
+      self.out_tag = String::from("ANALYZE");
+      return Ok(());
+    }
+    let txn_rc = Rc::new(Mutex::new(
+      self
+        .engine
+        .begin_aux_txn(budget)
+        .await
+        .map_err(store_diag)?,
+    ));
+    let outcome =
+      execute_analyze(&self.engine, Rc::clone(&txn_rc), &target_li, budget, abort).await;
+    match outcome {
+      Ok(()) => {
+        let mut txn = txn_rc.lock().await;
+        txn.commit().await.map_err(store_diag)?;
+        self.out_tag = String::from("ANALYZE");
+        Ok(())
+      }
+      Err(err) => {
+        let mut txn = txn_rc.lock().await;
+        let _ = txn.rollback().await;
+        Err(err)
+      }
+    }
+  }
+
+  /// Resolves parsed `ANALYZE` targets against the session catalog.
+  fn analyze_target_li(&self, spec_li: &[AnalyzeSpec]) -> PgResult<Vec<AnalyzeTarget>> {
+    let dir = self.engine.dir.borrow();
+    if spec_li.is_empty() {
+      let mut out = Vec::new();
+      for (_, embed) in dir.table_li(self.auth.tenant_id, self.auth.db_id) {
+        out.push(analyze_target(embed.meta.clone(), &[])?);
+      }
+      return Ok(out);
+    }
+    let mut out = Vec::with_capacity(spec_li.len());
+    for spec in spec_li {
+      let Some(embed) = analyze_relation(&dir, self.auth.tenant_id, self.auth.db_id, &spec.part_li)
+      else {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("relation \"{}\" does not exist", spec.part_li.join(".")),
+        ));
+      };
+      out.push(analyze_target(embed.meta.clone(), &spec.col_li)?);
+    }
+    Ok(out)
   }
 
   fn exec_show(&mut self, sql: &str) -> PgResult<()> {
@@ -4468,6 +4539,167 @@ fn starts_with_ci(text: &str, prefix: &str) -> bool {
   text
     .get(..prefix.len())
     .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// One parsed `ANALYZE` relation target.
+struct AnalyzeSpec {
+  /// Identifier parts of the relation, outermost schema first.
+  part_li: Vec<String>,
+  /// Explicit column names; empty analyzes every column.
+  col_li: Vec<String>,
+}
+
+/// Resolves one parsed relation path against the catalog directory.
+fn analyze_relation<'a>(
+  dir: &'a CatalogDirectory,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  part_li: &[String],
+) -> Option<&'a EmbedTable> {
+  let name = part_li.last()?;
+  if part_li.len() < 2 {
+    return dir.table(tenant_id, db_id, name);
+  }
+  let schema_name = part_li.get(part_li.len() - 2)?;
+  let schema = dir.schema(tenant_id, db_id, schema_name)?;
+  dir.table_in(tenant_id, db_id, schema.schema_id, name)
+}
+
+/// Parses `ANALYZE` / `ANALYSE [(options)] [table [(columns)] [, ...]]`.
+fn parse_analyze_spec(text: &str) -> PgResult<Vec<AnalyzeSpec>> {
+  let rest = text.get(7..).unwrap_or_default().trim();
+  let rest = if let Some(after) = rest.strip_prefix('(') {
+    let Some((_, tail)) = after.split_once(')') else {
+      return Err(pg_error(
+        SQLSTATE_SYNTAX_ERROR,
+        "ANALYZE option list is not closed",
+      ));
+    };
+    tail.trim()
+  } else {
+    rest
+  };
+  if rest.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut out = Vec::new();
+  for part in util::split_top_level(rest, ',') {
+    let part = part.trim();
+    if part.is_empty() {
+      continue;
+    }
+    let (table_raw, col_raw) = split_analyze_column_li(part)?;
+    let Some(part_li) = analyze_ident_part_li(table_raw) else {
+      return Err(pg_error(
+        SQLSTATE_SYNTAX_ERROR,
+        "ANALYZE relation name is empty",
+      ));
+    };
+    let mut col_li = Vec::new();
+    if let Some(cols) = col_raw {
+      for col in util::split_top_level(cols, ',') {
+        let col = col.trim();
+        if col.is_empty() {
+          continue;
+        }
+        let Some(name) = unquote_analyze_ident(col) else {
+          return Err(pg_error(
+            SQLSTATE_SYNTAX_ERROR,
+            "ANALYZE column name is empty",
+          ));
+        };
+        col_li.push(name);
+      }
+    }
+    out.push(AnalyzeSpec { part_li, col_li });
+  }
+  Ok(out)
+}
+
+/// Splits one `relation [(columns)]` item at the first unquoted `(`.
+fn split_analyze_column_li(part: &str) -> PgResult<(&str, Option<&str>)> {
+  let mut quoted = false;
+  for (idx, byte) in part.bytes().enumerate() {
+    match byte {
+      b'"' => quoted = !quoted,
+      b'(' if !quoted => {
+        let tail = &part[idx + 1..];
+        let Some(cols) = tail.trim_end().strip_suffix(')') else {
+          return Err(pg_error(
+            SQLSTATE_SYNTAX_ERROR,
+            "ANALYZE column list is not closed",
+          ));
+        };
+        return Ok((part[..idx].trim(), Some(cols)));
+      }
+      _ => {}
+    }
+  }
+  Ok((part.trim(), None))
+}
+
+/// Splits a relation path on unquoted dots and normalizes each identifier.
+fn analyze_ident_part_li(raw: &str) -> Option<Vec<String>> {
+  let mut out = Vec::new();
+  let mut quoted = false;
+  let mut start = 0_usize;
+  for (idx, byte) in raw.bytes().enumerate() {
+    match byte {
+      b'"' => quoted = !quoted,
+      b'.' if !quoted => {
+        out.push(unquote_analyze_ident(&raw[start..idx])?);
+        start = idx + 1;
+      }
+      _ => {}
+    }
+  }
+  out.push(unquote_analyze_ident(&raw[start..])?);
+  Some(out)
+}
+
+/// Resolves one relation and its column names into an analyze target.
+fn analyze_target(meta: TableMeta, col_name_li: &[String]) -> PgResult<AnalyzeTarget> {
+  let column_id_li = if col_name_li.is_empty() {
+    meta
+      .column_li
+      .iter()
+      .filter(|col| !col.dropped)
+      .map(|col| col.col_id)
+      .collect()
+  } else {
+    let mut out = Vec::with_capacity(col_name_li.len());
+    for name in col_name_li {
+      let Some(col) = meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(name))
+      else {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_COLUMN,
+          format!(
+            "column \"{name}\" of relation \"{}\" does not exist",
+            meta.name.as_str()
+          ),
+        ));
+      };
+      out.push(col.col_id);
+    }
+    out
+  };
+  Ok(AnalyzeTarget { meta, column_id_li })
+}
+
+/// Normalizes one bare or double-quoted identifier.
+fn unquote_analyze_ident(raw: &str) -> Option<String> {
+  let raw = raw.trim();
+  let quoted = raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"');
+  let inner = if quoted { &raw[1..raw.len() - 1] } else { raw };
+  let out = inner.replace("\"\"", "\"");
+  (!out.is_empty()).then_some(if quoted {
+    out
+  } else {
+    out.to_ascii_lowercase()
+  })
 }
 
 fn eq_kw(text: &str, kw: &str) -> bool {

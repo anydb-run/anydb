@@ -1,12 +1,7 @@
 //! Cross-core key/prefix notification hooks for metadata and blocked consumers.
 
-use std::{
-  error, io,
-  sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-  },
-};
+use core::cell::Cell;
+use std::{error, io, thread_local};
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
 use anydb_cdc::{
@@ -47,41 +42,37 @@ impl RemoteWake for OriginWake {
   }
 }
 
+thread_local! {
+  /// Remaining injected wake failure on the current test thread.
+  ///
+  /// Every notification in these single-core tests is delivered synchronously
+  /// on the test thread, so the zero-sized wake handles share this cell instead
+  /// of carrying a cross-thread `Send + Sync` counter.
+  static WAKE_FAILURE_CNT: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Wake handle that fails a fixed number of notifications, then succeeds.
-///
-/// `RemoteWake` requires `Send + Sync + Clone`, so the injected failure counter
-/// must be shared across clones with an atomic. This is test-only state, not an
-/// engine hot-path primitive.
-#[derive(Clone)]
-struct FlakyWake(
-  #[expect(
-    clippy::disallowed_types,
-    reason = "test wake handle must share its failure counter across Send + Sync clones"
-  )]
-  Arc<AtomicUsize>,
-);
+#[derive(Clone, Copy, Default)]
+struct FlakyWake;
 
 impl FlakyWake {
-  #[expect(
-    clippy::disallowed_types,
-    reason = "test wake handle must share its failure counter across Send + Sync clones"
-  )]
-  fn new(failures: usize) -> Self {
-    Self(Arc::new(AtomicUsize::new(failures)))
+  fn new(failure_cnt: usize) -> Self {
+    WAKE_FAILURE_CNT.with(|cnt| cnt.set(failure_cnt));
+    Self
   }
 
   fn fail_next(&self) {
-    self.0.store(1, Ordering::Release);
+    WAKE_FAILURE_CNT.with(|cnt| cnt.set(1));
   }
 }
 
 impl RemoteWake for FlakyWake {
   fn wake(&self) -> IoResult<()> {
-    let remaining = self.0.load(Ordering::Acquire);
+    let remaining = WAKE_FAILURE_CNT.with(Cell::get);
     if remaining == 0 {
       return Ok(());
     }
-    self.0.store(remaining - 1, Ordering::Release);
+    WAKE_FAILURE_CNT.with(|cnt| cnt.set(remaining - 1));
     Err(io::Error::other("injected wake failure").into())
   }
 }
@@ -394,7 +385,7 @@ fn gate_can_drive_the_real_executor_state() -> TestResult {
 #[test]
 fn newer_key_never_overtakes_a_pending_merged_all() -> TestResult {
   let wake = FlakyWake::new(0);
-  let watcher = ChangeWatcher::new(0, vec![FlakyWake::new(0), wake.clone()], 3)?;
+  let watcher = ChangeWatcher::new(0, vec![FlakyWake::new(0), wake], 3)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_sys_meta(1, b"sys/".to_vec())?;
 

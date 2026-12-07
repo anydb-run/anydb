@@ -66,6 +66,7 @@ hstore = ["anydb_plugin/hstore"]
 # as `hio::time`.
 hio = { workspace = true, default-features = false, features = [
   "chan",
+  "fs",
   "sync",
   "mesh"
 ] }
@@ -115,6 +116,7 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 anydb_fts_core.workspace = true
+anydb_sql_vm.workspace = true
 ctor = "1.0.14"
 hio = { workspace = true, features = ["mock"] }
 hio_mock.workspace = true

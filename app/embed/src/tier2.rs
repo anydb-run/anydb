@@ -5,6 +5,7 @@
 //! directories, row-security policies and the `LISTEN`/`NOTIFY` fan-out. Every
 //! map is a per-core `RefCell`, so no lock or atomic reaches the session path.
 
+use hio_sync::AbortSource;
 mod invalidate;
 
 use core::{
@@ -14,7 +15,7 @@ use core::{
   mem::take,
   str::from_utf8,
 };
-use std::rc::Rc;
+use std::{env, fs as std_fs, path::PathBuf, process, rc::Rc, thread, time::Instant};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
@@ -55,7 +56,8 @@ use anydb_trigger::{
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
   TriggerMeta, TriggerRunner, TriggerSet,
 };
-use hio_sync::Notify;
+use hio::fs as hio_fs;
+use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
@@ -380,8 +382,10 @@ pub(crate) struct StmtTriggerReq<'a> {
   pub timing: Timing,
   pub host: &'a mut PlSessionHost,
   pub capture: Option<&'a mut TransitionCapture>,
+  pub spill: &'a mut HioSpill,
   pub engine: &'a EngineCtx,
   pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
 }
 
 /// Arguments for firing `BEFORE` row triggers.
@@ -395,6 +399,7 @@ pub(crate) struct BeforeRowReq<'a> {
   pub host: &'a mut PlSessionHost,
   pub engine: &'a EngineCtx,
   pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
 }
 
 /// Arguments for firing `AFTER` row triggers.
@@ -407,8 +412,10 @@ pub(crate) struct AfterRowReq<'a> {
   pub target_col_li: &'a [ColId],
   pub host: &'a mut PlSessionHost,
   pub capture: Option<&'a mut TransitionCapture>,
+  pub spill: &'a mut HioSpill,
   pub engine: &'a EngineCtx,
   pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
 }
 
 /// One statement-trigger phase invocation.
@@ -419,6 +426,9 @@ struct StatementFire<'a> {
   timing: Timing,
   host: &'a mut PlSessionHost,
   capture: Option<&'a TransitionCapture>,
+  spill: &'a mut HioSpill,
+  abort: &'a AbortToken,
+  budget: TimeoutBudget,
 }
 
 /// Root relation of one declarative partition scheme.
@@ -1509,6 +1519,9 @@ impl Tier2State {
       timing,
       host,
       capture,
+      spill,
+      abort,
+      budget,
     } = fire;
     let mut trig_host = TriggerHostImpl {
       func_li: &self.func_map,
@@ -1516,17 +1529,19 @@ impl Tier2State {
       part_map: &self.part_map,
       meta,
       fired: 0,
+      abort: Some(abort.clone()),
+      budget,
     };
-    let mut spill = MemorySpill::default();
     let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
     let mut runner = TriggerRunner::<_, _, PgDialect>::new(
       meta,
       set,
       &mut trig_host,
-      &mut spill,
+      spill,
       &stack,
       ReplRole::Origin,
-    );
+    )
+    .with_abort(abort.clone());
     runner
       .fire_statement(timing, event, &[], capture)
       .await
@@ -1546,8 +1561,10 @@ impl Tier2State {
       timing,
       host,
       capture,
+      spill,
       engine,
       budget,
+      abort,
     } = req;
     let trigger_li = self
       .trigger_map
@@ -1573,6 +1590,9 @@ impl Tier2State {
           timing,
           host,
           capture: capture.as_deref(),
+          spill: &mut *spill,
+          abort,
+          budget,
         })
         .await;
       match attempt {
@@ -1610,6 +1630,7 @@ impl Tier2State {
       host,
       engine,
       budget,
+      abort,
     } = req;
     let trigger_li = self
       .trigger_map
@@ -1634,8 +1655,10 @@ impl Tier2State {
           part_map: &self.part_map,
           meta,
           fired: 0,
+          abort: Some(abort.clone()),
+          budget,
         };
-        let mut spill = MemorySpill::default();
+        let mut spill = HioSpill::default();
         let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
         let mut runner = TriggerRunner::<_, _, PgDialect>::new(
           meta,
@@ -1644,7 +1667,8 @@ impl Tier2State {
           &mut spill,
           &stack,
           ReplRole::Origin,
-        );
+        )
+        .with_abort(abort.clone());
         runner
           .before_row(event, old, new.clone(), target_col_li)
           .await
@@ -1684,8 +1708,10 @@ impl Tier2State {
       target_col_li,
       host,
       capture,
+      spill,
       engine,
       budget,
+      abort,
     } = req;
     let trigger_li = self
       .trigger_map
@@ -1708,17 +1734,19 @@ impl Tier2State {
           part_map: &self.part_map,
           meta,
           fired: 0,
+          abort: Some(abort.clone()),
+          budget,
         };
-        let mut spill = MemorySpill::default();
         let stack = StackGuard::new(DEFAULT_MAX_STACK_DEPTH);
         let mut runner = TriggerRunner::<_, _, PgDialect>::new(
           meta,
           &set,
           &mut trig_host,
-          &mut spill,
+          &mut *spill,
           &stack,
           ReplRole::Origin,
-        );
+        )
+        .with_abort(abort.clone());
         runner
           .after_row(event, old, new, target_col_li, capture.as_deref())
           .await
@@ -1748,21 +1776,24 @@ impl Tier2State {
   }
 
   /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.
+  ///
+  /// `spill` is owned by the statement so sealed segments stay readable when
+  /// the statement trigger later replays the transition tables.
   pub(crate) async fn capture_transition_row(
     capture: &mut TransitionCapture,
+    spill: &mut HioSpill,
     old: Option<RowImage>,
     new: Option<RowImage>,
   ) -> Result<(), String> {
-    let mut spill = MemorySpill::default();
     if let Some(row) = old {
       capture
-        .push_old(&mut spill, row)
+        .push_old(spill, row)
         .await
         .map_err(|err| err.to_string())?;
     }
     if let Some(row) = new {
       capture
-        .push_new(&mut spill, row)
+        .push_new(spill, row)
         .await
         .map_err(|err| err.to_string())?;
     }
@@ -1795,6 +1826,8 @@ impl Tier2State {
     }
     let set = TriggerSet::new(trigger_li).map_err(|err| err.to_string())?;
     let mut host = PlSessionHost::empty();
+    let mut spill = HioSpill::default();
+    let abort = AbortSource::new().token();
     self
       .fire_statement_once(StatementFire {
         set: &set,
@@ -1803,6 +1836,9 @@ impl Tier2State {
         timing,
         host: &mut host,
         capture: None,
+        spill: &mut spill,
+        abort: &abort,
+        budget: TimeoutBudget::empty(),
       })
       .await
       .map_err(|err| err.to_string())
@@ -3067,37 +3103,160 @@ pub fn datum_to_part_value(datum: &OwnedDatum) -> Option<PartValue> {
   }
 }
 
-/// In-memory transition spill used by statement triggers.
-#[derive(Default)]
-struct MemorySpill {
-  /// Sealed segments keyed by handle.
-  page_map: HashMap<u64, Vec<u8>>,
-  /// Next handle.
-  next: u64,
+thread_local! {
+  /// Monotonic tag separating spill files of instances on one core.
+  static SPILL_TAG: Cell<u64> = const { Cell::new(1) };
 }
 
-impl TransitionSpill for MemorySpill {
+/// Allocates one instance tag unique on this core.
+fn next_spill_tag() -> u64 {
+  SPILL_TAG.with(|tag| {
+    let next = tag.get() & u64::from(u32::MAX);
+    tag.set(next.saturating_add(1));
+    next
+  })
+}
+
+/// One sealed transition segment stored in RAM or on disk.
+enum SpillLoc {
+  /// Segment kept below the transition buffer's `work_mem`.
+  Memory(Vec<u8>),
+  /// Segment written under the spill root.
+  Disk(PathBuf),
+}
+
+/// Disk-backed transition spill used by statement triggers.
+///
+/// `TransitionBuffer` keeps rows in RAM until its `work_mem` is reached and
+/// only then seals a segment, so every segment handed to this device is already
+/// above the budget. A segment goes to a real file under the spill root when an
+/// `hio` runtime is active; outside a runtime, or without a spill root, it
+/// stays in memory. A handle carries the writer's instance tag and its local
+/// sequence, so a reader on the same core derives the file name even when the
+/// capture writer and the trigger reader are distinct instances.
+pub struct HioSpill {
+  /// Root directory of spill files; `None` keeps every segment in RAM.
+  dir: Option<PathBuf>,
+  /// Instance tag embedded in every handle.
+  tag: u64,
+  /// Next local segment index.
+  next: u64,
+  /// Segments written by this instance.
+  page_map: HashMap<u64, SpillLoc>,
+}
+
+impl Default for HioSpill {
+  fn default() -> Self {
+    Self::new(default_spill_dir())
+  }
+}
+
+impl HioSpill {
+  /// Creates a spill device rooted at `dir`; `None` keeps segments in RAM.
+  ///
+  /// A driver that cannot reach the file system (the deterministic mock
+  /// runtime and a caller outside any runtime) also falls back to RAM instead
+  /// of panicking inside `hio::fs`.
+  pub fn new(dir: Option<PathBuf>) -> Self {
+    Self {
+      dir: dir.filter(|_| hio::try_current_driver().is_some()),
+      tag: next_spill_tag(),
+      next: 0,
+      page_map: HashMap::default(),
+    }
+  }
+
+  /// Number of segments written by this instance.
+  pub fn segment_cnt(&self) -> usize {
+    self.page_map.len()
+  }
+
+  /// Allocates the next handle of this instance.
+  fn next_handle(&mut self) -> u64 {
+    let local = self.next & u64::from(u32::MAX);
+    self.next = self.next.saturating_add(1);
+    (self.tag << 32) | local
+  }
+
+  /// File holding one sealed segment, when a spill root is configured.
+  fn path_of(&self, handle: u64) -> Option<PathBuf> {
+    let dir = self.dir.as_ref()?;
+    let tag = handle >> 32;
+    let local = handle & u64::from(u32::MAX);
+    Some(dir.join(format!(
+      "transition-{}-{:?}-{tag}-{local}.spill",
+      process::id(),
+      thread::current().id()
+    )))
+  }
+}
+
+impl TransitionSpill for HioSpill {
   type Error = Tier2Error;
 
   async fn write(&mut self, raw: Vec<u8>) -> Result<SpillHandle, Self::Error> {
-    let handle = self.next;
-    self.next = self.next.saturating_add(1);
-    self.page_map.insert(handle, raw);
+    let handle = self.next_handle();
+    match self.path_of(handle) {
+      Some(path) => {
+        if let Some(dir) = path.parent() {
+          hio_fs::create_dir_all(dir)
+            .await
+            .map_err(|err| Tier2Error::message(err.to_string()))?;
+        }
+        hio_fs::write(&path, &raw)
+          .await
+          .map_err(|err| Tier2Error::message(err.to_string()))?;
+        self.page_map.insert(handle, SpillLoc::Disk(path));
+      }
+      None => {
+        self.page_map.insert(handle, SpillLoc::Memory(raw));
+      }
+    }
     Ok(SpillHandle(handle))
   }
 
   async fn read(&self, handle: SpillHandle) -> Result<Vec<u8>, Self::Error> {
-    self
-      .page_map
-      .get(&handle.0)
-      .cloned()
-      .ok_or_else(|| Tier2Error::message("unknown transition spill segment"))
+    if let Some(path) = self.path_of(handle.0) {
+      return hio_fs::read(path)
+        .await
+        .map_err(|err| Tier2Error::message(err.to_string()));
+    }
+    match self.page_map.get(&handle.0) {
+      Some(SpillLoc::Memory(raw)) => Ok(raw.clone()),
+      Some(SpillLoc::Disk(path)) => hio_fs::read(path)
+        .await
+        .map_err(|err| Tier2Error::message(err.to_string())),
+      None => Err(Tier2Error::message("unknown transition spill segment")),
+    }
   }
 
   async fn discard(&mut self, handle: SpillHandle) -> Result<(), Self::Error> {
+    if let Some(path) = self.path_of(handle.0) {
+      // Cleanup is best-effort: the original trigger failure is more useful
+      // than a removal error.
+      let _ = hio_fs::remove_file(path).await;
+    }
     self.page_map.remove(&handle.0);
     Ok(())
   }
+}
+
+impl Drop for HioSpill {
+  fn drop(&mut self) {
+    for loc in self.page_map.values() {
+      if let SpillLoc::Disk(path) = loc {
+        // The async removal may not have run for an aborted statement; a
+        // synchronous best-effort sweep keeps the spill root clean.
+        let _ = std_fs::remove_file(path);
+      }
+    }
+  }
+}
+
+/// Spill root of this process, or `None` outside an `hio` runtime.
+fn default_spill_dir() -> Option<PathBuf> {
+  let _ = hio::try_current_driver()?;
+  Some(env::temp_dir().join("anydb-spill"))
 }
 
 /// Extracts the host failure from one trigger-runner failure.
@@ -3120,6 +3279,10 @@ struct TriggerHostImpl<'a> {
   meta: &'a TableMeta,
   /// Number of trigger functions invoked.
   fired: u64,
+  /// Cooperative cancellation token of the statement.
+  abort: Option<AbortToken>,
+  /// Deadline budget of the statement.
+  budget: TimeoutBudget,
 }
 
 impl TriggerHostImpl<'_> {
@@ -3175,6 +3338,18 @@ impl TriggerHostImpl<'_> {
 
 impl TriggerHost for TriggerHostImpl<'_> {
   type Error = Tier2Error;
+
+  async fn checkpoint(&mut self) -> Result<(), Self::Error> {
+    if self.abort.as_ref().is_some_and(AbortToken::is_aborted) {
+      return Err(Tier2Error::message(
+        "canceling statement due to user request",
+      ));
+    }
+    if let Some(kind) = self.budget.expired_kind(Instant::now()) {
+      return Err(Tier2Error::message(kind.message()));
+    }
+    Ok(())
+  }
 
   async fn eval_when(
     &mut self,

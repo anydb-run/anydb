@@ -107,6 +107,10 @@ impl SysViewProviderSpi for PgSysViewProvider {
   fn is_readonly_system_id(id: u32) -> bool {
     is_readonly_system_id(id) || is_billing_view(id)
   }
+
+  fn is_typeof_fn(name: &str) -> bool {
+    name.eq_ignore_ascii_case("pg_typeof") || name.eq_ignore_ascii_case("typeof")
+  }
 }
 
 impl SysViewHostSpi for PgSysViewProvider {

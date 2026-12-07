@@ -52,6 +52,14 @@ pub trait SysViewProviderSpi: 'static {
 
   /// Whether `id` belongs to the read-only system object range.
   fn is_readonly_system_id(id: u32) -> bool;
+
+  /// Whether `name` spells the type-introspection function of this dialect.
+  ///
+  /// The executor routes a matching call to the host's `eval_typeof` hook
+  /// instead of the regular builtin path.
+  fn is_typeof_fn(name: &str) -> bool {
+    name.eq_ignore_ascii_case("typeof")
+  }
 }
 
 /// Provider for dialects without a synthesized system catalog.

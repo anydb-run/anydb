@@ -4,9 +4,12 @@ use std::cmp::Ordering;
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, ExecContext, NoSysViewProvider, Result as ExecResult, SortKeySpec, SysEvalHost,
-  SysScanExec, SysViewHostSpi, cmp_row, default_null_order, dialect_policy, txn_ddl_policy,
+  DataRow, Error, EvalEnv, ExecContext, NoSysViewProvider, Result as ExecResult, SlotValue,
+  SortKeySpec, SysEvalHost, SysScanExec, SysViewHostSpi, cmp_row, default_null_order,
+  dialect_policy, eval_expr_env, txn_ddl_policy,
 };
+use anydb_expr::{ExprNode, FuncId};
+use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{
   DefaultNullOrder, MariaDbDialect, OracleDialect, PgDialect, SqlDialect, SysViewProviderSpi,
 };
@@ -48,6 +51,10 @@ impl SysViewProviderSpi for MockProvider {
   fn is_readonly_system_id(id: u32) -> bool {
     id < 16_384
   }
+
+  fn is_typeof_fn(name: &str) -> bool {
+    name.eq_ignore_ascii_case("pg_typeof")
+  }
 }
 
 impl SysViewHostSpi for MockProvider {
@@ -76,8 +83,9 @@ impl SysViewHostSpi for MockProvider {
     }
   }
 
-  fn eval_typeof(&self, _value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
-    Ok(OwnedDatum::Text(fallback_ty.name().into()))
+  fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
+    let ty = value.sql_type().unwrap_or(fallback_ty);
+    Ok(OwnedDatum::Text(format!("mock_type({})", ty.name()).into()))
   }
 }
 
@@ -134,6 +142,59 @@ fn mock_provider_serves_host_services() {
   assert_eq!(host.resolve_relation_id("mock_rel").expect("regclass"), 7);
   assert_eq!(host.setting("search_path"), Some(String::from("mock")));
   assert!(!NoSysViewProvider::is_billing_view(42));
+}
+
+fn eval_typeof_of(host: &SysEvalHost<MockProvider>, node: ExprNode, ty: SqlType) -> OwnedDatum {
+  let mut plan = PlanIr::new();
+  let arg_id = plan
+    .push_expr(
+      node,
+      ExprTy {
+        sql_type: ty,
+        nullable: true,
+      },
+    )
+    .expect("argument");
+  let start = u32::try_from(plan.expr_arg_li.len()).expect("start");
+  plan.expr_arg_li.push(arg_id);
+  let end = u32::try_from(plan.expr_arg_li.len()).expect("end");
+  let call_id = plan
+    .push_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        arg_li: start..end,
+      },
+      ExprTy {
+        sql_type: SqlType::Text,
+        nullable: true,
+      },
+    )
+    .expect("typeof call");
+  plan.set_func_name(call_id, "pg_typeof").expect("func name");
+  let plan_ref = plan.as_ref();
+  eval_expr_env(
+    &plan_ref,
+    call_id,
+    &[],
+    &SlotValue::default(),
+    EvalEnv::pg().with_host(host),
+  )
+  .expect("typeof value")
+}
+
+#[test]
+fn system_typeof_delegates_formatting_to_the_host() {
+  let host = SysEvalHost::new(MockProvider);
+  // A typed NULL has no runtime type, so the declared type is the fallback.
+  assert_eq!(
+    eval_typeof_of(&host, ExprNode::Null, SqlType::Int4),
+    OwnedDatum::Text("mock_type(int4)".into())
+  );
+  // A runtime value is formatted by the host as well, not by the executor.
+  assert_eq!(
+    eval_typeof_of(&host, ExprNode::Int8(7), SqlType::Int8),
+    OwnedDatum::Text("mock_type(int8)".into())
+  );
 }
 
 #[test]

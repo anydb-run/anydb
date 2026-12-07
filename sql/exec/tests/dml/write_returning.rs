@@ -182,6 +182,12 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
   Ok(())
 }
 
+/// Dialect-neutral identifier of the read-only system view exposed by the mock.
+const SYS_READONLY_VIEW_ID: u32 = 9_005;
+
+/// Dialect-neutral name of the read-only system view exposed by the mock.
+const SYS_READONLY_VIEW_NAME: &str = "sys_readonly_view";
+
 /// Provider that classifies tenant metering objects as read-only.
 struct SystemIdProvider;
 
@@ -215,7 +221,7 @@ impl SysViewProviderSpi for SystemIdProvider {
   }
 
   fn is_readonly_system_id(id: u32) -> bool {
-    id < 16_384 || id == 9_005
+    id < 16_384 || id == SYS_READONLY_VIEW_ID
   }
 }
 
@@ -251,13 +257,14 @@ fn tenant_ceiling_rejects_child_set() {
   let zero = validate_timeout_set(TimeoutKind::Statement, 0, &tenant).expect_err("zero");
   assert_eq!(zero.sqlstate(), "42501");
 
-  let error = reject_copy_from_system::<SystemIdProvider>(9005, "pg_billing_current", |_| {
-    Err(Error::SysView {
-      sqlstate: "42501",
-      message: String::from("virtual system relations are read-only"),
+  let error =
+    reject_copy_from_system::<SystemIdProvider>(SYS_READONLY_VIEW_ID, SYS_READONLY_VIEW_NAME, |_| {
+      Err(Error::SysView {
+        sqlstate: "42501",
+        message: String::from("virtual system relations are read-only"),
+      })
     })
-  })
-  .expect_err("read-only");
+    .expect_err("read-only");
   assert_eq!(error.sqlstate(), "42501");
 }
 

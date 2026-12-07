@@ -61,8 +61,8 @@ use crate::{
   engine::{DEFAULT_SCHEMA_ID, EngineCtx, auto_id_key_for_column},
   pl_host::{PlMemTable, PlSessionHost},
   tier2::{
-    AfterRowReq, BeforeRowReq, GinPending, StmtTriggerReq, Tier2State, datum_to_part_value,
-    recompute_generated_with_host,
+    AfterRowReq, BeforeRowReq, GinPending, HioSpill, StmtTriggerReq, Tier2State,
+    datum_to_part_value, recompute_generated_with_host,
   },
 };
 
@@ -459,10 +459,13 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
     None
   };
   let mut capture = if has_triggers {
-    TransitionCapture::new(true, true, 65_536)
+    TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
   } else {
     TransitionCapture::new(false, false, 0)
   };
+  // One spill device owns every sealed transition segment for this statement,
+  // so the trigger replay reads exactly what the capture wrote.
+  let mut spill = HioSpill::default();
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
     bridge
@@ -475,8 +478,10 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         timing: Timing::Before,
         host,
         capture: None,
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -573,6 +578,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
           host,
           engine: bridge.engine,
           budget: bridge.budget,
+          abort: bridge.abort,
         })
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -779,6 +785,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
                 host,
                 engine: bridge.engine,
                 budget: bridge.budget,
+                abort: bridge.abort,
               })
               .await
               .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -866,6 +873,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
             let old_parent_img = to_row_image(&table, &existing_parent);
             Tier2State::capture_transition_row(
               &mut capture,
+              &mut spill,
               Some(old_parent_img.clone()),
               Some(img.clone()),
             )
@@ -981,7 +989,7 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
       );
     }
     if has_triggers && let Some(img) = row_image {
-      Tier2State::capture_transition_row(&mut capture, None, Some(img.clone()))
+      Tier2State::capture_transition_row(&mut capture, &mut spill, None, Some(img.clone()))
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
       after_row_li.push(AfterRowPending {
@@ -1009,7 +1017,15 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
+    flush_after_row_li(
+      bridge,
+      &table,
+      &after_row_li,
+      host,
+      &mut capture,
+      &mut spill,
+    )
+    .await?;
     bridge
       .engine
       .tier2
@@ -1020,11 +1036,17 @@ async fn run_insert(args: InsertArgs<'_>) -> PgResult<DmlOut> {
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    capture
+      .clear(&mut spill)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   }
   if let Some(host) = pl_host.as_mut() {
     flush_pl_host(
@@ -1351,10 +1373,11 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
     None
   };
   let mut capture = if has_triggers {
-    TransitionCapture::new(true, true, 65_536)
+    TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
   } else {
     TransitionCapture::new(false, false, 0)
   };
+  let mut spill = HioSpill::default();
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
     bridge
@@ -1367,8 +1390,10 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         timing: Timing::Before,
         host,
         capture: None,
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1538,6 +1563,7 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
             host,
             engine: bridge.engine,
             budget: bridge.budget,
+            abort: bridge.abort,
           })
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1645,9 +1671,14 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
       }
       if has_triggers && let Some(img) = new_img {
         let old_img = to_row_image(&table, &value_li);
-        Tier2State::capture_transition_row(&mut capture, Some(old_img.clone()), Some(img.clone()))
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        Tier2State::capture_transition_row(
+          &mut capture,
+          &mut spill,
+          Some(old_img.clone()),
+          Some(img.clone()),
+        )
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
           event: Event::Update,
           old: Some(old_img),
@@ -1673,7 +1704,15 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
+    flush_after_row_li(
+      bridge,
+      &table,
+      &after_row_li,
+      host,
+      &mut capture,
+      &mut spill,
+    )
+    .await?;
     bridge
       .engine
       .tier2
@@ -1684,11 +1723,17 @@ async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    capture
+      .clear(&mut spill)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   }
   if let Some(host) = pl_host.as_mut() {
     flush_pl_host(
@@ -1754,10 +1799,11 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
     None
   };
   let mut capture = if has_triggers {
-    TransitionCapture::new(true, true, 65_536)
+    TransitionCapture::new(true, true, bridge.engine.exec.work_mem)
   } else {
     TransitionCapture::new(false, false, 0)
   };
+  let mut spill = HioSpill::default();
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
     bridge
@@ -1770,8 +1816,10 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         timing: Timing::Before,
         host,
         capture: None,
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1884,6 +1932,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
               host,
               engine: bridge.engine,
               budget: bridge.budget,
+              abort: bridge.abort,
             })
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -1907,7 +1956,7 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         );
       }
       if let Some(img) = old_img {
-        Tier2State::capture_transition_row(&mut capture, Some(img.clone()), None)
+        Tier2State::capture_transition_row(&mut capture, &mut spill, Some(img.clone()), None)
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
         after_row_li.push(AfterRowPending {
@@ -1935,7 +1984,15 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
   }
 
   if has_triggers && let Some(host) = pl_host.as_mut() {
-    flush_after_row_li(bridge, &table, &after_row_li, host, &mut capture).await?;
+    flush_after_row_li(
+      bridge,
+      &table,
+      &after_row_li,
+      host,
+      &mut capture,
+      &mut spill,
+    )
+    .await?;
     bridge
       .engine
       .tier2
@@ -1946,11 +2003,17 @@ async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgResult<DmlOut
         timing: Timing::After,
         host,
         capture: Some(&mut capture),
+        spill: &mut spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+    capture
+      .clear(&mut spill)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     flush_pl_host(
       bridge.engine,
       host,
@@ -3849,6 +3912,7 @@ async fn flush_after_row_li(
   pending_li: &[AfterRowPending],
   pl_host: &mut PlSessionHost,
   capture: &mut TransitionCapture,
+  spill: &mut HioSpill,
 ) -> PgResult<()> {
   for item in pending_li {
     bridge
@@ -3863,8 +3927,10 @@ async fn flush_after_row_li(
         target_col_li: &item.target_col_li,
         host: pl_host,
         capture: Some(capture),
+        spill,
         engine: bridge.engine,
         budget: bridge.budget,
+        abort: bridge.abort,
       })
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
