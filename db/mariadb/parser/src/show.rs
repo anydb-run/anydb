@@ -104,27 +104,27 @@ pub(crate) fn parse_show(parser: &mut Parser<'_>) -> IrResult<IrStmt> {
   }
   if parser.eat_word("CHARACTER") {
     parser.expect_word("SET")?;
-    let (filter, _) = parse_filter(parser)?;
+    let (filter, where_clause) = parse_filter(parser)?;
     return Ok(show(
       ShowTarget::CharsetList { pattern: filter },
       None,
-      None,
+      where_clause,
     ));
   }
   if parser.eat_word("CHARSET") {
-    let (filter, _) = parse_filter(parser)?;
+    let (filter, where_clause) = parse_filter(parser)?;
     return Ok(show(
       ShowTarget::CharsetList { pattern: filter },
       None,
-      None,
+      where_clause,
     ));
   }
   if parser.eat_word("COLLATION") {
-    let (filter, _) = parse_filter(parser)?;
+    let (filter, where_clause) = parse_filter(parser)?;
     return Ok(show(
       ShowTarget::CollationList { pattern: filter },
       None,
-      None,
+      where_clause,
     ));
   }
   if parser.eat_word("TRIGGERS") {

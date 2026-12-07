@@ -3,7 +3,7 @@ use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
   Error, Result,
-  relation::{INFORMATION_SCHEMA, MYSQL_SCHEMA, PERFORMANCE_SCHEMA, RELATION_LI},
+  relation::{INFORMATION_SCHEMA, MYSQL_SCHEMA, PERFORMANCE_SCHEMA, RELATION_LI, relation},
 };
 
 /// Synthetic identifier of the primary MariaDB system schema.
@@ -106,9 +106,9 @@ impl SysViewProviderSpi for MariaDbSysView {
   }
 
   fn is_system_relation(schema: &str, name: &str) -> bool {
-    // A name known to any synthesized schema stays reserved inside every
-    // system schema, while an unknown name still reports `UndefinedTable`.
-    Self::is_system_schema(schema) && canonical_view(name).is_ok()
+    // The relation must exist in the named schema: `mysql.tables` is a
+    // bogus pair, while `information_schema.tables` and `mysql.user` are not.
+    Self::is_system_schema(schema) && relation(schema, name).is_some()
   }
 
   fn is_billing_view(view_id: u32) -> bool {

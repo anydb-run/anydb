@@ -3,7 +3,9 @@
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_catalog::{ConstraintKind, IndexState, TableMeta};
 
-use super::{DictCatalog, DictRow, DictSession, DictValue, priv_name_li, text, text_opt};
+use super::{
+  DictCatalog, DictGrant, DictRow, DictScope, DictSession, DictValue, priv_name_li, text, text_opt,
+};
 
 /// Catalog name reported by every `TABLE_CATALOG` column.
 const CATALOG: &str = "def";
@@ -173,13 +175,13 @@ fn statistic_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>) -> Vec
     let db = catalog.database_name(table.tenant_id, table.db_id);
     let pk_col_li = primary_col_li(table);
     if !pk_col_li.is_empty() {
-      push_index_rows(&mut out, table, db, "PRIMARY", &pk_col_li, false);
+      push_index_row_li(&mut out, table, db, "PRIMARY", &pk_col_li, false);
     }
     for index in &table.index_li {
       if index.state != IndexState::Public {
         continue;
       }
-      push_index_rows(
+      push_index_row_li(
         &mut out,
         table,
         db,
@@ -193,7 +195,7 @@ fn statistic_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>) -> Vec
 }
 
 /// Appends the rows of one index.
-fn push_index_rows(
+fn push_index_row_li(
   out: &mut Vec<DictRow>,
   table: &TableMeta,
   db: &str,
@@ -234,20 +236,20 @@ fn key_column_usage_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>)
     let db = catalog.database_name(table.tenant_id, table.db_id);
     let pk_col_li = primary_col_li(table);
     if !pk_col_li.is_empty() {
-      push_key_rows(&mut out, table, db, "PRIMARY", &pk_col_li);
+      push_key_row_li(&mut out, table, db, "PRIMARY", &pk_col_li);
     }
     for index in &table.index_li {
       if index.state != IndexState::Public {
         continue;
       }
-      push_key_rows(&mut out, table, db, index.name.as_str(), &index.key_col_li);
+      push_key_row_li(&mut out, table, db, index.name.as_str(), &index.key_col_li);
     }
   }
   out
 }
 
 /// Appends the `KEY_COLUMN_USAGE` rows of one index.
-fn push_key_rows(
+fn push_key_row_li(
   out: &mut Vec<DictRow>,
   table: &TableMeta,
   db: &str,
@@ -464,10 +466,10 @@ fn schema_privilege_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>)
 }
 
 /// Schema name of one database-scoped grant.
-fn grant_schema(grant: &super::DictGrant) -> Option<&str> {
+fn grant_schema(grant: &DictGrant) -> Option<&str> {
   match &grant.scope {
-    super::DictScope::Database(name) => Some(name.as_str()),
-    super::DictScope::Global | super::DictScope::Table(..) => None,
+    DictScope::Database(name) => Some(name.as_str()),
+    DictScope::Global | DictScope::Table(..) => None,
   }
 }
 

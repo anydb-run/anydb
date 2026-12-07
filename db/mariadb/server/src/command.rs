@@ -155,7 +155,10 @@ async fn handle_query(
     }
   };
   let Some(stmt) = stmt_li.first() else {
-    session.apply_set(text)?;
+    if let Err(err) = session.apply_set(text) {
+      send_error(wire, seq, &err.diag()).await?;
+      return Ok(Control::Continue);
+    }
     send_ok(wire, seq, session).await?;
     return Ok(Control::Continue);
   };
@@ -396,7 +399,10 @@ async fn handle_execute(
     }
   };
   let Some(stmt) = stmt_li.first() else {
-    session.apply_set(&text)?;
+    if let Err(err) = session.apply_set(&text) {
+      send_error(wire, seq, &err.diag()).await?;
+      return Ok(Control::Continue);
+    }
     send_ok(wire, seq, session).await?;
     return Ok(Control::Continue);
   };
@@ -448,11 +454,11 @@ fn param_literal(value: &BinaryValue<'_>) -> Result<Vec<u8>> {
       Ok(out.into_bytes())
     }
     BinaryValue::Time(time) => {
-      let hours = u64::from(time.day)
+      let hour_cnt = u64::from(time.day)
         .saturating_mul(24)
         .saturating_add(u64::from(time.hour));
       let sign = if time.negative { "-" } else { "" };
-      let mut out = format!("'{sign}{hours:02}:{:02}:{:02}", time.minute, time.second);
+      let mut out = format!("'{sign}{hour_cnt:02}:{:02}:{:02}", time.minute, time.second);
       append_micro(&mut out, time.micro);
       out.push('\'');
       Ok(out.into_bytes())
@@ -539,12 +545,18 @@ async fn eval_expr(
     IrExpr::Numeric(value) => Ok(Some(value.to_string())),
     IrExpr::Text(value) => Ok(Some(value.to_string())),
     IrExpr::Bytea(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
-    IrExpr::Column { name, .. } => {
-      let name = name
-        .as_str()
-        .trim_start_matches('@')
-        .trim_start_matches("session.");
-      Ok(session.var.text(name))
+    IrExpr::Column {
+      qualifier_li,
+      name,
+    } => {
+      // `@@GLOBAL.VERSION` arrives as qualifier `@@GLOBAL` plus name
+      // `VERSION`; joining them lets `SessionVar::text` strip the sigil and
+      // the scope prefix case-insensitively.
+      let key = qualifier_li.last().map_or_else(
+        || name.as_str().to_owned(),
+        |qualifier| format!("{}.{}", qualifier.as_str(), name.as_str()),
+      );
+      Ok(session.var.text(&key))
     }
     IrExpr::FuncCall(call) => {
       let name = call.name.last().map_or("", |ident| ident.as_str());
@@ -572,8 +584,8 @@ async fn sleep_call(
   arg: Option<&IrExpr>,
   abort: &AbortToken,
 ) -> Result<Option<String>> {
-  let secs = arg.map_or(0.0, seconds_of);
-  let duration = Duration::from_secs_f64(secs.max(0.0));
+  let sec_cnt = arg.map_or(0.0, seconds_of);
+  let duration = Duration::from_secs_f64(sec_cnt.max(0.0));
   let budget = session.statement_budget(Instant::now());
   if let Some(remaining) = budget.remaining_dur(Instant::now())
     && remaining < duration

@@ -6,7 +6,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_base::AuthCredential;
+use anydb_base::{AuthCredential, RoleScope};
 use anydb_mariadb_server::{MariaDbAuth, MariaDbServer};
 use anydb_net::{
   CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource,
@@ -15,8 +15,8 @@ use hio::{net::current_net_core, spawn_local, time::sleep};
 use rcgen::generate_simple_self_signed;
 
 use super::snapshot::{
-  Identity, snapshot, snapshot_with_acl, snapshot_with_credentials, snapshot_with_limit,
-  snapshot_with_statement,
+  Identity, ROLE_ID, TENANT, TENANT_ID, USER, snapshot, snapshot_for, snapshot_with_acl,
+  snapshot_with_credentials, snapshot_with_limit, snapshot_with_roles, snapshot_with_statement,
 };
 
 /// Grace period that keeps a session active between two test commands.
@@ -57,6 +57,30 @@ pub fn idle_cfg() -> CoreCfg {
 pub fn auth(identity: &Identity) -> MariaDbAuth {
   let auth = MariaDbAuth::local(8).expect("auth plane");
   auth.install_snapshot(snapshot(identity));
+  auth
+}
+
+/// Builds an auth plane serving one tenant-administrative account snapshot.
+pub fn auth_admin(identity: &Identity) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_for(
+    identity,
+    TENANT_ID,
+    TENANT,
+    USER,
+    ROLE_ID,
+    RoleScope::TenantAdmin,
+  ));
+  auth
+}
+
+/// Builds an auth plane serving several roles of one tenant.
+pub fn auth_with_roles(
+  identity: &Identity,
+  role_li: &[(&str, u64, RoleScope)],
+) -> MariaDbAuth {
+  let auth = MariaDbAuth::local(8).expect("auth plane");
+  auth.install_snapshot(snapshot_with_roles(identity, role_li));
   auth
 }
 

@@ -83,7 +83,9 @@ pub(crate) fn run(
           .revoke(session.identity.tenant_id, name, account_host, &scope, flag);
       }
     }
-    DdlAction::FlushPrivileges => {}
+    DdlAction::FlushPrivileges => {
+      require_admin(session)?;
+    }
     _ => {
       return Err(Error::from(SqlErr::new(
         1235,

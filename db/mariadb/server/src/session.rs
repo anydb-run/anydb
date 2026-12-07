@@ -316,7 +316,9 @@ impl MariaDbSession {
     out.extend_from_slice(&init_len.to_le_bytes());
     out.extend_from_slice(self.var.init_connect.as_bytes());
     out.extend_from_slice(&self.last_insert_id.to_le_bytes());
-    if out.len() > MAX_USERLAND_OVERLAY_BYTE {
+    // Reserve the two-byte prepared-statement count before writing it, so a
+    // payload that would end exactly at the limit still fits.
+    if out.len().checked_add(2)? > MAX_USERLAND_OVERLAY_BYTE {
       return None;
     }
     let cnt = u16::try_from(self.prep.len()).ok()?;
@@ -333,6 +335,9 @@ impl MariaDbSession {
       if out.len() > MAX_USERLAND_OVERLAY_BYTE {
         return None;
       }
+    }
+    if out.len() > MAX_USERLAND_OVERLAY_BYTE {
+      return None;
     }
     Some(out)
   }
@@ -358,12 +363,13 @@ impl MariaDbSession {
     let max_execution_time_ms = cur.u64_le()?;
     let sql_mode = cur.u16_le()?;
     let isolation = isolation_from(cur.u8()?);
-    let time_zone = cur.u8()?;
-    let charset_client = cur.u8()?;
-    let charset_connection = cur.u8()?;
-    let charset_results = cur.u8()?;
-    let collation_connection = cur.u8()?;
-    let collation_server = cur.u8()?;
+    let time_zone = overlay_index(cur.u8()?, TIME_ZONE_LI.len(), "session time zone index")?;
+    let charset_client = overlay_index(cur.u8()?, CHARSET_LI.len(), "session charset index")?;
+    let charset_connection = overlay_index(cur.u8()?, CHARSET_LI.len(), "session charset index")?;
+    let charset_results = overlay_index(cur.u8()?, CHARSET_LI.len(), "session charset index")?;
+    let collation_connection =
+      overlay_index(cur.u8()?, COLLATION_LI.len(), "session collation index")?;
+    let collation_server = overlay_index(cur.u8()?, COLLATION_LI.len(), "session collation index")?;
     let interactive_timeout = cur.u32_le()?;
     let wait_timeout = cur.u32_le()?;
     let net_write_timeout = cur.u32_le()?;
@@ -683,6 +689,15 @@ fn split_assign(part: &str) -> Option<(&str, &str)> {
     idx += 1;
   }
   None
+}
+
+/// Validates one overlay index against its constant table.
+fn overlay_index(value: u8, len: usize, name: &'static str) -> Result<u8> {
+  if usize::from(value) < len {
+    Ok(value)
+  } else {
+    Err(Error::Protocol(name))
+  }
 }
 
 /// Bounds-checked overlay cursor.

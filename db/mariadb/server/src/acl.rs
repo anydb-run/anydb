@@ -9,7 +9,7 @@ use anydb_base::{PrivFlag, RoleId, RoleScope, TenantId};
 use anydb_engine_spi::SessionIdentity;
 use anydb_mariadb_sysview::{DictGrant, DictScope, DictUser, priv_name_li};
 
-use crate::engine::SqlErr;
+use crate::{engine::SqlErr, host::host_match};
 
 /// One stored account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +52,15 @@ impl AclAccount {
   }
 }
 
+/// One database or table target of a privilege check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivTarget<'a> {
+  /// Database name.
+  pub db_name: &'a str,
+  /// Table name, or `None` for a database-level check.
+  pub table_name: Option<&'a str>,
+}
+
 /// One privilege grant request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantReq {
@@ -79,22 +88,55 @@ impl AclStore {
 
   /// Installs the login account of one authenticated session.
   ///
-  /// A database-scoped role receives an implicit `ALL` grant on its own
-  /// database; an administrative role receives global `ALL`.
+  /// An account already registered for this name and peer host is left
+  /// untouched, so an explicit `CREATE USER` plus a least-privilege `GRANT`
+  /// never gains an implicit `ALL`. A matching grant registers a
+  /// privilege-free account under the grant's host spelling, mirroring
+  /// MariaDB's implicit account creation. Only a login with neither an account
+  /// nor a grant is auto-registered with implicit privileges: a
+  /// database-scoped role receives `ALL` on its own database only, and an
+  /// administrative role receives global `ALL`.
   pub fn ensure_login(&mut self, identity: &SessionIdentity, host: &str) {
     let tenant_id = identity.tenant_id;
     let name = identity.role_name.as_str();
-    if self
-      .account_li
-      .iter()
-      .any(|account| account.tenant_id == tenant_id && account.name == name && account.host == host)
-    {
+    if self.account_li.iter().any(|account| {
+      account.tenant_id == tenant_id
+        && account.name == name
+        && host_match(&account.host, host)
+    }) {
       return;
     }
-    // The authenticated login owns every object of its own tenant. Account
-    // administration still requires an administrative role, so a
-    // database-scoped login can read and write its tenant without being able
-    // to create or grant accounts.
+    // A `GRANT ... TO 'user'@'host'` without a preceding `CREATE USER` still
+    // defines the account; MariaDB creates the account implicitly. Register a
+    // privilege-free row under the grant's host spelling so `mysql.user` and
+    // `SHOW GRANTS FOR` see it, but add no implicit grant.
+    if let Some(grant_host) = self
+      .grant_li
+      .iter()
+      .find(|grant| {
+        grant.tenant_id == tenant_id && grant.user == name && host_match(&grant.host, host)
+      })
+      .map(|grant| grant.host.clone())
+    {
+      if !self.account_li.iter().any(|account| {
+        account.tenant_id == tenant_id
+          && account.name == name
+          && account.host.eq_ignore_ascii_case(&grant_host)
+      }) {
+        self.account_li.push(AclAccount {
+          tenant_id,
+          name: name.to_owned(),
+          host: grant_host,
+          role_id: identity.role_id,
+          plugin: String::from("mysql_native_password"),
+          authentication: String::new(),
+          global_priv: PrivFlag::NONE,
+          grant_option: false,
+          locked: false,
+        });
+      }
+      return;
+    }
     let admin = is_admin(identity);
     self.account_li.push(AclAccount {
       tenant_id,
@@ -103,21 +145,22 @@ impl AclStore {
       role_id: identity.role_id,
       plugin: String::from("mysql_native_password"),
       authentication: String::new(),
-      global_priv: PrivFlag::ALL,
+      global_priv: if admin { PrivFlag::ALL } else { PrivFlag::NONE },
       grant_option: admin,
       locked: false,
     });
-    self.grant(
-      tenant_id,
-      name,
-      host,
-      GrantReq {
-        scope: DictScope::Global,
-        priv_flag: PrivFlag::ALL,
-        grant_option: admin,
-      },
-    );
-    if !identity.db_name.is_empty() {
+    if admin {
+      self.grant(
+        tenant_id,
+        name,
+        host,
+        GrantReq {
+          scope: DictScope::Global,
+          priv_flag: PrivFlag::ALL,
+          grant_option: true,
+        },
+      );
+    } else if !identity.db_name.is_empty() {
       self.grant(
         tenant_id,
         name,
@@ -125,7 +168,7 @@ impl AclStore {
         GrantReq {
           scope: DictScope::Database(identity.db_name.as_str().to_owned()),
           priv_flag: PrivFlag::ALL,
-          grant_option: admin,
+          grant_option: false,
         },
       );
     }
@@ -270,27 +313,66 @@ impl AclStore {
     }
   }
 
-  /// Whether `(tenant, user, host)` holds every privilege in `need` on `db`.
+  /// Whether `(tenant, user, host)` holds every privilege in `need` on
+  /// `db_name`, or on `table_name` inside it.
+  ///
+  /// The host half of every grant is matched as a pattern, so a grant stored
+  /// for `'user'@'%'` or a CIDR range governs the real peer address. A
+  /// table-scoped grant covers only its own table for a concrete target; it
+  /// also makes its database visible when `need` is empty, which is what
+  /// `SHOW` uses to decide whether a schema may be inspected at all.
   #[must_use]
   pub fn has_priv(
     &self,
     tenant_id: TenantId,
     name: &str,
     host: &str,
-    db_name: &str,
+    target: PrivTarget<'_>,
     need: PrivFlag,
   ) -> bool {
     self.grant_li.iter().any(|grant| {
       grant.tenant_id == tenant_id
         && grant.user == name
-        && grant.host == host
+        && host_match(&grant.host, host)
         && grant.priv_flag.contains(need)
         && match &grant.scope {
           DictScope::Global => true,
-          DictScope::Database(db) => db.eq_ignore_ascii_case(db_name),
-          DictScope::Table(..) => false,
+          DictScope::Database(db) => db.eq_ignore_ascii_case(target.db_name),
+          DictScope::Table(db, table) => {
+            db.eq_ignore_ascii_case(target.db_name)
+              && match target.table_name {
+                Some(table_name) => table.eq_ignore_ascii_case(table_name),
+                None => need.is_empty(),
+              }
+          }
         }
     })
+  }
+
+  /// Stored host pattern of the account or grant selected for `host`.
+  ///
+  /// The exact spelling is tried first so `SHOW GRANTS FOR 'user'@'host'`
+  /// keeps its identifier semantics; a wildcard or CIDR record then matches
+  /// the real peer address of the caller.
+  #[must_use]
+  pub fn matched_host(&self, tenant_id: TenantId, name: &str, host: &str) -> Option<String> {
+    if let Some(account) = self.account_li.iter().find(|account| {
+      account.tenant_id == tenant_id && account.name == name && account.host == host
+    }) {
+      return Some(account.host.clone());
+    }
+    if let Some(account) = self.account_li.iter().find(|account| {
+      account.tenant_id == tenant_id && account.name == name && host_match(&account.host, host)
+    }) {
+      return Some(account.host.clone());
+    }
+    self
+      .grant_li
+      .iter()
+      .find(|grant| {
+        grant.tenant_id == tenant_id && grant.user == name && host_match(&grant.host, host)
+      })
+      .map(|grant| grant.host.clone())
   }
 
   /// Dictionary users of every tenant.

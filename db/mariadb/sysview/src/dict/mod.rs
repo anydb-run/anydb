@@ -12,7 +12,7 @@ use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_usage::UsageCounter;
 
 use crate::{
-  Error, Result,
+  Error, Result, host_match,
   relation::{INFORMATION_SCHEMA, MYSQL_SCHEMA, PERFORMANCE_SCHEMA, VirtualRelation, relation},
 };
 
@@ -266,16 +266,22 @@ impl<'a> DictCatalog<'a> {
   }
 
   /// Whether one account is visible to the caller.
+  ///
+  /// A non-administrative caller sees its own account regardless of the host
+  /// spelling the account was created with: `'user'@'%'` and a CIDR pattern
+  /// both match the real peer address, mirroring login resolution.
   pub(crate) fn user_visible(&self, user: &DictUser, session: &DictSession<'_>) -> bool {
     user.tenant_id == session.tenant_id
-      && (session.is_admin || (user.name == session.user && user.host == session.host))
+      && (session.is_admin
+        || (user.name == session.user && host_match(&user.host, session.host)))
   }
 
   /// Visible grants of the caller's tenant.
   pub(crate) fn grant_iter(&self, session: &DictSession<'_>) -> impl Iterator<Item = &DictGrant> {
     self.grant_li.iter().filter(move |grant| {
       grant.tenant_id == session.tenant_id
-        && (session.is_admin || (grant.user == session.user && grant.host == session.host))
+        && (session.is_admin
+          || (grant.user == session.user && host_match(&grant.host, session.host)))
     })
   }
 }

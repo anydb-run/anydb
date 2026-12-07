@@ -161,6 +161,26 @@ fn unimplemented_show_class_reports_a_front_end_gap() {
 }
 
 #[test]
+fn character_set_and_collation_keep_a_where_clause() {
+  let character_set = show("SHOW CHARACTER SET WHERE Charset = 'utf8mb4'");
+  assert_eq!(
+    character_set.target,
+    ShowTarget::CharsetList { pattern: None }
+  );
+  assert!(character_set.where_clause.is_some());
+
+  let charset = show("SHOW CHARSET WHERE Maxlen = 4");
+  assert!(charset.where_clause.is_some());
+
+  let collation = show("SHOW COLLATION WHERE Charset = 'latin1'");
+  assert_eq!(
+    collation.target,
+    ShowTarget::CollationList { pattern: None }
+  );
+  assert!(collation.where_clause.is_some());
+}
+
+#[test]
 fn set_names_and_session_variables_validate_without_ir() {
   for sql in [
     "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",

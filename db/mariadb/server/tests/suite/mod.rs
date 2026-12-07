@@ -6,6 +6,8 @@ pub mod host;
 pub mod idle;
 pub mod lease;
 pub mod module;
+pub mod overlay;
+pub mod privilege;
 pub mod sql_exec;
 pub mod sysview;
 pub mod tls;

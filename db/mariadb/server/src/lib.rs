@@ -29,3 +29,6 @@ pub use host::host_match;
 pub use idle::MariaDbIdle;
 pub use module::{LISTEN_PORT, MariaDbCore, MariaDbModule, parser, psm, sysview};
 pub use server::{MariaDbConn, MariaDbHook, MariaDbServer, core_cfg};
+pub use session::{
+  IsolationKind, MAX_USERLAND_OVERLAY_BYTE, MariaDbSession, Prepared, SessionVar,
+};

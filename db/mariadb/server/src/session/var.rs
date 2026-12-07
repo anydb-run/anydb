@@ -170,9 +170,14 @@ impl Default for SessionVar {
 
 impl SessionVar {
   /// Textual value of one session variable.
+  ///
+  /// The name is normalized to its bare lowercase form first, so
+  /// `@@SQL_MODE`, `@@GLOBAL.VERSION` and `@@SESSION.AUTOCOMMIT` resolve to
+  /// the same entries as their `SHOW` spellings.
   #[must_use]
   pub fn text(&self, name: &str) -> Option<String> {
-    let value = match name {
+    let name = normalize_name(name);
+    let value = match name.as_str() {
       "version" => String::from(SERVER_VERSION),
       "version_comment" => String::from("AnyDB MariaDB-compatible server"),
       "sql_mode" => self.sql_mode_text(),
@@ -180,15 +185,13 @@ impl SessionVar {
       "transaction_isolation" | "tx_isolation" => String::from(self.isolation.text()),
       "lower_case_table_names" => self.lower_case_table_names.to_string(),
       "max_allowed_packet" => self.max_allowed_packet.to_string(),
-      "character_set_client" => String::from(CHARSET_LI[usize::from(self.charset_client)]),
-      "character_set_connection" => String::from(CHARSET_LI[usize::from(self.charset_connection)]),
-      "character_set_results" => String::from(CHARSET_LI[usize::from(self.charset_results)]),
-      "character_set_server" => String::from(CHARSET_LI[0]),
-      "collation_connection" => {
-        String::from(COLLATION_LI[usize::from(self.collation_connection)].0)
-      }
-      "collation_server" => String::from(COLLATION_LI[usize::from(self.collation_server)].0),
-      "time_zone" => String::from(TIME_ZONE_LI[usize::from(self.time_zone)]),
+      "character_set_client" => charset_text(self.charset_client),
+      "character_set_connection" => charset_text(self.charset_connection),
+      "character_set_results" => charset_text(self.charset_results),
+      "character_set_server" => charset_text(0),
+      "collation_connection" => collation_text(self.collation_connection),
+      "collation_server" => collation_text(self.collation_server),
+      "time_zone" => time_zone_text(self.time_zone),
       "system_time_zone" => String::from("UTC"),
       "max_execution_time" => self.max_execution_time_ms.to_string(),
       "init_connect" => self.init_connect.as_str().to_owned(),
@@ -220,6 +223,58 @@ impl SessionVar {
 /// `ON` / `OFF` spelling of one boolean variable.
 fn on_off(flag: bool) -> String {
   String::from(if flag { "ON" } else { "OFF" })
+}
+
+/// Normalizes a variable reference to its bare lowercase name.
+///
+/// Leading `@` sigils, an optional `SESSION.` / `GLOBAL.` / `LOCAL.` scope and
+/// backtick or double-quote wrapping are all stripped case-insensitively.
+#[must_use]
+fn normalize_name(raw: &str) -> String {
+  let mut text = raw.trim().trim_start_matches('@');
+  for prefix in ["session.", "global.", "local."] {
+    if let Some(rest) = strip_prefix_ascii(text, prefix) {
+      text = rest;
+      break;
+    }
+  }
+  text
+    .trim_matches(|ch| ch == '`' || ch == '"')
+    .to_ascii_lowercase()
+}
+
+/// Case-insensitive ASCII prefix strip.
+fn strip_prefix_ascii<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+  let head = text.get(..prefix.len())?;
+  head
+    .eq_ignore_ascii_case(prefix)
+    .then_some(&text[prefix.len()..])
+}
+
+/// Character-set name of one checked index.
+fn charset_text(index: u8) -> String {
+  CHARSET_LI
+    .get(usize::from(index))
+    .copied()
+    .unwrap_or("utf8mb4")
+    .to_owned()
+}
+
+/// Collation name of one checked index.
+fn collation_text(index: u8) -> String {
+  COLLATION_LI
+    .get(usize::from(index))
+    .map_or("utf8mb4_general_ci", |(name, _)| *name)
+    .to_owned()
+}
+
+/// Time-zone name of one checked index.
+fn time_zone_text(index: u8) -> String {
+  TIME_ZONE_LI
+    .get(usize::from(index))
+    .copied()
+    .unwrap_or("SYSTEM")
+    .to_owned()
 }
 
 /// Compact overlay code of one isolation level.

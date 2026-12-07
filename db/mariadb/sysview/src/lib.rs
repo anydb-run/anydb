@@ -13,6 +13,7 @@
 
 mod dict;
 mod error;
+mod host;
 mod relation;
 mod view;
 
@@ -21,6 +22,7 @@ pub use dict::{
   DictValue, DictVar, priv_name_li,
 };
 pub use error::{Error, Result};
+pub use host::host_match;
 pub use relation::{
   INFORMATION_SCHEMA, MYSQL_SCHEMA, PERFORMANCE_SCHEMA, RELATION_LI, VirtualColumn,
   VirtualRelation, relation, relation_by_id,

@@ -1,18 +1,38 @@
 //! Database and relation resolution shared by the `SHOW` handlers.
 
+use anydb_base::PrivFlag;
 use anydb_catalog::DatabaseMeta;
 use anydb_sql_ir::{Ident, ObjectName};
 
 use crate::{
-  acl::is_admin,
+  acl::{PrivTarget, is_admin},
   engine::{Directory, SqlErr},
   error::{Error, Result},
   session::MariaDbSession,
 };
 
-/// Rejects inspection of a database outside the caller's scope.
+/// Rejects inspection of a database outside the caller's granted scope.
+///
+/// Any grant covering the database is enough to inspect it: a database-scoped
+/// grant, or a table grant that makes the schema visible. A caller with no
+/// grant at all still receives the native `1142` diagnostic instead of an
+/// empty listing, matching `SHOW COLUMNS` and `SHOW INDEX`.
 pub(super) fn ensure_db_visible(session: &MariaDbSession, db: &DatabaseMeta) -> Result<()> {
-  if is_admin(&session.identity) || db.name.as_str() == session.database() {
+  if is_admin(&session.identity) {
+    return Ok(());
+  }
+  let host = session.peer_host.as_deref().unwrap_or("%");
+  let engine = session.engine()?;
+  if engine.acl().has_priv(
+    session.identity.tenant_id,
+    session.identity.role_name.as_str(),
+    host,
+    PrivTarget {
+      db_name: db.name.as_str(),
+      table_name: None,
+    },
+    PrivFlag::NONE,
+  ) {
     return Ok(());
   }
   Err(Error::from(SqlErr::new(
@@ -21,7 +41,7 @@ pub(super) fn ensure_db_visible(session: &MariaDbSession, db: &DatabaseMeta) -> 
     format!(
       "Access denied for user '{}'@'{}' to database '{}'",
       session.identity.role_name.as_str(),
-      session.peer_host.as_deref().unwrap_or("%"),
+      host,
       db.name.as_str()
     ),
   )))

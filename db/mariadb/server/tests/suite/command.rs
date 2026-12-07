@@ -32,7 +32,7 @@ fn errno(frame: &[u8]) -> u16 {
 #[hio::test]
 async fn ping_init_db_and_reset_are_ok() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
-  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let server = harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 

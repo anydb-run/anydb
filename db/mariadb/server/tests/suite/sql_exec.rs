@@ -49,7 +49,7 @@ fn errno(frame_li: &[Vec<u8>]) -> Option<u16> {
 #[hio::test]
 async fn create_database_use_and_auto_increment_rows() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
-  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let server = harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 

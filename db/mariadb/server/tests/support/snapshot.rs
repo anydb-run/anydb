@@ -128,6 +128,51 @@ pub fn snapshot_with_credentials(
   snapshot
 }
 
+/// Builds one tenant snapshot with several roles sharing one credential.
+///
+/// The tuple is `(user, role_id, scope)`. Every role uses the supplied
+/// identity verifier, so a test can log in as an administrator and a
+/// least-privilege account of the same tenant.
+pub fn snapshot_with_roles(
+  identity: &Identity,
+  role_li: &[(&str, u64, RoleScope)],
+) -> TenantSnapshot {
+  let tenant_id = TenantId::new(TENANT_ID);
+  let mut enabled = EnabledEngineSet::NONE;
+  enabled.insert(EngineKind::MariaDb);
+  TenantSnapshot {
+    meta: TenantMeta {
+      tenant_id,
+      name: LocalHipStr::from(TENANT),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      require_tls: false,
+      enabled_engine_set: enabled,
+    },
+    commit_ts: Tso::ZERO,
+    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
+    role_li: role_li
+      .iter()
+      .map(|(user, role_id, scope)| TenantRole {
+        tenant_id,
+        role_id: RoleId::new(*role_id),
+        engine: EngineKind::MariaDb,
+        name: LocalHipStr::from(*user),
+        credential: identity.credential.clone(),
+        scope: *scope,
+        can_login: true,
+        bypass_rls: false,
+        can_replicate: false,
+        conn_limit: -1,
+        valid_until_us: None,
+        timeout_ceiling: TimeoutCeiling::default(),
+      })
+      .collect(),
+    acl_li: Vec::new(),
+    binding_li: Vec::new(),
+  }
+}
+
 /// Builds one tenant snapshot from its policy fields.
 fn snapshot_with_policy(
   identity: &Identity,

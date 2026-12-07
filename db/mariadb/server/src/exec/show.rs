@@ -3,9 +3,11 @@
 //! Every handler renders its result locally from the listener directory and the
 //! tenant account store; no statement reaches the storage layer.
 
-use anydb_base::{ColId, SchemaId};
+use anydb_base::{ColId, PrivFlag, SchemaId};
 use anydb_catalog::{IndexState, TableMeta};
-use anydb_mariadb_sysview::{MariaDbSysView, VirtualColumn, relation};
+use anydb_mariadb_sysview::{
+  MariaDbSysView, RELATION_LI, SYSTEM_SCHEMA_LI, VirtualColumn, relation,
+};
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_sql_ir::{Ident, ObjectName, ShowScope, ShowStmt, ShowTarget};
 
@@ -18,10 +20,11 @@ use filter::{eval_where, like_match};
 use scope::{ensure_db_visible, find_database, split_relation, unknown_database, unknown_table};
 
 use crate::{
-  acl::is_admin,
+  acl::{PrivTarget, is_admin},
   engine::{Directory, MariaDbEngine, SqlErr},
   error::{Error, Result},
   exec::Outcome,
+  host::host_match,
   session::{CHARSET_LI, COLLATION_LI, MariaDbSession, VAR_NAME_LI},
 };
 
@@ -60,7 +63,7 @@ pub(crate) fn run(session: &MariaDbSession, show: &ShowStmt) -> Result<Outcome> 
       show_variable_list(session, *scope, show.filter.as_deref())
     }
     ShowTarget::StatusList { .. } => show_status(show.filter.as_deref()),
-    ShowTarget::DatabaseList | ShowTarget::SchemaList => show_database_list(session, &dir),
+    ShowTarget::DatabaseList | ShowTarget::SchemaList => show_database_list(session, &dir)?,
     ShowTarget::TableList { schema, full } => {
       show_table_list(session, &dir, schema.as_ref(), *full)?
     }
@@ -142,21 +145,35 @@ pub(crate) fn run(session: &MariaDbSession, show: &ShowStmt) -> Result<Outcome> 
 }
 
 /// Renders `SHOW DATABASES` / `SHOW SCHEMAS`.
-fn show_database_list(session: &MariaDbSession, dir: &Directory) -> ShowTable {
+fn show_database_list(session: &MariaDbSession, dir: &Directory) -> Result<ShowTable> {
   let mut table = ShowTable::new(&["Database"]);
-  for schema in anydb_mariadb_sysview::SYSTEM_SCHEMA_LI {
+  for schema in SYSTEM_SCHEMA_LI {
     table.push(vec![Some(schema.to_owned())]);
   }
   let admin = is_admin(&session.identity);
+  let host = session.peer_host.as_deref().unwrap_or("%");
+  let engine = session.engine()?;
+  let acl = engine.acl();
   for (tenant_id, database) in dir.database_li() {
     if *tenant_id != session.identity.tenant_id {
       continue;
     }
-    if admin || database.name.as_str() == session.database() {
+    if admin
+      || acl.has_priv(
+        session.identity.tenant_id,
+        session.identity.role_name.as_str(),
+        host,
+        PrivTarget {
+          db_name: database.name.as_str(),
+          table_name: None,
+        },
+        PrivFlag::NONE,
+      )
+    {
       table.push(vec![Some(database.name.as_str().to_owned())]);
     }
   }
-  table
+  Ok(table)
 }
 
 /// Renders `SHOW [FULL] TABLES`.
@@ -176,6 +193,7 @@ fn show_table_list(
   let Some(db) = find_database(session, dir, &name) else {
     return Err(unknown_database(&name));
   };
+  ensure_db_visible(session, &db)?;
   let mut col_li = vec![format!("Tables_in_{}", db.name.as_str())];
   if full {
     col_li.push(String::from("Table_type"));
@@ -184,9 +202,6 @@ fn show_table_list(
     col_li,
     row_li: Vec::new(),
   };
-  if !is_admin(&session.identity) && db.name.as_str() != session.database() {
-    return Ok(table);
-  }
   for snapshot in dir.table_snapshot_li() {
     if snapshot.meta.tenant_id != session.identity.tenant_id || snapshot.meta.db_id != db.db_id {
       continue;
@@ -210,7 +225,7 @@ fn show_system_table_list(schema: &str, full: bool) -> ShowTable {
     col_li,
     row_li: Vec::new(),
   };
-  for item in anydb_mariadb_sysview::RELATION_LI {
+  for item in RELATION_LI {
     if !item.schema.eq_ignore_ascii_case(schema) {
       continue;
     }
@@ -382,11 +397,11 @@ fn show_index(
   ]);
   let pk_col_li = primary_col_li(meta);
   if !pk_col_li.is_empty() {
-    push_index_rows(&mut table, meta, "PRIMARY", &pk_col_li, 0);
+    push_index_row_li(&mut table, meta, "PRIMARY", &pk_col_li, 0);
   }
   for index in &meta.index_li {
     if index.state == IndexState::Public {
-      push_index_rows(
+      push_index_row_li(
         &mut table,
         meta,
         index.name.as_str(),
@@ -399,7 +414,7 @@ fn show_index(
 }
 
 /// Appends the `SHOW INDEX` rows of one index.
-fn push_index_rows(
+fn push_index_row_li(
   table: &mut ShowTable,
   meta: &TableMeta,
   name: &str,
@@ -713,9 +728,10 @@ fn show_grant_list(
     }
   });
   let self_host = session.peer_host.as_deref().unwrap_or("%");
+  let admin = is_admin(&session.identity);
   if user.is_some()
-    && !is_admin(&session.identity)
-    && (name != session.identity.role_name.as_str() || host != self_host)
+    && !admin
+    && (name != session.identity.role_name.as_str() || !host_match(&host, self_host))
   {
     return Err(Error::from(SqlErr::new(
       1142,
@@ -724,14 +740,26 @@ fn show_grant_list(
     )));
   }
   let acl = engine.acl();
-  if !acl.has_account(session.identity.tenant_id, &name, &host) {
+  // A caller inspecting its own account may spell the host as the stored
+  // pattern (`%` or a CIDR range) or as the real peer address; resolve to
+  // whichever record actually matched. Only an administrator naming another
+  // account keeps exact identifier lookup so `'user'@'other-host'` still
+  // reports `1141`.
+  let account_host = if user.is_none() || !admin {
+    acl.matched_host(session.identity.tenant_id, &name, self_host)
+  } else {
+    acl
+      .has_account(session.identity.tenant_id, &name, &host)
+      .then(|| host.clone())
+  };
+  let Some(account_host) = account_host else {
     return Err(Error::from(SqlErr::new(
       1141,
       "42000",
       format!("There is no such grant defined for user '{name}' on host '{host}'"),
     )));
-  }
-  let sql_li = acl.grant_sql_li(session.identity.tenant_id, &name, &host);
+  };
+  let sql_li = acl.grant_sql_li(session.identity.tenant_id, &name, &account_host);
   drop(acl);
   let column = format!("Grants for {name}@{host}");
   let mut table = ShowTable::new(&[column.as_str()]);

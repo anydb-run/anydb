@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::DatabaseMeta;
-use anydb_sql_ir::DdlAction;
+use anydb_sql_ir::{DdlAction, ObjectName};
 
 use crate::{
   engine::{CreateTableReq, MariaDbEngine, SqlErr, object_name_tail},
@@ -56,7 +56,7 @@ pub(crate) async fn run(
       def,
       if_not_exists,
     } => {
-      let db = current_db(engine, session, budget).await?;
+      let db = target_db(engine, session, table, budget).await?;
       let name = object_name_tail(table);
       let engine_name = table_engine(raw);
       let auto_col = auto_increment_column(raw);
@@ -77,8 +77,8 @@ pub(crate) async fn run(
       if_exists,
       ..
     } => {
-      let db = current_db(engine, session, budget).await?;
       for table in table_li {
+        let db = target_db(engine, session, table, budget).await?;
         let name = object_name_tail(table);
         engine.drop_table(&db, name, *if_exists, budget).await?;
       }
@@ -95,22 +95,53 @@ pub(crate) async fn run(
   Ok(Outcome::default())
 }
 
-/// Resolves or creates the session database.
-async fn current_db(
+/// Resolves the database a table object belongs to.
+///
+/// A qualified `CREATE TABLE other_db.t` or `DROP TABLE other_db.t` targets
+/// the named database, exactly like the privilege check already assumed; an
+/// unqualified object uses the session database. Keeping this resolution
+/// shared with the checker prevents a statement authorized for one database
+/// from operating on another.
+async fn target_db(
   engine: &MariaDbEngine,
   session: &MariaDbSession,
+  name: &ObjectName,
   budget: TimeoutBudget,
 ) -> Result<DatabaseMeta> {
-  let name = session.database();
-  if name.is_empty() {
+  let qualified = name.part_li.len() > 1;
+  let db_name = if qualified {
+    name
+      .part_li
+      .get(name.part_li.len() - 2)
+      .map_or_else(|| session.database().to_owned(), |part| part.as_str().to_owned())
+  } else {
+    session.database().to_owned()
+  };
+  if db_name.is_empty() {
     return Err(Error::from(SqlErr::new(
       1046,
       "3D000",
       "No database selected",
     )));
   }
+  if qualified {
+    // A qualified target must already exist; unlike the selected database it
+    // cannot be created as a side effect of `CREATE` or `DROP ... IF EXISTS`.
+    return engine
+      .database(session.identity.tenant_id, &db_name)
+      .ok_or_else(|| unknown_database_err(&db_name));
+  }
   engine
-    .ensure_database(session.identity.tenant_id, name, budget)
+    .ensure_database(session.identity.tenant_id, &db_name, budget)
     .await
     .map_err(Error::from)
+}
+
+/// Native `1049` diagnostic of one unknown qualified database.
+fn unknown_database_err(name: &str) -> Error {
+  Error::from(SqlErr::new(
+    1049,
+    "42000",
+    format!("Unknown database '{name}'"),
+  ))
 }

@@ -414,7 +414,7 @@ pub static RELATION_LI: &[VirtualRelation] = &[
   rel!(
     INFORMATION_SCHEMA,
     "anydb_database_usage",
-    0x8001,
+    0x8800,
     [
       ("TENANT_ID", Uint8, false),
       ("DATABASE_ID", Uint8, false),

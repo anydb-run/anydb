@@ -8,6 +8,7 @@
 
 mod ddl;
 mod dml;
+mod privilege;
 pub(crate) mod select;
 pub(crate) mod show;
 mod user;
@@ -108,7 +109,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
-      check_priv(session, &engine, PrivFlag::SELECT)?;
+      privilege::require_stmt(session, &engine, stmt, PrivFlag::SELECT)?;
       let outcome = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -146,7 +147,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
-      check_priv(session, &engine, PrivFlag::INSERT)?;
+      privilege::require_stmt(session, &engine, stmt, PrivFlag::INSERT)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -178,7 +179,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
-      check_priv(session, &engine, PrivFlag::UPDATE)?;
+      privilege::require_stmt(session, &engine, stmt, PrivFlag::UPDATE)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -209,7 +210,7 @@ pub(crate) async fn run(
       let (engine, db, budget) = prepare(session, abort).await?;
       let dir = engine.directory_snapshot();
       let txn = txn_for(session, &engine).await?;
-      check_priv(session, &engine, PrivFlag::DELETE)?;
+      privilege::require_stmt(session, &engine, stmt, PrivFlag::DELETE)?;
       let result = {
         let ctx = QueryCtx {
           engine: &engine,
@@ -259,46 +260,11 @@ async fn run_ddl(
     | DdlAction::Grant { .. }
     | DdlAction::Revoke { .. }
     | DdlAction::FlushPrivileges => user::run(engine, session, action),
-    DdlAction::CreateTable { .. } => {
-      check_priv(session, engine, PrivFlag::CREATE)?;
+    _ => {
+      privilege::require_ddl(session, engine, action)?;
       ddl::run(engine, session, action, raw).await
     }
-    DdlAction::DropTable { .. } => {
-      check_priv(session, engine, PrivFlag::TRUNCATE)?;
-      ddl::run(engine, session, action, raw).await
-    }
-    _ => ddl::run(engine, session, action, raw).await,
   }
-}
-
-/// Rejects one statement whose account lacks `need` on the current database.
-fn check_priv(session: &MariaDbSession, engine: &MariaDbEngine, need: PrivFlag) -> Result<()> {
-  if is_admin(&session.identity) {
-    return Ok(());
-  }
-  let db_name = session.database();
-  if db_name.is_empty() {
-    return Ok(());
-  }
-  let host = session.peer_host.as_deref().unwrap_or("%");
-  if engine.acl().has_priv(
-    session.identity.tenant_id,
-    session.identity.role_name.as_str(),
-    host,
-    db_name,
-    need,
-  ) {
-    return Ok(());
-  }
-  Err(Error::from(SqlErr::new(
-    1142,
-    "42000",
-    format!(
-      "Access denied for user '{}'@'{}' to database '{db_name}'",
-      session.identity.role_name.as_str(),
-      host
-    ),
-  )))
 }
 
 /// Switches the session database to an existing one.
