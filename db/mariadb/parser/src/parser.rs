@@ -1,8 +1,8 @@
 use anydb_base::EngineKind;
 use anydb_sql_dialect::{MariaDbDialect, QuoteStyle, SqlDialect};
-use anydb_sql_ir::{Error as IrError, IrStmt, Result as IrResult, SqlParserSpi};
+use anydb_sql_ir::{IrStmt, Result as IrResult, SqlParserSpi};
 
-use crate::Result;
+use crate::{Result, stmt};
 
 /// Engine served by this front end.
 pub const ENGINE: EngineKind = EngineKind::MariaDb;
@@ -35,13 +35,8 @@ pub struct MariaDbParser;
 impl SqlParserSpi for MariaDbParser {
   type ParseOpt = ParseOpt;
 
-  fn parse_sql_with(sql: &str, _opt: &Self::ParseOpt) -> IrResult<Vec<IrStmt>> {
-    if sql.trim().is_empty() {
-      return Err(IrError::EmptyInput);
-    }
-    Err(IrError::Unsupported(
-      "MariaDB SQL parser lands with the MariaDB parser wave".into(),
-    ))
+  fn parse_sql_with(sql: &str, opt: &Self::ParseOpt) -> IrResult<Vec<IrStmt>> {
+    stmt::parse_script(sql, opt)
   }
 }
 
