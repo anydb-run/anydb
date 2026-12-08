@@ -90,6 +90,7 @@ dependencies = [
  "anydb_fts",
  "anydb_fts_core",
  "anydb_gen",
+ "anydb_grpc",
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
@@ -144,7 +145,7 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
- "thiserror 2.0.21",
+ "thiserror",
  "zmij",
 ]
 
@@ -159,7 +160,7 @@ dependencies = [
  "hio",
  "ihash",
  "log",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -178,7 +179,7 @@ dependencies = [
  "itoa",
  "jiff 1.1.0",
  "sonic-rs",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
  "zmij",
 ]
@@ -200,7 +201,7 @@ dependencies = [
  "ipnet",
  "jiff 1.1.0",
  "strum",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
 ]
 
@@ -219,7 +220,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -240,7 +241,18 @@ dependencies = [
  "serde",
  "serde_nt",
  "sonic-rs",
- "thiserror 2.0.21",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_copr"
+version = "0.1.0"
+dependencies = [
+ "anydb_base",
+ "anydb_expr",
+ "anydb_kv",
+ "anydb_kv_proto",
+ "anydb_tuple",
 ]
 
 [[package]]
@@ -250,6 +262,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_cdc",
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
@@ -260,7 +273,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "log",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -271,6 +284,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_copr",
  "anydb_engine_spi",
  "anydb_exec",
  "anydb_kv",
@@ -306,6 +320,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
+ "anydb_copr",
  "anydb_expr",
  "anydb_fory",
  "anydb_index",
@@ -316,7 +331,6 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
- "anydb_tenant",
  "anydb_tuple",
  "bigdecimal",
  "ctor",
@@ -330,7 +344,7 @@ dependencies = [
  "log_init",
  "prost",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
  "xor_filter",
  "zmij",
@@ -343,6 +357,7 @@ dependencies = [
  "anydb_base",
  "anydb_fts_core",
  "anydb_int",
+ "anydb_sql_dialect",
  "anydb_tuple",
  "ctor",
  "fancy-regex",
@@ -362,52 +377,18 @@ dependencies = [
  "smallvec",
  "sonic-rs",
  "strum",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
  "zmij",
-]
-
-[[package]]
-name = "anydb_fdl"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_fory",
- "ctor",
- "hipstr",
- "ihash",
- "jiff 1.1.0",
- "log_init",
- "phf",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "anydb_flow"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "fastrand",
- "hio",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "anydb_fory"
 version = "0.1.0"
 dependencies = [
- "anydb_base",
- "bigdecimal",
- "ctor",
- "fory",
- "ihash",
- "jiff 1.1.0",
- "log_init",
+ "crc32fast",
  "lz4_flex",
- "sonic-rs",
- "thiserror 2.0.21",
- "uuid",
+ "thiserror",
 ]
 
 [[package]]
@@ -423,7 +404,7 @@ dependencies = [
  "hio",
  "log",
  "roaring",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -436,7 +417,7 @@ dependencies = [
  "lexf",
  "mcut",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -452,7 +433,7 @@ dependencies = [
  "ihash",
  "itoa",
  "sonic-rs",
- "thiserror 2.0.21",
+ "thiserror",
  "zmij",
 ]
 
@@ -471,7 +452,7 @@ dependencies = [
  "ihash",
  "itoa",
  "prost",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -489,7 +470,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -504,12 +485,13 @@ name = "anydb_kv"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_copr",
  "anydb_expr",
- "anydb_flow",
  "anydb_grpc",
  "anydb_kv_proto",
  "anydb_tuple",
  "enum_dispatch",
+ "fastrand",
  "hio",
  "hio_mock",
  "hio_req",
@@ -518,7 +500,7 @@ dependencies = [
  "ihash",
  "prost",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -534,7 +516,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_sql_dialect",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -545,7 +527,7 @@ dependencies = [
  "anydb_mariadb_err",
  "anydb_sql_dialect",
  "anydb_sql_ir",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -554,7 +536,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_mariadb_err",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -567,7 +549,7 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_sql_vm",
  "anydb_trigger",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -581,7 +563,7 @@ dependencies = [
  "anydb_mariadb_proto",
  "anydb_net",
  "hio_sync",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -615,7 +597,7 @@ dependencies = [
  "ihash",
  "rcgen",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -627,7 +609,7 @@ dependencies = [
  "anydb_mariadb_err",
  "anydb_sql_dialect",
  "anydb_usage",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -647,7 +629,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pemfile",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -656,7 +638,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_sql_dialect",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -667,7 +649,7 @@ dependencies = [
  "anydb_oracle_err",
  "anydb_sql_dialect",
  "anydb_sql_ir",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -682,7 +664,7 @@ dependencies = [
  "anydb_sql_vm",
  "anydb_trigger",
  "hipstr",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -693,7 +675,7 @@ dependencies = [
  "anydb_net",
  "anydb_oracle_err",
  "hio_tls",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -709,7 +691,7 @@ dependencies = [
  "anydb_oracle_proto",
  "anydb_store",
  "hio_sync",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -730,7 +712,7 @@ dependencies = [
  "anydb_usage",
  "hio",
  "hio_sync",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -743,7 +725,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_tenant",
  "anydb_usage",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -762,7 +744,7 @@ dependencies = [
  "phf",
  "smallvec",
  "strum",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -771,7 +753,6 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_flow",
  "anydb_index",
  "anydb_kv",
  "anydb_store",
@@ -783,7 +764,7 @@ dependencies = [
  "ihash",
  "log",
  "log_init",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -798,7 +779,7 @@ dependencies = [
  "ihash",
  "itoa",
  "libc",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
 ]
 
@@ -819,7 +800,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "phf",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -841,7 +822,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "phf",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -859,7 +840,7 @@ dependencies = [
  "log_init",
  "rcgen",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -888,7 +869,7 @@ dependencies = [
  "sha2 0.11.3",
  "smallvec",
  "stringprep",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
  "zmij",
 ]
@@ -911,7 +892,7 @@ dependencies = [
  "hio_sync",
  "ihash",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -941,7 +922,7 @@ dependencies = [
  "log",
  "rcgen",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -950,6 +931,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
+ "anydb_copr",
  "anydb_expr",
  "anydb_index",
  "anydb_kv",
@@ -962,7 +944,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "xor_filter",
 ]
 
@@ -978,44 +960,25 @@ dependencies = [
  "hio_slab",
  "hipstr",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
 name = "anydb_plugin"
 version = "0.1.0"
 dependencies = [
- "anydb_plugin_crypto",
- "anydb_plugin_hstore",
- "anydb_plugin_spi",
- "anydb_plugin_text",
- "anydb_plugin_trgm",
- "anydb_plugin_vector",
-]
-
-[[package]]
-name = "anydb_plugin_crypto"
-version = "0.1.0"
-dependencies = [
  "anydb_base",
  "anydb_plugin_spi",
+ "anydb_tuple",
  "getrandom 0.4.3",
  "hmac 0.13.0",
- "itoa",
+ "ihash",
  "md-5 0.11.0",
  "pbkdf2",
  "pwhash",
  "sha2 0.11.3",
  "uuid",
-]
-
-[[package]]
-name = "anydb_plugin_hstore"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_plugin_spi",
- "ihash",
+ "zmij",
 ]
 
 [[package]]
@@ -1024,34 +987,6 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "ihash",
-]
-
-[[package]]
-name = "anydb_plugin_text"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_plugin_spi",
- "ihash",
-]
-
-[[package]]
-name = "anydb_plugin_trgm"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_plugin_spi",
- "ihash",
- "zmij",
-]
-
-[[package]]
-name = "anydb_plugin_vector"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_plugin_spi",
- "anydb_tuple",
 ]
 
 [[package]]
@@ -1068,7 +1003,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "hipstr",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1079,7 +1014,7 @@ dependencies = [
  "anydb_sql_dialect",
  "hio",
  "hipstr",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1109,7 +1044,7 @@ dependencies = [
  "log_init",
  "serde",
  "serde_nt",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1129,7 +1064,7 @@ dependencies = [
  "ipnet",
  "jiff 1.1.0",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
 ]
 
@@ -1154,7 +1089,7 @@ dependencies = [
  "ihash",
  "jiff 1.1.0",
  "phf",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1172,7 +1107,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1187,7 +1122,7 @@ dependencies = [
  "hipstr",
  "jiff 1.1.0",
  "log",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
 ]
 
@@ -1197,7 +1132,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1214,7 +1149,7 @@ dependencies = [
  "hio_sync",
  "ihash",
  "itoa",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1224,7 +1159,7 @@ dependencies = [
  "anydb_base",
  "anydb_valkey_store",
  "sonic-rs",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1237,7 +1172,7 @@ dependencies = [
  "hio_sync",
  "ihash",
  "sonic-rs",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1246,7 +1181,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "hio_buf",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1264,7 +1199,7 @@ dependencies = [
  "hio_mesh",
  "hio_sync",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1278,7 +1213,7 @@ dependencies = [
  "anydb_valkey_proto",
  "anydb_valkey_store",
  "hio_sync",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1294,7 +1229,7 @@ dependencies = [
  "anydb_tuple",
  "anydb_valkey_store",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1322,7 +1257,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1334,7 +1269,7 @@ dependencies = [
  "anydb_kv",
  "anydb_usage",
  "ihash",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -1391,7 +1326,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
 ]
 
@@ -1539,7 +1474,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
 dependencies = [
  "once_cell",
- "proc-macro-crate 3.5.0",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -1935,43 +1870,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
-name = "fory"
-version = "1.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f9a05b3bfe0d011f924068841cec0213172b217c93dec3d4019154603a5f2c3"
-dependencies = [
- "fory-core",
- "fory-derive",
-]
-
-[[package]]
-name = "fory-core"
-version = "1.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd125f383c178943a8dafc9e17f44b63c9c9860b04ba26525c249904c88e5746"
-dependencies = [
- "byteorder",
- "num-bigint",
- "num-traits",
- "num_enum",
- "pastey",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "fory-derive"
-version = "1.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc38d5a37809c9a3658d64967e81d9573af77b872a3fbca09f74ceb8c2ad2e33"
-dependencies = [
- "fory-core",
- "proc-macro-crate 1.3.1",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2107,7 +2005,7 @@ dependencies = [
  "bytes",
  "hio_trait",
  "libc",
- "thiserror 2.0.21",
+ "thiserror",
  "windows-sys 0.101.0",
 ]
 
@@ -2122,7 +2020,7 @@ dependencies = [
  "hio_queue",
  "hio_trait",
  "parking_lot",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2139,7 +2037,7 @@ dependencies = [
  "hio_trait",
  "ihash",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2179,7 +2077,7 @@ dependencies = [
  "hio_buf",
  "hio_slab",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2274,7 +2172,7 @@ dependencies = [
  "hio_exec",
  "hio_queue",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2299,7 +2197,7 @@ dependencies = [
  "hio_buf",
  "hio_exec",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2323,7 +2221,7 @@ dependencies = [
  "hio_trait",
  "ihash",
  "libc",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2359,7 +2257,7 @@ dependencies = [
  "memchr",
  "rustls",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "webpki-roots",
 ]
 
@@ -2372,7 +2270,7 @@ dependencies = [
  "hio_chan",
  "hio_exec",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2403,7 +2301,7 @@ dependencies = [
  "hio_mesh",
  "hio_net",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2416,7 +2314,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2434,7 +2332,7 @@ dependencies = [
  "hio_buf",
  "hio_net",
  "hio_trait",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2866,7 +2764,7 @@ dependencies = [
  "mcut_ja",
  "mcut_th",
  "mcut_zh",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2958,7 +2856,7 @@ checksum = "77ec094db577d6d66e6af736b5234744d47b7d5ef65f381e2c2bcd82f0a29198"
 dependencies = [
  "ihash",
  "memchr",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -3002,27 +2900,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "num_enum"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f646caf906c20226733ed5b1374287eb97e3c2a5c227ce668c1f2ce20ae57c9"
-dependencies = [
- "num_enum_derive",
-]
-
-[[package]]
-name = "num_enum_derive"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcbff9bc912032c62bf65ef1d5aea88983b420f4f839db1e9b0c281a25c9c799"
-dependencies = [
- "proc-macro-crate 1.3.1",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -3074,12 +2951,6 @@ dependencies = [
  "smallvec",
  "windows-link 0.2.1",
 ]
-
-[[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pbkdf2"
@@ -3172,21 +3043,11 @@ dependencies = [
 
 [[package]]
 name = "proc-macro-crate"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4c021e1093a56626774e81216a4ce732a735e5bad4868a03f3ed65ca0c3919"
-dependencies = [
- "once_cell",
- "toml_edit 0.19.15",
-]
-
-[[package]]
-name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.21+spec-1.1.0",
+ "toml_edit",
 ]
 
 [[package]]
@@ -3641,7 +3502,7 @@ dependencies = [
  "memchr",
  "nt_syntax",
  "serde",
- "thiserror 2.0.21",
+ "thiserror",
  "zmij",
 ]
 
@@ -3747,7 +3608,7 @@ dependencies = [
  "simdutf8",
  "sonic-number",
  "sonic-simd",
- "thiserror 2.0.21",
+ "thiserror",
  "zmij",
 ]
 
@@ -3806,17 +3667,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"
-version = "1.0.109"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
@@ -3863,31 +3713,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -3948,12 +3778,6 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-
-[[package]]
-name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
@@ -3963,25 +3787,14 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.19.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5bb770da30e5cbfde35a2d7b9b8a2c4b8ef89548a7a6aeab5c9a576e3e7421"
-dependencies = [
- "indexmap",
- "toml_datetime 0.6.11",
- "winnow 0.5.40",
-]
-
-[[package]]
-name = "toml_edit"
 version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -3990,7 +3803,7 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -4313,15 +4126,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winnow"
-version = "0.5.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
@@ -4343,7 +4147,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror",
  "time",
 ]
 
@@ -4365,7 +4169,7 @@ checksum = "b9c18bc4e16273ba82390116d2da759b80c556869f0a3b50de29398e2922008d"
 dependencies = [
  "ihash",
  "libm",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]

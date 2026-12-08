@@ -22,8 +22,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceId, KeyspaceSlot, TimeoutBudget};
-use anydb_flow::{AdaptiveWindow, RetryClass};
+use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv_proto::{errorpb, kvrpcpb, metapb, path};
 use anydb_tuple::encode_memcmp;
@@ -50,6 +49,7 @@ use crate::{
     BucketMeta, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery,
     recover_region_error,
   },
+  retry::RetryClass,
   transport::{TiKvTransport, is_conn_gone},
   txn::{ReadMode, TiKvTxn, TxnCfg},
   usage::RpcUsage,

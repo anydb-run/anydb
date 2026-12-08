@@ -3,10 +3,9 @@
 use std::io;
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  Error as BaseError, FlowError, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_IO_ERROR, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
-use anydb_flow::FlowError;
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::kvrpcpb::LockInfo;
 use anydb_tuple::Error as TupleError;

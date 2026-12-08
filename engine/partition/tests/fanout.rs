@@ -5,8 +5,7 @@ mod support;
 use core::{future::Future, ops::ControlFlow};
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, KeyRange, TimeoutBudget};
-use anydb_flow::WindowCfg;
+use anydb_base::{ColId, KeyRange, TimeoutBudget, WindowCfg};
 use anydb_partition::{
   AppendPlan, BoundValue, FanoutBudget, OrderCol, OrderedAppendPlan, PartBound, PartPred,
   PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme, PartitionStrategy,

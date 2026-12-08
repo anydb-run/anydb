@@ -6,7 +6,6 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_flow::{RetryCfg, RetryClass, RetryFailure, run_with_retry};
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::{coprocessor, kvrpcpb, path};
 
@@ -15,6 +14,7 @@ use crate::{
   error::{KvError, KvResult},
   lock::ResolvedLockCache,
   region::RegionMeta,
+  retry::{RetryCfg, RetryClass, RetryFailure, run_with_retry},
   transport::is_conn_gone,
   txn::ReadMode,
 };

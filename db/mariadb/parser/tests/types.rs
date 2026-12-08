@@ -2,8 +2,9 @@
 
 mod common;
 
-use anydb_base::{MariaDbInt, SqlType};
+use anydb_base::SqlType;
 use anydb_mariadb_parser::MariaDbParser;
+use anydb_sql_dialect::MariaDbInt;
 use anydb_sql_ir::{DdlAction, IrStmt, SqlParserSpi, TableDef, TypeMod};
 
 fn table_def(sql: &str) -> TableDef {

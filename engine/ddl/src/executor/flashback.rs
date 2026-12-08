@@ -3,8 +3,9 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{ScopeId, TimeoutBudget, TimeoutKind};
+use anydb_base::{KeyspaceSlot, ScopeId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, TableMeta, obj_key};
+use anydb_cdc::SafePointRegistration;
 use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::row_scope_range;
@@ -29,9 +30,8 @@ const FLASHBACK_BARRIER_RENEW_SEC: u64 = 300;
 /// Renews the temporary GC barrier of one running flashback.
 struct BarrierLease<'a, P: GcPd> {
   pd: &'a P,
-  keyspace_id: u32,
-  barrier_id: String,
-  target_ts: u64,
+  registration: SafePointRegistration,
+  target_ts: Tso,
   last_renew: Instant,
 }
 
@@ -42,13 +42,8 @@ impl<P: GcPd> BarrierLease<'_, P> {
       return Ok(());
     }
     self
-      .pd
-      .set_gc_barrier(
-        self.keyspace_id,
-        &self.barrier_id,
-        self.target_ts,
-        FLASHBACK_BARRIER_TTL_SEC,
-      )
+      .registration
+      .arm(self.pd, self.target_ts, FLASHBACK_BARRIER_TTL_SEC)
       .await?;
     self.last_renew = Instant::now();
     Ok(())
@@ -101,26 +96,23 @@ impl<B: KvClient> DdlExecutor<B> {
     let nonce = self
       .next_task_id(meta.tenant_id.get(), meta.db_id.get(), current_ts, budget)
       .await?;
-    let barrier_id = flashback_barrier_id(keyspace_id, nonce);
-    pd.set_gc_barrier(
-      keyspace_id,
-      &barrier_id,
-      target_ts,
-      FLASHBACK_BARRIER_TTL_SEC,
-    )
-    .await?;
+    let registration =
+      SafePointRegistration::new(self.backend().keyspace(), KeyspaceSlot::Sys, 0, nonce);
+    registration
+      .arm(pd, Tso::new(target_ts), FLASHBACK_BARRIER_TTL_SEC)
+      .await?;
     let protected = pd.get_gc_state(keyspace_id).await?;
     if protected.txn_safe_point > target_ts || GcBound::from_state(&protected).min() > target_ts {
-      let _ = pd.delete_gc_barrier(keyspace_id, &barrier_id).await;
+      let _ = registration.release(pd).await;
       return Err(Error::FlashbackRejected(
         "gc barrier did not pin the transaction safe point",
       ));
     }
+    let release = registration.clone();
     let mut lease = BarrierLease {
       pd,
-      keyspace_id,
-      barrier_id: barrier_id.clone(),
-      target_ts,
+      registration,
+      target_ts: Tso::new(target_ts),
       last_renew: Instant::now(),
     };
     let result = self
@@ -136,7 +128,7 @@ impl<B: KvClient> DdlExecutor<B> {
         },
       )
       .await;
-    let _ = pd.delete_gc_barrier(keyspace_id, &barrier_id).await;
+    let _ = release.release(pd).await;
     result
   }
 
@@ -496,9 +488,4 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
     self.flush().await?;
     Ok(self.commit_ts)
   }
-}
-
-/// Namespaced identifier of one temporary flashback GC barrier.
-fn flashback_barrier_id(keyspace_id: u32, nonce: u64) -> String {
-  format!("anydb_ks{keyspace_id}_flashback_{nonce}")
 }

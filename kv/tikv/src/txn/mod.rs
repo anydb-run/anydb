@@ -24,9 +24,12 @@ pub use state::TxnState;
 use crate::{
   backend::KvClient,
   error::{KvError, KvResult},
+  real::TiKvClient,
+};
+#[cfg(feature = "mock")]
+use crate::{
   keyspace::KeyspaceCodec,
   mock::{MockCluster, MockTiKvClient},
-  real::TiKvClient,
 };
 
 /// Commit shape chosen at commit time.
@@ -501,6 +504,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   }
 }
 
+#[cfg(feature = "mock")]
 impl TiKvTxn<MockTiKvClient> {
   /// Starts a deterministic in-memory transaction over a shared cluster.
   pub async fn begin_mock(

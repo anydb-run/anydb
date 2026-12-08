@@ -1,6 +1,6 @@
 //! Pure zero-cycle extension Service Provider Interface (`SPI`) for `anydb`.
 //!
-//! Both feature-gated Rust plugins (`plugin/trgm`, `plugin/crypto`, ...) and the
+//! Both feature-gated Rust plugins (`plugin/builtin`) and the
 //! PostgreSQL 19 native C-ABI dynamic loader (`plugin/pg_abi`) implement the
 //! traits in this crate, while `sql/plan`, `sql/exec` and `app/embed` consume
 //! the single-core [`PluginRegistry`] without cyclic dependencies.

@@ -1,0 +1,21 @@
+[package]
+name = "anydb_copr"
+description = "ExprIr to TiPB coprocessor expression compiler for anydb"
+keywords = ["database", "tikv", "coprocessor", "expression"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_expr.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_tuple.workspace = true

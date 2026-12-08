@@ -13,15 +13,19 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# In-memory TiKV/PD cluster simulator used by tests, the embed daemon and dev builds.
+mock = []
+
 [dependencies]
 enum_dispatch = "0.3.13"
+fastrand = "2.5.0"
 hio = { workspace = true, features = ["sync", "tcp", "dns"] }
 hio_req.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 anydb_base.workspace = true
-anydb_expr.workspace = true
-anydb_flow.workspace = true
 anydb_grpc.workspace = true
 anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
@@ -30,6 +34,8 @@ smallvec = "1.16.6"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_copr.workspace = true
+anydb_expr.workspace = true
 hio = { workspace = true, features = ["mock", "tcp", "dns", "sync"] }
 hio_mock.workspace = true
 hio_trait = { workspace = true, features = ["std"] }

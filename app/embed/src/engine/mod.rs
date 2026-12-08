@@ -34,11 +34,11 @@ use anydb_catalog::{
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
 use anydb_expr::{CastContext, can_cast};
+use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
 use anydb_index::{KvHnsw, KvHnswIndex};
 use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvBackend, KvCompressionCfg, KvCompressionMode, KvResult,
-  LocalRegionCache, MockCluster, MockTiKvClient, PdClient, TiKvClient, TiKvTransport, TsoBatcher,
-  connect_transport, resolve_keyspace,
+  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
+  PdClient, TiKvClient, TiKvTransport, TsoBatcher, connect_transport, resolve_keyspace,
 };
 use anydb_pg_server::{is_local_pid, pid_core};
 use anydb_plan::{

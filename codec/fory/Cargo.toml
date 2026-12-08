@@ -1,8 +1,8 @@
 [package]
 name = "anydb_fory"
-description = "Apache Fory Xlang typed codec and adaptive compression frames"
-keywords = ["fory", "serialization", "codec", "columnar", "compression"]
-categories = ["encoding", "database"]
+description = "Adaptive LZ4 compression frame with CRC32 integrity"
+keywords = ["compression", "lz4", "frame", "crc32"]
+categories = ["compression", "database"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,16 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-bigdecimal = "0.4.11"
-ihash = "0.2.5"
-jiff = "1.1.0"
+crc32fast = "1.5.6"
 lz4_flex = "0.14.2"
-anydb_base.workspace = true
-sonic-rs = "0.5.12"
 thiserror = "2.0.21"
-uuid = "1.29.3"
-
-[dev-dependencies]
-ctor = "1.0.14"
-fory = "1.7.8"
-log_init = "0.1.40"

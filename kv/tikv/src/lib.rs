@@ -17,10 +17,12 @@ mod http;
 mod join;
 mod keyspace;
 mod lock;
+#[cfg(feature = "mock")]
 mod mock;
 mod pd;
 mod real;
 mod region;
+mod retry;
 pub mod rpc;
 mod sched;
 mod transport;
@@ -34,12 +36,11 @@ pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
   OldValueCache, ResolvedWatermark,
 };
-pub use cfg::{KvCompressionCfg, KvCompressionMode, connect_transport};
+pub use cfg::connect_transport;
 pub use copr::{
   AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan,
-  ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, aggregate, column_ref, compare,
-  compile_expr_ir, decode_select, field_type, field_type_of_column, float_literal, int_literal,
-  order_by, uint_literal, vector_distance, vector_literal, wider_sql_type,
+  ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, decode_select, field_type,
+  field_type_of_column, wider_sql_type,
 };
 pub use error::{KvError, KvResult, LockedKey};
 pub use keyspace::{
@@ -47,6 +48,7 @@ pub use keyspace::{
   resolve_keyspace_layout, table_key, unsafe_destroy_range,
 };
 pub use lock::{LockResolver, RESOLVED_LOCK_CACHE_CAP, ResolveOutcome, ResolvedLockCache};
+#[cfg(feature = "mock")]
 pub use mock::{MockCluster, MockCoprCall, MockRegion, MockTiKvClient};
 pub use pd::{
   DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState, PdClient,
@@ -54,6 +56,7 @@ pub use pd::{
 };
 pub use real::TiKvClient;
 pub use region::{BucketMeta, LocalRegionCache, RegionMeta, RegionRecovery, recover_region_error};
+pub use retry::{RetryBackoff, RetryCfg, RetryClass, RetryFailure, run_with_retry};
 pub use transport::TiKvTransport;
 pub use txn::{
   ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, CommitKind, CommitOutcome,

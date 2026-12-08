@@ -7,11 +7,11 @@
 use std::error::Error;
 
 use anydb_base::SqlType;
+use anydb_copr::compile_expr_ir;
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
-use anydb_kv::compile_expr_ir;
 use anydb_kv_proto::tipb::ScalarFuncSig;
 
 /// Asserts the classifier accepts the expression and the compiler lowers it.

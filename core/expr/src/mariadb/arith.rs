@@ -1,6 +1,7 @@
 //! MariaDB integer arithmetic: unsigned subtraction and exact integer division.
 
-use anydb_base::{MariaDbInt, SqlDecimal};
+use anydb_base::SqlDecimal;
+use anydb_sql_dialect::MariaDbInt;
 
 use crate::error::{Error, Result};
 

@@ -3,13 +3,16 @@
 use std::{error, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget};
+use anydb_copr::{
+  aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by, vector_distance,
+  vector_literal,
+};
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprValue, DagPlan, KvClient, KvError, MockCluster,
-  MockTiKvClient, aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by,
-  vector_distance, vector_literal, wider_sql_type,
+  MockTiKvClient, wider_sql_type,
 };
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 use hio::MockRuntime;

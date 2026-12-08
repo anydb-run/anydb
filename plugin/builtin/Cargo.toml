@@ -1,0 +1,65 @@
+[package]
+name = "anydb_plugin"
+description = "Built-in pure-Rust PostgreSQL extensions plus native C-ABI discovery switch"
+keywords = ["database", "postgresql", "plugin", "extension"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+all = ["builtin_all", "pg_abi"]
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore"
+]
+# The native C-ABI host lives in `anydb_pg_abi`; enabling this feature only
+# advertises native discovery to `builtin_plugin_set`.
+pg_abi = []
+pg_trgm = ["dep:ihash", "dep:zmij"]
+pgcrypto = [
+  "dep:getrandom",
+  "dep:hmac",
+  "dep:md-5",
+  "dep:pbkdf2",
+  "dep:sha2",
+  "dep:uuid",
+  "pwhash"
+]
+uuid_ossp = ["dep:getrandom", "dep:md-5", "dep:uuid"]
+citext = ["dep:ihash"]
+unaccent = ["dep:ihash"]
+fuzzystrmatch = ["dep:ihash"]
+pgvector = ["dep:anydb_tuple"]
+hstore = ["dep:ihash"]
+pwhash = ["dep:pwhash"]
+
+[dependencies]
+anydb_base.workspace = true
+anydb_plugin_spi.workspace = true
+anydb_tuple = { workspace = true, optional = true }
+getrandom = { version = "0.4.3", optional = true }
+hmac = { version = "0.13.0", optional = true }
+ihash = { version = "0.2.5", optional = true }
+md-5 = { version = "0.11.0", optional = true }
+pbkdf2 = { version = "0.13.0", optional = true }
+pwhash = { version = "1.0.0", optional = true }
+sha2 = { version = "0.11.3", optional = true }
+uuid = { version = "1.29.3", features = ["v4"], optional = true }
+zmij = { version = "1.0.23", optional = true }
+
+[dev-dependencies]
+uuid = { version = "1.29.3", features = ["v4"] }

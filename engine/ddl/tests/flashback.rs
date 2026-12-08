@@ -221,7 +221,7 @@ fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
     assert_ne!(set_li[0], set_li[1]);
     let keyspace_id = cluster.codec("anydb")?.id().get();
     for barrier_id in set_li.iter() {
-      assert!(barrier_id.starts_with(&format!("anydb_ks{keyspace_id}_flashback_")));
+      assert!(barrier_id.starts_with(&format!("anydb_ks{keyspace_id}_sys_node_")));
     }
     let state = cluster.get_gc_state(keyspace_id).await?;
     assert!(state.barrier_li.is_empty());

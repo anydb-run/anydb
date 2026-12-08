@@ -10,8 +10,7 @@
 use core::{cmp::Ordering, ops::ControlFlow};
 use std::time::Instant;
 
-use anydb_base::{KeyRange, TimeoutBudget};
-use anydb_flow::{AdaptiveWindow, WindowCfg};
+use anydb_base::{AdaptiveWindow, KeyRange, TimeoutBudget, WindowCfg};
 
 use crate::{
   error::{Error, Result},

@@ -9,9 +9,8 @@ members = [
   "core/tuple",
   "core/expr",
   "codec/fory",
-  "codec/fdl",
-  "kv/flow",
   "kv/proto",
+  "kv/copr",
   "kv/grpc",
   "kv/tikv",
   "engine/spi",
@@ -39,12 +38,7 @@ members = [
   "sql/trigger",
   "plugin/spi",
   "plugin/pg_abi",
-  "plugin/trgm",
-  "plugin/crypto",
-  "plugin/text",
-  "plugin/vector",
-  "plugin/hstore",
-  "plugin/hub",
+  "plugin/builtin",
   "app/embed",
   "app/srv",
   "app/cli",
@@ -143,14 +137,6 @@ version = "0.1.0"
 path = "codec/fory"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_fdl]
-path = "codec/fdl"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_flow]
-path = "kv/flow"
-version = "0.1.0"
-
 [workspace.dependencies.anydb_kv_proto]
 path = "kv/proto"
 version = "0.1.0"
@@ -161,6 +147,10 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv]
 path = "kv/tikv"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_copr]
+path = "kv/copr"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_proto]
@@ -255,28 +245,8 @@ version = "0.1.0"
 path = "plugin/pg_abi"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_plugin_trgm]
-path = "plugin/trgm"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_plugin_crypto]
-path = "plugin/crypto"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_plugin_text]
-path = "plugin/text"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_plugin_vector]
-path = "plugin/vector"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_plugin_hstore]
-path = "plugin/hstore"
-version = "0.1.0"
-
 [workspace.dependencies.anydb_plugin]
-path = "plugin/hub"
+path = "plugin/builtin"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_net]

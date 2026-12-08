@@ -1,6 +1,7 @@
 //! MariaDB 13 `VECTOR(N)` literal, dimension and text conversion helpers.
 
-use anydb_base::{Datum, validate_vector_dim};
+use anydb_base::Datum;
+use anydb_sql_dialect::validate_vector_dim;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
