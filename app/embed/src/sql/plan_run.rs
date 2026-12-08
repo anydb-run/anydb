@@ -90,6 +90,7 @@ impl EmbedSqlSession {
         guc: &self.guc,
         guc_update_li: Rc::clone(&guc_update_li),
         budget,
+        lock_timeout_ms: self.effective_timeout().lock_ms,
         abort,
         backend_pid,
         usage_snapshot,

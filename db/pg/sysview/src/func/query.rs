@@ -654,9 +654,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           } else {
             OwnedDatum::Bool(true)
           }),
-          AdvisoryReply::Denied if blocking => Err(Error::LockNotAvailable(String::from(
-            "advisory lock request superseded",
-          ))),
+          // The reply is already resolved, so reusing the retry signal would
+          // park the executor in an endless replay loop.
+          AdvisoryReply::Denied if blocking => Err(Error::LockTimeout),
           AdvisoryReply::Denied => Ok(OwnedDatum::Bool(false)),
           AdvisoryReply::Unlocked(_) => self.advisory_remote_request(op).map(|()| OwnedDatum::Null),
         };

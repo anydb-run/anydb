@@ -1,6 +1,10 @@
 //! Regression tests for the River job queue compatibility surface.
 
-use std::{error, rc::Rc};
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
@@ -389,6 +393,125 @@ fn delete_using_returning_reads_joined_and_system_columns() -> TestResult {
     assert_eq!(cell_text(&out, 0, 0), "1");
     assert_eq!(cell_text(&out, 0, 1), "t");
     assert_eq!(cell_text(&out, 0, 2), "20");
+    Ok(())
+  })
+}
+
+#[test]
+fn advisory_lock_honours_local_lock_timeout() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut holder) = new_session().await?;
+    let mut waiter = EmbedSqlSession::new(Rc::clone(&engine), holder.auth().clone());
+    run_sql(&mut holder, "SELECT pg_advisory_lock(9911)").await?;
+    run_sql(&mut waiter, "BEGIN").await?;
+    run_sql(&mut waiter, "SET LOCAL lock_timeout = '100ms'").await?;
+    let started = Instant::now();
+    let err = run_sql(&mut waiter, "SELECT pg_advisory_xact_lock(9911)")
+      .await
+      .expect_err("a blocked advisory lock must time out");
+    let elapsed = started.elapsed();
+    assert!(
+      err.to_string().contains("55P03"),
+      "unexpected advisory lock error: {err}"
+    );
+    assert!(
+      elapsed < Duration::from_millis(500),
+      "lock_timeout fired too late: {elapsed:?}"
+    );
+    run_sql(&mut waiter, "ROLLBACK").await?;
+    run_sql(&mut holder, "SELECT pg_advisory_unlock(9911)").await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TYPE river_job_state AS ENUM ('available', 'completed')",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE FUNCTION river_job_state_in_bitmask(bitmask bit(8), state river_job_state) \
+       RETURNS boolean AS $$ SELECT state = 'available' AND get_bit(bitmask, 7) = 1 $$ \
+       LANGUAGE sql IMMUTABLE",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_job (id int8 PRIMARY KEY, unique_key text, \
+       unique_states bit(8), state river_job_state, kind text)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE UNIQUE INDEX river_job_unique_idx ON river_job (unique_key) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
+         AND river_job_state_in_bitmask(unique_states, state)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
+       VALUES (1, 'k1', 1::bit(8), 'available', 'a')",
+    )
+    .await?;
+
+    let conflict = run_sql(
+      &mut session,
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
+       VALUES (2, 'k1', 1::bit(8), 'available', 'b') \
+       ON CONFLICT (unique_key) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
+         AND river_job_state_in_bitmask(unique_states, state) \
+       DO UPDATE SET kind = river_job.kind \
+       RETURNING id, kind, (xmax != 0)",
+    )
+    .await?;
+    assert_eq!(conflict.row_li.len(), 1);
+    assert_eq!(cell_text(&conflict, 0, 0), "1");
+    assert_eq!(cell_text(&conflict, 0, 1), "a");
+    assert_eq!(cell_text(&conflict, 0, 2), "t");
+
+    // Leaving the active bitmask lets the same key be inserted again.
+    run_sql(
+      &mut session,
+      "UPDATE river_job SET state = 'completed' WHERE id = 1",
+    )
+    .await?;
+    let fresh = run_sql(
+      &mut session,
+      "INSERT INTO river_job (id, unique_key, unique_states, state, kind) \
+       VALUES (3, 'k1', 1::bit(8), 'available', 'c') \
+       ON CONFLICT (unique_key) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
+         AND river_job_state_in_bitmask(unique_states, state) \
+       DO UPDATE SET kind = river_job.kind \
+       RETURNING id, kind, (xmax != 0)",
+    )
+    .await?;
+    assert_eq!(fresh.row_li.len(), 1);
+    assert_eq!(cell_text(&fresh, 0, 0), "3");
+    assert_eq!(cell_text(&fresh, 0, 1), "c");
+    assert_eq!(cell_text(&fresh, 0, 2), "f");
+
+    // Reactivating the first row collides with the fresh one through the same
+    // partial index, and `UPDATE` must report the unique violation.
+    let err = run_sql(
+      &mut session,
+      "UPDATE river_job SET state = 'available' WHERE id = 1",
+    )
+    .await
+    .expect_err("reactivating a duplicate job must fail");
+    assert!(
+      err.to_string().contains("23505"),
+      "unexpected update error: {err}"
+    );
     Ok(())
   })
 }

@@ -1,5 +1,7 @@
 //! Constraint, aggregate and literal helpers for host evaluation.
 
+use anydb_catalog::ColumnMeta;
+
 use super::*;
 
 /// Slot and statement timestamp shared by aggregate evaluation.
@@ -243,7 +245,7 @@ pub(crate) fn select_row_sql(meta: &TableMeta, img: &RowImage) -> String {
       continue;
     }
     let val = img.val_li.get(idx).unwrap_or(&OwnedDatum::Null);
-    let lit = datum_sql_literal(val, col.pg_type);
+    let lit = datum_sql_literal(val, col);
     part_li.push(format!("{lit} AS \"{}\"", col.name.replace('"', "\"\"")));
   }
   if part_li.is_empty() {
@@ -254,8 +256,8 @@ pub(crate) fn select_row_sql(meta: &TableMeta, img: &RowImage) -> String {
 }
 
 /// Formats an [`OwnedDatum`] into a SQL literal with an explicit type annotation.
-pub(crate) fn datum_sql_literal(datum: &OwnedDatum, ty: SqlType) -> String {
-  let ty_name = sql_type_keyword(ty);
+pub(crate) fn datum_sql_literal(datum: &OwnedDatum, col: &ColumnMeta) -> String {
+  let ty_name = sql_type_name(col);
   match datum {
     OwnedDatum::Null => format!("NULL::{ty_name}"),
     OwnedDatum::Bool(true) => String::from("TRUE"),
@@ -265,9 +267,23 @@ pub(crate) fn datum_sql_literal(datum: &OwnedDatum, ty: SqlType) -> String {
     OwnedDatum::Int8(v) => v.to_string(),
     OwnedDatum::Float4(v) => format!("{v}::float4"),
     OwnedDatum::Float8(v) => format!("{v}::float8"),
+    // A bit string is stored as `'0'`/`'1'` text, so the literal must carry the
+    // declared width or the binder truncates it to a single bit.
+    OwnedDatum::Text(v) if matches!(col.pg_type, SqlType::Bit | SqlType::VarBit) => {
+      format!("'{}'::{ty_name}", v.replace('\'', "''"))
+    }
     OwnedDatum::Text(v) => format!("'{}'", v.replace('\'', "''")),
     OwnedDatum::Numeric(n) => n.to_string(),
     other => format!("'{}'::{ty_name}", format!("{other:?}").replace('\'', "''")),
+  }
+}
+
+/// SQL type spelling carrying the column's modifier when it has one.
+fn sql_type_name(col: &ColumnMeta) -> String {
+  match col.pg_type {
+    SqlType::Bit if col.typmod > 0 => format!("bit({})", col.typmod),
+    SqlType::VarBit if col.typmod > 0 => format!("varbit({})", col.typmod),
+    other => String::from(sql_type_keyword(other)),
   }
 }
 
@@ -280,6 +296,8 @@ const fn sql_type_keyword(ty: SqlType) -> &'static str {
     SqlType::Float4 => "float4",
     SqlType::Float8 => "float8",
     SqlType::Numeric => "numeric",
+    SqlType::Bit => "bit",
+    SqlType::VarBit => "varbit",
     _ => "text",
   }
 }

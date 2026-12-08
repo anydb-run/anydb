@@ -204,6 +204,11 @@ impl AdvisoryCoordinator {
       lock_id,
     };
     loop {
+      // Never hand an already-expired budget to the lease store: it would
+      // surface as a storage failure instead of a clean denial.
+      if budget.expired_kind(Instant::now()).is_some() {
+        return Ok(AcquireOutcome::Denied);
+      }
       if self
         .catalog
         .acquire_advisory_lock(
@@ -239,10 +244,17 @@ impl AdvisoryCoordinator {
       if cancel.is_some_and(AbortToken::is_aborted) {
         return Ok(AcquireOutcome::Cancelled);
       }
-      if !blocking || budget.expired_kind(Instant::now()).is_some() {
+      if !blocking {
         return Ok(AcquireOutcome::Denied);
       }
-      sleep(ADVISORY_POLL_INTERVAL).await;
+      // Sleep only up to the earliest deadline so `lock_timeout` fires when it
+      // expires instead of one poll interval later.
+      let pause = match budget.remaining_dur(Instant::now()) {
+        Some(remaining) if remaining.is_zero() => return Ok(AcquireOutcome::Denied),
+        Some(remaining) => ADVISORY_POLL_INTERVAL.min(remaining),
+        None => ADVISORY_POLL_INTERVAL,
+      };
+      sleep(pause).await;
     }
   }
 

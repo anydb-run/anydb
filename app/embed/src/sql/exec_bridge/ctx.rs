@@ -1,5 +1,7 @@
 //! Execution context, query compilation and scan DAG planning.
 
+use std::time::Duration;
+
 use anydb_sysview::GucWrite;
 
 use super::{prelude::*, *};
@@ -37,6 +39,11 @@ pub(crate) struct BridgeCtx<'a> {
   /// Session GUC writes staged by plugins during this statement.
   pub guc_update_li: GucUpdateLi,
   pub budget: TimeoutBudget,
+  /// Effective `lock_timeout` of the session, in milliseconds.
+  ///
+  /// The general statement budget leaves `lock_deadline` unset, so an advisory
+  /// lock wait arms its own deadline from this value.
+  pub lock_timeout_ms: u64,
   pub abort: &'a hio_sync::AbortToken,
   pub backend_pid: i32,
   pub usage_snapshot: UsageSnapshot,
@@ -80,6 +87,16 @@ impl BridgeCtx<'_> {
         .map(|(grant, member)| (grant.to_string(), member.to_string()))
         .collect()
     });
+    // `lock_timeout` only counts while a statement waits on a lock, so the
+    // statement budget arrives without a lock deadline and the advisory lease
+    // store must arm one here from the effective session value.
+    let advisory_budget = if self.lock_timeout_ms == 0 {
+      self.budget
+    } else {
+      self.budget.with_lock_deadline(Some(
+        Instant::now() + Duration::from_millis(self.lock_timeout_ms),
+      ))
+    };
     base
       .with_guc_sink(Rc::clone(&self.guc_update_li))
       .with_role_member_li(role_member_li)
@@ -88,7 +105,7 @@ impl BridgeCtx<'_> {
         self.auth.tenant_id,
         self.auth.db_id,
         advisory_session_of(self.backend_pid),
-        self.budget,
+        advisory_budget,
       ))
       .with_sequence(Rc::clone(&self.engine.sequence))
       .with_sequence_refill(self.engine.sequence_refill_hook(self.budget))

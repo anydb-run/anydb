@@ -32,8 +32,14 @@ pub enum Error {
     reason: &'static str,
   },
   /// An advisory lock is already held by another session.
+  ///
+  /// This doubles as the cooperative retry signal for the executor, so a
+  /// resolved denial must use [`Self::LockTimeout`] instead.
   #[error("advisory lock is not available: {0}")]
   LockNotAvailable(String),
+  /// A blocking advisory lock wait exceeded the session `lock_timeout`.
+  #[error("canceling statement due to lock timeout")]
+  LockTimeout,
   /// A distributed sequence has no pre-allocated value yet.
   #[error("distributed sequence refill is required")]
   SequenceRefill,
@@ -60,7 +66,7 @@ impl Error {
       Self::UndefinedDatabase(_) => SQLSTATE_UNDEFINED_DATABASE,
       Self::ReadOnly(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::LockNotAvailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::LockNotAvailable(_) | Self::LockTimeout => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SequenceRefill => anydb_base::SQLSTATE_INTERNAL_ERROR,
       Self::Cancelled => SQLSTATE_QUERY_CANCELED,
       Self::Gen(err) => err.sqlstate(),

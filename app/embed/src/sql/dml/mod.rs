@@ -92,7 +92,9 @@ mod update;
 mod util_bridge;
 
 use auto_id::{alloc_auto_id, rollback_auto_id, value_of_kind};
-use conflict::{ConflictProbe, find_conflict};
+use conflict::{
+  ConflictProbe, UpdateProbe, find_conflict, find_update_conflict, has_partial_unique,
+};
 use constraint::{ValidateReq, validate_row_constraint};
 use copy::run_copy;
 use default::apply_default_li;

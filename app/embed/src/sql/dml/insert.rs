@@ -72,7 +72,9 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
     c.attgenerated == GeneratedKind::None && matches!(c.default_val, Some(OwnedDatum::Text(_)))
   });
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
-  let need_pl_session = has_trigger || has_check || has_generated || has_default;
+  let has_partial_unique = has_partial_unique(&table);
+  let need_pl_session =
+    has_trigger || has_check || has_generated || has_default || has_partial_unique;
   let loaded_name_li = if has_trigger {
     collect_target_store_li(bridge, &table, handle)?
       .iter()
@@ -290,6 +292,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           row: &target_row,
           handle: handle_opt.as_ref(),
           arbiter: target_arbiter_li.as_deref(),
+          pl_host: pl_host.as_mut(),
         },
         &mut txn,
       )

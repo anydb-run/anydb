@@ -42,7 +42,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     .iter()
     .any(|c| c.attgenerated != GeneratedKind::None);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
-  let need_pl_session = has_trigger || has_check || has_generated;
+  let has_partial_unique = has_partial_unique(&table);
+  let need_pl_session = has_trigger || has_check || has_generated || has_partial_unique;
   let store_li = collect_target_store_li(bridge, &table, handle)?;
   let loaded_name_li = if has_trigger {
     store_li
@@ -350,6 +351,35 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         ),
         None => old_key.clone(),
       };
+      // A partial unique index is not encoded by the store, so a rewritten row
+      // must be probed before it is written.
+      if has_partial_unique && let Some(host) = pl_host.as_mut() {
+        let dest_proj = dest_store.full_projection();
+        let conflict = pinned(|| {
+          find_update_conflict(
+            UpdateProbe {
+              store: dest_store,
+              table: dest_meta,
+              projection: &dest_proj,
+              row: &dest_row,
+              exclude: &old_key,
+            },
+            host,
+            &mut txn,
+          )
+        })
+        .await?;
+        if let Some(name) = conflict {
+          return Err(Box::new(
+            PgDiag::new(
+              SQLSTATE_UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint",
+            )
+            .with_table(dest_meta.name.as_str())
+            .with_constraint(name.as_str()),
+          ));
+        }
+      }
       if moved || new_key != old_key {
         old_store
           .delete_with_old(&mut txn, &old_key, fresh_raw_opt.as_deref())
