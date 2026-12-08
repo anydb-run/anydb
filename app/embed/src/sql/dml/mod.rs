@@ -35,7 +35,8 @@ use anydb_partition::PartValue;
 use anydb_pg_err::{
   PgDiag, PgErr, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, encode_datum_binary,
@@ -93,7 +94,8 @@ mod util_bridge;
 
 use auto_id::{alloc_auto_id, rollback_auto_id, value_of_kind};
 use conflict::{
-  ConflictProbe, UpdateProbe, find_conflict, find_update_conflict, has_partial_unique,
+  ConflictProbe, UpdateProbe, check_insert_partial_unique, check_update_partial_unique,
+  find_conflict, find_update_conflict, has_partial_unique,
 };
 use constraint::{ValidateReq, validate_row_constraint};
 use copy::run_copy;

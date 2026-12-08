@@ -31,8 +31,8 @@ pub(super) use anydb_parser::{
   DropBehavior, DropKind, DropStmt, Expr, ExprAstId, FunctionDef, IndexDef, Literal, Node, NodeId,
   NodeList, PolicyDef, PublicationAction, PublicationDef, RoleDef, SchemaDef, Stmt,
   StmtOptionValue, SubscriptionAction, SubscriptionDef, TableDef, TriggerDef,
-  TriggerTiming as ParserTriggerTiming, TruncateStmt, TypeDef, TypeDefKind, TypeName, ViewDef,
-  parse,
+  TriggerTiming as ParserTriggerTiming, TruncateStmt, TypeDef, TypeDefKind, TypeName, UnaryOp,
+  ViewDef, parse,
 };
 pub(super) use anydb_partition::{
   BoundValue, DetachPhase, DetachPoll, PartBound, PartValue, Partition, PartitionMeta,

@@ -273,7 +273,10 @@ fn bit_width_of(type_mod: i32, to: SqlType) -> Option<usize> {
   }
 }
 
-/// Applies PostgreSQL's zero padding and truncation to a bit string.
+/// Applies PostgreSQL's right zero padding and truncation to a bit string.
+///
+/// Both `bit(n)` and `varbit(n)` drop excess bits on the right, but only
+/// `bit(n)` zero-pads a shorter value to the declared width.
 fn fit_bit_text(text: &str, to: SqlType, width: Option<usize>) -> Result<String> {
   let Some(width) = width else {
     return Ok(String::from(text));
@@ -282,15 +285,11 @@ fn fit_bit_text(text: &str, to: SqlType, width: Option<usize>) -> Result<String>
   if len == width {
     return Ok(String::from(text));
   }
-  if to == SqlType::VarBit {
-    // `varbit(n)` drops the rightmost excess bits.
-    return Ok(String::from(&text[..len.min(width)]));
-  }
   if len > width {
-    return Err(Error::InvalidCast {
-      from: "bit",
-      to: to.name(),
-    });
+    return Ok(String::from(&text[..width]));
+  }
+  if to == SqlType::VarBit {
+    return Ok(String::from(text));
   }
   let mut out = String::with_capacity(width);
   out.push_str(text);
@@ -339,13 +338,34 @@ fn cast_bit_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'static>> 
       .and_then(|value| value.checked_add(u128::from(byte == b'1')))
       .ok_or_else(out_of_range)?;
   }
+  // A bit string wider than the target cannot be represented.
+  if let Some(width) = signed_width(to).or_else(|| unsigned_width(to))
+    && u32::try_from(text.len()).is_ok_and(|len| len > width)
+  {
+    return Err(out_of_range());
+  }
   if matches!(
     to,
     SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Uint128
   ) {
     return unsigned_datum(to, acc);
   }
-  signed_datum(to, i128::try_from(acc).map_err(|_| out_of_range())?)
+  // A value exactly as wide as the signed target is a two's-complement
+  // pattern, so a set most significant bit yields a negative value.
+  let len = u32::try_from(text.len()).ok();
+  let value = match signed_width(to) {
+    Some(width) if len == Some(width) => {
+      if width == 128 {
+        acc as i128
+      } else if (acc >> (width - 1)) & 1 == 1 {
+        (acc | (!0_u128 << width)) as i128
+      } else {
+        acc as i128
+      }
+    }
+    _ => i128::try_from(acc).map_err(|_| out_of_range())?,
+  };
+  signed_datum(to, value)
 }
 
 /// Casts to an integer target.

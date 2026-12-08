@@ -1,7 +1,7 @@
 //! Builder-side schema and table lookups.
 
 use anydb_base::{SchemaId, SqlType};
-use anydb_parser::{Expr, Literal, Node, Parsed};
+use anydb_parser::{Expr, Literal, Node, NodeId, Parsed, UnaryOp};
 use anydb_plan::{Error, Result, TableSnapshot, catalog::PUBLIC_SCHEMA};
 
 use super::{Builder, ColumnType, name_text, type_text};
@@ -100,17 +100,42 @@ impl Builder {
     if ty.array_dim > 0 {
       return Ok(-1);
     }
+    if !matches!(ty.builtin, Some(SqlType::Bit | SqlType::VarBit)) {
+      return Ok(-1);
+    }
+    // A negative literal arrives as unary minus and an oversized one fails
+    // `i32` parsing; both must be rejected instead of silently dropping the
+    // modifier and falling back to the type's default width.
+    fn width_of(parsed: &Parsed<'_>, id: NodeId) -> Result<i32> {
+      match parsed.arena.node(id) {
+        Node::Expr(Expr::Literal {
+          lit: Literal::Number { text, .. },
+          ..
+        }) => text
+          .replace('_', "")
+          .parse::<i32>()
+          .map_err(|_| Error::InvalidParameter("invalid bit length")),
+        Node::Expr(Expr::Unary {
+          op: UnaryOp::Plus,
+          expr,
+          ..
+        }) => width_of(parsed, expr.node()),
+        Node::Expr(Expr::Unary {
+          op: UnaryOp::Minus,
+          expr,
+          ..
+        }) => width_of(parsed, expr.node())?
+          .checked_neg()
+          .ok_or_else(|| Error::InvalidParameter("bit length must be at least 1")),
+        _ => Err(Error::InvalidParameter("bit length must be an integer")),
+      }
+    }
     let explicit = parsed
       .arena
       .list_slice(ty.typmod_li)
       .first()
-      .and_then(|&id| match parsed.arena.node(id) {
-        Node::Expr(Expr::Literal {
-          lit: Literal::Number { text, .. },
-          ..
-        }) => text.replace('_', "").parse::<i32>().ok(),
-        _ => None,
-      });
+      .map(|&id| width_of(parsed, id))
+      .transpose()?;
     match ty.builtin {
       Some(SqlType::Bit) => {
         let width = explicit.unwrap_or(1);

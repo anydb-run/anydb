@@ -93,9 +93,8 @@ impl BridgeCtx<'_> {
     let advisory_budget = if self.lock_timeout_ms == 0 {
       self.budget
     } else {
-      self.budget.with_lock_deadline(Some(
-        Instant::now() + Duration::from_millis(self.lock_timeout_ms),
-      ))
+      let deadline = Instant::now().checked_add(Duration::from_millis(self.lock_timeout_ms));
+      self.budget.with_lock_deadline(deadline)
     };
     base
       .with_guc_sink(Rc::clone(&self.guc_update_li))

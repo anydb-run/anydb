@@ -216,8 +216,11 @@ pub(super) struct UpdateProbe<'a> {
   pub(super) table: &'a TableMeta,
   pub(super) projection: &'a [ColId],
   pub(super) row: &'a [(ColId, OwnedDatum)],
-  /// Row currently being replaced; it cannot conflict with itself.
-  pub(super) exclude: &'a Handle,
+  /// Row currently being replaced; it cannot conflict with itself. A row moved
+  /// to another partition has no counterpart in the destination store.
+  pub(super) exclude: Option<&'a Handle>,
+  /// Key columns already probed by the arbiter, which must not be rechecked.
+  pub(super) skip_col_li: Option<&'a [ColId]>,
 }
 
 /// Reports the first partial unique conflict a rewritten `UPDATE` row would
@@ -233,6 +236,7 @@ pub(super) async fn find_update_conflict(
     projection,
     row,
     exclude,
+    skip_col_li,
   } = probe;
   for index in &table.index_li {
     if !index.unique
@@ -243,6 +247,14 @@ pub(super) async fn find_update_conflict(
     {
       continue;
     }
+    // The arbiter probe already covered an index over the same key columns,
+    // so rechecking it here would only risk reporting the same conflict twice.
+    if let Some(skip) = skip_col_li
+      && !skip.is_empty()
+      && col_set(&index.key_col_li) == col_set(skip)
+    {
+      continue;
+    }
     let found = partial_conflict(
       index,
       PartialProbe {
@@ -250,7 +262,7 @@ pub(super) async fn find_update_conflict(
         table,
         projection,
         row,
-        handle: Some(exclude),
+        handle: exclude,
         pl_host: &mut *pl_host,
       },
       txn,
@@ -261,6 +273,72 @@ pub(super) async fn find_update_conflict(
     }
   }
   Ok(None)
+}
+
+/// Rejects a row that would violate a partial unique index.
+///
+/// `exclude` names the row being replaced, and `skip_col_li` names key columns
+/// an arbiter probe already covered.
+pub(super) async fn check_partial_unique(
+  store: &TableStore,
+  row: &[(ColId, OwnedDatum)],
+  exclude: Option<&Handle>,
+  skip_col_li: Option<&[ColId]>,
+  pl_host: &mut PlSessionHost,
+  txn: &mut SqlTxn,
+) -> PgResult<()> {
+  let table = store.meta();
+  let projection = store.full_projection();
+  let found = find_update_conflict(
+    UpdateProbe {
+      store,
+      table,
+      projection: &projection,
+      row,
+      exclude,
+      skip_col_li,
+    },
+    pl_host,
+    txn,
+  )
+  .await?;
+  if let Some(name) = found {
+    return Err(Box::new(
+      PgDiag::new(
+        SQLSTATE_UNIQUE_VIOLATION,
+        "duplicate key value violates unique constraint",
+      )
+      .with_table(table.name.as_str())
+      .with_constraint(name.as_str()),
+    ));
+  }
+  Ok(())
+}
+
+/// Probes every partial unique index a rewritten `UPDATE` row would hit.
+pub(super) async fn check_update_partial_unique(
+  store: &TableStore,
+  row: &[(ColId, OwnedDatum)],
+  exclude: Option<&Handle>,
+  pl_host: &mut PlSessionHost,
+  txn: &mut SqlTxn,
+) -> PgResult<()> {
+  check_partial_unique(store, row, exclude, None, pl_host, txn).await
+}
+
+/// Probes every partial unique index a fresh `INSERT` row would hit, skipping
+/// the arbiter index the conflict probe already covered.
+pub(super) async fn check_insert_partial_unique(
+  store: &TableStore,
+  row: &[(ColId, OwnedDatum)],
+  arbiter: Option<&[ColId]>,
+  pl_host: &mut PlSessionHost,
+  txn: &mut SqlTxn,
+) -> PgResult<()> {
+  let Some(arbiter) = arbiter.filter(|col_li| !col_li.is_empty()) else {
+    return Ok(());
+  };
+  check_partial_unique(store, row, None, Some(arbiter), pl_host, txn).await
 }
 
 /// Decodes a partial-index predicate stored as SQL text.

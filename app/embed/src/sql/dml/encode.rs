@@ -1,7 +1,5 @@
 //! Row encoding, column remapping and value coercion shared by every DML path.
 
-use core::iter::repeat_n;
-
 use super::*;
 
 /// Builds the full projection-order row from supplied columns, filling omitted
@@ -198,7 +196,7 @@ fn coerce_bit_datum(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum>
         "invalid bit string",
       ));
     }
-    return Ok(OwnedDatum::Text(bit_fit(raw, width).into()));
+    return Ok(OwnedDatum::Text(bit_fit(raw, width, col.pg_type)?.into()));
   }
   let Some(number) = bit_integer(&value) else {
     return Ok(value);
@@ -213,18 +211,31 @@ fn coerce_bit_datum(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum>
   Ok(OwnedDatum::Text(bit_pattern(number, width).into()))
 }
 
-/// Applies zero padding or right truncation to one bit string.
-fn bit_fit(raw: &str, width: Option<usize>) -> String {
+/// Applies PostgreSQL's assignment rules for a `bit(n)` / `varbit(n)` column.
+///
+/// Storage assignment never truncates: an over-long value is an error, and a
+/// `bit(n)` value must match the declared width exactly.
+fn bit_fit(raw: &str, width: Option<usize>, ty: SqlType) -> PgResult<String> {
   let Some(width) = width else {
-    return String::from(raw);
+    return Ok(String::from(raw));
   };
-  if raw.len() >= width {
-    return String::from(&raw[..width]);
+  let len = raw.len();
+  if ty == SqlType::VarBit {
+    if len > width {
+      return Err(pg_error(
+        SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+        format!("bit string too long for type bit varying({width})"),
+      ));
+    }
+    return Ok(String::from(raw));
   }
-  let mut out = String::with_capacity(width);
-  out.push_str(raw);
-  out.extend(repeat_n('0', width - raw.len()));
-  out
+  if len != width {
+    return Err(pg_error(
+      SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+      format!("bit string length {len} does not match type bit({width})"),
+    ));
+  }
+  Ok(String::from(raw))
 }
 
 /// Extracts the integer value of one datum, if it is an integer.

@@ -531,6 +531,15 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
             ),
             None => existing_handle.clone(),
           };
+          // The arbiter probe only inspected its own index, so the rewritten
+          // row must still be checked against every partial unique index.
+          let exclude = (!moved).then_some(&existing_handle);
+          if has_partial_unique && let Some(host) = pl_host.as_mut() {
+            pinned(|| {
+              check_update_partial_unique(dest_store, &target_updated, exclude, host, &mut txn)
+            })
+            .await?;
+          }
           if moved || updated_key != existing_handle {
             target_store
               .delete(&mut txn, &existing_handle)
@@ -657,6 +666,14 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
       }
     }
 
+    // A targeted arbiter only authorizes a conflict on its own index. Any
+    // other partial unique index must be probed before the fresh row is
+    // written, or the insert would silently violate it.
+    let arbiter = target_arbiter_li.as_deref();
+    if has_partial_unique && let Some(host) = pl_host.as_mut() {
+      pinned(|| check_insert_partial_unique(target_store, &target_row, arbiter, host, &mut txn))
+        .await?;
+    }
     let key = match handle_opt {
       Some(handle) => handle,
       None => row_handle_for_insert(bridge.engine, target_meta, &target_row, bridge.budget).await?,

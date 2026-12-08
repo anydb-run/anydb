@@ -545,27 +545,29 @@ impl TableScanExec {
       let (pair_li, start_ts) = {
         let mut txn = ctx.race(self.txn.lock()).await?;
         let ts = txn.start_ts();
-        let pair_li = if self.reverse {
-          ctx
-            .race(Box::pin(store.scan_reverse(
-              &mut txn, cur_start, cur_stop, scan_lim, scan_proj,
-            )))
-            .await?
-            .map_err(Error::Store)?
-        } else {
-          ctx
-            .race(Box::pin(
-              store.scan(&mut txn, cur_start, cur_stop, scan_lim, scan_proj),
-            ))
-            .await?
-            .map_err(Error::Store)?
-        };
+        let pair_li = ctx
+          .race(Box::pin(store.scan_raw_dir(
+            &mut txn,
+            (cur_start, cur_stop),
+            scan_lim,
+            self.reverse,
+          )))
+          .await?
+          .map_err(Error::Store)?;
         (pair_li, ts)
       };
       let page_cnt = pair_li.len();
       let last_key = pair_li.last().map(|(key, _)| key.clone());
       let mut hit_limit = false;
-      for (_, value_li) in pair_li {
+      for (_, raw) in pair_li {
+        let value_li = store.decode(&raw, scan_proj).map_err(Error::Store)?;
+        // The persisted row tag carries the real `xmin`; the snapshot timestamp
+        // is only a fallback for rows written without one.
+        let xmin = if self.sys_col_li.is_empty() {
+          None
+        } else {
+          anydb_store::row_xmin(&raw).ok().flatten()
+        };
         self.row_seq = self.row_seq.saturating_add(1);
         let row_no = self.row_seq;
         let row = if let Some(slot_li) = &self.decode_slot_li {
@@ -589,7 +591,9 @@ impl TableScanExec {
             if slot_li.contains(&slot) {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => OwnedDatum::Uint4(xmin_of(start_ts)),
+                SystemColumn::Xmin => {
+                  OwnedDatum::Uint4(xmin.unwrap_or_else(|| xmin_of(start_ts)))
+                }
                 SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
                   OwnedDatum::Uint4(0)
                 }
@@ -600,7 +604,7 @@ impl TableScanExec {
           sparse
         } else {
           let mut full = project_row_owned(value_li, effective_proj.as_ref());
-          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no, None);
+          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no, xmin);
           full
         };
         if let Some(residual) = &self.residual

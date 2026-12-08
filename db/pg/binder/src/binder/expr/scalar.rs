@@ -2,7 +2,7 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId};
-use anydb_parser::{AstArena, Expr, ExprAstId, Literal, Node, NodeId, NodeList, TypeName};
+use anydb_parser::{AstArena, Expr, ExprAstId, Literal, Node, NodeId, NodeList, TypeName, UnaryOp};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -242,14 +242,41 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Resolves the modifier of `bit`/`varbit`, where `bit` defaults to one bit.
   fn type_mod_of(&self, arena: &AstArena<'_>, typmod_li: NodeList, base: SqlType) -> Result<i32> {
-    let item_li = arena.list_slice(typmod_li);
-    let explicit = item_li.first().and_then(|&id| match arena.node(id) {
-      Node::Expr(Expr::Literal {
-        lit: Literal::Number { text, .. },
-        ..
-      }) => text.replace('_', "").parse::<i32>().ok(),
-      _ => None,
-    });
+    // A negative literal arrives as unary minus and an oversized one fails
+    // `i32` parsing; both must be rejected instead of silently dropping the
+    // modifier and falling back to the type's default width.
+    fn width_of(arena: &AstArena<'_>, id: NodeId) -> Result<i32> {
+      match arena.node(id) {
+        Node::Expr(Expr::Literal {
+          lit: Literal::Number { text, .. },
+          ..
+        }) => text
+          .replace('_', "")
+          .parse::<i32>()
+          .map_err(|_| Error::InvalidParameter("invalid bit length")),
+        Node::Expr(Expr::Unary {
+          op: UnaryOp::Plus,
+          expr,
+          ..
+        }) => width_of(arena, expr.node()),
+        Node::Expr(Expr::Unary {
+          op: UnaryOp::Minus,
+          expr,
+          ..
+        }) => width_of(arena, expr.node())?
+          .checked_neg()
+          .ok_or_else(|| Error::InvalidParameter("bit length must be at least 1")),
+        _ => Err(Error::InvalidParameter("bit length must be an integer")),
+      }
+    }
+    let explicit = match base {
+      SqlType::Bit | SqlType::VarBit => arena
+        .list_slice(typmod_li)
+        .first()
+        .map(|&id| width_of(arena, id))
+        .transpose()?,
+      _ => return Ok(-1),
+    };
     match base {
       SqlType::Bit => {
         let width = explicit.unwrap_or(1);

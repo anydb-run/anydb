@@ -117,37 +117,44 @@ impl PointGetExec {
           .map_err(Error::Store)?;
       }
       let ts = txn.start_ts();
-      let row_li = if let [single] = self.handle_li.as_slice() {
-        let single_opt = ctx
-          .race(
-            self
+      let key_li: Vec<Vec<u8>> = self
+        .handle_li
+        .iter()
+        .map(|handle| self.store.row_key(handle))
+        .collect();
+      let raw_li = ctx
+        .race(txn.batch_get(&key_li))
+        .await?
+        .map_err(Error::Store)?;
+      let mut row_li = Vec::with_capacity(raw_li.len());
+      for raw in raw_li {
+        row_li.push(match raw {
+          Some(raw) => {
+            let row = self
               .store
-              .get_projected_row(&mut txn, single, &self.projection),
-          )
-          .await?
-          .map_err(Error::Store)?;
-        single_opt.map_or_else(Vec::new, |row| vec![Some(row)])
-      } else {
-        ctx
-          .race(
-            self
-              .store
-              .batch_get_projected_row_li(&mut txn, &self.handle_li, &self.projection),
-          )
-          .await?
-          .map_err(Error::Store)?
-      };
+              .decode_projected(&raw, &self.projection)
+              .map_err(Error::Store)?;
+            Some((row, raw))
+          }
+          None => None,
+        });
+      }
       (row_li, ts)
     };
     let mut row_li = Vec::with_capacity(value_li.len());
-    for (idx, mut row) in value_li.into_iter().flatten().enumerate() {
+    for (idx, (mut row, raw)) in value_li.into_iter().flatten().enumerate() {
+      let xmin = if self.sys_col_li.is_empty() {
+        None
+      } else {
+        anydb_store::row_xmin(&raw).ok().flatten()
+      };
       append_sys_col(
         &mut row,
         &self.sys_col_li,
         oid,
         start_ts,
         u64::try_from(idx + 1).unwrap_or(u64::MAX),
-        None,
+        xmin,
       );
       if let Some(residual) = &self.residual
         && !residual.matches_in(&row, ctx)?

@@ -340,6 +340,9 @@ fn bit_to_int8(value: Datum<'_>) -> Result<Datum<'static>> {
       "bit conversion requires a bit value",
     ));
   };
+  if bit_str.len() > 64 {
+    return Err(Error::NumericOutOfRange("bit to int8"));
+  }
   let mut acc = 0_u64;
   for byte in bit_str.bytes() {
     if !matches!(byte, b'0' | b'1') {
@@ -352,8 +355,9 @@ fn bit_to_int8(value: Datum<'_>) -> Result<Datum<'static>> {
       .and_then(|value| value.checked_add(u64::from(byte == b'1')))
       .ok_or(Error::NumericOutOfRange("bit to int8"))?;
   }
-  let value = i64::try_from(acc).map_err(|_| Error::NumericOutOfRange("bit to int8"))?;
-  Ok(Datum::Int8(value))
+  // A 64-bit pattern is the two's-complement representation of the target,
+  // so a set most significant bit yields a negative value.
+  Ok(Datum::Int8(acc as i64))
 }
 
 /// Reads one bit of a `bit`/`varbit` value, indexing from the left.

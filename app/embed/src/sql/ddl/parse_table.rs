@@ -510,23 +510,65 @@ where
 
 /// Resolves the `bit(n)` / `varbit(n)` type modifier of a declared column.
 pub(super) fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
-  let explicit = arena
-    .list_slice(type_name.typmod_li)
-    .first()
-    .and_then(|&id| match arena.node(id) {
-      Node::Expr(Expr::Literal {
-        lit: Literal::Number { text, .. },
-        ..
-      }) => text.replace('_', "").parse::<i32>().ok(),
-      _ => None,
-    });
   // A schema-qualified name such as `pg_catalog.bit` leaves `builtin` unset,
   // so fall back to the rendered name before deciding the type's family.
   let ty = type_name.builtin.unwrap_or_else(|| {
     let raw = node_list_name(arena, type_name.name).unwrap_or_default();
     resolve_type_and_elem(&raw).0
   });
+  if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
+    return Ok(-1);
+  }
+  let explicit = arena
+    .list_slice(type_name.typmod_li)
+    .first()
+    .map(|&id| bit_width_of(arena, id))
+    .transpose()?;
   bit_typmod_value(ty, explicit)
+}
+
+/// Parses one explicit `bit`/`varbit` width from the parser AST.
+///
+/// A negative literal arrives as unary minus and an oversized one fails `i32`
+/// parsing; both must be rejected instead of silently dropping the modifier
+/// and falling back to the type's default width.
+fn bit_width_of(arena: &AstArena<'_>, id: NodeId) -> PgResult<i32> {
+  match arena.node(id) {
+    Node::Expr(Expr::Literal {
+      lit: Literal::Number { text, .. },
+      ..
+    }) => parse_bit_width(text),
+    Node::Expr(Expr::Unary {
+      op: UnaryOp::Plus,
+      expr,
+      ..
+    }) => bit_width_of(arena, expr.node()),
+    Node::Expr(Expr::Unary {
+      op: UnaryOp::Minus,
+      expr,
+      ..
+    }) => bit_width_of(arena, expr.node())?
+      .checked_neg()
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "bit length must be at least 1",
+        )
+      }),
+    _ => Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "bit length must be an integer",
+    )),
+  }
+}
+
+/// Parses a rendered integer width, rejecting overflow.
+fn parse_bit_width(text: &str) -> PgResult<i32> {
+  text
+    .trim()
+    .replace('_', "")
+    .parse::<i32>()
+    .map_err(|_| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid bit length"))
 }
 
 /// Resolves the `bit(n)` / `varbit(n)` modifier of a rendered type name.
@@ -537,16 +579,16 @@ pub(super) fn bit_typmod_from_str(ty: SqlType, type_src: &str) -> PgResult<i32> 
   if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
     return Ok(-1);
   }
-  let explicit = type_src.find('(').and_then(|open| {
-    let rest = type_src.get(open + 1..)?;
-    let close = rest.find(')')?;
-    rest
-      .get(..close)?
-      .trim()
-      .replace('_', "")
-      .parse::<i32>()
-      .ok()
-  });
+  let explicit = match type_src.find('(') {
+    Some(open) => {
+      let rest = type_src
+        .get(open + 1..)
+        .and_then(|rest| rest.find(')').map(|close| &rest[..close]))
+        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid bit length"))?;
+      Some(parse_bit_width(rest)?)
+    }
+    None => None,
+  };
   bit_typmod_value(ty, explicit)
 }
 
