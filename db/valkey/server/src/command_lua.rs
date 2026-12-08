@@ -1,0 +1,514 @@
+//! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
+
+use core::{fmt::Write, future::Future};
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::{DatabaseId, TenantId};
+use anydb_valkey_lua::{
+  AsyncLuaHostSpi, Error as LuaError, FcallArgs, FunctionRegistry, LuaKey, LuaTable, LuaValue,
+  LuaVm, Result as LuaResult, ScriptReply, ScriptStore,
+};
+use anydb_valkey_proto::{CmdArg, RespVersion};
+use hio::sync::AbortToken;
+
+use crate::{
+  acl::AclPolicy,
+  command_store::{arity_err, exec_data_cmd, is_read_only_cmd, parse_i64, syntax_err},
+  key_meta::keys_allowed,
+  server::ValkeyServer,
+  session::ValkeySession,
+};
+
+/// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
+struct ServerLuaHost<'a> {
+  server: &'a ValkeyServer,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  policy: &'a AclPolicy,
+  version: RespVersion,
+  read_only: bool,
+  abort: &'a AbortToken,
+}
+
+impl ServerLuaHost<'_> {
+  async fn run_cmd(
+    &mut self,
+    cmd_upper: Vec<u8>,
+    raw_arg_li: Vec<Vec<u8>>,
+    is_pcall: bool,
+  ) -> LuaResult<LuaValue> {
+    if self.abort.is_aborted() {
+      return Err(LuaError::Base(anydb_base::Error::Canceled));
+    }
+    if self.read_only && !is_read_only_cmd(&cmd_upper, &raw_arg_li) {
+      return lua_cmd_err(
+        is_pcall,
+        b"Write commands are not allowed from read-only scripts",
+      );
+    }
+    let mut full_li = Vec::with_capacity(raw_arg_li.len() + 1);
+    full_li.push(CmdArg::Borrowed(&cmd_upper));
+    for arg in &raw_arg_li {
+      full_li.push(CmdArg::Borrowed(arg.as_slice()));
+    }
+    if !self.policy.allows_command(&cmd_upper) || !keys_allowed(self.policy, &cmd_upper, &full_li) {
+      return lua_cmd_err(
+        is_pcall,
+        b"NOPERM this user has no permissions to run this command or access this key",
+      );
+    }
+    let Some(backend) = &self.server.backend else {
+      return lua_cmd_err(is_pcall, b"ERR storage backend unavailable");
+    };
+    let Some(reply) = Box::pin(exec_data_cmd(
+      backend,
+      self.tenant_id,
+      self.db_id,
+      self.version,
+      &cmd_upper,
+      &raw_arg_li,
+    ))
+    .await
+    else {
+      return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
+    };
+    match reply {
+      ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
+      other => Ok(LuaValue::from_reply(&other, self.version)),
+    }
+  }
+}
+
+impl AsyncLuaHostSpi for ServerLuaHost<'_> {
+  fn call(
+    &mut self,
+    cmd: &[u8],
+    arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    let mut cmd_upper = cmd.to_vec();
+    cmd_upper.make_ascii_uppercase();
+    let parsed = arg_bytes_li(arg_li);
+    async move {
+      let raw_arg_li = parsed?;
+      self.run_cmd(cmd_upper, raw_arg_li, false).await
+    }
+  }
+
+  fn pcall(
+    &mut self,
+    cmd: &[u8],
+    arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    let mut cmd_upper = cmd.to_vec();
+    cmd_upper.make_ascii_uppercase();
+    let parsed = arg_bytes_li(arg_li);
+    async move {
+      let raw_arg_li = match parsed {
+        Ok(li) => li,
+        Err(err) => return Ok(err_table(err.to_string().as_bytes())),
+      };
+      self.run_cmd(cmd_upper, raw_arg_li, true).await
+    }
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+impl ValkeyServer {
+  /// Dispatches one Lua library or script command when `name` matches.
+  pub(crate) async fn exec_lua_cmd(
+    &self,
+    session: &ValkeySession,
+    name: &[u8],
+    arg_li: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> Option<ScriptReply> {
+    if name.eq_ignore_ascii_case(b"FUNCTION") {
+      return Some(self.cmd_function(session, arg_li, abort));
+    }
+    if name.eq_ignore_ascii_case(b"FCALL") || name.eq_ignore_ascii_case(b"FCALL_RO") {
+      let read_only = name.eq_ignore_ascii_case(b"FCALL_RO");
+      return Some(self.cmd_fcall(session, arg_li, read_only, abort).await);
+    }
+    if name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA") {
+      let is_sha = name.eq_ignore_ascii_case(b"EVALSHA");
+      return Some(self.cmd_eval(session, arg_li, is_sha, abort).await);
+    }
+    if name.eq_ignore_ascii_case(b"SCRIPT") {
+      return Some(self.cmd_script(session, arg_li));
+    }
+    None
+  }
+
+  fn registry_rc(&self, tenant_id: TenantId) -> Rc<FunctionRegistry> {
+    let mut map = self.lua.borrow_mut();
+    Rc::clone(&map.entry(tenant_id).or_default().registry)
+  }
+
+  fn scripts_rc(&self, tenant_id: TenantId) -> Rc<ScriptStore> {
+    let mut map = self.lua.borrow_mut();
+    Rc::clone(&map.entry(tenant_id).or_default().scripts)
+  }
+
+  fn with_tenant_lua_mut<R>(
+    &self,
+    tenant_id: TenantId,
+    f: impl FnOnce(&mut FunctionRegistry, &mut ScriptStore) -> R,
+  ) -> R {
+    let mut map = self.lua.borrow_mut();
+    let state = map.entry(tenant_id).or_default();
+    let registry = Rc::make_mut(&mut state.registry);
+    let scripts = Rc::make_mut(&mut state.scripts);
+    f(registry, scripts)
+  }
+
+  fn cmd_function(
+    &self,
+    session: &ValkeySession,
+    arg_li: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> ScriptReply {
+    let Some(sub) = arg_li.first() else {
+      return arity_err(b"FUNCTION");
+    };
+    let rest = arg_li.get(1..).unwrap_or(&[]);
+    let tenant_id = session.tenant_id();
+    if sub.eq_ignore_ascii_case(b"LOAD") {
+      let (replace, code) = match rest {
+        [code] => (false, code.as_slice()),
+        [flag, code] if flag.eq_ignore_ascii_case(b"REPLACE") => (true, code.as_slice()),
+        _ => return syntax_err(),
+      };
+      let budget = session.statement_budget(Instant::now());
+      let mut vm = LuaVm::new();
+      vm.set_timeout(budget);
+      return self.with_tenant_lua_mut(tenant_id, |registry, _| {
+        match vm.function_load_opt(registry, code, replace, abort) {
+          Ok(lib_name) => ScriptReply::Bulk(lib_name),
+          Err(err) => lua_err_reply(&err),
+        }
+      });
+    }
+    if sub.eq_ignore_ascii_case(b"DELETE") {
+      let [lib_name] = rest else {
+        return arity_err(b"FUNCTION");
+      };
+      return self.with_tenant_lua_mut(tenant_id, |registry, _| match registry.delete(lib_name) {
+        Ok(()) => ScriptReply::status(b"OK"),
+        Err(err) => lua_err_reply(&err),
+      });
+    }
+    if sub.eq_ignore_ascii_case(b"FLUSH") {
+      if rest.len() > 1 {
+        return syntax_err();
+      }
+      if let Some(mode) = rest.first()
+        && !mode.eq_ignore_ascii_case(b"ASYNC")
+        && !mode.eq_ignore_ascii_case(b"SYNC")
+      {
+        return syntax_err();
+      }
+      self.with_tenant_lua_mut(tenant_id, |registry, _| registry.flush());
+      return ScriptReply::status(b"OK");
+    }
+    if sub.eq_ignore_ascii_case(b"LIST") {
+      let registry = self.registry_rc(tenant_id);
+      let info_li = registry.list();
+      return format_function_list(&info_li, session.version);
+    }
+    ScriptReply::error(b"ERR unknown FUNCTION subcommand")
+  }
+
+  async fn cmd_fcall(
+    &self,
+    session: &ValkeySession,
+    arg_li: &[Vec<u8>],
+    read_only: bool,
+    abort: &AbortToken,
+  ) -> ScriptReply {
+    let cmd_name = if read_only {
+      b"FCALL_RO".as_slice()
+    } else {
+      b"FCALL"
+    };
+    let (Some(fn_name), Some(raw_numkeys)) = (arg_li.first(), arg_li.get(1)) else {
+      return arity_err(cmd_name);
+    };
+    let rest = arg_li.get(2..).unwrap_or(&[]);
+    let Some((keys, args)) = split_keys_args(raw_numkeys, rest) else {
+      return ScriptReply::error(b"ERR invalid number of keys");
+    };
+    let registry = self.registry_rc(session.tenant_id());
+    let host = ServerLuaHost {
+      server: self,
+      tenant_id: session.tenant_id(),
+      db_id: session.db_id,
+      policy: &session.policy,
+      version: session.version,
+      read_only,
+      abort,
+    };
+    let budget = session.statement_budget(Instant::now());
+    let mut vm = LuaVm::with_host(host);
+    vm.set_timeout(budget);
+    match Box::pin(vm.fcall_async(
+      &registry,
+      fn_name,
+      FcallArgs {
+        keys,
+        args,
+        read_only,
+      },
+      abort,
+    ))
+    .await
+    {
+      Ok(val) => val.to_reply(session.version),
+      Err(err) => lua_err_reply(&err),
+    }
+  }
+
+  async fn cmd_eval(
+    &self,
+    session: &ValkeySession,
+    arg_li: &[Vec<u8>],
+    is_sha: bool,
+    abort: &AbortToken,
+  ) -> ScriptReply {
+    let cmd_name = if is_sha {
+      b"EVALSHA".as_slice()
+    } else {
+      b"EVAL"
+    };
+    let (Some(src_or_sha), Some(raw_numkeys)) = (arg_li.first(), arg_li.get(1)) else {
+      return arity_err(cmd_name);
+    };
+    let rest = arg_li.get(2..).unwrap_or(&[]);
+    let Some((keys, args)) = split_keys_args(raw_numkeys, rest) else {
+      return ScriptReply::error(b"ERR invalid number of keys");
+    };
+    let tenant_id = session.tenant_id();
+    let host = ServerLuaHost {
+      server: self,
+      tenant_id,
+      db_id: session.db_id,
+      policy: &session.policy,
+      version: session.version,
+      read_only: false,
+      abort,
+    };
+    let budget = session.statement_budget(Instant::now());
+    let mut vm = LuaVm::with_host(host);
+    vm.set_timeout(budget);
+    if is_sha {
+      let scripts = self.scripts_rc(tenant_id);
+      return match Box::pin(scripts.evalsha_async(&mut vm, src_or_sha, keys, args, abort)).await {
+        Ok(val) => val.to_reply(session.version),
+        Err(err) => lua_err_reply(&err),
+      };
+    }
+    let mut scripts = (*self.scripts_rc(tenant_id)).clone();
+    let res = Box::pin(scripts.eval_async(&mut vm, src_or_sha, keys, args, abort)).await;
+    self.with_tenant_lua_mut(tenant_id, |_, store| {
+      *store = scripts;
+    });
+    match res {
+      Ok(val) => val.to_reply(session.version),
+      Err(err) => lua_err_reply(&err),
+    }
+  }
+
+  fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {
+    let Some(sub) = arg_li.first() else {
+      return arity_err(b"SCRIPT");
+    };
+    let rest = arg_li.get(1..).unwrap_or(&[]);
+    let tenant_id = session.tenant_id();
+    if sub.eq_ignore_ascii_case(b"LOAD") {
+      let [src] = rest else {
+        return arity_err(b"SCRIPT");
+      };
+      return self.with_tenant_lua_mut(tenant_id, |_, scripts| match scripts.load(src) {
+        Ok(digest) => ScriptReply::Bulk(hex_sha1(&digest)),
+        Err(err) => lua_err_reply(&err),
+      });
+    }
+    if sub.eq_ignore_ascii_case(b"EXISTS") {
+      let scripts = self.scripts_rc(tenant_id);
+      let ref_li: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
+      let exists_li = scripts.exists(&ref_li);
+      return ScriptReply::Array(
+        exists_li
+          .into_iter()
+          .map(|ok| ScriptReply::Integer(i64::from(ok)))
+          .collect(),
+      );
+    }
+    if sub.eq_ignore_ascii_case(b"FLUSH") {
+      self.with_tenant_lua_mut(tenant_id, |_, scripts| scripts.flush());
+      return ScriptReply::status(b"OK");
+    }
+    ScriptReply::error(b"ERR unknown SCRIPT subcommand")
+  }
+}
+
+type KeysArgs<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
+type LibGroup<'a> = (&'a [u8], Vec<&'a anydb_valkey_lua::FunctionInfo>);
+
+fn split_keys_args<'a>(raw_numkeys: &[u8], rest: &'a [Vec<u8>]) -> Option<KeysArgs<'a>> {
+  let numkeys = parse_i64(raw_numkeys)?;
+  if numkeys < 0 {
+    return None;
+  }
+  let numkeys = usize::try_from(numkeys).ok()?;
+  if numkeys > rest.len() {
+    return None;
+  }
+  Some((&rest[..numkeys], &rest[numkeys..]))
+}
+
+fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
+  let mut out = Vec::with_capacity(arg_li.len());
+  for val in arg_li {
+    let bytes = match val {
+      LuaValue::Str(raw) => raw.to_vec(),
+      LuaValue::Number(num) => {
+        if *num == 0.0 {
+          b"0".to_vec()
+        } else if num.fract() == 0.0 && num.is_finite() && num.abs() <= (i64::MAX as f64) {
+          (*num as i64).to_string().into_bytes()
+        } else {
+          num.to_string().into_bytes()
+        }
+      }
+      LuaValue::Bool(flag) => {
+        if *flag {
+          b"1".to_vec()
+        } else {
+          b"0".to_vec()
+        }
+      }
+      LuaValue::Nil | LuaValue::Table(_) => {
+        return Err(LuaError::Runtime(
+          "Lua redis() command arguments must be strings or integers",
+        ));
+      }
+    };
+    out.push(bytes);
+  }
+  Ok(out)
+}
+
+fn err_table(msg: &[u8]) -> LuaValue {
+  let mut table = LuaTable::new();
+  table.set_key(LuaKey::text(b"err"), LuaValue::bytes(msg));
+  LuaValue::Table(Box::new(table))
+}
+
+fn lua_cmd_err(is_pcall: bool, msg: &[u8]) -> LuaResult<LuaValue> {
+  if is_pcall {
+    Ok(err_table(msg))
+  } else {
+    Err(LuaError::Raised(String::from_utf8_lossy(msg).into()))
+  }
+}
+
+fn lua_err_reply(err: &LuaError) -> ScriptReply {
+  match err {
+    LuaError::Raised(msg) => {
+      if msg.starts_with("NOPERM ") || msg.starts_with("ERR ") || msg.starts_with("WRONGTYPE ") {
+        ScriptReply::Error(msg.as_bytes().to_vec())
+      } else {
+        ScriptReply::Error(format!("ERR {msg}").into_bytes())
+      }
+    }
+    LuaError::NoScript => ScriptReply::error(b"NOSCRIPT No matching script. Please use EVAL."),
+    other => ScriptReply::Error(format!("ERR {other}").into_bytes()),
+  }
+}
+
+fn format_function_list(
+  info_li: &[anydb_valkey_lua::FunctionInfo],
+  version: RespVersion,
+) -> ScriptReply {
+  let mut libs: Vec<LibGroup<'_>> = Vec::new();
+  for info in info_li {
+    if let Some((_, list)) = libs
+      .iter_mut()
+      .find(|(lib_name, _)| *lib_name == info.library.as_slice())
+    {
+      list.push(info);
+    } else {
+      libs.push((info.library.as_slice(), vec![info]));
+    }
+  }
+  let mut out = Vec::with_capacity(libs.len());
+  for (lib_name, fn_li) in libs {
+    let fn_frames: Vec<ScriptReply> = fn_li
+      .into_iter()
+      .map(|info| {
+        let flags: Vec<ScriptReply> = info
+          .flag_li
+          .iter()
+          .map(|flag| ScriptReply::Bulk(flag.clone()))
+          .collect();
+        let pairs = vec![
+          (
+            ScriptReply::Bulk(b"name".to_vec()),
+            ScriptReply::Bulk(info.name.clone()),
+          ),
+          (
+            ScriptReply::Bulk(b"description".to_vec()),
+            if version == RespVersion::Resp3 {
+              ScriptReply::Null
+            } else {
+              ScriptReply::NullBulk
+            },
+          ),
+          (
+            ScriptReply::Bulk(b"flags".to_vec()),
+            ScriptReply::Array(flags),
+          ),
+        ];
+        kv_container(pairs, version)
+      })
+      .collect();
+    let pairs = vec![
+      (
+        ScriptReply::Bulk(b"library_name".to_vec()),
+        ScriptReply::Bulk(lib_name.to_vec()),
+      ),
+      (
+        ScriptReply::Bulk(b"engine".to_vec()),
+        ScriptReply::Bulk(b"LUA".to_vec()),
+      ),
+      (
+        ScriptReply::Bulk(b"functions".to_vec()),
+        ScriptReply::Array(fn_frames),
+      ),
+    ];
+    out.push(kv_container(pairs, version));
+  }
+  ScriptReply::Array(out)
+}
+
+fn kv_container(pairs: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) -> ScriptReply {
+  if version == RespVersion::Resp3 {
+    ScriptReply::Map(pairs)
+  } else {
+    let mut flat = Vec::with_capacity(pairs.len() * 2);
+    for (k, v) in pairs {
+      flat.push(k);
+      flat.push(v);
+    }
+    ScriptReply::Array(flat)
+  }
+}
+
+fn hex_sha1(digest: &[u8; 20]) -> Vec<u8> {
+  let mut out = String::with_capacity(40);
+  for byte in digest {
+    let _ = write!(out, "{byte:02x}");
+  }
+  out.into_bytes()
+}

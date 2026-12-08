@@ -35,8 +35,9 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
     Native::StructUnpack => {
       let fmt = bytes_arg(arg_li, 0)?;
       let raw = bytes_arg(arg_li, 1)?;
+      let start = unpack_start(arg_li.get(2), raw.len())?;
       let op_li = parse(&fmt)?;
-      unpack(&op_li, &raw)?
+      unpack(&op_li, &raw, start)?
     }
     Native::StructSize => {
       let fmt = bytes_arg(arg_li, 0)?;
@@ -275,9 +276,31 @@ fn write_byte(out: &mut Vec<u8>, be: &[u8], endian: Endian, size: usize) {
   }
 }
 
-fn unpack(op_li: &[Op], raw: &[u8]) -> Result<Vec<Value>> {
+fn unpack_start(pos_arg: Option<&Value>, len: usize) -> Result<usize> {
+  let Some(val) = pos_arg else {
+    return Ok(0);
+  };
+  if matches!(val, Value::Nil) {
+    return Ok(0);
+  }
+  let pos = val.to_number().ok_or(Error::Runtime("number expected"))? as isize;
+  if pos == 0 {
+    return Err(Error::Runtime("invalid position"));
+  }
+  let start = if pos > 0 { pos - 1 } else { len as isize + pos };
+  if start < 0 {
+    return Err(Error::Runtime("data string too short"));
+  }
+  let start = start as usize;
+  if start > len {
+    return Err(Error::Runtime("truncated struct data"));
+  }
+  Ok(start)
+}
+
+fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
   let mut out = Vec::new();
-  let mut at = 0usize;
+  let mut at = start;
   let mut last_int: Option<i64> = None;
   for op in op_li {
     at = align_to(at, align_step(op));
@@ -323,6 +346,7 @@ fn unpack(op_li: &[Op], raw: &[u8]) -> Result<Vec<Value>> {
       }
     }
   }
+  out.push(Value::Number((at + 1) as f64));
   Ok(out)
 }
 

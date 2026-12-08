@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_valkey_proto::{
-  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, put_array_len,
-  put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_pong,
-  put_push_len,
+  AuthArg, CmdArg, CmdArgList, CoreCmd, Error as ProtoError, HelloArg, RespVersion, encode,
+  put_array_len, put_bulk, put_err_code, put_err_msg, put_integer, put_map_len, put_noauth, put_ok,
+  put_pong, put_push_len,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -29,6 +29,7 @@ use crate::{
   auth::{constant_time_eq, sha256},
   command_acl::{Access, access, put_noperm_reply, put_parse_error, valid_login_text},
   command_admin::set_client_name,
+  command_store::exec_data_cmd,
   error::Result,
   key_meta::keys_allowed,
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
@@ -309,7 +310,14 @@ impl ValkeyServer {
       }
       Ok(CoreCmd::Auth(arg)) => self.cmd_auth(session, arg, out, abort).await?,
       Ok(CoreCmd::Select(arg)) => {
+        if !session.policy.allows_db(arg.db) {
+          put_noperm_reply(out, name)?;
+          return Ok(SessionControl::Continue);
+        }
         session.select(arg.db);
+        if let Some(backend) = &self.backend {
+          backend.record_db(session.tenant_id(), session.db_id);
+        }
         session.in_multi = false;
         session.txn.clear();
         put_ok(out)?;
@@ -319,7 +327,7 @@ impl ValkeyServer {
       Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
       Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
-      Ok(CoreCmd::Other) => self.cmd_other(session, name, list, out)?,
+      Ok(CoreCmd::Other) => Box::pin(self.cmd_other(session, name, list, out, abort)).await?,
       Err(err) => {
         put_parse_error(out, name, &err)?;
         SessionControl::Continue
@@ -539,20 +547,61 @@ impl ValkeyServer {
   }
 
   /// Serves every command outside the core connection and introspection set.
-  fn cmd_other(
+  async fn cmd_other(
     &self,
-    session: &ValkeySession,
+    session: &mut ValkeySession,
     name: &[u8],
     list: &CmdArgList<'_>,
     out: &mut LocalBufMut,
+    abort: &AbortToken,
   ) -> Result<SessionControl> {
     if !keys_allowed(&session.policy, name, list.arg_li()) {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
+    let Some(backend) = &self.backend else {
+      put_err_msg(out, b"unknown command")?;
+      return Ok(SessionControl::Continue);
+    };
+    if !session.policy.allows_db(session.db_id.get()) && !is_db_independent_cmd(name) {
+      put_noperm_reply(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    backend.record_db(session.tenant_id(), session.db_id);
+    let arg_li: Vec<Vec<u8>> = list
+      .rest()
+      .iter()
+      .map(|arg| arg.as_bytes().to_vec())
+      .collect();
+    if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, &arg_li, abort)).await {
+      encode(&reply.as_frame(), session.version, out)?;
+      return Ok(SessionControl::Continue);
+    }
+    if let Some(reply) = Box::pin(exec_data_cmd(
+      backend,
+      session.tenant_id(),
+      session.db_id,
+      session.version,
+      name,
+      &arg_li,
+    ))
+    .await
+    {
+      encode(&reply.as_frame(), session.version, out)?;
+      return Ok(SessionControl::Continue);
+    }
     put_err_msg(out, b"unknown command")?;
     Ok(SessionControl::Continue)
   }
+}
+
+/// Whether `name` does not read or mutate a tenant logical database.
+fn is_db_independent_cmd(name: &[u8]) -> bool {
+  name.eq_ignore_ascii_case(b"CONFIG")
+    || name.eq_ignore_ascii_case(b"TIME")
+    || name.eq_ignore_ascii_case(b"FUNCTION")
+    || name.eq_ignore_ascii_case(b"SCRIPT")
+    || name.eq_ignore_ascii_case(b"FLUSHALL")
 }
 
 /// Subcommand used by the ACL rule of one invocation.

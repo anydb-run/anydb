@@ -215,6 +215,26 @@ impl<L, S> ValkeyAuth<L, S> {
     user_li
   }
 
+  /// Runtime or resident ACL user of one tenant.
+  #[must_use]
+  pub fn get_user(&self, tenant_name: &str, name: &str) -> Option<AclUserRecord> {
+    if let Some(record) = self.user(tenant_name, name) {
+      return Some(record);
+    }
+    self
+      .binding_li
+      .borrow()
+      .iter()
+      .find(|binding| binding.tenant_name == tenant_name && binding.role_name == name)
+      .map(|binding| AclUserRecord {
+        tenant_name: binding.tenant_name.clone(),
+        name: binding.role_name.clone(),
+        enabled: true,
+        policy: binding.policy.clone(),
+        credential: None,
+      })
+  }
+
   /// Runtime ACL user of one tenant.
   #[must_use]
   pub fn user(&self, tenant_name: &str, name: &str) -> Option<AclUserRecord> {
@@ -275,6 +295,8 @@ impl<L, S> ValkeyAuth<L, S> {
         record.enabled = false;
       } else if clause.eq_ignore_ascii_case(b"nopass") {
         record.credential = Some(AuthCredential::None);
+      } else if clause.eq_ignore_ascii_case(b"resetpass") {
+        record.credential = None;
       } else if let Some(password) = clause.strip_prefix(b">") {
         record.credential = Some(AuthCredential::ValkeySha256(sha256(password)));
       } else if clause.eq_ignore_ascii_case(b"reset") {
@@ -367,37 +389,73 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       return Err(Error::Auth);
     };
     let effective = self.effective_req(req);
-    let auth = EngineAuthSpi::resolve_auth(plane, &effective, timeout, abort)
+    let auth_res = EngineAuthSpi::resolve_auth(plane, &effective, timeout, abort)
       .await
-      .map_err(Error::from)?;
-    let tenant_name = auth.identity.tenant_name.clone();
-    let role_name = auth.identity.role_name.clone();
-    let runtime = self
-      .user_map
-      .borrow()
-      .get(&(tenant_name.clone(), role_name))
-      .cloned();
-    let (credential, policy) = match runtime {
-      Some(record) => {
-        if !record.enabled {
+      .map_err(Error::from);
+    let (auth, credential, policy) = match auth_res {
+      Ok(auth) => {
+        let tenant_name = auth.identity.tenant_name.clone();
+        let role_name = auth.identity.role_name.clone();
+        let runtime = self
+          .user_map
+          .borrow()
+          .get(&(tenant_name.clone(), role_name))
+          .cloned();
+        match runtime {
+          Some(record) => {
+            if !record.enabled {
+              return Err(Error::Auth);
+            }
+            let credential = record.credential.unwrap_or_else(|| auth.credential.clone());
+            (auth, credential, record.policy)
+          }
+          None => {
+            let policy = self
+              .binding_li
+              .borrow()
+              .iter()
+              .find(|binding| {
+                binding.tenant_name == tenant_name && binding.role_id == auth.identity.role_id
+              })
+              .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
+            let credential = auth.credential.clone();
+            (auth, credential, policy)
+          }
+        }
+      }
+      Err(err) if !req.role_name.eq_ignore_ascii_case("default") => {
+        let (role_only, explicit_tenant) = match req.role_name.split_once('@') {
+          Some((role, tenant)) if !role.is_empty() && !tenant.is_empty() => (role, Some(tenant)),
+          _ => (req.role_name, None),
+        };
+        let fallback = EngineLoginReq {
+          role_name: "default",
+          tenant_hint: explicit_tenant.or(effective.tenant_hint),
+          ..effective
+        };
+        let mut base_auth = EngineAuthSpi::resolve_auth(plane, &fallback, timeout, abort)
+          .await
+          .map_err(Error::from)?;
+        let runtime = self
+          .user_map
+          .borrow()
+          .get(&(
+            base_auth.identity.tenant_name.clone(),
+            LocalHipStr::from(role_only.to_owned()),
+          ))
+          .cloned()
+          .ok_or(err)?;
+        if !runtime.enabled {
           return Err(Error::Auth);
         }
-        (
-          record.credential.unwrap_or_else(|| auth.credential.clone()),
-          record.policy,
-        )
+        let Some(credential) = runtime.credential else {
+          return Err(Error::Auth);
+        };
+        base_auth.identity.role_name = runtime.name;
+        base_auth.credential = credential.clone();
+        (base_auth, credential, runtime.policy)
       }
-      None => {
-        let policy = self
-          .binding_li
-          .borrow()
-          .iter()
-          .find(|binding| {
-            binding.tenant_name == tenant_name && binding.role_id == auth.identity.role_id
-          })
-          .map_or_else(AclPolicy::default, |binding| binding.policy.clone());
-        (auth.credential.clone(), policy)
-      }
+      Err(err) => return Err(err),
     };
     let host = peer_host.map(canonical_host);
     if !policy.allows_host(host.as_deref()) {

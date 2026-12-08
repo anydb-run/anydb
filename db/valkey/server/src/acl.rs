@@ -27,6 +27,8 @@ pub const ACL_FLAG_CATEGORY: u64 = 1 << 2;
 pub const ACL_FLAG_COMMAND: u64 = 1 << 3;
 /// Clause bit marking a peer-host rule.
 pub const ACL_FLAG_HOST: u64 = 1 << 4;
+/// Clause bit marking a logical database rule.
+pub const ACL_FLAG_DB: u64 = 1 << 5;
 
 /// One key glob rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,7 @@ pub struct AclPolicy {
   key_rule_li: Vec<KeyRule>,
   command_rule_li: Vec<CommandRule>,
   host_rule_li: Vec<HostRule>,
+  db_rule_li: Option<Vec<u64>>,
 }
 
 impl AclPolicy {
@@ -152,6 +155,13 @@ impl AclPolicy {
         self.push_category(category, false);
       }
       return Ok(());
+    }
+    if raw.eq_ignore_ascii_case(b"alldbs") || raw.eq_ignore_ascii_case(b"resetdbs") {
+      self.db_rule_li = None;
+      return Ok(());
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, b"db=") {
+      return self.push_db(rest);
     }
     if let Some(rest) = raw.strip_prefix(b"~!") {
       return self.push_key(rest, false);
@@ -258,31 +268,58 @@ impl AclPolicy {
     if matched { allow } else { !has_allow }
   }
 
+  /// Whether logical database `db_id` is reachable under this policy.
+  #[must_use]
+  pub fn allows_db(&self, db_id: u64) -> bool {
+    match &self.db_rule_li {
+      None => true,
+      Some(db_li) => db_li.binary_search(&db_id).is_ok(),
+    }
+  }
+
+  /// Restricted database list, or `None` when all databases are allowed.
+  #[must_use]
+  pub fn db_li(&self) -> Option<&[u64]> {
+    self.db_rule_li.as_deref()
+  }
+
   /// Whether the policy restricts any dimension.
   #[must_use]
   pub fn is_unrestricted(&self) -> bool {
-    self.key_rule_li.is_empty() && self.command_rule_li.is_empty() && self.host_rule_li.is_empty()
+    self.key_rule_li.is_empty()
+      && self.command_rule_li.is_empty()
+      && self.host_rule_li.is_empty()
+      && self.db_rule_li.is_none()
   }
 
-  /// Renders the `ACL LIST` line of one user.
+  /// Key pattern strings formatted in ACL notation.
   #[must_use]
-  pub fn render(&self, name: &str, enabled: bool) -> String {
-    let mut text = String::from("user ");
-    text.push_str(name);
-    text.push_str(if enabled { " on" } else { " off" });
+  pub(crate) fn key_pattern_li(&self) -> Vec<String> {
     if self.key_rule_li.is_empty() {
-      text.push_str(" ~*");
+      return vec![String::from("~*")];
     }
-    for rule in &self.key_rule_li {
-      text.push(' ');
-      text.push_str(if rule.allow { "~" } else { "~!" });
-      text.push_str(&String::from_utf8_lossy(&rule.glob));
-    }
+    self
+      .key_rule_li
+      .iter()
+      .map(|rule| {
+        let mut pattern = String::from(if rule.allow { "~" } else { "~!" });
+        pattern.push_str(&String::from_utf8_lossy(&rule.glob));
+        pattern
+      })
+      .collect()
+  }
+
+  /// Command and category rules formatted as one space-separated ACL clause string.
+  #[must_use]
+  pub(crate) fn command_rules_str(&self) -> String {
     if self.command_rule_li.is_empty() {
-      text.push_str(" +@all");
+      return String::from("+@all");
     }
-    for rule in &self.command_rule_li {
-      text.push(' ');
+    let mut text = String::new();
+    for (idx, rule) in self.command_rule_li.iter().enumerate() {
+      if idx > 0 {
+        text.push(' ');
+      }
       text.push(if rule.allow { '+' } else { '-' });
       match &rule.target {
         CommandTarget::Category(category) => {
@@ -298,10 +335,29 @@ impl AclPolicy {
         }
       }
     }
+    text
+  }
+
+  /// Renders the `ACL LIST` line of one user.
+  #[must_use]
+  pub fn render(&self, name: &str, enabled: bool) -> String {
+    let mut text = String::from("user ");
+    text.push_str(name);
+    text.push_str(if enabled { " on" } else { " off" });
+    for pattern in self.key_pattern_li() {
+      text.push(' ');
+      text.push_str(&pattern);
+    }
+    text.push(' ');
+    text.push_str(&self.command_rules_str());
     for rule in &self.host_rule_li {
       text.push(' ');
       text.push_str(if rule.allow { "host:" } else { "!host:" });
       text.push_str(rule.pattern.as_str());
+    }
+    if let Some(db_clause) = self.format_db_clause() {
+      text.push(' ');
+      text.push_str(&db_clause);
     }
     text
   }
@@ -315,7 +371,10 @@ impl AclPolicy {
     credential: &AuthCredential,
   ) -> Vec<AclRecord> {
     let mut record_li = Vec::with_capacity(
-      self.key_rule_li.len() + self.command_rule_li.len() + self.host_rule_li.len(),
+      self.key_rule_li.len()
+        + self.command_rule_li.len()
+        + self.host_rule_li.len()
+        + usize::from(self.db_rule_li.is_some()),
     );
     for rule in &self.key_rule_li {
       let mut pattern = String::from(if rule.allow { "~" } else { "~!" });
@@ -370,7 +429,44 @@ impl AclPolicy {
         credential,
       ));
     }
+    if let Some(db_clause) = self.format_db_clause() {
+      record_li.push(acl_record(
+        tenant_id,
+        role_id,
+        db_clause,
+        ACL_FLAG_DB | ACL_FLAG_ALLOW,
+        credential,
+      ));
+    }
     record_li
+  }
+
+  fn format_db_clause(&self) -> Option<String> {
+    let db_li = self.db_rule_li.as_ref()?;
+    let mut out = String::from("db=");
+    for (idx, db) in db_li.iter().enumerate() {
+      if idx > 0 {
+        out.push(',');
+      }
+      out.push_str(&db.to_string());
+    }
+    Some(out)
+  }
+
+  fn push_db(&mut self, raw: &[u8]) -> Result<(), Error> {
+    if raw.is_empty() {
+      return Err(Error::Protocol("empty ACL db pattern"));
+    }
+    let mut parsed_li = Vec::new();
+    for part in raw.split(|byte| *byte == b',') {
+      let db = parse_db_id(part)?;
+      parsed_li.push(db);
+    }
+    let target = self.db_rule_li.get_or_insert_with(Vec::new);
+    target.extend(parsed_li);
+    target.sort_unstable();
+    target.dedup();
+    Ok(())
   }
 
   fn push_key(&mut self, glob: &[u8], allow: bool) -> Result<(), Error> {
@@ -460,4 +556,32 @@ fn acl_record(
 /// Flag bits of an allowing or denying clause.
 const fn flag_allow(allow: bool) -> u64 {
   if allow { ACL_FLAG_ALLOW } else { 0 }
+}
+
+/// Strips a leading ASCII prefix case-insensitively.
+fn strip_ascii_prefix_ignore_case<'a>(raw: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+  let head = raw.get(..prefix.len())?;
+  if head.eq_ignore_ascii_case(prefix) {
+    Some(raw.get(prefix.len()..).unwrap_or(&[]))
+  } else {
+    None
+  }
+}
+
+/// Parses one strict decimal logical database identifier.
+fn parse_db_id(raw: &[u8]) -> Result<u64, Error> {
+  if raw.is_empty() {
+    return Err(Error::Protocol("invalid ACL db pattern"));
+  }
+  let mut value = 0_u64;
+  for byte in raw {
+    if !byte.is_ascii_digit() {
+      return Err(Error::Protocol("invalid ACL db pattern"));
+    }
+    value = value
+      .checked_mul(10)
+      .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
+      .ok_or(Error::Protocol("ACL db id out of range"))?;
+  }
+  Ok(value)
 }

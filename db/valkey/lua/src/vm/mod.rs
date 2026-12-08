@@ -541,14 +541,12 @@ pub(super) fn value_public(raw: &Value) -> LuaValue {
   raw.to_public()
 }
 
-/// Executes one callable value on a fresh thread and returns its first result.
-pub(crate) fn call_once<H: AsyncLuaHostSpi>(
+/// Prepares environment, quota, and entry thread for one `call_once` invocation.
+fn prepare_call_once<H: AsyncLuaHostSpi>(
   vm: &mut LuaVm<H>,
   func: Value,
   arg_li: Vec<Value>,
-  abort: &AbortToken,
-) -> Result<LuaValue> {
-  let timeout = vm.timeout;
+) -> Result<Setup> {
   let global = Table::new_shared();
   let str_meta = install_global(&global);
   seed_global(&global, &vm.global_map);
@@ -556,7 +554,7 @@ pub(crate) fn call_once<H: AsyncLuaHostSpi>(
     Key::Str(Rc::from(b"_G".as_slice())),
     Value::Table(Rc::clone(&global)),
   );
-  let mut quota = Quota {
+  let quota = Quota {
     left: vm.budget,
     tick: 0,
   };
@@ -575,10 +573,21 @@ pub(crate) fn call_once<H: AsyncLuaHostSpi>(
     _ => return Err(Error::Runtime("function callback is not callable")),
   }
   vm.reg_out.clear();
+  Ok((global, str_meta, quota, thread))
+}
+
+/// Executes one callable value on a fresh thread and returns its first result.
+pub(crate) fn call_once<H: AsyncLuaHostSpi>(
+  vm: &mut LuaVm<H>,
+  func: Value,
+  arg_li: Vec<Value>,
+  abort: &AbortToken,
+) -> Result<LuaValue> {
+  let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
   let outcome = {
     let mut ctx = Ctx {
       abort,
-      timeout,
+      timeout: vm.timeout,
       quota: &mut quota,
       host: &mut vm.host,
       global,
@@ -587,7 +596,34 @@ pub(crate) fn call_once<H: AsyncLuaHostSpi>(
       rng: vm.rng,
       reg: &mut vm.reg_out,
     };
+    ctx.check_timeout()?;
     drive_sync(&mut thread, &mut ctx)
+  };
+  finish(outcome, thread)
+}
+
+/// Asynchronously executes one callable value on a fresh thread and returns its first result.
+pub(crate) async fn call_once_async<H: AsyncLuaHostSpi>(
+  vm: &mut LuaVm<H>,
+  func: Value,
+  arg_li: Vec<Value>,
+  abort: &AbortToken,
+) -> Result<LuaValue> {
+  let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
+  let outcome = {
+    let mut ctx = Ctx {
+      abort,
+      timeout: vm.timeout,
+      quota: &mut quota,
+      host: &mut vm.host,
+      global,
+      str_meta,
+      running: None,
+      rng: vm.rng,
+      reg: &mut vm.reg_out,
+    };
+    ctx.check_timeout()?;
+    drive_async(&mut thread, &mut ctx).await
   };
   finish(outcome, thread)
 }

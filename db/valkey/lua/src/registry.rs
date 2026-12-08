@@ -10,7 +10,7 @@ use crate::{
   AsyncLuaHostSpi, Error, LuaProto, LuaTable, LuaValue, LuaVm, Result, compile_source,
   rt::Value,
   sha1,
-  vm::{call_once, value_internal},
+  vm::{call_once, call_once_async, value_internal},
 };
 
 /// Return shape of one library load.
@@ -26,12 +26,13 @@ pub(crate) struct Registration {
   pub callback: Value,
 }
 
+#[derive(Clone)]
 struct ScriptEntry {
   proto: Rc<LuaProto>,
 }
 
 /// SHA-1 addressed `EVAL`/`EVALSHA` script cache.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScriptStore {
   entry: HashMap<[u8; 20], ScriptEntry>,
 }
@@ -107,6 +108,21 @@ impl ScriptStore {
     vm.execute(&proto, abort)
   }
 
+  /// Compiles, caches and asynchronously executes one script.
+  pub async fn eval_async<H: AsyncLuaHostSpi>(
+    &mut self,
+    vm: &mut LuaVm<H>,
+    src: &[u8],
+    keys: &[Vec<u8>],
+    args: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let proto = compile_source(src)?;
+    seed_arg(vm, keys, args);
+    self.insert(src, Rc::clone(&proto));
+    vm.execute_async(&proto, abort).await
+  }
+
   /// Executes one cached script by hex digest.
   pub fn evalsha<H: AsyncLuaHostSpi>(
     &self,
@@ -119,6 +135,20 @@ impl ScriptStore {
     let proto = self.find(digest)?;
     seed_arg(vm, keys, args);
     vm.execute(&proto, abort)
+  }
+
+  /// Asynchronously executes one cached script by hex digest.
+  pub async fn evalsha_async<H: AsyncLuaHostSpi>(
+    &self,
+    vm: &mut LuaVm<H>,
+    digest: &[u8],
+    keys: &[Vec<u8>],
+    args: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let proto = self.find(digest)?;
+    seed_arg(vm, keys, args);
+    vm.execute_async(&proto, abort).await
   }
 }
 
@@ -177,19 +207,21 @@ pub struct FunctionInfo {
   pub flag_li: Vec<Vec<u8>>,
 }
 
+#[derive(Clone)]
 struct FuncEntry {
   name: Vec<u8>,
   flag_li: Vec<Vec<u8>>,
   callback: Value,
 }
 
+#[derive(Clone)]
 struct LibEntry {
   name: Vec<u8>,
   func_li: Vec<FuncEntry>,
 }
 
 /// Library registry backing `FUNCTION` and `FCALL`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FunctionRegistry {
   lib_li: Vec<LibEntry>,
 }
@@ -201,14 +233,27 @@ impl FunctionRegistry {
     Self { lib_li: Vec::new() }
   }
 
-  /// Stores the functions registered by one library load.
-  pub(crate) fn install(&mut self, name: &[u8], reg_li: Vec<Registration>) -> Result<()> {
-    if self.lib_li.iter().any(|lib| lib.name == name) {
+  /// Stores the functions registered by one library load, optionally replacing it.
+  pub(crate) fn install_opt(
+    &mut self,
+    name: &[u8],
+    reg_li: Vec<Registration>,
+    replace: bool,
+  ) -> Result<()> {
+    let existing = self.lib_li.iter().position(|lib| lib.name == name);
+    if existing.is_some() && !replace {
       return Err(Error::Runtime("library already exists"));
     }
     let mut func_li = Vec::with_capacity(reg_li.len());
     for reg in reg_li {
-      if self.find(&reg.name).is_some() {
+      let dup_other = self
+        .lib_li
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| Some(*idx) != existing)
+        .flat_map(|(_, lib)| lib.func_li.iter())
+        .any(|item| item.name == reg.name);
+      if dup_other {
         return Err(Error::Runtime("function already exists"));
       }
       if func_li.iter().any(|item: &FuncEntry| item.name == reg.name) {
@@ -220,10 +265,15 @@ impl FunctionRegistry {
         callback: reg.callback,
       });
     }
-    self.lib_li.push(LibEntry {
+    let entry = LibEntry {
       name: name.to_vec(),
       func_li,
-    });
+    };
+    if let Some(idx) = existing {
+      self.lib_li[idx] = entry;
+    } else {
+      self.lib_li.push(entry);
+    }
     Ok(())
   }
 
@@ -267,17 +317,40 @@ impl FunctionRegistry {
 }
 
 impl<H: AsyncLuaHostSpi> LuaVm<H> {
-  /// Loads one function library and returns its name and registrations.
+  /// Loads one function library and returns its registered count.
   pub fn function_load(
     &mut self,
     registry: &mut FunctionRegistry,
     src: &[u8],
     abort: &AbortToken,
   ) -> Result<usize> {
+    let (_, cnt) = self.load_and_install(registry, src, false, abort)?;
+    Ok(cnt)
+  }
+
+  /// Loads one function library, optionally replacing an existing one, and returns its name.
+  pub fn function_load_opt(
+    &mut self,
+    registry: &mut FunctionRegistry,
+    src: &[u8],
+    replace: bool,
+    abort: &AbortToken,
+  ) -> Result<Vec<u8>> {
+    let (name, _) = self.load_and_install(registry, src, replace, abort)?;
+    Ok(name)
+  }
+
+  fn load_and_install(
+    &mut self,
+    registry: &mut FunctionRegistry,
+    src: &[u8],
+    replace: bool,
+    abort: &AbortToken,
+  ) -> Result<(Vec<u8>, usize)> {
     let (name, reg_li) = self.load_library(src, abort)?;
     let cnt = reg_li.len();
-    registry.install(&name, reg_li)?;
-    Ok(cnt)
+    registry.install_opt(&name, reg_li, replace)?;
+    Ok((name, cnt))
   }
 
   fn load_library(&mut self, src: &[u8], abort: &AbortToken) -> Result<LibraryLoad> {
@@ -287,14 +360,12 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     Ok((name, reg_li))
   }
 
-  /// Runs one registered function.
-  pub fn fcall(
+  fn prepare_fcall(
     &mut self,
     registry: &FunctionRegistry,
     name: &[u8],
     call: FcallArgs<'_>,
-    abort: &AbortToken,
-  ) -> Result<LuaValue> {
+  ) -> Result<(Value, Vec<Value>)> {
     let Some(func) = registry.find(name) else {
       return Err(Error::Runtime("function not found"));
     };
@@ -306,12 +377,31 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
     seed_arg(self, call.keys, call.args);
     let key_value = value_internal(&array_value(call.keys));
     let arg_value = value_internal(&array_value(call.args));
-    call_once(
-      self,
-      func.callback.clone(),
-      vec![key_value, arg_value],
-      abort,
-    )
+    Ok((func.callback.clone(), vec![key_value, arg_value]))
+  }
+
+  /// Runs one registered function synchronously.
+  pub fn fcall(
+    &mut self,
+    registry: &FunctionRegistry,
+    name: &[u8],
+    call: FcallArgs<'_>,
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let (callback, arg_li) = self.prepare_fcall(registry, name, call)?;
+    call_once(self, callback, arg_li, abort)
+  }
+
+  /// Runs one registered function asynchronously.
+  pub async fn fcall_async(
+    &mut self,
+    registry: &FunctionRegistry,
+    name: &[u8],
+    call: FcallArgs<'_>,
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let (callback, arg_li) = self.prepare_fcall(registry, name, call)?;
+    call_once_async(self, callback, arg_li, abort).await
   }
 }
 

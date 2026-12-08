@@ -1,0 +1,215 @@
+//! Storage backend bridge, active session kill tracking and per-tenant Lua state.
+
+use core::cell::RefCell;
+use std::rc::Rc;
+
+use anydb_base::{DatabaseId, TenantId};
+#[cfg(feature = "mock")]
+use anydb_kv::MockTiKvClient;
+use anydb_kv::TiKvClient;
+use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
+use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
+use hio::{
+  select,
+  sync::{AbortSource, AbortToken},
+};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use crate::session::ValkeySession;
+
+/// Live connection identity and kill handle tracked per worker core.
+pub(crate) struct ActiveSession {
+  pub(crate) tenant_name: LocalHipStr<'static>,
+  pub(crate) user: LocalHipStr<'static>,
+  pub(crate) abort: AbortSource,
+}
+
+/// Per-core active session registry used by `CLIENT KILL`.
+#[derive(Default)]
+pub(crate) struct ActiveSessions(RefCell<HashMap<u64, ActiveSession>>);
+
+impl ActiveSessions {
+  /// Creates an empty session registry.
+  pub(crate) fn new() -> Self {
+    Self(RefCell::new(HashMap::new()))
+  }
+
+  /// Registers one active connection's kill handle.
+  pub(crate) fn register(&self, session: &ValkeySession, abort: AbortSource) {
+    let (tenant_name, user) = active_identity(session);
+    self.0.borrow_mut().insert(
+      session.client_id,
+      ActiveSession {
+        tenant_name,
+        user,
+        abort,
+      },
+    );
+  }
+
+  /// Refreshes tracked tenant/user metadata after `AUTH` or `HELLO AUTH`.
+  pub(crate) fn sync(&self, session: &ValkeySession) {
+    if let Some(entry) = self.0.borrow_mut().get_mut(&session.client_id) {
+      let (tenant_name, user) = active_identity(session);
+      entry.tenant_name = tenant_name;
+      entry.user = user;
+    }
+  }
+
+  /// Removes one closed or parked connection from active tracking.
+  pub(crate) fn remove(&self, client_id: u64) {
+    self.0.borrow_mut().remove(&client_id);
+  }
+
+  /// Kills one active connection by wire `client_id`.
+  pub(crate) fn kill_by_id(&self, client_id: u64) -> u64 {
+    if let Some(entry) = self.0.borrow_mut().remove(&client_id) {
+      entry.abort.abort();
+      1
+    } else {
+      0
+    }
+  }
+
+  /// Kills every active connection in `tenant_name` authenticated as `user`.
+  pub(crate) fn kill_by_user(
+    &self,
+    tenant_name: &str,
+    user: &str,
+    skip_client_id: Option<u64>,
+  ) -> u64 {
+    let mut map = self.0.borrow_mut();
+    let mut killed = 0_u64;
+    map.retain(|&id, entry| {
+      if Some(id) != skip_client_id
+        && entry.tenant_name.as_str() == tenant_name
+        && entry.user.as_str() == user
+      {
+        entry.abort.abort();
+        killed = killed.saturating_add(1);
+        false
+      } else {
+        true
+      }
+    });
+    killed
+  }
+}
+
+/// Resolves whenever either listener shutdown or session kill triggers.
+pub(crate) async fn await_either_abort(abort: &AbortToken, kill: &AbortToken) {
+  let _ = select(abort.aborted(), kill.aborted()).await;
+}
+
+fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipStr<'static>) {
+  match &session.identity {
+    Some(id) => (id.tenant_name.clone(), id.role_name.clone()),
+    None => (LocalHipStr::from(""), LocalHipStr::from("")),
+  }
+}
+
+/// Per-tenant Lua function registry and `EVAL` script cache.
+#[derive(Default)]
+pub(crate) struct TenantLuaState {
+  pub(crate) registry: Rc<FunctionRegistry>,
+  pub(crate) scripts: Rc<ScriptStore>,
+}
+
+/// Physical key-value client driving [`ValkeyStore`] commands.
+#[derive(Clone)]
+pub(crate) enum ValkeyDataStore {
+  TiKv(TiKvClient),
+  #[cfg(feature = "mock")]
+  Mock(MockTiKvClient),
+}
+
+/// Open [`ValkeyStore`] bound to a single tenant and logical database.
+pub(crate) enum StoreHandle {
+  TiKv(ValkeyStore<TiKvClient>),
+  #[cfg(feature = "mock")]
+  Mock(ValkeyStore<MockTiKvClient>),
+}
+
+/// Per-core store configuration shared by wire commands and Lua `redis.call`.
+#[derive(Clone)]
+pub(crate) struct ValkeyBackend {
+  store: ValkeyDataStore,
+  keyspace: ValkeyKeyspace,
+  touched_db: RefCell<HashMap<TenantId, HashSet<u64>>>,
+}
+
+impl ValkeyBackend {
+  /// Wraps one live TiKV client and keyspace codec.
+  pub(crate) fn tikv(client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    Self {
+      store: ValkeyDataStore::TiKv(client),
+      keyspace,
+      touched_db: RefCell::new(HashMap::new()),
+    }
+  }
+
+  /// Wraps one mock TiKV cluster client for in-memory integration tests.
+  #[cfg(feature = "mock")]
+  pub(crate) fn mock(client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    Self {
+      store: ValkeyDataStore::Mock(client),
+      keyspace,
+      touched_db: RefCell::new(HashMap::new()),
+    }
+  }
+
+  /// Records a logical database visited by `tenant_id` so `FLUSHALL` reaches it.
+  pub(crate) fn record_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    let mut map = self.touched_db.borrow_mut();
+    map.entry(tenant_id).or_default().insert(db_id.get());
+  }
+
+  /// Sorted list of databases touched by `tenant_id`, always including database `0`.
+  pub(crate) fn db_id_li(&self, tenant_id: TenantId) -> Vec<u64> {
+    let map = self.touched_db.borrow();
+    let mut set = HashSet::new();
+    set.insert(0_u64);
+    if let Some(existing) = map.get(&tenant_id) {
+      for db in existing {
+        set.insert(*db);
+      }
+    }
+    let mut li: Vec<u64> = set.into_iter().collect();
+    li.sort_unstable();
+    li
+  }
+
+  /// Opens a [`ValkeyStore`] scoped to `(tenant_id, db_id)`.
+  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle> {
+    self.record_db(tenant_id, db_id);
+    match &self.store {
+      ValkeyDataStore::TiKv(client) => Ok(StoreHandle::TiKv(ValkeyStore::new(
+        client.clone(),
+        self.keyspace.clone(),
+        tenant_id,
+        db_id,
+      )?)),
+      #[cfg(feature = "mock")]
+      ValkeyDataStore::Mock(client) => Ok(StoreHandle::Mock(ValkeyStore::new(
+        client.clone(),
+        self.keyspace.clone(),
+        tenant_id,
+        db_id,
+      )?)),
+    }
+  }
+}
+
+/// Dispatches an async block uniformly across [`StoreHandle`] variants without `dyn`.
+macro_rules! with_store {
+  ($handle:expr, $store:ident => $body:expr) => {
+    match $handle {
+      crate::backend::StoreHandle::TiKv($store) => $body,
+      #[cfg(feature = "mock")]
+      crate::backend::StoreHandle::Mock($store) => $body,
+    }
+  };
+}
+
+pub(crate) use with_store;

@@ -13,10 +13,15 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+mock = ["anydb_kv/mock", "anydb_store/mock"]
+
 [dependencies]
 anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_kv.workspace = true
+anydb_store = { workspace = true, optional = true }
 anydb_net.workspace = true
 anydb_tenant.workspace = true
 anydb_usage.workspace = true
@@ -36,3 +41,12 @@ hipstr.workspace = true
 ihash.workspace = true
 sha2 = "0.11.3"
 thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_kv = { workspace = true, features = ["mock"] }
+anydb_store = { workspace = true, features = ["mock"] }
+
+[[test]]
+name = "base0_compat_test"
+path = "tests/base0_compat_test.rs"
+required-features = ["mock"]

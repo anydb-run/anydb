@@ -1,10 +1,11 @@
 //! Administration and introspection commands: `ACL`, `CLIENT`, `COMMAND`, `INFO`.
 
-use core::str::from_utf8;
+use core::{fmt::Write, str::from_utf8};
 
+use anydb_base::AuthCredential;
 use anydb_valkey_proto::{
-  CmdArg, CommandArg, InfoArg, SubArg, put_array_len, put_bulk, put_err_msg, put_integer,
-  put_map_len, put_noauth, put_ok,
+  CmdArg, CommandArg, InfoArg, RespFrame, SubArg, encode, put_array_len, put_bulk, put_err_msg,
+  put_integer, put_map_len, put_noauth, put_ok,
 };
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
@@ -39,6 +40,51 @@ impl ValkeyServer {
         let line = record.policy.render(record.name.as_str(), record.enabled);
         put_bulk(out, Some(line.as_bytes()))?;
       }
+    } else if arg.sub.eq_ignore_ascii_case(b"GETUSER") {
+      let Some(name) = arg.arg_li.first() else {
+        put_err_msg(out, b"wrong number of arguments")?;
+        return Ok(SessionControl::Continue);
+      };
+      let Ok(name) = from_utf8(name.as_bytes()) else {
+        put_err_msg(out, b"invalid user name")?;
+        return Ok(SessionControl::Continue);
+      };
+      let Some(record) = self.auth().get_user(tenant_name, name) else {
+        encode(&RespFrame::Null, session.version, out)?;
+        return Ok(SessionControl::Continue);
+      };
+      let mut flag_li = vec![if record.enabled { "on" } else { "off" }];
+      let mut pass_li = Vec::new();
+      match &record.credential {
+        Some(AuthCredential::None) => flag_li.push("nopass"),
+        Some(AuthCredential::ValkeySha256(digest)) => pass_li.push(hex_sha256(digest)),
+        _ => {}
+      }
+      let key_li = record.policy.key_pattern_li();
+      let cmd_rules = record.policy.command_rules_str();
+      put_map_len(out, session.version, Some(6))?;
+      put_str(out, "flags")?;
+      put_array_len(out, Some(flag_li.len()))?;
+      for flag in flag_li {
+        put_bulk(out, Some(flag.as_bytes()))?;
+      }
+      put_str(out, "passwords")?;
+      put_array_len(out, Some(pass_li.len()))?;
+      for pass in pass_li {
+        put_bulk(out, Some(pass.as_bytes()))?;
+      }
+      put_str(out, "commands")?;
+      put_bulk(out, Some(cmd_rules.as_bytes()))?;
+      put_str(out, "keys")?;
+      put_array_len(out, Some(key_li.len()))?;
+      for pattern in key_li {
+        put_bulk(out, Some(pattern.as_bytes()))?;
+      }
+      put_str(out, "channels")?;
+      put_array_len(out, Some(1))?;
+      put_bulk(out, Some(b"&*"))?;
+      put_str(out, "selectors")?;
+      put_array_len(out, Some(0))?;
     } else if arg.sub.eq_ignore_ascii_case(b"CAT") {
       match arg.arg_li.first() {
         Some(category_arg) => {
@@ -133,15 +179,47 @@ impl ValkeyServer {
       let line = client_line(session);
       put_bulk(out, Some(line.as_bytes()))?;
     } else if arg.sub.eq_ignore_ascii_case(b"KILL") {
-      let Some(id) = client_kill_id(arg.arg_li) else {
-        put_err_msg(out, b"syntax error")?;
-        return Ok(SessionControl::Continue);
-      };
-      if id == session.client_id {
-        put_integer(out, 1)?;
-        return Ok(SessionControl::Close);
+      match client_kill_target(arg.arg_li) {
+        Some(KillTarget::Id(id)) => {
+          if id == session.client_id {
+            put_integer(out, 1)?;
+            return Ok(SessionControl::Close);
+          }
+          let killed = self.kill_session_by_id(id);
+          put_integer(out, clamp_i64(killed))?;
+        }
+        Some(KillTarget::User { user, skip_me }) => {
+          let Ok(user_name) = from_utf8(user) else {
+            put_integer(out, 0)?;
+            return Ok(SessionControl::Continue);
+          };
+          let tenant_name = session
+            .identity
+            .as_ref()
+            .map_or("", |identity| identity.tenant_name.as_str());
+          let skip_id = if skip_me {
+            Some(session.client_id)
+          } else {
+            None
+          };
+          let mut killed = self.kill_sessions_by_user(tenant_name, user_name, skip_id);
+          let self_match = !skip_me
+            && session
+              .identity
+              .as_ref()
+              .is_some_and(|identity| identity.role_name.as_str() == user_name);
+          if self_match {
+            killed = killed.saturating_add(1);
+          }
+          put_integer(out, clamp_i64(killed))?;
+          if self_match {
+            return Ok(SessionControl::Close);
+          }
+        }
+        None => {
+          put_err_msg(out, b"syntax error")?;
+        }
       }
-      put_integer(out, 0)?;
     } else {
       put_err_msg(out, b"unknown CLIENT subcommand")?;
     }
@@ -272,13 +350,57 @@ fn client_line(session: &ValkeySession) -> String {
   )
 }
 
-/// Parses the identifier of one `CLIENT KILL` invocation.
-fn client_kill_id(arg_li: &[CmdArg<'_>]) -> Option<u64> {
-  match arg_li {
-    [id] => parse_u64(id.as_bytes()),
-    [filter, id] if filter.as_bytes().eq_ignore_ascii_case(b"ID") => parse_u64(id.as_bytes()),
-    _ => None,
+enum KillTarget<'a> {
+  Id(u64),
+  User { user: &'a [u8], skip_me: bool },
+}
+
+/// Parses `CLIENT KILL` arguments (`<id>`, `ID <id>`, or `USER <user> [SKIPME yes|no]`).
+fn client_kill_target<'a>(arg_li: &'a [CmdArg<'a>]) -> Option<KillTarget<'a>> {
+  if let [id] = arg_li {
+    return parse_u64(id.as_bytes()).map(KillTarget::Id);
   }
+  let mut id_target = None;
+  let mut user_target = None;
+  let mut skip_me = true;
+  let mut idx = 0_usize;
+  if !arg_li.len().is_multiple_of(2) || arg_li.is_empty() {
+    return None;
+  }
+  while idx < arg_li.len() {
+    let key = arg_li[idx].as_bytes();
+    let val = arg_li[idx + 1].as_bytes();
+    if key.eq_ignore_ascii_case(b"ID") {
+      id_target = Some(parse_u64(val)?);
+    } else if key.eq_ignore_ascii_case(b"USER") {
+      user_target = Some(val);
+    } else if key.eq_ignore_ascii_case(b"SKIPME") {
+      if val.eq_ignore_ascii_case(b"NO") {
+        skip_me = false;
+      } else if val.eq_ignore_ascii_case(b"YES") {
+        skip_me = true;
+      } else {
+        return None;
+      }
+    } else {
+      return None;
+    }
+    idx += 2;
+  }
+  if let Some(id) = id_target {
+    Some(KillTarget::Id(id))
+  } else {
+    user_target.map(|user| KillTarget::User { user, skip_me })
+  }
+}
+
+/// Formats one 32-byte SHA-256 digest as lowercase hex.
+fn hex_sha256(digest: &[u8; 32]) -> String {
+  let mut hex = String::with_capacity(64);
+  for byte in digest {
+    let _ = write!(hex, "{byte:02x}");
+  }
+  hex
 }
 
 /// Parses a strict decimal `u64`.

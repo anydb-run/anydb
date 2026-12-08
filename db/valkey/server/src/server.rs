@@ -9,18 +9,24 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AuthCredential, DatabaseId, EngineKind, Error as BaseError, TimeoutBudget};
+use anydb_base::{
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, TenantId, TimeoutBudget,
+};
 use anydb_engine_spi::{
   ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq,
   IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
+#[cfg(feature = "mock")]
+use anydb_kv::MockTiKvClient;
+use anydb_kv::TiKvClient;
 use anydb_net::{CoreCfg, CoreHook, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, RespVersion, put_pong};
+use anydb_valkey_store::ValkeyKeyspace;
 use getrandom::fill as fill_random;
 use hio::{
   Either, select,
-  sync::{AbortToken, Notify},
+  sync::{AbortSource, AbortToken, Notify},
   time::timeout,
 };
 use hio_buf::LocalBufMut;
@@ -29,6 +35,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   auth::ValkeyAuth,
+  backend::{ActiveSessions, TenantLuaState, ValkeyBackend, await_either_abort},
   command::SessionControl,
   error::{Error, Result},
   pubsub_hub::{PubSubHub, PubSubInbox},
@@ -161,6 +168,12 @@ pub struct ValkeyServer {
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   /// Per-tenant inbound replication links.
   pub(crate) repl: RefCell<ReplPlane>,
+  /// Live sessions indexed by `client_id` for `CLIENT KILL`.
+  active: ActiveSessions,
+  /// Optional key-value backend serving store commands and Lua `redis.call`.
+  pub(crate) backend: Option<ValkeyBackend>,
+  /// Per-tenant Lua function registries and script caches.
+  pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Next wire connection identifier.
@@ -214,9 +227,27 @@ impl ValkeyServer {
       mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
+      active: ActiveSessions::new(),
+      backend: None,
+      lua: Rc::new(RefCell::new(HashMap::new())),
       node_id: 0,
       conn_id: Cell::new(0),
     }
+  }
+
+  /// Attaches a live TiKV client so store and Lua commands run against storage.
+  #[must_use]
+  pub fn with_tikv(mut self, client: TiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    self.backend = Some(ValkeyBackend::tikv(client, keyspace));
+    self
+  }
+
+  /// Attaches an in-memory mock TiKV client for local and integration tests.
+  #[cfg(feature = "mock")]
+  #[must_use]
+  pub fn with_mock_store(mut self, client: MockTiKvClient, keyspace: ValkeyKeyspace) -> Self {
+    self.backend = Some(ValkeyBackend::mock(client, keyspace));
+    self
   }
 
   /// Dialect this listener advertises in `HELLO`.
@@ -276,6 +307,21 @@ impl ValkeyServer {
   #[must_use]
   pub(crate) fn default_tenant(&self) -> Option<&str> {
     self.default_tenant.as_ref().map(LocalHipStr::as_str)
+  }
+
+  /// Kills one active connection by wire `client_id`.
+  pub(crate) fn kill_session_by_id(&self, client_id: u64) -> u64 {
+    self.active.kill_by_id(client_id)
+  }
+
+  /// Kills every active connection in `tenant_name` authenticated as `user`.
+  pub(crate) fn kill_sessions_by_user(
+    &self,
+    tenant_name: &str,
+    user: &str,
+    skip_client_id: Option<u64>,
+  ) -> u64 {
+    self.active.kill_by_user(tenant_name, user, skip_client_id)
   }
 
   /// Allocates the next wire connection identifier.
@@ -395,6 +441,7 @@ impl ValkeyServer {
 
   /// Releases the reserved slot of one closed connection.
   async fn close_conn(&self, mut conn: ValkeyConn) {
+    self.active.remove(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.lease.take() {
       let _ = self.auth.release_conn_lease(lease).await;
@@ -415,6 +462,7 @@ impl ValkeyServer {
 
   /// Parks one connection at a clean boundary.
   fn park_conn(&self, mut conn: ValkeyConn, abort: AbortToken) -> RunOutcome<ValkeyIdle> {
+    self.active.remove(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.session.lease.take() {
       if conn.id != 0 {
@@ -511,9 +559,12 @@ impl ProtocolServerSpi for ValkeyServer {
     idle_park_delay: Duration,
   ) -> RunOutcome<Self::Idle> {
     let mut conn = conn;
+    let kill_src = AbortSource::new();
+    let kill_tok = kill_src.token();
+    self.active.register(&conn.session, kill_src);
     let mut handled = false;
     loop {
-      if abort.is_aborted() {
+      if abort.is_aborted() || kill_tok.is_aborted() {
         self.close_conn(conn).await;
         return RunOutcome::Closed;
       }
@@ -532,7 +583,12 @@ impl ProtocolServerSpi for ValkeyServer {
         match timeout(idle_park_delay, conn.wire.read_command()).await {
           Ok(result) => result,
           Err(_) if conn.wire.is_clean_idle() => return self.park_conn(conn, abort),
-          Err(_) => match select(abort.aborted(), conn.wire.read_command()).await {
+          Err(_) => match select(
+            await_either_abort(&abort, &kill_tok),
+            conn.wire.read_command(),
+          )
+          .await
+          {
             Either::Left(()) => {
               self.close_conn(conn).await;
               return RunOutcome::Closed;
@@ -545,7 +601,12 @@ impl ProtocolServerSpi for ValkeyServer {
         // targets it has to interrupt the read instead of waiting for the next
         // command, otherwise the push would sit in the outbox forever.
         let wake = self.await_push(&conn.session);
-        match select(abort.aborted(), select(conn.wire.read_command(), wake)).await {
+        match select(
+          await_either_abort(&abort, &kill_tok),
+          select(conn.wire.read_command(), wake),
+        )
+        .await
+        {
           Either::Left(()) => {
             self.close_conn(conn).await;
             return RunOutcome::Closed;
@@ -554,7 +615,12 @@ impl ProtocolServerSpi for ValkeyServer {
           Either::Right(Either::Right(())) => continue,
         }
       } else {
-        match select(abort.aborted(), conn.wire.read_command()).await {
+        match select(
+          await_either_abort(&abort, &kill_tok),
+          conn.wire.read_command(),
+        )
+        .await
+        {
           Either::Left(()) => {
             self.close_conn(conn).await;
             return RunOutcome::Closed;
@@ -582,6 +648,7 @@ impl ProtocolServerSpi for ValkeyServer {
           return RunOutcome::Closed;
         }
       };
+      self.active.sync(&conn.session);
       if let Some(lease) = conn.session.lease.take() {
         if conn.id != 0 {
           self.guard.borrow_mut().insert(conn.id, lease);
