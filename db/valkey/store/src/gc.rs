@@ -8,7 +8,9 @@
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{
+  KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
+};
 
 use crate::{
   Error, Result, ValkeyStore,
@@ -19,9 +21,17 @@ use crate::{
 pub const GC_RANGE_SCAN_LIMIT: usize = 128;
 /// Largest number of delete mutations committed in one GC transaction.
 pub const GC_DELETE_BATCH: usize = 64;
+/// Grace window before a queued version may be swept.
+///
+/// This mirrors Kvrocks' subkey-filter safety window: a writer that started
+/// just before the drop may still be adding rows to the discarded version, so
+/// reclaiming it immediately could delete a row the writer is about to commit.
+pub const GC_GRACE_MS: u64 = 3_000;
+/// Fixed-width prefix of one encoded [`GcTask`].
+const GC_TASK_HEAD_LEN: usize = 32;
 
 /// One discarded container version waiting for background cleanup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcTask {
   /// Owning tenant.
   pub tenant_id: TenantId,
@@ -29,17 +39,23 @@ pub struct GcTask {
   pub db_id: DatabaseId,
   /// Discarded version.
   pub version: u64,
+  /// PD TSO physical milliseconds when the version was enqueued.
+  pub enqueued_ts: u64,
+  /// Last swept row, used to avoid rescanning tombstones of a large version.
+  pub cursor: Vec<u8>,
 }
 
 impl GcTask {
-  /// Builds one GC task.
+  /// Builds one GC task with an empty sweep cursor.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Self {
+  pub fn new(tenant_id: TenantId, db_id: DatabaseId, version: u64, enqueued_ts: u64) -> Self {
     Self {
       tenant_id,
       db_id,
       version,
+      enqueued_ts,
+      cursor: Vec::new(),
     }
   }
 
@@ -49,32 +65,51 @@ impl GcTask {
     gc_key(self.tenant_id, self.db_id, self.version)
   }
 
-  /// Encodes the task as its 24-byte queue value.
+  /// Encodes the task as its queue value.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
+    let mut out = Vec::with_capacity(GC_TASK_HEAD_LEN + self.cursor.len());
     out.extend_from_slice(&self.tenant_id.get().to_be_bytes());
     out.extend_from_slice(&self.db_id.get().to_be_bytes());
     out.extend_from_slice(&self.version.to_be_bytes());
+    out.extend_from_slice(&self.enqueued_ts.to_be_bytes());
+    out.extend_from_slice(&self.cursor);
     out
   }
 
   /// Decodes a queue value produced by [`Self::encode`].
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != 24 {
+    if raw.len() < GC_TASK_HEAD_LEN {
       return Err(Error::CorruptMeta);
     }
     Ok(Self {
       tenant_id: TenantId::new(read_u64(raw, 0)?),
       db_id: DatabaseId::new(read_u64(raw, 8)?),
       version: read_u64(raw, 16)?,
+      enqueued_ts: read_u64(raw, 24)?,
+      cursor: raw
+        .get(GC_TASK_HEAD_LEN..)
+        .ok_or(Error::CorruptMeta)?
+        .to_vec(),
     })
   }
 
-  /// Decodes the task carried by one queue key.
+  /// Decodes the task identity carried by one queue key.
+  ///
+  /// The key holds only `(tenant, database, version)`; the grace timestamp and
+  /// sweep cursor live in the queue value.
   pub fn from_key(key: &[u8]) -> Result<Self> {
     let raw = key.strip_prefix(SYS_VALKEY_GC).ok_or(Error::Namespace)?;
-    Self::decode(raw)
+    if raw.len() != 24 {
+      return Err(Error::Namespace);
+    }
+    Ok(Self {
+      tenant_id: TenantId::new(read_u64(raw, 0)?),
+      db_id: DatabaseId::new(read_u64(raw, 8)?),
+      version: read_u64(raw, 16)?,
+      enqueued_ts: 0,
+      cursor: Vec::new(),
+    })
   }
 }
 
@@ -100,15 +135,34 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let task_li = self.scan_gc(limit).await?;
     let mut drain = GcDrain::default();
     for (queue_key, value) in task_li {
-      let task = GcTask::from_key(&queue_key)?;
-      if task.tenant_id != self.tenant_id || task.db_id != self.db_id {
+      let key_task = GcTask::from_key(&queue_key)?;
+      if key_task.tenant_id != self.tenant_id || key_task.db_id != self.db_id {
         continue;
       }
-      if GcTask::decode(&value)? != task {
+      let mut task = GcTask::decode(&value)?;
+      if task.tenant_id != key_task.tenant_id
+        || task.db_id != key_task.db_id
+        || task.version != key_task.version
+      {
         return Err(Error::CorruptMeta);
       }
-      let (begin, end) = self.version_range(task.version)?;
+      let (version_begin, end) = self.version_range(task.version)?;
       let view = self.snapshot_view().await?;
+      // A deterministic test clock does not share the TSO base, so the grace
+      // window only applies to production traffic.
+      let grace = if self.clock_overridden() {
+        0
+      } else {
+        GC_GRACE_MS
+      };
+      if view.now_ms().saturating_sub(task.enqueued_ts) < grace {
+        continue;
+      }
+      let begin = if task.cursor.is_empty() {
+        version_begin.clone()
+      } else {
+        task.cursor.clone()
+      };
       let pair_li = self
         .view_scan(&view, &begin, &end, GC_RANGE_SCAN_LIMIT as u32)
         .await?;
@@ -119,9 +173,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let finished = pair_li.len() < GC_RANGE_SCAN_LIMIT;
       let key_cnt = pair_li.len();
-      // A Valkey version range starts with `v`, so the SQL-only
-      // `destroy_range` guard can never accept it. The sweep therefore deletes
-      // bounded batches through the transaction kernel.
+      drain.key_cnt += key_cnt;
+      if finished {
+        // The whole version interval fits one scan window, so one O(1) range
+        // destroy reclaims it instead of one tombstone per row.
+        unsafe_destroy_range(
+          &self.backend,
+          &version_begin,
+          &end,
+          MIN_PHYSICAL_TABLE_ID,
+          TimeoutBudget::empty(),
+          Instant::now(),
+        )
+        .await?;
+        self.delete_task(&queue_key).await?;
+        drain.task_cnt += 1;
+        continue;
+      }
       for chunk in pair_li.chunks(GC_DELETE_BATCH) {
         let mutation_li: Vec<MutationEntry> = chunk
           .iter()
@@ -129,10 +197,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .collect();
         self.commit(mutation_li).await?;
       }
-      drain.key_cnt += key_cnt;
-      if finished {
-        self.delete_task(&queue_key).await?;
-        drain.task_cnt += 1;
+      // Persist the cursor past the last swept row so the next round resumes
+      // instead of rescanning this version's tombstones.
+      if let Some((last_key, _)) = pair_li.last() {
+        task.cursor = last_key.clone();
+        task.cursor.push(0);
+        let task_key = task.key();
+        self
+          .commit(vec![MutationEntry::put(&task_key, &task.encode())])
+          .await?;
       }
     }
     Ok(drain)

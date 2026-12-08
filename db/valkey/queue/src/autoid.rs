@@ -89,7 +89,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         seq_key,
         AutoIdKind::Sequence,
         u64::try_from(group_cnt).map_err(|_| Error::BadCount)?,
-        self.now_ms(),
+        self.now_ms(ctx.view),
       )
       .await?;
     let start = *range.start();

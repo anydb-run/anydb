@@ -115,7 +115,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       _ => None,
     };
     let exists = old_meta.is_some();
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let deadline = match cfg.expire {
       Some(expire) => Some(expire.deadline(now)?),
       None => None,

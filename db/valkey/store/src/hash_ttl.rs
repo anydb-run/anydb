@@ -19,6 +19,17 @@ use crate::{
   store::View,
 };
 
+/// Relative or absolute field deadline request.
+#[derive(Debug, Clone, Copy)]
+struct ExpireSpec {
+  /// Raw command amount.
+  amount: i64,
+  /// Milliseconds per command unit.
+  unit_ms: u64,
+  /// Whether `amount` is relative to the view clock.
+  relative: bool,
+}
+
 /// TTL read shape selected by the four read commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashTtlKind {
@@ -41,10 +52,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     seconds: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
-    let now = self.now_ms();
-    let deadline = expire_relative(seconds, 1_000, now)?;
     self
-      .hash_expire_apply(key, field_li, deadline, cond, now)
+      .hash_expire_apply(
+        key,
+        field_li,
+        ExpireSpec {
+          amount: seconds,
+          unit_ms: 1_000,
+          relative: true,
+        },
+        cond,
+      )
       .await
   }
 
@@ -56,10 +74,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     millis: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
-    let now = self.now_ms();
-    let deadline = expire_relative(millis, 1, now)?;
     self
-      .hash_expire_apply(key, field_li, deadline, cond, now)
+      .hash_expire_apply(
+        key,
+        field_li,
+        ExpireSpec {
+          amount: millis,
+          unit_ms: 1,
+          relative: true,
+        },
+        cond,
+      )
       .await
   }
 
@@ -71,10 +96,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     seconds: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
-    let now = self.now_ms();
-    let deadline = expire_absolute(seconds, 1_000)?;
     self
-      .hash_expire_apply(key, field_li, deadline, cond, now)
+      .hash_expire_apply(
+        key,
+        field_li,
+        ExpireSpec {
+          amount: seconds,
+          unit_ms: 1_000,
+          relative: false,
+        },
+        cond,
+      )
       .await
   }
 
@@ -86,10 +118,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     millis: i64,
     cond: FieldExpireCond,
   ) -> Result<Vec<i64>> {
-    let now = self.now_ms();
-    let deadline = expire_absolute(millis, 1)?;
     self
-      .hash_expire_apply(key, field_li, deadline, cond, now)
+      .hash_expire_apply(
+        key,
+        field_li,
+        ExpireSpec {
+          amount: millis,
+          unit_ms: 1,
+          relative: false,
+        },
+        cond,
+      )
       .await
   }
 
@@ -128,7 +167,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(vec![-2; field_li.len()]);
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
+    if meta.owns_external_rows() {
+      self.share_meta(key, &mut mutation_li);
+    }
     let ctx = HashViewCtx {
       view: &view,
       key,
@@ -152,17 +194,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     key: &[u8],
     field_li: &[Vec<u8>],
-    deadline: u64,
+    spec: ExpireSpec,
     cond: FieldExpireCond,
-    now: u64,
   ) -> Result<Vec<i64>> {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
+    let now = self.now_ms(&view);
+    let deadline = if spec.relative {
+      expire_relative(spec.amount, spec.unit_ms, now)?
+    } else {
+      expire_absolute(spec.amount, spec.unit_ms)?
+    };
     let mut mutation_li = Vec::new();
     let Some(meta) = self.hash_load_view(&view, key, &mut mutation_li).await? else {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(vec![-2; field_li.len()]);
     };
+    if meta.owns_external_rows() {
+      self.share_meta(key, &mut mutation_li);
+    }
     let ctx = HashViewCtx {
       view: &view,
       key,
@@ -328,7 +378,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(vec![-2; field_li.len()]);
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let ctx = HashViewCtx {
       view: &view,
       key,

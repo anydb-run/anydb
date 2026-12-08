@@ -43,7 +43,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       let version = self.next_version(None).await?;
       let mut fresh = self.stream_new_meta(version);
-      let id = resolve_add_id(id, StreamState::new().last_id, self.now_ms())?;
+      let id = resolve_add_id(id, StreamState::new().last_id, self.now_ms(&view))?;
       let added = append_entry(self, &mut ctx, &mut fresh, id, field_li, cfg).await?;
       finish_add(self, &mut fresh, id)?;
       self.push_meta(key, &fresh, ctx.mutation_li)?;
@@ -54,7 +54,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(Some(id));
     };
     let state = self.stream_state(&meta)?;
-    let id = resolve_add_id(id, state.last_id, self.now_ms())?;
+    let id = resolve_add_id(id, state.last_id, self.now_ms(&view))?;
     let added = append_entry(self, &mut ctx, &mut meta, id, field_li, cfg).await?;
     finish_add(self, &mut meta, id)?;
     self.push_meta(key, &meta, ctx.mutation_li)?;
@@ -261,8 +261,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(Error::NoGroup);
     }
     let consumer_li = self.consumer_scan(&mut ctx, meta.version, group).await?;
+    let now = self.now_ms(ctx.view);
     self.finish_txn(txn, mutation_li).await?;
-    let now = self.now_ms();
     Ok(
       consumer_li
         .into_iter()

@@ -5,6 +5,9 @@ use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_cdc::{PipelineCfg, WatchKind};
 use anydb_net::CoreCfg;
 use anydb_valkey_store::{INLINE_MAX_BYTES, SubTag, ValkeyKeyspace, sub_key};
+pub(crate) use anydb_valkey_store::{
+  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, LIST_LEN_MODE_SHARDED,
+};
 
 use crate::{Error, Result};
 
@@ -16,15 +19,6 @@ pub const DEFAULT_MAX_ITEM_CNT: usize = 1 << 20;
 
 /// Default append count after which a hot queue is promoted to AutoID mode.
 pub const DEFAULT_AUTOID_PROMOTE_APPEND_CNT: u64 = 1_024;
-
-/// Encoding tag of a list stored inline in its metadata row.
-pub(crate) const LIST_ENC_INLINE: u8 = 0;
-/// Encoding tag of a list stored in versioned chunk rows.
-pub(crate) const LIST_ENC_CHUNKED: u8 = 1;
-/// Encoding tag of a list served by the lock-free AutoID append path.
-pub(crate) const LIST_ENC_AUTOID: u8 = 2;
-/// Length mode of a list whose length lives in the 64 counter shards.
-pub(crate) const LIST_LEN_MODE_SHARDED: u8 = 1;
 
 /// Runtime tunables of the queue subsystem on one worker core.
 #[derive(Debug, Clone)]

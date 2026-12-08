@@ -19,7 +19,7 @@ use ihash::HashMap;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, KeyValue, counter_shard_of,
+    CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, KeyValue, counter_shard_of,
     counter_slot_key, hash_data_end, hash_data_start, hash_field_key, hash_index_key,
     hash_index_start,
   },
@@ -134,15 +134,16 @@ pub(crate) fn hash_inline_encoded_len(field_li: &[HashField]) -> usize {
 /// Whether one hash still fits inline.
 ///
 /// Both the item cap and the serialized `ext_header` byte cap must hold, so a
-/// metadata row never carries a payload larger than [`INLINE_MAX_BYTES`].
+/// metadata row never carries a payload larger than [`CONTAINER_INLINE_MAX_BYTES`].
 pub(crate) fn hash_inline_fits(field_li: &[HashField]) -> bool {
-  field_li.len() <= INLINE_MAX_ITEMS && hash_inline_encoded_len(field_li) <= INLINE_MAX_BYTES
+  field_li.len() <= INLINE_MAX_ITEMS
+    && hash_inline_encoded_len(field_li) <= CONTAINER_INLINE_MAX_BYTES
 }
 
 /// Encodes the inline field sequence carried inside `ext_header`.
 ///
 /// Only called once [`hash_inline_fits`] returned `true`, so every length is at
-/// most [`INLINE_MAX_BYTES`] and fits a `u16`.
+/// most [`CONTAINER_INLINE_MAX_BYTES`] and fits a `u16`.
 pub(crate) fn hash_inline_encode(field_li: &[HashField]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(field_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(2 + field_li.len() * 8);

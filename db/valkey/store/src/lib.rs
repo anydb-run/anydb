@@ -57,7 +57,7 @@ pub use bitmap::{
   BITMAP_CHUNK_BYTES, BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp,
   BitOverflow, BitUnit, bitmap_chunk_key,
 };
-pub use container::{ScanCfg, ScanCursor, ScanPage};
+pub use container::{ExpireCond, ScanCfg, ScanCursor, ScanPage};
 pub use error::{Error, Result};
 pub use gc::{GC_DELETE_BATCH, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask};
 pub use geo::{
@@ -71,10 +71,11 @@ pub use hash_scan::{
 pub use hll::{HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HLL_SPARSE_MAX_BYTES};
 pub use json::{JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JsonBlobStore, JsonEdit};
 pub use key::{
-  ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, JSON_TYPE_NAME, KEY_HASH_LEN,
-  KeyValue, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SubTag,
-  ValkeyType, chunk_key, counter_shard_key, counter_shard_of, counter_slot_key, db_end, db_prefix,
-  gc_key, gc_queue_end, gc_queue_prefix, hash_data_end, hash_data_start, hash_field_key,
+  ByteRange, CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS,
+  JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue, LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE,
+  LIST_LEN_MODE_SHARDED, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+  SubTag, ValkeyType, chunk_key, counter_shard_key, counter_shard_of, counter_slot_key, db_end,
+  db_prefix, gc_key, gc_queue_end, gc_queue_prefix, hash_data_end, hash_data_start, hash_field_key,
   hash_index_key, hash_index_start, key_hash8, meta_db_end, meta_db_prefix, meta_key, set_data_end,
   set_data_key, set_data_start, set_index_end, set_index_key, set_index_seek_key, set_index_start,
   sub_key, version_end, version_start,

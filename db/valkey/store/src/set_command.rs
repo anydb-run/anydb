@@ -24,6 +24,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.set_load_view(&view, key, &mut mutation_li).await?;
+    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+      self.share_meta(key, &mut mutation_li);
+    }
     let added = self
       .set_add_member_li(&view, key, meta.as_ref(), &member_li, &mut mutation_li)
       .await?;
@@ -41,6 +44,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
+    if meta.owns_external_rows() {
+      self.share_meta(key, &mut mutation_li);
+    }
     let removed = self
       .set_remove_member_li(&view, key, &meta, &member_li, &mut mutation_li)
       .await?;

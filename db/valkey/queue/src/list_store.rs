@@ -167,6 +167,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
           .and_then(|off| chunk.item_li.get_mut(off))
           .ok_or(Error::CorruptList)?;
         *slot = value.to_vec();
+        self.share_meta(key, ctx.mutation_li);
         self.list_write_chunk(ctx, meta.version, seq, &chunk)
       }
       LIST_ENC_AUTOID => {

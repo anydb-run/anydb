@@ -7,7 +7,7 @@ use core::{
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::{MockCluster, MockTiKvClient};
-use anydb_valkey_store::{Error, KeyValue, SetCfg, ValkeyKeyspace, ValkeyStore};
+use anydb_valkey_store::{Error, INLINE_MAX_BYTES, KeyValue, SetCfg, ValkeyKeyspace, ValkeyStore};
 
 thread_local! {
   static NOW_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
@@ -90,7 +90,7 @@ impl DstKind {
         block_on(store.set(key, b"value", SetCfg::default())).unwrap();
       }
       Self::StrExt => {
-        let value = vec![b'x'; 300];
+        let value = vec![b'x'; INLINE_MAX_BYTES + 1];
         block_on(store.set(key, &value, SetCfg::default())).unwrap();
       }
       Self::HashInline => {

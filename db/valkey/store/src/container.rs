@@ -7,12 +7,12 @@
 //! or skip a key.
 
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
-use ihash::HashSet;
+use ihash::{HashSet, hash64};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
   glob::glob_match,
-  key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix},
+  key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix, version_end, version_start},
   store::{View, is_expired},
 };
 
@@ -76,6 +76,40 @@ impl ScanCfg {
       SCAN_DEFAULT_COUNT
     } else {
       self.count.min(SCAN_MAX_COUNT)
+    }
+  }
+}
+
+/// Condition guarding one `EXPIRE` write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpireCond {
+  /// Always apply.
+  #[default]
+  Always,
+  /// Only apply when the key has no TTL.
+  Nx,
+  /// Only apply when the key already has a TTL.
+  Xx,
+  /// Only apply when the new deadline is later than the current one.
+  Gt,
+  /// Only apply when the new deadline is earlier than the current one.
+  Lt,
+}
+
+impl ExpireCond {
+  /// Whether the condition accepts `deadline` against the current deadline.
+  ///
+  /// A zero current deadline means the container is persistent, i.e. its TTL
+  /// is infinite: `GT` then rejects and `LT` accepts.
+  #[inline]
+  #[must_use]
+  pub const fn accepts(self, current: u64, deadline: u64) -> bool {
+    match self {
+      Self::Always => true,
+      Self::Nx => current == 0,
+      Self::Xx => current != 0,
+      Self::Gt => current != 0 && deadline > current,
+      Self::Lt => current == 0 || deadline < current,
     }
   }
 }
@@ -180,7 +214,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let pttl = if meta.expire_at_ms == 0 {
       -1
     } else {
-      let remaining = meta.expire_at_ms.saturating_sub(self.now_ms());
+      let remaining = meta.expire_at_ms.saturating_sub(self.now_ms(&view));
       i64::try_from(remaining).unwrap_or(i64::MAX)
     };
     let _ = self.purge_expired(&expired_li).await;
@@ -249,7 +283,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       key
     };
     let end = meta_db_end(self.tenant_id, self.db_id);
-    let now = self.now_ms();
     let work_budget = count.saturating_mul(SCAN_WORK_FACTOR);
     let mut scanned = 0_usize;
     let mut key_li = Vec::with_capacity(count);
@@ -260,6 +293,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let need = u32::try_from(need).unwrap_or(u32::MAX);
       let txn = self.begin_txn().await?;
       let view = View::Txn(&txn);
+      let now = self.now_ms(&view);
       let pair_li = self.view_scan(&view, &begin, &end, need).await?;
       if pair_li.is_empty() {
         exhausted = true;
@@ -325,7 +359,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .map_err(|_| Error::Overflow)?
       .checked_mul(unit_ms)
       .ok_or(Error::Overflow)?;
-    let deadline = self.now_ms().checked_add(delta).ok_or(Error::Overflow)?;
+    let deadline = self
+      .now_ms(&view)
+      .checked_add(delta)
+      .ok_or(Error::Overflow)?;
     self
       .store_expire(txn, mutation_li, key, meta, deadline)
       .await
@@ -352,7 +389,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .map_err(|_| Error::Overflow)?
       .checked_mul(unit_ms)
       .ok_or(Error::Overflow)?;
-    if deadline <= self.now_ms() {
+    if deadline <= self.now_ms(&view) {
       self.push_drop(key, &meta, &mut mutation_li)?;
       self.finish_txn(txn, mutation_li).await?;
       return Ok(true);
@@ -385,5 +422,269 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.push_meta(key, &meta, &mut mutation_li)?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(true)
+  }
+
+  /// `EXPIRE` with a NX/XX/GT/LT condition.
+  pub async fn expire_cond(&self, key: &[u8], seconds: i64, cond: ExpireCond) -> Result<bool> {
+    self.expire_ms_cond(key, seconds, 1_000, cond).await
+  }
+
+  /// `PEXPIRE` with a NX/XX/GT/LT condition.
+  pub async fn pexpire_cond(&self, key: &[u8], millis: i64, cond: ExpireCond) -> Result<bool> {
+    self.expire_ms_cond(key, millis, 1, cond).await
+  }
+
+  /// `EXPIRETIME`: absolute Unix-seconds deadline, `-1` or `-2`.
+  pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
+    self.abs_expire_time(key, 1_000).await
+  }
+
+  /// `PEXPIRETIME`: absolute Unix-millisecond deadline, `-1` or `-2`.
+  pub async fn pexpire_time(&self, key: &[u8]) -> Result<i64> {
+    self.abs_expire_time(key, 1).await
+  }
+
+  /// `DBSIZE`: number of live containers.
+  pub async fn db_size(&self) -> Result<u64> {
+    let cfg = ScanCfg {
+      pattern: None,
+      count: SCAN_MAX_COUNT,
+    };
+    let mut cursor = ScanCursor::start();
+    let mut cnt = 0_u64;
+    loop {
+      let page = self.scan(&cursor, &cfg).await?;
+      cnt = cnt.saturating_add(u64::try_from(page.key_li.len()).unwrap_or(u64::MAX));
+      cursor = page.cursor;
+      if cursor.is_start() {
+        break;
+      }
+    }
+    Ok(cnt)
+  }
+
+  /// `KEYS`: every live key matching one glob.
+  pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let cfg = ScanCfg {
+      pattern: Some(pattern.to_vec()),
+      count: SCAN_MAX_COUNT,
+    };
+    let mut cursor = ScanCursor::start();
+    let mut out = Vec::new();
+    loop {
+      let page = self.scan(&cursor, &cfg).await?;
+      out.extend(page.key_li);
+      cursor = page.cursor;
+      if cursor.is_start() {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
+  /// `RANDOMKEY`: one live key sampled from a random physical cursor.
+  pub async fn random_key(&self) -> Result<Option<Vec<u8>>> {
+    let view = self.snapshot_view().await?;
+    let ts = view.start_ts();
+    let cfg = ScanCfg {
+      pattern: None,
+      count: 1,
+    };
+    let salt = hash64(&ts.to_be_bytes());
+    let cursor = ScanCursor {
+      hash8: salt.to_be_bytes(),
+      key: Vec::new(),
+    };
+    if let Some(key) = self.scan(&cursor, &cfg).await?.key_li.into_iter().next() {
+      return Ok(Some(key));
+    }
+    Ok(
+      self
+        .scan(&ScanCursor::start(), &cfg)
+        .await?
+        .key_li
+        .into_iter()
+        .next(),
+    )
+  }
+
+  /// `RENAME`: moves one container onto another key, replacing the target.
+  pub async fn rename(&self, src: &[u8], dst: &[u8]) -> Result<()> {
+    self.rename_inner(src, dst, false).await.map(|_| ())
+  }
+
+  /// `RENAMENX`: moves one container only when the target does not exist.
+  pub async fn rename_nx(&self, src: &[u8], dst: &[u8]) -> Result<bool> {
+    self.rename_inner(src, dst, true).await
+  }
+
+  /// `COPY`: duplicates one container, optionally replacing the target.
+  pub async fn copy(&self, src: &[u8], dst: &[u8], replace: bool) -> Result<bool> {
+    if src == dst {
+      return Err(Error::BadOption);
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let key_li = vec![src.to_vec(), dst.to_vec()];
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let dst_meta = meta_li.pop().flatten();
+    let Some(src_meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Err(Error::NoSuchKey);
+    };
+    if dst_meta.is_some() && !replace {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(false);
+    }
+    let version = self.next_version(Some(&src_meta)).await?;
+    if dst_meta
+      .as_ref()
+      .is_some_and(|meta| version <= meta.version)
+    {
+      return Err(Error::VersionReuse);
+    }
+    if let Some(meta) = &dst_meta {
+      self.push_drop(dst, meta, &mut mutation_li)?;
+    }
+    let mut copied = src_meta.clone();
+    copied.version = version;
+    self
+      .copy_version_rows(&view, src_meta.version, version, &mut mutation_li)
+      .await?;
+    self.push_meta(dst, &copied, &mut mutation_li)?;
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(true)
+  }
+
+  async fn expire_ms_cond(
+    &self,
+    key: &[u8],
+    amount: i64,
+    unit_ms: u64,
+    cond: ExpireCond,
+  ) -> Result<bool> {
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let Some(meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(false);
+    };
+    let now = self.now_ms(&view);
+    let deadline = if amount <= 0 {
+      0
+    } else {
+      u64::try_from(amount)
+        .map_err(|_| Error::Overflow)?
+        .checked_mul(unit_ms)
+        .and_then(|delta| now.checked_add(delta))
+        .ok_or(Error::Overflow)?
+    };
+    if !cond.accepts(meta.expire_at_ms, deadline) {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(false);
+    }
+    if deadline == 0 || deadline <= now {
+      self.push_drop(key, &meta, &mut mutation_li)?;
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(true);
+    }
+    self
+      .store_expire(txn, mutation_li, key, meta, deadline)
+      .await
+  }
+
+  async fn abs_expire_time(&self, key: &[u8], unit_ms: u64) -> Result<i64> {
+    let view = self.snapshot_view().await?;
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
+    let out = match meta_li.pop().flatten() {
+      None => -2,
+      Some(meta) if meta.expire_at_ms == 0 => -1,
+      Some(meta) => i64::try_from(meta.expire_at_ms / unit_ms).unwrap_or(i64::MAX),
+    };
+    let _ = self.purge_expired(&expired_li).await;
+    Ok(out)
+  }
+
+  async fn rename_inner(&self, src: &[u8], dst: &[u8], nx: bool) -> Result<bool> {
+    if src == dst {
+      let view = self.snapshot_view().await?;
+      let (mut meta_li, expired_li) = self.load_meta_view(&view, &[src.to_vec()]).await?;
+      let exists = meta_li.pop().flatten().is_some();
+      let _ = self.purge_expired(&expired_li).await;
+      return match (exists, nx) {
+        (true, false) => Ok(true),
+        (true, true) => Ok(false),
+        (false, _) => Err(Error::NoSuchKey),
+      };
+    }
+    let txn = self.begin_txn().await?;
+    let view = View::Txn(&txn);
+    let key_li = vec![src.to_vec(), dst.to_vec()];
+    let (mut meta_li, expired_li) = self.load_meta_view(&view, &key_li).await?;
+    let mut mutation_li = Vec::new();
+    for (expired_key, meta) in &expired_li {
+      self.push_drop(expired_key, meta, &mut mutation_li)?;
+    }
+    let dst_meta = meta_li.pop().flatten();
+    let Some(src_meta) = meta_li.pop().flatten() else {
+      self.finish_txn(txn, mutation_li).await?;
+      return Err(Error::NoSuchKey);
+    };
+    if nx && dst_meta.is_some() {
+      self.finish_txn(txn, mutation_li).await?;
+      return Ok(false);
+    }
+    if let Some(meta) = &dst_meta {
+      self.push_drop(dst, meta, &mut mutation_li)?;
+    }
+    self.push_meta(dst, &src_meta, &mut mutation_li)?;
+    // The version rows keep their physical version, so the source metadata
+    // row is dropped without queueing GC: the target now owns that interval.
+    let src_meta_key = self.meta_key_of(src);
+    mutation_li.push(MutationEntry::delete(&src_meta_key));
+    self.finish_txn(txn, mutation_li).await?;
+    Ok(true)
+  }
+
+  async fn copy_version_rows(
+    &self,
+    view: &View<'_, B>,
+    src_version: u64,
+    dst_version: u64,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let old_prefix = version_start(self.tenant_id, self.db_id, src_version);
+    let new_prefix = version_start(self.tenant_id, self.db_id, dst_version);
+    let end = version_end(self.tenant_id, self.db_id, src_version);
+    let mut cursor = old_prefix.clone();
+    loop {
+      let pair_li = self.view_scan(view, &cursor, &end, FLUSH_BATCH).await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      for (key, value) in pair_li {
+        let tail = key.get(old_prefix.len()..).ok_or(Error::CorruptMeta)?;
+        let mut dst_key = Vec::with_capacity(new_prefix.len() + tail.len());
+        dst_key.extend_from_slice(&new_prefix);
+        dst_key.extend_from_slice(tail);
+        mutation_li.push(MutationEntry::put(&dst_key, &value));
+        cursor = key;
+        cursor.push(0);
+      }
+      if page_len < FLUSH_BATCH as usize {
+        break;
+      }
+    }
+    Ok(())
   }
 }

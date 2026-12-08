@@ -42,7 +42,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut item_li = self.zset_item_li(&view, &meta).await?;
     let out = match count {
       None => {
-        let mut state = mix64(meta.version ^ self.now_ms());
+        let mut state = mix64(meta.version ^ view.start_ts());
         partial_shuffle(&mut item_li, 1, &mut state);
         ZRandMember::Item(item_li.into_iter().next())
       }
@@ -50,7 +50,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         let take = usize::try_from(cnt)
           .unwrap_or(usize::MAX)
           .min(item_li.len());
-        let mut state = mix64(meta.version ^ self.now_ms());
+        let mut state = mix64(meta.version ^ view.start_ts());
         partial_shuffle(&mut item_li, take, &mut state);
         item_li.truncate(take);
         ZRandMember::ItemList(item_li)
@@ -62,7 +62,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         if item_li.is_empty() {
           ZRandMember::ItemList(Vec::new())
         } else {
-          let mut state = mix64(meta.version ^ self.now_ms());
+          let mut state = mix64(meta.version ^ view.start_ts());
           let mut out = Vec::with_capacity(repeat);
           for _ in 0..repeat {
             let idx = rand_below(&mut state, item_li.len());

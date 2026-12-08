@@ -36,10 +36,27 @@ pub type KeyValue = (Vec<u8>, Vec<u8>);
 
 /// Largest member count still stored inline in the metadata row.
 pub const INLINE_MAX_ITEMS: usize = 64;
-/// Largest string byte count still stored inline in the metadata row.
-pub const INLINE_MAX_BYTES: usize = 256;
+/// Largest byte count of an inline container payload.
+///
+/// A string up to this size lives entirely inside the metadata row, so `GET`
+/// costs one `Get`; larger values fan out into [`STRING_CHUNK_BYTES`] rows.
+pub const INLINE_MAX_BYTES: usize = STRING_CHUNK_BYTES;
+/// Largest byte count of an inline hash, set or sorted-set payload.
+///
+/// These containers stay compact on the metadata row even though a plain
+/// string may use the full [`INLINE_MAX_BYTES`] budget.
+pub const CONTAINER_INLINE_MAX_BYTES: usize = 256;
 /// Size of one external string chunk.
 pub const STRING_CHUNK_BYTES: usize = 65_536;
+
+/// Encoding tag of a list stored inline in its metadata row.
+pub const LIST_ENC_INLINE: u8 = 0;
+/// Encoding tag of a list stored in versioned chunk rows.
+pub const LIST_ENC_CHUNKED: u8 = 1;
+/// Encoding tag of a list served by the lock-free AutoID append path.
+pub const LIST_ENC_AUTOID: u8 = 2;
+/// Length mode of a list whose length lives in the 64 counter shards.
+pub const LIST_LEN_MODE_SHARDED: u8 = 1;
 /// Largest string accepted by the engine, matching the RESP bulk limit.
 pub const STRING_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// Number of hot-counter shards per container.
@@ -70,8 +87,6 @@ pub enum ValkeyType {
   Bitmap = 6,
   /// HyperLogLog registers.
   Hll = 7,
-  /// Geo index over a sorted set.
-  Geo = 8,
   /// Pub/sub channel registry.
   PubSub = 9,
   /// JSON document.
@@ -99,7 +114,6 @@ impl ValkeyType {
       5 => Some(Self::Stream),
       6 => Some(Self::Bitmap),
       7 => Some(Self::Hll),
-      8 => Some(Self::Geo),
       9 => Some(Self::PubSub),
       10 => Some(Self::Json),
       _ => None,
@@ -119,7 +133,6 @@ impl ValkeyType {
       Self::Stream => "stream",
       Self::Bitmap => "string",
       Self::Hll => "string",
-      Self::Geo => "zset",
       Self::PubSub => "pubsub",
       Self::Json => JSON_TYPE_NAME,
     }

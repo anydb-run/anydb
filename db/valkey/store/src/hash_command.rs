@@ -28,7 +28,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    let now = self.now_ms();
+    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let now = self.now_ms(&view);
     let new_cnt = match &meta {
       None => {
         let field_li: Vec<HashField> = idx_li
@@ -104,7 +107,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(None);
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let out = if hash_is_inline(&meta) {
       let field_li = self
         .hash_inline_read(key, &meta, now, &mut mutation_li)
@@ -147,7 +150,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(vec![None; field_li.len()]);
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let mut out = Vec::with_capacity(field_li.len());
     if hash_is_inline(&meta) {
       let live = self
@@ -199,7 +202,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    let now = self.now_ms();
+    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let now = self.now_ms(&view);
     let applied = match &meta {
       None => {
         let field_li = vec![HashField {
@@ -258,7 +264,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let now = self.now_ms();
+    if meta.owns_external_rows() {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let now = self.now_ms(&view);
     let mut requested: HashSet<&[u8]> = HashSet::default();
     for field in field_li {
       requested.insert(field.as_slice());
@@ -288,7 +297,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    let now = self.now_ms();
+    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let now = self.now_ms(&view);
     let next = match &meta {
       None => {
         let field_li = vec![HashField {
@@ -350,7 +362,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    let now = self.now_ms();
+    if meta.as_ref().is_some_and(ValkeyMeta::owns_external_rows) {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let now = self.now_ms(&view);
     let next = match &meta {
       None => {
         let field_li = vec![HashField {
@@ -418,7 +433,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(0);
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let cnt = if hash_is_inline(&meta) {
       let live = self
         .hash_inline_read(key, &meta, now, &mut mutation_li)
@@ -472,7 +487,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let live = self
       .hash_all_live(&view, key, &meta, now, &mut mutation_li)
       .await?;

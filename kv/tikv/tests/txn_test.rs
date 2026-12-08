@@ -399,3 +399,62 @@ fn pessimistic_prewrite_checks_assertions_at_the_update_timestamp() -> TestResul
     Ok(())
   })
 }
+
+#[test]
+fn scan_layers_buffered_puts_and_deletes() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let a = row_key(1024, b"a");
+    let b = row_key(1024, b"b");
+    let c = row_key(1024, b"c");
+    let d = row_key(1024, b"d");
+    let mut seed = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    seed.put(&b, b"2")?;
+    seed.put(&c, b"3")?;
+    seed.commit().await?;
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&a, b"1")?;
+    txn.delete(&c)?;
+    txn.put(&d, b"4")?;
+
+    let begin = row_key(1024, b"a");
+    let end = row_key(1024, b"e");
+    let rows = txn.scan(&begin, &end, 16).await?;
+    assert_eq!(
+      rows,
+      vec![
+        (a.clone(), b"1".to_vec()),
+        (b.clone(), b"2".to_vec()),
+        (d.clone(), b"4".to_vec()),
+      ]
+    );
+    let head = txn.scan(&begin, &end, 2).await?;
+    assert_eq!(head, vec![(a, b"1".to_vec()), (b.clone(), b"2".to_vec())]);
+    let tail = txn.scan_reverse(&begin, &end, 16).await?;
+    assert_eq!(
+      tail,
+      vec![
+        (d, b"4".to_vec()),
+        (b.clone(), b"2".to_vec()),
+        (row_key(1024, b"a"), b"1".to_vec()),
+      ]
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
