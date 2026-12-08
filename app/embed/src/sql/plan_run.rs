@@ -41,7 +41,7 @@ impl EmbedSqlSession {
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
           self
-            .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+            .begin_txn_with(budget, self.default_isolation_level())
             .await?,
         )));
       }

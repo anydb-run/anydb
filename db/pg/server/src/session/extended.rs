@@ -195,6 +195,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .get(portal)
       .and_then(|stmt| self.prep.get(stmt.as_str()))
       .is_some_and(|entry| sql_syncs_guc(&entry.sql));
+    let set_local = self
+      .portal_stmt
+      .get(portal)
+      .and_then(|stmt| self.prep.get(stmt.as_str()))
+      .is_some_and(|entry| is_set_local(&entry.sql));
+    if set_local && self.session.txn_status() == TransactionStatus::Idle {
+      encode::send_diag(
+        &mut self.conn,
+        &PgDiag::new("25P01", "SET LOCAL can only be used in transaction blocks"),
+        Severity::Warning,
+      )?;
+    }
     let raced = timeout::race(
       self.session.execute_portal(portal, max_row, budget, &abort),
       budget,

@@ -213,7 +213,7 @@ impl EmbedSqlSession {
     if self.txn.is_none() {
       self.txn = Some(Rc::new(Mutex::new(
         self
-          .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+          .begin_txn_with(budget, self.default_isolation_level())
           .await?,
       )));
     }
@@ -376,8 +376,10 @@ impl EmbedSqlSession {
     if arg_text_li.is_empty() {
       return Ok(Vec::new());
     }
-    if arg_text_li.iter().all(|arg| looks_literal(arg)) {
-      return Ok(call_arg_li(text));
+    if arg_text_li.iter().all(|arg| looks_literal(arg))
+      && let Some(literal_li) = literal_arg_li(&arg_text_li)
+    {
+      return Ok(literal_li);
     }
     let mut sql = String::from("SELECT ");
     for (idx, arg) in arg_text_li.iter().enumerate() {
@@ -475,7 +477,7 @@ impl EmbedSqlSession {
     let explicit = self.txn_state == TransactionStatus::InTransaction;
     if self.txn.is_none() {
       let txn = self
-        .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+        .begin_txn_with(budget, self.default_isolation_level())
         .await?;
       self.txn = Some(Rc::new(Mutex::new(txn)));
     }
@@ -717,42 +719,38 @@ fn looks_literal(arg: &str) -> bool {
     || text.parse::<f64>().is_ok()
 }
 
-/// Materializes the literal argument expressions of one `CALL` statement.
-fn call_arg_li(text: &str) -> Vec<OwnedDatum> {
-  let Ok(parsed) = parse(text) else {
-    return Vec::new();
-  };
-  let Some(&stmt_id) = parsed.stmt_li.first() else {
-    return Vec::new();
-  };
-  let Stmt::Call(call) = parsed.stmt(stmt_id) else {
-    return Vec::new();
-  };
-  parsed
-    .arena
-    .list_slice(call.arg_li)
+/// Materializes a list of literal argument expressions.
+fn literal_arg_li(arg_text_li: &[&str]) -> Option<Vec<OwnedDatum>> {
+  arg_text_li
     .iter()
-    .map(|&node| literal_datum(&parsed, node))
-    .collect::<Option<Vec<_>>>()
-    .unwrap_or_default()
+    .map(|arg| literal_text_datum(arg))
+    .collect()
 }
 
-/// Evaluates one literal argument; a non-literal yields `None`.
-fn literal_datum(parsed: &Parsed<'_>, node: NodeId) -> Option<OwnedDatum> {
-  let Node::Expr(Expr::Literal { lit, .. }) = parsed.arena.node(node) else {
-    return None;
-  };
-  match lit {
-    Literal::String { value, .. } => Some(OwnedDatum::Text(LocalHipStr::from(value.to_string()))),
-    Literal::Bool(value) => Some(OwnedDatum::Bool(*value)),
-    Literal::Null => Some(OwnedDatum::Null),
-    Literal::Number { text, .. } => {
-      let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
-      cleaned
-        .parse::<i64>()
-        .map(OwnedDatum::Int8)
-        .ok()
-        .or_else(|| cleaned.parse::<f64>().ok().map(OwnedDatum::Float8))
-    }
+/// Evaluates one textual literal; anything else yields `None`.
+fn literal_text_datum(raw: &str) -> Option<OwnedDatum> {
+  let text = raw.trim();
+  if text.eq_ignore_ascii_case("null") {
+    return Some(OwnedDatum::Null);
   }
+  if text.eq_ignore_ascii_case("true") {
+    return Some(OwnedDatum::Bool(true));
+  }
+  if text.eq_ignore_ascii_case("false") {
+    return Some(OwnedDatum::Bool(false));
+  }
+  if let Some(inner) = text
+    .strip_prefix('\'')
+    .and_then(|raw| raw.strip_suffix('\''))
+  {
+    return Some(OwnedDatum::Text(LocalHipStr::from(
+      inner.replace("''", "'"),
+    )));
+  }
+  let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
+  cleaned
+    .parse::<i64>()
+    .map(OwnedDatum::Int8)
+    .ok()
+    .or_else(|| cleaned.parse::<f64>().ok().map(OwnedDatum::Float8))
 }

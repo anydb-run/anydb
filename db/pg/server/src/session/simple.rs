@@ -144,6 +144,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.replication && R::is_repl_cmd(sql) {
       return pinned(|| self.repl_query(sql)).await;
     }
+    // PostgreSQL warns when `SET LOCAL` runs outside a transaction block. The
+    // executor still treats it as a no-op.
+    if is_set_local(sql) && self.session.txn_status() == TransactionStatus::Idle {
+      encode::send_diag(
+        &mut self.conn,
+        &PgDiag::new("25P01", "SET LOCAL can only be used in transaction blocks"),
+        Severity::Warning,
+      )?;
+    }
     pinned(|| self.run_statement(sql, char_base)).await
   }
 

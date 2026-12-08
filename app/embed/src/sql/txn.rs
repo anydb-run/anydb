@@ -85,6 +85,8 @@ impl EmbedSqlSession {
     sql: &str,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
+    // A previous failed portal may not have reached its clear path.
+    self.active_portal.replace(None);
     let remote_cancel = self
       .cancel
       .as_mut()
@@ -196,7 +198,7 @@ impl EmbedSqlSession {
   pub(super) async fn begin_routine_stage(&mut self, budget: TimeoutBudget) -> PgResult<()> {
     if self.txn.is_none() {
       let txn = self
-        .begin_txn_with(budget, IsolationLevel::ReadCommitted)
+        .begin_txn_with(budget, self.default_isolation_level())
         .await?;
       self.txn = Some(Rc::new(Mutex::new(txn)));
     }

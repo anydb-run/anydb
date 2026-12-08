@@ -150,7 +150,7 @@ pub(crate) mod text;
 
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
 use text::{
-  PREP_CAP, has_unquoted_semicolon, output_syncs_guc, prep_upsert, send_field_list,
+  PREP_CAP, has_unquoted_semicolon, is_set_local, output_syncs_guc, prep_upsert, send_field_list,
   send_show_description, show_setting_key, sql_is_batchable, sql_syncs_guc,
 };
 

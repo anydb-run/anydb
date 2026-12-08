@@ -227,8 +227,9 @@ impl EmbedSqlSession {
     let value = util::unquote(value.trim());
     let key = key.trim();
     // A session-level `default_transaction_isolation` seeds every later
-    // transaction, so it must also reach the transaction factory.
-    if key.eq_ignore_ascii_case("default_transaction_isolation") {
+    // transaction, so it must also reach the transaction factory. `SET LOCAL`
+    // must not change the session default.
+    if !is_local && key.eq_ignore_ascii_case("default_transaction_isolation") {
       self.default_isolation = Some(isolation_of(value));
     }
     self.apply_guc(key, value, is_local)?;
@@ -241,6 +242,7 @@ impl EmbedSqlSession {
     if key == "all" {
       self.session_timeout = TimeoutCfg::default();
       self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      self.default_isolation = None;
       // `session_authorization` is the login baseline that `session_user`
       // folds to, so `RESET ALL` must keep it instead of wiping it.
       let session_authorization = self.guc.get("session_authorization").cloned();
@@ -267,6 +269,9 @@ impl EmbedSqlSession {
       self.reset_guc_write(&key, false);
       if key == ON_CONFLICT_DEFER_AUTOID {
         self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      }
+      if key == "default_transaction_isolation" {
+        self.default_isolation = None;
       }
     }
     self.out_tag = String::from("RESET");

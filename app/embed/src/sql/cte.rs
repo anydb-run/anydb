@@ -37,7 +37,7 @@ impl EmbedSqlSession {
     }
     let autocommit = self.txn_state != TransactionStatus::InTransaction;
     if autocommit {
-      let txn = pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?;
+      let txn = pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?;
       self.txn = Some(Rc::new(Mutex::new(txn)));
       self.txn_state = TransactionStatus::InTransaction;
     }

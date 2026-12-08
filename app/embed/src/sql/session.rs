@@ -418,6 +418,15 @@ impl EmbedSqlSession {
     )
   }
 
+  /// Isolation level applied to an implicit or explicit transaction.
+  #[inline]
+  pub(super) const fn default_isolation_level(&self) -> IsolationLevel {
+    match self.default_isolation {
+      Some(level) => level,
+      None => IsolationLevel::ReadCommitted,
+    }
+  }
+
   pub(super) fn set_timeout_guc(&mut self, key: &str, ms: u64) -> PgResult<()> {
     let kind = match key {
       GUC_STMT => TimeoutKind::Statement,

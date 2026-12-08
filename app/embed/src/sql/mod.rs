@@ -36,7 +36,7 @@ use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
-use anydb_parser::{CopyDirection, Expr, Literal, Parsed, Span, Stmt, StmtId, WithClause, parse};
+use anydb_parser::{CopyDirection, Expr, Parsed, Span, Stmt, StmtId, WithClause, parse};
 use anydb_pg_binder::{bind_sql, rls::Cmd as RlsCmd};
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,

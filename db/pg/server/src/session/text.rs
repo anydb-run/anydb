@@ -38,6 +38,23 @@ pub(super) fn sql_is_batchable(sql: &str) -> bool {
   .any(|verb| first.eq_ignore_ascii_case(verb))
 }
 
+/// Whether `sql` is a `SET LOCAL` statement.
+pub(super) fn is_set_local(sql: &str) -> bool {
+  // Keep the common path allocation-free for the zero-alloc execution gate.
+  let stripped;
+  let text = if sql.contains("--") || sql.contains("/*") {
+    stripped = strip_sql_comments(sql);
+    stripped.as_str()
+  } else {
+    sql
+  };
+  let text = text.trim();
+  text
+    .get(..9)
+    .is_some_and(|head| head.eq_ignore_ascii_case("SET LOCAL"))
+    && text.as_bytes().get(9).is_some_and(u8::is_ascii_whitespace)
+}
+
 /// Whether one statement changes a session GUC or transaction-local set.
 pub(super) fn sql_syncs_guc(sql: &str) -> bool {
   let text = sql.trim_start();

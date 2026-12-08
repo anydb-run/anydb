@@ -92,6 +92,7 @@ impl EmbedSqlSession {
           }
           self.session_timeout = TimeoutCfg::default();
           self.defer_autoid = self.engine.on_conflict_defer_autoid;
+          self.default_isolation = None;
           self.local_guc_undo_li.clear();
           self.guc_savepoint_li.clear();
           self.pending_routine_li.clear();
@@ -202,7 +203,7 @@ impl EmbedSqlSession {
         let explicit = self.txn_state == TransactionStatus::InTransaction;
         if self.txn.is_none() {
           self.txn = Some(Rc::new(Mutex::new(
-            pinned(|| self.begin_txn_with(budget, IsolationLevel::ReadCommitted)).await?,
+            pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?,
           )));
         }
         let ddl_guc_update_li = Rc::new(RefCell::new(Vec::new()));
