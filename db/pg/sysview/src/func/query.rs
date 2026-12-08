@@ -630,18 +630,26 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     arg_li: &[OwnedDatum],
     xact: bool,
     blocking: bool,
+    shared: bool,
   ) -> Result<OwnedDatum> {
-    let fn_name = match (xact, blocking) {
-      (false, true) => "pg_advisory_lock",
-      (false, false) => "pg_try_advisory_lock",
-      (true, true) => "pg_advisory_xact_lock",
-      (true, false) => "pg_try_advisory_xact_lock",
+    let fn_name = match (xact, blocking, shared) {
+      (false, true, false) => "pg_advisory_lock",
+      (false, false, false) => "pg_try_advisory_lock",
+      (true, true, false) => "pg_advisory_xact_lock",
+      (true, false, false) => "pg_try_advisory_xact_lock",
+      (false, true, true) => "pg_advisory_lock_shared",
+      (false, false, true) => "pg_try_advisory_lock_shared",
+      (true, true, true) => "pg_advisory_xact_lock_shared",
+      (true, false, true) => "pg_try_advisory_xact_lock_shared",
     };
     if arg_li.iter().any(OwnedDatum::is_null) {
       return Ok(OwnedDatum::Null);
     }
     let key = self.advisory_key(fn_name, arg_li)?;
-    if self.advisory_remote().is_some() {
+    // Shared acquisitions only need compatibility on this core, and the cluster
+    // lease-store request variant carries no mode, so they stay on the local
+    // table instead of parking an exclusive remote request.
+    if !shared && self.advisory_remote().is_some() {
       let op = AdvisoryOp::Acquire {
         key,
         xact,
@@ -666,7 +674,16 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let scope = self.advisory_scope();
     let state_rc = self.advisory_state(fn_name)?;
     let mut state = state_rc.borrow_mut();
-    match state.acquire(scope, self.advisory_session(), key, xact, blocking) {
+    match state.acquire(
+      scope,
+      self.advisory_session(),
+      key,
+      AdvisoryMode {
+        xact,
+        blocking,
+        shared,
+      },
+    ) {
       Ok(granted) => {
         if blocking {
           Ok(OwnedDatum::Null)

@@ -1,4 +1,4 @@
-//! Frozen PL/pgSQL entry into the shared procedural VM.
+//! PL/pgSQL lowering runs a routine block on the shared procedural VM.
 
 use core::{
   future::Future,
@@ -7,10 +7,10 @@ use core::{
 };
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::LoweredRoutine;
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{
   CallCfg, Diagnostic, HostExpr, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr,
-  RoutineHostSpi, RoutineOutput, RoutineStmt,
+  RoutineHostSpi, RoutineOutput, RoutineStmt, RoutineVm,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -122,7 +122,7 @@ impl RoutineHostSpi for Host {
 }
 
 #[test]
-fn lowered_routine_runs_on_the_shared_vm() {
+fn routine_block_runs_on_the_shared_vm() {
   let block = RoutineBlock {
     label: None,
     decl_li: Vec::new(),
@@ -131,10 +131,10 @@ fn lowered_routine_runs_on_the_shared_vm() {
     ))))],
     handler_li: Vec::new(),
   };
-  let routine = LoweredRoutine::new("public.answer", block);
-  assert_eq!(routine.name.as_str(), "public.answer");
+  let mut vm: RoutineVm<Host, PgDialect> =
+    RoutineVm::with_dialect(Host).with_call_cfg(CallCfg::default());
   assert_eq!(
-    block_on(routine.run(Host, CallCfg::default())).expect("the shared VM runs the block"),
+    block_on(vm.run(&block)).expect("the shared VM runs the block"),
     RoutineOutput::Scalar(OwnedDatum::Int8(42))
   );
 }

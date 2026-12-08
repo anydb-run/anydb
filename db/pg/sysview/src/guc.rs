@@ -3,10 +3,10 @@
 //! `set_config(name, value, is_local)` must survive every following
 //! `current_setting` call in the same statement or transaction. The overlay is
 //! therefore shared by the session context instead of being rebuilt per call.
-//! Transaction-local values live in a separate map until the host commits or
-//! rolls the transaction back.
+//! Transaction-local values and `SET LOCAL ... DEFAULT` resets live in a
+//! separate overlay that is discarded when the host ends the transaction.
 
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 /// Mutable GUC overlay of one session.
 #[derive(Debug, Clone, Default)]
@@ -15,6 +15,8 @@ pub struct GucState {
   default_map: HashMap<String, String>,
   session_order: Vec<String>,
   local_map: HashMap<String, String>,
+  /// Transaction-local `SET LOCAL ... DEFAULT` resets.
+  local_reset: HashSet<String>,
   local_order: Vec<String>,
   seeded: bool,
 }
@@ -46,11 +48,17 @@ impl GucState {
   /// Current value of one setting, transaction-local overlay first.
   pub fn get(&self, name: &str) -> Option<&str> {
     let key = name.to_ascii_lowercase();
-    self
-      .local_map
-      .get(&key)
-      .or_else(|| self.session_map.get(&key))
-      .map(String::as_str)
+    if let Some(value) = self.local_map.get(&key) {
+      return Some(value.as_str());
+    }
+    if self.local_reset.contains(&key) {
+      return self
+        .default_map
+        .get(&key)
+        .or_else(|| self.session_map.get(&key))
+        .map(String::as_str);
+    }
+    self.session_map.get(&key).map(String::as_str)
   }
 
   /// Applies `set_config`. A `None` value resets the setting to its default.
@@ -65,17 +73,32 @@ impl GucState {
           if !self.local_map.contains_key(&key) {
             self.local_order.push(key.clone());
           }
-          self.local_map.insert(key.clone(), value.to_owned());
+          self.local_reset.remove(&key);
+          self.local_map.insert(key, value.to_owned());
         } else {
+          self.local_map.remove(&key);
+          self.local_reset.remove(&key);
+          self.local_order.retain(|item| item != &key);
           if !self.session_map.contains_key(&key) {
             self.session_order.push(key.clone());
           }
-          self.session_map.insert(key.clone(), value.to_owned());
+          self.session_map.insert(key, value.to_owned());
         }
         Some(value.to_owned())
       }
+      None if is_local => {
+        // A transaction-local reset is itself transaction-local: the session
+        // value must come back when the transaction ends.
+        self.local_map.remove(&key);
+        if !self.local_order.contains(&key) {
+          self.local_order.push(key.clone());
+        }
+        self.local_reset.insert(key);
+        None
+      }
       None => {
         self.local_map.remove(&key);
+        self.local_reset.remove(&key);
         self.local_order.retain(|item| item != &key);
         match self.default_map.get(&key) {
           Some(default) => {
@@ -94,23 +117,27 @@ impl GucState {
     }
   }
 
-  /// Merges transaction-local values into the session overlay.
+  /// Ends a transaction and discards its `SET LOCAL` overlay.
+  ///
+  /// PostgreSQL scopes a `SET LOCAL` change to the current transaction: the
+  /// value is visible until `COMMIT` or `ROLLBACK`, then the previous session
+  /// value is restored. Merging it into the session overlay would leak the
+  /// transaction-local value into every later statement of the connection.
   pub fn commit_local(&mut self) {
-    for key in &self.local_order {
-      if let Some(value) = self.local_map.get(key) {
-        if !self.session_map.contains_key(key) {
-          self.session_order.push(key.clone());
-        }
-        self.session_map.insert(key.clone(), value.clone());
-      }
-    }
-    self.local_map.clear();
-    self.local_order.clear();
+    self.discard_local();
   }
 
   /// Drops transaction-local values.
   pub fn rollback_local(&mut self) {
+    self.discard_local();
+  }
+
+  fn discard_local(&mut self) {
+    if self.local_order.is_empty() {
+      return;
+    }
     self.local_map.clear();
+    self.local_reset.clear();
     self.local_order.clear();
   }
 
@@ -122,10 +149,10 @@ impl GucState {
       .filter_map(|name| self.get(name).map(|value| (name.clone(), value.to_owned())))
       .collect();
     for name in &self.local_order {
-      if let Some(value) = self.local_map.get(name) {
+      if let Some(value) = self.get(name) {
         match out.iter_mut().find(|(key, _)| key == name) {
-          Some(entry) => entry.1.clone_from(value),
-          None => out.push((name.clone(), value.clone())),
+          Some(entry) => entry.1 = value.to_owned(),
+          None => out.push((name.clone(), value.to_owned())),
         }
       }
     }
@@ -135,21 +162,11 @@ impl GucState {
   /// Renders every visible setting as `name=value` lines.
   pub fn render(&self) -> String {
     let mut out = String::new();
-    for name in &self.session_order {
-      if let Some(value) = self.get(name) {
-        out.push_str(name);
-        out.push('=');
-        out.push_str(value);
-        out.push('\n');
-      }
-    }
-    for name in &self.local_order {
-      if let Some(value) = self.local_map.get(name) {
-        out.push_str(name);
-        out.push('=');
-        out.push_str(value);
-        out.push('\n');
-      }
+    for (name, value) in self.visible_li() {
+      out.push_str(&name);
+      out.push('=');
+      out.push_str(&value);
+      out.push('\n');
     }
     out
   }

@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::ColId;
+use anydb_base::{ColId, SqlType};
 use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
 use anydb_pg_err::OidMap;
 
@@ -24,6 +24,7 @@ pub(super) struct CachedRelation {
   pub(super) projection_li: Vec<ColId>,
   pub(super) key_index_li: Vec<usize>,
   pub(super) ext_array_li: Vec<bool>,
+  pub(super) enc_type_li: Vec<SqlType>,
 }
 
 impl<B: ReplBackend + 'static> PgReplSink<B> {
@@ -142,6 +143,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       .iter()
       .map(|column| column.elem_type.is_some_and(OidMap::is_extension))
       .collect();
+    let enc_type_li: Vec<SqlType> = projected
+      .iter()
+      .map(|column| pgoutput::column_enc_type(column.pg_type, column.elem_type))
+      .collect();
     let key_li = pgoutput::key_col_li(&meta);
     let key_index_li = projection_li
       .iter()
@@ -155,6 +160,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       projection_li,
       key_index_li,
       ext_array_li,
+      enc_type_li,
     });
     if self.relation_map.len() >= CACHE_LIMIT {
       self.relation_map.clear();

@@ -125,6 +125,18 @@ pub(crate) enum PgSysFunc {
   PgAdvisoryXactLock,
   /// `pg_try_advisory_xact_lock`
   PgTryAdvisoryXactLock,
+  /// `pg_advisory_lock_shared`
+  PgAdvisoryLockShared,
+  /// `pg_try_advisory_lock_shared`
+  PgTryAdvisoryLockShared,
+  /// `pg_advisory_unlock_shared`
+  PgAdvisoryUnlockShared,
+  /// `pg_advisory_xact_lock_shared`
+  PgAdvisoryXactLockShared,
+  /// `pg_try_advisory_xact_lock_shared`
+  PgTryAdvisoryXactLockShared,
+  /// `pg_listening_channels`
+  PgListeningChannels,
   /// `pg_cancel_backend`
   PgCancelBackend,
   /// `pg_terminate_backend`
@@ -192,6 +204,12 @@ impl PgSysFunc {
       Self::PgAdvisoryUnlockAll => "pg_advisory_unlock_all",
       Self::PgAdvisoryXactLock => "pg_advisory_xact_lock",
       Self::PgTryAdvisoryXactLock => "pg_try_advisory_xact_lock",
+      Self::PgAdvisoryLockShared => "pg_advisory_lock_shared",
+      Self::PgTryAdvisoryLockShared => "pg_try_advisory_lock_shared",
+      Self::PgAdvisoryUnlockShared => "pg_advisory_unlock_shared",
+      Self::PgAdvisoryXactLockShared => "pg_advisory_xact_lock_shared",
+      Self::PgTryAdvisoryXactLockShared => "pg_try_advisory_xact_lock_shared",
+      Self::PgListeningChannels => "pg_listening_channels",
       Self::PgCancelBackend => "pg_cancel_backend",
       Self::PgTerminateBackend => "pg_terminate_backend",
     }
@@ -485,6 +503,26 @@ impl PgSysFunc {
         ret: SqlType::Bool,
         variadic: true,
       },
+      Self::PgAdvisoryLockShared | Self::PgAdvisoryXactLockShared => FuncSig {
+        arg_li: &[SqlType::Int8],
+        ret: SqlType::Void,
+        variadic: true,
+      },
+      Self::PgTryAdvisoryLockShared | Self::PgTryAdvisoryXactLockShared => FuncSig {
+        arg_li: &[SqlType::Int8],
+        ret: SqlType::Bool,
+        variadic: true,
+      },
+      Self::PgAdvisoryUnlockShared => FuncSig {
+        arg_li: &[SqlType::Int8],
+        ret: SqlType::Bool,
+        variadic: true,
+      },
+      Self::PgListeningChannels => FuncSig {
+        arg_li: &[],
+        ret: SqlType::TextArray,
+        variadic: true,
+      },
       Self::PgCancelBackend | Self::PgTerminateBackend => FuncSig {
         arg_li: &[SqlType::Int4],
         ret: SqlType::Bool,
@@ -537,7 +575,13 @@ impl PgSysFunc {
       | Self::PgTryAdvisoryLock
       | Self::PgAdvisoryUnlock
       | Self::PgAdvisoryXactLock
-      | Self::PgTryAdvisoryXactLock => arg_cnt >= 1 && arg_cnt <= 2,
+      | Self::PgTryAdvisoryXactLock
+      | Self::PgAdvisoryLockShared
+      | Self::PgTryAdvisoryLockShared
+      | Self::PgAdvisoryUnlockShared
+      | Self::PgAdvisoryXactLockShared
+      | Self::PgTryAdvisoryXactLockShared => arg_cnt >= 1 && arg_cnt <= 2,
+      Self::PgListeningChannels => arg_cnt == 0,
       _ => true,
     }
   }
@@ -581,7 +625,12 @@ impl PgSysFunc {
         | Self::PgTryAdvisoryLock
         | Self::PgAdvisoryUnlock
         | Self::PgAdvisoryXactLock
-        | Self::PgTryAdvisoryXactLock,
+        | Self::PgTryAdvisoryXactLock
+        | Self::PgAdvisoryLockShared
+        | Self::PgTryAdvisoryLockShared
+        | Self::PgAdvisoryUnlockShared
+        | Self::PgAdvisoryXactLockShared
+        | Self::PgTryAdvisoryXactLockShared,
         _,
       ) => Some(if arg_cnt == 2 {
         SqlType::Int4
@@ -663,6 +712,12 @@ static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
   "pg_advisory_unlock_all" => PgSysFunc::PgAdvisoryUnlockAll,
   "pg_advisory_xact_lock" => PgSysFunc::PgAdvisoryXactLock,
   "pg_try_advisory_xact_lock" => PgSysFunc::PgTryAdvisoryXactLock,
+  "pg_advisory_lock_shared" => PgSysFunc::PgAdvisoryLockShared,
+  "pg_try_advisory_lock_shared" => PgSysFunc::PgTryAdvisoryLockShared,
+  "pg_advisory_unlock_shared" => PgSysFunc::PgAdvisoryUnlockShared,
+  "pg_advisory_xact_lock_shared" => PgSysFunc::PgAdvisoryXactLockShared,
+  "pg_try_advisory_xact_lock_shared" => PgSysFunc::PgTryAdvisoryXactLockShared,
+  "pg_listening_channels" => PgSysFunc::PgListeningChannels,
   "pg_cancel_backend" => PgSysFunc::PgCancelBackend,
   "pg_terminate_backend" => PgSysFunc::PgTerminateBackend,
 };

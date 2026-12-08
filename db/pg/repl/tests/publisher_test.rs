@@ -315,7 +315,8 @@ fn publisher_emits_type_relation_and_old_tuple() {
   backend.insert_table(table_meta(None));
   let key = row_key(2_048, None);
   let insert_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
-  let update_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
+  // A replica-identity key change is what makes PostgreSQL send a `'K'` tuple.
+  let update_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(2))]);
   let delete_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
   backend.push_batch(ChangeBatch {
     event_li: vec![
@@ -749,5 +750,52 @@ fn publisher_skips_foreign_scope_and_unpublished_table() {
     message_li
       .iter()
       .all(|message| !matches!(message, PgOutputMsg::Insert { .. }))
+  );
+}
+
+#[test]
+fn unchanged_identity_key_omits_the_old_tuple() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.insert_table(table_meta(None));
+  let key = row_key(2_048, None);
+  let insert_row = row_value(&[
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Uint128(5_u128.into())),
+  ]);
+  let update_row = row_value(&[
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Uint128(9_u128.into())),
+  ]);
+  backend.push_batch(ChangeBatch {
+    event_li: vec![
+      cdc_event(
+        100,
+        10,
+        CdcOp::Insert,
+        key.clone(),
+        insert_row.clone(),
+        None,
+      ),
+      cdc_event(200, 20, CdcOp::Update, key, update_row, Some(insert_row)),
+    ],
+    meta_li: Vec::new(),
+    resolved_ts: 200,
+  });
+  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  backend.seed_slot(&slot);
+  let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
+  let raw_li = collect_message(&runtime, &mut stream);
+  let message_li = message_li(&raw_li);
+  let update = message_li
+    .iter()
+    .find(|message| matches!(message, PgOutputMsg::Update { .. }))
+    .expect("update");
+  let PgOutputMsg::Update { old, .. } = update else {
+    unreachable!("matched update");
+  };
+  assert!(
+    old.is_none(),
+    "an update that keeps the replica-identity key omits the old tuple"
   );
 }

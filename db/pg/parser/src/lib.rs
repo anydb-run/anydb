@@ -20,7 +20,6 @@ mod keyword;
 mod keyword_table;
 mod lexer;
 mod parser;
-mod repl;
 mod span;
 mod token;
 
@@ -62,10 +61,6 @@ pub use keyword::{KeywordCategory, KeywordInfo, lookup, word::*};
 pub use lexer::Lexer;
 pub use parser::{
   DEFAULT_MAX_DEPTH, ParseOpt, parse, parse_expression, parse_expression_with, parse_with,
-};
-pub use repl::{
-  CreateReplicationSlot, DropReplicationSlot, ReplicationCmd, ReplicationKind, ReplicationOption,
-  StartReplication, parse_replication_cmd,
 };
 pub use span::Span;
 pub use token::{NumKind, StrKind, Tag, Token, TokenKind};

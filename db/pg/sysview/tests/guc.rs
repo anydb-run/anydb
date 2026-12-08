@@ -1,0 +1,114 @@
+//! Transaction-local `SET LOCAL` lifetime.
+
+use anydb_base::{DatabaseId, OwnedDatum, RoleId, TenantId};
+use anydb_pg_binder::SchemaSnapshotExt;
+use anydb_plan::SchemaSnapshot;
+use anydb_sysview::{SessionAuth, SnapshotSource, SysContext, SysFuncEval};
+
+fn setup() -> (SnapshotSource, SysContext) {
+  let snapshot = SchemaSnapshot::from_ddl("CREATE TABLE public.t (id bigint);").expect("snapshot");
+  let source = SnapshotSource::from_snapshot(&snapshot);
+  let session = SessionAuth::database_scoped(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    RoleId::new(10),
+    "anydb",
+    "tenant_a",
+    "alice",
+  );
+  (source, SysContext::new(session, 1_700_000_000, 4242))
+}
+
+fn text(value: &str) -> OwnedDatum {
+  OwnedDatum::Text(value.into())
+}
+
+fn set_config(eval: &mut SysFuncEval<'_, SnapshotSource>, value: &str, is_local: bool) {
+  eval
+    .eval(
+      "set_config",
+      &[text("TimeZone"), text(value), OwnedDatum::Bool(is_local)],
+    )
+    .expect("set_config");
+}
+
+fn time_zone(eval: &mut SysFuncEval<'_, SnapshotSource>) -> String {
+  match eval
+    .eval("current_setting", &[text("TimeZone")])
+    .expect("current_setting")
+  {
+    OwnedDatum::Text(value) => value.to_string(),
+    other => panic!("TimeZone is not text: {other:?}"),
+  }
+}
+
+#[test]
+fn set_local_is_discarded_on_commit() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  set_config(&mut eval, "Asia/Shanghai", true);
+  assert_eq!(time_zone(&mut eval), "Asia/Shanghai");
+
+  eval.commit_local();
+  assert_eq!(
+    time_zone(&mut eval),
+    "UTC",
+    "COMMIT must restore the session value"
+  );
+}
+
+#[test]
+fn set_local_is_discarded_on_rollback() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  set_config(&mut eval, "Asia/Tokyo", true);
+  assert_eq!(time_zone(&mut eval), "Asia/Tokyo");
+
+  eval.rollback_local();
+  assert_eq!(
+    time_zone(&mut eval),
+    "UTC",
+    "ROLLBACK must restore the session value"
+  );
+}
+
+#[test]
+fn local_default_reset_is_also_transaction_local() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  set_config(&mut eval, "Europe/Paris", false);
+  eval
+    .eval(
+      "set_config",
+      &[text("TimeZone"), OwnedDatum::Null, OwnedDatum::Bool(true)],
+    )
+    .expect("local default reset");
+  assert_eq!(
+    time_zone(&mut eval),
+    "UTC",
+    "SET LOCAL ... DEFAULT shows the default value"
+  );
+
+  eval.commit_local();
+  assert_eq!(
+    time_zone(&mut eval),
+    "Europe/Paris",
+    "the session value returns after the transaction"
+  );
+}
+
+#[test]
+fn session_set_survives_transaction_end_while_local_overlay_does_not() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  set_config(&mut eval, "Europe/Paris", false);
+  set_config(&mut eval, "Asia/Shanghai", true);
+  assert_eq!(time_zone(&mut eval), "Asia/Shanghai");
+
+  eval.commit_local();
+  assert_eq!(
+    time_zone(&mut eval),
+    "Europe/Paris",
+    "the session value stays and the local overlay is dropped"
+  );
+}
