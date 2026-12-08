@@ -551,31 +551,35 @@ impl PluginRegistry {
 /// Registers every object contributed by `plugin`, recording exact ownership.
 fn register_contribution_into(state: &mut DbPluginState, entry: &BuiltinEntry) -> Contribution {
   let mut contribution = Contribution::default();
-  for func in entry.func_li {
+  for func in &entry.func_li {
     let sig = FuncSig {
-      name: func.name.clone(),
-      arg_ty_li: func.arg_ty_li.clone(),
+      name: func.name.to_string(),
+      arg_ty_li: func.arg_ty_li.to_vec(),
       variadic: func.variadic,
     };
-    if !contribution.func_name_li.contains(&func.name) {
-      contribution.func_name_li.push(func.name.clone());
+    if !contribution
+      .func_name_li
+      .iter()
+      .any(|name| name == func.name.as_ref())
+    {
+      contribution.func_name_li.push(func.name.to_string());
     }
     register_func_into(state, func.clone());
     contribution.func_sig_li.push(sig);
   }
-  for op in entry.op_li {
+  for op in &entry.op_li {
     register_op_into(state, op.clone());
     contribution.op_def_li.push(op.clone());
   }
-  for ty in entry.type_li {
-    contribution.type_name_li.push(ty.name.clone());
+  for ty in &entry.type_li {
+    contribution.type_name_li.push(ty.name.to_string());
     register_type_into(state, ty.clone());
   }
-  for guc in entry.guc_li {
-    contribution.guc_name_li.push(guc.name.clone());
+  for guc in &entry.guc_li {
+    contribution.guc_name_li.push(guc.name.to_string());
     register_guc_into(state, guc.clone());
   }
-  for am in entry.index_am_li {
+  for am in &entry.index_am_li {
     merge_index_am_into(state, am);
     contribution.index_am_li.push(am.clone());
   }

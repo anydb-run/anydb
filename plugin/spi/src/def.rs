@@ -77,10 +77,13 @@ impl PluginManifest {
 }
 
 /// Operator metadata exported by an extension (`CREATE OPERATOR`).
+///
+/// Built-in providers keep every textual field borrowed from a `'static`
+/// literal, while dynamically loaded extensions fill them with owned values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginOpDef {
   /// SQL operator token such as `%`, `<->`, `@>`, `?`, or `->`.
-  pub symbol: String,
+  pub symbol: Cow<'static, str>,
   /// Left operand type, or `None` for prefix unary operators.
   pub left_ty: Option<SqlType>,
   /// Right operand type.
@@ -88,42 +91,115 @@ pub struct PluginOpDef {
   /// Operator return type.
   pub ret_ty: SqlType,
   /// Canonical lower-case plugin function backing this operator.
-  pub func_name: String,
+  pub func_name: Cow<'static, str>,
+}
+
+impl PluginOpDef {
+  /// Builds a binary operator definition from static literals.
+  #[must_use]
+  pub const fn static_binary(
+    symbol: &'static str,
+    left_ty: Option<SqlType>,
+    right_ty: SqlType,
+    ret_ty: SqlType,
+    func_name: &'static str,
+  ) -> Self {
+    Self {
+      symbol: Cow::Borrowed(symbol),
+      left_ty,
+      right_ty,
+      ret_ty,
+      func_name: Cow::Borrowed(func_name),
+    }
+  }
 }
 
 /// Custom or domain-like SQL type exported by an extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginTypeDef {
   /// Canonical lower-case SQL type name (e.g. `citext`, `hstore`).
-  pub name: String,
+  pub name: Cow<'static, str>,
   /// Underlying physical storage/execution type used inside `anydb`.
   pub base_ty: SqlType,
   /// Whether equality and ordering comparisons ignore ASCII case.
   pub case_insensitive: bool,
   /// Optional text input routine (`CREATE TYPE ... (INPUT = ...)`).
-  pub input_func: Option<String>,
+  pub input_func: Option<Cow<'static, str>>,
   /// Optional text output routine (`CREATE TYPE ... (OUTPUT = ...)`).
-  pub output_func: Option<String>,
+  pub output_func: Option<Cow<'static, str>>,
+}
+
+impl PluginTypeDef {
+  /// Builds a type definition from static literals.
+  #[must_use]
+  pub const fn static_def(
+    name: &'static str,
+    base_ty: SqlType,
+    case_insensitive: bool,
+    input_func: Option<&'static str>,
+    output_func: Option<&'static str>,
+  ) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      base_ty,
+      case_insensitive,
+      input_func: match input_func {
+        Some(func) => Some(Cow::Borrowed(func)),
+        None => None,
+      },
+      output_func: match output_func {
+        Some(func) => Some(Cow::Borrowed(func)),
+        None => None,
+      },
+    }
+  }
 }
 
 /// Custom GUC configuration variable registered by an extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginGucDef {
   /// Qualified name such as `pg_trgm.similarity_threshold`.
-  pub name: String,
+  pub name: Cow<'static, str>,
   /// Initial text representation.
-  pub default_val: String,
+  pub default_val: Cow<'static, str>,
   /// Short description.
-  pub short_desc: String,
+  pub short_desc: Cow<'static, str>,
+}
+
+impl PluginGucDef {
+  /// Builds a GUC definition from static literals.
+  #[must_use]
+  pub const fn static_def(
+    name: &'static str,
+    default_val: &'static str,
+    short_desc: &'static str,
+  ) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      default_val: Cow::Borrowed(default_val),
+      short_desc: Cow::Borrowed(short_desc),
+    }
+  }
 }
 
 /// Custom index access method / operator class exported by an extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginIndexAmDef {
   /// Access method name (e.g. `hnsw`, `gin`, `gist`).
-  pub name: String,
+  pub name: Cow<'static, str>,
   /// Operator class names registered for this access method.
-  pub opclass_li: Vec<String>,
+  pub opclass_li: Cow<'static, [Cow<'static, str>]>,
+}
+
+impl PluginIndexAmDef {
+  /// Builds an access-method definition from a static operator-class table.
+  #[must_use]
+  pub const fn static_def(name: &'static str, opclass_li: &'static [Cow<'static, str>]) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      opclass_li: Cow::Borrowed(opclass_li),
+    }
+  }
 }
 
 /// Result row yielded by [`crate::PluginHost::exec_sql`].

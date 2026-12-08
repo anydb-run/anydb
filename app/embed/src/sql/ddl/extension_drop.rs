@@ -102,7 +102,7 @@ pub(super) async fn drop_extension_scope(
         .map_err(|err| *err)?;
       let mut state = state_rc.borrow_mut();
       for op in delta.into_op_li() {
-        state.push_registry(op);
+        state.push(DbUndoOp::Registry(op));
       }
     }
     None => {
@@ -127,7 +127,7 @@ pub(super) async fn drop_extension_scope(
       .map_err(store_diag)?;
     }
     if let Some(state_rc) = plugin_txn {
-      state_rc.borrow_mut().push_db(DbUndoOp::Ext {
+      state_rc.borrow_mut().push(DbUndoOp::Ext {
         scope,
         name: key.clone(),
         prev,

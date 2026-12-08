@@ -222,7 +222,7 @@ pub(super) fn build_snapshot_source(
     sig_tag.push(')');
     routine_li.push(RoutineMeta {
       oid: seed_oid(&sig_tag),
-      name: func.name.clone(),
+      name: func.name.to_string(),
       namespace_oid,
       arg_ty_li,
       arg_name_li: Vec::new(),
@@ -232,7 +232,7 @@ pub(super) fn build_snapshot_source(
       volatile,
       strict: func.strict,
       lang: 13,
-      src: func.name,
+      src: func.name.to_string(),
     });
   }
   // `pg_inherits` rows are the partition-tree edges the directory knows about.

@@ -2,7 +2,7 @@
 //! per-database embedding state.
 
 use anydb_base::{SchemaId, SqlType, TimeoutBudget};
-use anydb_plugin_spi::{PluginScope, PluginUndoOp};
+use anydb_plugin_spi::{PluginDelta, PluginScope, PluginUndoOp};
 
 use crate::{
   engine::EngineCtx,
@@ -38,59 +38,11 @@ pub(crate) enum DbUndoOp {
 }
 
 /// Transaction-scoped plugin undo log shared by the registry and `EmbedDbState`.
-#[derive(Debug)]
-pub(crate) struct PluginTxnState {
-  scope: PluginScope,
-  /// Single reverse-operation log covering registry and database-view state.
-  pub(crate) undo_li: Vec<DbUndoOp>,
-}
-
-impl PluginTxnState {
-  /// Opens an empty transaction log for `scope`.
-  #[must_use]
-  pub(crate) fn new(scope: PluginScope) -> Self {
-    Self {
-      scope,
-      undo_li: Vec::new(),
-    }
-  }
-
-  /// Scope this log belongs to.
-  #[inline]
-  pub(crate) const fn scope(&self) -> PluginScope {
-    self.scope
-  }
-
-  /// Current undo mark.
-  #[must_use]
-  pub(crate) fn mark(&self) -> usize {
-    self.undo_li.len()
-  }
-
-  /// Queues one registry reverse operation.
-  #[inline]
-  pub(crate) fn push_registry(&mut self, op: PluginUndoOp) {
-    self.undo_li.push(DbUndoOp::Registry(op));
-  }
-
-  /// Queues one database-view reverse operation.
-  #[inline]
-  pub(crate) fn push_db(&mut self, op: DbUndoOp) {
-    self.undo_li.push(op);
-  }
-
-  /// Drops every operation after `mark` and returns them in reverse order.
-  pub(crate) fn rollback_to(&mut self, mark: usize) -> Vec<DbUndoOp> {
-    let mut op_li = self.undo_li.split_off(mark.min(self.undo_li.len()));
-    op_li.reverse();
-    op_li
-  }
-
-  /// Takes every queued operation in reverse execution order.
-  pub(crate) fn take_all(&mut self) -> Vec<DbUndoOp> {
-    self.rollback_to(0)
-  }
-}
+///
+/// This is the single savepoint container: it reuses the SPI's generic
+/// [`PluginDelta`] with the app-level [`DbUndoOp`] superset, so registry and
+/// database-view reverse operations share one log rather than mirroring it.
+pub(crate) type PluginTxnState = PluginDelta<DbUndoOp>;
 
 /// Reverts one unified plugin undo list against the registry and the host.
 pub(crate) async fn revert_plugin_undo(

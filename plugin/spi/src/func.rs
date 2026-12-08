@@ -25,6 +25,9 @@ pub type SetPluginFn =
 /// Bare function pointer for static set-returning plugin functions.
 pub type SetPluginFnPtr = fn(&[OwnedDatum], &mut dyn PluginHost) -> Result<Vec<Vec<OwnedDatum>>>;
 
+/// One output column of a table-returning function: its name and SQL type.
+pub type PluginOutCol = (Cow<'static, str>, SqlType);
+
 /// Callable implementation of one registered plugin function.
 ///
 /// Built-in extensions use the bare function-pointer variants on every call
@@ -62,16 +65,20 @@ impl PluginFuncHandler {
 }
 
 /// Declarative definition and handler for one SQL function contributed by an extension.
+///
+/// Built-in providers populate the textual and slice metadata with `'static`
+/// borrows so their descriptor tables can live in read-only memory, while
+/// dynamically loaded extensions use owned `Cow::Owned` values.
 #[derive(Debug, Clone)]
 pub struct PluginFuncDef {
   /// Lower-case SQL function name.
-  pub name: String,
+  pub name: Cow<'static, str>,
   /// Positional input parameter types.
-  pub arg_ty_li: Vec<SqlType>,
+  pub arg_ty_li: Cow<'static, [SqlType]>,
   /// Primary return SQL type.
   pub ret_ty: SqlType,
   /// Optional multi-column output schema for `SETOF record` / `TABLE(...)` SRFs.
-  pub out_col_li: Vec<(String, SqlType)>,
+  pub out_col_li: Cow<'static, [PluginOutCol]>,
   /// Whether the function accepts trailing extra/optional arguments.
   pub variadic: bool,
   /// PostgreSQL `STRICT`: returns `NULL` automatically when any input is `NULL`.
@@ -91,10 +98,10 @@ impl PluginFuncDef {
     handler: ScalarPluginFn,
   ) -> Self {
     Self {
-      name: name.into().to_ascii_lowercase(),
-      arg_ty_li,
+      name: Cow::Owned(name.into().to_ascii_lowercase()),
+      arg_ty_li: Cow::Owned(arg_ty_li),
       ret_ty,
-      out_col_li: Vec::new(),
+      out_col_li: Cow::Borrowed(&[]),
       variadic: false,
       strict: true,
       volatility: PluginVolatility::Immutable,
@@ -110,10 +117,10 @@ impl PluginFuncDef {
     handler: SetPluginFn,
   ) -> Self {
     Self {
-      name: name.into().to_ascii_lowercase(),
-      arg_ty_li,
+      name: Cow::Owned(name.into().to_ascii_lowercase()),
+      arg_ty_li: Cow::Owned(arg_ty_li),
       ret_ty,
-      out_col_li: Vec::new(),
+      out_col_li: Cow::Borrowed(&[]),
       variadic: false,
       strict: true,
       volatility: PluginVolatility::Immutable,
@@ -129,10 +136,10 @@ impl PluginFuncDef {
     handler: ScalarPluginFnPtr,
   ) -> Self {
     Self {
-      name: name.into().to_ascii_lowercase(),
-      arg_ty_li,
+      name: Cow::Owned(name.into().to_ascii_lowercase()),
+      arg_ty_li: Cow::Owned(arg_ty_li),
       ret_ty,
-      out_col_li: Vec::new(),
+      out_col_li: Cow::Borrowed(&[]),
       variadic: false,
       strict: true,
       volatility: PluginVolatility::Immutable,
@@ -148,10 +155,51 @@ impl PluginFuncDef {
     handler: SetPluginFnPtr,
   ) -> Self {
     Self {
-      name: name.into().to_ascii_lowercase(),
-      arg_ty_li,
+      name: Cow::Owned(name.into().to_ascii_lowercase()),
+      arg_ty_li: Cow::Owned(arg_ty_li),
       ret_ty,
-      out_col_li: Vec::new(),
+      out_col_li: Cow::Borrowed(&[]),
+      variadic: false,
+      strict: true,
+      volatility: PluginVolatility::Immutable,
+      handler: PluginFuncHandler::SetReturningPtr(handler),
+    }
+  }
+
+  /// Builds a strict immutable scalar function from static literals so the
+  /// descriptor can live in read-only memory.
+  #[must_use]
+  pub const fn static_scalar(
+    name: &'static str,
+    arg_ty_li: &'static [SqlType],
+    ret_ty: SqlType,
+    handler: ScalarPluginFnPtr,
+  ) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      arg_ty_li: Cow::Borrowed(arg_ty_li),
+      ret_ty,
+      out_col_li: Cow::Borrowed(&[]),
+      variadic: false,
+      strict: true,
+      volatility: PluginVolatility::Immutable,
+      handler: PluginFuncHandler::ScalarPtr(handler),
+    }
+  }
+
+  /// Builds a strict immutable set-returning function from static literals.
+  #[must_use]
+  pub const fn static_set(
+    name: &'static str,
+    arg_ty_li: &'static [SqlType],
+    ret_ty: SqlType,
+    handler: SetPluginFnPtr,
+  ) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      arg_ty_li: Cow::Borrowed(arg_ty_li),
+      ret_ty,
+      out_col_li: Cow::Borrowed(&[]),
       variadic: false,
       strict: true,
       volatility: PluginVolatility::Immutable,
@@ -162,8 +210,35 @@ impl PluginFuncDef {
   /// Declares multi-column output schema for table-returning SRFs.
   #[must_use]
   pub fn with_out_col_li(mut self, out_col_li: Vec<(String, SqlType)>) -> Self {
-    self.out_col_li = out_col_li;
+    self.out_col_li = Cow::Owned(
+      out_col_li
+        .into_iter()
+        .map(|(name, ty)| (Cow::Owned(name), ty))
+        .collect(),
+    );
     self
+  }
+
+  /// Builds a strict immutable set-returning function with a static output
+  /// schema so the whole descriptor can live in read-only memory.
+  #[must_use]
+  pub const fn static_set_cols(
+    name: &'static str,
+    arg_ty_li: &'static [SqlType],
+    ret_ty: SqlType,
+    out_col_li: &'static [PluginOutCol],
+    handler: SetPluginFnPtr,
+  ) -> Self {
+    Self {
+      name: Cow::Borrowed(name),
+      arg_ty_li: Cow::Borrowed(arg_ty_li),
+      ret_ty,
+      out_col_li: Cow::Borrowed(out_col_li),
+      variadic: false,
+      strict: true,
+      volatility: PluginVolatility::Immutable,
+      handler: PluginFuncHandler::SetReturningPtr(handler),
+    }
   }
 
   /// Marks `strict` behavior (`false` = `CALLED ON NULL INPUT`).
@@ -197,8 +272,8 @@ impl PluginFuncDef {
   #[inline]
   pub fn invoker(&self) -> PluginInvoker<'_> {
     PluginInvoker {
-      name: &self.name,
-      arg_ty_li: &self.arg_ty_li,
+      name: self.name.as_ref(),
+      arg_ty_li: self.arg_ty_li.as_ref(),
       variadic: self.variadic,
       strict: self.strict,
       returns_set: self.returns_set(),

@@ -425,7 +425,7 @@ fn func_match_score(actual_li: &[SqlType], func: &PluginFuncDef) -> Option<u32> 
     return None;
   }
   let mut score = 0_u32;
-  for (actual, target) in actual_li.iter().zip(&func.arg_ty_li) {
+  for (actual, target) in actual_li.iter().zip(func.arg_ty_li.iter()) {
     score = score.saturating_add(type_match_score(*actual, *target)?);
   }
   if func.variadic && actual_li.len() > fixed {

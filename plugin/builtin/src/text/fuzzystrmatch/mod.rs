@@ -28,18 +28,17 @@ impl PgPlugin for FuzzyStrMatchPlugin {
     }
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn(
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar(
         "levenshtein",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Int4,
         levenshtein::fn_levenshtein,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "levenshtein",
-        vec![
+        &[
           SqlType::Text,
           SqlType::Text,
           SqlType::Int4,
@@ -49,15 +48,15 @@ impl PgPlugin for FuzzyStrMatchPlugin {
         SqlType::Int4,
         levenshtein::fn_levenshtein_cost,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "levenshtein_less_equal",
-        vec![SqlType::Text, SqlType::Text, SqlType::Int4],
+        &[SqlType::Text, SqlType::Text, SqlType::Int4],
         SqlType::Int4,
         levenshtein::fn_levenshtein_less_equal,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "levenshtein_less_equal",
-        vec![
+        &[
           SqlType::Text,
           SqlType::Text,
           SqlType::Int4,
@@ -68,50 +67,49 @@ impl PgPlugin for FuzzyStrMatchPlugin {
         SqlType::Int4,
         levenshtein::fn_levenshtein_less_equal_cost,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "soundex",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Text,
         soundex::fn_soundex,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "text_soundex",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Text,
         soundex::fn_soundex,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "difference",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Int4,
         soundex::fn_difference,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "metaphone",
-        vec![SqlType::Text, SqlType::Int4],
+        &[SqlType::Text, SqlType::Int4],
         SqlType::Text,
         metaphone::fn_metaphone,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "dmetaphone",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Text,
         dmetaphone::fn_dmetaphone,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "dmetaphone_alt",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Text,
         dmetaphone::fn_dmetaphone_alt,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "daitch_mokotoff",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::TextArray,
         daitch::fn_daitch_mokotoff,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 }

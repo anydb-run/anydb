@@ -59,100 +59,98 @@ impl PgPlugin for PgCryptoPlugin {
     }
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn("gen_random_uuid", vec![], SqlType::Uuid, fn_gen_random_uuid)
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar("gen_random_uuid", &[], SqlType::Uuid, fn_gen_random_uuid)
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "gen_random_bytes",
-        vec![SqlType::Int4],
+        &[SqlType::Int4],
         SqlType::Bytea,
         fn_gen_random_bytes,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "digest",
-        vec![SqlType::AnyNonArray, SqlType::Text],
+        &[SqlType::AnyNonArray, SqlType::Text],
         SqlType::Bytea,
         fn_digest,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hmac",
-        vec![SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
+        &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
         SqlType::Bytea,
         fn_hmac,
       ),
-      PluginFuncDef::scalar_fn("gen_salt", vec![SqlType::Text], SqlType::Text, fn_gen_salt)
+      PluginFuncDef::static_scalar("gen_salt", &[SqlType::Text], SqlType::Text, fn_gen_salt)
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "gen_salt",
-        vec![SqlType::Text, SqlType::Int4],
+        &[SqlType::Text, SqlType::Int4],
         SqlType::Text,
         fn_gen_salt,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "crypt",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_crypt,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_encrypt",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_encrypt,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_encrypt",
-        vec![SqlType::Text, SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_encrypt,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_encrypt_bytea",
-        vec![SqlType::Bytea, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_encrypt,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_encrypt_bytea",
-        vec![SqlType::Bytea, SqlType::Text, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_encrypt,
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_decrypt",
-        vec![SqlType::Bytea, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text],
         SqlType::Text,
         fn_pgp_sym_decrypt,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_decrypt",
-        vec![SqlType::Bytea, SqlType::Text, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_pgp_sym_decrypt,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_decrypt_bytea",
-        vec![SqlType::Bytea, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_decrypt_bytea,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "pgp_sym_decrypt_bytea",
-        vec![SqlType::Bytea, SqlType::Text, SqlType::Text],
+        &[SqlType::Bytea, SqlType::Text, SqlType::Text],
         SqlType::Bytea,
         fn_pgp_sym_decrypt_bytea,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 }
 

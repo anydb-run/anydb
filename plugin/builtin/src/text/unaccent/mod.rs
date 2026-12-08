@@ -32,19 +32,17 @@ impl PgPlugin for UnaccentPlugin {
     }
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn("unaccent", vec![SqlType::Text], SqlType::Text, fn_unaccent),
-      PluginFuncDef::scalar_fn(
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar("unaccent", &[SqlType::Text], SqlType::Text, fn_unaccent),
+      PluginFuncDef::static_scalar(
         "unaccent",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_unaccent_dict,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 }
 

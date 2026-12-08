@@ -97,14 +97,18 @@ pub enum PluginUndoOp {
 }
 
 /// Savepoint-aware undo log for one database scope.
+///
+/// The log is generic over its reverse-operation type so the plugin SPI and
+/// the embedded engine share one container implementation: the SPI queues
+/// [`PluginUndoOp`] while `app/embed` queues its `DbUndoOp` superset.
 #[derive(Debug, Clone)]
-pub struct PluginDelta {
+pub struct PluginDelta<T = PluginUndoOp> {
   scope: PluginScope,
-  undo_li: Vec<PluginUndoOp>,
+  undo_li: Vec<T>,
 }
 
-impl PluginDelta {
-  /// Starts an empty delta for `scope`.
+impl<T> PluginDelta<T> {
+  /// Starts an empty log for `scope`.
   #[must_use]
   pub fn new(scope: PluginScope) -> Self {
     Self {
@@ -113,7 +117,7 @@ impl PluginDelta {
     }
   }
 
-  /// Scope this delta belongs to.
+  /// Scope this log belongs to.
   #[inline]
   pub const fn scope(&self) -> PluginScope {
     self.scope
@@ -133,7 +137,7 @@ impl PluginDelta {
 
   /// Queues one reverse operation.
   #[inline]
-  pub fn push(&mut self, op: PluginUndoOp) {
+  pub fn push(&mut self, op: T) {
     self.undo_li.push(op);
   }
 
@@ -145,19 +149,19 @@ impl PluginDelta {
 
   /// Drops every reverse operation after `savepoint` and returns them in
   /// reverse execution order.
-  pub fn rollback_to(&mut self, savepoint: usize) -> Vec<PluginUndoOp> {
+  pub fn rollback_to(&mut self, savepoint: usize) -> Vec<T> {
     let mut op_li = self.undo_li.split_off(savepoint.min(self.undo_li.len()));
     op_li.reverse();
     op_li
   }
 
   /// Takes every queued reverse operation in reverse execution order.
-  pub fn take_all(&mut self) -> Vec<PluginUndoOp> {
+  pub fn take_all(&mut self) -> Vec<T> {
     self.rollback_to(0)
   }
 
-  /// Consumes the delta and returns its operations in insertion order.
-  pub fn into_op_li(self) -> Vec<PluginUndoOp> {
+  /// Consumes the log and returns its operations in insertion order.
+  pub fn into_op_li(self) -> Vec<T> {
     self.undo_li
   }
 }
@@ -390,14 +394,14 @@ impl DbPluginState {
 
   /// Removes one operator overload.
   pub(crate) fn remove_op(&mut self, op: &PluginOpDef) {
-    let empty = if let Some(entry) = self.op_map.get_mut(&op.symbol) {
+    let empty = if let Some(entry) = self.op_map.get_mut(op.symbol.as_ref()) {
       entry.retain(|item| !(item.left_ty == op.left_ty && item.right_ty == op.right_ty));
       entry.is_empty()
     } else {
       false
     };
     if empty {
-      self.op_map.remove(&op.symbol);
+      self.op_map.remove(op.symbol.as_ref());
     }
   }
 
@@ -407,6 +411,7 @@ impl DbPluginState {
     let empty = if let Some(entry) = self.index_am_map.get_mut(&key) {
       entry
         .opclass_li
+        .to_mut()
         .retain(|opclass| !owned.opclass_li.contains(opclass));
       entry.opclass_li.is_empty()
     } else {
@@ -424,7 +429,7 @@ pub struct BuiltinCatalog {
   pub(crate) map: HashMap<String, BuiltinEntry>,
 }
 
-/// Captured provider plus its immutable descriptor slices.
+/// Captured provider plus its immutable descriptor lists.
 #[derive(Clone)]
 pub(crate) struct BuiltinEntry {
   /// Lifecycle provider used by `CREATE`/`DROP EXTENSION`.
@@ -432,15 +437,15 @@ pub(crate) struct BuiltinEntry {
   /// Extension metadata.
   pub(crate) manifest: PluginManifest,
   /// Functions contributed on install.
-  pub(crate) func_li: &'static [PluginFuncDef],
+  pub(crate) func_li: Vec<PluginFuncDef>,
   /// Operators contributed on install.
-  pub(crate) op_li: &'static [PluginOpDef],
+  pub(crate) op_li: Vec<PluginOpDef>,
   /// Types contributed on install.
-  pub(crate) type_li: &'static [PluginTypeDef],
+  pub(crate) type_li: Vec<PluginTypeDef>,
   /// GUCs contributed on install.
-  pub(crate) guc_li: &'static [PluginGucDef],
+  pub(crate) guc_li: Vec<PluginGucDef>,
   /// Index access methods contributed on install.
-  pub(crate) index_am_li: &'static [PluginIndexAmDef],
+  pub(crate) index_am_li: Vec<PluginIndexAmDef>,
 }
 
 impl fmt::Debug for BuiltinEntry {

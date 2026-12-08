@@ -50,3 +50,26 @@ zmij = "1.0.23"
 ctor = "1.0.14"
 log_init = "0.1.40"
 proptest = "1.12.0"
+
+# These suites evaluate MariaDB-specific parser and MATCH ... AGAINST
+# semantics, so the dialect feature must be enabled to compile them.
+[[test]]
+name = "mariadb_semantics_test"
+path = "tests/mariadb_semantics_test.rs"
+required-features = ["mariadb"]
+
+[[test]]
+name = "match_against_test"
+path = "tests/match_against_test.rs"
+required-features = ["mariadb"]
+
+# Oracle built-ins are compiled only with the `oracle` dialect feature.
+[[test]]
+name = "oracle_builtin_test"
+path = "tests/oracle_builtin_test.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_regression_test"
+path = "tests/oracle_regression_test.rs"
+required-features = ["oracle"]

@@ -23,6 +23,7 @@ pub(crate) mod text_abi;
 pub(crate) mod varlena;
 
 use std::{
+  borrow::Cow,
   env::{current_exe, var},
   fs::{read_dir, read_to_string},
   path::PathBuf,
@@ -351,10 +352,10 @@ impl PgAbiHost {
     };
 
     Ok(PluginFuncDef {
-      name: ascii_lower(spec.sql_name).into_owned(),
-      arg_ty_li: spec.arg_ty_li,
+      name: Cow::Owned(ascii_lower(spec.sql_name).into_owned()),
+      arg_ty_li: Cow::Owned(spec.arg_ty_li),
       ret_ty,
-      out_col_li: Vec::new(),
+      out_col_li: Cow::Borrowed(&[]),
       variadic: false,
       strict,
       volatility: spec.volatility,
@@ -505,7 +506,11 @@ impl PgAbiHost {
       }
     }
 
-    let before_set: HashSet<String> = registry.all_func_li().into_iter().map(|f| f.name).collect();
+    let before_set: HashSet<String> = registry
+      .all_func_li()
+      .into_iter()
+      .map(|f| f.name.to_string())
+      .collect();
     let type_def_li = parse_created_type_li(&prepared.stmt_li);
 
     for stmt in prepared.stmt_li {
@@ -520,17 +525,17 @@ impl PgAbiHost {
     let mut new_sig_li = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for f in registry.all_func_li() {
-      if !before_set.contains(&f.name) && seen.insert(f.name.clone()) {
-        new_func_li.push(f.name.clone());
+      if !before_set.contains(f.name.as_ref()) && seen.insert(f.name.to_string()) {
+        new_func_li.push(f.name.to_string());
         new_sig_li.push(FuncSig {
-          name: f.name,
-          arg_ty_li: f.arg_ty_li,
+          name: f.name.to_string(),
+          arg_ty_li: f.arg_ty_li.to_vec(),
           variadic: f.variadic,
         });
       }
     }
 
-    let type_name_li = type_def_li.iter().map(|ty| ty.name.clone()).collect();
+    let type_name_li = type_def_li.iter().map(|ty| ty.name.to_string()).collect();
     let ext = InstalledExtension {
       oid: 0,
       name: prepared.name,
@@ -612,10 +617,10 @@ pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
   };
   Some(PluginTypeDef {
     case_insensitive: name == "citext",
-    input_func: type_routine_name(rest, rest_lower, "input"),
-    output_func: type_routine_name(rest, rest_lower, "output"),
+    input_func: type_routine_name(rest, rest_lower, "input").map(Cow::Owned),
+    output_func: type_routine_name(rest, rest_lower, "output").map(Cow::Owned),
     base_ty,
-    name,
+    name: Cow::Owned(name),
   })
 }
 

@@ -55,35 +55,33 @@ impl PgPlugin for UuidOsspPlugin {
     }
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn("uuid_generate_v1", vec![], SqlType::Uuid, fn_uuid_v1)
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar("uuid_generate_v1", &[], SqlType::Uuid, fn_uuid_v1)
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn("uuid_generate_v1mc", vec![], SqlType::Uuid, fn_uuid_v1mc)
+      PluginFuncDef::static_scalar("uuid_generate_v1mc", &[], SqlType::Uuid, fn_uuid_v1mc)
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "uuid_generate_v3",
-        vec![SqlType::AnyNonArray, SqlType::Text],
+        &[SqlType::AnyNonArray, SqlType::Text],
         SqlType::Uuid,
         fn_uuid_v3,
       ),
-      PluginFuncDef::scalar_fn("uuid_generate_v4", vec![], SqlType::Uuid, fn_uuid_v4)
+      PluginFuncDef::static_scalar("uuid_generate_v4", &[], SqlType::Uuid, fn_uuid_v4)
         .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "uuid_generate_v5",
-        vec![SqlType::AnyNonArray, SqlType::Text],
+        &[SqlType::AnyNonArray, SqlType::Text],
         SqlType::Uuid,
         fn_uuid_v5,
       ),
-      PluginFuncDef::scalar_fn("uuid_nil", vec![], SqlType::Uuid, fn_uuid_nil),
-      PluginFuncDef::scalar_fn("uuid_ns_dns", vec![], SqlType::Uuid, fn_uuid_ns_dns),
-      PluginFuncDef::scalar_fn("uuid_ns_url", vec![], SqlType::Uuid, fn_uuid_ns_url),
-      PluginFuncDef::scalar_fn("uuid_ns_oid", vec![], SqlType::Uuid, fn_uuid_ns_oid),
-      PluginFuncDef::scalar_fn("uuid_ns_x500", vec![], SqlType::Uuid, fn_uuid_ns_x500),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+      PluginFuncDef::static_scalar("uuid_nil", &[], SqlType::Uuid, fn_uuid_nil),
+      PluginFuncDef::static_scalar("uuid_ns_dns", &[], SqlType::Uuid, fn_uuid_ns_dns),
+      PluginFuncDef::static_scalar("uuid_ns_url", &[], SqlType::Uuid, fn_uuid_ns_url),
+      PluginFuncDef::static_scalar("uuid_ns_oid", &[], SqlType::Uuid, fn_uuid_ns_oid),
+      PluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid, fn_uuid_ns_x500),
+    ];
+    LI.to_vec()
   }
 }
 

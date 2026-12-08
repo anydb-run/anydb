@@ -117,7 +117,7 @@ impl<C: CatalogView> Binder<'_, C> {
       if !def.out_col_li.is_empty() {
         for (idx, (cname, cty)) in def.out_col_li.iter().enumerate() {
           col_li.push(BoundColumn {
-            name: LocalHipStr::from(cname.as_str()),
+            name: LocalHipStr::from(cname.as_ref()),
             sql_type: *cty,
             typmod: -1,
             nullable: true,
@@ -261,7 +261,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
     let plan = self.make_node(PlanNode::TableFunc(TableFuncNode {
       func,
-      ext_func_name: ext_def.as_ref().map(|d| LocalHipStr::from(d.name.as_str())),
+      ext_func_name: ext_def.as_ref().map(|d| LocalHipStr::from(d.name.as_ref())),
       arg_li,
       ordinality,
       col_len,

@@ -403,7 +403,7 @@ impl EmbedSqlSession {
     let mark = self
       .plugin_txn
       .as_ref()
-      .map_or(0, |state| state.borrow().mark());
+      .map_or(0, |state| state.borrow().savepoint());
     self.plugin_savepoint_li.push((name.to_owned(), mark));
     self
       .routine_savepoint_li

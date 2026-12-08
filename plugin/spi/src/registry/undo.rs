@@ -1,5 +1,7 @@
 //! Savepoint-aware reverse operations for `PluginDelta`.
 
+use std::borrow::Cow;
+
 use super::PluginRegistry;
 use crate::{
   def::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginTypeDef, normalize_ext_name},
@@ -78,8 +80,8 @@ fn restore_snapshot_into(
 }
 
 pub(super) fn register_func_into(state: &mut DbPluginState, mut func: PluginFuncDef) {
-  func.name = func.name.to_ascii_lowercase();
-  let entry = state.func_map.entry(func.name.clone()).or_default();
+  func.name = Cow::Owned(func.name.to_ascii_lowercase());
+  let entry = state.func_map.entry(func.name.to_string()).or_default();
   if let Some(existing) = entry
     .iter_mut()
     .find(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
@@ -91,7 +93,7 @@ pub(super) fn register_func_into(state: &mut DbPluginState, mut func: PluginFunc
 }
 
 pub(super) fn register_op_into(state: &mut DbPluginState, op: PluginOpDef) {
-  let entry = state.op_map.entry(op.symbol.clone()).or_default();
+  let entry = state.op_map.entry(op.symbol.to_string()).or_default();
   if let Some(existing) = entry
     .iter_mut()
     .find(|prev| prev.left_ty == op.left_ty && prev.right_ty == op.right_ty)
@@ -103,17 +105,17 @@ pub(super) fn register_op_into(state: &mut DbPluginState, op: PluginOpDef) {
 }
 
 pub(super) fn register_type_into(state: &mut DbPluginState, mut ty: PluginTypeDef) {
-  ty.name = ty.name.to_ascii_lowercase();
-  state.type_map.insert(ty.name.clone(), ty);
+  ty.name = Cow::Owned(ty.name.to_ascii_lowercase());
+  state.type_map.insert(ty.name.to_string(), ty);
 }
 
 pub(super) fn register_guc_into(state: &mut DbPluginState, mut guc: PluginGucDef) {
-  guc.name = guc.name.to_ascii_lowercase();
+  guc.name = Cow::Owned(guc.name.to_ascii_lowercase());
   state
     .guc_map
-    .entry(guc.name.clone())
-    .or_insert_with(|| guc.default_val.clone());
-  state.guc_def_map.insert(guc.name.clone(), guc);
+    .entry(guc.name.to_string())
+    .or_insert_with(|| guc.default_val.to_string());
+  state.guc_def_map.insert(guc.name.to_string(), guc);
 }
 
 pub(super) fn merge_index_am_into(state: &mut DbPluginState, am: &PluginIndexAmDef) {
@@ -122,12 +124,12 @@ pub(super) fn merge_index_am_into(state: &mut DbPluginState, am: &PluginIndexAmD
     .index_am_map
     .entry(key.clone())
     .or_insert_with(|| PluginIndexAmDef {
-      name: key,
-      opclass_li: Vec::new(),
+      name: Cow::Owned(key),
+      opclass_li: Cow::Owned(Vec::new()),
     });
-  for opclass in &am.opclass_li {
+  for opclass in am.opclass_li.iter() {
     if !entry.opclass_li.contains(opclass) {
-      entry.opclass_li.push(opclass.clone());
+      entry.opclass_li.to_mut().push(opclass.clone());
     }
   }
 }

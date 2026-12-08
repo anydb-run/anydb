@@ -43,14 +43,17 @@ pub(super) fn register_script_type_li(
     let mut registry = engine.plugin_reg.borrow_mut();
     for ty in &type_li {
       registry.register_type_in(scope, ty.clone());
-      let undo = PluginUndoOp::RemoveType(ty.name.clone());
+      let undo = PluginUndoOp::RemoveType(ty.name.to_string());
       match plugin_txn {
-        Some(state_rc) => state_rc.borrow_mut().push_registry(undo),
+        Some(state_rc) => state_rc.borrow_mut().push(DbUndoOp::Registry(undo)),
         None => local_delta.push(undo),
       }
     }
   }
-  (type_li.into_iter().map(|ty| ty.name).collect(), local_delta)
+  (
+    type_li.into_iter().map(|ty| ty.name.to_string()).collect(),
+    local_delta,
+  )
 }
 
 #[cfg(feature = "pg_abi")]

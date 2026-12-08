@@ -32,7 +32,7 @@ pub(super) async fn install_builtin_scope(
   } = plugin;
   let scope = PluginScope::new(auth.tenant_id, auth.db_id);
   let mut local_delta = PluginDelta::new(scope);
-  let mark = plugin_txn.map(|state| state.borrow().mark());
+  let mark = plugin_txn.map(|state| state.borrow().savepoint());
   {
     let mut registry = engine.plugin_reg.borrow_mut();
     if !registry.is_installed_in(scope, name) {
@@ -44,7 +44,7 @@ pub(super) async fn install_builtin_scope(
             .map_err(|err| *err)?;
           let mut state = state_rc.borrow_mut();
           for op in delta.into_op_li() {
-            state.push_registry(op);
+            state.push(DbUndoOp::Registry(op));
           }
         }
         None => {
@@ -97,7 +97,9 @@ pub(super) fn record_extension_snapshot(
   if let Some(snapshot) = snapshot {
     state_rc
       .borrow_mut()
-      .push_registry(PluginUndoOp::RestoreInstalled(Box::new(snapshot)));
+      .push(DbUndoOp::Registry(PluginUndoOp::RestoreInstalled(
+        Box::new(snapshot),
+      )));
   }
 }
 
@@ -119,7 +121,7 @@ pub(super) fn record_installed_scope(
   if let Some(state_rc) = plugin_txn {
     state_rc
       .borrow_mut()
-      .push_registry(PluginUndoOp::RemoveInstalled(key));
+      .push(DbUndoOp::Registry(PluginUndoOp::RemoveInstalled(key)));
   }
   Ok(())
 }
@@ -138,7 +140,7 @@ pub(super) fn record_c_func_meta_scope(
     let prev = engine
       .plugin_host
       .c_func_meta_of(auth.tenant_id, auth.db_id, name);
-    state_rc.borrow_mut().push_db(DbUndoOp::CFuncMeta {
+    state_rc.borrow_mut().push(DbUndoOp::CFuncMeta {
       scope,
       name: name.to_ascii_lowercase(),
       prev,
@@ -181,7 +183,7 @@ pub(super) async fn persist_extension_record(
         .ext_record_of(auth.tenant_id, auth.db_id, &ext.name)
         .map(|record| (prev_schema, prev_object, record))
     });
-    state_rc.borrow_mut().push_db(DbUndoOp::Ext {
+    state_rc.borrow_mut().push(DbUndoOp::Ext {
       scope: PluginScope::new(auth.tenant_id, auth.db_id),
       name: normalize_ext_name(&ext.name),
       prev,
@@ -472,8 +474,8 @@ pub(super) async fn exec_create_extension(args: ExtCreateReq<'_>) -> PgResult<()
           .all_func_li_in(scope)
           .into_iter()
           .map(|f| FuncSig {
-            name: f.name,
-            arg_ty_li: f.arg_ty_li,
+            name: f.name.to_string(),
+            arg_ty_li: f.arg_ty_li.to_vec(),
             variadic: f.variadic,
           })
           .collect::<Vec<FuncSig>>()
@@ -501,8 +503,8 @@ pub(super) async fn exec_create_extension(args: ExtCreateReq<'_>) -> PgResult<()
           let mut reg = engine.plugin_reg.borrow_mut();
           for func in new_func_li {
             let sig = FuncSig {
-              name: func.name,
-              arg_ty_li: func.arg_ty_li,
+              name: func.name.to_string(),
+              arg_ty_li: func.arg_ty_li.to_vec(),
               variadic: func.variadic,
             };
             if !before_li.contains(&sig) {
@@ -534,15 +536,15 @@ pub(super) async fn exec_create_extension(args: ExtCreateReq<'_>) -> PgResult<()
         let mut new_func_sig_li = Vec::new();
         for f in engine.plugin_reg.borrow().all_func_li_in(scope) {
           let sig = FuncSig {
-            name: f.name.clone(),
-            arg_ty_li: f.arg_ty_li,
+            name: f.name.to_string(),
+            arg_ty_li: f.arg_ty_li.to_vec(),
             variadic: f.variadic,
           };
           if before_func_li.contains(&sig) {
             continue;
           }
-          if !new_func_li.contains(&f.name) {
-            new_func_li.push(f.name);
+          if !new_func_li.iter().any(|name| name == f.name.as_ref()) {
+            new_func_li.push(f.name.to_string());
           }
           new_func_sig_li.push(sig);
         }

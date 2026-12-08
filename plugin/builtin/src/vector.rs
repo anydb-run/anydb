@@ -49,200 +49,178 @@ impl PgPlugin for PgVectorPlugin {
     }
   }
 
-  fn type_li(&self) -> &'static [PluginTypeDef] {
-    thread_local! {
-      static LI: &'static [PluginTypeDef] = Box::leak(vec![
-      PluginTypeDef {
-        name: String::from("vector"),
-        base_ty: SqlType::Vector,
-        case_insensitive: false,
-        input_func: Some(String::from("vector_in")),
-        output_func: Some(String::from("vector_out")),
-      },
-      PluginTypeDef {
-        name: String::from("halfvec"),
-        base_ty: SqlType::Vector,
-        case_insensitive: false,
-        input_func: Some(String::from("halfvec_in")),
-        output_func: Some(String::from("halfvec_out")),
-      },
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn type_li(&self) -> Vec<PluginTypeDef> {
+    const LI: &[PluginTypeDef] = &[
+      PluginTypeDef::static_def(
+        "vector",
+        SqlType::Vector,
+        false,
+        Some("vector_in"),
+        Some("vector_out"),
+      ),
+      PluginTypeDef::static_def(
+        "halfvec",
+        SqlType::Vector,
+        false,
+        Some("halfvec_in"),
+        Some("halfvec_out"),
+      ),
+    ];
+    LI.to_vec()
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn(
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar(
         "l2_distance",
-        vec![SqlType::Vector, SqlType::Vector],
+        &[SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
         fn_l2_distance,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "cosine_distance",
-        vec![SqlType::Vector, SqlType::Vector],
+        &[SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
         fn_cosine_distance,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "inner_product",
-        vec![SqlType::Vector, SqlType::Vector],
+        &[SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
         fn_inner_product,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "vector_negative_inner_product",
-        vec![SqlType::Vector, SqlType::Vector],
+        &[SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
         fn_negative_inner_product,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "l1_distance",
-        vec![SqlType::Vector, SqlType::Vector],
+        &[SqlType::Vector, SqlType::Vector],
         SqlType::Float8,
         fn_l1_distance,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "vector_dims",
-        vec![SqlType::Vector],
+        &[SqlType::Vector],
         SqlType::Int4,
         fn_vector_dim,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "vector_norm",
-        vec![SqlType::Vector],
+        &[SqlType::Vector],
         SqlType::Float8,
         fn_vector_norm,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "l2_normalize",
-        vec![SqlType::Vector],
+        &[SqlType::Vector],
         SqlType::Vector,
         fn_l2_normalize,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "subvector",
-        vec![SqlType::Vector, SqlType::Int4, SqlType::Int4],
+        &[SqlType::Vector, SqlType::Int4, SqlType::Int4],
         SqlType::Vector,
         fn_subvector,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "binary_quantize",
-        vec![SqlType::Vector],
+        &[SqlType::Vector],
         SqlType::Text,
         fn_binary_quantize,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn op_li(&self) -> &'static [PluginOpDef] {
-    thread_local! {
-      static LI: &'static [PluginOpDef] = Box::leak(vec![
+  fn op_li(&self) -> Vec<PluginOpDef> {
+    const LI: &[PluginOpDef] = &[
       vec_op("<->", "l2_distance"),
       vec_op("<=>", "cosine_distance"),
       vec_op("<#>", "vector_negative_inner_product"),
       vec_op("<+>", "l1_distance"),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn guc_li(&self) -> &'static [PluginGucDef] {
-    thread_local! {
-      static LI: &'static [PluginGucDef] = Box::leak(vec![
-      guc(
+  fn guc_li(&self) -> Vec<PluginGucDef> {
+    const LI: &[PluginGucDef] = &[
+      PluginGucDef::static_def(
         "hnsw.ef_search",
         "40",
         "Sets the size of the dynamic candidate list for search.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "hnsw.iterative_scan",
         "off",
         "Sets the mode for iterative scans.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "hnsw.max_scan_tuples",
         "20000",
         "Sets the maximum number of tuples to scan for iterative scans.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "hnsw.scan_mem_multiplier",
         "1",
         "Sets the multiplier for the scanned tuples in iterative scans.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "ivfflat.probes",
         "1",
         "Sets the number of probes for search.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "ivfflat.iterative_scan",
         "off",
         "Sets the mode for iterative scans.",
       ),
-      guc(
+      PluginGucDef::static_def(
         "ivfflat.max_probes",
         "32768",
         "Sets the maximum number of probes for iterative scans.",
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
-    thread_local! {
-      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
-      PluginIndexAmDef {
-        name: String::from("hnsw"),
-        opclass_li: vec![
-          String::from("vector_l2_ops"),
-          String::from("vector_cosine_ops"),
-          String::from("vector_ip_ops"),
-          String::from("vector_l1_ops"),
-          String::from("halfvec_l2_ops"),
-          String::from("halfvec_cosine_ops"),
-          String::from("halfvec_ip_ops"),
-          String::from("halfvec_l1_ops"),
-        ],
-      },
-      PluginIndexAmDef {
-        name: String::from("ivfflat"),
-        opclass_li: vec![
-          String::from("vector_l2_ops"),
-          String::from("vector_cosine_ops"),
-          String::from("vector_ip_ops"),
-          String::from("halfvec_l2_ops"),
-          String::from("halfvec_cosine_ops"),
-          String::from("halfvec_ip_ops"),
-        ],
-      },
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
+    const HNSW: &[Cow<'static, str>] = &[
+      Cow::Borrowed("vector_l2_ops"),
+      Cow::Borrowed("vector_cosine_ops"),
+      Cow::Borrowed("vector_ip_ops"),
+      Cow::Borrowed("vector_l1_ops"),
+      Cow::Borrowed("halfvec_l2_ops"),
+      Cow::Borrowed("halfvec_cosine_ops"),
+      Cow::Borrowed("halfvec_ip_ops"),
+      Cow::Borrowed("halfvec_l1_ops"),
+    ];
+    const IVFFLAT: &[Cow<'static, str>] = &[
+      Cow::Borrowed("vector_l2_ops"),
+      Cow::Borrowed("vector_cosine_ops"),
+      Cow::Borrowed("vector_ip_ops"),
+      Cow::Borrowed("halfvec_l2_ops"),
+      Cow::Borrowed("halfvec_cosine_ops"),
+      Cow::Borrowed("halfvec_ip_ops"),
+    ];
+    const LI: &[PluginIndexAmDef] = &[
+      PluginIndexAmDef::static_def("hnsw", HNSW),
+      PluginIndexAmDef::static_def("ivfflat", IVFFLAT),
+    ];
+    LI.to_vec()
   }
 }
 
-fn vec_op(symbol: &str, func_name: &str) -> PluginOpDef {
-  PluginOpDef {
-    symbol: symbol.to_owned(),
-    left_ty: Some(SqlType::Vector),
-    right_ty: SqlType::Vector,
-    ret_ty: SqlType::Float8,
-    func_name: func_name.to_owned(),
-  }
-}
-
-fn guc(name: &str, default_val: &str, short_desc: &str) -> PluginGucDef {
-  PluginGucDef {
-    name: name.to_owned(),
-    default_val: default_val.to_owned(),
-    short_desc: short_desc.to_owned(),
-  }
+const fn vec_op(symbol: &'static str, func_name: &'static str) -> PluginOpDef {
+  PluginOpDef::static_binary(
+    symbol,
+    Some(SqlType::Vector),
+    SqlType::Vector,
+    SqlType::Float8,
+    func_name,
+  )
 }
 
 /// C `isspace` predicate (including the vertical tab) used by pgvector's parser.

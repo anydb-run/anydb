@@ -139,7 +139,7 @@ fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: b
       let value = if keep_current {
         entry.val.as_str()
       } else {
-        entry.def.default_val.as_str()
+        entry.def.default_val.as_ref()
       };
       registry.register_guc_in(scope, entry.def.clone());
       registry.set_guc_in(scope, &entry.def.name, value);
@@ -160,7 +160,7 @@ pub fn apply_host_guc(host: &dyn PluginHost) {
       .filter_map(|entry| {
         host
           .get_guc(&entry.def.name)
-          .map(|value| (entry.def.name.clone(), value.into_owned()))
+          .map(|value| (entry.def.name.to_string(), value.into_owned()))
       })
       .collect()
   });
@@ -299,9 +299,9 @@ fn register_entry(
       key.clone(),
       RegisteredGuc {
         def: PluginGucDef {
-          name: key,
-          default_val: default_val.clone(),
-          short_desc: desc_str,
+          name: key.into(),
+          default_val: default_val.clone().into(),
+          short_desc: desc_str.into(),
         },
         val: default_val,
         target,
@@ -583,9 +583,9 @@ mod tests {
         String::from("demo.flag"),
         RegisteredGuc {
           def: PluginGucDef {
-            name: String::from("demo.flag"),
-            default_val: String::new(),
-            short_desc: String::new(),
+            name: "demo.flag".into(),
+            default_val: String::new().into(),
+            short_desc: String::new().into(),
           },
           val: String::new(),
           target,

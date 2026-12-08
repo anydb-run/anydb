@@ -379,8 +379,8 @@ fn handler_validates_arity_without_panicking() {
   let plugin = PgCryptoPlugin;
   let mut host = LocalPluginCallCtx::default();
   for name in ["digest", "crypt", "gen_random_bytes"] {
-    let def = plugin
-      .func_li()
+    let func_li = plugin.func_li();
+    let def = func_li
       .iter()
       .find(|def| def.name == name)
       .expect("function registered");

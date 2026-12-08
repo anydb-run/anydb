@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = ["mock"]
+default = []
 # In-memory TiKV simulator used by tests and the embedded mock engine.
 mock = ["anydb_kv/mock"]
 
@@ -36,3 +36,30 @@ anydb_tuple.workspace = true
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }
+
+# The transaction suites drive the deterministic mock cluster, so the crate
+# must be built with its own `mock` feature to compile them.
+[[test]]
+name = "schema_fence"
+path = "tests/schema_fence.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "store"
+path = "tests/store.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "store_txn"
+path = "tests/store_txn.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "tier_usage_test"
+path = "tests/tier_usage_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "txn_semantics"
+path = "tests/txn_semantics.rs"
+required-features = ["mock"]

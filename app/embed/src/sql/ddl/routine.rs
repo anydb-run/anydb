@@ -206,19 +206,19 @@ pub(super) async fn exec_drop_function(
       });
       if let Some(state_rc) = plugin_txn {
         let mut state = state_rc.borrow_mut();
-        state.push_db(DbUndoOp::CFuncMeta {
+        state.push(DbUndoOp::CFuncMeta {
           scope,
           name: name.to_ascii_lowercase(),
           prev: Some(prev_meta),
           next: None,
         });
-        state.push_db(DbUndoOp::CFuncLoaded {
+        state.push(DbUndoOp::CFuncLoaded {
           scope,
           name: name.to_ascii_lowercase(),
           prev: prev_loaded.clone(),
         });
         if let Some(func) = func.as_ref() {
-          state.push_registry(PluginUndoOp::RestoreFunc(func.clone()));
+          state.push(DbUndoOp::Registry(PluginUndoOp::RestoreFunc(func.clone())));
         }
       }
       // The registry must stop resolving the dropped overload immediately;
@@ -501,13 +501,13 @@ pub(super) async fn exec_create_c_function(
   );
   if let Some(state_rc) = plugin_txn {
     let mut state = state_rc.borrow_mut();
-    state.push_db(DbUndoOp::CFuncLoaded {
+    state.push(DbUndoOp::CFuncLoaded {
       scope,
       name: persisted.name.clone(),
       prev: prev_c_func,
     });
     match prev_func {
-      Some(func) => state.push_registry(PluginUndoOp::RestoreFunc(func)),
+      Some(func) => state.push(DbUndoOp::Registry(PluginUndoOp::RestoreFunc(func))),
       None => {
         if let Some(func) = engine
           .plugin_reg
@@ -515,7 +515,7 @@ pub(super) async fn exec_create_c_function(
           .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
           .cloned()
         {
-          state.push_registry(PluginUndoOp::RemoveFunc(func));
+          state.push(DbUndoOp::Registry(PluginUndoOp::RemoveFunc(func)));
         }
       }
     }

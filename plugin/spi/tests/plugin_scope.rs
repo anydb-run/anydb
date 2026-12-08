@@ -1,13 +1,13 @@
 //! Verifies `PluginScope`, shared `BuiltinCatalog`, per-scope isolation and
 //! transactional `PluginDelta` savepoint rollback.
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_plugin_spi::{
   DbPluginState, FuncSig, InstallExtOpt, InstalledExtension, LocalPluginCallCtx, PgPlugin,
   PluginDelta, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
-  PluginOpDef, PluginRegistry, PluginScope, PluginTypeDef, Result as PluginResult,
+  PluginOpDef, PluginRegistry, PluginScope, PluginTypeDef, PluginUndoOp, Result as PluginResult,
 };
 
 fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
@@ -46,29 +46,23 @@ impl PgPlugin for ScopePlugin {
     self.manifest.clone()
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    Box::leak(
-      vec![PluginFuncDef::scalar_fn(
-        self.fn_name.as_str(),
-        vec![SqlType::Int4],
-        SqlType::Int4,
-        identity,
-      )]
-      .into_boxed_slice(),
-    )
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    vec![PluginFuncDef::scalar_fn(
+      self.fn_name.as_str(),
+      vec![SqlType::Int4],
+      SqlType::Int4,
+      identity,
+    )]
   }
 
-  fn type_li(&self) -> &'static [PluginTypeDef] {
-    Box::leak(
-      vec![PluginTypeDef {
-        name: format!("{}_type", self.manifest.name),
-        base_ty: SqlType::Int4,
-        case_insensitive: false,
-        input_func: None,
-        output_func: None,
-      }]
-      .into_boxed_slice(),
-    )
+  fn type_li(&self) -> Vec<PluginTypeDef> {
+    vec![PluginTypeDef {
+      name: format!("{}_type", self.manifest.name).into(),
+      base_ty: SqlType::Int4,
+      case_insensitive: false,
+      input_func: None,
+      output_func: None,
+    }]
   }
 
   fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
@@ -123,7 +117,7 @@ fn scope_keeps_tenant_and_database_apart() {
     PluginScope::new(TenantId::new(1), DatabaseId::new(3)),
     "databases of one tenant stay isolated"
   );
-  let delta = PluginDelta::new(scope);
+  let delta = PluginDelta::<PluginUndoOp>::new(scope);
   assert_eq!(delta.scope(), scope);
   assert!(delta.is_empty());
 }
@@ -361,7 +355,7 @@ fn cascade_drop_restores_builtin_and_native_object() {
   registry.register_type_in(
     scope,
     PluginTypeDef {
-      name: String::from("native_ty"),
+      name: "native_ty".into(),
       base_ty: SqlType::Int4,
       case_insensitive: false,
       input_func: None,
@@ -371,24 +365,24 @@ fn cascade_drop_restores_builtin_and_native_object() {
   registry.register_guc_in(
     scope,
     PluginGucDef {
-      name: String::from("native_ext.limit"),
-      default_val: String::from("7"),
-      short_desc: String::new(),
+      name: "native_ext.limit".into(),
+      default_val: "7".into(),
+      short_desc: String::new().into(),
     },
   );
   registry.register_op_in(
     scope,
     PluginOpDef {
-      symbol: String::from("@@"),
+      symbol: "@@".into(),
       left_ty: Some(SqlType::Int4),
       right_ty: SqlType::Int4,
       ret_ty: SqlType::Int4,
-      func_name: String::from("native_add"),
+      func_name: "native_add".into(),
     },
   );
   let am = PluginIndexAmDef {
-    name: String::from("native_am"),
-    opclass_li: vec![String::from("native_ops")],
+    name: "native_am".into(),
+    opclass_li: Cow::Owned(vec!["native_ops".into()]),
   };
   let mut native = installed("native_dep", 0);
   native.from_native_abi = true;
@@ -401,11 +395,11 @@ fn cascade_drop_restores_builtin_and_native_object() {
   native.type_name_li = vec![String::from("native_ty")];
   native.guc_name_li = vec![String::from("native_ext.limit")];
   native.op_def_li = vec![PluginOpDef {
-    symbol: String::from("@@"),
+    symbol: "@@".into(),
     left_ty: Some(SqlType::Int4),
     right_ty: SqlType::Int4,
     ret_ty: SqlType::Int4,
-    func_name: String::from("native_add"),
+    func_name: "native_add".into(),
   }];
   native.index_am_li = vec![am];
   native.require_li = vec![String::from("base_ext")];
@@ -457,19 +451,19 @@ fn scoped_view_keeps_scope_state_when_active_scope_differs() {
   registry.register_op_in(
     left,
     PluginOpDef {
-      symbol: String::from("?#"),
+      symbol: "?#".into(),
       left_ty: Some(SqlType::Int4),
       right_ty: SqlType::Int4,
       ret_ty: SqlType::Int4,
-      func_name: String::from("view_ext_identity"),
+      func_name: "view_ext_identity".into(),
     },
   );
   registry.register_guc_in(
     left,
     PluginGucDef {
-      name: String::from("view_ext.limit"),
-      default_val: String::from("7"),
-      short_desc: String::new(),
+      name: "view_ext.limit".into(),
+      default_val: "7".into(),
+      short_desc: String::new().into(),
     },
   );
 

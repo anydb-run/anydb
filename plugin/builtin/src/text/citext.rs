@@ -28,22 +28,19 @@ impl PgPlugin for CitextPlugin {
     }
   }
 
-  fn type_li(&self) -> &'static [PluginTypeDef] {
-    thread_local! {
-      static LI: &'static [PluginTypeDef] = Box::leak(vec![PluginTypeDef {
-      name: String::from("citext"),
-      base_ty: SqlType::Text,
-      case_insensitive: true,
-      input_func: Some(String::from("citextin")),
-      output_func: Some(String::from("citextout")),
-    }].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn type_li(&self) -> Vec<PluginTypeDef> {
+    const LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
+      "citext",
+      SqlType::Text,
+      true,
+      Some("citextin"),
+      Some("citextout"),
+    )];
+    LI.to_vec()
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
       plugin_fn2("citext_eq", SqlType::Bool, fn_citext_eq),
       plugin_fn2("citext_ne", SqlType::Bool, fn_citext_ne),
       plugin_fn2("citext_lt", SqlType::Bool, fn_citext_lt),
@@ -59,43 +56,44 @@ impl PgPlugin for CitextPlugin {
       plugin_fn2("citext_smaller", SqlType::Text, fn_citext_smaller),
       plugin_fn2("citext_larger", SqlType::Text, fn_citext_larger),
       plugin_fn1("citext_hash", SqlType::Int4, fn_citext_hash),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "citext_hash_extended",
-        vec![SqlType::Text, SqlType::Int8],
+        &[SqlType::Text, SqlType::Int8],
         SqlType::Int8,
         fn_citext_hash_extended,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
-    thread_local! {
-      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
-      PluginIndexAmDef {
-        name: String::from("btree"),
-        opclass_li: vec![
-          String::from("citext_ops"),
-          String::from("citext_pattern_ops"),
-        ],
-      },
-      PluginIndexAmDef {
-        name: String::from("hash"),
-        opclass_li: vec![String::from("citext_ops")],
-      },
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
+    const BTREE: &[Cow<'static, str>] = &[
+      Cow::Borrowed("citext_ops"),
+      Cow::Borrowed("citext_pattern_ops"),
+    ];
+    const HASH: &[Cow<'static, str>] = &[Cow::Borrowed("citext_ops")];
+    const LI: &[PluginIndexAmDef] = &[
+      PluginIndexAmDef::static_def("btree", BTREE),
+      PluginIndexAmDef::static_def("hash", HASH),
+    ];
+    LI.to_vec()
   }
 }
 
-fn plugin_fn1(name: &str, ret_ty: SqlType, handler: ScalarPluginFnPtr) -> PluginFuncDef {
-  PluginFuncDef::scalar_fn(name, vec![SqlType::Text], ret_ty, handler)
+const fn plugin_fn1(
+  name: &'static str,
+  ret_ty: SqlType,
+  handler: ScalarPluginFnPtr,
+) -> PluginFuncDef {
+  PluginFuncDef::static_scalar(name, &[SqlType::Text], ret_ty, handler)
 }
 
-fn plugin_fn2(name: &str, ret_ty: SqlType, handler: ScalarPluginFnPtr) -> PluginFuncDef {
-  PluginFuncDef::scalar_fn(name, vec![SqlType::Text, SqlType::Text], ret_ty, handler)
+const fn plugin_fn2(
+  name: &'static str,
+  ret_ty: SqlType,
+  handler: ScalarPluginFnPtr,
+) -> PluginFuncDef {
+  PluginFuncDef::static_scalar(name, &[SqlType::Text, SqlType::Text], ret_ty, handler)
 }
 
 /// Folds an ASCII string without allocating when it is already lower case.

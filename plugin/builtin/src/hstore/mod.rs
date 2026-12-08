@@ -15,6 +15,8 @@ mod func;
 mod json;
 mod op;
 
+use std::borrow::Cow;
+
 use anydb_base::SqlType;
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginTypeDef,
@@ -58,169 +60,153 @@ impl PgPlugin for HstorePlugin {
     }
   }
 
-  fn type_li(&self) -> &'static [PluginTypeDef] {
-    thread_local! {
-      static LI: &'static [PluginTypeDef] = Box::leak(vec![PluginTypeDef {
-      name: String::from("hstore"),
-      base_ty: SqlType::Text,
-      case_insensitive: false,
-      input_func: Some(String::from("hstore_in")),
-      output_func: Some(String::from("hstore_out")),
-    }].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn type_li(&self) -> Vec<PluginTypeDef> {
+    const LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
+      "hstore",
+      SqlType::Text,
+      false,
+      Some("hstore_in"),
+      Some("hstore_out"),
+    )];
+    LI.to_vec()
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    thread_local! {
-      static LI: &'static [PluginFuncDef] = Box::leak(vec![
-      PluginFuncDef::scalar_fn(
-        "hstore_in",
-        vec![SqlType::Text],
-        SqlType::Text,
-        fn_hstore_in,
-      ),
-      PluginFuncDef::scalar_fn(
-        "hstore_out",
-        vec![SqlType::Text],
-        SqlType::Text,
-        fn_hstore_out,
-      ),
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    const LI: &[PluginFuncDef] = &[
+      PluginFuncDef::static_scalar("hstore_in", &[SqlType::Text], SqlType::Text, fn_hstore_in),
+      PluginFuncDef::static_scalar("hstore_out", &[SqlType::Text], SqlType::Text, fn_hstore_out),
       // `hstore(text, text)` is CALLED ON NULL INPUT: a NULL key yields SQL
       // NULL while a NULL value yields `key=>NULL`.
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_hstore_kv,
       )
       .with_strict(false),
-      PluginFuncDef::scalar_fn(
-        "hstore",
-        vec![SqlType::AnyArray],
+      PluginFuncDef::static_scalar("hstore", &[SqlType::AnyArray], SqlType::Text, fn_hstore_arr),
+      PluginFuncDef::static_scalar("akeys", &[SqlType::Text], SqlType::AnyArray, fn_akeys),
+      PluginFuncDef::static_scalar("avals", &[SqlType::Text], SqlType::AnyArray, fn_avals),
+      PluginFuncDef::static_set("skeys", &[SqlType::Text], SqlType::Text, fn_skeys),
+      PluginFuncDef::static_set("svals", &[SqlType::Text], SqlType::Text, fn_svals),
+      PluginFuncDef::static_set_cols(
+        "each",
+        &[SqlType::Text],
         SqlType::Text,
-        fn_hstore_arr,
-      ),
-      PluginFuncDef::scalar_fn("akeys", vec![SqlType::Text], SqlType::AnyArray, fn_akeys),
-      PluginFuncDef::scalar_fn("avals", vec![SqlType::Text], SqlType::AnyArray, fn_avals),
-      PluginFuncDef::set_fn("skeys", vec![SqlType::Text], SqlType::Text, fn_skeys),
-      PluginFuncDef::set_fn("svals", vec![SqlType::Text], SqlType::Text, fn_svals),
-      PluginFuncDef::set_fn("each", vec![SqlType::Text], SqlType::Text, fn_each).with_out_col_li(
-        vec![
-          (String::from("key"), SqlType::Text),
-          (String::from("value"), SqlType::Text),
+        &[
+          (Cow::Borrowed("key"), SqlType::Text),
+          (Cow::Borrowed("value"), SqlType::Text),
         ],
+        fn_each,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_json",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Json,
         fn_hstore_to_json,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_json_loose",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Json,
         fn_hstore_to_json_loose,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_jsonb",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Jsonb,
         fn_hstore_to_jsonb,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_jsonb_loose",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::Jsonb,
         fn_hstore_to_jsonb_loose,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "exist",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Bool,
         fn_exist,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "defined",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Bool,
         fn_defined,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "delete",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_delete,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "slice",
-        vec![SqlType::Text, SqlType::AnyArray],
+        &[SqlType::Text, SqlType::AnyArray],
         SqlType::Text,
         fn_slice,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "slice_array",
-        vec![SqlType::Text, SqlType::AnyArray],
+        &[SqlType::Text, SqlType::AnyArray],
         SqlType::AnyArray,
         fn_slice_array,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "fetchval",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_fetchval,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "exists_any",
-        vec![SqlType::Text, SqlType::AnyArray],
+        &[SqlType::Text, SqlType::AnyArray],
         SqlType::Bool,
         fn_exists_any,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "exists_all",
-        vec![SqlType::Text, SqlType::AnyArray],
+        &[SqlType::Text, SqlType::AnyArray],
         SqlType::Bool,
         fn_exists_all,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hs_contains",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Bool,
         fn_hs_contains,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hs_contained",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Bool,
         fn_hs_contained,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hs_concat",
-        vec![SqlType::Text, SqlType::Text],
+        &[SqlType::Text, SqlType::Text],
         SqlType::Text,
         fn_hs_concat,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_array",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::AnyArray,
         fn_hstore_to_array,
       ),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::static_scalar(
         "hstore_to_matrix",
-        vec![SqlType::Text],
+        &[SqlType::Text],
         SqlType::AnyArray,
         fn_hstore_to_matrix,
       ),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn op_li(&self) -> &'static [PluginOpDef] {
-    thread_local! {
-      static LI: &'static [PluginOpDef] = Box::leak(vec![
+  fn op_li(&self) -> Vec<PluginOpDef> {
+    const LI: &[PluginOpDef] = &[
       bin_op("->", SqlType::Text, SqlType::Text, "fetchval"),
       bin_op("->", SqlType::AnyArray, SqlType::Text, "slice_array"),
       bin_op("?", SqlType::Text, SqlType::Bool, "exist"),
@@ -231,44 +217,35 @@ impl PgPlugin for HstorePlugin {
       bin_op("||", SqlType::Text, SqlType::Text, "hs_concat"),
       prefix_op("%%", SqlType::Text, SqlType::AnyArray, "hstore_to_array"),
       prefix_op("%#", SqlType::Text, SqlType::AnyArray, "hstore_to_matrix"),
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+    ];
+    LI.to_vec()
   }
 
-  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
-    thread_local! {
-      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
-      PluginIndexAmDef {
-        name: String::from("gin"),
-        opclass_li: vec![String::from("gin_hstore_ops")],
-      },
-      PluginIndexAmDef {
-        name: String::from("gist"),
-        opclass_li: vec![String::from("gist_hstore_ops")],
-      },
-    ].into_boxed_slice());
-    }
-    LI.with(|li| *li)
+  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
+    const GIN: &[Cow<'static, str>] = &[Cow::Borrowed("gin_hstore_ops")];
+    const GIST: &[Cow<'static, str>] = &[Cow::Borrowed("gist_hstore_ops")];
+    const LI: &[PluginIndexAmDef] = &[
+      PluginIndexAmDef::static_def("gin", GIN),
+      PluginIndexAmDef::static_def("gist", GIST),
+    ];
+    LI.to_vec()
   }
 }
 
-fn bin_op(symbol: &str, right_ty: SqlType, ret_ty: SqlType, func_name: &str) -> PluginOpDef {
-  PluginOpDef {
-    symbol: symbol.to_owned(),
-    left_ty: Some(SqlType::Text),
-    right_ty,
-    ret_ty,
-    func_name: func_name.to_owned(),
-  }
+const fn bin_op(
+  symbol: &'static str,
+  right_ty: SqlType,
+  ret_ty: SqlType,
+  func_name: &'static str,
+) -> PluginOpDef {
+  PluginOpDef::static_binary(symbol, Some(SqlType::Text), right_ty, ret_ty, func_name)
 }
 
-fn prefix_op(symbol: &str, right_ty: SqlType, ret_ty: SqlType, func_name: &str) -> PluginOpDef {
-  PluginOpDef {
-    symbol: symbol.to_owned(),
-    left_ty: None,
-    right_ty,
-    ret_ty,
-    func_name: func_name.to_owned(),
-  }
+const fn prefix_op(
+  symbol: &'static str,
+  right_ty: SqlType,
+  ret_ty: SqlType,
+  func_name: &'static str,
+) -> PluginOpDef {
+  PluginOpDef::static_binary(symbol, None, right_ty, ret_ty, func_name)
 }

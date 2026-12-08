@@ -252,7 +252,7 @@ impl PlSessionHost {
     let mut map = HashMap::default();
     for def in reg.guc_def_iter() {
       if let Some(value) = reg.get_guc(&def.name) {
-        map.insert(def.name.clone(), value.to_owned());
+        map.insert(def.name.to_string(), value.to_owned());
       }
     }
     Some(map)

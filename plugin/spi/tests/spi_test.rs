@@ -106,24 +106,24 @@ impl PgPlugin for TestPlugin {
     self.manifest.clone()
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
-    Box::leak(self.func_li.clone().into_boxed_slice())
+  fn func_li(&self) -> Vec<PluginFuncDef> {
+    self.func_li.clone()
   }
 
-  fn op_li(&self) -> &'static [PluginOpDef] {
-    Box::leak(self.op_li.clone().into_boxed_slice())
+  fn op_li(&self) -> Vec<PluginOpDef> {
+    self.op_li.clone()
   }
 
-  fn type_li(&self) -> &'static [PluginTypeDef] {
-    Box::leak(self.type_li.clone().into_boxed_slice())
+  fn type_li(&self) -> Vec<PluginTypeDef> {
+    self.type_li.clone()
   }
 
-  fn guc_li(&self) -> &'static [PluginGucDef] {
-    Box::leak(self.guc_li.clone().into_boxed_slice())
+  fn guc_li(&self) -> Vec<PluginGucDef> {
+    self.guc_li.clone()
   }
 
-  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
-    Box::leak(self.am_li.clone().into_boxed_slice())
+  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
+    self.am_li.clone()
   }
 
   fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
@@ -143,21 +143,18 @@ impl PgPlugin for LocalStatePlugin {
     PluginManifest::simple("local_counter", "0.1", "core-local counter plugin")
   }
 
-  fn func_li(&self) -> &'static [PluginFuncDef] {
+  fn func_li(&self) -> Vec<PluginFuncDef> {
     let counter = Rc::clone(&self.counter);
-    Box::leak(
-      vec![PluginFuncDef::scalar(
-        "next_local_tick",
-        Vec::new(),
-        SqlType::Int4,
-        Rc::new(move |_, _| {
-          let next = counter.get() + 1;
-          counter.set(next);
-          Ok(OwnedDatum::Int4(next))
-        }),
-      )]
-      .into_boxed_slice(),
-    )
+    vec![PluginFuncDef::scalar(
+      "next_local_tick",
+      Vec::new(),
+      SqlType::Int4,
+      Rc::new(move |_, _| {
+        let next = counter.get() + 1;
+        counter.set(next);
+        Ok(OwnedDatum::Int4(next))
+      }),
+    )]
   }
 }
 
@@ -205,23 +202,23 @@ fn demo_plugin() -> TestPlugin {
     ),
   ];
   plugin.op_li = vec![PluginOpDef {
-    symbol: String::from("%%"),
+    symbol: "%%".into(),
     left_ty: Some(SqlType::Int4),
     right_ty: SqlType::Int4,
     ret_ty: SqlType::Int4,
-    func_name: String::from("demo_double"),
+    func_name: "demo_double".into(),
   }];
   plugin.type_li = vec![PluginTypeDef {
-    name: String::from("demo_int"),
+    name: "demo_int".into(),
     base_ty: SqlType::Int4,
     case_insensitive: false,
     input_func: None,
     output_func: None,
   }];
   plugin.guc_li = vec![PluginGucDef {
-    name: String::from("demo_ext.limit"),
-    default_val: String::from("1"),
-    short_desc: String::from("demo limit"),
+    name: "demo_ext.limit".into(),
+    default_val: "1".into(),
+    short_desc: "demo limit".into(),
   }];
   plugin
 }
@@ -403,11 +400,11 @@ fn resolve_func_typed_prefers_exact_type() -> PluginResult<()> {
 fn resolve_op_supports_left_anyelement() -> PluginResult<()> {
   let mut plugin = TestPlugin::new("op_ext");
   plugin.op_li = vec![PluginOpDef {
-    symbol: String::from("@@"),
+    symbol: "@@".into(),
     left_ty: Some(SqlType::AnyElement),
     right_ty: SqlType::Text,
     ret_ty: SqlType::Bool,
-    func_name: String::from("demo_double"),
+    func_name: "demo_double".into(),
   }];
   let mut reg = PluginRegistry::new();
   install(&mut reg, plugin)?;
@@ -423,13 +420,13 @@ fn resolve_op_supports_left_anyelement() -> PluginResult<()> {
 fn shared_index_am_keeps_foreign_opclass() -> PluginResult<()> {
   let mut one = TestPlugin::new("am_one");
   one.am_li = vec![PluginIndexAmDef {
-    name: String::from("gin"),
-    opclass_li: vec![String::from("one_ops")],
+    name: "gin".into(),
+    opclass_li: Cow::Owned(vec!["one_ops".into()]),
   }];
   let mut two = TestPlugin::new("am_two");
   two.am_li = vec![PluginIndexAmDef {
-    name: String::from("gin"),
-    opclass_li: vec![String::from("two_ops")],
+    name: "gin".into(),
+    opclass_li: Cow::Owned(vec!["two_ops".into()]),
   }];
   let mut reg = PluginRegistry::new();
   install(&mut reg, one)?;
@@ -441,7 +438,8 @@ fn shared_index_am_keeps_foreign_opclass() -> PluginResult<()> {
     .index_am("gin")
     .expect("gin still registered")
     .opclass_li;
-  assert_eq!(opclass_li, &[String::from("two_ops")]);
+  assert_eq!(opclass_li.len(), 1);
+  assert_eq!(opclass_li[0], "two_ops");
   reg.drop_extension("am_two", false)?;
   assert!(reg.index_am("gin").is_none());
   Ok(())

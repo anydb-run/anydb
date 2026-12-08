@@ -27,8 +27,8 @@ pub use def::{
   PluginTypeDef, PluginVolatility, ascii_lower, normalize_ext_name,
 };
 pub use func::{
-  PluginFuncDef, PluginFuncHandler, PluginInvoker, ScalarPluginFn, ScalarPluginFnPtr, SetPluginFn,
-  SetPluginFnPtr,
+  PluginFuncDef, PluginFuncHandler, PluginInvoker, PluginOutCol, ScalarPluginFn, ScalarPluginFnPtr,
+  SetPluginFn, SetPluginFnPtr,
 };
 pub use host::{LocalPluginCallCtx, PluginErr, PluginHost, Result, plugin_err};
 pub use registry::{
