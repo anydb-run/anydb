@@ -397,6 +397,20 @@ pub(crate) const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
   if let (Some(from_elem), Some(to_elem)) = (from.array_element(), to.array_element()) {
     return cast_kind(from_elem, to_elem);
   }
+  let from_poly_array = matches!(from, SqlType::AnyArray | SqlType::AnyCompatibleArray);
+  let to_poly_array = matches!(to, SqlType::AnyArray | SqlType::AnyCompatibleArray);
+  // A concrete array satisfies a polymorphic array parameter and a polymorphic
+  // array adopts the concrete array type. A scalar never satisfies an array.
+  if to_poly_array {
+    return if from.is_array() || from_poly_array {
+      CastKind::Implicit
+    } else {
+      CastKind::None
+    };
+  }
+  if from_poly_array && to.is_array() {
+    return CastKind::Implicit;
+  }
   CAST_MATRIX[class_index(type_class(from))][class_index(type_class(to))]
 }
 

@@ -46,8 +46,13 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         "RETURNING WITH (OLD, NEW) together with FROM or USING columns",
       ));
     }
-    let mut scope_col_li = scope_in.col_li.to_vec();
-    let sys_base = u32::try_from(scope_col_li.len()).unwrap_or(u32::MAX);
+    // Slots mirror the executor's evaluation row: target user columns, then
+    // target system columns, then the `FROM`/`USING` columns.
+    let target_len = scope_in.target_len.min(scope_in.col_li.len());
+    let sys_len = scope_in.sys_col_li.len();
+    let mut scope_col_li = Vec::with_capacity(scope_in.col_li.len().saturating_add(sys_len));
+    scope_col_li.extend_from_slice(&scope_in.col_li[..target_len]);
+    let sys_base = u32::try_from(target_len).unwrap_or(u32::MAX);
     for (index, sys) in scope_in.sys_col_li.iter().enumerate() {
       scope_col_li.push(super::BoundColumn {
         name: LocalHipStr::from(String::from(sys.name())),
@@ -58,6 +63,21 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         hidden: false,
         system: true,
       });
+    }
+    let sys_shift = u32::try_from(sys_len).unwrap_or(u32::MAX);
+    for col in &scope_in.col_li[target_len..] {
+      let mut col = col.clone();
+      col.slot = col.slot.saturating_add(sys_shift);
+      scope_col_li.push(col);
+    }
+    // The target relation spans its user and system columns; every `FROM` or
+    // `USING` relation moves past that system-block.
+    for (index, relation) in scope_in.relation_li.iter_mut().enumerate() {
+      if index == 0 {
+        relation.col_len = u32::try_from(target_len.saturating_add(sys_len)).unwrap_or(u32::MAX);
+      } else {
+        relation.col_start = relation.col_start.saturating_add(sys_shift);
+      }
     }
     // The alias block spans every user and system column of one row side.
     let alias_len = u32::try_from(scope_col_li.len()).unwrap_or(u32::MAX);

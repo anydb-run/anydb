@@ -13,6 +13,8 @@ pub(super) struct ReturningReq<'a> {
   pub(super) new_row: &'a [(ColId, OwnedDatum)],
   /// Implicit system columns appended after the user columns.
   pub(super) sys_col_li: &'a [SystemColumn],
+  /// `FROM`/`USING` columns appended after the system columns.
+  pub(super) extra_row: &'a [OwnedDatum],
   pub(super) table_oid: u32,
   /// Writing transaction id of the returned row.
   pub(super) xmin: u32,
@@ -33,6 +35,7 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
     old_row,
     new_row,
     sys_col_li,
+    extra_row,
     table_oid,
     xmin,
     xmax,
@@ -58,6 +61,7 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
   };
   if !explicit_old_new {
     append_sys_col(&mut eval_row, sys_col_li, table_oid, xmin, xmax);
+    eval_row.extend_from_slice(extra_row);
   }
   let eval_env = EvalEnv {
     host: sys_host,

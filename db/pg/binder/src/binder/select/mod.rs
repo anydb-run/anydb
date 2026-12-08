@@ -215,6 +215,15 @@ pub(crate) fn common_type(left: SqlType, right: SqlType) -> Result<SqlType> {
   if right == SqlType::Unknown {
     return Ok(left);
   }
+  // A polymorphic array takes the concrete array's type, never the reverse.
+  let left_poly_array = matches!(left, SqlType::AnyArray | SqlType::AnyCompatibleArray);
+  let right_poly_array = matches!(right, SqlType::AnyArray | SqlType::AnyCompatibleArray);
+  if left_poly_array && right.is_array() {
+    return Ok(right);
+  }
+  if right_poly_array && left.is_array() {
+    return Ok(left);
+  }
   if can_cast(left, right, CastContext::Implicit) {
     return Ok(right);
   }

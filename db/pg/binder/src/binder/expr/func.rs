@@ -208,12 +208,28 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       self.strip_fts_config(func, &arg_id_li)?;
       for (index, &target) in signature.arg_li.iter().enumerate() {
-        if let Some(expr) = arg_id_li.get_mut(index)
-          && !is_any(target)
-          && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
-            && self.ty_of(*expr).sql_type == SqlType::Bytea)
-        {
-          *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
+        if let Some(expr) = arg_id_li.get_mut(index) {
+          let arg_ty = self.ty_of(*expr).sql_type;
+          // A polymorphic array parameter only accepts an array; PostgreSQL
+          // reports no matching overload for a scalar argument.
+          if matches!(target, SqlType::AnyArray | SqlType::AnyCompatibleArray)
+            && !arg_ty.is_array()
+            && !matches!(
+              arg_ty,
+              SqlType::AnyArray | SqlType::AnyCompatibleArray | SqlType::Unknown
+            )
+          {
+            return Err(Error::TypeMismatch {
+              from: arg_ty.name(),
+              to: target.name(),
+            });
+          }
+          if !is_any(target)
+            && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
+              && arg_ty == SqlType::Bytea)
+          {
+            *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
+          }
         }
       }
       if signature.variadic

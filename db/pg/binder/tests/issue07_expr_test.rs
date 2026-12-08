@@ -146,6 +146,25 @@ fn typed_array_casts_keep_the_element_type() -> Result<(), Error> {
 }
 
 #[test]
+fn polymorphic_arrays_keep_the_concrete_element_type() -> Result<(), Error> {
+  let plan = bind("SELECT array_length(ARRAY[1, 2], 1)")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Int4));
+
+  let plan = bind(
+    "SELECT array_append(CASE WHEN true THEN (ARRAY['a', 'b'])[1:] \
+       ELSE ARRAY['a', 'b'] END, 'x')",
+  )?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::TextArray));
+  Ok(())
+}
+
+#[test]
+fn polymorphic_array_casts_reject_scalars() {
+  assert!(bind("SELECT 1::anyarray").is_err());
+  assert!(bind("SELECT array_length(1, 1)").is_err());
+}
+
+#[test]
 fn window_sum_widens_integer_inputs_to_int8() -> Result<(), Error> {
   let plan = bind("SELECT sum(v) OVER (ORDER BY id) FROM win")?;
   assert_eq!(out_type(&plan, 0), Some(SqlType::Int8));

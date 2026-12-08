@@ -296,3 +296,126 @@ fn jsonb_exists_and_concat() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn polymorphic_array_builtins_accept_concrete_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_array_poly (id int8, attempted_by text[])",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO river_array_poly VALUES (1, ARRAY['a', 'b', 'c'])",
+    )
+    .await?;
+    let out = run_sql(
+      &mut session,
+      "SELECT array_length(attempted_by, 1), \
+         array_append(CASE WHEN array_length(attempted_by, 1) >= 2 \
+           THEN attempted_by[array_length(attempted_by, 1) + 2 - 2:] \
+           ELSE attempted_by END, 'x')::text \
+       FROM river_array_poly",
+    )
+    .await?;
+    assert_eq!(cell_text(&out, 0, 0), "3");
+    // A slice keeps the element type, so `array_append` accepts a text value.
+    assert_eq!(cell_text(&out, 0, 1), "{c,x}");
+    Ok(())
+  })
+}
+
+#[test]
+fn update_from_returning_reads_joined_and_system_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_upd_target (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_upd_source (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(&mut session, "INSERT INTO river_upd_target VALUES (1, 10)").await?;
+    run_sql(&mut session, "INSERT INTO river_upd_source VALUES (1, 20)").await?;
+    let out = run_sql(
+      &mut session,
+      "UPDATE river_upd_target SET v = river_upd_source.v \
+       FROM river_upd_source \
+       WHERE river_upd_target.id = river_upd_source.id \
+       RETURNING river_upd_target.id, river_upd_target.xmax != 0, river_upd_source.v",
+    )
+    .await?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(cell_text(&out, 0, 0), "1");
+    assert_eq!(cell_text(&out, 0, 1), "t");
+    assert_eq!(cell_text(&out, 0, 2), "20");
+    Ok(())
+  })
+}
+
+#[test]
+fn delete_using_returning_reads_joined_and_system_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_del_target (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_del_source (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(&mut session, "INSERT INTO river_del_target VALUES (1, 10)").await?;
+    run_sql(&mut session, "INSERT INTO river_del_source VALUES (1, 20)").await?;
+    let out = run_sql(
+      &mut session,
+      "DELETE FROM river_del_target USING river_del_source \
+       WHERE river_del_target.id = river_del_source.id \
+       RETURNING river_del_target.id, river_del_target.xmax != 0, river_del_source.v",
+    )
+    .await?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(cell_text(&out, 0, 0), "1");
+    assert_eq!(cell_text(&out, 0, 1), "t");
+    assert_eq!(cell_text(&out, 0, 2), "20");
+    Ok(())
+  })
+}
+
+#[test]
+fn data_modifying_cte_update_from_cte_returning() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_cte_target (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(&mut session, "INSERT INTO river_cte_target VALUES (1, 10)").await?;
+    let out = run_sql(
+      &mut session,
+      "WITH cte AS (SELECT id, 99::int8 AS label FROM river_cte_target WHERE id = 1), \
+       upd AS (UPDATE river_cte_target SET v = cte.label FROM cte \
+         WHERE river_cte_target.id = cte.id \
+         RETURNING river_cte_target.id, cte.label) \
+       SELECT * FROM upd",
+    )
+    .await?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(cell_text(&out, 0, 0), "1");
+    assert_eq!(cell_text(&out, 0, 1), "99");
+    Ok(())
+  })
+}

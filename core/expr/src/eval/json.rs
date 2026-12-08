@@ -9,7 +9,11 @@ use anydb_base::{
 use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
 
-use super::{EvalCtx, func_call::arg, op::as_text};
+use super::{
+  EvalCtx,
+  func_call::arg,
+  op::{as_text, type_name},
+};
 use crate::{
   error::{Error, Result},
   func::FuncId,
@@ -517,7 +521,7 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         Some(other) => {
           return Err(Error::TypeMismatch {
             expected: "bool",
-            actual: super::op::type_name(other),
+            actual: type_name(other),
           });
         }
       };
@@ -543,7 +547,7 @@ fn jsonb_raw<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
     Datum::Jsonb(raw) => Ok(raw),
     other => Err(Error::TypeMismatch {
       expected: "jsonb",
-      actual: super::op::type_name(other),
+      actual: type_name(other),
     }),
   }
 }

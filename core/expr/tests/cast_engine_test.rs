@@ -1,7 +1,7 @@
 //! Multi-engine cast spellings and wide unsigned conversions.
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
-use anydb_expr::{Error, EvalCtx, ExprId, ExprIr, ExprNode, eval_row};
+use anydb_expr::{CastContext, Error, EvalCtx, ExprId, ExprIr, ExprNode, can_cast, eval_row};
 
 fn cast(node_li: &[ExprNode], root: ExprId) -> Result<OwnedDatum, Error> {
   let ir = ExprIr::from_node_li(node_li);
@@ -180,6 +180,19 @@ fn engine_array_element_converts_between_array() {
   for (raw, from, to, expected) in case_li {
     let text = cast_chain(raw, &[from, to, SqlType::Text]).expect("array conversion");
     assert_eq!(rendered_text(&text), expected, "{from:?} -> {to:?}");
+  }
+}
+
+#[test]
+fn polymorphic_array_casts_cover_arrays_only() {
+  for to in [SqlType::AnyArray, SqlType::AnyCompatibleArray] {
+    assert!(can_cast(SqlType::TextArray, to, CastContext::Implicit));
+    assert!(can_cast(to, SqlType::TextArray, CastContext::Implicit));
+    assert!(can_cast(to, to, CastContext::Implicit));
+    assert!(!can_cast(SqlType::Int4, to, CastContext::Implicit));
+    assert!(!can_cast(SqlType::Text, to, CastContext::Implicit));
+    assert!(!can_cast(SqlType::Text, to, CastContext::Explicit));
+    assert!(!can_cast(to, SqlType::Int4, CastContext::Implicit));
   }
 }
 

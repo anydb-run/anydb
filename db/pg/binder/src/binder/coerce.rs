@@ -69,6 +69,21 @@ impl<C: CatalogView> Binder<'_, C> {
         },
       );
     }
+    let from_poly_array = matches!(
+      from.sql_type,
+      SqlType::AnyArray | SqlType::AnyCompatibleArray
+    );
+    // A concrete array keeps its element type when it feeds a polymorphic array
+    // parameter, while a polymorphic array adopts the concrete array type.
+    if from.sql_type.is_array() && matches!(to, SqlType::AnyArray | SqlType::AnyCompatibleArray) {
+      return Ok(expr);
+    }
+    if from_poly_array && to.is_array() {
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(expr.index()) {
+        ty.sql_type = to;
+      }
+      return Ok(expr);
+    }
     // A polymorphic slot carries a value whose concrete type is resolved from
     // the surrounding expression, so coercion only retags it.
     if is_polymorphic(from.sql_type) || is_polymorphic(to) {
@@ -174,6 +189,34 @@ impl<C: CatalogView> Binder<'_, C> {
     if matches!(right_ty.sql_type, SqlType::Xid | SqlType::Cid) && left_ty.sql_type.is_integer() {
       let left = self.cast_expr(left, right_ty.sql_type, CastContext::Assignment)?;
       return Ok((left, right, right_ty.sql_type));
+    }
+    // Polymorphic arrays resolve to the concrete array side, so a sliced array
+    // and its source array share one element type.
+    let left_poly_array = matches!(
+      left_ty.sql_type,
+      SqlType::AnyArray | SqlType::AnyCompatibleArray
+    );
+    let right_poly_array = matches!(
+      right_ty.sql_type,
+      SqlType::AnyArray | SqlType::AnyCompatibleArray
+    );
+    if (left_poly_array && (right_ty.sql_type.is_array() || right_poly_array))
+      || (right_poly_array && left_ty.sql_type.is_array())
+    {
+      let result = if left_poly_array && right_poly_array {
+        SqlType::AnyArray
+      } else if left_poly_array {
+        right_ty.sql_type
+      } else {
+        left_ty.sql_type
+      };
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(left.index()) {
+        ty.sql_type = result;
+      }
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(right.index()) {
+        ty.sql_type = result;
+      }
+      return Ok((left, right, result));
     }
     // Polymorphic slots adopt the concrete side's type, mirroring how
     // PostgreSQL resolves `anyelement` operands to the other input.

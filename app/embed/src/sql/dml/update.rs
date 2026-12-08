@@ -405,6 +405,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           old_row: Some(&value_li),
           new_row: &new_value_li,
           sys_col_li: &update.sys_col_li,
+          extra_row: extra,
           table_oid: table.pg_oid,
           xmin: cur_xid,
           xmax: cur_xid,

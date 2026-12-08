@@ -241,6 +241,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           old_row: Some(&value_li),
           new_row: &empty_new,
           sys_col_li: &delete.sys_col_li,
+          extra_row: extra,
           table_oid: table.pg_oid,
           xmin: cur_xid,
           xmax: cur_xid,
