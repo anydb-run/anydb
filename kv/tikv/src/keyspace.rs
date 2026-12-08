@@ -5,6 +5,7 @@
 //! end or a range destruction that crosses the keyspace boundary is rejected
 //! before any request reaches TiKV.
 
+use core::time::Duration;
 use std::time::Instant;
 
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope, TimeoutBudget};
@@ -14,6 +15,7 @@ use anydb_kv_proto::{
   kvrpcpb,
 };
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, encode_memcmp};
+use hio::time::sleep;
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
@@ -25,6 +27,12 @@ use crate::{
 
 /// Physical table identifiers below this value are reserved for system metadata.
 pub const MIN_PHYSICAL_TABLE_ID: i64 = 1024;
+
+/// Maximum number of `LoadKeyspace` polls while PD enables a new keyspace.
+const KEYSPACE_ENABLE_POLL_CNT: u32 = 40;
+
+/// Delay between two `LoadKeyspace` polls while PD enables a new keyspace.
+const KEYSPACE_ENABLE_POLL_DELAY: Duration = Duration::from_millis(50);
 
 /// Keyspace metadata source used while connecting.
 pub trait KeyspaceSource {
@@ -317,29 +325,59 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   let name = scope
     .keyspace_name()
     .ok_or(KvError::InvalidKeyspace("missing keyspace name"))?;
-  if let Some(meta) = source.load_keyspace(name).await? {
-    return enabled_codec(&meta);
+  match source.load_keyspace(name).await? {
+    Some(meta) if meta.state == KeyspaceState::Disabled as i32 && auto_create => {
+      // PD leaves a freshly created keyspace in DISABLED until every region
+      // has been split; auto-creating tenants wait for the final flip.
+      return wait_keyspace_enabled(source, name, None).await;
+    }
+    Some(meta) => return enabled_codec(&meta),
+    None => {}
   }
   if !auto_create {
     return Err(KvError::InvalidKeyspace("keyspace does not exist"));
   }
-  match source.create_keyspace(name).await {
-    Ok(()) => {}
-    Err(create_err) => {
-      // Another core or node may have created the keyspace between our load
-      // and create. Reloading distinguishes that benign race from a real
-      // rejection without hiding the original create failure.
-      return match source.load_keyspace(name).await? {
-        Some(meta) => enabled_codec(&meta),
-        None => Err(create_err),
-      };
+  // Another core or node may have created the keyspace between our load and
+  // create. Reloading distinguishes that benign race from a real rejection
+  // without hiding the original create failure.
+  let create_err = source.create_keyspace(name).await.err();
+  match source.load_keyspace(name).await? {
+    Some(meta) if meta.state == KeyspaceState::Enabled as i32 => enabled_codec(&meta),
+    Some(meta) if meta.state == KeyspaceState::Disabled as i32 => {
+      wait_keyspace_enabled(source, name, create_err).await
+    }
+    Some(_) => Err(KvError::InvalidKeyspace("keyspace is not enabled")),
+    None => wait_keyspace_enabled(source, name, create_err).await,
+  }
+}
+
+/// Polls `LoadKeyspace` until PD finishes enabling a freshly created keyspace.
+///
+/// The PD v9 create path runs `[DISABLED, split, ENABLED]`, so a caller that
+/// observes `DISABLED` immediately after creation must wait for the final
+/// transition. Archived and tombstoned keyspaces are rejected at once, and a
+/// keyspace still missing after the bounded wait reports the create error.
+async fn wait_keyspace_enabled<S: KeyspaceSource>(
+  source: &S,
+  name: &str,
+  create_err: Option<KvError>,
+) -> KvResult<KeyspaceCodec> {
+  let mut missing = false;
+  for _ in 0..KEYSPACE_ENABLE_POLL_CNT {
+    sleep(KEYSPACE_ENABLE_POLL_DELAY).await;
+    match source.load_keyspace(name).await? {
+      Some(meta) if meta.state == KeyspaceState::Enabled as i32 => {
+        return enabled_codec(&meta);
+      }
+      Some(meta) if meta.state == KeyspaceState::Disabled as i32 => missing = false,
+      Some(_) => return Err(KvError::InvalidKeyspace("keyspace is not enabled")),
+      None => missing = true,
     }
   }
-  let meta = source
-    .load_keyspace(name)
-    .await?
-    .ok_or(KvError::InvalidKeyspace("keyspace missing after creation"))?;
-  enabled_codec(&meta)
+  if missing {
+    return Err(create_err.unwrap_or(KvError::InvalidKeyspace("keyspace missing after creation")));
+  }
+  Err(KvError::InvalidKeyspace("keyspace is not enabled"))
 }
 
 /// Resolves (and optionally creates) every requested slot in `layout`.

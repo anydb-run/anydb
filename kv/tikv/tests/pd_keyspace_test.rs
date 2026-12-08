@@ -392,6 +392,141 @@ fn resolve_keyspace_recovers_from_a_concurrent_create_race() -> TestResult {
   Ok(())
 }
 
+fn keyspace_meta(name: &str, state: KeyspaceState) -> KeyspaceMeta {
+  KeyspaceMeta {
+    id: Some(9),
+    name: name.to_owned(),
+    state: state as i32,
+    created_at: 0,
+    state_changed_at: 0,
+    config: Default::default(),
+  }
+}
+
+/// Keyspace source that is already `DISABLED` and flips to `ENABLED`.
+struct EnablingKeyspace {
+  loads: Cell<u32>,
+  creates: Cell<u32>,
+}
+
+impl EnablingKeyspace {
+  fn new() -> Self {
+    Self {
+      loads: Cell::new(0),
+      creates: Cell::new(0),
+    }
+  }
+}
+
+impl KeyspaceSource for EnablingKeyspace {
+  async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
+    let seen = self.loads.get();
+    self.loads.set(seen + 1);
+    let state = if seen == 0 {
+      KeyspaceState::Disabled
+    } else {
+      KeyspaceState::Enabled
+    };
+    Ok(Some(keyspace_meta(name, state)))
+  }
+
+  async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
+    self.creates.set(self.creates.get() + 1);
+    Err(KvError::Conflict)
+  }
+}
+
+#[test]
+fn resolve_keyspace_waits_for_a_disabled_keyspace_to_enable() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let source = EnablingKeyspace::new();
+    let scope = RootScope::named("split").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
+    let codec = resolve_keyspace(&source, &scope, true).await?;
+    assert_eq!(codec.id().get(), 9);
+    assert_eq!(codec.name(), "split");
+    assert_eq!(source.creates.get(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Keyspace source that loses the create race and enables asynchronously.
+struct SplitKeyspace {
+  loads: Cell<u32>,
+}
+
+impl SplitKeyspace {
+  fn new() -> Self {
+    Self {
+      loads: Cell::new(0),
+    }
+  }
+}
+
+impl KeyspaceSource for SplitKeyspace {
+  async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
+    let seen = self.loads.get();
+    self.loads.set(seen + 1);
+    let meta = match seen {
+      0 | 1 => None,
+      2 => Some(keyspace_meta(name, KeyspaceState::Disabled)),
+      _ => Some(keyspace_meta(name, KeyspaceState::Enabled)),
+    };
+    Ok(meta)
+  }
+
+  async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
+    Err(KvError::Conflict)
+  }
+}
+
+#[test]
+fn resolve_keyspace_waits_after_a_concurrent_create_lost_the_race() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let source = SplitKeyspace::new();
+    let scope = RootScope::named("split").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
+    let codec = resolve_keyspace(&source, &scope, true).await?;
+    assert_eq!(codec.id().get(), 9);
+    assert_eq!(codec.name(), "split");
+    assert_eq!(source.loads.get(), 4);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn resolve_keyspace_rejects_a_disabled_keyspace_without_auto_create() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    struct DisabledKeyspace {
+      creates: Cell<u32>,
+    }
+    impl KeyspaceSource for DisabledKeyspace {
+      async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
+        Ok(Some(keyspace_meta(name, KeyspaceState::Disabled)))
+      }
+      async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
+        self.creates.set(self.creates.get() + 1);
+        Ok(())
+      }
+    }
+    let source = DisabledKeyspace {
+      creates: Cell::new(0),
+    };
+    let scope = RootScope::named("split").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
+    let err = resolve_keyspace(&source, &scope, false).await;
+    assert!(matches!(
+      err,
+      Err(KvError::InvalidKeyspace("keyspace is not enabled"))
+    ));
+    assert_eq!(source.creates.get(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn resolve_keyspace_keeps_the_create_error_without_metadata() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
