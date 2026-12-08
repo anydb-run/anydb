@@ -190,9 +190,18 @@ pub(crate) fn write_expr_at(
       out.push_char('(');
       write_expr_at(arena, *expr, out, depth.saturating_add(1))?;
       out.push_char(' ');
-      out.push_str(op.as_str());
+      out.push_str(match op.as_str() {
+        "~~" => "LIKE",
+        "~~*" => "ILIKE",
+        other => other,
+      });
       out.push_str(if *all { " ALL (" } else { " ANY (" });
-      write_expr_at(arena, *array, out, depth.saturating_add(1))?;
+      // A subquery operand already renders its own parentheses.
+      if let Expr::Subquery { query, .. } = arena.expr(*array) {
+        write_stmt_at(arena, *query, out, depth.saturating_add(1))?;
+      } else {
+        write_expr_at(arena, *array, out, depth.saturating_add(1))?;
+      }
       out.push_str("))");
     }
     Expr::Like {
@@ -568,17 +577,19 @@ fn write_special_func_at(
       Ok(true)
     }
     SpecialCall::Trim if !arg_slice.is_empty() && arg_slice.len() <= 2 => {
+      // The builtin takes `(source, chars)` while SQL syntax spells
+      // `TRIM(chars FROM source)`.
       out.push_str("TRIM(");
+      if let Some(chars) = arg_slice.get(1) {
+        write_expr_at(arena, ExprAstId(chars.0), out, depth.saturating_add(1))?;
+        out.push_str(" FROM ");
+      }
       write_expr_at(
         arena,
         ExprAstId(arg_slice[0].0),
         out,
         depth.saturating_add(1),
       )?;
-      if let Some(id) = arg_slice.get(1) {
-        out.push_str(" FROM ");
-        write_expr_at(arena, ExprAstId(id.0), out, depth.saturating_add(1))?;
-      }
       out.push_char(')');
       Ok(true)
     }
@@ -626,6 +637,11 @@ fn write_func_arg_li_at(
     match arena.node(*id) {
       Node::Star(_) => out.push_char('*'),
       Node::Expr(_) => write_expr_at(arena, ExprAstId(id.0), out, depth.saturating_add(1))?,
+      Node::NamedArg(arg) => {
+        out.ident(arg.name.as_str());
+        out.push_str(" => ");
+        write_expr_at(arena, arg.value, out, depth.saturating_add(1))?;
+      }
       _ => write_name_part(arena, *id, out, depth.saturating_add(1))?,
     }
   }

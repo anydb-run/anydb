@@ -163,10 +163,10 @@ impl AggState {
       AggFunc::ArrayAgg => Self::ArrayAgg {
         item_li: VecDeque::new(),
       },
-      AggFunc::JsonbAgg => Self::JsonbAgg {
+      AggFunc::JsonbAgg | AggFunc::JsonAgg => Self::JsonbAgg {
         item_li: VecDeque::new(),
       },
-      AggFunc::JsonbObjectAgg => Self::JsonbObjectAgg {
+      AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => Self::JsonbObjectAgg {
         pair_li: VecDeque::new(),
       },
     }

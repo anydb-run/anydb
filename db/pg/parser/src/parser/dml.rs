@@ -423,7 +423,7 @@ impl<'a> Parser<'a> {
     };
     if self.is_kw(word::WHERE) {
       self.bump()?;
-      let _ = self.parse_expr()?;
+      let where_clause = Some(self.parse_expr()?);
       return Ok(self.arena.push_stmt(Stmt::Copy(CopyStmt {
         relation,
         query,
@@ -431,6 +431,7 @@ impl<'a> Parser<'a> {
         direction,
         target,
         option_li: NodeList::EMPTY,
+        where_clause,
         span: self.span_from(start),
       })));
     }
@@ -451,9 +452,11 @@ impl<'a> Parser<'a> {
         self.parse_copy_option_li(false)?
       }
     };
-    if self.eat_kw(word::WHERE)? {
-      let _ = self.parse_expr()?;
-    }
+    let where_clause = if self.eat_kw(word::WHERE)? {
+      Some(self.parse_expr()?)
+    } else {
+      None
+    };
     Ok(self.arena.push_stmt(Stmt::Copy(CopyStmt {
       relation,
       query,
@@ -461,6 +464,7 @@ impl<'a> Parser<'a> {
       direction,
       target,
       option_li,
+      where_clause,
       span: self.span_from(start),
     })))
   }

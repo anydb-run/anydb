@@ -32,6 +32,7 @@ impl<C: CatalogView> Binder<'_, C> {
       relation_li: from.relation_li,
       query_level: self.query_level,
     });
+    self.window_def_level_li.push(core.window_li);
     if let Some(expr) = core.where_clause {
       let pred = self.bind_expr(arena, expr)?;
       let pred = self.coerce_bool(pred)?;
@@ -325,6 +326,7 @@ impl<C: CatalogView> Binder<'_, C> {
       })?;
     }
     let uses_outer = self.uses_outer;
+    self.window_def_level_li.pop();
     self.pop_scope()?;
     self.query_level = self.query_level.saturating_sub(1);
     self.uses_outer = outer_before || uses_outer || from_outer;

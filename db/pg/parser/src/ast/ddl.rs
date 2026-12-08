@@ -294,6 +294,8 @@ pub enum TriggerTiming {
 /// `CREATE FUNCTION` body.
 #[derive(Debug, Clone)]
 pub struct FunctionDef {
+  /// Whether `OR REPLACE` was present.
+  pub or_replace: bool,
   /// Function name.
   pub name: NodeList,
   /// Arguments.

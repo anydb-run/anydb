@@ -46,10 +46,13 @@ impl<C: CatalogView> Binder<'_, C> {
           );
         }
         let slot = self.make_slot(Slot::Literal(BoundValue::Text(value.as_str().to_owned())))?;
+        // An unquoted string literal carries no type of its own; PostgreSQL
+        // keeps it `unknown` so the surrounding expression chooses the target
+        // type (`COALESCE(jsonb_agg(...), '[]')`, `'...' AT TIME ZONE ...`).
         self.make_expr(
           ExprNode::Param(slot),
           ExprTy {
-            sql_type: SqlType::Text,
+            sql_type: SqlType::Unknown,
             nullable: false,
           },
         )

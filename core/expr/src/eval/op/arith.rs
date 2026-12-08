@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{Datum, SqlDecimal, SqlType};
+use anydb_base::{Datum, SqlDecimal, SqlInterval, SqlType};
 use anydb_int::{ExtInt, Int128 as Ext128, Uint128 as ExtU128};
 
 use super::{super::EvalCtx, *};
@@ -80,6 +80,20 @@ pub(crate) fn negate<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum
     Datum::Float4(v) => Datum::Float4(-v),
     Datum::Float8(v) => Datum::Float8(-v),
     Datum::Numeric(v) => Datum::Numeric(ctx.alloc_numeric(v.neg_val())),
+    Datum::Interval(v) => Datum::Interval(SqlInterval {
+      month: v
+        .month
+        .checked_neg()
+        .ok_or_else(|| Error::NumericOutOfRange("interval"))?,
+      day: v
+        .day
+        .checked_neg()
+        .ok_or_else(|| Error::NumericOutOfRange("interval"))?,
+      micro: v
+        .micro
+        .checked_neg()
+        .ok_or_else(|| Error::NumericOutOfRange("interval"))?,
+    }),
     other => {
       return Err(Error::TypeMismatch {
         expected: "numeric",

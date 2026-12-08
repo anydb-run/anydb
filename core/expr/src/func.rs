@@ -97,9 +97,9 @@ func_table! {
   Chr => "chr", [SqlType::Int4], SqlType::Text, false;
   Format => "format", [SqlType::Text], SqlType::Text, true;
   RegexpLike => "regexp_like", [SqlType::Text, SqlType::Text], SqlType::Bool, true;
-  RegexpMatch => "regexp_match", [SqlType::Text, SqlType::Text], SqlType::Text, true;
+  RegexpMatch => "regexp_match", [SqlType::Text, SqlType::Text], SqlType::TextArray, true;
   RegexpReplace => "regexp_replace", [SqlType::Text, SqlType::Text, SqlType::Text], SqlType::Text, true;
-  RegexpSplitToArray => "regexp_split_to_array", [SqlType::Text, SqlType::Text], SqlType::Text, true;
+  RegexpSplitToArray => "regexp_split_to_array", [SqlType::Text, SqlType::Text], SqlType::TextArray, true;
   Now => "now", [], SqlType::TimestampTz, false;
   TransactionTimestamp => "transaction_timestamp", [], SqlType::TimestampTz, false;
   StatementTimestamp => "statement_timestamp", [], SqlType::TimestampTz, false;
@@ -112,7 +112,7 @@ func_table! {
   DateTrunc => "date_trunc", [SqlType::Text, SqlType::TimestampTz], SqlType::TimestampTz, false;
   DatePart => "date_part", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
   Extract => "extract", [SqlType::Text, SqlType::AnyElement], SqlType::Float8, false;
-  Age => "age", [SqlType::TimestampTz], SqlType::Text, true;
+  Age => "age", [SqlType::TimestampTz], SqlType::Interval, true;
   Timezone => "timezone", [SqlType::Text, SqlType::TimestampTz], SqlType::Timestamp, false;
   TimestampToTz => "timestamp_to_tz", [SqlType::Text, SqlType::Timestamp], SqlType::TimestampTz, false;
   UuidV4 => "uuidv4", [], SqlType::Uuid, false;
@@ -129,7 +129,14 @@ func_table! {
   JsonbArrayLength => "jsonb_array_length", [SqlType::Jsonb], SqlType::Int4, false;
   JsonbBuildObject => "jsonb_build_object", [SqlType::AnyElement], SqlType::Jsonb, true;
   JsonBuildObject => "json_build_object", [SqlType::AnyElement], SqlType::Json, true;
+  JsonbDelete => "jsonb_delete", [SqlType::Jsonb, SqlType::Text], SqlType::Jsonb, false;
+  JsonbDeleteKeys => "jsonb_delete_keys", [SqlType::Jsonb, SqlType::TextArray], SqlType::Jsonb, false;
+  JsonbDeleteIndex => "jsonb_delete_idx", [SqlType::Jsonb, SqlType::Int4], SqlType::Jsonb, false;
+  JsonbDeletePath => "jsonb_delete_path", [SqlType::Jsonb, SqlType::TextArray], SqlType::Jsonb, false;
+  JsonbExistsAny => "jsonb_exists_any", [SqlType::Jsonb, SqlType::TextArray], SqlType::Bool, false;
+  JsonbExistsAll => "jsonb_exists_all", [SqlType::Jsonb, SqlType::TextArray], SqlType::Bool, false;
   JsonbBuildArray => "jsonb_build_array", [SqlType::AnyElement], SqlType::Jsonb, true;
+  JsonBuildArray => "json_build_array", [SqlType::AnyElement], SqlType::Json, true;
   JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb], SqlType::Jsonb, false;
@@ -159,6 +166,8 @@ func_table! {
   ArrayConcat => "array_cat", [SqlType::AnyArray, SqlType::AnyArray], SqlType::AnyArray, false;
   ArrayAppend => "array_append", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
   ArrayAnyEq => "array_any_eq", [SqlType::AnyElement, SqlType::AnyArray], SqlType::Bool, false;
+  ArrayAnyOp => "array_any_op", [SqlType::AnyElement, SqlType::AnyArray, SqlType::Int4], SqlType::Bool, false;
+  ArrayAllOp => "array_all_op", [SqlType::AnyElement, SqlType::AnyArray, SqlType::Int4], SqlType::Bool, false;
   ArrayPosition => "array_position", [SqlType::AnyArray, SqlType::AnyElement], SqlType::Int4, true;
   ArrayMake => "array_make", [SqlType::AnyElement], SqlType::AnyArray, true;
   Abs => "abs", [SqlType::AnyElement], SqlType::AnyElement, false;
@@ -168,7 +177,7 @@ func_table! {
   Ceiling => "ceiling", [SqlType::Float8], SqlType::Float8, false;
   Floor => "floor", [SqlType::Float8], SqlType::Float8, false;
   Round => "round", [SqlType::Float8], SqlType::Float8, true;
-  Trunc => "trunc", [SqlType::Float8], SqlType::Float8, false;
+  Trunc => "trunc", [SqlType::Float8], SqlType::Float8, true;
   Sqrt => "sqrt", [SqlType::Float8], SqlType::Float8, false;
   Power => "power", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;
   Pow => "pow", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;

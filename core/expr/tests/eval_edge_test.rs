@@ -1,7 +1,7 @@
 //! Round-two edge cases: calendar formatting, CASE tail jumps, array append,
 //! operator dispatch order and dialect policies.
 
-use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlInterval, SqlType};
 use anydb_expr::{
   BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
 };
@@ -47,7 +47,7 @@ fn day(day: i64) -> Datum<'static> {
 }
 
 #[test]
-fn age_uses_postgres_interval_day_wording() -> Result<(), Error> {
+fn age_returns_a_calendar_interval() -> Result<(), Error> {
   let node_li = [
     ExprNode::Column(0),
     ExprNode::Column(1),
@@ -56,14 +56,22 @@ fn age_uses_postgres_interval_day_wording() -> Result<(), Error> {
   let arg_li = [ExprId(0), ExprId(1)];
   let one = [day(1), day(0)];
   assert_eq!(
-    text(&eval(&node_li, &arg_li, ExprId(2), &one, EvalPolicy::PG)?),
-    "1 day 00:00:00"
+    eval(&node_li, &arg_li, ExprId(2), &one, EvalPolicy::PG)?.as_datum(),
+    Datum::Interval(SqlInterval {
+      month: 0,
+      day: 1,
+      micro: 0,
+    })
   );
 
   let two = [day(2), day(0)];
   assert_eq!(
-    text(&eval(&node_li, &arg_li, ExprId(2), &two, EvalPolicy::PG)?),
-    "2 days 00:00:00"
+    eval(&node_li, &arg_li, ExprId(2), &two, EvalPolicy::PG)?.as_datum(),
+    Datum::Interval(SqlInterval {
+      month: 0,
+      day: 2,
+      micro: 0,
+    })
   );
   Ok(())
 }

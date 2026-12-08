@@ -417,8 +417,15 @@ impl<'a> Parser<'a> {
       let zone = self.push_word_ident(word::ZONE);
       self.arena.push_list([time, zone])
     } else if self.is_kw(word::ROLE) || self.is_kw(word::AUTHORIZATION) {
-      let ident = self.parse_ident_any()?;
-      let id = self.arena.push_ident(ident);
+      // `SET [LOCAL] ROLE name` stores `role` as the parameter and `name` as
+      // its value, so the session can restore the previous role on rollback.
+      let keyword = if self.is_kw(word::ROLE) {
+        word::ROLE
+      } else {
+        word::AUTHORIZATION
+      };
+      self.bump()?;
+      let id = self.push_word_ident(keyword);
       self.arena.push_list([id])
     } else {
       self.parse_name_any()?
@@ -433,8 +440,13 @@ impl<'a> Parser<'a> {
         self.expect_word(word::FROM)?;
         self.eat_word(word::CURRENT)?;
       }
-    } else if self.eat_word(word::DEFAULT)? {
-      is_default = true;
+    } else {
+      // `SET TIME ZONE = '...'` and `SET ROLE name` both accept an optional
+      // assignment token before the value.
+      let _ = self.eat_tag(Tag::Eq)? || self.eat_word(word::TO)?;
+      if self.eat_word(word::DEFAULT)? {
+        is_default = true;
+      }
     }
     let mut value_li: SmallVec<[NodeId; 8]> = SmallVec::new();
     if !is_default && !self.at_stmt_end() {

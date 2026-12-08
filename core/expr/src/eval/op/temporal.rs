@@ -92,9 +92,54 @@ pub(crate) fn temporal_arithmetic(
     (Datum::Interval(left), Datum::Interval(right)) if add || sub => {
       Datum::Interval(interval_combine(&left, &right, sign)?)
     }
+    (Datum::Interval(interval), number) if op == BinaryOp::Mul && is_number(number) => {
+      Datum::Interval(interval_scale(&interval, as_f64(number)?)?)
+    }
+    (number, Datum::Interval(interval)) if op == BinaryOp::Mul && is_number(number) => {
+      Datum::Interval(interval_scale(&interval, as_f64(number)?)?)
+    }
+    (Datum::Interval(interval), number) if op == BinaryOp::Div && is_number(number) => {
+      let factor = as_f64(number)?;
+      if factor == 0.0 {
+        return Err(Error::DivisionByZero);
+      }
+      Datum::Interval(interval_scale(&interval, 1.0 / factor)?)
+    }
     _ => return Ok(None),
   };
   Ok(Some(value))
+}
+
+/// Whether a datum is a numeric scalar that can scale an interval.
+fn is_number(value: Datum<'_>) -> bool {
+  matches!(
+    value,
+    Datum::Int1(_)
+      | Datum::Int2(_)
+      | Datum::Int4(_)
+      | Datum::Int8(_)
+      | Datum::Int128(_)
+      | Datum::Uint1(_)
+      | Datum::Uint2(_)
+      | Datum::Uint4(_)
+      | Datum::Uint8(_)
+      | Datum::Uint128(_)
+      | Datum::Float4(_)
+      | Datum::Float8(_)
+      | Datum::Numeric(_)
+  )
+}
+
+/// Multiplies every interval field by `factor`, rounding half away from zero.
+fn interval_scale(interval: &SqlInterval, factor: f64) -> Result<SqlInterval> {
+  if !factor.is_finite() {
+    return Err(Error::NumericOutOfRange("interval"));
+  }
+  Ok(SqlInterval {
+    month: round_i32(f64::from(interval.month) * factor)?,
+    day: round_i32(f64::from(interval.day) * factor)?,
+    micro: round_i64(interval.micro as f64 * factor)?,
+  })
 }
 
 /// Shifts a `time` value by an interval, wrapping inside one day.

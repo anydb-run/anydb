@@ -7,6 +7,11 @@
 
 use anydb_base::SqlType;
 
+use self::{
+  CastKind::{Assignment, Explicit, Forbidden, Implicit},
+  TypeClass::*,
+};
+
 /// Cast context required by a syntactic position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -36,7 +41,7 @@ impl CastContext {
 #[repr(u8)]
 pub(crate) enum CastKind {
   /// No cast is allowed.
-  None = 0,
+  Forbidden = 0,
   /// Coercion chosen automatically by the binder.
   Implicit = 1,
   /// Coercion allowed in assignment positions.
@@ -124,48 +129,60 @@ const CLASS_LEN: usize = 30;
 
 /// Maps a SQL type to its cast class.
 pub const fn type_class(kind: SqlType) -> TypeClass {
-  use SqlType::*;
   match kind {
-    Bool => TypeClass::Bool,
-    Int1 => TypeClass::Int1,
-    Int2 => TypeClass::Int2,
-    Int4 => TypeClass::Int4,
-    Int8 => TypeClass::Int8,
-    Int128 => TypeClass::Int128,
-    Uint1 => TypeClass::Uint1,
-    Uint2 => TypeClass::Uint2,
-    Uint4 => TypeClass::Uint4,
-    Uint8 => TypeClass::Uint8,
-    Uint128 => TypeClass::Uint128,
-    Float4 => TypeClass::Float4,
-    Float8 => TypeClass::Float8,
-    Numeric => TypeClass::Numeric,
+    SqlType::Bool => TypeClass::Bool,
+    SqlType::Int1 => TypeClass::Int1,
+    SqlType::Int2 => TypeClass::Int2,
+    SqlType::Int4 => TypeClass::Int4,
+    SqlType::Int8 => TypeClass::Int8,
+    SqlType::Int128 => TypeClass::Int128,
+    SqlType::Uint1 => TypeClass::Uint1,
+    SqlType::Uint2 => TypeClass::Uint2,
+    SqlType::Uint4 => TypeClass::Uint4,
+    SqlType::Uint8 => TypeClass::Uint8,
+    SqlType::Uint128 => TypeClass::Uint128,
+    SqlType::Float4 => TypeClass::Float4,
+    SqlType::Float8 => TypeClass::Float8,
+    SqlType::Numeric => TypeClass::Numeric,
     // `money` is stored as a fixed-scale numeric value, so it shares the
     // numeric cast rules for text, integer, float and numeric conversions.
-    Money => TypeClass::Numeric,
-    Text | Char | Name | Bpchar | Varchar | Unknown | Cstring | Clob => TypeClass::Text,
-    Bytea => TypeClass::Bytea,
-    Uuid => TypeClass::Uuid,
-    Json => TypeClass::Json,
-    Jsonb => TypeClass::Jsonb,
-    BinaryFloat => TypeClass::Float4,
-    BinaryDouble => TypeClass::Float8,
-    Raw | Blob => TypeClass::Bytea,
-    Year => TypeClass::Int2,
-    Set64 => TypeClass::Uint8,
-    Date => TypeClass::Date,
-    Time | TimeTz => TypeClass::Time,
-    Timestamp => TypeClass::Timestamp,
-    TimestampTz => TypeClass::TimestampTz,
-    Interval => TypeClass::Interval,
-    Inet | Cidr => TypeClass::Inet,
-    Vector => TypeClass::Vector,
-    TsVector | TsQuery => TypeClass::Fts,
+    SqlType::Money => TypeClass::Numeric,
+    SqlType::Text
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Bpchar
+    | SqlType::Varchar
+    | SqlType::Unknown
+    | SqlType::Cstring
+    | SqlType::Clob => TypeClass::Text,
+    SqlType::Bytea => TypeClass::Bytea,
+    SqlType::Uuid => TypeClass::Uuid,
+    SqlType::Json => TypeClass::Json,
+    SqlType::Jsonb => TypeClass::Jsonb,
+    SqlType::BinaryFloat => TypeClass::Float4,
+    SqlType::BinaryDouble => TypeClass::Float8,
+    SqlType::Raw | SqlType::Blob => TypeClass::Bytea,
+    SqlType::Year => TypeClass::Int2,
+    SqlType::Set64 => TypeClass::Uint8,
+    SqlType::Date => TypeClass::Date,
+    SqlType::Time | SqlType::TimeTz => TypeClass::Time,
+    SqlType::Timestamp => TypeClass::Timestamp,
+    SqlType::TimestampTz => TypeClass::TimestampTz,
+    SqlType::Interval => TypeClass::Interval,
+    SqlType::Inet | SqlType::Cidr => TypeClass::Inet,
+    SqlType::Vector => TypeClass::Vector,
+    SqlType::TsVector | SqlType::TsQuery => TypeClass::Fts,
     // A writing transaction id is a 32-bit unsigned number on the wire, so it
     // compares and converts like `uint4` against integer literals.
-    Xid | Cid => TypeClass::Uint4,
-    Oid | Regclass | Regproc | Regtype | Regnamespace | Regrole | Regconfig => TypeClass::Oid,
-    Bit | VarBit => TypeClass::Bit,
+    SqlType::Xid | SqlType::Cid => TypeClass::Uint4,
+    SqlType::Oid
+    | SqlType::Regclass
+    | SqlType::Regproc
+    | SqlType::Regtype
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regconfig => TypeClass::Oid,
+    SqlType::Bit | SqlType::VarBit => TypeClass::Bit,
     _ => TypeClass::Other,
   }
 }
@@ -206,9 +223,6 @@ const fn is_float(class: TypeClass) -> bool {
 
 /// One pair of the cast matrix.
 const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
-  use CastKind::{Assignment, Explicit, Implicit, None};
-  use TypeClass::*;
-
   if matches!((from, to), (Vector, Vector)) {
     return Implicit;
   }
@@ -224,7 +238,7 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
     return match (from, to) {
       (Fts, Fts) | (Fts, Text) => Implicit,
       (Text, Fts) => Assignment,
-      _ => None,
+      _ => Forbidden,
     };
   }
   if matches!(from, Oid) || matches!(to, Oid) {
@@ -235,7 +249,7 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
       | (Int1 | Int2 | Uint1 | Uint2 | Int128 | Uint128, Oid) => Assignment,
       (Oid, Text) => Assignment,
       (Text, Oid) => Explicit,
-      _ => None,
+      _ => Forbidden,
     };
   }
   if matches!(from, Bit) || matches!(to, Bit) {
@@ -247,7 +261,7 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
       (Text, Bit) => Explicit,
       _ if is_integer(from) && matches!(to, Bit) => Explicit,
       _ if matches!(from, Bit) && is_integer(to) => Explicit,
-      _ => None,
+      _ => Forbidden,
     };
   }
   if matches!(from, Other) || matches!(to, Other) {
@@ -257,7 +271,7 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
     return match (from, to) {
       (Other, Text) => Assignment,
       (Text, Other) => Explicit,
-      _ => None,
+      _ => Forbidden,
     };
   }
   if from as u8 == to as u8 {
@@ -279,7 +293,7 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
     (from, to),
     (Date, Time) | (Time, Date | Timestamp | TimestampTz)
   ) {
-    return None;
+    return Forbidden;
   }
   if let (Some(left), Some(right)) = (signed_rank(from), signed_rank(to)) {
     return if left < right { Implicit } else { Assignment };
@@ -329,11 +343,11 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
   ) {
     return Explicit;
   }
-  None
+  Forbidden
 }
 
 const fn build_matrix() -> [[CastKind; CLASS_LEN]; CLASS_LEN] {
-  let mut matrix = [[CastKind::None; CLASS_LEN]; CLASS_LEN];
+  let mut matrix = [[CastKind::Forbidden; CLASS_LEN]; CLASS_LEN];
   let mut row = 0;
   while row < CLASS_LEN {
     let mut col = 0;
@@ -405,7 +419,7 @@ pub(crate) const fn cast_kind(from: SqlType, to: SqlType) -> CastKind {
     return if from.is_array() || from_poly_array {
       CastKind::Implicit
     } else {
-      CastKind::None
+      CastKind::Forbidden
     };
   }
   if from_poly_array && to.is_array() {

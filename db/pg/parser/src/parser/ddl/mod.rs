@@ -22,6 +22,7 @@ impl<'a> Parser<'a> {
     self.expect_kw(word::CREATE)?;
     let mut temporary = false;
     let mut unlogged = false;
+    let mut or_replace = false;
     loop {
       if self.eat_word(word::TEMP)? || self.eat_word(word::TEMPORARY)? {
         temporary = true;
@@ -31,6 +32,7 @@ impl<'a> Parser<'a> {
         continue;
       } else if self.eat_kw(word::OR)? {
         self.expect_word(word::REPLACE)?;
+        or_replace = true;
       } else if self.eat_word(word::RECURSIVE)? {
         continue;
       } else {
@@ -58,7 +60,9 @@ impl<'a> Parser<'a> {
         word::ROLE | word::USER => CreateObject::Role(self.parse_create_role()?),
         word::POLICY => CreateObject::Policy(self.parse_create_policy()?),
         word::TRIGGER | word::CONSTRAINT => CreateObject::Trigger(self.parse_create_trigger()?),
-        word::FUNCTION | word::PROCEDURE => CreateObject::Function(self.parse_create_function()?),
+        word::FUNCTION | word::PROCEDURE => {
+          CreateObject::Function(self.parse_create_function(or_replace)?)
+        }
         word::PUBLICATION => CreateObject::Publication(self.parse_create_publication()?),
         word::SUBSCRIPTION => CreateObject::Subscription(self.parse_create_subscription()?),
         word::UNIQUE => {

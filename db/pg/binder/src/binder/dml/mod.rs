@@ -163,6 +163,7 @@ pub(super) fn canonical_expr_node(arena: &AstArena<'_>, expr: &Expr<'_>) -> Stri
         .iter()
         .map(|id| match arena.node(*id) {
           Node::Expr(inner) => canonical_expr_node(arena, inner),
+          Node::NamedArg(arg) => canonical_expr_node(arena, arena.expr(arg.value)),
           Node::Star(_) => String::from("*"),
           _ => String::from("_"),
         })

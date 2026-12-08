@@ -71,11 +71,23 @@ impl<C: CatalogView> Binder<'_, C> {
       Expr::Literal { lit, .. } => self.bind_literal(lit),
       Expr::Param { id, .. } => {
         let slot = self.positional_param(*id)?;
-        self.make_expr(ExprNode::Param(slot), ExprTy::UNKNOWN)
+        let ty = self
+          .param_type_of_slot(slot)
+          .map_or(ExprTy::UNKNOWN, |sql_type| ExprTy {
+            sql_type,
+            nullable: true,
+          });
+        self.make_expr(ExprNode::Param(slot), ty)
       }
       Expr::NamedParam { name, .. } => {
         let slot = self.named_param(name.as_str())?;
-        self.make_expr(ExprNode::Param(slot), ExprTy::UNKNOWN)
+        let ty = self
+          .param_type_of_slot(slot)
+          .map_or(ExprTy::UNKNOWN, |sql_type| ExprTy {
+            sql_type,
+            nullable: true,
+          });
+        self.make_expr(ExprNode::Param(slot), ty)
       }
       Expr::Unary { op, expr, .. } => self.bind_unary(arena, op, *expr),
       Expr::Binary {

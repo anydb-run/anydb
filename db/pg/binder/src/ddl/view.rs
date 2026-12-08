@@ -1,10 +1,13 @@
 //! `CREATE VIEW` materialization.
 
 use anydb_base::SqlType;
-use anydb_parser::{Expr, Node, Parsed, SetExpr, StmtId, ViewDef};
-use anydb_plan::{Result, ViewColumn, ViewMeta};
+use anydb_parser::{
+  Expr, ExprAstId, Literal, Node, NumKind, Parsed, SetExpr, StmtId, TypeName, ViewDef,
+};
+use anydb_plan::{Result, ViewColumn, ViewMeta, catalog::TableSnapshot};
 
 use super::{Builder, hip, name_text};
+use crate::resolve_type_text;
 
 impl Builder {
   pub(super) fn create_view(&mut self, parsed: &Parsed<'_>, def: &ViewDef) -> Result<()> {
@@ -22,7 +25,7 @@ impl Builder {
     } else {
       def
         .query
-        .map(|query| view_column_li(parsed, query))
+        .map(|query| view_column_li(parsed, query, &self.table_li))
         .unwrap_or_default()
     };
     let view_id = self.next_view;
@@ -37,7 +40,11 @@ impl Builder {
   }
 }
 
-pub(super) fn view_column_li(parsed: &Parsed<'_>, query: StmtId) -> Vec<ViewColumn> {
+pub(super) fn view_column_li(
+  parsed: &Parsed<'_>,
+  query: StmtId,
+  table_li: &[TableSnapshot],
+) -> Vec<ViewColumn> {
   let stmt = parsed.arena.stmt(query);
   let Some(select) = stmt.as_select() else {
     return Vec::new();
@@ -70,11 +77,60 @@ pub(super) fn view_column_li(parsed: &Parsed<'_>, query: StmtId) -> Vec<ViewColu
           _ => String::from("?column?"),
         }
       };
+      let sql_type = infer_view_type(parsed, target.expr, table_li);
       Some(ViewColumn {
         name: hip(&name),
-        sql_type: SqlType::Unknown,
+        sql_type,
         nullable: true,
       })
     })
     .collect()
+}
+
+/// Infers the type of a simple view target from its source tables.
+///
+/// Only shapes whose type is statically known without full binding are
+/// resolved; anything else stays `unknown`.
+fn infer_view_type(parsed: &Parsed<'_>, expr_id: ExprAstId, table_li: &[TableSnapshot]) -> SqlType {
+  match parsed.arena.expr(expr_id) {
+    Expr::ColumnRef { field_li, .. } => {
+      let Some(name) = name_text(parsed, *field_li).into_iter().last() else {
+        return SqlType::Unknown;
+      };
+      let mut found = SqlType::Unknown;
+      for table in table_li {
+        let Some(col) = table.col_by_name(name) else {
+          continue;
+        };
+        if found != SqlType::Unknown && found != col.pg_type {
+          return SqlType::Unknown;
+        }
+        found = col.pg_type;
+      }
+      found
+    }
+    Expr::Cast { type_name: id, .. } => {
+      let Node::Type(TypeName { builtin, name, .. }) = parsed.arena.node(*id) else {
+        return SqlType::Unknown;
+      };
+      builtin
+        .as_ref()
+        .copied()
+        .or_else(|| resolve_type_text(&name_text(parsed, *name).join(" ")))
+        .unwrap_or(SqlType::Unknown)
+    }
+    Expr::Literal { lit, .. } => match lit {
+      Literal::Bool(_) => SqlType::Bool,
+      Literal::String { .. } => SqlType::Text,
+      Literal::Number { kind, .. } => {
+        if matches!(kind, NumKind::Float) {
+          SqlType::Numeric
+        } else {
+          SqlType::Int4
+        }
+      }
+      Literal::Null => SqlType::Unknown,
+    },
+    _ => SqlType::Unknown,
+  }
 }

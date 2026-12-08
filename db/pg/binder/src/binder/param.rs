@@ -74,6 +74,22 @@ impl<C: CatalogView> Binder<'_, C> {
     self.make_slot(Slot::Param(index))
   }
 
+  /// Type already inferred for the parameter behind one slot.
+  ///
+  /// A repeated `$1` must see the type the first occurrence established, so
+  /// later uses do not fall back to `unknown`.
+  pub(crate) fn param_type_of_slot(&self, slot: u32) -> Option<SqlType> {
+    let Some(Slot::Param(index)) = self.plan.slot_li.get(slot as usize) else {
+      return None;
+    };
+    self
+      .plan
+      .param_li
+      .get(*index as usize)
+      .map(|info| info.sql_type)
+      .filter(|ty| *ty != SqlType::Unknown)
+  }
+
   pub(crate) fn constrain_param(&mut self, index: u32, sql_type: SqlType) {
     let Some(info) = self.plan.param_li.get_mut(index as usize) else {
       return;

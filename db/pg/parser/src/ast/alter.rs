@@ -211,6 +211,8 @@ pub struct AlterAction {
   pub name: NodeList,
   /// Parsed column or constraint definition, when available.
   pub definition: Option<NodeId>,
+  /// Verbatim action tail for forms the parser does not model structurally.
+  pub tail: String,
   /// Source span.
   pub span: Span,
 }

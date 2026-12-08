@@ -5,11 +5,12 @@ use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlT
 use super::{
   EvalCtx,
   func_call::arg,
-  op::{as_i64, as_text, type_name, value_equal},
+  op::{as_i64, as_text, eval_binary, type_name, value_equal},
 };
 use crate::{
   error::{Error, Result},
   func::FuncId,
+  ir::BinaryOp,
   text::{self, datum_to_text},
 };
 
@@ -149,6 +150,7 @@ pub(crate) fn call<'a>(
         None => Datum::Null,
       })
     }
+    FuncId::ArrayAnyOp | FuncId::ArrayAllOp => array_quantified(id, arg_li, ctx),
     FuncId::ArrayPosition => {
       let lhs = arg(arg_li, 0, id)?;
       if lhs.is_null() {
@@ -394,6 +396,89 @@ fn ensure_1d(arr: SqlArrayRef<'_>) -> Result<()> {
     ));
   }
   Ok(())
+}
+
+/// Folds a quantified array comparison into three-valued logic.
+///
+/// `ANY` is true when one element satisfies the operator and `ALL` requires
+/// every element to do so; a `NULL` element makes an otherwise undecided
+/// result `NULL`, matching PostgreSQL.
+fn array_quantified<'a>(
+  id: FuncId,
+  arg_li: &[Datum<'a>],
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let left = arg(arg_li, 0, id)?;
+  let rhs = arg(arg_li, 1, id)?;
+  let Datum::Int4(code) = arg(arg_li, 2, id)? else {
+    return Err(Error::TypeMismatch {
+      expected: "int4",
+      actual: type_name(arg(arg_li, 2, id)?),
+    });
+  };
+  let op = code_to_binary(code)?;
+  let arr = as_array(rhs)?;
+  let all = id == FuncId::ArrayAllOp;
+  let mut saw_null = false;
+  for index in 0..arr.len() {
+    let element = if arr.is_null(index) {
+      Datum::Null
+    } else {
+      array_element(arr, index, ctx)?
+    };
+    match eval_binary(op, left, element, ctx)? {
+      Datum::Bool(true) if !all => return Ok(Datum::Bool(true)),
+      Datum::Bool(false) if all => return Ok(Datum::Bool(false)),
+      Datum::Bool(_) => {}
+      Datum::Null => saw_null = true,
+      other => {
+        return Err(Error::TypeMismatch {
+          expected: "bool",
+          actual: type_name(other),
+        });
+      }
+    }
+  }
+  Ok(if saw_null {
+    Datum::Null
+  } else {
+    Datum::Bool(all)
+  })
+}
+
+/// Materializes one array element for comparison.
+fn array_element<'a>(
+  arr: SqlArrayRef<'a>,
+  index: usize,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  if let Some(borrowed) = arr.get_datum(index) {
+    return Ok(borrowed);
+  }
+  match arr.get_owned(index) {
+    Some(OwnedDatum::Numeric(value)) => Ok(Datum::Numeric(ctx.alloc_numeric(value))),
+    Some(OwnedDatum::Inet(value)) => Ok(Datum::Inet(value)),
+    Some(OwnedDatum::Bytea(value)) => Ok(Datum::Bytea(ctx.alloc_raw(value.as_slice()))),
+    Some(OwnedDatum::Vector(value)) => Ok(Datum::Vector(ctx.alloc_vector_owned(value))),
+    Some(OwnedDatum::Jsonb(value)) => Ok(Datum::Jsonb(ctx.alloc_raw(value.as_slice()))),
+    Some(_) => Err(Error::InvalidArgument("unsupported array element value")),
+    None => Ok(Datum::Null),
+  }
+}
+
+/// Maps the wire operator code carried by [`FuncId::ArrayAnyOp`].
+fn code_to_binary(code: i32) -> Result<BinaryOp> {
+  Ok(match code {
+    0 => BinaryOp::Eq,
+    1 => BinaryOp::Ne,
+    2 => BinaryOp::Lt,
+    3 => BinaryOp::Le,
+    4 => BinaryOp::Gt,
+    5 => BinaryOp::Ge,
+    6 => BinaryOp::Like,
+    7 => BinaryOp::LikeInsensitive,
+    _ => return Err(Error::InvalidArgument("quantified operator")),
+  })
 }
 
 fn as_array(datum: Datum<'_>) -> Result<SqlArrayRef<'_>> {

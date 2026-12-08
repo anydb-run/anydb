@@ -91,6 +91,17 @@ const EMPTY_STMT: Stmt<'static> = Stmt::Generic(GenericStmt {
 /// Empty node returned only for an id that did not come from this arena.
 const EMPTY_NODE: Node<'static> = Node::Star(Span(0, 0));
 
+/// One `name => value` or `name := value` function argument.
+#[derive(Debug, Clone)]
+pub struct NamedArg<'a> {
+  /// Argument name.
+  pub name: Ident<'a>,
+  /// Argument value expression.
+  pub value: ExprAstId,
+  /// Source span.
+  pub span: Span,
+}
+
 /// One node in the flat pool.
 #[derive(Debug, Clone)]
 pub enum Node<'a> {
@@ -131,6 +142,8 @@ pub enum Node<'a> {
   },
   /// `*` in a column reference or function argument.
   Star(Span),
+  /// One `name => value` function argument.
+  NamedArg(NamedArg<'a>),
   /// One table column definition.
   Column(ColumnDef<'a>),
   /// One column or table constraint.
@@ -182,6 +195,7 @@ impl Node<'_> {
       Self::Locking(locking) => locking.span,
       Self::Name { span, .. } => *span,
       Self::Star(span) => *span,
+      Self::NamedArg(arg) => arg.span,
       Self::Column(column) => column.span,
       Self::Constraint { span, .. } => *span,
       Self::TableConstraint(constraint) => constraint.span,

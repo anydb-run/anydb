@@ -12,7 +12,7 @@ use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, 
 use super::{
   EvalCtx,
   func_call::arg,
-  op::{as_text, type_name},
+  op::{as_i64, as_text, type_name},
 };
 use crate::{
   error::{Error, Result},
@@ -35,6 +35,7 @@ pub(crate) fn call<'a>(
     FuncId::JsonbBuildObject
       | FuncId::JsonBuildObject
       | FuncId::JsonbBuildArray
+      | FuncId::JsonBuildArray
       | FuncId::JsonbSet
       | FuncId::JsonbInsert
       | FuncId::JsonbStripNulls
@@ -42,6 +43,18 @@ pub(crate) fn call<'a>(
       | FuncId::ToJson
   ) {
     return call_construct(id, arg_li, ctx);
+  }
+  if matches!(
+    id,
+    FuncId::JsonbDelete
+      | FuncId::JsonbDeleteKeys
+      | FuncId::JsonbDeleteIndex
+      | FuncId::JsonbDeletePath
+  ) {
+    return call_delete(id, arg_li, ctx);
+  }
+  if matches!(id, FuncId::JsonbExistsAny | FuncId::JsonbExistsAll) {
+    return exists_any_all(id, arg_li);
   }
   let lhs = arg(arg_li, 0, id)?;
   if let Datum::Jsonb(raw) = lhs
@@ -420,6 +433,142 @@ fn exists(value: &Value, key: &str) -> bool {
   false
 }
 
+/// Tests `?&` (all keys) and `?|` (any key) membership.
+fn exists_any_all<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
+  let value = parse(arg(arg_li, 0, id)?)?;
+  let key_arg = arg(arg_li, 1, id)?;
+  let Datum::Array(keys) = key_arg else {
+    return Err(Error::TypeMismatch {
+      expected: "text[]",
+      actual: type_name(key_arg),
+    });
+  };
+  let all = id == FuncId::JsonbExistsAll;
+  let mut result = all;
+  for index in 0..keys.len() {
+    let Some(key) = keys.get_str(index) else {
+      continue;
+    };
+    let hit = exists(&value, key);
+    if all {
+      result &= hit;
+      if !result {
+        break;
+      }
+    } else {
+      result |= hit;
+      if result {
+        break;
+      }
+    }
+  }
+  Ok(Datum::Bool(result))
+}
+
+/// Implements the `jsonb - key`, `jsonb - text[]`, `jsonb - int` and
+/// `jsonb #- path` deletion operators.
+fn call_delete<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let target = arg(arg_li, 0, id)?;
+  let key = arg(arg_li, 1, id)?;
+  if target.is_null() || key.is_null() {
+    return Ok(Datum::Null);
+  }
+  let mut value = parse(target)?;
+  match id {
+    FuncId::JsonbDelete => {
+      let key = as_text(key)?;
+      if let Some(object) = value.as_object_mut() {
+        object.remove(&key);
+      }
+    }
+    FuncId::JsonbDeleteKeys => {
+      let Datum::Array(key_li) = key else {
+        return Err(Error::TypeMismatch {
+          expected: "text[]",
+          actual: type_name(key),
+        });
+      };
+      if let Some(object) = value.as_object_mut() {
+        for index in 0..key_li.len() {
+          if let Some(key) = key_li.get_str(index) {
+            object.remove(&key);
+          }
+        }
+      }
+    }
+    FuncId::JsonbDeleteIndex => {
+      let index = as_i64(key)?;
+      if let Some(array) = value.as_array_mut() {
+        let len = array.len() as i64;
+        let index = if index < 0 { len + index } else { index };
+        if let Ok(index) = usize::try_from(index)
+          && index < array.len()
+        {
+          array.remove(index);
+        }
+      }
+    }
+    FuncId::JsonbDeletePath => {
+      let seg_li = path_segment_li(key)?;
+      let ref_li: SmallVec<[&str; 8]> = seg_li.iter().map(Cow::as_ref).collect();
+      delete_path(&mut value, &ref_li);
+    }
+    _ => {}
+  }
+  let doc =
+    JsonbDoc::from_value(&value).map_err(|_| Error::Json("cannot encode jsonb document"))?;
+  Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+}
+
+/// Removes the value addressed by one navigation path.
+fn delete_path(value: &mut Value, seg_li: &[&str]) -> bool {
+  let Some((head, tail)) = seg_li.split_first() else {
+    return false;
+  };
+  if tail.is_empty() {
+    if let Some(object) = value.as_object_mut() {
+      return object.remove(head).is_some();
+    }
+    if let Some(array) = value.as_array_mut() {
+      let Ok(index) = head.parse::<isize>() else {
+        return false;
+      };
+      let index = if index < 0 {
+        array.len() as isize + index
+      } else {
+        index
+      };
+      if let Ok(index) = usize::try_from(index)
+        && index < array.len()
+      {
+        array.remove(index);
+        return true;
+      }
+    }
+    return false;
+  }
+  if let Some(object) = value.as_object_mut() {
+    return object
+      .get_mut(head)
+      .is_some_and(|child| delete_path(child, tail));
+  }
+  let Some(array) = value.as_array_mut() else {
+    return false;
+  };
+  let Ok(index) = head.parse::<isize>() else {
+    return false;
+  };
+  let index = if index < 0 {
+    array.len() as isize + index
+  } else {
+    index
+  };
+  usize::try_from(index)
+    .ok()
+    .and_then(|index| array.get_mut(index))
+    .is_some_and(|child| delete_path(child, tail))
+}
+
 /// PostgreSQL `jsonb_typeof` names.
 fn type_name_of(value: &Value) -> &'static str {
   match value.get_type() {
@@ -437,6 +586,19 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
     FuncId::JsonbBuildArray => {
       let doc = jsonb_build_array(arg_li).map_err(|_| Error::Json("cannot build jsonb array"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
+    }
+    FuncId::JsonBuildArray => {
+      // `json` keeps every element verbatim and renders SQL `NULL` as `null`.
+      let mut out = String::from("[");
+      for (index, value) in arg_li.iter().enumerate() {
+        if index != 0 {
+          out.push(',');
+        }
+        write_datum_json(*value, &mut out)
+          .map_err(|_| Error::Json("cannot render json array element"))?;
+      }
+      out.push(']');
+      Ok(Datum::Text(ctx.alloc_text_owned(out)))
     }
     FuncId::JsonbBuildObject => {
       if arg_li.len() % 2 != 0 {

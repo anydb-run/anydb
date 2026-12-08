@@ -65,6 +65,20 @@ impl<C: CatalogView> Binder<'_, C> {
     if allow_builtin && func_name == "nullif" {
       return self.bind_nullif(arena, arg_li);
     }
+    if allow_builtin && func_name == "row_to_json" {
+      // `row_to_json(alias)` converts one whole row into a JSON object.
+      let node_li = arena.list_slice(arg_li);
+      if let [id] = node_li
+        && matches!(arena.node(*id), Node::Expr(_))
+        && let Some(col_li) = self.whole_row_ref(arena, ExprAstId(id.0))
+      {
+        return self.build_row_object(col_li, true);
+      }
+      return Err(Error::UndefinedFunction {
+        name: func_name,
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
+    }
     if allow_builtin && let Some(func) = AggFunc::from_name(&func_name) {
       return self.bind_aggregate(arena, func, arg_li, modifier);
     }
@@ -80,6 +94,7 @@ impl<C: CatalogView> Binder<'_, C> {
       for &item_id in arena.list_slice(arg_li) {
         match arena.node(item_id) {
           Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+          Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
           Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
           _ => {}
         }
@@ -301,6 +316,7 @@ impl<C: CatalogView> Binder<'_, C> {
     for &item_id in arena.list_slice(arg_li) {
       match arena.node(item_id) {
         Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
         Node::Star(_) => return Err(Error::Unsupported("star as function argument")),
         _ => {}
       }
@@ -394,8 +410,10 @@ impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_coalesce(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {
     let mut value_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
-      if matches!(arena.node(item_id), Node::Expr(_)) {
-        value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+      match arena.node(item_id) {
+        Node::Expr(_) => value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::NamedArg(arg) => value_li.push(self.bind_expr(arena, arg.value)?),
+        _ => {}
       }
     }
     if value_li.is_empty() {
@@ -427,8 +445,10 @@ impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_nullif(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {
     let mut value_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
-      if matches!(arena.node(item_id), Node::Expr(_)) {
-        value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+      match arena.node(item_id) {
+        Node::Expr(_) => value_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::NamedArg(arg) => value_li.push(self.bind_expr(arena, arg.value)?),
+        _ => {}
       }
     }
     if value_li.len() != 2 {

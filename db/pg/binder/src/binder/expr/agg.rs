@@ -5,17 +5,20 @@ use core::ops::Range;
 use anydb_base::SqlType;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
 use anydb_parser::{
-  AstArena, ExprAstId, FrameBound, FrameClause, Node, NodeId, NodeList, OrderByItem, WindowDef,
+  AstArena, Expr, ExprAstId, FrameBound, FrameClause, Node, NodeId, NodeList, OrderByItem,
+  WindowDef,
 };
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
   ir::{
-    AggFunc, AggItem, ExprTy, FrameBoundKind, Slot, SortKey, WindowFrame, WindowFunc, WindowItem,
+    AggFunc, AggItem, BoundValue, ExprTy, FrameBoundKind, Slot, SortKey, WindowFrame, WindowFunc,
+    WindowItem,
   },
 };
 
 use super::{Binder, CallMod};
+use crate::binder::{BoundColumn, name_text};
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_aggregate(
@@ -33,14 +36,33 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut arg_item_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
       match arena.node(item_id) {
-        Node::Expr(_) => arg_item_li.push(Some(self.bind_expr(arena, ExprAstId(item_id.0))?)),
+        Node::Expr(_) | Node::NamedArg(_) => {
+          let expr = match arena.node(item_id) {
+            Node::NamedArg(arg) => arg.value,
+            _ => ExprAstId(item_id.0),
+          };
+          // Whole-row references such as `json_agg(t)` and
+          // `count(_postgrest_t)` name the relation, not one of its columns.
+          if matches!(func, AggFunc::JsonAgg | AggFunc::JsonbAgg)
+            && let Some(col_li) = self.whole_row_ref(arena, expr)
+          {
+            let object = self.build_row_object(col_li, false)?;
+            arg_item_li.push(Some(object));
+            continue;
+          }
+          if func == AggFunc::Count && self.whole_row_ref(arena, expr).is_some() {
+            arg_item_li.push(None);
+            continue;
+          }
+          arg_item_li.push(Some(self.bind_expr(arena, expr)?));
+        }
         Node::Star(_) => arg_item_li.push(None),
         _ => {}
       }
     }
     let (min_arg, max_arg) = match func {
       AggFunc::Count => (0, 1),
-      AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
+      AggFunc::StringAgg | AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => (2, 2),
       _ => (1, 1),
     };
     if arg_item_li.len() < min_arg || arg_item_li.len() > max_arg {
@@ -64,7 +86,7 @@ impl<C: CatalogView> Binder<'_, C> {
         let delim = self.cast_expr(delim, SqlType::Text, CastContext::Assignment)?;
         (Some(value), Some(delim))
       }
-      AggFunc::JsonbObjectAgg => {
+      AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => {
         let key = self.aggregate_value(arena, arg_li, &arg_item_li, 0, func)?;
         let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
         let value = self.aggregate_value(arena, arg_li, &arg_item_li, 1, func)?;
@@ -110,11 +132,18 @@ impl<C: CatalogView> Binder<'_, C> {
         SqlType::Float4 | SqlType::Float8 => SqlType::Float8,
         _ => SqlType::Numeric,
       },
-      AggFunc::Min | AggFunc::Max | AggFunc::ArrayAgg => {
+      AggFunc::Min | AggFunc::Max => {
         if arg_ty.sql_type == SqlType::Unknown {
           SqlType::Text
         } else {
           arg_ty.sql_type
+        }
+      }
+      AggFunc::ArrayAgg => {
+        if arg_ty.sql_type == SqlType::Unknown {
+          SqlType::TextArray
+        } else {
+          arg_ty.sql_type.array_of()
         }
       }
       AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
@@ -127,6 +156,7 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       AggFunc::StringAgg => SqlType::Text,
       AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+      AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
     };
     let order_start = self.plan.mark_sort_key();
     for &item_id in arena.list_slice(modifier.order_li) {
@@ -169,8 +199,16 @@ impl<C: CatalogView> Binder<'_, C> {
       return Err(Error::Unsupported("window FILTER"));
     }
     let distinct = modifier.distinct;
-    let Node::Window(window) = arena.node(over) else {
-      return Err(Error::Internal("window specification expected"));
+    let window = match arena.node(over) {
+      Node::Window(window) => window,
+      // `OVER w` refers to a `WINDOW w AS (...)` definition of this SELECT.
+      Node::Ident(ident) => self
+        .find_named_window(arena, ident.name.as_str())
+        .ok_or_else(|| Error::UndefinedFunction {
+          name: String::from(ident.name.as_str()),
+          arg_li: String::new(),
+        })?,
+      _ => return Err(Error::Internal("window specification expected")),
     };
     let func = window_func(func_name).ok_or_else(|| Error::UndefinedFunction {
       name: String::from(func_name),
@@ -181,9 +219,13 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut default = None;
     let mut arg_cnt = 0;
     for &item_id in arena.list_slice(arg_li) {
-      if matches!(arena.node(item_id), Node::Expr(_)) {
+      if matches!(arena.node(item_id), Node::Expr(_) | Node::NamedArg(_)) {
         arg_cnt += 1;
-        let bound = self.bind_expr(arena, ExprAstId(item_id.0))?;
+        let value = match arena.node(item_id) {
+          Node::NamedArg(arg) => arg.value,
+          _ => ExprAstId(item_id.0),
+        };
+        let bound = self.bind_expr(arena, value)?;
         match arg_cnt {
           1 => arg = Some(bound),
           2 => offset = Some(bound),
@@ -239,7 +281,7 @@ impl<C: CatalogView> Binder<'_, C> {
       WindowFunc::Aggregate(agg) => {
         let (min_arg, max_arg) = match agg {
           AggFunc::Count => (0, 1),
-          AggFunc::StringAgg | AggFunc::JsonbObjectAgg => (2, 2),
+          AggFunc::StringAgg | AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => (2, 2),
           _ => (1, 1),
         };
         if arg_cnt < min_arg || arg_cnt > max_arg {
@@ -257,7 +299,7 @@ impl<C: CatalogView> Binder<'_, C> {
               *second = self.cast_expr(*second, SqlType::Text, CastContext::Assignment)?;
             }
           }
-          AggFunc::JsonbObjectAgg => {
+          AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => {
             if let Some(first) = arg.as_mut() {
               *first = self.cast_expr(*first, SqlType::Text, CastContext::Assignment)?;
             }
@@ -292,6 +334,7 @@ impl<C: CatalogView> Binder<'_, C> {
         AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
         AggFunc::StringAgg => SqlType::Text,
         AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+        AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
         _ => arg
           .map(|expr| self.ty_of(expr).sql_type)
           .unwrap_or(SqlType::Text),
@@ -445,6 +488,97 @@ impl<C: CatalogView> Binder<'_, C> {
       });
     }
     Ok(expr)
+  }
+
+  /// Resolves one named `WINDOW` definition in the current `SELECT`.
+  fn find_named_window<'a>(
+    &self,
+    arena: &'a AstArena<'_>,
+    name: &str,
+  ) -> Option<&'a WindowDef<'a>> {
+    for level in self.window_def_level_li.iter().rev() {
+      for id in arena.list_slice(*level) {
+        let Node::Window(window) = arena.node(*id) else {
+          continue;
+        };
+        if window
+          .name
+          .as_ref()
+          .is_some_and(|candidate| candidate.name.eq_ignore_ascii_case(name))
+        {
+          return Some(window);
+        }
+      }
+    }
+    None
+  }
+
+  /// Expands a bare relation alias used as a whole-row value.
+  ///
+  /// Returns `None` when the name resolves to a real column, so an ordinary
+  /// column reference keeps its normal meaning.
+  pub(super) fn whole_row_ref(
+    &self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+  ) -> Option<Vec<BoundColumn>> {
+    let Expr::ColumnRef { field_li, .. } = arena.expr(expr) else {
+      return None;
+    };
+    let part_li = name_text(arena, *field_li);
+    let [name] = part_li.as_slice() else {
+      return None;
+    };
+    if self.resolve_column(arena, *field_li).is_ok() {
+      return None;
+    }
+    self
+      .expand_star(Some(name))
+      .ok()
+      .filter(|col_li| !col_li.is_empty())
+  }
+
+  /// Builds `json_build_object(...)` or `jsonb_build_object(...)` for one row.
+  pub(super) fn build_row_object(
+    &mut self,
+    col_li: Vec<BoundColumn>,
+    json: bool,
+  ) -> Result<ExprId> {
+    let start = self.plan.expr_arg_li.len();
+    for col in col_li {
+      let key_slot = self.make_slot(Slot::Literal(BoundValue::Text(String::from(
+        col.name.as_str(),
+      ))))?;
+      let key = self.make_expr(
+        ExprNode::Param(key_slot),
+        ExprTy {
+          sql_type: SqlType::Text,
+          nullable: false,
+        },
+      )?;
+      let value = self.make_expr(
+        ExprNode::Column(col.slot),
+        ExprTy {
+          sql_type: col.sql_type,
+          nullable: col.nullable,
+        },
+      )?;
+      self.plan.expr_arg_li.push(key);
+      self.plan.expr_arg_li.push(value);
+    }
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let (func, ret) = if json {
+      (FuncId::JsonBuildObject, SqlType::Json)
+    } else {
+      (FuncId::JsonbBuildObject, SqlType::Jsonb)
+    };
+    self.make_expr(
+      ExprNode::FuncCall { id: func, arg_li },
+      ExprTy {
+        sql_type: ret,
+        nullable: false,
+      },
+    )
   }
 
   pub(super) fn contains_aggregate(&self, id: ExprId) -> bool {

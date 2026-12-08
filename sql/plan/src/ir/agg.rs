@@ -39,12 +39,16 @@ pub enum AggFunc {
   JsonbAgg,
   /// `jsonb_object_agg`.
   JsonbObjectAgg,
+  /// `json_agg`.
+  JsonAgg,
+  /// `json_object_agg`.
+  JsonObjectAgg,
 }
 
 impl AggFunc {
   /// Resolves an aggregate name, ignoring ASCII case without allocating.
   pub fn from_name(name: &str) -> Option<Self> {
-    const NAME_LI: [(&str, AggFunc); 16] = [
+    const NAME_LI: [(&str, AggFunc); 18] = [
       ("count", AggFunc::Count),
       ("sum", AggFunc::Sum),
       ("avg", AggFunc::Avg),
@@ -61,6 +65,8 @@ impl AggFunc {
       ("var_samp", AggFunc::VarSamp),
       ("jsonb_agg", AggFunc::JsonbAgg),
       ("jsonb_object_agg", AggFunc::JsonbObjectAgg),
+      ("json_agg", AggFunc::JsonAgg),
+      ("json_object_agg", AggFunc::JsonObjectAgg),
     ];
     if let Some((_, func)) = NAME_LI
       .iter()
@@ -92,6 +98,8 @@ impl AggFunc {
       Self::VarSamp => "var_samp",
       Self::JsonbAgg => "jsonb_agg",
       Self::JsonbObjectAgg => "jsonb_object_agg",
+      Self::JsonAgg => "json_agg",
+      Self::JsonObjectAgg => "json_object_agg",
     }
   }
 }

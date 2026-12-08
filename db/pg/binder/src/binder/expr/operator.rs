@@ -7,6 +7,7 @@ use anydb_plan::{Error, Result, catalog::CatalogView, ir::ExprTy};
 use anydb_plugin_spi::PluginOpDef;
 
 use super::{Binder, OPERATOR_MAP};
+use crate::binder::select::common_type;
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_unary(
@@ -29,7 +30,10 @@ impl<C: CatalogView> Binder<'_, C> {
           return Ok(folded);
         }
         let ty = self.ty_of(arg);
-        if ty.sql_type != SqlType::Unknown && !ty.sql_type.is_numeric() {
+        if ty.sql_type != SqlType::Unknown
+          && ty.sql_type != SqlType::Interval
+          && !ty.sql_type.is_numeric()
+        {
           return Err(Error::TypeMismatch {
             from: ty.sql_type.name(),
             to: SqlType::Numeric.name(),
@@ -143,6 +147,88 @@ impl<C: CatalogView> Binder<'_, C> {
       return Ok(node);
     }
     match lower.as_str() {
+      "->" | "->>" if is_json(left_sql_ty) => {
+        self.bind_json_get(lower.as_str(), left, right, left_sql_ty)
+      }
+      "#>" | "#>>" if is_json(left_sql_ty) => {
+        let path = self.cast_expr(right, SqlType::TextArray, CastContext::Assignment)?;
+        let nullable = self.ty_of(left).nullable || self.ty_of(path).nullable;
+        let result = if lower == "#>>" {
+          SqlType::Text
+        } else if left_sql_ty == SqlType::Json {
+          SqlType::Json
+        } else {
+          SqlType::Jsonb
+        };
+        let func = if lower == "#>>" {
+          FuncId::JsonbPathGetText
+        } else {
+          FuncId::JsonbPathGet
+        };
+        self.emit_json_func(func, left, path, result, nullable)
+      }
+      "@>" | "<@" if is_json(left_sql_ty) || is_json(right_sql_ty) => {
+        let left = self.cast_expr(left, SqlType::Jsonb, CastContext::Assignment)?;
+        let right = self.cast_expr(right, SqlType::Jsonb, CastContext::Assignment)?;
+        let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+        let (left, right) = if lower == "<@" {
+          (right, left)
+        } else {
+          (left, right)
+        };
+        self.emit_json_func(FuncId::JsonbContains, left, right, SqlType::Bool, nullable)
+      }
+      "@>" | "<@" | "&&" | "||" if left_sql_ty.is_array() || right_sql_ty.is_array() => {
+        self.bind_array_binary(lower.as_str(), left, right, left_sql_ty, right_sql_ty)
+      }
+      "?&" | "?|" if left_sql_ty == SqlType::Jsonb => {
+        let keys = self.cast_expr(right, SqlType::TextArray, CastContext::Assignment)?;
+        let nullable = self.ty_of(left).nullable || self.ty_of(keys).nullable;
+        let func = if lower == "?&" {
+          FuncId::JsonbExistsAll
+        } else {
+          FuncId::JsonbExistsAny
+        };
+        self.emit_json_func(func, left, keys, SqlType::Bool, nullable)
+      }
+      "#-" if left_sql_ty == SqlType::Jsonb => {
+        let path = self.cast_expr(right, SqlType::TextArray, CastContext::Assignment)?;
+        let nullable = self.ty_of(left).nullable || self.ty_of(path).nullable;
+        self.emit_json_func(
+          FuncId::JsonbDeletePath,
+          left,
+          path,
+          SqlType::Jsonb,
+          nullable,
+        )
+      }
+      "-" if left_sql_ty == SqlType::Jsonb => {
+        let (func, right) = match right_sql_ty {
+          SqlType::Int1
+          | SqlType::Int2
+          | SqlType::Int4
+          | SqlType::Int8
+          | SqlType::Int128
+          | SqlType::Uint1
+          | SqlType::Uint2
+          | SqlType::Uint4
+          | SqlType::Uint8
+          | SqlType::Uint128 => (
+            FuncId::JsonbDeleteIndex,
+            self.cast_expr(right, SqlType::Int4, CastContext::Implicit)?,
+          ),
+          ty if ty.is_array() => (
+            FuncId::JsonbDeleteKeys,
+            self.cast_expr(right, SqlType::TextArray, CastContext::Assignment)?,
+          ),
+          _ => (
+            FuncId::JsonbDelete,
+            self.cast_expr(right, SqlType::Text, CastContext::Assignment)?,
+          ),
+        };
+        let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+        self.emit_json_func(func, left, right, SqlType::Jsonb, nullable)
+      }
       "and" | "or" => {
         let left = self.coerce_bool(left)?;
         let right = self.coerce_bool(right)?;
@@ -178,6 +264,44 @@ impl<C: CatalogView> Binder<'_, C> {
           ExprNode::Binary { op, left, right },
           ExprTy {
             sql_type: SqlType::Bool,
+            nullable: left_ty.nullable || right_ty.nullable,
+          },
+        )
+      }
+      "*" | "/" if left_sql_ty == SqlType::Interval || right_sql_ty == SqlType::Interval => {
+        let valid = match lower.as_str() {
+          "*" => left_sql_ty == SqlType::Interval || right_sql_ty == SqlType::Interval,
+          _ => {
+            left_sql_ty == SqlType::Interval
+              && (right_sql_ty.is_numeric() || right_sql_ty == SqlType::Unknown)
+          }
+        };
+        let other_ok = if left_sql_ty == SqlType::Interval {
+          right_sql_ty.is_numeric() || right_sql_ty == SqlType::Unknown
+        } else {
+          left_sql_ty.is_numeric() || left_sql_ty == SqlType::Unknown
+        };
+        if !valid || !other_ok {
+          return Err(Error::TypeMismatch {
+            from: if left_sql_ty == SqlType::Interval {
+              right_sql_ty.name()
+            } else {
+              left_sql_ty.name()
+            },
+            to: SqlType::Numeric.name(),
+          });
+        }
+        let left_ty = self.ty_of(left);
+        let right_ty = self.ty_of(right);
+        let op = if lower == "*" {
+          BinaryOp::Mul
+        } else {
+          BinaryOp::Div
+        };
+        self.make_expr(
+          ExprNode::Binary { op, left, right },
+          ExprTy {
+            sql_type: SqlType::Interval,
             nullable: left_ty.nullable || right_ty.nullable,
           },
         )
@@ -490,6 +614,99 @@ impl<C: CatalogView> Binder<'_, C> {
     self.canonicalize(node, &op_def.func_name)?;
     Ok(node)
   }
+
+  /// Emits one JSON builtin call whose result type depends on the operator.
+  fn emit_json_func(
+    &mut self,
+    id: FuncId,
+    left: ExprId,
+    right: ExprId,
+    result: SqlType,
+    nullable: bool,
+  ) -> Result<ExprId> {
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(left);
+    self.plan.expr_arg_li.push(right);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall { id, arg_li },
+      ExprTy {
+        sql_type: result,
+        nullable,
+      },
+    )?;
+    self.canonicalize(node, &format!("pg_catalog.{}", id.sql_name()))?;
+    Ok(node)
+  }
+
+  /// Binds `->` and `->>` for both `json` and `jsonb` operands.
+  fn bind_json_get(
+    &mut self,
+    op: &str,
+    left: ExprId,
+    right: ExprId,
+    left_ty: SqlType,
+  ) -> Result<ExprId> {
+    // Array subscripts arrive as integers; the evaluator navigates a text key
+    // by parsing it, which also supports negative indexes.
+    let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
+    let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+    let (func, result) = if op == "->>" {
+      (FuncId::JsonbGetText, SqlType::Text)
+    } else if left_ty == SqlType::Json {
+      (FuncId::JsonbGet, SqlType::Json)
+    } else {
+      (FuncId::JsonbGet, SqlType::Jsonb)
+    };
+    self.emit_json_func(func, left, right, result, nullable)
+  }
+
+  /// Binds the array containment, overlap and concatenation operators.
+  fn bind_array_binary(
+    &mut self,
+    op: &str,
+    left: ExprId,
+    right: ExprId,
+    left_ty: SqlType,
+    right_ty: SqlType,
+  ) -> Result<ExprId> {
+    let common = if left_ty.is_array() && right_ty.is_array() {
+      common_type(left_ty, right_ty)?
+    } else if left_ty.is_array() {
+      left_ty
+    } else if right_ty.is_array() {
+      right_ty
+    } else {
+      return Err(Error::Unsupported("array operator"));
+    };
+    let left = self.cast_expr(left, common, CastContext::Implicit)?;
+    let right = self.cast_expr(right, common, CastContext::Implicit)?;
+    let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;
+    let (func, result) = match op {
+      "@>" => (FuncId::ArrayContains, SqlType::Bool),
+      "<@" => (FuncId::ArrayContained, SqlType::Bool),
+      "&&" => (FuncId::ArrayOverlap, SqlType::Bool),
+      _ => (FuncId::ArrayConcat, common),
+    };
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(left);
+    self.plan.expr_arg_li.push(right);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall { id: func, arg_li },
+      ExprTy {
+        sql_type: result,
+        nullable,
+      },
+    )?;
+    self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
+    Ok(node)
+  }
+}
+
+/// Whether a type stores a JSON document.
+fn is_json(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Json | SqlType::Jsonb)
 }
 
 /// Resolves the result type of PostgreSQL calendar arithmetic.

@@ -222,8 +222,12 @@ impl<C: CatalogView> Binder<'_, C> {
             -1,
           ));
         }
+        // A qualified builtin (`pg_catalog.int4`) is written with a dot while
+        // a multi-word type (`timestamp with time zone`) uses spaces; the AST
+        // stores both as identifier parts, so try both spellings.
         let text = part_li.join(" ");
         resolve_type_text(&text)
+          .or_else(|| resolve_type_text(&part_li.join(".")))
           .or_else(|| self.catalog.plugin_type(&text).map(|t| t.base_ty))
           .ok_or(Error::Unsupported("unresolved type name"))?
       }
@@ -329,7 +333,12 @@ impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn arg_name_li(&self, arena: &AstArena<'_>, arg_li: NodeList) -> String {
     let mut name_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {
-      if let Node::Expr(expr) = arena.node(item_id) {
+      let expr = match arena.node(item_id) {
+        Node::Expr(expr) => expr,
+        Node::NamedArg(arg) => arena.expr(arg.value),
+        _ => continue,
+      };
+      {
         let name = match expr {
           Expr::Cast { type_name, .. } => match arena.node(*type_name) {
             Node::Type(ty) => ty

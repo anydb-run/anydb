@@ -1,10 +1,9 @@
 //! Calendar and time-zone built-ins backed by `jiff`.
 
-use anydb_base::{Datum, MICRO_PER_DAY, SEC_PER_DAY, now_us};
-use itoa::Buffer;
+use anydb_base::{Datum, MICRO_PER_DAY, SEC_PER_DAY, SqlInterval, now_us};
 use jiff::{
   Timestamp,
-  civil::Date,
+  civil::{Date, DateTime},
   tz::{Offset, TimeZone},
 };
 
@@ -12,7 +11,6 @@ use super::{
   EvalCtx,
   func_call::arg,
   op::{as_f64, as_text, type_name},
-  push_two_digit,
 };
 use crate::{
   error::{Error, Result},
@@ -326,24 +324,63 @@ fn age<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<Dat
     )?;
     (today, as_timestamp(arg(arg_li, 0, id)?)?)
   };
-  let total = left.as_second().saturating_sub(right.as_second());
-  let sign = if total < 0 { "-" } else { "" };
-  let absolute = total.unsigned_abs();
-  let day = absolute / SEC_PER_DAY as u64;
-  let remainder = absolute % SEC_PER_DAY as u64;
-  let hour = remainder / 3_600;
-  let minute = remainder % 3_600 / 60;
-  let second = remainder % 60;
-  let mut out = String::with_capacity(32);
-  out.push_str(sign);
-  out.push_str(Buffer::new().format(day));
-  out.push_str(if day == 1 { " day " } else { " days " });
-  push_two_digit(&mut out, hour);
-  out.push(':');
-  push_two_digit(&mut out, minute);
-  out.push(':');
-  push_two_digit(&mut out, second);
-  Ok(Datum::Text(ctx.alloc_text_owned(out)))
+  let negative = left < right;
+  let (high, low) = if negative {
+    (right, left)
+  } else {
+    (left, right)
+  };
+  let high = high.to_zoned_datetime(TimeZone::UTC).datetime();
+  let low = low.to_zoned_datetime(TimeZone::UTC).datetime();
+  let high_date = high.date();
+  let low_date = low.date();
+  let year = i32::from(high_date.year()) - i32::from(low_date.year());
+  let month = i32::from(high_date.month()) - i32::from(low_date.month());
+  let mut day = i32::from(high_date.day()) - i32::from(low_date.day());
+  let mut micro = clock_micro(high) - clock_micro(low);
+  let mut month = year * 12 + month;
+  if micro < 0 {
+    micro += MICRO_PER_DAY;
+    day -= 1;
+  }
+  if day < 0 {
+    month -= 1;
+    let (borrow_year, borrow_month) = if high_date.month() == 1 {
+      (i32::from(high_date.year()) - 1, 12)
+    } else {
+      (
+        i32::from(high_date.year()),
+        i32::from(high_date.month()) - 1,
+      )
+    };
+    day += i32::from(days_in_month(borrow_year, borrow_month)?);
+  }
+  let sign = if negative { -1_i64 } else { 1_i64 };
+  Ok(Datum::Interval(SqlInterval {
+    month: i32::try_from(i64::from(month) * sign)
+      .map_err(|_| Error::NumericOutOfRange("interval"))?,
+    day: i32::try_from(i64::from(day) * sign).map_err(|_| Error::NumericOutOfRange("interval"))?,
+    micro: micro
+      .checked_mul(sign)
+      .ok_or(Error::NumericOutOfRange("interval"))?,
+  }))
+}
+
+/// Microseconds since midnight of one civil timestamp.
+fn clock_micro(value: DateTime) -> i64 {
+  i64::from(value.hour()) * 3_600_000_000
+    + i64::from(value.minute()) * 60_000_000
+    + i64::from(value.second()) * 1_000_000
+    + i64::from(value.subsec_nanosecond() / 1_000)
+}
+
+/// Number of days in one calendar month.
+fn days_in_month(year: i32, month: i32) -> Result<i8> {
+  let year = i16::try_from(year).map_err(|_| Error::NumericOutOfRange("date"))?;
+  let month = i8::try_from(month).map_err(|_| Error::NumericOutOfRange("date"))?;
+  Date::new(year, month, 1)
+    .map(Date::days_in_month)
+    .map_err(|_| Error::NumericOutOfRange("date"))
 }
 
 fn parse_offset_zone(zone: &str) -> Option<TimeZone> {

@@ -9,6 +9,7 @@ use anydb_base::{
   SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_UNDEFINED_FUNCTION,
 };
 use anydb_fts_core::TsError;
+use anydb_int::ExtIntError;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
@@ -150,9 +151,8 @@ impl Error {
   }
 }
 
-impl From<anydb_int::ExtIntError> for Error {
-  fn from(error: anydb_int::ExtIntError) -> Self {
-    use anydb_int::ExtIntError;
+impl From<ExtIntError> for Error {
+  fn from(error: ExtIntError) -> Self {
     match error {
       ExtIntError::DivisionByZero => Self::DivisionByZero,
       ExtIntError::InvalidInput => Self::NumericInvalid("invalid integer text"),

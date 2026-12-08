@@ -1,3 +1,5 @@
+use anydb_base::write_datum_json;
+
 impl AggState {
   /// Finalizes an aggregate against its declared output type.
   ///
@@ -241,26 +243,57 @@ impl AggState {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
-          let value_li: Vec<Datum<'_>> = ordered_ref_li(item_li, order_li)
-            .iter()
-            .map(|item| item.0.as_datum())
-            .collect();
-          let doc = jsonb_build_array(&value_li)
-            .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
-          OwnedDatum::Jsonb(doc.into_bytes())
+          let ordered_li = ordered_ref_li(item_li, order_li);
+          if func == AggFunc::JsonAgg {
+            let mut out = String::from("[");
+            for (index, item) in ordered_li.iter().enumerate() {
+              if index != 0 {
+                out.push(',');
+              }
+              write_datum_json(item.0.as_datum(), &mut out)
+                .map_err(|_| Error::Invalid("json_agg could not build a JSON array"))?;
+            }
+            out.push(']');
+            OwnedDatum::Text(out.into())
+          } else {
+            let value_li: Vec<Datum<'_>> = ordered_li
+              .iter()
+              .map(|item| item.0.as_datum())
+              .collect();
+            let doc = jsonb_build_array(&value_li)
+              .map_err(|_| Error::Invalid("jsonb_agg could not build a JSON array"))?;
+            OwnedDatum::Jsonb(doc.into_bytes())
+          }
         }
       }
       Self::JsonbObjectAgg { pair_li } => {
         if pair_li.is_empty() {
           OwnedDatum::Null
         } else {
-          let value_li: Vec<(&str, Datum<'_>)> = ordered_ref_li(pair_li, order_li)
-            .iter()
-            .map(|item| (item.0.0.as_str(), item.0.1.as_datum()))
-            .collect();
-          let doc = jsonb_build_object(&value_li)
-            .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
-          OwnedDatum::Jsonb(doc.into_bytes())
+          let ordered_li = ordered_ref_li(pair_li, order_li);
+          if func == AggFunc::JsonObjectAgg {
+            let mut out = String::from("{");
+            for (index, item) in ordered_li.iter().enumerate() {
+              if index != 0 {
+                out.push(',');
+              }
+              write_datum_json(Datum::Text(item.0.0.as_str()), &mut out)
+                .map_err(|_| Error::Invalid("json_object_agg could not render a key"))?;
+              out.push(':');
+              write_datum_json(item.0.1.as_datum(), &mut out)
+                .map_err(|_| Error::Invalid("json_object_agg could not render a value"))?;
+            }
+            out.push('}');
+            OwnedDatum::Text(out.into())
+          } else {
+            let value_li: Vec<(&str, Datum<'_>)> = ordered_li
+              .iter()
+              .map(|item| (item.0.0.as_str(), item.0.1.as_datum()))
+              .collect();
+            let doc = jsonb_build_object(&value_li)
+              .map_err(|_| Error::Invalid("jsonb_object_agg could not build a JSON object"))?;
+            OwnedDatum::Jsonb(doc.into_bytes())
+          }
         }
       }
     })

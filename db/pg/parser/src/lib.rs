@@ -25,7 +25,7 @@ mod span;
 mod token;
 
 pub use ast::{
-  AstArena, ExprAstId, Ident, Node, NodeId, NodeList, Parsed, StmtId,
+  AstArena, ExprAstId, Ident, NamedArg, Node, NodeId, NodeList, Parsed, StmtId,
   alter::{
     AlterAction, AlterActionKind, AlterExtensionAction, AlterExtensionDef, AlterObject,
     AlterPublication, AlterStmt, AlterSubscription, AlterTable, AlterTenant, DropBehavior,

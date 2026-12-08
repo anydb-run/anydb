@@ -155,6 +155,28 @@ fn write_alter_table_like_at(
       AlterActionKind::AlterColumn => {
         out.push_str("ALTER COLUMN ");
         write_name_part_li(arena, action.name, out, depth.saturating_add(1))?;
+        // A bare `ALTER COLUMN name` is not valid SQL; render the parsed type
+        // or default that follows it.
+        if let Some(id) = action.definition {
+          match arena.node(id) {
+            Node::Type(_) => {
+              out.push_str(" TYPE ");
+              write_type_node_at(arena, id, out, depth.saturating_add(1))?;
+            }
+            Node::Expr(_) => {
+              out.push_str(" SET DEFAULT ");
+              write_expr_at(arena, ExprAstId(id.0), out, depth.saturating_add(1))?;
+            }
+            _ => {}
+          }
+          if !action.tail.is_empty() {
+            out.push_char(' ');
+            out.push_str(&action.tail);
+          }
+        } else if !action.tail.is_empty() {
+          out.push_char(' ');
+          out.push_str(&action.tail);
+        }
       }
       AlterActionKind::AddConstraint => {
         let Some(def_id) = action.definition else {
@@ -538,7 +560,6 @@ fn write_constraint_body_at(
   depth: usize,
 ) -> Result<()> {
   check_depth(depth)?;
-  use anydb_parser::Constraint;
   match constraint {
     Constraint::NotNull => out.push_str(" NOT NULL"),
     Constraint::Null => out.push_str(" NULL"),
@@ -595,7 +616,11 @@ fn write_function_def_at(
   depth: usize,
 ) -> Result<()> {
   check_depth(depth)?;
-  out.push_str("CREATE OR REPLACE FUNCTION ");
+  out.push_str(if func.or_replace {
+    "CREATE OR REPLACE FUNCTION "
+  } else {
+    "CREATE FUNCTION "
+  });
   write_name_part_li(arena, func.name, out, depth.saturating_add(1))?;
   out.push_char('(');
   let mut first = true;
