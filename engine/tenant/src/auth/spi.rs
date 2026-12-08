@@ -78,10 +78,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for TenantPlane<L, S> {
     );
     self.release_conn(lease)?;
     let release_li = {
-      let used = self.conn_used.borrow();
+      let conn = self.conn.borrow();
       let mut release_li = Vec::new();
       for scope in scope_slot {
-        if !used.contains_key(&scope) {
+        if conn.get(&scope).is_none_or(|slot| slot.used == 0) {
           release_li.push(scope);
         }
       }
@@ -91,13 +91,29 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for TenantPlane<L, S> {
       let _lead = self.acquire_lease_flight_unbounded(scope).await;
       // A fresh connection may have re-entered this scope, or pinned it while
       // awaiting another quota layer; the slice it reserved must survive.
-      if self.conn_used.borrow().contains_key(&scope)
-        || self.scope_pin.borrow().contains_key(&scope)
       {
+        let conn = self.conn.borrow();
+        let Some(slot) = conn.get(&scope) else {
+          continue;
+        };
+        if slot.used > 0 || slot.pin > 0 {
+          continue;
+        }
+      }
+      // Keep the slice for the disconnect grace so an immediate reconnect
+      // reuses the grant instead of reserving and releasing it again.
+      if self.defer_release(scope) {
         continue;
       }
-      self.scope_cap.borrow_mut().remove(&scope);
-      let Some(slice) = self.node_quota.borrow_mut().remove(&scope) else {
+      let slice = {
+        let mut conn = self.conn.borrow_mut();
+        let Some(slot) = conn.get_mut(&scope) else {
+          continue;
+        };
+        slot.cap = 0;
+        slot.slice.take()
+      };
+      let Some(slice) = slice else {
         continue;
       };
       match self

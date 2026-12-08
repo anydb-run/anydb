@@ -29,13 +29,15 @@ pub const SYS_TENANT_ROLE: i64 = 18;
 pub const SYS_TENANT_ACL: i64 = 19;
 /// Platform role bindings in `<prefix>_sys`.
 pub const SYS_TENANT_BINDING: i64 = 20;
+/// Generic protocol ACL documents keyed by `(tenant, engine, kind, name)`.
+pub const SYS_TENANT_ACL_DOC: i64 = 21;
 /// Durable per-node connection-quota slices in `<prefix>_sys`.
 ///
 /// Slot `71` sits above the CDC metadata window, so a quota slice rewrite never
 /// reaches [`tenant_stream_range`] or `anydb_catalog::meta_stream_range`.
 pub const SYS_CONN_LEASE: i64 = 71;
 /// Exclusive end of the tenant control-plane table range.
-pub const TENANT_TABLE_END: i64 = 21;
+pub const TENANT_TABLE_END: i64 = 22;
 
 const _: () = assert!(TENANT_TABLE_END <= META_STREAM_END);
 const _: () = assert!(SYS_CONN_LEASE >= META_STREAM_END);
@@ -345,6 +347,39 @@ pub fn platform_binding_prefix(tenant_id: TenantId) -> Vec<u8> {
   out
 }
 
+/// Key of one generic ACL document: `(tenant, engine, kind, name)`.
+pub fn acl_doc_key(tenant_id: TenantId, engine: EngineKind, kind: u8, name: &str) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ACL_DOC, ID_LEN + 1 + 1 + name.len());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(engine as u8);
+  out.push(kind);
+  out.extend_from_slice(name.as_bytes());
+  out
+}
+
+/// Prefix covering every ACL document of one engine inside a tenant.
+pub fn acl_doc_prefix(tenant_id: TenantId, engine: EngineKind) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ACL_DOC, ID_LEN + 1);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(engine as u8);
+  out
+}
+
+/// Parsed identity of one generic ACL document key.
+pub type AclDocKeyTuple<'a> = (TenantId, EngineKind, u8, &'a str);
+
+/// Parses one ACL document key into `(tenant, engine, kind, name)`.
+pub fn parse_acl_doc_key(key: &[u8]) -> Option<AclDocKeyTuple<'_>> {
+  if record_table_id_of(key)? != SYS_TENANT_ACL_DOC {
+    return None;
+  }
+  let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
+  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN)?)?;
+  let kind = *key.get(PREFIX_LEN + ID_LEN + 1)?;
+  let name = str::from_utf8(key.get(PREFIX_LEN + ID_LEN + 2..)?).ok()?;
+  Some((tenant_id, engine, kind, name))
+}
+
 /// Whether `key` belongs to the tenant control-plane table range.
 #[inline]
 pub fn is_tenant_key(key: &[u8]) -> bool {
@@ -364,7 +399,7 @@ pub fn tenant_id_of(key: &[u8]) -> Option<TenantId> {
       }
       fixed_tenant_id(key, PREFIX_LEN + 1)
     }
-    SYS_TENANT_ALLOC..=SYS_TENANT_BINDING => fixed_tenant_id(key, PREFIX_LEN),
+    SYS_TENANT_ALLOC..TENANT_TABLE_END => fixed_tenant_id(key, PREFIX_LEN),
     _ => None,
   }
 }
@@ -394,6 +429,8 @@ pub(crate) enum TenantRowKind {
   Acl,
   /// Platform role binding row.
   Binding,
+  /// Generic ACL document row.
+  AclDoc,
 }
 
 /// Classifies one persisted tenant-plane key.
@@ -412,6 +449,7 @@ pub(crate) fn row_kind(key: &[u8]) -> Option<TenantRowKind> {
     },
     SYS_TENANT_ACL => Some(TenantRowKind::Acl),
     SYS_TENANT_BINDING => Some(TenantRowKind::Binding),
+    SYS_TENANT_ACL_DOC => Some(TenantRowKind::AclDoc),
     _ => None,
   }
 }
@@ -561,7 +599,7 @@ impl TenantStream {
         }
         _ => None,
       },
-      SYS_TENANT_ALLOC..=SYS_TENANT_BINDING => {
+      SYS_TENANT_ALLOC..TENANT_TABLE_END => {
         tenant_id_of(key).map(|id| TenantInvalidation::tenant(id, commit_ts))
       }
       _ => None,

@@ -21,7 +21,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
-  model::{EngineAllocation, PlatformRoleBinding, TenantRole, TenantSnapshot},
+  model::{AclRecord, EngineAllocation, PlatformRoleBinding, TenantRole, TenantSnapshot},
 };
 
 /// Default lifetime of one unknown-tenant negative cache entry.
@@ -112,6 +112,7 @@ pub struct TenantEntry {
   role_name_slot: [HashMap<LocalHipStr<'static>, usize>; EngineKind::ALL.len()],
   role_id_slot: [HashMap<RoleId, usize>; EngineKind::ALL.len()],
   binding_slot: [HashMap<RoleId, usize>; EngineKind::ALL.len()],
+  acl_slot: [HashMap<RoleId, Vec<usize>>; EngineKind::ALL.len()],
   allocation_slot: [Option<usize>; EngineKind::ALL.len()],
 }
 
@@ -120,11 +121,19 @@ impl TenantEntry {
     let mut role_name_slot = array::from_fn(|_| HashMap::new());
     let mut role_id_slot = array::from_fn(|_| HashMap::new());
     let mut binding_slot = array::from_fn(|_| HashMap::new());
+    let mut acl_slot: [HashMap<RoleId, Vec<usize>>; EngineKind::ALL.len()] =
+      array::from_fn(|_| HashMap::new());
     let mut allocation_slot = [None; EngineKind::ALL.len()];
     for (idx, role) in snapshot.role_li.iter().enumerate() {
       let engine = role.engine as usize;
       role_name_slot[engine].insert(role.name.clone(), idx);
       role_id_slot[engine].insert(role.role_id, idx);
+    }
+    for (idx, record) in snapshot.acl_li.iter().enumerate() {
+      acl_slot[record.engine as usize]
+        .entry(record.role_id)
+        .or_default()
+        .push(idx);
     }
     for (idx, allocation) in snapshot.allocation_li.iter().enumerate() {
       allocation_slot[allocation.engine as usize] = Some(idx);
@@ -139,6 +148,7 @@ impl TenantEntry {
       role_name_slot,
       role_id_slot,
       binding_slot,
+      acl_slot,
       allocation_slot,
     }
   }
@@ -181,6 +191,23 @@ impl TenantEntry {
   pub fn allocation(&self, engine: EngineKind) -> Option<&EngineAllocation> {
     let idx = self.allocation_slot[engine as usize]?;
     self.snapshot.allocation_li.get(idx)
+  }
+
+  /// Iterates the cached ACL records of one engine-local role.
+  #[inline]
+  pub fn acl_li(
+    &self,
+    engine: EngineKind,
+    role_id: RoleId,
+  ) -> impl Iterator<Item = &AclRecord> + '_ {
+    self.acl_slot[engine as usize]
+      .get(&role_id)
+      .into_iter()
+      .flat_map(move |idx_li| {
+        idx_li
+          .iter()
+          .filter_map(move |idx| self.snapshot.acl_li.get(*idx))
+      })
   }
 }
 

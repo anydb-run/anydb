@@ -291,14 +291,6 @@ where
       cur = slot.next;
     }
   }
-  /// Inserts or refreshes one entry and returns the evicted pair, if any.
-  ///
-  /// This is the explicit form used by callers that keep a secondary index in
-  /// sync: the returned pair is exactly the row that must be removed there.
-  pub fn put_evicting(&self, key: K, value: V) -> Option<(K, V)> {
-    self.insert(key, value)
-  }
-
   /// Removes every entry matching `pred` and returns the removed pairs.
   pub fn remove_where<F: FnMut(&K, &V) -> bool>(&self, mut pred: F) -> Vec<(K, V)> {
     let mut key_li = Vec::new();

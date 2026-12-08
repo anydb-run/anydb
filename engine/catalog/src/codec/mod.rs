@@ -19,21 +19,17 @@ use uuid::Uuid;
 use crate::{
   error::{Error, Result},
   model::{
-    ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumOidExt, GeneratedKind,
-    IndexConfig, IndexKeyAttr, IndexKind, IndexMeta, IndexState, MariaDbTableExt, MetaObject,
-    OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity,
-    RoleMemberMeta, RoleMeta, TableExt, TableExtList, TableMeta, TenantMeta,
+    ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumOidExt, FkAction, FkMatch,
+    ForeignKeyMeta, GeneratedKind, IndexKeyAttr, IndexKind, IndexMeta, IndexState, MariaDbTableExt,
+    MetaObject, OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PartitionMeta, PgTableExt,
+    ReplicaIdentity, RoleMemberMeta, RoleMeta, SchemaState, TableExt, TableExtList, TableMeta,
+    TenantMeta,
   },
   wire,
 };
 
 /// Canonical body layout written by every encoder.
 const FORMAT: u8 = 2;
-/// Legacy body layout still accepted by the decoder.
-///
-/// Version 1 predates the column lifecycle state and index family trailer, so
-/// decoding it fills their defaults instead of rejecting persisted rows.
-const FORMAT_LEGACY: u8 = 1;
 /// Encoded width of the [`TierPolicy`] trailer.
 const TIER_TRAILER_LEN: usize = 26;
 
@@ -52,6 +48,8 @@ const TAG_PARTITION_EXT: u16 = 5;
 const COLUMN_MIN_WIRE: usize = 20;
 /// Minimum wire width of one encoded constraint descriptor.
 const CONSTRAINT_MIN_WIRE: usize = 8;
+/// Minimum wire width of one encoded foreign-key descriptor.
+const FOREIGN_KEY_MIN_WIRE: usize = 24;
 /// Minimum wire width of one encoded index descriptor.
 const INDEX_MIN_WIRE: usize = 16;
 /// Minimum wire width of one `(col_id, enum_oid)` entry.

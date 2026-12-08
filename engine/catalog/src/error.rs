@@ -113,6 +113,13 @@ pub enum Error {
     actual: u64,
   },
 
+  /// The local node lease backing the zero-RPC schema validator expired.
+  #[error("schema validator lease for node {node_id} expired")]
+  SchemaLeaseExpired {
+    /// Node whose lease expired.
+    node_id: u64,
+  },
+
   /// The fenced descriptor no longer exists.
   #[error("fenced table {0} no longer exists")]
   FenceTableMissing(TableId),
@@ -156,7 +163,7 @@ impl Error {
         SQLSTATE_UNDEFINED_OBJECT
       }
       Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
-      Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::SchemaFence { .. } | Self::SchemaLeaseExpired { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
@@ -214,7 +221,7 @@ impl From<Error> for anydb_base::Error {
       Error::RoleNotFound { .. } => Self::Catalog("role not found"),
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
       Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
-      Error::SchemaFence { .. } => Self::Conflict,
+      Error::SchemaFence { .. } | Error::SchemaLeaseExpired { .. } => Self::Conflict,
       Error::FenceTableMissing(_) => Self::UndefinedTable("table"),
     }
   }

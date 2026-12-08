@@ -38,8 +38,10 @@ fn table(tenant: u64, db: u64, table_id: u64) -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -58,7 +60,7 @@ fn invalidation_epoch_fences_an_in_flight_load() -> TestResult {
     TableId::new(3),
   );
   let observed = cache.observed_epoch(key);
-  let msg = CatalogInvalidation {
+  let msg = CatalogInvalidation::Table {
     tenant_id: 1,
     db_id: 2,
     schema_id: 1,
@@ -79,7 +81,7 @@ fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
     SchemaId::new(1),
     TableId::new(3),
   );
-  let msg = CatalogInvalidation {
+  let msg = CatalogInvalidation::Table {
     tenant_id: 1,
     db_id: 2,
     schema_id: 1,
@@ -88,9 +90,12 @@ fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
   };
   cache.apply_invalidation(msg);
   let observed = cache.observed_epoch(key);
-  cache.apply_invalidation(CatalogInvalidation {
+  cache.apply_invalidation(CatalogInvalidation::Table {
+    tenant_id: 1,
+    db_id: 2,
+    schema_id: 1,
+    table_id: 3,
     new_epoch: 1,
-    ..msg
   });
   assert!(!cache.put_with_ext_if_fresh(table(1, 2, 3), Default::default(), observed));
   Ok(())
@@ -108,7 +113,7 @@ fn stale_cold_load_keeps_the_decoded_table_snapshot() -> TestResult {
   let observed = cache.observed_epoch(key);
   let meta = table(1, 2, 3);
   let cached = Rc::new(CachedTable::new(meta.clone(), TableExtList::default()));
-  cache.apply_invalidation(CatalogInvalidation {
+  cache.apply_invalidation(CatalogInvalidation::Table {
     tenant_id: 1,
     db_id: 2,
     schema_id: 1,
@@ -139,11 +144,11 @@ fn remove_db_fences_a_cold_load_that_started_before_it() -> TestResult {
 }
 
 #[test]
-fn lru_put_evicting_and_remove_where() -> TestResult {
+fn lru_insert_and_remove_where() -> TestResult {
   let lru = BoundedLru::new(2)?;
-  assert!(lru.put_evicting(1_u64, 10_u64).is_none());
-  assert!(lru.put_evicting(2, 20).is_none());
-  assert_eq!(lru.put_evicting(3, 30), Some((1, 10)));
+  assert!(lru.insert(1_u64, 10_u64).is_none());
+  assert!(lru.insert(2, 20).is_none());
+  assert_eq!(lru.insert(3, 30), Some((1, 10)));
   assert_eq!(lru.len(), 2);
   let removed = lru.remove_where(|_, value| *value == 30);
   assert_eq!(removed, vec![(3, 30)]);
@@ -153,7 +158,7 @@ fn lru_put_evicting_and_remove_where() -> TestResult {
 }
 
 #[test]
-fn every_metadata_table_projects_an_invalidation() -> TestResult {
+fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   let event = CdcEvent {
     start_ts: 1,
     commit_ts: 2,
@@ -163,13 +168,31 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
     old_value: None,
     txn_source: 0,
   };
+  let project = |key: Vec<u8>, value: Vec<u8>| {
+    MetaStream::invalidation(&CdcEvent {
+      key,
+      value,
+      ..event.clone()
+    })
+  };
   for key in [
-    anydb_catalog::tenant_key(1),
     anydb_catalog::db_key(1, 2),
-    anydb_catalog::schema_key(1, 2, 3),
-    anydb_catalog::obj_key(1, 2, 3, 4),
     anydb_catalog::oid_key(1, 2, 20_000),
-    anydb_catalog::role_key(1, 2),
+    anydb_catalog::schema_ver_key(1, 2),
+  ] {
+    assert!(
+      matches!(
+        project(key.clone(), Vec::new()),
+        Some(CatalogInvalidation::Database {
+          tenant_id: 1,
+          db_id: 2
+        })
+      ),
+      "database row must target its database: {key:?}"
+    );
+  }
+  for key in [
+    anydb_catalog::schema_key(1, 2, 3),
     anydb_catalog::view_key(1, 2, 3, 4),
     anydb_catalog::seq_key(1, 2, 3, 4),
     anydb_catalog::enum_key(1, 2, 3, 4),
@@ -178,17 +201,33 @@ fn every_metadata_table_projects_an_invalidation() -> TestResult {
     anydb_catalog::pub_key(1, 2, 3, 4),
     anydb_catalog::sub_key(1, 2, 3, 4),
     anydb_catalog::ext_key(1, 2, 3, 4),
-    anydb_catalog::schema_ver_key(),
-    anydb_catalog::schema_diff_key(3),
   ] {
-    let event = CdcEvent {
-      key: key.clone(),
-      ..event.clone()
-    };
     assert!(
-      MetaStream::invalidation(&event).is_some(),
-      "metadata key must project: {key:?}"
+      matches!(
+        project(key.clone(), Vec::new()),
+        Some(CatalogInvalidation::Schema {
+          tenant_id: 1,
+          db_id: 2,
+          schema_id: 3
+        })
+      ),
+      "schema-scoped row must target its schema: {key:?}"
     );
+  }
+  assert!(matches!(
+    project(anydb_catalog::obj_key(1, 2, 3, 4), Vec::new()),
+    Some(CatalogInvalidation::Table {
+      tenant_id: 1,
+      db_id: 2,
+      schema_id: 3,
+      table_id: 4,
+      ..
+    })
+  ));
+  // Tenant and role identity rows belong to the tenant control plane and must
+  // never wipe this cache.
+  for key in [anydb_catalog::tenant_key(1), anydb_catalog::role_key(1, 2)] {
+    assert!(project(key.clone(), Vec::new()).is_none(), "{key:?}");
   }
   Ok(())
 }

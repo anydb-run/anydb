@@ -131,28 +131,13 @@ impl<B: KvClient> Catalog<B> {
       }
     }
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
-    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
-      return Err(Error::DatabaseNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-      });
-    }
-    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
-    if self
-      .get_at(&dst_schema_key, start_ts, budget)
-      .await?
-      .is_none()
-    {
-      return Err(Error::SchemaNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-        schema_id: meta.schema_id,
-      });
-    }
+    self
+      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .await?;
     let old_key = TableKey::new(meta.tenant_id, meta.db_id, src_schema, meta.table_id);
     let new_key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
     let observed = self.cache.observed_epoch(new_key);
+    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
     let old_obj = obj_key(
       meta.tenant_id.get(),
       meta.db_id.get(),
@@ -166,7 +151,6 @@ impl<B: KvClient> Catalog<B> {
       meta.table_id.get(),
     );
     let mut mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
       MutationEntry::lock(&dst_schema_key),
       MutationEntry::delete(&old_obj),
       MutationEntry::put(&new_obj, &meta.encode_with_ext(catalog_epoch, ext_li)?)
@@ -232,17 +216,13 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<()> {
     let (tenant_id, db_id, schema_id, table_id) = key.typed();
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(tenant_id.get(), db_id.get());
     let obj = obj_key(
       tenant_id.get(),
       db_id.get(),
       schema_id.get(),
       table_id.get(),
     );
-    let mut mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
-      MutationEntry::delete(&obj),
-    ];
+    let mut mutation_li = vec![MutationEntry::delete(&obj)];
     if pg_oid != 0 {
       mutation_li.push(MutationEntry::delete(&oid_key(
         tenant_id.get(),
@@ -277,13 +257,9 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<()> {
     validate_table(meta)?;
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
-    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
-      return Err(Error::DatabaseNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-      });
-    }
+    self
+      .require_database(meta.tenant_id, meta.db_id, start_ts, budget)
+      .await?;
     let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
     let observed = self.cache.observed_epoch(key);
     let obj = obj_key(
@@ -297,9 +273,10 @@ impl<B: KvClient> Catalog<B> {
       Some(assertion) => put_obj.with_assertion(assertion),
       None => put_obj,
     };
-    // Locking the owning database row makes a concurrent `delete_database`
-    // conflict instead of leaving this object as an orphan.
-    let mut mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    // Object creation never serializes on the database row; the parent-schema
+    // existence check keeps the object addressable and a concurrent
+    // `delete_database` first removes the schema this object points at.
+    let mut mutation_li = vec![entry];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
         &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
@@ -405,6 +382,53 @@ impl<B: KvClient> Catalog<B> {
     // as `get_table_with_ext` does, instead of a spurious "table not found".
     let _ = self.cache.put_rc_if_fresh(Rc::clone(&cached), observed);
     Ok(Some(Rc::clone(&cached.meta)))
+  }
+
+  /// Resolves one table name through the lazy name cache.
+  ///
+  /// A cold miss scans the schema namespace once and records both the resolved
+  /// identifier and the absence of a name, so a repeated lookup of a missing
+  /// table never rescans the directory.
+  pub async fn lookup_table_by_name(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+    budget: TimeoutBudget,
+  ) -> Result<Option<TableMeta>> {
+    match self
+      .cache
+      .name_lookup(tenant_id.get(), db_id.get(), schema_id.get(), name)
+    {
+      Some(Some(table_id)) => {
+        return self
+          .get_table(tenant_id, db_id, schema_id, table_id, budget)
+          .await;
+      }
+      Some(None) => return Ok(None),
+      None => {}
+    }
+    let begin = obj_schema_prefix(tenant_id.get(), db_id.get(), schema_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    for (_, raw) in pair_li {
+      let meta = TableMeta::decode(&raw)?;
+      if meta.name.as_str() == name {
+        self.cache.name_remember(
+          tenant_id.get(),
+          db_id.get(),
+          schema_id.get(),
+          name,
+          meta.table_id,
+        );
+        return Ok(Some(meta));
+      }
+    }
+    self
+      .cache
+      .name_remember_absent(tenant_id.get(), db_id.get(), schema_id.get(), name);
+    Ok(None)
   }
 
   /// Lists every table descriptor belonging to `(tenant_id, db_id)`.

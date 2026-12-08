@@ -24,7 +24,12 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// Number of quota scopes that currently hold at least one connection.
   #[inline]
   pub fn active_lease_cnt(&self) -> usize {
-    self.conn_used.borrow().len()
+    self
+      .conn
+      .borrow()
+      .values()
+      .filter(|slot| slot.used > 0)
+      .count()
   }
 
   /// Renews or re-fences every durable slice of an active scope.
@@ -40,10 +45,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   ) -> Result<usize> {
     let now_ms = self.refresh_now(budget, abort).await?;
     let active_li: Vec<ConnLeaseScope> = self
-      .conn_used
+      .conn
       .borrow()
       .iter()
-      .filter(|(_, used)| **used > 0)
+      .filter(|(_, slot)| slot.used > 0)
       .map(|(scope, _)| *scope)
       .collect();
     let mut renewed = 0_usize;
@@ -54,11 +59,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       let _lead = self.acquire_lease_flight(scope, budget, abort).await?;
       // The last connection of this scope may have been released while this
       // task queued behind the flight; nothing is left to renew.
-      let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
+      let (used, current) = {
+        let conn = self.conn.borrow();
+        let slot = conn.get(&scope);
+        (
+          slot.map_or(0, |slot| slot.used),
+          slot.and_then(|slot| slot.slice),
+        )
+      };
       if used == 0 {
         continue;
       }
-      let current = self.node_quota.borrow().get(&scope).copied();
       if let Some(slice) = current {
         if slice.is_live(now_ms)
           && slice.expires_at_ms.saturating_sub(now_ms) > LEASE_RENEW_MARGIN_MS
@@ -73,7 +84,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         .await
         {
           Ok(fresh) => {
-            self.node_quota.borrow_mut().insert(scope, fresh);
+            self.conn.borrow_mut().entry(scope).or_default().slice = Some(fresh);
             renewed = renewed.saturating_add(1);
             continue;
           }
@@ -84,10 +95,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       }
       // Only a slice that must be re-reserved needs the snapshot cap.
       let Some(cap) = self.active_scope_cap(scope)? else {
-        self.node_quota.borrow_mut().remove(&scope);
+        self.conn.borrow_mut().entry(scope).or_default().slice = None;
         continue;
       };
-      self.node_quota.borrow_mut().remove(&scope);
+      self.conn.borrow_mut().entry(scope).or_default().slice = None;
       let req = LeaseReq {
         scope,
         node_id: self.node_id,
@@ -100,7 +111,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       let Some(slice) = guarded(self.store.reserve_slice(req, budget), budget, abort).await? else {
         return Err(Error::LeaseLost);
       };
-      self.node_quota.borrow_mut().insert(scope, slice);
+      self.conn.borrow_mut().entry(scope).or_default().slice = Some(slice);
       renewed = renewed.saturating_add(1);
     }
     Ok(renewed)
@@ -123,7 +134,12 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       ConnLeaseScope::Engine { engine, .. } => entry
         .allocation(engine)
         .map(|allocation| allocation.max_conn),
-      ConnLeaseScope::Database { .. } => self.scope_cap.borrow().get(&scope).copied(),
+      ConnLeaseScope::Database { .. } => self
+        .conn
+        .borrow()
+        .get(&scope)
+        .map(|slot| slot.cap)
+        .filter(|cap| *cap > 0),
       ConnLeaseScope::Role {
         engine, role_id, ..
       } => entry

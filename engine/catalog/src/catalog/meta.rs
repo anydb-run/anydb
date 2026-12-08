@@ -88,10 +88,11 @@ impl<B: KvClient> Catalog<B> {
 
   /// Writes one object-level metadata row with an optional existence fence.
   ///
-  /// The parent database and schema rows are read and locked in the same
-  /// transaction, so an object write racing a `delete_database` or
-  /// `delete_schema` either conflicts or is removed instead of leaving an
-  /// orphan row behind.
+  /// The parent schema row is read and locked in the same transaction, so an
+  /// object write racing a `delete_schema` either conflicts or is removed
+  /// instead of leaving an orphan row behind. The database row is only read on
+  /// the missing-parent error path, so independent object creations never
+  /// serialize on it.
   async fn write_meta_object(
     &self,
     kind: MetaKind,
@@ -100,26 +101,11 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
-    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
-      return Err(Error::DatabaseNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-      });
-    }
+    self
+      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .await?;
     let parent_schema_key =
       schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
-    if self
-      .get_at(&parent_schema_key, start_ts, budget)
-      .await?
-      .is_none()
-    {
-      return Err(Error::SchemaNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-        schema_id: meta.schema_id,
-      });
-    }
     let key = meta_object_key(
       kind.table_id(),
       meta.tenant_id.get(),
@@ -132,13 +118,10 @@ impl<B: KvClient> Catalog<B> {
       Some(assertion) => put.with_assertion(assertion),
       None => put,
     };
-    // Locking both parent rows makes a concurrent delete of either one conflict
-    // with this write instead of leaving a dangling object row.
-    let mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
-      MutationEntry::lock(&parent_schema_key),
-      entry,
-    ];
+    // Locking the parent schema makes a concurrent delete conflict with this
+    // write instead of leaving a dangling object row; the database row is not
+    // touched so independent object creations never serialize on it.
+    let mutation_li = vec![MutationEntry::lock(&parent_schema_key), entry];
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
       .await
@@ -148,9 +131,9 @@ impl<B: KvClient> Catalog<B> {
   /// Moves one object-level metadata row from `old_schema_id` to
   /// `meta.schema_id` in a single atomic transaction.
   ///
-  /// The owning database row and the destination schema row are locked in the
-  /// same transaction, so a concurrent `delete_database`/`delete_schema`
-  /// conflicts instead of leaving an orphan or losing the move.
+  /// The destination schema row is locked in the same transaction, so a
+  /// concurrent `delete_schema` conflicts instead of leaving an orphan or
+  /// losing the move.
   pub async fn move_meta_object(
     &self,
     kind: MetaKind,
@@ -162,25 +145,10 @@ impl<B: KvClient> Catalog<B> {
       return self.put_meta_object(kind, meta, budget).await;
     }
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
-    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
-      return Err(Error::DatabaseNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-      });
-    }
+    self
+      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .await?;
     let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
-    if self
-      .get_at(&dst_schema_key, start_ts, budget)
-      .await?
-      .is_none()
-    {
-      return Err(Error::SchemaNotFound {
-        tenant_id: meta.tenant_id,
-        db_id: meta.db_id,
-        schema_id: meta.schema_id,
-      });
-    }
     let old_key = meta_object_key(
       kind.table_id(),
       meta.tenant_id.get(),
@@ -196,7 +164,6 @@ impl<B: KvClient> Catalog<B> {
       meta.object_id,
     );
     let mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
       MutationEntry::lock(&dst_schema_key),
       MutationEntry::delete(&old_key),
       MutationEntry::put(&new_key, &meta.encode()?),

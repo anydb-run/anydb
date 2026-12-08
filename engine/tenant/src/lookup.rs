@@ -1,6 +1,6 @@
 //! Login lookup payload, database policy and the `<prefix>_sys` load seam.
 
-use core::future::Future;
+use core::{future::Future, net::IpAddr};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
@@ -11,7 +11,7 @@ use hipstr::LocalHipStr;
 use crate::{
   cache::TenantEntry,
   error::{Error, Result},
-  model::TenantSnapshot,
+  model::{AclRecord, TenantSnapshot},
   quota::conn_limit_to_cap,
 };
 
@@ -87,9 +87,50 @@ pub struct AuthLookup {
   /// layer must never turn `0` into "unlimited"; use [`Self::role_cap`] to get
   /// the normalized `Option<u32>`.
   pub role_conn_limit: i32,
+  /// Cached ACL records of this engine-local role.
+  ///
+  /// The list is captured from the resident tenant snapshot at login time, so an
+  /// engine never keeps a stale sidecar copy that a peer's ACL change cannot
+  /// invalidate.
+  pub acl_li: Vec<AclRecord>,
 }
 
 impl AuthLookup {
+  /// Cached ACL records of the authenticated role.
+  #[inline]
+  pub fn acl_li(&self) -> &[AclRecord] {
+    &self.acl_li
+  }
+
+  /// Whether `host` matches the supplied ACL host pattern.
+  #[inline]
+  pub fn host_match(&self, pattern: &str, host: &str) -> bool {
+    host_match(pattern, host)
+  }
+
+  /// Selects the verifier allowed for `peer_host`.
+  ///
+  /// A role with no host-scoped ACL keeps its base credential. Once any ACL
+  /// restricts the role, only a matching pattern may supply a credential, so a
+  /// revoked host can never fall back to the unrestricted verifier.
+  pub fn credential_for_host(&self, peer_host: Option<&str>) -> Option<&AuthCredential> {
+    let host = peer_host.unwrap_or("");
+    let mut restricted = false;
+    for acl in &self.acl_li {
+      restricted = true;
+      if host_match(acl.pattern.as_str(), host) {
+        return Some(match &acl.credential {
+          AuthCredential::None => &self.credential,
+          credential => credential,
+        });
+      }
+    }
+    if restricted {
+      None
+    } else {
+      Some(&self.credential)
+    }
+  }
   /// SCRAM-SHA-256 verifier bytes, or `None` when password login is disabled.
   #[inline]
   pub fn scram_verifier(&self) -> Option<&[u8]> {
@@ -193,6 +234,7 @@ pub(crate) fn build_lookup(
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: role.timeout_ceiling,
   };
+  let acl_li = entry.acl_li(req.engine, role.role_id).cloned().collect();
   Ok(AuthLookup {
     identity,
     valid_until_us: role.valid_until_us,
@@ -202,7 +244,127 @@ pub(crate) fn build_lookup(
     engine_cap: allocation.max_conn,
     db_cap: 0,
     role_conn_limit: role.conn_limit,
+    acl_li,
   })
+}
+
+/// Whether `host` matches the ACL host `pattern`.
+///
+/// MariaDB-style `%`/`_` globs, backslash escapes and CIDR prefixes all resolve
+/// here so every engine reads the cached ACL truth from the tenant plane instead
+/// of keeping a stale sidecar copy.
+#[must_use]
+pub fn host_match(pattern: &str, host: &str) -> bool {
+  if pattern.contains('/')
+    && let Some(matched) = cidr_match(pattern, host)
+  {
+    return matched;
+  }
+  glob_match(pattern, host)
+}
+
+/// Whether `host` falls inside the CIDR `pattern`.
+fn cidr_match(pattern: &str, host: &str) -> Option<bool> {
+  let (network, prefix) = pattern.split_once('/')?;
+  let network: IpAddr = network.parse().ok()?;
+  let prefix: u8 = prefix.parse().ok()?;
+  let host: IpAddr = host.parse().ok()?;
+  match (network, host) {
+    (IpAddr::V4(network), IpAddr::V4(host)) if prefix <= 32 => {
+      let mask = v4_mask(prefix);
+      Some(u32::from(network) & mask == u32::from(host) & mask)
+    }
+    (IpAddr::V6(network), IpAddr::V6(host)) if prefix <= 128 => {
+      let mask = v6_mask(prefix);
+      Some(u128::from(network) & mask == u128::from(host) & mask)
+    }
+    _ => Some(false),
+  }
+}
+
+/// Mask of one IPv4 prefix length.
+fn v4_mask(prefix: u8) -> u32 {
+  if prefix == 0 {
+    0
+  } else {
+    u32::MAX << (32 - prefix)
+  }
+}
+
+/// Mask of one IPv6 prefix length.
+fn v6_mask(prefix: u8) -> u128 {
+  if prefix == 0 {
+    0
+  } else {
+    u128::MAX << (128 - prefix)
+  }
+}
+
+/// Linear wildcard scan with backslash escapes.
+fn glob_match(pattern: &str, host: &str) -> bool {
+  let pat = pattern.as_bytes();
+  let raw = host.as_bytes();
+  let (mut pi, mut hi) = (0_usize, 0_usize);
+  let mut star: Option<(usize, usize)> = None;
+  while hi < raw.len() {
+    if pi < pat.len() {
+      match pat[pi] {
+        b'%' => {
+          star = Some((pi, hi));
+          pi += 1;
+          continue;
+        }
+        b'_' => {
+          pi += 1;
+          hi += 1;
+          continue;
+        }
+        b'\\' => {
+          let (literal, width) = escaped_literal(pat, pi);
+          if literal.eq_ignore_ascii_case(&raw[hi]) {
+            pi += width;
+            hi += 1;
+            continue;
+          }
+        }
+        byte if byte.eq_ignore_ascii_case(&raw[hi]) => {
+          pi += 1;
+          hi += 1;
+          continue;
+        }
+        _ => {}
+      }
+    }
+    match star {
+      Some((star_pi, star_hi)) => {
+        pi = star_pi + 1;
+        hi = star_hi + 1;
+        star = Some((star_pi, star_hi + 1));
+      }
+      None => return false,
+    }
+  }
+  tail_is_wildcard(pat, pi)
+}
+
+/// Literal byte behind an escape and the pattern width it consumes.
+fn escaped_literal(pat: &[u8], pos: usize) -> (u8, usize) {
+  match pat.get(pos + 1) {
+    Some(&literal) => (literal, 2),
+    None => (b'\\', 1),
+  }
+}
+
+/// Whether the pattern tail starting at `pos` matches only wildcards.
+fn tail_is_wildcard(pat: &[u8], pos: usize) -> bool {
+  let mut idx = pos;
+  while idx < pat.len() {
+    match pat[idx] {
+      b'%' => idx += 1,
+      _ => return false,
+    }
+  }
+  true
 }
 
 /// Parses the numeric database index of one login request.

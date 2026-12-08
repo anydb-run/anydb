@@ -7,7 +7,7 @@
 //! Every newly added unique name index row carries `Assertion::NotExist`, which
 //! turns a concurrent claim on the same routing or role name into a conflict.
 
-use anydb_base::{TenantId, TimeoutBudget, Tso};
+use anydb_base::{EngineKind, RoleId, TenantId, TimeoutBudget, Tso};
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::HashSet;
@@ -16,10 +16,11 @@ use super::{TiKvTenantStore, prefix_range};
 use crate::{
   error::{Error, Result},
   key::{
-    TenantRowKind, acl_prefix, conn_lease_tenant_prefix, engine_alloc_prefix,
-    platform_binding_prefix, row_kind, tenant_key, tenant_name_key, tenant_role_prefix,
+    TenantRowKind, acl_doc_key, acl_doc_prefix, acl_key, acl_prefix, conn_lease_tenant_prefix,
+    engine_alloc_prefix, platform_binding_prefix, row_kind, tenant_key, tenant_name_key,
+    tenant_role_prefix,
   },
-  model::{TenantMetaRow, TenantSnapshot},
+  model::{AclDoc, AclDocKind, AclRecord, TenantMetaRow, TenantSnapshot},
 };
 
 impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
@@ -90,6 +91,91 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
       .collect();
     self.mutate(read_ts, mutation_li, &primary, budget).await?;
     Ok(())
+  }
+
+  /// Upserts one ACL record into `<prefix>_sys` and returns its commit timestamp.
+  ///
+  /// The commit timestamp is what the CDC stream publishes, so every peer drops
+  /// the stale tenant snapshot and reloads the new ACL without an explicit
+  /// invalidation RPC.
+  pub async fn upsert_acl(&self, record: &AclRecord, budget: TimeoutBudget) -> Result<Tso> {
+    let key = acl_key(
+      record.tenant_id,
+      record.engine,
+      record.role_id,
+      record.pattern.as_str(),
+    );
+    let start_ts = self.backend.tso().await?;
+    let mutation_li = vec![MutationEntry::put(&key, &record.encode()?)];
+    Ok(Tso::new(
+      self.mutate(start_ts, mutation_li, &key, budget).await?,
+    ))
+  }
+
+  /// Deletes one ACL record and returns its commit timestamp.
+  pub async fn delete_acl(
+    &self,
+    tenant_id: TenantId,
+    engine: EngineKind,
+    role_id: RoleId,
+    pattern: &str,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    let key = acl_key(tenant_id, engine, role_id, pattern);
+    let start_ts = self.backend.tso().await?;
+    let mutation_li = vec![MutationEntry::delete(&key)];
+    Ok(Tso::new(
+      self.mutate(start_ts, mutation_li, &key, budget).await?,
+    ))
+  }
+
+  /// Upserts one generic ACL document and returns its commit timestamp.
+  pub async fn upsert_acl_doc(&self, doc: &AclDoc, budget: TimeoutBudget) -> Result<Tso> {
+    let key = acl_doc_key(
+      doc.tenant_id,
+      doc.engine,
+      doc.kind.as_u8(),
+      doc.name.as_str(),
+    );
+    let start_ts = self.backend.tso().await?;
+    let mutation_li = vec![MutationEntry::put(&key, &doc.encode()?)];
+    Ok(Tso::new(
+      self.mutate(start_ts, mutation_li, &key, budget).await?,
+    ))
+  }
+
+  /// Deletes one generic ACL document and returns its commit timestamp.
+  pub async fn delete_acl_doc(
+    &self,
+    tenant_id: TenantId,
+    engine: EngineKind,
+    kind: AclDocKind,
+    name: &str,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    let key = acl_doc_key(tenant_id, engine, kind.as_u8(), name);
+    let start_ts = self.backend.tso().await?;
+    let mutation_li = vec![MutationEntry::delete(&key)];
+    Ok(Tso::new(
+      self.mutate(start_ts, mutation_li, &key, budget).await?,
+    ))
+  }
+
+  /// Lists every generic ACL document of one engine inside a tenant.
+  pub async fn acl_doc_li(
+    &self,
+    tenant_id: TenantId,
+    engine: EngineKind,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<AclDoc>> {
+    let read_ts = self.backend.tso().await?;
+    let (begin, end) = prefix_range(acl_doc_prefix(tenant_id, engine));
+    let pair_li = self.scan_all(begin, end, read_ts, budget).await?;
+    let mut doc_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      doc_li.push(AclDoc::decode(&raw)?);
+    }
+    Ok(doc_li)
   }
 
   /// Collects every persisted key that belongs to `tenant_id` at `read_ts`.

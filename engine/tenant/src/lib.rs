@@ -2,11 +2,15 @@
 
 //! Multi-tenant `<prefix>_sys` control plane and per-core authentication.
 //!
-//! The crate owns five reserved system tables inside the `[1, 64)` metadata
+//! The crate owns six reserved system tables inside the `[1, 64)` metadata
 //! window: tenant metadata (`SYS_TENANT`), per-engine allocations
 //! (`SYS_TENANT_ALLOC`), tenant roles with multi-protocol verifiers
-//! (`SYS_TENANT_ROLE`), ACL records (`SYS_TENANT_ACL`) and platform role
-//! bindings (`SYS_TENANT_BINDING`). [`TenantSnapshot::encode_row_li`] produces
+//! (`SYS_TENANT_ROLE`), ACL records (`SYS_TENANT_ACL`), platform role bindings
+//! (`SYS_TENANT_BINDING`) and generic engine ACL documents
+//! (`SYS_TENANT_ACL_DOC`). The last table carries multi-password verifiers,
+//! selectors, RBAC roles and rule payloads keyed by `(tenant, engine, kind,
+//! name)`, so a dynamic ACL change converges through CDC without an inter-node
+//! RPC. [`TenantSnapshot::encode_row_li`] produces
 //! the exact `(key, value)` rows, including the globally unique tenant and role
 //! name index rows. Durable connection quotas live above the CDC metadata window
 //! in `SYS_CONN_LEASE`, so a hot lease rewrite never invalidates a cached
@@ -46,18 +50,19 @@ pub use cache::{
 };
 pub use error::{Error, Result};
 pub use key::{
-  ConnLeaseRow, ConnLeaseScope, SYS_CONN_LEASE, SYS_TENANT, SYS_TENANT_ACL, SYS_TENANT_ALLOC,
-  SYS_TENANT_BINDING, SYS_TENANT_ROLE, TENANT_TABLE_END, TenantStream, acl_key, acl_prefix,
-  conn_lease_fence_key, conn_lease_key, conn_lease_scope_prefix, conn_lease_tenant_prefix,
-  engine_alloc_key, engine_alloc_prefix, is_tenant_key, parse_conn_lease_key, platform_binding_key,
+  ConnLeaseRow, ConnLeaseScope, SYS_CONN_LEASE, SYS_TENANT, SYS_TENANT_ACL, SYS_TENANT_ACL_DOC,
+  SYS_TENANT_ALLOC, SYS_TENANT_BINDING, SYS_TENANT_ROLE, TENANT_TABLE_END, TenantStream,
+  acl_doc_key, acl_doc_prefix, acl_key, acl_prefix, conn_lease_fence_key, conn_lease_key,
+  conn_lease_scope_prefix, conn_lease_tenant_prefix, engine_alloc_key, engine_alloc_prefix,
+  is_tenant_key, parse_acl_doc_key, parse_conn_lease_key, platform_binding_key,
   platform_binding_prefix, tenant_id_of, tenant_key, tenant_name_key, tenant_prefix,
   tenant_role_key, tenant_role_name_key, tenant_role_prefix, tenant_stream_range,
 };
 pub use lease_store::LocalLeaseStore;
-pub use lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader};
+pub use lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, host_match};
 pub use model::{
-  AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta,
-  TenantMetaRow, TenantRole, TenantSnapshot,
+  AclDoc, AclDocKind, AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation,
+  PlatformRoleBinding, TenantMeta, TenantMetaRow, TenantRole, TenantSnapshot,
 };
 pub use store::TenantRow;
 pub use tikv::{ConnLeaseStore, LeaseReq, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvTenantStore};

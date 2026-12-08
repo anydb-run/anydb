@@ -1,4 +1,4 @@
-//! Table, column and index descriptors.
+//! Table, column, constraint and lifecycle descriptors.
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
@@ -6,7 +6,7 @@ use anydb_base::{
 };
 use hipstr::LocalHipStr;
 
-use super::partition::PartitionMeta;
+use super::{ext::TableExtList, foreign::ForeignKeyMeta, index::IndexMeta};
 use crate::{
   codec,
   error::{Error, Result},
@@ -139,10 +139,15 @@ impl ConstraintKind {
   }
 }
 
-/// Lifecycle of one secondary index during online DDL.
+/// Online lifecycle state of one schema object.
+///
+/// Columns and indexes share the forward-only online DDL pipeline, but a column
+/// is not an index: the dedicated enum keeps column visibility independent from
+/// the index family and prevents an index-only transition from leaking into a
+/// column descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
 #[repr(u8)]
-pub enum IndexState {
+pub enum SchemaState {
   /// Not present in the catalog.
   Absent = 0,
   /// Old rows may still read it; new writes only delete.
@@ -156,62 +161,23 @@ pub enum IndexState {
   Public = 4,
 }
 
-impl IndexState {
-  /// Whether the optimizer may use the index.
+impl SchemaState {
+  /// Whether the optimizer may use the object.
   #[inline]
   pub const fn is_public(self) -> bool {
     matches!(self, Self::Public)
   }
 
-  /// Whether a DML insert or update must maintain the index.
+  /// Whether a DML insert or update must maintain the object.
   #[inline]
   pub const fn maintains_write(self) -> bool {
     matches!(self, Self::WriteOnly | Self::WriteReorg | Self::Public)
-  }
-
-  /// Whether a DML delete must remove index entries.
-  #[inline]
-  pub const fn maintains_delete(self) -> bool {
-    matches!(
-      self,
-      Self::DeleteOnly | Self::WriteOnly | Self::WriteReorg | Self::Public
-    )
-  }
-
-  /// Whether an online backfill may run in this state.
-  #[inline]
-  pub const fn permits_backfill(self) -> bool {
-    matches!(self, Self::WriteOnly | Self::WriteReorg)
-  }
-
-  /// Next state of the forward-only online DDL pipeline.
-  #[inline]
-  pub const fn next(self) -> Option<Self> {
-    match self {
-      Self::Absent => Some(Self::DeleteOnly),
-      Self::DeleteOnly => Some(Self::WriteOnly),
-      Self::WriteOnly => Some(Self::WriteReorg),
-      Self::WriteReorg => Some(Self::Public),
-      Self::Public => None,
-    }
   }
 
   /// Raw discriminant.
   #[inline]
   pub const fn as_u8(self) -> u8 {
     self as u8
-  }
-
-  /// Decodes a raw discriminant.
-  pub fn from_u8(raw: u8) -> Result<Self> {
-    match raw {
-      0 => Ok(Self::Absent),
-      1 => Ok(Self::DeleteOnly),
-      2 => Ok(Self::WriteOnly),
-      3 => Ok(Self::WriteReorg),
-      4 => Ok(Self::Public),
-      _ => Err(Error::CorruptValue),
-    }
   }
 }
 
@@ -276,58 +242,6 @@ impl EnumTypeMeta {
   }
 }
 
-/// Physical index family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
-#[repr(u8)]
-pub enum IndexKind {
-  /// Ordered B-tree index.
-  #[default]
-  BTree = 0,
-  /// Inverted GIN index.
-  Gin = 1,
-  /// Hierarchical navigable small-world vector index.
-  Hnsw = 2,
-}
-
-impl IndexKind {
-  /// Raw discriminant.
-  #[inline]
-  pub const fn as_u8(self) -> u8 {
-    self as u8
-  }
-
-  /// Decodes a raw discriminant.
-  pub fn from_u8(raw: u8) -> Result<Self> {
-    match raw {
-      0 => Ok(Self::BTree),
-      1 => Ok(Self::Gin),
-      2 => Ok(Self::Hnsw),
-      _ => Err(Error::CorruptValue),
-    }
-  }
-}
-
-/// Engine-specific configuration of one index.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IndexConfig {
-  /// Opaque bytes interpreted by the owning [`IndexKind`].
-  pub raw: Vec<u8>,
-}
-
-impl IndexConfig {
-  /// Builds a configuration from raw bytes.
-  #[inline]
-  pub fn new(raw: Vec<u8>) -> Self {
-    Self { raw }
-  }
-
-  /// Whether no configuration was stored.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.raw.is_empty()
-  }
-}
-
 /// One `pg_attribute` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMeta {
@@ -352,8 +266,8 @@ pub struct ColumnMeta {
   /// Base enum type OID when the column was declared with a user-defined
   /// `ENUM`; the wire type stays `text`/`_text`.
   pub enum_type_oid: Option<u32>,
-  /// F1 online lifecycle state, shared with index DDL.
-  pub state: IndexState,
+  /// F1 online lifecycle state.
+  pub state: SchemaState,
 }
 
 impl ColumnMeta {
@@ -370,7 +284,7 @@ impl ColumnMeta {
       attgenerated: GeneratedKind::None,
       dropped: false,
       enum_type_oid: None,
-      state: IndexState::Public,
+      state: SchemaState::Public,
     }
   }
 
@@ -379,6 +293,12 @@ impl ColumnMeta {
   pub const fn with_elem_type(mut self, elem: SqlType) -> Self {
     self.elem_type = Some(elem);
     self
+  }
+
+  /// Whether this column is the table identity column.
+  #[inline]
+  pub fn is_identity(&self, identity_col: Option<ColId>) -> bool {
+    identity_col == Some(self.col_id)
   }
 }
 
@@ -423,247 +343,6 @@ impl ConstraintMeta {
   }
 }
 
-/// Optional collation and operator class qualifiers for one index key column.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IndexKeyAttr {
-  /// Lower-cased collation name, or empty for column default.
-  pub collation: LocalHipStr<'static>,
-  /// Lower-cased operator class name, or empty for type default.
-  pub opclass: LocalHipStr<'static>,
-}
-
-impl IndexKeyAttr {
-  /// Builds an index key attribute descriptor.
-  pub fn new(collation: &str, opclass: &str) -> Self {
-    Self {
-      collation: LocalHipStr::from(collation),
-      opclass: LocalHipStr::from(opclass),
-    }
-  }
-
-  /// Whether both collation and operator class use defaults.
-  pub fn is_default(&self) -> bool {
-    self.collation.is_empty() && self.opclass.is_empty()
-  }
-}
-
-/// One `pg_index` row plus the maintenance facts the index layer needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexMeta {
-  /// Index identifier.
-  pub index_id: IndexId,
-  /// Index name.
-  pub name: LocalHipStr<'static>,
-  /// PostgreSQL OID.
-  pub pg_oid: u32,
-  /// Key columns, in index order.
-  pub key_col_li: Vec<ColId>,
-  /// Optional collation/opclass qualifiers aligned with `key_col_li` (empty when all default).
-  pub key_attr_li: Vec<IndexKeyAttr>,
-  /// Non-key `INCLUDE` columns.
-  pub include_col_li: Vec<ColId>,
-  /// Whether the index enforces uniqueness.
-  pub unique: bool,
-  /// Whether `NULL` compares equal inside the unique constraint.
-  pub nulls_not_distinct: bool,
-  /// Serialized expression key bytes; replaces the column list when present.
-  pub expr_raw: Option<Vec<u8>>,
-  /// Serialized partial-index predicate bytes.
-  pub pred_raw: Option<Vec<u8>>,
-  /// Online lifecycle state.
-  pub state: IndexState,
-  /// Physical index family.
-  pub kind: IndexKind,
-  /// Family-specific configuration (tokenizer, distance metric, beam width).
-  pub config: IndexConfig,
-}
-
-impl IndexMeta {
-  /// Builds a plain B-tree index over `key_col_li`.
-  pub fn new(index_id: IndexId, name: &str, pg_oid: u32, key_col_li: Vec<ColId>) -> Self {
-    Self {
-      index_id,
-      name: LocalHipStr::from(name),
-      pg_oid,
-      key_col_li,
-      key_attr_li: Vec::new(),
-      include_col_li: Vec::new(),
-      unique: false,
-      nulls_not_distinct: false,
-      expr_raw: None,
-      pred_raw: None,
-      state: IndexState::Public,
-      kind: IndexKind::BTree,
-      config: IndexConfig::default(),
-    }
-  }
-
-  /// Selects the physical index family and configuration.
-  #[must_use]
-  pub fn with_kind(mut self, kind: IndexKind, config: IndexConfig) -> Self {
-    self.kind = kind;
-    self.config = config;
-    self
-  }
-}
-
-/// PostgreSQL-only facts carried in the optional dialect TLV trailer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PgTableExt {
-  /// Raw `pg_class.reloptions` bytes.
-  pub reloption_raw: Vec<u8>,
-  /// `pg_class.reltoastrelid`.
-  pub toast_rel_id: u32,
-}
-
-/// MariaDB-only facts carried in the optional dialect TLV trailer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MariaDbTableExt {
-  /// Storage engine name such as `InnoDB` or `Aria`.
-  pub engine: LocalHipStr<'static>,
-  /// `ROW_FORMAT` discriminant.
-  pub row_format: u8,
-  /// Table-level character set.
-  pub charset: LocalHipStr<'static>,
-  /// Table-level collation.
-  pub collate: LocalHipStr<'static>,
-}
-
-/// Oracle-only facts carried in the optional dialect TLV trailer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct OracleTableExt {
-  /// Target tablespace name.
-  pub tablespace: LocalHipStr<'static>,
-  /// Pluggable database owning the table.
-  pub pdb_id: u64,
-  /// Whether table compression is enabled.
-  pub compress: bool,
-  /// Requested parallel degree.
-  pub parallel_degree: u16,
-}
-
-/// User-defined enum bindings carried in the optional dialect TLV trailer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct EnumOidExt {
-  /// `(column, enum type oid)` pairs for columns declared with an enum type.
-  pub entry_li: Vec<(ColId, u32)>,
-}
-
-impl EnumOidExt {
-  /// Builds the record from `meta`, or `None` when no column is enum-typed.
-  pub fn of(meta: &TableMeta) -> Option<Self> {
-    let entry_li: Vec<(ColId, u32)> = meta
-      .column_li
-      .iter()
-      .filter_map(|col| col.enum_type_oid.map(|oid| (col.col_id, oid)))
-      .collect();
-    (!entry_li.is_empty()).then_some(Self { entry_li })
-  }
-
-  /// Whether no column carries an enum type.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.entry_li.is_empty()
-  }
-}
-
-/// One optional dialect extension record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TableExt {
-  /// PostgreSQL-specific table facts.
-  Pg(PgTableExt),
-  /// MariaDB-specific table facts.
-  MariaDb(MariaDbTableExt),
-  /// Oracle-specific table facts.
-  Oracle(OracleTableExt),
-  /// Per-column user-defined enum bindings.
-  EnumOid(EnumOidExt),
-  /// Durable partition scheme.
-  Partition(PartitionMeta),
-}
-
-/// Ordered list of optional dialect extension records.
-///
-/// An empty list encodes the canonical body without a trailer; any record
-/// appends a TLV trailer. The fixed Mode A/B body is never widened by
-/// dialect-specific fields.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TableExtList {
-  /// Extension records, in write order.
-  pub ext_li: Vec<TableExt>,
-}
-
-impl TableExtList {
-  /// Builds a list from the supplied records.
-  #[inline]
-  pub fn new(ext_li: Vec<TableExt>) -> Self {
-    Self { ext_li }
-  }
-
-  /// Number of extension records.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.ext_li.len()
-  }
-
-  /// Whether no extension is present.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.ext_li.is_empty()
-  }
-
-  /// Appends one extension record.
-  #[inline]
-  pub fn push(&mut self, ext: TableExt) {
-    self.ext_li.push(ext);
-  }
-
-  /// Borrows the PostgreSQL extension, if present.
-  #[inline]
-  pub fn pg(&self) -> Option<&PgTableExt> {
-    self.ext_li.iter().find_map(|ext| match ext {
-      TableExt::Pg(pg) => Some(pg),
-      _ => None,
-    })
-  }
-
-  /// Borrows the MariaDB extension, if present.
-  #[inline]
-  pub fn maria_db(&self) -> Option<&MariaDbTableExt> {
-    self.ext_li.iter().find_map(|ext| match ext {
-      TableExt::MariaDb(mdb) => Some(mdb),
-      _ => None,
-    })
-  }
-
-  /// Borrows the enum OID extension, if present.
-  #[inline]
-  pub fn enum_oid(&self) -> Option<&EnumOidExt> {
-    self.ext_li.iter().find_map(|ext| match ext {
-      TableExt::EnumOid(item) => Some(item),
-      _ => None,
-    })
-  }
-
-  /// Borrows the Oracle extension, if present.
-  #[inline]
-  pub fn oracle(&self) -> Option<&OracleTableExt> {
-    self.ext_li.iter().find_map(|ext| match ext {
-      TableExt::Oracle(oracle) => Some(oracle),
-      _ => None,
-    })
-  }
-
-  /// Borrows the persisted partition scheme, if present.
-  #[inline]
-  pub fn partition(&self) -> Option<&PartitionMeta> {
-    self.ext_li.iter().find_map(|ext| match ext {
-      TableExt::Partition(part) => Some(part),
-      _ => None,
-    })
-  }
-}
-
 /// One `pg_class` table row and its physical placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableMeta {
@@ -693,10 +372,14 @@ pub struct TableMeta {
   pub relallfrozen: i64,
   /// Monotonic table schema version.
   pub table_version: u64,
+  /// Identity column used for row identity and replication.
+  pub identity_col: Option<ColId>,
   /// Columns in `col_id` order.
   pub column_li: Vec<ColumnMeta>,
   /// Constraints.
   pub constraint_li: Vec<ConstraintMeta>,
+  /// First-class foreign keys.
+  pub foreign_key_li: Vec<ForeignKeyMeta>,
   /// Secondary indexes.
   pub index_li: Vec<IndexMeta>,
   /// Physical placement and write admission of the rows.
@@ -738,9 +421,6 @@ impl TableMeta {
   }
 
   /// Encodes the full descriptor behind the fixed object header.
-  ///
-  /// Enum OID bindings travel in the optional TLV trailer when a column uses a
-  /// user-defined `ENUM` type.
   pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
     codec::encode_table_meta(self, catalog_epoch)
   }

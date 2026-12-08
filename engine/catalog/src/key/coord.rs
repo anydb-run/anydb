@@ -5,7 +5,7 @@
 //! metadata cache.
 
 use super::*;
-use crate::lease::AdvisoryLockId;
+use crate::lease::{AdvisoryKind, AdvisoryLockId};
 
 /// Key of one cluster-wide compute node lease.
 pub fn node_lease_key(node_id: u64) -> Vec<u8> {
@@ -49,6 +49,24 @@ pub fn advisory_lock_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
+/// Prefix covering every advisory lock in the cluster.
+pub fn advisory_lock_table_prefix() -> Vec<u8> {
+  table_prefix(SYS_ADVISORY_LOCK)
+}
+
+/// Parses one advisory lock key into `(tenant, database, identity)`.
+pub fn parse_advisory_lock_key(key: &[u8]) -> Option<(u64, u64, AdvisoryLockId)> {
+  let raw = strip_table_prefix(key, SYS_ADVISORY_LOCK)?;
+  if raw.len() != ID_LEN * 3 + 1 {
+    return None;
+  }
+  let tenant_id = read_u64(raw.get(..8)?)?;
+  let db_id = read_u64(raw.get(8..16)?)?;
+  let kind = AdvisoryKind::from_repr(*raw.get(16)?)?;
+  let value = read_u64(raw.get(17..25)?)?;
+  Some((tenant_id, db_id, AdvisoryLockId::new(kind, value)))
+}
+
 /// Key of one inbound replication subscription lease.
 pub fn sub_lease_key(tenant_id: u64, db_id: u64, slot_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_SUB_LEASE, ID_LEN * 3);
@@ -58,13 +76,36 @@ pub fn sub_lease_key(tenant_id: u64, db_id: u64, slot_id: u64) -> Vec<u8> {
   out
 }
 
-/// Key of one cross-node cancel signal.
-pub fn cancel_signal_key(tenant_id: u64, db_id: u64, pid: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_CANCEL_SIGNAL, ID_LEN * 2 + 4);
-  push_u64(&mut out, tenant_id);
-  push_u64(&mut out, db_id);
+/// Key of one cross-node cancel signal addressed to an owning node.
+///
+/// The target node is part of the key, so an unauthenticated wire `CancelRequest`
+/// or a cross-node `CLIENT KILL` writes straight to the owning node's prefix
+/// without any tenant or database lookup. Each node subscribes solely to its own
+/// prefix, so a signal can never wake another node.
+pub fn cancel_signal_key(target_node_id: u64, pid: u32) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_CANCEL_SIGNAL, ID_LEN + 4);
+  push_u64(&mut out, target_node_id);
   push_u32(&mut out, pid);
   out
+}
+
+/// Prefix covering every cancel signal addressed to `target_node_id`.
+pub fn cancel_signal_prefix(target_node_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_CANCEL_SIGNAL, ID_LEN);
+  push_u64(&mut out, target_node_id);
+  out
+}
+
+/// Parses one cancel signal key into `(target_node_id, pid)`.
+pub fn parse_cancel_signal_key(key: &[u8]) -> Option<(u64, u32)> {
+  let raw = strip_table_prefix(key, SYS_CANCEL_SIGNAL)?;
+  if raw.len() != ID_LEN + 4 {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(..8)?)?,
+    u32::from_be_bytes(raw.get(8..12)?.try_into().ok()?),
+  ))
 }
 
 /// Key of one per-keyspace GC coordinator lease.

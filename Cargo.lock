@@ -189,6 +189,7 @@ name = "anydb_catalog"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
+ "anydb_cdc",
  "anydb_kv",
  "anydb_kv_proto",
  "anydb_tuple",

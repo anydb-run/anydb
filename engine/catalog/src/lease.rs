@@ -17,8 +17,10 @@ pub const DDL_LEASE_LEN: usize = 40;
 pub const ADVISORY_LOCK_LEN: usize = 33;
 /// Encoded width of one subscription lease row.
 pub const SUB_LEASE_LEN: usize = 32;
+/// Longest wire secret accepted by one cancel signal.
+pub const MAX_CANCEL_SECRET_LEN: usize = 32;
 /// Encoded width of one cancel signal row.
-pub const CANCEL_SIGNAL_LEN: usize = 33;
+pub const CANCEL_SIGNAL_LEN: usize = 62;
 
 /// Per-keyspace GC coordinator lease.
 ///
@@ -163,7 +165,7 @@ impl DdlLease {
 /// through the same function family, but their raw 64-bit encodings overlap
 /// (`bigint 0x0000_0001_0000_0002` equals the pair `(1, 2)`). The key space is
 /// therefore stored explicitly so the two families never share a lease row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
 #[repr(u8)]
 pub enum AdvisoryKind {
   /// One 64-bit `bigint` key.
@@ -178,15 +180,6 @@ impl AdvisoryKind {
   #[inline]
   pub const fn as_u8(self) -> u8 {
     self as u8
-  }
-
-  /// Decodes a raw discriminant.
-  pub const fn from_u8(raw: u8) -> Option<Self> {
-    match raw {
-      0 => Some(Self::Big),
-      1 => Some(Self::Pair),
-      _ => None,
-    }
   }
 }
 
@@ -245,7 +238,7 @@ impl AdvisoryLock {
     Ok(Self {
       owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
       expire_ts_ms: read_u64_at(raw, 16)?,
-      kind: AdvisoryKind::from_u8(*raw.get(32).ok_or(Error::CorruptValue)?)
+      kind: AdvisoryKind::from_repr(*raw.get(32).ok_or(Error::CorruptValue)?)
         .ok_or(Error::CorruptValue)?,
       lock_id: read_u64_at(raw, 24)?,
     })
@@ -313,16 +306,60 @@ pub enum CancelReason {
   Idle = 3,
 }
 
-impl CancelReason {
-  /// Decodes a raw discriminant.
-  pub const fn from_u8(raw: u8) -> Option<Self> {
-    match raw {
-      0 => Some(Self::Timeout),
-      1 => Some(Self::Cancel),
-      2 => Some(Self::Terminate),
-      3 => Some(Self::Idle),
-      _ => None,
+/// Authentication mode of one cancel signal.
+///
+/// A trusted in-process signal needs no secret; a signal arriving from an
+/// unauthenticated wire request must prove knowledge of the per-session secret
+/// before the owning node acts on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CancelAuth {
+  /// Emitted by a trusted local subsystem or an authenticated peer.
+  #[default]
+  Trusted,
+  /// Emitted from an unauthenticated wire request with its session secret.
+  WireSecret([u8; MAX_CANCEL_SECRET_LEN]),
+}
+
+impl CancelAuth {
+  /// Builds a wire secret from an arbitrary-length presented value.
+  ///
+  /// A value longer than [`MAX_CANCEL_SECRET_LEN`] is rejected instead of being
+  /// truncated, so two different secrets can never compare equal after hashing.
+  pub fn wire_secret(raw: &[u8]) -> Option<Self> {
+    if raw.len() > MAX_CANCEL_SECRET_LEN {
+      return None;
     }
+    let mut secret = [0_u8; MAX_CANCEL_SECRET_LEN];
+    secret[..raw.len()].copy_from_slice(raw);
+    Some(Self::WireSecret(secret))
+  }
+
+  /// Whether this signal is authenticated by a wire secret.
+  #[inline]
+  pub const fn is_wire(self) -> bool {
+    matches!(self, Self::WireSecret(_))
+  }
+
+  /// Constant-time verification of a presented secret.
+  ///
+  /// A trusted signal never verifies a wire attempt; a wire signal compares
+  /// the full padded secret with a branch-free accumulation so an attacker
+  /// cannot learn the matching prefix from timing.
+  pub fn verify(&self, presented: &[u8]) -> bool {
+    let Self::WireSecret(expected) = self else {
+      return false;
+    };
+    if presented.len() > MAX_CANCEL_SECRET_LEN {
+      return false;
+    }
+    let mut diff = 0_u8;
+    for (slot, want) in expected.iter().enumerate() {
+      let got = presented.get(slot).copied().unwrap_or(0);
+      diff |= got ^ want;
+    }
+    // The stored secret is zero-padded, so a shorter presented value compares
+    // equal only when every omitted byte is zero; that is the same secret.
+    diff == 0
   }
 }
 
@@ -337,6 +374,8 @@ pub struct CancelSignal {
   pub pid: u32,
   /// Cancellation reason.
   pub reason: CancelReason,
+  /// Authentication carried by this signal.
+  pub auth: CancelAuth,
 }
 
 impl CancelSignal {
@@ -346,7 +385,14 @@ impl CancelSignal {
     out[..16].copy_from_slice(self.origin_id.as_bytes());
     out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
     out[24..28].copy_from_slice(&self.pid.to_be_bytes());
-    out[32] = self.reason as u8;
+    out[28] = self.reason as u8;
+    match self.auth {
+      CancelAuth::Trusted => out[29] = 0,
+      CancelAuth::WireSecret(secret) => {
+        out[29] = 1;
+        out[30..].copy_from_slice(&secret);
+      }
+    }
     out
   }
 
@@ -355,12 +401,22 @@ impl CancelSignal {
     if raw.len() != CANCEL_SIGNAL_LEN {
       return Err(Error::CorruptValue);
     }
+    let auth = match *raw.get(29).ok_or(Error::CorruptValue)? {
+      0 => CancelAuth::Trusted,
+      1 => {
+        let mut secret = [0_u8; MAX_CANCEL_SECRET_LEN];
+        secret.copy_from_slice(raw.get(30..).ok_or(Error::CorruptValue)?);
+        CancelAuth::WireSecret(secret)
+      }
+      _ => return Err(Error::CorruptValue),
+    };
     Ok(Self {
       origin_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
       expire_ts_ms: read_u64_at(raw, 16)?,
       pid: read_u32_at(raw, 24)?,
-      reason: CancelReason::from_u8(*raw.get(32).ok_or(Error::CorruptValue)?)
+      reason: CancelReason::from_repr(*raw.get(28).ok_or(Error::CorruptValue)?)
         .ok_or(Error::CorruptValue)?,
+      auth,
     })
   }
 
@@ -368,5 +424,18 @@ impl CancelSignal {
   #[inline]
   pub const fn is_live(&self, now_ms: u64) -> bool {
     self.expire_ts_ms > now_ms
+  }
+
+  /// Whether this signal may cancel the given target after authentication.
+  #[inline]
+  pub fn admits(&self, target_pid: u32, presented: Option<&[u8]>) -> bool {
+    if self.pid != target_pid {
+      return false;
+    }
+    match (&self.auth, presented) {
+      (CancelAuth::Trusted, _) => true,
+      (CancelAuth::WireSecret(_), Some(secret)) => self.auth.verify(secret),
+      (CancelAuth::WireSecret(_), None) => false,
+    }
   }
 }

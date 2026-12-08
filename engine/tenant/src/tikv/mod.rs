@@ -14,10 +14,11 @@ use core::future::Future;
 use std::time::{Duration, Instant};
 
 use anydb_base::{LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms};
-use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
+use anydb_catalog::{NodeLease, commit_mutation_li_at, is_cas_conflict, node_lease_prefix};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hio::time::sleep;
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
@@ -165,6 +166,33 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
     Ok(out)
   }
 
+  /// Scans one prefix at `ts`.
+  async fn scan_prefix(
+    &self,
+    begin: Vec<u8>,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let end = prefix_end(&begin);
+    self.scan_all(begin, end, ts, budget).await
+  }
+
+  /// Maps every live-or-stale node identifier to its lease expiry.
+  ///
+  /// A missing entry means the node never registered a lease, so its quota rows
+  /// are left alone; only an explicit expired lease proves the holder crashed.
+  async fn node_expire_slot(&self, ts: u64, budget: TimeoutBudget) -> Result<HashMap<u64, u64>> {
+    let begin = node_lease_prefix();
+    let end = prefix_end(&begin);
+    let pair_li = self.scan_all(begin, end, ts, budget).await?;
+    let mut slot = HashMap::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      let lease = NodeLease::decode(&raw).map_err(|_| Error::CorruptValue)?;
+      slot.insert(lease.node_id.get(), lease.expire_ts_ms);
+    }
+    Ok(slot)
+  }
+
   /// Commits one mutation list through the shared transaction kernel.
   async fn mutate(
     &self,
@@ -205,10 +233,14 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
   }
 
   /// Loads one tenant at an explicit snapshot timestamp.
+  ///
+  /// `known_name_raw` carries the routing-name row when the caller already read
+  /// it, so a name-keyed load never reads and decodes the same index row twice.
   async fn load_at(
     &self,
     tenant_id: TenantId,
     expect_name: Option<&str>,
+    known_name_raw: Option<Vec<u8>>,
     read_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<TenantSnapshot>> {
@@ -226,21 +258,33 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
       return Err(Error::CorruptKey);
     }
     let name_key = tenant_name_key(meta_row.meta.name.as_str());
-    let Some(name_raw) = self.get_one(&name_key, read_ts, budget).await? else {
-      return Err(Error::CorruptKey);
+    let name_raw = match known_name_raw {
+      Some(raw) => raw,
+      None => self
+        .get_one(&name_key, read_ts, budget)
+        .await?
+        .ok_or(Error::CorruptKey)?,
     };
     if decode_u64_be(&name_raw)? != tenant_id.get() {
       return Err(Error::CorruptKey);
     }
     let mut row_li = vec![(main_key, main_raw), (name_key, name_raw)];
-    for (begin, end) in [
-      prefix_range(engine_alloc_prefix(tenant_id)),
-      prefix_range(tenant_role_prefix(tenant_id)),
-      prefix_range(acl_prefix(tenant_id)),
-      prefix_range(platform_binding_prefix(tenant_id)),
-    ] {
-      row_li.extend(self.scan_all(begin, end, read_ts, budget).await?);
-    }
+    // The four child directories are independent prefixes, so one cold load
+    // scans them concurrently instead of paying four sequential round trips.
+    let (alloc_pair, role_pair) = hio::join(
+      self.scan_prefix(engine_alloc_prefix(tenant_id), read_ts, budget),
+      self.scan_prefix(tenant_role_prefix(tenant_id), read_ts, budget),
+    )
+    .await;
+    let (acl_pair, binding_pair) = hio::join(
+      self.scan_prefix(acl_prefix(tenant_id), read_ts, budget),
+      self.scan_prefix(platform_binding_prefix(tenant_id), read_ts, budget),
+    )
+    .await;
+    row_li.extend(alloc_pair?);
+    row_li.extend(role_pair?);
+    row_li.extend(acl_pair?);
+    row_li.extend(binding_pair?);
     let mut snapshot = TenantSnapshot::decode_row_li(&row_li)?;
     if snapshot.meta.tenant_id != tenant_id {
       return Err(Error::CorruptKey);
@@ -264,7 +308,9 @@ impl<B: KvClient + Clone + 'static> TenantLoader for TiKvTenantStore<B> {
       return Ok(None);
     };
     let tenant_id = TenantId::new(decode_u64_be(&raw)?);
-    self.load_at(tenant_id, Some(name), read_ts, budget).await
+    self
+      .load_at(tenant_id, Some(name), Some(raw), read_ts, budget)
+      .await
   }
 
   async fn load_by_id(
@@ -273,7 +319,7 @@ impl<B: KvClient + Clone + 'static> TenantLoader for TiKvTenantStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<TenantSnapshot>> {
     let read_ts = self.backend.tso().await?;
-    self.load_at(tenant_id, None, read_ts, budget).await
+    self.load_at(tenant_id, None, None, read_ts, budget).await
   }
 }
 
@@ -302,6 +348,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
       let pair_li = self
         .scan_all(begin.clone(), end.clone(), start_ts, budget)
         .await?;
+      let node_expire = self.node_expire_slot(start_ts, budget).await?;
       let mut fence: Option<u64> = None;
       let mut other_live_sum = 0_u32;
       let mut self_slice: Option<ConnLeaseSlice> = None;
@@ -329,14 +376,16 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
           self_key_present = true;
           if slice.is_live(now_ms) && slice.owner_id == req.owner_id {
             self_slice = Some(slice);
-          } else {
-            // A crashed incarnation left this slice behind; delete it before
-            // writing the fresh slice in the same transaction.
-            mutation_li.push(MutationEntry::delete(&slice_key));
           }
+          // A crashed incarnation left this slice behind; the fresh row below
+          // overwrites it with `Assertion::Exist`, so no contradictory delete
+          // and put share the same transaction.
           continue;
         }
-        if !slice.is_live(now_ms) {
+        let dead_node = node_expire
+          .get(&node_id.get())
+          .is_some_and(|expire| *expire <= now_ms);
+        if !slice.is_live(now_ms) || dead_node {
           mutation_li.push(MutationEntry::delete(&key));
           continue;
         }
@@ -422,6 +471,16 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
       if current.owner_id != slice.owner_id || !current.is_live(now_ms) {
         return Err(Error::LeaseLost);
       }
+      // A slice whose owning node heartbeat expired can never be extended; the
+      // node must reserve under a fresh lease identity.
+      if self
+        .node_expire_slot(start_ts, budget)
+        .await?
+        .get(&slice.node_id.get())
+        .is_some_and(|expire| *expire <= now_ms)
+      {
+        return Err(Error::LeaseLost);
+      }
       let renewed = ConnLeaseSlice {
         expires_at_ms: now_ms.saturating_add(ttl_ms),
         ..current
@@ -481,13 +540,17 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
       let pair_li = self
         .scan_all(begin.clone(), end.clone(), start_ts, budget)
         .await?;
+      let node_expire = self.node_expire_slot(start_ts, budget).await?;
       let mut mutation_li = Vec::new();
       for (key, value) in pair_li {
         let Some((_, ConnLeaseRow::Slice(_))) = parse_conn_lease_key(&key) else {
           continue;
         };
         let slice = ConnLeaseSlice::decode(&value)?;
-        if !slice.is_live(now_ms) {
+        let dead_node = node_expire
+          .get(&slice.node_id.get())
+          .is_some_and(|expire| *expire <= now_ms);
+        if !slice.is_live(now_ms) || dead_node {
           mutation_li.push(MutationEntry::delete(&key).with_assertion(Assertion::Exist));
         }
       }

@@ -7,12 +7,12 @@ use anydb_base::{
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
-  AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelReason, CancelSignal, Catalog, CatalogCache,
-  CatalogInvalidation, ColumnMeta, DatabaseMeta, DdlLease, FIRST_USER_OID, MetaKind, MetaObject,
-  NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff, SchemaDiffKind, SchemaVer, SubLease,
-  TableExt, TableExtList, TableKey, TableMeta, TenantMeta, enum_key, ext_key, obj_key, oid_key,
-  policy_key, pub_key, repl_slot_key, repl_snapshot_key, schema_diff_key, schema_key,
-  schema_ver_key, seq_key, sub_key, trigger_key, view_key,
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
+  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, DdlLease, FIRST_USER_OID,
+  MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
+  SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, TenantMeta,
+  enum_key, ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
+  schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -70,8 +70,10 @@ fn table_meta(pg_oid: u32) -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -98,7 +100,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let schema_row = schema_key(1, 2, 3);
     let extra_obj = obj_key(1, 2, 3, 5);
     let extra_oid = oid_key(1, 2, FIRST_USER_OID + 2);
-    let ver_row = schema_ver_key();
+    let ver_row = schema_ver_key(1, 2);
     let diff_row = schema_diff_key(9);
     let diff = SchemaDiff {
       version: 9,
@@ -165,7 +167,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
         .await?
         .is_empty()
     );
-    let mut gone_li = vec![schema_row, extra_obj, extra_oid, diff_row];
+    let mut gone_li = vec![schema_row, extra_obj, extra_oid, diff_row, ver_row];
     gone_li.extend(object_key_li);
     gone_li.extend(repl_key_li);
     for key in gone_li {
@@ -176,11 +178,6 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
           .is_none()
       );
     }
-    // The keyspace-global schema version survives a database drop.
-    assert_eq!(
-      catalog.get_raw(&ver_row, TimeoutBudget::empty()).await?,
-      Some(b"ver".to_vec())
-    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -299,9 +296,18 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       version: 5,
       updated_ts_ms: 123,
     };
-    catalog.put_schema_ver(ver, TimeoutBudget::empty()).await?;
+    catalog
+      .put_schema_ver(
+        TenantId::new(1),
+        DatabaseId::new(2),
+        ver,
+        TimeoutBudget::empty(),
+      )
+      .await?;
     assert_eq!(
-      catalog.get_schema_ver(TimeoutBudget::empty()).await?,
+      catalog
+        .get_schema_ver(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
+        .await?,
       Some(ver)
     );
 
@@ -423,16 +429,20 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       expire_ts_ms: 5_000,
       pid: 88,
       reason: CancelReason::Cancel,
+      auth: CancelAuth::WireSecret([7; MAX_CANCEL_SECRET_LEN]),
     };
     catalog
-      .put_cancel_signal(1, 2, 88, &signal, TimeoutBudget::empty())
+      .put_cancel_signal(7, 88, &signal, TimeoutBudget::empty())
       .await?;
     assert_eq!(
       catalog
-        .get_cancel_signal(1, 2, 88, TimeoutBudget::empty())
+        .get_cancel_signal(7, 88, TimeoutBudget::empty())
         .await?,
       Some(signal)
     );
+    assert!(signal.admits(88, Some(&[7; MAX_CANCEL_SECRET_LEN])));
+    assert!(!signal.admits(88, Some(&[8; MAX_CANCEL_SECRET_LEN])));
+    assert!(!signal.admits(89, Some(&[7; MAX_CANCEL_SECRET_LEN])));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -453,11 +463,7 @@ fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
     TableId::new(4),
   );
   assert!(cache.get(key).is_some());
-  let msg = CatalogInvalidation {
-    tenant_id: 0,
-    db_id: 0,
-    schema_id: 0,
-    table_id: 0,
+  let msg = CatalogInvalidation::All {
     new_epoch: u64::MAX,
   };
   assert!(msg.is_clear_all());

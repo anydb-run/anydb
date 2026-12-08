@@ -1,10 +1,6 @@
 //! Four-layer connection plan, cap resolution and local counter arithmetic.
 
-use core::hash::Hash;
-use std::collections::hash_map::Entry;
-
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
-use ihash::HashMap;
 
 use crate::{
   cache::TenantEntry,
@@ -146,39 +142,5 @@ pub(crate) fn check_cap(tenant_id: TenantId, cap: Option<u32>, used: u32) -> Res
       used,
     }),
     _ => Ok(()),
-  }
-}
-
-/// Increments one counter with an overflow check and a single hash probe.
-pub(crate) fn increment<K: Eq + Hash>(
-  map: &mut HashMap<K, u32>,
-  key: K,
-  tenant_id: TenantId,
-) -> Result<()> {
-  match map.entry(key) {
-    Entry::Occupied(mut entry) => {
-      let used = *entry.get();
-      let next = used.checked_add(1).ok_or(Error::ConnLimitExceeded {
-        tenant_id,
-        cap: u32::MAX,
-        used: u32::MAX,
-      })?;
-      *entry.get_mut() = next;
-    }
-    Entry::Vacant(entry) => {
-      entry.insert(1);
-    }
-  }
-  Ok(())
-}
-
-/// Decrements one counter and removes the key once it reaches zero.
-pub(crate) fn decrement<K: Eq + Hash>(map: &mut HashMap<K, u32>, key: K) {
-  if let Entry::Occupied(mut entry) = map.entry(key) {
-    if *entry.get() > 1 {
-      *entry.get_mut() -= 1;
-    } else {
-      entry.remove();
-    }
   }
 }

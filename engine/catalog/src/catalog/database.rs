@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Maximum number of dependent rows deleted by one bounded transaction.
+const DELETE_CHUNK: usize = 512;
+
 impl<B: KvClient> Catalog<B> {
   /// Lists every tenant descriptor persisted in `SYS_META_DB`.
   pub async fn list_tenant_li(&self, budget: TimeoutBudget) -> Result<Vec<TenantMeta>> {
@@ -31,14 +34,33 @@ impl<B: KvClient> Catalog<B> {
     Ok(db_li)
   }
 
-  /// Publishes the keyspace-global schema version fence.
-  pub async fn put_schema_ver(&self, ver: SchemaVer, budget: TimeoutBudget) -> Result<()> {
-    self.put_raw(&schema_ver_key(), &ver.encode(), budget).await
+  /// Publishes one per-database schema version fence.
+  pub async fn put_schema_ver(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ver: SchemaVer,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .put_raw(
+        &schema_ver_key(tenant_id.get(), db_id.get()),
+        &ver.encode(),
+        budget,
+      )
+      .await
   }
 
-  /// Loads the keyspace-global schema version fence.
-  pub async fn get_schema_ver(&self, budget: TimeoutBudget) -> Result<Option<SchemaVer>> {
-    let raw = self.get_raw(&schema_ver_key(), budget).await?;
+  /// Loads one per-database schema version fence.
+  pub async fn get_schema_ver(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<SchemaVer>> {
+    let raw = self
+      .get_raw(&schema_ver_key(tenant_id.get(), db_id.get()), budget)
+      .await?;
     raw.map(|raw| SchemaVer::decode(&raw)).transpose()
   }
 
@@ -109,9 +131,10 @@ impl<B: KvClient> Catalog<B> {
   /// Deletes one database descriptor plus every schema, object, reverse-OID,
   /// object-level catalog, replication slot and snapshot row that belongs to it.
   ///
-  /// Every prefix is scanned at one `start_ts` and the database row is locked
-  /// in the same transaction, so a concurrent object creation either conflicts
-  /// or is removed; the local cache is evicted after commit.
+  /// The database row is deleted first so a concurrent object creation fails
+  /// its parent check instead of leaving an orphan. The dependent rows are then
+  /// swept in bounded transactions, so a database with millions of objects
+  /// never builds one oversized mutation list or one giant snapshot read.
   pub async fn delete_database(
     &self,
     tenant_id: TenantId,
@@ -119,11 +142,12 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     reject_reserved_db(db_id)?;
-    let start_ts = self.backend.tso().await?;
     let db_row_key = db_key(tenant_id.get(), db_id.get());
-    // The schema version is keyspace-global, so dropping one database never
-    // resets it; only the diff records of this database are removed.
-    let mut mutation_li = vec![MutationEntry::delete(&db_row_key)];
+    self.delete_raw_li(&[db_row_key], budget).await?;
+    // The per-database version fence is owned by this database and must not
+    // survive it.
+    let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
+    self.delete_raw_li(&[ver_key], budget).await?;
     for begin in [
       schema_db_prefix(tenant_id.get(), db_id.get()),
       obj_db_prefix(tenant_id.get(), db_id.get()),
@@ -131,33 +155,57 @@ impl<B: KvClient> Catalog<B> {
       repl_slot_prefix(tenant_id.get(), db_id.get()),
       repl_snapshot_prefix(tenant_id.get(), db_id.get()),
     ] {
-      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-      for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
-        mutation_li.push(MutationEntry::delete(&key));
-      }
+      self.delete_prefix_chunked(begin, budget).await?;
     }
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
       let begin = meta_object_db_prefix(table_id, tenant_id.get(), db_id.get());
-      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-      for (key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
-        mutation_li.push(MutationEntry::delete(&key));
+      self.delete_prefix_chunked(begin, budget).await?;
+    }
+    loop {
+      let diff_begin = schema_diff_prefix();
+      let diff_end = strinc(&diff_begin).ok_or(Error::CorruptKey)?;
+      let pair_li = self.scan_raw(diff_begin, diff_end, budget).await?;
+      let mut key_li = Vec::new();
+      for (key, raw) in pair_li {
+        let diff = SchemaDiff::decode(&raw)?;
+        if diff.tenant_id == tenant_id && diff.db_id == db_id {
+          key_li.push(key);
+          if key_li.len() == DELETE_CHUNK {
+            break;
+          }
+        }
+      }
+      if key_li.is_empty() {
+        break;
+      }
+      self.delete_raw_li(&key_li, budget).await?;
+      if key_li.len() < DELETE_CHUNK {
+        break;
       }
     }
-    let diff_begin = schema_diff_prefix();
-    let diff_end = strinc(&diff_begin).ok_or(Error::CorruptKey)?;
-    for (key, raw) in self
-      .scan_at(&diff_begin, &diff_end, start_ts, budget)
-      .await?
-    {
-      let diff = SchemaDiff::decode(&raw)?;
-      if diff.tenant_id == tenant_id && diff.db_id == db_id {
-        mutation_li.push(MutationEntry::delete(&key));
-      }
-    }
-    self
-      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-      .await?;
     self.cache.remove_db(tenant_id.get(), db_id.get());
+    Ok(())
+  }
+
+  /// Deletes every row below `begin` in bounded transactions.
+  async fn delete_prefix_chunked(&self, begin: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    loop {
+      let pair_li = self.scan_raw(begin.clone(), end.clone(), budget).await?;
+      let key_li: Vec<Vec<u8>> = pair_li
+        .into_iter()
+        .take(DELETE_CHUNK)
+        .map(|(key, _)| key)
+        .collect();
+      let cnt = key_li.len();
+      if cnt == 0 {
+        break;
+      }
+      self.delete_raw_li(&key_li, budget).await?;
+      if cnt < DELETE_CHUNK {
+        break;
+      }
+    }
     Ok(())
   }
 

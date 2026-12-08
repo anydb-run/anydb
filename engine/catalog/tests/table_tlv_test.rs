@@ -4,9 +4,9 @@ use anydb_base::{
   ColId, DatabaseId, IndexId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, IndexConfig, IndexKind, IndexMeta, IndexState, MariaDbTableExt,
-  OBJ_HEADER_LEN, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result, TableExt,
-  TableExtList, TableMeta,
+  ColumnMeta, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
+  OBJ_HEADER_LEN, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, Result, SchemaState,
+  TableExt, TableExtList, TableMeta,
 };
 
 /// The one canonical body layout byte.
@@ -29,8 +29,10 @@ fn table_meta() -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 4,
+    identity_col: Some(ColId::new(1)),
     column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -152,7 +154,7 @@ fn known_record_with_a_trailing_byte_is_rejected() -> TestResult {
 #[test]
 fn column_lifecycle_index_family_and_partition_scheme_round_trip() -> TestResult {
   let mut meta = table_meta();
-  meta.column_li[0].state = IndexState::WriteReorg;
+  meta.column_li[0].state = SchemaState::WriteReorg;
   meta.index_li.push(
     IndexMeta::new(
       IndexId::new(5),
@@ -160,15 +162,33 @@ fn column_lifecycle_index_family_and_partition_scheme_round_trip() -> TestResult
       FIRST_USER_OID + 1,
       vec![ColId::new(1)],
     )
-    .with_kind(IndexKind::Hnsw, IndexConfig::new(vec![1, 2, 3])),
+    .with_kind(IndexKind::Hnsw { raw: vec![1, 2, 3] }),
   );
+  meta.index_li.push(
+    IndexMeta::new(
+      IndexId::new(6),
+      "idx_tags",
+      FIRST_USER_OID + 2,
+      vec![ColId::new(1)],
+    )
+    .with_kind(IndexKind::Gin { raw: vec![7, 8] }),
+  );
+  let mut foreign = ForeignKeyMeta::new("orders_customer_fk", SchemaId::new(3), TableId::new(21));
+  foreign.col_li = vec![ColId::new(1)];
+  foreign.ref_col_li = vec![ColId::new(1)];
+  meta.foreign_key_li.push(foreign);
   let part = PartitionMeta::new(2, 16, vec![ColId::new(1)], vec![4, 5], 7);
   let ext_li = TableExtList::new(vec![TableExt::Partition(part.clone())]);
   let raw = meta.encode_with_ext(21, &ext_li)?;
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&raw)?;
-  assert_eq!(decoded.column_li[0].state, IndexState::WriteReorg);
-  assert_eq!(decoded.index_li[0].kind, IndexKind::Hnsw);
-  assert_eq!(decoded.index_li[0].config, IndexConfig::new(vec![1, 2, 3]));
+  assert_eq!(decoded.column_li[0].state, SchemaState::WriteReorg);
+  assert_eq!(
+    decoded.index_li[0].kind,
+    IndexKind::Hnsw { raw: vec![1, 2, 3] }
+  );
+  assert_eq!(decoded.index_li[1].kind, IndexKind::Gin { raw: vec![7, 8] });
+  assert_eq!(decoded.foreign_key_li.len(), 1);
+  assert_eq!(decoded.foreign_key_li[0].ref_table_id, TableId::new(21));
   assert_eq!(decoded_ext.partition(), Some(&part));
   Ok(())
 }

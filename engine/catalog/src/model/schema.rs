@@ -54,18 +54,6 @@ pub enum SchemaDiffKind {
   Drop = 2,
 }
 
-impl SchemaDiffKind {
-  /// Decodes a raw discriminant.
-  pub const fn from_u8(raw: u8) -> Option<Self> {
-    match raw {
-      0 => Some(Self::Create),
-      1 => Some(Self::Alter),
-      2 => Some(Self::Drop),
-      _ => None,
-    }
-  }
-}
-
 /// One incremental schema diff record.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchemaDiff {
@@ -111,7 +99,7 @@ impl SchemaDiff {
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let mut r = wire::Reader::new(raw);
     let version = r.u64()?;
-    let kind = SchemaDiffKind::from_u8(r.u8()?).ok_or(Error::CorruptValue)?;
+    let kind = SchemaDiffKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
     let tenant_id = TenantId::new(r.u64()?);
     let db_id = DatabaseId::new(r.u64()?);
     let schema_id = SchemaId::new(r.u64()?);
