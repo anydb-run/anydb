@@ -369,6 +369,15 @@ impl EmbedSqlSession {
   /// Drains the billing slice accumulated since the previous call and reports
   /// every non-zero delta through the worker sink.
   pub fn take_usage(&mut self, node_id: u64) -> UsageSlice {
+    self.take_usage_window(node_id, true)
+  }
+
+  /// Drains one billing slice, optionally reusing the cached window start.
+  ///
+  /// The hot statement path defers the wall-clock read until the flush interval
+  /// elapses; the billing window is bucketed by the hour, so a start value at
+  /// most one interval stale lands in the same bucket and keeps every slice.
+  fn take_usage_window(&mut self, node_id: u64, advance_window: bool) -> UsageSlice {
     let delta = self.usage.commit(self.auth.tenant_id, self.auth.db_id);
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
@@ -388,7 +397,9 @@ impl EmbedSqlSession {
     {
       let _ = sink.record_slice(slice);
     }
-    self.window_start_ms = util::unix_now_ms();
+    if advance_window {
+      self.window_start_ms = util::unix_now_ms();
+    }
     self.metric.record_usage_flush();
     slice
   }
@@ -569,10 +580,13 @@ impl EmbedSqlSession {
       return;
     }
     let now = Instant::now();
-    if now.duration_since(self.last_usage_flush) < USAGE_FLUSH_INTERVAL {
-      return;
+    let advance_window = now.duration_since(self.last_usage_flush) >= USAGE_FLUSH_INTERVAL;
+    if advance_window {
+      self.last_usage_flush = now;
     }
-    self.last_usage_flush = now;
-    let _ = self.take_usage(u64::from(self.engine.node_id));
+    // Hand the statement delta to the Infra ring on every statement so the
+    // exported flush counter and billing never lag; only the wall-clock window
+    // refresh is throttled.
+    let _ = self.take_usage_window(u64::from(self.engine.node_id), advance_window);
   }
 }

@@ -122,11 +122,12 @@ const PREPARED_CAP: usize = 1_024;
 const PORTAL_CAP: usize = 1_024;
 /// Hard cap on the buffered `COPY FROM STDIN` payload before decoding.
 const COPY_IN_BUF_CAP: usize = 256 * 1_024 * 1_024;
-/// Minimum interval between per-session usage flushes.
+/// Minimum interval between per-session billing window refreshes.
 ///
-/// A statement that finishes inside the interval leaves its delta in the
-/// accumulator, so a burst of short statements pays one sink send instead of
-/// one per statement. The session flushes the remainder when it closes.
+/// Every statement still hands its delta to the Infra ring, but the wall-clock
+/// read that stamps the billing window is throttled, so a burst of short
+/// statements pays the syscall once per interval instead of once per
+/// statement.
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_millis(DEFAULT_USAGE_FLUSH_MS);
 
 /// Builds and boxes one lazily created future outside the caller's async frame.

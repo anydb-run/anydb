@@ -2,7 +2,7 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
-use anydb_parser::{AstArena, ExprAstId, Node, NodeList};
+use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -271,7 +271,7 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let left = self.bind_expr(arena, expr)?;
     let array = match arena.expr(array) {
-      anydb_parser::Expr::Subquery { query, .. } => self.bind_array_subquery(arena, *query)?,
+      Expr::Subquery { query, .. } => self.bind_array_subquery(arena, *query)?,
       _ => self.bind_expr(arena, array)?,
     };
     let left_ty = self.ty_of(left).sql_type;
