@@ -92,7 +92,6 @@ pub(super) fn make_leaf_fn(
     .then_some(ctx.catalog)
     .flatten()
     .cloned();
-  let sys_ctx = has_view_or_sys_scan.then(|| ctx.sys_context(now_sec()));
   let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {
     let dir_borrow = dir.borrow();
     let collected: Vec<ViewEntry> = dir_borrow
@@ -542,10 +541,6 @@ pub(super) fn make_leaf_fn(
       PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
         scan_id: id,
         scan,
-        catalog_opt: catalog_opt.as_ref(),
-        view_li: &view_li,
-        auth: &auth,
-        sys_ctx: sys_ctx.as_ref(),
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
         sys_host: sys_host.clone(),
@@ -731,13 +726,7 @@ pub(super) fn make_leaf_fn(
             plan_rc: &sub_rc,
             table_map: &table_map,
             txn: Rc::clone(&txn),
-            catalog_opt: catalog_opt.as_ref(),
-            view_li: &view_li,
-            auth: &auth,
-            sys_ctx: sys_ctx.as_ref(),
             param_owned: &param_owned,
-            sys_host: sys_host.clone(),
-            now_micro: stmt_now_micro,
           });
           let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(sub_rc, sub_leaf)
             .with_param_li(param_owned.clone());

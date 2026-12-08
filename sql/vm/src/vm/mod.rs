@@ -5,8 +5,12 @@ use anydb_sql_dialect::{PgDialect, SqlDialect};
 use hio::sync::AbortToken;
 
 use crate::{
-  Error, Result, diagnostic::Diagnostic, expr::EvalPolicy, host::RoutineHostSpi, scope::VarScope,
-  stmt::RoutineBlock,
+  Error, Result,
+  diagnostic::Diagnostic,
+  expr::EvalPolicy,
+  host::RoutineHostSpi,
+  scope::VarScope,
+  stmt::{RoutineBlock, TriggerImage},
 };
 
 mod eval;
@@ -49,6 +53,10 @@ pub enum RoutineOutput {
   Record(Vec<OwnedDatum>),
   /// A set of rows produced by `RETURN NEXT` or `RETURN QUERY`.
   Set(Vec<Vec<OwnedDatum>>),
+  /// A trigger returned the rewritten `NEW` row.
+  TriggerNew,
+  /// A trigger returned the unchanged `OLD` row.
+  TriggerOld,
 }
 
 /// Interpreter for the shared procedural control-flow model.
@@ -59,6 +67,7 @@ pub struct RoutineVm<H: RoutineHostSpi, D: SqlDialect> {
   diag_stack: Vec<Diagnostic>,
   output_row_li: Vec<Vec<OwnedDatum>>,
   return_record: Option<Vec<OwnedDatum>>,
+  trigger_image: Option<TriggerImage>,
   found: bool,
   row_count: u64,
   policy: EvalPolicy,
@@ -89,6 +98,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       diag_stack: Vec::new(),
       output_row_li: Vec::new(),
       return_record: None,
+      trigger_image: None,
       found: false,
       row_count: 0,
       policy: EvalPolicy::for_dialect::<D>(),
@@ -185,6 +195,12 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
 
   /// Takes the accumulated routine output.
   pub fn take_output(&mut self) -> RoutineOutput {
+    if let Some(image) = self.trigger_image.take() {
+      return match image {
+        TriggerImage::New => RoutineOutput::TriggerNew,
+        TriggerImage::Old => RoutineOutput::TriggerOld,
+      };
+    }
     if let Some(record) = self.return_record.take() {
       return RoutineOutput::Record(record);
     }
@@ -225,6 +241,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     self.diag_stack.clear();
     self.output_row_li.clear();
     self.return_record = None;
+    self.trigger_image = None;
     self.found = false;
     self.row_count = 0;
     match first_err {
@@ -239,6 +256,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     self.diag_stack.clear();
     self.output_row_li.clear();
     self.return_record = None;
+    self.trigger_image = None;
     self.found = false;
     self.row_count = 0;
     let mut frame_li = Vec::new();
@@ -276,6 +294,12 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
 
   /// Combines a `RETURN` value with accumulated `RETURN NEXT` or record output.
   fn finish_output(&mut self, value: Option<OwnedDatum>) -> RoutineOutput {
+    if let Some(image) = self.trigger_image.take() {
+      return match image {
+        TriggerImage::New => RoutineOutput::TriggerNew,
+        TriggerImage::Old => RoutineOutput::TriggerOld,
+      };
+    }
     if let Some(record) = self.return_record.take() {
       return RoutineOutput::Record(record);
     }

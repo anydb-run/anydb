@@ -1,3 +1,26 @@
+/// Encodes a row range of one columnar chunk without transposing it.
+pub fn encode_chunk_range(
+  col_ty: &[SqlType],
+  chunk: &DataChunk,
+  start: usize,
+  end: usize,
+) -> Result<Vec<u8>> {
+  let col_cnt =
+    u32::try_from(col_ty.len()).map_err(|_| Error::CorruptSpill("row column count overflow"))?;
+  let row_cnt =
+    u32::try_from(end.saturating_sub(start)).map_err(|_| Error::CorruptSpill("row count overflow"))?;
+  let mut out = Vec::with_capacity(row_cnt.saturating_mul(32) as usize);
+  out.extend_from_slice(&col_cnt.to_le_bytes());
+  out.extend_from_slice(&row_cnt.to_le_bytes());
+  for row in start..end {
+    for col in 0..col_ty.len() {
+      let value = chunk.value(row, col).ok_or(Error::RowWidth)?;
+      encode_value(value, &mut out);
+    }
+  }
+  Ok(out)
+}
+
 pub fn encode_row_li(col_ty: &[SqlType], row_li: &[DataRow]) -> Result<Vec<u8>> {
   let col_cnt =
     u32::try_from(col_ty.len()).map_err(|_| Error::CorruptSpill("row column count overflow"))?;

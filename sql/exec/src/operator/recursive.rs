@@ -358,11 +358,3 @@ impl ExecutorMeta for PkLookupJoinExec {
   }
 }
 
-impl ExecutorMeta for Box<PkLookupJoinExec> {
-  fn name(&self) -> &'static str {
-    (**self).name()
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    (**self).out_ty()
-  }
-}

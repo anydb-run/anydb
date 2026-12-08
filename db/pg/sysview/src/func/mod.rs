@@ -508,8 +508,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         }
         let shared = lower == "pg_advisory_unlock_shared";
         let key = self.advisory_key(&lower, arg_li)?;
-        if !shared && self.advisory_remote().is_some() {
-          let op = AdvisoryOp::Unlock { key };
+        if self.advisory_remote().is_some() {
+          let op = AdvisoryOp::Unlock { key, shared };
           return match self.advisory_remote_reply(op) {
             Some(AdvisoryReply::Unlocked(released)) => Ok(OwnedDatum::Bool(released)),
             _ => self

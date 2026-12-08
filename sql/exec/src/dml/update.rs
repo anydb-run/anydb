@@ -130,7 +130,7 @@ impl UpdateCfg {
 /// `UPDATE` executor.
 pub struct UpdateExec {
   out_ty: Vec<SqlType>,
-  store: Box<TableStore>,
+  store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   input: Box<PhysExec>,
   cfg: Box<UpdateCfg>,
@@ -160,7 +160,7 @@ impl UpdateExec {
     let probe_li = compile_probe_li(&store, &store.full_projection())?;
     Ok(Self {
       out_ty: cfg.out_ty.clone(),
-      store: Box::new(store),
+      store: Rc::new(store),
       txn,
       input,
       cfg: Box::new(cfg),
@@ -209,11 +209,23 @@ impl UpdateExec {
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
+    let store = Rc::clone(&self.store);
+    let mut host = DmlHost::new(store.as_ref());
+    self.next_chunk_with_host(ctx, &mut host).await
+  }
+
+  /// Pulls the next batch through an explicit host implementation.
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+    host: &mut H,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
     self.done = true;
     ensure_writable(&self.store)?;
+    host.before_stmt(DmlEvent::Update).await?;
     let full = self.store.full_projection();
     // Snapshot the source rows before mutating so `UPDATE t SET pk = pk + 1`
     // cannot revisit rows it already rewrote.
@@ -269,17 +281,108 @@ impl UpdateExec {
           *dst = value.clone();
         }
       }
-      DmlHost::new(&self.store).validate_row(&full, &check_row)?;
+      if matches!(
+        host.before_row(DmlEvent::Update, &mut check_row).await?,
+        BeforeOutcome::Skip
+      ) {
+        continue;
+      }
+      host
+        .compute_generated_col_li(DmlEvent::Update, &mut check_row)
+        .await?;
+      if !host
+        .validate_check_constraint_li(DmlEvent::Update, &check_row)
+        .await?
+      {
+        return Err(Error::Invalid("check constraint violated"));
+      }
+      host.validate_row(&full, &check_row)?;
       if let Some(check) = &self.check
         && !check.matches_in(&check_row, ctx)?
       {
         return Err(Error::PolicyViolation);
       }
-      let updated = {
+      // A `BEFORE` rewrite or generated column must reach the assignment row.
+      for (col, value) in self.cfg.projection.iter().zip(new_row.iter_mut()) {
+        if let Some(position) = full.iter().position(|item| item == col)
+          && let Some(source) = check_row.get(position)
+        {
+          *value = source.clone();
+        }
+      }
+      let target_store = host.route_partition(DmlEvent::Update, &check_row)?;
+      let default_store: &TableStore = &self.store;
+      let store = target_store.as_ref().unwrap_or(default_store);
+      let crossing = target_store
+        .as_ref()
+        .is_some_and(|target| target.meta().phys_table_id != self.store.meta().phys_table_id);
+      host
+        .validate_fk(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .await?;
+      let updated = if crossing {
+        // A partition change is a delete from the old child followed by an
+        // insert into the new one. Replacing through the new store would leave
+        // the old partition row behind.
+        let new_handle = handle_of_row(
+          store,
+          &self.cfg.projection,
+          &new_row,
+          &self.cfg.pk_col_li,
+        )?;
+        let target_full = store.full_projection();
+        let value_li =
+          moved_value_li(&fresh, &self.cfg.projection, &new_row, &target_full);
+        let probe_row: Vec<OwnedDatum> = value_li
+          .iter()
+          .map(|(_, value)| value.clone())
+          .collect();
+        let target_probe_li = compile_probe_li(store, &target_full)?;
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        if fresh_row(store, &mut txn, &new_handle, &target_full, ctx)
+          .await?
+          .is_some()
+        {
+          return Err(Error::DuplicateKey);
+        }
+        // The destination partition maintains its own unique indexes, so the
+        // moved row must not collide with an existing secondary key there.
+        if unique_conflict(
+          store,
+          &mut txn,
+          ConflictProbe {
+            probe_li: &target_probe_li,
+            own_handle: Some(&new_handle),
+            row: (&probe_row, &target_full),
+            locked: false,
+          },
+          ctx,
+        )
+        .await?
+        .is_some()
+        {
+          return Err(Error::DuplicateKey);
+        }
+        let deleted = ctx
+          .race(
+            self
+              .store
+              .delete_with_old(&mut txn, &old_handle, Some(&fresh.raw)),
+          )
+          .await?
+          .map_err(Error::Store)?;
+        if !deleted {
+          false
+        } else {
+          store
+            .insert(&mut txn, &new_handle, &value_li)
+            .map_err(Error::Store)?;
+          true
+        }
+      } else {
         let mut txn = ctx.race(self.txn.lock()).await?;
         replace_row(
           &ReplaceSpec {
-            store: &self.store,
+            store,
             projection: &self.cfg.projection,
             pk_col_li: &self.cfg.pk_col_li,
             probe_li: &self.probe_li,
@@ -295,7 +398,15 @@ impl UpdateExec {
       if !updated {
         continue;
       }
+      // The storage write succeeded, so index maintenance now observes a
+      // durable row instead of a rejected proposal.
+      host
+        .maintain_custom_index(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .await?;
       self.affected_cnt = self.affected_cnt.saturating_add(1);
+      host
+        .after_row(DmlEvent::Update, Some(&fresh.row), &check_row)
+        .await?;
       push_returning_row(
         &mut out,
         self.returning.as_deref(),
@@ -305,6 +416,7 @@ impl UpdateExec {
         ctx,
       )?;
     }
+    host.after_stmt(DmlEvent::Update).await?;
     self.finish(out)
   }
 
@@ -353,7 +465,7 @@ impl DeleteCfg {
 /// `DELETE` executor.
 pub struct DeleteExec {
   out_ty: Vec<SqlType>,
-  store: Box<TableStore>,
+  store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   input: Box<PhysExec>,
   cfg: Box<DeleteCfg>,
@@ -375,7 +487,7 @@ impl DeleteExec {
   ) -> Self {
     Self {
       out_ty: cfg.out_ty.clone(),
-      store: Box::new(store),
+      store: Rc::new(store),
       txn,
       input,
       cfg: Box::new(cfg),
@@ -408,11 +520,23 @@ impl DeleteExec {
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
+    let store = Rc::clone(&self.store);
+    let mut host = DmlHost::new(store.as_ref());
+    self.next_chunk_with_host(ctx, &mut host).await
+  }
+
+  /// Pulls the next batch through an explicit host implementation.
+  pub async fn next_chunk_with_host<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+    host: &mut H,
+  ) -> Result<Option<DataChunk>> {
     if self.done {
       return Ok(None);
     }
     self.done = true;
     ensure_writable(&self.store)?;
+    host.before_stmt(DmlEvent::Delete).await?;
     let full = self.store.full_projection();
     let mut row_li = collect_all_async(&mut self.input, ctx).await?;
     if let Some(limit) = self.row_limit {
@@ -440,21 +564,46 @@ impl DeleteExec {
       {
         continue;
       }
+      let mut old_full = fresh.row.clone();
+      if matches!(
+        host.before_row(DmlEvent::Delete, &mut old_full).await?,
+        BeforeOutcome::Skip
+      ) {
+        continue;
+      }
+      host
+        .compute_generated_col_li(DmlEvent::Delete, &mut old_full)
+        .await?;
+      if !host
+        .validate_check_constraint_li(DmlEvent::Delete, &old_full)
+        .await?
+      {
+        return Err(Error::Invalid("check constraint violated"));
+      }
+      let target_store = host.route_partition(DmlEvent::Delete, &old_full)?;
+      let default_store: &TableStore = &self.store;
+      let store = target_store.as_ref().unwrap_or(default_store);
+      host
+        .validate_fk(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .await?;
       let deleted = {
         let mut txn = ctx.race(self.txn.lock()).await?;
         ctx
-          .race(
-            self
-              .store
-              .delete_with_old(&mut txn, &handle, Some(&fresh.raw)),
-          )
+          .race(store.delete_with_old(&mut txn, &handle, Some(&fresh.raw)))
           .await?
           .map_err(Error::Store)?
       };
       if !deleted {
         continue;
       }
+      // Index maintenance observes a durable deletion only.
+      host
+        .maintain_custom_index(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .await?;
       self.affected_cnt = self.affected_cnt.saturating_add(1);
+      host
+        .after_row(DmlEvent::Delete, Some(&fresh.row), &old_full)
+        .await?;
       let new_row = vec![OwnedDatum::Null; old_proj.len()];
       push_returning_row(
         &mut out,
@@ -465,6 +614,7 @@ impl DeleteExec {
         ctx,
       )?;
     }
+    host.after_stmt(DmlEvent::Delete).await?;
     if out.is_empty() {
       return Ok(None);
     }
@@ -572,7 +722,7 @@ struct MergeRow<'a> {
 /// PG 19 `MERGE` executor.
 pub struct MergeExec {
   out_ty: Vec<SqlType>,
-  store: Box<TableStore>,
+  store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   target: Box<PhysExec>,
   source: Box<PhysExec>,

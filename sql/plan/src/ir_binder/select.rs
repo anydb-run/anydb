@@ -138,6 +138,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     };
     if !seq_call_li.is_empty() {
       let width = scope.width();
+      let meta_li = self.sequence_meta_li(&seq_call_li);
       let carrier = self.plan.push_node(PlanNode::Lateral {
         input: plan,
         depth: 0,
@@ -147,6 +148,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         SequencePlan {
           input: plan,
           call_li: seq_call_li.clone(),
+          meta_li,
         },
       );
       plan = carrier;

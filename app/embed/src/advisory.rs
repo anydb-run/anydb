@@ -5,10 +5,9 @@
 //! against the catalog lease store so two stateless compute nodes exclude each
 //! other through TiKV instead of per-core memory.
 //!
-//! A lease is owned by one `(node, session)` pair. Session-level and
-//! transaction-level acquisitions share the same lease but keep independent
-//! counts, so `pg_advisory_unlock_all` drops only the session locks while
-//! `COMMIT` drops only the transaction locks.
+//! One catalog row backs each key. The coordinator records which local sessions
+//! share or exclusively hold that row, so a single core admits many shared
+//! sessions while still excluding every other node through the lease store.
 
 use core::cell::RefCell;
 use std::{
@@ -17,10 +16,7 @@ use std::{
 };
 
 use anydb_base::{DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget};
-use anydb_catalog::{
-  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error as CatalogError,
-  Result as CatalogResult,
-};
+use anydb_catalog::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Result as CatalogResult};
 use anydb_kv::KvBackend;
 use anydb_sysview::{
   AdvisoryCall, AdvisoryFuture, AdvisoryKey, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
@@ -36,13 +32,106 @@ pub(crate) const ADVISORY_LOCK_TTL_MS: u64 = 60_000;
 const ADVISORY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// `(tenant, database, key space, lock)` identity of one advisory lease.
-type HeldKey = (u64, u64, AdvisoryKind, u64);
-/// One held lease and its owner session, used by the renewal sweep.
-type RenewScope = (u64, u64, AdvisoryKind, u64, u64);
+type LeaseKey = (u64, u64, AdvisoryKind, u64);
 /// Held-lease table of one core.
-type HeldMap = HashMap<HeldKey, HeldLock>;
-/// One held lease and its acquisition counts.
-type HeldEntry = (HeldKey, HeldLock);
+type HeldMap = HashMap<LeaseKey, LeaseState>;
+/// One lease identity and the catalog owner that must release it.
+type PendingRelease = (LeaseKey, LeaseOwnerId);
+
+/// Local holders of one cluster advisory lease.
+#[derive(Debug, Default)]
+struct LeaseState {
+  /// Catalog owner while this core holds the cluster lease.
+  lease_owner: Option<LeaseOwnerId>,
+  /// Exclusive holder `(session, session_cnt, xact_cnt)`.
+  excl: Option<(u64, u32, u32)>,
+  /// Shared holders keyed by session, each `(session_cnt, xact_cnt)`.
+  shared_map: HashMap<u64, (u32, u32)>,
+}
+
+impl LeaseState {
+  /// Whether no local session still holds the lease.
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.excl.is_none() && self.shared_map.is_empty()
+  }
+
+  /// Whether `session` still holds either acquisition class.
+  #[inline]
+  fn holds(&self, session: u64) -> bool {
+    self.excl.is_some_and(|(owner, ..)| owner == session) || self.shared_map.contains_key(&session)
+  }
+
+  /// Whether a request of `session` conflicts with another local holder.
+  ///
+  /// An exclusive request still conflicts while another session holds a shared
+  /// acquisition; a shared request only conflicts with another session's
+  /// exclusive acquisition.
+  fn compatible(&self, session: u64, shared: bool) -> bool {
+    if self.excl.is_some_and(|(owner, ..)| owner != session) {
+      return false;
+    }
+    shared || !self.shared_map.keys().any(|other| *other != session)
+  }
+
+  /// Records one acquisition count of `session`.
+  fn record(&mut self, session: u64, shared: bool, xact: bool) {
+    if shared {
+      let counts = self.shared_map.entry(session).or_default();
+      if xact {
+        counts.1 = counts.1.saturating_add(1);
+      } else {
+        counts.0 = counts.0.saturating_add(1);
+      }
+      return;
+    }
+    match &mut self.excl {
+      Some((owner, session_cnt, xact_cnt)) if *owner == session => {
+        if xact {
+          *xact_cnt = xact_cnt.saturating_add(1);
+        } else {
+          *session_cnt = session_cnt.saturating_add(1);
+        }
+      }
+      slot => {
+        *slot = Some((session, u32::from(!xact), u32::from(xact)));
+      }
+    }
+  }
+
+  /// Clears one session's acquisition counts of the selected scope.
+  fn clear(&mut self, session: u64, scope: ReleaseScope) {
+    if let Some((owner, session_cnt, xact_cnt)) = &mut self.excl
+      && *owner == session
+    {
+      match scope {
+        ReleaseScope::Session => *session_cnt = 0,
+        ReleaseScope::Xact => *xact_cnt = 0,
+        ReleaseScope::All => {
+          *session_cnt = 0;
+          *xact_cnt = 0;
+        }
+      }
+      if *session_cnt == 0 && *xact_cnt == 0 {
+        self.excl = None;
+      }
+    }
+    if let Some(counts) = self.shared_map.get_mut(&session) {
+      match scope {
+        ReleaseScope::Session => counts.0 = 0,
+        ReleaseScope::Xact => counts.1 = 0,
+        ReleaseScope::All => {
+          counts.0 = 0;
+          counts.1 = 0;
+        }
+      }
+      if counts.0 == 0 && counts.1 == 0 {
+        self.shared_map.remove(&session);
+      }
+    }
+  }
+}
+
 /// Session and namespace of one advisory request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LockScope {
@@ -62,6 +151,8 @@ struct AcquireArgs<'a> {
   xact: bool,
   /// Whether to wait for a conflicting owner instead of returning `Denied`.
   blocking: bool,
+  /// Whether the acquisition is shared.
+  shared: bool,
   /// Statement budget of the caller.
   budget: TimeoutBudget,
   /// Cancel token that interrupts a blocking wait.
@@ -83,41 +174,26 @@ struct RemoteScope {
   cancel: Option<AbortToken>,
 }
 
-/// Acquisition counts of one advisory-lock lease held by one session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct HeldLock {
-  /// Session owning the lease.
-  session: u64,
-  /// Session-level acquisition count.
-  session_cnt: u32,
-  /// Transaction-level acquisition count.
-  xact_cnt: u32,
-}
-
-impl HeldLock {
-  /// Whether any acquisition remains.
-  #[inline]
-  fn is_empty(self) -> bool {
-    self.session_cnt == 0 && self.xact_cnt == 0
-  }
-}
-
 /// Per-core coordinator of cluster advisory-lock leases.
 pub struct AdvisoryCoordinator {
   catalog: Rc<Catalog<KvBackend>>,
-  node_id: u32,
+  /// Process-unique owner prefix of this coordinator.
+  owner_nonce: [u8; 8],
   held_map: RefCell<HeldMap>,
   /// Leases staged synchronously by a dropping session, flushed before the
   /// next catalog operation so a reconnecting client never observes them.
-  pending_release_li: RefCell<Vec<HeldEntry>>,
+  pending_release_li: RefCell<Vec<PendingRelease>>,
 }
 
 impl AdvisoryCoordinator {
   /// Builds one coordinator over the core catalog and node identity.
-  pub fn new(catalog: Rc<Catalog<KvBackend>>, node_id: u32) -> Self {
+  pub fn new(catalog: Rc<Catalog<KvBackend>>, _node_id: u32) -> Self {
+    let nonce = LeaseOwnerId::generate().get();
+    let mut owner_nonce = [0_u8; 8];
+    owner_nonce.copy_from_slice(&nonce[..8]);
     Self {
       catalog,
-      node_id,
+      owner_nonce,
       held_map: RefCell::new(HashMap::default()),
       pending_release_li: RefCell::new(Vec::new()),
     }
@@ -125,22 +201,23 @@ impl AdvisoryCoordinator {
 
   /// Stages every lease of one dropping session for the next catalog flush.
   pub fn stage_release_all(&self, tenant: TenantId, db: DatabaseId, session: u64) {
-    let key_li: Vec<HeldKey> = {
-      let held_map = self.held_map.borrow();
-      held_map
-        .iter()
-        .filter(|((tenant_id, db_id, ..), entry)| {
-          entry.session == session && *tenant_id == tenant.get() && *db_id == db.get()
-        })
-        .map(|(key, _)| *key)
-        .collect()
-    };
     let mut held_map = self.held_map.borrow_mut();
     let mut pending = self.pending_release_li.borrow_mut();
-    for key in key_li {
-      if let Some(entry) = held_map.remove(&key) {
-        pending.push((key, entry));
+    let mut remove_li = Vec::new();
+    for (lease_key, state) in held_map.iter_mut() {
+      if lease_key.0 != tenant.get() || lease_key.1 != db.get() || !state.holds(session) {
+        continue;
       }
+      state.clear(session, ReleaseScope::All);
+      if state.is_empty() {
+        if let Some(owner) = state.lease_owner {
+          pending.push((*lease_key, owner));
+        }
+        remove_li.push(*lease_key);
+      }
+    }
+    for lease_key in remove_li {
+      held_map.remove(&lease_key);
     }
   }
 
@@ -150,15 +227,15 @@ impl AdvisoryCoordinator {
   ///
   /// Returns the first catalog lease-store failure.
   pub async fn flush_pending_release(&self, budget: TimeoutBudget) -> CatalogResult<()> {
-    let pending_li: Vec<HeldEntry> = self.pending_release_li.borrow_mut().drain(..).collect();
-    for ((tenant, db, kind, lock_id), entry) in pending_li {
+    let pending_li: Vec<PendingRelease> = self.pending_release_li.borrow_mut().drain(..).collect();
+    for ((tenant, db, kind, lock_id), owner) in pending_li {
       self
         .catalog
         .release_advisory_lock(
           tenant,
           db,
           AdvisoryLockId::new(kind, lock_id),
-          self.owner(entry.session),
+          owner,
           budget,
         )
         .await?;
@@ -166,14 +243,51 @@ impl AdvisoryCoordinator {
     Ok(())
   }
 
-  /// Owner nonce of one `(node, session)` pair.
+  /// Releases any pending release staged for `lease_key` before re-acquiring.
   ///
-  /// The node identity occupies the high half so two nodes never derive the
-  /// same owner for the same numeric session id.
-  fn owner(&self, session: u64) -> LeaseOwnerId {
+  /// The catalog owner of one key is stable for this coordinator, so a stale
+  /// staged release would delete the lease this task is about to recreate.
+  /// Draining it first pins the ordering: release completes, then acquire runs.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first catalog lease-store failure.
+  async fn flush_pending_key(&self, lease_key: LeaseKey) -> CatalogResult<()> {
+    let pending_li: Vec<PendingRelease> = {
+      let mut pending = self.pending_release_li.borrow_mut();
+      let mut matched = Vec::new();
+      pending.retain(|entry| {
+        let same = entry.0 == lease_key;
+        if same {
+          matched.push(*entry);
+        }
+        !same
+      });
+      matched
+    };
+    for ((tenant, db, kind, lock_id), owner) in pending_li {
+      self
+        .catalog
+        .release_advisory_lock(
+          tenant,
+          db,
+          AdvisoryLockId::new(kind, lock_id),
+          owner,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+    }
+    Ok(())
+  }
+
+  /// Stable catalog owner of one key on this coordinator.
+  ///
+  /// The process-unique prefix keeps two cores on one node from deriving the
+  /// same owner, while the key half keeps distinct keys apart.
+  fn owner(&self, lock_id: u64) -> LeaseOwnerId {
     let mut raw = [0_u8; 16];
-    raw[..4].copy_from_slice(&self.node_id.to_be_bytes());
-    raw[4..12].copy_from_slice(&session.to_be_bytes());
+    raw[..8].copy_from_slice(&self.owner_nonce);
+    raw[8..].copy_from_slice(&lock_id.to_be_bytes());
     LeaseOwnerId::new(raw)
   }
 
@@ -191,14 +305,16 @@ impl AdvisoryCoordinator {
       key,
       xact,
       blocking,
+      shared,
       budget,
       cancel,
     } = args;
     self.flush_pending_release(TimeoutBudget::empty()).await?;
     let (kind, lock_id) = lock_id_of(key);
-    let held_key = (scope.tenant.get(), scope.db.get(), kind, lock_id);
+    let lease_key = (scope.tenant.get(), scope.db.get(), kind, lock_id);
+    let owner_id = self.owner(lock_id);
     let template = AdvisoryLock {
-      owner_id: self.owner(scope.session),
+      owner_id,
       expire_ts_ms: 0,
       kind,
       lock_id,
@@ -209,37 +325,60 @@ impl AdvisoryCoordinator {
       if budget.expired_kind(Instant::now()).is_some() {
         return Ok(AcquireOutcome::Denied);
       }
-      if self
-        .catalog
-        .acquire_advisory_lock(
-          scope.tenant.get(),
-          scope.db.get(),
-          template,
-          ADVISORY_LOCK_TTL_MS,
-          budget,
-        )
-        .await?
-        .is_some()
-      {
-        let mut held_map = self.held_map.borrow_mut();
-        let entry = held_map.entry(held_key).or_insert(HeldLock {
-          session: scope.session,
-          session_cnt: 0,
-          xact_cnt: 0,
-        });
-        if entry.session != scope.session {
-          *entry = HeldLock {
-            session: scope.session,
-            session_cnt: 0,
-            xact_cnt: 0,
-          };
-        }
-        if xact {
-          entry.xact_cnt = entry.xact_cnt.saturating_add(1);
+      let local_ok = self
+        .held_map
+        .borrow()
+        .get(&lease_key)
+        .is_none_or(|state| state.compatible(scope.session, shared));
+      if local_ok {
+        // The catalog admits one owner per key, so a key not yet held by this
+        // coordinator must be registered even for a shared acquisition.
+        let need_lease = self
+          .held_map
+          .borrow()
+          .get(&lease_key)
+          .is_none_or(|state| state.lease_owner.is_none());
+        let acquired = if need_lease {
+          // A release staged between the entry flush and this point would
+          // delete the lease we are about to recreate with the same owner.
+          self.flush_pending_key(lease_key).await?;
+          self
+            .catalog
+            .acquire_advisory_lock(
+              scope.tenant.get(),
+              scope.db.get(),
+              template,
+              ADVISORY_LOCK_TTL_MS,
+              budget,
+            )
+            .await?
+            .map(|lock| lock.owner_id)
         } else {
-          entry.session_cnt = entry.session_cnt.saturating_add(1);
+          None
+        };
+        if !need_lease || acquired.is_some() {
+          let mut held_map = self.held_map.borrow_mut();
+          let state = held_map.entry(lease_key).or_default();
+          // Re-check after the catalog await: a concurrent task on this core may
+          // have recorded a conflicting holder while this one was suspended.
+          if state.compatible(scope.session, shared) {
+            if let Some(owner) = acquired
+              && state.lease_owner.is_none()
+            {
+              state.lease_owner = Some(owner);
+            }
+            // A drop may have staged a release for this key during the await;
+            // the lease is live again, so discard that stale entry.
+            if acquired.is_some() {
+              self
+                .pending_release_li
+                .borrow_mut()
+                .retain(|entry| entry.0 != lease_key);
+            }
+            state.record(scope.session, shared, xact);
+            return Ok(AcquireOutcome::Granted);
+          }
         }
-        return Ok(AcquireOutcome::Granted);
       }
       if cancel.is_some_and(AbortToken::is_aborted) {
         return Ok(AcquireOutcome::Cancelled);
@@ -269,18 +408,61 @@ impl AdvisoryCoordinator {
     db: DatabaseId,
     session: u64,
     key: AdvisoryKey,
+    shared: bool,
   ) -> CatalogResult<bool> {
     self.flush_pending_release(TimeoutBudget::empty()).await?;
     let (kind, lock_id) = lock_id_of(key);
-    let scope = (tenant.get(), db.get(), kind, lock_id);
-    let Some(mut entry) = self.held_map.borrow_mut().get(&scope).copied() else {
-      return Ok(false);
+    let lease_key = (tenant.get(), db.get(), kind, lock_id);
+    let empty_owner = {
+      let mut held_map = self.held_map.borrow_mut();
+      let Some(state) = held_map.get_mut(&lease_key) else {
+        return Ok(false);
+      };
+      let released = if shared {
+        match state.shared_map.get_mut(&session) {
+          Some(counts) if counts.0 > 0 => {
+            counts.0 = counts.0.saturating_sub(1);
+            if counts.0 == 0 && counts.1 == 0 {
+              state.shared_map.remove(&session);
+            }
+            true
+          }
+          _ => false,
+        }
+      } else {
+        match &mut state.excl {
+          Some((owner, session_cnt, xact_cnt)) if *owner == session && *session_cnt > 0 => {
+            *session_cnt = session_cnt.saturating_sub(1);
+            if *session_cnt == 0 && *xact_cnt == 0 {
+              state.excl = None;
+            }
+            true
+          }
+          _ => false,
+        }
+      };
+      if !released {
+        return Ok(false);
+      }
+      let owner = state.lease_owner;
+      let empty = state.is_empty();
+      if empty {
+        held_map.remove(&lease_key);
+      }
+      empty.then_some(owner).flatten()
     };
-    if entry.session != session || entry.session_cnt == 0 {
-      return Ok(false);
+    if let Some(owner) = empty_owner {
+      self
+        .catalog
+        .release_advisory_lock(
+          tenant.get(),
+          db.get(),
+          AdvisoryLockId::new(kind, lock_id),
+          owner,
+          TimeoutBudget::empty(),
+        )
+        .await?;
     }
-    entry.session_cnt = entry.session_cnt.saturating_sub(1);
-    self.commit_count(tenant, db, scope, entry).await?;
     Ok(true)
   }
 
@@ -339,16 +521,19 @@ impl AdvisoryCoordinator {
   /// Returns the catalog lease-store failure.
   pub async fn renew_all(&self, budget: TimeoutBudget) -> CatalogResult<()> {
     self.flush_pending_release(TimeoutBudget::empty()).await?;
-    let scope_li: Vec<RenewScope> = {
+    let scope_li: Vec<(LeaseKey, LeaseOwnerId)> = {
       let held_map = self.held_map.borrow();
       held_map
         .iter()
-        .map(|((tenant, db, kind, lock_id), entry)| (*tenant, *db, *kind, *lock_id, entry.session))
+        .filter_map(|(lease_key, state)| {
+          let owner = state.lease_owner?;
+          (!state.is_empty()).then_some((*lease_key, owner))
+        })
         .collect()
     };
-    for (tenant, db, kind, lock_id, session) in scope_li {
+    for ((tenant, db, kind, lock_id), owner) in scope_li {
       let template = AdvisoryLock {
-        owner_id: self.owner(session),
+        owner_id: owner,
         expire_ts_ms: 0,
         kind,
         lock_id,
@@ -379,8 +564,8 @@ impl AdvisoryCoordinator {
       .held_map
       .borrow()
       .iter()
-      .any(|((tenant_id, db_id, ..), entry)| {
-        *tenant_id == tenant.get() && *db_id == db.get() && entry.session == session
+      .any(|((tenant_id, db_id, ..), state)| {
+        *tenant_id == tenant.get() && *db_id == db.get() && state.holds(session)
       })
   }
 
@@ -416,6 +601,7 @@ impl AdvisoryCoordinator {
         key,
         xact,
         blocking,
+        shared,
       } => {
         let lock_scope = LockScope {
           tenant: scope.tenant,
@@ -429,6 +615,7 @@ impl AdvisoryCoordinator {
               key,
               xact,
               blocking,
+              shared,
               budget: scope.budget,
               cancel: scope.cancel.as_ref(),
             },
@@ -441,9 +628,9 @@ impl AdvisoryCoordinator {
           AcquireOutcome::Cancelled => Err(SysviewError::Cancelled),
         }
       }
-      AdvisoryOp::Unlock { key } => {
+      AdvisoryOp::Unlock { key, shared } => {
         let released = self
-          .release(scope.tenant, scope.db, scope.session, key)
+          .release(scope.tenant, scope.db, scope.session, key, shared)
           .await
           .map_err(SysviewError::Catalog)?;
         Ok(AdvisoryReply::Unlocked(released))
@@ -467,79 +654,38 @@ impl AdvisoryCoordinator {
     scope: ReleaseScope,
   ) -> CatalogResult<()> {
     self.flush_pending_release(TimeoutBudget::empty()).await?;
-    let affected_li: Vec<HeldEntry> = {
-      let held_map = self.held_map.borrow();
-      held_map
-        .iter()
-        .filter(|(_, entry)| entry.session == session)
-        .map(|(key, entry)| (*key, *entry))
-        .collect()
-    };
-    for ((tenant_id, db_id, kind, lock_id), mut entry) in affected_li {
-      if tenant_id != tenant.get() || db_id != db.get() {
-        continue;
-      }
-      match scope {
-        ReleaseScope::Session => entry.session_cnt = 0,
-        ReleaseScope::Xact => entry.xact_cnt = 0,
-        ReleaseScope::All => {
-          entry.session_cnt = 0;
-          entry.xact_cnt = 0;
+    let mut release_li = Vec::new();
+    {
+      let mut held_map = self.held_map.borrow_mut();
+      let mut remove_li = Vec::new();
+      for (lease_key, state) in held_map.iter_mut() {
+        if lease_key.0 != tenant.get() || lease_key.1 != db.get() || !state.holds(session) {
+          continue;
+        }
+        state.clear(session, scope);
+        if state.is_empty() {
+          if let Some(owner) = state.lease_owner {
+            release_li.push((*lease_key, owner));
+          }
+          remove_li.push(*lease_key);
         }
       }
-      self
-        .commit_count(tenant, db, (tenant_id, db_id, kind, lock_id), entry)
-        .await?;
+      for lease_key in remove_li {
+        held_map.remove(&lease_key);
+      }
     }
-    Ok(())
-  }
-
-  /// Applies one updated count record, deleting the lease when it becomes empty.
-  async fn commit_count(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    scope: HeldKey,
-    entry: HeldLock,
-  ) -> CatalogResult<()> {
-    let (_, _, kind, lock_id) = scope;
-    if entry.is_empty() {
+    for ((tenant_id, db_id, kind, lock_id), owner) in release_li {
       self
         .catalog
         .release_advisory_lock(
-          tenant.get(),
-          db.get(),
+          tenant_id,
+          db_id,
           AdvisoryLockId::new(kind, lock_id),
-          self.owner(entry.session),
+          owner,
           TimeoutBudget::empty(),
         )
         .await?;
-      self.held_map.borrow_mut().remove(&scope);
-      return Ok(());
     }
-    let template = AdvisoryLock {
-      owner_id: self.owner(entry.session),
-      expire_ts_ms: 0,
-      kind,
-      lock_id,
-    };
-    // Renew instead of leaving the shortened lease to expire while the session
-    // still holds the key.
-    let renewed = self
-      .catalog
-      .renew_advisory_lock(
-        tenant.get(),
-        db.get(),
-        template,
-        ADVISORY_LOCK_TTL_MS,
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    if renewed.is_none() {
-      self.held_map.borrow_mut().remove(&scope);
-      return Err(CatalogError::CorruptValue);
-    }
-    self.held_map.borrow_mut().insert(scope, entry);
     Ok(())
   }
 }

@@ -51,14 +51,12 @@ pub use copy::{
   CopyCfg, CopyFormat, CopyFromExec, CopyReport, copy_to_text, copy_to_text_row_li, parse_copy,
   reject_copy_from_system,
 };
-pub use ddl::{
-  LimitObject, apply_database_timeout, apply_role_timeout, ddl_implicit_commit, ddl_post_commit,
-  ddl_pre_commit, reset_ceiling, resolve_budget, txn_ddl_policy, validate_timeout_set,
-};
+pub use ddl::{ddl_implicit_commit, ddl_post_commit, ddl_pre_commit, txn_ddl_policy};
 pub use dml::{
   AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg,
-  DeleteExec, DmlHost, DmlHostSpi, InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec,
-  MergeWhen, ReturningSpec, UpdateCfg, UpdateExec, defer_auto_id_default, deferred_auto_id,
+  DeleteExec, DmlEvent, DmlHost, DmlHostSpi, InsertCfg, InsertExec, MergeActionSpec, MergeCfg,
+  MergeExec, MergeWhen, ReturningSpec, UpdateCfg, UpdateExec, defer_auto_id_default,
+  deferred_auto_id,
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
@@ -92,7 +90,7 @@ pub use scan::{
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
-  SpillRun, SpillRunReader, decode_row_li, encode_row_li, sorted_key,
+  SpillRun, SpillRunReader, context_spill, decode_row_li, encode_row_li, sorted_key,
 };
 pub use window::{
   FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, default_frame, validate_frame,

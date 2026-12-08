@@ -3,18 +3,15 @@
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   ArithOp, CompareOp, DeclareStmt, Diagnostic, ExceptionHandler, ExceptionWhen, FetchCursorStmt,
-  ForStmt, HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseStmt, RoutineBlock,
-  RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState, VarKind,
+  ForStmt, HandlerKind, HostOp, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseStmt,
+  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState, VarKind,
 };
 
 use super::{
   Bind, Compiler, CursorDef, HIDDEN, VarInfo, cursor_state_name, sql_rowcount_name,
   stmt::{assign, block_of, hidden_bool, hidden_int, hidden_null, push_rowcount_get},
 };
-use crate::{
-  Error, Result,
-  marker::{COLLECTION_APPEND, COLLECTION_COUNT},
-};
+use crate::{Error, Result};
 
 impl Compiler<'_> {
   /// Parses `FOR rec IN (SELECT ...) LOOP`; the leading `(` is consumed.
@@ -280,7 +277,7 @@ impl Compiler<'_> {
       &field,
     )))];
     let updated = self.host_eval(
-      String::from(COLLECTION_APPEND),
+      HostOp::CollectionAppend,
       vec![
         RoutineExpr::Variable(coll_name.clone().into()),
         RoutineExpr::Field {
@@ -366,12 +363,7 @@ impl Compiler<'_> {
       self.mark_collection(name.as_str());
     }
     let coll_expr = place_expr(coll);
-    let count = self.host_eval(
-      String::from(COLLECTION_COUNT),
-      vec![coll_expr],
-      body_li,
-      decl_li,
-    )?;
+    let count = self.host_eval(HostOp::CollectionCount, vec![coll_expr], body_li, decl_li)?;
     if let Some(cursor_name) = cursor_name {
       let found = cursor_state_name(cursor_name, "found");
       let row_count = cursor_state_name(cursor_name, "count");

@@ -6,7 +6,7 @@
 //! constants: identifier folding, the namespace model and the default null
 //! placement of `ORDER BY`.
 
-use core::{marker::PhantomData, ops::Range};
+use core::{iter, marker::PhantomData, ops::Range};
 
 use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
@@ -19,10 +19,11 @@ use anydb_sql_ir::{
   MergeWhen, ObjectName, OrderByItem, ParamRef, QueryStmt, SelectCore, SelectItem, SetExpr,
   SetOpKind, TableRef, UnaryOp, UpdateStmt, WhenClause,
 };
+use hipstr::LocalHipStr;
 
 use crate::{
   BindContext, CatalogView, Error, Result, RoleContext,
-  catalog::{NoSysCatalog, SysCatalogProvider, TableSnapshot, ViewMeta},
+  catalog::{NoSysCatalog, SequenceMeta, SysCatalogProvider, TableSnapshot, ViewMeta},
   context::resolve_null_order,
   ir::{
     Assignment, BoundValue, ConflictAction as PlanConflictAction, DeleteNode, DmlSequencePlan,
@@ -180,6 +181,45 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       prior_offset: None,
       path_li: Vec::new(),
       seq_slot: None,
+    }
+  }
+
+  /// Resolves the catalog policy of every sequence occurrence.
+  pub(super) fn sequence_meta_li(&self, call_li: &[SequenceCall]) -> Vec<SequenceMeta> {
+    call_li
+      .iter()
+      .map(|call| self.sequence_meta_of(&call.name))
+      .collect()
+  }
+
+  /// Resolves one sequence name against the effective search path.
+  ///
+  /// An unresolved name keeps the default policy so a binder snapshot that
+  /// omits sequences still produces a runnable plan.
+  fn sequence_meta_of(&self, name: &str) -> SequenceMeta {
+    for schema_name in self
+      .ctx
+      .search_path
+      .iter()
+      .map(LocalHipStr::as_str)
+      .chain(iter::once(self.ctx.user_name.as_str()))
+    {
+      let Some(schema) = self.catalog.schema_by_name(self.ctx.db_id, schema_name) else {
+        continue;
+      };
+      if let Some(meta) = self.catalog.sequence_by_name(schema.schema_id, name) {
+        return meta.clone();
+      }
+    }
+    SequenceMeta {
+      pg_oid: 0,
+      schema_id: SchemaId::new(0),
+      name: LocalHipStr::from(name),
+      start: 1,
+      increment: 1,
+      min_value: i64::MIN,
+      max_value: i64::MAX,
+      cycle: false,
     }
   }
 

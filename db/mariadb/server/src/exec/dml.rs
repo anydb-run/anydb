@@ -98,7 +98,7 @@ pub(crate) async fn run_insert(ctx: &QueryCtx<'_>, stmt: &InsertStmt) -> Result<
   {
     exec = exec.with_auto_id(deferred);
   }
-  let mut phys = PhysExec::Insert(exec);
+  let mut phys = PhysExec::Insert(Box::new(exec));
   pull(&mut phys, ctx).await?;
   let (inserted, updated, first_auto) = match &phys {
     PhysExec::Insert(exec) => (
@@ -216,7 +216,7 @@ pub(crate) async fn run_update(ctx: &QueryCtx<'_>, stmt: &UpdateStmt) -> Result<
   let exec = UpdateExec::new(store, Rc::clone(ctx.txn), input, cfg)
     .map_err(|err| Error::from(SqlErr::internal(format!("update setup failed: {err}"))))?
     .with_assignment_li(set_li);
-  let mut phys = PhysExec::Update(exec);
+  let mut phys = PhysExec::Update(Box::new(exec));
   pull(&mut phys, ctx).await?;
   let exec = match phys {
     PhysExec::Update(exec) => exec,
@@ -258,7 +258,12 @@ pub(crate) async fn run_delete(ctx: &QueryCtx<'_>, stmt: &DeleteStmt) -> Result<
     where_pred,
   };
   let input = Box::new(PhysExec::Values(ValuesExec::new(out_ty, row_li)));
-  let mut phys = PhysExec::Delete(DeleteExec::new(store, Rc::clone(ctx.txn), input, cfg));
+  let mut phys = PhysExec::Delete(Box::new(DeleteExec::new(
+    store,
+    Rc::clone(ctx.txn),
+    input,
+    cfg,
+  )));
   pull(&mut phys, ctx).await?;
   let exec = match phys {
     PhysExec::Delete(exec) => exec,

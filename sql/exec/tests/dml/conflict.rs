@@ -117,7 +117,7 @@ fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(1), text("a")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
         store,
         Rc::clone(&txn),
@@ -128,7 +128,7 @@ fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
         item_li: vec![ScalarExpr::Col(2)],
         old_new: false,
       }),
-    );
+    ));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li, vec![vec![int(42)]]);
     Ok::<(), Box<dyn error::Error>>(())
@@ -158,7 +158,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(2), text("x")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
         TableStore::new(meta_from(1), ColId::new(1))?,
         Rc::clone(&txn),
@@ -172,7 +172,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
         skip_unchanged_update: false,
         allow_repeat_update: false,
       }),
-    );
+    ));
     assert!(
       exec
         .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
@@ -184,12 +184,12 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(3), text("x")]],
     )));
-    let mut exec = PhysExec::Insert(InsertExec::new(
+    let mut exec = PhysExec::Insert(Box::new(InsertExec::new(
       TableStore::new(meta_with_unique(), ColId::new(1))?,
       txn,
       input,
       insert_cfg(Vec::new()),
-    )?);
+    )?));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -230,7 +230,7 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(2), text("x")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
         TableStore::new(meta_with_unique(), ColId::new(1))?,
         Rc::clone(&txn),
@@ -244,7 +244,7 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
         skip_unchanged_update: false,
         allow_repeat_update: false,
       }),
-    );
+    ));
     let chunk = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -285,7 +285,7 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(1), text("a")], vec![int(1), text("b")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(vec![SqlType::Int8]))?
         .with_conflict(ConflictSpec {
           action: ConflictActionSpec::Select {
@@ -301,7 +301,7 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
           item_li: vec![ScalarExpr::Col(0)],
           old_new: false,
         }),
-    );
+    ));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 2);
     assert_eq!(row_li[1], vec![int(1)]);
@@ -375,7 +375,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
       out_ty: Vec::new(),
     };
     let mut exec =
-      PhysExec::Insert(InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id));
+      PhysExec::Insert(Box::new(InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id)));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -416,9 +416,9 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       vec![vec![int(1), text("a"), int(i64::from(i32::MAX))]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_auto_id(auto_id),
-    );
+    ));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -438,7 +438,7 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(1), text("a")], vec![int(1), text("b")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
         store,
         Rc::clone(&txn),
@@ -460,7 +460,7 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
         item_li: vec![ScalarExpr::Col(1)],
         old_new: false,
       }),
-    );
+    ));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li, vec![vec![text("a")], vec![text("b")]]);
     Ok::<(), Box<dyn error::Error>>(())
@@ -488,7 +488,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
       where_pred: None,
       out_ty: Vec::new(),
     };
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(meta_with_unique(), ColId::new(1))?,
         txn,
@@ -496,7 +496,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
         cfg,
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("y")))]),
-    );
+    ));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -518,7 +518,7 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
       vec![SqlType::Int8, SqlType::Text],
       vec![vec![int(1), text("a")], vec![int(1), text("b")]],
     )));
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_conflict(ConflictSpec {
         action: ConflictActionSpec::Update {
           set_li: vec![(1, ScalarExpr::Col(4))],
@@ -529,7 +529,7 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
         skip_unchanged_update: false,
         allow_repeat_update: false,
       }),
-    );
+    ));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -610,12 +610,12 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
   };
   let host = DmlHost::new(&store);
   assert!(
-    host.defer_auto_id(&auto, Some(&free), None, &projection, &[ColId::new(1)]),
-    "a column outside every probe key may wait for the probe"
+    !host.defer_auto_id(&auto, Some(&free), None, &projection, &[ColId::new(1)]),
+    "deferral needs an explicit conflict clause"
   );
   assert!(
-    host.defer_auto_id(&auto, Some(&free), Some(&[]), &projection, &[ColId::new(1)]),
-    "an empty arbiter leaves the physical probe keys in charge"
+    !host.defer_auto_id(&auto, Some(&free), Some(&[]), &projection, &[ColId::new(1)]),
+    "deferral needs a non-empty arbiter"
   );
   assert!(
     host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
@@ -646,6 +646,58 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
     !host.defer_auto_id(&auto, Some(&writes_auto), Some(&arbiter), &projection, &[ColId::new(1)]),
     "EXCLUDED.<id> must exist before the conflict probe"
   );
+  let filters_auto = ConflictSpec {
+    action: ConflictActionSpec::Nothing,
+    using_filter: Some(Predicate::Eq(
+      ScalarExpr::Col(5),
+      ScalarExpr::Const(int(1)),
+    )),
+    check: None,
+    skip_unchanged_update: false,
+    allow_repeat_update: false,
+  };
+  assert!(
+    !host.defer_auto_id(
+      &auto,
+      Some(&filters_auto),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
+    "an EXCLUDED read in the conflict filter must allocate first"
+  );
+  let checks_auto = ConflictSpec {
+    check: Some(Predicate::Ge(
+      ScalarExpr::Col(5),
+      ScalarExpr::Const(int(0)),
+    )),
+    ..free.clone()
+  };
+  assert!(
+    !host.defer_auto_id(&auto, Some(&checks_auto), Some(&arbiter), &projection, &[ColId::new(1)]),
+    "a conflict WITH CHECK observes the identity value"
+  );
+  let mut checked = table_meta();
+  checked.constraint_li.push(ConstraintMeta {
+    name: "c_positive".into(),
+    pg_oid: 0,
+    kind: ConstraintKind::Check,
+    conenforced: true,
+    conperiod: false,
+    col_li: vec![ColId::new(3)],
+    expr_raw: None,
+  });
+  let checked = TableStore::new(checked, ColId::new(1))?;
+  assert!(
+    !DmlHost::new(&checked).defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
+    "a table CHECK constraint may read the identity column"
+  );
 
   let mut meta = table_meta();
   meta.column_li[2].attgenerated = GeneratedKind::Stored;
@@ -662,3 +714,6 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
   );
   Ok(())
 }
+
+include!("conflict/default_nextval.rs");
+

@@ -211,11 +211,13 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           input: base,
           depth: 0,
         })?;
+        let meta_li = self.sequence_meta_li(&call_li);
         self.plan.push_sequence(
           carrier,
           SequencePlan {
             input: base,
             call_li: call_li.clone(),
+            meta_li,
           },
         );
         self.seq_slot = Some(SequenceSlot {

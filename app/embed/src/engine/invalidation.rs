@@ -10,7 +10,6 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchPayload};
-use anydb_exec::AutoIdCache;
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget};
 
 use super::EngineCtx;
@@ -245,21 +244,21 @@ impl EngineCtx {
 
   /// Drops every cached auto-increment window of one table.
   fn invalidate_table_auto_id(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
-    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let cache = &self.auto_id.0;
     let user = cache.invalidate_table(tenant_id, db_id, table_id);
     user.saturating_add(self.sys_id.invalidate_table(tenant_id, db_id, table_id))
   }
 
   /// Drops every cached auto-increment window of one database.
   fn invalidate_auto_id_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let cache = &self.auto_id.0;
     let user = cache.invalidate_db(tenant_id, db_id);
     user.saturating_add(self.sys_id.invalidate_db(tenant_id, db_id))
   }
 
   /// Drops every cached auto-increment window of one tenant.
   fn invalidate_auto_id_tenant(&self, tenant_id: u64) -> usize {
-    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let cache = &self.auto_id.0;
     let user = cache.invalidate_tenant(tenant_id);
     user.saturating_add(self.sys_id.invalidate_tenant(tenant_id))
   }
@@ -267,14 +266,14 @@ impl EngineCtx {
   /// Drops one exact auto-increment window decoded from `SYS_AUTOID`.
   fn invalidate_auto_id_seq(&self, tenant_id: u64, db_id: u64, seq_id: u64) {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
-    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let cache = &self.auto_id.0;
     cache.invalidate(key);
     let _ = self.sys_id.invalidate(key);
   }
 
   /// Drops every cached auto-increment window after a full invalidation.
   fn clear_auto_id(&self) {
-    let AutoIdCache::TiKv(cache) = self.auto_id.as_ref();
+    let cache = &self.auto_id.0;
     cache.clear();
     self.sys_id.clear();
   }

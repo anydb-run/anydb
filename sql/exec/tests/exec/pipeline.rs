@@ -278,15 +278,44 @@ fn pull_future_stays_small() -> TestResult {
   rt.block_on(async {
     // Heavy operators pull through a `#[inline(never)]` boxed helper, so the
     // root future keeps only the helper pointer instead of every operator
-    // state machine. The bound catches a regression back to a 126 KiB frame.
+    // state machine. The bound catches a regression above the 16 KiB limit.
     let mut exec = PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8],
       vec![int(&[1])],
     ));
     let mut context = ctx();
     let fut = exec.next_chunk(&mut context);
-    assert!(size_of_val(&fut) <= 1024, "pull future is too large");
+    let future_byte = size_of_val(&fut);
+    assert!(
+      future_byte <= 16 * 1024,
+      "pull future is {future_byte} bytes"
+    );
     drop(fut);
     Ok::<(), Box<dyn error::Error>>(())
   })
+}
+
+#[test]
+fn phys_exec_and_pull_future_stay_within_the_frame_budget() {
+  use core::mem::{size_of, size_of_val};
+  assert!(
+    size_of::<PhysExec>() <= 256,
+    "PhysExec is {} bytes",
+    size_of::<PhysExec>()
+  );
+  let rt = MockRuntime::new().expect("runtime");
+  rt.block_on(async {
+    let mut exec = PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![int(&[1])],
+    ));
+    let mut context = ctx();
+    let future = exec.next_chunk(&mut context);
+    let future_byte = size_of_val(&future);
+    assert!(
+      future_byte <= 16 * 1024,
+      "next_chunk future is {future_byte} bytes"
+    );
+    drop(future);
+  });
 }

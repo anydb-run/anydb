@@ -1,27 +1,22 @@
 //! `CREATE TRIGGER` parsing and `:NEW`/`:OLD` name resolution.
 //!
 //! The trigger clause is parsed before the body, which is then lowered by the
-//! ordinary block compiler while a [`TriggerCtx`] records every row reference
-//! and event predicate. Recorded references become hidden declarations that
-//! the runtime binds to the fired row images.
+//! ordinary block compiler while a [`TriggerCtx`] records every row reference.
+//! Recorded references become hidden declarations that the runtime binds to
+//! the fired row images; event predicates lower to typed host operations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use anydb_sql_vm::{DeclareStmt, RoutineExpr, RoutinePlace, RoutineStmt};
+use anydb_base::OwnedDatum;
+use anydb_sql_vm::{DeclareStmt, HostOp, RoutineExpr, RoutinePlace, RoutineStmt, TriggerEventKind};
 use anydb_trigger::{Event, EventSet, Level, Timing};
 
-use super::{
-  Compiler,
-  stmt::{hidden_bool, hidden_null},
-};
+use super::{Compiler, expr::host_expr, stmt::hidden_null};
 use crate::{
   Error, Result,
   compile::CompiledBlock,
   lex::{TokenKind, decode_string},
-  trigger::{
-    CompiledTrigger, EV_DELETING, EV_INSERTING, EV_UPDATING, EventVar, EventVarKind, row_var_name,
-    updating_col_name,
-  },
+  trigger::{CompiledTrigger, row_var_name},
 };
 
 /// Compile-time trigger context.
@@ -42,8 +37,6 @@ pub(crate) struct TriggerCtx {
   pub(crate) new_col_li: BTreeSet<String>,
   /// Referenced `OLD` columns.
   pub(crate) old_col_li: BTreeSet<String>,
-  /// Referenced event predicate variables.
-  pub(crate) event_var_li: BTreeMap<String, EventVarKind>,
 }
 
 impl TriggerCtx {
@@ -63,7 +56,6 @@ impl TriggerCtx {
       when_mode: false,
       new_col_li: BTreeSet::new(),
       old_col_li: BTreeSet::new(),
-      event_var_li: BTreeMap::new(),
     }
   }
 
@@ -83,12 +75,6 @@ impl TriggerCtx {
     } else {
       self.old_col_li.insert(col.to_owned());
     }
-  }
-
-  fn record_event(&mut self, kind: EventVarKind) -> String {
-    let name = event_var_name(&kind);
-    self.event_var_li.insert(name.clone(), kind);
-    name
   }
 }
 
@@ -151,27 +137,18 @@ impl Compiler<'_> {
       .trigger
       .take()
       .ok_or_else(|| Error::Unsupported("trigger context"))?;
-    let mut pseudo_decl_li =
-      Vec::with_capacity(ctx.new_col_li.len() + ctx.old_col_li.len() + ctx.event_var_li.len());
+    let mut pseudo_decl_li = Vec::with_capacity(ctx.new_col_li.len() + ctx.old_col_li.len());
     for col in &ctx.new_col_li {
       pseudo_decl_li.push(hidden_null(row_var_name("NEW", col)));
     }
     for col in &ctx.old_col_li {
       pseudo_decl_li.push(hidden_null(row_var_name("OLD", col)));
     }
-    for name in ctx.event_var_li.keys() {
-      pseudo_decl_li.push(hidden_bool(name.clone(), false));
-    }
     // Hidden row and event variables must precede user declarations so that
     // a `DECLARE` initializer may reference `:NEW` or `:OLD`.
     let mut decl_li = pseudo_decl_li.clone();
     decl_li.append(&mut block.decl_li);
     block.decl_li = decl_li;
-    let event_var_li = ctx
-      .event_var_li
-      .into_iter()
-      .map(|(name, kind)| EventVar { name, kind })
-      .collect();
     Ok(CompiledTrigger {
       name,
       table,
@@ -183,7 +160,6 @@ impl Compiler<'_> {
       new_alias,
       new_col_li: ctx.new_col_li.into_iter().collect(),
       old_col_li: ctx.old_col_li.into_iter().collect(),
-      event_var_li,
       when_text: when.text,
       when_expr: when.expr,
       when_prelude_li: when.prelude_li,
@@ -355,12 +331,10 @@ impl Compiler<'_> {
     let when_mode = ctx.when_mode;
     let space = ctx.space_of(name);
     if name == "INSERTING" {
-      let variable = self.record_event(EventVarKind::Inserting);
-      return Ok(Some(RoutineExpr::Variable(variable.into())));
+      return Ok(Some(trigger_event_expr(TriggerEventKind::Inserting)));
     }
     if name == "DELETING" {
-      let variable = self.record_event(EventVarKind::Deleting);
-      return Ok(Some(RoutineExpr::Variable(variable.into())));
+      return Ok(Some(trigger_event_expr(TriggerEventKind::Deleting)));
     }
     if name == "UPDATING" {
       if self.eat_symbol("(") {
@@ -371,11 +345,12 @@ impl Compiler<'_> {
           self.expect_name()?
         };
         self.expect_symbol(")")?;
-        let variable = self.record_event(EventVarKind::UpdatingCol(col));
-        return Ok(Some(RoutineExpr::Variable(variable.into())));
+        return Ok(Some(host_expr(
+          HostOp::TriggerEvent(TriggerEventKind::Updating),
+          vec![RoutineExpr::Constant(OwnedDatum::Text(col.into()))],
+        )));
       }
-      let variable = self.record_event(EventVarKind::Updating);
-      return Ok(Some(RoutineExpr::Variable(variable.into())));
+      return Ok(Some(trigger_event_expr(TriggerEventKind::Updating)));
     }
     if !when_mode {
       return Ok(None);
@@ -389,20 +364,8 @@ impl Compiler<'_> {
     let col = self.expect_name()?;
     self.row_ref_expr(space, &col).map(Some)
   }
-
-  fn record_event(&mut self, kind: EventVarKind) -> String {
-    match &mut self.trigger {
-      Some(ctx) => ctx.record_event(kind),
-      None => event_var_name(&EventVarKind::Inserting),
-    }
-  }
 }
 
-fn event_var_name(kind: &EventVarKind) -> String {
-  match kind {
-    EventVarKind::Inserting => EV_INSERTING.to_owned(),
-    EventVarKind::Updating => EV_UPDATING.to_owned(),
-    EventVarKind::UpdatingCol(col) => updating_col_name(col),
-    EventVarKind::Deleting => EV_DELETING.to_owned(),
-  }
+fn trigger_event_expr(kind: TriggerEventKind) -> RoutineExpr {
+  host_expr(HostOp::TriggerEvent(kind), Vec::new())
 }

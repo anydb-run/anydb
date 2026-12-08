@@ -79,31 +79,34 @@ impl HashJoinExec {
     let mut grace_build: Option<SpillManager<SpillBackend>> = None;
     while let Some(chunk) = next_boxed(&mut self.build, ctx).await? {
       ctx.checkpoint().await?;
-      let row_li = chunk.into_row_li();
+      let incoming_byte = estimate_chunk_byte(&chunk);
       if grace_build.is_none() {
-        let incoming_byte: usize = row_li.iter().map(|row| estimate_row_byte(row)).sum();
         if build_byte.saturating_add(incoming_byte) <= work_mem {
           build_byte = build_byte.saturating_add(incoming_byte);
-          self.absorb_build(row_li, ctx)?;
+          self.absorb_build(chunk_row_iter(&chunk), ctx)?;
           continue;
         }
-        let mut manager = self
-          .spill
-          .take()
-          .unwrap_or_else(|| SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), work_mem));
+        let mut manager = match self.spill.take() {
+          Some(manager) => manager,
+          None => context_spill(ctx)?,
+        };
         manager = manager.with_collation_is_binary(self.collation_is_binary);
         let accumulated = take(&mut self.build_row_li);
         // Drop the partial in-memory bucket map before Grace partitioning.
         self.bucket_head.clear();
         self.bucket_next.clear();
         self.null_build_idx_li.clear();
-        self.partition_build(&mut manager, accumulated, ctx).await?;
-        self.partition_build(&mut manager, row_li, ctx).await?;
+        let accumulated_chunk =
+          DataChunk::from_row_li(self.build.schema().to_vec(), accumulated)?;
+        self
+          .partition_build(&mut manager, &accumulated_chunk, ctx)
+          .await?;
+        self.partition_build(&mut manager, &chunk, ctx).await?;
         grace_build = Some(manager);
         continue;
       }
       let manager = grace_build.as_mut().ok_or(Error::WorkMemExceeded)?;
-      self.partition_build(manager, row_li, ctx).await?;
+      self.partition_build(manager, &chunk, ctx).await?;
     }
     if let Some(build_spill) = grace_build {
       self.grace_state.grace = true;
@@ -135,12 +138,16 @@ impl HashJoinExec {
   }
 
   /// Absorbs build rows into the exact in-memory bucket map using intrusive flat chains.
-  fn absorb_build<D: SqlDialect, P: SysViewHostSpi>(
+  fn absorb_build<D: SqlDialect, P: SysViewHostSpi, I>(
     &mut self,
-    row_li: Vec<DataRow>,
+    rows: I,
     ctx: &ExecContext<D, P>,
-  ) -> Result<()> {
-    for row in row_li {
+  ) -> Result<()>
+  where
+    I: IntoIterator<Item = Result<DataRow>>,
+  {
+    for row in rows {
+      let row = row?;
       let idx = u32::try_from(self.build_row_li.len()).map_err(|_| Error::WorkMemExceeded)?;
       let hash = self.hash_of(&row, &self.build_key_li, ctx)?;
       match hash {
@@ -162,11 +169,13 @@ impl HashJoinExec {
   async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
-    row_li: Vec<DataRow>,
+    chunk: &DataChunk,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
-    let mut part_li: Vec<Vec<DataRow>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-    for row in row_li {
+    let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+    let mut row = vec![OwnedDatum::Null; chunk.col_len()];
+    for index in 0..chunk.row_len() {
+      fill_chunk_row(chunk, index, &mut row);
       let part = match self.hash_of(&row, &self.build_key_li, ctx)? {
         Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
         None => {
@@ -175,20 +184,20 @@ impl HashJoinExec {
         }
       };
       if let Some(slot) = part_li.get_mut(usize::from(part)) {
-        slot.push(row);
+        slot.push(index);
       }
     }
-    let schema = self.build.schema().to_vec();
-    for (part, row_li) in part_li.into_iter().enumerate() {
+    for (part, row_li) in part_li.iter().enumerate() {
       if row_li.is_empty() {
         continue;
       }
-      let chunk = DataChunk::from_row_li(schema.clone(), row_li)?;
-      if let Ok(part) = u16::try_from(part) {
-        manager
-          .write_run(part, &chunk, RunFilterKind::None, ctx)
-          .await?;
-      }
+      let Ok(part) = u16::try_from(part) else {
+        continue;
+      };
+      let part_chunk = chunk.select(row_li)?;
+      manager
+        .write_run(part, &part_chunk, RunFilterKind::None, ctx)
+        .await?;
     }
     Ok(())
   }
@@ -198,33 +207,35 @@ impl HashJoinExec {
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
-    let mut probe_spill = self.probe_spill.take().unwrap_or_else(|| {
-      SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), self.work_mem)
-    });
+    let mut probe_spill = match self.probe_spill.take() {
+      Some(manager) => manager,
+      None => context_spill(ctx)?,
+    };
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
-      let row_li = chunk.into_row_li();
-      let mut part_li: Vec<Vec<DataRow>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-      for row in row_li {
+      let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+      let mut row = vec![OwnedDatum::Null; chunk.col_len()];
+      for index in 0..chunk.row_len() {
+        fill_chunk_row(&chunk, index, &mut row);
         let part = match self.hash_of(&row, &self.probe_key_li, ctx)? {
           Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
           None => GRACE_NULL_PART,
         };
         if let Some(slot) = part_li.get_mut(usize::from(part)) {
-          slot.push(row);
+          slot.push(index);
         }
       }
-      let schema = self.probe.schema().to_vec();
-      for (part, row_li) in part_li.into_iter().enumerate() {
+      for (part, row_li) in part_li.iter().enumerate() {
         if row_li.is_empty() {
           continue;
         }
-        let chunk = DataChunk::from_row_li(schema.clone(), row_li)?;
-        if let Ok(part) = u16::try_from(part) {
-          probe_spill
-            .write_run(part, &chunk, RunFilterKind::None, ctx)
-            .await?;
-        }
+        let Ok(part) = u16::try_from(part) else {
+          continue;
+        };
+        let part_chunk = chunk.select(row_li)?;
+        probe_spill
+          .write_run(part, &part_chunk, RunFilterKind::None, ctx)
+          .await?;
       }
     }
     self.grace_state.grace_probe_spill = Some(probe_spill);
@@ -238,13 +249,15 @@ impl HashJoinExec {
     ctx: &ExecContext<D, P>,
   ) -> Result<Option<u64>> {
     let mut out: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for (idx, key) in key_li.iter().enumerate() {
       let value = key.eval_in(row, ctx)?;
       if value.is_null() {
         return Ok(None);
       }
       let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-      let raw = canonical_encode(&value, key_ty).unwrap_or_default();
+      raw.clear();
+      canonical_encode_into(&value, key_ty, &mut raw).unwrap_or_default();
       out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
       out.extend_from_slice(&raw);
     }
@@ -263,18 +276,19 @@ impl HashJoinExec {
     }
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
-      let mut out = Vec::new();
-      for probe_row in chunk.into_row_li() {
+      let mut out: Vec<Vec<OwnedDatum>> = (0..self.out_ty.len()).map(|_| Vec::new()).collect();
+      for row_index in 0..chunk.row_len() {
+        let probe_row = chunk.row(row_index).ok_or(Error::RowWidth)?;
         let hash = self.hash_of(&probe_row, &self.probe_key_li, ctx)?;
         let Some(hash) = hash else {
           let null_ok = self.kind != JoinKind::AntiNullAware
             || !self.anti_probe_excluded(&probe_row, ctx)?;
           match self.kind {
-            JoinKind::Left | JoinKind::Full => out.push(self.join_row(&probe_row, None)),
-            JoinKind::Anti => out.push(probe_row),
+            JoinKind::Left | JoinKind::Full => push_column_row(&mut out, self.join_row(&probe_row, None)),
+            JoinKind::Anti => push_column_row(&mut out, probe_row),
             // A multi-column `NOT IN` probe with a `NULL` key still passes when
             // every build row has a definitely unequal non-null column.
-            JoinKind::AntiNullAware if null_ok => out.push(probe_row),
+            JoinKind::AntiNullAware if null_ok => push_column_row(&mut out, probe_row),
             _ => {}
           }
           continue;
@@ -289,8 +303,8 @@ impl HashJoinExec {
           let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
           if !filter.may_contain(&probe_key, key0_ty) {
             match self.kind {
-              JoinKind::Left | JoinKind::Full => out.push(self.join_row(&probe_row, None)),
-              JoinKind::Anti | JoinKind::AntiNullAware => out.push(probe_row),
+              JoinKind::Left | JoinKind::Full => push_column_row(&mut out, self.join_row(&probe_row, None)),
+              JoinKind::Anti | JoinKind::AntiNullAware => push_column_row(&mut out, probe_row),
               _ => {}
             }
             continue;
@@ -323,39 +337,40 @@ impl HashJoinExec {
             ) {
               break;
             }
-            out.push(joined);
+            push_column_row(&mut out, joined);
           }
         }
         match self.kind {
-          JoinKind::Semi if found => out.push(probe_row),
-          JoinKind::Anti if !found => out.push(probe_row),
+          JoinKind::Semi if found => push_column_row(&mut out, probe_row),
+          JoinKind::Anti if !found => push_column_row(&mut out, probe_row),
           JoinKind::AntiNullAware if !found => {
             if !self.null_conflict_build(&probe_row, ctx)? {
-              out.push(probe_row);
+              push_column_row(&mut out, probe_row);
             }
           }
           JoinKind::Left | JoinKind::Full if !found => {
-            out.push(self.join_row(&probe_row, None));
+            push_column_row(&mut out, self.join_row(&probe_row, None));
           }
           _ => {}
         }
       }
-      if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
+      if out.first().is_some_and(|col| !col.is_empty()) {
+        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), out)?));
       }
     }
     if matches!(self.kind, JoinKind::Right | JoinKind::Full) && !self.emitted_unmatched {
       self.emitted_unmatched = true;
-      let mut out = Vec::new();
+      let mut out: Vec<Vec<OwnedDatum>> =
+        (0..self.out_ty.len()).map(|_| Vec::new()).collect();
       for (index, row) in self.build_row_li.iter().enumerate() {
         if !self.matched.get(index).copied().unwrap_or(false) {
           let mut joined = vec![OwnedDatum::Null; self.probe_width];
           joined.extend(row.iter().cloned());
-          out.push(joined);
+          push_column_row(&mut out, joined);
         }
       }
-      if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
+      if out.first().is_some_and(|col| !col.is_empty()) {
+        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), out)?));
       }
     }
     Ok(None)
@@ -439,6 +454,13 @@ impl HashJoinExec {
   }
 }
 
+/// Appends one materialized row into a column-major output batch.
+fn push_column_row(out: &mut [Vec<OwnedDatum>], row: DataRow) {
+  for (col, value) in out.iter_mut().zip(row) {
+    col.push(value);
+  }
+}
+
 impl ExecutorMeta for HashJoinExec {
   fn name(&self) -> &'static str {
     "HashJoin"
@@ -458,6 +480,34 @@ fn push_hash_chain(head: &mut HashMap<u64, (u32, u32)>, next: &mut Vec<u32>, has
   } else {
     head.insert(hash, (idx, idx));
   }
+}
+
+/// Copies one live row of `chunk` into `row`.
+fn fill_chunk_row(chunk: &DataChunk, index: usize, row: &mut [OwnedDatum]) {
+  for (col, slot) in row.iter_mut().enumerate() {
+    *slot = chunk.value(index, col).cloned().unwrap_or(OwnedDatum::Null);
+  }
+}
+
+/// Streams the live rows of one column batch without materializing it whole.
+fn chunk_row_iter(chunk: &DataChunk) -> impl Iterator<Item = Result<DataRow>> + '_ {
+  (0..chunk.row_len()).map(move |index| chunk.row(index).ok_or(Error::RowWidth))
+}
+
+/// Heap bytes retained by one column batch.
+fn estimate_chunk_byte(chunk: &DataChunk) -> usize {
+  let base = chunk.row_len().saturating_mul(
+    chunk
+      .col_len()
+      .saturating_mul(size_of::<OwnedDatum>())
+      .saturating_add(24),
+  );
+  let heap: usize = (0..chunk.col_len())
+    .filter_map(|col| chunk.col_slice(col))
+    .flatten()
+    .map(datum_heap_byte)
+    .sum();
+  base.saturating_add(heap)
 }
 
 fn key_type_li(key_li: &[ScalarExpr], schema: &[SqlType]) -> Vec<SqlType> {

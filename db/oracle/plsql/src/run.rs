@@ -9,7 +9,7 @@ use core::mem;
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::{OracleDialect, SqlDialect};
 use anydb_sql_vm::{
-  AssignStmt, CallCfg, DeclareStmt, Diagnostic, EvalPolicy, HostExpr, Result as VmResult,
+  AssignStmt, CallCfg, DeclareStmt, Diagnostic, EvalPolicy, HostOp, Result as VmResult,
   RoutineBlock, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm,
   VarKind, VarValue,
 };
@@ -78,8 +78,16 @@ impl<H: RoutineHostSpi> RoutineHostSpi for HostBorrow<'_, H> {
     self.0.close_cursor(cursor).await
   }
 
-  async fn eval_expr(&mut self, expr: &HostExpr) -> VmResult<OwnedDatum> {
-    self.0.eval_expr(expr).await
+  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    self.0.eval_host_op(op, arg_li).await
+  }
+
+  async fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Vec<OwnedDatum>> {
+    self.0.exec_host_op(op, arg_li).await
   }
 
   async fn push_savepoint(&mut self) -> VmResult<()> {

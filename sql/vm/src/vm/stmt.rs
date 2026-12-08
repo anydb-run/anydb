@@ -13,9 +13,9 @@ use crate::{
   host::{RoutineCursorSpi, RoutineHostSpi},
   scope::{RecordValue, RoutinePlace, VarValue},
   stmt::{
-    DeclareStmt, DiagField, ExecuteStmt, FetchCursorStmt, ForStmt, GetDiagStmt, IfBranch,
-    OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, RoutineBlock, RoutineStmt,
-    SqlSource, VarKind,
+    DeclareStmt, DiagField, ExecuteStmt, FetchCursorStmt, ForStmt, GetDiagStmt, HostOpStmt,
+    IfBranch, OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, RoutineBlock,
+    RoutineStmt, SqlSource, VarKind,
   },
 };
 
@@ -195,6 +195,11 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         self.return_record = Some(field_li);
         Ok(Step::Flow(Flow::Return(None)))
       }
+      RoutineStmt::ReturnTrigger(image) => {
+        self.trigger_image = Some(*image);
+        Ok(Step::Flow(Flow::Return(None)))
+      }
+      RoutineStmt::HostOp(host_op) => self.exec_host_op(host_op).await,
       RoutineStmt::Raise(raise) => self.exec_raise(raise).await,
       RoutineStmt::Rethrow => match self.diag_stack.last().cloned() {
         Some(diagnostic) => Err(Error::raised(diagnostic)),
@@ -300,6 +305,24 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         Ok(Step::Normal)
       }
     }
+  }
+
+  async fn exec_host_op(&mut self, host_op: &HostOpStmt) -> Result<Step<'static>> {
+    let arg_li = self.eval_arg_li(&host_op.arg_li).await?;
+    let out_li = self.host.exec_host_op(&host_op.op, &arg_li).await?;
+    if host_op.into_li.is_empty() {
+      return Ok(Step::Normal);
+    }
+    if out_li.len() != host_op.into_li.len() {
+      return Err(Error::RowWidth {
+        got: out_li.len(),
+        want: host_op.into_li.len(),
+      });
+    }
+    for (place, value) in host_op.into_li.iter().zip(out_li) {
+      self.assign_place(place, value).await?;
+    }
+    Ok(Step::Normal)
   }
 
   async fn choose_branch<'a>(

@@ -16,33 +16,38 @@ fn estimate_group_row_byte(row: &DataRow, set: &[usize]) -> usize {
   key_byte.saturating_add(size_of::<GroupState>()).saturating_add(64)
 }
 
-/// Writes one batch of raw input row_li into their group-hash partitions.
-async fn partition_group_row_li<D: SqlDialect, P: SysViewHostSpi>(
+/// Writes one batch of raw input rows into their group-hash partitions.
+async fn partition_group_chunk<D: SqlDialect, P: SysViewHostSpi>(
   manager: &mut SpillManager<SpillBackend>,
   set: &[usize],
-  row_li: Vec<DataRow>,
-  input_ty: &[SqlType],
+  chunk: &DataChunk,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<()> {
-  let mut part_li: Vec<Vec<DataRow>> = vec![Vec::new(); usize::from(AGG_PART_CNT)];
+  let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(AGG_PART_CNT)];
   let mut key_buf = SmallVec::<[u8; 32]>::new();
-  for row in row_li {
-    encode_row_key_into_small(&row, set, &mut key_buf)?;
+  let mut key_row = vec![OwnedDatum::Null; chunk.col_len()];
+  for index in 0..chunk.row_len() {
+    for col in set {
+      if let Some(value) = chunk.value(index, *col) {
+        key_row[*col] = value.clone();
+      }
+    }
+    encode_row_key_into_small(&key_row, set, &mut key_buf)?;
     let part = (ihash::hash64(key_buf.as_slice()) % u64::from(AGG_PART_CNT)) as usize;
     if let Some(slot) = part_li.get_mut(part) {
-      slot.push(row);
+      slot.push(index);
     }
   }
-  for (part, row_li) in part_li.into_iter().enumerate() {
+  for (part, row_li) in part_li.iter().enumerate() {
     if row_li.is_empty() {
       continue;
     }
     let Ok(part) = u16::try_from(part) else {
       continue;
     };
-    let chunk = DataChunk::from_row_li(input_ty.to_vec(), row_li)?;
+    let part_chunk = chunk.select(row_li)?;
     manager
-      .write_run(part, &chunk, RunFilterKind::None, ctx)
+      .write_run(part, &part_chunk, RunFilterKind::None, ctx)
       .await?;
   }
   Ok(())

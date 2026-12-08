@@ -34,7 +34,7 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       2,
       vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
     );
-    let mut exec = PhysExec::Window(exec);
+    let mut exec = PhysExec::Window(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let json_at = |row_idx: usize| -> String {
@@ -72,7 +72,7 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       2,
       vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
     );
-    let mut null_exec = PhysExec::Window(null_exec);
+    let mut null_exec = PhysExec::Window(Box::new(null_exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let err = collect(&mut null_exec, &mut ctx)
       .await
@@ -163,9 +163,15 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       None
     }
 
-    fn scan_row_li(&self, _oid: u32) -> ExecResult<Vec<DataRow>> {
+    fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
+      Ok(0)
+    }
+
+    fn next_batch(&self, _scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
       Ok(Vec::new())
     }
+
+    fn close_scan(&self, _scan_id: u32) {}
 
     fn eval_typeof(
       &self,
@@ -343,13 +349,13 @@ fn aggregate_local_order_by_sorts_collected_items() -> TestResult {
       dir: SortDir::Desc,
       null_order: NullOrder::First,
     });
-    let mut exec = PhysExec::Aggregate(AggregateExec::new(
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
       input,
       Vec::new(),
       Vec::new(),
       vec![array, text],
       vec![SqlType::Text, SqlType::Text],
-    ));
+    )));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     assert_eq!(
       collect(&mut exec, &mut ctx).await?,

@@ -71,11 +71,15 @@ pub enum AdvisoryOp {
     xact: bool,
     /// Whether the request blocks until the key is free.
     blocking: bool,
+    /// Whether the acquisition is shared.
+    shared: bool,
   },
   /// Releases one session-level acquisition of a key.
   Unlock {
     /// Fully-qualified lock key.
     key: AdvisoryKey,
+    /// Whether the release targets a shared acquisition.
+    shared: bool,
   },
   /// Releases every session-level lock of the calling session.
   UnlockAll,

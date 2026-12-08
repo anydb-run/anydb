@@ -275,7 +275,7 @@ impl GinDocAlloc for GinDocAllocator<'_> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> GinResult<u64> {
-    let AutoIdCache::TiKv(cache) = self.0;
+    let cache = &self.0.0;
     GinDocAlloc::next_doc_id(cache, key, now_ms, budget).await
   }
 }

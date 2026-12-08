@@ -4,11 +4,13 @@ use hipstr::LocalHipStr;
 
 mod arith;
 mod cmp;
+mod host_op;
 
 pub use arith::ArithOp;
 pub(crate) use arith::{arithmetic, negate};
 pub use cmp::CompareOp;
 pub(crate) use cmp::compare;
+pub use host_op::{HostOp, TriggerEventKind};
 
 use crate::{
   Error, Result,
@@ -68,9 +70,9 @@ pub enum LogicalOp {
 /// One expression evaluated by the host instead of the VM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostExpr {
-  /// SQL text or registered expression name.
-  pub sql: LocalHipStr<'static>,
-  /// Bound arguments.
+  /// Typed operation delegated to the host.
+  pub op: HostOp,
+  /// Arguments evaluated by the VM before the operation runs.
   pub arg_li: Vec<RoutineExpr>,
 }
 

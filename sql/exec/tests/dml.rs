@@ -1,31 +1,35 @@
 //! `INSERT ... ON CONFLICT`, deferred AutoID, COPY and limit enforcement.
 
-use std::{error, rc::Rc};
+use core::future::Future;
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+};
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, LockStrength, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier,
-  TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
+  TableId, TenantId, TierPolicy, TierWritePolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, GeneratedKind, IndexMeta,
   ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
-  AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
-  DataRow, DeleteCfg, DeleteExec, DmlHost, DmlHostSpi, Error, ExecContext, InsertCfg, InsertExec,
-  MergeActionSpec, MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, PhysExec, Predicate,
-  Result as ExecResult, ReturningSpec, ScalarExpr, SysViewHostSpi, UpdateCfg, UpdateExec,
+  AnalyzeExec, AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat,
+  CopyFromExec, DataRow, DeleteCfg, DeleteExec, DmlEvent, DmlHost, DmlHostSpi, ExecContext,
+  InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, NoSysViewProvider,
+  PhysExec, Predicate, Result as ExecResult, ReturningSpec, ScalarExpr, UpdateCfg, UpdateExec,
   ValuesExec, copy_to_text, decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li,
-  parse_copy, pk_handle_of_value, reject_copy_from_system, stats_key, validate_timeout_set,
+  parse_copy, pk_handle_of_value, stats_key,
 };
 use anydb_index::Handle;
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
 use anydb_plan::opt::AnalyzePlan;
-use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
+use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
-use anydb_tenant::TenantMeta;
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -71,7 +75,7 @@ fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache, Box<dyn error::Er
   let codec = cluster.codec("anydb")?;
   let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
   let store = TiKvAutoIdStore::new(Rc::new(client));
-  Ok(AutoIdCache::TiKv(BoundedAutoIdCache::new(
+  Ok(AutoIdCache::new(BoundedAutoIdCache::new(
     store,
     AutoIdCfg::default(),
   )?))
@@ -99,4 +103,8 @@ include!("dml/write_returning.rs");
 
 include!("dml/conflict.rs");
 
+include!("dml/nextval.rs");
+
 include!("dml/locking.rs");
+
+include!("dml/host_spi.rs");

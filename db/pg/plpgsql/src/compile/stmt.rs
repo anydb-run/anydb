@@ -2,9 +2,10 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, DeclareStmt, Diagnostic, ExceptionWhen, ExecuteStmt, IfBranch, IfStmt, LogicalOp,
-  LoopStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt,
-  RoutineBlock, RoutineExpr, RoutineStmt, SqlClass, SqlSource, SqlState, TruthValue,
+  AssignStmt, DeclareStmt, Diagnostic, ExceptionWhen, ExecuteStmt, HostOp, IfBranch, IfStmt,
+  LogicalOp, LoopStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt,
+  ReturnQueryStmt, RoutineBlock, RoutineExpr, RoutineStmt, SqlClass, SqlSource, SqlState,
+  TriggerImage, TruthValue,
 };
 use hipstr::LocalHipStr;
 
@@ -12,7 +13,7 @@ use super::{
   Compiler, assign_stmt,
   dml::IntoSpec,
   equal_expr,
-  expr::StagedExpr,
+  expr::{StagedExpr, host_expr},
   for_loop::{ForQuerySpec, ForRangeSpec},
   raise::{map_errcode, static_raise_message},
   raise_diag,
@@ -24,7 +25,6 @@ use crate::{
     RaiseOption as AstRaiseOption, Stmt, Target,
   },
   error::{Error, Result, condition_sqlstate},
-  ir::{RETURN_NEW_MARKER, RETURN_OLD_MARKER, array_set_marker, format_marker},
   parse::infer_dynamic_out_col_li,
 };
 
@@ -59,12 +59,10 @@ impl Compiler {
           let vm_name = bind.vm_name.clone();
           let index = self.lower_expr(index, body, temp_li)?;
           let value = self.lower_expr(expr, body, temp_li)?;
-          let updated = self.host_eval_marker(
-            array_set_marker(),
+          let updated = host_expr(
+            HostOp::CollectionSet,
             vec![RoutineExpr::Variable(vm_name.clone()), index, value],
-            body,
-            temp_li,
-          )?;
+          );
           body.push(assign_stmt(&vm_name, updated));
           return Ok(());
         }
@@ -453,15 +451,11 @@ impl Compiler {
             Ok(())
           }
           ExprKind::Var(name) if name.eq_ignore_ascii_case("new") => {
-            body.push(RoutineStmt::Return(Some(Box::new(RoutineExpr::Constant(
-              OwnedDatum::Text(LocalHipStr::from(RETURN_NEW_MARKER)),
-            )))));
+            body.push(RoutineStmt::ReturnTrigger(TriggerImage::New));
             Ok(())
           }
           ExprKind::Var(name) if name.eq_ignore_ascii_case("old") => {
-            body.push(RoutineStmt::Return(Some(Box::new(RoutineExpr::Constant(
-              OwnedDatum::Text(LocalHipStr::from(RETURN_OLD_MARKER)),
-            )))));
+            body.push(RoutineStmt::ReturnTrigger(TriggerImage::Old));
             Ok(())
           }
           _ => Err(Error::raise(
@@ -605,7 +599,7 @@ impl Compiler {
       let mut marker_arg_li = Vec::with_capacity(raise.arg_li.len().saturating_add(1));
       marker_arg_li.push(format_expr);
       marker_arg_li.extend(self.lower_expr_li(&raise.arg_li, body, temp_li)?);
-      let message = self.host_eval_marker(format_marker(), marker_arg_li, body, temp_li)?;
+      let message = host_expr(HostOp::Format, marker_arg_li);
       let sqlstate = raise
         .sqlstate
         .clone()

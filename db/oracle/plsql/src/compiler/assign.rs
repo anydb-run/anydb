@@ -2,7 +2,8 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, DeclareStmt, ExecuteStmt, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource,
+  AssignStmt, DeclareStmt, ExecuteStmt, HostOp, HostOpStmt, RoutineExpr, RoutinePlace, RoutineStmt,
+  SqlSource,
 };
 
 use super::{Compiler, stmt::assign};
@@ -10,7 +11,6 @@ use crate::{
   Result,
   builtin::{LobKind, normalize, proc_out_mask},
   lex::TokenKind,
-  marker::{call_marker, record_set_marker},
 };
 
 /// Assignment target shape.
@@ -109,7 +109,7 @@ impl Compiler<'_> {
       }
       Target::OpaqueField { rec, field } => {
         let updated = self.host_eval(
-          record_set_marker(&field),
+          HostOp::RecordSet(field.into()),
           vec![RoutineExpr::Variable(rec.clone().into()), value],
           body_li,
           decl_li,
@@ -178,11 +178,13 @@ impl Compiler<'_> {
         };
         arg_li.push(RoutineExpr::Constant(OwnedDatum::Text(tag.into())));
       }
-      body_li.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
-        source: SqlSource::Static(call_marker(&name).into()),
+      body_li.push(RoutineStmt::HostOp(Box::new(HostOpStmt {
+        op: HostOp::Call {
+          name: name.into(),
+          has_out: true,
+        },
         arg_li,
         into_li,
-        strict: false,
       })));
       return Ok(());
     }

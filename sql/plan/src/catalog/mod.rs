@@ -168,6 +168,16 @@ pub struct SequenceMeta {
   pub schema_id: SchemaId,
   /// Sequence name.
   pub name: LocalHipStr<'static>,
+  /// First value returned by `NEXTVAL`.
+  pub start: i64,
+  /// Step between consecutive values.
+  pub increment: i64,
+  /// Lowest value the sequence may return.
+  pub min_value: i64,
+  /// Highest value the sequence may return.
+  pub max_value: i64,
+  /// Whether the sequence wraps instead of reporting exhaustion.
+  pub cycle: bool,
 }
 
 /// One `DEFAULT` expression recorded by the offline builder.

@@ -67,6 +67,19 @@ pub struct SpillManager<D: SpillDevice + 'static> {
   collation_is_binary: bool,
 }
 
+/// Builds a file-backed spill manager, or reports the missing directory.
+pub fn context_spill<E: SqlDialect, P: SysViewHostSpi>(
+  ctx: &ExecContext<E, P>,
+) -> Result<SpillManager<SpillBackend>> {
+  let Some(dir) = ctx.spill_dir.clone() else {
+    return Err(Error::WorkMemExceeded);
+  };
+  Ok(SpillManager::from_context(
+    SpillBackend::Hio(HioSpillDevice::new(dir)),
+    ctx,
+  ))
+}
+
 impl<D: SpillDevice + 'static> SpillManager<D> {
   /// Wraps one device with the operator's memory budget.
   pub fn new(device: D, work_mem: usize) -> Self {
@@ -177,29 +190,24 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   ) -> Result<u64> {
     ctx.checkpoint().await?;
     let col_ty = &chunk.col_ty;
-    let row_li: Vec<DataRow> = (0..chunk.row_len())
-      .filter_map(|row| chunk.row(row))
-      .collect();
     let (filter_raw, filter_tag) = match &filter_kind {
       RunFilterKind::None => (None, 0),
       RunFilterKind::Hash { key_col, ty } => {
         if !self.collation_is_binary {
           (None, 0)
         } else {
-          let key_li: Vec<OwnedDatum> = row_li
-            .iter()
-            .filter_map(|row| row.get(*key_col).cloned())
-            .collect();
-          RuntimeFilter::build(&key_li, *ty, true)
+          // Read the key column straight from the columnar batch.
+          let key_li = chunk.col_slice(*key_col).unwrap_or(&[]);
+          RuntimeFilter::build(key_li, *ty, true)
             .to_blob()
             .map_or((None, 0), |blob| (Some(blob), 1))
         }
       }
       RunFilterKind::Sorted { key_col_li } => {
-        let mut hash_li = Vec::with_capacity(row_li.len().saturating_mul(2));
+        let mut hash_li = Vec::with_capacity(chunk.row_len().saturating_mul(2));
         let mut previous: Option<Vec<u8>> = None;
-        for row in &row_li {
-          let key = sorted_key(row, key_col_li)?;
+        for row in 0..chunk.row_len() {
+          let key = sorted_key_at(chunk, row, key_col_li)?;
           push_prefix_hash_after(previous.as_deref(), &key, DEFAULT_MAX_LEN, &mut hash_li);
           previous = Some(key);
         }
@@ -214,15 +222,20 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     };
     // Each block carries an independent frame so a reader can decompress one
     // block at a time instead of materializing every row of the run.
+    let row_cnt = chunk.row_len();
     let mut block_len_li: Vec<u32> = Vec::new();
     let mut block_li: Vec<Vec<u8>> = Vec::new();
-    for block in row_li.chunks(SPILL_BLOCK_ROW_CNT.max(1)) {
-      let payload = encode_row_li(col_ty, block)?;
+    let block_size = SPILL_BLOCK_ROW_CNT.max(1);
+    let mut start = 0usize;
+    while start < row_cnt {
+      let end = start.saturating_add(block_size).min(row_cnt);
+      let payload = encode_chunk_range(col_ty, chunk, start, end)?;
       let frame = Frame::pack_adaptive(&payload)?;
       block_len_li.push(
         u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
       );
       block_li.push(frame);
+      start = end;
     }
     let filter_byte = filter_raw.as_ref().map_or(0, Vec::len);
     let index_byte = block_len_li
@@ -248,7 +261,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
         .map_err(|_| Error::CorruptSpill("spill filter is too large"))?
         .to_le_bytes(),
     );
-    out.extend_from_slice(&(row_li.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(row_cnt as u32).to_le_bytes());
     out.extend_from_slice(&(block_len_li.len() as u32).to_le_bytes());
     if let Some(filter) = &filter_raw {
       out.extend_from_slice(filter);
@@ -277,7 +290,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
       part,
       has_filter: filter_raw.is_some(),
       filter_tag,
-      row_cnt: row_li.len(),
+      row_cnt,
       byte_len,
     });
     Ok(id)
@@ -361,6 +374,20 @@ impl<D: SpillDevice + 'static> Drop for SpillManager<D> {
       core.clear();
     }
   }
+}
+
+/// Memcomparable key of the leading sort columns of one live batch row.
+///
+/// The key is built straight from the column lanes, so a sorted run never
+/// transposes the whole batch into row vectors.
+fn sorted_key_at(chunk: &DataChunk, row: usize, key_col_li: &[usize]) -> Result<Vec<u8>> {
+  let mut out = Vec::new();
+  for col in key_col_li {
+    let value = chunk.value(row, *col).unwrap_or(&OwnedDatum::Null);
+    let key = key_datum(value);
+    encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
+  }
+  Ok(out)
 }
 
 /// Memcomparable key of the leading sort columns.

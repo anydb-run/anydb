@@ -45,6 +45,7 @@ fn side_table_lookup_is_keyed_by_node() {
     SequencePlan {
       input: leaf,
       call_li: vec![call.clone()],
+      meta_li: Vec::new(),
     },
   );
   plan.push_dml_sequence(

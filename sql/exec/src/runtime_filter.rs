@@ -10,6 +10,7 @@ use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
 
 use anydb_base::{JsonbDoc, JsonbKind, JsonbRef, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
 use ihash::IHasher;
+use smallvec::SmallVec;
 use xor_filter::{
   Bf8, Bf8Ref, Error as XorError, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
 };
@@ -34,6 +35,18 @@ trait ByteSink {
 }
 
 impl ByteSink for Vec<u8> {
+  #[inline]
+  fn push_byte(&mut self, value: u8) {
+    self.push(value);
+  }
+
+  #[inline]
+  fn push_slice(&mut self, value: &[u8]) {
+    self.extend_from_slice(value);
+  }
+}
+
+impl ByteSink for SmallVec<[u8; 64]> {
   #[inline]
   fn push_byte(&mut self, value: u8) {
     self.push(value);
@@ -84,6 +97,15 @@ pub fn canonical_encode(key: &OwnedDatum, ty: SqlType) -> Option<Vec<u8>> {
   let mut out = Vec::with_capacity(16);
   encode_into(key, ty, &mut out)?;
   Some(out)
+}
+
+/// Appends the canonical encoding of one key to a reusable inline buffer.
+pub fn canonical_encode_into(
+  key: &OwnedDatum,
+  ty: SqlType,
+  out: &mut SmallVec<[u8; 64]>,
+) -> Option<()> {
+  encode_into(key, ty, out)
 }
 
 fn encode_into(key: &OwnedDatum, ty: SqlType, out: &mut impl ByteSink) -> Option<()> {

@@ -7,8 +7,8 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  ArithOp, CaseWhen, CompareOp, DeclareStmt, ExecuteStmt, HostExpr, IfBranch, IfStmt, LogicalOp,
-  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, TruthValue,
+  ArithOp, CaseWhen, CompareOp, DeclareStmt, HostExpr, HostOp, IfBranch, IfStmt, LogicalOp,
+  RoutineBlock, RoutineExpr, RoutineStmt, TruthValue,
 };
 use hipstr::LocalHipStr;
 
@@ -16,7 +16,6 @@ use super::{Compiler, and_expr, assign_stmt, equal_expr, host_call_sql, scope::T
 use crate::{
   ast::{ExprAst, ExprKind},
   error::{Error, Result},
-  ir::{array_get_marker, concat_marker, host_marker, like_marker},
   value::{BinOp, UnOp},
 };
 
@@ -79,12 +78,10 @@ impl Compiler {
         let index = self.lower_expr(index, body, temp_li)?;
         // Arrays live in scalar storage, so the host adapter performs the
         // bounds check and element decode in one step.
-        self.host_eval_marker(
-          array_get_marker(),
+        Ok(host_expr(
+          HostOp::CollectionGet,
           vec![RoutineExpr::Variable(vm_name), index],
-          body,
-          temp_li,
-        )
+        ))
       }
       ExprKind::Call(name, arg_li) => {
         let mut lowered = Vec::with_capacity(arg_li.len());
@@ -181,8 +178,13 @@ impl Compiler {
       } => {
         let value = self.lower_expr(inner, body, temp_li)?;
         let pattern = self.lower_expr(pattern, body, temp_li)?;
-        let marker = like_marker(*case_insensitive, *negated);
-        self.host_eval_marker(marker, vec![value, pattern], body, temp_li)
+        Ok(host_expr(
+          HostOp::Like {
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+          },
+          vec![value, pattern],
+        ))
       }
       ExprKind::Cast(inner, type_name) => {
         let inner = self.lower_expr(inner, body, temp_li)?;
@@ -245,7 +247,7 @@ impl Compiler {
           right: Box::new(right),
         })
       }
-      BinOp::Concat => self.host_eval_marker(concat_marker(), vec![left, right], body, temp_li),
+      BinOp::Concat => Ok(host_expr(HostOp::Concat, vec![left, right])),
       BinOp::Pow => self.host_eval("$1 ^ $2".to_owned(), vec![left, right], body, temp_li),
       BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
         if left_ty.blocks_local_arith() || right_ty.blocks_local_arith() {
@@ -516,46 +518,21 @@ impl Compiler {
     }
   }
 
-  /// Lowers one host-evaluated scalar.
-  ///
-  /// An argument-free expression becomes a [`RoutineExpr::HostExpr`] so the VM
-  /// evaluates it lazily wherever it appears. Expressions that need bound
-  /// values use the synthetic `Execute` marker because the shared VM does not
-  /// evaluate `HostExpr::arg_li`.
+  /// Lowers one SQL expression delegated to the host.
   fn host_eval(
     &mut self,
     sql: String,
     arg_li: Vec<RoutineExpr>,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
+    _body: &mut Vec<RoutineStmt>,
+    _temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
-    if arg_li.is_empty() {
-      return Ok(RoutineExpr::HostExpr(Box::new(HostExpr {
-        sql: LocalHipStr::from(sql),
-        arg_li: Vec::new(),
-      })));
-    }
-    self.host_eval_marker(host_marker(&sql), arg_li, body, temp_li)
+    Ok(host_expr(HostOp::Sql(LocalHipStr::from(sql)), arg_li))
   }
+}
 
-  /// Emits one synthetic-marker evaluation into a temporary.
-  pub(super) fn host_eval_marker(
-    &mut self,
-    marker: String,
-    arg_li: Vec<RoutineExpr>,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
-  ) -> Result<RoutineExpr> {
-    let temp = self.fresh_temp(temp_li);
-    let source = LocalHipStr::from(marker);
-    body.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
-      source: SqlSource::Static(source),
-      arg_li,
-      into_li: vec![RoutinePlace::Variable(temp.clone())],
-      strict: false,
-    })));
-    Ok(RoutineExpr::Variable(temp))
-  }
+/// Builds one typed host expression.
+pub(super) fn host_expr(op: HostOp, arg_li: Vec<RoutineExpr>) -> RoutineExpr {
+  RoutineExpr::HostExpr(Box::new(HostExpr { op, arg_li }))
 }
 
 /// One lowered value plus the statements and temporaries that compute it.

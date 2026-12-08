@@ -90,11 +90,16 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   fn expr(&self, expr: anydb_expr::ExprId) -> ScalarExpr {
+    // Only a subtree that reads a subquery result needs the shared cell; every
+    // other expression keeps the zero-copy borrowed evaluation path.
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let subquery_shared =
+      expr_has_subquery(&plan_ref, expr).then(|| Rc::clone(&self.subquery_shared));
     let slot = SlotValue {
       param_li: self.param_li.clone(),
       scratch: Some(Rc::clone(&self.scratch)),
       plan_seq: self.plan_seq,
-      subquery_shared: Some(Rc::clone(&self.subquery_shared)),
+      subquery_shared,
       outer_shared: self.outer_shared.clone(),
       ..SlotValue::default()
     };
@@ -303,11 +308,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     {
       return OuterKeyExpr::Col(reference.col_slot as usize);
     }
+    let subquery_shared =
+      expr_has_subquery(&plan_ref, expr).then(|| Rc::clone(&self.subquery_shared));
     let slot = SlotValue {
       param_li: self.param_li.clone(),
       scratch: Some(Rc::clone(&self.scratch)),
       plan_seq: self.plan_seq,
-      subquery_shared: Some(Rc::clone(&self.subquery_shared)),
+      subquery_shared,
       outer_shared: Some(Rc::clone(outer)),
       ..SlotValue::default()
     };

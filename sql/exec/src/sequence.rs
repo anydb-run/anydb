@@ -59,6 +59,8 @@ struct Cursor {
   next: i64,
   /// Last value handed to the caller.
   curr: i64,
+  /// Whether the sequence reached its bound without `CYCLE`.
+  exhausted: bool,
 }
 
 /// Session sequence allocation and last-value state.
@@ -124,35 +126,86 @@ impl SequenceState {
 
   /// Advances one standalone sequence under `meta`.
   fn nextval(&mut self, seq_id: u64, name: &str, meta: SequenceMeta) -> Result<i64> {
+    if meta.increment == 0 {
+      return Err(Error::Invalid("sequence increment must not be zero"));
+    }
     let cursor = self.cursor.entry(seq_id).or_insert(Cursor {
       next: meta.start,
       curr: meta.start,
+      exhausted: false,
     });
+    if cursor.exhausted {
+      return Err(Error::SequenceExhausted(String::from(name)));
+    }
     let value = cursor.next;
     if value < meta.min_value || value > meta.max_value {
+      cursor.exhausted = true;
       return Err(Error::SequenceExhausted(String::from(name)));
     }
     cursor.curr = value;
-    cursor.next = advance(value, meta.increment, meta);
+    let (next, exhausted) = advance(value, meta.increment, meta);
+    cursor.next = next;
+    cursor.exhausted = exhausted;
     self.curr.insert(seq_id, value);
     Ok(value)
   }
 }
 
-/// Computes the value after `value`, wrapping or saturating at the bound.
-fn advance(value: i64, increment: i64, meta: SequenceMeta) -> i64 {
-  let next = value.saturating_add(increment);
-  if next >= meta.min_value && next <= meta.max_value {
-    return next;
+/// Computes the value after `value`, wrapping or marking the sequence exhausted.
+fn advance(value: i64, increment: i64, meta: SequenceMeta) -> (i64, bool) {
+  match value.checked_add(increment) {
+    Some(next) if next >= meta.min_value && next <= meta.max_value => (next, false),
+    _ if meta.cycle => (
+      if increment >= 0 {
+        meta.min_value
+      } else {
+        meta.max_value
+      },
+      false,
+    ),
+    _ => (value, true),
   }
-  if !meta.cycle {
-    return next;
+}
+
+/// Maps one durable distributed tick to the configured sequence value.
+///
+/// The allocator hands out a monotone `tick >= 1` shared by every compute
+/// node and persisted across restarts. The mapping is therefore deterministic:
+/// the first `prefix` values follow `start + k * increment`, then a `CYCLE`
+/// sequence restarts at `min_value` for a positive step (or `max_value` for a
+/// negative one), matching the local cursor exactly.
+fn map_distributed_tick(tick: i64, name: &str, meta: SequenceMeta) -> Result<i64> {
+  if meta.increment == 0 {
+    return Err(Error::Invalid("sequence increment must not be zero"));
   }
-  if increment >= 0 {
-    meta.min_value
+  if meta.start < meta.min_value || meta.start > meta.max_value {
+    return Err(Error::Invalid("sequence start is outside its bounds"));
+  }
+  let step = i128::from(meta.increment);
+  let start = i128::from(meta.start);
+  let min = i128::from(meta.min_value);
+  let max = i128::from(meta.max_value);
+  let k = i128::from(tick.max(1)) - 1;
+  let prefix = if step > 0 {
+    (max - start) / step + 1
   } else {
-    meta.max_value
-  }
+    (start - min) / (-step) + 1
+  };
+  let value = if k < prefix {
+    start + k * step
+  } else {
+    if !meta.cycle {
+      return Err(Error::SequenceExhausted(String::from(name)));
+    }
+    let span = (max - min) / step.abs() + 1;
+    let offset = (k - prefix) % span;
+    if step > 0 {
+      min + offset * step
+    } else {
+      max + offset * step
+    }
+  };
+  i64::try_from(value).map_err(|_| Error::SequenceExhausted(String::from(name)))
 }
 
 /// Sequence projection operator.
@@ -162,6 +215,8 @@ pub struct SequenceExec {
   call_li: Vec<SequenceCall>,
   state: Rc<RefCell<SequenceState>>,
   meta: SequenceMeta,
+  /// Per-occurrence metadata; index-aligned with `call_li`.
+  meta_li: Vec<SequenceMeta>,
   done: bool,
 }
 
@@ -178,6 +233,7 @@ impl SequenceExec {
       call_li,
       state: Rc::new(RefCell::new(SequenceState::new())),
       meta: SequenceMeta::default(),
+      meta_li: Vec::new(),
       done: false,
     })
   }
@@ -192,6 +248,13 @@ impl SequenceExec {
   #[must_use]
   pub const fn with_meta(mut self, meta: SequenceMeta) -> Self {
     self.meta = meta;
+    self
+  }
+
+  /// Uses independent metadata per sequence occurrence.
+  #[must_use]
+  pub fn with_meta_li(mut self, meta_li: Vec<SequenceMeta>) -> Self {
+    self.meta_li = meta_li;
     self
   }
 
@@ -216,7 +279,8 @@ impl SequenceExec {
       ctx.checkpoint().await?;
       let mut out = Vec::with_capacity(chunk.row_len());
       for mut row in chunk.into_row_li() {
-        for call in &self.call_li {
+        for (call_index, call) in self.call_li.iter().enumerate() {
+          let meta = self.meta_li.get(call_index).copied().unwrap_or(self.meta);
           let value = match call.kind {
             SequenceCallKind::NextVal => {
               let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
@@ -227,15 +291,14 @@ impl SequenceExec {
                 .or_else(|| ctx.auto_id.clone());
               match distributed {
                 Some(cache) => {
-                  let value = ctx
+                  let tick = ctx
                     .race(cache.alloc_one(key, AutoIdKind::Int8, now_ms))
                     .await??;
+                  let value = map_distributed_tick(tick, &call.name, meta)?;
                   state.borrow_mut().store(key.seq_id(), value);
                   value
                 }
-                None => state
-                  .borrow_mut()
-                  .nextval(key.seq_id(), &call.name, self.meta)?,
+                None => state.borrow_mut().nextval(key.seq_id(), &call.name, meta)?,
               }
             }
             SequenceCallKind::CurrVal => {

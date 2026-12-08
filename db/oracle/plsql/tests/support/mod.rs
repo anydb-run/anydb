@@ -8,13 +8,10 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
-use anydb_oracle_plsql::{
-  COLLECTION_APPEND, COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET, EXPR_MARKER, FUNC_HEAD,
-  LIKE_HEAD, RECORD_GET_HEAD,
-  builtin::{BuiltinHost, MemoryLobStore, MemoryLockStore, ScalarCursorSpi},
-};
+use anydb_oracle_plsql::builtin::{BuiltinHost, MemoryLobStore, MemoryLockStore, ScalarCursorSpi};
 use anydb_sql_vm::{
-  Diagnostic, Error as VmError, HostExpr, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
+  Diagnostic, Error as VmError, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
+  TriggerEventKind,
 };
 use hipstr::LocalHipStr;
 
@@ -179,13 +176,6 @@ impl RoutineHostSpi for MockHost {
 
   async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
     self.open_li.push((sql.to_owned(), arg_li.to_vec()));
-    if sql.starts_with(EXPR_MARKER) {
-      let row = self.eval_marker(sql, arg_li)?;
-      return Ok(MockCursor {
-        row_li: vec![vec![row]],
-        index: 0,
-      });
-    }
     Ok(MockCursor {
       row_li: self.row_li_for(sql),
       index: 0,
@@ -196,12 +186,20 @@ impl RoutineHostSpi for MockHost {
     Ok(())
   }
 
-  async fn eval_expr(&mut self, expr: &HostExpr) -> VmResult<OwnedDatum> {
-    self.eval_li.push(expr.sql.to_string());
-    if !expr.sql.as_str().starts_with(EXPR_MARKER) {
-      return Ok(OwnedDatum::Null);
+  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    self.eval_li.push(format!("{op:?}"));
+    Ok(self.op_value(op, arg_li))
+  }
+
+  async fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Vec<OwnedDatum>> {
+    if let HostOp::BulkCollect { sql, has_limit } | HostOp::BulkFetch { sql, has_limit } = op {
+      return Ok(vec![self.bulk_eval(*has_limit, sql.as_str(), arg_li)]);
     }
-    self.eval_marker(expr.sql.as_str(), &[])
+    Ok(vec![self.op_value(op, arg_li)])
   }
 
   async fn push_savepoint(&mut self) -> VmResult<()> {
@@ -245,48 +243,31 @@ impl RoutineHostSpi for MockHost {
 }
 
 impl MockHost {
-  fn eval_marker(&mut self, marker: &str, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
-    let body = marker.strip_prefix(EXPR_MARKER).unwrap_or(marker);
-    if marker == COLLECTION_GET {
-      return Ok(collection_get(arg_li));
+  fn op_value(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> OwnedDatum {
+    match op {
+      HostOp::CollectionGet => collection_get(arg_li),
+      HostOp::CollectionSet => collection_set(arg_li),
+      HostOp::CollectionCount => collection_count(arg_li),
+      HostOp::CollectionAppend => collection_append(arg_li),
+      HostOp::Like {
+        case_insensitive,
+        negated,
+      } => like_eval(*case_insensitive, *negated, arg_li),
+      HostOp::RecordGet(_) | HostOp::RecordSet(_) => {
+        arg_li.first().cloned().unwrap_or(OwnedDatum::Null)
+      }
+      HostOp::Call { name, .. } => eval_func(name.as_str(), arg_li),
+      HostOp::Sql(sql) => eval_function(sql.as_str()).unwrap_or(OwnedDatum::Null),
+      HostOp::TriggerEvent(kind) => OwnedDatum::Bool(matches!(kind, TriggerEventKind::Inserting)),
+      HostOp::BulkCollect { .. } | HostOp::BulkFetch { .. } | HostOp::Concat | HostOp::Format => {
+        OwnedDatum::Null
+      }
     }
-    if marker == COLLECTION_SET {
-      return Ok(collection_set(arg_li));
-    }
-    if marker == COLLECTION_COUNT {
-      return Ok(collection_count(arg_li));
-    }
-    if marker == COLLECTION_APPEND {
-      return Ok(collection_append(arg_li));
-    }
-    if let Some(rest) = marker.strip_prefix(LIKE_HEAD) {
-      return Ok(like_eval(rest, arg_li));
-    }
-    if let Some(rest) = marker.strip_prefix(RECORD_GET_HEAD) {
-      let _ = rest;
-      return Ok(arg_li.first().cloned().unwrap_or(OwnedDatum::Null));
-    }
-    if let Some(rest) = body.strip_prefix("bc:") {
-      return Ok(self.bulk_eval(rest, arg_li));
-    }
-    if let Some(rest) = body.strip_prefix("bf:") {
-      return Ok(self.bulk_eval(rest, arg_li));
-    }
-    if let Some(name) = marker.strip_prefix(FUNC_HEAD) {
-      return Ok(eval_func(name, arg_li));
-    }
-    if body.starts_with("f:") {
-      return Ok(eval_function(body.trim_start_matches("f:")).unwrap_or(OwnedDatum::Null));
-    }
-    Ok(OwnedDatum::Null)
   }
 
-  fn bulk_eval(&mut self, rest: &str, arg_li: &[OwnedDatum]) -> OwnedDatum {
-    let Some((has_limit, sql)) = rest.split_once(':') else {
-      return OwnedDatum::Null;
-    };
+  fn bulk_eval(&mut self, has_limit: bool, sql: &str, arg_li: &[OwnedDatum]) -> OwnedDatum {
     let mut limit = usize::MAX;
-    if has_limit == "1"
+    if has_limit
       && let Some(OwnedDatum::Int8(value)) = arg_li.first()
       && let Ok(value) = usize::try_from(*value)
     {
@@ -345,14 +326,20 @@ fn eval_func(name: &str, arg_li: &[OwnedDatum]) -> OwnedDatum {
   }
 }
 
-fn like_eval(negated: &str, arg_li: &[OwnedDatum]) -> OwnedDatum {
+fn like_eval(case_insensitive: bool, negated: bool, arg_li: &[OwnedDatum]) -> OwnedDatum {
   let (Some(OwnedDatum::Text(left)), Some(OwnedDatum::Text(right))) =
     (arg_li.first(), arg_li.get(1))
   else {
     return OwnedDatum::Null;
   };
-  let matched = left.contains(right.as_str());
-  OwnedDatum::Bool(matched != (negated == "1"))
+  let left = left.to_string();
+  let right = right.to_string();
+  let (left, right) = if case_insensitive {
+    (left.to_lowercase(), right.to_lowercase())
+  } else {
+    (left, right)
+  };
+  OwnedDatum::Bool(left.contains(&right) != negated)
 }
 
 fn collection_get(arg_li: &[OwnedDatum]) -> OwnedDatum {

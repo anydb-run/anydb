@@ -30,12 +30,12 @@ fn composite_primary_key_addresses_every_key_part() -> TestResult {
     cfg.col_li = vec![ColId::new(1), ColId::new(2), ColId::new(3)];
     cfg.table_col_li = vec![ColId::new(1), ColId::new(2), ColId::new(3)];
     cfg.pk_col_li = vec![ColId::new(1), ColId::new(2)];
-    let mut exec = PhysExec::Insert(InsertExec::new(
+    let mut exec = PhysExec::Insert(Box::new(InsertExec::new(
       TableStore::new(composite_meta(), ColId::new(1))?,
       Rc::clone(&txn),
       input,
       cfg,
-    )?);
+    )?));
     collect(&mut exec).await?;
 
     let meta = composite_meta();
@@ -126,12 +126,12 @@ fn not_null_validation_aligns_after_a_dropped_column() -> TestResult {
     let mut cfg = insert_cfg(Vec::new());
     cfg.col_li = vec![ColId::new(1), ColId::new(3)];
     cfg.table_col_li = vec![ColId::new(1), ColId::new(3)];
-    let mut exec = PhysExec::Insert(InsertExec::new(
+    let mut exec = PhysExec::Insert(Box::new(InsertExec::new(
       TableStore::new(meta, ColId::new(1))?,
       Rc::clone(&txn),
       input,
       cfg,
-    )?);
+    )?));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -161,7 +161,7 @@ fn update_rechecks_where_on_the_locked_row() -> TestResult {
       where_pred: Some(Predicate::eq_col(1, text("alice"))),
       out_ty: Vec::new(),
     };
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(table_meta(), ColId::new(1))?,
         Rc::clone(&txn),
@@ -169,7 +169,7 @@ fn update_rechecks_where_on_the_locked_row() -> TestResult {
         cfg,
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("bob")))]),
-    );
+    ));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -204,12 +204,12 @@ fn delete_rechecks_where_on_the_locked_row() -> TestResult {
       where_pred: Some(Predicate::eq_col(1, text("alice"))),
       out_ty: Vec::new(),
     };
-    let mut exec = PhysExec::Delete(DeleteExec::new(
+    let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(
       TableStore::new(table_meta(), ColId::new(1))?,
       Rc::clone(&txn),
       input,
       cfg,
-    ));
+    )));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -309,7 +309,7 @@ fn update_recomputes_assignments_from_the_locked_row() -> TestResult {
     };
     // `SET name = name` reads the slot of the locked row, not the stale input
     // row: the stored value must survive instead of reverting to "stale".
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(table_meta(), ColId::new(1))?,
         Rc::clone(&txn),
@@ -317,7 +317,7 @@ fn update_recomputes_assignments_from_the_locked_row() -> TestResult {
         cfg,
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Col(1))]),
-    );
+    ));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;

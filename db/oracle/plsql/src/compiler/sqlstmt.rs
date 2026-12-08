@@ -2,12 +2,12 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  DeclareStmt, Diagnostic, ExecuteStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt,
-  RoutineExpr, RoutineStmt, SqlSource,
+  DeclareStmt, Diagnostic, ExecuteStmt, HostOp, HostOpStmt, RaiseFormat, RaiseLevel, RaiseOption,
+  RaiseStmt, RoutineExpr, RoutineStmt, SqlSource,
 };
 
 use super::{Bind, Compiler, decl::exception_state, stmt::push_rowcount_get};
-use crate::{Error, Result, marker::bulk_collect_marker};
+use crate::{Error, Result};
 
 impl Compiler<'_> {
   /// Parses `RAISE_APPLICATION_ERROR(code, message [, keep])`.
@@ -144,20 +144,18 @@ impl Compiler<'_> {
         return Err(self.syntax("BULK COLLECT requires a target"));
       };
       let mut arg_li = Vec::new();
+      let has_limit = rendered.limit.is_some();
       if let Some(limit) = &rendered.limit {
         arg_li.push(limit.clone());
       }
       arg_li.extend(rendered.arg_li);
-      let marker = bulk_collect_marker(&format!(
-        "{}:{}",
-        u8::from(rendered.limit.is_some()),
-        rendered.sql
-      ));
-      body_li.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
-        source: SqlSource::Static(marker.into()),
+      body_li.push(RoutineStmt::HostOp(Box::new(HostOpStmt {
+        op: HostOp::BulkCollect {
+          sql: rendered.sql.into(),
+          has_limit,
+        },
         arg_li,
         into_li: vec![coll.clone()],
-        strict: false,
       })));
       let coll = coll.clone();
       return self.finish_bulk(body_li, decl_li, &coll, None);

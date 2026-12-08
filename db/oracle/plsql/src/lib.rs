@@ -8,9 +8,9 @@
 //! live in an explicit dehydratable [`PackageState`].
 //!
 //! Oracle builtins, opaque collections and record fields that the shared VM
-//! does not model are delegated through the documented
-//! [`anydb_sql_vm::RoutineHostSpi::eval_expr`] seam; markers start with
-//! [`EXPR_MARKER`].
+//! does not model are delegated through typed
+//! [`anydb_sql_vm::HostOp`](anydb_sql_vm::HostOp) values handled by
+//! [`anydb_sql_vm::RoutineHostSpi::eval_host_op`].
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
@@ -20,7 +20,6 @@ mod compile;
 mod compiler;
 mod error;
 mod lex;
-mod marker;
 mod package;
 mod plsql;
 mod run;
@@ -34,12 +33,6 @@ pub use compile::{
 pub use compiler::MAX_PARSE_DEPTH;
 pub use error::{Error, Result};
 pub use lex::{MAX_INPUT_BYTES, MAX_TOKEN_CNT};
-pub use marker::{
-  BULK_COLLECT_HEAD, BULK_FETCH_HEAD, CALL_MARKER_HEAD, COLLECTION_APPEND, COLLECTION_COUNT,
-  COLLECTION_GET, COLLECTION_SET, EXPR_MARKER, FUNC_HEAD, LIKE_HEAD, RECORD_GET_HEAD,
-  RECORD_SET_HEAD, bulk_collect_marker, bulk_fetch_marker, call_marker, func_marker, like_marker,
-  record_get_marker, record_set_marker,
-};
 pub use package::{PackageBody, PackageRuntime, PackageSpec, PackageVar, RoutineSig};
 pub use plsql::{
   ENGINE, OraclePlsql, OracleRoutineVm, TRIGGER_META_KIND, is_routine_sql, routine_vm,

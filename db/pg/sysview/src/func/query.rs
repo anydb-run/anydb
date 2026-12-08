@@ -646,14 +646,15 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Ok(OwnedDatum::Null);
     }
     let key = self.advisory_key(fn_name, arg_li)?;
-    // Shared acquisitions only need compatibility on this core, and the cluster
-    // lease-store request variant carries no mode, so they stay on the local
-    // table instead of parking an exclusive remote request.
-    if !shared && self.advisory_remote().is_some() {
+    // Every acquisition, shared included, goes through the cluster lease store
+    // when a remote coordinator is attached; silently falling back to this
+    // core would break cross-node compatibility.
+    if self.advisory_remote().is_some() {
       let op = AdvisoryOp::Acquire {
         key,
         xact,
         blocking,
+        shared,
       };
       if let Some(reply) = self.advisory_remote_reply(op) {
         return match reply {

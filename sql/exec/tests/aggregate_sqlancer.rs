@@ -32,7 +32,7 @@ async fn collect(
 }
 
 async fn bit_aggregate(func: AggFunc, out_ty: SqlType) -> TestResult<OwnedDatum> {
-  let mut exec = PhysExec::Aggregate(AggregateExec::new(
+  let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
     value_exec(
       vec![SqlType::Int4],
       vec![vec![int4(1)], vec![int4(3)], vec![int4(-1)], vec![int4(2)]],
@@ -41,7 +41,7 @@ async fn bit_aggregate(func: AggFunc, out_ty: SqlType) -> TestResult<OwnedDatum>
     Vec::new(),
     vec![AggSpec::new(func, Some(ScalarExpr::col(0)))],
     vec![out_ty],
-  ));
+  )));
   let mut ctx = ExecContext::new(TimeoutBudget::empty());
   let row_li = collect(&mut exec, &mut ctx).await?;
   Ok(
@@ -74,7 +74,7 @@ fn bit_aggregates_ignore_nulls_and_return_null_when_empty() -> TestResult<()> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let mut exec = PhysExec::Aggregate(AggregateExec::new(
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(
         vec![SqlType::Int4],
         vec![vec![int4(6)], vec![OwnedDatum::Null], vec![int4(3)]],
@@ -83,16 +83,16 @@ fn bit_aggregates_ignore_nulls_and_return_null_when_empty() -> TestResult<()> {
       Vec::new(),
       vec![AggSpec::new(AggFunc::BitAnd, Some(ScalarExpr::col(0)))],
       vec![SqlType::Int4],
-    ));
+    )));
     assert_eq!(collect(&mut exec, &mut ctx).await?, vec![vec![int4(6 & 3)]]);
 
-    let mut empty = PhysExec::Aggregate(AggregateExec::new(
+    let mut empty = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(vec![SqlType::Int4], Vec::new()),
       Vec::new(),
       Vec::new(),
       vec![AggSpec::new(AggFunc::BitOr, Some(ScalarExpr::col(0)))],
       vec![SqlType::Int4],
-    ));
+    )));
     assert_eq!(
       collect(&mut empty, &mut ctx).await?,
       vec![vec![OwnedDatum::Null]]

@@ -5,8 +5,8 @@ use super::RoutineVm;
 use crate::{
   Error, Result,
   expr::{
-    CaseWhen, CompareOp, LogicalOp, MAX_EXPR_DEPTH, RoutineExpr, TruthValue, arithmetic, as_i64,
-    bool_operand, compare, field_of, index_of, negate, text_of,
+    CaseWhen, CompareOp, HostExpr, LogicalOp, MAX_EXPR_DEPTH, RoutineExpr, TruthValue, arithmetic,
+    as_i64, bool_operand, compare, field_of, index_of, negate, text_of,
   },
   host::RoutineHostSpi,
   scope::VarValue,
@@ -20,6 +20,9 @@ enum EvalTask<'a> {
   },
   Combine {
     expr: &'a RoutineExpr,
+  },
+  HostInvoke {
+    expr: &'a HostExpr,
   },
   LogicalRight {
     op: LogicalOp,
@@ -80,7 +83,20 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
               value_li.push(scalar);
             }
             RoutineExpr::HostExpr(host_expr) => {
-              value_li.push(self.host.eval_expr(host_expr).await?);
+              if host_expr.arg_li.is_empty() {
+                let value = self.host.eval_host_op(&host_expr.op, &[]).await?;
+                value_li.push(value);
+              } else {
+                // Evaluate every argument on the explicit stack before the
+                // host runs, so nested host expressions never recurse natively.
+                task_li.push(EvalTask::HostInvoke { expr: host_expr });
+                for arg in host_expr.arg_li.iter().rev() {
+                  task_li.push(EvalTask::Eval {
+                    expr: arg,
+                    depth: next,
+                  });
+                }
+              }
             }
             RoutineExpr::Found => value_li.push(OwnedDatum::Bool(self.found)),
             RoutineExpr::Field { base, field } => {
@@ -155,6 +171,16 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
               }
             }
           }
+        }
+        EvalTask::HostInvoke { expr } => {
+          let arg_cnt = expr.arg_li.len();
+          let mut arg_li = Vec::with_capacity(arg_cnt);
+          for _ in 0..arg_cnt {
+            arg_li.push(pop_value(&mut value_li)?);
+          }
+          arg_li.reverse();
+          let value = self.host.eval_host_op(&expr.op, &arg_li).await?;
+          value_li.push(value);
         }
         EvalTask::Combine { expr } => {
           let value = match expr {

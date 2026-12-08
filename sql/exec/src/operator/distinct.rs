@@ -77,8 +77,11 @@ impl DistinctExec {
       let mut row_iter = chunk.into_row_li().into_iter();
       while let Some(row) = row_iter.next() {
         let key = row_key(&row, &self.key_col_li)?;
-        self.seen_byte = self.seen_byte.saturating_add(key.len());
+        let key_byte = key.len();
+        // Only unique keys are retained by `seen`; duplicate input rows must
+        // not count against the memory budget.
         if self.seen.insert(key) {
+          self.seen_byte = self.seen_byte.saturating_add(key_byte);
           self.pending.push(row);
         }
         if self.seen_byte > work_mem {
@@ -106,11 +109,10 @@ impl DistinctExec {
     rest: Vec<DataRow>,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<()> {
-    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
-    let mut manager = self
-      .spill
-      .take()
-      .unwrap_or_else(|| SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), work_mem));
+    let mut manager = match self.spill.take() {
+      Some(manager) => manager,
+      None => context_spill(ctx)?,
+    };
     let mut seed_part_li: Vec<HashSet<Vec<u8>>> =
       (0..usize::from(DISTINCT_PART_CNT)).map(|_| HashSet::default()).collect();
     for key in self.seen.drain() {

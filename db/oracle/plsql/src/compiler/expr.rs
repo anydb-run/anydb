@@ -8,17 +8,14 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  ArithOp, CaseWhen, CompareOp, DeclareStmt, ExecuteStmt, HostExpr, LogicalOp, RoutineExpr,
-  RoutinePlace, RoutineStmt, SqlSource, TruthValue, VarKind,
+  ArithOp, CaseWhen, CompareOp, DeclareStmt, HostExpr, HostOp, LogicalOp, RoutineExpr, RoutineStmt,
+  TruthValue,
 };
 
 use super::{Compiler, VarInfo, cursor_state_name, sql_rowcount_name};
 use crate::{
   Error, Result,
   lex::{TokenKind, decode_string},
-  marker::{
-    COLLECTION_COUNT, COLLECTION_GET, COLLECTION_SET, func_marker, like_marker, record_get_marker,
-  },
 };
 
 impl Compiler<'_> {
@@ -121,7 +118,15 @@ impl Compiler<'_> {
       }
       if self.eat_word("LIKE") {
         let right = self.parse_concat(prelude_li, decl_li)?;
-        left = self.host_eval(like_marker(negated), vec![left, right], prelude_li, decl_li)?;
+        left = self.host_eval(
+          HostOp::Like {
+            case_insensitive: false,
+            negated,
+          },
+          vec![left, right],
+          prelude_li,
+          decl_li,
+        )?;
         continue;
       }
       if self.eat_word("BETWEEN") {
@@ -389,7 +394,7 @@ impl Compiler<'_> {
           let index = self.parse_index(prelude_li, decl_li)?;
           value = if var.collection {
             self.host_eval(
-              String::from(COLLECTION_GET),
+              HostOp::CollectionGet,
               vec![value, index],
               prelude_li,
               decl_li,
@@ -411,9 +416,25 @@ impl Compiler<'_> {
     }
     if self.at_symbol("(") {
       let arg_li = self.parse_call_arg_li(prelude_li, decl_li)?;
-      return self.host_eval(func_marker(&qualified), arg_li, prelude_li, decl_li);
+      return self.host_eval(
+        HostOp::Call {
+          name: qualified.into(),
+          has_out: false,
+        },
+        arg_li,
+        prelude_li,
+        decl_li,
+      );
     }
-    self.host_eval(func_marker(&qualified), Vec::new(), prelude_li, decl_li)
+    self.host_eval(
+      HostOp::Call {
+        name: qualified.into(),
+        has_out: false,
+      },
+      Vec::new(),
+      prelude_li,
+      decl_li,
+    )
   }
 
   fn field_expr(
@@ -425,12 +446,7 @@ impl Compiler<'_> {
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
     if var.collection && field.eq_ignore_ascii_case("COUNT") {
-      return self.host_eval(
-        String::from(COLLECTION_COUNT),
-        vec![base],
-        prelude_li,
-        decl_li,
-      );
+      return self.host_eval(HostOp::CollectionCount, vec![base], prelude_li, decl_li);
     }
     if var.record_known {
       Ok(RoutineExpr::Field {
@@ -438,7 +454,12 @@ impl Compiler<'_> {
         field: field.to_owned().into(),
       })
     } else {
-      self.host_eval(record_get_marker(field), vec![base], prelude_li, decl_li)
+      self.host_eval(
+        HostOp::RecordGet(field.to_owned().into()),
+        vec![base],
+        prelude_li,
+        decl_li,
+      )
     }
   }
 
@@ -539,35 +560,15 @@ impl Compiler<'_> {
     Ok(arg_li)
   }
 
-  /// Lowers one host-evaluated scalar, staging arguments through `Execute`.
+  /// Lowers one typed host operation.
   pub(crate) fn host_eval(
     &mut self,
-    marker: String,
+    op: HostOp,
     arg_li: Vec<RoutineExpr>,
-    prelude_li: &mut Vec<RoutineStmt>,
-    decl_li: &mut Vec<DeclareStmt>,
+    _prelude_li: &mut Vec<RoutineStmt>,
+    _decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
-    if arg_li.is_empty() {
-      return Ok(RoutineExpr::HostExpr(Box::new(HostExpr {
-        sql: marker.into(),
-        arg_li: Vec::new(),
-      })));
-    }
-    let temp = self.fresh_temp();
-    decl_li.push(DeclareStmt {
-      name: temp.clone().into(),
-      kind: VarKind::Scalar,
-      value: None,
-      constant: false,
-      not_null: false,
-    });
-    prelude_li.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
-      source: SqlSource::Static(marker.into()),
-      arg_li,
-      into_li: vec![RoutinePlace::Variable(temp.clone().into())],
-      strict: false,
-    })));
-    Ok(RoutineExpr::Variable(temp.into()))
+    Ok(host_expr(op, arg_li))
   }
 
   /// Lowering helper used by assignment to one collection element.
@@ -580,12 +581,17 @@ impl Compiler<'_> {
     decl_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
     self.host_eval(
-      String::from(COLLECTION_SET),
+      HostOp::CollectionSet,
       vec![base, index, value],
       prelude_li,
       decl_li,
     )
   }
+}
+
+/// Builds one typed host expression.
+pub(crate) fn host_expr(op: HostOp, arg_li: Vec<RoutineExpr>) -> RoutineExpr {
+  RoutineExpr::HostExpr(Box::new(HostExpr { op, arg_li }))
 }
 
 /// `SQL%FOUND` observed through the row count the last SQL statement recorded.

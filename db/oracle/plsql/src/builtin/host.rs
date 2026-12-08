@@ -1,15 +1,15 @@
 //! `RoutineHostSpi` adapter that dispatches Oracle built-in packages.
 //!
-//! A marker produced by the PL/SQL lowering never reaches the surrounding SQL
-//! engine when it names a `DBMS_*` or `UTL_*` routine. Procedure statements
-//! arrive as `CALL <name>(...)`, argument-free scalar calls as a host
-//! expression, and calls with arguments as a one-row cursor request. The
-//! adapter evaluates the package, keeps its session state, and delegates every
-//! other operation to the wrapped host unchanged.
+//! A typed host operation never reaches the surrounding SQL engine when it
+//! names a `DBMS_*` or `UTL_*` routine. Procedure statements arrive as
+//! `CALL <name>(...)`, function calls as [`anydb_sql_vm::HostOp::Call`], and
+//! `OUT`-parameter calls as the multi-value execution form. The adapter
+//! evaluates the package, keeps its session state, and delegates every other
+//! operation to the wrapped host unchanged.
 
 use anydb_base::{LeaseOwnerId, OwnedDatum};
 use anydb_sql_vm::{
-  Diagnostic, Error as VmError, HostExpr, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
+  Diagnostic, Error as VmError, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
 };
 
 use super::{
@@ -22,10 +22,7 @@ use super::{
   raw,
   value::{any_text, arg, conversion, int_arg, int_arg_or, raw_datum, text, text_arg, text_array},
 };
-use crate::{
-  Error, Result,
-  marker::{CALL_MARKER_HEAD, FUNC_HEAD},
-};
+use crate::{Error, Result};
 
 /// Cursor type that can also carry one host-computed scalar row.
 ///
@@ -457,22 +454,6 @@ where
   }
 
   async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
-    if let Some(name) = sql.strip_prefix(CALL_MARKER_HEAD)
-      && dispatch::is_package(name)
-    {
-      let Some(out_li) = self.call_out(name, arg_li).await.map_err(vm_error)? else {
-        return Err(vm_error(unsupported(name)));
-      };
-      return Ok(H::Cursor::from_scalar_row(out_li));
-    }
-    if let Some(name) = sql.strip_prefix(FUNC_HEAD)
-      && dispatch::is_package(name)
-    {
-      let Some(value) = self.call_func(name, arg_li).await.map_err(vm_error)? else {
-        return Err(vm_error(unsupported(name)));
-      };
-      return Ok(H::Cursor::from_scalar_row(vec![value]));
-    }
     self.inner.open_cursor(sql, arg_li).await
   }
 
@@ -480,17 +461,40 @@ where
     self.inner.close_cursor(cursor).await
   }
 
-  async fn eval_expr(&mut self, expr: &HostExpr) -> VmResult<OwnedDatum> {
-    if let Some(name) = expr.sql.as_str().strip_prefix(FUNC_HEAD)
-      && dispatch::is_package(name)
+  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    if let HostOp::Call {
+      name,
+      has_out: false,
+    } = op
+      && dispatch::is_package(name.as_str())
     {
       return self
-        .call_func(name, &[])
+        .call_func(name.as_str(), arg_li)
         .await
         .map_err(vm_error)?
-        .ok_or_else(|| vm_error(unsupported(name)));
+        .ok_or_else(|| vm_error(unsupported(name.as_str())));
     }
-    self.inner.eval_expr(expr).await
+    self.inner.eval_host_op(op, arg_li).await
+  }
+
+  async fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Vec<OwnedDatum>> {
+    if let HostOp::Call {
+      name,
+      has_out: true,
+    } = op
+      && dispatch::is_package(name.as_str())
+    {
+      return self
+        .call_out(name.as_str(), arg_li)
+        .await
+        .map_err(vm_error)?
+        .ok_or_else(|| vm_error(unsupported(name.as_str())));
+    }
+    self.inner.exec_host_op(op, arg_li).await
   }
 
   async fn push_savepoint(&mut self) -> VmResult<()> {

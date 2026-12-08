@@ -95,9 +95,10 @@ impl RoutineHostSpi for TestHost {
     Ok(())
   }
 
-  async fn eval_expr(
+  async fn eval_host_op(
     &mut self,
-    _expr: &anydb_sql_vm::HostExpr,
+    _op: &anydb_sql_vm::HostOp,
+    _arg_li: &[OwnedDatum],
   ) -> anydb_sql_vm::Result<OwnedDatum> {
     Ok(OwnedDatum::Int8(5))
   }

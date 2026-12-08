@@ -9,6 +9,7 @@
 use anydb_expr::ExprId;
 
 use super::{PlanId, SortKey};
+use crate::catalog::SequenceMeta;
 
 /// One `SYS_CONNECT_BY_PATH` projection of a hierarchical plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,8 @@ pub struct SequencePlan {
   pub input: PlanId,
   /// Pseudocolumn occurrences in projection order.
   pub call_li: Vec<SequenceCall>,
+  /// Catalog policy of every occurrence, index-aligned with `call_li`.
+  pub meta_li: Vec<SequenceMeta>,
 }
 
 impl SequencePlan {

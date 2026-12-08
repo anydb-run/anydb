@@ -1,12 +1,13 @@
 //! Dialect-generic execution policy and static system-view provider dispatch.
 
-use std::cmp::Ordering;
+use core::cell::Cell;
+use std::{cmp::Ordering, error::Error as StdError, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, EvalEnv, ExecContext, NoSysViewProvider, Result as ExecResult, SlotValue,
-  SortKeySpec, SysEvalHost, SysScanExec, SysViewHostSpi, cmp_row, default_null_order,
-  dialect_policy, eval_expr_env, txn_ddl_policy,
+  DataRow, Error, EvalEnv, ExecContext, LimitExec, NoSysViewProvider, PhysExec,
+  Result as ExecResult, ScanExec, SlotValue, SortKeySpec, SysEvalHost, SysScanExec, SysViewHostSpi,
+  cmp_row, default_null_order, dialect_policy, eval_expr_env, txn_ddl_policy,
 };
 use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{ExprTy, PlanIr};
@@ -15,6 +16,7 @@ use anydb_sql_dialect::{
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::TxnDdlPolicy;
+use hio::MockRuntime;
 
 /// Deterministic provider used to prove the executor never names PostgreSQL.
 struct MockProvider;
@@ -75,13 +77,23 @@ impl SysViewHostSpi for MockProvider {
     (name == "search_path").then(|| String::from("mock"))
   }
 
-  fn scan_row_li(&self, oid: u32) -> ExecResult<Vec<DataRow>> {
+  fn open_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
     if Self::is_billing_view(oid) {
-      Ok(vec![vec![OwnedDatum::Text("billing".into())]])
+      Ok(oid)
     } else {
       Err(Error::UnknownRelation(oid.to_string()))
     }
   }
+
+  fn next_batch(&self, scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
+    if Self::is_billing_view(scan_id) {
+      Ok(vec![vec![OwnedDatum::Text("billing".into())]])
+    } else {
+      Err(Error::UnknownRelation(scan_id.to_string()))
+    }
+  }
+
+  fn close_scan(&self, _scan_id: u32) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
     let ty = value.sql_type().unwrap_or(fallback_ty);
@@ -200,17 +212,21 @@ fn system_typeof_delegates_formatting_to_the_host() {
 #[test]
 fn mock_provider_materializes_and_validates_billing_views() {
   assert!(MockProvider::is_system_relation("pg_catalog", "pg_class"));
-  let rows = MockProvider.scan_row_li(42).expect("billing rows");
-  assert_eq!(rows, vec![vec![OwnedDatum::Text("billing".into())]]);
+  let scan_id = MockProvider.open_scan(42, None).expect("billing rows");
+  assert_eq!(
+    MockProvider.next_batch(scan_id, 8).expect("billing batch"),
+    vec![vec![OwnedDatum::Text("billing".into())]]
+  );
+  MockProvider.close_scan(scan_id);
 
-  let exec = SysScanExec::billing::<MockProvider>(42, rows, Vec::new()).expect("billing scan");
+  let exec = SysScanExec::billing::<MockProvider>(42, Vec::new()).expect("billing scan");
   assert!(matches!(
-    SysScanExec::billing::<MockProvider>(7, Vec::new(), Vec::new()),
+    SysScanExec::billing::<MockProvider>(7, Vec::new()),
     Err(Error::Unsupported(_))
   ));
   drop(exec);
   assert!(matches!(
-    MockProvider.scan_row_li(7),
+    MockProvider.open_scan(7, None),
     Err(Error::UnknownRelation(_))
   ));
 }
@@ -228,4 +244,101 @@ fn ddl_policy_maps_to_the_protocol_neutral_store_hook() {
     <PgDialect as SqlDialect>::ASC_DEFAULT_NULL,
     DefaultNullOrder::Last
   );
+}
+
+/// Provider that counts live virtual scans.
+struct TrackingProvider {
+  open_cnt: Rc<Cell<usize>>,
+}
+
+impl SysViewProviderSpi for TrackingProvider {
+  fn is_system_schema(_schema: &str) -> bool {
+    false
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    None
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    ""
+  }
+
+  fn is_system_relation(_schema: &str, _name: &str) -> bool {
+    false
+  }
+
+  fn is_billing_view(view_id: u32) -> bool {
+    view_id == 42
+  }
+
+  fn is_tenant_scope_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_readonly_system_id(_id: u32) -> bool {
+    false
+  }
+}
+
+impl SysViewHostSpi for TrackingProvider {
+  fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
+    Err(Error::Invalid("unsupported"))
+  }
+
+  fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
+    Err(Error::UnknownRelation(text.to_owned()))
+  }
+
+  fn setting(&self, _name: &str) -> Option<String> {
+    None
+  }
+
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<u32> {
+    self.open_cnt.set(self.open_cnt.get().saturating_add(1));
+    Ok(1)
+  }
+
+  fn next_batch(&self, _scan_id: u32, _limit: usize) -> ExecResult<Vec<DataRow>> {
+    Ok((0..4).map(|value| vec![OwnedDatum::Int8(value)]).collect())
+  }
+
+  fn close_scan(&self, _scan_id: u32) {
+    self.open_cnt.set(self.open_cnt.get().saturating_sub(1));
+  }
+
+  fn eval_typeof(&self, _value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
+    Ok(OwnedDatum::Text(fallback_ty.name().into()))
+  }
+}
+
+#[test]
+fn limit_drop_closes_the_unfinished_virtual_scan() -> Result<(), Box<dyn StdError>> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let open_cnt = Rc::new(Cell::new(0));
+    let host = Rc::new(SysEvalHost::new(TrackingProvider {
+      open_cnt: Rc::clone(&open_cnt),
+    }));
+    let scan = SysScanExec::new::<TrackingProvider>(42, vec![SqlType::Int8])?;
+    let mut exec = PhysExec::Limit(LimitExec::new(
+      Box::new(PhysExec::Scan(Box::new(ScanExec::Virtual(scan)))),
+      vec![SqlType::Int8],
+      1,
+      0,
+    ));
+    let mut ctx = ExecContext::<PgDialect, TrackingProvider>::new_in(TimeoutBudget::empty())
+      .with_sys_host(Rc::clone(&host));
+    let chunk = exec.next_chunk(&mut ctx).await?.expect("one row");
+    assert_eq!(chunk.row_len(), 1);
+    assert_eq!(open_cnt.get(), 1);
+    drop(exec);
+    assert_eq!(open_cnt.get(), 0, "dropping the limit must close the scan");
+    Ok::<(), Box<dyn StdError>>(())
+  })?;
+  Ok(())
 }

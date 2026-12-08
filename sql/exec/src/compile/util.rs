@@ -92,6 +92,31 @@ fn walk_expr_slot(
   false
 }
 
+/// Whether `expr` reads one column slot directly.
+pub(crate) fn expr_reads_col(plan: &PlanRef<'_>, expr_id: ExprId, col: u32) -> bool {
+  walk_expr_slot(plan, expr_id, |slot| slot == col, |_| false)
+}
+
+/// Whether `expr` or one of its `IN` operands references a subquery result.
+pub(crate) fn expr_has_subquery(plan: &PlanRef<'_>, expr_id: ExprId) -> bool {
+  let mut left_extra = Vec::new();
+  let found = walk_expr_slot(
+    plan,
+    expr_id,
+    |_| false,
+    |entry| {
+      if let Slot::Subquery(reference) = entry {
+        if let Some(left_li) = plan.expr.arg_slice(reference.left_li.clone()) {
+          left_extra.extend_from_slice(left_li);
+        }
+        return true;
+      }
+      false
+    },
+  );
+  found || left_extra.iter().any(|expr| expr_has_subquery(plan, *expr))
+}
+
 /// Collects every subquery reference reachable from `expr`.
 pub fn expr_subquery_li(plan: &PlanRef<'_>, expr_id: ExprId) -> Vec<SubqueryRef> {
   let mut out = Vec::new();

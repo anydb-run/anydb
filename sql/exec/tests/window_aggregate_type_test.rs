@@ -41,12 +41,12 @@ fn window_sum_over_integer_returns_int8() -> TestResult {
       func: WindowFuncSpec::Aggregate(AggFunc::Sum, 1),
       frame: None,
     };
-    let mut exec = PhysExec::Window(WindowExec::new(
+    let mut exec = PhysExec::Window(Box::new(WindowExec::new(
       input,
       vec![spec],
       2,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
-    ));
+    )));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][2], OwnedDatum::Int8(10));
@@ -71,7 +71,7 @@ fn integer_avg_uses_postgresql_scale() -> TestResult {
       vec![AggSpec::new(AggFunc::Avg, Some(ScalarExpr::Col(0)))],
       vec![SqlType::Numeric],
     );
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     match &row_li[0][0] {

@@ -30,6 +30,8 @@ include!("dml/autoid.rs");
 
 include!("dml/insert.rs");
 
+include!("dml/support.rs");
+
 include!("dml/update.rs");
 
 include!("dml/merge.rs");

@@ -116,16 +116,6 @@ fn box_cold<'a, D: SqlDialect, P: SysViewHostSpi>(
   Box::pin(exec.next_chunk(ctx))
 }
 
-impl ExecutorMeta for Box<ScanExec> {
-  fn name(&self) -> &'static str {
-    (**self).name()
-  }
-
-  fn out_ty(&self) -> &[SqlType] {
-    (**self).out_ty()
-  }
-}
-
 impl ExecutorMeta for ScanExec {
   fn name(&self) -> &'static str {
     match self {

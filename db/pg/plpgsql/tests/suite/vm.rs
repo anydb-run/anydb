@@ -5,13 +5,17 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
+use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
+use anydb_plpgsql::{CallCfg as PlCallCfg, Record, compile_create, invoke_trigger};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{
-  CallCfg, Diagnostic, HostExpr, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr,
-  RoutineHostSpi, RoutineOutput, RoutineStmt, RoutineVm,
+  CallCfg, Diagnostic, HostOp, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
+  RoutineOutput, RoutineStmt, RoutineVm,
 };
+
+use crate::support::MockHost;
 
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);
@@ -84,7 +88,7 @@ impl RoutineHostSpi for Host {
     Ok(())
   }
 
-  async fn eval_expr(&mut self, _expr: &HostExpr) -> Result<OwnedDatum> {
+  async fn eval_host_op(&mut self, _op: &HostOp, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Ok(OwnedDatum::Int8(5))
   }
 
@@ -119,6 +123,46 @@ impl RoutineHostSpi for Host {
   async fn checkpoint(&mut self) -> Result<()> {
     Ok(())
   }
+}
+
+#[test]
+fn trigger_returns_new_and_old_as_typed_output() {
+  let new = Record {
+    col_li: Rc::new(vec![String::from("id")]),
+    val_li: vec![OwnedDatum::Int8(7)],
+  };
+  let old = Record {
+    col_li: Rc::new(vec![String::from("id")]),
+    val_li: vec![OwnedDatum::Int8(9)],
+  };
+  let cfg = PlCallCfg {
+    trigger: true,
+    ..PlCallCfg::default()
+  };
+  let new_func = compile_create(
+    "CREATE FUNCTION trg_new() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       RETURN NEW;
+     END;
+     $$",
+  )
+  .expect("RETURN NEW compiles");
+  let mut host = MockHost::new();
+  let result =
+    invoke_trigger(&new_func, &mut host, None, Some(new.clone()), cfg).expect("RETURN NEW runs");
+  assert_eq!(result.record, Some(new));
+
+  let old_func = compile_create(
+    "CREATE FUNCTION trg_old() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       RETURN OLD;
+     END;
+     $$",
+  )
+  .expect("RETURN OLD compiles");
+  let result =
+    invoke_trigger(&old_func, &mut host, Some(old.clone()), None, cfg).expect("RETURN OLD runs");
+  assert_eq!(result.record, Some(old));
 }
 
 #[test]

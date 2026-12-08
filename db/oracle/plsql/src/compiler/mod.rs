@@ -36,7 +36,10 @@ pub const MAX_PARSE_DEPTH: u16 = 100;
 pub(crate) const MAX_NODE_CNT: u32 = 1 << 16;
 
 /// Prefix reserved for compiler-generated names.
-pub(crate) const HIDDEN: char = '\u{1}';
+///
+/// A leading `$` cannot start a user identifier, so generated names never
+/// collide with source variables.
+pub(crate) const HIDDEN: &str = "$anydb$";
 
 /// One lexical binding visible to the compiler.
 pub(crate) enum Bind {

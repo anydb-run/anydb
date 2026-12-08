@@ -15,6 +15,16 @@ pub trait ExecutorMeta {
   fn out_ty(&self) -> &[SqlType];
 }
 
+impl<T: ExecutorMeta + ?Sized> ExecutorMeta for Box<T> {
+  fn name(&self) -> &'static str {
+    (**self).name()
+  }
+
+  fn out_ty(&self) -> &[SqlType] {
+    (**self).out_ty()
+  }
+}
+
 /// One physical operator.
 #[enum_dispatch(ExecutorMeta)]
 pub enum PhysExec {
@@ -31,41 +41,41 @@ pub enum PhysExec {
   /// Row limit and offset.
   Limit(LimitExec),
   /// Exact duplicate removal.
-  Distinct(DistinctExec),
+  Distinct(Box<DistinctExec>),
   /// External merge sort.
-  Sort(SortedExec),
+  Sort(Box<SortedExec>),
   /// Hash join with a static runtime filter.
-  HashJoin(HashJoinExec),
+  HashJoin(Box<HashJoinExec>),
   /// Batched primary-key lookup join against an unpartitioned base table.
   PkLookupJoin(Box<PkLookupJoinExec>),
   /// Sort-merge join.
-  MergeJoin(MergeJoinExec),
+  MergeJoin(Box<MergeJoinExec>),
   /// Aggregation.
-  Aggregate(AggregateExec),
+  Aggregate(Box<AggregateExec>),
   /// Window evaluation.
-  Window(WindowExec),
+  Window(Box<WindowExec>),
   /// Set operation.
-  SetOp(SetOpExec),
+  SetOp(Box<SetOpExec>),
   /// Recursive CTE work-table iteration.
-  Recursive(RecursiveExec),
+  Recursive(Box<RecursiveExec>),
   /// Pre-executed scalar, `EXISTS` and `IN` subqueries.
-  Subquery(SubqueryExec),
+  Subquery(Box<SubqueryExec>),
   /// Per-row correlated scalar, `EXISTS` and `IN` subqueries.
   CorrelatedSubquery(Box<CorrelatedSubqueryExec>),
   /// Correlated `LATERAL` join.
-  LateralJoin(LateralJoinExec),
+  LateralJoin(Box<LateralJoinExec>),
   /// Recursive CTE work-table iteration rebuilt from the plan.
-  RecursiveCte(RecursiveCteExec),
+  RecursiveCte(Box<RecursiveCteExec>),
   /// One recursive work-table snapshot.
   Delta(DeltaExec),
   /// Scan source.
   Scan(Box<ScanExec>),
   /// `INSERT`.
-  Insert(InsertExec),
+  Insert(Box<InsertExec>),
   /// `UPDATE`.
-  Update(UpdateExec),
+  Update(Box<UpdateExec>),
   /// `DELETE`.
-  Delete(DeleteExec),
+  Delete(Box<DeleteExec>),
   /// `MERGE`.
   Merge(Box<MergeExec>),
   /// `ANALYZE`.
@@ -73,7 +83,7 @@ pub enum PhysExec {
   /// `START WITH ... CONNECT BY` traversal.
   Hierarchy(Box<HierarchyExec>),
   /// Dialect sequence pseudocolumn projection.
-  Sequence(SequenceExec),
+  Sequence(Box<SequenceExec>),
 }
 
 /// Boxes one child pull.
@@ -140,28 +150,28 @@ impl PhysExec {
       Self::Filter(exec) => exec.next_chunk(ctx).await,
       Self::Project(exec) => exec.next_chunk(ctx).await,
       Self::Limit(exec) => exec.next_chunk(ctx).await,
-      Self::Distinct(exec) => box_distinct(exec, ctx).await,
-      Self::Sort(exec) => box_sort(exec, ctx).await,
-      Self::HashJoin(exec) => box_hash_join(exec, ctx).await,
-      Self::PkLookupJoin(exec) => box_pk_lookup(exec, ctx).await,
-      Self::MergeJoin(exec) => box_merge_join(exec, ctx).await,
-      Self::Aggregate(exec) => box_aggregate(exec, ctx).await,
-      Self::Window(exec) => box_window(exec, ctx).await,
-      Self::SetOp(exec) => box_set_op(exec, ctx).await,
-      Self::Recursive(exec) => box_recursive(exec, ctx).await,
-      Self::Subquery(exec) => box_subquery(exec, ctx).await,
-      Self::CorrelatedSubquery(exec) => box_correlated(exec, ctx).await,
-      Self::LateralJoin(exec) => box_lateral_join(exec, ctx).await,
-      Self::RecursiveCte(exec) => box_recursive_cte(exec, ctx).await,
-      Self::Delta(exec) => box_delta(exec, ctx).await,
+      Self::Distinct(exec) => exec.next_chunk(ctx).await,
+      Self::Sort(exec) => exec.next_chunk(ctx).await,
+      Self::HashJoin(exec) => exec.next_chunk(ctx).await,
+      Self::PkLookupJoin(exec) => exec.next_chunk(ctx).await,
+      Self::MergeJoin(exec) => exec.next_chunk(ctx).await,
+      Self::Aggregate(exec) => exec.next_chunk(ctx).await,
+      Self::Window(exec) => exec.next_chunk(ctx).await,
+      Self::SetOp(exec) => exec.next_chunk(ctx).await,
+      Self::Recursive(exec) => exec.next_chunk(ctx).await,
+      Self::Subquery(exec) => exec.next_chunk(ctx).await,
+      Self::CorrelatedSubquery(exec) => exec.next_chunk(ctx).await,
+      Self::LateralJoin(exec) => exec.next_chunk(ctx).await,
+      Self::RecursiveCte(exec) => exec.next_chunk(ctx).await,
+      Self::Delta(exec) => exec.next_chunk(ctx).await,
       Self::Scan(exec) => exec.next_chunk(ctx).await,
-      Self::Insert(exec) => box_insert(exec, ctx).await,
-      Self::Update(exec) => box_update(exec, ctx).await,
-      Self::Delete(exec) => box_delete(exec, ctx).await,
-      Self::Merge(exec) => box_merge(exec, ctx).await,
-      Self::Analyze(exec) => box_analyze(exec, ctx).await,
-      Self::Hierarchy(exec) => box_hierarchy(exec, ctx).await,
-      Self::Sequence(exec) => box_sequence(exec, ctx).await,
+      Self::Insert(exec) => exec.next_chunk(ctx).await,
+      Self::Update(exec) => exec.next_chunk(ctx).await,
+      Self::Delete(exec) => exec.next_chunk(ctx).await,
+      Self::Merge(exec) => exec.next_chunk(ctx).await,
+      Self::Analyze(exec) => exec.next_chunk(ctx).await,
+      Self::Hierarchy(exec) => exec.next_chunk(ctx).await,
+      Self::Sequence(exec) => exec.next_chunk(ctx).await,
     }
   }
 
@@ -169,174 +179,6 @@ impl PhysExec {
   pub fn schema(&self) -> &[SqlType] {
     self.out_ty()
   }
-}
-
-#[inline(never)]
-fn box_distinct<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut DistinctExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_sort<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut SortedExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_hash_join<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut HashJoinExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_merge_join<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut MergeJoinExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_aggregate<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut AggregateExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_window<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut WindowExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_set_op<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut SetOpExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_recursive<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut RecursiveExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_subquery<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut SubqueryExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_lateral_join<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut LateralJoinExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_recursive_cte<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut RecursiveCteExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_delta<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut DeltaExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_insert<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut InsertExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_update<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut UpdateExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_delete<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut DeleteExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_merge<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut MergeExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_analyze<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut AnalyzeExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_hierarchy<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut HierarchyExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_sequence<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut SequenceExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_correlated<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut CorrelatedSubqueryExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-fn box_pk_lookup<'a, D: SqlDialect, P: SysViewHostSpi>(
-  exec: &'a mut PkLookupJoinExec,
-  ctx: &'a mut ExecContext<D, P>,
-) -> PullFut<'a> {
-  Box::pin(exec.next_chunk(ctx))
 }
 
 /// One row with no columns, used by `SELECT` without `FROM`.
@@ -526,15 +368,28 @@ impl FilterExec {
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
         return Ok(None);
       };
-      let row_li = chunk.into_row_li();
-      let mut keep = Vec::with_capacity(row_li.len());
-      for row in row_li {
-        if eval_row_async(ctx, |ctx| self.pred.matches_in(&row, ctx)).await? {
+      let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+      let mut keep = Vec::with_capacity(chunk.row_len());
+      for row in 0..chunk.row_len() {
+        for (col, slot) in value_li.iter_mut().enumerate() {
+          *slot = chunk.value(row, col).cloned().unwrap_or(OwnedDatum::Null);
+        }
+        if eval_row_async(ctx, |ctx| self.pred.matches_in(&value_li, ctx)).await? {
           keep.push(row);
         }
       }
       if !keep.is_empty() {
-        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), keep)?));
+        let mut col_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(chunk.col_len());
+        for col in 0..chunk.col_len() {
+          let lane = chunk.col_slice(col).unwrap_or(&[]);
+          col_li.push(
+            keep
+              .iter()
+              .map(|&row| lane.get(row).cloned().unwrap_or(OwnedDatum::Null))
+              .collect(),
+          );
+        }
+        return Ok(Some(DataChunk::from_column(self.out_ty.clone(), col_li)?));
       }
     }
   }
@@ -601,22 +456,26 @@ impl ProjectExec {
     let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
       return Ok(None);
     };
-    let mut out = Vec::with_capacity(chunk.row_len());
-    for row in chunk.into_row_li() {
+    let mut out_col_li: Vec<Vec<OwnedDatum>> = (0..self.item_li.len())
+      .map(|_| Vec::with_capacity(chunk.row_len()))
+      .collect();
+    let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    for row in 0..chunk.row_len() {
+      for (col, slot) in value_li.iter_mut().enumerate() {
+        *slot = chunk.value(row, col).cloned().unwrap_or(OwnedDatum::Null);
+      }
       if !self.has_unnest {
-        let mut projected = Vec::with_capacity(self.item_li.len());
-        for item in &self.item_li {
-          projected.push(eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?);
+        for (item, col) in self.item_li.iter().zip(out_col_li.iter_mut()) {
+          col.push(eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?);
         }
-        out.push(projected);
         continue;
       }
       let mut column_li = Vec::with_capacity(self.item_li.len());
       let mut row_cnt = 0usize;
       for item in &self.item_li {
         let value = match item.unnest_arg() {
-          Some(inner) => eval_row_async(ctx, |ctx| inner.eval_in(&row, ctx)).await?,
-          None => eval_row_async(ctx, |ctx| item.eval_in(&row, ctx)).await?,
+          Some(inner) => eval_row_async(ctx, |ctx| inner.eval_in(&value_li, ctx)).await?,
+          None => eval_row_async(ctx, |ctx| item.eval_in(&value_li, ctx)).await?,
         };
         if item.unnest_arg().is_some() {
           let item_li = unnest_item_li(value);
@@ -627,19 +486,17 @@ impl ProjectExec {
         }
       }
       for index in 0..row_cnt {
-        let mut projected = Vec::with_capacity(column_li.len());
-        for column in &column_li {
-          projected.push(match column {
+        for (column, out) in column_li.iter().zip(out_col_li.iter_mut()) {
+          out.push(match column {
             ProjectColumn::Scalar(value) => value.clone(),
             ProjectColumn::Spread(item_li) => {
               item_li.get(index).cloned().unwrap_or(OwnedDatum::Null)
             }
           });
         }
-        out.push(projected);
       }
     }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?))
+    Ok(Some(DataChunk::from_column(self.out_ty.clone(), out_col_li)?))
   }
 }
 

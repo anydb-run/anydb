@@ -5,8 +5,8 @@ use std::io;
 
 use anydb_base::{
   Error as AnydbBaseError, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag, TimeoutKind,
+  SQLSTATE_IN_FAILED_TXN, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
+  TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -112,10 +112,6 @@ pub enum Error {
   /// A persisted or transported statistics payload is malformed.
   #[error("corrupt analyze payload: {0}")]
   Analyze(&'static str),
-
-  /// A write was rejected by the tenant or database ceiling.
-  #[error("requested limit exceeds the tenant ceiling")]
-  LimitExceedsTenant,
 
   /// A write was attempted against a read-only tier.
   #[error("cannot execute write on a read-only tier")]
@@ -239,7 +235,6 @@ impl Error {
       Self::CurrvalBeforeNextval(_) => "55000",
       Self::SequenceExhausted(_) => "2200H",
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
       Self::DuplicateKey => SQLSTATE_UNIQUE_VIOLATION,
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -256,7 +251,6 @@ impl Error {
     }
     let diag = SqlDiag::new(self.sqlstate(), self.to_string());
     match self {
-      Self::LimitExceedsTenant => diag.with_hint("Use RESET to inherit the tenant limit."),
       Self::Timeout(kind @ TimeoutKind::Transaction) => diag.with_detail(kind.message()),
       _ => diag,
     }

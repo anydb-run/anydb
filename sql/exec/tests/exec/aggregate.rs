@@ -14,7 +14,7 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
     distinct_cnt.distinct = true;
     let mut distinct_arr = AggSpec::new(AggFunc::ArrayAgg, Some(ScalarExpr::Col(1)));
     distinct_arr.distinct = true;
-    let mut text_agg = PhysExec::Aggregate(AggregateExec::new(
+    let mut text_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(vec![SqlType::Text, SqlType::Int8], text_rows),
       vec![0],
       Vec::new(),
@@ -31,7 +31,7 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
         SqlType::Int8,
         SqlType::Text,
       ],
-    ));
+    )));
     let out = collect(&mut text_agg).await?;
     assert_eq!(out.len(), 2);
     let g1 = out
@@ -63,7 +63,7 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
     ];
     let mut dist_txt = AggSpec::new(AggFunc::Count, Some(ScalarExpr::Col(1)));
     dist_txt.distinct = true;
-    let mut int_agg = PhysExec::Aggregate(AggregateExec::new(
+    let mut int_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(
         vec![SqlType::Int4, SqlType::Text, SqlType::Int8],
         int_rows.clone(),
@@ -75,7 +75,7 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
         AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(2))),
       ],
       vec![SqlType::Int4, SqlType::Int8, SqlType::Int8],
-    ));
+    )));
     let int_out = collect(&mut int_agg).await?;
     assert_eq!(int_out.len(), 2);
     let k1 = int_out
@@ -85,13 +85,13 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
     assert_eq!(k1[1], OwnedDatum::Int8(1));
     assert_eq!(k1[2], OwnedDatum::Int8(5));
 
-    let mut comp_agg = PhysExec::Aggregate(AggregateExec::new(
+    let mut comp_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(vec![SqlType::Int4, SqlType::Text, SqlType::Int8], int_rows),
       vec![0, 1],
       Vec::new(),
       vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(2)))],
       vec![SqlType::Int4, SqlType::Text, SqlType::Int8],
-    ));
+    )));
     let comp_out = collect(&mut comp_agg).await?;
     assert_eq!(comp_out.len(), 2);
     Ok::<(), Box<dyn error::Error>>(())
@@ -147,8 +147,10 @@ fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
       .map(|value| vec![OwnedDatum::Int8(value % 7)])
       .collect();
     let input = value_exec(vec![SqlType::Int8], row_li);
-    let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0]).with_work_mem(1);
-    let mut exec = PhysExec::Distinct(exec);
+    let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0])
+      .with_work_mem(1)
+      .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1));
+    let mut exec = PhysExec::Distinct(Box::new(exec));
     let mut row_li = collect(&mut exec).await?;
     row_li.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
     assert_eq!(
@@ -185,7 +187,7 @@ fn spilled_group_keeps_one_row_per_key() -> TestResult {
       SpillBackend::Mem(MemSpillDevice::new()),
       1024,
     ));
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let out = collect(&mut exec).await?;
     // A single grouping key arriving in many input chunks must still produce
     // one merged row, not one row per spilled run.
@@ -207,8 +209,8 @@ fn spilled_group_keeps_one_row_per_key() -> TestResult {
 fn aggregate_without_a_spill_device_reports_the_memory_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let row_li: Vec<DataRow> = (0..2_000)
-      .map(|_| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(1)])
+    let row_li: Vec<DataRow> = (0..2_000i64)
+      .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
       .collect();
     let exec = AggregateExec::new(
       value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
@@ -218,9 +220,106 @@ fn aggregate_without_a_spill_device_reports_the_memory_limit() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8],
     )
     .with_work_mem(1024);
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let err = collect(&mut exec).await.expect_err("missing spill device");
     assert!(matches!(err, Error::WorkMemExceeded));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn aggregate_streams_disk_spill_partitions_within_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_cnt = 3_000i64;
+    let row_li: Vec<DataRow> = (0..row_cnt)
+      .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
+      .collect();
+    let exec = AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)))],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1_024);
+    let exec = exec
+      .with_spill(SpillManager::new(
+        SpillBackend::Mem(MemSpillDevice::new()),
+        1_024,
+      ))
+      .with_spill_factory(Rc::new(|| {
+        SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1_024)
+      }));
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut out = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      out.extend(chunk.into_row_li());
+    }
+    assert_eq!(out.len(), usize::try_from(row_cnt).unwrap_or(usize::MAX));
+    assert!(out.iter().all(|row| row[1] == OwnedDatum::Int8(1)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn spilled_partition_without_a_device_reports_the_memory_limit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Unique keys spill after the first fold, so reopening a partition still
+    // exceeds work_mem with neither a spill factory nor a statement spill dir.
+    let row_li: Vec<DataRow> = (0..64i64)
+      .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
+      .collect();
+    let exec = AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)))],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1)
+    .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1));
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
+    let err = collect(&mut exec)
+      .await
+      .expect_err("a reopened partition must not grow without a device");
+    assert!(matches!(err, Error::WorkMemExceeded));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn aggregate_sub_spills_a_skewed_partition_under_tight_memory() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..200)
+      .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
+      .collect();
+    let input = value_exec(vec![SqlType::Int8, SqlType::Int8], row_li);
+    let exec = AggregateExec::new(
+      input,
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)))],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1)
+    .with_spill(SpillManager::new(
+      SpillBackend::Mem(MemSpillDevice::new()),
+      1,
+    ))
+    .with_spill_factory(Rc::new(|| {
+      SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1)
+    }));
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
+    let out = collect(&mut exec).await?;
+    assert_eq!(out.len(), 200);
+    assert!(out.iter().all(|row| row[1] == OwnedDatum::Int8(1)));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

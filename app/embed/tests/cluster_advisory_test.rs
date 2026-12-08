@@ -709,6 +709,8 @@ fn pre_aborted_extended_portal_trips_query_canceled() -> TestResult {
   })
 }
 
+include!("cluster_advisory_test/shared_counts.rs");
+
 #[test]
 fn clean_instance_shutdown_releases_the_node_lease() -> TestResult {
   on_test_stack(|| {

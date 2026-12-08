@@ -637,15 +637,6 @@ impl ExecutorMeta for AnalyzeExec {
   }
 }
 
-impl ExecutorMeta for Box<AnalyzeExec> {
-  fn name(&self) -> &'static str {
-    (**self).name()
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    (**self).out_ty()
-  }
-}
-
 /// Builds the `SYS_STATS` key of one table or column.
 ///
 /// The layout mirrors every other catalog row: `b't' || table_id || b"_r"`

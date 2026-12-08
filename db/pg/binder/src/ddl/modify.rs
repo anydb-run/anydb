@@ -14,6 +14,11 @@ impl Builder {
       pg_oid,
       schema_id,
       name: hip(&sequence_name),
+      start: 1,
+      increment: 1,
+      min_value: i64::MIN,
+      max_value: i64::MAX,
+      cycle: false,
     });
     Ok(())
   }

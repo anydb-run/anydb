@@ -28,7 +28,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       ],
       old_new: true,
     };
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
         store,
         Rc::clone(&txn),
@@ -42,7 +42,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       )?
       .with_conflict(conflict)
       .with_returning(returning),
-    );
+    ));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let chunk = exec
       .next_chunk(&mut ctx)
@@ -89,10 +89,10 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
       skip_unchanged_update: false,
       allow_repeat_update: false,
     };
-    let mut exec = PhysExec::Insert(
+    let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?
         .with_conflict(conflict),
-    );
+    ));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let error = exec.next_chunk(&mut ctx).await.expect_err("second touch");
     assert_eq!(error.sqlstate(), "21000");
@@ -133,10 +133,11 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
     };
     let exec = InsertExec::new(store, Rc::clone(&txn), input, insert_cfg(Vec::new()))?
       .with_conflict(conflict)
+      .with_conflict_target(vec![ColId::new(1)])
       .with_auto_id(auto_id);
     let fetch_cnt = exec.auto_id_fetch_cnt();
     let _ = fetch_cnt;
-    let mut exec = PhysExec::Insert(exec);
+    let mut exec = PhysExec::Insert(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     exec.next_chunk(&mut ctx).await?;
     let deferred_cnt = match &exec {
@@ -186,92 +187,6 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
-}
-
-/// Dialect-neutral identifier of the read-only system view exposed by the mock.
-const SYS_READONLY_VIEW_ID: u32 = 9_005;
-
-/// Dialect-neutral name of the read-only system view exposed by the mock.
-const SYS_READONLY_VIEW_NAME: &str = "sys_readonly_view";
-
-/// Provider that classifies tenant metering objects as read-only.
-struct SystemIdProvider;
-
-impl SysViewProviderSpi for SystemIdProvider {
-  fn is_system_schema(_schema: &str) -> bool {
-    false
-  }
-
-  fn implicit_system_schema() -> Option<&'static str> {
-    None
-  }
-
-  fn system_schema_id() -> SchemaId {
-    SchemaId::new(0)
-  }
-
-  fn system_schema_name() -> &'static str {
-    ""
-  }
-
-  fn is_system_relation(_schema: &str, _name: &str) -> bool {
-    false
-  }
-
-  fn is_billing_view(_view_id: u32) -> bool {
-    false
-  }
-
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
-    false
-  }
-
-  fn is_readonly_system_id(id: u32) -> bool {
-    id < 16_384 || id == SYS_READONLY_VIEW_ID
-  }
-}
-
-impl SysViewHostSpi for SystemIdProvider {
-  fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
-    Err(Error::Invalid("system context is missing"))
-  }
-
-  fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
-    Err(Error::UnknownRelation(text.to_owned()))
-  }
-
-  fn setting(&self, _name: &str) -> Option<String> {
-    None
-  }
-
-  fn scan_row_li(&self, view_id: u32) -> ExecResult<Vec<DataRow>> {
-    Err(Error::UnknownRelation(view_id.to_string()))
-  }
-
-  fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
-    Err(Error::Invalid("system context is missing"))
-  }
-}
-
-#[test]
-fn tenant_ceiling_rejects_child_set() {
-  let mut tenant = TenantMeta::default();
-  tenant.timeout_ceiling.statement_ms = 1_000;
-  assert!(validate_timeout_set(TimeoutKind::Statement, 500, &tenant).is_ok());
-  let error = validate_timeout_set(TimeoutKind::Statement, 2_000, &tenant).expect_err("ceiling");
-  assert_eq!(error.sqlstate(), "42501");
-  let zero = validate_timeout_set(TimeoutKind::Statement, 0, &tenant).expect_err("zero");
-  assert_eq!(zero.sqlstate(), "42501");
-
-  let error =
-    reject_copy_from_system::<SystemIdProvider>(SYS_READONLY_VIEW_ID, SYS_READONLY_VIEW_NAME, |_| {
-      Err(Error::SysView {
-        sqlstate: "42501",
-        message: String::from("virtual system relations are read-only"),
-      })
-    })
-    .expect_err("read-only");
-  assert_eq!(error.sqlstate(), "42501");
 }
 
 fn table_meta_with(policy: TierPolicy) -> TableMeta {
@@ -344,7 +259,7 @@ fn update_streams_returning_with_old_and_new() -> TestResult {
         ],
         old_new: true,
       });
-    let mut exec = PhysExec::Update(exec);
+    let mut exec = PhysExec::Update(Box::new(exec));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 2);
     assert_eq!(
@@ -396,7 +311,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
         vec![int(1), text("alpha"), int(0)],
       ],
     )));
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(table_meta(), ColId::new(1))?,
         Rc::clone(&txn),
@@ -404,7 +319,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
         cfg(),
       )?
       .with_assignment_li(vec![(2, ScalarExpr::Const(int(1)))]),
-    );
+    ));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -415,7 +330,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       vec![vec![int(1), text("alpha"), int(0)]],
     )));
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(table_meta(), ColId::new(1))?,
         txn,
@@ -423,7 +338,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
         cfg(),
       )?
       .with_assignment_li(vec![(0, ScalarExpr::Const(int(2)))]),
-    );
+    ));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await
@@ -453,7 +368,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
       where_pred: None,
       out_ty: Vec::new(),
     };
-    let mut exec = PhysExec::Update(
+    let mut exec = PhysExec::Update(Box::new(
       UpdateExec::new(
         TableStore::new(table_meta(), ColId::new(1))?,
         Rc::clone(&txn),
@@ -461,7 +376,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
         cfg,
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("updated")))]),
-    );
+    ));
     exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await?;
@@ -510,7 +425,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
       ],
       old_new: true,
     });
-    let mut exec = PhysExec::Delete(exec);
+    let mut exec = PhysExec::Delete(Box::new(exec));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 1);
     assert_eq!(
@@ -547,7 +462,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
       where_pred: None,
       out_ty: Vec::new(),
     };
-    let mut exec = PhysExec::Delete(DeleteExec::new(store, txn, input, cfg));
+    let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(store, txn, input, cfg)));
     let error = exec
       .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
       .await

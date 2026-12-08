@@ -8,7 +8,7 @@ use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_sql_vm::{
   AssignStmt, DeclareStmt, Diagnostic, Error as VmError, ExceptionHandler, ExceptionWhen,
-  ExecuteStmt, HandlerKind, HostExpr, RaiseStmt, Result as VmResult, RoutineBlock,
+  ExecuteStmt, HandlerKind, HostExpr, HostOp, RaiseStmt, Result as VmResult, RoutineBlock,
   RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput, RoutinePlace, RoutineStmt,
   RoutineVm, SqlClass, SqlSource, VarKind,
 };
@@ -128,8 +128,14 @@ impl RoutineHostSpi for SessionRoutineHost {
     Ok(())
   }
 
-  async fn eval_expr(&mut self, expr: &HostExpr) -> VmResult<OwnedDatum> {
-    let sql = format!("SELECT {}", expr.sql.as_str());
+  async fn eval_host_op(&mut self, op: &HostOp, _arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    let HostOp::Sql(sql) = op else {
+      return Err(VmError::raised(Diagnostic::new(
+        "XX000",
+        "unsupported host operation",
+      )));
+    };
+    let sql = format!("SELECT {sql}");
     let (_tag, row_li) = self.run_sql(&sql).await?;
     Ok(
       row_li
@@ -264,7 +270,13 @@ impl TriggerHost for SpillTriggerHost {
       let mut vm = RoutineVm::new(host);
       match vm.run(&trigger_routine_block()).await {
         Ok(RoutineOutput::Scalar(value)) => self.vm_out = Some(value),
-        Ok(RoutineOutput::Void | RoutineOutput::Record(_) | RoutineOutput::Set(_)) => {}
+        Ok(
+          RoutineOutput::Void
+          | RoutineOutput::Record(_)
+          | RoutineOutput::Set(_)
+          | RoutineOutput::TriggerNew
+          | RoutineOutput::TriggerOld,
+        ) => {}
         Err(err) => return Err(Tier2Error::Message(err.to_string())),
       }
     }
@@ -415,7 +427,7 @@ pub fn routine_block() -> RoutineBlock {
       RoutineStmt::Assign(Box::new(AssignStmt {
         place: RoutinePlace::Variable("v".into()),
         value: RoutineExpr::HostExpr(Box::new(HostExpr {
-          sql: "40 + 2".into(),
+          op: HostOp::Sql("40 + 2".into()),
           arg_li: Vec::new(),
         })),
       })),
@@ -443,7 +455,7 @@ pub fn trigger_routine_block() -> RoutineBlock {
       RoutineStmt::Assign(Box::new(AssignStmt {
         place: RoutinePlace::Variable("v".into()),
         value: RoutineExpr::HostExpr(Box::new(HostExpr {
-          sql: "40 + 2".into(),
+          op: HostOp::Sql("40 + 2".into()),
           arg_li: Vec::new(),
         })),
       })),

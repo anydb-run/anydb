@@ -8,7 +8,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder,
-  NoSysViewProvider, PhysExec, Predicate, ValuesExec, compile,
+  NoSysViewProvider, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
@@ -361,4 +361,70 @@ fn hierarchy_streams_bounded_chunks() -> TestResult {
     assert_eq!(chunk_cnt, 3);
     Ok(())
   })
+}
+
+#[test]
+fn deep_chain_uses_the_equi_index_and_streams_paths() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let node_cnt = 5_000i64;
+    let row_li: Vec<DataRow> = (0..node_cnt)
+      .map(|id| {
+        vec![
+          OwnedDatum::Int8(id),
+          if id == 0 {
+            OwnedDatum::Null
+          } else {
+            OwnedDatum::Int8(id - 1)
+          },
+        ]
+      })
+      .collect();
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Int8],
+      row_li,
+    )));
+    let cfg = HierarchyCfg {
+      out_ty: vec![SqlType::Int8; 8],
+      base_width: 2,
+      start_with: Some(Predicate::Eq(
+        ScalarExpr::Col(0),
+        ScalarExpr::Const(OwnedDatum::Int8(0)),
+      )),
+      connect_by: Predicate::Eq(ScalarExpr::Col(2), ScalarExpr::Col(1)),
+      nocycle: false,
+      path_li: vec![anydb_plan::HierarchyPath {
+        col_slot: 0,
+        sep: String::from("/"),
+      }],
+      sibling_key_li: Vec::new(),
+      max_depth: u32::MAX,
+      uses_prior: true,
+    };
+    let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut row_cnt = 0usize;
+    let mut last_path = String::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      let rows = chunk.into_row_li();
+      row_cnt = row_cnt.saturating_add(rows.len());
+      if let Some(row) = rows.last()
+        && let Some(OwnedDatum::Text(text)) = row.get(7)
+      {
+        last_path = text.to_string();
+      }
+    }
+    assert_eq!(
+      row_cnt,
+      usize::try_from(node_cnt).unwrap_or(usize::MAX),
+      "row_cnt"
+    );
+    assert_eq!(
+      last_path.matches('/').count(),
+      usize::try_from(node_cnt).unwrap_or(0),
+      "path={last_path}"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }

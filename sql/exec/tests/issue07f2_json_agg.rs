@@ -29,13 +29,13 @@ async fn collect(
 }
 
 async fn aggregate(spec: AggSpec, input: Box<PhysExec>, out_ty: SqlType) -> TestResult<OwnedDatum> {
-  let mut exec = PhysExec::Aggregate(AggregateExec::new(
+  let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
     input,
     Vec::new(),
     Vec::new(),
     vec![spec],
     vec![out_ty],
-  ));
+  )));
   let mut ctx = ExecContext::new(TimeoutBudget::empty());
   let row_li = collect(&mut exec, &mut ctx).await?;
   Ok(
@@ -109,12 +109,12 @@ fn json_object_agg_window_preserves_pairs() -> TestResult<()> {
       ),
       frame: None,
     };
-    let mut exec = PhysExec::Window(WindowExec::new(
+    let mut exec = PhysExec::Window(Box::new(WindowExec::new(
       input,
       vec![spec],
       2,
       vec![SqlType::Text, SqlType::Int8, SqlType::Json],
-    ));
+    )));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let expected = OwnedDatum::Text(r#"{"a":1,"b":2}"#.into());

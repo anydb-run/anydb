@@ -43,11 +43,30 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   fn build_sequence_exec(&mut self, sequence: &SequencePlan) -> Result<PhysExec> {
     let child = self.build(sequence.input)?;
     let out_ty = SequenceExec::output_ty(child.schema(), sequence.call_li.len());
-    let exec = SequenceExec::new(Box::new(child), out_ty, sequence.call_li.clone())?;
+    let mut exec = SequenceExec::new(Box::new(child), out_ty, sequence.call_li.clone())?;
+    // Every occurrence carries the catalog policy the binder resolved; a plan
+    // without metadata keeps the default sequence policy.
+    let meta_li = sequence
+      .call_li
+      .iter()
+      .enumerate()
+      .map(|(index, _)| {
+        sequence.meta_li.get(index).map_or_else(SequenceMeta::default, |meta| {
+          SequenceMeta {
+            start: meta.start,
+            increment: meta.increment,
+            min_value: meta.min_value,
+            max_value: meta.max_value,
+            cycle: meta.cycle,
+          }
+        })
+      })
+      .collect();
+    exec = exec.with_meta_li(meta_li);
     let exec = match &self.sequence_state {
       Some(state) => exec.with_state(Rc::clone(state)),
       None => exec,
     };
-    Ok(PhysExec::Sequence(exec))
+    Ok(PhysExec::Sequence(Box::new(exec)))
   }
 }

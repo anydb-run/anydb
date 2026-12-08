@@ -43,11 +43,13 @@ fn replays_multiple_advisory_operations_across_suspends() {
     key: AdvisoryKey::Big(1),
     xact: false,
     blocking: true,
+    shared: false,
   };
   let second = AdvisoryOp::Acquire {
     key: AdvisoryKey::Big(2),
     xact: false,
     blocking: true,
+    shared: true,
   };
 
   assert_eq!(remote.take_reply(first), None);
@@ -73,10 +75,35 @@ fn replays_multiple_advisory_operations_across_suspends() {
 }
 
 #[test]
+fn shared_acquire_and_unlock_forward_with_their_mode() {
+  let (remote, seen) = remote(AdvisoryReply::Granted);
+  let acquire = AdvisoryOp::Acquire {
+    key: AdvisoryKey::Big(7),
+    xact: false,
+    blocking: false,
+    shared: true,
+  };
+  assert!(remote.request(acquire).is_err());
+  block_on(remote.run_pending()).expect("shared acquisition resolves");
+
+  let unlock = AdvisoryOp::Unlock {
+    key: AdvisoryKey::Big(7),
+    shared: true,
+  };
+  remote.reset_cursor();
+  assert_eq!(remote.take_reply(acquire), Some(AdvisoryReply::Granted));
+  assert!(remote.request(unlock).is_err());
+  block_on(remote.run_pending()).expect("shared unlock resolves");
+
+  assert_eq!(seen.borrow().as_slice(), &[acquire, unlock]);
+}
+
+#[test]
 fn reset_cursor_replays_the_same_reply_again() {
   let (remote, seen) = remote(AdvisoryReply::Denied);
   let op = AdvisoryOp::Unlock {
     key: AdvisoryKey::Pair(1, 2),
+    shared: true,
   };
   assert!(remote.request(op).is_err());
   block_on(remote.run_pending()).expect("operation resolves");

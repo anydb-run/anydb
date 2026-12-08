@@ -73,7 +73,7 @@ fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
       vec![SqlType::Jsonb],
       row_li.iter().map(|raw| vec![jsonb(raw)]).collect(),
     );
-    let mut sorted = PhysExec::Sort(
+    let mut sorted = PhysExec::Sort(Box::new(
       SortedExec::new(
         input,
         vec![SqlType::Jsonb],
@@ -83,8 +83,9 @@ fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
           null_order: NullOrder::Last,
         }],
       )
-      .with_work_mem(1),
-    );
+      .with_work_mem(1)
+      .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 1)),
+    ));
     let out_li = collect(&mut sorted).await?;
     let got_li: Vec<String> = out_li.iter().map(|row| jsonb_text(&row[0])).collect();
     assert_eq!(
@@ -168,7 +169,7 @@ fn hash_join_anti_null_aware_ignores_null_probe_with_nonempty_build() -> TestRes
       JoinKind::AntiNullAware,
       vec![SqlType::Int8],
     );
-    let mut exec = PhysExec::HashJoin(exec);
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
     assert!(collect(&mut exec).await?.is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -187,7 +188,7 @@ fn hash_join_matches_cross_width_integer_keys() -> TestResult {
       JoinKind::Inner,
       vec![SqlType::Int8, SqlType::Uint4],
     );
-    let mut exec = PhysExec::HashJoin(exec);
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 1);
     assert_eq!(row_li[0], vec![OwnedDatum::Uint4(1), OwnedDatum::Int8(1)]);
@@ -244,7 +245,7 @@ fn external_sort_merges_many_multi_block_runs() -> TestResult {
         .map(|value| vec![OwnedDatum::Int8(value)])
         .collect(),
     );
-    let mut exec = PhysExec::Sort(
+    let mut exec = PhysExec::Sort(Box::new(
       SortedExec::new(
         input,
         vec![SqlType::Int8],
@@ -254,8 +255,9 @@ fn external_sort_merges_many_multi_block_runs() -> TestResult {
           null_order: NullOrder::Last,
         }],
       )
-      .with_work_mem(64),
-    );
+      .with_work_mem(64)
+      .with_spill(SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), 64)),
+    ));
     let row_li = collect(&mut exec).await?;
     let expected: Vec<DataRow> = (0..3_000i64)
       .map(|value| vec![OwnedDatum::Int8(value)])
@@ -313,5 +315,74 @@ fn scratch_owner_identity_rebuilds_across_plan_allocation() -> TestResult {
   let mut scratch_mut = scratch.borrow_mut();
   let value = eval_expr_with(&second_ref, ExprId(0), &[], &slot, &mut scratch_mut)?;
   assert_eq!(value, OwnedDatum::Text("bravo".into()));
+  Ok(())
+}
+
+#[test]
+fn small_in_memory_operators_need_no_spill_dir() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Every operator below runs against the default context, which has no
+    // spill directory; a data set under `work_mem` must never open one.
+    let input = value_exec(vec![SqlType::Int8], vec![int(&[2]), int(&[1])]);
+    let mut sorted = PhysExec::Sort(Box::new(SortedExec::new(
+      input,
+      vec![SqlType::Int8],
+      vec![SortKeySpec {
+        col: 0,
+        dir: SortDir::Asc,
+        null_order: NullOrder::Last,
+      }],
+    )));
+    assert_eq!(collect(&mut sorted).await?, vec![int(&[1]), int(&[2])]);
+
+    let input = value_exec(
+      vec![SqlType::Int8],
+      vec![int(&[1]), int(&[1]), int(&[2])],
+    );
+    let mut distinct = PhysExec::Distinct(Box::new(DistinctExec::new(
+      input,
+      vec![SqlType::Int8],
+      vec![0],
+    )));
+    let mut rows = collect(&mut distinct).await?;
+    rows.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
+    assert_eq!(rows, vec![int(&[1]), int(&[2])]);
+
+    let build = value_exec(vec![SqlType::Int8], vec![int(&[1]), int(&[2])]);
+    let probe = value_exec(vec![SqlType::Int8], vec![int(&[2]), int(&[3])]);
+    let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
+      build,
+      probe,
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8],
+    )));
+    assert_eq!(
+      collect(&mut join).await?,
+      vec![vec![OwnedDatum::Int8(2), OwnedDatum::Int8(2)]]
+    );
+
+    let input = value_exec(
+      vec![SqlType::Int8],
+      vec![int(&[1]), int(&[2]), int(&[3])],
+    );
+    let mut agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      input,
+      Vec::new(),
+      Vec::new(),
+      vec![
+        AggSpec::count_star(),
+        AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(0))),
+      ],
+      vec![SqlType::Int8, SqlType::Int8],
+    )));
+    assert_eq!(
+      collect(&mut agg).await?,
+      vec![vec![OwnedDatum::Int8(3), OwnedDatum::Int8(6)]]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }

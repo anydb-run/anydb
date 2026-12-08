@@ -7,7 +7,7 @@ use core::{
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
   ArithOp, AssignStmt, CompareOp, Diagnostic, Error, ExceptionHandler, ExceptionWhen, ExecuteStmt,
-  FetchCursorStmt, ForStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
+  FetchCursorStmt, ForStmt, HandlerKind, HostOp, IfBranch, IfStmt, LogicalOp, OpenCursorStmt,
   RaiseStmt, Result, ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
   RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarKind,
   VarValue, WhileStmt,
@@ -91,7 +91,7 @@ impl RoutineHostSpi for DemoHost {
     self.open_cursor("", &[]).await
   }
 
-  async fn eval_expr(&mut self, _expr: &HostExpr) -> Result<OwnedDatum> {
+  async fn eval_host_op(&mut self, _op: &HostOp, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
 

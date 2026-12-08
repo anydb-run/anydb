@@ -12,7 +12,7 @@ impl EngineCtx {
     let cluster = MockCluster::new();
     let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
     let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
-    let auto_id = Rc::new(AutoIdCache::TiKv(
+    let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(
         TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
         cfg.autoid,
@@ -123,7 +123,7 @@ impl EngineCtx {
     transport.register_keyspace(KeyspaceSlot::Sys, keyspace.clone());
     let client = transport.client_for(keyspace.clone());
     let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
-    let auto_id = Rc::new(AutoIdCache::TiKv(
+    let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(
         TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
         cfg.autoid,
@@ -210,7 +210,7 @@ impl EngineCtx {
       node_id,
       core_id: Cell::new(0),
       catalog,
-      auto_id: Rc::new(AutoIdCache::TiKv(
+      auto_id: Rc::new(AutoIdCache::new(
         BoundedAutoIdCache::new(
           TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
           cfg.autoid,

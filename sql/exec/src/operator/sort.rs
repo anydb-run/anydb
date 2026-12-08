@@ -339,10 +339,9 @@ impl SortedExec {
       return Ok(());
     }
     let run_budget = work_mem;
-    let mut manager = self
-      .spill
-      .take()
-      .unwrap_or_else(|| SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), work_mem));
+    // The spill device is opened lazily: a data set that fits in `work_mem`
+    // must sort entirely in memory even when no spill directory is configured.
+    let mut manager = self.spill.take();
     let mut pending: Vec<DataRow> = Vec::new();
     let mut pending_byte = 0usize;
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
@@ -351,15 +350,22 @@ impl SortedExec {
         pending_byte = pending_byte.saturating_add(estimate_row_byte(&row));
         pending.push(row);
         if pending_byte > run_budget {
+          if manager.is_none() {
+            manager = Some(context_spill(ctx)?);
+          }
+          let manager = manager.as_mut().ok_or(Error::WorkMemExceeded)?;
           sort_row_li(&mut pending, &self.key_li);
-          self
-            .flush_run(&mut manager, take(&mut pending), ctx)
-            .await?;
+          self.flush_run(manager, take(&mut pending), ctx).await?;
           pending_byte = 0;
         }
       }
     }
     sort_row_li(&mut pending, &self.key_li);
+    let Some(mut manager) = manager else {
+      self.mem_row_li = pending;
+      self.initialized = true;
+      return Ok(());
+    };
     if manager.run_cnt() == 0 {
       self.mem_row_li = pending;
       self.initialized = true;
@@ -459,20 +465,22 @@ impl ExecutorMeta for SortedExec {
   }
 }
 
+/// Heap bytes retained by one datum beyond its inline slot.
+fn datum_heap_byte(value: &OwnedDatum) -> usize {
+  match value {
+    OwnedDatum::Text(v) => v.len(),
+    OwnedDatum::Bytea(v) => v.len(),
+    OwnedDatum::Jsonb(v) => v.len(),
+    OwnedDatum::Array(v) => v.as_bytes().len(),
+    OwnedDatum::Vector(v) => v.len().saturating_mul(4),
+    OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
+    _ => 0,
+  }
+}
+
 fn estimate_row_byte(row: &[OwnedDatum]) -> usize {
   let base = row.len().saturating_mul(size_of::<OwnedDatum>()) + 24;
-  let heap: usize = row
-    .iter()
-    .map(|value| match value {
-      OwnedDatum::Text(v) => v.len(),
-      OwnedDatum::Bytea(v) => v.len(),
-      OwnedDatum::Jsonb(v) => v.len(),
-      OwnedDatum::Array(v) => v.as_bytes().len(),
-      OwnedDatum::Vector(v) => v.len().saturating_mul(4),
-      OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
-      _ => 0,
-    })
-    .sum();
+  let heap: usize = row.iter().map(datum_heap_byte).sum();
   base.saturating_add(heap)
 }
 

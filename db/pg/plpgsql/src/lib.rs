@@ -26,6 +26,7 @@ mod ir;
 mod lex;
 mod parse;
 mod run;
+mod run_host;
 mod value;
 
 pub use ast::{

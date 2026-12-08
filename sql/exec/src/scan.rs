@@ -30,11 +30,13 @@ use hio::sync::Mutex;
 use ihash::{HashMap, HashSet};
 use jiff::Timestamp;
 
+#[cfg(feature = "cold_tier")]
+use crate::chunk::take_row_slice;
 use crate::{
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_row_slice},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
-  eval::SysViewHostSpi,
+  eval::{SysEvalHost, SysViewHostSpi},
   expr::Predicate,
   operator::{ExecutorMeta, PullFut},
 };

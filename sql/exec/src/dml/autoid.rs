@@ -5,15 +5,22 @@ use core::{cell::Cell, ops::RangeInclusive};
 /// Every allocation is backed by the durable `SYS_AUTOID` watermark, so a
 /// retried statement, a restarted node and a mock test all observe the same
 /// uniqueness guarantees.
-pub enum AutoIdCache {
-  /// TiKV-backed store used by every deployment and test.
-  TiKv(BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>),
-}
+pub struct AutoIdCache(pub BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>);
 
 impl AutoIdCache {
+  /// Wraps one durable allocator.
+  pub const fn new(cache: BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>>) -> Self {
+    Self(cache)
+  }
+
+  /// Borrows the durable allocator.
+  pub const fn inner(&self) -> &BoundedAutoIdCache<TiKvAutoIdStore<KvBackend>> {
+    &self.0
+  }
+
   /// Allocates one value.
   pub async fn alloc_one(&self, key: AutoIdKey, kind: AutoIdKind, now_ms: u64) -> Result<i64> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache.alloc_one(key, kind, now_ms).await;
     value.map_err(Error::AutoId)
   }
@@ -26,7 +33,7 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache.alloc_one_budget(key, kind, now_ms, budget).await;
     value.map_err(Error::AutoId)
   }
@@ -40,7 +47,7 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<RangeInclusive<i64>> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache
       .alloc_batch_budget(key, kind, count, now_ms, budget)
       .await;
@@ -55,14 +62,14 @@ impl AutoIdCache {
     next_val: i64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache.force_rebase_budget(key, kind, next_val, budget).await;
     value.map_err(Error::AutoId)
   }
 
   /// Drops one resident allocation window without touching the durable watermark.
   pub fn invalidate(&self, key: AutoIdKey) -> bool {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     cache.invalidate(key)
   }
 
@@ -75,7 +82,7 @@ impl AutoIdCache {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache
       .rebase_budget(key, kind, min_next, now_ms, budget)
       .await;
@@ -84,7 +91,7 @@ impl AutoIdCache {
 
   /// Reclaims the last unconsumed value.
   pub fn try_rollback_last(&self, key: AutoIdKey, value: i64) -> bool {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     cache.try_rollback_last(key, value)
   }
 
@@ -96,7 +103,7 @@ impl AutoIdCache {
     min_next: i64,
     now_ms: u64,
   ) -> Result<i64> {
-    let Self::TiKv(cache) = self;
+    let cache = &self.0;
     let value = cache.rebase(key, kind, min_next, now_ms).await;
     value.map_err(Error::AutoId)
   }
@@ -439,7 +446,7 @@ pub(crate) struct ConflictHit<'a> {
 /// `INSERT` executor.
 pub struct InsertExec {
   out_ty: Vec<SqlType>,
-  store: Box<TableStore>,
+  store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn>>,
   input: Box<PhysExec>,
   cfg: Box<InsertCfg>,

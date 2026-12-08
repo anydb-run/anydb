@@ -326,7 +326,7 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
     // The scan reaches TiKV; the coordinator runs the filter, projection and
     // sort. NULL `v` rows are rejected by SQL three-valued logic on both paths.
     let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
-    let mut coord = PhysExec::Sort(SortedExec::new(
+    let mut coord = PhysExec::Sort(Box::new(SortedExec::new(
       Box::new(PhysExec::Project(ProjectExec::new(
         Box::new(PhysExec::Filter(FilterExec::new(
           Box::new(push_exec),
@@ -341,10 +341,10 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
       ))),
       vec![SqlType::Int8, SqlType::Int8],
       vec![SortKeySpec::asc(0)],
-    ));
+    )));
     let pushed_row_li = collect(&mut coord).await?;
 
-    let mut local = PhysExec::Sort(SortedExec::new(
+    let mut local = PhysExec::Sort(Box::new(SortedExec::new(
       Box::new(PhysExec::Project(ProjectExec::new(
         Box::new(PhysExec::Filter(FilterExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(
@@ -362,7 +362,7 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
       ))),
       vec![SqlType::Int8, SqlType::Int8],
       vec![SortKeySpec::asc(0)],
-    ));
+    )));
     assert_eq!(coord.schema(), local.schema());
     let local_row_li = collect(&mut local).await?;
     assert_eq!(pushed_row_li, local_row_li);
@@ -396,16 +396,16 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
       SqlType::Float8,
     ];
     let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
-    let mut push_agg = PhysExec::Aggregate(AggregateExec::new(
+    let mut push_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       Box::new(push_exec),
       Vec::new(),
       Vec::new(),
       agg_spec_li(),
       agg_ty.clone(),
-    ));
+    )));
     let pushed_row_li = collect(&mut push_agg).await?;
 
-    let mut local_agg = PhysExec::Aggregate(AggregateExec::new(
+    let mut local_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       Box::new(PhysExec::Values(ValuesExec::new(
         dataset_ty(),
         local_dataset(),
@@ -414,7 +414,7 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
       Vec::new(),
       agg_spec_li(),
       agg_ty,
-    ));
+    )));
     assert_eq!(push_agg.schema(), local_agg.schema());
     let local_row_li = collect(&mut local_agg).await?;
     assert_eq!(pushed_row_li, local_row_li);
@@ -454,7 +454,7 @@ fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
     let pushed_row_li = collect(&mut push_exec).await?;
 
     let mut local = PhysExec::Limit(LimitExec::new(
-      Box::new(PhysExec::Sort(SortedExec::new(
+      Box::new(PhysExec::Sort(Box::new(SortedExec::new(
         Box::new(PhysExec::Project(ProjectExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(
             dataset_ty(),
@@ -469,7 +469,7 @@ fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
           dir: SortDir::Desc,
           null_order: NullOrder::Last,
         }],
-      ))),
+      )))),
       vec![SqlType::Int8],
       2,
       0,

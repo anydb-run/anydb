@@ -3,7 +3,7 @@ use core::future::Future;
 use anydb_base::OwnedDatum;
 use hipstr::LocalHipStr;
 
-use crate::{Result, diagnostic::Diagnostic, expr::HostExpr};
+use crate::{Result, diagnostic::Diagnostic, expr::HostOp};
 
 /// Forward-only row stream opened by [`RoutineHostSpi`].
 ///
@@ -58,8 +58,24 @@ pub trait RoutineHostSpi {
   /// Releases a cursor that the routine closed explicitly.
   fn close_cursor(&mut self, cursor: Self::Cursor) -> impl Future<Output = Result<()>>;
 
-  /// Evaluates one host expression such as an embedded SQL scalar query.
-  fn eval_expr(&mut self, expr: &HostExpr) -> impl Future<Output = Result<OwnedDatum>>;
+  /// Evaluates one typed host operation with already evaluated arguments.
+  fn eval_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<OwnedDatum>>;
+
+  /// Executes one typed host operation that may return several values.
+  ///
+  /// `OUT` parameters and bulk collection operations use this form. The
+  /// default wraps [`Self::eval_host_op`] as one value.
+  fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<Vec<OwnedDatum>>> {
+    async move { self.eval_host_op(op, arg_li).await.map(|value| vec![value]) }
+  }
 
   /// Opens a subtransaction savepoint before entering a block with handlers.
   fn push_savepoint(&mut self) -> impl Future<Output = Result<()>>;

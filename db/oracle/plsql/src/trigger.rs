@@ -11,55 +11,17 @@ use anydb_base::{ColId, OwnedDatum};
 use anydb_catalog::TableMeta;
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_vm::{
-  DeclareStmt, Error as VmError, RoutineBlock, RoutineExpr, RoutineHostSpi, RoutineOutput,
-  RoutineStmt, RoutineVm,
+  DeclareStmt, Diagnostic, Error as VmError, HostOp, Result as VmResult, RoutineBlock, RoutineExpr,
+  RoutineHostSpi, RoutineOutput, RoutineStmt, RoutineVm, TriggerEventKind,
 };
 use anydb_trigger::{Event, EventSet, Level, RowImage, RowView, Timing, TriggerMeta};
 
-use crate::{Error, Result, compile::CompiledBlock, run};
-
-/// Hidden prefix of every compiler-generated trigger variable.
-pub(crate) const TRIGGER_HIDDEN: char = '\u{1}';
-
-/// Hidden variable of `INSERTING`.
-pub(crate) const EV_INSERTING: &str = "\u{1}trg:INSERTING";
-/// Hidden variable of `UPDATING`.
-pub(crate) const EV_UPDATING: &str = "\u{1}trg:UPDATING";
-/// Hidden variable of `DELETING`.
-pub(crate) const EV_DELETING: &str = "\u{1}trg:DELETING";
+use crate::{Error, Result, compile::CompiledBlock, compiler::HIDDEN, run};
 
 /// Hidden name of one row column.
 #[must_use]
 pub fn row_var_name(space: &str, col: &str) -> String {
-  format!("{TRIGGER_HIDDEN}trg:{space}:{col}")
-}
-
-/// Hidden name of `UPDATING(col)`.
-#[must_use]
-pub fn updating_col_name(col: &str) -> String {
-  format!("{TRIGGER_HIDDEN}trg:UPDATING:{col}")
-}
-
-/// Semantic kind of one event predicate variable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EventVarKind {
-  /// `INSERTING`.
-  Inserting,
-  /// `UPDATING`.
-  Updating,
-  /// `UPDATING(col)`.
-  UpdatingCol(String),
-  /// `DELETING`.
-  Deleting,
-}
-
-/// One hidden event predicate variable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventVar {
-  /// Hidden VM variable name.
-  pub name: String,
-  /// Predicate represented by the variable.
-  pub kind: EventVarKind,
+  format!("{HIDDEN}trg:{space}:{col}")
 }
 
 /// One compiled Oracle trigger.
@@ -85,8 +47,6 @@ pub struct CompiledTrigger {
   pub new_col_li: Vec<String>,
   /// `:OLD` columns referenced by the body.
   pub old_col_li: Vec<String>,
-  /// Event predicate variables referenced by the body.
-  pub event_var_li: Vec<EventVar>,
   /// `WHEN (...)` source text, used by the runner for dispatch.
   pub when_text: Option<String>,
   /// Lowered `WHEN` predicate.
@@ -145,8 +105,14 @@ impl CompiledTrigger {
       .iter()
       .map(|col| (row_var_name("NEW", col), capture_name(col)))
       .collect();
-    let mut vm =
-      RoutineVm::<run::HostBorrow<'_, H>, OracleDialect>::with_dialect(run::HostBorrow(host));
+    let mut vm = RoutineVm::<EventHost<'_, H>, OracleDialect>::with_dialect(EventHost {
+      inner: host,
+      event,
+      table,
+      old: view.old,
+      new: view.new,
+      target_col_li,
+    });
     for (_, capture) in &capture_li {
       run::declare(&mut vm, capture, OwnedDatum::Null, false, false)?;
     }
@@ -177,8 +143,14 @@ impl CompiledTrigger {
     let value_li = self.bind_value_li(table, event, None, None, &[]);
     let mut block = self.block.block.clone();
     set_decl_value_li(&mut block, &value_li);
-    let mut vm =
-      RoutineVm::<run::HostBorrow<'_, H>, OracleDialect>::with_dialect(run::HostBorrow(host));
+    let mut vm = RoutineVm::<EventHost<'_, H>, OracleDialect>::with_dialect(EventHost {
+      inner: host,
+      event,
+      table,
+      old: None,
+      new: None,
+      target_col_li: &[],
+    });
     vm.run(&block).await?;
     Ok(())
   }
@@ -229,8 +201,14 @@ impl CompiledTrigger {
       handler_li: Vec::new(),
     };
     set_decl_value_li(&mut block, &value_li);
-    let mut vm =
-      RoutineVm::<run::HostBorrow<'_, H>, OracleDialect>::with_dialect(run::HostBorrow(host));
+    let mut vm = RoutineVm::<EventHost<'_, H>, OracleDialect>::with_dialect(EventHost {
+      inner: host,
+      event,
+      table,
+      old,
+      new,
+      target_col_li,
+    });
     match vm.run(&block).await? {
       RoutineOutput::Scalar(OwnedDatum::Bool(value)) => Ok(value),
       RoutineOutput::Scalar(OwnedDatum::Null) => Ok(false),
@@ -241,13 +219,12 @@ impl CompiledTrigger {
   fn bind_value_li(
     &self,
     table: &TableMeta,
-    event: Event,
+    _event: Event,
     old: Option<&RowImage>,
     new: Option<&RowImage>,
-    target_col_li: &[ColId],
+    _target_col_li: &[ColId],
   ) -> Vec<(String, OwnedDatum)> {
-    let mut value_li =
-      Vec::with_capacity(self.new_col_li.len() + self.old_col_li.len() + self.event_var_li.len());
+    let mut value_li = Vec::with_capacity(self.new_col_li.len() + self.old_col_li.len());
     for col in &self.new_col_li {
       let value = row_value(table, new, col);
       value_li.push((row_var_name("NEW", col), value));
@@ -256,48 +233,32 @@ impl CompiledTrigger {
       let value = row_value(table, old, col);
       value_li.push((row_var_name("OLD", col), value));
     }
-    for var in &self.event_var_li {
-      value_li.push((
-        var.name.clone(),
-        OwnedDatum::Bool(event_value(
-          &var.kind,
-          table,
-          event,
-          old,
-          new,
-          target_col_li,
-        )),
-      ));
-    }
     value_li
   }
 }
 
-fn event_value(
-  kind: &EventVarKind,
-  table: &TableMeta,
-  event: Event,
-  old: Option<&RowImage>,
-  new: Option<&RowImage>,
-  target_col_li: &[ColId],
-) -> bool {
-  match kind {
-    EventVarKind::Inserting => event == Event::Insert,
-    EventVarKind::Deleting => event == Event::Delete,
-    EventVarKind::Updating => event == Event::Update,
-    EventVarKind::UpdatingCol(col) => {
-      if event != Event::Update {
-        return false;
+impl<H: RoutineHostSpi> EventHost<'_, H> {
+  fn event_value(&self, kind: TriggerEventKind, col: Option<&OwnedDatum>) -> bool {
+    match kind {
+      TriggerEventKind::Inserting => self.event == Event::Insert,
+      TriggerEventKind::Deleting => self.event == Event::Delete,
+      TriggerEventKind::Updating => {
+        let Some(OwnedDatum::Text(col)) = col else {
+          return self.event == Event::Update;
+        };
+        if self.event != Event::Update {
+          return false;
+        }
+        let Some(col_id) = col_id_of(self.table, col.as_str()) else {
+          return false;
+        };
+        if !self.target_col_li.is_empty() {
+          return self.target_col_li.contains(&col_id);
+        }
+        let before = row_value(self.table, self.old, col.as_str());
+        let after = row_value(self.table, self.new, col.as_str());
+        before != after
       }
-      let Some(col_id) = col_id_of(table, col) else {
-        return false;
-      };
-      if !target_col_li.is_empty() {
-        return target_col_li.contains(&col_id);
-      }
-      let before = row_value(table, old, col);
-      let after = row_value(table, new, col);
-      before != after
     }
   }
 }
@@ -334,7 +295,94 @@ fn col_id_of(table: &TableMeta, name: &str) -> Option<ColId> {
 }
 
 fn capture_name(col: &str) -> String {
-  format!("{TRIGGER_HIDDEN}trg:cap:{col}")
+  format!("{HIDDEN}trg:cap:{col}")
+}
+
+/// Host wrapper answering trigger event predicates for one firing.
+struct EventHost<'a, H: RoutineHostSpi> {
+  inner: &'a mut H,
+  event: Event,
+  table: &'a TableMeta,
+  old: Option<&'a RowImage>,
+  new: Option<&'a RowImage>,
+  target_col_li: &'a [ColId],
+}
+
+impl<H: RoutineHostSpi> RoutineHostSpi for EventHost<'_, H> {
+  type Cursor = H::Cursor;
+  type Plan = H::Plan;
+
+  async fn prepare(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Plan> {
+    self.inner.prepare(sql, arg_li).await
+  }
+
+  async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
+    self.inner.exec_plan(plan).await
+  }
+
+  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
+    self.inner.open_cursor_plan(plan).await
+  }
+
+  async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
+    self.inner.exec_sql(sql, arg_li).await
+  }
+
+  async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
+    self.inner.open_cursor(sql, arg_li).await
+  }
+
+  async fn close_cursor(&mut self, cursor: Self::Cursor) -> VmResult<()> {
+    self.inner.close_cursor(cursor).await
+  }
+
+  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    if let HostOp::TriggerEvent(kind) = op {
+      let value = self.event_value(*kind, arg_li.first());
+      return Ok(OwnedDatum::Bool(value));
+    }
+    self.inner.eval_host_op(op, arg_li).await
+  }
+
+  async fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Vec<OwnedDatum>> {
+    self.inner.exec_host_op(op, arg_li).await
+  }
+
+  async fn push_savepoint(&mut self) -> VmResult<()> {
+    self.inner.push_savepoint().await
+  }
+
+  async fn release_savepoint(&mut self) -> VmResult<()> {
+    self.inner.release_savepoint().await
+  }
+
+  async fn rollback_savepoint(&mut self) -> VmResult<()> {
+    self.inner.rollback_savepoint().await
+  }
+
+  fn savepoint_depth(&self) -> usize {
+    self.inner.savepoint_depth()
+  }
+
+  async fn commit(&mut self) -> VmResult<()> {
+    self.inner.commit().await
+  }
+
+  async fn rollback(&mut self) -> VmResult<()> {
+    self.inner.rollback().await
+  }
+
+  async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {
+    self.inner.emit_notice(diagnostic).await
+  }
+
+  async fn checkpoint(&mut self) -> VmResult<()> {
+    self.inner.checkpoint().await
+  }
 }
 
 fn set_decl_value_li(block: &mut RoutineBlock, value_li: &[(String, OwnedDatum)]) {

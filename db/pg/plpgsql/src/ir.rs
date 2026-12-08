@@ -12,57 +12,6 @@ use crate::ast::{FunctionKind, ParamMode, Volatility};
 /// Hard cap on compiler recursion; matches the parser and the shared VM.
 pub const MAX_RECURSION_DEPTH: u16 = 256;
 
-/// Prefix reserved for compiler-generated host-expression statements.
-///
-/// A control character cannot occur in user SQL, so the host adapter can route
-/// these statements without inspecting or colliding with real text.
-pub const EXPR_MARKER: char = '\u{1}';
-
-/// Marks one scalar expression the host adapter must evaluate.
-pub fn host_marker(sql: &str) -> String {
-  format!("{EXPR_MARKER}h:{sql}")
-}
-
-/// Marks one `LIKE` expression evaluated by the host adapter itself.
-pub fn like_marker(case_insensitive: bool, negated: bool) -> String {
-  format!(
-    "{EXPR_MARKER}l:{}:{}",
-    u8::from(case_insensitive),
-    u8::from(negated)
-  )
-}
-
-/// Marks one string-concatenation expression evaluated by the host adapter.
-pub fn concat_marker() -> String {
-  format!("{EXPR_MARKER}c:")
-}
-
-/// Marks a record field read that must fail while the record is unassigned.
-pub fn record_marker(field: &str) -> String {
-  format!("{EXPR_MARKER}r:{field}")
-}
-
-/// Marks one array element read handled by the host adapter.
-pub fn array_get_marker() -> String {
-  format!("{EXPR_MARKER}a:get")
-}
-
-/// Marks one array element write handled by the host adapter.
-pub fn array_set_marker() -> String {
-  format!("{EXPR_MARKER}a:set")
-}
-
-/// Marks one `RAISE` format expansion handled by the host adapter.
-pub fn format_marker() -> String {
-  format!("{EXPR_MARKER}f:")
-}
-
-/// Scalar marker returned by a lowering of `RETURN NEW` in a trigger.
-pub const RETURN_NEW_MARKER: &str = "\u{1}new";
-
-/// Scalar marker returned by a lowering of `RETURN OLD` in a trigger.
-pub const RETURN_OLD_MARKER: &str = "\u{1}old";
-
 /// One compiled parameter.
 #[derive(Debug, Clone)]
 pub struct ParamDef {

@@ -270,7 +270,7 @@ impl CorrelatedSubqueryExec {
       .plan_li
       .iter()
       .any(CorrelatedSubqueryPlan::uses_outer_cell);
-    while let Some(chunk) = self.input.next_chunk(ctx).await? {
+    while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       let row_li = chunk.into_row_li();
       let mut out_li = Vec::with_capacity(row_li.len());
       for row in row_li {
@@ -386,15 +386,6 @@ impl ExecutorMeta for CorrelatedSubqueryExec {
   }
   fn out_ty(&self) -> &[SqlType] {
     &self.out_ty
-  }
-}
-
-impl ExecutorMeta for Box<CorrelatedSubqueryExec> {
-  fn name(&self) -> &'static str {
-    (**self).name()
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    (**self).out_ty()
   }
 }
 

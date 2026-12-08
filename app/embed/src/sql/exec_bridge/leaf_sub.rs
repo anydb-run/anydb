@@ -6,27 +6,14 @@ pub(super) struct SubLeafCfg<'a> {
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) table_map: &'a HashMap<TableId, TableMeta>,
   pub(super) txn: Rc<Mutex<SqlTxn>>,
-  pub(super) catalog_opt: Option<&'a EmbedCatalog>,
-  pub(super) view_li: &'a [ViewEntry],
-  pub(super) auth: &'a SessionIdentity,
-  pub(super) sys_ctx: Option<&'a SysContext>,
   pub(super) param_owned: &'a [OwnedDatum],
-  pub(super) sys_host: Option<Rc<PgHost>>,
-  /// Statement timestamp shared by nested scans.
-  pub(super) now_micro: i64,
 }
 
 pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder + 'static>> {
   let table_map = cfg.table_map.clone();
   let txn = cfg.txn;
-  let catalog_opt = cfg.catalog_opt.cloned();
-  let view_li = cfg.view_li.to_vec();
-  let auth = cfg.auth.clone();
-  let sys_ctx = cfg.sys_ctx.cloned();
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
-  let sys_host = cfg.sys_host;
-  let now_micro = cfg.now_micro;
   Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
@@ -77,14 +64,10 @@ pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder
       PlanNode::SysViewScan(scan) => build_sys_scan_exec(SysScanCfg {
         scan_id: id,
         scan,
-        catalog_opt: catalog_opt.as_ref(),
-        view_li: &view_li,
-        auth: &auth,
-        sys_ctx: sys_ctx.as_ref(),
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
-        sys_host: sys_host.clone(),
-        now_micro,
+        sys_host: None,
+        now_micro: 0,
       })
       .map(|exec| Some(Box::new(exec))),
       _ => Ok(None),
@@ -95,10 +78,6 @@ pub(super) fn build_sub_leaf(cfg: SubLeafCfg<'_>) -> Rc<RefCell<impl LeafBuilder
 pub(super) struct SysScanCfg<'a> {
   pub(super) scan_id: PlanId,
   pub(super) scan: &'a SysViewScanNode,
-  pub(super) catalog_opt: Option<&'a EmbedCatalog>,
-  pub(super) view_li: &'a [ViewEntry],
-  pub(super) auth: &'a SessionIdentity,
-  pub(super) sys_ctx: Option<&'a SysContext>,
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) param_owned: &'a [OwnedDatum],
   pub(super) sys_host: Option<Rc<PgHost>>,
@@ -209,6 +188,7 @@ pub(super) fn collect_conjunct_li(ir: &ExprIr<'_>, pred_li: &[ExprId]) -> Vec<Ex
   out
 }
 
+/// Extracts an equality point lookup on the leading `attrelid` column.
 pub(super) fn extract_sys_attrelid(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
@@ -253,31 +233,8 @@ pub(super) fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecE
   let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
     return Err(ExecError::Invalid("virtual relation is not registered"));
   };
-  let catalog = cfg
-    .catalog_opt
-    .ok_or(ExecError::Invalid("catalog snapshot is missing"))?;
-  let mut source = cfg.sys_host.as_ref().map_or_else(
-    || {
-      let mut s = SnapshotSource::new(
-        cfg.auth.tenant_id,
-        catalog.db_li.clone(),
-        catalog.schema_li.clone(),
-        catalog.table_li.clone(),
-        catalog.view_li.clone(),
-        catalog.sequence_li.clone(),
-      );
-      for view in cfg.view_li {
-        s = s.with_view_definition(view.meta.view_id, view.query_sql.clone());
-      }
-      s
-    },
-    |host| host.provider.source.clone(),
-  );
-  if cfg.sys_host.is_none() {
-    for view in cfg.view_li {
-      source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
-    }
-  }
+  // `pg_attribute` supports an `attrelid` equality point lookup; every other
+  // virtual relation streams in full.
   let attrelid = if cfg.scan.view_id == 1_249 {
     let plan_ref = PlanIr::as_ref(cfg.plan_rc);
     let eval_slot = SlotValue {
@@ -294,13 +251,13 @@ pub(super) fn build_sys_scan_exec(cfg: SysScanCfg<'_>) -> Result<PhysExec, ExecE
   } else {
     None
   };
-  let sys_ctx = cfg
-    .sys_ctx
-    .ok_or(ExecError::Invalid("system context is missing"))?;
   let out_ty: Vec<SqlType> = spec.col_li.iter().map(|col| col.sql_type).collect();
-  let provider = PgSysViewProvider::new(sys_ctx.clone(), source);
-  let row_li = provider.scan_row_attrelid(cfg.scan.view_id, attrelid)?;
-  let scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_id, row_li, out_ty.clone())?;
+  // The execution context carries the linked provider; the operator opens a
+  // streaming scan handle on its first pull.
+  let mut scan_exec = SysScanExec::new::<PgSysViewProvider>(cfg.scan.view_id, out_ty.clone())?;
+  if let Some(attrelid) = attrelid {
+    scan_exec = scan_exec.with_attrelid(attrelid);
+  }
   let mut exec = PhysExec::Scan(Box::new(ScanExec::Virtual(scan_exec)));
   if let Some(filter) = cfg.scan.filter {
     let pred = Predicate::Bound(ScalarExpr::Bound {

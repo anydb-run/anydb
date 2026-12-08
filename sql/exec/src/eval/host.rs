@@ -8,7 +8,7 @@ use std::thread_local;
 /// state such as the catalog snapshot and GUC values lives in the provider
 /// value, so the executor can evaluate system functions without knowing any
 /// concrete `db/*` type.
-pub trait SysViewHostSpi: SysViewProviderSpi {
+pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   /// Evaluates one system builtin with already evaluated arguments.
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> Result<OwnedDatum>;
 
@@ -18,8 +18,15 @@ pub trait SysViewHostSpi: SysViewProviderSpi {
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
-  /// Materializes one virtual relation.
-  fn scan_row_li(&self, view_id: u32) -> Result<Vec<DataRow>>;
+  /// Opens one streaming scan over a virtual relation.
+  ///
+  /// `key_opt` carries an optional point-lookup key, such as the
+  /// `pg_attribute.attrelid` OID pushed down from a filter.
+  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<u32>;
+  /// Pulls up to `limit` rows of one open scan.
+  fn next_batch(&self, scan_id: u32, limit: usize) -> Result<Vec<DataRow>>;
+  /// Releases one open scan.
+  fn close_scan(&self, scan_id: u32);
 
   /// Renders the SQL type name of `value` in this dialect.
   ///
@@ -111,9 +118,15 @@ impl SysViewHostSpi for NoSysViewProvider {
     None
   }
 
-  fn scan_row_li(&self, view_id: u32) -> Result<Vec<DataRow>> {
+  fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<u32> {
     Err(Error::UnknownRelation(view_id.to_string()))
   }
+
+  fn next_batch(&self, _scan_id: u32, _limit: usize) -> Result<Vec<DataRow>> {
+    Err(Error::Invalid("session context is missing for system scan"))
+  }
+
+  fn close_scan(&self, _scan_id: u32) {}
 
   fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> Result<OwnedDatum> {
     Err(Error::Invalid(
@@ -294,6 +307,21 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Reads one session setting.
   pub fn setting(&self, name: &str) -> Option<String> {
     self.provider.setting(name)
+  }
+
+  /// Opens one streaming system scan with an optional point-lookup key.
+  pub fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<u32> {
+    self.provider.open_scan(view_id, key_opt)
+  }
+
+  /// Pulls up to `limit` rows of one open scan.
+  pub fn next_batch(&self, scan_id: u32, limit: usize) -> Result<Vec<DataRow>> {
+    self.provider.next_batch(scan_id, limit)
+  }
+
+  /// Releases one open scan.
+  pub fn close_scan(&self, scan_id: u32) {
+    self.provider.close_scan(scan_id);
   }
 
   /// Waits until any contended advisory lock changes state.

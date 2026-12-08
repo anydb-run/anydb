@@ -8,10 +8,11 @@ use anydb_base::OwnedDatum;
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_vm::{
   AssignStmt, CompareOp, DiagField, Diagnostic, Error, ExceptionHandler, ExceptionWhen,
-  ExecuteStmt, FetchCursorStmt, GetDiagStmt, HandlerKind, HostExpr, IfBranch, IfStmt, LogicalOp,
-  OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, RecordValue, Result, ReturnQueryStmt,
-  ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi, RoutineOutput,
-  RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarKind, VarValue,
+  ExecuteStmt, FetchCursorStmt, GetDiagStmt, HandlerKind, HostExpr, HostOp, IfBranch, IfStmt,
+  LogicalOp, OpenCursorStmt, RaiseFormat, RaiseLevel, RaiseStmt, RecordValue, Result,
+  ReturnQueryStmt, ReturnRecordStmt, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
+  RoutineOutput, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState, VarKind,
+  VarValue,
 };
 use hio::sync::AbortSource;
 
@@ -100,7 +101,7 @@ impl RoutineHostSpi for TestHost {
     self.open_cursor("", &[]).await
   }
 
-  async fn eval_expr(&mut self, _expr: &HostExpr) -> Result<OwnedDatum> {
+  async fn eval_host_op(&mut self, _op: &HostOp, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Ok(OwnedDatum::Int8(5))
   }
 
@@ -752,7 +753,7 @@ fn nested_found_and_host_expression_is_evaluated() {
     left: Box::new(RoutineExpr::Found),
     right: Box::new(equal(
       RoutineExpr::HostExpr(Box::new(HostExpr {
-        sql: "host scalar".into(),
+        op: HostOp::Sql("host scalar".into()),
         arg_li: Vec::new(),
       })),
       int(5),

@@ -142,6 +142,24 @@ impl DataChunk {
     Some(&lane[self.cursor.min(self.len)..self.len])
   }
 
+  /// Copies the live rows at `row_li` into a new batch of this schema.
+  ///
+  /// Column lanes are gathered by index, so an operator that already knows
+  /// which rows matched never rebuilds them as record-oriented vectors.
+  pub fn select(&self, row_li: &[usize]) -> Result<Self> {
+    let start = self.cursor.min(self.len);
+    let mut col_li = Vec::with_capacity(self.col_li.len());
+    for lane in &self.col_li {
+      let live = &lane[start..self.len];
+      let mut out = Vec::with_capacity(row_li.len());
+      for &row in row_li {
+        out.push(live.get(row).cloned().unwrap_or(OwnedDatum::Null));
+      }
+      col_li.push(out);
+    }
+    Self::from_column(self.col_ty.clone(), col_li)
+  }
+
   /// Borrows one value.
   #[inline]
   pub fn value(&self, row: usize, col: usize) -> Option<&OwnedDatum> {

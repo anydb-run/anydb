@@ -21,14 +21,15 @@ mod vm;
 pub use diagnostic::{Diagnostic, ExceptionWhen, SqlClass, SqlState, is_fatal};
 pub use error::{Error, Result};
 pub use expr::{
-  ArithOp, CaseWhen, CompareOp, EvalPolicy, HostExpr, LogicalOp, RoutineExpr, TruthValue,
+  ArithOp, CaseWhen, CompareOp, EvalPolicy, HostExpr, HostOp, LogicalOp, RoutineExpr,
+  TriggerEventKind, TruthValue,
 };
 pub use host::{RoutineCursorSpi, RoutineHostSpi};
 pub use scope::{RecordValue, RoutinePlace, VarScope, VarSlot, VarValue};
 pub use stmt::{
   AssignStmt, DeclareStmt, DiagField, ExceptionHandler, ExecuteStmt, FetchCursorStmt, ForStmt,
-  GetDiagStmt, HandlerKind, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseFormat, RaiseLevel,
-  RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock,
-  RoutineStmt, SqlSource, VarKind, WhileStmt,
+  GetDiagStmt, HandlerKind, HostOpStmt, IfBranch, IfStmt, LoopStmt, OpenCursorStmt, RaiseFormat,
+  RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt, ReturnQueryStmt, ReturnRecordStmt,
+  RoutineBlock, RoutineStmt, SqlSource, TriggerImage, VarKind, WhileStmt,
 };
 pub use vm::{CallCfg, RoutineOutput, RoutineVm};

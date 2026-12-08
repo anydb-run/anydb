@@ -2,7 +2,7 @@ use hipstr::LocalHipStr;
 
 use crate::{
   diagnostic::{Diagnostic, ExceptionWhen},
-  expr::RoutineExpr,
+  expr::{HostOp, RoutineExpr},
   scope::RoutinePlace,
 };
 
@@ -166,6 +166,29 @@ pub struct ReturnNextStmt {
 pub struct ReturnRecordStmt {
   /// Record fields in declaration order.
   pub field_li: Vec<RoutineExpr>,
+}
+
+/// Trigger row image selected by `RETURN NEW` or `RETURN OLD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerImage {
+  /// The rewritten `NEW` row.
+  New,
+  /// The unchanged `OLD` row.
+  Old,
+}
+
+/// One typed host operation executed as a statement.
+///
+/// This form carries `OUT` parameter targets and bulk collection results that
+/// cannot be expressed as one scalar [`RoutineExpr::HostExpr`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostOpStmt {
+  /// Typed operation.
+  pub op: HostOp,
+  /// Arguments evaluated by the VM before the operation runs.
+  pub arg_li: Vec<RoutineExpr>,
+  /// Targets receiving every result value, in order.
+  pub into_li: Vec<RoutinePlace>,
 }
 
 /// Severity of a `RAISE` statement.
@@ -360,6 +383,10 @@ pub enum RoutineStmt {
   ReturnQuery(Box<ReturnQueryStmt>),
   /// Return one record.
   ReturnRecord(Box<ReturnRecordStmt>),
+  /// Return a trigger row image.
+  ReturnTrigger(TriggerImage),
+  /// Execute one typed host operation.
+  HostOp(Box<HostOpStmt>),
   /// Raise an application condition.
   Raise(Box<RaiseStmt>),
   /// Re-raise the diagnostic captured by the current handler.

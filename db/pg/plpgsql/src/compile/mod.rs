@@ -16,7 +16,7 @@ mod stmt;
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, CompareOp, DeclareStmt, Diagnostic, HandlerKind, IfBranch, IfStmt, LogicalOp,
+  AssignStmt, CompareOp, DeclareStmt, Diagnostic, HandlerKind, HostOp, IfBranch, IfStmt, LogicalOp,
   RaiseStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, VarKind,
 };
 use hipstr::LocalHipStr;
@@ -24,6 +24,7 @@ use ihash::{HashMap, HashMapExt};
 
 use self::{
   decl::BlockLayer,
+  expr::host_expr,
   scope::{
     ScopeFrame, Ty, VarBind, add_query_field_li, is_record_type, record_field_li_map,
     record_name_set, vm_name,
@@ -32,7 +33,7 @@ use self::{
 use crate::{
   ast::{BlockAst, FunctionAst, FunctionKind, ParamMode, ReturnAst, Stmt},
   error::{Error, Result},
-  ir::{CompiledFunction, MAX_RECURSION_DEPTH, OutCol, ParamDef, RetKind, record_marker},
+  ir::{CompiledFunction, MAX_RECURSION_DEPTH, OutCol, ParamDef, RetKind},
 };
 
 /// Root variable holding the number of caller-supplied input arguments.
@@ -385,20 +386,18 @@ impl Compiler {
     &mut self,
     vm_name: LocalHipStr<'static>,
     field: &str,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
+    _body: &mut Vec<RoutineStmt>,
+    _temp_li: &mut Vec<DeclareStmt>,
   ) -> Result<RoutineExpr> {
     let field_expr = RoutineExpr::Field {
       base: Box::new(RoutineExpr::Variable(vm_name.clone())),
       field: LocalHipStr::from(field.to_ascii_lowercase()),
     };
     match self.record_flag_li.get(vm_name.as_str()).cloned() {
-      Some(flag) => self.host_eval_marker(
-        record_marker(field),
+      Some(flag) => Ok(host_expr(
+        HostOp::RecordGet(LocalHipStr::from(field.to_ascii_lowercase())),
         vec![RoutineExpr::Variable(flag), field_expr],
-        body,
-        temp_li,
-      ),
+      )),
       None => Ok(field_expr),
     }
   }

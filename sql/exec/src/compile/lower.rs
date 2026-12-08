@@ -222,12 +222,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         index: reference.plan.index(),
       });
     }
-    Ok(PhysExec::Subquery(SubqueryExec::new(
+    Ok(PhysExec::Subquery(Box::new(SubqueryExec::new(
       Box::new(input),
       plan_li,
       Rc::clone(&self.subquery_shared),
       out_ty,
-    )))
+    ))))
   }
 
   /// Wraps a filter whose predicate carries correlated subqueries.
@@ -442,12 +442,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
             spec_li.push(self.sort_key_spec(key)?);
           }
           let top = limit.saturating_add(offset);
-          let sort = PhysExec::Sort(
+          let sort = PhysExec::Sort(Box::new(
             SortedExec::new(Box::new(child), out_ty.clone(), spec_li)
               .with_dialect::<D>()
               .with_limit(top)
               .with_work_mem(self.spill_budget(SORT_WORK_MEM)),
-          );
+          ));
           if offset == 0 {
             return Ok(sort);
           }
@@ -475,11 +475,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         } else {
           self.column_slot_li(on_li.start, on_li.end)?
         };
-        Ok(PhysExec::Distinct(
+        Ok(PhysExec::Distinct(Box::new(
           DistinctExec::new(Box::new(child), out_ty, key_col_li)
             .with_work_mem(self.spill_budget(DISTINCT_WORK_MEM))
             .with_spill(self.spill_manager(DISTINCT_WORK_MEM)),
-        ))
+        )))
       }
       PlanNode::Sort { input, key_li } => {
         let child = self.build(input)?;
@@ -493,12 +493,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         for key in key_slice {
           spec_li.push(self.sort_key_spec(key)?);
         }
-        Ok(PhysExec::Sort(
+        Ok(PhysExec::Sort(Box::new(
           SortedExec::new(Box::new(child), out_ty, spec_li)
             .with_dialect::<D>()
             .with_work_mem(self.spill_budget(SORT_WORK_MEM))
             .with_spill(self.spill_manager(SORT_WORK_MEM)),
-        ))
+        )))
       }
       PlanNode::Aggregate(agg) => self.build_aggregate(agg),
       PlanNode::Window(window) => self.build_window(window),
@@ -516,9 +516,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         let left = Box::new(self.build(left)?);
         let right = Box::new(self.build(right)?);
         let out_ty = left.schema().to_vec();
-        Ok(PhysExec::SetOp(SetOpExec::new(
+        Ok(PhysExec::SetOp(Box::new(SetOpExec::new(
           left, right, op, all, out_ty,
-        )))
+        ))))
       }
       PlanNode::Lateral { input, .. } => self.build(input),
       PlanNode::CteRef(inner) => {
@@ -569,230 +569,5 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           .ok_or(Error::Unsupported("plan node needs a storage leaf"))
       }
     }
-  }
-
-  fn build_aggregate(&mut self, agg: AggregateNode) -> Result<PhysExec> {
-    let mut child = self.build(agg.input)?;
-    let child_width = child.schema().len();
-    // Aggregate arguments, FILTER predicates and non-column grouping
-    // expressions may contain correlated subqueries. Their results are
-    // projected as extra input columns behind one `CorrelatedSubqueryExec`,
-    // then the aggregate specs read those columns instead of re-evaluating
-    // the subquery without a populated shared cell.
-    let (group_expr_li, extra_expr_li, extra_ty_li, arg_extra_li, delim_extra_li, filter_extra_li) = {
-      let plan_ref = PlanIr::as_ref(&self.plan);
-      let group_expr_li = plan_ref
-        .expr_ref_li
-        .get(agg.group_li.start as usize..agg.group_li.end as usize)
-        .ok_or(Error::Invalid("grouping range is out of range"))?
-        .to_vec();
-      let agg_ref_li = plan_ref
-        .agg_ref_li
-        .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
-        .ok_or(Error::Invalid("aggregate range is out of range"))?
-        .to_vec();
-      let mut extra_expr_li = Vec::new();
-      let mut extra_ty_li = Vec::new();
-      for expr in &group_expr_li {
-        if column_of(&plan_ref, *expr).is_none() {
-          extra_expr_li.push(*expr);
-          extra_ty_li.push(plan_ref.expr_ty(*expr).sql_type);
-        }
-      }
-      let group_extra_cnt = extra_expr_li.len();
-      let base = child_width.saturating_add(group_extra_cnt);
-      let mut arg_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut delim_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut filter_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut pos = base;
-      for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .arg
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        arg_extra_li.push(entry);
-      }
-      for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .delim
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        delim_extra_li.push(entry);
-      }
-      for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .filter
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        filter_extra_li.push(entry);
-      }
-      (
-        group_expr_li,
-        extra_expr_li,
-        extra_ty_li,
-        arg_extra_li,
-        delim_extra_li,
-        filter_extra_li,
-      )
-    };
-    let mut group_col_li = Vec::with_capacity(group_expr_li.len());
-    let mut extra_pos = 0;
-    for expr in &group_expr_li {
-      if let Some(col) = column_of(&PlanIr::as_ref(&self.plan), *expr) {
-        group_col_li.push(col);
-      } else {
-        group_col_li.push(child_width.saturating_add(extra_pos));
-        extra_pos = extra_pos.saturating_add(1);
-      }
-    }
-    // A non-column grouping expression or an aggregate operand carrying a
-    // correlated subquery is evaluated once and appended as a new column.
-    let append_cnt = extra_expr_li
-      .len()
-      .saturating_add(arg_extra_li.iter().filter(|entry| entry.is_some()).count())
-      .saturating_add(
-        delim_extra_li
-          .iter()
-          .filter(|entry| entry.is_some())
-          .count(),
-      )
-      .saturating_add(
-        filter_extra_li
-          .iter()
-          .filter(|entry| entry.is_some())
-          .count(),
-      );
-    if append_cnt > 0 {
-      let mut item_li = Vec::with_capacity(child_width.saturating_add(append_cnt));
-      for col in 0..child_width {
-        item_li.push(ScalarExpr::Col(col));
-      }
-      for expr in &extra_expr_li {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
-      let mut out_ty = child.schema().to_vec();
-      out_ty.extend(extra_ty_li);
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
-      let mut corr_li = Vec::new();
-      for expr in &extra_expr_li {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      if corr_li.is_empty() {
-        child = PhysExec::Project(ProjectExec::new(Box::new(child), item_li, out_ty));
-      } else {
-        let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
-        child = PhysExec::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
-          CorrelatedSubquerySpec {
-            out_ty,
-            input: Box::new(child),
-            mode: CorrelatedMode::Project(item_li),
-            plan_li,
-            outer,
-            parent_outer: self.outer_shared.clone(),
-            subquery: Rc::clone(&self.subquery_shared),
-          },
-        )));
-      }
-    }
-    let mut out_ty: Vec<SqlType> = group_col_li
-      .iter()
-      .map(|col| {
-        child
-          .schema()
-          .get(*col)
-          .copied()
-          .unwrap_or(SqlType::Unknown)
-      })
-      .collect();
-    let (agg_ref_li, mut spec_li, agg_ty_li) = self.compile_agg_spec(&agg)?;
-    for (pos, spec) in spec_li.iter_mut().enumerate() {
-      if let Some(Some((_, col))) = arg_extra_li.get(pos) {
-        spec.arg = Some(ScalarExpr::Col(*col));
-      }
-      if let Some(Some((_, col))) = delim_extra_li.get(pos) {
-        spec.delim = Some(ScalarExpr::Col(*col));
-      }
-      if let Some(Some((_, col))) = filter_extra_li.get(pos) {
-        spec.filter = Some(Predicate::Bound(ScalarExpr::Col(*col)));
-      }
-    }
-    out_ty.extend(agg_ty_li);
-    let grouping_set_li: Vec<Vec<usize>> = agg
-      .grouping_set_li
-      .iter()
-      .map(|set| {
-        set
-          .iter()
-          .filter_map(|pos| group_col_li.get(*pos as usize).copied())
-          .collect()
-      })
-      .collect();
-    let group_cnt = group_col_li.len();
-    let mut exec = PhysExec::Aggregate(
-      AggregateExec::new(Box::new(child), group_col_li, grouping_set_li, spec_li, out_ty)
-        .with_work_mem(self.spill_budget(AGG_WORK_MEM))
-        .with_spill(self.spill_manager(AGG_WORK_MEM)),
-    );
-    if let Some(having) = agg.having {
-      let pred = self.lane_pred(having, SlotLane::Aggregate, group_cnt, agg_ref_li);
-      let corr_li = self.correlated_subquery_li(from_ref(&having));
-      if corr_li.is_empty() {
-        let out_ty = exec.schema().to_vec();
-        exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
-      } else {
-        exec = self.wrap_correlated_filter(exec, pred, corr_li);
-      }
-    }
-    Ok(exec)
   }
 }

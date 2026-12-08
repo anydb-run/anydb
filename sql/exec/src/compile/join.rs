@@ -34,9 +34,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       result_ty.push(ty);
     }
     let base = window.input_col_len as usize;
-    let mut exec = PhysExec::Window(
+    let mut exec = PhysExec::Window(Box::new(
       WindowExec::new(Box::new(child), spec_li, base, result_ty).with_dialect::<D>(),
-    );
+    ));
     if let Some(qualify) = window.qualify {
       let pred = self.lane_pred(qualify, SlotLane::Window, base, window_ref_li);
       let corr_li = self.correlated_subquery_li(from_ref(&qualify));
@@ -106,14 +106,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred = on.map(|expr| compiler.pred(expr));
       Ok((Box::new(child), pred))
     });
-    Ok(PhysExec::LateralJoin(LateralJoinExec::new(
+    Ok(PhysExec::LateralJoin(Box::new(LateralJoinExec::new(
       Box::new(left),
       factory,
       outer,
       kind,
       out_ty,
       right_width,
-    )))
+    ))))
   }
 
   /// Lowers a recursive CTE to work-table iteration.
@@ -160,13 +160,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let child = compiler.build(step)?;
       compiler.wrap_subquery(step, child).map(Box::new)
     });
-    Ok(PhysExec::RecursiveCte(RecursiveCteExec::new(
+    Ok(PhysExec::RecursiveCte(Box::new(RecursiveCteExec::new(
       Box::new(seed),
       factory,
       all,
       out_ty,
       delta,
-    )))
+    ))))
   }
 
   fn build_join(&mut self, join: JoinNode) -> Result<PhysExec> {
@@ -208,7 +208,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
       exec = exec.with_residual(Predicate::And(pred_li));
     }
-    Ok(PhysExec::HashJoin(exec))
+    Ok(PhysExec::HashJoin(Box::new(exec)))
   }
 
   /// Builds an inner or cross join with an enclosing `WHERE` filter folded in,
@@ -359,7 +359,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
       exec = exec.with_residual(Predicate::And(pred_li));
     }
-    Ok(PhysExec::HashJoin(exec))
+    Ok(PhysExec::HashJoin(Box::new(exec)))
   }
 
   fn partition_left_conjunct_li(

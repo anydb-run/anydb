@@ -51,7 +51,7 @@ fn sum_keeps_exact_wide_integer_total() -> TestResult {
       vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(0)))],
       vec![SqlType::Numeric],
     );
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li.len(), 1);
@@ -85,8 +85,9 @@ fn top_n_keeps_only_the_smallest_rows() -> TestResult {
       dir: SortDir::Asc,
       null_order: NullOrder::Last,
     }];
-    let mut exec =
-      PhysExec::Sort(SortedExec::new(input, vec![SqlType::Int8], key_li).with_limit(3));
+    let mut exec = PhysExec::Sort(Box::new(
+      SortedExec::new(input, vec![SqlType::Int8], key_li).with_limit(3),
+    ));
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     let value_li: Vec<i64> = row_li
@@ -195,7 +196,7 @@ fn sum_float4_stays_float4() -> TestResult {
       vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(0)))],
       vec![SqlType::Float4],
     );
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert!(matches!(row_li[0][0], OwnedDatum::Float4(value) if value == 4.0));
@@ -558,7 +559,7 @@ fn sum_smallint_widens_to_int8() -> TestResult {
       vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(0)))],
       vec![SqlType::Int8],
     );
-    let mut exec = PhysExec::Aggregate(exec);
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
     let mut context = ExecContext::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut context).await?;
     assert_eq!(row_li, vec![vec![int(60_000)]]);

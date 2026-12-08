@@ -49,7 +49,7 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestEr
     vec![OwnedDatum::Text("b".into()), OwnedDatum::Int8(2)],
     vec![OwnedDatum::Null, OwnedDatum::Int8(3)],
   ];
-  let mut exec = PhysExec::Aggregate(AggregateExec::new(
+  let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
     Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Text, SqlType::Int8],
       input,
@@ -58,7 +58,7 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestEr
     set_li,
     vec![AggSpec::count_star()],
     vec![SqlType::Text, SqlType::Int8],
-  ));
+  )));
   let mut exec_ctx = ExecContext::new(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {

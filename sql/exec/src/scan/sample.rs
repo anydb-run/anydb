@@ -228,54 +228,96 @@ fn keep(rate: f64, key: &[u8]) -> bool {
   (hash as f64 / u64::MAX as f64) < rate
 }
 
-/// Virtual system view scan, materialized from rows the dialect provider
-/// already produced.
+/// Virtual system view scan streaming batches from the linked provider.
 ///
 /// The scan itself is provider-agnostic: materialization, session clamping and
-/// relation resolution belong to the linked [`SysViewProviderSpi`].
+/// relation resolution belong to the linked [`SysViewProviderSpi`]. The
+/// executor only owns the open handle and pulls one bounded batch at a time.
 pub struct SysScanExec {
   out_ty: Vec<SqlType>,
-  row_li: Vec<DataRow>,
-  cursor: usize,
+  view_id: u32,
+  /// Optional point-lookup key pushed into the provider, such as `attrelid`.
+  attrelid: Option<u32>,
+  scan_id: Option<u32>,
+  /// Type-erased close hook, used only when the operator is dropped before
+  /// exhausting the scan.
+  closer: Option<Rc<dyn ScanCloser>>,
+}
+
+/// Cold close hook of one open system scan.
+trait ScanCloser {
+  fn close_scan(&self, scan_id: u32);
+}
+
+impl<P: SysViewHostSpi> ScanCloser for SysEvalHost<P> {
+  fn close_scan(&self, scan_id: u32) {
+    SysEvalHost::close_scan(self, scan_id);
+  }
+}
+
+impl Drop for SysScanExec {
+  fn drop(&mut self) {
+    if let (Some(scan_id), Some(closer)) = (self.scan_id.take(), self.closer.take()) {
+      closer.close_scan(scan_id);
+    }
+  }
 }
 
 impl SysScanExec {
-  /// Wraps materialized rows of one virtual relation.
-  pub fn new<P: SysViewProviderSpi>(
-    _oid: u32,
-    row_li: Vec<DataRow>,
-    out_ty: Vec<SqlType>,
-  ) -> Result<Self> {
+  /// Opens a scan over one virtual relation.
+  pub fn new<P: SysViewProviderSpi>(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
     Ok(Self {
       out_ty,
-      row_li,
-      cursor: 0,
+      view_id,
+      attrelid: None,
+      scan_id: None,
+      closer: None,
     })
   }
 
-  /// Wraps materialized rows of a billing view, rejecting other relations.
-  pub fn billing<P: SysViewProviderSpi>(
-    oid: u32,
-    row_li: Vec<DataRow>,
-    out_ty: Vec<SqlType>,
-  ) -> Result<Self> {
-    if !P::is_billing_view(oid) {
+  /// Pushes an optional `attrelid` point lookup into the provider.
+  #[must_use]
+  pub const fn with_attrelid(mut self, attrelid: u32) -> Self {
+    self.attrelid = Some(attrelid);
+    self
+  }
+
+  /// Opens a scan over a billing view, rejecting other relations.
+  pub fn billing<P: SysViewProviderSpi>(view_id: u32, out_ty: Vec<SqlType>) -> Result<Self> {
+    if !P::is_billing_view(view_id) {
       return Err(Error::Unsupported("relation is not a billing view"));
     }
-    Self::new::<P>(oid, row_li, out_ty)
+    Self::new::<P>(view_id, out_ty)
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
-    if self.cursor >= self.row_li.len() {
+    ctx.checkpoint().await?;
+    let host = Rc::clone(
+      ctx
+        .sys_host
+        .as_ref()
+        .ok_or(Error::Invalid("system context is missing"))?,
+    );
+    let scan_id = match self.scan_id {
+      Some(scan_id) => scan_id,
+      None => {
+        let scan_id = host.open_scan(self.view_id, self.attrelid)?;
+        self.scan_id = Some(scan_id);
+        let closer = Rc::clone(&host) as Rc<dyn ScanCloser>;
+        self.closer = Some(closer);
+        scan_id
+      }
+    };
+    let row_li = host.next_batch(scan_id, DEFAULT_CHUNK_ROW_CNT)?;
+    if row_li.is_empty() {
+      host.close_scan(scan_id);
+      self.scan_id = None;
+      self.closer = None;
       return Ok(None);
     }
-    ctx.checkpoint().await?;
-    let Some(row_li) = take_row_slice(&mut self.row_li, &mut self.cursor) else {
-      return Ok(None);
-    };
     Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), row_li)?))
   }
 }
