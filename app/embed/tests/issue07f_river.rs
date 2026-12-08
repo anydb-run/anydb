@@ -517,6 +517,106 @@ fn partial_unique_index_absorbs_active_river_job_conflict() -> TestResult {
 }
 
 #[test]
+fn river_migration_add_bit_column_keeps_typmod_and_conflict() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TYPE river_mig_state AS ENUM ('available', 'completed', 'running', 'scheduled')",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_mig_job (id int8 PRIMARY KEY, unique_key text, \
+       state river_mig_state, payload text)",
+    )
+    .await?;
+    // River adds the bitmask column after the table already exists.
+    run_sql(
+      &mut session,
+      "ALTER TABLE river_mig_job ADD COLUMN IF NOT EXISTS unique_states BIT(8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE FUNCTION river_mig_state_in_bitmask(bitmask bit(8), state river_mig_state) \
+       RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ \
+         SELECT CASE state \
+           WHEN 'available' THEN get_bit(bitmask, 7) \
+           WHEN 'completed' THEN get_bit(bitmask, 6) \
+           ELSE 0 END = 1 $$",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE UNIQUE INDEX river_mig_unique_idx ON river_mig_job (unique_key) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
+         AND river_mig_state_in_bitmask(unique_states, state)",
+    )
+    .await?;
+    // A NULL bitmask must stay NULL instead of reading past the bit string.
+    let null_mask = run_sql(
+      &mut session,
+      "SELECT river_mig_state_in_bitmask(NULL::bit(8), 'available')",
+    )
+    .await?;
+    assert!(
+      null_mask.row_li[0][0].is_none(),
+      "NULL bitmask must stay NULL"
+    );
+
+    run_sql(
+      &mut session,
+      "INSERT INTO river_mig_job (id, unique_key, unique_states, state, payload) \
+       VALUES (1, 'k1', nullif(1::integer, 0)::bit(8), 'available', 'a')",
+    )
+    .await?;
+
+    // The added column keeps its declared width on the wire and in storage.
+    let stored = run_sql(&mut session, "SELECT unique_states FROM river_mig_job").await?;
+    assert_eq!(stored.col_li[0].type_mod, 8);
+    assert_eq!(cell_text(&stored, 0, 0), "00000001");
+
+    // The partial unique index sees the second active job as a conflict.
+    let conflict = run_sql(
+      &mut session,
+      "INSERT INTO river_mig_job (id, unique_key, unique_states, state, payload) \
+       VALUES (2, 'k1', nullif(1::integer, 0)::bit(8), 'available', 'b') \
+       ON CONFLICT (unique_key) \
+       WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL \
+         AND river_mig_state_in_bitmask(unique_states, state) \
+       DO UPDATE SET payload = 'updated' \
+       RETURNING id, payload, (xmax != 0)",
+    )
+    .await?;
+    assert_eq!(conflict.row_li.len(), 1);
+    assert_eq!(cell_text(&conflict, 0, 0), "1");
+    assert_eq!(cell_text(&conflict, 0, 1), "updated");
+    assert_eq!(cell_text(&conflict, 0, 2), "t");
+
+    // `ALTER COLUMN TYPE` must carry the new modifier as well.
+    run_sql(
+      &mut session,
+      "ALTER TABLE river_mig_job ALTER COLUMN unique_states TYPE BIT(16)",
+    )
+    .await?;
+    let widened = run_sql(&mut session, "SELECT unique_states FROM river_mig_job").await?;
+    assert_eq!(widened.col_li[0].type_mod, 16);
+
+    // A schema-qualified type name keeps its width on the ADD COLUMN path too.
+    run_sql(
+      &mut session,
+      "ALTER TABLE river_mig_job ADD COLUMN IF NOT EXISTS qualified_mask pg_catalog.bit(4)",
+    )
+    .await?;
+    let qualified = run_sql(&mut session, "SELECT qualified_mask FROM river_mig_job").await?;
+    assert_eq!(qualified.col_li[0].type_mod, 4);
+    Ok(())
+  })
+}
+
+#[test]
 fn data_modifying_cte_update_from_cte_returning() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

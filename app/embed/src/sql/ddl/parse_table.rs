@@ -509,7 +509,7 @@ where
 }
 
 /// Resolves the `bit(n)` / `varbit(n)` type modifier of a declared column.
-fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
+pub(super) fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
   let explicit = arena
     .list_slice(type_name.typmod_li)
     .first()
@@ -520,15 +520,47 @@ fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
       }) => text.replace('_', "").parse::<i32>().ok(),
       _ => None,
     });
-  match type_name.builtin {
-    Some(SqlType::Bit) => match explicit.unwrap_or(1) {
+  // A schema-qualified name such as `pg_catalog.bit` leaves `builtin` unset,
+  // so fall back to the rendered name before deciding the type's family.
+  let ty = type_name.builtin.unwrap_or_else(|| {
+    let raw = node_list_name(arena, type_name.name).unwrap_or_default();
+    resolve_type_and_elem(&raw).0
+  });
+  bit_typmod_value(ty, explicit)
+}
+
+/// Resolves the `bit(n)` / `varbit(n)` modifier of a rendered type name.
+///
+/// `ALTER TABLE` actions keep their type as source text, so the modifier is
+/// read back from the spelling instead of the AST.
+pub(super) fn bit_typmod_from_str(ty: SqlType, type_src: &str) -> PgResult<i32> {
+  if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
+    return Ok(-1);
+  }
+  let explicit = type_src.find('(').and_then(|open| {
+    let rest = type_src.get(open + 1..)?;
+    let close = rest.find(')')?;
+    rest
+      .get(..close)?
+      .trim()
+      .replace('_', "")
+      .parse::<i32>()
+      .ok()
+  });
+  bit_typmod_value(ty, explicit)
+}
+
+/// Validates an explicit bit width and applies the type's default.
+fn bit_typmod_value(ty: SqlType, explicit: Option<i32>) -> PgResult<i32> {
+  match ty {
+    SqlType::Bit => match explicit.unwrap_or(1) {
       width if width < 1 => Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "bit length must be at least 1",
       )),
       width => Ok(width),
     },
-    Some(SqlType::VarBit) => match explicit {
+    SqlType::VarBit => match explicit {
       Some(width) if width < 1 => Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "bit varying length must be at least 1",

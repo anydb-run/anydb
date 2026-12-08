@@ -125,6 +125,8 @@ pub(super) fn match_scalar_type_name(raw: &str) -> Option<SqlType> {
     "text" => SqlType::Text,
     "varchar" | "character varying" => SqlType::Varchar,
     "bpchar" | "char" | "character" => SqlType::Bpchar,
+    "bit" => SqlType::Bit,
+    "bit varying" | "varbit" => SqlType::VarBit,
     "bytea" => SqlType::Bytea,
     "uuid" => SqlType::Uuid,
     "json" => SqlType::Json,

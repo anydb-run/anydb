@@ -268,9 +268,18 @@ pub(crate) fn datum_sql_literal(datum: &OwnedDatum, col: &ColumnMeta) -> String 
     OwnedDatum::Float4(v) => format!("{v}::float4"),
     OwnedDatum::Float8(v) => format!("{v}::float8"),
     // A bit string is stored as `'0'`/`'1'` text, so the literal must carry the
-    // declared width or the binder truncates it to a single bit.
+    // declared width or the binder truncates it to a single bit. An untyped
+    // `bit` column has no width to render, and `B'...'` keeps the exact count.
     OwnedDatum::Text(v) if matches!(col.pg_type, SqlType::Bit | SqlType::VarBit) => {
-      format!("'{}'::{ty_name}", v.replace('\'', "''"))
+      if col.pg_type == SqlType::Bit
+        && col.typmod <= 0
+        && !v.is_empty()
+        && v.bytes().all(|byte| matches!(byte, b'0' | b'1'))
+      {
+        format!("B'{v}'")
+      } else {
+        format!("'{}'::{ty_name}", v.replace('\'', "''"))
+      }
     }
     OwnedDatum::Text(v) => format!("'{}'", v.replace('\'', "''")),
     OwnedDatum::Numeric(n) => n.to_string(),

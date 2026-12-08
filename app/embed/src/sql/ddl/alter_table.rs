@@ -9,7 +9,7 @@ use super::{
     DETACH_POLL_BACKOFF, DETACH_POLL_ROUND_MAX, DdlCtx, node_list_part_li, resolve_object_schema,
   },
   database_role::require_table_owner,
-  parse_table::ident_in_text,
+  parse_table::{bit_typmod, bit_typmod_from_str, ident_in_text},
   parse_util::{column_type, extract_add_col_type, node_list_name},
   partition_spec::{parse_added_col_name, parse_part_bound, strip_partition_by},
   prelude::*,
@@ -195,6 +195,9 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           let (ty, elem) = resolve_type_and_elem(type_src);
           col.pg_type = ty;
           col.elem_type = elem;
+          // A `bit(n)` width lives in the type modifier, so it must move with
+          // the type or later coercions fall back to a single bit.
+          col.typmod = bit_typmod_from_str(ty, type_src)?;
         }
       }
       AlterActionKind::AddColumn => {
@@ -212,7 +215,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           .ok()
           .unwrap_or_else(|| parse_added_col_name(&lower));
         if !col_name.is_empty() {
-          let (ty, elem_type, enum_type_oid) =
+          let (ty, elem_type, enum_type_oid, typmod) =
             if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
               match arena.node(col_def.type_name) {
                 Node::Type(tn) => {
@@ -227,15 +230,20 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
                   } else {
                     None
                   };
-                  (base, elem, enum_type_oid)
+                  (base, elem, enum_type_oid, bit_typmod(arena, tn)?)
                 }
-                _ => (SqlType::Text, None, None),
+                _ => (SqlType::Text, None, None, -1),
               }
             } else {
-              let (base, elem) = resolve_type_and_elem(extract_add_col_type(&lower, &col_name));
-              (base, elem, None)
+              let type_src = extract_add_col_type(&lower, &col_name);
+              let (base, elem) = resolve_type_and_elem(type_src);
+              let typmod = bit_typmod_from_str(base, type_src)?;
+              (base, elem, None, typmod)
             };
           let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
+          // Preserve the declared `bit(n)` / `varbit(n)` width so inserts and
+          // index predicate evaluation keep the full bit string.
+          meta.typmod = typmod;
           if let Some(elem) = elem_type {
             meta = meta.with_elem_type(elem);
           }
