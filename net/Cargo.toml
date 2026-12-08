@@ -19,9 +19,11 @@ anydb_engine_spi = { workspace = true, features = ["server"] }
 hio = { workspace = true, default-features = false, features = [
   "tcp",
   "uds",
+  "dns",
   "signal",
   "chan",
   "sync",
+  "mesh",
   "tls",
   "ext",
   "idle-poll"

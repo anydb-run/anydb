@@ -7,8 +7,8 @@
 //!
 //! Every accepted or resumed session runs as its own spawned task, so a hot
 //! grace period or a slow query never delays another connection on the same
-//! core. A session reports back through a shared completion queue and the main
-//! loop parks, reaps or aborts it.
+//! core. Accepts and completions travel through one bounded inbox, and the main
+//! loop parks, reaps or aborts each connection.
 //!
 //! A protocol may additionally implement [`CoreHook`] to observe connection
 //! lifecycle events and to deliver a protocol diagnostic when the driver
@@ -18,8 +18,8 @@ mod drain;
 mod spawn;
 mod task;
 
-use core::{cell::RefCell, future::Future, mem::take, time::Duration};
-use std::{collections::VecDeque, io::ErrorKind, rc::Rc};
+use core::{future::Future, mem::take, time::Duration};
+use std::{io::ErrorKind, rc::Rc};
 
 use anydb_engine_spi::{
   IdleSessionSpi, IdleTlsMode, InlineOutcome, ProtocolServerSpi, ResumedConn,
@@ -28,14 +28,16 @@ use hio::{
   Either, JoinHandle,
   idle::IdleKey,
   select, spawn_local,
-  sync::{AbortSource, Gate, Notify, Semaphore},
+  sync::{
+    AbortSource, Gate, Semaphore, TryRecvError,
+    mpsc::{self, Receiver, Sender},
+  },
   time::sleep,
 };
 
 pub use self::task::CoreStat;
 use self::task::{
-  DoneQueue, HandshakePermit, IncomingConn, SessionCtx, SessionEnd, park_to_resumed, run_conn,
-  run_raw,
+  CoreEvent, HandshakePermit, SessionCtx, SessionEnd, park_to_resumed, run_conn, run_raw,
 };
 use crate::{
   CancelPort, Error, IdleConnPool, IdleResume, IdleTake, IdleWake, NetListener, Shutdown,
@@ -46,6 +48,12 @@ use crate::{
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Completion bursts served before the idle readiness future gets priority.
 const IDLE_FAIR_TURN: u32 = 8;
+/// Bounded accept/completion inbox of one core.
+///
+/// A session task awaits a free slot instead of dropping its completion, and the
+/// main loop drains the inbox every turn, so the ceiling only bounds a burst
+/// that arrived while the driver was reaping or draining.
+const EVENT_INBOX_CAP: usize = 4096;
 
 /// Tunables of one generic core server.
 #[derive(Debug, Clone, Copy)]
@@ -154,12 +162,13 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   cancel: Option<CancelPort>,
   /// Stop latch.
   stop: Shutdown,
-  /// Wake-up for accepted connections and finished sessions.
-  notify: Rc<Notify>,
-  /// Accepted connections and their handshake permits waiting to be negotiated.
-  incoming: Rc<RefCell<VecDeque<IncomingConn>>>,
-  /// Sessions that parked or closed and await main-loop bookkeeping.
-  done: DoneQueue<H::Idle>,
+  /// Accepted connections and finished sessions waiting for the main loop.
+  events: Receiver<CoreEvent<H::Idle>>,
+  /// Producer half kept open for the lifetime of the server, so an empty inbox
+  /// never looks closed while accept and session tasks are still spawning.
+  events_tx: Sender<CoreEvent<H::Idle>>,
+  /// Reclaim-tick wake signal shared with the idle pool.
+  wake: Receiver<()>,
   /// Abort broadcast every unauthenticated handshake observes at drain entry.
   handshake_abort: AbortSource,
   /// Abort broadcast every live session observes after the grace period.
@@ -224,14 +233,10 @@ where
     cfg: CoreCfg,
     stop: Shutdown,
   ) -> crate::Result<Self> {
-    let notify = Rc::new(Notify::new());
     let stat = CoreStat::new();
-    let idle = IdleConnPool::new_with_notify(
-      cfg.idle_sweep,
-      cfg.idle_batch,
-      Rc::clone(&notify),
-      stat.clone(),
-    )?;
+    let (events_tx, events) = mpsc::channel(EVENT_INBOX_CAP);
+    let (wake_tx, wake) = mpsc::channel(1);
+    let idle = IdleConnPool::new_with_wake(cfg.idle_sweep, cfg.idle_batch, wake_tx, stat.clone())?;
     Ok(Self {
       handler: Rc::new(handler),
       hook: Rc::new(hook),
@@ -241,9 +246,9 @@ where
       gate: Rc::new(Gate::new()),
       cancel: None,
       stop,
-      notify,
-      incoming: Rc::new(RefCell::new(VecDeque::new())),
-      done: Rc::new(RefCell::new(VecDeque::new())),
+      events,
+      events_tx,
+      wake,
       handshake_abort: AbortSource::new(),
       shutdown_abort: AbortSource::new(),
       accept_task: None,
@@ -290,10 +295,7 @@ where
     let Some(listener) = self.listener.take() else {
       return Err(Error::State("core server is already running"));
     };
-    let listener_slot = Rc::new(RefCell::new(Some(listener)));
-    let accept_slot = Rc::clone(&listener_slot);
-    let incoming = Rc::clone(&self.incoming);
-    let notify = Rc::clone(&self.notify);
+    let events_tx = self.events_tx.clone();
     let handshake = Rc::clone(&self.handshake);
     let accept_stop = self.stop.clone();
     self.accept_task = Some(spawn_local(async move {
@@ -301,34 +303,32 @@ where
         if accept_stop.hit() {
           break;
         }
-        let Some(listener) = accept_slot.borrow_mut().take() else {
-          break;
-        };
         // Bound the unauthenticated handshakes at the accept boundary, so a
         // slowloris stalls the kernel backlog instead of spawning one task per
         // connection. Every path below returns the permit unless a transport
         // was accepted.
         let acquired = select(accept_stop.wait(), handshake.acquire(1)).await;
         let permit = match acquired {
-          Either::Left(()) => {
-            *accept_slot.borrow_mut() = Some(listener);
-            break;
-          }
+          Either::Left(()) => break,
           Either::Right(Ok(permit)) => permit,
           Either::Right(Err(err)) => {
             log::debug!("anydb_net: handshake admission failed: {err:?}");
-            *accept_slot.borrow_mut() = Some(listener);
             break;
           }
         };
         let outcome = select(accept_stop.wait(), listener.accept_raw()).await;
-        *accept_slot.borrow_mut() = Some(listener);
         match outcome {
           Either::Left(()) => break,
           Either::Right(Ok(raw)) => {
             let permit = HandshakePermit::new(Rc::clone(&handshake), permit);
-            incoming.borrow_mut().push_back((raw, permit));
-            notify.notify_one();
+            let event = CoreEvent::Incoming((raw, permit));
+            match select(accept_stop.wait(), events_tx.send(event)).await {
+              Either::Left(()) => break,
+              Either::Right(Ok(())) => {}
+              // The driver dropped its receiver or stopped; both close the
+              // accepted transport instead of leaving it queued.
+              Either::Right(Err(_)) => break,
+            }
           }
           Either::Right(Err(err)) => {
             // A failed accept must return its admission before backing off, so
@@ -340,20 +340,19 @@ where
           }
         }
       }
+      // The accept task owns the listener for its whole life, so closing here
+      // releases the port before shutdown drain reports completion.
+      let _ = listener.close().await;
     }));
     self.start_cancel_pump();
 
     let mut idle_turn = 0_u32;
     loop {
-      // Refresh the coarse wall clock each turn so idle and handshake paths
-      // hit the cached `now_us()` value instead of `SystemTime::now()`.
-      anydb_base::update_wall_clock();
-      self.reap_done().await;
+      self.reap_events().await;
       self.publish_stat();
       if self.stop.hit() {
         break;
       }
-      self.spawn_incoming();
       // Publishing after the spawn makes a session that is still handshaking
       // or running visible to the metrics reader before the loop parks.
       self.publish_stat();
@@ -365,53 +364,74 @@ where
         idle_turn = 0;
         continue;
       }
-      let notify = Rc::clone(&self.notify);
       let stop = self.stop.clone();
       if self.idle.is_empty() {
-        match select(stop.wait(), notify.notified()).await {
+        match select(stop.wait(), select(self.events.recv(), self.wake.recv())).await {
           Either::Left(()) => break,
-          Either::Right(()) => {
-            idle_turn = idle_turn.saturating_add(1);
-            continue;
+          Either::Right(Either::Left(Some(event))) => {
+            self.handle_event(event).await;
+            idle_turn = 0;
           }
+          // The server owns one sender, so the inbox cannot close meanwhile.
+          Either::Right(Either::Left(None)) | Either::Right(Either::Right(None)) => break,
+          Either::Right(Either::Right(Some(()))) => idle_turn = 0,
         }
+        continue;
       }
       let idle_fut = self.idle.next_event();
-      // A sustained accept/completion stream re-arms `notify` immediately; on
+      // A sustained accept/completion stream re-arms the inbox immediately; on
       // every fair turn the idle future is polled first so parked readiness and
       // the sweep timer cannot starve behind it.
       if idle_turn >= IDLE_FAIR_TURN {
         idle_turn = 0;
-        match select(stop.wait(), select(idle_fut, notify.notified())).await {
+        match select(
+          stop.wait(),
+          select(idle_fut, select(self.events.recv(), self.wake.recv())),
+        )
+        .await
+        {
           Either::Left(()) => break,
           Either::Right(Either::Left(wake)) => self.drive_idle(wake).await,
-          Either::Right(Either::Right(())) => idle_turn = 1,
+          Either::Right(Either::Right(Either::Left(Some(event)))) => {
+            self.handle_event(event).await;
+          }
+          Either::Right(Either::Right(Either::Left(None)))
+          | Either::Right(Either::Right(Either::Right(None))) => break,
+          Either::Right(Either::Right(Either::Right(Some(())))) => {}
         }
       } else {
-        match select(stop.wait(), select(notify.notified(), idle_fut)).await {
+        match select(
+          stop.wait(),
+          select(self.events.recv(), select(self.wake.recv(), idle_fut)),
+        )
+        .await
+        {
           Either::Left(()) => break,
-          Either::Right(Either::Left(())) => {
+          Either::Right(Either::Left(Some(event))) => {
+            self.handle_event(event).await;
             idle_turn = idle_turn.saturating_add(1);
           }
-          Either::Right(Either::Right(wake)) => {
+          Either::Right(Either::Left(None)) | Either::Right(Either::Right(Either::Left(None))) => {
+            break;
+          }
+          Either::Right(Either::Right(Either::Left(Some(())))) => {
+            idle_turn = idle_turn.saturating_add(1);
+          }
+          Either::Right(Either::Right(Either::Right(wake))) => {
             idle_turn = 0;
             self.drive_idle(wake).await;
           }
         }
       }
     }
-    self.shutdown_drain(listener_slot).await;
+    self.shutdown_drain().await;
     Ok(())
   }
 
-  /// Applies one idle wait result after refreshing the coarse wall clock.
-  ///
-  /// The clock is refreshed before idle bookkeeping runs, so a wake that
-  /// followed a long park never acts on a stale cached timestamp.
+  /// Applies one idle wait result.
   async fn drive_idle(&mut self, wake: crate::Result<IdleWake>) {
     match wake {
       Ok(wake) => {
-        anydb_base::update_wall_clock();
         self.handle_wake(wake).await;
         self.publish_stat();
       }
@@ -429,10 +449,10 @@ where
       IdleWake::Sweep => {
         let outcome = self.idle.sweep();
         for expired in outcome.expired_li {
-          self.spawn_idle_timeout(expired);
+          self.spawn_idle_timeout(expired).await;
         }
         for resumed in outcome.resumed_li {
-          self.spawn_resume(resumed);
+          self.spawn_resume(resumed).await;
         }
         for lost_id in outcome.lost_id_li {
           log::debug!("anydb_net: idle slot {lost_id} was lost");
@@ -460,6 +480,40 @@ where
           self.apply_resume(outcome, prefix).await;
         }
       }
+    }
+  }
+
+  /// Applies every accept or completion event already queued for this core.
+  async fn reap_events(&mut self) {
+    loop {
+      match self.events.try_recv() {
+        Ok(event) => self.handle_event(event).await,
+        Err(TryRecvError::Empty) => break,
+        // The server owns one sender, so this only happens while it is being
+        // torn down; the caller observes the stop latch next.
+        Err(TryRecvError::Closed) => break,
+      }
+    }
+  }
+
+  /// Applies one accept or completion event.
+  async fn handle_event(&mut self, event: CoreEvent<H::Idle>) {
+    match event {
+      CoreEvent::Incoming((raw, permit)) => {
+        let id = self.alloc_id();
+        let shutdown = self.shutdown_abort.token();
+        let handshake = self.handshake_abort.token();
+        self.spawn_raw(raw, permit, id, shutdown, handshake).await;
+      }
+      CoreEvent::Done(end) => self.handle_done(end).await,
+    }
+  }
+
+  /// Applies one session completion.
+  async fn handle_done(&mut self, end: SessionEnd<H::Idle>) {
+    match end {
+      SessionEnd::Parked(id, park) => self.park_session(id, *park).await,
+      SessionEnd::Closed(id) => self.close_id(id).await,
     }
   }
 
@@ -593,7 +647,7 @@ where
     match outcome.take {
       Some(IdleTake::Resumed(mut resumed)) => {
         resumed.rx_prefix = prefix;
-        self.spawn_resume(*resumed);
+        self.spawn_resume(*resumed).await;
       }
       Some(IdleTake::Closed(id)) => {
         log::debug!("anydb_net: idle connection {id} hung up");

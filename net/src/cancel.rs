@@ -1,11 +1,13 @@
 //! Cross-core cancellation routing keyed by session identifier.
 //!
-//! Every core owns one unbounded MPMC inbox and one [`CancelRegistry`]. A
+//! Every core owns one segmented MPSC inbox and one [`CancelRegistry`]. A
 //! cancel request may arrive on any core, so the listener routes the request to
 //! the inbox of the core derived from `pid % core_cnt`; that core verifies the
 //! secret in constant time and aborts the matching session through an
-//! [`AbortSource`]. The channel handles are `Send + Sync`, so the router itself
-//! never touches a lock on the hot path.
+//! [`AbortSource`]. Payload blocks allocate lazily and grow with actual
+//! cancellation traffic, so an idle core pins no per-connection slot memory.
+//! The producer handles are `Send + Sync`, so the router itself never touches a
+//! lock on the hot path.
 
 use core::{cell::RefCell, hint::black_box};
 use std::rc::Rc;
@@ -13,6 +15,7 @@ use std::rc::Rc;
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
+  mesh::{MpscInbox, MpscPush},
   select,
   sync::{AbortSource, AbortToken},
 };
@@ -34,12 +37,11 @@ pub const MAX_CANCEL_SECRET_LEN: usize = 256;
 pub const MIN_CANCEL_SECRET_LEN: usize = 4;
 /// Width of the compact keyed MAC that replaces a stored clear-text secret.
 pub const CANCEL_KEY_LEN: usize = 16;
-/// Capacity of one core's cancel inbox.
+/// Inline secret bytes carried without a heap allocation.
 ///
-/// `CancelRequest` frames are unauthenticated, so an unbounded inbox would let
-/// a flood exhaust a compute node. Cancellation is best effort; a full inbox
-/// drops the request exactly like a lost network packet.
-const CANCEL_INBOX_CAP: usize = 1024;
+/// PostgreSQL sends a four-byte protocol 3.0 secret or a sixteen-byte derived
+/// key, so both stay inline; longer secrets spill to an exact-size box.
+const INLINE_CANCEL_SECRET_LEN: usize = 16;
 /// Attempts made to read the operating-system CSPRNG.
 const CORE_KEY_RNG_ATTEMPT: usize = 8;
 
@@ -104,6 +106,11 @@ fn truncate_mac(tag: hmac::Tag) -> CancelKey {
 }
 
 /// Constant-time byte comparison.
+///
+/// The pinned `ring` release deprecates its public slice comparison, so the
+/// branch-free accumulator below keeps the comparison constant-time without a
+/// lint exception.
+#[inline]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
   if left.len() != right.len() {
     return false;
@@ -133,15 +140,52 @@ fn default_core_key() -> Result<[u8; CANCEL_KEY_LEN]> {
   ))
 }
 
+/// Secret bytes of one cancel request, inline below the boxed threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CancelSecret {
+  /// Secret that fits in [`INLINE_CANCEL_SECRET_LEN`] bytes.
+  Inline {
+    /// Valid byte count.
+    len: u8,
+    /// Zero-padded inline bytes.
+    buf: [u8; INLINE_CANCEL_SECRET_LEN],
+  },
+  /// Longer secret stored at its exact length.
+  Boxed(Box<[u8]>),
+}
+
+impl CancelSecret {
+  /// Copies a validated protocol secret into its compact form.
+  fn new(secret: &[u8]) -> Self {
+    if secret.len() <= INLINE_CANCEL_SECRET_LEN {
+      let mut buf = [0_u8; INLINE_CANCEL_SECRET_LEN];
+      buf[..secret.len()].copy_from_slice(secret);
+      Self::Inline {
+        len: secret.len() as u8,
+        buf,
+      }
+    } else {
+      Self::Boxed(secret.into())
+    }
+  }
+
+  /// Valid secret bytes.
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Inline { len, buf } => &buf[..usize::from(*len)],
+      Self::Boxed(secret) => secret,
+    }
+  }
+}
+
 /// A cancel request payload carried across cores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelReq {
   /// Target session/backend identifier.
   pub pid: u32,
-  /// Number of valid bytes in `secret`.
-  pub secret_len: u16,
-  /// Secret key, zero padded beyond `secret_len`.
-  pub secret: [u8; MAX_CANCEL_SECRET_LEN],
+  /// Compact secret carried by the request.
+  secret: CancelSecret,
 }
 
 impl CancelReq {
@@ -150,42 +194,66 @@ impl CancelReq {
     if !(MIN_CANCEL_SECRET_LEN..=MAX_CANCEL_SECRET_LEN).contains(&secret.len()) {
       return None;
     }
-    let mut buf = [0u8; MAX_CANCEL_SECRET_LEN];
-    buf[..secret.len()].copy_from_slice(secret);
     Some(Self {
       pid,
-      secret_len: secret.len() as u16,
-      secret: buf,
+      secret: CancelSecret::new(secret),
     })
   }
 
   /// Valid secret bytes.
   #[inline]
   pub fn secret_slice(&self) -> &[u8] {
-    let len = usize::from(self.secret_len).min(MAX_CANCEL_SECRET_LEN);
-    &self.secret[..len]
+    self.secret.as_slice()
   }
 }
 
-/// Receiver half of one core's cancel inbox.
-type CancelRx = MAsyncRx<mpmc::Ring<CancelReq>>;
-/// Sender half of one core's cancel inbox.
-type CancelTx = MAsyncTx<mpmc::Ring<CancelReq>>;
+/// Producer handle to one core's cancel inbox.
+#[derive(Clone)]
+struct CancelPush {
+  /// Payload queue of the destination core.
+  req: MpscPush<'static, CancelReq>,
+  /// One-slot wake signal of the destination core.
+  wake: MAsyncTx<mpmc::Ring<()>>,
+}
+
+// SAFETY: `MpscPush::push` is the lock-free multi-producer entry of `MpscInbox`
+// and is safe from any thread; the router never pops, so sharing the handle
+// across cores only exposes the producer side of the single-consumer contract.
+unsafe impl Sync for CancelPush {}
 
 /// Routes cancel requests from any core to the core that owns the pid.
 #[derive(Clone)]
 pub struct CancelHub {
   /// Cores the router can address.
   core_cnt: usize,
-  /// One sender per destination core.
-  tx_li: Vec<CancelTx>,
+  /// One producer per destination core.
+  tx_li: Vec<CancelPush>,
 }
 
 /// Receive end of one core's cancel inbox.
-#[derive(Clone)]
 pub struct CancelPort {
-  /// Messages routed to this core.
-  rx: CancelRx,
+  /// Segmented payload inbox drained by the owning core.
+  inbox: &'static MpscInbox<CancelReq>,
+  /// One-slot wake signal consumed before the inbox is drained.
+  wake: MAsyncRx<mpmc::Ring<()>>,
+}
+
+// SAFETY: the port is moved to exactly one owning core before it is drained, and
+// producers never pop. Sharing a reference only exposes the receive path to the
+// core that already owns it, matching the single-consumer contract.
+unsafe impl Send for CancelPort {}
+// SAFETY: `MpscInbox::try_pop` is thread-safe at the queue level, and the
+// configuration handoff clones a port before exactly one clone is moved to the
+// owning core; no two cores drain the same port concurrently.
+unsafe impl Sync for CancelPort {}
+
+impl Clone for CancelPort {
+  fn clone(&self) -> Self {
+    Self {
+      inbox: self.inbox,
+      wake: self.wake.clone(),
+    }
+  }
 }
 
 impl CancelHub {
@@ -193,14 +261,23 @@ impl CancelHub {
   ///
   /// `core_cnt` is clamped to `1..=i32::MAX` so every generated pid fits a
   /// signed 32-bit wire identifier and maps to a valid core.
+  ///
+  /// The inboxes are leaked on purpose: a routing handle borrows its inbox and
+  /// may outlive the hub clone that produced it, while the owning port is moved
+  /// to another core. A hub is built once at boot, so the leak is bounded by
+  /// the configured core count.
   pub fn new(core_cnt: usize) -> (Self, Vec<CancelPort>) {
     let core_cnt = core_cnt.clamp(1, i32::MAX as usize);
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut port_li = Vec::with_capacity(core_cnt);
     for _ in 0..core_cnt {
-      let (tx, rx) = mpmc::bounded_async::<CancelReq>(CANCEL_INBOX_CAP);
-      tx_li.push(tx);
-      port_li.push(CancelPort { rx });
+      let inbox: &'static MpscInbox<CancelReq> = Box::leak(Box::new(MpscInbox::new()));
+      let (wake, rx) = mpmc::bounded_async::<()>(1);
+      tx_li.push(CancelPush {
+        req: inbox.producer(),
+        wake,
+      });
+      port_li.push(CancelPort { inbox, wake: rx });
     }
     (Self { core_cnt, tx_li }, port_li)
   }
@@ -241,18 +318,33 @@ impl CancelHub {
 
   /// Sends one cancel request to the owning core without blocking.
   ///
-  /// Returns `false` when that inbox is already closed.
+  /// Returns `false` when the destination core has already dropped its port.
   #[inline]
   pub fn route(&self, req: &CancelReq) -> bool {
-    self.tx_li[self.owner_of(req.pid)].try_send(*req).is_ok()
+    let tx = &self.tx_li[self.owner_of(req.pid)];
+    tx.req.push(req.clone());
+    // A full one-slot wake ring already carries a pending signal, so a dropped
+    // token loses no request: the owner drains the payload inbox before it
+    // waits on the ring again.
+    match tx.wake.try_send(()) {
+      Ok(()) => true,
+      Err(err) => err.is_full(),
+    }
   }
 }
 
 impl CancelPort {
   /// Waits for the next request routed here; `None` means the hub was dropped.
-  #[inline]
+  ///
+  /// The payload inbox is drained before every wait, so a coalesced wake token
+  /// never strands a request that was already published.
   pub async fn recv(&self) -> Option<CancelReq> {
-    self.rx.recv().await.ok()
+    loop {
+      if let Some(req) = self.inbox.try_pop() {
+        return Some(req);
+      }
+      self.wake.recv().await.ok()?;
+    }
   }
 }
 

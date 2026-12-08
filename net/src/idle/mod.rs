@@ -13,7 +13,6 @@ mod outcome;
 
 use core::{
   cell::{Cell, RefCell},
-  future::pending,
   mem::{replace, size_of},
   time::Duration,
 };
@@ -21,10 +20,9 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
-  Either, ReclaimHook, ReclaimId,
+  ReclaimHook, ReclaimId,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
-  select,
-  sync::{AbortToken, Notify},
+  sync::{AbortToken, mpsc},
   time::timeout_at,
   try_register_reclaim, unregister_reclaim,
 };
@@ -51,14 +49,14 @@ struct ReclaimTick {
   /// Whether slab pages or arena blocks may still need a reclaim pass.
   dirty: Cell<bool>,
   /// Driver wake-up so an empty pool still runs the 1 Hz reclaim pass.
-  wake: Rc<Notify>,
+  wake: mpsc::Sender<()>,
   /// Live connection counters shared with the owning core server.
   stat: RefCell<CoreStat>,
 }
 
 impl ReclaimTick {
-  /// Creates a flag that is not yet due and wakes `wake` when it fires.
-  fn new(wake: Rc<Notify>, stat: CoreStat) -> Self {
+  /// Creates a flag that is not yet due and wakes the driver when it fires.
+  fn new(wake: mpsc::Sender<()>, stat: CoreStat) -> Self {
     Self {
       due: Cell::new(false),
       dirty: Cell::new(false),
@@ -78,7 +76,9 @@ impl ReclaimHook for ReclaimTick {
   #[inline]
   fn on_reclaim(&self, _now_ns: u64) {
     self.due.set(true);
-    self.wake.notify_one();
+    // A full one-slot ring already carries a pending wake, so dropping this
+    // token cannot leave the driver asleep with reclamation still due.
+    let _ = self.wake.try_send(());
   }
 
   /// A clean core with no active or parked connection has nothing to release,
@@ -95,13 +95,17 @@ impl ReclaimHook for ReclaimTick {
 }
 
 /// Serialized overlay retained by one parked connection.
+///
+/// Both tiers live inline: a million parked connections thus hold no
+/// per-connection overlay wrapper allocation, and a cold Tier 2A slot carries
+/// only the arena block index, offset and length.
 enum IdleOverlayState {
   /// No overlay is retained.
   None,
   /// Tier 1 hot serialized overlay.
-  Hot(Box<DehydratedOverlay>),
+  Hot(DehydratedOverlay),
   /// Tier 2A cold overlay packed into the shared arena.
-  Deep(Box<DeepOverlay>),
+  Deep(DeepOverlay),
 }
 
 /// One dehydrated connection stored inline inside [`IdleTcpSet`].
@@ -233,22 +237,23 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns the driver failure of the underlying idle set.
   pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
-    Self::new_with_notify(sweep, batch, Rc::new(Notify::new()), CoreStat::new())
+    let (wake, _rx) = mpsc::channel(1);
+    Self::new_with_wake(sweep, batch, wake, CoreStat::new())
   }
 
-  /// Creates an empty idle pool whose reclaim tick also wakes `wake`.
+  /// Creates an empty idle pool whose reclaim tick also wakes the driver.
   ///
-  /// A driver loop that parks on the same [`Notify`] keeps reaping slab pages
+  /// A driver loop that awaits the paired receiver keeps reaping slab pages
   /// even after the last parked connection disappeared. `stat` lets the reclaim
   /// hook stay dormant while the core owns no active or parked connection.
   ///
   /// # Errors
   ///
   /// Returns the driver failure of the underlying idle set.
-  pub(crate) fn new_with_notify(
+  pub(crate) fn new_with_wake(
     sweep: Duration,
     batch: usize,
-    wake: Rc<Notify>,
+    wake: mpsc::Sender<()>,
     stat: CoreStat,
   ) -> Result<Self> {
     let set = idle_set_with()?;
@@ -286,8 +291,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false,
-  /// [`Error::State`] if `io.has_buffered_read()` is true, or driver errors.
+  /// Returns [`Error::IdleWouldBlock`] if `can_dehydrate()` is false or a
+  /// driver error when the socket cannot join the idle set.
   pub fn park(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
     self.park_keyed(id, req).map(|_key| ())
   }
@@ -304,17 +309,12 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     if !req.session.can_dehydrate() {
       return Err(Error::IdleWouldBlock);
     }
-    if req.io.has_buffered_read() {
-      return Err(Error::State("idle stream still has buffered bytes"));
-    }
     let now_ms = self.now_ms();
     let idle_deadline_ms = deadline_after(now_ms, req.session.idle_timeout_ms());
     let overlay = req
       .session
       .dehydrate_overlay()
-      .map_or(IdleOverlayState::None, |overlay| {
-        IdleOverlayState::Hot(Box::new(overlay))
-      });
+      .map_or(IdleOverlayState::None, IdleOverlayState::Hot);
     let slot = IdleSlot {
       slot_idx: self.key_li.len(),
       id,
@@ -451,11 +451,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
       return Ok(IdleWake::Sweep);
     }
     let deadline = *next_sweep;
-    let wait = set.wait_ready(out.as_mut_slice());
-    match select(wait, timeout_at(deadline, pending::<()>())).await {
-      Either::Left(Ok(cnt)) => Ok(IdleWake::Ready(cnt)),
-      Either::Left(Err(err)) => Err(Error::from(err)),
-      Either::Right(_) => {
+    match timeout_at(deadline, set.wait_ready(out.as_mut_slice())).await {
+      Ok(Ok(cnt)) => Ok(IdleWake::Ready(cnt)),
+      Ok(Err(err)) => Err(Error::from(err)),
+      Err(_) => {
         *next_sweep = Instant::now() + sweep;
         Ok(IdleWake::Sweep)
       }
@@ -503,7 +502,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
         return Ok(());
       };
       match replace(&mut slot.overlay, IdleOverlayState::None) {
-        IdleOverlayState::Hot(overlay) => *overlay,
+        IdleOverlayState::Hot(overlay) => overlay,
         state @ (IdleOverlayState::None | IdleOverlayState::Deep(_)) => {
           slot.overlay = state;
           return Ok(());
@@ -513,14 +512,14 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     match self.arena.store(&overlay) {
       Ok(deep) => {
         if let Some(slot) = self.set.get_mut(key) {
-          slot.overlay = IdleOverlayState::Deep(Box::new(deep));
+          slot.overlay = IdleOverlayState::Deep(deep);
         }
         self.mark_reclaim_dirty();
         Ok(())
       }
       Err(err) => {
         if let Some(slot) = self.set.get_mut(key) {
-          slot.overlay = IdleOverlayState::Hot(Box::new(overlay));
+          slot.overlay = IdleOverlayState::Hot(overlay);
         }
         Err(err)
       }
