@@ -3,8 +3,7 @@
 use core::future::Future;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
-use anydb_flow::{FlowError, RetryCfg, RetryClass, RetryFailure, run_with_retry};
+use anydb_base::{FlowError, TimeoutBudget};
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::{errorpb, kvrpcpb};
 use hio::sync::AbortToken;
@@ -13,6 +12,7 @@ use super::route::classify_region_error;
 use crate::{
   error::{KvError, KvResult},
   region::{LocalRegionCache, RegionMeta, recover_region_error},
+  retry::{RetryCfg, RetryClass, RetryFailure, run_with_retry},
 };
 
 /// Inputs defining how `run_region_retry_mode` bounds and routes retries.

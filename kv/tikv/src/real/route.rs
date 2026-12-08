@@ -3,7 +3,6 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_flow::RetryClass;
 use anydb_kv_proto::{errorpb, kvrpcpb, tikvpb};
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
@@ -19,6 +18,7 @@ use crate::{
   error::{KvError, KvResult},
   lock::ResolvedLockCache,
   region::RegionMeta,
+  retry::RetryClass,
   txn::{MutOp, MutationEntry, ReadMode},
 };
 

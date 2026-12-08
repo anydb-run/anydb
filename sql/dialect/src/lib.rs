@@ -1,6 +1,7 @@
 //! Zero-cost compile-time SQL dialect policy traits and concrete implementations.
 
 mod keyword;
+mod maria_type;
 mod mariadb;
 mod mariadb_mode;
 mod oracle;
@@ -10,6 +11,10 @@ mod session;
 mod sysview;
 mod trait_def;
 
+pub use maria_type::{
+  MAX_VECTOR_DIM, MAX_YEAR, MIN_YEAR, MariaDbInt, normalize_year, normalize_year_text,
+  validate_vector_dim,
+};
 pub use mariadb::MariaDbDialect;
 pub use mariadb_mode::MariaDbSqlMode;
 pub use oracle::OracleDialect;

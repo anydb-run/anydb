@@ -95,15 +95,15 @@ impl EngineCtx {
     let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
       .await
       .map_err(Error::Kv)?;
-    let compression = KvCompressionCfg {
-      mode: match cfg.grpc_compression.mode {
-        GrpcCompression::None => KvCompressionMode::None,
-        GrpcCompression::Gzip => KvCompressionMode::Gzip {
-          level: cfg.grpc_compression.gzip_level,
-          min_byte: cfg.grpc_compression.compress_min_byte,
-        },
+    let compression = WireCompressionCfg {
+      outbound: match cfg.grpc_compression.mode {
+        GrpcCompression::None => WireCompression::None,
+        GrpcCompression::Gzip => WireCompression::gzip(
+          cfg.grpc_compression.gzip_level,
+          cfg.grpc_compression.compress_min_byte,
+        ),
       },
-      max_decode_byte: cfg.grpc_compression.max_decode_byte,
+      max_decode_byte_cnt: cfg.grpc_compression.max_decode_byte,
       accept_encoding: cfg.grpc_compression.accept_encoding,
     };
     let scope = match cfg.keyspace_id {

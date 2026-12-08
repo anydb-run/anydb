@@ -1,7 +1,7 @@
 //! MariaDB arithmetic, `ENUM`/`SET`, `YEAR`, fractional precision, `VECTOR`
 //! and JSON helper semantics.
 
-use anydb_base::{Datum, MariaDbInt, OwnedDatum};
+use anydb_base::{Datum, OwnedDatum};
 use anydb_expr::{
   EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row,
   mariadb::{
@@ -13,6 +13,7 @@ use anydb_expr::{
     year::{year, year_text},
   },
 };
+use anydb_sql_dialect::MariaDbInt;
 
 #[test]
 fn unsigned_subtraction_wraps_or_moves_to_the_signed_domain() -> Result<()> {

@@ -30,6 +30,10 @@ pub enum Error {
   #[error(transparent)]
   Kv(#[from] KvError),
 
+  /// Shared CDC safe-point registration failed.
+  #[error(transparent)]
+  Cdc(#[from] anydb_cdc::Error),
+
   /// Catalog metadata is malformed or missing.
   #[error(transparent)]
   Catalog(#[from] CatalogError),
@@ -177,6 +181,7 @@ impl Error {
     match self {
       Self::Store(err) => err.sqlstate(),
       Self::Kv(err) => err.sqlstate(),
+      Self::Cdc(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
       Self::Index(err) => err.sqlstate(),

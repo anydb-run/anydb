@@ -20,6 +20,7 @@ mod diag;
 mod engine;
 mod error;
 mod flight;
+mod flow;
 mod glob;
 mod id;
 mod identity;
@@ -27,7 +28,6 @@ mod json;
 mod key;
 mod lock;
 mod lru;
-mod mariadb;
 mod numeric;
 mod scope;
 mod sql_type;
@@ -55,6 +55,7 @@ pub use diag::SqlDiag;
 pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};
 pub use error::{Error, Result};
 pub use flight::{FlightLead, SingleFlight};
+pub use flow::{AdaptiveWindow, FlowError, WindowCfg, precheck, with_budget};
 pub use glob::glob_match;
 pub use id::{
   ColId, DatabaseId, IndexId, Oid, PrivFlag, RoleId, RoleScope, SchemaId, ScopeId, StorageEpoch,
@@ -68,10 +69,6 @@ pub use json::{
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
 pub use lru::BoundedLru;
-pub use mariadb::{
-  MAX_VECTOR_DIM, MAX_YEAR, MIN_YEAR, MariaDbInt, normalize_year, normalize_year_text,
-  validate_vector_dim,
-};
 pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
 pub use scope::{KeyspaceId, KeyspaceUpperBound, RootScope};
 pub use sql_type::SqlType;

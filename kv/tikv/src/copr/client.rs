@@ -2,8 +2,7 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
-use anydb_flow::AdaptiveWindow;
+use anydb_base::{AdaptiveWindow, TimeoutBudget};
 use anydb_kv_proto::tipb::FieldType;
 use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;

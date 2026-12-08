@@ -20,7 +20,7 @@ anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true
 anydb_expr.workspace = true
-anydb_kv.workspace = true
+anydb_kv = { workspace = true, features = ["mock"] }
 anydb_mariadb_err.workspace = true
 anydb_mariadb_proto.workspace = true
 anydb_mariadb_parser.workspace = true

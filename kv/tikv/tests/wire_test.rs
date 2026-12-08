@@ -4,11 +4,11 @@
 use std::{borrow::Cow, error};
 
 use anydb_base::{SqlDecimal, SqlType};
-use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
-use anydb_kv::{
-  CoprValue, DagPlan, ExecNode, PagingRamp, column_ref, compare, compile_expr_ir, decode_select,
-  field_type, float_literal, int_literal, uint_literal, vector_literal,
+use anydb_copr::{
+  column_ref, compare, compile_expr_ir, float_literal, int_literal, uint_literal, vector_literal,
 };
+use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
+use anydb_kv::{CoprValue, DagPlan, ExecNode, PagingRamp, decode_select, field_type};
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
 };
@@ -361,7 +361,7 @@ fn decode_default_row_inside_chunk_data() -> TestResult {
 fn avg_and_group_by_expand_output_offset() -> TestResult {
   let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)]).with_aggregation(
     vec![column_ref(1, SqlType::Text)],
-    vec![anydb_kv::aggregate(
+    vec![anydb_copr::aggregate(
       ExprType::Avg,
       column_ref(0, SqlType::Int8),
       false,

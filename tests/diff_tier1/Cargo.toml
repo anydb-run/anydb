@@ -27,6 +27,7 @@ anydb_net.workspace = true
 [dev-dependencies]
 anydb_autoid.workspace = true
 anydb_srv.workspace = true
+anydb_copr.workspace = true
 anydb_kv.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_server.workspace = true

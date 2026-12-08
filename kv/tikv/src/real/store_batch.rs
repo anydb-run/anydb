@@ -8,7 +8,6 @@ use std::{
   time::Instant,
 };
 
-use anydb_flow::{RetryCfg, RetryClass, RetryFailure, run_with_retry};
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::{coprocessor, metapb, path};
 use hio::try_spawn_local_in;
@@ -28,6 +27,7 @@ use crate::{
   join::JoinGuard,
   lock::ResolvedLockCache,
   region::RegionMeta,
+  retry::{RetryCfg, RetryClass, RetryFailure, run_with_retry},
   sched::copr_class,
   transport::is_conn_gone,
   txn::ReadMode,

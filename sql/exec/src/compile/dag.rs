@@ -1,9 +1,8 @@
 use anydb_base::{ColId, IndexId};
 use anydb_catalog::TableMeta;
 use anydb_expr::{ColumnHint, SchemaHint};
-use anydb_kv::{
-  DagPlan, ExecNode, REQ_TYPE_DAG, column_ref, compile_expr_ir, field_type, order_by,
-};
+use anydb_copr::{column_ref, compile_expr_ir, order_by};
+use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{AggItem, opt::{PushdownPlan, TiKvExec}};
 use anydb_sql_ir::SortDir;

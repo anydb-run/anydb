@@ -22,14 +22,13 @@ use anydb_base::{
   DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId, TenantId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
+use anydb_copr::{column_ref, order_by};
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, PhysExec, Predicate,
   ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec, ValuesExec,
 };
-use anydb_kv::{
-  CoprRow, CoprValue, DagPlan, KvBackend, MockCluster, MockTiKvClient, column_ref, order_by,
-};
+use anydb_kv::{CoprRow, CoprValue, DagPlan, KvBackend, MockCluster, MockTiKvClient};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,

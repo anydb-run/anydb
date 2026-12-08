@@ -1,6 +1,7 @@
 //! MariaDB type spelling to shared [`TypeName`] lowering.
 
-use anydb_base::{MAX_VECTOR_DIM, SqlType};
+use anydb_base::SqlType;
+use anydb_sql_dialect::MAX_VECTOR_DIM;
 use anydb_sql_ir::{Error as IrError, Result as IrResult, TypeMod, TypeName};
 
 use crate::{lexer::TokenKind, stmt::Parser};

@@ -5,20 +5,16 @@ mod req;
 use core::{future::Future, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
-use anydb_flow::{AdaptiveWindow, WindowCfg};
+use anydb_base::{AdaptiveWindow, TimeoutBudget, WindowCfg};
 use enum_dispatch::enum_dispatch;
 use ihash::HashSet;
 pub use req::*;
 
 use crate::{
-  copr::CoprBatch,
-  error::KvResult,
-  keyspace::KeyspaceCodec,
-  mock::MockTiKvClient,
-  real::TiKvClient,
-  region::{RegionMeta, RegionSplitLi},
+  copr::CoprBatch, error::KvResult, keyspace::KeyspaceCodec, real::TiKvClient, region::RegionMeta,
 };
+#[cfg(feature = "mock")]
+use crate::{mock::MockTiKvClient, region::RegionSplitLi};
 
 /// Encoded key/value pair list.
 pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
@@ -52,6 +48,7 @@ pub(crate) fn push_route_li(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<
 }
 
 /// Converts one region split into routes in ascending order.
+#[cfg(feature = "mock")]
 pub(crate) fn route_li_from_split(split_li: RegionSplitLi) -> Vec<Route> {
   let mut out = Vec::new();
   for (meta, start, end) in split_li {
@@ -310,6 +307,7 @@ pub enum KvBackend {
   /// Real TiKV cluster over gRPC.
   TiKv(TiKvClient),
   /// Deterministic in-memory simulator.
+  #[cfg(feature = "mock")]
   Mock(MockTiKvClient),
 }
 
@@ -322,6 +320,7 @@ impl KvTxnRpc for KvBackend {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     match self {
       Self::TiKv(client) => client.prewrite(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.prewrite(req).await,
     }
   }
@@ -329,6 +328,7 @@ impl KvTxnRpc for KvBackend {
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
     match self {
       Self::TiKv(client) => client.commit(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.commit(req).await,
     }
   }
@@ -336,6 +336,7 @@ impl KvTxnRpc for KvBackend {
   async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.rollback(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.rollback(req).await,
     }
   }
@@ -343,6 +344,7 @@ impl KvTxnRpc for KvBackend {
   async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
     match self {
       Self::TiKv(client) => client.pessimistic_lock(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.pessimistic_lock(req).await,
     }
   }
@@ -350,6 +352,7 @@ impl KvTxnRpc for KvBackend {
   async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.pessimistic_rollback(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.pessimistic_rollback(req).await,
     }
   }
@@ -357,6 +360,7 @@ impl KvTxnRpc for KvBackend {
   async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     match self {
       Self::TiKv(client) => client.check_secondary_lock(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.check_secondary_lock(req).await,
     }
   }
@@ -364,6 +368,7 @@ impl KvTxnRpc for KvBackend {
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
     match self {
       Self::TiKv(client) => client.check_txn_status(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.check_txn_status(req).await,
     }
   }
@@ -371,6 +376,7 @@ impl KvTxnRpc for KvBackend {
   async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.resolve_lock(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.resolve_lock(req).await,
     }
   }
@@ -378,6 +384,7 @@ impl KvTxnRpc for KvBackend {
   async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
     match self {
       Self::TiKv(client) => client.heartbeat(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.heartbeat(req).await,
     }
   }
@@ -385,6 +392,7 @@ impl KvTxnRpc for KvBackend {
   async fn flush(&self, req: FlushReq) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.flush(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.flush(req).await,
     }
   }
@@ -392,6 +400,7 @@ impl KvTxnRpc for KvBackend {
   async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
     match self {
       Self::TiKv(client) => client.buffer_get(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.buffer_get(req).await,
     }
   }
@@ -401,6 +410,7 @@ impl KvClient for KvBackend {
   async fn tso(&self) -> KvResult<u64> {
     match self {
       Self::TiKv(client) => client.tso().await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.tso().await,
     }
   }
@@ -408,6 +418,7 @@ impl KvClient for KvBackend {
   async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
     match self {
       Self::TiKv(client) => client.get(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.get(req).await,
     }
   }
@@ -415,6 +426,7 @@ impl KvClient for KvBackend {
   async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
     match self {
       Self::TiKv(client) => client.scan(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.scan(req).await,
     }
   }
@@ -422,6 +434,7 @@ impl KvClient for KvBackend {
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
     match self {
       Self::TiKv(client) => client.scan_reverse(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.scan_reverse(req).await,
     }
   }
@@ -440,6 +453,7 @@ impl KvClient for KvBackend {
           .get_store_safe_ts(store_id, start, end, budget, now)
           .await
       }
+      #[cfg(feature = "mock")]
       Self::Mock(client) => {
         client
           .get_store_safe_ts(store_id, start, end, budget, now)
@@ -451,6 +465,7 @@ impl KvClient for KvBackend {
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     match self {
       Self::TiKv(client) => client.coprocessor(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.coprocessor(req).await,
     }
   }
@@ -458,6 +473,7 @@ impl KvClient for KvBackend {
   async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.destroy_range(req).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.destroy_range(req).await,
     }
   }
@@ -465,6 +481,7 @@ impl KvClient for KvBackend {
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
     match self {
       Self::TiKv(client) => client.route(start, end),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.route(start, end),
     }
   }
@@ -472,6 +489,7 @@ impl KvClient for KvBackend {
   fn uses_encoded_plan(&self) -> bool {
     match self {
       Self::TiKv(client) => client.uses_encoded_plan(),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.uses_encoded_plan(),
     }
   }
@@ -479,6 +497,7 @@ impl KvClient for KvBackend {
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     match self {
       Self::TiKv(client) => client.window(store_id),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.window(store_id),
     }
   }
@@ -486,6 +505,7 @@ impl KvClient for KvBackend {
   fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
     match self {
       Self::TiKv(client) => client.route_prefix(start, end, max_region),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.route_prefix(start, end, max_region),
     }
   }
@@ -493,6 +513,7 @@ impl KvClient for KvBackend {
   fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
     match self {
       Self::TiKv(client) => client.route_suffix(lower, upper, max_region),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.route_suffix(lower, upper, max_region),
     }
   }
@@ -500,6 +521,7 @@ impl KvClient for KvBackend {
   async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.warm_prefix(start, end, max_region).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.warm_prefix(start, end, max_region).await,
     }
   }
@@ -507,6 +529,7 @@ impl KvClient for KvBackend {
   async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
     match self {
       Self::TiKv(client) => client.warm_suffix(lower, upper, max_region).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.warm_suffix(lower, upper, max_region).await,
     }
   }
@@ -514,6 +537,7 @@ impl KvClient for KvBackend {
   fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
     match self {
       Self::TiKv(client) => client.region_cnt(key_li),
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.region_cnt(key_li),
     }
   }
@@ -521,6 +545,7 @@ impl KvClient for KvBackend {
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
     match self {
       Self::TiKv(client) => client.warm_region_cnt(key_li).await,
+      #[cfg(feature = "mock")]
       Self::Mock(client) => client.warm_region_cnt(key_li).await,
     }
   }

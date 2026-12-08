@@ -1,6 +1,6 @@
 //! MariaDB `YEAR` normalization.
 
-use anydb_base::{normalize_year, normalize_year_text};
+use anydb_sql_dialect::{normalize_year, normalize_year_text};
 
 use crate::error::{Error, Result};
 

@@ -13,6 +13,13 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["pg", "mariadb", "oracle"]
+# Dialect-specific evaluator modules.
+pg = []
+mariadb = []
+oracle = []
+
 [dependencies]
 fancy-regex = "0.21.0"
 fastrand = "2.5.0"
@@ -24,6 +31,7 @@ itoa = "1.0.19"
 jiff = "1.1.0"
 memchr = "2.8.3"
 anydb_base.workspace = true
+anydb_sql_dialect.workspace = true
 anydb_fts_core.workspace = true
 anydb_int.workspace = true
 anydb_tuple.workspace = true

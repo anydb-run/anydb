@@ -129,8 +129,9 @@ anydb_expr = { workspace = true, optional = true }
 anydb_fts = { workspace = true, optional = true }
 anydb_fts_core = { workspace = true, optional = true }
 anydb_gen = { workspace = true, optional = true }
+anydb_grpc.workspace = true
 anydb_index = { workspace = true, optional = true }
-anydb_kv.workspace = true
+anydb_kv = { workspace = true, features = ["mock"] }
 anydb_kv_proto = { workspace = true, optional = true }
 anydb_mariadb_err = { workspace = true, optional = true }
 anydb_mariadb_parser = { workspace = true, optional = true }

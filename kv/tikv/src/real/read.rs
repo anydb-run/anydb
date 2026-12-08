@@ -2,8 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
-use anydb_flow::AdaptiveWindow;
+use anydb_base::{AdaptiveWindow, TimeoutBudget};
 use anydb_grpc::sched::OLTP_GROUP;
 use anydb_kv_proto::{kvrpcpb, path, tikvpb};
 use hio::try_spawn_local_in;

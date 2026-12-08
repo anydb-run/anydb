@@ -13,8 +13,9 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{KeyspaceLayout, KeyspaceSlot, TimeoutBudget, TimeoutKind};
-use anydb_flow::{AdaptiveWindow, WindowCfg};
+use anydb_base::{
+  AdaptiveWindow, KeyspaceLayout, KeyspaceSlot, TimeoutBudget, TimeoutKind, WindowCfg,
+};
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
 use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, path, tikvpb};
 use hio::time::timeout_at;

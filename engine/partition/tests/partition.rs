@@ -8,8 +8,7 @@ mod support;
 use core::{future::Future, num::NonZeroU32};
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget};
-use anydb_flow::WindowCfg;
+use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget, WindowCfg};
 use anydb_partition::{
   AppendPlan, BoundValue, DetachPhase, DetachPoll, FanoutBudget, OrderedAppendPlan, PartBound,
   PartPred, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
