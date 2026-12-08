@@ -21,7 +21,10 @@ use super::{
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task, tls_listener_cfg},
 };
 use crate::{
-  admin::{self, MetricsSnapshot},
+  admin::{
+    MetricsSnapshot,
+    http::{AdminState, serve_with_report_and_usage},
+  },
   config::DaemonCfg,
   error::{Error, Result},
 };
@@ -61,9 +64,10 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     .await?;
   let engine = instance.engine_handle();
   let usage_rollup = instance.usage_rollup();
-  if cfg.engine.is_mock() {
-    seed_mock_password(&engine).await?;
-  }
+  // The embedded instance seeds the default tenant, database and role for
+  // every mode; the SCRAM verifier must exist before the listener accepts
+  // logins even when the instance targets a real TiKV cluster.
+  seed_mock_password(&engine).await?;
   let worker_cnt = instance.worker_core_cnt().max(1);
   let pg_enabled = cfg
     .engine_cfg(EngineKind::Pg)
@@ -113,9 +117,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   let admin_engine = Rc::clone(&engine);
   let admin_stat = Rc::clone(&stat_li);
   spawn_local(async move {
-    if let Err(err) = admin::http::serve_with_report_and_usage(
+    if let Err(err) = serve_with_report_and_usage(
       cfg.admin_listen,
-      admin::http::AdminState::new(
+      AdminState::new(
         Rc::clone(&snapshot),
         Some(Rc::clone(&admin_engine.metric)),
         Some(admin_stat),

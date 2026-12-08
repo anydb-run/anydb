@@ -16,7 +16,10 @@ use hio::{
 };
 
 use crate::{
-  admin::{self, CoreStatReport, MetricsSnapshot},
+  admin::{
+    CoreStatReport, MetricsSnapshot,
+    http::{AdminState, serve_with_report_and_usage},
+  },
   config::DaemonCfg,
   error::Error,
 };
@@ -118,9 +121,9 @@ pub(super) struct AdminCtx {
 /// Spawns the admin endpoint and records its first fatal failure.
 pub(super) fn spawn_admin(ctx: AdminCtx) {
   spawn_local(async move {
-    if let Err(err) = admin::http::serve_with_report_and_usage(
+    if let Err(err) = serve_with_report_and_usage(
       ctx.admin_addr,
-      admin::http::AdminState::new(
+      AdminState::new(
         ctx.snapshot,
         Some(Rc::clone(&ctx.engine.metric)),
         Some(ctx.stat_li),

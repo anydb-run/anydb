@@ -1,7 +1,7 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
 use core::{future::Future, result::Result as CoreResult, time::Duration};
-use std::{rc::Rc, time::Instant};
+use std::{env, rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
@@ -9,6 +9,7 @@ use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchWorker
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::GcCoordinator;
+use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
@@ -24,8 +25,8 @@ use hio::{
 use hio_sync::AbortSource;
 
 use super::{
-  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS,
-  advance_drain_queue, cdc,
+  DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE, GC_ADVANCE_TTL_MS,
+  GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS, advance_drain_queue, cdc,
 };
 use crate::{
   advisory::ADVISORY_LOCK_TTL_MS,
@@ -83,6 +84,14 @@ pub(crate) const CONTROL_RING_CAP: usize = 256;
 pub(crate) const USAGE_RING_CAP: usize = 8192;
 /// Bounded deadline granted to one usage flush pass.
 pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+/// Attempts granted to the default catalog bootstrap on a shared cluster.
+const BOOTSTRAP_ATTEMPT_CNT: usize = 3;
+/// Delay between two conflicting catalog bootstrap attempts.
+const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Salt of the default login verifier.
+const DEFAULT_PASSWORD_SALT: &[u8] = b"anydb-salt";
+/// Iteration count of the default login verifier.
+const DEFAULT_PASSWORD_ITERATION: u32 = 4096;
 
 /// Builds a bounded statement budget for one usage flush round.
 pub(crate) fn usage_flush_budget(interval_ms: u64) -> TimeoutBudget {
@@ -288,6 +297,53 @@ where
   }
 }
 
+/// Seeds the default tenant, database, login role and verifier on one core.
+///
+/// Sibling cores bootstrap concurrently against the same cluster, so a
+/// conflicting write is retried until the winning commit becomes visible.
+async fn bootstrap_default_catalog(engine: &EngineCtx) -> Result<()> {
+  let mut attempt = 1;
+  loop {
+    match seed_default_catalog(engine).await {
+      Ok(()) => return Ok(()),
+      Err(_) if attempt < BOOTSTRAP_ATTEMPT_CNT => {
+        attempt += 1;
+        sleep(BOOTSTRAP_RETRY_DELAY).await;
+      }
+      Err(err) => return Err(err),
+    }
+  }
+}
+
+/// Performs one idempotent default catalog bootstrap pass.
+async fn seed_default_catalog(engine: &EngineCtx) -> Result<()> {
+  let (tenant, _, mut role) = engine
+    .seed(
+      DEFAULT_TENANT,
+      DEFAULT_DATABASE,
+      DEFAULT_ROLE,
+      engine.default_tenant_timeout,
+    )
+    .await?;
+  // The upstream SQLancer provider enters through `/test` before creating its
+  // per-run databases, so the compatibility database is seeded as well.
+  engine
+    .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
+    .await?;
+  if role.scram_verifier.is_none() {
+    let pass = env::var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
+    let secret = ServerSecret::from_password(
+      pass.as_bytes(),
+      DEFAULT_PASSWORD_SALT,
+      DEFAULT_PASSWORD_ITERATION,
+    )
+    .map_err(|err| Error::Session(err.to_string()))?;
+    role.scram_verifier = Some(secret.encode().into_bytes());
+    engine.alter_role(&role).await?;
+  }
+  Ok(())
+}
+
 /// Runs one SQL worker core.
 async fn sql_core<W, Fut>(
   cfg: &AnyDbConfig,
@@ -329,6 +385,10 @@ where
     }
   };
   engine.set_usage_sink(channel.usage.sink());
+  if let Err(err) = bootstrap_default_catalog(&engine).await {
+    let _ = channel.done.send(()).await;
+    return Err(err.to_string());
+  }
   {
     let renew_engine = Rc::clone(&engine);
     let renew_stop = channel.stop.clone();

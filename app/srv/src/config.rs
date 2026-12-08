@@ -206,7 +206,11 @@ pub fn configure_cmd(cmd: Command) -> Command {
   cmd
     .about("anydb per-core shared-nothing server daemon")
     .args([
-      text_arg("config", "load a .nt configuration file"),
+      Arg::new("config")
+        .long("config")
+        .short('c')
+        .num_args(1)
+        .help("load a .nt configuration file"),
       Arg::new("keyspace-prefix")
         .long("keyspace-prefix")
         .num_args(1)
