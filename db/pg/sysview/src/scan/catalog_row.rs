@@ -198,7 +198,9 @@ pub(super) fn constraint_row<S: MetaSource>(
       datum::boolean(true),
       datum::int(0),
       datum::boolean(false),
-      if col_text.is_empty() {
+      // A table-level `CHECK` constrains no particular column, so PostgreSQL
+      // stores `NULL` in `conkey`, not the empty array `{}`.
+      if constraint.col_li.is_empty() {
         OwnedDatum::Null
       } else {
         datum::text(col_text)

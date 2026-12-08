@@ -119,7 +119,9 @@ fn nextval_sequence(default: &str) -> Option<&str> {
 
 /// Whether `user` reaches `target` through the tenant role membership graph.
 pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &str) -> bool {
-  if user == target {
+  // Unquoted identifiers fold to lower case and the catalog stores role names
+  // canonically, so membership comparison follows PostgreSQL's case rules.
+  if user.eq_ignore_ascii_case(target) {
     return true;
   }
   let mut visited: HashSet<&str> = HashSet::default();
@@ -127,10 +129,10 @@ pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &
   let mut frontier = vec![user];
   while let Some(current) = frontier.pop() {
     for (grant, member) in pair_li {
-      if member.as_str() != current {
+      if !member.eq_ignore_ascii_case(current) {
         continue;
       }
-      if grant.as_str() == target {
+      if grant.eq_ignore_ascii_case(target) {
         return true;
       }
       if visited.insert(grant.as_str()) {

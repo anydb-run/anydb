@@ -102,6 +102,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   timeout: TimeoutState,
   /// Server-owned GUCs.
   guc: GucState,
+  /// Last `ParameterStatus` value sent for each tracked session parameter.
+  param_status: Vec<(String, String)>,
   /// Prepared statements.
   prep: PrepTable,
   /// Portal-to-statement bindings used when describing utility statements.
@@ -185,6 +187,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       auth.db_ceiling,
       auth.role_ceiling,
     );
+    let param_status = guc::param_status_snapshot(&session, &auth);
     Self {
       conn,
       auth,
@@ -198,6 +201,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       registry,
       timeout,
       guc,
+      param_status,
       prep,
       portal_stmt: HashMap::default(),
       txn: TransactionStatus::Idle,
@@ -736,12 +740,36 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     );
   }
 
-  /// Mirrors the executor value of the server-owned GUC into the front end.
-  fn sync_guc_from_session(&mut self) {
+  /// Mirrors the executor value of the server-owned GUC into the front end and
+  /// emits `ParameterStatus` for every tracked parameter that changed.
+  fn sync_guc_from_session(&mut self) -> Result<()> {
     self.guc.on_conflict_defer_autoid = !matches!(
       self.session.get_guc(ON_CONFLICT_DEFER_AUTOID).as_deref(),
       Some(GUC_OFF)
     );
+    for &(wire, _) in &guc::PARAM_STATUS_KEY_LI {
+      let Some(value) = guc::live_or_default(&self.session, wire, &self.auth) else {
+        continue;
+      };
+      let changed = match self.param_status.iter_mut().find(|(name, _)| name == wire) {
+        Some((_, last)) => {
+          if *last == value {
+            false
+          } else {
+            last.clone_from(&value);
+            true
+          }
+        }
+        None => {
+          self.param_status.push((wire.to_owned(), value.clone()));
+          true
+        }
+      };
+      if changed {
+        encode::send_parameter(&mut self.conn, wire, &value)?;
+      }
+    }
+    Ok(())
   }
 
   /// Refreshes the transaction state from the executor.

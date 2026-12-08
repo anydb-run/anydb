@@ -481,6 +481,7 @@ pub struct VirtualSysTableScan<'s, S: MetaSource> {
 mod billing;
 mod catalog_row;
 mod cluster;
+mod column_row;
 mod info_row;
 mod oid_state;
 mod replication;
@@ -491,6 +492,6 @@ mod type_row;
 pub(crate) use self::catalog_row::effective_index_li;
 pub use self::info_row::{billing_scan, count_row};
 use self::{
-  billing::*, catalog_row::*, cluster::*, info_row::*, oid_state::*, replication::*,
+  billing::*, catalog_row::*, cluster::*, column_row::*, info_row::*, oid_state::*, replication::*,
   role_member::*, stream::*, type_row::*,
 };

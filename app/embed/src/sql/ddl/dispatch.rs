@@ -102,6 +102,21 @@ pub(crate) async fn try_exec_ddl(
         }
         CreateObject::Database(def) => {
           require_tenant_admin(auth, "create database")?;
+          // `CREATEDB` is an explicit catalog privilege; a tenant administrator
+          // without the flag must not create databases.
+          if !auth.is_superuser {
+            let creator = engine
+              .catalog
+              .get_role(auth.tenant_id, auth.role_id, budget)
+              .await
+              .map_err(store_diag)?;
+            if !creator.is_some_and(|role| role.can_create_db) {
+              return Err(pg_error(
+                SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                "permission denied to create database",
+              ));
+            }
+          }
           let name = node_list_name(arena, def.name)?;
           if engine
             .dir
@@ -354,7 +369,10 @@ pub(crate) async fn try_exec_ddl(
           pinned(|| exec_alter_sequence(&ctx, def)).await?;
           Some(String::from("ALTER SEQUENCE"))
         }
-        AlterObject::Tenant(_) => Some(String::from("ALTER TENANT")),
+        AlterObject::Tenant(_) => {
+          require_superuser(auth, "alter tenant")?;
+          Some(String::from("ALTER TENANT"))
+        }
         _ => None,
       },
       Stmt::Drop(drop) => {

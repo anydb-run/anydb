@@ -495,6 +495,8 @@ pub struct EmbedSqlSession {
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
   portal: HashMap<String, Portal>,
+  /// Portal whose execution is currently driving the session, if any.
+  active_portal: RefCell<Option<String>>,
   cursor: HashMap<String, SqlCursor>,
   epoch: u64,
   cached_epoch: u64,

@@ -12,6 +12,9 @@ impl EmbedSqlSession {
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
     Box::pin(async move {
+      // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through
+      // it never closes its own result set.
+      self.active_portal.replace(Some(portal.to_owned()));
       let started = Instant::now();
       let budget = stricter(timeout, self.budget_at(started));
       if self.txn_state == TransactionStatus::FailedTransaction
@@ -98,7 +101,7 @@ impl EmbedSqlSession {
             }
           };
           let param_li = if !param_val_li.is_empty() {
-            Self::decode_param_li(&plan, &param_oid_li, &param_fmt_li, &param_val_li)?
+            Self::decode_param_li(&catalog, &plan, &param_oid_li, &param_fmt_li, &param_val_li)?
           } else {
             Vec::new()
           };
@@ -153,16 +156,22 @@ impl EmbedSqlSession {
           let param_li = if !param_val_li.is_empty() {
             match cached_plan {
               Some(hit) => {
-                Self::decode_param_li(&hit, &param_oid_li, &param_fmt_li, &param_val_li)?
+                Self::decode_param_li(&catalog, &hit, &param_oid_li, &param_fmt_li, &param_val_li)?
               }
               None => match self.bind_cached(&catalog, &trimmed_sql) {
-                Ok(entry) => {
-                  Self::decode_param_li(&entry.plan, &param_oid_li, &param_fmt_li, &param_val_li)?
-                }
+                Ok(entry) => Self::decode_param_li(
+                  &catalog,
+                  &entry.plan,
+                  &param_oid_li,
+                  &param_fmt_li,
+                  &param_val_li,
+                )?,
                 // Data-modifying CTEs bind only after their `RETURNING`
                 // columns are materialized, so the declared parameter types
                 // drive the initial decode.
-                Err(_) => Self::decode_param_li_oid(&param_oid_li, &param_fmt_li, &param_val_li)?,
+                Err(_) => {
+                  Self::decode_param_li_oid(&catalog, &param_oid_li, &param_fmt_li, &param_val_li)?
+                }
               },
             }
           } else {
@@ -262,7 +271,9 @@ impl EmbedSqlSession {
       let Some(cache) = bound.cache.as_ref() else {
         return Err(internal("portal cache is missing"));
       };
-      Ok(cache.to_output(offset.min(total), end, suspended))
+      let output = cache.to_output(offset.min(total), end, suspended);
+      self.active_portal.replace(None);
+      Ok(output)
     })
     .await
   }

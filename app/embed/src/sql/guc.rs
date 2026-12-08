@@ -6,14 +6,14 @@ impl EmbedSqlSession {
   pub(super) async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
     let mut rest = sql[3..].trim();
     let lower = rest.to_ascii_lowercase();
-    let is_local = if lower.starts_with("local ") {
+    let (is_local, is_session) = if lower.starts_with("local ") {
       rest = rest[6..].trim_start();
-      true
+      (true, false)
     } else if lower.starts_with("session ") {
       rest = rest[8..].trim_start();
-      false
+      (false, true)
     } else {
-      false
+      (false, false)
     };
     // `SET LOCAL` outside an explicit transaction is a no-op in PostgreSQL.
     if is_local && self.txn_state != TransactionStatus::InTransaction {
@@ -83,6 +83,15 @@ impl EmbedSqlSession {
       self.out_tag = String::from("SET");
       return Ok(());
     }
+    // `SET SESSION CHARACTERISTICS AS TRANSACTION ...` changes the defaults
+    // applied to every later transaction, never the one already running.
+    if starts_with_ci(rest, "CHARACTERISTICS") && contains_ci(rest, "TRANSACTION") {
+      if contains_ci(rest, "ISOLATION LEVEL") {
+        self.default_isolation = Some(isolation_of(rest));
+      }
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
     if eq_kw(rest, "TRANSACTION")
       || (starts_with_ci(rest, "TRANSACTION") && rest[11..].starts_with(char::is_whitespace))
     {
@@ -97,10 +106,15 @@ impl EmbedSqlSession {
       }
       if contains_ci(rest, "ISOLATION LEVEL") {
         let isolation = isolation_of(rest);
-        // `SET TRANSACTION ISOLATION LEVEL` only affects the current block; it
-        // must not become the default for every later transaction.
-        if self.txn_state == TransactionStatus::InTransaction {
+        // `SET SESSION TRANSACTION ...` changes later transactions only.
+        if is_session {
           self.default_isolation = Some(isolation);
+          self.out_tag = String::from("SET");
+          return Ok(());
+        }
+        // Plain `SET TRANSACTION ISOLATION LEVEL` only affects the current
+        // block; it must not become the default for every later transaction.
+        if self.txn_state == TransactionStatus::InTransaction {
           let overlay_empty = match self.txn.as_ref() {
             Some(rc) => rc.lock().await.overlay().is_empty(),
             None => true,
@@ -211,7 +225,13 @@ impl EmbedSqlSession {
       .or_else(|| split_to_assignment(rest))
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
     let value = util::unquote(value.trim());
-    self.apply_guc(key.trim(), value, is_local)?;
+    let key = key.trim();
+    // A session-level `default_transaction_isolation` seeds every later
+    // transaction, so it must also reach the transaction factory.
+    if key.eq_ignore_ascii_case("default_transaction_isolation") {
+      self.default_isolation = Some(isolation_of(value));
+    }
+    self.apply_guc(key, value, is_local)?;
     self.out_tag = String::from("SET");
     Ok(())
   }
@@ -221,7 +241,15 @@ impl EmbedSqlSession {
     if key == "all" {
       self.session_timeout = TimeoutCfg::default();
       self.defer_autoid = self.engine.on_conflict_defer_autoid;
+      // `session_authorization` is the login baseline that `session_user`
+      // folds to, so `RESET ALL` must keep it instead of wiping it.
+      let session_authorization = self.guc.get("session_authorization").cloned();
       self.guc.clear();
+      if let Some(value) = session_authorization {
+        self
+          .guc
+          .insert(String::from("session_authorization"), value);
+      }
       // Session-wide reset discards every pending `SET LOCAL` undo entry and
       // returns the effective role to the login role.
       self.local_guc_undo_li.clear();

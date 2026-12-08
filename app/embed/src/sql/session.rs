@@ -48,6 +48,7 @@ impl EmbedSqlSession {
       guc,
       prepared: HashMap::new(),
       portal: HashMap::new(),
+      active_portal: RefCell::new(None),
       cursor: HashMap::new(),
       epoch: 1,
       cached_epoch: 0,
@@ -312,6 +313,12 @@ impl EmbedSqlSession {
       self
         .local_guc_undo_li
         .push(LocalGucUndo::Role(Box::new(previous_auth), previous_bypass));
+    } else {
+      // A session-level `SET ROLE` supersedes every earlier `SET LOCAL ROLE`,
+      // so the transaction end must not restore an older role.
+      self
+        .local_guc_undo_li
+        .retain(|item| !matches!(item, LocalGucUndo::Role(..)));
     }
     Ok(())
   }

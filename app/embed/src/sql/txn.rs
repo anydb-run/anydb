@@ -568,17 +568,18 @@ impl EmbedSqlSession {
   /// extended protocol must survive until its output is encoded, so it is the
   /// one entry retained.
   fn clear_ended_txn_portals(&mut self) {
-    let active = self.portal.iter().find_map(|(name, bound)| {
-      let sql = self.prepared.get(&bound.stmt)?.trimmed_sql.as_ref();
-      let text = strip_comment(sql);
-      is_txn_control(text.trim().trim_end_matches(';').trim()).then(|| name.clone())
-    });
+    // Only the portal currently driving this statement survives: the
+    // txn-control portal that ran `COMMIT`/`ROLLBACK` still needs its output
+    // encoded. Every other portal closes with the transaction, so an earlier
+    // unclosed portal can never evict the executing one.
+    let active = self.active_portal.borrow().clone();
     self
       .portal
       .retain(|name, _| active.as_deref() == Some(name.as_str()));
   }
 
   pub(super) async fn abort_statement(&mut self) -> PgResult<()> {
+    self.active_portal.replace(None);
     // A cancel delivered mid-statement has been consumed; arm a fresh source
     // so a later statement is not immediately cancelled again.
     self.rearm_session_cancel();
@@ -597,6 +598,7 @@ impl EmbedSqlSession {
       self.clear_pending_routine();
       self.notify_buf.rollback();
       self.restore_local_guc();
+      self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
       self.txn_read_only = false;
       self.cursor.clear();
       self.txn_start = None;

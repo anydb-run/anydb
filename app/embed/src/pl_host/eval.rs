@@ -402,9 +402,14 @@ impl PlSessionHost {
             (t.row_li[idx].clone(), ord_li)
           };
           let should_update = if let Some(filter_id) = update.filter {
+            // The planner folds the `WHERE t.k = f.k` join predicate into the
+            // filter, so it is evaluated against this target row here.
             self.predicate_holds_in_host(plan, filter_id, &old_row, slot)?
           } else if has_from {
-            match_li.iter().any(|r| r.first() == old_row.first())
+            // `UPDATE ... FROM` without `WHERE` is a cross join: every target
+            // row pairs with the source rows. Guessing a key column would be
+            // wrong whenever the two column orders differ.
+            !match_li.is_empty()
           } else {
             true
           };

@@ -8,9 +8,86 @@
 
 use core::str::from_utf8;
 
+use anydb_engine_spi::SessionIdentity;
 use anydb_parser::{AstArena, Expr, Literal, Node, NodeId, NodeList, Stmt, parse};
-use anydb_pg_proto::{GucDelta, GucSetting};
+use anydb_pg_proto::{GucDelta, GucSetting, SqlSessionSpi};
 use hipstr::LocalHipStr;
+
+/// Wire parameter names that mirror a live session GUC.
+///
+/// The first element is the exact `ParameterStatus` name sent to the client;
+/// the second is the lower-case key the executor overlay uses.
+pub const PARAM_STATUS_KEY_LI: [(&str, &str); 8] = [
+  ("DateStyle", "datestyle"),
+  ("IntervalStyle", "intervalstyle"),
+  ("TimeZone", "timezone"),
+  ("client_encoding", "client_encoding"),
+  ("standard_conforming_strings", "standard_conforming_strings"),
+  ("application_name", "application_name"),
+  ("is_superuser", "is_superuser"),
+  ("session_authorization", "session_authorization"),
+];
+
+/// Reads the live value of one tracked `ParameterStatus` parameter.
+#[must_use]
+pub fn live_parameter<S: SqlSessionSpi>(session: &S, wire_name: &str) -> Option<String> {
+  let key = PARAM_STATUS_KEY_LI
+    .iter()
+    .find(|(wire, _)| wire.eq_ignore_ascii_case(wire_name))?
+    .1;
+  session
+    .get_guc(key)
+    .map(|value| value.into_owned())
+    .filter(|value| !value.is_empty())
+}
+
+/// Built-in fallback for one tracked `ParameterStatus` parameter.
+///
+/// Used when an executor does not retain a value after `RESET`.
+#[must_use]
+pub fn default_parameter(wire_name: &str) -> Option<&'static str> {
+  Some(match wire_name {
+    "DateStyle" => "ISO, MDY",
+    "IntervalStyle" => "postgres",
+    "TimeZone" => "UTC",
+    "client_encoding" => "UTF8",
+    "standard_conforming_strings" => "on",
+    "application_name" => "",
+    _ => return None,
+  })
+}
+
+/// Live value of one tracked parameter, falling back to the login burst
+/// values when the executor does not retain the setting.
+#[must_use]
+pub fn live_or_default<S: SqlSessionSpi>(
+  session: &S,
+  wire_name: &str,
+  auth: &SessionIdentity,
+) -> Option<String> {
+  live_parameter(session, wire_name).or_else(|| match wire_name {
+    "is_superuser" => Some(if auth.is_superuser { "on" } else { "off" }.to_owned()),
+    "session_authorization" => Some(auth.role_name.to_string()),
+    _ => default_parameter(wire_name).map(str::to_owned),
+  })
+}
+
+/// Captures the tracked parameters already advertised at login.
+///
+/// Mirroring the startup burst exactly lets the first `SET` report only the
+/// parameters that really changed.
+#[must_use]
+pub fn param_status_snapshot<S: SqlSessionSpi>(
+  session: &S,
+  auth: &SessionIdentity,
+) -> Vec<(String, String)> {
+  PARAM_STATUS_KEY_LI
+    .iter()
+    .filter_map(|&(wire, _)| {
+      live_or_default(session, wire, auth).map(|value| (wire.to_owned(), value))
+    })
+    .collect()
+}
 
 /// Deferred auto-id behaviour exposed as a session GUC.
 pub const ON_CONFLICT_DEFER_AUTOID: &str = "anydb.on_conflict_defer_autoid";

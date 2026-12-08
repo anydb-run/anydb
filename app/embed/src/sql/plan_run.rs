@@ -162,7 +162,7 @@ impl EmbedSqlSession {
       drop(bridge);
       // Staged `set_config` writes only reach the session when the statement
       // succeeds, so a failed statement leaves no partially applied state.
-      let guc_write_li = take(&mut *guc_update_li.borrow_mut());
+      let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());
       // CPU accounting excludes the deferred sleep below.
       let elapsed = started.elapsed();
       self
@@ -191,6 +191,24 @@ impl EmbedSqlSession {
       match outcome {
         Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
           if !explicit {
+            // `SET LOCAL` / `set_config(..., true)` is scoped to the statement
+            // transaction, which ends here, so it must not leak into the
+            // session. Session-level writes are applied before the commit so a
+            // failing role switch aborts the transaction instead of leaving
+            // its data committed with a half-applied GUC set.
+            guc_write_li.retain(|write| !write.is_local);
+            if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
+              if let Some(txn_rc) = self.txn.take() {
+                let _ = txn_rc.lock().await.rollback().await;
+              }
+              self.release_xact_advisory().await;
+              self.gin_discard();
+              self.clear_pending_routine();
+              self.notify_buf.rollback();
+              self.txn_start = None;
+              self.txn_state = TransactionStatus::Idle;
+              return Err(err);
+            }
             if let Some(txn_rc) = self.txn.take()
               && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
             {
@@ -208,8 +226,9 @@ impl EmbedSqlSession {
               self.auth.db_id,
               &committed,
             );
+          } else {
+            self.apply_guc_write_li(guc_write_li, budget).await?;
           }
-          self.apply_guc_write_li(guc_write_li, budget).await?;
           self.metric.record_request();
           self.metric.record_auto_id(auto_id_fetch_cnt);
           self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);

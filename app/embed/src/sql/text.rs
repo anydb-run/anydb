@@ -167,7 +167,7 @@ pub(super) fn rewrite_session_user(sql: &str) -> Cow<'_, str> {
   let mut in_single = false;
   let mut in_escape_single = false;
   let mut in_double = false;
-  let mut dollar_tag: Option<usize> = None;
+  let mut dollar_tag: Option<&str> = None;
   while idx < raw.len() {
     if block_depth > 0 {
       if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
@@ -180,11 +180,10 @@ pub(super) fn rewrite_session_user(sql: &str) -> Cow<'_, str> {
       idx += ch.len_utf8();
       continue;
     }
-    if let Some(tag_len) = dollar_tag {
-      let tag = &sql[idx - tag_len..idx];
+    if let Some(tag) = dollar_tag {
       if sql[idx..].starts_with(tag) {
         out.push_str(tag);
-        idx += tag_len;
+        idx += tag.len();
         dollar_tag = None;
         continue;
       }
@@ -273,7 +272,7 @@ pub(super) fn rewrite_session_user(sql: &str) -> Cow<'_, str> {
       let tag = &sql[idx..idx + tag_len];
       out.push_str(tag);
       idx += tag_len;
-      dollar_tag = Some(tag_len);
+      dollar_tag = Some(tag);
       continue;
     }
     const SESSION_USER: &str = "session_user";
@@ -456,8 +455,13 @@ pub(super) fn is_simple_select_call(text: &str) -> bool {
   };
   let _ = rest;
   let rest = body[7..].trim();
-  rest.ends_with("()")
-    && rest[..rest.len() - 2]
+  let Some(open) = rest.find('(') else {
+    return false;
+  };
+  let head = rest[..open].trim();
+  !head.is_empty()
+    && rest.ends_with(')')
+    && head
       .chars()
       .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
 }

@@ -1,4 +1,4 @@
-use super::*;
+use super::{stream::system_schema_row, *};
 
 pub(super) fn daily_row(bucket: &UsageBucket) -> Row {
   vec![
@@ -248,6 +248,10 @@ pub(super) fn resolve_state<S: MetaSource>(
         row_li: info_table_row_li(source, ctx, scope_li),
         next: 0,
       },
+      InfoKind::Column => State::Buffer {
+        row_li: info_column_row_li(source, ctx, scope_li),
+        next: 0,
+      },
       InfoKind::KeyColumnUsage => State::Buffer {
         row_li: info_key_column_row_li(source, ctx, scope_li),
         next: 0,
@@ -290,6 +294,16 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
     for scope in scope_li {
       if let Some(table) = source.table_by_oid(scope.tenant, scope.db, attrelid) {
         return point_table_state(kind, table, source, ctx);
+      }
+    }
+    if kind == CatalogKind::Attribute {
+      for scope in scope_li {
+        if let Some(view) = source.view_by_oid(scope.tenant, scope.db, attrelid) {
+          return State::Buffer {
+            row_li: view_attribute_row_li(&view),
+            next: 0,
+          };
+        }
       }
     }
     if kind == CatalogKind::Attribute
@@ -369,7 +383,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       State::Done
     }
     CatalogKind::Namespace => {
-      if let Some(row) = super::stream::system_schema_row(match oid {
+      if let Some(row) = system_schema_row(match oid {
         11 => 0,
         13_207 => 1,
         _ => usize::MAX,
@@ -517,6 +531,10 @@ pub(super) fn enumeration_state<S: MetaSource>(
       row_li: class_row_li(source, ctx, scope_li),
       next: 0,
     },
+    CatalogKind::Attribute => State::Buffer {
+      row_li: attribute_row_li(source, scope_li),
+      next: 0,
+    },
     CatalogKind::Database => State::Database {
       tenant_index: 0,
       db_index: 0,
@@ -532,6 +550,22 @@ pub(super) fn enumeration_state<S: MetaSource>(
       row_li: enum_label_row_li(source, scope_li),
       next: 0,
     },
+    CatalogKind::Inherits => {
+      let mut row_li = Vec::new();
+      for scope in scope_li {
+        row_li.extend(source.inherits_li(scope.tenant, scope.db).into_iter().map(
+          |(child, parent, seqno, pending)| {
+            vec![
+              datum::oid(child),
+              datum::oid(parent),
+              datum::int(i64::from(seqno)),
+              datum::boolean(pending),
+            ]
+          },
+        ));
+      }
+      State::Buffer { row_li, next: 0 }
+    }
     CatalogKind::Namespace => State::Schema { scope: 0, index: 0 },
     CatalogKind::View | CatalogKind::MatView => State::View {
       kind,

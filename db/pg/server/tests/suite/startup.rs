@@ -4,7 +4,7 @@ use core::{cell::RefCell, str::from_utf8};
 use std::{rc::Rc, time::Duration};
 
 use anydb_net::{Shutdown, TlsMode};
-use anydb_pg_proto::{ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
+use anydb_pg_proto::{BeMessage, ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
 use anydb_pg_server::Server;
 use hio::{
   join,
@@ -476,4 +476,72 @@ async fn slow_scram_handshake_does_not_stall_another_login() {
   timeout(Duration::from_secs(20), join(server_task, client_task))
     .await
     .expect("server and clients finish");
+}
+
+#[hio::test]
+async fn parameter_status_reports_live_session_values() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("TimeZone", "Asia/Shanghai"),
+          ("DateStyle", "ISO, DMY"),
+          ("IntervalStyle", "sql_standard"),
+          ("application_name", "live-client"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("live login");
+    assert_eq!(info.param("TimeZone"), Some("Asia/Shanghai"));
+    assert_eq!(info.param("DateStyle"), Some("ISO, DMY"));
+    assert_eq!(info.param("IntervalStyle"), Some("sql_standard"));
+    assert_eq!(info.param("application_name"), Some("live-client"));
+
+    client
+      .query("SET TimeZone = 'Europe/Paris'")
+      .await
+      .expect("set timezone");
+    let frames = client.until_ready().await.expect("set frames");
+    let param_li: Vec<(String, String)> = frames
+      .iter()
+      .filter_map(|frame| match frame.be() {
+        BeMessage::ParameterStatus { name, value } => Some((name.to_string(), value.to_string())),
+        _ => None,
+      })
+      .collect();
+    assert!(
+      param_li
+        .iter()
+        .any(|(name, value)| name == "TimeZone" && value == "Europe/Paris"),
+      "SET must emit a live ParameterStatus: {param_li:?}"
+    );
+
+    client
+      .query("RESET TimeZone")
+      .await
+      .expect("reset timezone");
+    let frames = client.until_ready().await.expect("reset frames");
+    assert!(
+      frames.iter().any(|frame| matches!(
+        frame.be(),
+        BeMessage::ParameterStatus {
+          name: "TimeZone",
+          value: "UTC"
+        }
+      )),
+      "RESET must restore the default ParameterStatus"
+    );
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
 }

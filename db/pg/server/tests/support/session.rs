@@ -198,6 +198,21 @@ impl SqlSessionSpi for MockSession {
         cmd_tag: "SET".into(),
       }]);
     }
+    if let Some(rest) = upper.strip_prefix("RESET ") {
+      let key = rest
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_ascii_lowercase();
+      if key == "all" {
+        self.guc.retain(|name, _| name == "session_authorization");
+      } else {
+        self.guc.remove(&key);
+      }
+      return Ok(vec![ExecOutput::Command {
+        cmd_tag: "RESET".into(),
+      }]);
+    }
     if upper.starts_with("SET ") {
       self.apply_set(head);
       return Ok(vec![ExecOutput::Command {
@@ -386,12 +401,15 @@ impl SqlSessionSpi for MockSession {
   }
 
   async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
-    self.guc.insert(key.to_owned(), val.to_owned());
+    self.guc.insert(key.to_ascii_lowercase(), val.to_owned());
     Ok(())
   }
 
   fn get_guc(&self, key: &str) -> Option<Cow<'_, str>> {
-    self.guc.get(key).map(|val| Cow::Borrowed(val.as_str()))
+    self
+      .guc
+      .get(&key.to_ascii_lowercase())
+      .map(|val| Cow::Borrowed(val.as_str()))
   }
 
   fn timeout_cfg(&self) -> TimeoutCfg {

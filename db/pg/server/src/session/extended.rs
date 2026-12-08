@@ -224,7 +224,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               return Err(err);
             }
           };
-          self.sync_guc_from_session();
+          self.sync_guc_from_session()?;
           self.refresh_timeout();
           self.sync_txn();
           return Ok(control);
@@ -233,7 +233,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         // `apply_guc`, so mirror the executor value into the front-end state
         // used by `SHOW`.
         if syncs_guc {
-          self.sync_guc_from_session();
+          self.sync_guc_from_session()?;
         }
         self.refresh_timeout();
         self.sync_txn();

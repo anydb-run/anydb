@@ -1,4 +1,6 @@
-use super::*;
+use anydb_base::DatabaseId;
+
+use super::{misc::role_is_member, *};
 
 impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Commits transaction-local GUC overrides into the session overlay.
@@ -15,7 +17,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     self.ctx.session.tenant_id
   }
 
-  pub(super) fn db(&self) -> anydb_base::DatabaseId {
+  pub(super) fn db(&self) -> DatabaseId {
     self.ctx.session.db_id
   }
 
@@ -533,7 +535,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       && let Some(target) = value
         .as_deref()
         .filter(|target| !target.eq_ignore_ascii_case("none"))
-      && !super::misc::role_is_member(
+      && !self.ctx.session.is_superuser
+      && !role_is_member(
         &self.ctx.role_member_li,
         &self.ctx.session.login_user_name,
         target,

@@ -8,6 +8,7 @@ use super::{
   context::{
     DETACH_POLL_BACKOFF, DETACH_POLL_ROUND_MAX, DdlCtx, node_list_part_li, resolve_object_schema,
   },
+  database_role::require_table_owner,
   parse_table::ident_in_text,
   parse_util::{column_type, extract_add_col_type, node_list_name},
   partition_spec::{parse_added_col_name, parse_part_bound, strip_partition_by},
@@ -136,7 +137,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
     let lower = text.to_ascii_lowercase();
     match action.kind {
       AlterActionKind::RowLevelSecurity => {
-        super::database_role::require_table_owner(
+        require_table_owner(
           auth,
           embed.meta.owner,
           &table_name,

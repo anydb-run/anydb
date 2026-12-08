@@ -147,6 +147,11 @@ pub trait MetaSource {
   ) -> Option<anydb_pg_gen::PartitionBound> {
     None
   }
+  /// Inheritance edges visible in `pg_inherits`, as
+  /// `(child oid, parent oid, sequence number, detach pending)`.
+  fn inherits_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<(u32, u32, i32, bool)> {
+    Vec::new()
+  }
   /// User-defined triggers visible in `pg_trigger`.
   fn trigger_li(&self, _tenant: TenantId, _db: DatabaseId) -> Vec<TriggerMeta> {
     Vec::new()

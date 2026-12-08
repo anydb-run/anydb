@@ -192,6 +192,14 @@ impl MetaSource for SnapshotSource {
     self.role_li.get(*slot).cloned()
   }
 
+  fn inherits_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<(u32, u32, i32, bool)> {
+    if tenant != self.tenant_id {
+      return Vec::new();
+    }
+    let _ = db;
+    self.inherit_li.clone()
+  }
+
   fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta> {
     self
       .trigger_map

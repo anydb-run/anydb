@@ -57,6 +57,7 @@ pub struct SnapshotSource {
   pub(super) extension_map: HashMap<ScopeKey, Vec<ExtensionMeta>>,
   pub(super) available_extension_map: HashMap<ScopeKey, Vec<AvailableExtensionMeta>>,
   pub(super) trigger_map: HashMap<ScopeKey, Vec<TriggerMeta>>,
+  pub(super) inherit_li: Vec<(u32, u32, i32, bool)>,
   pub(super) trigger_table_map: HashMap<TriggerTableKey, Vec<TriggerMeta>>,
   pub(super) publication_map: HashMap<ScopeKey, Vec<PublicationMeta>>,
   pub(super) subscription_map: HashMap<ScopeKey, Vec<SubscriptionMeta>>,
@@ -120,6 +121,7 @@ impl SnapshotSource {
       available_extension_map: HashMap::new(),
       trigger_map: HashMap::new(),
       trigger_table_map: HashMap::new(),
+      inherit_li: Vec::new(),
       publication_map: HashMap::new(),
       subscription_map: HashMap::new(),
       replication_slot_map: HashMap::new(),
@@ -228,6 +230,13 @@ impl SnapshotSource {
         .push(trigger.clone());
     }
     self.trigger_map.insert(scope, trigger_li);
+    self
+  }
+
+  /// Attaches inheritance edges `(child oid, parent oid, seqno, pending)`.
+  #[must_use]
+  pub fn with_inherit_li(mut self, inherit_li: Vec<(u32, u32, i32, bool)>) -> Self {
+    self.inherit_li = inherit_li;
     self
   }
 

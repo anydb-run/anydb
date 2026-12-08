@@ -101,6 +101,18 @@ pub(super) async fn exec_alter_role(
       "permission denied to alter role attributes",
     ));
   }
+  // A role's timeout ceiling bounds every later session of that role, so a
+  // database-scoped role must not raise or lower its own ceiling. Only a
+  // superuser or a tenant administrator may rewrite it.
+  if touches_timeout_ceiling(&upper)
+    && !auth.is_superuser
+    && auth.scope == RoleScope::DatabaseScoped
+  {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied to alter role timeout",
+    ));
+  }
   let Ok(Some(mut role)) = engine
     .catalog
     .get_role_by_name(auth.tenant_id, name, budget)
@@ -124,6 +136,13 @@ pub(super) async fn exec_alter_role(
     .await
     .map_err(store_diag)?;
   Ok(())
+}
+
+/// Whether an `ALTER ROLE` statement changes one of the timeout ceilings.
+fn touches_timeout_ceiling(upper: &str) -> bool {
+  ["STATEMENT_TIMEOUT", "TRANSACTION_TIMEOUT", "LOCK_TIMEOUT"]
+    .iter()
+    .any(|guc| upper.contains(guc))
 }
 
 pub(super) fn apply_timeout_set(sql: &str, ceiling: &mut TimeoutCeiling) {
@@ -330,6 +349,21 @@ pub(super) async fn exec_create_role(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   require_tenant_admin(auth, "create role")?;
+  // `CREATEROLE` is an explicit catalog privilege; a tenant administrator
+  // without the flag must not mint roles for the tenant.
+  if !auth.is_superuser {
+    let creator = engine
+      .catalog
+      .get_role(auth.tenant_id, auth.role_id, budget)
+      .await
+      .map_err(store_diag)?;
+    if !creator.is_some_and(|role| role.can_create_role) {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        "permission denied to create role",
+      ));
+    }
+  }
   let option_li = arena.list_slice(def.option_li);
   let superuser = option_li
     .iter()

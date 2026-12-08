@@ -40,7 +40,7 @@ pub fn invoke<H: PlSqlHost>(
 ) -> Result<CallResult> {
   check_arg_cnt(func, arg_li)?;
   let mut vm = build_vm(func, host, arg_li, cfg, None, None)?;
-  let output = block_on(vm.run(&func.block)).map_err(map_vm_error)?;
+  let output = block_on(vm.run(&func.block))?.map_err(map_vm_error)?;
   Ok(finish(func, &vm, output))
 }
 
@@ -53,7 +53,7 @@ pub fn invoke_trigger<H: PlSqlHost>(
   cfg: CallCfg,
 ) -> Result<CallResult> {
   let mut vm = build_vm(func, host, &[], cfg, old.as_ref(), new.as_ref())?;
-  let output = block_on(vm.run(&func.block)).map_err(map_vm_error)?;
+  let output = block_on(vm.run(&func.block))?.map_err(map_vm_error)?;
   Ok(finish(func, &vm, output))
 }
 
@@ -366,16 +366,14 @@ fn scalar_of<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
 /// would let one statement allocate an arbitrary vector on the worker core.
 const ARRAY_ELEM_CAP: usize = 1_048_576;
 
-/// Drives a future whose host never returns `Pending`.
-///
-/// The `!Send` host contract guarantees readiness on the first poll, so a
-/// pending poll is a violated invariant instead of a busy wait.
-fn block_on<F: Future>(future: F) -> F::Output {
+/// Drives a future whose host never returns `Pending`; a pending poll is an
+/// internal error instead of a busy wait.
+fn block_on<F: Future>(future: F) -> Result<F::Output> {
   let mut future = pin!(future);
   let mut context = Context::from_waker(Waker::noop());
   match future.as_mut().poll(&mut context) {
-    Poll::Ready(value) => value,
-    Poll::Pending => unreachable!("PL/pgSQL host futures always complete on the first poll"),
+    Poll::Ready(value) => Ok(value),
+    Poll::Pending => Err(Error::Internal("PL/pgSQL host future stayed pending")),
   }
 }
 

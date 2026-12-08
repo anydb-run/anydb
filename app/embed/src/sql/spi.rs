@@ -79,12 +79,16 @@ impl SqlSessionSpi for EmbedSqlSession {
           self.clear_pending_routine();
           self.notify_buf.rollback();
           self.restore_local_guc();
+          self
+            .finish_plugin_txn(false, self.simple_batch_budget)
+            .await;
           self.txn_read_only = false;
           self.cursor.clear();
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
           return Err(err);
         }
+        self.finish_plugin_txn(true, self.simple_batch_budget).await;
         let committed = self.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
@@ -100,6 +104,9 @@ impl SqlSessionSpi for EmbedSqlSession {
       self.gin_discard();
       self.clear_pending_routine();
       self.notify_buf.rollback();
+      self
+        .finish_plugin_txn(false, self.simple_batch_budget)
+        .await;
     }
     self.release_xact_advisory().await;
     self.restore_local_guc();
@@ -372,6 +379,8 @@ impl SqlSessionSpi for EmbedSqlSession {
         Self::finish_execution(&engine, session_pid, timeout).await;
         return Err(self.remote_cancel_diag());
       }
+      // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through it
+      // never closes its own result set.
       let result = Box::pin(self.execute_portal_inner(portal, max_row, timeout, abort)).await;
       Self::finish_execution(&engine, session_pid, timeout).await;
       result
@@ -531,6 +540,7 @@ impl SqlSessionSpi for EmbedSqlSession {
 
   async fn abort_and_rollback(&mut self) -> PgResult<()> {
     self.portal.clear();
+    self.active_portal.replace(None);
     self.reset_output();
     if let Some(txn_rc) = self.txn.take() {
       let _ = txn_rc.lock().await.rollback().await;
@@ -541,6 +551,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.clear_pending_routine();
     self.notify_buf.rollback();
     self.restore_local_guc();
+    self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
     self.txn_read_only = false;
     self.cursor.clear();
     self.txn_start = None;

@@ -182,7 +182,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
         drop(out_li);
         if syncs_guc {
-          self.sync_guc_from_session();
+          self.sync_guc_from_session()?;
         }
         if let Some(tag) = copy_tag {
           let control = self.stream_copy_out(&tag, budget, &abort).await?;

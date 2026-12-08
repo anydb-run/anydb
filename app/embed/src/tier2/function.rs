@@ -413,6 +413,43 @@ impl Tier2State {
       .contains_key(&(tenant_id, db_id, name.to_ascii_lowercase()))
   }
 
+  /// Whether one registered routine was declared `SECURITY DEFINER`.
+  pub(crate) fn function_is_security_definer(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> bool {
+    self
+      .func_map
+      .borrow()
+      .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
+      .is_some_and(|func| func.security_definer)
+  }
+
+  /// Schema recorded for one registered routine, resolved from its signature.
+  pub(crate) fn function_schema_name(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<String> {
+    self
+      .func_src_map
+      .borrow()
+      .keys()
+      .find_map(|(tid, db, sig)| {
+        if *tid != tenant_id || *db != db_id {
+          return None;
+        }
+        let (path, _) = sig.split_once('(')?;
+        let (schema, routine) = path.rsplit_once('.')?;
+        routine
+          .eq_ignore_ascii_case(name)
+          .then(|| schema.to_owned())
+      })
+  }
+
   /// Compiles one PL/pgSQL routine and returns its canonical signature without
   /// registering it, so callers can persist before mutating the registry.
   pub(crate) fn function_sig_key(&self, src: &str) -> Result<(String, FuncSigKey), String> {

@@ -156,7 +156,7 @@ pub(super) fn strip_sql_comments(sql: &str) -> String {
   let mut in_single = false;
   let mut in_escape_single = false;
   let mut in_double = false;
-  let mut dollar_tag: Option<usize> = None;
+  let mut dollar_tag: Option<&str> = None;
 
   while idx < raw.len() {
     if block_depth > 0 {
@@ -175,11 +175,10 @@ pub(super) fn strip_sql_comments(sql: &str) -> String {
       continue;
     }
 
-    if let Some(tag_len) = dollar_tag {
-      let tag = &sql[idx - tag_len..idx];
+    if let Some(tag) = dollar_tag {
       if sql[idx..].starts_with(tag) {
         out.push_str(tag);
-        idx += tag_len;
+        idx += tag.len();
         dollar_tag = None;
         continue;
       }
@@ -281,7 +280,7 @@ pub(super) fn strip_sql_comments(sql: &str) -> String {
       let tag = &sql[idx..idx + tag_len];
       out.push_str(tag);
       idx += tag_len;
-      dollar_tag = Some(tag_len);
+      dollar_tag = Some(tag);
       continue;
     }
 

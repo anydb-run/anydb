@@ -83,7 +83,13 @@ impl EmbedSqlSession {
           self.prepared.clear();
           self.portal.clear();
           self.cursor.clear();
+          let session_authorization = self.guc.get("session_authorization").cloned();
           self.guc.clear();
+          if let Some(value) = session_authorization {
+            self
+              .guc
+              .insert(String::from("session_authorization"), value);
+          }
           self.session_timeout = TimeoutCfg::default();
           self.defer_autoid = self.engine.on_conflict_defer_autoid;
           self.local_guc_undo_li.clear();

@@ -1,6 +1,6 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use super::{prelude::*, *};
+use super::{param::datum_from_text, prelude::*, *};
 
 impl EmbedSqlSession {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
@@ -19,7 +19,7 @@ impl EmbedSqlSession {
       match do_session_plan(text) {
         Some(plan) => Box::pin(self.do_session_run(&plan, budget, abort)).await?,
         None => {
-          self.run_pl_routine(text, None, budget).await?;
+          self.run_pl_routine(text, None, budget, abort).await?;
         }
       }
       self.reset_output();
@@ -116,7 +116,9 @@ impl EmbedSqlSession {
           format!("procedure \"{name}\" does not exist"),
         ));
       }
-      self.run_pl_routine(text, Some(&name), budget).await?;
+      self
+        .run_pl_routine(text, Some(&name), budget, abort)
+        .await?;
       self.out_tag = String::from("CALL");
       return Ok(true);
     }
@@ -127,7 +129,9 @@ impl EmbedSqlSession {
         .tier2
         .has_function(self.auth.tenant_id, self.auth.db_id, &name)
     {
-      let scalar = self.run_pl_routine(text, Some(&name), budget).await?;
+      let scalar = self
+        .run_pl_routine(text, Some(&name), budget, abort)
+        .await?;
       let value = scalar.unwrap_or(OwnedDatum::Null);
       let ty = value_type(&value);
       self.col_name_li = vec![name];
@@ -194,8 +198,18 @@ impl EmbedSqlSession {
     text: &str,
     routine: Option<&str>,
     budget: TimeoutBudget,
+    abort: &AbortToken,
   ) -> PgResult<Option<OwnedDatum>> {
     let explicit = self.txn_state == TransactionStatus::InTransaction;
+    // `CALL proc(args)` must forward its actual argument expressions instead
+    // of invoking the routine with an empty argument list. Non-literal
+    // expressions are evaluated by the session so `CALL p(1 + 2)` forwards 3.
+    // Evaluation runs before the routine transaction is opened: in autocommit
+    // mode it owns and commits its own implicit statement transaction.
+    let arg_li = match routine {
+      Some(_) => self.eval_routine_arg_li(text, budget, abort).await?,
+      None => Vec::new(),
+    };
     if self.txn.is_none() {
       self.txn = Some(Rc::new(Mutex::new(
         self
@@ -206,15 +220,28 @@ impl EmbedSqlSession {
     let Some(txn_rc) = self.txn.clone() else {
       return Err(internal("transaction was not started"));
     };
-    // `CALL proc(args)` must forward its actual argument expressions instead
-    // of invoking the routine with an empty argument list.
-    let arg_li = routine.map_or_else(Vec::new, |_| call_arg_li(text));
+    // `SECURITY DEFINER` routines execute with the schema owner's privileges
+    // instead of the caller's. The catalog records ownership per schema, which
+    // is the definer boundary this engine can resolve without a per-routine
+    // owner row.
+    let (routine_auth, routine_bypass) = match routine {
+      Some(name)
+        if self.engine.tier2.function_is_security_definer(
+          self.auth.tenant_id,
+          self.auth.db_id,
+          name,
+        ) =>
+      {
+        self.definer_identity(name, budget).await?
+      }
+      _ => (self.auth.clone(), self.bypass_rls),
+    };
     let (res, host_commit, host_rollback) = {
       let mut guard = txn_rc.lock().await;
       let mut host = build_pl_host(
         &self.engine,
-        &self.auth,
-        self.bypass_rls,
+        &routine_auth,
+        routine_bypass,
         &mut guard,
         dml::PlHostCfg {
           full_snapshot: true,
@@ -260,8 +287,8 @@ impl EmbedSqlSession {
             // interrupted attempt before the routine is rerun.
             host = build_pl_host(
               &self.engine,
-              &self.auth,
-              self.bypass_rls,
+              &routine_auth,
+              routine_bypass,
               &mut guard,
               dml::PlHostCfg {
                 full_snapshot: true,
@@ -295,6 +322,7 @@ impl EmbedSqlSession {
       self.clear_pending_routine();
       self.notify_buf.rollback();
       self.restore_local_guc();
+      self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
       self.cursor.clear();
       self.txn_start = None;
@@ -307,6 +335,7 @@ impl EmbedSqlSession {
         self.gin_discard();
         self.clear_pending_routine();
         self.restore_local_guc();
+        self.finish_plugin_txn(false, budget).await;
         self.txn_read_only = false;
         return Err(err);
       }
@@ -330,6 +359,108 @@ impl EmbedSqlSession {
       }
     }
     res
+  }
+
+  /// Evaluates the argument expressions of one `CALL` / `SELECT fn(...)`.
+  ///
+  /// Literal arguments keep their parsed datum; any expression is evaluated by
+  /// a one-row `SELECT`, so `CALL p(1 + 2)` forwards `3` instead of dropping
+  /// the argument list.
+  async fn eval_routine_arg_li(
+    &mut self,
+    text: &str,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Vec<OwnedDatum>> {
+    let arg_text_li = routine_arg_text_li(text);
+    if arg_text_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    if arg_text_li.iter().all(|arg| looks_literal(arg)) {
+      return Ok(call_arg_li(text));
+    }
+    let mut sql = String::from("SELECT ");
+    for (idx, arg) in arg_text_li.iter().enumerate() {
+      if idx != 0 {
+        sql.push_str(", ");
+      }
+      sql.push_str(arg);
+    }
+    Box::pin(self.dispatch(DispatchReq {
+      sql: &sql,
+      budget,
+      abort,
+      max_row: None,
+      param_li: Vec::new(),
+      result_fmt_li: &[],
+    }))
+    .await?;
+    Ok(self.take_eval_output())
+  }
+
+  /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.
+  fn take_eval_output(&mut self) -> Vec<OwnedDatum> {
+    let col_cnt = self.col_ty_li.len();
+    let mut out = Vec::with_capacity(col_cnt);
+    for idx in 0..col_cnt {
+      let ty = self.col_ty_li.get(idx).copied().unwrap_or(SqlType::Text);
+      let value = match self.out_flat_span_li.get(idx).copied() {
+        Some((start, len)) if start != FLAT_NULL_START => self
+          .out_flat_buf
+          .get(start as usize..(start as usize).saturating_add(len as usize))
+          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
+        Some(_) => OwnedDatum::Null,
+        None => self
+          .out_row_li
+          .first()
+          .and_then(|row| row.get(idx))
+          .and_then(|cell| cell.as_deref())
+          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
+      };
+      out.push(value);
+    }
+    out
+  }
+
+  /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
+  /// routine from the owner of the schema that stores it.
+  async fn definer_identity(
+    &self,
+    name: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<(SessionIdentity, bool)> {
+    let schema_name = self
+      .engine
+      .tier2
+      .function_schema_name(self.auth.tenant_id, self.auth.db_id, name)
+      .unwrap_or_else(|| String::from("public"));
+    let owner = {
+      let dir = self.engine.dir.borrow();
+      dir
+        .schema(self.auth.tenant_id, self.auth.db_id, &schema_name)
+        .map(|schema| schema.owner_role_id)
+    };
+    let Some(owner) = owner else {
+      return Ok((self.auth.clone(), self.bypass_rls));
+    };
+    let Some(role) = self
+      .engine
+      .catalog
+      .get_role(self.auth.tenant_id, owner, budget)
+      .await
+      .map_err(store_diag)?
+    else {
+      return Ok((self.auth.clone(), self.bypass_rls));
+    };
+    let mut auth = self.auth.clone();
+    auth.role_id = role.role_id;
+    auth.role_name = role.name.clone();
+    auth.scope = role.scope;
+    auth.is_superuser = role.scope == RoleScope::ClusterSuperuser;
+    auth.can_replicate = role.can_replicate;
+    auth.role_ceiling = role.timeout_ceiling;
+    let bypass = role.bypass_rls || auth.is_superuser;
+    Ok((auth, bypass))
   }
 
   /// Executes a `DO` block whose body only needs conditional and SQL
@@ -359,10 +490,19 @@ impl EmbedSqlSession {
             && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
           {
             self.release_xact_advisory().await;
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.notify_buf.rollback();
+            self.restore_local_guc();
+            self.finish_plugin_txn(false, budget).await;
+            self.txn_read_only = false;
+            self.cursor.clear();
+            self.txn_start = None;
             self.txn_state = TransactionStatus::Idle;
             return Err(err);
           }
           self.release_xact_advisory().await;
+          self.finish_plugin_txn(true, budget).await;
           self.restore_local_guc();
           self.txn_read_only = false;
           self.cursor.clear();
@@ -541,6 +681,40 @@ pub(super) fn do_sql_is_utility(text: &str) -> bool {
   ["CREATE", "ALTER", "DROP", "TRUNCATE"]
     .iter()
     .any(|kw| util::has_kw_prefix(text, &[*kw]))
+}
+
+/// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
+fn routine_arg_text_li(text: &str) -> Vec<&str> {
+  let body = text.trim().trim_end_matches(';').trim();
+  let Some(open) = body.find('(') else {
+    return Vec::new();
+  };
+  let Some(close) = body.rfind(')') else {
+    return Vec::new();
+  };
+  if close <= open {
+    return Vec::new();
+  }
+  let inner = body[open + 1..close].trim();
+  if inner.is_empty() {
+    return Vec::new();
+  }
+  util::split_top_level(inner, ',')
+    .into_iter()
+    .map(str::trim)
+    .filter(|arg| !arg.is_empty())
+    .collect()
+}
+
+/// Whether an argument expression is a literal the parser can fold directly.
+fn looks_literal(arg: &str) -> bool {
+  let text = arg.trim();
+  text.eq_ignore_ascii_case("null")
+    || text.eq_ignore_ascii_case("true")
+    || text.eq_ignore_ascii_case("false")
+    || text.starts_with('\'')
+    || text.parse::<i64>().is_ok()
+    || text.parse::<f64>().is_ok()
 }
 
 /// Materializes the literal argument expressions of one `CALL` statement.

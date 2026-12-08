@@ -235,8 +235,32 @@ pub(super) fn build_snapshot_source(
       src: func.name,
     });
   }
+  // `pg_inherits` rows are the partition-tree edges the directory knows about.
+  let mut inherit_li: Vec<(u32, u32, i32, bool)> = Vec::new();
+  for table in &catalog.table_li {
+    for (slot, route) in engine
+      .tier2
+      .partition_child_li(auth.tenant_id, auth.db_id, table.meta.name.as_str())
+      .iter()
+      .enumerate()
+    {
+      let child = catalog
+        .table_li
+        .iter()
+        .find(|candidate| candidate.meta.table_id.get() == route.table_id);
+      if let Some(child) = child {
+        inherit_li.push((
+          child.meta.pg_oid,
+          table.meta.pg_oid,
+          i32::try_from(slot + 1).unwrap_or(i32::MAX),
+          false,
+        ));
+      }
+    }
+  }
   source
     .with_enum_li(catalog.enum_li.clone())
+    .with_inherit_li(inherit_li)
     .with_role_li(catalog.role_li.clone())
     .with_trigger_li(catalog.trigger_li.clone())
     .with_publication_li(catalog.publication_li.clone())

@@ -725,6 +725,14 @@ pub(super) fn attribute_row<S: MetaSource>(
   let attlen = type_row.map_or(-1, |row| row.len);
   let attbyval = type_row.is_some_and(|row| row.byval);
   let attalign = type_row.map_or('i', |row| row.align);
+  // `SERIAL` shares the auto-id list with true identity columns but stores a
+  // `nextval` default, so only the latter report `attidentity`.
+  let is_identity = table.auto_id_col_li.contains(&column.col_id)
+    && !column
+      .default_val
+      .as_ref()
+      .and_then(datum::to_text)
+      .is_some_and(|text| text.contains("nextval"));
   Some((
     vec![
       datum::oid(table.meta.pg_oid),
@@ -743,7 +751,7 @@ pub(super) fn attribute_row<S: MetaSource>(
       datum::boolean(column.not_null),
       datum::boolean(column.default_val.is_some()),
       datum::boolean(false),
-      datum::text(""),
+      datum::text(if is_identity { "d" } else { "" }),
       datum::text(generated),
       datum::boolean(column.dropped),
       datum::boolean(true),

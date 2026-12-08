@@ -380,8 +380,42 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           _ => OwnedDatum::Null,
         })
       }
-      "information_schema._pg_truetypid" | "information_schema._pg_truetypmod" => {
-        Ok(OwnedDatum::Null)
+      "information_schema._pg_truetypid" => {
+        let (atttypid, _, typoid, typbase, _) = truetype_parts(arg_li);
+        let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
+          // Degrade to the first scalar argument when a composite row is not
+          // available, matching the direct-call form `_pg_truetypid(oid, oid)`.
+          return Ok(
+            arg_li
+              .first()
+              .filter(|value| !value.is_null())
+              .cloned()
+              .unwrap_or(OwnedDatum::Null),
+          );
+        };
+        Ok(OwnedDatum::Oid(if atttypid != typoid {
+          atttypid
+        } else {
+          typbase.unwrap_or(0)
+        }))
+      }
+      "information_schema._pg_truetypmod" => {
+        let (atttypid, atttypmod, typoid, _, typtypmod) = truetype_parts(arg_li);
+        let (Some(atttypid), Some(typoid)) = (atttypid, typoid) else {
+          return Ok(
+            arg_li
+              .first()
+              .filter(|value| !value.is_null())
+              .cloned()
+              .unwrap_or(OwnedDatum::Null),
+          );
+        };
+        let value = if atttypid != typoid {
+          atttypmod.unwrap_or(-1)
+        } else {
+          typtypmod.unwrap_or(-1)
+        };
+        Ok(OwnedDatum::Int4(value))
       }
       "obj_description" | "shobj_description" | "col_description" => Ok(OwnedDatum::Null),
       "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
@@ -492,3 +526,51 @@ mod query;
 mod support;
 
 use self::support::*;
+
+/// Extracts `(atttypid, atttypmod, typ.oid, typ.typbasetype, typ.typtypmod)`.
+///
+/// Composite `pg_attribute`/`pg_type` rows reach the evaluator as packed
+/// arrays; a direct scalar call is also accepted for the two-OID form.
+type TrueTypeParts = (
+  Option<u32>,
+  Option<i32>,
+  Option<u32>,
+  Option<u32>,
+  Option<i32>,
+);
+
+fn truetype_parts(arg_li: &[OwnedDatum]) -> TrueTypeParts {
+  let att = arg_li.first();
+  let typ = arg_li.get(1);
+  let atttypid = att
+    .and_then(|row| row_field(row, 2))
+    .or_else(|| att.cloned())
+    .and_then(|value| datum::as_i64(&value))
+    .and_then(|raw| u32::try_from(raw).ok());
+  let atttypmod = att
+    .and_then(|row| row_field(row, 8))
+    .and_then(|value| datum::as_i64(&value))
+    .and_then(|raw| i32::try_from(raw).ok());
+  let typoid = typ
+    .and_then(|row| row_field(row, 0))
+    .or_else(|| typ.cloned())
+    .and_then(|value| datum::as_i64(&value))
+    .and_then(|raw| u32::try_from(raw).ok());
+  let typbase = typ
+    .and_then(|row| row_field(row, 24))
+    .and_then(|value| datum::as_i64(&value))
+    .and_then(|raw| u32::try_from(raw).ok());
+  let typtypmod = typ
+    .and_then(|row| row_field(row, 25))
+    .and_then(|value| datum::as_i64(&value))
+    .and_then(|raw| i32::try_from(raw).ok());
+  (atttypid, atttypmod, typoid, typbase, typtypmod)
+}
+
+/// Reads one positional field of a composite datum stored as a packed array.
+fn row_field(value: &OwnedDatum, idx: usize) -> Option<OwnedDatum> {
+  match value {
+    OwnedDatum::Array(array) => array.as_ref().get_owned(idx),
+    _ => None,
+  }
+}

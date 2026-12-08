@@ -11,7 +11,26 @@ impl EmbedSqlSession {
       .map(OwnedDatum::from)
   }
 
+  /// Whether `oid` names a user-defined enum array type.
+  fn enum_array_elem(catalog: &EmbedCatalog, oid: u32) -> Option<SqlType> {
+    catalog
+      .enum_li
+      .iter()
+      .any(|item| item.array_oid == oid)
+      .then_some(SqlType::Text)
+  }
+
+  /// Whether `oid` names a user-defined enum scalar type.
+  fn enum_scalar_ty(catalog: &EmbedCatalog, oid: u32) -> Option<SqlType> {
+    catalog
+      .enum_li
+      .iter()
+      .any(|item| item.pg_oid == oid)
+      .then_some(SqlType::Text)
+  }
+
   pub(super) fn decode_param_li(
+    catalog: &EmbedCatalog,
     plan: &PlanIr,
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
@@ -26,11 +45,13 @@ impl EmbedSqlSession {
       };
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
       let plan_ty = plan.param_li().get(index).map(|info| info.sql_type);
-      let array_elem = OidMap::element_type(Oid::new(raw_oid));
+      let array_elem =
+        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid));
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
         OidMap::from_oid(Oid::new(raw_oid))
+          .or_else(|| Self::enum_scalar_ty(catalog, raw_oid))
           .or(plan_ty)
           .unwrap_or(SqlType::Text)
       };
@@ -77,6 +98,7 @@ impl EmbedSqlSession {
   }
   /// Decodes parameters from their declared OIDs when no plan is available.
   pub(super) fn decode_param_li_oid(
+    catalog: &EmbedCatalog,
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
     param_val_li: &[Option<Vec<u8>>],
@@ -89,11 +111,14 @@ impl EmbedSqlSession {
         continue;
       };
       let raw_oid = param_oid_li.get(index).copied().unwrap_or(0);
-      let array_elem = OidMap::element_type(Oid::new(raw_oid));
+      let array_elem =
+        OidMap::element_type(Oid::new(raw_oid)).or_else(|| Self::enum_array_elem(catalog, raw_oid));
       let raw_ty = if array_elem.is_some() {
         SqlType::AnyArray
       } else {
-        OidMap::from_oid(Oid::new(raw_oid)).unwrap_or(SqlType::Text)
+        OidMap::from_oid(Oid::new(raw_oid))
+          .or_else(|| Self::enum_scalar_ty(catalog, raw_oid))
+          .unwrap_or(SqlType::Text)
       };
       let fmt = param_fmt_li.get(index).copied().unwrap_or(FormatCode::Text);
       let decoded = if let Some(elem_ty) = array_elem {

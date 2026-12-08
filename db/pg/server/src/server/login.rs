@@ -1,6 +1,7 @@
 //! Login negotiation and idle-connection rehydration.
 
 use super::*;
+use crate::guc;
 
 impl<S, R, A, H> Server<S, R, A, H>
 where
@@ -303,6 +304,7 @@ where
         write_startup_done(
           &mut conn,
           &session_auth,
+          &session,
           req.param.get("application_name"),
           pid,
           secret.as_bytes(),
@@ -566,24 +568,30 @@ fn lease_error_diag(err: BaseError) -> PgDiag {
 }
 
 /// Sends the parameter burst, cancel key and first `ReadyForQuery`.
-async fn write_startup_done(
+async fn write_startup_done<S: SqlSessionSpi>(
   conn: &mut Conn,
   auth: &SessionIdentity,
+  session: &S,
   application_name: Option<&str>,
   pid: u32,
   secret: &[u8],
 ) -> Result<()> {
-  for (name, value) in PARAM_BURST {
-    encode::send_parameter(conn, name, value)?;
+  // Report the live values installed by the startup packet and `options -c`,
+  // not the compiled-in defaults.
+  for (name, fallback) in PARAM_BURST {
+    let value = guc::live_parameter(session, name).unwrap_or_else(|| fallback.to_owned());
+    encode::send_parameter(conn, name, &value)?;
   }
-  encode::send_parameter(conn, "application_name", application_name.unwrap_or(""))?;
-  encode::send_parameter(
-    conn,
-    "is_superuser",
-    if auth.is_superuser { "on" } else { "off" },
-  )?;
+  let app_name = guc::live_parameter(session, "application_name")
+    .unwrap_or_else(|| application_name.unwrap_or("").to_owned());
+  encode::send_parameter(conn, "application_name", &app_name)?;
+  let superuser = guc::live_parameter(session, "is_superuser")
+    .unwrap_or_else(|| if auth.is_superuser { "on" } else { "off" }.to_owned());
+  encode::send_parameter(conn, "is_superuser", &superuser)?;
   encode::send_parameter(conn, "scram_iterations", SCRAM_ITERATION_CNT)?;
-  encode::send_parameter(conn, "session_authorization", auth.role_name.as_str())?;
+  let session_auth = guc::live_parameter(session, "session_authorization")
+    .unwrap_or_else(|| auth.role_name.to_string());
+  encode::send_parameter(conn, "session_authorization", &session_auth)?;
   encode::send_be(
     conn,
     &BeMessage::BackendKeyData {
