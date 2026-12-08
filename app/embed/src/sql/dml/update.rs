@@ -1,5 +1,7 @@
 //! `UPDATE` execution.
 
+use core::mem::take;
+
 use super::*;
 
 struct UpdateRow {
@@ -7,6 +9,8 @@ struct UpdateRow {
   old_store: TableStore,
   old_key: Handle,
   val_li: Vec<(ColId, OwnedDatum)>,
+  /// Old row image already fetched by the single-key pessimistic lock.
+  locked_raw: Option<Vec<u8>>,
 }
 
 pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgResult<DmlOut> {
@@ -43,6 +47,13 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     .any(|c| c.attgenerated != GeneratedKind::None);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let has_partial_unique = has_partial_unique(&table);
+  // A plain single-key point update has no row-level rewrite that needs the
+  // snapshot image, so the lock and the current row can be fetched together.
+  let lock_point = txn.isolation().is_read_committed()
+    && !has_trigger
+    && !has_check
+    && !has_generated
+    && !has_partial_unique;
   let need_pl_session = has_trigger || has_check || has_generated || has_partial_unique;
   let store_li = collect_target_store_li(bridge, &table, handle)?;
   let loaded_name_li = if has_trigger {
@@ -138,6 +149,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       slot,
       filter_opt: update.filter,
       allow_point_get: from_row_li.is_empty() && !is_partitioned,
+      lock_point: lock_point && from_row_li.is_empty(),
       store_li,
       now_micro: bridge.stmt_now_micro,
     },
@@ -150,6 +162,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       old_store: row.store,
       old_key: row.handle,
       val_li: row.val_li,
+      locked_raw: row.locked_raw,
     })
     .collect();
 
@@ -163,7 +176,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     part_name: old_part,
     old_store,
     old_key,
-    val_li: value_li,
+    val_li: mut value_li,
+    mut locked_raw,
   } in scanned
   {
     check_abort(bridge.abort)?;
@@ -187,24 +201,31 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       {
         continue;
       }
-      let Some((fresh_raw_opt, value_li, eval_row)) = lock_and_refresh_dml_row(
-        &mut txn,
-        LockRefreshReq {
-          table: &table,
-          store: &old_store,
-          row_uid: &row_uid,
-          plan_ref,
-          slot,
-          sys_host,
-          filter_opt: update.filter,
-          extra,
-          snap_val_li: &value_li,
-          snap_eval_row: eval_row,
-          now_micro: bridge.stmt_now_micro,
-        },
-      )
-      .await?
-      else {
+      let refreshed = match locked_raw.take() {
+        // The point target already locked and fetched the current row, so the
+        // assignment path reuses it instead of issuing a second lock RPC.
+        Some(raw) => Some((Some(raw), take(&mut value_li), eval_row)),
+        None => {
+          lock_and_refresh_dml_row(
+            &mut txn,
+            LockRefreshReq {
+              table: &table,
+              store: &old_store,
+              row_uid: &row_uid,
+              plan_ref,
+              slot,
+              sys_host,
+              filter_opt: update.filter,
+              extra,
+              snap_val_li: &value_li,
+              snap_eval_row: eval_row,
+              now_micro: bridge.stmt_now_micro,
+            },
+          )
+          .await?
+        }
+      };
+      let Some((fresh_raw_opt, value_li, eval_row)) = refreshed else {
         continue;
       };
       updated_key_set.insert(row_uid.clone());

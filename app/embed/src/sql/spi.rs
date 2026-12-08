@@ -36,7 +36,10 @@ impl SqlSessionSpi for EmbedSqlSession {
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      if let Err(diag) = self.begin_execution(session_pid, sql, timeout).await {
+      if let Err(diag) = self
+        .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
+        .await
+      {
         let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, timeout).await;
         return Err(diag);
@@ -139,6 +142,9 @@ impl SqlSessionSpi for EmbedSqlSession {
     let param_oid_li = raw_oid_li.as_slice();
     let stripped = strip_comment(sql);
     let text = stripped.trim().trim_end_matches(';').trim();
+    // Decide once, at prepare time, whether execution must refresh the cluster
+    // view; every later `Execute` reuses the flag instead of rescanning the SQL.
+    let needs_cluster_view = Self::needs_cluster_view(text);
     self
       .engine
       .sync_catalog_if_dirty_budget(timeout)
@@ -152,10 +158,12 @@ impl SqlSessionSpi for EmbedSqlSession {
         role_id: self.auth.role_id,
         bypass_rls: self.bypass_rls,
         plan: Rc::clone(&entry.plan),
+        point_fast: entry.point_fast.clone(),
       });
       if let Some(slot) = self.prepared.get_mut(name) {
         slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
         slot.can_fast_exec = entry.can_fast_exec;
+        slot.needs_cluster_view = needs_cluster_view;
         slot.param_oid_li = merged_param_oid_li;
         slot.col_name_li = Rc::clone(&entry.col_name_li);
         slot.col_ty_li = Rc::clone(&entry.col_ty_li);
@@ -167,6 +175,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           Prepared {
             trimmed_sql: Rc::clone(&entry.trimmed_sql),
             can_fast_exec: entry.can_fast_exec,
+            needs_cluster_view,
             param_oid_li: merged_param_oid_li,
             col_name_li: Rc::clone(&entry.col_name_li),
             col_ty_li: Rc::clone(&entry.col_ty_li),
@@ -202,6 +211,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       let slot = Prepared {
         trimmed_sql: Rc::from(text),
         can_fast_exec: false,
+        needs_cluster_view,
         param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
         col_name_li,
         col_ty_li,
@@ -231,6 +241,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           role_id: self.auth.role_id,
           bypass_rls: self.bypass_rls,
           plan: Rc::clone(&entry.plan),
+          point_fast: entry.point_fast.clone(),
         });
         (
           Rc::clone(&entry.trimmed_sql),
@@ -257,6 +268,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     if let Some(slot) = self.prepared.get_mut(name) {
       slot.trimmed_sql = trimmed_sql;
       slot.can_fast_exec = can_fast_exec;
+      slot.needs_cluster_view = needs_cluster_view;
       slot.param_oid_li = merged_param_oid_li;
       slot.col_name_li = col_name_li;
       slot.col_ty_li = col_ty_li;
@@ -268,6 +280,7 @@ impl SqlSessionSpi for EmbedSqlSession {
         Prepared {
           trimmed_sql,
           can_fast_exec,
+          needs_cluster_view,
           param_oid_li: merged_param_oid_li,
           col_name_li,
           col_ty_li,
@@ -385,8 +398,9 @@ impl SqlSessionSpi for EmbedSqlSession {
       let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
       let sql_text = self.portal_sql_text(portal);
+      let needs_cluster_view = self.portal_needs_cluster_view(portal);
       if let Err(diag) = self
-        .begin_execution(session_pid, sql_text.as_ref(), timeout)
+        .begin_execution(session_pid, sql_text.as_ref(), needs_cluster_view, timeout)
         .await
       {
         let _ = pinned(|| self.abort_statement()).await;

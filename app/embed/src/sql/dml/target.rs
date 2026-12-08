@@ -8,6 +8,12 @@ pub(super) struct DmlTargetRow {
   pub(super) store: TableStore,
   pub(super) handle: Handle,
   pub(super) val_li: Vec<(ColId, OwnedDatum)>,
+  /// Row image fetched by the pessimistic lock of a point target.
+  ///
+  /// A single-key `READ COMMITTED` update locks and reads the row in one RPC,
+  /// so the row image and its encoded old value are already available when the
+  /// caller runs the assignments.
+  pub(super) locked_raw: Option<Vec<u8>>,
 }
 
 /// Inputs of one DML target scan.
@@ -17,6 +23,8 @@ pub(super) struct TargetFetchReq<'a> {
   pub(super) slot: &'a SlotValue,
   pub(super) filter_opt: Option<ExprId>,
   pub(super) allow_point_get: bool,
+  /// Lock and fetch a single-key point target in one RPC.
+  pub(super) lock_point: bool,
   pub(super) store_li: Vec<(String, TableMeta, TableStore)>,
   /// Statement timestamp used by constant bounds and predicates.
   pub(super) now_micro: i64,
@@ -32,6 +40,7 @@ pub(super) async fn load_dml_target_row_li(
     slot,
     filter_opt,
     allow_point_get,
+    lock_point,
     store_li,
     now_micro,
   } = req;
@@ -45,6 +54,33 @@ pub(super) async fn load_dml_target_row_li(
       .into_iter()
       .next()
       .ok_or_else(|| internal("store missing"))?;
+    if lock_point && handle_li.len() == 1 {
+      // A single-key point update in `READ COMMITTED` needs the current row
+      // image and its lock. `get_for_update` returns both, so the statement
+      // skips the separate snapshot pre-read and issues one RPC per row.
+      let handle = handle_li
+        .first()
+        .cloned()
+        .ok_or_else(|| internal("point handle missing"))?;
+      let key = src_store.row_key(&handle);
+      let Some(raw) = txn
+        .get_for_update(&key, StoreLockStrength::Update, LockWait::Block)
+        .await
+        .map_err(store_diag)?
+      else {
+        return Ok(Vec::new());
+      };
+      let proj = src_store.full_projection();
+      let val_li = src_store.decode(&raw, &proj).map_err(store_diag)?;
+      let parent_val_li = remap_row_if_needed(&src_meta, table, &val_li);
+      return Ok(vec![DmlTargetRow {
+        part_name,
+        store: src_store,
+        handle,
+        val_li: parent_val_li,
+        locked_raw: Some(raw),
+      }]);
+    }
     let proj = src_store.full_projection();
     let fetched_li = src_store
       .batch_get(txn, &handle_li, &proj)
@@ -162,6 +198,7 @@ fn build_target_row_li_from_batch(
       store: TableStore::new(src_meta.clone(), child_handle).map_err(store_diag)?,
       handle: pk_handle,
       val_li: parent_val_li,
+      locked_raw: None,
     });
   }
   Ok(out)
@@ -184,6 +221,7 @@ fn build_target_row_li_from_scan(
       store: TableStore::new(src_meta.clone(), child_handle).map_err(store_diag)?,
       handle,
       val_li: parent_val_li,
+      locked_raw: None,
     });
   }
   Ok(out)

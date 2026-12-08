@@ -7,7 +7,7 @@
 //! remains in the runtime assembly.
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
-use anydb_catalog::{MetaStream, parse_autoid_key};
+use anydb_catalog::{MetaStream, is_system_key, parse_autoid_key};
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
@@ -176,6 +176,12 @@ impl AnyDbInstance {
 /// handlers through a single [`InvalidationKey::Table`] message.
 pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<InvalidationKey>) {
   let key = change.key.as_slice();
+  // User rows never invalidate a catalog or tenant cache. Rejecting them by
+  // their reserved-table id keeps the three metadata decoders off the data
+  // path, so a YCSB row write cannot reach `reload_catalog`.
+  if !is_system_key(key) {
+    return;
+  }
   if let Some(msg) = TenantStream::invalidation(key, change.commit_ts) {
     out_li.push(tenant_key(msg));
     return;

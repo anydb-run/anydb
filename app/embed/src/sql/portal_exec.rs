@@ -59,12 +59,15 @@ impl EmbedSqlSession {
             .get(&bound.stmt)
             .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
           let epoch = self.engine.catalog_epoch();
-          let hit = prepared.cached_plan.as_ref().and_then(|cached| {
-            (cached.epoch == epoch
-              && cached.role_id == self.auth.role_id
-              && cached.bypass_rls == self.bypass_rls)
-              .then(|| Rc::clone(&cached.plan))
-          });
+          let hit = prepared
+            .cached_plan
+            .as_ref()
+            .filter(|cached| {
+              cached.epoch == epoch
+                && cached.role_id == self.auth.role_id
+                && cached.bypass_rls == self.bypass_rls
+            })
+            .map(|cached| (Rc::clone(&cached.plan), cached.point_fast.clone()));
           (
             bound.stmt.clone(),
             Rc::clone(&prepared.trimmed_sql),
@@ -85,11 +88,12 @@ impl EmbedSqlSession {
           }
           self.reset_output();
           let catalog = self.catalog_snapshot(budget).await?;
-          let plan = match cached_plan {
-            Some(hit) => hit,
+          let (plan, point_fast) = match cached_plan {
+            Some((hit, fast)) => (hit, fast),
             None => {
               let entry = self.bind_cached(&catalog, &trimmed_sql)?;
               let bound_plan = Rc::clone(&entry.plan);
+              let fast = entry.point_fast.clone();
               let epoch = self.engine.catalog_epoch();
               if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
                 prepared.cached_plan = Some(CachedPlan {
@@ -97,9 +101,10 @@ impl EmbedSqlSession {
                   role_id: self.auth.role_id,
                   bypass_rls: self.bypass_rls,
                   plan: Rc::clone(&bound_plan),
+                  point_fast: fast.clone(),
                 });
               }
-              bound_plan
+              (bound_plan, fast)
             }
           };
           let param_li = if !param_val_li.is_empty() {
@@ -113,6 +118,7 @@ impl EmbedSqlSession {
                 Box::pin(self.run_plan(PlanRunReq {
                   sql: &trimmed_sql,
                   plan,
+                  point_fast,
                   col_name_li: Some(col_name_li),
                   col_ty_li: Some(col_ty_li),
                   col_tymod_li: Some(col_tymod_li),
@@ -138,6 +144,7 @@ impl EmbedSqlSession {
               Box::pin(self.run_plan(PlanRunReq {
                 sql: &trimmed_sql,
                 plan,
+                point_fast,
                 col_name_li: Some(col_name_li),
                 col_ty_li: Some(col_ty_li),
                 col_tymod_li: Some(col_tymod_li),
@@ -159,7 +166,7 @@ impl EmbedSqlSession {
           let catalog = self.catalog_snapshot(budget).await?;
           let param_li = if !param_val_li.is_empty() {
             match cached_plan {
-              Some(hit) => {
+              Some((hit, _)) => {
                 Self::decode_param_li(&catalog, &hit, &param_oid_li, &param_fmt_li, &param_val_li)?
               }
               None => match self.bind_cached(&catalog, &trimmed_sql) {

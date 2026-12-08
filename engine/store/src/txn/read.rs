@@ -16,7 +16,7 @@ use hipstr::LocalHipStr;
 
 use super::{
   SqlTxn,
-  types::{MutationOverlay, RC_RETRY_MAX, SCAN_PAGE_MAX},
+  types::{MutationOverlay, RC_RETRY_MAX, SCAN_PAGE_MAX, TxnStateTag},
 };
 use crate::error::{Error, Result};
 
@@ -60,6 +60,37 @@ impl SqlTxn {
   #[inline]
   pub fn end_stmt_snapshot(&mut self) {
     self.stmt_ts = None;
+  }
+
+  /// Pins the snapshot of an autocommit statement to its transaction start.
+  ///
+  /// An autocommit statement opens its transaction immediately before it runs,
+  /// so the start timestamp already denotes the latest committed data and a
+  /// second PD TSO round-trip would only double the per-statement RPC count.
+  /// Explicit transactions keep using [`Self::begin_stmt_snapshot`], which
+  /// refreshes the statement snapshot to the latest commit.
+  pub fn pin_autocommit_snapshot(&mut self) -> Result<()> {
+    if !self.isolation.is_read_committed() {
+      return Ok(());
+    }
+    self.guard()?;
+    self.stmt_ts = Some(self.start_ts());
+    Ok(())
+  }
+
+  /// Whether an autocommit statement left no storage state to finish.
+  ///
+  /// A read-only `READ COMMITTED` statement holds no overlay, lock, pipelined
+  /// chunk or notice, so ending it needs neither a commit nor a rollback RPC.
+  /// Serializable reads are excluded because their read set still has to be
+  /// validated before the transaction can end.
+  pub fn is_autocommit_read_pristine(&self) -> bool {
+    self.state == TxnStateTag::Active
+      && self.isolation.is_read_committed()
+      && self.overlay.is_empty()
+      && !self.txn.state().flushed
+      && self.lock_mode.is_empty()
+      && self.notice_li.is_empty()
   }
 
   /// Snapshot timestamp the next read uses.

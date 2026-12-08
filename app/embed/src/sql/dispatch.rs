@@ -235,12 +235,8 @@ impl EmbedSqlSession {
             lock_timeout_ms: self.effective_timeout().lock_ms,
             abort,
             backend_pid: self.backend_pid(),
-            usage_snapshot: build_usage_snapshot(
-              &self.engine,
-              self.auth.tenant_id,
-              self.auth.db_id,
-              0,
-            ),
+            pending_sql_cpu_us: 0,
+            usage_snapshot: OnceCell::new(),
             effect: Rc::new(RefCell::new(EvalEffect::default())),
           });
           Box::pin(try_exec_ddl(
