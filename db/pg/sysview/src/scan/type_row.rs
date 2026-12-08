@@ -13,8 +13,10 @@ pub(super) fn enum_type_row(item: &EnumTypeMeta, array: bool) -> Row {
     datum::text(typname),
     datum::oid(schema_pg_oid(item.schema_id)),
     datum::int(10),
-    datum::int(-1),
-    datum::boolean(false),
+    // A user enum is a 4-byte pass-by-value type; only its array type is
+    // variable-length and pass-by-reference.
+    datum::int(if array { -1 } else { 4 }),
+    datum::boolean(!array),
     datum::text(if array { "b" } else { "e" }),
     datum::text(if array { "A" } else { "E" }),
     datum::boolean(false),
@@ -560,7 +562,10 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
       index += 1;
     }
   }
-  None
+  RELATION_LI
+    .iter()
+    .find(|spec| spec.oid == oid)
+    .map(system_class_row)
 }
 
 pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
@@ -603,7 +608,12 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
       index += 1;
     }
   }
-  None
+  let system_schema = match schema_id.get() {
+    0 => Some(PG_CATALOG),
+    u64::MAX => Some(INFORMATION_SCHEMA),
+    _ => None,
+  }?;
+  relation_in(system_schema, name).map(system_class_row)
 }
 
 pub(super) fn class_row_li<S: MetaSource>(
@@ -638,34 +648,40 @@ pub(super) fn class_row_li<S: MetaSource>(
   // introspection queries (including pgAdmin's constraint joins) look up
   // `pg_catalog.pg_constraint` and friends by name.
   for spec in RELATION_LI {
-    if spec.schema != PG_CATALOG {
-      continue;
-    }
-    out.push(build_class_row(ClassEntry {
-      oid: spec.oid,
-      name: spec.name,
-      schema_id: SchemaId::new(0),
-      relam: if matches!(spec.kind, RelKind::Table) {
-        2
-      } else {
-        0
-      },
-      relfilenode: 0,
-      relallfrozen: 0,
-      relhasindex: false,
-      relpersistence: "p",
-      relkind: match spec.kind {
-        RelKind::Table => "r",
-        RelKind::View => "v",
-      },
-      relnatts: spec.col_li.len(),
-      relchecks: 0,
-      relrowsecurity: false,
-      relforcerowsecurity: false,
-      relreplident: 'd',
-    }));
+    out.push(system_class_row(spec));
   }
   out
+}
+
+/// Builds the `pg_class` row of one built-in virtual relation.
+fn system_class_row(spec: &RelationSpec) -> Row {
+  build_class_row(ClassEntry {
+    oid: spec.oid,
+    name: spec.name,
+    schema_id: if spec.schema == PG_CATALOG {
+      SchemaId::new(0)
+    } else {
+      SchemaId::new(u64::MAX)
+    },
+    relam: if matches!(spec.kind, RelKind::Table) {
+      2
+    } else {
+      0
+    },
+    relfilenode: 0,
+    relallfrozen: 0,
+    relhasindex: false,
+    relpersistence: "p",
+    relkind: match spec.kind {
+      RelKind::Table => "r",
+      RelKind::View => "v",
+    },
+    relnatts: spec.col_li.len(),
+    relchecks: 0,
+    relrowsecurity: false,
+    relforcerowsecurity: false,
+    relreplident: 'd',
+  })
 }
 
 pub(super) fn active_col_from(

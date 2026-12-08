@@ -112,20 +112,6 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           };
           (row, state)
         }
-        State::Setting { index } => {
-          let row = self
-            .ctx
-            .setting_li
-            .get(index)
-            .map(|(name, value)| setting_row(name, value));
-          let next = index + 1;
-          let state = if next < self.ctx.setting_li.len() {
-            State::Setting { index: next }
-          } else {
-            State::Done
-          };
-          (row, state)
-        }
         State::Database {
           tenant_index,
           db_index,
@@ -186,15 +172,35 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         }
         State::Schema { scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
-          match self.source.schema_at(pos.tenant, pos.db, index) {
-            Some(schema) => (
-              Some(namespace_row(self.source, pos, &schema)),
+          // PostgreSQL always exposes the two built-in schemas, even when the
+          // database catalog stores no row for them. Emit them once per scan,
+          // ahead of the first scope, so a multi-database clamp never repeats
+          // them.
+          let sys_offset = if scope == 0 { 2 } else { 0 };
+          if scope == 0
+            && let Some(row) = system_schema_row(index)
+          {
+            (
+              Some(row),
               State::Schema {
                 scope,
                 index: index + 1,
               },
-            ),
-            None => self.advance_scope(scope, State::Schema { scope, index: 0 }),
+            )
+          } else {
+            match self
+              .source
+              .schema_at(pos.tenant, pos.db, index - sys_offset)
+            {
+              Some(schema) => (
+                Some(namespace_row(self.source, pos, &schema)),
+                State::Schema {
+                  scope,
+                  index: index + 1,
+                },
+              ),
+              None => self.advance_scope(scope, State::Schema { scope, index: 0 }),
+            }
           }
         }
         State::Table {
@@ -255,23 +261,42 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         } => self.step_info(kind, scope, index, table, inner),
         State::InfoSchema { scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
-          match self.source.schema_at(pos.tenant, pos.db, index) {
-            Some(schema) => (
-              Some(vec![
-                datum::text(self.ctx.session.db_name.clone()),
-                datum::text(schema.name.as_str()),
-                datum::text(self.ctx.session.user_name.clone()),
-                OwnedDatum::Null,
-                OwnedDatum::Null,
-                OwnedDatum::Null,
-                OwnedDatum::Null,
-              ]),
+          let schemata_row = |name: &str| {
+            vec![
+              datum::text(self.ctx.session.db_name.clone()),
+              datum::text(name),
+              datum::text(self.ctx.session.user_name.clone()),
+              OwnedDatum::Null,
+              OwnedDatum::Null,
+              OwnedDatum::Null,
+              OwnedDatum::Null,
+            ]
+          };
+          let sys_offset = if scope == 0 { 2 } else { 0 };
+          if scope == 0
+            && let Some(name) = system_schema_name(index)
+          {
+            (
+              Some(schemata_row(name)),
               State::InfoSchema {
                 scope,
                 index: index + 1,
               },
-            ),
-            None => self.advance_scope(scope, State::InfoSchema { scope, index: 0 }),
+            )
+          } else {
+            match self
+              .source
+              .schema_at(pos.tenant, pos.db, index - sys_offset)
+            {
+              Some(schema) => (
+                Some(schemata_row(schema.name.as_str())),
+                State::InfoSchema {
+                  scope,
+                  index: index + 1,
+                },
+              ),
+              None => self.advance_scope(scope, State::InfoSchema { scope, index: 0 }),
+            }
           }
         }
         State::InfoView { scope, index } => {
@@ -520,6 +545,30 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
 /// The tenant view collapses every visible database of one tenant into a
 /// single aggregate row; the per-database and bucket views emit one row per
 /// visible scope or bucket.
+/// Synthetic `pg_namespace` row for the two built-in schemas.
+///
+/// Index `0` is `pg_catalog` (OID 11) and index `1` is `information_schema`
+/// (OID 13207); every other index falls through to the stored schemas.
+pub(super) fn system_schema_row(index: usize) -> Option<Row> {
+  let name = system_schema_name(index)?;
+  let oid = if index == 0 { 11 } else { 13_207 };
+  Some(vec![
+    datum::oid(oid),
+    datum::text(name),
+    datum::oid(10),
+    OwnedDatum::Null,
+  ])
+}
+
+/// Name of one built-in schema in `pg_namespace` enumeration order.
+fn system_schema_name(index: usize) -> Option<&'static str> {
+  match index {
+    0 => Some(PG_CATALOG),
+    1 => Some(INFORMATION_SCHEMA),
+    _ => None,
+  }
+}
+
 pub(super) fn billing_row_li<S: MetaSource>(
   kind: BillingKind,
   source: &S,

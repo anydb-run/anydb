@@ -44,8 +44,8 @@ pub use relation::{
   relation_in, relation_li_in, system_schema_of,
 };
 pub use scan::{
-  Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate, VirtualSysTableScan,
-  billing_scan, count_row,
+  GucWrite, Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate,
+  VirtualSysTableScan, billing_scan, count_row,
 };
 pub use sequence::{SequenceRequest, SequenceState};
 pub use source::{

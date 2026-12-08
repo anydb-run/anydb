@@ -13,6 +13,7 @@ impl EmbedSqlSession {
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
     let bypass_rls = auth.is_superuser;
+    let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, tier2_id);
     let activity = SessionActivity {
       tenant_id: auth.tenant_id,
@@ -27,16 +28,24 @@ impl EmbedSqlSession {
       state: String::from("idle"),
     };
     let cancel = Some(SessionCancel::register(&engine, session_pid, activity));
+    // `session_user` is rewritten to this setting so it survives `SET ROLE`.
+    let mut guc = HashMap::new();
+    guc.insert(
+      String::from("session_authorization"),
+      login_auth.role_name.to_string(),
+    );
     Self {
       engine,
       auth,
+      login_auth,
+      login_bypass_rls: bypass_rls,
       bypass_rls,
       session_timeout: TimeoutCfg::default(),
       txn: None,
       txn_start: None,
       stmt_now_micro: now_us(),
       txn_state: TransactionStatus::Idle,
-      guc: HashMap::new(),
+      guc,
       prepared: HashMap::new(),
       portal: HashMap::new(),
       cursor: HashMap::new(),
@@ -94,6 +103,7 @@ impl EmbedSqlSession {
   #[must_use]
   pub fn with_bypass_rls(mut self, bypass_rls: bool) -> Self {
     self.bypass_rls = bypass_rls;
+    self.login_bypass_rls = bypass_rls;
     self
   }
 
@@ -110,6 +120,10 @@ impl EmbedSqlSession {
       },
       LocalGucUndo::Timeout(old) => self.session_timeout = old,
       LocalGucUndo::DeferAutoId(old) => self.defer_autoid = old,
+      LocalGucUndo::Role(auth, bypass_rls) => {
+        self.auth = *auth;
+        self.bypass_rls = bypass_rls;
+      }
     }
   }
 
@@ -123,24 +137,25 @@ impl EmbedSqlSession {
 
   /// Rolls back `SET LOCAL` changes made inside the named savepoint.
   pub(super) fn rollback_local_guc_to(&mut self, name: &str) {
-    let Some(mark) = self
+    let Some(pos) = self
       .guc_savepoint_li
       .iter()
-      .rev()
-      .find(|(saved, _)| saved == name)
-      .map(|(_, mark)| *mark)
+      .rposition(|(saved, _)| saved == name)
     else {
       return;
     };
+    let mark = self.guc_savepoint_li[pos].1;
     while self.local_guc_undo_li.len() > mark {
       if let Some(item) = self.local_guc_undo_li.pop() {
         self.apply_local_undo(item);
       }
     }
+    // `ROLLBACK TO` discards the savepoints established after the target.
+    self.guc_savepoint_li.truncate(pos + 1);
   }
 
   /// Applies one GUC assignment, recording an undo entry for `SET LOCAL`.
-  pub(super) async fn apply_guc(&mut self, key: &str, val: &str, is_local: bool) -> PgResult<()> {
+  pub(super) fn apply_guc(&mut self, key: &str, val: &str, is_local: bool) -> PgResult<()> {
     let key = key.to_ascii_lowercase();
     if !is_local {
       // A session-level SET supersedes an earlier SET LOCAL on the same key,
@@ -179,6 +194,125 @@ impl EmbedSqlSession {
       self.engine.plugin_host.sync_guc_to_abi(&key, val);
     }
     self.guc.insert(key, val.to_owned());
+    Ok(())
+  }
+
+  /// Applies the `set_config` writes staged by one successful statement.
+  ///
+  /// Writes reach the session only after the statement (and, for an implicit
+  /// transaction, its commit) succeeded, so a failed statement leaves no trace.
+  pub(super) async fn apply_guc_write_li(
+    &mut self,
+    write_li: Vec<GucWrite>,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    for write in write_li {
+      if write.key == "role" {
+        let name = write
+          .value
+          .as_deref()
+          .filter(|value| !value.eq_ignore_ascii_case("none"));
+        self.switch_role(name, write.is_local, budget).await?;
+        continue;
+      }
+      match write.value {
+        Some(value) => self.apply_guc(&write.key, &value, write.is_local)?,
+        None => self.reset_guc_write(&write.key, write.is_local),
+      }
+    }
+    Ok(())
+  }
+
+  /// Resets one setting while keeping the `SET LOCAL` undo log consistent.
+  pub(super) fn reset_guc_write(&mut self, key: &str, is_local: bool) {
+    let key = key.to_ascii_lowercase();
+    if is_local {
+      self.local_guc_undo_li.push(LocalGucUndo::Guc {
+        key: key.clone(),
+        old: self.guc.get(&key).cloned(),
+      });
+    } else {
+      self
+        .local_guc_undo_li
+        .retain(|item| !matches!(item, LocalGucUndo::Guc { key: saved, .. } if saved == &key));
+    }
+    self.reset_guc(&key);
+  }
+
+  /// Switches the effective role, or restores the login role when `name` is `None`.
+  ///
+  /// Membership is always resolved against the immutable login role, so nested
+  /// `SET ROLE` never widens privilege beyond what the login was granted.
+  pub(super) async fn switch_role(
+    &mut self,
+    name: Option<&str>,
+    is_local: bool,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let previous_auth = self.auth.clone();
+    let previous_bypass = self.bypass_rls;
+    match name {
+      None => {
+        self.auth = self.login_auth.clone();
+        self.bypass_rls = self.login_bypass_rls;
+        self.guc.remove("role");
+      }
+      Some(name) => {
+        let catalog = self.catalog_snapshot(budget).await?;
+        let target = catalog
+          .role_li
+          .iter()
+          .find(|role| role.name.as_str().eq_ignore_ascii_case(name))
+          .cloned()
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_UNDEFINED_OBJECT,
+              format!("role \"{name}\" does not exist"),
+            )
+          })?;
+        if !self.login_auth.is_superuser {
+          if !resolve_role_member(
+            &catalog.role_member_li,
+            self.login_auth.role_name.as_str(),
+            target.name.as_str(),
+          ) {
+            return Err(pg_error(
+              SQLSTATE_INSUFFICIENT_PRIVILEGE,
+              format!("permission denied to set role \"{name}\""),
+            ));
+          }
+          if target.scope == RoleScope::ClusterSuperuser {
+            return Err(pg_error(
+              SQLSTATE_INSUFFICIENT_PRIVILEGE,
+              format!("permission denied to set role \"{name}\""),
+            ));
+          }
+        }
+        if let Some(allowed) = target.allowed_db_id
+          && allowed != self.auth.db_id
+          && target.scope != RoleScope::ClusterSuperuser
+        {
+          return Err(pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("cannot set role \"{name}\" in this database"),
+          ));
+        }
+        self.auth.role_id = target.role_id;
+        self.auth.role_name = target.name.clone();
+        self.auth.scope = target.scope;
+        self.auth.is_superuser = target.scope == RoleScope::ClusterSuperuser;
+        self.auth.can_replicate = target.can_replicate;
+        self.bypass_rls = target.bypass_rls || self.auth.is_superuser;
+        self
+          .guc
+          .insert(String::from("role"), target.name.to_string());
+      }
+    }
+    if is_local {
+      self
+        .local_guc_undo_li
+        .push(LocalGucUndo::Role(Box::new(previous_auth), previous_bypass));
+    }
     Ok(())
   }
 

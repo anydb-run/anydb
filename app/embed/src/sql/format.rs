@@ -45,10 +45,10 @@ pub(super) fn encode_row_cell_into(
   val: &OwnedDatum,
   col_ty: SqlType,
   fmt: FormatCode,
-) {
+) -> PgResult<()> {
   if fmt == FormatCode::Text && matches!(val, OwnedDatum::Float4(_) | OwnedDatum::Float8(_)) {
     push_datum_text_into(buf, val);
-    return;
+    return Ok(());
   }
   let start = buf.len();
   let effective_ty = if col_ty == SqlType::Unknown {
@@ -57,10 +57,19 @@ pub(super) fn encode_row_cell_into(
     col_ty
   };
   if encode_datum_typed(effective_ty, val.as_datum(), fmt, buf).is_ok() {
-    return;
+    return Ok(());
   }
   buf.truncate(start);
+  if fmt == FormatCode::Binary {
+    // A binary result must never silently become text: the client would
+    // decode the bytes with the wrong representation instead of failing.
+    return Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      "cannot encode datum in binary format",
+    ));
+  }
   push_datum_text_into(buf, val);
+  Ok(())
 }
 
 pub(super) fn value_type(value: &OwnedDatum) -> SqlType {
@@ -85,7 +94,15 @@ pub(super) fn push_datum_text_into(out: &mut Vec<u8>, value: &OwnedDatum) {
     OwnedDatum::Float8(v) => out.extend_from_slice(ZmijBuffer::new().format(*v).as_bytes()),
     OwnedDatum::Oid(v) => out.extend_from_slice(ItoaBuffer::new().format(*v).as_bytes()),
     OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
-    OwnedDatum::Bytea(v) => out.extend_from_slice(v.as_slice()),
+    OwnedDatum::Bytea(v) => {
+      /// Lower-case hexadecimal digits of the PostgreSQL `bytea` text form.
+      const HEX: &[u8; 16] = b"0123456789abcdef";
+      out.extend_from_slice(b"\\x");
+      for byte in v.as_slice() {
+        out.push(HEX[usize::from(byte >> 4)]);
+        out.push(HEX[usize::from(byte & 0x0F)]);
+      }
+    }
     other => {
       if encode_datum_text(other.as_datum(), out).is_err() {
         out.extend_from_slice(format!("{other:?}").as_bytes());

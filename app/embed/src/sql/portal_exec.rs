@@ -14,7 +14,9 @@ impl EmbedSqlSession {
     Box::pin(async move {
       let started = Instant::now();
       let budget = stricter(timeout, self.budget_at(started));
-      if self.txn_state == TransactionStatus::FailedTransaction {
+      if self.txn_state == TransactionStatus::FailedTransaction
+        && !self.portal_is_txn_control(portal)
+      {
         return Err(failed_txn_diag());
       }
       // A cancel that arrived before the portal runs must win over both a
@@ -263,5 +265,22 @@ impl EmbedSqlSession {
       Ok(cache.to_output(offset.min(total), end, suspended))
     })
     .await
+  }
+
+  /// Whether the portal runs a command that must still work in a failed block.
+  ///
+  /// `COMMIT`, `ROLLBACK` and `ROLLBACK TO SAVEPOINT` are the only statements
+  /// PostgreSQL accepts after an error aborted the current transaction.
+  fn portal_is_txn_control(&self, portal: &str) -> bool {
+    let Some(sql) = self
+      .portal
+      .get(portal)
+      .and_then(|bound| self.prepared.get(&bound.stmt))
+      .map(|prepared| prepared.trimmed_sql.as_ref())
+    else {
+      return false;
+    };
+    let text = strip_comment(sql);
+    is_txn_control(text.trim().trim_end_matches(';').trim())
   }
 }

@@ -305,29 +305,28 @@ pub(super) fn info_static_row_li<S: MetaSource>(
           is_null_call: true,
         }));
       }
-      for (tenant, db) in ctx.scope_li(source) {
-        let scope = Scope { tenant, db };
-        for routine in source.routine_li(tenant, db) {
-          let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
-          let data_type = type_by_oid(routine.rettype)
-            .map_or_else(|| String::from("text"), |ty| String::from(ty.name));
-          let language = dict::LANGUAGE_LI
-            .iter()
-            .find(|lang| lang.oid == routine.lang)
-            .map_or("sql", |lang| lang.name);
-          row_li.push(routine_info_row(RoutineInfo {
-            db_name: &ctx.session.db_name,
-            schema: &schema,
-            oid: routine.oid,
-            name: routine.name.as_str(),
-            kind: routine.kind,
-            data_type: &data_type,
-            src: routine.src.as_str(),
-            language,
-            volatile: routine.volatile,
-            is_null_call: routine.strict,
-          }));
-        }
+      // `information_schema` reflects exactly the current database, so the
+      // caller-supplied scope overrides the wider catalog clamp.
+      for routine in source.routine_li(scope.tenant, scope.db) {
+        let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
+        let data_type = type_by_oid(routine.rettype)
+          .map_or_else(|| String::from("text"), |ty| String::from(ty.name));
+        let language = dict::LANGUAGE_LI
+          .iter()
+          .find(|lang| lang.oid == routine.lang)
+          .map_or("sql", |lang| lang.name);
+        row_li.push(routine_info_row(RoutineInfo {
+          db_name: &ctx.session.db_name,
+          schema: &schema,
+          oid: routine.oid,
+          name: routine.name.as_str(),
+          kind: routine.kind,
+          data_type: &data_type,
+          src: routine.src.as_str(),
+          language,
+          volatile: routine.volatile,
+          is_null_call: routine.strict,
+        }));
       }
       row_li
     }
@@ -347,23 +346,20 @@ pub(super) fn info_static_row_li<S: MetaSource>(
           ));
         }
       }
-      for (tenant, db) in ctx.scope_li(source) {
-        let scope = Scope { tenant, db };
-        for routine in source.routine_li(tenant, db) {
-          let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
-          for (index, oid) in routine.arg_ty_li.iter().enumerate() {
-            let data_type =
-              type_by_oid(*oid).map_or_else(|| String::from("text"), |ty| String::from(ty.name));
-            let name = routine.arg_name_li.get(index).map(String::as_str);
-            row_li.push(parameter_info_row(
-              &ctx.session.db_name,
-              &schema,
-              routine.oid,
-              index + 1,
-              name,
-              &data_type,
-            ));
-          }
+      for routine in source.routine_li(scope.tenant, scope.db) {
+        let schema = schema_name_by_pg_oid(source, scope, routine.namespace_oid);
+        for (index, oid) in routine.arg_ty_li.iter().enumerate() {
+          let data_type =
+            type_by_oid(*oid).map_or_else(|| String::from("text"), |ty| String::from(ty.name));
+          let name = routine.arg_name_li.get(index).map(String::as_str);
+          row_li.push(parameter_info_row(
+            &ctx.session.db_name,
+            &schema,
+            routine.oid,
+            index + 1,
+            name,
+            &data_type,
+          ));
         }
       }
       row_li

@@ -1,5 +1,7 @@
 //! Execution context, query compilation and scan DAG planning.
 
+use anydb_sysview::GucWrite;
+
 use super::{prelude::*, *};
 
 /// System-view host used by the embedded PostgreSQL engine.
@@ -11,13 +13,15 @@ pub(super) type KeySpan = (Vec<u8>, Vec<u8>);
 /// Storage key spans of one pushed scan.
 pub(super) type KeySpanLi = Vec<KeySpan>;
 
-/// Session GUC assignments staged by plugin calls during one statement.
-pub(crate) type GucUpdateLi = Rc<RefCell<Vec<(String, String)>>>;
+/// Session GUC assignments staged by plugin and `set_config` calls.
+pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a> {
   pub engine: &'a EngineCtx,
   pub auth: &'a SessionIdentity,
+  /// Immutable login role name exposed as `session_user` after `SET ROLE`.
+  pub login_role_name: &'a str,
   pub bypass_rls: bool,
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
@@ -55,7 +59,8 @@ impl BridgeCtx<'_> {
       self.auth.role_name.as_str(),
     )
     .with_scope(self.auth.scope)
-    .with_superuser(self.auth.is_superuser);
+    .with_superuser(self.auth.is_superuser)
+    .with_login_user(self.login_role_name);
     let mut base = SysContext::new(sys_auth, now_ts, self.backend_pid);
     for (key, value) in self.guc {
       if let Some(entry) = base
@@ -68,7 +73,16 @@ impl BridgeCtx<'_> {
         base.setting_li.push((key.clone(), value.clone()));
       }
     }
+    let role_member_li = self.catalog.map_or_else(Vec::new, |catalog| {
+      catalog
+        .role_member_li
+        .iter()
+        .map(|(grant, member)| (grant.to_string(), member.to_string()))
+        .collect()
+    });
     base
+      .with_guc_sink(Rc::clone(&self.guc_update_li))
+      .with_role_member_li(role_member_li)
       .with_usage(self.usage_snapshot.clone())
       .with_advisory_remote(self.engine.advisory_remote(
         self.auth.tenant_id,

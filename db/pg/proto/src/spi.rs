@@ -504,6 +504,11 @@ pub trait ReplHandlerSpi {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> impl Future<Output = PgResult<ReplOutcome<'s, Self::Stream>>>;
+
+  /// Releases connection-scoped replication state when the session ends.
+  fn cleanup(&mut self) -> impl Future<Output = ()> {
+    async {}
+  }
 }
 
 /// Converts legacy `i16` wire format codes to typed [`crate::FormatCode`] values.

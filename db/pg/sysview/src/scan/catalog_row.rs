@@ -140,13 +140,9 @@ pub(super) fn constraint_row<S: MetaSource>(
   oid_map: &DerivedOidMap,
 ) -> Option<(Row, usize)> {
   let constraint = table.meta.constraint_li.get(inner)?;
-  let mut col_text = String::new();
-  for (slot, col) in constraint.col_li.iter().enumerate() {
-    if slot != 0 {
-      col_text.push(' ');
-    }
-    let _ = write!(col_text, "{}", col.get());
-  }
+  // `conkey`/`confkey` are `int2[]`, whose text form is `{1,2}`; the previous
+  // space-separated form made every driver fail to parse the array.
+  let col_text = int2_array_text(&constraint.col_li);
   let conindid = if matches!(
     constraint.kind,
     ConstraintKind::PrimaryKey | ConstraintKind::Unique
@@ -196,14 +192,22 @@ pub(super) fn constraint_row<S: MetaSource>(
       datum::oid(conindid),
       datum::oid(0),
       datum::oid(confrelid),
-      datum::text(" "),
-      datum::text(" "),
-      datum::text(" "),
+      datum::text("a"),
+      datum::text("a"),
+      datum::text("s"),
       datum::boolean(true),
       datum::int(0),
       datum::boolean(false),
-      datum::text(col_text),
-      datum::text(confkey_text),
+      if col_text.is_empty() {
+        OwnedDatum::Null
+      } else {
+        datum::text(col_text)
+      },
+      if confkey_text.is_empty() {
+        OwnedDatum::Null
+      } else {
+        datum::text(confkey_text)
+      },
       datum::text(""),
       datum::text(""),
       datum::text(""),
@@ -251,21 +255,32 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
   else {
     return (0, String::new());
   };
-  let mut confkey_text = String::new();
-  for col_name in &fk.ref_col_name_li {
-    if let Some(col) = ref_table
-      .meta
-      .column_li
-      .iter()
-      .find(|col| !col.dropped && col.name.as_str() == col_name.as_str())
-    {
-      if !confkey_text.is_empty() {
-        confkey_text.push(' ');
-      }
-      let _ = write!(confkey_text, "{}", col.col_id.get());
+  let ref_col_li: Vec<ColId> = fk
+    .ref_col_name_li
+    .iter()
+    .filter_map(|col_name| {
+      ref_table
+        .meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped && col.name.as_str() == col_name.as_str())
+        .map(|col| col.col_id)
+    })
+    .collect();
+  (ref_table.meta.pg_oid, int2_array_text(&ref_col_li))
+}
+
+/// Renders column ids in the PostgreSQL `int2[]` text form `{1,2}`.
+fn int2_array_text(col_li: &[ColId]) -> String {
+  let mut out = String::from("{");
+  for (slot, col) in col_li.iter().enumerate() {
+    if slot != 0 {
+      out.push(',');
     }
+    let _ = write!(out, "{}", col.get());
   }
-  (ref_table.meta.pg_oid, confkey_text)
+  out.push('}');
+  out
 }
 
 pub(super) fn attrdef_row(
@@ -309,9 +324,10 @@ pub(super) fn attrdef_sql_text(value: &OwnedDatum, generated: GeneratedKind) -> 
     (OwnedDatum::Text(expr), GeneratedKind::Stored | GeneratedKind::Virtual) => {
       expr.as_str().to_owned()
     }
-    (OwnedDatum::Text(raw), GeneratedKind::None) => {
-      format!("'{}'", raw.as_str().replace('\'', "''"))
-    }
+    // The column descriptor stores the default exactly as the parser saw it
+    // (`now()`, `nextval('s')`, `'active'`), so it is already SQL text and
+    // must not be quoted a second time.
+    (OwnedDatum::Text(raw), GeneratedKind::None) => raw.as_str().to_owned(),
     (OwnedDatum::Bool(v), _) => v.to_string(),
     (OwnedDatum::Int1(v), _) => v.to_string(),
     (OwnedDatum::Int2(v), _) => v.to_string(),

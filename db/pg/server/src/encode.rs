@@ -198,7 +198,13 @@ fn send_output_with_mode(
       }
     }
     ExecOutput::Command { cmd_tag } => {
-      send_command(conn, cmd_tag)?;
+      if cmd_tag.is_empty() {
+        // An empty statement produces `EmptyQueryResponse`, never an empty
+        // `CommandComplete` tag.
+        send_be(conn, &BeMessage::EmptyQueryResponse)?;
+      } else {
+        send_command(conn, cmd_tag)?;
+      }
       Ok(false)
     }
     ExecOutput::CopyIn {

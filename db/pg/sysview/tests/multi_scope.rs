@@ -148,6 +148,22 @@ fn tenant_admin_ctx(source: &SnapshotSource) -> SysContext {
   SysContext::new(session, now, 4242)
 }
 
+/// `pg_authid` is readable only with superuser authority.
+fn superuser_ctx(source: &SnapshotSource) -> SysContext {
+  let session = SessionAuth::database_scoped(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    RoleId::new(10),
+    "anydb",
+    "tenant_a",
+    "alice",
+  )
+  .with_scope(RoleScope::ClusterSuperuser)
+  .with_superuser(true);
+  let _ = source;
+  SysContext::new(session, 1_700_000_000, 4242)
+}
+
 fn row_li_for(
   schema: &str,
   name: &str,
@@ -529,7 +545,7 @@ fn dictionary_lookup_cover_set_returning_function() {
 #[test]
 fn role_relations_expose_the_session_role() {
   let source = multi_db_source();
-  let ctx = tenant_admin_ctx(&source);
+  let ctx = superuser_ctx(&source);
   let role_li = row_li_for("pg_catalog", "pg_roles", &source, &ctx);
   assert_eq!(role_li.len(), 1);
   assert_eq!(
@@ -637,7 +653,7 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);
-  let ctx = tenant_admin_ctx(&source);
+  let ctx = superuser_ctx(&source);
 
   // Both tenant-scoped roles appear, with their attributes and connection cap.
   let role_li = row_li_for("pg_catalog", "pg_roles", &source, &ctx);

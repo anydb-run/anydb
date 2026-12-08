@@ -48,7 +48,9 @@ pub(crate) const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to admin
 
 #[doc(hidden)]
 pub use cancel::CancelSecret;
-pub use cancel::{CancelCfg, is_local_pid, pid_core, pid_node_id, pid_slot};
+pub use cancel::{
+  CancelCfg, PID_NODE_MASK, PidAlloc, is_local_pid, pid_core, pid_node_id, pid_slot,
+};
 pub use error::{Error, Result};
 pub use idle::{OVERLAY_INITIAL_CAPACITY, PgIdleSession};
 #[doc(hidden)]

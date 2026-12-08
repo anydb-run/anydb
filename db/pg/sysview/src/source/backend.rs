@@ -13,7 +13,9 @@ impl MetaSource for SnapshotSource {
   }
 
   fn database_by_id(&self, tenant: TenantId, db: DatabaseId) -> Option<DatabaseMeta> {
-    let _ = tenant;
+    if tenant != self.tenant_id {
+      return None;
+    }
     let index = self.db_index.get(&db.get()).copied()?;
     self.db_li.get(index).cloned()
   }
@@ -166,6 +168,13 @@ impl MetaSource for SnapshotSource {
       .map(|slot| &self.enum_li[*slot])
       .find(|item| item.schema_id == schema_id && item.name.as_str() == name)
       .cloned()
+  }
+
+  fn role_member_li(&self, tenant: TenantId) -> &[(String, String)] {
+    if tenant != self.tenant_id {
+      return &[];
+    }
+    &self.role_member_li
   }
 
   fn role_at(&self, tenant: TenantId, index: usize) -> Option<RoleMeta> {

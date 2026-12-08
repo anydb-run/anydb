@@ -46,17 +46,18 @@ pub(super) async fn exec_create_policy(ctx: &DdlCtx<'_, '_>, def: &PolicyDef) ->
     .collect();
   let cmd = def.command.unwrap_or(PolicyCommand::All);
 
-  let table_id = engine
+  let (table_id, table_owner) = engine
     .dir
     .borrow()
     .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-    .map(|embed| embed.meta.table_id)
+    .map(|embed| (embed.meta.table_id, embed.meta.owner))
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{table_name}\" does not exist"),
       )
     })?;
+  super::database_role::require_table_owner(auth, table_owner, &table_name, "create policy")?;
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
   let local_pid = engine.tier2.policy_id_of(table_id.get(), &policy_name);
   let live_pid = if local_pid.is_none() {

@@ -93,6 +93,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       let _ = self.session.copy_in_abort().await;
       self.copy_in = None;
     }
+    // A disconnected replication session must not leave its TEMPORARY slots
+    // behind until the cluster-wide lease TTL expires.
+    if let Some(mut repl) = self.repl.take() {
+      repl.cleanup().await;
+    }
     self.rollback().await;
     self.registry.remove(self.pid);
     let _ = self.conn.shutdown().await;

@@ -251,6 +251,11 @@ pub(super) fn role_row_li<S: MetaSource>(
   scope_li: &[Scope],
 ) -> Vec<Row> {
   if matches!(kind, CatalogKind::AuthMember) {
+    return auth_member_row_li(source, ctx, scope_li, lookup);
+  }
+  // `pg_authid` exposes password verifiers, so PostgreSQL restricts it to
+  // superusers; other roles see an empty relation.
+  if kind == CatalogKind::AuthId && !ctx.session.is_superuser {
     return Vec::new();
   }
   // `pg_user` exposes login roles only; `pg_roles` and `pg_authid` list every

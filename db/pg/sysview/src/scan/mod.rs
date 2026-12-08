@@ -16,7 +16,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta,
@@ -71,6 +71,20 @@ impl fmt::Debug for SequenceRefillHook {
   }
 }
 
+/// One `set_config` write staged for the owning session.
+///
+/// The scanner never mutates session state directly: a successful statement
+/// drains these writes into the session GUC map, and a failed one discards them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GucWrite {
+  /// Lower-cased setting name.
+  pub key: String,
+  /// New value, or `None` when the setting was reset.
+  pub value: Option<String>,
+  /// Whether the write is transaction-local (`SET LOCAL`).
+  pub is_local: bool,
+}
+
 /// Session-local metadata the scanner needs beyond the catalog.
 #[derive(Debug, Clone)]
 pub struct SysContext {
@@ -96,6 +110,10 @@ pub struct SysContext {
   pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
   /// Callback reserving distributed sequence values on demand.
   pub(crate) sequence_refill: Option<SequenceRefillHook>,
+  /// Staged `set_config` writes forwarded to the owning session.
+  pub(crate) guc_write_li: Option<Rc<RefCell<Vec<GucWrite>>>>,
+  /// Role membership pairs `(granted role, member role)` of the tenant.
+  pub(crate) role_member_li: Vec<(String, String)>,
 }
 
 impl SysContext {
@@ -146,7 +164,23 @@ impl SysContext {
       sequence: None,
       advisory_wait: Rc::new(RefCell::new(None)),
       sequence_refill: None,
+      guc_write_li: None,
+      role_member_li: Vec::new(),
     }
+  }
+
+  /// Attaches the session sink that receives `set_config` writes.
+  #[must_use]
+  pub fn with_guc_sink(mut self, guc_write_li: Rc<RefCell<Vec<GucWrite>>>) -> Self {
+    self.guc_write_li = Some(guc_write_li);
+    self
+  }
+
+  /// Attaches the tenant role membership pairs used to validate `SET ROLE`.
+  #[must_use]
+  pub fn with_role_member_li(mut self, role_member_li: Vec<(String, String)>) -> Self {
+    self.role_member_li = role_member_li;
+    self
   }
 
   /// Attaches the per-core advisory lock table.
@@ -386,8 +420,6 @@ enum State {
   InfoSchema { scope: usize, index: usize },
   /// `information_schema.views`.
   InfoView { scope: usize, index: usize },
-  /// Settings view enumeration.
-  Setting { index: usize },
   /// `pg_stat_database` enumeration, one row per visible database.
   StatDatabase { scope: usize },
   /// Nothing to emit.
@@ -452,12 +484,13 @@ mod cluster;
 mod info_row;
 mod oid_state;
 mod replication;
+mod role_member;
 mod stream;
 mod type_row;
 
 pub(crate) use self::catalog_row::effective_index_li;
 pub use self::info_row::{billing_scan, count_row};
 use self::{
-  billing::*, catalog_row::*, cluster::*, info_row::*, oid_state::*, replication::*, stream::*,
-  type_row::*,
+  billing::*, catalog_row::*, cluster::*, info_row::*, oid_state::*, replication::*,
+  role_member::*, stream::*, type_row::*,
 };

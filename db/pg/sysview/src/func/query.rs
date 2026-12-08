@@ -529,11 +529,33 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let name = self.text_arg(arg_li, 0, "set_config")?.to_owned();
     let value = arg_li.get(1).and_then(datum::to_text);
     let is_local = arg_li.get(2).and_then(datum::as_bool).unwrap_or(false);
+    if name.eq_ignore_ascii_case("role")
+      && let Some(target) = value
+        .as_deref()
+        .filter(|target| !target.eq_ignore_ascii_case("none"))
+      && !super::misc::role_is_member(
+        &self.ctx.role_member_li,
+        &self.ctx.session.login_user_name,
+        target,
+      )
+    {
+      return Err(Error::InvalidArgument {
+        function: String::from("set_config"),
+        reason: "permission denied to set role",
+      });
+    }
     let changed = self
       .ctx
       .guc
       .borrow_mut()
       .set(&name, value.as_deref(), is_local);
+    if let Some(sink) = &self.ctx.guc_write_li {
+      sink.borrow_mut().push(GucWrite {
+        key: name.to_ascii_lowercase(),
+        value: changed.clone(),
+        is_local,
+      });
+    }
     Ok(changed.map_or(OwnedDatum::Null, |value| datum::text(value.as_str())))
   }
 
@@ -710,7 +732,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return false;
     }
     target.usename == self.ctx.session.user_name
-      || target.usesysid == self.ctx.session.role_id.get() as u32
+      || u32::try_from(self.ctx.session.role_id.get()).ok() == Some(target.usesysid)
   }
 
   pub(super) fn int_arg(&self, arg_li: &[OwnedDatum], index: usize, function: &str) -> Result<i64> {

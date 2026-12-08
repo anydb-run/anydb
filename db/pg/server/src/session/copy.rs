@@ -177,6 +177,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       match timeout::race(self.session.next_copy_out(budget, abort), budget, abort).await {
         timeout::Race::Done(Ok(Some(chunk))) => {
           encode::send_be(&mut self.conn, &BeMessage::CopyData(&chunk))?;
+          // A `COPY ... TO STDOUT` consumer expects each chunk promptly; the
+          // generic 64 KiB batch threshold would stall small streams.
+          self.conn.flush().await?;
         }
         timeout::Race::Done(Ok(None)) => {
           encode::send_copy_out_end(&mut self.conn, tag)?;

@@ -348,7 +348,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
-    .filter(|scope| scope.db == ctx.session.db_id)
+    .filter(|scope| scope.tenant == ctx.session.tenant_id && scope.db == ctx.session.db_id)
     .collect();
   match kind {
     CatalogKind::Class => {
@@ -369,6 +369,16 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       State::Done
     }
     CatalogKind::Namespace => {
+      if let Some(row) = super::stream::system_schema_row(match oid {
+        11 => 0,
+        13_207 => 1,
+        _ => usize::MAX,
+      }) {
+        return State::Buffer {
+          row_li: vec![row],
+          next: 0,
+        };
+      }
       let Some(schema_id) = schema_id_from_pg_oid(oid) else {
         return State::Done;
       };
@@ -500,7 +510,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
-    .filter(|scope| scope.db == ctx.session.db_id)
+    .filter(|scope| scope.tenant == ctx.session.tenant_id && scope.db == ctx.session.db_id)
     .collect();
   match kind {
     CatalogKind::Class => State::Buffer {
@@ -533,7 +543,23 @@ pub(super) fn enumeration_state<S: MetaSource>(
       scope: 0,
       index: 0,
     },
-    CatalogKind::SettingView => State::Setting { index: 0 },
+    CatalogKind::SettingView => {
+      // Merge the session settings with the live `set_config` overlay so
+      // `pg_settings` never reports a stale value for the current statement.
+      let mut setting_map: HashMap<String, String> = ctx.setting_li.iter().cloned().collect();
+      for (key, value) in ctx.guc.borrow().visible_li() {
+        setting_map.insert(key, value);
+      }
+      let mut setting_li: Vec<(String, String)> = setting_map.into_iter().collect();
+      setting_li.sort_by(|left, right| left.0.cmp(&right.0));
+      State::Buffer {
+        row_li: setting_li
+          .iter()
+          .map(|(name, value)| setting_row(name, value))
+          .collect(),
+        next: 0,
+      }
+    }
     CatalogKind::StatDatabase => State::StatDatabase { scope: 0 },
     CatalogKind::Activity => State::Buffer {
       row_li: activity_row_li(source, ctx),

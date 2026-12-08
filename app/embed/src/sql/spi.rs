@@ -78,6 +78,9 @@ impl SqlSessionSpi for EmbedSqlSession {
           self.gin_discard();
           self.clear_pending_routine();
           self.notify_buf.rollback();
+          self.restore_local_guc();
+          self.txn_read_only = false;
+          self.cursor.clear();
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
           return Err(err);
@@ -99,6 +102,9 @@ impl SqlSessionSpi for EmbedSqlSession {
       self.notify_buf.rollback();
     }
     self.release_xact_advisory().await;
+    self.restore_local_guc();
+    self.txn_read_only = false;
+    self.cursor.clear();
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;
     Ok(())
@@ -114,6 +120,12 @@ impl SqlSessionSpi for EmbedSqlSession {
   ) -> PgResult<()> {
     if abort.is_aborted() {
       return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+    }
+    if !self.prepared.contains_key(name) && self.prepared.len() >= PREPARED_CAP {
+      return Err(pg_error(
+        "54000",
+        "too many prepared statements in this session",
+      ));
     }
     self.sync_plugin_scope();
     let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
@@ -260,6 +272,9 @@ impl SqlSessionSpi for EmbedSqlSession {
         "unknown statement",
       ));
     }
+    if !self.portal.contains_key(portal) && self.portal.len() >= PORTAL_CAP {
+      return Err(pg_error("54000", "too many open portals in this session"));
+    }
     let parsed_param_fmt = expand_format_code_li(param_format_li, param_val_li.len())?;
     let col_cnt = self.prepared.get(stmt).map_or(0, |p| p.col_ty_li.len());
     let parsed_result_fmt = expand_format_code_li(result_format_li, col_cnt)?;
@@ -380,6 +395,13 @@ impl SqlSessionSpi for EmbedSqlSession {
         "COPY data outside COPY FROM STDIN",
       ));
     };
+    if state.buf.len().saturating_add(data.len()) > COPY_IN_BUF_CAP {
+      self.copy_in_state = None;
+      return Err(pg_error(
+        "54000",
+        "COPY FROM STDIN input exceeds the buffered limit",
+      ));
+    }
     state.buf.extend_from_slice(data);
     Ok(())
   }
@@ -489,7 +511,7 @@ impl SqlSessionSpi for EmbedSqlSession {
   }
 
   async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
-    self.apply_guc(key, val, false).await
+    self.apply_guc(key, val, false)
   }
 
   fn get_guc(&self, key: &str) -> Option<Cow<'_, str>> {
@@ -518,6 +540,9 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.gin_discard();
     self.clear_pending_routine();
     self.notify_buf.rollback();
+    self.restore_local_guc();
+    self.txn_read_only = false;
+    self.cursor.clear();
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;
     Ok(())

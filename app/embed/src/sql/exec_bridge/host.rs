@@ -1,5 +1,7 @@
 //! System-view and plugin hosts built from session state.
 
+use anydb_sysview::GucWrite;
+
 use super::{prelude::*, *};
 
 pub(crate) fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
@@ -85,7 +87,7 @@ pub(super) fn build_snapshot_source(
   catalog: &EmbedCatalog,
 ) -> SnapshotSource {
   let dir = engine.dir.borrow();
-  let mut source = SnapshotSource::new(
+  let source = SnapshotSource::new(
     auth.tenant_id,
     catalog.db_li.clone(),
     catalog.schema_li.clone(),
@@ -93,6 +95,12 @@ pub(super) fn build_snapshot_source(
     catalog.view_li.clone(),
     catalog.sequence_li.clone(),
   );
+  let role_member_li: Vec<(String, String)> = catalog
+    .role_member_li
+    .iter()
+    .map(|(grant, member)| (grant.to_string(), member.to_string()))
+    .collect();
+  let mut source = source.with_role_member_li(role_member_li);
   for view in dir.view_li(auth.tenant_id, auth.db_id) {
     source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
   }
@@ -443,9 +451,11 @@ pub(super) fn build_sys_host_with_pl(
   let guc_cb: PluginGucSyncFn = Rc::new(move |name, value| {
     // Never write the core-shared registry: stage the assignment so the
     // owning session can apply it to its private GUC map after the statement.
-    staged_guc
-      .borrow_mut()
-      .push((name.to_owned(), value.to_owned()));
+    staged_guc.borrow_mut().push(GucWrite {
+      key: name.to_ascii_lowercase(),
+      value: Some(value.to_owned()),
+      is_local: false,
+    });
     host_guc.sync_guc_to_abi(name, value);
   });
   let plugin_reg = build_plugin_reg_for_query(

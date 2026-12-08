@@ -13,6 +13,14 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
+    if !self.prep.contains_key(stmt) && self.prep.len() >= PREP_CAP {
+      encode::send_error(
+        &mut self.conn,
+        &PgDiag::new("54000", "too many prepared statements in this session"),
+      )?;
+      self.skip_until_sync = true;
+      return Ok(Control::Continue);
+    }
     let budget = self.timeout.statement_budget(Instant::now());
     let abort = self.cancel.token.clone();
     let raced = timeout::race(
@@ -207,7 +215,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         let syncs_guc = maybe_guc || output_syncs_guc(&out);
         drop(out);
         if let Some(tag) = copy_tag {
-          let control = self.stream_copy_out(&tag, budget, &abort).await?;
+          let control = match self.stream_copy_out(&tag, budget, &abort).await {
+            Ok(control) => control,
+            Err(err) => {
+              // An extended-protocol COPY failure must discard every later
+              // frame until the client sends `Sync`.
+              self.skip_until_sync = true;
+              return Err(err);
+            }
+          };
           self.sync_guc_from_session();
           self.refresh_timeout();
           self.sync_txn();

@@ -313,9 +313,8 @@ impl PlSessionHost {
           }
           for (idx, col) in table.meta.column_li.iter().enumerate() {
             if col.not_null && !col.dropped && full_row[idx].is_null() {
-              if on_conflict_do_nothing {
-                break;
-              }
+              // `ON CONFLICT DO NOTHING` only suppresses unique/exclusion
+              // conflicts; a NOT NULL violation is still fatal.
               return Err(PlError::raise(
                 "23502",
                 format!(
@@ -325,7 +324,7 @@ impl PlSessionHost {
               ));
             }
           }
-          if has_unique_conflict(&table.meta, &table.row_li, &full_row) {
+          if has_unique_conflict(&table.meta, &table.row_li, &full_row, None) {
             if on_conflict_do_nothing {
               continue;
             }
@@ -417,6 +416,31 @@ impl PlSessionHost {
             let val = self.eval_expr_in_host(plan, assign.value, &old_row, slot)?;
             if let Some((_, ord)) = col_ord_li.iter().find(|(cid, _)| *cid == assign.col_id) {
               next_row[*ord] = val;
+            }
+          }
+          // An updated row must satisfy the same NOT NULL and unique
+          // constraints as an inserted one; the old row itself is excluded
+          // from the uniqueness comparison.
+          {
+            let Some(t) = self.table_map.get(&name) else {
+              break;
+            };
+            for (col, value) in t.meta.column_li.iter().zip(next_row.iter()) {
+              if col.not_null && !col.dropped && value.is_null() {
+                return Err(PlError::raise(
+                  "23502",
+                  format!(
+                    "null value in column \"{}\" violates not-null constraint",
+                    col.name
+                  ),
+                ));
+              }
+            }
+            if has_unique_conflict(&t.meta, &t.row_li, &next_row, Some(idx)) {
+              return Err(PlError::raise(
+                "23505",
+                format!("duplicate key value violates unique constraint on \"{name}\""),
+              ));
             }
           }
           if !ret_li.is_empty() {

@@ -150,6 +150,151 @@ pub(super) fn strip_comment(sql: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 
+/// Replaces the `session_user` keyword with a runtime `current_setting` call.
+///
+/// The binder folds niladic role keywords to a constant using the effective
+/// role, which would make `session_user` follow `SET ROLE`. Rewriting only the
+/// bare keyword (never inside literals, comments or quoted identifiers) keeps
+/// `session_user` pinned to the login role while `current_user` stays dynamic.
+pub(super) fn rewrite_session_user(sql: &str) -> Cow<'_, str> {
+  if !contains_ci(sql, "session_user") {
+    return Cow::Borrowed(sql);
+  }
+  let raw = sql.as_bytes();
+  let mut out = String::with_capacity(sql.len() + 16);
+  let mut idx = 0;
+  let mut block_depth = 0_u32;
+  let mut in_single = false;
+  let mut in_escape_single = false;
+  let mut in_double = false;
+  let mut dollar_tag: Option<usize> = None;
+  while idx < raw.len() {
+    if block_depth > 0 {
+      if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+        block_depth = block_depth.saturating_add(1);
+      } else if raw[idx] == b'*' && raw.get(idx + 1) == Some(&b'/') {
+        block_depth -= 1;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      continue;
+    }
+    if let Some(tag_len) = dollar_tag {
+      let tag = &sql[idx - tag_len..idx];
+      if sql[idx..].starts_with(tag) {
+        out.push_str(tag);
+        idx += tag_len;
+        dollar_tag = None;
+        continue;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      continue;
+    }
+    if in_single {
+      if in_escape_single && raw[idx] == b'\\' {
+        out.push('\\');
+        idx += 1;
+        if idx < raw.len() {
+          let ch = sql[idx..].chars().next().unwrap_or('\0');
+          out.push(ch);
+          idx += ch.len_utf8();
+        }
+        continue;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '\'' {
+        if raw.get(idx) == Some(&b'\'') {
+          out.push('\'');
+          idx += 1;
+        } else {
+          in_single = false;
+          in_escape_single = false;
+        }
+      }
+      continue;
+    }
+    if in_double {
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '"' {
+        if raw.get(idx) == Some(&b'"') {
+          out.push('"');
+          idx += 1;
+        } else {
+          in_double = false;
+        }
+      }
+      continue;
+    }
+    if raw[idx] == b'-' && raw.get(idx + 1) == Some(&b'-') {
+      let end = sql[idx..].find('\n').map_or(sql.len(), |pos| idx + pos);
+      out.push_str(&sql[idx..end]);
+      idx = end;
+      continue;
+    }
+    if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+      block_depth = 1;
+      out.push_str("/*");
+      idx += 2;
+      continue;
+    }
+    if (raw[idx] == b'e' || raw[idx] == b'E')
+      && raw.get(idx + 1) == Some(&b'\'')
+      && (idx == 0 || !(raw[idx - 1].is_ascii_alphanumeric() || raw[idx - 1] == b'_'))
+    {
+      in_single = true;
+      in_escape_single = true;
+      out.push(raw[idx] as char);
+      out.push('\'');
+      idx += 2;
+      continue;
+    }
+    if raw[idx] == b'\'' {
+      in_single = true;
+      out.push('\'');
+      idx += 1;
+      continue;
+    }
+    if raw[idx] == b'"' {
+      in_double = true;
+      out.push('"');
+      idx += 1;
+      continue;
+    }
+    if raw[idx] == b'$'
+      && let Some(tag_len) = util::parse_dollar_tag(&sql[idx..])
+    {
+      let tag = &sql[idx..idx + tag_len];
+      out.push_str(tag);
+      idx += tag_len;
+      dollar_tag = Some(tag_len);
+      continue;
+    }
+    const SESSION_USER: &str = "session_user";
+    let token_end = idx.saturating_add(SESSION_USER.len());
+    if ident_byte(raw[idx])
+      && (idx == 0 || !ident_byte(raw[idx - 1]))
+      && token_end <= raw.len()
+      && sql[idx..token_end].eq_ignore_ascii_case(SESSION_USER)
+      && raw.get(token_end).is_none_or(|byte| !ident_byte(*byte))
+    {
+      out.push_str("current_setting('session_authorization')");
+      idx = token_end;
+      continue;
+    }
+    let ch = sql[idx..].chars().next().unwrap_or('\0');
+    out.push(ch);
+    idx += ch.len_utf8();
+  }
+  Cow::Owned(out)
+}
+
 pub(super) fn split_statement(sql: &str) -> Vec<&str> {
   if let Ok(parsed) = parse(sql)
     && !parsed.stmt_li.is_empty()
@@ -366,12 +511,52 @@ pub(super) fn statement_writes(text: &str) -> bool {
   if starts_with_kw(text, "COPY") {
     return contains_ci(text, "FROM");
   }
+  // `DO` blocks may execute any statement, so they always count as writes.
+  if starts_with_kw(text, "DO") {
+    return true;
+  }
+  // Data-modifying CTEs (`WITH ... INSERT/UPDATE/DELETE/MERGE`) must be caught
+  // even though the outer statement starts with `WITH`.
+  if let Ok(parsed) = parse(text)
+    && let Some(&stmt_id) = parsed.stmt_li.first()
+    && ast_writes(&parsed, stmt_id)
+  {
+    return true;
+  }
   [
     "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
     "REVOKE", "COMMENT", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER", "CALL",
   ]
   .iter()
   .any(|kw| starts_with_kw(text, kw))
+}
+
+/// Whether `stmt_id` or one of its common table expressions mutates data.
+fn ast_writes(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
+  match parsed.stmt(stmt_id) {
+    Stmt::Insert(_)
+    | Stmt::Update(_)
+    | Stmt::Delete(_)
+    | Stmt::Merge(_)
+    | Stmt::Create(_)
+    | Stmt::Alter(_)
+    | Stmt::Drop(_)
+    | Stmt::Truncate(_)
+    | Stmt::Grant(_)
+    | Stmt::Do(_) => true,
+    Stmt::Copy(copy) => copy.direction == CopyDirection::From,
+    Stmt::Select(select) => select.with.as_ref().is_some_and(|with| {
+      parsed
+        .arena
+        .list_slice(with.cte_li)
+        .iter()
+        .any(|&node| match parsed.arena.node(node) {
+          Node::Cte(cte) => ast_writes(parsed, cte.query),
+          _ => false,
+        })
+    }),
+    _ => false,
+  }
 }
 
 pub(super) fn isolation_of(text: &str) -> IsolationLevel {
@@ -399,6 +584,16 @@ pub(super) fn savepoint_name<'a>(text: &'a str, prefix: &str) -> PgResult<&'a st
     return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "savepoint name is missing"));
   }
   Ok(name)
+}
+
+/// Whether `text` ends or aborts the current transaction block.
+pub(super) fn is_txn_control(text: &str) -> bool {
+  eq_kw(text, "COMMIT")
+    || eq_kw(text, "END")
+    || eq_kw(text, "ABORT")
+    || eq_kw(text, "ROLLBACK")
+    || starts_with_kw(text, "COMMIT")
+    || starts_with_kw(text, "ROLLBACK")
 }
 
 pub(super) fn no_txn_diag(command: &str) -> Box<PgDiag> {

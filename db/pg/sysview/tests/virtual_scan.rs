@@ -626,7 +626,7 @@ fn pg_class_and_constraint_expose_views_indexes_sequences_and_fk_links() {
     )
     .expect("parent");
   assert_eq!(fk[confrelid].as_i64(), Some(i64::from(parent.meta.pg_oid)));
-  assert_eq!(fk[confkey].as_text(), Some("1"));
+  assert_eq!(fk[confkey].as_text(), Some("{1}"));
 }
 
 #[test]

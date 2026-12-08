@@ -402,26 +402,28 @@ impl EmbedSqlSession {
       .notify_buf
       .release_savepoint(name)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    // PostgreSQL releases the target savepoint and every savepoint established
+    // after it, so truncate the stacks instead of removing one entry.
     if let Some(pos) = self
       .guc_savepoint_li
       .iter()
       .rposition(|(saved, _)| saved == name)
     {
-      self.guc_savepoint_li.remove(pos);
+      self.guc_savepoint_li.truncate(pos);
     }
     if let Some(pos) = self
       .plugin_savepoint_li
       .iter()
       .rposition(|(saved, ..)| saved == name)
     {
-      self.plugin_savepoint_li.remove(pos);
+      self.plugin_savepoint_li.truncate(pos);
     }
     if let Some(pos) = self
       .routine_savepoint_li
       .iter()
       .rposition(|(saved, _)| saved == name)
     {
-      self.routine_savepoint_li.remove(pos);
+      self.routine_savepoint_li.truncate(pos);
     }
     self.out_tag = String::from("RELEASE");
     Ok(())
@@ -473,8 +475,9 @@ impl EmbedSqlSession {
 
   pub(super) async fn exec_commit(&mut self, budget: TimeoutBudget) -> PgResult<()> {
     self.txn_start = None;
-    // Non-holdable cursors close when their transaction ends.
+    // Non-holdable cursors and portals close when their transaction ends.
     self.cursor.clear();
+    self.clear_ended_txn_portals();
     if self.txn_state == TransactionStatus::FailedTransaction {
       if let Some(txn_rc) = self.txn.take() {
         let _ = txn_rc.lock().await.rollback().await;
@@ -532,8 +535,9 @@ impl EmbedSqlSession {
 
   pub(super) async fn exec_rollback(&mut self) -> PgResult<()> {
     self.txn_start = None;
-    // Non-holdable cursors close when their transaction ends.
+    // Non-holdable cursors and portals close when their transaction ends.
     self.cursor.clear();
+    self.clear_ended_txn_portals();
     let rollback_err = if let Some(txn_rc) = self.txn.take() {
       txn_rc.lock().await.rollback().await.err()
     } else {
@@ -558,6 +562,22 @@ impl EmbedSqlSession {
     Ok(())
   }
 
+  /// Drops every portal of the ending transaction.
+  ///
+  /// The portal that is currently running `COMMIT`/`ROLLBACK` over the
+  /// extended protocol must survive until its output is encoded, so it is the
+  /// one entry retained.
+  fn clear_ended_txn_portals(&mut self) {
+    let active = self.portal.iter().find_map(|(name, bound)| {
+      let sql = self.prepared.get(&bound.stmt)?.trimmed_sql.as_ref();
+      let text = strip_comment(sql);
+      is_txn_control(text.trim().trim_end_matches(';').trim()).then(|| name.clone())
+    });
+    self
+      .portal
+      .retain(|name, _| active.as_deref() == Some(name.as_str()));
+  }
+
   pub(super) async fn abort_statement(&mut self) -> PgResult<()> {
     // A cancel delivered mid-statement has been consumed; arm a fresh source
     // so a later statement is not immediately cancelled again.
@@ -576,6 +596,9 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.clear_pending_routine();
       self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.txn_read_only = false;
+      self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
     }

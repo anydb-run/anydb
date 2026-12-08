@@ -8,7 +8,6 @@
 
 use core::{
   future::Future,
-  hint::spin_loop,
   pin::pin,
   task::{Context, Poll, Waker},
 };
@@ -361,15 +360,22 @@ fn scalar_of<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
   }
 }
 
+/// Upper bound on one PL/pgSQL array subscript.
+///
+/// The VM cannot know the declared array bound, but an unbounded subscript
+/// would let one statement allocate an arbitrary vector on the worker core.
+const ARRAY_ELEM_CAP: usize = 1_048_576;
+
 /// Drives a future whose host never returns `Pending`.
+///
+/// The `!Send` host contract guarantees readiness on the first poll, so a
+/// pending poll is a violated invariant instead of a busy wait.
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);
   let mut context = Context::from_waker(Waker::noop());
-  loop {
-    match future.as_mut().poll(&mut context) {
-      Poll::Ready(value) => return value,
-      Poll::Pending => spin_loop(),
-    }
+  match future.as_mut().poll(&mut context) {
+    Poll::Ready(value) => value,
+    Poll::Pending => unreachable!("PL/pgSQL host futures always complete on the first poll"),
   }
 }
 
@@ -612,6 +618,12 @@ fn eval_array_set(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
   }
   let position = usize::try_from(position - 1)
     .map_err(|_| VmError::raised(Diagnostic::new("2202E", "array subscript out of range")))?;
+  if position >= ARRAY_ELEM_CAP {
+    return Err(VmError::raised(Diagnostic::new(
+      "2202E",
+      "array subscript out of range",
+    )));
+  }
   if item_li.len() <= position {
     item_li.resize(position + 1, OwnedDatum::Null);
   }
