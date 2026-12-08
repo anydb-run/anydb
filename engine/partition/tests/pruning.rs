@@ -142,6 +142,43 @@ fn maxvalue_upper_covers_the_query_without_scanning_default() -> TestResult {
 }
 
 #[test]
+fn point_list_pruning_deduplicates_captured_partitions() -> TestResult {
+  let list_value = |name: &str, table_id: u64, phys: i64, value: PartValue| {
+    Partition::new(
+      PartitionMeta::new(name, table_id, phys),
+      PartBound::List {
+        value_li: vec![vec![value]],
+      },
+    )
+  };
+  let dir = PartitionDirectory::new(list_scheme(
+    vec![
+      list_value("p1", 11, 101, val(1)),
+      list_value("p2", 12, 102, val(2)),
+    ],
+    false,
+  )?);
+  let key_li = vec![
+    vec![val(1)],
+    vec![val(1)],
+    vec![val(2)],
+    vec![val(2)],
+    vec![val(1)],
+  ];
+  let phys_li: Vec<i64> = dir
+    .prune(&[PartPred::PointList(key_li)])?
+    .iter()
+    .map(|part| part.phys_table_id)
+    .collect();
+  assert_eq!(
+    phys_li,
+    vec![101, 102],
+    "duplicate IN keys select each partition once"
+  );
+  Ok(())
+}
+
+#[test]
 fn list_pruning_honors_endpoint_inclusivity_and_skips_null() -> TestResult {
   let list_value = |name: &str, table_id: u64, phys: i64, value: PartValue| {
     Partition::new(

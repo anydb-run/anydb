@@ -6,9 +6,72 @@ use crate::error::{Error, Result};
 /// Magic header for persisted `SYS_GC_TASK` rows.
 const GC_TASK_MAGIC: [u8; 4] = *b"GCTK";
 /// Current persisted `SYS_GC_TASK` format version.
-const GC_TASK_VERSION: u8 = 2;
+const GC_TASK_VERSION: u8 = 3;
 /// Fixed task body before the variable scope and range tail.
-const GC_TASK_FIXED_LEN: usize = 4 + 1 + 8 * 4 + 8 + 1 + 4;
+const GC_TASK_FIXED_LEN: usize = 4 + 1 + 8 * 4 + 1 + 8 + 1 + 4;
+/// Prefix tag of a verified SQL physical table.
+const PREFIX_SQL: u8 = 0;
+/// Prefix tag of a Valkey container version interval.
+const PREFIX_VALKEY: u8 = 1;
+/// Version tag embedded in a Valkey container key.
+const VALKEY_VERSION_TAG: u8 = b'V';
+/// Exclusive end tag of a Valkey container version at `u64::MAX`.
+const VALKEY_VERSION_END_TAG: u8 = b'W';
+
+/// Verified safe prefix that owns every range of one GC task.
+///
+/// A task may only destroy keys below exactly one namespace: the physical
+/// table prefix `t{phys}` of the SQL layout, or the container version interval
+/// `v{tenant}{database}V{version}` of the Valkey layout. Encoding the prefix
+/// beside the ranges lets the worker reject a task that crosses engines before
+/// any range reaches `unsafe_destroy_range`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcPrefix {
+  /// SQL physical table `t{phys_table_id}`.
+  Sql(i64),
+  /// Valkey container version `v{tenant}{db_id}V{version}`.
+  Valkey {
+    /// Database owning the container.
+    db_id: u64,
+    /// Container version that became unreachable.
+    version: u64,
+  },
+}
+
+impl GcPrefix {
+  /// Half-open range covered by this prefix.
+  pub fn bounds(self, tenant_id: u64) -> (Vec<u8>, Vec<u8>) {
+    match self {
+      Self::Sql(phys_table_id) => super::table_range(phys_table_id),
+      Self::Valkey { db_id, version } => valkey_version_bounds(tenant_id, db_id, version),
+    }
+  }
+
+  /// Physical table identifier of a SQL prefix.
+  #[inline]
+  pub const fn phys_table_id(self) -> Option<i64> {
+    match self {
+      Self::Sql(phys_table_id) => Some(phys_table_id),
+      Self::Valkey { .. } => None,
+    }
+  }
+
+  /// Encodes the tag and body of this prefix.
+  fn encode(self, out: &mut Vec<u8>) {
+    match self {
+      Self::Sql(phys_table_id) => {
+        out.push(PREFIX_SQL);
+        out.extend_from_slice(&phys_table_id.to_le_bytes());
+      }
+      Self::Valkey { db_id, version } => {
+        out.push(PREFIX_VALKEY);
+        out.extend_from_slice(&db_id.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
+      }
+    }
+  }
+}
+
 /// One deferred range destruction task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcTask {
@@ -20,8 +83,8 @@ pub struct GcTask {
   pub drop_ts: u64,
   /// Transaction start timestamp of the DDL that created this task.
   pub drop_start_ts: u64,
-  /// Physical table or shared template identifier.
-  pub phys_table_id: i64,
+  /// Verified namespace every range must stay inside.
+  pub prefix: GcPrefix,
   /// Mode A scope that became unreachable, when applicable.
   pub scope_id: Option<u64>,
   /// Logical ranges to destroy.
@@ -29,7 +92,7 @@ pub struct GcTask {
 }
 
 impl GcTask {
-  /// Builds an open task before the DDL transaction assigns its commit.
+  /// Builds a SQL task rooted at one physical table.
   pub fn new(
     task_id: u64,
     tenant_id: u64,
@@ -38,15 +101,53 @@ impl GcTask {
     scope_id: Option<u64>,
     range_li: Vec<GcRange>,
   ) -> Self {
+    Self::with_prefix(
+      task_id,
+      tenant_id,
+      drop_start_ts,
+      GcPrefix::Sql(phys_table_id),
+      scope_id,
+      range_li,
+    )
+  }
+
+  /// Builds an open task over any verified safe prefix.
+  pub fn with_prefix(
+    task_id: u64,
+    tenant_id: u64,
+    drop_start_ts: u64,
+    prefix: GcPrefix,
+    scope_id: Option<u64>,
+    range_li: Vec<GcRange>,
+  ) -> Self {
     Self {
       task_id,
       tenant_id,
       drop_ts: 0,
       drop_start_ts,
-      phys_table_id,
+      prefix,
       scope_id,
       range_li,
     }
+  }
+
+  /// Builds a Valkey task covering one container version.
+  pub fn valkey(
+    task_id: u64,
+    tenant_id: u64,
+    drop_start_ts: u64,
+    db_id: u64,
+    version: u64,
+    range_li: Vec<GcRange>,
+  ) -> Self {
+    Self::with_prefix(
+      task_id,
+      tenant_id,
+      drop_start_ts,
+      GcPrefix::Valkey { db_id, version },
+      None,
+      range_li,
+    )
   }
 
   /// Whether the DDL transaction that created this task already committed.
@@ -57,20 +158,25 @@ impl GcTask {
 
   /// Serializes one GC task for durable storage in `SYS_GC_TASK`.
   pub fn encode(&self) -> Result<Vec<u8>> {
+    let prefix_len = match self.prefix {
+      GcPrefix::Sql(_) => 1 + 8,
+      GcPrefix::Valkey { .. } => 1 + 8 + 8,
+    };
     let range_tail: usize = self
       .range_li
       .iter()
       .map(|(start, end)| 8 + start.len() + end.len())
       .sum();
-    let mut out =
-      Vec::with_capacity(GC_TASK_FIXED_LEN + usize::from(self.scope_id.is_some()) * 8 + range_tail);
+    let mut out = Vec::with_capacity(
+      GC_TASK_FIXED_LEN + prefix_len + usize::from(self.scope_id.is_some()) * 8 + range_tail,
+    );
     out.extend_from_slice(&GC_TASK_MAGIC);
     out.push(GC_TASK_VERSION);
     out.extend_from_slice(&self.task_id.to_le_bytes());
     out.extend_from_slice(&self.tenant_id.to_le_bytes());
     out.extend_from_slice(&self.drop_ts.to_le_bytes());
     out.extend_from_slice(&self.drop_start_ts.to_le_bytes());
-    out.extend_from_slice(&self.phys_table_id.to_le_bytes());
+    self.prefix.encode(&mut out);
     match self.scope_id {
       Some(scope) => {
         out.push(1);
@@ -122,7 +228,21 @@ impl GcTask {
     let tenant_id = take_u64(&mut rest)?;
     let drop_ts = take_u64(&mut rest)?;
     let drop_start_ts = take_u64(&mut rest)?;
-    let phys_table_id = i64::from_le_bytes(take_u64(&mut rest)?.to_le_bytes());
+    let prefix_tag = *rest
+      .first()
+      .ok_or(Error::InvalidJob("truncated GC task prefix"))?;
+    rest = &rest[1..];
+    let prefix = match prefix_tag {
+      PREFIX_SQL => {
+        let word = take_u64(&mut rest)?;
+        GcPrefix::Sql(i64::from_le_bytes(word.to_le_bytes()))
+      }
+      PREFIX_VALKEY => GcPrefix::Valkey {
+        db_id: take_u64(&mut rest)?,
+        version: take_u64(&mut rest)?,
+      },
+      _ => return Err(Error::InvalidJob("invalid GC task prefix tag")),
+    };
     let has_scope = *rest
       .first()
       .ok_or(Error::InvalidJob("truncated GC task scope"))?;
@@ -157,9 +277,27 @@ impl GcTask {
       tenant_id,
       drop_ts,
       drop_start_ts,
-      phys_table_id,
+      prefix,
       scope_id,
       range_li,
     })
   }
+}
+
+/// Builds `[v{tenant}{database}V{version}, v{tenant}{database}V{version + 1})`.
+fn valkey_version_bounds(tenant_id: u64, db_id: u64, version: u64) -> GcRange {
+  let mut start = Vec::with_capacity(1 + 8 + 8 + 1 + 8);
+  start.push(b'v');
+  start.extend_from_slice(&tenant_id.to_be_bytes());
+  start.extend_from_slice(&db_id.to_be_bytes());
+  start.push(VALKEY_VERSION_TAG);
+  start.extend_from_slice(&version.to_be_bytes());
+  let mut end = start[..17].to_vec();
+  if version == u64::MAX {
+    end.push(VALKEY_VERSION_END_TAG);
+  } else {
+    end.push(VALKEY_VERSION_TAG);
+    end.extend_from_slice(&(version + 1).to_be_bytes());
+  }
+  (start, end)
 }

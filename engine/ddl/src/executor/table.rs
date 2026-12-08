@@ -118,6 +118,28 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<super::DdlOutcome> {
     validate_table(meta)?;
     validate_column_li(meta)?;
+    // Allocate the replacement identity exactly once. Allocating inside the CAS
+    // retry would leak one physical table or scope id per conflict.
+    let probe_ts = self.backend.tso().await?;
+    let (probe, _) = read_required(self.backend.as_ref(), meta, probe_ts, budget).await?;
+    validate_same_identity(&probe, meta)?;
+    if probe.table_version != meta.table_version {
+      return Err(Error::InvalidTable(
+        "concurrent ddl changed the table descriptor",
+      ));
+    }
+    let now_ms = tso_physical_ms(probe_ts);
+    let candidate_scope = match probe.scope_id {
+      Some(_) => Some(self.alloc.next_scope_id(now_ms, budget).await?),
+      None => None,
+    };
+    let candidate_phys = match probe.scope_id {
+      Some(_) => None,
+      None => Some(self.alloc.next_phys_table_id(now_ms, budget).await?),
+    };
+    let task_id = self
+      .next_task_id(probe.tenant_id.get(), probe.db_id.get(), probe_ts, budget)
+      .await?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
         let (current, ext_li) =
@@ -133,36 +155,32 @@ impl<B: KvClient> DdlExecutor<B> {
         next.table_version = next.table_version.saturating_add(1);
         let (old_phys, new_phys, old_scope, new_scope, range_li) = match current.scope_id {
           Some(scope) => {
-            let new_scope_id = self.alloc.next_scope_id(0, budget).await?;
-            next.scope_id = Some(new_scope_id);
+            let next_scope = candidate_scope.ok_or(Error::InvalidTable(
+              "truncate identity changed concurrently",
+            ))?;
+            next.scope_id = Some(next_scope);
             (
               current.phys_table_id,
               current.phys_table_id,
               Some(scope.get()),
-              Some(new_scope_id.get()),
+              Some(next_scope.get()),
               scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
             )
           }
           None => {
-            let new_phys_id = self.alloc.next_phys_table_id(0, budget).await?;
-            next.phys_table_id = new_phys_id;
+            let next_phys = candidate_phys.ok_or(Error::InvalidTable(
+              "truncate identity changed concurrently",
+            ))?;
+            next.phys_table_id = next_phys;
             (
               current.phys_table_id,
-              new_phys_id,
+              next_phys,
               None,
               None,
               physical_range_li(current.phys_table_id),
             )
           }
         };
-        let task_id = self
-          .next_task_id(
-            current.tenant_id.get(),
-            current.db_id.get(),
-            start_ts,
-            budget,
-          )
-          .await?;
         let task = GcTask::new(
           task_id,
           current.tenant_id.get(),
@@ -533,13 +551,9 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Drops the cached windows of every auto-increment column of one table.
   fn invalidate_table_auto_id(&self, meta: &TableMeta) {
-    let (tenant_id, db_id, table_id) =
-      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
-    for col in &meta.column_li {
-      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
-        self.alloc.invalidate(key);
-      }
-    }
+    self
+      .alloc
+      .invalidate_table(meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
   }
 
   /// Removes the durable watermarks of every auto-increment column of one table.

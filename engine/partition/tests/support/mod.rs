@@ -5,10 +5,8 @@ use std::cell::RefCell;
 
 use anydb_base::TimeoutBudget;
 use anydb_partition::{
-  DestroyHost, DiffOutcome, DiffReq, Error, IndexKey, IvmApplyReq, IvmHost, IvmLease, MatViewHost,
-  MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanOrder,
-  ScanPartOutcome, ScanReq, ScanRow, SnapshotReq, SnapshotRow, SwapPhysReq, TriggerEvent,
-  TriggerKind, UniqueProbe,
+  DestroyHost, Error, IndexKey, MoveHost, PartBound, PartValue, PartitionCatalogReq, PartitionHost,
+  Result, ScanOrder, ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -85,11 +83,12 @@ pub struct MoveLog {
   pub deleted_index_li: Vec<LoggedIndex>,
   /// Inserted index entries.
   pub inserted_index_li: Vec<LoggedIndex>,
-  /// Uniqueness probes.
-  pub probed_li: Vec<UniqueProbe>,
 }
 
-/// In-memory host shared by the partition, move, matview and IVM tests.
+/// One committed catalog transition: epoch, expected epoch and published bound.
+pub type CatalogTransition = (u64, u64, Option<PartBound>);
+
+/// In-memory host shared by the partition and move tests.
 pub struct MemHost {
   /// Per-physical-table scan data.
   pub table_li: HashMap<i64, ScanData>,
@@ -103,26 +102,14 @@ pub struct MemHost {
   pub move_cfg: MoveCfg,
   /// Row-move log.
   pub move_log: MoveLog,
-  /// Visible physical table of every materialized view.
-  pub view_phys: HashMap<u64, i64>,
-  /// Snapshot rows keyed by physical table.
-  pub snapshot_li: HashMap<i64, Vec<SnapshotRow>>,
-  /// Swap requests.
-  pub swap_log: Vec<SwapPhysReq>,
-  /// Symmetric-difference requests.
-  pub diff_log: Vec<DiffReq>,
-  /// Stored lease rows.
-  pub lease_li: HashMap<Vec<u8>, Vec<u8>>,
-  /// Forces the next compare-and-put to lose a race.
-  pub fail_next_put: Cell<bool>,
   /// Forces the next range enqueue to fail.
   pub fail_next_destroy: Cell<bool>,
   /// Makes every short scan report a non-exhausted page.
   pub short_page: Cell<bool>,
   /// Caps every page below the requested limit; zero means no extra cap.
   pub page_cap: Cell<u32>,
-  /// PD TSO physical millisecond reported by [`IvmHost::tso_ms`].
-  pub now_ms: Cell<u64>,
+  /// Committed catalog transitions as `(schema_epoch, expected_epoch, bound)`.
+  pub catalog_log: RefCell<Vec<CatalogTransition>>,
 }
 
 impl MemHost {
@@ -135,16 +122,10 @@ impl MemHost {
       destroyed_li: RefCell::new(Vec::new()),
       move_cfg: MoveCfg::default(),
       move_log: MoveLog::default(),
-      view_phys: HashMap::new(),
-      snapshot_li: HashMap::new(),
-      swap_log: Vec::new(),
-      diff_log: Vec::new(),
-      lease_li: HashMap::new(),
-      fail_next_put: Cell::new(false),
       fail_next_destroy: Cell::new(false),
       short_page: Cell::new(false),
       page_cap: Cell::new(0),
-      now_ms: Cell::new(1_000),
+      catalog_log: RefCell::new(Vec::new()),
     }
   }
 }
@@ -268,6 +249,11 @@ impl PartitionHost for MemHost {
       .destroyed_li
       .borrow_mut()
       .extend(req.destroy_phys_li.iter().copied());
+    self.catalog_log.borrow_mut().push((
+      req.schema_epoch,
+      req.expected_schema_epoch,
+      req.bound.clone(),
+    ));
     Ok(1)
   }
 }
@@ -362,17 +348,15 @@ impl MoveHost for MemHost {
       index.value.clone(),
       assert_not_exist,
     ));
-    async { Ok(()) }
-  }
-
-  fn unique_probe(
-    &mut self,
-    req: UniqueProbe,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>> {
-    self.move_log.probed_li.push(req);
-    let out = self.move_cfg.unique_conflict;
-    async move { Ok(out) }
+    let conflict = assert_not_exist && self.move_cfg.unique_conflict;
+    let index_id = index.index_id;
+    async move {
+      if conflict {
+        Err(Error::UniqueViolation(index_id))
+      } else {
+        Ok(())
+      }
+    }
   }
 
   fn fire_trigger(
@@ -388,112 +372,5 @@ impl MoveHost for MemHost {
       new_value: event.new_value.map(<[u8]>::to_vec),
     });
     async { Ok(()) }
-  }
-}
-
-impl MatViewHost for MemHost {
-  fn swap_phys_table(
-    &mut self,
-    req: SwapPhysReq,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>> {
-    self.view_phys.insert(req.view_id, req.new_phys_table_id);
-    self
-      .destroyed_li
-      .borrow_mut()
-      .extend(req.destroy_phys_li.iter().copied());
-    self.swap_log.push(req);
-    async { Ok(()) }
-  }
-
-  async fn read_ts(&self, _budget: TimeoutBudget) -> Result<u64> {
-    Ok(1)
-  }
-
-  fn scan_row_li(
-    &self,
-    req: SnapshotReq,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Vec<SnapshotRow>>> {
-    let out = self
-      .snapshot_li
-      .get(&req.phys_table_id)
-      .cloned()
-      .unwrap_or_default();
-    async move { Ok(out) }
-  }
-
-  fn apply_diff(
-    &mut self,
-    req: DiffReq,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<DiffOutcome>> {
-    let out = DiffOutcome {
-      deleted: req.delete_key_li.len() as u64,
-      updated: req.update_li.len() as u64,
-      inserted: req.insert_li.len() as u64,
-      refresh_epoch: req.expected_refresh_epoch.saturating_add(1),
-    };
-    self
-      .destroyed_li
-      .borrow_mut()
-      .extend(req.destroy_phys_li.iter().copied());
-    self.diff_log.push(req);
-    async move { Ok(out) }
-  }
-}
-
-impl IvmHost for MemHost {
-  fn read_lease(
-    &self,
-    key: &[u8],
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Option<Vec<u8>>>> {
-    let out = self.lease_li.get(key).cloned();
-    async move { Ok(out) }
-  }
-
-  fn put_lease(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    expect: Option<&[u8]>,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>> {
-    let lost_race = self.fail_next_put.replace(false);
-    let current = self.lease_li.get(key).map(|value| value.as_slice());
-    let ok = !lost_race && current == expect;
-    if ok {
-      self.lease_li.insert(key.to_vec(), value.to_vec());
-    }
-    async move { Ok(ok) }
-  }
-
-  fn tso_ms(&self, _budget: TimeoutBudget) -> impl Future<Output = Result<u64>> {
-    let now = self.now_ms.get();
-    async move { Ok(now) }
-  }
-
-  fn apply_delta(
-    &mut self,
-    req: IvmApplyReq,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>> {
-    let ok = match self.lease_li.get(&req.lease_key) {
-      Some(raw) => match IvmLease::decode(raw) {
-        Ok(mut lease)
-          if lease.owner == req.owner && lease.epoch == req.epoch && lease.is_live(req.now_ms) =>
-        {
-          lease.applied_ts = lease.applied_ts.max(req.applied_ts);
-          let raw = lease.encode();
-          self.lease_li.insert(req.lease_key, raw.to_vec());
-          let _ = req.mutation_li;
-          true
-        }
-        _ => false,
-      },
-      None => false,
-    };
-    async move { Ok(ok) }
   }
 }

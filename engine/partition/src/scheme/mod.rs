@@ -216,8 +216,8 @@ impl PartitionScheme {
             "range lower bound must precede its upper bound",
           ));
         }
-        self.check_observed_bound(lower)?;
-        self.check_observed_bound(upper)?;
+        self.check_bound(lower)?;
+        self.check_bound(upper)?;
         let position = self.index.range_order.partition_point(|&other| {
           let PartBound::Range { lower: other, .. } = &self.part_li[other].bound else {
             return false;
@@ -265,7 +265,7 @@ impl PartitionScheme {
           if tuple.len() != self.key_col_li.len() {
             return Err(Error::InvalidBound("list value width does not match key"));
           }
-          self.check_observed(tuple)?;
+          self.check_key(tuple)?;
           if !own_tuple_li.insert(tuple.as_slice()) {
             return Err(Error::InvalidBound("list partition repeats a value"));
           }
@@ -321,52 +321,17 @@ impl PartitionScheme {
     }
   }
 
-  /// Checks one observed range bound against the column types.
-  fn check_observed_bound(&self, bound: &[BoundValue]) -> Result<()> {
-    for (position, (value, kind)) in bound.iter().zip(&self.key_kind_li).enumerate() {
-      let BoundValue::Value(value) = value else {
-        continue;
-      };
-      let actual = value.value_kind();
-      if actual == ValueKind::Null {
-        continue;
-      }
-      if let Some(expected) = kind
-        && *expected != actual
-      {
-        return Err(Error::PartitionKeyType {
-          column: position + 1,
-          expected: expected.name(),
-          actual: actual.name(),
-        });
-      }
-    }
-    Ok(())
-  }
-
-  /// Checks one observed tuple against the declared or inferred column types.
-  fn check_observed(&self, key: &[PartValue]) -> Result<()> {
-    for (position, (value, kind)) in key.iter().zip(&self.key_kind_li).enumerate() {
-      let actual = value.value_kind();
-      if actual == ValueKind::Null {
-        continue;
-      }
-      if let Some(expected) = kind
-        && *expected != actual
-      {
-        return Err(Error::PartitionKeyType {
-          column: position + 1,
-          expected: expected.name(),
-          actual: actual.name(),
-        });
-      }
-    }
-    Ok(())
-  }
-
   /// Appends one partition after validating overlap and default conflicts.
   pub fn add_partition(&mut self, candidate: Partition) -> Result<()> {
     self.validate_candidate(&candidate)?;
+    self.append_validated(candidate)
+  }
+
+  /// Appends one candidate the caller already validated against this level.
+  ///
+  /// The catalog transition uses this after its pre-commit validation, so the
+  /// overlap bisect runs once instead of twice.
+  pub(crate) fn append_validated(&mut self, candidate: Partition) -> Result<()> {
     let idx = self.part_li.len();
     self.part_li.push(candidate);
     match self.index_partition(idx) {

@@ -104,9 +104,6 @@ fn cross_partition_move_forbids_one_pc_and_orders_triggers() -> TestResult {
   );
   assert_eq!(host.move_log.event_li[0].new_value, Some(b"new".to_vec()));
   assert!(host.move_log.event_li[1].new_value.is_none());
-  assert_eq!(host.move_log.probed_li.len(), 1);
-  assert_eq!(host.move_log.probed_li[0].index.index_id, 8);
-  assert!(host.move_log.probed_li[0].exclude_row_key.is_none());
   assert!(!host.move_log.rolled_back);
   assert!(
     host.move_log.released,
@@ -134,9 +131,15 @@ fn same_table_move_allows_one_phase_commit() -> TestResult {
       TriggerKind::Returning,
     ]
   );
-  assert_eq!(
-    host.move_log.probed_li[0].exclude_row_key,
-    Some(b"src".to_vec())
+  let unique = host
+    .move_log
+    .inserted_index_li
+    .iter()
+    .find(|entry| entry.1 == 8)
+    .ok_or("missing unique index insert")?;
+  assert!(
+    unique.4,
+    "a same-table move still inserts its unique entry atomically"
   );
   Ok(())
 }

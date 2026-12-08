@@ -115,6 +115,65 @@ fn descending_page_cursor_walks_below_the_last_key() -> TestResult {
 }
 
 #[test]
+fn append_stream_refills_the_window_without_a_chunk_barrier() -> TestResult {
+  let scheme = range_scheme(vec![
+    range_part("p1", 11, 101, 0, 10),
+    range_part("p2", 12, 102, 10, 20),
+    range_part("p3", 13, 103, 20, 30),
+  ])?;
+  let dir = PartitionDirectory::new(scheme);
+  let mut host = MemHost::new();
+  set_row_li(
+    &mut host,
+    101,
+    (0..3)
+      .map(|key| ScanRow {
+        key: vec![key],
+        value: vec![key],
+      })
+      .collect(),
+  );
+  set_row_li(
+    &mut host,
+    102,
+    vec![ScanRow {
+      key: vec![10],
+      value: vec![10],
+    }],
+  );
+  set_row_li(
+    &mut host,
+    103,
+    vec![ScanRow {
+      key: vec![20],
+      value: vec![20],
+    }],
+  );
+  host.page_cap.set(1);
+  let plan = AppendPlan::new(dir.prune(&[PartPred::All])?);
+  let budget = FanoutBudget::new(WindowCfg {
+    init_cwnd: 2,
+    max_cwnd: 2,
+    min_cwnd: 1,
+    init_paging_size: 1,
+    min_paging_size: 1,
+    max_paging_size: 1,
+    ..WindowCfg::new()
+  });
+  let template = ScanReq::full(0, TimeoutBudget::empty());
+  let outcome = block_on(plan.execute(&host, &budget, &template))?;
+  assert_eq!(outcome.row_cnt, 5);
+  let log = host.scan_log.borrow();
+  assert_eq!(log[0], vec![101, 102]);
+  assert_eq!(
+    log[1],
+    vec![101, 103],
+    "a finished partition frees its window slot while a slow one keeps paging"
+  );
+  Ok(())
+}
+
+#[test]
 fn ordered_descending_plan_pages_below_the_last_key() -> TestResult {
   let scheme = range_scheme(vec![range_part("p1", 11, 101, 0, 10)])?;
   let dir = PartitionDirectory::new(scheme.clone());

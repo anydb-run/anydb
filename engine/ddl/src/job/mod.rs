@@ -450,25 +450,48 @@ impl<B: KvClient> DdlQueue<B> {
   }
 
   /// Persists the resumable cursor of one running job.
+  ///
+  /// The lease check, an optional renewal and the cursor write share one TSO
+  /// and one transaction, so a periodic checkpoint costs one round trip instead
+  /// of three. Long online builds therefore never let the default five-second
+  /// lease expire while they are still making progress.
   pub async fn checkpoint(
     &self,
     job: &DdlJob,
     lease: &ShardLease<'_, B>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.assert_lease_for(job, lease, budget).await?;
-    // Long online builds checkpoint periodically; without renewal the default
-    // five-second lease would expire while the job is still making progress.
-    self.renew_lease(lease, budget).await?;
-    let shard = self.shard_of(job.tenant_id);
-    let key = active_key(shard, job.job_id, job.tenant_id);
-    commit_mutation_li(
-      &self.backend,
-      vec![MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist)],
-      budget,
-    )
-    .await?;
-    Ok(())
+    if self.shard_of(job.tenant_id) != lease.shard || !eq(lease.queue, self) {
+      return Err(Error::LeaseLost);
+    }
+    let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
+    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+      return Err(Error::LeaseLost);
+    };
+    if current.owner_id != self.owner_id
+      || current.lease_epoch != lease.lease_epoch
+      || !current.is_live(now_ms)
+    {
+      return Err(Error::LeaseLost);
+    }
+    let mut mutation_li = Vec::with_capacity(2);
+    if current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
+      let lease_key = anydb_catalog::ddl_shard_lease_key(lease.shard);
+      let next = DdlLease {
+        expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
+        ..current
+      };
+      mutation_li
+        .push(MutationEntry::put(&lease_key, &next.encode()).with_assertion(Assertion::Exist));
+    }
+    let key = active_key(lease.shard, job.job_id, job.tenant_id);
+    mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist));
+    match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
+      Ok(_) => Ok(()),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
+      Err(err) => Err(err),
+    }
   }
 
   /// Archives one job after its terminal state was published.

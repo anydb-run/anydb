@@ -4,13 +4,16 @@ use core::result;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE,
-  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
+  SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag,
+  TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_kv::KvError;
 use anydb_store::Error as StoreError;
+use hipstr::LocalHipStr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -95,6 +98,70 @@ pub enum Error {
     actual: u64,
   },
 
+  /// The host violated its transaction or scan contract.
+  #[error("materialized-view host contract violation: {0}")]
+  Host(&'static str),
+
+  /// A materialized view cannot be refreshed before it is populated.
+  #[error("cannot refresh materialized view \"{0}\" concurrently")]
+  MatViewNotPopulated(LocalHipStr<'static>),
+
+  /// A concurrent refresh found no non-partial simple-column unique index.
+  #[error("cannot refresh materialized view \"{0}\" concurrently: no suitable unique index")]
+  NoSuitableUniqueIndex(LocalHipStr<'static>),
+
+  /// A concurrent refresh lost the per-view epoch fence.
+  #[error("materialized view {view_id} refresh epoch changed from {expected}")]
+  RefreshEpochChanged {
+    /// Materialized view identifier.
+    view_id: u64,
+    /// Epoch the refresh was computed against.
+    expected: u64,
+  },
+
+  /// A snapshot repeats a unique key, so it cannot be applied as a diff.
+  #[error("new data for materialized view contains duplicate rows")]
+  DuplicateSnapshotKey,
+
+  /// A refresh target is malformed.
+  #[error("invalid materialized view: {0}")]
+  InvalidMatView(&'static str),
+
+  /// An acquisition used the unowned sentinel as its writer identity.
+  #[error("incremental view lease owner must not be zero")]
+  IvmLeaseInvalidOwner,
+
+  /// An acquisition or renewal requested a zero lease duration.
+  #[error("incremental view lease ttl must be positive")]
+  IvmLeaseInvalidTtl,
+
+  /// Another writer holds the incremental-maintenance lease.
+  #[error("incremental view {view_id} is owned by another writer")]
+  IvmLeaseHeld {
+    /// Materialized view identifier.
+    view_id: u64,
+  },
+
+  /// The lease moved to a newer epoch while this writer was applying a batch.
+  #[error("incremental view {view_id} lease was fenced at epoch {epoch}")]
+  IvmLeaseFenced {
+    /// Materialized view identifier.
+    view_id: u64,
+    /// Epoch this writer expected to own.
+    epoch: u64,
+  },
+
+  /// A delta batch tried to publish an older base-table timestamp.
+  #[error("incremental view {view_id} applied_ts would regress from {current} to {applied_ts}")]
+  IvmAppliedRegress {
+    /// Materialized view identifier.
+    view_id: u64,
+    /// Timestamp already applied to the view.
+    current: u64,
+    /// Timestamp the caller asked to publish.
+    applied_ts: u64,
+  },
+
   /// A deadline expired while planning or running DDL.
   #[error("{0}")]
   Timeout(TimeoutKind),
@@ -118,6 +185,17 @@ impl Error {
       Self::UnsafeRange(_) | Self::FlashbackRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::LeaseLost => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SchemaNotConverged { .. } | Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::Host(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::MatViewNotPopulated(_) | Self::NoSuitableUniqueIndex(_) => {
+        SQLSTATE_OBJECT_NOT_IN_PREREQ
+      }
+      Self::RefreshEpochChanged { .. } => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::DuplicateSnapshotKey => SQLSTATE_CARDINALITY_VIOLATION,
+      Self::InvalidMatView(_) => SQLSTATE_WRONG_OBJECT_TYPE,
+      Self::IvmLeaseInvalidOwner | Self::IvmLeaseInvalidTtl | Self::IvmAppliedRegress { .. } => {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+      }
+      Self::IvmLeaseHeld { .. } | Self::IvmLeaseFenced { .. } => SQLSTATE_LOCK_NOT_AVAILABLE,
     }
   }
 

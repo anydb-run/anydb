@@ -21,8 +21,10 @@ use crate::{
 
 /// Upper bound on convergence polling rounds.
 const SCHEMA_WAIT_ROUNDS: u32 = 1_024;
-/// Backoff between two convergence observations.
-const SCHEMA_WAIT_BACKOFF_MS: u64 = 20;
+/// First backoff between two convergence observations.
+const SCHEMA_WAIT_INITIAL_MS: u64 = 10;
+/// Largest backoff between two convergence observations.
+const SCHEMA_WAIT_MAX_MS: u64 = 1_000;
 /// Fixed page size of a `SYS_NODE_LEASE` convergence scan.
 const NODE_LEASE_PAGE: u32 = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
@@ -106,6 +108,7 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
+    let mut wait_ms = SCHEMA_WAIT_INITIAL_MS;
     for _ in 0..SCHEMA_WAIT_ROUNDS {
       abort
         .check()
@@ -124,11 +127,15 @@ impl<B: KvClient> DdlExecutor<B> {
       if observed >= ver {
         return Ok(());
       }
-      let wait = Duration::from_millis(SCHEMA_WAIT_BACKOFF_MS);
+      // Back off exponentially instead of hammering the lease table every
+      // 20 ms; a lagging node usually catches up on the CDC stream long before
+      // the next probe.
+      let wait = Duration::from_millis(wait_ms);
       match select(abort.aborted(), sleep(wait)).await {
         Either::Left(()) => return Err(Error::Timeout(TimeoutKind::Statement)),
         Either::Right(()) => {}
       }
+      wait_ms = wait_ms.saturating_mul(2).min(SCHEMA_WAIT_MAX_MS);
     }
     Err(Error::SchemaNotConverged {
       need: ver,

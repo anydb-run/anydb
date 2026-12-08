@@ -300,13 +300,14 @@ impl PartitionDirectory {
           schema_epoch: epoch,
           expected_schema_epoch: epoch_before,
           partition_meta: Some(candidate.meta.clone()),
+          bound: Some(candidate.bound.clone()),
           destroy_phys_li: Vec::new(),
         },
         budget,
       )
       .await?;
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
-    scheme.add_partition(candidate)?;
+    scheme.append_validated(candidate)?;
     scheme.schema_epoch = epoch;
     Ok(())
   }
@@ -379,13 +380,14 @@ impl PartitionDirectory {
           schema_epoch: epoch,
           expected_schema_epoch: epoch_before,
           partition_meta: Some(candidate.meta.clone()),
+          bound: Some(candidate.bound.clone()),
           destroy_phys_li: Vec::new(),
         },
         budget,
       )
       .await?;
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
-    scheme.add_default(candidate)?;
+    scheme.append_validated(candidate)?;
     scheme.schema_epoch = epoch;
     Ok(())
   }

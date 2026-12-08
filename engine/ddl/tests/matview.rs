@@ -1,26 +1,21 @@
-//! Full and concurrent materialized-view refresh.
+//! Full and streaming concurrent materialized-view refresh.
 
-mod support;
+mod mv_support;
 
 use core::future::Future;
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
-use anydb_partition::{
-  Error, MatView, Result as PartResult, SnapshotRow, UniqueIndex, refresh_concurrently,
-  refresh_full, validate_concurrent,
+use anydb_ddl::{
+  Error, MATVIEW_COMMIT_BATCH, MatView, Result as DdlResult, SnapshotRow, UniqueIndex,
+  refresh_concurrently, refresh_full, validate_concurrent,
 };
 use hio::MockRuntime;
-use support::MemHost;
-
-#[ctor::ctor(unsafe)]
-fn init() {
-  log_init::init();
-}
+use mv_support::MemHost;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
-fn block_on<T>(fut: impl Future<Output = PartResult<T>>) -> PartResult<T> {
+fn block_on<T>(fut: impl Future<Output = DdlResult<T>>) -> DdlResult<T> {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(fut)
 }
@@ -53,7 +48,6 @@ fn row(key: &[u8], value: &[u8]) -> SnapshotRow {
 #[test]
 fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   let mut host = MemHost::new();
-  host.view_phys.insert(1, 500);
   let mut view = build_view(500);
   let outcome = block_on(refresh_full(
     &mut host,
@@ -72,7 +66,6 @@ fn full_refresh_swaps_and_destroys_old_range() -> TestResult {
   assert_eq!(host.swap_log.len(), 1);
   assert_eq!(host.swap_log[0].old_phys_table_id, 500);
   assert_eq!(host.swap_log[0].new_phys_table_id, 501);
-  assert_eq!(host.view_phys.get(&1), Some(&501));
   assert_eq!(*host.destroyed_li.borrow(), vec![500]);
   assert!(
     block_on(refresh_full(
@@ -118,6 +111,37 @@ fn concurrent_refresh_applies_minimal_symmetric_difference() -> TestResult {
     host.swap_log.is_empty(),
     "concurrent refresh never swaps tables"
   );
+  Ok(())
+}
+
+#[test]
+fn concurrent_refresh_streams_the_diff_in_bounded_chunks() -> TestResult {
+  let mut host = MemHost::new();
+  let old_li: Vec<SnapshotRow> = (0..MATVIEW_COMMIT_BATCH + 88)
+    .map(|idx| row(format!("k{idx:04}").as_bytes(), b"1"))
+    .collect();
+  host.snapshot_li.insert(500, old_li);
+  host.snapshot_li.insert(501, Vec::new());
+  let mut view = build_view(500);
+  let outcome = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))?;
+  assert_eq!(outcome.deleted as usize, MATVIEW_COMMIT_BATCH + 88);
+  assert_eq!(
+    host.diff_log.len(),
+    2,
+    "a snapshot above the batch size commits in bounded chunks"
+  );
+  assert_eq!(host.diff_log[0].delete_key_li.len(), MATVIEW_COMMIT_BATCH);
+  assert!(
+    host.diff_log[0].destroy_phys_li.is_empty(),
+    "the snapshot is retained until the final chunk"
+  );
+  assert_eq!(host.diff_log[1].destroy_phys_li, vec![501]);
+  assert_eq!(view.refresh_epoch, 1);
   Ok(())
 }
 

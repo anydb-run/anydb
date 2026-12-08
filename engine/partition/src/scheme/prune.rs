@@ -8,6 +8,8 @@
 
 use core::{cmp::Ordering, num::NonZeroU32};
 
+use ihash::{HashSet, HashSetExt};
+
 use crate::{
   error::{Error, Result},
   scheme::{PartBound, PartPred, PartitionScheme, PartitionStrategy, PrunedPart},
@@ -40,7 +42,6 @@ impl PartitionScheme {
           let idx = self.index.range_order[cnt - 1];
           if let Some(part) = self.part_li.get(idx)
             && let PartBound::Range { lower, upper } = &part.bound
-            && part.meta.state.is_readable()
             && contains(lower, upper, key)
           {
             return Ok(Some(idx));
@@ -49,12 +50,7 @@ impl PartitionScheme {
         Ok(self.readable_default())
       }
       PartitionStrategy::List => {
-        if let Some(&idx) = self.index.list_map.get(key)
-          && self
-            .part_li
-            .get(idx)
-            .is_some_and(|part| part.meta.state.is_readable())
-        {
+        if let Some(&idx) = self.index.list_map.get(key) {
           return Ok(Some(idx));
         }
         Ok(self.readable_default())
@@ -63,27 +59,17 @@ impl PartitionScheme {
         let modulus =
           NonZeroU32::new(modulus).ok_or(Error::InvalidBound("hash modulus must be positive"))?;
         let remainder = hash_remainder(key, modulus);
-        if let Some(&idx) = self.index.hash_slot.get(&remainder)
-          && self
-            .part_li
-            .get(idx)
-            .is_some_and(|part| part.meta.state.is_readable())
-        {
-          return Ok(Some(idx));
-        }
-        Ok(None)
+        Ok(self.index.hash_slot.get(&remainder).copied())
       }
     }
   }
 
-  /// Index of the default partition when it is still readable.
+  /// Index of the default partition.
+  ///
+  /// `reindex` only registers a readable default, so the slot never names a
+  /// detached partition.
   fn readable_default(&self) -> Option<usize> {
-    self.index.default_idx.filter(|&idx| {
-      self
-        .part_li
-        .get(idx)
-        .is_some_and(|part| part.meta.state.is_readable())
-    })
+    self.index.default_idx
   }
 
   /// Routes a key tuple that contains `NULL` under the scheme's null policy.
@@ -104,7 +90,6 @@ impl PartitionScheme {
       let idx = self.index.range_order[cnt - 1];
       if let Some(part) = self.part_li.get(idx)
         && let PartBound::Range { lower, upper } = &part.bound
-        && part.meta.state.is_readable()
         && contains_route(lower, upper, key, route)
       {
         return Some(idx);
@@ -155,10 +140,6 @@ impl PartitionScheme {
           if starts_after_query(lower, query_upper, upper_inclusive) {
             break;
           }
-          if !part.meta.state.is_readable() {
-            default_hit = true;
-            continue;
-          }
           if cmp_bound_li(&covered_until, lower) == Ordering::Less {
             default_hit = true;
           }
@@ -192,9 +173,6 @@ impl PartitionScheme {
           let Some(part) = self.part_li.get(idx) else {
             continue;
           };
-          if !part.meta.state.is_readable() {
-            continue;
-          }
           if let PartBound::List { value_li } = &part.bound
             && value_li.iter().any(|tuple| {
               interval_contains(
@@ -213,15 +191,7 @@ impl PartitionScheme {
           out.push(idx);
         }
       }
-      PartitionStrategy::Hash { .. } => {
-        out.extend(
-          self
-            .part_li
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, part)| part.meta.state.is_readable().then_some(idx)),
-        );
-      }
+      PartitionStrategy::Hash { .. } => out.extend(self.index.attached_order.iter().copied()),
     }
     out
   }
@@ -231,23 +201,13 @@ impl PartitionScheme {
     let mut out = Vec::with_capacity(self.part_li.len());
     match self.strategy {
       PartitionStrategy::Range => {
-        out.extend(self.index.range_order.iter().copied().filter(|&idx| {
-          self
-            .part_li
-            .get(idx)
-            .is_some_and(|part| part.meta.state.is_readable())
-        }));
+        out.extend(self.index.range_order.iter().copied());
         if let Some(idx) = self.readable_default() {
           out.push(idx);
         }
       }
       PartitionStrategy::List | PartitionStrategy::Hash { .. } => {
-        out.extend(self.index.attached_order.iter().copied().filter(|&idx| {
-          self
-            .part_li
-            .get(idx)
-            .is_some_and(|part| part.meta.state.is_readable())
-        }));
+        out.extend(self.index.attached_order.iter().copied());
       }
     }
     out
@@ -268,11 +228,15 @@ impl PartitionScheme {
         self.select_point_idx(key)?.into_iter().collect()
       }
       Some(PartPred::PointList(key_li)) => {
+        // Deduplicate in one hash lookup per key instead of a linear scan of
+        // the already selected partitions, which made `IN (...)` pruning
+        // O(K * P) for K keys.
+        let mut seen = HashSet::with_capacity(key_li.len());
         let mut out_li = Vec::with_capacity(key_li.len());
         for key in key_li {
           self.check_key(key)?;
           if let Some(idx) = self.select_point_idx(key)?
-            && !out_li.contains(&idx)
+            && seen.insert(idx)
           {
             out_li.push(idx);
           }

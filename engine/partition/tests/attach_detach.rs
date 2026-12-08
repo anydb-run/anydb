@@ -147,6 +147,36 @@ fn detaching_and_reattaching_the_same_bound_clears_stale_indexes() -> TestResult
 }
 
 #[test]
+fn drop_partition_advances_the_scheme_epoch() -> TestResult {
+  let mut dir =
+    PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)], true)?);
+  let before = dir.scheme(&[]).ok_or("missing root scheme")?.schema_epoch;
+  let mut host = MemHost::new();
+  block_on(drop_partition(
+    &mut host,
+    &mut dir,
+    &[0],
+    TimeoutBudget::empty(),
+  ))?;
+  let after = dir.scheme(&[]).ok_or("missing root scheme")?.schema_epoch;
+  assert_eq!(
+    after,
+    before + 1,
+    "the local epoch advances with the commit"
+  );
+  let log = host.catalog_log.borrow();
+  let (epoch, expected, bound) = log.last().ok_or("missing catalog transition")?;
+  assert_eq!(*epoch, before + 1);
+  assert_eq!(*expected, before);
+  assert_eq!(after, *epoch, "the directory mirrors the committed epoch");
+  assert!(
+    bound.is_some(),
+    "the dropped bound is published with the transition"
+  );
+  Ok(())
+}
+
+#[test]
 fn attach_validation_rejects_invalid_candidates_before_commit() -> TestResult {
   let dir = PartitionDirectory::new(range_scheme(vec![range_part("p1", 11, 101, 1, 10)], false)?);
   let mut pending = range_part("p9", 19, 109, 50, 60);

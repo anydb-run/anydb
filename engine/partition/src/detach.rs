@@ -117,7 +117,7 @@ pub async fn begin_detach<H: PartitionHost>(
   budget: TimeoutBudget,
 ) -> Result<DetachFsm> {
   let (&last, parent) = path.split_last().ok_or(Error::InvalidPartitionPath)?;
-  let (phys_table_id, epoch, epoch_before, tenant_id, db_id, root_table_id, partition_meta) = {
+  let (phys_table_id, epoch, epoch_before, tenant_id, db_id, root_table_id, partition_meta, bound) = {
     let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
     let part = scheme
       .part_li()
@@ -134,6 +134,7 @@ pub async fn begin_detach<H: PartitionHost>(
       scheme.db_id,
       scheme.root_table_id,
       part.meta.clone(),
+      part.bound.clone(),
     )
   };
   host
@@ -147,6 +148,7 @@ pub async fn begin_detach<H: PartitionHost>(
         schema_epoch: epoch,
         expected_schema_epoch: epoch_before,
         partition_meta: Some(partition_meta),
+        bound: Some(bound),
         destroy_phys_li: Vec::new(),
       },
       budget,
@@ -176,20 +178,30 @@ pub async fn poll_detach<H: PartitionHost>(
       PartitionState::PendingDetach { .. }
     )
   {
-    let (_, parent) = fsm.path.split_last().ok_or(Error::InvalidPartitionPath)?;
-    let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
-    let epoch = scheme.schema_epoch.saturating_add(1);
+    let (&last, parent) = fsm.path.split_last().ok_or(Error::InvalidPartitionPath)?;
+    let (epoch, tenant_id, db_id, root_table_id, epoch_before, bound) = {
+      let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
+      (
+        scheme.schema_epoch.saturating_add(1),
+        scheme.tenant_id,
+        scheme.db_id,
+        scheme.root_table_id,
+        scheme.schema_epoch,
+        scheme.part_li().get(last).map(|part| part.bound.clone()),
+      )
+    };
     host
       .commit_catalog(
         PartitionCatalogReq {
           path: &fsm.path,
           state: PartitionState::Detached,
-          tenant_id: scheme.tenant_id,
-          db_id: scheme.db_id,
-          root_table_id: scheme.root_table_id,
+          tenant_id,
+          db_id,
+          root_table_id,
           schema_epoch: epoch,
-          expected_schema_epoch: scheme.schema_epoch,
+          expected_schema_epoch: epoch_before,
           partition_meta: None,
+          bound,
           destroy_phys_li: Vec::new(),
         },
         budget,
@@ -215,30 +227,43 @@ pub async fn drop_partition<H: PartitionHost>(
   path: &[usize],
   budget: TimeoutBudget,
 ) -> Result<i64> {
-  let phys_table_id = dir
-    .part(path)
-    .ok_or(Error::InvalidPartitionPath)?
-    .meta
-    .phys_table_id;
+  let part = dir.part(path).ok_or(Error::InvalidPartitionPath)?;
+  let phys_table_id = part.meta.phys_table_id;
+  let bound = part.bound.clone();
   let phys_li = dir.phys_subtree(path)?;
   let parent = path.split_last().map_or(&[][..], |(_, parent)| parent);
-  let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
+  let (epoch, tenant_id, db_id, root_table_id, epoch_before) = {
+    let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
+    (
+      scheme.schema_epoch.saturating_add(1),
+      scheme.tenant_id,
+      scheme.db_id,
+      scheme.root_table_id,
+      scheme.schema_epoch,
+    )
+  };
   host
     .commit_catalog(
       PartitionCatalogReq {
         path,
         state: PartitionState::Detached,
-        tenant_id: scheme.tenant_id,
-        db_id: scheme.db_id,
-        root_table_id: scheme.root_table_id,
-        schema_epoch: scheme.schema_epoch.saturating_add(1),
-        expected_schema_epoch: scheme.schema_epoch,
+        tenant_id,
+        db_id,
+        root_table_id,
+        schema_epoch: epoch,
+        expected_schema_epoch: epoch_before,
         partition_meta: None,
+        bound: Some(bound),
         destroy_phys_li: phys_li.clone(),
       },
       budget,
     )
     .await?;
+  // The local directory must observe the same epoch the host just published;
+  // otherwise a second drop on this node would reuse the stale expectation.
+  if let Some(scheme) = dir.scheme_mut(parent) {
+    scheme.schema_epoch = epoch;
+  }
   for phys in &phys_li {
     debug!("drop partition {path:?}: enqueue phys_table_id {phys}");
   }
