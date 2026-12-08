@@ -11,6 +11,8 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
+#[cfg(not(feature = "mock"))]
+use crate::error::Error as EmbedError;
 
 pub(super) async fn exec_create_index(
   ctx: &DdlCtx<'_, '_>,
@@ -307,7 +309,7 @@ pub(super) async fn exec_create_index(
           .map_err(store_diag)?,
         #[cfg(not(feature = "mock"))]
         None => {
-          return Err(store_diag(Error::Config(String::from(
+          return Err(store_diag(EmbedError::Config(String::from(
             "no TiKV client is attached to this engine",
           ))));
         }

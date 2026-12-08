@@ -1,6 +1,8 @@
 //! Transaction lifecycle, savepoints and routine staging.
 
 use super::{prelude::*, *};
+#[cfg(not(feature = "mock"))]
+use crate::error::Error as EmbedError;
 
 impl EmbedSqlSession {
   pub(super) async fn release_xact_advisory(&self) {
@@ -663,7 +665,7 @@ impl EmbedSqlSession {
       .await
       .map_err(store_diag),
       #[cfg(not(feature = "mock"))]
-      None => Err(store_diag(Error::Config(String::from(
+      None => Err(store_diag(EmbedError::Config(String::from(
         "no TiKV client is attached to this engine",
       )))),
     }

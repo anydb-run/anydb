@@ -15,6 +15,8 @@ use super::{
   prelude::*,
   *,
 };
+#[cfg(not(feature = "mock"))]
+use crate::error::Error as EmbedError;
 use crate::sql::{
   diag::store_error_diag,
   dml::{coerce_for_column, validate_fast_update_row},
@@ -456,7 +458,7 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
       .await
       .map_err(store_error_diag),
     #[cfg(not(feature = "mock"))]
-    None => Err(super::diag::store_diag(Error::Config(String::from(
+    None => Err(super::diag::store_diag(EmbedError::Config(String::from(
       "no TiKV client is attached to this engine",
     )))),
   }

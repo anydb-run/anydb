@@ -106,24 +106,24 @@ impl PgPlugin for TestPlugin {
     self.manifest.clone()
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    self.func_li.clone()
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    Box::leak(self.func_li.clone().into_boxed_slice())
   }
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    self.op_li.clone()
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    Box::leak(self.op_li.clone().into_boxed_slice())
   }
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    self.type_li.clone()
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    Box::leak(self.type_li.clone().into_boxed_slice())
   }
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    self.guc_li.clone()
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    Box::leak(self.guc_li.clone().into_boxed_slice())
   }
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    self.am_li.clone()
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    Box::leak(self.am_li.clone().into_boxed_slice())
   }
 
   fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {
@@ -143,18 +143,21 @@ impl PgPlugin for LocalStatePlugin {
     PluginManifest::simple("local_counter", "0.1", "core-local counter plugin")
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
+  fn func_li(&self) -> &'static [PluginFuncDef] {
     let counter = Rc::clone(&self.counter);
-    vec![PluginFuncDef::scalar(
-      "next_local_tick",
-      Vec::new(),
-      SqlType::Int4,
-      Rc::new(move |_, _| {
-        let next = counter.get() + 1;
-        counter.set(next);
-        Ok(OwnedDatum::Int4(next))
-      }),
-    )]
+    Box::leak(
+      vec![PluginFuncDef::scalar(
+        "next_local_tick",
+        Vec::new(),
+        SqlType::Int4,
+        Rc::new(move |_, _| {
+          let next = counter.get() + 1;
+          counter.set(next);
+          Ok(OwnedDatum::Int4(next))
+        }),
+      )]
+      .into_boxed_slice(),
+    )
   }
 }
 

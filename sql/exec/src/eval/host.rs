@@ -372,9 +372,7 @@ pub fn eval_plugin_srf<P: SysViewHostSpi>(
       "extension set-returning function is not registered",
     ))?;
   let mut call_ctx = ExecPluginCallCtx { host };
-  let row_li = func_def
-    .eval_set(arg_li, &mut call_ctx)
-    .map_err(Error::Diag)?;
+  let row_li = func_def.eval_set(arg_li, &mut call_ctx).map_err(Error::Diag)?;
   Ok((func_def, row_li))
 }
 
@@ -384,11 +382,10 @@ struct ExecPluginCallCtx<'a, P: SysViewHostSpi> {
 
 impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
   fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    if let Some(reg) = &self.host.plugin_reg {
-      let reg = reg.borrow();
-      if let Some(val) = PluginCatalogView::new(&reg).get_guc(name) {
-        return Some(Cow::Owned(val.to_owned()));
-      }
+    if let Some(reg) = &self.host.plugin_reg
+      && let Some(val) = PluginCatalogView::new(&reg.borrow()).get_guc(name)
+    {
+      return Some(Cow::Owned(val.to_owned()));
     }
     self.host.setting(name).map(Cow::Owned)
   }
