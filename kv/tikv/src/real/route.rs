@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::{
   REGION_WARM_MAX, RegionKeyMap, RegionMutationMap, TiKvClient, clamp_region_end,
-  retry::{
+  retry_mode::{
     RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
   },
 };
@@ -145,7 +145,7 @@ impl TiKvClient {
   ) -> KvResult<Resp>
   where
     Resp: Message + Default + RegionErrorView,
-    Build: FnMut(&kvrpcpb::Context) -> tikvpb::batch_req::Cmd,
+    Build: FnMut(kvrpcpb::Context) -> tikvpb::batch_req::Cmd,
     Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
   {
     let pick_ref = &pick;
@@ -158,6 +158,7 @@ impl TiKvClient {
         regroup_on_split: route.regroup,
         retry_key: route.retry_key,
       },
+      self.abort(),
       |meta_now| {
         let retry = attempt_no != 0;
         attempt_no = attempt_no.saturating_add(1);
@@ -179,7 +180,7 @@ impl TiKvClient {
         ) {
           Ok(ctx) => {
             let store_id = ctx.peer.map_or(meta_now.store_id, |peer| peer.store_id);
-            Ok((store_id, build(&ctx)))
+            Ok((store_id, build(ctx)))
           }
           Err(error) => Err(error),
         };
@@ -505,9 +506,11 @@ pub(super) fn pick_resolve_lock(
   }
 }
 
-/// Clones a routing context and applies the request's metrics label.
-pub(super) fn with_source(ctx: &kvrpcpb::Context, source: Option<&str>) -> kvrpcpb::Context {
-  let mut ctx = ctx.clone();
+/// Takes ownership of a routing context and applies the request's metrics label.
+///
+/// `kv_retry` hands the freshly built context to the request builder, so the
+/// label is applied in place instead of cloning the whole context.
+pub(super) fn with_source(mut ctx: kvrpcpb::Context, source: Option<&str>) -> kvrpcpb::Context {
   if let Some(source) = source {
     ctx.request_source = source.to_owned();
   }

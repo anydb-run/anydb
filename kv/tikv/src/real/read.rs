@@ -29,8 +29,10 @@ use crate::{
   txn::ReadMode,
 };
 
+/// Key/value pairs returned by one region read.
+type RegionPairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// One concurrent region read of a multi-region `BatchGet`.
-#[derive(Clone)]
 struct BatchGetTask {
   /// Region serving the keys.
   meta: Rc<RegionMeta>,
@@ -87,15 +89,13 @@ impl TiKvClient {
   }
 
   /// Reads one region's key batch, resolving blocking locks.
-  async fn batch_get_region(&self, task: BatchGetTask) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let BatchGetTask {
-      meta,
-      key_li,
-      ts,
-      mode,
-      budget,
-      request_source,
-    } = task;
+  async fn batch_get_region(&self, task: &BatchGetTask) -> KvResult<RegionPairLi> {
+    let meta = Rc::clone(&task.meta);
+    let key_li = &task.key_li;
+    let ts = task.ts;
+    let mode = task.mode;
+    let budget = task.budget;
+    let request_source = task.request_source.as_deref();
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     loop {
       let resp: kvrpcpb::BatchGetResponse = self
@@ -106,7 +106,7 @@ impl TiKvClient {
           budget,
           |ctx| {
             let req = kvrpcpb::BatchGetRequest {
-              context: Some(with_source(ctx, request_source.as_deref())),
+              context: Some(with_source(ctx, request_source)),
               key_li: key_li.clone(),
               version: ts,
             };
@@ -130,7 +130,7 @@ impl TiKvClient {
           other => return Err(other),
         }
       }
-      self.record_usage(request_source.as_deref(), resp.exec_detail_v2.as_deref());
+      self.record_usage(request_source, resp.exec_detail_v2.as_deref());
       let mut retry = false;
       let mut pair_li = Vec::with_capacity(resp.pair_li.len());
       for pair in resp.pair_li {
@@ -264,51 +264,49 @@ impl TiKvClient {
           .push(key);
       }
       let mut handle_li = JoinGuard::new();
-      let mut result_li = Vec::with_capacity(region_map.len());
+      let mut task_li: Vec<Rc<BatchGetTask>> = Vec::with_capacity(region_map.len());
       for (_, (meta, key_li)) in region_map {
-        let client = self.clone();
-        let sent_li = key_li.clone();
-        let task = BatchGetTask {
+        task_li.push(Rc::new(BatchGetTask {
           meta,
           key_li,
           ts: req.ts,
           mode,
           budget: req.budget,
           request_source: req.request_source.clone(),
-        };
-        let spawn_client = client.clone();
-        let spawn_task = task.clone();
-        let spawn_sent_li = sent_li.clone();
+        }));
+      }
+      let mut result_li: Vec<(usize, KvResult<RegionPairLi>)> = Vec::with_capacity(task_li.len());
+      for (position, task) in task_li.iter().enumerate() {
+        let client = self.clone();
+        let spawn_task = Rc::clone(task);
         match try_spawn_local_in(OLTP_GROUP, async move {
-          (
-            spawn_sent_li,
-            spawn_client.batch_get_region(spawn_task).await,
-          )
+          (position, client.batch_get_region(&spawn_task).await)
         }) {
           Ok(handle) => handle_li.push(handle),
           // No local executor: run this region on the calling task.
-          Err(_) => result_li.push((sent_li, client.batch_get_region(task).await)),
+          Err(_) => result_li.push((position, self.batch_get_region(task).await)),
         }
       }
       // Every still-pending handle is aborted on an early return.
       while let Some(joined) = handle_li.join_next().await {
-        let result = match joined {
-          Ok(completed) => completed,
-          Err(_) => (
-            Vec::new(),
+        match joined {
+          Ok(completed) => result_li.push(completed),
+          Err(_) => result_li.push((
+            usize::MAX,
             Err(KvError::RegionError("batch get task failed")),
-          ),
-        };
-        result_li.push(result);
+          )),
+        }
       }
       let mut region_err = None;
-      for (sent_li, result) in result_li {
+      for (position, result) in result_li {
         match result {
           Ok(pair_li) => {
             for (key, value) in pair_li {
               value_by_key.insert(key, value);
             }
-            done_set.extend(sent_li);
+            if let Some(task) = task_li.get(position) {
+              done_set.extend(task.key_li.iter().cloned());
+            }
           }
           Err(error @ KvError::RegionError(_)) if region_err.is_none() => {
             region_err = Some(error);
@@ -396,7 +394,7 @@ impl TiKvClient {
             return Err(Self::key_error(error));
           }
           let logical = self.keyspace.strip_key(&pair.key)?;
-          value_by_key.insert(logical.to_vec(), pair.value.to_vec());
+          value_by_key.insert(logical.to_vec(), pair.value);
         }
         done_set.extend(sent_li);
       }
@@ -481,7 +479,7 @@ impl TiKvClient {
               .at(&region_cursor),
             req.budget,
             |ctx| {
-              let mut ctx = ctx.clone();
+              let mut ctx = ctx;
               ctx.busy_threshold_ms = req.busy_threshold_ms;
               ctx.not_fill_cache = req.not_fill_cache;
               ctx.request_source = req.request_source.to_string();
@@ -547,10 +545,7 @@ impl TiKvClient {
           let mut next_phys = pair.key.to_vec();
           next_phys.push(0);
           region_cursor = next_phys;
-          out.push((
-            self.keyspace.strip_key(&pair.key)?.to_vec(),
-            pair.value.to_vec(),
-          ));
+          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
         }
         if retry {
           continue;
@@ -619,7 +614,7 @@ impl TiKvClient {
               .at(&region_lower),
             req.budget,
             |ctx| {
-              let mut ctx = ctx.clone();
+              let mut ctx = ctx;
               ctx.busy_threshold_ms = req.busy_threshold_ms;
               ctx.not_fill_cache = req.not_fill_cache;
               ctx.request_source = req.request_source.to_string();
@@ -682,10 +677,7 @@ impl TiKvClient {
             }
           }
           region_upper = pair.key.to_vec();
-          out.push((
-            self.keyspace.strip_key(&pair.key)?.to_vec(),
-            pair.value.to_vec(),
-          ));
+          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
         }
         if retry {
           continue;
@@ -720,7 +712,7 @@ impl TiKvClient {
         req.budget,
         |ctx| {
           let mut attempt = call.clone();
-          attempt.context = Some(ctx.clone());
+          attempt.context = Some(ctx);
           tikvpb::batch_req::Cmd::TxnHeartBeat(attempt)
         },
         pick_txn_heartbeat,

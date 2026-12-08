@@ -111,7 +111,7 @@ impl AnyDbBuilder {
 pub(crate) fn session_auth(
   tenant: &TenantMeta,
   database: &DatabaseMeta,
-  role: &RoleMeta,
+  role: &TenantRole,
 ) -> SessionIdentity {
   session_identity(tenant, database, role)
 }

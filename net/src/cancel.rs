@@ -239,20 +239,15 @@ pub struct CancelPort {
 }
 
 // SAFETY: the port is moved to exactly one owning core before it is drained, and
-// producers never pop. Sharing a reference only exposes the receive path to the
-// core that already owns it, matching the single-consumer contract.
+// producers never pop. The inbox behind the `'static` reference is single
+// consumer, so the port must never be shared or duplicated across cores.
 unsafe impl Send for CancelPort {}
-// SAFETY: `MpscInbox::try_pop` is thread-safe at the queue level, and the
-// configuration handoff clones a port before exactly one clone is moved to the
-// owning core; no two cores drain the same port concurrently.
-unsafe impl Sync for CancelPort {}
 
-impl Clone for CancelPort {
-  fn clone(&self) -> Self {
-    Self {
-      inbox: self.inbox,
-      wake: self.wake.clone(),
-    }
+impl Drop for CancelPort {
+  fn drop(&mut self) {
+    // The inbox outlives the port, so drain its residual requests instead of
+    // letting a producer keep growing a queue that no core will ever read.
+    while self.inbox.try_pop().is_some() {}
   }
 }
 
@@ -322,6 +317,11 @@ impl CancelHub {
   #[inline]
   pub fn route(&self, req: &CancelReq) -> bool {
     let tx = &self.tx_li[self.owner_of(req.pid)];
+    // The inbox lives for the whole process, so a dropped port would otherwise
+    // let requests accumulate forever behind a wake ring nobody reads.
+    if tx.wake.is_closed() {
+      return false;
+    }
     tx.req.push(req.clone());
     // A full one-slot wake ring already carries a pending signal, so a dropped
     // token loses no request: the owner drains the payload inbox before it

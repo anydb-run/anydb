@@ -18,12 +18,11 @@ use hio::sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
 /// Cross-core cancel router plus the inbox of the owning core.
-#[derive(Clone)]
 pub struct CancelCfg {
   /// Router shared with the listener.
   pub hub: CancelHub,
-  /// Inbox drained by the core cancel pump.
-  pub port: CancelPort,
+  /// Inbox drained by the core cancel pump; taken by `Server::run` on start.
+  pub port: Option<CancelPort>,
   /// Index of the core that owns this inbox.
   pub core: usize,
 }

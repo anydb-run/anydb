@@ -17,7 +17,7 @@ use crate::error::{KvError, KvResult};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FlushedKeySet {
   key_li: Vec<Vec<u8>>,
-  idx_map: HashMap<u64, SmallVec<[u32; 1]>>,
+  idx_map: KeyIdxMap,
 }
 
 impl FlushedKeySet {
@@ -70,6 +70,53 @@ impl FlushedKeySet {
     self.key_li.clear();
     self.idx_map.clear();
   }
+
+  /// Removes the keys of one failed flush chunk and rebuilds the index.
+  pub fn remove_li(&mut self, key_li: &[Vec<u8>]) {
+    if key_li.is_empty() {
+      return;
+    }
+    let remove_li: HashSet<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self
+      .key_li
+      .retain(|key| !remove_li.contains(key.as_slice()));
+    self.idx_map.clear();
+    for (idx, key) in self.key_li.iter().enumerate() {
+      idx_push(&mut self.idx_map, key, idx);
+    }
+  }
+}
+
+/// Hash-indexed lookup over a key vector that stores each key exactly once.
+///
+/// The bucket holds only offsets into the owning vector, and every hit is
+/// confirmed against the original bytes, so a hash collision can never hide a
+/// distinct key. This replaces the per-set `Vec<u8>` clones that used to keep a
+/// second copy of every buffer and lock key.
+type KeyIdxMap = HashMap<u64, SmallVec<[u32; 1]>>;
+
+/// Appends `idx` to the bucket of `key`.
+#[inline]
+fn idx_push(idx_map: &mut KeyIdxMap, key: &[u8], idx: usize) {
+  let idx = u32::try_from(idx).unwrap_or(u32::MAX);
+  idx_map.entry(ihash::hash64(key)).or_default().push(idx);
+}
+
+/// Finds the offset of `key` in the indexed vector.
+#[inline]
+fn idx_find<T>(
+  idx_map: &KeyIdxMap,
+  key_li: &[T],
+  key: &[u8],
+  slot_key: impl Fn(&T) -> &[u8],
+) -> Option<usize> {
+  let bucket = idx_map.get(&ihash::hash64(key))?;
+  // The buckets only grow, so the newest offset of a rewritten key is the
+  // last one and wins over an older copy.
+  bucket.iter().rev().copied().find_map(|idx| {
+    let slot = key_li.get(idx as usize)?;
+    (slot_key(slot) == key).then_some(idx as usize)
+  })
 }
 
 /// State shared by the real and mock transactions.
@@ -86,13 +133,13 @@ pub struct TxnState {
   /// Buffered mutations that were not flushed yet.
   pub(crate) buffer: Vec<MutationEntry>,
   /// Latest buffer index per logical key for O(1) RYOW lookup.
-  buffer_idx: HashMap<Vec<u8>, usize>,
+  buffer_idx: KeyIdxMap,
   /// Logical keys pessimistically locked by this transaction.
   pub(crate) lock_li: Vec<Vec<u8>>,
-  /// Set mirror of `lock_li` for O(1) lock deduplication.
-  lock_set: HashSet<Vec<u8>>,
-  /// Keys whose only held lock is a TiKV 9 shared lock.
-  shared_lock_set: HashSet<Vec<u8>>,
+  /// Offsets of `lock_li` by key hash for O(1) lock deduplication.
+  lock_idx: KeyIdxMap,
+  /// Whether the lock at the same `lock_li` offset is shared-only.
+  shared_lock_flag: Vec<bool>,
   /// Logical keys already persisted by a pipelined flush.
   pub(crate) flushed_key_li: FlushedKeySet,
   /// Lease attached to every lock.
@@ -132,8 +179,8 @@ impl TxnState {
       buffer: Vec::new(),
       buffer_idx: HashMap::default(),
       lock_li: Vec::new(),
-      lock_set: HashSet::default(),
-      shared_lock_set: HashSet::default(),
+      lock_idx: HashMap::default(),
+      shared_lock_flag: Vec::new(),
       flushed_key_li: FlushedKeySet::new(),
       lock_ttl_ms: cfg.lock_ttl_ms(),
       txn_source: cfg.txn_source,
@@ -192,7 +239,13 @@ impl TxnState {
   /// Whether `key` is currently locked by this transaction.
   #[inline]
   pub fn has_lock(&self, key: &[u8]) -> bool {
-    self.lock_set.contains(key)
+    idx_find(&self.lock_idx, &self.lock_li, key, |slot| slot.as_slice()).is_some()
+  }
+
+  /// Offset of `key` in `lock_li`, if held.
+  #[inline]
+  fn lock_pos(&self, key: &[u8]) -> Option<usize> {
+    idx_find(&self.lock_idx, &self.lock_li, key, |slot| slot.as_slice())
   }
 
   /// Whether the transaction still accepts work.
@@ -214,12 +267,29 @@ impl TxnState {
 
   /// Stops tracking locks released through a subtransaction rollback.
   pub fn forget_lock_li(&mut self, key_li: &[Vec<u8>]) {
-    for key in key_li {
-      self.lock_set.remove(key);
-      self.shared_lock_set.remove(key);
+    if key_li.is_empty() {
+      return;
     }
-    self.lock_li.retain(|key| self.lock_set.contains(key));
+    let remove_li: HashSet<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    let mut pos = 0;
+    while pos < self.lock_li.len() {
+      if remove_li.contains(self.lock_li[pos].as_slice()) {
+        self.lock_li.remove(pos);
+        self.shared_lock_flag.remove(pos);
+      } else {
+        pos += 1;
+      }
+    }
+    self.rebuild_lock_idx();
     self.refresh_primary();
+  }
+
+  /// Rebuilds the lock hash index after structural changes.
+  fn rebuild_lock_idx(&mut self) {
+    self.lock_idx.clear();
+    for (pos, key) in self.lock_li.iter().enumerate() {
+      idx_push(&mut self.lock_idx, key, pos);
+    }
   }
 
   /// Drops a primary that is no longer owned by this transaction.
@@ -232,8 +302,14 @@ impl TxnState {
     let Some(primary) = self.primary.as_ref() else {
       return;
     };
-    let owned = self.lock_set.contains(primary)
-      || self.buffer_idx.contains_key(primary)
+    let owned = idx_find(&self.lock_idx, &self.lock_li, primary, |slot| {
+      slot.as_slice()
+    })
+    .is_some()
+      || idx_find(&self.buffer_idx, &self.buffer, primary, |slot| {
+        slot.key.as_slice()
+      })
+      .is_some()
       || self.flushed_key_li.contains(primary);
     if owned {
       return;
@@ -257,7 +333,9 @@ impl TxnState {
     if self.primary.is_none() {
       self.primary = Some(entry.key.clone());
     }
-    if let Some(&idx) = self.buffer_idx.get(&entry.key) {
+    if let Some(idx) = idx_find(&self.buffer_idx, &self.buffer, &entry.key, |slot| {
+      slot.key.as_slice()
+    }) {
       let slot = &mut self.buffer[idx];
       let assertion = slot.assertion.or(entry.assertion);
       let pessimistic_action = slot.pessimistic_action.or(entry.pessimistic_action);
@@ -271,17 +349,17 @@ impl TxnState {
       return Ok(());
     }
     let idx = self.buffer.len();
-    self.buffer_idx.insert(entry.key.clone(), idx);
+    idx_push(&mut self.buffer_idx, &entry.key, idx);
     self.buffer.push(entry);
     Ok(())
   }
 
   #[inline]
   pub(crate) fn latest_buffered(&self, key: &[u8]) -> Option<&MutationEntry> {
-    self
-      .buffer_idx
-      .get(key)
-      .and_then(|&idx| self.buffer.get(idx))
+    idx_find(&self.buffer_idx, &self.buffer, key, |slot| {
+      slot.key.as_slice()
+    })
+    .and_then(|idx| self.buffer.get(idx))
   }
 
   pub(crate) fn take_buffer(&mut self) -> Vec<MutationEntry> {
@@ -292,9 +370,27 @@ impl TxnState {
   pub(crate) fn restore_buffer(&mut self, buffer: Vec<MutationEntry>) {
     self.buffer_idx.clear();
     for (idx, entry) in buffer.iter().enumerate() {
-      self.buffer_idx.insert(entry.key.clone(), idx);
+      idx_push(&mut self.buffer_idx, &entry.key, idx);
     }
     self.buffer = buffer;
+  }
+
+  /// Puts an earlier flushed chunk back in front of the current buffer.
+  ///
+  /// Mutations recorded after the chunk was taken are newer, so they keep the
+  /// slot of the same key when the merged buffer is re-indexed.
+  pub(crate) fn restore_buffer_before(&mut self, earlier: Vec<MutationEntry>) {
+    if earlier.is_empty() {
+      return;
+    }
+    let current = take(&mut self.buffer);
+    let mut merged = earlier;
+    {
+      let rewritten: HashSet<&[u8]> = current.iter().map(|entry| entry.key.as_slice()).collect();
+      merged.retain(|entry| !rewritten.contains(entry.key.as_slice()));
+    }
+    merged.extend(current);
+    self.restore_buffer(merged);
   }
 
   pub(crate) fn clear_state(&mut self) {
@@ -302,8 +398,8 @@ impl TxnState {
     self.buffer_idx.clear();
     self.flushed_key_li.clear();
     self.lock_li.clear();
-    self.lock_set.clear();
-    self.shared_lock_set.clear();
+    self.lock_idx.clear();
+    self.shared_lock_flag.clear();
   }
 
   /// Records successfully acquired locks and whether they are shared.
@@ -313,17 +409,20 @@ impl TxnState {
   /// lock ever replaced the shared one.
   pub(crate) fn remember_lock_li(&mut self, key_li: &[Vec<u8>], shared: bool) {
     for key in key_li {
-      if shared {
-        // A shared acquisition never downgrades a key this transaction
-        // already holds exclusively.
-        if !self.lock_set.contains(key) || self.shared_lock_set.contains(key) {
-          self.shared_lock_set.insert(key.clone());
+      match self.lock_pos(key) {
+        Some(pos) => {
+          // A shared acquisition never downgrades a key this transaction
+          // already holds exclusively, while an exclusive one always promotes.
+          if !shared {
+            self.shared_lock_flag[pos] = false;
+          }
         }
-      } else {
-        self.shared_lock_set.remove(key);
-      }
-      if self.lock_set.insert(key.clone()) {
-        self.lock_li.push(key.clone());
+        None => {
+          let pos = self.lock_li.len();
+          idx_push(&mut self.lock_idx, key, pos);
+          self.lock_li.push(key.clone());
+          self.shared_lock_flag.push(shared);
+        }
       }
     }
   }
@@ -332,13 +431,15 @@ impl TxnState {
   /// exclusive one.
   #[inline]
   pub fn is_shared_lock(&self, key: &[u8]) -> bool {
-    self.shared_lock_set.contains(key)
+    self
+      .lock_pos(key)
+      .is_some_and(|pos| self.shared_lock_flag.get(pos).copied().unwrap_or(false))
   }
 
   /// Whether any held lock is shared-only.
   #[inline]
   pub fn held_shared_lock(&self) -> bool {
-    !self.shared_lock_set.is_empty()
+    self.shared_lock_flag.iter().any(|shared| *shared)
   }
 
   /// Whether pipelined flush is legal in the current state.

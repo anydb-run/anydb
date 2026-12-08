@@ -10,8 +10,8 @@ use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
   CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, DdlLease, FIRST_USER_OID,
   MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
-  SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, TenantMeta,
-  enum_key, ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
+  SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, enum_key,
+  ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
   schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
@@ -28,14 +28,16 @@ fn catalog(cluster: &MockCluster) -> TestResult2<Catalog<MockTiKvClient>> {
 
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
-fn tenant_meta() -> TenantMeta {
-  TenantMeta {
-    tenant_id: TenantId::new(1),
-    name: "acme".into(),
-    catalog_epoch: 1,
-    timeout_ceiling: TimeoutCeiling::default(),
-    max_conn: 0,
-    require_tls: false,
+fn public_schema(tenant_id: TenantId, db_id: DatabaseId, schema_id: SchemaId) -> MetaObject {
+  MetaObject {
+    tenant_id,
+    db_id,
+    schema_id,
+    object_id: schema_id.get(),
+    name: "public".into(),
+    pg_oid: 0,
+    version: 1,
+    payload: Vec::new(),
   }
 }
 
@@ -89,10 +91,18 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;
     catalog
-      .register_tenant(&tenant_meta(), TimeoutBudget::empty())
+      .register_database(
+        TenantId::new(1),
+        &database_meta(),
+        None,
+        TimeoutBudget::empty(),
+      )
       .await?;
     catalog
-      .register_database(TenantId::new(1), &database_meta(), TimeoutBudget::empty())
+      .register_schema(
+        &public_schema(TenantId::new(1), DatabaseId::new(2), SchemaId::new(3)),
+        TimeoutBudget::empty(),
+      )
       .await?;
     catalog
       .register_table(&table_meta(FIRST_USER_OID + 1), 1, TimeoutBudget::empty())
@@ -193,7 +203,7 @@ fn reserved_database_zero_is_rejected() -> TestResult {
     meta.db_id = DatabaseId::new(0);
     assert!(
       catalog
-        .register_database(TenantId::new(1), &meta, TimeoutBudget::empty())
+        .register_database(TenantId::new(1), &meta, None, TimeoutBudget::empty())
         .await
         .is_err()
     );
@@ -221,7 +231,18 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;
     catalog
-      .register_database(TenantId::new(1), &database_meta(), TimeoutBudget::empty())
+      .register_database(
+        TenantId::new(1),
+        &database_meta(),
+        None,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    catalog
+      .register_schema(
+        &public_schema(TenantId::new(1), DatabaseId::new(2), SchemaId::new(3)),
+        TimeoutBudget::empty(),
+      )
       .await?;
     let meta = table_meta(0);
     catalog
@@ -429,7 +450,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       expire_ts_ms: 5_000,
       pid: 88,
       reason: CancelReason::Cancel,
-      auth: CancelAuth::WireSecret([7; MAX_CANCEL_SECRET_LEN]),
+      auth: CancelAuth::wire_secret(&[7; MAX_CANCEL_SECRET_LEN]).ok_or("wire secret")?,
     };
     catalog
       .put_cancel_signal(7, 88, &signal, TimeoutBudget::empty())
@@ -443,6 +464,15 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     assert!(signal.admits(88, Some(&[7; MAX_CANCEL_SECRET_LEN])));
     assert!(!signal.admits(88, Some(&[8; MAX_CANCEL_SECRET_LEN])));
     assert!(!signal.admits(89, Some(&[7; MAX_CANCEL_SECRET_LEN])));
+    // Empty and over-long secrets are rejected instead of being padded.
+    assert!(CancelAuth::wire_secret(&[]).is_none());
+    assert!(CancelAuth::wire_secret(&[1; MAX_CANCEL_SECRET_LEN + 1]).is_none());
+    // A trailing zero is part of the secret, not padding.
+    let one = CancelAuth::wire_secret(&[1]).ok_or("one-byte secret")?;
+    let two = CancelAuth::wire_secret(&[1, 0]).ok_or("two-byte secret")?;
+    assert_ne!(one, two);
+    assert!(!one.verify(&[1, 0]));
+    assert!(two.verify(&[1, 0]));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -483,9 +513,8 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
     let db_id = DatabaseId::new(2);
     let src_schema = SchemaId::new(3);
     let dst_schema = SchemaId::new(8);
-    catalog.register_tenant(&tenant_meta(), budget).await?;
     catalog
-      .register_database(tenant_id, &database_meta(), budget)
+      .register_database(tenant_id, &database_meta(), None, budget)
       .await?;
     for (sid, sname) in [(src_schema, "s_src"), (dst_schema, "s_dst")] {
       catalog
@@ -607,183 +636,6 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
         .list_table_with_ext_li(tenant_id, db_id, budget)
         .await?
         .is_empty()
-    );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let catalog = catalog(&cluster)?;
-    let budget = TimeoutBudget::empty();
-    let tenant_id = TenantId::new(1);
-    let db_id = DatabaseId::new(2);
-    let src_schema = SchemaId::new(3);
-    let dst_schema = SchemaId::new(8);
-    catalog.register_tenant(&tenant_meta(), budget).await?;
-    catalog
-      .register_database(tenant_id, &database_meta(), budget)
-      .await?;
-    for (sid, sname) in [(src_schema, "s_src"), (dst_schema, "s_dst")] {
-      catalog
-        .put_schema(
-          &MetaObject {
-            tenant_id,
-            db_id,
-            schema_id: sid,
-            object_id: sid.get(),
-            name: sname.into(),
-            pg_oid: 0,
-            version: 1,
-            payload: vec![1],
-          },
-          budget,
-        )
-        .await?;
-    }
-
-    let meta = table_meta(FIRST_USER_OID + 20);
-    catalog.register_table(&meta, 1, budget).await?;
-    let policy = MetaObject {
-      tenant_id,
-      db_id,
-      schema_id: src_schema,
-      object_id: 201,
-      name: "p".into(),
-      pg_oid: 0,
-      version: 1,
-      payload: vec![7],
-    };
-    let trigger = MetaObject {
-      tenant_id,
-      db_id,
-      schema_id: src_schema,
-      object_id: 202,
-      name: "trg".into(),
-      pg_oid: 0,
-      version: 1,
-      payload: vec![8],
-    };
-    catalog.put_policy(&policy, budget).await?;
-    catalog.put_trigger(&trigger, budget).await?;
-
-    let moved_policy = MetaObject {
-      schema_id: dst_schema,
-      ..policy.clone()
-    };
-    let moved_trigger = MetaObject {
-      schema_id: dst_schema,
-      ..trigger.clone()
-    };
-    let mut moved_meta = meta.clone();
-    moved_meta.schema_id = dst_schema;
-    catalog
-      .move_table_bundle(
-        (src_schema, 2),
-        &moved_meta,
-        &TableExtList::default(),
-        &[
-          (MetaKind::Policy, moved_policy),
-          (MetaKind::Trigger, moved_trigger.clone()),
-        ],
-        budget,
-      )
-      .await?;
-    assert!(
-      catalog
-        .list_policy_li(tenant_id, db_id, src_schema, budget)
-        .await?
-        .is_empty()
-    );
-    assert_eq!(
-      catalog
-        .list_policy_li(tenant_id, db_id, dst_schema, budget)
-        .await?
-        .len(),
-      1
-    );
-    assert_eq!(
-      catalog
-        .list_trigger_li(tenant_id, db_id, dst_schema, budget)
-        .await?
-        .len(),
-      1
-    );
-
-    let third = MetaObject {
-      tenant_id,
-      db_id,
-      schema_id: dst_schema,
-      object_id: 203,
-      name: "trg2".into(),
-      pg_oid: 0,
-      version: 1,
-      payload: vec![9],
-    };
-    catalog
-      .put_trigger(
-        &MetaObject {
-          schema_id: src_schema,
-          ..third.clone()
-        },
-        budget,
-      )
-      .await?;
-    catalog
-      .move_meta_object(MetaKind::Trigger, src_schema, &third, budget)
-      .await?;
-    assert!(
-      catalog
-        .get_trigger(tenant_id, db_id, src_schema, 203, budget)
-        .await?
-        .is_none()
-    );
-    assert!(
-      catalog
-        .get_trigger(tenant_id, db_id, dst_schema, 203, budget)
-        .await?
-        .is_some()
-    );
-
-    catalog
-      .delete_table_bundle(
-        TableKey::new(tenant_id, db_id, dst_schema, moved_meta.table_id),
-        moved_meta.pg_oid,
-        &[
-          (MetaKind::Policy, 201),
-          (MetaKind::Trigger, 202),
-          (MetaKind::Trigger, 203),
-        ],
-        budget,
-      )
-      .await?;
-    assert!(
-      catalog
-        .get_table(tenant_id, db_id, dst_schema, moved_meta.table_id, budget)
-        .await?
-        .is_none()
-    );
-    assert!(
-      catalog
-        .lookup_oid(tenant_id.get(), db_id.get(), moved_meta.pg_oid, budget)
-        .await?
-        .is_none()
-    );
-    assert!(
-      catalog
-        .get_policy(tenant_id, db_id, dst_schema, 201, budget)
-        .await?
-        .is_none()
-    );
-    assert!(
-      catalog
-        .get_trigger(tenant_id, db_id, dst_schema, 203, budget)
-        .await?
-        .is_none()
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

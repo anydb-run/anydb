@@ -63,8 +63,6 @@ pub const SYS_REPL_SLOT: i64 = 78;
 pub const SYS_REPL_SNAPSHOT: i64 = 79;
 /// Independent materialized-view refresh lease.
 pub const SYS_IVM_LEASE: i64 = 77;
-/// Tenant-scoped PG role metadata, name index and membership.
-pub const SYS_META_ROLE: i64 = 14;
 /// Per-database monotonic schema version fence.
 pub const SYS_SCHEMA_VER: i64 = 64;
 /// Per-database incremental schema diff journal.
@@ -110,20 +108,12 @@ pub const DATABASE_LAST_SYSTEM_OID: u32 = 16_383;
 /// First OID handed to a user object inside one database.
 pub const FIRST_USER_OID: u32 = 16_384;
 
-/// Marker byte of one tenant row inside `SYS_META_DB`.
-const TENANT_ROW_TAG: u8 = b'T';
 /// Marker byte of one database row inside `SYS_META_DB`.
 const DB_ROW_TAG: u8 = b'D';
 /// Marker byte of one `SYS_GC_LEASE` row.
 const GC_LEASE_ROW_TAG: u8 = b'l';
 /// Marker byte of one `SYS_DDL_LEASE` shard row.
 const DDL_SHARD_LEASE_TAG: u8 = b'l';
-/// Marker byte of one `SYS_META_ROLE` primary row.
-pub const ROLE_ROW_TAG: u8 = b'r';
-/// Marker byte of one `SYS_META_ROLE` name-index row.
-pub const ROLE_NAME_TAG: u8 = b'n';
-/// Marker byte of one `SYS_META_ROLE` membership row.
-pub const ROLE_MEMBER_TAG: u8 = b'm';
 
 /// Builds `b't' || encode_i64(table_id)` with no record marker.
 ///

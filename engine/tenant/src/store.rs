@@ -14,9 +14,9 @@ use crate::{
   error::{Error, Result},
   key::{
     TenantRowKind, acl_key, decode_u64_be, engine_alloc_key, parse_acl_key, parse_alloc_key,
-    parse_binding_key, parse_role_key, parse_role_name_key, parse_tenant_key,
-    parse_tenant_name_key, platform_binding_key, row_kind, tenant_key, tenant_name_key,
-    tenant_role_key, tenant_role_name_key,
+    parse_binding_key, parse_role_key, parse_role_member_key, parse_role_name_key,
+    parse_tenant_key, parse_tenant_name_key, platform_binding_key, row_kind, tenant_key,
+    tenant_name_key, tenant_role_key, tenant_role_name_key,
   },
   model::{
     AclRecord, EngineAllocation, PlatformRoleBinding, TenantMetaRow, TenantRole, TenantSnapshot,
@@ -187,6 +187,16 @@ impl TenantSnapshot {
           }
           record_tenant(&mut tenant_id, row.tenant_id)?;
           snapshot.binding_li.push(row);
+        }
+        // Membership edges belong to the role directory but are not part of the
+        // login snapshot. They are still validated so a malformed row never
+        // hides behind the snapshot decoder.
+        TenantRowKind::RoleMember => {
+          let (key_tenant, ..) = parse_role_member_key(key).ok_or(Error::CorruptKey)?;
+          record_tenant(&mut tenant_id, key_tenant)?;
+          if value.len() != 3 {
+            return Err(Error::CorruptValue);
+          }
         }
         // Generic ACL documents are loaded on demand and never part of the
         // login snapshot, so a document row here is a corrupt snapshot.

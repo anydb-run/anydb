@@ -71,6 +71,10 @@ fn snapshot_of(spec: &SnapSpec<'_>) -> TenantSnapshot {
         tenant_id,
         role_id: RoleId::new(3),
         engine: EngineKind::Pg,
+        pg_oid: 0,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
         name: spec.role_name.into(),
         credential: credential(),
         scope: RoleScope::DatabaseScoped,
@@ -392,6 +396,8 @@ fn distributed_plane(
     NodeId::new(1).expect("non-zero"),
     LeaseOwnerId::default(),
   )?;
+  // These tests assert the durable slice is released synchronously.
+  plane.set_disconnect_grace_ms(0);
   plane.install_snapshot(snapshot);
   Ok(plane)
 }
@@ -543,6 +549,7 @@ fn release_serializes_a_same_scope_acquisition() -> TestResult {
       node_id,
       LeaseOwnerId::default(),
     )?;
+    plane.set_disconnect_grace_ms(0);
     plane.install_snapshot(auth_snapshot(8, 4, -1));
     let abort = AbortSource::new();
     let token = abort.token();
@@ -668,6 +675,7 @@ fn multi_layer_release_spares_a_reserved_first_scope() -> TestResult {
       node_id,
       LeaseOwnerId::default(),
     )?;
+    plane.set_disconnect_grace_ms(0);
     plane.install_snapshot(auth_snapshot(8, 4, -1));
     let abort = AbortSource::new();
     let token = abort.token();

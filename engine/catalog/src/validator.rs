@@ -111,9 +111,11 @@ impl SchemaValidator {
 
   /// Validates one statement fence without any remote round trip.
   ///
-  /// `Ok(())` means the statement may commit at its planned version. A newer
-  /// planned version or an expired lease is rejected with the exact catalog
-  /// error so the caller can reload the descriptor or renew the lease.
+  /// `Ok(())` means the statement may commit at exactly the applied version.
+  /// Both a stale plan (`fence.version < applied`) and a future plan
+  /// (`fence.version > applied`) are rejected, as is an applied version below
+  /// the invalidation floor. A stale or ahead plan must reload its descriptor
+  /// before it can commit.
   pub fn check(&self, fence: &SchemaFence, now_ms: u64) -> Result<()> {
     if !self.lease_live(now_ms) {
       return Err(Error::SchemaLeaseExpired {
@@ -121,11 +123,12 @@ impl SchemaValidator {
       });
     }
     let applied = self.applied_ver.get();
-    if fence.version > applied {
+    let floor = self.epoch_floor.get();
+    if fence.version != applied || applied < floor {
       return Err(Error::SchemaFence {
         table_id: fence.table_id,
-        expected: applied,
-        actual: fence.version,
+        expected: fence.version,
+        actual: applied.max(floor),
       });
     }
     Ok(())

@@ -31,9 +31,9 @@ async fn new_seeded_engine() -> Result<
   (
     Rc<EngineCtx>,
     AuthLookup,
-    anydb_catalog::TenantMeta,
+    anydb_tenant::TenantMeta,
     anydb_catalog::DatabaseMeta,
-    anydb_catalog::RoleMeta,
+    anydb_tenant::TenantRole,
   ),
   Box<dyn error::Error>,
 > {

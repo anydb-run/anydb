@@ -2,7 +2,7 @@
 
 use core::result;
 
-use anydb_base::{EngineKind, Error as BaseError, TenantId, TimeoutKind};
+use anydb_base::{EngineKind, Error as BaseError, RoleId, TenantId, TimeoutKind};
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -55,6 +55,51 @@ pub enum Error {
   /// The role is absent or not allowed to log in.
   #[error("role is not authorized to log in")]
   RoleNotAuthorized,
+
+  /// A role name is already taken inside the same tenant namespace.
+  #[error("role \"{name}\" already exists in tenant {tenant_id}")]
+  RoleExists {
+    /// Tenant owning the namespace.
+    tenant_id: TenantId,
+    /// Requested role name.
+    name: String,
+  },
+
+  /// An update targets a role row that does not exist.
+  #[error("role {role_id} does not exist in tenant {tenant_id}")]
+  RoleNotFound {
+    /// Tenant owning the namespace.
+    tenant_id: TenantId,
+    /// Requested role identifier.
+    role_id: RoleId,
+  },
+
+  /// A role descriptor violates its connection or timeout policy.
+  #[error("invalid role descriptor: {reason}")]
+  InvalidRole {
+    /// Human-readable reason.
+    reason: &'static str,
+  },
+
+  /// A role timeout exceeds the tenant ceiling.
+  #[error("timeout {kind:?} of {requested_ms} ms exceeds the tenant limit of {tenant_max_ms} ms")]
+  LimitExceedsTenant {
+    /// Timeout being widened.
+    kind: TimeoutKind,
+    /// Requested ceiling, in milliseconds.
+    requested_ms: u64,
+    /// Tenant ceiling, in milliseconds.
+    tenant_max_ms: u64,
+  },
+
+  /// A role connection cap exceeds the tenant cap.
+  #[error("connection limit {requested} exceeds the tenant limit of {tenant_max}")]
+  ConnLimitExceedsTenant {
+    /// Requested connection cap.
+    requested: u32,
+    /// Tenant connection cap.
+    tenant_max: u32,
+  },
 
   /// A Valkey login named a non-numeric database index.
   #[error("invalid numeric database index")]
@@ -116,6 +161,10 @@ impl Error {
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => "28000",
+      Self::RoleExists { .. } => "42710",
+      Self::RoleNotFound { .. } => "42704",
+      Self::LimitExceedsTenant { .. } | Self::ConnLimitExceedsTenant { .. } => "42501",
+      Self::InvalidRole { .. } => "22023",
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Canceled => "57014",
       Self::Conflict { .. } => "40001",
@@ -153,7 +202,12 @@ impl Error {
       | Self::LeaseUnderflow
       | Self::LeaseLost
       | Self::InvalidLeaseTtl
-      | Self::InvalidWorkerId => false,
+      | Self::InvalidWorkerId
+      | Self::RoleExists { .. }
+      | Self::RoleNotFound { .. }
+      | Self::InvalidRole { .. }
+      | Self::LimitExceedsTenant { .. }
+      | Self::ConnLimitExceedsTenant { .. } => false,
     }
   }
 
@@ -185,6 +239,13 @@ impl Error {
       | Self::EngineDisabled { .. }
       | Self::TlsRequired { .. }
       | Self::RoleNotAuthorized => BaseError::Auth,
+      Self::RoleExists { .. } => BaseError::Catalog("role already exists"),
+      Self::RoleNotFound { .. } => BaseError::Catalog("role not found"),
+      Self::InvalidRole { .. } => BaseError::InvalidParameter("invalid role descriptor"),
+      Self::LimitExceedsTenant { .. } => BaseError::Catalog("timeout exceeds tenant limit"),
+      Self::ConnLimitExceedsTenant { .. } => {
+        BaseError::LimitExceeded("connection limit exceeds tenant limit")
+      }
       Self::ConnLimitExceeded { .. } => BaseError::LimitExceeded("tenant connection limit"),
       Self::LeaseUnderflow | Self::LeaseLost => BaseError::Protocol("connection lease lost"),
       Self::Timeout(kind) => BaseError::Timeout(kind),

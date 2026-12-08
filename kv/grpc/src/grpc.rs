@@ -256,9 +256,7 @@ impl GrpcChannel {
       Some(deadline) => match timeout_at(deadline, inner).await {
         Ok(res) => res,
         Err(_elapsed) => Err(GrpcError::Timeout(
-          budget
-            .expired_kind(deadline)
-            .unwrap_or(TimeoutKind::Statement),
+          budget.expired_kind_or_default(deadline, TimeoutKind::Statement),
         )),
       },
       None => inner.await,

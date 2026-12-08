@@ -3,9 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  RoleId, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
-  SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TenantId, TimeoutKind,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SqlDiag,
+  TableId, TenantId, TimeoutKind,
 };
 use thiserror::Error;
 
@@ -44,13 +44,6 @@ pub enum Error {
   /// A table descriptor violates the Mode A/B physical layout.
   #[error("invalid table descriptor: {reason}")]
   InvalidTable {
-    /// Human-readable reason.
-    reason: &'static str,
-  },
-
-  /// A role descriptor violates its connection or timeout policy.
-  #[error("invalid role descriptor: {reason}")]
-  InvalidRole {
     /// Human-readable reason.
     reason: &'static str,
   },
@@ -124,24 +117,6 @@ pub enum Error {
   #[error("fenced table {0} no longer exists")]
   FenceTableMissing(TableId),
 
-  /// A role name is already taken inside the same tenant namespace.
-  #[error("role \"{name}\" already exists in tenant {tenant_id}")]
-  RoleExists {
-    /// Tenant owning the namespace.
-    tenant_id: TenantId,
-    /// Requested role name.
-    name: String,
-  },
-
-  /// An update targets a role row that does not exist.
-  #[error("role {role_id} does not exist in tenant {tenant_id}")]
-  RoleNotFound {
-    /// Tenant owning the namespace.
-    tenant_id: TenantId,
-    /// Requested role identifier.
-    role_id: RoleId,
-  },
-
   /// The storage layer failed.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
@@ -154,14 +129,10 @@ impl Error {
       Self::LimitExceedsTenant { .. }
       | Self::ConnLimitExceedsTenant { .. }
       | Self::ReservedDatabaseId => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      Self::InvalidRole { .. }
-      | Self::ReservedOid { .. }
-      | Self::InvalidTable { .. }
-      | Self::InvalidLeaseTtl { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::RoleExists { .. } => SQLSTATE_DUPLICATE_OBJECT,
-      Self::RoleNotFound { .. } | Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => {
-        SQLSTATE_UNDEFINED_OBJECT
+      Self::ReservedOid { .. } | Self::InvalidTable { .. } | Self::InvalidLeaseTtl { .. } => {
+        SQLSTATE_INVALID_PARAMETER_VALUE
       }
+      Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
       Self::SchemaFence { .. } | Self::SchemaLeaseExpired { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Kv(err) => err.sqlstate(),
@@ -188,15 +159,7 @@ impl Error {
 
   /// Protocol-neutral diagnostic carrying the exact wire fields.
   pub fn to_diag(&self) -> SqlDiag {
-    match self {
-      Self::RoleExists { name, .. } => {
-        SqlDiag::new(self.sqlstate(), format!("role \"{name}\" already exists"))
-      }
-      Self::RoleNotFound { role_id, .. } => {
-        SqlDiag::new(self.sqlstate(), format!("role {role_id} does not exist"))
-      }
-      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
-    }
+    SqlDiag::new(self.sqlstate(), self.to_string())
   }
 }
 
@@ -209,16 +172,12 @@ impl From<Error> for anydb_base::Error {
       Error::CorruptValue => Self::Codec("catalog value"),
       Error::ReservedOid { .. } => Self::InvalidParameter("system oid is reserved"),
       Error::ReservedDatabaseId => Self::InvalidParameter("database id zero is reserved"),
-      Error::InvalidTable { reason } | Error::InvalidRole { reason } => {
-        Self::InvalidParameter(reason)
-      }
+      Error::InvalidTable { reason } => Self::InvalidParameter(reason),
       Error::InvalidLeaseTtl { .. } => Self::InvalidParameter("lease ttl must be positive"),
       Error::LimitExceedsTenant { .. } => Self::Catalog("timeout exceeds tenant limit"),
       Error::ConnLimitExceedsTenant { .. } => {
         Self::LimitExceeded("connection limit exceeds tenant limit")
       }
-      Error::RoleExists { .. } => Self::Catalog("role already exists"),
-      Error::RoleNotFound { .. } => Self::Catalog("role not found"),
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
       Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
       Error::SchemaFence { .. } | Error::SchemaLeaseExpired { .. } => Self::Conflict,

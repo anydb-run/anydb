@@ -9,7 +9,7 @@ use core::{cell::RefCell, mem::take};
 use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
-use anydb_catalog::{CatalogInvalidation, DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{
   ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchRouter, WatchWorker,
 };
@@ -18,6 +18,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSink
 use anydb_kv::{GcCoordinator, GcPd, KvBackend, KvClient};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
+use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};
 use cdc::CdcFeed;
 use hio::{

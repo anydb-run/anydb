@@ -1,7 +1,9 @@
 //! Pessimistic locking, lock waits, shared locks and commit-shape contracts.
 
 use std::{
-  error, slice,
+  error,
+  rc::Rc,
+  slice,
   time::{Duration, Instant},
 };
 
@@ -645,7 +647,7 @@ fn mock_client_one_pc_commits_without_a_second_phase() -> TestResult {
     let start_ts = cluster.tso_one();
     let resp = client
       .prewrite(PrewriteReq {
-        mutation_li: vec![MutationEntry::put(&key, b"value")],
+        mutation_li: Rc::new(vec![MutationEntry::put(&key, b"value")]),
         primary: key.clone(),
         secondary_li: Vec::new(),
         start_ts,

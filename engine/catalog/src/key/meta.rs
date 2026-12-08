@@ -1,26 +1,6 @@
 //! Metadata directory keys observed by the CDC meta stream.
 
-use core::str::from_utf8;
-
 use super::*;
-
-/// Prefix covering every tenant row in `SYS_META_DB`.
-///
-/// Tenant rows carry their own marker, so a tenant scan is `O(tenants)` and
-/// never touches a database row.
-pub fn tenant_prefix() -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_DB, 1);
-  out.push(TENANT_ROW_TAG);
-  out
-}
-
-/// Key of one tenant row.
-pub fn tenant_key(tenant_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_DB, 1 + ID_LEN);
-  out.push(TENANT_ROW_TAG);
-  push_u64(&mut out, tenant_id);
-  out
-}
 
 /// Key of one database row: `SYS_META_DB('D', tenant, db)`.
 ///
@@ -52,106 +32,6 @@ pub fn parse_db_key(key: &[u8]) -> Option<(u64, u64)> {
     read_u64(raw.get(1..1 + ID_LEN)?)?,
     read_u64(raw.get(1 + ID_LEN..)?)?,
   ))
-}
-
-/// Key of one role row: `SYS_META_ROLE(tenant, 'r', role)`.
-///
-/// The tenant identifier leads every role key, so two tenants can own a role
-/// with the same name without sharing a row. The [`ROLE_ROW_TAG`] keeps primary
-/// rows disjoint from the variable-width name index, whose total length can
-/// otherwise match a primary row.
-pub fn role_key(tenant_id: u64, role_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN * 2 + 1);
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_ROW_TAG);
-  push_u64(&mut out, role_id);
-  out
-}
-
-/// Prefix covering every role row of one tenant, including name and membership
-/// indexes.
-pub fn role_tenant_prefix(tenant_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN);
-  push_u64(&mut out, tenant_id);
-  out
-}
-
-/// Prefix covering only the primary role rows of one tenant.
-pub fn role_row_prefix(tenant_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN + 1);
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_ROW_TAG);
-  out
-}
-
-/// Key of one role name index row: `SYS_META_ROLE(tenant, 'n', name)`.
-pub fn role_name_key(tenant_id: u64, name_utf8: &str) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN + 1 + name_utf8.len());
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_NAME_TAG);
-  out.extend_from_slice(name_utf8.as_bytes());
-  out
-}
-
-/// Prefix covering every role name index row of one tenant.
-pub fn role_name_prefix(tenant_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN + 1);
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_NAME_TAG);
-  out
-}
-
-/// Key of one membership row:
-/// `SYS_META_ROLE(tenant, 'm', member_role_id, grant_role_id)`.
-pub fn role_member_key(tenant_id: u64, member_role_id: u64, grant_role_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN * 3 + 1);
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_MEMBER_TAG);
-  push_u64(&mut out, member_role_id);
-  push_u64(&mut out, grant_role_id);
-  out
-}
-
-/// Prefix covering every role membership row of one tenant.
-pub fn role_member_tenant_prefix(tenant_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_META_ROLE, ID_LEN + 1);
-  push_u64(&mut out, tenant_id);
-  out.push(ROLE_MEMBER_TAG);
-  out
-}
-
-/// Parses a `SYS_META_ROLE` membership key into `(tenant_id, member_role_id, grant_role_id)`.
-pub fn parse_role_member_key(key: &[u8]) -> Option<(u64, u64, u64)> {
-  let raw = strip_table_prefix(key, SYS_META_ROLE)?;
-  if raw.len() != 3 * ID_LEN + 1 || raw.get(ID_LEN) != Some(&ROLE_MEMBER_TAG) {
-    return None;
-  }
-  Some((
-    read_u64(raw.get(..ID_LEN)?)?,
-    read_u64(raw.get(ID_LEN + 1..2 * ID_LEN + 1)?)?,
-    read_u64(raw.get(2 * ID_LEN + 1..3 * ID_LEN + 1)?)?,
-  ))
-}
-
-/// Parses a `SYS_META_ROLE` primary key into `(tenant_id, role_id)`.
-pub fn parse_role_key(key: &[u8]) -> Option<(u64, u64)> {
-  let raw = strip_table_prefix(key, SYS_META_ROLE)?;
-  if raw.len() != 2 * ID_LEN + 1 || raw.get(ID_LEN) != Some(&ROLE_ROW_TAG) {
-    return None;
-  }
-  Some((
-    read_u64(raw.get(..ID_LEN)?)?,
-    read_u64(raw.get(ID_LEN + 1..2 * ID_LEN + 1)?)?,
-  ))
-}
-
-/// Parses a `SYS_META_ROLE` name index key into `(tenant_id, name)`.
-pub fn parse_role_name_key(key: &[u8]) -> Option<(u64, &str)> {
-  let raw = strip_table_prefix(key, SYS_META_ROLE)?;
-  let tenant = read_u64(raw.get(..8)?)?;
-  let rest = raw.get(8..)?;
-  let name = rest.strip_prefix(&[ROLE_NAME_TAG])?;
-  from_utf8(name).ok().map(|name| (tenant, name))
 }
 
 /// Key of one schema row: `SYS_META_SCHEMA(tenant, db, schema)`.

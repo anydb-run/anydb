@@ -51,7 +51,14 @@ impl SessionIdentityTable {
     if let Some(existing) = self.find(key, identity) {
       return Rc::clone(existing);
     }
-    self.intern(identity.clone())
+    let shared = Rc::new(identity.clone());
+    self
+      .bucket_li
+      .entry(key)
+      .or_default()
+      .push(Rc::clone(&shared));
+    self.live += 1;
+    shared
   }
 
   /// Number of live interned identities.

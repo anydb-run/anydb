@@ -172,7 +172,12 @@ impl EngineCtx {
         let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
       }
       InvalidationKey::Tenant { tenant_id } => {
-        self.apply_catalog(CatalogInvalidation::All { new_epoch: 0 });
+        // A tenant-plane change only affects that tenant's cache entries. A
+        // full `CatalogInvalidation::All` would throw away every sibling
+        // tenant's hot tables and plans.
+        self.schema_fence_lease.borrow_mut().clear();
+        let _ = self.catalog.cache().remove_tenant(tenant_id.get());
+        let _ = self.advance_catalog_epoch(0);
         self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
         let _ = self.invalidate_auto_id_tenant(tenant_id.get());
         let _ = self.tier2.invalidate_partition_tenant(tenant_id);

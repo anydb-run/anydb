@@ -8,15 +8,18 @@
 //! [`EngineCtx::flush_cancel_signal_li`] persists staged backend signals to
 //! `SYS_CANCEL_SIGNAL`.
 
+mod cancel;
+
 use core::{mem::take, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms,
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{
-  CancelAuth, CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_NOTIFY_LOG,
-  SYS_REPL_SLOT, table_boundary, table_prefix_with,
+  CancelAuth, CancelReason, CancelSignal, NodeLease, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
+  cancel_signal_prefix, table_boundary, table_prefix_with,
 };
 use anydb_cdc::{
   CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
@@ -30,10 +33,11 @@ use anydb_pg_server::{
   notify::{decode_notification_tag, parse_notify_log_key},
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
+pub use cancel::EmbedCancelListener;
 use hio_sync::AbortSource;
 
 use crate::{
-  engine::EngineCtx,
+  engine::{CancelReg, EngineCtx},
   error::{Error, Result},
 };
 
@@ -276,8 +280,26 @@ impl EngineCtx {
     activity: SessionActivity,
     abort: Rc<AbortSource>,
   ) {
+    self.register_session_secret(pid, activity, abort, None);
+  }
+
+  /// Registers one local backend with the wire secret a remote cancel signal
+  /// must present.
+  pub(crate) fn register_session_secret(
+    &self,
+    pid: u32,
+    activity: SessionActivity,
+    abort: Rc<AbortSource>,
+    wire_secret: Option<Vec<u8>>,
+  ) {
     self.activity_map.borrow_mut().insert(pid, activity);
-    self.cancel_map.borrow_mut().insert(pid, abort);
+    self.cancel_map.borrow_mut().insert(
+      pid,
+      CancelReg {
+        source: abort,
+        wire_secret,
+      },
+    );
   }
 
   /// Removes one local backend from the activity view and cancel routing.
@@ -327,12 +349,17 @@ impl EngineCtx {
         reason_map.insert(local_pid, reason);
       }
       drop(reason_map);
-      for source in self.cancel_map.borrow().values() {
-        source.abort();
+      for reg in self.cancel_map.borrow().values() {
+        reg.source.abort();
       }
       return true;
     }
-    let Some(source) = self.cancel_map.borrow().get(&pid).cloned() else {
+    let Some(source) = self
+      .cancel_map
+      .borrow()
+      .get(&pid)
+      .map(|reg| Rc::clone(&reg.source))
+    else {
       return false;
     };
     self.cancel_reason_map.borrow_mut().insert(pid, reason);
@@ -544,113 +571,6 @@ impl NotifyListenerSpi for EmbedNotifyListener {
       );
     }
     Ok(())
-  }
-}
-
-/// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener {
-  engine: Rc<EngineCtx>,
-  /// Local backend pids aborted by the latest poll.
-  pid_li: Vec<u32>,
-  /// Cancel-hub core of the server that owns this listener.
-  ///
-  /// When set, a row is claimed only when its wire pid routes to this core, so
-  /// sibling listener cores never race over each other's cancel signals.
-  core_id: Option<usize>,
-}
-
-impl EmbedCancelListener {
-  /// Builds one listener over a core engine.
-  pub fn new(engine: Rc<EngineCtx>) -> Self {
-    Self {
-      engine,
-      pid_li: Vec::new(),
-      core_id: None,
-    }
-  }
-
-  /// Restricts this listener to the rows owned by one cancel-hub core.
-  #[must_use]
-  pub fn with_core(mut self, core_id: usize) -> Self {
-    self.core_id = Some(core_id);
-    self
-  }
-}
-
-impl CancelListenerSpi for EmbedCancelListener {
-  async fn poll(&mut self) -> ServerResult<()> {
-    let ts = self
-      .engine
-      .tso
-      .tso()
-      .await
-      .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
-    let now_ms = tso_physical_ms(ts);
-    let begin = table_prefix_with(SYS_CANCEL_SIGNAL, 0);
-    let end = table_boundary(SYS_CANCEL_SIGNAL.saturating_add(1));
-    let pair_li = self
-      .engine
-      .catalog
-      .backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_catalog".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await
-      .map_err(|_| AnydbPgServerError::State("cancel signal scan failed"))?;
-    let node_pid = u32::try_from(self.engine.node_pid()).unwrap_or(0);
-    let mut delete_li = Vec::new();
-    for (key, raw) in pair_li {
-      let Ok(signal) = CancelSignal::decode(&raw) else {
-        // A corrupt row can never become actionable, so it is reclaimed too.
-        delete_li.push(key);
-        continue;
-      };
-      if !signal.is_live(now_ms) {
-        delete_li.push(key);
-        continue;
-      }
-      // A node-wide broadcast belongs to every listener; a session signal is
-      // claimed only by the listener core that allocated its wire pid.
-      if signal.pid != node_pid
-        && let Some(core) = self.core_id
-        && !self.engine.owns_wire_pid(core, signal.pid)
-      {
-        continue;
-      }
-      let affected_li: Vec<u32> = if signal.pid == node_pid {
-        self.engine.cancel_map.borrow().keys().copied().collect()
-      } else {
-        vec![signal.pid]
-      };
-      let handled = self
-        .engine
-        .cancel_backend_with(i32::try_from(signal.pid).unwrap_or(0), signal.reason);
-      if handled {
-        self.pid_li.extend(affected_li);
-        delete_li.push(key);
-      }
-    }
-    if !delete_li.is_empty() {
-      let _ = self
-        .engine
-        .catalog
-        .delete_raw_li(&delete_li, TimeoutBudget::empty())
-        .await;
-    }
-    Ok(())
-  }
-
-  fn take_pid_li(&mut self) -> Vec<u32> {
-    take(&mut self.pid_li)
   }
 }
 

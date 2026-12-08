@@ -1,6 +1,8 @@
 //! PostgreSQL 19 system function evaluation.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{
+  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling,
+};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -574,7 +576,7 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
 #[test]
 fn pg_get_userbyid_resolves_catalog_roles() {
   let (source, ctx) = setup();
-  let source = source.with_role_li(vec![anydb_catalog::RoleMeta {
+  let source = source.with_role_li(vec![anydb_tenant::TenantRole {
     role_id: RoleId::new(10),
     tenant_id: TenantId::new(1),
     pg_oid: 1_010,
@@ -588,7 +590,8 @@ fn pg_get_userbyid_resolves_catalog_roles() {
     can_replicate: false,
     conn_limit: -1,
     valid_until_us: None,
-    scram_verifier: None,
+    engine: EngineKind::Pg,
+    credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }]);
   let mut eval = SysFuncEval::new(&ctx, &source);

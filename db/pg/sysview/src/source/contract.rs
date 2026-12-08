@@ -89,15 +89,15 @@ pub trait MetaSource {
   ///
   /// Sources without role metadata return `None`; the scanner then falls back
   /// to synthesizing the session's own role row.
-  fn role_at(&self, _tenant: TenantId, _index: usize) -> Option<RoleMeta> {
+  fn role_at(&self, _tenant: TenantId, _index: usize) -> Option<TenantRole> {
     None
   }
   /// Role by PostgreSQL OID inside one tenant.
-  fn role_by_oid(&self, _tenant: TenantId, _oid: u32) -> Option<RoleMeta> {
+  fn role_by_oid(&self, _tenant: TenantId, _oid: u32) -> Option<TenantRole> {
     None
   }
   /// Role by catalog role identifier.
-  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<RoleMeta> {
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<TenantRole> {
     let mut index = 0;
     while let Some(role) = self.role_at(tenant, index) {
       if role.role_id == role_id {

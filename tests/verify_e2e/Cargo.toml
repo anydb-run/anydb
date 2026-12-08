@@ -34,6 +34,7 @@ anydb_net.workspace = true
 [dev-dependencies]
 anydb_autoid.workspace = true
 anydb_catalog.workspace = true
+anydb_tenant.workspace = true
 anydb_kv.workspace = true
 anydb_pg_repl.workspace = true
 anydb_plan.workspace = true

@@ -276,11 +276,11 @@ async fn cancel_before_stream_loop_finishes_the_stream_once() {
   let (hub, port_li) = CancelHub::new(1);
   let cancel = CancelCfg {
     hub,
-    port: port_li.into_iter().next().expect("one cancel port"),
+    port: port_li.into_iter().next(),
     core: 0,
   };
   let config = cfg(true);
-  let listener = bind(&config, Some(cancel.clone())).expect("bind");
+  let listener = bind(&config, Some(&cancel)).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
   let server_stop = stop.clone();

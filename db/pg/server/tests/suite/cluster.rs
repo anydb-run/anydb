@@ -174,10 +174,10 @@ fn cancel_listener(config: &ServerCfg) -> (CancelCfg, Listener) {
   let (hub, port_li) = CancelHub::new(1);
   let cancel = CancelCfg {
     hub,
-    port: port_li.into_iter().next().expect("one cancel port"),
+    port: port_li.into_iter().next(),
     core: 0,
   };
-  let listener = bind(config, Some(cancel.clone())).expect("bind");
+  let listener = bind(config, Some(&cancel)).expect("bind");
   (cancel, listener)
 }
 

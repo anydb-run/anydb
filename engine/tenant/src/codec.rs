@@ -175,9 +175,16 @@ pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
   w.u64(role.tenant_id.get());
   w.u64(role.role_id.get());
   w.u8(role.engine as u8);
+  w.u32(role.pg_oid);
   write_text(&mut w, role.name.as_str())?;
   w.u8(role.scope.to_u8());
+  w.u8(u8::from(role.allowed_db_id.is_some()));
+  if let Some(db_id) = role.allowed_db_id {
+    w.u64(db_id.get());
+  }
   w.u8(u8::from(role.can_login));
+  w.u8(u8::from(role.can_create_db));
+  w.u8(u8::from(role.can_create_role));
   w.u8(u8::from(role.bypass_rls));
   w.u8(u8::from(role.can_replicate));
   w.i32(role.conn_limit);
@@ -193,13 +200,28 @@ pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
   if read_u8(&mut r)? != FORMAT {
     return Err(Error::CorruptValue);
   }
+  let tenant_id = TenantId::new(read_u64(&mut r)?);
+  let role_id = RoleId::new(read_u64(&mut r)?);
+  let engine = EngineKind::from_tag(read_u8(&mut r)?).ok_or(Error::CorruptValue)?;
+  let pg_oid = read_u32(&mut r)?;
+  let name = read_text(&mut r)?;
+  let scope = RoleScope::from_u8(read_u8(&mut r)?).ok_or(Error::CorruptValue)?;
+  let allowed_db_id = match read_u8(&mut r)? {
+    0 => None,
+    1 => Some(DatabaseId::new(read_u64(&mut r)?)),
+    _ => return Err(Error::CorruptValue),
+  };
   let role = TenantRole {
-    tenant_id: TenantId::new(read_u64(&mut r)?),
-    role_id: RoleId::new(read_u64(&mut r)?),
-    engine: EngineKind::from_tag(read_u8(&mut r)?).ok_or(Error::CorruptValue)?,
-    name: read_text(&mut r)?,
-    scope: RoleScope::from_u8(read_u8(&mut r)?).ok_or(Error::CorruptValue)?,
+    tenant_id,
+    role_id,
+    engine,
+    pg_oid,
+    name,
+    scope,
+    allowed_db_id,
     can_login: read_bool(&mut r)?,
+    can_create_db: read_bool(&mut r)?,
+    can_create_role: read_bool(&mut r)?,
     bypass_rls: read_bool(&mut r)?,
     can_replicate: read_bool(&mut r)?,
     conn_limit: read_i32(&mut r)?,
@@ -210,6 +232,30 @@ pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
   validate_role(&role)?;
   expect_end(&r)?;
   Ok(role)
+}
+
+/// Encodes the three `pg_auth_members` flags.
+#[inline]
+pub(crate) fn encode_role_member_flags(
+  admin_option: bool,
+  inherit_option: bool,
+  set_option: bool,
+) -> [u8; 3] {
+  [
+    u8::from(admin_option),
+    u8::from(inherit_option),
+    u8::from(set_option),
+  ]
+}
+
+/// Decodes the three `pg_auth_members` flags.
+pub(crate) fn decode_role_member_flags(raw: &[u8]) -> Result<(bool, bool, bool)> {
+  match raw {
+    [admin_option, inherit_option, set_option] => {
+      Ok((*admin_option != 0, *inherit_option != 0, *set_option != 0))
+    }
+    _ => Err(Error::CorruptValue),
+  }
 }
 
 /// Encodes one ACL row, including its protocol verifier.

@@ -8,8 +8,8 @@
 use core::fmt;
 
 use anydb_base::{
-  AuthCredential, EffectiveTimeout, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope, TenantId,
-  TimeoutCeiling, TimeoutCfg, Tso, resolve_conn_limit,
+  AuthCredential, DatabaseId, EffectiveTimeout, EngineKind, LeaseOwnerId, NodeId, RoleId,
+  RoleScope, TenantId, TimeoutCeiling, TimeoutCfg, Tso, resolve_conn_limit,
 };
 use hipstr::LocalHipStr;
 
@@ -222,14 +222,22 @@ pub struct TenantRole {
   pub role_id: RoleId,
   /// Protocol engine this credential verifies.
   pub engine: EngineKind,
+  /// PostgreSQL OID exposed on the wire.
+  pub pg_oid: u32,
   /// Role name inside the tenant namespace.
   pub name: LocalHipStr<'static>,
   /// Protocol verifier persisted in `<prefix>_sys`.
   pub credential: AuthCredential,
   /// Administrative breadth of the role.
   pub scope: RoleScope,
+  /// Database the role is confined to, if any.
+  pub allowed_db_id: Option<DatabaseId>,
   /// Whether the role may log in.
   pub can_login: bool,
+  /// `rolcreatedb` equivalent.
+  pub can_create_db: bool,
+  /// `rolcreaterole` equivalent.
+  pub can_create_role: bool,
   /// `rolbypassrls` equivalent.
   pub bypass_rls: bool,
   /// `rolreplication` equivalent.
@@ -250,11 +258,15 @@ impl fmt::Debug for TenantRole {
       .field("tenant_id", &self.tenant_id)
       .field("role_id", &self.role_id)
       .field("engine", &self.engine)
+      .field("pg_oid", &self.pg_oid)
       .field("name", &self.name)
       .field("credential_kind", &self.credential.kind())
       .field("credential_len", &self.credential.byte_len())
       .field("scope", &self.scope)
+      .field("allowed_db_id", &self.allowed_db_id)
       .field("can_login", &self.can_login)
+      .field("can_create_db", &self.can_create_db)
+      .field("can_create_role", &self.can_create_role)
       .field("bypass_rls", &self.bypass_rls)
       .field("can_replicate", &self.can_replicate)
       .field("conn_limit", &self.conn_limit)
@@ -273,6 +285,65 @@ impl TenantRole {
   /// Decodes the role row.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_role(raw)
+  }
+
+  /// Borrows the SCRAM-SHA-256 verifier, if one is configured.
+  #[inline]
+  pub fn scram_verifier(&self) -> Option<&[u8]> {
+    self.credential.scram_bytes()
+  }
+
+  /// Replaces the SCRAM-SHA-256 verifier; `None` disables password login.
+  #[inline]
+  pub fn set_scram_verifier(&mut self, raw: Option<Vec<u8>>) {
+    self.credential = raw.map_or(AuthCredential::None, AuthCredential::ScramSha256);
+  }
+}
+
+/// One `pg_auth_members` edge: `role_id` is granted to `member_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleMember {
+  /// Tenant owning the role namespace.
+  pub tenant_id: TenantId,
+  /// Protocol engine whose role namespace owns both roles.
+  pub engine: EngineKind,
+  /// Role being granted.
+  pub role_id: RoleId,
+  /// Role receiving the grant.
+  pub member_id: RoleId,
+  /// `admin_option`.
+  pub admin_option: bool,
+  /// `inherit_option`, added in PostgreSQL 16.
+  pub inherit_option: bool,
+  /// `set_option`, added in PostgreSQL 16.
+  pub set_option: bool,
+}
+
+impl RoleMember {
+  /// Encodes the three membership flags.
+  #[inline]
+  pub fn encode_flags(&self) -> [u8; 3] {
+    codec::encode_role_member_flags(self.admin_option, self.inherit_option, self.set_option)
+  }
+
+  /// Decodes one membership edge from its key identity and flag value.
+  pub fn decode_flags(
+    tenant_id: TenantId,
+    engine: EngineKind,
+    role_id: RoleId,
+    member_id: RoleId,
+    raw: &[u8],
+  ) -> Result<Self> {
+    let (admin_option, inherit_option, set_option) = codec::decode_role_member_flags(raw)?;
+    Ok(Self {
+      tenant_id,
+      engine,
+      role_id,
+      member_id,
+      admin_option,
+      inherit_option,
+      set_option,
+    })
   }
 }
 

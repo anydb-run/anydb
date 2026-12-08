@@ -15,7 +15,11 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg, sched::BACKGROUND_GROUP};
 use anydb_kv_proto::{cdcpb, kvrpcpb, metapb, path};
-use hio::{JoinHandle, sync::Notify, try_spawn_local_in};
+use hio::{
+  JoinHandle,
+  sync::mpsc::{self, Receiver, Sender},
+  try_spawn_local_in,
+};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{CdcPollReq, CdcPollResp, CdcSource};
@@ -34,6 +38,41 @@ const EVENT_QUEUE_CAP: usize = 1024;
 
 /// Number of regions requested per PD range scan.
 const REGION_SCAN_LIMIT: i32 = 128;
+
+/// Owns the event receiver while a poll waits and returns it on drop.
+///
+/// Taking the receiver out of its cell keeps `poll_commit` free of a `RefCell`
+/// borrow across an await, and the destructor restores it even when the poll
+/// future is cancelled, so a cancelled poll never closes the event channel.
+struct RxGuard<'a> {
+  slot: &'a RefCell<Option<Receiver<StoreMsg>>>,
+  rx: Option<Receiver<StoreMsg>>,
+}
+
+impl<'a> RxGuard<'a> {
+  fn take(slot: &'a RefCell<Option<Receiver<StoreMsg>>>) -> Self {
+    Self {
+      slot,
+      rx: slot.borrow_mut().take(),
+    }
+  }
+
+  async fn recv(&mut self) -> Option<StoreMsg> {
+    self.rx.as_mut()?.recv().await
+  }
+
+  fn try_recv(&mut self) -> Option<StoreMsg> {
+    self.rx.as_mut()?.try_recv().ok()
+  }
+}
+
+impl Drop for RxGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(rx) = self.rx.take() {
+      *self.slot.borrow_mut() = Some(rx);
+    }
+  }
+}
 
 /// One frame handed from a store read pump to the next poll.
 enum StoreMsg {
@@ -117,13 +156,19 @@ pub struct GrpcCdcSource {
   /// Whether every discovered region was registered at least once.
   registry_ready: Cell<bool>,
   request_id: Cell<u64>,
-  /// Frames decoded by the store read pumps, shared with every pump.
-  event_queue: Rc<RefCell<VecDeque<StoreMsg>>>,
-  /// Wakes the poller when a pump pushes a new frame.
-  event_notify: Rc<Notify>,
-  /// Wakes a pump once the poller made room in `event_queue`.
-  event_space: Rc<Notify>,
-  /// Frames moved out of `event_queue` but not yet projected.
+  /// Frames decoded by the store read pumps.
+  ///
+  /// The bounded channel applies backpressure to a pump whose store outruns
+  /// the poller and wakes the poller in the same operation, so the pump never
+  /// needs its own wake-up pair.
+  event_tx: Sender<StoreMsg>,
+  /// Consumer side of `event_tx`.
+  ///
+  /// The receiver is taken out while a poll waits, so no `RefCell` borrow is
+  /// held across an await and cancellation returns it through the guard's
+  /// destructor.
+  event_rx: RefCell<Option<Receiver<StoreMsg>>>,
+  /// Frames received but not yet projected.
   pending_li: RefCell<VecDeque<StoreMsg>>,
   /// Decoded rows retained until a poll returns them to the caller.
   event_row_buf_li: RefCell<Vec<cdcpb::EventRow>>,
@@ -138,6 +183,7 @@ pub struct GrpcCdcSource {
 impl GrpcCdcSource {
   /// Wraps one TiKV channel.
   pub fn new(channel: Rc<GrpcChannel>, cluster_id: u64) -> Self {
+    let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAP);
     Self {
       channel,
       cluster_id,
@@ -146,9 +192,8 @@ impl GrpcCdcSource {
       region_map: RefCell::new(HashMap::new()),
       registry_ready: Cell::new(false),
       request_id: Cell::new(1),
-      event_queue: Rc::new(RefCell::new(VecDeque::new())),
-      event_notify: Rc::new(Notify::new()),
-      event_space: Rc::new(Notify::new()),
+      event_tx,
+      event_rx: RefCell::new(Some(event_rx)),
       pending_li: RefCell::new(VecDeque::new()),
       event_row_buf_li: RefCell::new(Vec::new()),
       region_resolved_buf_li: RefCell::new(Vec::new()),
@@ -284,11 +329,9 @@ impl GrpcCdcSource {
     gen_id: u64,
     receiver: GrpcReceiver,
   ) -> KvResult<JoinHandle<()>> {
-    let queue = Rc::clone(&self.event_queue);
-    let notify = Rc::clone(&self.event_notify);
-    let space = Rc::clone(&self.event_space);
+    let tx = self.event_tx.clone();
     try_spawn_local_in(BACKGROUND_GROUP, async move {
-      pump_store(store_id, gen_id, receiver, queue, notify, space).await;
+      pump_store(store_id, gen_id, receiver, tx).await;
     })
     .map_err(|_| KvError::Cdc("cdc read pump scheduler is unavailable"))
   }
@@ -559,23 +602,19 @@ impl CdcSource for GrpcCdcSource {
       self.register_all(&req).await?;
       self.registry_ready.set(true);
     }
-    // Move every buffered frame into the struct-owned queue, then wait for the
-    // first wake-up. The queue never lives behind the receiver, so cancelling
-    // this await can neither drop a stream nor a frame already decoded.
-    loop {
-      {
-        let mut queue = self.event_queue.borrow_mut();
-        let mut pending = self.pending_li.borrow_mut();
-        while let Some(msg) = queue.pop_front() {
-          pending.push_back(msg);
-        }
+    // Drain every frame the pumps already decoded, waiting for one when the
+    // buffer is empty. Frames move straight into the struct-owned queue, so
+    // cancelling this await can neither drop a stream nor a received frame.
+    if self.pending_li.borrow().is_empty() {
+      let mut rx = RxGuard::take(&self.event_rx);
+      if let Some(msg) = rx.recv().await {
+        self.pending_li.borrow_mut().push_back(msg);
       }
-      // A paused pump may resume now that its frames moved into the poller.
-      self.event_space.notify_waiter_li();
-      if !self.pending_li.borrow().is_empty() {
-        break;
+      // Drain every frame that arrived while the poller was busy without
+      // suspending again, so one poll projects a whole burst.
+      while let Some(msg) = rx.try_recv() {
+        self.pending_li.borrow_mut().push_back(msg);
       }
-      self.event_notify.notified().await;
     }
     // Frames stay in `pending_li` until they are projected, and every decoded
     // row or watermark lives on `self`, so a cancelled recovery keeps both.
@@ -625,27 +664,18 @@ impl CdcSource for GrpcCdcSource {
 }
 
 /// Decodes one store stream until it ends, then reports the closed store.
-async fn pump_store(
-  store_id: u64,
-  gen_id: u64,
-  mut receiver: GrpcReceiver,
-  queue: Rc<RefCell<VecDeque<StoreMsg>>>,
-  notify: Rc<Notify>,
-  space: Rc<Notify>,
-) {
+async fn pump_store(store_id: u64, gen_id: u64, mut receiver: GrpcReceiver, tx: Sender<StoreMsg>) {
   loop {
     let msg = match receiver.recv_msg::<cdcpb::ChangeDataEvent>().await {
       Ok(event) => StoreMsg::Event(event),
       Err(_) => StoreMsg::Closed { store_id, gen_id },
     };
-    // The capacity check and the registration below run in one poll, so the
-    // poller cannot free a slot unnoticed between them.
-    while queue.borrow().len() >= EVENT_QUEUE_CAP {
-      space.notified().await;
-    }
     let closed = matches!(msg, StoreMsg::Closed { .. });
-    queue.borrow_mut().push_back(msg);
-    notify.notify_one();
+    // A full queue parks the pump in FIFO order; the receiver closed when the
+    // source is gone, which ends the pump instead of leaving it blocked.
+    if tx.send(msg).await.is_err() {
+      return;
+    }
     if closed {
       return;
     }

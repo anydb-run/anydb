@@ -47,7 +47,7 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), budget)
+      .register_database(TenantId::new(1), &database(), None, budget)
       .await?;
     let mut schema = view(3, "public");
     schema.object_id = 3;
@@ -153,7 +153,7 @@ fn object_write_needs_parent_database_and_schema() -> TestResult {
     ));
 
     catalog
-      .register_database(TenantId::new(1), &database(), budget)
+      .register_database(TenantId::new(1), &database(), None, budget)
       .await?;
     // The database exists now, but the parent schema row was never created.
     assert!(matches!(
@@ -197,7 +197,7 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), budget)
+      .register_database(TenantId::new(1), &database(), None, budget)
       .await?;
     let mut schema = view(3, "public");
     schema.object_id = 3;

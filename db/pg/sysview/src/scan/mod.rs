@@ -19,12 +19,12 @@ use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
 };
 use anydb_catalog::{
-  ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, RoleMeta, TableMeta,
-  oid_key,
+  ConstraintKind, ConstraintMeta, EnumTypeMeta, GeneratedKind, IndexMeta, TableMeta, oid_key,
 };
 use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::PolicyCommand;
+use anydb_tenant::TenantRole;
 use hio::sync::Notify;
 use ihash::{HashMap, HashSet};
 

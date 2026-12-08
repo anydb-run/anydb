@@ -6,9 +6,10 @@ use std::time::Instant;
 use anydb_base::{
   DatabaseId, EffectiveTimeout, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
-use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::DatabaseMeta;
 use anydb_sql_dialect::{SqlDialect, TxnDdlMode};
 use anydb_store::{SqlTxn, TxnDdlPolicy};
+use anydb_tenant::{TenantMeta, TenantRole};
 
 use crate::error::{Error, Result};
 
@@ -66,7 +67,7 @@ pub fn apply_database_timeout(
 
 /// Applies one validated role timeout.
 pub fn apply_role_timeout(
-  role: &mut RoleMeta,
+  role: &mut TenantRole,
   kind: TimeoutKind,
   requested_ms: u64,
   tenant: &TenantMeta,
@@ -98,7 +99,7 @@ fn set_ceiling(ceiling: &mut TimeoutCeiling, kind: TimeoutKind, value: u64) {
 pub fn resolve_budget(
   tenant: &TenantMeta,
   database: &DatabaseMeta,
-  role: &RoleMeta,
+  role: &TenantRole,
   session: TimeoutCfg,
   now: Instant,
 ) -> TimeoutBudget {

@@ -525,15 +525,12 @@ impl EmbedSqlSession {
         timeout_ceiling: self.auth.db_ceiling,
         max_conn: 0,
       });
-    let role_li = self
-      .engine
-      .catalog
+    let tenant_store = self.engine.tenant_store();
+    let role_li = tenant_store
       .list_role_li(tenant_id, budget)
       .await
       .map_err(store_diag)?;
-    let raw_member_li = self
-      .engine
-      .catalog
+    let raw_member_li = tenant_store
       .list_role_member_li(tenant_id, budget)
       .await
       .map_err(store_diag)?;
@@ -543,9 +540,9 @@ impl EmbedSqlSession {
     }
     let role_member_li = raw_member_li
       .into_iter()
-      .filter_map(|(member_id, grant_id, _)| {
-        let grant_name = role_name_by_id.get(&grant_id)?.clone();
-        let member_name = role_name_by_id.get(&member_id)?.clone();
+      .filter_map(|member| {
+        let grant_name = role_name_by_id.get(&member.role_id)?.clone();
+        let member_name = role_name_by_id.get(&member.member_id)?.clone();
         Some((grant_name, member_name))
       })
       .collect();

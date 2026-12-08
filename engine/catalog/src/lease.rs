@@ -1,5 +1,7 @@
 //! Coordination lease values.
 
+use core::{fmt, hint::black_box};
+
 use anydb_base::{LeaseOwnerId, NodeId};
 
 use crate::{
@@ -20,7 +22,10 @@ pub const SUB_LEASE_LEN: usize = 32;
 /// Longest wire secret accepted by one cancel signal.
 pub const MAX_CANCEL_SECRET_LEN: usize = 32;
 /// Encoded width of one cancel signal row.
-pub const CANCEL_SIGNAL_LEN: usize = 62;
+///
+/// Layout: owner (16), expiry (8), pid (4), reason (1), auth tag (1), secret
+/// length (1) and the fixed-width secret (32).
+pub const CANCEL_SIGNAL_LEN: usize = 63;
 
 /// Per-keyspace GC coordinator lease.
 ///
@@ -317,21 +322,46 @@ pub enum CancelAuth {
   #[default]
   Trusted,
   /// Emitted from an unauthenticated wire request with its session secret.
-  WireSecret([u8; MAX_CANCEL_SECRET_LEN]),
+  WireSecret(WireSecret),
+}
+
+/// One length-tagged wire cancel secret.
+///
+/// The explicit length removes the padding ambiguity of a raw byte array: a
+/// one-byte secret and a two-byte secret ending in `0x00` are now distinct.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WireSecret {
+  /// Number of valid bytes in `bytes`.
+  pub len: u8,
+  /// Zero-padded secret payload.
+  pub bytes: [u8; MAX_CANCEL_SECRET_LEN],
+}
+
+impl fmt::Debug for WireSecret {
+  #[inline]
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // The secret is a credential, so only its length is rendered.
+    f.debug_struct("WireSecret")
+      .field("len", &self.len)
+      .finish_non_exhaustive()
+  }
 }
 
 impl CancelAuth {
   /// Builds a wire secret from an arbitrary-length presented value.
   ///
-  /// A value longer than [`MAX_CANCEL_SECRET_LEN`] is rejected instead of being
-  /// truncated, so two different secrets can never compare equal after hashing.
+  /// Empty and over-long values are rejected instead of being silently
+  /// truncated, so two different secrets can never compare equal.
   pub fn wire_secret(raw: &[u8]) -> Option<Self> {
-    if raw.len() > MAX_CANCEL_SECRET_LEN {
+    if raw.is_empty() || raw.len() > MAX_CANCEL_SECRET_LEN {
       return None;
     }
-    let mut secret = [0_u8; MAX_CANCEL_SECRET_LEN];
-    secret[..raw.len()].copy_from_slice(raw);
-    Some(Self::WireSecret(secret))
+    let mut bytes = [0_u8; MAX_CANCEL_SECRET_LEN];
+    bytes[..raw.len()].copy_from_slice(raw);
+    Some(Self::WireSecret(WireSecret {
+      len: u8::try_from(raw.len()).ok()?,
+      bytes,
+    }))
   }
 
   /// Whether this signal is authenticated by a wire secret.
@@ -342,23 +372,19 @@ impl CancelAuth {
 
   /// Constant-time verification of a presented secret.
   ///
-  /// A trusted signal never verifies a wire attempt; a wire signal compares
-  /// the full padded secret with a branch-free accumulation so an attacker
-  /// cannot learn the matching prefix from timing.
+  /// A trusted signal never verifies a wire attempt. A wire signal compares the
+  /// declared length and every payload byte with a branch-free accumulation, so
+  /// an attacker cannot learn the matching prefix from timing.
   pub fn verify(&self, presented: &[u8]) -> bool {
     let Self::WireSecret(expected) = self else {
       return false;
     };
-    if presented.len() > MAX_CANCEL_SECRET_LEN {
-      return false;
+    let want_len = usize::from(expected.len);
+    let mut diff = u8::from(want_len != presented.len());
+    for (slot, want) in expected.bytes.iter().enumerate() {
+      let got = black_box(presented.get(slot).copied().unwrap_or(0));
+      diff |= got ^ black_box(*want);
     }
-    let mut diff = 0_u8;
-    for (slot, want) in expected.iter().enumerate() {
-      let got = presented.get(slot).copied().unwrap_or(0);
-      diff |= got ^ want;
-    }
-    // The stored secret is zero-padded, so a shorter presented value compares
-    // equal only when every omitted byte is zero; that is the same secret.
     diff == 0
   }
 }
@@ -390,7 +416,8 @@ impl CancelSignal {
       CancelAuth::Trusted => out[29] = 0,
       CancelAuth::WireSecret(secret) => {
         out[29] = 1;
-        out[30..].copy_from_slice(&secret);
+        out[30] = secret.len;
+        out[31..].copy_from_slice(&secret.bytes);
       }
     }
     out
@@ -404,9 +431,16 @@ impl CancelSignal {
     let auth = match *raw.get(29).ok_or(Error::CorruptValue)? {
       0 => CancelAuth::Trusted,
       1 => {
-        let mut secret = [0_u8; MAX_CANCEL_SECRET_LEN];
-        secret.copy_from_slice(raw.get(30..).ok_or(Error::CorruptValue)?);
-        CancelAuth::WireSecret(secret)
+        let len = usize::from(*raw.get(30).ok_or(Error::CorruptValue)?);
+        if !(1..=MAX_CANCEL_SECRET_LEN).contains(&len) {
+          return Err(Error::CorruptValue);
+        }
+        let mut bytes = [0_u8; MAX_CANCEL_SECRET_LEN];
+        bytes.copy_from_slice(raw.get(31..).ok_or(Error::CorruptValue)?);
+        CancelAuth::WireSecret(WireSecret {
+          len: u8::try_from(len).map_err(|_| Error::CorruptValue)?,
+          bytes,
+        })
       }
       _ => return Err(Error::CorruptValue),
     };

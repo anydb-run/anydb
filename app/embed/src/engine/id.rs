@@ -200,7 +200,7 @@ impl EngineCtx {
       .cancel_map
       .borrow()
       .get(&pid)
-      .map(|source| source.token())
+      .map(|reg| reg.source.token())
   }
 
   /// Builds the cluster advisory facade attached to one session's `SysContext`.

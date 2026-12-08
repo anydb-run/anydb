@@ -334,7 +334,7 @@ async fn seed_default_catalog(engine: &EngineCtx) -> Result<()> {
   engine
     .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
     .await?;
-  if role.scram_verifier.is_none() {
+  if role.scram_verifier().is_none() {
     let pass = env::var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
     let secret = ServerSecret::from_password(
       pass.as_bytes(),
@@ -342,7 +342,7 @@ async fn seed_default_catalog(engine: &EngineCtx) -> Result<()> {
       DEFAULT_PASSWORD_ITERATION,
     )
     .map_err(|err| Error::Session(err.to_string()))?;
-    role.scram_verifier = Some(secret.encode().into_bytes());
+    role.set_scram_verifier(Some(secret.encode().into_bytes()));
     engine.alter_role(&role).await?;
   }
   Ok(())

@@ -24,12 +24,12 @@ use anydb_autoid::{
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, RoleId,
   RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling, Tso, UsageSlice, now_ms,
+  TimeoutCeiling, UsageSlice, now_ms,
 };
 use anydb_catalog::{
   CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
-  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, SchemaFence,
-  TableExtList, TableMeta, TenantMeta,
+  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, SchemaFence, TableExtList,
+  TableMeta, TenantPolicy,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
@@ -53,8 +53,8 @@ use anydb_sysview::{
   ReplicationSlotMeta, SequenceRefillHook, SequenceState, SubscriptionMeta, TriggerMeta,
 };
 use anydb_tenant::{
-  EnabledEngineSet, EngineAllocation, TenantInvalidation, TenantMeta as SysTenantMeta, TenantRole,
-  TenantSnapshot, TiKvTenantStore,
+  EnabledEngineSet, EngineAllocation, RoleMember, TenantInvalidation, TenantMeta, TenantRole,
+  TiKvTenantStore,
 };
 use anydb_trigger::{Event, Level, Timing};
 use anydb_usage::{TiKvUsageStore, UsageSink};
@@ -66,8 +66,7 @@ use ihash::{HashMap, hash64};
 pub use invalidation::RuntimeInvalidation;
 pub use util::seed_id;
 pub(crate) use util::{
-  mock_backend, overload_match_score, resolve_mock_keyspace, seed_oid, snapshot_role,
-  unique_node_id,
+  mock_backend, overload_match_score, resolve_mock_keyspace, seed_oid, unique_node_id,
 };
 
 use crate::{
@@ -434,6 +433,14 @@ type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
 /// Verified schema-fence timestamps keyed by `(table_id, table_version)`.
 type SchemaFenceLease = HashMap<(u64, u64), Instant>;
+
+/// One local backend registered for cross-node cancellation.
+pub(crate) struct CancelReg {
+  /// Abort source observed by the owning session.
+  pub source: Rc<AbortSource>,
+  /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
+  pub wire_secret: Option<Vec<u8>>,
+}
 /// How long a verified descriptor version skips the commit-time fence check.
 #[doc(hidden)]
 pub const SCHEMA_FENCE_LEASE: Duration = Duration::from_millis(200);
@@ -519,8 +526,9 @@ pub struct EngineCtx {
   pub signal_li: Rc<RefCell<Vec<BackendSignal>>>,
   /// Local backend activity exposed by `pg_stat_activity`.
   pub activity_map: RefCell<HashMap<u32, SessionActivity>>,
-  /// Local backends that a cross-node cancel signal can abort.
-  pub(crate) cancel_map: RefCell<HashMap<u32, Rc<AbortSource>>>,
+  /// Local backends that a cross-node cancel signal can abort, together with
+  /// the wire cancel secret a remote node must present.
+  pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
   /// Reason of the latest cancel signal delivered to each local backend.
   pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
   /// Core count of the cancel hub that allocated this node's wire pids.

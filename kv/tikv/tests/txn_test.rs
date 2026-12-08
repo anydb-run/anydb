@@ -1,6 +1,6 @@
 //! Transaction commit shapes, reads, timeouts and mock client contracts.
 
-use std::{error, slice, time::Instant};
+use std::{error, rc::Rc, slice, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
@@ -216,7 +216,7 @@ fn mock_client_prewrite_then_commit_writes_prewritten_value() -> TestResult {
     ];
     client
       .prewrite(PrewriteReq {
-        mutation_li,
+        mutation_li: Rc::new(mutation_li),
         primary: kept.clone(),
         secondary_li: Vec::new(),
         start_ts,
@@ -299,10 +299,10 @@ fn mock_client_stale_read_falls_back_to_leader() -> TestResult {
 
 fn prewrite_req(key: &[u8], assertion: Option<Assertion>, start_ts: u64) -> PrewriteReq {
   PrewriteReq {
-    mutation_li: vec![match assertion {
+    mutation_li: Rc::new(vec![match assertion {
       Some(assertion) => MutationEntry::put(key, b"next").with_assertion(assertion),
       None => MutationEntry::put(key, b"next"),
-    }],
+    }]),
     primary: key.to_vec(),
     secondary_li: Vec::new(),
     start_ts,

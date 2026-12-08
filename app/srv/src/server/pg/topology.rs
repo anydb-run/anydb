@@ -26,7 +26,6 @@ use crate::{
 };
 
 /// Cancel port layout of one SQL worker core.
-#[derive(Clone)]
 pub(super) struct WorkerCancel {
   /// Plaintext listener inbox.
   pub(super) plain: Option<CancelCfg>,
@@ -48,12 +47,11 @@ pub(super) fn worker_server_cnt(pg_enabled: bool, tls_enabled: bool, uds_enabled
 }
 
 /// Cancel-inbox layout of the whole topology.
-#[derive(Clone)]
 pub(super) struct CancelPlan {
   /// Shared router installed on every PostgreSQL listener.
   pub(super) hub: CancelHub,
-  /// One inbox per listener instance.
-  pub(super) port_li: Vec<CancelPort>,
+  /// One inbox per listener instance, taken when its worker claims it.
+  pub(super) port_li: Vec<Option<CancelPort>>,
   /// Configured worker core count.
   pub(super) worker_cnt: usize,
   /// Whether PostgreSQL listeners are enabled.
@@ -66,7 +64,10 @@ pub(super) struct CancelPlan {
 
 impl CancelPlan {
   /// Assigns non-overlapping cancel inboxes to one worker's listeners.
-  pub(super) fn for_worker(&self, local: usize) -> WorkerCancel {
+  ///
+  /// The port of each listener is taken exactly once, so the unique receive
+  /// handle of an inbox can never be duplicated across worker cores.
+  pub(super) fn for_worker(&mut self, local: usize) -> WorkerCancel {
     if !self.pg_enabled {
       return WorkerCancel {
         plain: None,
@@ -75,36 +76,44 @@ impl CancelPlan {
         hub: None,
       };
     }
-    let plain = self.port_li.get(local).cloned().map(|port| CancelCfg {
-      hub: self.hub.clone(),
-      port,
+    let hub = self.hub.clone();
+    let plain = self.take_port(local).map(|port| CancelCfg {
+      hub: hub.clone(),
+      port: Some(port),
       core: local,
     });
-    let tls = self
-      .tls_enabled
-      .then(|| self.port_li.get(self.worker_cnt + local).cloned())
-      .flatten()
-      .map(|port| CancelCfg {
-        hub: self.hub.clone(),
-        port,
-        core: self.worker_cnt + local,
-      });
-    let uds_index = self.worker_cnt * (1 + usize::from(self.tls_enabled));
-    let uds = self
-      .uds_enabled
-      .then(|| self.port_li.get(uds_index).cloned())
-      .flatten()
-      .map(|port| CancelCfg {
-        hub: self.hub.clone(),
-        port,
+    let tls = if self.tls_enabled {
+      let tls_index = self.worker_cnt + local;
+      self.take_port(tls_index).map(|port| CancelCfg {
+        hub: hub.clone(),
+        port: Some(port),
+        core: tls_index,
+      })
+    } else {
+      None
+    };
+    // Only the first worker opens the local socket, so it owns its inbox.
+    let uds = if self.uds_enabled && local == 0 {
+      let uds_index = self.worker_cnt * (1 + usize::from(self.tls_enabled));
+      self.take_port(uds_index).map(|port| CancelCfg {
+        hub: hub.clone(),
+        port: Some(port),
         core: uds_index,
-      });
+      })
+    } else {
+      None
+    };
     WorkerCancel {
       plain,
       tls,
       uds,
-      hub: Some(self.hub.clone()),
+      hub: Some(hub),
     }
+  }
+
+  /// Takes one listener inbox out of the plan.
+  fn take_port(&mut self, idx: usize) -> Option<CancelPort> {
+    self.port_li.get_mut(idx).and_then(Option::take)
   }
 }
 
@@ -134,14 +143,26 @@ pub(crate) fn topology_until_with_plugin_set(
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
   let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
   let (hub, port_li) = CancelHub::new(server_cnt);
-  let plan = CancelPlan {
+  let mut plan = CancelPlan {
     hub,
-    port_li,
+    port_li: port_li.into_iter().map(Some).collect(),
     worker_cnt,
     pg_enabled,
     tls_enabled,
     uds_enabled,
   };
+  let cancel_core_cnt = plan.hub.core_cnt();
+  // Every worker claims its unique inboxes before the topology starts; the
+  // one-slot channel moves that ownership into the worker closure, so a
+  // receive handle is never cloned or shared across cores.
+  let mut cancel_send_li = Vec::with_capacity(worker_cnt);
+  let mut cancel_recv_li = Vec::with_capacity(worker_cnt);
+  for local in 0..worker_cnt {
+    let (tx, rx) = mpmc::bounded_async::<WorkerCancel>(1);
+    let _ = tx.try_send(plan.for_worker(local));
+    cancel_send_li.push(tx);
+    cancel_recv_li.push(rx);
+  }
   // One stop bus per worker: a failure on any core wakes every sibling without
   // registering a signal watch on each of them.
   let mut stop_tx_li = Vec::with_capacity(worker_cnt);
@@ -168,7 +189,7 @@ pub(crate) fn topology_until_with_plugin_set(
     Some(usage_sender),
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
-      let plan = plan.clone();
+      let cancel_recv_li = cancel_recv_li.clone();
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
@@ -219,13 +240,20 @@ pub(crate) fn topology_until_with_plugin_set(
           Some(local) => {
             async move {
               engine.set_invalidation_tx(src_tx);
-              let cancel = plan.for_worker(local);
+              let cancel = cancel_recv_li
+                .get(local)
+                .and_then(|rx| rx.try_recv().ok())
+                .ok_or_else(|| {
+                  Error::Server(String::from(
+                    "cancel inbox was not routed to this worker core",
+                  ))
+                })?;
               // One engine context per worker core, so every listener of this
               // core shares its cancel registry and its notification pipeline.
               let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
               // Let cluster listeners decode wire pids allocated by this
               // node's cancel hub.
-              engine.set_pid_route_core_cnt(plan.hub.core_cnt());
+              engine.set_pid_route_core_cnt(cancel_core_cnt);
               // Sibling cores share the node id but are distinct engines, so
               // the notice echo of one core is not suppressed on another.
               engine.set_core_id(local);

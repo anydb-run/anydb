@@ -284,111 +284,60 @@ impl EngineCtx {
     });
   }
 
-  /// Rewrites the `<prefix>_sys` snapshot of one tenant from the catalog.
+  /// Replaces one tenant primary row and its name index.
   ///
-  /// Returns the commit timestamp of the snapshot transaction so callers can
-  /// fence a later reload.
-  ///
-  /// # Errors
-  ///
-  /// Returns the catalog read or `<prefix>_sys` write failure.
-  pub async fn sync_tenant_snapshot(&self, tenant_id: TenantId) -> Result<Tso> {
-    let store = self.tenant_store();
-    let Some(tenant) = self
-      .catalog
-      .get_tenant(tenant_id, TimeoutBudget::empty())
-      .await?
-    else {
-      store
-        .delete_tenant(tenant_id, TimeoutBudget::empty())
-        .await?;
-      self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, Tso::ZERO));
-      return Ok(Tso::ZERO);
-    };
-    let role_li = self
-      .catalog
-      .list_role_li(tenant_id, TimeoutBudget::empty())
-      .await?;
-    let snapshot = TenantSnapshot {
-      meta: SysTenantMeta {
-        tenant_id,
-        name: tenant.name,
-        timeout_ceiling: tenant.timeout_ceiling,
-        max_conn: tenant.max_conn,
-        require_tls: tenant.require_tls,
-        enabled_engine_set: EnabledEngineSet::ALL,
-      },
-      commit_ts: Tso::ZERO,
-      allocation_li: vec![EngineAllocation::new(
-        tenant_id,
-        EngineKind::Pg,
-        self.keyspace.id().get(),
-        0,
-      )],
-      role_li: role_li.into_iter().map(snapshot_role).collect(),
-      acl_li: Vec::new(),
-      binding_li: Vec::new(),
-    };
-    let commit_ts = store
-      .put_snapshot(&snapshot, TimeoutBudget::empty())
-      .await?;
-    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
-    Ok(commit_ts)
-  }
-
-  /// Replaces one tenant row and rewrites its `<prefix>_sys` snapshot.
+  /// The write is incremental: child allocations, roles, ACLs and bindings are
+  /// never rewritten, so a tenant policy change cannot erase dynamic ACL state.
   ///
   /// # Errors
   ///
-  /// Returns the catalog write or snapshot failure.
+  /// Returns the `<prefix>_sys` write failure.
   pub async fn update_tenant(&self, meta: &TenantMeta) -> Result<()> {
-    self
-      .catalog
-      .register_tenant(meta, TimeoutBudget::empty())
-      .await?;
+    let store = self.tenant_store();
+    let commit_ts = store.upsert_tenant(meta, TimeoutBudget::empty()).await?;
+    self.ensure_pg_allocation(meta.tenant_id).await?;
     self
       .dir
       .borrow_mut()
       .insert_tenant(meta.name.as_str(), meta.tenant_id);
-    self.sync_tenant_snapshot(meta.tenant_id).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
 
-  /// Creates one role and rewrites its tenant `<prefix>_sys` snapshot.
+  /// Creates one role row and its name index without touching tenant children.
   ///
   /// # Errors
   ///
-  /// Returns the catalog write or snapshot failure.
-  pub async fn register_role(&self, meta: &RoleMeta) -> Result<()> {
-    self
-      .catalog
-      .create_role(meta, TimeoutBudget::empty())
-      .await?;
-    self.sync_tenant_snapshot(meta.tenant_id).await?;
+  /// Returns the `<prefix>_sys` write failure.
+  pub async fn register_role(&self, meta: &TenantRole) -> Result<()> {
+    let store = self.tenant_store();
+    let commit_ts = store.create_role(meta, TimeoutBudget::empty()).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
 
-  /// Replaces one role and rewrites its tenant `<prefix>_sys` snapshot.
+  /// Replaces one role row and moves its name index on rename.
   ///
   /// # Errors
   ///
-  /// Returns the catalog write or snapshot failure.
-  pub async fn alter_role(&self, meta: &RoleMeta) -> Result<()> {
+  /// Returns the `<prefix>_sys` write failure.
+  pub async fn alter_role(&self, meta: &TenantRole) -> Result<()> {
     self.alter_role_budget(meta, TimeoutBudget::empty()).await
   }
 
   /// Replaces one role under an explicit statement budget.
-  pub async fn alter_role_budget(&self, meta: &RoleMeta, budget: TimeoutBudget) -> Result<()> {
-    self.catalog.alter_role(meta, budget).await?;
-    self.sync_tenant_snapshot(meta.tenant_id).await?;
+  pub async fn alter_role_budget(&self, meta: &TenantRole, budget: TimeoutBudget) -> Result<()> {
+    let store = self.tenant_store();
+    let commit_ts = store.alter_role(meta, budget).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
 
-  /// Drops one role and rewrites its tenant `<prefix>_sys` snapshot.
+  /// Drops one role, its name index and every membership edge of its degree.
   ///
   /// # Errors
   ///
-  /// Returns the catalog write or snapshot failure.
+  /// Returns the `<prefix>_sys` write failure.
   pub async fn drop_role(&self, tenant_id: TenantId, role_id: RoleId) -> Result<()> {
     self
       .drop_role_budget(tenant_id, role_id, TimeoutBudget::empty())
@@ -402,8 +351,59 @@ impl EngineCtx {
     role_id: RoleId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.catalog.drop_role(tenant_id, role_id, budget).await?;
-    self.sync_tenant_snapshot(tenant_id).await?;
+    let store = self.tenant_store();
+    let commit_ts = store
+      .drop_role(tenant_id, EngineKind::Pg, role_id, budget)
+      .await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    Ok(())
+  }
+
+  /// Grants one role to a member and records both membership edges.
+  ///
+  /// # Errors
+  ///
+  /// Returns the `<prefix>_sys` write failure.
+  pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<()> {
+    let store = self.tenant_store();
+    let commit_ts = store.grant_role_member(member, budget).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(member.tenant_id, commit_ts));
+    Ok(())
+  }
+
+  /// Revokes one role membership edge.
+  ///
+  /// # Errors
+  ///
+  /// Returns the `<prefix>_sys` write failure.
+  pub async fn revoke_role_member(
+    &self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+    member_id: RoleId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let store = self.tenant_store();
+    let commit_ts = store
+      .revoke_role_member(tenant_id, EngineKind::Pg, role_id, member_id, budget)
+      .await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    Ok(())
+  }
+
+  /// Initializes the PostgreSQL allocation only when it is absent.
+  ///
+  /// Seeding and tenant updates must never overwrite an operator-assigned
+  /// keyspace or quota, and must never touch the ACL and binding tables.
+  async fn ensure_pg_allocation(&self, tenant_id: TenantId) -> Result<()> {
+    let allocation = EngineAllocation::new(tenant_id, EngineKind::Pg, self.keyspace.id().get(), 0);
+    let store = self.tenant_store();
+    if let Some(commit_ts) = store
+      .ensure_allocation(&allocation, TimeoutBudget::empty())
+      .await?
+    {
+      self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    }
     Ok(())
   }
 
@@ -429,14 +429,16 @@ impl EngineCtx {
     let meta = TenantMeta {
       tenant_id,
       name: LocalHipStr::from(name),
-      catalog_epoch: 1,
       timeout_ceiling: timeout,
       max_conn: 0,
       require_tls: false,
+      enabled_engine_set: EnabledEngineSet::ALL,
     };
-    self.catalog.register_tenant(&meta, budget).await?;
+    let store = self.tenant_store();
+    let commit_ts = store.upsert_tenant(&meta, budget).await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
-    self.sync_tenant_snapshot(tenant_id).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
+    self.ensure_pg_allocation(tenant_id).await?;
     Ok(meta)
   }
 
@@ -533,9 +535,14 @@ impl EngineCtx {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
+    let tenant = self
+      .tenant_store()
+      .get_tenant(tenant_id, budget)
+      .await?
+      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
     self
       .catalog
-      .register_database(tenant_id, &meta, budget)
+      .register_database(tenant_id, &meta, tenant, budget)
       .await?;
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
@@ -564,7 +571,7 @@ impl EngineCtx {
     name: &str,
     scope: RoleScope,
     scram_verifier: Option<Vec<u8>>,
-  ) -> Result<RoleMeta> {
+  ) -> Result<TenantRole> {
     self
       .create_role_budget(
         CreateRoleSpec {
@@ -584,7 +591,7 @@ impl EngineCtx {
     &self,
     spec: CreateRoleSpec<'_>,
     budget: TimeoutBudget,
-  ) -> Result<RoleMeta> {
+  ) -> Result<TenantRole> {
     let CreateRoleSpec {
       tenant_id,
       db_id,
@@ -594,11 +601,13 @@ impl EngineCtx {
     } = spec;
     let role_id = RoleId::new(seed_id(&format!("{}.role", tenant_id.get()), name));
     let superuser = matches!(scope, RoleScope::ClusterSuperuser);
-    let meta = RoleMeta {
-      role_id,
+    let meta = TenantRole {
       tenant_id,
+      role_id,
+      engine: EngineKind::Pg,
       pg_oid: seed_oid(name),
       name: LocalHipStr::from(name),
+      credential: scram_verifier.map_or(AuthCredential::None, AuthCredential::ScramSha256),
       scope,
       allowed_db_id: Some(db_id),
       can_login: true,
@@ -608,11 +617,11 @@ impl EngineCtx {
       can_replicate: true,
       conn_limit: -1,
       valid_until_us: None,
-      scram_verifier,
       timeout_ceiling: TimeoutCeiling::default(),
     };
-    self.catalog.create_role(&meta, budget).await?;
-    self.sync_tenant_snapshot(tenant_id).await?;
+    let store = self.tenant_store();
+    let commit_ts = store.create_role(&meta, budget).await?;
+    self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     Ok(meta)
   }
 
@@ -627,21 +636,23 @@ impl EngineCtx {
     db_name: &str,
     role_name: &str,
     timeout: TimeoutCeiling,
-  ) -> Result<(TenantMeta, DatabaseMeta, RoleMeta)> {
+  ) -> Result<(TenantMeta, DatabaseMeta, TenantRole)> {
     let candidate_tid = TenantId::new(seed_id("tenant", tenant_name));
-    let tenant = if let Some(existing) = self
-      .catalog
+    let store = self.tenant_store();
+    let existing_tenant = store
       .get_tenant(candidate_tid, TimeoutBudget::empty())
-      .await?
-    {
-      self
-        .dir
-        .borrow_mut()
-        .insert_tenant(existing.name.as_str(), existing.tenant_id);
-      existing
-    } else {
-      self.create_tenant(tenant_name, timeout).await?
+      .await?;
+    let tenant = match existing_tenant {
+      Some(existing) => {
+        self
+          .dir
+          .borrow_mut()
+          .insert_tenant(existing.name.as_str(), existing.tenant_id);
+        existing
+      }
+      None => self.create_tenant(tenant_name, timeout).await?,
     };
+    self.ensure_pg_allocation(tenant.tenant_id).await?;
     let role_id = RoleId::new(seed_id(
       &format!("{}.role", tenant.tenant_id.get()),
       role_name,
@@ -649,23 +660,27 @@ impl EngineCtx {
     let db = self
       .ensure_database(tenant.tenant_id, db_name, role_id)
       .await?;
-    let role = if let Some(existing) = self
-      .catalog
-      .get_role(tenant.tenant_id, role_id, TimeoutBudget::empty())
-      .await?
-    {
-      self.sync_tenant_snapshot(tenant.tenant_id).await?;
-      existing
-    } else {
-      self
-        .create_role(
-          tenant.tenant_id,
-          db.db_id,
-          role_name,
-          RoleScope::ClusterSuperuser,
-          None,
-        )
-        .await?
+    let existing_role = store
+      .get_role(
+        tenant.tenant_id,
+        EngineKind::Pg,
+        role_id,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    let role = match existing_role {
+      Some(existing) => existing,
+      None => {
+        self
+          .create_role(
+            tenant.tenant_id,
+            db.db_id,
+            role_name,
+            RoleScope::ClusterSuperuser,
+            None,
+          )
+          .await?
+      }
     };
     Ok((tenant, db, role))
   }

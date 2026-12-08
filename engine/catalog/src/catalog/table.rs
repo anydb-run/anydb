@@ -23,10 +23,9 @@ impl<B: KvClient> Catalog<B> {
       target.schema_id,
       target.table_id,
     );
-    let mutation_li = vec![
-      MutationEntry::lock(&db_key(target.tenant_id, target.db_id)),
-      MutationEntry::put(&key, &value),
-    ];
+    // A reverse-OID row is independent state: it never reads the database or
+    // schema row, so it must not serialize on the database parent key.
+    let mutation_li = vec![MutationEntry::put(&key, &value)];
     self.mutate(mutation_li, &key, budget).await.map(|_| ())
   }
 
@@ -258,7 +257,7 @@ impl<B: KvClient> Catalog<B> {
     validate_table(meta)?;
     let start_ts = self.backend.tso().await?;
     self
-      .require_database(meta.tenant_id, meta.db_id, start_ts, budget)
+      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
       .await?;
     let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
     let observed = self.cache.observed_epoch(key);
@@ -268,15 +267,16 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.table_id.get(),
     );
+    // Locking the parent schema row prevents a write-skew orphan: a concurrent
+    // `delete_database` that removes this schema now conflicts with the object
+    // write instead of observing a snapshot without this table.
+    let parent_schema = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
     let put_obj = MutationEntry::put(&obj, &meta.encode_with_ext(catalog_epoch, ext_li)?);
     let entry = match assertion {
       Some(assertion) => put_obj.with_assertion(assertion),
       None => put_obj,
     };
-    // Object creation never serializes on the database row; the parent-schema
-    // existence check keeps the object addressable and a concurrent
-    // `delete_database` first removes the schema this object points at.
-    let mut mutation_li = vec![entry];
+    let mut mutation_li = vec![MutationEntry::lock(&parent_schema), entry];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
         &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
@@ -409,25 +409,28 @@ impl<B: KvClient> Catalog<B> {
       Some(None) => return Ok(None),
       None => {}
     }
+    // Capture the name-hint generation before the scan. A committed DDL that
+    // clears the hints while this scan is in flight must not be hidden by a
+    // stale positive or negative entry written afterwards.
+    let generation = self.cache.name_generation();
     let begin = obj_schema_prefix(tenant_id.get(), db_id.get(), schema_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     for (_, raw) in pair_li {
       let meta = TableMeta::decode(&raw)?;
       if meta.name.as_str() == name {
-        self.cache.name_remember(
-          tenant_id.get(),
-          db_id.get(),
-          schema_id.get(),
-          name,
+        self.cache.name_remember_if_generation(
+          (tenant_id.get(), db_id.get(), schema_id.get(), name),
           meta.table_id,
+          generation,
         );
         return Ok(Some(meta));
       }
     }
-    self
-      .cache
-      .name_remember_absent(tenant_id.get(), db_id.get(), schema_id.get(), name);
+    self.cache.name_remember_absent_if_generation(
+      (tenant_id.get(), db_id.get(), schema_id.get(), name),
+      generation,
+    );
     Ok(None)
   }
 

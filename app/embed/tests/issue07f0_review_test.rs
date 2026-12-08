@@ -3,10 +3,10 @@
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::RoleMemberMeta;
+use anydb_base::{EngineKind, Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, borrowed_param_li, format_code_li};
+use anydb_tenant::RoleMember;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -204,12 +204,12 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
       )
       .await?;
     engine
-      .catalog
-      .grant_role(
-        tenant.tenant_id,
-        alice.role_id,
-        bob.role_id,
-        &RoleMemberMeta {
+      .grant_role_member(
+        &RoleMember {
+          tenant_id: tenant.tenant_id,
+          engine: EngineKind::Pg,
+          role_id: bob.role_id,
+          member_id: alice.role_id,
           admin_option: false,
           inherit_option: true,
           set_option: true,
@@ -347,8 +347,7 @@ fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
     flagged.can_create_db = true;
     flagged.can_create_role = true;
     engine
-      .catalog
-      .alter_role(&flagged, TimeoutBudget::empty())
+      .alter_role_budget(&flagged, TimeoutBudget::empty())
       .await?;
     let auth = auth_lookup(tenant, database, flagged).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);

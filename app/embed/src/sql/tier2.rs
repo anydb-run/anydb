@@ -1,5 +1,7 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
+use anydb_base::EngineKind;
+
 use super::{param::datum_from_text, prelude::*, *};
 
 impl EmbedSqlSession {
@@ -458,8 +460,8 @@ impl EmbedSqlSession {
     };
     let Some(role) = self
       .engine
-      .catalog
-      .get_role(self.auth.tenant_id, owner, budget)
+      .tenant_store()
+      .get_role(self.auth.tenant_id, EngineKind::Pg, owner, budget)
       .await
       .map_err(store_diag)?
     else {

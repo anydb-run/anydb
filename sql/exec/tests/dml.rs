@@ -8,8 +8,7 @@ use anydb_base::{
   TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity,
-  TableMeta, TenantMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec,
@@ -25,6 +24,7 @@ use anydb_plan::opt::AnalyzePlan;
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
+use anydb_tenant::TenantMeta;
 use hio::{MockRuntime, sync::Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;

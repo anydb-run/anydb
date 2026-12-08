@@ -313,84 +313,117 @@ pub enum KvBackend {
   Mock(MockTiKvClient),
 }
 
-/// Dispatches one async backend call through a boxed client future.
+/// Dispatches one backend call to the concrete client.
 ///
-/// The concrete real and mock client futures are large, deeply nested
-/// generators. Awaiting them unboxed would embed that union in every caller
-/// state machine and in every spawned task that touches the backend, so the
-/// transaction kernel, the SQL executor and the heartbeat task would each carry
-/// hundreds of kilobytes of stack. Boxing right here keeps every downstream
-/// future bounded without changing the client contract.
-macro_rules! dispatch_boxed {
-  ($backend:expr, |$client:ident| $call:expr) => {
-    match $backend {
-      KvBackend::TiKv($client) => Box::pin($call).await,
-      KvBackend::Mock($client) => Box::pin($call).await,
-    }
-  };
-}
-
+/// The enum is matched directly instead of routing every future through
+/// `Box::pin`: the transaction kernel already boxes the few deeply nested
+/// futures it awaits inline, so the uncontended RPC path pays no allocation.
 impl KvTxnRpc for KvBackend {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    dispatch_boxed!(self, |client| client.prewrite(req))
+    match self {
+      Self::TiKv(client) => client.prewrite(req).await,
+      Self::Mock(client) => client.prewrite(req).await,
+    }
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    dispatch_boxed!(self, |client| client.commit(req))
+    match self {
+      Self::TiKv(client) => client.commit(req).await,
+      Self::Mock(client) => client.commit(req).await,
+    }
   }
 
   async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.rollback(req))
+    match self {
+      Self::TiKv(client) => client.rollback(req).await,
+      Self::Mock(client) => client.rollback(req).await,
+    }
   }
 
   async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    dispatch_boxed!(self, |client| client.pessimistic_lock(req))
+    match self {
+      Self::TiKv(client) => client.pessimistic_lock(req).await,
+      Self::Mock(client) => client.pessimistic_lock(req).await,
+    }
   }
 
   async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.pessimistic_rollback(req))
+    match self {
+      Self::TiKv(client) => client.pessimistic_rollback(req).await,
+      Self::Mock(client) => client.pessimistic_rollback(req).await,
+    }
   }
 
   async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    dispatch_boxed!(self, |client| client.check_secondary_lock(req))
+    match self {
+      Self::TiKv(client) => client.check_secondary_lock(req).await,
+      Self::Mock(client) => client.check_secondary_lock(req).await,
+    }
   }
 
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    dispatch_boxed!(self, |client| client.check_txn_status(req))
+    match self {
+      Self::TiKv(client) => client.check_txn_status(req).await,
+      Self::Mock(client) => client.check_txn_status(req).await,
+    }
   }
 
   async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.resolve_lock(req))
+    match self {
+      Self::TiKv(client) => client.resolve_lock(req).await,
+      Self::Mock(client) => client.resolve_lock(req).await,
+    }
   }
 
   async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    dispatch_boxed!(self, |client| client.heartbeat(req))
+    match self {
+      Self::TiKv(client) => client.heartbeat(req).await,
+      Self::Mock(client) => client.heartbeat(req).await,
+    }
   }
 
   async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.flush(req))
+    match self {
+      Self::TiKv(client) => client.flush(req).await,
+      Self::Mock(client) => client.flush(req).await,
+    }
   }
 
   async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    dispatch_boxed!(self, |client| client.buffer_get(req))
+    match self {
+      Self::TiKv(client) => client.buffer_get(req).await,
+      Self::Mock(client) => client.buffer_get(req).await,
+    }
   }
 }
 
 impl KvClient for KvBackend {
   async fn tso(&self) -> KvResult<u64> {
-    dispatch_boxed!(self, |client| client.tso())
+    match self {
+      Self::TiKv(client) => client.tso().await,
+      Self::Mock(client) => client.tso().await,
+    }
   }
 
   async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    dispatch_boxed!(self, |client| client.get(req))
+    match self {
+      Self::TiKv(client) => client.get(req).await,
+      Self::Mock(client) => client.get(req).await,
+    }
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    dispatch_boxed!(self, |client| client.scan(req))
+    match self {
+      Self::TiKv(client) => client.scan(req).await,
+      Self::Mock(client) => client.scan(req).await,
+    }
   }
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    dispatch_boxed!(self, |client| client.scan_reverse(req))
+    match self {
+      Self::TiKv(client) => client.scan_reverse(req).await,
+      Self::Mock(client) => client.scan_reverse(req).await,
+    }
   }
 
   async fn get_store_safe_ts(
@@ -401,16 +434,32 @@ impl KvClient for KvBackend {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<u64> {
-    dispatch_boxed!(self, |client| client
-      .get_store_safe_ts(store_id, start, end, budget, now))
+    match self {
+      Self::TiKv(client) => {
+        client
+          .get_store_safe_ts(store_id, start, end, budget, now)
+          .await
+      }
+      Self::Mock(client) => {
+        client
+          .get_store_safe_ts(store_id, start, end, budget, now)
+          .await
+      }
+    }
   }
 
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    dispatch_boxed!(self, |client| client.coprocessor(req))
+    match self {
+      Self::TiKv(client) => client.coprocessor(req).await,
+      Self::Mock(client) => client.coprocessor(req).await,
+    }
   }
 
   async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.destroy_range(req))
+    match self {
+      Self::TiKv(client) => client.destroy_range(req).await,
+      Self::Mock(client) => client.destroy_range(req).await,
+    }
   }
 
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
@@ -449,11 +498,17 @@ impl KvClient for KvBackend {
   }
 
   async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.warm_prefix(start, end, max_region))
+    match self {
+      Self::TiKv(client) => client.warm_prefix(start, end, max_region).await,
+      Self::Mock(client) => client.warm_prefix(start, end, max_region).await,
+    }
   }
 
   async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    dispatch_boxed!(self, |client| client.warm_suffix(lower, upper, max_region))
+    match self {
+      Self::TiKv(client) => client.warm_suffix(lower, upper, max_region).await,
+      Self::Mock(client) => client.warm_suffix(lower, upper, max_region).await,
+    }
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
@@ -464,6 +519,9 @@ impl KvClient for KvBackend {
   }
 
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    dispatch_boxed!(self, |client| client.warm_region_cnt(key_li))
+    match self {
+      Self::TiKv(client) => client.warm_region_cnt(key_li).await,
+      Self::Mock(client) => client.warm_region_cnt(key_li).await,
+    }
   }
 }

@@ -163,10 +163,10 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   /// Stop latch.
   stop: Shutdown,
   /// Accepted connections and finished sessions waiting for the main loop.
-  events: Receiver<CoreEvent<H::Idle>>,
+  event_rx: Receiver<CoreEvent<H::Idle>>,
   /// Producer half kept open for the lifetime of the server, so an empty inbox
   /// never looks closed while accept and session tasks are still spawning.
-  events_tx: Sender<CoreEvent<H::Idle>>,
+  event_tx: Sender<CoreEvent<H::Idle>>,
   /// Reclaim-tick wake signal shared with the idle pool.
   wake: Receiver<()>,
   /// Abort broadcast every unauthenticated handshake observes at drain entry.
@@ -234,7 +234,7 @@ where
     stop: Shutdown,
   ) -> crate::Result<Self> {
     let stat = CoreStat::new();
-    let (events_tx, events) = mpsc::channel(EVENT_INBOX_CAP);
+    let (event_tx, event_rx) = mpsc::channel(EVENT_INBOX_CAP);
     let (wake_tx, wake) = mpsc::channel(1);
     let idle = IdleConnPool::new_with_wake(cfg.idle_sweep, cfg.idle_batch, wake_tx, stat.clone())?;
     Ok(Self {
@@ -246,8 +246,8 @@ where
       gate: Rc::new(Gate::new()),
       cancel: None,
       stop,
-      events,
-      events_tx,
+      event_rx,
+      event_tx,
       wake,
       handshake_abort: AbortSource::new(),
       shutdown_abort: AbortSource::new(),
@@ -295,7 +295,7 @@ where
     let Some(listener) = self.listener.take() else {
       return Err(Error::State("core server is already running"));
     };
-    let events_tx = self.events_tx.clone();
+    let event_tx = self.event_tx.clone();
     let handshake = Rc::clone(&self.handshake);
     let accept_stop = self.stop.clone();
     self.accept_task = Some(spawn_local(async move {
@@ -322,7 +322,7 @@ where
           Either::Right(Ok(raw)) => {
             let permit = HandshakePermit::new(Rc::clone(&handshake), permit);
             let event = CoreEvent::Incoming((raw, permit));
-            match select(accept_stop.wait(), events_tx.send(event)).await {
+            match select(accept_stop.wait(), event_tx.send(event)).await {
               Either::Left(()) => break,
               Either::Right(Ok(())) => {}
               // The driver dropped its receiver or stopped; both close the
@@ -348,8 +348,7 @@ where
 
     let mut idle_turn = 0_u32;
     loop {
-      self.reap_events().await;
-      self.publish_stat();
+      self.reap_event().await;
       if self.stop.hit() {
         break;
       }
@@ -366,7 +365,7 @@ where
       }
       let stop = self.stop.clone();
       if self.idle.is_empty() {
-        match select(stop.wait(), select(self.events.recv(), self.wake.recv())).await {
+        match select(stop.wait(), select(self.event_rx.recv(), self.wake.recv())).await {
           Either::Left(()) => break,
           Either::Right(Either::Left(Some(event))) => {
             self.handle_event(event).await;
@@ -386,7 +385,7 @@ where
         idle_turn = 0;
         match select(
           stop.wait(),
-          select(idle_fut, select(self.events.recv(), self.wake.recv())),
+          select(idle_fut, select(self.event_rx.recv(), self.wake.recv())),
         )
         .await
         {
@@ -402,7 +401,7 @@ where
       } else {
         match select(
           stop.wait(),
-          select(self.events.recv(), select(self.wake.recv(), idle_fut)),
+          select(self.event_rx.recv(), select(self.wake.recv(), idle_fut)),
         )
         .await
         {
@@ -484,9 +483,9 @@ where
   }
 
   /// Applies every accept or completion event already queued for this core.
-  async fn reap_events(&mut self) {
+  async fn reap_event(&mut self) {
     loop {
-      match self.events.try_recv() {
+      match self.event_rx.try_recv() {
         Ok(event) => self.handle_event(event).await,
         Err(TryRecvError::Empty) => break,
         // The server owns one sender, so this only happens while it is being

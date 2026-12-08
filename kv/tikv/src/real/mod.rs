@@ -8,8 +8,10 @@ mod copr;
 mod copr_retry;
 mod read;
 mod retry;
+mod retry_mode;
 mod route;
 mod store_batch;
+mod support;
 mod txn_rpc;
 mod write;
 
@@ -24,8 +26,10 @@ use anydb_base::{KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, RetryClass};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv_proto::{errorpb, kvrpcpb, metapb, path};
-use anydb_tuple::{decode_memcmp, encode_memcmp};
+use anydb_tuple::encode_memcmp;
+use hio::sync::AbortToken;
 use ihash::{HashMap, HashSet, HashSetExt};
+pub(super) use support::{FlightGuard, decode_region_bound, empty_copr_batch, merge_copr_batch};
 
 use self::{
   retry::verify_primary_with,
@@ -98,6 +102,8 @@ pub struct TiKvClient {
   keyspace: KeyspaceCodec,
   slot: Option<KeyspaceSlot>,
   usage: Rc<Cell<RpcUsage>>,
+  /// Cooperative cancellation raced against every retry sleep and RPC.
+  abort: Option<AbortToken>,
 }
 
 impl TiKvClient {
@@ -113,7 +119,24 @@ impl TiKvClient {
       keyspace,
       slot: None,
       usage: Rc::new(Cell::new(RpcUsage::default())),
+      abort: None,
     }
+  }
+
+  /// Attaches the cooperative cancellation observed by every retry loop.
+  ///
+  /// The token is raced against each retry sleep and each in-flight RPC, so a
+  /// cancelled statement stops burning its remaining budget.
+  #[must_use]
+  pub fn with_abort(mut self, abort: Option<AbortToken>) -> Self {
+    self.abort = abort;
+    self
+  }
+
+  /// Cancellation token attached to this handle, if any.
+  #[inline]
+  pub(super) fn abort(&self) -> Option<&AbortToken> {
+    self.abort.as_ref()
   }
 
   /// Binds this client to one logical keyspace slot.
@@ -467,8 +490,8 @@ impl TiKvClient {
       bucket_version: meta.bucket.as_ref().map_or(0, |bucket| bucket.version),
       disk_full_allowed: route.disk_full_allowed,
       is_retry_request: route.is_retry_request,
-      resolved_lock_li: &resolved_lock_li,
-      committed_lock_li: &committed_lock_li,
+      resolved_lock_li,
+      committed_lock_li,
       ..ContextCfg::default()
     })?;
     drop(cache);
@@ -715,70 +738,5 @@ impl KvClient for TiKvClient {
 
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     self.transport.window(store_id)
-  }
-}
-
-/// Completes a pending single-flight key if the leader future is cancelled.
-struct FlightGuard {
-  transport: TiKvTransport,
-  key: Vec<u8>,
-  armed: bool,
-}
-
-impl Drop for FlightGuard {
-  fn drop(&mut self) {
-    if self.armed {
-      self
-        .transport
-        .flight()
-        .complete(&self.key, Err("region refresh cancelled"));
-    }
-  }
-}
-
-/// Decodes one PD region bound, requiring a whole memcmp-encoded key.
-///
-/// An empty bound is the unbounded end of the last region. Anything else must
-/// be one complete memcmp group: a partial or plain key would silently shift
-/// the routing cache onto the wrong interval.
-fn decode_region_bound(raw: &[u8]) -> KvResult<Vec<u8>> {
-  if raw.is_empty() {
-    return Ok(Vec::new());
-  }
-  let (decoded, consumed) =
-    decode_memcmp(raw).map_err(|_| KvError::RegionError("malformed region bound key"))?;
-  if consumed != raw.len() {
-    return Err(KvError::RegionError("trailing bytes in region bound key"));
-  }
-  Ok(decoded)
-}
-
-/// Builds the empty accumulator of one coprocessor dispatch.
-fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
-  CoprBatch {
-    row_li: Vec::new(),
-    raw_li: Vec::new(),
-    region_cnt: req.task_li.len(),
-    is_cache_hit: false,
-    cache_last_version: 0,
-    paging_size: req.paging_size,
-    slow_score: 1,
-    rtt_us: 0,
-    usage: RpcUsage::default(),
-    next_range: None,
-  }
-}
-
-/// Merges one store result into the accumulator.
-fn merge_copr_batch(out: &mut CoprBatch, batch: CoprBatch) {
-  out.row_li.extend(batch.row_li);
-  out.raw_li.extend(batch.raw_li);
-  out.is_cache_hit |= batch.is_cache_hit;
-  out.cache_last_version = out.cache_last_version.max(batch.cache_last_version);
-  out.slow_score = out.slow_score.max(batch.slow_score);
-  out.rtt_us = out.rtt_us.max(batch.rtt_us);
-  out.usage.add(batch.usage);
-  if batch.next_range.is_some() {
-    out.next_range = batch.next_range;
   }
 }

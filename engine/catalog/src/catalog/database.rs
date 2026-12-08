@@ -6,18 +6,6 @@ use super::*;
 const DELETE_CHUNK: usize = 512;
 
 impl<B: KvClient> Catalog<B> {
-  /// Lists every tenant descriptor persisted in `SYS_META_DB`.
-  pub async fn list_tenant_li(&self, budget: TimeoutBudget) -> Result<Vec<TenantMeta>> {
-    let begin = tenant_prefix();
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
-    let mut tenant_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      tenant_li.push(TenantMeta::decode(&raw)?);
-    }
-    Ok(tenant_li)
-  }
-
   /// Lists every database descriptor belonging to `tenant_id`.
   pub async fn list_database_li(
     &self,
@@ -94,28 +82,23 @@ impl<B: KvClient> Catalog<B> {
     &self,
     tenant_id: TenantId,
     meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
     budget: TimeoutBudget,
   ) -> Result<()> {
     reject_reserved_db(meta.db_id)?;
-    let start_ts = self.backend.tso().await?;
-    let tenant_row_key = tenant_key(tenant_id.get());
-    let tenant = self
-      .get_at(&tenant_row_key, start_ts, budget)
-      .await?
-      .map(|raw| TenantMeta::decode(&raw))
-      .transpose()?;
-    let (tenant_ceiling, tenant_max_conn) = tenant_policy(tenant);
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy
+      .map_or((TimeoutCeiling::default(), 0), |policy| {
+        (policy.timeout_ceiling, policy.max_conn)
+      });
     check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
     check_conn_limit(meta.max_conn, tenant_max_conn)?;
     let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
-    let mutation_li = vec![
-      MutationEntry::lock(&tenant_row_key),
-      MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist),
-    ];
+    let mutation_li =
+      vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist)];
     self
-      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-      .await?;
-    Ok(())
+      .mutate(mutation_li, &db_row_key, budget)
+      .await
+      .map(|_| ())
   }
 
   /// Loads one database descriptor.
@@ -171,15 +154,30 @@ impl<B: KvClient> Catalog<B> {
   }
 
   /// Deletes every row below `begin` in bounded transactions.
+  ///
+  /// Each round issues one bounded range scan at a fresh snapshot, so a
+  /// namespace with millions of keys never materializes more than
+  /// [`DELETE_CHUNK`] rows in memory.
   async fn delete_prefix_chunked(&self, begin: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     loop {
-      let pair_li = self.scan_raw(begin.clone(), end.clone(), budget).await?;
-      let key_li: Vec<Vec<u8>> = pair_li
-        .into_iter()
-        .take(DELETE_CHUNK)
-        .map(|(key, _)| key)
-        .collect();
+      let ts = self.backend.tso().await?;
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: begin.clone(),
+          end: end.clone(),
+          limit: DELETE_CHUNK as u32,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let key_li: Vec<Vec<u8>> = pair_li.into_iter().map(|(key, _)| key).collect();
       let cnt = key_li.len();
       if cnt == 0 {
         break;
@@ -192,51 +190,28 @@ impl<B: KvClient> Catalog<B> {
     Ok(())
   }
 
-  /// Publishes one tenant descriptor.
-  pub async fn register_tenant(&self, meta: &TenantMeta, budget: TimeoutBudget) -> Result<()> {
-    self
-      .put_raw(&tenant_key(meta.tenant_id.get()), &meta.encode()?, budget)
-      .await
-  }
-
-  /// Loads one tenant descriptor.
-  pub async fn get_tenant(
-    &self,
-    tenant_id: TenantId,
-    budget: TimeoutBudget,
-  ) -> Result<Option<TenantMeta>> {
-    let raw = self.get_raw(&tenant_key(tenant_id.get()), budget).await?;
-    raw.map(|raw| TenantMeta::decode(&raw)).transpose()
-  }
-
   /// Publishes one database descriptor after checking it against its tenant
-  /// in the same snapshot and locking the tenant row against concurrent
-  /// tightening.
+  /// policy.
   pub async fn update_database(
     &self,
     tenant_id: TenantId,
     meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
     budget: TimeoutBudget,
   ) -> Result<()> {
     reject_reserved_db(meta.db_id)?;
-    let start_ts = self.backend.tso().await?;
-    let tenant_row_key = tenant_key(tenant_id.get());
-    let tenant = self
-      .get_at(&tenant_row_key, start_ts, budget)
-      .await?
-      .map(|raw| TenantMeta::decode(&raw))
-      .transpose()?;
-    let (tenant_ceiling, tenant_max_conn) = tenant_policy(tenant);
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy
+      .map_or((TimeoutCeiling::default(), 0), |policy| {
+        (policy.timeout_ceiling, policy.max_conn)
+      });
     check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
     check_conn_limit(meta.max_conn, tenant_max_conn)?;
     let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
-    let mutation_li = vec![
-      MutationEntry::lock(&tenant_row_key),
-      MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist),
-    ];
+    let mutation_li =
+      vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist)];
     self
-      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-      .await?;
-    Ok(())
+      .mutate(mutation_li, &db_row_key, budget)
+      .await
+      .map(|_| ())
   }
 }

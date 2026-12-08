@@ -51,7 +51,7 @@ pub struct SnapshotSource {
   pub(super) db_index: HashMap<u64, usize>,
   pub(super) schema_key_set: HashSet<(u64, u64, u64)>,
   pub(super) schema_db_map: HashMap<u64, DatabaseId>,
-  pub(super) role_li: Vec<RoleMeta>,
+  pub(super) role_li: Vec<TenantRole>,
   pub(super) role_member_li: Vec<(String, String)>,
   pub(super) role_oid_index: RoleOidIndex,
   pub(super) role_id_index: RoleIdIndex,
@@ -339,14 +339,14 @@ impl SnapshotSource {
   }
 
   /// Registers the tenant role namespace and refreshes the role indexes.
-  pub fn with_role_li(mut self, role_li: Vec<RoleMeta>) -> Self {
+  pub fn with_role_li(mut self, role_li: Vec<TenantRole>) -> Self {
     self.role_li = role_li;
     self.rebuild_role_index();
     self
   }
 
   /// Registers one more role and refreshes the role indexes incrementally.
-  pub fn push_role(&mut self, role: RoleMeta) {
+  pub fn push_role(&mut self, role: TenantRole) {
     let slot = self.role_li.len();
     self.role_li.push(role);
     self.index_role(slot);

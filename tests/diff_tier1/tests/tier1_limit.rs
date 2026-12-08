@@ -5,6 +5,8 @@
 //! to the owning tenant; a database-scoped role may not read the tenant-wide
 //! metering view.
 
+use anydb_base::EngineKind;
+use anydb_catalog::TenantPolicy;
 mod test_support;
 
 use std::{
@@ -14,9 +16,10 @@ use std::{
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
-use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_tenant::{TenantMeta, TenantRole};
 use hio::{MockRuntime, sync::AbortSource};
 use test_support::TestError;
 
@@ -27,7 +30,7 @@ fn session_for(
   engine: &Rc<EngineCtx>,
   tenant: TenantMeta,
   database: DatabaseMeta,
-  role: RoleMeta,
+  role: TenantRole,
 ) -> EmbedSqlSession {
   let auth = auth_lookup(tenant, database, role).identity.clone();
   EmbedSqlSession::new(Rc::clone(engine), auth)
@@ -162,21 +165,30 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       statement_ms: ceiling.statement_ms + 1,
       ..ceiling
     };
+    let tenant_policy = engine
+      .tenant_store()
+      .get_tenant(tenant_id, TimeoutBudget::empty())
+      .await?
+      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
     let err = engine
       .catalog
-      .update_database(tenant_id, &database_meta, TimeoutBudget::empty())
+      .update_database(
+        tenant_id,
+        &database_meta,
+        tenant_policy,
+        TimeoutBudget::empty(),
+      )
       .await
       .err()
       .ok_or("a wider database ceiling was accepted")?;
     assert_eq!(err.sqlstate(), "42501");
-    let mut role_meta = engine
-      .catalog
-      .get_role(tenant_id, role_id, TimeoutBudget::empty())
+    let tenant_store = engine.tenant_store();
+    let mut role_meta = tenant_store
+      .get_role(tenant_id, EngineKind::Pg, role_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded role missing")?;
     role_meta.timeout_ceiling.lock_ms = ceiling.lock_ms + 1;
-    let err = engine
-      .catalog
+    let err = tenant_store
       .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()

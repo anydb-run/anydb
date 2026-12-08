@@ -5,12 +5,13 @@ use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
-use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::DatabaseMeta;
 use anydb_expr::ExprNode;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
+use anydb_tenant::{TenantMeta, TenantRole};
 use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
 
@@ -34,7 +35,7 @@ where
 }
 
 async fn new_engine()
--> Result<(Rc<EngineCtx>, TenantMeta, DatabaseMeta, RoleMeta), Box<dyn error::Error>> {
+-> Result<(Rc<EngineCtx>, TenantMeta, DatabaseMeta, TenantRole), Box<dyn error::Error>> {
   let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
   let (tenant, db, role) = engine
     .seed(

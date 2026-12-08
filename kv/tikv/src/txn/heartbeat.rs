@@ -96,6 +96,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 impl<C: KvClient + Clone + 'static> Drop for TiKvTxn<C> {
   fn drop(&mut self) {
     self.stop_heartbeat();
+    // A chunk still in flight must not land after the rollback below.
+    self.abort_flush();
     // A commit that was issued may already have landed even when this future is
     // cancelled before it observes the reply. Rolling back a secondary here
     // would break 2PC atomicity, so an attempted or undetermined commit is left

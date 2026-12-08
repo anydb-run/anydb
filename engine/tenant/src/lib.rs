@@ -52,17 +52,19 @@ pub use error::{Error, Result};
 pub use key::{
   ConnLeaseRow, ConnLeaseScope, SYS_CONN_LEASE, SYS_TENANT, SYS_TENANT_ACL, SYS_TENANT_ACL_DOC,
   SYS_TENANT_ALLOC, SYS_TENANT_BINDING, SYS_TENANT_ROLE, TENANT_TABLE_END, TenantStream,
-  acl_doc_key, acl_doc_prefix, acl_key, acl_prefix, conn_lease_fence_key, conn_lease_key,
-  conn_lease_scope_prefix, conn_lease_tenant_prefix, engine_alloc_key, engine_alloc_prefix,
-  is_tenant_key, parse_acl_doc_key, parse_conn_lease_key, platform_binding_key,
-  platform_binding_prefix, tenant_id_of, tenant_key, tenant_name_key, tenant_prefix,
-  tenant_role_key, tenant_role_name_key, tenant_role_prefix, tenant_stream_range,
+  acl_doc_key, acl_doc_prefix, acl_doc_tenant_prefix, acl_key, acl_prefix, conn_lease_fence_key,
+  conn_lease_key, conn_lease_scope_prefix, conn_lease_tenant_prefix, engine_alloc_key,
+  engine_alloc_prefix, is_tenant_key, parse_acl_doc_key, parse_conn_lease_key,
+  platform_binding_key, platform_binding_prefix, tenant_id_of, tenant_key, tenant_name_key,
+  tenant_prefix, tenant_role_key, tenant_role_main_prefix, tenant_role_member_key,
+  tenant_role_member_prefix, tenant_role_member_rev_key, tenant_role_member_rev_prefix,
+  tenant_role_member_tenant_prefix, tenant_role_name_key, tenant_role_prefix, tenant_stream_range,
 };
 pub use lease_store::LocalLeaseStore;
 pub use lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, host_match};
 pub use model::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation,
-  PlatformRoleBinding, TenantMeta, TenantMetaRow, TenantRole, TenantSnapshot,
+  PlatformRoleBinding, RoleMember, TenantMeta, TenantMetaRow, TenantRole, TenantSnapshot,
 };
 pub use store::TenantRow;
 pub use tikv::{ConnLeaseStore, LeaseReq, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvTenantStore};

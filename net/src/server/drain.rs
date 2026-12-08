@@ -95,14 +95,14 @@ where
     // Session tasks that finished during the drain published their completion;
     // reaping releases the protocol slots instead of leaking them with the
     // dropped inbox.
-    self.reap_events().await;
+    self.reap_event().await;
     self.publish_stat();
   }
 
   /// Drops every accepted transport still queued and applies queued completions.
   async fn drop_pending_incoming(&mut self) {
     loop {
-      match self.events.try_recv() {
+      match self.event_rx.try_recv() {
         Ok(CoreEvent::Incoming(_)) => {}
         Ok(CoreEvent::Done(end)) => self.handle_done(end).await,
         Err(_) => break,
@@ -118,7 +118,7 @@ where
     let gate = Rc::clone(&self.gate);
     let mut close = pin!(gate.close());
     loop {
-      match select(timeout_at(deadline, close.as_mut()), self.events.recv()).await {
+      match select(timeout_at(deadline, close.as_mut()), self.event_rx.recv()).await {
         Either::Left(Ok(())) => return true,
         Either::Left(Err(_)) => return false,
         Either::Right(Some(event)) => self.handle_event(event).await,

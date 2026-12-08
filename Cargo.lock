@@ -193,6 +193,7 @@ dependencies = [
  "anydb_cdc",
  "anydb_kv",
  "anydb_kv_proto",
+ "anydb_tenant",
  "anydb_tuple",
  "hio",
  "hio_slab",
@@ -286,6 +287,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_srv",
+ "anydb_tenant",
  "hio",
 ]
 
@@ -316,6 +318,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
+ "anydb_tenant",
  "anydb_tuple",
  "bigdecimal",
  "ctor",
@@ -740,6 +743,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_oracle_err",
  "anydb_sql_dialect",
+ "anydb_tenant",
  "anydb_usage",
  "thiserror 2.0.21",
 ]
@@ -925,6 +929,7 @@ dependencies = [
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_store",
+ "anydb_tenant",
  "anydb_tuple",
  "fastrand",
  "hio",
@@ -1142,6 +1147,7 @@ dependencies = [
  "anydb_plan",
  "anydb_sql_dialect",
  "anydb_sql_ir",
+ "anydb_tenant",
  "bigdecimal",
  "hio",
  "hipstr",
@@ -1354,6 +1360,7 @@ dependencies = [
  "anydb_srv",
  "anydb_store",
  "anydb_sysview",
+ "anydb_tenant",
  "anydb_tuple",
  "hio",
 ]

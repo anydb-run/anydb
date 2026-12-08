@@ -284,9 +284,7 @@ impl BatchCmdMux {
         Ok(res) => res,
         Err(_elapsed) => {
           return Err(GrpcError::Timeout(
-            budget
-              .expired_kind(deadline)
-              .unwrap_or(TimeoutKind::Statement),
+            budget.expired_kind_or_default(deadline, TimeoutKind::Statement),
           ));
         }
       },

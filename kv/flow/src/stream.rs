@@ -1,47 +1,88 @@
 //! Deadline-aware combinators for cooperative flow control.
 //!
 //! No ring buffer and no waker list lives here: deadlines come from
-//! [`hio::time::timeout_at`] and cancellation from [`hio::sync::AbortToken`].
+//! [`hio::time::sleep_until`] and cancellation from [`hio::sync::AbortToken`].
 
-use core::future::Future;
+use core::{
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll},
+};
 use std::time::Instant;
 
-use anydb_base::TimeoutBudget;
-use hio::{Either, sync::AbortToken, time::timeout_at};
-
-use crate::{
-  error::FlowError,
-  retry::{budget_timeout_kind, precheck},
+use anydb_base::{TimeoutBudget, TimeoutKind};
+use hio::{
+  sync::{AbortFut, AbortToken},
+  time::{Sleep, sleep_until},
 };
 
+use crate::{error::FlowError, retry::precheck};
+
+/// Polls `fut` once under `budget` and `abort` without triplicating `F` across `hio::select`.
+struct BudgetFut<'a, F> {
+  fut: F,
+  timer: Option<Sleep>,
+  abort: Option<AbortFut<'a>>,
+  budget: TimeoutBudget,
+  now: Instant,
+  precheck_err: Option<FlowError>,
+}
+
+impl<F: Future> Future for BudgetFut<'_, F> {
+  type Output = Result<F::Output, FlowError>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: Structural pin projection; none of the pinned fields (`fut`, `timer`, `abort`)
+    // are ever moved out or overwritten while this future is pinned.
+    let me = unsafe { self.get_unchecked_mut() };
+    if let Some(err) = me.precheck_err.take() {
+      return Poll::Ready(Err(err));
+    }
+    // SAFETY: `me.fut` stays pinned for the lifetime of `self`.
+    if let Poll::Ready(out) = unsafe { Pin::new_unchecked(&mut me.fut) }.poll(cx) {
+      return Poll::Ready(Ok(out));
+    }
+    if let Some(abort) = me.abort.as_mut() {
+      // SAFETY: `abort` stays pinned inside `me.abort` and is never replaced after creation.
+      if unsafe { Pin::new_unchecked(abort) }.poll(cx).is_ready() {
+        return Poll::Ready(Err(FlowError::Canceled));
+      }
+    }
+    if let Some(timer) = me.timer.as_mut() {
+      // SAFETY: `timer` stays pinned inside `me.timer` and is never replaced after creation.
+      if unsafe { Pin::new_unchecked(timer) }.poll(cx).is_ready() {
+        return Poll::Ready(Err(FlowError::Timeout(
+          me.budget
+            .expired_kind_or_default(me.now, TimeoutKind::Statement),
+        )));
+      }
+    }
+    Poll::Pending
+  }
+}
+
 /// Waits for `fut` under `budget` and races it against cooperative abort.
-pub(crate) async fn with_budget<F: Future>(
+pub(crate) fn with_budget<'a, F: Future + 'a>(
   fut: F,
   budget: TimeoutBudget,
   now: Instant,
-  abort: Option<&AbortToken>,
-) -> Result<F::Output, FlowError> {
-  precheck(budget, now, abort)?;
-  match budget.effective_deadline() {
-    Some(deadline) => {
-      let timed = timeout_at(deadline, fut);
-      match abort {
-        Some(token) => match hio::select(timed, token.aborted()).await {
-          Either::Left(Ok(out)) => Ok(out),
-          Either::Left(Err(_)) => Err(FlowError::Timeout(budget_timeout_kind(budget, now))),
-          Either::Right(()) => Err(FlowError::Canceled),
-        },
-        None => timed
-          .await
-          .map_err(|_| FlowError::Timeout(budget_timeout_kind(budget, now))),
-      }
-    }
-    None => match abort {
-      Some(token) => match hio::select(fut, token.aborted()).await {
-        Either::Left(out) => Ok(out),
-        Either::Right(()) => Err(FlowError::Canceled),
-      },
-      None => Ok(fut.await),
-    },
+  abort: Option<&'a AbortToken>,
+) -> impl Future<Output = Result<F::Output, FlowError>> + 'a {
+  let precheck_err = precheck(budget, now, abort).err();
+  let (timer, abort_fut) = if precheck_err.is_none() {
+    (
+      budget.effective_deadline().map(sleep_until),
+      abort.map(AbortToken::aborted),
+    )
+  } else {
+    (None, None)
+  };
+  BudgetFut {
+    fut,
+    timer,
+    abort: abort_fut,
+    budget,
+    now,
+    precheck_err,
   }
 }

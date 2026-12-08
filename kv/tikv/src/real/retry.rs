@@ -1,21 +1,20 @@
 //! Region retry matrix, per-region prewrite/commit attempts and attempt
 //! accounting shared by the write paths.
 
-use core::future::Future;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_flow::{FlowError, RetryCfg, RetryClass, RetryFailure, run_with_retry};
-use anydb_grpc::{GrpcError, sched::OLTP_GROUP};
-use anydb_kv_proto::{errorpb, kvrpcpb, tikvpb};
+use anydb_grpc::sched::OLTP_GROUP;
+use anydb_kv_proto::{kvrpcpb, tikvpb};
 use hio::try_spawn_local_in;
+use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
   TXN_PROTOCOL_VERSION, TiKvClient,
   route::{
-    KvRoute, classify_region_error, pick_check_secondary_lock, pick_check_txn_status, pick_commit,
-    pick_prewrite, with_source,
+    KvRoute, pick_check_secondary_lock, pick_check_txn_status, pick_commit, pick_prewrite,
+    with_source,
   },
   step_regroup,
 };
@@ -27,19 +26,38 @@ use crate::{
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
   lock::ResolvedLockCache,
-  region::{LocalRegionCache, RegionMeta, recover_region_error},
+  region::RegionMeta,
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
 };
 
-/// Inputs defining how `run_region_retry_mode` bounds and routes retries.
-pub(super) struct RetryTarget<'a> {
-  pub(super) meta: &'a RegionMeta,
-  pub(super) budget: TimeoutBudget,
-  pub(super) regroup_on_split: bool,
-  /// Key actually requested; a split retry must resolve by this key rather than
-  /// by the stale region start key.
-  pub(super) retry_key: Option<&'a [u8]>,
+/// Fields one per-region commit RPC needs.
+///
+/// A regroup round commits several regions concurrently, so the shared context
+/// is cloned per task instead of cloning the whole key list through
+/// [`CommitReq`].
+#[derive(Clone)]
+pub(super) struct CommitCtx {
+  primary: Vec<u8>,
+  start_ts: u64,
+  commit_ts: u64,
+  budget: TimeoutBudget,
+  now: Instant,
+  request_source: Option<LocalHipStr<'static>>,
+}
+
+impl CommitCtx {
+  /// Projects the commit-relevant fields of one request.
+  fn from_req(req: &CommitReq) -> Self {
+    Self {
+      primary: req.primary.clone(),
+      start_ts: req.start_ts,
+      commit_ts: req.commit_ts,
+      budget: req.budget,
+      now: req.now,
+      request_source: req.request_source.clone(),
+    }
+  }
 }
 
 /// Shared inputs of one per-region prewrite.
@@ -107,33 +125,6 @@ fn mutation_retry_key(mutation_li: &[kvrpcpb::Mutation]) -> &[u8] {
   mutation_li
     .first()
     .map_or(&[][..], |mutation| mutation.key.as_slice())
-}
-
-/// Failure of one region-retried attempt.
-pub(super) enum RegionAttemptError {
-  /// TiKV reported a region error that may be recovered and retried.
-  Region(Box<errorpb::Error>),
-  /// An idempotent request failed on a transient transport error.
-  Transient(KvError),
-  /// A client-side failure that must surface immediately.
-  Fatal(KvError),
-}
-
-/// Maps a transport failure onto Fatal or Transient.
-///
-/// Only idempotent reads may be replayed after the connection disappeared;
-/// a write may already have reached the server.
-pub(super) fn region_attempt_error(idempotent: bool, error: KvError) -> RegionAttemptError {
-  let transient = idempotent
-    && matches!(
-      error,
-      KvError::Grpc(GrpcError::Closed | GrpcError::Unavailable | GrpcError::Io(_))
-    );
-  if transient {
-    RegionAttemptError::Transient(error)
-  } else {
-    RegionAttemptError::Fatal(error)
-  }
 }
 
 /// Combines the per-region `min_commit_ts` of one async-commit prewrite.
@@ -333,7 +324,7 @@ impl TiKvClient {
     &self,
     meta: &RegionMeta,
     key_li: Vec<Vec<u8>>,
-    req: &CommitReq,
+    req: &CommitCtx,
   ) -> KvResult<()> {
     let region_byte_cnt: usize = key_li.iter().map(Vec::len).sum();
     let primary = self.keyspace.pack_key(&req.primary);
@@ -458,10 +449,11 @@ impl TiKvClient {
           secondary_group.push((meta, key_li));
         }
       }
+      let commit_ctx = CommitCtx::from_req(&req);
       // The primary region commits and confirms first before secondaries.
       if let Some((meta, key_li)) = primary_group {
         let sent_li = key_li.clone();
-        if let Err(error) = self.commit_region(&meta, key_li, &req).await {
+        if let Err(error) = self.commit_region(&meta, key_li, &commit_ctx).await {
           // Readers may have pushed the minimum commit timestamp past ours;
           // allocate a fresh TSO and retry the primary before surfacing.
           if matches!(error, KvError::CommitTsExpired) && commit_ts_retry < 3 {
@@ -479,7 +471,7 @@ impl TiKvClient {
         let mut failure = None;
         for (meta, key_li) in secondary_group {
           let sent_li = key_li.clone();
-          if let Err(error) = self.commit_region(&meta, key_li, &req).await {
+          if let Err(error) = self.commit_region(&meta, key_li, &commit_ctx).await {
             failure = Some(error);
             break;
           }
@@ -491,39 +483,43 @@ impl TiKvClient {
         let mut result_li = Vec::with_capacity(secondary_group.len());
         for (meta, key_li) in secondary_group {
           let client = self.clone();
-          let task = req.clone();
-          let sent_li = key_li.clone();
+          let spawn_ctx = commit_ctx.clone();
+          let key_rc = Rc::new(key_li);
+          let spawn_key = Rc::clone(&key_rc);
           let spawn_meta = Rc::clone(&meta);
-          let spawn_key_li = key_li.clone();
-          let spawn_task = task.clone();
-          let spawn_sent_li = sent_li.clone();
           match try_spawn_local_in(OLTP_GROUP, async move {
-            (
-              spawn_sent_li,
-              client
-                .commit_region(&spawn_meta, spawn_key_li, &spawn_task)
-                .await,
-            )
+            // The key list is cloned inside the spawned task, so a missing
+            // executor never pays for a defensive pre-clone.
+            let key_li = (*spawn_key).clone();
+            let result = client.commit_region(&spawn_meta, key_li, &spawn_ctx).await;
+            (spawn_key, result)
           }) {
             Ok(handle) => handle_li.push(handle),
             Err(_) => {
-              result_li.push((sent_li, self.commit_region(&meta, key_li, &req).await));
+              result_li.push((
+                Rc::clone(&key_rc),
+                self
+                  .commit_region(&meta, (*key_rc).clone(), &commit_ctx)
+                  .await,
+              ));
             }
           }
         }
         // A failed secondary surfaces immediately; the guard aborts the rest.
         while let Some(joined) = handle_li.join_next().await {
-          let result = match joined {
-            Ok(completed) => completed,
-            Err(_) => (Vec::new(), Err(KvError::RegionError("commit task failed"))),
-          };
-          result_li.push(result);
+          match joined {
+            Ok(completed) => result_li.push(completed),
+            Err(_) => result_li.push((
+              Rc::new(Vec::new()),
+              Err(KvError::RegionError("commit task failed")),
+            )),
+          }
         }
         let mut failure = None;
         for (sent_li, result) in result_li {
           match result {
             Ok(()) if failure.is_none() => {
-              done_set.extend(sent_li);
+              done_set.extend(sent_li.iter().cloned());
             }
             Ok(()) => {}
             Err(error) if failure.is_none() => failure = Some(error),
@@ -579,7 +575,7 @@ impl TiKvClient {
             req.budget,
             |ctx| {
               let mut attempt = call.clone();
-              attempt.context = Some(ctx.clone());
+              attempt.context = Some(ctx);
               tikvpb::batch_req::Cmd::CheckSecondaryLocks(attempt)
             },
             pick_check_secondary_lock,
@@ -637,7 +633,7 @@ impl TiKvClient {
         req.budget,
         |ctx| {
           let mut attempt = call.clone();
-          attempt.context = Some(ctx.clone());
+          attempt.context = Some(ctx);
           tikvpb::batch_req::Cmd::CheckTxnStatus(attempt)
         },
         pick_check_txn_status,
@@ -656,129 +652,5 @@ impl TiKvClient {
       action: resp.action,
       lock: resp.lock_info.as_ref().map(LockedKey::from_info),
     })
-  }
-}
-
-/// Extracts the region error carried by one TiKV response.
-pub(super) trait RegionErrorView {
-  /// Region error of this response, when any.
-  fn region_error_ref(&self) -> Option<&errorpb::Error>;
-}
-
-macro_rules! impl_region_error_view {
-  ($($resp:ty),* $(,)?) => {
-    $(impl RegionErrorView for $resp {
-      fn region_error_ref(&self) -> Option<&errorpb::Error> {
-        self.region_error.as_deref()
-      }
-    })*
-  };
-}
-
-impl_region_error_view!(
-  kvrpcpb::GetResponse,
-  kvrpcpb::BatchGetResponse,
-  kvrpcpb::ScanResponse,
-  kvrpcpb::PrewriteResponse,
-  kvrpcpb::CommitResponse,
-  kvrpcpb::BatchRollbackResponse,
-  kvrpcpb::PessimisticLockResponse,
-  kvrpcpb::PessimisticRollbackResponse,
-  kvrpcpb::CheckSecondaryLocksResponse,
-  kvrpcpb::CheckTxnStatusResponse,
-  kvrpcpb::ResolveLockResponse,
-  kvrpcpb::TxnHeartBeatResponse,
-  kvrpcpb::FlushResponse,
-  kvrpcpb::BufferBatchGetResponse,
-);
-
-/// Inner retry loop optionally surfacing split/epoch errors to regroup callers.
-pub(super) async fn run_region_retry_mode<T, F, Fut, Refresh, RFut>(
-  cache: &RefCell<LocalRegionCache>,
-  target: RetryTarget<'_>,
-  mut attempt: F,
-  refresh: Refresh,
-) -> KvResult<T>
-where
-  F: FnMut(RegionMeta) -> Fut,
-  Fut: Future<Output = Result<T, RegionAttemptError>>,
-  Refresh: Fn(Vec<u8>) -> RFut,
-  RFut: Future<Output = KvResult<RegionMeta>>,
-{
-  let RetryTarget {
-    meta,
-    budget,
-    regroup_on_split,
-    retry_key,
-  } = target;
-  let cfg = RetryCfg::default();
-  let current = RefCell::new(meta.clone());
-  let outcome = run_with_retry(cfg, budget, None, Instant::now, || {
-    let meta_now = current.borrow().clone();
-    let current_ref = &current;
-    let refresh_ref = &refresh;
-    let fut = attempt(meta_now.clone());
-    async move {
-      match fut.await {
-        Ok(value) => Ok(value),
-        Err(RegionAttemptError::Fatal(error)) => Err(RetryFailure::new(RetryClass::Fatal, error)),
-        Err(RegionAttemptError::Transient(error)) => {
-          Err(RetryFailure::new(RetryClass::TransientIo, error))
-        }
-        Err(RegionAttemptError::Region(error)) => {
-          let is_split = error.epoch_not_match.is_some() || error.key_not_in_region.is_some();
-          let class = classify_region_error(&error);
-          let _ = recover_region_error(&mut cache.borrow_mut(), &meta_now, &error);
-          let lookup_key = retry_key.unwrap_or(meta_now.start_key.as_slice());
-          let cached = {
-            let guard = cache.borrow();
-            guard
-              .by_id(meta_now.id)
-              .filter(|meta| meta.contains(lookup_key))
-              .or_else(|| guard.find(lookup_key))
-          };
-          let next = match cached {
-            Some(next) => Some(next),
-            // The error invalidated the entry without an inline replacement;
-            // ask PD for fresh metadata instead of retrying a stale region.
-            None => match refresh_ref(
-              retry_key.map_or_else(|| meta_now.start_key.clone(), <[u8]>::to_vec),
-            )
-            .await
-            {
-              Ok(meta) => Some(Rc::new(meta)),
-              Err(error) => {
-                return Err(RetryFailure::new(RetryClass::Fatal, error));
-              }
-            },
-          };
-          if let Some(next) = next {
-            *current_ref.borrow_mut() = (*next).clone();
-          }
-          if regroup_on_split && is_split {
-            return Err(RetryFailure::new(
-              RetryClass::Fatal,
-              KvError::RegionError("region split needs regroup"),
-            ));
-          }
-          if !class.is_retryable() {
-            return Err(RetryFailure::new(
-              RetryClass::Fatal,
-              KvError::RegionError("region error"),
-            ));
-          }
-          Err(RetryFailure::new(
-            class,
-            KvError::RegionError("tikv region error"),
-          ))
-        }
-      }
-    }
-  })
-  .await;
-  match outcome {
-    Ok(value) => Ok(value),
-    Err(KvError::Flow(FlowError::Timeout(kind))) => Err(KvError::Timeout(kind)),
-    Err(error) => Err(error),
   }
 }

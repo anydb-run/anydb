@@ -31,3 +31,4 @@ uuid = "1.29.3"
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }
+anydb_tenant.workspace = true

@@ -48,28 +48,6 @@ pub(crate) fn seed_oid(name: &str) -> u32 {
   FIRST_USER_OID.saturating_add((hash64(name.as_bytes()) & 0x3fff_ffff) as u32)
 }
 
-/// Maps one catalog role onto its `<prefix>_sys` control-plane row.
-pub(crate) fn snapshot_role(role: RoleMeta) -> TenantRole {
-  TenantRole {
-    tenant_id: role.tenant_id,
-    role_id: role.role_id,
-    engine: EngineKind::Pg,
-    name: role.name,
-    credential: role
-      .scram_verifier
-      .map_or(AuthCredential::None, AuthCredential::ScramSha256),
-    scope: role.scope,
-    can_login: role.can_login,
-    bypass_rls: role.bypass_rls,
-    can_replicate: role.can_replicate,
-    conn_limit: role.conn_limit,
-    valid_until_us: role
-      .valid_until_us
-      .and_then(|value| u64::try_from(value).ok()),
-    timeout_ceiling: role.timeout_ceiling,
-  }
-}
-
 /// Creates one mock client over `cluster`.
 #[inline]
 pub(crate) fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> KvBackend {

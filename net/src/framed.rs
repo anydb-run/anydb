@@ -412,6 +412,9 @@ impl<S: AsyncReadRent + AsyncWriteRent, C: FrameCodec> FramedStream<S, C> {
   /// Returns [`Error::Cancelled`] after a cancelled transfer or the transport
   /// failure of the flush.
   pub async fn write_raw(&mut self, raw: &[u8]) -> Result<()> {
+    if raw.is_empty() {
+      return self.flush().await;
+    }
     self.ensure_live()?;
     self.reserve_out(raw.len());
     let wbuf = match self.wbuf_b.as_mut() {

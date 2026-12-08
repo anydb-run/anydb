@@ -311,7 +311,7 @@ where
     let notify_listener = self.build_notify_listener();
     let cancel_listener = self.build_cancel_listener();
     let (net_listener, net_cfg) = listener.into_raw();
-    let cancel_port = self.cancel.as_ref().map(|cancel| cancel.port.clone());
+    let cancel_port = self.cancel.as_mut().and_then(|cancel| cancel.port.take());
     let stat = self.stat.clone();
     let core_cfg = CoreCfg {
       idle_park_delay: self.cfg.idle_park_delay,

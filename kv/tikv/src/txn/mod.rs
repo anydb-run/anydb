@@ -7,8 +7,10 @@
 
 mod commit;
 mod commit_task;
+mod flush;
 mod heartbeat;
 mod lock;
+mod read;
 mod state;
 
 use std::{cell::RefCell, rc::Rc};
@@ -323,6 +325,8 @@ pub struct TiKvTxn<C: KvClient + Clone + 'static = TiKvClient> {
   keyspace_id: KeyspaceId,
   budget: TimeoutBudget,
   heartbeat: Option<AbortSource>,
+  /// Chunk left in flight by the pipelined flush.
+  flush_pending: Option<flush::FlushPending>,
   async_commit_offset_ms: u64,
   /// Primary key visible to the heartbeat task while the transaction runs.
   primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
@@ -355,6 +359,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       keyspace_id,
       budget,
       heartbeat: None,
+      flush_pending: None,
       async_commit_offset_ms: cfg.async_commit_offset_ms,
       primary_cell: Rc::new(RefCell::new(None)),
       request_source: None,

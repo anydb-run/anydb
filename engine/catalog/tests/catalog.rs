@@ -3,14 +3,14 @@
 use std::{error, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, LeaseOwnerId, OwnedDatum, RoleId, SchemaId, ScopeId,
-  SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, EngineKind, IndexId, KeyBound, LeaseOwnerId, OwnedDatum, RoleId, SchemaId,
+  ScopeId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   BoundedLru, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
   Error, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, GeneratedKind, IndexMeta, IndexState,
-  MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, TenantMeta, db_key,
-  is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, tenant_key,
+  MetaObject, MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, db_key,
+  is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key,
 };
 use anydb_kv::{CdcEvent, CdcOp, MockCluster, MockTiKvClient, unsafe_destroy_range};
 use anydb_tuple::{encode_i64, encode_scope_datum, scope_range};
@@ -135,8 +135,12 @@ fn oid_and_object_key_keep_the_bootstrap_reservation() -> TestResult {
   let obj = obj_key(5, 6, 7, 8);
   assert_eq!(parse_obj_key(&obj), Some((5, 6, 7, 8)));
   assert!(obj_key(5, 6, 7, 9) != obj);
-  assert!(is_meta_key(&anydb_catalog::role_key(1, 1)));
-  assert!(is_meta_key(&tenant_key(1)));
+  assert!(is_meta_key(&anydb_tenant::tenant_role_key(
+    TenantId::new(1),
+    EngineKind::Pg,
+    RoleId::new(1),
+  )));
+  assert!(is_meta_key(&anydb_tenant::tenant_key(TenantId::new(1))));
   assert!(!is_meta_key(&row_key(FIRST_USER_PHYS_TABLE_ID, None, b"x")));
   Ok(())
 }
@@ -428,22 +432,6 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
     let catalog = Catalog::new(kv)?;
 
     let tenant = TenantId::new(7);
-    let tenant_meta = TenantMeta {
-      tenant_id: tenant,
-      name: "acme".into(),
-      catalog_epoch: 42,
-      timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
-      max_conn: 0,
-      require_tls: false,
-    };
-    catalog
-      .register_tenant(&tenant_meta, TimeoutBudget::empty())
-      .await?;
-    assert_eq!(
-      catalog.get_tenant(tenant, TimeoutBudget::empty()).await?,
-      Some(tenant_meta)
-    );
-
     let db_meta = DatabaseMeta {
       pg_oid: 20_000,
       db_id: DatabaseId::new(9),
@@ -458,7 +446,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       max_conn: 0,
     };
     catalog
-      .register_database(tenant, &db_meta, TimeoutBudget::empty())
+      .register_database(tenant, &db_meta, None, TimeoutBudget::empty())
       .await?;
     assert_eq!(
       catalog
@@ -466,6 +454,22 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         .await?,
       Some(db_meta)
     );
+
+    catalog
+      .register_schema(
+        &MetaObject {
+          tenant_id: tenant,
+          db_id: DatabaseId::new(9),
+          schema_id: SchemaId::new(3),
+          object_id: 3,
+          name: "public".into(),
+          pg_oid: 0,
+          version: 1,
+          payload: Vec::new(),
+        },
+        TimeoutBudget::empty(),
+      )
+      .await?;
 
     let lease = catalog
       .acquire_gc_lease(

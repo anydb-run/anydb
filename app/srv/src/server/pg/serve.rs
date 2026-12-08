@@ -83,9 +83,9 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   // The same engine serves every listener in this process, so one hub width
   // decodes all wire pids allocated here.
   engine.set_pid_route_core_cnt(server_cnt);
-  let plan = CancelPlan {
+  let mut plan = CancelPlan {
     hub,
-    port_li,
+    port_li: port_li.into_iter().map(Some).collect(),
     worker_cnt,
     pg_enabled,
     tls_enabled,

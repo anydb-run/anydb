@@ -1,6 +1,6 @@
 //! Commit-shape helpers and background commit tasks.
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
@@ -38,9 +38,12 @@ pub(super) fn commit_outcome_unknown(err: &KvError) -> bool {
 }
 
 /// Spawns the async-commit phase two, reporting whether a local executor exists.
-pub(super) fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: CommitReq) -> bool {
+///
+/// The request is shared with the caller so a missing executor can fall back to
+/// a synchronous commit without cloning before the spawn attempt.
+pub(super) fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: Rc<CommitReq>) -> bool {
   try_spawn_local_in(OLTP_GROUP, async move {
-    let _ = client.commit(req).await;
+    let _ = client.commit((*req).clone()).await;
   })
   .is_ok()
 }

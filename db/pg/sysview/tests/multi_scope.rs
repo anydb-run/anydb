@@ -1,11 +1,11 @@
 //! Multi-database clamps and catalog row alignment.
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutCeiling,
+  AuthCredential, ColId, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId,
+  SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, ReplicaIdentity, RoleMeta, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewColumn, ViewMeta};
 use anydb_sysview::{
@@ -13,6 +13,7 @@ use anydb_sysview::{
   UsageSnapshot, VirtualSysTableScan, proc_by_name, proc_by_oid, relation, relation_in,
   type_by_name,
 };
+use anydb_tenant::TenantRole;
 use hipstr::LocalHipStr;
 
 trait DatumExt {
@@ -617,7 +618,7 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
     Vec::new(),
   )
   .with_role_li(vec![
-    RoleMeta {
+    TenantRole {
       role_id: RoleId::new(10),
       tenant_id: tenant,
       pg_oid: 1_010,
@@ -631,13 +632,14 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      scram_verifier: None,
+      engine: EngineKind::Pg,
+      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling {
         statement_ms: 2_000,
         ..TimeoutCeiling::default()
       },
     },
-    RoleMeta {
+    TenantRole {
       role_id: RoleId::new(11),
       tenant_id: tenant,
       pg_oid: 1_011,
@@ -651,7 +653,8 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
       can_replicate: false,
       conn_limit: 5,
       valid_until_us: None,
-      scram_verifier: None,
+      engine: EngineKind::Pg,
+      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);
@@ -714,7 +717,7 @@ fn role_metadata_drives_pg_roles_and_db_role_setting() {
 #[test]
 fn role_oid_lookup_misses_do_not_fabricate_rows() {
   let tenant = TenantId::new(1);
-  let source = multi_db_source().with_role_li(vec![RoleMeta {
+  let source = multi_db_source().with_role_li(vec![TenantRole {
     role_id: RoleId::new(10),
     tenant_id: tenant,
     pg_oid: 1_010,
@@ -728,7 +731,8 @@ fn role_oid_lookup_misses_do_not_fabricate_rows() {
     can_replicate: false,
     conn_limit: -1,
     valid_until_us: None,
-    scram_verifier: None,
+    engine: EngineKind::Pg,
+    credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }]);
   let ctx = tenant_admin_ctx(&source);

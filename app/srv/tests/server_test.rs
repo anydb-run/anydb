@@ -211,6 +211,9 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
       .map_err(|err| err.to_string())?;
     let auth_b = PgTenantAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_TENANT))
       .map_err(|err| err.to_string())?;
+    // Zero grace makes the peer handover deterministic without waiting 5s.
+    auth_a.plane().set_disconnect_grace_ms(0);
+    auth_b.plane().set_disconnect_grace_ms(0);
 
     let req = EngineLoginReq {
       engine: EngineKind::Pg,

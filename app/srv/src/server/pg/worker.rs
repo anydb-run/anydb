@@ -323,12 +323,16 @@ pub(super) fn spawn_lease_renew_task(auth: PgTenantAuth, stop: &Shutdown) {
       async {
         loop {
           sleep(LEASE_RENEW_STEP).await;
-          if auth.active_lease_cnt() == 0 {
-            continue;
-          }
           let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
-          if let Err(err) = auth.renew_active_lease_li(budget, &abort_tok).await {
+          if auth.active_lease_cnt() > 0
+            && let Err(err) = auth.renew_active_lease_li(budget, &abort_tok).await
+          {
             log::debug!("anydbd: connection lease renewal failed: {err}");
+          }
+          // Expire slices kept for the disconnect grace even when no active
+          // lease remains, so an idle core returns its quota instead of pinning it.
+          if let Err(err) = auth.flush_disconnect_grace(budget, &abort_tok).await {
+            log::debug!("anydbd: disconnect grace flush failed: {err}");
           }
         }
       },

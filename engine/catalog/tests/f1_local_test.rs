@@ -5,7 +5,8 @@ use std::{cell::Cell, error};
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
-  DatabaseMeta, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator, view_key,
+  DatabaseMeta, Error, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator,
+  view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -55,6 +56,15 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
 
   validator.apply_ver(6);
   assert!(validator.check(&fence(6), 10).is_ok());
+  // A stale plan is rejected just like an ahead plan.
+  assert!(matches!(
+    validator.check(&fence(5), 10),
+    Err(Error::SchemaFence {
+      expected: 5,
+      actual: 6,
+      ..
+    })
+  ));
 
   // The lease expiry alone invalidates the local proof.
   assert!(validator.check(&fence(6), 100).is_err());
@@ -79,6 +89,31 @@ fn schema_validator_accepts_cdc_version_fence() -> TestResult {
   Ok(())
 }
 
+#[test]
+fn schema_validator_rejects_a_version_below_the_epoch_floor() -> TestResult {
+  let node_id = NodeId::new(1).ok_or("non-zero")?;
+  let me = owner(1);
+  let validator = SchemaValidator::new(node_id, me);
+  let lease = NodeLease {
+    node_id,
+    owner_id: me,
+    expire_ts_ms: 100,
+    applied_schema_ver: 5,
+    oldest_active_start_ts: 0,
+  };
+  assert!(validator.observe_lease(&lease, 10));
+  validator.apply_invalidation(CatalogInvalidation::All { new_epoch: 6 });
+  assert!(matches!(
+    validator.check(&fence(5), 10),
+    Err(Error::SchemaFence {
+      expected: 5,
+      actual: 6,
+      ..
+    })
+  ));
+  Ok(())
+}
+
 /// Wake implementation that frees the conflicting lock on the first wait.
 struct ReleaseWake {
   catalog: Catalog<MockTiKvClient>,
@@ -89,12 +124,13 @@ struct ReleaseWake {
 }
 
 impl LockWake for ReleaseWake {
-  async fn wait_for_change(&self) {
+  async fn wait_for_change(&self) -> bool {
     self.call_cnt.set(self.call_cnt.get().saturating_add(1));
     let _ = self
       .catalog
       .delete_advisory_lock(self.tenant_id, self.db_id, self.id, TimeoutBudget::empty())
       .await;
+    true
   }
 }
 
@@ -295,6 +331,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
           db_id: db,
           ..DatabaseMeta::default()
         },
+        None,
         TimeoutBudget::empty(),
       )
       .await?;

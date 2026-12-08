@@ -3,12 +3,12 @@
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_base::{RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::RoleMemberMeta;
+use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
   BindReq, ExecOutput, SqlSessionSpi, TransactionStatus, borrowed_param_li, format_code_li,
 };
+use anydb_tenant::RoleMember;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -297,12 +297,12 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
       )
       .await?;
     engine
-      .catalog
-      .grant_role(
-        tenant.tenant_id,
-        alice.role_id,
-        bob.role_id,
-        &RoleMemberMeta {
+      .grant_role_member(
+        &RoleMember {
+          tenant_id: tenant.tenant_id,
+          engine: EngineKind::Pg,
+          role_id: bob.role_id,
+          member_id: alice.role_id,
           admin_option: false,
           inherit_option: true,
           set_option: true,

@@ -1,5 +1,8 @@
 //! Database and role DDL.
 
+use anydb_base::EngineKind;
+use anydb_catalog::TenantPolicy;
+
 use super::{
   context::node_id_part_li,
   parse_util::{node_list_name, node_name},
@@ -71,9 +74,15 @@ pub(super) async fn exec_alter_database(
     return Ok(());
   };
   apply_timeout_set(sql, &mut db_meta.timeout_ceiling);
+  let tenant_policy = engine
+    .tenant_store()
+    .get_tenant(auth.tenant_id, budget)
+    .await
+    .map_err(store_diag)?
+    .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
   engine
     .catalog
-    .update_database(auth.tenant_id, &db_meta, budget)
+    .update_database(auth.tenant_id, &db_meta, tenant_policy, budget)
     .await
     .map_err(store_diag)?;
   Ok(())
@@ -114,8 +123,8 @@ pub(super) async fn exec_alter_role(
     ));
   }
   let Ok(Some(mut role)) = engine
-    .catalog
-    .get_role_by_name(auth.tenant_id, name, budget)
+    .tenant_store()
+    .get_role_by_name(auth.tenant_id, EngineKind::Pg, name, budget)
     .await
   else {
     return Ok(());
@@ -313,8 +322,8 @@ pub(super) async fn exec_drop_role(
       continue;
     };
     let Some(role) = engine
-      .catalog
-      .get_role_by_name(auth.tenant_id, &name, budget)
+      .tenant_store()
+      .get_role_by_name(auth.tenant_id, EngineKind::Pg, &name, budget)
       .await
       .map_err(store_diag)?
     else {
@@ -353,8 +362,8 @@ pub(super) async fn exec_create_role(
   // without the flag must not mint roles for the tenant.
   if !auth.is_superuser {
     let creator = engine
-      .catalog
-      .get_role(auth.tenant_id, auth.role_id, budget)
+      .tenant_store()
+      .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
       .await
       .map_err(store_diag)?;
     if !creator.is_some_and(|role| role.can_create_role) {

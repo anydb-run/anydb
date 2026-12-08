@@ -47,6 +47,8 @@ fn ordered_task_li(req: &CoprReq, desc: bool) -> Vec<&CoprTask> {
 
 impl TiKvClient {
   pub(super) async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    // Share one immutable request across every region/store task.
+    let req = Rc::new(req);
     if req.single_page {
       let [task] = req.task_li.as_slice() else {
         return Err(KvError::Coprocessor(
@@ -63,9 +65,6 @@ impl TiKvClient {
       // Paged tasks must stay single-region: TiKV cannot page a batch task.
       // Each region runs its own paging loop, and every page acquires an
       // `AdaptiveWindow` permit of its store.
-      // Share one immutable request across every region task instead of
-      // cloning the full task list once per region.
-      let req = Rc::new(req);
       let mut out = empty_copr_batch(&req);
       if desc {
         // A descending index scan must merge regions from the highest key
@@ -132,27 +131,34 @@ impl TiKvClient {
           .or_default()
           .push(task.clone());
       }
-      if store_map.len() <= 1 {
-        return self.run_store_batch(&req).await;
+      let mut task_li_li: Vec<Rc<[CoprTask]>> = store_map.into_values().map(Rc::from).collect();
+      if task_li_li.len() <= 1 {
+        let task_li = match task_li_li.pop() {
+          Some(task_li) => task_li,
+          None => Rc::from(Vec::new()),
+        };
+        return self.run_store_batch(Rc::clone(&req), task_li).await;
       }
+      let class = copr_class(
+        req.req_type,
+        req.not_fill_cache,
+        req.request_source.as_str(),
+      );
       let mut handle_li = JoinGuard::new();
       let mut out = empty_copr_batch(&req);
-      for (_, task_li) in store_map {
+      for task_li in task_li_li {
         let client = self.clone();
-        let mut sub = req.clone();
-        sub.task_li = task_li;
-        let class = copr_class(
-          req.req_type,
-          req.not_fill_cache,
-          req.request_source.as_str(),
-        );
-        let spawn_sub = sub.clone();
+        let spawn_req = Rc::clone(&req);
+        let spawn_task_li = Rc::clone(&task_li);
         match try_spawn_local_in(class.group(), async move {
-          client.run_store_batch(&spawn_sub).await
+          client.run_store_batch(spawn_req, spawn_task_li).await
         }) {
           Ok(handle) => handle_li.push(handle),
           // No local executor: run this store on the calling task.
-          Err(_) => merge_copr_batch(&mut out, self.run_store_batch(&sub).await?),
+          Err(_) => merge_copr_batch(
+            &mut out,
+            self.run_store_batch(Rc::clone(&req), task_li).await?,
+          ),
         }
       }
       while let Some(joined) = handle_li.join_next().await {

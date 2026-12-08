@@ -14,6 +14,13 @@ use super::{
 };
 use crate::error::{KvError, KvResult};
 
+/// Width of one four-byte fixed chunk cell.
+const FIXED_CELL_LEN_4: usize = 4;
+/// Width of one eight-byte fixed chunk cell.
+const FIXED_CELL_LEN_8: usize = 8;
+/// Width of one encoded `MyDecimal` chunk cell.
+const DECIMAL_CELL_LEN: usize = 40;
+
 /// Decodes one `tipb::SelectResponse` into typed rows.
 ///
 /// Both response encodings are supported. `TypeChunk` reads the columnar
@@ -187,11 +194,13 @@ fn decode_chunk(
 /// Width of one fixed-size chunk element, or `None` for a variable column.
 fn chunk_fixed_len(tp: i32) -> Option<usize> {
   match tp {
-    TP_FLOAT => Some(4),
-    TP_NEW_DECIMAL => Some(40),
-    TP_LONG_LONG | TP_DOUBLE | TP_TIMESTAMP | TP_DATE | TP_DURATION | TP_DATETIME => Some(8),
+    TP_FLOAT => Some(FIXED_CELL_LEN_4),
+    TP_NEW_DECIMAL => Some(DECIMAL_CELL_LEN),
+    TP_LONG_LONG | TP_DOUBLE | TP_TIMESTAMP | TP_DATE | TP_DURATION | TP_DATETIME => {
+      Some(FIXED_CELL_LEN_8)
+    }
     // TiKV stores Tiny, Short, Long, Int24 and Year as eight-byte chunks.
-    1 | 2 | 3 | 9 | 13 => Some(8),
+    1 | 2 | 3 | 9 | 13 => Some(FIXED_CELL_LEN_8),
     _ => None,
   }
 }
@@ -240,102 +249,98 @@ fn decode_chunk_column(cursor: &mut &[u8], field: &FieldType) -> KvResult<Vec<Co
       (Some(offset_li), end)
     }
   };
+  // `take_byte_slice` already proved the payload length, and the offset table
+  // above is monotonic and ends at `data.len()`. The per-row layout is
+  // therefore known up front, so the row loop indexes proven slices instead of
+  // re-checking the same bounds for every cell.
   let data = take_byte_slice(cursor, data_len)?;
+  // The bitmap was taken with exactly `bitmap_len` bytes, so a row index below
+  // `len` always addresses an existing byte.
+  let is_null = |row: usize| bitmap.is_some_and(|bitmap| bitmap[row >> 3] & (1 << (row & 7)) == 0);
   let mut value_li = Vec::with_capacity(len);
-  for row in 0..len {
-    let is_null = bitmap.is_some_and(|bitmap| {
-      bitmap
-        .get(row >> 3)
-        .is_none_or(|byte| byte & (1 << (row & 7)) == 0)
-    });
-    if is_null {
-      value_li.push(CoprValue::Null);
-      continue;
-    }
-    let cell = match (&offset_li, fixed_len) {
-      (Some(offset_li), _) => {
-        let start = *offset_li
-          .get(row)
-          .ok_or(KvError::Coprocessor("missing chunk column offset"))?;
-        let end = *offset_li
-          .get(row + 1)
-          .ok_or(KvError::Coprocessor("missing chunk column offset"))?;
-        if start > end || end > data.len() {
-          return Err(KvError::Coprocessor("chunk column offset out of bounds"));
+  match (fixed_len, offset_li) {
+    (Some(FIXED_CELL_LEN_4), _) => {
+      let (cell_li, _) = data.as_chunks::<FIXED_CELL_LEN_4>();
+      value_li.extend(cell_li.iter().enumerate().map(|(row, cell)| {
+        if is_null(row) {
+          CoprValue::Null
+        } else {
+          decode_fixed4(field, cell)
         }
-        &data[start..end]
-      }
-      (None, Some(width)) => {
-        let start = row
-          .checked_mul(width)
-          .ok_or(KvError::Coprocessor("chunk column offset overflow"))?;
-        let end = start
-          .checked_add(width)
-          .ok_or(KvError::Coprocessor("chunk column offset overflow"))?;
-        data
-          .get(start..end)
-          .ok_or(KvError::Coprocessor("chunk column cell out of bounds"))?
-      }
-      (None, None) => &[],
-    };
-    value_li.push(decode_chunk_value(field, cell));
+      }));
+    }
+    (Some(FIXED_CELL_LEN_8), _) => {
+      let (cell_li, _) = data.as_chunks::<FIXED_CELL_LEN_8>();
+      value_li.extend(cell_li.iter().enumerate().map(|(row, cell)| {
+        if is_null(row) {
+          CoprValue::Null
+        } else {
+          decode_fixed8(field, cell)
+        }
+      }));
+    }
+    (Some(_), _) => {
+      // The only other fixed width is a decimal cell.
+      let (cell_li, _) = data.as_chunks::<DECIMAL_CELL_LEN>();
+      value_li.extend(cell_li.iter().enumerate().map(|(row, cell)| {
+        if is_null(row) {
+          CoprValue::Null
+        } else {
+          decode_chunk_decimal(cell).map_or(CoprValue::Null, CoprValue::Decimal)
+        }
+      }));
+    }
+    (None, Some(offset_li)) => {
+      // `offset_li` has `len + 1` monotonic entries ending at `data.len()`.
+      value_li.extend(offset_li.windows(2).enumerate().map(|(row, pair)| {
+        if is_null(row) {
+          CoprValue::Null
+        } else {
+          decode_variable_cell(field, &data[pair[0]..pair[1]])
+        }
+      }));
+    }
+    (None, None) => {}
   }
   Ok(value_li)
 }
 
-/// Decodes one chunk cell of `field`.
-fn decode_chunk_value(field: &FieldType, raw: &[u8]) -> CoprValue {
+/// Decodes one four-byte fixed cell of `field`.
+fn decode_fixed4(field: &FieldType, cell: &[u8; FIXED_CELL_LEN_4]) -> CoprValue {
   match field.tp {
-    TP_FLOAT => raw
-      .get(..4)
-      .and_then(|raw| raw.try_into().ok())
-      .map_or(CoprValue::Null, |raw| {
-        CoprValue::Float(f64::from(f32::from_le_bytes(raw)))
-      }),
-    TP_DOUBLE => raw
-      .get(..8)
-      .and_then(|raw| raw.try_into().ok())
-      .map_or(CoprValue::Null, |raw| {
-        CoprValue::Float(f64::from_le_bytes(raw))
-      }),
+    TP_FLOAT => CoprValue::Float(f64::from(f32::from_le_bytes(*cell))),
+    _ => CoprValue::Null,
+  }
+}
+
+/// Decodes one eight-byte fixed cell of `field`.
+fn decode_fixed8(field: &FieldType, cell: &[u8; FIXED_CELL_LEN_8]) -> CoprValue {
+  match field.tp {
+    TP_DOUBLE => CoprValue::Float(f64::from_le_bytes(*cell)),
     TP_LONG_LONG | 1 | 2 | 3 | 9 | 13 => {
-      let Some(raw) = raw.get(..8).and_then(|raw| raw.try_into().ok()) else {
-        return CoprValue::Null;
-      };
       if field.flag & UNSIGNED_FLAG != 0 {
-        CoprValue::Uint(u64::from_le_bytes(raw))
+        CoprValue::Uint(u64::from_le_bytes(*cell))
       } else {
-        CoprValue::Int(i64::from_le_bytes(raw))
+        CoprValue::Int(i64::from_le_bytes(*cell))
       }
     }
+    TP_DURATION => CoprValue::Int(i64::from_le_bytes(*cell) / NANO_PER_MICRO),
+    TP_DATE => MyTime::unpack_chunk_bit(u64::from_le_bytes(*cell))
+      .to_unix_day()
+      .map_or(CoprValue::Null, |day| CoprValue::Int(i64::from(day))),
+    TP_TIMESTAMP | TP_DATETIME => MyTime::unpack_chunk_bit(u64::from_le_bytes(*cell))
+      .to_unix_micro()
+      .map_or(CoprValue::Null, CoprValue::Int),
+    _ => CoprValue::Null,
+  }
+}
+
+/// Decodes one variable-width chunk cell of `field`.
+fn decode_variable_cell(field: &FieldType, raw: &[u8]) -> CoprValue {
+  match field.tp {
     TP_BLOB => CoprValue::Bytea(raw.to_vec()),
     // TiDB stores JSON in its own binary representation, not UTF-8 text.
     TP_JSON => CoprValue::Bytea(raw.to_vec()),
-    TP_DURATION => raw
-      .get(..8)
-      .and_then(|raw| raw.try_into().ok())
-      .map_or(CoprValue::Null, |raw| {
-        CoprValue::Int(i64::from_le_bytes(raw) / NANO_PER_MICRO)
-      }),
-    TP_DATE => raw
-      .get(..8)
-      .and_then(|raw| raw.try_into().ok())
-      .map_or(CoprValue::Null, |raw| {
-        MyTime::unpack_chunk_bit(u64::from_le_bytes(raw))
-          .to_unix_day()
-          .map_or(CoprValue::Null, |day| CoprValue::Int(i64::from(day)))
-      }),
-    TP_TIMESTAMP | TP_DATETIME => {
-      raw
-        .get(..8)
-        .and_then(|raw| raw.try_into().ok())
-        .map_or(CoprValue::Null, |raw| {
-          MyTime::unpack_chunk_bit(u64::from_le_bytes(raw))
-            .to_unix_micro()
-            .map_or(CoprValue::Null, CoprValue::Int)
-        })
-    }
-    TP_NEW_DECIMAL => decode_chunk_decimal(raw).map_or(CoprValue::Null, CoprValue::Decimal),
     TP_VECTOR_FLOAT32 => {
       let mut slice = raw;
       match VectorFloat32Ref::decode(&mut slice) {

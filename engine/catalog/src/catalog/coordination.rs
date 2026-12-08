@@ -602,10 +602,49 @@ impl<B: KvClient> Catalog<B> {
     Ok(lock_li)
   }
 
+  /// Deletes one advisory lock only while it still belongs to `owner_id`.
+  ///
+  /// The reclaim path reads a stale holder, then commits with this compare-and-
+  /// delete. A peer that took the lock over in the meantime owns a different
+  /// `owner_id`, so the delete observes a changed row and fails instead of
+  /// erasing a live lease.
+  pub async fn delete_advisory_lock_if_owner(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    id: AdvisoryLockId,
+    owner_id: LeaseOwnerId,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let start_ts = self.backend.tso().await?;
+    let key = advisory_lock_key(tenant_id, db_id, id);
+    let current_raw = self.get_at(&key, start_ts, budget).await?;
+    let Some(current) = current_raw
+      .as_deref()
+      .map(AdvisoryLock::decode)
+      .transpose()?
+    else {
+      return Ok(false);
+    };
+    if current.owner_id != owner_id {
+      return Ok(false);
+    }
+    self
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
+      .await
+  }
+
   /// Deletes one advisory lock regardless of its owner.
   ///
-  /// This is the forced takeover used when the recorded holder's node lease has
-  /// already expired.
+  /// This is a last-resort cleanup; the reclaim paths use
+  /// [`Self::delete_advisory_lock_if_owner`] so a concurrent takeover is never
+  /// erased.
   pub async fn delete_advisory_lock(
     &self,
     tenant_id: u64,
@@ -743,52 +782,5 @@ impl<B: KvClient> Catalog<B> {
         budget,
       )
       .await
-  }
-
-  /// Writes one cross-node cancel signal into the owning node's prefix.
-  pub async fn put_cancel_signal(
-    &self,
-    target_node_id: u64,
-    pid: u32,
-    signal: &CancelSignal,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    self
-      .put_raw(
-        &cancel_signal_key(target_node_id, pid),
-        &signal.encode(),
-        budget,
-      )
-      .await
-  }
-
-  /// Loads one cross-node cancel signal addressed to `target_node_id`.
-  pub async fn get_cancel_signal(
-    &self,
-    target_node_id: u64,
-    pid: u32,
-    budget: TimeoutBudget,
-  ) -> Result<Option<CancelSignal>> {
-    let raw = self
-      .get_raw(&cancel_signal_key(target_node_id, pid), budget)
-      .await?;
-    raw.map(|raw| CancelSignal::decode(&raw)).transpose()
-  }
-
-  /// Lists every cancel signal of one owning node as `(pid, signal)`.
-  pub async fn list_cancel_signal_li(
-    &self,
-    target_node_id: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(u32, CancelSignal)>> {
-    let begin = cancel_signal_prefix(target_node_id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
-    let mut signal_li = Vec::with_capacity(pair_li.len());
-    for (key, raw) in pair_li {
-      let (_, pid) = parse_cancel_signal_key(&key).ok_or(Error::CorruptKey)?;
-      signal_li.push((pid, CancelSignal::decode(&raw)?));
-    }
-    Ok(signal_li)
   }
 }

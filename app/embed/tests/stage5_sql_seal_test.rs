@@ -10,12 +10,13 @@ use std::{
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill};
 use anydb_base::{DatabaseId, OwnedDatum, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{DatabaseMeta, TableMeta, TenantMeta};
+use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_exec::{TABLE_STAT_COL, decode_analyze_resp, stats_key};
 use anydb_kv::{CoprClient, CoprRow, CoprValue, KvBackend, MockTiKvClient};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{RoutineOutput, RoutineVm};
+use anydb_tenant::TenantMeta;
 use anydb_trigger::{
   Event, EventSet, Level, ReplRole, RowImage, StackGuard, Timing, TransitionCapture, TriggerMeta,
   TriggerRunner, TriggerSet,

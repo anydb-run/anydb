@@ -12,12 +12,14 @@ use std::rc::Rc;
 use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleScope, TenantId, TimeoutBudget,
 };
-use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvBackend;
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
 use anydb_pg_proto::{AuthLookup, pg_error};
-use anydb_tenant::{AuthLookup as TenantAuthLookup, TenantPlane, TiKvTenantStore};
+use anydb_tenant::{
+  AuthLookup as TenantAuthLookup, TenantMeta, TenantPlane, TenantRole, TiKvTenantStore,
+};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
@@ -92,6 +94,19 @@ impl PgTenantAuth {
     self.plane.renew_active_lease_li(budget, abort).await
   }
 
+  /// Releases every idle slice whose disconnect grace has elapsed.
+  ///
+  /// # Errors
+  ///
+  /// Returns the `SYS_CONN_LEASE` release failure.
+  pub async fn flush_disconnect_grace(
+    &self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_tenant::Result<usize> {
+    self.plane.flush_disconnect_grace(budget, abort).await
+  }
+
   /// Fills the deployment default tenant into the routing request.
   #[inline]
   fn effective_req<'a>(&'a self, req: &'a EngineLoginReq<'a>) -> EngineLoginReq<'a> {
@@ -108,7 +123,7 @@ impl PgTenantAuth {
   /// row is read, so a tenant-scoped role cannot reach a sibling database.
   async fn resolve_database(
     &self,
-    role: &RoleMeta,
+    role: &TenantRole,
     name: &str,
     tenant_id: TenantId,
   ) -> Result<DatabaseMeta, BaseError> {
@@ -178,9 +193,10 @@ impl EngineAuthSpi for PgTenantAuth {
     let tenant_id = tenant_lookup.identity.tenant_id;
     let role = self
       .engine
-      .catalog
+      .tenant_store()
       .get_role(
         tenant_id,
+        EngineKind::Pg,
         tenant_lookup.identity.role_id,
         TimeoutBudget::empty(),
       )
@@ -273,7 +289,7 @@ fn role_cap_from_conn_limit(conn_limit: i32) -> Option<u32> {
 pub fn session_identity(
   tenant: &TenantMeta,
   database: &DatabaseMeta,
-  role: &RoleMeta,
+  role: &TenantRole,
 ) -> SessionIdentity {
   SessionIdentity {
     engine: EngineKind::Pg,
@@ -295,19 +311,14 @@ pub fn session_identity(
 
 /// Builds one resolved login from catalog descriptors.
 #[must_use]
-pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: RoleMeta) -> AuthLookup {
+pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: TenantRole) -> AuthLookup {
   let identity = session_identity(&tenant, &database, &role);
-  let credential = role
-    .scram_verifier
-    .as_ref()
-    .map_or(AuthCredential::None, |raw| {
-      AuthCredential::ScramSha256(raw.clone())
-    });
+  let credential = role.scram_verifier().map_or(AuthCredential::None, |raw| {
+    AuthCredential::ScramSha256(raw.to_vec())
+  });
   AuthLookup {
     identity,
-    valid_until_us: role
-      .valid_until_us
-      .and_then(|value| u64::try_from(value).ok()),
+    valid_until_us: role.valid_until_us,
     credential,
     bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,

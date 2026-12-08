@@ -109,26 +109,37 @@ impl TiKvClient {
           }
         }
       } else {
-        type RegionMutationEntry = (Rc<RegionMeta>, Vec<kvrpcpb::Mutation>);
+        type RegionMutationEntry = (Rc<RegionMeta>, Rc<Vec<kvrpcpb::Mutation>>);
         let mut handle_li = JoinGuard::new();
         let mut seq_fallback: Option<Vec<RegionMutationEntry>> = None;
         for (_, (meta, mutation_li)) in group {
           if let Some(rem) = seq_fallback.as_mut() {
-            rem.push((meta, mutation_li));
+            rem.push((meta, Rc::new(mutation_li)));
             continue;
           }
           let client = self.clone();
           let shared_ref = Rc::clone(&shared);
-          let meta_cloned = Rc::clone(&meta);
-          let mut_copy = mutation_li.clone();
+          let spawn_meta = Rc::clone(&meta);
+          let mutation_rc = Rc::new(mutation_li);
+          let spawn_mutation = Rc::clone(&mutation_rc);
           match try_spawn_local_in(OLTP_GROUP, async move {
             client
-              .prewrite_region(&meta_cloned, mut_copy, &shared_ref, false)
+              .prewrite_region(
+                &spawn_meta,
+                unwrap_or_clone_mutation(spawn_mutation),
+                &shared_ref,
+                false,
+              )
               .await
           }) {
-            Ok(handle) => handle_li.push(handle),
+            Ok(handle) => {
+              // Drop the local reference so the task's `Rc` is the only strong
+              // reference and unwraps without cloning.
+              drop(mutation_rc);
+              handle_li.push(handle);
+            }
             Err(_) => {
-              seq_fallback = Some(vec![(meta, mutation_li)]);
+              seq_fallback = Some(vec![(meta, mutation_rc)]);
             }
           }
         }
@@ -164,7 +175,7 @@ impl TiKvClient {
               break;
             }
             match self
-              .prewrite_region(&meta, mutation_li, &shared, false)
+              .prewrite_region(&meta, unwrap_or_clone_mutation(mutation_li), &shared, false)
               .await
             {
               Ok(PrewriteRegionOutcome::Done {
@@ -242,7 +253,7 @@ impl TiKvClient {
             req.budget,
             |ctx| {
               let mut attempt = call.clone();
-              attempt.context = Some(ctx.clone());
+              attempt.context = Some(ctx);
               tikvpb::batch_req::Cmd::BatchRollback(attempt)
             },
             pick_batch_rollback,
@@ -577,7 +588,7 @@ impl TiKvClient {
             req.budget,
             |ctx| {
               let mut attempt = call.clone();
-              attempt.context = Some(ctx.clone());
+              attempt.context = Some(ctx);
               tikvpb::batch_req::Cmd::PessimisticRollback(attempt)
             },
             pick_pessimistic_rollback,
@@ -665,7 +676,7 @@ impl TiKvClient {
             req.budget,
             |ctx| {
               let mut attempt = call.clone();
-              attempt.context = Some(ctx.clone());
+              attempt.context = Some(ctx);
               tikvpb::batch_req::Cmd::ResolveLock(attempt)
             },
             pick_resolve_lock,
@@ -741,7 +752,7 @@ impl TiKvClient {
               req.budget,
               |ctx| {
                 let mut attempt = call.clone();
-                attempt.context = Some(ctx.clone());
+                attempt.context = Some(ctx);
                 tikvpb::batch_req::Cmd::Flush(attempt)
               },
               pick_flush,
@@ -779,4 +790,9 @@ impl TiKvClient {
       return Ok(());
     }
   }
+}
+
+/// Unwraps a shared mutation list, cloning only when the `Rc` is still shared.
+fn unwrap_or_clone_mutation(rc: Rc<Vec<kvrpcpb::Mutation>>) -> Vec<kvrpcpb::Mutation> {
+  Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone())
 }

@@ -1,5 +1,6 @@
 //! Object-level persistence and reload bridge over `anydb_catalog`.
 
+use anydb_tenant::TiKvTenantStore;
 mod codec;
 mod tier2_codec;
 mod txn;
@@ -592,7 +593,8 @@ pub(crate) async fn load_catalog_snapshot(
   catalog: &Catalog<KvBackend>,
   budget: TimeoutBudget,
 ) -> Result<Option<LoadedCatalog>> {
-  let tenant_li = catalog.list_tenant_li(budget).await?;
+  let tenant_store = TiKvTenantStore::new(catalog.backend().clone());
+  let tenant_li = tenant_store.list_tenant_li(budget).await?;
   if tenant_li.is_empty() {
     return Ok(None);
   }

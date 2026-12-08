@@ -20,7 +20,7 @@ use anydb_base::{
 use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, Error as CatalogError,
   IndexMeta, MariaDbTableExt, MetaObject, ReplicaIdentity, SchemaState, TableExt, TableExtList,
-  TableKey, TableMeta, TenantMeta,
+  TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
 use anydb_kv::{KeyspaceCodec, KvBackend, MockCluster, MockTiKvClient};
@@ -29,6 +29,7 @@ use anydb_sql_ir::{
   ConstraintKind as IrConstraintKind, IrExpr, ObjectName, TableConstraint, TableDef, TypeMod,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg};
+use anydb_tenant::{EnabledEngineSet, TenantMeta, TiKvTenantStore};
 use hipstr::LocalHipStr;
 
 use crate::{acl::AclStore, error::Error};
@@ -390,28 +391,28 @@ impl MariaDbEngine {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
-    if self
-      .catalog
+    let tenant_store = TiKvTenantStore::new(self.catalog.backend().clone());
+    let tenant = tenant_store
       .get_tenant(tenant_id, budget)
       .await
-      .map_err(catalog_err)?
-      .is_none()
-    {
+      .map_err(|err| SqlErr::internal(format!("tenant failure: {err}")))?;
+    if tenant.is_none() {
       let tenant = TenantMeta {
         tenant_id,
         name: LocalHipStr::from(tenant_id.get().to_string()),
-        catalog_epoch: 0,
+        enabled_engine_set: EnabledEngineSet::ALL,
         ..TenantMeta::default()
       };
-      self
-        .catalog
-        .register_tenant(&tenant, budget)
+      tenant_store
+        .upsert_tenant(&tenant, budget)
         .await
-        .map_err(catalog_err)?;
+        .map_err(|err| SqlErr::internal(format!("tenant failure: {err}")))?;
     }
+    let tenant_policy =
+      tenant.map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
     self
       .catalog
-      .register_database(tenant_id, &meta, budget)
+      .register_database(tenant_id, &meta, tenant_policy, budget)
       .await
       .map_err(catalog_err)?;
     let schema = MetaObject {

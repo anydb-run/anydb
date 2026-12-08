@@ -1,13 +1,14 @@
 //! Single-core TSO micro-batcher.
 
+use core::mem::take;
 use std::{
   cell::{Cell, RefCell},
-  mem::take,
   rc::Rc,
 };
 
 use anydb_base::Tso;
 use hio::{
+  JoinHandle,
   sync::{Notify, oneshot},
   try_spawn_local, yield_now,
 };
@@ -41,25 +42,13 @@ impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
 struct BatchState<S> {
   source: S,
   pending: RefCell<Vec<oneshot::Sender<KvResult<u64>>>>,
-  notify: Notify,
-  /// Whether the resident per-core drainer task was spawned.
-  started: Cell<bool>,
+  /// Wakes the resident drainer; the task owns its own handle so it never
+  /// keeps the batch state alive across the wait.
+  notify: Rc<Notify>,
   last: Cell<u64>,
 }
 
 impl<S: TsoSource> BatchState<S> {
-  /// Resident per-core drainer: sleeps until a caller enqueues a waiter.
-  ///
-  /// One task stays parked on the notifier for the core lifetime, so a burst
-  /// never pays for a `try_spawn_local` per request and no double yield is
-  /// needed to coalesce siblings.
-  async fn drain_forever(&self) {
-    loop {
-      self.notify.notified().await;
-      self.drain_once().await;
-    }
-  }
-
   /// Drains every waiter currently queued, one ordered batch at a time.
   ///
   /// A single resident drainer consumes one ordered stream instead of opening
@@ -131,9 +120,46 @@ impl<S: TsoSource> BatchState<S> {
   }
 }
 
+/// Owns the resident drainer task so the last [`TsoBatcher`] clone stops it.
+///
+/// The task itself only holds a `Weak` reference to [`BatchState`], so a
+/// dropped batch state is collected immediately while the task is parked. The
+/// guard cancels the task on drop instead of leaving it resident forever.
+struct TsoGuard {
+  task: RefCell<Option<JoinHandle<()>>>,
+}
+
+impl TsoGuard {
+  fn new() -> Self {
+    Self {
+      task: RefCell::new(None),
+    }
+  }
+
+  /// Installs the drainer handle unless one is already resident.
+  fn install(&self, handle: JoinHandle<()>) {
+    *self.task.borrow_mut() = Some(handle);
+  }
+
+  /// Whether the resident drainer already runs.
+  #[inline]
+  fn started(&self) -> bool {
+    self.task.borrow().is_some()
+  }
+}
+
+impl Drop for TsoGuard {
+  fn drop(&mut self) {
+    if let Some(task) = self.task.get_mut().take() {
+      task.cancel();
+    }
+  }
+}
+
 /// Micro-batcher turning every pending `tso()` call in one tick into one RPC.
 pub struct TsoBatcher<S> {
   state: Rc<BatchState<S>>,
+  guard: Rc<TsoGuard>,
 }
 
 impl<S: TsoSource + 'static> TsoBatcher<S> {
@@ -143,10 +169,10 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
       state: Rc::new(BatchState {
         source,
         pending: RefCell::new(Vec::new()),
-        notify: Notify::new(),
-        started: Cell::new(false),
+        notify: Rc::new(Notify::new()),
         last: Cell::new(0),
       }),
+      guard: Rc::new(TsoGuard::new()),
     }
   }
 
@@ -154,20 +180,29 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
   pub async fn tso(&self) -> KvResult<u64> {
     let (tx, rx) = oneshot::channel();
     self.state.pending.borrow_mut().push(tx);
-    if !self.state.started.get() {
+    let mut resident = self.guard.started();
+    if !resident {
       // The drainer inherits the caller's scheduling group, so it is polled in
-      // the same ring as the tasks it serves.
-      let state = Rc::clone(&self.state);
-      if try_spawn_local(async move {
-        state.drain_forever().await;
-      })
-      .is_ok()
-      {
-        self.state.started.set(true);
+      // the same ring as the tasks it serves. It upgrades the weak state only
+      // while draining, so dropping the last `TsoBatcher` never leaves the
+      // resident task holding the source alive.
+      let notify = Rc::clone(&self.state.notify);
+      let weak = Rc::downgrade(&self.state);
+      if let Ok(handle) = try_spawn_local(async move {
+        loop {
+          notify.notified().await;
+          let Some(state) = weak.upgrade() else {
+            return;
+          };
+          state.drain_once().await;
+        }
+      }) {
+        self.guard.install(handle);
+        resident = true;
       }
     }
     self.state.notify.notify_one();
-    if !self.state.started.get() {
+    if !resident {
       // No local executor: drain on the calling task so a timestamp is never
       // left waiting for a task that cannot run.
       self.state.drain_once().await;
@@ -189,6 +224,7 @@ impl<S> Clone for TsoBatcher<S> {
   fn clone(&self) -> Self {
     Self {
       state: Rc::clone(&self.state),
+      guard: Rc::clone(&self.guard),
     }
   }
 }

@@ -11,7 +11,7 @@ pub(crate) struct EmbedCatalog {
   pub view_li: Vec<ViewMeta>,
   pub sequence_li: Vec<SequenceMeta>,
   pub enum_li: Vec<EnumTypeMeta>,
-  pub role_li: Vec<RoleMeta>,
+  pub role_li: Vec<TenantRole>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
   pub trigger_li: Vec<TriggerMeta>,
   pub publication_li: Vec<PublicationMeta>,

@@ -177,17 +177,17 @@ impl MetaSource for SnapshotSource {
     &self.role_member_li
   }
 
-  fn role_at(&self, tenant: TenantId, index: usize) -> Option<RoleMeta> {
+  fn role_at(&self, tenant: TenantId, index: usize) -> Option<TenantRole> {
     let slot = *self.role_index.get(&tenant.get())?.get(index)?;
     self.role_li.get(slot).cloned()
   }
 
-  fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<RoleMeta> {
+  fn role_by_oid(&self, tenant: TenantId, oid: u32) -> Option<TenantRole> {
     let slot = self.role_oid_index.get(&(tenant.get(), oid))?;
     self.role_li.get(*slot).cloned()
   }
 
-  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<RoleMeta> {
+  fn role_by_id(&self, tenant: TenantId, role_id: RoleId) -> Option<TenantRole> {
     let slot = self.role_id_index.get(&(tenant.get(), role_id.get()))?;
     self.role_li.get(*slot).cloned()
   }

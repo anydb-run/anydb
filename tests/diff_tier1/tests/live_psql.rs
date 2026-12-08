@@ -1,5 +1,6 @@
 //! Live PostgreSQL 19 wire compatibility with the host `/usr/bin/psql`.
 
+use anydb_base::EngineKind;
 mod test_support;
 
 use std::{process::Command, rc::Rc, time::Duration};
@@ -88,12 +89,12 @@ async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), Te
     .tenant("anydb")
     .ok_or("default tenant missing")?;
   let mut role = engine
-    .catalog
-    .get_role_by_name(tenant_id, "anydb", TimeoutBudget::empty())
+    .tenant_store()
+    .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
     .await?
     .ok_or("default role missing")?;
   let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
-  role.scram_verifier = Some(secret.encode().into_bytes());
+  role.set_scram_verifier(Some(secret.encode().into_bytes()));
   engine.alter_role(&role).await?;
 
   let server_cfg = ServerCfg {

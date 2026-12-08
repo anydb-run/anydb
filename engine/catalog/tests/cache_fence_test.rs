@@ -3,12 +3,12 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling,
+  ColId, DatabaseId, EngineKind, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   BoundedLru, CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
-  FIRST_USER_OID, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
+  FIRST_USER_OID, MetaObject, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
 use anydb_kv::{
   CdcEvent, CdcOp, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity,
@@ -226,7 +226,10 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   ));
   // Tenant and role identity rows belong to the tenant control plane and must
   // never wipe this cache.
-  for key in [anydb_catalog::tenant_key(1), anydb_catalog::role_key(1, 2)] {
+  for key in [
+    anydb_tenant::tenant_key(TenantId::new(1)),
+    anydb_tenant::tenant_role_key(TenantId::new(1), EngineKind::Pg, RoleId::new(2)),
+  ] {
     assert!(project(key.clone(), Vec::new()).is_none(), "{key:?}");
   }
   Ok(())
@@ -410,7 +413,22 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     let catalog = Rc::new(Catalog::new(client)?);
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), budget)
+      .register_database(TenantId::new(1), &database(), None, budget)
+      .await?;
+    catalog
+      .register_schema(
+        &MetaObject {
+          tenant_id: TenantId::new(1),
+          db_id: DatabaseId::new(2),
+          schema_id: SchemaId::new(1),
+          object_id: 1,
+          name: "public".into(),
+          pg_oid: 0,
+          version: 1,
+          payload: Vec::new(),
+        },
+        budget,
+      )
       .await?;
     let meta = table(1, 2, 3);
     catalog.register_table(&meta, 1, budget).await?;

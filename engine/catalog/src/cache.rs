@@ -166,6 +166,7 @@ pub struct CatalogCache {
   min_epoch: RefCell<HashMap<TableKey, u64>>,
   name_slot: RefCell<NameSlot>,
   name_cap: usize,
+  name_gen: Cell<u64>,
 }
 
 impl CatalogCache {
@@ -178,6 +179,7 @@ impl CatalogCache {
       min_epoch: RefCell::new(HashMap::default()),
       name_slot: RefCell::new(HashMap::default()),
       name_cap: cap.saturating_mul(4).max(64),
+      name_gen: Cell::new(0),
     })
   }
 
@@ -241,9 +243,49 @@ impl CatalogCache {
     self.insert_name(tenant_id, db_id, schema_id, name, Some(table_id));
   }
 
+  /// Remembers one resolved table name only when no invalidation intervened.
+  ///
+  /// The caller captures [`Self::name_generation`] before the directory scan;
+  /// a mismatch means the scanned snapshot may predate a committed DDL, so the
+  /// hint is dropped instead of hiding the new name.
+  pub fn name_remember_if_generation(
+    &self,
+    key: (u64, u64, u64, &str),
+    table_id: TableId,
+    generation: u64,
+  ) -> bool {
+    if self.name_generation() != generation {
+      return false;
+    }
+    self.name_remember(key.0, key.1, key.2, key.3, table_id);
+    true
+  }
+
   /// Remembers that one table name does not exist.
   pub fn name_remember_absent(&self, tenant_id: u64, db_id: u64, schema_id: u64, name: &str) {
     self.insert_name(tenant_id, db_id, schema_id, name, None);
+  }
+
+  /// Remembers one absent table name only when no invalidation intervened.
+  pub fn name_remember_absent_if_generation(
+    &self,
+    key: (u64, u64, u64, &str),
+    generation: u64,
+  ) -> bool {
+    if self.name_generation() != generation {
+      return false;
+    }
+    self.name_remember_absent(key.0, key.1, key.2, key.3);
+    true
+  }
+
+  /// Current generation of the lazy name hint map.
+  ///
+  /// Every invalidation that clears the map also advances this counter, so a
+  /// lookup can detect that its scanned snapshot is no longer authoritative.
+  #[inline]
+  pub fn name_generation(&self) -> u64 {
+    self.name_gen.get()
   }
 
   /// Bounded lazy insert of one name hint.
@@ -258,6 +300,7 @@ impl CatalogCache {
     let mut slot = self.name_slot.borrow_mut();
     if slot.len() >= self.name_cap {
       slot.clear();
+      self.name_gen.set(self.name_gen.get().saturating_add(1));
     }
     slot.insert(
       (tenant_id, db_id, schema_id, LocalHipStr::from(name)),
@@ -268,6 +311,7 @@ impl CatalogCache {
   /// Drops every name hint; invalidations are rare and the map is bounded.
   fn clear_name(&self) {
     self.name_slot.borrow_mut().clear();
+    self.name_gen.set(self.name_gen.get().saturating_add(1));
   }
 
   /// Returns the current invalidation watermark observed for `key`.
@@ -442,6 +486,24 @@ impl CatalogCache {
     self
       .entry
       .remove_where(|key, _| key.tenant_id == tenant_id && key.db_id == db_id)
+      .len()
+  }
+
+  /// Drops every cached table and name hint of one tenant.
+  ///
+  /// A tenant control-plane change must not clear sibling tenants: the cache is
+  /// partitioned by tenant id, so only that tenant's entries and hints are
+  /// removed while the global fence still rejects a concurrent stale load.
+  pub fn remove_tenant(&self, tenant_id: u64) -> usize {
+    {
+      let mut slot = self.name_slot.borrow_mut();
+      slot.retain(|(tenant, ..), _| *tenant != tenant_id);
+      self.name_gen.set(self.name_gen.get().saturating_add(1));
+    }
+    self.fence_all();
+    self
+      .entry
+      .remove_where(|key, _| key.tenant_id == tenant_id)
       .len()
   }
 

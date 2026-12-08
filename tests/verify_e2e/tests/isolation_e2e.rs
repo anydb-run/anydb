@@ -14,7 +14,7 @@ use anydb_base::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId,
   TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
-use anydb_catalog::Error as CatalogError;
+use anydb_catalog::{Error as CatalogError, TenantPolicy};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{
   GcPd, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster, MockTiKvClient, TiKvTxn, TxnCfg,
@@ -153,9 +153,19 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
       ..TENANT_CEILING
     };
     database_meta.timeout_ceiling = wider;
+    let tenant_policy = engine
+      .tenant_store()
+      .get_tenant(tenant.tenant_id, TimeoutBudget::empty())
+      .await?
+      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
     let error = engine
       .catalog
-      .update_database(tenant.tenant_id, &database_meta, TimeoutBudget::empty())
+      .update_database(
+        tenant.tenant_id,
+        &database_meta,
+        tenant_policy,
+        TimeoutBudget::empty(),
+      )
       .await
       .err()
       .ok_or_else(|| message("wider database ceiling was accepted"))?;
@@ -163,14 +173,18 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
 
     // The same guard applies to roles.
-    let mut role_meta = engine
-      .catalog
-      .get_role(tenant.tenant_id, _role.role_id, TimeoutBudget::empty())
+    let tenant_store = engine.tenant_store();
+    let mut role_meta = tenant_store
+      .get_role(
+        tenant.tenant_id,
+        EngineKind::Pg,
+        _role.role_id,
+        TimeoutBudget::empty(),
+      )
       .await?
       .ok_or_else(|| message("seeded role missing"))?;
     role_meta.timeout_ceiling.lock_ms = TENANT_CEILING.lock_ms + 1;
-    let error = engine
-      .catalog
+    let error = tenant_store
       .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
@@ -227,16 +241,26 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert_ne!(shared_a.role_id, shared_b.role_id);
     assert_eq!(
       engine
-        .catalog
-        .get_role_by_name(tenant_a.tenant_id, "shared", TimeoutBudget::empty())
+        .tenant_store()
+        .get_role_by_name(
+          tenant_a.tenant_id,
+          EngineKind::Pg,
+          "shared",
+          TimeoutBudget::empty()
+        )
         .await?
         .map(|meta| meta.role_id),
       Some(shared_a.role_id)
     );
     assert_eq!(
       engine
-        .catalog
-        .get_role_by_name(tenant_b.tenant_id, "shared", TimeoutBudget::empty())
+        .tenant_store()
+        .get_role_by_name(
+          tenant_b.tenant_id,
+          EngineKind::Pg,
+          "shared",
+          TimeoutBudget::empty()
+        )
         .await?
         .map(|meta| meta.role_id),
       Some(shared_b.role_id)
@@ -244,8 +268,13 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     // The role id is tenant scoped, so a foreign id never resolves.
     assert!(
       engine
-        .catalog
-        .get_role(tenant_a.tenant_id, shared_b.role_id, TimeoutBudget::empty())
+        .tenant_store()
+        .get_role(
+          tenant_a.tenant_id,
+          EngineKind::Pg,
+          shared_b.role_id,
+          TimeoutBudget::empty()
+        )
         .await?
         .is_none()
     );

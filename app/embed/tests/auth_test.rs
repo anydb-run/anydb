@@ -8,7 +8,7 @@ use std::{
 
 use anydb::{AnyDbConfig, EngineCtx, PgTenantAuth};
 use anydb_base::{
-  EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
+  AuthCredential, EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_pg_proto::AuthLookup;
@@ -113,11 +113,13 @@ fn non_login_role_is_rejected() -> TestResult {
     let (tenant, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let group = anydb_catalog::RoleMeta {
+    let group = anydb_tenant::TenantRole {
       role_id: RoleId::new(77),
       tenant_id: tenant.tenant_id,
+      engine: EngineKind::Pg,
       pg_oid: 9001,
       name: "grp".into(),
+      credential: AuthCredential::None,
       scope: RoleScope::DatabaseScoped,
       allowed_db_id: Some(database.db_id),
       can_login: false,
@@ -127,7 +129,6 @@ fn non_login_role_is_rejected() -> TestResult {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      scram_verifier: None,
       timeout_ceiling: TimeoutCeiling::default(),
     };
     engine.register_role(&group).await?;
@@ -258,6 +259,9 @@ fn distributed_lease_coordinates_the_connection_cap() -> TestResult {
     let engine = capped_engine(1).await?;
     let auth_a = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let auth_b = PgTenantAuth::new(Rc::clone(&engine), 1, Some("acme"))?;
+    // This test asserts that a released quota slice is immediately available.
+    auth_a.plane().set_disconnect_grace_ms(0);
+    auth_b.plane().set_disconnect_grace_ms(0);
     let req = login_req("alice", "acme_db", None, None);
     let info_a = lookup(&auth_a, &req).await?;
     let info_b = lookup(&auth_b, &req).await?;

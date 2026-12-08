@@ -7,7 +7,7 @@ use anydb::{
   EmbedReplBackend, EmbedSqlSession, EngineCtx,
   instance::{DEFAULT_ROLE, DEFAULT_TENANT},
 };
-use anydb_base::TimeoutBudget;
+use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{PgResult, ServerSecret};
 use anydb_pg_repl::{PgReplService, ReplConfig};
@@ -21,20 +21,25 @@ pub(super) async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
     return Ok(());
   };
   let Some(mut role) = engine
-    .catalog
-    .get_role_by_name(tenant_id, DEFAULT_ROLE, TimeoutBudget::empty())
+    .tenant_store()
+    .get_role_by_name(
+      tenant_id,
+      EngineKind::Pg,
+      DEFAULT_ROLE,
+      TimeoutBudget::empty(),
+    )
     .await
     .map_err(|err| Error::Server(err.to_string()))?
   else {
     return Ok(());
   };
-  if role.scram_verifier.is_some() {
+  if role.scram_verifier().is_some() {
     return Ok(());
   }
   let pass = var("ANYDB_PASSWORD").unwrap_or_else(|_| String::from("secret"));
   let secret = ServerSecret::from_password(pass.as_bytes(), b"anydb-salt", 4096)
     .map_err(|err| Error::Server(err.to_string()))?;
-  role.scram_verifier = Some(secret.encode().into_bytes());
+  role.set_scram_verifier(Some(secret.encode().into_bytes()));
   engine
     .alter_role(&role)
     .await

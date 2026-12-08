@@ -8,7 +8,7 @@
 use core::{future::Future, time::Duration};
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_base::TimeoutBudget;
 use hio::{Either, sync::AbortToken, time::sleep};
 
 use crate::{error::FlowError, stream::with_budget};
@@ -199,24 +199,6 @@ pub(crate) fn precheck(
     Some(kind) => Err(FlowError::Timeout(kind)),
     None => Ok(()),
   }
-}
-
-/// Timeout kind reported once an effective deadline has fired.
-///
-/// The runtime timer may fire from a virtual clock that runs ahead of
-/// `Instant::now`, so the caller's injected clock reading `at` is consulted
-/// first; when it has not caught up yet the earliest configured deadline still
-/// identifies the exact kind. Passing `at` in keeps tests on their virtual
-/// clock instead of reaching around them with `Instant::now`.
-pub(crate) fn budget_timeout_kind(budget: TimeoutBudget, at: Instant) -> TimeoutKind {
-  budget
-    .expired_kind(at)
-    .or_else(|| {
-      budget
-        .effective_deadline()
-        .and_then(|d| budget.expired_kind(d))
-    })
-    .unwrap_or(TimeoutKind::Statement)
 }
 
 /// Runs `op` until it succeeds, a non-replayable class is returned, the attempt

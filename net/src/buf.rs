@@ -192,7 +192,8 @@ impl RecvBuf {
   ///
   /// The caller proves the span lies within `start <= len`, `start <= end`,
   /// `end <= cap` and the driver's `u32` offset limit. An out-of-bounds span
-  /// returns the original buffer unchanged instead of losing cached bytes.
+  /// returns the original buffer unchanged; a slice-construction failure that
+  /// contradicts those checks returns an error and an empty heap block.
   pub async fn read_into<S: AsyncReadRent>(
     self,
     io: &mut S,
@@ -209,17 +210,26 @@ impl RecvBuf {
     }
     match self {
       Self::Pooled(inner) => {
-        // The window was validated above, so `Slice::new_mut` cannot reject it;
-        // the buffer therefore stays leased instead of falling back to a fresh
-        // heap block that would lose the cached bytes.
-        let view = Slice::new_mut(inner, start, end)
-          .expect("receive window was validated before the slice was built");
+        let Ok(view) = Slice::new_mut(inner, start, end) else {
+          return (
+            // The pre-checks above already reject every invalid span, so this
+            // branch only guards against a library-side mismatch.
+            Err(IoError::invalid_input("invalid receive slice")),
+            Self::Heap(Vec::new()),
+          );
+        };
         let (res, view) = io.read(view).await;
         (res, Self::Pooled(view.into_inner()))
       }
       Self::Heap(vec) => {
-        let view = Slice::new_mut(vec, start, end)
-          .expect("receive window was validated before the slice was built");
+        let Ok(view) = Slice::new_mut(vec, start, end) else {
+          return (
+            // The pre-checks above already reject every invalid span, so this
+            // branch only guards against a library-side mismatch.
+            Err(IoError::invalid_input("invalid receive slice")),
+            Self::Heap(Vec::new()),
+          );
+        };
         let (res, view) = io.read(view).await;
         (res, Self::Heap(view.into_inner()))
       }

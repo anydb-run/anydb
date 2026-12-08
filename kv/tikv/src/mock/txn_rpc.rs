@@ -28,7 +28,7 @@ impl MockTiKvClient {
       .map(|key| self.keyspace.pack_key(key))
       .collect();
     let mut state = self.cluster.state.borrow_mut();
-    for entry in &req.mutation_li {
+    for entry in req.mutation_li.iter() {
       let physical = self.keyspace.pack_key(&entry.key);
       let value = match entry.op {
         MutOp::Put => Some(entry.value.clone()),
@@ -67,7 +67,7 @@ impl KvTxnRpc for MockTiKvClient {
       }
       state.one_pc_enabled && req.try_one_pc
     };
-    for entry in &req.mutation_li {
+    for entry in req.mutation_li.iter() {
       let physical = self.keyspace.pack_key(&entry.key);
       // A pessimistic transaction that holds a lock checks at `for_update_ts`,
       // not at `start_ts`, so the assertions and the conflict probe observe
@@ -231,7 +231,7 @@ impl KvTxnRpc for MockTiKvClient {
   }
 
   async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    for entry in &req.mutation_li {
+    for entry in req.mutation_li.iter() {
       let physical = self.keyspace.pack_key(&entry.key);
       let value = match entry.op {
         MutOp::Put => Some(entry.value.clone()),

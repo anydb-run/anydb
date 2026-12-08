@@ -8,13 +8,21 @@
 //! isolation can never both oversell the same cap. The commit itself is
 //! delegated to the single catalog transaction kernel.
 
+mod crud;
 mod write;
 
-use core::future::Future;
+use core::{
+  future::Future,
+  mem::replace,
+  pin::Pin,
+  task::{Context, Poll},
+};
 use std::time::{Duration, Instant};
 
 use anydb_base::{LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms};
-use anydb_catalog::{NodeLease, commit_mutation_li_at, is_cas_conflict, node_lease_prefix};
+use anydb_catalog::{
+  NodeLease, commit_mutation_li_at, is_cas_conflict, node_lease_key, node_lease_prefix,
+};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hio::time::sleep;
@@ -112,17 +120,15 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
 
   /// Reads one key at `ts`, returning its value when it exists.
   async fn get_one(&self, key: &[u8], ts: u64, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      })
-      .await?;
+    let req = GetReq {
+      key_li: vec![key.to_vec()],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(REQUEST_SOURCE.into()),
+    };
+    let value_li = self.backend.get(req).await?;
     Ok(value_li.into_iter().next().flatten())
   }
 
@@ -271,12 +277,12 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
     let mut row_li = vec![(main_key, main_raw), (name_key, name_raw)];
     // The four child directories are independent prefixes, so one cold load
     // scans them concurrently instead of paying four sequential round trips.
-    let (alloc_pair, role_pair) = hio::join(
+    let (alloc_pair, role_pair) = Join2::new(
       self.scan_prefix(engine_alloc_prefix(tenant_id), read_ts, budget),
       self.scan_prefix(tenant_role_prefix(tenant_id), read_ts, budget),
     )
     .await;
-    let (acl_pair, binding_pair) = hio::join(
+    let (acl_pair, binding_pair) = Join2::new(
       self.scan_prefix(acl_prefix(tenant_id), read_ts, budget),
       self.scan_prefix(platform_binding_prefix(tenant_id), read_ts, budget),
     )
@@ -472,14 +478,18 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvTenantStore<B> {
         return Err(Error::LeaseLost);
       }
       // A slice whose owning node heartbeat expired can never be extended; the
-      // node must reserve under a fresh lease identity.
-      if self
-        .node_expire_slot(start_ts, budget)
+      // node must reserve under a fresh lease identity. This is one point read:
+      // a full node-lease scan would be O(nodes) on every renewal.
+      // A missing row means the node never registered a lease, which is not
+      // proof of death; only an explicit expired lease blocks the renewal.
+      if let Some(lease_raw) = self
+        .get_one(&node_lease_key(slice.node_id.get()), start_ts, budget)
         .await?
-        .get(&slice.node_id.get())
-        .is_some_and(|expire| *expire <= now_ms)
       {
-        return Err(Error::LeaseLost);
+        let lease = NodeLease::decode(&lease_raw).map_err(|_| Error::CorruptValue)?;
+        if lease.expire_ts_ms <= now_ms {
+          return Err(Error::LeaseLost);
+        }
       }
       let renewed = ConnLeaseSlice {
         expires_at_ms: now_ms.saturating_add(ttl_ms),
@@ -624,4 +634,84 @@ fn next_key(last: &[u8]) -> Vec<u8> {
   next.extend_from_slice(last);
   next.push(0);
   next
+}
+
+/// In-place state slot of one branch inside [`Join2`].
+enum JoinSlot<F: Future> {
+  Pending(F),
+  Done(F::Output),
+  Taken,
+}
+
+impl<F: Future> JoinSlot<F> {
+  /// Polls a pending branch in place, replacing it with `Done` when ready.
+  fn poll_slot(mut slot: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+    // SAFETY: `Pending` is only polled in place and never moved out; once ready it is
+    // replaced atomically via `Pin::set`.
+    let inner = unsafe { slot.as_mut().get_unchecked_mut() };
+    let Poll::Ready(out) = (match inner {
+      Self::Pending(fut) => {
+        // SAFETY: `fut` remains pinned inside `slot` until replaced with `Done`.
+        unsafe { Pin::new_unchecked(fut) }.poll(cx)
+      }
+      Self::Done(_) | Self::Taken => return true,
+    }) else {
+      return false;
+    };
+    slot.set(Self::Done(out));
+    true
+  }
+
+  /// Extracts a completed output without moving any pending future.
+  fn take_done(slot: Pin<&mut Self>) -> Option<F::Output> {
+    // SAFETY: Guarded by `matches!(inner, Self::Done(_))`, so no `Pending` future is moved.
+    let inner = unsafe { slot.get_unchecked_mut() };
+    if !matches!(inner, Self::Done(_)) {
+      return None;
+    }
+    match replace(inner, Self::Taken) {
+      Self::Done(out) => Some(out),
+      Self::Pending(_) | Self::Taken => None,
+    }
+  }
+}
+
+/// Lightweight concurrent two-future join without parameter duplication.
+struct Join2<A: Future, B: Future> {
+  a: JoinSlot<A>,
+  b: JoinSlot<B>,
+}
+
+impl<A: Future, B: Future> Join2<A, B> {
+  fn new(a: A, b: B) -> Self {
+    Self {
+      a: JoinSlot::Pending(a),
+      b: JoinSlot::Pending(b),
+    }
+  }
+}
+
+impl<A: Future, B: Future> Future for Join2<A, B> {
+  type Output = (A::Output, B::Output);
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: Structural pin projection onto stationary `a` and `b` slots.
+    let me = unsafe { self.get_unchecked_mut() };
+    // SAFETY: `me.a` stays pinned in `self`.
+    let a_done = JoinSlot::poll_slot(unsafe { Pin::new_unchecked(&mut me.a) }, cx);
+    // SAFETY: `me.b` stays pinned in `self`.
+    let b_done = JoinSlot::poll_slot(unsafe { Pin::new_unchecked(&mut me.b) }, cx);
+    if !a_done || !b_done {
+      return Poll::Pending;
+    }
+    // SAFETY: Both branches are in `Done`, so extracting their outputs does not move a future.
+    let Some(a_out) = JoinSlot::take_done(unsafe { Pin::new_unchecked(&mut me.a) }) else {
+      return Poll::Pending;
+    };
+    // SAFETY: Both branches are in `Done`.
+    let Some(b_out) = JoinSlot::take_done(unsafe { Pin::new_unchecked(&mut me.b) }) else {
+      return Poll::Pending;
+    };
+    Poll::Ready((a_out, b_out))
+  }
 }

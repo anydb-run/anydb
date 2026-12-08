@@ -14,8 +14,11 @@
 use core::{cell::RefCell, future::Future};
 use std::time::Instant;
 
-use anydb_base::{Error as AnydbBaseError, LeaseOwnerId, NodeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{
+  Error as AnydbBaseError, LeaseOwnerId, NodeId, TimeoutBudget, TimeoutKind, tso_physical_ms,
+};
 use anydb_kv::{KvClient, KvError};
+use hio::time::timeout;
 use ihash::{HashMap, HashSet};
 
 use crate::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result};
@@ -90,15 +93,14 @@ impl LockReq {
 /// The production implementation awaits one `engine/cdc` watch event; tests
 /// bind a deterministic stand-in and never sleep.
 pub trait LockWake {
-  /// Resolves once the watched advisory-lock prefix may have changed.
-  fn wait_for_change(&self) -> impl Future<Output = ()>;
+  /// Resolves `true` once the watched prefix may have changed, or `false` when
+  /// the watcher closed and a wait can never make progress again.
+  fn wait_for_change(&self) -> impl Future<Output = bool>;
 }
 
 impl LockWake for anydb_cdc::WatchWorker {
-  async fn wait_for_change(&self) {
-    // A closed watcher ends the wait; the acquisition loop re-checks state and
-    // the caller's budget decides whether to keep waiting.
-    let _ = self.recv().await;
+  async fn wait_for_change(&self) -> bool {
+    self.recv().await.is_ok()
   }
 }
 
@@ -199,6 +201,14 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   /// holder node lease expired is deleted first, so a crashed compute node can
   /// never keep the key forever.
   pub async fn try_acquire(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
+    // Multiple sessions of one worker core share `owner_id`, so a row owned by
+    // another local session is not a stale lease: the durable CAS would succeed
+    // and silently steal the lock. Only the owning session may re-enter.
+    if let Some(entry) = self.held.borrow().get(&req.held_key())
+      && entry.session != req.session
+    {
+      return Ok(false);
+    }
     let template = AdvisoryLock {
       owner_id: self.owner_id,
       expire_ts_ms: 0,
@@ -224,11 +234,16 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     if current.owner_id == self.owner_id || self.owner_live(current.owner_id, budget).await? {
       return Ok(false);
     }
-    // The recorded holder's node lease is gone; reclaim the stale lease.
-    self
+    // The recorded holder's node lease is gone; reclaim the stale lease with a
+    // compare-and-delete on its owner, so a peer that took it over concurrently
+    // is never erased.
+    let reclaimed = self
       .catalog
-      .delete_advisory_lock(req.tenant_id, req.db_id, req.id, budget)
+      .delete_advisory_lock_if_owner(req.tenant_id, req.db_id, req.id, current.owner_id, budget)
       .await?;
+    if !reclaimed {
+      return Ok(false);
+    }
     if self
       .catalog
       .acquire_advisory_lock(req.tenant_id, req.db_id, template, self.ttl_ms, budget)
@@ -255,7 +270,25 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       if self.try_acquire(req, budget).await? {
         return Ok(true);
       }
-      wake.wait_for_change().await;
+      // Never sleep past the statement or lock budget: race the wake against
+      // the remaining budget instead of waiting unconditionally.
+      match budget.remaining_dur(Instant::now()) {
+        Some(remain) => match timeout(remain, wake.wait_for_change()).await {
+          Ok(true) => {}
+          Ok(false) => return Ok(false),
+          Err(_) => {
+            let kind = budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Lock);
+            return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+          }
+        },
+        None => {
+          if !wake.wait_for_change().await {
+            return Ok(false);
+          }
+        }
+      }
     }
   }
 
@@ -414,11 +447,13 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       if live_owner.contains(&lock.owner_id) {
         continue;
       }
-      self
+      if self
         .catalog
-        .delete_advisory_lock(tenant_id, db_id, id, budget)
-        .await?;
-      reclaimed = reclaimed.saturating_add(1);
+        .delete_advisory_lock_if_owner(tenant_id, db_id, id, lock.owner_id, budget)
+        .await?
+      {
+        reclaimed = reclaimed.saturating_add(1);
+      }
     }
     Ok(reclaimed)
   }

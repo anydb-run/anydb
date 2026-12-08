@@ -42,10 +42,11 @@ pub const LEASE_TTL_MS: u64 = 30_000;
 pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
 /// Default idle window during which a disconnected slice is kept.
 ///
-/// Zero releases a slice immediately. A deployment that churns short
-/// connections can raise this to absorb the acquire/release/acquire sequence
-/// without a cross-node reservation round trip.
-pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 0;
+/// A short grace absorbs the acquire/release/acquire sequence of pooled clients
+/// without a cross-node reservation round trip. The infra worker must call
+/// [`TenantPlane::flush_disconnect_grace`] periodically for the window to
+/// expire; a deployment can still set zero to release immediately.
+pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5_000;
 /// Raw node identifier of a single-node plane.
 const LOCAL_NODE_RAW: u64 = 1;
 
@@ -366,7 +367,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
 
   /// Validates every finite layer before mutating any counter.
   fn acquire_with_plan(&self, plan: &ConnPlan) -> Result<ConnLease> {
-    let now_ms = self.now_ms.get();
+    let now_ms = self.local_now_ms();
     let mut conn = self.conn.borrow_mut();
     for (scope, cap) in plan.scope_slot.iter().zip(plan.cap_slot) {
       let slot = conn.get(scope);

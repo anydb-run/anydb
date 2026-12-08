@@ -6,18 +6,22 @@
 //! coalesced into a single PD `ScanRegions` call by [`SingleFlight`].
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::{BTreeMap, VecDeque, btree_map},
   ops::Bound,
   rc::Rc,
 };
 
-use anydb_kv_proto::{errorpb, metapb};
-use anydb_tuple::decode_memcmp;
+use anydb_kv_proto::metapb;
 use hio::{
   ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
 };
 use ihash::{HashMap, HashMapExt};
+
+mod recover;
+
+pub use recover::{RegionRecovery, recover_region_error};
+use recover::{decode_region_key, epoch_older};
 
 use crate::txn::ReadMode;
 
@@ -163,31 +167,43 @@ impl RegionMeta {
 struct CacheState {
   map: BTreeMap<Vec<u8>, Rc<RegionMeta>>,
   by_id: HashMap<u64, Rc<RegionMeta>>,
-  access: HashMap<u64, u64>,
-  lru_queue: VecDeque<(u64, u64)>,
-  clock: u64,
+  /// Recency stamp of every resident region; zero means "never looked up".
+  ///
+  /// The stamp lives in a [`Cell`] so a hot lookup updates it through a shared
+  /// borrow and never takes the whole cache mutably.
+  stamp: HashMap<u64, Cell<u64>>,
+  /// Bounded ring of recent `(stamp, region_id)` samples.
+  ///
+  /// A lookup appends one sample and overwrites the oldest one when the ring
+  /// is full, so tracking recency never allocates and never runs the O(N)
+  /// `retain` that used to compact a growing queue.
+  ring: RefCell<VecDeque<(u64, u64)>>,
+  clock: Cell<u64>,
   capacity: usize,
 }
 
 impl CacheState {
-  /// Marks one region as the most recently used.
-  fn touch(&mut self, region_id: u64) {
-    self.clock = self.clock.saturating_add(1);
-    let stamp = self.clock;
-    self.access.insert(region_id, stamp);
-    self.lru_queue.push_back((stamp, region_id));
-    if self.lru_queue.len() > self.capacity.saturating_mul(8).max(64) {
-      let access = &self.access;
-      self
-        .lru_queue
-        .retain(|(entry_stamp, id)| access.get(id).copied() == Some(*entry_stamp));
+  /// Marks one region as the most recently used without allocating.
+  fn touch(&self, region_id: u64) {
+    let next = self.clock.get().saturating_add(1);
+    self.clock.set(next);
+    if let Some(stamp) = self.stamp.get(&region_id) {
+      stamp.set(next);
+    }
+    let mut ring = self.ring.borrow_mut();
+    ring.push_back((next, region_id));
+    // Overwrite the oldest sample instead of growing or compacting the ring.
+    let ring_cap = self.capacity.saturating_mul(8).max(64);
+    while ring.len() > ring_cap {
+      ring.pop_front();
     }
   }
 
   /// Removes the least recently used region in amortized O(1).
   fn evict_one(&mut self) -> bool {
-    while let Some((stamp, region_id)) = self.lru_queue.pop_front() {
-      if self.access.get(&region_id).copied() == Some(stamp) {
+    while let Some((stamp, region_id)) = self.ring.get_mut().pop_front() {
+      // A sample is stale when the region was touched again or evicted since.
+      if self.stamp.get(&region_id).map(Cell::get) == Some(stamp) {
         self.remove_by_id(region_id);
         return true;
       }
@@ -201,7 +217,7 @@ impl CacheState {
 
   /// Removes one region through the identifier index.
   fn remove_by_id(&mut self, region_id: u64) {
-    self.access.remove(&region_id);
+    self.stamp.remove(&region_id);
     let Some(meta) = self.by_id.remove(&region_id) else {
       return;
     };
@@ -253,9 +269,9 @@ impl LocalRegionCache {
     let state = Rc::new(RefCell::new(CacheState {
       map: BTreeMap::new(),
       by_id: HashMap::new(),
-      access: HashMap::new(),
-      lru_queue: VecDeque::new(),
-      clock: 0,
+      stamp: HashMap::new(),
+      ring: RefCell::new(VecDeque::new()),
+      clock: Cell::new(0),
       capacity,
     }));
     let reclaim = try_register_reclaim(Rc::new(CacheReclaim {
@@ -279,7 +295,7 @@ impl LocalRegionCache {
 
   /// Region containing `key`, or `None` on a miss.
   pub fn find(&self, key: &[u8]) -> Option<Rc<RegionMeta>> {
-    let mut state = self.state.borrow_mut();
+    let state = self.state.borrow();
     let found = state
       .map
       .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
@@ -301,7 +317,7 @@ impl LocalRegionCache {
   /// the interval `[end_key, key)` is not cached; returning it would silently
   /// skip that interval, so a hole reports a miss and the caller refreshes it.
   pub fn find_before(&self, key: &[u8]) -> Option<Rc<RegionMeta>> {
-    let mut state = self.state.borrow_mut();
+    let state = self.state.borrow();
     let found = state
       .map
       .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
@@ -395,7 +411,7 @@ impl LocalRegionCache {
     for key in stale_li {
       if let Some(old) = state.map.remove(&key) {
         state.by_id.remove(&old.id);
-        state.access.remove(&old.id);
+        state.stamp.remove(&old.id);
       }
     }
     let shared = Rc::new(meta);
@@ -403,9 +419,10 @@ impl LocalRegionCache {
       && old.id != shared.id
     {
       state.by_id.remove(&old.id);
-      state.access.remove(&old.id);
+      state.stamp.remove(&old.id);
     }
     state.by_id.insert(shared.id, Rc::clone(&shared));
+    state.stamp.entry(shared.id).or_insert_with(|| Cell::new(0));
     state.touch(shared.id);
     state.evict_to_capacity();
   }
@@ -451,7 +468,7 @@ impl LocalRegionCache {
     for key in stale_li {
       if let Some(meta) = state.map.remove(&key) {
         state.by_id.remove(&meta.id);
-        state.access.remove(&meta.id);
+        state.stamp.remove(&meta.id);
       }
     }
   }
@@ -510,29 +527,47 @@ impl LocalRegionCache {
       .map
       .insert(shared.start_key.clone(), Rc::clone(&shared));
     state.by_id.insert(region_id, Rc::clone(&shared));
+    state.stamp.entry(region_id).or_insert_with(|| Cell::new(0));
     state.touch(region_id);
   }
 
   /// Clips `[start, end)` to the resident regions covering it.
   ///
   /// A gap is reported by returning `None`; the caller then refreshes from PD.
+  /// The whole range is walked on one locked `BTreeMap::range` scan instead of
+  /// one `find` per region, so a K-region range costs O(log R + K) and never
+  /// takes the cache mutably.
   pub fn split_range(&self, start: &[u8], end: &[u8]) -> Option<RegionSplitLi> {
+    if start >= end {
+      return Some(Vec::new());
+    }
+    let state = self.state.borrow();
+    let mut meta = region_at(&state, start)?;
+    // One forward scan from the first region serves the whole walk, so a
+    // K-region range costs O(log R + K) instead of a tree lookup per region.
+    let mut iter = state
+      .map
+      .range::<[u8], _>((Bound::Excluded(meta.start_key.as_slice()), Bound::Unbounded));
     let mut out = Vec::new();
     let mut cursor = start.to_vec();
-    while cursor.as_slice() < end {
-      let meta = self.find(&cursor)?;
-      let sub_end = if meta.end_key.is_empty() || meta.end_key.as_slice() > end {
-        end.to_vec()
-      } else {
-        meta.end_key.clone()
-      };
+    loop {
+      let sub_end = clip_region_end(&meta, end);
       if sub_end.as_slice() <= cursor.as_slice() {
         return None;
       }
-      out.push((Rc::clone(&meta), cursor, sub_end.clone()));
+      out.push((Rc::clone(&meta), cursor.clone(), sub_end.clone()));
+      if sub_end.as_slice() >= end {
+        return Some(out);
+      }
       cursor = sub_end;
+      let next = iter.next().map(|(_, next)| Rc::clone(next))?;
+      // A gap between the two start keys means the interval `[cursor, next)` is
+      // not resident; the caller must refresh it from PD.
+      if next.start_key.as_slice() > cursor.as_slice() {
+        return None;
+      }
+      meta = next;
     }
-    Some(out)
   }
 
   /// Collects at most `max_region` contiguous resident regions from `start`.
@@ -542,22 +577,36 @@ impl LocalRegionCache {
   /// still dispatched chunk by chunk. An empty result means the first region
   /// is not resident yet.
   pub fn split_range_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> RegionSplitLi {
-    let mut out = Vec::new();
+    if start >= end || max_region == 0 {
+      return Vec::new();
+    }
+    let state = self.state.borrow();
+    let Some(mut meta) = region_at(&state, start) else {
+      return Vec::new();
+    };
+    // One forward scan from the first region serves the whole prefix walk.
+    let mut iter = state
+      .map
+      .range::<[u8], _>((Bound::Excluded(meta.start_key.as_slice()), Bound::Unbounded));
+    let mut out = Vec::with_capacity(max_region.min(16));
     let mut cursor = start.to_vec();
-    while cursor.as_slice() < end && out.len() < max_region {
-      let Some(meta) = self.find(&cursor) else {
-        break;
-      };
-      let sub_end = if meta.end_key.is_empty() || meta.end_key.as_slice() > end {
-        end.to_vec()
-      } else {
-        meta.end_key.clone()
-      };
+    loop {
+      let sub_end = clip_region_end(&meta, end);
       if sub_end.as_slice() <= cursor.as_slice() {
         break;
       }
-      out.push((Rc::clone(&meta), cursor, sub_end.clone()));
+      out.push((Rc::clone(&meta), cursor.clone(), sub_end.clone()));
+      if sub_end.as_slice() >= end || out.len() >= max_region {
+        break;
+      }
       cursor = sub_end;
+      let Some(next) = iter.next().map(|(_, next)| Rc::clone(next)) else {
+        break;
+      };
+      if next.start_key.as_slice() > cursor.as_slice() {
+        break;
+      }
+      meta = next;
     }
     out
   }
@@ -568,12 +617,21 @@ impl LocalRegionCache {
   /// a descending scan consumes them. An empty result means the region covering
   /// the upper boundary is not resident yet.
   pub fn split_range_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> RegionSplitLi {
-    let mut out = Vec::new();
+    if lower >= upper || max_region == 0 {
+      return Vec::new();
+    }
+    let state = self.state.borrow();
+    let Some(mut meta) = region_before(&state, upper) else {
+      return Vec::new();
+    };
+    // One backward scan from the first region serves the whole walk.
+    let mut iter = state
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(meta.start_key.as_slice())))
+      .rev();
+    let mut out = Vec::with_capacity(max_region.min(16));
     let mut cursor = upper.to_vec();
-    while lower < cursor.as_slice() && out.len() < max_region {
-      let Some(meta) = self.find_before(&cursor) else {
-        break;
-      };
+    loop {
       let sub_start = if meta.start_key.as_slice() < lower {
         lower.to_vec()
       } else {
@@ -582,10 +640,51 @@ impl LocalRegionCache {
       if sub_start.as_slice() >= cursor.as_slice() {
         break;
       }
-      out.push((Rc::clone(&meta), sub_start.clone(), cursor));
+      out.push((Rc::clone(&meta), sub_start.clone(), cursor.clone()));
+      if sub_start.as_slice() <= lower || out.len() >= max_region {
+        break;
+      }
       cursor = sub_start;
+      let Some(prev) = iter.next().map(|(_, prev)| Rc::clone(prev)) else {
+        break;
+      };
+      // A hole below the cursor is not resident; stop so the caller refreshes.
+      if !(prev.end_key.is_empty() || cursor.as_slice() <= prev.end_key.as_slice()) {
+        break;
+      }
+      meta = prev;
     }
     out
+  }
+}
+
+/// Resident region containing `key`, without a recency update.
+fn region_at(state: &CacheState, key: &[u8]) -> Option<Rc<RegionMeta>> {
+  let meta = state
+    .map
+    .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+    .next_back()
+    .map(|(_, meta)| Rc::clone(meta))?;
+  meta.contains(key).then_some(meta)
+}
+
+/// Resident region covering the exclusive boundary `key`, without a recency update.
+fn region_before(state: &CacheState, key: &[u8]) -> Option<Rc<RegionMeta>> {
+  let meta = state
+    .map
+    .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+    .next_back()
+    .map(|(_, meta)| Rc::clone(meta))?;
+  let covers = meta.end_key.is_empty() || key <= meta.end_key.as_slice();
+  covers.then_some(meta)
+}
+
+/// Clips one region's end key to the requested exclusive upper bound.
+fn clip_region_end(meta: &RegionMeta, end: &[u8]) -> Vec<u8> {
+  if meta.end_key.is_empty() || meta.end_key.as_slice() > end {
+    end.to_vec()
+  } else {
+    meta.end_key.clone()
   }
 }
 
@@ -652,117 +751,5 @@ impl<T> SingleFlight<T> {
 impl<T> Default for SingleFlight<T> {
   fn default() -> Self {
     Self::new()
-  }
-}
-
-/// What one region error recovered from the routing cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegionRecovery {
-  /// `NotLeader` supplied a new leader peer.
-  LeaderChanged,
-  /// `EpochNotMatch` supplied the current region list.
-  EpochChanged,
-  /// `BucketVersionNotMatch` supplied new bucket boundaries.
-  BucketChanged,
-  /// The routed replica has not applied enough data.
-  DataNotReady,
-  /// The error carries no recovery data and the entry was evicted.
-  Invalidated,
-  /// Any other region error.
-  Unrecovered,
-}
-
-/// Applies one TiKV region error to the routing cache.
-///
-/// `NotLeader` and `EpochNotMatch` carry everything needed to update the cache
-/// inline, so recovery costs zero PD RPCs; only an error without recovery data
-/// evicts the stale interval.
-pub fn recover_region_error(
-  cache: &mut LocalRegionCache,
-  meta: &RegionMeta,
-  error: &errorpb::Error,
-) -> RegionRecovery {
-  if let Some(not_leader) = error.not_leader.as_ref() {
-    match not_leader.leader.as_ref() {
-      Some(leader) => {
-        cache.set_leader(meta.id, leader);
-        RegionRecovery::LeaderChanged
-      }
-      None => {
-        cache.invalidate(meta.id);
-        RegionRecovery::Invalidated
-      }
-    }
-  } else if let Some(epoch) = error.epoch_not_match.as_ref() {
-    if epoch.current_region_li.is_empty() {
-      cache.invalidate(meta.id);
-      return RegionRecovery::Invalidated;
-    }
-    let mut insert_li = Vec::with_capacity(epoch.current_region_li.len());
-    for region in &epoch.current_region_li {
-      // Never route to a witness or learner replica: neither serves reads or
-      // writes. Preserve the peer role instead of flattening it to voter.
-      let leader = region
-        .peer_li
-        .iter()
-        .filter(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
-        .find(|peer| peer.store_id == meta.store_id)
-        .or_else(|| {
-          region
-            .peer_li
-            .iter()
-            .find(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
-        })
-        .copied();
-      let mut next = RegionMeta::from_pd(region, leader.as_ref());
-      next.start_key = decode_region_key(&region.start_key);
-      next.end_key = decode_region_key(&region.end_key);
-      insert_li.push(next);
-    }
-    cache.insert_li(insert_li);
-    RegionRecovery::EpochChanged
-  } else if let Some(bucket) = error.bucket_version_not_match.as_ref() {
-    let key_li = bucket
-      .key_li
-      .iter()
-      .map(|raw| decode_region_key(raw))
-      .collect();
-    cache.set_bucket(meta.id, bucket.version, key_li);
-    RegionRecovery::BucketChanged
-  } else if error.data_is_not_ready.is_some() {
-    RegionRecovery::DataNotReady
-  } else if error.region_not_found.is_some()
-    || error.key_not_in_region.is_some()
-    || error.store_not_match.is_some()
-    || error.mismatch_peer_id.is_some()
-    || error.is_witness.is_some()
-  {
-    // These errors prove the cached store/peer mapping is stale; keeping the
-    // entry would route the retry to the same wrong replica forever.
-    cache.invalidate(meta.id);
-    RegionRecovery::Invalidated
-  } else {
-    RegionRecovery::Unrecovered
-  }
-}
-
-/// Whether `next` is strictly older than `current`.
-#[inline]
-fn epoch_older(next: &metapb::RegionEpoch, current: &metapb::RegionEpoch) -> bool {
-  next.version < current.version
-    || (next.version == current.version && next.conf_ver < current.conf_ver)
-}
-
-/// Decodes one keyspace response key, tolerating plain physical keys.
-///
-/// An empty slice stays empty, and a memcomparable frame is only trusted when
-/// it consumes the whole input; otherwise the raw bytes are a plain key.
-fn decode_region_key(raw: &[u8]) -> Vec<u8> {
-  if raw.is_empty() {
-    return Vec::new();
-  }
-  match decode_memcmp(raw) {
-    Ok((decoded, consumed)) if consumed == raw.len() => decoded,
-    _ => raw.to_vec(),
   }
 }

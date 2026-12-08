@@ -36,7 +36,7 @@ where
     };
     let handler = Rc::clone(&self.handler);
     let hook = Rc::clone(&self.hook);
-    let events = self.events_tx.clone();
+    let event_tx = self.event_tx.clone();
     let delay = self.cfg.idle_park_delay;
     spawn_local(async move {
       let _guard = guard;
@@ -48,7 +48,7 @@ where
       let end = run_raw(ctx, raw, id, shutdown, handshake, permit).await;
       // A closed inbox only happens when the server is dropped; dropping the
       // completion then releases the session with the task.
-      let _ = events.send(CoreEvent::Done(end)).await;
+      let _ = event_tx.send(CoreEvent::Done(end)).await;
     });
   }
 
@@ -69,7 +69,7 @@ where
     };
     let handler = Rc::clone(&self.handler);
     let hook = Rc::clone(&self.hook);
-    let events = self.events_tx.clone();
+    let event_tx = self.event_tx.clone();
     let delay = self.cfg.idle_park_delay;
     spawn_local(async move {
       let _guard = guard;
@@ -88,7 +88,7 @@ where
           SessionEnd::Closed(id)
         }
       };
-      let _ = events.send(CoreEvent::Done(end)).await;
+      let _ = event_tx.send(CoreEvent::Done(end)).await;
     });
   }
 
@@ -104,7 +104,7 @@ where
       return;
     };
     let hook = Rc::clone(&self.hook);
-    let events = self.events_tx.clone();
+    let event_tx = self.event_tx.clone();
     spawn_local(async move {
       let _guard = guard;
       if timeout(DRAIN_TIMEOUT, hook.idle_timeout(expired))
@@ -113,7 +113,7 @@ where
       {
         log::debug!("anydb_net: idle timeout diagnostic for {id} timed out");
       }
-      let _ = events.send(CoreEvent::Done(SessionEnd::Closed(id))).await;
+      let _ = event_tx.send(CoreEvent::Done(SessionEnd::Closed(id))).await;
     });
   }
 

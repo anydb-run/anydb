@@ -25,9 +25,9 @@ pub fn cfg(idle_park: bool) -> ServerCfg {
 }
 
 /// Binds one loopback listener with the prepared server configuration.
-pub fn bind(cfg: &ServerCfg, cancel: Option<CancelCfg>) -> io::Result<Listener> {
+pub fn bind(cfg: &ServerCfg, cancel: Option<&CancelCfg>) -> io::Result<Listener> {
   let net = NetCfg {
-    cancel: cancel.as_ref().map(|cfg| cfg.hub.clone()),
+    cancel: cancel.map(|cfg| cfg.hub.clone()),
     ..NetCfg::default()
   };
   Listener::bind_tcp(

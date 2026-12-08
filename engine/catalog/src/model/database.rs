@@ -1,6 +1,6 @@
 //! Database and tenant descriptors.
 
-use anydb_base::{DatabaseId, RoleId, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, RoleId, TimeoutCeiling};
 use hipstr::LocalHipStr;
 
 use crate::{codec, error::Result};
@@ -44,31 +44,26 @@ impl DatabaseMeta {
   }
 }
 
-/// One tenant row and its non-bypassable timeout policy.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TenantMeta {
-  /// Tenant identifier.
-  pub tenant_id: TenantId,
-  /// Tenant name.
-  pub name: LocalHipStr<'static>,
-  /// Logical catalog epoch bumped on every tenant-level DDL.
-  pub catalog_epoch: u64,
+/// Tenant policy a database descriptor must stay within.
+///
+/// The tenant row lives in `anydb_tenant` (`SYS_TENANT`), so the catalog cannot
+/// read or lock it. Callers pass the resolved policy explicitly, which also
+/// keeps the catalog free of a second tenant source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TenantPolicy {
   /// Hard upper bounds resolved against database, role and session policy.
   pub timeout_ceiling: TimeoutCeiling,
   /// Connection cap of this tenant; zero means unlimited.
   pub max_conn: u32,
-  /// Whether every session of this tenant must negotiate TLS.
-  pub require_tls: bool,
 }
 
-impl TenantMeta {
-  /// Encodes the descriptor.
-  pub fn encode(&self) -> Result<Vec<u8>> {
-    codec::encode_tenant(self)
-  }
-
-  /// Decodes the descriptor.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    codec::decode_tenant(raw)
+impl TenantPolicy {
+  /// Builds one tenant policy.
+  #[inline]
+  pub const fn new(timeout_ceiling: TimeoutCeiling, max_conn: u32) -> Self {
+    Self {
+      timeout_ceiling,
+      max_conn,
+    }
   }
 }

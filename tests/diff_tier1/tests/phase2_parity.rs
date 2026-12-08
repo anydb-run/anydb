@@ -27,7 +27,7 @@ async fn new_seed() -> Result<
     Rc<EngineCtx>,
     SessionIdentity,
     AuthLookup,
-    anydb_catalog::TenantMeta,
+    anydb_tenant::TenantMeta,
     anydb_catalog::DatabaseMeta,
   ),
   TestError,

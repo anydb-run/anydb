@@ -78,11 +78,16 @@ async fn probe_engine() -> Result<Rc<EngineCtx>, VerifyError> {
   let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)
     .map_err(|err| message(err.to_string()))?;
   let mut role = engine
-    .catalog
-    .get_role(tenant.tenant_id, role.role_id, TimeoutBudget::empty())
+    .tenant_store()
+    .get_role(
+      tenant.tenant_id,
+      EngineKind::Pg,
+      role.role_id,
+      TimeoutBudget::empty(),
+    )
     .await?
     .ok_or_else(|| message("seeded role missing"))?;
-  role.scram_verifier = Some(secret.encode().into_bytes());
+  role.set_scram_verifier(Some(secret.encode().into_bytes()));
   engine.alter_role(&role).await?;
   Ok(engine)
 }

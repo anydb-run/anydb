@@ -227,7 +227,6 @@ struct CacheMeta {
   neg: BoundedLru<LocalHipStr<'static>, Instant>,
   clear_gen: u64,
   epoch_tick: u64,
-  synced_len: usize,
   tenant_epoch: HashMap<TenantId, u64>,
   name_epoch: HashMap<u64, u64>,
   min_commit_ts: HashMap<TenantId, Tso>,
@@ -302,7 +301,6 @@ impl TenantCache {
         neg,
         clear_gen: 0,
         epoch_tick: 0,
-        synced_len: 0,
         tenant_epoch: HashMap::new(),
         name_epoch: HashMap::new(),
         min_commit_ts: HashMap::new(),
@@ -310,24 +308,6 @@ impl TenantCache {
         global_commit_ts: Tso::ZERO,
       }),
     })
-  }
-
-  /// Rebuilds the name index whenever the LRU length changed behind our back.
-  ///
-  /// The embedded `BoundedLru` reclaim hook trims entries without notifying
-  /// this struct, so every name-index consumer first reconciles the length.
-  fn sync_name_index(&self, meta: &mut CacheMeta) {
-    let len = self.lru.len();
-    if meta.synced_len == len {
-      return;
-    }
-    let mut rebuilt: HashMap<LocalHipStr<'static>, TenantId> =
-      HashMap::with_capacity(len.max(meta.cap));
-    self.lru.for_each(|tenant_id, entry| {
-      rebuilt.insert(LocalHipStr::from(entry.name()), *tenant_id);
-    });
-    meta.name_index = rebuilt;
-    meta.synced_len = len;
   }
 
   /// Number of resident tenant snapshots.
@@ -342,7 +322,6 @@ impl TenantCache {
     let name = snapshot.meta.name.clone();
     let entry = Rc::new(TenantEntry::new(snapshot));
     let mut meta = self.meta.borrow_mut();
-    self.sync_name_index(&mut meta);
     if let Some(previous) = self.lru.peek(&tenant_id) {
       let previous_name = previous.name();
       if previous_name != name.as_str()
@@ -367,7 +346,6 @@ impl TenantCache {
     }
     meta.neg.remove(name.as_str());
     meta.name_index.insert(name, tenant_id);
-    meta.synced_len = self.lru.len();
     entry
   }
 
@@ -428,7 +406,6 @@ impl TenantCache {
   /// dropped on the spot, so an internal reclaim never serves the wrong tenant.
   pub fn tenant_by_name(&self, name: &str) -> Option<Rc<TenantEntry>> {
     let mut meta = self.meta.borrow_mut();
-    self.sync_name_index(&mut meta);
     let tenant_id = *meta.name_index.get(name)?;
     match self.lru.get(&tenant_id) {
       Some(entry) if entry.name() == name => Some(entry),
@@ -469,7 +446,6 @@ impl TenantCache {
   /// Applies one `engine/cdc` invalidation message.
   pub fn apply_invalidation(&self, msg: TenantInvalidation) {
     let mut meta = self.meta.borrow_mut();
-    self.sync_name_index(&mut meta);
     meta.epoch_tick = meta.epoch_tick.saturating_add(1);
     let tick = meta.epoch_tick;
     match msg.target {
@@ -503,7 +479,6 @@ impl TenantCache {
       }
     }
     meta.prune();
-    meta.synced_len = self.lru.len();
   }
 
   /// Reports whether one routing name is inside its negative-cache TTL.
@@ -524,8 +499,7 @@ impl TenantCache {
   /// A resident snapshot always wins: a stale load that finished after another
   /// task installed the name must not hide that tenant behind a negative entry.
   pub fn mark_absent(&self, name: &str) {
-    let mut meta = self.meta.borrow_mut();
-    self.sync_name_index(&mut meta);
+    let meta = self.meta.borrow_mut();
     let resident = meta
       .name_index
       .get(name)
@@ -538,17 +512,20 @@ impl TenantCache {
     meta.neg.insert(LocalHipStr::from(name), Instant::now());
   }
 
-  /// Trims the cache to half its capacity and rebuilds the name index.
+  /// Trims the cache to half its capacity and updates the name index in
+  /// `O(evicted)` instead of rebuilding it.
   pub fn reclaim(&self) {
-    self.lru.reclaim();
-    let mut rebuilt: HashMap<LocalHipStr<'static>, TenantId> =
-      HashMap::with_capacity(self.lru.capacity());
-    self.lru.for_each(|tenant_id, entry| {
-      rebuilt.insert(LocalHipStr::from(entry.name()), *tenant_id);
-    });
+    let evicted = self.lru.reclaim();
+    if evicted.is_empty() {
+      return;
+    }
     let mut meta = self.meta.borrow_mut();
-    meta.name_index = rebuilt;
-    meta.synced_len = self.lru.len();
+    for (tenant_id, entry) in evicted {
+      let name = entry.name();
+      if meta.name_index.get(name).copied() == Some(tenant_id) {
+        meta.name_index.remove(name);
+      }
+    }
   }
 
   /// Drops every resident snapshot and advances the invalidation generation.
@@ -557,7 +534,6 @@ impl TenantCache {
     let mut meta = self.meta.borrow_mut();
     meta.name_index.clear();
     meta.neg.clear();
-    meta.synced_len = 0;
     meta.clear_gen = meta.clear_gen.saturating_add(1);
     meta.epoch_tick = meta.epoch_tick.saturating_add(1);
   }

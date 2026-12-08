@@ -11,9 +11,10 @@
 use core::ops::Range;
 
 use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, TableId, TenantId};
-use anydb_catalog::{DatabaseMeta, EnumTypeMeta, RoleMeta};
+use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
 use anydb_pg_gen::{TriggerEvent, TriggerTiming};
 use anydb_plan::{SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta};
+use anydb_tenant::TenantRole;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::error::{Error, Result};

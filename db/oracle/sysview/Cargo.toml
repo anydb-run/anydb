@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_catalog.workspace = true
+anydb_tenant.workspace = true
 anydb_oracle_err.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_usage.workspace = true

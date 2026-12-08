@@ -7,9 +7,10 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_catalog::{DatabaseMeta, RoleMeta, TenantMeta};
+use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{AuthLookup, ServerSecret};
+use anydb_tenant::{EnabledEngineSet, TenantMeta, TenantRole};
 use hio::sync::AbortToken;
 
 use super::{DATABASE, PASSWORD, SALT, TENANT, USER};
@@ -32,7 +33,7 @@ pub struct MockAuth {
   /// Database row.
   pub database: DatabaseMeta,
   /// Role row.
-  pub role: RoleMeta,
+  pub role: TenantRole,
   /// Live connection count.
   pub live: Cell<u32>,
   /// Rejection threshold; zero means unlimited.
@@ -49,10 +50,10 @@ impl MockAuth {
     let tenant = TenantMeta {
       tenant_id: TenantId::new(7),
       name: TENANT.into(),
-      catalog_epoch: 1,
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
+      enabled_engine_set: EnabledEngineSet::ALL,
     };
     let database = DatabaseMeta {
       pg_oid: 16_384,
@@ -67,11 +68,13 @@ impl MockAuth {
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
     };
-    let role = RoleMeta {
+    let role = TenantRole {
       role_id: RoleId::new(3),
       tenant_id: TenantId::new(7),
+      engine: EngineKind::Pg,
       pg_oid: 16_385,
       name: USER.into(),
+      credential: AuthCredential::ScramSha256(secret.encode().into_bytes()),
       scope: RoleScope::DatabaseScoped,
       allowed_db_id: Some(DatabaseId::new(9)),
       can_login: true,
@@ -81,7 +84,6 @@ impl MockAuth {
       can_replicate: true,
       conn_limit: -1,
       valid_until_us: None,
-      scram_verifier: Some(secret.encode().into_bytes()),
       timeout_ceiling: TimeoutCeiling::default(),
     };
     Self {
@@ -184,7 +186,7 @@ impl EngineAuthSpi for MockAuth {
 pub fn mock_identity(
   tenant: &TenantMeta,
   database: &DatabaseMeta,
-  role: &RoleMeta,
+  role: &TenantRole,
 ) -> SessionIdentity {
   SessionIdentity {
     engine: EngineKind::Pg,
@@ -205,18 +207,13 @@ pub fn mock_identity(
 }
 
 /// Builds one resolved login from mock catalog rows.
-pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &RoleMeta) -> AuthLookup {
-  let credential = role
-    .scram_verifier
-    .as_ref()
-    .map_or(AuthCredential::None, |raw| {
-      AuthCredential::ScramSha256(raw.clone())
-    });
+pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &TenantRole) -> AuthLookup {
+  let credential = role.scram_verifier().map_or(AuthCredential::None, |raw| {
+    AuthCredential::ScramSha256(raw.to_vec())
+  });
   AuthLookup {
     identity: mock_identity(tenant, database, role),
-    valid_until_us: role
-      .valid_until_us
-      .and_then(|value| u64::try_from(value).ok()),
+    valid_until_us: role.valid_until_us,
     credential,
     bypass_rls: role.bypass_rls,
     tenant_cap: tenant.max_conn,

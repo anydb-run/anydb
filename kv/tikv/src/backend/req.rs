@@ -1,6 +1,6 @@
 //! Request and response values exchanged with a KV backend.
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{coprocessor::KeyRange, tipb::FieldType};
@@ -58,7 +58,10 @@ pub struct ScanReq {
 #[derive(Debug, Clone)]
 pub struct PrewriteReq {
   /// Buffered mutations with logical keys.
-  pub mutation_li: Vec<MutationEntry>,
+  ///
+  /// The list is shared with the transaction state so a failed prewrite can
+  /// restore the buffer without cloning every mutation.
+  pub mutation_li: Rc<Vec<MutationEntry>>,
   /// Primary logical key.
   pub primary: Vec<u8>,
   /// Secondary logical keys for async commit.
@@ -285,7 +288,10 @@ pub struct HeartbeatReq {
 #[derive(Debug, Clone)]
 pub struct FlushReq {
   /// Mutations of the chunk with logical keys.
-  pub mutation_li: Vec<MutationEntry>,
+  ///
+  /// The list is shared with the transaction state so an in-flight flush and a
+  /// failed flush never require a full mutation-list clone.
+  pub mutation_li: Rc<Vec<MutationEntry>>,
   /// Primary logical key.
   pub primary: Vec<u8>,
   /// Transaction start timestamp.

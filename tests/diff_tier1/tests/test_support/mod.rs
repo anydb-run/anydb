@@ -27,6 +27,8 @@ pub enum TestError {
   Kv(anydb_kv::KvError),
   /// Catalog failure.
   Catalog(anydb_catalog::Error),
+  /// Tenant control-plane failure.
+  Tenant(anydb_tenant::Error),
   /// Auto-id allocator failure.
   AutoId(anydb_autoid::AutoIdErr),
   /// PostgreSQL protocol failure.
@@ -57,6 +59,7 @@ impl Display for TestError {
       Self::Exec(err) => write!(f, "{err}"),
       Self::Kv(err) => write!(f, "{err}"),
       Self::Catalog(err) => write!(f, "{err}"),
+      Self::Tenant(err) => write!(f, "{err}"),
       Self::AutoId(err) => write!(f, "{err}"),
       Self::Proto(err) => write!(f, "{err}"),
       Self::Scram(err) => write!(f, "{err}"),
@@ -100,6 +103,12 @@ impl From<anydb_kv::KvError> for TestError {
 impl From<anydb_catalog::Error> for TestError {
   fn from(err: anydb_catalog::Error) -> Self {
     Self::Catalog(err)
+  }
+}
+
+impl From<anydb_tenant::Error> for TestError {
+  fn from(err: anydb_tenant::Error) -> Self {
+    Self::Tenant(err)
   }
 }
 

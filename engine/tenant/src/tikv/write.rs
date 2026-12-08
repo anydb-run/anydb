@@ -16,9 +16,9 @@ use super::{TiKvTenantStore, prefix_range};
 use crate::{
   error::{Error, Result},
   key::{
-    TenantRowKind, acl_doc_key, acl_doc_prefix, acl_key, acl_prefix, conn_lease_tenant_prefix,
-    engine_alloc_prefix, platform_binding_prefix, row_kind, tenant_key, tenant_name_key,
-    tenant_role_prefix,
+    TenantRowKind, acl_doc_key, acl_doc_prefix, acl_doc_tenant_prefix, acl_key, acl_prefix,
+    conn_lease_tenant_prefix, engine_alloc_prefix, platform_binding_prefix, row_kind, tenant_key,
+    tenant_name_key, tenant_role_prefix,
   },
   model::{AclDoc, AclDocKind, AclRecord, TenantMetaRow, TenantSnapshot},
 };
@@ -79,6 +79,7 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
       prefix_range(tenant_role_prefix(tenant_id)),
       prefix_range(acl_prefix(tenant_id)),
       prefix_range(platform_binding_prefix(tenant_id)),
+      prefix_range(acl_doc_tenant_prefix(tenant_id)),
       prefix_range(conn_lease_tenant_prefix(tenant_id)),
     ] {
       let pair_li = self.scan_all(begin, end, read_ts, budget).await?;
@@ -202,7 +203,14 @@ impl<B: KvClient + Clone + 'static> TiKvTenantStore<B> {
       prefix_range(platform_binding_prefix(tenant_id)),
     ] {
       let pair_li = self.scan_all(begin, end, read_ts, budget).await?;
-      key_li.extend(pair_li.into_iter().map(|(key, _)| key));
+      // Membership edges are child state owned by grant/revoke. A legacy
+      // whole-snapshot write must never delete them.
+      key_li.extend(
+        pair_li
+          .into_iter()
+          .filter(|(key, _)| !matches!(row_kind(key), Some(TenantRowKind::RoleMember)))
+          .map(|(key, _)| key),
+      );
     }
     Ok(key_li)
   }

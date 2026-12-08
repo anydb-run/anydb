@@ -457,7 +457,12 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
         };
         node_a
           .catalog
-          .put_cancel_signal(0, 4242, &signal, TimeoutBudget::empty())
+          .put_cancel_signal(
+            u64::from(node_b.node_id & 0x7fff),
+            4242,
+            &signal,
+            TimeoutBudget::empty(),
+          )
           .await?;
         let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
         listener.poll().await?;
@@ -511,7 +516,12 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
         };
         node_a
           .catalog
-          .put_cancel_signal(0, 4343, &signal, TimeoutBudget::empty())
+          .put_cancel_signal(
+            u64::from(node_b.node_id & 0x7fff),
+            4343,
+            &signal,
+            TimeoutBudget::empty(),
+          )
           .await?;
         let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
         listener.poll().await?;

@@ -1,6 +1,6 @@
 //! SCRAM-SHA-256 login exchange.
 //!
-//! The verifier comes from the tenant-scoped `RoleMeta` row resolved through
+//! The verifier comes from the tenant-scoped `TenantRole` row resolved through
 //! `SYS_META_ROLE`; the server never sees a clear-text password. Every
 //! comparison inside `pg/proto` is constant time, and the SCRAM nonce is drawn
 //! from the operating system CSPRNG.

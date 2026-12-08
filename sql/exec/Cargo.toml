@@ -37,6 +37,7 @@ anydb_kv_proto.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_sql_ir.workspace = true
 anydb_store.workspace = true
+anydb_tenant.workspace = true
 anydb_tuple.workspace = true
 smallvec = "1.16.6"
 thiserror = "2.0.21"

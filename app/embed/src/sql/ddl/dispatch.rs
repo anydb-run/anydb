@@ -1,5 +1,7 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
+use anydb_base::EngineKind;
+
 use super::{
   alter_object::{exec_alter_sequence, exec_alter_view, parse_alter_i64},
   alter_table::exec_alter_table,
@@ -106,8 +108,8 @@ pub(crate) async fn try_exec_ddl(
           // without the flag must not create databases.
           if !auth.is_superuser {
             let creator = engine
-              .catalog
-              .get_role(auth.tenant_id, auth.role_id, budget)
+              .tenant_store()
+              .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
               .await
               .map_err(store_diag)?;
             if !creator.is_some_and(|role| role.can_create_db) {

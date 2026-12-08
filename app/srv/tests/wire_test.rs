@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::{error, rc::Rc, thread::Builder};
 
 use anydb::{AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, PgTenantAuth};
-use anydb_base::{RoleScope, TimeoutBudget};
+use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
@@ -48,12 +48,12 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
           .tenant("anydb")
           .ok_or("default tenant missing")?;
         let mut role = engine
-          .catalog
-          .get_role_by_name(tenant_id, "anydb", TimeoutBudget::empty())
+          .tenant_store()
+          .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
           .await?
           .ok_or("default role missing")?;
         let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
-        role.scram_verifier = Some(secret.encode().into_bytes());
+        role.set_scram_verifier(Some(secret.encode().into_bytes()));
         engine.alter_role(&role).await?;
         let db_id = engine
           .dir

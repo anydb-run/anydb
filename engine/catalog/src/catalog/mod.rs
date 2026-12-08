@@ -9,7 +9,7 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, RoleId, SchemaId, ScopeId, TableId, TenantId,
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, SchemaId, ScopeId, TableId, TenantId,
   TimeoutBudget, TimeoutCeiling, strinc, tso_physical_ms,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
@@ -17,7 +17,6 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},
-  codec,
   error::{Error, Result},
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_VIEW,
@@ -26,15 +25,14 @@ use crate::{
     meta_object_db_prefix, meta_object_key, meta_object_schema_prefix, node_lease_key,
     node_lease_prefix, obj_db_prefix, obj_key, obj_schema_prefix, oid_db_prefix, oid_key,
     oid_value, parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key,
-    parse_role_member_key, parse_schema_key, repl_slot_prefix, repl_snapshot_prefix, role_key,
-    role_member_key, role_member_tenant_prefix, role_name_key, role_row_prefix, schema_db_prefix,
+    parse_schema_key, repl_slot_prefix, repl_snapshot_prefix, schema_db_prefix,
     schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key, schema_ver_key,
-    sub_lease_key, tenant_key, tenant_prefix,
+    sub_lease_key,
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
-    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, RoleMemberMeta, RoleMeta, SchemaDiff,
-    SchemaVer, TableExtList, TableKey, TableMeta, TenantMeta,
+    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, SchemaDiff, SchemaVer, TableExtList,
+    TableKey, TableMeta, TenantPolicy,
   },
   txn::{REQUEST_SOURCE, commit_mutation_li, commit_mutation_li_at, is_cas_conflict},
 };
@@ -53,10 +51,10 @@ pub struct Catalog<B: KvClient> {
   cache: CatalogCache,
 }
 
+mod cancel;
 mod coordination;
 mod database;
 mod meta;
-mod role;
 mod table;
 
 impl<B: KvClient> Catalog<B> {
@@ -230,28 +228,6 @@ impl<B: KvClient> Catalog<B> {
     self.cache.apply_invalidation(msg)
   }
 
-  /// Requires the owning database of one table at `start_ts`.
-  ///
-  /// The read validates the parent without taking a write lock on its row, so a
-  /// concurrent database drop is detected by the transaction instead of being
-  /// serialized behind every object creation in the database.
-  async fn require_database(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    start_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    if self
-      .get_at(&db_key(tenant_id.get(), db_id.get()), start_ts, budget)
-      .await?
-      .is_none()
-    {
-      return Err(Error::DatabaseNotFound { tenant_id, db_id });
-    }
-    Ok(())
-  }
-
   /// Requires the parent schema of one object at `start_ts`.
   ///
   /// The success path reads only the schema row, so object creation never
@@ -305,15 +281,6 @@ fn reject_reserved_db(db_id: DatabaseId) -> Result<()> {
   }
 }
 
-/// Extracts the policy a tenant imposes, treating a missing tenant row as
-/// unlimited so bootstrap metadata can be written before its tenant exists.
-#[inline]
-fn tenant_policy(tenant: Option<TenantMeta>) -> (TimeoutCeiling, u32) {
-  tenant.map_or((TimeoutCeiling::default(), 0), |meta| {
-    (meta.timeout_ceiling, meta.max_conn)
-  })
-}
-
 /// Rejects a child timeout ceiling wider than its tenant ceiling.
 fn check_ceiling(child: TimeoutCeiling, tenant: TimeoutCeiling) -> Result<()> {
   child
@@ -336,25 +303,6 @@ fn check_conn_limit(requested: u32, tenant_max: u32) -> Result<()> {
   } else {
     Ok(())
   }
-}
-
-/// Checks one role against its tenant ceiling and connection cap.
-fn validate_role_limit(meta: &RoleMeta, tenant: Option<TenantMeta>) -> Result<()> {
-  let (tenant_ceiling, tenant_max_conn) = tenant_policy(tenant);
-  check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
-  if meta.conn_limit < -1 {
-    return Err(Error::InvalidRole {
-      reason: "role connection limit must be -1 or non-negative",
-    });
-  }
-  // A non-negative i32 always fits in u32, so only the inheritance sentinel
-  // needs a conversion.
-  let requested = if meta.conn_limit == -1 {
-    0
-  } else {
-    meta.conn_limit.unsigned_abs()
-  };
-  check_conn_limit(requested, tenant_max_conn)
 }
 
 /// Rejects descriptors that violate the Mode A/B layout or column ordering.

@@ -264,9 +264,19 @@ where
     state.slot_li.remove(idx).map(|slot| slot.value)
   }
 
-  /// Trims the cache to half its capacity.
-  pub fn reclaim(&self) {
-    reclaim_state(&mut self.state.borrow_mut());
+  /// Trims the cache to half its capacity and returns the evicted entries.
+  pub fn reclaim(&self) -> Vec<(K, V)> {
+    let mut state = self.state.borrow_mut();
+    let target = state.cap / 2;
+    let mut evicted = Vec::with_capacity(state.index.len().saturating_sub(target));
+    while state.index.len() > target {
+      let Some(pair) = state.evict_tail() else {
+        break;
+      };
+      evicted.push(pair);
+    }
+    state.shrink_if_empty();
+    evicted
   }
 
   /// Drops every entry and releases the backing containers.

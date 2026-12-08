@@ -1,14 +1,15 @@
 //! Relational catalog snapshots consumed by the dictionary synthesizer.
 //!
 //! Each descriptor mirrors only the facts a dictionary view exposes. The
-//! `From` implementations bind engine metadata (`TableMeta`, `RoleMeta`) to
+//! `From` implementations bind engine metadata (`TableMeta`, `TenantRole`) to
 //! those descriptors without copying a second per-tenant catalog: rows are
 //! rendered on demand from the shared snapshot.
 
 use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TenantId};
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, OracleTableExt, RoleMeta, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, OracleTableExt, TableMeta,
 };
+use anydb_tenant::TenantRole;
 
 /// Converts a wide identifier into the exact numeric width of a dictionary row.
 #[inline]
@@ -48,8 +49,8 @@ impl DictUser {
   }
 }
 
-impl From<&RoleMeta> for DictUser {
-  fn from(role: &RoleMeta) -> Self {
+impl From<&TenantRole> for DictUser {
+  fn from(role: &TenantRole) -> Self {
     Self {
       tenant_id: role.tenant_id,
       db_id: role.allowed_db_id,

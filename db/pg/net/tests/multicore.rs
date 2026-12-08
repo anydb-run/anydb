@@ -75,8 +75,8 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 static SYNC: OnceLock<Gate> = OnceLock::new();
 /// Cancel router of the cancel test.
 static HUB: OnceLock<CancelHub> = OnceLock::new();
-/// Per-core cancel receivers.
-static PORT_LI: OnceLock<Vec<CancelPort>> = OnceLock::new();
+/// Per-core cancel receivers, each holding its port in a one-slot inbox.
+static PORT_LI: OnceLock<Vec<MAsyncRx<mpmc::Ring<CancelPort>>>> = OnceLock::new();
 /// Non-blocking rendezvous of the cancel test.
 static CANCEL_SYNC: OnceLock<Gate> = OnceLock::new();
 
@@ -335,13 +335,24 @@ async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pas
   if core == 0 {
     let (hub, port_li) = CancelHub::new(CORE_CNT);
     let _ = HUB.set(hub);
-    let _ = PORT_LI.set(port_li);
+    let _ = PORT_LI.set(
+      port_li
+        .into_iter()
+        .map(|port| {
+          let (tx, rx) = mpmc::bounded_async::<CancelPort>(1);
+          let _ = tx.try_send(port);
+          rx
+        })
+        .collect(),
+    );
     let _ = CANCEL_SYNC.set(Gate::new(CORE_CNT));
   }
   cancel_ready().await;
 
   let hub = HUB.get().expect("hub").clone();
-  let port = PORT_LI.get().expect("ports")[core].clone();
+  let port = PORT_LI.get().expect("ports")[core]
+    .try_recv()
+    .expect("core cancel port");
   let reg = CancelRegistry::new().expect("OS CSPRNG");
   let pid = hub.pid_for(core, 0);
   let secret = [0x5A_u8; 16];

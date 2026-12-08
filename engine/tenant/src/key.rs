@@ -50,6 +50,10 @@ const TENANT_NAME_TAG: u8 = b'n';
 const ROLE_MAIN_TAG: u8 = b'r';
 /// Handle tag of the unique engine-local role-name index row.
 const ROLE_NAME_TAG: u8 = b'n';
+/// Handle tag of one forward role-membership edge (`role -> member`).
+const ROLE_MEMBER_TAG: u8 = b'm';
+/// Handle tag of one reverse role-membership edge (`member -> role`).
+const ROLE_MEMBER_REV_TAG: u8 = b'x';
 
 /// Handle tag of a connection-quota fence row.
 const LEASE_FENCE_TAG: u8 = b'f';
@@ -314,6 +318,113 @@ pub fn tenant_role_prefix(tenant_id: TenantId) -> Vec<u8> {
   out
 }
 
+/// Prefix covering only the primary role rows of one engine inside a tenant.
+pub fn tenant_role_main_prefix(tenant_id: TenantId, engine: EngineKind) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1 + 1);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(engine as u8);
+  out.push(ROLE_MAIN_TAG);
+  out
+}
+
+/// Builds one forward membership edge key `(tenant, 'm', engine, role, member)`.
+pub fn tenant_role_member_key(
+  tenant_id: TenantId,
+  engine: EngineKind,
+  role_id: RoleId,
+  member_id: RoleId,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1 + 1 + ID_LEN + ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(ROLE_MEMBER_TAG);
+  out.push(engine as u8);
+  out.extend_from_slice(&role_id.get().to_be_bytes());
+  out.extend_from_slice(&member_id.get().to_be_bytes());
+  out
+}
+
+/// Builds one reverse membership edge key `(tenant, 'x', engine, member, role)`.
+pub fn tenant_role_member_rev_key(
+  tenant_id: TenantId,
+  engine: EngineKind,
+  member_id: RoleId,
+  role_id: RoleId,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1 + 1 + ID_LEN + ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(ROLE_MEMBER_REV_TAG);
+  out.push(engine as u8);
+  out.extend_from_slice(&member_id.get().to_be_bytes());
+  out.extend_from_slice(&role_id.get().to_be_bytes());
+  out
+}
+
+/// Prefix covering every forward membership edge of one tenant.
+pub fn tenant_role_member_tenant_prefix(tenant_id: TenantId) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(ROLE_MEMBER_TAG);
+  out
+}
+
+/// Prefix covering every member granted one role.
+pub fn tenant_role_member_prefix(
+  tenant_id: TenantId,
+  engine: EngineKind,
+  role_id: RoleId,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1 + 1 + ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(ROLE_MEMBER_TAG);
+  out.push(engine as u8);
+  out.extend_from_slice(&role_id.get().to_be_bytes());
+  out
+}
+
+/// Prefix covering every role granted to one member.
+pub fn tenant_role_member_rev_prefix(
+  tenant_id: TenantId,
+  engine: EngineKind,
+  member_id: RoleId,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ROLE, ID_LEN + 1 + 1 + ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.push(ROLE_MEMBER_REV_TAG);
+  out.push(engine as u8);
+  out.extend_from_slice(&member_id.get().to_be_bytes());
+  out
+}
+
+/// Parsed identity of one membership edge.
+///
+/// The boolean is `true` for the reverse (`member -> role`) edge.
+pub(crate) type RoleMemberKeyTuple = (TenantId, EngineKind, RoleId, RoleId, bool);
+
+/// Parses one forward or reverse membership edge key.
+pub(crate) fn parse_role_member_key(key: &[u8]) -> Option<RoleMemberKeyTuple> {
+  if record_table_id_of(key)? != SYS_TENANT_ROLE {
+    return None;
+  }
+  let tenant_id = fixed_tenant_id(key, PREFIX_LEN)?;
+  let tag = *key.get(PREFIX_LEN + ID_LEN)?;
+  let rev = match tag {
+    ROLE_MEMBER_TAG => false,
+    ROLE_MEMBER_REV_TAG => true,
+    _ => return None,
+  };
+  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN + 1)?)?;
+  let first = fixed_role_id(key, PREFIX_LEN + ID_LEN + 2)?;
+  let second = fixed_role_id(key, PREFIX_LEN + ID_LEN + 2 + ID_LEN)?;
+  if key.len() != PREFIX_LEN + ID_LEN + 2 + 2 * ID_LEN {
+    return None;
+  }
+  Some(if rev {
+    (tenant_id, engine, second, first, true)
+  } else {
+    (tenant_id, engine, first, second, false)
+  })
+}
+
 /// Key of one ACL row.
 pub fn acl_key(tenant_id: TenantId, engine: EngineKind, role_id: RoleId, pattern: &str) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_TENANT_ACL, ID_LEN + 1 + ID_LEN + pattern.len());
@@ -354,6 +465,13 @@ pub fn acl_doc_key(tenant_id: TenantId, engine: EngineKind, kind: u8, name: &str
   out.push(engine as u8);
   out.push(kind);
   out.extend_from_slice(name.as_bytes());
+  out
+}
+
+/// Prefix covering every ACL document of one tenant across all engines.
+pub fn acl_doc_tenant_prefix(tenant_id: TenantId) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_TENANT_ACL_DOC, ID_LEN);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
   out
 }
 
@@ -425,6 +543,8 @@ pub(crate) enum TenantRowKind {
   Role,
   /// Engine-local role-name unique index row.
   RoleName,
+  /// Forward or reverse role-membership edge row.
+  RoleMember,
   /// ACL row.
   Acl,
   /// Platform role binding row.
@@ -442,10 +562,13 @@ pub(crate) fn row_kind(key: &[u8]) -> Option<TenantRowKind> {
       _ => None,
     },
     SYS_TENANT_ALLOC => Some(TenantRowKind::Allocation),
-    SYS_TENANT_ROLE => match *key.get(PREFIX_LEN + ID_LEN + 1)? {
-      ROLE_MAIN_TAG => Some(TenantRowKind::Role),
-      ROLE_NAME_TAG => Some(TenantRowKind::RoleName),
-      _ => None,
+    SYS_TENANT_ROLE => match *key.get(PREFIX_LEN + ID_LEN)? {
+      ROLE_MEMBER_TAG | ROLE_MEMBER_REV_TAG => Some(TenantRowKind::RoleMember),
+      _ => match *key.get(PREFIX_LEN + ID_LEN + 1)? {
+        ROLE_MAIN_TAG => Some(TenantRowKind::Role),
+        ROLE_NAME_TAG => Some(TenantRowKind::RoleName),
+        _ => None,
+      },
     },
     SYS_TENANT_ACL => Some(TenantRowKind::Acl),
     SYS_TENANT_BINDING => Some(TenantRowKind::Binding),

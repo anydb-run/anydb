@@ -20,12 +20,12 @@ fn cancel_cfg() -> (CancelCfg, Shutdown, Listener) {
   let (hub, port_li) = CancelHub::new(1);
   let cancel = CancelCfg {
     hub,
-    port: port_li.into_iter().next().expect("one cancel port"),
+    port: port_li.into_iter().next(),
     core: 0,
   };
   let mut config = cfg(true);
   config.idle_sweep = Duration::from_millis(10);
-  let listener = bind(&config, Some(cancel.clone())).expect("bind");
+  let listener = bind(&config, Some(&cancel)).expect("bind");
   (cancel, Shutdown::new(), listener)
 }
 

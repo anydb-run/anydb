@@ -8,8 +8,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, OBJ_HEADER_LEN,
-  ReplicaIdentity, SYS_NODE_LEASE, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, TableMeta, TenantMeta,
-  is_meta_key, is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key,
+  ReplicaIdentity, SYS_NODE_LEASE, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, TableMeta, is_meta_key,
+  is_system_key, node_lease_key, repl_slot_key, repl_snapshot_key,
 };
 
 fn table_key(table_id: i64) -> Vec<u8> {
@@ -110,17 +110,7 @@ fn concrete_and_any_array_column_round_trip_losslessly() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn tenant_and_database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
-  let tenant = TenantMeta {
-    tenant_id: TenantId::new(5),
-    name: "acme".into(),
-    catalog_epoch: 3,
-    timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
-    max_conn: 100,
-    require_tls: true,
-  };
-  assert_eq!(TenantMeta::decode(&tenant.encode()?)?, tenant);
-
+fn database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
   let db = DatabaseMeta {
     pg_oid: 20_000,
     db_id: DatabaseId::new(9),

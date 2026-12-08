@@ -247,7 +247,7 @@ impl KeyspaceCodec {
       record_time_stat: false,
       record_scan_stat: false,
       replica_read: cfg.read_mode.is_follower(),
-      resolved_lock_li: cfg.resolved_lock_li.to_vec(),
+      resolved_lock_li: cfg.resolved_lock_li,
       max_execution_duration_ms: remaining_ms,
       applied_index: 0,
       task_id: 0,
@@ -260,7 +260,7 @@ impl KeyspaceCodec {
       },
       is_retry_request: cfg.is_retry_request,
       api_version: kvrpcpb::ApiVersion::V2 as i32,
-      committed_lock_li: cfg.committed_lock_li.to_vec(),
+      committed_lock_li: cfg.committed_lock_li,
       trace_context: None,
       request_source: cfg.request_source.to_owned(),
       txn_source: cfg.txn_source,
@@ -383,7 +383,7 @@ fn read_be_u64(raw: Option<&[u8]>) -> KvResult<u64> {
 }
 
 /// Inputs of [`KeyspaceCodec::build_context`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ContextCfg<'a> {
   /// Cluster identifier reported by PD.
   pub cluster_id: u64,
@@ -412,9 +412,12 @@ pub struct ContextCfg<'a> {
   /// Whether this request is a retry of an earlier attempt.
   pub is_retry_request: bool,
   /// Resolved transaction start timestamps carried by the context.
-  pub resolved_lock_li: &'a [u64],
+  ///
+  /// The lists are owned so `build_context` can move them into the request
+  /// instead of cloning an already allocated vector.
+  pub resolved_lock_li: Vec<u64>,
   /// Commit timestamps of resolved transactions.
-  pub committed_lock_li: &'a [u64],
+  pub committed_lock_li: Vec<u64>,
 }
 
 impl Default for ContextCfg<'_> {
@@ -433,8 +436,8 @@ impl Default for ContextCfg<'_> {
       override_priority: 0,
       disk_full_allowed: false,
       is_retry_request: false,
-      resolved_lock_li: &[],
-      committed_lock_li: &[],
+      resolved_lock_li: Vec::new(),
+      committed_lock_li: Vec::new(),
     }
   }
 }

@@ -38,6 +38,7 @@ anydb_pg_proto.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_tenant.workspace = true
 hio = { workspace = true, features = ["mock"] }
 hio_tls.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
