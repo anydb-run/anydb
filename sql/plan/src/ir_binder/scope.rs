@@ -394,6 +394,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
               OutSpec {
                 expr,
                 sql_type: col.sql_type,
+                type_mod: -1,
                 nullable: col.nullable,
                 name: col.name.clone(),
               },
@@ -423,6 +424,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
               OutSpec {
                 expr,
                 sql_type: col.sql_type,
+                type_mod: -1,
                 nullable: col.nullable,
                 name: col.name.clone(),
               },
@@ -441,6 +443,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             OutSpec {
               expr: id,
               sql_type: ty.sql_type,
+              type_mod: -1,
               nullable: ty.nullable,
               name,
             },
@@ -483,6 +486,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         OutSpec {
           expr,
           sql_type: ty.sql_type,
+          type_mod: -1,
           nullable: ty.nullable,
           name,
         },
@@ -507,6 +511,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     out_li.push(OutputCol {
       name_id,
       sql_type: spec.sql_type,
+      type_mod: spec.type_mod,
       nullable: spec.nullable,
       hidden: false,
     });

@@ -93,6 +93,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       returning_old_new: None,
       deferred_auto_id_li: Vec::new(),
       on_conflict,
+      sys_col_li: Vec::new(),
       fk_li,
     })))?;
     Ok(SelectOut {
@@ -327,6 +328,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       check: None,
       returning_li,
       returning_old_new: None,
+      sys_col_li: Vec::new(),
       fk_li,
     })))?;
     if !call_li.is_empty() {
@@ -403,6 +405,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       filter,
       returning_li,
       returning_old_new: None,
+      sys_col_li: Vec::new(),
       fk_li,
     })))?;
     if !call_li.is_empty() {
@@ -503,6 +506,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       when_li,
       returning_li,
       returning_old_new: None,
+      sys_col_li: Vec::new(),
       fk_li,
     })))?;
     for (index, delete_where) in delete_expr_li.into_iter().enumerate() {

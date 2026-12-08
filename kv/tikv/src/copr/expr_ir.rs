@@ -317,7 +317,7 @@ fn compile_node(
         vec![eq, null_expr(left_kind), left_expr],
       ))
     }
-    ExprNode::Cast { arg, to } => {
+    ExprNode::Cast { arg, to, .. } => {
       let child = compile_node(ir, *arg, schema, memo)?;
       let from = wire_kind(infer_kind(ir, *arg, schema, memo));
       Ok(scalar(cast_sig(from, wire_kind(*to)), *to, vec![child]))

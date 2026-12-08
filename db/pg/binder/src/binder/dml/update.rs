@@ -4,7 +4,7 @@ use anydb_parser::{AstArena, DeleteStmt, Node, UpdateStmt};
 use anydb_plan::{
   Result,
   catalog::CatalogView,
-  ir::{DeleteNode, PlanId, PlanNode, UpdateNode},
+  ir::{DeleteNode, PlanId, PlanNode, SystemColumn, UpdateNode},
 };
 use anydb_sql_ir::PolicyCommand;
 
@@ -68,13 +68,17 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Update)?;
     self.pop_scope()?;
     let fk_li = self.collect_fk_scan(table)?;
+    let mut returning_relation = Self::target_relation(table, &alias);
+    returning_relation.col_len =
+      u32::try_from(target_bound_li.len().saturating_add(6)).unwrap_or(u32::MAX);
     let returning = self.bind_returning(
       arena,
       update.returning_li,
       ReturningScope {
-        col_li: &col_li,
-        relation_li,
+        col_li: &target_bound_li,
+        relation_li: vec![returning_relation],
         target_len: target_bound_li.len(),
+        sys_col_li: &SystemColumn::ALL,
         deny_excluded: false,
       },
       update.returning.as_ref(),
@@ -90,6 +94,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       check,
       returning_li: returning.range,
       returning_old_new: returning.old_new,
+      sys_col_li: SystemColumn::ALL.to_vec(),
       fk_li,
     })))?;
     if pushed {
@@ -146,13 +151,17 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     }
     self.pop_scope()?;
     let fk_li = self.collect_fk_scan(table)?;
+    let mut returning_relation = Self::target_relation(table, &alias);
+    returning_relation.col_len =
+      u32::try_from(target_bound_li.len().saturating_add(6)).unwrap_or(u32::MAX);
     let returning = self.bind_returning(
       arena,
       delete.returning_li,
       ReturningScope {
-        col_li: &col_li,
-        relation_li,
+        col_li: &target_bound_li,
+        relation_li: vec![returning_relation],
         target_len: target_bound_li.len(),
+        sys_col_li: &SystemColumn::ALL,
         deny_excluded: false,
       },
       delete.returning.as_ref(),
@@ -166,6 +175,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       filter,
       returning_li: returning.range,
       returning_old_new: returning.old_new,
+      sys_col_li: SystemColumn::ALL.to_vec(),
       fk_li,
     })))?;
     if pushed {

@@ -70,9 +70,14 @@ impl<C: CatalogView> Binder<'_, C> {
       (ExprNode::NullIf(al, ar), ExprNode::NullIf(bl, br)) => {
         self.expr_eq(*al, *bl) && self.expr_eq(*ar, *br)
       }
-      (ExprNode::Cast { arg: aa, to: at }, ExprNode::Cast { arg: ba, to: bt }) => {
-        at == bt && self.expr_eq(*aa, *ba)
-      }
+      (
+        ExprNode::Cast {
+          arg: aa, to: at, ..
+        },
+        ExprNode::Cast {
+          arg: ba, to: bt, ..
+        },
+      ) => at == bt && self.expr_eq(*aa, *ba),
       (ExprNode::FuncCall { id: ai, arg_li: ar }, ExprNode::FuncCall { id: bi, arg_li: br }) => {
         ai == bi && self.arg_range_eq(ar, br)
       }

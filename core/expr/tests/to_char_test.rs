@@ -71,6 +71,7 @@ fn temporal_template_matches_postgres_field_output() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Timestamp,
+      type_mod: -1,
     },
     ExprNode::Text("YYYY-MM-DD HH24:MI:SS.MS"),
     ExprNode::FuncCall {
@@ -88,6 +89,7 @@ fn temporal_template_matches_postgres_field_output() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::Text("YYYY/MM/DD"),
     ExprNode::FuncCall {

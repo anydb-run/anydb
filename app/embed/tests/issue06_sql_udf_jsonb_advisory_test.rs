@@ -412,9 +412,10 @@ fn timezone_dst_at_local_date_bin_json_subscript_and_window_two_arg() -> TestRes
       r#"INSERT INTO j_items VALUES (1, 'a', '{"x":{"y":7}}'), (2, 'b', '{"x":{"y":9}}')"#,
     )
     .await?;
+    // Subscripting requires `jsonb`; a plain `json` value must be cast first.
     let out = run(
       &mut session,
-      "SELECT (raw)['x']['y'] FROM j_items ORDER BY id",
+      "SELECT (raw::jsonb)['x']['y'] FROM j_items ORDER BY id",
     )
     .await?;
     assert_eq!(cell(&out, 0, 0), "7");

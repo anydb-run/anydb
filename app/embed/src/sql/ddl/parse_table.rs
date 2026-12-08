@@ -209,7 +209,8 @@ where
     match arena.node(*id) {
       Node::Column(column) => {
         let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
-        let (mut ty, elem_type, serial, enum_type_oid) = match arena.node(column.type_name) {
+        let (mut ty, elem_type, serial, enum_type_oid, typmod) = match arena.node(column.type_name)
+        {
           Node::Type(type_name) => {
             let (ty, elem, serial) = column_type(arena, type_name, Some(plugin_reg));
             let enum_type_oid = if type_name.builtin.is_none() {
@@ -219,9 +220,15 @@ where
             } else {
               None
             };
-            (ty, elem, serial, enum_type_oid)
+            (
+              ty,
+              elem,
+              serial,
+              enum_type_oid,
+              bit_typmod(arena, type_name)?,
+            )
           }
-          _ => (SqlType::Text, None, false, None),
+          _ => (SqlType::Text, None, false, None, -1),
         };
         if ty == SqlType::AnyArray
           && let Some(elem) = elem_type
@@ -230,6 +237,7 @@ where
           ty = elem.array_of();
         }
         let mut meta = ColumnMeta::new(col_id, column.name.name.as_str(), ty);
+        meta.typmod = typmod;
         if let Some(elem) = elem_type {
           meta = meta.with_elem_type(elem);
         }
@@ -498,4 +506,36 @@ where
     identity_col,
     fk_li,
   })
+}
+
+/// Resolves the `bit(n)` / `varbit(n)` type modifier of a declared column.
+fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
+  let explicit = arena
+    .list_slice(type_name.typmod_li)
+    .first()
+    .and_then(|&id| match arena.node(id) {
+      Node::Expr(Expr::Literal {
+        lit: Literal::Number { text, .. },
+        ..
+      }) => text.replace('_', "").parse::<i32>().ok(),
+      _ => None,
+    });
+  match type_name.builtin {
+    Some(SqlType::Bit) => match explicit.unwrap_or(1) {
+      width if width < 1 => Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "bit length must be at least 1",
+      )),
+      width => Ok(width),
+    },
+    Some(SqlType::VarBit) => match explicit {
+      Some(width) if width < 1 => Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "bit varying length must be at least 1",
+      )),
+      Some(width) => Ok(width),
+      None => Ok(-1),
+    },
+    _ => Ok(-1),
+  }
 }

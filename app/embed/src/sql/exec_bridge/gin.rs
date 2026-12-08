@@ -223,7 +223,7 @@ pub(super) fn tsvector_col_slot(
   eval_slot: &SlotValue,
   now_micro: Option<i64>,
 ) -> Option<(u32, Option<TsConfig>)> {
-  while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr) {
+  while let Some(ExprNode::Cast { arg, to, .. }) = plan.expr.node(expr) {
     // A cast only forwards text-search semantics when the underlying value is
     // natively text/tsvector; `jsonb::text` (or any other cast to text) does
     // not make the column indexable as a text-search vector.
@@ -252,7 +252,7 @@ pub(super) fn tsvector_col_slot(
         }
         _ => return None,
       };
-      while let Some(ExprNode::Cast { arg, to }) = plan.expr.node(col_expr) {
+      while let Some(ExprNode::Cast { arg, to, .. }) = plan.expr.node(col_expr) {
         if text_cast_type(*to) && text_search_type(plan.expr_ty(*arg).sql_type) {
           col_expr = *arg;
         } else {

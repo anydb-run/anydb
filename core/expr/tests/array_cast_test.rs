@@ -13,7 +13,14 @@ const ORACLE_POLICY: EvalPolicy = EvalPolicy {
 };
 
 fn cast_array(text: &'static str, to: SqlType) -> Result<OwnedDatum, Error> {
-  let node_li = [ExprNode::Text(text), ExprNode::Cast { arg: ExprId(0), to }];
+  let node_li = [
+    ExprNode::Text(text),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to,
+      type_mod: -1,
+    },
+  ];
   let ir = ExprIr::new(&node_li, &[]);
   let ctx = EvalCtx::new(&[], &[]);
   eval_row(&ir, ExprId(1), &ctx).map(Datum::into_owned)
@@ -55,10 +62,12 @@ fn array_cast_converts_the_element_type() -> Result<(), Error> {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4Array,
+      type_mod: -1,
     },
     ExprNode::Cast {
       arg: ExprId(1),
       to: SqlType::Int8Array,
+      type_mod: -1,
     },
   ];
   let ir = ExprIr::new(&node_li, &[]);
@@ -158,10 +167,12 @@ fn array_cast_rejects_incompatible_element_pair() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4Array,
+      type_mod: -1,
     },
     ExprNode::Cast {
       arg: ExprId(1),
       to: SqlType::DateArray,
+      type_mod: -1,
     },
   ];
   let error = eval_col(&node_li, &[], ExprId(2), &[], EvalPolicy::PG).unwrap_err();
@@ -328,7 +339,14 @@ fn array_get_adopts_vector_element() {
 #[test]
 fn text_cast_to_xid_uses_uint4() {
   for (raw, to) in [("42", SqlType::Xid), ("7", SqlType::Cid)] {
-    let node_li = [ExprNode::Text(raw), ExprNode::Cast { arg: ExprId(0), to }];
+    let node_li = [
+      ExprNode::Text(raw),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+    ];
     let got = eval_col(&node_li, &[], ExprId(1), &[], EvalPolicy::PG).expect("identifier cast");
     let expected = raw.parse::<u32>().expect("u32 literal");
     assert_eq!(got, OwnedDatum::Uint4(expected));
@@ -354,8 +372,16 @@ fn identifier_array_identity_cast_preserves_elem_type() -> Result<(), Error> {
   ] {
     let node_li = [
       ExprNode::Text("{1,2}"),
-      ExprNode::Cast { arg: ExprId(0), to },
-      ExprNode::Cast { arg: ExprId(1), to },
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+      ExprNode::Cast {
+        arg: ExprId(1),
+        to,
+        type_mod: -1,
+      },
     ];
     let ir = ExprIr::new(&node_li, &[]);
     let ctx = EvalCtx::new(&[], &[]);

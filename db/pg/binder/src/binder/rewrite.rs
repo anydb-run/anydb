@@ -39,12 +39,19 @@ impl<C: CatalogView> Binder<'_, C> {
         }
         self.make_expr(ExprNode::Not(new_arg), ty)
       }
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li)?;
         if new_arg == arg {
           return Ok(id);
         }
-        self.make_expr(ExprNode::Cast { arg: new_arg, to }, ty)
+        self.make_expr(
+          ExprNode::Cast {
+            arg: new_arg,
+            to,
+            type_mod: -1,
+          },
+          ty,
+        )
       }
       ExprNode::Binary { op, left, right } => {
         let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;

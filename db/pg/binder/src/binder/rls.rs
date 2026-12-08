@@ -197,6 +197,7 @@ impl<C: CatalogView> Binder<'_, C> {
       .map(|(index, col)| BoundColumn {
         name: LocalHipStr::from(String::from(col.name.as_str())),
         sql_type: col.pg_type,
+        typmod: col.typmod,
         nullable: !col.not_null,
         slot: u32::try_from(index).unwrap_or(u32::MAX),
         hidden: false,

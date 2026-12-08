@@ -190,6 +190,98 @@ fn make_interval_nextval_and_bits() -> TestResult {
 }
 
 #[test]
+fn unresolved_column_reports_undefined_column() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(&mut session, "CREATE TABLE river_undefined_probe (id int8)").await?;
+    let err = run_sql(
+      &mut session,
+      "SELECT missing_column FROM river_undefined_probe",
+    )
+    .await
+    .expect_err("unresolved column must not bind");
+    assert!(err.to_string().contains("42703"), "unexpected error: {err}");
+    Ok(())
+  })
+}
+
+#[test]
+fn system_columns_persist_xmin_and_returning_xmax() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE river_sys_probe (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(&mut session, "INSERT INTO river_sys_probe VALUES (1, 10)").await?;
+    run_sql(&mut session, "INSERT INTO river_sys_probe VALUES (2, 20)").await?;
+    let xmin = run_sql(
+      &mut session,
+      "SELECT count(DISTINCT xmin::text) FROM river_sys_probe",
+    )
+    .await?;
+    assert_eq!(cell_text(&xmin, 0, 0), "2");
+    // A table alias must keep the relation identity for qualified system columns.
+    let aliased = run_sql(
+      &mut session,
+      "SELECT count(t.xmin::text) FROM river_sys_probe t",
+    )
+    .await?;
+    assert_eq!(cell_text(&aliased, 0, 0), "2");
+    let fresh = run_sql(
+      &mut session,
+      "INSERT INTO river_sys_probe VALUES (3, 30) ON CONFLICT (id) DO UPDATE SET v = 30 RETURNING (xmax != 0)",
+    )
+    .await?;
+    assert_eq!(cell_text(&fresh, 0, 0), "f");
+    let updated = run_sql(
+      &mut session,
+      "INSERT INTO river_sys_probe VALUES (3, 30) ON CONFLICT (id) DO UPDATE SET v = 31 RETURNING (xmax != 0)",
+    )
+    .await?;
+    assert_eq!(cell_text(&updated, 0, 0), "t");
+    Ok(())
+  })
+}
+
+#[test]
+fn bit_width_json_oid_and_wire_typmod() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(&mut session, "CREATE TABLE river_bit_probe (mask bit(8))").await?;
+    run_sql(&mut session, "INSERT INTO river_bit_probe VALUES (255)").await?;
+    let typ = run_sql(&mut session, "SELECT mask FROM river_bit_probe")
+      .await
+      .map_err(|err| format!("select mask: {err}"))?;
+    assert_eq!(typ.col_li[0].type_mod, 8);
+    let out = run_sql(
+      &mut session,
+      "SELECT mask::text, mask::int, 5::bit(1)::text FROM river_bit_probe",
+    )
+    .await
+    .map_err(|err| format!("bit casts: {err}"))?;
+    assert_eq!(cell_text(&out, 0, 0), "11111111");
+    assert_eq!(cell_text(&out, 0, 1), "255");
+    assert_eq!(cell_text(&out, 0, 2), "1");
+    let json = run_sql(
+      &mut session,
+      "SELECT json_build_object('a', 1, 'a', 2), to_json(1), to_json('{\"b\":1,\"a\":2}'::json)::text",
+    )
+    .await
+    .map_err(|err| format!("json oids: {err}"))?;
+    assert_eq!(cell_text(&json, 0, 0), "{\"a\":1,\"a\":2}");
+    assert_eq!(json.col_li[0].type_oid.0, 114);
+    assert_eq!(json.col_li[1].type_oid.0, 114);
+    assert_eq!(cell_text(&json, 0, 2), "{\"b\":1,\"a\":2}");
+    Ok(())
+  })
+}
+
+#[test]
 fn jsonb_exists_and_concat() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

@@ -111,6 +111,7 @@ fn cast_timetz(text: &'static str) -> Result<OwnedDatum, Error> {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::TimeTz,
+      type_mod: -1,
     },
   ];
   eval_param(&node_li, &[], ExprId(1), &[])
@@ -139,33 +140,33 @@ fn timetz_offset_rejects_out_of_range_and_extra_field() {
 }
 
 #[test]
-fn bit_cast_rejects_value_above_eight_bit() {
-  let wide = [
-    ExprNode::Int8(256),
-    ExprNode::Cast {
-      arg: ExprId(0),
-      to: SqlType::Bit,
-    },
+fn bit_cast_uses_two_complement_width() {
+  let case_li = [
+    (256_i64, 1, "0"),
+    (255, 1, "1"),
+    (256, 8, "00000000"),
+    (255, 8, "11111111"),
+    (-1, 8, "11111111"),
+    (-2, 4, "1110"),
   ];
-  assert!(matches!(
-    eval_param(&wide, &[], ExprId(1), &[]),
-    Err(Error::NumericOutOfRange(_))
-  ));
-
-  let max = [
-    ExprNode::Int8(255),
-    ExprNode::Cast {
-      arg: ExprId(0),
-      to: SqlType::Bit,
-    },
-  ];
-  assert_eq!(
-    eval_param(&max, &[], ExprId(1), &[])
-      .expect("eight-bit value")
-      .as_datum()
-      .as_text(),
-    Some("11111111")
-  );
+  for (value, width, want) in case_li {
+    let node_li = [
+      ExprNode::Int8(value),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to: SqlType::Bit,
+        type_mod: width,
+      },
+    ];
+    assert_eq!(
+      eval_param(&node_li, &[], ExprId(1), &[])
+        .expect("bit cast")
+        .as_datum()
+        .as_text(),
+      Some(want),
+      "{value}::bit({width})"
+    );
+  }
 }
 
 fn extract_quarter(month: i32) -> f64 {
@@ -258,6 +259,7 @@ fn bit_cast_rejects_float_boolean_and_date_source() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Bit,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -270,6 +272,7 @@ fn bit_cast_rejects_float_boolean_and_date_source() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::VarBit,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -282,6 +285,7 @@ fn bit_cast_rejects_float_boolean_and_date_source() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Bit,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -489,11 +493,19 @@ fn manual_hex_and_binary_formatter_match_postgres() {
   assert_eq!(hex(-1).as_deref(), Some("ffffffffffffffff"));
 
   let bit = |value: i64, to: SqlType| {
-    let node_li = [ExprNode::Int8(value), ExprNode::Cast { arg: ExprId(0), to }];
+    let node_li = [
+      ExprNode::Int8(value),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+    ];
     let value = eval_param(&node_li, &[], ExprId(1), &[]).expect("bit cast");
     value.as_datum().as_text().map(str::to_owned)
   };
   assert_eq!(bit(5, SqlType::VarBit).as_deref(), Some("101"));
-  assert_eq!(bit(5, SqlType::Bit).as_deref(), Some("00000101"));
+  // `bit` without a modifier is `bit(1)`, so only the low bit survives.
+  assert_eq!(bit(5, SqlType::Bit).as_deref(), Some("1"));
   assert_eq!(bit(-1, SqlType::VarBit).map(|text| text.len()), Some(64));
 }

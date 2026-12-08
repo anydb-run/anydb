@@ -1,7 +1,7 @@
 //! Type coercion between bound expressions.
 
 use anydb_base::SqlType;
-use anydb_expr::{CastContext, ExprId, ExprNode, UnaryOp, can_cast};
+use anydb_expr::{CastContext, ExprId, ExprNode, FuncId, UnaryOp, can_cast};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -33,8 +33,19 @@ impl<C: CatalogView> Binder<'_, C> {
     to: SqlType,
     context: CastContext,
   ) -> Result<ExprId> {
+    self.cast_expr_mod(expr, to, -1, context)
+  }
+
+  /// Coerces `expr` to `to`, preserving a type modifier such as `bit(8)`.
+  pub(crate) fn cast_expr_mod(
+    &mut self,
+    expr: ExprId,
+    to: SqlType,
+    type_mod: i32,
+    context: CastContext,
+  ) -> Result<ExprId> {
     let from = self.ty_of(expr);
-    if from.sql_type == to {
+    if from.sql_type == to && type_mod < 0 {
       return Ok(expr);
     }
     if from.sql_type == SqlType::Unknown {
@@ -47,7 +58,11 @@ impl<C: CatalogView> Binder<'_, C> {
         return Ok(expr);
       }
       return self.make_expr(
-        ExprNode::Cast { arg: expr, to },
+        ExprNode::Cast {
+          arg: expr,
+          to,
+          type_mod,
+        },
         ExprTy {
           sql_type: to,
           nullable: from.nullable,
@@ -62,12 +77,33 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       return Ok(expr);
     }
+    // A stored bit string decodes to text, so the declared source type is the
+    // only place that still knows it is base-2 rather than decimal.
+    if matches!(from.sql_type, SqlType::Bit | SqlType::VarBit) && to.is_integer() {
+      let start = self.plan.expr_arg_li.len();
+      self.plan.expr_arg_li.push(expr);
+      let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+      let node = self.make_expr(
+        ExprNode::FuncCall {
+          id: FuncId::BitToInt8,
+          arg_li,
+        },
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: from.nullable,
+        },
+      )?;
+      return self.cast_expr(node, to, context);
+    }
     if can_cast(from.sql_type, to, context)
-      || (matches!(to, SqlType::Bit | SqlType::VarBit) && matches!(context, CastContext::Explicit))
       || (from.sql_type == SqlType::Float8 && to == SqlType::Float4 && self.is_float_literal(expr))
     {
       return self.make_expr(
-        ExprNode::Cast { arg: expr, to },
+        ExprNode::Cast {
+          arg: expr,
+          to,
+          type_mod,
+        },
         ExprTy {
           sql_type: to,
           nullable: from.nullable,
@@ -119,6 +155,16 @@ impl<C: CatalogView> Binder<'_, C> {
     if right_ty.sql_type == SqlType::Unknown {
       let right = self.cast_expr(right, left_ty.sql_type, context)?;
       return Ok((left, right, left_ty.sql_type));
+    }
+    // A system column such as `xmax` is a 32-bit transaction identifier, so an
+    // integer literal compares against it directly (`RETURNING (xmax != 0)`).
+    if matches!(left_ty.sql_type, SqlType::Xid | SqlType::Cid) && right_ty.sql_type.is_integer() {
+      let right = self.cast_expr(right, left_ty.sql_type, CastContext::Assignment)?;
+      return Ok((left, right, left_ty.sql_type));
+    }
+    if matches!(right_ty.sql_type, SqlType::Xid | SqlType::Cid) && left_ty.sql_type.is_integer() {
+      let left = self.cast_expr(left, right_ty.sql_type, CastContext::Assignment)?;
+      return Ok((left, right, right_ty.sql_type));
     }
     // Polymorphic slots adopt the concrete side's type, mirroring how
     // PostgreSQL resolves `anyelement` operands to the other input.

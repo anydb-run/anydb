@@ -128,12 +128,13 @@ func_table! {
   JsonbTypeof => "jsonb_typeof", [SqlType::Jsonb], SqlType::Text, false;
   JsonbArrayLength => "jsonb_array_length", [SqlType::Jsonb], SqlType::Int4, false;
   JsonbBuildObject => "jsonb_build_object", [SqlType::AnyElement], SqlType::Jsonb, true;
+  JsonBuildObject => "json_build_object", [SqlType::AnyElement], SqlType::Json, true;
   JsonbBuildArray => "jsonb_build_array", [SqlType::AnyElement], SqlType::Jsonb, true;
   JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbStripNulls => "jsonb_strip_nulls", [SqlType::Jsonb], SqlType::Jsonb, false;
   ToJsonb => "to_jsonb", [SqlType::AnyElement], SqlType::Jsonb, false;
-  ToJson => "to_json", [SqlType::AnyElement], SqlType::Jsonb, false;
+  ToJson => "to_json", [SqlType::AnyElement], SqlType::Json, false;
   ArrayGet => "array_get", [SqlType::AnyArray, SqlType::Int4], SqlType::AnyElement, false;
   Unnest => "unnest", [SqlType::AnyArray], SqlType::AnyElement, false;
   MakeInterval => "make_interval", [
@@ -141,6 +142,7 @@ func_table! {
     SqlType::Int4, SqlType::Float8
   ], SqlType::Interval, false;
   GetBit => "get_bit", [SqlType::Bit, SqlType::Int4], SqlType::Int4, false;
+  BitToInt8 => "__bit_to_int8", [SqlType::Bit], SqlType::Int8, false;
   ArraySlice => "array_slice", [SqlType::AnyArray, SqlType::Int4, SqlType::Int4], SqlType::AnyArray, false;
   StringToArray => "string_to_array", [SqlType::Text, SqlType::Text], SqlType::AnyArray, true;
   ArrayToString => "array_to_string", [SqlType::AnyArray, SqlType::Text], SqlType::Text, true;

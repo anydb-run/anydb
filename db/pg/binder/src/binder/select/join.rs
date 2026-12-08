@@ -262,6 +262,7 @@ impl<C: CatalogView> Binder<'_, C> {
       new_col_li.push(BoundColumn {
         name: left_col.name.clone(),
         sql_type: *sql_type,
+        typmod: -1,
         nullable: left_col.nullable || right_col.nullable,
         slot,
         hidden: false,
@@ -284,6 +285,7 @@ impl<C: CatalogView> Binder<'_, C> {
       new_col_li.push(BoundColumn {
         name: col.name.clone(),
         sql_type: col.sql_type,
+        typmod: col.typmod,
         nullable: col.nullable,
         slot,
         hidden: hidden[index] || col.hidden,

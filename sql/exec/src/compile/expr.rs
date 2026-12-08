@@ -638,7 +638,7 @@ fn unwrap_same_family_slot(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<usize
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return Some(*slot as usize),
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
         let same_int = matches!(
           from_ty,

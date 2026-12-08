@@ -136,6 +136,8 @@ pub struct OutputCol {
   pub name_id: u32,
   /// Result type.
   pub sql_type: SqlType,
+  /// Type modifier such as `bit(8)`, or `-1` when unspecified.
+  pub type_mod: i32,
   /// Whether the column may be `NULL`.
   pub nullable: bool,
   /// Whether the column is hidden from `*` expansion.

@@ -20,7 +20,7 @@ mod txn;
 pub use blob::{ArchiveWriter, BlobStore, ColdManifestMeta};
 pub use datum::{
   PreparedRow, decode_row, decode_row_projected, decode_row_sparse_opt, decode_row_with_lookup_opt,
-  encode_row, parse_prepared_row,
+  encode_row, encode_row_xmin, parse_prepared_row, row_xmin,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_epoch_key};

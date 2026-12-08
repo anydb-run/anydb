@@ -11,6 +11,13 @@ pub(super) struct ReturningReq<'a> {
   pub(super) returning_old_new: Option<&'a ReturningOldNew>,
   pub(super) old_row: Option<&'a [(ColId, OwnedDatum)]>,
   pub(super) new_row: &'a [(ColId, OwnedDatum)],
+  /// Implicit system columns appended after the user columns.
+  pub(super) sys_col_li: &'a [SystemColumn],
+  pub(super) table_oid: u32,
+  /// Writing transaction id of the returned row.
+  pub(super) xmin: u32,
+  /// Deleting or updating transaction id; zero for a fresh insert.
+  pub(super) xmax: u32,
   pub(super) default_to_old: bool,
   /// Statement timestamp shared by every row of one `RETURNING` projection.
   pub(super) now_micro: i64,
@@ -25,23 +32,33 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
     returning_old_new,
     old_row,
     new_row,
+    sys_col_li,
+    table_oid,
+    xmin,
+    xmax,
     default_to_old,
     now_micro,
   } = req;
   let expr_li = expr_ref_li(plan_ref, range)?;
   let explicit_old_new = returning_old_new.is_some_and(|cfg| cfg.explicit);
-  let eval_row = if explicit_old_new {
+  let mut eval_row = if explicit_old_new {
     let mut combined = match old_row {
       Some(old) => row_value_li(old),
       None => vec![OwnedDatum::Null; new_row.len()],
     };
-    combined.extend(row_value_li(new_row));
+    append_sys_col(&mut combined, sys_col_li, table_oid, xmin, xmax);
+    let mut new_side = row_value_li(new_row);
+    append_sys_col(&mut new_side, sys_col_li, table_oid, xmin, xmax);
+    combined.extend(new_side);
     combined
   } else if default_to_old && let Some(old) = old_row {
     row_value_li(old)
   } else {
     row_value_li(new_row)
   };
+  if !explicit_old_new {
+    append_sys_col(&mut eval_row, sys_col_li, table_oid, xmin, xmax);
+  }
   let eval_env = EvalEnv {
     host: sys_host,
     policy: dialect_policy::<PgDialect>(),
@@ -53,6 +70,25 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
     out.push(eval_expr_env(plan_ref, expr, &eval_row, slot, eval_env).map_err(exec_diag)?);
   }
   Ok(out)
+}
+
+/// Appends the implicit system columns of one returned row.
+pub(super) fn append_sys_col(
+  row: &mut Vec<OwnedDatum>,
+  sys_col_li: &[SystemColumn],
+  table_oid: u32,
+  xmin: u32,
+  xmax: u32,
+) {
+  for sys in sys_col_li {
+    row.push(match sys {
+      SystemColumn::TableOid => OwnedDatum::Oid(table_oid),
+      SystemColumn::Xmin => OwnedDatum::Uint4(xmin),
+      SystemColumn::Xmax => OwnedDatum::Uint4(xmax),
+      SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
+      SystemColumn::Ctid => OwnedDatum::Text("(0,0)".into()),
+    });
+  }
 }
 
 /// Cartesian product of the extra relation rows feeding one DML statement.

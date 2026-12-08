@@ -136,6 +136,7 @@ impl EmbedSqlSession {
       let ty = value_type(&value);
       self.col_name_li = vec![name];
       self.col_ty_li = vec![ty];
+      self.col_tymod_li = vec![-1];
       self.col_fmt_li = vec![FormatCode::Text];
       self.out_row_li = vec![vec![datum_text(&value)]];
       self.out_tag = String::from("SELECT 1");

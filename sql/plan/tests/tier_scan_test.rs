@@ -32,6 +32,7 @@ fn index_scan(policy: TierPolicy) -> Result<PlanIr, Error> {
     scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
+    sys_col_li: Vec::new(),
     index_only: true,
     filter: None,
     tier_policy: policy,

@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use anydb_base::{ColId, PrivFlag, ScopeId, SqlType};
+use anydb_catalog::ColumnMeta;
 use anydb_expr::{CastContext, ExprId, ExprNode};
 use anydb_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, Literal, Node, NodeList};
 use anydb_plan::{
@@ -10,7 +11,7 @@ use anydb_plan::{
   catalog::{CatalogView, TableSnapshot},
   ir::{
     Assignment, BoundValue, ConflictAction, DeferredAutoIdCol, ExprTy, FkScan, OnConflictPlan,
-    PlanId, ReturningOldNew, Slot, SourceRef,
+    PlanId, ReturningOldNew, Slot, SourceRef, SystemColumn,
   },
 };
 
@@ -51,6 +52,8 @@ struct ReturningScope<'a> {
   col_li: &'a [BoundColumn],
   relation_li: Vec<RelationBinding>,
   target_len: usize,
+  /// Implicit system columns appended after the user columns.
+  sys_col_li: &'a [SystemColumn],
   /// Reject the pseudo-relation `excluded`, which `RETURNING` may not read.
   deny_excluded: bool,
 }
@@ -356,13 +359,29 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       ExprNode::Cast {
         arg,
         to: SqlType::Text,
+        ..
       } => self.is_text_literal_or_null(*arg),
       _ => false,
     }
   }
 
-  pub(super) fn cast_dml_value(&mut self, value: ExprId, target: SqlType) -> Result<ExprId> {
+  /// Coerces one value to a target column, preserving its `bit(n)` modifier.
+  pub(super) fn cast_dml_col_value(&mut self, value: ExprId, col: &ColumnMeta) -> Result<ExprId> {
+    self.cast_dml_value_mod(value, col.pg_type, col.typmod)
+  }
+
+  fn cast_dml_value_mod(
+    &mut self,
+    value: ExprId,
+    target: SqlType,
+    type_mod: i32,
+  ) -> Result<ExprId> {
     let from_ty = self.ty_of(value).sql_type;
+    if matches!(target, SqlType::Bit | SqlType::VarBit) {
+      // PostgreSQL treats integer and text to bit-string coercion as an
+      // explicit cast, but an assignment into a bit column may use it.
+      return self.cast_expr_mod(value, target, type_mod, CastContext::Explicit);
+    }
     if target == SqlType::AnyArray
       && self.param_of(value).is_none()
       && matches!(from_ty, SqlType::Unknown | SqlType::Text)
@@ -374,9 +393,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       && target != SqlType::AnyArray
       && self.is_text_literal_or_null(value)
     {
-      return self.cast_expr(value, target, CastContext::Explicit);
+      return self.cast_expr_mod(value, target, type_mod, CastContext::Explicit);
     }
-    self.cast_expr(value, target, CastContext::Assignment)
+    self.cast_expr_mod(value, target, type_mod, CastContext::Assignment)
   }
 
   pub(super) fn bind_assignment(
@@ -390,7 +409,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       .col_by_name(&name)
       .ok_or_else(|| Error::UndefinedColumn { name: name.clone() })?;
     let value = self.bind_expr(arena, assign.value)?;
-    let value = self.cast_dml_value(value, col.pg_type)?;
+    let value = self.cast_dml_col_value(value, col)?;
     self.plan.push_assignment(Assignment {
       col_id: col.col_id,
       value,

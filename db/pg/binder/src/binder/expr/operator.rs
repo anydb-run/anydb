@@ -403,7 +403,11 @@ impl<C: CatalogView> Binder<'_, C> {
         if let Some(op_def) = self.catalog.plugin_op("?", Some(left_sql_ty), right_sql_ty) {
           return self.emit_plugin_binary_op(left, right, op_def);
         }
-        // PostgreSQL's JSONB key-existence operator.
+        // PostgreSQL's JSONB key-existence operator; plain `json` has no
+        // counterpart and must not be silently retyped into jsonb.
+        if left_sql_ty == SqlType::Json {
+          return Err(Error::Unsupported("operator does not exist: json ? text"));
+        }
         let left = self.cast_expr(left, SqlType::Jsonb, CastContext::Assignment)?;
         let right = self.cast_expr(right, SqlType::Text, CastContext::Assignment)?;
         let nullable = self.ty_of(left).nullable || self.ty_of(right).nullable;

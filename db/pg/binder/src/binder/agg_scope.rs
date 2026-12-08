@@ -64,13 +64,19 @@ impl<C: CatalogView> Binder<'_, C> {
         col.name = LocalHipStr::from(String::from(*name));
       }
     }
+    // Aliasing a single base table keeps its identity so qualified system
+    // columns such as `t.xmin` still resolve through the relation binding.
+    let table_id = match out.relation_li.as_slice() {
+      [relation] => relation.table_id,
+      _ => None,
+    };
     out.relation_li.clear();
     out.relation_li.push(RelationBinding {
       alias: alias_name.clone(),
       table_name: Some(alias_name),
       col_start: 0,
       col_len: u32::try_from(out.col_li.len()).unwrap_or(u32::MAX),
-      table_id: None,
+      table_id,
     });
   }
 }

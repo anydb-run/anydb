@@ -37,6 +37,8 @@ pub use sys_func::is_sys_func_name;
 pub(crate) struct BoundColumn {
   pub name: LocalHipStr<'static>,
   pub sql_type: SqlType,
+  /// Type modifier such as `bit(8)`, or `-1` when unspecified.
+  pub typmod: i32,
   pub nullable: bool,
   pub slot: u32,
   /// Hidden from `*` expansion and unqualified lookup (merged `USING` key).
@@ -81,6 +83,8 @@ pub(crate) struct FromOut {
 pub(crate) struct OutCol {
   pub name_id: u32,
   pub sql_type: SqlType,
+  /// Type modifier such as `bit(8)`, or `-1` when unspecified.
+  pub typmod: i32,
   pub nullable: bool,
 }
 
@@ -114,6 +118,7 @@ pub(crate) struct CteBinding {
 pub(crate) struct ResolvedColumn {
   pub name: LocalHipStr<'static>,
   pub sql_type: SqlType,
+  pub typmod: i32,
   pub nullable: bool,
   pub slot: u32,
   pub depth: u16,
@@ -268,6 +273,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         } else {
           col.sql_type
         },
+        type_mod: col.typmod,
         nullable: col.nullable,
         hidden: false,
       });

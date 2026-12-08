@@ -6,7 +6,7 @@ use anydb_base::{
   ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_store::{decode_row, encode_row};
+use anydb_store::{decode_row, encode_row, encode_row_xmin, row_xmin};
 use anydb_tuple::RowV2;
 use crc32fast::Hasher;
 
@@ -83,5 +83,20 @@ fn xid_and_cid_round_trip_as_uint4_with_crc32() -> TestResult {
   let last = corrupt.len() - 6;
   corrupt[last] ^= 0xFF;
   assert!(decode_row(&corrupt, &projection, &meta).is_err());
+  Ok(())
+}
+
+#[test]
+fn row_trailer_persists_writing_xmin() -> TestResult {
+  let meta = table_meta();
+  let value_li = row_value_li();
+  let plain = encode_row(&value_li)?;
+  assert_eq!(row_xmin(&plain)?, None);
+  let xmin = 0x1234_5678;
+  let tagged = encode_row_xmin(&value_li, xmin)?;
+  assert_eq!(row_xmin(&tagged)?, Some(xmin));
+  // The extra word sits outside the CRC32 stream, so the row still decodes.
+  let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
+  assert_eq!(decode_row(&tagged, &projection, &meta)?, value_li);
   Ok(())
 }

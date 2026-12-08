@@ -61,16 +61,36 @@ pub enum SystemColumn {
   TableOid,
   /// `xmin`: the inserting transaction id.
   Xmin,
+  /// `xmax`: the deleting or updating transaction id.
+  Xmax,
+  /// `cmin`: the inserting command id.
+  Cmin,
+  /// `cmax`: the deleting or updating command id.
+  Cmax,
   /// `ctid`: the row handle.
   Ctid,
 }
 
 impl SystemColumn {
+  /// Every implicit system column in the order a DML `RETURNING` row appends
+  /// them after the user columns.
+  pub const ALL: [Self; 6] = [
+    Self::TableOid,
+    Self::Xmin,
+    Self::Xmax,
+    Self::Cmin,
+    Self::Cmax,
+    Self::Ctid,
+  ];
+
   /// Column name.
   pub const fn name(self) -> &'static str {
     match self {
       Self::TableOid => "tableoid",
       Self::Xmin => "xmin",
+      Self::Xmax => "xmax",
+      Self::Cmin => "cmin",
+      Self::Cmax => "cmax",
       Self::Ctid => "ctid",
     }
   }
@@ -79,7 +99,7 @@ impl SystemColumn {
   pub const fn sql_type(self) -> SqlType {
     match self {
       Self::TableOid => SqlType::Oid,
-      Self::Xmin => SqlType::Xid,
+      Self::Xmin | Self::Xmax | Self::Cmin | Self::Cmax => SqlType::Xid,
       Self::Ctid => SqlType::Tid,
     }
   }
@@ -132,6 +152,8 @@ pub struct IndexScanNode {
   pub col_li: Range<u32>,
   /// Row slot of the leading index key column; `None` when the index has no key.
   pub key_slot: Option<u32>,
+  /// Requested implicit system columns.
+  pub sys_col_li: Vec<SystemColumn>,
   /// Whether the index covers every projected column.
   pub index_only: bool,
   /// Row filter kept above the index scan.

@@ -146,6 +146,7 @@ struct CachedPlanEntry {
   plan: Rc<PlanIr>,
   col_name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
+  col_tymod_li: Rc<Vec<i32>>,
   inferred_param_li: Rc<Vec<u32>>,
   can_fast_exec: bool,
 }
@@ -158,6 +159,7 @@ struct Prepared {
   param_oid_li: Rc<Vec<u32>>,
   col_name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
+  col_tymod_li: Rc<Vec<i32>>,
   cached_plan: Option<CachedPlan>,
 }
 
@@ -181,6 +183,7 @@ const FLAT_NULL_START: u32 = u32::MAX;
 struct PortalCache {
   col_name_li: Vec<String>,
   col_ty_li: Vec<SqlType>,
+  col_tymod_li: Vec<i32>,
   col_fmt_li: Vec<FormatCode>,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
   flat_buf: Vec<u8>,
@@ -249,6 +252,7 @@ fn render_output_slice<'a>(
     .map(|(i, (name, ty))| {
       let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
       FieldDescription::new(name, *ty, fmt)
+        .with_type_mod(out.col_tymod_li.get(i).copied().unwrap_or(-1))
     })
     .collect();
   let start = start.min(total);
@@ -292,6 +296,7 @@ struct PlanRunReq<'a> {
   plan: Rc<PlanIr>,
   col_name_li: Option<Rc<Vec<String>>>,
   col_ty_li: Option<Rc<Vec<SqlType>>>,
+  col_tymod_li: Option<Rc<Vec<i32>>>,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
   max_row: Option<usize>,
@@ -387,6 +392,8 @@ struct SqlCursor {
   col_name_li: Vec<String>,
   /// Column types of the cursor query.
   col_ty_li: Vec<SqlType>,
+  /// Column type modifiers of the cursor query.
+  col_tymod_li: Vec<i32>,
   /// Text-encoded result cells.
   cell_li: Vec<Option<Vec<u8>>>,
   /// Cells per row.
@@ -506,6 +513,7 @@ pub struct EmbedSqlSession {
   plan_key_buf: String,
   col_name_li: Vec<String>,
   col_ty_li: Vec<SqlType>,
+  col_tymod_li: Vec<i32>,
   col_fmt_li: Vec<FormatCode>,
   out_row_li: Vec<Vec<Option<Vec<u8>>>>,
   out_flat_buf: Vec<u8>,

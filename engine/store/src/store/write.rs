@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 
 use super::{MUTATION_INLINE, TableStore, byte_len};
 use crate::{
-  datum::encode_row,
+  datum::encode_row_xmin,
   error::Result,
   txn::{SqlTxn, types::UsageDelta},
 };
@@ -33,7 +33,7 @@ impl TableStore {
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
     self.check_writable()?;
-    let raw = encode_row(value_li)?;
+    let raw = encode_row_xmin(value_li, write_xmin(txn))?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
     txn.put(&self.row_key(handle), &raw)?;
     txn.record_usage(UsageDelta {
@@ -61,7 +61,7 @@ impl TableStore {
   ) -> Result<()> {
     self.check_writable()?;
     let row = self.build_row(value_li);
-    let raw = encode_row(row.field_li())?;
+    let raw = encode_row_xmin(row.field_li(), write_xmin(txn))?;
     let row_key = self.row_key(handle);
     let row_assertion = insert_assertion(txn, &row_key);
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
@@ -192,7 +192,7 @@ impl TableStore {
     let old_raw_len = byte_len(old_raw.len());
     if self.maintain_pos_li.is_empty() {
       let new_row = self.build_row(value_li);
-      let new_raw = encode_row(new_row.field_li())?;
+      let new_raw = encode_row_xmin(new_row.field_li(), write_xmin(txn))?;
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
       txn.put(&key, &new_raw)?;
       txn.record_usage(UsageDelta {
@@ -239,7 +239,7 @@ impl TableStore {
         assertion_li.push(assertion);
       }
     }
-    let new_raw = encode_row(new_row.field_li())?;
+    let new_raw = encode_row_xmin(new_row.field_li(), write_xmin(txn))?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id);
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
@@ -290,6 +290,13 @@ impl TableStore {
     }
     Row::from_field_li(field_li)
   }
+}
+
+/// Writing transaction id recorded as `xmin` in the row trailer.
+fn write_xmin(txn: &SqlTxn) -> u32 {
+  u32::try_from(txn.start_ts() & u64::from(u32::MAX))
+    .unwrap_or(u32::MAX)
+    .max(1)
 }
 
 /// Assertion for one freshly inserted primary row key.

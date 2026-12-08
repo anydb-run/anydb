@@ -107,11 +107,13 @@ fn array_append_adopts_packed_element_value() -> Result<(), Error> {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::NumericArray,
+      type_mod: -1,
     },
     ExprNode::Text("3.5"),
     ExprNode::Cast {
       arg: ExprId(2),
       to: SqlType::Numeric,
+      type_mod: -1,
     },
     call(FuncId::ArrayAppend, 2),
   ];
@@ -267,6 +269,7 @@ fn float_text_output_uses_postgresql_special_spelling() -> Result<(), Error> {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Text,
+        type_mod: -1,
       },
     ];
     assert_eq!(

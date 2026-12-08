@@ -27,6 +27,7 @@ pub(super) async fn run_merge(
     execute_query_plan(bridge, plan, param_li.to_vec(), Some(merge.source), None).await?;
 
   let mut txn = bridge.txn.lock().await;
+  let cur_xid = txn_xid(&txn);
   let need_host = needs_pl_host(bridge.engine, &table);
   let loaded_name_li = if need_host {
     vec![table.name.as_str().to_ascii_lowercase()]
@@ -161,6 +162,10 @@ pub(super) async fn run_merge(
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(target_row),
               new_row: &empty_row,
+              sys_col_li: &merge.sys_col_li,
+              table_oid: table.pg_oid,
+              xmin: cur_xid,
+              xmax: cur_xid,
               default_to_old: true,
             })?);
           }
@@ -253,6 +258,10 @@ pub(super) async fn run_merge(
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(target_row),
               new_row: &updated,
+              sys_col_li: &merge.sys_col_li,
+              table_oid: table.pg_oid,
+              xmin: cur_xid,
+              xmax: cur_xid,
               default_to_old: false,
             })?);
           }
@@ -312,6 +321,10 @@ pub(super) async fn run_merge(
               returning_old_new: merge.returning_old_new.as_ref(),
               old_row: Some(&empty_row),
               new_row: &inserted,
+              sys_col_li: &merge.sys_col_li,
+              table_oid: table.pg_oid,
+              xmin: cur_xid,
+              xmax: 0,
               default_to_old: false,
             })?);
           }
@@ -383,6 +396,10 @@ pub(super) async fn run_merge(
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(&empty_row),
             new_row: &inserted,
+            sys_col_li: &merge.sys_col_li,
+            table_oid: table.pg_oid,
+            xmin: cur_xid,
+            xmax: 0,
             default_to_old: false,
           })?);
         }
@@ -439,6 +456,10 @@ pub(super) async fn run_merge(
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(target_row),
             new_row: &empty_row,
+            sys_col_li: &merge.sys_col_li,
+            table_oid: table.pg_oid,
+            xmin: cur_xid,
+            xmax: cur_xid,
             default_to_old: true,
           })?);
         }
@@ -513,6 +534,10 @@ pub(super) async fn run_merge(
             returning_old_new: merge.returning_old_new.as_ref(),
             old_row: Some(target_row),
             new_row: &updated,
+            sys_col_li: &merge.sys_col_li,
+            table_oid: table.pg_oid,
+            xmin: cur_xid,
+            xmax: cur_xid,
             default_to_old: false,
           })?);
         }

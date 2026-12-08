@@ -147,6 +147,7 @@ impl PointGetExec {
         oid,
         start_ts,
         u64::try_from(idx + 1).unwrap_or(u64::MAX),
+        None,
       );
       if let Some(residual) = &self.residual
         && !residual.matches_in(&row, ctx)?
@@ -168,14 +169,23 @@ fn append_sys_col(
   oid: u32,
   start_ts: u64,
   row_no: u64,
+  xmin: Option<u32>,
 ) {
   for sys in sys_col_li {
     row.push(match sys {
       SystemColumn::TableOid => OwnedDatum::Oid(oid),
-      SystemColumn::Xmin => OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX)),
+      SystemColumn::Xmin => OwnedDatum::Uint4(xmin.unwrap_or_else(|| xmin_of(start_ts))),
+      SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
       SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
     });
   }
+}
+
+/// Narrows a reader snapshot timestamp to the 32-bit `xid` width.
+fn xmin_of(start_ts: u64) -> u32 {
+  u32::try_from(start_ts & u64::from(u32::MAX))
+    .unwrap_or(u32::MAX)
+    .max(1)
 }
 
 /// Projects stored columns in `projection` order without cloning when possible.

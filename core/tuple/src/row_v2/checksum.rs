@@ -45,8 +45,9 @@ impl RowV2<'_> {
   }
 }
 
-/// Parses a five- or nine-byte checksum trailer, returning its CRC32 value.
-pub(super) fn parse_checksum(trailer: &[u8]) -> Result<u32> {
+/// Parses a five- or nine-byte checksum trailer, returning its CRC32 value and
+/// the optional extra metadata word.
+pub(super) fn parse_checksum(trailer: &[u8]) -> Result<(u32, Option<u32>)> {
   if trailer.len() != 5 && trailer.len() != 9 {
     return Err(Error::ChecksumLength(trailer.len()));
   }
@@ -58,7 +59,10 @@ pub(super) fn parse_checksum(trailer: &[u8]) -> Result<u32> {
   if has_extra != (trailer.len() == 9) {
     return Err(Error::ChecksumHeader(header));
   }
-  Ok(u32::from_le_bytes([
-    trailer[1], trailer[2], trailer[3], trailer[4],
-  ]))
+  let crc = u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]);
+  let extra = trailer
+    .get(5..9)
+    .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+    .map(u32::from_le_bytes);
+  Ok((crc, extra))
 }

@@ -31,6 +31,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   }
 
   let mut txn = bridge.txn.lock().await;
+  let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
   let has_check = table
     .constraint_li
@@ -403,6 +404,10 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           returning_old_new: update.returning_old_new.as_ref(),
           old_row: Some(&value_li),
           new_row: &new_value_li,
+          sys_col_li: &update.sys_col_li,
+          table_oid: table.pg_oid,
+          xmin: cur_xid,
+          xmax: cur_xid,
           default_to_old: false,
         })?);
       }

@@ -4,7 +4,7 @@ use anydb_parser::{AstArena, ExprAstId, MergeAction, MergeSource, MergeStmt, Nod
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
-  ir::{MergeActionPlan, MergeNode, MergeWhenPlan, PlanId, PlanNode},
+  ir::{MergeActionPlan, MergeNode, MergeWhenPlan, PlanId, PlanNode, SystemColumn},
 };
 use anydb_sql_ir::PolicyCommand;
 
@@ -129,7 +129,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
                 .col_by_id(col_id)
                 .ok_or(Error::Internal("MERGE target column vanished"))?;
               let value = self.bind_expr(arena, value_id)?;
-              let value = self.cast_dml_value(value, col.pg_type)?;
+              let value = self.cast_dml_col_value(value, col)?;
               self.plan.push_expr_ref(value)?;
             }
           }
@@ -169,13 +169,17 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let when_li = self.plan.merge_range_tail(start)?;
     self.pop_scope()?;
     let fk_li = self.collect_fk_scan(table)?;
+    let mut returning_relation = Self::target_relation(table, &alias);
+    returning_relation.col_len =
+      u32::try_from(target_bound_li.len().saturating_add(6)).unwrap_or(u32::MAX);
     let returning = self.bind_returning(
       arena,
       merge.returning_li,
       ReturningScope {
-        col_li: &col_li,
-        relation_li,
+        col_li: &target_bound_li,
+        relation_li: vec![returning_relation],
         target_len: target_bound_li.len(),
+        sys_col_li: &SystemColumn::ALL,
         deny_excluded: false,
       },
       merge.returning.as_ref(),
@@ -191,6 +195,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       when_li,
       returning_li: returning.range,
       returning_old_new: returning.old_new,
+      sys_col_li: SystemColumn::ALL.to_vec(),
       fk_li,
     })))?;
     if pushed {

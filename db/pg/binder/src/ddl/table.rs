@@ -116,12 +116,13 @@ impl Builder {
           }
           let (pg_type, elem_type, enum_type_oid) =
             self.type_and_elem_of(parsed, column.type_name)?;
+          let typmod = self.type_mod_of(parsed, column.type_name)?;
           column_li.push(ColumnMeta {
             col_id,
             name: hip(column.name.as_str()),
             pg_type,
             elem_type,
-            typmod: -1,
+            typmod,
             not_null,
             default_val: None,
             attgenerated,

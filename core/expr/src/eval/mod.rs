@@ -308,10 +308,23 @@ impl<'a> EvalCtx<'a> {
 
 /// Casts one borrowed datum into `to` using `ctx` for text/numeric arena outputs.
 pub fn cast_datum<'a>(value: Datum<'a>, to: SqlType, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  cast_datum_mod(value, to, -1, ctx)
+}
+
+/// Casts one borrowed datum into `to` under an optional type modifier.
+pub fn cast_datum_mod<'a>(
+  value: Datum<'a>,
+  to: SqlType,
+  type_mod: i32,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
   // Mirror `eval_row`: an empty input and an empty output both collapse to
   // NULL under the Oracle policy.
   let value = normalize(ctx, value);
-  Ok(normalize(ctx, op::cast_value(value, to, ctx)?))
+  Ok(normalize(
+    ctx,
+    op::cast_value_mod(value, to, type_mod, ctx)?,
+  ))
 }
 
 /// Appends one two-digit zero-padded decimal component.

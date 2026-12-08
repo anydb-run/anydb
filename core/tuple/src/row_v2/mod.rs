@@ -87,4 +87,14 @@ pub struct RowV2<'a> {
   value: &'a [u8],
   /// CRC32 trailer value, when present.
   checksum: Option<u32>,
+  /// Optional extra metadata carried by the nine-byte trailer.
+  extra: Option<u32>,
+}
+
+impl RowV2<'_> {
+  /// Optional metadata stored beside the CRC32, such as the writing `xmin`.
+  #[inline]
+  pub const fn extra(&self) -> Option<u32> {
+    self.extra
+  }
 }

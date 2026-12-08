@@ -13,6 +13,7 @@ fn cast(index: u32, to: SqlType) -> ExprNode {
   ExprNode::Cast {
     arg: ExprId(index),
     to,
+    type_mod: -1,
   }
 }
 

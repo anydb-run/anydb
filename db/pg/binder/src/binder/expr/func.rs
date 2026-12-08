@@ -68,11 +68,8 @@ impl<C: CatalogView> Binder<'_, C> {
     if allow_builtin && let Some(func) = AggFunc::from_name(&func_name) {
       return self.bind_aggregate(arena, func, arg_li, modifier);
     }
-    // PostgreSQL spells a few engine-neutral built-ins with a `pg_` prefix or
-    // a different name; JSON and JSONB object builders share one
-    // implementation, and every AnyDB JSON value is already binary JSONB.
+    // PostgreSQL spells a few engine-neutral built-ins with a `pg_` prefix.
     let builtin_name = match func_name.as_str() {
-      "json_build_object" => "jsonb_build_object",
       "pg_sleep" => "sleep",
       "pg_notify" => "notify",
       other => other,
@@ -196,6 +193,18 @@ impl<C: CatalogView> Binder<'_, C> {
           arg_id_li[1] = right;
         }
         _ => {}
+      }
+      // `json` already is a JSON text document, so `to_json` keeps it as-is
+      // and `to_jsonb` parses it instead of quoting it as a string scalar.
+      if arg_id_li.len() == 1 && self.ty_of(arg_id_li[0]).sql_type == SqlType::Json {
+        match func {
+          FuncId::ToJson => return Ok(arg_id_li[0]),
+          FuncId::ToJsonb => {
+            arg_id_li[0] =
+              self.cast_expr_mod(arg_id_li[0], SqlType::Jsonb, -1, CastContext::Assignment)?;
+          }
+          _ => {}
+        }
       }
       self.strip_fts_config(func, &arg_id_li)?;
       for (index, &target) in signature.arg_li.iter().enumerate() {

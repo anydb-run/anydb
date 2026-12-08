@@ -354,6 +354,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           ExprNode::Cast {
             arg,
             to: to.sql_type,
+            type_mod: -1,
           },
           ty,
         )?;

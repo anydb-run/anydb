@@ -54,6 +54,7 @@ impl EmbedSqlSession {
     let cursor = SqlCursor {
       col_name_li: take(&mut self.col_name_li),
       col_ty_li: take(&mut self.col_ty_li),
+      col_tymod_li: take(&mut self.col_tymod_li),
       cell_li,
       col_cnt,
       row_cnt: self.out_flat_row_cnt,
@@ -70,7 +71,7 @@ impl EmbedSqlSession {
   pub(super) fn exec_fetch(&mut self, text: &str, move_only: bool) -> PgResult<()> {
     let (name, dir) = parse_fetch(text)
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "syntax error in FETCH"))?;
-    let (col_name_li, col_ty_li, row_li, taken) = {
+    let (col_name_li, col_ty_li, col_tymod_li, row_li, taken) = {
       let Some(cursor) = self.cursor.get_mut(&name) else {
         return Err(pg_error(
           SQLSTATE_INVALID_CURSOR_NAME,
@@ -91,6 +92,7 @@ impl EmbedSqlSession {
       (
         cursor.col_name_li.clone(),
         cursor.col_ty_li.clone(),
+        cursor.col_tymod_li.clone(),
         row_li,
         end - start,
       )
@@ -98,6 +100,7 @@ impl EmbedSqlSession {
     if !move_only {
       self.col_name_li = col_name_li;
       self.col_ty_li = col_ty_li;
+      self.col_tymod_li = col_tymod_li;
       self.col_fmt_li = vec![FormatCode::Text; self.col_ty_li.len()];
       self.out_row_li = row_li;
     }

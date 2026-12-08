@@ -284,12 +284,13 @@ impl<C: CatalogView> Binder<'_, C> {
     table: &TableSnapshot,
     view_id: Option<u32>,
   ) -> Result<FromOut> {
-    let mut col_li = Vec::with_capacity(table.meta.column_li.len() + 3);
+    let mut col_li = Vec::with_capacity(table.meta.column_li.len() + 6);
     let mut slot = 0u32;
     for col in table.active_col_li() {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(String::from(col.name.as_str())),
         sql_type: col.pg_type,
+        typmod: col.typmod,
         nullable: !col.not_null,
         slot,
         hidden: false,
@@ -301,6 +302,9 @@ impl<C: CatalogView> Binder<'_, C> {
       vec![
         SystemColumn::TableOid,
         SystemColumn::Xmin,
+        SystemColumn::Xmax,
+        SystemColumn::Cmin,
+        SystemColumn::Cmax,
         SystemColumn::Ctid,
       ]
     } else {
@@ -310,6 +314,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(String::from(sys.name())),
         sql_type: sys.sql_type(),
+        typmod: -1,
         nullable: false,
         slot,
         hidden: false,
@@ -375,6 +380,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(String::from(col.name.as_str())),
         sql_type: col.sql_type,
+        typmod: -1,
         nullable: col.nullable,
         slot,
         hidden: false,
@@ -492,6 +498,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(OutCol {
         name_id,
         sql_type: common_li.get(index).copied().unwrap_or(SqlType::Text),
+        typmod: -1,
         nullable: true,
       });
     }
@@ -509,6 +516,7 @@ impl<C: CatalogView> Binder<'_, C> {
       .map(|(index, col)| BoundColumn {
         name: LocalHipStr::from(String::from(self.name_of(col.name_id))),
         sql_type: col.sql_type,
+        typmod: col.typmod,
         nullable: col.nullable,
         slot: u32::try_from(index).unwrap_or(u32::MAX),
         hidden: false,

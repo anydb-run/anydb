@@ -208,6 +208,7 @@ fn cast_text_to_interval(raw: &'static str) -> Result<OwnedDatum, Error> {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Interval,
+      type_mod: -1,
     },
   ];
   let ir = ExprIr::new(&node_li, &[]);

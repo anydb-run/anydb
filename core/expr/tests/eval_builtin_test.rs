@@ -56,6 +56,7 @@ fn bytea_escape_and_format_builtin() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Bytea,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -97,6 +98,7 @@ fn numeric_text_cast_and_regex_replace() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Numeric,
+      type_mod: -1,
     },
   ];
   match eval(&node_li, &[], ExprId(1)).unwrap().as_datum() {
@@ -237,12 +239,14 @@ fn json_path_preserves_quoted_empty_key() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Jsonb,
+        type_mod: -1,
       },
       ExprNode::Text(path),
       ExprNode::Text("9"),
       ExprNode::Cast {
         arg: ExprId(3),
         to: SqlType::Jsonb,
+        type_mod: -1,
       },
       call(FuncId::JsonbSet, &[ExprId(1), ExprId(2), ExprId(4)]),
     ];
@@ -644,6 +648,7 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Vector,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -655,6 +660,7 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Text,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -670,6 +676,7 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Uint128,
+      type_mod: -1,
     },
   ];
   assert_eq!(

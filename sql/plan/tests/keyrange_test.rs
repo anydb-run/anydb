@@ -114,6 +114,7 @@ fn cast_that_changes_the_type_is_not_peeled() {
     ExprNode::Cast {
       arg: text,
       to: SqlType::Int8,
+      type_mod: -1,
     },
     SqlType::Int8,
     false,

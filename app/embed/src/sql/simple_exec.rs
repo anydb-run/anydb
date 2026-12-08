@@ -60,6 +60,7 @@ impl EmbedSqlSession {
         let out = MultiOut {
           col_name_li: take(&mut self.col_name_li),
           col_ty_li: take(&mut self.col_ty_li),
+          col_tymod_li: take(&mut self.col_tymod_li),
           col_fmt_li: take(&mut self.col_fmt_li),
           row_li: take(&mut self.out_row_li),
           flat_buf: take(&mut self.out_flat_buf),

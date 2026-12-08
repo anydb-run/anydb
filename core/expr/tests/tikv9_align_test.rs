@@ -512,6 +512,7 @@ fn pushdown_policy_guards_arithmetic_and_cast() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int8,
+      type_mod: -1,
     },
   ];
   assert!(
