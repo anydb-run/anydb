@@ -62,6 +62,22 @@ pub struct PlanIr {
   pub merge_delete_where_li: Vec<(PlanId, u32, ExprId)>,
   /// `ROWNUM` row limits of `UPDATE` / `DELETE`, keyed by DML node.
   pub dml_rownum_limit_li: Vec<(PlanId, u64)>,
+  /// [`PlanIr::hierarchy_li`] position by carrier node (`PlanId::index`).
+  pub hierarchy_index: Vec<Option<u32>>,
+  /// [`PlanIr::sequence_li`] position by carrier node.
+  pub sequence_index: Vec<Option<u32>>,
+  /// [`PlanIr::dml_sequence_li`] position by DML node.
+  pub dml_sequence_index: Vec<Option<u32>>,
+  /// [`PlanIr::dml_rownum_limit_li`] position by DML node.
+  pub dml_rownum_limit_index: Vec<Option<u32>>,
+  /// Most recent [`PlanIr::merge_delete_where_li`] position by DML node.
+  pub merge_delete_where_index: Vec<Option<u32>>,
+  /// Previous entry of the same DML node, chaining one node's `WHEN` arms.
+  pub merge_delete_where_chain_li: Vec<Option<u32>>,
+  /// [`PlanIr::recursive_cte_li`] position by `UNION` set-operation node.
+  pub recursive_cte_index: Vec<Option<u32>>,
+  /// Row-security flag by plan node, mirroring [`PlanIr::rls_scan_li`].
+  pub rls_scan_flag: Vec<bool>,
   pub name_li: Vec<Name>,
   pub func_name_li: Vec<Name>,
   pub func_name_index: Vec<Option<u32>>,
@@ -133,46 +149,65 @@ impl PlanIr {
   /// Hierarchical plan carried by `id`, if any.
   #[inline]
   pub fn hierarchy_of(&self, id: PlanId) -> Option<&HierarchyPlan> {
-    self
-      .hierarchy_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+    let slot = (*self.hierarchy_index.get(id.index())?)?;
+    self.hierarchy_li.get(slot as usize).map(|(_, plan)| plan)
   }
 
   /// Sequence projection carried by `id`, if any.
   #[inline]
   pub fn sequence_of(&self, id: PlanId) -> Option<&SequencePlan> {
-    self
-      .sequence_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+    let slot = (*self.sequence_index.get(id.index())?)?;
+    self.sequence_li.get(slot as usize).map(|(_, plan)| plan)
   }
 
   /// Sequence pseudocolumns the DML executor of `id` must evaluate per row.
   #[inline]
   pub fn dml_sequence_of(&self, id: PlanId) -> Option<&DmlSequencePlan> {
+    let slot = (*self.dml_sequence_index.get(id.index())?)?;
     self
       .dml_sequence_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+      .get(slot as usize)
+      .map(|(_, plan)| plan)
   }
 
   /// Post-update `MERGE ... DELETE WHERE` predicate of one `WHEN` clause.
   #[inline]
   pub fn merge_delete_where_of(&self, id: PlanId, when_index: u32) -> Option<ExprId> {
-    self
-      .merge_delete_where_li
-      .iter()
-      .find_map(|(carrier, index, expr)| (*carrier == id && *index == when_index).then_some(*expr))
+    let mut slot = *self.merge_delete_where_index.get(id.index())?;
+    while let Some(index) = slot {
+      let (carrier, saved_when, expr) = *self.merge_delete_where_li.get(index as usize)?;
+      if carrier == id && saved_when == when_index {
+        return Some(expr);
+      }
+      slot = *self.merge_delete_where_chain_li.get(index as usize)?;
+    }
+    None
   }
 
   /// `ROWNUM` row limit of one `UPDATE` or `DELETE`.
   #[inline]
   pub fn dml_rownum_limit_of(&self, id: PlanId) -> Option<u64> {
+    let slot = (*self.dml_rownum_limit_index.get(id.index())?)?;
     self
       .dml_rownum_limit_li
-      .iter()
-      .find_map(|(carrier, limit)| (*carrier == id).then_some(*limit))
+      .get(slot as usize)
+      .map(|(_, limit)| *limit)
+  }
+
+  /// Recursive CTE reference of a `UNION` set operation, if any.
+  #[inline]
+  pub fn recursive_cte_ref(&self, id: PlanId) -> Option<PlanId> {
+    let slot = (*self.recursive_cte_index.get(id.index())?)?;
+    self
+      .recursive_cte_li
+      .get(slot as usize)
+      .map(|(_, reference)| *reference)
+  }
+
+  /// Whether `id` is a scan whose filter is a row-security predicate.
+  #[inline]
+  pub fn is_rls_scan(&self, id: PlanId) -> bool {
+    self.rls_scan_flag.get(id.index()).copied().unwrap_or(false)
   }
 
   /// Borrows a plan node.
@@ -242,6 +277,14 @@ impl PlanIr {
       dml_sequence_li: &self.dml_sequence_li,
       merge_delete_where_li: &self.merge_delete_where_li,
       dml_rownum_limit_li: &self.dml_rownum_limit_li,
+      hierarchy_index: &self.hierarchy_index,
+      sequence_index: &self.sequence_index,
+      dml_sequence_index: &self.dml_sequence_index,
+      dml_rownum_limit_index: &self.dml_rownum_limit_index,
+      merge_delete_where_index: &self.merge_delete_where_index,
+      merge_delete_where_chain_li: &self.merge_delete_where_chain_li,
+      recursive_cte_index: &self.recursive_cte_index,
+      rls_scan_flag: &self.rls_scan_flag,
       name_li: &self.name_li,
       func_name_index: &self.func_name_index,
       func_name_li: &self.func_name_li,
@@ -310,6 +353,22 @@ pub struct PlanRef<'a> {
   pub merge_delete_where_li: &'a [(PlanId, u32, ExprId)],
   /// `ROWNUM` row limits of `UPDATE` / `DELETE`.
   pub dml_rownum_limit_li: &'a [(PlanId, u64)],
+  /// Hierarchical plans by carrier node.
+  pub hierarchy_index: &'a [Option<u32>],
+  /// Sequence projections by carrier node.
+  pub sequence_index: &'a [Option<u32>],
+  /// DML sequence projections by node.
+  pub dml_sequence_index: &'a [Option<u32>],
+  /// `ROWNUM` row limits by node.
+  pub dml_rownum_limit_index: &'a [Option<u32>],
+  /// Most recent `MERGE ... DELETE WHERE` entry by node.
+  pub merge_delete_where_index: &'a [Option<u32>],
+  /// Previous entry of the same node in `merge_delete_where_li`.
+  pub merge_delete_where_chain_li: &'a [Option<u32>],
+  /// Recursive CTE references by `UNION` set-operation node.
+  pub recursive_cte_index: &'a [Option<u32>],
+  /// Row-security flag by node.
+  pub rls_scan_flag: &'a [bool],
   /// Name table.
   pub name_li: &'a [Name],
   /// Mapping from [`ExprId`] to canonical function name slot.
@@ -332,52 +391,55 @@ impl<'a> PlanRef<'a> {
   /// Whether `id` is a scan whose filter is a row-security predicate.
   #[inline]
   pub fn is_rls_scan(&self, id: PlanId) -> bool {
-    self.rls_scan_li.contains(&id)
+    self.rls_scan_flag.get(id.index()).copied().unwrap_or(false)
   }
 
   /// Hierarchical plan carried by `id`, if any.
   #[inline]
   pub fn hierarchy_of(&self, id: PlanId) -> Option<&'a HierarchyPlan> {
-    self
-      .hierarchy_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+    let slot = (*self.hierarchy_index.get(id.index())?)?;
+    self.hierarchy_li.get(slot as usize).map(|(_, plan)| plan)
   }
 
   /// Sequence projection carried by `id`, if any.
   #[inline]
   pub fn sequence_of(&self, id: PlanId) -> Option<&'a SequencePlan> {
-    self
-      .sequence_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+    let slot = (*self.sequence_index.get(id.index())?)?;
+    self.sequence_li.get(slot as usize).map(|(_, plan)| plan)
   }
 
   /// Sequence pseudocolumns the DML executor of `id` must evaluate per row.
   #[inline]
   pub fn dml_sequence_of(&self, id: PlanId) -> Option<&'a DmlSequencePlan> {
+    let slot = (*self.dml_sequence_index.get(id.index())?)?;
     self
       .dml_sequence_li
-      .iter()
-      .find_map(|(carrier, plan)| (*carrier == id).then_some(plan))
+      .get(slot as usize)
+      .map(|(_, plan)| plan)
   }
 
   /// Post-update `MERGE ... DELETE WHERE` predicate of one `WHEN` clause.
   #[inline]
   pub fn merge_delete_where_of(&self, id: PlanId, when_index: u32) -> Option<ExprId> {
-    self
-      .merge_delete_where_li
-      .iter()
-      .find_map(|(carrier, index, expr)| (*carrier == id && *index == when_index).then_some(*expr))
+    let mut slot = *self.merge_delete_where_index.get(id.index())?;
+    while let Some(index) = slot {
+      let (carrier, saved_when, expr) = *self.merge_delete_where_li.get(index as usize)?;
+      if carrier == id && saved_when == when_index {
+        return Some(expr);
+      }
+      slot = *self.merge_delete_where_chain_li.get(index as usize)?;
+    }
+    None
   }
 
   /// `ROWNUM` row limit of one `UPDATE` or `DELETE`.
   #[inline]
   pub fn dml_rownum_limit_of(&self, id: PlanId) -> Option<u64> {
+    let slot = (*self.dml_rownum_limit_index.get(id.index())?)?;
     self
       .dml_rownum_limit_li
-      .iter()
-      .find_map(|(carrier, limit)| (*carrier == id).then_some(*limit))
+      .get(slot as usize)
+      .map(|(_, limit)| *limit)
   }
 
   /// Whether residual GIN predicates may be elided for `scan_id`.
@@ -393,10 +455,11 @@ impl<'a> PlanRef<'a> {
   /// Recursive CTE reference of a `UNION` set operation, if any.
   #[inline]
   pub fn recursive_cte_ref(&self, id: PlanId) -> Option<PlanId> {
+    let slot = (*self.recursive_cte_index.get(id.index())?)?;
     self
       .recursive_cte_li
-      .iter()
-      .find_map(|(setop, reference)| (*setop == id).then_some(*reference))
+      .get(slot as usize)
+      .map(|(_, reference)| *reference)
   }
 
   /// Static type recorded for an expression.

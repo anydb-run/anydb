@@ -9,36 +9,94 @@ use super::*;
 use crate::{Error, Result};
 
 impl PlanIr {
+  /// Stores one side-table position, growing the index to fit `id`.
+  fn set_side_index(slot_li: &mut Vec<Option<u32>>, id: PlanId, slot: Option<u32>) {
+    let len = id.index() + 1;
+    if slot_li.len() < len {
+      slot_li.resize(len, None);
+    }
+    slot_li[id.index()] = slot;
+  }
+
   /// Records that `setop` is the `UNION` of recursive CTE `reference`.
   pub fn mark_recursive_cte(&mut self, setop: PlanId, reference: PlanId) {
-    if !self.recursive_cte_li.contains(&(setop, reference)) {
-      self.recursive_cte_li.push((setop, reference));
+    if self.recursive_cte_li.contains(&(setop, reference)) {
+      return;
+    }
+    let slot = u32::try_from(self.recursive_cte_li.len()).ok();
+    self.recursive_cte_li.push((setop, reference));
+    if self
+      .recursive_cte_index
+      .get(setop.index())
+      .is_none_or(Option::is_none)
+    {
+      Self::set_side_index(&mut self.recursive_cte_index, setop, slot);
     }
   }
 
   /// Records one hierarchical plan on its carrier node.
   pub fn push_hierarchy(&mut self, carrier: PlanId, plan: HierarchyPlan) {
+    let slot = u32::try_from(self.hierarchy_li.len()).ok();
     self.hierarchy_li.push((carrier, plan));
+    if self
+      .hierarchy_index
+      .get(carrier.index())
+      .is_none_or(Option::is_none)
+    {
+      Self::set_side_index(&mut self.hierarchy_index, carrier, slot);
+    }
   }
 
   /// Records one sequence projection on its carrier node.
   pub fn push_sequence(&mut self, carrier: PlanId, plan: SequencePlan) {
+    let slot = u32::try_from(self.sequence_li.len()).ok();
     self.sequence_li.push((carrier, plan));
+    if self
+      .sequence_index
+      .get(carrier.index())
+      .is_none_or(Option::is_none)
+    {
+      Self::set_side_index(&mut self.sequence_index, carrier, slot);
+    }
   }
 
   /// Records the sequence pseudocolumns of one DML node.
   pub fn push_dml_sequence(&mut self, node: PlanId, plan: DmlSequencePlan) {
+    let slot = u32::try_from(self.dml_sequence_li.len()).ok();
     self.dml_sequence_li.push((node, plan));
+    if self
+      .dml_sequence_index
+      .get(node.index())
+      .is_none_or(Option::is_none)
+    {
+      Self::set_side_index(&mut self.dml_sequence_index, node, slot);
+    }
   }
 
   /// Records the post-update `DELETE WHERE` predicate of one `MERGE` arm.
   pub fn push_merge_delete_where(&mut self, node: PlanId, when_index: u32, expr: ExprId) {
+    let prev = self
+      .merge_delete_where_index
+      .get(node.index())
+      .copied()
+      .flatten();
+    let slot = u32::try_from(self.merge_delete_where_li.len()).ok();
     self.merge_delete_where_li.push((node, when_index, expr));
+    self.merge_delete_where_chain_li.push(prev);
+    Self::set_side_index(&mut self.merge_delete_where_index, node, slot);
   }
 
   /// Records the `ROWNUM` row limit of one `UPDATE` or `DELETE`.
   pub fn push_dml_rownum_limit(&mut self, node: PlanId, limit: u64) {
+    let slot = u32::try_from(self.dml_rownum_limit_li.len()).ok();
     self.dml_rownum_limit_li.push((node, limit));
+    if self
+      .dml_rownum_limit_index
+      .get(node.index())
+      .is_none_or(Option::is_none)
+    {
+      Self::set_side_index(&mut self.dml_rownum_limit_index, node, slot);
+    }
   }
 
   /// Records one row-locking request.
@@ -53,6 +111,11 @@ impl PlanIr {
     if !self.rls_scan_li.contains(&id) {
       self.rls_scan_li.push(id);
     }
+    let len = id.index() + 1;
+    if self.rls_scan_flag.len() < len {
+      self.rls_scan_flag.resize(len, false);
+    }
+    self.rls_scan_flag[id.index()] = true;
   }
 
   /// Appends one plan node.

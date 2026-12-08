@@ -5,6 +5,7 @@ pub mod analyze;
 pub mod elide;
 pub mod join;
 pub mod keyrange;
+pub mod pipeline;
 pub mod prune;
 pub mod read;
 pub mod splitter;
@@ -18,11 +19,15 @@ pub use keyrange::{
   intersect_list, literal_key_bytes, normalize, prune_scan, register_scope_col, scope_prefix,
   scope_range,
 };
+pub use pipeline::{
+  DEFAULT_NDV, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinRel, OptimizerPipeline,
+};
 pub use prune::prune_columns;
 pub use read::{ReadStrategy, ReplicaRead, StaleRead};
 pub use splitter::{
-  AggAnalysis, DagRuntimeStat, LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost,
-  PushdownPlan, RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
-  VectorTopN, analyze_aggregate, conjunct_li, detect_partition_top_n, detect_vector_top_n,
+  AggAnalysis, DagRuntimeStat, LeafPushdown, LocalExec, PartialAggKind, PartialColumn,
+  PartitionTopN, PlanCost, PushdownPlan, RuntimeFilterHint, RuntimeFilterKind, SplitterCtx,
+  TiKvExec, TiKvPushdownSplitter, VectorTopN, analyze_aggregate, conjunct_li,
+  detect_partition_top_n, detect_vector_top_n,
 };
 pub use stat::{ColumnStat, CountMinSketch, Histogram, TableStat};

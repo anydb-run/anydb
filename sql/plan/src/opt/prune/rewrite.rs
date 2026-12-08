@@ -6,9 +6,70 @@ use anydb_base::ColId;
 use anydb_expr::{ExprId, ExprNode};
 
 use super::expr::range_usize;
-use crate::ir::{PlanId, PlanIr, PlanNode, ProjectItem, SortKey};
+use crate::ir::{AggItem, PlanId, PlanIr, PlanNode, ProjectItem, SortKey};
+
+/// Appended pool lengths captured before a rewrite attempt.
+struct PoolMark {
+  expr_node_len: usize,
+  expr_arg_len: usize,
+  expr_ty_len: usize,
+  func_name_index_len: usize,
+  expr_ref_len: usize,
+  project_item_len: usize,
+  sort_key_len: usize,
+  col_ref_len: usize,
+}
+
+impl PoolMark {
+  fn capture(plan: &PlanIr) -> Self {
+    Self {
+      expr_node_len: plan.expr_node_li.len(),
+      expr_arg_len: plan.expr_arg_li.len(),
+      expr_ty_len: plan.expr_ty_li.len(),
+      func_name_index_len: plan.func_name_index.len(),
+      expr_ref_len: plan.expr_ref_li.len(),
+      project_item_len: plan.project_item_li.len(),
+      sort_key_len: plan.sort_key_li.len(),
+      col_ref_len: plan.col_ref_li.len(),
+    }
+  }
+
+  /// Drops every pool entry appended by a failed attempt.
+  fn rollback(self, plan: &mut PlanIr) {
+    plan.expr_node_li.truncate(self.expr_node_len);
+    plan.expr_arg_li.truncate(self.expr_arg_len);
+    plan.expr_ty_li.truncate(self.expr_ty_len);
+    plan.func_name_index.truncate(self.func_name_index_len);
+    plan.expr_ref_li.truncate(self.expr_ref_len);
+    plan.project_item_li.truncate(self.project_item_len);
+    plan.sort_key_li.truncate(self.sort_key_len);
+    plan.col_ref_li.truncate(self.col_ref_len);
+  }
+}
+
+/// Node and aggregate replacements a successful attempt commits.
+#[derive(Default)]
+struct RewriteStage {
+  node_li: Vec<(usize, PlanNode)>,
+  agg_item_li: Vec<(usize, AggItem)>,
+}
+
+impl RewriteStage {
+  fn commit(self, plan: &mut PlanIr) {
+    for (index, node) in self.node_li {
+      plan.node_li[index] = node;
+    }
+    for (index, item) in self.agg_item_li {
+      plan.agg_item_li[index] = item;
+    }
+  }
+}
 
 /// Rewrites projections and expressions bottom-up across `postorder`.
+///
+/// Pool appends are rolled back and node replacements are staged until the
+/// whole pass succeeds, so a failed rewrite leaves the plan untouched and the
+/// caller does not need a defensive clone.
 pub(super) fn rewrite_pruned(
   plan: &mut PlanIr,
   root: PlanId,
@@ -16,7 +77,28 @@ pub(super) fn rewrite_pruned(
   orig_width: &[usize],
   req: &[Vec<bool>],
 ) -> bool {
+  let mark = PoolMark::capture(plan);
+  match rewrite_inner(plan, root, postorder, orig_width, req) {
+    Some(stage) => {
+      stage.commit(plan);
+      true
+    }
+    None => {
+      mark.rollback(plan);
+      false
+    }
+  }
+}
+
+fn rewrite_inner(
+  plan: &mut PlanIr,
+  root: PlanId,
+  postorder: &[PlanId],
+  orig_width: &[usize],
+  req: &[Vec<bool>],
+) -> Option<RewriteStage> {
   let node_cnt = plan.node_li.len();
+  let mut stage = RewriteStage::default();
   let mut map_li: Vec<Vec<Option<u32>>> = vec![Vec::new(); node_cnt];
   let mut new_width = vec![0usize; node_cnt];
   // One memo buffer is reused for every expression, so remapping the tree is
@@ -25,18 +107,14 @@ pub(super) fn rewrite_pruned(
 
   for &id in postorder {
     let idx = id.index();
-    let Some(node) = plan.node(id).cloned() else {
-      return false;
-    };
+    let node = plan.node(id).cloned()?;
     match node {
       PlanNode::SingleRow => {
         map_li[idx] = Vec::new();
         new_width[idx] = 0;
       }
       PlanNode::Scan(mut scan) => {
-        let Some(old_col_li) = plan.col_ref_li.get(range_usize(scan.col_li.clone())) else {
-          return false;
-        };
+        let old_col_li = plan.col_ref_li.get(range_usize(scan.col_li.clone()))?;
         let user_len = old_col_li.len();
         let sys_len = scan.sys_col_li.len();
         let node_req = &req[idx];
@@ -46,7 +124,7 @@ pub(super) fn rewrite_pruned(
         for (slot, (&col_id, &used)) in old_col_li.iter().zip(node_req).enumerate() {
           if used {
             let Ok(new_slot) = u32::try_from(kept_col_li.len()) else {
-              return false;
+              return None;
             };
             old_to_new[slot] = Some(new_slot);
             kept_col_li.push(col_id);
@@ -60,18 +138,18 @@ pub(super) fn rewrite_pruned(
         {
           if used {
             let Ok(new_slot) = u32::try_from(kept_col_li.len() + kept_sys.len()) else {
-              return false;
+              return None;
             };
             old_to_new[user_len + sys_idx] = Some(new_slot);
             kept_sys.push(sys_col);
           }
         }
         let Ok(col_start) = u32::try_from(plan.col_ref_li.len()) else {
-          return false;
+          return None;
         };
         plan.col_ref_li.extend(kept_col_li.iter().copied());
         let Ok(col_end) = u32::try_from(plan.col_ref_li.len()) else {
-          return false;
+          return None;
         };
         scan.col_li = col_start..col_end;
         scan.sys_col_li = kept_sys;
@@ -83,24 +161,23 @@ pub(super) fn rewrite_pruned(
           }
         });
         if let Some(filter) = scan.filter {
-          let Some(remapped) = remapper.remap(plan, filter, &old_to_new) else {
-            return false;
-          };
+          let remapped = remapper.remap(plan, filter, &old_to_new)?;
           scan.filter = Some(remapped);
         }
         new_width[idx] = kept_col_li.len() + scan.sys_col_li.len();
-        plan.node_li[idx] = PlanNode::Scan(scan);
+        stage.node_li.push((idx, PlanNode::Scan(scan)));
         map_li[idx] = old_to_new;
       }
       PlanNode::Filter { input, pred } => {
         let in_map = &map_li[input.index()];
-        let Some(new_pred) = remapper.remap(plan, pred, in_map) else {
-          return false;
-        };
-        plan.node_li[idx] = PlanNode::Filter {
-          input,
-          pred: new_pred,
-        };
+        let new_pred = remapper.remap(plan, pred, in_map)?;
+        stage.node_li.push((
+          idx,
+          PlanNode::Filter {
+            input,
+            pred: new_pred,
+          },
+        ));
         map_li[idx] = in_map.clone();
         new_width[idx] = new_width[input.index()];
       }
@@ -109,79 +186,73 @@ pub(super) fn rewrite_pruned(
         new_width[idx] = new_width[input.index()];
       }
       PlanNode::Sort { input, key_li } => {
-        let Some(old_key_li) = plan.sort_key_li.get(range_usize(key_li)) else {
-          return false;
-        };
+        let old_key_li = plan.sort_key_li.get(range_usize(key_li))?;
         let old_key_li: Vec<SortKey> = old_key_li.to_vec();
         let in_map = &map_li[input.index()];
         let Ok(start) = u32::try_from(plan.sort_key_li.len()) else {
-          return false;
+          return None;
         };
         for mut key in old_key_li {
-          let Some(new_expr) = remapper.remap(plan, key.expr, in_map) else {
-            return false;
-          };
+          let new_expr = remapper.remap(plan, key.expr, in_map)?;
           key.expr = new_expr;
           plan.sort_key_li.push(key);
         }
         let Ok(end) = u32::try_from(plan.sort_key_li.len()) else {
-          return false;
+          return None;
         };
-        plan.node_li[idx] = PlanNode::Sort {
-          input,
-          key_li: start..end,
-        };
+        stage.node_li.push((
+          idx,
+          PlanNode::Sort {
+            input,
+            key_li: start..end,
+          },
+        ));
         map_li[idx] = in_map.clone();
         new_width[idx] = new_width[input.index()];
       }
       PlanNode::Distinct { input, on_li } => {
         let in_map = &map_li[input.index()];
         if !on_li.is_empty() {
-          let Some(old_on) = plan.expr_ref_li.get(range_usize(on_li)) else {
-            return false;
-          };
+          let old_on = plan.expr_ref_li.get(range_usize(on_li))?;
           let old_on: Vec<ExprId> = old_on.to_vec();
           let Ok(start) = u32::try_from(plan.expr_ref_li.len()) else {
-            return false;
+            return None;
           };
           for expr in old_on {
-            let Some(new_expr) = remapper.remap(plan, expr, in_map) else {
-              return false;
-            };
+            let new_expr = remapper.remap(plan, expr, in_map)?;
             plan.expr_ref_li.push(new_expr);
           }
           let Ok(end) = u32::try_from(plan.expr_ref_li.len()) else {
-            return false;
+            return None;
           };
-          plan.node_li[idx] = PlanNode::Distinct {
-            input,
-            on_li: start..end,
-          };
+          stage.node_li.push((
+            idx,
+            PlanNode::Distinct {
+              input,
+              on_li: start..end,
+            },
+          ));
         }
         map_li[idx] = in_map.clone();
         new_width[idx] = new_width[input.index()];
       }
       PlanNode::Project { input, item_li } => {
-        let Some(old_item_li) = plan.project_item_li.get(range_usize(item_li)) else {
-          return false;
-        };
+        let old_item_li = plan.project_item_li.get(range_usize(item_li))?;
         let old_item_li: Vec<ProjectItem> = old_item_li.to_vec();
         let in_map = &map_li[input.index()];
         let node_req = &req[idx];
         let mut out_map = vec![None; old_item_li.len()];
         let Ok(start) = u32::try_from(plan.project_item_li.len()) else {
-          return false;
+          return None;
         };
         let mut kept_cnt = 0usize;
         for (slot, item) in old_item_li.into_iter().enumerate() {
           if id != root && !node_req.get(slot).copied().unwrap_or(false) {
             continue;
           }
-          let Some(new_expr) = remapper.remap(plan, item.expr, in_map) else {
-            return false;
-          };
+          let new_expr = remapper.remap(plan, item.expr, in_map)?;
           let Ok(new_slot) = u32::try_from(kept_cnt) else {
-            return false;
+            return None;
           };
           out_map[slot] = Some(new_slot);
           kept_cnt += 1;
@@ -191,85 +262,70 @@ pub(super) fn rewrite_pruned(
           });
         }
         let Ok(end) = u32::try_from(plan.project_item_li.len()) else {
-          return false;
+          return None;
         };
-        plan.node_li[idx] = PlanNode::Project {
-          input,
-          item_li: start..end,
-        };
+        stage.node_li.push((
+          idx,
+          PlanNode::Project {
+            input,
+            item_li: start..end,
+          },
+        ));
         map_li[idx] = out_map;
         new_width[idx] = kept_cnt;
       }
       PlanNode::Aggregate(mut agg) => {
         let in_map = &map_li[agg.input.index()];
         if !agg.group_li.is_empty() {
-          let Some(old_group_li) = plan.expr_ref_li.get(range_usize(agg.group_li.clone())) else {
-            return false;
-          };
+          let old_group_li = plan.expr_ref_li.get(range_usize(agg.group_li.clone()))?;
           let old_group_li: Vec<ExprId> = old_group_li.to_vec();
           let Ok(start) = u32::try_from(plan.expr_ref_li.len()) else {
-            return false;
+            return None;
           };
           for expr in old_group_li {
-            let Some(new_expr) = remapper.remap(plan, expr, in_map) else {
-              return false;
-            };
+            let new_expr = remapper.remap(plan, expr, in_map)?;
             plan.expr_ref_li.push(new_expr);
           }
           let Ok(end) = u32::try_from(plan.expr_ref_li.len()) else {
-            return false;
+            return None;
           };
           agg.group_li = start..end;
         }
-        let Some(agg_ref_li) = plan.agg_ref_li.get(range_usize(agg.agg_li.clone())) else {
-          return false;
-        };
+        let agg_ref_li = plan.agg_ref_li.get(range_usize(agg.agg_li.clone()))?;
         let agg_ref_li: Vec<u32> = agg_ref_li.to_vec();
         for agg_idx in agg_ref_li {
-          let Some(mut item) = plan.agg_item_li.get(agg_idx as usize).cloned() else {
-            return false;
-          };
+          let mut item = plan.agg_item_li.get(agg_idx as usize).cloned()?;
           if let Some(arg) = item.arg {
-            let Some(new_arg) = remapper.remap(plan, arg, in_map) else {
-              return false;
-            };
+            let new_arg = remapper.remap(plan, arg, in_map)?;
             item.arg = Some(new_arg);
           }
           if let Some(delim) = item.delim {
-            let Some(new_delim) = remapper.remap(plan, delim, in_map) else {
-              return false;
-            };
+            let new_delim = remapper.remap(plan, delim, in_map)?;
             item.delim = Some(new_delim);
           }
           if let Some(filter) = item.filter {
-            let Some(new_filter) = remapper.remap(plan, filter, in_map) else {
-              return false;
-            };
+            let new_filter = remapper.remap(plan, filter, in_map)?;
             item.filter = Some(new_filter);
           }
           if !item.order_li.is_empty() {
-            let Some(old_key_li) = plan.sort_key_li.get(range_usize(item.order_li.clone())) else {
-              return false;
-            };
+            let old_key_li = plan.sort_key_li.get(range_usize(item.order_li.clone()))?;
             let old_key_li: Vec<SortKey> = old_key_li.to_vec();
             let Ok(start) = u32::try_from(plan.sort_key_li.len()) else {
-              return false;
+              return None;
             };
             for mut key in old_key_li {
-              let Some(new_expr) = remapper.remap(plan, key.expr, in_map) else {
-                return false;
-              };
+              let new_expr = remapper.remap(plan, key.expr, in_map)?;
               key.expr = new_expr;
               plan.sort_key_li.push(key);
             }
             let Ok(end) = u32::try_from(plan.sort_key_li.len()) else {
-              return false;
+              return None;
             };
             item.order_li = start..end;
           }
-          plan.agg_item_li[agg_idx as usize] = item;
+          stage.agg_item_li.push((agg_idx as usize, item));
         }
-        plan.node_li[idx] = PlanNode::Aggregate(agg);
+        stage.node_li.push((idx, PlanNode::Aggregate(agg)));
         let width = orig_width[idx];
         map_li[idx] = (0..width).map(|slot| u32::try_from(slot).ok()).collect();
         new_width[idx] = width;
@@ -278,7 +334,7 @@ pub(super) fn rewrite_pruned(
         let left_idx = join.left.index();
         let right_idx = join.right.index();
         let Ok(left_new_w) = u32::try_from(new_width[left_idx]) else {
-          return false;
+          return None;
         };
         let mut join_map = Vec::with_capacity(map_li[left_idx].len() + map_li[right_idx].len());
         join_map.extend_from_slice(&map_li[left_idx]);
@@ -288,19 +344,17 @@ pub(super) fn rewrite_pruned(
             .map(|entry| entry.and_then(|slot| slot.checked_add(left_new_w))),
         );
         if let Some(on) = join.on {
-          let Some(new_on) = remapper.remap(plan, on, &join_map) else {
-            return false;
-          };
+          let new_on = remapper.remap(plan, on, &join_map)?;
           join.on = Some(new_on);
         }
-        plan.node_li[idx] = PlanNode::Join(join);
+        stage.node_li.push((idx, PlanNode::Join(join)));
         map_li[idx] = join_map;
         new_width[idx] = new_width[left_idx] + new_width[right_idx];
       }
-      _ => return false,
+      _ => return None,
     }
   }
-  true
+  Some(stage)
 }
 
 /// Reusable memo table for expression remapping.

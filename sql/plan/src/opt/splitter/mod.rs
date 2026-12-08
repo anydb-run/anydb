@@ -26,6 +26,7 @@ use crate::{
   },
 };
 
+mod leaf;
 mod plan;
 mod state;
 mod walk;

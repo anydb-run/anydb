@@ -13,9 +13,14 @@ mod ddl;
 mod error;
 mod expr;
 mod ident;
+mod oracle;
+mod parse_guard;
 mod parser;
+mod session;
+mod setof;
 mod shared;
 mod stmt;
+mod storage;
 
 pub use ddl::{
   AlterTableAction, ColumnDef, ConstraintKind, DdlAction, DdlStmt, GrantScope, IndexColumn,
@@ -28,7 +33,13 @@ pub use expr::{
   WindowSpec,
 };
 pub use ident::{Ident, ObjectName};
+pub use oracle::{ConnectByClause, HierarchyQuery, OuterJoinMark, PriorOperand};
+pub use parse_guard::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODE_CNT, ParseGuard, TokenCursor};
 pub use parser::{SqlParserSpi, parse_sql, parse_sql_with};
+pub use session::{
+  CommentStmt, CommentTarget, SetScope, SetStmt, SynonymStmt, UseStmt, VarAssignment,
+};
+pub use setof::{SetofColumn, SetofShape, TableFunction};
 pub use shared::{
   FrameExclusion, FrameUnit, JoinKind, MergeMatch, NullOrder, PolicyCommand, SetOpKind, SortDir,
 };
@@ -38,3 +49,4 @@ pub use stmt::{
   MergeSource, MergeStmt, MergeWhen, OrderByItem, QueryStmt, SelectCore, SelectItem, SetExpr,
   ShowScope, ShowStmt, ShowTarget, TableRef, TxnStmt, UpdateStmt, WithClause,
 };
+pub use storage::{AutoIncrement, StorageOption};

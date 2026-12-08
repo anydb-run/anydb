@@ -1,0 +1,521 @@
+//! Four-layer session variable store shared by every dialect.
+//!
+//! A value resolves from the transaction-local layer first, then the session
+//! layer, the tenant/database layer and finally the server-wide layer. The
+//! transaction-local layer reproduces PostgreSQL `SET LOCAL` semantics:
+//!
+//! - `SET LOCAL` writes the transaction layer and is discarded on both `COMMIT`
+//!   and `ROLLBACK`;
+//! - a plain `SET` inside a transaction is undone when that transaction rolls
+//!   back, including changes made after a savepoint;
+//! - `ROLLBACK TO SAVEPOINT` restores the layers as they were when the
+//!   savepoint was established;
+//! - `RELEASE SAVEPOINT` keeps the effects and only forgets the savepoint.
+
+use core::marker::PhantomData;
+use std::collections::BTreeMap;
+
+use anydb_base::{DatabaseId, TenantId};
+
+use crate::{mariadb_mode::MariaDbSqlMode, policy::DivByZeroMode, trait_def::SqlDialect};
+
+/// Typed value of one session variable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VarValue {
+  /// Boolean setting.
+  Bool(bool),
+  /// Integer setting.
+  Int(i64),
+  /// Floating-point setting.
+  Float(f64),
+  /// Text setting.
+  Text(String),
+  /// Ordered text list such as `search_path`.
+  TextList(Vec<String>),
+  /// MariaDB `sql_mode` bitset, kept typed to avoid re-parsing text.
+  SqlMode(MariaDbSqlMode),
+  /// Portable transaction settings rebuilt into a storage configuration.
+  Txn(TxnSetting),
+}
+
+impl VarValue {
+  /// Borrows the value as text.
+  pub fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::Text(text) => Some(text),
+      _ => None,
+    }
+  }
+
+  /// Reads the value as a boolean.
+  pub const fn as_bool(&self) -> Option<bool> {
+    match self {
+      Self::Bool(value) => Some(*value),
+      _ => None,
+    }
+  }
+
+  /// Reads the value as an integer.
+  pub const fn as_i64(&self) -> Option<i64> {
+    match self {
+      Self::Int(value) => Some(*value),
+      _ => None,
+    }
+  }
+
+  /// Reads the value as a floating-point number.
+  pub const fn as_f64(&self) -> Option<f64> {
+    match self {
+      Self::Float(value) => Some(*value),
+      _ => None,
+    }
+  }
+
+  /// Reads the value as a MariaDB `sql_mode` bitset.
+  pub const fn as_sql_mode(&self) -> Option<MariaDbSqlMode> {
+    match self {
+      Self::SqlMode(mode) => Some(*mode),
+      _ => None,
+    }
+  }
+
+  /// Reads the value as portable transaction settings.
+  pub fn as_txn(&self) -> Option<&TxnSetting> {
+    match self {
+      Self::Txn(setting) => Some(setting),
+      _ => None,
+    }
+  }
+}
+
+impl From<bool> for VarValue {
+  fn from(value: bool) -> Self {
+    Self::Bool(value)
+  }
+}
+
+impl From<i64> for VarValue {
+  fn from(value: i64) -> Self {
+    Self::Int(value)
+  }
+}
+
+impl From<f64> for VarValue {
+  fn from(value: f64) -> Self {
+    Self::Float(value)
+  }
+}
+
+impl From<&str> for VarValue {
+  fn from(value: &str) -> Self {
+    Self::Text(value.to_owned())
+  }
+}
+
+impl From<String> for VarValue {
+  fn from(value: String) -> Self {
+    Self::Text(value)
+  }
+}
+
+impl From<MariaDbSqlMode> for VarValue {
+  fn from(value: MariaDbSqlMode) -> Self {
+    Self::SqlMode(value)
+  }
+}
+
+impl From<TxnSetting> for VarValue {
+  fn from(value: TxnSetting) -> Self {
+    Self::Txn(value)
+  }
+}
+
+/// Transaction isolation requested by the session layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TxnIsolation {
+  /// Each statement sees the latest committed snapshot.
+  ReadCommitted,
+  /// One snapshot per transaction (the default).
+  #[default]
+  RepeatableRead,
+  /// Distributed serializable snapshot isolation.
+  Serializable,
+  /// Defer to the storage default.
+  Default,
+}
+
+/// Portable transaction settings a session layer carries.
+///
+/// The storage crate owns the full configuration; this is the subset a session
+/// can change through `SET TRANSACTION` and `SET lock_wait_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TxnSetting {
+  /// Requested isolation level.
+  pub isolation: TxnIsolation,
+  /// Whether the transaction rejects writes.
+  pub read_only: bool,
+  /// Lock-wait bound in milliseconds; zero disables it.
+  pub lock_wait_ms: u64,
+}
+
+impl TxnSetting {
+  /// Repeatable-read, read-write defaults.
+  pub const fn new() -> Self {
+    Self {
+      isolation: TxnIsolation::RepeatableRead,
+      read_only: false,
+      lock_wait_ms: 0,
+    }
+  }
+
+  /// Replaces the isolation level.
+  #[must_use]
+  pub const fn with_isolation(mut self, isolation: TxnIsolation) -> Self {
+    self.isolation = isolation;
+    self
+  }
+
+  /// Replaces the read-only flag.
+  #[must_use]
+  pub const fn with_read_only(mut self, read_only: bool) -> Self {
+    self.read_only = read_only;
+    self
+  }
+
+  /// Replaces the lock-wait bound.
+  #[must_use]
+  pub const fn with_lock_wait_ms(mut self, lock_wait_ms: u64) -> Self {
+    self.lock_wait_ms = lock_wait_ms;
+    self
+  }
+}
+
+/// One previous value restored when a transaction undoes the change.
+#[derive(Debug, Clone)]
+enum Undo {
+  /// A session-layer write.
+  Session(String, Option<VarValue>),
+  /// A transaction-local write.
+  Local(String, Option<VarValue>),
+}
+
+/// Name of the typed MariaDB mode variable.
+pub const SQL_MODE_VAR: &str = "sql_mode";
+/// Name of the typed transaction-setting variable.
+pub const TXN_SETTING_VAR: &str = "transaction_setting";
+
+/// Four-layer session variable store for dialect `D`.
+#[derive(Debug)]
+pub struct SessionVarStore<D: SqlDialect> {
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  global: BTreeMap<String, VarValue>,
+  scope: BTreeMap<String, VarValue>,
+  session: BTreeMap<String, VarValue>,
+  local: BTreeMap<String, VarValue>,
+  undo_li: Vec<Undo>,
+  savepoint_li: Vec<(String, usize)>,
+  txn_active: bool,
+  dialect: PhantomData<D>,
+}
+
+impl<D: SqlDialect> Default for SessionVarStore<D> {
+  fn default() -> Self {
+    Self::new(TenantId(0), DatabaseId(0))
+  }
+}
+
+impl<D: SqlDialect> Clone for SessionVarStore<D> {
+  fn clone(&self) -> Self {
+    Self {
+      tenant_id: self.tenant_id,
+      db_id: self.db_id,
+      global: self.global.clone(),
+      scope: self.scope.clone(),
+      session: self.session.clone(),
+      local: self.local.clone(),
+      undo_li: self.undo_li.clone(),
+      savepoint_li: self.savepoint_li.clone(),
+      txn_active: self.txn_active,
+      dialect: PhantomData,
+    }
+  }
+}
+
+impl<D: SqlDialect> SessionVarStore<D> {
+  /// Builds an empty store for one tenant/database scope.
+  pub fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+    Self {
+      tenant_id,
+      db_id,
+      global: BTreeMap::new(),
+      scope: BTreeMap::new(),
+      session: BTreeMap::new(),
+      local: BTreeMap::new(),
+      undo_li: Vec::new(),
+      savepoint_li: Vec::new(),
+      txn_active: false,
+      dialect: PhantomData,
+    }
+  }
+
+  /// Tenant of the tenant/database layer.
+  #[inline]
+  pub const fn tenant_id(&self) -> TenantId {
+    self.tenant_id
+  }
+
+  /// Database of the tenant/database layer.
+  #[inline]
+  pub const fn db_id(&self) -> DatabaseId {
+    self.db_id
+  }
+
+  /// Whether a transaction layer is open.
+  #[inline]
+  pub const fn in_txn(&self) -> bool {
+    self.txn_active
+  }
+
+  /// Rebinds the tenant/database layer, discarding a previous scope.
+  pub fn bind_scope(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    if (tenant_id, db_id) != (self.tenant_id, self.db_id) {
+      self.tenant_id = tenant_id;
+      self.db_id = db_id;
+      self.scope.clear();
+    }
+  }
+
+  /// Resolves one variable through all four layers.
+  pub fn get(&self, key: &str) -> Option<&VarValue> {
+    self
+      .local
+      .get(key)
+      .or_else(|| self.session.get(key))
+      .or_else(|| self.scope.get(key))
+      .or_else(|| self.global.get(key))
+  }
+
+  /// Resolves one variable as text.
+  pub fn get_str(&self, key: &str) -> Option<&str> {
+    self.get(key).and_then(VarValue::as_str)
+  }
+
+  /// Writes the server-wide layer.
+  pub fn set_global(&mut self, key: &str, value: impl Into<VarValue>) {
+    self.global.insert(key.to_owned(), value.into());
+  }
+
+  /// Writes the tenant/database layer.
+  pub fn set_scope(&mut self, key: &str, value: impl Into<VarValue>) {
+    self.scope.insert(key.to_owned(), value.into());
+  }
+
+  /// Writes the session layer, recording an undo entry inside a transaction.
+  ///
+  /// A session-level write supersedes an earlier `SET LOCAL` on the same key,
+  /// matching PostgreSQL where the newer `SET` wins for the rest of the
+  /// transaction.
+  pub fn set_session(&mut self, key: &str, value: impl Into<VarValue>) {
+    if self.txn_active {
+      self.record_undo(Undo::Session(
+        key.to_owned(),
+        self.session.get(key).cloned(),
+      ));
+      if let Some(old) = self.local.remove(key) {
+        self.record_undo(Undo::Local(key.to_owned(), Some(old)));
+      }
+    }
+    self.session.insert(key.to_owned(), value.into());
+  }
+
+  /// Writes the transaction-local layer.
+  ///
+  /// Returns `false` without changing anything when no transaction is open:
+  /// PostgreSQL only warns about `SET LOCAL` outside a transaction.
+  pub fn set_local(&mut self, key: &str, value: impl Into<VarValue>) -> bool {
+    if !self.txn_active {
+      return false;
+    }
+    self.record_undo(Undo::Local(key.to_owned(), self.local.get(key).cloned()));
+    self.local.insert(key.to_owned(), value.into());
+    true
+  }
+
+  /// Removes one session value so resolution falls back to lower layers.
+  ///
+  /// A reset is a session-level default, so it also clears a pending
+  /// `SET LOCAL` on the same key; otherwise the local value would keep
+  /// shadowing the reset for the rest of the transaction.
+  pub fn reset_session(&mut self, key: &str) {
+    if self.txn_active {
+      self.record_undo(Undo::Session(
+        key.to_owned(),
+        self.session.get(key).cloned(),
+      ));
+      if let Some(old) = self.local.remove(key) {
+        self.record_undo(Undo::Local(key.to_owned(), Some(old)));
+      }
+    }
+    self.session.remove(key);
+  }
+
+  /// Opens the transaction-local layer and clears any stale local value.
+  pub fn begin_txn(&mut self) {
+    self.local.clear();
+    self.undo_li.clear();
+    self.savepoint_li.clear();
+    self.txn_active = true;
+  }
+
+  /// Closes the transaction layer.
+  ///
+  /// `commit == false` restores every session write made inside the
+  /// transaction and discards the local layer; `commit == true` keeps the
+  /// session writes. `SET LOCAL` values never survive either outcome.
+  pub fn end_txn(&mut self, commit: bool) {
+    if !commit {
+      while let Some(undo) = self.undo_li.pop() {
+        self.restore(undo);
+      }
+    }
+    self.local.clear();
+    self.undo_li.clear();
+    self.savepoint_li.clear();
+    self.txn_active = false;
+  }
+
+  /// Establishes a savepoint, returning `false` outside a transaction.
+  pub fn savepoint(&mut self, name: &str) -> bool {
+    if !self.txn_active {
+      return false;
+    }
+    self
+      .savepoint_li
+      .push((name.to_owned(), self.undo_li.len()));
+    true
+  }
+
+  /// Rolls back to the named savepoint, keeping it valid.
+  ///
+  /// Returns `false` when the name is unknown or no transaction is open.
+  pub fn rollback_to(&mut self, name: &str) -> bool {
+    let Some(pos) = self.savepoint_index(name) else {
+      return false;
+    };
+    let mark = self.savepoint_li[pos].1;
+    while self.undo_li.len() > mark {
+      if let Some(undo) = self.undo_li.pop() {
+        self.restore(undo);
+      }
+    }
+    self.savepoint_li.truncate(pos + 1);
+    true
+  }
+
+  /// Forgets the named savepoint and every later one, keeping the effects.
+  pub fn release_savepoint(&mut self, name: &str) -> bool {
+    let Some(pos) = self.savepoint_index(name) else {
+      return false;
+    };
+    self.savepoint_li.truncate(pos);
+    true
+  }
+
+  /// Typed MariaDB `sql_mode` resolved through every layer.
+  ///
+  /// Text values are parsed on demand; a typed value set by
+  /// [`SessionVarStore::set_sql_mode`] is returned directly.
+  pub fn sql_mode(&self) -> Option<MariaDbSqlMode> {
+    match self.get(SQL_MODE_VAR)? {
+      VarValue::SqlMode(mode) => Some(*mode),
+      VarValue::Text(text) => Some(MariaDbSqlMode::parse(text).0),
+      VarValue::TextList(part_li) => {
+        let mut mode = MariaDbSqlMode::EMPTY;
+        for part in part_li {
+          if let Some(flag) = MariaDbSqlMode::from_name(part) {
+            mode = mode.union(flag);
+          }
+        }
+        Some(mode)
+      }
+      _ => None,
+    }
+  }
+
+  /// Writes the typed MariaDB `sql_mode` to the session layer.
+  pub fn set_sql_mode(&mut self, mode: MariaDbSqlMode) {
+    self.set_session(SQL_MODE_VAR, mode);
+  }
+
+  /// Division-by-zero policy under the current `sql_mode`.
+  ///
+  /// A store without a `sql_mode` keeps the dialect default.
+  pub fn div_by_zero_mode(&self) -> DivByZeroMode {
+    self
+      .sql_mode()
+      .map_or(D::DIV_BY_ZERO, MariaDbSqlMode::div_by_zero_mode)
+  }
+
+  /// Portable transaction settings resolved through every layer.
+  pub fn txn_setting(&self) -> Option<&TxnSetting> {
+    self.get(TXN_SETTING_VAR)?.as_txn()
+  }
+
+  /// Writes portable transaction settings to the session layer.
+  pub fn set_txn_setting(&mut self, setting: TxnSetting) {
+    self.set_session(TXN_SETTING_VAR, setting);
+  }
+
+  /// Effective variables after layer resolution, ordered by name.
+  pub fn visible_li(&self) -> Vec<(&str, &VarValue)> {
+    let mut merged: BTreeMap<&str, &VarValue> = BTreeMap::new();
+    for layer in [&self.global, &self.scope, &self.session, &self.local] {
+      for (key, value) in layer {
+        merged.insert(key.as_str(), value);
+      }
+    }
+    merged.into_iter().collect()
+  }
+
+  /// Number of savepoints currently open.
+  #[inline]
+  pub fn savepoint_cnt(&self) -> usize {
+    self.savepoint_li.len()
+  }
+
+  /// Records one undo entry; only called while a transaction is open.
+  fn record_undo(&mut self, undo: Undo) {
+    self.undo_li.push(undo);
+  }
+
+  /// Restores one undo entry into its layer.
+  fn restore(&mut self, undo: Undo) {
+    match undo {
+      Undo::Session(key, old) => match old {
+        Some(value) => {
+          self.session.insert(key, value);
+        }
+        None => {
+          self.session.remove(&key);
+        }
+      },
+      Undo::Local(key, old) => match old {
+        Some(value) => {
+          self.local.insert(key, value);
+        }
+        None => {
+          self.local.remove(&key);
+        }
+      },
+    }
+  }
+
+  /// Position of the most recent savepoint with `name`.
+  fn savepoint_index(&self, name: &str) -> Option<usize> {
+    self
+      .savepoint_li
+      .iter()
+      .rposition(|(saved, _)| saved == name)
+  }
+}
