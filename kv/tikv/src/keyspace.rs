@@ -323,7 +323,18 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   if !auto_create {
     return Err(KvError::InvalidKeyspace("keyspace does not exist"));
   }
-  source.create_keyspace(name).await?;
+  match source.create_keyspace(name).await {
+    Ok(()) => {}
+    Err(create_err) => {
+      // Another core or node may have created the keyspace between our load
+      // and create. Reloading distinguishes that benign race from a real
+      // rejection without hiding the original create failure.
+      return match source.load_keyspace(name).await? {
+        Some(meta) => enabled_codec(&meta),
+        None => Err(create_err),
+      };
+    }
+  }
   let meta = source
     .load_keyspace(name)
     .await?

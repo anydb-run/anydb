@@ -112,7 +112,9 @@ impl EmbedSqlSession {
     if remote_cancel || self.is_terminated() {
       return Err(self.remote_cancel_diag());
     }
-    if let Some(kind) = budget.expired_kind(Instant::now()) {
+    if budget.effective_deadline().is_some()
+      && let Some(kind) = budget.expired_kind(Instant::now())
+    {
       return Err(pg_error(kind.sqlstate(), kind.message()));
     }
     self.engine.mark_session(session_pid, "active", sql);

@@ -99,7 +99,8 @@ pub(crate) use self::{
   diag::{exec_diag, internal, store_diag},
   explain::execute_explain,
   fast_point::{
-    PointSelectFastPlan, PointUpdateFastPlan, execute_point_select_fast, execute_point_update_fast,
+    FastFence, PointSelectFastPlan, PointUpdateFastPlan, execute_point_select_fast,
+    execute_point_update_fast,
   },
   host::build_sys_host_for_part,
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},

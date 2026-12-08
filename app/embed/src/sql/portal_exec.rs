@@ -15,8 +15,7 @@ impl EmbedSqlSession {
       // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through
       // it never closes its own result set.
       self.active_portal.replace(Some(portal.to_owned()));
-      let started = Instant::now();
-      let budget = stricter(timeout, self.budget_at(started));
+      let budget = self.statement_budget(timeout);
       if self.txn_state == TransactionStatus::FailedTransaction
         && !self.portal_is_txn_control(portal)
       {

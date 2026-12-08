@@ -20,8 +20,7 @@ impl EmbedSqlSession {
           let _ = pinned(|| self.abort_statement()).await;
           return Err(self.remote_cancel_diag());
         }
-        let started = Instant::now();
-        let budget = stricter(timeout, self.budget_at(started));
+        let budget = self.statement_budget(timeout);
         let result = match self.cancel_token() {
           Some(token) => {
             match select(

@@ -2,15 +2,17 @@
 //! PD rejections as errors.
 
 use std::{
+  cell::Cell,
   future::Future,
   rc::Rc,
   time::{Duration, Instant},
 };
 
+use anydb_base::RootScope;
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{KvError, PdClient};
+use anydb_kv::{KeyspaceSource, KvError, PdClient, resolve_keyspace};
 use anydb_kv_proto::{
-  keyspacepb::{LoadKeyspaceRequest, LoadKeyspaceResponse},
+  keyspacepb::{KeyspaceMeta, KeyspaceState, LoadKeyspaceRequest, LoadKeyspaceResponse},
   pdpb,
 };
 use hio::{
@@ -334,6 +336,81 @@ fn load_keyspace_maps_a_missing_keyspace_to_none() -> TestResult {
 
     let _ = done_tx.send(());
     let _ = srv.await;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+/// Keyspace source whose create call loses a race to another core.
+struct RacingKeyspace {
+  created: Cell<bool>,
+}
+
+impl RacingKeyspace {
+  fn new() -> Self {
+    Self {
+      created: Cell::new(false),
+    }
+  }
+}
+
+impl KeyspaceSource for RacingKeyspace {
+  async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
+    if self.created.get() {
+      Ok(Some(KeyspaceMeta {
+        id: Some(9),
+        name: name.to_owned(),
+        state: KeyspaceState::Enabled as i32,
+        created_at: 0,
+        state_changed_at: 0,
+        config: Default::default(),
+      }))
+    } else {
+      Ok(None)
+    }
+  }
+
+  async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
+    // The concurrent creator committed first, so this call observes the
+    // duplicate and returns an error even though the keyspace now exists.
+    self.created.set(true);
+    Err(KvError::Conflict)
+  }
+}
+
+#[test]
+fn resolve_keyspace_recovers_from_a_concurrent_create_race() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let source = RacingKeyspace::new();
+    let scope = RootScope::named("race").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
+    let codec = resolve_keyspace(&source, &scope, true).await?;
+    assert_eq!(codec.id().get(), 9);
+    assert_eq!(codec.name(), "race");
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn resolve_keyspace_keeps_the_create_error_without_metadata() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    struct FailingCreate;
+    impl KeyspaceSource for FailingCreate {
+      async fn load_keyspace(&self, _name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
+        Ok(None)
+      }
+      async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
+        Err(KvError::InvalidKeyspace("create rejected"))
+      }
+    }
+    let scope = RootScope::named("race").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
+    let err = resolve_keyspace(&FailingCreate, &scope, true).await;
+    assert!(matches!(
+      err,
+      Err(KvError::InvalidKeyspace("create rejected"))
+    ));
     Ok::<(), KvError>(())
   })?;
   Ok(())

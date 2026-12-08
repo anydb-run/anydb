@@ -100,6 +100,7 @@ impl EngineCtx {
   /// Advances the local catalog epoch after a local DDL mutation and broadcasts it.
   #[inline]
   pub fn bump_catalog_epoch(&self) -> u64 {
+    self.schema_fence_lease.borrow_mut().clear();
     let next = self.catalog_epoch.get().saturating_add(1);
     self.catalog_epoch.set(next);
     if let Some(tx) = self.inv_tx.borrow().as_ref() {

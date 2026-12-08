@@ -5,11 +5,15 @@
 //! expression slots once lets a cache hit skip the splitter, the compiler and
 //! the generic DML row pipeline.
 
+use core::time::Duration;
+
 use anydb_catalog::{GeneratedKind, SchemaFence};
 use anydb_exec::predicate_holds_env;
+use anydb_kv::KvError;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
+use hio::time::sleep;
 
 use super::{prelude::*, *};
 use crate::sql::{
@@ -339,6 +343,44 @@ pub(crate) struct PointUpdateOutcome {
   pub committed: bool,
 }
 
+/// Schema fence of one fast update and whether its transaction armed it.
+#[derive(Clone, Copy)]
+pub(crate) struct FastFence {
+  /// Fence planned for the target table, if any.
+  pub fence: Option<SchemaFence>,
+  /// Whether the statement transaction armed `fence` before execution.
+  pub armed: bool,
+}
+
+/// Maximum number of pessimistic retries after a retryable conflict.
+const MAX_FAST_UPDATE_RETRY: u32 = 16;
+
+/// Whether a failed fast update may be replayed against the latest row.
+///
+/// A serialization failure or a transaction-status mismatch means no write
+/// reached storage, so a fresh pessimistic transaction can re-evaluate the
+/// predicate after taking the row lock.
+fn is_fast_update_retryable(err: &StoreError) -> bool {
+  matches!(
+    err,
+    StoreError::Serialization(_)
+      | StoreError::Kv(
+        KvError::Conflict
+          | KvError::KeyLocked(_)
+          | KvError::Deadlock
+          | KvError::CommitTsExpired
+          | KvError::TxnNotFound
+          | KvError::TxnLockNotFound
+          | KvError::PrimaryMismatch
+      )
+  )
+}
+
+/// Bounded exponential backoff between two pessimistic attempts.
+fn fast_update_backoff(attempt: u32) -> Duration {
+  Duration::from_millis(1u64 << attempt.min(3))
+}
+
 /// Executes a cached point select, or returns `None` when its parameters do
 /// not resolve to exactly one primary key.
 pub(crate) async fn execute_point_select_fast(
@@ -406,7 +448,7 @@ pub(crate) async fn execute_point_update_fast(
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
   explicit: bool,
-  schema_fence: Option<SchemaFence>,
+  fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
   if ctx.abort.is_aborted() {
     return Err(pg_error(
@@ -440,7 +482,7 @@ pub(crate) async fn execute_point_update_fast(
   if explicit {
     execute_update_locked(ctx, fast, &plan_ref, &slot, handle).await
   } else {
-    execute_update_optimistic(ctx, fast, &plan_ref, &slot, handle, schema_fence).await
+    execute_update_optimistic(ctx, fast, &plan_ref, &slot, handle, fence).await
   }
 }
 
@@ -498,18 +540,28 @@ async fn execute_update_optimistic(
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
   handle: &Handle,
-  schema_fence: Option<SchemaFence>,
+  fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
+  let FastFence {
+    fence: schema_fence,
+    armed: fence_armed,
+  } = fence;
   let mut txn = ctx.txn.lock().await;
   if !txn.isolation().is_read_committed() {
     return Ok(None);
   }
-  let Some(value_li) = fast
-    .store
-    .get(&mut txn, handle, &fast.projection)
-    .await
-    .map_err(store_diag)?
-  else {
+  let value_li = match fast.store.get(&mut txn, handle, &fast.projection).await {
+    Ok(value_li) => value_li,
+    Err(err) if is_fast_update_retryable(&err) => {
+      // A read conflict leaves no write behind; discard the snapshot and
+      // replay against a fresh pessimistic transaction.
+      let _ = txn.rollback().await;
+      drop(txn);
+      return execute_update_pessimistic(ctx, fast, plan_ref, slot, handle, schema_fence).await;
+    }
+    Err(err) => return Err(store_diag(err)),
+  };
+  let Some(value_li) = value_li else {
     return Ok(Some(PointUpdateOutcome {
       affected_cnt: 0,
       committed: false,
@@ -526,14 +578,22 @@ async fn execute_update_optimistic(
     .put_row(&mut txn, handle, &new_value_li)
     .map_err(store_diag)?;
   match txn.commit().await {
-    Ok(_) => Ok(Some(PointUpdateOutcome {
-      affected_cnt: 1,
-      committed: true,
-    })),
-    // A conflict aborted this optimistic attempt without committing, so the
-    // statement is safe to replay through a pessimistic lock. Other retryable
+    Ok(_) => {
+      if fence_armed && let Some(fence) = schema_fence {
+        ctx
+          .engine
+          .record_schema_fence_verified(&fence, Instant::now());
+      }
+      Ok(Some(PointUpdateOutcome {
+        affected_cnt: 1,
+        committed: true,
+      }))
+    }
+    // A retryable conflict aborted this optimistic attempt without committing,
+    // so the statement is safe to replay through a pessimistic lock. Other
     // errors (deadline or transport) keep their own diagnostic.
-    Err(StoreError::Serialization(_)) => {
+    Err(err) if is_fast_update_retryable(&err) => {
+      let _ = txn.rollback().await;
       drop(txn);
       execute_update_pessimistic(ctx, fast, plan_ref, slot, handle, schema_fence).await
     }
@@ -542,6 +602,11 @@ async fn execute_update_optimistic(
 }
 
 /// Retries a conflicted autocommit update through a pessimistic lock.
+///
+/// Every attempt starts from a fresh Read Committed transaction, so the row
+/// predicate is re-evaluated against the latest committed value and a retry
+/// never duplicates or drops an update. Each failure rolls back before the
+/// bounded backoff, so a hot-key conflict leaves no lock behind.
 async fn execute_update_pessimistic(
   ctx: &BridgeCtx<'_>,
   fast: &PointUpdateFastPlan,
@@ -550,63 +615,106 @@ async fn execute_update_pessimistic(
   handle: &Handle,
   schema_fence: Option<SchemaFence>,
 ) -> PgResult<Option<PointUpdateOutcome>> {
-  let mut txn = begin_fast_txn(ctx).await?;
-  txn.set_budget(ctx.budget);
-  txn.set_lock_wait_ms(ctx.lock_timeout_ms);
-  if let Some(fence) = schema_fence {
-    txn.set_schema_fence(fence);
-  }
   let key = fast.store.row_key(handle);
-  let raw = match txn
-    .get_for_update(&key, StoreLockStrength::Update, LockWait::Block)
-    .await
-  {
-    Ok(Some(raw)) => raw,
-    Ok(None) => {
-      let _ = txn.rollback().await;
-      return Ok(Some(PointUpdateOutcome {
-        affected_cnt: 0,
-        committed: true,
-      }));
+  let mut attempt = 0u32;
+  loop {
+    if ctx.abort.is_aborted() {
+      return Err(pg_error(
+        SQLSTATE_QUERY_CANCELED,
+        "canceling statement due to user request",
+      ));
     }
-    Err(err) => {
+    if ctx.budget.effective_deadline().is_some()
+      && let Some(kind) = ctx.budget.expired_kind(Instant::now())
+    {
+      return Err(pg_error(kind.sqlstate(), kind.message()));
+    }
+    // A fence verified within the lease is still authoritative; otherwise the
+    // new transaction must verify the descriptor version at commit time.
+    let fence_armed =
+      schema_fence.is_some_and(|fence| !ctx.engine.is_schema_fence_fresh(&fence, Instant::now()));
+    let mut txn = begin_fast_txn(ctx).await?;
+    txn.set_budget(ctx.budget);
+    txn.set_lock_wait_ms(ctx.lock_timeout_ms);
+    if fence_armed && let Some(fence) = schema_fence {
+      txn.set_schema_fence(fence);
+    }
+    let raw = match txn
+      .get_for_update(&key, StoreLockStrength::Update, LockWait::Block)
+      .await
+    {
+      Ok(Some(raw)) => raw,
+      Ok(None) => {
+        let _ = txn.rollback().await;
+        return Ok(Some(PointUpdateOutcome {
+          affected_cnt: 0,
+          committed: true,
+        }));
+      }
+      Err(err) if is_fast_update_retryable(&err) => {
+        let _ = txn.rollback().await;
+        if attempt < MAX_FAST_UPDATE_RETRY {
+          sleep(fast_update_backoff(attempt)).await;
+          attempt += 1;
+          continue;
+        }
+        return Err(store_diag(err));
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(store_diag(err));
+      }
+    };
+    let value_li = match fast.store.decode(&raw, &fast.projection) {
+      Ok(value_li) => value_li,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(store_diag(err));
+      }
+    };
+    let new_value_li = match apply_assignments(ctx, fast, plan_ref, slot, value_li) {
+      Ok(Some(new_value_li)) => new_value_li,
+      Ok(None) => {
+        let _ = txn.rollback().await;
+        return Ok(Some(PointUpdateOutcome {
+          affected_cnt: 0,
+          committed: true,
+        }));
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    if let Err(err) = fast.store.put_row(&mut txn, handle, &new_value_li) {
       let _ = txn.rollback().await;
       return Err(store_diag(err));
     }
-  };
-  let value_li = match fast.store.decode(&raw, &fast.projection) {
-    Ok(value_li) => value_li,
-    Err(err) => {
-      let _ = txn.rollback().await;
-      return Err(store_diag(err));
-    }
-  };
-  let new_value_li = match apply_assignments(ctx, fast, plan_ref, slot, value_li) {
-    Ok(Some(new_value_li)) => new_value_li,
-    Ok(None) => {
-      let _ = txn.rollback().await;
-      return Ok(Some(PointUpdateOutcome {
-        affected_cnt: 0,
-        committed: true,
-      }));
-    }
-    Err(err) => {
-      let _ = txn.rollback().await;
-      return Err(err);
-    }
-  };
-  if let Err(err) = fast.store.put_row(&mut txn, handle, &new_value_li) {
-    let _ = txn.rollback().await;
-    return Err(store_diag(err));
-  }
-  match txn.commit().await {
-    Ok(_) => Ok(Some(PointUpdateOutcome {
-      affected_cnt: 1,
-      committed: true,
-    })),
-    Err(err) => {
-      let _ = txn.rollback().await;
-      Err(store_error_diag(err))
+    match txn.commit().await {
+      Ok(_) => {
+        if fence_armed && let Some(fence) = schema_fence {
+          ctx
+            .engine
+            .record_schema_fence_verified(&fence, Instant::now());
+        }
+        return Ok(Some(PointUpdateOutcome {
+          affected_cnt: 1,
+          committed: true,
+        }));
+      }
+      Err(err) if is_fast_update_retryable(&err) => {
+        let _ = txn.rollback().await;
+        if attempt < MAX_FAST_UPDATE_RETRY {
+          sleep(fast_update_backoff(attempt)).await;
+          attempt += 1;
+          continue;
+        }
+        return Err(store_error_diag(err));
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(store_error_diag(err));
+      }
     }
   }
 }

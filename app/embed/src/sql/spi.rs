@@ -66,7 +66,9 @@ impl SqlSessionSpi for EmbedSqlSession {
         .begin_txn_with(timeout, IsolationLevel::ReadCommitted)
         .await?;
       self.txn = Some(Rc::new(Mutex::new(txn)));
-      self.txn_start = Some(Instant::now());
+      if self.effective_timeout().transaction_ms > 0 {
+        self.txn_start = Some(Instant::now());
+      }
     }
     self.simple_batch_budget = timeout;
     self.txn_state = TransactionStatus::InTransaction;
@@ -312,24 +314,31 @@ impl SqlSessionSpi for EmbedSqlSession {
     if !self.portal.contains_key(portal) && self.portal.len() >= PORTAL_CAP {
       return Err(pg_error("54000", "too many open portals in this session"));
     }
-    let parsed_param_fmt = expand_format_code_li(param_format_li, param_val_li.len())?;
     let col_cnt = self.prepared.get(stmt).map_or(0, |p| p.col_ty_li.len());
-    let parsed_result_fmt = expand_format_code_li(result_format_li, col_cnt)?;
-    let param_val_li = param_val_li
-      .iter()
-      .map(|value| value.map(<[u8]>::to_vec))
-      .collect();
-    self.portal.insert(
-      portal.to_owned(),
-      Portal {
-        stmt: stmt.to_owned(),
-        param_format_li: parsed_param_fmt,
-        param_val_li,
-        result_format_li: parsed_result_fmt,
-        row_off: 0,
-        cache: None,
-      },
-    );
+    // Rebinding the unnamed portal is the extended-protocol hot path, so the
+    // existing entry keeps its string and vector capacity.
+    if !self.portal.contains_key(portal) {
+      self.portal.insert(portal.to_owned(), Portal::default());
+    }
+    let bound = self
+      .portal
+      .get_mut(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    bound.stmt.clear();
+    bound.stmt.push_str(stmt);
+    expand_format_code_li_into(
+      param_format_li,
+      param_val_li.len(),
+      &mut bound.param_format_li,
+    )?;
+    expand_format_code_li_into(result_format_li, col_cnt, &mut bound.result_format_li)?;
+    bound.param_val_li.clear();
+    bound.param_val_li.reserve(param_val_li.len());
+    bound
+      .param_val_li
+      .extend(param_val_li.iter().map(|value| value.map(<[u8]>::to_vec)));
+    bound.row_off = 0;
+    bound.cache = None;
     Ok(())
   }
 

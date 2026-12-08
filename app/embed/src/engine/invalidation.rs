@@ -191,6 +191,9 @@ impl EngineCtx {
 
   /// Applies one catalog invalidation and returns the advanced local epoch.
   fn apply_catalog(&self, msg: CatalogInvalidation) -> u64 {
+    // A committed DDL or CDC invalidation makes every prior verification
+    // stale immediately, before any statement can reuse its lease.
+    self.schema_fence_lease.borrow_mut().clear();
     if msg.table_id == 0 {
       self.catalog.cache().clear();
     } else {
@@ -211,6 +214,7 @@ impl EngineCtx {
 
   /// Clears every metadata cache after a full invalidation.
   fn clear_metadata(&self, new_epoch: u64, commit_ts: Tso) {
+    self.schema_fence_lease.borrow_mut().clear();
     let _ = self.apply_catalog(CatalogInvalidation {
       tenant_id: 0,
       db_id: 0,

@@ -84,6 +84,7 @@ impl MockCluster {
         scan_limit_li: Vec::new(),
         one_pc_enabled: true,
         conflict_once: false,
+        prewrite_error_li: Vec::new(),
       })),
     }
   }
@@ -470,6 +471,11 @@ impl MockCluster {
   /// Makes the next prewrite report `KvError::Conflict` once.
   pub fn inject_prewrite_conflict(&self) {
     self.state.borrow_mut().conflict_once = true;
+  }
+
+  /// Queues one retryable failure returned by the next prewrite call.
+  pub fn inject_prewrite_error(&self, err: KvError) {
+    self.state.borrow_mut().prewrite_error_li.push(err);
   }
 
   /// Records one value persisted by a pipelined flush.

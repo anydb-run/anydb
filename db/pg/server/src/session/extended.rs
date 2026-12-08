@@ -21,7 +21,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       self.skip_until_sync = true;
       return Ok(Control::Continue);
     }
-    let budget = self.timeout.statement_budget(Instant::now());
+    let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let raced = timeout::race(
       self.session.parse(stmt, sql, param_oid_li, budget, &abort),
@@ -188,7 +188,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
-    let budget = self.timeout.statement_budget(Instant::now());
+    let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let maybe_guc = self
       .portal_stmt

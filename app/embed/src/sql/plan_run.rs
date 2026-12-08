@@ -23,10 +23,10 @@ impl EmbedSqlSession {
         catalog,
       } = req;
       let stmt_kind = plan.stmt_kind();
+      // Keep the prepared column metadata behind its shared handle; the
+      // result-encoding branch materializes owned vectors only when needed.
       let (name_li, col_ty_li, col_tymod_li) = match (col_name_li, col_ty_li, col_tymod_li) {
-        (Some(name_li), Some(ty_li), Some(mod_li)) => {
-          ((*name_li).clone(), (*ty_li).clone(), (*mod_li).clone())
-        }
+        (Some(name_li), Some(ty_li), Some(mod_li)) => (name_li, ty_li, mod_li),
         _ => {
           let output_li = plan.output_li();
           let name_li = output_li
@@ -40,12 +40,20 @@ impl EmbedSqlSession {
             .collect();
           let ty_li = output_li.iter().map(|out| out.sql_type).collect();
           let mod_li = output_li.iter().map(|out| out.type_mod).collect();
-          (name_li, ty_li, mod_li)
+          (Rc::new(name_li), Rc::new(ty_li), Rc::new(mod_li))
         }
       };
       let out_col_cnt = col_ty_li.len();
       let explicit = self.txn_state == TransactionStatus::InTransaction;
       let schema_fence = plan_schema_fence(&plan, catalog.as_ref());
+      // A fence verified within the lease is re-armed only when it expired.
+      // An explicit transaction commits later, after the lease may have
+      // expired, so it always arms the fence and keeps the commit-time check.
+      let fence_armed = if explicit {
+        schema_fence.is_some()
+      } else {
+        schema_fence.is_some_and(|fence| !self.engine.is_schema_fence_fresh(&fence, Instant::now()))
+      };
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
           self
@@ -61,7 +69,7 @@ impl EmbedSqlSession {
         let mut guard = txn_rc.lock().await;
         guard.set_budget(budget);
         guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
-        if let Some(fence) = schema_fence {
+        if fence_armed && let Some(fence) = schema_fence {
           guard.set_schema_fence(fence);
         }
         // One statement reads one snapshot. An autocommit statement reuses the
@@ -139,8 +147,18 @@ impl EmbedSqlSession {
           Some(PlanNode::Update(_)) => {
             let fast_out = match point_update.as_ref() {
               Some(fast) => {
-                execute_point_update_fast(&bridge, fast, &plan, &param_li, explicit, schema_fence)
-                  .await?
+                execute_point_update_fast(
+                  &bridge,
+                  fast,
+                  &plan,
+                  &param_li,
+                  explicit,
+                  FastFence {
+                    fence: schema_fence,
+                    armed: fence_armed,
+                  },
+                )
+                .await?
               }
               None => None,
             };
@@ -300,6 +318,18 @@ impl EmbedSqlSession {
                 self.notify_buf.rollback();
                 return Err(err);
               }
+              // Only a real commit-time verification renews the lease; the
+              // fast path records its own commit and a read-only statement
+              // never verified anything.
+              if fence_armed
+                && !fast_committed.get()
+                && !pristine
+                && let Some(fence) = schema_fence
+              {
+                self
+                  .engine
+                  .record_schema_fence_verified(&fence, Instant::now());
+              }
             }
             self.release_xact_advisory().await;
             let committed = self.notify_buf.commit();
@@ -351,7 +381,7 @@ impl EmbedSqlSession {
               .collect();
           } else if !col_ty_li.is_empty() {
             let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-            self.col_name_li = name_li;
+            self.col_name_li = Rc::unwrap_or_clone(name_li);
             self.out_flat_buf.clear();
             self.out_flat_span_li.clear();
             self
@@ -377,8 +407,8 @@ impl EmbedSqlSession {
               self.out_flat_row_cnt += 1;
             }
             self.out_flat_col_cnt = out_col_cnt;
-            self.col_ty_li = col_ty_li;
-            self.col_tymod_li = col_tymod_li;
+            self.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
+            self.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
             self.col_fmt_li = col_fmt_li;
           } else {
             self.out_row_li.clear();

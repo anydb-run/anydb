@@ -77,6 +77,7 @@ impl EmbedSqlSession {
       usage: UsageAccumulator::new(),
       window_start_ms: util::unix_now_ms(),
       last_usage_flush: Instant::now(),
+      usage_check_cnt: 0,
       auto_id_fetch_cnt: 0,
       defer_autoid,
       metric,
@@ -431,6 +432,15 @@ impl EmbedSqlSession {
     )
   }
 
+  /// Per-statement budget, skipping the clock read when no deadline applies.
+  pub(super) fn statement_budget(&self, timeout: TimeoutBudget) -> TimeoutBudget {
+    let eff = self.effective_timeout();
+    if timeout.effective_deadline().is_none() && eff.statement_ms == 0 && eff.transaction_ms == 0 {
+      return timeout;
+    }
+    stricter(timeout, self.budget_at(Instant::now()))
+  }
+
   /// Isolation level applied to an implicit or explicit transaction.
   #[inline]
   pub(super) const fn default_isolation_level(&self) -> IsolationLevel {
@@ -579,14 +589,23 @@ impl EmbedSqlSession {
     if self.usage_sink.is_none() {
       return;
     }
-    let now = Instant::now();
-    let advance_window = now.duration_since(self.last_usage_flush) >= USAGE_FLUSH_INTERVAL;
-    if advance_window {
-      self.last_usage_flush = now;
-    }
+    self.usage_check_cnt = self.usage_check_cnt.wrapping_add(1);
     // Hand the statement delta to the Infra ring on every statement so the
     // exported flush counter and billing never lag; only the wall-clock window
-    // refresh is throttled.
+    // refresh is throttled. With a non-zero interval the clock is read once
+    // per stride instead of once per statement.
+    let advance_window = if USAGE_FLUSH_INTERVAL.is_zero() {
+      true
+    } else if !self.usage_check_cnt.is_multiple_of(USAGE_CHECK_STRIDE) {
+      false
+    } else {
+      let now = Instant::now();
+      let advance = now.duration_since(self.last_usage_flush) >= USAGE_FLUSH_INTERVAL;
+      if advance {
+        self.last_usage_flush = now;
+      }
+      advance
+    };
     let _ = self.take_usage_window(u64::from(self.engine.node_id), advance_window);
   }
 }

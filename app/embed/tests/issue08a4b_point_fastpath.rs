@@ -3,6 +3,7 @@
 use std::error;
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
+use anydb_kv::KvError;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -344,6 +345,79 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
         .await,
     )?;
     assert_eq!(cell(&row, 0, 0), "beta");
+    Ok(())
+  })
+}
+
+#[test]
+fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE retry_probe (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO retry_probe VALUES (1, 'alpha')")
+        .await,
+    )?;
+
+    // The optimistic attempt and the first two pessimistic attempts fail, so
+    // the bounded retry loop must recover and still apply exactly one update.
+    for _ in 0..3 {
+      instance
+        .engine()
+        .cluster
+        .inject_prewrite_error(KvError::Deadlock);
+    }
+    let deadlock = sql(
+      session
+        .execute("UPDATE retry_probe SET v = 'deadlock' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(deadlock.tag, "UPDATE 1");
+    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+
+    for _ in 0..3 {
+      instance
+        .engine()
+        .cluster
+        .inject_prewrite_error(KvError::CommitTsExpired);
+    }
+    let expired = sql(
+      session
+        .execute("UPDATE retry_probe SET v = 'expired' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(expired.tag, "UPDATE 1");
+    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+
+    // A conflict surfaces as `Serialization` from the optimistic commit.
+    for _ in 0..3 {
+      instance
+        .engine()
+        .cluster
+        .inject_prewrite_error(KvError::Conflict);
+    }
+    let serialization = sql(
+      session
+        .execute("UPDATE retry_probe SET v = 'serialization' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(serialization.tag, "UPDATE 1");
+    assert_eq!(instance.engine().cluster.lock_cnt(), 0);
+
+    let row = sql(
+      session
+        .execute("SELECT v FROM retry_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "serialization");
     Ok(())
   })
 }

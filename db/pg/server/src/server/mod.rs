@@ -143,7 +143,7 @@ const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A cancel signal is only latency-sensitive after `pg_cancel_backend`; polling
 /// every 100 ms keeps an idle core from paying the catalog scan five times as
 /// often as a notify poll.
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;

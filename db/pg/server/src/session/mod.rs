@@ -778,7 +778,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match status {
       TransactionStatus::Idle => self.timeout.end_txn(),
       TransactionStatus::InTransaction | TransactionStatus::FailedTransaction => {
-        self.timeout.begin_txn(Instant::now())
+        self.timeout.begin_txn_now()
       }
     }
     self.txn = status;

@@ -58,6 +58,9 @@ impl KvTxnRpc for MockTiKvClient {
     let one_pc = {
       let mut state = self.cluster.state.borrow_mut();
       state.prewrite_call_cnt = state.prewrite_call_cnt.saturating_add(1);
+      if let Some(err) = state.prewrite_error_li.pop() {
+        return Err(err);
+      }
       if state.conflict_once {
         state.conflict_once = false;
         return Err(KvError::Conflict);

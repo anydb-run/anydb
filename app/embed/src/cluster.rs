@@ -289,9 +289,12 @@ impl EngineCtx {
       activity.state.clear();
       activity.state.push_str(state);
       activity.query.clear();
-      activity
-        .query
-        .push_str(&query.chars().take(ACTIVITY_QUERY_MAX).collect::<String>());
+      // Truncate on a UTF-8 boundary without allocating a temporary string.
+      let end = query
+        .char_indices()
+        .nth(ACTIVITY_QUERY_MAX)
+        .map_or(query.len(), |(idx, _)| idx);
+      activity.query.push_str(&query[..end]);
     }
   }
 

@@ -99,6 +99,26 @@ impl TimeoutState {
     )
   }
 
+  /// Budget of one statement, skipping the clock read when no deadline applies.
+  ///
+  /// Most sessions leave every timeout at zero; returning an empty budget
+  /// avoids a `clock_gettime` on each statement without changing enforcement.
+  #[must_use]
+  pub fn statement_budget_now(&self) -> TimeoutBudget {
+    if self.effective.statement_ms == 0 && self.txn_deadline().is_none() {
+      return TimeoutBudget::empty();
+    }
+    self.statement_budget(Instant::now())
+  }
+
+  /// Starts the transaction deadline only when one is configured.
+  #[inline]
+  pub fn begin_txn_now(&mut self) {
+    if self.effective.transaction_ms > 0 {
+      self.begin_txn(Instant::now());
+    }
+  }
+
   /// Absolute transaction deadline, if one is configured.
   #[inline]
   pub fn txn_deadline(&self) -> Option<Instant> {

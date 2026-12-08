@@ -90,7 +90,7 @@ use self::{
   ddl::try_exec_ddl,
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, PointSelectFastPlan, PointUpdateFastPlan, execute_analyze,
+    AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, execute_analyze,
     execute_explain, execute_point_select_fast, execute_point_update_fast, execute_query_plan_rc,
     store_diag,
   },
@@ -130,6 +130,8 @@ const COPY_IN_BUF_CAP: usize = 256 * 1_024 * 1_024;
 /// statements pays the syscall once per interval instead of once per
 /// statement.
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_millis(DEFAULT_USAGE_FLUSH_MS);
+/// Statements between two wall-clock reads of the usage flush gate.
+const USAGE_CHECK_STRIDE: u64 = 64;
 
 /// Builds and boxes one lazily created future outside the caller's async frame.
 ///
@@ -561,6 +563,8 @@ pub struct EmbedSqlSession {
   window_start_ms: u64,
   /// Last per-session usage flush, used to throttle the sink send.
   last_usage_flush: Instant,
+  /// Statements since the last wall-clock read of the usage gate.
+  usage_check_cnt: u64,
   auto_id_fetch_cnt: u64,
   /// Whether `ON CONFLICT` may defer an identity allocation.
   defer_autoid: bool,

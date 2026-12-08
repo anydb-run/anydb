@@ -39,7 +39,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           && guc::detect_guc_cmd(frag.text).is_none()
       })
     {
-      let budget = self.timeout.statement_budget(Instant::now());
+      let budget = self.timeout.statement_budget_now();
       let abort = self.cancel.token.clone();
       match timeout::race(
         self.session.begin_simple_batch(budget, &abort),
@@ -158,7 +158,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Runs one SQL statement through the executor.
   pub(super) async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
-    let budget = self.timeout.statement_budget(Instant::now());
+    let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let raced = pinned(|| {
       timeout::race(

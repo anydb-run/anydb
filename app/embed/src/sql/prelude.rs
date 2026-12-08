@@ -4,7 +4,7 @@ pub(super) use super::{
   copy::{decode_copy_binary, decode_copy_text},
   diag::{deadline, internal, plan_diag, store_error_diag, stricter},
   format::{
-    command_tag, datum_text, encode_row_cell_into, expand_format_code_li, resolve_col_fmt_li,
+    command_tag, datum_text, encode_row_cell_into, expand_format_code_li_into, resolve_col_fmt_li,
     u64_text, value_type,
   },
   param::merge_param_oid_li,

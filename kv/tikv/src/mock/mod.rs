@@ -25,7 +25,7 @@ use crate::{
   backend::PairLi,
   cdc::{CdcPollReq, CdcPollResp, CdcSource},
   copr::CoprRow,
-  error::{KvResult, LockedKey},
+  error::{KvError, KvResult, LockedKey},
   keyspace::{KeyspaceCodec, KeyspaceSource},
   pd::{GcBarrier, GcPd, GcState, TsoAlloc, TsoSource, TxnSafePointAdvance},
   txn::{MutOp, MutationEntry},
@@ -332,6 +332,8 @@ struct ClusterState {
   scan_limit_li: Vec<u32>,
   one_pc_enabled: bool,
   conflict_once: bool,
+  /// Retryable failures consumed by the next prewrite calls.
+  prewrite_error_li: Vec<KvError>,
 }
 
 /// Shared deterministic cluster.

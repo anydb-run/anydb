@@ -2,32 +2,37 @@
 
 use super::*;
 
-pub(super) fn expand_format_code_li(
+pub(super) fn expand_format_code_li_into(
   raw_li: &[FormatCode],
   slot_cnt: usize,
-) -> PgResult<Vec<FormatCode>> {
-  let parsed = raw_li.to_vec();
+  out: &mut Vec<FormatCode>,
+) -> PgResult<()> {
+  out.clear();
   if slot_cnt == 0 {
-    if parsed.len() > 1 {
+    if raw_li.len() > 1 {
       return Err(pg_error(
         SQLSTATE_PROTOCOL_VIOLATION,
-        format!("bind supplies {} format codes for 0 slots", parsed.len()),
+        format!("bind supplies {} format codes for 0 slots", raw_li.len()),
       ));
     }
-    return Ok(parsed);
+    out.extend_from_slice(raw_li);
+    return Ok(());
   }
-  match parsed.as_slice() {
-    [] => Ok(vec![FormatCode::Text; slot_cnt]),
-    [single] => Ok(vec![*single; slot_cnt]),
-    many if many.len() == slot_cnt => Ok(parsed),
-    _ => Err(pg_error(
-      SQLSTATE_PROTOCOL_VIOLATION,
-      format!(
-        "bind supplies {} format codes for {slot_cnt} slots",
-        parsed.len()
-      ),
-    )),
+  match raw_li {
+    [] => out.resize(slot_cnt, FormatCode::Text),
+    [single] => out.resize(slot_cnt, *single),
+    many if many.len() == slot_cnt => out.extend_from_slice(many),
+    _ => {
+      return Err(pg_error(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        format!(
+          "bind supplies {} format codes for {slot_cnt} slots",
+          raw_li.len()
+        ),
+      ));
+    }
   }
+  Ok(())
 }
 
 pub(super) fn resolve_col_fmt_li(col_ty_li: &[SqlType], req: &[FormatCode]) -> Vec<FormatCode> {

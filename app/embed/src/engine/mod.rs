@@ -15,6 +15,7 @@ use core::cell::{Cell, RefCell};
 use std::{
   collections::BTreeMap,
   rc::{Rc, Weak},
+  time::{Duration, Instant},
 };
 
 use anydb_autoid::{
@@ -27,8 +28,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
-  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, TableExtList,
-  TableMeta, TenantMeta,
+  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, RoleMeta, SchemaFence,
+  TableExtList, TableMeta, TenantMeta,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
@@ -431,6 +432,10 @@ impl SequenceRuntime {
 /// One core's engine handles.
 type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
+/// Verified schema-fence timestamps keyed by `(table_id, table_version)`.
+type SchemaFenceLease = HashMap<(u64, u64), Instant>;
+/// How long a verified descriptor version skips the commit-time fence check.
+const SCHEMA_FENCE_LEASE: Duration = Duration::from_millis(200);
 
 pub struct EngineCtx {
   /// Node identifier stamped into usage messages.
@@ -479,6 +484,11 @@ pub struct EngineCtx {
   pub tso: EmbedTso,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
+  /// Recently verified `(table_id, table_version)` fences.
+  ///
+  /// Only a real TiKV target uses the lease; every mock cluster keeps the
+  /// commit-time check so deterministic tests still observe DDL races.
+  schema_fence_lease: RefCell<SchemaFenceLease>,
   /// Worker counters exposed by `/metrics`.
   pub metric: Rc<RuntimeMetric>,
   /// Worker sink forwarding usage slices to the Infra core.
@@ -535,6 +545,42 @@ pub struct EngineCtx {
   tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane>>>,
 }
 
+/// Whether the lease map still holds a verification younger than the lease.
+fn lease_is_fresh(lease: &RefCell<SchemaFenceLease>, key: (u64, u64), now: Instant) -> bool {
+  lease
+    .borrow()
+    .get(&key)
+    .is_some_and(|verified| now.duration_since(*verified) < SCHEMA_FENCE_LEASE)
+}
+
+impl EngineCtx {
+  /// Whether `fence` was verified within the lease on a real TiKV target.
+  ///
+  /// A mock cluster always reports false so tests that inject DDL races keep
+  /// checking the descriptor version on every commit.
+  pub(crate) fn is_schema_fence_fresh(&self, fence: &SchemaFence, now: Instant) -> bool {
+    if self.real_client.is_none() {
+      return false;
+    }
+    lease_is_fresh(
+      &self.schema_fence_lease,
+      (fence.table_id.get(), fence.version),
+      now,
+    )
+  }
+
+  /// Records one successful commit-time verification of `fence`.
+  pub(crate) fn record_schema_fence_verified(&self, fence: &SchemaFence, now: Instant) {
+    if self.real_client.is_none() {
+      return;
+    }
+    self
+      .schema_fence_lease
+      .borrow_mut()
+      .insert((fence.table_id.get(), fence.version), now);
+  }
+}
+
 fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
   let set = builtin_plugin_set();
   let mut reg = PluginRegistry::new();
@@ -560,5 +606,79 @@ impl EmbedTso {
       Self::Mock(batcher) => batcher.tso().await,
       Self::Real(transport) => transport.tso().await,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use anydb_catalog::CatalogInvalidation;
+
+  use super::*;
+  use crate::config::AnyDbConfig;
+
+  fn sample_fence() -> SchemaFence {
+    SchemaFence {
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(1),
+      schema_id: SchemaId::new(1),
+      table_id: TableId::new(42),
+      version: 7,
+    }
+  }
+
+  fn mock_engine() -> EngineCtx {
+    EngineCtx::new_mock(&AnyDbConfig::default()).expect("mock engine")
+  }
+
+  #[test]
+  fn schema_fence_lease_holds_and_expires() {
+    let lease = RefCell::new(HashMap::default());
+    let key = (42, 7);
+    let start = Instant::now();
+    lease.borrow_mut().insert(key, start);
+    assert!(lease_is_fresh(
+      &lease,
+      key,
+      start + Duration::from_millis(199)
+    ));
+    assert!(!lease_is_fresh(&lease, key, start + SCHEMA_FENCE_LEASE));
+  }
+
+  #[test]
+  fn mock_cluster_never_uses_the_schema_fence_lease() {
+    let engine = mock_engine();
+    let fence = sample_fence();
+    let now = Instant::now();
+    engine
+      .schema_fence_lease
+      .borrow_mut()
+      .insert((fence.table_id.get(), fence.version), now);
+    assert!(!engine.is_schema_fence_fresh(&fence, now));
+  }
+
+  #[test]
+  fn invalidation_and_local_ddl_clear_the_schema_fence_lease() {
+    let engine = mock_engine();
+    let fence = sample_fence();
+    let key = (fence.table_id.get(), fence.version);
+    engine
+      .schema_fence_lease
+      .borrow_mut()
+      .insert(key, Instant::now());
+    let _ = engine.apply_invalidation(CatalogInvalidation {
+      tenant_id: fence.tenant_id.get(),
+      db_id: fence.db_id.get(),
+      schema_id: fence.schema_id.get(),
+      table_id: fence.table_id.get(),
+      new_epoch: 2,
+    });
+    assert!(engine.schema_fence_lease.borrow().is_empty());
+
+    engine
+      .schema_fence_lease
+      .borrow_mut()
+      .insert(key, Instant::now());
+    let _ = engine.bump_catalog_epoch();
+    assert!(engine.schema_fence_lease.borrow().is_empty());
   }
 }
