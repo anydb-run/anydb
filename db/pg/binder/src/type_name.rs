@@ -1,6 +1,7 @@
 //! Rendered PostgreSQL type-name resolution.
 
 use anydb_base::SqlType;
+use anydb_pg_err::OidMap;
 
 /// Resolves a rendered type name to a SQL type.
 pub fn resolve_type_text(text: &str) -> Option<SqlType> {
@@ -35,5 +36,5 @@ pub fn resolve_type_and_elem(text: &str) -> Option<(SqlType, Option<SqlType>)> {
 }
 
 fn resolve_scalar_type(text: &str) -> Option<SqlType> {
-  anydb_pg_err::OidMap::sql_type_from_name(text)
+  OidMap::sql_type_from_name(text)
 }

@@ -1,6 +1,7 @@
 //! Compile-time bindings, static type categories and the record-field pre-scan.
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_pg_err::OidMap;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -38,7 +39,7 @@ impl Ty {
     if lower.contains("[]") || lower.ends_with("array") {
       return Self::Array;
     }
-    match anydb_pg_err::OidMap::sql_type_from_name(&lower) {
+    match OidMap::sql_type_from_name(&lower) {
       Some(SqlType::Bool) => Self::Bool,
       Some(ty) if ty.is_array() => Self::Array,
       Some(SqlType::Oid | SqlType::Money) => Self::Numeric,

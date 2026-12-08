@@ -14,6 +14,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
+use anydb_pg_err::OidMap;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{
   Diagnostic, Error as VmError, HostExpr, RecordValue, Result as VmResult, RoutineCursorSpi,
@@ -198,7 +199,7 @@ fn array_elem_type(type_name: &str, item_li: &[OwnedDatum]) -> SqlType {
     .trim_end_matches("array")
     .trim()
     .to_ascii_lowercase();
-  match anydb_pg_err::OidMap::sql_type_from_name(&base) {
+  match OidMap::sql_type_from_name(&base) {
     Some(SqlType::Char | SqlType::Varchar | SqlType::Bpchar | SqlType::Name | SqlType::Cstring) => {
       SqlType::Text
     }
