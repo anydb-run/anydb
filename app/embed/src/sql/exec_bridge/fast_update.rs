@@ -17,9 +17,12 @@ use super::{
 };
 #[cfg(not(feature = "mock"))]
 use crate::error::Error as EmbedError;
-use crate::sql::{
-  diag::store_error_diag,
-  dml::{coerce_for_column, validate_fast_update_row},
+use crate::{
+  engine::{PRIV_SELECT, PRIV_UPDATE},
+  sql::{
+    diag::store_error_diag,
+    dml::{coerce_for_column, validate_fast_update_row},
+  },
 };
 type RowValueLi = Vec<(ColId, OwnedDatum)>;
 /// Pre-resolved executor metadata of a single-table primary-key point update.
@@ -206,6 +209,13 @@ pub(crate) async fn execute_point_update_fast(
   if !ctx.guc_update_li.borrow().is_empty() {
     return Ok(None);
   }
+  super::analyze::check_one_table_priv(
+    ctx.engine,
+    ctx.auth,
+    ctx.catalog,
+    fast.store.meta(),
+    PRIV_UPDATE | PRIV_SELECT,
+  )?;
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue {
     param_li: param_li.to_vec(),

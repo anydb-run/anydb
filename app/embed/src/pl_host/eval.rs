@@ -1,6 +1,10 @@
 //! Expression and node evaluation for embedded SQL.
 
-use super::*;
+use super::{
+  insert::{ReturningRowSpec, active_row, coerce_col_datum},
+  *,
+};
+use crate::sql::dml::append_sys_col;
 
 impl PlSessionHost {
   pub(crate) fn eval_node(
@@ -14,6 +18,21 @@ impl PlSessionHost {
     };
     match node {
       PlanNode::SingleRow => Ok((String::from("SELECT 1"), vec![Vec::new()])),
+      PlanNode::CteRef(inner) => {
+        if let Some(cached) = self
+          .cte_stack
+          .last()
+          .and_then(|frame| frame.get(inner))
+          .cloned()
+        {
+          return Ok((format!("SELECT {}", cached.len()), cached));
+        }
+        let (tag, row_li) = self.eval_node(plan, *inner, slot)?;
+        if let Some(frame) = self.cte_stack.last_mut() {
+          frame.insert(*inner, row_li.clone());
+        }
+        Ok((tag, row_li))
+      }
       PlanNode::Values(values) => {
         let start = values.item_li.start as usize;
         let end = values.item_li.end as usize;
@@ -68,7 +87,7 @@ impl PlSessionHost {
       PlanNode::TableFunc(func) => self.eval_table_func(plan, func, slot),
       PlanNode::Scan(scan) => {
         let name = self.table_name_for(scan.table_id)?;
-        let (col_idx_li, raw_row_li) = {
+        let (table_oid, col_idx_li, raw_row_li) = {
           let Some(table) = self.table_map.get(&name) else {
             return Ok((String::from("SELECT 0"), Vec::new()));
           };
@@ -86,14 +105,15 @@ impl PlSessionHost {
               .unwrap_or(usize::MAX);
             col_idx_li.push(idx);
           }
-          (col_idx_li, table.row_li.clone())
+          (table.meta.pg_oid, col_idx_li, table.row_li.clone())
         };
         let mut out = Vec::new();
         for raw in &raw_row_li {
-          let mut projected = Vec::with_capacity(col_idx_li.len());
+          let mut projected = Vec::with_capacity(col_idx_li.len() + scan.sys_col_li.len());
           for &idx in &col_idx_li {
             projected.push(raw.get(idx).cloned().unwrap_or(OwnedDatum::Null));
           }
+          append_sys_col(&mut projected, &scan.sys_col_li, table_oid, 1, 0);
           if let Some(pred) = scan.filter
             && !self.predicate_holds_in_host(plan, pred, &projected, slot)?
           {
@@ -357,115 +377,7 @@ impl PlSessionHost {
         }
         Ok((format!("SELECT {}", out_row_li.len()), out_row_li))
       }
-      PlanNode::Insert(insert) => {
-        let src_li = if let Some(src_plan) = insert.source_plan {
-          self.eval_node(plan, src_plan, slot)?.1
-        } else {
-          let expr_slice = plan
-            .expr_ref_li
-            .get(insert.source_li.start as usize..insert.source_li.end as usize)
-            .ok_or_else(|| PlError::raise("XX000", "INSERT VALUES range invalid"))?;
-          let width = insert.row_len.max(1) as usize;
-          let mut row_li = Vec::new();
-          for chunk in expr_slice.chunks(width) {
-            let mut row = Vec::with_capacity(chunk.len());
-            for &expr_id in chunk {
-              row.push(self.eval_expr_in_host(plan, expr_id, &[], slot)?);
-            }
-            row_li.push(row);
-          }
-          row_li
-        };
-        let name = self.table_name_for(insert.table_id)?;
-        let target_col_li: Vec<ColId> = plan
-          .col_ref_li
-          .get(insert.col_li.start as usize..insert.col_li.end as usize)
-          .ok_or_else(|| PlError::raise("XX000", "INSERT target column range invalid"))?
-          .to_vec();
-        let ret_li = plan
-          .expr_ref_li
-          .get(insert.returning_li.start as usize..insert.returning_li.end as usize)
-          .map(<[_]>::to_vec)
-          .unwrap_or_default();
-        let on_conflict_do_nothing = insert
-          .on_conflict
-          .as_ref()
-          .is_some_and(|oc| matches!(oc.action, ConflictAction::Nothing));
-        let mut inserted = 0_usize;
-        let mut out_row_li = Vec::new();
-        for src in src_li {
-          let Some(table) = self.table_map.get(&name) else {
-            return Err(PlError::raise("42P01", format!("table \"{name}\" missing")));
-          };
-          let mut full_row: Vec<OwnedDatum> = table
-            .meta
-            .column_li
-            .iter()
-            .map(|col| {
-              if col.dropped {
-                OwnedDatum::Null
-              } else {
-                col.default_val.clone().unwrap_or(OwnedDatum::Null)
-              }
-            })
-            .collect();
-          for (pos, cid) in target_col_li.iter().enumerate() {
-            if let Some(col_idx) = table
-              .meta
-              .column_li
-              .iter()
-              .position(|c| !c.dropped && c.col_id == *cid)
-            {
-              full_row[col_idx] = src.get(pos).cloned().unwrap_or(OwnedDatum::Null);
-            }
-          }
-          for (idx, col) in table.meta.column_li.iter().enumerate() {
-            if col.not_null && !col.dropped && full_row[idx].is_null() {
-              // `ON CONFLICT DO NOTHING` only suppresses unique/exclusion
-              // conflicts; a NOT NULL violation is still fatal.
-              return Err(PlError::raise(
-                "23502",
-                format!(
-                  "null value in column \"{}\" violates not-null constraint",
-                  col.name
-                ),
-              ));
-            }
-          }
-          if has_unique_conflict(&table.meta, &table.row_li, &full_row, None) {
-            if on_conflict_do_nothing {
-              continue;
-            }
-            return Err(PlError::raise(
-              "23505",
-              format!("duplicate key value violates unique constraint on \"{name}\""),
-            ));
-          }
-          if !ret_li.is_empty() {
-            let mut row = Vec::with_capacity(ret_li.len());
-            for &expr_id in &ret_li {
-              row.push(self.eval_expr_in_host(plan, expr_id, &full_row, slot)?);
-            }
-            out_row_li.push(row);
-          }
-          let idx = {
-            let table_mut = self
-              .table_map
-              .get_mut(&name)
-              .ok_or_else(|| PlError::raise("42P01", "table missing"))?;
-            let idx = table_mut.row_li.len();
-            table_mut.row_li.push(full_row);
-            idx
-          };
-          self.undo_li.push(PlUndo::Insert {
-            table: name.clone(),
-            index: idx,
-          });
-          self.dirty_set.insert(name.clone());
-          inserted = inserted.saturating_add(1);
-        }
-        Ok((format!("INSERT 0 {inserted}"), out_row_li))
-      }
+      PlanNode::Insert(insert) => self.eval_insert(plan, insert, slot),
       PlanNode::Update(update) => {
         let name = self.table_name_for(update.table_id)?;
         let assign_li = plan
@@ -478,57 +390,47 @@ impl PlSessionHost {
           .get(update.returning_li.start as usize..update.returning_li.end as usize)
           .map(<[_]>::to_vec)
           .unwrap_or_default();
-        let match_li = if !update.from_plan_li.is_empty() {
-          let first_from = plan
-            .plan_ref_li
-            .get(update.from_plan_li.start as usize)
-            .copied();
-          match first_from {
-            Some(from_id) => self.eval_node(plan, from_id, slot)?.1,
-            None => Vec::new(),
-          }
-        } else {
-          Vec::new()
-        };
-        let has_from = !update.from_plan_li.is_empty();
+        let extra_row_li = self.eval_extra_row_li(plan, &update.from_plan_li, slot)?;
         let row_cnt = self.table_map.get(&name).map_or(0, |t| t.row_li.len());
         let mut updated = 0_usize;
         let mut out_row_li = Vec::new();
         for idx in 0..row_cnt {
-          let (old_row, col_ord_li) = {
+          let (old_row, meta_opt) = {
             let Some(t) = self.table_map.get(&name) else {
               break;
             };
-            let ord_li: Vec<(ColId, usize)> = t
-              .meta
+            (t.row_li[idx].clone(), Some(t.meta.clone()))
+          };
+          let Some(meta) = meta_opt else {
+            break;
+          };
+          let active_old = active_row(&meta, &old_row);
+          let mut matched_eval = None;
+          for extra in &extra_row_li {
+            let mut eval_row = active_old.clone();
+            eval_row.extend_from_slice(extra);
+            let ok = match update.filter {
+              Some(filter_id) => self.predicate_holds_in_host(plan, filter_id, &eval_row, slot)?,
+              None => true,
+            };
+            if ok {
+              matched_eval = Some((eval_row, extra));
+              break;
+            }
+          }
+          let Some((eval_row, matched_extra)) = matched_eval else {
+            continue;
+          };
+          let mut next_row = old_row.clone();
+          for assign in &assign_li {
+            let val = self.eval_expr_in_host(plan, assign.value, &eval_row, slot)?;
+            if let Some((ord, col_meta)) = meta
               .column_li
               .iter()
               .enumerate()
-              .filter(|(_, c)| !c.dropped)
-              .map(|(i, c)| (c.col_id, i))
-              .collect();
-            (t.row_li[idx].clone(), ord_li)
-          };
-          let should_update = if let Some(filter_id) = update.filter {
-            // The planner folds the `WHERE t.k = f.k` join predicate into the
-            // filter, so it is evaluated against this target row here.
-            self.predicate_holds_in_host(plan, filter_id, &old_row, slot)?
-          } else if has_from {
-            // `UPDATE ... FROM` without `WHERE` is a cross join: every target
-            // row pairs with the source rows. Guessing a key column would be
-            // wrong whenever the two column orders differ.
-            !match_li.is_empty()
-          } else {
-            true
-          };
-          if !should_update {
-            continue;
-          }
-          let mut next_row = old_row.clone();
-          for assign in &assign_li {
-            let val = self.eval_expr_in_host(plan, assign.value, &old_row, slot)?;
-            if let Some((_, ord)) = col_ord_li.iter().find(|(cid, _)| *cid == assign.col_id) {
-              next_row[*ord] = val;
+              .find(|(_, c)| !c.dropped && c.col_id == assign.col_id)
+            {
+              next_row[ord] = coerce_col_datum(col_meta, val)?;
             }
           }
           // An updated row must satisfy the same NOT NULL and unique
@@ -557,11 +459,20 @@ impl PlSessionHost {
             }
           }
           if !ret_li.is_empty() {
-            let mut row = Vec::with_capacity(ret_li.len());
-            for &expr_id in &ret_li {
-              row.push(self.eval_expr_in_host(plan, expr_id, &next_row, slot)?);
-            }
-            out_row_li.push(row);
+            out_row_li.push(self.eval_returning_with(
+              plan,
+              ReturningRowSpec {
+                meta: &meta,
+                ret_li: &ret_li,
+                returning_old_new: update.returning_old_new.as_ref(),
+                old_row: Some(&old_row),
+                new_row: &next_row,
+                sys_col_li: &update.sys_col_li,
+                extra: matched_extra,
+                default_to_old: false,
+              },
+              slot,
+            )?);
           }
           if let Some(t) = self.table_map.get_mut(&name) {
             t.row_li[idx] = next_row;
@@ -583,39 +494,56 @@ impl PlSessionHost {
           .get(delete.returning_li.start as usize..delete.returning_li.end as usize)
           .map(<[_]>::to_vec)
           .unwrap_or_default();
+        let extra_row_li = self.eval_extra_row_li(plan, &delete.using_plan_li, slot)?;
         let row_cnt = self.table_map.get(&name).map_or(0, |t| t.row_li.len());
-        let mut delete_idx_li = Vec::new();
+        let mut delete_li: Vec<(usize, DataRow)> = Vec::new();
         for idx in 0..row_cnt {
-          let Some(row) = self
+          let Some((row, meta)) = self
             .table_map
             .get(&name)
-            .and_then(|t| t.row_li.get(idx))
-            .cloned()
+            .and_then(|t| t.row_li.get(idx).map(|r| (r.clone(), t.meta.clone())))
           else {
             continue;
           };
-          let keep = if let Some(filter_id) = delete.filter {
-            self.predicate_holds_in_host(plan, filter_id, &row, slot)?
-          } else {
-            true
-          };
-          if keep {
-            delete_idx_li.push(idx);
+          let active_old = active_row(&meta, &row);
+          for extra in &extra_row_li {
+            let mut eval_row = active_old.clone();
+            eval_row.extend_from_slice(extra);
+            let keep = match delete.filter {
+              Some(filter_id) => self.predicate_holds_in_host(plan, filter_id, &eval_row, slot)?,
+              None => true,
+            };
+            if keep {
+              delete_li.push((idx, extra.clone()));
+              break;
+            }
           }
         }
         let mut out_row_li = Vec::new();
         let mut deleted = 0_usize;
-        for idx in delete_idx_li.into_iter().rev() {
-          let Some(table) = self.table_map.get_mut(&name) else {
+        for (idx, extra) in delete_li.into_iter().rev() {
+          let Some((meta, old_row)) = self.table_map.get_mut(&name).map(|table| {
+            let meta = table.meta.clone();
+            let old_row = table.row_li.remove(idx);
+            (meta, old_row)
+          }) else {
             break;
           };
-          let old_row = table.row_li.remove(idx);
           if !ret_li.is_empty() {
-            let mut row = Vec::with_capacity(ret_li.len());
-            for &expr_id in &ret_li {
-              row.push(self.eval_expr_in_host(plan, expr_id, &old_row, slot)?);
-            }
-            out_row_li.push(row);
+            out_row_li.push(self.eval_returning_with(
+              plan,
+              ReturningRowSpec {
+                meta: &meta,
+                ret_li: &ret_li,
+                returning_old_new: delete.returning_old_new.as_ref(),
+                old_row: Some(&old_row),
+                new_row: &[],
+                sys_col_li: &delete.sys_col_li,
+                extra: &extra,
+                default_to_old: true,
+              },
+              slot,
+            )?);
           }
           self.undo_li.push(PlUndo::Delete {
             table: name.clone(),
@@ -634,6 +562,39 @@ impl PlSessionHost {
       )),
     }
   }
+
+  fn eval_extra_row_li(
+    &mut self,
+    plan: &PlanRef<'_>,
+    range: &Range<u32>,
+    slot: &SlotValue,
+  ) -> PlResult<Vec<DataRow>> {
+    if range.is_empty() {
+      return Ok(vec![Vec::new()]);
+    }
+    let pid_li = plan
+      .plan_ref_li
+      .get(range.start as usize..range.end as usize)
+      .ok_or_else(|| PlError::raise("XX000", "DML FROM/USING plan range invalid"))?
+      .to_vec();
+    let mut acc = vec![Vec::new()];
+    for pid in pid_li {
+      let (_, table_row_li) = self.eval_node(plan, pid, slot)?;
+      if table_row_li.is_empty() {
+        return Ok(Vec::new());
+      }
+      let mut next = Vec::with_capacity(acc.len().saturating_mul(table_row_li.len()));
+      for prefix in &acc {
+        for extra in &table_row_li {
+          let mut combined = prefix.clone();
+          combined.extend(extra.iter().cloned());
+          next.push(combined);
+        }
+      }
+      acc = next;
+    }
+    Ok(acc)
+  }
 }
 
 fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> usize {
@@ -641,7 +602,7 @@ fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> usize {
     return 0;
   };
   match node {
-    PlanNode::Scan(s) => s.col_li.len(),
+    PlanNode::Scan(s) => s.col_li.len() + s.sys_col_li.len(),
     PlanNode::SysViewScan(s) => RELATION_LI
       .iter()
       .find(|r| r.oid == s.view_id)
@@ -652,7 +613,8 @@ fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> usize {
     PlanNode::Filter { input, .. }
     | PlanNode::Sort { input, .. }
     | PlanNode::Limit { input, .. }
-    | PlanNode::Distinct { input, .. } => plan_node_width(plan, *input),
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::CteRef(input) => plan_node_width(plan, *input),
     PlanNode::Join(j) => plan_node_width(plan, j.left) + plan_node_width(plan, j.right),
     PlanNode::Aggregate(a) => a.group_li.len() + a.agg_li.len(),
     _ => 0,

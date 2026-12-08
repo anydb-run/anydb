@@ -112,6 +112,10 @@ pub(super) async fn drop_table_storage(
   )
   .await
   .map_err(store_diag)?;
+  engine
+    .acl
+    .borrow_mut()
+    .drop_table_acl(auth.tenant_id, auth.db_id, embed.meta.table_id);
   // Finalisation is stateless, so a local queue avoids holding the engine's
   // `RefCell` borrow across the storage round trip.
   if let Err(err) = GcQueue::new()

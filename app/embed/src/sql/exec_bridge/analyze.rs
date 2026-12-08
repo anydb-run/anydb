@@ -62,6 +62,10 @@ pub(crate) async fn execute_analyze(
   Ok(())
 }
 
+use anydb_plan::ConflictAction;
+
+use crate::engine::{PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE, PUBLIC_ROLE_ID};
+
 /// Enforces AST/plan-based executor privilege guard for billing views.
 pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
@@ -78,4 +82,152 @@ pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
     }
   }
   Ok(())
+}
+
+/// Checks table-level privileges for every relation touched by `plan` inside ACL-strict DBs.
+pub(crate) fn check_plan_table_priv(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  plan: &PlanIr,
+) -> PgResult<()> {
+  if auth.is_superuser
+    || !engine
+      .acl
+      .borrow()
+      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+  {
+    return Ok(());
+  }
+  for node in PlanIr::as_ref(plan).node_li {
+    match node {
+      PlanNode::Scan(scan) => {
+        check_table_id_priv(engine, auth, catalog, scan.table_id, PRIV_SELECT)?;
+      }
+      PlanNode::Insert(insert) => {
+        let mut req = PRIV_INSERT;
+        if let Some(oc) = insert.on_conflict.as_ref() {
+          match oc.action {
+            ConflictAction::Update { .. } => req |= PRIV_SELECT | PRIV_UPDATE,
+            ConflictAction::Select { lock_mode, .. } => {
+              req |= PRIV_SELECT;
+              if lock_mode.is_some() {
+                req |= PRIV_UPDATE;
+              }
+            }
+            ConflictAction::Nothing => {}
+          }
+        }
+        if !insert.returning_li.is_empty() {
+          req |= PRIV_SELECT;
+        }
+        check_table_id_priv(engine, auth, catalog, insert.table_id, req)?;
+      }
+      PlanNode::Update(update) => {
+        let mut req = PRIV_UPDATE;
+        if update.filter.is_some() || !update.returning_li.is_empty() {
+          req |= PRIV_SELECT;
+        }
+        check_table_id_priv(engine, auth, catalog, update.table_id, req)?;
+      }
+      PlanNode::Delete(delete) => {
+        let mut req = PRIV_DELETE;
+        if delete.filter.is_some() || !delete.returning_li.is_empty() {
+          req |= PRIV_SELECT;
+        }
+        check_table_id_priv(engine, auth, catalog, delete.table_id, req)?;
+      }
+      PlanNode::Copy(copy) => {
+        if let Some(table_id) = copy.table_id {
+          let req = if copy.from_stdin {
+            PRIV_INSERT
+          } else {
+            PRIV_SELECT
+          };
+          check_table_id_priv(engine, auth, catalog, table_id, req)?;
+        }
+      }
+      PlanNode::Merge(merge) => {
+        check_table_id_priv(
+          engine,
+          auth,
+          catalog,
+          merge.table_id,
+          PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE,
+        )?;
+      }
+      _ => {}
+    }
+  }
+  Ok(())
+}
+
+fn check_table_id_priv(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  table_id: TableId,
+  required: u16,
+) -> PgResult<()> {
+  let meta = {
+    let dir = engine.dir.borrow();
+    dir
+      .table_by_id(auth.tenant_id, auth.db_id, table_id)
+      .map(|entry| entry.meta.clone())
+  };
+  let Some(meta) = meta else {
+    return Ok(());
+  };
+  check_one_table_priv(engine, auth, catalog, &meta, required)
+}
+
+/// Checks whether `auth` (including inherited roles and `PUBLIC`) holds `required` on `table`.
+pub(crate) fn check_one_table_priv(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  table: &TableMeta,
+  required: u16,
+) -> PgResult<()> {
+  if auth.is_superuser
+    || required == 0
+    || table.owner == auth.role_id
+    || !engine
+      .acl
+      .borrow()
+      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+  {
+    return Ok(());
+  }
+  let mut role_id_li = Vec::with_capacity(4);
+  role_id_li.push(auth.role_id);
+  if let Some(cat) = catalog {
+    for role in &cat.role_li {
+      if role.role_id != auth.role_id
+        && anydb_plan::resolve_role_member(
+          &cat.role_member_li,
+          auth.role_name.as_str(),
+          role.name.as_str(),
+        )
+      {
+        if role.role_id == table.owner {
+          return Ok(());
+        }
+        role_id_li.push(role.role_id);
+      }
+    }
+  }
+  role_id_li.push(PUBLIC_ROLE_ID);
+  let acl = engine.acl.borrow();
+  let mut granted = 0_u16;
+  for role_id in role_id_li {
+    granted |= acl.table_priv_bits(auth.tenant_id, auth.db_id, table.table_id, role_id);
+  }
+  if (granted & required) == required {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied for table {}", table.name.as_str()),
+  ))
 }

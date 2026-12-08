@@ -6,6 +6,7 @@ mod alter_table;
 mod context;
 mod database_role;
 mod db_clone;
+mod default_acl;
 mod dispatch;
 mod drop;
 mod extension;

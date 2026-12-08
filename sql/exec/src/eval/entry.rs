@@ -57,7 +57,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         let mut call_ctx = ExecPluginCallCtx { host };
         return func_def
           .eval_scalar(&eval_arg_li, &mut call_ctx)
-          .map_err(Error::Diag);
+          .map_err(plugin_diag_to_exec_err);
       }
       eval_builtin(host, fname, &eval_arg_li)
     }
@@ -67,9 +67,9 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       ..
     } => {
       let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
-      let host = env.host.ok_or(Error::Invalid(
-        "session context is missing for reg* cast",
-      ))?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for reg* cast"))?;
       eval_reg_oid_cast(val, *to, host)
     }
     ExprNode::And(left, right) => {
@@ -274,9 +274,9 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
       col_offset,
       slot,
       LeafCfg {
-      cached_lit: None,
-      empty_str_is_null: env.policy.empty_str_is_null,
-    },
+        cached_lit: None,
+        empty_str_is_null: env.policy.empty_str_is_null,
+      },
     )?
   {
     return eval_synth_node(

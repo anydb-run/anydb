@@ -364,17 +364,26 @@ pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
 ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
   if let Some(cell) = pl_host_cell {
     let mut host = cell.borrow_mut();
+    host
+      .push_savepoint()
+      .map_err(|err| pl_err_to_plugin(&err))?;
     let mut last_row_li = Vec::new();
     for stmt in util::split_sql_stmt_li(body) {
       let trimmed = stmt.trim();
       if trimmed.is_empty() {
         continue;
       }
-      let outcome = host
-        .execute_sql(trimmed, arg_li)
-        .map_err(|err| plugin_err(static_sqlstate(err.sqlstate()), err.to_string()))?;
-      last_row_li = outcome.row_li;
+      match host.execute_sql(trimmed, arg_li) {
+        Ok(outcome) => last_row_li = outcome.row_li,
+        Err(err) => {
+          let _ = host.rollback_savepoint();
+          return Err(pl_err_to_plugin(&err));
+        }
+      }
     }
+    host
+      .release_savepoint()
+      .map_err(|err| pl_err_to_plugin(&err))?;
     return Ok(last_row_li);
   }
   let mut last_row_li = Vec::new();
@@ -389,8 +398,16 @@ pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
   Ok(last_row_li)
 }
 
+fn pl_err_to_plugin(err: &anydb_plpgsql::Error) -> PluginErr {
+  if matches!(err, anydb_plpgsql::Error::SequenceRefill) {
+    return plugin_err("XXS01", "sequence refill required");
+  }
+  plugin_err(static_sqlstate(err.sqlstate()), err.to_string())
+}
+
 pub(super) fn static_sqlstate(code: &str) -> &'static str {
   match code {
+    "XXA01" => "XXA01",
     "54001" => "54001",
     "42883" => "42883",
     "42601" => "42601",
@@ -398,7 +415,12 @@ pub(super) fn static_sqlstate(code: &str) -> &'static str {
     "22012" => "22012",
     "22000" => "22000",
     "22023" => "22023",
+    "23502" => "23502",
+    "23503" => "23503",
+    "23505" => "23505",
+    "23514" => "23514",
     "42804" => "42804",
+    "55P03" => "55P03",
     "0A000" => "0A000",
     "21000" => "21000",
     "P0001" => "P0001",

@@ -80,6 +80,7 @@ impl EmbedSqlSession {
         && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
         && let Some(fast) = point_fast.as_ref()
       {
+        check_plan_table_priv(&self.engine, &self.auth, Some(catalog.as_ref()), &plan)?;
         let started = Instant::now();
         let exec = execute_point_select_autocommit(
           &self.engine,

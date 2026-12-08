@@ -6,6 +6,7 @@ use super::{
   partition_spec::{parse_part_bound, parse_partition_by, parse_partition_of, strip_partition_by},
   prelude::*,
 };
+use crate::engine::TableAclPayload;
 
 pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> PgResult<()> {
   let DdlCtx {
@@ -217,6 +218,7 @@ pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> P
     })
     .await?;
   }
+  apply_default_table_acl(engine, auth, &meta, budget).await?;
   Ok(())
 }
 
@@ -446,6 +448,45 @@ pub(super) async fn create_partition_child(
       budget,
     })
     .await?;
+  }
+  apply_default_table_acl(engine, auth, &child_meta, budget).await?;
+  Ok(())
+}
+
+async fn apply_default_table_acl(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let grant_li = engine.acl.borrow().matching_default_table_grantee_li(
+    auth.tenant_id,
+    auth.db_id,
+    meta.owner,
+    meta.schema_id,
+  );
+  for (grantee_id, bits) in grant_li {
+    let total = engine.acl.borrow_mut().grant_table_priv(
+      auth.tenant_id,
+      auth.db_id,
+      meta.table_id,
+      grantee_id,
+      bits,
+    );
+    let payload = TableAclPayload {
+      table_id: meta.table_id,
+      role_id: grantee_id,
+      bits: total,
+    };
+    catalog_store::persist_table_acl(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      &payload,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
   }
   Ok(())
 }

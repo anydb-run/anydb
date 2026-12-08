@@ -10,7 +10,7 @@ use anydb_kv::{GetReq, KvClient};
 use anydb_plan::{CatalogView, StmtKind};
 
 use super::{prelude::*, *};
-use crate::sql::diag::store_error_diag;
+use crate::{engine::PRIV_SELECT, sql::diag::store_error_diag};
 
 /// Pre-resolved executor metadata of a single-table primary-key point select.
 ///
@@ -264,6 +264,13 @@ pub(crate) async fn execute_point_select_fast(
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
 ) -> PgResult<Option<Vec<DataRow>>> {
+  super::analyze::check_one_table_priv(
+    ctx.engine,
+    ctx.auth,
+    ctx.catalog,
+    fast.store.meta(),
+    PRIV_SELECT,
+  )?;
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue {
     param_li: param_li.to_vec(),

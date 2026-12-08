@@ -20,7 +20,7 @@ use crate::{
 
 impl ValkeyServer {
   /// Serves `ACL SETUSER|DELUSER|LIST|WHOAMI|CAT`.
-  pub(crate) fn cmd_acl(
+  pub(crate) async fn cmd_acl(
     &self,
     session: &mut ValkeySession,
     arg: SubArg<'_>,
@@ -30,10 +30,12 @@ impl ValkeyServer {
       put_noauth(out)?;
       return Ok(SessionControl::Continue);
     };
+    let tenant_id = identity.tenant_id;
     let tenant_name = identity.tenant_name.as_str();
     if arg.sub.eq_ignore_ascii_case(b"WHOAMI") {
       put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
     } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
+      let _ = self.sync_acl_if_stale(tenant_id, tenant_name).await;
       let record_li = self.auth().user_li(tenant_name);
       put_array_len(out, Some(record_li.len()))?;
       for record in record_li {
@@ -41,6 +43,7 @@ impl ValkeyServer {
         put_bulk(out, Some(line.as_bytes()))?;
       }
     } else if arg.sub.eq_ignore_ascii_case(b"GETUSER") {
+      let _ = self.sync_acl_if_stale(tenant_id, tenant_name).await;
       let Some(name) = arg.arg_li.first() else {
         put_err_msg(out, b"wrong number of arguments")?;
         return Ok(SessionControl::Continue);
@@ -123,6 +126,9 @@ impl ValkeyServer {
       if let Err(err) = self.auth().set_user(tenant_name, name, &clause_li) {
         put_err_msg(out, err.to_string().as_bytes())?;
       } else {
+        self
+          .persist_acl_set_user(tenant_id, tenant_name, name)
+          .await;
         let is_self = session
           .identity
           .as_ref()
@@ -133,11 +139,13 @@ impl ValkeyServer {
         put_ok(out)?;
       }
     } else if arg.sub.eq_ignore_ascii_case(b"DELUSER") {
+      let _ = self.sync_acl_if_stale(tenant_id, tenant_name).await;
       let mut removed = 0_u64;
       for name in arg.arg_li {
         if let Ok(name) = from_utf8(name.as_bytes())
           && self.auth().del_user(tenant_name, name)
         {
+          self.persist_acl_del_user(tenant_id, name).await;
           removed = removed.saturating_add(1);
         }
       }

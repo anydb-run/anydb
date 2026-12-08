@@ -16,7 +16,7 @@ use anydb_expr::{
 };
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{
-  PluginCatalogView, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
+  PluginCatalogView, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
   Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};

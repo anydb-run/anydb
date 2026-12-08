@@ -323,7 +323,7 @@ impl ValkeyServer {
         put_ok(out)?;
         SessionControl::Continue
       }
-      Ok(CoreCmd::Acl(arg)) => self.cmd_acl(session, arg, out)?,
+      Ok(CoreCmd::Acl(arg)) => self.cmd_acl(session, arg, out).await?,
       Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
       Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
@@ -498,17 +498,31 @@ impl ValkeyServer {
     if budget.stmt_deadline.is_none() {
       budget = TimeoutBudget::new(Some(now + AUTH_TIMEOUT), None, None);
     }
-    let Ok(lookup) = self
-      .auth()
-      .resolve_with_host(&req, peer_host.as_deref(), budget, abort)
+    let Ok(mut lookup) = self
+      .resolve_login_synced(&req, peer_host.as_deref(), budget, abort)
       .await
     else {
       put_wrongpass(out)?;
       return Ok(false);
     };
     if !verify_credential(&lookup.credential, spec.password) {
-      put_wrongpass(out)?;
-      return Ok(false);
+      if self
+        .sync_acl_if_stale(
+          lookup.tenant_id(),
+          lookup.auth.identity.tenant_name.as_str(),
+        )
+        .await
+        && let Ok(refreshed) = self
+          .auth()
+          .resolve_with_host(&req, peer_host.as_deref(), budget, abort)
+          .await
+      {
+        lookup = refreshed;
+      }
+      if !verify_credential(&lookup.credential, spec.password) {
+        put_wrongpass(out)?;
+        return Ok(false);
+      }
     }
     if let Some(old) = session.lease.take() {
       let _ = self.auth().release_conn_lease(old).await;

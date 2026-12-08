@@ -47,7 +47,7 @@ pub use scan::{
   GucWrite, Lookup, SequenceRefillFuture, SequenceRefillHook, SysContext, SysPredicate,
   VirtualSysTableScan, billing_scan, count_row,
 };
-pub use sequence::{SequenceRequest, SequenceState};
+pub use sequence::{SequenceRequest, SequenceState, SetvalRequest};
 pub use source::{
   ActivityMeta, AvailableExtensionMeta, BackendSignal, BackendSignalKind, ExtensionMeta,
   MetaSource, PhysicalClamp, PublicationMeta, PublicationTableMeta, ReplicationMeta,

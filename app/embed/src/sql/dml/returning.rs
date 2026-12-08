@@ -77,7 +77,7 @@ pub(super) fn returning_row(req: ReturningReq<'_>) -> PgResult<DataRow> {
 }
 
 /// Appends the implicit system columns of one returned row.
-pub(super) fn append_sys_col(
+pub(crate) fn append_sys_col(
   row: &mut Vec<OwnedDatum>,
   sys_col_li: &[SystemColumn],
   table_oid: u32,

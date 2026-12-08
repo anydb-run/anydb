@@ -21,6 +21,7 @@ mod command_store;
 mod command_zset;
 mod error;
 mod key_meta;
+mod meta_store;
 mod module;
 mod pubsub;
 mod pubsub_command;
@@ -35,6 +36,9 @@ mod wire;
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
 pub use acl_category::CommandCategory;
 pub use auth::{AclUserRecord, ValkeyAclUser, ValkeyAuth, constant_time_eq, sha256};
+pub use backend::ActiveSessionTable;
+#[cfg(feature = "mock")]
+pub use backend::SharedMockValkey;
 pub use command::SessionControl;
 pub use error::{Error, Result};
 pub use module::{LISTEN_PORT, ValkeyCore, ValkeyModule};

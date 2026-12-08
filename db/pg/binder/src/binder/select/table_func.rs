@@ -1,12 +1,12 @@
 //! Set-returning functions in `FROM`.
 
 use anydb_base::SqlType;
-use anydb_expr::CastContext;
+use anydb_expr::{CastContext, ExprNode};
 use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
-  ir::{PlanNode, TableFunc, TableFuncNode},
+  ir::{ExprTy, PlanNode, ProjectItem, TableFunc, TableFuncNode},
 };
 use hipstr::LocalHipStr;
 
@@ -77,10 +77,12 @@ impl<C: CatalogView> Binder<'_, C> {
         .iter()
         .map(|arg| self.ty_of(*arg).sql_type)
         .collect();
-      let def = self
+      let Some(def) = self
         .resolve_plugin_func(schema_opt.as_deref(), &name, &arg_ty_li)
         .filter(|d| d.returns_set())
-        .ok_or(Error::Unsupported("set-returning function"))?;
+      else {
+        return self.bind_scalar_from(arena, expr, &name, ordinality);
+      };
       let fixed = def.arg_ty_li.len();
       if arg_id_li.len() < fixed || (!def.variadic && arg_id_li.len() > fixed) {
         return Err(Error::UndefinedFunction {
@@ -272,6 +274,75 @@ impl<C: CatalogView> Binder<'_, C> {
       relation_li: vec![RelationBinding {
         alias: String::from(name.as_str()),
         table_name: Some(String::from(name.as_str())),
+        col_start: 0,
+        col_len,
+        table_id: None,
+      }],
+      lateral: false,
+      uses_outer: false,
+    })
+  }
+
+  fn bind_scalar_from(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    name: &str,
+    ordinality: bool,
+  ) -> Result<FromOut> {
+    let scalar_expr = self.bind_expr(arena, expr)?;
+    let ty = self.ty_of(scalar_expr);
+    let col_name_id = self.make_name(name)?;
+    let single = self.make_node(PlanNode::SingleRow)?;
+    let item_start = self.plan.mark_project_item();
+    self.plan.push_project_item(ProjectItem {
+      expr: scalar_expr,
+      name_id: col_name_id,
+    })?;
+    let mut col_li = vec![BoundColumn {
+      name: LocalHipStr::from(name),
+      sql_type: ty.sql_type,
+      typmod: self.expr_typmod(scalar_expr),
+      nullable: ty.nullable,
+      slot: 0,
+      hidden: false,
+      system: false,
+    }];
+    if ordinality {
+      let ord_expr = self.make_expr(
+        ExprNode::Int8(1),
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: false,
+        },
+      )?;
+      let ord_name = self.make_name("ordinality")?;
+      self.plan.push_project_item(ProjectItem {
+        expr: ord_expr,
+        name_id: ord_name,
+      })?;
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("ordinality"),
+        sql_type: SqlType::Int8,
+        typmod: -1,
+        nullable: false,
+        slot: 1,
+        hidden: false,
+        system: false,
+      });
+    }
+    let item_li = self.plan.project_range_tail(item_start)?;
+    let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
+    let plan = self.make_node(PlanNode::Project {
+      input: single,
+      item_li,
+    })?;
+    Ok(FromOut {
+      plan,
+      col_li,
+      relation_li: vec![RelationBinding {
+        alias: String::from(name),
+        table_name: Some(String::from(name)),
         col_start: 0,
         col_len,
         table_id: None,

@@ -80,6 +80,10 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   } = ctx;
   let core = current_net_core();
   let mut handle_li = Vec::new();
+  let hook_registry = registry.clone();
+  engine.set_local_abort_hook(Rc::new(move |pid| {
+    hook_registry.abort(pid);
+  }));
   // Plain TCP, TLS TCP and the Unix socket share one worker core and one
   // engine, so they also share the caller-provided cancel registry: a session
   // accepted on one listener has to be wakeable by whichever sibling listener

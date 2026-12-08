@@ -38,6 +38,7 @@ use crate::{
   backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend, await_either_abort},
   command::SessionControl,
   error::{Error, Result},
+  meta_store::AclEpochMap,
   pubsub_hub::{PubSubHub, PubSubInbox},
   repl_command::ReplPlane,
   session::{OVERLAY_MAX_BYTE, ValkeySession},
@@ -169,11 +170,13 @@ pub struct ValkeyServer {
   /// Per-tenant inbound replication links.
   pub(crate) repl: RefCell<ReplPlane>,
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
-  active: ActiveSessionTable,
+  pub(crate) active: Rc<ActiveSessionTable>,
   /// Optional key-value backend serving store commands and Lua `redis.call`.
   pub(crate) backend: Option<ValkeyBackend>,
   /// Per-tenant Lua function registries and script caches.
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  /// Per-tenant cached ACL metadata epoch for cross-node sync.
+  pub(crate) acl_epoch: AclEpochMap,
   /// Cluster node identifier stamped into usage slices.
   node_id: u64,
   /// Next wire connection identifier.
@@ -215,21 +218,25 @@ impl ValkeyServer {
   /// Builds a server sharing an auth plane and starting dialect.
   #[must_use]
   pub fn from_shared_version(auth: Rc<ValkeyAuth>, version: RespVersion) -> Self {
+    let default_tenant = auth
+      .default_tenant()
+      .map(|name| LocalHipStr::from(name.to_owned()));
     Self {
       version,
       auth,
       guard: Rc::new(RefCell::new(HashMap::new())),
       cancel: Rc::new(RefCell::new(HashMap::new())),
       tls: None,
-      default_tenant: None,
+      default_tenant,
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
       mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
-      active: ActiveSessionTable::new(),
+      active: Rc::new(ActiveSessionTable::new()),
       backend: None,
       lua: Rc::new(RefCell::new(HashMap::new())),
+      acl_epoch: AclEpochMap::default(),
       node_id: 0,
       conn_id: Cell::new(0),
     }
@@ -395,8 +402,7 @@ impl ValkeyServer {
       .map(|addr| addr.ip().to_canonical().to_string());
     let budget = TimeoutBudget::new(Some(Instant::now() + STARTUP_TIMEOUT), None, None);
     let Ok(lookup) = self
-      .auth
-      .resolve_with_host(&req, peer_host.as_deref(), budget, abort)
+      .resolve_login_synced(&req, peer_host.as_deref(), budget, abort)
       .await
     else {
       // The deployment default user is not usable for this peer, so the

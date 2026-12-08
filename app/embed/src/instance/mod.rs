@@ -58,6 +58,8 @@ pub(crate) const GC_ADVANCE_TTL_MS: i64 = 60_000;
 pub(crate) const GC_LEASE_RENEW_INTERVAL_MS: u64 = 20_000;
 /// Database created for an embedded instance.
 pub const DEFAULT_DATABASE: &str = "anydb";
+/// PostgreSQL maintenance database expected by upstream clients and admin tools.
+pub const DEFAULT_PG_DATABASE: &str = "postgres";
 /// Compatibility database expected by upstream PostgreSQL fuzz drivers.
 pub const DEFAULT_TEST_DATABASE: &str = "test";
 /// Login role created for an embedded instance.
@@ -238,9 +240,11 @@ impl AnyDbInstance {
         cfg.default_tenant_timeout,
       )
       .await?;
-    // The upstream SQLancer Postgres provider always enters through `/test`
-    // before creating its per-run `databaseN`, so the seeded instance keeps
-    // that compatibility database ready.
+    // Standard PostgreSQL tools and upstream fuzzers expect `/postgres` and
+    // `/test` alongside the default tenant database.
+    engine
+      .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
+      .await?;
     engine
       .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
       .await?;
@@ -509,9 +513,9 @@ impl AnyDbInstance {
           invalidation_li.clear();
           cdc::push_change_invalidation_li(change, &mut invalidation_li);
           for &key in &invalidation_li {
-            let _ = self
+            self
               .engine
-              .apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
+              .apply_cdc_invalidation(key, change.value.as_deref(), change.commit_ts);
             sent = sent.saturating_add(self.publish_key(key, change.commit_ts));
           }
         }

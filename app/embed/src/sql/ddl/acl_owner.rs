@@ -1,13 +1,18 @@
 //! `GRANT` / `REVOKE`, `OWNER TO`, `REASSIGN OWNED`, and `DROP OWNED` DDL handlers.
 
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, TableId};
 use anydb_parser::{GrantObject, GrantStmt};
 use anydb_tenant::RoleMember;
 
 use super::{
-  database_role::require_tenant_admin, db_clone::resolve_role_by_name, parse_util::node_name,
-  prelude::*, storage::drop_one_table_in,
+  database_role::require_tenant_admin,
+  db_clone::resolve_role_by_name,
+  default_acl::{mark_db_acl_strict, parse_table_priv_bits},
+  parse_util::node_name,
+  prelude::*,
+  storage::drop_one_table_in,
 };
+use crate::engine::{PUBLIC_ROLE_ID, TableAclPayload};
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
@@ -16,6 +21,7 @@ pub(super) async fn exec_grant_stmt(
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   grant: &GrantStmt,
+  sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<&'static str> {
   let tag = if grant.revoke { "REVOKE" } else { "GRANT" };
@@ -79,7 +85,7 @@ pub(super) async fn exec_grant_stmt(
     return Ok(tag);
   }
 
-  if grant.object == Some(GrantObject::Database) && !grant.revoke {
+  if grant.object == Some(GrantObject::Database) {
     let obj_li = collect_name_li(arena, grant.object_li);
     if let Some(db_name) = obj_li.last() {
       let db_id = engine
@@ -92,30 +98,127 @@ pub(super) async fn exec_grant_stmt(
             format!("database \"{db_name}\" does not exist"),
           )
         })?;
-      for grantee in &role_li {
-        if grantee.eq_ignore_ascii_case("public") {
-          continue;
-        }
-        let mut role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
-        if role.scope != RoleScope::ClusterSuperuser && role.allowed_db_id != Some(db_id) {
-          role.allowed_db_id = Some(db_id);
-          engine
-            .alter_role_budget(&role, budget)
-            .await
-            .map_err(store_diag)?;
+      mark_db_acl_strict(engine, auth.tenant_id, db_id, budget).await?;
+      if !grant.revoke {
+        for grantee in &role_li {
+          if grantee.eq_ignore_ascii_case("public") {
+            continue;
+          }
+          let mut role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+          if role.scope != RoleScope::ClusterSuperuser && role.allowed_db_id != Some(db_id) {
+            role.allowed_db_id = Some(db_id);
+            engine
+              .alter_role_budget(&role, budget)
+              .await
+              .map_err(store_diag)?;
+          }
         }
       }
     }
     return Ok(tag);
   }
 
+  mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
+  let mut grantee_id_li = Vec::with_capacity(role_li.len());
   for grantee in &role_li {
     if grantee.eq_ignore_ascii_case("public") {
-      continue;
+      grantee_id_li.push(PUBLIC_ROLE_ID);
+    } else {
+      let role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+      grantee_id_li.push(role.role_id);
     }
-    let _ = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
   }
+
+  let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
+  let priv_li = collect_name_li(arena, grant.privilege_li);
+  let priv_bits = parse_table_priv_bits(&priv_li);
+  let target_table_li = resolve_grant_target_tables(engine, auth, arena, grant, &raw_stmt);
+  if !target_table_li.is_empty() && priv_bits != 0 {
+    for table_id in target_table_li {
+      for &grantee_id in &grantee_id_li {
+        let next_bits = if grant.revoke {
+          engine.acl.borrow_mut().revoke_table_priv(
+            auth.tenant_id,
+            auth.db_id,
+            table_id,
+            grantee_id,
+            priv_bits,
+          )
+        } else {
+          engine.acl.borrow_mut().grant_table_priv(
+            auth.tenant_id,
+            auth.db_id,
+            table_id,
+            grantee_id,
+            priv_bits,
+          )
+        };
+        let payload = TableAclPayload {
+          table_id,
+          role_id: grantee_id,
+          bits: next_bits,
+        };
+        catalog_store::persist_table_acl(
+          &engine.catalog,
+          auth.tenant_id,
+          auth.db_id,
+          &payload,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      }
+    }
+  }
+  engine.bump_catalog_epoch();
   Ok(tag)
+}
+
+fn resolve_grant_target_tables(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  arena: &AstArena<'_>,
+  grant: &GrantStmt,
+  raw_lower: &str,
+) -> Vec<TableId> {
+  let obj_li = collect_name_li(arena, grant.object_li);
+  let dir = engine.dir.borrow();
+  if matches!(grant.object, Some(GrantObject::Generic))
+    && raw_lower.contains("all tables in schema")
+  {
+    let mut table_id_li = Vec::new();
+    for schema_name in &obj_li {
+      if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, schema_name) {
+        for (_, embed) in dir.table_li(auth.tenant_id, auth.db_id) {
+          if embed.meta.schema_id == schema.schema_id {
+            table_id_li.push(embed.meta.table_id);
+          }
+        }
+      }
+    }
+    return table_id_li;
+  }
+  if matches!(grant.object, Some(GrantObject::Table))
+    || (matches!(grant.object, Some(GrantObject::Generic)) && !raw_lower.contains(" in schema "))
+  {
+    if obj_li.len() == 2
+      && let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, &obj_li[0])
+      && let Some(embed) = dir.table_in(auth.tenant_id, auth.db_id, schema.schema_id, &obj_li[1])
+    {
+      return vec![embed.meta.table_id];
+    }
+    let mut table_id_li = Vec::new();
+    for tname in &obj_li {
+      if let Some(embed) = dir
+        .table_in(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, tname)
+        .or_else(|| dir.table(auth.tenant_id, auth.db_id, tname))
+      {
+        table_id_li.push(embed.meta.table_id);
+      }
+    }
+    return table_id_li;
+  }
+  Vec::new()
 }
 
 /// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
@@ -460,7 +563,7 @@ pub(super) fn first_ident_token(raw: &str) -> String {
   trimmed[..end].to_ascii_lowercase()
 }
 
-fn find_kw_pos(upper: &str, pattern: &str) -> Option<usize> {
+pub(super) fn find_kw_pos(upper: &str, pattern: &str) -> Option<usize> {
   let bytes = upper.as_bytes();
   let pat = pattern.as_bytes();
   if bytes.len() < pat.len() {

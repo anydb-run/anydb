@@ -1,0 +1,333 @@
+//! Stateless multi-peer Valkey HA compatibility suite over shared cluster storage.
+
+#![cfg(feature = "mock")]
+
+use core::time::Duration;
+use std::{
+  io,
+  net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
+};
+
+use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
+use anydb_valkey_server::{
+  ActiveSessionTable, SharedMockValkey, ValkeyAuth, ValkeyServer, core_cfg,
+};
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  net::current_net_core,
+  spawn_local,
+  tcp::TcpStream,
+};
+
+const LUA_PING_LIB: &[u8] = b"#!lua name=peerha\nredis.register_function('kv_bump', function(keys, args)\n  return redis.call('INCRBY', keys[1], tonumber(args[1]))\nend)\n";
+const LUA_ECHO_LIB: &[u8] = b"#!lua name=peerecho\nredis.register_function('echo_val', function(keys, args)\n  return args[1]\nend)\n";
+
+fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
+  let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
+  for arg in arg_li {
+    out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+    out.extend_from_slice(arg);
+    out.extend_from_slice(b"\r\n");
+  }
+  out
+}
+
+fn decode_one(raw: &[u8]) -> RespFrame<'_> {
+  let mut decoder = RespDecoder::new(raw);
+  decoder
+    .next_frame()
+    .expect("valid resp frame")
+    .expect("complete resp frame")
+}
+
+async fn recv_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+  loop {
+    let (decoded, pos) = {
+      let mut decoder = RespDecoder::new(buf);
+      let decoded = decoder.next_frame();
+      (decoded, decoder.position())
+    };
+    match decoded {
+      Ok(Some(_)) => {
+        let out = buf[..pos].to_vec();
+        buf.drain(..pos);
+        return Ok(out);
+      }
+      Ok(None) | Err(RespError::Incomplete) => {}
+      Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
+    }
+    let (res, chunk) = stream.read(vec![0_u8; 4096]).await;
+    let cnt = res?;
+    if cnt == 0 {
+      return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    buf.extend_from_slice(&chunk[..cnt]);
+  }
+}
+
+async fn call_tcp(
+  stream: &mut TcpStream,
+  read_buf: &mut Vec<u8>,
+  arg_li: &[&[u8]],
+) -> io::Result<Vec<u8>> {
+  let payload = encode_command(arg_li);
+  stream.write_all(payload).await.0?;
+  stream.flush().await?;
+  recv_frame(stream, read_buf).await
+}
+
+fn spawn_peer_node(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shutdown) {
+  let core = current_net_core();
+  let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
+    .expect("bind loopback");
+  let addr = listener.tcp_addr().expect("tcp addr");
+  let stop = Shutdown::new();
+
+  // Each peer owns an independent auth plane, session table, and Lua registry;
+  // only the backing storage cluster (`shared`) is shared across nodes.
+  let auth = ValkeyAuth::local_default(16, "default", None).expect("local auth");
+  let active = ActiveSessionTable::new();
+  let server = ValkeyServer::from_shared(Rc::new(auth))
+    .with_shared_active_table(Rc::new(active))
+    .with_node_id(node_id)
+    .with_shared_mock(shared, "valkey");
+
+  let hook = server.hook();
+  let mut cfg = core_cfg();
+  cfg.idle_park_delay = Duration::from_secs(5);
+  let mut core_srv =
+    CoreServer::with_hook(listener, server, hook, cfg, stop.clone()).expect("core server");
+  spawn_local(async move {
+    let _ = core_srv.run().await;
+  });
+  (addr, stop)
+}
+
+#[hio::test]
+async fn stateless_peer_ha_kv_lua_acl_failover() {
+  let shared = SharedMockValkey::new();
+  let (addr_a, stop_a) = spawn_peer_node(&shared, 1);
+  let (addr_b, stop_b) = spawn_peer_node(&shared, 2);
+
+  let mut node_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial node_a");
+  let mut buf_a = Vec::new();
+  let mut node_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial node_b");
+  let mut buf_b = Vec::new();
+
+  // 1. Cross-node KV persistence including large sparse DB id (`unlimited_db` style).
+  assert_eq!(
+    call_tcp(&mut node_a, &mut buf_a, &[b"SELECT", b"1000000"])
+      .await
+      .expect("select a"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut node_a, &mut buf_a, &[b"SET", b"k:ha", b"40"])
+      .await
+      .expect("set a"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut node_b, &mut buf_b, &[b"SELECT", b"1000000"])
+      .await
+      .expect("select b"),
+    b"+OK\r\n"
+  );
+  let got = call_tcp(&mut node_b, &mut buf_b, &[b"GET", b"k:ha"])
+    .await
+    .expect("get b");
+  assert_eq!(decode_one(&got), RespFrame::Bulk(Some(b"40")));
+
+  // 2. Cross-node FUNCTION LOAD -> FCALL -> DELETE -> FLUSH.
+  let loaded = call_tcp(
+    &mut node_a,
+    &mut buf_a,
+    &[b"FUNCTION", b"LOAD", b"REPLACE", LUA_PING_LIB],
+  )
+  .await
+  .expect("function load a");
+  assert_eq!(decode_one(&loaded), RespFrame::Bulk(Some(b"peerha")));
+
+  let bumped = call_tcp(
+    &mut node_b,
+    &mut buf_b,
+    &[b"FCALL", b"kv_bump", b"1", b"k:ha", b"2"],
+  )
+  .await
+  .expect("fcall b");
+  assert_eq!(decode_one(&bumped), RespFrame::Integer(42));
+
+  assert_eq!(
+    call_tcp(
+      &mut node_b,
+      &mut buf_b,
+      &[b"FUNCTION", b"DELETE", b"peerha"]
+    )
+    .await
+    .expect("function delete b"),
+    b"+OK\r\n"
+  );
+  let deleted_err = call_tcp(
+    &mut node_a,
+    &mut buf_a,
+    &[b"FCALL", b"kv_bump", b"1", b"k:ha", b"1"],
+  )
+  .await
+  .expect("fcall after delete a");
+  assert!(
+    String::from_utf8_lossy(&deleted_err).starts_with("-ERR"),
+    "expected error after cross-node delete, got: {:?}",
+    String::from_utf8_lossy(&deleted_err)
+  );
+
+  let loaded_echo = call_tcp(
+    &mut node_b,
+    &mut buf_b,
+    &[b"FUNCTION", b"LOAD", LUA_ECHO_LIB],
+  )
+  .await
+  .expect("function load b");
+  assert_eq!(decode_one(&loaded_echo), RespFrame::Bulk(Some(b"peerecho")));
+  assert_eq!(
+    call_tcp(&mut node_a, &mut buf_a, &[b"FUNCTION", b"FLUSH"])
+      .await
+      .expect("function flush a"),
+    b"+OK\r\n"
+  );
+  let flushed_err = call_tcp(
+    &mut node_b,
+    &mut buf_b,
+    &[b"FCALL", b"echo_val", b"0", b"hi"],
+  )
+  .await
+  .expect("fcall after flush b");
+  assert!(String::from_utf8_lossy(&flushed_err).starts_with("-ERR"));
+
+  // 3. Cross-node ACL SETUSER -> AUTH -> DELUSER.
+  assert_eq!(
+    call_tcp(
+      &mut node_a,
+      &mut buf_a,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"site$77",
+        b"reset",
+        b"on",
+        b">secret77",
+        b"allkeys",
+        b"db=1000000",
+        b"+@all",
+      ],
+    )
+    .await
+    .expect("acl setuser a"),
+    b"+OK\r\n"
+  );
+  let mut user_b = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial user b");
+  let mut user_b_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut user_b,
+      &mut user_b_buf,
+      &[b"AUTH", b"site$77", b"secret77"]
+    )
+    .await
+    .expect("auth b"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut user_b, &mut user_b_buf, &[b"SELECT", b"1000000"])
+      .await
+      .expect("user b select"),
+    b"+OK\r\n"
+  );
+  let user_get = call_tcp(&mut user_b, &mut user_b_buf, &[b"GET", b"k:ha"])
+    .await
+    .expect("user b get");
+  assert_eq!(decode_one(&user_get), RespFrame::Bulk(Some(b"42")));
+
+  let del_out = call_tcp(&mut node_b, &mut buf_b, &[b"ACL", b"DELUSER", b"site$77"])
+    .await
+    .expect("acl deluser b");
+  assert_eq!(decode_one(&del_out), RespFrame::Integer(1));
+  let mut user_a = TcpStream::connect(current_net_core(), addr_a)
+    .await
+    .expect("dial user a");
+  let mut user_a_buf = Vec::new();
+  let auth_rej = call_tcp(
+    &mut user_a,
+    &mut user_a_buf,
+    &[b"AUTH", b"site$77", b"secret77"],
+  )
+  .await
+  .expect("auth rejected a");
+  assert!(String::from_utf8_lossy(&auth_rej).starts_with("-WRONGPASS"));
+
+  // 4. Reload LUA_PING_LIB before node_a shutdown and verify node_b continues uninterrupted.
+  let reloaded = call_tcp(
+    &mut node_a,
+    &mut buf_a,
+    &[b"FUNCTION", b"LOAD", b"REPLACE", LUA_PING_LIB],
+  )
+  .await
+  .expect("function reload a");
+  assert_eq!(decode_one(&reloaded), RespFrame::Bulk(Some(b"peerha")));
+  assert_eq!(
+    call_tcp(
+      &mut node_a,
+      &mut buf_a,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"site$88",
+        b"reset",
+        b"on",
+        b">secret88",
+        b"allkeys",
+        b"db=1000000",
+        b"+@all",
+      ],
+    )
+    .await
+    .expect("acl setuser 88"),
+    b"+OK\r\n"
+  );
+
+  stop_a.trigger();
+  drop(node_a);
+
+  let after_failover = call_tcp(
+    &mut node_b,
+    &mut buf_b,
+    &[b"FCALL", b"kv_bump", b"1", b"k:ha", b"8"],
+  )
+  .await
+  .expect("fcall failover b");
+  assert_eq!(decode_one(&after_failover), RespFrame::Integer(50));
+
+  let mut failover_user = TcpStream::connect(current_net_core(), addr_b)
+    .await
+    .expect("dial failover user");
+  let mut failover_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut failover_user,
+      &mut failover_buf,
+      &[b"AUTH", b"site$88", b"secret88"],
+    )
+    .await
+    .expect("auth failover b"),
+    b"+OK\r\n"
+  );
+
+  stop_b.trigger();
+}

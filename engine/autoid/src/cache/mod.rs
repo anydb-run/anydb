@@ -428,6 +428,23 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
+  /// Drops one resident window only if `watermark` sits below its owned ceiling.
+  ///
+  /// A monotonic batch reservation at or above `slot.end` leaves this node's
+  /// disjoint `[batch_start, end]` window valid, whereas a downward `force_rebase`
+  /// (`setval` / `RESTART IDENTITY`) invalidates it immediately.
+  pub fn invalidate_if_watermark_below(&self, key: AutoIdKey, watermark: i64) -> bool {
+    let mut state = self.state.borrow_mut();
+    if let Some(slot) = state.slot_of(key)
+      && slot.has_batch
+      && watermark >= slot.end
+    {
+      return false;
+    }
+    state.fence_in_flight(key);
+    state.evict_key(key)
+  }
+
   /// Drops every resident window of one tenant and returns the drop count.
   pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
     let mut state = self.state.borrow_mut();

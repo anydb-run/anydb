@@ -10,12 +10,13 @@
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, TenantId, TimeoutBudget,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
+  TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_tenant::{
-  AclRecord, AuthLookup, ConnLeaseStore, LocalLeaseStore, NoopLoader, TenantLoader, TenantPlane,
-  TenantSnapshot,
+  AclRecord, AuthLookup, ConnLeaseStore, EnabledEngineSet, EngineAllocation, LocalLeaseStore,
+  NoopLoader, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -153,9 +154,75 @@ impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
     let plane = TenantPlane::local(cap).map_err(BaseError::from)?;
     Ok(Self::new(plane))
   }
+
+  /// Creates a plane seeded with `tenant` and a `default` Valkey role.
+  ///
+  /// When `password` is `None` or empty, the `default` user accepts connections
+  /// without explicit authentication (`nopass`).
+  ///
+  /// # Errors
+  ///
+  /// Returns the tenant cache construction failure.
+  pub fn local_default(
+    cap: usize,
+    tenant: &str,
+    password: Option<&str>,
+  ) -> CoreResult<Self, Error> {
+    let auth = Self::local(cap)?.with_default_tenant(tenant.to_owned());
+    let tenant_id = TenantId::new(1);
+    let mut enabled = EnabledEngineSet::NONE;
+    enabled.insert(EngineKind::Valkey);
+    let cred = match password {
+      Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
+      _ => AuthCredential::None,
+    };
+    let snapshot = TenantSnapshot {
+      meta: TenantMeta {
+        tenant_id,
+        name: LocalHipStr::from(tenant.to_owned()),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        require_tls: false,
+        enabled_engine_set: enabled,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+      role_li: vec![TenantRole {
+        tenant_id,
+        engine: EngineKind::Valkey,
+        role_id: RoleId::new(1),
+        pg_oid: 10,
+        name: LocalHipStr::from("default"),
+        scope: RoleScope::TenantAdmin,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        can_replicate: false,
+        credential: cred,
+        bypass_rls: false,
+        can_login: true,
+        timeout_ceiling: TimeoutCeiling::default(),
+        conn_limit: -1,
+        valid_until_us: None,
+      }],
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    };
+    auth.install_snapshot(snapshot);
+    Ok(auth)
+  }
 }
 
 impl<L, S> ValkeyAuth<L, S> {
+  /// Replaces the runtime ACL user overrides for `tenant_name` with `record_li`.
+  pub(crate) fn replace_tenant_users(&self, tenant_name: &str, record_li: Vec<AclUserRecord>) {
+    let mut map = self.user_map.borrow_mut();
+    map.retain(|(tenant, _), _| tenant.as_str() != tenant_name);
+    for record in record_li {
+      let key = (record.tenant_name.clone(), record.name.clone());
+      map.insert(key, record);
+    }
+  }
   /// Binds the resolver to one per-core tenant plane.
   #[must_use]
   pub fn new(plane: TenantPlane<L, S>) -> Self {

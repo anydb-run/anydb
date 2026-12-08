@@ -134,7 +134,7 @@ impl ValkeyServer {
     abort: &AbortToken,
   ) -> Option<ScriptReply> {
     if name.eq_ignore_ascii_case(b"FUNCTION") {
-      return Some(self.cmd_function(session, arg_li, abort));
+      return Some(self.cmd_function(session, arg_li, abort).await);
     }
     if name.eq_ignore_ascii_case(b"FCALL") || name.eq_ignore_ascii_case(b"FCALL_RO") {
       let read_only = name.eq_ignore_ascii_case(b"FCALL_RO");
@@ -172,7 +172,7 @@ impl ValkeyServer {
     f(registry, script_store)
   }
 
-  fn cmd_function(
+  async fn cmd_function(
     &self,
     session: &ValkeySession,
     arg_li: &[Vec<u8>],
@@ -183,6 +183,7 @@ impl ValkeyServer {
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
+    let _ = self.sync_functions_if_stale(tenant_id, abort).await;
     if sub.eq_ignore_ascii_case(b"LOAD") {
       let (replace, code) = match rest {
         [code] => (false, code.as_slice()),
@@ -192,21 +193,29 @@ impl ValkeyServer {
       let budget = session.statement_budget(Instant::now());
       let mut vm = LuaVm::new();
       vm.set_timeout(budget);
-      return self.with_tenant_lua_mut(tenant_id, |registry, _| {
-        match vm.function_load_opt(registry, code, replace, abort) {
-          Ok(lib_name) => ScriptReply::Bulk(lib_name),
-          Err(err) => lua_err_reply(&err),
-        }
+      let loaded = self.with_tenant_lua_mut(tenant_id, |registry, _| {
+        vm.function_load_opt(registry, code, replace, abort)
       });
+      return match loaded {
+        Ok(lib_name) => {
+          self.persist_function_load(tenant_id, &lib_name, code).await;
+          ScriptReply::Bulk(lib_name)
+        }
+        Err(err) => lua_err_reply(&err),
+      };
     }
     if sub.eq_ignore_ascii_case(b"DELETE") {
       let [lib_name] = rest else {
         return arity_err(b"FUNCTION");
       };
-      return self.with_tenant_lua_mut(tenant_id, |registry, _| match registry.delete(lib_name) {
-        Ok(()) => ScriptReply::status(b"OK"),
+      let res = self.with_tenant_lua_mut(tenant_id, |registry, _| registry.delete(lib_name));
+      return match res {
+        Ok(()) => {
+          self.persist_function_delete(tenant_id, lib_name).await;
+          ScriptReply::status(b"OK")
+        }
         Err(err) => lua_err_reply(&err),
-      });
+      };
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
       if rest.len() > 1 {
@@ -219,6 +228,7 @@ impl ValkeyServer {
         return syntax_err();
       }
       self.with_tenant_lua_mut(tenant_id, |registry, _| registry.flush());
+      self.persist_function_flush(tenant_id).await;
       return ScriptReply::status(b"OK");
     }
     if sub.eq_ignore_ascii_case(b"LIST") {
@@ -245,13 +255,15 @@ impl ValkeyServer {
       return arity_err(cmd_name);
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
-    let Some((key_li, arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
+    let Some((key_li, call_arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
-    let registry = self.registry_rc(session.tenant_id());
+    let tenant_id = session.tenant_id();
+    let _ = self.sync_functions_if_stale(tenant_id, abort).await;
+    let registry = self.registry_rc(tenant_id);
     let host = ServerLuaHost {
       server: self,
-      tenant_id: session.tenant_id(),
+      tenant_id,
       db_id: session.db_id,
       policy: &session.policy,
       version: session.version,
@@ -266,7 +278,7 @@ impl ValkeyServer {
       fn_name,
       FcallArgs {
         key_li,
-        arg_li,
+        arg_li: call_arg_li,
         read_only,
       },
       abort,
@@ -439,6 +451,7 @@ fn lua_err_reply(err: &LuaError) -> ScriptReply {
       }
     }
     LuaError::NoScript => ScriptReply::error(b"NOSCRIPT No matching script. Please use EVAL."),
+    LuaError::Runtime("function not found") => ScriptReply::error(b"ERR Function not found"),
     other => ScriptReply::Error(format!("ERR {other}").into_bytes()),
   }
 }

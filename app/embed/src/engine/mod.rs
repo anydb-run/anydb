@@ -1,5 +1,6 @@
 //! Per-core engine wiring: catalog, auto-increment cache and executor state.
 
+mod acl;
 mod catalog_view;
 mod directory;
 mod id;
@@ -11,13 +12,21 @@ mod table;
 mod tenant;
 mod util;
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  mem::take,
+};
 use std::{
   collections::BTreeMap,
   rc::{Rc, Weak},
   time::{Duration, Instant},
 };
 
+pub(crate) use acl::{
+  DefaultAclKey, DefaultAclPayload, LoadedAclState, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT,
+  PRIV_REFERENCES, PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID,
+  PgAclState, RoleDefaultPayload, TableAclPayload,
+};
 use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
 };
@@ -54,7 +63,8 @@ use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_sysview::{
   AdvisoryRemote, BackendSignal, Error as AnydbSysviewError, PublicationMeta, PublicationTableMeta,
-  ReplicationSlotMeta, SequenceRefillHook, SequenceState, SubscriptionMeta, TriggerMeta,
+  ReplicationSlotMeta, SequenceRefillHook, SequenceState, SetvalRequest, SubscriptionMeta,
+  TriggerMeta,
 };
 use anydb_tenant::{
   EnabledEngineSet, EngineAllocation, RoleMember, TenantInvalidation, TenantMeta, TenantRole,
@@ -165,6 +175,34 @@ type TableIdKey = (TenantId, DatabaseId, TableId);
 /// Schema plus unqualified name of one table.
 type TableName = (SchemaId, LocalHipStr<'static>);
 
+/// Persisted specification signature of a sequence used to detect remote
+/// `ALTER SEQUENCE` / `setval` changes across `reload_catalog` without
+/// invalidating unchanged cached `AutoIdCache` windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SequenceSpecSig {
+  pub pg_oid: u32,
+  pub start: i64,
+  pub current_val: i64,
+  pub increment_by: i64,
+  pub min_value: i64,
+  pub max_value: i64,
+  pub called: bool,
+}
+
+impl SequenceSpecSig {
+  pub(crate) fn from_entry(entry: &SequenceEntry) -> Self {
+    Self {
+      pg_oid: entry.meta.pg_oid,
+      start: entry.meta.start,
+      current_val: entry.current_val,
+      increment_by: entry.increment_by,
+      min_value: entry.min_value,
+      max_value: entry.max_value,
+      called: entry.called,
+    }
+  }
+}
+
 /// Name index that maps the login namespace onto numeric identifiers.
 ///
 /// The catalog keys tenants and databases by id, while a login names them. The
@@ -182,6 +220,7 @@ pub struct CatalogDirectory {
   table_id_index: HashMap<TableIdKey, TableName>,
   view_map: HashMap<SchemaObjectKey, ViewEntry>,
   sequence_map: HashMap<SchemaObjectKey, SequenceEntry>,
+  persisted_seq_map: HashMap<SchemaObjectKey, SequenceSpecSig>,
   enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
   publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
   subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
@@ -304,19 +343,22 @@ impl Drop for SequenceEvalGuard {
 #[derive(Clone)]
 pub(crate) struct SequenceRuntime {
   auto_id: Rc<AutoIdCache>,
+  catalog: Rc<Catalog<KvBackend>>,
   dir: Rc<RefCell<CatalogDirectory>>,
   sequence: Rc<RefCell<SequenceState>>,
 }
 
 impl SequenceRuntime {
-  /// Builds a runtime over the three sequence handles of one engine core.
+  /// Builds a runtime over the sequence and catalog handles of one engine core.
   fn new(
     auto_id: Rc<AutoIdCache>,
+    catalog: Rc<Catalog<KvBackend>>,
     dir: Rc<RefCell<CatalogDirectory>>,
     sequence: Rc<RefCell<SequenceState>>,
   ) -> Self {
     Self {
       auto_id,
+      catalog,
       dir,
       sequence,
     }
@@ -408,8 +450,59 @@ impl SequenceRuntime {
     Ok(value)
   }
 
+  /// Persists and rebases a sequence watermark for `setval` or `RESTART IDENTITY`.
+  pub(crate) async fn apply_setval(
+    &self,
+    req: &SetvalRequest,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let mut entry = self
+      .dir
+      .borrow()
+      .sequence_in(req.tenant_id, req.db_id, req.schema_id, &req.name)
+      .cloned()
+      .ok_or_else(|| Error::Session(format!("sequence \"{}\" does not exist", req.name)))?;
+    if req.value < entry.min_value || req.value > entry.max_value {
+      return Err(Error::Session(format!(
+        "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
+        req.value, req.name, entry.min_value, entry.max_value
+      )));
+    }
+    entry.current_val = req.value;
+    entry.called = req.is_called;
+    catalog_store::persist_sequence_row(&self.catalog, req.tenant_id, req.db_id, &entry, budget)
+      .await?;
+    self
+      .dir
+      .borrow_mut()
+      .insert_sequence(req.tenant_id, req.db_id, entry.clone());
+    let (key, kind) = self.auto_key(
+      req.tenant_id,
+      req.db_id,
+      req.schema_id,
+      &req.name,
+      entry.meta.pg_oid,
+    )?;
+    let watermark = if req.is_called {
+      req.value
+    } else {
+      req.value.saturating_sub(entry.increment_by)
+    };
+    self
+      .auto_id
+      .force_rebase_budget(key, kind, watermark, budget)
+      .await
+      .map_err(|err| Error::Session(err.to_string()))?;
+    self.sequence.borrow_mut().push_setval_done(req.clone());
+    Ok(())
+  }
+
   /// Reserves every value requested since the last refill round.
   async fn refill_pending(&self, budget: TimeoutBudget) -> Result<()> {
+    let setval_li = self.sequence.borrow_mut().take_setval_li();
+    for req in setval_li {
+      self.apply_setval(&req, budget).await?;
+    }
     let request_li = self.sequence.borrow_mut().take_request_li();
     for request in request_li {
       let value = self
@@ -436,6 +529,8 @@ impl SequenceRuntime {
 /// One core's engine handles.
 type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
+type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
+
 /// Verified schema-fence timestamps keyed by `(table_id, table_version)`.
 type SchemaFenceLease = HashMap<(u64, u64), Instant>;
 
@@ -469,6 +564,8 @@ pub struct EngineCtx {
   pub exec: ExecContext<PgDialect, NoSysViewProvider>,
   /// Login name table of this core.
   pub dir: Rc<RefCell<CatalogDirectory>>,
+  /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
+  pub acl: RefCell<PgAclState>,
   /// Cluster handle used to open more clients on this thread.
   ///
   /// A real-cluster engine keeps an unused empty mock handle so the embedded
@@ -537,6 +634,8 @@ pub struct EngineCtx {
   pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
   /// Reason of the latest cancel signal delivered to each local backend.
   pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
+  /// Wire-level abort callback notifying the host server's cancel registry.
+  pub(crate) local_abort_hook: LocalAbortHook,
   /// Core count of the cancel hub that allocated this node's wire pids.
   ///
   /// Zero means sessions use the embedded pid layout instead of a server

@@ -11,7 +11,7 @@
 //! [`Error::SequenceRefill`] when no value is queued, and the enclosing async
 //! operator reserves one through the engine before retrying the expression.
 
-use core::fmt;
+use core::{fmt, mem::take};
 
 use anydb_base::{DatabaseId, SchemaId, TenantId};
 use ihash::{HashMap, HashSet};
@@ -32,6 +32,23 @@ pub struct SequenceRequest {
   pub schema_id: SchemaId,
   /// Sequence name.
   pub name: String,
+}
+
+/// One queued distributed `setval` reset request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetvalRequest {
+  /// Tenant owning the sequence.
+  pub tenant_id: TenantId,
+  /// Database owning the sequence.
+  pub db_id: DatabaseId,
+  /// Schema containing the sequence.
+  pub schema_id: SchemaId,
+  /// Sequence name.
+  pub name: String,
+  /// Target value recorded for the sequence.
+  pub value: i64,
+  /// Whether `nextval` has already returned `value`.
+  pub is_called: bool,
 }
 
 /// One local counter and the distributed values reserved for its next calls.
@@ -58,6 +75,9 @@ pub struct SequenceState {
   value_map: HashMap<SequenceKey, SequenceValue>,
   request_set: HashSet<SequenceKey>,
   replay_map: HashMap<SequenceKey, ReplayBuffer>,
+  setval_request_li: Vec<SetvalRequest>,
+  setval_reply_li: Vec<(SequenceKey, i64, bool)>,
+  setval_cursor: usize,
   /// Nesting depth of the async evaluations currently running.
   eval_depth: u32,
 }
@@ -132,7 +152,9 @@ impl SequenceState {
   pub fn begin_eval(&mut self) {
     if self.eval_depth == 0 {
       self.replay_map.clear();
+      self.setval_reply_li.clear();
     }
+    self.setval_cursor = 0;
     self.eval_depth = self.eval_depth.saturating_add(1);
   }
 
@@ -141,6 +163,7 @@ impl SequenceState {
     for replay in self.replay_map.values_mut() {
       replay.cursor = 0;
     }
+    self.setval_cursor = 0;
   }
 
   /// Marks the end of one async expression evaluation.
@@ -151,6 +174,8 @@ impl SequenceState {
     self.eval_depth = self.eval_depth.saturating_sub(1);
     if self.eval_depth == 0 {
       self.replay_map.clear();
+      self.setval_reply_li.clear();
+      self.setval_cursor = 0;
     }
   }
 
@@ -181,6 +206,38 @@ impl SequenceState {
     self.request_set.remove(&key);
     let entry = self.value_map.entry(key).or_default();
     entry.pending.push(value);
+  }
+
+  /// Requests one synchronous `setval` or replays its completed result after refill.
+  pub fn request_setval(&mut self, req: SetvalRequest) -> Result<i64> {
+    let key = (req.tenant_id, req.db_id, req.schema_id, req.name.clone());
+    if let Some((done_key, done_val, done_called)) = self.setval_reply_li.get(self.setval_cursor)
+      && *done_key == key
+      && *done_val == req.value
+      && *done_called == req.is_called
+    {
+      self.setval_cursor += 1;
+      return Ok(req.value);
+    }
+    self.setval_request_li.push(req);
+    Err(Error::SequenceRefill)
+  }
+
+  /// Drains every queued `setval` reset request in call order.
+  pub fn take_setval_li(&mut self) -> Vec<SetvalRequest> {
+    take(&mut self.setval_request_li)
+  }
+
+  /// Records one completed distributed `setval`, discarding stale queued allocations.
+  pub fn push_setval_done(&mut self, req: SetvalRequest) {
+    let key = (req.tenant_id, req.db_id, req.schema_id, req.name);
+    self.request_set.remove(&key);
+    let entry = self.value_map.entry(key.clone()).or_default();
+    entry.pending.clear();
+    entry.value = req.value;
+    if self.eval_depth > 0 {
+      self.setval_reply_li.push((key, req.value, req.is_called));
+    }
   }
 
   /// Sets the last allocated value without queueing a distributed value.
@@ -221,6 +278,9 @@ impl SequenceState {
     self.value_map.clear();
     self.request_set.clear();
     self.replay_map.clear();
+    self.setval_request_li.clear();
+    self.setval_reply_li.clear();
+    self.setval_cursor = 0;
     self.eval_depth = 0;
   }
 
@@ -230,6 +290,10 @@ impl SequenceState {
     self.value_map.retain(|key, _| !owned(key));
     self.request_set.retain(|key| !owned(key));
     self.replay_map.retain(|key, _| !owned(key));
+    self
+      .setval_request_li
+      .retain(|req| !(req.tenant_id == tenant_id && req.db_id == db_id));
+    self.setval_reply_li.retain(|(key, ..)| !owned(key));
   }
 
   /// Drops one local counter and any queued request.

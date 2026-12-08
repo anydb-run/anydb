@@ -1,6 +1,6 @@
 //! End-to-end PostgreSQL compatibility suite for `base0_pg` and `site_db_pg`.
 
-use std::{rc::Rc, str::from_utf8};
+use std::{rc::Rc, str::from_utf8, thread::Builder};
 
 use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
@@ -11,6 +11,20 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
 type RawRow = Vec<Option<Vec<u8>>>;
+
+const TEST_STACK: usize = 16 * 1024 * 1024;
+
+fn on_test_stack<F>(body: F) -> TestResult
+where
+  F: FnOnce() -> TestResult + Send + 'static,
+{
+  Builder::new()
+    .stack_size(TEST_STACK)
+    .spawn(body)
+    .map_err(|e| e.to_string())?
+    .join()
+    .map_err(|_| String::from("test thread panicked"))?
+}
 
 fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
@@ -87,8 +101,9 @@ async fn login_check(
 
 #[test]
 fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
-  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
-  rt.block_on(async {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
     let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
     let (_tenant, _db, superuser) = engine
       .seed("base0", "postgres", "postgres", TimeoutCeiling::default())
@@ -463,5 +478,142 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     assert_eq!(cell_str(&db_gone, 0, 0).as_deref(), Some("f"));
 
     Ok(())
+    }))
+  })
+}
+
+#[test]
+fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let node_a = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+      let (_tenant, _db, superuser) = node_a
+        .seed("ha_pg", "postgres", "postgres", TimeoutCeiling::default())
+        .await
+        .map_err(|e| e.to_string())?;
+      let node_b = Rc::new(node_a.clone_mock(&cfg).map_err(|e| e.to_string())?);
+
+      let auth_a =
+        PgTenantAuth::new(Rc::clone(&node_a), 0, Some("ha_pg")).map_err(|e| e.to_string())?;
+      let auth_b =
+        PgTenantAuth::new(Rc::clone(&node_b), 1, Some("ha_pg")).map_err(|e| e.to_string())?;
+      let admin_a_id = login_check(&auth_a, "ha_pg", &superuser.name, "postgres").await?;
+      let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_a_id);
+
+      // 1. Node A builds template DB with both LANGUAGE sql & plpgsql routines plus a sequence table.
+      exec_all(
+        &mut admin_a,
+        r#"
+      CREATE ROLE "site$5" LOGIN PASSWORD 's5';
+      CREATE ROLE "site$5$ro" NOLOGIN INHERIT;
+      CREATE ROLE "site$5$dev" LOGIN PASSWORD 'dev5' INHERIT;
+      GRANT "site$5" TO "site$5$dev";
+      CREATE DATABASE "site_tpl";
+      "#,
+      )
+      .await?;
+
+      let tpl_a_id = login_check(&auth_a, "ha_pg", &superuser.name, "site_tpl").await?;
+      let mut tpl_a = EmbedSqlSession::new(Rc::clone(&node_a), tpl_a_id);
+      exec_all(
+        &mut tpl_a,
+        r#"
+      CREATE SEQUENCE item_id_seq AS BIGINT;
+      CREATE TABLE item (
+        id BIGINT NOT NULL DEFAULT nextval('item_id_seq') PRIMARY KEY,
+        v TEXT NOT NULL
+      );
+      ALTER SEQUENCE item_id_seq OWNED BY item.id;
+      CREATE FUNCTION fn_sql(x BIGINT) RETURNS BIGINT LANGUAGE sql AS $$ SELECT x + 10; $$;
+      CREATE FUNCTION fn_pl(x BIGINT) RETURNS BIGINT LANGUAGE plpgsql AS $$
+      BEGIN
+        RETURN x * 2;
+      END $$;
+      SELECT setval('item_id_seq', 10, false);
+      INSERT INTO item (v) VALUES ('seed');
+      TRUNCATE TABLE item RESTART IDENTITY;
+      "#,
+      )
+      .await?;
+
+      // 2. Node A clones site$5 from site_tpl and configures ACL + default privileges + startup SET role.
+      exec_all(
+        &mut admin_a,
+        r#"
+      CREATE ROLE "site$5$viewer" LOGIN PASSWORD 'ro5' INHERIT;
+      CREATE DATABASE "site$5" TEMPLATE "site_tpl" OWNER "site$5";
+      GRANT "site$5$ro" TO "site$5$viewer";
+      GRANT CONNECT ON DATABASE "site$5" TO "site$5$ro";
+      ALTER ROLE "site$5$dev" IN DATABASE "site$5" SET role TO "site$5";
+      "#,
+      )
+      .await?;
+      let s5_admin_id = login_check(&auth_a, "ha_pg", &superuser.name, "site$5").await?;
+      let mut s5_admin_a = EmbedSqlSession::new(Rc::clone(&node_a), s5_admin_id);
+      exec_all(
+        &mut s5_admin_a,
+        r#"
+      GRANT SELECT ON ALL TABLES IN SCHEMA public TO "site$5$ro";
+      ALTER DEFAULT PRIVILEGES FOR ROLE "site$5" IN SCHEMA public
+        GRANT SELECT ON TABLES TO "site$5$ro";
+      INSERT INTO item (v) VALUES ('first_after_restart');
+      "#,
+      )
+      .await?;
+
+      // 3. Peer Node B reloads catalog and observes ACL, default role, cloned routines, and sequence reset.
+      assert!(
+        node_b
+          .reload_catalog(TimeoutBudget::empty())
+          .await
+          .map_err(|e| e.to_string())?
+      );
+      let dev_b_id = login_check(&auth_b, "ha_pg", "site$5$dev", "site$5").await?;
+      let mut dev_b = EmbedSqlSession::new(Rc::clone(&node_b), dev_b_id);
+
+      let role_row = query_row_li(&mut dev_b, "SELECT current_user, session_user;").await?;
+      assert_eq!(cell_str(&role_row, 0, 0).as_deref(), Some("site$5"));
+      assert_eq!(cell_str(&role_row, 0, 1).as_deref(), Some("site$5$dev"));
+
+      let sql_fn_row = query_row_li(&mut dev_b, "SELECT fn_sql(7);").await?;
+      assert_eq!(cell_str(&sql_fn_row, 0, 0).as_deref(), Some("17"));
+      let pl_fn_row = query_row_li(&mut dev_b, "SELECT fn_pl(7::bigint);").await?;
+      assert_eq!(cell_str(&pl_fn_row, 0, 0).as_deref(), Some("14"));
+
+      let item_row = query_row_li(&mut dev_b, "SELECT id, v FROM item;").await?;
+      assert_eq!(cell_str(&item_row, 0, 0).as_deref(), Some("1"));
+      assert_eq!(
+        cell_str(&item_row, 0, 1).as_deref(),
+        Some("first_after_restart")
+      );
+
+      exec_all(
+        &mut dev_b,
+        r#"
+      CREATE TABLE dev_note (id BIGINT PRIMARY KEY, body TEXT NOT NULL);
+      INSERT INTO dev_note VALUES (1, 'peer-ha');
+      "#,
+      )
+      .await?;
+
+      let ro_b_id = login_check(&auth_b, "ha_pg", "site$5$viewer", "site$5").await?;
+      let mut ro_b = EmbedSqlSession::new(Rc::clone(&node_b), ro_b_id);
+      let ro_read = query_row_li(&mut ro_b, "SELECT body FROM dev_note WHERE id = 1;").await?;
+      assert_eq!(cell_str(&ro_read, 0, 0).as_deref(), Some("peer-ha"));
+      assert!(
+        exec_all(&mut ro_b, "INSERT INTO item (v) VALUES ('denied');")
+          .await
+          .is_err(),
+        "read-only peer role must be rejected on INSERT"
+      );
+      assert!(
+        exec_all(&mut ro_b, "TRUNCATE TABLE item;").await.is_err(),
+        "read-only peer role must be rejected on TRUNCATE"
+      );
+
+      Ok(())
+    }))
   })
 }

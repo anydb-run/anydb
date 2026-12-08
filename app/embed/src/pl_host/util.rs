@@ -4,11 +4,12 @@ use super::*;
 
 /// Maps one executor failure into a PL failure.
 ///
-/// A synchronous `nextval` that has no reserved value must stay distinct from
-/// a generic runtime error so the async caller can reserve one and retry.
+/// Both sequence refills (`SequenceRefill`) and contended advisory locks
+/// (`AdvisoryLockWait`) stay distinct so async callers can reserve/wait and retry.
 pub(crate) fn pl_host_error(err: anydb_exec::Error) -> PlError {
   match err {
     Error::SequenceRefill => PlError::SequenceRefill,
+    Error::AdvisoryLockWait => PlError::raise("XXA01", "advisory lock wait"),
     other => PlError::raise("22000", other.to_string()),
   }
 }

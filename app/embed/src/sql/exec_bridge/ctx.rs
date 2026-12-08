@@ -217,6 +217,13 @@ pub(crate) async fn prepare_exec_host(
     cb
   });
   let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cb, pl_host_cell.clone());
+  if let (Some(pl_cell), Some(sys)) = (&pl_host_cell, &sys_host)
+    && let Some(nested_sys) = pl_cell.borrow_mut().sys_host_mut().and_then(Rc::get_mut)
+  {
+    nested_sys
+      .provider
+      .set_advisory_remote(sys.provider.advisory_remote_cloned());
+  }
   Ok((pl_host_cell, sys_host))
 }
 
@@ -402,6 +409,7 @@ pub(super) fn compile_plan_rc_with_spi(
     outer,
   } = cfg;
   check_billing_privilege(&plan_rc, ctx.auth)?;
+  check_plan_table_priv(ctx.engine, ctx.auth, ctx.catalog, &plan_rc)?;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
   let plan_rc = if gin.cover_li.is_empty() {

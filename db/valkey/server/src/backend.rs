@@ -3,10 +3,10 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId};
-#[cfg(feature = "mock")]
-use anydb_kv::MockTiKvClient;
+use anydb_base::{DatabaseId, KeyspaceId, TenantId};
 use anydb_kv::TiKvClient;
+#[cfg(feature = "mock")]
+use anydb_kv::{KeyspaceCodec, MockCluster, MockTiKvClient};
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::{Result as StoreResult, ValkeyKeyspace, ValkeyStore};
 use hio::{
@@ -16,7 +16,7 @@ use hio::{
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::session::ValkeySession;
+use crate::{server::ValkeyServer, session::ValkeySession};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -27,11 +27,12 @@ pub(crate) struct ActiveSession {
 
 /// Per-core active session registry used by `CLIENT KILL`.
 #[derive(Default)]
-pub(crate) struct ActiveSessionTable(RefCell<HashMap<u64, ActiveSession>>);
+pub struct ActiveSessionTable(RefCell<HashMap<u64, ActiveSession>>);
 
 impl ActiveSessionTable {
   /// Creates an empty session registry.
-  pub(crate) fn new() -> Self {
+  #[must_use]
+  pub fn new() -> Self {
     Self(RefCell::new(HashMap::new()))
   }
 
@@ -114,6 +115,38 @@ fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipSt
 pub(crate) struct TenantLuaState {
   pub(crate) registry: Rc<FunctionRegistry>,
   pub(crate) script_store: Rc<ScriptStore>,
+  pub(crate) func_epoch: u64,
+}
+
+/// Process-local shared mock storage handle for `anydbd --mock`.
+#[cfg(feature = "mock")]
+#[derive(Clone)]
+pub struct SharedMockValkey {
+  cluster: MockCluster,
+  keyspace_id: KeyspaceId,
+}
+
+#[cfg(feature = "mock")]
+impl Default for SharedMockValkey {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(feature = "mock")]
+impl SharedMockValkey {
+  /// Allocates a fresh in-memory cluster holding a default Valkey keyspace.
+  #[must_use]
+  pub fn new() -> Self {
+    let cluster = MockCluster::new();
+    let meta = cluster.add_keyspace("valkey");
+    let raw_id = meta.id.unwrap_or(1).max(1);
+    let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF)).unwrap_or_default();
+    Self {
+      cluster,
+      keyspace_id,
+    }
+  }
 }
 
 /// Physical key-value client driving [`ValkeyStore`] commands.
@@ -157,6 +190,12 @@ impl ValkeyBackend {
       keyspace,
       touched_db: RefCell::new(HashMap::new()),
     }
+  }
+
+  /// Borrows the underlying key-value client variant.
+  #[inline]
+  pub(crate) fn data_store(&self) -> &ValkeyDataStore {
+    &self.store
   }
 
   /// Records a logical database visited by `tenant_id` so `FLUSHALL` reaches it.
@@ -213,3 +252,31 @@ macro_rules! with_store {
 }
 
 pub(crate) use with_store;
+
+impl ValkeyServer {
+  /// Attaches a shared in-memory mock TiKV cluster scoped to `prefix`.
+  #[cfg(feature = "mock")]
+  #[must_use]
+  pub fn with_shared_mock(self, mock: &SharedMockValkey, prefix: &str) -> Self {
+    let client = MockTiKvClient::new(
+      mock.cluster.clone(),
+      KeyspaceCodec::new(mock.keyspace_id, prefix),
+    );
+    let keyspace = ValkeyKeyspace::new(mock.keyspace_id, prefix);
+    self.with_mock_store(client, keyspace)
+  }
+
+  /// Attaches a live TiKV client scoped to `keyspace_id` and `prefix`.
+  #[must_use]
+  pub fn with_tikv_prefix(self, client: TiKvClient, keyspace_id: KeyspaceId, prefix: &str) -> Self {
+    let keyspace = ValkeyKeyspace::new(keyspace_id, prefix);
+    self.with_tikv(client, keyspace)
+  }
+
+  /// Shares the active-session table across listeners on the same reactor.
+  #[must_use]
+  pub fn with_shared_active_table(mut self, active: Rc<ActiveSessionTable>) -> Self {
+    self.active = active;
+    self
+  }
+}

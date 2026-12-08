@@ -18,6 +18,19 @@ pub(crate) fn has_unique_conflict(
   candidate: &[OwnedDatum],
   skip: Option<usize>,
 ) -> bool {
+  find_unique_conflict_idx(meta, row_li, candidate, None, skip).is_some()
+}
+
+/// Finds the first conflicting row index for either the named arbiter columns (`Some`)
+/// or any unique constraint/index (`None`).
+pub(crate) fn find_unique_conflict_idx(
+  meta: &TableMeta,
+  row_li: &[DataRow],
+  candidate: &[OwnedDatum],
+  arbiter_col_li: Option<&[ColId]>,
+  skip: Option<usize>,
+) -> Option<usize> {
+  let target = arbiter_col_li.filter(|col_li| !col_li.is_empty());
   for constraint in &meta.constraint_li {
     if !constraint.conenforced
       || !matches!(
@@ -27,10 +40,13 @@ pub(crate) fn has_unique_conflict(
     {
       continue;
     }
+    if target.is_some_and(|arb| !same_col_set(&constraint.col_li, arb)) {
+      continue;
+    }
     if let Some(idx_li) = resolve_col_idx_li(meta, &constraint.col_li)
-      && tuple_conflict(&idx_li, false, row_li, candidate, skip)
+      && let Some(pos) = tuple_conflict_idx(&idx_li, false, row_li, candidate, skip)
     {
-      return true;
+      return Some(pos);
     }
   }
   for index in &meta.index_li {
@@ -42,13 +58,23 @@ pub(crate) fn has_unique_conflict(
     {
       continue;
     }
+    if target.is_some_and(|arb| !same_col_set(&index.key_col_li, arb)) {
+      continue;
+    }
     if let Some(idx_li) = resolve_col_idx_li(meta, &index.key_col_li)
-      && tuple_conflict(&idx_li, index.nulls_not_distinct, row_li, candidate, skip)
+      && let Some(pos) =
+        tuple_conflict_idx(&idx_li, index.nulls_not_distinct, row_li, candidate, skip)
     {
-      return true;
+      return Some(pos);
     }
   }
-  false
+  None
+}
+
+fn same_col_set(left: &[ColId], right: &[ColId]) -> bool {
+  left.len() == right.len()
+    && left.iter().all(|c| right.contains(c))
+    && right.iter().all(|c| left.contains(c))
 }
 
 pub(crate) fn resolve_col_idx_li(meta: &TableMeta, col_li: &[ColId]) -> Option<Vec<usize>> {
@@ -63,26 +89,27 @@ pub(crate) fn resolve_col_idx_li(meta: &TableMeta, col_li: &[ColId]) -> Option<V
   (!idx_li.is_empty()).then_some(idx_li)
 }
 
-pub(crate) fn tuple_conflict(
+pub(crate) fn tuple_conflict_idx(
   idx_li: &[usize],
   nulls_not_distinct: bool,
   row_li: &[DataRow],
   candidate: &[OwnedDatum],
   skip: Option<usize>,
-) -> bool {
+) -> Option<usize> {
   if !nulls_not_distinct
     && idx_li
       .iter()
       .any(|&idx| candidate.get(idx).is_none_or(OwnedDatum::is_null))
   {
-    return false;
+    return None;
   }
-  row_li.iter().enumerate().any(|(pos, existing)| {
-    Some(pos) != skip
+  row_li.iter().enumerate().find_map(|(pos, existing)| {
+    (Some(pos) != skip
       && idx_li.iter().all(|&idx| {
         existing.get(idx) == candidate.get(idx)
           && (nulls_not_distinct || candidate.get(idx).is_some_and(|d| !d.is_null()))
-      })
+      }))
+    .then_some(pos)
   })
 }
 

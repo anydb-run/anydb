@@ -172,6 +172,9 @@ impl CatalogDirectory {
       .sequence_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
     self
+      .persisted_seq_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
       .enum_map
       .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
     self
@@ -492,7 +495,15 @@ impl CatalogDirectory {
       entry.meta.schema_id,
       entry.meta.name.clone(),
     );
+    self
+      .persisted_seq_map
+      .insert(key.clone(), SequenceSpecSig::from_entry(&entry));
     self.sequence_map.insert(key, entry);
+  }
+
+  /// Last persisted sequence specification known to this directory.
+  pub(crate) fn persisted_seq_map(&self) -> &HashMap<SchemaObjectKey, SequenceSpecSig> {
+    &self.persisted_seq_map
   }
 
   /// Looks up a sequence state by schema and name.
@@ -540,6 +551,7 @@ impl CatalogDirectory {
     name: &str,
   ) -> Option<SequenceEntry> {
     let key = Self::unqualified_key(&self.sequence_map, tenant_id, db_id, name)?;
+    self.persisted_seq_map.remove(&key);
     self.sequence_map.remove(&key)
   }
 
@@ -551,9 +563,9 @@ impl CatalogDirectory {
     schema_id: SchemaId,
     name: &str,
   ) -> Option<SequenceEntry> {
-    self
-      .sequence_map
-      .remove(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+    let key = (tenant_id, db_id, schema_id, LocalHipStr::from(name));
+    self.persisted_seq_map.remove(&key);
+    self.sequence_map.remove(&key)
   }
 
   /// Iterates over all sequences in one database.
@@ -750,6 +762,7 @@ impl CatalogDirectory {
       self.insert_view(*tid, *db_id, entry.clone());
     }
     self.sequence_map.clear();
+    self.persisted_seq_map.clear();
     for (tid, db_id, entry) in &img.sequence_li {
       self.insert_sequence(*tid, *db_id, entry.clone());
     }

@@ -1,5 +1,7 @@
 //! DROP and TRUNCATE execution.
 
+use anydb_sysview::SetvalRequest;
+
 use super::{
   context::{DdlCtx, PluginDdl, SCAN_LIMIT, node_id_part_li, resolve_object_schema},
   extension_drop::drop_extension_scope,
@@ -8,6 +10,7 @@ use super::{
   schema_type::{drop_enum_type, drop_schema},
   storage::{drop_one_table_in, index_gc_range, stage_partition_detach},
 };
+use crate::{engine::PRIV_TRUNCATE, sql::exec_bridge::check_one_table_priv};
 
 pub(super) async fn exec_drop(
   ctx: &DdlCtx<'_, '_>,
@@ -667,6 +670,9 @@ pub(super) async fn exec_truncate(
       target_meta_li.push(meta);
     }
   }
+  for meta in &target_meta_li {
+    check_one_table_priv(engine, auth, None, meta, PRIV_TRUNCATE)?;
+  }
   let alloc = GinDocAllocator::new(engine.auto_id.as_ref());
   // Match the GIN allocator clock to the node TSO physical time.
   let now_ms = tso_physical_ms(engine.tso.tso().await.map_err(store_diag)?);
@@ -676,26 +682,66 @@ pub(super) async fn exec_truncate(
     now_ms,
     budget,
   };
-  let mut guard = txn_rc.lock().await;
-  for meta in target_meta_li {
-    let handle = handle_col(&meta);
-    let store = TableStore::new(meta.clone(), handle).map_err(store_diag)?;
-    let full_proj = store.full_projection();
-    let pair_li = store
-      .scan(&mut guard, None, None, SCAN_LIMIT, &full_proj)
-      .await
-      .map_err(store_diag)?;
-    for (raw_key, _) in pair_li {
-      let h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-      store.delete(&mut guard, &h).await.map_err(store_diag)?;
-      if let Some(op) = engine.tier2.gin_op_delete(meta.table_id.get(), &h) {
-        let mut gin_store = TiKvGinStore::new(&mut guard);
-        engine
-          .tier2
-          .gin_apply_op_li(&mut gin_store, &alloc, ctx, vec![op])
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+  {
+    let mut guard = txn_rc.lock().await;
+    for meta in &target_meta_li {
+      let handle = handle_col(meta);
+      let store = TableStore::new(meta.clone(), handle).map_err(store_diag)?;
+      let full_proj = store.full_projection();
+      let pair_li = store
+        .scan(&mut guard, None, None, SCAN_LIMIT, &full_proj)
+        .await
+        .map_err(store_diag)?;
+      for (raw_key, _) in pair_li {
+        let h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
+        store.delete(&mut guard, &h).await.map_err(store_diag)?;
+        if let Some(op) = engine.tier2.gin_op_delete(meta.table_id.get(), &h) {
+          let mut gin_store = TiKvGinStore::new(&mut guard);
+          engine
+            .tier2
+            .gin_apply_op_li(&mut gin_store, &alloc, ctx, vec![op])
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        }
       }
+    }
+  }
+  if trunc.restart_identity {
+    let mut seq_reset_li = Vec::new();
+    {
+      let dir = engine.dir.borrow();
+      for meta in &target_meta_li {
+        for col in &meta.column_li {
+          if col.dropped {
+            continue;
+          }
+          let candidate = format!("{}_{}_seq", meta.name.as_str(), col.name.as_str());
+          if let Some(entry) =
+            dir.sequence_in(auth.tenant_id, auth.db_id, meta.schema_id, &candidate)
+          {
+            let key = (meta.schema_id, entry.meta.name.to_string(), entry.min_value);
+            if !seq_reset_li.contains(&key) {
+              seq_reset_li.push(key);
+            }
+          }
+        }
+      }
+    }
+    for (schema_id, seq_name, min_val) in seq_reset_li {
+      engine
+        .reset_sequence(
+          &SetvalRequest {
+            tenant_id: auth.tenant_id,
+            db_id: auth.db_id,
+            schema_id,
+            name: seq_name,
+            value: min_val,
+            is_called: false,
+          },
+          budget,
+        )
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     }
   }
   Ok(())

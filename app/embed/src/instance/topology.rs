@@ -25,8 +25,9 @@ use hio::{
 use hio_sync::AbortSource;
 
 use super::{
-  DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE, GC_ADVANCE_TTL_MS,
-  GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS, advance_drain_queue, cdc,
+  DEFAULT_DATABASE, DEFAULT_PG_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE,
+  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS,
+  advance_drain_queue, cdc,
 };
 use crate::{
   advisory::ADVISORY_LOCK_TTL_MS,
@@ -329,8 +330,10 @@ async fn seed_default_catalog(engine: &EngineCtx) -> Result<()> {
       engine.default_tenant_timeout,
     )
     .await?;
-  // The upstream SQLancer provider enters through `/test` before creating its
-  // per-run databases, so the compatibility database is seeded as well.
+  // Seed standard `/postgres` and `/test` databases alongside `DEFAULT_DATABASE`.
+  engine
+    .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
+    .await?;
   engine
     .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
     .await?;
@@ -591,7 +594,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
           invalidation_li.clear();
           cdc::push_change_invalidation_li(change, &mut invalidation_li);
           for &key in &invalidation_li {
-            let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(key, change.commit_ts));
+            engine.apply_cdc_invalidation(key, change.value.as_deref(), change.commit_ts);
             let _ = watch.publish_invalidation(key, change.commit_ts);
           }
         }

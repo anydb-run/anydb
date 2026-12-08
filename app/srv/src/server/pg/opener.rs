@@ -9,7 +9,7 @@ use anydb::{
 };
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_proto::{PgResult, ServerSecret};
+use anydb_pg_proto::{PgResult, ServerSecret, pg_error};
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
 
@@ -70,6 +70,43 @@ impl SessionOpenSpi for TikvOpener {
     auth: &SessionIdentity,
     bypass_rls: bool,
   ) -> PgResult<Self::Session> {
+    if let Err(err) = self.engine.sync_catalog_if_dirty().await {
+      log::warn!("pg session open catalog sync warning: {err}");
+    }
+    if self
+      .engine
+      .dir
+      .borrow()
+      .database_name(auth.tenant_id, auth.db_id)
+      .is_none()
+    {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    }
+    if let Ok(store) = self.engine.tenant_store() {
+      match store
+        .get_role(
+          auth.tenant_id,
+          EngineKind::Pg,
+          auth.role_id,
+          TimeoutBudget::empty(),
+        )
+        .await
+      {
+        Ok(Some(role)) if role.can_login => {}
+        Ok(_) => {
+          return Err(pg_error(
+            "57P01",
+            "terminating connection due to administrator command",
+          ));
+        }
+        Err(err) => {
+          log::warn!("pg session role validation warning: {err}");
+        }
+      }
+    }
     Ok(EmbedSqlSession::new(Rc::clone(&self.engine), auth.clone()).with_bypass_rls(bypass_rls))
   }
 

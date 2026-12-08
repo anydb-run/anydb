@@ -364,6 +364,15 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
 /// Output returned when evaluating a registered extension set-returning function.
 pub type PluginSrfResult = (PluginFuncDef, Vec<Vec<OwnedDatum>>);
 
+/// Converts one plugin diagnostic back into an executor control/error signal.
+pub(crate) fn plugin_diag_to_exec_err(diag: PluginErr) -> Error {
+  match diag.sqlstate {
+    "XXS01" => Error::SequenceRefill,
+    "XXA01" => Error::AdvisoryLockWait,
+    _ => Error::Diag(diag),
+  }
+}
+
 /// Evaluates an installed extension set-returning function through `host`.
 pub fn eval_plugin_srf<P: SysViewHostSpi>(
   host: &SysEvalHost<P>,
@@ -383,7 +392,9 @@ pub fn eval_plugin_srf<P: SysViewHostSpi>(
       "extension set-returning function is not registered",
     ))?;
   let mut call_ctx = ExecPluginCallCtx { host };
-  let row_li = func_def.eval_set(arg_li, &mut call_ctx).map_err(Error::Diag)?;
+  let row_li = func_def
+    .eval_set(arg_li, &mut call_ctx)
+    .map_err(plugin_diag_to_exec_err)?;
   Ok((func_def, row_li))
 }
 
@@ -641,13 +652,7 @@ fn compute_sys_flag_li(ir: &ExprIr<'_>) -> Vec<bool> {
   let mut flag_li = vec![false; node_cnt];
   let mut state_li = vec![0_u8; node_cnt];
   for index in 0..node_cnt {
-    compute_sys_flag(
-      ir,
-      ExprId(index as u32),
-      &mut flag_li,
-      &mut state_li,
-      0,
-    );
+    compute_sys_flag(ir, ExprId(index as u32), &mut flag_li, &mut state_li, 0);
   }
   flag_li
 }
@@ -724,4 +729,3 @@ fn node_is_sys(node: &ExprNode) -> bool {
       }
     )
 }
-

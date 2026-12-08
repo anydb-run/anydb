@@ -1,6 +1,7 @@
 //! Object-level persistence and reload bridge over `anydb_catalog`.
 
 use anydb_tenant::TiKvTenantStore;
+mod acl;
 mod codec;
 mod tier2_codec;
 mod txn;
@@ -23,11 +24,15 @@ use self::codec::{
   encode_view_payload,
 };
 pub(crate) use self::{
+  acl::{persist_db_acl_strict, persist_default_acl, persist_role_default_role, persist_table_acl},
   codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
   txn::{delete_table_with_gc, put_table_with_gc},
 };
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
+  engine::{
+    DEFAULT_SCHEMA_ID, LoadedAclState, PublicationEntry, SequenceEntry, SubscriptionEntry,
+    ViewEntry,
+  },
   error::Result,
   plugin_host::{CFuncRow, ExtRow, PersistedCFunc, PersistedExtension},
   sql::EmbedTable,
@@ -83,6 +88,7 @@ pub(crate) struct LoadedCatalog {
   pub routine_li: Vec<RoutineRow>,
   pub extension_li: Vec<ExtRow>,
   pub c_func_li: Vec<CFuncRow>,
+  pub acl: LoadedAclState,
 }
 
 pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) -> MetaObject {
@@ -616,6 +622,7 @@ pub(crate) async fn load_catalog_snapshot(
     routine_li: Vec::new(),
     extension_li: Vec::new(),
     c_func_li: Vec::new(),
+    acl: LoadedAclState::default(),
   };
 
   for tenant in tenant_li {
@@ -743,6 +750,18 @@ pub(crate) async fn load_catalog_snapshot(
             loaded
               .routine_li
               .push((tid, db_id, obj.schema_id, obj.object_id, src));
+          }
+          DecodedExtPayload::TableAcl(entry) => {
+            loaded.acl.table_acl_li.push((tid, db_id, entry));
+          }
+          DecodedExtPayload::DefaultAcl(entry) => {
+            loaded.acl.default_acl_li.push((tid, db_id, entry));
+          }
+          DecodedExtPayload::RoleDefaultRole(entry) => {
+            loaded.acl.role_default_li.push((tid, entry));
+          }
+          DecodedExtPayload::DbAclStrict => {
+            loaded.acl.strict_db_li.push((tid, db_id));
           }
         }
       }

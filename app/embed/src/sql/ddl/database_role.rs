@@ -9,6 +9,7 @@ use super::{
   acl_owner::{first_ident_token, parse_owner_to_role, resolve_owner_target},
   context::node_id_part_li,
   db_clone::{clone_database_from_template, resolve_role_by_name},
+  default_acl::sync_role_default_guc,
   parse_util::{node_list_name, node_name},
   prelude::*,
   storage::drop_one_table_in,
@@ -258,11 +259,8 @@ pub(super) async fn exec_alter_role(
     };
     role.set_scram_verifier(verifier);
   }
-  if let Some(target_role) = parse_role_set_guc(sql)
-    && !target_role.eq_ignore_ascii_case("none")
-    && !target_role.eq_ignore_ascii_case("default")
-  {
-    let _ = resolve_role_by_name(engine, auth.tenant_id, &target_role, budget).await?;
+  if let Some(target_role) = parse_role_set_guc(sql) {
+    sync_role_default_guc(engine, auth, role.role_id, &target_role, budget).await?;
   }
   if upper.contains("NOBYPASSRLS") {
     role.bypass_rls = false;
@@ -443,6 +441,7 @@ pub(super) async fn exec_drop_database(
         .drop_db_state(auth.tenant_id, db_id, &mut reg);
     }
     engine.sequence.borrow_mut().clear_db(auth.tenant_id, db_id);
+    engine.acl.borrow_mut().clear_db(auth.tenant_id, db_id);
   }
   Ok(())
 }

@@ -6,7 +6,7 @@
 //! through [`SysViewHostSpi`], so the executor never names a PostgreSQL type.
 
 use core::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, SysViewHostSpi};
@@ -66,6 +66,16 @@ impl PgSysViewProvider {
   /// Rolls back transaction-local GUC overrides.
   pub fn rollback_guc(&self) {
     self.ctx.guc.borrow_mut().rollback_local();
+  }
+
+  /// Clones the attached cluster advisory handle, if any.
+  pub fn advisory_remote_cloned(&self) -> Option<Rc<crate::AdvisoryRemote>> {
+    self.ctx.advisory_remote.clone()
+  }
+
+  /// Replaces the attached cluster advisory handle so nested hosts share one session log.
+  pub fn set_advisory_remote(&mut self, remote: Option<Rc<crate::AdvisoryRemote>>) {
+    self.ctx.advisory_remote = remote;
   }
 
   /// Materializes one virtual relation with the pushed `attrelid` point lookup.

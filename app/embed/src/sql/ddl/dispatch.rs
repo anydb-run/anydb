@@ -17,6 +17,7 @@ use super::{
     exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
     exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
   },
+  default_acl::exec_alter_default_privileges,
   drop::{exec_drop, exec_truncate},
   extension::{ExtCreateReq, exec_create_extension},
   extension_install::{ExtAlterReq, exec_alter_extension},
@@ -401,6 +402,7 @@ pub(crate) async fn try_exec_ddl(
             .first()
             .is_some_and(|w| w.eq_ignore_ascii_case("default"))
           {
+            pinned(|| exec_alter_default_privileges(engine, auth, sql, budget)).await?;
             Some(String::from("ALTER DEFAULT PRIVILEGES"))
           } else if parts
             .first()
@@ -470,7 +472,7 @@ pub(crate) async fn try_exec_ddl(
         Some(String::from("REFRESH MATERIALIZED VIEW"))
       }
       Stmt::Grant(grant) => {
-        let tag = pinned(|| exec_grant_stmt(engine, auth, arena, grant, budget)).await?;
+        let tag = pinned(|| exec_grant_stmt(engine, auth, arena, grant, sql, budget)).await?;
         Some(String::from(tag))
       }
       Stmt::Generic(generic)

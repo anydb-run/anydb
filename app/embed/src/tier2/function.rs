@@ -194,12 +194,18 @@ impl Tier2State {
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> Vec<(String, String)> {
+    let src_map = self.func_src_map.borrow();
     self
-      .func_src_map
+      .func_map
       .borrow()
       .iter()
       .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
-      .map(|((_, _, sig), src)| (sig.clone(), src.clone()))
+      .filter_map(|(_, func)| {
+        let sig = pl_sig_key(func).sig_text();
+        src_map
+          .get(&(tenant_id, db_id, sig.clone()))
+          .map(|src| (sig, src.clone()))
+      })
       .collect()
   }
 

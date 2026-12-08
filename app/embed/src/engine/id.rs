@@ -117,6 +117,7 @@ impl EngineCtx {
   fn sequence_runtime(&self) -> SequenceRuntime {
     SequenceRuntime::new(
       Rc::clone(&self.auto_id),
+      Rc::clone(&self.catalog),
       Rc::clone(&self.dir),
       Rc::clone(&self.sequence),
     )
@@ -154,6 +155,15 @@ impl EngineCtx {
   /// Reserves every sequence value requested by a failed synchronous `nextval`.
   pub(crate) async fn refill_sequence_pending(&self, budget: TimeoutBudget) -> Result<()> {
     self.sequence_runtime().refill_pending(budget).await
+  }
+
+  /// Persists and rebases a sequence watermark to `(value, is_called)`.
+  pub(crate) async fn reset_sequence(
+    &self,
+    req: &SetvalRequest,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.sequence_runtime().apply_setval(req, budget).await
   }
 
   /// Records the cancel-hub width used by this node's server-allocated pids.
@@ -242,23 +252,31 @@ impl EngineCtx {
   ///
   /// Returns catalog read or decode failure.
   pub async fn reload_catalog(&self, budget: TimeoutBudget) -> Result<bool> {
-    let Some(loaded) = catalog_store::load_catalog_snapshot(&self.catalog, budget).await? else {
+    let Some(mut loaded) = catalog_store::load_catalog_snapshot(&self.catalog, budget).await?
+    else {
       self.dir_dirty.set(false);
       return Ok(false);
     };
+    let loaded_acl = take(&mut loaded.acl);
+    let (stale_pre_key_li, changed_seq_idx_li) = self.diff_sequence_reload(&loaded.sequence_li);
+    for key in stale_pre_key_li {
+      self.auto_id.invalidate(key);
+    }
     self.dir.borrow_mut().apply_loaded(&loaded);
-    // A remote `ALTER SEQUENCE` may have rebound the durable watermark, so
-    // drop the local counters and every cached allocation window before any
-    // subsequent statement can serve a stale value.
+    self.acl.borrow_mut().apply_loaded(loaded_acl);
+    // Only invalidate cached allocation windows whose persisted sequence state
+    // changed or disappeared; keep untouched databases' cached windows intact.
     self.sequence.borrow_mut().clear_all();
-    for (tenant_id, db_id, entry) in &loaded.sequence_li {
-      if let Ok((key, _)) = self.sequence_auto_key(
-        *tenant_id,
-        *db_id,
-        entry.meta.schema_id,
-        entry.meta.name.as_str(),
-        entry.meta.pg_oid,
-      ) {
+    for idx in changed_seq_idx_li {
+      if let Some((tenant_id, db_id, entry)) = loaded.sequence_li.get(idx)
+        && let Ok((key, _)) = self.sequence_auto_key(
+          *tenant_id,
+          *db_id,
+          entry.meta.schema_id,
+          entry.meta.name.as_str(),
+          entry.meta.pg_oid,
+        )
+      {
         self.auto_id.invalidate(key);
       }
     }
@@ -326,5 +344,57 @@ impl EngineCtx {
     }
     let _ = self.reload_catalog(budget).await?;
     Ok(())
+  }
+
+  /// Finds auto-id keys whose persisted sequence metadata changed or disappeared.
+  fn diff_sequence_reload(
+    &self,
+    loaded_seq_li: &[(TenantId, DatabaseId, SequenceEntry)],
+  ) -> (Vec<AutoIdKey>, Vec<usize>) {
+    let mut loaded_key_map = HashMap::default();
+    let mut pre_lookup_li = Vec::new();
+    let mut changed_idx_li = Vec::new();
+    {
+      let dir = self.dir.borrow();
+      let prev_map = dir.persisted_seq_map();
+      for (idx, (tenant_id, db_id, entry)) in loaded_seq_li.iter().enumerate() {
+        let key = (
+          *tenant_id,
+          *db_id,
+          entry.meta.schema_id,
+          entry.meta.name.clone(),
+        );
+        let sig = SequenceSpecSig::from_entry(entry);
+        loaded_key_map.insert(key.clone(), ());
+        match prev_map.get(&key) {
+          Some(prev) if *prev == sig => {}
+          Some(_) => {
+            changed_idx_li.push(idx);
+            pre_lookup_li.push((
+              *tenant_id,
+              *db_id,
+              entry.meta.schema_id,
+              entry.meta.name.clone(),
+              entry.meta.pg_oid,
+            ));
+          }
+          None => changed_idx_li.push(idx),
+        }
+      }
+      for (key, sig) in prev_map {
+        if !loaded_key_map.contains_key(key) {
+          pre_lookup_li.push((key.0, key.1, key.2, key.3.clone(), sig.pg_oid));
+        }
+      }
+    }
+    let mut pre_key_li = Vec::with_capacity(pre_lookup_li.len());
+    for (tenant_id, db_id, schema_id, name, pg_oid) in pre_lookup_li {
+      if let Ok((key, _)) =
+        self.sequence_auto_key(tenant_id, db_id, schema_id, name.as_str(), pg_oid)
+      {
+        pre_key_li.push(key);
+      }
+    }
+    (pre_key_li, changed_idx_li)
   }
 }

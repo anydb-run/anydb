@@ -67,7 +67,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Type modifier visible on one projected expression.
-  fn expr_typmod(&self, expr: ExprId) -> i32 {
+  pub(super) fn expr_typmod(&self, expr: ExprId) -> i32 {
     match self.plan.expr_node_li.get(expr.index()) {
       Some(ExprNode::Column(slot)) => self
         .scope_li

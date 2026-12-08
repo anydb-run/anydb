@@ -129,6 +129,31 @@ impl EngineCtx {
     self.catalog_epoch.get()
   }
 
+  /// Applies one CDC invalidation carrying optional committed `value` bytes.
+  ///
+  /// For `SYS_AUTOID`, monotonic batch commits at or above the local window
+  /// ceiling keep the core's disjoint cached range intact across self-echo.
+  pub(crate) fn apply_cdc_invalidation(
+    &self,
+    key: InvalidationKey,
+    value: Option<&[u8]>,
+    commit_ts: Tso,
+  ) {
+    if let InvalidationKey::AutoId {
+      tenant_id,
+      db_id,
+      seq_id,
+    } = key
+      && let Some(wm) = value
+        .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+        .map(i64::from_be_bytes)
+    {
+      self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm);
+      return;
+    }
+    self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));
+  }
+
   /// Applies every cache handler selected by one compact invalidation key.
   pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) {
     let ts = msg.commit_ts;
@@ -171,14 +196,13 @@ impl EngineCtx {
         let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
       }
       InvalidationKey::Tenant { tenant_id } => {
-        // A tenant-plane change only affects that tenant's cache entries. A
-        // full `CatalogInvalidation::All` would throw away every sibling
-        // tenant's hot tables and plans.
+        // A tenant-plane change covers role, policy, and membership rows; keep
+        // per-table/per-sequence `AutoIdCache` windows intact unless a database
+        // or sequence itself is invalidated.
         self.schema_fence_lease.borrow_mut().clear();
         let _ = self.catalog.cache().remove_tenant(tenant_id.get());
         let _ = self.advance_catalog_epoch(0);
         self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
-        let _ = self.invalidate_auto_id_tenant(tenant_id.get());
         let _ = self.tier2.invalidate_partition_tenant(tenant_id);
       }
       InvalidationKey::TenantName { name_hash } => {
@@ -256,19 +280,26 @@ impl EngineCtx {
     user.saturating_add(self.sys_id.invalidate_db(tenant_id, db_id))
   }
 
-  /// Drops every cached auto-increment window of one tenant.
-  fn invalidate_auto_id_tenant(&self, tenant_id: u64) -> usize {
-    let cache = &self.auto_id.0;
-    let user = cache.invalidate_tenant(tenant_id);
-    user.saturating_add(self.sys_id.invalidate_tenant(tenant_id))
-  }
-
   /// Drops one exact auto-increment window decoded from `SYS_AUTOID`.
   fn invalidate_auto_id_seq(&self, tenant_id: u64, db_id: u64, seq_id: u64) {
     let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
     let cache = &self.auto_id.0;
     cache.invalidate(key);
     let _ = self.sys_id.invalidate(key);
+  }
+
+  /// Drops one `SYS_AUTOID` window only if the committed watermark fell below it.
+  fn invalidate_auto_id_seq_if_below(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    seq_id: u64,
+    watermark: i64,
+  ) {
+    let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
+    let cache = &self.auto_id.0;
+    cache.invalidate_if_watermark_below(key, watermark);
+    let _ = self.sys_id.invalidate_if_watermark_below(key, watermark);
   }
 
   /// Drops every cached auto-increment window after a full invalidation.

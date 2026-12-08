@@ -52,7 +52,7 @@ use anydb_plan::{
 };
 use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
 use anydb_plugin_spi::{
-  PluginFuncDef, PluginHost, PluginRegistry, PluginScope, PluginSqlResult, PluginSqlRow,
+  PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginScope, PluginSqlResult, PluginSqlRow,
   PluginVolatility, Result as PluginResult, plugin_err,
 };
 use anydb_sql_dialect::{PgDialect, SqlDialect};
@@ -95,7 +95,7 @@ mod row;
 mod srf;
 
 pub(crate) use self::{
-  analyze::{AnalyzeTarget, execute_analyze},
+  analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
   ctx::{
     BridgeCtx, PgHost, execute_query_plan, execute_query_plan_outer, execute_query_plan_rc,
     flush_exec_host, prepare_exec_host,

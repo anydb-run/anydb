@@ -50,3 +50,8 @@ anydb_store = { workspace = true, features = ["mock"] }
 name = "base0_compat_test"
 path = "tests/base0_compat_test.rs"
 required-features = ["mock"]
+
+[[test]]
+name = "stateless_peer_ha_test"
+path = "tests/stateless_peer_ha_test.rs"
+required-features = ["mock"]

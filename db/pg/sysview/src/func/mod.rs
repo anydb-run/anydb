@@ -20,6 +20,7 @@ use anydb_pg_gen::{
 use ihash::HashSet;
 
 use crate::{
+  SetvalRequest,
   advisory::{
     AdvisoryKey, AdvisoryLockState, AdvisoryMode, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
     AdvisoryScope,
@@ -101,18 +102,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "pg_get_keywords" => Ok(datum::text(KEYWORD_LI)),
       "nextval" => {
-        let Some(value) = arg_li.first() else {
+        let Some((schema_id, name)) = self.resolve_seq_arg(arg_li)? else {
           return Ok(OwnedDatum::Null);
-        };
-        let resolved = match value {
-          OwnedDatum::Null => return Ok(OwnedDatum::Null),
-          OwnedDatum::Text(text) => self.sequence_by_name(text.as_str()),
-          other => datum::as_i64(other)
-            .and_then(|oid| u32::try_from(oid).ok())
-            .and_then(|oid| self.sequence_by_oid(oid)),
-        };
-        let Some((schema_id, name)) = resolved else {
-          return Err(Error::NotFound(String::from("sequence")));
         };
         let Some(state) = &self.ctx.sequence else {
           return Err(Error::NotFound(String::from("sequence state")));
@@ -124,6 +115,31 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           &name,
         )?;
         Ok(OwnedDatum::Int8(next))
+      }
+      "setval" => {
+        let Some((schema_id, name)) = self.resolve_seq_arg(arg_li)? else {
+          return Ok(OwnedDatum::Null);
+        };
+        if nullable(arg_li, 1) {
+          return Ok(OwnedDatum::Null);
+        }
+        let val = self.int_arg(arg_li, 1, "setval")?;
+        if arg_li.len() >= 3 && nullable(arg_li, 2) {
+          return Ok(OwnedDatum::Null);
+        }
+        let is_called = arg_li.get(2).and_then(datum::as_bool).unwrap_or(true);
+        let Some(state) = &self.ctx.sequence else {
+          return Err(Error::NotFound(String::from("sequence state")));
+        };
+        let done = state.borrow_mut().request_setval(SetvalRequest {
+          tenant_id: self.ctx.session.tenant_id,
+          db_id: self.ctx.session.db_id,
+          schema_id,
+          name,
+          value: val,
+          is_called,
+        })?;
+        Ok(OwnedDatum::Int8(done))
       }
       "pg_tablespace_location" => Ok(datum::text("")),
       "current_setting" => self.current_setting(arg_li),
@@ -542,6 +558,25 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       _ => Err(Error::NotFound(format!("function {name}"))),
     }
+  }
+
+  fn resolve_seq_arg(
+    &self,
+    arg_li: &[OwnedDatum],
+  ) -> Result<Option<(anydb_base::SchemaId, String)>> {
+    let Some(value) = arg_li.first() else {
+      return Ok(None);
+    };
+    let resolved = match value {
+      OwnedDatum::Null => return Ok(None),
+      OwnedDatum::Text(text) => self.sequence_by_name(text.as_str()),
+      other => datum::as_i64(other)
+        .and_then(|oid| u32::try_from(oid).ok())
+        .and_then(|oid| self.sequence_by_oid(oid)),
+    };
+    resolved
+      .map(Some)
+      .ok_or_else(|| Error::NotFound(String::from("sequence")))
   }
 }
 

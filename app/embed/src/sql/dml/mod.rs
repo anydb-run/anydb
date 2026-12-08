@@ -112,6 +112,7 @@ use merge::run_merge;
 use partition::{collect_target_store_li, resolve_target_partition};
 use pl_host_bridge::{PlHostBaseline, PlHostBuildReq, build_pl_host_scoped, flush_pl_host_scoped};
 pub(crate) use pl_host_bridge::{build_pl_host, flush_pl_host};
+pub(crate) use returning::append_sys_col;
 use returning::{ReturningReq, combine_extra_row_li, returning_row};
 use target::{LockRefreshReq, TargetFetchReq, load_dml_target_row_li, lock_and_refresh_dml_row};
 use trigger::{AfterRowPending, flush_after_row_li};
@@ -211,6 +212,9 @@ pub(crate) async fn run_dml(
   defer_autoid: bool,
   raw_sql: &str,
 ) -> PgResult<DmlOut> {
+  if root == plan.root() {
+    super::exec_bridge::check_plan_table_priv(bridge.engine, bridge.auth, bridge.catalog, plan)?;
+  }
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));
   };

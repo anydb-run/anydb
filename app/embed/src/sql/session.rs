@@ -34,9 +34,19 @@ impl EmbedSqlSession {
       String::from("session_authorization"),
       login_auth.role_name.to_string(),
     );
+    let mut effective_auth = auth;
+    if let Some((target_id, target_name)) = engine
+      .acl
+      .borrow()
+      .role_default_role(effective_auth.tenant_id, effective_auth.role_id)
+    {
+      effective_auth.role_id = target_id;
+      effective_auth.role_name = target_name.clone();
+      guc.insert(String::from("role"), target_name.to_string());
+    }
     Self {
       engine,
-      auth,
+      auth: effective_auth,
       login_auth,
       login_bypass_rls: bypass_rls,
       bypass_rls,

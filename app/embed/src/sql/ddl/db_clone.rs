@@ -11,7 +11,10 @@ use super::{
 };
 #[cfg(not(feature = "mock"))]
 use crate::error::Error as EmbedError;
-use crate::sql::exec_bridge::row_handle_for_insert;
+use crate::{
+  engine::{DefaultAclKey, DefaultAclPayload, TableAclPayload},
+  sql::exec_bridge::row_handle_for_insert,
+};
 
 /// Copies schemas, enums, sequences, tables (+ rows), views, extensions and routines
 /// from `src_db_id` into the newly created `dst_db_id`.
@@ -53,7 +56,70 @@ pub(super) async fn clone_database_from_template(
   clone_views(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   clone_extensions(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
   clone_routines(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
+  clone_acl_state(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   engine.bump_catalog_epoch();
+  Ok(())
+}
+
+async fn clone_acl_state(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  src_db_id: DatabaseId,
+  dst_db_id: DatabaseId,
+  table_map: &HashMap<TableId, TableId>,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let is_strict = engine.acl.borrow().is_db_acl_strict(tenant_id, src_db_id);
+  if is_strict {
+    engine.acl.borrow_mut().mark_db_strict(tenant_id, dst_db_id);
+    catalog_store::persist_db_acl_strict(&engine.catalog, tenant_id, dst_db_id, budget)
+      .await
+      .map_err(store_diag)?;
+  }
+  for (&old_id, &new_id) in table_map {
+    let entries = engine
+      .acl
+      .borrow()
+      .table_acl_entries_for(tenant_id, src_db_id, old_id);
+    for (role_id, bits) in entries {
+      let total = engine
+        .acl
+        .borrow_mut()
+        .grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
+      let payload = TableAclPayload {
+        table_id: new_id,
+        role_id,
+        bits: total,
+      };
+      catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
+        .await
+        .map_err(store_diag)?;
+    }
+  }
+  let def_entries = engine
+    .acl
+    .borrow()
+    .default_acl_entries_for_db(tenant_id, src_db_id);
+  for entry in def_entries {
+    let total = engine.acl.borrow_mut().grant_default_priv(
+      DefaultAclKey {
+        tenant_id,
+        db_id: dst_db_id,
+        owner_id: entry.owner_id,
+        schema_id: entry.schema_id,
+        obj_kind: entry.obj_kind,
+        grantee_id: entry.grantee_id,
+      },
+      entry.bits,
+    );
+    let payload = DefaultAclPayload {
+      bits: total,
+      ..entry
+    };
+    catalog_store::persist_default_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
+      .await
+      .map_err(store_diag)?;
+  }
   Ok(())
 }
 

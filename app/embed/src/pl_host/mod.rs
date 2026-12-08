@@ -9,16 +9,17 @@ mod boundary;
 mod eval;
 mod eval_fn;
 mod host;
+mod insert;
 mod memtable;
 mod nested;
 mod sql_host;
 mod util;
 
-use core::{cmp::Ordering, mem::take};
+use core::{cmp::Ordering, mem::take, ops::Range};
 use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
-use anydb_catalog::{ConstraintKind, TableMeta};
+use anydb_catalog::{ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
   DataRow, Error, EvalEnv, NoSysViewProvider, SlotValue, cmp_datum, dialect_policy, eval_expr_env,
   predicate_holds_env,
@@ -92,6 +93,8 @@ pub(crate) struct PlSessionHost {
   pub txn_commit: bool,
   pub txn_rollback: bool,
   sql_call_depth: u8,
+  /// Per-execution CTE result stack (outermost plan at bottom, nested calls push on top).
+  cte_stack: Vec<HashMap<PlanId, Vec<DataRow>>>,
 }
 
 impl Default for PlSessionHost {

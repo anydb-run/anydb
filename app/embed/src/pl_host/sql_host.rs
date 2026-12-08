@@ -38,7 +38,18 @@ impl PlSqlHost for PlSessionHost {
         type_oid: OidMap::oid(out.sql_type).get(),
       })
       .collect();
-    let (tag, row_li) = self.eval_node(&plan_ref, plan.root(), &slot)?;
+    self.cte_stack.push(HashMap::default());
+    let res = (|| {
+      for &(cte_plan, _) in &plan.dml_cte_li {
+        let (_, row_li) = self.eval_node(&plan_ref, cte_plan, &slot)?;
+        if let Some(frame) = self.cte_stack.last_mut() {
+          frame.insert(cte_plan, row_li);
+        }
+      }
+      self.eval_node(&plan_ref, plan.root(), &slot)
+    })();
+    let _ = self.cte_stack.pop();
+    let (tag, row_li) = res?;
     if plan.stmt_kind() == StmtKind::Select && !col_li.is_empty() {
       Ok(SqlOutcome::result(col_li, row_li))
     } else if !row_li.is_empty() && !col_li.is_empty() {

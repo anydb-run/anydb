@@ -239,15 +239,21 @@ impl EngineCtx {
     }
     let ts = self.tso.tso().await.map_err(Error::Kv)?;
     let expire_ts_ms = tso_physical_ms(ts).saturating_add(CANCEL_SIGNAL_TTL_MS);
+    let node_pid = u32::try_from(self.node_pid()).unwrap_or(0);
     for request in staged_li {
+      let reason = match request.kind {
+        BackendSignalKind::Cancel => CancelReason::Cancel,
+        BackendSignalKind::Terminate => CancelReason::Terminate,
+      };
+      let pid = u32::try_from(request.pid).unwrap_or(0);
+      if pid == node_pid || self.cancel_map.borrow().contains_key(&pid) {
+        let _ = self.cancel_backend_with(request.pid, reason);
+      }
       let signal = CancelSignal {
         origin_id: self.advisory_origin(),
         expire_ts_ms,
-        pid: u32::try_from(request.pid).unwrap_or(0),
-        reason: match request.kind {
-          BackendSignalKind::Cancel => CancelReason::Cancel,
-          BackendSignalKind::Terminate => CancelReason::Terminate,
-        },
+        pid,
+        reason,
         // Locally staged requests are emitted by this trusted node.
         auth: CancelAuth::Trusted,
       };
@@ -334,6 +340,11 @@ impl EngineCtx {
     }
   }
 
+  /// Registers the wire server's cancel-registry wakeup callback on this core.
+  pub fn set_local_abort_hook(&self, hook: Rc<dyn Fn(u32)>) {
+    *self.local_abort_hook.borrow_mut() = Some(hook);
+  }
+
   /// Aborts one local backend, or every local backend for this node's pid.
   pub fn cancel_backend(&self, pid: i32) -> bool {
     self.cancel_backend_with(pid, CancelReason::Cancel)
@@ -344,15 +355,21 @@ impl EngineCtx {
     let Ok(pid) = u32::try_from(pid) else {
       return false;
     };
+    let hook = self.local_abort_hook.borrow().clone();
     if pid == u32::try_from(self.node_pid()).unwrap_or(0) {
       let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
       let mut reason_map = self.cancel_reason_map.borrow_mut();
-      for local_pid in pid_li {
+      for &local_pid in &pid_li {
         reason_map.insert(local_pid, reason);
       }
       drop(reason_map);
       for reg in self.cancel_map.borrow().values() {
         reg.source.abort();
+      }
+      if let Some(hook) = hook {
+        for local_pid in pid_li {
+          hook(local_pid);
+        }
       }
       return true;
     }
@@ -366,6 +383,9 @@ impl EngineCtx {
     };
     self.cancel_reason_map.borrow_mut().insert(pid, reason);
     source.abort();
+    if let Some(hook) = hook {
+      hook(pid);
+    }
     true
   }
 

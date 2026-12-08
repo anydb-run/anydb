@@ -51,6 +51,8 @@ pub(crate) enum PgSysFunc {
   PgTypeof,
   /// `nextval`
   NextVal,
+  /// `setval`
+  SetVal,
   /// `to_regclass`
   ToRegclass,
   /// `pg_get_expr`
@@ -169,6 +171,7 @@ impl PgSysFunc {
       Self::FormatType => "format_type",
       Self::PgTypeof => "pg_typeof",
       Self::NextVal => "nextval",
+      Self::SetVal => "setval",
       Self::ToRegclass => "to_regclass",
       Self::PgGetExpr => "pg_get_expr",
       Self::PgGetIndexdef => "pg_get_indexdef",
@@ -320,6 +323,11 @@ impl PgSysFunc {
         arg_li: &[SqlType::Regclass],
         ret: SqlType::Int8,
         variadic: false,
+      },
+      Self::SetVal => FuncSig {
+        arg_li: &[SqlType::Regclass, SqlType::Int8],
+        ret: SqlType::Int8,
+        variadic: true,
       },
       Self::ToRegclass => FuncSig {
         arg_li: &[SqlType::Text],
@@ -596,6 +604,7 @@ impl PgSysFunc {
       | Self::PgTryAdvisoryXactLockShared => arg_cnt >= 1 && arg_cnt <= 2,
       Self::Format => arg_cnt >= 1,
       Self::PgTerminateBackend => arg_cnt >= 1 && arg_cnt <= 2,
+      Self::SetVal => arg_cnt >= 2 && arg_cnt <= 3,
       Self::PgListeningChannels => arg_cnt == 0,
       _ => true,
     }
@@ -608,6 +617,9 @@ impl PgSysFunc {
       (Self::Format, _) => Some(SqlType::AnyElement),
       (Self::PgTerminateBackend, 0) => Some(SqlType::Int4),
       (Self::PgTerminateBackend, 1) => Some(SqlType::Int8),
+      (Self::SetVal, 0) => Some(SqlType::Regclass),
+      (Self::SetVal, 1) => Some(SqlType::Int8),
+      (Self::SetVal, 2) => Some(SqlType::Bool),
       (Self::CurrentSetting, 0) => Some(SqlType::Text),
       (Self::CurrentSetting, 1) => Some(SqlType::Bool),
       (Self::PgGetExpr, 0) => Some(SqlType::AnyElement),
@@ -694,6 +706,7 @@ static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
   "format_type" => PgSysFunc::FormatType,
   "pg_typeof" => PgSysFunc::PgTypeof,
   "nextval" => PgSysFunc::NextVal,
+  "setval" => PgSysFunc::SetVal,
   "to_regclass" => PgSysFunc::ToRegclass,
   "pg_get_expr" => PgSysFunc::PgGetExpr,
   "pg_get_indexdef" => PgSysFunc::PgGetIndexdef,

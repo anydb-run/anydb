@@ -1,6 +1,6 @@
 //! Bounded binary encoders and decoders for object-level catalog payloads.
 
-use anydb_base::{ColId, Oid, RoleId, SqlType, TableId};
+use anydb_base::{ColId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, MetaObject, PartitionMeta, PgTableExt, TableExt, TableExtList,
   TableMeta,
@@ -23,7 +23,10 @@ use super::{
   },
 };
 use crate::{
-  engine::{PublicationEntry, SequenceEntry, SubscriptionEntry, ViewEntry},
+  engine::{
+    DefaultAclPayload, PublicationEntry, RoleDefaultPayload, SequenceEntry, SubscriptionEntry,
+    TableAclPayload, ViewEntry,
+  },
   error::Result,
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -35,6 +38,10 @@ const TABLE_EXT_MAGIC: [u8; 4] = *b"ADTE";
 pub(crate) const EXT_TAG_EXTENSION: u8 = 1;
 pub(crate) const EXT_TAG_CFUNC: u8 = 2;
 pub(crate) const EXT_TAG_ROUTINE: u8 = 3;
+pub(crate) const EXT_TAG_TABLE_ACL: u8 = 4;
+pub(crate) const EXT_TAG_DEFAULT_ACL: u8 = 5;
+pub(crate) const EXT_TAG_ROLE_DEFAULT_ROLE: u8 = 6;
+pub(crate) const EXT_TAG_DB_ACL_STRICT: u8 = 7;
 
 /// Embedded per-table extension facts stored in `TableExt::Pg`.
 #[derive(Default)]
@@ -63,6 +70,10 @@ pub(crate) enum DecodedExtPayload {
   Extension(PersistedExtension),
   CFunc(PersistedCFunc),
   Routine(String),
+  TableAcl(TableAclPayload),
+  DefaultAcl(DefaultAclPayload),
+  RoleDefaultRole(RoleDefaultPayload),
+  DbAclStrict,
 }
 
 /// Decodes one PostgreSQL type OID, rejecting values with no `SqlType` mapping.
@@ -494,6 +505,42 @@ pub(crate) fn encode_routine_payload(src: &str) -> Vec<u8> {
   w
 }
 
+pub(crate) fn encode_table_acl_payload(acl: &TableAclPayload) -> Vec<u8> {
+  let mut w = Vec::with_capacity(22);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_TABLE_ACL);
+  put_u64(&mut w, acl.table_id.get());
+  put_u64(&mut w, acl.role_id.get());
+  put_u32(&mut w, u32::from(acl.bits));
+  w
+}
+
+pub(crate) fn encode_default_acl_payload(acl: &DefaultAclPayload) -> Vec<u8> {
+  let mut w = Vec::with_capacity(31);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_DEFAULT_ACL);
+  put_u64(&mut w, acl.owner_id.get());
+  put_u64(&mut w, acl.schema_id.get());
+  w.push(acl.obj_kind);
+  put_u64(&mut w, acl.grantee_id.get());
+  put_u32(&mut w, u32::from(acl.bits));
+  w
+}
+
+pub(crate) fn encode_role_default_payload(entry: &RoleDefaultPayload) -> Vec<u8> {
+  let mut w = Vec::with_capacity(22 + entry.target_name.len());
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_ROLE_DEFAULT_ROLE);
+  put_u64(&mut w, entry.role_id.get());
+  put_u64(&mut w, entry.target_role_id.get());
+  put_str(&mut w, &entry.target_name);
+  w
+}
+
+pub(crate) fn encode_db_acl_strict_payload() -> Vec<u8> {
+  vec![PAYLOAD_VER, EXT_TAG_DB_ACL_STRICT]
+}
+
 pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> {
   let mut r = Reader::new(&obj.payload);
   expect_ver(&mut r)?;
@@ -531,6 +578,36 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
       })
     }
     EXT_TAG_ROUTINE => DecodedExtPayload::Routine(r.string()?),
+    EXT_TAG_TABLE_ACL => {
+      let table_id = TableId::new(r.u64()?);
+      let role_id = RoleId::new(r.u64()?);
+      let bits = u16::try_from(r.u32()?).map_err(|_| corrupt("invalid table acl bits"))?;
+      DecodedExtPayload::TableAcl(TableAclPayload {
+        table_id,
+        role_id,
+        bits,
+      })
+    }
+    EXT_TAG_DEFAULT_ACL => {
+      let owner_id = RoleId::new(r.u64()?);
+      let schema_id = SchemaId::new(r.u64()?);
+      let obj_kind = r.u8()?;
+      let grantee_id = RoleId::new(r.u64()?);
+      let bits = u16::try_from(r.u32()?).map_err(|_| corrupt("invalid default acl bits"))?;
+      DecodedExtPayload::DefaultAcl(DefaultAclPayload {
+        owner_id,
+        schema_id,
+        obj_kind,
+        grantee_id,
+        bits,
+      })
+    }
+    EXT_TAG_ROLE_DEFAULT_ROLE => DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
+      role_id: RoleId::new(r.u64()?),
+      target_role_id: RoleId::new(r.u64()?),
+      target_name: r.string()?,
+    }),
+    EXT_TAG_DB_ACL_STRICT => DecodedExtPayload::DbAclStrict,
     _ => return Err(corrupt("invalid extension payload tag")),
   };
   r.finish()?;

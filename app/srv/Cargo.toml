@@ -17,7 +17,7 @@ workspace = true
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 # Opt-in deterministic simulator. It stays off the daemon default tree.
-mock = ["anydb/mock"]
+mock = ["anydb/mock", "anydb_valkey_server?/mock"]
 pg = [
   "anydb/pg",
   "dep:anydb_catalog",

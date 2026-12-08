@@ -37,6 +37,7 @@ impl PlSessionHost {
       txn_commit: false,
       txn_rollback: false,
       sql_call_depth: 0,
+      cte_stack: Vec::new(),
     }
   }
 
@@ -45,6 +46,11 @@ impl PlSessionHost {
   pub fn with_sys_host(mut self, sys_host: Option<Rc<PgHost>>) -> Self {
     self.sys_host = sys_host;
     self
+  }
+
+  /// Borrows the attached system-function host mutably while uniquely owned.
+  pub(crate) fn sys_host_mut(&mut self) -> Option<&mut Rc<PgHost>> {
+    self.sys_host.as_mut()
   }
 
   /// Session-bound host backed by `catalog` and preloaded mutable tables.
@@ -71,6 +77,7 @@ impl PlSessionHost {
       txn_commit: false,
       txn_rollback: false,
       sql_call_depth: 0,
+      cte_stack: Vec::new(),
     }
   }
 

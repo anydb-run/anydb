@@ -300,6 +300,11 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self.cache.invalidate(key)
   }
 
+  /// Drops one resident window only when `watermark` moved below its ceiling.
+  pub fn invalidate_if_watermark_below(&self, key: AutoIdKey, watermark: i64) -> bool {
+    self.cache.invalidate_if_watermark_below(key, watermark)
+  }
+
   /// Drops every resident window of one `(tenant, database)` pair.
   pub fn invalidate_db(&self, tenant_id: u64, db_id: u64) -> usize {
     self.cache.invalidate_db(tenant_id, db_id)
