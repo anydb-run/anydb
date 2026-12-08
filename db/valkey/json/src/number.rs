@@ -68,8 +68,10 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         let Some(old) = old else {
           return Ok((None, None));
         };
-        let Ok(item) = single_match(old, &path) else {
-          return Ok((Some(old.clone()), None));
+        let item = match single_match(old, &path) {
+          Ok(item) => item,
+          Err(Error::PathMulti) => return Err(Error::PathMulti),
+          Err(_) => return Ok((Some(old.clone()), None)),
         };
         let Some(text) = item.val.as_str() else {
           return Err(Error::NotString);
@@ -157,8 +159,10 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         let Some(old) = old else {
           return Ok((None, None));
         };
-        let Ok(item) = single_match(old, &path) else {
-          return Ok((Some(old.clone()), None));
+        let item = match single_match(old, &path) {
+          Ok(item) => item,
+          Err(Error::PathMulti) => return Err(Error::PathMulti),
+          Err(_) => return Ok((Some(old.clone()), None)),
         };
         let next = !item.val.as_bool().ok_or(Error::NotBool)?;
         let mut root = doc_value(old)?;

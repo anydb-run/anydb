@@ -107,6 +107,28 @@ fn redis_call_errors_propagate_but_pcall_returns_an_error_table() {
   assert!(out.is_err());
 }
 
+#[test]
+fn host_call_inside_sync_callback_fails_without_corrupting_state() {
+  let (out, _) = eval_with_host(
+    "local ok, err = pcall(function() return redis.call('GET', 'k') end) \
+     local ok2, value = pcall(function() return 2 + 3 end) \
+     return tostring(ok) .. ':' .. type(err) .. ':' .. tostring(ok2) .. ':' .. value",
+  );
+  assert_eq!(out.expect("eval"), LuaValue::text("false:string:true:5"));
+}
+
+#[test]
+fn host_call_inside_sort_comparator_fails_cleanly() {
+  let (out, _) = eval_with_host(
+    "local t = {2, 1} \
+     local ok, err = pcall(function() \
+       table.sort(t, function(a, b) redis.call('GET', 'k') return a < b end) \
+     end) \
+     return tostring(ok) .. ':' .. type(err)",
+  );
+  assert_eq!(out.expect("eval"), LuaValue::text("false:string"));
+}
+
 fn redis_pcall_with(err: Error) -> Result<LuaValue> {
   let source = AbortSource::new();
   let abort = source.token();

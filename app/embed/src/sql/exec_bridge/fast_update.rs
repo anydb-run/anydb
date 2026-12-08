@@ -244,13 +244,13 @@ async fn execute_update_locked(
   let Some(raw) = txn
     .get_for_update(&key, StoreLockStrength::Update, LockWait::Block)
     .await
-    .map_err(store_diag)?
+    .map_err(store_error_diag)?
   else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
   let row_val_li = match fast.store.decode_projected(&raw, &fast.projection) {
     Ok(row_val_li) => row_val_li,
-    Err(err) => return Err(store_diag(err)),
+    Err(err) => return Err(store_error_diag(err)),
   };
   let Some(new_value_li) = apply_assignments(ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
@@ -258,7 +258,7 @@ async fn execute_update_locked(
   fast
     .store
     .put_row(&mut txn, handle, &new_value_li)
-    .map_err(store_diag)?;
+    .map_err(store_error_diag)?;
   Ok(Some(PointUpdateOutcome::one(false)))
 }
 /// Reads without a lock, writes the row and commits with one-phase commit.
@@ -294,7 +294,7 @@ async fn execute_update_optimistic(
       drop(txn);
       return execute_update_pessimistic(ctx, fast, plan_ref, slot, handle, schema_fence).await;
     }
-    Err(err) => return Err(store_diag(err)),
+    Err(err) => return Err(store_error_diag(err)),
   };
   let Some(row_val_li) = row_val_li else {
     return Ok(Some(PointUpdateOutcome::none(false)));
@@ -305,7 +305,7 @@ async fn execute_update_optimistic(
   fast
     .store
     .put_row(&mut txn, handle, &new_value_li)
-    .map_err(store_diag)?;
+    .map_err(store_error_diag)?;
   match txn.commit().await {
     Ok(_) => {
       if fence_armed && let Some(fence) = schema_fence {
@@ -382,18 +382,18 @@ async fn execute_update_pessimistic(
           attempt += 1;
           continue;
         }
-        return Err(store_diag(err));
+        return Err(store_error_diag(err));
       }
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(store_diag(err));
+        return Err(store_error_diag(err));
       }
     };
     let row_val_li = match fast.store.decode_projected(&raw, &fast.projection) {
       Ok(row_val_li) => row_val_li,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(store_diag(err));
+        return Err(store_error_diag(err));
       }
     };
     let new_value_li = match apply_assignments(ctx, fast, plan_ref, slot, row_val_li) {
@@ -409,7 +409,7 @@ async fn execute_update_pessimistic(
     };
     if let Err(err) = fast.store.put_row(&mut txn, handle, &new_value_li) {
       let _ = txn.rollback().await;
-      return Err(store_diag(err));
+      return Err(store_error_diag(err));
     }
     match txn.commit().await {
       Ok(_) => {
@@ -450,10 +450,10 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
   match &ctx.engine.real_client {
     Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
       .await
-      .map_err(store_diag),
+      .map_err(store_error_diag),
     None => SqlTxn::begin_mock(ctx.engine.cluster.clone(), ctx.engine.keyspace.clone(), cfg)
       .await
-      .map_err(store_diag),
+      .map_err(store_error_diag),
   }
 }
 /// Evaluates the predicate and assignments against one decoded row.

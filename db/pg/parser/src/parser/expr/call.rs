@@ -486,6 +486,12 @@ impl<'a> Parser<'a> {
       } => (value.as_str().to_owned(), *kind, *span),
       _ => return lit,
     };
+    // Only a bare number takes the trailing unit. A literal that already
+    // carries a unit or a clock field (`'5 days'`, `'05:00'`) would otherwise
+    // gain a second field and fail to parse.
+    if value.trim().parse::<f64>().is_err() {
+      return lit;
+    }
     let text = LocalHipStr::from(format!("{value} {unit}"));
     self.arena.push_expr(Expr::Literal {
       lit: Literal::String { value: text, kind },

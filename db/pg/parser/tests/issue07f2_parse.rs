@@ -90,6 +90,39 @@ fn interval_literal_keeps_the_trailing_unit() {
 }
 
 #[test]
+fn interval_literal_with_its_own_fields_is_not_reappended() {
+  for (src, expected) in [
+    ("interval '5 days' day", "5 days"),
+    ("interval '05:00' hour to minute", "05:00"),
+  ] {
+    let (arena, id) = expr(src);
+    let Expr::Cast { expr, .. } = arena.expr(id) else {
+      panic!("expected an interval cast");
+    };
+    assert_eq!(
+      literal_text(&arena, *expr).as_deref(),
+      Some(expected),
+      "{src}"
+    );
+  }
+}
+
+#[test]
+fn not_like_any_keeps_negation_in_the_operator() {
+  for (src, expected) in [
+    ("x NOT LIKE ANY(ARRAY['a'])", "!~~"),
+    ("x NOT ILIKE ANY(ARRAY['a'])", "!~~*"),
+  ] {
+    let (arena, id) = expr(src);
+    let Expr::Quantified { op, negated, .. } = arena.expr(id) else {
+      panic!("expected a quantified expression");
+    };
+    assert_eq!(op.as_str(), expected, "{src}");
+    assert!(*negated, "{src}");
+  }
+}
+
+#[test]
 fn set_role_and_time_zone_parse() {
   let sql = "SET LOCAL ROLE alice";
   let parsed = parse(sql).expect(sql);

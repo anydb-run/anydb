@@ -193,6 +193,8 @@ pub(crate) fn write_expr_at(
       out.push_str(match op.as_str() {
         "~~" => "LIKE",
         "~~*" => "ILIKE",
+        "!~~" => "NOT LIKE",
+        "!~~*" => "NOT ILIKE",
         other => other,
       });
       out.push_str(if *all { " ALL (" } else { " ANY (" });

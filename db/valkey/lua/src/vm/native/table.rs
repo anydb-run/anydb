@@ -150,6 +150,20 @@ fn max_n(table: &TableRef) -> i64 {
   best
 }
 
+fn less<H: AsyncLuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  comparator: &Option<Value>,
+  left: &Value,
+  right: &Value,
+) -> Result<bool> {
+  match comparator {
+    Some(func) => call_sync(thread, ctx, func.clone(), vec![left.clone(), right.clone()])
+      .map(|value_li| value_li.first().cloned().unwrap_or_default().truthy()),
+    None => compare(thread, ctx, CmpOp::Lt, left.clone(), right.clone()),
+  }
+}
+
 fn sort<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
@@ -174,14 +188,16 @@ fn sort<H: AsyncLuaHostSpi>(
     if failure.is_some() {
       return Ordering::Equal;
     }
-    let outcome = match &comparator {
-      Some(func) => call_sync(thread, ctx, func.clone(), vec![left.clone(), right.clone()])
-        .map(|value_li| value_li.first().cloned().unwrap_or_default().truthy()),
-      None => compare(thread, ctx, CmpOp::Lt, left.clone(), right.clone()),
-    };
-    match outcome {
+    match less(thread, ctx, &comparator, left, right) {
       Ok(true) => Ordering::Less,
-      Ok(false) => Ordering::Greater,
+      Ok(false) => match less(thread, ctx, &comparator, right, left) {
+        Ok(true) => Ordering::Greater,
+        Ok(false) => Ordering::Equal,
+        Err(err) => {
+          failure = Some(err);
+          Ordering::Equal
+        }
+      },
       Err(err) => {
         failure = Some(err);
         Ordering::Equal

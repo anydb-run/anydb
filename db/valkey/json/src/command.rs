@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 
 use anydb_base::{JsonbDoc, JsonbRef, JsonbValRef};
 use anydb_valkey_store::{JsonBlobStore, JsonEdit};
-use sonic_rs::Value;
+use sonic_rs::{JsonType, JsonValueTrait, Object, Value};
 
 use crate::{
   edit::{
@@ -80,7 +80,15 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     };
     if parsed_path_li.len() == 1 {
       let found = eval_values(doc.as_ref(), &parsed_path_li[0]);
-      return Ok(found.first().map(|value| format_value(*value, cfg)));
+      return Ok(match found.len() {
+        0 => None,
+        1 => Some(format_value(found[0], cfg)),
+        _ => {
+          let mut writer = Writer::new(cfg);
+          writer.value_li(&found);
+          Some(writer.into_string())
+        }
+      });
     }
     let mut writer = Writer::new(cfg);
     writer.begin_object();
@@ -111,9 +119,17 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         .iter()
         .map(|doc| {
           let doc = doc.as_ref()?;
-          eval_values(doc.as_ref(), &path)
-            .first()
-            .map(|value| json_text(*value))
+          let found = eval_values(doc.as_ref(), &path);
+          match found.len() {
+            0 => None,
+            1 => Some(json_text(found[0])),
+            _ => {
+              let cfg = GetCfg::default();
+              let mut writer = Writer::new(&cfg);
+              writer.value_li(&found);
+              Some(writer.into_string())
+            }
+          }
         })
         .collect(),
     )
@@ -170,13 +186,23 @@ impl<S: JsonBlobStore> JsonEngine<S> {
           if !path.is_root() {
             return Err(Error::RootCreation);
           }
-          return Ok((Some(value_doc(&patch)?), ()));
+          let mut root = Value::from(Object::new());
+          merge_patch(&mut root, &patch);
+          return Ok((Some(value_doc(&root)?), ()));
         };
         let found = eval_path(old.as_ref(), &path);
         if found.is_empty() {
           return Err(Error::PathNotFound);
         }
         let mut root = doc_value(old)?;
+        if !path.is_root() && patch.get_type() == JsonType::Null {
+          let mut loc_li: Vec<Vec<LocSeg>> = found.iter().map(|item| item.loc.clone()).collect();
+          loc_li.sort_by(|left, right| loc_order(left, right));
+          for loc in &loc_li {
+            delete_loc(&mut root, loc);
+          }
+          return Ok((Some(value_doc(&root)?), ()));
+        }
         for item in &found {
           let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
             return Err(Error::PathNotFound);
@@ -341,7 +367,7 @@ pub(crate) fn apply_set(
     }
     return Ok((Some(patch_doc.clone()), true));
   };
-  let found = eval_path(old.as_ref(), path);
+  let mut found = eval_path(old.as_ref(), path);
   if found.is_empty() {
     if cfg.xx {
       return Ok((Some(old.clone()), false));
@@ -355,6 +381,7 @@ pub(crate) fn apply_set(
   if cfg.nx {
     return Ok((Some(old.clone()), false));
   }
+  found.sort_by(|left, right| loc_order(&left.loc, &right.loc));
   let mut root = doc_value(old)?;
   for item in &found {
     if !set_loc(&mut root, &item.loc, patch.clone()) {
@@ -398,14 +425,26 @@ pub(crate) fn command_path_li(path_li: &[&str]) -> Result<Vec<JsonPath>> {
     .collect::<Result<Vec<_>>>()
 }
 
-/// Orders deletion locations so deeper and higher-index rows are removed first.
+/// Orders locations so deeper rows come first, then siblings from the tail.
+///
+/// Comparing every segment (not only the tail) keeps this a strict total
+/// order, so a sort over mixed key and index locations is deterministic.
 fn loc_order(left: &[LocSeg], right: &[LocSeg]) -> Ordering {
-  right
-    .len()
-    .cmp(&left.len())
-    .then_with(|| match (left.last(), right.last()) {
-      (Some(LocSeg::Index(left)), Some(LocSeg::Index(right))) => right.cmp(left),
-      (Some(LocSeg::Key(left)), Some(LocSeg::Key(right))) => right.cmp(left),
-      _ => Ordering::Equal,
-    })
+  right.len().cmp(&left.len()).then_with(|| {
+    left
+      .iter()
+      .zip(right)
+      .map(|(left, right)| seg_order(left, right))
+      .find(|ord| *ord != Ordering::Equal)
+      .unwrap_or(Ordering::Equal)
+  })
+}
+
+fn seg_order(left: &LocSeg, right: &LocSeg) -> Ordering {
+  match (left, right) {
+    (LocSeg::Key(left), LocSeg::Key(right)) => right.cmp(left),
+    (LocSeg::Index(left), LocSeg::Index(right)) => right.cmp(left),
+    (LocSeg::Key(_), LocSeg::Index(_)) => Ordering::Less,
+    (LocSeg::Index(_), LocSeg::Key(_)) => Ordering::Greater,
+  }
 }

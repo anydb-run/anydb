@@ -52,7 +52,7 @@ impl EmbedSqlSession {
     can_fast_exec: bool,
     catalog: &EmbedCatalog,
   ) -> Rc<CachedPlanEntry> {
-    let point_fast = PointSelectFastPlan::build(&plan, catalog);
+    let point_fast = PointSelectFastPlan::build(&plan, catalog, &self.engine);
     let point_update = PointUpdateFastPlan::build(&plan, catalog, &self.engine, &self.auth);
     let name_li = plan.name_li();
     let col_name_li: Vec<String> = plan

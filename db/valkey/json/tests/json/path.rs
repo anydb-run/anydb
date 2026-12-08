@@ -63,6 +63,24 @@ fn filters_compare_paths_and_literals() {
     vec![r#"{"x":3}"#, r#"{"x":2,"on":true}"#]
   );
   assert_eq!(eval_text(&doc, "$.arr[?(@.missing)]"), Vec::<String>::new());
+  assert_eq!(
+    eval_text(&doc, "$.arr[?(@.x == 1) && (@.x < 2)]"),
+    vec![r#"{"x":1}"#]
+  );
+  assert_eq!(
+    eval_text(&doc, "$.arr[?(@.x == 3) || (@.x == 1)]"),
+    vec![r#"{"x":1}"#, r#"{"x":3}"#]
+  );
+}
+
+#[test]
+fn quoted_selectors_and_filters_accept_utf8() {
+  let doc = doc(r#"{"中文":1,"arr":[{"city":"München"},{"city":"Berlin"}]}"#);
+  assert_eq!(eval_text(&doc, "$['中文']"), vec!["1"]);
+  assert_eq!(
+    eval_text(&doc, r#"$.arr[?(@.city == "München")]"#),
+    vec![r#"{"city":"München"}"#]
+  );
 }
 
 #[test]

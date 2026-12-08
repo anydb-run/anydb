@@ -1,7 +1,7 @@
 //! Issue 07f2: numeric rounding, calendar interval arithmetic and trim
 //! semantics in the shared expression kernel.
 
-use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlInterval, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_expr::{
   BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
 };
@@ -159,6 +159,100 @@ fn trunc_numeric_keeps_the_requested_scale() -> Result<(), Error> {
     truncated.as_datum(),
     Datum::Numeric(&SqlDecimal::small(12, 1))
   );
+  Ok(())
+}
+
+#[test]
+fn interval_literal_text_with_a_unit_parses_once() -> Result<(), Error> {
+  for (text, expected) in [
+    (
+      "5 days",
+      SqlInterval {
+        month: 0,
+        day: 5,
+        micro: 0,
+      },
+    ),
+    (
+      "05:00",
+      SqlInterval {
+        month: 0,
+        day: 0,
+        micro: 5 * 3_600 * 1_000_000,
+      },
+    ),
+  ] {
+    let node_li = [
+      ExprNode::Text(text),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to: SqlType::Interval,
+        type_mod: -1,
+      },
+    ];
+    let outcome = eval(&node_li, &[], ExprId(1), &[])?;
+    assert_eq!(outcome.as_datum(), Datum::Interval(expected), "{text}");
+  }
+  Ok(())
+}
+
+#[test]
+fn exists_all_rejects_a_null_key() -> Result<(), Error> {
+  let key_li = SqlArray::from_owned_slice(
+    SqlType::Text,
+    &[OwnedDatum::Text("a".into()), OwnedDatum::Null],
+  )
+  .expect("text array");
+  let node_li = [
+    ExprNode::Text(r#"{"a":1}"#),
+    ExprNode::Column(0),
+    numeric_call(FuncId::JsonbExistsAll, 2),
+  ];
+  let outcome = eval(
+    &node_li,
+    &[ExprId(0), ExprId(1)],
+    ExprId(2),
+    &[Datum::Array(key_li.as_ref())],
+  )?;
+  assert_eq!(outcome.as_datum(), Datum::Bool(false));
+
+  let empty_li =
+    SqlArray::from_owned_slice(SqlType::Text, &[OwnedDatum::Null]).expect("text array");
+  let node_li = [
+    ExprNode::Text(r#"{}"#),
+    ExprNode::Column(0),
+    numeric_call(FuncId::JsonbExistsAll, 2),
+  ];
+  let outcome = eval(
+    &node_li,
+    &[ExprId(0), ExprId(1)],
+    ExprId(2),
+    &[Datum::Array(empty_li.as_ref())],
+  )?;
+  assert_eq!(outcome.as_datum(), Datum::Bool(false));
+  Ok(())
+}
+
+#[test]
+fn not_like_any_negates_each_element() -> Result<(), Error> {
+  let pattern_li = SqlArray::from_owned_slice(SqlType::Text, &[OwnedDatum::Text("a%".into())])
+    .expect("text array");
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Int4(8),
+    ExprNode::FuncCall {
+      id: FuncId::ArrayAnyOp,
+      arg_li: 0..3,
+    },
+  ];
+  let outcome = eval(
+    &node_li,
+    &[ExprId(0), ExprId(1), ExprId(2)],
+    ExprId(3),
+    &[Datum::Text("b"), Datum::Array(pattern_li.as_ref())],
+  )?;
+  assert_eq!(outcome.as_datum(), Datum::Bool(true));
   Ok(())
 }
 

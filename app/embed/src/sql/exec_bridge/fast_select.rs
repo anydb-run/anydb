@@ -10,6 +10,7 @@ use anydb_kv::{GetReq, KvClient};
 use anydb_plan::{CatalogView, StmtKind};
 
 use super::{prelude::*, *};
+use crate::sql::diag::store_error_diag;
 
 /// Pre-resolved executor metadata of a single-table primary-key point select.
 ///
@@ -107,7 +108,11 @@ pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth:
 
 impl PointSelectFastPlan {
   /// Recognizes the single-table point-select shape and resolves its metadata.
-  pub(crate) fn build(plan: &Rc<PlanIr>, catalog: &EmbedCatalog) -> Option<Rc<Self>> {
+  pub(crate) fn build(
+    plan: &Rc<PlanIr>,
+    catalog: &EmbedCatalog,
+    engine: &EngineCtx,
+  ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Select
       || !plan.dml_cte_li.is_empty()
       || !plan.lock_li.is_empty()
@@ -184,6 +189,15 @@ impl PointSelectFastPlan {
       return None;
     }
     let meta = &catalog.table_by_id(scan.table_id)?.meta;
+    // A partitioned table stores its rows in child tables, so a point read of
+    // the parent's store would miss them; the generic path routes the key.
+    if meta.tier_policy != TierPolicy::HOT_ONLY
+      || engine
+        .tier2
+        .is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
+    {
+      return None;
+    }
     pk_col_li(meta)?;
     let store = TableStore::new(meta.clone(), handle_col(meta)).ok()?;
     let is_identity_project = project_slot_li.len() == col_cnt
@@ -274,7 +288,7 @@ pub(crate) async fn execute_point_select_fast(
       .store
       .get_projected_row(&mut txn, handle, &fast.projection)
       .await
-      .map_err(store_diag)?
+      .map_err(store_error_diag)?
   };
   let Some(row) = row else {
     return Ok(Some(Vec::new()));
@@ -325,7 +339,10 @@ pub(crate) async fn execute_point_select_autocommit(
     return Ok(None);
   };
   let backend = engine.kv_backend();
-  let ts = backend.tso().await.map_err(store_diag)?;
+  let ts = backend
+    .tso()
+    .await
+    .map_err(|err| store_error_diag(err.into()))?;
   let raw = backend
     .get(GetReq {
       key_li: vec![fast.store.row_key(handle)],
@@ -336,7 +353,7 @@ pub(crate) async fn execute_point_select_autocommit(
       request_source: None,
     })
     .await
-    .map_err(store_diag)?
+    .map_err(|err| store_error_diag(err.into()))?
     .into_iter()
     .next()
     .flatten();
@@ -346,7 +363,7 @@ pub(crate) async fn execute_point_select_autocommit(
   let row = fast
     .store
     .decode_projected(&raw, &fast.projection)
-    .map_err(store_diag)?;
+    .map_err(store_error_diag)?;
   let env: EvalEnv<'_, NoSysViewProvider> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),

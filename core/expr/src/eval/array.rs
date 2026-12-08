@@ -416,7 +416,7 @@ fn array_quantified<'a>(
       actual: type_name(arg(arg_li, 2, id)?),
     });
   };
-  let op = code_to_binary(code)?;
+  let (op, negated) = code_to_binary(code)?;
   let arr = as_array(rhs)?;
   let all = id == FuncId::ArrayAllOp;
   let mut saw_null = false;
@@ -426,7 +426,23 @@ fn array_quantified<'a>(
     } else {
       array_element(arr, index, ctx)?
     };
-    match eval_binary(op, left, element, ctx)? {
+    let outcome = eval_binary(op, left, element, ctx)?;
+    // `!~~` negates each element comparison, keeping NULL as NULL.
+    let outcome = if negated {
+      match outcome {
+        Datum::Bool(value) => Datum::Bool(!value),
+        Datum::Null => Datum::Null,
+        other => {
+          return Err(Error::TypeMismatch {
+            expected: "bool",
+            actual: type_name(other),
+          });
+        }
+      }
+    } else {
+      outcome
+    };
+    match outcome {
       Datum::Bool(true) if !all => return Ok(Datum::Bool(true)),
       Datum::Bool(false) if all => return Ok(Datum::Bool(false)),
       Datum::Bool(_) => {}
@@ -466,17 +482,20 @@ fn array_element<'a>(
   }
 }
 
-/// Maps the wire operator code carried by [`FuncId::ArrayAnyOp`].
-fn code_to_binary(code: i32) -> Result<BinaryOp> {
+/// Maps the wire operator code carried by [`FuncId::ArrayAnyOp`] together with
+/// whether the pattern operator is negated (`!~~` / `!~~*`).
+fn code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {
   Ok(match code {
-    0 => BinaryOp::Eq,
-    1 => BinaryOp::Ne,
-    2 => BinaryOp::Lt,
-    3 => BinaryOp::Le,
-    4 => BinaryOp::Gt,
-    5 => BinaryOp::Ge,
-    6 => BinaryOp::Like,
-    7 => BinaryOp::LikeInsensitive,
+    0 => (BinaryOp::Eq, false),
+    1 => (BinaryOp::Ne, false),
+    2 => (BinaryOp::Lt, false),
+    3 => (BinaryOp::Le, false),
+    4 => (BinaryOp::Gt, false),
+    5 => (BinaryOp::Ge, false),
+    6 => (BinaryOp::Like, false),
+    7 => (BinaryOp::LikeInsensitive, false),
+    8 => (BinaryOp::Like, true),
+    9 => (BinaryOp::LikeInsensitive, true),
     _ => return Err(Error::InvalidArgument("quantified operator")),
   })
 }

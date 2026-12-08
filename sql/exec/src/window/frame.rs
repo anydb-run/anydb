@@ -28,7 +28,7 @@ fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi>(
     let first_val = first.eval_in(row, ctx)?;
     let second_val = second.eval_in(row, ctx)?;
     match func {
-      AggFunc::JsonbObjectAgg => {
+      AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => {
         if first_val.is_null() {
           return Err(Error::NullValueNotAllowed("field name must not be null"));
         }

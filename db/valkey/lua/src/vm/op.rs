@@ -557,6 +557,14 @@ fn call_sync_inner<H: AsyncLuaHostSpi>(
             thread.yield_li.clear();
             Err(Error::Runtime("attempt to yield across a C-call boundary"))
           }
+          Ok(ExecState::HostCall) => {
+            thread.frame_li.truncate(depth);
+            thread.capture_li.truncate(slot);
+            thread.pending = None;
+            Err(Error::Runtime(
+              "attempt to suspend on a host call across a C-call boundary",
+            ))
+          }
           Ok(_) => {
             let out = thread.capture_li.get(slot).cloned().unwrap_or_default();
             thread.capture_li.truncate(slot);

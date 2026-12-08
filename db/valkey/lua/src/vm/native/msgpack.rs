@@ -9,6 +9,9 @@ use crate::{
   rt::{Key, Table, TableRef, Value},
 };
 
+/// Maximum container nesting accepted by both directions of the codec.
+const MAX_DEPTH: u32 = 128;
+
 /// `cmsgpack` entries installed from this module.
 pub(super) const ENTRY_LI: &[(&str, Native)] = &[
   ("pack", Native::MsgPackPack),
@@ -28,13 +31,13 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
   let out = match native {
     Native::MsgPackPack => {
       let mut out = Vec::new();
-      encode(&arg(arg_li, 0), &mut out)?;
+      encode(&arg(arg_li, 0), &mut out, 0)?;
       vec![string_value(out)]
     }
     Native::MsgPackUnpack => {
       let raw = bytes_arg(arg_li, 0)?;
       let mut cur = Cursor { raw: &raw, at: 0 };
-      let value = cur.decode()?;
+      let value = cur.decode(0)?;
       vec![value]
     }
     _ => return Ok(None),
@@ -42,14 +45,14 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
   Ok(Some(out))
 }
 
-fn encode(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+fn encode(value: &Value, out: &mut Vec<u8>, depth: u32) -> Result<()> {
   match value {
     Value::Nil => out.push(0xc0),
     Value::Bool(false) => out.push(0xc2),
     Value::Bool(true) => out.push(0xc3),
     Value::Number(raw) => encode_number(*raw, out),
     Value::Str(raw) => encode_str(raw, out),
-    Value::Table(table) => encode_table(table, out)?,
+    Value::Table(table) => encode_table(table, out, depth + 1)?,
     Value::Func(_) | Value::Native(_) | Value::Thread(_) => {
       return Err(Error::Runtime("cannot pack a function value"));
     }
@@ -124,7 +127,10 @@ fn encode_str(raw: &[u8], out: &mut Vec<u8>) {
   out.extend_from_slice(raw);
 }
 
-fn encode_table(table: &TableRef, out: &mut Vec<u8>) -> Result<()> {
+fn encode_table(table: &TableRef, out: &mut Vec<u8>, depth: u32) -> Result<()> {
+  if depth > MAX_DEPTH {
+    return Err(Error::Runtime("msgpack nesting is too deep"));
+  }
   let table = table.borrow();
   let len = table.length() as usize;
   let field_cnt = table.field_cnt();
@@ -132,7 +138,7 @@ fn encode_table(table: &TableRef, out: &mut Vec<u8>) -> Result<()> {
     encode_head(0x90, 0xdc, 0xdd, len, out);
     for idx in 1..=len {
       let key = Key::Number(Key::number_bits(idx as f64));
-      encode(&table.raw_get(&key), out)?;
+      encode(&table.raw_get(&key), out, depth)?;
     }
     return Ok(());
   }
@@ -144,7 +150,7 @@ fn encode_table(table: &TableRef, out: &mut Vec<u8>) -> Result<()> {
       Key::Bool(raw) => out.push(if *raw { 0xc3 } else { 0xc2 }),
       _ => return Err(Error::Runtime("cannot pack a non-scalar key")),
     }
-    encode(value, out)?;
+    encode(value, out, depth)?;
   }
   Ok(())
 }
@@ -202,12 +208,15 @@ impl Cursor<'_> {
     ]))
   }
 
-  fn decode(&mut self) -> Result<Value> {
+  fn decode(&mut self, depth: u32) -> Result<Value> {
+    if depth > MAX_DEPTH {
+      return Err(Error::Runtime("msgpack nesting is too deep"));
+    }
     let head = self.byte()?;
     let value = match head {
       0x00..=0x7f => Value::Number(f64::from(head)),
-      0x80..=0x8f => self.decode_map(usize::from(head & 0x0f))?,
-      0x90..=0x9f => self.decode_array(usize::from(head & 0x0f))?,
+      0x80..=0x8f => self.decode_map(usize::from(head & 0x0f), depth + 1)?,
+      0x90..=0x9f => self.decode_array(usize::from(head & 0x0f), depth + 1)?,
       0xa0..=0xbf => {
         let len = usize::from(head & 0x1f);
         string_value(self.take(len)?.to_vec())
@@ -242,7 +251,7 @@ impl Cursor<'_> {
         } else {
           self.be_u32()? as usize
         };
-        self.decode_array(len)?
+        self.decode_array(len, depth + 1)?
       }
       0xde | 0xdf => {
         let len = if head == 0xde {
@@ -250,7 +259,7 @@ impl Cursor<'_> {
         } else {
           self.be_u32()? as usize
         };
-        self.decode_map(len)?
+        self.decode_map(len, depth + 1)?
       }
       0xe0..=0xff => Value::Number(f64::from(head as i8)),
       _ => return Err(Error::Runtime("unsupported msgpack type")),
@@ -274,30 +283,30 @@ impl Cursor<'_> {
     })
   }
 
-  fn decode_array(&mut self, len: usize) -> Result<Value> {
+  fn decode_array(&mut self, len: usize, depth: u32) -> Result<Value> {
     let table = Table::new_shared();
     {
       let mut table = table.borrow_mut();
       for idx in 1..=len {
-        let value = self.decode()?;
+        let value = self.decode(depth)?;
         table.raw_set(Key::Number(Key::number_bits(idx as f64)), value);
       }
     }
     Ok(Value::Table(table))
   }
 
-  fn decode_map(&mut self, len: usize) -> Result<Value> {
+  fn decode_map(&mut self, len: usize, depth: u32) -> Result<Value> {
     let table = Table::new_shared();
     {
       let mut table = table.borrow_mut();
       for _ in 0..len {
-        let key = match self.decode()? {
+        let key = match self.decode(depth)? {
           Value::Str(raw) => Key::Str(raw),
           Value::Number(raw) => Key::Number(Key::number_bits(raw)),
           Value::Bool(raw) => Key::Bool(raw),
           _ => return Err(Error::Runtime("unsupported msgpack map key")),
         };
-        let value = self.decode()?;
+        let value = self.decode(depth)?;
         table.raw_set(key, value);
       }
     }

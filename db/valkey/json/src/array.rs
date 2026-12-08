@@ -106,8 +106,10 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         let Some(old) = old else {
           return Ok((None, None));
         };
-        let Ok(item) = single_match(old, &path) else {
-          return Ok((Some(old.clone()), None));
+        let item = match single_match(old, &path) {
+          Ok(item) => item,
+          Err(Error::PathMulti) => return Err(Error::PathMulti),
+          Err(_) => return Ok((Some(old.clone()), None)),
         };
         let mut root = doc_value(old)?;
         let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
@@ -116,9 +118,13 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         let Some(array) = slot.as_array_mut() else {
           return Err(Error::NotArray);
         };
-        let Some(pos) = resolve_index(index.unwrap_or(-1), array.len()) else {
+        if array.is_empty() {
           return Ok((Some(old.clone()), None));
-        };
+        }
+        let len = array.len() as i64;
+        let raw = index.unwrap_or(-1);
+        let resolved = if raw < 0 { len + raw } else { raw };
+        let pos = resolved.clamp(0, len - 1) as usize;
         let popped = array[pos].clone();
         array.remove(pos);
         let text = sonic_rs::to_string(&popped).map_err(|err| Error::Text(err.to_string()))?;
@@ -174,8 +180,10 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     let Some(doc) = self.doc(key).await? else {
       return Ok(-1);
     };
-    let Ok(item) = single_match(&doc, &path) else {
-      return Ok(-1);
+    let item = match single_match(&doc, &path) {
+      Ok(item) => item,
+      Err(Error::PathMulti) => return Err(Error::PathMulti),
+      Err(_) => return Ok(-1),
     };
     let Some(container) = item.val.as_container() else {
       return Err(Error::NotArray);
@@ -183,11 +191,11 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     let Some(len) = container.array_len() else {
       return Err(Error::NotArray);
     };
-    let Some((first, last)) = search_bound(start, stop, len) else {
+    let Some((first, end)) = search_bound(start, stop, len) else {
       return Ok(-1);
     };
     let target = query_doc.as_ref().as_value();
-    for idx in first..=last {
+    for idx in first..end {
       if let Some(child) = container.get_index_usize(idx)
         && value_eq(child, target)
       {
@@ -203,15 +211,6 @@ fn parse_text_li(value_li: &[&str]) -> Result<Vec<Value>> {
     .iter()
     .map(|raw| parse_text(raw.as_bytes()))
     .collect()
-}
-
-fn resolve_index(index: i64, len: usize) -> Option<usize> {
-  if index < 0 {
-    let abs = usize::try_from(index.unsigned_abs()).ok()?;
-    (abs <= len).then(|| len - abs)
-  } else {
-    usize::try_from(index).ok().filter(|idx| *idx < len)
-  }
 }
 
 fn resolve_insert(index: i64, len: usize) -> Option<usize> {
@@ -246,6 +245,8 @@ fn trim_bound(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
   Some((usize::try_from(first).ok()?, usize::try_from(last).ok()?))
 }
 
+/// Resolves an inclusive start and an exclusive stop; `stop == 0` means the
+/// array tail, matching Valkey JSON and Kvrocks.
 fn search_bound(start: Option<i64>, stop: Option<i64>, len: usize) -> Option<(usize, usize)> {
   let len_i = i64::try_from(len).ok()?;
   if len_i == 0 {
@@ -255,12 +256,13 @@ fn search_bound(start: Option<i64>, stop: Option<i64>, len: usize) -> Option<(us
     value if value < 0 => (len_i + value).max(0),
     value => value,
   };
-  let last = match stop.unwrap_or(len_i - 1) {
-    value if value < 0 => len_i + value,
-    value => value.min(len_i - 1),
+  let end = match stop.unwrap_or(len_i) {
+    0 => len_i,
+    value if value < 0 => (len_i + value).max(0),
+    value => value.min(len_i),
   };
-  if first >= len_i || first > last || last < 0 {
+  if first >= len_i || first >= end || end <= 0 {
     return None;
   }
-  Some((usize::try_from(first).ok()?, usize::try_from(last).ok()?))
+  Some((usize::try_from(first).ok()?, usize::try_from(end).ok()?))
 }

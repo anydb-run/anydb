@@ -126,14 +126,23 @@ pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
 pub(crate) fn clear_value(value: &mut Value) -> bool {
   match value.get_type() {
     JsonType::Object => {
+      if value.as_object().is_some_and(|obj| obj.is_empty()) {
+        return false;
+      }
       *value = Value::from(Object::new());
       true
     }
     JsonType::Array => {
+      if value.as_array().is_some_and(|array| array.is_empty()) {
+        return false;
+      }
       *value = Value::new_array();
       true
     }
     JsonType::Number => {
+      if value.as_f64() == Some(0.0) {
+        return false;
+      }
       *value = Value::from(0_i64);
       true
     }

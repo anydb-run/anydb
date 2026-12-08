@@ -258,6 +258,8 @@ impl<C: CatalogView> Binder<'_, C> {
     all: bool,
     array: ExprAstId,
   ) -> Result<ExprId> {
+    // `NOT LIKE ANY` arrives as `!~~` / `!~~*`, so the evaluator negates
+    // each element comparison instead of negating the whole quantifier.
     let code = match op.trim() {
       "=" => 0,
       "<>" | "!=" => 1,
@@ -267,6 +269,8 @@ impl<C: CatalogView> Binder<'_, C> {
       ">=" => 5,
       "~~" => 6,
       "~~*" => 7,
+      "!~~" => 8,
+      "!~~*" => 9,
       _ => return Err(Error::Unsupported("quantified comparison")),
     };
     let left = self.bind_expr(arena, expr)?;
@@ -276,7 +280,7 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let left_ty = self.ty_of(left).sql_type;
     let arr_ty = self.ty_of(array).sql_type;
-    let (left, array) = if matches!(code, 6 | 7) {
+    let (left, array) = if (6..=9).contains(&code) {
       let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
       let array = self.cast_expr(array, SqlType::TextArray, CastContext::Assignment)?;
       (left, array)

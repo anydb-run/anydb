@@ -147,7 +147,7 @@ fn random<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<
   if low < 1.0 {
     return Err(Error::Runtime("interval is empty"));
   }
-  Ok(Value::Number(1.0 + (bits % (low as u64)).max(1) as f64))
+  Ok(Value::Number(1.0 + (bits % (low as u64).max(1)) as f64))
 }
 
 fn frexp(raw: f64) -> (f64, i32) {

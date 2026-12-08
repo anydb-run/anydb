@@ -258,6 +258,64 @@ fn debug_and_resp_projections() {
 }
 
 #[test]
+fn get_and_mget_return_arrays_for_multi_matches() {
+  let engine = engine();
+  set(
+    &engine,
+    b"k",
+    "$",
+    r#"{"a":{"a":1},"arr":[{"x":1},{"x":2},{"x":3}]}"#,
+  );
+  assert_eq!(
+    text(&engine, b"k", "$..a").as_deref(),
+    Some(r#"[{"a":1},1]"#)
+  );
+  assert_eq!(
+    text(&engine, b"k", "$.arr[*]").as_deref(),
+    Some(r#"[{"x":1},{"x":2},{"x":3}]"#)
+  );
+  assert_eq!(
+    text(&engine, b"k", "$.arr[?(@.x > 1)]").as_deref(),
+    Some(r#"[{"x":2},{"x":3}]"#)
+  );
+  set(&engine, b"m", "$", r#"{"arr":[1,2]}"#);
+  let out = block_on(engine.mget(&[b"m".to_vec()], "$.arr[*]")).unwrap();
+  assert_eq!(out, vec![Some("[1,2]".to_owned())]);
+}
+
+#[test]
+fn merge_null_patch_deletes_and_strips_root_nulls() {
+  let engine = engine();
+  set(&engine, b"k", "$", r#"{"a":{"b":1},"c":2}"#);
+  block_on(engine.merge(b"k", "$.a", b"null")).unwrap();
+  assert_eq!(text(&engine, b"k", "$").as_deref(), Some(r#"{"c":2}"#));
+  block_on(engine.merge(b"new", "$", br#"{"x":null,"y":1}"#)).unwrap();
+  assert_eq!(text(&engine, b"new", "$").as_deref(), Some(r#"{"y":1}"#));
+}
+
+#[test]
+fn del_orders_mixed_key_and_index_locations() {
+  let engine = engine();
+  set(&engine, b"k", "$", r#"{"a":[1,2,3],"b":1,"c":[4,5]}"#);
+  assert_eq!(
+    block_on(engine.del(b"k", &["$.a[0]", "$.b", "$.c[1]"])).unwrap(),
+    3
+  );
+  assert_eq!(
+    text(&engine, b"k", "$").as_deref(),
+    Some(r#"{"a":[2,3],"c":[4]}"#)
+  );
+}
+
+#[test]
+fn descendant_set_applies_matches_bottom_up() {
+  let engine = engine();
+  set(&engine, b"k", "$", r#"{"a":{"a":2}}"#);
+  assert!(set(&engine, b"k", "$..a", "1"));
+  assert_eq!(text(&engine, b"k", "$").as_deref(), Some(r#"{"a":1}"#));
+}
+
+#[test]
 fn malformed_documents_and_paths_fail() {
   let engine = engine();
   let err = block_on(engine.set(b"k", "$", b"{", SetCfg::default())).unwrap_err();

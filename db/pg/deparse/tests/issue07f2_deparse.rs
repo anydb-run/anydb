@@ -37,6 +37,17 @@ fn quantified_subquery_does_not_double_wrap() {
 }
 
 #[test]
+fn not_like_any_keeps_the_negation() {
+  let out = deparse_expr_sql("x NOT LIKE ANY(ARRAY['a%'])").expect("deparse not like any");
+  assert!(out.contains("NOT LIKE ANY"), "{out}");
+  assert_parses(&format!("SELECT {out}"));
+
+  let out = deparse_expr_sql("x NOT ILIKE ANY(ARRAY['a%'])").expect("deparse not ilike any");
+  assert!(out.contains("NOT ILIKE ANY"), "{out}");
+  assert_parses(&format!("SELECT {out}"));
+}
+
+#[test]
 fn create_function_keeps_or_replace() {
   let plain = deparse_sql("CREATE FUNCTION f() RETURNS int4 LANGUAGE sql AS 'SELECT 1'")
     .expect("deparse create function");

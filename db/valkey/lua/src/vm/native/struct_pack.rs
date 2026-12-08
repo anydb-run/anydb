@@ -170,7 +170,7 @@ fn float_op(op_li: &mut Vec<Op>, size: u8, endian: Endian, align: usize) {
 fn size(op_li: &[Op]) -> Option<usize> {
   let mut offset = 0usize;
   for op in op_li {
-    offset = align_to(offset, op.align);
+    offset = align_to(offset, align_step(op));
     offset += match op.kind {
       Kind::Pad => 1,
       Kind::Int { size, .. } | Kind::Float(size) => usize::from(size),
@@ -179,6 +179,15 @@ fn size(op_li: &[Op]) -> Option<usize> {
     };
   }
   Some(offset)
+}
+
+/// Alignment step of one item: capped by the item size, and skipped for
+/// byte-oriented kinds like the reference C implementation.
+fn align_step(op: &Op) -> usize {
+  match op.kind {
+    Kind::Pad | Kind::CStr | Kind::Fixed(_) | Kind::Prefix => 1,
+    Kind::Int { size, .. } | Kind::Float(size) => op.align.min(usize::from(size)),
+  }
 }
 
 fn align_to(offset: usize, align: usize) -> usize {
@@ -192,9 +201,8 @@ fn align_to(offset: usize, align: usize) -> usize {
 fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
   let mut arg_idx = 1usize;
-  let mut last_int: Option<i64> = None;
   for op in op_li {
-    out.resize(align_to(out.len(), op.align), 0);
+    out.resize(align_to(out.len(), align_step(op)), 0);
     match op.kind {
       Kind::Pad => out.push(0),
       Kind::Int { size, signed } => {
@@ -203,7 +211,6 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
           .ok_or(Error::Runtime("number expected"))?;
         arg_idx += 1;
         let value = raw as i64;
-        last_int = Some(value);
         write_int(&mut out, value as u64, size, op.endian, signed);
       }
       Kind::Float(size) => {
@@ -242,8 +249,7 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
           .to_bytes()
           .ok_or(Error::Runtime("string expected"))?;
         arg_idx += 1;
-        let len = last_int.unwrap_or(0).max(0) as usize;
-        write_fixed(&mut out, &raw, len);
+        out.extend_from_slice(&raw);
       }
     }
   }
@@ -274,7 +280,7 @@ fn unpack(op_li: &[Op], raw: &[u8]) -> Result<Vec<Value>> {
   let mut at = 0usize;
   let mut last_int: Option<i64> = None;
   for op in op_li {
-    at = align_to(at, op.align);
+    at = align_to(at, align_step(op));
     match op.kind {
       Kind::Pad => at += 1,
       Kind::Int { size, signed } => {

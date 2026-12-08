@@ -111,9 +111,23 @@ fn clear_counts_only_changed_values() {
     b"k",
     r#"{"n":7,"s":"x","o":{"a":1},"b":true,"e":{}}"#,
   );
-  assert_eq!(block_on(engine.clear(b"k", "$.*")).unwrap(), 4);
+  assert_eq!(block_on(engine.clear(b"k", "$.*")).unwrap(), 3);
   assert_eq!(
     text(&engine, b"k", "$").as_deref(),
     Some(r#"{"b":true,"e":{},"n":0,"o":{},"s":""}"#)
   );
+}
+
+#[test]
+fn string_and_bool_commands_reject_multi_match() {
+  let engine = engine();
+  seed(&engine, b"k", r#"{"s":["a","b"],"t":[true,false]}"#);
+  assert!(matches!(
+    block_on(engine.str_append(b"k", "$.s[*]", "x")).unwrap_err(),
+    Error::PathMulti
+  ));
+  assert!(matches!(
+    block_on(engine.toggle(b"k", "$.t[*]")).unwrap_err(),
+    Error::PathMulti
+  ));
 }

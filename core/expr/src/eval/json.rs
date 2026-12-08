@@ -447,6 +447,11 @@ fn exists_any_all<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
   let mut result = all;
   for index in 0..keys.len() {
     let Some(key) = keys.get_str(index) else {
+      // A NULL key can never be present; `?&` is an all-of test, so it fails
+      // immediately, while `?|` keeps looking at the remaining keys.
+      if all {
+        return Ok(Datum::Bool(false));
+      }
       continue;
     };
     let hit = exists(&value, key);

@@ -362,6 +362,7 @@ impl<'a> Parser<'a> {
         expr: lhs,
         op: LocalHipStr::borrowed(text),
         all,
+        negated: false,
         array,
         span: self.span_from(start),
       })));
@@ -439,10 +440,17 @@ impl<'a> Parser<'a> {
     }
     let pattern = self.parse_expr_bp(BP_BETWEEN)?;
     if let Some((all, array)) = self.quantified_pattern(pattern) {
+      let op = match (negated, case_insensitive) {
+        (true, true) => "!~~*",
+        (true, false) => "!~~",
+        (false, true) => "~~*",
+        (false, false) => "~~",
+      };
       return Ok(self.arena.push_expr(Expr::Quantified {
         expr: lhs,
-        op: LocalHipStr::borrowed(if case_insensitive { "~~*" } else { "~~" }),
+        op: LocalHipStr::borrowed(op),
         all,
+        negated,
         array,
         span: self.span_from(start),
       }));

@@ -208,6 +208,9 @@ impl FunctionRegistry {
     }
     let mut func_li = Vec::with_capacity(reg_li.len());
     for reg in reg_li {
+      if self.find(&reg.name).is_some() {
+        return Err(Error::Runtime("function already exists"));
+      }
       if func_li.iter().any(|item: &FuncEntry| item.name == reg.name) {
         return Err(Error::Runtime("function already exists"));
       }

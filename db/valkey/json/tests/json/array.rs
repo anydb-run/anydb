@@ -122,3 +122,50 @@ fn array_commands_reject_non_array_paths() {
     Error::NotArray
   ));
 }
+
+#[test]
+fn pop_and_index_propagate_multi_match() {
+  let engine = engine();
+  seed(&engine, b"k", r#"{"a":[1,2]}"#);
+  assert!(matches!(
+    block_on(engine.arr_pop(b"k", "$.a[*]", None)).unwrap_err(),
+    Error::PathMulti
+  ));
+  assert!(matches!(
+    block_on(engine.arr_index(b"k", "$.a[*]", "1", None, None)).unwrap_err(),
+    Error::PathMulti
+  ));
+}
+
+#[test]
+fn arr_index_stop_is_exclusive_and_zero_means_tail() {
+  let engine = engine();
+  seed(&engine, b"k", r#"{"a":[5,1]}"#);
+  assert_eq!(
+    block_on(engine.arr_index(b"k", "$.a", "1", None, Some(1))).unwrap(),
+    -1
+  );
+  assert_eq!(
+    block_on(engine.arr_index(b"k", "$.a", "1", None, Some(2))).unwrap(),
+    1
+  );
+  assert_eq!(
+    block_on(engine.arr_index(b"k", "$.a", "1", None, Some(0))).unwrap(),
+    1
+  );
+}
+
+#[test]
+fn arr_pop_clamps_out_of_range_indices() {
+  let engine = engine();
+  seed(&engine, b"k", r#"{"a":[1,2,3]}"#);
+  assert_eq!(
+    block_on(engine.arr_pop(b"k", "$.a", Some(10))).unwrap(),
+    Some("3".to_owned())
+  );
+  assert_eq!(
+    block_on(engine.arr_pop(b"k", "$.a", Some(-10))).unwrap(),
+    Some("1".to_owned())
+  );
+  assert_eq!(text(&engine, b"k", "$.a").as_deref(), Some("[2]"));
+}

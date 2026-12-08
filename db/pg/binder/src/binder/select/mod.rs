@@ -90,6 +90,30 @@ impl<C: CatalogView> Binder<'_, C> {
         body
       }
     };
+    // A bare `unknown` output has no wire type; PostgreSQL reports `text`.
+    // Resolve it once for the whole body, after any set operation has had the
+    // chance to unify its branches against the other side.
+    if body
+      .col_li
+      .iter()
+      .any(|col| col.sql_type == SqlType::Unknown)
+    {
+      let target_li: Vec<SqlType> = body
+        .col_li
+        .iter()
+        .map(|col| {
+          if col.sql_type == SqlType::Unknown {
+            SqlType::Text
+          } else {
+            col.sql_type
+          }
+        })
+        .collect();
+      body.plan = self.cast_body_output(body.plan, &body.col_li, &target_li)?;
+      for (col, sql_type) in body.col_li.iter_mut().zip(target_li.iter()) {
+        col.sql_type = *sql_type;
+      }
+    }
     body = self.bind_limit(arena, stmt.limit, stmt.offset, stmt.fetch, body)?;
     self.bind_locking(arena, stmt.locking_li, body.plan)?;
     if pushed {

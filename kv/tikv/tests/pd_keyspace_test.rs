@@ -405,23 +405,23 @@ fn keyspace_meta(name: &str, state: KeyspaceState) -> KeyspaceMeta {
 
 /// Keyspace source that is already `DISABLED` and flips to `ENABLED`.
 struct EnablingKeyspace {
-  loads: Cell<u32>,
-  creates: Cell<u32>,
+  load_cnt: Cell<u32>,
+  create_cnt: Cell<u32>,
 }
 
 impl EnablingKeyspace {
   fn new() -> Self {
     Self {
-      loads: Cell::new(0),
-      creates: Cell::new(0),
+      load_cnt: Cell::new(0),
+      create_cnt: Cell::new(0),
     }
   }
 }
 
 impl KeyspaceSource for EnablingKeyspace {
   async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
-    let seen = self.loads.get();
-    self.loads.set(seen + 1);
+    let seen = self.load_cnt.get();
+    self.load_cnt.set(seen + 1);
     let state = if seen == 0 {
       KeyspaceState::Disabled
     } else {
@@ -431,7 +431,7 @@ impl KeyspaceSource for EnablingKeyspace {
   }
 
   async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
-    self.creates.set(self.creates.get() + 1);
+    self.create_cnt.set(self.create_cnt.get() + 1);
     Err(KvError::Conflict)
   }
 }
@@ -445,7 +445,7 @@ fn resolve_keyspace_waits_for_a_disabled_keyspace_to_enable() -> TestResult {
     let codec = resolve_keyspace(&source, &scope, true).await?;
     assert_eq!(codec.id().get(), 9);
     assert_eq!(codec.name(), "split");
-    assert_eq!(source.creates.get(), 0);
+    assert_eq!(source.create_cnt.get(), 0);
     Ok::<(), KvError>(())
   })?;
   Ok(())
@@ -453,21 +453,21 @@ fn resolve_keyspace_waits_for_a_disabled_keyspace_to_enable() -> TestResult {
 
 /// Keyspace source that loses the create race and enables asynchronously.
 struct SplitKeyspace {
-  loads: Cell<u32>,
+  load_cnt: Cell<u32>,
 }
 
 impl SplitKeyspace {
   fn new() -> Self {
     Self {
-      loads: Cell::new(0),
+      load_cnt: Cell::new(0),
     }
   }
 }
 
 impl KeyspaceSource for SplitKeyspace {
   async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
-    let seen = self.loads.get();
-    self.loads.set(seen + 1);
+    let seen = self.load_cnt.get();
+    self.load_cnt.set(seen + 1);
     let meta = match seen {
       0 | 1 => None,
       2 => Some(keyspace_meta(name, KeyspaceState::Disabled)),
@@ -490,7 +490,7 @@ fn resolve_keyspace_waits_after_a_concurrent_create_lost_the_race() -> TestResul
     let codec = resolve_keyspace(&source, &scope, true).await?;
     assert_eq!(codec.id().get(), 9);
     assert_eq!(codec.name(), "split");
-    assert_eq!(source.loads.get(), 4);
+    assert_eq!(source.load_cnt.get(), 4);
     Ok::<(), KvError>(())
   })?;
   Ok(())
@@ -501,19 +501,19 @@ fn resolve_keyspace_rejects_a_disabled_keyspace_without_auto_create() -> TestRes
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     struct DisabledKeyspace {
-      creates: Cell<u32>,
+      create_cnt: Cell<u32>,
     }
     impl KeyspaceSource for DisabledKeyspace {
       async fn load_keyspace(&self, name: &str) -> Result<Option<KeyspaceMeta>, KvError> {
         Ok(Some(keyspace_meta(name, KeyspaceState::Disabled)))
       }
       async fn create_keyspace(&self, _name: &str) -> Result<(), KvError> {
-        self.creates.set(self.creates.get() + 1);
+        self.create_cnt.set(self.create_cnt.get() + 1);
         Ok(())
       }
     }
     let source = DisabledKeyspace {
-      creates: Cell::new(0),
+      create_cnt: Cell::new(0),
     };
     let scope = RootScope::named("split").map_err(|_| KvError::InvalidKeyspace("bad scope"))?;
     let err = resolve_keyspace(&source, &scope, false).await;
@@ -521,7 +521,7 @@ fn resolve_keyspace_rejects_a_disabled_keyspace_without_auto_create() -> TestRes
       err,
       Err(KvError::InvalidKeyspace("keyspace is not enabled"))
     ));
-    assert_eq!(source.creates.get(), 0);
+    assert_eq!(source.create_cnt.get(), 0);
     Ok::<(), KvError>(())
   })?;
   Ok(())

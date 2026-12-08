@@ -184,6 +184,8 @@ pub enum Expr<'a> {
     op: LocalHipStr<'a>,
     /// Whether `ALL` was used; `ANY` and `SOME` leave this false.
     all: bool,
+    /// Whether the pattern operator was negated (`NOT LIKE ANY`).
+    negated: bool,
     /// Array or subquery operand.
     array: ExprAstId,
     /// Source span.

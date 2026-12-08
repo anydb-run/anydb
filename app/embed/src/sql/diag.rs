@@ -28,7 +28,7 @@ pub(super) fn plan_diag(err: PlanError) -> Box<PgDiag> {
   Box::new(err.to_diag())
 }
 
-pub(super) fn store_error_diag(err: StoreError) -> Box<PgDiag> {
+pub(crate) fn store_error_diag(err: StoreError) -> Box<PgDiag> {
   let message = match &err {
     StoreError::Serialization(_) => {
       String::from("could not serialize access due to read/write dependencies among transactions")

@@ -247,10 +247,85 @@ fn interval_arithmetic_binds_to_interval() -> Result<(), Error> {
     "SELECT interval '1 day' * 2",
     "SELECT 2 * interval '1 day'",
     "SELECT interval '1 day' / 2",
+    "SELECT interval '1 day' * '2'",
+    "SELECT interval '1 day' * $1",
     "SELECT -interval '1 day'",
   ] {
     let plan = bind(sql)?;
     assert_eq!(out_type(&plan, 0), Some(SqlType::Interval), "{sql}");
+  }
+  Ok(())
+}
+
+#[test]
+fn window_array_agg_keeps_the_element_type() -> Result<(), Error> {
+  let plan = bind("SELECT array_agg(id) OVER () FROM win")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Int4Array));
+  Ok(())
+}
+
+#[test]
+fn trunc_numeric_keeps_the_numeric_type() -> Result<(), Error> {
+  let plan = bind("SELECT trunc(1.29::numeric, 1)")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Numeric));
+  // The float form still widens to float8.
+  let plan = bind("SELECT trunc(1.5)")?;
+  assert_eq!(out_type(&plan, 0), Some(SqlType::Float8));
+  Ok(())
+}
+
+#[test]
+fn set_operations_resolve_untyped_branches() -> Result<(), Error> {
+  for (sql, expected) in [
+    ("SELECT '1' UNION SELECT 2", SqlType::Int4),
+    ("SELECT NULL UNION SELECT 1", SqlType::Int4),
+  ] {
+    let plan = bind(sql)?;
+    assert_eq!(out_type(&plan, 0), Some(expected), "{sql}");
+  }
+  Ok(())
+}
+
+#[test]
+fn view_infers_schema_qualified_cast_types() -> Result<(), Error> {
+  let schema = SchemaSnapshot::from_ddl(
+    "CREATE VIEW v AS SELECT 1::pg_catalog.int4 AS a, \
+     CAST('x' AS pg_catalog.text[]) AS b",
+  )?;
+  let view = schema
+    .view_li()
+    .first()
+    .ok_or_else(|| Error::Internal("missing view"))?;
+  assert_eq!(view.col_li[0].sql_type, SqlType::Int4);
+  assert_eq!(view.col_li[1].sql_type, SqlType::TextArray);
+  Ok(())
+}
+
+#[test]
+fn not_like_any_keeps_the_negated_operator() -> Result<(), Error> {
+  for (sql, func) in [
+    (
+      "SELECT id FROM win WHERE CAST(v AS text) NOT LIKE ANY(ARRAY['1%'])",
+      FuncId::ArrayAnyOp,
+    ),
+    (
+      "SELECT id FROM win WHERE CAST(v AS text) NOT LIKE ALL(ARRAY['1%'])",
+      FuncId::ArrayAllOp,
+    ),
+  ] {
+    let plan = bind(sql)?;
+    let (start, _) = func_call(&plan, func).ok_or_else(|| Error::Internal("missing quantifier"))?;
+    let code_id = *plan
+      .expr_arg_li
+      .get(start as usize + 2)
+      .ok_or_else(|| Error::Internal("missing operator code"))?;
+    assert!(
+      matches!(
+        plan.expr_node_li.get(code_id.index()),
+        Some(ExprNode::Int4(8))
+      ),
+      "{sql}"
+    );
   }
   Ok(())
 }

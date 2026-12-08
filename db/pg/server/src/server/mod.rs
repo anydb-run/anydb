@@ -141,7 +141,7 @@ const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Interval between cross-node cancel listener polls.
 ///
 /// A cancel signal is only latency-sensitive after `pg_cancel_backend`; polling
-/// every 100 ms keeps an idle core from paying the catalog scan five times as
+/// every 250 ms keeps an idle core from paying the catalog scan twelve times as
 /// often as a notify poll.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 

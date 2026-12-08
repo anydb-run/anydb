@@ -297,6 +297,7 @@ impl EngineCtx {
       );
     }
     self.table_store.borrow_mut().clear();
+    self.schema_fence_lease.borrow_mut().clear();
     self.dir_dirty.set(false);
     // Sessions cache the catalog snapshot by epoch, so a reload must advance
     // it or the next statement keeps resolving against the pre-DDL directory.

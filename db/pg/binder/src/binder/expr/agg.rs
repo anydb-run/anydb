@@ -333,6 +333,10 @@ impl<C: CatalogView> Binder<'_, C> {
         ),
         AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
         AggFunc::StringAgg => SqlType::Text,
+        AggFunc::ArrayAgg => arg
+          .map(|expr| self.ty_of(expr).sql_type)
+          .filter(|ty| *ty != SqlType::Unknown)
+          .map_or(SqlType::TextArray, SqlType::array_of),
         AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
         AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
         _ => arg
@@ -678,6 +682,7 @@ pub(super) fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool 
     FuncId::Btrim | FuncId::Ltrim | FuncId::Rtrim => (1..=2).contains(&arg_cnt),
     FuncId::Like | FuncId::LikeInsensitive => (2..=3).contains(&arg_cnt),
     FuncId::Age => (1..=2).contains(&arg_cnt),
+    FuncId::Trunc => (1..=2).contains(&arg_cnt),
     FuncId::Greatest | FuncId::Least => arg_cnt >= 1,
     _ => true,
   }

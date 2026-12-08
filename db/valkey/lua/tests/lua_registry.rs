@@ -144,3 +144,20 @@ fn duplicate_library_loads_are_rejected() {
     .expect("first load");
   assert!(vm.function_load(&mut registry, LIBRARY, &abort).is_err());
 }
+
+#[test]
+fn function_names_are_unique_across_libraries() {
+  let mut registry = FunctionRegistry::new();
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  const FIRST: &[u8] =
+    b"#!lua name=lib_a\nredis.register_function('shared', function() return 1 end)\n";
+  const SECOND: &[u8] =
+    b"#!lua name=lib_b\nredis.register_function('shared', function() return 2 end)\n";
+  vm.function_load(&mut registry, FIRST, &abort)
+    .expect("first library loads");
+  let err = vm
+    .function_load(&mut registry, SECOND, &abort)
+    .expect_err("shared name must be rejected");
+  assert!(matches!(err, Error::Runtime("function already exists")));
+}

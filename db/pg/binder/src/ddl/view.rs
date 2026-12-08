@@ -110,14 +110,23 @@ fn infer_view_type(parsed: &Parsed<'_>, expr_id: ExprAstId, table_li: &[TableSna
       found
     }
     Expr::Cast { type_name: id, .. } => {
-      let Node::Type(TypeName { builtin, name, .. }) = parsed.arena.node(*id) else {
+      let Node::Type(TypeName {
+        builtin,
+        name,
+        array_dim,
+        ..
+      }) = parsed.arena.node(*id)
+      else {
         return SqlType::Unknown;
       };
-      builtin
+      let name_li = name_text(parsed, *name);
+      let ty = builtin
         .as_ref()
         .copied()
-        .or_else(|| resolve_type_text(&name_text(parsed, *name).join(" ")))
-        .unwrap_or(SqlType::Unknown)
+        .or_else(|| resolve_type_text(&name_li.join(".")))
+        .or_else(|| resolve_type_text(&name_li.join(" ")))
+        .unwrap_or(SqlType::Unknown);
+      if *array_dim > 0 { ty.array_of() } else { ty }
     }
     Expr::Literal { lit, .. } => match lit {
       Literal::Bool(_) => SqlType::Bool,

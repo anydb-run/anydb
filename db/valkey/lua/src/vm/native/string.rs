@@ -199,6 +199,9 @@ fn match_value(arg_li: &[Value]) -> Result<Vec<Value>> {
   let src = bytes_arg(arg_li, 0)?;
   let pat = bytes_arg(arg_li, 1)?;
   let init = init_index(arg_li, src.len());
+  if init > src.len() {
+    return Ok(vec![Value::Nil]);
+  }
   let Some(found) = pattern::find(&src, &pat, init, false) else {
     return Ok(vec![Value::Nil]);
   };

@@ -4,7 +4,8 @@ use std::error::Error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr, ValuesExec,
+  AggSpec, AggregateExec, DataRow, ExecContext, NoSysViewProvider, PhysExec, ScalarExpr,
+  ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::PgDialect;
@@ -83,6 +84,42 @@ fn json_object_agg_keeps_pair_order() -> TestResult<()> {
     spec.delim = Some(ScalarExpr::col(1));
     let out = aggregate(spec, input, SqlType::Json).await?;
     assert_eq!(out, OwnedDatum::Text(r#"{"a":1,"b":2}"#.into()));
+    Ok(())
+  })
+}
+
+#[test]
+fn json_object_agg_window_preserves_pairs() -> TestResult<()> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = value_exec(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Text("a".into()), OwnedDatum::Int8(1)],
+        vec![OwnedDatum::Text("b".into()), OwnedDatum::Int8(2)],
+      ],
+    );
+    let spec = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: Vec::new(),
+      func: WindowFuncSpec::AggregatePairExpr(
+        AggFunc::JsonObjectAgg,
+        ScalarExpr::col(0),
+        ScalarExpr::col(1),
+      ),
+      frame: None,
+    };
+    let mut exec = PhysExec::Window(WindowExec::new(
+      input,
+      vec![spec],
+      2,
+      vec![SqlType::Text, SqlType::Int8, SqlType::Json],
+    ));
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let row_li = collect(&mut exec, &mut ctx).await?;
+    let expected = OwnedDatum::Text(r#"{"a":1,"b":2}"#.into());
+    assert_eq!(row_li[0][2], expected);
+    assert_eq!(row_li[1][2], expected);
     Ok(())
   })
 }

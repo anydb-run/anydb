@@ -112,6 +112,42 @@ fn explicit_transaction_reads_its_own_overlay() -> TestResult {
 }
 
 #[test]
+fn point_select_reads_a_partitioned_parent_through_the_generic_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(
+      session
+        .execute("CREATE TABLE fp (id int8 PRIMARY KEY, body text) PARTITION BY RANGE (id)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("CREATE TABLE fp_lo PARTITION OF fp FOR VALUES FROM (0) TO (100)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO fp VALUES (42, 'partitioned')")
+        .await,
+    )?;
+
+    // The row lives in the child table, so the parent store fast path must not
+    // answer this point select.
+    let out = sql(
+      session
+        .execute("SELECT id, body FROM fp WHERE id = 42")
+        .await,
+    )?;
+    assert_eq!(cell(&out, 0, 0), "42");
+    assert_eq!(cell(&out, 0, 1), "partitioned");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn point_update_swaps_columns_from_the_original_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

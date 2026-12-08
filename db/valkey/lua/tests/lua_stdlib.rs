@@ -207,3 +207,81 @@ fn struct_pack_unpack_and_size() {
     39.0
   );
 }
+
+#[test]
+fn math_random_single_argument_stays_within_bounds() {
+  assert_eq!(number("return math.random(1)"), 1.0);
+  assert_eq!(
+    number(
+      "local seen = {} \
+       for i = 1, 64 do \
+         local value = math.random(2) \
+         if value ~= 1 and value ~= 2 then return -1 end \
+         seen[value] = true \
+       end \
+       return (seen[1] and seen[2]) and 1 or 0"
+    ),
+    1.0
+  );
+}
+
+#[test]
+fn struct_prefix_and_alignment_follow_the_c_layout() {
+  assert_eq!(
+    text("return struct.pack('c0', 'abc')"),
+    Box::from(b"abc".as_slice())
+  );
+  assert_eq!(number("return #struct.pack('!4B', 1)"), 1.0);
+  assert_eq!(number("return struct.size('!4B')"), 1.0);
+  assert_eq!(number("return #struct.pack('!4BB', 1, 2)"), 2.0);
+  assert_eq!(number("return struct.size('!4BB')"), 2.0);
+  assert_eq!(
+    number("local p = struct.pack('!4BB', 1, 2) return string.byte(p, 2)"),
+    2.0
+  );
+}
+
+#[test]
+fn cmsgpack_rejects_cycles_and_excessive_nesting() {
+  assert_eq!(
+    number("local t = {} t.self = t local ok = pcall(cmsgpack.pack, t) return ok and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local s = string.rep(string.char(0x91), 130) .. string.char(1) \
+       local ok = pcall(cmsgpack.unpack, s) return ok and 1 or 0"
+    ),
+    0.0
+  );
+}
+
+#[test]
+fn table_sort_treats_equal_keys_as_equal() {
+  assert_eq!(
+    text(
+      "local t = {2, 2, 1, 1, 3, 3} \
+       table.sort(t, function(a, b) return a < b end) \
+       local ordered = true \
+       for i = 2, #t do if t[i - 1] > t[i] then ordered = false end end \
+       return table.concat(t, ',') .. ':' .. tostring(ordered)"
+    ),
+    Box::from(b"1,1,2,2,3,3:true".as_slice())
+  );
+}
+
+#[test]
+fn string_match_returns_nil_for_out_of_range_init() {
+  assert_eq!(
+    number("return (string.match('abc', '$', 10) == nil) and 1 or 0"),
+    1.0
+  );
+}
+
+#[test]
+fn string_format_alternative_general_zero_keeps_precision() {
+  assert_eq!(
+    text("return string.format('%#.2g|%#.1g', 0, 0)"),
+    Box::from(b"0.0|0.".as_slice())
+  );
+}

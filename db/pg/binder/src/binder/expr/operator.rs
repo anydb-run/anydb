@@ -291,6 +291,19 @@ impl<C: CatalogView> Binder<'_, C> {
             to: SqlType::Numeric.name(),
           });
         }
+        // An untyped operand (`'2'` or `$1`) has no runtime type yet; the
+        // interval arithmetic kernel expects a float8 factor or divisor.
+        let (left, right) = match (left_sql_ty, right_sql_ty) {
+          (SqlType::Unknown, _) => (
+            self.cast_expr(left, SqlType::Float8, CastContext::Implicit)?,
+            right,
+          ),
+          (_, SqlType::Unknown) => (
+            left,
+            self.cast_expr(right, SqlType::Float8, CastContext::Implicit)?,
+          ),
+          _ => (left, right),
+        };
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
         let op = if lower == "*" {

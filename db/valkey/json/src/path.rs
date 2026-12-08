@@ -280,13 +280,6 @@ impl<'a> Parser<'a> {
 
   fn parse_filter(&mut self) -> Result<Filter> {
     self.skip_ws();
-    if self.bytes.get(self.pos) == Some(&b'(') {
-      self.pos += 1;
-      let filter = self.parse_or()?;
-      self.skip_ws();
-      self.expect(b')')?;
-      return Ok(filter);
-    }
     self.parse_or()
   }
 
@@ -467,7 +460,7 @@ impl<'a> Parser<'a> {
   fn parse_quoted(&mut self) -> Result<String> {
     let quote = self.bytes[self.pos];
     self.pos += 1;
-    let mut out = String::new();
+    let mut out = Vec::new();
     while let Some(byte) = self.bytes.get(self.pos).copied() {
       self.pos += 1;
       match byte {
@@ -478,21 +471,28 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| Error::Path("unterminated escape".into()))?;
           self.pos += 1;
           match esc {
-            b'\'' => out.push('\''),
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{0008}'),
-            b'f' => out.push('\u{000C}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'u' => out.push(self.parse_unicode_escape()?),
+            b'\'' => out.push(b'\''),
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+              let ch = self.parse_unicode_escape()?;
+              let mut buf = [0_u8; 4];
+              out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
             _ => return Err(Error::Path("unknown string escape".into())),
           }
         }
-        value if value == quote => return Ok(out),
-        value => out.push(char::from(value)),
+        value if value == quote => {
+          return String::from_utf8(out)
+            .map_err(|_| Error::Path("string literal is not utf-8".into()));
+        }
+        value => out.push(value),
       }
     }
     Err(Error::Path("unterminated string literal".into()))

@@ -222,46 +222,57 @@ impl<C: CatalogView> Binder<'_, C> {
         }
       }
       self.strip_fts_config(func, &arg_id_li)?;
-      for (index, &target) in signature.arg_li.iter().enumerate() {
-        if let Some(expr) = arg_id_li.get_mut(index) {
-          let arg_ty = self.ty_of(*expr).sql_type;
-          // A polymorphic array parameter only accepts an array; PostgreSQL
-          // reports no matching overload for a scalar argument.
-          if matches!(target, SqlType::AnyArray | SqlType::AnyCompatibleArray)
-            && !arg_ty.is_array()
-            && !matches!(
-              arg_ty,
-              SqlType::AnyArray | SqlType::AnyCompatibleArray | SqlType::Unknown
-            )
-          {
-            return Err(Error::TypeMismatch {
-              from: arg_ty.name(),
-              to: target.name(),
-            });
-          }
-          if !is_any(target)
-            && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
-              && arg_ty == SqlType::Bytea)
-          {
-            *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
+      // `trunc` and `round` keep a `numeric` first argument exact; only the
+      // optional scale becomes `int4`. Widening to `float8` would lose digits.
+      let numeric_math = matches!(func, FuncId::Trunc | FuncId::Round)
+        && arg_id_li
+          .first()
+          .is_some_and(|expr| self.ty_of(*expr).sql_type == SqlType::Numeric);
+      if numeric_math && let Some(scale) = arg_id_li.get_mut(1) {
+        *scale = self.cast_expr(*scale, SqlType::Int4, CastContext::Implicit)?;
+      }
+      if !numeric_math {
+        for (index, &target) in signature.arg_li.iter().enumerate() {
+          if let Some(expr) = arg_id_li.get_mut(index) {
+            let arg_ty = self.ty_of(*expr).sql_type;
+            // A polymorphic array parameter only accepts an array; PostgreSQL
+            // reports no matching overload for a scalar argument.
+            if matches!(target, SqlType::AnyArray | SqlType::AnyCompatibleArray)
+              && !arg_ty.is_array()
+              && !matches!(
+                arg_ty,
+                SqlType::AnyArray | SqlType::AnyCompatibleArray | SqlType::Unknown
+              )
+            {
+              return Err(Error::TypeMismatch {
+                from: arg_ty.name(),
+                to: target.name(),
+              });
+            }
+            if !is_any(target)
+              && !(matches!(func, FuncId::OctetLength | FuncId::BitLength)
+                && arg_ty == SqlType::Bytea)
+            {
+              *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
+            }
           }
         }
-      }
-      if signature.variadic
-        && let Some(&target) = signature.arg_li.last()
-        && !is_any(target)
-      {
-        let var_target = if matches!(func, FuncId::TsRank | FuncId::TsRankCd) {
-          SqlType::Int4
-        } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
-          SqlType::Bool
-        } else if matches!(func, FuncId::Lpad | FuncId::Rpad) {
-          SqlType::Text
-        } else {
-          target
-        };
-        for expr in arg_id_li.iter_mut().skip(fixed) {
-          *expr = self.cast_expr(*expr, var_target, CastContext::Implicit)?;
+        if signature.variadic
+          && let Some(&target) = signature.arg_li.last()
+          && !is_any(target)
+        {
+          let var_target = if matches!(func, FuncId::TsRank | FuncId::TsRankCd) {
+            SqlType::Int4
+          } else if matches!(func, FuncId::JsonbSet | FuncId::JsonbInsert) {
+            SqlType::Bool
+          } else if matches!(func, FuncId::Lpad | FuncId::Rpad) {
+            SqlType::Text
+          } else {
+            target
+          };
+          for expr in arg_id_li.iter_mut().skip(fixed) {
+            *expr = self.cast_expr(*expr, var_target, CastContext::Implicit)?;
+          }
         }
       }
       let ret = if func == FuncId::StringToArray {
@@ -286,6 +297,8 @@ impl<C: CatalogView> Binder<'_, C> {
             .find(|ty| *ty != SqlType::Unknown)
             .unwrap_or(SqlType::Text)
         }
+      } else if numeric_math {
+        SqlType::Numeric
       } else if is_any(signature.ret) {
         arg_id_li
           .first()

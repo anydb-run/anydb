@@ -232,10 +232,13 @@ fn exponent(raw: f64, prec: usize, upper: bool) -> Vec<u8> {
 
 fn general(raw: f64, prec: usize, upper: bool, alt: bool) -> Vec<u8> {
   if raw == 0.0 {
-    return if alt {
-      b"0.00000".to_vec()
+    if !alt {
+      return b"0".to_vec();
+    }
+    return if prec <= 1 {
+      b"0.".to_vec()
     } else {
-      b"0".to_vec()
+      fixed(raw, prec - 1)
     };
   }
   let exp = raw.abs().log10().floor() as i32;
