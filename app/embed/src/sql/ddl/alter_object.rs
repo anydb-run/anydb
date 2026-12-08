@@ -35,6 +35,106 @@ pub(super) fn rename_to_target(text: &str) -> Option<String> {
   (!name.is_empty()).then_some(name)
 }
 
+/// Applies the modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions.
+pub(super) async fn exec_alter_view(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
+  let parts = node_list_part_li(arena, tbl.name);
+  let (schema_id, view_name) =
+    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+      engine
+        .dir
+        .borrow()
+        .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .is_some()
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!(
+          "view \"{}\" does not exist",
+          parts.last().cloned().unwrap_or_default()
+        ),
+      )
+    })?;
+  for &action_id in arena.list_slice(tbl.action_li) {
+    let Node::AlterAction(action) = arena.node(action_id) else {
+      continue;
+    };
+    if action.kind != AlterActionKind::Rename {
+      continue;
+    }
+    let text = action.span.slice(sql);
+    if text.to_ascii_lowercase().contains("rename column") {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "ALTER VIEW RENAME COLUMN",
+      ));
+    }
+    let Some(new_name) = rename_to_target(text) else {
+      continue;
+    };
+    if new_name == view_name {
+      return Ok(());
+    }
+    let mut entry = {
+      let dir = engine.dir.borrow();
+      if dir
+        .view_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
+        .is_some()
+        || dir
+          .table_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
+          .is_some()
+      {
+        return Err(pg_error(
+          SQLSTATE_DUPLICATE_TABLE,
+          format!("relation \"{new_name}\" already exists"),
+        ));
+      }
+      dir
+        .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
+        .cloned()
+        .ok_or_else(|| {
+          PgDiag::new(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("view \"{view_name}\" does not exist"),
+          )
+        })?
+    };
+    entry.meta.name = LocalHipStr::from(new_name.as_str());
+    catalog_store::delete_view_row(
+      &engine.catalog,
+      auth.tenant_id,
+      auth.db_id,
+      schema_id,
+      entry.meta.view_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+    catalog_store::persist_view_row(&engine.catalog, auth.tenant_id, auth.db_id, &entry, budget)
+      .await
+      .map_err(store_diag)?;
+    let mut dir = engine.dir.borrow_mut();
+    dir.drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
+    dir.insert_view(auth.tenant_id, auth.db_id, entry);
+    return Ok(());
+  }
+  if arena.list_slice(tbl.action_li).is_empty() {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_FEATURE_NOT_SUPPORTED,
+    "ALTER VIEW action",
+  ))
+}
+
 /// Renames one table while keeping its identifier, indexes and constraints.
 pub(super) async fn alter_table_rename(
   engine: &EngineCtx,

@@ -41,10 +41,12 @@ impl<C: CatalogView> Binder<'_, C> {
             Node::NamedArg(arg) => arg.value,
             _ => ExprAstId(item_id.0),
           };
-          // Whole-row references such as `json_agg(t)` and
+          // Whole-row references such as `json_agg(t)`, `array_agg(t)` and
           // `count(_postgrest_t)` name the relation, not one of its columns.
-          if matches!(func, AggFunc::JsonAgg | AggFunc::JsonbAgg)
-            && let Some(col_li) = self.whole_row_ref(arena, expr)
+          if matches!(
+            func,
+            AggFunc::JsonAgg | AggFunc::JsonbAgg | AggFunc::ArrayAgg
+          ) && let Some(col_li) = self.whole_row_ref(arena, expr)
           {
             let object = self.build_row_object(col_li, false)?;
             arg_item_li.push(Some(object));

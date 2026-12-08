@@ -110,15 +110,12 @@ impl<C: CatalogView> Binder<'_, C> {
       FromKind::Function(expr) => self.bind_table_func_from(arena, *expr, false)?,
       FromKind::RowsFrom(list) => self.bind_rows_from(arena, *list, item.with_ordinality)?,
     };
-    let single_unnamed_tf = matches!(item.kind, FromKind::Function(_))
-      && !item.with_ordinality
-      && out.col_li.len() == 1
-      && out
-        .relation_li
-        .first()
-        .is_some_and(|rel| rel.alias == out.col_li[0].name.as_str());
+    // A single-column table function aliased without a column list names its
+    // output column after the table alias, matching PostgreSQL.
+    let single_col_tf =
+      matches!(item.kind, FromKind::Function(_)) && !item.with_ordinality && out.col_li.len() == 1;
     self.apply_alias_with(&mut out, item.alias.as_ref(), arena);
-    if single_unnamed_tf
+    if single_col_tf
       && let Some(alias) = item.alias.as_ref()
       && alias.column_li.is_empty()
       && let Some(col) = out.col_li.first_mut()

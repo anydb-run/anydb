@@ -294,7 +294,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         self.bind_value_row_source(arena, *row_li, table, &target_col_li)?;
       }
       InsertSource::Query(stmt_id) => {
-        let out = self.bind_query_stmt(arena, *stmt_id)?;
+        let out = self.bind_query_stmt_keep_unknown(arena, *stmt_id)?;
         if out.col_li.len() != target_col_li.len() {
           return Err(Error::ColumnCount {
             expected: target_col_li.len(),

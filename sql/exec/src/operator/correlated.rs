@@ -59,8 +59,8 @@ pub enum CorrelatedExecMode {
 pub struct CorrelatedSubqueryPlan {
   /// Evaluation kind.
   pub kind: SubqueryKind,
-  /// Left operand of an `IN` test.
-  pub left: Option<ScalarExpr>,
+  /// Left operands of an `IN` / row-`IN` test.
+  pub left_li: Vec<ScalarExpr>,
   /// Element type collected by an `ARRAY(SELECT ...)` subquery.
   pub elem_ty: SqlType,
   /// Execution strategy (`PerRow` or single-pass hash decorrelation).
@@ -291,7 +291,7 @@ impl CorrelatedSubqueryExec {
               let row_li = match plan.kind {
                 SubqueryKind::Scalar => collect_bounded_async(&mut child, ctx, 2).await?,
                 SubqueryKind::Exists => collect_bounded_async(&mut child, ctx, 1).await?,
-                SubqueryKind::In | SubqueryKind::Array => {
+                SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Array => {
                   Box::pin(collect_all_async(&mut child, ctx)).await?
                 }
               };
@@ -309,13 +309,16 @@ impl CorrelatedSubqueryExec {
                     .unwrap_or(OwnedDatum::Null)
                 }
                 SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
-                SubqueryKind::In => match &plan.left {
+                SubqueryKind::In => match plan.left_li.first() {
                   Some(left) => {
                     let left_value = left.eval_in(&row, ctx)?;
                     in_value(&left_value, &row_li)
                   }
                   None => OwnedDatum::Null,
                 },
+                SubqueryKind::RowIn => {
+                  row_in_value(&plan.left_li, &row, &row_li, ctx)?
+                }
                 SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
               }
             }
@@ -421,6 +424,45 @@ fn in_value(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
     OwnedDatum::Null
   } else {
     OwnedDatum::Bool(false)
+  }
+}
+
+/// Evaluates `(a, b, ...) = ANY (subquery rows)` with SQL three-valued logic.
+fn row_in_value<D: SqlDialect, P: SysViewHostSpi>(
+  left_li: &[ScalarExpr],
+  row: &[OwnedDatum],
+  row_li: &[DataRow],
+  ctx: &ExecContext<D, P>,
+) -> Result<OwnedDatum> {
+  if row_li.is_empty() {
+    return Ok(OwnedDatum::Bool(false));
+  }
+  let mut left_val_li = Vec::with_capacity(left_li.len());
+  for left in left_li {
+    left_val_li.push(left.eval_in(row, ctx)?);
+  }
+  let mut saw_null = false;
+  for candidate in row_li {
+    let mut equal = true;
+    for (left, right) in left_val_li.iter().zip(candidate.iter()) {
+      if left.is_null() || right.is_null() {
+        saw_null = true;
+        equal = false;
+        break;
+      }
+      if cmp_datum(left, right) != Ordering::Equal {
+        equal = false;
+        break;
+      }
+    }
+    if equal {
+      return Ok(OwnedDatum::Bool(true));
+    }
+  }
+  if saw_null {
+    Ok(OwnedDatum::Null)
+  } else {
+    Ok(OwnedDatum::Bool(false))
   }
 }
 

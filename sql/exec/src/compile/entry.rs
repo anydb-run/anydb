@@ -46,6 +46,20 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi> {
 pub trait LeafBuilder {
   /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
   fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec>>>;
+
+  /// Builds the leaf with the enclosing-row stack of a correlated subplan.
+  ///
+  /// Builders that evaluate expressions eagerly (for example set-returning
+  /// table functions) override this to bind depth-1 `OuterRef`s. A builder
+  /// that only reads storage ignores the extra context.
+  fn build_leaf_with_outer(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    _outer: Option<&OuterRowCell>,
+  ) -> Result<Option<Box<PhysExec>>> {
+    self.build_leaf(plan, id)
+  }
 }
 
 impl<F> LeafBuilder for F
@@ -128,4 +142,14 @@ fn scratch_of(plan: &PlanIr) -> (Rc<RefCell<EvalScratch>>, u64) {
   let plan_seq = next_plan_seq();
   let scratch = EvalScratch::with_owner(&PlanIr::as_ref(plan), plan_seq);
   (Rc::new(RefCell::new(scratch)), plan_seq)
+}
+
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, L> {
+  /// Reads one shared enclosing-row stack for a root plan that is itself a
+  /// correlated subquery.
+  #[must_use]
+  pub fn with_outer_shared(mut self, outer: OuterRowCell) -> Self {
+    self.outer_shared = Some(outer);
+    self
+  }
 }

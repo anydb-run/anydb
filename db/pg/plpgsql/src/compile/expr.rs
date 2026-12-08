@@ -98,6 +98,11 @@ impl Compiler {
         let (text, param_li) = self.sql_spec(sql, body, temp_li)?;
         self.host_eval(text.as_str().to_owned(), param_li, body, temp_li)
       }
+      ExprKind::Exists(sql) => {
+        let (text, param_li) = self.sql_spec(sql, body, temp_li)?;
+        let sql = format!("EXISTS ({text})");
+        self.host_eval(sql, param_li, body, temp_li)
+      }
       ExprKind::Unary(op, inner) => {
         let inner = self.lower_expr(inner, body, temp_li)?;
         match op {
@@ -488,6 +493,7 @@ impl Compiler {
         }
       },
       ExprKind::IsNull(..) | ExprKind::IsTruth(..) => Ty::Bool,
+      ExprKind::Exists(_) => Ty::Bool,
       ExprKind::InList { .. } | ExprKind::Between { .. } | ExprKind::Like { .. } => Ty::Bool,
       ExprKind::Case { when_li, .. } => {
         let mut ty = None;

@@ -23,9 +23,10 @@ use anydb_catalog::{
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, cmp_datum,
-  copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env, predicate_holds_env,
+  copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env, expr_subquery_li,
+  predicate_holds_env,
 };
-use anydb_expr::{Error as AnyDbExprError, ExprId};
+use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
   Handle, IndexEntry, IndexKeyBuf, IndexSpec, Row as IndexRow, encode_key_col_into,
   index_prefix_into,
@@ -45,7 +46,7 @@ use anydb_pg_proto::{
 use anydb_plan::{
   BindContext, ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan,
   MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
-  SystemColumn, UpdateNode,
+  SubqueryKind, SystemColumn, UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
@@ -60,7 +61,7 @@ use itoa::Buffer;
 use super::{
   exec_bridge::{
     BridgeCtx, PgHost, assignment_li, build_sys_host_for_part, col_ref_li, encode_pk_handle,
-    exec_diag, execute_query_plan, expr_ref_li, extract_dml_pk_range_li,
+    exec_diag, execute_query_plan, execute_query_plan_outer, expr_ref_li, extract_dml_pk_range_li,
     extract_pk_point_handle_li, flush_exec_host, from_row_image, handle_col, internal, pk_col_li,
     prepare_exec_host, row_handle_for_insert, select_dml_secondary_index, store_diag, to_row_image,
   },
@@ -117,7 +118,7 @@ use trigger::{AfterRowPending, flush_after_row_li};
 use update::run_update;
 use util_bridge::{
   check_abort, command_tag, eval_expr_with_refill, needs_pl_host, store_lock_strength, table_fk_li,
-  table_identity,
+  table_identity, value_row_li,
 };
 
 const SCAN_LIMIT: u32 = u32::MAX;
@@ -213,6 +214,16 @@ pub(crate) async fn run_dml(
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));
   };
+  // A data-modifying CTE attached to a DML root runs before the main
+  // statement, exactly like the query path's pre-pass.
+  if root == plan.root() {
+    for &(cte_plan, _) in &plan.dml_cte_li {
+      if cte_plan == root {
+        continue;
+      }
+      Box::pin(run_dml(bridge, plan, cte_plan, param_li, false, "")).await?;
+    }
+  }
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue {
     param_li: param_li.to_vec(),
@@ -273,5 +284,122 @@ pub(crate) async fn run_dml(
   // flushing, otherwise the staged SPI write set is dropped silently.
   drop(sys_host);
   pinned(|| flush_exec_host(bridge, ext_pl_host)).await?;
+  Ok(out)
+}
+
+/// Returns a slot whose subquery results are pre-evaluated for one filter.
+///
+/// DML filters run outside the generic query pipeline, so an uncorrelated
+/// `WHERE col = (SELECT ...)` needs its subquery result published here.
+pub(super) async fn slot_with_subqueries(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  plan_ref: &PlanRef<'_>,
+  slot: &SlotValue,
+  expr: Option<ExprId>,
+  param_li: &[OwnedDatum],
+) -> PgResult<SlotValue> {
+  let mut out = slot.clone();
+  if let Some(expr) = expr {
+    let subquery_li = subquery_value_li(bridge, plan, plan_ref, &[expr], param_li, None).await?;
+    if !subquery_li.is_empty() {
+      out.subquery_li = subquery_li;
+    }
+  }
+  Ok(out)
+}
+
+/// Pre-evaluates the subqueries of one `RETURNING` expression range.
+pub(super) async fn slot_with_range_subqueries(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  plan_ref: &PlanRef<'_>,
+  slot: &SlotValue,
+  range: Range<u32>,
+  param_li: &[OwnedDatum],
+) -> PgResult<SlotValue> {
+  let expr_li = plan_ref
+    .expr_ref_li
+    .get(range.start as usize..range.end as usize)
+    .unwrap_or_default();
+  let subquery_li = subquery_value_li(bridge, plan, plan_ref, expr_li, param_li, None).await?;
+  let mut out = slot.clone();
+  if !subquery_li.is_empty() {
+    out.subquery_li = subquery_li;
+  }
+  Ok(out)
+}
+
+/// Evaluates every subquery reachable from `expr_li` into a slot vector.
+///
+/// The DML executor evaluates assignment expressions directly, outside the
+/// generic query pipeline, so it must pre-compute their subquery slots. A
+/// `Some` enclosing row binds depth-1 `OuterRef`s, which is how a correlated
+/// `SET col = (SELECT ...)` reads the row being written.
+pub(super) async fn subquery_value_li(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  plan_ref: &PlanRef<'_>,
+  expr_li: &[ExprId],
+  param_li: &[OwnedDatum],
+  outer_row: Option<&[OwnedDatum]>,
+) -> PgResult<Vec<OwnedDatum>> {
+  let mut out: Vec<OwnedDatum> = Vec::new();
+  for &expr in expr_li {
+    for reference in expr_subquery_li(plan_ref, expr) {
+      let row_li = match outer_row {
+        Some(row) => {
+          execute_query_plan_outer(
+            bridge,
+            plan,
+            param_li.to_vec(),
+            reference.plan,
+            row.to_vec(),
+          )
+          .await?
+        }
+        None => {
+          execute_query_plan(bridge, plan, param_li.to_vec(), Some(reference.plan), None).await?
+        }
+      };
+      let value = match reference.kind {
+        SubqueryKind::Scalar => {
+          if row_li.len() > 1 {
+            return Err(pg_error(
+              SQLSTATE_CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression",
+            ));
+          }
+          row_li
+            .first()
+            .and_then(|row| row.first())
+            .cloned()
+            .unwrap_or(OwnedDatum::Null)
+        }
+        SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+        SubqueryKind::Array => {
+          let item_li: Vec<OwnedDatum> = row_li
+            .iter()
+            .map(|row| row.first().cloned().unwrap_or(OwnedDatum::Null))
+            .collect();
+          OwnedDatum::Array(
+            SqlArray::from_owned_slice(reference.elem_ty, &item_li)
+              .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cannot build subquery array"))?,
+          )
+        }
+        _ => {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "subquery form in a DML assignment",
+          ));
+        }
+      };
+      let index = reference.plan.index();
+      if out.len() <= index {
+        out.resize(index.saturating_add(1), OwnedDatum::Null);
+      }
+      out[index] = value;
+    }
+  }
   Ok(out)
 }

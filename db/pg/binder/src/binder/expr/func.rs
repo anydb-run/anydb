@@ -2,11 +2,13 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
-use anydb_parser::{AstArena, ExprAstId, Node, NodeList};
+use anydb_parser::{
+  AstArena, Expr, ExprAstId, FromKind, Node, NodeList, SelectStmt, SetExpr, Stmt,
+};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
-  ir::{AggFunc, ExprTy},
+  ir::{AggFunc, BoundValue, ExprTy, Slot},
 };
 use anydb_plugin_spi::PluginFuncDef;
 
@@ -14,7 +16,11 @@ use super::{
   Binder, CallMod,
   agg::{is_any, variadic_arg_count_valid},
 };
-use crate::binder::{name_text, select::common_type, sys_func::PgSysFunc};
+use crate::binder::{
+  name_text,
+  select::{common_type, star_qualifier, target_name},
+  sys_func::PgSysFunc,
+};
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_func(
@@ -59,6 +65,9 @@ impl<C: CatalogView> Binder<'_, C> {
     if let Some(over) = modifier.over {
       return self.bind_window(arena, &func_name, arg_li, modifier, over);
     }
+    if allow_builtin && func_name == "enum_range" {
+      return self.bind_enum_range(arena, arg_li);
+    }
     if allow_builtin && func_name == "coalesce" {
       return self.bind_coalesce(arena, arg_li);
     }
@@ -73,6 +82,15 @@ impl<C: CatalogView> Binder<'_, C> {
         && let Some(col_li) = self.whole_row_ref(arena, ExprAstId(id.0))
       {
         return self.build_row_object(col_li, true);
+      }
+      // `row_to_json((SELECT alias FROM (SELECT ...) alias))` wraps a
+      // correlated row constructor. Flatten the inner select list instead of
+      // requiring a composite value.
+      if let [id] = node_li
+        && let Node::Expr(expr) = arena.node(*id)
+        && matches!(expr, Expr::Subquery { .. })
+      {
+        return self.bind_row_to_json_subquery(arena, ExprAstId(id.0));
       }
       return Err(Error::UndefinedFunction {
         name: func_name,
@@ -297,6 +315,12 @@ impl<C: CatalogView> Binder<'_, C> {
             .find(|ty| *ty != SqlType::Unknown)
             .unwrap_or(SqlType::Text)
         }
+      } else if func == FuncId::JsonbArrayElements {
+        // A set-returning call in a target list yields one element per row;
+        // the projection executor expands the array the runtime returns.
+        SqlType::Jsonb
+      } else if func == FuncId::JsonbArrayElementsText {
+        SqlType::Text
       } else if numeric_math {
         SqlType::Numeric
       } else if is_any(signature.ret) {
@@ -418,6 +442,192 @@ impl<C: CatalogView> Binder<'_, C> {
       }
     }
     self.catalog.resolve_plugin_func(None, name, arg_ty_li)
+  }
+
+  /// Folds `enum_range(NULL::enum_type)` into the declared label array.
+  ///
+  /// The labels are catalog metadata available at bind time, so the call
+  /// becomes a text array literal instead of a runtime function.
+  pub(super) fn bind_enum_range(
+    &mut self,
+    arena: &AstArena<'_>,
+    arg_li: NodeList,
+  ) -> Result<ExprId> {
+    let node_li = arena.list_slice(arg_li);
+    let Some(&item_id) = node_li.first() else {
+      return Err(Error::UndefinedFunction {
+        name: String::from("enum_range"),
+        arg_li: String::new(),
+      });
+    };
+    let Node::Expr(expr) = arena.node(item_id) else {
+      return Err(Error::UndefinedFunction {
+        name: String::from("enum_range"),
+        arg_li: String::new(),
+      });
+    };
+    let Expr::Cast { type_name, .. } = expr else {
+      return Err(Error::UndefinedFunction {
+        name: String::from("enum_range"),
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
+    };
+    let Node::Type(ty) = arena.node(*type_name) else {
+      return Err(Error::UndefinedFunction {
+        name: String::from("enum_range"),
+        arg_li: self.arg_name_li(arena, arg_li),
+      });
+    };
+    let part_li = name_text(arena, ty.name);
+    let label_li = self
+      .enum_label_li(&part_li)
+      .ok_or_else(|| Error::UndefinedFunction {
+        name: String::from("enum_range"),
+        arg_li: self.arg_name_li(arena, arg_li),
+      })?;
+    let start = self.plan.expr_arg_li.len();
+    for label in label_li {
+      let slot = self.make_slot(Slot::Literal(BoundValue::Text(label)))?;
+      let expr = self.make_expr(
+        ExprNode::Param(slot),
+        ExprTy {
+          sql_type: SqlType::Text,
+          nullable: false,
+        },
+      )?;
+      self.plan.expr_arg_li.push(expr);
+    }
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ArrayMake,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::TextArray,
+        nullable: false,
+      },
+    )
+  }
+
+  /// Flattens `row_to_json((SELECT r FROM (SELECT cols) r))` into a JSON
+  /// object over the derived select list.
+  ///
+  /// The derived select has no `FROM`, so its expressions bind in the current
+  /// scope. This is the shape Listmonk uses to emit one subscriber list row.
+  pub(super) fn bind_row_to_json_subquery(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+  ) -> Result<ExprId> {
+    let Expr::Subquery { query, .. } = arena.expr(expr) else {
+      return Err(Error::UndefinedFunction {
+        name: String::from("row_to_json"),
+        arg_li: String::new(),
+      });
+    };
+    let not_row = || Error::UndefinedFunction {
+      name: String::from("row_to_json"),
+      arg_li: String::new(),
+    };
+    let Stmt::Select(SelectStmt { body, .. }) = arena.stmt(*query) else {
+      return Err(not_row());
+    };
+    let Node::SetExpr(SetExpr::Select(core)) = arena.node(*body) else {
+      return Err(not_row());
+    };
+    let target_li = arena.list_slice(core.target_li);
+    let [target_id] = target_li else {
+      return Err(not_row());
+    };
+    let Node::Target(target) = arena.node(*target_id) else {
+      return Err(not_row());
+    };
+    let Expr::ColumnRef { field_li, .. } = arena.expr(target.expr) else {
+      return Err(not_row());
+    };
+    let part_li = name_text(arena, *field_li);
+    let [row_name] = part_li.as_slice() else {
+      return Err(not_row());
+    };
+    let from_li = arena.list_slice(core.from_li);
+    let [from_id] = from_li else {
+      return Err(not_row());
+    };
+    let Node::From(item) = arena.node(*from_id) else {
+      return Err(not_row());
+    };
+    let Some(alias) = item.alias.as_ref() else {
+      return Err(not_row());
+    };
+    if alias.name.as_str() != *row_name {
+      return Err(not_row());
+    }
+    let FromKind::Subquery(inner_query) = &item.kind else {
+      return Err(not_row());
+    };
+    let Stmt::Select(SelectStmt { body, .. }) = arena.stmt(*inner_query) else {
+      return Err(not_row());
+    };
+    let Node::SetExpr(SetExpr::Select(inner)) = arena.node(*body) else {
+      return Err(not_row());
+    };
+    if !arena.list_slice(inner.from_li).is_empty() {
+      return Err(not_row());
+    }
+    let mut pair_li = Vec::new();
+    for &tid in arena.list_slice(inner.target_li) {
+      let Node::Target(target) = arena.node(tid) else {
+        continue;
+      };
+      if star_qualifier(arena, target.expr).is_some() {
+        let Some(col_li) = self.whole_row_ref(arena, target.expr) else {
+          return Err(not_row());
+        };
+        for col in col_li {
+          let key = self.json_key(col.name.as_str())?;
+          let value = self.make_expr(
+            ExprNode::Column(col.slot),
+            ExprTy {
+              sql_type: col.sql_type,
+              nullable: col.nullable,
+            },
+          )?;
+          pair_li.push(key);
+          pair_li.push(value);
+        }
+        continue;
+      }
+      let key = self.json_key(&target_name(arena, target))?;
+      let value = self.bind_expr(arena, target.expr)?;
+      pair_li.push(key);
+      pair_li.push(value);
+    }
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(pair_li);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::JsonBuildObject,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::Json,
+        nullable: false,
+      },
+    )
+  }
+
+  /// Builds one JSON object key literal.
+  fn json_key(&mut self, key: &str) -> Result<ExprId> {
+    let slot = self.make_slot(Slot::Literal(BoundValue::Text(String::from(key))))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        sql_type: SqlType::Text,
+        nullable: false,
+      },
+    )
   }
 
   pub(super) fn bind_coalesce(&mut self, arena: &AstArena<'_>, arg_li: NodeList) -> Result<ExprId> {

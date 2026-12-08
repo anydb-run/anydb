@@ -330,7 +330,7 @@ fn collect_field_li_expr(expr: &ExprAst, map: &mut HashMap<String, Vec<String>>)
         collect_field_li_expr(arg, map);
       }
     }
-    ExprKind::Query(sql) => collect_field_li_sql(sql, map),
+    ExprKind::Query(sql) | ExprKind::Exists(sql) => collect_field_li_sql(sql, map),
     ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _) | ExprKind::IsNull(inner, _) => {
       collect_field_li_expr(inner, map);
     }

@@ -26,13 +26,15 @@ pub(super) async fn exec_create_index(
     budget,
   } = *ctx;
   let table_parts = node_list_part_li(arena, def.table);
-  let (schema_id, table_name) =
+  let (schema_id, object_name) =
     resolve_object_schema(engine, auth, &table_parts, search_li, |schema_id, name| {
-      engine
-        .dir
-        .borrow()
+      let dir = engine.dir.borrow();
+      dir
         .table_in(auth.tenant_id, auth.db_id, schema_id, name)
         .is_some()
+        || dir
+          .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+          .is_some_and(|entry| entry.materialized && entry.backing_table.is_some())
     })
     .ok_or_else(|| {
       PgDiag::new(
@@ -43,11 +45,35 @@ pub(super) async fn exec_create_index(
         ),
       )
     })?;
+  // A materialized view stores its rows in a backing table. Indexing the view
+  // attaches the index to that backing table, which is what `REFRESH ...
+  // CONCURRENTLY` requires for its unique index.
+  let table_name = {
+    let dir = engine.dir.borrow();
+    if dir
+      .table_in(auth.tenant_id, auth.db_id, schema_id, &object_name)
+      .is_some()
+    {
+      object_name.clone()
+    } else {
+      dir
+        .view_in(auth.tenant_id, auth.db_id, schema_id, &object_name)
+        .and_then(|entry| entry.backing_table)
+        .and_then(|backing_id| dir.table_by_id(auth.tenant_id, auth.db_id, backing_id))
+        .map(|entry| entry.meta.name.as_str().to_owned())
+        .ok_or_else(|| {
+          PgDiag::new(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("relation \"{object_name}\" does not exist"),
+          )
+        })?
+    }
+  };
   let method = node_list_name(arena, def.method).unwrap_or_else(|_| String::from("btree"));
   let index_name = def
     .name
     .and_then(|list| node_list_name(arena, list).ok())
-    .unwrap_or_else(|| format!("{table_name}_idx"));
+    .unwrap_or_else(|| format!("{object_name}_idx"));
 
   let is_gin = method.eq_ignore_ascii_case("gin");
   let is_hnsw = method.eq_ignore_ascii_case("hnsw");

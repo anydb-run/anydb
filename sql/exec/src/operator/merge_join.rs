@@ -576,8 +576,8 @@ impl ExecutorMeta for SetOpExec {
 pub struct SubqueryPlan {
   /// Evaluation kind.
   pub kind: SubqueryKind,
-  /// Left operand of an `IN` test.
-  pub left: Option<ScalarExpr>,
+  /// Left operands of an `IN` / row-`IN` test.
+  pub left_li: Vec<ScalarExpr>,
   /// Element type collected by an `ARRAY(SELECT ...)` subquery.
   pub elem_ty: SqlType,
   /// Subquery plan.
@@ -631,7 +631,7 @@ impl SubqueryExec {
           let row_li = match plan.kind {
             SubqueryKind::Scalar => collect_bounded_async(&mut plan.child, ctx, 2).await?,
             SubqueryKind::Exists => collect_bounded_async(&mut plan.child, ctx, 1).await?,
-            SubqueryKind::In | SubqueryKind::Array => {
+            SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Array => {
               Box::pin(collect_all_async(&mut plan.child, ctx)).await?
             }
           };
@@ -649,7 +649,7 @@ impl SubqueryExec {
                 .unwrap_or(OwnedDatum::Null)
             }
             SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
-            SubqueryKind::In => match &plan.left {
+            SubqueryKind::In => match plan.left_li.first() {
               // A correlated `IN` operand depends on the outer row, which this
               // pre-pass cannot see; it stays `NULL` instead of guessing.
               Some(left) => {
@@ -658,6 +658,7 @@ impl SubqueryExec {
               }
               None => OwnedDatum::Null,
             },
+            SubqueryKind::RowIn => row_in_value(&plan.left_li, &[], &row_li, ctx)?,
             SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
           };
           if subquery_li.len() <= plan.index {

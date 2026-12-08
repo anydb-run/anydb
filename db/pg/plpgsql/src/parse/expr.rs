@@ -44,12 +44,14 @@ impl<'a> Parser<'a> {
   }
 
   pub(super) fn parse_not(&mut self) -> Result<ExprAst> {
-    if self.cursor.eat_word("not")? {
+    if self.cursor.is_word("not") {
       let start = self.cursor.span();
+      self.cursor.bump()?;
       let expr = self.guard(|parser| parser.parse_not())?;
+      let span = start.join(expr.span);
       return Ok(ExprAst {
         kind: ExprKind::Unary(UnOp::Not, Box::new(expr)),
-        span: start.join(self.cursor.span()),
+        span,
       });
     }
     self.parse_comparison()
@@ -211,9 +213,10 @@ impl<'a> Parser<'a> {
       let start = self.cursor.span();
       self.cursor.bump()?;
       let expr = self.guard(|parser| parser.parse_unary())?;
+      let span = start.join(expr.span);
       return Ok(ExprAst {
         kind: ExprKind::Unary(op, Box::new(expr)),
-        span: start.join(self.cursor.span()),
+        span,
       });
     }
     self.parse_power()
@@ -378,6 +381,20 @@ impl<'a> Parser<'a> {
 
   pub(super) fn parse_primary(&mut self) -> Result<ExprAst> {
     let span = self.cursor.span();
+    if !self.cursor.is_quoted() && self.cursor.is_word("exists") {
+      self.cursor.bump()?;
+      self.cursor.expect_tag(Tag::LParen)?;
+      if !self.subquery_ahead() {
+        return Err(self.cursor.syntax("expected a subquery after EXISTS"));
+      }
+      let query = self.collect_subquery()?;
+      let end = self.cursor.span();
+      self.cursor.expect_tag(Tag::RParen)?;
+      return Ok(ExprAst {
+        kind: ExprKind::Exists(query),
+        span: span.join(end),
+      });
+    }
     match self.cursor.cur().kind.clone() {
       TokenKind::Number { text, kind } => {
         self.cursor.bump()?;

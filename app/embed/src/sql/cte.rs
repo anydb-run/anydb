@@ -29,10 +29,10 @@ impl EmbedSqlSession {
       return Ok(false);
     };
     let cte_li = parsed.arena.list_slice(with.cte_li);
-    if !cte_li
-      .iter()
-      .any(|&cte_id| cte_is_data_modifying(&parsed, cte_id))
-    {
+    // Only RETURNING CTEs need the materialization rewrite. A statement whose
+    // modifying CTEs all discard their output runs through the normal plan,
+    // where `dml_cte_li` executes them before the main query.
+    if !cte_li.iter().any(|&cte_id| cte_has_return(&parsed, cte_id)) {
       return Ok(false);
     }
     let autocommit = self.txn_state != TransactionStatus::InTransaction;
@@ -100,10 +100,7 @@ impl EmbedSqlSession {
       return Ok(None);
     };
     let cte_li = parsed.arena.list_slice(with.cte_li);
-    if !cte_li
-      .iter()
-      .any(|&cte_id| cte_is_data_modifying(&parsed, cte_id))
-    {
+    if !cte_li.iter().any(|&cte_id| cte_has_return(&parsed, cte_id)) {
       return Ok(None);
     }
     let mut def_li: Vec<String> = Vec::new();
@@ -118,10 +115,10 @@ impl EmbedSqlSession {
         continue;
       }
       if !data_modifying_has_return(&parsed, cte.query) {
-        return Err(pg_error(
-          SQLSTATE_FEATURE_NOT_SUPPORTED,
-          "data-modifying CTE without RETURNING",
-        ));
+        // A modifying CTE without RETURNING has no readable output. Keep its
+        // original text in the rewritten statement so its parameter casts
+        // still type the statement, and let the normal plan execute it.
+        continue;
       }
       let Some(span) = data_modifying_span(&parsed, cte.query) else {
         return Ok(None);
@@ -177,10 +174,8 @@ impl EmbedSqlSession {
         continue;
       }
       if !data_modifying_has_return(parsed, cte.query) {
-        return Err(pg_error(
-          SQLSTATE_FEATURE_NOT_SUPPORTED,
-          "data-modifying CTE without RETURNING",
-        ));
+        // Kept in the rewritten statement and executed by the normal plan.
+        continue;
       }
       let Some(span) = data_modifying_span(parsed, cte.query) else {
         return Err(pg_error(
@@ -250,6 +245,14 @@ pub(super) fn stmt_with<'a>(stmt: &'a Stmt<'_>) -> Option<&'a WithClause> {
     Stmt::Merge(merge) => merge.with.as_ref(),
     _ => None,
   }
+}
+
+/// Whether one data-modifying CTE exposes `RETURNING` output.
+pub(super) fn cte_has_return(parsed: &Parsed<'_>, cte_id: NodeId) -> bool {
+  let Node::Cte(cte) = parsed.arena.node(cte_id) else {
+    return false;
+  };
+  cte_is_data_modifying(parsed, cte_id) && data_modifying_has_return(parsed, cte.query)
 }
 
 /// Whether one CTE body modifies data and returns rows.

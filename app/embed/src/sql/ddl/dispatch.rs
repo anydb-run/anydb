@@ -1,7 +1,7 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
 use super::{
-  alter_object::{exec_alter_sequence, parse_alter_i64},
+  alter_object::{exec_alter_sequence, exec_alter_view, parse_alter_i64},
   alter_table::exec_alter_table,
   context::{
     DdlCtx, PluginDdl, check_schema_name, node_list_part_li, resolve_create_schema,
@@ -364,6 +364,10 @@ pub(crate) async fn try_exec_ddl(
           }))
           .await?;
           Some(String::from("ALTER EXTENSION"))
+        }
+        AlterObject::View(def) => {
+          pinned(|| exec_alter_view(&ctx, def)).await?;
+          Some(String::from("ALTER VIEW"))
         }
         AlterObject::Sequence(def) => {
           pinned(|| exec_alter_sequence(&ctx, def)).await?;

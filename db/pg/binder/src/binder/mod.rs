@@ -221,7 +221,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let (root, col_li) = match node {
       Stmt::Select(select) => {
         self.stmt_kind = StmtKind::Select;
-        let out = self.bind_select_stmt(arena, select)?;
+        let out = self.bind_select_stmt(arena, select, true)?;
         (out.plan, out.col_li)
       }
       Stmt::Insert(insert) => {

@@ -343,10 +343,13 @@ impl<C: CatalogView> Binder<'_, C> {
           to: target.sql_type.name(),
         });
       };
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.push(left);
+    let left_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
     let slot = self.make_slot(Slot::Subquery(SubqueryRef {
       plan: out.plan,
       kind: SubqueryKind::In,
-      left: Some(left),
+      left_li,
       elem_ty: SqlType::Unknown,
     }))?;
     let node = self.make_expr(
