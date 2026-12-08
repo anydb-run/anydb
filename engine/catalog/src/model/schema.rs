@@ -1,10 +1,15 @@
 //! Schema version fences and incremental diffs.
 
+use core::mem::size_of;
+
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64, transmute,
+};
 
 use crate::{
   error::{Error, Result},
-  model::util::{push_opt_u64, read_opt_u64, read_u64_at},
+  model::util::{push_opt_u64, read_opt_u64},
   wire,
 };
 
@@ -20,13 +25,23 @@ pub struct SchemaVer {
   pub updated_ts_ms: u64,
 }
 
+/// Fixed big-endian wire layout of [`SchemaVer`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct SchemaVerWire {
+  version: U64,
+  updated_ts_ms: U64,
+}
+
+const _: () = assert!(size_of::<SchemaVerWire>() == SCHEMA_VER_LEN);
+
 impl SchemaVer {
   /// Encodes the fixed-width version value.
   pub fn encode(&self) -> [u8; SCHEMA_VER_LEN] {
-    let mut out = [0_u8; SCHEMA_VER_LEN];
-    out[..8].copy_from_slice(&self.version.to_be_bytes());
-    out[8..].copy_from_slice(&self.updated_ts_ms.to_be_bytes());
-    out
+    transmute!(SchemaVerWire {
+      version: U64::new(self.version),
+      updated_ts_ms: U64::new(self.updated_ts_ms),
+    })
   }
 
   /// Decodes the fixed-width version value.
@@ -34,9 +49,10 @@ impl SchemaVer {
     if raw.len() != SCHEMA_VER_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = SchemaVerWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      version: read_u64_at(raw, 0)?,
-      updated_ts_ms: read_u64_at(raw, 8)?,
+      version: wire.version.get(),
+      updated_ts_ms: wire.updated_ts_ms.get(),
     })
   }
 }

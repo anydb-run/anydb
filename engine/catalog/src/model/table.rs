@@ -1,10 +1,15 @@
 //! Table, column, constraint and lifecycle descriptors.
 
+use core::mem::size_of;
+
 use anydb_base::{
   ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
   TierPolicy,
 };
 use hipstr::LocalHipStr;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64, transmute,
+};
 
 use super::{ext::TableExtList, foreign::ForeignKeyMeta, index::IndexMeta};
 use crate::{
@@ -453,26 +458,33 @@ pub struct ObjHeader {
   pub catalog_epoch: u64,
 }
 
+/// Fixed big-endian wire layout of [`ObjHeader`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ObjHeaderWire {
+  table_version: U64,
+  catalog_epoch: U64,
+}
+
+const _: () = assert!(size_of::<ObjHeaderWire>() == OBJ_HEADER_LEN);
+
 impl ObjHeader {
   /// Encodes the fixed header.
   #[inline]
   pub fn encode(&self) -> [u8; OBJ_HEADER_LEN] {
-    let mut out = [0_u8; OBJ_HEADER_LEN];
-    out[..8].copy_from_slice(&self.table_version.to_be_bytes());
-    out[8..].copy_from_slice(&self.catalog_epoch.to_be_bytes());
-    out
+    transmute!(ObjHeaderWire {
+      table_version: U64::new(self.table_version),
+      catalog_epoch: U64::new(self.catalog_epoch),
+    })
   }
 
   /// Decodes the fixed header from the start of `raw`.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let head = raw.get(..OBJ_HEADER_LEN).ok_or(Error::CorruptValue)?;
-    let mut version = [0_u8; 8];
-    version.copy_from_slice(head.get(..8).ok_or(Error::CorruptValue)?);
-    let mut epoch = [0_u8; 8];
-    epoch.copy_from_slice(head.get(8..).ok_or(Error::CorruptValue)?);
+    let wire = ObjHeaderWire::ref_from_bytes(head).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      table_version: u64::from_be_bytes(version),
-      catalog_epoch: u64::from_be_bytes(epoch),
+      table_version: wire.table_version.get(),
+      catalog_epoch: wire.catalog_epoch.get(),
     })
   }
 }

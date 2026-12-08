@@ -1,6 +1,30 @@
 use anydb_valkey_store::{
-  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, ValkeyMeta, ValkeyType,
+  LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, ValkeyMeta, ValkeyType, decode_meta,
+  encode_meta,
 };
+
+#[test]
+fn fixed_header_matches_the_big_endian_wire_layout() {
+  let meta = ValkeyMeta {
+    kind: ValkeyType::ZSet,
+    version: 0x0102_0304_0506_0708,
+    expire_at_ms: 0x1112_1314_1516_1718,
+    encoding: 0x83,
+    len_mode: 1,
+    exact_len: -1,
+    ext_header: Vec::new(),
+  };
+  let want = [
+    &[ValkeyType::ZSet.tag()][..],
+    &0x0102_0304_0506_0708_u64.to_be_bytes(),
+    &0x1112_1314_1516_1718_u64.to_be_bytes(),
+    &[0x83, 1],
+    &(-1_i64).to_be_bytes(),
+  ]
+  .concat();
+  assert_eq!(encode_meta(&meta).expect("meta encodes"), want);
+  assert_eq!(decode_meta(&want).expect("meta decodes"), meta);
+}
 
 #[test]
 fn external_row_ownership_is_one_shared_truth() {

@@ -4,7 +4,7 @@ use anydb_base::Oid;
 use smallvec::SmallVec;
 
 use crate::{
-  buf::{Reader, check_param_count, nullable_len, tagged_len, tagged_need, write},
+  buf::{Reader, check_param_count, nullable_len, split_tagged, tagged_len, tagged_need, write},
   error::{ProtoError, Result},
   limit::MAX_FRAME_LEN,
   oid::FormatCode,
@@ -287,7 +287,8 @@ impl<'a> FeMessage<'a> {
     if total != frame.len() {
       return Err(ProtoError::Trailing(frame.len() - total));
     }
-    Self::parse_body(frame[0], &frame[5..], auth)
+    let (tag, body) = split_tagged(frame)?;
+    Self::parse_body(tag, body, auth)
   }
 
   /// Decodes one complete frame from an already split tag byte and body slice.

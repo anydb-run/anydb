@@ -1,9 +1,23 @@
 //! Physical packet framing and multi-packet message splitting.
 
+use core::mem::size_of;
+
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
+
 use crate::error::{Error, Result};
 
 /// Size of one MariaDB packet header.
 pub const HEADER_LEN: usize = 4;
+
+/// Fixed little-endian wire layout of [`PacketHeader`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct PacketHeaderWire {
+  payload_len: [u8; 3],
+  sequence_id: u8,
+}
+
+const _: () = assert!(size_of::<PacketHeaderWire>() == HEADER_LEN);
 
 /// Largest payload a single physical packet carries.
 pub const MAX_PAYLOAD_LEN: usize = 0x00ff_ffff;
@@ -27,22 +41,25 @@ impl PacketHeader {
   ///
   /// Returns [`Error::ShortHeader`] when fewer than [`HEADER_LEN`] bytes exist.
   pub fn decode(buf: &[u8]) -> Result<Self> {
-    let raw = buf.get(..HEADER_LEN).ok_or(Error::ShortHeader)?;
+    let (wire, _) = PacketHeaderWire::ref_from_prefix(buf).map_err(|_| Error::ShortHeader)?;
+    let [lo, mid, hi] = wire.payload_len;
     Ok(Self {
-      payload_len: u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16),
-      sequence_id: raw[3],
+      payload_len: u32::from_le_bytes([lo, mid, hi, 0]),
+      sequence_id: wire.sequence_id,
     })
   }
 
   /// Encodes the header into its four wire bytes.
   #[must_use]
   pub const fn encode(self) -> [u8; HEADER_LEN] {
-    [
-      (self.payload_len & 0xff) as u8,
-      ((self.payload_len >> 8) & 0xff) as u8,
-      ((self.payload_len >> 16) & 0xff) as u8,
-      self.sequence_id,
-    ]
+    transmute!(PacketHeaderWire {
+      payload_len: [
+        (self.payload_len & 0xff) as u8,
+        ((self.payload_len >> 8) & 0xff) as u8,
+        ((self.payload_len >> 16) & 0xff) as u8,
+      ],
+      sequence_id: self.sequence_id,
+    })
   }
 
   /// Wire length of the frame this header announces.

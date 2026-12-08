@@ -3,6 +3,7 @@
 use core::str::from_utf8;
 
 use memchr::memchr;
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, byteorder::big_endian::U32};
 
 use crate::{
   error::{ProtoError, Result},
@@ -11,6 +12,36 @@ use crate::{
 
 /// Width of a tagged frame length field.
 pub(crate) const LEN_WIDTH: usize = 4;
+/// Total width of one tagged frame header: tag plus length.
+pub(crate) const TAG_HEADER_LEN: usize = 1 + LEN_WIDTH;
+
+/// Fixed leading `Int32` length of an untagged startup packet.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct FrameLen {
+  len: U32,
+}
+
+/// Fixed tagged frame header: one tag byte followed by a big-endian length.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct TaggedHead {
+  tag: u8,
+  len: U32,
+}
+
+/// Splits one tagged frame into its tag and body.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::Eof`] when the fixed header is incomplete.
+pub(crate) fn split_tagged(frame: &[u8]) -> Result<(u8, &[u8])> {
+  let (head, body) = TaggedHead::ref_from_prefix(frame).map_err(|_| ProtoError::Eof {
+    need: TAG_HEADER_LEN,
+    got: frame.len(),
+  })?;
+  Ok((head.tag, body))
+}
 
 /// Cursor over a borrowed message body.
 ///
@@ -126,13 +157,10 @@ impl<'a> Reader<'a> {
 /// `Ok(Some(total))` even when the body has not fully arrived, so callers can
 /// report the exact number of bytes still required.
 pub(crate) fn tagged_need(raw: &[u8], max: usize) -> Result<Option<usize>> {
-  let Some((_tag, rest)) = raw.split_first() else {
+  let Ok((head, _)) = TaggedHead::ref_from_prefix(raw) else {
     return Ok(None);
   };
-  let Some(len_raw) = rest.get(..LEN_WIDTH) else {
-    return Ok(None);
-  };
-  let len = u32::from_be_bytes([len_raw[0], len_raw[1], len_raw[2], len_raw[3]]);
+  let len = head.len.get();
   if len < LEN_WIDTH as u32 {
     return Err(ProtoError::BadLength(len));
   }
@@ -162,10 +190,10 @@ pub(crate) fn tagged_len(raw: &[u8], max: usize) -> Result<Option<usize>> {
 ///
 /// Returns `Ok(Some(len))` even when the body has not fully arrived.
 pub(crate) fn startup_need(raw: &[u8], max: usize) -> Result<Option<usize>> {
-  let Some(len_raw) = raw.get(..LEN_WIDTH) else {
+  let Ok((head, _)) = FrameLen::ref_from_prefix(raw) else {
     return Ok(None);
   };
-  let len = u32::from_be_bytes([len_raw[0], len_raw[1], len_raw[2], len_raw[3]]);
+  let len = head.len.get();
   if len < 8 {
     return Err(ProtoError::BadLength(len));
   }

@@ -19,3 +19,4 @@ anydb_net.workspace = true
 anydb_oracle_err.workspace = true
 hio_tls.workspace = true
 thiserror = "2.0.21"
+zerocopy.workspace = true

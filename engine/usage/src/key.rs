@@ -12,9 +12,14 @@
 //! Every row leads with the tenant or node so a billing window, a retention
 //! sweep and an idempotency lookup stay one contiguous TiKV range.
 
+use core::mem::size_of;
+
 use anydb_base::{EngineKind, KeyBound, KeyRange};
 use anydb_catalog::table_id_of;
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, push_record_prefix};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
 use crate::bucket::{UsageKey, UsageTarget};
 
@@ -35,6 +40,43 @@ const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
 const TENANT_TAIL_LEN: usize = 8 + 8 + 8;
 /// Flush sequence row tail width: target tag, node and boot epoch.
 const FLUSH_TAIL_LEN: usize = 1 + 8 + 8;
+
+/// Fixed big-endian tail of one engine bucket row.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct EngineTail {
+  tenant_id: U64,
+  bucket: U64,
+  engine: u8,
+  db_id: U64,
+  role_id: U64,
+  node_id: U64,
+}
+
+const _: () = assert!(size_of::<EngineTail>() == ENGINE_TAIL_LEN);
+
+/// Fixed big-endian tail of one tenant total row.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct TenantTail {
+  tenant_id: U64,
+  bucket: U64,
+  node_id: U64,
+}
+
+const _: () = assert!(size_of::<TenantTail>() == TENANT_TAIL_LEN);
+
+/// Fixed big-endian tail of one flush sequence row.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct FlushTail {
+  target: u8,
+  node_id: U64,
+  boot_epoch: U64,
+}
+
+const _: () = assert!(size_of::<FlushTail>() == FLUSH_TAIL_LEN);
+
 /// Exact length of one engine row key.
 const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
 /// Exact length of one tenant row key.
@@ -53,7 +95,7 @@ fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
 /// Prefix of one table with a tenant id after it.
 fn tenant_prefix_with(table_id: i64, tenant_id: u64, tail_len: usize) -> KeyBuf {
   let mut out = prefix_with(table_id, ID_LEN + tail_len);
-  out.extend_from_slice(&tenant_id.to_be_bytes());
+  out.extend_from_slice(U64::new(tenant_id).as_bytes());
   out
 }
 
@@ -71,12 +113,18 @@ pub fn engine_daily_key(key: &UsageKey, bucket_day: u64) -> KeyBuf {
 
 /// Key of one engine bucket of `table_id`.
 fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
-  let mut out = tenant_prefix_with(table_id, key.tenant_id, 8 + 1 + 8 + 8 + 8);
-  out.extend_from_slice(&bucket.to_be_bytes());
-  out.push(key.engine as u8);
-  out.extend_from_slice(&key.db_id.to_be_bytes());
-  out.extend_from_slice(&key.role_id.to_be_bytes());
-  out.extend_from_slice(&key.node_id.to_be_bytes());
+  let mut out = prefix_with(table_id, ENGINE_TAIL_LEN);
+  out.extend_from_slice(
+    EngineTail {
+      tenant_id: U64::new(key.tenant_id),
+      bucket: U64::new(bucket),
+      engine: key.engine as u8,
+      db_id: U64::new(key.db_id),
+      role_id: U64::new(key.role_id),
+      node_id: U64::new(key.node_id),
+    }
+    .as_bytes(),
+  );
   out
 }
 
@@ -97,9 +145,15 @@ pub fn tenant_daily_key(tenant_id: u64, bucket_day: u64, node_id: u64) -> KeyBuf
 
 /// Key of one tenant total bucket of `table_id`.
 fn tenant_key(table_id: i64, tenant_id: u64, bucket: u64, node_id: u64) -> KeyBuf {
-  let mut out = tenant_prefix_with(table_id, tenant_id, 8 + 8);
-  out.extend_from_slice(&bucket.to_be_bytes());
-  out.extend_from_slice(&node_id.to_be_bytes());
+  let mut out = prefix_with(table_id, TENANT_TAIL_LEN);
+  out.extend_from_slice(
+    TenantTail {
+      tenant_id: U64::new(tenant_id),
+      bucket: U64::new(bucket),
+      node_id: U64::new(node_id),
+    }
+    .as_bytes(),
+  );
   out
 }
 
@@ -120,9 +174,14 @@ const fn target_tag(target: UsageTarget) -> u8 {
 #[must_use]
 pub fn flush_seq_key(target: UsageTarget, node_id: u64, boot_epoch: u64) -> KeyBuf {
   let mut out = prefix_with(SYS_USAGE_FLUSH_SEQ, FLUSH_TAIL_LEN);
-  out.push(target_tag(target));
-  out.extend_from_slice(&node_id.to_be_bytes());
-  out.extend_from_slice(&boot_epoch.to_be_bytes());
+  out.extend_from_slice(
+    FlushTail {
+      target: target_tag(target),
+      node_id: U64::new(node_id),
+      boot_epoch: U64::new(boot_epoch),
+    }
+    .as_bytes(),
+  );
   out
 }
 
@@ -136,22 +195,18 @@ pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
   if !matches!(table_id, SYS_USAGE_ENGINE_HOURLY | SYS_USAGE_ENGINE_DAILY) {
     return None;
   }
-  let tenant_id = u64_at(key, PREFIX_LEN)?;
-  let bucket = u64_at(key, PREFIX_LEN + 8)?;
-  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + 16)?)?;
-  let db_id = u64_at(key, PREFIX_LEN + 17)?;
-  let role_id = u64_at(key, PREFIX_LEN + 25)?;
-  let node_id = u64_at(key, PREFIX_LEN + 33)?;
+  let tail = EngineTail::ref_from_bytes(key.get(PREFIX_LEN..)?).ok()?;
+  let engine = EngineKind::from_tag(tail.engine)?;
   Some((
     table_id,
     UsageKey {
       engine,
-      node_id,
-      tenant_id,
-      db_id,
-      role_id,
+      node_id: tail.node_id.get(),
+      tenant_id: tail.tenant_id.get(),
+      db_id: tail.db_id.get(),
+      role_id: tail.role_id.get(),
     },
-    bucket,
+    tail.bucket.get(),
   ))
 }
 
@@ -178,11 +233,12 @@ pub fn decode_tenant_key(key: &[u8]) -> Option<TenantKeyPart> {
   if !matches!(table_id, SYS_USAGE_TENANT_HOURLY | SYS_USAGE_TENANT_DAILY) {
     return None;
   }
+  let tail = TenantTail::ref_from_bytes(key.get(PREFIX_LEN..)?).ok()?;
   Some(TenantKeyPart {
     table_id,
-    tenant_id: u64_at(key, PREFIX_LEN)?,
-    bucket: u64_at(key, PREFIX_LEN + 8)?,
-    node_id: u64_at(key, PREFIX_LEN + 16)?,
+    tenant_id: tail.tenant_id.get(),
+    bucket: tail.bucket.get(),
+    node_id: tail.node_id.get(),
   })
 }
 
@@ -196,9 +252,9 @@ pub fn tenant_window_range(
 ) -> KeyRange {
   let prefix = tenant_prefix_with(table_id, tenant_id, 8);
   let mut begin = prefix.clone();
-  begin.extend_from_slice(&begin_bucket.to_be_bytes());
+  begin.extend_from_slice(U64::new(begin_bucket).as_bytes());
   let mut end = prefix;
-  end.extend_from_slice(&end_bucket.to_be_bytes());
+  end.extend_from_slice(U64::new(end_bucket).as_bytes());
   KeyRange::with_bound(
     KeyBound::Included(begin.to_vec()),
     KeyBound::Excluded(end.to_vec()),
@@ -223,10 +279,4 @@ fn record_table_id(key: &[u8]) -> Option<i64> {
     return None;
   }
   table_id_of(key)
-}
-
-/// Reads one big-endian `u64` at `offset`.
-fn u64_at(key: &[u8], offset: usize) -> Option<u64> {
-  let raw: [u8; 8] = key.get(offset..offset + 8)?.try_into().ok()?;
-  Some(u64::from_be_bytes(raw))
 }
