@@ -97,7 +97,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(HScanPage::default());
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let ctx = HashViewCtx {
       view: &view,
       key,
@@ -124,12 +124,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
+    let start_ts = view.start_ts();
     let mut mutation_li = Vec::new();
     let Some(meta) = self.hash_load_view(&view, key, &mut mutation_li).await? else {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(empty_rand(cfg));
     };
-    let now = self.now_ms();
+    let now = self.now_ms(&view);
     let live = self
       .hash_all_live(&view, key, &meta, now, &mut mutation_li)
       .await?;
@@ -138,8 +139,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .into_iter()
       .filter(|field| hash_live(field.expire_at_ms, now))
       .collect();
-    let seed = self.backend.tso().await? ^ self.now_ms().rotate_left(23);
-    let mut state = seed | 1;
+    // Reuse timestamps the transaction already owns instead of spending a TSO
+    // round trip purely to seed a sampling cursor.
+    let mut state = (start_ts ^ meta.version) | 1;
     let Some(count) = cfg.count else {
       if live.is_empty() {
         return Ok(HRandField::Field(None));

@@ -6,7 +6,16 @@
 
 use anydb_fory::{Frame, FrameBody};
 
-use crate::{Error, Result, key::ValkeyType};
+use crate::{
+  Error, Result,
+  bitmap::BITMAP_ENC_EXTERNAL,
+  hash::HASH_ENC_EXTERNAL,
+  hll::HLL_ENC_DENSE,
+  json::JSON_ENC_CHUNKED,
+  key::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, ValkeyType},
+  set::SET_ENC_EXTERNAL,
+  zset::ZSET_ENC_EXTERNAL,
+};
 
 /// Bit marking an adaptive BCT materialized on this container.
 pub const BCT_ENABLED_FLAG: u8 = 0x80;
@@ -98,6 +107,33 @@ impl ValkeyMeta {
   pub fn with_bct_enabled(mut self, enabled: bool) -> Self {
     self.set_bct_enabled(enabled);
     self
+  }
+
+  /// Whether this container version owns rows outside its metadata row.
+  ///
+  /// This is the single source of truth shared by the store and queue planes:
+  /// dropping a container enqueues GC exactly when its external interval is
+  /// non-empty, so no encoding (including list, stream and their inline forms)
+  /// can leak rows because one plane forgot another plane's layout.
+  #[inline]
+  #[must_use]
+  pub fn owns_external_rows(&self) -> bool {
+    match self.kind {
+      ValkeyType::String => self.encoding_tag() == STRING_ENC_CHUNKED,
+      ValkeyType::Hash => self.encoding_tag() == HASH_ENC_EXTERNAL,
+      ValkeyType::Set => self.encoding_tag() == SET_ENC_EXTERNAL,
+      ValkeyType::ZSet => self.encoding_tag() == ZSET_ENC_EXTERNAL,
+      ValkeyType::List => {
+        matches!(self.encoding_tag(), LIST_ENC_CHUNKED | LIST_ENC_AUTOID)
+      }
+      // A stream always keeps its state in `G`/`I` rows once it owns a group,
+      // pending entry or entry row, so its whole interval is reclaimed.
+      ValkeyType::Stream => true,
+      ValkeyType::Bitmap => self.encoding_tag() == BITMAP_ENC_EXTERNAL,
+      ValkeyType::Hll => self.encoding_tag() == HLL_ENC_DENSE,
+      ValkeyType::Json => self.encoding_tag() == JSON_ENC_CHUNKED,
+      ValkeyType::PubSub => false,
+    }
   }
 }
 

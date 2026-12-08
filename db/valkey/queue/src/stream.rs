@@ -50,14 +50,21 @@ impl StreamId {
   }
 
   /// Parses a textual `ms-seq` identifier.
+  ///
+  /// A bare milliseconds part is shorthand for a zero sequence number, so
+  /// `XADD key 0 field value` parses as `0-0` just like Valkey.
   pub fn parse(raw: &[u8]) -> Result<Self> {
-    let dash = raw
-      .iter()
-      .position(|byte| *byte == b'-')
-      .ok_or(Error::InvalidId)?;
-    let ms = parse_u64(raw.get(..dash).ok_or(Error::InvalidId)?)?;
-    let seq = parse_u64(raw.get(dash + 1..).ok_or(Error::InvalidId)?)?;
-    Ok(Self { ms, seq })
+    match raw.iter().position(|byte| *byte == b'-') {
+      Some(dash) => {
+        let ms = parse_u64(raw.get(..dash).ok_or(Error::InvalidId)?)?;
+        let seq = parse_u64(raw.get(dash + 1..).ok_or(Error::InvalidId)?)?;
+        Ok(Self { ms, seq })
+      }
+      None => Ok(Self {
+        ms: parse_u64(raw)?,
+        seq: 0,
+      }),
+    }
   }
 
   /// Encodes the identifier into its 16-byte ordered key payload.

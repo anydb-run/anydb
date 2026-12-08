@@ -17,9 +17,9 @@ use ihash::{HashMap, HashSet, hash64};
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    COUNTER_SHARD_CNT, INLINE_MAX_BYTES, INLINE_MAX_ITEMS, counter_shard_of, counter_slot_key,
-    key_hash8, set_data_end, set_data_key, set_data_start, set_index_end, set_index_key,
-    set_index_seek_key, set_index_start,
+    CONTAINER_INLINE_MAX_BYTES, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, counter_shard_of,
+    counter_slot_key, key_hash8, set_data_end, set_data_key, set_data_start, set_index_end,
+    set_index_key, set_index_seek_key, set_index_start,
   },
   rand::mix64,
   store::View,
@@ -57,13 +57,14 @@ pub(crate) fn set_inline_encoded_len(member_li: &[Vec<u8>]) -> usize {
 /// member length is compared as a `usize` before any `u16` cast, so a member
 /// larger than 64 KiB promotes to an external row instead of failing.
 pub(crate) fn set_inline_fits(member_li: &[Vec<u8>]) -> bool {
-  member_li.len() <= INLINE_MAX_ITEMS && set_inline_encoded_len(member_li) <= INLINE_MAX_BYTES
+  member_li.len() <= INLINE_MAX_ITEMS
+    && set_inline_encoded_len(member_li) <= CONTAINER_INLINE_MAX_BYTES
 }
 
 /// Encodes the inline member sequence carried inside `ext_header`.
 ///
 /// Only called once [`set_inline_fits`] returned `true`, so every length is at
-/// most [`INLINE_MAX_BYTES`] and fits a `u16`.
+/// most [`CONTAINER_INLINE_MAX_BYTES`] and fits a `u16`.
 pub(crate) fn set_inline_encode(member_li: &[Vec<u8>]) -> Result<Vec<u8>> {
   let cnt = u16::try_from(member_li.len()).map_err(|_| Error::TooLarge)?;
   let mut out = Vec::with_capacity(set_inline_encoded_len(member_li));

@@ -85,7 +85,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(Error::NoGroup);
     };
     self.stream_share_meta(key, ctx.mutation_li);
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let delivery_ms = claim_time(cfg, now);
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut out = Vec::new();
@@ -157,7 +157,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Err(Error::NoGroup);
     };
     self.stream_share_meta(key, ctx.mutation_li);
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let mut delta: HashMap<Vec<u8>, i64> = HashMap::with_capacity(4);
     let mut entry_li = Vec::new();
     let mut deleted_id_li = Vec::new();
@@ -283,7 +283,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
         entry: if arg.justid { None } else { Some(entry) },
       }));
     };
-    let idle = self.now_ms().saturating_sub(pending.delivery_ms);
+    let idle = self.now_ms(ctx.view).saturating_sub(pending.delivery_ms);
     if idle < arg.min_idle_ms {
       return Ok(ClaimOutcome::Skipped);
     }

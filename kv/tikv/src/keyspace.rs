@@ -28,6 +28,17 @@ use crate::{
 /// Physical table identifiers below this value are reserved for system metadata.
 pub const MIN_PHYSICAL_TABLE_ID: i64 = 1024;
 
+/// Leading byte of every Valkey logical user key.
+const VALKEY_PREFIX: u8 = b'v';
+/// Version sub-key tag of a Valkey container interval.
+const VALKEY_VERSION_TAG: u8 = b'V';
+/// Exclusive end tag of a container version at `u64::MAX`.
+const VALKEY_VERSION_END_TAG: u8 = b'W';
+/// `v{tenant}{database}` prefix length in bytes.
+const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 8;
+/// Length of `v{tenant}{database}V{version}` in bytes.
+const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_PREFIX_LEN + 1 + 8;
+
 /// Maximum number of `LoadKeyspace` polls while PD enables a new keyspace.
 const KEYSPACE_ENABLE_POLL_CNT: u32 = 40;
 
@@ -178,6 +189,18 @@ impl KeyspaceCodec {
       return Err(KvError::UnsafeDestroyRejected("empty destroy range"));
     }
     let logical = self.strip_key(start)?;
+    // A Valkey user-version interval uses a fixed logical layout and must be
+    // destroyed as the exact half-open `[V{ver}, V{ver + 1})` pair. Reject any
+    // other `v`-prefixed range here, including the `M` metadata interval and
+    // the reserved tenant, so a caller can never widen a version sweep into a
+    // whole database or a `SYS_*` namespace. This branch returns before the SQL
+    // table check because a Valkey key never carries a table prefix.
+    if logical.first() == Some(&VALKEY_PREFIX) {
+      let end = self.strip_key(end).map_err(|_| {
+        KvError::UnsafeDestroyRejected("valkey range end is outside the configured keyspace")
+      })?;
+      return validate_valkey_version_range(logical, end);
+    }
     let table = logical
       .strip_prefix(&[TABLE_PREFIX])
       .and_then(|raw| raw.get(..ID_LEN))
@@ -244,6 +267,55 @@ impl KeyspaceCodec {
       txn_protocol_version: 0,
     })
   }
+}
+
+/// Rejects a Valkey destroy range that is not one exact user-version interval.
+///
+/// The layout is `v{tenant}{database}V{version}` through the exclusive
+/// `V{version + 1}` bound. Requiring the reserved tenant to stay positive and
+/// the tag to be `V` (never the `M` metadata tag or a `SYS_*` prefix) makes the
+/// guard unbypassable from the store layer.
+fn validate_valkey_version_range(start: &[u8], end: &[u8]) -> KvResult<()> {
+  if start.len() != VALKEY_VERSION_START_LEN
+    || start.get(VALKEY_DB_PREFIX_LEN) != Some(&VALKEY_VERSION_TAG)
+  {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey range does not name one version interval",
+    ));
+  }
+  let tenant = read_be_u64(start.get(1..9))?;
+  if tenant == 0 {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey range uses the reserved tenant",
+    ));
+  }
+  let version = read_be_u64(start.get(VALKEY_DB_PREFIX_LEN + 1..))?;
+  let mut want = Vec::with_capacity(VALKEY_VERSION_START_LEN);
+  want.extend_from_slice(
+    start
+      .get(..VALKEY_DB_PREFIX_LEN)
+      .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?,
+  );
+  if version == u64::MAX {
+    want.push(VALKEY_VERSION_END_TAG);
+  } else {
+    want.push(VALKEY_VERSION_TAG);
+    want.extend_from_slice(&version.saturating_add(1).to_be_bytes());
+  }
+  if end != want.as_slice() {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey range is not the exact version half-open interval",
+    ));
+  }
+  Ok(())
+}
+
+/// Decodes one big-endian `u64` from a fixed-width slice.
+fn read_be_u64(raw: Option<&[u8]>) -> KvResult<u64> {
+  let arr: [u8; 8] = raw
+    .and_then(|raw| raw.try_into().ok())
+    .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?;
+  Ok(u64::from_be_bytes(arr))
 }
 
 /// Inputs of [`KeyspaceCodec::build_context`].

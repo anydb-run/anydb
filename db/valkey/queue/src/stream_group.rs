@@ -159,7 +159,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(false);
     }
     self.stream_share_meta(key, ctx.mutation_li);
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let consumer_meta = ConsumerMeta {
       seen_ms: now,
       active_ms: now,
@@ -342,7 +342,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     let begin = self.pel_low(meta.version, group, cfg.start)?;
     let end = self.pel_high(meta.version, group, cfg.end)?;
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let mut out = Vec::new();
     let mut cursor = begin;
     while out.len() < cfg.count && cursor < end {

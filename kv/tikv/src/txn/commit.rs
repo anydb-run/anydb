@@ -10,7 +10,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  CommitKind, CommitOutcome, CommitPlan, MutationEntry, ReadMode, TiKvTxn, TxnMode,
+  CommitKind, CommitOutcome, CommitPlan, MutOp, MutationEntry, ReadMode, TiKvTxn, TxnMode,
   UNDETERMINED_COMMIT,
 };
 use crate::{
@@ -20,6 +20,9 @@ use crate::{
   },
   error::{KvError, KvResult},
 };
+
+/// A page of scanned logical rows.
+type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Phase-two inputs prepared before the first prewrite round trip.
 struct CommitPhase {
@@ -153,22 +156,12 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   }
 
   /// Scans one logical range at the transaction snapshot.
-  pub async fn scan(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  pub async fn scan(&self, begin: &[u8], end: &[u8], limit: u32) -> KvResult<PairLi> {
     self.scan_dir(begin, end, limit, false).await
   }
 
   /// Scans one logical range in descending key order at the transaction snapshot.
-  pub async fn scan_reverse(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    limit: u32,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  pub async fn scan_reverse(&self, begin: &[u8], end: &[u8], limit: u32) -> KvResult<PairLi> {
     self.scan_dir(begin, end, limit, true).await
   }
 
@@ -178,11 +171,23 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     end: &[u8],
     limit: u32,
     reverse: bool,
-  ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  ) -> KvResult<PairLi> {
+    // Read-your-writes: layer buffered puts/deletes over the snapshot page.
+    let overlay_li: Vec<&MutationEntry> = self
+      .state
+      .buffer
+      .iter()
+      .filter(|entry| {
+        entry.key.as_slice() >= begin
+          && entry.key.as_slice() < end
+          && matches!(entry.op, MutOp::Put | MutOp::Delete)
+      })
+      .collect();
+    let fetch_limit = limit.saturating_add(u32::try_from(overlay_li.len()).unwrap_or(0));
     let req = ScanReq {
       begin: begin.to_vec(),
       end: end.to_vec(),
-      limit,
+      limit: fetch_limit,
       ts: self.state.start_ts,
       mode: self.state.read_mode,
       busy_threshold_ms: 0,
@@ -199,20 +204,40 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     } else {
       self.client.scan(req.clone()).await
     };
-    match result {
+    let mut pair_li = match result {
       Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
         let leader = ScanReq {
           mode: ReadMode::Leader,
           ..req
         };
         if reverse {
-          self.client.scan_reverse(leader).await
+          self.client.scan_reverse(leader).await?
         } else {
-          self.client.scan(leader).await
+          self.client.scan(leader).await?
         }
       }
-      other => other,
+      other => other?,
+    };
+    if overlay_li.is_empty() {
+      return Ok(pair_li);
     }
+    let touched: HashSet<&[u8]> = overlay_li
+      .iter()
+      .map(|entry| entry.key.as_slice())
+      .collect();
+    pair_li.retain(|(key, _)| !touched.contains(key.as_slice()));
+    for &entry in &overlay_li {
+      if entry.op == MutOp::Put {
+        pair_li.push((entry.key.clone(), entry.value.clone()));
+      }
+    }
+    if reverse {
+      pair_li.sort_by(|left, right| right.0.cmp(&left.0));
+    } else {
+      pair_li.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    pair_li.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok(pair_li)
   }
 
   /// Flushes one optimistic pipelined chunk.
@@ -302,14 +327,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         entry.pessimistic_action = Some(PessimisticAction::DoPessimisticCheck);
       }
     }
-    // `SELECT ... FOR UPDATE` can lock the primary before any value is written.
-    // A pessimistic lock with no prewrite mutation is never committed, so it is
-    // prewritten as a lock-only mutation and becomes part of the phase-two key
-    // list instead of being released behind a rollback tombstone.
+    // A lock-only primary is prewritten so it never becomes a rollback tombstone.
     if !key_set.contains(&primary) && self.state.has_lock(&primary) {
-      // A primary that only holds a shared lock must be prewritten as a
-      // shared-lock mutation; re-encoding it as an exclusive `Op::Lock` makes
-      // TiKV 9 reject the prewrite against the still-live shared lock.
+      // Re-encoding a shared lock as an exclusive one would be rejected by TiKV 9.
       let entry = if self.state.is_shared_lock(&primary) {
         MutationEntry::shared_lock(&primary)
       } else {
@@ -324,14 +344,10 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     }
     let flushed = self.state.flushed;
     let total = key_li.len();
-    // 1PC fuses prewrite and commit into one region, so a lock key that has no
-    // prewrite mutation would stay locked, and a primary outside the fused
-    // region would be sent as a cross-region `primary_lock`.
+    // 1PC fuses one region, so a lock without a mutation would stay locked.
     let lock_covered = lock_li_covered(&self.state.lock_li, &pending);
     let route_li = route_entry_li(&pending, &self.state.lock_li, Some(&primary));
-    // A warm cache answers the region count in one pass; only a miss pays for
-    // the PD warm walk. The first transaction of a fresh session therefore
-    // still qualifies for 1PC instead of silently dropping to 2PC.
+    // A warm cache answers the region count without a PD walk, keeping 1PC.
     let region_cnt = if pending.is_empty() {
       usize::MAX
     } else {
@@ -343,10 +359,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let plan = CommitPlan::select(flushed, region_cnt, total);
     let one_pc = plan.one_pc && lock_covered && !self.state.forbid_one_pc;
     let async_commit = plan.async_commit;
-    // No lock survives a one-phase commit outside its fused mutation list. A
-    // two-phase commit keeps any remaining read-only lock alive through phase
-    // two and releases it during commit cleanup, because a rollback tombstone
-    // would otherwise describe a transaction that already committed.
+    // Non-fused read-only locks are only released by the phase-two cleanup.
     let unmutated_lock_li: Vec<Vec<u8>> = if one_pc {
       Vec::new()
     } else {
@@ -368,9 +381,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     } else {
       Vec::new()
     };
-    // The async-commit upper bound must start from the transaction's current
-    // lock timestamp, not from `start_ts`: a transaction that lived past the
-    // offset would otherwise fall back to 2PC even though its lease is fresh.
+    // The upper bound starts from the current lock timestamp, not `start_ts`.
     let max_commit_ts = lock_ts.saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BIT);
     let min_commit_ts = if async_commit {
       lock_ts.saturating_add(1)
@@ -413,8 +424,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       total,
     } = phase;
     let pending_backup = pending.clone();
-    // A one-phase prewrite commits the whole mutation list, so its reply is as
-    // decisive as an explicit commit round.
+    // A one-phase prewrite reply is as decisive as an explicit commit.
     if one_pc {
       self.state.commit_attempted = true;
     }
@@ -496,9 +506,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         kind: CommitKind::OnePc,
       });
     }
-    // `TiKvClient::prewrite` already downgraded `min_commit_ts` to zero when
-    // any region fell back to 2PC, so no self-probe of our own secondaries is
-    // needed here; that extra round trip only added latency.
+    // Prewrite already zeroed `min_commit_ts` when a region fell back to 2PC.
     let use_async = async_commit && resp.min_commit_ts != 0 && resp.min_commit_ts <= max_commit_ts;
     let mut commit_ts = resp.min_commit_ts;
     if !use_async {
@@ -528,9 +536,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       request_source: self.request_source.clone(),
     };
     self.state.commit_attempted = true;
-    // Async commit may return before the secondaries finish; both the spawned
-    // and the synchronous path probe the primary on failure so an undetermined
-    // reply never strands or wrongly rolls back prewritten locks.
+    // Async commit probes the primary on failure so locks are never stranded.
     let commit_result = if use_async {
       let client = self.client.clone();
       let spawn_req = commit_req.clone();

@@ -122,11 +122,17 @@ fn large_value_promotes_to_chunk() {
   block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
   assert_eq!(block_on(store.get(b"k")).unwrap(), Some(value.clone()));
   let version = version_of(&cluster, &keyspace, b"k");
+  // One byte past the inline budget spills into two chunk rows: a full chunk
+  // and the single trailing byte.
   assert_eq!(
     chunk_value(&cluster, &keyspace, version, 0).map(|raw| raw.len()),
-    Some(value.len())
+    Some(STRING_CHUNK_BYTES)
   );
-  assert!(chunk_value(&cluster, &keyspace, version, 1).is_none());
+  assert_eq!(
+    chunk_value(&cluster, &keyspace, version, 1).map(|raw| raw.len()),
+    Some(value.len() - STRING_CHUNK_BYTES)
+  );
+  assert!(chunk_value(&cluster, &keyspace, version, 2).is_none());
 }
 
 #[test]

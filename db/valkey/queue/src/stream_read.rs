@@ -239,7 +239,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       return Ok(entry_li);
     }
     self.stream_share_meta(key, ctx.mutation_li);
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let Some(last) = entry_li.last() else {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(entry_li);
@@ -371,7 +371,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
       cursor = last;
     }
-    let now = self.now_ms();
+    let now = self.now_ms(ctx.view);
     let created = self
       .consumer_touch(&mut ctx, group_ref, consumer, now, 0)
       .await?;

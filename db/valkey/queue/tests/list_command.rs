@@ -242,7 +242,7 @@ fn del_enqueues_one_version_gc_task() {
       .get_value(&meta_key_physical, cluster.tso_one())
       .is_none()
   );
-  let task_key = GcTask::new(tenant(), db(), meta.version).key();
+  let task_key = GcTask::new(tenant(), db(), meta.version, 0).key();
   let task_physical = keyspace.pack(&task_key);
   let value = cluster
     .get_value(&task_physical, cluster.tso_one())

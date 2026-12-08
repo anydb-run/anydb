@@ -47,6 +47,9 @@ pub enum Error {
   /// The command does not apply to the stored container type.
   #[error("operation is not valid for this valkey type")]
   WrongType,
+  /// The requested source container does not exist.
+  #[error("source key does not exist")]
+  NoSuchKey,
   /// The stored bytes are not a signed 64-bit integer.
   #[error("value is not an integer or is out of range")]
   BadInteger,

@@ -265,3 +265,103 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
   })?;
   Ok(())
 }
+
+fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
+  let mut out = vec![b'v'];
+  out.extend_from_slice(&tenant.to_be_bytes());
+  out.extend_from_slice(&db.to_be_bytes());
+  out.push(b'V');
+  out.extend_from_slice(&version.to_be_bytes());
+  out
+}
+
+#[test]
+fn destroy_range_accepts_only_exact_valkey_version_intervals() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let start = valkey_version_key(1, 2, 7);
+    let end = valkey_version_key(1, 2, 8);
+    codec.validate_unsafe_destroy_range(
+      &codec.pack_key(&start),
+      &codec.pack_key(&end),
+      MIN_PHYSICAL_TABLE_ID,
+    )?;
+
+    let mut sub_key = start.clone();
+    sub_key.push(b'D');
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&sub_key),
+        &codec.pack_key(&end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+
+    let wide_end = valkey_version_key(1, 2, 9);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&start),
+        &codec.pack_key(&wide_end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+
+    let reserved = valkey_version_key(0, 2, 7);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&reserved),
+        &codec.pack_key(&end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+
+    let mut meta = vec![b'v'];
+    meta.extend_from_slice(&1_u64.to_be_bytes());
+    meta.extend_from_slice(&2_u64.to_be_bytes());
+    meta.push(b'M');
+    meta.extend_from_slice(&[0_u8; 8]);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&meta),
+        &codec.pack_key(&end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    let mut row = start.clone();
+    row.extend_from_slice(b"D\x00\x00\x00\x00");
+    txn.put(&row, b"x")?;
+    txn.commit().await?;
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    unsafe_destroy_range(
+      &client,
+      &start,
+      &end,
+      MIN_PHYSICAL_TABLE_ID,
+      TimeoutBudget::empty(),
+      Instant::now(),
+    )
+    .await?;
+    assert!(
+      !cluster
+        .key_li()
+        .iter()
+        .any(|key| codec.strip_key(key).ok() == Some(row.as_slice()))
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

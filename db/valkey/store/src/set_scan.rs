@@ -130,7 +130,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(empty_rand(count));
     };
-    let mut state = self.set_sample_seed().await?;
+    let mut state = self.set_sample_seed(&view, &meta);
     let out = match count {
       None => SRandMember::Member(self.set_sample_one(&view, &meta, &mut state).await?),
       Some(0) => SRandMember::MemberList(Vec::new()),
@@ -167,7 +167,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(empty_rand(count));
     };
-    let mut state = self.set_sample_seed().await?;
+    if meta.owns_external_rows() {
+      self.share_meta(key, &mut mutation_li);
+    }
+    let mut state = self.set_sample_seed(&view, &meta);
     let out = match count {
       None => {
         let member = self.set_sample_one(&view, &meta, &mut state).await?;
@@ -196,10 +199,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(out)
   }
 
-  /// Builds one per-command sampling seed from the cluster clock.
-  async fn set_sample_seed(&self) -> Result<u64> {
-    let tso = self.backend.tso().await?;
-    Ok(mix64(tso ^ self.now_ms().rotate_left(23)) | 1)
+  /// Builds one per-command sampling seed without spending a TSO round trip.
+  ///
+  /// The transaction start timestamp and the container version are both
+  /// PD-issued values, so their mixing is unique per command yet free.
+  fn set_sample_seed(&self, view: &View<'_, B>, meta: &ValkeyMeta) -> u64 {
+    mix64(view.start_ts() ^ meta.version) | 1
   }
 
   /// Draws one member uniformly through a random `Seek` on the index.

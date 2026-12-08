@@ -526,7 +526,7 @@ fn xdel_xsetid_and_xinfo_track_boundaries() {
 #[test]
 fn identifier_parsing_helpers() {
   assert_eq!(StreamId::parse(b"12-34").unwrap(), StreamId::new(12, 34));
-  assert!(matches!(StreamId::parse(b"12"), Err(Error::InvalidId)));
+  assert_eq!(StreamId::parse(b"12").unwrap(), StreamId::new(12, 0));
   assert!(matches!(StreamId::parse(b"12-"), Err(Error::InvalidId)));
   assert!(matches!(StreamId::parse(b"-34"), Err(Error::InvalidId)));
   assert_eq!(AddId::parse(b"*").unwrap(), AddId::Auto);
@@ -652,7 +652,7 @@ fn del_enqueues_one_version_gc_task() {
       .get_value(&meta_key_physical, cluster.tso_one())
       .is_none()
   );
-  let task_key = GcTask::new(tenant(), db(), meta.version).key();
+  let task_key = GcTask::new(tenant(), db(), meta.version, 0).key();
   let value = cluster
     .get_value(&keyspace.pack(&task_key), cluster.tso_one())
     .unwrap();

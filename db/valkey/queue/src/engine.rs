@@ -6,27 +6,23 @@
 //! transaction that also reads the metadata row, so a concurrent writer of the
 //! same container forces a prewrite conflict instead of a lost update.
 
-use core::cell::RefCell;
-use std::{
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use core::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
   Error as StoreError, GcTask, SYS_VALKEY_GC, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  ValkeyType, ZSET_ENC_EXTERNAL, counter_slot_key, decode_meta, encode_meta, hash_data_end,
-  meta_key, sub_key,
+  counter_slot_key, decode_meta, encode_meta, hash_data_end, meta_key, sub_key,
 };
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   block::{BlockGuard, BlockState},
-  cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, QueueCfg},
+  cfg::QueueCfg,
   error::Result,
   wake::{KeyWakeHandle, KeyWakeInbox, WakeSlot},
 };
@@ -36,6 +32,20 @@ pub(crate) type Pair = (Vec<u8>, Vec<u8>);
 
 /// Transaction view shared by metadata and row reads.
 pub(crate) struct View<'a, B: KvClient + 'static>(pub &'a TiKvTxn<B>);
+
+impl<B: KvClient + 'static> View<'_, B> {
+  /// Snapshot timestamp of this view.
+  #[inline]
+  pub(crate) fn start_ts(&self) -> u64 {
+    self.0.start_ts()
+  }
+
+  /// PD TSO physical milliseconds observed by this view.
+  #[inline]
+  pub(crate) fn now_ms(&self) -> u64 {
+    tso_physical_ms(self.start_ts())
+  }
+}
 
 /// One open transaction together with its pending mutation batch.
 pub(crate) struct TxnCtx<'a, 'b, B: KvClient + 'static> {
@@ -60,7 +70,10 @@ pub struct ValkeyQueue<B: KvClient + 'static> {
   pub(crate) tenant_id: TenantId,
   pub(crate) db_id: DatabaseId,
   pub(crate) cfg: QueueCfg,
-  clock: fn() -> u64,
+  /// Test-only wall-clock override; production reads time from the TSO.
+  clock: Option<fn() -> u64>,
+  /// Latest PD TSO observed by this engine, used to stamp GC enqueue times.
+  last_ts: Cell<u64>,
   pub(crate) block: Rc<RefCell<BlockState>>,
   pub(crate) key_wake: WakeSlot,
   pub(crate) fanout: Vec<KeyWakeHandle<'static>>,
@@ -92,7 +105,8 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       tenant_id,
       db_id,
       cfg,
-      clock: unix_ms,
+      clock: None,
+      last_ts: Cell::new(0),
       block: Rc::new(RefCell::new(BlockState::new())),
       key_wake: WakeSlot::Owned(Box::default()),
       fanout: Vec::new(),
@@ -102,10 +116,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     })
   }
 
-  /// Replaces the wall clock, used by deterministic tests.
+  /// Overrides the wall clock, used by deterministic tests.
   #[must_use]
   pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
-    self.clock = clock;
+    self.clock = Some(clock);
     self.store = self.store.with_clock(clock);
     self
   }
@@ -138,10 +152,10 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     &self.cfg
   }
 
-  /// Current wall clock in Unix milliseconds.
+  /// Current time in Unix milliseconds of one read view.
   #[inline]
-  pub(crate) fn now_ms(&self) -> u64 {
-    (self.clock)()
+  pub(crate) fn now_ms(&self, view: &View<'_, B>) -> u64 {
+    self.clock.map_or_else(|| view.now_ms(), |clock| clock())
   }
 
   /// Chunk width used by list chunk arithmetic.
@@ -157,14 +171,20 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
 
   /// Starts one optimistic transaction.
   pub(crate) async fn begin_txn(&self) -> Result<TiKvTxn<B>> {
-    Ok(
-      TiKvTxn::begin(
-        self.backend.clone(),
-        TxnCfg::optimistic(),
-        TimeoutBudget::empty(),
-      )
-      .await?,
+    let txn = TiKvTxn::begin(
+      self.backend.clone(),
+      TxnCfg::optimistic(),
+      TimeoutBudget::empty(),
     )
+    .await?;
+    self.last_ts.set(txn.start_ts());
+    Ok(txn)
+  }
+
+  /// PD TSO physical milliseconds at the latest observed snapshot.
+  #[inline]
+  pub(crate) fn gc_enqueued_ms(&self) -> u64 {
+    tso_physical_ms(self.last_ts.get())
   }
 
   /// Reads one batch of logical user rows through `view`.
@@ -215,7 +235,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   ) -> Result<(Vec<Option<ValkeyMeta>>, Vec<(Vec<u8>, ValkeyMeta)>)> {
     let meta_key_li: Vec<Vec<u8>> = key_li.iter().map(|key| self.meta_key_of(key)).collect();
     let value_li = self.view_get_li(view, meta_key_li).await?;
-    let now = self.now_ms();
+    let now = self.now_ms(view);
     let mut meta_li = Vec::with_capacity(value_li.len());
     let mut expired_li = Vec::new();
     for (key, value) in key_li.iter().zip(value_li) {
@@ -266,16 +286,29 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    if !owns_external(meta) {
+    if !meta.owns_external_rows() {
       return Ok(());
     }
-    let task = GcTask::new(self.tenant_id, self.db_id, meta.version);
+    let task = GcTask::new(
+      self.tenant_id,
+      self.db_id,
+      meta.version,
+      self.gc_enqueued_ms(),
+    );
     let key = task.key();
     self
       .keyspace
       .guard_gc_key(self.tenant_id, self.db_id, &key)?;
     mutation_li.push(MutationEntry::put(&key, &task.encode()));
     Ok(())
+  }
+
+  /// Pins the metadata row of one container with a shared lock.
+  pub(crate) fn share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
+    let meta_key = self.meta_key_of(key);
+    if !mutation_li.iter().any(|entry| entry.key == meta_key) {
+      mutation_li.push(MutationEntry::shared_lock(&meta_key));
+    }
   }
 
   /// Writes one metadata row.
@@ -293,6 +326,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// Allocates one container version newer than the replaced metadata.
   pub(crate) async fn next_version(&self, old: Option<&ValkeyMeta>) -> Result<u64> {
     let version = self.backend.tso().await?;
+    self.last_ts.set(version);
     if version == 0 || old.is_some_and(|meta| version <= meta.version) {
       return Err(StoreError::VersionReuse.into());
     }
@@ -483,26 +517,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   }
 }
 
-/// Whether one stored version owns rows outside its metadata row.
-pub(crate) fn owns_external(meta: &ValkeyMeta) -> bool {
-  if meta.kind == ValkeyType::List {
-    return matches!(meta.encoding_tag(), LIST_ENC_CHUNKED | LIST_ENC_AUTOID);
-  }
-  if meta.kind == ValkeyType::ZSet {
-    return meta.encoding_tag() == ZSET_ENC_EXTERNAL;
-  }
-  meta.kind == ValkeyType::Stream
-}
-
 /// Whether one container TTL already elapsed.
 pub(crate) fn is_expired(meta: &ValkeyMeta, now_ms: u64) -> bool {
   meta.expire_at_ms != 0 && meta.expire_at_ms <= now_ms
-}
-
-/// Current wall clock in Unix milliseconds.
-pub(crate) fn unix_ms() -> u64 {
-  match SystemTime::now().duration_since(UNIX_EPOCH) {
-    Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-    Err(_) => 0,
-  }
 }
