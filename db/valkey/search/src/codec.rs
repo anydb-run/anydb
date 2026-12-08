@@ -4,9 +4,12 @@ use core::str;
 
 use crate::error::{Error, Result};
 
+/// Page size shared by chunked batch gets and prefix scans.
+pub(crate) const SCAN_BATCH: usize = 1_024;
+
 /// Appends one length-prefixed byte string.
 #[inline]
-pub(crate) fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
+pub(crate) fn put_raw(out: &mut Vec<u8>, value: &[u8]) {
   put_u32(out, u32::try_from(value.len()).unwrap_or(u32::MAX));
   out.extend_from_slice(value);
 }
@@ -14,7 +17,7 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, value: &[u8]) {
 /// Appends one length-prefixed UTF-8 string.
 #[inline]
 pub(crate) fn put_str(out: &mut Vec<u8>, value: &str) {
-  put_bytes(out, value.as_bytes());
+  put_raw(out, value.as_bytes());
 }
 
 /// Appends one big-endian `u32`.
@@ -94,7 +97,7 @@ impl<'a> Reader<'a> {
   }
 
   /// Reads one length-prefixed byte string.
-  pub(crate) fn bytes(&mut self) -> Result<&'a [u8]> {
+  pub(crate) fn raw(&mut self) -> Result<&'a [u8]> {
     let len = usize::try_from(self.u32()?)
       .map_err(|_| Error::Corrupt(Box::from("byte length overflow")))?;
     let value = self
@@ -117,7 +120,7 @@ impl<'a> Reader<'a> {
 
   /// Reads one length-prefixed UTF-8 string.
   pub(crate) fn str(&mut self) -> Result<Box<str>> {
-    let raw = self.bytes()?;
+    let raw = self.raw()?;
     str::from_utf8(raw)
       .map(Box::from)
       .map_err(|_| Error::Corrupt(Box::from("invalid UTF-8 string")))
@@ -125,7 +128,7 @@ impl<'a> Reader<'a> {
 
   /// Reads one length-prefixed key as boxed bytes.
   pub(crate) fn key(&mut self) -> Result<Box<[u8]>> {
-    Ok(Box::from(self.bytes()?))
+    Ok(Box::from(self.raw()?))
   }
 }
 

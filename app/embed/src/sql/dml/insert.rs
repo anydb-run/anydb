@@ -28,7 +28,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
   let table = bridge.table_meta(insert.table_id)?;
   let handle = handle_col(&table);
   let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
-  let returning_slot = slot_with_range_subqueries(
+  let returning_slot = slot_with_range_subquery_li(
     bridge,
     plan,
     plan_ref,

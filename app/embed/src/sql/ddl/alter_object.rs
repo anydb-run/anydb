@@ -36,7 +36,11 @@ pub(super) fn rename_to_target(text: &str) -> Option<String> {
 }
 
 /// Applies the modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions.
-pub(super) async fn exec_alter_view(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> PgResult<()> {
+pub(super) async fn exec_alter_view(
+  ctx: &DdlCtx<'_, '_>,
+  tbl: &AlterTable,
+  if_exists: bool,
+) -> PgResult<()> {
   let DdlCtx {
     engine,
     auth,
@@ -45,24 +49,27 @@ pub(super) async fn exec_alter_view(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> P
     search_li,
     budget,
   } = *ctx;
-  let parts = node_list_part_li(arena, tbl.name);
-  let (schema_id, view_name) =
-    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+  let part_li = node_list_part_li(arena, tbl.name);
+  let Some((schema_id, view_name)) =
+    resolve_object_schema(engine, auth, &part_li, search_li, |schema_id, name| {
       engine
         .dir
         .borrow()
         .view_in(auth.tenant_id, auth.db_id, schema_id, name)
         .is_some()
     })
-    .ok_or_else(|| {
-      PgDiag::new(
-        SQLSTATE_UNDEFINED_TABLE,
-        format!(
-          "view \"{}\" does not exist",
-          parts.last().cloned().unwrap_or_default()
-        ),
-      )
-    })?;
+  else {
+    if if_exists {
+      return Ok(());
+    }
+    return Err(Box::new(PgDiag::new(
+      SQLSTATE_UNDEFINED_TABLE,
+      format!(
+        "view \"{}\" does not exist",
+        part_li.last().cloned().unwrap_or_default()
+      ),
+    )));
+  };
   for &action_id in arena.list_slice(tbl.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
@@ -319,9 +326,9 @@ pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) 
     search_li,
     budget,
   } = *ctx;
-  let parts = node_list_part_li(arena, def.name);
+  let part_li = node_list_part_li(arena, def.name);
   let (schema_id, name) =
-    resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
+    resolve_object_schema(engine, auth, &part_li, search_li, |schema_id, name| {
       engine
         .dir
         .borrow()
@@ -333,7 +340,7 @@ pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) 
         SQLSTATE_UNDEFINED_OBJECT,
         format!(
           "sequence \"{}\" does not exist",
-          parts.last().cloned().unwrap_or_default()
+          part_li.last().cloned().unwrap_or_default()
         ),
       )
     })?;

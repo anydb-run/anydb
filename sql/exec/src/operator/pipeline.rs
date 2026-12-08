@@ -465,7 +465,7 @@ enum ProjectColumn {
 ///
 /// SQL `NULL` and non-array values produce no rows, matching PostgreSQL's
 /// `unnest` on a null array.
-fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
+pub fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
   match value {
     OwnedDatum::Array(arr) => {
       let view = arr.as_ref();

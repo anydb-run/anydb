@@ -190,6 +190,13 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       }
     }
     self.auto_counter_apply(ctx, meta.version, &delta).await?;
+    if !out.is_empty() && out.len() < total_before {
+      // A partial pop rewrites chunk and counter rows without touching the
+      // metadata row, so it must share-lock it against a concurrent DEL,
+      // EXPIRE, LTRIM, LREM or LMOVE. An emptying pop replaces this same key
+      // with an exclusive delete through `push_drop` instead.
+      self.share_meta(key, ctx.mutation_li);
+    }
     if out.len() >= total_before {
       self.push_drop(key, meta, ctx.mutation_li)?;
     }

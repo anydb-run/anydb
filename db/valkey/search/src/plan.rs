@@ -7,21 +7,22 @@
 
 use core::future::Future;
 
-use anydb_base::{TimeoutBudget, strinc};
+use anydb_base::{IndexId, ScopeId, TimeoutBudget, strinc};
 use anydb_fts::DocSet;
 use anydb_fts_core::{TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsvector};
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
 use crate::{
+  cfg::{HNSW_TABLE_ID, SearchCfg},
   codec::norm_float,
   error::{Error, Result},
   index::{SearchIndex, normalize_tag},
   param::{ParamBag, ParamValue},
-  query::{Bound, MAX_KNN_K, QueryExpr, TagAtom, TextKind},
-  schema::FieldKind,
+  query::{Bound, QueryExpr, TagAtom, TextKind},
+  schema::{FieldKind, FieldSpec},
   store::TxnGinStore,
-  vector::{decode_vector, parse_vector_text},
+  vector::{decode_vector, distance, parse_vector_text},
 };
 
 /// Page size of one posting or document scan.
@@ -41,68 +42,89 @@ pub(crate) struct TextLeaf {
 }
 
 /// Tokenizes one query into the leaves scoring needs.
+///
+/// Every field contributes its own leaf because `NOSTEM` fields use a
+/// different tokenizer than the rest of the schema.
 pub(crate) fn text_leaf_li(
   index: &SearchIndex,
   expr: &QueryExpr,
-  tokenizer: TsConfig,
+  verbatim: bool,
+  no_stopwords: bool,
   infield_li: &[Box<str>],
 ) -> Result<Vec<TextLeaf>> {
   let mut out = Vec::new();
-  collect_leaf_li(index, expr, tokenizer, infield_li, &mut out)?;
+  collect_leaf_li(
+    index,
+    expr,
+    verbatim,
+    no_stopwords,
+    infield_li,
+    &mut out,
+  )?;
   Ok(out)
+}
+
+/// Picks the tokenizer applied to one field at query time.
+fn field_tokenizer(index: &SearchIndex, spec: &FieldSpec, verbatim: bool, no_stopwords: bool) -> TsConfig {
+  if verbatim || no_stopwords {
+    TsConfig::Simple
+  } else {
+    spec.tokenizer(index.schema().tokenizer)
+  }
 }
 
 fn collect_leaf_li(
   index: &SearchIndex,
   expr: &QueryExpr,
-  tokenizer: TsConfig,
+  verbatim: bool,
+  no_stopwords: bool,
   infield_li: &[Box<str>],
   out: &mut Vec<TextLeaf>,
 ) -> Result<()> {
   match expr {
     QueryExpr::Text { field, kind } => {
-      let field_id_li = text_field_id_li(index, field.as_deref(), infield_li)?;
-      let weight_li = field_id_li
-        .iter()
-        .map(|field_id| {
-          index
-            .schema()
-            .field_li
-            .get(*field_id as usize)
-            .and_then(|spec| spec.kind.text_weight())
-            .map_or(1.0, f64::from)
-        })
-        .collect();
-      let (term_li, prefix) = match kind {
-        TextKind::Term(text) | TextKind::Phrase(text) => (
-          to_tsvector(text, tokenizer)
-            .lexeme_li()
-            .iter()
-            .map(|lexeme| Box::from(lexeme.text()))
-            .collect(),
-          None,
-        ),
-        TextKind::Prefix(prefix) => (
-          Vec::new(),
-          Some(match TsQuery::prefix(prefix) {
-            TsQuery::Prefix(normalized) => normalized,
-            _ => prefix.clone(),
-          }),
-        ),
-      };
-      out.push(TextLeaf {
-        field_id_li,
-        term_li,
-        prefix,
-        weight_li,
-      });
+      for field_id in text_field_id_li(index, field.as_deref(), infield_li)? {
+        let spec = index
+          .schema()
+          .field_li
+          .get(field_id as usize)
+          .ok_or_else(|| Error::Schema(Box::from("field id out of range")))?;
+        if spec.no_index {
+          continue;
+        }
+        let tokenizer = field_tokenizer(index, spec, verbatim, no_stopwords);
+        let (term_li, prefix) = match kind {
+          TextKind::Term(text) | TextKind::Phrase(text) => (
+            to_tsvector(text, tokenizer)
+              .lexeme_li()
+              .iter()
+              .map(|lexeme| Box::from(lexeme.text()))
+              .collect(),
+            None,
+          ),
+          TextKind::Prefix(prefix) => (
+            Vec::new(),
+            Some(match TsQuery::prefix(prefix) {
+              TsQuery::Prefix(normalized) => normalized,
+              _ => prefix.clone(),
+            }),
+          ),
+        };
+        out.push(TextLeaf {
+          field_id_li: vec![field_id],
+          term_li,
+          prefix,
+          weight_li: vec![spec.kind.text_weight().map_or(1.0, f64::from)],
+        });
+      }
     }
     QueryExpr::And(item_li) | QueryExpr::Or(item_li) => {
       for item in item_li {
-        collect_leaf_li(index, item, tokenizer, infield_li, out)?;
+        collect_leaf_li(index, item, verbatim, no_stopwords, infield_li, out)?;
       }
     }
-    QueryExpr::Not(inner) => collect_leaf_li(index, inner, tokenizer, infield_li, out)?,
+    // Negated terms exclude documents; they must not inflate relevance.
+    QueryExpr::Not(_) => {}
     QueryExpr::All
     | QueryExpr::NumericRange { .. }
     | QueryExpr::TagAny { .. }
@@ -150,8 +172,10 @@ pub(crate) fn leaf_tsquery(kind: &TextKind, tokenizer: TsConfig) -> TsQuery {
 pub(crate) struct QueryCtx<'a> {
   /// Target index.
   pub index: &'a SearchIndex,
-  /// Query tokenizer.
-  pub tokenizer: TsConfig,
+  /// `VERBATIM` forces the simple tokenizer.
+  pub verbatim: bool,
+  /// `NOSTOPWORDS` forces the simple tokenizer.
+  pub no_stopwords: bool,
   /// `INFIELDS` restriction.
   pub infield_li: &'a [Box<str>],
   /// Bound parameters.
@@ -161,6 +185,11 @@ pub(crate) struct QueryCtx<'a> {
 }
 
 impl QueryCtx<'_> {
+  /// Tokenizer applied to one field at query time.
+  fn field_tokenizer(&self, spec: &FieldSpec) -> TsConfig {
+    field_tokenizer(self.index, spec, self.verbatim, self.no_stopwords)
+  }
+
   /// Evaluates one filter expression into a document set.
   ///
   /// The recursive branches box their child future so one query plan does not
@@ -177,10 +206,6 @@ impl QueryCtx<'_> {
         QueryExpr::All => all_doc_set(index, &mut *txn).await,
         QueryExpr::Text { field, kind } => {
           let field_id_li = text_field_id_li(index, field.as_deref(), self.infield_li)?;
-          let query = leaf_tsquery(kind, self.tokenizer);
-          if is_empty_query(&query) {
-            return Ok(DocSet::new());
-          }
           let mut out = DocSet::new();
           for field_id in field_id_li {
             let spec = index
@@ -189,6 +214,10 @@ impl QueryCtx<'_> {
               .get(field_id as usize)
               .ok_or_else(|| Error::Schema(Box::from("field id out of range")))?;
             if spec.no_index {
+              continue;
+            }
+            let query = leaf_tsquery(kind, self.field_tokenizer(spec));
+            if is_empty_query(&query) {
               continue;
             }
             let (gin, _) = index.gin(field_id, spec)?;
@@ -210,7 +239,7 @@ impl QueryCtx<'_> {
           param,
         } => {
           let (field_id, spec) = index.field(field)?;
-          let (dim, _) = match &spec.kind {
+          let (dim, metric) = match &spec.kind {
             FieldKind::Vector { dim, metric, .. } => (*dim, *metric),
             _ => {
               return Err(Error::FieldType {
@@ -220,24 +249,38 @@ impl QueryCtx<'_> {
             }
           };
           let value = resolve_param(self.param_bag, param, dim)?;
-          let hnsw = index.hnsw(field_id, spec, txn.client().clone(), 256)?;
-          let ef = spec
-            .kind
-            .vector_hnsw()
-            .map_or(64, |(_, _, ef_runtime)| ef_runtime);
-          let hit_li = hnsw
-            .search_at(
-              &value,
-              doc_cnt_cap(index, txn).await?,
-              ef,
-              txn.start_ts(),
-              budget,
-            )
-            .await?;
+          // A radius query needs every vector inside the ball. Scanning the
+          // stored vectors is exact and independent of the document count,
+          // unlike a `k`-bounded graph search whose `ef` would grow with the
+          // whole index.
+          let cfg = SearchCfg {
+            phys_table_id: HNSW_TABLE_ID,
+            index_id: IndexId::new(index.index_id()),
+            scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
+            tokenizer: index.schema().tokenizer,
+          };
+          let prefix = cfg.kv_hnsw().vector_prefix()?;
+          let end = strinc(&prefix).unwrap_or_default();
+          let mut cursor = prefix;
           let mut out = DocSet::new();
-          for (node_id, distance) in hit_li {
-            if distance <= *radius {
-              out.insert(node_id);
+          loop {
+            let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
+            let Some((last, _)) = page.last() else {
+              break;
+            };
+            let short = page.len() < SCAN_PAGE as usize;
+            cursor = after_key(last);
+            for (key, raw) in page {
+              let Some(node_id) = node_of_posting_key(&key) else {
+                continue;
+              };
+              let vector = anydb_index::decode_vector(&raw)?;
+              if vector.len() == dim && distance(metric, &value, &vector)? <= *radius {
+                out.insert(node_id);
+              }
+            }
+            if short {
+              break;
             }
           }
           Ok(out)
@@ -314,19 +357,6 @@ pub(crate) async fn all_doc_set<B: KvClient + Clone + 'static>(
     }
   }
   Ok(out)
-}
-
-/// Highest document number used as a KNN candidate cap.
-async fn doc_cnt_cap<B: KvClient + Clone + 'static>(
-  index: &SearchIndex,
-  txn: &TiKvTxn<B>,
-) -> Result<usize> {
-  let (doc_cnt, _) = index.index_stats(txn).await?;
-  Ok(
-    usize::try_from(doc_cnt)
-      .unwrap_or(usize::MAX)
-      .clamp(1, MAX_KNN_K),
-  )
 }
 
 /// Numeric posting range of one field.

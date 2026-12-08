@@ -458,3 +458,116 @@ fn scan_layers_buffered_puts_and_deletes() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn scan_with_empty_end_layers_the_write_buffer() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let a = row_key(1024, b"a");
+    let b = row_key(1024, b"b");
+    let c = row_key(1024, b"c");
+    let d = row_key(1024, b"d");
+    let mut seed = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    seed.put(&b, b"2")?;
+    seed.put(&c, b"3")?;
+    seed.commit().await?;
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&a, b"1")?;
+    txn.delete(&c)?;
+    txn.put(&d, b"4")?;
+
+    // An empty upper bound is the unbounded convention, so buffered mutations
+    // must survive in both directions instead of being filtered out.
+    let begin = row_key(1024, b"a");
+    let rows = txn.scan(&begin, b"", 16).await?;
+    assert_eq!(
+      rows,
+      vec![
+        (a.clone(), b"1".to_vec()),
+        (b.clone(), b"2".to_vec()),
+        (d.clone(), b"4".to_vec()),
+      ]
+    );
+    let tail = txn.scan_reverse(&begin, b"", 16).await?;
+    assert_eq!(
+      tail,
+      vec![(d, b"4".to_vec()), (b, b"2".to_vec()), (a, b"1".to_vec()),]
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn scan_with_zero_limit_skips_the_backend() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"a");
+    let mut seed = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    seed.put(&key, b"1")?;
+    seed.commit().await?;
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&row_key(1024, b"b"), b"2")?;
+    let before = cluster.scan_call_cnt();
+    assert!(txn.scan(&key, b"", 0).await?.is_empty());
+    assert!(txn.scan_reverse(&key, b"", 0).await?.is_empty());
+    assert_eq!(cluster.scan_call_cnt(), before);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn scan_after_pipelined_flush_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let key = row_key(1024, b"pipe");
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec,
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&key, b"flushed")?;
+    txn.flush_chunk().await?;
+    assert!(matches!(
+      txn.scan(&key, b"", 16).await,
+      Err(KvError::RegionError(_))
+    ));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

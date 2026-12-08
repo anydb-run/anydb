@@ -1,3 +1,5 @@
+use anydb_fts_core::TsConfig;
+use anydb_valkey_search::Error;
 mod common;
 
 use std::collections::BTreeMap;
@@ -18,7 +20,7 @@ fn key_li(reply: &anydb_valkey_search::SearchReply) -> Vec<String> {
 }
 
 fn text_schema() -> IndexSchema {
-  let mut schema = IndexSchema::new("idx", anydb_fts_core::TsConfig::Auto).unwrap();
+  let mut schema = IndexSchema::new("idx", TsConfig::Auto).unwrap();
   schema.prefix_li.push(Box::from(b"doc:".as_slice()));
   schema.add_text("title", 1.0).unwrap();
   schema.add_numeric("year").unwrap();
@@ -313,13 +315,13 @@ fn aliases_and_alter_resolve_over_tikv() {
     assert!(info.schema.field("extra").is_some());
     assert!(matches!(
       second.ft_aliasadd("alias", "idx").await,
-      Err(anydb_valkey_search::Error::IndexExists(_))
+      Err(Error::IndexExists(_))
     ));
     second.ft_aliasupdate("alias", "idx").await.unwrap();
     second.ft_aliasdel("alias").await.unwrap();
     assert!(matches!(
       first.ft_info("alias").await,
-      Err(anydb_valkey_search::Error::IndexMissing(_))
+      Err(Error::IndexMissing(_))
     ));
   });
 }

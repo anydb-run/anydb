@@ -29,9 +29,14 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     using_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
-  let filter_slot =
-    slot_with_subqueries(bridge, plan, plan_ref, slot, delete.filter, param_li).await?;
-  let returning_slot = slot_with_range_subqueries(
+  let filter_expr_li: Vec<ExprId> = delete.filter.into_iter().collect();
+  let filter_correlated = subquery_uses_outer(plan_ref, &filter_expr_li);
+  let filter_slot = if filter_correlated {
+    slot.clone()
+  } else {
+    slot_with_subquery_li(bridge, plan, plan_ref, slot, delete.filter, param_li).await?
+  };
+  let returning_slot = slot_with_range_subquery_li(
     bridge,
     plan,
     plan_ref,
@@ -159,6 +164,26 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       }
       let mut eval_row = row_val_li.clone();
       eval_row.extend(extra.iter().cloned());
+      let filter_slot_row;
+      let filter_slot_ref = if filter_correlated {
+        drop(txn);
+        filter_slot_row = slot_with_outer_row(
+          bridge,
+          plan,
+          plan_ref,
+          OuterSlotReq {
+            base: &filter_slot,
+            expr_li: &filter_expr_li,
+            outer_row: &eval_row,
+          },
+          param_li,
+        )
+        .await?;
+        txn = bridge.txn.lock().await;
+        &filter_slot_row
+      } else {
+        &filter_slot
+      };
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
@@ -166,12 +191,12 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
         effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = delete.filter
-        && !predicate_holds_env(plan_ref, filter, &eval_row, &filter_slot, eval_env)
+        && !predicate_holds_env(plan_ref, filter, &eval_row, filter_slot_ref, eval_env)
           .map_err(exec_diag)?
       {
         continue;
       }
-      let Some((fresh_raw_opt, value_li, _eval_row)) = lock_and_refresh_dml_row(
+      let Some((fresh_raw_opt, value_li, eval_row)) = lock_and_refresh_dml_row(
         &mut txn,
         LockRefreshReq {
           table: &table,
@@ -180,7 +205,11 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           plan_ref,
           slot: &filter_slot,
           sys_host,
-          filter_opt: delete.filter,
+          filter_opt: if filter_correlated {
+            None
+          } else {
+            delete.filter
+          },
           extra,
           snap_val_li: &value_li,
           snap_eval_row: eval_row,
@@ -191,6 +220,34 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       else {
         continue;
       };
+      if filter_correlated {
+        drop(txn);
+        let fresh_filter_slot = slot_with_outer_row(
+          bridge,
+          plan,
+          plan_ref,
+          OuterSlotReq {
+            base: &filter_slot,
+            expr_li: &filter_expr_li,
+            outer_row: &eval_row,
+          },
+          param_li,
+        )
+        .await?;
+        txn = bridge.txn.lock().await;
+        let fresh_env = EvalEnv {
+          host: sys_host,
+          policy: dialect_policy::<PgDialect>(),
+          now_micro: Some(bridge.stmt_now_micro),
+          effect: sys_host.and_then(|host| host.effect()),
+        };
+        if let Some(filter) = delete.filter
+          && !predicate_holds_env(plan_ref, filter, &eval_row, &fresh_filter_slot, fresh_env)
+            .map_err(exec_diag)?
+        {
+          continue;
+        }
+      }
       deleted_key_set.insert(row_uid.clone());
       let old_img = if has_trigger {
         let img = to_row_image(&table, &value_li);

@@ -71,12 +71,12 @@ impl Document {
   /// Starts an empty document with a UTF-8 key.
   #[must_use]
   pub fn new(doc_id: u64, key: &str) -> Self {
-    Self::new_bytes(doc_id, key.as_bytes().to_vec())
+    Self::new_raw(doc_id, key.as_bytes().to_vec())
   }
 
   /// Starts an empty document with a binary-safe key.
   #[must_use]
-  pub fn new_bytes(doc_id: u64, key: Vec<u8>) -> Self {
+  pub fn new_raw(doc_id: u64, key: Vec<u8>) -> Self {
     Self {
       doc_id,
       key: key.into_boxed_slice(),

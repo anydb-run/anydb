@@ -8,7 +8,7 @@
 use anydb_base::{DatabaseId, TenantId};
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 
-use crate::codec::put_bytes;
+use crate::codec::put_raw;
 
 /// Root tag of the Valkey Search row family.
 const ROOT_TAG: u8 = b'S';
@@ -23,9 +23,9 @@ const KEY_TAG: u8 = b'K';
 /// Stable document number to internal node mapping.
 const ID_TAG: u8 = b'N';
 /// Index-wide statistics row.
-const STATS_TAG: u8 = b'S';
+const STAT_TAG: u8 = b'S';
 /// Per-field statistics row.
-const FIELD_STATS_TAG: u8 = b'F';
+const FIELD_STAT_TAG: u8 = b'F';
 /// Numeric ordering row.
 const NUMERIC_TAG: u8 = b'B';
 /// Tag inverted posting row.
@@ -109,7 +109,7 @@ impl ValkeySearchKey {
   #[must_use]
   pub fn record_key(&self, name: &str) -> Vec<u8> {
     let mut payload = vec![ROOT_TAG, RECORD_TAG];
-    put_bytes(&mut payload, name.as_bytes());
+    put_raw(&mut payload, name.as_bytes());
     self.logical(&payload)
   }
 
@@ -123,7 +123,7 @@ impl ValkeySearchKey {
   #[must_use]
   pub fn alias_key(&self, alias: &str) -> Vec<u8> {
     let mut payload = vec![ROOT_TAG, ALIAS_TAG];
-    put_bytes(&mut payload, alias.as_bytes());
+    put_raw(&mut payload, alias.as_bytes());
     self.logical(&payload)
   }
 
@@ -152,7 +152,7 @@ impl ValkeySearchKey {
     let mut payload = Vec::with_capacity(11 + user_key.len());
     payload.extend_from_slice(&[ROOT_TAG, KEY_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
-    put_bytes(&mut payload, user_key);
+    put_raw(&mut payload, user_key);
     self.logical(&payload)
   }
 
@@ -186,18 +186,18 @@ impl ValkeySearchKey {
 
   /// Index-wide statistics row.
   #[must_use]
-  pub fn stats_key(&self, index_id: u64) -> Vec<u8> {
+  pub fn stat_key(&self, index_id: u64) -> Vec<u8> {
     let mut payload = Vec::with_capacity(10);
-    payload.extend_from_slice(&[ROOT_TAG, STATS_TAG]);
+    payload.extend_from_slice(&[ROOT_TAG, STAT_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
     self.logical(&payload)
   }
 
   /// Statistics row of one text field.
   #[must_use]
-  pub fn field_stats_key(&self, index_id: u64, field_id: u32) -> Vec<u8> {
+  pub fn field_stat_key(&self, index_id: u64, field_id: u32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(14);
-    payload.extend_from_slice(&[ROOT_TAG, FIELD_STATS_TAG]);
+    payload.extend_from_slice(&[ROOT_TAG, FIELD_STAT_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
     payload.extend_from_slice(&field_id.to_be_bytes());
     self.logical(&payload)
@@ -232,7 +232,7 @@ impl ValkeySearchKey {
     payload.extend_from_slice(&[ROOT_TAG, TAG_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
     payload.extend_from_slice(&field_id.to_be_bytes());
-    put_bytes(&mut payload, tag);
+    put_raw(&mut payload, tag);
     payload.extend_from_slice(&node_id.to_be_bytes());
     self.logical(&payload)
   }
@@ -254,7 +254,7 @@ impl ValkeySearchKey {
     payload.extend_from_slice(&[ROOT_TAG, TAG_TAG]);
     payload.extend_from_slice(&index_id.to_be_bytes());
     payload.extend_from_slice(&field_id.to_be_bytes());
-    put_bytes(&mut payload, tag);
+    put_raw(&mut payload, tag);
     self.logical(&payload)
   }
 

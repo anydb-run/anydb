@@ -1280,7 +1280,12 @@ dependencies = [
  "anydb_base",
  "anydb_fts",
  "anydb_fts_core",
+ "anydb_index",
+ "anydb_kv",
+ "anydb_kv_proto",
+ "anydb_tuple",
  "anydb_valkey_store",
+ "ihash",
  "thiserror 2.0.21",
 ]
 

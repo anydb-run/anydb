@@ -5,8 +5,24 @@
 //! query reads one consistent snapshot. No posting list is ever resident.
 
 use anydb_base::TimeoutBudget;
-use anydb_fts::{GinDocAlloc, GinDocKey, GinStore, KvPair};
+use anydb_fts::{Error as AnydbFtsError, GinDocAlloc, GinDocKey, GinStore, KvPair};
+use anydb_index::Error as AnydbIndexError;
 use anydb_kv::{KvClient, TiKvTxn};
+
+use crate::{codec::SCAN_BATCH, error::Result};
+
+/// Reads many keys in bounded chunks so one request stays within the wire
+/// batch size of the backend.
+pub(crate) async fn batch_get_chunk<B: KvClient + Clone + 'static>(
+  txn: &mut TiKvTxn<B>,
+  key_li: &[Vec<u8>],
+) -> Result<Vec<Option<Vec<u8>>>> {
+  let mut out = Vec::with_capacity(key_li.len());
+  for chunk in key_li.chunks(SCAN_BATCH) {
+    out.extend(txn.batch_get(chunk).await?);
+  }
+  Ok(out)
+}
 
 /// GIN store backed by one open transaction.
 pub struct TxnGinStore<'a, B: KvClient + Clone + 'static> {
@@ -64,7 +80,7 @@ impl<B: KvClient + Clone + 'static> GinStore for TxnGinStore<'_, B> {
 
 /// Maps one storage failure onto the GIN index error family.
 fn kv_err(err: anydb_kv::KvError) -> anydb_fts::Error {
-  anydb_fts::Error::Index(anydb_index::Error::from(err))
+  AnydbFtsError::Index(AnydbIndexError::from(err))
 }
 
 /// GIN allocator that returns the caller-chosen document number.

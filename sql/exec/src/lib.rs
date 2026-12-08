@@ -44,7 +44,7 @@ pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
   CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuilder, compile, compile_dag_plan,
-  compile_rc, expr_subquery_li,
+  compile_rc, expr_subquery_li, plan_uses_outer,
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
@@ -77,7 +77,7 @@ pub use operator::{
   MergeJoinExec, OuterKeyExpr, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
   ProjectExec, RecursiveCteExec, RecursiveExec, RecursiveFactory, RecursiveStep, SetOpExec,
   SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryFactory, SubqueryPlan, ValuesExec,
-  cmp_row, collect_all_async, default_null_order,
+  cmp_row, collect_all_async, default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
   MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob, probe_range_blob,

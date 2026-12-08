@@ -3,7 +3,7 @@
 use anydb_base::SqlType;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
 use anydb_parser::{
-  AstArena, Expr, ExprAstId, FromKind, Node, NodeList, SelectStmt, SetExpr, Stmt,
+  AstArena, Distinct, Expr, ExprAstId, FromKind, Node, NodeList, SelectCore, SetExpr, Stmt,
 };
 use anydb_plan::{
   Error, Result,
@@ -530,12 +530,20 @@ impl<C: CatalogView> Binder<'_, C> {
       name: String::from("row_to_json"),
       arg_li: String::new(),
     };
-    let Stmt::Select(SelectStmt { body, .. }) = arena.stmt(*query) else {
+    let Stmt::Select(outer) = arena.stmt(*query) else {
       return Err(not_row());
     };
-    let Node::SetExpr(SetExpr::Select(core)) = arena.node(*body) else {
+    // Flattening drops every clause except the select list, so refuse any
+    // query whose semantics depend on filtering, grouping or limiting.
+    if outer.with.is_some() || outer.limit.is_some() || outer.offset.is_some() {
+      return Err(not_row());
+    }
+    let Node::SetExpr(SetExpr::Select(core)) = arena.node(outer.body) else {
       return Err(not_row());
     };
+    if !select_core_is_plain(arena, core) {
+      return Err(not_row());
+    }
     let target_li = arena.list_slice(core.target_li);
     let [target_id] = target_li else {
       return Err(not_row());
@@ -566,13 +574,16 @@ impl<C: CatalogView> Binder<'_, C> {
     let FromKind::Subquery(inner_query) = &item.kind else {
       return Err(not_row());
     };
-    let Stmt::Select(SelectStmt { body, .. }) = arena.stmt(*inner_query) else {
+    let Stmt::Select(inner_stmt) = arena.stmt(*inner_query) else {
       return Err(not_row());
     };
-    let Node::SetExpr(SetExpr::Select(inner)) = arena.node(*body) else {
+    if inner_stmt.with.is_some() || inner_stmt.limit.is_some() || inner_stmt.offset.is_some() {
+      return Err(not_row());
+    }
+    let Node::SetExpr(SetExpr::Select(inner)) = arena.node(inner_stmt.body) else {
       return Err(not_row());
     };
-    if !arena.list_slice(inner.from_li).is_empty() {
+    if !arena.list_slice(inner.from_li).is_empty() || !select_core_is_plain(arena, inner) {
       return Err(not_row());
     }
     let mut pair_li = Vec::new();
@@ -697,4 +708,13 @@ impl<C: CatalogView> Binder<'_, C> {
       },
     )
   }
+}
+
+/// Whether a select core carries no clause that flattening would drop.
+fn select_core_is_plain(arena: &AstArena<'_>, core: &SelectCore) -> bool {
+  matches!(core.distinct, Distinct::All)
+    && core.where_clause.is_none()
+    && arena.list_slice(core.group_li).is_empty()
+    && !core.group_distinct
+    && core.having.is_none()
 }

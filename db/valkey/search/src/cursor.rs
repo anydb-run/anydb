@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::{
   aggregate::AggRow,
-  codec::{Reader, put_bytes, put_str, put_u32, put_u64},
+  codec::{Reader, put_raw, put_str, put_u32, put_u64},
   error::{Error, Result},
   record::{decode_field_value, encode_field_value},
   search::SearchHit,
@@ -27,7 +27,7 @@ pub fn encode_search(hit_li: &[SearchHit]) -> Vec<u8> {
   put_u32(&mut out, u32::try_from(hit_li.len()).unwrap_or(u32::MAX));
   for hit in hit_li {
     put_u64(&mut out, hit.doc_id);
-    put_bytes(&mut out, &hit.key);
+    put_raw(&mut out, &hit.key);
     out.extend_from_slice(&hit.score.to_bits().to_be_bytes());
     put_u32(
       &mut out,

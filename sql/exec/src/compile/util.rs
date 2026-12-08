@@ -425,7 +425,8 @@ fn plan_has_deep_outer(plan: &PlanRef<'_>, root: PlanId) -> bool {
   false
 }
 
-fn plan_uses_outer(plan: &PlanRef<'_>, root: PlanId) -> bool {
+/// Whether any expression in the plan rooted at `root` reads an outer row.
+pub fn plan_uses_outer(plan: &PlanRef<'_>, root: PlanId) -> bool {
   let mut visited = HashSet::default();
   let mut stack = vec![root];
   while let Some(id) = stack.pop() {

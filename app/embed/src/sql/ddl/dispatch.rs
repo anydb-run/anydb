@@ -366,7 +366,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("ALTER EXTENSION"))
         }
         AlterObject::View(def) => {
-          pinned(|| exec_alter_view(&ctx, def)).await?;
+          pinned(|| exec_alter_view(&ctx, def, alter.if_exists)).await?;
           Some(String::from("ALTER VIEW"))
         }
         AlterObject::Sequence(def) => {

@@ -11,11 +11,13 @@ use crate::{
   error::{Error, Result},
   expr::Expr,
   index::SearchIndex,
+  option::{Limit, SortOrder, SortSpec},
   param::ParamBag,
   plan::QueryCtx,
   query::ParsedQuery,
   record::StoredDoc,
-  search::{Limit, SortOrder, SortSpec, validate_expr},
+  search::validate_expr,
+  store::batch_get_chunk,
   value::AggValue,
 };
 
@@ -104,7 +106,7 @@ pub enum AggStage {
 }
 
 /// Parsed aggregate pipeline.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AggPipeline {
   /// Ordered stages.
   pub stage_li: Vec<AggStage>,
@@ -112,6 +114,16 @@ pub struct AggPipeline {
   pub with_cursor: bool,
   /// Cursor batch size.
   pub cursor_count: usize,
+}
+
+impl Default for AggPipeline {
+  fn default() -> Self {
+    Self {
+      stage_li: Vec::new(),
+      with_cursor: false,
+      cursor_count: Limit::default().num,
+    }
+  }
 }
 
 impl AggPipeline {
@@ -241,7 +253,8 @@ pub async fn aggregate<B: KvClient + Clone + 'static>(
   let param_bag = ParamBag::new();
   let ctx = QueryCtx {
     index,
-    tokenizer: index.schema().tokenizer,
+    verbatim: false,
+    no_stopwords: false,
     infield_li: &[],
     param_bag: &param_bag,
     budget,
@@ -280,7 +293,7 @@ async fn load_doc_li<B: KvClient + Clone + 'static>(
     .iter()
     .map(|node_id| index.key().doc_key(index.index_id(), *node_id))
     .collect();
-  let raw_li = txn.batch_get(&key_li).await?;
+  let raw_li = batch_get_chunk(txn, &key_li).await?;
   let mut out = Vec::with_capacity(raw_li.len());
   for raw in raw_li.into_iter().flatten() {
     out.push(StoredDoc::decode(&raw)?);

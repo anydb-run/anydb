@@ -11,27 +11,28 @@ use std::{
   mem::take,
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, strinc};
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::ValkeyKeyspace;
-use ihash::hash64;
 
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
+  cmd::{alias_pair, cursor_arg, explain_expr, parse_cursor, record_name},
   codec::{Reader, put_str},
   cursor::{CURSOR_SEARCH, decode_agg, decode_search, split_agg, split_search},
   document::{Document, FieldValue},
   error::{Error, Result},
   index::SearchIndex,
-  jsondoc::{json_doc_from_bytes, json_document},
+  jsondoc::{json_doc_from_raw, json_document},
   key::{RowScope, ValkeySearchKey},
+  option::{Limit, SearchOption},
   param::ParamBag,
-  plan::after_key,
-  query::{ParsedQuery, QueryExpr},
+  query::ParsedQuery,
   record::IndexRecord,
+  scan::{delete_prefix, scan_prefix},
   schema::{FieldKind, IndexSchema, OnKind},
-  search::{Limit, SearchOption, SearchReply, search, validate_expr},
+  search::{SearchReply, search, validate_expr},
 };
 
 /// Summary returned by `FT.INFO`.
@@ -94,7 +95,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   pub async fn ft_info(&self, name: &str) -> Result<IndexInfo> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
-    let (doc_cnt, _) = index.index_stats(&txn).await?;
+    let (doc_cnt, _) = index.index_stat(&txn).await?;
     let doc_cnt = usize::try_from(doc_cnt).unwrap_or(usize::MAX);
     Ok(IndexInfo {
       schema: index.schema().clone(),
@@ -210,7 +211,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Ok(true)
   }
 
-  /// Executes one typed search.
+  /// Executes one typed search against a single read snapshot.
   pub async fn search(
     &self,
     name: &str,
@@ -218,9 +219,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     opt: &SearchOption,
     param_bag: &ParamBag,
   ) -> Result<SearchReply> {
-    let index = self.index(name).await?;
-    self.flush_index(&index).await?;
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
     search(
       &index,
       &mut txn,
@@ -249,9 +249,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       offset: 0,
       num: usize::MAX,
     };
-    let index = self.index(name).await?;
-    self.flush_index(&index).await?;
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
     let mut reply = search(
       &index,
       &mut txn,
@@ -274,8 +273,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     raw: &str,
     pipeline: &AggPipeline,
   ) -> Result<AggregateReply> {
-    let index = self.index(name).await?;
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
     aggregate(&index, &mut txn, raw, pipeline, TimeoutBudget::empty()).await
   }
 
@@ -287,8 +286,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     arg_li: &[&str],
   ) -> Result<AggregateReply> {
     let pipeline = AggPipeline::parse(arg_li)?;
-    let index = self.index(name).await?;
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
     let mut reply = aggregate(&index, &mut txn, raw, &pipeline, TimeoutBudget::empty()).await?;
     if pipeline.with_cursor {
       let (page, remainder) = split_agg(take(&mut reply.row_li), pipeline.cursor_count);
@@ -305,9 +304,9 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     cursor_id: u64,
     count: usize,
   ) -> Result<CursorReply> {
-    let index = self.index(name).await?;
-    let key = self.key().cursor_key(index.index_id(), cursor_id);
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
+    let key = self.key().cursor_key(index.index_id(), cursor_id);
     let raw = txn
       .get(&key)
       .await?
@@ -315,29 +314,31 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let count = count.max(1);
     if raw.first() == Some(&CURSOR_SEARCH) {
       let (page, remainder) = split_search(decode_search(&raw)?, count);
+      let has_more = remainder.is_some();
       self.rewrite_cursor(&mut txn, &key, remainder).await?;
       txn.commit().await?;
       Ok(CursorReply::Search(SearchReply {
         total: page.len(),
         hit_li: page,
-        cursor: Some(cursor_id),
+        cursor: has_more.then_some(cursor_id),
       }))
     } else {
       let (page, remainder) = split_agg(decode_agg(&raw)?, count);
+      let has_more = remainder.is_some();
       self.rewrite_cursor(&mut txn, &key, remainder).await?;
       txn.commit().await?;
       Ok(CursorReply::Aggregate(AggregateReply {
         row_li: page,
-        cursor: Some(cursor_id),
+        cursor: has_more.then_some(cursor_id),
       }))
     }
   }
 
   /// `FT.CURSOR DEL`.
   pub async fn ft_cursor_del(&self, name: &str, cursor_id: u64) -> Result<bool> {
-    let index = self.index(name).await?;
-    let key = self.key().cursor_key(index.index_id(), cursor_id);
     let mut txn = self.begin().await?;
+    let index = self.load_in_txn(&mut txn, name).await?;
+    let key = self.key().cursor_key(index.index_id(), cursor_id);
     let existed = txn.get(&key).await?.is_some();
     txn.delete(&key)?;
     txn.commit().await?;
@@ -345,7 +346,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   }
 
   /// `FT.TAGVALS`.
-  pub async fn ft_tagvals(&self, name: &str, field: &str) -> Result<Vec<Box<str>>> {
+  pub async fn ft_tagval(&self, name: &str, field: &str) -> Result<Vec<Box<str>>> {
     let mut txn = self.begin().await?;
     let index = self.load_in_txn(&mut txn, name).await?;
     let (field_id, spec) = index.field(field)?;
@@ -455,7 +456,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
 
   /// `FT.CURSOR READ index cursor [COUNT n]` argument parser.
   pub async fn ft_cursor_read_arg(&self, arg_li: &[&str]) -> Result<CursorReply> {
-    let (name, cursor_id, count) = cursor_args(arg_li)?;
+    let (name, cursor_id, count) = cursor_arg(arg_li)?;
     self.ft_cursor_read(name, cursor_id, count).await
   }
 
@@ -481,8 +482,9 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       if index.on() != OnKind::Hash || !index.schema().matches_prefix(key) {
         continue;
       }
+      let doc_id = index.resolve_doc_id(txn, key).await?;
       let doc = Document {
-        doc_id: hash64(key),
+        doc_id,
         key: Box::from(key),
         field_map: field_map.clone(),
       };
@@ -498,12 +500,13 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   /// The caller owns the commit and then calls [`Self::flush_index`] exactly
   /// as for [`Self::on_hash_write`].
   pub async fn on_json_write(&self, txn: &mut TiKvTxn<B>, key: &[u8], raw: &[u8]) -> Result<()> {
-    let doc = json_doc_from_bytes(raw)?;
+    let doc = json_doc_from_raw(raw)?;
     for index in self.index_li(txn).await? {
       if index.on() != OnKind::Json || !index.schema().matches_prefix(key) {
         continue;
       }
-      let document = json_document(&index, key, doc.as_ref())?;
+      let doc_id = index.resolve_doc_id(txn, key).await?;
+      let document = json_document(&index, key, doc_id, doc.as_ref())?;
       index
         .add_document(txn, &document, TimeoutBudget::empty())
         .await?;
@@ -588,6 +591,10 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     {
       return Err(Error::IndexMissing(Box::from(target)));
     }
+    // An alias may not shadow a real index name; the two share one namespace.
+    if txn.get(&self.key().record_key(alias)).await?.is_some() {
+      return Err(Error::IndexExists(Box::from(alias)));
+    }
     let alias_key = self.key().alias_key(alias);
     let exists = txn.get(&alias_key).await?.is_some();
     if update && !exists {
@@ -646,9 +653,9 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     for prefix in prefix_li {
       delete_prefix(txn, &prefix).await?;
     }
-    txn.delete(&self.key().stats_key(index_id))?;
+    txn.delete(&self.key().stat_key(index_id))?;
     for (field_id, _) in index.schema().text_field_li() {
-      txn.delete(&self.key().field_stats_key(index_id, field_id))?;
+      txn.delete(&self.key().field_stat_key(index_id, field_id))?;
     }
     Ok(())
   }
@@ -675,107 +682,5 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       None => txn.delete(key)?,
     }
     Ok(())
-  }
-}
-
-/// Scans every pair under one logical prefix.
-async fn scan_prefix<B: KvClient + Clone + 'static>(
-  txn: &mut TiKvTxn<B>,
-  prefix: &[u8],
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-  let end = strinc(prefix).unwrap_or_default();
-  let mut cursor = prefix.to_vec();
-  let mut out = Vec::new();
-  loop {
-    let page = txn.scan(&cursor, &end, 1_024).await?;
-    let Some((last, _)) = page.last() else {
-      break;
-    };
-    let short = page.len() < 1_024;
-    cursor = after_key(last);
-    out.extend(page);
-    if short {
-      break;
-    }
-  }
-  Ok(out)
-}
-
-async fn delete_prefix<B: KvClient + Clone + 'static>(
-  txn: &mut TiKvTxn<B>,
-  prefix: &[u8],
-) -> Result<()> {
-  let pair_li = scan_prefix(txn, prefix).await?;
-  for (key, _) in pair_li {
-    txn.delete(&key)?;
-  }
-  Ok(())
-}
-
-fn alias_pair<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, &'a str)> {
-  match arg_li {
-    [alias, target] => Ok((alias, target)),
-    _ => Err(Error::InvalidArg(Box::from("alias and index name"))),
-  }
-}
-
-fn cursor_args<'a>(arg_li: &'a [&'a str]) -> Result<(&'a str, u64, usize)> {
-  match arg_li {
-    [name, cursor] => Ok((name, parse_cursor(cursor)?, 10)),
-    [name, cursor, count_kw, count] if count_kw.eq_ignore_ascii_case("COUNT") => Ok((
-      name,
-      parse_cursor(cursor)?,
-      count
-        .parse::<usize>()
-        .map_err(|_| Error::InvalidArg(Box::from("COUNT")))?
-        .max(1),
-    )),
-    _ => Err(Error::InvalidArg(Box::from("FT.CURSOR READ args"))),
-  }
-}
-
-fn parse_cursor(raw: &str) -> Result<u64> {
-  raw
-    .parse::<u64>()
-    .map_err(|_| Error::InvalidArg(Box::from("cursor id")))
-}
-
-fn record_name(key: &[u8], prefix: &[u8]) -> Option<Box<str>> {
-  let rest = key.strip_prefix(prefix)?;
-  let mut reader = Reader::new(rest);
-  reader.str().ok()
-}
-
-fn explain_expr(expr: &QueryExpr) -> Box<str> {
-  match expr {
-    QueryExpr::All => Box::from("*"),
-    QueryExpr::Text { field, kind } => match field {
-      Some(field) => Box::from(format!("@{field}:{kind:?}")),
-      None => Box::from(format!("{kind:?}")),
-    },
-    QueryExpr::NumericRange { field, min, max } => Box::from(format!("@{field}:[{min:?} {max:?}]")),
-    QueryExpr::TagAny { field, atom_li } => Box::from(format!("@{field}:{{{atom_li:?}}}")),
-    QueryExpr::VectorRange {
-      field,
-      radius,
-      param,
-    } => Box::from(format!("@{field}:[VECTOR_RANGE {radius} ${param}]")),
-    QueryExpr::And(item_li) => Box::from(format!(
-      "AND({})",
-      item_li
-        .iter()
-        .map(explain_expr)
-        .collect::<Vec<_>>()
-        .join(" ")
-    )),
-    QueryExpr::Or(item_li) => Box::from(format!(
-      "OR({})",
-      item_li
-        .iter()
-        .map(explain_expr)
-        .collect::<Vec<_>>()
-        .join(" ")
-    )),
-    QueryExpr::Not(inner) => Box::from(format!("NOT({})", explain_expr(inner))),
   }
 }

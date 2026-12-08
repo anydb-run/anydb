@@ -24,7 +24,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, Error as AnyDbExecError, EvalEnv, EvalScratch, SlotValue, cmp_datum,
   copy_to_text_row_li, dialect_policy, eval_expr_env, eval_expr_with_env, expr_subquery_li,
-  predicate_holds_env,
+  plan_uses_outer, predicate_holds_env,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{
@@ -291,7 +291,7 @@ pub(crate) async fn run_dml(
 ///
 /// DML filters run outside the generic query pipeline, so an uncorrelated
 /// `WHERE col = (SELECT ...)` needs its subquery result published here.
-pub(super) async fn slot_with_subqueries(
+pub(super) async fn slot_with_subquery_li(
   bridge: &BridgeCtx<'_>,
   plan: &PlanIr,
   plan_ref: &PlanRef<'_>,
@@ -310,7 +310,7 @@ pub(super) async fn slot_with_subqueries(
 }
 
 /// Pre-evaluates the subqueries of one `RETURNING` expression range.
-pub(super) async fn slot_with_range_subqueries(
+pub(super) async fn slot_with_range_subquery_li(
   bridge: &BridgeCtx<'_>,
   plan: &PlanIr,
   plan_ref: &PlanRef<'_>,
@@ -334,8 +334,8 @@ pub(super) async fn slot_with_range_subqueries(
 ///
 /// The DML executor evaluates assignment expressions directly, outside the
 /// generic query pipeline, so it must pre-compute their subquery slots. A
-/// `Some` enclosing row binds depth-1 `OuterRef`s, which is how a correlated
-/// `SET col = (SELECT ...)` reads the row being written.
+/// subquery that reads the row being written is evaluated with `outer_row`
+/// bound; without one such a subquery would silently read `NULL` columns.
 pub(super) async fn subquery_value_li(
   bridge: &BridgeCtx<'_>,
   plan: &PlanIr,
@@ -347,6 +347,12 @@ pub(super) async fn subquery_value_li(
   let mut out: Vec<OwnedDatum> = Vec::new();
   for &expr in expr_li {
     for reference in expr_subquery_li(plan_ref, expr) {
+      if outer_row.is_none() && plan_uses_outer(plan_ref, reference.plan) {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "correlated subquery needs an enclosing DML row",
+        ));
+      }
       let row_li = match outer_row {
         Some(row) => {
           execute_query_plan_outer(
@@ -402,4 +408,42 @@ pub(super) async fn subquery_value_li(
     }
   }
   Ok(out)
+}
+
+/// Inputs for evaluating one expression range against an enclosing DML row.
+pub(super) struct OuterSlotReq<'a> {
+  pub(super) base: &'a SlotValue,
+  pub(super) expr_li: &'a [ExprId],
+  pub(super) outer_row: &'a [OwnedDatum],
+}
+
+/// Fills the subquery slots of one expression range for one enclosing row.
+///
+/// The caller must release the transaction guard before awaiting this helper,
+/// because compiling the subquery locks the same transaction.
+pub(super) async fn slot_with_outer_row(
+  bridge: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  plan_ref: &PlanRef<'_>,
+  req: OuterSlotReq<'_>,
+  param_li: &[OwnedDatum],
+) -> PgResult<SlotValue> {
+  let OuterSlotReq {
+    base,
+    expr_li,
+    outer_row,
+  } = req;
+  let mut out = base.clone();
+  out.subquery_li =
+    subquery_value_li(bridge, plan, plan_ref, expr_li, param_li, Some(outer_row)).await?;
+  Ok(out)
+}
+
+/// Whether any subquery reachable from `expr_li` reads an enclosing row.
+pub(super) fn subquery_uses_outer(plan_ref: &PlanRef<'_>, expr_li: &[ExprId]) -> bool {
+  expr_li.iter().any(|&expr| {
+    expr_subquery_li(plan_ref, expr)
+      .iter()
+      .any(|reference| plan_uses_outer(plan_ref, reference.plan))
+  })
 }

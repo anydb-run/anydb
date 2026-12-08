@@ -15,8 +15,8 @@ use crate::{
   error::{Error, Result},
   index::SearchIndex,
   plan::TextLeaf,
-  record::FieldStats,
-  store::TxnGinStore,
+  record::FieldStat,
+  store::{TxnGinStore, batch_get_chunk},
 };
 
 /// Document frequency keyed by field and term (or prefix).
@@ -63,7 +63,6 @@ impl ScoringMode {
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
-const SCAN_BATCH: usize = 1_024;
 
 /// Scores every candidate node of one query.
 pub(crate) async fn score_node_li<B: KvClient + Clone + 'static>(
@@ -77,11 +76,11 @@ pub(crate) async fn score_node_li<B: KvClient + Clone + 'static>(
   if leaf_li.is_empty() || node_li.is_empty() {
     return Ok(BTreeMap::new());
   }
-  let (doc_cnt, _) = index.index_stats(txn).await?;
+  let (doc_cnt, _) = index.index_stat(txn).await?;
   let field_id_li = used_field_li(leaf_li);
-  let mut stats_map: BTreeMap<u32, FieldStats> = BTreeMap::new();
+  let mut field_stat_map: BTreeMap<u32, FieldStat> = BTreeMap::new();
   for field_id in &field_id_li {
-    stats_map.insert(*field_id, index.field_stats(txn, *field_id).await?);
+    field_stat_map.insert(*field_id, index.field_stat(txn, *field_id).await?);
   }
   let doc_vector_map = load_doc_vector_map(index, txn, &field_id_li, node_li).await?;
   let df_map = document_freq_map(index, txn, leaf_li, budget).await?;
@@ -94,10 +93,10 @@ pub(crate) async fn score_node_li<B: KvClient + Clone + 'static>(
           continue;
         };
         let doc_len = doc_len(vector);
-        let stats = stats_map.get(field_id).copied().unwrap_or_default();
+        let field_stat = field_stat_map.get(field_id).copied().unwrap_or_default();
         let ctx = ScoreCtx {
           doc_cnt,
-          stats,
+          field_stat,
           df_map: &df_map,
           mode,
         };
@@ -137,18 +136,16 @@ async fn load_doc_vector_map<B: KvClient + Clone + 'static>(
       .ok_or_else(|| Error::Schema(Box::from("field id out of range")))?;
     let (gin, _) = index.gin(*field_id, spec)?;
     let key_space = gin.key();
-    for chunk in node_li.chunks(SCAN_BATCH) {
-      let key_li: Vec<Vec<u8>> = chunk
-        .iter()
-        .map(|node_id| key_space.doc_vector_key(*node_id))
-        .collect();
-      let raw_li = txn.batch_get(&key_li).await?;
-      for (node_id, raw) in chunk.iter().zip(raw_li) {
-        let Some(raw) = raw else {
-          continue;
-        };
-        out.insert((*field_id, *node_id), TsVector::decode(&raw)?);
-      }
+    let key_li: Vec<Vec<u8>> = node_li
+      .iter()
+      .map(|node_id| key_space.doc_vector_key(*node_id))
+      .collect();
+    let raw_li = batch_get_chunk(txn, &key_li).await?;
+    for (node_id, raw) in node_li.iter().zip(raw_li) {
+      let Some(raw) = raw else {
+        continue;
+      };
+      out.insert((*field_id, *node_id), TsVector::decode(&raw)?);
     }
   }
   Ok(out)
@@ -190,7 +187,7 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
 /// Inputs shared by every term of one document and field.
 struct ScoreCtx<'a> {
   doc_cnt: u64,
-  stats: FieldStats,
+  field_stat: FieldStat,
   df_map: &'a DfMap,
   mode: ScoringMode,
 }
@@ -202,7 +199,7 @@ fn score_field(
   doc_len: u64,
   ctx: &ScoreCtx<'_>,
 ) -> f64 {
-  let avg_len = ctx.stats.average_len();
+  let avg_len = ctx.field_stat.average_len();
   let mut total = 0.0_f64;
   let mut best = 0.0_f64;
   if let Some(prefix) = &leaf.prefix {

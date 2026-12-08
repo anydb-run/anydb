@@ -105,19 +105,31 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     }
   }
 
-  /// Lowers one projection item, wrapping a top-level `unnest` so the
-  /// projection executor can expand it into multiple rows.
+  /// Lowers one projection item, wrapping a top-level set-returning call so
+  /// the projection executor can expand it into multiple rows.
   fn project_expr(&self, expr: ExprId) -> ScalarExpr {
     let plan_ref = PlanIr::as_ref(&self.plan);
     if let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(expr)
-      && matches!(
-        id,
-        FuncId::Unnest | FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText
-      )
       && arg_li.end == arg_li.start.saturating_add(1)
-      && let Some(&arg) = self.plan.expr_arg_li.get(arg_li.start as usize)
     {
-      return ScalarExpr::Unnest(Box::new(self.expr(arg)));
+      let inner = match id {
+        // `unnest` maps a SQL array to one row per element, so its array
+        // argument is what the projection executor expands.
+        FuncId::Unnest => self
+          .plan
+          .expr_arg_li
+          .get(arg_li.start as usize)
+          .copied()
+          .map(|arg| self.expr(arg)),
+        // `jsonb_array_elements*` builds the SQL array at runtime, so the call
+        // itself stays wrapped: expanding the raw JSONB argument would yield
+        // no rows because only an array datum can be unnested.
+        FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText => Some(self.expr(expr)),
+        _ => None,
+      };
+      if let Some(inner) = inner {
+        return ScalarExpr::Unnest(Box::new(inner));
+      }
     }
     self.expr(expr)
   }

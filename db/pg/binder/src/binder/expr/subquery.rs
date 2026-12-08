@@ -297,66 +297,19 @@ impl<C: CatalogView> Binder<'_, C> {
       Expr::Subquery { query, .. } => self.bind_array_subquery(arena, *query)?,
       _ => self.bind_expr(arena, array)?,
     };
-    let left_ty = self.ty_of(left).sql_type;
-    let arr_ty = self.ty_of(array).sql_type;
     let (left, array) = if (6..=9).contains(&code) {
       let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
       let array = self.cast_expr(array, SqlType::TextArray, CastContext::Assignment)?;
       (left, array)
     } else {
-      if arr_ty != SqlType::Unknown
-        && arr_ty != SqlType::Text
-        && !arr_ty.is_array()
-        && arr_ty != SqlType::AnyArray
-      {
-        return Err(Error::TypeMismatch {
-          from: arr_ty.name(),
-          to: "anyarray",
-        });
-      }
-      let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
-      let common = if left_ty != SqlType::Unknown && elem_ty != SqlType::Unknown {
-        common_type(left_ty, elem_ty)?
-      } else if left_ty != SqlType::Unknown {
-        left_ty
-      } else if elem_ty != SqlType::Unknown {
-        elem_ty
-      } else {
-        SqlType::Text
-      };
-      let left = self.cast_expr(left, common, CastContext::Implicit)?;
-      let context = if arr_ty == SqlType::Text {
-        CastContext::Explicit
-      } else {
-        CastContext::Assignment
-      };
-      let array = self.cast_expr(array, common.array_of(), context)?;
-      (left, array)
+      self.unify_any_pair(left, array)?
     };
-    let code = self.make_expr(
-      ExprNode::Int4(code),
-      ExprTy {
-        sql_type: SqlType::Int4,
-        nullable: false,
-      },
-    )?;
-    let start = self.plan.expr_arg_li.len();
-    self.plan.expr_arg_li.push(left);
-    self.plan.expr_arg_li.push(array);
-    self.plan.expr_arg_li.push(code);
-    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
     let func = if all {
       FuncId::ArrayAllOp
     } else {
       FuncId::ArrayAnyOp
     };
-    let node = self.make_expr(
-      ExprNode::FuncCall { id: func, arg_li },
-      ExprTy {
-        sql_type: SqlType::Bool,
-        nullable: true,
-      },
-    )?;
+    let node = self.emit_quantified(func, left, array, code)?;
     self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
     Ok(node)
   }
@@ -463,6 +416,12 @@ impl<C: CatalogView> Binder<'_, C> {
       let Node::From(item) = arena.node(*from_id) else {
         return None;
       };
+      // `WITH ORDINALITY` adds an extra output column, and `LATERAL` makes the
+      // function depend on the other FROM item; neither is a plain cross
+      // product of two independent `unnest` calls.
+      if item.with_ordinality || item.lateral {
+        return None;
+      }
       let FromKind::Function(func_expr) = &item.kind else {
         return None;
       };
@@ -507,9 +466,17 @@ impl<C: CatalogView> Binder<'_, C> {
       let Expr::ColumnRef { field_li, .. } = arena.expr(target.expr) else {
         return None;
       };
-      if name_text(arena, *field_li)
+      let field_name_li = name_text(arena, *field_li);
+      let (field_name, qualifier_li) = field_name_li.split_last()?;
+      if !field_name.eq_ignore_ascii_case(col_name) {
+        return None;
+      }
+      // A qualified target must name this FROM item's alias; otherwise the
+      // projected column comes from the other `unnest` and the tuple order
+      // would not match the array order.
+      if qualifier_li
         .last()
-        .is_none_or(|name| !name.eq_ignore_ascii_case(col_name))
+        .is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case(alias.name.as_str()))
       {
         return None;
       }
@@ -517,10 +484,21 @@ impl<C: CatalogView> Binder<'_, C> {
     Some((arg_li[0], arg_li[1]))
   }
 
-  /// Builds one `left = ANY(array)` comparison.
-  fn bind_any_eq_expr(&mut self, left: ExprId, array: ExprId) -> Result<ExprId> {
+  /// Unifies one scalar operand with one array operand and coerces both to a
+  /// common element type.
+  fn unify_any_pair(&mut self, left: ExprId, array: ExprId) -> Result<(ExprId, ExprId)> {
     let left_ty = self.ty_of(left).sql_type;
     let arr_ty = self.ty_of(array).sql_type;
+    if arr_ty != SqlType::Unknown
+      && arr_ty != SqlType::Text
+      && !arr_ty.is_array()
+      && arr_ty != SqlType::AnyArray
+    {
+      return Err(Error::TypeMismatch {
+        from: arr_ty.name(),
+        to: "anyarray",
+      });
+    }
     let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
     let common = if left_ty != SqlType::Unknown && elem_ty != SqlType::Unknown {
       common_type(left_ty, elem_ty)?
@@ -538,8 +516,19 @@ impl<C: CatalogView> Binder<'_, C> {
       CastContext::Assignment
     };
     let array = self.cast_expr(array, common.array_of(), context)?;
+    Ok((left, array))
+  }
+
+  /// Emits one `left <op> (ANY|ALL)(array)` builtin over a comparison code.
+  fn emit_quantified(
+    &mut self,
+    func: FuncId,
+    left: ExprId,
+    array: ExprId,
+    code: i32,
+  ) -> Result<ExprId> {
     let code = self.make_expr(
-      ExprNode::Int4(0),
+      ExprNode::Int4(code),
       ExprTy {
         sql_type: SqlType::Int4,
         nullable: false,
@@ -549,15 +538,53 @@ impl<C: CatalogView> Binder<'_, C> {
     self.plan.expr_arg_li.extend([left, array, code]);
     let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
     self.make_expr(
-      ExprNode::FuncCall {
-        id: FuncId::ArrayAnyOp,
-        arg_li,
-      },
+      ExprNode::FuncCall { id: func, arg_li },
       ExprTy {
         sql_type: SqlType::Bool,
         nullable: true,
       },
     )
+  }
+
+  /// Replaces a nullable array with an empty array before an `= ANY` rewrite.
+  ///
+  /// An empty subquery row set yields `FALSE`, while `NULL = ANY(NULL)` yields
+  /// `NULL`; coalescing the array keeps the rewritten cross product equivalent.
+  fn coalesce_empty_array(&mut self, array: ExprId) -> Result<ExprId> {
+    let ty = self.ty_of(array);
+    if !ty.nullable {
+      return Ok(array);
+    }
+    let elem_ty = ty.sql_type.array_element().unwrap_or(SqlType::Text);
+    let start = self.plan.expr_arg_li.len();
+    let empty_li = self.plan.range_to(start, start)?;
+    let empty = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ArrayMake,
+        arg_li: empty_li,
+      },
+      ExprTy {
+        sql_type: elem_ty.array_of(),
+        nullable: false,
+      },
+    )?;
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend([array, empty]);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::Coalesce(arg_li),
+      ExprTy {
+        sql_type: elem_ty.array_of(),
+        nullable: false,
+      },
+    )
+  }
+
+  /// Builds one `left = ANY(array)` comparison for the cross-product rewrite.
+  fn bind_any_eq_expr(&mut self, left: ExprId, array: ExprId) -> Result<ExprId> {
+    let (left, array) = self.unify_any_pair(left, array)?;
+    let array = self.coalesce_empty_array(array)?;
+    self.emit_quantified(FuncId::ArrayAnyOp, left, array, 0)
   }
 
   pub(super) fn bind_scalar_subquery(

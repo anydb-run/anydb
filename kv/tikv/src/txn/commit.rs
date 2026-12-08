@@ -172,14 +172,21 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     limit: u32,
     reverse: bool,
   ) -> KvResult<PairLi> {
-    // Read-your-writes: layer buffered puts/deletes over the snapshot page.
+    if limit == 0 {
+      return Ok(Vec::new());
+    }
+    // Flushed writes are invisible at `start_ts`, so a scan would hide them.
+    if self.state.flushed {
+      return Err(KvError::RegionError("scan after flush unsupported"));
+    }
+    // Read-your-writes: layer the buffer; an empty `end` is unbounded.
     let overlay_li: Vec<&MutationEntry> = self
       .state
       .buffer
       .iter()
       .filter(|entry| {
         entry.key.as_slice() >= begin
-          && entry.key.as_slice() < end
+          && (end.is_empty() || entry.key.as_slice() < end)
           && matches!(entry.op, MutOp::Put | MutOp::Delete)
       })
       .collect();

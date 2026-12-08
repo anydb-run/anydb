@@ -5,8 +5,8 @@
 //! statistics rows are adjusted by the same delta. No document map, posting
 //! map or vector map is ever resident, so any node can serve the next query.
 
-use anydb_base::{IndexId, ScopeId, TenantId, TimeoutBudget, now_ms};
-use anydb_fts::{GinWriteKey, ShardedGin};
+use anydb_base::{IndexId, ScopeId, TenantId, TimeoutBudget};
+use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::to_tsvector;
 use anydb_index::{Handle, KvHnswIndex};
 use anydb_kv::{KvClient, TiKvTxn};
@@ -18,7 +18,7 @@ use crate::{
   document::{Document, FieldValue},
   error::{Error, Result},
   key::ValkeySearchKey,
-  record::{FieldStats, IndexRecord, StoredDoc, decode_stats, encode_stats},
+  record::{FieldStat, IndexRecord, StoredDoc, decode_stat, encode_stat},
   schema::{FieldKind, FieldSpec, IndexSchema, OnKind},
   store::{FixedDocAlloc, TxnGinStore},
   vector::validate_vector,
@@ -198,6 +198,29 @@ impl SearchIndex {
     )
   }
 
+  /// Returns the stable document number bound to `key`, or reserves a free one.
+  ///
+  /// A brand-new key receives the transaction timestamp, probed forward until
+  /// no other document owns that number. The probe reads the transaction
+  /// buffer, so keys written together in one transaction still get distinct
+  /// numbers.
+  pub(crate) async fn resolve_doc_id<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+  ) -> Result<u64> {
+    if let Some(node_id) = self.node_of_key(txn, key).await?
+      && let Some(stored) = self.read_doc(txn, node_id).await?
+    {
+      return Ok(stored.doc_id);
+    }
+    let mut doc_id = txn.start_ts();
+    while self.node_of_id(txn, doc_id).await?.is_some() {
+      doc_id = doc_id.checked_add(1).unwrap_or(1);
+    }
+    Ok(doc_id)
+  }
+
   /// Inserts or replaces one document inside `txn`.
   pub async fn add_document<B: KvClient + Clone + 'static>(
     &self,
@@ -214,6 +237,14 @@ impl SearchIndex {
     }
     let old_key_node = self.node_of_key(txn, &doc.key).await?;
     let old_id_node = self.node_of_id(txn, doc.doc_id).await?;
+    // A number already bound to a different key must never wipe that
+    // document. Rejecting the write keeps both keys intact.
+    if let Some(node) = old_id_node
+      && let Some(stored) = self.read_doc(txn, node).await?
+      && stored.key.as_ref() != doc.key.as_ref()
+    {
+      return Err(Error::DuplicateDocId(doc.doc_id));
+    }
     let mut old_li = Vec::new();
     if let Some(node) = old_key_node
       && let Some(stored) = self.read_doc(txn, node).await?
@@ -228,7 +259,7 @@ impl SearchIndex {
     }
     let node_id = txn.client().tso().await?;
     for (old, old_node) in &old_li {
-      self.remove_postings(txn, old, *old_node, budget).await?;
+      self.remove_posting(txn, old, *old_node, budget).await?;
       // Drop the previous row and both mappings before the replacement is
       // written, so an updated key never leaves an orphan document visible to
       // `*` or `NOT` scans.
@@ -241,7 +272,7 @@ impl SearchIndex {
       key: doc.key.clone(),
       field_map: doc.field_map.clone(),
     };
-    self.write_postings(txn, &new_doc, node_id, budget).await?;
+    self.write_posting(txn, &new_doc, node_id, budget).await?;
     let raw = new_doc.encode();
     txn.put(&self.key.doc_key(self.record.index_id, node_id), &raw)?;
     txn.put(
@@ -254,7 +285,7 @@ impl SearchIndex {
     )?;
     let old_doc_li: Vec<StoredDoc> = old_li.into_iter().map(|(doc, _)| doc).collect();
     self
-      .bump_stats(txn, &old_doc_li, Some(&new_doc), budget)
+      .bump_stat(txn, &old_doc_li, Some(&new_doc), budget)
       .await?;
     Ok(())
   }
@@ -297,7 +328,7 @@ impl SearchIndex {
     let Some(stored) = self.read_doc(txn, node_id).await? else {
       return Ok(());
     };
-    self.remove_postings(txn, &stored, node_id, budget).await?;
+    self.remove_posting(txn, &stored, node_id, budget).await?;
     txn.delete(&self.key.doc_key(self.record.index_id, node_id))?;
     if self.node_of_key(txn, &stored.key).await? == Some(node_id) {
       txn.delete(&self.key.by_key_key(self.record.index_id, &stored.key))?;
@@ -305,12 +336,12 @@ impl SearchIndex {
     if self.node_of_id(txn, stored.doc_id).await? == Some(node_id) {
       txn.delete(&self.key.by_id_key(self.record.index_id, stored.doc_id))?;
     }
-    self.bump_stats(txn, &[stored], None, budget).await?;
+    self.bump_stat(txn, &[stored], None, budget).await?;
     Ok(())
   }
 
   /// Writes text, numeric, tag and vector postings of one document.
-  async fn write_postings<B: KvClient + Clone + 'static>(
+  async fn write_posting<B: KvClient + Clone + 'static>(
     &self,
     txn: &mut TiKvTxn<B>,
     doc: &StoredDoc,
@@ -319,8 +350,8 @@ impl SearchIndex {
   ) -> Result<()> {
     let handle = Handle::Common(doc.key.to_vec());
     let write = GinWriteKey::new(
-      anydb_fts::GinDocKey::new(self.tenant_id, self.key.scope().db_id),
-      now_ms(),
+      GinDocKey::new(self.tenant_id, self.key.scope().db_id),
+      0,
       budget,
     );
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
@@ -395,7 +426,7 @@ impl SearchIndex {
   ///
   /// GIN removes the text postings through its per-field document handle, so a
   /// delete touches one handle row per field instead of every vocabulary term.
-  async fn remove_postings<B: KvClient + Clone + 'static>(
+  async fn remove_posting<B: KvClient + Clone + 'static>(
     &self,
     txn: &mut TiKvTxn<B>,
     doc: &StoredDoc,
@@ -461,61 +492,61 @@ impl SearchIndex {
   }
 
   /// Applies one statistics delta for the text fields of `old_li` and `new_doc`.
-  async fn bump_stats<B: KvClient + Clone + 'static>(
+  async fn bump_stat<B: KvClient + Clone + 'static>(
     &self,
     txn: &mut TiKvTxn<B>,
     old_li: &[StoredDoc],
     new_doc: Option<&StoredDoc>,
     _budget: TimeoutBudget,
   ) -> Result<()> {
-    let global_key = self.key.stats_key(self.record.index_id);
-    let (mut doc_cnt, _) = read_stats(txn, &global_key).await?;
+    let global_key = self.key.stat_key(self.record.index_id);
+    let (mut doc_cnt, _) = read_stat(txn, &global_key).await?;
     let add_cnt = u64::from(new_doc.is_some());
     let remove_cnt = u64::try_from(old_li.len()).unwrap_or(u64::MAX);
     doc_cnt = doc_cnt.saturating_add(add_cnt).saturating_sub(remove_cnt);
-    txn.put(&global_key, &encode_stats(doc_cnt, 0))?;
+    txn.put(&global_key, &encode_stat(doc_cnt, 0))?;
     for (field_id, spec) in self.record.schema.text_field_li() {
       if spec.no_index {
         continue;
       }
-      let stats_key = self.key.field_stats_key(self.record.index_id, field_id);
-      let mut stats = read_field_stats(txn, &stats_key).await?;
+      let stat_key = self.key.field_stat_key(self.record.index_id, field_id);
+      let mut field_stat = read_field_stat(txn, &stat_key).await?;
       for old in old_li {
         if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
           let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
-          stats.doc_cnt = stats.doc_cnt.saturating_sub(1);
-          stats.total_len = stats.total_len.saturating_sub(len);
+          field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
+          field_stat.total_len = field_stat.total_len.saturating_sub(len);
         }
       }
       if let Some(doc) = new_doc
         && let Some(FieldValue::Text(text)) = doc.field_map.get(&spec.name)
       {
         let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
-        stats.doc_cnt = stats.doc_cnt.saturating_add(1);
-        stats.total_len = stats.total_len.saturating_add(len);
+        field_stat.doc_cnt = field_stat.doc_cnt.saturating_add(1);
+        field_stat.total_len = field_stat.total_len.saturating_add(len);
       }
-      txn.put(&stats_key, &encode_stats(stats.doc_cnt, stats.total_len))?;
+      txn.put(&stat_key, &encode_stat(field_stat.doc_cnt, field_stat.total_len))?;
     }
     Ok(())
   }
 
   /// Index-wide statistics.
-  pub async fn index_stats<B: KvClient + Clone + 'static>(
+  pub async fn index_stat<B: KvClient + Clone + 'static>(
     &self,
     txn: &TiKvTxn<B>,
   ) -> Result<(u64, u64)> {
-    read_stats(txn, &self.key.stats_key(self.record.index_id)).await
+    read_stat(txn, &self.key.stat_key(self.record.index_id)).await
   }
 
   /// Statistics of one text field.
-  pub async fn field_stats<B: KvClient + Clone + 'static>(
+  pub async fn field_stat<B: KvClient + Clone + 'static>(
     &self,
     txn: &TiKvTxn<B>,
     field_id: u32,
-  ) -> Result<FieldStats> {
-    read_field_stats(
+  ) -> Result<FieldStat> {
+    read_field_stat(
       txn,
-      &self.key.field_stats_key(self.record.index_id, field_id),
+      &self.key.field_stat_key(self.record.index_id, field_id),
     )
     .await
   }
@@ -549,20 +580,20 @@ fn field_len(text: &str, cfg: anydb_fts_core::TsConfig) -> u64 {
     .sum()
 }
 
-async fn read_stats<B: KvClient + Clone + 'static>(
+async fn read_stat<B: KvClient + Clone + 'static>(
   txn: &TiKvTxn<B>,
   key: &[u8],
 ) -> Result<(u64, u64)> {
   match txn.get(key).await? {
-    Some(raw) => decode_stats(&raw),
+    Some(raw) => decode_stat(&raw),
     None => Ok((0, 0)),
   }
 }
 
-async fn read_field_stats<B: KvClient + Clone + 'static>(
+async fn read_field_stat<B: KvClient + Clone + 'static>(
   txn: &TiKvTxn<B>,
   key: &[u8],
-) -> Result<FieldStats> {
-  let (doc_cnt, total_len) = read_stats(txn, key).await?;
-  Ok(FieldStats { doc_cnt, total_len })
+) -> Result<FieldStat> {
+  let (doc_cnt, total_len) = read_stat(txn, key).await?;
+  Ok(FieldStat { doc_cnt, total_len })
 }

@@ -27,6 +27,14 @@ pub const GC_DELETE_BATCH: usize = 64;
 /// just before the drop may still be adding rows to the discarded version, so
 /// reclaiming it immediately could delete a row the writer is about to commit.
 pub const GC_GRACE_MS: u64 = 3_000;
+/// Rows examined from the queue per scan page during one drain.
+const GC_QUEUE_SCAN_PAGE: u32 = 64;
+/// Upper bound of queue rows examined by one drain call.
+///
+/// Skipping versions still inside the grace window must not let a young task at
+/// the queue head stall an older ready task behind it, so the drain paginates
+/// forward. This bound keeps the extra scan work deterministic.
+const GC_QUEUE_SCAN_MAX: usize = 4_096;
 /// Fixed-width prefix of one encoded [`GcTask`].
 const GC_TASK_HEAD_LEN: usize = 32;
 
@@ -41,7 +49,11 @@ pub struct GcTask {
   pub version: u64,
   /// PD TSO physical milliseconds when the version was enqueued.
   pub enqueued_ts: u64,
-  /// Last swept row, used to avoid rescanning tombstones of a large version.
+  /// Resume cursor produced by an older drain implementation.
+  ///
+  /// The current drain destroys a large version in one range call and deletes
+  /// a small version row by row, so it honours an existing cursor but never
+  /// writes a new one.
   pub cursor: Vec<u8>,
 }
 
@@ -125,87 +137,105 @@ pub struct GcDrain {
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Processes at most `max_task` queued versions.
   ///
-  /// A version with more than [`GC_RANGE_SCAN_LIMIT`] rows is partially
-  /// swept and stays queued, so the caller controls the per-round latency.
+  /// A version with at least [`GC_RANGE_SCAN_LIMIT`] rows is discarded through
+  /// one O(1) range destroy; a smaller version is row-deleted through MVCC.
+  /// Versions inside the grace window are skipped without consuming the budget
+  /// of the versions behind them.
   pub async fn drain_gc(&self, max_task: usize) -> Result<GcDrain> {
     if max_task == 0 {
       return Ok(GcDrain::default());
     }
-    let limit = u32::try_from(max_task).unwrap_or(u32::MAX);
-    let task_li = self.scan_gc(limit).await?;
     let mut drain = GcDrain::default();
-    for (queue_key, value) in task_li {
-      let key_task = GcTask::from_key(&queue_key)?;
-      if key_task.tenant_id != self.tenant_id || key_task.db_id != self.db_id {
-        continue;
+    let mut begin = None;
+    let mut scanned = 0_usize;
+    'scan: while drain.task_cnt < max_task && scanned < GC_QUEUE_SCAN_MAX {
+      let task_li = self.scan_gc(begin.as_deref(), GC_QUEUE_SCAN_PAGE).await?;
+      let page_len = task_li.len();
+      if page_len == 0 {
+        break;
       }
-      let mut task = GcTask::decode(&value)?;
-      if task.tenant_id != key_task.tenant_id
-        || task.db_id != key_task.db_id
-        || task.version != key_task.version
-      {
-        return Err(Error::CorruptMeta);
-      }
-      let (version_begin, end) = self.version_range(task.version)?;
-      let view = self.snapshot_view().await?;
-      // A deterministic test clock does not share the TSO base, so the grace
-      // window only applies to production traffic.
-      let grace = if self.clock_overridden() {
-        0
-      } else {
-        GC_GRACE_MS
-      };
-      if view.now_ms().saturating_sub(task.enqueued_ts) < grace {
-        continue;
-      }
-      let begin = if task.cursor.is_empty() {
-        version_begin.clone()
-      } else {
-        task.cursor.clone()
-      };
-      let pair_li = self
-        .view_scan(&view, &begin, &end, GC_RANGE_SCAN_LIMIT as u32)
-        .await?;
-      if pair_li.is_empty() {
-        self.delete_task(&queue_key).await?;
-        drain.task_cnt += 1;
-        continue;
-      }
-      let finished = pair_li.len() < GC_RANGE_SCAN_LIMIT;
-      let key_cnt = pair_li.len();
-      drain.key_cnt += key_cnt;
-      if finished {
-        // The whole version interval fits one scan window, so one O(1) range
-        // destroy reclaims it instead of one tombstone per row.
-        unsafe_destroy_range(
-          &self.backend,
-          &version_begin,
-          &end,
-          MIN_PHYSICAL_TABLE_ID,
-          TimeoutBudget::empty(),
-          Instant::now(),
-        )
-        .await?;
-        self.delete_task(&queue_key).await?;
-        drain.task_cnt += 1;
-        continue;
-      }
-      for chunk in pair_li.chunks(GC_DELETE_BATCH) {
-        let mutation_li: Vec<MutationEntry> = chunk
-          .iter()
-          .map(|(key, _)| MutationEntry::delete(key))
-          .collect();
-        self.commit(mutation_li).await?;
-      }
-      // Persist the cursor past the last swept row so the next round resumes
-      // instead of rescanning this version's tombstones.
-      if let Some((last_key, _)) = pair_li.last() {
-        task.cursor = last_key.clone();
-        task.cursor.push(0);
-        let task_key = task.key();
-        self
-          .commit(vec![MutationEntry::put(&task_key, &task.encode())])
+      scanned = scanned.saturating_add(page_len);
+      // Resume past the last examined task key, even when every task in this
+      // page was skipped by the grace window.
+      let next_begin = task_li.last().map(|(key, _)| {
+        let mut next = key.clone();
+        next.push(0);
+        next
+      });
+      for (queue_key, value) in task_li {
+        if drain.task_cnt >= max_task {
+          break 'scan;
+        }
+        let key_task = GcTask::from_key(&queue_key)?;
+        if key_task.tenant_id != self.tenant_id || key_task.db_id != self.db_id {
+          continue;
+        }
+        let task = GcTask::decode(&value)?;
+        if task.tenant_id != key_task.tenant_id
+          || task.db_id != key_task.db_id
+          || task.version != key_task.version
+        {
+          return Err(Error::CorruptMeta);
+        }
+        let (version_begin, end) = self.version_range(task.version)?;
+        let view = self.snapshot_view().await?;
+        // A deterministic test clock does not share the TSO base, so the grace
+        // window only applies to production traffic.
+        let grace = if self.clock_overridden() {
+          0
+        } else {
+          GC_GRACE_MS
+        };
+        if view.now_ms().saturating_sub(task.enqueued_ts) < grace {
+          continue;
+        }
+        let scan_begin = if task.cursor.is_empty() {
+          version_begin.clone()
+        } else {
+          task.cursor.clone()
+        };
+        let pair_li = self
+          .view_scan(&view, &scan_begin, &end, GC_RANGE_SCAN_LIMIT as u32)
           .await?;
+        if pair_li.is_empty() {
+          self.delete_task(&queue_key).await?;
+          drain.task_cnt += 1;
+          continue;
+        }
+        let key_cnt = pair_li.len();
+        drain.key_cnt += key_cnt;
+        if key_cnt >= GC_RANGE_SCAN_LIMIT {
+          // At least one full scan window is present, so the container is
+          // large: one O(1) range destroy reclaims the whole interval instead
+          // of one tombstone per row and never needs a resume cursor.
+          unsafe_destroy_range(
+            &self.backend,
+            &version_begin,
+            &end,
+            MIN_PHYSICAL_TABLE_ID,
+            TimeoutBudget::empty(),
+            Instant::now(),
+          )
+          .await?;
+          self.delete_task(&queue_key).await?;
+          drain.task_cnt += 1;
+          continue;
+        }
+        // The scan returned every remaining row of the interval, so row-level
+        // MVCC deletes finish the version without a range destroy.
+        for chunk in pair_li.chunks(GC_DELETE_BATCH) {
+          let mutation_li: Vec<MutationEntry> = chunk
+            .iter()
+            .map(|(key, _)| MutationEntry::delete(key))
+            .collect();
+          self.commit(mutation_li).await?;
+        }
+        self.delete_task(&queue_key).await?;
+        drain.task_cnt += 1;
+      }
+      begin = next_begin;
+      if page_len < GC_QUEUE_SCAN_PAGE as usize {
+        break;
       }
     }
     Ok(drain)
@@ -219,8 +249,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Scans the bounded GC queue of the bound tenant and database.
-  async fn scan_gc(&self, limit: u32) -> Result<Vec<KeyValue>> {
-    let begin = gc_queue_prefix(self.tenant_id, self.db_id);
+  ///
+  /// `begin` resumes after an already examined task key; `None` starts at the
+  /// queue head.
+  async fn scan_gc(&self, begin: Option<&[u8]>, limit: u32) -> Result<Vec<KeyValue>> {
+    let begin = begin.map_or_else(
+      || gc_queue_prefix(self.tenant_id, self.db_id),
+      <[u8]>::to_vec,
+    );
     let end = gc_queue_end(self.tenant_id, self.db_id);
     self
       .keyspace
@@ -236,7 +272,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           ts,
           mode: ReadMode::Leader,
           busy_threshold_ms: 0,
-          not_fill_cache: false,
+          // Background GC must never evict live data from the block cache.
+          not_fill_cache: true,
           request_source: "internal_valkey_gc".into(),
           budget: TimeoutBudget::empty(),
           now: Instant::now(),

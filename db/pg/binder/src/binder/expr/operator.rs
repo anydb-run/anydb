@@ -249,8 +249,17 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
-        let (left, right, _) =
-          self.unify_pair(left, right, CastContext::Implicit, Some(SqlType::Text))?;
+        // Two unconstrained parameters keep `unknown` here instead of locking
+        // both to `text`: a later clause such as `id = $1` can still resolve
+        // the type, and any parameter left unresolved falls back to `text` at
+        // the end of statement binding.
+        let is_param_pair = self.param_of(left).is_some() && self.param_of(right).is_some();
+        let fallback = if is_param_pair {
+          None
+        } else {
+          Some(SqlType::Text)
+        };
+        let (left, right, _) = self.unify_pair(left, right, CastContext::Implicit, fallback)?;
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
         let op = match lower.as_str() {

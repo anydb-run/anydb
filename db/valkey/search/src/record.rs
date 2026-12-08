@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anydb_fts_core::TsConfig;
 
 use crate::{
-  codec::{Reader, put_bytes, put_f32, put_str, put_u32, put_u64},
+  codec::{Reader, put_raw, put_f32, put_str, put_u32, put_u64},
   document::FieldValue,
   error::{Error, Result},
   schema::{FieldKind, FieldSource, FieldSpec, IndexSchema, JsonStep, OnKind},
@@ -63,7 +63,7 @@ impl StoredDoc {
   pub fn encode(&self) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
     put_u64(&mut out, self.doc_id);
-    put_bytes(&mut out, &self.key);
+    put_raw(&mut out, &self.key);
     put_u32(
       &mut out,
       u32::try_from(self.field_map.len()).unwrap_or(u32::MAX),
@@ -145,14 +145,14 @@ pub(crate) fn decode_field_value(reader: &mut Reader<'_>) -> Result<FieldValue> 
 
 /// Per-text-field statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FieldStats {
+pub struct FieldStat {
   /// Number of documents carrying the field.
   pub doc_cnt: u64,
   /// Summed token count of the field.
   pub total_len: u64,
 }
 
-impl FieldStats {
+impl FieldStat {
   /// Average field length, floored at one.
   #[must_use]
   pub fn average_len(self) -> f64 {
@@ -166,7 +166,7 @@ impl FieldStats {
 
 /// Encodes one statistics pair.
 #[must_use]
-pub fn encode_stats(doc_cnt: u64, total_len: u64) -> Vec<u8> {
+pub fn encode_stat(doc_cnt: u64, total_len: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(16);
   put_u64(&mut out, doc_cnt);
   put_u64(&mut out, total_len);
@@ -174,7 +174,7 @@ pub fn encode_stats(doc_cnt: u64, total_len: u64) -> Vec<u8> {
 }
 
 /// Decodes one statistics pair.
-pub fn decode_stats(raw: &[u8]) -> Result<(u64, u64)> {
+pub fn decode_stat(raw: &[u8]) -> Result<(u64, u64)> {
   let mut reader = Reader::new(raw);
   let doc_cnt = reader.u64()?;
   let total_len = reader.u64()?;
@@ -197,7 +197,7 @@ fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
     u32::try_from(schema.prefix_li.len()).unwrap_or(u32::MAX),
   );
   for prefix in &schema.prefix_li {
-    put_bytes(out, prefix);
+    put_raw(out, prefix);
   }
   out.push(config_code(schema.tokenizer));
   put_u32(
@@ -263,9 +263,9 @@ fn encode_schema(schema: &IndexSchema, out: &mut Vec<u8>) {
         }
       }
     }
-    let flags =
+    let flag =
       u8::from(spec.sortable) | (u8::from(spec.no_index) << 1) | (u8::from(spec.no_stem) << 2);
-    out.push(flags);
+    out.push(flag);
   }
 }
 
@@ -334,14 +334,14 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
       }
       _ => return Err(Error::Corrupt(Box::from("field source"))),
     };
-    let flags = reader.u8()?;
+    let flag = reader.u8()?;
     field_li.push(FieldSpec {
       name,
       kind,
       source,
-      sortable: flags & 1 != 0,
-      no_index: flags & 2 != 0,
-      no_stem: flags & 4 != 0,
+      sortable: flag & 1 != 0,
+      no_index: flag & 2 != 0,
+      no_stem: flag & 4 != 0,
     });
   }
   let mut schema = IndexSchema::new(&name, tokenizer)?;

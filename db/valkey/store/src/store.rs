@@ -23,6 +23,9 @@ use crate::{
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
 };
 
+/// Odd additive step of the local sampling seed (golden ratio).
+const SAMPLE_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// Engine bound to one tenant and database of a Valkey keyspace.
 pub struct ValkeyStore<B> {
   pub(crate) backend: B,
@@ -34,6 +37,11 @@ pub struct ValkeyStore<B> {
   clock: Option<fn() -> u64>,
   /// Latest PD TSO observed by this engine, used to stamp GC enqueue times.
   last_ts: Cell<u64>,
+  /// Monotonic local seed of the sampling commands.
+  ///
+  /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
+  /// trip; it is atomic-free because the engine is not shared across threads.
+  sample_seed: Cell<u64>,
 }
 
 /// Read view shared by metadata and chunk row reads.
@@ -83,6 +91,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       db_id,
       clock: None,
       last_ts: Cell::new(0),
+      sample_seed: Cell::new(SAMPLE_SEED_STEP),
     })
   }
 
@@ -130,6 +139,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   #[inline]
   pub(crate) fn gc_enqueued_ms(&self) -> u64 {
     tso_physical_ms(self.last_ts.get())
+  }
+
+  /// Advances the atomic-free local seed of the sampling commands.
+  #[inline]
+  pub(crate) fn next_sample_seed(&self) -> u64 {
+    let next = self.sample_seed.get().wrapping_add(SAMPLE_SEED_STEP);
+    self.sample_seed.set(next);
+    next
   }
 
   /// Logical metadata key of one user key.

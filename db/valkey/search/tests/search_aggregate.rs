@@ -1,3 +1,4 @@
+use anydb_valkey_search::CursorReply;
 mod common;
 
 use anydb_fts_core::TsConfig;
@@ -305,11 +306,11 @@ fn cursor_reads_the_next_page() {
   let cursor = first.cursor.unwrap();
   let reply = block_on(engine.ft_cursor_read("idx", cursor, 1)).unwrap();
   match reply {
-    anydb_valkey_search::CursorReply::Aggregate(reply) => {
+    CursorReply::Aggregate(reply) => {
       assert_eq!(reply.row_li.len(), 1);
       assert_eq!(number(&reply.row_li[0], "price"), 30.0);
     }
-    anydb_valkey_search::CursorReply::Search(_) => panic!("expected aggregate cursor"),
+    CursorReply::Search(_) => panic!("expected aggregate cursor"),
   }
   assert!(block_on(engine.ft_cursor_del("idx", cursor)).unwrap());
 }

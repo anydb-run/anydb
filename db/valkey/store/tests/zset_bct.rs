@@ -460,6 +460,41 @@ fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
 }
 
 #[test]
+fn bct_enabled_writes_still_share_the_metadata_lock() {
+  let f = fixture();
+  block_on(f.store.zadd(b"z", &scale_li(8_200), ZAddCfg::default())).unwrap();
+  // Materialize the BCT tree, so later writes take the large-container path.
+  block_on(f.store.zrank(b"z", b"q00001")).unwrap();
+  assert!(f.meta(b"z").unwrap().bct_enabled());
+
+  let mut guard = hold_meta_lock(&f);
+  assert!(matches!(
+    block_on(f.store.zadd(
+      b"z",
+      &[ZItem::new(9_000.0, b"fresh".to_vec())],
+      ZAddCfg::default(),
+    )),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(f.store.zrem(b"z", &[b"q00001".to_vec()])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+
+  assert_eq!(
+    block_on(f.store.zadd(
+      b"z",
+      &[ZItem::new(9_000.0, b"fresh".to_vec())],
+      ZAddCfg::default(),
+    ))
+    .unwrap()
+    .added,
+    1
+  );
+}
+
+#[test]
 fn external_writes_conflict_with_uncommitted_materialization() {
   let f = fixture();
   let seed_li = scale_li(8_200);

@@ -8,8 +8,8 @@ use core::{
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{MockCluster, MockTiKvClient, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Expire, GC_RANGE_SCAN_LIMIT, GcDrain, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
-  chunk_key, decode_meta, gc_key, meta_key,
+  Expire, GC_RANGE_SCAN_LIMIT, GcDrain, GcTask, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace,
+  ValkeyStore, chunk_key, decode_meta, gc_key, meta_key,
 };
 
 thread_local! {
@@ -50,6 +50,16 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
     .unwrap()
     .with_clock(now_ms);
+  (store, cluster, keyspace)
+}
+
+/// Store without a deterministic clock, so the GC grace window applies.
+fn timed_store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).unwrap();
   (store, cluster, keyspace)
 }
 
@@ -176,21 +186,73 @@ fn gc_of_one_container_keeps_another_version() {
 }
 
 #[test]
-fn partial_gc_keeps_the_task_until_the_version_is_empty() {
+fn small_version_is_row_deleted_through_mvcc() {
+  let (store, cluster, keyspace) = store();
+  // A chunked string below one scan window owns only a few external rows.
+  let value = vec![b'a'; STRING_CHUNK_BYTES + 8];
+  block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
+  let version = version_of(&cluster, &keyspace, b"k");
+  block_on(store.del(&[b"k".to_vec()])).unwrap();
+
+  let drain = block_on(store.drain_gc(1)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert_eq!(drain.key_cnt, 2);
+  // The small path must use MVCC tombstones, not a range destroy.
+  assert!(cluster.destroy_li().is_empty());
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
+  assert_eq!(block_on(store.drain_gc(1)).unwrap(), GcDrain::default());
+}
+
+#[test]
+fn large_version_is_reclaimed_by_one_range_destroy() {
   let (store, cluster, keyspace) = store();
   let value = vec![b'a'; (GC_RANGE_SCAN_LIMIT + 1) * STRING_CHUNK_BYTES];
   block_on(store.set(b"k", &value, SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
   block_on(store.del(&[b"k".to_vec()])).unwrap();
 
-  let first = block_on(store.drain_gc(1)).unwrap();
-  assert_eq!(first.task_cnt, 0);
-  assert_eq!(first.key_cnt, GC_RANGE_SCAN_LIMIT);
-
-  let second = block_on(store.drain_gc(1)).unwrap();
-  assert_eq!(second.task_cnt, 1);
-  assert_eq!(second.key_cnt, 1);
+  // A full scan window proves the container is large: one O(1) range destroy
+  // reclaims the whole version and removes the task in a single round.
+  let drain = block_on(store.drain_gc(1)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert_eq!(drain.key_cnt, GC_RANGE_SCAN_LIMIT);
+  assert_eq!(cluster.destroy_li().len(), 1);
+  assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
   assert!(chunk_value(&cluster, &keyspace, version, GC_RANGE_SCAN_LIMIT as u32).is_none());
+  assert_eq!(block_on(store.drain_gc(1)).unwrap(), GcDrain::default());
+}
+
+#[test]
+fn grace_task_at_the_queue_head_does_not_stall_a_ready_task() {
+  let (store, cluster, keyspace) = timed_store();
+  block_on(store.set(b"head", &large(b'a'), SetCfg::default())).unwrap();
+  let head_ver = version_of(&cluster, &keyspace, b"head");
+  block_on(store.set(b"tail", &large(b'b'), SetCfg::default())).unwrap();
+  let tail_ver = version_of(&cluster, &keyspace, b"tail");
+  assert!(head_ver < tail_ver);
+  block_on(store.del(&[b"head".to_vec(), b"tail".to_vec()])).unwrap();
+
+  // Rewrite the queue so the head task is still inside the grace window while
+  // the task behind it is old enough to sweep.
+  let codec = cluster.codec("anydb").unwrap();
+  let mut txn = block_on(TiKvTxn::begin_mock(
+    cluster.clone(),
+    codec,
+    TxnCfg::new(),
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  let head_task = GcTask::new(tenant(), db(), head_ver, 1_000_000);
+  let tail_task = GcTask::new(tenant(), db(), tail_ver, 0);
+  txn.put(&head_task.key(), &head_task.encode()).unwrap();
+  txn.put(&tail_task.key(), &tail_task.encode()).unwrap();
+  block_on(txn.commit()).unwrap();
+
+  let drain = block_on(store.drain_gc(1)).unwrap();
+  assert_eq!(drain.task_cnt, 1);
+  assert!(chunk_value(&cluster, &keyspace, tail_ver, 0).is_none());
+  // The grace head task stays queued instead of hiding the ready task.
+  assert!(chunk_value(&cluster, &keyspace, head_ver, 0).is_some());
 }
 
 #[test]

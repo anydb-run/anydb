@@ -5,7 +5,7 @@
 //! HNSW index uses the same metric mapping, which keeps a `FLAT` fallback and a
 //! persisted `HNSW` graph numerically interchangeable.
 
-use anydb_index::VectorMetric as HnswMetric;
+use anydb_index::{Error as AnydbIndexError, VectorMetric as HnswMetric};
 use anydb_tuple::VectorFloat32Ref;
 
 use crate::error::{Error, Result};
@@ -182,5 +182,5 @@ pub fn decode_vector_raw(raw: &[u8]) -> Result<Vec<f32>> {
 
 /// Maps a tuple codec error into the index error family.
 fn tuple_err(err: anydb_tuple::Error) -> Error {
-  Error::Index(anydb_index::Error::from(err))
+  Error::Index(AnydbIndexError::from(err))
 }

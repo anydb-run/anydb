@@ -67,7 +67,7 @@ pub(crate) fn call<'a>(
     id,
     FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText
   ) {
-    return array_elements(id, arg(arg_li, 0, id)?, ctx);
+    return array_element_li(id, arg(arg_li, 0, id)?, ctx);
   }
   let lhs = arg(arg_li, 0, id)?;
   if let Datum::Jsonb(raw) = lhs
@@ -308,10 +308,9 @@ fn parse(datum: Datum<'_>) -> Result<Value> {
   sonic_rs::from_str::<Value>(raw).map_err(|_| Error::Json("malformed document"))
 }
 
-/// Expands a `jsonb` array into a SQL array of elements.
-///
-/// The projection executor expands the returned array into one row per element.
-fn array_elements<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+/// Expands a `jsonb` array into a SQL array of elements; the projection
+/// executor expands the returned array into one row per element.
+fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let Datum::Jsonb(raw) = value else {
     return Ok(Datum::Null);
   };
@@ -323,26 +322,27 @@ fn array_elements<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Res
   let elem_ty = if text { SqlType::Text } else { SqlType::Jsonb };
   let mut builder = SqlArrayBuilder::with_capacity(elem_ty, count, true, 0)
     .map_err(|_| Error::InvalidArgument("cannot build jsonb element array"))?;
+  let mut buf = Vec::new(); // `push_datum` copies, so reuse one buffer per element.
   for index in 0..count {
     let element = reader
       .get_index_usize(index)
       .ok_or(Error::Json("corrupt jsonb array"))?;
-    let mut bytes = Vec::new();
+    buf.clear();
     if text {
-      if !element.write_text(&mut bytes) {
+      if !element.write_text(&mut buf) {
         builder
           .push_null()
           .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
         continue;
       }
-      let text = from_utf8(&bytes).map_err(|_| Error::Json("jsonb text is not utf-8"))?;
+      let text = from_utf8(&buf).map_err(|_| Error::Json("jsonb text is not utf-8"))?;
       builder
         .push_datum(Datum::Text(text))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     } else {
-      element.write_root_bin(&mut bytes);
+      element.write_root_bin(&mut buf);
       builder
-        .push_datum(Datum::Jsonb(&bytes))
+        .push_datum(Datum::Jsonb(&buf))
         .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
     }
   }

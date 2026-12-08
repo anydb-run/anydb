@@ -7,12 +7,13 @@
 //! or skip a key.
 
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
-use ihash::{HashSet, hash64};
+use ihash::HashSet;
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
   glob::glob_match,
   key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix, version_end, version_start},
+  rand::mix64,
   store::{View, is_expired},
 };
 
@@ -484,28 +485,36 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `RANDOMKEY`: one live key sampled from a random physical cursor.
   pub async fn random_key(&self) -> Result<Option<Vec<u8>>> {
-    let view = self.snapshot_view().await?;
-    let ts = view.start_ts();
     let cfg = ScanCfg {
       pattern: None,
       count: 1,
     };
-    let salt = hash64(&ts.to_be_bytes());
-    let cursor = ScanCursor {
+    // The local counter seeds the cursor without a TSO round trip.
+    let salt = mix64(self.next_sample_seed());
+    let mut cursor = ScanCursor {
       hash8: salt.to_be_bytes(),
       key: Vec::new(),
     };
-    if let Some(key) = self.scan(&cursor, &cfg).await?.key_li.into_iter().next() {
-      return Ok(Some(key));
+    let mut wrapped = false;
+    loop {
+      let page = self.scan(&cursor, &cfg).await?;
+      if let Some(key) = page.key_li.into_iter().next() {
+        return Ok(Some(key));
+      }
+      if !page.cursor.is_start() {
+        // The page was exhausted by expired rows, so keep moving forward
+        // instead of reporting an empty database.
+        cursor = page.cursor;
+        continue;
+      }
+      // The random start may have skipped the head of the keyspace; retry once
+      // from the very beginning before answering `None`.
+      if wrapped || cursor.is_start() {
+        return Ok(None);
+      }
+      wrapped = true;
+      cursor = ScanCursor::start();
     }
-    Ok(
-      self
-        .scan(&ScanCursor::start(), &cfg)
-        .await?
-        .key_li
-        .into_iter()
-        .next(),
-    )
   }
 
   /// `RENAME`: moves one container onto another key, replacing the target.
@@ -552,9 +561,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let mut copied = src_meta.clone();
     copied.version = version;
-    self
-      .copy_version_rows(&view, src_meta.version, version, &mut mutation_li)
-      .await?;
+    // Inline containers own no version rows, so the copy scan would always be
+    // empty and only cost one `SCAN` round trip.
+    if src_meta.owns_external_rows() {
+      self
+        .copy_version_rows(&view, src_meta.version, version, &mut mutation_li)
+        .await?;
+    }
     self.push_meta(dst, &copied, &mut mutation_li)?;
     self.finish_txn(txn, mutation_li).await?;
     Ok(true)

@@ -285,7 +285,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     if added > 0 || changed > 0 {
-      self.zset_share_meta(key, meta, mutation_li);
+      self.share_meta(key, mutation_li);
     }
     let remain = if delta_by_slot.is_empty() {
       0
@@ -357,7 +357,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       removed += 1;
     }
     if removed > 0 {
-      self.zset_share_meta(key, meta, mutation_li);
+      self.share_meta(key, mutation_li);
       let remain = self
         .zset_counter_update(view, key, meta, &delta_by_slot, mutation_li)
         .await?;
@@ -368,18 +368,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     Ok(removed)
-  }
-
-  /// Shares the metadata row when external rows change without rewriting it.
-  ///
-  /// A concurrent lazy materialization rewrites `meta_key` exclusively. The
-  /// shared lock makes the two conflict under snapshot isolation, while
-  /// concurrent writers of external rows still coexist. Once the tree exists
-  /// the deltas themselves are the conflict surface, so no lock is needed.
-  fn zset_share_meta(&self, key: &[u8], meta: &ValkeyMeta, mutation_li: &mut Vec<MutationEntry>) {
-    if !meta.bct_enabled() {
-      mutation_li.push(MutationEntry::shared_lock(&self.meta_key_of(key)));
-    }
   }
 }
 

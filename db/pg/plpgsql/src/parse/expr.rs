@@ -381,7 +381,10 @@ impl<'a> Parser<'a> {
 
   pub(super) fn parse_primary(&mut self) -> Result<ExprAst> {
     let span = self.cursor.span();
-    if !self.cursor.is_quoted() && self.cursor.is_word("exists") {
+    if !self.cursor.is_quoted()
+      && self.cursor.is_word("exists")
+      && self.cursor.peek_tag() == Tag::LParen
+    {
       self.cursor.bump()?;
       self.cursor.expect_tag(Tag::LParen)?;
       if !self.subquery_ahead() {

@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use anydb_exec::unnest_item_li;
+
 use super::*;
 
 /// Evaluates one expression, reserving distributed sequence values on demand.
@@ -61,7 +63,8 @@ pub(super) async fn value_row_li(
   value_slot.subquery_li = subquery_li;
   for chunk in expr_li.chunks(width) {
     let mut column_li: Vec<InsertColumn> = Vec::with_capacity(chunk.len());
-    let mut row_cnt = 1usize;
+    let mut has_srf = false;
+    let mut row_cnt = 0usize;
     for expr in chunk {
       let srf = match plan_ref.expr.node(*expr) {
         Some(ExprNode::FuncCall {
@@ -78,12 +81,13 @@ pub(super) async fn value_row_li(
         _ => None,
       };
       if let Some(inner) = srf {
+        has_srf = true;
         let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
           eval_expr_with_env(plan_ref, inner, &[], &value_slot, &mut scratch, env)
         })
         .await
         .map_err(exec_diag)?;
-        let item_li = array_items(value);
+        let item_li = unnest_item_li(value);
         row_cnt = row_cnt.max(item_li.len());
         column_li.push(InsertColumn::Spread(item_li));
         continue;
@@ -94,6 +98,11 @@ pub(super) async fn value_row_li(
       .await
       .map_err(exec_diag)?;
       column_li.push(InsertColumn::Scalar(value));
+    }
+    // A `VALUES` row without a set-returning column produces exactly one row;
+    // an empty or NULL SRF expansion produces none.
+    if !has_srf {
+      row_cnt = 1;
     }
     for index in 0..row_cnt {
       row_li.push(
@@ -116,19 +125,6 @@ pub(super) async fn value_row_li(
 enum InsertColumn {
   Scalar(OwnedDatum),
   Spread(Vec<OwnedDatum>),
-}
-
-/// Expands one array datum into its elements; non-arrays produce no rows.
-fn array_items(value: OwnedDatum) -> Vec<OwnedDatum> {
-  match value {
-    OwnedDatum::Array(array) => {
-      let view = array.as_ref();
-      (0..view.len())
-        .map(|idx| view.get_owned(idx).unwrap_or(OwnedDatum::Null))
-        .collect()
-    }
-    _ => Vec::new(),
-  }
 }
 
 pub(super) fn store_lock_strength(strength: ParserLockStrength) -> StoreLockStrength {

@@ -6,8 +6,8 @@ use core::{
 };
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
-use anydb_kv::{KvError, MockCluster, MockTiKvClient, MutationEntry, TiKvTxn, TxnCfg};
-use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
+use anydb_kv::{KvError, MockCluster, MockTiKvClient, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
+use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyType, decode_meta, meta_key, sub_key};
 
 thread_local! {
@@ -138,6 +138,42 @@ fn emptying_pop_conflicts_with_an_in_flight_push() {
     block_on(fixture.queue.lrange(b"q", 0, -1)).unwrap(),
     vec![v("retry")]
   );
+}
+
+fn hold_meta_lock(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
+  let codec = fixture.cluster.codec("anydb").unwrap();
+  let guard_key = meta_key(tenant(), db(), b"q");
+  let mut guard = block_on(TiKvTxn::begin_mock(
+    fixture.cluster.clone(),
+    codec,
+    TxnCfg {
+      mode: TxnMode::Pessimistic,
+      wait_on_active_lock: true,
+      ..TxnCfg::new()
+    },
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  guard.ensure_primary(&guard_key);
+  block_on(guard.lock(&[guard_key], false)).unwrap();
+  guard
+}
+
+#[test]
+fn partial_pop_shares_the_metadata_lock() {
+  let fixture = setup();
+  promote(&fixture, b"q");
+
+  // A non-emptying pop rewrites chunk and counter rows, so it must conflict
+  // with an exclusive holder of the metadata row.
+  let mut guard = hold_meta_lock(&fixture);
+  assert!(matches!(
+    block_on(fixture.queue.lpop(b"q", 1)),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+
+  assert_eq!(block_on(fixture.queue.lpop(b"q", 1)).unwrap().len(), 1);
 }
 
 #[test]

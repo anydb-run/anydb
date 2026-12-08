@@ -443,20 +443,25 @@ fn row_in_value<D: SqlDialect, P: SysViewHostSpi>(
   }
   let mut saw_null = false;
   for candidate in row_li {
-    let mut equal = true;
+    let mut row_has_null = false;
+    let mut row_mismatch = false;
     for (left, right) in left_val_li.iter().zip(candidate.iter()) {
       if left.is_null() || right.is_null() {
-        saw_null = true;
-        equal = false;
-        break;
+        row_has_null = true;
+        continue;
       }
       if cmp_datum(left, right) != Ordering::Equal {
-        equal = false;
+        row_mismatch = true;
         break;
       }
     }
-    if equal {
+    if !row_mismatch && !row_has_null {
       return Ok(OwnedDatum::Bool(true));
+    }
+    // A non-null inequality makes this row definitely unequal, so a NULL in
+    // another column cannot turn the whole tuple comparison into NULL.
+    if !row_mismatch && row_has_null {
+      saw_null = true;
     }
   }
   if saw_null {

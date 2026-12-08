@@ -34,9 +34,14 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     from_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
-  let filter_slot =
-    slot_with_subqueries(bridge, plan, plan_ref, slot, update.filter, param_li).await?;
-  let returning_slot = slot_with_range_subqueries(
+  let filter_expr_li: Vec<ExprId> = update.filter.into_iter().collect();
+  let filter_correlated = subquery_uses_outer(plan_ref, &filter_expr_li);
+  let filter_slot = if filter_correlated {
+    slot.clone()
+  } else {
+    slot_with_subquery_li(bridge, plan, plan_ref, slot, update.filter, param_li).await?
+  };
+  let returning_slot = slot_with_range_subquery_li(
     bridge,
     plan,
     plan_ref,
@@ -47,8 +52,12 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
   .await?;
   let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
   let assignment_expr_li: Vec<_> = assignment_li.iter().map(|item| item.value).collect();
-  let assignment_subquery_li =
-    subquery_value_li(bridge, plan, plan_ref, &assignment_expr_li, param_li, None).await?;
+  let assignment_correlated = subquery_uses_outer(plan_ref, &assignment_expr_li);
+  let assignment_subquery_li = if assignment_correlated {
+    Vec::new()
+  } else {
+    subquery_value_li(bridge, plan, plan_ref, &assignment_expr_li, param_li, None).await?
+  };
   let mut assignment_slot = slot.clone();
   assignment_slot.subquery_li = assignment_subquery_li;
   let mut txn = bridge.txn.lock().await;
@@ -206,6 +215,28 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       }
       let mut eval_row = old_row_val_li.clone();
       eval_row.extend(extra.iter().cloned());
+      // A correlated filter subquery reads the candidate row, so its slot is
+      // evaluated per row instead of once before the scan.
+      let filter_slot_row;
+      let filter_slot_ref = if filter_correlated {
+        drop(txn);
+        filter_slot_row = slot_with_outer_row(
+          bridge,
+          plan,
+          plan_ref,
+          OuterSlotReq {
+            base: &filter_slot,
+            expr_li: &filter_expr_li,
+            outer_row: &eval_row,
+          },
+          param_li,
+        )
+        .await?;
+        txn = bridge.txn.lock().await;
+        &filter_slot_row
+      } else {
+        &filter_slot
+      };
       let eval_env = EvalEnv {
         host: sys_host,
         policy: dialect_policy::<PgDialect>(),
@@ -213,7 +244,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = update.filter
-        && !predicate_holds_env(plan_ref, filter, &eval_row, &filter_slot, eval_env)
+        && !predicate_holds_env(plan_ref, filter, &eval_row, filter_slot_ref, eval_env)
           .map_err(exec_diag)?
       {
         continue;
@@ -232,7 +263,13 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
               plan_ref,
               slot: &filter_slot,
               sys_host,
-              filter_opt: update.filter,
+              // A correlated filter is re-checked below against the fresh row
+              // with a freshly evaluated slot.
+              filter_opt: if filter_correlated {
+                None
+              } else {
+                update.filter
+              },
               extra,
               snap_val_li: &value_li,
               snap_eval_row: eval_row,
@@ -245,7 +282,53 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       let Some((fresh_raw_opt, value_li, eval_row)) = refreshed else {
         continue;
       };
+      if filter_correlated {
+        drop(txn);
+        let fresh_filter_slot = slot_with_outer_row(
+          bridge,
+          plan,
+          plan_ref,
+          OuterSlotReq {
+            base: &filter_slot,
+            expr_li: &filter_expr_li,
+            outer_row: &eval_row,
+          },
+          param_li,
+        )
+        .await?;
+        txn = bridge.txn.lock().await;
+        let fresh_env = EvalEnv {
+          host: sys_host,
+          policy: dialect_policy::<PgDialect>(),
+          now_micro: Some(bridge.stmt_now_micro),
+          effect: sys_host.and_then(|host| host.effect()),
+        };
+        if let Some(filter) = update.filter
+          && !predicate_holds_env(plan_ref, filter, &eval_row, &fresh_filter_slot, fresh_env)
+            .map_err(exec_diag)?
+        {
+          continue;
+        }
+      }
       updated_key_set.insert(row_uid.clone());
+
+      if assignment_correlated {
+        let base_slot = assignment_slot.clone();
+        drop(txn);
+        assignment_slot = slot_with_outer_row(
+          bridge,
+          plan,
+          plan_ref,
+          OuterSlotReq {
+            base: &base_slot,
+            expr_li: &assignment_expr_li,
+            outer_row: &eval_row,
+          },
+          param_li,
+        )
+        .await?;
+        txn = bridge.txn.lock().await;
+      }
 
       let mut new_value_li = value_li.clone();
       for assignment in &assignment_li {
