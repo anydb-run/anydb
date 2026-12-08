@@ -29,43 +29,31 @@ fn arithmetic_precedence_and_associativity() {
 
 #[test]
 fn strings_and_comments() {
-  assert_eq!(
-    eval("return 'a' .. 'b' .. 'c'"),
-    LuaValue::Str(Box::from("abc"))
-  );
+  assert_eq!(eval("return 'a' .. 'b' .. 'c'"), LuaValue::text("abc"));
   assert_eq!(
     eval("return [[long\nstring]]"),
-    LuaValue::Str(Box::from("long\nstring"))
+    LuaValue::text("long\nstring")
   );
-  assert_eq!(
-    eval("return [==[a]=]b]==]"),
-    LuaValue::Str(Box::from("a]=]b"))
-  );
+  assert_eq!(eval("return [==[a]=]b]==]"), LuaValue::text("a]=]b"));
   assert_eq!(number("--[[ comment ]] return 0x10"), 16.0);
   assert_eq!(number("-- line\nreturn 1e2"), 100.0);
   assert_eq!(number("return .5 + 0.25"), 0.75);
   assert_eq!(number("--[==[ nested ]=] comment ]==] return 3"), 3.0);
   assert_eq!(
     eval("return [[\nfirst line]]"),
-    LuaValue::Str(Box::from("first line"))
+    LuaValue::text("first line")
   );
-  assert_eq!(eval("return '\\65\\66'"), LuaValue::Str(Box::from("AB")));
+  assert_eq!(eval("return '\\65\\66'"), LuaValue::text("AB"));
 }
 
 #[test]
 fn short_strings_preserve_utf8_and_byte_escapes() {
   assert_eq!(number("return \"你好\" == [[你好]] and 1 or 0"), 1.0);
-  assert_eq!(
-    eval("return '\\228\\189\\160'"),
-    LuaValue::Str(Box::from("你"))
-  );
-  assert_eq!(eval("return '\\[x\\]'"), LuaValue::Str(Box::from("[x]")));
-  assert_eq!(eval("return \"a\\\nb\""), LuaValue::Str(Box::from("a\nb")));
-  assert_eq!(
-    eval("return \"a\\\r\nb\""),
-    LuaValue::Str(Box::from("a\nb"))
-  );
-  assert_eq!(eval("return \"a\\\rb\""), LuaValue::Str(Box::from("a\nb")));
+  assert_eq!(eval("return '\\228\\189\\160'"), LuaValue::text("你"));
+  assert_eq!(eval("return '\\[x\\]'"), LuaValue::text("[x]"));
+  assert_eq!(eval("return \"a\\\nb\""), LuaValue::text("a\nb"));
+  assert_eq!(eval("return \"a\\\r\nb\""), LuaValue::text("a\nb"));
+  assert_eq!(eval("return \"a\\\rb\""), LuaValue::text("a\nb"));
   assert!(anydb_valkey_lua::compile_source(b"return '\\256'").is_err());
   let source = AbortSource::new();
   let abort = source.token();
@@ -314,19 +302,13 @@ fn trailing_calls_expand_in_tables_and_assignments() {
 
 #[test]
 fn constructor_list_fields_win_over_explicit_numeric_keys() {
-  assert_eq!(
-    eval("return ({[1] = 'a', 'b'})[1]"),
-    LuaValue::Str(Box::from("b"))
-  );
-  assert_eq!(
-    eval("return ({'b', [1] = 'a'})[1]"),
-    LuaValue::Str(Box::from("b"))
-  );
+  assert_eq!(eval("return ({[1] = 'a', 'b'})[1]"), LuaValue::text("b"));
+  assert_eq!(eval("return ({'b', [1] = 'a'})[1]"), LuaValue::text("b"));
 }
 
 #[test]
 fn version_and_math_constants_are_visible() {
-  assert_eq!(eval("return _VERSION"), LuaValue::Str(Box::from("Lua 5.1")));
+  assert_eq!(eval("return _VERSION"), LuaValue::text("Lua 5.1"));
   assert_eq!(number("return math.huge > 1e300 and 1 or 0"), 1.0);
   assert_eq!(
     number("return math.pi > 3.14 and math.pi < 3.15 and 1 or 0"),
@@ -344,12 +326,9 @@ fn empty_and_implicit_returns_are_nil() {
 fn select_index_semantics() {
   assert_eq!(
     eval("return select(-1, 'a', 'b', 'c')"),
-    LuaValue::Str(Box::from("c"))
+    LuaValue::text("c")
   );
-  assert_eq!(
-    eval("return select(2, 'a', 'b', 'c')"),
-    LuaValue::Str(Box::from("b"))
-  );
+  assert_eq!(eval("return select(2, 'a', 'b', 'c')"), LuaValue::text("b"));
   let source = AbortSource::new();
   let abort = source.token();
   let mut vm = LuaVm::new();
@@ -435,6 +414,6 @@ fn metatable_protection_is_honored() {
 fn long_strings_normalize_line_endings() {
   assert_eq!(
     eval("return [[a\r\nb\rc\nd]]"),
-    LuaValue::Str(Box::from("a\nb\nc\nd"))
+    LuaValue::text("a\nb\nc\nd")
   );
 }

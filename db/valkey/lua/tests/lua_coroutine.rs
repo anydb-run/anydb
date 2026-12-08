@@ -9,7 +9,7 @@ fn eval(src: &str) -> LuaValue {
     .unwrap_or_else(|err| panic!("eval failed: {err}\n{src}"))
 }
 
-fn text(src: &str) -> Box<str> {
+fn text(src: &str) -> Box<[u8]> {
   match eval(src) {
     LuaValue::Str(raw) => raw,
     other => panic!("expected string, got {other:?}"),
@@ -24,7 +24,7 @@ fn yield_and_resume_round_trip() {
      local ok2, v2 = coroutine.resume(co, 10) \
      return tostring(ok1) .. ':' .. v1 .. ':' .. tostring(ok2) .. ':' .. v2 .. ':' .. coroutine.status(co)",
   );
-  assert_eq!(out, Box::from("true:6:true:20:dead"));
+  assert_eq!(out, Box::from(b"true:6:true:20:dead".as_slice()));
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn status_transitions_and_dead_resume() {
      local again = coroutine.resume(co) \
      return a .. ':' .. b .. ':' .. c .. ':' .. tostring(again)",
   );
-  assert_eq!(out, Box::from("suspended:suspended:dead:false"));
+  assert_eq!(out, Box::from(b"suspended:suspended:dead:false".as_slice()));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn errors_inside_a_coroutine_are_reported() {
      local ok, err = coroutine.resume(co) \
      return tostring(ok) .. ':' .. type(err) .. ':' .. coroutine.status(co)",
   );
-  assert_eq!(out, Box::from("false:string:dead"));
+  assert_eq!(out, Box::from(b"false:string:dead".as_slice()));
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn nested_yield_values() {
      local _, z = coroutine.resume(co, 10, 20) \
      return x .. ':' .. y .. ':' .. z",
   );
-  assert_eq!(out, Box::from("1:2:30"));
+  assert_eq!(out, Box::from(b"1:2:30".as_slice()));
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn self_status_is_running() {
     "local co co = coroutine.create(function() return coroutine.status(co) end) \
      local _, s = coroutine.resume(co) return s",
   );
-  assert_eq!(out, Box::from("running"));
+  assert_eq!(out, Box::from(b"running".as_slice()));
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn self_resume_is_rejected_instead_of_panicking() {
     "local co co = coroutine.create(function() local ok = coroutine.resume(co) return tostring(ok) end) \
      local _, s = coroutine.resume(co) return s",
   );
-  assert_eq!(out, Box::from("false"));
+  assert_eq!(out, Box::from(b"false".as_slice()));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn native_entry_errors_return_false_and_kill_the_coroutine() {
      local ok, err = coroutine.resume(co) \
      return tostring(ok) .. ':' .. coroutine.status(co) .. ':' .. tostring(err == nil)",
   );
-  assert_eq!(out, Box::from("false:dead:true"));
+  assert_eq!(out, Box::from(b"false:dead:true".as_slice()));
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn pcall_catching_a_cross_boundary_yield_restores_running_state() {
      end) \
      local _, state = coroutine.resume(co) return state",
   );
-  assert_eq!(out, Box::from("false:running"));
+  assert_eq!(out, Box::from(b"false:running".as_slice()));
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn resume_without_arguments_nils_the_pending_results() {
      coroutine.resume(co) \
      local _, value = coroutine.resume(co) return value",
   );
-  assert_eq!(out, Box::from("nil:nil"));
+  assert_eq!(out, Box::from(b"nil:nil".as_slice()));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn running_returns_the_current_thread() {
     text(
       "local co = coroutine.create(function() return type(coroutine.running()) end) local _, s = coroutine.resume(co) return s"
     ),
-    Box::from("thread")
+    Box::from(b"thread".as_slice())
   );
 }
 
@@ -147,5 +147,5 @@ fn an_enclosing_coroutine_is_normal() {
      end) \
      local _, s = coroutine.resume(outer) return s",
   );
-  assert_eq!(out, Box::from("normal"));
+  assert_eq!(out, Box::from(b"normal".as_slice()));
 }

@@ -46,6 +46,8 @@ pub enum Native {
   Assert,
   /// `print` routed to the host log.
   Print,
+  /// `_G` strict write guard.
+  GlobalGuard,
   /// `math.floor`
   MathFloor,
   /// `math.ceil`
@@ -62,6 +64,40 @@ pub enum Native {
   MathPow,
   /// `math.fmod`
   MathFmod,
+  /// `math.modf`
+  MathModf,
+  /// `math.exp`
+  MathExp,
+  /// `math.log`
+  MathLog,
+  /// `math.log10`
+  MathLog10,
+  /// `math.sin`
+  MathSin,
+  /// `math.cos`
+  MathCos,
+  /// `math.tan`
+  MathTan,
+  /// `math.asin`
+  MathAsin,
+  /// `math.acos`
+  MathAcos,
+  /// `math.atan`
+  MathAtan,
+  /// `math.atan2`
+  MathAtan2,
+  /// `math.deg`
+  MathDeg,
+  /// `math.rad`
+  MathRad,
+  /// `math.random`
+  MathRandom,
+  /// `math.randomseed`
+  MathRandomSeed,
+  /// `math.frexp`
+  MathFrexp,
+  /// `math.ldexp`
+  MathLdexp,
   /// `string.len`
   StringLen,
   /// `string.sub`
@@ -72,18 +108,76 @@ pub enum Native {
   StringLower,
   /// `string.rep`
   StringRep,
+  /// `string.reverse`
+  StringReverse,
   /// `string.byte`
   StringByte,
   /// `string.char`
   StringChar,
   /// `string.format`
   StringFormat,
+  /// `string.find`
+  StringFind,
+  /// `string.match`
+  StringMatch,
+  /// `string.gsub`
+  StringGsub,
+  /// `string.gmatch`
+  StringGmatch,
+  /// Internal `string.gmatch` step.
+  StringGmatchStep,
   /// `table.insert`
   TableInsert,
   /// `table.remove`
   TableRemove,
   /// `table.concat`
   TableConcat,
+  /// `table.getn`
+  TableGetN,
+  /// `table.maxn`
+  TableMaxN,
+  /// `table.sort`
+  TableSort,
+  /// `bit.band`
+  BitBand,
+  /// `bit.bor`
+  BitBor,
+  /// `bit.bxor`
+  BitBxor,
+  /// `bit.bnot`
+  BitBnot,
+  /// `bit.lshift`
+  BitLshift,
+  /// `bit.rshift`
+  BitRshift,
+  /// `bit.arshift`
+  BitArshift,
+  /// `bit.rol`
+  BitRol,
+  /// `bit.ror`
+  BitRor,
+  /// `bit.bswap`
+  BitBswap,
+  /// `bit.tobit`
+  BitTobit,
+  /// `bit.tohex`
+  BitTohex,
+  /// `cmsgpack.pack`
+  MsgPackPack,
+  /// `cmsgpack.unpack`
+  MsgPackUnpack,
+  /// `struct.pack`
+  StructPack,
+  /// `struct.unpack`
+  StructUnpack,
+  /// `struct.size`
+  StructSize,
+  /// `cjson.encode`
+  JsonEncode,
+  /// `cjson.decode`
+  JsonDecode,
+  /// `cjson.null` sentinel.
+  JsonNull,
   /// `coroutine.create`
   CoroutineCreate,
   /// `coroutine.resume`
@@ -102,4 +196,16 @@ pub enum Native {
   RedisLog,
   /// `redis.sha1hex`
   RedisSha1Hex,
+  /// `redis.error_reply`
+  RedisErrorReply,
+  /// `redis.status_reply`
+  RedisStatusReply,
+  /// `redis.setresp`
+  RedisSetResp,
+  /// `redis.replicate_commands`
+  RedisReplicateCommands,
+  /// `redis.set_repl`
+  RedisSetRepl,
+  /// `redis.register_function`
+  RedisRegisterFunction,
 }

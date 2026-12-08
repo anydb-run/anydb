@@ -267,7 +267,10 @@ impl<'a> Parser<'a> {
     let mut target = Expr::Name(self.expect_name()?);
     while self.eat(&Token::Dot)? {
       let field = self.expect_name()?;
-      target = Expr::Index(Box::new(target), Box::new(Expr::Str(field)));
+      target = Expr::Index(
+        Box::new(target),
+        Box::new(Expr::Str(Box::from(field.as_bytes()))),
+      );
     }
     let method = if self.eat(&Token::Colon)? {
       Some(self.expect_name()?)
@@ -276,7 +279,10 @@ impl<'a> Parser<'a> {
     };
     let is_method = method.is_some();
     if let Some(name) = method {
-      target = Expr::Index(Box::new(target), Box::new(Expr::Str(name)));
+      target = Expr::Index(
+        Box::new(target),
+        Box::new(Expr::Str(Box::from(name.as_bytes()))),
+      );
     }
     let body = self.func_body(is_method)?;
     Ok(Stmt::Assign(vec![target], vec![Expr::Func(Box::new(body))]))
@@ -451,7 +457,10 @@ impl<'a> Parser<'a> {
         Token::Dot => {
           self.bump()?;
           let name = self.expect_name()?;
-          expr = Expr::Index(Box::new(expr), Box::new(Expr::Str(name)));
+          expr = Expr::Index(
+            Box::new(expr),
+            Box::new(Expr::Str(Box::from(name.as_bytes()))),
+          );
         }
         Token::LBracket => {
           self.bump()?;
@@ -462,11 +471,11 @@ impl<'a> Parser<'a> {
         Token::Colon => {
           self.bump()?;
           let name = self.expect_name()?;
-          let arg_li = self.call_args()?;
+          let arg_li = self.call_arg()?;
           expr = Expr::Method(Box::new(expr), name, arg_li);
         }
         Token::LParen | Token::LBrace | Token::Str(_) => {
-          let arg_li = self.call_args()?;
+          let arg_li = self.call_arg()?;
           expr = Expr::Call(Box::new(expr), arg_li);
         }
         _ => break,
@@ -475,7 +484,7 @@ impl<'a> Parser<'a> {
     Ok(expr)
   }
 
-  fn call_args(&mut self) -> Result<Vec<Expr>> {
+  fn call_arg(&mut self) -> Result<Vec<Expr>> {
     match self.peek()? {
       Token::LParen => {
         self.bump()?;

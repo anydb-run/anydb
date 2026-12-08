@@ -3,13 +3,16 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-use std::time::{Duration, Instant};
+use std::{
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_valkey_lua::{Error, LuaValue, LuaVm};
 use hio_sync::AbortSource;
 
-fn compile(src: &str) -> anydb_valkey_lua::LuaProto {
+fn compile(src: &str) -> Rc<anydb_valkey_lua::LuaProto> {
   anydb_valkey_lua::compile_source(src.as_bytes())
     .unwrap_or_else(|err| panic!("compile failed: {err}"))
 }
@@ -26,7 +29,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
   }
 }
 
-fn loop_proto() -> anydb_valkey_lua::LuaProto {
+fn loop_proto() -> Rc<anydb_valkey_lua::LuaProto> {
   compile("local i = 0 while i < 10000 do i = i + 1 end return i")
 }
 

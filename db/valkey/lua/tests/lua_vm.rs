@@ -1,9 +1,13 @@
-use anydb_valkey_lua::{Error, Instr, LuaChunk, LuaProto, LuaTable, LuaValue, LuaVm};
-use anydb_valkey_proto::RespFrame;
+use std::rc::Rc;
+
+use anydb_valkey_lua::{
+  Error, Instr, LuaChunk, LuaKey, LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply,
+};
+use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortSource;
 
-fn arithmetic_proto() -> LuaProto {
-  LuaProto::new(
+fn arithmetic_proto() -> Rc<LuaProto> {
+  Rc::new(LuaProto::new(
     vec![
       Instr::LoadInt(0, 2),
       Instr::LoadInt(1, 3),
@@ -13,7 +17,7 @@ fn arithmetic_proto() -> LuaProto {
     ],
     Vec::new(),
     4,
-  )
+  ))
 }
 
 #[test]
@@ -29,7 +33,7 @@ fn executes_arithmetic_bytecode() {
 fn out_of_range_jump_targets_are_rejected() {
   let source = AbortSource::new();
   let abort = source.token();
-  let proto = LuaProto::new(vec![Instr::Jump(9)], Vec::new(), 1);
+  let proto = Rc::new(LuaProto::new(vec![Instr::Jump(9)], Vec::new(), 1));
   let mut vm = LuaVm::new();
   assert!(matches!(
     vm.execute(&proto, &abort),
@@ -64,15 +68,15 @@ fn abort_token_cancels_execution() {
 fn globals_round_trip_through_the_vm() {
   let source = AbortSource::new();
   let abort = source.token();
-  let proto = LuaProto::new(
+  let proto = Rc::new(LuaProto::new(
     vec![
       Instr::GetGlobal(0, 0),
       Instr::SetGlobal(0, 0),
       Instr::Return(0),
     ],
-    vec![LuaValue::Str(Box::from("counter"))],
+    vec![LuaValue::text("counter")],
     2,
-  );
+  ));
   let mut vm = LuaVm::new();
   vm.set_global("counter", LuaValue::Number(7.0));
   assert_eq!(vm.execute(&proto, &abort).unwrap(), LuaValue::Number(7.0));
@@ -82,20 +86,21 @@ fn globals_round_trip_through_the_vm() {
 #[test]
 fn table_and_reply_projection() {
   let mut table = LuaTable::new();
-  table.set("a", LuaValue::Number(1.0));
-  table.set("b", LuaValue::Str(Box::from("two")));
+  table.set_key(LuaKey::number(1.0), LuaValue::Number(1.0));
+  table.set_key(LuaKey::number(2.0), LuaValue::text("two"));
   assert_eq!(table.len(), 2);
+  assert_eq!(table.array_len(), 2);
   assert!(table.get("missing").is_none());
   let value = LuaValue::Table(Box::new(table));
-  let RespFrame::Array(Some(item_li)) = value.reply() else {
+  let ScriptReply::Array(item_li) = value.reply(RespVersion::Resp2) else {
     panic!("table should project to an array");
   };
   assert_eq!(item_li.len(), 2);
-  assert!(item_li.contains(&RespFrame::Integer(1)));
-  assert!(item_li.contains(&RespFrame::Bulk(Some(b"two"))));
+  assert!(item_li.contains(&ScriptReply::Integer(1)));
+  assert!(item_li.contains(&ScriptReply::Bulk(b"two".to_vec())));
   assert_eq!(
-    LuaValue::Str(Box::from("x")).reply(),
-    RespFrame::Bulk(Some(b"x"))
+    LuaValue::text("x").reply(RespVersion::Resp2),
+    ScriptReply::Bulk(b"x".to_vec())
   );
 }
 
@@ -113,5 +118,5 @@ fn truthiness_matches_lua_rules() {
   assert!(!LuaValue::Bool(false).truthy());
   assert!(LuaValue::Bool(true).truthy());
   assert!(LuaValue::Number(0.0).truthy());
-  assert!(LuaValue::Str(Box::from("")).truthy());
+  assert!(LuaValue::text("").truthy());
 }

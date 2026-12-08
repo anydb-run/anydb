@@ -4,8 +4,13 @@
 //! parser and register compiler are pure Rust, and a loaded script keeps its
 //! source in an `hio_buf` allocation while it executes on a `!Send` frame VM
 //! bounded by an instruction quota, an abort token and an optional deadline.
+//!
+//! Strings are raw byte slices end to end, so embedded `NUL` and non-UTF-8
+//! payloads survive `KEYS`/`ARGV`, `cmsgpack`, `struct` and every return path.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+use std::rc::Rc;
 
 mod ast;
 mod builtin;
@@ -16,21 +21,26 @@ mod host;
 mod lexer;
 mod parser;
 mod proto;
+mod registry;
+mod reply;
 mod rt;
+mod sha1;
 mod value;
 mod vm;
 
 pub use chunk::LuaChunk;
 pub use error::{Error, Result};
-pub use host::{LuaHostSpi, NoopLuaHost};
+pub use host::{AsyncLuaHostSpi, HostCall, NoopLuaHost};
 pub use proto::{
   DEFAULT_INSTR_BUDGET, Instr, LuaProto, MAX_CALL_DEPTH, MAX_CONST, MAX_STACK, MULTI, UpDesc,
 };
-pub use value::{LuaTable, LuaValue};
-pub use vm::LuaVm;
+pub use registry::{FcallArgs, FunctionInfo, FunctionRegistry, ScriptStore};
+pub use reply::ScriptReply;
+pub use value::{LuaKey, LuaTable, LuaValue};
+pub use vm::{ExecState, LuaVm};
 
-/// Compiles one Lua 5.1 source chunk into its top-level prototype.
-pub fn compile_source(src: &[u8]) -> Result<LuaProto> {
+/// Compiles one Lua 5.1 source chunk into its shared top-level prototype.
+pub fn compile_source(src: &[u8]) -> Result<Rc<LuaProto>> {
   let body = parser::parse_chunk(src)?;
-  compile::compile(&body)
+  compile::compile(&body).map(Rc::new)
 }

@@ -9,7 +9,7 @@ mod meta;
 mod native;
 mod op;
 
-use core::{cell::RefCell, marker::PhantomData};
+use core::{cell::RefCell, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutBudget};
@@ -18,9 +18,11 @@ use hio_sync::AbortToken;
 use self::{native::install_global, op::step};
 use crate::{
   DEFAULT_INSTR_BUDGET, Error, Result, compile_source,
-  host::{LuaHostSpi, NoopLuaHost},
+  host::{AsyncLuaHostSpi, HostCall, NoopLuaHost, wait_ready},
   proto::{LuaProto, MAX_CONST, MAX_STACK},
-  rt::{Frame, Key, Table, TableRef, Thread, Value},
+  registry::Registration,
+  reply::error_table,
+  rt::{Frame, Key, RetTarget, Table, TableRef, Thread, ThreadStatus, Value},
   value::{LuaTable, LuaValue},
 };
 
@@ -47,7 +49,7 @@ struct CallSpec {
 }
 
 /// Per-execution borrow bundle.
-pub struct Ctx<'a, H: LuaHostSpi> {
+pub struct Ctx<'a, H: AsyncLuaHostSpi> {
   abort: &'a AbortToken,
   timeout: TimeoutBudget,
   quota: &'a mut Quota,
@@ -56,9 +58,13 @@ pub struct Ctx<'a, H: LuaHostSpi> {
   str_meta: Option<TableRef>,
   /// Coroutine currently driven by this context.
   running: Option<Rc<RefCell<Thread>>>,
+  /// Random generator state for `math.random`.
+  rng: u64,
+  /// Functions registered by `redis.register_function`.
+  reg: &'a mut Vec<Registration>,
 }
 
-impl<H: LuaHostSpi> Ctx<'_, H> {
+impl<H: AsyncLuaHostSpi> Ctx<'_, H> {
   fn charge(&mut self) -> Result<()> {
     if self.quota.left == 0 {
       return Err(Error::BudgetExhausted);
@@ -93,6 +99,27 @@ impl<H: LuaHostSpi> Ctx<'_, H> {
   fn global(&self) -> TableRef {
     Rc::clone(&self.global)
   }
+
+  fn random_u64(&mut self) -> u64 {
+    let mut next = self.rng;
+    next ^= next << 13;
+    next ^= next >> 7;
+    next ^= next << 17;
+    self.rng = next;
+    next
+  }
+
+  fn set_rng(&mut self, seed: u64) {
+    self.rng = if seed == 0 {
+      0x9E37_79B9_7F4A_7C15
+    } else {
+      seed
+    };
+  }
+
+  fn register(&mut self, item: Registration) {
+    self.reg.push(item);
+  }
 }
 
 /// Driver progress.
@@ -104,17 +131,21 @@ pub enum ExecState {
   Done,
   /// The thread yielded.
   Yielded,
+  /// A host command is suspended waiting for its reply.
+  HostCall,
 }
 
 /// Single-threaded Lua interpreter.
 ///
 /// `PhantomData<*mut ()>` keeps the VM `!Send` even when the host type is
 /// `Send`: one script always runs on the core that owns its session.
-pub struct LuaVm<H: LuaHostSpi = NoopLuaHost> {
+pub struct LuaVm<H: AsyncLuaHostSpi = NoopLuaHost> {
   global_map: LuaTable,
   host: H,
   budget: u32,
   timeout: TimeoutBudget,
+  reg_out: Vec<Registration>,
+  rng: u64,
   _not_send: PhantomData<*mut ()>,
 }
 
@@ -135,12 +166,14 @@ impl LuaVm<NoopLuaHost> {
       host: NoopLuaHost,
       budget,
       timeout: TimeoutBudget::empty(),
+      reg_out: Vec::new(),
+      rng: 0x9E37_79B9_7F4A_7C15,
       _not_send: PhantomData,
     }
   }
 }
 
-impl<H: LuaHostSpi> LuaVm<H> {
+impl<H: AsyncLuaHostSpi> LuaVm<H> {
   /// Builds a VM with a host callback implementation.
   #[inline]
   #[must_use]
@@ -150,6 +183,8 @@ impl<H: LuaHostSpi> LuaVm<H> {
       host,
       budget: DEFAULT_INSTR_BUDGET,
       timeout: TimeoutBudget::empty(),
+      reg_out: Vec::new(),
+      rng: 0x9E37_79B9_7F4A_7C15,
       _not_send: PhantomData,
     }
   }
@@ -163,6 +198,8 @@ impl<H: LuaHostSpi> LuaVm<H> {
       host,
       budget,
       timeout: TimeoutBudget::empty(),
+      reg_out: Vec::new(),
+      rng: 0x9E37_79B9_7F4A_7C15,
       _not_send: PhantomData,
     }
   }
@@ -187,6 +224,12 @@ impl<H: LuaHostSpi> LuaVm<H> {
     &mut self.host
   }
 
+  /// Replaces the per-execution instruction budget.
+  #[inline]
+  pub fn set_budget(&mut self, budget: u32) {
+    self.budget = budget;
+  }
+
   /// Writes one global field visible to the next execution.
   #[inline]
   pub fn set_global(&mut self, key: &str, value: LuaValue) {
@@ -199,8 +242,14 @@ impl<H: LuaHostSpi> LuaVm<H> {
     self.timeout = timeout;
   }
 
+  /// Takes the functions registered by the last library load.
+  #[inline]
+  pub(crate) fn take_registration(&mut self) -> Vec<Registration> {
+    take(&mut self.reg_out)
+  }
+
   /// Executes one chunk until it returns.
-  pub fn execute(&mut self, proto: &LuaProto, abort: &AbortToken) -> Result<LuaValue> {
+  pub fn execute(&mut self, proto: &Rc<LuaProto>, abort: &AbortToken) -> Result<LuaValue> {
     let timeout = self.timeout;
     self.run(proto, abort, timeout)
   }
@@ -208,7 +257,7 @@ impl<H: LuaHostSpi> LuaVm<H> {
   /// Executes one chunk with an explicit deadline.
   pub fn execute_with_timeout(
     &mut self,
-    proto: &LuaProto,
+    proto: &Rc<LuaProto>,
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
@@ -216,7 +265,11 @@ impl<H: LuaHostSpi> LuaVm<H> {
   }
 
   /// Executes one chunk cooperatively, yielding to the core between slices.
-  pub async fn execute_async(&mut self, proto: &LuaProto, abort: &AbortToken) -> Result<LuaValue> {
+  pub async fn execute_async(
+    &mut self,
+    proto: &Rc<LuaProto>,
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
     let timeout = self.timeout;
     self.run_async(proto, abort, timeout).await
   }
@@ -224,7 +277,7 @@ impl<H: LuaHostSpi> LuaVm<H> {
   /// Executes one chunk cooperatively with an explicit deadline.
   pub async fn execute_async_with_timeout(
     &mut self,
-    proto: &LuaProto,
+    proto: &Rc<LuaProto>,
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
@@ -237,7 +290,7 @@ impl<H: LuaHostSpi> LuaVm<H> {
     self.execute(&proto, abort)
   }
 
-  fn setup(&self, proto: &LuaProto) -> Result<Setup> {
+  fn setup(&self, proto: &Rc<LuaProto>) -> Result<Setup> {
     if proto.max_stack > MAX_STACK {
       return Err(Error::StackOverflow);
     }
@@ -250,48 +303,26 @@ impl<H: LuaHostSpi> LuaVm<H> {
     let global = Table::new_shared();
     let str_meta = install_global(&global);
     seed_global(&global, &self.global_map);
-    global
-      .borrow_mut()
-      .raw_set(Key::Str(Rc::from("_G")), Value::Table(Rc::clone(&global)));
+    global.borrow_mut().raw_set(
+      Key::Str(Rc::from(b"_G".as_slice())),
+      Value::Table(Rc::clone(&global)),
+    );
     let quota = Quota {
       left: self.budget,
       tick: 0,
     };
-    let thread = Thread::main(Rc::new(proto.clone()));
+    let thread = Thread::main(Rc::clone(proto));
     Ok((global, str_meta, quota, thread))
-  }
-
-  fn snapshot(&mut self, global: &TableRef) {
-    let mut out = LuaTable::new();
-    {
-      let table = global.borrow();
-      for (key, value) in table.entry_li() {
-        let Some(name) = key.host_name() else {
-          continue;
-        };
-        if matches!(
-          name.as_str(),
-          "_G" | "_VERSION" | "KEYS" | "ARGV" | "math" | "string" | "table" | "coroutine" | "redis"
-        ) {
-          continue;
-        }
-        match value {
-          Value::Func(_) | Value::Native(_) | Value::Thread(_) => continue,
-          _ => {}
-        }
-        out.set(&name, value.to_public());
-      }
-    }
-    self.global_map = out;
   }
 
   fn run(
     &mut self,
-    proto: &LuaProto,
+    proto: &Rc<LuaProto>,
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
     let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
+    self.reg_out.clear();
     let outcome = {
       let mut ctx = Ctx {
         abort,
@@ -301,25 +332,25 @@ impl<H: LuaHostSpi> LuaVm<H> {
         global: Rc::clone(&global),
         str_meta,
         running: None,
+        rng: self.rng,
+        reg: &mut self.reg_out,
       };
       match ctx.check_timeout() {
-        Ok(()) => drive(&mut thread, &mut ctx),
+        Ok(()) => drive_sync(&mut thread, &mut ctx),
         Err(err) => Err(err),
       }
     };
-    if outcome.is_ok() {
-      self.snapshot(&global);
-    }
     finish(outcome, thread)
   }
 
   async fn run_async(
     &mut self,
-    proto: &LuaProto,
+    proto: &Rc<LuaProto>,
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
     let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
+    self.reg_out.clear();
     let outcome = {
       let mut ctx = Ctx {
         abort,
@@ -329,28 +360,12 @@ impl<H: LuaHostSpi> LuaVm<H> {
         global: Rc::clone(&global),
         str_meta,
         running: None,
+        rng: self.rng,
+        reg: &mut self.reg_out,
       };
       ctx.check_timeout()?;
-      let mut state = ExecState::Running;
-      loop {
-        let mut budget = YIELD_EVERY;
-        while budget > 0 {
-          state = step(&mut thread, &mut ctx)?;
-          if state != ExecState::Running {
-            break;
-          }
-          budget -= 1;
-        }
-        if state != ExecState::Running {
-          break;
-        }
-        hio::yield_now().await;
-      }
-      Ok::<ExecState, Error>(state)
+      drive_async(&mut thread, &mut ctx).await
     };
-    if outcome.is_ok() {
-      self.snapshot(&global);
-    }
     finish(outcome, thread)
   }
 }
@@ -373,15 +388,94 @@ fn finish(outcome: Result<ExecState>, thread: Thread) -> Result<LuaValue> {
         .to_public(),
     ),
     ExecState::Yielded => Err(Error::Runtime("cannot yield from the main thread")),
-    ExecState::Running => Err(Error::Runtime("lua execution stalled")),
+    ExecState::Running | ExecState::HostCall => Err(Error::Runtime("lua execution stalled")),
   }
 }
 
 fn seed_global(global: &TableRef, host: &LuaTable) {
   for (key, value) in host.entry_li() {
-    global
-      .borrow_mut()
-      .raw_set(Key::Str(Rc::from(key)), Value::from_public(value));
+    let Some(key) = Key::from_lua_key(key) else {
+      continue;
+    };
+    global.borrow_mut().raw_set(key, Value::from_public(value));
+  }
+}
+
+fn apply_host(thread: &mut Thread, call: HostCall, out: Result<LuaValue>) -> Result<()> {
+  let value_li = match out {
+    Ok(raw) => vec![value_internal(&raw)],
+    Err(err) => {
+      if fatal_error(&err) {
+        return Err(err);
+      }
+      if call.is_pcall {
+        vec![value_internal(&error_table(format!("{err}").as_bytes()))]
+      } else {
+        return Err(err);
+      }
+    }
+  };
+  let Thread {
+    frame_li,
+    multi_cnt,
+    ..
+  } = thread;
+  let Some(caller) = frame_li.last_mut() else {
+    return Err(Error::Runtime("lua frame stack is empty"));
+  };
+  op::write_result(caller, call.dst, call.retc, &value_li, multi_cnt)
+}
+
+fn drive_sync<H: AsyncLuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+  loop {
+    match step(thread, ctx)? {
+      ExecState::HostCall => {
+        let Some(call) = thread.pending.take() else {
+          return Err(Error::Runtime("missing host call"));
+        };
+        let out = if call.is_pcall {
+          wait_ready(ctx.host.pcall(&call.cmd, &call.arg_li))
+        } else {
+          wait_ready(ctx.host.call(&call.cmd, &call.arg_li))
+        };
+        apply_host(thread, call, out)?;
+      }
+      ExecState::Running => {}
+      other => return Ok(other),
+    }
+  }
+}
+
+async fn drive_async<H: AsyncLuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+) -> Result<ExecState> {
+  loop {
+    let mut slice = YIELD_EVERY;
+    loop {
+      match step(thread, ctx)? {
+        ExecState::Running => {
+          slice -= 1;
+          if slice == 0 {
+            break;
+          }
+        }
+        ExecState::HostCall => {
+          let Some(call) = thread.pending.take() else {
+            return Err(Error::Runtime("missing host call"));
+          };
+          let out = if call.is_pcall {
+            ctx.host.pcall(&call.cmd, &call.arg_li).await
+          } else {
+            ctx.host.call(&call.cmd, &call.arg_li).await
+          };
+          apply_host(thread, call, out)?;
+          break;
+        }
+        other => return Ok(other),
+      }
+    }
+    hio::yield_now().await;
   }
 }
 
@@ -408,7 +502,7 @@ pub(super) fn set_reg(thread: &mut Thread, idx: u32, value: Value) -> Result<()>
 }
 
 /// Drives one thread until it finishes or yields.
-pub fn drive<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+pub fn drive<H: AsyncLuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
   loop {
     let state = step(thread, ctx)?;
     if state != ExecState::Running {
@@ -418,7 +512,7 @@ pub fn drive<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result
 }
 
 /// Runs instructions until the frame stack shrinks back to `depth`.
-pub(super) fn drive_until<H: LuaHostSpi>(
+pub(super) fn drive_until<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   depth: usize,
@@ -445,4 +539,55 @@ pub(super) fn value_internal(raw: &LuaValue) -> Value {
 /// Converts runtime values into host values.
 pub(super) fn value_public(raw: &Value) -> LuaValue {
   raw.to_public()
+}
+
+/// Executes one callable value on a fresh thread and returns its first result.
+pub(crate) fn call_once<H: AsyncLuaHostSpi>(
+  vm: &mut LuaVm<H>,
+  func: Value,
+  arg_li: Vec<Value>,
+  abort: &AbortToken,
+) -> Result<LuaValue> {
+  let timeout = vm.timeout;
+  let global = Table::new_shared();
+  let str_meta = install_global(&global);
+  seed_global(&global, &vm.global_map);
+  global.borrow_mut().raw_set(
+    Key::Str(Rc::from(b"_G".as_slice())),
+    Value::Table(Rc::clone(&global)),
+  );
+  let mut quota = Quota {
+    left: vm.budget,
+    tick: 0,
+  };
+  let mut thread = Thread::suspended(func.clone());
+  thread.status = ThreadStatus::Running;
+  match func {
+    Value::Func(closure) => thread.frame_li.push(Frame::new(
+      Rc::clone(&closure.proto),
+      arg_li,
+      closure.up_li.clone(),
+      RetTarget::Register { dst: 0, cnt: 0 },
+    )?),
+    Value::Native(_) | Value::Table(_) => {
+      return Err(Error::Runtime("function callback must be a Lua closure"));
+    }
+    _ => return Err(Error::Runtime("function callback is not callable")),
+  }
+  vm.reg_out.clear();
+  let outcome = {
+    let mut ctx = Ctx {
+      abort,
+      timeout,
+      quota: &mut quota,
+      host: &mut vm.host,
+      global,
+      str_meta,
+      running: None,
+      rng: vm.rng,
+      reg: &mut vm.reg_out,
+    };
+    drive_sync(&mut thread, &mut ctx)
+  };
+  finish(outcome, thread)
 }

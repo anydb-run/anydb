@@ -29,6 +29,9 @@ pub enum Error {
   /// The chunk declares more registers than the VM admits.
   #[error("lua stack exceeds the register limit")]
   StackOverflow,
+  /// `EVALSHA` referenced a script the cache does not hold.
+  #[error("NOSCRIPT No matching script. Please use EVAL.")]
+  NoScript,
   /// A register index is outside the chunk frame.
   #[error("lua register {0} is out of range")]
   Register(usize),

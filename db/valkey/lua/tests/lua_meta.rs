@@ -9,7 +9,7 @@ fn eval(src: &str) -> LuaValue {
     .unwrap_or_else(|err| panic!("eval failed: {err}\n{src}"))
 }
 
-fn text(src: &str) -> Box<str> {
+fn text(src: &str) -> Box<[u8]> {
   match eval(src) {
     LuaValue::Str(raw) => raw,
     other => panic!("expected string, got {other:?}"),
@@ -27,7 +27,7 @@ fn number(src: &str) -> f64 {
 fn index_and_newindex_metamethods() {
   assert_eq!(
     text("local t = setmetatable({}, {__index = function(_, k) return k .. '!' end}) return t.x"),
-    Box::from("x!")
+    Box::from(b"x!".as_slice())
   );
   assert_eq!(
     number("local base = {v = 4} local t = setmetatable({}, {__index = base}) return t.v"),
@@ -99,7 +99,7 @@ fn comparison_concat_len_and_tostring() {
   );
   assert_eq!(
     text("local t = setmetatable({}, {__concat = function() return 'cat' end}) return t .. 'x'"),
-    Box::from("cat")
+    Box::from(b"cat".as_slice())
   );
   assert_eq!(
     number("local t = setmetatable({}, {__len = function() return 9 end}) return #t"),
@@ -109,7 +109,7 @@ fn comparison_concat_len_and_tostring() {
     text(
       "local t = setmetatable({}, {__tostring = function() return 'shown' end}) return tostring(t)"
     ),
-    Box::from("shown")
+    Box::from(b"shown".as_slice())
   );
 }
 
@@ -129,13 +129,19 @@ fn raw_operations_bypass_metamethods() {
 
 #[test]
 fn string_library_through_string_metatable() {
-  assert_eq!(text("return ('abc'):upper()"), Box::from("ABC"));
-  assert_eq!(text("return ('ABC'):lower()"), Box::from("abc"));
-  assert_eq!(text("return string.sub('abcdef', 2, 4)"), Box::from("bcd"));
-  assert_eq!(text("return string.rep('ab', 3)"), Box::from("ababab"));
+  assert_eq!(text("return ('abc'):upper()"), Box::from(b"ABC".as_slice()));
+  assert_eq!(text("return ('ABC'):lower()"), Box::from(b"abc".as_slice()));
+  assert_eq!(
+    text("return string.sub('abcdef', 2, 4)"),
+    Box::from(b"bcd".as_slice())
+  );
+  assert_eq!(
+    text("return string.rep('ab', 3)"),
+    Box::from(b"ababab".as_slice())
+  );
   assert_eq!(
     text("return string.format('%s:%d:%.1f', 'x', 7, 2.5)"),
-    Box::from("x:7:2.5")
+    Box::from(b"x:7:2.5".as_slice())
   );
 }
 

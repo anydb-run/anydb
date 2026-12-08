@@ -9,7 +9,7 @@ fn eval(src: &str) -> LuaValue {
     .unwrap_or_else(|err| panic!("eval failed: {err}\n{src}"))
 }
 
-fn text(src: &str) -> Box<str> {
+fn text(src: &str) -> Box<[u8]> {
   match eval(src) {
     LuaValue::Str(raw) => raw,
     other => panic!("expected string, got {other:?}"),
@@ -21,14 +21,14 @@ fn pcall_returns_status_and_values() {
   let out = text(
     "local ok, a, b = pcall(function() return 1, 2 end) return tostring(ok) .. ':' .. a .. ':' .. b",
   );
-  assert_eq!(out, Box::from("true:1:2"));
+  assert_eq!(out, Box::from(b"true:1:2".as_slice()));
   let out = text(
     "local ok, err = pcall(function() error('boom') end) return tostring(ok) .. ':' .. type(err)",
   );
-  assert_eq!(out, Box::from("false:string"));
+  assert_eq!(out, Box::from(b"false:string".as_slice()));
   assert_eq!(
     text("local ok = pcall(function() local x = nil return x.y end) return tostring(ok)"),
-    Box::from("false")
+    Box::from(b"false".as_slice())
   );
 }
 
@@ -37,11 +37,11 @@ fn xpcall_runs_the_handler() {
   let out = text(
     "local ok, msg = xpcall(function() error('boom') end, function(e) return 'handled' end) return tostring(ok) .. ':' .. msg",
   );
-  assert_eq!(out, Box::from("false:handled"));
+  assert_eq!(out, Box::from(b"false:handled".as_slice()));
   let out = text(
     "local ok, v = xpcall(function(a) return a * 2 end, tostring, 21) return tostring(ok) .. ':' .. v",
   );
-  assert_eq!(out, Box::from("true:42"));
+  assert_eq!(out, Box::from(b"true:42".as_slice()));
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn pcall_catches_nested_metamethod_errors() {
   let out = text(
     "local t = setmetatable({}, {__index = function() error('meta') end}) local ok, err = pcall(function() return t.x end) return tostring(ok) .. ':' .. type(err)",
   );
-  assert_eq!(out, Box::from("false:string"));
+  assert_eq!(out, Box::from(b"false:string".as_slice()));
 }
 
 #[test]
@@ -78,13 +78,13 @@ fn pcall_preserves_non_string_error_values() {
   let out = text(
     "local ok, e = pcall(function() error({code = 7}) end) return tostring(ok) .. ':' .. type(e) .. ':' .. e.code",
   );
-  assert_eq!(out, Box::from("false:table:7"));
+  assert_eq!(out, Box::from(b"false:table:7".as_slice()));
   let out = text(
     "local ok, e = pcall(function() error(42) end) return tostring(ok) .. ':' .. type(e) .. ':' .. e",
   );
-  assert_eq!(out, Box::from("false:number:42"));
+  assert_eq!(out, Box::from(b"false:number:42".as_slice()));
   let out = text(
     "local ok, e = xpcall(function() error({code = 9}) end, function(v) return type(v) .. v.code end) return tostring(ok) .. ':' .. e",
   );
-  assert_eq!(out, Box::from("false:table9"));
+  assert_eq!(out, Box::from(b"false:table9".as_slice()));
 }

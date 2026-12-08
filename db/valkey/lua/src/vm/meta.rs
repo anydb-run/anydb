@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{Ctx, op::call_sync};
 use crate::{
   Error, Result,
-  host::LuaHostSpi,
+  host::AsyncLuaHostSpi,
   rt::{Key, TableRef, Thread, Value, number_text},
 };
 
@@ -64,7 +64,7 @@ impl CmpOp {
 }
 
 /// Looks up one metamethod of a value.
-pub(super) fn metamethod<H: LuaHostSpi>(
+pub(super) fn metamethod<H: AsyncLuaHostSpi>(
   ctx: &Ctx<'_, H>,
   value: &Value,
   name: &str,
@@ -83,12 +83,12 @@ pub(super) fn metamethod<H: LuaHostSpi>(
 }
 
 fn lookup(table: &TableRef, name: &str) -> Option<Value> {
-  let key = Key::Str(Rc::from(name));
+  let key = Key::Str(Rc::from(name.as_bytes()));
   let value = table.borrow().raw_get(&key);
   (!matches!(value, Value::Nil)).then_some(value)
 }
 
-fn binary_meta<H: LuaHostSpi>(
+fn binary_meta<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   left: &Value,
@@ -103,7 +103,7 @@ fn binary_meta<H: LuaHostSpi>(
 }
 
 /// Evaluates one arithmetic operation.
-pub(super) fn arith<H: LuaHostSpi>(
+pub(super) fn arith<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   op: ArithOp,
@@ -130,7 +130,7 @@ pub(super) fn arith<H: LuaHostSpi>(
 }
 
 /// Evaluates one comparison.
-pub(super) fn compare<H: LuaHostSpi>(
+pub(super) fn compare<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   op: CmpOp,
@@ -166,6 +166,7 @@ pub(super) fn compare<H: LuaHostSpi>(
       });
     }
     (Value::Str(a), Value::Str(b)) => {
+      let (a, b) = (a.as_ref(), b.as_ref());
       return Ok(match op {
         CmpOp::Lt => a < b,
         CmpOp::Le => a <= b,
@@ -187,16 +188,16 @@ pub(super) fn compare<H: LuaHostSpi>(
 }
 
 /// Evaluates `..`.
-pub(super) fn concat<H: LuaHostSpi>(
+pub(super) fn concat<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   left: Value,
   right: Value,
 ) -> Result<Value> {
-  if let (Some(a), Some(b)) = (left.to_text(), right.to_text()) {
-    let mut out = String::with_capacity(a.len() + b.len());
-    out.push_str(&a);
-    out.push_str(&b);
+  if let (Some(a), Some(b)) = (left.to_bytes(), right.to_bytes()) {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&b);
     return Ok(Value::Str(Rc::from(out)));
   }
   if let Some(value) = binary_meta(thread, ctx, &left, &right, "__concat")? {
@@ -206,7 +207,7 @@ pub(super) fn concat<H: LuaHostSpi>(
 }
 
 /// Evaluates `#value`.
-pub(super) fn len_value<H: LuaHostSpi>(
+pub(super) fn len_value<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: Value,
@@ -231,7 +232,7 @@ pub(super) fn len_value<H: LuaHostSpi>(
 }
 
 /// Evaluates unary `-`.
-pub(super) fn unary_minus<H: LuaHostSpi>(
+pub(super) fn unary_minus<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: Value,
@@ -247,7 +248,7 @@ pub(super) fn unary_minus<H: LuaHostSpi>(
 }
 
 /// Reads one indexed field.
-pub(super) fn get_table<H: LuaHostSpi>(
+pub(super) fn get_table<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   mut table: Value,
@@ -305,7 +306,7 @@ pub(super) fn get_table<H: LuaHostSpi>(
 }
 
 /// Writes one indexed field.
-pub(super) fn set_table<H: LuaHostSpi>(
+pub(super) fn set_table<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   table: Value,
@@ -348,33 +349,33 @@ pub(super) fn set_table<H: LuaHostSpi>(
   Err(Error::Runtime("metamethod chain is too deep"))
 }
 
-/// Projects any value to text, honoring `__tostring`.
-pub(super) fn value_text<H: LuaHostSpi>(
+/// Projects any value to bytes, honoring `__tostring`.
+pub(super) fn value_text<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   value: &Value,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
   if let Some(meta) = metamethod(ctx, value, "__tostring") {
     let value_li = call_sync(thread, ctx, meta, vec![value.clone()])?;
-    return Ok(match value_li.first() {
-      Some(Value::Str(raw)) => raw.to_string(),
-      Some(other) => plain_text(other),
-      None => String::new(),
-    });
+    return match value_li.first() {
+      Some(Value::Str(raw)) => Ok(raw.to_vec()),
+      Some(other) => Ok(plain_text(other)),
+      None => Ok(Vec::new()),
+    };
   }
   Ok(plain_text(value))
 }
 
-fn plain_text(value: &Value) -> String {
+fn plain_text(value: &Value) -> Vec<u8> {
   match value {
-    Value::Nil => "nil".to_owned(),
-    Value::Bool(true) => "true".to_owned(),
-    Value::Bool(false) => "false".to_owned(),
-    Value::Number(raw) => number_text(*raw),
-    Value::Str(raw) => raw.to_string(),
-    Value::Table(raw) => format!("table: 0x{:x}", Rc::as_ptr(raw) as usize),
-    Value::Func(raw) => format!("function: 0x{:x}", Rc::as_ptr(raw) as usize),
-    Value::Native(raw) => format!("function: builtin {raw:?}"),
-    Value::Thread(raw) => format!("thread: 0x{:x}", Rc::as_ptr(raw) as usize),
+    Value::Nil => b"nil".to_vec(),
+    Value::Bool(true) => b"true".to_vec(),
+    Value::Bool(false) => b"false".to_vec(),
+    Value::Number(raw) => number_text(*raw).into_bytes(),
+    Value::Str(raw) => raw.to_vec(),
+    Value::Table(raw) => format!("table: 0x{:x}", Rc::as_ptr(raw) as usize).into_bytes(),
+    Value::Func(raw) => format!("function: 0x{:x}", Rc::as_ptr(raw) as usize).into_bytes(),
+    Value::Native(raw) => format!("function: builtin {raw:?}").into_bytes(),
+    Value::Thread(raw) => format!("thread: 0x{:x}", Rc::as_ptr(raw) as usize).into_bytes(),
   }
 }

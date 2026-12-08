@@ -25,8 +25,8 @@ pub enum Expr {
   False,
   /// Numeric literal.
   Number(f64),
-  /// String literal.
-  Str(Box<str>),
+  /// Binary string literal.
+  Str(Box<[u8]>),
   /// `...`
   Vararg,
   /// Parenthesized expression, which truncates multiple results.

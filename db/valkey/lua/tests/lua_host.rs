@@ -1,33 +1,41 @@
-use core::mem::take;
+use core::{
+  future::{Future, ready},
+  mem::take,
+  str,
+};
 
 use anydb_base::{Error as BaseError, TimeoutKind};
-use anydb_valkey_lua::{Error, LuaHostSpi, LuaValue, LuaVm, NoopLuaHost, Result};
+use anydb_valkey_lua::{AsyncLuaHostSpi, Error, LuaValue, LuaVm, NoopLuaHost, Result};
 use hio_sync::AbortSource;
 
 #[derive(Default)]
 struct TestHost {
-  log_li: Vec<(i32, String)>,
+  log_li: Vec<(i32, Vec<u8>)>,
 }
 
-impl LuaHostSpi for TestHost {
-  fn call(&mut self, cmd: &str, arg_li: &[LuaValue]) -> Result<LuaValue> {
-    match cmd {
-      "GET" => Ok(LuaValue::Str(Box::from("value"))),
-      "ECHO" => Ok(arg_li.first().cloned().unwrap_or_default()),
+impl AsyncLuaHostSpi for TestHost {
+  fn call(
+    &mut self,
+    cmd: &[u8],
+    arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
+    ready(match cmd {
+      b"GET" => Ok(LuaValue::text("value")),
+      b"ECHO" => Ok(arg_li.first().cloned().unwrap_or_default()),
       _ => Err(Error::Runtime("unknown command")),
-    }
+    })
   }
 
-  fn pcall(&mut self, cmd: &str, arg_li: &[LuaValue]) -> Result<LuaValue> {
+  fn pcall(
+    &mut self,
+    cmd: &[u8],
+    arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
     self.call(cmd, arg_li)
   }
 
-  fn log(&mut self, level: i32, msg: &str) {
-    self.log_li.push((level, msg.to_owned()));
-  }
-
-  fn sha1hex(&mut self, raw: &[u8]) -> Result<Box<str>> {
-    Ok(Box::from(format!("{}!", raw.len())))
+  fn log(&mut self, level: i32, msg: &[u8]) {
+    self.log_li.push((level, msg.to_vec()));
   }
 }
 
@@ -35,23 +43,27 @@ struct FatalHost {
   err: Option<Error>,
 }
 
-impl LuaHostSpi for FatalHost {
-  fn call(&mut self, _cmd: &str, _arg_li: &[LuaValue]) -> Result<LuaValue> {
-    Err(Error::Runtime("unused"))
+impl AsyncLuaHostSpi for FatalHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
+    ready(Err(Error::Runtime("unused")))
   }
 
-  fn pcall(&mut self, _cmd: &str, _arg_li: &[LuaValue]) -> Result<LuaValue> {
-    match self.err.take() {
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = Result<LuaValue>> + '_ {
+    ready(match self.err.take() {
       Some(err) => Err(err),
       None => Err(Error::Runtime("no configured error")),
-    }
+    })
   }
 
-  fn log(&mut self, _level: i32, _msg: &str) {}
-
-  fn sha1hex(&mut self, _raw: &[u8]) -> Result<Box<str>> {
-    Ok(Box::from(""))
-  }
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
 }
 
 fn eval_with_host(src: &str) -> (Result<LuaValue>, TestHost) {
@@ -72,15 +84,23 @@ fn host_commands_and_helpers_are_reachable() {
      local c = redis.sha1hex('abc') \
      return a .. ':' .. b .. ':' .. c",
   );
-  assert_eq!(out.expect("eval"), LuaValue::Str(Box::from("value:7:3!")));
-  assert_eq!(host.log_li, vec![(2, "hello".to_owned())]);
+  assert_eq!(
+    out.expect("eval"),
+    LuaValue::text("value:7:a9993e364706816aba3e25717850c26c9cd0d89d")
+  );
+  assert_eq!(host.log_li, vec![(2, b"hello".to_vec())]);
 }
 
 #[test]
-fn redis_call_errors_propagate_but_pcall_returns_text() {
-  let (out, _) = eval_with_host("return redis.pcall('MISSING')");
+fn redis_call_errors_propagate_but_pcall_returns_an_error_table() {
+  let (out, _) = eval_with_host("return type(redis.pcall('MISSING'))");
+  assert_eq!(out.expect("pcall type"), LuaValue::text("table"));
+  let (out, _) = eval_with_host("return redis.pcall('MISSING').err");
   match out.expect("pcall result") {
-    LuaValue::Str(raw) => assert!(raw.contains("unknown command")),
+    LuaValue::Str(raw) => {
+      let text = str::from_utf8(&raw).unwrap_or_default();
+      assert!(text.contains("unknown command"));
+    }
     other => panic!("expected error text, got {other:?}"),
   }
   let (out, _) = eval_with_host("return redis.call('MISSING')");
@@ -111,6 +131,23 @@ fn redis_pcall_does_not_swallow_fatal_errors() {
 }
 
 #[test]
+fn reply_helpers_versions_and_binary_echo_are_exposed() {
+  let (out, _) = eval_with_host("return redis.status_reply('OK').ok");
+  assert_eq!(out.expect("status"), LuaValue::text("OK"));
+  let (out, _) = eval_with_host("return redis.error_reply('bad').err");
+  assert_eq!(out.expect("error"), LuaValue::text("bad"));
+  let (out, _) =
+    eval_with_host("return redis.replicate_commands() and redis.setresp(3) == nil and 1 or 0");
+  assert_eq!(out.expect("repl"), LuaValue::Number(1.0));
+  let (out, _) = eval_with_host(
+    "return #redis.REDIS_VERSION > 0 and #redis.VALKEY_VERSION > 0 and redis.LOG_WARNING == 3 and 1 or 0",
+  );
+  assert_eq!(out.expect("versions"), LuaValue::Number(1.0));
+  let (out, _) = eval_with_host("return #redis.call('ECHO', string.char(0, 255))");
+  assert_eq!(out.expect("binary echo"), LuaValue::Number(2.0));
+}
+
+#[test]
 fn noop_host_rejects_calls() {
   let source = AbortSource::new();
   let abort = source.token();
@@ -122,6 +159,6 @@ fn noop_host_rejects_calls() {
       &abort,
     )
     .expect("pcall");
-  assert_eq!(out, LuaValue::Str(Box::from("true")));
+  assert_eq!(out, LuaValue::text("true"));
   let _ = NoopLuaHost;
 }

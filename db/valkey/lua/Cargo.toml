@@ -19,4 +19,5 @@ anydb_valkey_proto.workspace = true
 hio.workspace = true
 hio_sync.workspace = true
 ihash.workspace = true
+sonic-rs = "0.5.12"
 thiserror = "2.0.21"

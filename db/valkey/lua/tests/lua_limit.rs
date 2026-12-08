@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use anydb_valkey_lua::{Error, LuaProto, LuaValue, LuaVm, MAX_STACK, compile_source};
 use hio_sync::AbortSource;
 
@@ -51,7 +53,7 @@ fn call_depth_is_bounded() {
 #[test]
 fn oversized_proto_is_rejected_before_execution() {
   let (_source, token) = abort();
-  let proto = LuaProto::new(vec![], Vec::new(), MAX_STACK + 1);
+  let proto = Rc::new(LuaProto::new(vec![], Vec::new(), MAX_STACK + 1));
   let mut vm = LuaVm::new();
   assert!(matches!(
     vm.execute(&proto, &token),
@@ -62,7 +64,7 @@ fn oversized_proto_is_rejected_before_execution() {
 #[test]
 fn empty_proto_is_rejected() {
   let (_source, token) = abort();
-  let proto = LuaProto::new(vec![], Vec::new(), 1);
+  let proto = Rc::new(LuaProto::new(vec![], Vec::new(), 1));
   let mut vm = LuaVm::new();
   assert!(matches!(vm.execute(&proto, &token), Err(Error::Runtime(_))));
 }

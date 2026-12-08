@@ -10,7 +10,7 @@ use super::{
 use crate::{
   Error, Result,
   builtin::Native,
-  host::LuaHostSpi,
+  host::AsyncLuaHostSpi,
   proto::{is_multi, multi},
   rt::{Frame, RetTarget, Thread, ThreadStatus, Value},
 };
@@ -20,7 +20,7 @@ fn arg(arg_li: &[Value], idx: usize) -> Value {
 }
 
 /// Dispatches one coroutine builtin; `None` means the native is unrelated.
-pub(super) fn invoke<H: LuaHostSpi>(
+pub(super) fn invoke<H: AsyncLuaHostSpi>(
   _thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   native: Native,
@@ -60,7 +60,7 @@ pub(super) fn invoke<H: LuaHostSpi>(
         Err(_) if is_running => "running",
         Err(_) => "normal",
       };
-      Ok(Some(vec![Value::Str(Rc::from(status))]))
+      Ok(Some(vec![Value::Str(Rc::from(status.as_bytes()))]))
     }
     Native::CoroutineRunning => Ok(Some(vec![
       ctx.running.clone().map_or(Value::Nil, Value::Thread),
@@ -70,7 +70,7 @@ pub(super) fn invoke<H: LuaHostSpi>(
   }
 }
 
-fn resume<H: LuaHostSpi>(
+fn resume<H: AsyncLuaHostSpi>(
   ctx: &mut Ctx<'_, H>,
   co_rc: &Rc<RefCell<Thread>>,
   arg_li: Vec<Value>,
@@ -78,20 +78,20 @@ fn resume<H: LuaHostSpi>(
   let Ok(mut co) = co_rc.try_borrow_mut() else {
     return Ok(vec![
       Value::Bool(false),
-      Value::Str(Rc::from("cannot resume a running coroutine")),
+      Value::Str(Rc::from("cannot resume a running coroutine".as_bytes())),
     ]);
   };
   match co.status {
     ThreadStatus::Running => {
       return Ok(vec![
         Value::Bool(false),
-        Value::Str(Rc::from("cannot resume a running coroutine")),
+        Value::Str(Rc::from("cannot resume a running coroutine".as_bytes())),
       ]);
     }
     ThreadStatus::Dead => {
       return Ok(vec![
         Value::Bool(false),
-        Value::Str(Rc::from("cannot resume a dead coroutine")),
+        Value::Str(Rc::from("cannot resume a dead coroutine".as_bytes())),
       ]);
     }
     ThreadStatus::Suspended => {}
@@ -102,7 +102,7 @@ fn resume<H: LuaHostSpi>(
   out
 }
 
-fn resume_active<H: LuaHostSpi>(
+fn resume_active<H: AsyncLuaHostSpi>(
   co: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   arg_li: Vec<Value>,
@@ -131,7 +131,7 @@ fn resume_active<H: LuaHostSpi>(
       co.status = ThreadStatus::Dead;
       return Ok(vec![
         Value::Bool(false),
-        Value::Str(Rc::from("coroutine has no entry function")),
+        Value::Str(Rc::from("coroutine has no entry function".as_bytes())),
       ]);
     };
     co.status = ThreadStatus::Running;
@@ -172,7 +172,7 @@ fn resume_active<H: LuaHostSpi>(
         co.status = ThreadStatus::Dead;
         return Ok(vec![
           Value::Bool(false),
-          Value::Str(Rc::from("coroutine entry is not callable")),
+          Value::Str(Rc::from("coroutine entry is not callable".as_bytes())),
         ]);
       }
     }
@@ -192,11 +192,13 @@ fn resume_active<H: LuaHostSpi>(
       out.extend(take(&mut co.yield_li));
       Ok(out)
     }
-    Ok(ExecState::Running) => {
+    Ok(ExecState::Running | ExecState::HostCall) => {
       co.status = ThreadStatus::Dead;
       Ok(vec![
         Value::Bool(false),
-        Value::Str(Rc::from("coroutine execution stalled")),
+        Value::Str(Rc::from(
+          "coroutine cannot suspend on an async host call".as_bytes(),
+        )),
       ])
     }
     Err(err) => {
