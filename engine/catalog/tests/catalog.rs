@@ -9,8 +9,8 @@ use anydb_base::{
 use anydb_catalog::{
   BoundedLru, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
   Error, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, GeneratedKind, IndexMeta, IndexState,
-  MetaStream, ObjHeader, ReplicaIdentity, TableKey, TableMeta, TenantMeta, db_key, is_meta_key,
-  is_user_oid, obj_key, oid_key, parse_obj_key, tenant_key,
+  MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, TenantMeta, db_key,
+  is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, tenant_key,
 };
 use anydb_kv::{CdcEvent, CdcOp, MockCluster, MockTiKvClient, unsafe_destroy_range};
 use anydb_tuple::{encode_i64, encode_scope_datum, scope_range};
@@ -40,8 +40,10 @@ fn table_meta(
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: table,
+    identity_col: Some(ColId::new(1)),
     column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -340,7 +342,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
       .is_some()
   );
 
-  let msg = CatalogInvalidation {
+  let msg = CatalogInvalidation::Table {
     tenant_id: 1,
     db_id: 2,
     schema_id: 3,
@@ -391,7 +393,7 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
   let msg = MetaStream::invalidation(&event).ok_or("event was not projected")?;
   assert_eq!(
     msg,
-    CatalogInvalidation {
+    CatalogInvalidation::Table {
       tenant_id: 7,
       db_id: 9,
       schema_id: 3,
@@ -500,7 +502,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         attgenerated: GeneratedKind::Stored,
         dropped: false,
         enum_type_oid: None,
-        state: IndexState::Public,
+        state: SchemaState::Public,
       },
     ];
     meta.constraint_li = vec![

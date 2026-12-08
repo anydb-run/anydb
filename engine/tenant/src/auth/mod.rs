@@ -28,11 +28,8 @@ use crate::{
   key::ConnLeaseScope,
   lease_store::LocalLeaseStore,
   lookup::{AuthLookup, DatabasePolicy, NoopLoader, TenantLoader, build_lookup},
-  model::{ConnLeaseSlice, TenantSnapshot},
-  quota::{
-    ConnPlan, check_cap, conn_plan, decrement, effective_cap, increment, lease_scope_slot,
-    lease_step,
-  },
+  model::{AclRecord, ConnLeaseSlice, TenantSnapshot},
+  quota::{ConnPlan, check_cap, conn_plan, effective_cap, lease_scope_slot, lease_step},
   tikv::{ConnLeaseStore, LeaseReq},
   worker_node_id,
 };
@@ -43,6 +40,12 @@ const RELOAD_RETRY: u32 = 3;
 pub const LEASE_TTL_MS: u64 = 30_000;
 /// Remaining lifetime below which a live slice is renewed.
 pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
+/// Default idle window during which a disconnected slice is kept.
+///
+/// Zero releases a slice immediately. A deployment that churns short
+/// connections can raise this to absorb the acquire/release/acquire sequence
+/// without a cross-node reservation round trip.
+pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 0;
 /// Raw node identifier of a single-node plane.
 const LOCAL_NODE_RAW: u64 = 1;
 
@@ -55,16 +58,31 @@ enum FlightKey {
   Name(LocalHipStr<'static>),
 }
 
+/// Per-scope quota state kept in the one lazily grown connection map.
+#[derive(Debug, Default)]
+struct ConnSlot {
+  /// Connections currently using this scope.
+  used: u32,
+  /// Resident durable slice, if one was granted.
+  slice: Option<ConnLeaseSlice>,
+  /// Layer cap recorded for a database scope known only at login time.
+  cap: u32,
+  /// Acquisitions currently pinning the scope.
+  pin: u32,
+  /// Time the last connection of this scope disconnected.
+  release_at: Option<Instant>,
+}
+
 /// Per-core tenant auth plane backed by a `<prefix>_sys` snapshot cache.
 ///
 /// The plane is shared by every handshake task of one core, so all mutable
 /// state sits behind `RefCell`/`Cell` and no borrow crosses an await point.
 pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   cache: TenantCache,
-  conn_used: RefCell<HashMap<ConnLeaseScope, u32>>,
-  node_quota: RefCell<HashMap<ConnLeaseScope, ConnLeaseSlice>>,
-  scope_cap: RefCell<HashMap<ConnLeaseScope, u32>>,
+  conn: RefCell<HashMap<ConnLeaseScope, ConnSlot>>,
   now_ms: Cell<u64>,
+  clock_base: Cell<Option<(Instant, u64)>>,
+  grace_ms: Cell<u64>,
   loader: L,
   store: S,
   node_id: NodeId,
@@ -72,7 +90,6 @@ pub struct TenantPlane<L = NoopLoader, S = LocalLeaseStore> {
   require_lease: bool,
   flight: SingleFlight<FlightKey>,
   lease_flight: SingleFlight<ConnLeaseScope>,
-  scope_pin: RefCell<HashMap<ConnLeaseScope, u32>>,
 }
 
 impl TenantPlane<NoopLoader, LocalLeaseStore> {
@@ -143,10 +160,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   ) -> Result<Self> {
     Ok(Self {
       cache: TenantCache::new(cap)?,
-      conn_used: RefCell::new(HashMap::with_capacity(cap)),
-      node_quota: RefCell::new(HashMap::with_capacity(cap)),
-      scope_cap: RefCell::new(HashMap::with_capacity(cap)),
+      conn: RefCell::new(HashMap::new()),
       now_ms: Cell::new(0),
+      clock_base: Cell::new(None),
+      grace_ms: Cell::new(DEFAULT_DISCONNECT_GRACE_MS),
       loader,
       store,
       node_id,
@@ -154,7 +171,6 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       require_lease,
       flight: SingleFlight::new(),
       lease_flight: SingleFlight::new(),
-      scope_pin: RefCell::new(HashMap::with_capacity(cap)),
     })
   }
 
@@ -169,6 +185,32 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   #[inline]
   pub fn set_now_ms(&self, now_ms: u64) {
     self.now_ms.set(now_ms);
+    self.clock_base.set(Some((Instant::now(), now_ms)));
+  }
+
+  /// Sets the idle window that keeps a disconnected slice alive.
+  #[inline]
+  pub fn set_disconnect_grace_ms(&self, grace_ms: u64) {
+    self.grace_ms.set(grace_ms);
+  }
+
+  /// Current idle window that keeps a disconnected slice alive.
+  #[inline]
+  pub fn disconnect_grace_ms(&self) -> u64 {
+    self.grace_ms.get()
+  }
+
+  /// Current local monotonic millisecond.
+  ///
+  /// The value is seeded from the last PD TSO observation and only advances
+  /// with the local monotonic clock, so a login never pays a TSO round trip
+  /// merely to read the current second.
+  #[inline]
+  pub fn local_now_ms(&self) -> u64 {
+    match self.clock_base.get() {
+      Some((at, base)) => base.saturating_add(at.elapsed().as_millis() as u64),
+      None => self.now_ms.get(),
+    }
   }
 
   /// Installs one tenant snapshot loaded from `<prefix>_sys`.
@@ -204,6 +246,20 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     self.cache.resident_cnt()
   }
 
+  /// Returns the cached ACL records of one engine-local role.
+  ///
+  /// The records are cloned from the resident snapshot; an engine therefore
+  /// reads the same ACL truth the login path authenticated against and never
+  /// keeps a sidecar `Vec` that a peer's CDC change cannot invalidate.
+  pub fn acl_li(&self, tenant_id: TenantId, engine: EngineKind, role_id: RoleId) -> Vec<AclRecord> {
+    self
+      .cache
+      .snapshot(tenant_id)
+      .map_or_else(Vec::new, |entry| {
+        entry.acl_li(engine, role_id).cloned().collect()
+      })
+  }
+
   /// Trims the unified cache to half its capacity.
   #[inline]
   pub fn reclaim(&self) {
@@ -222,18 +278,18 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// can re-fence it after expiry even for a database layer whose cap is only
   /// known at login time.
   pub fn install_conn_slice(&self, slice: ConnLeaseSlice) {
-    self
-      .scope_cap
-      .borrow_mut()
-      .entry(slice.scope)
-      .or_insert(slice.granted);
-    self.node_quota.borrow_mut().insert(slice.scope, slice);
+    let mut conn = self.conn.borrow_mut();
+    let slot = conn.entry(slice.scope).or_default();
+    if slot.cap == 0 {
+      slot.cap = slice.granted;
+    }
+    slot.slice = Some(slice);
   }
 
   /// Resident durable quota slice of one scope.
   #[inline]
   pub fn lease_slice(&self, scope: ConnLeaseScope) -> Option<ConnLeaseSlice> {
-    self.node_quota.borrow().get(&scope).copied()
+    self.conn.borrow().get(&scope).and_then(|slot| slot.slice)
   }
 
   /// Resolves one login against the local snapshot cache.
@@ -293,12 +349,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       lease.db_id(),
       lease.role_id(),
     );
-    let mut used = self.conn_used.borrow_mut();
-    if scope_slot.iter().any(|scope| !used.contains_key(scope)) {
+    let mut conn = self.conn.borrow_mut();
+    if scope_slot
+      .iter()
+      .any(|scope| conn.get(scope).is_none_or(|slot| slot.used == 0))
+    {
       return Err(Error::LeaseUnderflow);
     }
     for scope in scope_slot {
-      decrement(&mut used, scope);
+      if let Some(slot) = conn.get_mut(&scope) {
+        slot.used = slot.used.saturating_sub(1);
+      }
     }
     Ok(())
   }
@@ -306,11 +367,16 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   /// Validates every finite layer before mutating any counter.
   fn acquire_with_plan(&self, plan: &ConnPlan) -> Result<ConnLease> {
     let now_ms = self.now_ms.get();
-    let quota = self.node_quota.borrow();
-    let mut used = self.conn_used.borrow_mut();
+    let mut conn = self.conn.borrow_mut();
     for (scope, cap) in plan.scope_slot.iter().zip(plan.cap_slot) {
-      let effective = effective_cap(cap, quota.get(scope), now_ms, self.require_lease);
-      let current = used.get(scope).copied().unwrap_or(0);
+      let slot = conn.get(scope);
+      let effective = effective_cap(
+        cap,
+        slot.and_then(|slot| slot.slice.as_ref()),
+        now_ms,
+        self.require_lease,
+      );
+      let current = slot.map_or(0, |slot| slot.used);
       check_cap(plan.tenant_id, effective, current)?;
       if current.checked_add(1).is_none() {
         return Err(Error::ConnLimitExceeded {
@@ -321,7 +387,8 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       }
     }
     for scope in plan.scope_slot {
-      increment(&mut used, scope, plan.tenant_id)?;
+      let slot = conn.entry(scope).or_default();
+      slot.used = slot.used.saturating_add(1);
     }
     Ok(ConnLease::new(
       plan.engine,
@@ -429,7 +496,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<ConnLease> {
-    let now_ms = self.refresh_now(budget, abort).await?;
+    let now_ms = self.monotonic_now(budget, abort).await?;
     let identity = &lookup.identity;
     let entry = self
       .cache
@@ -443,7 +510,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       identity.role_id,
       lookup.db_cap,
     )?;
-    let _pin = ScopePinGuard::acquire(&self.scope_pin, plan.scope_slot);
+    let _pin = ScopePinGuard::acquire(&self.conn, plan.scope_slot);
     self.ensure_slice(&plan, now_ms, budget, abort).await?;
     let entry = self
       .cache
@@ -464,18 +531,34 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
   async fn refresh_now(&self, budget: TimeoutBudget, abort: &AbortToken) -> Result<u64> {
     let now_ms = guarded(self.store.now_ms(), budget, abort).await?;
     self.now_ms.set(now_ms);
+    self.clock_base.set(Some((Instant::now(), now_ms)));
     Ok(now_ms)
+  }
+
+  /// Returns the local monotonic clock, seeding it once from PD.
+  ///
+  /// Only the first acquisition after construction pays the TSO read; every
+  /// later login path is a local cell read, and a slice is renewed or reserved
+  /// only when the monotonic deadline really crosses the renewal margin.
+  async fn monotonic_now(&self, budget: TimeoutBudget, abort: &AbortToken) -> Result<u64> {
+    if self.clock_base.get().is_some() {
+      return Ok(self.local_now_ms());
+    }
+    self.refresh_now(budget, abort).await
   }
 
   /// Whether a live resident slice already covers the used slots and stays far
   /// enough from expiry that no network round trip is needed.
   fn slice_covers(&self, scope: ConnLeaseScope, now_ms: u64) -> bool {
-    let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
-    let Some(slice) = self.node_quota.borrow().get(&scope).copied() else {
+    let conn = self.conn.borrow();
+    let Some(slot) = conn.get(&scope) else {
+      return false;
+    };
+    let Some(slice) = slot.slice else {
       return false;
     };
     slice.is_live(now_ms)
-      && slice.granted > used
+      && slice.granted > slot.used
       && slice.expires_at_ms.saturating_sub(now_ms) > LEASE_RENEW_MARGIN_MS
   }
 
@@ -533,7 +616,13 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         continue;
       }
       let scope = *scope;
-      self.scope_cap.borrow_mut().insert(scope, cap);
+      {
+        let mut conn = self.conn.borrow_mut();
+        let slot = conn.entry(scope).or_default();
+        slot.cap = cap;
+        // A reconnecting client cancels any pending disconnect release.
+        slot.release_at = None;
+      }
       // The local fast path never touches the flight: the resident slice
       // already covers the used slots and stays live well past the margin.
       if self.slice_covers(scope, now_ms) {
@@ -545,8 +634,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
       if self.slice_covers(scope, now_ms) {
         continue;
       }
-      let used = self.conn_used.borrow().get(&scope).copied().unwrap_or(0);
-      let current = self.node_quota.borrow().get(&scope).copied();
+      let (used, current) = {
+        let conn = self.conn.borrow();
+        let slot = conn.get(&scope);
+        (
+          slot.map_or(0, |slot| slot.used),
+          slot.and_then(|slot| slot.slice),
+        )
+      };
       if let Some(slice) = current
         && slice.is_live(now_ms)
         && slice.granted > used
@@ -559,7 +654,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
         .await
         {
           Ok(renewed) => {
-            self.node_quota.borrow_mut().insert(scope, renewed);
+            self.conn.borrow_mut().entry(scope).or_default().slice = Some(renewed);
             continue;
           }
           Err(Error::LeaseLost) => {}
@@ -582,9 +677,75 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
           used,
         });
       };
-      self.node_quota.borrow_mut().insert(scope, slice);
+      self.conn.borrow_mut().entry(scope).or_default().slice = Some(slice);
     }
     Ok(())
+  }
+
+  /// Defers one idle slice release until the disconnect grace elapses.
+  ///
+  /// Returns `true` when the release was deferred and the caller must keep the
+  /// slice, or `false` when the slice must be deleted immediately.
+  fn defer_release(&self, scope: ConnLeaseScope) -> bool {
+    let grace = self.grace_ms.get();
+    if grace == 0 {
+      return false;
+    }
+    self.conn.borrow_mut().entry(scope).or_default().release_at = Some(Instant::now());
+    true
+  }
+
+  /// Deletes every idle slice whose disconnect grace already elapsed.
+  ///
+  /// The infra core calls this periodically. A scope that a new connection
+  /// re-entered cancels its pending release during acquisition, so the sweep only
+  /// sees genuinely idle slices.
+  pub async fn flush_disconnect_grace(
+    &self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<usize> {
+    let grace = self.grace_ms.get();
+    if grace == 0 {
+      return Ok(0);
+    }
+    let now = Instant::now();
+    let expired_li: Vec<ConnLeaseScope> = {
+      let conn = self.conn.borrow();
+      conn
+        .iter()
+        .filter(|(_, slot)| {
+          slot
+            .release_at
+            .is_some_and(|at| now.duration_since(at).as_millis() as u64 >= grace)
+        })
+        .map(|(scope, _)| *scope)
+        .collect()
+    };
+    let mut released = 0_usize;
+    for scope in expired_li {
+      let _lead = self.acquire_lease_flight(scope, budget, abort).await?;
+      let slice = {
+        let mut conn = self.conn.borrow_mut();
+        let Some(slot) = conn.get_mut(&scope) else {
+          continue;
+        };
+        slot.release_at = None;
+        if slot.used > 0 || slot.pin > 0 {
+          continue;
+        }
+        slot.cap = 0;
+        slot.slice.take()
+      };
+      let Some(slice) = slice else {
+        continue;
+      };
+      match guarded(self.store.release_slice(&slice, budget), budget, abort).await {
+        Ok(()) | Err(Error::LeaseLost) => released = released.saturating_add(1),
+        Err(error) => return Err(error),
+      }
+    }
+    Ok(released)
   }
 }
 
@@ -592,41 +753,33 @@ impl<L: TenantLoader, S: ConnLeaseStore> TenantPlane<L, S> {
 /// concurrent release cannot delete an earlier layer's slice before every layer
 /// finishes reserving and increments `conn_used`.
 struct ScopePinGuard<'a> {
-  scope_pin: &'a RefCell<HashMap<ConnLeaseScope, u32>>,
+  conn: &'a RefCell<HashMap<ConnLeaseScope, ConnSlot>>,
   scope_slot: [ConnLeaseScope; 4],
 }
 
 impl<'a> ScopePinGuard<'a> {
   /// Increments the active acquisition count of every scope in `scope_slot`.
   fn acquire(
-    scope_pin: &'a RefCell<HashMap<ConnLeaseScope, u32>>,
+    conn: &'a RefCell<HashMap<ConnLeaseScope, ConnSlot>>,
     scope_slot: [ConnLeaseScope; 4],
   ) -> Self {
     {
-      let mut map = scope_pin.borrow_mut();
+      let mut map = conn.borrow_mut();
       for scope in scope_slot {
-        let next = map.get(&scope).copied().unwrap_or(0).saturating_add(1);
-        map.insert(scope, next);
+        let slot = map.entry(scope).or_default();
+        slot.pin = slot.pin.saturating_add(1);
       }
     }
-    Self {
-      scope_pin,
-      scope_slot,
-    }
+    Self { conn, scope_slot }
   }
 }
 
 impl Drop for ScopePinGuard<'_> {
   fn drop(&mut self) {
-    let mut map = self.scope_pin.borrow_mut();
+    let mut map = self.conn.borrow_mut();
     for scope in self.scope_slot {
-      match map.get(&scope).copied() {
-        Some(cnt) if cnt > 1 => {
-          map.insert(scope, cnt - 1);
-        }
-        Some(_) | None => {
-          map.remove(&scope);
-        }
+      if let Some(slot) = map.get_mut(&scope) {
+        slot.pin = slot.pin.saturating_sub(1);
       }
     }
   }

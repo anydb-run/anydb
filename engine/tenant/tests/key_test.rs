@@ -3,13 +3,13 @@
 use anydb_base::{DatabaseId, EngineKind, KeyBound, KeyspaceLayout, NodeId, RoleId, TenantId, Tso};
 use anydb_catalog::{META_STREAM_END, is_meta_key};
 use anydb_tenant::{
-  ConnLeaseRow, ConnLeaseScope, SYS_CONN_LEASE, SYS_TENANT, SYS_TENANT_ACL, SYS_TENANT_ALLOC,
-  SYS_TENANT_BINDING, SYS_TENANT_ROLE, TENANT_TABLE_END, TenantInvalidationTarget, TenantStream,
-  acl_key, acl_prefix, conn_lease_fence_key, conn_lease_key, conn_lease_scope_prefix,
-  conn_lease_tenant_prefix, engine_alloc_key, engine_alloc_prefix, is_tenant_key,
-  parse_conn_lease_key, platform_binding_key, platform_binding_prefix, tenant_id_of, tenant_key,
-  tenant_name_key, tenant_prefix, tenant_role_key, tenant_role_name_key, tenant_role_prefix,
-  tenant_stream_range,
+  ConnLeaseRow, ConnLeaseScope, SYS_CONN_LEASE, SYS_TENANT, SYS_TENANT_ACL, SYS_TENANT_ACL_DOC,
+  SYS_TENANT_ALLOC, SYS_TENANT_BINDING, SYS_TENANT_ROLE, TENANT_TABLE_END,
+  TenantInvalidationTarget, TenantStream, acl_doc_key, acl_key, acl_prefix, conn_lease_fence_key,
+  conn_lease_key, conn_lease_scope_prefix, conn_lease_tenant_prefix, engine_alloc_key,
+  engine_alloc_prefix, is_tenant_key, parse_conn_lease_key, platform_binding_key,
+  platform_binding_prefix, tenant_id_of, tenant_key, tenant_name_key, tenant_prefix,
+  tenant_role_key, tenant_role_name_key, tenant_role_prefix, tenant_stream_range,
 };
 
 #[test]
@@ -71,7 +71,8 @@ fn tenant_prefix_stays_inside_the_reserved_table_range() {
   assert_eq!(SYS_TENANT_ROLE, 18);
   assert_eq!(SYS_TENANT_ACL, 19);
   assert_eq!(SYS_TENANT_BINDING, 20);
-  assert_eq!(TENANT_TABLE_END, 21);
+  assert_eq!(SYS_TENANT_ACL_DOC, 21);
+  assert_eq!(TENANT_TABLE_END, 22);
   assert_eq!(SYS_CONN_LEASE, 71);
   assert_eq!(META_STREAM_END, 66);
   for key in [tenant_prefix(), engine_alloc_prefix(TenantId::new(1))] {
@@ -89,6 +90,7 @@ fn tenant_key_stays_in_the_catalog_metadata_window() {
     tenant_role_key(tenant_id, EngineKind::Pg, RoleId::new(11)),
     acl_key(tenant_id, EngineKind::Pg, RoleId::new(11), "~x"),
     platform_binding_key(tenant_id, EngineKind::Pg, RoleId::new(11)),
+    acl_doc_key(tenant_id, EngineKind::Valkey, 2, "~b:*"),
   ] {
     assert!(is_meta_key(&key));
   }

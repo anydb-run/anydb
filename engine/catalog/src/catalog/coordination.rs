@@ -5,22 +5,18 @@ use anydb_base::NodeId;
 use super::*;
 
 impl<B: KvClient> Catalog<B> {
-  /// Compare-and-sets one raw lease value at `start_ts`.
+  /// Writes one raw value with the assertion implied by `observed`.
   ///
-  /// The read and the prewrite share one snapshot, so a competing writer makes
-  /// the commit conflict instead of silently overwriting a newer owner.
-  async fn cas_put_raw(
+  /// The caller already read `observed` at `start_ts`, so the commit performs
+  /// exactly one write and never repeats the snapshot read.
+  async fn cas_put_observed(
     &self,
     start_ts: u64,
     key: &[u8],
-    expected: Option<&[u8]>,
+    observed: Option<&[u8]>,
     next: &[u8],
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let observed = self.get_at(key, start_ts, budget).await?;
-    if observed.as_deref() != expected {
-      return Ok(false);
-    }
     let assertion = if observed.is_some() {
       Assertion::Exist
     } else {
@@ -34,16 +30,17 @@ impl<B: KvClient> Catalog<B> {
     }
   }
 
-  /// Deletes one raw lease value only when it still equals `expected`.
-  async fn cas_delete_raw(
+  /// Deletes one raw value only when the observed snapshot still equals
+  /// `expected`, using the write assertion to fence a concurrent update.
+  async fn cas_delete_observed(
     &self,
     start_ts: u64,
     key: &[u8],
+    observed: Option<&[u8]>,
     expected: &[u8],
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let observed = self.get_at(key, start_ts, budget).await?;
-    if observed.as_deref() != Some(expected) {
+    if observed != Some(expected) {
       return Ok(false);
     }
     let mutation_li = vec![MutationEntry::delete(key).with_assertion(Assertion::Exist)];
@@ -93,7 +90,7 @@ impl<B: KvClient> Catalog<B> {
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -132,7 +129,7 @@ impl<B: KvClient> Catalog<B> {
       ..current
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -164,7 +161,13 @@ impl<B: KvClient> Catalog<B> {
       return Ok(false);
     }
     self
-      .cas_delete_raw(start_ts, &key, &current.encode(), budget)
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
       .await
   }
 
@@ -221,7 +224,7 @@ impl<B: KvClient> Catalog<B> {
       oldest_active_start_ts,
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -264,7 +267,7 @@ impl<B: KvClient> Catalog<B> {
       ..current
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -295,7 +298,13 @@ impl<B: KvClient> Catalog<B> {
       return Ok(false);
     }
     self
-      .cas_delete_raw(start_ts, &key, &current.encode(), budget)
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
       .await
   }
 
@@ -340,7 +349,7 @@ impl<B: KvClient> Catalog<B> {
       job_id,
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -379,7 +388,7 @@ impl<B: KvClient> Catalog<B> {
       ..current
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -411,7 +420,13 @@ impl<B: KvClient> Catalog<B> {
       return Ok(false);
     }
     self
-      .cas_delete_raw(start_ts, &key, &current.encode(), budget)
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
       .await
   }
 
@@ -427,6 +442,23 @@ impl<B: KvClient> Catalog<B> {
       .get_raw(&advisory_lock_key(tenant_id, db_id, id), budget)
       .await?;
     raw.map(|raw| AdvisoryLock::decode(&raw)).transpose()
+  }
+
+  /// Lists every advisory lock of one database.
+  pub async fn list_advisory_lock_li(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<AdvisoryLock>> {
+    let begin = advisory_lock_prefix(tenant_id, db_id);
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut lock_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      lock_li.push(AdvisoryLock::decode(&raw)?);
+    }
+    Ok(lock_li)
   }
 
   /// Acquires or takes over one advisory lock lease.
@@ -462,7 +494,7 @@ impl<B: KvClient> Catalog<B> {
       lock_id: id.value,
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -507,7 +539,7 @@ impl<B: KvClient> Catalog<B> {
       ..current
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -544,7 +576,45 @@ impl<B: KvClient> Catalog<B> {
       return Ok(false);
     }
     self
-      .cas_delete_raw(start_ts, &key, &current.encode(), budget)
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
+      .await
+  }
+
+  /// Lists every advisory lock in the cluster.
+  pub async fn list_advisory_lock_all_li(
+    &self,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(u64, u64, AdvisoryLockId, AdvisoryLock)>> {
+    let begin = advisory_lock_table_prefix();
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut lock_li = Vec::with_capacity(pair_li.len());
+    for (key, raw) in pair_li {
+      let (tenant_id, db_id, id) = parse_advisory_lock_key(&key).ok_or(Error::CorruptKey)?;
+      lock_li.push((tenant_id, db_id, id, AdvisoryLock::decode(&raw)?));
+    }
+    Ok(lock_li)
+  }
+
+  /// Deletes one advisory lock regardless of its owner.
+  ///
+  /// This is the forced takeover used when the recorded holder's node lease has
+  /// already expired.
+  pub async fn delete_advisory_lock(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    id: AdvisoryLockId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .delete_raw_li(&[advisory_lock_key(tenant_id, db_id, id)], budget)
       .await
   }
 
@@ -591,7 +661,7 @@ impl<B: KvClient> Catalog<B> {
       slot_id,
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -632,7 +702,7 @@ impl<B: KvClient> Catalog<B> {
       ..current
     };
     if !self
-      .cas_put_raw(
+      .cas_put_observed(
         start_ts,
         &key,
         current_raw.as_deref(),
@@ -665,39 +735,60 @@ impl<B: KvClient> Catalog<B> {
       return Ok(false);
     }
     self
-      .cas_delete_raw(start_ts, &key, &current.encode(), budget)
+      .cas_delete_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &current.encode(),
+        budget,
+      )
       .await
   }
 
-  /// Publishes one cross-node cancel signal.
+  /// Writes one cross-node cancel signal into the owning node's prefix.
   pub async fn put_cancel_signal(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    target_node_id: u64,
     pid: u32,
     signal: &CancelSignal,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
       .put_raw(
-        &cancel_signal_key(tenant_id, db_id, pid),
+        &cancel_signal_key(target_node_id, pid),
         &signal.encode(),
         budget,
       )
       .await
   }
 
-  /// Loads one cross-node cancel signal.
+  /// Loads one cross-node cancel signal addressed to `target_node_id`.
   pub async fn get_cancel_signal(
     &self,
-    tenant_id: u64,
-    db_id: u64,
+    target_node_id: u64,
     pid: u32,
     budget: TimeoutBudget,
   ) -> Result<Option<CancelSignal>> {
     let raw = self
-      .get_raw(&cancel_signal_key(tenant_id, db_id, pid), budget)
+      .get_raw(&cancel_signal_key(target_node_id, pid), budget)
       .await?;
     raw.map(|raw| CancelSignal::decode(&raw)).transpose()
+  }
+
+  /// Lists every cancel signal of one owning node as `(pid, signal)`.
+  pub async fn list_cancel_signal_li(
+    &self,
+    target_node_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(u32, CancelSignal)>> {
+    let begin = cancel_signal_prefix(target_node_id);
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut signal_li = Vec::with_capacity(pair_li.len());
+    for (key, raw) in pair_li {
+      let (_, pid) = parse_cancel_signal_key(&key).ok_or(Error::CorruptKey)?;
+      signal_li.push((pid, CancelSignal::decode(&raw)?));
+    }
+    Ok(signal_li)
   }
 }

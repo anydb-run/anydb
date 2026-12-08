@@ -682,6 +682,9 @@ fn multi_layer_release_spares_a_reserved_first_scope() -> TestResult {
       engine: EngineKind::Pg,
     };
     gate.now_ms.set(LEASE_TTL_MS + 1);
+    // The login path reads the local monotonic clock; seed it with the expired
+    // instant the durable store also observes so the slices are re-fenced.
+    plane.set_now_ms(LEASE_TTL_MS + 1);
     gate.pause_on(PausePhase::Reserve, engine_scope);
 
     let (acquired, released) = hio::join(

@@ -5,6 +5,9 @@
 //! defaults for Row v2 backfill, expression bytes and online index state.
 
 mod database;
+mod ext;
+mod foreign;
+mod index;
 mod key;
 mod object;
 mod partition;
@@ -14,14 +17,15 @@ mod table;
 pub(crate) mod util;
 
 pub use database::{DatabaseMeta, TenantMeta};
+pub use ext::{EnumOidExt, MariaDbTableExt, OracleTableExt, PgTableExt, TableExt, TableExtList};
+pub use foreign::{FkAction, FkMatch, ForeignKeyMeta};
+pub use index::{IndexKeyAttr, IndexKind, IndexMeta, IndexState};
 pub use key::TableKey;
 pub use object::{MetaKind, MetaObject, MetaObjectKey};
 pub use partition::PartitionMeta;
 pub use role::{RoleMemberMeta, RoleMeta};
 pub use schema::{SCHEMA_VER_LEN, SchemaDiff, SchemaDiffKind, SchemaVer};
 pub use table::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumOidExt, EnumTypeMeta,
-  GeneratedKind, IndexConfig, IndexKeyAttr, IndexKind, IndexMeta, IndexState, MariaDbTableExt,
-  OBJ_HEADER_LEN, ObjHeader, OracleTableExt, PgTableExt, ReplicaIdentity, TableExt, TableExtList,
-  TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
+  OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, SchemaState, TableMeta,
 };

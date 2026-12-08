@@ -21,13 +21,15 @@ use crate::{
   error::{Error, Result},
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_VIEW,
-    advisory_lock_key, cancel_signal_key, db_key, db_tenant_prefix, ddl_shard_lease_key,
-    gc_lease_key, is_user_oid, meta_object_db_prefix, meta_object_key, meta_object_schema_prefix,
-    node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
-    parse_meta_object_key, parse_role_member_key, parse_schema_key, repl_slot_prefix,
-    repl_snapshot_prefix, role_key, role_member_key, role_member_tenant_prefix, role_name_key,
-    role_row_prefix, schema_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
-    schema_ver_key, sub_lease_key, tenant_key, tenant_prefix,
+    advisory_lock_key, advisory_lock_prefix, advisory_lock_table_prefix, cancel_signal_key,
+    cancel_signal_prefix, db_key, db_tenant_prefix, ddl_shard_lease_key, gc_lease_key, is_user_oid,
+    meta_object_db_prefix, meta_object_key, meta_object_schema_prefix, node_lease_key,
+    node_lease_prefix, obj_db_prefix, obj_key, obj_schema_prefix, oid_db_prefix, oid_key,
+    oid_value, parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key,
+    parse_role_member_key, parse_schema_key, repl_slot_prefix, repl_snapshot_prefix, role_key,
+    role_member_key, role_member_tenant_prefix, role_name_key, role_row_prefix, schema_db_prefix,
+    schema_diff_key, schema_diff_prefix, schema_key, schema_ver_key, sub_lease_key, tenant_key,
+    tenant_prefix,
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
@@ -226,6 +228,60 @@ impl<B: KvClient> Catalog<B> {
   #[inline]
   pub fn invalidate(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
     self.cache.apply_invalidation(msg)
+  }
+
+  /// Requires the owning database of one table at `start_ts`.
+  ///
+  /// The read validates the parent without taking a write lock on its row, so a
+  /// concurrent database drop is detected by the transaction instead of being
+  /// serialized behind every object creation in the database.
+  async fn require_database(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if self
+      .get_at(&db_key(tenant_id.get(), db_id.get()), start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::DatabaseNotFound { tenant_id, db_id });
+    }
+    Ok(())
+  }
+
+  /// Requires the parent schema of one object at `start_ts`.
+  ///
+  /// The success path reads only the schema row, so object creation never
+  /// serializes on the database row. Only a missing schema pays the extra
+  /// database read needed to distinguish a missing database from a missing
+  /// schema.
+  async fn require_parent_schema(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let schema_row = schema_key(tenant_id.get(), db_id.get(), schema_id.get());
+    if self.get_at(&schema_row, start_ts, budget).await?.is_some() {
+      return Ok(());
+    }
+    if self
+      .get_at(&db_key(tenant_id.get(), db_id.get()), start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::DatabaseNotFound { tenant_id, db_id });
+    }
+    Err(Error::SchemaNotFound {
+      tenant_id,
+      db_id,
+      schema_id,
+    })
   }
 }
 

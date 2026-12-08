@@ -74,7 +74,7 @@ fn coordination_table_stay_outside_the_metadata_stream() -> TestResult {
     anydb_catalog::ddl_shard_lease_key(1),
     advisory_lock_key(1, 2, AdvisoryLockId::new(AdvisoryKind::Big, 3)),
     anydb_catalog::sub_lease_key(1, 2, 3),
-    anydb_catalog::cancel_signal_key(1, 2, 3),
+    anydb_catalog::cancel_signal_key(1, 3),
   ] {
     assert!(!is_meta_key(&key));
     assert!(is_system_key(&key));

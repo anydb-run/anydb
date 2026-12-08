@@ -17,13 +17,19 @@ use std::{
 
 use anydb_base::{DatabaseId, KeyRange, TableId, TenantId};
 use anydb_kv::CdcEvent;
+use hipstr::LocalHipStr;
 use ihash::HashMap;
 
 use crate::{
   error::Result,
-  key::{SYS_META_OBJ, is_meta_table, meta_stream_range, parse_obj_key, table_id_of},
+  key::{
+    META_OBJECT_TABLE_END, SYS_META_DB, SYS_META_OBJ, SYS_META_OID, SYS_META_SCHEMA, SYS_META_VIEW,
+    SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, is_meta_table, meta_stream_range, parse_db_key,
+    parse_meta_object_key, parse_obj_key, parse_oid_db_key, parse_schema_key, parse_schema_ver_key,
+    table_id_of,
+  },
   lru::BoundedLru,
-  model::{ObjHeader, TableExtList, TableKey, TableMeta},
+  model::{ObjHeader, SchemaDiff, TableExtList, TableKey, TableMeta},
 };
 
 /// One cached table descriptor and its dialect extensions.
@@ -48,39 +54,73 @@ impl CachedTable {
 
 /// Cross-core invalidation payload.
 ///
-/// Every field is a plain integer, so one message is a `Copy` POD that crosses
-/// `hio` mesh channels without any allocator or atomic involvement. A zero
-/// `table_id` means the whole cache must be cleared.
+/// Every variant carries only plain integers, so one message is a `Copy` POD
+/// that crosses `hio` mesh channels without any allocator or atomic
+/// involvement. A database or schema change never degenerates into a
+/// cluster-wide `table_id = 0` wipe of unrelated entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CatalogInvalidation {
-  /// Tenant identifier.
-  pub tenant_id: u64,
-  /// Database identifier.
-  pub db_id: u64,
-  /// Schema identifier.
-  pub schema_id: u64,
-  /// Table identifier; zero invalidates everything.
-  pub table_id: u64,
-  /// Catalog epoch carried by the committed event.
-  pub new_epoch: u64,
+pub enum CatalogInvalidation {
+  /// Every cached descriptor is stale.
+  All {
+    /// Catalog epoch carried by the committed event.
+    new_epoch: u64,
+  },
+  /// One table descriptor changed.
+  Table {
+    /// Tenant identifier.
+    tenant_id: u64,
+    /// Database identifier.
+    db_id: u64,
+    /// Schema identifier.
+    schema_id: u64,
+    /// Table identifier.
+    table_id: u64,
+    /// Catalog epoch carried by the committed event.
+    new_epoch: u64,
+  },
+  /// One schema and every object below it changed.
+  Schema {
+    /// Tenant identifier.
+    tenant_id: u64,
+    /// Database identifier.
+    db_id: u64,
+    /// Schema identifier.
+    schema_id: u64,
+  },
+  /// One database and every object below it changed.
+  Database {
+    /// Tenant identifier.
+    tenant_id: u64,
+    /// Database identifier.
+    db_id: u64,
+  },
 }
 
 impl CatalogInvalidation {
-  /// Object identity this message invalidates.
+  /// Object identity this message invalidates, if it targets one table.
   #[inline]
-  pub fn table_key(self) -> TableKey {
-    TableKey {
-      tenant_id: self.tenant_id,
-      db_id: self.db_id,
-      schema_id: self.schema_id,
-      table_id: self.table_id,
+  pub fn table_key(self) -> Option<TableKey> {
+    match self {
+      Self::Table {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id,
+        ..
+      } => Some(TableKey {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id,
+      }),
+      Self::All { .. } | Self::Schema { .. } | Self::Database { .. } => None,
     }
   }
 
   /// Builds a message from one changed table.
   #[inline]
   pub fn from_table(key: TableKey, new_epoch: u64) -> Self {
-    Self {
+    Self::Table {
       tenant_id: key.tenant_id,
       db_id: key.db_id,
       schema_id: key.schema_id,
@@ -89,12 +129,34 @@ impl CatalogInvalidation {
     }
   }
 
+  /// Builds a message for one schema.
+  #[inline]
+  pub fn schema(tenant_id: u64, db_id: u64, schema_id: u64) -> Self {
+    Self::Schema {
+      tenant_id,
+      db_id,
+      schema_id,
+    }
+  }
+
+  /// Builds a message for one database.
+  #[inline]
+  pub fn database(tenant_id: u64, db_id: u64) -> Self {
+    Self::Database { tenant_id, db_id }
+  }
+
   /// Whether this message clears the whole cache.
   #[inline]
   pub fn is_clear_all(self) -> bool {
-    self.table_id == 0
+    matches!(self, Self::All { .. })
   }
 }
+
+/// Key of one lazy table-name hint.
+type NameKey = (u64, u64, u64, LocalHipStr<'static>);
+
+/// Bounded name hint map, including negative entries.
+type NameSlot = HashMap<NameKey, Option<TableId>>;
 
 /// Per-core L1 metadata cache.
 pub struct CatalogCache {
@@ -102,6 +164,8 @@ pub struct CatalogCache {
   epoch_tick: Cell<u64>,
   global_floor: Cell<u64>,
   min_epoch: RefCell<HashMap<TableKey, u64>>,
+  name_slot: RefCell<NameSlot>,
+  name_cap: usize,
 }
 
 impl CatalogCache {
@@ -112,6 +176,8 @@ impl CatalogCache {
       epoch_tick: Cell::new(0),
       global_floor: Cell::new(0),
       min_epoch: RefCell::new(HashMap::default()),
+      name_slot: RefCell::new(HashMap::default()),
+      name_cap: cap.saturating_mul(4).max(64),
     })
   }
 
@@ -143,6 +209,65 @@ impl CatalogCache {
   #[inline]
   pub fn get_cached(&self, key: TableKey) -> Option<Rc<CachedTable>> {
     self.entry.get(&key)
+  }
+
+  /// Reads one `(tenant, db, schema, name)` hint.
+  ///
+  /// `None` means the name was never resolved, `Some(None)` is a negative
+  /// cache hit and `Some(Some(id))` is a resolved table identifier.
+  pub fn name_lookup(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    schema_id: u64,
+    name: &str,
+  ) -> Option<Option<TableId>> {
+    self
+      .name_slot
+      .borrow()
+      .get(&(tenant_id, db_id, schema_id, LocalHipStr::from(name)))
+      .copied()
+  }
+
+  /// Remembers one resolved table name.
+  pub fn name_remember(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    schema_id: u64,
+    name: &str,
+    table_id: TableId,
+  ) {
+    self.insert_name(tenant_id, db_id, schema_id, name, Some(table_id));
+  }
+
+  /// Remembers that one table name does not exist.
+  pub fn name_remember_absent(&self, tenant_id: u64, db_id: u64, schema_id: u64, name: &str) {
+    self.insert_name(tenant_id, db_id, schema_id, name, None);
+  }
+
+  /// Bounded lazy insert of one name hint.
+  fn insert_name(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    schema_id: u64,
+    name: &str,
+    table_id: Option<TableId>,
+  ) {
+    let mut slot = self.name_slot.borrow_mut();
+    if slot.len() >= self.name_cap {
+      slot.clear();
+    }
+    slot.insert(
+      (tenant_id, db_id, schema_id, LocalHipStr::from(name)),
+      table_id,
+    );
+  }
+
+  /// Drops every name hint; invalidations are rare and the map is bounded.
+  fn clear_name(&self) {
+    self.name_slot.borrow_mut().clear();
   }
 
   /// Returns the current invalidation watermark observed for `key`.
@@ -225,6 +350,7 @@ impl CatalogCache {
     // Advance even on a miss so an in-flight cache load that observed the old
     // watermark cannot write stale metadata back after the removal.
     self.advance_key(key);
+    self.clear_name();
     removed
   }
 
@@ -255,14 +381,54 @@ impl CatalogCache {
   /// The local monotonic tick is never mixed with the remote epoch, so a
   /// corrupted `u64::MAX` epoch cannot saturate the fence.
   pub fn apply_invalidation(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
-    if msg.is_clear_all() {
-      self.clear_at();
-      return None;
+    match msg {
+      CatalogInvalidation::All { .. } => {
+        self.clear_at();
+        None
+      }
+      CatalogInvalidation::Table {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id,
+        ..
+      } => {
+        let key = TableKey {
+          tenant_id,
+          db_id,
+          schema_id,
+          table_id,
+        };
+        let removed = self.entry.remove(&key);
+        self.advance_key_to(key);
+        self.clear_name();
+        removed
+      }
+      CatalogInvalidation::Schema {
+        tenant_id,
+        db_id,
+        schema_id,
+      } => {
+        self.remove_schema(tenant_id, db_id, schema_id);
+        None
+      }
+      CatalogInvalidation::Database { tenant_id, db_id } => {
+        self.remove_db(tenant_id, db_id);
+        None
+      }
     }
-    let key = msg.table_key();
-    let removed = self.entry.remove(&key);
-    self.advance_key_to(key);
-    removed
+  }
+
+  /// Drops every table of one schema and returns the evicted count.
+  pub fn remove_schema(&self, tenant_id: u64, db_id: u64, schema_id: u64) -> usize {
+    self.clear_name();
+    self.fence_all();
+    self
+      .entry
+      .remove_where(|key, _| {
+        key.tenant_id == tenant_id && key.db_id == db_id && key.schema_id == schema_id
+      })
+      .len()
   }
 
   /// Drops every table of one database and returns the evicted count.
@@ -271,19 +437,12 @@ impl CatalogCache {
   /// that read the database before the delete can never write the stale table
   /// back: its observed epoch is now below the new floor.
   pub fn remove_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    let tick = self.epoch_tick.get().saturating_add(1);
-    self.epoch_tick.set(tick);
-    self.global_floor.set(tick);
-    self.min_epoch.borrow_mut().clear();
-    let mut dropped = 0;
-    self.entry.remove_where(|key, _| {
-      let hit = key.tenant_id == tenant_id && key.db_id == db_id;
-      if hit {
-        dropped += 1;
-      }
-      hit
-    });
-    dropped
+    self.clear_name();
+    self.fence_all();
+    self
+      .entry
+      .remove_where(|key, _| key.tenant_id == tenant_id && key.db_id == db_id)
+      .len()
   }
 
   /// Drops every cached schema entry of one table and returns the evicted count.
@@ -297,21 +456,24 @@ impl CatalogCache {
     db_id: DatabaseId,
     table_id: TableId,
   ) -> usize {
+    self.clear_name();
+    self.fence_all();
+    self
+      .entry
+      .remove_where(|key, _| {
+        key.tenant_id == tenant_id.get()
+          && key.db_id == db_id.get()
+          && key.table_id == table_id.get()
+      })
+      .len()
+  }
+
+  /// Advances the global watermark and drops the tracking map.
+  fn fence_all(&self) {
     let tick = self.epoch_tick.get().saturating_add(1);
     self.epoch_tick.set(tick);
     self.global_floor.set(tick);
     self.min_epoch.borrow_mut().clear();
-    let mut dropped = 0;
-    self.entry.remove_where(|key, _| {
-      let hit = key.tenant_id == tenant_id.get()
-        && key.db_id == db_id.get()
-        && key.table_id == table_id.get();
-      if hit {
-        dropped += 1;
-      }
-      hit
-    });
-    dropped
   }
 
   /// Trims the cache to half its capacity.
@@ -326,10 +488,8 @@ impl CatalogCache {
 
   /// Drops every resident table and advances the local fence by one tick.
   fn clear_at(&self) {
-    let tick = self.epoch_tick.get().saturating_add(1);
-    self.epoch_tick.set(tick);
-    self.global_floor.set(tick);
-    self.min_epoch.borrow_mut().clear();
+    self.fence_all();
+    self.clear_name();
     self.entry.clear();
   }
 }
@@ -337,7 +497,7 @@ impl CatalogCache {
 /// CDC meta-stream helper.
 ///
 /// The infra core is the only subscriber and watches the reserved metadata
-/// window. Every committed object event is projected into one `Copy`
+/// window. Every committed object event is projected into one targeted `Copy`
 /// invalidation message that the mesh broadcasts to SQL worker cores.
 pub struct MetaStream;
 
@@ -349,43 +509,67 @@ impl MetaStream {
   }
 
   /// Projects one committed CDC event into an invalidation message.
-  ///
-  /// Events outside the system metadata window, or rows that are not an object
-  /// descriptor, are ignored without allocating.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
     Self::invalidation_of(&event.key, &event.value)
   }
 
-  /// Projects one committed key/value pair into an invalidation message.
+  /// Projects one committed key/value pair into a targeted invalidation.
   ///
   /// This is the allocation-free form shared by the CDC pipeline and the wire
   /// event projection, so neither caller has to rebuild a full `CdcEvent`.
+  /// Rows that do not address a cached table produce `None` instead of a
+  /// cluster-wide wipe.
   pub fn invalidation_of(key: &[u8], value: &[u8]) -> Option<CatalogInvalidation> {
     let table_id = table_id_of(key)?;
     if !is_meta_table(table_id) {
       return None;
     }
-    if table_id == SYS_META_OBJ {
-      // A delete carries no value; epoch zero still forces the entry out.
-      let new_epoch = ObjHeader::decode(value).map_or(0, |header| header.catalog_epoch);
-      let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(key)?;
-      return Some(CatalogInvalidation {
-        tenant_id,
-        db_id,
-        schema_id,
-        table_id: logical_table,
-        new_epoch,
-      });
+    match table_id {
+      SYS_META_OBJ => {
+        // A delete carries no value; epoch zero still forces the entry out.
+        let new_epoch = ObjHeader::decode(value).map_or(0, |header| header.catalog_epoch);
+        let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(key)?;
+        Some(CatalogInvalidation::Table {
+          tenant_id,
+          db_id,
+          schema_id,
+          table_id: logical_table,
+          new_epoch,
+        })
+      }
+      SYS_META_DB => {
+        let (tenant_id, db_id) = parse_db_key(key)?;
+        Some(CatalogInvalidation::database(tenant_id, db_id))
+      }
+      SYS_META_SCHEMA => {
+        let (tenant_id, db_id, schema_id) = parse_schema_key(key)?;
+        Some(CatalogInvalidation::schema(tenant_id, db_id, schema_id))
+      }
+      SYS_META_OID => {
+        let (tenant_id, db_id) = parse_oid_db_key(key)?;
+        Some(CatalogInvalidation::database(tenant_id, db_id))
+      }
+      SYS_SCHEMA_VER => {
+        let (tenant_id, db_id) = parse_schema_ver_key(key)?;
+        Some(CatalogInvalidation::database(tenant_id, db_id))
+      }
+      SYS_SCHEMA_DIFF => {
+        let diff = SchemaDiff::decode(value).ok()?;
+        Some(CatalogInvalidation::Table {
+          tenant_id: diff.tenant_id.get(),
+          db_id: diff.db_id.get(),
+          schema_id: diff.schema_id.get(),
+          table_id: diff.table_id.get(),
+          new_epoch: diff.version,
+        })
+      }
+      SYS_META_VIEW..META_OBJECT_TABLE_END => {
+        let (tenant_id, db_id, schema_id, _) = parse_meta_object_key(table_id, key)?;
+        Some(CatalogInvalidation::schema(tenant_id, db_id, schema_id))
+      }
+      // Tenant and role identity rows live in the tenant control plane and do
+      // not address the table cache.
+      _ => None,
     }
-    // Every other metadata row changes a namespace object the table cache does
-    // not address directly. Clearing at the event epoch is the only sound
-    // response; the next access repopulates the affected descriptors.
-    Some(CatalogInvalidation {
-      tenant_id: 0,
-      db_id: 0,
-      schema_id: 0,
-      table_id: 0,
-      new_epoch: 0,
-    })
   }
 }

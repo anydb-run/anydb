@@ -21,6 +21,7 @@ ihash = "0.2.5"
 ipnet = "2.12.3"
 jiff = "1.1.0"
 anydb_base.workspace = true
+anydb_cdc.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true

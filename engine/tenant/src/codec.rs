@@ -20,8 +20,8 @@ use crate::{
   error::{Error, Result},
   key::ConnLeaseScope,
   model::{
-    AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation, PlatformRoleBinding, TenantMeta,
-    TenantMetaRow, TenantRole,
+    AclDoc, AclDocKind, AclRecord, ConnLeaseSlice, EnabledEngineSet, EngineAllocation,
+    PlatformRoleBinding, TenantMeta, TenantMetaRow, TenantRole,
   },
 };
 
@@ -245,6 +245,83 @@ pub(crate) fn decode_acl(raw: &[u8]) -> Result<AclRecord> {
     pattern,
     flag,
     credential,
+  })
+}
+
+/// Encodes one generic ACL document with every dynamic ACL fact.
+pub(crate) fn encode_acl_doc(doc: &AclDoc) -> Result<Vec<u8>> {
+  let mut w = Writer::with_capacity(
+    64 + doc.verifier_li.len() * 32 + doc.selector_li.len() * 16 + doc.rule_raw.len(),
+  );
+  w.u8(FORMAT);
+  w.u64(doc.tenant_id.get());
+  w.u8(doc.engine as u8);
+  w.u8(doc.kind.as_u8());
+  write_text(&mut w, doc.name.as_str())?;
+  w.u64(doc.commit_ts.get());
+  w.u32(u32::try_from(doc.verifier_li.len()).map_err(|_| Error::CorruptValue)?);
+  for credential in &doc.verifier_li {
+    encode_credential(&mut w, credential)?;
+  }
+  w.u32(u32::try_from(doc.selector_li.len()).map_err(|_| Error::CorruptValue)?);
+  for selector in &doc.selector_li {
+    write_text(&mut w, selector.as_str())?;
+  }
+  w.u32(u32::try_from(doc.rbac_role_li.len()).map_err(|_| Error::CorruptValue)?);
+  for role in &doc.rbac_role_li {
+    write_text(&mut w, role.as_str())?;
+  }
+  write_raw(&mut w, doc.rule_raw.as_slice())?;
+  Ok(w.buf)
+}
+
+/// Decodes one generic ACL document.
+pub(crate) fn decode_acl_doc(raw: &[u8]) -> Result<AclDoc> {
+  let mut r = Reader::new(raw);
+  if read_u8(&mut r)? != FORMAT {
+    return Err(Error::CorruptValue);
+  }
+  let tenant_id = TenantId::new(read_u64(&mut r)?);
+  let engine = EngineKind::from_tag(read_u8(&mut r)?).ok_or(Error::CorruptValue)?;
+  let kind = AclDocKind::from_u8(read_u8(&mut r)?).ok_or(Error::CorruptValue)?;
+  let name = read_text(&mut r)?;
+  let commit_ts = Tso::new(read_u64(&mut r)?);
+  let verifier_cnt = usize::try_from(read_u32(&mut r)?).map_err(|_| Error::CorruptValue)?;
+  if verifier_cnt > r.remaining() {
+    return Err(Error::CorruptValue);
+  }
+  let mut verifier_li = Vec::with_capacity(verifier_cnt);
+  for _ in 0..verifier_cnt {
+    verifier_li.push(decode_credential(&mut r)?);
+  }
+  let selector_cnt = usize::try_from(read_u32(&mut r)?).map_err(|_| Error::CorruptValue)?;
+  if selector_cnt > r.remaining() / 4 {
+    return Err(Error::CorruptValue);
+  }
+  let mut selector_li = Vec::with_capacity(selector_cnt);
+  for _ in 0..selector_cnt {
+    selector_li.push(read_text(&mut r)?);
+  }
+  let role_cnt = usize::try_from(read_u32(&mut r)?).map_err(|_| Error::CorruptValue)?;
+  if role_cnt > r.remaining() / 4 {
+    return Err(Error::CorruptValue);
+  }
+  let mut rbac_role_li = Vec::with_capacity(role_cnt);
+  for _ in 0..role_cnt {
+    rbac_role_li.push(read_text(&mut r)?);
+  }
+  let rule_raw = read_raw(&mut r)?.to_vec();
+  expect_end(&r)?;
+  Ok(AclDoc {
+    tenant_id,
+    engine,
+    kind,
+    name,
+    verifier_li,
+    selector_li,
+    rbac_role_li,
+    rule_raw,
+    commit_ts,
   })
 }
 

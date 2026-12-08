@@ -188,6 +188,9 @@ impl TenantSnapshot {
           record_tenant(&mut tenant_id, row.tenant_id)?;
           snapshot.binding_li.push(row);
         }
+        // Generic ACL documents are loaded on demand and never part of the
+        // login snapshot, so a document row here is a corrupt snapshot.
+        TenantRowKind::AclDoc => return Err(Error::CorruptKey),
       }
     }
     let tenant_id = tenant_id.ok_or(Error::CorruptKey)?;

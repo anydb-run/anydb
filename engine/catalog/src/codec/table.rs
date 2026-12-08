@@ -1,15 +1,14 @@
-//! Table, column, index and dialect-extension codec.
+//! Table, column, index, foreign-key and dialect-extension codec.
 
 use super::*;
 
 /// Encodes one table descriptor with no dialect extension.
 pub(crate) fn encode_table_meta(meta: &TableMeta, catalog_epoch: u64) -> Result<Vec<u8>> {
-  let enum_ext = EnumOidExt::of(meta);
   encode_table_body(
     meta,
     catalog_epoch,
     &TableExtList::default(),
-    enum_ext.as_ref(),
+    EnumOidExt::of(meta),
   )
 }
 
@@ -19,8 +18,7 @@ pub(crate) fn encode_table_meta_with_ext(
   catalog_epoch: u64,
   ext_li: &TableExtList,
 ) -> Result<Vec<u8>> {
-  let enum_ext = EnumOidExt::of(meta);
-  encode_table_body(meta, catalog_epoch, ext_li, enum_ext.as_ref())
+  encode_table_body(meta, catalog_epoch, ext_li, EnumOidExt::of(meta))
 }
 
 /// Encodes the canonical fixed body plus the optional TLV trailer.
@@ -28,7 +26,7 @@ fn encode_table_body(
   meta: &TableMeta,
   catalog_epoch: u64,
   ext_li: &TableExtList,
-  enum_ext: Option<&EnumOidExt>,
+  enum_ext: Option<EnumOidExt>,
 ) -> Result<Vec<u8>> {
   let header = ObjHeader {
     table_version: meta.table_version,
@@ -55,6 +53,13 @@ fn encode_table_body(
   w.u8(u8::from(meta.unlogged));
   w.u8(meta.replica_identity as u8);
   w.i64(meta.relallfrozen);
+  match meta.identity_col {
+    Some(col_id) => {
+      w.u8(1);
+      w.u32(col_id.get());
+    }
+    None => w.u8(0),
+  }
   w.u32(u32::try_from(meta.column_li.len()).map_err(|_| Error::CorruptValue)?);
   for column in &meta.column_li {
     encode_column(&mut w, column)?;
@@ -62,6 +67,10 @@ fn encode_table_body(
   w.u32(u32::try_from(meta.constraint_li.len()).map_err(|_| Error::CorruptValue)?);
   for constraint in &meta.constraint_li {
     encode_constraint(&mut w, constraint)?;
+  }
+  w.u32(u32::try_from(meta.foreign_key_li.len()).map_err(|_| Error::CorruptValue)?);
+  for foreign in &meta.foreign_key_li {
+    encode_foreign_key(&mut w, foreign)?;
   }
   w.u32(u32::try_from(meta.index_li.len()).map_err(|_| Error::CorruptValue)?);
   for index in &meta.index_li {
@@ -82,7 +91,7 @@ fn encode_table_body(
 fn encode_table_ext_li(
   w: &mut wire::Writer,
   ext_li: &TableExtList,
-  enum_ext: Option<&EnumOidExt>,
+  enum_ext: Option<EnumOidExt>,
 ) -> Result<()> {
   for ext in &ext_li.ext_li {
     // The enum binding is always re-derived from the column descriptors, so a
@@ -92,7 +101,7 @@ fn encode_table_ext_li(
     }
   }
   if let Some(enum_ext) = enum_ext {
-    encode_enum_oid(w, enum_ext)?;
+    encode_one_ext(w, &TableExt::EnumOid(enum_ext))?;
   }
   Ok(())
 }
@@ -141,25 +150,10 @@ fn encode_one_ext(w: &mut wire::Writer, ext: &TableExt) -> Result<()> {
       for col_id in &part.key_col_li {
         w.u32(col_id.get());
       }
-      w.opt_raw(Some(part.tree_raw.as_slice()))?;
+      w.u8(1);
+      w.raw(part.tree_raw.as_slice())?;
       w.u64(part.schema_epoch);
     }
-  }
-  let len = u32::try_from(w.buf.len() - start).map_err(|_| Error::CorruptValue)?;
-  w.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
-  Ok(())
-}
-
-/// Appends the derived enum binding record.
-fn encode_enum_oid(w: &mut wire::Writer, enum_ext: &EnumOidExt) -> Result<()> {
-  w.u16(TAG_ENUM_OID_EXT);
-  let len_pos = w.buf.len();
-  w.u32(0);
-  let start = w.buf.len();
-  w.u32(u32::try_from(enum_ext.entry_li.len()).map_err(|_| Error::CorruptValue)?);
-  for (col_id, oid) in &enum_ext.entry_li {
-    w.u32(col_id.get());
-    w.u32(*oid);
   }
   let len = u32::try_from(w.buf.len() - start).map_err(|_| Error::CorruptValue)?;
   w.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
@@ -210,7 +204,12 @@ fn decode_table_ext_li(r: &mut wire::Reader<'_>) -> Result<TableExtList> {
         for _ in 0..key_n {
           key_col_li.push(ColId::new(payload.u32()?));
         }
-        let tree_raw = payload.opt_raw()?.unwrap_or_default();
+        let has_tree = read_bool(&mut payload)?;
+        let tree_raw = if has_tree {
+          payload.raw()?.to_vec()
+        } else {
+          Vec::new()
+        };
         let schema_epoch = payload.u64()?;
         TableExt::Partition(PartitionMeta {
           strategy,
@@ -268,11 +267,9 @@ pub(crate) fn decode_table_meta_ext(raw: &[u8]) -> Result<(TableMeta, TableExtLi
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut r = wire::Reader::new(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?);
-  let format = r.u8()?;
-  if format != FORMAT && format != FORMAT_LEGACY {
+  if r.u8()? != FORMAT {
     return Err(Error::CorruptValue);
   }
-  let legacy = format == FORMAT_LEGACY;
   let tenant_id = TenantId::new(r.u64()?);
   let db_id = DatabaseId::new(r.u64()?);
   let schema_id = SchemaId::new(r.u64()?);
@@ -289,20 +286,30 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
   let unlogged = read_bool(&mut r)?;
   let replica_identity = ReplicaIdentity::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let relallfrozen = r.i64()?;
+  let identity_col = match r.u8()? {
+    0 => None,
+    1 => Some(ColId::new(r.u32()?)),
+    _ => return Err(Error::CorruptValue),
+  };
   let column_n = bounded_len(r.u32()?, r.remaining(), COLUMN_MIN_WIRE)?;
   let mut column_li = Vec::with_capacity(column_n);
   for _ in 0..column_n {
-    column_li.push(decode_column(&mut r, legacy)?);
+    column_li.push(decode_column(&mut r)?);
   }
   let constraint_n = bounded_len(r.u32()?, r.remaining(), CONSTRAINT_MIN_WIRE)?;
   let mut constraint_li = Vec::with_capacity(constraint_n);
   for _ in 0..constraint_n {
     constraint_li.push(decode_constraint(&mut r)?);
   }
+  let foreign_n = bounded_len(r.u32()?, r.remaining(), FOREIGN_KEY_MIN_WIRE)?;
+  let mut foreign_key_li = Vec::with_capacity(foreign_n);
+  for _ in 0..foreign_n {
+    foreign_key_li.push(decode_foreign_key(&mut r)?);
+  }
   let index_n = bounded_len(r.u32()?, r.remaining(), INDEX_MIN_WIRE)?;
   let mut index_li = Vec::with_capacity(index_n);
   for _ in 0..index_n {
-    index_li.push(decode_index(&mut r, legacy)?);
+    index_li.push(decode_index(&mut r)?);
   }
   if r.remaining() < TIER_TRAILER_LEN {
     return Err(Error::CorruptValue);
@@ -333,8 +340,10 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(TableMeta, TableExtList)> {
     replica_identity,
     relallfrozen,
     table_version: header.table_version,
+    identity_col,
     column_li,
     constraint_li,
+    foreign_key_li,
     index_li,
     tier_policy,
     rls,
@@ -370,7 +379,7 @@ fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
   Ok(())
 }
 
-fn decode_column(r: &mut wire::Reader<'_>, legacy: bool) -> Result<ColumnMeta> {
+fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
   let pg_type = SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?;
@@ -388,11 +397,7 @@ fn decode_column(r: &mut wire::Reader<'_>, legacy: bool) -> Result<ColumnMeta> {
   };
   let attgenerated = GeneratedKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let dropped = read_bool(r)?;
-  let state = if legacy {
-    IndexState::Public
-  } else {
-    IndexState::from_u8(r.u8()?)?
-  };
+  let state = SchemaState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   Ok(ColumnMeta {
     col_id,
     name,
@@ -444,6 +449,62 @@ fn decode_constraint(r: &mut wire::Reader<'_>) -> Result<ConstraintMeta> {
   })
 }
 
+fn encode_foreign_key(w: &mut wire::Writer, foreign: &ForeignKeyMeta) -> Result<()> {
+  w.text(foreign.name.as_str())?;
+  w.u32(foreign.pg_oid);
+  w.u64(foreign.ref_schema_id.get());
+  w.u64(foreign.ref_table_id.get());
+  w.u32(u32::try_from(foreign.col_li.len()).map_err(|_| Error::CorruptValue)?);
+  for column in &foreign.col_li {
+    w.u32(column.get());
+  }
+  w.u32(u32::try_from(foreign.ref_col_li.len()).map_err(|_| Error::CorruptValue)?);
+  for column in &foreign.ref_col_li {
+    w.u32(column.get());
+  }
+  w.u8(foreign.on_delete as u8);
+  w.u8(foreign.on_update as u8);
+  w.u8(foreign.match_type as u8);
+  w.u8(u8::from(foreign.deferrable));
+  w.u8(u8::from(foreign.initially_deferred));
+  Ok(())
+}
+
+fn decode_foreign_key(r: &mut wire::Reader<'_>) -> Result<ForeignKeyMeta> {
+  let name = r.text()?;
+  let pg_oid = r.u32()?;
+  let ref_schema_id = SchemaId::new(r.u64()?);
+  let ref_table_id = TableId::new(r.u64()?);
+  let col_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
+  let mut col_li = Vec::with_capacity(col_n);
+  for _ in 0..col_n {
+    col_li.push(ColId::new(r.u32()?));
+  }
+  let ref_n = bounded_len(r.u32()?, r.remaining(), COL_ID_WIRE)?;
+  let mut ref_col_li = Vec::with_capacity(ref_n);
+  for _ in 0..ref_n {
+    ref_col_li.push(ColId::new(r.u32()?));
+  }
+  let on_delete = FkAction::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
+  let on_update = FkAction::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
+  let match_type = FkMatch::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
+  let deferrable = read_bool(r)?;
+  let initially_deferred = read_bool(r)?;
+  Ok(ForeignKeyMeta {
+    name,
+    pg_oid,
+    ref_schema_id,
+    ref_table_id,
+    col_li,
+    ref_col_li,
+    on_delete,
+    on_update,
+    match_type,
+    deferrable,
+    initially_deferred,
+  })
+}
+
 fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
   w.u64(index.index_id.get());
   w.text(index.name.as_str())?;
@@ -466,12 +527,12 @@ fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
   w.opt_raw(index.expr_raw.as_deref())?;
   w.opt_raw(index.pred_raw.as_deref())?;
   w.u8(index.state.as_u8());
-  w.u8(index.kind.as_u8());
-  w.opt_raw((!index.config.is_empty()).then_some(index.config.raw.as_slice()))?;
+  w.u8(index.kind.tag());
+  w.raw(index.kind.raw())?;
   Ok(())
 }
 
-fn decode_index(r: &mut wire::Reader<'_>, legacy: bool) -> Result<IndexMeta> {
+fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
   let index_id = IndexId::new(r.u64()?);
   let name = r.text()?;
   let pg_oid = r.u32()?;
@@ -497,13 +558,7 @@ fn decode_index(r: &mut wire::Reader<'_>, legacy: bool) -> Result<IndexMeta> {
   let expr_raw = r.opt_raw()?;
   let pred_raw = r.opt_raw()?;
   let state = IndexState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-  let (kind, config) = if legacy {
-    (IndexKind::BTree, IndexConfig::default())
-  } else {
-    let kind = IndexKind::from_u8(r.u8()?)?;
-    let raw = r.opt_raw()?.unwrap_or_default();
-    (kind, IndexConfig { raw })
-  };
+  let kind = IndexKind::from_parts(r.u8()?, r.raw()?.to_vec())?;
   Ok(IndexMeta {
     index_id,
     name,
@@ -517,6 +572,5 @@ fn decode_index(r: &mut wire::Reader<'_>, legacy: bool) -> Result<IndexMeta> {
     pred_raw,
     state,
     kind,
-    config,
   })
 }

@@ -42,6 +42,18 @@ pub fn db_tenant_prefix(tenant_id: u64) -> Vec<u8> {
   out
 }
 
+/// Parses one database row key into `(tenant_id, db_id)`.
+pub fn parse_db_key(key: &[u8]) -> Option<(u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_META_DB)?;
+  if raw.len() != 1 + ID_LEN * 2 || raw.first() != Some(&DB_ROW_TAG) {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(1..1 + ID_LEN)?)?,
+    read_u64(raw.get(1 + ID_LEN..)?)?,
+  ))
+}
+
 /// Key of one role row: `SYS_META_ROLE(tenant, 'r', role)`.
 ///
 /// The tenant identifier leads every role key, so two tenants can own a role
@@ -203,23 +215,52 @@ pub fn oid_db_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
+/// Parses one reverse-OID key into its owning `(tenant_id, db_id)`.
+pub fn parse_oid_db_key(key: &[u8]) -> Option<(u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_META_OID)?;
+  if raw.len() != ID_LEN * 2 + 4 {
+    return None;
+  }
+  Some((read_u64(raw.get(..8)?)?, read_u64(raw.get(8..16)?)?))
+}
+
 /// Value of a reverse-OID row, which is the exact object key.
 #[inline]
 pub fn oid_value(tenant_id: u64, db_id: u64, schema_id: u64, table_id: u64) -> Vec<u8> {
   obj_key(tenant_id, db_id, schema_id, table_id)
 }
 
-/// Key of the keyspace-global monotonic schema version fence.
+/// Key of one per-database monotonic schema version fence.
 ///
-/// One counter covers the whole keyspace so it directly matches
-/// [`crate::NodeLease::applied_schema_ver`], which every live node reports.
-pub fn schema_ver_key() -> Vec<u8> {
-  table_prefix(SYS_SCHEMA_VER)
+/// A database owns its own counter, so dropping or altering one database never
+/// forces an unrelated database to advance its version and every node can prove
+/// freshness for exactly the database it touches.
+pub fn schema_ver_key(tenant_id: u64, db_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_SCHEMA_VER, ID_LEN * 2);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  out
 }
 
-/// Prefix covering every schema version row.
-pub fn schema_ver_prefix() -> Vec<u8> {
-  table_prefix(SYS_SCHEMA_VER)
+/// Prefix covering every per-database schema version row of one tenant.
+pub fn schema_ver_prefix(tenant_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_SCHEMA_VER, ID_LEN);
+  push_u64(&mut out, tenant_id);
+  out
+}
+
+/// Prefix covering every per-database schema version row of one database.
+pub fn schema_ver_db_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
+  schema_ver_key(tenant_id, db_id)
+}
+
+/// Parses one per-database schema version key into `(tenant, database)`.
+pub fn parse_schema_ver_key(key: &[u8]) -> Option<(u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_SCHEMA_VER)?;
+  if raw.len() != ID_LEN * 2 {
+    return None;
+  }
+  Some((read_u64(raw.get(..8)?)?, read_u64(raw.get(8..16)?)?))
 }
 
 /// Key of one incremental schema diff record.
