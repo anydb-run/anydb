@@ -1,5 +1,9 @@
 //! Login negotiation and idle-connection rehydration.
 
+use anydb_pg_net::StreamCfg;
+use hio::net::current_net_core;
+use ihash::HashSet;
+
 use super::*;
 use crate::guc;
 
@@ -353,6 +357,7 @@ where
       resumed: false,
       guc: GucState::new(),
       prep: PrepTable::default(),
+      pending_parse: HashSet::default(),
       managed_read: !can_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
       driver_abort: AbortSource::new().token(),
@@ -392,15 +397,22 @@ where
       guc,
       prep,
       peer,
-      cfg,
-      pool,
       idle_timeout_ms: _,
     } = session;
     self.idle_cancel.borrow_mut().remove(&pid);
     // The parked transport keeps its exact TLS identity: a kTLS socket stays
     // kTLS, and a userspace-TLS connection keeps its handshake state, so no
     // ciphertext ever reaches the plaintext frame buffer.
-    let mut conn = Conn::from_idle_prefixed(peer, IdleState { io, tls, cfg, pool }, &rx_prefix);
+    let mut conn = Conn::from_idle_prefixed(
+      peer,
+      IdleState {
+        io,
+        tls,
+        cfg: StreamCfg::default(),
+        pool: current_net_core().shared_pool(),
+      },
+      &rx_prefix,
+    );
     if abort.is_aborted() || idle_abort.is_aborted() {
       return Err(self.cancel_resume(pid, &mut conn).await);
     }
@@ -430,33 +442,11 @@ where
       }
     }
     exec.set_backend_pid(pid);
-    let mut prep = prep.map(|table| *table).unwrap_or_default();
-    let mut failed_li = Vec::new();
-    for (name, entry) in &prep {
-      let parsed = race_cancel_pair(
-        &abort,
-        &idle_abort,
-        exec.parse(
-          name.as_str(),
-          &entry.sql,
-          &entry.param_oid_li,
-          TimeoutBudget::empty(),
-          &abort,
-        ),
-      )
-      .await;
-      match parsed {
-        Startup::Done(Ok(())) => {}
-        Startup::Done(Err(diag)) => {
-          log::debug!("anydb_pg_server: could not reparse {name}: {diag:?}");
-          failed_li.push(name.clone());
-        }
-        Startup::Cancelled => return Err(self.cancel_resume(pid, &mut conn).await),
-      }
-    }
-    for name in failed_li {
-      prep.remove(&name);
-    }
+    // Restored statements are re-parsed lazily, the first time a `Bind`,
+    // `Describe` or `Execute` names one, so resuming a session never walks the
+    // whole prepared table.
+    let prep = prep.map(|table| *table).unwrap_or_default();
+    let pending_parse = prep.keys().cloned().collect();
     let repl = if replication {
       let opened = race_cancel_pair(&abort, &idle_abort, async {
         let mut open = open.lock().await;
@@ -499,6 +489,7 @@ where
       resumed: true,
       guc: server_guc,
       prep,
+      pending_parse,
       managed_read: !self.cfg.idle_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
       driver_abort: AbortSource::new().token(),

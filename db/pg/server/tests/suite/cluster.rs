@@ -8,7 +8,7 @@ use anydb_pg_server::{
   CancelCfg, Result, Server, ServerCfg,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
 };
-use hio::time::sleep;
+use hio::{sync::Notify, time::sleep};
 use support::{
   PASSWORD, USER,
   auth::MockAuth,
@@ -286,4 +286,72 @@ fn shared_cancel_registry_reaches_sibling_servers() {
   watcher.abort(pid);
   assert!(token.is_aborted());
   assert!(registry.contains(pid));
+}
+
+/// Notification listener that blocks until the next change arrives.
+struct GatedNotify {
+  /// Number of polls entered.
+  poll_cnt: Rc<Cell<u32>>,
+  /// Change gate; the listener parks until a change is pushed.
+  gate: Rc<Notify>,
+}
+
+impl NotifyListenerSpi for GatedNotify {
+  async fn poll(&mut self) -> Result<()> {
+    self.poll_cnt.set(self.poll_cnt.get().saturating_add(1));
+    self.gate.notified().await;
+    Ok(())
+  }
+}
+
+/// Hook wiring the gated notification listener and no cancel listener.
+struct GatedHook {
+  poll_cnt: Rc<Cell<u32>>,
+  gate: Rc<Notify>,
+}
+
+impl ClusterHookSpi for GatedHook {
+  type Notify = GatedNotify;
+  type Cancel = TestListener;
+
+  fn notify_listener(&mut self) -> Option<Self::Notify> {
+    Some(GatedNotify {
+      poll_cnt: Rc::clone(&self.poll_cnt),
+      gate: Rc::clone(&self.gate),
+    })
+  }
+}
+
+/// A quiet node polls the notify listener once and then parks on the CDC
+/// change gate instead of waking on a timer.
+#[hio::test]
+async fn notify_listener_is_change_gated_without_a_poll_timer() {
+  let stop = Shutdown::new();
+  let listener = bind(&cfg(false), None).expect("bind");
+  let poll_cnt = Rc::new(Cell::new(0));
+  let gate = Rc::new(Notify::new());
+  let hook = GatedHook {
+    poll_cnt: Rc::clone(&poll_cnt),
+    gate,
+  };
+  let server = Server::<MockSession, MockRepl, MockAuth>::new(cfg(false), MockAuth::new(), None)
+    .expect("server")
+    .with_cluster_hook(hook);
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, MockOpen)
+      .await
+      .expect("server run");
+  };
+  let monitor = async {
+    sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+      poll_cnt.get(),
+      1,
+      "the notify listener must park on the change gate, not re-poll on a timer"
+    );
+    stop.trigger();
+  };
+  hio::join(server_task, monitor).await;
 }

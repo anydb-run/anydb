@@ -6,16 +6,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Executes one `SimpleQuery` message.
   pub(super) async fn simple_query(&mut self, sql: &str) -> Result<Control> {
     self.in_pipeline = false;
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if self.replication && R::is_repl_cmd(trimmed) && !has_unquoted_semicolon(trimmed) {
-      let control = pinned(|| self.repl_query(trimmed)).await?;
-      if matches!(control, Control::Close) {
-        return Ok(Control::Close);
-      }
-      self.sync_txn();
-      encode::send_ready(&mut self.conn, self.txn)?;
-      return Ok(Control::StopBatch);
-    }
     let frag_li = match query::split_simple(sql) {
       Ok(frag_li) => frag_li,
       Err(diag) => {
@@ -28,6 +18,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         return Ok(Control::StopBatch);
       }
     };
+    if self.replication && frag_li.len() == 1 && R::is_repl_cmd(frag_li[0].text) {
+      let control = self.repl_query(frag_li[0].text).await?;
+      if matches!(control, Control::Close) {
+        return Ok(Control::Close);
+      }
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      return Ok(Control::StopBatch);
+    }
     // A multi-statement simple query runs in one implicit transaction, so a
     // later failure rolls back the earlier writes instead of auto-committing
     // them independently.
@@ -79,7 +78,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }
       let mut commit = true;
       for frag in frag_li {
-        match pinned(|| self.run_fragment(frag.text, frag.char_base)).await? {
+        match self.run_fragment(frag.text, frag.char_base).await? {
           Control::Continue => {}
           Control::StopBatch => {
             commit = false;
@@ -105,7 +104,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
     } else {
       for frag in frag_li {
-        match pinned(|| self.run_fragment(frag.text, frag.char_base)).await? {
+        match self.run_fragment(frag.text, frag.char_base).await? {
           Control::Continue => {}
           Control::StopBatch => break,
           Control::Close => return Ok(Control::Close),
@@ -127,7 +126,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.txn != TransactionStatus::FailedTransaction
       && let Some(cmd) = guc::detect_guc_cmd(sql)
     {
-      return pinned(|| self.apply_guc(cmd)).await;
+      return self.apply_guc(cmd).await;
     }
     if let Some(_snapshot) = query::set_transaction_snapshot(sql)
       && self.txn == TransactionStatus::Idle
@@ -142,7 +141,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(Control::StopBatch);
     }
     if self.replication && R::is_repl_cmd(sql) {
-      return pinned(|| self.repl_query(sql)).await;
+      return self.repl_query(sql).await;
     }
     // PostgreSQL warns when `SET LOCAL` runs outside a transaction block. The
     // executor still treats it as a no-op.
@@ -153,20 +152,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         Severity::Warning,
       )?;
     }
-    pinned(|| self.run_statement(sql, char_base)).await
+    self.run_statement(sql, char_base).await
   }
 
   /// Runs one SQL statement through the executor.
   pub(super) async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
-    let raced = pinned(|| {
-      timeout::race(
-        self.session.execute_simple(sql, budget, &abort),
-        budget,
-        &abort,
-      )
-    })
+    let raced = timeout::race(
+      self.session.execute_simple(sql, budget, &abort),
+      budget,
+      &abort,
+    )
     .await;
     match raced {
       timeout::Race::Done(Ok(out_li)) => {

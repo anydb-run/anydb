@@ -20,14 +20,16 @@ use anydb_pg_err::{
   PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
   SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_TOO_MANY_CONNECTIONS,
 };
-use anydb_pg_net::{Conn, Error as AnydbPgNetError, IdleState, Listener};
+use anydb_pg_net::{Conn, Error as AnydbPgNetError, IdleState, Listener, StreamCfg};
 use anydb_pg_proto::{
   AuthLookup, BeMessage, CLIENT_ENCODING, DATE_STYLE, INTEGER_DATETIMES, PgResult, ReplHandlerSpi,
   SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, Severity,
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  Either, select, spawn_local,
+  Either,
+  net::current_net_core,
+  select, spawn_local,
   sync::{AbortSource, AbortToken, Mutex},
   time::{sleep, timeout},
 };
@@ -136,8 +138,6 @@ const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 const MIN_FRAME_LEN: usize = 4;
 /// Bounded time allowed to write a rejection diagnostic to a slow peer.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Interval between node-level notification listener polls.
-const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Interval between cross-node cancel listener polls.
 ///
 /// A cancel signal is only latency-sensitive after `pg_cancel_backend`; polling
@@ -408,8 +408,8 @@ where
       IdleState {
         io,
         tls,
-        cfg: session.cfg,
-        pool: session.pool,
+        cfg: StreamCfg::default(),
+        pool: current_net_core().shared_pool(),
       },
       &rx_prefix,
     );
@@ -485,8 +485,8 @@ where
   };
   spawn_local(async move {
     loop {
-      // The CDC pipeline's future is far larger than a worker stack frame, so
-      // keep it on the heap instead of inline in this task's state machine.
+      // The listener itself waits for the next CDC change, so the loop needs no
+      // timer: a quiet node performs no periodic catalog scan.
       let poll = Box::pin(listener.poll());
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {}
@@ -498,7 +498,9 @@ where
       if stop.hit() {
         break;
       }
-      sleep(CLUSTER_POLL_INTERVAL).await;
+      // A listener that returned without a change yields once instead of
+      // spinning the worker core.
+      hio::yield_now().await;
     }
   });
 }

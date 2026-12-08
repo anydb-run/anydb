@@ -228,53 +228,108 @@ pub(crate) fn nullable_len(len: i32, what: &'static str) -> Result<Option<usize>
   }
 }
 
+/// Writable byte sink behind one protocol message.
+///
+/// `Vec<u8>` is the default backing store. The PostgreSQL network layer
+/// implements it for a pooled write block, so an outbound message is encoded
+/// straight into the block and its length field is patched in place instead of
+/// being copied out of a scratch vector.
+pub trait WireBuf {
+  /// Visible initialized byte count.
+  fn len(&self) -> usize;
+
+  /// Whether no byte is visible.
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  /// Appends one byte.
+  fn push(&mut self, value: u8);
+
+  /// Appends every byte of `src`.
+  fn extend_from_slice(&mut self, src: &[u8]);
+
+  /// Hides every byte after `len`.
+  fn truncate(&mut self, len: usize);
+
+  /// Overwrites the big-endian `u32` at `pos`; the caller proves it fits.
+  fn patch_u32(&mut self, pos: usize, value: u32);
+}
+
+impl WireBuf for Vec<u8> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.len()
+  }
+
+  #[inline]
+  fn push(&mut self, value: u8) {
+    self.push(value);
+  }
+
+  #[inline]
+  fn extend_from_slice(&mut self, src: &[u8]) {
+    self.extend_from_slice(src);
+  }
+
+  #[inline]
+  fn truncate(&mut self, len: usize) {
+    self.truncate(len);
+  }
+
+  #[inline]
+  fn patch_u32(&mut self, pos: usize, value: u32) {
+    self[pos..pos + LEN_WIDTH].copy_from_slice(&value.to_be_bytes());
+  }
+}
+
 /// Big-endian writers into a growable output buffer.
 pub(crate) mod write {
   use memchr::memchr;
 
-  use super::{LEN_WIDTH, ProtoError, Result};
+  use super::{LEN_WIDTH, ProtoError, Result, WireBuf};
 
   #[inline]
-  pub(crate) fn u8(out: &mut Vec<u8>, value: u8) {
+  pub(crate) fn u8<W: WireBuf + ?Sized>(out: &mut W, value: u8) {
     out.push(value);
   }
 
   #[inline]
-  pub(crate) fn i16(out: &mut Vec<u8>, value: i16) {
+  pub(crate) fn i16<W: WireBuf + ?Sized>(out: &mut W, value: i16) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   #[inline]
-  pub(crate) fn u16(out: &mut Vec<u8>, value: u16) {
+  pub(crate) fn u16<W: WireBuf + ?Sized>(out: &mut W, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   #[inline]
-  pub(crate) fn i32(out: &mut Vec<u8>, value: i32) {
+  pub(crate) fn i32<W: WireBuf + ?Sized>(out: &mut W, value: i32) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   #[inline]
-  pub(crate) fn u32(out: &mut Vec<u8>, value: u32) {
+  pub(crate) fn u32<W: WireBuf + ?Sized>(out: &mut W, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   #[inline]
-  pub(crate) fn i64(out: &mut Vec<u8>, value: i64) {
+  pub(crate) fn i64<W: WireBuf + ?Sized>(out: &mut W, value: i64) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   #[inline]
-  pub(crate) fn u64(out: &mut Vec<u8>, value: u64) {
+  pub(crate) fn u64<W: WireBuf + ?Sized>(out: &mut W, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 
   /// Appends a NUL terminated byte string.
-  pub(crate) fn cstr_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<()> {
+  pub(crate) fn cstr_raw<W: WireBuf + ?Sized>(out: &mut W, raw: &[u8]) -> Result<()> {
     if memchr(0, raw).is_some() {
       return Err(ProtoError::EmbeddedNul("C string"));
     }
-    out.reserve(raw.len() + 1);
     out.extend_from_slice(raw);
     out.push(0);
     Ok(())
@@ -282,13 +337,25 @@ pub(crate) mod write {
 
   /// Appends a NUL terminated UTF-8 string.
   #[inline]
-  pub(crate) fn cstr(out: &mut Vec<u8>, value: &str) -> Result<()> {
+  pub(crate) fn cstr<W: WireBuf + ?Sized>(out: &mut W, value: &str) -> Result<()> {
     cstr_raw(out, value.as_bytes())
+  }
+
+  /// Appends a NUL terminated ASCII string without the embedded-NUL scan.
+  ///
+  /// # Safety
+  ///
+  /// The caller guarantees `value` is ASCII and contains no interior NUL, so
+  /// the wire terminator is unambiguous.
+  #[inline]
+  pub(crate) unsafe fn cstr_ascii_unchecked<W: WireBuf + ?Sized>(out: &mut W, value: &str) {
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
   }
 
   /// Starts a frame, optionally with a tag, and returns its length offset.
   #[inline]
-  pub(crate) fn begin(out: &mut Vec<u8>, tag: Option<u8>) -> usize {
+  pub(crate) fn begin<W: WireBuf + ?Sized>(out: &mut W, tag: Option<u8>) -> usize {
     if let Some(tag) = tag {
       out.push(tag);
     }
@@ -300,15 +367,15 @@ pub(crate) mod write {
   /// Fills the length field opened by [`begin`].
   ///
   /// The field covers itself and the body, but not the tag.
-  pub(crate) fn end(out: &mut [u8], pos: usize) -> Result<()> {
+  pub(crate) fn end<W: WireBuf + ?Sized>(out: &mut W, pos: usize) -> Result<()> {
     let len = u32::try_from(out.len() - pos).map_err(|_| ProtoError::TooLarge)?;
-    out[pos..pos + LEN_WIDTH].copy_from_slice(&len.to_be_bytes());
+    out.patch_u32(pos, len);
     Ok(())
   }
 
   /// Appends a tagged frame with an empty body.
   #[inline]
-  pub(crate) fn empty(out: &mut Vec<u8>, tag: u8) -> Result<()> {
+  pub(crate) fn empty<W: WireBuf + ?Sized>(out: &mut W, tag: u8) -> Result<()> {
     let pos = begin(out, Some(tag));
     end(out, pos)
   }

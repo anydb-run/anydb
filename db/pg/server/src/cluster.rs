@@ -2,11 +2,9 @@
 //!
 //! A standalone PostgreSQL server keeps only its per-core cancel registry: it
 //! never polls a cluster change stream. An embedding application may attach a
-//! node-wide [`NotifyHub`](crate::notify::hub::NotifyHub) fed by the
-//! `SYS_NOTIFY_LOG` change stream and a `SYS_CANCEL_SIGNAL` consumer instead.
-//! Both listeners are built through [`ClusterHookSpi`], whose default
-//! implementation returns `None`, so every existing call site keeps compiling
-//! unchanged.
+//! node-level listener fed by the `SYS_NOTIFY_LOG` change stream and a
+//! `SYS_CANCEL_SIGNAL` consumer instead. Both listeners are built through
+//! [`ClusterHookSpi`], whose default implementation returns `None`.
 
 use core::future::Future;
 
@@ -14,8 +12,8 @@ use crate::Result;
 
 /// One node-level notification fan-out listener.
 ///
-/// The listener owns the node-wide hub and pushes each delivered frame into the
-/// local session queue that subscribed to its `(tenant, database, channel)`.
+/// The listener owns the node-level fan-out and delivers each matching
+/// notification to the sessions subscribed to its `(tenant, database, channel)`.
 pub trait NotifyListenerSpi {
   /// Polls one ordered change batch and enqueues every matching frame.
   ///

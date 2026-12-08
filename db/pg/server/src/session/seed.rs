@@ -1,6 +1,6 @@
 //! Session construction inputs, loop control and loop outcome types.
 
-use core::time::Duration;
+use core::{future::Future, pin::Pin, time::Duration};
 use std::{cell::Cell, rc::Rc};
 
 use anydb_base::TimeoutKind;
@@ -8,6 +8,8 @@ use anydb_engine_spi::{IdleParkReq, SessionIdentity};
 use anydb_net::CancelRegistry;
 use anydb_pg_net::Conn;
 use hio::sync::AbortToken;
+use hipstr::LocalHipStr;
+use ihash::HashSet;
 
 use crate::{
   cancel::{CancelSecret, IdleCancelMap},
@@ -15,6 +17,21 @@ use crate::{
   idle::PgIdleSession,
   query::PrepTable,
 };
+
+/// Builds and boxes one session hand-off outside the caller's async frame.
+///
+/// A debug-profile frame dispatch (simple query, parse, bind, execute) spans
+/// several hundred kilobytes because every message arm carries its own future
+/// state. Boxing the hand-off keeps the driver's poll frames within the default
+/// 2 MiB test-thread stack.
+#[inline(never)]
+pub(crate) fn pinned<'a, F, Fut>(make: F) -> Pin<Box<Fut>>
+where
+  F: FnOnce() -> Fut + 'a,
+  Fut: Future + 'a,
+{
+  Box::pin(make())
+}
 
 /// Cancel material of one active session.
 pub struct ActiveCancel {
@@ -62,6 +79,8 @@ pub struct SessionSeed<S, R> {
   pub guc: GucState,
   /// Prepared statements restored from the idle overlay.
   pub prep: PrepTable,
+  /// Restored statements still awaiting their lazy re-parse.
+  pub pending_parse: HashSet<LocalHipStr<'static>>,
   /// Whether reads use the driver's managed receive window.
   pub managed_read: bool,
   /// Cancel entries of the connections parked in this core.

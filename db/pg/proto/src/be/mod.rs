@@ -13,7 +13,8 @@ use smallvec::SmallVec;
 
 use crate::{
   buf::{
-    Reader, check_field_count, check_param_count, nullable_len, tagged_len, tagged_need, write,
+    Reader, WireBuf, check_field_count, check_param_count, nullable_len, tagged_len, tagged_need,
+    write,
   },
   error::{ProtoError, Result},
   limit::{MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD},
@@ -323,10 +324,11 @@ impl<'a> ErrorResponse<'a> {
     Ok(response)
   }
 
-  fn encode(&self, out: &mut Vec<u8>, tag: u8) -> Result<()> {
+  fn encode<W: WireBuf + ?Sized>(&self, out: &mut W, tag: u8) -> Result<()> {
     let pos = write::begin(out, Some(tag));
     write::u8(out, b'S');
-    write::cstr(out, self.severity.as_str())?;
+    // SAFETY: `Severity::as_str` returns one fixed ASCII name.
+    unsafe { write::cstr_ascii_unchecked(out, self.severity.as_str()) };
     write::u8(out, b'V');
     write::cstr(out, self.severity.as_str())?;
     write::u8(out, b'C');
@@ -359,7 +361,7 @@ fn parse_u32_field(value: &str, what: &'static str) -> Result<Option<u32>> {
     .map_err(|_| ProtoError::BadValue(what))
 }
 
-fn encode_opt_str(out: &mut Vec<u8>, tag: u8, value: Option<&str>) -> Result<()> {
+fn encode_opt_str<W: WireBuf + ?Sized>(out: &mut W, tag: u8, value: Option<&str>) -> Result<()> {
   if let Some(value) = value {
     write::u8(out, tag);
     write::cstr(out, value)?;
@@ -367,7 +369,7 @@ fn encode_opt_str(out: &mut Vec<u8>, tag: u8, value: Option<&str>) -> Result<()>
   Ok(())
 }
 
-fn encode_opt_u32(out: &mut Vec<u8>, tag: u8, value: Option<u32>) {
+fn encode_opt_u32<W: WireBuf + ?Sized>(out: &mut W, tag: u8, value: Option<u32>) {
   if let Some(value) = value {
     write::u8(out, tag);
     out.extend_from_slice(Buffer::new().format(value).as_bytes());
@@ -404,7 +406,7 @@ impl<'a> CopyResponse<'a> {
     })
   }
 
-  fn encode(&self, out: &mut Vec<u8>, tag: u8) -> Result<()> {
+  fn encode<W: WireBuf + ?Sized>(&self, out: &mut W, tag: u8) -> Result<()> {
     let pos = write::begin(out, Some(tag));
     write::u8(out, u8::from(self.binary));
     write::i16(out, write::count_i16(self.column_format_li.len())?);

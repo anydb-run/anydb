@@ -1,13 +1,11 @@
 //! Compact PostgreSQL session state parked inside the shared idle pool.
 
-use core::str::from_utf8;
+use core::{mem::size_of, str::from_utf8};
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_base::{Error, Oid};
 use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi, SessionIdentity};
-use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::{GucDelta, GucSetting};
-use hio_buf::BufPool;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -50,13 +48,12 @@ pub struct PgIdleSession {
   pub prep: Option<Box<PrepTable>>,
   /// Peer address.
   pub peer: Option<SocketAddr>,
-  /// Channel tuning needed to rebuild the framing layer.
-  pub cfg: StreamCfg,
-  /// Per-core buffer pool the rebuilt channel leases from.
-  pub pool: Rc<BufPool>,
   /// Resolved relative `idle_session_timeout` in milliseconds (`0` = unlimited).
   pub idle_timeout_ms: u64,
 }
+
+/// A parked protocol session must stay inside one 112-byte slot.
+const _: () = assert!(size_of::<PgIdleSession>() <= 112);
 
 impl IdleSessionSpi for PgIdleSession {
   #[inline]

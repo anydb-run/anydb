@@ -4,8 +4,8 @@
 //! The crate is a pure byte and slice codec: it never performs IO and does not
 //! depend on an async runtime. Frontend and backend messages decode from
 //! `&[u8]` and encode into `Vec<u8>`, with borrowed payloads wherever the
-//! protocol allows it. [`FrameDecoder`] handles fragmented and coalesced TCP
-//! reads while enforcing frame and parameter limits.
+//! protocol allows it. The network layer owns frame splitting; this crate only
+//! validates the declared frame and parameter limits.
 //!
 //! [`encode_datum_text`] writes integers with [`itoa`] and floats with
 //! [`zmij`] straight into the output buffer. Extension and array OIDs come
@@ -25,7 +25,6 @@ mod be;
 mod buf;
 mod error;
 mod fe;
-mod frame;
 mod limit;
 mod oid;
 mod repl;
@@ -40,12 +39,12 @@ pub use be::{
   BeMessage, CopyResponse, DataRowFieldList, ErrorResponse, FieldDescription, Severity,
   TransactionStatus,
 };
+pub use buf::WireBuf;
 pub use error::{ProtoError, Result};
 pub use fe::{
   AuthKind, BindMessage, BindValueList, CloseMessage, DescribeMessage, ExecuteMessage, FeMessage,
   ParseMessage, PasswordMessage, SaslInitialResponse, SaslResponse, StatementOrPortal,
 };
-pub use frame::FrameDecoder;
 pub use limit::{
   MAX_ARRAY_LEN, MAX_FIELD_COUNT, MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD,
   MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,

@@ -463,3 +463,68 @@ async fn extended_set_syncs_the_server_guc_state() {
   };
   hio::join(server, client).await;
 }
+
+/// Opens a probe-backed mock session so the test can observe pipeline
+/// transaction boundaries.
+#[hio::test]
+async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use anydb_net::Shutdown;
+  use support::{repl::ProbeOpen, session::Probe};
+
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
+    batch.extend_from_slice(&bind_frame("p", "s"));
+    batch.extend_from_slice(&execute_frame("p", 0));
+    batch.extend_from_slice(&sync_frame());
+    client.write(&batch).await.expect("clean pipeline");
+    let frame_li = client.until_ready().await.expect("clean pipeline result");
+    assert_eq!(frame_li.last().map(|frame| frame.tag()), Some(b'Z'));
+
+    // A parse failure inside the series must roll the implicit transaction
+    // back at `Sync`, not commit the earlier statement.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse_frame("bad", "bad sql", &[]));
+    batch.extend_from_slice(&sync_frame());
+    client.write(&batch).await.expect("failed pipeline");
+    let frame_li = client.until_ready().await.expect("failed pipeline result");
+    assert_eq!(frame_li.last().map(|frame| frame.tag()), Some(b'Z'));
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  let probe = probe.borrow();
+  assert_eq!(
+    probe.begin_batch_cnt, 2,
+    "each series opens one implicit batch"
+  );
+  assert_eq!(
+    probe.sync_li,
+    [true, false],
+    "a clean series commits and a failed series rolls back"
+  );
+}

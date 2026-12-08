@@ -68,13 +68,13 @@ async fn send(conn: &mut Conn, message: &BeMessage<'_>) -> Result<()> {
 
 /// Reads one `p` frame and returns its authentication payload as text.
 async fn read_text(conn: &mut Conn, auth: AuthKind) -> Result<String> {
-  let Some((tag, body)) = encode::read_payload(conn, false).await? else {
+  let Some(frame) = conn.stream.read_frame().await? else {
     return Err(Error::Login("client closed during authentication"));
   };
-  if tag != b'p' {
+  if frame.tag != b'p' {
     return Err(Error::Startup("expected an authentication response"));
   }
-  let message = encode::parse_fe_body(tag, &body, auth)?;
+  let message = encode::parse_fe_body(frame.tag, frame.body, auth)?;
   let text = match message {
     FeMessage::SaslInitialResponse(init) => {
       if init.mechanism != SCRAM_SHA_256 {

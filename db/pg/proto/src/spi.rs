@@ -255,6 +255,16 @@ pub trait SqlSessionSpi {
     async { Ok(()) }
   }
 
+  /// Ends the implicit transaction of one extended-query pipeline at `Sync`.
+  ///
+  /// PostgreSQL wraps every extended-query series that ends in `Sync` in one
+  /// implicit transaction: a clean series commits, while a series that reported
+  /// an error first rolls back. An explicit transaction block is owned by the
+  /// client and is never ended here.
+  fn sync(&mut self, commit: bool) -> impl Future<Output = PgResult<()>> {
+    self.end_simple_batch(commit)
+  }
+
   /// Parses a named prepared statement.
   ///
   /// `param_oid_li` carries the zero-copy OIDs decoded by `ParseMessage`.

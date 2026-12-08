@@ -7,15 +7,14 @@
 //! `t{10}_r{tenant || db || bucket || start_ts || seq}` inside the caller's
 //! transaction, so a rollback leaves no row behind.
 //!
-//! [`hub::NotifyHub`] does not poll the log by `start_ts`. It consumes the ordered
-//! `engine/cdc` change stream, which releases committed rows in `commit_ts`
-//! order with a resolved watermark. A transaction that starts early but
-//! commits late is therefore delivered exactly once, and no node rescans the
-//! log. The hub is node-wide and keyed by `(tenant, database, channel)`; each
-//! session buffers its `NotificationResponse ('A')` frame until the next
-//! `ReadyForQuery('I')` boundary, so a frame never splits a `DataRow` stream.
+//! The cluster listener does not poll the log by `start_ts`. It consumes the
+//! ordered `engine/cdc` change stream, which releases committed rows in
+//! `commit_ts` order with a resolved watermark. A transaction that starts early
+//! but commits late is therefore delivered exactly once, and no node rescans
+//! the log. Every value carries the full sender identity, so a receiving node
+//! suppresses only its own echo.
 
-use core::{future::Future, mem::take, str::from_utf8};
+use core::{future::Future, str::from_utf8};
 
 use anydb_base::{DatabaseId, KeyBound, KeyRange, TenantId, strinc, tso_physical_ms};
 use anydb_catalog::SYS_NOTIFY_LOG;
@@ -26,8 +25,6 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{Error, Result};
 
-pub mod hub;
-
 /// One owned key/value pair of a notification-log scan.
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
@@ -37,8 +34,6 @@ pub const NOTIFY_PAYLOAD_MAX: usize = 8_000;
 pub const NOTIFY_CHANNEL_MAX: usize = 63;
 /// Physical-millisecond span of one durable notification time bucket.
 pub const NOTIFY_BUCKET_MS: u64 = 60_000;
-/// Wire tag of a `NotificationResponse` message.
-pub const NOTIFICATION_RESPONSE_TAG: u8 = b'A';
 /// Maximum rows fetched by one notification-log scan page.
 pub const NOTIFY_SCAN_PAGE: u32 = 512;
 
@@ -375,28 +370,10 @@ pub struct NotifySender {
 }
 
 /// Magic prefix marking a value that carries the full sender identity.
-///
-/// Legacy values start with a wire pid, and every allocator keeps pids at or
-/// below [`i32::MAX`], so this value can never be mistaken for a legacy pid.
 const NOTIFY_SENDER_TAG: u32 = u32::MAX;
 
-/// Decoded notification head: sender pid, optional full sender, and body.
+/// Decoded notification head: sender pid, full sender and body.
 type DecodedNotification = (u32, Option<NotifySender>, Notification);
-
-/// Encodes one notification value with the notifying backend PID.
-///
-/// This is the compact legacy layout used by the standalone server hub. The
-/// embedded cluster publishes [`encode_notification_tagged`] instead so a
-/// multi-core node can suppress only its own echo across all cores.
-pub fn encode_notification(sender_pid: u32, notification: &Notification) -> Vec<u8> {
-  let channel_len = u32::try_from(notification.channel().len()).unwrap_or(u32::MAX);
-  let mut out = Vec::with_capacity(8 + notification.channel().len() + notification.payload().len());
-  out.extend_from_slice(&sender_pid.to_be_bytes());
-  out.extend_from_slice(&channel_len.to_be_bytes());
-  out.extend_from_slice(notification.channel().as_bytes());
-  out.extend_from_slice(notification.payload().as_bytes());
-  out
-}
 
 /// Encodes one notification value with its full sender identity.
 ///
@@ -416,44 +393,35 @@ pub fn encode_notification_tagged(sender: NotifySender, notification: &Notificat
   out
 }
 
-/// Decodes one notification value and its notifying backend PID.
-pub fn decode_notification(raw: &[u8]) -> Result<(u32, Notification)> {
-  let (sender_pid, _, notification) = split_notification(raw)?;
-  Ok((sender_pid, notification))
-}
-
-/// Decodes one notification value into its pid, optional sender and body.
+/// Decodes one tagged notification value into its pid, sender and body.
 ///
-/// A value written by [`encode_notification`] carries no node or core id and
-/// yields `None`, so the listener falls back to node-level ownership.
+/// A value without the sender tag is rejected: nothing writes the legacy
+/// untagged layout any more.
 pub fn decode_notification_tag(raw: &[u8]) -> Result<DecodedNotification> {
   split_notification(raw)
 }
 
-/// Splits either notification layout into its pid, optional sender and body.
+/// Splits the tagged notification layout into its pid, sender and body.
 fn split_notification(raw: &[u8]) -> Result<DecodedNotification> {
   let (head, tail) = raw
     .split_at_checked(4)
     .ok_or(Error::CorruptRow("notification value header"))?;
-  let first = read_u32(head)?;
-  let (sender_pid, sender, tail) = if first == NOTIFY_SENDER_TAG {
-    let (node_raw, tail) = tail
-      .split_at_checked(4)
-      .ok_or(Error::CorruptRow("notification sender node"))?;
-    let (core_raw, tail) = tail
-      .split_at_checked(4)
-      .ok_or(Error::CorruptRow("notification sender core"))?;
-    let (pid_raw, tail) = tail
-      .split_at_checked(4)
-      .ok_or(Error::CorruptRow("notification sender pid"))?;
-    let sender = NotifySender {
-      node_id: read_u32(node_raw)?,
-      core_id: read_u32(core_raw)?,
-      pid: read_u32(pid_raw)?,
-    };
-    (sender.pid, Some(sender), tail)
-  } else {
-    (first, None, tail)
+  if read_u32(head)? != NOTIFY_SENDER_TAG {
+    return Err(Error::CorruptRow("notification sender tag"));
+  }
+  let (node_raw, tail) = tail
+    .split_at_checked(4)
+    .ok_or(Error::CorruptRow("notification sender node"))?;
+  let (core_raw, tail) = tail
+    .split_at_checked(4)
+    .ok_or(Error::CorruptRow("notification sender core"))?;
+  let (pid_raw, tail) = tail
+    .split_at_checked(4)
+    .ok_or(Error::CorruptRow("notification sender pid"))?;
+  let sender = NotifySender {
+    node_id: read_u32(node_raw)?,
+    core_id: read_u32(core_raw)?,
+    pid: read_u32(pid_raw)?,
   };
   let (len_raw, tail) = tail
     .split_at_checked(4)
@@ -468,7 +436,11 @@ fn split_notification(raw: &[u8]) -> Result<DecodedNotification> {
     .ok_or(Error::CorruptRow("notification channel body"))?;
   let channel = from_utf8(channel).map_err(|_| Error::CorruptRow("channel text"))?;
   let payload = from_utf8(payload).map_err(|_| Error::CorruptRow("payload text"))?;
-  Ok((sender_pid, sender, Notification::new(channel, payload)?))
+  Ok((
+    sender.pid,
+    Some(sender),
+    Notification::new(channel, payload)?,
+  ))
 }
 
 /// Reads one big-endian `u32`.
@@ -537,14 +509,14 @@ pub struct CommittedNotify {
 ///
 /// The writes share the business mutation overlay of `txn`, so the caller's
 /// `COMMIT` makes them durable atomically and its `ROLLBACK` discards them.
-/// The notifying backend PID is persisted so every receiving node reports the
+/// The full sender identity is persisted so every receiving node reports the
 /// sender, not the listener itself.
 pub fn stage_commit<W: NotifyLogWrite>(
   txn: &mut W,
   tenant: TenantId,
   db: DatabaseId,
   start_ts: u64,
-  sender_pid: u32,
+  sender: NotifySender,
   notification_li: &[&Notification],
 ) -> Result<CommittedNotify> {
   let mut out = CommittedNotify {
@@ -554,7 +526,7 @@ pub fn stage_commit<W: NotifyLogWrite>(
   for (seq, notification) in notification_li.iter().enumerate() {
     let seq = u64::try_from(seq).unwrap_or(u64::MAX);
     let key = notify_log_key(tenant, db, start_ts, seq);
-    let value = encode_notification(sender_pid, notification);
+    let value = encode_notification_tagged(sender, notification);
     txn.put(&key, &value)?;
     out.key_li.push(key);
   }
@@ -568,14 +540,14 @@ pub fn commit_buffer<W: NotifyLogWrite>(
   tenant: TenantId,
   db: DatabaseId,
   start_ts: u64,
-  sender_pid: u32,
+  sender: NotifySender,
 ) -> Result<CommittedNotify> {
   let notification_li: Vec<&Notification> = buffer
     .entry_li
     .iter()
     .map(|entry| &entry.notification)
     .collect();
-  let out = stage_commit(txn, tenant, db, start_ts, sender_pid, &notification_li)?;
+  let out = stage_commit(txn, tenant, db, start_ts, sender, &notification_li)?;
   buffer.commit();
   Ok(out)
 }
@@ -625,148 +597,4 @@ pub async fn gc_before_ts(
   cutoff_ts: u64,
 ) -> Result<usize> {
   gc_before_bucket(store, tenant, db, notify_bucket(cutoff_ts)).await
-}
-
-/// One `NotificationResponse ('A')` wire frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotificationFrame {
-  /// Backend process id that raised the notification.
-  pub pid: u32,
-  /// Channel and payload.
-  notification: Notification,
-}
-
-impl NotificationFrame {
-  /// Builds one frame from the notifying sender's backend PID.
-  #[inline]
-  pub fn new(sender_pid: u32, notification: Notification) -> Self {
-    Self {
-      pid: sender_pid,
-      notification,
-    }
-  }
-
-  /// Channel and payload of the frame.
-  #[inline]
-  pub fn notification(&self) -> &Notification {
-    &self.notification
-  }
-
-  /// Encodes the frame in frontend/backend protocol v3 form.
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-      12 + self.notification.channel().len() + self.notification.payload().len(),
-    );
-    self.encode_into(&mut out);
-    out
-  }
-
-  /// Appends the encoded frame to `out`.
-  pub fn encode_into(&self, out: &mut Vec<u8>) {
-    let body_len =
-      4 + self.notification.channel().len() + 1 + self.notification.payload().len() + 1;
-    let total_len = 4 + body_len;
-    out.push(NOTIFICATION_RESPONSE_TAG);
-    out.extend_from_slice(&(total_len as i32).to_be_bytes());
-    out.extend_from_slice(&(self.pid as i32).to_be_bytes());
-    out.extend_from_slice(self.notification.channel().as_bytes());
-    out.push(0);
-    out.extend_from_slice(self.notification.payload().as_bytes());
-    out.push(0);
-  }
-}
-
-/// `ReadyForQuery` transaction status byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReadyTag {
-  /// Idle: no transaction running.
-  Idle,
-  /// Inside a transaction block.
-  InTransaction,
-  /// Inside a failed transaction block.
-  FailedTransaction,
-}
-
-impl ReadyTag {
-  /// Protocol status byte.
-  #[inline]
-  pub const fn as_byte(self) -> u8 {
-    match self {
-      Self::Idle => b'I',
-      Self::InTransaction => b'T',
-      Self::FailedTransaction => b'E',
-    }
-  }
-}
-
-/// Per-session queue of `'A'` frames waiting for the idle boundary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionNotifyQueue {
-  /// Buffered frames.
-  pending: Vec<NotificationFrame>,
-  /// Whether a result set is currently streaming rows.
-  in_result_set: bool,
-  /// Number of `ReadyForQuery` boundaries observed.
-  ready_cnt: u64,
-}
-
-impl SessionNotifyQueue {
-  /// Creates an empty queue.
-  #[inline]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Buffers one frame; frames never travel mid-result-set.
-  #[inline]
-  pub fn push(&mut self, frame: NotificationFrame) {
-    self.pending.push(frame);
-  }
-
-  /// Marks the beginning of a result set.
-  #[inline]
-  pub fn begin_result_set(&mut self) {
-    self.in_result_set = true;
-  }
-
-  /// Marks the end of the data stream before `ReadyForQuery`.
-  #[inline]
-  pub fn end_result_set(&mut self) {
-    self.in_result_set = false;
-  }
-
-  /// Whether a result set is streaming.
-  #[inline]
-  pub const fn in_result_set(&self) -> bool {
-    self.in_result_set
-  }
-
-  /// Number of buffered frames.
-  #[inline]
-  pub fn pending_cnt(&self) -> usize {
-    self.pending.len()
-  }
-
-  /// Buffered frames, for inspection.
-  #[inline]
-  pub fn pending_frame_li(&self) -> &[NotificationFrame] {
-    &self.pending
-  }
-
-  /// Drains buffered frames without waiting for a protocol boundary.
-  #[inline]
-  pub fn drain_pending(&mut self) -> Vec<NotificationFrame> {
-    take(&mut self.pending)
-  }
-
-  /// Emits buffered frames strictly at `ReadyForQuery('I')`.
-  pub fn ready_for_query(&mut self, tag: ReadyTag) -> Vec<NotificationFrame> {
-    self.in_result_set = false;
-    self.ready_cnt = self.ready_cnt.saturating_add(1);
-    if tag == ReadyTag::Idle {
-      take(&mut self.pending)
-    } else {
-      Vec::new()
-    }
-  }
 }

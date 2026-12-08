@@ -6,13 +6,7 @@
 //! dehydrates itself as soon as it reaches `ReadyForQuery('I')` with empty
 //! buffers.
 
-use core::{
-  future::Future,
-  mem::take,
-  pin::{Pin, pin},
-  slice,
-  time::Duration,
-};
+use core::{mem::take, pin::pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
@@ -36,7 +30,7 @@ use hio::{
   time::{sleep, sleep_until, timeout},
 };
 use hipstr::LocalHipStr;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use crate::{
   ADMIN_SHUTDOWN_MSG,
@@ -49,8 +43,8 @@ use crate::{
   timeout::{self, TimeoutState},
 };
 
-/// Time allowed for the driver to retire a cancelled readiness poll before the
-/// idle socket is detached.
+/// Time the reactor needs to retire a cancelled readiness poll before the idle
+/// socket may join the parked set.
 const GRACE_SETTLE: Duration = Duration::from_millis(1);
 /// Flush the row set once the pending write buffer reaches this size.
 const RESULT_FLUSH_BYTES: usize = 256 * 1024;
@@ -60,21 +54,6 @@ const PORTAL_LIMIT: usize = 4096;
 const BUF_HIGH_WATER: usize = 256 * 1024;
 /// Capacity a reclaimed buffer shrinks back to.
 const BUF_LOW_WATER: usize = 64 * 1024;
-
-/// Builds and boxes one session hand-off outside the caller's async frame.
-///
-/// A debug-profile frame dispatch (simple query, parse, bind, execute) spans
-/// several hundred kilobytes because every message arm carries its own future
-/// state. Boxing the hand-off keeps the driver's poll frames within the default
-/// 2 MiB test-thread stack.
-#[inline(never)]
-pub(crate) fn pinned<'a, F, Fut>(make: F) -> Pin<Box<Fut>>
-where
-  F: FnOnce() -> Fut + 'a,
-  Fut: Future + 'a,
-{
-  Box::pin(make())
-}
 
 /// One active PostgreSQL session.
 pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
@@ -106,12 +85,16 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   param_status: Vec<(String, String)>,
   /// Prepared statements.
   prep: PrepTable,
+  /// Restored statements the executor has not parsed again yet.
+  pending_parse: HashSet<LocalHipStr<'static>>,
   /// Portal-to-statement bindings used when describing utility statements.
   portal_stmt: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
   /// Current transaction state.
   txn: TransactionStatus,
   /// Whether an extended-query batch is incomplete.
   in_pipeline: bool,
+  /// Whether the current pipeline owns an implicit transaction.
+  pipeline_batch: bool,
   /// Whether errors are skipped until the next `Sync`.
   skip_until_sync: bool,
   /// Whether replication commands are accepted.
@@ -148,10 +131,10 @@ pub(crate) mod seed;
 mod simple;
 pub(crate) mod text;
 
-use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
+use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
-  PREP_CAP, has_unquoted_semicolon, is_set_local, output_syncs_guc, prep_upsert, send_field_list,
-  send_show_description, show_setting_key, sql_is_batchable, sql_syncs_guc,
+  PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
+  show_setting_key, sql_is_batchable, sql_syncs_guc,
 };
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
@@ -177,6 +160,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       resumed,
       guc,
       prep,
+      pending_parse,
       managed_read,
       idle_cancel,
       driver_abort,
@@ -203,9 +187,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       guc,
       param_status,
       prep,
+      pending_parse,
       portal_stmt: HashMap::default(),
       txn: TransactionStatus::Idle,
       in_pipeline: false,
+      pipeline_batch: false,
       skip_until_sync: false,
       replication,
       last_activity: Instant::now(),
@@ -252,6 +238,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       resumed: false,
       guc: GucState::new(),
       prep: PrepTable::default(),
+      pending_parse: HashSet::default(),
       managed_read: true,
       idle_cancel: idle_cancel_map(),
       driver_abort: AbortSource::new().token(),
@@ -274,23 +261,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   #[doc(hidden)]
   pub async fn flush(&mut self) -> Result<()> {
     Ok(self.conn.flush().await?)
-  }
-
-  /// Sends every notification queued for this session and reports whether any
-  /// frame was written.
-  fn send_notification_li(&mut self) -> Result<bool> {
-    let notification_li = self.session.take_notification_li();
-    for item in &notification_li {
-      encode::send_be(
-        &mut self.conn,
-        &BeMessage::NotificationResponse {
-          process_id: item.process_id,
-          channel: item.channel.as_str(),
-          payload: item.payload.as_str(),
-        },
-      )?;
-    }
-    Ok(!notification_li.is_empty())
   }
 
   /// Runs the session until it dehydrates or closes.
@@ -423,8 +393,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             Either::Left(Ok(Ok(()))) => {}
             Either::Left(Ok(Err(err))) => return Err(err.into()),
             Either::Left(Err(_)) => {
-              // The cancelled readiness poll is retired by the driver on its
-              // next tick; let that tick run before the socket is detached.
+              // A cancelled readiness poll stays registered until the reactor
+              // retires it, and the idle set rejects a socket with a pending
+              // registration. One settle millisecond keeps park from failing.
               sleep(GRACE_SETTLE).await;
               return Ok(LoopEnd::Idle);
             }
@@ -451,7 +422,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.last_activity = Instant::now();
           let control = self.handle_payload(tag).await?;
           let notified = self.send_notification_li()?;
-          if notified || self.conn.stream.buffered_in() == 0 {
+          // A pipeline accumulates every response until `Sync`, `Flush` or the
+          // write threshold, so a multi-statement batch leaves in one write.
+          let coalesce = self.in_pipeline && self.conn.stream.pending_out() < RESULT_FLUSH_BYTES;
+          if notified || (!coalesce && self.conn.stream.buffered_in() == 0) {
             self.conn.flush().await?;
           }
           // Idle-in-transaction time is measured from the end of the response,
@@ -459,9 +433,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.last_activity = Instant::now();
           if self.read_buf.capacity() > BUF_HIGH_WATER {
             self.read_buf.shrink_to(BUF_LOW_WATER);
-          }
-          if self.conn.scratch.capacity() > BUF_HIGH_WATER {
-            self.conn.scratch.shrink_to(BUF_LOW_WATER);
           }
           match control {
             Control::Continue => {}
@@ -536,12 +507,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       // allocation-free in steady state.
       FeMessage::Query { query } => pinned(|| self.simple_query(query)).await,
       FeMessage::Parse(parse) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
         self.in_pipeline = true;
         self
           .do_parse(parse.statement, parse.query, &parse.param_oid_li)
           .await
       }
       FeMessage::Bind(bind) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
         self.in_pipeline = true;
         self
           .do_bind(
@@ -554,14 +531,23 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           .await
       }
       FeMessage::Describe(describe) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
         self.in_pipeline = true;
         self.do_describe(describe.target, describe.name).await
       }
       FeMessage::Execute(execute) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
         self.in_pipeline = true;
         self.do_execute(execute.portal, execute.max_row).await
       }
       FeMessage::Close(close) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
         self.in_pipeline = true;
         self.do_close(close.target, close.name).await
       }
@@ -729,7 +715,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   }
 
   /// Replaces an aborted registration so a later statement starts cleanly.
+  ///
+  /// A live registration is left untouched: re-arming it would drop a cancel
+  /// that races the end of the previous statement.
   fn rearm_cancel(&mut self) {
+    if !self.cancel.token.is_aborted() {
+      return;
+    }
     self.registry.remove(self.pid);
     self.cancel.token = reregister(
       &self.registry,

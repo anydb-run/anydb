@@ -1,9 +1,9 @@
-//! Encode startup and query traffic, then decode it through the frame splitter.
+//! Encode startup and query traffic, then decode it again.
 
 use anydb_base::{Datum, SqlType};
 use anydb_pg_proto::{
-  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, FrameDecoder, ProtoError, ProtocolVersion,
-  Result, StartupParamBuilder, encode_array_binary, encode_datum_binary,
+  AuthKind, DecodeBuf, FeMessage, FeStartupPacket, ProtoError, ProtocolVersion, Result,
+  StartupParamBuilder, encode_array_binary, encode_datum_binary,
 };
 
 fn main() -> Result<()> {
@@ -23,30 +23,19 @@ fn main() -> Result<()> {
   let parsed = FeStartupPacket::parse(&mut input)?.ok_or(ProtoError::BadValue("startup packet"))?;
   assert_eq!(parsed, startup, "startup packet round trip");
 
-  // Query and Sync arrive as two coalesced frames; the decoder yields them one
-  // at a time even when the read is split at an arbitrary byte boundary.
+  // Query and Sync are two consecutive frames; the parser yields them one at a
+  // time from the same borrowed input.
   let mut wire = Vec::new();
   FeMessage::Query { query: "SELECT 1" }.encode(&mut wire)?;
   FeMessage::Sync.encode(&mut wire)?;
-  let mut decoder = FrameDecoder::with_default_limit();
-  // The query arrives before the password exchange completes, so the decoder
-  // still applies the pre-authentication frame cap.
-  decoder.limit_unauth();
-  for chunk in wire.chunks(3) {
-    decoder.feed(chunk)?;
-  }
-  {
-    let message = decoder
-      .take_fe(AuthKind::Password)?
-      .ok_or(ProtoError::BadValue("query frame"))?;
-    assert_eq!(message, FeMessage::Query { query: "SELECT 1" });
-  }
-  {
-    let message = decoder
-      .take_fe(AuthKind::Password)?
-      .ok_or(ProtoError::BadValue("sync frame"))?;
-    assert_eq!(message, FeMessage::Sync);
-  }
+  let mut input = wire.as_slice();
+  let message = FeMessage::parse_with(&mut input, AuthKind::Password)?
+    .ok_or(ProtoError::BadValue("query frame"))?;
+  assert_eq!(message, FeMessage::Query { query: "SELECT 1" });
+  let message = FeMessage::parse_with(&mut input, AuthKind::Password)?
+    .ok_or(ProtoError::BadValue("sync frame"))?;
+  assert_eq!(message, FeMessage::Sync);
+  assert!(input.is_empty());
 
   // Extension integers use stable OIDs and big-endian binary values.
   let mut binary = Vec::new();
