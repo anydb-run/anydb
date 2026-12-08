@@ -177,7 +177,9 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   ) -> Result<u64> {
     ctx.checkpoint().await?;
     let col_ty = &chunk.col_ty;
-    let row_li = chunk.row_slice();
+    let row_li: Vec<DataRow> = (0..chunk.row_len())
+      .filter_map(|row| chunk.row(row))
+      .collect();
     let (filter_raw, filter_tag) = match &filter_kind {
       RunFilterKind::None => (None, 0),
       RunFilterKind::Hash { key_col, ty } => {
@@ -196,7 +198,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
       RunFilterKind::Sorted { key_col_li } => {
         let mut hash_li = Vec::with_capacity(row_li.len().saturating_mul(2));
         let mut previous: Option<Vec<u8>> = None;
-        for row in row_li {
+        for row in &row_li {
           let key = sorted_key(row, key_col_li)?;
           push_prefix_hash_after(previous.as_deref(), &key, DEFAULT_MAX_LEN, &mut hash_li);
           previous = Some(key);

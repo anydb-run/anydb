@@ -2,19 +2,21 @@
 
 use std::{cell::RefCell, error, rc::Rc};
 
+use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  Compiler, DataRow, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec, SequenceState,
-  ValuesExec,
+  AutoIdCache, Compiler, DataRow, ExecContext, LeafBuilder, NoSysViewProvider, PhysExec,
+  SequenceExec, SequenceMeta, SequenceState, ValuesExec,
 };
 use anydb_expr::ExprNode;
+use anydb_kv::{KvBackend, MockCluster, MockTiKvClient};
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, ExprTy, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanId, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaMeta, Slot,
-  TableSnapshot,
+  OFFLINE_TENANT_ID, PlanId, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaMeta, SequenceCall,
+  SequenceCallKind, Slot, TableSnapshot,
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
@@ -24,6 +26,9 @@ use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Session sequence state shared across statements.
+type SequenceCell = Rc<RefCell<SequenceState>>;
 
 const SCHEMA_ID: SchemaId = SchemaId::new(2);
 
@@ -147,7 +152,7 @@ fn item(expr: IrExpr) -> SelectItem {
 async fn run_with_state<L: LeafBuilder + 'static>(
   plan: &PlanIr,
   leaf: L,
-  state: Rc<RefCell<SequenceState>>,
+  state: SequenceCell,
   ctx: &mut ExecContext<OracleDialect, NoSysViewProvider>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
   let mut exec =
@@ -180,7 +185,7 @@ async fn run<L: LeafBuilder + 'static>(
 fn session_sequence_state_continues_across_statements() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let state = Rc::new(RefCell::new(SequenceState::new()));
+    let state: SequenceCell = Rc::new(RefCell::new(SequenceState::new()));
     let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty())
       .with_sequence_state(Rc::clone(&state));
 
@@ -270,7 +275,7 @@ fn empty_text_literal_parameter_reads_as_null_under_oracle() -> TestResult {
 fn compiler_sequence_state_alone_keeps_nextval_monotonic() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let state = Rc::new(RefCell::new(SequenceState::new()));
+    let state: SequenceCell = Rc::new(RefCell::new(SequenceState::new()));
     let plan = bind(
       &[],
       &select(vec![item(sequence_call("NEXTVAL", "SEQ"))], Vec::new()),
@@ -286,4 +291,97 @@ fn compiler_sequence_state_alone_keeps_nextval_monotonic() -> TestResult {
     );
     Ok(())
   })
+}
+
+fn distributed_sequence_state() -> Result<SequenceCell, Box<dyn error::Error>> {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb")?;
+  let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
+  let store = TiKvAutoIdStore::new(Rc::new(client));
+  let cache = AutoIdCache::TiKv(BoundedAutoIdCache::new(store, AutoIdCfg::default())?);
+  Ok(Rc::new(RefCell::new(
+    SequenceState::new().with_auto_id(Rc::new(cache)),
+  )))
+}
+
+#[test]
+fn distributed_sequence_state_advances_from_the_durable_window() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let state = distributed_sequence_state()?;
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![OwnedDatum::Int8(0)]; 5],
+    )));
+    let exec = SequenceExec::new(
+      input,
+      vec![SqlType::Int8, SqlType::Int8],
+      vec![SequenceCall {
+        kind: SequenceCallKind::NextVal,
+        name: String::from("SEQ"),
+      }],
+    )?
+    .with_state(Rc::clone(&state));
+    let mut exec = PhysExec::Sequence(exec);
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut value_li = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      value_li.extend(
+        chunk
+          .into_row_li()
+          .into_iter()
+          .filter_map(|row| match row.get(1) {
+            Some(OwnedDatum::Int8(value)) => Some(*value),
+            _ => None,
+          }),
+      );
+    }
+    assert_eq!(value_li.len(), 5);
+    assert!(value_li.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn standalone_sequence_meta_cycles_inside_its_bounds() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![OwnedDatum::Int8(0)]; 4],
+    )));
+    let exec = SequenceExec::new(
+      input,
+      vec![SqlType::Int8, SqlType::Int8],
+      vec![SequenceCall {
+        kind: SequenceCallKind::NextVal,
+        name: String::from("SEQ"),
+      }],
+    )?
+    .with_meta(SequenceMeta {
+      start: 10,
+      increment: 5,
+      min_value: 10,
+      max_value: 20,
+      cycle: true,
+    });
+    let mut exec = PhysExec::Sequence(exec);
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut value_li = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      value_li.extend(
+        chunk
+          .into_row_li()
+          .into_iter()
+          .filter_map(|row| match row.get(1) {
+            Some(OwnedDatum::Int8(value)) => Some(*value),
+            _ => None,
+          }),
+      );
+    }
+    assert_eq!(value_li, vec![10, 15, 20, 10]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }

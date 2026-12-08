@@ -170,7 +170,7 @@ fn zero_column_rows_roundtrip() -> TestResult {
       .await?
       .ok_or("run is missing")?;
     assert_eq!(chunk.row_len(), 2);
-    assert!(chunk.row_slice().iter().all(Vec::is_empty));
+    assert!(chunk.into_row_li().iter().all(Vec::is_empty));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

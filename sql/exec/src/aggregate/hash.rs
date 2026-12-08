@@ -292,10 +292,10 @@ impl AggregateExec {
         let mut global = self.new_state();
         while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
           ctx.checkpoint().await?;
-          for row in chunk.row_slice() {
+          for row in chunk.into_row_li() {
             feed_group_row_opt(
               &self.agg_li,
-              row,
+              &row,
               &mut global,
               &mut distinct_key_buf,
               has_bound,
@@ -401,9 +401,11 @@ impl AggregateExec {
         buffer.push(row);
       }
       if buffer_byte > work_mem {
-        let mut next_manager = self.spill.take().unwrap_or_else(|| {
-          SpillManager::new(SpillBackend::Mem(MemSpillDevice::new()), work_mem)
-        });
+        // A session that never configured a spill device must fail instead of
+        // silently moving the partition into a second unbounded memory table.
+        let Some(mut next_manager) = self.spill.take() else {
+          return Err(Error::WorkMemExceeded);
+        };
         partition_group_row_li(&mut next_manager, set, take(&mut buffer), &input_ty, ctx).await?;
         buffer_byte = 0;
         manager = Some(next_manager);

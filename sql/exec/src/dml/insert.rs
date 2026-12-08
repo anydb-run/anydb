@@ -119,7 +119,16 @@ impl InsertExec {
             .all(|(col, value)| *col != auto_col || value.is_null())
         })
       });
-      let defer = self.auto_id.as_ref().is_some_and(|auto| auto.defer);
+      let host = DmlHost::new(&self.store);
+      let defer = self.auto_id.as_ref().is_some_and(|auto| {
+        host.defer_auto_id(
+          auto,
+          self.conflict.as_deref(),
+          self.conflict_target.as_deref(),
+          &self.cfg.table_col_li,
+          &self.cfg.pk_col_li,
+        )
+      });
       let mut allocated = None;
       if !auto_missing || !defer {
         allocated = self
@@ -159,7 +168,7 @@ impl InsertExec {
           .await?;
         continue;
       }
-      validate_not_null(&self.store, &self.cfg.table_col_li, &full_row)?;
+      DmlHost::new(&self.store).validate_row(&self.cfg.table_col_li, &full_row)?;
       if let Some(check) = &self.check
         && !check.matches_in(&full_row, ctx)?
       {
@@ -291,8 +300,7 @@ impl InsertExec {
   }
 
   fn handle_of(&self, full_row: &[OwnedDatum]) -> Result<Handle> {
-    handle_of_row(
-      &self.store,
+    DmlHost::new(&self.store).resolve_handle(
       &self.cfg.table_col_li,
       full_row,
       &self.cfg.pk_col_li,
@@ -416,7 +424,7 @@ impl InsertExec {
         if conflict.skip_unchanged_update && updated.as_slice() == existing_row {
           return Ok(());
         }
-        validate_not_null(&self.store, &self.store.full_projection(), &updated)?;
+        DmlHost::new(&self.store).validate_row(&self.store.full_projection(), &updated)?;
         if let Some(check) = &conflict.check
           && !check.matches_in(&updated, ctx)?
         {

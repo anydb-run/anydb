@@ -196,6 +196,10 @@ pub enum Error {
   /// `CURRVAL` ran before any `NEXTVAL` in the session.
   #[error("sequence {0} CURRVAL has not been defined in this session")]
   CurrvalBeforeNextval(String),
+
+  /// A standalone sequence reached its declared bound without `CYCLE`.
+  #[error("sequence {0} has reached its maximum or minimum value")]
+  SequenceExhausted(String),
 }
 
 impl Error {
@@ -233,6 +237,7 @@ impl Error {
       Self::HierarchyCycle => "54001",
       Self::HierarchyDepth => "54001",
       Self::CurrvalBeforeNextval(_) => "55000",
+      Self::SequenceExhausted(_) => "2200H",
       Self::PolicyViolation => anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::LimitExceedsTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,

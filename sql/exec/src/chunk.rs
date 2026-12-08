@@ -1,10 +1,11 @@
-//! Row batches exchanged by the pull executor.
+//! Column batches exchanged by the pull executor.
 //!
-//! Rows are owned [`OwnedDatum`] lanes grouped by column, so an operator can
-//! project or filter one batch without touching the storage layer. Batches are
-//! bounded by [`DEFAULT_CHUNK_ROW_CNT`]; a larger input is split by the source.
+//! Values are owned [`OwnedDatum`] lanes stored one vector per column, so a
+//! filter, projection or aggregate reads a whole lane without touching the
+//! storage layer or transposing the batch. Batches are bounded by
+//! [`DEFAULT_CHUNK_ROW_CNT`]; a larger input is split by the source.
 
-use core::mem::take;
+use core::mem::{replace, take};
 
 use anydb_base::{OwnedDatum, SqlType};
 
@@ -54,24 +55,30 @@ pub(crate) fn take_row_slice(
 
 /// Micro-batch produced by an executor.
 ///
-/// Stored row-major (`Vec<DataRow>`) so scans, filters, aggregates and joins
-/// exchange batches without per-operator column/row transposes.
+/// Stored column-major so an operator can scan one lane per vector, while the
+/// row accessors stay available for expression evaluation. `len` counts every
+/// materialized row, including batches whose schema has no columns, and
+/// `cursor` marks the first live row.
 #[derive(Debug, Clone, Default)]
 pub struct DataChunk {
   /// Declared output types, one per column.
   pub col_ty: Vec<SqlType>,
-  /// Materialized rows starting at `cursor`.
-  row_li: Vec<DataRow>,
-  /// Front cursor enabling O(1) `split_off_front`.
+  /// One value lane per column, aligned by row index.
+  col_li: Vec<Vec<OwnedDatum>>,
+  /// Total materialized rows, including rows before `cursor`.
+  len: usize,
+  /// Front cursor enabling O(1) draining of the live rows.
   cursor: usize,
 }
 
 impl DataChunk {
   /// Creates an empty batch with the given schema.
   pub fn new(col_ty: Vec<SqlType>) -> Self {
+    let col_li = (0..col_ty.len()).map(|_| Vec::new()).collect();
     Self {
       col_ty,
-      row_li: Vec::new(),
+      col_li,
+      len: 0,
       cursor: 0,
     }
   }
@@ -82,37 +89,38 @@ impl DataChunk {
     if col_li.len() != col_ty.len() || col_li.iter().any(|col| col.len() != row_len) {
       return Err(Error::RowWidth);
     }
-    let col_len = col_ty.len();
-    let mut row_li: Vec<DataRow> = (0..row_len).map(|_| Vec::with_capacity(col_len)).collect();
-    for col in col_li {
-      for (out, value) in row_li.iter_mut().zip(col) {
-        out.push(value);
-      }
-    }
     Ok(Self {
       col_ty,
-      row_li,
+      col_li,
+      len: row_len,
       cursor: 0,
     })
   }
 
-  /// Builds a batch from rows laid out by record in O(1) without transposing.
+  /// Builds a batch from rows laid out by record.
   pub fn from_row_li(col_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Result<Self> {
     let width = col_ty.len();
     if row_li.iter().any(|row| row.len() != width) {
       return Err(Error::RowWidth);
     }
-    Ok(Self {
-      col_ty,
-      row_li,
-      cursor: 0,
-    })
+    let len = row_li.len();
+    let mut chunk = Self::new(col_ty);
+    for col in &mut chunk.col_li {
+      col.reserve(len);
+    }
+    for row in row_li {
+      for (col, value) in chunk.col_li.iter_mut().zip(row) {
+        col.push(value);
+      }
+    }
+    chunk.len = len;
+    Ok(chunk)
   }
 
   /// Number of live rows.
   #[inline]
   pub fn row_len(&self) -> usize {
-    self.row_li.len().saturating_sub(self.cursor)
+    self.len.saturating_sub(self.cursor)
   }
 
   /// Number of columns.
@@ -124,36 +132,59 @@ impl DataChunk {
   /// Whether the batch holds no rows.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.cursor >= self.row_li.len()
+    self.cursor >= self.len
   }
 
-  /// Borrows the live rows as a slice.
+  /// Borrows the live values of one column.
   #[inline]
-  pub fn row_slice(&self) -> &[DataRow] {
-    &self.row_li[self.cursor.min(self.row_li.len())..]
+  pub fn col_slice(&self, col: usize) -> Option<&[OwnedDatum]> {
+    let lane = self.col_li.get(col)?;
+    Some(&lane[self.cursor.min(self.len)..self.len])
   }
 
   /// Borrows one value.
   #[inline]
   pub fn value(&self, row: usize, col: usize) -> Option<&OwnedDatum> {
-    self.row_li.get(self.cursor.saturating_add(row))?.get(col)
+    let index = self.cursor.checked_add(row)?;
+    if index >= self.len {
+      return None;
+    }
+    self.col_li.get(col)?.get(index)
   }
 
-  /// Clones one row as a contiguous value list.
+  /// Materializes one row as a contiguous value list.
   pub fn row(&self, row: usize) -> Option<DataRow> {
-    self.row_li.get(self.cursor.saturating_add(row)).cloned()
+    let index = self.cursor.checked_add(row)?;
+    if index >= self.len {
+      return None;
+    }
+    Some(
+      self
+        .col_li
+        .iter()
+        .map(|col| col.get(index).cloned().unwrap_or(OwnedDatum::Null))
+        .collect(),
+    )
   }
 
-  /// Moves all live rows out of the batch without transposing or cloning.
+  /// Moves all live rows out of the batch as record-oriented rows.
   pub fn into_row_li(mut self) -> Vec<DataRow> {
-    if self.cursor == 0 {
-      return self.row_li;
+    let start = self.cursor.min(self.len);
+    let row_len = self.len.saturating_sub(start);
+    let col_cnt = self.col_li.len();
+    let col_li = take(&mut self.col_li);
+    self.len = 0;
+    self.cursor = 0;
+    if col_cnt == 0 {
+      return vec![Vec::new(); row_len];
     }
-    if self.cursor >= self.row_li.len() {
-      return Vec::new();
+    let mut out: Vec<DataRow> = (0..row_len).map(|_| Vec::with_capacity(col_cnt)).collect();
+    for col in col_li {
+      for (row, value) in out.iter_mut().zip(col.into_iter().skip(start)) {
+        row.push(value);
+      }
     }
-    self.row_li.drain(..self.cursor);
-    self.row_li
+    out
   }
 
   /// Appends one row after validating its width.
@@ -161,7 +192,10 @@ impl DataChunk {
     if row.len() != self.col_ty.len() {
       return Err(Error::RowWidth);
     }
-    self.row_li.push(row);
+    for (col, value) in self.col_li.iter_mut().zip(row) {
+      col.push(value);
+    }
+    self.len = self.len.saturating_add(1);
     Ok(())
   }
 
@@ -172,7 +206,8 @@ impl DataChunk {
         "cannot change the schema of a non-empty batch",
       ));
     }
-    self.row_li.clear();
+    self.col_li = (0..col_ty.len()).map(|_| Vec::new()).collect();
+    self.len = 0;
     self.cursor = 0;
     self.col_ty = col_ty;
     Ok(())
@@ -180,28 +215,46 @@ impl DataChunk {
 
   /// Keeps only rows for which `keep` returns true, preserving order.
   pub fn retain<F: FnMut(usize, &[OwnedDatum]) -> bool>(&mut self, mut keep: F) {
-    if self.cursor > 0 {
-      if self.cursor >= self.row_li.len() {
-        self.row_li.clear();
-      } else {
-        self.row_li.drain(..self.cursor);
+    let live = self.row_len();
+    let start = self.cursor.min(self.len);
+    let mut kept = Vec::with_capacity(live);
+    for row in 0..live {
+      let value_li: DataRow = self
+        .col_li
+        .iter()
+        .map(|col| {
+          col
+            .get(start.saturating_add(row))
+            .cloned()
+            .unwrap_or(OwnedDatum::Null)
+        })
+        .collect();
+      if keep(row, &value_li) {
+        kept.push(start.saturating_add(row));
       }
-      self.cursor = 0;
     }
-    let mut index = 0_usize;
-    self.row_li.retain(|row| {
-      let ok = keep(index, row);
-      index += 1;
-      ok
-    });
+    let mut col_li: Vec<Vec<OwnedDatum>> = (0..self.col_li.len())
+      .map(|_| Vec::with_capacity(kept.len()))
+      .collect();
+    for index in kept.iter().copied() {
+      for (col, out) in self.col_li.iter_mut().zip(&mut col_li) {
+        if let Some(value) = col.get_mut(index) {
+          out.push(replace(value, OwnedDatum::Null));
+        }
+      }
+    }
+    self.col_li = col_li;
+    self.len = kept.len();
+    self.cursor = 0;
   }
 
   /// Truncates the batch to `row_len` live rows.
   pub fn truncate(&mut self, row_len: usize) {
-    let target = self.cursor.saturating_add(row_len);
-    if target < self.row_li.len() {
-      self.row_li.truncate(target);
+    let target = self.cursor.saturating_add(row_len).min(self.len);
+    for col in &mut self.col_li {
+      col.truncate(target);
     }
+    self.len = target;
   }
 
   /// Splits off at most `row_cnt` leading rows into a new batch.
@@ -212,31 +265,32 @@ impl DataChunk {
     }
     let take_cnt = row_cnt.min(live);
     let col_ty = self.col_ty.clone();
+    let start = self.cursor;
+    let end = start.saturating_add(take_cnt);
     if take_cnt == live {
-      let row_li = if self.cursor == 0 {
-        take(&mut self.row_li)
-      } else {
-        let mut moved = take(&mut self.row_li);
-        moved.drain(..self.cursor);
-        self.cursor = 0;
-        moved
-      };
+      let col_li = take(&mut self.col_li);
+      self.len = 0;
+      self.cursor = 0;
       return Ok(Some(Self {
         col_ty,
-        row_li,
-        cursor: 0,
+        col_li,
+        len: end,
+        cursor: start,
       }));
     }
-    let start = self.cursor;
-    let end = start + take_cnt;
-    let mut head = Vec::with_capacity(take_cnt);
-    for slot in &mut self.row_li[start..end] {
-      head.push(take(slot));
+    let mut head_col_li = Vec::with_capacity(self.col_li.len());
+    for col in &mut self.col_li {
+      let tail = col.split_off(end);
+      let head = col.split_off(start);
+      *col = tail;
+      head_col_li.push(head);
     }
-    self.cursor = end;
+    self.len = self.len.saturating_sub(end);
+    self.cursor = 0;
     Ok(Some(Self {
       col_ty,
-      row_li: head,
+      col_li: head_col_li,
+      len: take_cnt,
       cursor: 0,
     }))
   }
@@ -244,6 +298,8 @@ impl DataChunk {
 
 impl PartialEq for DataChunk {
   fn eq(&self, other: &Self) -> bool {
-    self.col_ty == other.col_ty && self.row_slice() == other.row_slice()
+    self.col_ty == other.col_ty
+      && self.row_len() == other.row_len()
+      && (0..self.col_ty.len()).all(|col| self.col_slice(col) == other.col_slice(col))
   }
 }

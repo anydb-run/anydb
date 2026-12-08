@@ -180,8 +180,8 @@ async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi>(
   if let Some(mut inner) = exists.inner.take() {
     while let Some(chunk) = next_boxed(&mut inner, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.row_slice() {
-        if encode_inner_key_into(&exists.inner_key_li, row, &mut key_buf, ctx)?
+      for row in chunk.into_row_li() {
+        if encode_inner_key_into(&exists.inner_key_li, &row, &mut key_buf, ctx)?
           && !set.contains(&key_buf)
         {
           set.insert(key_buf.clone());
@@ -222,15 +222,15 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
   if let Some(mut inner) = agg.inner.take() {
     while let Some(chunk) = next_boxed(&mut inner, ctx).await? {
       ctx.checkpoint().await?;
-      for row in chunk.row_slice() {
-        if !encode_inner_key_into(&agg.inner_key_li, row, &mut key_buf, ctx)? {
+      for row in chunk.into_row_li() {
+        if !encode_inner_key_into(&agg.inner_key_li, &row, &mut key_buf, ctx)? {
           continue;
         }
         if let Some(state) = state_map.get_mut(key_buf.as_slice()) {
-          feed_group_row(&agg.agg_li, row, state, &mut distinct_key_buf, ctx)?;
+          feed_group_row(&agg.agg_li, &row, state, &mut distinct_key_buf, ctx)?;
         } else {
           let mut state = new_group_state(&agg.agg_li);
-          feed_group_row(&agg.agg_li, row, &mut state, &mut distinct_key_buf, ctx)?;
+          feed_group_row(&agg.agg_li, &row, &mut state, &mut distinct_key_buf, ctx)?;
           state_map.insert(key_buf.clone(), state);
         }
       }

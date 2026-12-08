@@ -56,9 +56,9 @@ pub use ddl::{
   ddl_pre_commit, reset_ceiling, resolve_budget, txn_ddl_policy, validate_timeout_set,
 };
 pub use dml::{
-  AutoIdCache, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg, DeleteExec, InsertCfg,
-  InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, ReturningSpec, UpdateCfg,
-  UpdateExec, defer_auto_id_default, deferred_auto_id,
+  AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg,
+  DeleteExec, DmlHost, DmlHostSpi, InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec,
+  MergeWhen, ReturningSpec, UpdateCfg, UpdateExec, defer_auto_id_default, deferred_auto_id,
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
@@ -89,7 +89,7 @@ pub use scan::{
   decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_for_col_li,
   encode_pk_handle_ordered, pk_col_li, pk_handle_of_value, project_row,
 };
-pub use sequence::{SequenceExec, SequenceState};
+pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
   HioSpillDevice, MemSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager,
   SpillRun, SpillRunReader, decode_row_li, encode_row_li, sorted_key,
