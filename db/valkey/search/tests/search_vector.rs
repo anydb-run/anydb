@@ -1,3 +1,4 @@
+use anydb_fts_core::TsConfig;
 mod common;
 
 use anydb_valkey_search::{
@@ -294,7 +295,7 @@ fn honors_descending_distance_sort() {
 fn knn_applies_inkey_and_filter_before_truncating() {
   let engine = engine();
   block_on(async {
-    let mut schema = IndexSchema::new("idx", anydb_fts_core::TsConfig::Simple).unwrap();
+    let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
     schema.add_numeric("price").unwrap();
     schema
       .add_vector("vec", VectorAlgo::Hnsw, 2, VectorMetric::L2)
@@ -355,7 +356,7 @@ fn return_projects_default_and_aliased_distance_fields() {
 fn vector_range_scans_every_document() {
   let engine = engine();
   block_on(async {
-    let mut schema = IndexSchema::new("idx", anydb_fts_core::TsConfig::Simple).unwrap();
+    let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
     schema
       .add_vector("vec", VectorAlgo::Hnsw, 2, VectorMetric::L2)
       .unwrap();
