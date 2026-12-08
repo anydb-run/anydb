@@ -5,6 +5,20 @@ use core::cell::Cell;
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
+  /// Runs one plan while honoring the session cancel token.
+  pub(super) async fn run_plan_cancellable(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+    match self.cancel_token() {
+      Some(token) => match select(Box::pin(self.run_plan(req)), token.aborted()).await {
+        Either::Left(outcome) => outcome,
+        Either::Right(()) => {
+          let _ = self.abort_statement().await;
+          Err(self.remote_cancel_diag())
+        }
+      },
+      None => Box::pin(self.run_plan(req)).await,
+    }
+  }
+
   pub(super) async fn run_plan(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
     Box::pin(async move {
       let PlanRunReq {
@@ -22,6 +36,9 @@ impl EmbedSqlSession {
         result_fmt_li,
         catalog,
       } = req;
+      // The previous statement may have recorded a fence hit; every run starts
+      // from a clean report of its own commit.
+      self.stale_schema_hit = false;
       let stmt_kind = plan.stmt_kind();
       // Keep the prepared column metadata behind its shared handle; the
       // result-encoding branch materializes owned vectors only when needed.
@@ -43,7 +60,6 @@ impl EmbedSqlSession {
           (Rc::new(name_li), Rc::new(ty_li), Rc::new(mod_li))
         }
       };
-      let out_col_cnt = col_ty_li.len();
       let explicit = self.txn_state == TransactionStatus::InTransaction;
       let schema_fence = plan_schema_fence(&plan, catalog.as_ref());
       // A fence verified within the lease is re-armed only when it expired.
@@ -54,6 +70,66 @@ impl EmbedSqlSession {
       } else {
         schema_fence.is_some_and(|fence| !self.engine.is_schema_fence_fresh(&fence, Instant::now()))
       };
+      // A plain Read Committed primary-key point select needs no transaction
+      // state: one snapshot read answers it, so the statement can skip
+      // `SqlTxn`, the bridge and the whole generic operator pipeline. A
+      // serializable statement keeps its transaction for SSI validation.
+      if !explicit
+        && self.txn.is_none()
+        && self.default_isolation_level().is_read_committed()
+        && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
+        && let Some(fast) = point_fast.as_ref()
+      {
+        let started = Instant::now();
+        let exec = execute_point_select_autocommit(
+          &self.engine,
+          fast,
+          &plan,
+          &param_li,
+          self.stmt_now_micro,
+          budget,
+        );
+        let outcome = match budget.effective_deadline() {
+          Some(deadline) => match timeout_at(deadline, exec).await {
+            Ok(res) => res,
+            Err(_) => {
+              let kind = budget
+                .expired_kind(Instant::now())
+                .unwrap_or(TimeoutKind::Statement);
+              Err(pg_error(kind.sqlstate(), kind.message()))
+            }
+          },
+          None => exec.await,
+        };
+        match outcome {
+          Ok(Some(mut row_li)) => {
+            let row_cnt = row_li.len();
+            self
+              .usage
+              .record_sql_cpu(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            self.metric.record_request();
+            self.encode_flat_row_li(
+              &mut row_li,
+              name_li,
+              col_ty_li,
+              col_tymod_li,
+              result_fmt_li,
+            )?;
+            self.out_tag = command_tag("SELECT", row_cnt);
+            if let Some(limit) = max_row {
+              self.apply_portal_limit(limit);
+            }
+            return Ok(());
+          }
+          Ok(None) => {}
+          Err(diag) => {
+            self
+              .usage
+              .record_sql_cpu(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            return Err(diag);
+          }
+        }
+      }
       if self.txn.is_none() {
         self.txn = Some(Rc::new(Mutex::new(
           self
@@ -115,6 +191,7 @@ impl EmbedSqlSession {
         pending_sql_cpu_us,
         usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&eval_effect),
+        stale_schema: Cell::new(false),
       };
 
       let root = plan.root();
@@ -241,6 +318,11 @@ impl EmbedSqlSession {
         },
         None => exec_fut.await,
       };
+      // The fast update path reports its own commit fence hit through the
+      // bridge; promote it to the session so an autocommit caller can replay.
+      if bridge.stale_schema.get() {
+        self.stale_schema_hit = true;
+      }
       drop(bridge);
       // The statement snapshot ends with the statement, so a later statement
       // of the same explicit transaction pins a fresh one.
@@ -331,14 +413,18 @@ impl EmbedSqlSession {
                   .record_schema_fence_verified(&fence, Instant::now());
               }
             }
-            self.release_xact_advisory().await;
-            let committed = self.notify_buf.commit();
-            self.engine.tier2.deliver_from(
-              u32::try_from(self.backend_pid()).unwrap_or(0),
-              self.auth.tenant_id,
-              self.auth.db_id,
-              &committed,
-            );
+            if self.engine.advisory.held_cnt() > 0 {
+              self.release_xact_advisory().await;
+            }
+            if !self.notify_buf.is_empty() {
+              let committed = self.notify_buf.commit();
+              self.engine.tier2.deliver_from(
+                u32::try_from(self.backend_pid()).unwrap_or(0),
+                self.auth.tenant_id,
+                self.auth.db_id,
+                &committed,
+              );
+            }
           } else {
             self.apply_guc_write_li(guc_write_li, budget).await?;
           }
@@ -380,36 +466,13 @@ impl EmbedSqlSession {
               .map(|row| row.iter().map(datum_text).collect())
               .collect();
           } else if !col_ty_li.is_empty() {
-            let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-            self.col_name_li = Rc::unwrap_or_clone(name_li);
-            self.out_flat_buf.clear();
-            self.out_flat_span_li.clear();
-            self
-              .out_flat_span_li
-              .reserve(row_li.len().saturating_mul(out_col_cnt));
-            for row in row_li.drain(..) {
-              for i in 0..out_col_cnt {
-                let Some(val) = row.get(i).filter(|v| !v.is_null()) else {
-                  self.out_flat_span_li.push((FLAT_NULL_START, 0));
-                  continue;
-                };
-                let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
-                let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
-                let start = self.out_flat_buf.len();
-                encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt)?;
-                let len = self.out_flat_buf.len() - start;
-                let start = u32::try_from(start)
-                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
-                let len = u32::try_from(len)
-                  .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
-                self.out_flat_span_li.push((start, len));
-              }
-              self.out_flat_row_cnt += 1;
-            }
-            self.out_flat_col_cnt = out_col_cnt;
-            self.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
-            self.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
-            self.col_fmt_li = col_fmt_li;
+            self.encode_flat_row_li(
+              &mut row_li,
+              name_li,
+              col_ty_li,
+              col_tymod_li,
+              result_fmt_li,
+            )?;
           } else {
             self.out_row_li.clear();
             self.col_tymod_li.clear();

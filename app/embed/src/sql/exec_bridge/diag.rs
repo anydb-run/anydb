@@ -1,6 +1,17 @@
 //! Executor error conversion and clock helpers.
 
+use anydb_catalog::Error as CatalogError;
+use anydb_store::Error as StoreError;
+
 use super::*;
+
+/// Whether `err` reports a commit-time schema-fence failure.
+pub(crate) fn is_schema_fence_err(err: &StoreError) -> bool {
+  matches!(
+    err,
+    StoreError::Catalog(CatalogError::SchemaFence { .. } | CatalogError::FenceTableMissing(_))
+  )
+}
 
 pub(crate) fn exec_diag(err: ExecError) -> Box<PgDiag> {
   if let ExecError::Base(base) = &err {

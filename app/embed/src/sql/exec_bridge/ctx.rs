@@ -1,6 +1,6 @@
 //! Execution context, query compilation and scan DAG planning.
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use std::time::Duration;
 
 use anydb_sysview::GucWrite;
@@ -53,6 +53,11 @@ pub(crate) struct BridgeCtx<'a> {
   pub usage_snapshot: OnceCell<UsageSnapshot>,
   /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
   pub effect: Rc<RefCell<EvalEffect>>,
+  /// Whether a fast-path commit hit the schema fence.
+  ///
+  /// The fast update path commits its own autocommit transaction, so it reports
+  /// the fence hit to [`EmbedSqlSession`] through this shared flag.
+  pub stale_schema: Cell<bool>,
 }
 
 impl BridgeCtx<'_> {

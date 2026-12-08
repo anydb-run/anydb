@@ -206,7 +206,7 @@ impl SqlSessionSpi for EmbedSqlSession {
         )
       })
     };
-    let catalog = self.catalog_snapshot(timeout).await?;
+    let mut catalog = self.catalog_snapshot(timeout).await?;
     if let Some((inferred_param_li, col_name_li, col_ty_li)) =
       self.cte_dml_describe(&catalog, text).await?
     {
@@ -228,7 +228,22 @@ impl SqlSessionSpi for EmbedSqlSession {
       }
       return Ok(());
     }
-    let epoch = self.engine.catalog_epoch();
+    let mut epoch = self.engine.catalog_epoch();
+    let mut bind_res = self.bind_cached(&catalog, text);
+    // A plan cached before a remote DDL can name a dropped table or column.
+    // Reloading the snapshot and binding once more turns that transient miss
+    // into a successful prepare instead of a spurious undefined-object error.
+    if let Err(diag) = &bind_res
+      && self.engine.real_client.is_some()
+      && self.txn_state == TransactionStatus::Idle
+      && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN)
+    {
+      let _ = self.engine.reload_catalog(timeout).await;
+      self.cached_catalog = None;
+      catalog = self.catalog_snapshot(timeout).await?;
+      epoch = self.engine.catalog_epoch();
+      bind_res = self.bind_cached(&catalog, text);
+    }
     let (
       trimmed_sql,
       col_name_li,
@@ -237,7 +252,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       inferred_param_li,
       can_fast_exec,
       cached_plan,
-    ) = match self.bind_cached(&catalog, text) {
+    ) = match bind_res {
       Ok(entry) => {
         let cached = Some(CachedPlan {
           epoch,

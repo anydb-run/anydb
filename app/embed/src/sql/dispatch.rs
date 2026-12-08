@@ -1,5 +1,7 @@
 //! Simple-statement dispatch and maintenance command handling.
 
+use core::cell::Cell;
+
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
@@ -238,6 +240,7 @@ impl EmbedSqlSession {
             pending_sql_cpu_us: 0,
             usage_snapshot: OnceCell::new(),
             effect: Rc::new(RefCell::new(EvalEffect::default())),
+            stale_schema: Cell::new(false),
           });
           Box::pin(try_exec_ddl(
             ddl::PluginDdl {

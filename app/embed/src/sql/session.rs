@@ -45,6 +45,7 @@ impl EmbedSqlSession {
       txn_start: None,
       stmt_now_micro: now_us(),
       txn_state: TransactionStatus::Idle,
+      stale_schema_hit: false,
       guc,
       prepared: HashMap::new(),
       portal: HashMap::new(),

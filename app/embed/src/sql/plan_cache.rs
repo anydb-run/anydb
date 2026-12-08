@@ -141,9 +141,29 @@ impl EmbedSqlSession {
       param_li,
       result_fmt_li,
     } = req;
-    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
-    let entry = self.bind_cached(&catalog, sql)?;
-    self
+    let mut catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let entry = match self.bind_cached(&catalog, sql) {
+      Ok(entry) => entry,
+      Err(diag)
+        if self.engine.real_client.is_some()
+          && self.txn_state == TransactionStatus::Idle
+          && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
+            || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN) =>
+      {
+        let _ = self.engine.reload_catalog(budget).await;
+        self.cached_catalog = None;
+        catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+        self.bind_cached(&catalog, sql)?
+      }
+      Err(diag) => return Err(diag),
+    };
+    // Only an autocommit statement on a real cluster replays after a stale
+    // schema fence; an explicit transaction must surface its own `40001`.
+    let retry_param_li = (self.engine.real_client.is_some()
+      && self.txn_state == TransactionStatus::Idle
+      && !param_li.is_empty())
+    .then(|| param_li.clone());
+    let outcome = self
       .run_plan(PlanRunReq {
         sql,
         plan: Rc::clone(&entry.plan),
@@ -157,8 +177,38 @@ impl EmbedSqlSession {
         max_row,
         param_li,
         result_fmt_li,
-        catalog,
+        catalog: Rc::clone(&catalog),
       })
-      .await
+      .await;
+    if outcome.is_err()
+      && self.engine.real_client.is_some()
+      && self.txn_state == TransactionStatus::Idle
+      && self.stale_schema_hit
+    {
+      self.stale_schema_hit = false;
+      self.cached_catalog = None;
+      let _ = self.engine.reload_catalog(budget).await;
+      let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+      let entry = self.bind_cached(&catalog, sql)?;
+      self.reset_output();
+      return self
+        .run_plan(PlanRunReq {
+          sql,
+          plan: Rc::clone(&entry.plan),
+          point_fast: entry.point_fast.clone(),
+          point_update: entry.point_update.clone(),
+          col_name_li: Some(Rc::clone(&entry.col_name_li)),
+          col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+          col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+          budget,
+          abort,
+          max_row,
+          param_li: retry_param_li.unwrap_or_default(),
+          result_fmt_li,
+          catalog,
+        })
+        .await;
+    }
+    outcome
   }
 }

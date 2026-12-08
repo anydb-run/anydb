@@ -5,7 +5,7 @@ use std::{env, rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
-use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchWorker};
+use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter, WatchWorker};
 use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::GcCoordinator;
@@ -446,6 +446,26 @@ where
   outcome
 }
 
+/// Drains every locally submitted invalidation into the engine and the watcher.
+///
+/// A local DDL wakes the Infra core through `source`, so draining it before
+/// every wait publishes the change to the workers without the periodic RPC
+/// delay.
+fn drain_source_invalidation(
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  engine: &EngineCtx,
+  watch: &mut WatchRouter<PlatWake>,
+) {
+  while let Ok(msg) = source.try_recv() {
+    let invalidation = RuntimeInvalidation::from(msg);
+    let _ = engine.apply_invalidation(invalidation);
+    let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
+  }
+  if watch.has_pending().unwrap_or(false) {
+    let _ = watch.pump(DEFAULT_PENDING_CAP);
+  }
+}
+
 /// Runs the dedicated Infra core until the stop channel closes.
 async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(), String> {
   let engine = build_engine(cfg).await.map_err(|err| err.to_string())?;
@@ -548,6 +568,9 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
   let mut last_gc_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
   let mut invalidation_li: Vec<InvalidationKey> = Vec::new();
+  // A dropped source only wakes the loop once; after that the plain sleep keeps
+  // the core from busy-spinning on a permanently closed receiver.
+  let mut source_open = true;
   loop {
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
       break;
@@ -586,18 +609,15 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
         cdc = cdc::build_feed(cfg, &engine, ts);
       }
     }
-    while let Ok(msg) = input.source.try_recv() {
-      let invalidation = RuntimeInvalidation::from(msg);
-      let _ = engine.apply_invalidation(invalidation);
-      let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
-    }
-    if watch.has_pending().unwrap_or(false) {
-      let _ = watch.pump(DEFAULT_PENDING_CAP);
-    }
+    drain_source_invalidation(input.source, &engine, &mut watch);
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     let now_ms = unix_now_ms();
+    // A slow RPC below must not hold a local DDL wakeup back, so the source is
+    // drained again once the periodic block finishes.
+    let mut ran_rpc = false;
     if now_ms.saturating_sub(last_usage_flush_ms) >= usage_flush_ms {
       last_usage_flush_ms = now_ms;
+      ran_rpc = true;
       if let Err(err) = collector
         .flush_with(
           &usage_store,
@@ -613,6 +633,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     if last_node_lease_ms == 0 || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
     {
       last_node_lease_ms = now_ms;
+      ran_rpc = true;
       let _ = engine.publish_node_lease(TimeoutBudget::empty()).await;
     }
     if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
@@ -625,6 +646,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     }
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
+      ran_rpc = true;
       let lease_held = GcQueue::acquire_lease(
         &engine.catalog,
         keyspace_id,
@@ -669,7 +691,25 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
         }
       }
     }
-    sleep(Duration::from_millis(10)).await;
+    if ran_rpc {
+      drain_source_invalidation(input.source, &engine, &mut watch);
+    }
+    if source_open {
+      // Wait for either the periodic tick or a local invalidation, so a DDL on
+      // any worker reaches the SQL cores without a full sleep interval.
+      match select(sleep(Duration::from_millis(10)), input.source.recv()).await {
+        Either::Left(()) => {}
+        Either::Right(Ok(msg)) => {
+          let invalidation = RuntimeInvalidation::from(msg);
+          let _ = engine.apply_invalidation(invalidation);
+          let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
+          drain_source_invalidation(input.source, &engine, &mut watch);
+        }
+        Either::Right(Err(_)) => source_open = false,
+      }
+    } else {
+      sleep(Duration::from_millis(10)).await;
+    }
   }
   // A clean shutdown drops the node heartbeat immediately instead of leaving
   // it to expire after the lease TTL.

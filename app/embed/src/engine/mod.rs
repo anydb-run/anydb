@@ -435,7 +435,8 @@ type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, A
 /// Verified schema-fence timestamps keyed by `(table_id, table_version)`.
 type SchemaFenceLease = HashMap<(u64, u64), Instant>;
 /// How long a verified descriptor version skips the commit-time fence check.
-const SCHEMA_FENCE_LEASE: Duration = Duration::from_millis(200);
+#[doc(hidden)]
+pub const SCHEMA_FENCE_LEASE: Duration = Duration::from_millis(200);
 
 pub struct EngineCtx {
   /// Node identifier stamped into usage messages.
@@ -579,6 +580,33 @@ impl EngineCtx {
       .borrow_mut()
       .insert((fence.table_id.get(), fence.version), now);
   }
+
+  /// Seeds one verified fence timestamp, bypassing the real-client gate.
+  #[doc(hidden)]
+  pub fn seed_schema_fence_lease(&self, table_id: u64, version: u64, at: Instant) {
+    self
+      .schema_fence_lease
+      .borrow_mut()
+      .insert((table_id, version), at);
+  }
+
+  /// Whether the lease map still holds a fresh verification for `table_id`.
+  #[doc(hidden)]
+  pub fn schema_fence_lease_fresh(&self, table_id: u64, version: u64, now: Instant) -> bool {
+    lease_is_fresh(&self.schema_fence_lease, (table_id, version), now)
+  }
+
+  /// Live fence-lease entry count.
+  #[doc(hidden)]
+  pub fn schema_fence_lease_cnt(&self) -> usize {
+    self.schema_fence_lease.borrow().len()
+  }
+
+  /// Gate-aware freshness probe used by tests.
+  #[doc(hidden)]
+  pub fn schema_fence_checked_fresh(&self, fence: &SchemaFence, now: Instant) -> bool {
+    self.is_schema_fence_fresh(fence, now)
+  }
 }
 
 fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
@@ -606,79 +634,5 @@ impl EmbedTso {
       Self::Mock(batcher) => batcher.tso().await,
       Self::Real(transport) => transport.tso().await,
     }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use anydb_catalog::CatalogInvalidation;
-
-  use super::*;
-  use crate::config::AnyDbConfig;
-
-  fn sample_fence() -> SchemaFence {
-    SchemaFence {
-      tenant_id: TenantId::new(1),
-      db_id: DatabaseId::new(1),
-      schema_id: SchemaId::new(1),
-      table_id: TableId::new(42),
-      version: 7,
-    }
-  }
-
-  fn mock_engine() -> EngineCtx {
-    EngineCtx::new_mock(&AnyDbConfig::default()).expect("mock engine")
-  }
-
-  #[test]
-  fn schema_fence_lease_holds_and_expires() {
-    let lease = RefCell::new(HashMap::default());
-    let key = (42, 7);
-    let start = Instant::now();
-    lease.borrow_mut().insert(key, start);
-    assert!(lease_is_fresh(
-      &lease,
-      key,
-      start + Duration::from_millis(199)
-    ));
-    assert!(!lease_is_fresh(&lease, key, start + SCHEMA_FENCE_LEASE));
-  }
-
-  #[test]
-  fn mock_cluster_never_uses_the_schema_fence_lease() {
-    let engine = mock_engine();
-    let fence = sample_fence();
-    let now = Instant::now();
-    engine
-      .schema_fence_lease
-      .borrow_mut()
-      .insert((fence.table_id.get(), fence.version), now);
-    assert!(!engine.is_schema_fence_fresh(&fence, now));
-  }
-
-  #[test]
-  fn invalidation_and_local_ddl_clear_the_schema_fence_lease() {
-    let engine = mock_engine();
-    let fence = sample_fence();
-    let key = (fence.table_id.get(), fence.version);
-    engine
-      .schema_fence_lease
-      .borrow_mut()
-      .insert(key, Instant::now());
-    let _ = engine.apply_invalidation(CatalogInvalidation {
-      tenant_id: fence.tenant_id.get(),
-      db_id: fence.db_id.get(),
-      schema_id: fence.schema_id.get(),
-      table_id: fence.table_id.get(),
-      new_epoch: 2,
-    });
-    assert!(engine.schema_fence_lease.borrow().is_empty());
-
-    engine
-      .schema_fence_lease
-      .borrow_mut()
-      .insert(key, Instant::now());
-    let _ = engine.bump_catalog_epoch();
-    assert!(engine.schema_fence_lease.borrow().is_empty());
   }
 }

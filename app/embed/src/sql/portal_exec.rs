@@ -119,53 +119,91 @@ impl EmbedSqlSession {
           } else {
             Vec::new()
           };
-          let outcome = match self.cancel_token() {
-            Some(token) => {
-              match select(
-                Box::pin(self.run_plan(PlanRunReq {
-                  sql: &trimmed_sql,
-                  plan,
-                  point_fast,
-                  point_update,
-                  col_name_li: Some(col_name_li),
-                  col_ty_li: Some(col_ty_li),
-                  col_tymod_li: Some(col_tymod_li),
-                  budget,
-                  abort,
-                  max_row: None,
-                  param_li,
-                  result_fmt_li: &result_fmt_li,
-                  catalog,
-                })),
-                token.aborted(),
-              )
-              .await
-              {
-                Either::Left(outcome) => outcome,
-                Either::Right(()) => {
-                  let _ = self.abort_statement().await;
-                  return Err(self.remote_cancel_diag());
-                }
-              }
+          let outcome = self
+            .run_plan_cancellable(PlanRunReq {
+              sql: &trimmed_sql,
+              plan,
+              point_fast,
+              point_update,
+              col_name_li: Some(col_name_li),
+              col_ty_li: Some(col_ty_li),
+              col_tymod_li: Some(col_tymod_li),
+              budget,
+              abort,
+              max_row: None,
+              param_li,
+              result_fmt_li: &result_fmt_li,
+              catalog,
+            })
+            .await;
+          // A cached plan bound before a remote DDL hits the commit-time schema
+          // fence. On a real cluster an autocommit statement reloads the
+          // catalog, rebinds and replays once; a mock cluster and an explicit
+          // transaction keep the original diagnostic.
+          let outcome = if outcome.is_err()
+            && self.engine.real_client.is_some()
+            && self.txn_state == TransactionStatus::Idle
+            && self.stale_schema_hit
+          {
+            self.stale_schema_hit = false;
+            self.cached_catalog = None;
+            if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+              prepared.cached_plan = None;
             }
-            None => {
-              Box::pin(self.run_plan(PlanRunReq {
+            self
+              .engine
+              .reload_catalog(budget)
+              .await
+              .map_err(store_diag)?;
+            let catalog = self.catalog_snapshot(budget).await?;
+            let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+            let epoch = self.engine.catalog_epoch();
+            if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+              prepared.cached_plan = Some(CachedPlan {
+                epoch,
+                role_id: self.auth.role_id,
+                bypass_rls: self.bypass_rls,
+                plan: Rc::clone(&entry.plan),
+                point_fast: entry.point_fast.clone(),
+                point_update: entry.point_update.clone(),
+              });
+              // The replayed plan may describe a different output after the
+              // remote DDL, so later `Execute` calls must describe it too.
+              prepared.col_name_li = Rc::clone(&entry.col_name_li);
+              prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
+              prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
+            }
+            let param_li = if !param_val_li.is_empty() {
+              Self::decode_param_li(
+                &catalog,
+                &entry.plan,
+                &param_oid_li,
+                &param_fmt_li,
+                &param_val_li,
+              )?
+            } else {
+              Vec::new()
+            };
+            self.reset_output();
+            self
+              .run_plan_cancellable(PlanRunReq {
                 sql: &trimmed_sql,
-                plan,
-                point_fast,
-                point_update,
-                col_name_li: Some(col_name_li),
-                col_ty_li: Some(col_ty_li),
-                col_tymod_li: Some(col_tymod_li),
+                plan: Rc::clone(&entry.plan),
+                point_fast: entry.point_fast.clone(),
+                point_update: entry.point_update.clone(),
+                col_name_li: Some(Rc::clone(&entry.col_name_li)),
+                col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+                col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
                 budget,
                 abort,
                 max_row: None,
                 param_li,
                 result_fmt_li: &result_fmt_li,
                 catalog,
-              }))
+              })
               .await
-            }
+          } else {
+            outcome
           };
           if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
             let _ = self.abort_statement().await;

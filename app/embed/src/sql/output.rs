@@ -1,8 +1,54 @@
 //! Statement output buffers and portal row limits.
 
-use super::*;
+use super::{prelude::*, *};
 
 impl EmbedSqlSession {
+  /// Flat-encodes statement rows into the output buffers.
+  ///
+  /// Shared by the generic execution tail and the zero-transaction point
+  /// select, so both produce the same wire-facing buffers.
+  pub(super) fn encode_flat_row_li(
+    &mut self,
+    row_li: &mut Vec<Vec<OwnedDatum>>,
+    name_li: Rc<Vec<String>>,
+    col_ty_li: Rc<Vec<SqlType>>,
+    col_tymod_li: Rc<Vec<i32>>,
+    result_fmt_li: &[FormatCode],
+  ) -> PgResult<()> {
+    let out_col_cnt = col_ty_li.len();
+    let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+    self.col_name_li = Rc::unwrap_or_clone(name_li);
+    self.out_flat_buf.clear();
+    self.out_flat_span_li.clear();
+    self
+      .out_flat_span_li
+      .reserve(row_li.len().saturating_mul(out_col_cnt));
+    for row in row_li.drain(..) {
+      for i in 0..out_col_cnt {
+        let Some(val) = row.get(i).filter(|value| !value.is_null()) else {
+          self.out_flat_span_li.push((FLAT_NULL_START, 0));
+          continue;
+        };
+        let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+        let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+        let start = self.out_flat_buf.len();
+        encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt)?;
+        let len = self.out_flat_buf.len() - start;
+        let start = u32::try_from(start)
+          .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+        let len = u32::try_from(len)
+          .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+        self.out_flat_span_li.push((start, len));
+      }
+      self.out_flat_row_cnt += 1;
+    }
+    self.out_flat_col_cnt = out_col_cnt;
+    self.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
+    self.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
+    self.col_fmt_li = col_fmt_li;
+    Ok(())
+  }
+
   pub(super) fn reset_output(&mut self) {
     self.col_name_li.clear();
     self.col_ty_li.clear();

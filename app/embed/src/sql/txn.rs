@@ -203,6 +203,9 @@ impl EmbedSqlSession {
         if let Some(guard) = guard {
           guard.abort();
         }
+        if is_schema_fence_err(&err) {
+          self.stale_schema_hit = true;
+        }
         return Err(store_error_diag(err));
       }
     };

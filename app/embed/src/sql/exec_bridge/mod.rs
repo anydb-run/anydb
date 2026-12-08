@@ -78,7 +78,8 @@ mod analyze;
 mod ctx;
 mod diag;
 mod explain;
-mod fast_point;
+mod fast_select;
+mod fast_update;
 mod gin;
 mod host;
 mod leaf;
@@ -96,12 +97,10 @@ pub(crate) use self::{
     BridgeCtx, PgHost, execute_query_plan, execute_query_plan_rc, flush_exec_host,
     prepare_exec_host,
   },
-  diag::{exec_diag, internal, store_diag},
+  diag::{exec_diag, internal, is_schema_fence_err, store_diag},
   explain::execute_explain,
-  fast_point::{
-    FastFence, PointSelectFastPlan, PointUpdateFastPlan, execute_point_select_fast,
-    execute_point_update_fast,
-  },
+  fast_select::{PointSelectFastPlan, execute_point_select_autocommit, execute_point_select_fast},
+  fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},
   host::build_sys_host_for_part,
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{

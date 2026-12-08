@@ -91,8 +91,8 @@ use self::{
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
     AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, execute_analyze,
-    execute_explain, execute_point_select_fast, execute_point_update_fast, execute_query_plan_rc,
-    store_diag,
+    execute_explain, execute_point_select_autocommit, execute_point_select_fast,
+    execute_point_update_fast, execute_query_plan_rc, is_schema_fence_err, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -525,6 +525,11 @@ pub struct EmbedSqlSession {
   /// Wall-clock timestamp fixed for the current statement, in microseconds.
   stmt_now_micro: i64,
   txn_state: TransactionStatus,
+  /// Whether the last autocommit statement hit the schema fence.
+  ///
+  /// A real cluster reloads the catalog and replays the statement once; a mock
+  /// cluster and an explicit transaction keep the original `40001` error.
+  pub(super) stale_schema_hit: bool,
   guc: HashMap<String, String>,
   prepared: HashMap<String, Prepared>,
   portal: HashMap<String, Portal>,
