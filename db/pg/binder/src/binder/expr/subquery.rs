@@ -93,7 +93,12 @@ impl<C: CatalogView> Binder<'_, C> {
           arg_li,
         },
         ExprTy {
-          sql_type: SqlType::AnyArray,
+          // A slice of a concrete array keeps that array type.
+          sql_type: if base_ty.is_array() {
+            base_ty
+          } else {
+            SqlType::AnyArray
+          },
           nullable: true,
         },
       );
@@ -133,7 +138,8 @@ impl<C: CatalogView> Binder<'_, C> {
         arg_li,
       },
       ExprTy {
-        sql_type: SqlType::AnyElement,
+        // Subscripting a concrete array yields its element type.
+        sql_type: base_ty.array_element().unwrap_or(SqlType::AnyElement),
         nullable: true,
       },
     )
@@ -177,10 +183,15 @@ impl<C: CatalogView> Binder<'_, C> {
         common = common_type(common, ty)?;
       }
     }
-    if common != SqlType::Unknown {
-      for elem in &mut elem_li {
-        *elem = self.cast_expr(*elem, common, CastContext::Implicit)?;
-      }
+    // An all-untyped constructor such as `ARRAY['a', 'b']` takes PostgreSQL's
+    // `text[]` fallback instead of the polymorphic `anyarray`.
+    let elem_ty = if common == SqlType::Unknown {
+      SqlType::Text
+    } else {
+      common
+    };
+    for elem in &mut elem_li {
+      *elem = self.cast_expr(*elem, elem_ty, CastContext::Implicit)?;
     }
     let start = self.plan.expr_arg_li.len();
     self.plan.expr_arg_li.extend(elem_li);
@@ -194,7 +205,7 @@ impl<C: CatalogView> Binder<'_, C> {
         // A literal constructor reports the concrete array type of its common
         // element type, so `RowDescription` carries `int4[]` (1007) instead of
         // the polymorphic `anyarray` (2277).
-        sql_type: common.array_of(),
+        sql_type: elem_ty.array_of(),
         nullable: false,
       },
     )
@@ -234,11 +245,11 @@ impl<C: CatalogView> Binder<'_, C> {
     )
   }
 
-  /// Binds `expr = ANY(array)` and `expr <> ALL(array)`.
+  /// Binds `expr op ANY(array|subquery)` and `expr op ALL(array|subquery)`.
   ///
-  /// Both forms lower to the three-valued [`FuncId::ArrayAnyEq`] probe, which
-  /// reproduces PostgreSQL's NULL handling. Other quantifier/operator pairs
-  /// stay unsupported instead of silently changing their meaning.
+  /// The comparison operator travels as a small integer so one builtin folds
+  /// every quantifier pair with PostgreSQL's three-valued NULL handling, which
+  /// also covers `LIKE ANY`, `= ALL`, `< ANY` and `> ALL`.
   pub(super) fn bind_quantified(
     &mut self,
     arena: &AstArena<'_>,
@@ -247,63 +258,84 @@ impl<C: CatalogView> Binder<'_, C> {
     all: bool,
     array: ExprAstId,
   ) -> Result<ExprId> {
-    let op = op.trim();
-    let supported = matches!((op, all), ("=", false) | ("<>", true) | ("!=", true));
-    if !supported {
-      return Err(Error::Unsupported("quantified comparison"));
-    }
-    let left = self.bind_expr(arena, expr)?;
-    let mut array = self.bind_expr(arena, array)?;
-    let left_ty = self.ty_of(left).sql_type;
-    let mut arr_ty = self.ty_of(array).sql_type;
-    // PostgreSQL infers an untyped `'{a,b}'` operand from the left comparison
-    // type; without that coercion `name = ANY('{x}')` fails to resolve.
-    if arr_ty == SqlType::Unknown || arr_ty == SqlType::Text {
-      let target = if left_ty == SqlType::Unknown {
-        SqlType::TextArray
-      } else {
-        left_ty.array_of()
-      };
-      array = self.cast_expr(array, target, CastContext::Explicit)?;
-      arr_ty = target;
-    }
-    if !arr_ty.is_array() && arr_ty != SqlType::AnyArray {
-      return Err(Error::TypeMismatch {
-        from: arr_ty.name(),
-        to: "anyarray",
-      });
-    }
-    let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
-    let left = if elem_ty == SqlType::Unknown {
-      left
-    } else {
-      self.cast_expr(left, elem_ty, CastContext::Implicit)?
+    let code = match op.trim() {
+      "=" => 0,
+      "<>" | "!=" => 1,
+      "<" => 2,
+      "<=" => 3,
+      ">" => 4,
+      ">=" => 5,
+      "~~" => 6,
+      "~~*" => 7,
+      _ => return Err(Error::Unsupported("quantified comparison")),
     };
+    let left = self.bind_expr(arena, expr)?;
+    let array = match arena.expr(array) {
+      anydb_parser::Expr::Subquery { query, .. } => self.bind_array_subquery(arena, *query)?,
+      _ => self.bind_expr(arena, array)?,
+    };
+    let left_ty = self.ty_of(left).sql_type;
+    let arr_ty = self.ty_of(array).sql_type;
+    let (left, array) = if matches!(code, 6 | 7) {
+      let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
+      let array = self.cast_expr(array, SqlType::TextArray, CastContext::Assignment)?;
+      (left, array)
+    } else {
+      if arr_ty != SqlType::Unknown
+        && arr_ty != SqlType::Text
+        && !arr_ty.is_array()
+        && arr_ty != SqlType::AnyArray
+      {
+        return Err(Error::TypeMismatch {
+          from: arr_ty.name(),
+          to: "anyarray",
+        });
+      }
+      let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
+      let common = if left_ty != SqlType::Unknown && elem_ty != SqlType::Unknown {
+        common_type(left_ty, elem_ty)?
+      } else if left_ty != SqlType::Unknown {
+        left_ty
+      } else if elem_ty != SqlType::Unknown {
+        elem_ty
+      } else {
+        SqlType::Text
+      };
+      let left = self.cast_expr(left, common, CastContext::Implicit)?;
+      let context = if arr_ty == SqlType::Unknown || arr_ty == SqlType::Text {
+        CastContext::Explicit
+      } else {
+        CastContext::Assignment
+      };
+      let array = self.cast_expr(array, common.array_of(), context)?;
+      (left, array)
+    };
+    let code = self.make_expr(
+      ExprNode::Int4(code),
+      ExprTy {
+        sql_type: SqlType::Int4,
+        nullable: false,
+      },
+    )?;
     let start = self.plan.expr_arg_li.len();
     self.plan.expr_arg_li.push(left);
     self.plan.expr_arg_li.push(array);
+    self.plan.expr_arg_li.push(code);
     let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
-    let eq = self.make_expr(
-      ExprNode::FuncCall {
-        id: FuncId::ArrayAnyEq,
-        arg_li,
-      },
+    let func = if all {
+      FuncId::ArrayAllOp
+    } else {
+      FuncId::ArrayAnyOp
+    };
+    let node = self.make_expr(
+      ExprNode::FuncCall { id: func, arg_li },
       ExprTy {
         sql_type: SqlType::Bool,
         nullable: true,
       },
     )?;
-    if all {
-      self.make_expr(
-        ExprNode::Not(eq),
-        ExprTy {
-          sql_type: SqlType::Bool,
-          nullable: true,
-        },
-      )
-    } else {
-      Ok(eq)
-    }
+    self.canonicalize(node, &format!("pg_catalog.{}", func.sql_name()))?;
+    Ok(node)
   }
 
   pub(super) fn bind_scalar_subquery(

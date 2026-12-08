@@ -57,6 +57,14 @@ impl<C: CatalogView> Binder<'_, C> {
         }
         return Ok(expr);
       }
+      // Resolving an untyped string literal to `text` needs no runtime work,
+      // so retag it in place instead of wrapping a redundant cast.
+      if to == SqlType::Text && self.is_text_literal(expr) {
+        if let Some(ty) = self.plan.expr_ty_li.get_mut(expr.index()) {
+          ty.sql_type = to;
+        }
+        return Ok(expr);
+      }
       return self.make_expr(
         ExprNode::Cast {
           arg: expr,

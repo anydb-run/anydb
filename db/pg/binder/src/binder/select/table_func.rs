@@ -66,8 +66,10 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let mut arg_id_li = Vec::new();
     for &item_id in arena.list_slice(raw_arg_li) {
-      if matches!(arena.node(item_id), Node::Expr(_)) {
-        arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+      match arena.node(item_id) {
+        Node::Expr(_) => arg_id_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?),
+        Node::NamedArg(arg) => arg_id_li.push(self.bind_expr(arena, arg.value)?),
+        _ => {}
       }
     }
     let ext_def = if func == TableFunc::ExtSrf {
@@ -100,6 +102,10 @@ impl<C: CatalogView> Binder<'_, C> {
     } else {
       None
     };
+    let arg_ty_li: Vec<SqlType> = arg_id_li
+      .iter()
+      .map(|arg| self.ty_of(*arg).sql_type)
+      .collect();
     let start = self.plan.mark_expr_ref();
     let arg_cnt = arg_id_li.len();
     for arg in arg_id_li {
@@ -183,10 +189,40 @@ impl<C: CatalogView> Binder<'_, C> {
         hidden: false,
         system: false,
       });
+    } else if func == TableFunc::Unnest {
+      for index in 0..arg_cnt.max(1) {
+        let elem_ty = arg_ty_li
+          .get(index)
+          .and_then(|ty| ty.array_element())
+          .unwrap_or(SqlType::Text);
+        col_li.push(BoundColumn {
+          name: LocalHipStr::from(if index == 0 {
+            String::from("unnest")
+          } else {
+            format!("unnest{}", index + 1)
+          }),
+          sql_type: elem_ty,
+          typmod: -1,
+          nullable: true,
+          slot: u32::try_from(index).unwrap_or(u32::MAX),
+          hidden: false,
+          system: false,
+        });
+      }
     } else if func == TableFunc::GenerateSeries {
+      // `generate_series` keeps the argument domain: timestamps stay
+      // timestamps, numerics stay numeric and everything else is a bigint.
+      let out_ty = match arg_ty_li.first().copied() {
+        Some(SqlType::Timestamp) => SqlType::Timestamp,
+        Some(SqlType::TimestampTz) | Some(SqlType::Date) => SqlType::TimestampTz,
+        Some(SqlType::Numeric) => SqlType::Numeric,
+        Some(SqlType::Float4) => SqlType::Float4,
+        Some(SqlType::Float8) => SqlType::Float8,
+        _ => SqlType::Int8,
+      };
       col_li.push(BoundColumn {
         name: LocalHipStr::from("generate_series"),
-        sql_type: SqlType::Int8,
+        sql_type: out_ty,
         typmod: -1,
         nullable: true,
         slot: 0,

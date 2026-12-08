@@ -40,6 +40,7 @@ pub(crate) fn call<'a>(
       | FuncId::JsonbBuildObject
       | FuncId::JsonBuildObject
       | FuncId::JsonbBuildArray
+      | FuncId::JsonBuildArray
       | FuncId::JsonbSet
       | FuncId::JsonbInsert
       | FuncId::Greatest
@@ -212,10 +213,17 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbBuildObject
     | FuncId::JsonBuildObject
     | FuncId::JsonbBuildArray
+    | FuncId::JsonBuildArray
     | FuncId::JsonbSet
     | FuncId::JsonbInsert
     | FuncId::JsonbStripNulls
     | FuncId::JsonbConcat
+    | FuncId::JsonbDelete
+    | FuncId::JsonbDeleteKeys
+    | FuncId::JsonbDeleteIndex
+    | FuncId::JsonbDeletePath
+    | FuncId::JsonbExistsAny
+    | FuncId::JsonbExistsAll
     | FuncId::ToJsonb
     | FuncId::ToJson => json::call(id, arg_li, ctx),
     FuncId::ArrayGet
@@ -226,6 +234,8 @@ pub(crate) fn call<'a>(
     | FuncId::ArrayOverlap
     | FuncId::ArrayConcat
     | FuncId::ArrayAnyEq
+    | FuncId::ArrayAnyOp
+    | FuncId::ArrayAllOp
     | FuncId::ArrayPosition
     | FuncId::ArrayMake
     | FuncId::ArraySlice

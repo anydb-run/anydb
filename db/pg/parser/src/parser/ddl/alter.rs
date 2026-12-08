@@ -155,6 +155,7 @@ impl<'a> Parser<'a> {
     }
     let option_li = self.parse_tolerant_word_li()?;
     Ok(FunctionDef {
+      or_replace: false,
       name,
       arg_li: NodeList::EMPTY,
       return_type: None,
@@ -254,10 +255,22 @@ impl<'a> Parser<'a> {
     } else if self.eat_kw(word::ALTER)? {
       self.eat_kw(word::COLUMN)?;
       let node = self.parse_alter_column_name()?;
+      let definition = if self.eat_kw(word::TYPE)? {
+        Some(self.parse_type_name()?)
+      } else if self.eat_word(word::DATA)? {
+        self.expect_word(word::TYPE)?;
+        Some(self.parse_type_name()?)
+      } else if self.is_kw(word::SET) && self.peek_is_kw(word::DEFAULT)? {
+        self.bump()?;
+        self.bump()?;
+        Some(self.parse_expr()?.node())
+      } else {
+        None
+      };
       (
         AlterActionKind::AlterColumn,
         self.arena.push_list([node]),
-        None,
+        definition,
       )
     } else if self.eat_word(word::ENABLE)?
       || self.eat_word(word::DISABLE)?
@@ -282,11 +295,19 @@ impl<'a> Parser<'a> {
     } else {
       (AlterActionKind::Generic, NodeList::EMPTY, None)
     };
+    let tail_start = self.cur.span.start() as usize;
     self.skip_action_tail()?;
+    let tail = self
+      .src
+      .get(tail_start..self.last_end as usize)
+      .unwrap_or("")
+      .trim()
+      .to_owned();
     Ok(self.arena.push(Node::AlterAction(AlterAction {
       kind,
       name,
       definition,
+      tail,
       span: self.span_from(start),
     })))
   }

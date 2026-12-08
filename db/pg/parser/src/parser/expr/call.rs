@@ -1,10 +1,12 @@
 //! Function calls, typed literals and special keyword argument forms.
 
+use anydb_base::SqlType;
+use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use super::{BP_COMPARE, BP_ESCAPE, Parser};
 use crate::{
-  Expr, ExprAstId, Ident, Literal, Node, NodeId, NodeList,
+  Expr, ExprAstId, Ident, Literal, NamedArg, Node, NodeId, NodeList,
   error::{ErrorKind, Result},
   keyword::{KeywordInfo, word},
   token::{NumKind, StrKind, Tag},
@@ -46,6 +48,8 @@ impl<'a> Parser<'a> {
       match self.try_type_literal(part_li.clone(), start) {
         Ok(Some(type_name)) => {
           let lit = self.parse_literal()?;
+          let unit = self.skip_interval_unit_li()?;
+          let lit = self.attach_interval_unit(lit, type_name, unit);
           return Ok(self.arena.push_expr(Expr::Cast {
             expr: lit,
             type_name,
@@ -74,7 +78,8 @@ impl<'a> Parser<'a> {
       let name = self.arena.push_list(part_li);
       let type_name = self.push_type(name, NodeList::EMPTY, 0, self.span_from(start));
       let lit = self.parse_literal()?;
-      self.skip_interval_unit_li()?;
+      let unit = self.skip_interval_unit_li()?;
+      let lit = self.attach_interval_unit(lit, type_name, unit);
       return Ok(self.arena.push_expr(Expr::Cast {
         expr: lit,
         type_name,
@@ -89,7 +94,8 @@ impl<'a> Parser<'a> {
       let name = self.arena.push_list(part_li);
       let type_name = self.push_type(name, NodeList::EMPTY, 0, self.span_from(start));
       let lit = self.parse_literal()?;
-      self.skip_interval_unit_li()?;
+      let unit = self.skip_interval_unit_li()?;
+      let lit = self.attach_interval_unit(lit, type_name, unit);
       return Ok(self.arena.push_expr(Expr::Cast {
         expr: lit,
         type_name,
@@ -142,8 +148,9 @@ impl<'a> Parser<'a> {
     let mut distinct = false;
     let mut variadic = false;
     let mut order_li = NodeList::EMPTY;
+    let mut replacement = None;
     if let Some(kind) = self.special_func(name) {
-      self.parse_special_func_arg_li(kind, &mut arg_li)?;
+      replacement = self.parse_special_func_arg_li(kind, &mut arg_li)?;
     } else if !self.eat_tag(Tag::RParen)? {
       if self.eat_kw(word::DISTINCT)? {
         distinct = true;
@@ -153,13 +160,16 @@ impl<'a> Parser<'a> {
       loop {
         variadic |= self.eat_kw(word::VARIADIC)?;
         let mut arg_name = None;
+        let mut named = None;
         if matches!(self.tag(), Tag::Ident | Tag::Keyword)
           && matches!(self.peek()?.tag(), Tag::EqualsGreater | Tag::ColonEquals)
         {
+          let ident = self.parse_ident_any()?;
           if make_interval {
-            arg_name = Some(self.cur.span.slice(self.src).to_ascii_lowercase());
+            arg_name = Some(ident.name.as_str().to_ascii_lowercase());
+          } else {
+            named = Some(ident);
           }
-          self.bump()?;
           self.bump()?;
         }
         let arg = if self.tag() == Tag::Star {
@@ -175,6 +185,19 @@ impl<'a> Parser<'a> {
             None => positional_arg_li.push(arg),
           }
         } else {
+          // Named arguments keep their name so deparsing can render the
+          // original `name => value` form; binding still resolves by position.
+          let arg = match named {
+            Some(ident) => {
+              let span = ident.span;
+              self.arena.push(Node::NamedArg(NamedArg {
+                name: ident,
+                value: ExprAstId(arg.0),
+                span,
+              }))
+            }
+            None => arg,
+          };
           arg_li.push(arg);
         }
         while self.eat_tag(Tag::Colon)? {
@@ -257,6 +280,12 @@ impl<'a> Parser<'a> {
       }
     }
     let arg_li = self.arena.push_list(arg_li);
+    // `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` lower to the dedicated
+    // `ltrim`/`rtrim` builtins so the trim side survives into the plan.
+    let name = match replacement {
+      Some(replacement) => self.replace_func_name(name, replacement),
+      None => name,
+    };
     Ok(self.arena.push_expr(Expr::Func {
       name,
       arg_li,
@@ -281,6 +310,8 @@ impl<'a> Parser<'a> {
       "substring" => SpecialFunc::Substring,
       "position" => SpecialFunc::Position,
       "overlay" => SpecialFunc::Overlay,
+      "trim" if self.is_kw(word::LEADING) => SpecialFunc::TrimLeading,
+      "trim" if self.is_kw(word::TRAILING) => SpecialFunc::TrimTrailing,
       "trim" => SpecialFunc::Trim,
       _ if ident.as_str().starts_with("xml") || is_sql_json_func(ident.as_str()) => {
         SpecialFunc::Tolerant
@@ -295,7 +326,8 @@ impl<'a> Parser<'a> {
     &mut self,
     kind: SpecialFunc,
     arg_li: &mut SmallVec<[NodeId; 8]>,
-  ) -> Result<()> {
+  ) -> Result<Option<&'static str>> {
+    let mut replacement = None;
     match kind {
       SpecialFunc::Extract => {
         let field = self.parse_ident_any()?;
@@ -355,23 +387,35 @@ impl<'a> Parser<'a> {
           arg_li.push(self.parse_expr()?.node());
         }
       }
-      SpecialFunc::Trim => {
-        let _ = self.eat_word(word::BOTH)?;
-        let _ = self.eat_word(word::LEADING)?;
-        let _ = self.eat_word(word::TRAILING)?;
+      SpecialFunc::Trim | SpecialFunc::TrimLeading | SpecialFunc::TrimTrailing => {
+        let trim_name = match kind {
+          SpecialFunc::TrimLeading => "ltrim",
+          SpecialFunc::TrimTrailing => "rtrim",
+          _ => "trim",
+        };
+        if !self.eat_word(word::BOTH)? {
+          let _ = self.eat_word(word::LEADING)?;
+          let _ = self.eat_word(word::TRAILING)?;
+        }
+        // `TRIM([chars] FROM source)` puts the trim set first, while the
+        // builtin takes `(source, chars)`, so the order is swapped below.
         let first = if self.is_kw(word::FROM) {
           None
         } else {
           Some(self.parse_expr_bp(BP_ESCAPE)?.node())
         };
         if self.eat_kw(word::FROM)? {
-          if let Some(first) = first {
-            arg_li.push(first);
+          let source = self.parse_expr()?.node();
+          arg_li.push(source);
+          if let Some(chars) = first {
+            arg_li.push(chars);
           }
-          arg_li.push(self.parse_expr()?.node());
-        } else if let Some(first) = first {
-          arg_li.push(first);
+        } else if let Some(source) = first {
+          arg_li.push(source);
+        } else {
+          return Err(self.unexpected());
         }
+        replacement = Some(trim_name);
       }
       SpecialFunc::Tolerant => {
         let mut depth = 0u32;
@@ -380,7 +424,7 @@ impl<'a> Parser<'a> {
             Tag::Eof | Tag::Semicolon => return Err(self.unexpected()),
             Tag::RParen if depth == 0 => {
               self.bump()?;
-              return Ok(());
+              return Ok(None);
             }
             Tag::LParen => depth += 1,
             Tag::RParen => depth -= 1,
@@ -391,7 +435,7 @@ impl<'a> Parser<'a> {
       }
     }
     self.expect_tag(Tag::RParen)?;
-    Ok(())
+    Ok(replacement)
   }
 
   /// Skips tokens up to the next argument comma or the closing parenthesis.
@@ -413,6 +457,50 @@ impl<'a> Parser<'a> {
   /// Parses an identifier allowed in a function or type name.
   fn parse_any_ident(&mut self) -> Result<Ident<'a>> {
     self.parse_ident_where(KeywordInfo::is_type_func_name)
+  }
+
+  /// Folds a trailing interval unit into the literal text.
+  ///
+  /// `INTERVAL '5' DAY` becomes the literal `'5 days'`, keeping the unit that
+  /// the cast would otherwise silently drop.
+  fn attach_interval_unit(
+    &mut self,
+    lit: ExprAstId,
+    type_name: NodeId,
+    unit: Option<&'static str>,
+  ) -> ExprAstId {
+    let Some(unit) = unit else {
+      return lit;
+    };
+    let is_interval = matches!(
+      self.arena.node(type_name),
+      Node::Type(ty) if ty.builtin == Some(SqlType::Interval)
+    );
+    if !is_interval {
+      return lit;
+    }
+    let (value, kind, span) = match self.arena.expr(lit) {
+      Expr::Literal {
+        lit: Literal::String { value, kind },
+        span,
+      } => (value.as_str().to_owned(), *kind, *span),
+      _ => return lit,
+    };
+    let text = LocalHipStr::from(format!("{value} {unit}"));
+    self.arena.push_expr(Expr::Literal {
+      lit: Literal::String { value: text, kind },
+      span,
+    })
+  }
+
+  /// Replaces the final function-name part, preserving any schema qualifier.
+  fn replace_func_name(&mut self, name: NodeList, replacement: &'static str) -> NodeList {
+    let mut part_li: SmallVec<[NodeId; 4]> = SmallVec::new();
+    part_li.extend_from_slice(self.arena.list_slice(name));
+    part_li.pop();
+    let ident = self.push_word_ident(replacement);
+    part_li.push(ident);
+    self.arena.push_list(part_li)
   }
 }
 
@@ -444,8 +532,12 @@ enum SpecialFunc {
   Position,
   /// `OVERLAY(source PLACING replacement FROM start [FOR count])`.
   Overlay,
-  /// `TRIM([BOTH|LEADING|TRAILING] [chars] FROM source)`.
+  /// `TRIM([BOTH] [chars] FROM source)`.
   Trim,
+  /// `TRIM(LEADING [chars] FROM source)`.
+  TrimLeading,
+  /// `TRIM(TRAILING [chars] FROM source)`.
+  TrimTrailing,
   /// Positional keyword syntax that is skipped token by token.
   Tolerant,
 }

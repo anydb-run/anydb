@@ -141,6 +141,7 @@ pub(super) fn convert_ast_expr(parsed: &Parsed<'_>, expr: &Expr<'_>) -> ir::Resu
       for &arg in parsed.arena.list_slice(*arg_li) {
         match parsed.arena.node(arg) {
           Node::Expr(arg) => arg_li_out.push(convert_ast_expr(parsed, arg)?),
+          Node::NamedArg(arg) => arg_li_out.push(convert_expr(parsed, arg.value)?),
           Node::Star(_) => arg_li_out.push(IrExpr::Star),
           _ => {}
         }

@@ -477,22 +477,27 @@ pub(crate) fn float_to_u128(value: f64) -> Result<u128> {
   Ok(rounded as u128)
 }
 
-/// Truncates a `numeric` to `i128`.
+/// Rounds a `numeric` to the nearest `i128`, half away from zero.
+///
+/// PostgreSQL rounds when casting `numeric` to an integer, so `1.5::int` is
+/// `2` and `-1.5::int` is `-2`.
 pub(crate) fn numeric_to_i128(value: &SqlDecimal) -> Result<i128> {
   if !value.is_finite() {
     return Err(Error::NumericOutOfRange("numeric is not finite"));
   }
   value
+    .round(0)
     .to_i128_trunc()
     .ok_or_else(|| Error::NumericOutOfRange("numeric to integer"))
 }
 
-/// Truncates a `numeric` to `u128`, preserving values above `i128::MAX`.
+/// Rounds a `numeric` to the nearest `u128`, preserving values above `i128::MAX`.
 pub(crate) fn numeric_to_u128(value: &SqlDecimal) -> Result<u128> {
   if !value.is_finite() {
     return Err(Error::NumericOutOfRange("numeric is not finite"));
   }
   value
+    .round(0)
     .to_u128_trunc()
     .ok_or_else(|| Error::NumericOutOfRange("numeric to integer"))
 }

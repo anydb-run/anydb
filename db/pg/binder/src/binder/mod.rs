@@ -164,6 +164,8 @@ pub struct Binder<'c, C: CatalogView> {
   cte_level_li: Vec<Vec<CteBinding>>,
   agg_scope_li: Vec<Vec<u32>>,
   window_scope_li: Vec<Vec<u32>>,
+  /// `WINDOW name AS (...)` definitions visible to the current `SELECT`.
+  window_def_level_li: Vec<NodeList>,
   param_name: HashMap<String, u32>,
   next_param: u32,
   stmt_kind: StmtKind,
@@ -191,6 +193,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       cte_level_li: Vec::new(),
       agg_scope_li: Vec::new(),
       window_scope_li: Vec::new(),
+      window_def_level_li: Vec::new(),
       param_name: HashMap::new(),
       next_param: 0,
       stmt_kind: StmtKind::Select,

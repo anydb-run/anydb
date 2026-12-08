@@ -192,7 +192,7 @@ fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi>(
       feed_partial(state, agg_index, agg.func, row, partial)?;
       continue;
     }
-    let is_object = agg.func == AggFunc::JsonbObjectAgg;
+    let is_object = matches!(agg.func, AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg);
     let pair_value = if is_object {
       match &agg.delim {
         Some(expr) => Some(if has_bound {

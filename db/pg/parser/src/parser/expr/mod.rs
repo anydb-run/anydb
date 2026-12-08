@@ -8,7 +8,7 @@ use super::{
   BP_MUL, BP_NOT, BP_OP, BP_OR, BP_POW, BP_SUBSCRIPT, BP_UNARY, Parser,
 };
 use crate::{
-  Expr, ExprAstId, NodeId, UnaryOp,
+  Expr, ExprAstId, Node, NodeId, UnaryOp,
   error::Result,
   keyword::word,
   token::{Tag, TokenKind},
@@ -438,6 +438,15 @@ impl<'a> Parser<'a> {
       }));
     }
     let pattern = self.parse_expr_bp(BP_BETWEEN)?;
+    if let Some((all, array)) = self.quantified_pattern(pattern) {
+      return Ok(self.arena.push_expr(Expr::Quantified {
+        expr: lhs,
+        op: LocalHipStr::borrowed(if case_insensitive { "~~*" } else { "~~" }),
+        all,
+        array,
+        span: self.span_from(start),
+      }));
+    }
     let escape = self.parse_escape()?;
     Ok(self.arena.push_expr(Expr::Like {
       expr: lhs,
@@ -447,6 +456,28 @@ impl<'a> Parser<'a> {
       escape,
       span: self.span_from(start),
     }))
+  }
+
+  /// Recognizes `LIKE ANY (...)` / `ILIKE ALL (...)` pattern operands.
+  ///
+  /// The generic call parse produces `any(...)`; it is retyped into a
+  /// quantified comparison so the binder applies set semantics.
+  fn quantified_pattern(&self, pattern: ExprAstId) -> Option<(bool, ExprAstId)> {
+    let Expr::Func { name, arg_li, .. } = self.arena.expr(pattern) else {
+      return None;
+    };
+    let last = self.arena.list_slice(*name).last().copied()?;
+    let Node::Ident(ident) = self.arena.node(last) else {
+      return None;
+    };
+    let all = ident.name.eq_ignore_ascii_case("all");
+    if !all && !ident.name.eq_ignore_ascii_case("any") && !ident.name.eq_ignore_ascii_case("some") {
+      return None;
+    }
+    let [arg] = self.arena.list_slice(*arg_li) else {
+      return None;
+    };
+    matches!(self.arena.node(*arg), Node::Expr(_)).then(|| (all, ExprAstId(arg.0)))
   }
 
   /// Parses an optional `ESCAPE expr` tail of `LIKE` and `SIMILAR TO`.

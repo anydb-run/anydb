@@ -29,6 +29,7 @@ fn agg_out_ty(func: AggFunc, arg: Option<SqlType>) -> SqlType {
     },
     AggFunc::StringAgg => SqlType::Text,
     AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+    AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
   }
 }
 

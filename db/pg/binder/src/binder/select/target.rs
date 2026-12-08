@@ -1,6 +1,7 @@
 //! Output target lists and their names.
 
-use anydb_expr::{ExprId, ExprNode};
+use anydb_base::SqlType;
+use anydb_expr::{CastContext, ExprId, ExprNode};
 use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
 use anydb_plan::{
   Error, Result,
@@ -49,7 +50,11 @@ impl<C: CatalogView> Binder<'_, C> {
         }
         continue;
       }
-      let expr = self.bind_expr(arena, target.expr)?;
+      let mut expr = self.bind_expr(arena, target.expr)?;
+      // A bare `unknown` output has no wire type; PostgreSQL reports `text`.
+      if self.ty_of(expr).sql_type == SqlType::Unknown {
+        expr = self.cast_expr(expr, SqlType::Text, CastContext::Assignment)?;
+      }
       let ty = self.ty_of(expr);
       let name = target_name(arena, target);
       let name_id = self.make_name(&name)?;

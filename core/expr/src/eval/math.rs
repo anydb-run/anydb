@@ -1,6 +1,6 @@
 //! Numeric mathematical built-ins.
 
-use anydb_base::{Datum, OwnedDatum};
+use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 
 use super::{
   EvalCtx,
@@ -24,7 +24,7 @@ pub(crate) fn call<'a>(
     FuncId::Mod => eval_binary(BinaryOp::Mod, arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
     FuncId::Ceil | FuncId::Ceiling => unary_float(arg_li, id, f64::ceil),
     FuncId::Floor => unary_float(arg_li, id, f64::floor),
-    FuncId::Trunc => unary_float(arg_li, id, f64::trunc),
+    FuncId::Trunc => trunc(arg_li, id, ctx),
     FuncId::Round => round(arg_li, id, ctx),
     FuncId::Sqrt => {
       let value = as_f64(arg(arg_li, 0, id)?)?;
@@ -113,6 +113,61 @@ fn round<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<D
     }
     value => Ok(Datum::Float8(as_f64(value)?.round())),
   }
+}
+
+/// `trunc(x)` and `trunc(numeric, scale)`.
+///
+/// The two-argument form truncates toward zero at the requested scale instead
+/// of rounding, so `trunc(1.29, 1)` is `1.2`.
+fn trunc<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let value = arg(arg_li, 0, id)?;
+  let scale = match arg_li.get(1) {
+    Some(scale) => Some(as_i64(*scale)?),
+    None => None,
+  };
+  match value {
+    Datum::Numeric(value) => {
+      let scale = scale.unwrap_or(0);
+      let out =
+        trunc_decimal(value, scale).ok_or(Error::NumericOutOfRange("numeric truncation"))?;
+      Ok(Datum::Numeric(ctx.alloc_numeric(out)))
+    }
+    value => {
+      let value = as_f64(value)?;
+      match scale {
+        Some(scale) => {
+          let scale_exponent =
+            i32::try_from(scale).map_err(|_| Error::NumericOutOfRange("trunc scale"))?;
+          let factor = 10_f64.powi(scale_exponent);
+          if factor == 0.0 || !factor.is_finite() {
+            return Ok(Datum::Float8(if scale > 0 { value } else { 0.0 }));
+          }
+          Ok(Datum::Float8((value * factor).trunc() / factor))
+        }
+        None => Ok(Datum::Float8(value.trunc())),
+      }
+    }
+  }
+}
+
+/// Truncates a decimal toward zero to `scale` fractional digits.
+fn trunc_decimal(value: &SqlDecimal, scale: i64) -> Option<SqlDecimal> {
+  let scale = scale.clamp(-18, 18);
+  let power = scale.unsigned_abs();
+  let factor = 10_i128.checked_pow(u32::try_from(power).ok()?)?;
+  let factor_dec = SqlDecimal::small(factor, 0);
+  let (shifted, divisor) = if scale >= 0 {
+    (value.mul_ref(&factor_dec), factor_dec)
+  } else {
+    (value.div_ref(&factor_dec)?, factor_dec)
+  };
+  let truncated = SqlDecimal::small(shifted.to_i128_trunc()?, 0);
+  let out = if scale >= 0 {
+    truncated.div_ref(&divisor)?
+  } else {
+    truncated.mul_ref(&divisor)
+  };
+  Some(out)
 }
 
 /// `width_bucket(op, thresholds[])` and `width_bucket(op, min, max, count)`.

@@ -329,7 +329,7 @@ impl<'a> Parser<'a> {
   }
 
   /// Parses `CREATE [OR REPLACE] FUNCTION|PROCEDURE`.
-  pub(super) fn parse_create_function(&mut self) -> Result<FunctionDef> {
+  pub(super) fn parse_create_function(&mut self, or_replace: bool) -> Result<FunctionDef> {
     let start = self.cur.span.start();
     self.bump()?;
     let name = self.parse_name()?;
@@ -387,6 +387,7 @@ impl<'a> Parser<'a> {
       }
     }
     Ok(FunctionDef {
+      or_replace,
       name,
       arg_li,
       return_type,

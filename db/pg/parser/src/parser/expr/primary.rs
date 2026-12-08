@@ -236,7 +236,11 @@ impl<'a> Parser<'a> {
   }
 
   /// Consumes interval field qualifiers after a typed literal.
-  pub(super) fn skip_interval_unit_li(&mut self) -> Result<()> {
+  ///
+  /// Returns the first unit so `INTERVAL '5' DAY` can keep its meaning when the
+  /// literal is later parsed.
+  pub(super) fn skip_interval_unit_li(&mut self) -> Result<Option<&'static str>> {
+    let mut first = None;
     loop {
       let text = match &self.cur.kind {
         TokenKind::Keyword { text, .. } => *text,
@@ -244,13 +248,20 @@ impl<'a> Parser<'a> {
           name,
           quoted: false,
         } => name.as_str(),
-        _ => return Ok(()),
+        _ => return Ok(first),
       };
-      if !matches!(
-        text,
-        "year" | "month" | "day" | "hour" | "minute" | "second" | "to"
-      ) {
-        return Ok(());
+      let unit = match text {
+        "year" | "years" => Some("years"),
+        "month" | "months" => Some("months"),
+        "day" | "days" => Some("days"),
+        "hour" | "hours" => Some("hours"),
+        "minute" | "minutes" => Some("minutes"),
+        "second" | "seconds" => Some("seconds"),
+        "to" => None,
+        _ => return Ok(first),
+      };
+      if first.is_none() {
+        first = unit;
       }
       self.bump()?;
       if self.tag() == Tag::LParen {

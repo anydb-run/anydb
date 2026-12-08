@@ -239,6 +239,8 @@ pub struct CopyStmt {
   pub target: CopyTarget,
   /// Options.
   pub option_li: NodeList,
+  /// `WHERE` predicate of a `COPY FROM`.
+  pub where_clause: Option<ExprAstId>,
   /// Source span.
   pub span: Span,
 }
