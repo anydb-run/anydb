@@ -1,52 +1,65 @@
-//! Valkey 9 `FT.*` full-text search over the shared GIN engine.
+//! Valkey 9 `FT.*` full-text search persisted in TiKV.
 //!
-//! Search reuses the protocol-neutral `mcut` + `lexf` tokenizer and the shared
-//! `anydb_fts` index identity instead of maintaining a second tokenizer.
-//! Document and posting rows stay in the Valkey keyspace under versioned
-//! sub-keys, and every key carries its owning index id.
+//! Schemas, document rows, tokenized postings, tag and numeric postings and the
+//! HNSW graph all live in TiKV through [`anydb_fts::ShardedGin`] and
+//! [`anydb_index::KvHnswIndex`]. The engine keeps no in-memory index island:
+//! every node resolves the same rows from the shared cluster, so a schema
+//! created on one instance and a document written on another are immediately
+//! visible to the next `FT.SEARCH`.
 //!
-//! [`SearchEngine`] owns the schema registry and the resident posting, numeric,
-//! tag and vector maps. [`SearchIndex`] mirrors those maps into row images
-//! through [`SearchStore`], while [`ParsedQuery`] bounds the recursive
-//! `FT.SEARCH` grammar and [`AggPipeline`] parses the `FT.AGGREGATE` stages.
+//! [`SearchEngine`] owns only the keyspace binding and the tenant/database
+//! scope. [`SearchIndex`] is a stateless view of one persisted definition, and
+//! the transactional hooks `on_hash_write` / `on_json_write` / `on_key_delete`
+//! keep the indexes synchronized with live Hash and JSON mutations.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod aggregate;
 mod cfg;
+mod codec;
+mod cursor;
 mod document;
 mod engine;
 mod error;
 mod expr;
 mod index;
+mod jsondoc;
+mod key;
+mod lex;
 mod param;
+mod plan;
 mod query;
 mod rank;
+mod record;
 mod schema;
 mod search;
+mod store;
 mod value;
 mod vector;
 
 pub use aggregate::{
   AggPipeline, AggRow, AggStage, AggregateReply, ReduceFunc, ReduceSpec, aggregate,
 };
-pub use cfg::{DOC_TABLE_ID, SearchCfg, SearchStore, document_vector, parse_query};
+pub use cfg::{DOC_TABLE_ID, GIN_TABLE_ID, HNSW_TABLE_ID, SearchCfg, document_vector, parse_query};
 pub use document::{Document, FieldValue};
-pub use engine::{IndexInfo, SearchEngine};
+pub use engine::{CursorReply, IndexInfo, SearchEngine};
 pub use error::{Error, Result};
-pub use expr::{BinOp, Expr, UnOp};
+pub use expr::{BinOp, Expr, FuncKind, UnOp};
 pub use index::SearchIndex;
+pub use key::{RowScope, ValkeySearchKey};
 pub use param::{ParamBag, ParamValue};
 pub use query::{
   Bound, KnnClause, MAX_KNN_K, MAX_QUERY_DEPTH, MAX_QUERY_LEN, MAX_QUERY_NODE, MAX_QUERY_TOKEN,
-  ParsedQuery, QueryExpr, TextKind,
+  ParsedQuery, QueryExpr, TagAtom, TextKind,
 };
 pub use rank::ScoringMode;
 pub use schema::{
-  FieldKind, FieldSpec, IndexSchema, MAX_FIELD_CNT, MAX_INDEX_NAME_LEN, MAX_VECTOR_DIM,
+  DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_EF_RUNTIME, DEFAULT_HNSW_M, FieldKind, FieldSource,
+  FieldSpec, IndexSchema, JsonStep, MAX_FIELD_CNT, MAX_INDEX_NAME_LEN, MAX_VECTOR_DIM, OnKind,
 };
 pub use search::{
-  Limit, ReturnSpec, SCORE_FIELD, SearchHit, SearchOption, SearchReply, SortOrder, SortSpec,
+  Limit, NumericFilter, ReturnSpec, SCORE_FIELD, SearchHit, SearchOption, SearchReply, SortOrder,
+  SortSpec,
 };
 pub use value::AggValue;
-pub use vector::{VectorAlgo, VectorMetric};
+pub use vector::{VectorAlgo, VectorMetric, distance as vector_distance};

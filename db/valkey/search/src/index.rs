@@ -1,217 +1,88 @@
-//! In-memory index state projected onto versioned Valkey row keys.
+//! Stateless index maintenance over persisted GIN and HNSW key spaces.
 //!
-//! Posting entries keep term frequencies instead of positions because phrase
-//! matching runs over the stored `TsVector`; numeric, tag and vector rows stay
-//! in their own ordered maps so filters and KNN scans never rescan documents.
+//! Every mutation is planned against one `TiKvTxn`: the old document row is
+//! read inside the transaction, the posting rows are replaced in place and the
+//! statistics rows are adjusted by the same delta. No document map, posting
+//! map or vector map is ever resident, so any node can serve the next query.
 
-use core::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
-
-use anydb_base::{DatabaseId, IndexId, TenantId};
-use anydb_fts_core::{TsVector, to_tsvector};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_base::{IndexId, ScopeId, TenantId, TimeoutBudget, now_ms};
+use anydb_fts::{GinWriteKey, ShardedGin};
+use anydb_fts_core::to_tsvector;
+use anydb_index::{Handle, KvHnswIndex};
+use anydb_kv::{KvClient, TiKvTxn};
+use anydb_valkey_store::zset_sortable_encode;
 
 use crate::{
-  cfg::{DOC_TABLE_ID, RowScope, SearchCfg, SearchStore},
+  cfg::{GIN_TABLE_ID, HNSW_TABLE_ID, SearchCfg},
+  codec::norm_float,
   document::{Document, FieldValue},
   error::{Error, Result},
-  schema::{FieldKind, FieldSpec, IndexSchema},
-  vector::{encode_vector, validate_vector},
+  key::ValkeySearchKey,
+  record::{FieldStats, IndexRecord, StoredDoc, decode_stats, encode_stats},
+  schema::{FieldKind, FieldSpec, IndexSchema, OnKind},
+  store::{FixedDocAlloc, TxnGinStore},
+  vector::validate_vector,
 };
 
-/// Total order over finite `f64` values.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct OrderedF64(pub(crate) f64);
-
-impl Eq for OrderedF64 {}
-
-impl PartialOrd for OrderedF64 {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for OrderedF64 {
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.0.total_cmp(&other.0)
-  }
-}
-
-/// Numeric field id to ordered value to document set.
-pub(crate) type NumericMap = BTreeMap<u32, BTreeMap<OrderedF64, BTreeSet<u64>>>;
-/// Tag field id to normalized tag to document set.
-pub(crate) type TagMap = BTreeMap<u32, BTreeMap<Box<str>, BTreeSet<u64>>>;
-/// Vector field id to document to dense vector.
-pub(crate) type VectorMap = BTreeMap<u32, BTreeMap<u64, Box<[f32]>>>;
-
-/// One stored document row.
+/// One index definition bound to its stateless key space.
 #[derive(Debug, Clone)]
-pub(crate) struct StoredDoc {
-  pub(crate) key: Box<str>,
-  pub(crate) field_map: BTreeMap<Box<str>, FieldValue>,
-}
-
-/// Inverted state of one `TEXT` field.
-#[derive(Debug, Default)]
-pub(crate) struct TextFieldIndex {
-  pub(crate) weight: f32,
-  pub(crate) posting_map: BTreeMap<Box<str>, BTreeMap<u64, u32>>,
-  pub(crate) doc_vector_map: BTreeMap<u64, TsVector>,
-  pub(crate) doc_len_map: BTreeMap<u64, u32>,
-}
-
-impl TextFieldIndex {
-  fn new(weight: f32) -> Self {
-    Self {
-      weight,
-      posting_map: BTreeMap::new(),
-      doc_vector_map: BTreeMap::new(),
-      doc_len_map: BTreeMap::new(),
-    }
-  }
-
-  fn insert(&mut self, doc_id: u64, vector: TsVector) {
-    let mut len = 0_u32;
-    for lexeme in vector.lexeme_li() {
-      let term_freq = u32::try_from(lexeme.position_cnt())
-        .unwrap_or(u32::MAX)
-        .max(1);
-      len = len.saturating_add(term_freq);
-      self
-        .posting_map
-        .entry(Box::from(lexeme.text()))
-        .or_default()
-        .insert(doc_id, term_freq);
-    }
-    self.doc_len_map.insert(doc_id, len);
-    self.doc_vector_map.insert(doc_id, vector);
-  }
-
-  fn remove(&mut self, doc_id: u64) {
-    self.doc_vector_map.remove(&doc_id);
-    self.doc_len_map.remove(&doc_id);
-    self.posting_map.retain(|_, doc_map| {
-      doc_map.remove(&doc_id);
-      !doc_map.is_empty()
-    });
-  }
-
-  /// Document frequency of one exact term.
-  pub(crate) fn doc_freq(&self, term: &str) -> u32 {
-    self.posting_map.get(term).map_or(0, |doc_map| {
-      u32::try_from(doc_map.len()).unwrap_or(u32::MAX)
-    })
-  }
-
-  /// Term frequency of one term in one document.
-  pub(crate) fn term_freq(&self, term: &str, doc_id: u64) -> u32 {
-    self
-      .posting_map
-      .get(term)
-      .and_then(|doc_map| doc_map.get(&doc_id))
-      .copied()
-      .unwrap_or(0)
-  }
-
-  /// Distinct document count and summed term frequency of every term with `prefix`.
-  pub(crate) fn prefix_freq(&self, prefix: &str, doc_id: u64) -> (u32, u32) {
-    let mut doc_id_set = BTreeSet::new();
-    let mut term_freq = 0_u32;
-    let start = Box::<str>::from(prefix);
-    for (term, doc_map) in self.posting_map.range(start..) {
-      if !term.starts_with(prefix) {
-        break;
-      }
-      doc_id_set.extend(doc_map.keys().copied());
-      term_freq = term_freq.saturating_add(doc_map.get(&doc_id).copied().unwrap_or(0));
-    }
-    let doc_freq = u32::try_from(doc_id_set.len()).unwrap_or(u32::MAX);
-    (doc_freq, term_freq)
-  }
-}
-
-/// One registered index with its resident search structures and row image.
-#[derive(Debug)]
 pub struct SearchIndex {
-  pub(crate) schema: IndexSchema,
-  pub(crate) cfg: SearchCfg,
-  pub(crate) store: SearchStore,
-  pub(crate) tenant_id: TenantId,
-  pub(crate) db_id: DatabaseId,
-  pub(crate) version: u64,
-  pub(crate) doc_map: BTreeMap<u64, StoredDoc>,
-  pub(crate) text_map: BTreeMap<u32, TextFieldIndex>,
-  pub(crate) numeric_map: NumericMap,
-  pub(crate) tag_map: TagMap,
-  pub(crate) vector_map: VectorMap,
-  pub(crate) row_map: BTreeMap<Vec<u8>, Vec<u8>>,
+  record: IndexRecord,
+  key: ValkeySearchKey,
+  tenant_id: TenantId,
 }
 
 impl SearchIndex {
-  /// Builds the resident structures of one schema.
-  pub fn new(
-    schema: IndexSchema,
-    keyspace: ValkeyKeyspace,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    version: u64,
-    index_id: u64,
-  ) -> Result<Self> {
-    let cfg = SearchCfg {
-      phys_table_id: DOC_TABLE_ID,
-      index_id: IndexId::new(index_id),
-      scope_id: None,
-      tokenizer: schema.tokenizer,
-    };
-    let store = SearchStore::new(keyspace, cfg);
-    let mut text_map = BTreeMap::new();
-    for (field_id, spec) in schema.text_field_li() {
-      let weight = spec.kind.text_weight().unwrap_or(1.0);
-      text_map.insert(field_id, TextFieldIndex::new(weight));
-    }
-    Ok(Self {
-      schema,
-      cfg,
-      store,
+  /// Binds one persisted definition to a keyspace scope.
+  #[inline]
+  #[must_use]
+  pub const fn new(record: IndexRecord, key: ValkeySearchKey, tenant_id: TenantId) -> Self {
+    Self {
+      record,
+      key,
       tenant_id,
-      db_id,
-      version,
-      doc_map: BTreeMap::new(),
-      text_map,
-      numeric_map: BTreeMap::new(),
-      tag_map: BTreeMap::new(),
-      vector_map: BTreeMap::new(),
-      row_map: BTreeMap::new(),
-    })
+    }
   }
 
-  /// Index schema.
+  /// Persisted definition.
+  #[inline]
+  #[must_use]
+  pub const fn record(&self) -> &IndexRecord {
+    &self.record
+  }
+
+  /// Declared schema.
+  #[inline]
   #[must_use]
   pub const fn schema(&self) -> &IndexSchema {
-    &self.schema
+    &self.record.schema
   }
 
-  /// Static identity of the posting keyspace.
+  /// Cluster-unique index id.
+  #[inline]
   #[must_use]
-  pub const fn config(&self) -> SearchCfg {
-    self.cfg
+  pub const fn index_id(&self) -> u64 {
+    self.record.index_id
   }
 
-  /// Number of indexed documents.
+  /// Claimed document representation.
+  #[inline]
   #[must_use]
-  pub fn doc_cnt(&self) -> usize {
-    self.doc_map.len()
+  pub const fn on(&self) -> OnKind {
+    self.record.schema.on
   }
 
-  /// Number of persisted row images.
+  /// Stateless key layout.
+  #[inline]
   #[must_use]
-  pub fn row_cnt(&self) -> usize {
-    self.row_map.len()
+  pub const fn key(&self) -> &ValkeySearchKey {
+    &self.key
   }
 
   /// Resolves one declared field.
   pub(crate) fn field(&self, name: &str) -> Result<(u32, &FieldSpec)> {
     self
+      .record
       .schema
       .field(name)
       .ok_or_else(|| Error::UnknownField(Box::from(name)))
@@ -229,56 +100,285 @@ impl SearchIndex {
       }
       return Ok(vec![field_id]);
     }
-    Ok(self.text_map.keys().copied().collect())
+    Ok(
+      self
+        .record
+        .schema
+        .text_field_li()
+        .map(|(id, _)| id)
+        .collect(),
+    )
   }
 
-  /// Inserts or replaces one document.
-  pub fn add(&mut self, doc: Document) -> Result<()> {
-    if !self.schema.prefix_li.is_empty()
-      && !self
-        .schema
-        .prefix_li
-        .iter()
-        .any(|prefix| doc.key.starts_with(prefix.as_ref()))
-    {
-      return Err(Error::PrefixMismatch(doc.key.clone()));
+  /// GIN operator of one text field.
+  pub(crate) fn gin(&self, field_id: u32, spec: &FieldSpec) -> Result<(ShardedGin, SearchCfg)> {
+    let cfg = self.field_cfg(field_id, spec);
+    let gin = cfg.gin()?;
+    Ok((gin, cfg))
+  }
+
+  /// Search configuration of one field.
+  pub(crate) fn field_cfg(&self, field_id: u32, spec: &FieldSpec) -> SearchCfg {
+    SearchCfg {
+      phys_table_id: GIN_TABLE_ID,
+      index_id: IndexId::new(self.record.index_id),
+      scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
+      tokenizer: spec.tokenizer(self.record.schema.tokenizer),
     }
-    let doc_id = doc.doc_id;
-    let mut text_item_li = Vec::new();
-    let mut numeric_item_li = Vec::new();
-    let mut tag_item_li: Vec<(u32, Box<str>)> = Vec::new();
-    let mut vector_item_li = Vec::new();
-    for (pos, spec) in self.schema.field_li.iter().enumerate() {
+  }
+
+  /// Persisted HNSW index of one vector field.
+  pub(crate) fn hnsw<B: KvClient + Clone + 'static>(
+    &self,
+    field_id: u32,
+    spec: &FieldSpec,
+    backend: B,
+    cap: usize,
+  ) -> Result<KvHnswIndex<B>> {
+    let FieldKind::Vector { metric, .. } = &spec.kind else {
+      return Err(Error::FieldType {
+        field: spec.name.clone(),
+        expected: "VECTOR",
+      });
+    };
+    let cfg = SearchCfg {
+      phys_table_id: HNSW_TABLE_ID,
+      index_id: IndexId::new(self.record.index_id),
+      scope_id: Some(ScopeId(u64::from(field_id).saturating_add(1))),
+      tokenizer: self.record.schema.tokenizer,
+    };
+    Ok(KvHnswIndex::new(
+      backend,
+      cfg.kv_hnsw(),
+      metric.hnsw(),
+      cap,
+    )?)
+  }
+
+  /// Reads one stored document row.
+  pub(crate) async fn read_doc<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &TiKvTxn<B>,
+    node_id: u64,
+  ) -> Result<Option<StoredDoc>> {
+    let Some(raw) = txn
+      .get(&self.key.doc_key(self.record.index_id, node_id))
+      .await?
+    else {
+      return Ok(None);
+    };
+    Ok(Some(StoredDoc::decode(&raw)?))
+  }
+
+  /// Reads the internal node mapped to one binary-safe key.
+  pub(crate) async fn node_of_key<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &TiKvTxn<B>,
+    key: &[u8],
+  ) -> Result<Option<u64>> {
+    Ok(
+      txn
+        .get(&self.key.by_key_key(self.record.index_id, key))
+        .await?
+        .and_then(|raw| node_of(&raw)),
+    )
+  }
+
+  /// Reads the internal node mapped to one stable document number.
+  pub(crate) async fn node_of_id<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &TiKvTxn<B>,
+    doc_id: u64,
+  ) -> Result<Option<u64>> {
+    Ok(
+      txn
+        .get(&self.key.by_id_key(self.record.index_id, doc_id))
+        .await?
+        .and_then(|raw| node_of(&raw)),
+    )
+  }
+
+  /// Inserts or replaces one document inside `txn`.
+  pub async fn add_document<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    doc: &Document,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if !self.record.schema.matches_prefix(&doc.key) {
+      return Err(Error::PrefixMismatch(
+        String::from_utf8_lossy(&doc.key)
+          .into_owned()
+          .into_boxed_str(),
+      ));
+    }
+    let old_key_node = self.node_of_key(txn, &doc.key).await?;
+    let old_id_node = self.node_of_id(txn, doc.doc_id).await?;
+    let mut old_li = Vec::new();
+    if let Some(node) = old_key_node
+      && let Some(stored) = self.read_doc(txn, node).await?
+    {
+      old_li.push((stored, node));
+    }
+    if let Some(node) = old_id_node
+      && old_key_node != Some(node)
+      && let Some(stored) = self.read_doc(txn, node).await?
+    {
+      old_li.push((stored, node));
+    }
+    let node_id = txn.client().tso().await?;
+    for (old, old_node) in &old_li {
+      self.remove_postings(txn, old, *old_node, budget).await?;
+      // Drop the previous row and both mappings before the replacement is
+      // written, so an updated key never leaves an orphan document visible to
+      // `*` or `NOT` scans.
+      txn.delete(&self.key.doc_key(self.record.index_id, *old_node))?;
+      txn.delete(&self.key.by_key_key(self.record.index_id, &old.key))?;
+      txn.delete(&self.key.by_id_key(self.record.index_id, old.doc_id))?;
+    }
+    let new_doc = StoredDoc {
+      doc_id: doc.doc_id,
+      key: doc.key.clone(),
+      field_map: doc.field_map.clone(),
+    };
+    self.write_postings(txn, &new_doc, node_id, budget).await?;
+    let raw = new_doc.encode();
+    txn.put(&self.key.doc_key(self.record.index_id, node_id), &raw)?;
+    txn.put(
+      &self.key.by_key_key(self.record.index_id, &doc.key),
+      &node_id.to_be_bytes(),
+    )?;
+    txn.put(
+      &self.key.by_id_key(self.record.index_id, doc.doc_id),
+      &node_id.to_be_bytes(),
+    )?;
+    let old_doc_li: Vec<StoredDoc> = old_li.into_iter().map(|(doc, _)| doc).collect();
+    self
+      .bump_stats(txn, &old_doc_li, Some(&new_doc), budget)
+      .await?;
+    Ok(())
+  }
+
+  /// Removes one document by stable document number inside `txn`.
+  pub async fn remove_document<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    doc_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let Some(node_id) = self.node_of_id(txn, doc_id).await? else {
+      return Ok(false);
+    };
+    self.remove_node(txn, node_id, budget).await?;
+    Ok(true)
+  }
+
+  /// Removes one document by binary-safe key inside `txn`.
+  pub async fn remove_key<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let Some(node_id) = self.node_of_key(txn, key).await? else {
+      return Ok(false);
+    };
+    self.remove_node(txn, node_id, budget).await?;
+    Ok(true)
+  }
+
+  /// Removes one internal node and every row it owns.
+  async fn remove_node<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    node_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let Some(stored) = self.read_doc(txn, node_id).await? else {
+      return Ok(());
+    };
+    self.remove_postings(txn, &stored, node_id, budget).await?;
+    txn.delete(&self.key.doc_key(self.record.index_id, node_id))?;
+    if self.node_of_key(txn, &stored.key).await? == Some(node_id) {
+      txn.delete(&self.key.by_key_key(self.record.index_id, &stored.key))?;
+    }
+    if self.node_of_id(txn, stored.doc_id).await? == Some(node_id) {
+      txn.delete(&self.key.by_id_key(self.record.index_id, stored.doc_id))?;
+    }
+    self.bump_stats(txn, &[stored], None, budget).await?;
+    Ok(())
+  }
+
+  /// Writes text, numeric, tag and vector postings of one document.
+  async fn write_postings<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    doc: &StoredDoc,
+    node_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let handle = Handle::Common(doc.key.to_vec());
+    let write = GinWriteKey::new(
+      anydb_fts::GinDocKey::new(self.tenant_id, self.key.scope().db_id),
+      now_ms(),
+      budget,
+    );
+    for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      let field_id =
+        u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
       let Some(value) = doc.field_map.get(&spec.name) else {
         continue;
       };
-      let field_id =
-        u32::try_from(pos).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
       match (&spec.kind, value) {
         (FieldKind::Text { .. }, FieldValue::Text(text)) => {
-          text_item_li.push((field_id, to_tsvector(text, self.schema.tokenizer)));
+          if spec.no_index {
+            continue;
+          }
+          let (gin, _) = self.gin(field_id, spec)?;
+          let mut store = TxnGinStore::new(txn);
+          gin
+            .insert_text(&mut store, &FixedDocAlloc(node_id), write, &handle, text)
+            .await?;
+        }
+        (FieldKind::Numeric, FieldValue::Number(value)) => {
+          if !value.is_finite() {
+            return Err(Error::InvalidNumber(spec.name.clone()));
+          }
+          if spec.no_index {
+            continue;
+          }
+          let sortable = zset_sortable_encode(norm_float(*value));
+          let key = self
+            .key
+            .numeric_key(self.record.index_id, field_id, sortable, node_id);
+          txn.put(&key, &[])?;
         }
         (FieldKind::Tag { .. }, FieldValue::Tag(raw)) => {
+          if spec.no_index {
+            continue;
+          }
           let (separator, case_sensitive) = spec
             .kind
             .tag_cfg()
             .ok_or_else(|| Error::Schema(Box::from("missing tag configuration")))?;
           for tag in raw.split(separator) {
             let tag = normalize_tag(tag, case_sensitive);
-            if !tag.is_empty() {
-              tag_item_li.push((field_id, tag));
+            if tag.is_empty() {
+              continue;
             }
+            let key = self
+              .key
+              .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+            txn.put(&key, &[])?;
           }
-        }
-        (FieldKind::Numeric, FieldValue::Number(value)) => {
-          if !value.is_finite() {
-            return Err(Error::InvalidNumber(spec.name.clone()));
-          }
-          numeric_item_li.push((field_id, *value));
         }
         (FieldKind::Vector { dim, .. }, FieldValue::Vector(value)) => {
           validate_vector(value, *dim)?;
-          vector_item_li.push((field_id, value.clone()));
+          let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 256)?;
+          hnsw
+            .put_node_in_txn(txn, node_id, value, &[], budget)
+            .await?;
+          hnsw.enqueue_in_txn(txn, node_id)?;
         }
         (kind, _) => {
           return Err(Error::FieldType {
@@ -288,145 +388,136 @@ impl SearchIndex {
         }
       }
     }
-
-    // Validation above is complete, so replacing the old row cannot lose data
-    // when the new values are rejected.
-    self.remove(doc_id);
-    let doc_row_value = encode_doc(&doc);
-    let scope = RowScope::new(self.tenant_id, self.db_id, self.version);
-    let mut row_item_li = Vec::new();
-    for (field_id, vector) in text_item_li {
-      let Some(field) = self.text_map.get_mut(&field_id) else {
-        continue;
-      };
-      for lexeme in vector.lexeme_li() {
-        let term = lexeme.text();
-        let term_freq = u32::try_from(lexeme.position_cnt())
-          .unwrap_or(u32::MAX)
-          .max(1);
-        let key = self.store.posting_key(scope, field_id, term, doc_id);
-        row_item_li.push((key, term_freq.to_be_bytes().to_vec()));
-      }
-      field.insert(doc_id, vector);
-    }
-    for (field_id, value) in numeric_item_li {
-      let key = self.store.numeric_key(scope, field_id, value, doc_id);
-      row_item_li.push((key, Vec::new()));
-      self
-        .numeric_map
-        .entry(field_id)
-        .or_default()
-        .entry(OrderedF64(value))
-        .or_default()
-        .insert(doc_id);
-    }
-    for (field_id, tag) in tag_item_li {
-      let key = self.store.tag_key(scope, field_id, &tag, doc_id);
-      row_item_li.push((key, Vec::new()));
-      self
-        .tag_map
-        .entry(field_id)
-        .or_default()
-        .entry(tag)
-        .or_default()
-        .insert(doc_id);
-    }
-    for (field_id, value) in vector_item_li {
-      let key = self.store.vector_key(scope, field_id, doc_id);
-      row_item_li.push((key, encode_vector(&value)));
-      self
-        .vector_map
-        .entry(field_id)
-        .or_default()
-        .insert(doc_id, value);
-    }
-    let doc_key = self.store.document_row_key(scope, doc_id);
-    row_item_li.push((doc_key, doc_row_value));
-    for (key, value) in row_item_li {
-      self.row_map.insert(key, value);
-    }
-    self.doc_map.insert(
-      doc_id,
-      StoredDoc {
-        key: doc.key,
-        field_map: doc.field_map,
-      },
-    );
     Ok(())
   }
 
-  /// Removes one document and every row it owns.
-  pub fn remove(&mut self, doc_id: u64) -> bool {
-    let Some(stored) = self.doc_map.remove(&doc_id) else {
-      return false;
-    };
-    let scope = RowScope::new(self.tenant_id, self.db_id, self.version);
-    let mut row_key_li = vec![self.store.document_row_key(scope, doc_id)];
-    for (pos, spec) in self.schema.field_li.iter().enumerate() {
-      let Ok(field_id) = u32::try_from(pos) else {
-        continue;
-      };
-      let Some(value) = stored.field_map.get(&spec.name) else {
-        continue;
-      };
-      match (&spec.kind, value) {
-        (FieldKind::Text { .. }, FieldValue::Text(text)) => {
-          if let Some(field) = self.text_map.get_mut(&field_id) {
-            let vector = to_tsvector(text, self.schema.tokenizer);
-            for lexeme in vector.lexeme_li() {
-              row_key_li.push(
-                self
-                  .store
-                  .posting_key(scope, field_id, lexeme.text(), doc_id),
-              );
-            }
-            field.remove(doc_id);
+  /// Removes every posting owned by one stored document.
+  ///
+  /// GIN removes the text postings through its per-field document handle, so a
+  /// delete touches one handle row per field instead of every vocabulary term.
+  async fn remove_postings<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    doc: &StoredDoc,
+    node_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let handle = Handle::Common(doc.key.to_vec());
+    for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      let field_id =
+        u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
+      match &spec.kind {
+        FieldKind::Text { .. } => {
+          if spec.no_index || !doc.field_map.contains_key(&spec.name) {
+            continue;
           }
+          let (gin, _) = self.gin(field_id, spec)?;
+          let mut store = TxnGinStore::new(txn);
+          gin.delete(&mut store, &handle, budget).await?;
         }
-        (FieldKind::Numeric, FieldValue::Number(value)) => {
-          row_key_li.push(self.store.numeric_key(scope, field_id, *value, doc_id));
-          if let Some(value_map) = self.numeric_map.get_mut(&field_id) {
-            let key = OrderedF64(*value);
-            if let Some(doc_set) = value_map.get_mut(&key) {
-              doc_set.remove(&doc_id);
-              if doc_set.is_empty() {
-                value_map.remove(&key);
-              }
-            }
+        FieldKind::Numeric => {
+          let Some(FieldValue::Number(value)) = doc.field_map.get(&spec.name) else {
+            continue;
+          };
+          if spec.no_index {
+            continue;
           }
+          let sortable = zset_sortable_encode(norm_float(*value));
+          let key = self
+            .key
+            .numeric_key(self.record.index_id, field_id, sortable, node_id);
+          txn.delete(&key)?;
         }
-        (FieldKind::Tag { .. }, FieldValue::Tag(raw)) => {
+        FieldKind::Tag { .. } => {
+          let Some(FieldValue::Tag(raw)) = doc.field_map.get(&spec.name) else {
+            continue;
+          };
+          if spec.no_index {
+            continue;
+          }
           if let Some((separator, case_sensitive)) = spec.kind.tag_cfg() {
             for tag in raw.split(separator) {
               let tag = normalize_tag(tag, case_sensitive);
               if tag.is_empty() {
                 continue;
               }
-              row_key_li.push(self.store.tag_key(scope, field_id, &tag, doc_id));
-              if let Some(tag_map) = self.tag_map.get_mut(&field_id)
-                && let Some(doc_set) = tag_map.get_mut(&tag)
-              {
-                doc_set.remove(&doc_id);
-                if doc_set.is_empty() {
-                  tag_map.remove(&tag);
-                }
-              }
+              let key = self
+                .key
+                .tag_key(self.record.index_id, field_id, tag.as_bytes(), node_id);
+              txn.delete(&key)?;
             }
           }
         }
-        (FieldKind::Vector { .. }, FieldValue::Vector(_)) => {
-          row_key_li.push(self.store.vector_key(scope, field_id, doc_id));
-          if let Some(doc_map) = self.vector_map.get_mut(&field_id) {
-            doc_map.remove(&doc_id);
+        FieldKind::Vector { .. } => {
+          if !doc.field_map.contains_key(&spec.name) {
+            continue;
           }
+          let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 64)?;
+          hnsw.mark_tombstone_in_txn(txn, node_id)?;
         }
-        _ => {}
       }
     }
-    for key in row_key_li {
-      self.row_map.remove(&key);
+    Ok(())
+  }
+
+  /// Applies one statistics delta for the text fields of `old_li` and `new_doc`.
+  async fn bump_stats<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &mut TiKvTxn<B>,
+    old_li: &[StoredDoc],
+    new_doc: Option<&StoredDoc>,
+    _budget: TimeoutBudget,
+  ) -> Result<()> {
+    let global_key = self.key.stats_key(self.record.index_id);
+    let (mut doc_cnt, _) = read_stats(txn, &global_key).await?;
+    let add_cnt = u64::from(new_doc.is_some());
+    let remove_cnt = u64::try_from(old_li.len()).unwrap_or(u64::MAX);
+    doc_cnt = doc_cnt.saturating_add(add_cnt).saturating_sub(remove_cnt);
+    txn.put(&global_key, &encode_stats(doc_cnt, 0))?;
+    for (field_id, spec) in self.record.schema.text_field_li() {
+      if spec.no_index {
+        continue;
+      }
+      let stats_key = self.key.field_stats_key(self.record.index_id, field_id);
+      let mut stats = read_field_stats(txn, &stats_key).await?;
+      for old in old_li {
+        if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
+          let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
+          stats.doc_cnt = stats.doc_cnt.saturating_sub(1);
+          stats.total_len = stats.total_len.saturating_sub(len);
+        }
+      }
+      if let Some(doc) = new_doc
+        && let Some(FieldValue::Text(text)) = doc.field_map.get(&spec.name)
+      {
+        let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
+        stats.doc_cnt = stats.doc_cnt.saturating_add(1);
+        stats.total_len = stats.total_len.saturating_add(len);
+      }
+      txn.put(&stats_key, &encode_stats(stats.doc_cnt, stats.total_len))?;
     }
-    true
+    Ok(())
+  }
+
+  /// Index-wide statistics.
+  pub async fn index_stats<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &TiKvTxn<B>,
+  ) -> Result<(u64, u64)> {
+    read_stats(txn, &self.key.stats_key(self.record.index_id)).await
+  }
+
+  /// Statistics of one text field.
+  pub async fn field_stats<B: KvClient + Clone + 'static>(
+    &self,
+    txn: &TiKvTxn<B>,
+    field_id: u32,
+  ) -> Result<FieldStats> {
+    read_field_stats(
+      txn,
+      &self.key.field_stats_key(self.record.index_id, field_id),
+    )
+    .await
   }
 }
 
@@ -440,36 +531,38 @@ pub(crate) fn normalize_tag(raw: &str, case_sensitive: bool) -> Box<str> {
   }
 }
 
-/// Encodes one document row image.
-fn encode_doc(doc: &Document) -> Vec<u8> {
-  let mut out = Vec::new();
-  out.extend_from_slice(&byte_len(doc.field_map.len()));
-  for (name, value) in &doc.field_map {
-    push_len_prefixed(&mut out, name.as_bytes());
-    match value {
-      FieldValue::Text(text) | FieldValue::Tag(text) => {
-        out.push(b'T');
-        push_len_prefixed(&mut out, text.as_bytes());
-      }
-      FieldValue::Number(number) => {
-        out.push(b'N');
-        out.extend_from_slice(&number.to_bits().to_be_bytes());
-      }
-      FieldValue::Vector(value) => {
-        out.push(b'V');
-        out.extend_from_slice(&byte_len(value.len()));
-        out.extend_from_slice(&encode_vector(value));
-      }
-    }
+/// Decodes one internal node identifier.
+fn node_of(raw: &[u8]) -> Option<u64> {
+  raw.try_into().ok().map(u64::from_be_bytes)
+}
+
+/// Token count of one text field.
+fn field_len(text: &str, cfg: anydb_fts_core::TsConfig) -> u64 {
+  to_tsvector(text, cfg)
+    .lexeme_li()
+    .iter()
+    .map(|lexeme| {
+      u64::try_from(lexeme.position_cnt())
+        .unwrap_or(u64::MAX)
+        .max(1)
+    })
+    .sum()
+}
+
+async fn read_stats<B: KvClient + Clone + 'static>(
+  txn: &TiKvTxn<B>,
+  key: &[u8],
+) -> Result<(u64, u64)> {
+  match txn.get(key).await? {
+    Some(raw) => decode_stats(&raw),
+    None => Ok((0, 0)),
   }
-  out
 }
 
-fn push_len_prefixed(out: &mut Vec<u8>, value: &[u8]) {
-  out.extend_from_slice(&byte_len(value.len()));
-  out.extend_from_slice(value);
-}
-
-fn byte_len(value: usize) -> [u8; 8] {
-  u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes()
+async fn read_field_stats<B: KvClient + Clone + 'static>(
+  txn: &TiKvTxn<B>,
+  key: &[u8],
+) -> Result<FieldStats> {
+  let (doc_cnt, total_len) = read_stats(txn, key).await?;
+  Ok(FieldStats { doc_cnt, total_len })
 }

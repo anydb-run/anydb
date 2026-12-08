@@ -58,6 +58,19 @@ impl ParamBag {
       .insert(Box::from(name), ParamValue::Text(Box::from(raw)));
   }
 
+  /// Binds one already typed parameter.
+  pub fn insert_param(&mut self, name: &str, value: ParamValue) {
+    self.value_map.insert(Box::from(name), value);
+  }
+
+  /// Iterates bound parameters in lexical order.
+  pub fn iter(&self) -> impl Iterator<Item = (&str, &ParamValue)> + '_ {
+    self
+      .value_map
+      .iter()
+      .map(|(name, value)| (name.as_ref(), value))
+  }
+
   /// One bound parameter.
   #[must_use]
   pub fn get(&self, name: &str) -> Option<&ParamValue> {

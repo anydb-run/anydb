@@ -1,6 +1,9 @@
+mod common;
+
 use anydb_base::{DatabaseId, IndexId, KeyspaceId, TenantId};
+use anydb_fts::{GinKeySpace, ShardedGin};
 use anydb_fts_core::TsConfig;
-use anydb_valkey_search::{SearchCfg, SearchStore, document_vector, parse_query};
+use anydb_valkey_search::{RowScope, SearchCfg, ValkeySearchKey, document_vector, parse_query};
 use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
 
 fn cfg() -> SearchCfg {
@@ -32,21 +35,22 @@ fn projects_gin_configuration() {
   assert_eq!(gin.phys_table_id, 2048);
   assert_eq!(gin.index_id, IndexId::new(7));
   assert_eq!(gin.tokenizer, TsConfig::Simple);
+  let operator = ShardedGin::new(gin).unwrap();
+  assert!(!operator.key().prefix().is_empty());
 }
 
 #[test]
 fn document_key_uses_versioned_sub_key_layout() {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(3).unwrap(), "valkey");
-  let store = SearchStore::new(keyspace.clone(), cfg());
-  let key = store.document_key(TenantId::new(1), DatabaseId::new(2), 5, 9);
-  let logical = sub_key(
-    TenantId::new(1),
-    DatabaseId::new(2),
-    5,
-    SubTag::Index,
-    &9_u64.to_be_bytes(),
+  let key = ValkeySearchKey::new(
+    keyspace.clone(),
+    RowScope::new(TenantId::new(1), DatabaseId::new(2), 5),
   );
-  assert_eq!(key, keyspace.pack(&logical));
-  assert!(!store.key_space().unwrap().prefix().is_empty());
-  assert!(store.chunk_range().is_ok());
+  let doc_key = key.doc_key(9, 17);
+  let versioned = sub_key(TenantId::new(1), DatabaseId::new(2), 5, SubTag::Index, &[]);
+  assert!(doc_key.starts_with(&versioned));
+  assert!(key.record_key("idx").starts_with(&key.record_prefix()));
+  assert_eq!(key.pack(&doc_key), keyspace.pack(&doc_key));
+  let space = GinKeySpace::new(cfg().gin_config()).unwrap();
+  assert!(!space.prefix().is_empty());
 }

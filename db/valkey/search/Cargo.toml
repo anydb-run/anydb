@@ -1,7 +1,7 @@
 [package]
 name = "anydb_valkey_search"
-description = "Valkey 9 FT.* full-text search over the shared GIN engine"
-keywords = ["valkey", "search", "full-text", "gin", "mcut"]
+description = "Valkey 9 FT.* stateless full-text and vector search over TiKV"
+keywords = ["valkey", "search", "full-text", "tikv", "hnsw"]
 categories = ["database", "text-processing"]
 version.workspace = true
 edition.workspace = true
@@ -17,5 +17,10 @@ workspace = true
 anydb_base.workspace = true
 anydb_fts.workspace = true
 anydb_fts_core.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_tuple.workspace = true
 anydb_valkey_store.workspace = true
+ihash.workspace = true
 thiserror = "2.0.21"

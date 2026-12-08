@@ -5,6 +5,8 @@ use core::result::Result as CoreResult;
 use anydb_base::Error as BaseError;
 use anydb_fts::Error as FtsError;
 use anydb_fts_core::TsError;
+use anydb_index::Error as IndexError;
+use anydb_kv::KvError;
 use thiserror::Error;
 
 /// Valkey Search configuration, index and query failures.
@@ -13,12 +15,18 @@ pub enum Error {
   /// Engine-level validation failed.
   #[error(transparent)]
   Base(#[from] BaseError),
-  /// The shared GIN engine rejected the index identity.
+  /// The shared GIN engine rejected the index identity or a posting row.
   #[error(transparent)]
   Fts(#[from] FtsError),
   /// The multilingual tokenizer rejected a document or query.
   #[error(transparent)]
   Ts(#[from] TsError),
+  /// The persisted HNSW index rejected a vector or graph row.
+  #[error(transparent)]
+  Index(#[from] IndexError),
+  /// The TiKV transaction or client failed.
+  #[error(transparent)]
+  Kv(#[from] KvError),
   /// The index name is empty, too long or carries a reserved prefix.
   #[error("invalid valkey search index name")]
   InvalidName,
@@ -31,6 +39,9 @@ pub enum Error {
   /// The schema declaration is malformed or internally inconsistent.
   #[error("invalid search schema: {0}")]
   Schema(Box<str>),
+  /// A persisted metadata or document row does not follow its layout.
+  #[error("corrupt search row: {0}")]
+  Corrupt(Box<str>),
   /// A query references a field that is absent from the schema.
   #[error("unknown search field `{0}`")]
   UnknownField(Box<str>),
@@ -56,7 +67,7 @@ pub enum Error {
     /// Supplied dimension.
     got: usize,
   },
-  /// A KNN query references a missing parameter.
+  /// A KNN or range query references a missing parameter.
   #[error("missing query parameter `{0}`")]
   MissingParam(Box<str>),
   /// A query parameter payload cannot be decoded.
@@ -83,9 +94,12 @@ pub enum Error {
   /// A command argument is outside the accepted grammar.
   #[error("search argument `{0}` is invalid")]
   InvalidArg(Box<str>),
-  /// A document key does not match any `PREFIX` declared by the index.
+  /// A document key does not match any prefix declared by the index.
   #[error("document key `{0}` does not match any index prefix")]
   PrefixMismatch(Box<str>),
+  /// The requested cursor does not exist or was already consumed.
+  #[error("search cursor `{0}` does not exist")]
+  CursorMissing(Box<str>),
 }
 
 /// Result alias for Valkey Search operations.
