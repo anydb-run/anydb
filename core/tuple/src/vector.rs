@@ -5,8 +5,6 @@
 //! infinity are rejected on every constructor and decoder; the kernels follow
 //! TiKV's accumulation precision exactly so distances match the coprocessor.
 
-use zerocopy::IntoBytes;
-
 use crate::{
   error::{Error, Result},
   key_codec::TupleBuf,
@@ -70,6 +68,7 @@ impl<'a> VectorFloat32Ref<'a> {
   pub fn from_f32(value: &'a [f32]) -> Result<Self> {
     #[cfg(target_endian = "little")]
     {
+      use zerocopy::IntoBytes;
       Self::new(value.as_bytes())
     }
     #[cfg(not(target_endian = "little"))]

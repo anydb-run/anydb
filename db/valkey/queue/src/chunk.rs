@@ -1,4 +1,4 @@
-//! Frame-framed list chunks shared by list and stream containers.
+//! Compressed list chunks shared by list and stream containers.
 //!
 //! A chunk carries an element count followed by length-prefixed byte payloads.
 //! Keeping the body independent of `anydb_frame` struct metadata lets a chunk
