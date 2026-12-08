@@ -116,6 +116,15 @@ impl<C: CatalogView> Binder<'_, C> {
     })
   }
 
+  /// Interprets an exact-width bit string as a base-2 integer for operators
+  /// that only provide integer overloads, such as `<<`, `>>`, `&`, `|` and `#`.
+  pub(crate) fn int_operand(&mut self, expr: ExprId) -> Result<ExprId> {
+    if matches!(self.ty_of(expr).sql_type, SqlType::Bit | SqlType::VarBit) {
+      return self.cast_expr(expr, SqlType::Int8, CastContext::Explicit);
+    }
+    Ok(expr)
+  }
+
   pub(crate) fn param_of(&self, expr: ExprId) -> Option<u32> {
     let node = self.plan.expr_node_li.get(expr.index())?;
     let ExprNode::Param(slot) = node else {

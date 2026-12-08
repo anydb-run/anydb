@@ -227,6 +227,10 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       "&" | "|" | "#" => {
+        // Bit strings only define integer bitwise operators, so their exact
+        // width is interpreted as a base-2 integer (`B'101' & B'011'` is 1).
+        let left = self.int_operand(left)?;
+        let right = self.int_operand(right)?;
         if !self.ty_of(left).sql_type.is_integer() && self.ty_of(left).sql_type != SqlType::Unknown
         {
           return Err(Error::TypeMismatch {
@@ -250,6 +254,8 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       "<<" | ">>" => {
+        let left = self.int_operand(left)?;
+        let right = self.int_operand(right)?;
         let (left, right, result) =
           self.unify_pair(left, right, CastContext::Implicit, Some(SqlType::Int8))?;
         let op = if lower == "<<" {

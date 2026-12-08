@@ -56,7 +56,7 @@ impl<'a> RowV2<'a> {
       "offset list",
     )?;
 
-    let (value, checksum, extra) = if with_checksum {
+    let (value, checksum, extra, has_extra) = if with_checksum {
       let payload_len = if non_null_cnt == 0 {
         0
       } else {
@@ -73,7 +73,12 @@ impl<'a> RowV2<'a> {
       }
       let trailer = &cursor[payload_len..];
       let (checksum, extra) = parse_checksum(trailer)?;
-      (&cursor[..payload_len], Some(checksum), extra)
+      (
+        &cursor[..payload_len],
+        Some(checksum),
+        extra.unwrap_or(0),
+        extra.is_some(),
+      )
     } else {
       if non_null_cnt != 0 {
         let payload_len =
@@ -93,7 +98,7 @@ impl<'a> RowV2<'a> {
           actual: cursor.len(),
         });
       }
-      (cursor, None, None)
+      (cursor, None, 0, false)
     };
 
     Ok(Self {
@@ -105,6 +110,7 @@ impl<'a> RowV2<'a> {
       value,
       checksum,
       extra,
+      has_extra,
     })
   }
 

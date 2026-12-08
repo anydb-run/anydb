@@ -87,14 +87,20 @@ pub struct RowV2<'a> {
   value: &'a [u8],
   /// CRC32 trailer value, when present.
   checksum: Option<u32>,
-  /// Optional extra metadata carried by the nine-byte trailer.
-  extra: Option<u32>,
+  /// Extra metadata word carried by the nine-byte trailer.
+  extra: u32,
+  /// Whether the trailer carried the extra metadata word.
+  has_extra: bool,
 }
 
 impl RowV2<'_> {
   /// Optional metadata stored beside the CRC32, such as the writing `xmin`.
   #[inline]
   pub const fn extra(&self) -> Option<u32> {
-    self.extra
+    if self.has_extra {
+      Some(self.extra)
+    } else {
+      None
+    }
   }
 }
