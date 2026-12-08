@@ -19,6 +19,7 @@ use crate::{
   gc::GcTask,
   hash::HASH_ENC_EXTERNAL,
   hll::HLL_ENC_DENSE,
+  json::JSON_ENC_CHUNKED,
   key::{
     INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, STRING_MAX_BYTES,
     SYS_VALKEY_GC, chunk_end, chunk_key, chunk_start, db_prefix, meta_key, meta_key_hashed,
@@ -578,6 +579,7 @@ pub(crate) fn owns_external_row(meta: &ValkeyMeta) -> bool {
     ValkeyType::ZSet => meta.encoding_tag() == ZSET_ENC_EXTERNAL,
     ValkeyType::Bitmap => meta.encoding_tag() == BITMAP_ENC_EXTERNAL,
     ValkeyType::Hll => meta.encoding_tag() == HLL_ENC_DENSE,
+    ValkeyType::Json => meta.encoding_tag() == JSON_ENC_CHUNKED,
     _ => false,
   }
 }

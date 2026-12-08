@@ -25,6 +25,8 @@ pub(crate) const INDEX_END_TAG: u8 = b'J';
 pub(crate) const PREFIX: u8 = b'v';
 /// Width of the key hash embedded in a meta key.
 pub const KEY_HASH_LEN: usize = 8;
+/// Canonical type name reported by `TYPE` for JSON documents.
+pub const JSON_TYPE_NAME: &str = "ReJSON-RL";
 
 /// Logical half-open range bounds.
 pub type ByteRange = (Vec<u8>, Vec<u8>);
@@ -72,6 +74,8 @@ pub enum ValkeyType {
   Geo = 8,
   /// Pub/sub channel registry.
   PubSub = 9,
+  /// JSON document.
+  Json = 10,
 }
 
 impl ValkeyType {
@@ -97,7 +101,27 @@ impl ValkeyType {
       7 => Some(Self::Hll),
       8 => Some(Self::Geo),
       9 => Some(Self::PubSub),
+      10 => Some(Self::Json),
       _ => None,
+    }
+  }
+
+  /// Canonical type name reported by `TYPE` and client introspection.
+  #[inline]
+  #[must_use]
+  pub const fn type_name(self) -> &'static str {
+    match self {
+      Self::String => "string",
+      Self::Hash => "hash",
+      Self::Set => "set",
+      Self::ZSet => "zset",
+      Self::List => "list",
+      Self::Stream => "stream",
+      Self::Bitmap => "string",
+      Self::Hll => "string",
+      Self::Geo => "zset",
+      Self::PubSub => "pubsub",
+      Self::Json => JSON_TYPE_NAME,
     }
   }
 }
