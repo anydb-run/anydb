@@ -225,6 +225,87 @@ fn only_committed_row_is_delivered_and_advances_the_checkpoint() -> TestResult {
   Ok(())
 }
 
+/// Source that emits the `Initialized` sentinel before real rows and a
+/// committed row from another keyspace on the next poll.
+struct SentinelSource {
+  keyspace: KeyspaceCodec,
+  poll_cnt: Rc<Cell<u32>>,
+}
+
+impl CdcSource for SentinelSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> Result<CdcPollResp, KvError> {
+    let poll = self.poll_cnt.get();
+    self.poll_cnt.set(poll.saturating_add(1));
+    let row = |kind: cdcpb::EventType, key: Vec<u8>, value: &[u8]| cdcpb::EventRow {
+      start_ts: 1,
+      commit_ts: 10,
+      r#type: kind as i32,
+      op_type: cdcpb::OpType::Put as i32,
+      key,
+      value: value.to_vec(),
+      old_value: Vec::new(),
+      expire_ts_unix_sec: 0,
+      txn_source: 0,
+      generation: 0,
+    };
+    Ok(if poll == 0 {
+      CdcPollResp {
+        row_li: vec![
+          // TiKV announces an initialized region with an empty-key sentinel.
+          row(cdcpb::EventType::Initialized, Vec::new(), b""),
+          row(
+            cdcpb::EventType::Commit,
+            self.keyspace.pack_key(b"row"),
+            b"v",
+          ),
+        ],
+        resolved_ts: 50,
+        region_resolved_li: vec![(1, 50)],
+        active_region_li: vec![1],
+      }
+    } else {
+      CdcPollResp {
+        row_li: vec![row(cdcpb::EventType::Committed, b"foreign".to_vec(), b"v")],
+        resolved_ts: 60,
+        region_resolved_li: vec![(1, 60)],
+        active_region_li: vec![1],
+      }
+    })
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Option<Vec<u8>> {
+    None
+  }
+}
+
+#[test]
+fn initialized_sentinel_is_ignored_but_a_foreign_commit_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let codec = MockCluster::new().codec("anydb")?;
+    let source = SentinelSource {
+      keyspace: codec.clone(),
+      poll_cnt: Rc::new(Cell::new(0)),
+    };
+    let mut cdc = CdcClient::subscribe(source, codec, 0, false, false);
+
+    // The empty-key sentinel must not trip the keyspace guard.
+    let batch = cdc.poll().await?;
+    assert_eq!(batch.event_li.len(), 1);
+    assert_eq!(batch.event_li[0].value, b"v");
+    assert_eq!(cdc.checkpoint_ts(), 50);
+
+    // A committed row outside the keyspace is still rejected.
+    let rejected = cdc.poll().await;
+    assert!(
+      matches!(rejected, Err(KvError::Cdc(_))),
+      "a committed row outside the keyspace must still be rejected"
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
 /// Source that drops wire old values, forcing the `read_at` cold-miss path.
 struct ColdSource {
   cluster: MockCluster,

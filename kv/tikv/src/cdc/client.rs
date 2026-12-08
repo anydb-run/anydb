@@ -180,14 +180,11 @@ impl<S: CdcSource> CdcClient<S> {
       .and_then(|frame| frame.row_li.front())
       .cloned()
     {
-      if !row.key.starts_with(self.keyspace.prefix().as_slice()) {
-        // Drop the bad row before surfacing the error so a retry can progress.
-        self.pop_in_flight();
-        return Err(KvError::Cdc("event key escaped the configured keyspace"));
-      }
       // Only a durable commit carries a value visible to subscribers. A
       // `Prewrite`/`Rollback` row is noise from the region log and must not
       // move the checkpoint, or the later commit record would be skipped.
+      // TiKV also sends `Initialized` as a sentinel with an empty key, so this
+      // type filter must run before the keyspace guard below.
       let event_type = cdcpb::EventType::try_from(row.r#type).unwrap_or(cdcpb::EventType::Unknown);
       if !matches!(
         event_type,
@@ -195,6 +192,11 @@ impl<S: CdcSource> CdcClient<S> {
       ) {
         self.pop_in_flight();
         continue;
+      }
+      if !row.key.starts_with(self.keyspace.prefix().as_slice()) {
+        // Drop the bad row before surfacing the error so a retry can progress.
+        self.pop_in_flight();
+        return Err(KvError::Cdc("event key escaped the configured keyspace"));
       }
       if self.filter_loop && row.txn_source & 0xFF != 0 {
         self.pop_in_flight();

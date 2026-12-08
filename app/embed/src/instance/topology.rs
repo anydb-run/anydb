@@ -85,7 +85,11 @@ pub(crate) const USAGE_RING_CAP: usize = 8192;
 /// Bounded deadline granted to one usage flush pass.
 pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
 /// Attempts granted to the default catalog bootstrap on a shared cluster.
-const BOOTSTRAP_ATTEMPT_CNT: usize = 3;
+///
+/// A fresh TiKV cluster needs its directory initialized by whichever core wins
+/// the race; with 8+ cores booting concurrently, three attempts are exhausted
+/// before the directory is ready.
+const BOOTSTRAP_ATTEMPT_CNT: usize = 16;
 /// Delay between two conflicting catalog bootstrap attempts.
 const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// Salt of the default login verifier.
