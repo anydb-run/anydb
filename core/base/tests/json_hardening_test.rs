@@ -182,19 +182,19 @@ fn datum_bytea_json_text_escapes_the_hex_prefix_once() {
 #[test]
 fn wide_integer_keeps_full_precision() {
   assert_eq!(
-    jsonb_from_datum(Datum::Int128(i128::MAX))
+    jsonb_from_datum(Datum::Int128(i128::MAX.into()))
       .unwrap()
       .to_json_string(),
     i128::MAX.to_string()
   );
   assert_eq!(
-    jsonb_from_datum(Datum::Uint128(u128::MAX))
+    jsonb_from_datum(Datum::Uint128(u128::MAX.into()))
       .unwrap()
       .to_json_string(),
     u128::MAX.to_string()
   );
   assert_eq!(
-    jsonb_from_datum(Datum::Int128(i128::MIN))
+    jsonb_from_datum(Datum::Int128(i128::MIN.into()))
       .unwrap()
       .to_json_string(),
     i128::MIN.to_string()

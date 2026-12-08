@@ -5,8 +5,9 @@
 //! Unlimited `u64` tenants, databases and schemas live *inside* that root scope
 //! via physical table IDs (Mode B) or comparable `_scope_id` handles (Mode A).
 
+use core::ops::Deref;
+
 use hipstr::LocalHipStr;
-use smallvec::SmallVec;
 
 use crate::{
   engine::{DEFAULT_KEYSPACE_PREFIX, MAX_KEYSPACE_NAME_LEN},
@@ -66,13 +67,82 @@ impl KeyspaceId {
   ///
   /// The comparison is `>=` so the final ID cannot overflow `self.0 + 1`.
   #[inline]
-  pub fn api_v2_upper_bound(self) -> SmallVec<[u8; 4]> {
+  pub fn api_v2_upper_bound(self) -> KeyspaceUpperBound {
     if self.0 >= MAX_KEYSPACE_ID {
-      let mut upper = SmallVec::new();
-      upper.push(API_V2_KEYSPACE_END);
-      return upper;
+      return KeyspaceUpperBound::from_tag(API_V2_KEYSPACE_END);
     }
-    SmallVec::from_buf(Self(self.0 + 1).api_v2_prefix())
+    KeyspaceUpperBound::from_prefix(Self(self.0 + 1).api_v2_prefix())
+  }
+}
+
+/// Exclusive upper bound of an API v2 keyspace.
+///
+/// The bound is at most five bytes: the four-byte succeeding prefix or the
+/// one-byte `b'y'` end marker. Keeping the bytes inline avoids the branch and
+/// heap escape of an inline vector and leaves the value at six bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyspaceUpperBound {
+  raw: [u8; 5],
+  len: u8,
+}
+
+impl KeyspaceUpperBound {
+  /// Builds a one-byte end marker.
+  #[inline]
+  const fn from_tag(tag: u8) -> Self {
+    let mut raw = [0_u8; 5];
+    raw[0] = tag;
+    Self { raw, len: 1 }
+  }
+
+  /// Builds a four-byte keyspace prefix.
+  #[inline]
+  const fn from_prefix(prefix: [u8; 4]) -> Self {
+    let [first, second, third, fourth] = prefix;
+    Self {
+      raw: [first, second, third, fourth, 0],
+      len: 4,
+    }
+  }
+
+  /// Bound bytes.
+  #[inline]
+  pub fn as_slice(&self) -> &[u8] {
+    &self.raw[..usize::from(self.len)]
+  }
+
+  /// Bound width in bytes.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len as usize
+  }
+
+  /// Whether the bound has no bytes; an API v2 upper bound never does.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    false
+  }
+
+  /// Copies the bound into an owned vector.
+  #[inline]
+  pub fn to_vec(&self) -> Vec<u8> {
+    self.as_slice().to_vec()
+  }
+}
+
+impl Deref for KeyspaceUpperBound {
+  type Target = [u8];
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.as_slice()
+  }
+}
+
+impl AsRef<[u8]> for KeyspaceUpperBound {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.as_slice()
   }
 }
 

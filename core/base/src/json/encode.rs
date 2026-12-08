@@ -192,8 +192,8 @@ pub(crate) fn write_datum_payload(
     Datum::Int8(value) => push_i64(value, out),
     Datum::Uint8(value) => push_u64(value, out),
     Datum::Oid(value) => push_u64(u64::from(value), out),
-    Datum::Int128(value) => push_i128(value, out),
-    Datum::Uint128(value) => push_u128(value, out),
+    Datum::Int128(value) => push_i128(value.get(), out),
+    Datum::Uint128(value) => push_u128(value.get(), out),
     Datum::Text(value) => {
       out.extend_from_slice(value.as_bytes());
       Ok(TAG_STRING)

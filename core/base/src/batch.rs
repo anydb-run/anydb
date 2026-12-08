@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{
   datum::Datum,
   error::{Error, Result},
+  numeric::{CompactI128, CompactU128},
   sql_type::SqlType,
 };
 
@@ -208,18 +209,11 @@ impl ColumnChunk {
       .is_some_and(|word| word & (1_u64 << (row % WORD_BIT)) != 0)
   }
 
-  /// Raw bytes of one value.
-  fn raw(&self, row: usize) -> Option<&[u8]> {
-    let start = row.checked_mul(self.width)?;
-    let end = start.checked_add(self.width)?;
-    self.buf.get(start..end)
-  }
-
   /// Validates that `datum` fits this column without mutating it.
+  ///
+  /// The constructor already rejected a type without a fixed codec, so only
+  /// the value's own type has to match here.
   fn check(&self, datum: Datum<'_>) -> Result<()> {
-    if !has_fixed_codec(self.kind) {
-      return Err(Error::Batch("column type has no fixed codec"));
-    }
     if datum.is_null() || datum.sql_type() == Some(self.kind) {
       Ok(())
     } else {
@@ -247,6 +241,9 @@ impl ColumnChunk {
   }
 
   /// Decodes one value; a null row yields [`Datum::Null`].
+  ///
+  /// `row < row_len` guarantees the fixed-width slot exists, so the slice
+  /// cannot be shorter than one value and no second bounds check is needed.
   fn get(&self, row: usize) -> Result<Datum<'_>> {
     if row >= self.row_len {
       return Err(Error::Batch("row out of range"));
@@ -254,8 +251,8 @@ impl ColumnChunk {
     if self.is_null(row) {
       return Ok(Datum::Null);
     }
-    let raw = self.raw(row).ok_or(Error::Batch("row out of range"))?;
-    decode_fixed(self.kind, raw)
+    let start = row * self.width;
+    decode_fixed(self.kind, &self.buf[start..start + self.width])
   }
 
   /// Sets the null bit for `row`, growing the bitmap if needed.
@@ -339,10 +336,10 @@ impl BatchChunk {
   }
 
   /// Decodes one value.
+  ///
+  /// `ColumnChunk::get` already rejects a row past the stored length, so only
+  /// the column index needs a check here.
   pub fn get(&self, row: usize, col: usize) -> Result<Datum<'_>> {
-    if row >= self.row_len {
-      return Err(Error::Batch("row out of range"));
-    }
     let column = self
       .col_li
       .get(col)
@@ -368,8 +365,8 @@ fn encode_fixed(kind: SqlType, datum: Datum<'_>, out: &mut [u8]) -> Result<()> {
     (SqlType::Uint4, Datum::Uint4(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     (SqlType::Int8, Datum::Int8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     (SqlType::Uint8, Datum::Uint8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
-    (SqlType::Int128, Datum::Int128(value)) => out.copy_from_slice(&value.to_ne_bytes()),
-    (SqlType::Uint128, Datum::Uint128(value)) => out.copy_from_slice(&value.to_ne_bytes()),
+    (SqlType::Int128, Datum::Int128(value)) => out.copy_from_slice(&value.get().to_ne_bytes()),
+    (SqlType::Uint128, Datum::Uint128(value)) => out.copy_from_slice(&value.get().to_ne_bytes()),
     (SqlType::Float4, Datum::Float4(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     (SqlType::Float8, Datum::Float8(value)) => out.copy_from_slice(&value.to_ne_bytes()),
     (SqlType::Uuid, Datum::Uuid(value)) => out.copy_from_slice(value.as_bytes()),
@@ -398,8 +395,8 @@ fn decode_fixed<'a>(kind: SqlType, raw: &'a [u8]) -> Result<Datum<'a>> {
     SqlType::Uint4 => Datum::Uint4(u32::from_ne_bytes(narrow(raw)?)),
     SqlType::Int8 => Datum::Int8(i64::from_ne_bytes(narrow(raw)?)),
     SqlType::Uint8 => Datum::Uint8(u64::from_ne_bytes(narrow(raw)?)),
-    SqlType::Int128 => Datum::Int128(i128::from_ne_bytes(narrow(raw)?)),
-    SqlType::Uint128 => Datum::Uint128(u128::from_ne_bytes(narrow(raw)?)),
+    SqlType::Int128 => Datum::Int128(CompactI128::new(i128::from_ne_bytes(narrow(raw)?))),
+    SqlType::Uint128 => Datum::Uint128(CompactU128::new(u128::from_ne_bytes(narrow(raw)?))),
     SqlType::Float4 => Datum::Float4(f32::from_ne_bytes(narrow(raw)?)),
     SqlType::Float8 => Datum::Float8(f64::from_ne_bytes(narrow(raw)?)),
     SqlType::Uuid => Datum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::DatumType)?),

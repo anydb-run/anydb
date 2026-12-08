@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[test]
 fn datum_exposes_its_sql_type() {
+  assert!(size_of::<Datum<'static>>() <= 24);
   assert!(size_of::<OwnedDatum>() <= 32);
   assert!(Datum::Null.is_null());
   assert_eq!(Datum::Null.sql_type(), None);
@@ -40,8 +41,8 @@ fn fixed_width_value_owns_cleanly() {
   );
   assert_eq!(Datum::Uuid(id).into_owned().as_datum(), Datum::Uuid(id));
   assert_eq!(
-    Datum::Uint128(u128::MAX).into_owned().as_datum(),
-    Datum::Uint128(u128::MAX)
+    Datum::Uint128(u128::MAX.into()).into_owned().as_datum(),
+    Datum::Uint128(u128::MAX.into())
   );
 }
 

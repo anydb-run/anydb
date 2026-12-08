@@ -16,7 +16,7 @@ use crate::{
   datum::{Datum, OwnedDatum, SqlInterval},
   error::Error,
   json::JsonbRef,
-  numeric::SqlDecimal,
+  numeric::{CompactI128, CompactU128, SqlDecimal},
   sql_type::SqlType,
 };
 
@@ -165,8 +165,8 @@ pub(super) fn encode_fixed_datum(
       dst[..8].copy_from_slice(&micro.to_le_bytes());
       dst[8..12].copy_from_slice(&offset.to_le_bytes());
     }
-    (SqlType::Int128, Datum::Int128(v)) => dst.copy_from_slice(&v.to_le_bytes()),
-    (SqlType::Uint128, Datum::Uint128(v)) => dst.copy_from_slice(&v.to_le_bytes()),
+    (SqlType::Int128, Datum::Int128(v)) => dst.copy_from_slice(&v.get().to_le_bytes()),
+    (SqlType::Uint128, Datum::Uint128(v)) => dst.copy_from_slice(&v.get().to_le_bytes()),
     (SqlType::Uuid, Datum::Uuid(v)) => dst.copy_from_slice(v.as_bytes()),
     (SqlType::Interval, Datum::Interval(v)) => {
       dst[..4].copy_from_slice(&v.month.to_le_bytes());
@@ -213,8 +213,12 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
       let offset = i32::from_le_bytes(slice.get(8..12)?.try_into().ok()?);
       Some(Datum::TimeTz(micro, offset))
     }
-    SqlType::Int128 => Some(Datum::Int128(i128::from_le_bytes(slice.try_into().ok()?))),
-    SqlType::Uint128 => Some(Datum::Uint128(u128::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Int128 => Some(Datum::Int128(CompactI128::new(i128::from_le_bytes(
+      slice.try_into().ok()?,
+    )))),
+    SqlType::Uint128 => Some(Datum::Uint128(CompactU128::new(u128::from_le_bytes(
+      slice.try_into().ok()?,
+    )))),
     SqlType::Uuid => Some(Datum::Uuid(Uuid::from_slice(slice).ok()?)),
     SqlType::Interval => {
       let month = i32::from_le_bytes(slice.get(..4)?.try_into().ok()?);
@@ -392,10 +396,10 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
       .is_some_and(|actual| actual == value),
     (SqlType::Int128, Datum::Int128(value)) => read_le(raw)
       .map(i128::from_le_bytes)
-      .is_some_and(|actual| actual == value),
+      .is_some_and(|actual| actual == value.get()),
     (SqlType::Uint128, Datum::Uint128(value)) => read_le(raw)
       .map(u128::from_le_bytes)
-      .is_some_and(|actual| actual == value),
+      .is_some_and(|actual| actual == value.get()),
     (SqlType::Float4 | SqlType::BinaryFloat, Datum::Float4(value)) => read_le(raw)
       .map(f32::from_le_bytes)
       .is_some_and(|actual| float_eq_pg(f64::from(actual), f64::from(value))),
@@ -484,7 +488,7 @@ const fn owned_signed_i128(val: &OwnedDatum) -> Option<i128> {
     OwnedDatum::Int2(v) => Some(*v as i128),
     OwnedDatum::Int4(v) => Some(*v as i128),
     OwnedDatum::Int8(v) => Some(*v as i128),
-    OwnedDatum::Int128(v) => Some(*v),
+    OwnedDatum::Int128(v) => Some(v.get()),
     _ => None,
   }
 }
@@ -495,7 +499,7 @@ const fn owned_unsigned_u128(val: &OwnedDatum) -> Option<u128> {
     OwnedDatum::Uint2(v) => Some(*v as u128),
     OwnedDatum::Uint4(v) | OwnedDatum::Oid(v) => Some(*v as u128),
     OwnedDatum::Uint8(v) => Some(*v as u128),
-    OwnedDatum::Uint128(v) => Some(*v),
+    OwnedDatum::Uint128(v) => Some(v.get()),
     _ => None,
   }
 }

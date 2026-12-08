@@ -266,7 +266,7 @@ fn float_to_i128_rejects_the_exclusive_upper_bound() {
   ];
   assert_eq!(
     eval(&min, &[], ExprId(1)).unwrap().as_datum(),
-    Datum::Int128(i128::MIN)
+    Datum::Int128(i128::MIN.into())
   );
 }
 

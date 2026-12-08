@@ -683,7 +683,7 @@ fn issue47_regression_jsonb_vector_and_array_edge() {
     eval_col_li(&cast_u128, ExprId(1), &[Datum::Numeric(&big_num)])
       .unwrap()
       .as_datum(),
-    Datum::Uint128(big_u128_val)
+    Datum::Uint128(big_u128_val.into())
   );
 }
 

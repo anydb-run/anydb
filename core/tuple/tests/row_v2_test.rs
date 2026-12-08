@@ -4,7 +4,8 @@ use core::mem::size_of;
 
 use anydb_base::Crc32;
 use anydb_tuple::{
-  Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
+  Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_into,
+  encode_row_with_checksum_stream,
 };
 
 type TestResult = Result<(), Error>;
@@ -253,6 +254,30 @@ fn overlap_survives_the_o1_parse() -> TestResult {
   let row = RowV2::parse(&malformed)?;
   assert_eq!(row.get(1)?, Some(&[7_u8][..]));
   assert!(row.is_null(1));
+  Ok(())
+}
+
+#[test]
+fn encode_row_into_reuses_and_clears_the_buffer() -> TestResult {
+  let col_li = [RowColumn::new(1, Some(b"reuse"))];
+  let mut buf = vec![9_u8; 32];
+  encode_row_into(&col_li, &mut buf)?;
+  let first = encode_row(&col_li)?;
+  assert_eq!(buf, first);
+  // A second row must start from an empty buffer, not append to the first.
+  encode_row_into(&col_li, &mut buf)?;
+  assert_eq!(buf, first);
+  Ok(())
+}
+
+#[test]
+fn big_row_offsets_use_four_bytes() -> TestResult {
+  let payload = vec![7_u8; u16::MAX as usize + 1];
+  let col_li = [RowColumn::new(1, Some(&payload))];
+  let encoded = encode_row(&col_li)?;
+  assert_eq!(encoded[1] & 0x01, 0x01);
+  let row = RowV2::parse(&encoded)?;
+  assert_eq!(row.get(1)?, Some(payload.as_slice()));
   Ok(())
 }
 
