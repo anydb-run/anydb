@@ -3,7 +3,7 @@
 use anydb_base::{ColId, RoleId, ScopeId, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, Error as AnyDbCatalogError, FIRST_USER_OID,
-  GeneratedKind, IndexState, ReplicaIdentity, TableMeta,
+  GeneratedKind, ReplicaIdentity, SchemaState, TableMeta,
 };
 use anydb_parser::{Constraint, Literal, Node, Parsed, StmtOptionValue, TableConstraint, TableDef};
 use anydb_plan::{DefaultValue, Error, ForeignKey, Result, TableSnapshot};
@@ -128,7 +128,7 @@ impl Builder {
             attgenerated,
             dropped: false,
             enum_type_oid,
-            state: IndexState::Public,
+            state: SchemaState::Public,
           });
         }
         Node::TableConstraint(table) => {
@@ -205,8 +205,10 @@ impl Builder {
       replica_identity: ReplicaIdentity::Default,
       relallfrozen: 0,
       table_version: 1,
+      identity_col: None,
       column_li,
       constraint_li,
+      foreign_key_li: Vec::new(),
       index_li: Vec::new(),
       tier_policy: TierPolicy::HOT_ONLY,
       rls: false,

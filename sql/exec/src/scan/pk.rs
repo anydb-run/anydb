@@ -44,12 +44,12 @@ fn pk_signed(val: &OwnedDatum) -> Option<i64> {
     OwnedDatum::Int2(v) => Some(i64::from(*v)),
     OwnedDatum::Int4(v) => Some(i64::from(*v)),
     OwnedDatum::Int8(v) => Some(*v),
-    OwnedDatum::Int128(v) => i64::try_from(*v).ok(),
+    OwnedDatum::Int128(v) => i64::try_from(v.get()).ok(),
     OwnedDatum::Uint1(v) => Some(i64::from(*v)),
     OwnedDatum::Uint2(v) => Some(i64::from(*v)),
     OwnedDatum::Uint4(v) => Some(i64::from(*v)),
     OwnedDatum::Uint8(v) => i64::try_from(*v).ok(),
-    OwnedDatum::Uint128(v) => i64::try_from(*v).ok(),
+    OwnedDatum::Uint128(v) => i64::try_from(v.get()).ok(),
     OwnedDatum::Oid(v) => Some(i64::from(*v)),
     _ => None,
   }
@@ -63,12 +63,12 @@ fn pk_unsigned(val: &OwnedDatum) -> Option<u64> {
     OwnedDatum::Int2(v) => u64::try_from(*v).ok(),
     OwnedDatum::Int4(v) => u64::try_from(*v).ok(),
     OwnedDatum::Int8(v) => u64::try_from(*v).ok(),
-    OwnedDatum::Int128(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Int128(v) => u64::try_from(v.get()).ok(),
     OwnedDatum::Uint1(v) => Some(u64::from(*v)),
     OwnedDatum::Uint2(v) => Some(u64::from(*v)),
     OwnedDatum::Uint4(v) => Some(u64::from(*v)),
     OwnedDatum::Uint8(v) => Some(*v),
-    OwnedDatum::Uint128(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Uint128(v) => u64::try_from(v.get()).ok(),
     OwnedDatum::Oid(v) => Some(u64::from(*v)),
     _ => None,
   }
@@ -77,8 +77,8 @@ fn pk_unsigned(val: &OwnedDatum) -> Option<u64> {
 /// Converts one value into the signed wide integer a key column carries.
 fn pk_i128(val: &OwnedDatum) -> Option<i128> {
   match val {
-    OwnedDatum::Int128(v) => Some(*v),
-    OwnedDatum::Uint128(v) => i128::try_from(*v).ok(),
+    OwnedDatum::Int128(v) => Some(v.get()),
+    OwnedDatum::Uint128(v) => i128::try_from(v.get()).ok(),
     other => pk_signed(other).map(i128::from),
   }
 }
@@ -86,8 +86,8 @@ fn pk_i128(val: &OwnedDatum) -> Option<i128> {
 /// Converts one value into the unsigned wide integer a key column carries.
 fn pk_u128(val: &OwnedDatum) -> Option<u128> {
   match val {
-    OwnedDatum::Uint128(v) => Some(*v),
-    OwnedDatum::Int128(v) => u128::try_from(*v).ok(),
+    OwnedDatum::Uint128(v) => Some(v.get()),
+    OwnedDatum::Int128(v) => u128::try_from(v.get()).ok(),
     other => pk_unsigned(other).map(u128::from),
   }
 }
@@ -119,14 +119,14 @@ fn coerce_pk_datum(val: &OwnedDatum, col_ty: SqlType) -> Option<Datum<'_>> {
     SqlType::Int2 | SqlType::Year => Datum::Int2(i16::try_from(pk_signed(val)?).ok()?),
     SqlType::Int4 => Datum::Int4(i32::try_from(pk_signed(val)?).ok()?),
     SqlType::Int8 => Datum::Int8(pk_signed(val)?),
-    SqlType::Int128 => Datum::Int128(pk_i128(val)?),
+    SqlType::Int128 => Datum::Int128(pk_i128(val)?.into()),
     SqlType::Uint1 => Datum::Uint1(u8::try_from(pk_unsigned(val)?).ok()?),
     SqlType::Uint2 => Datum::Uint2(u16::try_from(pk_unsigned(val)?).ok()?),
     SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
       Datum::Uint4(u32::try_from(pk_unsigned(val)?).ok()?)
     }
     SqlType::Uint8 | SqlType::Set64 => Datum::Uint8(pk_unsigned(val)?),
-    SqlType::Uint128 => Datum::Uint128(pk_u128(val)?),
+    SqlType::Uint128 => Datum::Uint128(pk_u128(val)?.into()),
     SqlType::Oid => Datum::Oid(u32::try_from(pk_unsigned(val)?).ok()?),
     SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
       Datum::Float8(pk_f64(val)?)

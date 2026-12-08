@@ -5,7 +5,7 @@ use std::time::Instant;
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{ColId, DatabaseId, ScopeId, SqlType, TenantId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, IndexState, SchemaDiffKind, TableExtList, TableMeta, db_key,
+  ColumnMeta, FIRST_USER_OID, SchemaDiffKind, SchemaState, TableExtList, TableMeta, db_key,
   gc_task_key, obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -406,13 +406,13 @@ impl<B: KvClient> DdlExecutor<B> {
     if volatile {
       column.default_val = None;
     }
-    column.state = IndexState::DeleteOnly;
+    column.state = SchemaState::DeleteOnly;
     next.column_li.push(column.clone());
     next.column_li.sort_by_key(|item| item.col_id.get());
     validate_column_li(&next)?;
-    let mut state_li = vec![IndexState::DeleteOnly];
+    let mut state_li = vec![SchemaState::DeleteOnly];
     let mut commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
-    for state in [IndexState::WriteOnly, IndexState::WriteReorg] {
+    for state in [SchemaState::WriteOnly, SchemaState::WriteReorg] {
       set_column_state(&mut next, column.col_id, state)?;
       commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
       state_li.push(state);
@@ -423,9 +423,9 @@ impl<B: KvClient> DdlExecutor<B> {
       handle_col,
     });
     if !volatile {
-      set_column_state(&mut next, column.col_id, IndexState::Public)?;
+      set_column_state(&mut next, column.col_id, SchemaState::Public)?;
       commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
-      state_li.push(IndexState::Public);
+      state_li.push(SchemaState::Public);
       return Ok(super::AddColumnReport {
         meta: next,
         commit_ts,
@@ -450,7 +450,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<TableMeta> {
     let super::DdlCall { budget, abort } = call;
     let mut next = meta.clone();
-    set_column_state(&mut next, col_id, IndexState::Public)?;
+    set_column_state(&mut next, col_id, SchemaState::Public)?;
     self.write_table_cas(&mut next, budget, abort).await?;
     Ok(next)
   }
@@ -492,18 +492,18 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     let mut next = current;
     let mut state_li = Vec::new();
-    set_column_state(&mut next, col_id, IndexState::WriteOnly)?;
+    set_column_state(&mut next, col_id, SchemaState::WriteOnly)?;
     self.write_table_cas(&mut next, budget, abort).await?;
-    state_li.push(IndexState::WriteOnly);
-    set_column_state(&mut next, col_id, IndexState::DeleteOnly)?;
+    state_li.push(SchemaState::WriteOnly);
+    set_column_state(&mut next, col_id, SchemaState::DeleteOnly)?;
     self.write_table_cas(&mut next, budget, abort).await?;
-    state_li.push(IndexState::DeleteOnly);
-    set_column_state(&mut next, col_id, IndexState::Absent)?;
+    state_li.push(SchemaState::DeleteOnly);
+    set_column_state(&mut next, col_id, SchemaState::Absent)?;
     if let Some(column) = next.column_li.iter_mut().find(|item| item.col_id == col_id) {
       column.dropped = true;
     }
     let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
-    state_li.push(IndexState::Absent);
+    state_li.push(SchemaState::Absent);
     Ok(super::DropColumnReport {
       meta: next,
       commit_ts,
@@ -665,7 +665,7 @@ impl<B: KvClient> DdlExecutor<B> {
 }
 
 /// Moves one column to the next online phase.
-fn set_column_state(meta: &mut TableMeta, col_id: ColId, state: IndexState) -> Result<()> {
+fn set_column_state(meta: &mut TableMeta, col_id: ColId, state: SchemaState) -> Result<()> {
   let column = meta
     .column_li
     .iter_mut()

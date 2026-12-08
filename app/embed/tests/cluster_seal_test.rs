@@ -9,7 +9,9 @@ use anydb::{
   own_output,
 };
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms};
-use anydb_catalog::{AdvisoryKind, AdvisoryLockId, CancelReason, CancelSignal, repl_slot_key};
+use anydb_catalog::{
+  AdvisoryKind, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, repl_slot_key,
+};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_net::CancelRegistry;
@@ -203,8 +205,7 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
       let signal = node_a
         .catalog
         .get_cancel_signal(
-          0,
-          0,
+          u64::from((u32::try_from(target).unwrap_or(0) >> 16) & 0x7fff),
           u32::try_from(target).unwrap_or(0),
           TimeoutBudget::empty(),
         )
@@ -236,8 +237,8 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
         .seed("term_t", "term_db", "term_u", TimeoutCeiling::default())
         .await?;
       assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
-      let tid = tenant.tenant_id;
-      let did = db.db_id;
+      let _tid = tenant.tenant_id;
+      let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity.clone();
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -250,10 +251,11 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
         expire_ts_ms: tso_physical_ms(ts).saturating_add(30_000),
         pid: 4242,
         reason: CancelReason::Terminate,
+        auth: CancelAuth::Trusted,
       };
       node_a
         .catalog
-        .put_cancel_signal(tid.get(), did.get(), 4242, &signal, TimeoutBudget::empty())
+        .put_cancel_signal(0, 4242, &signal, TimeoutBudget::empty())
         .await?;
 
       let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));

@@ -84,12 +84,16 @@ pub(crate) fn as_i64(value: &OwnedDatum) -> Result<i64> {
     OwnedDatum::Int2(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Int4(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Int8(inner) => Ok(*inner),
-    OwnedDatum::Int128(inner) => i64::try_from(*inner).map_err(|_| conversion("number overflow")),
+    OwnedDatum::Int128(inner) => {
+      i64::try_from(inner.get()).map_err(|_| conversion("number overflow"))
+    }
     OwnedDatum::Uint1(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Uint2(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Uint4(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Uint8(inner) => i64::try_from(*inner).map_err(|_| conversion("number overflow")),
-    OwnedDatum::Uint128(inner) => i64::try_from(*inner).map_err(|_| conversion("number overflow")),
+    OwnedDatum::Uint128(inner) => {
+      i64::try_from(inner.get()).map_err(|_| conversion("number overflow"))
+    }
     OwnedDatum::Bool(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Float4(inner) if inner.is_finite() => Ok(*inner as i64),
     OwnedDatum::Float8(inner) if inner.is_finite() => Ok(*inner as i64),

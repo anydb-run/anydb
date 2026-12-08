@@ -22,8 +22,8 @@ fn integer_round_trip() {
     (Datum::Uint4(u32::MAX), SqlType::Uint4),
     (Datum::Int8(i64::MIN), SqlType::Int8),
     (Datum::Uint8(u64::MAX), SqlType::Uint8),
-    (Datum::Int128(i128::MIN), SqlType::Int128),
-    (Datum::Uint128(u128::MAX), SqlType::Uint128),
+    (Datum::Int128(i128::MIN.into()), SqlType::Int128),
+    (Datum::Uint128(u128::MAX.into()), SqlType::Uint128),
   ];
   for (datum, sql_type) in value_li {
     text_round_trip(datum, sql_type);
@@ -39,11 +39,11 @@ fn integer_text_is_exact() {
     (Datum::Int8(i64::MIN), "-9223372036854775808"),
     (Datum::Uint8(u64::MAX), "18446744073709551615"),
     (
-      Datum::Int128(i128::MIN),
+      Datum::Int128(i128::MIN.into()),
       "-170141183460469231731687303715884105728",
     ),
     (
-      Datum::Uint128(u128::MAX),
+      Datum::Uint128(u128::MAX.into()),
       "340282366920938463463374607431768211455",
     ),
   ];

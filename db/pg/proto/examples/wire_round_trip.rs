@@ -50,14 +50,18 @@ fn main() -> Result<()> {
 
   // Extension integers use stable OIDs and big-endian binary values.
   let mut binary = Vec::new();
-  encode_datum_binary(Datum::Int128(i128::MIN), &mut binary)?;
+  encode_datum_binary(Datum::Int128(i128::MIN.into()), &mut binary)?;
   let mut buf = DecodeBuf::new();
   let decoded = buf.decode_binary(SqlType::Int128, &binary)?;
-  assert_eq!(decoded, Datum::Int128(i128::MIN));
+  assert_eq!(decoded, Datum::Int128(i128::MIN.into()));
 
   // One-dimensional arrays carry a dimension header, an element OID and a
   // length-prefixed payload per element.
-  let value_li = [Datum::Int128(1), Datum::Null, Datum::Int128(-2)];
+  let value_li = [
+    Datum::Int128(1_i128.into()),
+    Datum::Null,
+    Datum::Int128((-2_i128).into()),
+  ];
   let mut binary = Vec::new();
   encode_array_binary(SqlType::Int128, &value_li, &mut binary)?;
   let decoded = anydb_pg_proto::decode_array_binary(SqlType::Int128, &binary)?;

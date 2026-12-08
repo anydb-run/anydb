@@ -14,8 +14,8 @@
 use core::{cell::RefCell, future::Future};
 use std::time::Instant;
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, tso_physical_ms};
-use anydb_kv::KvClient;
+use anydb_base::{Error as AnydbBaseError, LeaseOwnerId, NodeId, TimeoutBudget, tso_physical_ms};
+use anydb_kv::{KvClient, KvError};
 use ihash::{HashMap, HashSet};
 
 use crate::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result};
@@ -250,9 +250,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   ) -> Result<bool> {
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(anydb_kv::KvError::Base(
-          anydb_base::Error::Timeout(kind),
-        )));
+        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }
       if self.try_acquire(req, budget).await? {
         return Ok(true);

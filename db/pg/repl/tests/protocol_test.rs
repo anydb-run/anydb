@@ -34,6 +34,7 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(id, "id", SqlType::Int8),
       ColumnMeta::new(payload, "payload", SqlType::Uint128),
@@ -48,6 +49,7 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
       col_li: vec![id],
       expr_raw: None,
     }],
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -615,6 +617,7 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "c_i8", SqlType::Int1),
@@ -624,6 +627,7 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
       ColumnMeta::new(ColId::new(6), "c_veca", SqlType::AnyArray).with_elem_type(SqlType::Vector),
     ],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -656,7 +660,7 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
     (ColId::new(1), OwnedDatum::Int8(7)),
     (ColId::new(2), OwnedDatum::Int1(-9)),
     (ColId::new(3), OwnedDatum::Uint8(u64::MAX)),
-    (ColId::new(4), OwnedDatum::Uint128(u128::MAX)),
+    (ColId::new(4), OwnedDatum::Uint128(u128::MAX.into())),
     (ColId::new(5), OwnedDatum::Vector(vec![0.5, 1.5])),
     (ColId::new(6), OwnedDatum::Array(vec_arr.clone())),
   ];

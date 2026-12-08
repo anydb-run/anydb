@@ -72,7 +72,7 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
       ..AnyDbConfig::default()
     };
     let mut instance = AnyDbInstance::new(cfg).await?;
-    let msg = CatalogInvalidation {
+    let msg = CatalogInvalidation::Table {
       tenant_id: 7,
       db_id: 9,
       schema_id: 1,
@@ -385,13 +385,7 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
     }
 
     let engine_b = Rc::new(engine_a.clone_mock(&cfg)?);
-    engine_b.apply_invalidation(CatalogInvalidation {
-      tenant_id: 0,
-      db_id: 0,
-      schema_id: 0,
-      table_id: 0,
-      new_epoch: 99,
-    });
+    engine_b.apply_invalidation(CatalogInvalidation::All { new_epoch: 99 });
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth);
     // Test routine invocation first to verify `exec_tier2` syncs the embedded snapshot row before lookup.
     let fn_out = sql(
@@ -535,7 +529,7 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
   let (_close, stop) = mpmc::null_async();
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
   let (got_tx, got_rx) = mpmc::bounded_async::<InvalidationKey>(4);
-  let msg = CatalogInvalidation {
+  let msg = CatalogInvalidation::Table {
     tenant_id: 3,
     db_id: 4,
     schema_id: 5,
@@ -581,7 +575,7 @@ fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
-    let msg = CatalogInvalidation {
+    let msg = CatalogInvalidation::Table {
       tenant_id: 1,
       db_id: 2,
       schema_id: 3,

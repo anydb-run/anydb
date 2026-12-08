@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anydb_base::{
   ColId, LeaseOwnerId, NodeId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind, strinc,
 };
-use anydb_catalog::{Catalog, ColumnMeta, FIRST_USER_OID, IndexState, NodeLease, node_lease_key};
+use anydb_catalog::{Catalog, ColumnMeta, FIRST_USER_OID, NodeLease, SchemaState, node_lease_key};
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlKind, DdlQueue,
   Error as DdlError, SchemaValidator, load_table, shard_of, table_range, validate_range,
@@ -189,10 +189,10 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     assert_eq!(
       report.state_li,
       vec![
-        IndexState::DeleteOnly,
-        IndexState::WriteOnly,
-        IndexState::WriteReorg,
-        IndexState::Public,
+        SchemaState::DeleteOnly,
+        SchemaState::WriteOnly,
+        SchemaState::WriteReorg,
+        SchemaState::Public,
       ]
     );
     let after = cluster.get_value(&row_key, u64::MAX).ok_or("missing row")?;
@@ -236,9 +236,9 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     assert_eq!(
       report.state_li,
       vec![
-        IndexState::DeleteOnly,
-        IndexState::WriteOnly,
-        IndexState::WriteReorg,
+        SchemaState::DeleteOnly,
+        SchemaState::WriteOnly,
+        SchemaState::WriteReorg,
       ]
     );
     let job = report.backfill.clone().ok_or("missing backfill job")?;
@@ -254,7 +254,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
       .await?;
     assert_eq!(
       finished.column(ColId::new(3)).map(|column| column.state),
-      Some(IndexState::Public)
+      Some(SchemaState::Public)
     );
     let backfilled = TableStore::new(finished, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -309,9 +309,9 @@ fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
     assert_eq!(
       report.state_li,
       vec![
-        IndexState::WriteOnly,
-        IndexState::DeleteOnly,
-        IndexState::Absent,
+        SchemaState::WriteOnly,
+        SchemaState::DeleteOnly,
+        SchemaState::Absent,
       ]
     );
     let column = report
@@ -319,7 +319,7 @@ fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
       .column(ColId::new(2))
       .ok_or("column slot disappeared")?;
     assert!(column.dropped);
-    assert_eq!(column.state, IndexState::Absent);
+    assert_eq!(column.state, SchemaState::Absent);
     let visible = TableStore::new(report.meta, ColId::new(1))?;
     assert!(!visible.full_projection().contains(&ColId::new(2)));
     Ok(())

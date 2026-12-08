@@ -86,11 +86,11 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) {
     }
     OwnedDatum::Int128(v) => {
       out.push(TAG_I128);
-      out.extend_from_slice(&v.to_le_bytes());
+      out.extend_from_slice(&v.get().to_le_bytes());
     }
     OwnedDatum::Uint128(v) => {
       out.push(TAG_U128);
-      out.extend_from_slice(&v.to_le_bytes());
+      out.extend_from_slice(&v.get().to_le_bytes());
     }
     OwnedDatum::Float4(v) => {
       out.push(TAG_F32);
@@ -194,8 +194,8 @@ fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
     TAG_U16 => (OwnedDatum::Uint2(read_u16(raw, body)?), 2),
     TAG_U32 => (OwnedDatum::Uint4(read_u32(raw, body)?), 4),
     TAG_U64 => (OwnedDatum::Uint8(read_u64(raw, body)?), 8),
-    TAG_I128 => (OwnedDatum::Int128(read_i128(raw, body)?), 16),
-    TAG_U128 => (OwnedDatum::Uint128(read_u128(raw, body)?), 16),
+    TAG_I128 => (OwnedDatum::Int128(read_i128(raw, body)?.into()), 16),
+    TAG_U128 => (OwnedDatum::Uint128(read_u128(raw, body)?.into()), 16),
     TAG_F32 => (OwnedDatum::Float4(f32::from_bits(read_u32(raw, body)?)), 4),
     TAG_F64 => (OwnedDatum::Float8(f64::from_bits(read_u64(raw, body)?)), 8),
     TAG_TEXT => {

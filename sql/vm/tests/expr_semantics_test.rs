@@ -101,11 +101,11 @@ fn saturating_policy_clamps_instead_of_raising() {
     Ok(OwnedDatum::Null)
   );
   let min = RoutineExpr::Negate(Box::new(RoutineExpr::Constant(OwnedDatum::Int128(
-    i128::MIN,
+    i128::MIN.into(),
   ))));
   assert_eq!(
     min.eval_with(&scope, policy, 0),
-    Ok(OwnedDatum::Int128(i128::MAX))
+    Ok(OwnedDatum::Int128(i128::MAX.into()))
   );
   assert_eq!(
     min.eval_with(&scope, EvalPolicy::PG, 0),

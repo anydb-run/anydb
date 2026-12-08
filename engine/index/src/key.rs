@@ -196,14 +196,14 @@ pub fn key_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     Datum::Uint8(value) => KeyDatum::Uint(value),
     Datum::Int128(value) => {
       let mut raw = [0_u8; 16];
-      Int128::new(value)
+      Int128::new(value.get())
         .encode_memcmp(&mut raw)
         .map_err(|_| Error::InvalidSpec("i128 key encoding"))?;
       KeyDatum::Bytea(Cow::Owned(raw.to_vec()))
     }
     Datum::Uint128(value) => {
       let mut raw = [0_u8; 16];
-      Uint128::new(value)
+      Uint128::new(value.get())
         .encode_memcmp(&mut raw)
         .map_err(|_| Error::InvalidSpec("u128 key encoding"))?;
       KeyDatum::Bytea(Cow::Owned(raw.to_vec()))
@@ -268,8 +268,8 @@ pub fn include_datum(value: Datum<'_>) -> Result<KeyDatum<'_>> {
     Datum::Uint2(value) => KeyDatum::Uint(u64::from(value)),
     Datum::Uint4(value) => KeyDatum::Uint(u64::from(value)),
     Datum::Uint8(value) => KeyDatum::Uint(value),
-    Datum::Int128(value) => KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())),
-    Datum::Uint128(value) => KeyDatum::Bytea(Cow::Owned(value.to_be_bytes().to_vec())),
+    Datum::Int128(value) => KeyDatum::Bytea(Cow::Owned(value.get().to_be_bytes().to_vec())),
+    Datum::Uint128(value) => KeyDatum::Bytea(Cow::Owned(value.get().to_be_bytes().to_vec())),
     Datum::Float4(value) => KeyDatum::Float(f64::from(value)),
     Datum::Float8(value) => KeyDatum::Float(value),
     Datum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),

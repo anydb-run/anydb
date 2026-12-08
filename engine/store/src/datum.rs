@@ -62,8 +62,8 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     OwnedDatum::Uint4(value) => encode_v2_u64(u64::from(*value), out),
     OwnedDatum::Uint8(value) => encode_v2_u64(*value, out),
     OwnedDatum::Oid(value) => encode_v2_u64(u64::from(*value), out),
-    OwnedDatum::Int128(value) => out.extend_from_slice(&value.to_le_bytes()),
-    OwnedDatum::Uint128(value) => out.extend_from_slice(&value.to_le_bytes()),
+    OwnedDatum::Int128(value) => out.extend_from_slice(&value.get().to_le_bytes()),
+    OwnedDatum::Uint128(value) => out.extend_from_slice(&value.get().to_le_bytes()),
     OwnedDatum::Float4(value) => {
       out.extend_from_slice(&encode_value_f64(f64::from(*value)).to_be_bytes());
     }
@@ -173,13 +173,13 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
       let chunk: [u8; 16] = raw
         .try_into()
         .map_err(|_| Error::CorruptRow("i128 v2 payload"))?;
-      OwnedDatum::Int128(i128::from_le_bytes(chunk))
+      OwnedDatum::Int128(i128::from_le_bytes(chunk).into())
     }
     SqlType::Uint128 => {
       let chunk: [u8; 16] = raw
         .try_into()
         .map_err(|_| Error::CorruptRow("u128 v2 payload"))?;
-      OwnedDatum::Uint128(u128::from_le_bytes(chunk))
+      OwnedDatum::Uint128(u128::from_le_bytes(chunk).into())
     }
     _ => bytea_datum(raw, pg_type)?,
   })

@@ -29,11 +29,13 @@ fn table_meta(policy: TierPolicy) -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
     ],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: policy,
     rls: false,

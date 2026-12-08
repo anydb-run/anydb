@@ -41,11 +41,13 @@ fn table_meta() -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "ID", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "NAME", SqlType::Text),
     ],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,

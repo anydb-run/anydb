@@ -57,8 +57,12 @@ impl EngineCtx {
       replica_identity: ReplicaIdentity::Default,
       relallfrozen: 0,
       table_version: 1,
+      identity_col,
       column_li,
       constraint_li,
+      // Unresolved plan-level FKs stay in the table extension until the
+      // referenced table and columns are resolved to identifiers.
+      foreign_key_li: Vec::new(),
       index_li,
       tier_policy: TierPolicy::HOT_ONLY,
       rls: false,

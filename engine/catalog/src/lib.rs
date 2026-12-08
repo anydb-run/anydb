@@ -46,10 +46,10 @@ pub use key::{
   parse_schema_ver_key, policy_key, policy_prefix, pub_key, pub_prefix, repl_slot_key,
   repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix, role_key, role_member_key,
   role_member_tenant_prefix, role_name_key, role_name_prefix, role_row_prefix, role_tenant_prefix,
-  schema_db_prefix, schema_diff_key, schema_diff_prefix, schema_key, schema_ver_db_prefix,
-  schema_ver_key, schema_ver_prefix, seq_key, seq_prefix, sub_key, sub_lease_key, sub_prefix,
-  table_boundary, table_id_of, table_prefix_with, table_range, tenant_key, tenant_prefix,
-  trigger_key, trigger_prefix, view_key, view_prefix,
+  schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
+  schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix, sub_key,
+  sub_lease_key, sub_prefix, table_boundary, table_id_of, table_prefix_with, table_range,
+  tenant_key, tenant_prefix, trigger_key, trigger_prefix, view_key, view_prefix,
 };
 pub use lease::{
   ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, AdvisoryLockId, CANCEL_SIGNAL_LEN, CancelAuth,

@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use anydb_base::{ColId, DatabaseId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableExtList,
-  TableMeta, obj_key, oid_key, oid_value,
+  ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, SchemaState,
+  TableExtList, TableMeta, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_store::{decode_row, index_scope_range};
@@ -76,7 +76,7 @@ pub struct AddColumnReport {
   /// Backfill job for a volatile default, absent for a constant default.
   pub backfill: Option<BackfillJob>,
   /// Lifecycle states the column passed through, ending at `Public`.
-  pub state_li: Vec<IndexState>,
+  pub state_li: Vec<SchemaState>,
 }
 
 /// Report of one `DROP COLUMN`.
@@ -87,7 +87,7 @@ pub struct DropColumnReport {
   /// Commit timestamp of the final state transition.
   pub commit_ts: u64,
   /// Lifecycle states the column passed through, ending at `Absent`.
-  pub state_li: Vec<IndexState>,
+  pub state_li: Vec<SchemaState>,
 }
 
 /// Result of one online `CREATE INDEX`.

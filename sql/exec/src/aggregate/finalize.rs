@@ -383,12 +383,12 @@ fn bit_datum(value: i128, ty: SqlType) -> OwnedDatum {
     SqlType::Int2 => OwnedDatum::Int2(value as i16),
     SqlType::Int4 => OwnedDatum::Int4(value as i32),
     SqlType::Int8 => OwnedDatum::Int8(value as i64),
-    SqlType::Int128 => OwnedDatum::Int128(value),
+    SqlType::Int128 => OwnedDatum::Int128(value.into()),
     SqlType::Uint1 => OwnedDatum::Uint1(value as u8),
     SqlType::Uint2 => OwnedDatum::Uint2(value as u16),
     SqlType::Uint4 => OwnedDatum::Uint4(value as u32),
     SqlType::Uint8 => OwnedDatum::Uint8(value as u64),
-    SqlType::Uint128 => OwnedDatum::Uint128(value as u128),
+    SqlType::Uint128 => OwnedDatum::Uint128((value as u128).into()),
     _ => OwnedDatum::Int8(value as i64),
   }
 }
@@ -417,8 +417,8 @@ fn int_of(value: &OwnedDatum) -> Option<i128> {
     OwnedDatum::Uint2(value) => i128::from(*value),
     OwnedDatum::Uint4(value) => i128::from(*value),
     OwnedDatum::Uint8(value) => i128::from(*value),
-    OwnedDatum::Int128(value) => *value,
-    OwnedDatum::Uint128(value) => i128::try_from(*value).ok()?,
+    OwnedDatum::Int128(value) => value.get(),
+    OwnedDatum::Uint128(value) => i128::try_from(value.get()).ok()?,
     OwnedDatum::Oid(value) => i128::from(*value),
     _ => return None,
   })
@@ -433,8 +433,8 @@ fn numeric_of(value: &OwnedDatum) -> Result<BigDecimal> {
     OwnedDatum::Numeric(numeric) => numeric
       .to_big_decimal()
       .ok_or(Error::Invalid("numeric aggregate argument is not finite")),
-    OwnedDatum::Int128(value) => Ok(BigDecimal::from(*value)),
-    OwnedDatum::Uint128(value) => Ok(BigDecimal::from(*value)),
+    OwnedDatum::Int128(value) => Ok(BigDecimal::from(value.get())),
+    OwnedDatum::Uint128(value) => Ok(BigDecimal::from(value.get())),
     OwnedDatum::Float4(value) => BigDecimal::try_from(f64::from(*value))
       .map_err(|_| Error::Invalid("aggregate argument is not numeric")),
     OwnedDatum::Float8(value) => BigDecimal::try_from(*value)

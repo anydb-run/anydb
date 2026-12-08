@@ -110,6 +110,27 @@ impl fmt::Debug for CompactI128 {
   }
 }
 
+impl fmt::Display for CompactI128 {
+  #[inline]
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.get(), f)
+  }
+}
+
+impl PartialOrd for CompactI128 {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for CompactI128 {
+  #[inline]
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.get().cmp(&other.get())
+  }
+}
+
 /// 8-byte-aligned 128-bit unsigned integer without 16-byte alignment padding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -139,6 +160,27 @@ impl From<u128> for CompactU128 {
 impl fmt::Debug for CompactU128 {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     fmt::Debug::fmt(&self.get(), f)
+  }
+}
+
+impl fmt::Display for CompactU128 {
+  #[inline]
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.get(), f)
+  }
+}
+
+impl PartialOrd for CompactU128 {
+  #[inline]
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for CompactU128 {
+  #[inline]
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.get().cmp(&other.get())
   }
 }
 

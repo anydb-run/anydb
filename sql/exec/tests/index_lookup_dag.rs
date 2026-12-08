@@ -36,6 +36,7 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
@@ -49,6 +50,7 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
       col_li: pk_col_li,
       expr_raw: None,
     }],
+    foreign_key_li: Vec::new(),
     index_li: vec![IndexMeta::new(
       IndexId::new(1),
       "idx_name",

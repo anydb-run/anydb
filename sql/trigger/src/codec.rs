@@ -142,11 +142,11 @@ fn encode_value(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<(), EngineError
     }
     OwnedDatum::Int128(value) => {
       out.push(TAG_I128);
-      out.extend_from_slice(&value.to_le_bytes());
+      out.extend_from_slice(&value.get().to_le_bytes());
     }
     OwnedDatum::Uint128(value) => {
       out.push(TAG_U128);
-      out.extend_from_slice(&value.to_le_bytes());
+      out.extend_from_slice(&value.get().to_le_bytes());
     }
     OwnedDatum::Float4(value) => {
       out.push(TAG_F32);
@@ -235,8 +235,8 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<OwnedDatum, EngineError> {
     TAG_U16 => OwnedDatum::Uint2(u16::from_le_bytes(cursor.array()?)),
     TAG_U32 => OwnedDatum::Uint4(u32::from_le_bytes(cursor.array()?)),
     TAG_U64 => OwnedDatum::Uint8(u64::from_le_bytes(cursor.array()?)),
-    TAG_I128 => OwnedDatum::Int128(i128::from_le_bytes(cursor.array()?)),
-    TAG_U128 => OwnedDatum::Uint128(u128::from_le_bytes(cursor.array()?)),
+    TAG_I128 => OwnedDatum::Int128(i128::from_le_bytes(cursor.array()?).into()),
+    TAG_U128 => OwnedDatum::Uint128(u128::from_le_bytes(cursor.array()?).into()),
     TAG_F32 => OwnedDatum::Float4(f32::from_le_bytes(cursor.array()?)),
     TAG_F64 => OwnedDatum::Float8(f64::from_le_bytes(cursor.array()?)),
     TAG_TEXT => OwnedDatum::Text(LocalHipStr::from(cursor.text()?)),

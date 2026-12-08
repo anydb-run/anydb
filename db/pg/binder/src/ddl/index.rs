@@ -2,8 +2,7 @@
 
 use anydb_base::IndexId;
 use anydb_catalog::{
-  Error as AnyDbCatalogError, FIRST_USER_OID, IndexConfig, IndexKeyAttr, IndexKind, IndexMeta,
-  IndexState,
+  Error as AnyDbCatalogError, FIRST_USER_OID, IndexKeyAttr, IndexKind, IndexMeta, IndexState,
 };
 use anydb_parser::{IndexDef, Node, Parsed};
 use anydb_plan::{Error, Result};
@@ -97,7 +96,6 @@ impl Builder {
       pred_raw,
       state: IndexState::Public,
       kind: IndexKind::BTree,
-      config: IndexConfig::default(),
     });
     Ok(())
   }

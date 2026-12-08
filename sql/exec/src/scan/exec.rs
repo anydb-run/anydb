@@ -507,9 +507,9 @@ fn copr_int(raw: i64, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Uint8 | SqlType::Set64 => {
       OwnedDatum::Uint8(u64::try_from(raw).map_err(|_| int_range_error())?)
     }
-    SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
+    SqlType::Int128 => OwnedDatum::Int128(i128::from(raw).into()),
     SqlType::Uint128 => {
-      OwnedDatum::Uint128(u128::try_from(raw).map_err(|_| int_range_error())?)
+      OwnedDatum::Uint128(u128::try_from(raw).map_err(|_| int_range_error())?.into())
     }
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
@@ -546,10 +546,10 @@ fn copr_uint(raw: u64, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
       OwnedDatum::Uint4(u32::try_from(raw).map_err(|_| int_range_error())?)
     }
-    SqlType::Uint128 => OwnedDatum::Uint128(u128::from(raw)),
+    SqlType::Uint128 => OwnedDatum::Uint128(u128::from(raw).into()),
     SqlType::Oid => OwnedDatum::Oid(u32::try_from(raw).map_err(|_| int_range_error())?),
     SqlType::Bool => OwnedDatum::Bool(raw != 0),
-    SqlType::Int128 => OwnedDatum::Int128(i128::from(raw)),
+    SqlType::Int128 => OwnedDatum::Int128(i128::from(raw).into()),
     SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(raw as f32),
     SqlType::Float8 | SqlType::BinaryDouble => OwnedDatum::Float8(raw as f64),
     SqlType::Numeric | SqlType::Money => OwnedDatum::Numeric(SqlDecimal::from(i128::from(raw))),

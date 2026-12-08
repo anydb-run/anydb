@@ -19,7 +19,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, Error as CatalogError,
-  IndexMeta, IndexState, MariaDbTableExt, MetaObject, ReplicaIdentity, TableExt, TableExtList,
+  IndexMeta, MariaDbTableExt, MetaObject, ReplicaIdentity, SchemaState, TableExt, TableExtList,
   TableKey, TableMeta, TenantMeta,
 };
 use anydb_exec::AutoIdCache;
@@ -542,7 +542,7 @@ impl MariaDbEngine {
       );
       let mut hidden = ColumnMeta::new(col_id, IMPLICIT_PK_NAME, SqlType::Int8);
       hidden.not_null = true;
-      hidden.state = IndexState::Absent;
+      hidden.state = SchemaState::Absent;
       column_li.push(hidden);
       pk_col_li.push(col_id);
       auto_id_col = Some(col_id);
@@ -570,8 +570,10 @@ impl MariaDbEngine {
       replica_identity: ReplicaIdentity::Default,
       relallfrozen: 0,
       table_version: 1,
+      identity_col: None,
       column_li,
       constraint_li,
+      foreign_key_li: Vec::new(),
       index_li,
       tier_policy: TierPolicy::HOT_ONLY,
       rls: false,

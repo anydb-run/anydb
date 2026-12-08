@@ -265,11 +265,22 @@ pub fn parse_schema_ver_key(key: &[u8]) -> Option<(u64, u64)> {
 
 /// Key of one incremental schema diff record.
 ///
-/// Versions are keyspace-global, so the key carries only the version; the
-/// record itself keeps its tenant, database, schema and table identity.
-pub fn schema_diff_key(version: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_SCHEMA_DIFF, ID_LEN);
+/// Every database owns its schema version counter, so two databases can
+/// publish the same version number without colliding. The key therefore carries
+/// the tenant, database and version.
+pub fn schema_diff_key(tenant_id: u64, db_id: u64, version: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_SCHEMA_DIFF, ID_LEN * 3);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
   push_u64(&mut out, version);
+  out
+}
+
+/// Prefix covering every schema diff record of one database.
+pub fn schema_diff_db_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_SCHEMA_DIFF, ID_LEN * 2);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
   out
 }
 

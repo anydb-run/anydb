@@ -140,11 +140,13 @@ fn pg_constraint_supports_pg17_not_null_row() {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![id],
     constraint_li: vec![ConstraintMeta::not_null(
       "orders_id_not_null",
       vec![ColId::new(1)],
     )],
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,

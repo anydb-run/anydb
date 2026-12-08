@@ -46,7 +46,7 @@ pub(super) fn signed_int(value: &OwnedDatum) -> Option<i128> {
     OwnedDatum::Int2(inner) => Some(i128::from(*inner)),
     OwnedDatum::Int4(inner) => Some(i128::from(*inner)),
     OwnedDatum::Int8(inner) => Some(i128::from(*inner)),
-    OwnedDatum::Int128(inner) => Some(*inner),
+    OwnedDatum::Int128(inner) => Some(inner.get()),
     _ => None,
   }
 }
@@ -57,7 +57,7 @@ pub(super) fn unsigned_int(value: &OwnedDatum) -> Option<u128> {
     OwnedDatum::Uint2(inner) => Some(u128::from(*inner)),
     OwnedDatum::Uint4(inner) => Some(u128::from(*inner)),
     OwnedDatum::Uint8(inner) => Some(u128::from(*inner)),
-    OwnedDatum::Uint128(inner) => Some(*inner),
+    OwnedDatum::Uint128(inner) => Some(inner.get()),
     _ => None,
   }
 }
@@ -111,7 +111,7 @@ fn signed_datum(width: u8, value: i128, saturate: bool) -> Result<OwnedDatum> {
     2 => (i128::from(i16::MIN), i128::from(i16::MAX)),
     4 => (i128::from(i32::MIN), i128::from(i32::MAX)),
     8 => (i128::from(i64::MIN), i128::from(i64::MAX)),
-    _ => return Ok(OwnedDatum::Int128(value)),
+    _ => return Ok(OwnedDatum::Int128(value.into())),
   };
   if value < min || value > max {
     if !saturate {
@@ -139,7 +139,7 @@ fn unsigned_datum(width: u8, value: u128, saturate: bool) -> Result<OwnedDatum> 
     2 => u128::from(u16::MAX),
     4 => u128::from(u32::MAX),
     8 => u128::from(u64::MAX),
-    _ => return Ok(OwnedDatum::Uint128(value)),
+    _ => return Ok(OwnedDatum::Uint128(value.into())),
   };
   if value > max {
     if !saturate {
@@ -212,12 +212,12 @@ pub(super) fn numeric_of(value: &OwnedDatum) -> Option<SqlDecimal> {
     OwnedDatum::Int2(v) => Some(SqlDecimal::from(i128::from(*v))),
     OwnedDatum::Int4(v) => Some(SqlDecimal::from(i128::from(*v))),
     OwnedDatum::Int8(v) => Some(SqlDecimal::from(i128::from(*v))),
-    OwnedDatum::Int128(v) => Some(SqlDecimal::from(*v)),
+    OwnedDatum::Int128(v) => Some(SqlDecimal::from(v.get())),
     OwnedDatum::Uint1(v) => Some(SqlDecimal::from(u128::from(*v))),
     OwnedDatum::Uint2(v) => Some(SqlDecimal::from(u128::from(*v))),
     OwnedDatum::Uint4(v) => Some(SqlDecimal::from(u128::from(*v))),
     OwnedDatum::Uint8(v) => Some(SqlDecimal::from(u128::from(*v))),
-    OwnedDatum::Uint128(v) => Some(SqlDecimal::from(*v)),
+    OwnedDatum::Uint128(v) => Some(SqlDecimal::from(v.get())),
     OwnedDatum::Numeric(v) => Some(v.clone()),
     _ => None,
   }
@@ -372,9 +372,9 @@ pub(crate) fn negate(value: &OwnedDatum, policy: EvalPolicy) -> Result<OwnedDatu
     OwnedDatum::Int2(inner) => signed_datum(2, -i128::from(*inner), saturate)?,
     OwnedDatum::Int4(inner) => signed_datum(4, -i128::from(*inner), saturate)?,
     OwnedDatum::Int8(inner) => signed_datum(8, -i128::from(*inner), saturate)?,
-    OwnedDatum::Int128(inner) => match inner.checked_neg() {
-      Some(value) => OwnedDatum::Int128(value),
-      None if saturate => OwnedDatum::Int128(i128::MAX),
+    OwnedDatum::Int128(inner) => match inner.get().checked_neg() {
+      Some(value) => OwnedDatum::Int128(value.into()),
+      None if saturate => OwnedDatum::Int128(i128::MAX.into()),
       None => return Err(Error::Overflow),
     },
     OwnedDatum::Numeric(inner) => OwnedDatum::Numeric(inner.neg_val()),

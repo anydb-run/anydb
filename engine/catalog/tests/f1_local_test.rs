@@ -5,9 +5,10 @@ use std::{cell::Cell, error};
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
-  LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator, view_key,
+  DatabaseMeta, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator, view_key,
 };
 use anydb_kv::{MockCluster, MockTiKvClient};
+use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -99,7 +100,7 @@ impl LockWake for ReleaseWake {
 
 #[test]
 fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
-  let runtime = hio::MockRuntime::new()?;
+  let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let holder = catalog(&cluster)?;
@@ -170,7 +171,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
 
 #[test]
 fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
-  let runtime = hio::MockRuntime::new()?;
+  let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let holder = catalog(&cluster)?;
@@ -228,7 +229,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
 
 #[test]
 fn advisory_manager_covers_named_and_user_modes() -> TestResult {
-  let runtime = hio::MockRuntime::new()?;
+  let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let manager = AdvisoryLockManager::new(
@@ -277,7 +278,7 @@ fn advisory_manager_covers_named_and_user_modes() -> TestResult {
 
 #[test]
 fn delete_database_chunks_a_large_namespace() -> TestResult {
-  let runtime = hio::MockRuntime::new()?;
+  let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;
@@ -292,7 +293,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
         &anydb_catalog::DatabaseMeta {
           pg_oid: anydb_catalog::FIRST_USER_OID,
           db_id: db,
-          ..anydb_catalog::DatabaseMeta::default()
+          ..DatabaseMeta::default()
         },
         TimeoutBudget::empty(),
       )
@@ -315,7 +316,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
 
 #[test]
 fn per_database_schema_versions_are_isolated() -> TestResult {
-  let runtime = hio::MockRuntime::new()?;
+  let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;

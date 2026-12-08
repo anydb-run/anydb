@@ -15,7 +15,7 @@ use anydb::{
   own_output,
 };
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
-use anydb_catalog::{CancelReason, CancelSignal};
+use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, PgResult, SqlSessionSpi};
@@ -434,8 +434,8 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
         )
         .await?;
       assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
-      let tid = tenant.tenant_id;
-      let did = db.db_id;
+      let _tid = tenant.tenant_id;
+      let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4242);
@@ -453,10 +453,11 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
           expire_ts_ms: tso_physical_ms(node_a.tso.tso().await?).saturating_add(30_000),
           pid: 4242,
           reason: CancelReason::Cancel,
+          auth: CancelAuth::Trusted,
         };
         node_a
           .catalog
-          .put_cancel_signal(tid.get(), did.get(), 4242, &signal, TimeoutBudget::empty())
+          .put_cancel_signal(0, 4242, &signal, TimeoutBudget::empty())
           .await?;
         let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
         listener.poll().await?;
@@ -487,8 +488,8 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
         .seed("term2_t", "term2_db", "term2_u", TimeoutCeiling::default())
         .await?;
       assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
-      let tid = tenant.tenant_id;
-      let did = db.db_id;
+      let _tid = tenant.tenant_id;
+      let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4343);
@@ -506,10 +507,11 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
           expire_ts_ms: tso_physical_ms(node_a.tso.tso().await?).saturating_add(30_000),
           pid: 4343,
           reason: CancelReason::Terminate,
+          auth: CancelAuth::Trusted,
         };
         node_a
           .catalog
-          .put_cancel_signal(tid.get(), did.get(), 4343, &signal, TimeoutBudget::empty())
+          .put_cancel_signal(0, 4343, &signal, TimeoutBudget::empty())
           .await?;
         let mut listener = EmbedCancelListener::new(Rc::clone(&node_b));
         listener.poll().await?;
@@ -644,7 +646,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
       sql(sess.execute_portal("p_cancel", 0, budget, &token).await)?;
       let signal = engine
         .catalog
-        .get_cancel_signal(tid.get(), did.get(), 9101, TimeoutBudget::empty())
+        .get_cancel_signal(0, 9101, TimeoutBudget::empty())
         .await?;
       assert!(
         signal.is_some(),

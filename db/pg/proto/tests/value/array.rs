@@ -146,9 +146,9 @@ fn array_text_round_trip() {
 #[test]
 fn array_binary_round_trip() {
   let value_li = [
-    Datum::Int128(i128::MIN),
+    Datum::Int128(i128::MIN.into()),
     Datum::Null,
-    Datum::Int128(i128::MAX),
+    Datum::Int128(i128::MAX.into()),
   ];
   let mut out = Vec::new();
   encode_array_binary(SqlType::Int128, &value_li, &mut out).unwrap();
@@ -156,9 +156,9 @@ fn array_binary_round_trip() {
   assert_eq!(
     decoded,
     vec![
-      OwnedDatum::Int128(i128::MIN),
+      OwnedDatum::Int128(i128::MIN.into()),
       OwnedDatum::Null,
-      OwnedDatum::Int128(i128::MAX),
+      OwnedDatum::Int128(i128::MAX.into()),
     ]
   );
 

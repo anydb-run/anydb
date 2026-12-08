@@ -322,13 +322,14 @@ impl ReplBackend for EmbedReplBackend {
     let mut meta_li = Vec::new();
     for event in &batch.event_li {
       if let Some(inv) = MetaStream::invalidation(event)
-        && inv.tenant_id == self.tenant_id
-        && inv.db_id == self.db_id
+        && let Some(key) = inv.table_key()
+        && key.tenant_id == self.tenant_id
+        && key.db_id == self.db_id
         && let Some(dir) = &self.dir
         && let Some((_, table)) = dir
           .borrow()
-          .table_li(TenantId::new(inv.tenant_id), DatabaseId::new(inv.db_id))
-          .find(|(_, t)| t.meta.table_id.get() == inv.table_id)
+          .table_li(TenantId::new(key.tenant_id), DatabaseId::new(key.db_id))
+          .find(|(_, t)| t.meta.table_id.get() == key.table_id)
       {
         meta_li.push(MetaEvent::Relation {
           commit_ts: event.commit_ts,

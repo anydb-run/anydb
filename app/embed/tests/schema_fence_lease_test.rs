@@ -47,7 +47,7 @@ fn invalidation_and_local_ddl_clear_the_schema_fence_lease() -> TestResult {
   let engine = mock_engine()?;
   let fence = sample_fence();
   engine.seed_schema_fence_lease(fence.table_id.get(), fence.version, Instant::now());
-  let _ = engine.apply_invalidation(CatalogInvalidation {
+  let _ = engine.apply_invalidation(CatalogInvalidation::Table {
     tenant_id: fence.tenant_id.get(),
     db_id: fence.db_id.get(),
     schema_id: fence.schema_id.get(),

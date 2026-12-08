@@ -28,8 +28,8 @@ use crate::{
     oid_value, parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key,
     parse_role_member_key, parse_schema_key, repl_slot_prefix, repl_snapshot_prefix, role_key,
     role_member_key, role_member_tenant_prefix, role_name_key, role_row_prefix, schema_db_prefix,
-    schema_diff_key, schema_diff_prefix, schema_key, schema_ver_key, sub_lease_key, tenant_key,
-    tenant_prefix,
+    schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key, schema_ver_key,
+    sub_lease_key, tenant_key, tenant_prefix,
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{

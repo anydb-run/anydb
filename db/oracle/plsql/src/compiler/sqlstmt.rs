@@ -197,7 +197,7 @@ fn const_i64(expr: &RoutineExpr) -> Option<i64> {
     RoutineExpr::Constant(OwnedDatum::Int2(value)) => Some(i64::from(*value)),
     RoutineExpr::Constant(OwnedDatum::Int4(value)) => Some(i64::from(*value)),
     RoutineExpr::Constant(OwnedDatum::Int8(value)) => Some(*value),
-    RoutineExpr::Constant(OwnedDatum::Int128(value)) => i64::try_from(*value).ok(),
+    RoutineExpr::Constant(OwnedDatum::Int128(value)) => i64::try_from(value.get()).ok(),
     RoutineExpr::Negate(inner) => const_i64(inner).map(|value| -value),
     _ => None,
   }

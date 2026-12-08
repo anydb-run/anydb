@@ -30,11 +30,13 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
     replica_identity: ReplicaIdentity::Default,
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
     ],
     constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
     index_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,
     rls: false,
@@ -235,9 +237,9 @@ fn row_v2_round_trip_extension_types_and_arrays() {
   .unwrap();
   let u64_arr = SqlArray::from_owned_slice(SqlType::Uint8, &[OwnedDatum::Uint8(u64::MAX)]).unwrap();
   let i128_arr =
-    SqlArray::from_owned_slice(SqlType::Int128, &[OwnedDatum::Int128(i128::MIN)]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Int128, &[OwnedDatum::Int128(i128::MIN.into())]).unwrap();
   let u128_arr =
-    SqlArray::from_owned_slice(SqlType::Uint128, &[OwnedDatum::Uint128(u128::MAX)]).unwrap();
+    SqlArray::from_owned_slice(SqlType::Uint128, &[OwnedDatum::Uint128(u128::MAX.into())]).unwrap();
   let vec_arr =
     SqlArray::from_owned_slice(SqlType::Vector, &[OwnedDatum::Vector(vec![1.5, -2.5])]).unwrap();
 
@@ -248,8 +250,8 @@ fn row_v2_round_trip_extension_types_and_arrays() {
     (ColId::new(4), OwnedDatum::Uint2(u16::MAX)),
     (ColId::new(5), OwnedDatum::Uint4(u32::MAX)),
     (ColId::new(6), OwnedDatum::Uint8(u64::MAX)),
-    (ColId::new(7), OwnedDatum::Int128(i128::MIN)),
-    (ColId::new(8), OwnedDatum::Uint128(u128::MAX)),
+    (ColId::new(7), OwnedDatum::Int128(i128::MIN.into())),
+    (ColId::new(8), OwnedDatum::Uint128(u128::MAX.into())),
     (ColId::new(9), OwnedDatum::Vector(vec![0.25, -0.5, 1.25])),
     (ColId::new(10), OwnedDatum::Array(i8_arr)),
     (ColId::new(11), OwnedDatum::Array(u64_arr)),

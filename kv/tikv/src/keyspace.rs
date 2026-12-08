@@ -8,7 +8,9 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope, TimeoutBudget};
+use anydb_base::{
+  KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound, RootScope, TimeoutBudget,
+};
 use anydb_kv_proto::{
   coprocessor,
   keyspacepb::{KeyspaceMeta, KeyspaceState},
@@ -17,7 +19,6 @@ use anydb_kv_proto::{
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, encode_memcmp};
 use hio::time::sleep;
 use hipstr::LocalHipStr;
-use smallvec::SmallVec;
 
 use crate::{
   backend::{DestroyReq, KvClient},
@@ -60,7 +61,7 @@ pub struct KeyspaceCodec {
   id: KeyspaceId,
   name: LocalHipStr<'static>,
   prefix: [u8; 4],
-  end_key: SmallVec<[u8; 4]>,
+  end_key: KeyspaceUpperBound,
 }
 
 impl KeyspaceCodec {

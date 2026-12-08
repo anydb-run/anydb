@@ -8,7 +8,8 @@
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
 use anydb_catalog::{
-  MetaStream, SYS_AUTOID, SYS_META_DB, is_system_key, parse_autoid_key, table_boundary,
+  CatalogInvalidation, MetaStream, SYS_AUTOID, SYS_META_DB, is_system_key, parse_autoid_key,
+  table_boundary,
 };
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
@@ -220,14 +221,33 @@ fn tenant_key(msg: TenantInvalidation) -> InvalidationKey {
 
 /// Maps one catalog invalidation onto its compact wire form.
 fn catalog_key(msg: anydb_catalog::CatalogInvalidation) -> InvalidationKey {
-  if msg.is_clear_all() {
-    return InvalidationKey::All;
-  }
-  InvalidationKey::Table {
-    tenant_id: TenantId::new(msg.tenant_id),
-    db_id: DatabaseId::new(msg.db_id),
-    schema_id: SchemaId::new(msg.schema_id),
-    table_id: TableId::new(msg.table_id),
-    new_epoch: msg.new_epoch,
+  match msg {
+    CatalogInvalidation::All { .. } => InvalidationKey::All,
+    CatalogInvalidation::Table {
+      tenant_id,
+      db_id,
+      schema_id,
+      table_id,
+      new_epoch,
+    } => InvalidationKey::Table {
+      tenant_id: TenantId::new(tenant_id),
+      db_id: DatabaseId::new(db_id),
+      schema_id: SchemaId::new(schema_id),
+      table_id: TableId::new(table_id),
+      new_epoch,
+    },
+    CatalogInvalidation::Schema {
+      tenant_id,
+      db_id,
+      schema_id,
+    } => InvalidationKey::Schema {
+      tenant_id: TenantId::new(tenant_id),
+      db_id: DatabaseId::new(db_id),
+      schema_id: SchemaId::new(schema_id),
+    },
+    CatalogInvalidation::Database { tenant_id, db_id } => InvalidationKey::Database {
+      tenant_id: TenantId::new(tenant_id),
+      db_id: DatabaseId::new(db_id),
+    },
   }
 }

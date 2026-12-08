@@ -15,8 +15,8 @@ use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
-  CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
-  table_boundary, table_prefix_with,
+  CancelAuth, CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_NOTIFY_LOG,
+  SYS_REPL_SLOT, table_boundary, table_prefix_with,
 };
 use anydb_cdc::{
   CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
@@ -62,6 +62,14 @@ pub(crate) fn embedded_pid(node_id: u32, tier2_id: u64) -> u32 {
   let high = (node_id & 0x7fff) << 16;
   let low = u32::try_from(tier2_id.saturating_add(1) & 0x7fff).unwrap_or(1);
   (high | low).max(1)
+}
+
+/// Owning node identity encoded in the high bits of a synthetic pid.
+///
+/// Both node pids and session pids reserve the high fifteen bits for their
+/// node, so a cancel signal can address the owning node without a lookup.
+pub(crate) const fn node_id_of_pid(pid: u32) -> u64 {
+  ((pid >> 16) & 0x7fff) as u64
 }
 
 /// Cached cluster rows rendered by the virtual system views.
@@ -234,16 +242,12 @@ impl EngineCtx {
           BackendSignalKind::Cancel => CancelReason::Cancel,
           BackendSignalKind::Terminate => CancelReason::Terminate,
         },
+        // Locally staged requests are emitted by this trusted node.
+        auth: CancelAuth::Trusted,
       };
       self
         .catalog
-        .put_cancel_signal(
-          request.tenant_id.get(),
-          request.db_id.get(),
-          signal.pid,
-          &signal,
-          budget,
-        )
+        .put_cancel_signal(node_id_of_pid(signal.pid), signal.pid, &signal, budget)
         .await?;
     }
     Ok(())

@@ -50,21 +50,50 @@ impl RuntimeInvalidation {
 
 impl From<CatalogInvalidation> for RuntimeInvalidation {
   fn from(msg: CatalogInvalidation) -> Self {
-    let key = if msg.is_clear_all() {
-      InvalidationKey::All
-    } else {
-      InvalidationKey::Table {
-        tenant_id: TenantId::new(msg.tenant_id),
-        db_id: DatabaseId::new(msg.db_id),
-        schema_id: SchemaId::new(msg.schema_id),
-        table_id: TableId::new(msg.table_id),
-        new_epoch: msg.new_epoch,
-      }
-    };
-    Self {
-      key,
-      commit_ts: Tso::ZERO,
-      new_epoch: msg.new_epoch,
+    match msg {
+      CatalogInvalidation::All { new_epoch } => Self {
+        key: InvalidationKey::All,
+        commit_ts: Tso::ZERO,
+        new_epoch,
+      },
+      CatalogInvalidation::Table {
+        tenant_id,
+        db_id,
+        schema_id,
+        table_id,
+        new_epoch,
+      } => Self {
+        key: InvalidationKey::Table {
+          tenant_id: TenantId::new(tenant_id),
+          db_id: DatabaseId::new(db_id),
+          schema_id: SchemaId::new(schema_id),
+          table_id: TableId::new(table_id),
+          new_epoch,
+        },
+        commit_ts: Tso::ZERO,
+        new_epoch,
+      },
+      CatalogInvalidation::Schema {
+        tenant_id,
+        db_id,
+        schema_id,
+      } => Self {
+        key: InvalidationKey::Schema {
+          tenant_id: TenantId::new(tenant_id),
+          db_id: DatabaseId::new(db_id),
+          schema_id: SchemaId::new(schema_id),
+        },
+        commit_ts: Tso::ZERO,
+        new_epoch: 0,
+      },
+      CatalogInvalidation::Database { tenant_id, db_id } => Self {
+        key: InvalidationKey::Database {
+          tenant_id: TenantId::new(tenant_id),
+          db_id: DatabaseId::new(db_id),
+        },
+        commit_ts: Tso::ZERO,
+        new_epoch: 0,
+      },
     }
   }
 }
@@ -113,7 +142,7 @@ impl EngineCtx {
         table_id,
         new_epoch,
       } => {
-        self.apply_catalog(CatalogInvalidation {
+        self.apply_catalog(CatalogInvalidation::Table {
           tenant_id: tenant_id.get(),
           db_id: db_id.get(),
           schema_id: schema_id.get(),
@@ -126,38 +155,24 @@ impl EngineCtx {
           .invalidate_partition_table(tenant_id, db_id, table_id.get());
       }
       InvalidationKey::Database { tenant_id, db_id } => {
-        self.apply_catalog(CatalogInvalidation {
-          tenant_id: 0,
-          db_id: 0,
-          schema_id: 0,
-          table_id: 0,
-          new_epoch: 0,
-        });
+        self.apply_catalog(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
         let _ = self.invalidate_auto_id_db(tenant_id.get(), db_id.get());
         let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
       }
       InvalidationKey::Schema {
         tenant_id,
         db_id,
-        schema_id: _,
+        schema_id,
       } => {
-        self.apply_catalog(CatalogInvalidation {
-          tenant_id: 0,
-          db_id: 0,
-          schema_id: 0,
-          table_id: 0,
-          new_epoch: 0,
-        });
+        self.apply_catalog(CatalogInvalidation::schema(
+          tenant_id.get(),
+          db_id.get(),
+          schema_id.get(),
+        ));
         let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
       }
       InvalidationKey::Tenant { tenant_id } => {
-        self.apply_catalog(CatalogInvalidation {
-          tenant_id: 0,
-          db_id: 0,
-          schema_id: 0,
-          table_id: 0,
-          new_epoch: 0,
-        });
+        self.apply_catalog(CatalogInvalidation::All { new_epoch: 0 });
         self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
         let _ = self.invalidate_auto_id_tenant(tenant_id.get());
         let _ = self.tier2.invalidate_partition_tenant(tenant_id);
@@ -194,12 +209,14 @@ impl EngineCtx {
     // A committed DDL or CDC invalidation makes every prior verification
     // stale immediately, before any statement can reuse its lease.
     self.schema_fence_lease.borrow_mut().clear();
-    if msg.table_id == 0 {
-      self.catalog.cache().clear();
-    } else {
-      self.catalog.cache().remove(msg.table_key());
-    }
-    self.advance_catalog_epoch(msg.new_epoch)
+    self.catalog.cache().apply_invalidation(msg);
+    let new_epoch = match msg {
+      CatalogInvalidation::All { new_epoch } | CatalogInvalidation::Table { new_epoch, .. } => {
+        new_epoch
+      }
+      CatalogInvalidation::Schema { .. } | CatalogInvalidation::Database { .. } => 0,
+    };
+    self.advance_catalog_epoch(new_epoch)
   }
 
   /// Advances the local catalog epoch and marks the directory stale.
@@ -215,13 +232,7 @@ impl EngineCtx {
   /// Clears every metadata cache after a full invalidation.
   fn clear_metadata(&self, new_epoch: u64, commit_ts: Tso) {
     self.schema_fence_lease.borrow_mut().clear();
-    let _ = self.apply_catalog(CatalogInvalidation {
-      tenant_id: 0,
-      db_id: 0,
-      schema_id: 0,
-      table_id: 0,
-      new_epoch,
-    });
+    let _ = self.apply_catalog(CatalogInvalidation::All { new_epoch });
     self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
     self.clear_auto_id();
     let _ = self.tier2.clear_partition();

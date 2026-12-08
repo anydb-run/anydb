@@ -22,7 +22,9 @@ fn table_meta() -> TableMeta {
     replica_identity: ReplicaIdentity::default(),
     relallfrozen: 0,
     table_version: 1,
+    identity_col: None,
     column_li: vec![ColumnMeta::new(ColId::new(1), "EMPNO", SqlType::Numeric)],
+    foreign_key_li: Vec::new(),
     constraint_li: vec![ConstraintMeta {
       name: "PK_EMP".into(),
       pg_oid: 43,

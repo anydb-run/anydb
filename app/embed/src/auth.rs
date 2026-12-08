@@ -225,6 +225,9 @@ impl EngineAuthSpi for PgTenantAuth {
       engine_cap: lookup.engine_cap,
       db_cap: lookup.db_cap,
       role_conn_limit: role_conn_limit(lookup.role_cap),
+      // The lease path only needs identity and caps; ACLs stay on the
+      // authenticated wire lookup rather than the quota request.
+      acl_li: Vec::new(),
     };
     self
       .plane

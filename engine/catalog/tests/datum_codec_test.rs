@@ -41,8 +41,8 @@ fn table_with(value: OwnedDatum) -> TableMeta {
 #[test]
 fn uint128_above_i128_max_round_trip() -> TestResult {
   for value in [
-    OwnedDatum::Uint128(u128::MAX),
-    OwnedDatum::Uint128(i128::MAX as u128 + 1),
+    OwnedDatum::Uint128(u128::MAX.into()),
+    OwnedDatum::Uint128((i128::MAX as u128 + 1).into()),
   ] {
     let meta = table_with(value.clone());
     let decoded = TableMeta::decode(&meta.encode(1)?)?;

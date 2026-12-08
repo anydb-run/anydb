@@ -53,8 +53,10 @@ impl DecodeBuf {
       }
       SqlType::Int8 => parse_ext(raw, Int64::parse_text).map(|v| Datum::Int8(v.get())),
       SqlType::Uint8 => parse_ext(raw, Uint64::parse_text).map(|v| Datum::Uint8(v.get())),
-      SqlType::Int128 => parse_ext(raw, Int128::parse_text).map(|v| Datum::Int128(v.get())),
-      SqlType::Uint128 => parse_ext(raw, Uint128::parse_text).map(|v| Datum::Uint128(v.get())),
+      SqlType::Int128 => parse_ext(raw, Int128::parse_text).map(|v| Datum::Int128(v.get().into())),
+      SqlType::Uint128 => {
+        parse_ext(raw, Uint128::parse_text).map(|v| Datum::Uint128(v.get().into()))
+      }
       SqlType::Float4 => parse_f32(raw_str(raw)?).map(Datum::Float4),
       SqlType::Float8 => parse_f64(raw_str(raw)?).map(Datum::Float8),
       SqlType::Text
@@ -146,8 +148,8 @@ impl DecodeBuf {
       SqlType::Oid => Ok(Datum::Oid(u32::from_be_bytes(fixed(raw)?))),
       SqlType::Int8 => Ok(Datum::Int8(i64::from_be_bytes(fixed(raw)?))),
       SqlType::Uint8 => Ok(Datum::Uint8(u64::from_be_bytes(fixed(raw)?))),
-      SqlType::Int128 => Ok(Datum::Int128(i128::from_be_bytes(fixed(raw)?))),
-      SqlType::Uint128 => Ok(Datum::Uint128(u128::from_be_bytes(fixed(raw)?))),
+      SqlType::Int128 => Ok(Datum::Int128(i128::from_be_bytes(fixed(raw)?).into())),
+      SqlType::Uint128 => Ok(Datum::Uint128(u128::from_be_bytes(fixed(raw)?).into())),
       SqlType::Float4 => Ok(Datum::Float4(f32::from_bits(u32::from_be_bytes(fixed(
         raw,
       )?)))),

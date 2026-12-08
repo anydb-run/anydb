@@ -101,7 +101,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let extra_obj = obj_key(1, 2, 3, 5);
     let extra_oid = oid_key(1, 2, FIRST_USER_OID + 2);
     let ver_row = schema_ver_key(1, 2);
-    let diff_row = schema_diff_key(9);
+    let diff_row = schema_diff_key(1, 2, 9);
     let diff = SchemaDiff {
       version: 9,
       kind: SchemaDiffKind::Create,

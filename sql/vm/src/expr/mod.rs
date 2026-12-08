@@ -395,8 +395,8 @@ pub(crate) fn as_i64(value: &OwnedDatum) -> Result<i64> {
     OwnedDatum::Uint2(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Uint4(inner) => Ok(i64::from(*inner)),
     OwnedDatum::Uint8(inner) => i64::try_from(*inner).map_err(|_| Error::ValueOutOfRange),
-    OwnedDatum::Int128(inner) => i64::try_from(*inner).map_err(|_| Error::ValueOutOfRange),
-    OwnedDatum::Uint128(inner) => i64::try_from(*inner).map_err(|_| Error::ValueOutOfRange),
+    OwnedDatum::Int128(inner) => i64::try_from(inner.get()).map_err(|_| Error::ValueOutOfRange),
+    OwnedDatum::Uint128(inner) => i64::try_from(inner.get()).map_err(|_| Error::ValueOutOfRange),
     _ => Err(Error::TypeMismatch),
   }
 }

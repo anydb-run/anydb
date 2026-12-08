@@ -67,7 +67,11 @@ impl<B: KvClient> Catalog<B> {
   /// Appends one incremental schema diff record.
   pub async fn put_schema_diff(&self, diff: &SchemaDiff, budget: TimeoutBudget) -> Result<()> {
     self
-      .put_raw(&schema_diff_key(diff.version), &diff.encode()?, budget)
+      .put_raw(
+        &schema_diff_key(diff.tenant_id.get(), diff.db_id.get(), diff.version),
+        &diff.encode()?,
+        budget,
+      )
       .await
   }
 
@@ -154,34 +158,13 @@ impl<B: KvClient> Catalog<B> {
       oid_db_prefix(tenant_id.get(), db_id.get()),
       repl_slot_prefix(tenant_id.get(), db_id.get()),
       repl_snapshot_prefix(tenant_id.get(), db_id.get()),
+      schema_diff_db_prefix(tenant_id.get(), db_id.get()),
     ] {
       self.delete_prefix_chunked(begin, budget).await?;
     }
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
       let begin = meta_object_db_prefix(table_id, tenant_id.get(), db_id.get());
       self.delete_prefix_chunked(begin, budget).await?;
-    }
-    loop {
-      let diff_begin = schema_diff_prefix();
-      let diff_end = strinc(&diff_begin).ok_or(Error::CorruptKey)?;
-      let pair_li = self.scan_raw(diff_begin, diff_end, budget).await?;
-      let mut key_li = Vec::new();
-      for (key, raw) in pair_li {
-        let diff = SchemaDiff::decode(&raw)?;
-        if diff.tenant_id == tenant_id && diff.db_id == db_id {
-          key_li.push(key);
-          if key_li.len() == DELETE_CHUNK {
-            break;
-          }
-        }
-      }
-      if key_li.is_empty() {
-        break;
-      }
-      self.delete_raw_li(&key_li, budget).await?;
-      if key_li.len() < DELETE_CHUNK {
-        break;
-      }
     }
     self.cache.remove_db(tenant_id.get(), db_id.get());
     Ok(())

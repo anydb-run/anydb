@@ -43,11 +43,11 @@ pub(crate) fn encode_datum(w: &mut wire::Writer, value: &OwnedDatum) -> Result<(
     }
     OwnedDatum::Int128(value) => {
       w.u8(datum_tag::INT128);
-      w.i128(*value);
+      w.i128(value.get());
     }
     OwnedDatum::Uint128(value) => {
       w.u8(datum_tag::UINT128);
-      w.u128(*value);
+      w.u128(value.get());
     }
     OwnedDatum::Float4(value) => {
       w.u8(datum_tag::FLOAT4);
@@ -137,8 +137,8 @@ pub(crate) fn decode_datum(r: &mut wire::Reader<'_>) -> Result<OwnedDatum> {
     datum_tag::UINT4 => OwnedDatum::Uint4(r.u32()?),
     datum_tag::INT8 => OwnedDatum::Int8(r.i64()?),
     datum_tag::UINT8 => OwnedDatum::Uint8(r.u64()?),
-    datum_tag::INT128 => OwnedDatum::Int128(r.i128()?),
-    datum_tag::UINT128 => OwnedDatum::Uint128(r.u128()?),
+    datum_tag::INT128 => OwnedDatum::Int128(r.i128()?.into()),
+    datum_tag::UINT128 => OwnedDatum::Uint128(r.u128()?.into()),
     datum_tag::FLOAT4 => OwnedDatum::Float4(r.f32()?),
     datum_tag::FLOAT8 => OwnedDatum::Float8(f64::from_bits(r.u64()?)),
     datum_tag::TEXT => OwnedDatum::Text(r.text()?),

@@ -266,13 +266,9 @@ fn cross_core_invalidation_updates_epoch_without_echoing() -> TestResult {
   engine.set_invalidation_tx(tx);
   let epoch1 = engine.bump_catalog_epoch();
   let sent = rx.try_recv()?;
-  assert_eq!(sent.new_epoch, epoch1);
+  assert_eq!(sent, CatalogInvalidation::All { new_epoch: epoch1 });
 
-  let applied = engine.apply_invalidation(CatalogInvalidation {
-    tenant_id: 0,
-    db_id: 0,
-    schema_id: 0,
-    table_id: 0,
+  let applied = engine.apply_invalidation(CatalogInvalidation::All {
     new_epoch: epoch1 + 5,
   });
   assert_eq!(applied, epoch1 + 5);

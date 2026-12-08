@@ -230,7 +230,7 @@ fn encode_datum(out: &mut Vec<u8>, value: &OwnedDatum) -> Result<()> {
     }
     OwnedDatum::Int128(inner) => {
       out.push(6);
-      out.extend_from_slice(&inner.to_le_bytes());
+      out.extend_from_slice(&inner.get().to_le_bytes());
     }
     OwnedDatum::Uint1(inner) => {
       out.push(7);
@@ -250,7 +250,7 @@ fn encode_datum(out: &mut Vec<u8>, value: &OwnedDatum) -> Result<()> {
     }
     OwnedDatum::Uint128(inner) => {
       out.push(11);
-      out.extend_from_slice(&inner.to_le_bytes());
+      out.extend_from_slice(&inner.get().to_le_bytes());
     }
     OwnedDatum::Float4(inner) => {
       out.push(12);
@@ -297,12 +297,12 @@ fn decode_datum(reader: &mut Reader<'_>) -> Result<OwnedDatum> {
     3 => OwnedDatum::Int2(i16::from_le_bytes(reader.array()?)),
     4 => OwnedDatum::Int4(i32::from_le_bytes(reader.array()?)),
     5 => OwnedDatum::Int8(i64::from_le_bytes(reader.array()?)),
-    6 => OwnedDatum::Int128(i128::from_le_bytes(reader.array()?)),
+    6 => OwnedDatum::Int128(i128::from_le_bytes(reader.array()?).into()),
     7 => OwnedDatum::Uint1(reader.u8()?),
     8 => OwnedDatum::Uint2(u16::from_le_bytes(reader.array()?)),
     9 => OwnedDatum::Uint4(u32::from_le_bytes(reader.array()?)),
     10 => OwnedDatum::Uint8(u64::from_le_bytes(reader.array()?)),
-    11 => OwnedDatum::Uint128(u128::from_le_bytes(reader.array()?)),
+    11 => OwnedDatum::Uint128(u128::from_le_bytes(reader.array()?).into()),
     12 => OwnedDatum::Float4(f32::from_le_bytes(reader.array()?)),
     13 => OwnedDatum::Float8(f64::from_le_bytes(reader.array()?)),
     14 => OwnedDatum::Text(

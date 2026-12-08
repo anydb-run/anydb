@@ -372,8 +372,8 @@ fn offset_datum(value: &OwnedDatum, delta: i64) -> Option<OwnedDatum> {
       OwnedDatum::Uint4(u32::try_from(i128::from(*value).checked_add(i128::from(delta))?).ok()?)
     }
     OwnedDatum::Uint8(value) => OwnedDatum::Uint8(value.checked_add_signed(delta)?),
-    OwnedDatum::Int128(value) => OwnedDatum::Int128(value.checked_add(i128::from(delta))?),
-    OwnedDatum::Uint128(value) => OwnedDatum::Uint128(value.checked_add_signed(i128::from(delta))?),
+    OwnedDatum::Int128(value) => OwnedDatum::Int128(value.get().checked_add(i128::from(delta))?.into()),
+    OwnedDatum::Uint128(value) => OwnedDatum::Uint128(value.get().checked_add_signed(i128::from(delta))?.into()),
     OwnedDatum::Float4(value) => OwnedDatum::Float4(*value + delta as f32),
     OwnedDatum::Float8(value) => OwnedDatum::Float8(*value + delta as f64),
     OwnedDatum::Numeric(value) => {

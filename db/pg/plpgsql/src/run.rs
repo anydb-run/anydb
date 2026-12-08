@@ -642,8 +642,8 @@ fn scalar_i64(value: &OwnedDatum) -> Option<i64> {
     OwnedDatum::Uint2(inner) => Some(i64::from(*inner)),
     OwnedDatum::Uint4(inner) => Some(i64::from(*inner)),
     OwnedDatum::Uint8(inner) => i64::try_from(*inner).ok(),
-    OwnedDatum::Int128(inner) => i64::try_from(*inner).ok(),
-    OwnedDatum::Uint128(inner) => i64::try_from(*inner).ok(),
+    OwnedDatum::Int128(inner) => i64::try_from(inner.get()).ok(),
+    OwnedDatum::Uint128(inner) => i64::try_from(inner.get()).ok(),
     _ => None,
   }
 }

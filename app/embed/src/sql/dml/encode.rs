@@ -141,12 +141,12 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       OwnedDatum::Int2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Int4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Int8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
-      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(*v, 0))),
+      OwnedDatum::Int128(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(v.get(), 0))),
       OwnedDatum::Uint1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Uint2(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Uint4(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
       OwnedDatum::Uint8(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
-      OwnedDatum::Uint128(v) => i128::try_from(*v)
+      OwnedDatum::Uint128(v) => i128::try_from(v.get())
         .ok()
         .map(|coef| OwnedDatum::Numeric(SqlDecimal::small(coef, 0))),
       OwnedDatum::Float4(v) => SqlDecimal::from_str(&v.to_string())
@@ -245,12 +245,12 @@ fn bit_integer(value: &OwnedDatum) -> Option<i64> {
     OwnedDatum::Int2(v) => i128::from(*v),
     OwnedDatum::Int4(v) => i128::from(*v),
     OwnedDatum::Int8(v) => i128::from(*v),
-    OwnedDatum::Int128(v) => *v,
+    OwnedDatum::Int128(v) => v.get(),
     OwnedDatum::Uint1(v) => i128::from(*v),
     OwnedDatum::Uint2(v) => i128::from(*v),
     OwnedDatum::Uint4(v) => i128::from(*v),
     OwnedDatum::Uint8(v) => i128::from(*v),
-    OwnedDatum::Uint128(v) => i128::try_from(*v).ok()?,
+    OwnedDatum::Uint128(v) => i128::try_from(v.get()).ok()?,
     _ => return None,
   };
   i64::try_from(number).ok()
@@ -289,12 +289,12 @@ fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDat
       OwnedDatum::Uint2(v) => u128::from(*v),
       OwnedDatum::Uint4(v) => u128::from(*v),
       OwnedDatum::Uint8(v) => u128::from(*v),
-      OwnedDatum::Uint128(v) => *v,
+      OwnedDatum::Uint128(v) => v.get(),
       OwnedDatum::Int1(v) => u128::try_from(*v).map_err(|_| range_err())?,
       OwnedDatum::Int2(v) => u128::try_from(*v).map_err(|_| range_err())?,
       OwnedDatum::Int4(v) => u128::try_from(*v).map_err(|_| range_err())?,
       OwnedDatum::Int8(v) => u128::try_from(*v).map_err(|_| range_err())?,
-      OwnedDatum::Int128(v) => u128::try_from(*v).map_err(|_| range_err())?,
+      OwnedDatum::Int128(v) => u128::try_from(v.get()).map_err(|_| range_err())?,
       OwnedDatum::Float4(v) => {
         let r = f64::from(*v).round();
         if !r.is_finite() || r < 0.0 || r >= 128.0_f64.exp2() {
@@ -317,7 +317,7 @@ fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDat
       SqlType::Uint2 => OwnedDatum::Uint2(u16::try_from(unsigned).map_err(|_| range_err())?),
       SqlType::Uint4 => OwnedDatum::Uint4(u32::try_from(unsigned).map_err(|_| range_err())?),
       SqlType::Uint8 => OwnedDatum::Uint8(u64::try_from(unsigned).map_err(|_| range_err())?),
-      SqlType::Uint128 => OwnedDatum::Uint128(unsigned),
+      SqlType::Uint128 => OwnedDatum::Uint128(unsigned.into()),
       _ => value,
     });
   }
@@ -326,12 +326,12 @@ fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDat
     OwnedDatum::Int2(v) => i128::from(*v),
     OwnedDatum::Int4(v) => i128::from(*v),
     OwnedDatum::Int8(v) => i128::from(*v),
-    OwnedDatum::Int128(v) => *v,
+    OwnedDatum::Int128(v) => v.get(),
     OwnedDatum::Uint1(v) => i128::from(*v),
     OwnedDatum::Uint2(v) => i128::from(*v),
     OwnedDatum::Uint4(v) => i128::from(*v),
     OwnedDatum::Uint8(v) => i128::from(*v),
-    OwnedDatum::Uint128(v) => i128::try_from(*v).map_err(|_| range_err())?,
+    OwnedDatum::Uint128(v) => i128::try_from(v.get()).map_err(|_| range_err())?,
     OwnedDatum::Float4(v) => {
       let r = f64::from(*v).round();
       if !r.is_finite() || r < i128::MIN as f64 || r >= -(i128::MIN as f64) {
@@ -354,7 +354,7 @@ fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDat
     SqlType::Int2 => OwnedDatum::Int2(i16::try_from(signed).map_err(|_| range_err())?),
     SqlType::Int4 => OwnedDatum::Int4(i32::try_from(signed).map_err(|_| range_err())?),
     SqlType::Int8 => OwnedDatum::Int8(i64::try_from(signed).map_err(|_| range_err())?),
-    SqlType::Int128 => OwnedDatum::Int128(signed),
+    SqlType::Int128 => OwnedDatum::Int128(signed.into()),
     _ => value,
   })
 }

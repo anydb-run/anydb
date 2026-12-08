@@ -518,7 +518,7 @@ impl<L: LockStore> DbmsLock<L> {
     let key_li: Vec<(u8, u64)> = self.commit_li.iter().copied().collect();
     self.commit_li.clear();
     for (kind, value) in key_li {
-      let Some(kind) = AdvisoryKind::from_u8(kind) else {
+      let Some(kind) = AdvisoryKind::from_repr(kind) else {
         continue;
       };
       self.drop_grant(AdvisoryLockId::new(kind, value)).await?;

@@ -359,7 +359,7 @@ impl Compiler<'_> {
     if let Ok(value) = i64::try_from(value) {
       Ok(RoutineExpr::Constant(OwnedDatum::Int8(value)))
     } else {
-      Ok(RoutineExpr::Constant(OwnedDatum::Int128(value)))
+      Ok(RoutineExpr::Constant(OwnedDatum::Int128(value.into())))
     }
   }
 

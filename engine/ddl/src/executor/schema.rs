@@ -39,7 +39,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<(u64, Vec<MutationEntry>)> {
     let tenant_id = meta.tenant_id;
     let db_id = meta.db_id;
-    let ver_key = schema_ver_key();
+    let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
     let raw = self
       .backend
       .get(GetReq {
@@ -80,8 +80,11 @@ impl<B: KvClient> DdlExecutor<B> {
       next_ver,
       vec![
         MutationEntry::put(&ver_key, &ver_value.encode()).with_assertion(assertion),
-        MutationEntry::put(&schema_diff_key(next_ver), &diff.encode()?)
-          .with_assertion(Assertion::NotExist),
+        MutationEntry::put(
+          &schema_diff_key(tenant_id.get(), db_id.get(), next_ver),
+          &diff.encode()?,
+        )
+        .with_assertion(Assertion::NotExist),
       ],
     ))
   }

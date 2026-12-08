@@ -2,11 +2,11 @@
 
 mod support;
 
-use anydb_catalog::IndexState;
+use anydb_catalog::SchemaState;
 use anydb_verify_e2e::{TestResult, message, mock_runtime};
 use support::{NodeSet, exec, on_test_stack, scalar};
 
-fn column_state(set: &NodeSet, index: usize, name: &str) -> Option<IndexState> {
+fn column_state(set: &NodeSet, index: usize, name: &str) -> Option<SchemaState> {
   let node = set.node(index);
   let dir = node.dir.borrow();
   let table = dir.table(set.auth.tenant_id, set.auth.db_id, "ddl_rows")?;
@@ -51,7 +51,7 @@ fn three_nodes_converge_on_the_five_state_add_column() -> TestResult {
       for index in 0..set.node_li.len() {
         assert_eq!(
           column_state(&set, index, "val"),
-          Some(IndexState::Public),
+          Some(SchemaState::Public),
           "node {index} did not publish the new column"
         );
         let seen =

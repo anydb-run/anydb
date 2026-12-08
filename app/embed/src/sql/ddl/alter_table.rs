@@ -572,7 +572,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
         // it must be the published `SYS_SCHEMA_VER`, not the local cache epoch.
         let fence_ts = engine
           .catalog
-          .get_schema_ver(budget)
+          .get_schema_ver(auth.tenant_id, auth.db_id, budget)
           .await
           .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
           .map_or(0, |ver| ver.version);

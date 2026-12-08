@@ -18,7 +18,7 @@ use hio::{MockRuntime, chan::mpmc, time::sleep};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn sample_msg() -> CatalogInvalidation {
-  CatalogInvalidation {
+  CatalogInvalidation::Table {
     tenant_id: 3,
     db_id: 4,
     schema_id: 5,

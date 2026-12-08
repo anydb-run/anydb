@@ -104,13 +104,7 @@ impl EngineCtx {
     let next = self.catalog_epoch.get().saturating_add(1);
     self.catalog_epoch.set(next);
     if let Some(tx) = self.inv_tx.borrow().as_ref() {
-      let _ = tx.try_send(CatalogInvalidation {
-        tenant_id: 0,
-        db_id: 0,
-        schema_id: 0,
-        table_id: 0,
-        new_epoch: next,
-      });
+      let _ = tx.try_send(CatalogInvalidation::All { new_epoch: next });
     }
     next
   }

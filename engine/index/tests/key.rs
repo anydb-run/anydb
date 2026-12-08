@@ -93,7 +93,7 @@ fn key_datum_orders_int128_and_uint128() -> TestResult {
   let ordered_i128 = [i128::MIN, -1_i128, 0_i128, 1_i128, i128::MAX];
   let mut enc_i128 = Vec::new();
   for val in ordered_i128 {
-    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Int128(val));
+    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Int128(val.into()));
     let entry = i128_spec
       .entry(&row_val, &Handle::Int(1))?
       .ok_or("missing i128 entry")?;
@@ -106,7 +106,7 @@ fn key_datum_orders_int128_and_uint128() -> TestResult {
   let ordered_u128 = [0_u128, 1_u128, i128::MAX as u128 + 1, u128::MAX];
   let mut enc_u128 = Vec::new();
   for val in ordered_u128 {
-    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Uint128(val));
+    let row_val = row(b"k", 1, "x").with_field(ColId::new(3), OwnedDatum::Uint128(val.into()));
     let entry = i128_spec
       .entry(&row_val, &Handle::Int(1))?
       .ok_or("missing u128 entry")?;
