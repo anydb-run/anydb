@@ -260,7 +260,7 @@ pub(super) fn build_snapshot_source(
   }
   source
     .with_enum_li(catalog.enum_li.clone())
-    .with_inherit_li(inherit_li)
+    .with_inherit_li_for(auth.db_id, inherit_li)
     .with_role_li(catalog.role_li.clone())
     .with_trigger_li(catalog.trigger_li.clone())
     .with_publication_li(catalog.publication_li.clone())

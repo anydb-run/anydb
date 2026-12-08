@@ -388,7 +388,7 @@ impl EmbedSqlSession {
       }
       sql.push_str(arg);
     }
-    Box::pin(self.dispatch(DispatchReq {
+    if let Err(err) = Box::pin(self.dispatch(DispatchReq {
       sql: &sql,
       budget,
       abort,
@@ -396,7 +396,13 @@ impl EmbedSqlSession {
       param_li: Vec::new(),
       result_fmt_li: &[],
     }))
-    .await?;
+    .await
+    {
+      // A failed argument evaluation must not leak partial `SELECT` output
+      // into the routine's command tag or result set.
+      self.reset_output();
+      return Err(err);
+    }
     Ok(self.take_eval_output())
   }
 
@@ -421,6 +427,10 @@ impl EmbedSqlSession {
       };
       out.push(value);
     }
+    // The evaluation result belongs to the argument list only: clear every
+    // buffer so `CALL` keeps its command tag and `SELECT fn(...)` renders the
+    // routine's return value instead of the evaluated argument row.
+    self.reset_output();
     out
   }
 
@@ -714,9 +724,38 @@ fn looks_literal(arg: &str) -> bool {
   text.eq_ignore_ascii_case("null")
     || text.eq_ignore_ascii_case("true")
     || text.eq_ignore_ascii_case("false")
-    || text.starts_with('\'')
+    || quoted_literal_text(text).is_some()
     || text.parse::<i64>().is_ok()
     || text.parse::<f64>().is_ok()
+}
+
+/// Decodes `text` as exactly one single-quoted literal.
+///
+/// A doubled quote inside the body is an escaped quote. The closing delimiter
+/// must be the very last byte, so compound expressions such as `'a' || 'b'`
+/// and casts such as `'a'::text` are not treated as literals.
+fn quoted_literal_text(text: &str) -> Option<LocalHipStr<'static>> {
+  let byte_li = text.as_bytes();
+  if byte_li.first() != Some(&b'\'') || byte_li.last() != Some(&b'\'') || byte_li.len() < 2 {
+    return None;
+  }
+  let end = byte_li.len() - 1;
+  let mut out = String::with_capacity(end.saturating_sub(1));
+  let mut idx = 1;
+  while idx < end {
+    if byte_li[idx] == b'\'' {
+      if byte_li.get(idx + 1) != Some(&b'\'') {
+        return None;
+      }
+      out.push('\'');
+      idx += 2;
+      continue;
+    }
+    let ch = text.get(idx..)?.chars().next()?;
+    out.push(ch);
+    idx += ch.len_utf8();
+  }
+  (idx == end).then(|| LocalHipStr::from(out))
 }
 
 /// Materializes a list of literal argument expressions.
@@ -739,13 +778,8 @@ fn literal_text_datum(raw: &str) -> Option<OwnedDatum> {
   if text.eq_ignore_ascii_case("false") {
     return Some(OwnedDatum::Bool(false));
   }
-  if let Some(inner) = text
-    .strip_prefix('\'')
-    .and_then(|raw| raw.strip_suffix('\''))
-  {
-    return Some(OwnedDatum::Text(LocalHipStr::from(
-      inner.replace("''", "'"),
-    )));
+  if let Some(inner) = quoted_literal_text(text) {
+    return Some(OwnedDatum::Text(inner));
   }
   let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
   cleaned

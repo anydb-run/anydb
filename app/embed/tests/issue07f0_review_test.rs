@@ -529,6 +529,99 @@ fn pg_inherits_reports_partition_edges() -> TestResult {
 }
 
 #[test]
+fn pg_inherits_is_scoped_to_one_database() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let mut session = superuser_session(&engine).await?;
+    exec(
+      &mut session,
+      "CREATE TABLE parent (id int) PARTITION BY RANGE (id)",
+    )
+    .await?;
+    exec(
+      &mut session,
+      "CREATE TABLE child PARTITION OF parent FOR VALUES FROM (0) TO (10)",
+    )
+    .await?;
+    exec(&mut session, "CREATE DATABASE other_db").await?;
+    assert_eq!(
+      text_li(&mut session, "SELECT count(*) FROM pg_catalog.pg_inherits").await?,
+      vec![String::from("1")],
+      "a sibling database must not duplicate the partition edge"
+    );
+    let (tenant, other_db, role) = engine
+      .seed("acme", "other_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant, other_db, role).identity.clone();
+    let mut other = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    assert_eq!(
+      text_li(&mut other, "SELECT count(*) FROM pg_catalog.pg_inherits").await?,
+      vec![String::from("0")],
+      "a partition edge is visible only in the database that owns it"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn routine_argument_evaluation_does_not_leak_output() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let mut session = superuser_session(&engine).await?;
+    exec(
+      &mut session,
+      "CREATE FUNCTION scale_arg(x int) RETURNS int LANGUAGE plpgsql \
+       AS $$ BEGIN RETURN x * 10; END $$",
+    )
+    .await?;
+    assert_eq!(
+      text_li(&mut session, "SELECT scale_arg(1 + 2)").await?,
+      vec![String::from("30")],
+      "the routine return value must win over the evaluated argument row"
+    );
+    assert_eq!(exec(&mut session, "CALL scale_arg(1 + 2)").await?, "CALL");
+    assert!(
+      query(&mut session, "CALL scale_arg(1 + 2)")
+        .await?
+        .is_empty(),
+      "CALL must not emit the argument evaluation as a row set"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn quoted_routine_arguments_are_evaluated_expressions() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let mut session = superuser_session(&engine).await?;
+    exec(
+      &mut session,
+      "CREATE FUNCTION echo_text(x text) RETURNS text LANGUAGE plpgsql \
+       AS $$ BEGIN RETURN x; END $$",
+    )
+    .await?;
+    assert_eq!(
+      text_li(&mut session, "SELECT echo_text('a' || 'b')").await?,
+      vec![String::from("ab")],
+      "a compound quoted expression must be evaluated, not folded as one literal"
+    );
+    assert_eq!(
+      text_li(&mut session, "SELECT echo_text('it''s')").await?,
+      vec![String::from("it's")],
+      "doubled quotes inside a literal decode to one quote"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn update_from_without_where_is_a_cross_join() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

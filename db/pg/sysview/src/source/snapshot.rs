@@ -21,6 +21,10 @@ type RoleIndex = HashMap<u64, Vec<usize>>;
 type ScopeKey = (u64, u64);
 /// `(tenant, database, table OID)`.
 type TriggerTableKey = (u64, u64, u32);
+/// `(child oid, parent oid, seqno, detach pending)` inheritance edge.
+type InheritEdge = (u32, u32, i32, bool);
+/// `(tenant, database) -> inheritance edges`.
+type InheritMap = HashMap<ScopeKey, Vec<InheritEdge>>;
 
 /// Hash of a relation name used by the name index.
 pub(super) fn name_hash(name: &str) -> u64 {
@@ -57,7 +61,7 @@ pub struct SnapshotSource {
   pub(super) extension_map: HashMap<ScopeKey, Vec<ExtensionMeta>>,
   pub(super) available_extension_map: HashMap<ScopeKey, Vec<AvailableExtensionMeta>>,
   pub(super) trigger_map: HashMap<ScopeKey, Vec<TriggerMeta>>,
-  pub(super) inherit_li: Vec<(u32, u32, i32, bool)>,
+  pub(super) inherit_map: InheritMap,
   pub(super) trigger_table_map: HashMap<TriggerTableKey, Vec<TriggerMeta>>,
   pub(super) publication_map: HashMap<ScopeKey, Vec<PublicationMeta>>,
   pub(super) subscription_map: HashMap<ScopeKey, Vec<SubscriptionMeta>>,
@@ -121,7 +125,7 @@ impl SnapshotSource {
       available_extension_map: HashMap::new(),
       trigger_map: HashMap::new(),
       trigger_table_map: HashMap::new(),
-      inherit_li: Vec::new(),
+      inherit_map: HashMap::new(),
       publication_map: HashMap::new(),
       subscription_map: HashMap::new(),
       replication_slot_map: HashMap::new(),
@@ -233,10 +237,23 @@ impl SnapshotSource {
     self
   }
 
-  /// Attaches inheritance edges `(child oid, parent oid, seqno, pending)`.
+  /// Attaches inheritance edges `(child oid, parent oid, seqno, pending)` to the first database.
   #[must_use]
-  pub fn with_inherit_li(mut self, inherit_li: Vec<(u32, u32, i32, bool)>) -> Self {
-    self.inherit_li = inherit_li;
+  pub fn with_inherit_li(self, inherit_li: Vec<(u32, u32, i32, bool)>) -> Self {
+    let db_id = self.default_db();
+    self.with_inherit_li_for(db_id, inherit_li)
+  }
+
+  /// Attaches inheritance edges to one database.
+  #[must_use]
+  pub fn with_inherit_li_for(
+    mut self,
+    db_id: DatabaseId,
+    inherit_li: Vec<(u32, u32, i32, bool)>,
+  ) -> Self {
+    self
+      .inherit_map
+      .insert((self.tenant_id.get(), db_id.get()), inherit_li);
     self
   }
 

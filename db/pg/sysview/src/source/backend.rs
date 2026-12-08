@@ -196,8 +196,11 @@ impl MetaSource for SnapshotSource {
     if tenant != self.tenant_id {
       return Vec::new();
     }
-    let _ = db;
-    self.inherit_li.clone()
+    self
+      .inherit_map
+      .get(&(tenant.get(), db.get()))
+      .cloned()
+      .unwrap_or_default()
   }
 
   fn trigger_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<TriggerMeta> {
