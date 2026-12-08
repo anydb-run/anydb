@@ -13,40 +13,6 @@ pub const INT4_ARRAY: u32 = 1_007;
 /// `_name` array type OID.
 pub const NAME_ARRAY: u32 = 1_003;
 
-macro_rules! ty {
-  ($oid:expr, $name:literal, $len:expr, $typtype:literal, $category:literal, $elem:expr, $array:expr) => {
-    PgTypeRow {
-      oid: $oid,
-      name: $name,
-      len: $len,
-      typtype: $typtype,
-      category: $category,
-      elem: $elem,
-      array: $array,
-      relid: 0,
-      basetype: 0,
-      notnull: false,
-      // Fixed-width scalars up to 8 bytes are passed by value, and `tid` (27)
-      // is PostgreSQL's six-byte by-value tuple identifier.
-      byval: matches!($len, 1 | 2 | 4 | 8) || $oid == 27,
-      // `name` (19) and `uuid` (2950) are byte-aligned; `tid` (27) is short,
-      // `macaddr` (829) is int-aligned, and variable-length types use `i`.
-      align: if $len == 1 || $oid == 19 || $oid == 2_950 {
-        'c'
-      } else if $oid == 27 || $len == 2 {
-        's'
-      } else if $len == -2 {
-        'c'
-      } else if $len == 4 || $oid == 829 || $len < 0 {
-        'i'
-      } else {
-        'd'
-      },
-      storage: $len,
-    }
-  };
-}
-
 macro_rules! p {
   ($oid:expr, $name:literal, $rettype:expr, $arg_li:expr, $kind:literal, $volatile:literal, $secdef:expr) => {
     PgProcRow {
@@ -60,6 +26,13 @@ macro_rules! p {
       src: $name,
       lang: 12,
     }
+  };
+}
+
+/// One advisory-lock function taking a single `int8` key.
+macro_rules! adv {
+  ($oid:expr, $name:literal, $rettype:expr) => {
+    p!($oid, $name, $rettype, &[OidMap::INT8], 'f', 'v', false)
   };
 }
 

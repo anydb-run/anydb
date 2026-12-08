@@ -17,6 +17,7 @@ use anydb_pg_proto::{
   encode_datum_typed,
 };
 use ihash::{HashSet, HashSetExt};
+use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
 
@@ -92,20 +93,6 @@ pub fn key_col_li(meta: &TableMeta) -> Vec<ColId> {
   }
 }
 
-fn extension_array_name(elem_ty: SqlType) -> Option<&'static str> {
-  Some(match elem_ty {
-    SqlType::Int1 => "_i8",
-    SqlType::Uint1 => "_u8",
-    SqlType::Uint2 => "_u16",
-    SqlType::Uint4 => "_u32",
-    SqlType::Uint8 => "_u64",
-    SqlType::Int128 => "_i128",
-    SqlType::Uint128 => "_u128",
-    SqlType::Vector => "_vector",
-    _ => return None,
-  })
-}
-
 /// Session-scoped `Type ('Y')` announcement cache.
 ///
 /// PostgreSQL 19 resolves an extension type by name from its local catalog. The
@@ -144,7 +131,7 @@ impl TypeAnnouncer {
       return None;
     }
     let arr_oid = OidMap::array_oid(elem_ty)?.0;
-    let typname = extension_array_name(elem_ty)?;
+    let typname = OidMap::extension_array_name(elem_ty)?;
     if !self.seen.insert(arr_oid) {
       return None;
     }
@@ -223,8 +210,11 @@ pub fn encode_value_li(
   value_li: &[(ColId, OwnedDatum)],
   type_li: &[SqlType],
   binary: bool,
-) -> Result<Vec<Option<Vec<u8>>>> {
+) -> Result<Vec<EncodedValue>> {
   let mut out = Vec::with_capacity(value_li.len());
+  // One scratch buffer encodes every cell; the inline small vector is then a
+  // plain copy, so the per-cell heap allocation disappears for common scalars.
+  let mut scratch = Vec::new();
   for (index, (_, value)) in value_li.iter().enumerate() {
     match value {
       OwnedDatum::Null => out.push(None),
@@ -235,10 +225,10 @@ pub fn encode_value_li(
         } else {
           FormatCode::Text
         };
-        let mut raw = Vec::new();
-        encode_datum_typed(sql_type, value.as_datum(), format, &mut raw)
+        scratch.clear();
+        encode_datum_typed(sql_type, value.as_datum(), format, &mut scratch)
           .map_err(|err| Error::Protocol(err.to_string()))?;
-        out.push(Some(raw));
+        out.push(Some(SmallVec::from_slice(&scratch)));
       }
     }
   }
@@ -246,7 +236,13 @@ pub fn encode_value_li(
 }
 
 /// Encoded `pgoutput` tuple cell payload (`Some((is_binary, bytes))`, or `None` for NULL).
-pub type EncodedCell = Option<(bool, Vec<u8>)>;
+///
+/// Scalars up to 32 bytes stay inline, so the common numeric and temporal cell
+/// does not allocate.
+pub type EncodedCell = Option<(bool, SmallVec<[u8; 32]>)>;
+
+/// One encoded column payload, or `None` for `NULL`.
+pub type EncodedValue = Option<SmallVec<[u8; 32]>>;
 
 /// Encodes one row with per-column `(is_binary, bytes)` markers for `pgoutput`.
 ///
@@ -292,6 +288,7 @@ pub fn encode_row_cell_with(
   ext_array_li: &[bool],
 ) -> Result<Vec<EncodedCell>> {
   let mut out = Vec::with_capacity(value_li.len());
+  let mut scratch = Vec::new();
   for (index, (_, value)) in value_li.iter().enumerate() {
     match value {
       OwnedDatum::Null => out.push(None),
@@ -304,14 +301,90 @@ pub fn encode_row_cell_with(
         } else {
           FormatCode::Text
         };
-        let mut raw = Vec::new();
-        encode_datum_typed(sql_type, value.as_datum(), format, &mut raw)
+        scratch.clear();
+        encode_datum_typed(sql_type, value.as_datum(), format, &mut scratch)
           .map_err(|err| Error::Protocol(err.to_string()))?;
-        out.push(Some((use_binary, raw)));
+        out.push(Some((use_binary, SmallVec::from_slice(&scratch))));
       }
     }
   }
   Ok(out)
+}
+
+/// Attaches the streaming transaction id to every message that carries one.
+///
+/// The encoder writes the id immediately after the tag from protocol v2, so a
+/// streamed transaction cannot interleave a plain `Relation` or change message.
+#[must_use]
+pub fn with_stream_xid<'a>(message: PgOutputMsg<'a>, xid: Option<u32>) -> PgOutputMsg<'a> {
+  let Some(xid) = xid else {
+    return message;
+  };
+  match message {
+    PgOutputMsg::Message {
+      flag,
+      lsn,
+      prefix,
+      content,
+      ..
+    } => PgOutputMsg::Message {
+      stream_xid: Some(xid),
+      flag,
+      lsn,
+      prefix,
+      content,
+    },
+    PgOutputMsg::Type {
+      remote_oid,
+      nspname,
+      typname,
+      ..
+    } => PgOutputMsg::Type {
+      stream_xid: Some(xid),
+      remote_oid,
+      nspname,
+      typname,
+    },
+    PgOutputMsg::Relation {
+      rel_id,
+      nspname,
+      relname,
+      replica_identity,
+      col_li,
+      ..
+    } => PgOutputMsg::Relation {
+      stream_xid: Some(xid),
+      rel_id,
+      nspname,
+      relname,
+      replica_identity,
+      col_li,
+    },
+    PgOutputMsg::Insert { rel_id, tuple, .. } => PgOutputMsg::Insert {
+      stream_xid: Some(xid),
+      rel_id,
+      tuple,
+    },
+    PgOutputMsg::Update {
+      rel_id, old, tuple, ..
+    } => PgOutputMsg::Update {
+      stream_xid: Some(xid),
+      rel_id,
+      old,
+      tuple,
+    },
+    PgOutputMsg::Delete { rel_id, old, .. } => PgOutputMsg::Delete {
+      stream_xid: Some(xid),
+      rel_id,
+      old,
+    },
+    PgOutputMsg::Truncate { opt, rel_id_li, .. } => PgOutputMsg::Truncate {
+      stream_xid: Some(xid),
+      opt,
+      rel_id_li,
+    },
+    other => other,
+  }
 }
 
 /// Builds a zero-copy `TupleData` over mixed text/binary column payloads.
@@ -330,7 +403,7 @@ pub fn tuple_data_mixed(payload_li: &[EncodedCell]) -> TupleData<'_> {
 
 /// Builds a zero-copy `TupleData` over encoded column payloads.
 #[must_use]
-pub fn tuple_data(payload_li: &[Option<Vec<u8>>], binary: bool) -> TupleData<'_> {
+pub fn tuple_data(payload_li: &[EncodedValue], binary: bool) -> TupleData<'_> {
   let col_li = payload_li
     .iter()
     .map(|payload| match payload {

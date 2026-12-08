@@ -17,35 +17,14 @@ use anydb_pg_proto::{
 use crate::error::Result;
 
 /// Reads one frame into `dst`, reusing its allocation across frames.
-pub async fn read_payload_into(
-  conn: &mut Conn,
-  managed: bool,
-  dst: &mut Vec<u8>,
-) -> Result<Option<u8>> {
-  // A managed receive hands a pool block straight from the driver. This hio
-  // revision keeps the core driver borrowed until that window is drained and
-  // exposes no public drain hook, so only an active session that will never
-  // park (an embedded server) takes this path. A server that dehydrates idle
-  // connections uses the ordinary pooled read.
-  let frame = if managed {
-    conn.read_frame().await?
-  } else {
-    conn.stream.read_frame().await?
-  };
+pub async fn read_payload_into(conn: &mut Conn, dst: &mut Vec<u8>) -> Result<Option<u8>> {
+  let frame = conn.read_frame().await?;
   Ok(copy_frame_into(frame, dst))
 }
 
 /// Completes one ready read into `dst`, reusing its allocation across frames.
-pub async fn read_payload_ready_into(
-  conn: &mut Conn,
-  managed: bool,
-  dst: &mut Vec<u8>,
-) -> Result<Option<u8>> {
-  let frame = if managed {
-    conn.read_frame_ready().await?
-  } else {
-    conn.stream.read_frame_ready().await?
-  };
+pub async fn read_payload_ready_into(conn: &mut Conn, dst: &mut Vec<u8>) -> Result<Option<u8>> {
+  let frame = conn.read_frame_ready().await?;
   Ok(copy_frame_into(frame, dst))
 }
 

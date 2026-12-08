@@ -6,8 +6,7 @@
 //! filtering already happen inside `engine/cdc`; the heap here only merges the
 //! metadata stream that the catalog emits beside the data feed.
 
-use core::pin::pin;
-use std::collections::VecDeque;
+use core::{mem, pin::pin};
 
 use anydb_cdc::ResolvedHeap;
 use anydb_kv::CdcEvent;
@@ -46,15 +45,26 @@ enum StreamItem {
 struct TxnPending {
   commit_ts: u64,
   start_ts: u64,
-  item_li: VecDeque<StreamItem>,
+  /// Next item not yet applied; `None` means pull from the heap.
+  current: Option<StreamItem>,
+  /// Whether this transaction is sent with the v2 streaming protocol.
+  streaming: bool,
   begun: bool,
 }
 
 /// One step of a pending transaction.
 enum TxnStep {
-  Begin { commit_ts: u64, start_ts: u64 },
-  Item { commit_ts: u64 },
-  Commit { commit_ts: u64 },
+  Begin {
+    commit_ts: u64,
+    start_ts: u64,
+    streaming: bool,
+  },
+  Item {
+    commit_ts: u64,
+  },
+  Commit {
+    commit_ts: u64,
+  },
 }
 
 /// Negotiated options of one outbound stream.
@@ -183,30 +193,21 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
         return false;
       };
       let commit_ts = first.commit_ts;
-      let mut item_li = VecDeque::new();
-      item_li.push_back(first.item);
-      while self.heap.peek_commit_ts() == Some(commit_ts) {
-        if let Some(entry) = self.heap.pop() {
-          item_li.push_back(entry.item);
-        }
-      }
       if commit_ts < self.start_commit_ts {
         continue;
       }
-      // A metadata event shares its commit timestamp with the DML of the same
-      // transaction; keep the DML start timestamp so the synthesized xid stays
-      // stable. A truncate-only transaction falls back to zero.
-      let start_ts = item_li
-        .iter()
-        .find_map(|item| match item {
-          StreamItem::Data(event) => Some(event.start_ts),
-          StreamItem::Meta(_) => None,
-        })
-        .unwrap_or(0);
+      // Only the first item is materialized here. The remaining items of the
+      // same commit stay in the heap and are pulled one per `next_frame`, so a
+      // large transaction never parks its whole event list in memory.
+      let start_ts = match &first.item {
+        StreamItem::Data(event) => event.start_ts,
+        StreamItem::Meta(_) => 0,
+      };
       self.txn = Some(TxnPending {
         commit_ts,
         start_ts,
-        item_li,
+        current: Some(first.item),
+        streaming: self.sink.streaming(),
         begun: false,
       });
       return true;
@@ -216,10 +217,10 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   /// Advances the pending transaction by one message and returns.
   ///
   /// At most one item is applied per call, which lets `next_frame` drain the
-  /// queued frames before the next item is encoded. The item is popped only
-  /// after `apply_meta`/`apply_row` completes, so a cancelled future never
-  /// loses a row change. The step races the abort token so a session shutdown
-  /// interrupts a slow catalog lookup instead of finishing the transaction.
+  /// queued frames before the next item is encoded. The item is popped right
+  /// before applying so an aborted step halts replication cleanly. The step
+  /// races the abort token so a session shutdown interrupts a slow catalog
+  /// lookup instead of finishing the transaction.
   async fn step_txn(&mut self, abort: &AbortToken) -> Result<()> {
     if abort.is_aborted() {
       return Ok(());
@@ -242,8 +243,9 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
         TxnStep::Begin {
           commit_ts: txn.commit_ts,
           start_ts: txn.start_ts,
+          streaming: txn.streaming,
         }
-      } else if txn.item_li.front().is_some() {
+      } else if txn.current.is_some() || self.heap.peek_commit_ts() == Some(txn.commit_ts) {
         TxnStep::Item {
           commit_ts: txn.commit_ts,
         }
@@ -257,23 +259,24 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
       TxnStep::Begin {
         commit_ts,
         start_ts,
-      } => self.sink.begin_txn(commit_ts, start_ts),
+        streaming,
+      } => self.sink.begin_txn(commit_ts, start_ts, streaming),
       TxnStep::Item { commit_ts } => {
-        {
-          let Some(txn) = self.txn.as_ref() else {
-            return Ok(());
-          };
-          match txn.item_li.front() {
-            Some(StreamItem::Meta(meta)) => self.sink.apply_meta(commit_ts, meta).await?,
-            Some(StreamItem::Data(event)) => {
-              let change = RowChange::from_event(event);
-              self.sink.apply_row(commit_ts, &change).await?;
-            }
-            None => {}
+        let item = match self.txn.as_mut().and_then(|txn| txn.current.take()) {
+          Some(item) => Some(item),
+          None => self
+            .heap
+            .pop()
+            .filter(|entry| entry.commit_ts == commit_ts)
+            .map(|entry| entry.item),
+        };
+        match item {
+          Some(StreamItem::Meta(meta)) => self.sink.apply_meta(commit_ts, &meta).await?,
+          Some(StreamItem::Data(event)) => {
+            let change = RowChange::from_event(&event);
+            self.sink.apply_row(commit_ts, &change).await?;
           }
-        }
-        if let Some(txn) = self.txn.as_mut() {
-          txn.item_li.pop_front();
+          None => {}
         }
         Ok(())
       }
@@ -297,7 +300,8 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
     }
     loop {
       if let Some(body) = self.sink.pop_queued() {
-        self.frame_buf = body;
+        let old = mem::replace(&mut self.frame_buf, body);
+        self.sink.recycle(old);
         return Ok(Some(ReplFrame::CopyData(&self.frame_buf)));
       }
       if self.finished {

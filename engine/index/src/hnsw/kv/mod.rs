@@ -128,7 +128,7 @@ pub struct KvHnswIndex<B: KvClient> {
   ef_construction: usize,
   /// Last decoded configuration, so cleanup knows the level ceiling.
   config: Cell<Option<HnswConfig>>,
-  /// Nodes this handle queued and has not merged yet.
+  /// Nodes this handle committed to the queue and has not drained yet.
   pending: HashSet<u64>,
 }
 
@@ -276,11 +276,13 @@ impl<B: KvClient> KvHnswIndex<B> {
     self.metric
   }
 
-  /// Number of nodes this handle queued for the background merge and has not
-  /// flushed yet.
+  /// Number of nodes this handle committed to the queue and has not observed
+  /// drained yet.
   ///
-  /// The queue itself is authoritative in TiKV; this is the local view of the
-  /// writer that enqueued them.
+  /// The queue itself is authoritative in TiKV. Transaction-local enqueues are
+  /// never published before the caller commits, and every successful flush
+  /// reconciles the view with the persisted prefix, so a rollback or another
+  /// writer's merge can never leave a permanent phantom entry.
   #[inline]
   pub fn delta_len(&self) -> usize {
     self.pending.len()
@@ -327,6 +329,13 @@ impl<B: KvClient> KvHnswIndex<B> {
   ///
   /// The overlay carries adjacency rows already rewritten by the current merge
   /// batch, so a later read sees the in-batch value instead of the snapshot.
+  ///
+  /// Tombstones are always validated against the current read snapshot, even
+  /// when the vector or adjacency came from a warm cache: another writer may
+  /// have deleted the node after the cached row was produced. Dead nodes are
+  /// evicted from both caches immediately; the returned entry keeps only its
+  /// tombstone marker and graph rows so callers can route around it while
+  /// cleaning up, but every result selection skips it.
   async fn load_node_li(
     &self,
     layer: usize,
@@ -373,12 +382,12 @@ impl<B: KvClient> KvHnswIndex<B> {
       } else {
         key_li.push(self.adjacency_key(level, id));
         key_meta_li.push((id, KeyKind::Adjacency));
-        // The tombstone only matters for a node whose adjacency row is loaded
-        // fresh: a cached adjacency already belongs to a live graph node, so a
-        // cache hit no longer pays for a tombstone fetch.
-        key_li.push(self.tombstone_key(id));
-        key_meta_li.push((id, KeyKind::Tombstone));
       }
+      // Unlike vector and adjacency rows, a tombstone is never cached: it is
+      // fetched for every node so an in-flight deletion can never hide behind
+      // a warm cache.
+      key_li.push(self.tombstone_key(id));
+      key_meta_li.push((id, KeyKind::Tombstone));
     }
     if key_li.is_empty() {
       return Ok(out);
@@ -421,6 +430,17 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
         KeyKind::Tombstone => slot.tombstone = raw.is_some(),
       }
+    }
+    let max_level = self
+      .config
+      .get()
+      .map_or(DEFAULT_HNSW_MAX_LEVEL, |config| config.max_level);
+    for (&id, data) in &out {
+      if !data.tombstone {
+        continue;
+      }
+      self.vector_cache.remove(&id);
+      self.upper.remove_node(id, max_level);
     }
     Ok(out)
   }

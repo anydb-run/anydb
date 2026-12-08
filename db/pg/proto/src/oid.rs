@@ -44,6 +44,9 @@ impl FormatCode {
 }
 
 /// PostgreSQL wire OID of `sql_type`.
+///
+/// Kept as a protocol-crate alias for the CLI and embedded front ends; the
+/// table itself lives in [`anydb_pg_err::OidMap`].
 #[inline]
 pub const fn type_oid(sql_type: SqlType) -> Oid {
   OidMap::oid(sql_type)
@@ -74,75 +77,13 @@ pub const fn is_array_oid(oid: Oid) -> bool {
 }
 
 /// `typlen` advertised in `RowDescription`, `-1` for variable width.
+#[inline]
 pub const fn type_len(sql_type: SqlType) -> i16 {
-  match sql_type {
-    SqlType::Bool | SqlType::Char | SqlType::Int1 | SqlType::Uint1 => 1,
-    SqlType::Int2 | SqlType::Uint2 => 2,
-    SqlType::Int4
-    | SqlType::Uint4
-    | SqlType::Float4
-    | SqlType::Oid
-    | SqlType::Xid
-    | SqlType::Cid
-    | SqlType::Date
-    | SqlType::Regproc
-    | SqlType::Regprocedure
-    | SqlType::Regoper
-    | SqlType::Regoperator
-    | SqlType::Regclass
-    | SqlType::Regtype
-    | SqlType::Regconfig
-    | SqlType::Regdictionary
-    | SqlType::Regnamespace
-    | SqlType::Regrole
-    | SqlType::Regcollation => 4,
-    SqlType::MacAddr => 6,
-    SqlType::Tid => 6,
-    SqlType::Int8
-    | SqlType::Uint8
-    | SqlType::Float8
-    | SqlType::Timestamp
-    | SqlType::TimestampTz
-    | SqlType::Time
-    | SqlType::Money
-    | SqlType::PgLsn
-    | SqlType::MacAddr8
-    | SqlType::Xid8 => 8,
-    SqlType::Int128 | SqlType::Uint128 | SqlType::Uuid | SqlType::Interval => 16,
-    // `timetz`: 8-byte time plus a 4-byte zone.
-    SqlType::TimeTz => 12,
-    SqlType::Name => 64,
-    // `cstring` has no fixed storage, only a pointer-sized in-memory form.
-    SqlType::Cstring => -2,
-    // `vector` and every other variable-width type.
-    SqlType::Vector => -1,
-    _ => -1,
-  }
+  OidMap::type_len(sql_type)
 }
 
 /// Extension type named `name`, or `None` for a standard PostgreSQL type.
-///
-/// Logical replication announces extension types with `Type ('Y')`, and the OID
-/// is assigned by the publisher rather than fixed here, so the name is the only
-/// stable key.
-pub fn extension_type(name: &str) -> Option<SqlType> {
-  Some(match name {
-    "i8" => SqlType::Int1,
-    "u8" => SqlType::Uint1,
-    "u16" => SqlType::Uint2,
-    "u32" => SqlType::Uint4,
-    "u64" => SqlType::Uint8,
-    "i128" => SqlType::Int128,
-    "u128" => SqlType::Uint128,
-    "vector" => SqlType::Vector,
-    _ => return None,
-  })
-}
-
-/// Extension array catalog name (`_i8.._vector`) mapped to its scalar element type.
-pub fn extension_array_element(name: &str) -> Option<SqlType> {
-  name.strip_prefix('_').and_then(extension_type)
-}
+pub use anydb_pg_err::{extension_array_element, extension_type};
 
 /// Session-local extension type OIDs learned from a logical replication stream.
 ///

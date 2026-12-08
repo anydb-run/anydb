@@ -100,14 +100,6 @@ fn safe_point_failure_is_classified() {
     BaseError::from(namespaced),
     BaseError::InvalidParameter(_)
   ));
-
-  let behind = Error::SafePointBehindGc {
-    requested: 10,
-    min_safe_point: 20,
-  };
-  assert_eq!(behind.sqlstate(), SQLSTATE_INTERNAL_ERROR);
-  assert!(!behind.is_retryable());
-  assert!(matches!(BaseError::from(behind), BaseError::Internal(_)));
 }
 
 #[test]

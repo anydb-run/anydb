@@ -30,6 +30,7 @@ impl PgProcRow {
       self.name,
       "pg_get_keywords"
         | "pg_show_all_settings"
+        | "pg_listening_channels"
         | "aclexplode"
         | "unnest"
         | "generate_series"
@@ -674,6 +675,34 @@ pub static PROC_LI: &[PgProcRow] = &[
     's',
     false
   ),
+  adv!(11076, "pg_advisory_lock", OidMap::VOID),
+  adv!(11077, "pg_try_advisory_lock", OidMap::BOOL),
+  adv!(11078, "pg_advisory_unlock", OidMap::BOOL),
+  p!(
+    11079,
+    "pg_advisory_unlock_all",
+    OidMap::BOOL,
+    &[],
+    'f',
+    'v',
+    false
+  ),
+  adv!(11080, "pg_advisory_xact_lock", OidMap::VOID),
+  adv!(11081, "pg_try_advisory_xact_lock", OidMap::BOOL),
+  adv!(11082, "pg_advisory_lock_shared", OidMap::VOID),
+  adv!(11083, "pg_try_advisory_lock_shared", OidMap::BOOL),
+  adv!(11084, "pg_advisory_unlock_shared", OidMap::BOOL),
+  adv!(11085, "pg_advisory_xact_lock_shared", OidMap::VOID),
+  adv!(11086, "pg_try_advisory_xact_lock_shared", OidMap::BOOL),
+  p!(
+    11087,
+    "pg_listening_channels",
+    OidMap::TEXT,
+    &[],
+    'f',
+    's',
+    false
+  ),
 ];
 
 /// Name-to-OID index for `pg_proc`.
@@ -744,6 +773,18 @@ pub static PROC_OID: phf::Map<&'static str, u32> = phf::phf_map! {
   "pg_get_serial_sequence" => 11073,
   "pg_get_statisticsobjdef" => 11074,
   "pg_indexes_size" => 11075,
+  "pg_advisory_lock" => 11076,
+  "pg_try_advisory_lock" => 11077,
+  "pg_advisory_unlock" => 11078,
+  "pg_advisory_unlock_all" => 11079,
+  "pg_advisory_xact_lock" => 11080,
+  "pg_try_advisory_xact_lock" => 11081,
+  "pg_advisory_lock_shared" => 11082,
+  "pg_try_advisory_lock_shared" => 11083,
+  "pg_advisory_unlock_shared" => 11084,
+  "pg_advisory_xact_lock_shared" => 11085,
+  "pg_try_advisory_xact_lock_shared" => 11086,
+  "pg_listening_channels" => 11087,
 };
 
 /// Looks up a function row by OID.

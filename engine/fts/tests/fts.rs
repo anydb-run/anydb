@@ -1,8 +1,12 @@
 //! Tokenizer, `tsvector`/`tsquery` and phrase tests.
 
 use core::ops::{BitAnd, BitOr, Not};
+use std::error::Error as StdError;
 
-use anydb_fts::gin::{CHUNK_DOC_CNT, DocSet};
+use anydb_fts::{
+  DocStat,
+  gin::{CHUNK_DOC_CNT, DocSet},
+};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
 
 #[test]
@@ -128,4 +132,25 @@ fn operators_are_exposed_by_the_query_type() {
   assert!(matches!(and, TsQuery::And(_)));
   assert!(matches!(or, TsQuery::Or(_)));
   assert!(matches!(not, TsQuery::Not(_)));
+}
+
+#[test]
+fn doc_stat_counts_unpositioned_lexemes_consistently() -> Result<(), Box<dyn StdError>> {
+  // Lexemes without positions still count as one token each, and their term
+  // frequency uses that same unit instead of zero.
+  let vector = TsVector::parse("'beta' 'alpha'")?;
+  let stat = DocStat::from_vector(&vector);
+  assert_eq!(stat.doc_len, 2);
+  assert_eq!(stat.term_freq("alpha"), 1);
+  assert_eq!(stat.term_freq("beta"), 1);
+  assert_eq!(stat.term_freq("missing"), 0);
+
+  // Positioned lexemes keep their real frequency, and the encoded row keeps
+  // the sorted order the binary-search lookup relies on.
+  let positioned = TsVector::from_text("dog dog cat", TsConfig::Simple);
+  let stat = DocStat::decode(&DocStat::from_vector(&positioned).encode()?)?;
+  assert_eq!(stat.doc_len, 3);
+  assert_eq!(stat.term_freq("cat"), 1);
+  assert_eq!(stat.term_freq("dog"), 2);
+  Ok(())
 }

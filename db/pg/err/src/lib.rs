@@ -16,12 +16,16 @@
 
 #![forbid(unsafe_code)]
 
+mod builtin;
 mod oid;
 mod pg_err;
 mod pg_err_gen;
+mod pg_type;
 
+pub use builtin::{BUILTIN_FUNC_LI, builtin_func_name, is_builtin_func};
 pub use oid::OidMap;
 pub use pg_err::PgErr;
+pub use pg_type::{PgTypeMeta, extension_array_element, extension_type};
 
 // Explicit `pub use` list generated alongside the catalogue.
 include!("pg_err_gen_api.rs");

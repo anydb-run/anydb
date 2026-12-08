@@ -9,7 +9,6 @@
 //! Every savepoint depth keeps an undo log of the keys it touched, so a
 //! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
 
-use jiff::Timestamp;
 mod lock_savepoint;
 mod read;
 mod ssi;
@@ -27,6 +26,7 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use jiff::Timestamp;
 use types::{
   HeldLockMode, IsolationLevel, MutationOverlay, Notice, OverlayEntry, Savepoint, SqlTxnCfg,
   TxnDdlPolicy, TxnOutcome, TxnStateTag, TxnUsageBuf, UsageDelta,

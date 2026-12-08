@@ -36,14 +36,6 @@ pub enum Error {
   /// A service safe point was requested with a negative or zero lease.
   #[error("cdc safe point ttl must be positive")]
   InvalidSafePointTtl,
-  /// A safe point lags behind the GC bound and would not pin the history.
-  #[error("cdc safe point {requested} is behind the GC bound {min_safe_point}")]
-  SafePointBehindGc {
-    /// Requested barrier timestamp.
-    requested: u64,
-    /// Minimum safe point PD already enforces.
-    min_safe_point: u64,
-  },
   /// A safe point cannot be installed before any change was emitted.
   #[error("cdc safe point cannot be zero")]
   ZeroSafePoint,
@@ -85,9 +77,7 @@ impl Error {
       Self::Kv(err) => err.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Mesh(_) => SQLSTATE_IO_ERROR,
-      Self::ResolvedTsRegressed { .. }
-      | Self::SafePointBehindGc { .. }
-      | Self::SafePointMismatch => SQLSTATE_INTERNAL_ERROR,
+      Self::ResolvedTsRegressed { .. } | Self::SafePointMismatch => SQLSTATE_INTERNAL_ERROR,
       Self::Aborted => SQLSTATE_QUERY_CANCELED,
       Self::InvalidSafePointTtl | Self::ZeroSafePoint | Self::InvalidServiceId => {
         SQLSTATE_INVALID_PARAMETER_VALUE
@@ -122,7 +112,6 @@ impl Error {
       | Self::ResolvedTsRegressed { .. }
       | Self::Aborted
       | Self::InvalidSafePointTtl
-      | Self::SafePointBehindGc { .. }
       | Self::ZeroSafePoint
       | Self::SafePointMismatch
       | Self::InvalidServiceId
@@ -151,7 +140,6 @@ impl From<Error> for BaseError {
       Error::ResolvedTsRegressed { .. } => Self::Internal("cdc resolved timestamp regressed"),
       Error::Aborted => Self::Canceled,
       Error::InvalidSafePointTtl => Self::InvalidParameter("cdc safe point ttl must be positive"),
-      Error::SafePointBehindGc { .. } => Self::Internal("cdc safe point is behind the GC bound"),
       Error::ZeroSafePoint => Self::InvalidParameter("cdc safe point cannot be zero"),
       Error::SafePointMismatch => {
         Self::InvalidParameter("cdc safe point registration does not match the pipeline")

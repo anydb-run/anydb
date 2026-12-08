@@ -2,6 +2,7 @@
 
 use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
+use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -53,7 +54,10 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
         if let Some(open) = self.open_commit_ts {
           self.commit_txn(open)?;
         }
-        self.begin_txn(commit_ts, start_ts)?;
+        // The batch SPI is a synchronous stream: streamed transactions are
+        // only negotiated by the publisher path, where `next_frame` can flush
+        // between segments.
+        self.begin_txn(commit_ts, start_ts, false)?;
         self.open_commit_ts = Some(commit_ts);
         txn_frame_base = self.queued.len();
       }
@@ -100,12 +104,46 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// dropped from `base` instead, so no `Begin` frame ever reaches the wire.
   fn close_cancelled_txn(&mut self, commit_ts: u64, base: usize, resumed: bool) -> Result<()> {
     if resumed && self.begun_commit_ts == Some(commit_ts) {
-      self.commit_txn(commit_ts)?;
+      if self.txn_streaming {
+        self.abort_streaming_txn(commit_ts)?;
+      } else {
+        self.commit_txn(commit_ts)?;
+      }
     } else {
       self.truncate_queued(base);
       self.abandon_txn(commit_ts);
     }
     self.open_commit_ts = None;
+    Ok(())
+  }
+
+  /// Closes one streamed transaction whose segment already reached the wire.
+  fn abort_streaming_txn(&mut self, commit_ts: u64) -> Result<()> {
+    if let Some(xid) = self.active_xid {
+      self.queue_msg(commit_ts, PgOutputMsg::StreamStop)?;
+      let (abort_lsn, abort_time) = if self.version >= PgOutputVersion::V4 {
+        (
+          Some(LsnTsoCodec::commit_lsn(commit_ts)),
+          Some(LsnTsoCodec::commit_time_micro(commit_ts)),
+        )
+      } else {
+        (None, None)
+      };
+      self.queue_msg(
+        commit_ts,
+        PgOutputMsg::StreamAbort {
+          xid,
+          subxid: xid,
+          abort_lsn,
+          abort_time,
+        },
+      )?;
+    }
+    self.pending_begin = None;
+    self.begun_commit_ts = None;
+    self.min_unflushed = None;
+    self.txn_streaming = false;
+    self.active_xid = None;
     Ok(())
   }
 

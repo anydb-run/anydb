@@ -146,10 +146,10 @@ impl UsageRollup {
       tenant_hourly_pending: HashMap::new(),
       tenant_daily_pending: HashMap::new(),
       tenant_hourly_total: HashMap::new(),
-      realtime: bounded(DEFAULT_USAGE_CAP),
-      recent_hourly: bounded(DEFAULT_USAGE_CAP),
-      recent_daily: bounded(DEFAULT_USAGE_CAP),
-      internal_realtime: bounded(DEFAULT_USAGE_CAP),
+      realtime: bounded_default(),
+      recent_hourly: bounded_default(),
+      recent_daily: bounded_default(),
+      internal_realtime: bounded_default(),
       max_pending_bucket: DEFAULT_USAGE_CAP,
       dropped_pending_cnt: 0,
     }
@@ -182,10 +182,10 @@ impl UsageRollup {
       tenant_hourly_pending: HashMap::new(),
       tenant_daily_pending: HashMap::new(),
       tenant_hourly_total: HashMap::new(),
-      realtime: bounded(cfg.realtime_cap),
-      recent_hourly: bounded(cfg.recent_cap),
-      recent_daily: bounded(cfg.recent_cap),
-      internal_realtime: bounded(cfg.internal_cap),
+      realtime: bounded(cfg.realtime_cap)?,
+      recent_hourly: bounded(cfg.recent_cap)?,
+      recent_daily: bounded(cfg.recent_cap)?,
+      internal_realtime: bounded(cfg.internal_cap)?,
       max_pending_bucket: cfg.max_pending_bucket,
       dropped_pending_cnt: 0,
     })
@@ -591,11 +591,30 @@ fn merge_engine(
 }
 
 /// Creates one bounded counter LRU from a validated capacity.
-fn bounded<K>(cap: usize) -> CounterLru<K>
+fn bounded<K>(cap: usize) -> Result<CounterLru<K>>
 where
   K: Eq + Hash + Clone + 'static,
 {
-  BoundedLru::new(cap).expect("validated usage counter capacity")
+  BoundedLru::new(cap).map_err(|_| Error::Capacity { cap })
+}
+
+/// Creates the counter LRU of the zero-argument constructor.
+///
+/// `DEFAULT_USAGE_CAP` is a compile-time constant inside the range the shared
+/// LRU accepts, so the first attempt always succeeds. The halving fallback only
+/// keeps this constructor panic-free and the window bounded if that constant
+/// ever changes.
+fn bounded_default<K>() -> CounterLru<K>
+where
+  K: Eq + Hash + Clone + 'static,
+{
+  let mut cap = DEFAULT_USAGE_CAP.clamp(1, MAX_LRU_CAP - 1);
+  loop {
+    if let Ok(lru) = BoundedLru::new(cap) {
+      return lru;
+    }
+    cap = (cap / 2).max(1);
+  }
 }
 
 /// Rebuilds the incremental tenant hourly sum after a prune.

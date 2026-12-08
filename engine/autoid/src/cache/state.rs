@@ -78,19 +78,26 @@ pub(super) struct CacheState {
 
 impl CacheState {
   /// Creates the bounded state of one cache.
-  pub(super) fn new(cfg: AutoIdCfg) -> Self {
-    Self {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AutoIdErr::Capacity`] when the LRU rejects the configured
+  /// capacity instead of panicking on a value the public entry point missed.
+  pub(super) fn new(cfg: AutoIdCfg) -> Result<Self> {
+    let entry =
+      BoundedLru::new(cfg.max_entry).map_err(|_| AutoIdErr::Capacity { cap: cfg.max_entry })?;
+    Ok(Self {
       cap: cfg.max_entry,
       ttl_ms: cfg.ttl_ms,
       min_step: cfg.min_step,
       max_step: cfg.max_step,
       max_step_i32: cfg.max_step_i32,
-      entry: BoundedLru::new(cfg.max_entry).expect("validated auto-id capacity"),
+      entry,
       resident_map: HashMap::new(),
       leader_map: HashMap::new(),
       generation_map: HashMap::new(),
       generation_seq: 0,
-    }
+    })
   }
 
   /// Number of resident windows.
@@ -115,6 +122,17 @@ impl CacheState {
   pub(super) fn fence_in_flight(&mut self, key: AutoIdKey) {
     if self.leader_map.contains_key(&key) {
       self.fence_key(key);
+    }
+  }
+
+  /// Drops the fence epoch of one key once no refill can still observe it.
+  ///
+  /// A fence is only meaningful while a refill that read the previous epoch is
+  /// in flight; keeping it afterwards leaks one map entry per failed or
+  /// cancelled refill across a reset.
+  pub(super) fn clear_fence(&mut self, key: AutoIdKey) {
+    if !self.leader_map.contains_key(&key) {
+      self.generation_map.remove(&key);
     }
   }
 
@@ -392,8 +410,12 @@ impl CacheState {
   }
 
   /// Removes one resident window.
+  ///
+  /// The fence epoch is released too when no refill for the key is in flight;
+  /// an in-flight refill still needs it to discard its own stale reservation.
   pub(super) fn evict_key(&mut self, key: AutoIdKey) -> bool {
     self.resident_map.remove(&key);
+    self.clear_fence(key);
     self.entry.remove(&key).is_some()
   }
 

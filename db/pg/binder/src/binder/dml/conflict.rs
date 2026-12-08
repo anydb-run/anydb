@@ -1,6 +1,7 @@
 //! `ON CONFLICT` target inference and action binding.
 
 use core::str::from_utf8;
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::ColId;
 use anydb_catalog::ConstraintKind;
@@ -14,6 +15,7 @@ use anydb_plan::{
   ir::{ConflictAction, DeferredAutoIdCol, OnConflictPlan},
 };
 use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
+use ihash::HashMap;
 
 use super::{
   ArbiterSpec, Binder, ConflictOut, RelationBinding, Scope, canonical_expr_node,
@@ -353,23 +355,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         if arbiter_pred_li.is_empty() {
           continue;
         }
-        let pred_sql = format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_byte_li));
-        let Ok(parsed) = parse(&pred_sql) else {
+        let Some(idx_conjunct_li) = cached_pred_conjunct_li(index.pg_oid, pred_byte_li) else {
           continue;
         };
-        let Some(&stmt_id) = parsed.stmt_li.first() else {
-          continue;
-        };
-        let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
-          continue;
-        };
-        let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
-          continue;
-        };
-        let Some(pred_expr) = core.where_clause else {
-          continue;
-        };
-        let idx_conjunct_li = canonical_pred_conjunct_li(&parsed.arena, pred_expr);
         if idx_conjunct_li.is_empty()
           || !idx_conjunct_li
             .iter()
@@ -426,4 +414,52 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       Err(Error::OnConflictNoMatchingConstraint)
     }
   }
+}
+
+// Per-thread cache of canonical partial-index predicates. A predicate is
+// immutable catalog data, so re-parsing the same index on every
+// `INSERT ... ON CONFLICT` is pure overhead. The entry is keyed by the index
+// OID and validated against the raw bytes, which keeps a dropped-and-recreated
+// index from serving a stale predicate.
+type PredCache = HashMap<u32, (Vec<u8>, Rc<[String]>)>;
+
+thread_local! {
+  static PRED_CACHE: RefCell<PredCache> = RefCell::new(HashMap::default());
+}
+
+/// Upper bound of cached partial-index predicates per thread.
+const PRED_CACHE_LIMIT: usize = 256;
+
+fn cached_pred_conjunct_li(pg_oid: u32, pred_raw: &[u8]) -> Option<Rc<[String]>> {
+  PRED_CACHE.with(|cache| {
+    {
+      let cache = cache.borrow();
+      if let Some((raw, conjunct_li)) = cache.get(&pg_oid)
+        && raw == pred_raw
+      {
+        return Some(Rc::clone(conjunct_li));
+      }
+    }
+    let conjunct_li = parse_pred_conjunct_li(pred_raw)?;
+    let mut cache = cache.borrow_mut();
+    if cache.len() >= PRED_CACHE_LIMIT {
+      cache.clear();
+    }
+    cache.insert(pg_oid, (pred_raw.to_vec(), Rc::clone(&conjunct_li)));
+    Some(conjunct_li)
+  })
+}
+
+fn parse_pred_conjunct_li(pred_raw: &[u8]) -> Option<Rc<[String]>> {
+  let pred_sql = format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_raw));
+  let parsed = parse(&pred_sql).ok()?;
+  let &stmt_id = parsed.stmt_li.first()?;
+  let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
+    return None;
+  };
+  let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
+    return None;
+  };
+  let pred_expr = core.where_clause?;
+  Some(canonical_pred_conjunct_li(&parsed.arena, pred_expr).into())
 }

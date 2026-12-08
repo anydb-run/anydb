@@ -211,10 +211,13 @@ impl ShardedGin {
             let Some(other) = stack.pop() else {
               break;
             };
-            out.and_assign(&other);
+            // An empty intersection still has to consume every operand the
+            // compiler pushed, otherwise the leftovers corrupt the enclosing
+            // `Or`, `Difference` or `Phrase`. Skip the work, not the pop.
             if out.is_empty() {
-              break;
+              continue;
             }
+            out.and_assign(&other);
           }
           stack.push(out);
         }

@@ -27,6 +27,7 @@ hipstr = "0.8.2"
 ihash = "0.2.5"
 phf = { version = "0.14.0", features = ["macros"] }
 thiserror = "2.0.21"
+anydb_pg_err = { version = "0.1.0", path = "../err" }
 
 [dev-dependencies]
 anydb_plan = { workspace = true, features = ["test-support"] }

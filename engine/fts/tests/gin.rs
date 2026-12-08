@@ -736,3 +736,64 @@ fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestErr
   })?;
   Ok(())
 }
+
+#[test]
+fn empty_intersection_consumes_every_stacked_operand() -> Result<(), TestError> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let gin = ShardedGin::new(
+      GinConfig::new(1033, IndexId::new(33), None).with_tokenizer(TsConfig::Simple),
+    )?;
+    let alloc = allocator(&cluster)?;
+    let mut txn = begin(&cluster).await?;
+    for (idx, text) in [
+      (1, "xterm"),
+      (2, "aterm"),
+      (3, "bterm"),
+      (4, "cterm"),
+      (5, "dterm"),
+    ] {
+      insert_text(&gin, &mut txn, &alloc, &handle(idx), text).await?;
+    }
+    // The three lexemes live in different documents, so their intersection is
+    // empty before the last operand is consumed.
+    let empty_and = || {
+      TsQuery::And(vec![
+        TsQuery::lexeme("aterm"),
+        TsQuery::lexeme("bterm"),
+        TsQuery::lexeme("cterm"),
+      ])
+    };
+    let case_li = [
+      (
+        TsQuery::And(vec![
+          TsQuery::lexeme("xterm"),
+          TsQuery::Not(Box::new(empty_and())),
+        ]),
+        vec![handle(1)],
+      ),
+      (
+        TsQuery::Or(vec![TsQuery::lexeme("dterm"), empty_and()]),
+        vec![handle(5)],
+      ),
+      (
+        TsQuery::Phrase {
+          left: Box::new(TsQuery::lexeme("dterm")),
+          right: Box::new(empty_and()),
+          distance: 1,
+        },
+        Vec::new(),
+      ),
+    ];
+    for (query, expected) in case_li {
+      assert_eq!(
+        search_handle_li(&gin, &mut txn, &query).await?,
+        expected,
+        "an empty intersection must not leave operands on the evaluation stack"
+      );
+    }
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}

@@ -44,9 +44,9 @@ pub use command::{
 pub use error::{Error, Result};
 pub use lsn::{LsnTsoCodec, TSO_ORDER_BIT_CNT, TSO_ORDER_MASK, lsn_split, lsn_text, system_id};
 pub use pgoutput::{
-  EXTENSION_NAMESPACE, EncodedCell, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY, TypeAnnouncer,
-  encode_row_cell_li, encode_row_cell_with, encode_value_li, key_col_li, relation, stream_abort,
-  truncate, tuple_data, tuple_data_mixed,
+  EXTENSION_NAMESPACE, EncodedCell, EncodedValue, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY,
+  TypeAnnouncer, encode_row_cell_li, encode_row_cell_with, encode_value_li, key_col_li, relation,
+  stream_abort, truncate, tuple_data, tuple_data_mixed,
 };
 pub use publisher::{PgReplStream, StreamSetup};
 pub use service::PgReplService;

@@ -59,8 +59,8 @@ const BUF_LOW_WATER: usize = 64 * 1024;
 pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   /// Negotiated transport.
   conn: Conn,
-  /// Immutable authentication facts.
-  auth: SessionIdentity,
+  /// Immutable authentication facts shared with the idle overlay.
+  auth: Rc<SessionIdentity>,
   /// PostgreSQL row-level security bypass privilege of the role.
   bypass_rls: bool,
   /// Executor handle.
@@ -111,8 +111,6 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   shutting_down: Rc<Cell<bool>>,
   /// Whether the first read must run before the session may park again.
   resumed: bool,
-  /// Whether reads use the driver's managed receive window.
-  managed_read: bool,
   /// Cancel entries of the connections parked in this core.
   idle_cancel: IdleCancelMap,
   /// Abort broadcast owned by the core driver for graceful shutdown.
@@ -161,7 +159,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       guc,
       prep,
       pending_parse,
-      managed_read,
       idle_cancel,
       driver_abort,
     } = seed;
@@ -200,7 +197,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       idle_park_delay,
       shutting_down,
       resumed,
-      managed_read,
       idle_cancel,
       driver_abort,
       copy_in: None,
@@ -208,7 +204,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
-  /// Builds a managed-read session over an already negotiated connection.
+  /// Builds a session over an already negotiated connection.
   ///
   /// Hidden: harness seam used by the allocation gate to drive decoded frames
   /// directly, without the idle-park overlay owned by the core driver.
@@ -218,7 +214,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let registry = CancelRegistry::new().map_err(|_| Error::State("OS CSPRNG unavailable"))?;
     Ok(Self::new(SessionSeed {
       conn,
-      auth,
+      auth: Rc::new(auth),
       bypass_rls,
       session,
       repl: None,
@@ -239,7 +235,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       guc: GucState::new(),
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
-      managed_read: true,
       idle_cancel: idle_cancel_map(),
       driver_abort: AbortSource::new().token(),
     }))
@@ -481,10 +476,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
       Ok(message) => message,
       Err(err) => {
-        let diag = err.diag();
-        encode::send_error(&mut self.conn, &diag)?;
-        self.skip_until_sync = true;
-        return Ok(Control::StopBatch);
+        return self.fail_to_sync(err.diag()).await;
       }
     };
     if self.copy_in.is_some() {
@@ -564,11 +556,19 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       | FeMessage::SaslInitialResponse(_)
       | FeMessage::SaslResponse(_) => {
         let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
-        encode::send_error(&mut self.conn, &diag)?;
-        self.skip_until_sync = true;
-        Ok(Control::StopBatch)
+        self.fail_to_sync(diag).await
       }
     }
+  }
+
+  /// Sends a protocol error, marks any active transaction block failed, and skips until `Sync`.
+  async fn fail_to_sync(&mut self, diag: PgDiag) -> Result<Control> {
+    encode::send_error(&mut self.conn, &diag)?;
+    if self.txn != TransactionStatus::Idle {
+      self.mark_failed().await;
+    }
+    self.skip_until_sync = true;
+    Ok(Control::StopBatch)
   }
 
   /// Whether an abort wake means the connection must close.
@@ -672,7 +672,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Reads one complete frame through the selected receive path.
   async fn read_one(&mut self) -> Result<Option<u8>> {
-    encode::read_payload_into(&mut self.conn, self.managed_read, &mut self.read_buf).await
+    encode::read_payload_into(&mut self.conn, &mut self.read_buf).await
   }
 
   /// Rolls back uncommitted work and releases pessimistic locks.

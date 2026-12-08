@@ -31,7 +31,11 @@ impl PgSysViewProvider {
     Self { ctx, source }
   }
 
-  /// Commits transaction-local GUC overrides into the session overlay.
+  /// Ends the transaction-local GUC overlay on commit.
+  ///
+  /// PostgreSQL drops every `SET LOCAL` value at `COMMIT`; only an explicit
+  /// session-level `SET` survives, so the overlay is discarded rather than
+  /// merged into the session map.
   pub fn commit_guc(&self) {
     self.ctx.guc.borrow_mut().commit_local();
   }

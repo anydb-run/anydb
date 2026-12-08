@@ -528,3 +528,105 @@ async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
     "a clean series commits and a failed series rolls back"
   );
 }
+
+#[hio::test]
+async fn pipeline_error_marks_an_explicit_block_failed() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use anydb_net::Shutdown;
+  use support::{repl::ProbeOpen, session::Probe};
+
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    client.query("BEGIN").await.expect("begin");
+    assert_eq!(expect_command(&mut client).await, "BEGIN");
+    assert_eq!(expect_ready(&mut client).await, b'T');
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse_frame("bad", "bad sql", &[]));
+    batch.extend_from_slice(&sync_frame());
+    client.write(&batch).await.expect("failed extended parse");
+    let frame_li = client.until_ready().await.expect("failed pipeline result");
+    assert_eq!(tx_status(frame_li.last().expect("ready")), b'E');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  assert_eq!(
+    probe.borrow().failed_cnt,
+    1,
+    "the executor must see the explicit block fail"
+  );
+}
+
+#[hio::test]
+async fn unexpected_frame_marks_an_explicit_block_failed() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use anydb_net::Shutdown;
+  use support::{repl::ProbeOpen, session::Probe};
+
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    client.query("BEGIN").await.expect("begin");
+    assert_eq!(expect_command(&mut client).await, "BEGIN");
+    assert_eq!(expect_ready(&mut client).await, b'T');
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(b"c\0\0\0\x04");
+    batch.extend_from_slice(&sync_frame());
+    client.write(&batch).await.expect("unexpected copy_done");
+    let frame_li = client.until_ready().await.expect("failed pipeline result");
+    assert_eq!(tx_status(frame_li.last().expect("ready")), b'E');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  assert_eq!(
+    probe.borrow().failed_cnt,
+    1,
+    "unexpected frame in explicit block must mark txn failed"
+  );
+}

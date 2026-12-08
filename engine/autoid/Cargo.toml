@@ -15,10 +15,8 @@ workspace = true
 
 [dependencies]
 hio = { workspace = true, features = ["sync"] }
-hio_slab.workspace = true
 ihash = "0.2.5"
 log = "0.4.35"
-fastrand = "2.5.0"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_kv.workspace = true

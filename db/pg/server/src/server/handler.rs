@@ -104,7 +104,7 @@ where
   ) -> StdResult<Self::Conn, BaseError> {
     self
       .server
-      .resume_session(idle, abort, &self.open)
+      .resume_session(idle, abort, &self.open, self.net.stream)
       .await
       .map_err(to_base)
   }
@@ -199,11 +199,17 @@ where
   }
 
   async fn shutdown_idle(&self, conn: NetResumedConn<PgIdleSession>) {
-    self.server.terminate_idle(conn).await;
+    self
+      .server
+      .terminate_idle(conn, self.server.stream.get())
+      .await;
   }
 
   async fn idle_timeout(&self, conn: NetResumedConn<PgIdleSession>) {
-    self.server.timeout_idle(conn).await;
+    self
+      .server
+      .timeout_idle(conn, self.server.stream.get())
+      .await;
   }
 
   fn shutdown_abort(&self) {

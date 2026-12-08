@@ -98,6 +98,50 @@ fn local_default_reset_is_also_transaction_local() {
 }
 
 #[test]
+fn local_default_reset_hides_a_custom_session_value() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  eval
+    .eval(
+      "set_config",
+      &[
+        text("anydb.custom"),
+        text("session-value"),
+        OwnedDatum::Bool(false),
+      ],
+    )
+    .expect("session set");
+  eval
+    .eval(
+      "set_config",
+      &[
+        text("anydb.custom"),
+        OwnedDatum::Null,
+        OwnedDatum::Bool(true),
+      ],
+    )
+    .expect("local default reset");
+  assert!(matches!(
+    eval
+      .eval(
+        "current_setting",
+        &[text("anydb.custom"), OwnedDatum::Bool(true)],
+      )
+      .expect("current_setting"),
+    OwnedDatum::Null
+  ));
+
+  eval.commit_local();
+  match eval
+    .eval("current_setting", &[text("anydb.custom")])
+    .expect("current_setting")
+  {
+    OwnedDatum::Text(value) => assert_eq!(value.as_str(), "session-value"),
+    other => panic!("custom setting is not text: {other:?}"),
+  }
+}
+
+#[test]
 fn session_set_survives_transaction_end_while_local_overlay_does_not() {
   let (source, ctx) = setup();
   let mut eval = SysFuncEval::new(&ctx, &source);

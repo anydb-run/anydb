@@ -206,6 +206,46 @@ fn same_token_replay_never_double_bills() {
 }
 
 #[test]
+fn first_sequence_zero_is_not_mistaken_for_a_committed_replay() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let store = tikv_store();
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 0,
+    };
+    let row = engine_row(0, 10);
+    // A missing sequence row must not be read as a stored zero, or the very
+    // first flush would be skipped as if it had already committed.
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        slice::from_ref(&row),
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seq zero merge");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
+    // Once zero is stored, an exact replay is idempotent again.
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        slice::from_ref(&row),
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seq zero replay");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
+  });
+}
+
+#[test]
 fn shared_keyspace_flush_seq_is_isolated_per_target() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {

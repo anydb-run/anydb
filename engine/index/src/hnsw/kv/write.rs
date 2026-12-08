@@ -40,13 +40,15 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Queues one node inside a caller-owned transaction.
+  ///
+  /// The local queue view is not touched before the caller commits: a rolled
+  /// back transaction must not leave a permanent phantom entry behind.
   pub fn enqueue_in_txn<C: KvClient + Clone + 'static>(
     &mut self,
     txn: &mut TiKvTxn<C>,
     node: u64,
   ) -> Result<()> {
     txn.put(&self.delta_key(node), &MARKER_VALUE)?;
-    self.pending.insert(node);
     Ok(())
   }
 
@@ -181,7 +183,8 @@ impl<B: KvClient> KvHnswIndex<B> {
 
   /// Persists a tombstone and its merge row inside a caller transaction.
   ///
-  /// The caller owns the commit, so no process-local cache is touched here.
+  /// The caller owns the commit, so neither the local queue view nor any
+  /// process-local cache is touched here.
   pub fn mark_tombstone_in_txn<C: KvClient + Clone + 'static>(
     &mut self,
     txn: &mut TiKvTxn<C>,
@@ -189,7 +192,6 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<()> {
     txn.put(&self.tombstone_key(node), &MARKER_VALUE)?;
     txn.put(&self.delta_key(node), &MARKER_VALUE)?;
-    self.pending.insert(node);
     Ok(())
   }
 
@@ -214,6 +216,9 @@ impl<B: KvClient> KvHnswIndex<B> {
     let scan_limit = u32::try_from(limit).unwrap_or(u32::MAX);
     let delta_prefix = self.delta_prefix();
     let delta_raw_li = self.scan_prefix(&delta_prefix, scan_limit, ctx).await?;
+    // A short scan means the whole queue was observed, so any locally
+    // remembered node missing from it was already merged by another writer.
+    let drained = delta_raw_li.len() < usize::try_from(scan_limit).unwrap_or(usize::MAX);
     let mut pending_li = Vec::with_capacity(delta_raw_li.len());
     let mut pending_set = HashSet::with_capacity(delta_raw_li.len());
     for (key, _) in &delta_raw_li {
@@ -223,6 +228,11 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
     if pending_li.is_empty() {
+      // The persisted queue is authoritative: a drained prefix means every
+      // locally remembered enqueue was merged, possibly by another writer.
+      if drained {
+        self.pending.clear();
+      }
       return Ok(0);
     }
 
@@ -314,34 +324,61 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
 
     // Remove every back-edge to a cleaned tombstone, otherwise a neighbor row
-    // keeps pointing at an adjacency row this same commit deletes.
+    // keeps pointing at an adjacency row this same commit deletes. Cleanup
+    // nodes and their neighbors are gathered per level, so each level costs at
+    // most two batched reads no matter how many deleted nodes shared them.
     let cleanup_set: HashSet<u64> = cleanup_li.iter().copied().collect();
-    let merge_ctx = ReadCtx {
-      overlay: Some(&overlay),
-      ..ctx
-    };
+    let max_layer = cleanup_li
+      .iter()
+      .map(|node| level_of(*node, config.m, config.max_level))
+      .max()
+      .unwrap_or(0);
     let mut edge_write_li: Vec<(AdjKey, Vec<u64>)> = Vec::new();
-    for node in &cleanup_li {
-      let level = level_of(*node, config.m, config.max_level);
-      for layer in 0..=level {
-        let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-        let data_li = self
-          .load_node_li(usize::from(layer_u8), &[*node], ctx)
-          .await?;
-        let neighbor_li = data_li
-          .get(node)
-          .and_then(|data| data.neighbor_li.as_deref())
-          .unwrap_or_default()
-          .to_vec();
-        for neighbor in neighbor_li {
+    for layer in 0..=max_layer {
+      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
+      let node_li: Vec<u64> = cleanup_li
+        .iter()
+        .copied()
+        .filter(|node| level_of(*node, config.m, config.max_level) >= layer)
+        .collect();
+      if node_li.is_empty() {
+        continue;
+      }
+      let node_data = self.load_node_li(layer, &node_li, ctx).await?;
+      let mut neighbor_set: HashSet<u64> = HashSet::new();
+      for node in &node_li {
+        let Some(data) = node_data.get(node) else {
+          continue;
+        };
+        let Some(neighbor_li) = data.neighbor_li.as_deref() else {
+          continue;
+        };
+        for &neighbor in neighbor_li {
           if cleanup_set.contains(&neighbor) || overlay.contains_key(&(layer_u8, neighbor)) {
             continue;
           }
-          let mut list = self.adjacency_merge(layer_u8, neighbor, merge_ctx).await?;
-          if list.contains(node) {
-            list.retain(|id| *id != *node);
-            edge_write_li.push(((layer_u8, neighbor), list));
-          }
+          neighbor_set.insert(neighbor);
+        }
+      }
+      if neighbor_set.is_empty() {
+        continue;
+      }
+      let neighbor_li: Vec<u64> = neighbor_set.into_iter().collect();
+      let neighbor_data = self.load_node_li(layer, &neighbor_li, ctx).await?;
+      for neighbor in neighbor_li {
+        let Some(data) = neighbor_data.get(&neighbor) else {
+          continue;
+        };
+        let Some(list) = data.neighbor_li.as_deref() else {
+          continue;
+        };
+        if list.iter().any(|id| cleanup_set.contains(id)) {
+          let kept = list
+            .iter()
+            .copied()
+            .filter(|id| !cleanup_set.contains(id))
+            .collect();
+          edge_write_li.push(((layer_u8, neighbor), kept));
         }
       }
     }
@@ -391,6 +428,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     let processed_n = pending_li.len().saturating_sub(retain_set.len());
     if mutation_li.is_empty() {
+      self.reconcile_pending(&pending_li, &retain_set, drained);
       return Ok(processed_n);
     }
     let primary = mutation_li
@@ -408,12 +446,23 @@ impl<B: KvClient> KvHnswIndex<B> {
       self.vector_cache.remove(node);
       self.upper.remove_node(*node, config.max_level);
     }
-    for node in &pending_li {
-      if !retain_set.contains(node) {
-        self.pending.remove(node);
-      }
-    }
+    self.reconcile_pending(&pending_li, &retain_set, drained);
     Ok(processed_n)
+  }
+
+  /// Aligns the local queue view with the persisted prefix just observed.
+  ///
+  /// A drained scan is authoritative, so the local view becomes exactly the
+  /// retained nodes: entries merged by another writer are dropped without
+  /// ever being touched here. A truncated scan only removes the nodes it saw.
+  fn reconcile_pending(&mut self, scanned_li: &[u64], retain_set: &HashSet<u64>, drained: bool) {
+    if drained {
+      self.pending.clone_from(retain_set);
+      return;
+    }
+    let scanned_set: HashSet<u64> = scanned_li.iter().copied().collect();
+    self.pending.retain(|node| !scanned_set.contains(node));
+    self.pending.extend(retain_set.iter().copied());
   }
 
   /// Merges one live pending node into the persisted graph.

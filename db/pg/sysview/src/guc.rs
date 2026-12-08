@@ -52,11 +52,10 @@ impl GucState {
       return Some(value.as_str());
     }
     if self.local_reset.contains(&key) {
-      return self
-        .default_map
-        .get(&key)
-        .or_else(|| self.session_map.get(&key))
-        .map(String::as_str);
+      // `SET LOCAL ... TO DEFAULT` removes a custom setting that has no
+      // built-in default; falling back to the session overlay would resurrect
+      // the value the transaction just reset.
+      return self.default_map.get(&key).map(String::as_str);
     }
     self.session_map.get(&key).map(String::as_str)
   }
@@ -70,7 +69,9 @@ impl GucState {
     match value {
       Some(value) => {
         if is_local {
-          if !self.local_map.contains_key(&key) {
+          // A reset already registered the key; pushing again would duplicate
+          // it in the ordered overlay used by `pg_settings`.
+          if !self.local_order.contains(&key) {
             self.local_order.push(key.clone());
           }
           self.local_reset.remove(&key);

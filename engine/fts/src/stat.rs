@@ -25,14 +25,18 @@ impl DocStat {
     let mut term_li: Vec<(String, u32)> = Vec::with_capacity(vector.lexeme_li().len());
     let mut doc_len = 0_u32;
     for lexeme in vector.lexeme_li() {
-      let freq = u32::try_from(lexeme.position_cnt()).unwrap_or(u32::MAX);
-      doc_len = doc_len.saturating_add(freq.max(1));
-      match term_li
-        .iter_mut()
-        .find(|(text, _)| text.as_str() == lexeme.text())
-      {
-        Some(slot) => slot.1 = slot.1.saturating_add(freq),
-        None => term_li.push((lexeme.text().to_owned(), freq)),
+      // A lexeme without positions still contributes one token to the
+      // document length, and its frequency must use the same count.
+      let freq = u32::try_from(lexeme.position_cnt())
+        .unwrap_or(u32::MAX)
+        .max(1);
+      doc_len = doc_len.saturating_add(freq);
+      // Lexemes are sorted by text, so only the previous entry can repeat.
+      match term_li.last_mut() {
+        Some((text, slot)) if text.as_str() == lexeme.text() => {
+          *slot = slot.saturating_add(freq);
+        }
+        _ => term_li.push((lexeme.text().to_owned(), freq)),
       }
     }
     Self { doc_len, term_li }
@@ -42,9 +46,10 @@ impl DocStat {
   pub fn term_freq(&self, term: &str) -> u32 {
     self
       .term_li
-      .iter()
-      .find_map(|(text, freq)| (text.as_str() == term).then_some(*freq))
-      .unwrap_or(0)
+      .binary_search_by(|(text, _)| text.as_str().cmp(term))
+      .ok()
+      .and_then(|index| self.term_li.get(index))
+      .map_or(0, |(_, freq)| *freq)
   }
 
   /// Encodes the row as `u32_le(doc_len) | u32_le(pair_cnt) | pairs`.

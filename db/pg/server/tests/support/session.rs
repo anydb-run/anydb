@@ -33,6 +33,8 @@ pub struct Probe {
   pub sync_li: Vec<bool>,
   /// Number of `Parse` calls.
   pub parse_cnt: usize,
+  /// Number of times an extended-protocol failure marked the transaction failed.
+  pub failed_cnt: usize,
 }
 
 /// Executor mock covering the statements the tests drive.
@@ -562,6 +564,9 @@ impl SqlSessionSpi for MockSession {
   }
 
   async fn mark_failed(&mut self) -> PgResult<()> {
+    if let Some(probe) = &self.probe {
+      probe.borrow_mut().failed_cnt += 1;
+    }
     // An implicit statement transaction rolls back to idle; only an explicit
     // block keeps its savepoints and becomes failed.
     if self.txn == TransactionStatus::InTransaction {

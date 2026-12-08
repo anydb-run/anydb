@@ -1,7 +1,6 @@
 //! Backend (server to client) messages.
 
 mod encode;
-
 use core::mem::size_of;
 use std::borrow::Cow;
 
@@ -330,7 +329,8 @@ impl<'a> ErrorResponse<'a> {
     // SAFETY: `Severity::as_str` returns one fixed ASCII name.
     unsafe { write::cstr_ascii_unchecked(out, self.severity.as_str()) };
     write::u8(out, b'V');
-    write::cstr(out, self.severity.as_str())?;
+    // SAFETY: fixed ASCII severity name, same invariant as `S`.
+    unsafe { write::cstr_ascii_unchecked(out, self.severity.as_str()) };
     write::u8(out, b'C');
     write::cstr_raw(out, self.sqlstate.as_bytes())?;
     write::u8(out, b'M');

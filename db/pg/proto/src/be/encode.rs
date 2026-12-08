@@ -7,7 +7,46 @@ use crate::{
   startup::{MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN},
 };
 
+/// `WireBuf` that only counts bytes, used to size a frame before writing it.
+#[derive(Default)]
+struct LenSink(usize);
+
+impl WireBuf for LenSink {
+  #[inline]
+  fn len(&self) -> usize {
+    self.0
+  }
+
+  #[inline]
+  fn push(&mut self, _value: u8) {
+    self.0 += 1;
+  }
+
+  #[inline]
+  fn extend_from_slice(&mut self, src: &[u8]) {
+    self.0 += src.len();
+  }
+
+  #[inline]
+  fn truncate(&mut self, len: usize) {
+    self.0 = len;
+  }
+
+  #[inline]
+  fn patch_u32(&mut self, _pos: usize, _value: u32) {}
+}
+
 impl<'a> BeMessage<'a> {
+  /// Exact encoded frame length, including the tag and length field.
+  ///
+  /// The writer reserves one write segment before encoding, so a message never
+  /// grows and copies frames already queued in that segment.
+  pub fn encoded_len(&self) -> Result<usize> {
+    let mut sink = LenSink::default();
+    self.encode(&mut sink)?;
+    Ok(sink.0)
+  }
+
   /// Appends the encoded frame to `out`.
   ///
   /// On failure the buffer is truncated back to its starting length, so a

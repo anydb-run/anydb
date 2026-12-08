@@ -124,7 +124,13 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   type_cache: TypeAnnouncer,
   retired_map: HashMap<(i64, u64), u64>,
   queued: VecDeque<Vec<u8>>,
+  /// Reusable frame buffers returned by the publisher after each flush.
+  recycle_li: Vec<Vec<u8>>,
   pending_byte_cnt: usize,
+  /// Whether the current transaction uses the v2 streaming protocol.
+  txn_streaming: bool,
+  /// Streaming transaction id carried by every in-stream message.
+  active_xid: Option<u32>,
   last_commit_ts: u64,
   last_keepalive_lsn: u64,
   last_keepalive_ms: u64,
@@ -167,7 +173,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       type_cache: TypeAnnouncer::new(),
       retired_map: HashMap::new(),
       queued: VecDeque::new(),
+      recycle_li: Vec::new(),
       pending_byte_cnt: 0,
+      txn_streaming: false,
+      active_xid: None,
       last_commit_ts,
       last_keepalive_lsn: LsnTsoCodec::commit_lsn(last_commit_ts),
       last_keepalive_ms: 0,
@@ -222,6 +231,15 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     Some(body)
   }
 
+  /// Returns one drained frame buffer for reuse by the next message.
+  pub fn recycle(&mut self, mut body: Vec<u8>) {
+    if self.recycle_li.len() >= 16 {
+      return;
+    }
+    body.clear();
+    self.recycle_li.push(body);
+  }
+
   /// Polls the backend for the next ordered change batch.
   pub async fn poll_batch(&mut self, checkpoint_ts: u64) -> Result<Option<ChangeBatch>> {
     self.backend.poll(checkpoint_ts).await
@@ -232,7 +250,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// `Begin` is deferred until the first in-scope row or truncate actually
   /// passes filtering, so a stream never emits empty transactions for foreign
   /// tenants or metadata-only events.
-  pub fn begin_txn(&mut self, commit_ts: u64, start_ts: u64) -> Result<()> {
+  pub fn begin_txn(&mut self, commit_ts: u64, start_ts: u64, streaming: bool) -> Result<()> {
     LsnTsoCodec::assert_commit_ts(commit_ts)?;
     if self.pending_begin.is_some() || self.begun_commit_ts.is_some() {
       return Err(Error::Protocol(
@@ -240,6 +258,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       ));
     }
     self.pending_begin = Some((commit_ts, start_ts));
+    self.txn_streaming = streaming && self.streaming;
     Ok(())
   }
 
@@ -261,12 +280,17 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     self.pending_begin = None;
     self.begun_commit_ts = Some(commit_ts);
     self.min_unflushed = Some(commit_ts);
+    let xid = transaction_id(start_ts, commit_ts);
+    if self.txn_streaming {
+      self.active_xid = Some(xid);
+      return self.queue_msg(commit_ts, PgOutputMsg::StreamStart { xid, first_seg: 1 });
+    }
     self.queue_msg(
       commit_ts,
-      &PgOutputMsg::Begin {
+      PgOutputMsg::Begin {
         final_lsn: LsnTsoCodec::begin_final_lsn(commit_ts),
         commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
-        xid: transaction_id(start_ts, commit_ts),
+        xid,
       },
     )
   }
@@ -281,19 +305,38 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       ));
     }
     if self.begun_commit_ts.is_some() {
-      self.queue_msg(
-        commit_ts,
-        &PgOutputMsg::Commit {
-          flag: 0,
-          commit_lsn: LsnTsoCodec::commit_lsn(commit_ts),
-          end_lsn: LsnTsoCodec::end_lsn(commit_ts),
-          commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
-        },
-      )?;
+      if self.txn_streaming {
+        // A streamed transaction is closed with `StreamStop` (end of segment)
+        // followed by `StreamCommit` (transaction commit); a normal `Commit`
+        // would make the subscriber expect a matching `Begin`.
+        self.queue_msg(commit_ts, PgOutputMsg::StreamStop)?;
+        self.queue_msg(
+          commit_ts,
+          PgOutputMsg::StreamCommit {
+            xid: self.active_xid.unwrap_or_default(),
+            flag: 0,
+            commit_lsn: LsnTsoCodec::commit_lsn(commit_ts),
+            end_lsn: LsnTsoCodec::end_lsn(commit_ts),
+            commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
+          },
+        )?;
+      } else {
+        self.queue_msg(
+          commit_ts,
+          PgOutputMsg::Commit {
+            flag: 0,
+            commit_lsn: LsnTsoCodec::commit_lsn(commit_ts),
+            end_lsn: LsnTsoCodec::end_lsn(commit_ts),
+            commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
+          },
+        )?;
+      }
     }
     self.pending_begin = None;
     self.begun_commit_ts = None;
     self.min_unflushed = None;
+    self.txn_streaming = false;
+    self.active_xid = None;
     self.last_commit_ts = self.last_commit_ts.max(commit_ts);
     Ok(())
   }
@@ -307,6 +350,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       self.begun_commit_ts = None;
     }
     self.min_unflushed = None;
+    self.txn_streaming = false;
+    self.active_xid = None;
     if self.open_commit_ts == Some(commit_ts) {
       self.open_commit_ts = None;
     }

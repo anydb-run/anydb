@@ -189,6 +189,75 @@ fn prefix_and_exact_scope_match() -> TestResult {
 }
 
 #[test]
+fn unsubscribe_repairs_swap_removed_indices() -> TestResult {
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 16)?;
+  let (mut router, _worker_li) = watcher.split()?;
+
+  // Three metadata subscriptions index both the sys-meta list and the prefix
+  // list; three plain prefix subscriptions extend the same prefix list.
+  let sys_a = router.watch_sys_meta(1, b"sys/a".to_vec())?;
+  let sys_b = router.watch_sys_meta(1, b"sys/b".to_vec())?;
+  let sys_c = router.watch_sys_meta(2, b"sys/c".to_vec())?;
+  let pre_a = router.subscribe(0, WatchScope::prefix(b"v/a".to_vec()), WatchKind::Generic)?;
+  let pre_b = router.subscribe(0, WatchScope::prefix(b"v/b".to_vec()), WatchKind::Generic)?;
+  let pre_c = router.subscribe(0, WatchScope::prefix(b"v/c".to_vec()), WatchKind::Generic)?;
+
+  assert_eq!(
+    router
+      .publish_invalidation(tenant(), Tso::new(1))?
+      .matched_sub_cnt,
+    3
+  );
+  for (key, ts) in [
+    (b"v/a".as_slice(), 2_u64),
+    (b"v/b".as_slice(), 3),
+    (b"v/c".as_slice(), 4),
+  ] {
+    assert_eq!(router.publish(key, Tso::new(ts))?.matched_sub_cnt, 1);
+  }
+
+  // Drop the first two metadata slots, then the slot that was originally the
+  // tail; a stale position written by `swap_remove` used to remove the wrong
+  // slot and finally panic here.
+  assert!(router.unsubscribe(sys_a));
+  assert_eq!(
+    router
+      .publish_invalidation(tenant(), Tso::new(5))?
+      .matched_sub_cnt,
+    2
+  );
+  assert!(router.unsubscribe(sys_b));
+  assert_eq!(
+    router
+      .publish_invalidation(tenant(), Tso::new(6))?
+      .matched_sub_cnt,
+    1
+  );
+  assert!(router.unsubscribe(sys_c));
+  assert_eq!(
+    router
+      .publish_invalidation(tenant(), Tso::new(7))?
+      .matched_sub_cnt,
+    0
+  );
+
+  // The shared prefix index still routes to every surviving subscriber.
+  assert_eq!(router.publish(b"v/a", Tso::new(8))?.matched_sub_cnt, 1);
+  assert!(router.unsubscribe(pre_a));
+  assert_eq!(router.publish(b"v/a", Tso::new(9))?.matched_sub_cnt, 0);
+  assert_eq!(router.publish(b"v/b", Tso::new(10))?.matched_sub_cnt, 1);
+  assert!(router.unsubscribe(pre_b));
+  assert_eq!(router.publish(b"v/b", Tso::new(11))?.matched_sub_cnt, 0);
+  assert_eq!(router.publish(b"v/c", Tso::new(12))?.matched_sub_cnt, 1);
+  assert!(router.unsubscribe(pre_c));
+  assert_eq!(router.publish(b"v/c", Tso::new(13))?.matched_sub_cnt, 0);
+
+  assert!(!router.unsubscribe(sys_a));
+  assert!(!router.unsubscribe(pre_c));
+  Ok(())
+}
+
+#[test]
 fn dynamic_subscription_after_split_is_routed() -> TestResult {
   let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
   let (mut router, worker_li) = watcher.split()?;

@@ -97,7 +97,6 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     // when an `UPDATE` changes a replica-identity key; an unchanged key is
     // omitted, while `REPLICA IDENTITY FULL` always sends the whole old row.
     let old_key_store: Option<Vec<pgoutput::EncodedCell>>;
-    let new_key_store: Option<Vec<pgoutput::EncodedCell>>;
     let message = match change.op {
       RowOp::Insert => PgOutputMsg::Insert {
         stream_xid: None,
@@ -108,11 +107,17 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         let old = if meta.replica_identity == ReplicaIdentity::Full {
           Some(OldTuple::Full(pgoutput::tuple_data_mixed(&old_payload)))
         } else {
-          old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
-          new_key_store = Some(key_payload(&relation.key_index_li, &new_payload));
-          if old_key_store == new_key_store {
+          // Compare only the replica-identity columns before materializing a
+          // key tuple: an unchanged key needs no `'K'` message, and the check
+          // itself allocates nothing.
+          let key_unchanged = relation
+            .key_index_li
+            .iter()
+            .all(|index| old_payload.get(*index) == new_payload.get(*index));
+          if key_unchanged {
             None
           } else {
+            old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
             Some(OldTuple::Key(pgoutput::tuple_data_mixed(
               old_key_store.as_deref().unwrap_or(&[]),
             )))
@@ -141,7 +146,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         }
       }
     };
-    self.queue_msg(commit_ts, &message)
+    self.queue_msg(commit_ts, message)
   }
 }
 

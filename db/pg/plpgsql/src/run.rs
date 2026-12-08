@@ -198,16 +198,12 @@ fn array_elem_type(type_name: &str, item_li: &[OwnedDatum]) -> SqlType {
     .trim_end_matches("array")
     .trim()
     .to_ascii_lowercase();
-  match base.as_str() {
-    "int" | "int4" | "integer" => SqlType::Int4,
-    "int2" | "smallint" => SqlType::Int2,
-    "int8" | "bigint" => SqlType::Int8,
-    "text" | "varchar" | "character" | "character varying" | "char" => SqlType::Text,
-    "bool" | "boolean" => SqlType::Bool,
-    "float4" | "real" => SqlType::Float4,
-    "float8" | "double precision" => SqlType::Float8,
-    "numeric" | "decimal" => SqlType::Numeric,
-    _ => item_li
+  match anydb_pg_err::OidMap::sql_type_from_name(&base) {
+    Some(SqlType::Char | SqlType::Varchar | SqlType::Bpchar | SqlType::Name | SqlType::Cstring) => {
+      SqlType::Text
+    }
+    Some(ty) => ty.array_element().unwrap_or(ty),
+    None => item_li
       .iter()
       .find_map(OwnedDatum::sql_type)
       .unwrap_or(SqlType::Text),

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Result of lazily re-parsing one restored prepared statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseOutcome {
+  /// The statement is parsed and may run.
+  Ready,
+  /// The error is already reported; skip until the next `Sync`.
+  ErrorSkip,
+  /// A fatal shutdown or timeout ends the connection.
+  Close,
+}
+
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Opens the implicit transaction of a new extended-query pipeline.
   ///
@@ -66,11 +77,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Re-parses one restored statement before its first use in this run.
   ///
-  /// Returns `false` when the failure was already reported and the pipeline is
-  /// skipping until `Sync`.
-  async fn ensure_stmt_parsed(&mut self, stmt: &str) -> Result<bool> {
+  /// A fatal shutdown or timeout must still close the connection even though
+  /// the caller is inside an extended-query pipeline, so the outcome is
+  /// three-valued instead of a boolean that conflates "skip until Sync" with
+  /// "close".
+  async fn ensure_stmt_parsed(&mut self, stmt: &str) -> Result<ParseOutcome> {
     if !self.pending_parse.contains(stmt) {
-      return Ok(true);
+      return Ok(ParseOutcome::Ready);
     }
     let Some((sql, param_oid_li)) = self
       .prep
@@ -78,7 +91,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       .map(|entry| (entry.sql.clone(), entry.param_oid_li.clone()))
     else {
       self.pending_parse.remove(stmt);
-      return Ok(true);
+      return Ok(ParseOutcome::Ready);
     };
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
@@ -93,24 +106,24 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     {
       timeout::Race::Done(Ok(())) => {
         self.pending_parse.remove(stmt);
-        Ok(true)
+        Ok(ParseOutcome::Ready)
       }
       timeout::Race::Done(Err(diag)) => {
         self.pending_parse.remove(stmt);
         self.prep.remove(stmt);
-        self.pipeline_error(diag)?;
-        Ok(false)
+        self.pipeline_error(diag).await?;
+        Ok(ParseOutcome::ErrorSkip)
       }
       timeout::Race::Abort => {
         if self.shutdown_terminate().await? {
-          return Ok(false);
+          return Ok(ParseOutcome::Close);
         }
         self.mark_failed().await;
         self.rearm_cancel();
         encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
         self.skip_until_sync = true;
         self.sync_txn();
-        Ok(false)
+        Ok(ParseOutcome::ErrorSkip)
       }
       timeout::Race::Timeout(kind) => {
         self.registry.abort(self.pid);
@@ -124,10 +137,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           &timeout::timeout_diag(kind),
           timeout::timeout_severity(kind),
         )?;
+        if kind.is_fatal() {
+          return Ok(ParseOutcome::Close);
+        }
         self.rearm_cancel();
         self.skip_until_sync = true;
         self.sync_txn();
-        Ok(false)
+        Ok(ParseOutcome::ErrorSkip)
       }
     }
   }
@@ -174,7 +190,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         // The executor may report a cancel as a plain parse error instead of
         // the raced abort; disarm the token so the next read stays open.
         self.rearm_cancel();
-        self.pipeline_error(diag)
+        self.pipeline_error(diag).await
       }
       timeout::Race::Abort => {
         if self.shutdown_terminate().await? {
@@ -222,8 +238,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
-    if !self.ensure_stmt_parsed(stmt).await? {
-      return Ok(Control::Continue);
+    match self.ensure_stmt_parsed(stmt).await? {
+      ParseOutcome::Ready => {}
+      ParseOutcome::ErrorSkip => return Ok(Control::Continue),
+      ParseOutcome::Close => return Ok(Control::Close),
+    }
+    // Reject an over-limit portal before the executor inserts it, so the
+    // reported error leaves no half-bound portal behind.
+    if !self.portal_stmt.contains_key(portal) && self.portal_stmt.len() >= PORTAL_LIMIT {
+      let diag = PgDiag::new("54000", "too many portals in this session");
+      return self.pipeline_error(Box::new(diag)).await;
     }
     let req = BindReq {
       portal,
@@ -237,10 +261,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         match self.portal_stmt.get_mut(portal) {
           Some(bound) => *bound = LocalHipStr::from(stmt),
           None => {
-            if self.portal_stmt.len() >= PORTAL_LIMIT {
-              let diag = PgDiag::new("54000", "too many portals in this session");
-              return self.pipeline_error(Box::new(diag));
-            }
             self
               .portal_stmt
               .insert(LocalHipStr::from(portal), LocalHipStr::from(stmt));
@@ -249,7 +269,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
         Ok(Control::Continue)
       }
-      Err(diag) => self.pipeline_error(diag),
+      Err(diag) => self.pipeline_error(diag).await,
     }
   }
 
@@ -264,8 +284,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     match target {
       StatementOrPortal::Statement => {
-        if !self.ensure_stmt_parsed(name).await? {
-          return Ok(Control::Continue);
+        match self.ensure_stmt_parsed(name).await? {
+          ParseOutcome::Ready => {}
+          ParseOutcome::ErrorSkip => return Ok(Control::Continue),
+          ParseOutcome::Close => return Ok(Control::Close),
         }
         match self.session.describe_stmt(name).await {
           Ok(desc) => {
@@ -285,7 +307,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               send_field_list(&mut self.conn, &field_li)
             }
           }
-          Err(diag) => self.pipeline_error(diag),
+          Err(diag) => self.pipeline_error(diag).await,
         }
       }
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
@@ -301,7 +323,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             send_field_list(&mut self.conn, &field_li)
           }
         }
-        Err(diag) => self.pipeline_error(diag),
+        Err(diag) => self.pipeline_error(diag).await,
       },
     }
   }
@@ -327,10 +349,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
-    if let Some(stmt) = self.portal_stmt.get(portal).cloned()
-      && !self.ensure_stmt_parsed(stmt.as_str()).await?
-    {
-      return Ok(Control::Continue);
+    if let Some(stmt) = self.portal_stmt.get(portal).cloned() {
+      match self.ensure_stmt_parsed(stmt.as_str()).await? {
+        ParseOutcome::Ready => {}
+        ParseOutcome::ErrorSkip => return Ok(Control::Continue),
+        ParseOutcome::Close => return Ok(Control::Close),
+      }
     }
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
@@ -404,7 +428,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         // Disarm a cancel the executor reported as a plain execution error so
         // the session does not look terminated on the next read.
         self.rearm_cancel();
-        self.pipeline_error(diag)
+        self.pipeline_error(diag).await
       }
       timeout::Race::Abort => {
         if self.shutdown_terminate().await? {
@@ -465,7 +489,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::CloseComplete)?;
         Ok(Control::Continue)
       }
-      Err(diag) => self.pipeline_error(diag),
+      Err(diag) => self.pipeline_error(diag).await,
     }
   }
 
@@ -492,8 +516,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   }
 
   /// Reports an extended-protocol failure and skips until `Sync`.
-  pub(super) fn pipeline_error(&mut self, diag: Box<PgDiag>) -> Result<Control> {
+  ///
+  /// An error inside an explicit transaction block moves the executor to
+  /// `FailedTransaction ('E')`, so later statements are rejected until `Sync`
+  /// rolls the block back.
+  pub(super) async fn pipeline_error(&mut self, diag: Box<PgDiag>) -> Result<Control> {
     encode::send_error(&mut self.conn, &diag)?;
+    if self.txn != TransactionStatus::Idle {
+      self.mark_failed().await;
+    }
     self.skip_until_sync = true;
     self.sync_txn();
     Ok(Control::Continue)

@@ -156,9 +156,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_kv",
  "anydb_kv_proto",
- "fastrand",
  "hio",
- "hio_slab",
  "ihash",
  "log",
  "thiserror 2.0.21",
@@ -812,6 +810,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_expr",
  "anydb_parser",
+ "anydb_pg_err",
  "anydb_plan",
  "anydb_plugin_spi",
  "anydb_sql_dialect",
@@ -911,6 +910,7 @@ dependencies = [
  "hio",
  "hio_sync",
  "ihash",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
@@ -1210,7 +1210,6 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_proto",
  "anydb_tuple",
- "fastrand",
  "hio",
  "hio_sync",
  "ihash",

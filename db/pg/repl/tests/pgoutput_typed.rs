@@ -38,9 +38,9 @@ fn table() -> TableMeta {
   }
 }
 
-fn text_cell(cells: &[EncodedCell], index: usize) -> String {
-  match &cells[index] {
-    Some((false, raw)) => String::from_utf8(raw.clone()).expect("utf8"),
+fn text_cell(cell_li: &[EncodedCell], index: usize) -> String {
+  match &cell_li[index] {
+    Some((false, raw)) => String::from_utf8(raw.to_vec()).expect("utf8"),
     other => panic!("cell {index} is not text: {other:?}"),
   }
 }
@@ -60,19 +60,19 @@ fn text_encoding_keeps_the_postgresql_forms() {
     (ColId::new(3), OwnedDatum::Text("10110000".into())),
     (ColId::new(4), OwnedDatum::Text("101".into())),
   ];
-  let cells = encode_row_cell_li(&table, &value_li, false).expect("text encoding");
+  let cell_li = encode_row_cell_li(&table, &value_li, false).expect("text encoding");
 
   assert!(
-    text_cell(&cells, 0).ends_with("+00"),
+    text_cell(&cell_li, 0).ends_with("+00"),
     "timestamptz keeps its UTC offset"
   );
   assert_eq!(
-    text_cell(&cells, 1),
+    text_cell(&cell_li, 1),
     "192.168.1.0/24",
     "cidr truncates host bits"
   );
-  assert_eq!(text_cell(&cells, 2), "10110000");
-  assert_eq!(text_cell(&cells, 3), "101");
+  assert_eq!(text_cell(&cell_li, 2), "10110000");
+  assert_eq!(text_cell(&cell_li, 3), "101");
 }
 
 #[test]
@@ -82,13 +82,13 @@ fn binary_bit_and_varbit_are_msb_first() {
     (ColId::new(3), OwnedDatum::Text("10110000".into())),
     (ColId::new(4), OwnedDatum::Text("101".into())),
   ];
-  let cells = encode_row_cell_li(&table, &value_li, true).expect("binary encoding");
-  let Some((true, bit)) = &cells[0] else {
+  let cell_li = encode_row_cell_li(&table, &value_li, true).expect("binary encoding");
+  let Some((true, bit)) = &cell_li[0] else {
     panic!("bit must be binary");
   };
-  assert_eq!(bit, &[0, 0, 0, 8, 0b1011_0000]);
-  let Some((true, varbit)) = &cells[1] else {
+  assert_eq!(bit.as_slice(), &[0, 0, 0, 8, 0b1011_0000]);
+  let Some((true, varbit)) = &cell_li[1] else {
     panic!("varbit must be binary");
   };
-  assert_eq!(varbit, &[0, 0, 0, 3, 0b1010_0000]);
+  assert_eq!(varbit.as_slice(), &[0, 0, 0, 3, 0b1010_0000]);
 }

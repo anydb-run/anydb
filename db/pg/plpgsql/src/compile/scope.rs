@@ -1,6 +1,6 @@
 //! Compile-time bindings, static type categories and the record-field pre-scan.
 
-use anydb_base::OwnedDatum;
+use anydb_base::{OwnedDatum, SqlType};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -38,27 +38,14 @@ impl Ty {
     if lower.contains("[]") || lower.ends_with("array") {
       return Self::Array;
     }
-    if lower.contains("bool") {
-      return Self::Bool;
+    match anydb_pg_err::OidMap::sql_type_from_name(&lower) {
+      Some(SqlType::Bool) => Self::Bool,
+      Some(ty) if ty.is_array() => Self::Array,
+      Some(SqlType::Oid | SqlType::Money) => Self::Numeric,
+      Some(ty) if ty.is_numeric() => Self::Numeric,
+      Some(_) => Self::Text,
+      None => Self::Unknown,
     }
-    if contains_any(
-      &lower,
-      &[
-        "int", "serial", "numeric", "decimal", "real", "float", "double", "oid", "money",
-      ],
-    ) {
-      return Self::Numeric;
-    }
-    if contains_any(
-      &lower,
-      &[
-        "char", "text", "varchar", "uuid", "json", "bytea", "date", "time", "interval", "inet",
-        "cidr", "vector",
-      ],
-    ) {
-      return Self::Text;
-    }
-    Self::Unknown
   }
 
   /// Whether the category is a numeric type.
@@ -70,10 +57,6 @@ impl Ty {
   pub(super) fn blocks_local_arith(self) -> bool {
     matches!(self, Self::Text | Self::Bool)
   }
-}
-
-fn contains_any(text: &str, pat_li: &[&str]) -> bool {
-  pat_li.iter().any(|pat| text.contains(pat))
 }
 
 /// One visible binding.

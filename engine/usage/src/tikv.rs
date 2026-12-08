@@ -276,11 +276,13 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
         request_source: Some(REQUEST_SOURCE.into()),
       })
       .await?;
-    let remote_seq = match value_li.first() {
-      None | Some(None) => 0,
-      Some(Some(raw)) => seq_of(raw)?,
+    // A missing sequence row is not the same as a stored zero: sequence zero is
+    // a valid first flush and must still merge its delta.
+    let remote_seq: Option<u64> = match value_li.first() {
+      None | Some(None) => None,
+      Some(Some(raw)) => Some(seq_of(raw)?),
     };
-    if remote_seq >= token.seq {
+    if remote_seq.is_some_and(|seq| seq >= token.seq) {
       return Ok(());
     }
     let mut mutation_li = Vec::with_capacity(row_li.len() + 1);
@@ -315,7 +317,16 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
     .await
     {
       Ok(_) => return Ok(()),
-      Err(err) if is_cas_conflict(&err) => cas_backoff_wait(round, budget).await?,
+      Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
+        cas_backoff_wait(round.saturating_add(1), budget).await?;
+      }
+      // The last round failing with a conflict is final: sleeping first would
+      // burn budget only to return the same error.
+      Err(err) if is_cas_conflict(&err) => {
+        return Err(Error::Conflict {
+          attempt: MAX_CAS_ROUND,
+        });
+      }
       Err(err) => return Err(err.into()),
     }
   }

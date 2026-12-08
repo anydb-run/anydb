@@ -100,7 +100,12 @@ struct LeaderGuard<'a> {
 
 impl Drop for LeaderGuard<'_> {
   fn drop(&mut self) {
-    self.state.borrow_mut().leader_map.remove(&self.key);
+    let mut state = self.state.borrow_mut();
+    state.leader_map.remove(&self.key);
+    // The single-flight lead is still held here, so no newer refill for this
+    // key can be in flight; releasing the fence keeps a failed or cancelled
+    // refill from leaking one generation entry forever.
+    state.clear_fence(self.key);
   }
 }
 
@@ -108,7 +113,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Creates a cache around `store`.
   pub fn new(store: S, cfg: AutoIdCfg) -> Result<Self> {
     cfg.validate()?;
-    let state = Rc::new(RefCell::new(CacheState::new(cfg)));
+    let state = Rc::new(RefCell::new(CacheState::new(cfg)?));
     let reclaim = try_register_reclaim(Rc::new(CacheReclaim {
       state: Rc::clone(&state),
     }))
@@ -511,9 +516,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     match select(self.flight.wait(&key), sleep(remaining)).await {
       Either::Left(()) => check_budget(&budget),
       Either::Right(()) => {
-        let kind = budget
-          .expired_kind(Instant::now())
-          .unwrap_or(TimeoutKind::Statement);
+        let kind = budget.expired_kind_or_default(Instant::now(), TimeoutKind::Statement);
         Err(AutoIdErr::Kv(KvError::Timeout(kind)))
       }
     }

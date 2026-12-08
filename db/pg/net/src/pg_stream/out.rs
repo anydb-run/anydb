@@ -4,10 +4,7 @@ use anydb_net::RecvBuf;
 use anydb_pg_proto::{BeMessage, WireBuf};
 use hio::buf::{AsyncReadRent, AsyncWriteRent, BufPool};
 
-use super::{
-  AUTH_TAG, Error, LEN_FIELD_LEN, PgStream, Result, StreamCfg,
-  grow::{grow_segment, initial_size},
-};
+use super::{AUTH_TAG, Error, LEN_FIELD_LEN, PgStream, Result, StreamCfg, grow::grow_segment};
 
 /// Writable view of one pending write segment.
 ///
@@ -76,15 +73,16 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
   pub fn push_message(&mut self, message: &BeMessage<'_>) -> Result<()> {
     self.ensure_live()?;
     // Always append to the tail segment, so a raw frame queued before this
-    // message still reaches the peer first.
+    // message still reaches the peer first. Reserving before the encode mirrors
+    // `push_frame`: a full first segment is left intact and the message starts
+    // a second one instead of growing and copying every already-encoded frame.
+    let need = message.encoded_len().map_err(Error::Proto)?;
+    self.reserve_out(need);
     let second = self.wbuf_b.is_some();
     let mut buf = if second {
       self.wbuf_b.take().ok_or(Error::Cancelled)?
     } else {
-      match self.wbuf.take() {
-        Some(buf) => buf,
-        None => RecvBuf::alloc(&self.pool, initial_size(self.cfg)),
-      }
+      self.wbuf.take().ok_or(Error::Cancelled)?
     };
     let start = buf.len();
     let res = {

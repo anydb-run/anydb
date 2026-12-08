@@ -8,7 +8,9 @@ use anydb_index::{
   Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, decode_vector, encode_adjacency,
   encode_vector,
 };
-use anydb_kv::{KeyspaceCodec, KvError, MockCluster, MockTiKvClient, MutationEntry};
+use anydb_kv::{
+  KeyspaceCodec, KvError, MockCluster, MockTiKvClient, MutationEntry, TiKvTxn, TxnCfg,
+};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -462,6 +464,127 @@ fn tombstone_cleanup_removes_dangling_back_edge() -> TestResult {
         );
       }
     }
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cached_rows_observe_a_cross_instance_tombstone() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(61),
+      scope_id: None,
+    };
+    let mut left = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?;
+    for node in 0..4_u64 {
+      let offset = node as f32;
+      left
+        .put_node(node, &[offset, 0.0], &[], TimeoutBudget::empty())
+        .await?;
+      left.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    assert_eq!(left.flush_delta(16, TimeoutBudget::empty()).await?, 4);
+    // Warm both read-through caches on the first writer.
+    let found = left
+      .search(&[0.0, 0.0], 4, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(found.iter().any(|(id, _)| *id == 1));
+
+    // A second writer commits the tombstone without merging it yet, so the
+    // tombstone row is the only deletion signal visible to the first writer.
+    let mut right = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?;
+    right.mark_tombstone(1, TimeoutBudget::empty()).await?;
+    let found = left
+      .search(&[0.0, 0.0], 4, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(
+      !found.iter().any(|(id, _)| *id == 1),
+      "a cached node ignored a tombstone committed by another writer"
+    );
+    assert!(found.iter().any(|(id, _)| *id == 0));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn uncommitted_tombstone_is_invisible_and_leaves_the_queue_unchanged() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(62),
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?;
+    for node in 0..3_u64 {
+      let offset = node as f32;
+      index
+        .put_node(node, &[offset, 0.0], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 3);
+    let found = index
+      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(found.iter().any(|(id, _)| *id == 1));
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::default(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    index.mark_tombstone_in_txn(&mut txn, 1)?;
+    // The caller may still roll back, so the local queue view must not move.
+    assert_eq!(index.delta_len(), 0);
+    txn.rollback().await?;
+    let found = index
+      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(found.iter().any(|(id, _)| *id == 1));
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::default(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    index.mark_tombstone_in_txn(&mut txn, 1)?;
+    txn.commit().await?;
+    let found = index
+      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(
+      !found.iter().any(|(id, _)| *id == 1),
+      "a committed in-txn tombstone stayed hidden behind the vector cache"
+    );
+    assert_eq!(index.delta_len(), 0);
     Ok::<(), Error>(())
   })?;
   Ok(())

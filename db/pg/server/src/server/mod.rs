@@ -162,6 +162,9 @@ pub struct Server<S, R, A, H = NoClusterHook> {
   registry: CancelRegistry,
   /// Cancel entries of parked connections.
   idle_cancel: IdleCancelMap,
+  /// Frame-channel tuning of the listener, reused when a parked transport is
+  /// rehydrated by the shutdown or idle-timeout sweep.
+  stream: Cell<StreamCfg>,
   /// Backend process id allocator.
   pid: RefCell<PidAlloc>,
   /// Reserved lease of every live connection, keyed by backend pid.
@@ -197,6 +200,7 @@ where
       cancel,
       registry,
       idle_cancel: idle_cancel_map(),
+      stream: Cell::new(StreamCfg::default()),
       pid: RefCell::new(PidAlloc::new(core, node_id)),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
       id_pid: Rc::new(RefCell::new(HashMap::default())),
@@ -231,6 +235,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      stream,
       pid,
       guard_map,
       id_pid,
@@ -246,6 +251,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      stream,
       pid,
       guard_map,
       id_pid,
@@ -321,6 +327,7 @@ where
       shutdown_grace: self.cfg.shutdown_grace,
     };
     let listener_stop = stop.clone();
+    self.stream.set(net_cfg.stream);
     let server = Rc::new(self);
     let handler = PgHandler {
       server: Rc::clone(&server),
@@ -375,23 +382,36 @@ where
   }
 
   /// Sends `FATAL 57P01` to one parked connection and closes it.
-  pub(super) async fn terminate_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
+  pub(super) async fn terminate_idle(
+    &self,
+    resumed: NetResumedConn<PgIdleSession>,
+    stream: StreamCfg,
+  ) {
     let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
-    self.drain_idle(resumed, &diag).await;
+    self.drain_idle(resumed, &diag, stream).await;
   }
 
   /// Sends `FATAL 57P05` to one parked connection whose idle deadline elapsed.
   ///
   /// The executor session is never reopened: the parked connection is only
   /// rehydrated to carry the fatal diagnostic and is then closed.
-  pub(super) async fn timeout_idle(&self, resumed: NetResumedConn<PgIdleSession>) {
+  pub(super) async fn timeout_idle(
+    &self,
+    resumed: NetResumedConn<PgIdleSession>,
+    stream: StreamCfg,
+  ) {
     let kind = TimeoutKind::IdleSession;
     let diag = PgDiag::new(kind.sqlstate(), kind.message());
-    self.drain_idle(resumed, &diag).await;
+    self.drain_idle(resumed, &diag, stream).await;
   }
 
   /// Rehydrates one parked transport, sends `diag` and closes it.
-  async fn drain_idle(&self, resumed: NetResumedConn<PgIdleSession>, diag: &PgDiag) {
+  async fn drain_idle(
+    &self,
+    resumed: NetResumedConn<PgIdleSession>,
+    diag: &PgDiag,
+    stream: StreamCfg,
+  ) {
     let NetResumedConn {
       id,
       io,
@@ -408,7 +428,7 @@ where
       IdleState {
         io,
         tls,
-        cfg: StreamCfg::default(),
+        cfg: stream,
         pool: current_net_core().shared_pool(),
       },
       &rx_prefix,
@@ -491,7 +511,10 @@ where
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {}
         Either::Left(Err(err)) => {
+          // A listener that keeps failing must not spin the worker core at
+          // 100% CPU; the short pause matches the shared idle-wait backoff.
           log::debug!("anydb_pg_server: notify listener poll failed: {err:?}");
+          sleep(Duration::from_millis(10)).await;
         }
         Either::Right(()) => break,
       }

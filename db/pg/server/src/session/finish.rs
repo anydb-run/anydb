@@ -82,7 +82,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         proto_ver,
         replication,
         secret,
-        auth: Rc::new(auth),
+        auth,
         bypass_rls,
         guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
         prep,

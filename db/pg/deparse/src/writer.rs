@@ -12,29 +12,6 @@ use crate::{
 /// SQL text buffer bound to [`PgDialect`], kept internal to this crate.
 pub(crate) type SqlWriter = anydb_gen::SqlWriter<PgDialect>;
 
-/// Builtin functions the deparser schema-qualifies with `pg_catalog.`.
-static BUILTIN_FUNC: phf::Set<&'static str> = phf::phf_set! {
-  "aclexplode", "array_agg", "array_to_string", "avg", "bool_and", "bool_or", "bytea_output",
-  "col_description", "concat", "count", "current_database", "current_schema",
-  "current_schemas", "current_setting", "current_tenant", "date_part", "date_trunc", "format",
-  "format_type", "generate_series", "generate_subscripts", "has_database_privilege",
-  "has_function_privilege", "has_schema_privilege", "has_sequence_privilege",
-  "has_table_privilege", "json_agg", "jsonb_agg", "length", "lower", "max", "min", "now",
-  "obj_description", "pg_backend_pid", "pg_blocking_pids", "pg_cancel_backend",
-  "pg_database_size", "pg_encoding_to_char", "pg_get_constraintdef", "pg_get_expr",
-  "pg_get_function_arguments", "pg_get_function_identity_arguments", "pg_get_function_result",
-  "pg_get_functiondef", "pg_get_indexdef", "pg_get_keywords", "pg_get_partbounddef",
-  "pg_get_partkeydef", "pg_get_ruledef", "pg_get_serial_sequence", "pg_get_statisticsobjdef",
-  "pg_get_triggerdef", "pg_get_userbyid", "pg_get_viewdef", "pg_has_role", "pg_indexes_size",
-  "pg_is_in_recovery", "pg_is_other_temp_schema", "pg_is_wal_replay_paused", "pg_relation_filenode",
-  "pg_relation_is_publishable", "pg_relation_size", "pg_show_all_settings", "pg_size_pretty",
-  "pg_table_size", "pg_tablespace_location", "pg_tablespace_size", "pg_terminate_backend",
-  "pg_total_relation_size", "pg_typeof", "quote_ident", "quote_literal", "regexp_replace",
-  "row_to_json", "set_config", "shobj_description", "split_part", "string_agg", "string_to_array",
-  "substring", "sum", "to_char", "to_json", "to_jsonb", "to_regclass", "to_timestamp",
-  "unnest", "upper", "version",
-};
-
 /// Writes `name` as a PostgreSQL identifier, quoting only when required.
 #[inline]
 pub fn write_ident(out: &mut String, name: &str) {
@@ -237,14 +214,7 @@ pub(crate) fn write_func_name(
     return Ok(());
   }
   let text = ident.as_str();
-  if BUILTIN_FUNC.contains(text) {
-    write_catalog_name(out, text);
-    return Ok(());
-  }
-  let Some(canonical) = BUILTIN_FUNC
-    .iter()
-    .find(|name| name.eq_ignore_ascii_case(text))
-  else {
+  let Some(canonical) = anydb_pg_err::builtin_func_name(text) else {
     out.ident(text);
     return Ok(());
   };

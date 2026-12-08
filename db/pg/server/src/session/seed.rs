@@ -45,8 +45,8 @@ pub struct ActiveCancel {
 pub struct SessionSeed<S, R> {
   /// Negotiated transport.
   pub conn: Conn,
-  /// Immutable authentication facts.
-  pub auth: SessionIdentity,
+  /// Immutable authentication facts shared by dehydration and resume.
+  pub auth: Rc<SessionIdentity>,
   /// PostgreSQL row-level security bypass privilege of the role.
   pub bypass_rls: bool,
   /// Executor handle.
@@ -81,8 +81,6 @@ pub struct SessionSeed<S, R> {
   pub prep: PrepTable,
   /// Restored statements still awaiting their lazy re-parse.
   pub pending_parse: HashSet<LocalHipStr<'static>>,
-  /// Whether reads use the driver's managed receive window.
-  pub managed_read: bool,
   /// Cancel entries of the connections parked in this core.
   pub idle_cancel: IdleCancelMap,
   /// Abort broadcast owned by the core driver for graceful shutdown.

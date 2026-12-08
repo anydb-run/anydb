@@ -7,8 +7,6 @@
 
 use core::{iter::from_fn, str::from_utf8, time::Duration};
 
-use anydb_base::EngineKind;
-use anydb_engine_spi::EngineLoginReq;
 use anydb_net::TlsMode;
 use anydb_pg_net::{DEFAULT_STARTUP_TIMEOUT, NetCfg};
 use anydb_pg_proto::{PROTOCOL_VERSION_3, PROTOCOL_VERSION_3_2, ProtocolVersion};
@@ -305,10 +303,6 @@ pub struct StartupReq<'a> {
   pub unrecognized_option_li: Vec<&'a str>,
   /// Whether `NegotiateProtocolVersion` must precede the authentication exchange.
   pub negotiate: bool,
-  /// Whether the transport negotiated TLS.
-  pub is_tls: bool,
-  /// TLS SNI host, supplied by the transport integration.
-  pub sni_host: Option<&'a str>,
 }
 
 impl<'a> StartupReq<'a> {
@@ -322,7 +316,7 @@ impl<'a> StartupReq<'a> {
   ///
   /// Returns [`Error::Startup`] for an unsupported major version or malformed
   /// parameters.
-  pub fn parse(code: u32, body: &'a [u8], is_tls: bool, sni_host: Option<&'a str>) -> Result<Self> {
+  pub fn parse(code: u32, body: &'a [u8]) -> Result<Self> {
     let version = ProtocolVersion::from_u32(code);
     if version.major() != ProtocolVersion::from_u32(PROTOCOL_VERSION_3 as u32).major() {
       return Err(Error::Startup("unsupported frontend protocol"));
@@ -346,8 +340,6 @@ impl<'a> StartupReq<'a> {
       proto_ver,
       negotiate: clamped || !unrecognized_option_li.is_empty(),
       unrecognized_option_li,
-      is_tls,
-      sni_host,
     })
   }
 
@@ -399,20 +391,6 @@ impl<'a> StartupReq<'a> {
           || value == "1"
       }
       None => false,
-    }
-  }
-
-  /// Builds the tenant router request.
-  #[must_use]
-  pub fn login_req(&self, default_tenant: Option<&'a str>) -> EngineLoginReq<'a> {
-    EngineLoginReq {
-      engine: EngineKind::Pg,
-      role_name: self.param.user().unwrap_or(""),
-      database_name: self.database(),
-      tenant_hint: self.tenant_hint(),
-      sni_host: self.sni_host,
-      is_tls: self.is_tls,
-      default_tenant,
     }
   }
 }

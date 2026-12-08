@@ -111,9 +111,12 @@ impl WatchState {
     if sub.kind == WatchKind::SysMeta
       && let Some(pos) = self.sys_meta_pos.remove(&slot)
     {
-      let last = self.sys_meta_li.swap_remove(pos);
-      if pos < self.sys_meta_li.len() {
-        self.sys_meta_pos.insert(last, pos);
+      let _removed = self.sys_meta_li.swap_remove(pos);
+      // `swap_remove` moves the former tail into `pos`, so the index of that
+      // element must be rewritten; using the removed slot here would leave the
+      // moved element with a stale position.
+      if let Some(&moved) = self.sys_meta_li.get(pos) {
+        self.sys_meta_pos.insert(moved, pos);
       }
     }
     match sub.scope {
@@ -127,9 +130,9 @@ impl WatchState {
       }
       WatchScope::Prefix(_) => {
         if let Some(pos) = self.prefix_pos.remove(&slot) {
-          let last = self.prefix_li.swap_remove(pos);
-          if pos < self.prefix_li.len() {
-            self.prefix_pos.insert(last, pos);
+          let _removed = self.prefix_li.swap_remove(pos);
+          if let Some(&moved) = self.prefix_li.get(pos) {
+            self.prefix_pos.insert(moved, pos);
           }
         }
       }

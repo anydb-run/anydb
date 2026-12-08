@@ -521,7 +521,7 @@ impl PgSysFunc {
       Self::PgListeningChannels => FuncSig {
         arg_li: &[],
         ret: SqlType::TextArray,
-        variadic: true,
+        variadic: false,
       },
       Self::PgCancelBackend | Self::PgTerminateBackend => FuncSig {
         arg_li: &[SqlType::Int4],

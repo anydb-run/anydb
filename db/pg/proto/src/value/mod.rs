@@ -253,6 +253,13 @@ pub fn encode_datum_typed(
     out.extend_from_slice(b"+00");
     return Ok(());
   }
+  if let Datum::Array(arr) = datum
+    && format == FormatCode::Text
+    && matches!(sql_type, SqlType::TimestampTzArray | SqlType::CidrArray)
+  {
+    write_typed_array_text(arr, sql_type.array_element(), out)?;
+    return Ok(());
+  }
   match (sql_type, format, datum) {
     (SqlType::Bit | SqlType::VarBit, FormatCode::Binary, Datum::Text(bits)) => {
       write_bit_binary(out, bits)
@@ -269,6 +276,62 @@ pub fn encode_datum_typed(
     (SqlType::Inet, FormatCode::Text, Datum::Inet(net)) => write_inet(out, &net),
     _ => encode_datum(datum, format, out),
   }
+}
+
+/// Renders a one-dimensional array whose elements need the typed scalar codec.
+///
+/// `timestamptz[]` and `cidr[]` cannot use the shared array text writer: the
+/// former appends a UTC offset and the latter truncates host bits, and both
+/// rules live in [`encode_datum_typed`].
+fn write_typed_array_text(
+  arr: SqlArrayRef<'_>,
+  elem_type: Option<SqlType>,
+  out: &mut Vec<u8>,
+) -> Result<()> {
+  let Some(elem_type) = elem_type else {
+    return encode_datum(Datum::Array(arr), FormatCode::Text, out);
+  };
+  out.push(b'{');
+  let mut scratch = Vec::new();
+  for index in 0..arr.len() {
+    if index != 0 {
+      out.push(b',');
+    }
+    let Some(value) = arr.get_owned(index) else {
+      out.extend_from_slice(b"NULL");
+      continue;
+    };
+    if matches!(value, OwnedDatum::Null) {
+      out.extend_from_slice(b"NULL");
+      continue;
+    }
+    scratch.clear();
+    encode_datum_typed(elem_type, value.as_datum(), FormatCode::Text, &mut scratch)?;
+    write_quoted_array_elem(&scratch, out);
+  }
+  out.push(b'}');
+  Ok(())
+}
+
+/// Quotes one array element with PostgreSQL's array-literal rules.
+fn write_quoted_array_elem(elem: &[u8], out: &mut Vec<u8>) {
+  let needs_quote = elem.is_empty()
+    || elem.eq_ignore_ascii_case(b"NULL")
+    || elem
+      .iter()
+      .any(|byte| matches!(byte, b'{' | b'}' | b',' | b'"' | b'\\') || byte.is_ascii_whitespace());
+  if !needs_quote {
+    out.extend_from_slice(elem);
+    return;
+  }
+  out.push(b'"');
+  for &byte in elem {
+    if matches!(byte, b'"' | b'\\') {
+      out.push(b'\\');
+    }
+    out.push(byte);
+  }
+  out.push(b'"');
 }
 
 /// Writes PostgreSQL's binary `bit`/`varbit` form: a bit count followed by
@@ -311,7 +374,23 @@ pub fn datum_matches(sql_type: SqlType, actual: SqlType) -> bool {
     | SqlType::Bit
     | SqlType::VarBit
     | SqlType::Json
-    | SqlType::Unknown => actual == SqlType::Text,
+    | SqlType::Unknown
+    // Geometric, network-address, monetary and catalog types travel through
+    // the engine as their PostgreSQL text representation.
+    | SqlType::Point
+    | SqlType::Lseg
+    | SqlType::Path
+    | SqlType::Box
+    | SqlType::Polygon
+    | SqlType::Line
+    | SqlType::Circle
+    | SqlType::MacAddr
+    | SqlType::MacAddr8
+    | SqlType::Money
+    | SqlType::Xml
+    | SqlType::AclItem
+    | SqlType::Int2Vector
+    | SqlType::OidVector => actual == SqlType::Text,
     SqlType::TimestampTz => actual == SqlType::Timestamp,
     SqlType::Cidr => actual == SqlType::Inet,
     SqlType::Oid => actual == SqlType::Oid || actual == SqlType::Uint4,

@@ -68,7 +68,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         self.ensure_relation(commit_ts, *phys_table_id, scope, &relation)?;
         self.queue_msg(
           commit_ts,
-          &pgoutput::truncate(&[relation.meta.pg_oid], *cascade, *restart_identity),
+          pgoutput::truncate(&[relation.meta.pg_oid], *cascade, *restart_identity),
         )?;
       }
     }
@@ -192,10 +192,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     self.relation_sent.insert(key);
     let announce_li = self.type_cache.announce_table(&relation.meta);
     for message in announce_li {
-      self.queue_msg(commit_ts, &message)?;
+      self.queue_msg(commit_ts, message)?;
     }
     let message = pgoutput::relation(&relation.meta, &relation.schema);
-    self.queue_msg(commit_ts, &message)
+    self.queue_msg(commit_ts, message)
   }
 
   /// Whether `pg_oid` belongs to the publication set.

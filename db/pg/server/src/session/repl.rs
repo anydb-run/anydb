@@ -100,8 +100,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// subscriber receives `CopyBothResponse` and small `CopyData` frames without
   /// waiting for the 64 KiB batch threshold.
   ///
-  /// The inbound path uses the same managed receive style as the command loop;
-  /// mixing the pooled and managed read styles would leave the readiness cache
+  /// The inbound path uses the same receive path as the command loop; mixing
+  /// read styles would leave the readiness cache
   /// and the driver window out of step. A frame that is already partially
   /// buffered is drained before the outbound stream is polled again, so a
   /// cancelled read can only have been parked in the readiness wait, never in
@@ -225,12 +225,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Reads one complete frontend frame of the replication stream.
   pub(super) async fn read_inbound(&mut self) -> Result<Option<u8>> {
-    encode::read_payload_into(&mut self.conn, self.managed_read, &mut self.read_buf).await
+    encode::read_payload_into(&mut self.conn, &mut self.read_buf).await
   }
 
   /// Completes reading one inbound replication frame after readiness was observed.
   pub(super) async fn read_inbound_ready(&mut self) -> Result<Option<u8>> {
-    encode::read_payload_ready_into(&mut self.conn, self.managed_read, &mut self.read_buf).await
+    encode::read_payload_ready_into(&mut self.conn, &mut self.read_buf).await
   }
 
   /// Ends the copy session with `CopyDone` and the `COPY 0` tag.

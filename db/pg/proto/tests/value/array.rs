@@ -341,6 +341,68 @@ fn empty_array_is_written_with_zero_dimensions() {
 }
 
 #[test]
+fn timestamptz_array_text_keeps_each_offset() {
+  use anydb_base::SqlArray;
+  let value_li = [
+    OwnedDatum::Timestamp("2020-01-02T03:04:05Z".parse().expect("timestamp")),
+    OwnedDatum::Null,
+  ];
+  let arr = SqlArray::from_owned_slice(SqlType::TimestampTz, &value_li).expect("array");
+  let mut out = Vec::new();
+  encode_datum_typed(
+    SqlType::TimestampTzArray,
+    Datum::Array(arr.as_ref()),
+    FormatCode::Text,
+    &mut out,
+  )
+  .expect("encode");
+  let text = String::from_utf8(out).expect("utf8");
+  assert!(
+    text.starts_with("{\"2020-01-02 03:04:05+00\",NULL}"),
+    "{text}"
+  );
+}
+
+#[test]
+fn cidr_array_text_truncates_host_bits_per_element() {
+  use anydb_base::SqlArray;
+  let value_li = [OwnedDatum::Inet("192.168.1.5/24".parse().expect("cidr"))];
+  let arr = SqlArray::from_owned_slice(SqlType::Cidr, &value_li).expect("array");
+  let mut out = Vec::new();
+  encode_datum_typed(
+    SqlType::CidrArray,
+    Datum::Array(arr.as_ref()),
+    FormatCode::Text,
+    &mut out,
+  )
+  .expect("encode");
+  assert_eq!(String::from_utf8(out).expect("utf8"), "{192.168.1.0/24}");
+}
+
+#[test]
+fn text_shaped_scalar_matches_the_engine_text_datum() {
+  use anydb_pg_proto::datum_matches;
+  for ty in [
+    SqlType::Point,
+    SqlType::Lseg,
+    SqlType::Path,
+    SqlType::Box,
+    SqlType::Polygon,
+    SqlType::Line,
+    SqlType::Circle,
+    SqlType::MacAddr,
+    SqlType::MacAddr8,
+    SqlType::Money,
+    SqlType::Xml,
+    SqlType::AclItem,
+    SqlType::Int2Vector,
+    SqlType::OidVector,
+  ] {
+    assert!(datum_matches(ty, SqlType::Text), "{ty:?}");
+  }
+}
+
+#[test]
 fn typed_array_encoding_checks_element_type() {
   use anydb_base::SqlArray;
   let text_arr = SqlArray::from_text_slice(&["a", "b"]).unwrap();

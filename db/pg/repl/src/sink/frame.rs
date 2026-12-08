@@ -5,6 +5,7 @@ use anydb_pg_proto::{PgOutputMsg, ReplMsg};
 use crate::{
   error::{Error, Result},
   lsn::LsnTsoCodec,
+  pgoutput::with_stream_xid,
   sink::{PgReplSink, ReplBackend, now_ms},
 };
 
@@ -13,8 +14,13 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   ///
   /// The `'w'` header and the message body are written into one buffer, so the
   /// payload is never copied between a scratch vector and the frame.
-  pub(super) fn queue_msg(&mut self, commit_ts: u64, message: &PgOutputMsg<'_>) -> Result<()> {
-    let mut body = Vec::with_capacity(34);
+  pub(super) fn queue_msg(&mut self, commit_ts: u64, message: PgOutputMsg<'_>) -> Result<()> {
+    let message = with_stream_xid(message, self.active_xid);
+    let mut body = self
+      .recycle_li
+      .pop()
+      .unwrap_or_else(|| Vec::with_capacity(34));
+    body.clear();
     body.push(b'w');
     body.extend_from_slice(&LsnTsoCodec::commit_lsn(commit_ts).to_be_bytes());
     body.extend_from_slice(&LsnTsoCodec::end_lsn(commit_ts).to_be_bytes());

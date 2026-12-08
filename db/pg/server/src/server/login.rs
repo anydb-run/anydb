@@ -1,11 +1,77 @@
 //! Login negotiation and idle-connection rehydration.
 
+use anydb_base::EngineKind;
+use anydb_engine_spi::EngineLoginReq;
 use anydb_pg_net::StreamCfg;
+use anydb_pg_proto::ProtocolVersion;
 use hio::net::current_net_core;
 use ihash::HashSet;
 
 use super::*;
 use crate::guc;
+
+/// Owned startup facts that outlive the packet borrow.
+struct LoginFacts {
+  proto_ver: u32,
+  negotiate_ver: Option<ProtocolVersion>,
+  unrecognized_opt_li: Vec<String>,
+  param_li: Vec<(String, String)>,
+  opt_guc_li: Vec<(String, String)>,
+  session_replication_role: Option<String>,
+  user: String,
+  database: String,
+  tenant_hint: Option<String>,
+  replication: bool,
+  application_name: Option<String>,
+}
+
+impl LoginFacts {
+  fn from_req(req: &StartupReq<'_>, user: &str) -> Self {
+    Self {
+      proto_ver: req.proto_ver,
+      negotiate_ver: req.negotiate_version(),
+      unrecognized_opt_li: req
+        .unrecognized_option_li
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect(),
+      param_li: req
+        .param
+        .iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect(),
+      opt_guc_li: req
+        .opt
+        .guc_li
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect(),
+      session_replication_role: req.opt.session_replication_role.map(str::to_owned),
+      user: user.to_owned(),
+      database: req.database().to_owned(),
+      tenant_hint: req.tenant_hint().map(str::to_owned),
+      replication: req.replication(),
+      application_name: req.param.get("application_name").map(str::to_owned),
+    }
+  }
+
+  fn login_req<'a>(
+    &'a self,
+    default_tenant: Option<&'a str>,
+    sni_host: Option<&'a str>,
+    is_tls: bool,
+  ) -> EngineLoginReq<'a> {
+    EngineLoginReq {
+      engine: EngineKind::Pg,
+      role_name: &self.user,
+      database_name: &self.database,
+      tenant_hint: self.tenant_hint.as_deref(),
+      sni_host,
+      is_tls,
+      default_tenant,
+    }
+  }
+}
 
 impl<S, R, A, H> Server<S, R, A, H>
 where
@@ -27,7 +93,11 @@ where
   {
     let deadline = Instant::now() + self.cfg.startup_timeout;
     let is_tls = conn.stream.io().is_tls();
-    let (code, body) = {
+    // Parse while the startup packet still borrows the read buffer, then copy
+    // only the handful of owned facts the rest of login needs. Releasing the
+    // borrow lets the connection answer a rejection without cloning the whole
+    // packet body first.
+    let facts = {
       let rem = deadline.saturating_duration_since(Instant::now());
       let packet = match timeout(rem, race_cancel(abort, conn.read_startup())).await {
         Ok(Startup::Done(res)) => res?,
@@ -37,22 +107,32 @@ where
           return Ok(None);
         }
       };
-      (packet.code, packet.body.to_vec())
-    };
-    let req = match StartupReq::parse(code, &body, is_tls, sni_host) {
-      Ok(req) => req,
-      Err(err) => {
-        let diag = err.diag();
-        reject(&mut conn, &diag).await?;
-        return Ok(None);
+      match StartupReq::parse(packet.code, packet.body) {
+        Ok(req) => match req.user() {
+          Ok(user) => LoginFacts::from_req(&req, user),
+          Err(err) => {
+            reject(&mut conn, &err.diag()).await?;
+            return Ok(None);
+          }
+        },
+        Err(err) => {
+          let diag = err.diag();
+          reject(&mut conn, &diag).await?;
+          return Ok(None);
+        }
       }
     };
-    if let Some(version) = req.negotiate_version() {
+    if let Some(version) = facts.negotiate_ver {
+      let unrecognized_option_li: Vec<&str> = facts
+        .unrecognized_opt_li
+        .iter()
+        .map(String::as_str)
+        .collect();
       encode::send_be(
         &mut conn,
         &BeMessage::NegotiateProtocolVersion {
           version,
-          unrecognized_option_li: Cow::Borrowed(req.unrecognized_option_li.as_slice()),
+          unrecognized_option_li: Cow::Borrowed(unrecognized_option_li.as_slice()),
         },
       )?;
       conn.flush().await?;
@@ -67,16 +147,8 @@ where
       return Ok(None);
     }
 
-    let user = match req.user() {
-      Ok(user) => user,
-      Err(err) => {
-        reject(&mut conn, &err.diag()).await?;
-        return Ok(None);
-      }
-    };
-
     let default_tenant = self.cfg.default_tenant.as_deref();
-    let login_req = req.login_req(default_tenant);
+    let login_req = facts.login_req(default_tenant, sni_host, is_tls);
     let rem = deadline.saturating_duration_since(Instant::now());
     let startup_budget = TimeoutBudget::new(Some(deadline), None, None);
     let lookup = match timeout(
@@ -113,7 +185,7 @@ where
       .valid_until_us
       .is_some_and(|valid_until| valid_until <= u64::try_from(now_us()).unwrap_or(0));
     let Some(verifier) = lookup.scram_verifier().filter(|_| !expired) else {
-      reject(&mut conn, &auth::auth_failure(user)).await?;
+      reject(&mut conn, &auth::auth_failure(facts.user.as_str())).await?;
       return Ok(None);
     };
     // Authentication finishes before the admission slot is taken, so an
@@ -127,7 +199,7 @@ where
     {
       Ok(Startup::Done(Ok(()))) => {}
       Ok(Startup::Done(Err(_))) => {
-        reject(&mut conn, &auth::auth_failure(user)).await?;
+        reject(&mut conn, &auth::auth_failure(facts.user.as_str())).await?;
         return Ok(None);
       }
       Ok(Startup::Cancelled) => return Ok(None),
@@ -159,7 +231,9 @@ where
       return Ok(None);
     }
 
-    let session_auth = lookup.identity.clone();
+    // One reference-counted identity travels from login to dehydration, so a
+    // parked connection never rebuilds or deep-clones its facts.
+    let session_auth = Rc::new(lookup.identity.clone());
     let session_bypass_rls = lookup.bypass_rls;
     let guard_map = Rc::clone(&self.guard_map);
     let idle_cancel = Rc::clone(&self.idle_cancel);
@@ -173,7 +247,7 @@ where
       },
     );
     let conn_epoch = cancel::random_u64();
-    let (secret, token) = register_active(&self.registry, pid, conn_epoch, req.proto_ver);
+    let (secret, token) = register_active(&self.registry, pid, conn_epoch, facts.proto_ver);
 
     let rem = deadline.saturating_duration_since(Instant::now());
     let mut session = match timeout(
@@ -211,7 +285,7 @@ where
     let forwarded = timeout(
       rem,
       race_cancel(abort, async {
-        for (name, value) in req.param.iter() {
+        for (name, value) in &facts.param_li {
           // PostgreSQL accepts a built-in GUC or a dotted custom GUC directly
           // in the startup packet; everything else is ignored.
           if STARTUP_GUC_LI
@@ -222,10 +296,10 @@ where
             session.set_guc(name, value).await?;
           }
         }
-        if let Some(role) = req.opt.session_replication_role {
+        if let Some(role) = facts.session_replication_role.as_deref() {
           session.set_guc("session_replication_role", role).await?;
         }
-        for (name, value) in &req.opt.guc_li {
+        for (name, value) in &facts.opt_guc_li {
           session.set_guc(name, value).await?;
         }
         Ok::<(), Box<PgDiag>>(())
@@ -254,7 +328,7 @@ where
     }
 
     // A replication connection is a privileged login, not just a GUC.
-    if req.replication() && !session_auth.can_replicate && !session_auth.is_superuser {
+    if facts.replication && !session_auth.can_replicate && !session_auth.is_superuser {
       self.registry.remove(pid);
       self.release_guard(guard).await;
       reject(
@@ -264,7 +338,7 @@ where
       .await?;
       return Ok(None);
     }
-    let repl = if req.replication() {
+    let repl = if facts.replication {
       let rem = deadline.saturating_duration_since(Instant::now());
       match timeout(
         rem,
@@ -309,7 +383,7 @@ where
           &mut conn,
           &session_auth,
           &session,
-          req.param.get("application_name"),
+          facts.application_name.as_deref(),
           pid,
           secret.as_bytes(),
         ),
@@ -346,10 +420,10 @@ where
       repl,
       pid,
       conn_epoch,
-      proto_ver: req.proto_ver,
+      proto_ver: facts.proto_ver,
       cancel: ActiveCancel { secret, token },
       registry: self.registry.clone(),
-      replication: req.replication(),
+      replication: facts.replication,
       deep_idle: self.cfg.deep_idle,
       idle_park: can_park,
       idle_park_delay: self.cfg.idle_park_delay,
@@ -358,7 +432,6 @@ where
       guc: GucState::new(),
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
-      managed_read: !can_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
       driver_abort: AbortSource::new().token(),
     }))
@@ -374,6 +447,7 @@ where
     resumed: NetResumedConn<PgIdleSession>,
     abort: AbortToken,
     open: &Mutex<O>,
+    stream: StreamCfg,
   ) -> Result<SessionSeed<S, R>>
   where
     O: SessionOpenSpi<Session = S, Repl = R>,
@@ -408,7 +482,7 @@ where
       IdleState {
         io,
         tls,
-        cfg: StreamCfg::default(),
+        cfg: stream,
         pool: current_net_core().shared_pool(),
       },
       &rx_prefix,
@@ -472,7 +546,7 @@ where
     let token = cancel::reregister(&self.registry, pid, conn_epoch, proto_ver, secret);
     Ok(SessionSeed {
       conn,
-      auth: (*session_auth).clone(),
+      auth: session_auth,
       bypass_rls,
       session: exec,
       repl,
@@ -490,7 +564,6 @@ where
       guc: server_guc,
       prep,
       pending_parse,
-      managed_read: !self.cfg.idle_park,
       idle_cancel: Rc::clone(&self.idle_cancel),
       driver_abort: AbortSource::new().token(),
     })
