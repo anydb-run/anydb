@@ -17,7 +17,7 @@
 
 use anydb_base::{IndexId, ScopeId};
 use anydb_fts_core::TsConfig;
-use anydb_index::Handle;
+use anydb_index::{Error as AnydbIndexError, Handle};
 
 use crate::error::{Error, Result};
 
@@ -130,7 +130,7 @@ impl GinKeySpace {
   pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
     let prefix = prefix.into();
     if prefix.is_empty() {
-      return Err(anydb_index::Error::InvalidSpec("logical prefix must be non-empty").into());
+      return Err(AnydbIndexError::InvalidSpec("logical prefix must be non-empty").into());
     }
     Ok(Self { cfg, prefix })
   }

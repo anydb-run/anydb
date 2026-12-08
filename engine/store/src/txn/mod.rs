@@ -9,6 +9,7 @@
 //! Every savepoint depth keeps an undo log of the keys it touched, so a
 //! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
 
+use jiff::Timestamp;
 mod lock_savepoint;
 mod read;
 mod ssi;
@@ -689,7 +690,7 @@ impl SqlTxn {
 
 /// Current wall-clock time in epoch milliseconds.
 fn now_ms() -> u64 {
-  u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0)
+  u64::try_from(Timestamp::now().as_millisecond()).unwrap_or(0)
 }
 
 /// Maps a failed commit onto `40001` unless a deadline fired first.

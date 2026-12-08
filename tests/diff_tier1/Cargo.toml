@@ -19,7 +19,7 @@ anydb_catalog.workspace = true
 anydb_tenant.workspace = true
 anydb_exec.workspace = true
 anydb_parser.workspace = true
-anydb_pg_err.workspace = true
+anydb_pg_err = { workspace = true, features = ["errmsg-lookup"] }
 anydb_pg_proto.workspace = true
 anydb_engine_spi.workspace = true
 anydb_net.workspace = true
