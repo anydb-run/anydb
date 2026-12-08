@@ -80,6 +80,19 @@ impl AutoIdStore for GatedStore {
     self.inner.remove(key, budget).await
   }
 
+  async fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<()> {
+    self
+      .inner
+      .remove_table(tenant_id, db_id, table_id, budget)
+      .await
+  }
+
   async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
     self.inner.remove_tenant(tenant_id, budget).await
   }

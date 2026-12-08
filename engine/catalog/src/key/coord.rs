@@ -141,6 +141,38 @@ pub fn autoid_key(tenant_id: u64, db_id: u64, seq_id: u64) -> Vec<u8> {
   out
 }
 
+/// Number of low sequence bits that carry a column identifier.
+const AUTOID_COL_SHIFT: u32 = 32;
+/// Largest logical table id that fits beside a 32-bit column id.
+const AUTOID_MAX_TABLE_ID: u64 = (1_u64 << 31) - 1;
+
+/// First `SYS_AUTOID` key of one logical table's column sequences.
+pub fn autoid_table_prefix(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+  autoid_key(tenant_id, db_id, table_id << AUTOID_COL_SHIFT)
+}
+
+/// Exclusive end of one logical table's column sequences.
+///
+/// The last logical table falls back to the end of the database, and the last
+/// database to the end of the tenant, so the range never spills into the
+/// system domain (whose flag is the high sequence bit).
+pub fn autoid_table_end(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+  if let Some(next) = table_id.checked_add(1)
+    && next <= AUTOID_MAX_TABLE_ID
+  {
+    return autoid_key(tenant_id, db_id, next << AUTOID_COL_SHIFT);
+  }
+  match db_id.checked_add(1) {
+    Some(next) => {
+      let mut out = table_prefix_with(SYS_AUTOID, ID_LEN * 2);
+      push_u64(&mut out, tenant_id);
+      push_u64(&mut out, next);
+      out
+    }
+    None => autoid_tenant_end(tenant_id),
+  }
+}
+
 /// Splits one `SYS_AUTOID` row key into `(tenant, database, sequence)`.
 pub fn parse_autoid_key(key: &[u8]) -> Option<(u64, u64, u64)> {
   let tail = strip_table_prefix(key, SYS_AUTOID)?;

@@ -14,8 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = ["all"]
+default = ["all", "mock"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
+# Deterministic in-process TiKV/PD simulator. The daemon disables defaults, so
+# release builds of `anydb_srv` never compile the mock cluster.
+mock = ["anydb_kv/mock", "anydb_store/mock", "anydb_mariadb_server?/mock"]
 # The shared SQL stack, FTS and partition engines are only reachable through
 # the PostgreSQL protocol modules today, so they stay behind `pg` until the
 # MariaDB and Oracle executors land.
@@ -40,6 +43,7 @@ pg = [
   "dep:anydb_plugin",
   "dep:anydb_plugin_spi",
   "dep:anydb_expr",
+  "anydb_expr?/pg",
   "dep:anydb_fts_core",
   "dep:anydb_index",
   "dep:anydb_kv_proto",
@@ -58,7 +62,7 @@ mariadb = [
   "dep:anydb_mariadb_sysview",
   "dep:anydb_mariadb_psm",
   "dep:anydb_mariadb_repl",
-  "dep:anydb_mariadb_server",
+  "dep:anydb_mariadb_server"
 ]
 oracle = [
   "dep:anydb_oracle_err",
@@ -104,12 +108,7 @@ hstore = ["anydb_plugin?/hstore"]
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
-hio = { workspace = true, default-features = false, optional = true, features = [
-  "chan",
-  "fs",
-  "sync",
-  "mesh"
-] }
+hio = { workspace = true, default-features = false, optional = true, features = ["chan", "fs", "sync", "mesh"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
 hipstr = { version = "0.8.2", optional = true }
@@ -131,14 +130,14 @@ anydb_fts_core = { workspace = true, optional = true }
 anydb_gen = { workspace = true, optional = true }
 anydb_grpc.workspace = true
 anydb_index = { workspace = true, optional = true }
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_kv.workspace = true
 anydb_kv_proto = { workspace = true, optional = true }
 anydb_mariadb_err = { workspace = true, optional = true }
 anydb_mariadb_parser = { workspace = true, optional = true }
 anydb_mariadb_proto = { workspace = true, optional = true }
 anydb_mariadb_psm = { workspace = true, optional = true }
 anydb_mariadb_repl = { workspace = true, optional = true }
-anydb_mariadb_server = { workspace = true, optional = true }
+anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
 anydb_mariadb_sysview = { workspace = true, optional = true }
 anydb_valkey_json = { workspace = true, optional = true }
 anydb_valkey_lua = { workspace = true, optional = true }

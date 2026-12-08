@@ -12,7 +12,8 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{
-  autoid_key, autoid_tenant_end, autoid_tenant_prefix, commit_mutation_li_at, is_cas_conflict,
+  autoid_key, autoid_table_end, autoid_table_prefix, autoid_tenant_end, autoid_tenant_prefix,
+  commit_mutation_li_at, is_cas_conflict,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -99,6 +100,15 @@ pub trait AutoIdStore {
 
   /// Drops one sequence watermark.
   fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> impl Future<Output = Result<()>> + '_;
+
+  /// Drops every column watermark of one logical table.
+  fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> + '_;
 
   /// Drops every sequence watermark of one tenant.
   fn remove_tenant(
@@ -218,6 +228,22 @@ impl AutoIdStore for MemAutoIdStore {
 
   async fn remove(&self, key: AutoIdKey, _budget: TimeoutBudget) -> Result<()> {
     self.state.borrow_mut().water.remove(&key);
+    Ok(())
+  }
+
+  async fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    _budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.state.borrow_mut().water.retain(|key, _| {
+      !(key.tenant_id == tenant_id
+        && key.db_id == db_id
+        && key.is_column()
+        && key.column_table_id() == table_id)
+    });
     Ok(())
   }
 
@@ -509,6 +535,22 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     Err(AutoIdErr::Conflict {
       attempt: MAX_CAS_ROUND,
     })
+  }
+
+  async fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .purge_range(
+        autoid_table_prefix(tenant_id, db_id, table_id),
+        autoid_table_end(tenant_id, db_id, table_id),
+        budget,
+      )
+      .await
   }
 
   async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {

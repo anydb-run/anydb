@@ -16,6 +16,8 @@ workspace = true
 [features]
 default = ["all"]
 all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
+# Opt-in deterministic simulator. It stays off the daemon default tree.
+mock = ["anydb/mock"]
 pg = [
   "anydb/pg",
   "dep:anydb_catalog",
@@ -64,13 +66,7 @@ required-features = ["pg"]
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
-hio = { workspace = true, features = [
-  "net",
-  "signal",
-  "sync",
-  "chan",
-  "ext"
-] }
+hio = { workspace = true, features = ["net", "signal", "sync", "chan", "ext"] }
 hio_req.workspace = true
 clap_args = "0.1.9"
 log = "0.4.35"
@@ -78,7 +74,7 @@ anydb = { workspace = true, default-features = false }
 anydb_base.workspace = true
 anydb_catalog = { workspace = true, optional = true }
 anydb_engine_spi = { workspace = true, optional = true }
-anydb_mariadb_server = { workspace = true, optional = true }
+anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
 anydb_net.workspace = true
 anydb_valkey_server = { workspace = true, optional = true }
 anydb_usage.workspace = true

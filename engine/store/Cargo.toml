@@ -13,6 +13,11 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["mock"]
+# In-memory TiKV simulator used by tests and the embedded mock engine.
+mock = ["anydb_kv/mock"]
+
 [dependencies]
 crc32fast = "1.5.6"
 hipstr = "0.8.2"
@@ -25,7 +30,7 @@ uuid = "1.29.3"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_index.workspace = true
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
 

@@ -1,7 +1,5 @@
 //! Imports and constants shared by every DDL submodule.
 
-#[cfg(feature = "pg_abi")]
-pub(super) use std::mem;
 pub(super) use std::{
   cell::RefCell,
   rc::Rc,
@@ -74,8 +72,6 @@ pub(super) use hio_sync::AbortSource;
 pub(super) use hipstr::LocalHipStr;
 pub(super) use ihash::{HashSet, hash64};
 
-#[cfg(feature = "pg_abi")]
-pub(super) use crate::plugin_txn::apply_db_undo_op;
 pub(super) use crate::{
   catalog_store,
   engine::{

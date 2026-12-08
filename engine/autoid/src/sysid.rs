@@ -271,6 +271,20 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self.cache.remove_budget(key, budget).await
   }
 
+  /// Drops every column watermark of one logical table.
+  pub async fn remove_table(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .cache
+      .remove_table_budget(tenant_id, db_id, table_id, budget)
+      .await
+  }
+
   /// Drops every watermark of one `(tenant, database)` pair.
   pub async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
     self.cache.remove_db_budget(tenant_id, db_id, budget).await

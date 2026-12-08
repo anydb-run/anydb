@@ -20,13 +20,16 @@ impl PgPlugin for HelloPlugin {
     PluginManifest::simple("hello_ext", "1.0", "Custom Rust plugin example")
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
-      "hello_ext",
-      vec![SqlType::Text],
-      SqlType::Text,
-      greet,
-    )]
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    Box::leak(
+      vec![PluginFuncDef::scalar_fn(
+        "hello_ext",
+        vec![SqlType::Text],
+        SqlType::Text,
+        greet,
+      )]
+      .into_boxed_slice(),
+    )
   }
 }
 
@@ -48,21 +51,24 @@ impl PgPlugin for TickPlugin {
     PluginManifest::simple("tick_ext", "1.0", "Custom per-core state plugin example")
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
+  fn func_li(&self) -> &'static [PluginFuncDef] {
     let next = Rc::clone(&self.next);
-    vec![
-      PluginFuncDef::scalar(
-        "tick_ext",
-        Vec::new(),
-        SqlType::Int8,
-        Rc::new(move |_args, _ctx| {
-          let value = next.get() + 1;
-          next.set(value);
-          Ok(OwnedDatum::Int8(value))
-        }),
-      )
-      .with_volatility(PluginVolatility::Volatile),
-    ]
+    Box::leak(
+      vec![
+        PluginFuncDef::scalar(
+          "tick_ext",
+          Vec::new(),
+          SqlType::Int8,
+          Rc::new(move |_args, _ctx| {
+            let value = next.get() + 1;
+            next.set(value);
+            Ok(OwnedDatum::Int8(value))
+          }),
+        )
+        .with_volatility(PluginVolatility::Volatile),
+      ]
+      .into_boxed_slice(),
+    )
   }
 }
 

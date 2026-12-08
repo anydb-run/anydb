@@ -527,6 +527,7 @@ impl SqlTxn {
   }
 
   /// Whether the mock server no longer holds an outer pessimistic lock.
+  #[cfg(feature = "mock")]
   fn server_outer_lock_lost(&self) -> bool {
     let KvBackend::Mock(client) = &self.backend else {
       return false;
@@ -538,6 +539,12 @@ impl SqlTxn {
           .cluster()
           .holds_lock(&self.keyspace.pack_key(key.as_slice()), start_ts)
     })
+  }
+
+  /// A real backend reports lock loss through the transaction state instead.
+  #[cfg(not(feature = "mock"))]
+  const fn server_outer_lock_lost(&self) -> bool {
+    false
   }
 
   /// Aborts when a force-lock observed a commit newer than the attempt start.

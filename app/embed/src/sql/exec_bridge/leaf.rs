@@ -1,6 +1,6 @@
 //! Leaf operator construction for scans, views and table functions.
 
-use anydb_exec::Result as ExecResult;
+use anydb_exec::{Error as ExecError, Result as ExecResult};
 
 use super::{LeafOuter, prelude::*, *};
 
@@ -48,7 +48,7 @@ pub(super) fn make_leaf_fn(
     pushdown,
     scan_dag,
   } = leaf_plan;
-  let dag_backend = ctx.engine.kv_backend();
+  let dag_backend = ctx.engine.try_kv_backend().ok();
   let copr_client = ctx.engine.copr_client.clone();
   // A mock-backed engine truncates the pushed pipeline before its `Selection`,
   // so a scan-filter predicate must be reapplied locally above the DAG.
@@ -350,7 +350,9 @@ pub(super) fn make_leaf_fn(
           let read_mode = dag_read_mode(pushdown_clone.read);
           let busy_ms = u32::try_from(pushdown_clone.read.busy_threshold_ms).unwrap_or(u32::MAX);
           let mut dag = TiKvDagExec::new(
-            dag_backend.clone(),
+            dag_backend.clone().ok_or(ExecError::Unsupported(
+              "no TiKV client is attached to this engine",
+            ))?,
             compiled.plan.clone(),
             dag_range_li[0].0.clone(),
             dag_range_li[0].1.clone(),

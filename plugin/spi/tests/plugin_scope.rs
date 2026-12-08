@@ -46,23 +46,29 @@ impl PgPlugin for ScopePlugin {
     self.manifest.clone()
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
-      self.fn_name.as_str(),
-      vec![SqlType::Int4],
-      SqlType::Int4,
-      identity,
-    )]
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    Box::leak(
+      vec![PluginFuncDef::scalar_fn(
+        self.fn_name.as_str(),
+        vec![SqlType::Int4],
+        SqlType::Int4,
+        identity,
+      )]
+      .into_boxed_slice(),
+    )
   }
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    vec![PluginTypeDef {
-      name: format!("{}_type", self.manifest.name),
-      base_ty: SqlType::Int4,
-      case_insensitive: false,
-      input_func: None,
-      output_func: None,
-    }]
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    Box::leak(
+      vec![PluginTypeDef {
+        name: format!("{}_type", self.manifest.name),
+        base_ty: SqlType::Int4,
+        case_insensitive: false,
+        input_func: None,
+        output_func: None,
+      }]
+      .into_boxed_slice(),
+    )
   }
 
   fn on_install(&self, _host: &mut dyn PluginHost) -> PluginResult<()> {

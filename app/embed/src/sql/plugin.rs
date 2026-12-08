@@ -1,6 +1,7 @@
 //! Plugin transaction scope, savepoints and undo.
 
 use super::*;
+use crate::plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem};
 
 impl EmbedSqlSession {
   /// Database scope owned by this authenticated session.
@@ -26,45 +27,16 @@ impl EmbedSqlSession {
     self.sync_plugin_scope();
   }
 
-  /// Applies every plugin undo operation after `delta_mark`/`db_mark`.
-  pub(super) async fn rollback_plugin_to(
-    &mut self,
-    delta_mark: usize,
-    db_mark: usize,
-    budget: TimeoutBudget,
-  ) {
+  /// Applies every plugin undo operation after `mark`.
+  pub(super) async fn rollback_plugin_to(&mut self, mark: usize, budget: TimeoutBudget) {
     let Some(state_rc) = self.plugin_txn.as_ref().map(Rc::clone) else {
       return;
     };
-    let mut undone_li: Vec<DbUndoOp> = Vec::new();
-    {
+    let (scope, undo_li) = {
       let mut state = state_rc.borrow_mut();
-      let scope = state.delta.scope();
-      let registry_op_li = state.delta.rollback_to(delta_mark);
-      self
-        .engine
-        .plugin_reg
-        .borrow_mut()
-        .apply_undo_li_in(scope, registry_op_li);
-      while state.db_undo_li.len() > db_mark {
-        if let Some(op) = state.db_undo_li.pop() {
-          undone_li.push(op);
-        }
-      }
-    }
-    for op in &undone_li {
-      apply_db_undo_op(&self.engine.plugin_host, op);
-    }
-    self.reconcile_plugin_catalog(&undone_li, budget).await;
-  }
-
-  /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
-  pub(super) async fn reconcile_plugin_catalog(
-    &self,
-    undone_li: &[DbUndoOp],
-    budget: TimeoutBudget,
-  ) {
-    reconcile_plugin_undo(&self.engine, undone_li, budget).await;
+      (state.scope(), state.rollback_to(mark))
+    };
+    revert_plugin_undo(&self.engine, scope, undo_li, budget).await;
   }
 
   /// Reverts the whole plugin transaction without awaiting catalog cleanup.
@@ -73,22 +45,15 @@ impl EmbedSqlSession {
       return;
     };
     let mut state = state_rc.borrow_mut();
-    let scope = state.delta.scope();
-    let registry_op_li = state.delta.take_all();
-    self
-      .engine
-      .plugin_reg
-      .borrow_mut()
-      .apply_undo_li_in(scope, registry_op_li);
-    while let Some(op) = state.db_undo_li.pop() {
-      apply_db_undo_op(&self.engine.plugin_host, &op);
-    }
+    let scope = state.scope();
+    let undo_li = state.take_all();
+    revert_plugin_undo_mem(&self.engine, scope, undo_li);
   }
 
   /// Ends the plugin transaction, rolling it back when requested.
   pub(super) async fn finish_plugin_txn(&mut self, commit: bool, budget: TimeoutBudget) {
     if !commit {
-      self.rollback_plugin_to(0, 0, budget).await;
+      self.rollback_plugin_to(0, budget).await;
     }
     self.plugin_txn = None;
     self.plugin_savepoint_li.clear();
@@ -102,6 +67,7 @@ pub(crate) async fn reconcile_plugin_undo(
 ) {
   for op in undone_li {
     match op {
+      DbUndoOp::Registry(_) => {}
       DbUndoOp::Ext {
         scope,
         name: _,

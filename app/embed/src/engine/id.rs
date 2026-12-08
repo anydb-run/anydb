@@ -4,6 +4,8 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
+use anydb_ddl::Error as DdlError;
+
 use super::*;
 
 impl EngineCtx {
@@ -27,7 +29,9 @@ impl EngineCtx {
       return Ok(executor);
     }
     let executor = Rc::new(DdlExecutor::new(
-      self.kv_backend(),
+      self
+        .try_kv_backend()
+        .map_err(|_| DdlError::Unsupported("no TiKV client is attached to this engine"))?,
       DEFAULT_DDL_SHARD_CNT,
       self.catalog_epoch.get(),
     )?);
@@ -286,7 +290,10 @@ impl EngineCtx {
             index_id: IndexId::new(snapshot.index_id),
             scope_id: snapshot.scope_id,
           };
-          KvHnswIndex::new(self.kv_backend(), spec, snapshot.metric, 4096).ok()
+          self
+            .try_kv_backend()
+            .ok()
+            .and_then(|backend| KvHnswIndex::new(backend, spec, snapshot.metric, 4096).ok())
         },
       );
     }

@@ -12,6 +12,8 @@ mod decode;
 mod stream;
 
 use anydb_base::SqlType;
+pub mod field_tp;
+
 use anydb_kv_proto::{
   coprocessor,
   tipb::{self, FieldType},
@@ -56,44 +58,10 @@ pub const FLAG_DIVIDED_BY_ZERO_AS_WARNING: u64 = 1 << 8;
 pub const DEFAULT_DAG_FLAG: u64 =
   FLAG_IN_SELECT_STMT | FLAG_TRUNCATE_AS_WARNING | FLAG_DIVIDED_BY_ZERO_AS_WARNING;
 
-/// MySQL `FieldTypeTp::LongLong`.
-const TP_LONG_LONG: i32 = 8;
-
-/// MySQL `FieldTypeTp::Double`.
-const TP_DOUBLE: i32 = 5;
-
-/// MySQL `FieldTypeTp::Float`.
-const TP_FLOAT: i32 = 4;
-
-/// MySQL `FieldTypeTp::NewDecimal`.
-const TP_NEW_DECIMAL: i32 = 246;
-
-/// MySQL `FieldTypeTp::VarString`.
-const TP_VAR_STRING: i32 = 253;
-
-/// MySQL `FieldTypeTp::Blob`.
-pub(crate) const TP_BLOB: i32 = 252;
-
-/// MySQL `FieldTypeTp::TiDbVectorFloat32`.
-const TP_VECTOR_FLOAT32: i32 = 225;
-
-/// MySQL `FieldTypeTp::JSON` (TiDB binary JSON).
-const TP_JSON: i32 = 245;
-
-/// MySQL `FieldTypeTp::Timestamp`.
-const TP_TIMESTAMP: i32 = 7;
-
-/// MySQL `FieldTypeTp::Date`.
-const TP_DATE: i32 = 10;
-
-/// MySQL `FieldTypeTp::Duration` (also used for `Time`).
-const TP_DURATION: i32 = 11;
-
-/// MySQL `FieldTypeTp::DateTime`.
-const TP_DATETIME: i32 = 12;
-
-/// MySQL `UNSIGNED_FLAG`.
-const UNSIGNED_FLAG: u32 = 1 << 5;
+pub(crate) use field_tp::{
+  TP_BLOB, TP_DATE, TP_DATETIME, TP_DOUBLE, TP_DURATION, TP_FLOAT, TP_JSON, TP_LONG_LONG,
+  TP_NEW_DECIMAL, TP_TIMESTAMP, TP_VAR_STRING, TP_VECTOR_FLOAT32, UNSIGNED_FLAG,
+};
 
 /// TiPB `UNSPECIFIED_LENGTH`: an unbounded field length or decimal scale.
 const UNSPECIFIED_LEN: i32 = -1;

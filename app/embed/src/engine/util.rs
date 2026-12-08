@@ -49,6 +49,7 @@ pub(crate) fn seed_oid(name: &str) -> u32 {
 }
 
 /// Creates one mock client over `cluster`.
+#[cfg(feature = "mock")]
 #[inline]
 pub(crate) fn mock_backend(cluster: &MockCluster, keyspace: &KeyspaceCodec) -> KvBackend {
   KvBackend::Mock(MockTiKvClient::new(cluster.clone(), keyspace.clone()))
@@ -67,6 +68,7 @@ pub(crate) fn unique_node_id() -> u32 {
 }
 
 /// Resolves the configured keyspace against the mock cluster.
+#[cfg(feature = "mock")]
 pub(crate) fn resolve_mock_keyspace(
   cluster: &MockCluster,
   cfg: &AnyDbConfig,

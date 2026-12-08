@@ -47,10 +47,12 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
           .map_or(SqlType::Unknown, |id| plan.expr_ty(*id).sql_type);
         return host.eval_typeof(&value, fallback_ty);
       }
-      let func_def = host
-        .plugin_reg
-        .as_ref()
-        .and_then(|reg| reg.borrow().resolve_func(fname, eval_arg_li.len()).cloned());
+      let func_def = host.plugin_reg.as_ref().and_then(|reg| {
+        let reg = reg.borrow();
+        PluginCatalogView::new(&reg)
+          .resolve_func(fname, eval_arg_li.len())
+          .cloned()
+      });
       if let Some(func_def) = func_def {
         let mut call_ctx = ExecPluginCallCtx { host };
         return func_def

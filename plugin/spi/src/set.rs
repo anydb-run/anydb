@@ -18,28 +18,28 @@ pub trait PgPlugin {
   fn manifest(&self) -> PluginManifest;
 
   /// SQL scalar / SRF functions registered when installed.
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    Vec::new()
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    &[]
   }
 
   /// SQL operators registered when installed.
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    Vec::new()
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    &[]
   }
 
   /// Custom SQL types registered when installed.
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    Vec::new()
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    &[]
   }
 
   /// Extension GUC settings registered when installed.
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    Vec::new()
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    &[]
   }
 
   /// Custom index access methods registered when installed.
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    Vec::new()
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    &[]
   }
 
   /// Whether core boot should automatically install this plugin without `CREATE EXTENSION`.

@@ -181,6 +181,7 @@ impl SqlTxn {
       return Ok(false);
     }
     match &self.backend {
+      #[cfg(feature = "mock")]
       KvBackend::Mock(client) => Ok(key_li.iter().any(|key| {
         client
           .cluster()

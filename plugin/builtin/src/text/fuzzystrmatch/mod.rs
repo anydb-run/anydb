@@ -28,8 +28,9 @@ impl PgPlugin for FuzzyStrMatchPlugin {
     }
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn(
         "levenshtein",
         vec![SqlType::Text, SqlType::Text],
@@ -109,6 +110,8 @@ impl PgPlugin for FuzzyStrMatchPlugin {
         SqlType::TextArray,
         daitch::fn_daitch_mokotoff,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }

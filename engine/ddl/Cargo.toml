@@ -23,6 +23,7 @@ anydb_base.workspace = true
 anydb_autoid.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
+anydb_fts.workspace = true
 anydb_index.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
@@ -31,4 +32,10 @@ anydb_tuple.workspace = true
 log = "0.4.35"
 
 [dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }
+anydb_fts_core.workspace = true
+
 hio = { workspace = true, features = ["mock"] }

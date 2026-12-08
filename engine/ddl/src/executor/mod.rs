@@ -24,6 +24,7 @@ mod backfill;
 mod family;
 mod flashback;
 mod gin;
+mod gin_host;
 mod hnsw;
 mod index;
 mod index_build;
@@ -32,6 +33,7 @@ mod table;
 mod types;
 
 pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
+pub use gin_host::ShardedGinHost;
 pub use types::*;
 
 /// DDL executor bound to one TiKV backend and one shard configuration.

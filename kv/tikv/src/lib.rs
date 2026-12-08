@@ -39,7 +39,7 @@ pub use cdc::{
 pub use cfg::connect_transport;
 pub use copr::{
   AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan,
-  ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, decode_select, field_type,
+  ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, decode_select, field_tp, field_type,
   field_type_of_column, wider_sql_type,
 };
 pub use error::{KvError, KvResult, LockedKey};

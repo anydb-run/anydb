@@ -78,7 +78,7 @@ async fn probe_engine() -> Result<Rc<EngineCtx>, VerifyError> {
   let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)
     .map_err(|err| message(err.to_string()))?;
   let mut role = engine
-    .tenant_store()
+    .tenant_store()?
     .get_role(
       tenant.tenant_id,
       EngineKind::Pg,

@@ -2,11 +2,18 @@
 
 mod common;
 
+use std::rc::Rc;
+
+use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState};
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, Error as DdlError};
+use anydb_ddl::{
+  DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, Error as DdlError, IndexBuildReq, ShardedGinHost,
+};
+use anydb_fts::{GinConfig, ShardedGin, TiKvGinStore};
+use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv::MockCluster;
+use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_store::TableStore;
 use common::{TestResult, abort_token, backend, begin, row_a, row_n, seed_parent, table_meta};
 use hio::MockRuntime;
@@ -255,6 +262,81 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
       pair_li.is_empty(),
       "a rejected GIN build must not write B-tree keys"
     );
+    Ok(())
+  })
+}
+
+#[test]
+fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 35, 35840, None);
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let mut writer = begin(&cluster).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row_a())?;
+    store.insert(&mut writer, &Handle::Int(2), &row_n(2, "beta"))?;
+    writer.commit().await?;
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let index_id = IndexId::new(35);
+    let index = IndexMeta::new(
+      index_id,
+      "idx_gin_host",
+      FIRST_USER_OID + 65,
+      vec![ColId::new(2)],
+    )
+    .with_kind(IndexKind::Gin { raw: Vec::new() });
+    let alloc = BoundedAutoIdCache::new(
+      TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(
+        cluster.clone(),
+        cluster.codec("anydb")?,
+      ))),
+      AutoIdCfg::default(),
+    )
+    .map_err(|err| err.to_string())?;
+    let gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id, meta.scope_id))
+      .map_err(|err| err.to_string())?;
+    let mut txn = begin(&cluster).await?;
+    let mut host = ShardedGinHost::new(
+      gin,
+      &mut txn,
+      &alloc,
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      ColId::new(2),
+    );
+    let report = executor
+      .create_index_with_gin(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        IndexBuildReq {
+          call: call(&abort),
+          gin: &mut host,
+        },
+      )
+      .await?;
+    assert_eq!(report.backfilled_n, 2);
+    txn.commit().await?;
+
+    let query_gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id, meta.scope_id))
+      .map_err(|err| err.to_string())?;
+    let mut reader = begin(&cluster).await?;
+    let mut gin_store = TiKvGinStore::new(&mut reader);
+    let found = query_gin
+      .search_handle_li(
+        &mut gin_store,
+        &TsQuery::lexeme("alpha"),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    reader.rollback().await?;
+    assert!(found.contains(&Handle::Int(1)));
     Ok(())
   })
 }

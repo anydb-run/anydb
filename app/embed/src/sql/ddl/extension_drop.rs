@@ -94,12 +94,16 @@ pub(super) async fn drop_extension_scope(
     .collect();
   match plugin_txn {
     Some(state_rc) => {
-      let mut state = state_rc.borrow_mut();
+      let mut delta = PluginDelta::new(scope);
       engine
         .plugin_reg
         .borrow_mut()
-        .drop_extension_recorded(name, true, cascade, None, &mut state.delta)
+        .drop_extension_recorded(name, true, cascade, None, &mut delta)
         .map_err(|err| *err)?;
+      let mut state = state_rc.borrow_mut();
+      for op in delta.into_op_li() {
+        state.push_registry(op);
+      }
     }
     None => {
       engine
@@ -123,7 +127,7 @@ pub(super) async fn drop_extension_scope(
       .map_err(store_diag)?;
     }
     if let Some(state_rc) = plugin_txn {
-      state_rc.borrow_mut().db_undo_li.push(DbUndoOp::Ext {
+      state_rc.borrow_mut().push_db(DbUndoOp::Ext {
         scope,
         name: key.clone(),
         prev,

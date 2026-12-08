@@ -25,7 +25,9 @@ use anydb_cdc::{
   CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
 };
 use anydb_engine_spi::ChangeOp;
-use anydb_kv::{GrpcCdcSource, KvClient, MockCluster, ReadMode, ScanReq};
+#[cfg(feature = "mock")]
+use anydb_kv::MockCluster;
+use anydb_kv::{GrpcCdcSource, KvClient, ReadMode, ScanReq};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
@@ -519,7 +521,7 @@ impl EmbedNotifyListener {
         .await
         .map_err(|_| AnydbCdcError::Aborted)?,
     );
-    self.cdc = Some(EmbedClusterCdc::open(&self.engine, start));
+    self.cdc = Some(EmbedClusterCdc::open(&self.engine, start)?);
     Ok(())
   }
 }
@@ -636,6 +638,7 @@ impl ClusterHookSpi for EmbedClusterHook {
 /// Ordered CDC pipeline of the embedded cluster listeners.
 enum EmbedClusterCdc {
   /// In-memory mock CDC stream.
+  #[cfg(feature = "mock")]
   Mock(Box<CdcPipeline<MockCluster>>),
   /// Real gRPC TiCDC stream.
   Grpc(Box<CdcPipeline<GrpcCdcSource>>),
@@ -643,7 +646,7 @@ enum EmbedClusterCdc {
 
 impl EmbedClusterCdc {
   /// Opens one ordered feed at `start`.
-  fn open(engine: &EngineCtx, start: Tso) -> Self {
+  fn open(engine: &EngineCtx, start: Tso) -> CdcResult<Self> {
     let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
     cfg.old_value = false;
     cfg.filter_loop = false;
@@ -654,19 +657,27 @@ impl EmbedClusterCdc {
       table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
     );
     if let Some(client) = &engine.real_client {
-      Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg)))
+      Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg))))
     } else {
-      Self::Mock(Box::new(CdcPipeline::new(
-        engine.cluster.clone(),
-        engine.keyspace.clone(),
-        cfg,
-      )))
+      #[cfg(feature = "mock")]
+      {
+        Ok(Self::Mock(Box::new(CdcPipeline::new(
+          engine.cluster.clone(),
+          engine.keyspace.clone(),
+          cfg,
+        ))))
+      }
+      #[cfg(not(feature = "mock"))]
+      {
+        Err(AnydbCdcError::Aborted)
+      }
     }
   }
 
   /// Polls the next ordered batch.
   async fn poll(&mut self) -> CdcResult<CdcChangeBatch> {
     match self {
+      #[cfg(feature = "mock")]
       Self::Mock(pipeline) => pipeline.poll().await,
       Self::Grpc(pipeline) => pipeline.poll().await,
     }

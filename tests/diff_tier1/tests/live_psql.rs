@@ -90,6 +90,7 @@ async fn start_server(tls: TlsMode) -> Result<(u16, Shutdown, AnyDbInstance), Te
     .ok_or("default tenant missing")?;
   let mut role = engine
     .tenant_store()
+    .map_err(|err| err.to_string())?
     .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
     .await?
     .ok_or("default role missing")?;

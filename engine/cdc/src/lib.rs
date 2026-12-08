@@ -40,7 +40,7 @@ pub use heap::{HeapEntry, ResolvedHeap};
 pub use pipeline::{
   CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
 };
-pub use safepoint::{SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
+pub use safepoint::{SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, service_id_wide};
 pub use watch::{
   ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchId, WatchKind,
   WatchPayload, WatchReport, WatchRouter, WatchScope, WatchSourceEvent, WatchSplit, WatchWorker,

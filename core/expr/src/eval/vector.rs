@@ -3,11 +3,14 @@
 use anydb_base::Datum;
 use anydb_tuple::VectorFloat32Ref;
 
-use super::{EvalCtx, func_call::arg, op::as_text, type_name};
+use super::{EvalCtx, type_name};
+#[cfg(feature = "mariadb")]
+use super::{func_call::arg, op::as_text};
+#[cfg(feature = "mariadb")]
+use crate::mariadb::vector as maria_vector;
 use crate::{
   error::{Error, Result},
   func::FuncId,
-  mariadb::vector as maria_vector,
 };
 
 /// Dispatches one vector built-in.
@@ -16,6 +19,7 @@ pub(crate) fn call<'a>(
   arg_li: &[Datum<'a>],
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
+  let _ = ctx;
   match id {
     FuncId::VecL1Distance => {
       let left = vector(arg_li, 0, id)?;
@@ -55,10 +59,12 @@ pub(crate) fn call<'a>(
       let dim = i32::try_from(dim).map_err(|_| Error::NumericOutOfRange("vector dimension"))?;
       Ok(Datum::Int4(dim))
     }
+    #[cfg(feature = "mariadb")]
     FuncId::VecFromText => {
       let raw = as_text(arg(arg_li, 0, id)?)?;
       maria_vector::from_text(raw, ctx)
     }
+    #[cfg(feature = "mariadb")]
     FuncId::VecToText => {
       let datum = arg(arg_li, 0, id)?;
       vector(arg_li, 0, id)?;

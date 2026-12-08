@@ -25,5 +25,5 @@ itoa = "1.0.19"
 zmij = "1.0.23"
 
 [dev-dependencies]
-anydb_expr.workspace = true
+anydb_expr = { workspace = true, features = ["pg", "mariadb", "oracle"] }
 sonic-rs = "0.5.12"

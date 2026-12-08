@@ -58,18 +58,22 @@ impl PgPlugin for HstorePlugin {
     }
   }
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    vec![PluginTypeDef {
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    thread_local! {
+      static LI: &'static [PluginTypeDef] = Box::leak(vec![PluginTypeDef {
       name: String::from("hstore"),
       base_ty: SqlType::Text,
       case_insensitive: false,
       input_func: Some(String::from("hstore_in")),
       output_func: Some(String::from("hstore_out")),
-    }]
+    }].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn(
         "hstore_in",
         vec![SqlType::Text],
@@ -209,11 +213,14 @@ impl PgPlugin for HstorePlugin {
         SqlType::AnyArray,
         fn_hstore_to_matrix,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    vec![
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    thread_local! {
+      static LI: &'static [PluginOpDef] = Box::leak(vec![
       bin_op("->", SqlType::Text, SqlType::Text, "fetchval"),
       bin_op("->", SqlType::AnyArray, SqlType::Text, "slice_array"),
       bin_op("?", SqlType::Text, SqlType::Bool, "exist"),
@@ -224,11 +231,14 @@ impl PgPlugin for HstorePlugin {
       bin_op("||", SqlType::Text, SqlType::Text, "hs_concat"),
       prefix_op("%%", SqlType::Text, SqlType::AnyArray, "hstore_to_array"),
       prefix_op("%#", SqlType::Text, SqlType::AnyArray, "hstore_to_matrix"),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    vec![
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    thread_local! {
+      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
       PluginIndexAmDef {
         name: String::from("gin"),
         opclass_li: vec![String::from("gin_hstore_ops")],
@@ -237,7 +247,9 @@ impl PgPlugin for HstorePlugin {
         name: String::from("gist"),
         opclass_li: vec![String::from("gist_hstore_ops")],
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

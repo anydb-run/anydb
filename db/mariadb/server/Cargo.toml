@@ -13,14 +13,19 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["mock"]
+# Deterministic in-memory storage engine used by the listener until a real one lands.
+mock = ["anydb_kv/mock", "anydb_store/mock"]
+
 [dependencies]
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true
-anydb_expr.workspace = true
-anydb_kv = { workspace = true, features = ["mock"] }
+anydb_expr = { workspace = true, features = ["mariadb"] }
+anydb_kv.workspace = true
 anydb_mariadb_err.workspace = true
 anydb_mariadb_proto.workspace = true
 anydb_mariadb_parser.workspace = true

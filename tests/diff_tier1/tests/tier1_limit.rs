@@ -167,6 +167,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     };
     let tenant_policy = engine
       .tenant_store()
+      .map_err(|err| err.to_string())?
       .get_tenant(tenant_id, TimeoutBudget::empty())
       .await?
       .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
@@ -182,7 +183,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       .err()
       .ok_or("a wider database ceiling was accepted")?;
     assert_eq!(err.sqlstate(), "42501");
-    let tenant_store = engine.tenant_store();
+    let tenant_store = engine.tenant_store().map_err(|err| err.to_string())?;
     let mut role_meta = tenant_store
       .get_role(tenant_id, EngineKind::Pg, role_id, TimeoutBudget::empty())
       .await?

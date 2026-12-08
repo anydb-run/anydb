@@ -398,13 +398,11 @@ impl EmbedSqlSession {
       .guc_savepoint_li
       .push((name.to_owned(), self.local_guc_undo_li.len()));
     self.ensure_plugin_txn();
-    let (delta_mark, db_mark) = self
+    let mark = self
       .plugin_txn
       .as_ref()
-      .map_or((0, 0), |state| state.borrow().mark());
-    self
-      .plugin_savepoint_li
-      .push((name.to_owned(), delta_mark, db_mark));
+      .map_or(0, |state| state.borrow().mark());
+    self.plugin_savepoint_li.push((name.to_owned(), mark));
     self
       .routine_savepoint_li
       .push((name.to_owned(), self.pending_routine_li.len()));
@@ -485,10 +483,8 @@ impl EmbedSqlSession {
       .iter()
       .rposition(|(saved, ..)| saved == name);
     if let Some(pos) = mark {
-      let (_, delta_mark, db_mark) = self.plugin_savepoint_li[pos];
-      self
-        .rollback_plugin_to(delta_mark, db_mark, TimeoutBudget::empty())
-        .await;
+      let (_, mark) = self.plugin_savepoint_li[pos];
+      self.rollback_plugin_to(mark, TimeoutBudget::empty()).await;
       // PostgreSQL discards every savepoint established after the target, so
       // stale child marks must not survive a nested `ROLLBACK TO`.
       self.plugin_savepoint_li.truncate(pos + 1);
@@ -658,6 +654,7 @@ impl EmbedSqlSession {
       Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
         .await
         .map_err(store_diag),
+      #[cfg(feature = "mock")]
       None => SqlTxn::begin_mock(
         self.engine.cluster.clone(),
         self.engine.keyspace.clone(),
@@ -665,6 +662,10 @@ impl EmbedSqlSession {
       )
       .await
       .map_err(store_diag),
+      #[cfg(not(feature = "mock"))]
+      None => Err(store_diag(Error::Config(String::from(
+        "no TiKV client is attached to this engine",
+      )))),
     }
   }
 }

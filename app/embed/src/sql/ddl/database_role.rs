@@ -76,6 +76,7 @@ pub(super) async fn exec_alter_database(
   apply_timeout_set(sql, &mut db_meta.timeout_ceiling);
   let tenant_policy = engine
     .tenant_store()
+    .map_err(store_diag)?
     .get_tenant(auth.tenant_id, budget)
     .await
     .map_err(store_diag)?
@@ -124,6 +125,7 @@ pub(super) async fn exec_alter_role(
   }
   let Ok(Some(mut role)) = engine
     .tenant_store()
+    .map_err(store_diag)?
     .get_role_by_name(auth.tenant_id, EngineKind::Pg, name, budget)
     .await
   else {
@@ -323,6 +325,7 @@ pub(super) async fn exec_drop_role(
     };
     let Some(role) = engine
       .tenant_store()
+      .map_err(store_diag)?
       .get_role_by_name(auth.tenant_id, EngineKind::Pg, &name, budget)
       .await
       .map_err(store_diag)?
@@ -363,6 +366,7 @@ pub(super) async fn exec_create_role(
   if !auth.is_superuser {
     let creator = engine
       .tenant_store()
+      .map_err(store_diag)?
       .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
       .await
       .map_err(store_diag)?;

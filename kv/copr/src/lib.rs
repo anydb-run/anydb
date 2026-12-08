@@ -11,39 +11,18 @@ use core::cell::RefCell;
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp};
-use anydb_kv::{KvError, KvResult, field_type, wider_sql_type};
+use anydb_kv::{
+  KvError, KvResult,
+  field_tp::{
+    TP_BLOB, TP_DATE, TP_DATETIME, TP_DOUBLE, TP_DURATION, TP_FLOAT, TP_JSON, TP_LONG_LONG,
+    TP_NEW_DECIMAL, TP_TIMESTAMP, TP_VAR_STRING, TP_VECTOR_FLOAT32, UNSIGNED_FLAG,
+  },
+  field_type, wider_sql_type,
+};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
 use anydb_tuple::{encode_i64, encode_value_f64};
 pub use expr_ir::compile_expr_ir;
 use expr_ir::{binary_sig, func_expr, func_ret_kind};
-
-/// MySQL `FieldTypeTp::LongLong`.
-const TP_LONG_LONG: i32 = 8;
-/// MySQL `FieldTypeTp::Double`.
-const TP_DOUBLE: i32 = 5;
-/// MySQL `FieldTypeTp::Float`.
-const TP_FLOAT: i32 = 4;
-/// MySQL `FieldTypeTp::NewDecimal`.
-const TP_NEW_DECIMAL: i32 = 246;
-/// MySQL `FieldTypeTp::VarString`.
-const TP_VAR_STRING: i32 = 253;
-/// MySQL `FieldTypeTp::VectorFloat32`.
-const TP_VECTOR_FLOAT32: i32 = 225;
-/// MySQL `FieldTypeTp::Blob`.
-const TP_BLOB: i32 = 252;
-
-/// MySQL `FieldTypeTp::Json`.
-const TP_JSON: i32 = 245;
-/// MySQL `FieldTypeTp::Timestamp`.
-const TP_TIMESTAMP: i32 = 7;
-/// MySQL `FieldTypeTp::Date`.
-const TP_DATE: i32 = 10;
-/// MySQL `FieldTypeTp::Duration`.
-const TP_DURATION: i32 = 11;
-/// MySQL `FieldTypeTp::DateTime`.
-const TP_DATETIME: i32 = 12;
-/// MySQL `UNSIGNED_FLAG`.
-const UNSIGNED_FLAG: u32 = 1 << 5;
 
 type KindMemo = RefCell<Vec<Option<SqlType>>>;
 

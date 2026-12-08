@@ -54,7 +54,7 @@ impl GroupAtom {
       CoprValue::Int(value) => Self::Int(*value),
       CoprValue::Uint(value) => Self::Uint(*value),
       CoprValue::Float(value) => Self::Float(value.to_bits()),
-      CoprValue::Text(value) => Self::Text(value.clone()),
+      CoprValue::Text(value) => Self::Text(value.to_string()),
       CoprValue::Bytea(value) => Self::Bytea(value.clone()),
       CoprValue::Vector(value) => Self::Vector(value.iter().map(|elem| elem.to_bits()).collect()),
       CoprValue::Decimal(value) => Self::Decimal(decimal_key(value)),

@@ -32,16 +32,20 @@ pub(super) async fn install_builtin_scope(
   } = plugin;
   let scope = PluginScope::new(auth.tenant_id, auth.db_id);
   let mut local_delta = PluginDelta::new(scope);
-  let mark = plugin_txn.map(|state| state.borrow().delta.savepoint());
+  let mark = plugin_txn.map(|state| state.borrow().mark());
   {
     let mut registry = engine.plugin_reg.borrow_mut();
     if !registry.is_installed_in(scope, name) {
       match plugin_txn {
         Some(state_rc) => {
-          let mut state = state_rc.borrow_mut();
+          let mut delta = PluginDelta::new(scope);
           registry
-            .install_builtin_recorded(name, opt, None, &mut state.delta)
+            .install_builtin_recorded(name, opt, None, &mut delta)
             .map_err(|err| *err)?;
+          let mut state = state_rc.borrow_mut();
+          for op in delta.into_op_li() {
+            state.push_registry(op);
+          }
         }
         None => {
           registry
@@ -56,8 +60,15 @@ pub(super) async fn install_builtin_scope(
     match plugin_txn {
       Some(state_rc) => {
         let mut state = state_rc.borrow_mut();
-        let undo_li = state.delta.rollback_to(mark.unwrap_or(0));
-        registry.apply_undo_li_in(scope, undo_li);
+        let undo_li = state.rollback_to(mark.unwrap_or(0));
+        let registry_op_li = undo_li
+          .into_iter()
+          .filter_map(|op| match op {
+            DbUndoOp::Registry(op) => Some(op),
+            _ => None,
+          })
+          .collect();
+        registry.apply_undo_li_in(scope, registry_op_li);
       }
       None => {
         let undo_li = local_delta.take_all();
@@ -86,8 +97,7 @@ pub(super) fn record_extension_snapshot(
   if let Some(snapshot) = snapshot {
     state_rc
       .borrow_mut()
-      .delta
-      .push(PluginUndoOp::RestoreInstalled(Box::new(snapshot)));
+      .push_registry(PluginUndoOp::RestoreInstalled(Box::new(snapshot)));
   }
 }
 
@@ -109,8 +119,7 @@ pub(super) fn record_installed_scope(
   if let Some(state_rc) = plugin_txn {
     state_rc
       .borrow_mut()
-      .delta
-      .push(PluginUndoOp::RemoveInstalled(key));
+      .push_registry(PluginUndoOp::RemoveInstalled(key));
   }
   Ok(())
 }
@@ -129,7 +138,7 @@ pub(super) fn record_c_func_meta_scope(
     let prev = engine
       .plugin_host
       .c_func_meta_of(auth.tenant_id, auth.db_id, name);
-    state_rc.borrow_mut().db_undo_li.push(DbUndoOp::CFuncMeta {
+    state_rc.borrow_mut().push_db(DbUndoOp::CFuncMeta {
       scope,
       name: name.to_ascii_lowercase(),
       prev,
@@ -172,7 +181,7 @@ pub(super) async fn persist_extension_record(
         .ext_record_of(auth.tenant_id, auth.db_id, &ext.name)
         .map(|record| (prev_schema, prev_object, record))
     });
-    state_rc.borrow_mut().db_undo_li.push(DbUndoOp::Ext {
+    state_rc.borrow_mut().push_db(DbUndoOp::Ext {
       scope: PluginScope::new(auth.tenant_id, auth.db_id),
       name: normalize_ext_name(&ext.name),
       prev,

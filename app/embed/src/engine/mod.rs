@@ -36,10 +36,14 @@ use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
 use anydb_expr::{CastContext, can_cast};
 use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
 use anydb_index::{KvHnsw, KvHnswIndex};
+#[cfg(feature = "mock")]
+use anydb_kv::TsoBatcher;
 use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, MockCluster, MockTiKvClient,
-  PdClient, TiKvClient, TiKvTransport, TsoBatcher, connect_transport, resolve_keyspace,
+  CoprClient, KeyspaceCodec, KvBackend, KvResult, LocalRegionCache, PdClient, TiKvClient,
+  TiKvTransport, connect_transport, resolve_keyspace,
 };
+#[cfg(feature = "mock")]
+use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_pg_server::{is_local_pid, pid_core};
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
@@ -65,9 +69,9 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, hash64};
 pub use invalidation::RuntimeInvalidation;
 pub use util::seed_id;
-pub(crate) use util::{
-  mock_backend, overload_match_score, resolve_mock_keyspace, seed_oid, unique_node_id,
-};
+#[cfg(feature = "mock")]
+pub(crate) use util::{mock_backend, resolve_mock_keyspace};
+pub(crate) use util::{overload_match_score, seed_oid, unique_node_id};
 
 use crate::{
   advisory::AdvisoryCoordinator,
@@ -469,6 +473,7 @@ pub struct EngineCtx {
   /// A real-cluster engine keeps an unused empty mock handle so the embedded
   /// replication backend and mock helpers stay callable; storage itself goes
   /// through [`Self::real_client`].
+  #[cfg(feature = "mock")]
   pub cluster: MockCluster,
   /// Real TiKV client when the engine targets a cluster.
   pub real_client: Option<TiKvClient>,
@@ -630,6 +635,7 @@ fn init_plugin_set() -> (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>) {
 #[derive(Clone)]
 pub enum EmbedTso {
   /// Deterministic mock cluster behind its own micro-batcher.
+  #[cfg(feature = "mock")]
   Mock(TsoBatcher<MockCluster>),
   /// Shared real transport and its single TSO micro-batcher.
   Real(TiKvTransport),
@@ -639,6 +645,7 @@ impl EmbedTso {
   /// Allocates one timestamp from the active source.
   pub async fn tso(&self) -> KvResult<u64> {
     match self {
+      #[cfg(feature = "mock")]
       Self::Mock(batcher) => batcher.tso().await,
       Self::Real(transport) => transport.tso().await,
     }

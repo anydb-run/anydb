@@ -19,6 +19,7 @@ mod host;
 mod registry;
 mod scope;
 mod set;
+mod view;
 
 pub use datum::{arity_err, datum_i32, datum_str};
 pub use def::{
@@ -37,3 +38,4 @@ pub use scope::{
   BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp,
 };
 pub use set::{PgPlugin, PluginFactory, PluginSet};
+pub use view::PluginCatalogView;

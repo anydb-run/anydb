@@ -1,14 +1,20 @@
 //! Transaction-scoped plugin undo log shared by the extension registry and the
 //! per-database embedding state.
 
-use anydb_base::{SchemaId, SqlType};
-use anydb_plugin_spi::{PluginDelta, PluginScope};
+use anydb_base::{SchemaId, SqlType, TimeoutBudget};
+use anydb_plugin_spi::{PluginScope, PluginUndoOp};
 
-use crate::plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension};
+use crate::{
+  engine::EngineCtx,
+  plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
+  sql::reconcile_plugin_undo,
+};
 
 /// One in-memory plugin-view mutation that a transaction rollback must revert.
 #[derive(Debug, Clone)]
 pub(crate) enum DbUndoOp {
+  /// One registry reverse operation queued for this transaction.
+  Registry(PluginUndoOp),
   /// Extension record/locator changed from `prev` to `next`.
   Ext {
     scope: PluginScope,
@@ -34,10 +40,9 @@ pub(crate) enum DbUndoOp {
 /// Transaction-scoped plugin undo log shared by the registry and `EmbedDbState`.
 #[derive(Debug)]
 pub(crate) struct PluginTxnState {
-  /// Registry reverse operations for the active `(tenant, database)`.
-  pub(crate) delta: PluginDelta,
-  /// Per-database view reverse operations.
-  pub(crate) db_undo_li: Vec<DbUndoOp>,
+  scope: PluginScope,
+  /// Single reverse-operation log covering registry and database-view state.
+  pub(crate) undo_li: Vec<DbUndoOp>,
 }
 
 impl PluginTxnState {
@@ -45,21 +50,95 @@ impl PluginTxnState {
   #[must_use]
   pub(crate) fn new(scope: PluginScope) -> Self {
     Self {
-      delta: PluginDelta::new(scope),
-      db_undo_li: Vec::new(),
+      scope,
+      undo_li: Vec::new(),
     }
   }
 
-  /// Current registry/database-view undo marks.
+  /// Scope this log belongs to.
+  #[inline]
+  pub(crate) const fn scope(&self) -> PluginScope {
+    self.scope
+  }
+
+  /// Current undo mark.
   #[must_use]
-  pub(crate) fn mark(&self) -> (usize, usize) {
-    (self.delta.savepoint(), self.db_undo_li.len())
+  pub(crate) fn mark(&self) -> usize {
+    self.undo_li.len()
+  }
+
+  /// Queues one registry reverse operation.
+  #[inline]
+  pub(crate) fn push_registry(&mut self, op: PluginUndoOp) {
+    self.undo_li.push(DbUndoOp::Registry(op));
+  }
+
+  /// Queues one database-view reverse operation.
+  #[inline]
+  pub(crate) fn push_db(&mut self, op: DbUndoOp) {
+    self.undo_li.push(op);
+  }
+
+  /// Drops every operation after `mark` and returns them in reverse order.
+  pub(crate) fn rollback_to(&mut self, mark: usize) -> Vec<DbUndoOp> {
+    let mut op_li = self.undo_li.split_off(mark.min(self.undo_li.len()));
+    op_li.reverse();
+    op_li
+  }
+
+  /// Takes every queued operation in reverse execution order.
+  pub(crate) fn take_all(&mut self) -> Vec<DbUndoOp> {
+    self.rollback_to(0)
+  }
+}
+
+/// Reverts one unified plugin undo list against the registry and the host.
+pub(crate) async fn revert_plugin_undo(
+  engine: &EngineCtx,
+  scope: PluginScope,
+  op_li: Vec<DbUndoOp>,
+  budget: TimeoutBudget,
+) {
+  let mut db_li = Vec::new();
+  for op in &op_li {
+    apply_undo_one(engine, scope, op, &mut db_li);
+  }
+  reconcile_plugin_undo(engine, &db_li, budget).await;
+}
+
+/// Reverts one unified plugin undo list without awaiting catalog cleanup.
+pub(crate) fn revert_plugin_undo_mem(engine: &EngineCtx, scope: PluginScope, op_li: Vec<DbUndoOp>) {
+  let mut db_li = Vec::new();
+  for op in &op_li {
+    apply_undo_one(engine, scope, op, &mut db_li);
+  }
+}
+
+/// Applies one undo operation, collecting database-view entries for reconciliation.
+fn apply_undo_one(
+  engine: &EngineCtx,
+  scope: PluginScope,
+  op: &DbUndoOp,
+  db_li: &mut Vec<DbUndoOp>,
+) {
+  match op {
+    DbUndoOp::Registry(op) => {
+      engine
+        .plugin_reg
+        .borrow_mut()
+        .apply_undo_li_in(scope, vec![op.clone()]);
+    }
+    other => {
+      apply_db_undo_op(&engine.plugin_host, other);
+      db_li.push(other.clone());
+    }
   }
 }
 
 /// Reverts one in-memory `EmbedDbState` mutation recorded by a transaction.
 pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
   match op {
+    DbUndoOp::Registry(_) => {}
     DbUndoOp::Ext {
       scope,
       name,

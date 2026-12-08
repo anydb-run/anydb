@@ -121,7 +121,7 @@ impl<'a> EmbedPartitionHost<'a> {
     phys_table_id: i64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let backend = self.engine.kv_backend();
+    let backend = self.engine.try_kv_backend()?;
     let task_id = self.engine.tso.tso().await?;
     let task = GcTask::new(
       task_id,
@@ -149,7 +149,7 @@ impl<'a> EmbedPartitionHost<'a> {
     req_li: Vec<ScanReq>,
     _budget: TimeoutBudget,
   ) -> Result<Vec<ScanPartOutcome>> {
-    let backend = self.engine.kv_backend();
+    let backend = self.engine.try_kv_backend()?;
     let mut out = Vec::with_capacity(req_li.len());
     for req in req_li {
       let (begin, end) = scan_bound(&req);
@@ -228,7 +228,7 @@ impl<'a> EmbedPartitionHost<'a> {
 
   /// Counts live nodes that have not applied `schema_ver` yet.
   async fn schema_barrier_inner(&self, schema_ver: u64, budget: TimeoutBudget) -> Result<u64> {
-    let backend = self.engine.kv_backend();
+    let backend = self.engine.try_kv_backend()?;
     let begin = node_lease_prefix();
     let end = strinc(&begin).unwrap_or_default();
     let ts = backend.tso().await?;

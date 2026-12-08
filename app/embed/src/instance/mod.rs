@@ -207,9 +207,19 @@ impl AnyDbInstance {
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;
     let (engine, cdc_start_ts) = if cfg.is_mock() {
-      let ctx = EngineCtx::new_mock(&cfg)?;
-      ctx.apply_plugin_set(plugin_set)?;
-      (ctx, Tso::ZERO)
+      #[cfg(feature = "mock")]
+      {
+        let ctx = EngineCtx::new_mock(&cfg)?;
+        ctx.apply_plugin_set(plugin_set)?;
+        (ctx, Tso::ZERO)
+      }
+      #[cfg(not(feature = "mock"))]
+      {
+        let _ = plugin_set;
+        return Err(Error::Config(String::from(
+          "the mock engine is not compiled into this build",
+        )));
+      }
     } else {
       let ctx = EngineCtx::new_real(&cfg).await?;
       ctx.apply_plugin_set(plugin_set)?;
@@ -246,7 +256,7 @@ impl AnyDbInstance {
     let usage_sink = usage_sender.sink();
     engine.set_usage_sink(usage_sink.clone());
     let usage_collector = usage_receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
-    let usage_store = engine.usage_store();
+    let usage_store = engine.usage_store()?;
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
     let cdc = cdc::build_feed(&cfg, &engine, cdc_start_ts);
     // Advisory leases outlive individual statements, so this core renews them
@@ -549,33 +559,39 @@ impl AnyDbInstance {
             &self.engine.keyspace,
             u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
           );
-          let backend = self.engine.kv_backend();
+          let backend = self.engine.try_kv_backend()?;
           let policy = GcAdvance {
             lease_held: true,
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
           let abort = self.usage_abort.token();
-          if let Some(pd) = &self.engine.real_pd {
-            let _ = advance_drain_queue(
-              self.engine.gc_queue(),
-              &gc,
-              pd.as_ref(),
-              &backend,
-              policy,
-              &abort,
-            )
-            .await?;
-          } else {
-            let _ = advance_drain_queue(
-              self.engine.gc_queue(),
-              &gc,
-              &self.engine.cluster,
-              &backend,
-              policy,
-              &abort,
-            )
-            .await?;
+          match &self.engine.real_pd {
+            Some(pd) => {
+              let _ = advance_drain_queue(
+                self.engine.gc_queue(),
+                &gc,
+                pd.as_ref(),
+                &backend,
+                policy,
+                &abort,
+              )
+              .await?;
+            }
+            #[cfg(feature = "mock")]
+            None => {
+              let _ = advance_drain_queue(
+                self.engine.gc_queue(),
+                &gc,
+                &self.engine.cluster,
+                &backend,
+                policy,
+                &abort,
+              )
+              .await?;
+            }
+            #[cfg(not(feature = "mock"))]
+            None => {}
           }
         }
       }

@@ -301,9 +301,16 @@ pub(super) async fn exec_create_index(
         Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
           .await
           .map_err(store_diag)?,
+        #[cfg(feature = "mock")]
         None => SqlTxn::begin_mock(engine.cluster.clone(), engine.keyspace.clone(), cfg)
           .await
           .map_err(store_diag)?,
+        #[cfg(not(feature = "mock"))]
+        None => {
+          return Err(store_diag(Error::Config(String::from(
+            "no TiKV client is attached to this engine",
+          ))));
+        }
       };
       Some(opened)
     } else {
@@ -461,8 +468,13 @@ pub(super) async fn exec_create_index(
         index_id: new_index.index_id,
         scope_id: table_meta.scope_id,
       };
-      let mut hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      let mut hnsw = KvHnswIndex::new(
+        engine.try_kv_backend().map_err(store_diag)?,
+        kv_spec,
+        hnsw_metric,
+        4096,
+      )
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       for (_, target_store, backfill_row_li) in &scanned_target_li {
         for (idx, (raw_key, val_li)) in backfill_row_li.iter().enumerate() {
           if let Some((_, OwnedDatum::Vector(vec))) = val_li.iter().find(|(cid, _)| *cid == col_id)
@@ -572,8 +584,13 @@ pub(super) async fn exec_create_index(
       index_id: new_index.index_id,
       scope_id: table_meta.scope_id,
     };
-    let hnsw = KvHnswIndex::new(engine.kv_backend(), kv_spec, hnsw_metric, 4096)
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    let hnsw = KvHnswIndex::new(
+      engine.try_kv_backend().map_err(store_diag)?,
+      kv_spec,
+      hnsw_metric,
+      4096,
+    )
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     let hnsw_li = hnsw_snapshot_with_new(engine, &table_meta, &new_index, &index_name, hnsw_metric);
     let gin_li = engine
       .tier2

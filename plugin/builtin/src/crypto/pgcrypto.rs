@@ -59,8 +59,9 @@ impl PgPlugin for PgCryptoPlugin {
     }
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn("gen_random_uuid", vec![], SqlType::Uuid, fn_gen_random_uuid)
         .with_volatility(PluginVolatility::Volatile),
       PluginFuncDef::scalar_fn(
@@ -149,7 +150,9 @@ impl PgPlugin for PgCryptoPlugin {
         SqlType::Bytea,
         fn_pgp_sym_decrypt_bytea,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

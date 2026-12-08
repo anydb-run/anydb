@@ -94,7 +94,7 @@ fn dropped_index_and_table_ranges_reach_the_gc_queue() -> TestResult {
 
     run(&mut session, "DROP INDEX t_v").await?;
     let pending = GcQueue::new()
-      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
+      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
       .await?;
     let index_prefix = index_prefix(phys_table_id, index_id, None)?;
     assert!(
@@ -107,7 +107,7 @@ fn dropped_index_and_table_ranges_reach_the_gc_queue() -> TestResult {
 
     run(&mut session, "DROP TABLE t").await?;
     let pending = GcQueue::new()
-      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
+      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
       .await?;
     assert!(
       pending
@@ -139,7 +139,7 @@ fn drop_column_queues_dependent_index_range() -> TestResult {
 
     run(&mut session, "ALTER TABLE t DROP COLUMN v").await?;
     let pending = GcQueue::new()
-      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
+      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
       .await?;
     let index_prefix = index_prefix(phys_table_id, index_id, None)?;
     let task = pending
@@ -184,7 +184,7 @@ fn multi_action_drop_column_queues_dependent_index_range() -> TestResult {
 
     run(&mut session, "ALTER TABLE t DROP COLUMN a, DROP COLUMN b").await?;
     let pending = GcQueue::new()
-      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
+      .pending_li(&engine.try_kv_backend()?, TimeoutBudget::empty())
       .await?;
     for index_id in index_id_li {
       let index_prefix = index_prefix(phys_table_id, index_id, None)?;
@@ -281,7 +281,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       .ok_or("table missing")?
       .meta
       .clone();
-    let backend = engine.kv_backend();
+    let backend = engine.try_kv_backend()?;
     let obj = obj_key(
       tenant.get(),
       db.get(),

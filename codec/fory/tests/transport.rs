@@ -44,6 +44,23 @@ fn compressible_payload_uses_lz4() {
 }
 
 #[test]
+fn pack_adaptive_into_reuses_scratch_without_zero_init() {
+  let raw = vec![7u8; 256 * 1024];
+  let mut out = Vec::new();
+  let mut scratch = Vec::new();
+  Frame::pack_adaptive_into(&raw, &mut out, &mut scratch).unwrap();
+  let cap = scratch.capacity();
+  let len = scratch.len();
+  assert!(len >= raw.len());
+  let packed = out.clone();
+
+  Frame::pack_adaptive_into(&raw, &mut out, &mut scratch).unwrap();
+  assert_eq!(scratch.capacity(), cap);
+  assert_eq!(scratch.len(), len);
+  assert_eq!(out, packed);
+}
+
+#[test]
 fn incompressible_payload_stays_raw() {
   // A xorshift stream is genuinely incompressible, unlike a periodic input.
   let mut state = 0x1234_5678_9abc_def0u64;

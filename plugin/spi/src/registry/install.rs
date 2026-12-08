@@ -1,7 +1,5 @@
 //! Extension installation, recording, reconciliation and drop.
 
-use std::rc::Rc;
-
 use anydb_base::{
   SQLSTATE_DATA_EXCEPTION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
@@ -14,8 +12,7 @@ use super::{
 use crate::{
   def::{PluginIndexAmDef, PluginOpDef, normalize_ext_name},
   host::{PluginHost, Result, plugin_err},
-  scope::{DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp},
-  set::PgPlugin,
+  scope::{BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginScope, PluginUndoOp},
 };
 
 /// SQLSTATE `dependent_objects_still_exist` (`DROP EXTENSION` without `CASCADE`).
@@ -60,7 +57,7 @@ impl PluginRegistry {
   }
 
   /// Installs a compiled-in Rust plugin into `scope`, executing its
-  /// [`PgPlugin::on_install`] hook when `host` is active.
+  /// [`crate::set::PgPlugin::on_install`] hook when `host` is active.
   pub fn install_builtin_in(
     &mut self,
     scope: PluginScope,
@@ -83,7 +80,7 @@ impl PluginRegistry {
     outcome
   }
 
-  /// Installs a compiled-in Rust plugin, executing its [`PgPlugin::on_install`] hook when `host` is active.
+  /// Installs a compiled-in Rust plugin, executing its [`crate::set::PgPlugin::on_install`] hook when `host` is active.
   pub fn install_builtin_with_host(
     &mut self,
     name: &str,
@@ -138,7 +135,7 @@ impl PluginRegistry {
         format!("extension \"{key}\" is not available"),
       )
     })?;
-    let manifest = entry.manifest;
+    let manifest = entry.manifest.clone();
     if let Some(requested_ver) = opt.version
       && requested_ver != manifest.default_version
     {
@@ -184,7 +181,7 @@ impl PluginRegistry {
     // Allocate before mutating the scope so an exhausted OID space leaves no
     // contributed functions, operators, types, GUCs or index AMs behind.
     let oid = self.alloc_oid()?;
-    let contribution = register_contribution_into(self.state_in_mut(scope), &entry.plugin);
+    let contribution = register_contribution_into(self.state_in_mut(scope), &entry);
     if let Some(sql_host) = ctx.host.as_deref_mut()
       && let Err(err) = entry.plugin.on_install(sql_host)
     {
@@ -259,7 +256,7 @@ impl PluginRegistry {
       if !ext.from_native_abi
         && let Some(entry) = self.builtin.get(&key).cloned()
       {
-        register_contribution_into(&mut state, &entry.plugin);
+        register_contribution_into(&mut state, &entry);
       }
       state.insert(ext);
     }
@@ -282,7 +279,7 @@ impl PluginRegistry {
     self.drop_extension_cascade_in(scope, name, if_exists, None, false)
   }
 
-  /// Removes an installed extension, running [`PgPlugin::on_drop`] when `host` is supplied.
+  /// Removes an installed extension, running [`crate::set::PgPlugin::on_drop`] when `host` is supplied.
   pub fn drop_extension_with_host(
     &mut self,
     name: &str,
@@ -552,12 +549,9 @@ impl PluginRegistry {
 }
 
 /// Registers every object contributed by `plugin`, recording exact ownership.
-fn register_contribution_into(
-  state: &mut DbPluginState,
-  plugin: &Rc<dyn PgPlugin>,
-) -> Contribution {
+fn register_contribution_into(state: &mut DbPluginState, entry: &BuiltinEntry) -> Contribution {
   let mut contribution = Contribution::default();
-  for func in plugin.func_li() {
+  for func in entry.func_li {
     let sig = FuncSig {
       name: func.name.clone(),
       arg_ty_li: func.arg_ty_li.clone(),
@@ -566,24 +560,24 @@ fn register_contribution_into(
     if !contribution.func_name_li.contains(&func.name) {
       contribution.func_name_li.push(func.name.clone());
     }
-    register_func_into(state, func);
+    register_func_into(state, func.clone());
     contribution.func_sig_li.push(sig);
   }
-  for op in plugin.op_li() {
+  for op in entry.op_li {
     register_op_into(state, op.clone());
-    contribution.op_def_li.push(op);
+    contribution.op_def_li.push(op.clone());
   }
-  for ty in plugin.type_li() {
+  for ty in entry.type_li {
     contribution.type_name_li.push(ty.name.clone());
-    register_type_into(state, ty);
+    register_type_into(state, ty.clone());
   }
-  for guc in plugin.guc_li() {
+  for guc in entry.guc_li {
     contribution.guc_name_li.push(guc.name.clone());
-    register_guc_into(state, guc);
+    register_guc_into(state, guc.clone());
   }
-  for am in plugin.index_am_li() {
-    merge_index_am_into(state, &am);
-    contribution.index_am_li.push(am);
+  for am in entry.index_am_li {
+    merge_index_am_into(state, am);
+    contribution.index_am_li.push(am.clone());
   }
   contribution
 }

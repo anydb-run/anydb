@@ -154,7 +154,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
     };
     database_meta.timeout_ceiling = wider;
     let tenant_policy = engine
-      .tenant_store()
+      .tenant_store()?
       .get_tenant(tenant.tenant_id, TimeoutBudget::empty())
       .await?
       .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
@@ -173,7 +173,7 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
 
     // The same guard applies to roles.
-    let tenant_store = engine.tenant_store();
+    let tenant_store = engine.tenant_store()?;
     let mut role_meta = tenant_store
       .get_role(
         tenant.tenant_id,
@@ -241,7 +241,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert_ne!(shared_a.role_id, shared_b.role_id);
     assert_eq!(
       engine
-        .tenant_store()
+        .tenant_store()?
         .get_role_by_name(
           tenant_a.tenant_id,
           EngineKind::Pg,
@@ -254,7 +254,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     );
     assert_eq!(
       engine
-        .tenant_store()
+        .tenant_store()?
         .get_role_by_name(
           tenant_b.tenant_id,
           EngineKind::Pg,
@@ -268,7 +268,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     // The role id is tenant scoped, so a foreign id never resolves.
     assert!(
       engine
-        .tenant_store()
+        .tenant_store()?
         .get_role(
           tenant_a.tenant_id,
           EngineKind::Pg,

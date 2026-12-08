@@ -113,7 +113,7 @@ pub(super) fn eval_expression(expr: &tipb::Expr, row: &CoprRow) -> CoprValue {
         return CoprValue::Bytea(expr.val.clone());
       }
     }
-    return CoprValue::Text(String::from_utf8_lossy(&expr.val).into_owned());
+    return CoprValue::Text(String::from_utf8_lossy(&expr.val).into_owned().into());
   }
   if tp == ExprType::Null as i32 {
     return CoprValue::Null;
@@ -161,7 +161,9 @@ fn eval_scalar(sig: tipb::ScalarFuncSig, arg_li: &[CoprValue]) -> CoprValue {
     ScalarFuncSig::Gtint => bool_bin(&left, &right, |ord| ord == Ordering::Greater),
     ScalarFuncSig::Geint => bool_bin(&left, &right, |ord| ord != Ordering::Less),
     ScalarFuncSig::Eqstring => bool_text(&left, &right, |l, r| l == r),
-    ScalarFuncSig::Concat => CoprValue::Text(format!("{}{}", text_of(&left), text_of(&right))),
+    ScalarFuncSig::Concat => {
+      CoprValue::Text(format!("{}{}", text_of(&left), text_of(&right)).into())
+    }
     ScalarFuncSig::VecL2DistanceSig => vector_distance(&left, &right, vector_l2),
     ScalarFuncSig::VecCosineDistanceSig => vector_distance(&left, &right, vector_cosine),
     ScalarFuncSig::VecNegativeInnerProductSig => vector_distance(&left, &right, vector_negative_ip),
@@ -191,7 +193,9 @@ fn bool_bin(left: &CoprValue, right: &CoprValue, pred: impl Fn(Ordering) -> bool
 /// Applies a text comparison.
 fn bool_text(left: &CoprValue, right: &CoprValue, pred: impl Fn(&str, &str) -> bool) -> CoprValue {
   match (left, right) {
-    (CoprValue::Text(left), CoprValue::Text(right)) => CoprValue::Int(i64::from(pred(left, right))),
+    (CoprValue::Text(left), CoprValue::Text(right)) => {
+      CoprValue::Int(i64::from(pred(left.as_str(), right.as_str())))
+    }
     _ => CoprValue::Null,
   }
 }
@@ -199,7 +203,7 @@ fn bool_text(left: &CoprValue, right: &CoprValue, pred: impl Fn(&str, &str) -> b
 /// Renders one value as text.
 fn text_of(value: &CoprValue) -> String {
   match value {
-    CoprValue::Text(text) => text.clone(),
+    CoprValue::Text(text) => text.to_string(),
     CoprValue::Int(value) => value.to_string(),
     CoprValue::Uint(value) => value.to_string(),
     CoprValue::Float(value) => value.to_string(),

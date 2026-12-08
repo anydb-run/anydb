@@ -34,6 +34,10 @@ pub enum Error {
   #[error(transparent)]
   Cdc(#[from] anydb_cdc::Error),
 
+  /// The full-text posting engine failed.
+  #[error(transparent)]
+  Fts(#[from] anydb_fts::Error),
+
   /// Catalog metadata is malformed or missing.
   #[error(transparent)]
   Catalog(#[from] CatalogError),
@@ -182,6 +186,7 @@ impl Error {
       Self::Store(err) => err.sqlstate(),
       Self::Kv(err) => err.sqlstate(),
       Self::Cdc(err) => err.sqlstate(),
+      Self::Fts(_) => SQLSTATE_INTERNAL_ERROR,
       Self::Catalog(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
       Self::Index(err) => err.sqlstate(),

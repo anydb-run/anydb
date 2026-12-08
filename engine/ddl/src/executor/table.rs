@@ -520,8 +520,25 @@ impl<B: KvClient> DdlExecutor<B> {
     if let Some(column) = next.column_li.iter_mut().find(|item| item.col_id == col_id) {
       column.dropped = true;
     }
+    if next.identity_col == Some(col_id) {
+      next.identity_col = None;
+    }
     let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
     state_li.push(SchemaState::Absent);
+    if let Ok(key) = AutoIdKey::column(
+      next.tenant_id.get(),
+      next.db_id.get(),
+      next.table_id.get(),
+      col_id.get(),
+    ) {
+      self.alloc.invalidate(key);
+      if let Err(err) = self.alloc.remove(key, budget).await {
+        warn!(
+          "auto-id watermark of dropped column {} stayed: {err}",
+          col_id.get()
+        );
+      }
+    }
     Ok(super::DropColumnReport {
       meta: next,
       commit_ts,
@@ -560,16 +577,13 @@ impl<B: KvClient> DdlExecutor<B> {
   async fn remove_table_auto_id(&self, meta: &TableMeta, budget: TimeoutBudget) {
     let (tenant_id, db_id, table_id) =
       (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
-    for col in &meta.column_li {
-      if let Ok(key) = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get()) {
-        self.alloc.invalidate(key);
-        if let Err(err) = self.alloc.remove(key, budget).await {
-          warn!(
-            "auto-id watermark of table {table_id} column {} stayed: {err}",
-            col.col_id.get()
-          );
-        }
-      }
+    self.alloc.invalidate_table(tenant_id, db_id, table_id);
+    if let Err(err) = self
+      .alloc
+      .remove_table(tenant_id, db_id, table_id, budget)
+      .await
+    {
+      warn!("auto-id watermarks of table {table_id} stayed: {err}");
     }
   }
 

@@ -21,7 +21,7 @@ hipstr = "0.8.2"
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_expr.workspace = true
+anydb_expr = { workspace = true, features = ["pg", "mariadb", "oracle"] }
 anydb_index.workspace = true
 anydb_plugin_spi.workspace = true
 anydb_sql_ir.workspace = true

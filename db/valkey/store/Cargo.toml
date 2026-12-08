@@ -20,3 +20,9 @@ anydb_kv.workspace = true
 anydb_usage.workspace = true
 ihash.workspace = true
 thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }

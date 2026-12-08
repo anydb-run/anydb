@@ -77,19 +77,20 @@ impl Frame {
   /// the frame magic is always framed to keep the two forms distinguishable.
   pub fn pack_adaptive(raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    Self::pack_adaptive_into(raw, &mut out)?;
+    let mut scratch = Vec::new();
+    Self::pack_adaptive_into(raw, &mut out, &mut scratch)?;
     Ok(out)
   }
 
-  /// Packs adaptively into `out`, reusing its warmed allocation.
+  /// Packs adaptively into `out`, reusing `scratch` for the compression pass.
   ///
-  /// The buffer is cleared first; repeated calls with the same buffer skip the
-  /// allocator and keep the scratch capacity.
-  pub fn pack_adaptive_into(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+  /// The scratch buffer never shrinks, so compressing a second payload of the
+  /// same size neither reallocates nor zeroes its initialization tail again.
+  pub fn pack_adaptive_into(raw: &[u8], out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<()> {
     let raw_len = Self::checked_len(raw)?;
     let ambiguous = Self::is_frame(raw);
     if raw.len() >= COMPRESS_MIN {
-      Self::compress_frame_into(raw, raw_len, out)?;
+      Self::compress_frame_into(raw, raw_len, out, scratch)?;
       let limit = if ambiguous {
         raw.len() + FRAME_HEADER_LEN
       } else {
@@ -110,21 +111,27 @@ impl Frame {
     Ok(())
   }
 
-  /// Compresses directly into one header-prefixed buffer.
+  /// Compresses into `out` through the caller-owned `scratch` buffer.
   ///
-  /// The payload is written after the fixed header without an intermediate
-  /// buffer, then the header is filled in place and the buffer truncated to
-  /// the compressed length.
-  fn compress_frame_into(raw: &[u8], raw_len: u32, out: &mut Vec<u8>) -> Result<()> {
-    out.clear();
-    out.reserve(FRAME_HEADER_LEN + get_maximum_output_size(raw.len()));
-    out.resize(FRAME_HEADER_LEN, 0);
-    let scratch_start = out.len();
-    out.resize(scratch_start + get_maximum_output_size(raw.len()), 0);
-    let written = compress_into(raw, &mut out[scratch_start..])
+  /// `scratch` keeps its initialized length between calls, so only the first
+  /// compression of a given size pays for zero initialization. The payload is
+  /// copied after the fixed header and the header is filled in place.
+  fn compress_frame_into(
+    raw: &[u8],
+    raw_len: u32,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+  ) -> Result<()> {
+    let max = get_maximum_output_size(raw.len());
+    if scratch.len() < max {
+      scratch.resize(max, 0);
+    }
+    let written = compress_into(raw, &mut scratch[..max])
       .map_err(|_| Error::Frame("lz4 compression failed"))?;
-    out.truncate(scratch_start + written);
-    out[..FRAME_HEADER_LEN].copy_from_slice(&Self::header(raw, raw_len, FrameCodec::Lz4));
+    out.clear();
+    out.reserve(FRAME_HEADER_LEN + written);
+    out.extend_from_slice(&Self::header(raw, raw_len, FrameCodec::Lz4));
+    out.extend_from_slice(&scratch[..written]);
     Ok(())
   }
 

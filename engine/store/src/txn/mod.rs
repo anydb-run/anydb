@@ -19,9 +19,10 @@ use std::{mem::take, rc::Rc, time::Instant};
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
 use anydb_kv::{
-  KeyspaceCodec, KvBackend, KvError, KvIdentity, MockCluster, MockTiKvClient, ReadMode, TiKvClient,
-  TiKvTxn, TxnCfg, TxnMode,
+  KeyspaceCodec, KvBackend, KvError, KvIdentity, ReadMode, TiKvClient, TiKvTxn, TxnCfg, TxnMode,
 };
+#[cfg(feature = "mock")]
+use anydb_kv::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -38,6 +39,7 @@ use crate::error::{Error, Result};
 pub struct SqlTxn {
   txn: TiKvTxn<KvBackend>,
   backend: KvBackend,
+  #[cfg(feature = "mock")]
   keyspace: KeyspaceCodec,
   kv_cfg: TxnCfg,
   snapshot_ts: Option<u64>,
@@ -68,6 +70,7 @@ pub struct SqlTxn {
 
 impl SqlTxn {
   /// Starts a transaction against the deterministic mock cluster.
+  #[cfg(feature = "mock")]
   pub async fn begin_mock(
     cluster: MockCluster,
     keyspace: KeyspaceCodec,
@@ -113,6 +116,8 @@ impl SqlTxn {
     keyspace: KeyspaceCodec,
     cfg: SqlTxnCfg,
   ) -> Self {
+    #[cfg(not(feature = "mock"))]
+    let _ = keyspace;
     let request_source = cfg.request_source.clone();
     let txn = match request_source.clone() {
       Some(source) => txn.with_request_source(source),
@@ -121,6 +126,7 @@ impl SqlTxn {
     Self {
       txn,
       backend,
+      #[cfg(feature = "mock")]
       keyspace,
       kv_cfg: cfg.kv,
       snapshot_ts: cfg.snapshot_ts,

@@ -212,6 +212,7 @@ version = "0.1.0"
 [workspace.dependencies.anydb_store]
 path = "engine/store"
 version = "0.1.0"
+default-features = false
 
 [workspace.dependencies.anydb_ddl]
 path = "engine/ddl"

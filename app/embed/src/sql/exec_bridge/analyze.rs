@@ -26,7 +26,7 @@ pub(crate) async fn execute_analyze(
   budget: TimeoutBudget,
   abort: &hio_sync::AbortToken,
 ) -> PgResult<()> {
-  let backend = engine.kv_backend();
+  let backend = engine.try_kv_backend().map_err(store_diag)?;
   for target in target_li {
     let handle = handle_col(&target.meta);
     let store = TableStore::new(target.meta.clone(), handle).map_err(store_diag)?;

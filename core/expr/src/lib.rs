@@ -13,6 +13,7 @@ mod error;
 mod eval;
 mod func;
 mod ir;
+#[cfg(feature = "mariadb")]
 pub mod mariadb;
 mod pushdown;
 mod scratch;

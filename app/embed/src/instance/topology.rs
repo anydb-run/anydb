@@ -536,7 +536,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     &engine.keyspace,
     u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
   );
-  let backend = engine.kv_backend();
+  let backend = engine.try_kv_backend().map_err(|err| err.to_string())?;
   let keyspace_id = engine.keyspace.id().get();
   let mut cdc_checkpoint = start_ts.get();
   let mut cdc = cdc::build_feed(cfg, &engine, start_ts);
@@ -545,7 +545,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     .try_recv()
     .map_err(|_| String::from("usage receiver was not routed to the Infra core"))?;
   let mut collector = receiver.into_collector(u64::from(engine.node_id), unix_now_ms());
-  let usage_store = engine.usage_store();
+  let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
   let usage_abort_tok = usage_abort.token();
@@ -667,26 +667,32 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             candidate: ts,
             ttl: GC_ADVANCE_TTL_MS,
           };
-          if let Some(pd) = &engine.real_pd {
-            let _ = advance_drain_queue(
-              engine.gc_queue(),
-              &gc,
-              pd.as_ref(),
-              &backend,
-              policy,
-              &usage_abort_tok,
-            )
-            .await;
-          } else {
-            let _ = advance_drain_queue(
-              engine.gc_queue(),
-              &gc,
-              &engine.cluster,
-              &backend,
-              policy,
-              &usage_abort_tok,
-            )
-            .await;
+          match &engine.real_pd {
+            Some(pd) => {
+              let _ = advance_drain_queue(
+                engine.gc_queue(),
+                &gc,
+                pd.as_ref(),
+                &backend,
+                policy,
+                &usage_abort_tok,
+              )
+              .await;
+            }
+            #[cfg(feature = "mock")]
+            None => {
+              let _ = advance_drain_queue(
+                engine.gc_queue(),
+                &gc,
+                &engine.cluster,
+                &backend,
+                policy,
+                &usage_abort_tok,
+              )
+              .await;
+            }
+            #[cfg(not(feature = "mock"))]
+            None => {}
           }
         }
       }
@@ -737,7 +743,16 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
 /// Builds one core's engine.
 pub(crate) async fn build_engine(cfg: &AnyDbConfig) -> Result<EngineCtx> {
   if cfg.is_mock() {
-    EngineCtx::new_mock(cfg)
+    #[cfg(feature = "mock")]
+    {
+      EngineCtx::new_mock(cfg)
+    }
+    #[cfg(not(feature = "mock"))]
+    {
+      Err(Error::Config(String::from(
+        "the mock engine is not compiled into this build",
+      )))
+    }
   } else {
     EngineCtx::new_real(cfg).await
   }

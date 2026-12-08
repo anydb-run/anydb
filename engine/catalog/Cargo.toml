@@ -30,5 +30,10 @@ thiserror = "2.0.21"
 uuid = "1.29.3"
 
 [dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }
+
 hio = { workspace = true, features = ["mock"] }
 anydb_tenant.workspace = true

@@ -45,31 +45,40 @@ impl PgPlugin for CustomMathPlugin {
     PluginManifest::simple("custom_math", "1.0", "Custom Rust plugin test extension")
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![PluginFuncDef::scalar_fn(
-      "custom_scale_add",
-      vec![SqlType::Int4, SqlType::Int4],
-      SqlType::Int8,
-      fn_custom_scale_add,
-    )]
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    Box::leak(
+      vec![PluginFuncDef::scalar_fn(
+        "custom_scale_add",
+        vec![SqlType::Int4, SqlType::Int4],
+        SqlType::Int8,
+        fn_custom_scale_add,
+      )]
+      .into_boxed_slice(),
+    )
   }
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    vec![PluginOpDef {
-      symbol: String::from("#+#"),
-      left_ty: Some(SqlType::Int4),
-      right_ty: SqlType::Int4,
-      ret_ty: SqlType::Int8,
-      func_name: String::from("custom_scale_add"),
-    }]
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    Box::leak(
+      vec![PluginOpDef {
+        symbol: String::from("#+#"),
+        left_ty: Some(SqlType::Int4),
+        right_ty: SqlType::Int4,
+        ret_ty: SqlType::Int8,
+        func_name: String::from("custom_scale_add"),
+      }]
+      .into_boxed_slice(),
+    )
   }
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    vec![PluginGucDef {
-      name: String::from("custom_math.scale"),
-      default_val: String::from("3"),
-      short_desc: String::from("Scale factor for custom_scale_add"),
-    }]
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    Box::leak(
+      vec![PluginGucDef {
+        name: String::from("custom_math.scale"),
+        default_val: String::from("3"),
+        short_desc: String::from("Scale factor for custom_scale_add"),
+      }]
+      .into_boxed_slice(),
+    )
   }
 }
 

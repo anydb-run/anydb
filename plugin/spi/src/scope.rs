@@ -155,6 +155,11 @@ impl PluginDelta {
   pub fn take_all(&mut self) -> Vec<PluginUndoOp> {
     self.rollback_to(0)
   }
+
+  /// Consumes the delta and returns its operations in insertion order.
+  pub fn into_op_li(self) -> Vec<PluginUndoOp> {
+    self.undo_li
+  }
 }
 
 /// Every runtime plugin view owned by exactly one database scope.
@@ -419,11 +424,23 @@ pub struct BuiltinCatalog {
   pub(crate) map: HashMap<String, BuiltinEntry>,
 }
 
-/// Captured provider plus its immutable manifest.
+/// Captured provider plus its immutable descriptor slices.
 #[derive(Clone)]
 pub(crate) struct BuiltinEntry {
+  /// Lifecycle provider used by `CREATE`/`DROP EXTENSION`.
   pub(crate) plugin: Rc<dyn PgPlugin>,
+  /// Extension metadata.
   pub(crate) manifest: PluginManifest,
+  /// Functions contributed on install.
+  pub(crate) func_li: &'static [PluginFuncDef],
+  /// Operators contributed on install.
+  pub(crate) op_li: &'static [PluginOpDef],
+  /// Types contributed on install.
+  pub(crate) type_li: &'static [PluginTypeDef],
+  /// GUCs contributed on install.
+  pub(crate) guc_li: &'static [PluginGucDef],
+  /// Index access methods contributed on install.
+  pub(crate) index_am_li: &'static [PluginIndexAmDef],
 }
 
 impl fmt::Debug for BuiltinEntry {
@@ -451,7 +468,23 @@ impl BuiltinCatalog {
 
   /// Captures one built-in provider under its normalized manifest name.
   pub fn register(&mut self, key: String, plugin: Rc<dyn PgPlugin>, manifest: PluginManifest) {
-    self.map.insert(key, BuiltinEntry { plugin, manifest });
+    let func_li = plugin.func_li();
+    let op_li = plugin.op_li();
+    let type_li = plugin.type_li();
+    let guc_li = plugin.guc_li();
+    let index_am_li = plugin.index_am_li();
+    self.map.insert(
+      key,
+      BuiltinEntry {
+        plugin,
+        manifest,
+        func_li,
+        op_li,
+        type_li,
+        guc_li,
+        index_am_li,
+      },
+    );
   }
 
   /// Looks up one built-in entry.

@@ -24,3 +24,9 @@ anydb_tuple.workspace = true
 anydb_valkey_store.workspace = true
 ihash.workspace = true
 thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }

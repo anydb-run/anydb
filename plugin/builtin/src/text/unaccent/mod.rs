@@ -32,8 +32,9 @@ impl PgPlugin for UnaccentPlugin {
     }
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn("unaccent", vec![SqlType::Text], SqlType::Text, fn_unaccent),
       PluginFuncDef::scalar_fn(
         "unaccent",
@@ -41,7 +42,9 @@ impl PgPlugin for UnaccentPlugin {
         SqlType::Text,
         fn_unaccent_dict,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

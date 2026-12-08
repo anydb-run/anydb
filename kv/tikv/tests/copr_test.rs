@@ -25,7 +25,7 @@ fn sample_row_li() -> Vec<CoprRow> {
       b"r1".to_vec(),
       vec![
         CoprValue::Int(1),
-        CoprValue::Text("a".to_owned()),
+        CoprValue::Text("a".into()),
         CoprValue::Vector(vec![1.0, 0.0]),
       ],
     ),
@@ -33,7 +33,7 @@ fn sample_row_li() -> Vec<CoprRow> {
       b"r2".to_vec(),
       vec![
         CoprValue::Int(2),
-        CoprValue::Text("a".to_owned()),
+        CoprValue::Text("a".into()),
         CoprValue::Vector(vec![0.0, 1.0]),
       ],
     ),
@@ -41,7 +41,7 @@ fn sample_row_li() -> Vec<CoprRow> {
       b"r3".to_vec(),
       vec![
         CoprValue::Int(5),
-        CoprValue::Text("b".to_owned()),
+        CoprValue::Text("b".into()),
         CoprValue::Vector(vec![3.0, 4.0]),
       ],
     ),
@@ -49,7 +49,7 @@ fn sample_row_li() -> Vec<CoprRow> {
       b"r4".to_vec(),
       vec![
         CoprValue::Int(9),
-        CoprValue::Text("b".to_owned()),
+        CoprValue::Text("b".into()),
         CoprValue::Vector(vec![10.0, 0.0]),
       ],
     ),
@@ -248,7 +248,7 @@ fn top_n_tie_breaks_deterministically_by_input_order() -> TestResult {
           format!("t{index}").into_bytes(),
           vec![
             CoprValue::Int(index),
-            CoprValue::Text(String::from("k")),
+            CoprValue::Text("k".into()),
             CoprValue::Vector(vec![1.0, 0.0]),
           ],
         )

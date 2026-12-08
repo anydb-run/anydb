@@ -55,8 +55,8 @@ impl PgTenantAuth {
   ) -> crate::Result<Self> {
     let plane = Rc::new(TenantPlane::with_node(
       DEFAULT_TENANT_CACHE_CAP,
-      engine.tenant_store(),
-      engine.tenant_store(),
+      engine.tenant_store()?,
+      engine.tenant_store()?,
       engine.node_id,
       core_id,
       LeaseOwnerId::generate(),
@@ -194,6 +194,7 @@ impl EngineAuthSpi for PgTenantAuth {
     let role = self
       .engine
       .tenant_store()
+      .map_err(|_| BaseError::Auth)?
       .get_role(
         tenant_id,
         EngineKind::Pg,

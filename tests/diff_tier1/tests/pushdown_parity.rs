@@ -103,7 +103,7 @@ fn copr_row_li() -> Vec<CoprRow> {
         CoprValue::Int(1),
         CoprValue::Float(5.0),
         CoprValue::Float(1.5),
-        CoprValue::Text(String::from("a")),
+        CoprValue::Text("a".into()),
       ],
     ),
     CoprRow::new(
@@ -112,7 +112,7 @@ fn copr_row_li() -> Vec<CoprRow> {
         CoprValue::Int(2),
         CoprValue::Float(15.0),
         CoprValue::Float(2.5),
-        CoprValue::Text(String::from("b")),
+        CoprValue::Text("b".into()),
       ],
     ),
     CoprRow::new(
@@ -130,7 +130,7 @@ fn copr_row_li() -> Vec<CoprRow> {
         CoprValue::Int(4),
         CoprValue::Float(20.0),
         CoprValue::Float(4.5),
-        CoprValue::Text(String::from("b")),
+        CoprValue::Text("b".into()),
       ],
     ),
   ]

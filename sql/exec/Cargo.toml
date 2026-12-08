@@ -28,7 +28,7 @@ jiff = "1.1.0"
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_expr.workspace = true
+anydb_expr = { workspace = true, features = ["pg", "mariadb", "oracle"] }
 anydb_fory.workspace = true
 anydb_index.workspace = true
 anydb_copr.workspace = true
@@ -49,6 +49,11 @@ itoa = "1.0.19"
 zmij = "1.0.23"
 
 [dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }
+
 ctor = "1.0.14"
 log_init = "0.1.40"
 hio = { workspace = true, features = ["mock", "sync", "fs"] }

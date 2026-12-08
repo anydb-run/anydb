@@ -14,7 +14,9 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-use anydb_kv::{GrpcCdcSource, MockCluster};
+use anydb_kv::GrpcCdcSource;
+#[cfg(feature = "mock")]
+use anydb_kv::MockCluster;
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -39,6 +41,7 @@ type CdcReady = anydb_cdc::Result<CdcChangeBatch>;
 /// Persistent ordered CDC feed consumed by the Infra core in either mock or real mode.
 pub(crate) enum CdcFeed {
   /// In-memory mock CDC stream polled synchronously for deterministic tests.
+  #[cfg(feature = "mock")]
   Mock(Box<CdcPipeline<MockCluster>>),
   /// Real gRPC TiCDC stream drained from a background poller.
   Grpc(GrpcFeed),
@@ -66,6 +69,7 @@ impl CdcFeed {
   /// Forwards the pipeline abort, ordering or spill-buffer failure.
   pub(crate) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     match self {
+      #[cfg(feature = "mock")]
       Self::Mock(pipeline) => Box::pin(pipeline.poll()).await.map(Some),
       Self::Grpc(feed) => match feed.rx.try_recv() {
         Ok(Ok(batch)) => Ok(Some(batch)),
@@ -79,6 +83,7 @@ impl CdcFeed {
   /// Cancels the feed and stops its background poller.
   pub(crate) fn abort(&mut self) {
     match self {
+      #[cfg(feature = "mock")]
       Self::Mock(pipeline) => pipeline.abort(),
       Self::Grpc(feed) => {
         feed.abort.abort();
@@ -122,11 +127,18 @@ pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx, start_ts: Tso) -
       pipeline_cfg,
     ))))
   } else {
-    Some(CdcFeed::Mock(Box::new(CdcPipeline::new(
-      engine.cluster.clone(),
-      engine.keyspace.clone(),
-      pipeline_cfg,
-    ))))
+    #[cfg(feature = "mock")]
+    {
+      Some(CdcFeed::Mock(Box::new(CdcPipeline::new(
+        engine.cluster.clone(),
+        engine.keyspace.clone(),
+        pipeline_cfg,
+      ))))
+    }
+    #[cfg(not(feature = "mock"))]
+    {
+      None
+    }
   }
 }
 

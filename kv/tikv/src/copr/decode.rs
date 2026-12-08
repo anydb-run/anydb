@@ -109,7 +109,7 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> CoprValue {
       // would corrupt it before the target type decodes it.
       Some(TP_BLOB | TP_JSON) => CoprValue::Bytea(value.to_vec()),
       Some(TP_VECTOR_FLOAT32) => CoprValue::Vector(decode_vector_raw(value)),
-      _ => CoprValue::Text(String::from_utf8_lossy(value).into_owned()),
+      _ => CoprValue::Text(String::from_utf8_lossy(value).into_owned().into()),
     },
     KeyDatum::Vector(vector) => CoprValue::Vector(
       vector
@@ -356,7 +356,7 @@ fn decode_variable_cell(field: &FieldType, raw: &[u8]) -> CoprValue {
         Err(_) => CoprValue::Null,
       }
     }
-    _ => CoprValue::Text(String::from_utf8_lossy(raw).into_owned()),
+    _ => CoprValue::Text(String::from_utf8_lossy(raw).into_owned().into()),
   }
 }
 

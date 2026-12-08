@@ -81,6 +81,7 @@ pub struct AclStore {
 
 impl AclStore {
   /// Creates an empty store.
+  #[cfg(feature = "mock")]
   #[must_use]
   pub fn new() -> Self {
     Self::default()

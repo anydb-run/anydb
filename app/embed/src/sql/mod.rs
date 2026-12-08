@@ -99,7 +99,7 @@ use self::{
 use crate::{
   engine::{CatalogDirectory, EmbedCatalog, EngineCtx, SequenceEvalGuard},
   metric::RuntimeMetric,
-  plugin_txn::{DbUndoOp, PluginTxnState, apply_db_undo_op},
+  plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
 
@@ -594,7 +594,7 @@ pub struct EmbedSqlSession {
   /// Transaction-scoped plugin undo log, present only inside `BEGIN`.
   plugin_txn: Option<Rc<RefCell<PluginTxnState>>>,
   /// Registry/database-view undo marks of each open plugin savepoint.
-  plugin_savepoint_li: Vec<(String, usize, usize)>,
+  plugin_savepoint_li: Vec<(String, usize)>,
   /// Routine definitions staged until the current transaction commits.
   pending_routine_li: Vec<PendingRoutine>,
   /// Pending-routine length at each open savepoint, keyed by savepoint name.
@@ -717,10 +717,9 @@ mod text;
 mod tier2;
 mod txn;
 
-#[cfg(feature = "pg_abi")]
-pub(crate) use self::plugin::reconcile_plugin_undo;
 pub(crate) use self::{
   format::datum_text,
+  plugin::reconcile_plugin_undo,
   sql_type::{resolve_drop_arg_type, resolve_type_and_elem},
   text::clean_ident,
 };

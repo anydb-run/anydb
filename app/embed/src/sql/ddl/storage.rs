@@ -115,7 +115,11 @@ pub(super) async fn drop_table_storage(
   // Finalisation is stateless, so a local queue avoids holding the engine's
   // `RefCell` borrow across the storage round trip.
   if let Err(err) = GcQueue::new()
-    .finalise(&engine.kv_backend(), &committed.task, budget)
+    .finalise(
+      &engine.try_kv_backend().map_err(store_diag)?,
+      &committed.task,
+      budget,
+    )
     .await
   {
     // The descriptor is gone; an open task is repaired by the next GC scan.

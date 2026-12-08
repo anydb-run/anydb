@@ -49,8 +49,9 @@ impl PgPlugin for PgVectorPlugin {
     }
   }
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    vec![
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    thread_local! {
+      static LI: &'static [PluginTypeDef] = Box::leak(vec![
       PluginTypeDef {
         name: String::from("vector"),
         base_ty: SqlType::Vector,
@@ -65,11 +66,14 @@ impl PgPlugin for PgVectorPlugin {
         input_func: Some(String::from("halfvec_in")),
         output_func: Some(String::from("halfvec_out")),
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn(
         "l2_distance",
         vec![SqlType::Vector, SqlType::Vector],
@@ -130,20 +134,26 @@ impl PgPlugin for PgVectorPlugin {
         SqlType::Text,
         fn_binary_quantize,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    vec![
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    thread_local! {
+      static LI: &'static [PluginOpDef] = Box::leak(vec![
       vec_op("<->", "l2_distance"),
       vec_op("<=>", "cosine_distance"),
       vec_op("<#>", "vector_negative_inner_product"),
       vec_op("<+>", "l1_distance"),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    vec![
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    thread_local! {
+      static LI: &'static [PluginGucDef] = Box::leak(vec![
       guc(
         "hnsw.ef_search",
         "40",
@@ -179,11 +189,14 @@ impl PgPlugin for PgVectorPlugin {
         "32768",
         "Sets the maximum number of probes for iterative scans.",
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    vec![
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    thread_local! {
+      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
       PluginIndexAmDef {
         name: String::from("hnsw"),
         opclass_li: vec![
@@ -208,7 +221,9 @@ impl PgPlugin for PgVectorPlugin {
           String::from("halfvec_ip_ops"),
         ],
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

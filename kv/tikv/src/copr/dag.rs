@@ -7,6 +7,7 @@ use anydb_kv_proto::{
   coprocessor,
   tipb::{self, ExecType, ExprType, FieldType},
 };
+use hipstr::LocalHipStr;
 
 use super::{
   DEFAULT_DAG_FLAG, DEFAULT_PAGING_SIZE, REQ_TYPE_DAG, field_type, field_type_of_column,
@@ -36,7 +37,7 @@ pub enum CoprValue {
   /// Binary byte array (`bytea`).
   Bytea(Vec<u8>),
   /// UTF-8 text.
-  Text(String),
+  Text(LocalHipStr<'static>),
   /// `VectorFloat32` elements.
   Vector(Vec<f32>),
   /// Decoded `numeric` value.

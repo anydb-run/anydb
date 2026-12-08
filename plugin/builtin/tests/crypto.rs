@@ -381,7 +381,7 @@ fn handler_validates_arity_without_panicking() {
   for name in ["digest", "crypt", "gen_random_bytes"] {
     let def = plugin
       .func_li()
-      .into_iter()
+      .iter()
       .find(|def| def.name == name)
       .expect("function registered");
     let PluginFuncHandler::ScalarPtr(handler) = def.handler else {

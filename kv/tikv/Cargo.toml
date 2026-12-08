@@ -39,3 +39,95 @@ anydb_expr.workspace = true
 hio = { workspace = true, features = ["mock", "tcp", "dns", "sync"] }
 hio_mock.workspace = true
 hio_trait = { workspace = true, features = ["std"] }
+
+# The in-memory cluster simulator is only compiled behind `mock`.
+
+[[test]]
+name = "cdc_test"
+path = "tests/cdc_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "compression_test"
+path = "tests/compression_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "copr_mock_split_test"
+path = "tests/copr_mock_split_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "copr_route_test"
+path = "tests/copr_route_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "copr_test"
+path = "tests/copr_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "keyspace_test"
+path = "tests/keyspace_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "lock_test"
+path = "tests/lock_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "pd_keyspace_test"
+path = "tests/pd_keyspace_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "regression_04d3"
+path = "tests/regression_04d3.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "retry_behavior_test"
+path = "tests/retry_behavior_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "transport_flight_test"
+path = "tests/transport_flight_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "transport_pool_test"
+path = "tests/transport_pool_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "transport_test"
+path = "tests/transport_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "tso_region_test"
+path = "tests/tso_region_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "txn_commit_test"
+path = "tests/txn_commit_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "txn_pessimistic_test"
+path = "tests/txn_pessimistic_test.rs"
+required-features = ["mock"]
+
+[[test]]
+name = "txn_test"
+path = "tests/txn_test.rs"
+required-features = ["mock"]
+
+[[example]]
+name = "mock_transaction"
+path = "examples/mock_transaction.rs"
+required-features = ["mock"]

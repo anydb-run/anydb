@@ -28,15 +28,24 @@ impl EngineCtx {
   /// Opens a logical replication backend bound to `tenant_id` and `db_id`.
   #[must_use]
   pub fn repl_backend(&self, tenant_id: u64, db_id: u64) -> EmbedReplBackend {
-    EmbedReplBackend::new(
+    #[cfg(feature = "mock")]
+    let backend = EmbedReplBackend::new(
       self.cluster.clone(),
       self.keyspace.clone(),
       Rc::clone(&self.catalog),
       tenant_id,
       db_id,
-    )
-    .with_dir(Rc::clone(&self.dir))
-    .with_real(self.real_client.clone(), self.real_pd.clone())
+    );
+    #[cfg(not(feature = "mock"))]
+    let backend = EmbedReplBackend::new(
+      self.keyspace.clone(),
+      Rc::clone(&self.catalog),
+      tenant_id,
+      db_id,
+    );
+    backend
+      .with_dir(Rc::clone(&self.dir))
+      .with_real(self.real_client.clone(), self.real_pd.clone())
   }
 
   /// Materializes a binder catalog snapshot for `(tenant_id, db_id)`.
@@ -248,10 +257,12 @@ impl EngineCtx {
   /// The embedded engine occupies one keyspace for both control-plane data and
   /// user data, so the same backend serves the engine bucket and the tenant
   /// total; the target discriminant keeps their idempotency sequences apart.
-  #[must_use]
-  pub fn usage_store(&self) -> TiKvUsageStore<KvBackend> {
-    let backend = self.kv_backend();
-    TiKvUsageStore::new(backend.clone()).with_engine(EngineKind::Pg, backend)
+  /// # Errors
+  ///
+  /// Returns a configuration failure when no KV backend is reachable.
+  pub fn usage_store(&self) -> Result<TiKvUsageStore<KvBackend>> {
+    let backend = self.try_kv_backend()?;
+    Ok(TiKvUsageStore::new(backend.clone()).with_engine(EngineKind::Pg, backend))
   }
 
   /// Installs the invalidation producer forwarding local DDL updates to the Infra core.
@@ -267,9 +278,11 @@ impl EngineCtx {
   }
 
   /// Builds the TiKV-backed tenant control-plane store of this core.
-  #[must_use]
-  pub fn tenant_store(&self) -> TiKvTenantStore<KvBackend> {
-    TiKvTenantStore::new(self.kv_backend())
+  /// # Errors
+  ///
+  /// Returns a configuration failure when no KV backend is reachable.
+  pub fn tenant_store(&self) -> Result<TiKvTenantStore<KvBackend>> {
+    Ok(TiKvTenantStore::new(self.try_kv_backend()?))
   }
 
   /// Applies one invalidation to every live tenant plane of this core.
@@ -293,7 +306,7 @@ impl EngineCtx {
   ///
   /// Returns the `<prefix>_sys` write failure.
   pub async fn update_tenant(&self, meta: &TenantMeta) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.upsert_tenant(meta, TimeoutBudget::empty()).await?;
     self.ensure_pg_allocation(meta.tenant_id).await?;
     self
@@ -310,7 +323,7 @@ impl EngineCtx {
   ///
   /// Returns the `<prefix>_sys` write failure.
   pub async fn register_role(&self, meta: &TenantRole) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.create_role(meta, TimeoutBudget::empty()).await?;
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
@@ -327,7 +340,7 @@ impl EngineCtx {
 
   /// Replaces one role under an explicit statement budget.
   pub async fn alter_role_budget(&self, meta: &TenantRole, budget: TimeoutBudget) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.alter_role(meta, budget).await?;
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
@@ -351,7 +364,7 @@ impl EngineCtx {
     role_id: RoleId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store
       .drop_role(tenant_id, EngineKind::Pg, role_id, budget)
       .await?;
@@ -365,7 +378,7 @@ impl EngineCtx {
   ///
   /// Returns the `<prefix>_sys` write failure.
   pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.grant_role_member(member, budget).await?;
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(member.tenant_id, commit_ts));
     Ok(())
@@ -383,7 +396,7 @@ impl EngineCtx {
     member_id: RoleId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store
       .revoke_role_member(tenant_id, EngineKind::Pg, role_id, member_id, budget)
       .await?;
@@ -397,7 +410,7 @@ impl EngineCtx {
   /// keyspace or quota, and must never touch the ACL and binding tables.
   async fn ensure_pg_allocation(&self, tenant_id: TenantId) -> Result<()> {
     let allocation = EngineAllocation::new(tenant_id, EngineKind::Pg, self.keyspace.id().get(), 0);
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     if let Some(commit_ts) = store
       .ensure_allocation(&allocation, TimeoutBudget::empty())
       .await?
@@ -434,7 +447,7 @@ impl EngineCtx {
       require_tls: false,
       enabled_engine_set: EnabledEngineSet::ALL,
     };
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.upsert_tenant(&meta, budget).await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
@@ -536,7 +549,7 @@ impl EngineCtx {
       max_conn: 0,
     };
     let tenant = self
-      .tenant_store()
+      .tenant_store()?
       .get_tenant(tenant_id, budget)
       .await?
       .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
@@ -619,7 +632,7 @@ impl EngineCtx {
       valid_until_us: None,
       timeout_ceiling: TimeoutCeiling::default(),
     };
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let commit_ts = store.create_role(&meta, budget).await?;
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     Ok(meta)
@@ -638,7 +651,7 @@ impl EngineCtx {
     timeout: TimeoutCeiling,
   ) -> Result<(TenantMeta, DatabaseMeta, TenantRole)> {
     let candidate_tid = TenantId::new(seed_id("tenant", tenant_name));
-    let store = self.tenant_store();
+    let store = self.tenant_store()?;
     let existing_tenant = store
       .get_tenant(candidate_tid, TimeoutBudget::empty())
       .await?;

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anydb_base::{KeyspaceSlot, ScopeId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, TableMeta, obj_key};
-use anydb_cdc::SafePointRegistration;
+use anydb_cdc::{SafePointLease, SafePointRegistration};
 use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::row_scope_range;
@@ -26,29 +26,6 @@ use crate::{
 const FLASHBACK_BARRIER_TTL_SEC: i64 = 600;
 /// Age at which a running flashback renews its GC barrier.
 const FLASHBACK_BARRIER_RENEW_SEC: u64 = 300;
-
-/// Renews the temporary GC barrier of one running flashback.
-struct BarrierLease<'a, P: GcPd> {
-  pd: &'a P,
-  registration: SafePointRegistration,
-  target_ts: Tso,
-  last_renew: Instant,
-}
-
-impl<P: GcPd> BarrierLease<'_, P> {
-  /// Extends the barrier before half of its original TTL elapses.
-  async fn renew_if_due(&mut self) -> Result<()> {
-    if self.last_renew.elapsed().as_secs() < FLASHBACK_BARRIER_RENEW_SEC {
-      return Ok(());
-    }
-    self
-      .registration
-      .arm(self.pd, self.target_ts, FLASHBACK_BARRIER_TTL_SEC)
-      .await?;
-    self.last_renew = Instant::now();
-    Ok(())
-  }
-}
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Restores one shared (Mode A) table with a bounded transactional diff.
@@ -109,12 +86,13 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let release = registration.clone();
-    let mut lease = BarrierLease {
-      pd,
+    let mut lease = SafePointLease::new(
       registration,
-      target_ts: Tso::new(target_ts),
-      last_renew: Instant::now(),
-    };
+      pd,
+      Tso::new(target_ts),
+      FLASHBACK_BARRIER_TTL_SEC,
+      FLASHBACK_BARRIER_RENEW_SEC,
+    );
     let result = self
       .apply_shared_diff(
         &mut lease,
@@ -135,7 +113,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Streams the row and index diffs and commits them in bounded batches.
   async fn apply_shared_diff<P: GcPd>(
     &self,
-    lease: &mut BarrierLease<'_, P>,
+    lease: &mut SafePointLease<'_, P>,
     ctx: SharedDiff<'_>,
   ) -> Result<FlashbackOutcome> {
     let SharedDiff {
@@ -206,7 +184,7 @@ impl<B: KvClient> DdlExecutor<B> {
     ts_pair: (u64, u64),
     writer: &mut DiffWriter<'_, B>,
     abort: &AbortToken,
-    lease: &mut BarrierLease<'_, P>,
+    lease: &mut SafePointLease<'_, P>,
   ) -> Result<(usize, usize)> {
     let (target_ts, current_ts) = ts_pair;
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());

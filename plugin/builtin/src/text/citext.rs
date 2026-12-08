@@ -28,18 +28,22 @@ impl PgPlugin for CitextPlugin {
     }
   }
 
-  fn type_li(&self) -> Vec<PluginTypeDef> {
-    vec![PluginTypeDef {
+  fn type_li(&self) -> &'static [PluginTypeDef] {
+    thread_local! {
+      static LI: &'static [PluginTypeDef] = Box::leak(vec![PluginTypeDef {
       name: String::from("citext"),
       base_ty: SqlType::Text,
       case_insensitive: true,
       input_func: Some(String::from("citextin")),
       output_func: Some(String::from("citextout")),
-    }]
+    }].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       plugin_fn2("citext_eq", SqlType::Bool, fn_citext_eq),
       plugin_fn2("citext_ne", SqlType::Bool, fn_citext_ne),
       plugin_fn2("citext_lt", SqlType::Bool, fn_citext_lt),
@@ -61,11 +65,14 @@ impl PgPlugin for CitextPlugin {
         SqlType::Int8,
         fn_citext_hash_extended,
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    vec![
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    thread_local! {
+      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
       PluginIndexAmDef {
         name: String::from("btree"),
         opclass_li: vec![
@@ -77,7 +84,9 @@ impl PgPlugin for CitextPlugin {
         name: String::from("hash"),
         opclass_li: vec![String::from("citext_ops")],
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

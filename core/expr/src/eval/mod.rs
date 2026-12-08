@@ -25,6 +25,7 @@ mod func_call;
 mod json;
 mod math;
 pub(crate) mod op;
+#[cfg(feature = "oracle")]
 mod oracle;
 mod regex_cache;
 mod row;

@@ -109,6 +109,7 @@ pub(crate) async fn try_exec_ddl(
           if !auth.is_superuser {
             let creator = engine
               .tenant_store()
+              .map_err(store_diag)?
               .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
               .await
               .map_err(store_diag)?;

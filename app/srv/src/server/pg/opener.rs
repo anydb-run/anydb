@@ -22,6 +22,7 @@ pub(super) async fn seed_mock_password(engine: &EngineCtx) -> Result<()> {
   };
   let Some(mut role) = engine
     .tenant_store()
+    .map_err(|err| Error::Server(err.to_string()))?
     .get_role_by_name(
       tenant_id,
       EngineKind::Pg,

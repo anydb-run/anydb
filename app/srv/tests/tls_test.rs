@@ -54,6 +54,7 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
           .ok_or("default tenant missing")?;
         let mut role = engine
           .tenant_store()
+          .map_err(|err| err.to_string())?
           .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
           .await?
           .ok_or("default role missing")?;

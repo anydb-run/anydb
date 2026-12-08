@@ -236,3 +236,43 @@ fn expired_statement_budget_is_propagated_before_any_round_trip() -> TestResult 
   })?;
   Ok(())
 }
+
+#[test]
+fn remove_table_drops_only_that_table_columns() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = MockTiKvClient::new(cluster, codec);
+    let store = TiKvAutoIdStore::new(Rc::new(client));
+    let col_a = AutoIdKey::column(1, 1, 7, 1)?;
+    let col_b = AutoIdKey::column(1, 1, 7, 2)?;
+    let sibling = AutoIdKey::column(1, 1, 8, 1)?;
+    for key in [col_a, col_b, sibling] {
+      store
+        .fetch_add(FetchReq::new(key, 8, 1, 1, i64::MAX))
+        .await?;
+    }
+    store.remove_table(1, 1, 7, TimeoutBudget::empty()).await?;
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(col_a, 8, 1, 1, i64::MAX))
+        .await?,
+      (1, 8)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(col_b, 8, 1, 1, i64::MAX))
+        .await?,
+      (1, 8)
+    );
+    assert_eq!(
+      store
+        .fetch_add(FetchReq::new(sibling, 8, 1, 1, i64::MAX))
+        .await?,
+      (9, 16),
+      "a sibling table keeps its watermark"
+    );
+    Ok(())
+  })
+}

@@ -6,15 +6,18 @@
 use anydb_base::{Datum, SqlInterval};
 use uuid::Uuid;
 
+#[cfg(feature = "oracle")]
+use super::oracle;
 use super::{
   EvalCtx, array, fts, json, math, op,
   op::{as_f64, as_i64, as_text},
-  oracle, text, time, vector,
+  text, time, vector,
 };
+#[cfg(feature = "mariadb")]
+use crate::mariadb::{fts as maria_fts, json as maria_json};
 use crate::{
   error::{Error, Result},
   func::FuncId,
-  mariadb::{fts as maria_fts, json as maria_json},
 };
 
 /// Invokes one built-in.
@@ -257,6 +260,7 @@ pub(crate) fn call<'a>(
     | FuncId::VecDistanceEuclidean
     | FuncId::VecFromText
     | FuncId::VecToText => vector::call(id, arg_li, ctx),
+    #[cfg(feature = "mariadb")]
     FuncId::JsonValid | FuncId::JsonType | FuncId::JsonUnquote => maria_json::call(id, arg_li, ctx),
     FuncId::TsvectorMatch
     | FuncId::ToTsvector
@@ -269,7 +273,9 @@ pub(crate) fn call<'a>(
     | FuncId::Setweight
     | FuncId::Strip
     | FuncId::TsvectorConcat => fts::call(id, arg_li, ctx),
+    #[cfg(feature = "mariadb")]
     FuncId::MatchAgainst => maria_fts::call(id, arg_li),
+    #[cfg(feature = "oracle")]
     FuncId::Nvl
     | FuncId::Nvl2
     | FuncId::Coalesce

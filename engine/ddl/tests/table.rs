@@ -577,3 +577,36 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn drop_identity_column_clears_the_identity_marker() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let mut meta = table_meta(1, 15, 5120, None);
+    meta.identity_col = Some(ColId::new(2));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let mut txn = begin(&cluster).await?;
+    store.insert(&mut txn, &Handle::Int(1), &row_n(1, "keep"))?;
+    txn.commit().await?;
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let loaded = load_table(
+      &backend(&cluster)?,
+      1,
+      DB_ID,
+      SCHEMA_ID,
+      15,
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("missing table")?;
+    let report = executor
+      .drop_column(&loaded, ColId::new(2), call(&abort))
+      .await?;
+    assert_eq!(report.meta.identity_col, None);
+    Ok(())
+  })
+}

@@ -25,10 +25,14 @@ anydb_engine_spi.workspace = true
 anydb_net.workspace = true
 
 [dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }
+
 anydb_autoid.workspace = true
 anydb_srv.workspace = true
 anydb_copr.workspace = true
-anydb_kv.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_server.workspace = true
 anydb_plan = { workspace = true, features = ["test-support"] }

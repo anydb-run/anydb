@@ -525,7 +525,7 @@ impl EmbedSqlSession {
         timeout_ceiling: self.auth.db_ceiling,
         max_conn: 0,
       });
-    let tenant_store = self.engine.tenant_store();
+    let tenant_store = self.engine.tenant_store().map_err(store_diag)?;
     let role_li = tenant_store
       .list_role_li(tenant_id, budget)
       .await

@@ -24,5 +24,9 @@ roaring = "0.12.0"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+anydb_store = { workspace = true, features = ["mock"] }
+
+
+anydb_kv = { workspace = true, features = ["mock"] }
+
 hio = { workspace = true, features = ["mock"] }
-anydb_kv.workspace = true

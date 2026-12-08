@@ -52,8 +52,9 @@ impl PgPlugin for PgTrgmPlugin {
     }
   }
 
-  fn func_li(&self) -> Vec<PluginFuncDef> {
-    vec![
+  fn func_li(&self) -> &'static [PluginFuncDef] {
+    thread_local! {
+      static LI: &'static [PluginFuncDef] = Box::leak(vec![
       PluginFuncDef::scalar_fn(
         "similarity",
         vec![SqlType::Text, SqlType::Text],
@@ -152,11 +153,14 @@ impl PgPlugin for PgTrgmPlugin {
         fn_set_limit,
       )
       .with_volatility(PluginVolatility::Volatile),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn op_li(&self) -> Vec<PluginOpDef> {
-    vec![
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    thread_local! {
+      static LI: &'static [PluginOpDef] = Box::leak(vec![
       bin_op("%", SqlType::Bool, "similarity_op"),
       bin_op("<%", SqlType::Bool, "word_similarity_op"),
       bin_op("%>", SqlType::Bool, "word_similarity_commutator_op"),
@@ -175,11 +179,14 @@ impl PgPlugin for PgTrgmPlugin {
         SqlType::Float4,
         "strict_word_similarity_dist_commutator_op",
       ),
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn guc_li(&self) -> Vec<PluginGucDef> {
-    vec![
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    thread_local! {
+      static LI: &'static [PluginGucDef] = Box::leak(vec![
       PluginGucDef {
         name: String::from(GUC_SIM_THRESH),
         default_val: String::from("0.3"),
@@ -195,11 +202,14 @@ impl PgPlugin for PgTrgmPlugin {
         default_val: String::from("0.5"),
         short_desc: String::from("Sets the threshold used by the <<% operator."),
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 
-  fn index_am_li(&self) -> Vec<PluginIndexAmDef> {
-    vec![
+  fn index_am_li(&self) -> &'static [PluginIndexAmDef] {
+    thread_local! {
+      static LI: &'static [PluginIndexAmDef] = Box::leak(vec![
       PluginIndexAmDef {
         name: String::from("gin"),
         opclass_li: vec![String::from("gin_trgm_ops")],
@@ -208,7 +218,9 @@ impl PgPlugin for PgTrgmPlugin {
         name: String::from("gist"),
         opclass_li: vec![String::from("gist_trgm_ops")],
       },
-    ]
+    ].into_boxed_slice());
+    }
+    LI.with(|li| *li)
   }
 }
 

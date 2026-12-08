@@ -382,6 +382,22 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     Ok(())
   }
 
+  /// Drops every column watermark of one logical table.
+  pub async fn remove_table_budget(
+    &self,
+    tenant_id: u64,
+    db_id: u64,
+    table_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .store
+      .remove_table(tenant_id, db_id, table_id, budget)
+      .await?;
+    self.invalidate_table(tenant_id, db_id, table_id);
+    Ok(())
+  }
+
   /// Drops every durable watermark of one `(tenant, database)` pair.
   pub async fn remove_db_budget(
     &self,

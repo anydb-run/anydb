@@ -6,9 +6,7 @@ use super::{
   parse_util::{column_type, node_list_name},
   prelude::*,
 };
-#[cfg(feature = "pg_abi")]
-use crate::sql::reconcile_plugin_undo;
-
+use crate::plugin_txn::revert_plugin_undo;
 pub(super) fn expr_unquoted_text(
   arena: &AstArena<'_>,
   expr_opt: Option<ExprAstId>,
@@ -207,19 +205,19 @@ pub(super) async fn exec_drop_function(
       });
       if let Some(state_rc) = plugin_txn {
         let mut state = state_rc.borrow_mut();
-        state.db_undo_li.push(DbUndoOp::CFuncMeta {
+        state.push_db(DbUndoOp::CFuncMeta {
           scope,
           name: name.to_ascii_lowercase(),
           prev: Some(prev_meta),
           next: None,
         });
-        state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+        state.push_db(DbUndoOp::CFuncLoaded {
           scope,
           name: name.to_ascii_lowercase(),
           prev: prev_loaded.clone(),
         });
         if let Some(func) = func.as_ref() {
-          state.delta.push(PluginUndoOp::RestoreFunc(func.clone()));
+          state.push_registry(PluginUndoOp::RestoreFunc(func.clone()));
         }
       }
       // The registry must stop resolving the dropped overload immediately;
@@ -311,25 +309,11 @@ pub(super) async fn rollback_statement_plugin_txn(
   state_rc: &Rc<RefCell<PluginTxnState>>,
   budget: TimeoutBudget,
 ) {
-  let (scope, reg_op_li, db_op_li) = {
+  let (scope, undo_li) = {
     let mut state = state_rc.borrow_mut();
-    let scope = state.delta.scope();
-    let reg_op_li = state.delta.take_all();
-    let mut db_op_li = mem::take(&mut state.db_undo_li);
-    // Replay in reverse creation order: undoing a replacement before the
-    // mutation it replaced restores the pre-statement view, matching the
-    // transaction rollback path in `rollback_plugin_to`.
-    db_op_li.reverse();
-    (scope, reg_op_li, db_op_li)
+    (state.scope(), state.take_all())
   };
-  engine
-    .plugin_reg
-    .borrow_mut()
-    .apply_undo_li_in(scope, reg_op_li);
-  for op in &db_op_li {
-    apply_db_undo_op(&engine.plugin_host, op);
-  }
-  reconcile_plugin_undo(engine, &db_op_li, budget).await;
+  revert_plugin_undo(engine, scope, undo_li, budget).await;
 }
 
 pub(super) async fn exec_create_c_function(
@@ -516,13 +500,13 @@ pub(super) async fn exec_create_c_function(
   );
   if let Some(state_rc) = plugin_txn {
     let mut state = state_rc.borrow_mut();
-    state.db_undo_li.push(DbUndoOp::CFuncLoaded {
+    state.push_db(DbUndoOp::CFuncLoaded {
       scope,
       name: persisted.name.clone(),
       prev: prev_c_func,
     });
     match prev_func {
-      Some(func) => state.delta.push(PluginUndoOp::RestoreFunc(func)),
+      Some(func) => state.push_registry(PluginUndoOp::RestoreFunc(func)),
       None => {
         if let Some(func) = engine
           .plugin_reg
@@ -530,7 +514,7 @@ pub(super) async fn exec_create_c_function(
           .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
           .cloned()
         {
-          state.delta.push(PluginUndoOp::RemoveFunc(func));
+          state.push_registry(PluginUndoOp::RemoveFunc(func));
         }
       }
     }

@@ -8,6 +8,7 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns a keyspace or auto-increment configuration failure.
+  #[cfg(feature = "mock")]
   pub fn new_mock(cfg: &AnyDbConfig) -> Result<Self> {
     let cluster = MockCluster::new();
     let keyspace = resolve_mock_keyspace(&cluster, cfg)?;
@@ -138,6 +139,7 @@ impl EngineCtx {
       .map_err(Error::AutoId)?,
     );
     let copr_client = Rc::new(CoprClient::new(KvBackend::TiKv(client.clone())));
+    #[cfg(feature = "mock")]
     let cluster = MockCluster::new();
     let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugin_set();
@@ -151,6 +153,7 @@ impl EngineCtx {
       sys_id,
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
       dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      #[cfg(feature = "mock")]
       cluster,
       real_client: Some(client),
       real_transport: Some(transport),
@@ -199,6 +202,7 @@ impl EngineCtx {
   /// # Errors
   ///
   /// Returns a catalog or auto-increment configuration failure.
+  #[cfg(feature = "mock")]
   pub fn clone_mock(&self, cfg: &AnyDbConfig) -> Result<Self> {
     let (plugin_reg, plugin_host) = init_plugin_set();
     // Each cloned context models an independent compute node sharing the
@@ -280,11 +284,20 @@ impl EngineCtx {
   }
 
   /// Current active KV backend (`TiKV` when connected to a real cluster, else mock).
-  #[must_use]
-  pub fn kv_backend(&self) -> KvBackend {
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration failure when no backend is reachable, which only
+  /// happens in a production build that never received a real client.
+  pub fn try_kv_backend(&self) -> Result<KvBackend> {
     match &self.real_client {
-      Some(client) => KvBackend::TiKv(client.clone()),
-      None => mock_backend(&self.cluster, &self.keyspace),
+      Some(client) => Ok(KvBackend::TiKv(client.clone())),
+      #[cfg(feature = "mock")]
+      None => Ok(mock_backend(&self.cluster, &self.keyspace)),
+      #[cfg(not(feature = "mock"))]
+      None => Err(Error::Config(String::from(
+        "no TiKV client is attached to this engine",
+      ))),
     }
   }
 
@@ -302,7 +315,14 @@ impl EngineCtx {
     let cfg = SqlTxnCfg::new().with_budget(budget);
     let txn = match &self.real_client {
       Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
+      #[cfg(feature = "mock")]
       None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,
+      #[cfg(not(feature = "mock"))]
+      None => {
+        return Err(Error::Config(String::from(
+          "no TiKV client is attached to this engine",
+        )));
+      }
     };
     Ok(txn)
   }

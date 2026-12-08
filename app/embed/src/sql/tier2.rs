@@ -461,6 +461,7 @@ impl EmbedSqlSession {
     let Some(role) = self
       .engine
       .tenant_store()
+      .map_err(store_diag)?
       .get_role(self.auth.tenant_id, EngineKind::Pg, owner, budget)
       .await
       .map_err(store_diag)?

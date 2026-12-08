@@ -5,6 +5,8 @@
 //! keyspaces, two engines, or two stateless compute nodes subscribed to the
 //! same keyspace therefore never overwrite each other's protected timestamp.
 
+use std::time::Instant;
+
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_kv::{GcPd, KeyspaceCodec};
 
@@ -164,5 +166,64 @@ impl SafePointRegistration {
       .await?;
     let state = pd.get_gc_state(self.keyspace_id).await?;
     Ok(Tso::new(state.barrier_floor()))
+  }
+}
+
+/// Throttled lease over one registered GC barrier.
+///
+/// Consumers that hold a barrier for a long-running job (flashback, backfill)
+/// renew it only after `renew_after_s` elapse, so the PD call stays off the
+/// per-page hot path. The lease owns the registration and the PD handle; the
+/// barrier itself remains the single [`SafePointRegistration`] seam.
+pub struct SafePointLease<'a, P: GcPd> {
+  pd: &'a P,
+  registration: SafePointRegistration,
+  safe_point: Tso,
+  ttl_s: i64,
+  renew_after_s: u64,
+  last_renew: Instant,
+}
+
+impl<'a, P: GcPd> SafePointLease<'a, P> {
+  /// Wraps one armed registration.
+  #[must_use]
+  pub fn new(
+    registration: SafePointRegistration,
+    pd: &'a P,
+    safe_point: Tso,
+    ttl_s: i64,
+    renew_after_s: u64,
+  ) -> Self {
+    Self {
+      pd,
+      registration,
+      safe_point,
+      ttl_s,
+      renew_after_s,
+      last_renew: Instant::now(),
+    }
+  }
+
+  /// Borrows the wrapped registration.
+  #[inline]
+  pub fn registration(&self) -> &SafePointRegistration {
+    &self.registration
+  }
+
+  /// Renews the barrier once `renew_after_s` have elapsed.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the PD barrier failure.
+  pub async fn renew_if_due(&mut self) -> Result<()> {
+    if self.last_renew.elapsed().as_secs() < self.renew_after_s {
+      return Ok(());
+    }
+    self
+      .registration
+      .arm(self.pd, self.safe_point, self.ttl_s)
+      .await?;
+    self.last_renew = Instant::now();
+    Ok(())
   }
 }

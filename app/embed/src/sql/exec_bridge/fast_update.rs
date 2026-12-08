@@ -451,9 +451,14 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
     Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
       .await
       .map_err(store_error_diag),
+    #[cfg(feature = "mock")]
     None => SqlTxn::begin_mock(ctx.engine.cluster.clone(), ctx.engine.keyspace.clone(), cfg)
       .await
       .map_err(store_error_diag),
+    #[cfg(not(feature = "mock"))]
+    None => Err(super::diag::store_diag(Error::Config(String::from(
+      "no TiKV client is attached to this engine",
+    )))),
   }
 }
 /// Evaluates the predicate and assignments against one decoded row.

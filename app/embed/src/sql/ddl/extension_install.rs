@@ -45,7 +45,7 @@ pub(super) fn register_script_type_li(
       registry.register_type_in(scope, ty.clone());
       let undo = PluginUndoOp::RemoveType(ty.name.clone());
       match plugin_txn {
-        Some(state_rc) => state_rc.borrow_mut().delta.push(undo),
+        Some(state_rc) => state_rc.borrow_mut().push_registry(undo),
         None => local_delta.push(undo),
       }
     }
