@@ -21,7 +21,8 @@ use ihash::HashSet;
 
 use crate::{
   advisory::{
-    AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote, AdvisoryReply, AdvisoryScope,
+    AdvisoryKey, AdvisoryLockState, AdvisoryMode, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
+    AdvisoryScope,
   },
   datum, dict,
   error::{Error, Result},
@@ -477,16 +478,37 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         Ok(datum::text(name))
       }
       "aclexplode" => Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text))),
-      "pg_advisory_lock" => self.advisory(arg_li, false, true),
-      "pg_try_advisory_lock" => self.advisory(arg_li, false, false),
-      "pg_advisory_xact_lock" => self.advisory(arg_li, true, true),
-      "pg_try_advisory_xact_lock" => self.advisory(arg_li, true, false),
-      "pg_advisory_unlock" => {
+      // `LISTEN` registration lives in the session host; the evaluator exposes
+      // the channels that host attached to this context.
+      "pg_listening_channels" => {
+        let ref_li: Vec<&str> = self
+          .ctx
+          .listening_channel_li
+          .iter()
+          .map(String::as_str)
+          .collect();
+        SqlArray::from_text_slice(&ref_li)
+          .map(OwnedDatum::Array)
+          .map_err(|_| Error::InvalidArgument {
+            function: String::from("pg_listening_channels"),
+            reason: "cannot build channel array",
+          })
+      }
+      "pg_advisory_lock" => self.advisory(arg_li, false, true, false),
+      "pg_try_advisory_lock" => self.advisory(arg_li, false, false, false),
+      "pg_advisory_xact_lock" => self.advisory(arg_li, true, true, false),
+      "pg_try_advisory_xact_lock" => self.advisory(arg_li, true, false, false),
+      "pg_advisory_lock_shared" => self.advisory(arg_li, false, true, true),
+      "pg_try_advisory_lock_shared" => self.advisory(arg_li, false, false, true),
+      "pg_advisory_xact_lock_shared" => self.advisory(arg_li, true, true, true),
+      "pg_try_advisory_xact_lock_shared" => self.advisory(arg_li, true, false, true),
+      "pg_advisory_unlock" | "pg_advisory_unlock_shared" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
-        let key = self.advisory_key("pg_advisory_unlock", arg_li)?;
-        if self.advisory_remote().is_some() {
+        let shared = lower == "pg_advisory_unlock_shared";
+        let key = self.advisory_key(&lower, arg_li)?;
+        if !shared && self.advisory_remote().is_some() {
           let op = AdvisoryOp::Unlock { key };
           return match self.advisory_remote_reply(op) {
             Some(AdvisoryReply::Unlocked(released)) => Ok(OwnedDatum::Bool(released)),
@@ -495,11 +517,12 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
               .map(|()| OwnedDatum::Bool(false)),
           };
         }
-        let state = self.advisory_state("pg_advisory_unlock")?;
+        let state = self.advisory_state(&lower)?;
         Ok(OwnedDatum::Bool(state.borrow_mut().release(
           self.advisory_scope(),
           self.advisory_session(),
           key,
+          shared,
         )))
       }
       "pg_advisory_unlock_all" => {

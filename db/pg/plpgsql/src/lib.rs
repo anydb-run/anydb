@@ -24,7 +24,6 @@ mod host;
 mod inline;
 mod ir;
 mod lex;
-mod lower;
 mod parse;
 mod run;
 mod value;
@@ -40,7 +39,6 @@ pub use error::{Diag, Error, Result, condition_sqlstate, is_txn_failure, sqlstat
 pub use host::{ColumnDesc, Notice, NoticeLevel, PlSqlHost, SqlOutcome};
 pub use inline::{CallGraph, FnProfile, InlineBlocker, InlineEligibility};
 pub use ir::{CompiledFunction, OutCol, ParamDef, RetKind};
-pub use lower::LoweredRoutine;
 pub use parse::{parse_body, parse_do, parse_function};
 pub use run::{invoke, invoke_do, invoke_trigger};
 

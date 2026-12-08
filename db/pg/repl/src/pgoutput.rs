@@ -13,8 +13,8 @@ use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
-  COLUMN_FLAG_PART_OF_KEY, PgOutputColumn, PgOutputMsg, TupleData, TupleValue, encode_datum_binary,
-  encode_datum_text,
+  COLUMN_FLAG_PART_OF_KEY, FormatCode, PgOutputColumn, PgOutputMsg, TupleData, TupleValue,
+  encode_datum_typed,
 };
 use ihash::{HashSet, HashSetExt};
 
@@ -200,27 +200,44 @@ impl TypeAnnouncer {
   }
 }
 
+/// PostgreSQL encoding type of one projected column.
+///
+/// A concrete array type carries the element type `encode_datum_typed` uses to
+/// validate the packed array datum; `anyarray` columns name the element
+/// separately.
+#[must_use]
+pub fn column_enc_type(pg_type: SqlType, elem_type: Option<SqlType>) -> SqlType {
+  match (pg_type, elem_type) {
+    (SqlType::AnyArray, Some(elem)) => elem.array_of(),
+    (ty, _) => ty,
+  }
+}
+
 /// Encodes one row in the `TupleData` value list.
 ///
-/// `NULL` stays a null marker; every other value is text unless `binary` was
-/// negotiated. The returned payloads borrow nothing, so the caller can keep
-/// them alive while [`tuple_data`] builds the zero-copy wire view.
+/// `NULL` stays a null marker; every other value uses the column type so
+/// `timestamptz`, `cidr` and binary `bit`/`varbit` keep their PostgreSQL form.
+/// The returned payloads borrow nothing, so the caller can keep them alive
+/// while [`tuple_data`] builds the zero-copy wire view.
 pub fn encode_value_li(
   value_li: &[(ColId, OwnedDatum)],
+  type_li: &[SqlType],
   binary: bool,
 ) -> Result<Vec<Option<Vec<u8>>>> {
   let mut out = Vec::with_capacity(value_li.len());
-  for (_, value) in value_li {
+  for (index, (_, value)) in value_li.iter().enumerate() {
     match value {
       OwnedDatum::Null => out.push(None),
       _ => {
-        let mut raw = Vec::new();
-        let encoded = if binary {
-          encode_datum_binary(value.as_datum(), &mut raw)
+        let sql_type = type_li.get(index).copied().unwrap_or(SqlType::Text);
+        let format = if binary {
+          FormatCode::Binary
         } else {
-          encode_datum_text(value.as_datum(), &mut raw)
+          FormatCode::Text
         };
-        encoded.map_err(|err| Error::Protocol(err.to_string()))?;
+        let mut raw = Vec::new();
+        encode_datum_typed(sql_type, value.as_datum(), format, &mut raw)
+          .map_err(|err| Error::Protocol(err.to_string()))?;
         out.push(Some(raw));
       }
     }
@@ -241,24 +258,36 @@ pub fn encode_row_cell_li(
   value_li: &[(ColId, OwnedDatum)],
   binary: bool,
 ) -> Result<Vec<EncodedCell>> {
-  // Derive the extension-array flags in one pass over the projection so the
-  // per-column catalog scan does not make the hot path O(C^2).
+  // Derive the extension-array flags and encoding types in one pass over the
+  // projection so the per-column catalog scan does not make the hot path O(C^2).
   let mut ext_array_li = Vec::with_capacity(value_li.len());
+  let mut type_li = Vec::with_capacity(value_li.len());
   for (col_id, value) in value_li {
+    let column = meta.column(*col_id);
     ext_array_li.push(
       matches!(value, OwnedDatum::Array(arr) if OidMap::is_extension(arr.as_ref().elem_type()))
-        || meta
-          .column(*col_id)
+        || column
           .and_then(|col| col.elem_type)
           .is_some_and(OidMap::is_extension),
     );
+    type_li.push(column.map_or_else(
+      || match value {
+        OwnedDatum::Array(arr) => {
+          column_enc_type(SqlType::AnyArray, Some(arr.as_ref().elem_type()))
+        }
+        _ => SqlType::Text,
+      },
+      |col| column_enc_type(col.pg_type, col.elem_type),
+    ));
   }
-  encode_row_cell_with(value_li, binary, &ext_array_li)
+  encode_row_cell_with(value_li, &type_li, binary, &ext_array_li)
 }
 
-/// Encodes one row when the caller already cached its extension-array flags.
+/// Encodes one row when the caller already cached its encoding types and
+/// extension-array flags.
 pub fn encode_row_cell_with(
   value_li: &[(ColId, OwnedDatum)],
+  type_li: &[SqlType],
   binary: bool,
   ext_array_li: &[bool],
 ) -> Result<Vec<EncodedCell>> {
@@ -269,13 +298,15 @@ pub fn encode_row_cell_with(
       _ => {
         let is_ext_array = ext_array_li.get(index).copied().unwrap_or(false);
         let use_binary = binary && !is_ext_array;
-        let mut raw = Vec::new();
-        let encoded = if use_binary {
-          encode_datum_binary(value.as_datum(), &mut raw)
+        let sql_type = type_li.get(index).copied().unwrap_or(SqlType::Text);
+        let format = if use_binary {
+          FormatCode::Binary
         } else {
-          encode_datum_text(value.as_datum(), &mut raw)
+          FormatCode::Text
         };
-        encoded.map_err(|err| Error::Protocol(err.to_string()))?;
+        let mut raw = Vec::new();
+        encode_datum_typed(sql_type, value.as_datum(), format, &mut raw)
+          .map_err(|err| Error::Protocol(err.to_string()))?;
         out.push(Some((use_binary, raw)));
       }
     }

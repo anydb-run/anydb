@@ -107,7 +107,7 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   ty!(2950, "uuid", 16, 'b', 'U', 0, 2951),
   ty!(3220, "pg_lsn", 8, 'b', 'U', 0, 3221),
   ty!(3614, "tsvector", -1, 'b', 'U', 0, 3643),
-  ty!(3615, "tsquery", -1, 'b', 'U', 0, 3642),
+  ty!(3615, "tsquery", -1, 'b', 'U', 0, 3645),
   ty!(3734, "regconfig", 4, 'b', 'N', 0, 3735),
   ty!(3769, "regdictionary", 4, 'b', 'N', 0, 3770),
   ty!(3802, "jsonb", -1, 'b', 'U', 0, 3807),
@@ -205,7 +205,7 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   arr(2287, "_record", 2249, 'A'),
   arr(2951, "_uuid", 2950, 'A'),
   arr(3221, "_pg_lsn", 3220, 'A'),
-  arr(3642, "_tsquery", 3615, 'A'),
+  arr(3645, "_tsquery", 3615, 'A'),
   arr(3643, "_tsvector", 3614, 'A'),
   arr(3735, "_regconfig", 3734, 'A'),
   arr(3770, "_regdictionary", 3769, 'A'),
@@ -238,6 +238,11 @@ pub static TYPE_LI: &[PgTypeRow] = &[
   arr(6153, "_tstzmultirange", 4534, 'A'),
   arr(6155, "_datemultirange", 4535, 'A'),
   arr(6157, "_int8multirange", 4536, 'A'),
+  // `gtsvector` and its array occupy the OIDs PostgreSQL assigns between
+  // `_tsvector` (3643) and `_tsquery` (3645). They are appended here instead of
+  // being interleaved so the compile-time name index stays stable.
+  ty!(3642, "gtsvector", -1, 'b', 'U', 0, 3644),
+  arr(3644, "_gtsvector", 3642, 'A'),
 ];
 
 /// Name-to-index map for `pg_type`.
@@ -403,6 +408,8 @@ static TYPE_INDEX: phf::Map<&'static str, usize> = phf::phf_map! {
   "_tstzmultirange" => 158,
   "_datemultirange" => 159,
   "_int8multirange" => 160,
+  "gtsvector" => 161,
+  "_gtsvector" => 162,
 };
 
 /// Looks up a type row by OID.

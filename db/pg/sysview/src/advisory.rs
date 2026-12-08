@@ -208,12 +208,25 @@ impl AdvisoryRemote {
   }
 }
 
-/// One session holding a key, with its acquisition count.
+/// Acquisition mode of one advisory-lock request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdvisoryMode {
+  /// Transaction-scoped instead of session-scoped.
+  pub(crate) xact: bool,
+  /// Block until the key is free instead of returning immediately.
+  pub(crate) blocking: bool,
+  /// Shared acquisition, compatible with other shared holders.
+  pub(crate) shared: bool,
+}
+
+/// One session holding a key, with its acquisition count and mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AdvisoryHolder {
   session: u64,
   xact: bool,
   count: u32,
+  /// Whether the acquisition is shared, so other sessions may hold it too.
+  shared: bool,
 }
 
 /// Advisory lock table exposed to the executor's builtin evaluator.
@@ -254,25 +267,28 @@ impl AdvisoryLockState {
   /// A free key is granted immediately. A key held by another session yields
   /// `Ok(false)` for the `try` variants and [`Error::LockNotAvailable`] for
   /// blocking variants so the async executor can yield on [`Self::notify_for`].
-  pub fn acquire(
+  pub(crate) fn acquire(
     &mut self,
     scope: AdvisoryScope,
     session: u64,
     key: AdvisoryKey,
-    xact: bool,
-    blocking: bool,
+    mode: AdvisoryMode,
   ) -> Result<bool> {
     let lock_key = LockKey { scope, key };
     let holder_li = self.holder_map.entry(lock_key).or_default();
-    if let Some(holder) = holder_li
-      .iter_mut()
-      .find(|holder| holder.session == session && holder.xact == xact)
-    {
+    if let Some(holder) = holder_li.iter_mut().find(|holder| {
+      holder.session == session && holder.xact == mode.xact && holder.shared == mode.shared
+    }) {
       holder.count = holder.count.saturating_add(1);
       return Ok(true);
     }
-    if let Some(holder) = holder_li.iter().find(|holder| holder.session != session) {
-      return if blocking {
+    // Shared acquisitions coexist; an exclusive holder excludes every other
+    // session, and an exclusive request excludes any existing holder.
+    if let Some(holder) = holder_li
+      .iter()
+      .find(|holder| holder.session != session && (!mode.shared || !holder.shared))
+    {
+      return if mode.blocking {
         Err(Error::LockNotAvailable(format!(
           "advisory lock held by session {}",
           holder.session
@@ -283,8 +299,9 @@ impl AdvisoryLockState {
     }
     holder_li.push(AdvisoryHolder {
       session,
-      xact,
+      xact: mode.xact,
       count: 1,
+      shared: mode.shared,
     });
     self
       .session_map
@@ -296,16 +313,23 @@ impl AdvisoryLockState {
 
   /// Releases one session-level acquisition of `key` held by `session`.
   ///
-  /// Transaction-level acquisitions are not affected and are released only at
-  /// transaction end.
-  pub fn release(&mut self, scope: AdvisoryScope, session: u64, key: AdvisoryKey) -> bool {
+  /// The mode selects between `pg_advisory_unlock` and
+  /// `pg_advisory_unlock_shared`. Transaction-level acquisitions are not
+  /// affected and are released only at transaction end.
+  pub fn release(
+    &mut self,
+    scope: AdvisoryScope,
+    session: u64,
+    key: AdvisoryKey,
+    shared: bool,
+  ) -> bool {
     let lock_key = LockKey { scope, key };
     let Some(holder_li) = self.holder_map.get_mut(&lock_key) else {
       return false;
     };
     let Some(index) = holder_li
       .iter()
-      .position(|holder| holder.session == session && !holder.xact)
+      .position(|holder| holder.session == session && !holder.xact && holder.shared == shared)
     else {
       return false;
     };

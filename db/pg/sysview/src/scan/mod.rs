@@ -114,6 +114,8 @@ pub struct SysContext {
   pub(crate) guc_write_li: Option<Rc<RefCell<Vec<GucWrite>>>>,
   /// Role membership pairs `(granted role, member role)` of the tenant.
   pub(crate) role_member_li: Vec<(String, String)>,
+  /// Channels this session is currently `LISTEN`ing on.
+  pub listening_channel_li: Vec<String>,
 }
 
 impl SysContext {
@@ -166,6 +168,7 @@ impl SysContext {
       sequence_refill: None,
       guc_write_li: None,
       role_member_li: Vec::new(),
+      listening_channel_li: Vec::new(),
     }
   }
 
@@ -180,6 +183,13 @@ impl SysContext {
   #[must_use]
   pub fn with_role_member_li(mut self, role_member_li: Vec<(String, String)>) -> Self {
     self.role_member_li = role_member_li;
+    self
+  }
+
+  /// Attaches the channels this session is currently listening on.
+  #[must_use]
+  pub fn with_listening_channel_li(mut self, listening_channel_li: Vec<String>) -> Self {
+    self.listening_channel_li = listening_channel_li;
     self
   }
 

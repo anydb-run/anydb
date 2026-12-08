@@ -7,7 +7,7 @@ mod dynamic;
 mod exception;
 mod fix;
 mod inline_cache;
-mod lower;
 mod param;
 mod parse_error;
 mod txn;
+mod vm;

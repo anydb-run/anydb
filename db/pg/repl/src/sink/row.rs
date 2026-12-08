@@ -65,6 +65,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         decode_row(raw, projection, meta).map_err(|err| Error::Backend(err.to_string()))?;
       Some(pgoutput::encode_row_cell_with(
         &value_li,
+        &relation.enc_type_li,
         self.binary,
         &relation.ext_array_li,
       )?)
@@ -81,6 +82,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           decode_row(raw, projection, meta).map_err(|err| Error::Backend(err.to_string()))?;
         Some(pgoutput::encode_row_cell_with(
           &value_li,
+          &relation.enc_type_li,
           self.binary,
           &relation.ext_array_li,
         )?)
@@ -90,11 +92,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     self.ensure_relation(commit_ts, event_key.phys_table_id, scope, &relation)?;
     let old_payload = old_payload.unwrap_or_default();
     let new_payload = new_payload.unwrap_or_default();
-    // The key projection is built only for a `'K'` old tuple, and it outlives
-    // the wire view borrowing it.
-    let key_cell_li = (change.op != RowOp::Insert
-      && meta.replica_identity != ReplicaIdentity::Full)
-      .then(|| key_payload(&relation.key_index_li, &old_payload));
+    // Key payloads are kept alive here because the wire view borrows them for
+    // as long as the message exists. PostgreSQL only needs a `'K'` old tuple
+    // when an `UPDATE` changes a replica-identity key; an unchanged key is
+    // omitted, while `REPLICA IDENTITY FULL` always sends the whole old row.
+    let old_key_store: Option<Vec<pgoutput::EncodedCell>>;
+    let new_key_store: Option<Vec<pgoutput::EncodedCell>>;
     let message = match change.op {
       RowOp::Insert => PgOutputMsg::Insert {
         stream_xid: None,
@@ -103,16 +106,22 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       },
       RowOp::Update => {
         let old = if meta.replica_identity == ReplicaIdentity::Full {
-          OldTuple::Full(pgoutput::tuple_data_mixed(&old_payload))
+          Some(OldTuple::Full(pgoutput::tuple_data_mixed(&old_payload)))
         } else {
-          OldTuple::Key(pgoutput::tuple_data_mixed(
-            key_cell_li.as_deref().unwrap_or(&[]),
-          ))
+          old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
+          new_key_store = Some(key_payload(&relation.key_index_li, &new_payload));
+          if old_key_store == new_key_store {
+            None
+          } else {
+            Some(OldTuple::Key(pgoutput::tuple_data_mixed(
+              old_key_store.as_deref().unwrap_or(&[]),
+            )))
+          }
         };
         PgOutputMsg::Update {
           stream_xid: None,
           rel_id: meta.pg_oid,
-          old: Some(old),
+          old,
           tuple: pgoutput::tuple_data_mixed(&new_payload),
         }
       }
@@ -120,8 +129,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         let old = if meta.replica_identity == ReplicaIdentity::Full {
           OldTuple::Full(pgoutput::tuple_data_mixed(&old_payload))
         } else {
+          old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
           OldTuple::Key(pgoutput::tuple_data_mixed(
-            key_cell_li.as_deref().unwrap_or(&[]),
+            old_key_store.as_deref().unwrap_or(&[]),
           ))
         };
         PgOutputMsg::Delete {

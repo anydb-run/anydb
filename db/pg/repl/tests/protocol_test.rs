@@ -119,6 +119,7 @@ fn tuple_payload_preserves_null_and_binary_flag() {
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Null),
     ],
+    &[SqlType::Int8, SqlType::Text],
     false,
   )
   .expect("encode");
