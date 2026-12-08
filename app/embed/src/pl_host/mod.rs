@@ -28,8 +28,9 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::OidMap;
 use anydb_plan::{
-  AggFunc, BindContext, CatalogView, ConflictAction, ExprTy, PlanId, PlanIr, PlanNode, PlanRef,
-  RoleContext, Slot, StmtKind, SubqueryKind, SubqueryRef, TableFunc, TableSnapshot,
+  AggFunc, AggregateNode, BindContext, CatalogView, ConflictAction, ExprTy, PlanId, PlanIr,
+  PlanNode, PlanRef, RoleContext, Slot, StmtKind, SubqueryKind, SubqueryRef, TableFunc,
+  TableSnapshot, WindowNode,
 };
 use anydb_plpgsql::{
   ColumnDesc, Error as PlError, Notice, NoticeLevel, PlSqlHost, Result as PlResult, SqlOutcome,

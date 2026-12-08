@@ -106,11 +106,21 @@ impl<C: CatalogView> Binder<'_, C> {
     right: ExprAstId,
   ) -> Result<ExprId> {
     let lower = op.to_ascii_lowercase();
-    if matches!(lower.as_str(), "=" | "<>" | "!=")
-      && (matches!(arena.expr(left), Expr::Row { .. })
-        || matches!(arena.expr(right), Expr::Row { .. }))
+    if matches!(arena.expr(left), Expr::Row { .. }) || matches!(arena.expr(right), Expr::Row { .. })
     {
-      return self.bind_row_cmp(arena, left, right, lower != "=");
+      match lower.as_str() {
+        "=" | "<>" | "!=" => return self.bind_row_cmp(arena, left, right, lower != "="),
+        "<" | "<=" | ">" | ">=" => {
+          let ord = match lower.as_str() {
+            "<" => BinaryOp::Lt,
+            "<=" => BinaryOp::Le,
+            ">" => BinaryOp::Gt,
+            _ => BinaryOp::Ge,
+          };
+          return self.bind_row_ord_cmp(arena, left, right, ord);
+        }
+        _ => {}
+      }
     }
     let left = self.bind_expr(arena, left)?;
     let right = self.bind_expr(arena, right)?;

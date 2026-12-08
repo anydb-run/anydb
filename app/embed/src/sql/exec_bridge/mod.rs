@@ -100,7 +100,7 @@ pub(crate) use self::{
     BridgeCtx, PgHost, execute_query_plan, execute_query_plan_outer, execute_query_plan_rc,
     flush_exec_host, prepare_exec_host,
   },
-  diag::{exec_diag, internal, is_schema_fence_err, store_diag},
+  diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   explain::execute_explain,
   fast_select::{PointSelectFastPlan, execute_point_select_autocommit, execute_point_select_fast},
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},

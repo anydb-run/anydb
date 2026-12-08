@@ -115,6 +115,8 @@ pub enum InvalidationKey {
     db_id: DatabaseId,
     /// Changed sequence identifier.
     seq_id: u64,
+    /// Committed durable watermark (`SYS_AUTOID` 8-byte big-endian value), when present.
+    watermark: Option<i64>,
   },
   /// One partition descriptor changed.
   Partition {

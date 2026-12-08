@@ -145,6 +145,10 @@ pub(crate) enum PgSysFunc {
   PgCancelBackend,
   /// `pg_terminate_backend`
   PgTerminateBackend,
+  /// `hashtext`
+  HashText,
+  /// `hashtextextended`
+  HashTextExtended,
 }
 
 impl PgSysFunc {
@@ -218,6 +222,8 @@ impl PgSysFunc {
       Self::PgListeningChannels => "pg_listening_channels",
       Self::PgCancelBackend => "pg_cancel_backend",
       Self::PgTerminateBackend => "pg_terminate_backend",
+      Self::HashText => "hashtext",
+      Self::HashTextExtended => "hashtextextended",
     }
   }
 
@@ -549,6 +555,16 @@ impl PgSysFunc {
         ret: SqlType::Bool,
         variadic: true,
       },
+      Self::HashText => FuncSig {
+        arg_li: &[SqlType::Text],
+        ret: SqlType::Int4,
+        variadic: false,
+      },
+      Self::HashTextExtended => FuncSig {
+        arg_li: &[SqlType::Text, SqlType::Int8],
+        ret: SqlType::Int8,
+        variadic: false,
+      },
     }
   }
 
@@ -753,4 +769,6 @@ static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
   "pg_listening_channels" => PgSysFunc::PgListeningChannels,
   "pg_cancel_backend" => PgSysFunc::PgCancelBackend,
   "pg_terminate_backend" => PgSysFunc::PgTerminateBackend,
+  "hashtext" => PgSysFunc::HashText,
+  "hashtextextended" => PgSysFunc::HashTextExtended,
 };

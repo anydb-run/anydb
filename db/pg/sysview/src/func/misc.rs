@@ -273,6 +273,42 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     Ok(OwnedDatum::Bool(is_member))
   }
 
+  /// Evaluates PostgreSQL `hashtext(text) -> int4`.
+  pub(super) fn eval_hashtext(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    if arg_li.len() != 1 {
+      return Err(Error::InvalidArgument {
+        function: String::from("hashtext"),
+        reason: "expected one text argument",
+      });
+    }
+    if nullable(arg_li, 0) {
+      return Ok(OwnedDatum::Null);
+    }
+    let text = self.text_arg(arg_li, 0, "hashtext")?;
+    let [b0, b1, b2, b3, ..] = hash_any_extended(text.as_bytes(), 0).to_le_bytes();
+    Ok(OwnedDatum::Int4(i32::from_le_bytes([b0, b1, b2, b3])))
+  }
+
+  /// Evaluates PostgreSQL `hashtextextended(text, int8) -> int8`.
+  pub(super) fn eval_hashtextextended(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    if arg_li.len() != 2 {
+      return Err(Error::InvalidArgument {
+        function: String::from("hashtextextended"),
+        reason: "expected text and 64-bit seed",
+      });
+    }
+    if nullable(arg_li, 0) || nullable(arg_li, 1) {
+      return Ok(OwnedDatum::Null);
+    }
+    let text = self.text_arg(arg_li, 0, "hashtextextended")?;
+    let seed = datum::as_i64(&arg_li[1]).ok_or(Error::InvalidArgument {
+      function: String::from("hashtextextended"),
+      reason: "seed must be integer",
+    })?;
+    let hashed = hash_any_extended(text.as_bytes(), u64::from_le_bytes(seed.to_le_bytes()));
+    Ok(OwnedDatum::Int8(i64::from_le_bytes(hashed.to_le_bytes())))
+  }
+
   fn resolve_role_identity(&self, arg: &OwnedDatum) -> Option<(String, bool)> {
     let tenant = self.tenant();
     if let OwnedDatum::Text(name) = arg {
@@ -309,4 +345,77 @@ fn format_datum_text(val: &OwnedDatum) -> String {
     OwnedDatum::Inet(inet) => inet.to_string(),
     _ => String::new(),
   })
+}
+
+#[inline]
+fn jenkins_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+  *a = a.wrapping_sub(*c);
+  *a ^= c.rotate_left(4);
+  *c = c.wrapping_add(*b);
+  *b = b.wrapping_sub(*a);
+  *b ^= a.rotate_left(6);
+  *a = a.wrapping_add(*c);
+  *c = c.wrapping_sub(*b);
+  *c ^= b.rotate_left(8);
+  *b = b.wrapping_add(*a);
+  *a = a.wrapping_sub(*c);
+  *a ^= c.rotate_left(16);
+  *c = c.wrapping_add(*b);
+  *b = b.wrapping_sub(*a);
+  *b ^= a.rotate_left(19);
+  *a = a.wrapping_add(*c);
+  *c = c.wrapping_sub(*b);
+  *c ^= b.rotate_left(4);
+  *b = b.wrapping_add(*a);
+}
+
+#[inline]
+fn jenkins_final(a: &mut u32, b: &mut u32, c: &mut u32) {
+  *c ^= *b;
+  *c = c.wrapping_sub(b.rotate_left(14));
+  *a ^= *c;
+  *a = a.wrapping_sub(c.rotate_left(11));
+  *b ^= *a;
+  *b = b.wrapping_sub(a.rotate_left(25));
+  *c ^= *b;
+  *c = c.wrapping_sub(b.rotate_left(16));
+  *a ^= *c;
+  *a = a.wrapping_sub(c.rotate_left(4));
+  *b ^= *a;
+  *b = b.wrapping_sub(a.rotate_left(14));
+  *c ^= *b;
+  *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+/// Pure-safe implementation of PostgreSQL's `hash_any_extended` lookup3 mix.
+fn hash_any_extended(byte_li: &[u8], seed: u64) -> u64 {
+  let len_u32 = u32::try_from(byte_li.len()).unwrap_or(u32::MAX);
+  let mut a = 0x9e37_79b9_u32
+    .wrapping_add(len_u32)
+    .wrapping_add(3_923_095);
+  let mut b = a;
+  let mut c = a;
+  if seed != 0 {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = seed.to_le_bytes();
+    a = a.wrapping_add(u32::from_le_bytes([s4, s5, s6, s7]));
+    b = b.wrapping_add(u32::from_le_bytes([s0, s1, s2, s3]));
+    jenkins_mix(&mut a, &mut b, &mut c);
+  }
+  let (chunks, tail) = byte_li.as_chunks::<12>();
+  for &[x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3] in chunks {
+    a = a.wrapping_add(u32::from_le_bytes([x0, x1, x2, x3]));
+    b = b.wrapping_add(u32::from_le_bytes([y0, y1, y2, y3]));
+    c = c.wrapping_add(u32::from_le_bytes([z0, z1, z2, z3]));
+    jenkins_mix(&mut a, &mut b, &mut c);
+  }
+  let mut padded = [0u8; 12];
+  padded[..tail.len()].copy_from_slice(tail);
+  let [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3] = padded;
+  a = a.wrapping_add(u32::from_le_bytes([x0, x1, x2, x3]));
+  b = b.wrapping_add(u32::from_le_bytes([y0, y1, y2, y3]));
+  c = c.wrapping_add(u32::from_le_bytes([z0, z1, z2, z3]));
+  if !tail.is_empty() {
+    jenkins_final(&mut a, &mut b, &mut c);
+  }
+  (u64::from(b) << 32) | u64::from(c)
 }

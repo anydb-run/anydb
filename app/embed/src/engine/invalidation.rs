@@ -143,10 +143,13 @@ impl EngineCtx {
       tenant_id,
       db_id,
       seq_id,
+      watermark,
     } = key
-      && let Some(wm) = value
-        .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
-        .map(i64::from_be_bytes)
+      && let Some(wm) = watermark.or_else(|| {
+        value
+          .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+          .map(i64::from_be_bytes)
+      })
     {
       self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm);
       return;
@@ -212,7 +215,11 @@ impl EngineCtx {
         tenant_id,
         db_id,
         seq_id,
-      } => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
+        watermark,
+      } => match watermark {
+        Some(wm) => self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm),
+        None => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
+      },
       InvalidationKey::Partition {
         tenant_id,
         db_id,

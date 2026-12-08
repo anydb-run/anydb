@@ -305,6 +305,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         )?)))
       }
       "format" => self.format_pg(arg_li),
+      "hashtext" => self.eval_hashtext(arg_li),
+      "hashtextextended" => self.eval_hashtextextended(arg_li),
       "format_type" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);

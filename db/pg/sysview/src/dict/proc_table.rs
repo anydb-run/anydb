@@ -712,6 +712,24 @@ pub static PROC_LI: &[PgProcRow] = &[
     's',
     false
   ),
+  p!(
+    11089,
+    "hashtext",
+    OidMap::INT4,
+    &[OidMap::TEXT],
+    'f',
+    'i',
+    false
+  ),
+  p!(
+    11090,
+    "hashtextextended",
+    OidMap::INT8,
+    &[OidMap::TEXT, OidMap::INT8],
+    'f',
+    'i',
+    false
+  ),
 ];
 
 /// Looks up a function row by OID.

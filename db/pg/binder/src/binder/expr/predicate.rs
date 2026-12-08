@@ -215,6 +215,82 @@ impl<C: CatalogView> Binder<'_, C> {
     self.bind_row_item(arena, &lhs, right, negated)
   }
 
+  /// Binds lexicographic ordered row comparison (`<`, `<=`, `>`, `>=`) in O(n) AST nodes.
+  pub(super) fn bind_row_ord_cmp(
+    &mut self,
+    arena: &AstArena<'_>,
+    left: ExprAstId,
+    right: ExprAstId,
+    op: BinaryOp,
+  ) -> Result<ExprId> {
+    let lhs = self.bind_row_lhs(arena, left)?;
+    let mut pair_li = Vec::with_capacity(lhs.len());
+    self.collect_row_pair_li(arena, &lhs, right, &mut pair_li)?;
+    let strict_op = match op {
+      BinaryOp::Lt | BinaryOp::Le => BinaryOp::Lt,
+      _ => BinaryOp::Gt,
+    };
+    let mut acc: Option<ExprId> = None;
+    for &(l_expr, r_expr) in pair_li.iter().rev() {
+      acc = Some(match acc {
+        None => self.bind_eq_pair(l_expr, r_expr, op)?,
+        Some(rest) => {
+          let strict = self.bind_eq_pair(l_expr, r_expr, strict_op)?;
+          let eq = self.bind_eq_pair(l_expr, r_expr, BinaryOp::Eq)?;
+          let eq_rest_null = self.ty_of(eq).nullable || self.ty_of(rest).nullable;
+          let and = self.make_expr(
+            ExprNode::And(eq, rest),
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable: eq_rest_null,
+            },
+          )?;
+          let or_null = self.ty_of(strict).nullable || eq_rest_null;
+          self.make_expr(
+            ExprNode::Or(strict, and),
+            ExprTy {
+              sql_type: SqlType::Bool,
+              nullable: or_null,
+            },
+          )?
+        }
+      });
+    }
+    acc.ok_or(Error::Unsupported("empty row constructor"))
+  }
+
+  fn collect_row_pair_li(
+    &mut self,
+    arena: &AstArena<'_>,
+    lhs_li: &[BoundRowLhs],
+    rhs: ExprAstId,
+    out_li: &mut Vec<(ExprId, ExprId)>,
+  ) -> Result<()> {
+    let rhs_li = Self::row_elem_li(arena, rhs).ok_or(Error::Unsupported("row constructor"))?;
+    if lhs_li.len() != rhs_li.len() {
+      return Err(Error::ColumnCount {
+        expected: lhs_li.len(),
+        found: rhs_li.len(),
+      });
+    }
+    if lhs_li.is_empty() {
+      return Err(Error::Unsupported("empty row constructor"));
+    }
+    for (l_item, r_id) in lhs_li.iter().zip(rhs_li) {
+      match l_item {
+        BoundRowLhs::Nested(sub_lhs) => self.collect_row_pair_li(arena, sub_lhs, r_id, out_li)?,
+        BoundRowLhs::Scalar(l_expr) => {
+          if matches!(arena.expr(r_id), Expr::Row { .. }) {
+            return Err(Error::Unsupported("row constructor"));
+          }
+          let r_expr = self.bind_expr(arena, r_id)?;
+          out_li.push((*l_expr, r_expr));
+        }
+      }
+    }
+    Ok(())
+  }
+
   pub(super) fn bind_row_item(
     &mut self,
     arena: &AstArena<'_>,

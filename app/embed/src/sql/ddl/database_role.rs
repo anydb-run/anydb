@@ -276,7 +276,7 @@ pub(super) async fn exec_alter_role(
   engine
     .alter_role_budget(&role, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
   Ok(())
 }
 
@@ -560,13 +560,13 @@ pub(super) async fn exec_create_role(
     )
   })
   .await
-  .map_err(store_diag)?;
+  .map_err(engine_diag)?;
   if !can_login {
     created.can_login = false;
     engine
       .alter_role_budget(&created, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
   }
   Ok(())
 }

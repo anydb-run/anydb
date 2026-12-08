@@ -79,4 +79,6 @@ pub static PROC_OID: phf::Map<&'static str, u32> = phf::phf_map! {
   "pg_try_advisory_xact_lock_shared" => 11086,
   "pg_listening_channels" => 11087,
   "format" => 11088,
+  "hashtext" => 11089,
+  "hashtextextended" => 11090,
 };

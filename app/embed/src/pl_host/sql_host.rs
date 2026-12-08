@@ -26,7 +26,6 @@ impl PlSqlHost for PlSessionHost {
       param_li: param_li.to_vec(),
       ..SlotValue::default()
     };
-    slot.subquery_li = self.eval_subquery_li(&plan_ref, &slot)?;
     let col_li: Vec<ColumnDesc> = plan
       .output_li()
       .iter()
@@ -39,12 +38,25 @@ impl PlSqlHost for PlSessionHost {
       })
       .collect();
     self.cte_stack.push(HashMap::default());
+    let dml_id_li: Vec<PlanId> = plan.dml_cte_li.iter().map(|&(id, _)| id).collect();
     let res = (|| {
-      for &(cte_plan, _) in &plan.dml_cte_li {
-        let (_, row_li) = self.eval_node(&plan_ref, cte_plan, &slot)?;
-        if let Some(frame) = self.cte_stack.last_mut() {
-          frame.insert(cte_plan, row_li);
+      if dml_id_li.is_empty() {
+        slot.subquery_li = self.eval_subquery_li(&plan_ref, &slot)?;
+      } else {
+        slot.subquery_li =
+          self.eval_subquery_li_filtered(&plan_ref, None, &slot, Vec::new(), |sub| {
+            !nested::plan_uses_any_id(&plan_ref, sub, &dml_id_li)
+          })?;
+        for &cte_plan in &dml_id_li {
+          let (_, row_li) = self.eval_node(&plan_ref, cte_plan, &slot)?;
+          if let Some(frame) = self.cte_stack.last_mut() {
+            frame.insert(cte_plan, row_li);
+          }
         }
+        let prev = take(&mut slot.subquery_li);
+        slot.subquery_li = self.eval_subquery_li_filtered(&plan_ref, None, &slot, prev, |sub| {
+          nested::plan_uses_any_id(&plan_ref, sub, &dml_id_li)
+        })?;
       }
       self.eval_node(&plan_ref, plan.root(), &slot)
     })();

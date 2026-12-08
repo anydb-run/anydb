@@ -47,6 +47,18 @@ impl PlSessionHost {
     outer_row: Option<&[OwnedDatum]>,
     slot: &SlotValue,
   ) -> PlResult<Vec<OwnedDatum>> {
+    self.eval_subquery_li_filtered(plan, outer_row, slot, Vec::new(), |_| true)
+  }
+
+  /// Evaluates subquery slots whose root plans match `include`, merging into `out`.
+  pub(crate) fn eval_subquery_li_filtered(
+    &mut self,
+    plan: &PlanRef<'_>,
+    outer_row: Option<&[OwnedDatum]>,
+    slot: &SlotValue,
+    mut out: Vec<OwnedDatum>,
+    include: impl Fn(PlanId) -> bool,
+  ) -> PlResult<Vec<OwnedDatum>> {
     let reference_li: Vec<SubqueryRef> = plan
       .slot_li
       .iter()
@@ -56,14 +68,17 @@ impl PlSessionHost {
       })
       .collect();
     if reference_li.is_empty() {
-      return Ok(Vec::new());
+      return Ok(out);
     }
     let max_idx = reference_li
       .iter()
       .map(|r| r.plan.index())
       .max()
       .unwrap_or(0);
-    let mut out = vec![OwnedDatum::Null; max_idx.saturating_add(1)];
+    let need = max_idx.saturating_add(1);
+    if out.len() < need {
+      out.resize(need, OwnedDatum::Null);
+    }
     let mut outer_li = Vec::with_capacity(slot.outer_li.len() + usize::from(outer_row.is_some()));
     if let Some(row) = outer_row {
       outer_li.push(row.to_vec());
@@ -74,7 +89,7 @@ impl PlSessionHost {
     for in_pass in [false, true] {
       for reference in &reference_li {
         let is_in = matches!(reference.kind, SubqueryKind::In | SubqueryKind::RowIn);
-        if is_in != in_pass {
+        if is_in != in_pass || !include(reference.plan) {
           continue;
         }
         let sub_slot = SlotValue {
@@ -193,4 +208,67 @@ fn eval_row_in_subquery(left_li: &[OwnedDatum], row_li: &[DataRow]) -> OwnedDatu
   } else {
     OwnedDatum::Bool(false)
   }
+}
+
+/// Whether `root` or any reachable child plan node is listed in `target_li`.
+pub(crate) fn plan_uses_any_id(plan: &PlanRef<'_>, root: PlanId, target_li: &[PlanId]) -> bool {
+  if target_li.is_empty() {
+    return false;
+  }
+  let mut stack = vec![root];
+  let mut seen = Vec::new();
+  while let Some(id) = stack.pop() {
+    if target_li.contains(&id) {
+      return true;
+    }
+    if seen.contains(&id) {
+      continue;
+    }
+    seen.push(id);
+    let Some(node) = plan.node(id) else {
+      continue;
+    };
+    match node {
+      PlanNode::Filter { input, .. }
+      | PlanNode::Project { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Lateral { input, .. }
+      | PlanNode::CteRef(input)
+      | PlanNode::Aggregate(AggregateNode { input, .. })
+      | PlanNode::Window(WindowNode { input, .. }) => stack.push(*input),
+      PlanNode::Join(j) => {
+        stack.push(j.left);
+        stack.push(j.right);
+      }
+      PlanNode::SetOp { left, right, .. } => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      PlanNode::Insert(insert) => {
+        if let Some(src) = insert.source_plan {
+          stack.push(src);
+        }
+      }
+      PlanNode::Update(update) => {
+        if let Some(li) = plan
+          .plan_ref_li
+          .get(update.from_plan_li.start as usize..update.from_plan_li.end as usize)
+        {
+          stack.extend_from_slice(li);
+        }
+      }
+      PlanNode::Delete(delete) => {
+        if let Some(li) = plan
+          .plan_ref_li
+          .get(delete.using_plan_li.start as usize..delete.using_plan_li.end as usize)
+        {
+          stack.extend_from_slice(li);
+        }
+      }
+      _ => {}
+    }
+  }
+  false
 }

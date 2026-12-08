@@ -13,6 +13,14 @@ impl PlSessionHost {
     id: PlanId,
     slot: &SlotValue,
   ) -> PlResult<(String, Vec<DataRow>)> {
+    if let Some(cached) = self
+      .cte_stack
+      .last()
+      .and_then(|frame| frame.get(&id))
+      .cloned()
+    {
+      return Ok((format!("SELECT {}", cached.len()), cached));
+    }
     let Some(node) = plan.node(id) else {
       return Err(PlError::raise("XX000", "missing plan node"));
     };

@@ -4,6 +4,15 @@ use anydb_catalog::Error as CatalogError;
 use anydb_store::Error as StoreError;
 
 use super::*;
+use crate::Error as EmbedError;
+
+/// Converts an embedded engine error into a `PgDiag`, preserving tenant SQLSTATEs (`42710`, etc.).
+pub(crate) fn engine_diag(err: EmbedError) -> Box<PgDiag> {
+  match err {
+    EmbedError::Tenant(tenant_err) => pg_error(tenant_err.sqlstate(), tenant_err.to_string()),
+    other => store_diag(other),
+  }
+}
 
 /// Whether `err` reports a commit-time schema-fence failure.
 pub(crate) fn is_schema_fence_err(err: &StoreError) -> bool {
