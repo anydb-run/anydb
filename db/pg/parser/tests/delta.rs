@@ -366,6 +366,7 @@ fn base0_admin_ddl_parsing() {
   };
   assert_eq!(drop.kind, DropKind::Database);
   assert!(drop.if_exists);
+  assert!(drop.force);
   let names = drop_db.arena.list_slice(drop.name_li);
   assert_eq!(names.len(), 1);
   let Node::Name { part_li, .. } = drop_db.arena.node(names[0]) else {
@@ -416,4 +417,21 @@ fn base0_admin_ddl_parsing() {
   ] {
     let _ = parsed!(sql);
   }
+}
+
+#[test]
+fn drop_database_with_options_is_strict() {
+  // `WITH` must be followed by a parenthesised option list for DROP DATABASE.
+  assert!(parse("DROP DATABASE app WITH").is_err());
+  // A bare `WITH (FORCE)` is accepted only for databases.
+  assert!(parse("DROP TABLE app WITH (FORCE)").is_err());
+  // Unknown options are rejected instead of being skipped silently.
+  assert!(parse("DROP DATABASE app WITH (BOGUS)").is_err());
+
+  let parsed = parsed!("DROP DATABASE app WITH (FORCE)");
+  let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
+    unreachable!("expected DROP DATABASE");
+  };
+  assert!(drop.force);
+  assert_eq!(drop.kind, DropKind::Database);
 }

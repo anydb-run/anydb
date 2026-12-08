@@ -1,7 +1,7 @@
 //! ALTER rename, schema move and sequence option DDL.
 
 use super::{
-  acl_owner::exec_owner_to_validated,
+  acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated},
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   prelude::*,
 };
@@ -81,7 +81,16 @@ pub(super) async fn exec_alter_view(
         .borrow()
         .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
         .and_then(|v| v.backing_table);
-      exec_owner_to_validated(engine, auth, action.span.slice(sql), backing, budget).await?;
+      let action_sql = action.span.slice(sql);
+      match backing {
+        Some(table_id) => {
+          exec_owner_to_validated(engine, auth, action_sql, Some(table_id), budget).await?;
+        }
+        None => {
+          exec_owner_to_schema_owned(engine, auth, action_sql, schema_id, &view_name, budget)
+            .await?;
+        }
+      }
       return Ok(());
     }
     if action.kind != AlterActionKind::Rename {
@@ -386,7 +395,7 @@ pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) 
     } else if let Some(value) = parse_alter_i64(text, "maxvalue") {
       entry.max_value = value;
     } else if action.kind == AlterActionKind::Owner {
-      exec_owner_to_validated(engine, auth, text, None, budget).await?;
+      exec_owner_to_schema_owned(engine, auth, text, schema_id, &name, budget).await?;
     } else if lower.contains("restart") {
       restart = Some(parse_alter_i64(text, "restart").unwrap_or(entry.min_value));
     }

@@ -226,7 +226,8 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
         "db2 sequence state was not registered"
       );
 
-      exec(&mut sess1, "DROP DATABASE evict_db2").await?;
+      // Another session is attached to the target, so the drop must force it.
+      exec(&mut sess1, "DROP DATABASE evict_db2 WITH (FORCE)").await?;
       assert!(
         node.tier2.pl_function_li(tid, auth2.db_id).is_empty(),
         "DROP DATABASE left compiled routines behind"

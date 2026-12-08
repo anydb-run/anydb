@@ -431,6 +431,7 @@ impl<'a> Parser<'a> {
         if_exists,
         name_li: NodeList::EMPTY,
         behavior: None,
+        force: false,
         span: self.span_from(start),
       })));
     }
@@ -442,14 +443,30 @@ impl<'a> Parser<'a> {
     } else {
       None
     };
-    if self.eat_word(word::WITH)? && self.tag() == Tag::LParen {
-      self.skip_balanced_paren()?;
+    let mut force = false;
+    if self.eat_word(word::WITH)? {
+      if kind != DropKind::Database {
+        return Err(self.unexpected());
+      }
+      self.expect_tag(Tag::LParen)?;
+      loop {
+        if self.eat_word(word::FORCE)? {
+          force = true;
+        } else {
+          return Err(self.unexpected());
+        }
+        if !self.eat_tag(Tag::Comma)? {
+          break;
+        }
+      }
+      self.expect_tag(Tag::RParen)?;
     }
     Ok(self.arena.push_stmt(Stmt::Drop(DropStmt {
       kind,
       if_exists,
       name_li,
       behavior,
+      force,
       span: self.span_from(start),
     })))
   }

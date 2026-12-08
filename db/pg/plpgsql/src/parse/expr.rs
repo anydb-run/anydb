@@ -442,6 +442,26 @@ impl<'a> Parser<'a> {
         self.cursor.expect_tag(Tag::RParen)?;
         Ok(expr)
       }
+      TokenKind::LBracket => {
+        // A bracket at operand position is an array constructor, so nested
+        // `ARRAY[[1, 2], [3, 4]]` parses like PostgreSQL.
+        self.cursor.bump()?;
+        let mut item_li = Vec::new();
+        if self.cursor.tag() != Tag::RBracket {
+          loop {
+            item_li.push(self.parse_expr()?);
+            if !self.cursor.eat_tag(Tag::Comma)? {
+              break;
+            }
+          }
+        }
+        let end = self.cursor.span();
+        self.cursor.expect_tag(Tag::RBracket)?;
+        Ok(ExprAst {
+          kind: ExprKind::Array(item_li),
+          span: span.join(end),
+        })
+      }
       _ => {
         let Some(word) = self.cursor.word().map(str::to_owned) else {
           return Err(self.cursor.syntax("expected an expression"));

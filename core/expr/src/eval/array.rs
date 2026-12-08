@@ -1,5 +1,7 @@
 //! Built-in array operators backed by zero-copy [`SqlArrayRef`].
 
+use core::iter::repeat_n;
+
 use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlType};
 
 use super::{
@@ -178,18 +180,7 @@ pub(crate) fn call<'a>(
       }
       Ok(Datum::Null)
     }
-    FuncId::ArrayMake => {
-      let elem_ty = arg_li
-        .iter()
-        .find_map(|datum| datum.sql_type())
-        .unwrap_or(SqlType::Text);
-      let built = SqlArray::from_datum_slice(elem_ty, arg_li)
-        .map_err(|_| Error::InvalidArgument("unsupported array element value"))?;
-      let stored = ctx
-        .alloc_array(built.as_bytes())
-        .ok_or(Error::InvalidArgument("corrupt constructed array"))?;
-      Ok(Datum::Array(stored))
-    }
+    FuncId::ArrayMake => array_make(arg_li, ctx),
     FuncId::ArraySlice => {
       let lhs = arg(arg_li, 0, id)?;
       if lhs.is_null() {
@@ -498,6 +489,127 @@ fn code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {
     9 => (BinaryOp::LikeInsensitive, true),
     _ => return Err(Error::InvalidArgument("quantified operator")),
   })
+}
+
+/// Builds a one- or multi-dimensional array from `ARRAY[...]` elements.
+///
+/// Nested constructors pass inner arrays as parameters, so the element type and
+/// inner dimensions are taken from the first non-NULL array and every sibling
+/// must match, exactly as PostgreSQL validates a multidimensional literal.
+fn array_make<'a>(arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  if !arg_li.iter().any(|datum| matches!(datum, Datum::Array(_))) {
+    let elem_ty = arg_li
+      .iter()
+      .find_map(|datum| datum.sql_type())
+      .unwrap_or(SqlType::Text);
+    let built = SqlArray::from_datum_slice(elem_ty, arg_li)
+      .map_err(|_| Error::InvalidArgument("unsupported array element value"))?;
+    return store_array(ctx, built);
+  }
+  let mut elem_ty = None;
+  let mut inner_dim_li: Option<Vec<i32>> = None;
+  let mut inner_lbound_li: Option<Vec<i32>> = None;
+  for datum in arg_li {
+    match datum {
+      Datum::Array(arr) => {
+        if elem_ty.is_none() {
+          elem_ty = Some(arr.elem_type());
+          inner_dim_li = Some(
+            (0..arr.ndim())
+              .map(|idx| arr.dim_len(idx).unwrap_or(0))
+              .collect(),
+          );
+          inner_lbound_li = Some(
+            (0..arr.ndim())
+              .map(|idx| arr.lbound(idx).unwrap_or(1))
+              .collect(),
+          );
+        } else if elem_ty != Some(arr.elem_type()) {
+          return Err(Error::InvalidArgument(
+            "multidimensional arrays must have array expressions with matching element types",
+          ));
+        } else {
+          let dim_li: Vec<i32> = (0..arr.ndim())
+            .map(|idx| arr.dim_len(idx).unwrap_or(0))
+            .collect();
+          if inner_dim_li.as_ref() != Some(&dim_li) {
+            return Err(Error::InvalidArgument(
+              "multidimensional arrays must have array expressions with matching dimensions",
+            ));
+          }
+        }
+      }
+      Datum::Null => {}
+      _ => {
+        return Err(Error::InvalidArgument(
+          "cannot mix array and non-array expressions in an ARRAY constructor",
+        ));
+      }
+    }
+  }
+  let elem_ty = elem_ty.unwrap_or(SqlType::Text);
+  let inner_dim_li = inner_dim_li.unwrap_or_default();
+  let inner_lbound_li = inner_lbound_li.unwrap_or_default();
+  // An all-empty inner constructor yields PostgreSQL's empty array instead of
+  // an outer dimension with no payload.
+  let (dim_li, lbound_li) = if inner_dim_li.is_empty() {
+    (Vec::new(), Vec::new())
+  } else {
+    let outer = i32::try_from(arg_li.len())
+      .map_err(|_| Error::InvalidArgument("array dimension overflow"))?;
+    let mut dim_li = Vec::with_capacity(inner_dim_li.len() + 1);
+    dim_li.push(outer);
+    dim_li.extend(inner_dim_li);
+    let mut lbound_li = Vec::with_capacity(inner_lbound_li.len() + 1);
+    lbound_li.push(1);
+    lbound_li.extend(inner_lbound_li);
+    (dim_li, lbound_li)
+  };
+  let row_len = dim_li.get(1..).map_or(0_usize, |dims| {
+    dims.iter().fold(1_usize, |acc, &dim| {
+      acc.saturating_mul(usize::try_from(dim).unwrap_or(0))
+    })
+  });
+  let mut flat_li: Vec<OwnedDatum> = Vec::new();
+  for datum in arg_li {
+    match datum {
+      Datum::Array(arr) => {
+        for idx in 0..arr.len() {
+          flat_li.push(match arr.get_datum(idx) {
+            Some(value) => OwnedDatum::from(value),
+            None => arr.get_owned(idx).unwrap_or(OwnedDatum::Null),
+          });
+        }
+      }
+      _ => flat_li.extend(repeat_n(OwnedDatum::Null, row_len)),
+    }
+  }
+  let has_null = flat_li.iter().any(OwnedDatum::is_null);
+  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, has_null, 0)
+    .map_err(|_| Error::InvalidArgument("invalid multidimensional array shape"))?;
+  for item in &flat_li {
+    if item.is_null() {
+      builder
+        .push_null()
+        .map_err(|_| Error::InvalidArgument("invalid multidimensional array shape"))?;
+    } else {
+      builder
+        .push_datum(item.as_datum())
+        .map_err(|_| Error::InvalidArgument("unsupported array element value"))?;
+    }
+  }
+  let built = builder
+    .finish()
+    .map_err(|_| Error::InvalidArgument("invalid multidimensional array shape"))?;
+  store_array(ctx, built)
+}
+
+/// Stores a constructed array in the evaluation context.
+fn store_array<'a>(ctx: &'a EvalCtx<'a>, built: SqlArray) -> Result<Datum<'a>> {
+  let stored = ctx
+    .alloc_array(built.as_bytes())
+    .ok_or(Error::InvalidArgument("corrupt constructed array"))?;
+  Ok(Datum::Array(stored))
 }
 
 fn as_array(datum: Datum<'_>) -> Result<SqlArrayRef<'_>> {

@@ -117,6 +117,42 @@ fn nextval_sequence(default: &str) -> Option<&str> {
   (!name.is_empty()).then_some(name)
 }
 
+/// Whether `user` reaches `target` through two membership sources combined.
+///
+/// Names are folded to lower case and the visited set contains normalized
+/// names, so multi-hop edges that alternate between the session snapshot and
+/// the catalog source still terminate on cycles.
+pub(super) fn role_is_member_multi(
+  first_li: &[(String, String)],
+  second_li: &[(String, String)],
+  user: &str,
+  target: &str,
+) -> bool {
+  let user_lower = user.to_ascii_lowercase();
+  let target_lower = target.to_ascii_lowercase();
+  if user_lower == target_lower {
+    return true;
+  }
+  let mut visited: HashSet<String> = HashSet::default();
+  visited.insert(user_lower.clone());
+  let mut frontier = vec![user_lower];
+  while let Some(current) = frontier.pop() {
+    for (grant, member) in first_li.iter().chain(second_li) {
+      if !member.eq_ignore_ascii_case(&current) {
+        continue;
+      }
+      let grant_lower = grant.to_ascii_lowercase();
+      if grant_lower == target_lower {
+        return true;
+      }
+      if visited.insert(grant_lower.clone()) {
+        frontier.push(grant_lower);
+      }
+    }
+  }
+  false
+}
+
 /// Whether `user` reaches `target` through the tenant role membership graph.
 pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &str) -> bool {
   // Unquoted identifiers fold to lower case and the catalog stores role names
@@ -243,33 +279,62 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if arg_li.iter().any(OwnedDatum::is_null) {
       return Ok(OwnedDatum::Null);
     }
-    let (subject_arg, target_arg, _priv_arg) = if arg_li.len() == 2 {
+    let (subject_arg, target_arg, priv_arg) = if arg_li.len() == 2 {
       (None, &arg_li[0], &arg_li[1])
     } else {
       (Some(&arg_li[0]), &arg_li[1], &arg_li[2])
     };
-    let Some((subject_name, subject_super)) = (match subject_arg {
-      Some(arg) => self.resolve_role_identity(arg),
-      None => Some((
+    // Validate the privilege string before resolving roles, matching
+    // PostgreSQL's `22023` diagnostic for an unknown privilege.
+    let priv_text = datum::as_text(priv_arg).ok_or_else(|| Error::InvalidArgument {
+      function: String::from("pg_has_role"),
+      reason: "privilege is not text",
+    })?;
+    let mut privilege_cnt = 0usize;
+    for part in priv_text.split(',') {
+      let token = part.trim();
+      if token.is_empty() {
+        continue;
+      }
+      if !matches!(
+        token.to_ascii_uppercase().as_str(),
+        "MEMBER" | "USAGE" | "SET"
+      ) {
+        return Err(Error::InvalidArgument {
+          function: String::from("pg_has_role"),
+          reason: "invalid privilege type",
+        });
+      }
+      privilege_cnt = privilege_cnt.saturating_add(1);
+    }
+    if privilege_cnt == 0 {
+      return Err(Error::InvalidArgument {
+        function: String::from("pg_has_role"),
+        reason: "privilege list is empty",
+      });
+    }
+    let (subject_name, subject_super) = match subject_arg {
+      Some(arg) => self
+        .resolve_role_identity(arg)
+        .ok_or_else(|| Error::NotFound(String::from("role")))?,
+      None => (
         self.ctx.session.user_name.clone(),
         self.ctx.session.is_superuser,
-      )),
-    }) else {
-      return Ok(OwnedDatum::Bool(false));
+      ),
     };
-    let Some((target_name, _)) = self.resolve_role_identity(target_arg) else {
-      return Ok(OwnedDatum::Bool(false));
-    };
+    let (target_name, _) = self
+      .resolve_role_identity(target_arg)
+      .ok_or_else(|| Error::NotFound(String::from("role")))?;
     if subject_super {
       return Ok(OwnedDatum::Bool(true));
     }
     let tenant = self.tenant();
-    let is_member = role_is_member(&self.ctx.role_member_li, &subject_name, &target_name)
-      || role_is_member(
-        self.source.role_member_li(tenant),
-        &subject_name,
-        &target_name,
-      );
+    let is_member = role_is_member_multi(
+      &self.ctx.role_member_li,
+      self.source.role_member_li(tenant),
+      &subject_name,
+      &target_name,
+    );
     Ok(OwnedDatum::Bool(is_member))
   }
 
@@ -340,11 +405,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 }
 
 fn format_datum_text(val: &OwnedDatum) -> String {
-  datum::to_text(val).unwrap_or_else(|| match val {
-    OwnedDatum::Uuid(uuid) => uuid.to_string(),
-    OwnedDatum::Inet(inet) => inet.to_string(),
-    _ => String::new(),
-  })
+  // Share the executor's PostgreSQL text output so dates, timestamps, times,
+  // intervals, bytea, jsonb, arrays and vectors never leak debug syntax.
+  anydb_exec::datum_text(val)
 }
 
 #[inline]

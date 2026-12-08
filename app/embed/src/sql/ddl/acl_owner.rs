@@ -1,16 +1,18 @@
-//! `GRANT` / `REVOKE`, `OWNER TO`, `REASSIGN OWNED`, and `DROP OWNED` DDL handlers.
+//! `GRANT` / `REVOKE` DDL dispatch and shared identity helpers, plus the
+//! re-exports of role-wide `REASSIGN OWNED` / `DROP OWNED` helpers.
 
 use anydb_base::{EngineKind, TableId};
 use anydb_parser::{GrantObject, GrantStmt};
 use anydb_tenant::RoleMember;
 
+pub(super) use super::acl_owned::{exec_drop_owned, exec_reassign_owned};
 use super::{
+  acl_owner_to::require_object_owner,
   database_role::require_tenant_admin,
   db_clone::resolve_role_by_name,
   default_acl::{mark_db_acl_strict, parse_table_priv_bits},
   parse_util::node_name,
   prelude::*,
-  storage::drop_one_table_in,
 };
 use crate::engine::{PUBLIC_ROLE_ID, TableAclPayload};
 
@@ -42,6 +44,14 @@ pub(super) async fn exec_grant_stmt(
         continue;
       }
       let target = resolve_role_by_name(engine, auth.tenant_id, granted_name, budget).await?;
+      // Membership in a cluster superuser role is itself a cluster privilege,
+      // so a tenant administrator may never hand it out.
+      if target.scope == RoleScope::ClusterSuperuser && !auth.is_superuser {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!("permission denied to grant role \"{granted_name}\""),
+        ));
+      }
       for member_name in &role_li {
         if member_name.eq_ignore_ascii_case("public") {
           continue;
@@ -87,7 +97,7 @@ pub(super) async fn exec_grant_stmt(
 
   if grant.object == Some(GrantObject::Database) {
     let obj_li = collect_name_li(arena, grant.object_li);
-    if let Some(db_name) = obj_li.last() {
+    for db_name in &obj_li {
       let db_id = engine
         .dir
         .borrow()
@@ -98,26 +108,42 @@ pub(super) async fn exec_grant_stmt(
             format!("database \"{db_name}\" does not exist"),
           )
         })?;
+      require_database_grantor(engine, auth, db_id, db_name)?;
       mark_db_acl_strict(engine, auth.tenant_id, db_id, budget).await?;
-      if !grant.revoke {
-        for grantee in &role_li {
-          if grantee.eq_ignore_ascii_case("public") {
-            continue;
+      for grantee in &role_li {
+        if grantee.eq_ignore_ascii_case("public") {
+          continue;
+        }
+        let mut role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+        if role.scope == RoleScope::ClusterSuperuser {
+          continue;
+        }
+        // The role row stores one database boundary, so a multi-database
+        // grant keeps the last validated database. A revocation only clears
+        // the boundary when it names the database the role currently holds;
+        // revoking another database must never wipe an unrelated grant.
+        let next = if grant.revoke {
+          if role.allowed_db_id == Some(db_id) {
+            None
+          } else {
+            role.allowed_db_id
           }
-          let mut role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
-          if role.scope != RoleScope::ClusterSuperuser && role.allowed_db_id != Some(db_id) {
-            role.allowed_db_id = Some(db_id);
-            engine
-              .alter_role_budget(&role, budget)
-              .await
-              .map_err(store_diag)?;
-          }
+        } else {
+          Some(db_id)
+        };
+        if role.allowed_db_id != next {
+          role.allowed_db_id = next;
+          engine
+            .alter_role_budget(&role, budget)
+            .await
+            .map_err(store_diag)?;
         }
       }
     }
     return Ok(tag);
   }
 
+  validate_object_grant(engine, auth, arena, grant, sql, budget).await?;
   mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
   let mut grantee_id_li = Vec::with_capacity(role_li.len());
   for grantee in &role_li {
@@ -221,249 +247,159 @@ fn resolve_grant_target_tables(
   Vec::new()
 }
 
-/// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_schema_owner(
+/// Requires a grantor to be a superuser, a tenant administrator or the owner of
+/// the database named by `db_id`.
+fn require_database_grantor(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  db_id: anydb_base::DatabaseId,
+  db_name: &str,
+) -> PgResult<()> {
+  if auth.is_superuser || auth.scope != RoleScope::DatabaseScoped {
+    return Ok(());
+  }
+  let owned = engine
+    .dir
+    .borrow()
+    .database_meta(auth.tenant_id, db_id)
+    .is_some_and(|meta| meta.owner_role_id == auth.role_id);
+  if owned {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied for database \"{db_name}\""),
+  ))
+}
+
+/// Validates the target object and grantor privilege of an object-level grant.
+async fn validate_object_grant(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  arena: &AstArena<'_>,
+  grant: &GrantStmt,
+  sql: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let masked = super::role_sql::mask_sql_literals(sql);
+  let name_li = collect_name_li(arena, grant.object_li);
+  // `GRANT ... ON ALL TABLES/SEQUENCES/ROUTINES IN SCHEMA <schema>` carries
+  // the schema name in `object_li`; the schema must exist and the grantor must
+  // own it.
+  if grant.object == Some(GrantObject::Generic) && super::role_sql::has_word_ci(&masked, "all") {
+    for name in &name_li {
+      let _ = require_schema_owner(engine, auth, name)?;
+    }
+    return Ok(());
+  }
+  for name in &name_li {
+    match grant.object {
+      Some(GrantObject::Table) => {
+        let owner = {
+          let dir = engine.dir.borrow();
+          dir
+            .table(auth.tenant_id, auth.db_id, name)
+            .map(|embed| embed.meta.owner)
+        };
+        let Some(owner) = owner else {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_TABLE,
+            format!("relation \"{name}\" does not exist"),
+          ));
+        };
+        if !auth.is_superuser && owner != auth.role_id {
+          return Err(pg_error(
+            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            format!("must be owner of table {name}"),
+          ));
+        }
+      }
+      Some(GrantObject::Sequence) => {
+        let schema_id = engine
+          .dir
+          .borrow()
+          .sequence_li(auth.tenant_id, auth.db_id)
+          .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name))
+          .map(|entry| entry.meta.schema_id);
+        let Some(schema_id) = schema_id else {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("sequence \"{name}\" does not exist"),
+          ));
+        };
+        require_schema_id_owner(engine, auth, schema_id, name)?;
+      }
+      Some(GrantObject::Schema) => {
+        let _ = require_schema_owner(engine, auth, name)?;
+      }
+      Some(GrantObject::Type | GrantObject::Domain) => {
+        let schema_id = engine
+          .dir
+          .borrow()
+          .enum_by_name(auth.tenant_id, auth.db_id, name)
+          .map(|item| item.schema_id);
+        let Some(schema_id) = schema_id else {
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("type \"{name}\" does not exist"),
+          ));
+        };
+        require_schema_id_owner(engine, auth, schema_id, name)?;
+      }
+      _ => {}
+    }
+    // Built-in function names have no routine catalog row, so a function
+    // grant is accepted once the grantee roles themselves resolve.
+  }
+  let _ = budget;
+  Ok(())
+}
+
+/// Requires `schema_name` to exist and be owned by the caller, returning its id.
+fn require_schema_owner(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   schema_name: &str,
-  sql: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let Some(new_owner_name) = parse_owner_to_role(sql) else {
-    return Ok(());
+) -> PgResult<SchemaId> {
+  let found = {
+    let dir = engine.dir.borrow();
+    dir
+      .schema(auth.tenant_id, auth.db_id, schema_name)
+      .map(|schema| (schema.schema_id, schema.owner_role_id))
   };
-  let new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
-  let mut schema = engine
-    .dir
-    .borrow()
-    .schema(auth.tenant_id, auth.db_id, schema_name)
-    .cloned()
-    .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
-  if !auth.is_superuser && schema.owner_role_id != auth.role_id {
+  let Some((schema_id, owner)) = found else {
     return Err(pg_error(
-      SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      format!("must be owner of schema {schema_name}"),
+      "3F000",
+      format!("schema \"{schema_name}\" does not exist"),
     ));
-  }
-  schema.owner_role_id = new_owner;
-  catalog_store::persist_schema_row(&engine.catalog, auth.tenant_id, &schema, budget)
-    .await
-    .map_err(store_diag)?;
-  engine
-    .dir
-    .borrow_mut()
-    .insert_schema(auth.tenant_id, schema);
-  Ok(())
+  };
+  require_object_owner(auth, owner, schema_name)?;
+  Ok(schema_id)
 }
 
-/// Transfers table ownership on `ALTER TABLE <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_table_owner(
+/// Requires the caller to own the schema that contains one object.
+fn require_schema_id_owner(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   schema_id: SchemaId,
-  table_name: &str,
-  action_text: &str,
-  budget: TimeoutBudget,
+  object_name: &str,
 ) -> PgResult<()> {
-  let Some(new_owner_name) = parse_owner_to_role(action_text) else {
-    return Ok(());
-  };
-  let new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
-  let Some(mut embed) = engine
+  let owner = engine
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, table_name)
-    .cloned()
-  else {
+    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .map(|schema| schema.owner_role_id);
+  let Some(owner) = owner else {
     return Err(pg_error(
-      SQLSTATE_UNDEFINED_TABLE,
-      format!("relation \"{table_name}\" does not exist"),
+      "3F000",
+      format!("schema of object \"{object_name}\" does not exist"),
     ));
   };
-  if !auth.is_superuser && embed.meta.owner != auth.role_id {
-    return Err(pg_error(
-      SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      format!("must be owner of table {table_name}"),
-    ));
-  }
-  embed.meta.owner = new_owner;
-  embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-  let part_entry =
-    engine
-      .tier2
-      .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
-  engine
-    .persist_table_meta_with_part(
-      auth.tenant_id,
-      auth.db_id,
-      &embed.meta,
-      part_entry.as_ref(),
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
-  if let Some(slot) =
-    engine
-      .dir
-      .borrow_mut()
-      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, table_name)
-  {
-    slot.meta = embed.meta;
-  }
-  Ok(())
-}
-
-/// Validates and accepts `OWNER TO <role>` on views, materialized views, sequences,
-/// functions, procedures, and aggregates (also updating materialized view backing tables).
-pub(super) async fn exec_owner_to_validated(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  sql: &str,
-  backing_table: Option<TableId>,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let Some(new_owner_name) = parse_owner_to_role(sql) else {
-    return Ok(());
-  };
-  let new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
-  if let Some(table_id) = backing_table {
-    let target = engine
-      .dir
-      .borrow()
-      .table_by_id(auth.tenant_id, auth.db_id, table_id)
-      .map(|e| (e.meta.schema_id, e.meta.name.as_str().to_owned()));
-    if let Some((schema_id, table_name)) = target {
-      let mut updated = engine
-        .dir
-        .borrow()
-        .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-        .cloned();
-      if let Some(embed) = updated.as_mut() {
-        embed.meta.owner = new_owner;
-        engine
-          .persist_table_meta_with_part(auth.tenant_id, auth.db_id, &embed.meta, None, budget)
-          .await
-          .map_err(store_diag)?;
-        if let Some(slot) =
-          engine
-            .dir
-            .borrow_mut()
-            .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-        {
-          slot.meta = embed.meta.clone();
-        }
-      }
-    }
-  }
-  Ok(())
-}
-
-/// Reassigns all schemas and tables owned by `old_role` in the current DB to `new_role`.
-pub(super) async fn exec_reassign_owned(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  sql: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let (old_names, new_name) = parse_reassign_owned(sql)
-    .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "invalid REASSIGN OWNED BY syntax"))?;
-  let new_owner = resolve_role_by_name_or_session(engine, auth, &new_name, budget).await?;
-  let mut old_ids = Vec::with_capacity(old_names.len());
-  for old_name in &old_names {
-    old_ids.push(resolve_role_by_name_or_session(engine, auth, old_name, budget).await?);
-  }
-  reassign_schemas_and_tables(engine, auth, &old_ids, new_owner, budget).await
-}
-
-/// Drops objects owned by the named role(s) in the current database.
-pub(super) async fn exec_drop_owned(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  sql: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let old_names = parse_drop_owned(sql)
-    .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "invalid DROP OWNED BY syntax"))?;
-  let mut old_ids = Vec::with_capacity(old_names.len());
-  for name in &old_names {
-    old_ids.push(resolve_role_by_name_or_session(engine, auth, name, budget).await?);
-  }
-  let drop_targets: Vec<(SchemaId, String)> = {
-    let dir = engine.dir.borrow();
-    dir
-      .table_li(auth.tenant_id, auth.db_id)
-      .filter(|(_, embed)| old_ids.contains(&embed.meta.owner))
-      .map(|(name, embed)| (embed.meta.schema_id, name.to_owned()))
-      .collect()
-  };
-  for (schema_id, table_name) in drop_targets {
-    let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await?;
-  }
-  Ok(())
-}
-
-async fn reassign_schemas_and_tables(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  old_ids: &[RoleId],
-  new_owner: RoleId,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let schemas: Vec<SchemaMeta> = engine
-    .dir
-    .borrow()
-    .schema_li(auth.tenant_id, auth.db_id)
-    .filter(|schema| old_ids.contains(&schema.owner_role_id))
-    .cloned()
-    .collect();
-  for mut schema in schemas {
-    schema.owner_role_id = new_owner;
-    catalog_store::persist_schema_row(&engine.catalog, auth.tenant_id, &schema, budget)
-      .await
-      .map_err(store_diag)?;
-    engine
-      .dir
-      .borrow_mut()
-      .insert_schema(auth.tenant_id, schema);
-  }
-  let tables: Vec<EmbedTable> = engine
-    .dir
-    .borrow()
-    .table_li(auth.tenant_id, auth.db_id)
-    .filter(|(_, embed)| old_ids.contains(&embed.meta.owner))
-    .map(|(_, embed)| embed.clone())
-    .collect();
-  for mut embed in tables {
-    embed.meta.owner = new_owner;
-    embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-    let part_entry =
-      engine
-        .tier2
-        .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
-    engine
-      .persist_table_meta_with_part(
-        auth.tenant_id,
-        auth.db_id,
-        &embed.meta,
-        part_entry.as_ref(),
-        budget,
-      )
-      .await
-      .map_err(store_diag)?;
-    if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
-      auth.tenant_id,
-      auth.db_id,
-      embed.meta.schema_id,
-      embed.meta.name.as_str(),
-    ) {
-      slot.meta = embed.meta;
-    }
-  }
-  Ok(())
+  require_object_owner(auth, owner, object_name)
 }
 
 pub(super) fn parse_owner_to_role(sql: &str) -> Option<String> {
-  let upper = sql.to_ascii_uppercase();
+  let upper = super::role_sql::mask_sql_literals(sql).to_ascii_uppercase();
   let pos = find_kw_pos(&upper, "OWNER TO")?;
   let rest = sql[pos + "OWNER TO".len()..].trim();
   let ident = first_ident_token(rest);
@@ -479,7 +415,7 @@ pub(super) async fn resolve_owner_target(
   resolve_role_by_name_or_session(engine, auth, target, budget).await
 }
 
-async fn resolve_role_by_name_or_session(
+pub(super) async fn resolve_role_by_name_or_session(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   target: &str,
@@ -494,46 +430,6 @@ async fn resolve_role_by_name_or_session(
   resolve_role_by_name(engine, auth.tenant_id, target, budget)
     .await
     .map(|role| role.role_id)
-}
-
-fn parse_reassign_owned(sql: &str) -> Option<(Vec<String>, String)> {
-  let upper = sql.to_ascii_uppercase();
-  let by_pos = find_kw_pos(&upper, "OWNED BY")?;
-  let after_by = sql[by_pos + "OWNED BY".len()..].trim();
-  let after_upper = after_by.to_ascii_uppercase();
-  let to_pos = find_kw_pos(&after_upper, "TO")?;
-  let old_li = split_role_list(&after_by[..to_pos]);
-  let new_role = first_ident_token(after_by[to_pos + 2..].trim());
-  if old_li.is_empty() || new_role.is_empty() {
-    return None;
-  }
-  Some((old_li, new_role))
-}
-
-fn parse_drop_owned(sql: &str) -> Option<Vec<String>> {
-  let upper = sql.to_ascii_uppercase();
-  let by_pos = find_kw_pos(&upper, "OWNED BY")?;
-  let mut rest = sql[by_pos + "OWNED BY".len()..]
-    .trim()
-    .trim_end_matches(';')
-    .trim();
-  let rest_upper = rest.to_ascii_uppercase();
-  for suffix in [" CASCADE", " RESTRICT"] {
-    if rest_upper.ends_with(suffix) {
-      rest = rest[..rest.len() - suffix.len()].trim();
-      break;
-    }
-  }
-  let roles = split_role_list(rest);
-  (!roles.is_empty()).then_some(roles)
-}
-
-fn split_role_list(raw: &str) -> Vec<String> {
-  split_top_level(raw, ',')
-    .into_iter()
-    .map(clean_ident)
-    .filter(|name| !name.is_empty())
-    .collect()
 }
 
 pub(super) fn first_ident_token(raw: &str) -> String {

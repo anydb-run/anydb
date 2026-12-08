@@ -258,7 +258,7 @@ impl EmbedSqlSession {
         };
         match ddl_outcome {
           Ok(Some(tag)) => {
-            if !explicit {
+            if !explicit && !self.defer_autocommit {
               if let Some(txn_rc) = self.txn.take()
                 && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
               {

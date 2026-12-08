@@ -478,7 +478,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "pg_blocking_pids" => Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Int4))),
       "pg_cancel_backend" | "pg_terminate_backend" => {
-        if nullable(arg_li, 0) {
+        // Both overloads are declared `STRICT`: a NULL in any argument,
+        // including the two-argument timeout, yields NULL.
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         self.backend_signal(&lower, arg_li)
@@ -582,6 +584,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 }
 
+mod backend;
 mod misc;
 mod query;
 mod support;

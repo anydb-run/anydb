@@ -224,7 +224,7 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
         assert!(reg.is_installed_in(db2_scope, "hstore"));
       }
 
-      exec(&mut sess_a, "DROP DATABASE txn_b").await?;
+      exec(&mut sess_a, "DROP DATABASE txn_b WITH (FORCE)").await?;
       assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
 
       let reg = node_b.plugin_reg.borrow();

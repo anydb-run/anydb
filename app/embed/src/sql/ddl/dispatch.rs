@@ -3,10 +3,8 @@
 use anydb_base::EngineKind;
 
 use super::{
-  acl_owner::{
-    exec_alter_schema_owner, exec_drop_owned, exec_grant_stmt, exec_owner_to_validated,
-    exec_reassign_owned,
-  },
+  acl_owner::{exec_drop_owned, exec_grant_stmt, exec_reassign_owned},
+  acl_owner_to::{exec_alter_schema_owner, exec_owner_to_validated},
   alter_object::{exec_alter_sequence, exec_alter_view, parse_alter_i64},
   alter_table::exec_alter_table,
   context::{
@@ -17,7 +15,7 @@ use super::{
     exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
     exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
   },
-  default_acl::exec_alter_default_privileges,
+  default_acl::{exec_alter_default_privileges, validate_operator_class},
   drop::{exec_drop, exec_truncate},
   extension::{ExtCreateReq, exec_create_extension},
   extension_install::{ExtAlterReq, exec_alter_extension},
@@ -322,6 +320,7 @@ pub(crate) async fn try_exec_ddl(
             .first()
             .is_some_and(|w| w.eq_ignore_ascii_case("operator")) =>
         {
+          validate_operator_class(engine, auth, sql)?;
           Some(String::from("CREATE OPERATOR CLASS"))
         }
         _ => None,

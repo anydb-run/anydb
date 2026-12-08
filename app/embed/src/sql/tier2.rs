@@ -1,5 +1,7 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
+use core::mem::replace;
+
 use anydb_base::EngineKind;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
@@ -326,17 +328,56 @@ impl EmbedSqlSession {
         pending_ddl_li,
       )
     };
-    if !host_rollback {
-      for ddl_sql in pending_ddl_li {
-        Box::pin(self.dispatch(DispatchReq {
-          sql: &ddl_sql,
-          budget,
-          abort,
-          max_row: None,
-          param_li: Vec::new(),
-          result_fmt_li: &[],
-        }))
-        .await?;
+    if !host_rollback && !pending_ddl_li.is_empty() {
+      // `SECURITY DEFINER` routines must run their queued utility statements
+      // with the definer identity, not the caller's.
+      let caller_auth = replace(&mut self.auth, routine_auth.clone());
+      // In autocommit mode `dispatch` would otherwise commit after the first
+      // queued DDL, leaving earlier DML and DDL durable if a later one fails.
+      // Defer the commit until every queued statement has succeeded.
+      self.defer_autocommit = true;
+      // Catalog writes of a DDL are durable immediately, so reject
+      // deterministic duplicate or malformed statements before any of them
+      // runs. Otherwise an earlier DDL would survive a later failure.
+      let mut ddl_err = ddl::preflight_ddl_li(&self.engine, &routine_auth, &pending_ddl_li).err();
+      if ddl_err.is_none() {
+        for ddl_sql in pending_ddl_li {
+          if let Err(diag) = Box::pin(self.dispatch(DispatchReq {
+            sql: &ddl_sql,
+            budget,
+            abort,
+            max_row: None,
+            param_li: Vec::new(),
+            result_fmt_li: &[],
+          }))
+          .await
+          {
+            ddl_err = Some(diag);
+            break;
+          }
+        }
+      }
+      self.defer_autocommit = false;
+      self.auth = caller_auth;
+      if let Some(diag) = ddl_err {
+        // In autocommit mode the routine transaction is still open, so a
+        // failed DDL must roll back the preceding DML as one statement.
+        if !explicit {
+          if let Some(rc) = self.txn.take() {
+            let _ = rc.lock().await.rollback().await;
+          }
+          self.release_xact_advisory().await;
+          self.gin_discard();
+          self.clear_pending_routine();
+          self.notify_buf.rollback();
+          self.restore_local_guc();
+          self.finish_plugin_txn(false, budget).await;
+          self.txn_read_only = false;
+          self.cursor.clear();
+          self.txn_start = None;
+          self.txn_state = TransactionStatus::Idle;
+        }
+        return Err(diag);
       }
     }
     if host_rollback {

@@ -559,6 +559,15 @@ pub static PROC_LI: &[PgProcRow] = &[
     false
   ),
   p!(
+    11089,
+    "pg_terminate_backend",
+    OidMap::BOOL,
+    &[OidMap::INT4, OidMap::INT8],
+    'f',
+    'v',
+    false
+  ),
+  p!(
     11062,
     "array_agg",
     OidMap::ANY_ARRAY,

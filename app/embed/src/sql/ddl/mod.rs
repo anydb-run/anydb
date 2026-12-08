@@ -1,6 +1,8 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
+mod acl_owned;
 mod acl_owner;
+mod acl_owner_to;
 mod alter_object;
 mod alter_table;
 mod context;
@@ -18,8 +20,10 @@ mod parse_table;
 mod parse_util;
 mod partition_spec;
 mod policy_trigger;
+mod preflight;
 mod prelude;
 mod pubsub;
+mod role_sql;
 mod routine;
 mod schema_type;
 mod storage;
@@ -29,5 +33,6 @@ mod view;
 pub(crate) use self::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
+  preflight::preflight_ddl_li,
   routine::{persist_routine_obj, schema_id_for_name},
 };

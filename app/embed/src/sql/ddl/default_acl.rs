@@ -1,4 +1,5 @@
-//! `ALTER DEFAULT PRIVILEGES`, DB strict-ACL marking, and role default GUC persistence.
+//! `ALTER DEFAULT PRIVILEGES`, DB strict-ACL marking, role default GUC
+//! persistence, and operator-class validation.
 
 use anydb_base::{DatabaseId, TenantId};
 
@@ -22,18 +23,31 @@ pub(super) async fn exec_alter_default_privileges(
   let Some(parsed) = parse_alter_default_priv(sql) else {
     return Ok(());
   };
-  mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
   let owner_id = match parsed.owner_name {
     Some(name) => resolve_owner_target(engine, auth, &name, budget).await?,
     None => auth.role_id,
   };
-  let schema_id = match parsed.schema_name {
-    Some(name) => engine
-      .dir
-      .borrow()
-      .schema(auth.tenant_id, auth.db_id, &name)
-      .map(|s| s.schema_id)
-      .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{name}\" does not exist")))?,
+  let schema_id = match &parsed.schema_name {
+    Some(name) => {
+      let found = engine
+        .dir
+        .borrow()
+        .schema(auth.tenant_id, auth.db_id, name)
+        .map(|schema| (schema.schema_id, schema.owner_role_id));
+      let Some((schema_id, owner)) = found else {
+        return Err(pg_error(
+          "3F000",
+          format!("schema \"{name}\" does not exist"),
+        ));
+      };
+      if !auth.is_superuser && owner != auth.role_id {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!("must be owner of schema {name}"),
+        ));
+      }
+      schema_id
+    }
     None => DEFAULT_SCHEMA_ID,
   };
   let mut grantee_id_li = Vec::with_capacity(parsed.grantee_li.len());
@@ -45,6 +59,7 @@ pub(super) async fn exec_alter_default_privileges(
       grantee_id_li.push(role.role_id);
     }
   }
+  mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
   let bits = if parsed.obj_kind == 0 {
     parse_table_priv_bits(&parsed.priv_li)
   } else {
@@ -181,7 +196,7 @@ struct ParsedDefaultPriv {
 }
 
 fn parse_alter_default_priv(sql: &str) -> Option<ParsedDefaultPriv> {
-  let upper = sql.to_ascii_uppercase();
+  let upper = super::role_sql::mask_sql_literals(sql).to_ascii_uppercase();
   let owner_name = find_kw_pos(&upper, "FOR ROLE")
     .map(|pos| first_ident_token(&sql[pos + "FOR ROLE".len()..]))
     .filter(|s| !s.is_empty());
@@ -228,4 +243,51 @@ fn parse_alter_default_priv(sql: &str) -> Option<ParsedDefaultPriv> {
     obj_kind,
     grantee_li,
   })
+}
+
+/// Validates the schema-qualified name of `CREATE OPERATOR CLASS`.
+pub(super) fn validate_operator_class(
+  engine: &EngineCtx,
+  auth: &SessionIdentity,
+  sql: &str,
+) -> PgResult<()> {
+  let masked = super::role_sql::mask_sql_literals(sql);
+  let Some(pos) = super::role_sql::find_word_ci(&masked, "class") else {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "CREATE OPERATOR CLASS requires a class name",
+    ));
+  };
+  let rest = sql
+    .get(pos + "class".len()..)
+    .unwrap_or_default()
+    .trim_start();
+  let qualified = first_ident_token(rest);
+  if qualified.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "CREATE OPERATOR CLASS requires a class name",
+    ));
+  }
+  let schema_name = qualified
+    .rsplit_once('.')
+    .map_or("public", |(schema, _)| schema);
+  let owner = engine
+    .dir
+    .borrow()
+    .schema(auth.tenant_id, auth.db_id, schema_name)
+    .map(|schema| schema.owner_role_id);
+  let Some(owner) = owner else {
+    return Err(pg_error(
+      "3F000",
+      format!("schema \"{schema_name}\" does not exist"),
+    ));
+  };
+  if !auth.is_superuser && owner != auth.role_id {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("must be owner of schema {schema_name}"),
+    ));
+  }
+  Ok(())
 }

@@ -1,5 +1,7 @@
 //! Nested SQL routine and subquery execution.
 
+use anydb_base::SqlArray;
+
 use super::*;
 
 impl PlSessionHost {
@@ -31,23 +33,38 @@ impl PlSessionHost {
     res
   }
 
-  /// Evaluates every subquery slot referenced by `plan` without an outer row.
+  /// Evaluates every subquery slot referenced by the plan's leaf table.
+  ///
+  /// Only the top-level statement calls this; nested expression evaluation
+  /// passes the exact references reachable from the current expression.
   pub(crate) fn eval_subquery_li(
     &mut self,
     plan: &PlanRef<'_>,
     slot: &SlotValue,
   ) -> PlResult<Vec<OwnedDatum>> {
-    self.eval_subquery_li_with_outer(plan, None, slot)
+    let reference_li = collect_subquery_ref_li(plan);
+    self.eval_subquery_li_with_outer(plan, None, slot, &reference_li)
   }
 
-  /// Evaluates subquery slots referenced by `plan`, prepending `outer_row` to `outer_li` when correlated.
+  /// Evaluates only `reference_li`, prepending `outer_row` to `outer_li` when correlated.
+  ///
+  /// `out` is indexed by the subquery plan node id, so each entry is unique
+  /// across the whole plan and siblings never misalign `OuterRef` depths.
   pub(crate) fn eval_subquery_li_with_outer(
     &mut self,
     plan: &PlanRef<'_>,
     outer_row: Option<&[OwnedDatum]>,
     slot: &SlotValue,
+    reference_li: &[SubqueryRef],
   ) -> PlResult<Vec<OwnedDatum>> {
-    self.eval_subquery_li_filtered(plan, outer_row, slot, Vec::new(), |_| true)
+    self.eval_subquery_li_for_refs(
+      plan,
+      outer_row,
+      slot,
+      slot.subquery_li.clone(),
+      reference_li,
+      |id| anydb_exec::plan_uses_outer(plan, id) || slot.subquery_li.len() <= id.index(),
+    )
   }
 
   /// Evaluates subquery slots whose root plans match `include`, merging into `out`.
@@ -56,17 +73,22 @@ impl PlSessionHost {
     plan: &PlanRef<'_>,
     outer_row: Option<&[OwnedDatum]>,
     slot: &SlotValue,
-    mut out: Vec<OwnedDatum>,
+    out: Vec<OwnedDatum>,
     include: impl Fn(PlanId) -> bool,
   ) -> PlResult<Vec<OwnedDatum>> {
-    let reference_li: Vec<SubqueryRef> = plan
-      .slot_li
-      .iter()
-      .filter_map(|entry| match entry {
-        Slot::Subquery(reference) => Some(reference.clone()),
-        _ => None,
-      })
-      .collect();
+    let reference_li = collect_subquery_ref_li(plan);
+    self.eval_subquery_li_for_refs(plan, outer_row, slot, out, &reference_li, include)
+  }
+
+  fn eval_subquery_li_for_refs(
+    &mut self,
+    plan: &PlanRef<'_>,
+    outer_row: Option<&[OwnedDatum]>,
+    slot: &SlotValue,
+    mut out: Vec<OwnedDatum>,
+    reference_li: &[SubqueryRef],
+    include: impl Fn(PlanId) -> bool,
+  ) -> PlResult<Vec<OwnedDatum>> {
     if reference_li.is_empty() {
       return Ok(out);
     }
@@ -87,7 +109,7 @@ impl PlSessionHost {
     let eval_row = outer_row.unwrap_or(&[]);
 
     for in_pass in [false, true] {
-      for reference in &reference_li {
+      for reference in reference_li {
         let is_in = matches!(reference.kind, SubqueryKind::In | SubqueryKind::RowIn);
         if is_in != in_pass || !include(reference.plan) {
           continue;
@@ -116,7 +138,7 @@ impl PlSessionHost {
               .into_iter()
               .filter_map(|mut row| (!row.is_empty()).then(|| row.remove(0)))
               .collect();
-            anydb_base::SqlArray::from_owned_slice(elem_ty, &item_li)
+            SqlArray::from_owned_slice(elem_ty, &item_li)
               .map(OwnedDatum::Array)
               .map_err(|err| PlError::raise("22000", err.to_string()))?
           }
@@ -153,6 +175,21 @@ impl PlSessionHost {
     }
     Ok(out)
   }
+}
+
+/// Collects deduplicated subquery references declared on `plan`.
+fn collect_subquery_ref_li(plan: &PlanRef<'_>) -> Vec<SubqueryRef> {
+  let mut reference_li: Vec<SubqueryRef> = Vec::new();
+  for entry in plan.slot_li.iter() {
+    if let Slot::Subquery(reference) = entry
+      && !reference_li
+        .iter()
+        .any(|existing| existing.plan == reference.plan)
+    {
+      reference_li.push(reference.clone());
+    }
+  }
+  reference_li
 }
 
 fn eval_in_subquery(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {

@@ -137,3 +137,52 @@ fn truncated_table_value_is_rejected_before_allocation() -> Result<(), Box<dyn E
   assert!(TableMeta::decode(&raw[..raw.len() - 1]).is_err());
   Ok(())
 }
+
+fn base_database() -> DatabaseMeta {
+  DatabaseMeta {
+    pg_oid: 16_384,
+    db_id: DatabaseId::new(2),
+    owner_role_id: RoleId::new(1),
+    name: "db".into(),
+    datlocale: "C".into(),
+    datlocprovider: 'c',
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    timeout_ceiling: TimeoutCeiling::default(),
+    max_conn: 0,
+    is_template: false,
+    allow_connections: true,
+  }
+}
+
+#[test]
+fn database_flags_round_trip_both_bits() -> Result<(), Box<dyn Error>> {
+  let mut db = base_database();
+  db.is_template = true;
+  db.allow_connections = false;
+  let decoded = DatabaseMeta::decode(&db.encode()?)?;
+  assert!(decoded.is_template);
+  assert!(!decoded.allow_connections);
+  Ok(())
+}
+
+#[test]
+fn database_legacy_bytes_default_to_connectable_non_template() -> Result<(), Box<dyn Error>> {
+  let mut raw = base_database().encode()?;
+  // Legacy rows end before the flags byte.
+  raw.pop();
+  let decoded = DatabaseMeta::decode(&raw)?;
+  assert!(!decoded.is_template);
+  assert!(decoded.allow_connections);
+  Ok(())
+}
+
+#[test]
+fn database_reserved_flag_bits_are_rejected() -> Result<(), Box<dyn Error>> {
+  let mut raw = base_database().encode()?;
+  let last = raw.len() - 1;
+  raw[last] |= 0b0000_0100;
+  assert!(DatabaseMeta::decode(&raw).is_err());
+  Ok(())
+}

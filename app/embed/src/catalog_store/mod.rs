@@ -70,6 +70,8 @@ pub(crate) struct LoadedPolicy {
 pub(crate) struct LoadedCatalog {
   pub tenant_li: Vec<(String, TenantId)>,
   pub db_li: Vec<(TenantId, String, DatabaseId)>,
+  /// Full database descriptors kept alongside the name index.
+  pub db_meta_li: Vec<(TenantId, anydb_catalog::DatabaseMeta)>,
   pub schema_li: Vec<(TenantId, SchemaMeta)>,
   pub table_li: Vec<(TenantId, DatabaseId, String, EmbedTable)>,
   pub view_li: Vec<(TenantId, DatabaseId, ViewEntry)>,
@@ -181,6 +183,11 @@ pub(crate) async fn persist_sequence_row(
   );
   catalog.put_seq(&obj, budget).await?;
   Ok(())
+}
+
+/// Decodes the durable cursor state behind one sequence catalog row.
+pub(crate) fn decode_sequence_entry(obj: &MetaObject) -> Result<SequenceEntry> {
+  decode_seq_entry(obj)
 }
 
 pub(crate) async fn delete_sequence_row(
@@ -607,6 +614,7 @@ pub(crate) async fn load_catalog_snapshot(
   let mut loaded = LoadedCatalog {
     tenant_li: Vec::with_capacity(tenant_li.len()),
     db_li: Vec::new(),
+    db_meta_li: Vec::new(),
     schema_li: Vec::new(),
     table_li: Vec::new(),
     view_li: Vec::new(),
@@ -631,6 +639,7 @@ pub(crate) async fn load_catalog_snapshot(
     for db in catalog.list_database_li(tid, budget).await? {
       let db_id = db.db_id;
       loaded.db_li.push((tid, db.name.to_string(), db_id));
+      loaded.db_meta_li.push((tid, db));
       for obj in catalog.list_schema_li(tid, db_id, budget).await? {
         loaded.schema_li.push((tid, decode_schema_meta(&obj)?));
       }

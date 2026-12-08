@@ -486,12 +486,12 @@ pub(super) fn index_class_row<S: MetaSource>(
   })
 }
 
-pub(super) fn view_class_row(view: &ViewMeta) -> Row {
+pub(super) fn view_class_row<S: MetaSource>(source: &S, scope: Scope, view: &ViewMeta) -> Row {
   build_class_row(ClassEntry {
     oid: view.view_id,
     name: view.name.as_str(),
     schema_id: view.schema_id,
-    relowner: 10,
+    relowner: oid_state::owner_pg_oid(source, scope, view.schema_id),
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -506,12 +506,17 @@ pub(super) fn view_class_row(view: &ViewMeta) -> Row {
   })
 }
 
-pub(super) fn sequence_class_row(sequence: &SequenceMeta, oid: u32) -> Row {
+pub(super) fn sequence_class_row<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  sequence: &SequenceMeta,
+  oid: u32,
+) -> Row {
   build_class_row(ClassEntry {
     oid,
     name: sequence.name.as_str(),
     schema_id: sequence.schema_id,
-    relowner: 10,
+    relowner: oid_state::owner_pg_oid(source, scope, sequence.schema_id),
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -549,7 +554,7 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
 ) -> Option<Row> {
   for scope in scope_li {
     if let Some(view) = source.view_by_oid(scope.tenant, scope.db, oid) {
-      return Some(view_class_row(&view));
+      return Some(view_class_row(source, *scope, &view));
     }
   }
   let oid_map = snapshot_oid_map(source, ctx);
@@ -569,7 +574,7 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
       if sequence_oid(&sequence, *scope, index, &oid_map) == oid {
-        return Some(sequence_class_row(&sequence, oid));
+        return Some(sequence_class_row(source, *scope, &sequence, oid));
       }
       index += 1;
     }
@@ -591,7 +596,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
     let mut index = 0;
     while let Some(view) = source.view_at(scope.tenant, scope.db, index) {
       if view.schema_id == schema_id && view.name.as_str() == name {
-        return Some(view_class_row(&view));
+        return Some(view_class_row(source, *scope, &view));
       }
       index += 1;
     }
@@ -615,7 +620,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == name {
         let oid = sequence_oid(&sequence, *scope, index, &oid_map);
-        return Some(sequence_class_row(&sequence, oid));
+        return Some(sequence_class_row(source, *scope, &sequence, oid));
       }
       index += 1;
     }
@@ -646,13 +651,13 @@ pub(super) fn class_row_li<S: MetaSource>(
     }
     let mut view_idx = 0;
     while let Some(view) = source.view_at(scope.tenant, scope.db, view_idx) {
-      out.push(view_class_row(&view));
+      out.push(view_class_row(source, *scope, &view));
       view_idx += 1;
     }
     let mut seq_idx = 0;
     while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, seq_idx) {
       let oid = sequence_oid(&sequence, *scope, seq_idx, &oid_map);
-      out.push(sequence_class_row(&sequence, oid));
+      out.push(sequence_class_row(source, *scope, &sequence, oid));
       seq_idx += 1;
     }
   }

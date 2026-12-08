@@ -271,12 +271,22 @@ pub struct TableExt<'a> {
 pub struct CreateRoleSpec<'a> {
   /// Owning tenant.
   pub tenant_id: TenantId,
-  /// Default database of the role.
-  pub db_id: DatabaseId,
+  /// Database the role may connect to, when the catalog grants one up front.
+  pub allowed_db_id: Option<DatabaseId>,
   /// Role name.
   pub name: &'a str,
   /// Privilege scope.
   pub scope: RoleScope,
+  /// Whether the role may log in.
+  pub can_login: bool,
+  /// `rolcreatedb` equivalent.
+  pub can_create_db: bool,
+  /// `rolcreaterole` equivalent.
+  pub can_create_role: bool,
+  /// `rolbypassrls` equivalent.
+  pub bypass_rls: bool,
+  /// `rolreplication` equivalent.
+  pub can_replicate: bool,
   /// SCRAM verifier, when the role can log in.
   pub scram_verifier: Option<Vec<u8>>,
 }

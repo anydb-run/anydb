@@ -5,8 +5,10 @@
 //! `fuzzystrmatch`, `pgvector` and `hstore`. [`builtin_plugin_set`] assembles
 //! the enabled providers into one [`anydb_plugin_spi::PluginSet`], while SQL
 //! `CREATE EXTENSION` binds directly to the pure-Rust provider with no `.so`
-//! setup. Enabling `pg_abi` only advertises native discovery; the C-ABI host
-//! itself lives in `anydb_pg_abi`.
+//! setup. `pgfdb_pgext` is registered unconditionally because it carries the
+//! base0 operator-class and extension compatibility surface. Enabling `pg_abi`
+//! only advertises native discovery; the C-ABI host itself lives in
+//! `anydb_pg_abi`.
 
 #[cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 mod crypto;

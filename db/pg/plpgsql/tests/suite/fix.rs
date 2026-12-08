@@ -123,3 +123,28 @@ fn foreach_in_array_executes() {
   .expect("FOREACH on NULL executes zero times");
   assert_eq!(res_null.scalar, Some(OwnedDatum::Int4(0)));
 }
+
+#[test]
+fn nested_array_constructors_compile_and_lower() {
+  for body in [
+    "RETURN ARRAY[[1, 2], [3, 4]];",
+    "RETURN ARRAY[ARRAY[1, 2], ARRAY[3, 4]];",
+  ] {
+    let src =
+      format!("CREATE FUNCTION f() RETURNS int[] LANGUAGE plpgsql AS $$ BEGIN {body} END; $$;");
+    let compiled = compile_create(&src).unwrap_or_else(|err| panic!("{body}: {err}"));
+    let mut host = MockHost::default();
+    invoke(&compiled, &mut host, &[], CallCfg::default())
+      .unwrap_or_else(|err| panic!("{body}: {err}"));
+    let nested_cnt = host
+      .eval_li
+      .iter()
+      .filter(|(sql, _)| sql == "ARRAY[$1, $2]")
+      .count();
+    assert!(
+      nested_cnt >= 3,
+      "{body}: expected nested constructors, got {:?}",
+      host.eval_li
+    );
+  }
+}

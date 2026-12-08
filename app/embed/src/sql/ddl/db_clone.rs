@@ -16,7 +16,7 @@ use crate::{
   sql::exec_bridge::row_handle_for_insert,
 };
 
-/// Copies schemas, enums, sequences, tables (+ rows), views, extensions and routines
+/// Copies schemas, enums, tables (+ rows), sequences, views, extensions and routines
 /// from `src_db_id` into the newly created `dst_db_id`.
 pub(super) async fn clone_database_from_template(
   engine: &EngineCtx,
@@ -33,7 +33,7 @@ pub(super) async fn clone_database_from_template(
     ..auth.clone()
   };
 
-  clone_schemas(
+  clone_schema_li(
     engine,
     tenant_id,
     src_db_id,
@@ -42,20 +42,25 @@ pub(super) async fn clone_database_from_template(
     budget,
   )
   .await?;
-  clone_enums(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
-  clone_sequences(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
-  let table_map = clone_tables(
+  let enum_map = clone_enum_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  let table_map = clone_table_li(
     engine,
-    tenant_id,
-    src_db_id,
-    dst_db_id,
-    dst_owner_role_id,
+    CloneScope {
+      tenant_id,
+      src_db_id,
+      dst_db_id,
+      dst_owner_role_id,
+    },
+    &enum_map,
     budget,
   )
   .await?;
-  clone_views(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  clone_extensions(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
-  clone_routines(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
+  // Sequences are cloned after tables so `sequence_auto_key` can resolve any
+  // owned column.
+  clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
+  clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
   clone_acl_state(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   engine.bump_catalog_epoch();
   Ok(())
@@ -123,7 +128,7 @@ async fn clone_acl_state(
   Ok(())
 }
 
-async fn clone_schemas(
+async fn clone_schema_li(
   engine: &EngineCtx,
   tenant_id: TenantId,
   src_db_id: DatabaseId,
@@ -148,20 +153,23 @@ async fn clone_schemas(
   Ok(())
 }
 
-async fn clone_enums(
+/// Clones every enum type and returns the source-to-target OID mapping.
+async fn clone_enum_li(
   engine: &EngineCtx,
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
-) -> PgResult<()> {
+) -> PgResult<HashMap<u32, u32>> {
   let enum_li: Vec<EnumTypeMeta> = engine
     .dir
     .borrow()
     .enum_li(tenant_id, src_db_id)
     .cloned()
     .collect();
+  let mut oid_map = HashMap::with_capacity(enum_li.len());
   for mut item in enum_li {
+    let src_oid = item.pg_oid;
     item.pg_oid = engine
       .alloc_oid(tenant_id, dst_db_id, budget)
       .await
@@ -170,6 +178,7 @@ async fn clone_enums(
       .alloc_oid(tenant_id, dst_db_id, budget)
       .await
       .map_err(store_diag)?;
+    oid_map.insert(src_oid, item.pg_oid);
     catalog_store::persist_enum_row(&engine.catalog, tenant_id, dst_db_id, &item, budget)
       .await
       .map_err(store_diag)?;
@@ -178,10 +187,10 @@ async fn clone_enums(
       .borrow_mut()
       .insert_enum(tenant_id, dst_db_id, item);
   }
-  Ok(())
+  Ok(oid_map)
 }
 
-async fn clone_sequences(
+async fn clone_sequence_li(
   engine: &EngineCtx,
   tenant_id: TenantId,
   src_db_id: DatabaseId,
@@ -195,6 +204,23 @@ async fn clone_sequences(
     .cloned()
     .collect();
   for mut entry in seq_li {
+    // `nextval` advances the in-memory cursor without writing every tick to
+    // the catalog, so a live `called` cursor is newer than the persisted row.
+    // Adopt the durable state only when this process has not allocated a value
+    // yet (for example after `setval` on another node); never replace a live
+    // cursor with a stale `called = false` payload.
+    if !entry.called
+      && let Some(persisted) =
+        persisted_sequence_entry(engine, tenant_id, src_db_id, &entry, budget).await?
+    {
+      entry.current_val = persisted.current_val;
+      entry.called = persisted.called;
+    }
+    let base_val = if entry.called {
+      entry.current_val
+    } else {
+      entry.meta.start.saturating_sub(1)
+    };
     entry.meta.pg_oid = engine
       .alloc_oid(tenant_id, dst_db_id, budget)
       .await
@@ -202,27 +228,20 @@ async fn clone_sequences(
     catalog_store::persist_sequence_row(&engine.catalog, tenant_id, dst_db_id, &entry, budget)
       .await
       .map_err(store_diag)?;
-    if entry.current_val != 0 || entry.meta.start != 1 {
-      let base_val = if entry.called {
-        entry.current_val
-      } else {
-        entry.meta.start.saturating_sub(1)
-      };
-      let (key, kind) = engine
-        .sequence_auto_key(
-          tenant_id,
-          dst_db_id,
-          entry.meta.schema_id,
-          entry.meta.name.as_str(),
-          entry.meta.pg_oid,
-        )
-        .map_err(store_diag)?;
-      engine
-        .auto_id
-        .force_rebase_budget(key, kind, base_val, budget)
-        .await
-        .map_err(store_diag)?;
-    }
+    let (key, kind) = engine
+      .sequence_auto_key(
+        tenant_id,
+        dst_db_id,
+        entry.meta.schema_id,
+        entry.meta.name.as_str(),
+        entry.meta.pg_oid,
+      )
+      .map_err(store_diag)?;
+    engine
+      .auto_id
+      .force_rebase_budget(key, kind, base_val, budget)
+      .await
+      .map_err(store_diag)?;
     engine
       .dir
       .borrow_mut()
@@ -231,14 +250,49 @@ async fn clone_sequences(
   Ok(())
 }
 
-async fn clone_tables(
+/// Reads the durable state behind one in-memory sequence, when a row exists.
+async fn persisted_sequence_entry(
   engine: &EngineCtx,
+  tenant_id: TenantId,
+  src_db_id: DatabaseId,
+  entry: &SequenceEntry,
+  budget: TimeoutBudget,
+) -> PgResult<Option<SequenceEntry>> {
+  let obj_li = engine
+    .catalog
+    .list_seq_li(tenant_id, src_db_id, entry.meta.schema_id, budget)
+    .await
+    .map_err(store_diag)?;
+  for obj in obj_li {
+    if obj.pg_oid == entry.meta.pg_oid {
+      let decoded = catalog_store::decode_sequence_entry(&obj).map_err(store_diag)?;
+      return Ok(Some(decoded));
+    }
+  }
+  Ok(None)
+}
+
+/// Source and target identity of one database clone.
+#[derive(Clone, Copy)]
+struct CloneScope {
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   dst_owner_role_id: RoleId,
+}
+
+async fn clone_table_li(
+  engine: &EngineCtx,
+  scope: CloneScope,
+  enum_map: &HashMap<u32, u32>,
   budget: TimeoutBudget,
 ) -> PgResult<HashMap<TableId, TableId>> {
+  let CloneScope {
+    tenant_id,
+    src_db_id,
+    dst_db_id,
+    dst_owner_role_id,
+  } = scope;
   let table_li: Vec<(String, EmbedTable)> = engine
     .dir
     .borrow()
@@ -246,16 +300,26 @@ async fn clone_tables(
     .map(|(name, embed)| (name.to_owned(), embed.clone()))
     .collect();
   let mut id_map = HashMap::with_capacity(table_li.len());
+  let cfg = SqlTxnCfg::new().with_budget(budget);
+  let mut txn = open_ephemeral_txn(engine, cfg).await?;
   for (table_name, embed) in table_li {
+    let mut column_li = embed.meta.column_li.clone();
+    for column in &mut column_li {
+      if let Some(src_oid) = column.enum_type_oid
+        && let Some(dst_oid) = enum_map.get(&src_oid)
+      {
+        column.enum_type_oid = Some(*dst_oid);
+      }
+    }
     let mut index_li = Vec::with_capacity(embed.meta.index_li.len());
-    for mut idx in embed.meta.index_li.clone() {
-      let idx_oid = engine
+    for mut index in embed.meta.index_li.clone() {
+      let index_oid = engine
         .alloc_oid(tenant_id, dst_db_id, budget)
         .await
         .map_err(store_diag)?;
-      idx.pg_oid = idx_oid;
-      idx.index_id = IndexId::new(u64::from(idx_oid));
-      index_li.push(idx);
+      index.pg_oid = index_oid;
+      index.index_id = IndexId::new(u64::from(index_oid));
+      index_li.push(index);
     }
     let dst_meta = engine
       .create_table_with_ext(
@@ -264,7 +328,7 @@ async fn clone_tables(
         CreateTableSpec {
           schema_id: embed.meta.schema_id,
           name: table_name.clone(),
-          column_li: embed.meta.column_li.clone(),
+          column_li,
           constraint_li: embed.meta.constraint_li.clone(),
           index_li,
           owner: dst_owner_role_id,
@@ -281,8 +345,10 @@ async fn clone_tables(
       .map_err(store_diag)?;
     id_map.insert(embed.meta.table_id, dst_meta.table_id);
 
-    copy_table_rows(engine, &embed.meta, &dst_meta, budget).await?;
+    copy_table_rows(engine, &mut txn, &embed.meta, &dst_meta, budget).await?;
 
+    let policy_li =
+      clone_table_policy_li(engine, tenant_id, dst_db_id, &dst_meta, &embed, budget).await?;
     engine.dir.borrow_mut().insert_table(
       tenant_id,
       dst_db_id,
@@ -290,16 +356,72 @@ async fn clone_tables(
       EmbedTable {
         meta: dst_meta,
         identity_col: embed.identity_col,
-        policy_li: embed.policy_li,
+        policy_li,
         fk_li: embed.fk_li,
       },
     );
   }
+  txn.commit().await.map_err(store_diag)?;
   Ok(id_map)
+}
+
+/// Clones the row-security policies of one table and registers them in Tier-2.
+async fn clone_table_policy_li(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  dst_db_id: DatabaseId,
+  dst_meta: &TableMeta,
+  src: &EmbedTable,
+  budget: TimeoutBudget,
+) -> PgResult<Vec<PolicyMeta>> {
+  let mut out = Vec::with_capacity(src.policy_li.len());
+  for meta in &src.policy_li {
+    let policy_id = u64::from(
+      engine
+        .alloc_oid(tenant_id, dst_db_id, budget)
+        .await
+        .map_err(store_diag)?,
+    );
+    let mut cloned = meta.clone();
+    cloned.table_id = dst_meta.table_id;
+    let policy_cmd = match cloned.command {
+      PolicyCommand::All => PolicyCmd::All,
+      PolicyCommand::Select => PolicyCmd::Select,
+      PolicyCommand::Insert => PolicyCmd::Insert,
+      PolicyCommand::Update => PolicyCmd::Update,
+      PolicyCommand::Delete => PolicyCmd::Delete,
+    };
+    let rls = if cloned.permissive {
+      RlsPolicy::permissive(policy_id, dst_meta.table_id.get(), policy_cmd)
+    } else {
+      RlsPolicy::restrictive(policy_id, dst_meta.table_id.get(), policy_cmd)
+    };
+    catalog_store::persist_policy_row(
+      &engine.catalog,
+      catalog_store::MetaKey {
+        tenant_id,
+        db_id: dst_db_id,
+        schema_id: dst_meta.schema_id,
+        object_id: policy_id,
+      },
+      &cloned,
+      &rls,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+    engine
+      .tier2
+      .record_policy_id(dst_meta.table_id.get(), cloned.name.as_str(), policy_id);
+    engine.tier2.store_policy(dst_meta.table_id.get(), rls);
+    out.push(cloned);
+  }
+  Ok(out)
 }
 
 async fn copy_table_rows(
   engine: &EngineCtx,
+  txn: &mut SqlTxn,
   src_meta: &TableMeta,
   dst_meta: &TableMeta,
   budget: TimeoutBudget,
@@ -307,19 +429,15 @@ async fn copy_table_rows(
   let src_store = TableStore::new(src_meta.clone(), handle_col(src_meta)).map_err(store_diag)?;
   let dst_store = TableStore::new(dst_meta.clone(), handle_col(dst_meta)).map_err(store_diag)?;
   let projection = src_store.full_projection();
-  let cfg = SqlTxnCfg::new().with_budget(budget);
-  let mut txn = open_ephemeral_txn(engine, cfg).await?;
-  let pair_li = pinned(|| src_store.scan(&mut txn, None, None, SCAN_LIMIT, &projection))
+  let pair_li = src_store
+    .scan(txn, None, None, SCAN_LIMIT, &projection)
     .await
     .map_err(store_diag)?;
-  if !pair_li.is_empty() {
-    for (_, value_li) in pair_li {
-      let handle = row_handle_for_insert(engine, dst_meta, &value_li, budget).await?;
-      dst_store
-        .insert(&mut txn, &handle, &value_li)
-        .map_err(store_diag)?;
-    }
-    txn.commit().await.map_err(store_diag)?;
+  for (_, value_li) in pair_li {
+    let handle = row_handle_for_insert(engine, dst_meta, &value_li, budget).await?;
+    dst_store
+      .insert(txn, &handle, &value_li)
+      .map_err(store_diag)?;
   }
   Ok(())
 }
@@ -340,7 +458,7 @@ async fn open_ephemeral_txn(engine: &EngineCtx, cfg: SqlTxnCfg) -> PgResult<SqlT
   }
 }
 
-async fn clone_views(
+async fn clone_view_li(
   engine: &EngineCtx,
   tenant_id: TenantId,
   src_db_id: DatabaseId,
@@ -373,20 +491,20 @@ async fn clone_views(
   Ok(())
 }
 
-async fn clone_extensions(
+async fn clone_extension_li(
   engine: &EngineCtx,
   dst_auth: &SessionIdentity,
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let installed = {
+  let installed_li = {
     let reg = engine.plugin_reg.borrow();
     engine
       .plugin_host
       .installed_extension_li(&reg, tenant_id, src_db_id)
   };
-  for ext in installed {
+  for ext in installed_li {
     if !engine
       .plugin_host
       .is_ext_installed(tenant_id, src_db_id, &ext.name)
@@ -426,7 +544,7 @@ async fn clone_extensions(
   Ok(())
 }
 
-async fn clone_routines(
+async fn clone_routine_li(
   engine: &EngineCtx,
   dst_auth: &SessionIdentity,
   tenant_id: TenantId,

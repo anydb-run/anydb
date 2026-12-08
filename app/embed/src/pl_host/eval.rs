@@ -173,19 +173,25 @@ impl PlSessionHost {
         Ok((format!("SELECT {}", out.len()), out))
       }
       PlanNode::Sort { input, key_li } => {
-        let (_, mut row_li) = self.eval_node(plan, *input, slot)?;
+        let (_, row_li) = self.eval_node(plan, *input, slot)?;
         let slice = plan
           .sort_key_li
           .get(key_li.start as usize..key_li.end as usize)
           .ok_or_else(|| PlError::raise("XX000", "sort key range invalid"))?;
-        let now_micro = self.stmt_now_micro;
-        row_li.sort_by(|left, right| {
+        // Evaluate keys through the host so `ORDER BY` can reference extension
+        // functions and subqueries, then sort the precomputed keys without
+        // borrowing the mutable host inside the comparator.
+        let mut keyed_li: Vec<(Vec<OwnedDatum>, DataRow)> = Vec::with_capacity(row_li.len());
+        for row in row_li {
+          let mut key_li = Vec::with_capacity(slice.len());
           for spec in slice {
-            let lv =
-              eval_expr_at(plan, spec.expr, left, slot, now_micro).unwrap_or(OwnedDatum::Null);
-            let rv =
-              eval_expr_at(plan, spec.expr, right, slot, now_micro).unwrap_or(OwnedDatum::Null);
-            let ord = cmp_datum(&lv, &rv);
+            key_li.push(self.eval_expr_in_host(plan, spec.expr, &row, slot)?);
+          }
+          keyed_li.push((key_li, row));
+        }
+        keyed_li.sort_by(|(left, _), (right, _)| {
+          for (spec, (lv, rv)) in slice.iter().zip(left.iter().zip(right)) {
+            let ord = cmp_datum(lv, rv);
             if ord != Ordering::Equal {
               return if spec.dir == SortDir::Desc {
                 ord.reverse()
@@ -196,6 +202,7 @@ impl PlSessionHost {
           }
           Ordering::Equal
         });
+        let row_li: Vec<DataRow> = keyed_li.into_iter().map(|(_, row)| row).collect();
         Ok((format!("SELECT {}", row_li.len()), row_li))
       }
       PlanNode::Join(join) => {

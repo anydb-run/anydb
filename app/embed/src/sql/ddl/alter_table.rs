@@ -1,7 +1,7 @@
 //! ALTER TABLE column, constraint and partition actions.
 
 use super::{
-  acl_owner::exec_alter_table_owner,
+  acl_owner_to::exec_alter_table_owner,
   alter_object::{
     alter_table_rename, alter_table_set_schema, parse_attach_partition, remap_constraint_for_child,
     remap_index_for_child, rename_column_target, rename_to_target,
@@ -66,17 +66,6 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       {
         return alter_table_rename(engine, auth, schema_id, &table_name, &new_name, budget).await;
       }
-    }
-    if action.kind == AlterActionKind::Owner && arena.list_slice(tbl.action_li).len() == 1 {
-      return exec_alter_table_owner(
-        engine,
-        auth,
-        schema_id,
-        &table_name,
-        action.span.slice(sql),
-        budget,
-      )
-      .await;
     }
   }
   // A single-action `ALTER TABLE` can delegate the column lifecycle to the
@@ -417,6 +406,19 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
           .meta
           .constraint_li
           .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
+      }
+      AlterActionKind::Owner => {
+        // `OWNER TO` may appear alongside other actions; transfer ownership
+        // immediately and mirror it into the descriptor persisted below.
+        if exec_alter_table_owner(engine, auth, schema_id, &table_name, text, budget).await?
+          && let Some(owner) = engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+            .map(|entry| entry.meta.owner)
+        {
+          embed.meta.owner = owner;
+        }
       }
       AlterActionKind::Rename => {
         if let Some((old_n, new_n)) = rename_column_target(text) {

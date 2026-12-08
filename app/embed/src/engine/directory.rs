@@ -749,6 +749,9 @@ impl CatalogDirectory {
     for (tid, name, db_id) in &img.db_li {
       self.insert_database(*tid, name, *db_id);
     }
+    for (tid, meta) in &img.db_meta_li {
+      self.insert_database_meta(*tid, meta.clone());
+    }
     for (tid, schema) in &img.schema_li {
       self.insert_schema(*tid, schema.clone());
     }

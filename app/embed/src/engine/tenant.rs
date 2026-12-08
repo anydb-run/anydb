@@ -595,9 +595,14 @@ impl EngineCtx {
       .create_role_budget(
         CreateRoleSpec {
           tenant_id,
-          db_id,
+          allowed_db_id: Some(db_id),
           name,
           scope,
+          can_login: true,
+          can_create_db: matches!(scope, RoleScope::ClusterSuperuser),
+          can_create_role: matches!(scope, RoleScope::ClusterSuperuser),
+          bypass_rls: matches!(scope, RoleScope::ClusterSuperuser),
+          can_replicate: true,
           scram_verifier,
         },
         TimeoutBudget::empty(),
@@ -613,13 +618,17 @@ impl EngineCtx {
   ) -> Result<TenantRole> {
     let CreateRoleSpec {
       tenant_id,
-      db_id,
+      allowed_db_id,
       name,
       scope,
+      can_login,
+      can_create_db,
+      can_create_role,
+      bypass_rls,
+      can_replicate,
       scram_verifier,
     } = spec;
     let role_id = RoleId::new(seed_id(&format!("{}.role", tenant_id.get()), name));
-    let superuser = matches!(scope, RoleScope::ClusterSuperuser);
     let meta = TenantRole {
       tenant_id,
       role_id,
@@ -628,12 +637,12 @@ impl EngineCtx {
       name: LocalHipStr::from(name),
       credential: scram_verifier.map_or(AuthCredential::None, AuthCredential::ScramSha256),
       scope,
-      allowed_db_id: Some(db_id),
-      can_login: true,
-      can_create_db: superuser,
-      can_create_role: superuser,
-      bypass_rls: superuser,
-      can_replicate: true,
+      allowed_db_id,
+      can_login,
+      can_create_db,
+      can_create_role,
+      bypass_rls,
+      can_replicate,
       conn_limit: -1,
       valid_until_us: None,
       timeout_ceiling: TimeoutCeiling::default(),

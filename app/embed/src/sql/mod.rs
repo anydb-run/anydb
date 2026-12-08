@@ -526,6 +526,9 @@ pub struct EmbedSqlSession {
   /// Wall-clock timestamp fixed for the current statement, in microseconds.
   stmt_now_micro: i64,
   txn_state: TransactionStatus,
+  /// Suppresses dispatch auto-commits while a PL routine flushes its queued
+  /// DDL statements, so the whole routine commits or rolls back as one unit.
+  defer_autocommit: bool,
   /// Whether the last autocommit statement hit the schema fence.
   ///
   /// A real cluster reloads the catalog and replays the statement once; a mock

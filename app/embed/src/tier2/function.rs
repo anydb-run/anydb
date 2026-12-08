@@ -455,6 +455,21 @@ impl Tier2State {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<String> {
+    self.function_schema_name_in(tenant_id, db_id, name, None)
+  }
+
+  /// Schema recorded for one registered routine matching the optional
+  /// `qualifier`, resolved from its signature.
+  ///
+  /// Scans every registered signature instead of stopping at the first name
+  /// match, so `s1.fn` and `s2.fn` stay distinguishable.
+  pub(crate) fn function_schema_name_in(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    name: &str,
+    qualifier: Option<&str>,
+  ) -> Option<String> {
     self
       .func_src_map
       .borrow()
@@ -465,9 +480,12 @@ impl Tier2State {
         }
         let (path, _) = sig.split_once('(')?;
         let (schema, routine) = path.rsplit_once('.')?;
-        routine
-          .eq_ignore_ascii_case(name)
-          .then(|| schema.to_owned())
+        if !routine.eq_ignore_ascii_case(name)
+          || qualifier.is_some_and(|q| !schema.eq_ignore_ascii_case(q))
+        {
+          return None;
+        }
+        Some(schema.to_owned())
       })
   }
 

@@ -181,8 +181,38 @@ impl PlSqlHost for PlSessionHost {
   }
 }
 
+/// Strips leading `--` and nested `/* ... */` comments before keyword scanning.
+fn strip_leading_comment(mut sql: &str) -> &str {
+  loop {
+    sql = sql.trim_start();
+    if let Some(rest) = sql.strip_prefix("--") {
+      sql = rest.split_once('\n').map_or("", |(_, tail)| tail);
+      continue;
+    }
+    if let Some(rest) = sql.strip_prefix("/*") {
+      let mut depth = 1_u32;
+      let mut idx = 0usize;
+      let bytes = rest.as_bytes();
+      while idx < bytes.len() && depth > 0 {
+        if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+          depth = depth.saturating_add(1);
+          idx += 2;
+        } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+          depth -= 1;
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      }
+      sql = rest.get(idx..).unwrap_or("");
+      continue;
+    }
+    return sql;
+  }
+}
+
 fn is_pl_utility_ddl(sql: &str) -> bool {
-  let trimmed = sql.trim_start();
+  let trimmed = strip_leading_comment(sql);
   let kw_end = trimmed
     .as_bytes()
     .iter()

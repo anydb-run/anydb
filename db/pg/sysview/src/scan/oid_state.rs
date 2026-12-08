@@ -770,3 +770,19 @@ pub(super) fn static_type_row_li() -> Vec<Row> {
   }
   out
 }
+
+/// Resolves the `relowner` of a view or sequence through its schema owner,
+/// falling back to the database owner when the schema row is unavailable.
+pub(super) fn owner_pg_oid<S: MetaSource>(source: &S, scope: Scope, schema_id: SchemaId) -> u32 {
+  let role_id = source
+    .schema_by_id(scope.tenant, scope.db, schema_id)
+    .map(|schema| schema.owner_role_id)
+    .or_else(|| {
+      source
+        .database_by_id(scope.tenant, scope.db)
+        .map(|database| database.owner_role_id)
+    });
+  role_id.map_or(10, |role_id| {
+    oid_state::role_pg_oid(source, scope.tenant, role_id)
+  })
+}

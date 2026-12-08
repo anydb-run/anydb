@@ -168,21 +168,33 @@ impl SysViewHostSpi for PgSysViewProvider {
     if let Ok(oid) = trimmed.parse::<u32>() {
       return Ok(oid);
     }
-    let name = trimmed
+    // Quoted identifiers keep their case and unescape `""`; unquoted names
+    // fold to lower case, matching PostgreSQL's identifier rules.
+    let (name, quoted) = match trimmed
       .strip_prefix('"')
       .and_then(|rest| rest.strip_suffix('"'))
-      .map_or_else(|| trimmed.to_ascii_lowercase(), str::to_owned);
-    if name.eq_ignore_ascii_case(PG_CATALOG) {
+    {
+      Some(body) => (body.replace("\"\"", "\""), true),
+      None => (trimmed.to_ascii_lowercase(), false),
+    };
+    let matches = |candidate: &str| {
+      if quoted {
+        candidate == name
+      } else {
+        candidate.eq_ignore_ascii_case(&name)
+      }
+    };
+    if matches(PG_CATALOG) {
       return Ok(schema_pg_oid(SchemaId::new(0)));
     }
-    if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+    if matches(INFORMATION_SCHEMA) {
       return Ok(schema_pg_oid(SchemaId::new(u64::MAX)));
     }
     let tenant = self.ctx.session.tenant_id;
     let db = self.ctx.session.db_id;
     let mut index = 0;
     while let Some(schema) = self.source.schema_at(tenant, db, index) {
-      if schema.name.as_str() == name {
+      if matches(schema.name.as_str()) {
         return Ok(schema_pg_oid(schema.schema_id));
       }
       index += 1;

@@ -257,6 +257,8 @@ pub struct DropStmt {
   pub name_li: NodeList,
   /// `CASCADE`/`RESTRICT`.
   pub behavior: Option<DropBehavior>,
+  /// `DROP DATABASE ... WITH (FORCE)`.
+  pub force: bool,
   /// Source span.
   pub span: Span,
 }

@@ -145,11 +145,14 @@ impl PgTenantAuth {
             .into_iter()
             .find(|db| db.name.as_str() == name)
             .ok_or(BaseError::Catalog("database"))?;
+          // Cache the full descriptor, not just the name, so `pg_database`
+          // keeps `datistemplate`, `datallowconn` and `datdba` accurate on a
+          // cold core.
           self
             .engine
             .dir
             .borrow_mut()
-            .insert_database(tenant_id, name, found.db_id);
+            .insert_database_meta(tenant_id, found.clone());
           found.db_id
         }
       }
@@ -182,9 +185,14 @@ impl PgTenantAuth {
     role: &TenantRole,
     database: &DatabaseMeta,
   ) -> Result<bool, BaseError> {
-    if role.scope == RoleScope::ClusterSuperuser
-      || database.owner_role_id == role.role_id
-      || role.allowed_db_id.is_none()
+    // Only tenant-wide scopes may open every database without an explicit
+    // boundary. A database-scoped role with `allowed_db_id == None` has no
+    // direct access at all; ownership or a granted role membership is
+    // required below.
+    if matches!(
+      role.scope,
+      RoleScope::ClusterSuperuser | RoleScope::TenantAdmin
+    ) || database.owner_role_id == role.role_id
       || role.allowed_db_id == Some(database.db_id)
     {
       return Ok(true);

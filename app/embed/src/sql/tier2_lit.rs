@@ -35,8 +35,29 @@ pub(super) fn looks_literal(arg: &str) -> bool {
     || text.eq_ignore_ascii_case("true")
     || text.eq_ignore_ascii_case("false")
     || quoted_literal_text(text).is_some()
-    || text.parse::<i64>().is_ok()
-    || text.parse::<f64>().is_ok()
+    || is_numeric_literal(text)
+}
+
+/// Whether `text` is a numeric literal rather than a bare identifier.
+///
+/// `f64::from_str` accepts `nan`, `inf` and `infinity`, but PostgreSQL treats
+/// those as column names unless they are quoted; only a leading digit, sign or
+/// decimal point may start a numeric literal.
+fn is_numeric_literal(text: &str) -> bool {
+  let unsigned = text
+    .strip_prefix('+')
+    .or_else(|| text.strip_prefix('-'))
+    .unwrap_or(text);
+  let starts_numeric = unsigned
+    .as_bytes()
+    .first()
+    .is_some_and(|byte| byte.is_ascii_digit())
+    || (unsigned.starts_with('.') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+  if !starts_numeric {
+    return false;
+  }
+  let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
+  cleaned.parse::<i64>().is_ok() || cleaned.parse::<f64>().is_ok()
 }
 
 /// Decodes `text` as exactly one single-quoted literal.
@@ -90,6 +111,9 @@ fn literal_text_datum(raw: &str) -> Option<OwnedDatum> {
   }
   if let Some(inner) = quoted_literal_text(text) {
     return Some(OwnedDatum::Text(inner));
+  }
+  if !is_numeric_literal(text) {
+    return None;
   }
   let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
   cleaned

@@ -590,14 +590,16 @@ pub fn eval_reg_oid_cast<P: SysViewHostSpi>(
   match val {
     OwnedDatum::Null => Ok(OwnedDatum::Null),
     OwnedDatum::Oid(v) => Ok(OwnedDatum::Oid(v)),
-    OwnedDatum::Int1(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(0))),
-    OwnedDatum::Int2(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(0))),
-    OwnedDatum::Int4(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(0))),
-    OwnedDatum::Int8(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(0))),
+    OwnedDatum::Int1(v) => oid_from_i64(i64::from(v)),
+    OwnedDatum::Int2(v) => oid_from_i64(i64::from(v)),
+    OwnedDatum::Int4(v) => oid_from_i64(i64::from(v)),
+    OwnedDatum::Int8(v) => oid_from_i64(v),
     OwnedDatum::Uint1(v) => Ok(OwnedDatum::Oid(u32::from(v))),
     OwnedDatum::Uint2(v) => Ok(OwnedDatum::Oid(u32::from(v))),
     OwnedDatum::Uint4(v) => Ok(OwnedDatum::Oid(v)),
-    OwnedDatum::Uint8(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(u32::MAX))),
+    OwnedDatum::Uint8(v) => u32::try_from(v)
+      .map(OwnedDatum::Oid)
+      .map_err(|_| oid_out_of_range()),
     OwnedDatum::Text(name) => {
       let oid = match target {
         SqlType::Regnamespace => host.resolve_namespace_id(name.as_str())?,
@@ -606,6 +608,21 @@ pub fn eval_reg_oid_cast<P: SysViewHostSpi>(
       Ok(OwnedDatum::Oid(oid))
     }
     _ => Err(Error::Invalid("cannot cast operand to reg* OID type")),
+  }
+}
+
+/// Converts a signed integer to an OID, rejecting negative and overflowing
+/// values instead of silently wrapping them.
+fn oid_from_i64(value: i64) -> Result<OwnedDatum> {
+  u32::try_from(value)
+    .map(OwnedDatum::Oid)
+    .map_err(|_| oid_out_of_range())
+}
+
+fn oid_out_of_range() -> Error {
+  Error::SysView {
+    sqlstate: "22003",
+    message: String::from("OID value is out of range"),
   }
 }
 

@@ -91,7 +91,14 @@ impl PlSessionHost {
     if row.is_empty() || !expr_has_subquery(plan, expr) {
       return Ok(Cow::Borrowed(slot));
     }
-    let subquery_li = self.eval_subquery_li_with_outer(plan, Some(row), slot)?;
+    // Evaluate only the subqueries this expression actually references. The
+    // old code re-ran every slot of the plan, which recursed forever on
+    // mutually nested `EXISTS` chains and re-aligned `OuterRef` depths wrongly.
+    let reference_li = anydb_exec::expr_subquery_li(plan, expr);
+    if reference_li.is_empty() {
+      return Ok(Cow::Borrowed(slot));
+    }
+    let subquery_li = self.eval_subquery_li_with_outer(plan, Some(row), slot, &reference_li)?;
     let mut updated = slot.clone();
     updated.subquery_li = subquery_li;
     Ok(Cow::Owned(updated))

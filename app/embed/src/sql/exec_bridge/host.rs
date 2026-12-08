@@ -1,5 +1,6 @@
 //! System-view and plugin hosts built from session state.
 
+use anydb_plpgsql::Error;
 use anydb_sysview::GucWrite;
 
 use super::{prelude::*, *};
@@ -399,7 +400,7 @@ pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
 }
 
 fn pl_err_to_plugin(err: &anydb_plpgsql::Error) -> PluginErr {
-  if matches!(err, anydb_plpgsql::Error::SequenceRefill) {
+  if matches!(err, Error::SequenceRefill) {
     return plugin_err("XXS01", "sequence refill required");
   }
   plugin_err(static_sqlstate(err.sqlstate()), err.to_string())
