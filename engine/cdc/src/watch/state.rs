@@ -34,6 +34,11 @@ pub(super) struct WatchState {
   pub(super) exact_map: HashMap<Vec<u8>, Vec<usize>>,
   pub(super) prefix_li: Vec<usize>,
   pub(super) prefix_pos: HashMap<usize, usize>,
+  /// Slots of the control-plane metadata subscriptions.
+  ///
+  /// Invalidation publishes walk this index instead of every Valkey waiter.
+  pub(super) sys_meta_li: Vec<usize>,
+  pub(super) sys_meta_pos: HashMap<usize, usize>,
   pub(super) sub_slot_li: Vec<Option<WatchSub>>,
   pub(super) free_li: Vec<usize>,
   pub(super) sub_index: HashMap<WatchId, usize>,
@@ -56,6 +61,8 @@ impl WatchState {
       exact_map: HashMap::new(),
       prefix_li: Vec::new(),
       prefix_pos: HashMap::new(),
+      sys_meta_li: Vec::new(),
+      sys_meta_pos: HashMap::new(),
       sub_slot_li: Vec::new(),
       free_li: Vec::new(),
       sub_index: HashMap::new(),
@@ -86,6 +93,10 @@ impl WatchState {
         self.prefix_li.push(slot);
       }
     }
+    if kind == WatchKind::SysMeta {
+      self.sys_meta_pos.insert(slot, self.sys_meta_li.len());
+      self.sys_meta_li.push(slot);
+    }
     self.sub_index.insert(id, slot);
     id
   }
@@ -97,6 +108,14 @@ impl WatchState {
     let Some(sub) = self.sub_slot_li.get_mut(slot).and_then(Option::take) else {
       return false;
     };
+    if sub.kind == WatchKind::SysMeta
+      && let Some(pos) = self.sys_meta_pos.remove(&slot)
+    {
+      let last = self.sys_meta_li.swap_remove(pos);
+      if pos < self.sys_meta_li.len() {
+        self.sys_meta_pos.insert(last, pos);
+      }
+    }
     match sub.scope {
       WatchScope::Key(key) => {
         if let Some(slot_li) = self.exact_map.get_mut(&key) {

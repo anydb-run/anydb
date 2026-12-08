@@ -3,7 +3,7 @@
 use core::mem;
 
 use anydb_base::Tso;
-use hio::chan::{MAsyncTx, TrySendErr, mpmc};
+use hio::chan::{AsyncTx, TrySendErr, spsc};
 use hio_mesh::{MeshError, WakeMatrix};
 use hio_trait::{CoreId, RemoteWake};
 use ihash::HashMap;
@@ -77,7 +77,7 @@ fn push_target(sub: &WatchSub, mask: &mut [u8], out: &mut Vec<(usize, WatchKind)
 /// target for a later retry and reports [`MeshError::QueueFull`]; it never drops
 /// the event.
 pub(super) fn deliver<W: RemoteWake>(
-  tx_li: &[MAsyncTx<mpmc::Ring<WatchEvent>>],
+  tx_li: &[AsyncTx<spsc::Ring<WatchEvent>>],
   wake: &WakeMatrix<W>,
   scratch: &mut DeliverScratch<'_>,
   origin_core: usize,
@@ -168,14 +168,15 @@ fn payload_for(payload: &WatchPayload) -> WatchPayload {
 /// broadcast once to every worker.
 pub(super) fn collect_sys_target_li(
   sub_slot_li: &[Option<WatchSub>],
+  sys_meta_li: &[usize],
   mask: &mut [u8],
   out: &mut Vec<(usize, WatchKind)>,
 ) -> usize {
   mask.fill(0);
   out.clear();
   let mut matched = 0_usize;
-  for sub in sub_slot_li.iter().flatten() {
-    if sub.kind == WatchKind::SysMeta {
+  for &slot in sys_meta_li {
+    if let Some(sub) = sub_slot_li.get(slot).and_then(Option::as_ref) {
       matched += 1;
       push_target(sub, mask, out);
     }

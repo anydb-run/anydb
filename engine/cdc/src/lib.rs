@@ -11,9 +11,10 @@
 //! - strict `ResolvedTs` ordering with a transaction-aligned spill buffer and
 //!   the `OldValueCache` point-lookup fallback owned by the TiKV client;
 //! - PD 9 GC barrier registration under a keyspace, slot and node-namespaced
-//!   `anydb_ks{id}_{slot}_node_{nonce}_slot_{slot}` identifier;
+//!   `anydb_ks{id}_{slot}_node_{nonce}_slot_{slot}` identifier, installed with
+//!   one atomic `set_gc_barrier` request;
 //! - `txn_source` anti-loop filtering (`1..=15`) plus cross-core key/prefix
-//!   change hooks built from owned `hio::chan` rings.
+//!   change hooks built from owned single-producer `hio::chan` rings.
 //!
 //! ```ignore
 //! use anydb_base::{EngineKind, TimeoutBudget, Tso};

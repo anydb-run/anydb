@@ -1,11 +1,10 @@
 //! Router and worker endpoints of the cross-core watch subsystem.
 
-use core::{cell::RefCell, mem};
-use std::collections::VecDeque;
+use core::mem;
 
 use anydb_base::Tso;
 use hio::{
-  chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc},
+  chan::{AsyncRx, AsyncTx, TrySendErr, spsc},
   rt::tuning::CoreState,
 };
 use hio_mesh::{MeshError, MpscPush, WakeMatrix};
@@ -105,11 +104,14 @@ impl<W: RemoteWake> ChangeWatcher<W> {
       ring_cap,
       core_cnt,
     } = self;
+    // Each worker owns its receive ring so the topology launcher can move the
+    // endpoint to a pinned core before the router starts. The directed SPSC
+    // flavor keeps the router as the only producer of every ring.
     let mut tx_li = Vec::with_capacity(core_cnt);
     let mut worker_li = Vec::with_capacity(core_cnt.saturating_sub(1));
     let mut origin_rx = None;
     for core in 0..core_cnt {
-      let (tx, rx) = mpmc::bounded_async::<WatchEvent>(ring_cap);
+      let (tx, rx) = spsc::bounded_async::<WatchEvent>(ring_cap);
       tx_li.push(tx);
       if core == origin_core {
         origin_rx = Some(rx);
@@ -118,7 +120,6 @@ impl<W: RemoteWake> ChangeWatcher<W> {
           core,
           origin_core,
           rx,
-          lookahead: RefCell::new(VecDeque::new()),
         });
       }
     }
@@ -136,7 +137,6 @@ impl<W: RemoteWake> ChangeWatcher<W> {
         core: origin_core,
         tx_li,
         origin_rx,
-        origin_lookahead: RefCell::new(VecDeque::new()),
         wake,
         state: WatchState::new(core_cnt),
       },
@@ -148,9 +148,8 @@ impl<W: RemoteWake> ChangeWatcher<W> {
 /// Origin-core publication handle produced by [`ChangeWatcher::split`].
 pub struct WatchRouter<W: RemoteWake> {
   core: usize,
-  tx_li: Vec<MAsyncTx<mpmc::Ring<WatchEvent>>>,
-  origin_rx: MAsyncRx<mpmc::Ring<WatchEvent>>,
-  origin_lookahead: RefCell<VecDeque<WatchEvent>>,
+  tx_li: Vec<AsyncTx<spsc::Ring<WatchEvent>>>,
+  origin_rx: AsyncRx<spsc::Ring<WatchEvent>>,
   wake: WakeMatrix<W>,
   state: WatchState,
 }
@@ -248,7 +247,11 @@ impl<W: RemoteWake> WatchRouter<W> {
         &mut state.scratch_target,
       )
     };
-    self.finish_publish(WatchPayload::Key(key.to_vec()), resolved_ts, matched)
+    if matched == 0 {
+      // No subscriber owns this key, so no payload buffer has to be built.
+      return self.finish_publish(None, resolved_ts, matched);
+    }
+    self.finish_publish(Some(WatchPayload::Key(key.to_vec())), resolved_ts, matched)
   }
 
   /// Publishes one control-plane metadata invalidation to every `SysMeta` core.
@@ -270,11 +273,15 @@ impl<W: RemoteWake> WatchRouter<W> {
       let state = &mut self.state;
       collect_sys_target_li(
         &state.sub_slot_li,
+        &state.sys_meta_li,
         &mut state.scratch_mask,
         &mut state.scratch_target,
       )
     };
-    self.finish_publish(WatchPayload::Invalidation(key), resolved_ts, matched)
+    if matched == 0 {
+      return self.finish_publish(None, resolved_ts, matched);
+    }
+    self.finish_publish(Some(WatchPayload::Invalidation(key)), resolved_ts, matched)
   }
 
   /// Publishes up to `max` submitted changes.
@@ -347,21 +354,7 @@ impl<W: RemoteWake> WatchRouter<W> {
   ///
   /// Currently infallible; the signature reserves room for a transport failure.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    let mut taken = 0_usize;
-    {
-      let mut lookahead = self.origin_lookahead.borrow_mut();
-      while taken < max {
-        let Some(event) = lookahead.pop_front() else {
-          break;
-        };
-        out_li.push(event);
-        taken += 1;
-      }
-    }
-    if taken < max {
-      taken += self.origin_rx.try_recv_batch(out_li, max - taken);
-    }
-    Ok(taken)
+    Ok(self.origin_rx.try_recv_batch(out_li, max))
   }
 
   /// Whether the router still owes an event, a retry or a dirty flush.
@@ -370,11 +363,7 @@ impl<W: RemoteWake> WatchRouter<W> {
   ///
   /// Currently infallible; the signature reserves room for a transport failure.
   pub fn has_pending(&self) -> Result<bool> {
-    if !self.origin_lookahead.borrow().is_empty() {
-      return Ok(true);
-    }
-    if let Ok(event) = self.origin_rx.try_recv() {
-      self.origin_lookahead.borrow_mut().push_back(event);
+    if !self.origin_rx.is_empty() {
       return Ok(true);
     }
     let dirty = self.state.sys_meta_dirty.iter().any(Option::is_some);
@@ -410,7 +399,7 @@ impl<W: RemoteWake> WatchRouter<W> {
 
   fn finish_publish(
     &mut self,
-    payload: WatchPayload,
+    payload: Option<WatchPayload>,
     resolved_ts: Tso,
     matched: usize,
   ) -> Result<WatchReport> {
@@ -420,12 +409,12 @@ impl<W: RemoteWake> WatchRouter<W> {
     if let Some(err) = self.flush_sys_dirty(&mut report) {
       error.get_or_insert(err);
     }
-    if matched == 0 {
+    let Some(payload) = payload else {
       return match error {
         Some(err) => Err(err.into()),
         None => Ok(report),
       };
-    }
+    };
     if !self.state.pending_li.is_empty() {
       self.store_pending(payload, resolved_ts, matched, true, &mut error);
       return match error {

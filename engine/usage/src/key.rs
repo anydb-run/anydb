@@ -13,8 +13,8 @@
 //! sweep and an idempotency lookup stay one contiguous TiKV range.
 
 use anydb_base::{EngineKind, KeyBound, KeyRange};
-use anydb_catalog::{table_id_of, table_prefix_with};
-use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP};
+use anydb_catalog::table_id_of;
+use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, push_record_prefix};
 
 use crate::bucket::{UsageKey, UsageTarget};
 
@@ -41,9 +41,12 @@ const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
 const TENANT_KEY_LEN: usize = PREFIX_LEN + TENANT_TAIL_LEN;
 
 /// Builds one record prefix with exact tail capacity.
+///
+/// The prefix is written directly into the inline key buffer, so no temporary
+/// heap vector is allocated for the common engine and tenant key widths.
 fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + tail_len);
-  out.extend_from_slice(&table_prefix_with(table_id, tail_len));
+  push_record_prefix(&mut out, table_id);
   out
 }
 

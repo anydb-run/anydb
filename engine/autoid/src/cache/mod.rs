@@ -5,29 +5,28 @@
 //! and shrinks back when the TTL expires with many rows unused, so a burst costs
 //! O(log step) storage round trips while an idle table keeps its restart gap
 //! below `min_step`. Concurrent allocations of the same key share one in-flight
-//! store call through an `hio::sync::Notify` single-flight queue. The resident
-//! window count is hard bounded by an intrusive LRU over `hio_slab::Slab` and
-//! `ihash::HashMap`, and the backing containers start small and grow lazily.
+//! store call through the shared [`anydb_base::SingleFlight`] queue. The resident
+//! window count is hard bounded by the shared [`anydb_base::BoundedLru`].
 //!
-//! A durable reset (`rebase`, `force_rebase`, `remove`) advances a monotonic
-//! generation fence. A refill that started under an older generation is dropped
-//! on install, so a stale reservation can never move the local cursor below the
-//! authoritative watermark regardless of eviction or invalidation.
+//! A durable reset (`rebase`, `force_rebase`, `remove`) advances a per-key
+//! generation fence. A refill that started under an older generation of its key
+//! is dropped on install, so a stale reservation can never move the local cursor
+//! below the authoritative watermark. Fencing one key never burns the
+//! pre-allocated segments of an unrelated tenant.
 
-mod flight;
 mod state;
 
 use core::cell::RefCell;
 use std::{ops::RangeInclusive, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{FlightLead, SingleFlight, TimeoutBudget, TimeoutKind};
 use anydb_kv::KvError;
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
-
-use self::{
-  flight::{Flight, FlightLead},
-  state::{BatchTake, CacheState, Take},
+use hio::{
+  Either, ReclaimId, select, time::sleep, r#trait::ReclaimHook, try_register_reclaim,
+  unregister_reclaim,
 };
+
+use self::state::{BatchTake, CacheState, Take};
 use crate::{
   error::{AutoIdErr, Result},
   model::{AutoIdCfg, AutoIdKey, AutoIdKind},
@@ -51,10 +50,6 @@ pub struct AutoIdSlot {
   pub step: u64,
   /// Timestamp at which the current window was fetched.
   pub fetched_at_ms: u64,
-  /// Previous recency link.
-  prev: u32,
-  /// Next recency link.
-  next_link: u32,
   /// Whether `[next, end]` still holds identifiers.
   pub has_batch: bool,
 }
@@ -84,7 +79,7 @@ impl ReclaimHook for CacheReclaim {
 
   fn has_reclaim(&self) -> bool {
     let state = self.state.borrow();
-    state.index.len() > state.cap / 2
+    state.resident_len() > state.cap / 2
   }
 }
 
@@ -92,8 +87,21 @@ impl ReclaimHook for CacheReclaim {
 pub struct BoundedAutoIdCache<S: AutoIdStore> {
   store: S,
   state: Rc<RefCell<CacheState>>,
-  flight: Flight,
+  flight: SingleFlight<AutoIdKey>,
   reclaim: Option<ReclaimId>,
+}
+
+/// Leader guard that drops the in-flight marker before waking followers.
+struct LeaderGuard<'a> {
+  _lead: FlightLead<'a, AutoIdKey>,
+  key: AutoIdKey,
+  state: &'a RefCell<CacheState>,
+}
+
+impl Drop for LeaderGuard<'_> {
+  fn drop(&mut self) {
+    self.state.borrow_mut().leader_map.remove(&self.key);
+  }
 }
 
 impl<S: AutoIdStore> BoundedAutoIdCache<S> {
@@ -108,7 +116,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     Ok(Self {
       store,
       state,
-      flight: Flight::new(),
+      flight: SingleFlight::new(),
       reclaim,
     })
   }
@@ -128,26 +136,24 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Resident window count.
   #[inline]
   pub fn len(&self) -> usize {
-    self.state.borrow().index.len()
+    self.state.borrow().resident_len()
   }
 
   /// Whether no window is resident.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.state.borrow().index.is_empty()
+    self.state.borrow().resident_len() == 0
   }
 
-  /// Allocated slab slots, never above the capacity.
+  /// Resident window slots, never above the capacity.
   #[inline]
   pub fn slot_cnt(&self) -> usize {
-    self.state.borrow().slot_li.slot_cnt()
+    self.state.borrow().resident_len()
   }
 
   /// Copies one resident window.
   pub fn slot_of(&self, key: AutoIdKey) -> Option<AutoIdSlot> {
-    let state = self.state.borrow();
-    let idx = state.index.get(&key).copied()?;
-    state.slot_li.get(idx).copied()
+    self.state.borrow().slot_of(key)
   }
 
   /// Allocates one identifier with an empty statement budget.
@@ -176,13 +182,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
           });
         }
         Take::Refill => {
-          if self.flight.enter(key) {
-            let lead = FlightLead::new(&self.flight, key);
+          if let Some(lead) = self.flight.enter(key) {
+            let _guard = LeaderGuard {
+              _lead: lead,
+              key,
+              state: self.state.as_ref(),
+            };
+            self.state.borrow_mut().leader_map.insert(key, ());
             let req = match self.state.borrow().refill_req_one(key, kind) {
               Ok(req) => req,
               Err(err) => return Err(err),
             };
-            let result = self
+            self
               .refill(
                 key,
                 kind,
@@ -193,11 +204,9 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
                 now_ms,
                 budget,
               )
-              .await;
-            drop(lead);
-            result?;
+              .await?;
           } else {
-            self.flight.wait(key).await;
+            self.wait_flight(key, budget).await?;
           }
         }
       }
@@ -227,12 +236,6 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<RangeInclusive<i64>> {
-    if count == 0 {
-      return Err(AutoIdErr::EmptyBatch);
-    }
-    if count > kind.max_val() as u64 {
-      return Err(AutoIdErr::BadCount { count });
-    }
     check_budget(&budget)?;
     loop {
       let outcome = self
@@ -247,13 +250,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
           });
         }
         BatchTake::Refill => {
-          if self.flight.enter(key) {
-            let lead = FlightLead::new(&self.flight, key);
+          if let Some(lead) = self.flight.enter(key) {
+            let _guard = LeaderGuard {
+              _lead: lead,
+              key,
+              state: self.state.as_ref(),
+            };
+            self.state.borrow_mut().leader_map.insert(key, ());
             let req = match self.state.borrow().refill_req_batch(key, kind, count) {
               Ok(req) => req,
               Err(err) => return Err(err),
             };
-            let result = self
+            self
               .refill(
                 key,
                 kind,
@@ -264,11 +272,9 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
                 now_ms,
                 budget,
               )
-              .await;
-            drop(lead);
-            result?;
+              .await?;
           } else {
-            self.flight.wait(key).await;
+            self.wait_flight(key, budget).await?;
           }
         }
       }
@@ -278,10 +284,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Reclaims an unconsumed last identifier of the resident window.
   pub fn try_rollback_last(&self, key: AutoIdKey, allocated_id: i64) -> bool {
     let mut state = self.state.borrow_mut();
-    let Some(idx) = state.index.get(&key).copied() else {
-      return false;
-    };
-    let Some(slot) = state.slot_li.get_mut(idx) else {
+    let Some(slot) = state.slot_mut(key) else {
       return false;
     };
     if !slot.has_batch || allocated_id < slot.batch_start {
@@ -325,10 +328,8 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       .rebase(key, min_next_val, type_max, budget)
       .await?;
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
-    if let Some(idx) = state.index.get(&key).copied()
-      && let Some(slot) = state.slot_li.get_mut(idx)
-    {
+    state.fence_in_flight(key);
+    if let Some(slot) = state.slot_mut(key) {
       // The durable watermark is authoritative: a reset can move it backward,
       // and keeping the old `next` would spin through one refill RPC per step
       // until the local cursor caught up again.
@@ -362,10 +363,8 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       .force_rebase(key, next_val, type_max, budget)
       .await?;
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
-    if let Some(idx) = state.index.get(&key).copied() {
-      state.evict_idx(idx);
-    }
+    state.fence_in_flight(key);
+    state.evict_key(key);
     Ok(watermark)
   }
 
@@ -373,10 +372,8 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   pub async fn remove_budget(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     self.store.remove(key, budget).await?;
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
-    if let Some(idx) = state.index.get(&key).copied() {
-      state.evict_idx(idx);
-    }
+    state.fence_in_flight(key);
+    state.evict_key(key);
     Ok(())
   }
 
@@ -389,7 +386,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   ) -> Result<()> {
     self.store.remove_db(tenant_id, db_id, budget).await?;
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_where(|key| key.tenant_id == tenant_id && key.db_id == db_id);
     state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id);
     Ok(())
   }
@@ -398,7 +395,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   pub async fn remove_tenant_budget(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
     self.store.remove_tenant(tenant_id, budget).await?;
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_where(|key| key.tenant_id == tenant_id);
     state.evict_where(|slot| slot.key.tenant_id == tenant_id);
     Ok(())
   }
@@ -406,25 +403,21 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Drops one resident window.
   pub fn invalidate(&self, key: AutoIdKey) -> bool {
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
-    let Some(idx) = state.index.get(&key).copied() else {
-      return false;
-    };
-    state.evict_idx(idx);
-    true
+    state.fence_in_flight(key);
+    state.evict_key(key)
   }
 
   /// Drops every resident window of one tenant and returns the drop count.
   pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_where(|key| key.tenant_id == tenant_id);
     state.evict_where(|slot| slot.key.tenant_id == tenant_id)
   }
 
   /// Drops every resident window of one `(tenant, database)` pair.
   pub fn invalidate_db(&self, tenant_id: u64, db_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_where(|key| key.tenant_id == tenant_id && key.db_id == db_id);
     state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
   }
 
@@ -435,7 +428,12 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// from the durable watermark before serving another row.
   pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_where(|key| {
+      key.tenant_id == tenant_id
+        && key.db_id == db_id
+        && key.is_column()
+        && key.column_table_id() == table_id
+    });
     state.evict_where(|slot| {
       slot.key.tenant_id == tenant_id
         && slot.key.db_id == db_id
@@ -447,7 +445,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Drops every resident window after a full-cache invalidation.
   pub fn clear(&self) -> usize {
     let mut state = self.state.borrow_mut();
-    state.bump_generation();
+    state.fence_all();
     let dropped = state.trim_to(0);
     state.shrink_if_empty();
     dropped
@@ -477,7 +475,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let generation = self.state.borrow().generation;
+    let generation = self.state.borrow().generation_of(key);
     let type_max = kind.max_val();
     let (start, end) = self
       .store
@@ -494,6 +492,31 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       .borrow_mut()
       .install(generation, key, kind, (start, end, req.step), now_ms);
     Ok(())
+  }
+}
+
+impl<S: AutoIdStore> BoundedAutoIdCache<S> {
+  /// Awaits the current leader under the caller statement budget.
+  ///
+  /// A follower must not outlive its own deadline just because the leader is
+  /// slow, so the wait is raced against the earliest budget ceiling.
+  async fn wait_flight(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
+    let Some(remaining) = budget.remaining_dur(Instant::now()) else {
+      self.flight.wait(&key).await;
+      return check_budget(&budget);
+    };
+    if remaining.is_zero() {
+      return check_budget(&budget);
+    }
+    match select(self.flight.wait(&key), sleep(remaining)).await {
+      Either::Left(()) => check_budget(&budget),
+      Either::Right(()) => {
+        let kind = budget
+          .expired_kind(Instant::now())
+          .unwrap_or(TimeoutKind::Statement);
+        Err(AutoIdErr::Kv(KvError::Timeout(kind)))
+      }
+    }
   }
 }
 

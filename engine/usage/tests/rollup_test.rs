@@ -274,3 +274,43 @@ fn table_prefix(table_id: i64) -> Vec<u8> {
   out.extend_from_slice(b"_r");
   out
 }
+
+#[test]
+fn tenant_total_tracks_prune_and_commit() {
+  let mut rollup = UsageRollup::new();
+  rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 10, 0));
+  rollup.ingest(slice(EngineKind::Pg, 1, 1, 1, 20, 2 * HOUR_MS));
+  assert_eq!(rollup.tenant_total(1).expect("total").sql_cpu_us, 30);
+
+  rollup.prune_before(2, 0);
+  assert_eq!(rollup.tenant_total(1).expect("pruned total").sql_cpu_us, 20);
+
+  rollup.commit_target(UsageTarget::Sys);
+  assert_eq!(rollup.tenant_total(1), None);
+
+  rollup.ingest(slice(EngineKind::Oracle, 2, 1, 1, 40, 3 * HOUR_MS));
+  assert_eq!(
+    rollup.tenant_total(2).expect("second tenant").sql_cpu_us,
+    40
+  );
+  rollup.clear();
+  assert_eq!(rollup.tenant_total(2), None);
+}
+
+#[test]
+fn row_route_groups_every_engine_in_one_pass() {
+  let mut rollup = UsageRollup::new();
+  for (idx, engine) in EngineKind::ALL.into_iter().enumerate() {
+    let cpu_us = u64::try_from(idx).expect("index") + 1;
+    rollup.ingest(slice(engine, 9, 1, 1, cpu_us, 1_000));
+  }
+  let row_li = rollup.row_li();
+  // Two bucket resolutions per engine plus two tenant rows.
+  assert_eq!(row_li.len(), EngineKind::ALL.len() * 2 + 2);
+  let engine_row_cnt = row_li
+    .iter()
+    .filter(|row| matches!(row.target, UsageTarget::Engine(_)))
+    .count();
+  assert_eq!(engine_row_cnt, EngineKind::ALL.len() * 2);
+  assert_eq!(rollup.pending_target_li().len(), EngineKind::ALL.len() + 1);
+}

@@ -1,16 +1,20 @@
 //! Key and prefix change hooks for metadata invalidation and blocked consumers.
 //!
-//! The watcher hands every worker core an owned bounded receiver, so a router
-//! and its workers can be split before the pinned cores start and then moved to
-//! their own threads. The publish path stays ordered: a partially delivered
-//! event keeps its unfinished targets and unwoken cores and is retried before
-//! the intake queue, so a full ring on one worker never loses the wake of a
-//! worker that already accepted the event.
+//! The watcher hands every worker core an owned bounded single-producer
+//! receiver, so a router and its workers can be split before the pinned cores
+//! start and then moved to their own threads. The publish path stays ordered: a
+//! partially delivered event keeps its unfinished targets and unwoken cores and
+//! is retried before the intake queue, so a full ring on one worker never loses
+//! the wake of a worker that already accepted the event.
 //!
 //! Exact-key subscriptions are indexed by key, prefix subscriptions live in a
 //! small separate list, and both are removed in O(1) through slot indices.
+//! Metadata invalidations walk a dedicated `SysMeta` index, so a keyspace with
+//! thousands of Valkey blocking-read waiters never scans them on a DDL.
 //! Publication uses one preallocated per-core kind mask, so a hot write path
-//! allocates nothing until a partial enqueue really has to be retried.
+//! allocates nothing until a partial enqueue really has to be retried. The
+//! receiver can probe `is_empty` without consuming, so no lookahead slot is
+//! needed.
 //!
 //! Control-plane metadata invalidation travels as a compact [`Copy`]
 //! [`InvalidationKey`] instead of a key byte vector, so one `SysMeta` change can
@@ -18,11 +22,10 @@
 //! stays full accumulates one merged [`InvalidationKey::All`] mark and receives
 //! it as soon as the ring recovers, so a slow core never drops an invalidation.
 
-use core::{cell::RefCell, result::Result as CoreResult};
-use std::collections::VecDeque;
+use core::result::Result as CoreResult;
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
-use hio::chan::{MAsyncRx, RecvErr, TryRecvErr, mpmc};
+use hio::chan::{AsyncRx, RecvErr, spsc};
 
 use crate::Result;
 
@@ -265,13 +268,13 @@ struct WatchSub {
 
 /// Bounded receive endpoint of one worker core produced by [`ChangeWatcher::split`].
 ///
-/// The endpoint owns its ring instead of borrowing the matrix, so a topology
-/// launcher can hand one endpoint to each pinned core before it starts running.
+/// The endpoint owns one single-producer ring, so a topology launcher can hand
+/// one endpoint to each pinned core before it starts running. Peeking is
+/// non-destructive, which removes the one-event lookahead entirely.
 pub struct WatchWorker {
   core: usize,
   origin_core: usize,
-  rx: MAsyncRx<mpmc::Ring<WatchEvent>>,
-  lookahead: RefCell<VecDeque<WatchEvent>>,
+  rx: AsyncRx<spsc::Ring<WatchEvent>>,
 }
 
 impl WatchWorker {
@@ -287,15 +290,12 @@ impl WatchWorker {
     self.origin_core
   }
 
-  /// Receives one event, using the lookahead slot first.
+  /// Receives one event.
   ///
   /// # Errors
   ///
   /// Returns [`RecvErr::Closed`] once the router dropped every sender.
   pub async fn recv(&self) -> CoreResult<WatchEvent, RecvErr> {
-    if let Some(event) = self.lookahead.borrow_mut().pop_front() {
-      return Ok(event);
-    }
     self.rx.recv().await
   }
 
@@ -305,21 +305,7 @@ impl WatchWorker {
   ///
   /// Currently infallible; the signature reserves room for a transport failure.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    let mut taken = 0_usize;
-    {
-      let mut lookahead = self.lookahead.borrow_mut();
-      while taken < max {
-        let Some(event) = lookahead.pop_front() else {
-          break;
-        };
-        out_li.push(event);
-        taken += 1;
-      }
-    }
-    if taken < max {
-      taken += self.rx.try_recv_batch(out_li, max - taken);
-    }
-    Ok(taken)
+    Ok(self.rx.try_recv_batch(out_li, max))
   }
 
   /// Whether this core has a queued event.
@@ -328,16 +314,7 @@ impl WatchWorker {
   ///
   /// Currently infallible; the signature reserves room for a transport failure.
   pub fn has_pending(&self) -> Result<bool> {
-    if !self.lookahead.borrow().is_empty() {
-      return Ok(true);
-    }
-    match self.rx.try_recv() {
-      Ok(event) => {
-        self.lookahead.borrow_mut().push_back(event);
-        Ok(true)
-      }
-      Err(TryRecvErr::Empty | TryRecvErr::Closed) => Ok(false),
-    }
+    Ok(!self.rx.is_empty())
   }
 }
 
