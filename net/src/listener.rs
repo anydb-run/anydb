@@ -24,7 +24,10 @@ use crate::{
 /// Socket-level tuning applied to a [`NetListener`] and accepted TCP streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenerCfg {
-  /// Disable Nagle's algorithm on accepted TCP streams.
+  /// Disable Nagle's algorithm on the listening socket.
+  ///
+  /// Linux inherits `TCP_NODELAY` across `accept`, so accepted streams need no
+  /// second `setsockopt`.
   pub nodelay: bool,
   /// `TCP_DEFER_ACCEPT` timeout of the listening socket, in seconds.
   pub tcp_defer_accept: Option<u32>,
@@ -137,7 +140,7 @@ impl NetListener {
   ///
   /// # Errors
   ///
-  /// Forwards the accept or `nodelay` error.
+  /// Forwards the accept or keep-alive error.
   pub async fn accept_raw(&self) -> Result<RawConn> {
     match &self.kind {
       ListenerKind::Tcp(listener) => {
@@ -152,14 +155,6 @@ impl NetListener {
           && let Err(err) = stream.set_tcp_user_timeout(dur)
         {
           log::debug!("anydb_net: TCP_USER_TIMEOUT unavailable: {err:?}");
-        }
-        if self.cfg.nodelay
-          && let Err(err) = stream.set_nodelay(true)
-        {
-          // A peer that already reset the connection must not turn into an
-          // accept-loop stall; the listening socket already requested nodelay,
-          // so the accepted stream normally inherits it.
-          log::debug!("anydb_net: TCP_NODELAY unavailable: {err:?}");
         }
         Ok(RawConn::Tcp(stream, peer))
       }

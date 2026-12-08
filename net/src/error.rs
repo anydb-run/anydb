@@ -45,6 +45,36 @@ pub enum Error {
   /// Transport or pool reached an inconsistent state.
   #[error("{0}")]
   State(&'static str),
+
+  /// A declared frame length cannot hold its own header.
+  #[error("frame length {len} is below the header width {min}")]
+  FrameLength {
+    /// Declared total frame length.
+    len: usize,
+    /// Smallest total length that can hold the header.
+    min: usize,
+  },
+
+  /// A declared frame length exceeds the configured ceiling.
+  #[error("frame length {len} exceeds the limit {limit}")]
+  FrameTooLarge {
+    /// Declared total frame length.
+    len: usize,
+    /// Configured ceiling.
+    limit: usize,
+  },
+
+  /// The peer closed the transport inside a frame.
+  #[error("unexpected end of stream inside a frame")]
+  UnexpectedEof,
+
+  /// The configured receive deadline elapsed before a frame arrived.
+  #[error("receive deadline elapsed")]
+  IdleTimeout,
+
+  /// A cancelled transfer left the stream desynchronized.
+  #[error("a cancelled transfer desynchronized the stream")]
+  Cancelled,
 }
 
 const _: () = assert!(size_of::<Error>() <= 96);
@@ -67,6 +97,11 @@ impl Error {
       Self::Signal(_) => io::ErrorKind::Other,
       Self::NotTcp => io::ErrorKind::InvalidInput,
       Self::IdleWouldBlock => io::ErrorKind::WouldBlock,
+      Self::FrameLength { .. }
+      | Self::FrameTooLarge { .. }
+      | Self::UnexpectedEof
+      | Self::Cancelled => io::ErrorKind::InvalidData,
+      Self::IdleTimeout => io::ErrorKind::TimedOut,
     }
   }
 
@@ -81,6 +116,11 @@ impl Error {
       Self::TlsMaterial => "tls material",
       Self::NotTcp => "not tcp",
       Self::State(label) => label,
+      Self::FrameLength { .. } => "frame length",
+      Self::FrameTooLarge { .. } => "frame too large",
+      Self::UnexpectedEof => "unexpected eof",
+      Self::IdleTimeout => "idle timeout",
+      Self::Cancelled => "cancelled transfer",
     }
   }
 }

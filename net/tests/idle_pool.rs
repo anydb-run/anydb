@@ -66,8 +66,8 @@ impl IdleSessionSpi for MockSession {
 
 #[test]
 fn idle_slot_size_stays_within_limit() {
-  // The three-state overlay enum keeps the slot eight bytes smaller than the
-  // former pair of optional hot and deep pointers.
+  // Tier-2A block index, offset and length are stored inline, so a parked slot
+  // owns no overlay wrapper allocation and still fits the tuned ceiling.
   let size = size_of::<IdleSlot<()>>();
   assert!(size <= 104, "idle slot grew to {size} bytes");
 }

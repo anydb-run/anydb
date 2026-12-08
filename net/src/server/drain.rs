@@ -5,14 +5,16 @@
 //! parked sockets are closed directly instead of being re-adopted into the
 //! reactor, so a peer that never reads its diagnostic cannot pin the core.
 
-use core::cell::RefCell;
+use core::pin::pin;
 use std::{rc::Rc, time::Instant};
 
 use anydb_engine_spi::ProtocolServerSpi;
-use hio::time::timeout;
+use hio::{
+  Either, select,
+  time::{timeout, timeout_at},
+};
 
-use super::{CoreHook, CoreServer, DRAIN_TIMEOUT};
-use crate::NetListener;
+use super::{CoreEvent, CoreHook, CoreServer, DRAIN_TIMEOUT};
 
 /// Parked connections unparked per batch before the deadline is re-checked.
 const SHUTDOWN_DRAIN_BATCH: usize = 64;
@@ -23,7 +25,7 @@ where
   H::Idle: 'static,
 {
   /// Closes the accept gate, drains idle state and aborts stragglers.
-  pub(super) async fn shutdown_drain(&mut self, listener_slot: Rc<RefCell<Option<NetListener>>>) {
+  pub(super) async fn shutdown_drain(&mut self) {
     self.hook.shutdown_started();
     // Closing the gate first stops new sessions from entering while parked
     // connections still receive their shutdown diagnostic.
@@ -34,19 +36,15 @@ where
     // Unauthenticated peers are not covered by the hot-session grace period:
     // a half-open startup cannot make shutdown wait for `shutdown_grace`.
     self.handshake_abort.abort();
-    // The accept task has stopped, so the queue is stable: dropping every
+    // The accept task has stopped, so the inbox is stable: dropping every
     // queued transport releases its handshake permit and socket immediately
     // instead of pinning them until `shutdown_grace` elapses.
-    self.incoming.borrow_mut().clear();
+    self.drop_pending_incoming().await;
     if let Some(task) = self.cancel_task.take() {
       let _ = task.await;
     }
-    // The accept task returns the listener on exit, so the port is released
-    // before the core reports shutdown and a restart cannot hit EADDRINUSE.
-    let listener = listener_slot.borrow_mut().take();
-    if let Some(listener) = listener {
-      let _ = listener.close().await;
-    }
+    // The accept task closed the listener before returning, so the port is
+    // already released and a restart cannot hit EADDRINUSE.
     let deadline = Instant::now() + DRAIN_TIMEOUT;
     loop {
       if Instant::now() >= deadline {
@@ -83,21 +81,51 @@ where
     for id in self.idle.close_remaining() {
       self.close_id(id).await;
     }
-    if timeout(self.cfg.shutdown_grace, self.gate.close())
-      .await
-      .is_err()
-    {
+    // Session tasks publish their completion before they drop their gate
+    // lease, so reaping while the gate drains cannot deadlock on a full inbox.
+    let grace_deadline = Instant::now() + self.cfg.shutdown_grace;
+    if !self.await_gate(grace_deadline).await {
       self.hook.shutdown_abort();
       self.shutdown_abort.abort();
-      if timeout(DRAIN_TIMEOUT, self.gate.close()).await.is_err() {
+      let hard_deadline = Instant::now() + DRAIN_TIMEOUT;
+      if !self.await_gate(hard_deadline).await {
         log::debug!("anydb_net: shutdown drain exceeded {DRAIN_TIMEOUT:?}");
       }
     }
     // Session tasks that finished during the drain published their completion;
     // reaping releases the protocol slots instead of leaking them with the
-    // dropped queue.
-    self.reap_done().await;
-    self.done.borrow_mut().clear();
+    // dropped inbox.
+    self.reap_events().await;
     self.publish_stat();
+  }
+
+  /// Drops every accepted transport still queued and applies queued completions.
+  async fn drop_pending_incoming(&mut self) {
+    loop {
+      match self.events.try_recv() {
+        Ok(CoreEvent::Incoming(_)) => {}
+        Ok(CoreEvent::Done(end)) => self.handle_done(end).await,
+        Err(_) => break,
+      }
+    }
+  }
+
+  /// Waits until every active session released its gate lease, reaping the
+  /// completion inbox on the way so a full inbox never blocks a finishing task.
+  ///
+  /// Returns `false` when `deadline` elapsed first.
+  async fn await_gate(&mut self, deadline: Instant) -> bool {
+    let gate = Rc::clone(&self.gate);
+    let mut close = pin!(gate.close());
+    loop {
+      match select(timeout_at(deadline, close.as_mut()), self.events.recv()).await {
+        Either::Left(Ok(())) => return true,
+        Either::Left(Err(_)) => return false,
+        Either::Right(Some(event)) => self.handle_event(event).await,
+        // The server owns one sender, so a closed inbox means the runtime is
+        // already tearing the server down.
+        Either::Right(None) => return true,
+      }
+    }
   }
 }

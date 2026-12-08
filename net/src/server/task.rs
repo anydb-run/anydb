@@ -4,11 +4,8 @@
 //! or query never delays another connection on the same core. A task reports
 //! completion through the shared queue the main loop reaps.
 
-use core::{
-  cell::{Cell, RefCell},
-  time::Duration,
-};
-use std::{collections::VecDeque, rc::Rc};
+use core::{cell::Cell, time::Duration};
+use std::rc::Rc;
 
 use anydb_engine_spi::{
   HandshakeOutcome, IdleParkReq, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
@@ -90,8 +87,13 @@ pub(super) enum SessionEnd<I> {
   Closed(u64),
 }
 
-/// Shared completion queue every session task publishes into.
-pub(super) type DoneQueue<I> = Rc<RefCell<VecDeque<SessionEnd<I>>>>;
+/// Event published into one core's bounded driver inbox.
+pub(super) enum CoreEvent<I> {
+  /// One accepted transport waiting for a session task.
+  Incoming(IncomingConn),
+  /// One finished session waiting for main-loop bookkeeping.
+  Done(SessionEnd<I>),
+}
 
 /// Protocol handler and lifecycle hook shared by one spawned session task.
 #[derive(Clone, Copy)]

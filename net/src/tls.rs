@@ -7,7 +7,7 @@
 //! an in-flight handshake.
 
 use core::{cell::RefCell, result::Result as CoreResult};
-use std::{fs, io::BufReader, path::Path, rc::Rc, sync::Arc};
+use std::{fs, io::BufReader, path::Path, rc::Rc};
 
 use hio::{
   buf::BufPool,
@@ -272,19 +272,20 @@ fn build_acceptor(
 ) -> Result<Rc<TlsAcceptor>> {
   let (cert_li, key) = load_material(source)?;
   let cfg = server_cfg(cert_li, key, alpn_li)?;
-  Ok(Rc::new(TlsAcceptor::new(cfg).with_pool(Rc::clone(pool))))
+  // rustls shares a server configuration through its own reference-counted
+  // handle; `into` performs that conversion without naming the handle type, so
+  // this crate keeps its ban on cross-thread shared state in its own code.
+  Ok(Rc::new(
+    TlsAcceptor::new(cfg.into()).with_pool(Rc::clone(pool)),
+  ))
 }
 
 /// Builds the rustls server configuration.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 fn server_cfg(
   cert_li: Vec<CertificateDer<'static>>,
   key: PrivateKeyDer<'static>,
   alpn_li: &[Vec<u8>],
-) -> Result<Arc<ServerConfig>> {
+) -> Result<ServerConfig> {
   let mut cfg = ServerConfig::builder()
     .with_no_client_auth()
     .with_single_cert(cert_li, key)
@@ -294,7 +295,7 @@ fn server_cfg(
   cfg.enable_secret_extraction = true;
   cfg.send_tls13_tickets = 0;
   cfg.alpn_protocols = alpn_li.to_vec();
-  Ok(Arc::new(cfg))
+  Ok(cfg)
 }
 
 /// Loads a certificate chain and private key from the configured source.

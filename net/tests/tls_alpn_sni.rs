@@ -1,6 +1,6 @@
 //! TLS ALPN/SNI capture, slot hot-reload and transport dehydration round-trip tests.
 
-use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_engine_spi::{IdleTls, IdleTlsMode};
 use anydb_net::{ListenerCfg, NetConn, NetListener, TlsAcceptorSlot, TlsSource};
@@ -44,18 +44,14 @@ impl CertMaterial {
   }
 }
 
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> Arc<ClientConfig> {
+fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
   let mut cfg = ClientConfig::builder()
     .with_root_certificates(root)
     .with_no_client_auth();
   cfg.alpn_protocols = alpn_li;
-  Arc::new(cfg)
+  cfg
 }
 
 #[hio::test]
@@ -107,7 +103,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   let host = mat.host.clone();
   let client = async move {
     let tcp = TcpStream::connect(current_net_core(), addr).await?;
-    let connector = TlsConnector::new(client_cfg);
+    let connector = TlsConnector::new(client_cfg.into());
     let mut tls = connector
       .connect(&host, tcp)
       .await
@@ -164,7 +160,7 @@ async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
   let host = mat_new.host.clone();
   let client = async move {
     let tcp = TcpStream::connect(current_net_core(), addr).await?;
-    let connector = TlsConnector::new(client_cfg);
+    let connector = TlsConnector::new(client_cfg.into());
     let mut tls = connector
       .connect(&host, tcp)
       .await

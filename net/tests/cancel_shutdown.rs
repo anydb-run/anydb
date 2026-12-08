@@ -1,5 +1,6 @@
 //! Cancel router, stateless derived secret verification and shutdown latch tests.
 
+use core::mem::size_of;
 use std::{io, time::Duration};
 
 use anydb_net::{
@@ -16,6 +17,16 @@ fn init() {
 fn req(pid: u32, secret: &[u8]) -> io::Result<CancelReq> {
   CancelReq::new(pid, secret)
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cancel secret"))
+}
+
+#[test]
+fn cancel_payload_stays_compact() {
+  // Two inline fields and one tag fit in the former 256-byte secret footprint
+  // several times over, and short protocol secrets allocate nothing.
+  let size = size_of::<CancelReq>();
+  assert!(size <= 32, "cancel request grew to {size} bytes");
+  let req = req(1, b"secret").expect("valid cancel secret");
+  assert_eq!(req.secret_slice(), b"secret");
 }
 
 #[test]

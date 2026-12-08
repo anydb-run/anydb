@@ -208,28 +208,21 @@ impl RecvBuf {
       );
     }
     match self {
-      Self::Pooled(inner) => match Slice::new_mut(inner, start, end) {
-        Ok(view) => {
-          let (res, view) = io.read(view).await;
-          (res, Self::Pooled(view.into_inner()))
-        }
-        // The window was validated above, so a rejection here cannot happen;
-        // return a heap fallback instead of panicking on a programming error.
-        Err(_) => (
-          Err(IoError::invalid_input("receive window out of bounds")),
-          Self::Heap(Vec::new()),
-        ),
-      },
-      Self::Heap(vec) => match Slice::new_mut(vec, start, end) {
-        Ok(view) => {
-          let (res, view) = io.read(view).await;
-          (res, Self::Heap(view.into_inner()))
-        }
-        Err(_) => (
-          Err(IoError::invalid_input("receive window out of bounds")),
-          Self::Heap(Vec::new()),
-        ),
-      },
+      Self::Pooled(inner) => {
+        // The window was validated above, so `Slice::new_mut` cannot reject it;
+        // the buffer therefore stays leased instead of falling back to a fresh
+        // heap block that would lose the cached bytes.
+        let view = Slice::new_mut(inner, start, end)
+          .expect("receive window was validated before the slice was built");
+        let (res, view) = io.read(view).await;
+        (res, Self::Pooled(view.into_inner()))
+      }
+      Self::Heap(vec) => {
+        let view = Slice::new_mut(vec, start, end)
+          .expect("receive window was validated before the slice was built");
+        let (res, view) = io.read(view).await;
+        (res, Self::Heap(view.into_inner()))
+      }
     }
   }
 }
