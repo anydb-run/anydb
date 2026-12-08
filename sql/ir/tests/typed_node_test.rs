@@ -2,9 +2,10 @@
 
 use anydb_base::SqlType;
 use anydb_sql_ir::{
-  AutoIncrement, CommentStmt, CommentTarget, ConnectByClause, HierarchyQuery, Ident, IrExpr,
-  NullOrder, ObjectName, OrderByItem, OuterJoinMark, PriorOperand, SetScope, SetStmt, SetofColumn,
-  SetofShape, SortDir, StorageOption, SynonymStmt, TableFunction, UseStmt, VarAssignment,
+  AutoIncrement, BinaryOp, CommentStmt, CommentTarget, ConnectByClause, HierarchyQuery, Ident,
+  IrExpr, NullOrder, ObjectName, OrderByItem, OuterJoinMark, PriorOperand, QueryStmt, SetScope,
+  SetStmt, SetofColumn, SetofShape, SortDir, StorageOption, SynonymStmt, TableFunction, UseStmt,
+  VarAssignment,
 };
 
 fn col(name: &str) -> IrExpr {
@@ -31,12 +32,12 @@ fn synonym_carries_its_namespace_and_replace_flag() {
 fn hierarchy_clause_keeps_prior_and_sibling_key_typed() {
   let prior = PriorOperand::new(col("manager_id"));
   let connect_by = IrExpr::Binary {
-    op: anydb_sql_ir::BinaryOp::Eq,
+    op: BinaryOp::Eq,
     left: Box::new(prior.expr().clone()),
     right: Box::new(col("employee_id")),
   };
   let hierarchy = HierarchyQuery {
-    query: anydb_sql_ir::QueryStmt::default(),
+    query: QueryStmt::default(),
     connect_by: ConnectByClause {
       start_with: Some(Box::new(IrExpr::IsNull {
         expr: Box::new(col("manager_id")),

@@ -14,7 +14,7 @@ use core::{cmp::Ordering, future::Future, mem::take};
 use std::collections::VecDeque;
 
 use anydb_base::{ColId, TimeoutBudget};
-use hipstr::LocalHipStr;
+use hipstr::{HipStr, LocalHipStr};
 
 use crate::error::{Error, Result};
 
@@ -279,11 +279,11 @@ pub struct ConcurrentRefreshOutcome {
 /// Validates the prerequisites of a concurrent refresh.
 pub fn validate_concurrent(view: &MatView) -> Result<&UniqueIndex> {
   if !view.populated {
-    return Err(Error::MatViewNotPopulated(view.name.clone()));
+    return Err(Error::MatViewNotPopulated(HipStr::from(view.name.as_str())));
   }
   view
     .concurrent_index()
-    .ok_or_else(|| Error::NoSuitableUniqueIndex(view.name.clone()))
+    .ok_or_else(|| Error::NoSuitableUniqueIndex(HipStr::from(view.name.as_str())))
 }
 
 /// Publishes a fully built staging table and defers the retired range to GC.

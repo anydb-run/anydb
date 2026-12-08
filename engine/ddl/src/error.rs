@@ -13,7 +13,7 @@ use anydb_base::{
 use anydb_catalog::Error as CatalogError;
 use anydb_kv::KvError;
 use anydb_store::Error as StoreError;
-use hipstr::LocalHipStr;
+use hipstr::HipStr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -104,11 +104,11 @@ pub enum Error {
 
   /// A materialized view cannot be refreshed before it is populated.
   #[error("cannot refresh materialized view \"{0}\" concurrently")]
-  MatViewNotPopulated(LocalHipStr<'static>),
+  MatViewNotPopulated(HipStr<'static>),
 
   /// A concurrent refresh found no non-partial simple-column unique index.
   #[error("cannot refresh materialized view \"{0}\" concurrently: no suitable unique index")]
-  NoSuitableUniqueIndex(LocalHipStr<'static>),
+  NoSuitableUniqueIndex(HipStr<'static>),
 
   /// A concurrent refresh lost the per-view epoch fence.
   #[error("materialized view {view_id} refresh epoch changed from {expected}")]
