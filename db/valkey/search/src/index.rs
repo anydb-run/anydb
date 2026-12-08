@@ -525,7 +525,10 @@ impl SearchIndex {
         field_stat.doc_cnt = field_stat.doc_cnt.saturating_add(1);
         field_stat.total_len = field_stat.total_len.saturating_add(len);
       }
-      txn.put(&stat_key, &encode_stat(field_stat.doc_cnt, field_stat.total_len))?;
+      txn.put(
+        &stat_key,
+        &encode_stat(field_stat.doc_cnt, field_stat.total_len),
+      )?;
     }
     Ok(())
   }

@@ -242,6 +242,61 @@ fn rejects_non_finite_and_mistyped_values() {
 }
 
 #[test]
+fn rejects_duplicate_document_numbers_without_destroying_data() {
+  let engine = engine();
+  block_on(async {
+    engine.create_index(simple_schema()).await.unwrap();
+    engine
+      .add_document(
+        "idx",
+        Document::new(1, "doc:1")
+          .text("title", "alpha")
+          .number("year", 1.0),
+      )
+      .await
+      .unwrap();
+    let err = engine
+      .add_document(
+        "idx",
+        Document::new(1, "doc:2")
+          .text("title", "beta")
+          .number("year", 2.0),
+      )
+      .await
+      .unwrap_err();
+    assert!(matches!(err, Error::DuplicateDocId(1)));
+    // The first key must survive the rejected write untouched.
+    assert_eq!(
+      engine
+        .ft_search("idx", "alpha", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      1
+    );
+    assert_eq!(engine.ft_info("idx").await.unwrap().doc_cnt, 1);
+    // A free number indexes the second key without touching the first.
+    engine
+      .add_document(
+        "idx",
+        Document::new(2, "doc:2")
+          .text("title", "beta")
+          .number("year", 2.0),
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      engine
+        .ft_search("idx", "*", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      2
+    );
+  });
+}
+
+#[test]
 fn failed_update_keeps_previous_document() {
   let engine = engine();
   block_on(async {

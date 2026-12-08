@@ -1,6 +1,8 @@
 mod common;
 
-use anydb_valkey_search::{Document, Error, ParamBag, SearchEngine, SearchReply, VectorMetric};
+use anydb_valkey_search::{
+  Document, Error, IndexSchema, ParamBag, SearchEngine, SearchReply, VectorAlgo, VectorMetric,
+};
 use common::{Fixture, block_on};
 
 fn engine() -> SearchEngine<anydb_kv::MockTiKvClient> {
@@ -270,6 +272,114 @@ fn respects_return_projection_for_knn_scores() {
   let hit = &reply.hit_li[0];
   assert_eq!(hit.field_li.len(), 1);
   assert_eq!(hit.field_li[0].0.as_ref(), "title");
+}
+
+#[test]
+fn honors_descending_distance_sort() {
+  let engine = create("COSINE");
+  let mut param_bag = ParamBag::new();
+  param_bag.insert_blob("blob", blob(&[2.0, 0.0]));
+  let reply = block_on(engine.ft_search(
+    "idx",
+    "*=>[KNN 3 @vec $blob AS score]",
+    &["SORTBY", "score", "DESC"],
+    &param_bag,
+  ))
+  .unwrap();
+  assert_eq!(key_li(&reply), vec!["doc:2", "doc:1", "doc:3"]);
+  assert!(reply.hit_li[0].score > reply.hit_li[2].score);
+}
+
+#[test]
+fn knn_applies_inkey_and_filter_before_truncating() {
+  let engine = engine();
+  block_on(async {
+    let mut schema = IndexSchema::new("idx", anydb_fts_core::TsConfig::Simple).unwrap();
+    schema.add_numeric("price").unwrap();
+    schema
+      .add_vector("vec", VectorAlgo::Hnsw, 2, VectorMetric::L2)
+      .unwrap();
+    engine.create_index(schema).await.unwrap();
+    for doc_id in 1..=6_u64 {
+      engine
+        .add_document(
+          "idx",
+          Document::new(doc_id, &format!("doc:{doc_id}"))
+            .number("price", (doc_id as f64) * 10.0)
+            .vector("vec", vec![doc_id as f32, 0.0]),
+        )
+        .await
+        .unwrap();
+    }
+    let mut param_bag = ParamBag::new();
+    param_bag.insert_blob("blob", blob(&[1.0, 0.0]));
+    // The two nearest vectors are filtered out by INKEYS and FILTER; the
+    // stage must still return the requested two eligible hits.
+    let reply = block_on(engine.ft_search(
+      "idx",
+      "*=>[KNN 2 @vec $blob AS dist]",
+      &[
+        "FILTER", "price", "40", "+inf", "INKEYS", "2", "doc:5", "doc:6", "SORTBY", "dist", "ASC",
+      ],
+      &param_bag,
+    ))
+    .unwrap();
+    assert_eq!(key_li(&reply), vec!["doc:5", "doc:6"]);
+  });
+}
+
+#[test]
+fn return_projects_default_and_aliased_distance_fields() {
+  let engine = create("COSINE");
+  let mut param_bag = ParamBag::new();
+  param_bag.insert_blob("blob", blob(&[2.0, 0.0]));
+  let default = block_on(engine.ft_search(
+    "idx",
+    "*=>[KNN 1 @vec $blob]",
+    &["RETURN", "1", "__vec_score"],
+    &param_bag,
+  ))
+  .unwrap();
+  assert_eq!(default.hit_li[0].field_li[0].0.as_ref(), "__vec_score");
+  let aliased = block_on(engine.ft_search(
+    "idx",
+    "*=>[KNN 1 @vec $blob AS dist]",
+    &["RETURN", "3", "dist", "AS", "my_dist"],
+    &param_bag,
+  ))
+  .unwrap();
+  assert_eq!(aliased.hit_li[0].field_li[0].0.as_ref(), "my_dist");
+}
+
+#[test]
+fn vector_range_scans_every_document() {
+  let engine = engine();
+  block_on(async {
+    let mut schema = IndexSchema::new("idx", anydb_fts_core::TsConfig::Simple).unwrap();
+    schema
+      .add_vector("vec", VectorAlgo::Hnsw, 2, VectorMetric::L2)
+      .unwrap();
+    engine.create_index(schema).await.unwrap();
+    for doc_id in 1..=60_u64 {
+      engine
+        .add_document(
+          "idx",
+          Document::new(doc_id, &format!("doc:{doc_id}")).vector("vec", vec![doc_id as f32, 0.0]),
+        )
+        .await
+        .unwrap();
+    }
+    let mut param_bag = ParamBag::new();
+    param_bag.insert_blob("blob", blob(&[0.0, 0.0]));
+    let reply = block_on(engine.ft_search(
+      "idx",
+      "@vec:[VECTOR_RANGE 400.0 $blob]",
+      &["LIMIT", "0", "100"],
+      &param_bag,
+    ))
+    .unwrap();
+    assert_eq!(reply.total, 20);
+  });
 }
 
 #[test]

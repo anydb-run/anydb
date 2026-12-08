@@ -53,19 +53,17 @@ pub(crate) fn text_leaf_li(
   infield_li: &[Box<str>],
 ) -> Result<Vec<TextLeaf>> {
   let mut out = Vec::new();
-  collect_leaf_li(
-    index,
-    expr,
-    verbatim,
-    no_stopwords,
-    infield_li,
-    &mut out,
-  )?;
+  collect_leaf_li(index, expr, verbatim, no_stopwords, infield_li, &mut out)?;
   Ok(out)
 }
 
 /// Picks the tokenizer applied to one field at query time.
-fn field_tokenizer(index: &SearchIndex, spec: &FieldSpec, verbatim: bool, no_stopwords: bool) -> TsConfig {
+fn field_tokenizer(
+  index: &SearchIndex,
+  spec: &FieldSpec,
+  verbatim: bool,
+  no_stopwords: bool,
+) -> TsConfig {
   if verbatim || no_stopwords {
     TsConfig::Simple
   } else {

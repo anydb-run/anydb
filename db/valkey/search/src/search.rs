@@ -15,7 +15,7 @@ use crate::{
   param::ParamBag,
   plan::{QueryCtx, resolve_param, text_leaf_li},
   query::{Bound, KnnClause, MAX_KNN_K, ParsedQuery, QueryExpr},
-  rank::{ScoringMode, score_node_li},
+  rank::score_node_li,
   record::StoredDoc,
   schema::FieldKind,
   store::batch_get_chunk,

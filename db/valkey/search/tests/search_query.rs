@@ -177,7 +177,7 @@ fn projects_sorts_and_limits_results() {
   let projected = block_on(engine.ft_search(
     "idx",
     "@title:hello",
-    &["RETURN", "1", "title", "AS", "name", "WITHSCORES"],
+    &["RETURN", "3", "title", "AS", "name", "WITHSCORES"],
     &ParamBag::new(),
   ))
   .unwrap();
@@ -320,6 +320,55 @@ fn tokenizes_multilingual_documents() {
       .await
       .unwrap();
     assert_eq!(prefix.total, 2);
+  });
+}
+
+#[test]
+fn matches_nostem_fields_with_an_unstemmed_query() {
+  let engine = engine();
+  block_on(async {
+    engine
+      .ft_create(&[
+        "idx", "LANGUAGE", "english", "SCHEMA", "title", "TEXT", "body", "TEXT", "NOSTEM",
+      ])
+      .await
+      .unwrap();
+    engine
+      .add_document(
+        "idx",
+        Document::new(1, "doc:1")
+          .text("title", "running")
+          .text("body", "running"),
+      )
+      .await
+      .unwrap();
+    // The stemmed title stores `run`, so an English query matches it.
+    assert_eq!(
+      engine
+        .ft_search("idx", "@title:running", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      1
+    );
+    // The NOSTEM body stores `running`; the query must use the simple
+    // tokenizer for this field or no term is produced.
+    assert_eq!(
+      engine
+        .ft_search("idx", "@body:running", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      1
+    );
+    assert_eq!(
+      engine
+        .ft_search("idx", "@body:run", &[], &ParamBag::new())
+        .await
+        .unwrap()
+        .total,
+      0
+    );
   });
 }
 

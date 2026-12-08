@@ -15,7 +15,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod aggregate;
+mod arg;
 mod cfg;
+mod cmd;
 mod codec;
 mod cursor;
 mod document;
@@ -26,11 +28,13 @@ mod index;
 mod jsondoc;
 mod key;
 mod lex;
+mod option;
 mod param;
 mod plan;
 mod query;
 mod rank;
 mod record;
+mod scan;
 mod schema;
 mod search;
 mod store;
@@ -47,6 +51,7 @@ pub use error::{Error, Result};
 pub use expr::{BinOp, Expr, FuncKind, UnOp};
 pub use index::SearchIndex;
 pub use key::{RowScope, ValkeySearchKey};
+pub use option::{Limit, NumericFilter, ReturnSpec, SearchOption, SortOrder, SortSpec};
 pub use param::{ParamBag, ParamValue};
 pub use query::{
   Bound, KnnClause, MAX_KNN_K, MAX_QUERY_DEPTH, MAX_QUERY_LEN, MAX_QUERY_NODE, MAX_QUERY_TOKEN,
@@ -57,9 +62,6 @@ pub use schema::{
   DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_EF_RUNTIME, DEFAULT_HNSW_M, FieldKind, FieldSource,
   FieldSpec, IndexSchema, JsonStep, MAX_FIELD_CNT, MAX_INDEX_NAME_LEN, MAX_VECTOR_DIM, OnKind,
 };
-pub use search::{
-  Limit, NumericFilter, ReturnSpec, SCORE_FIELD, SearchHit, SearchOption, SearchReply, SortOrder,
-  SortSpec,
-};
+pub use search::{SCORE_FIELD, SearchHit, SearchReply};
 pub use value::AggValue;
 pub use vector::{VectorAlgo, VectorMetric, distance as vector_distance};

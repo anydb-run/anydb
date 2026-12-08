@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anydb_fts_core::TsConfig;
 
 use crate::{
-  codec::{Reader, put_raw, put_f32, put_str, put_u32, put_u64},
+  codec::{Reader, put_f32, put_raw, put_str, put_u32, put_u64},
   document::FieldValue,
   error::{Error, Result},
   schema::{FieldKind, FieldSource, FieldSpec, IndexSchema, JsonStep, OnKind},

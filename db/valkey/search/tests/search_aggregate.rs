@@ -2,7 +2,9 @@ use anydb_valkey_search::CursorReply;
 mod common;
 
 use anydb_fts_core::TsConfig;
-use anydb_valkey_search::{AggRow, AggValue, AggregateReply, Document, IndexSchema, SearchEngine};
+use anydb_valkey_search::{
+  AggPipeline, AggRow, AggValue, AggregateReply, Document, IndexSchema, SearchEngine,
+};
 use common::{Fixture, block_on};
 
 fn corpus() -> SearchEngine<anydb_kv::MockTiKvClient> {
@@ -294,6 +296,12 @@ fn applies_scalar_functions() {
 }
 
 #[test]
+fn withcursor_defaults_to_ten_rows() {
+  let pipeline = AggPipeline::parse(&["WITHCURSOR"]).unwrap();
+  assert_eq!(pipeline.cursor_count, 10);
+}
+
+#[test]
 fn cursor_reads_the_next_page() {
   let engine = corpus();
   let first = block_on(engine.ft_aggregate(
@@ -312,5 +320,15 @@ fn cursor_reads_the_next_page() {
     }
     CursorReply::Search(_) => panic!("expected aggregate cursor"),
   }
-  assert!(block_on(engine.ft_cursor_del("idx", cursor)).unwrap());
+  let final_page = block_on(engine.ft_cursor_read("idx", cursor, 5)).unwrap();
+  match final_page {
+    CursorReply::Aggregate(reply) => {
+      assert_eq!(reply.row_li.len(), 1);
+      assert_eq!(number(&reply.row_li[0], "price"), 40.0);
+      assert!(reply.cursor.is_none());
+    }
+    CursorReply::Search(_) => panic!("expected aggregate cursor"),
+  }
+  // The final page deleted the cursor row.
+  assert!(!block_on(engine.ft_cursor_del("idx", cursor)).unwrap());
 }

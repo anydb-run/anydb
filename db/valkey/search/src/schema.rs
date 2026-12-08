@@ -3,6 +3,7 @@
 use anydb_fts_core::TsConfig;
 
 use crate::{
+  arg::ArgReader,
   error::{Error, Result},
   vector::{VectorAlgo, VectorMetric},
 };
@@ -662,50 +663,6 @@ pub fn parse_json_path(raw: &str) -> Result<Vec<JsonStep>> {
     return Err(Error::Schema(Box::from("JSON path selects no field")));
   }
   Ok(step_li)
-}
-
-/// Sequential argument reader with contextual errors.
-struct ArgReader<'a> {
-  arg_li: &'a [&'a str],
-  pos: usize,
-}
-
-impl<'a> ArgReader<'a> {
-  fn new(arg_li: &'a [&'a str]) -> Self {
-    Self { arg_li, pos: 0 }
-  }
-
-  fn has_next(&self) -> bool {
-    self.pos < self.arg_li.len()
-  }
-
-  fn peek(&self) -> Option<&'a str> {
-    self.arg_li.get(self.pos).copied()
-  }
-
-  fn next(&mut self, what: &str) -> Result<&'a str> {
-    let value = self
-      .arg_li
-      .get(self.pos)
-      .copied()
-      .ok_or_else(|| Error::Schema(Box::from(format!("missing {what}"))))?;
-    self.pos += 1;
-    Ok(value)
-  }
-
-  fn peek_is(&self, expected: &str) -> bool {
-    self
-      .arg_li
-      .get(self.pos)
-      .is_some_and(|value| value.eq_ignore_ascii_case(expected))
-  }
-
-  fn usize(&mut self, what: &str) -> Result<usize> {
-    let raw = self.next(what)?;
-    raw
-      .parse::<usize>()
-      .map_err(|_| Error::Schema(Box::from(format!("invalid {what}"))))
-  }
 }
 
 /// Rejects empty, oversized and whitespace-carrying index names.
