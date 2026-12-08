@@ -15,8 +15,8 @@ use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
-  CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_REPL_SLOT, table_boundary,
-  table_prefix_with,
+  CancelReason, CancelSignal, NodeLease, SYS_CANCEL_SIGNAL, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
+  table_boundary, table_prefix_with,
 };
 use anydb_cdc::{
   CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, PipelineCfg, Result as CdcResult,
@@ -720,6 +720,12 @@ impl EmbedClusterCdc {
     let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
     cfg.old_value = false;
     cfg.filter_loop = false;
+    // The listener only projects `SYS_NOTIFY_LOG` rows. Narrowing the range
+    // stops every core from decoding user-row writes during a write burst.
+    cfg = cfg.with_key_range(
+      table_boundary(SYS_NOTIFY_LOG),
+      table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
+    );
     if let Some(client) = &engine.real_client {
       Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg)))
     } else {

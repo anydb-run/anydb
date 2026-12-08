@@ -97,6 +97,7 @@ use conflict::{
   ConflictProbe, UpdateProbe, check_insert_partial_unique, check_update_partial_unique,
   find_conflict, find_update_conflict, has_partial_unique,
 };
+pub(crate) use constraint::validate_fast_update_row;
 use constraint::{ValidateReq, validate_row_constraint};
 use copy::run_copy;
 use default::apply_default_li;

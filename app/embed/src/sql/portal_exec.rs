@@ -67,7 +67,13 @@ impl EmbedSqlSession {
                 && cached.role_id == self.auth.role_id
                 && cached.bypass_rls == self.bypass_rls
             })
-            .map(|cached| (Rc::clone(&cached.plan), cached.point_fast.clone()));
+            .map(|cached| {
+              (
+                Rc::clone(&cached.plan),
+                cached.point_fast.clone(),
+                cached.point_update.clone(),
+              )
+            });
           (
             bound.stmt.clone(),
             Rc::clone(&prepared.trimmed_sql),
@@ -88,12 +94,13 @@ impl EmbedSqlSession {
           }
           self.reset_output();
           let catalog = self.catalog_snapshot(budget).await?;
-          let (plan, point_fast) = match cached_plan {
-            Some((hit, fast)) => (hit, fast),
+          let (plan, point_fast, point_update) = match cached_plan {
+            Some((hit, fast, update)) => (hit, fast, update),
             None => {
               let entry = self.bind_cached(&catalog, &trimmed_sql)?;
               let bound_plan = Rc::clone(&entry.plan);
               let fast = entry.point_fast.clone();
+              let update = entry.point_update.clone();
               let epoch = self.engine.catalog_epoch();
               if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
                 prepared.cached_plan = Some(CachedPlan {
@@ -102,9 +109,10 @@ impl EmbedSqlSession {
                   bypass_rls: self.bypass_rls,
                   plan: Rc::clone(&bound_plan),
                   point_fast: fast.clone(),
+                  point_update: update.clone(),
                 });
               }
-              (bound_plan, fast)
+              (bound_plan, fast, update)
             }
           };
           let param_li = if !param_val_li.is_empty() {
@@ -119,6 +127,7 @@ impl EmbedSqlSession {
                   sql: &trimmed_sql,
                   plan,
                   point_fast,
+                  point_update,
                   col_name_li: Some(col_name_li),
                   col_ty_li: Some(col_ty_li),
                   col_tymod_li: Some(col_tymod_li),
@@ -145,6 +154,7 @@ impl EmbedSqlSession {
                 sql: &trimmed_sql,
                 plan,
                 point_fast,
+                point_update,
                 col_name_li: Some(col_name_li),
                 col_ty_li: Some(col_ty_li),
                 col_tymod_li: Some(col_tymod_li),
@@ -166,7 +176,7 @@ impl EmbedSqlSession {
           let catalog = self.catalog_snapshot(budget).await?;
           let param_li = if !param_val_li.is_empty() {
             match cached_plan {
-              Some((hit, _)) => {
+              Some((hit, ..)) => {
                 Self::decode_param_li(&catalog, &hit, &param_oid_li, &param_fmt_li, &param_val_li)?
               }
               None => match self.bind_cached(&catalog, &trimmed_sql) {

@@ -7,7 +7,9 @@
 //! remains in the runtime assembly.
 
 use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, Tso};
-use anydb_catalog::{MetaStream, is_system_key, parse_autoid_key};
+use anydb_catalog::{
+  MetaStream, SYS_AUTOID, SYS_META_DB, is_system_key, parse_autoid_key, table_boundary,
+};
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
@@ -106,6 +108,13 @@ pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx, start_ts: Tso) -
   let mut pipeline_cfg = PipelineCfg::new(EngineKind::Pg, start_ts);
   pipeline_cfg.old_value = false;
   pipeline_cfg.filter_loop = false;
+  // Every metadata row this feed invalidates lives in `SYS_META_DB..SYS_AUTOID`,
+  // while user tables start at 1024. Restricting the TiKV subscription keeps a
+  // YCSB row write out of the pipeline entirely.
+  pipeline_cfg = pipeline_cfg.with_key_range(
+    table_boundary(SYS_META_DB),
+    table_boundary(SYS_AUTOID.saturating_add(1)),
+  );
   if let Some(client) = &engine.real_client {
     Some(CdcFeed::Grpc(spawn_grpc_feed(CdcPipeline::from_client(
       client,

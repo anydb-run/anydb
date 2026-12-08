@@ -453,7 +453,7 @@ impl GcPd for MockCluster {
 
 impl CdcSource for MockCluster {
   async fn poll_commit(&self, req: CdcPollReq) -> KvResult<CdcPollResp> {
-    let (prefix, _) = decode_memcmp(&req.observed_start)?;
+    let (start, _) = decode_memcmp(&req.observed_start)?;
     let (end, _) = decode_memcmp(&req.observed_end)?;
     let state = self.state.borrow();
     let mut row_li = Vec::new();
@@ -469,7 +469,9 @@ impl CdcSource for MockCluster {
         continue;
       }
       for change in &commit.change_li {
-        if !change.key.starts_with(prefix.as_slice()) || change.key >= end {
+        // The observed bounds form a half-open interval; a sub-range start is
+        // not a prefix of every key it covers, so compare the key directly.
+        if change.key < start || change.key >= end {
           continue;
         }
         let (op_type, value) = match &change.new {

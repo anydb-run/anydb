@@ -53,6 +53,7 @@ impl EmbedSqlSession {
     catalog: &EmbedCatalog,
   ) -> Rc<CachedPlanEntry> {
     let point_fast = PointSelectFastPlan::build(&plan, catalog);
+    let point_update = PointUpdateFastPlan::build(&plan, catalog, &self.engine, &self.auth);
     let name_li = plan.name_li();
     let col_name_li: Vec<String> = plan
       .output_li()
@@ -80,6 +81,7 @@ impl EmbedSqlSession {
       trimmed_sql: Rc::from(sql),
       plan,
       point_fast,
+      point_update,
       col_name_li: Rc::new(col_name_li),
       col_ty_li: Rc::new(col_ty_li),
       col_tymod_li: Rc::new(col_tymod_li),
@@ -146,6 +148,7 @@ impl EmbedSqlSession {
         sql,
         plan: Rc::clone(&entry.plan),
         point_fast: entry.point_fast.clone(),
+        point_update: entry.point_update.clone(),
         col_name_li: Some(Rc::clone(&entry.col_name_li)),
         col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
         col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),

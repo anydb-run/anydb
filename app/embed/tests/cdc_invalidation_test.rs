@@ -15,7 +15,7 @@ use anydb_base::{
   ColId, DatabaseId, EngineKind, Error, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
 };
-use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
+use anydb_catalog::{ColumnMeta, ReplicaIdentity, SYS_META_DB, TableKey, table_boundary};
 use anydb_cdc::{Error as AnydbCdcError, InvalidationKey};
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_pg_proto::SqlSessionSpi;
@@ -351,8 +351,11 @@ fn cdc_poll_failure_marks_engine_and_workers_dirty() -> TestResult {
       TimeoutBudget::empty(),
     )
     .await?;
+    // The Infra feed only observes the system-table window, so the payload has
+    // to stay inside it to reach the spill bound.
+    let base = table_boundary(SYS_META_DB);
     for idx in 0..=anydb_cdc::DEFAULT_SPILL_CAP {
-      let mut key = b"overflow/".to_vec();
+      let mut key = base.clone();
       key.extend_from_slice(&u64::try_from(idx)?.to_be_bytes());
       txn.put(&key, b"v")?;
     }

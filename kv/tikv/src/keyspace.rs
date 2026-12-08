@@ -129,6 +129,21 @@ impl KeyspaceCodec {
     (start, end)
   }
 
+  /// MemComparable bounds of one logical sub-range `[start, end)`.
+  ///
+  /// Both bounds are packed with the API v2 keyspace prefix before the
+  /// memcomparable transform, so the result matches the physical key space a
+  /// CDC feed observes.
+  pub fn mce_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let physical_start = self.pack_key(start);
+    let physical_end = self.pack_key(end);
+    let mut mce_start = Vec::with_capacity(physical_start.len() + 16);
+    let mut mce_end = Vec::with_capacity(physical_end.len() + 16);
+    encode_memcmp(&physical_start, &mut mce_start);
+    encode_memcmp(&physical_end, &mut mce_end);
+    (mce_start, mce_end)
+  }
+
   /// Rejects a range destruction that leaves this keyspace or touches system data.
   ///
   /// This guard is deliberately local and cannot be bypassed: a caller that

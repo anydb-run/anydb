@@ -136,8 +136,14 @@ const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 const MIN_FRAME_LEN: usize = 4;
 /// Bounded time allowed to write a rejection diagnostic to a slow peer.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Interval between node-level listener polls.
+/// Interval between node-level notification listener polls.
 const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Interval between cross-node cancel listener polls.
+///
+/// A cancel signal is only latency-sensitive after `pg_cancel_backend`; polling
+/// every 100 ms keeps an idle core from paying the catalog scan five times as
+/// often as a notify poll.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
@@ -532,7 +538,7 @@ fn spawn_cancel_listener<S, R, A, H, C>(
       if stop.hit() {
         break;
       }
-      sleep(CLUSTER_POLL_INTERVAL).await;
+      sleep(CANCEL_POLL_INTERVAL).await;
     }
   });
 }

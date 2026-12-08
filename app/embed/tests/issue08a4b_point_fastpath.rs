@@ -146,6 +146,209 @@ fn point_select_applies_the_full_predicate() -> TestResult {
 }
 
 #[test]
+fn point_update_autocommit_commits_with_one_pc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE fast_update (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO fast_update VALUES (1, 'alpha')")
+        .await,
+    )?;
+
+    let prewrite_before = instance.engine().cluster.prewrite_call_cnt();
+    let commit_before = instance.engine().cluster.commit_call_cnt();
+    let updated = sql(
+      session
+        .execute("UPDATE fast_update SET v = 'beta' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(updated.tag, "UPDATE 1");
+    // One optimistic prewrite with `try_one_pc` and no second phase proves the
+    // hot path used a single TSO and two storage round trips.
+    assert_eq!(
+      instance.engine().cluster.prewrite_call_cnt() - prewrite_before,
+      1
+    );
+    assert_eq!(
+      instance.engine().cluster.commit_call_cnt() - commit_before,
+      0
+    );
+
+    let row = sql(
+      session
+        .execute("SELECT v FROM fast_update WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "beta");
+    Ok(())
+  })
+}
+
+#[test]
+fn point_update_rejects_a_not_null_violation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE not_null_probe (id int4 PRIMARY KEY, v text NOT NULL)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO not_null_probe VALUES (1, 'alpha')")
+        .await,
+    )?;
+
+    let err = session
+      .execute("UPDATE not_null_probe SET v = NULL WHERE id = 1")
+      .await
+      .err()
+      .ok_or_else(|| String::from("UPDATE NULL should fail"))?;
+    assert_eq!(err.sqlstate, "23502");
+    let row = sql(
+      session
+        .execute("SELECT v FROM not_null_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "alpha");
+    Ok(())
+  })
+}
+
+#[test]
+fn point_update_predicate_mismatch_updates_zero_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE update_miss (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO update_miss VALUES (1, 'keep')")
+        .await,
+    )?;
+
+    let skipped = sql(
+      session
+        .execute("UPDATE update_miss SET v = 'ignored' WHERE id = 1 AND v = 'missing'")
+        .await,
+    )?;
+    assert_eq!(skipped.tag, "UPDATE 0");
+    let row = sql(
+      session
+        .execute("SELECT v FROM update_miss WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "keep");
+    Ok(())
+  })
+}
+
+#[test]
+fn point_update_explicit_transaction_locks_and_commits() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE explicit_probe (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO explicit_probe VALUES (1, 'alpha')")
+        .await,
+    )?;
+
+    sql(session.execute("BEGIN").await)?;
+    let updated = sql(
+      session
+        .execute("UPDATE explicit_probe SET v = 'beta' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(updated.tag, "UPDATE 1");
+    let inside = sql(
+      session
+        .execute("SELECT v FROM explicit_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&inside, 0, 0), "beta");
+    sql(session.execute("COMMIT").await)?;
+
+    let after = sql(
+      session
+        .execute("SELECT v FROM explicit_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&after, 0, 0), "beta");
+    Ok(())
+  })
+}
+
+#[test]
+fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE conflict_probe (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO conflict_probe VALUES (1, 'alpha')")
+        .await,
+    )?;
+
+    // The first optimistic prewrite conflicts; the pessimistic retry then
+    // locks the row and commits, so the statement still reports one row.
+    instance.engine().cluster.inject_prewrite_conflict();
+    let prewrite_before = instance.engine().cluster.prewrite_call_cnt();
+    let updated = sql(
+      session
+        .execute("UPDATE conflict_probe SET v = 'beta' WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(updated.tag, "UPDATE 1");
+    // The conflicted optimistic prewrite and the pessimistic retry each send
+    // one prewrite, so the fallback is observable without losing the update.
+    assert_eq!(
+      instance.engine().cluster.prewrite_call_cnt() - prewrite_before,
+      2
+    );
+
+    let row = sql(
+      session
+        .execute("SELECT v FROM conflict_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "beta");
+    Ok(())
+  })
+}
+
+#[test]
 fn point_update_lock_and_refresh_keeps_filter_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

@@ -40,6 +40,11 @@ const TXT_FOLLOWER: &str = "pd is not the leader";
 /// Error text of any other rejected PD request.
 const TXT_REJECTED: &str = "pd rejected the request";
 
+/// gRPC error text PD returns when a keyspace does not exist.
+const TXT_KEYSPACE_MISSING: &str = "ErrKeyspaceNotFound";
+/// REST error text PD returns when a keyspace does not exist.
+const TXT_KEYSPACE_MISSING_HTTP: &str = "keyspace does not exist";
+
 /// One persistent TSO stream of the PD client.
 struct TsoStream {
   sender: GrpcSender,
@@ -200,6 +205,26 @@ impl PdClient {
     Req: Message,
     Resp: Message + Default + PdResp,
   {
+    self
+      .call_opt(path, req, false)
+      .await?
+      .ok_or(KvError::RegionError("pd response missing"))
+  }
+
+  /// Sends one unary PD request, optionally mapping a missing entry to `None`.
+  ///
+  /// A missing keyspace is a normal `LoadKeyspace` outcome in PD 9, so the
+  /// caller can create it. Every other rejection still becomes an error.
+  async fn call_opt<Req, Resp>(
+    &self,
+    path: &'static str,
+    req: &Req,
+    allow_missing: bool,
+  ) -> KvResult<Option<Resp>>
+  where
+    Req: Message,
+    Resp: Message + Default + PdResp,
+  {
     let mut attempt = 0_u32;
     loop {
       attempt += 1;
@@ -208,10 +233,15 @@ impl PdClient {
         .unary::<Req, Resp>(path, req, rpc_budget(), Instant::now())
         .await;
       let error = match result {
-        Ok(resp) => match check_header(resp.header()) {
-          Ok(()) => return Ok(resp),
-          Err(error) => error,
-        },
+        Ok(resp) => {
+          if allow_missing && is_missing_keyspace(resp.header()) {
+            return Ok(None);
+          }
+          match check_header(resp.header()) {
+            Ok(()) => return Ok(Some(resp)),
+            Err(error) => error,
+          }
+        }
         Err(error) => KvError::from(error),
       };
       // A deadline is authoritative: another attempt would outlive the budget.
@@ -226,14 +256,18 @@ impl PdClient {
   }
 
   /// Loads one keyspace by name.
+  ///
+  /// A keyspace that does not exist yet returns `Ok(None)` instead of an error,
+  /// so `resolve_keyspace` can honour `auto_create_keyspace`.
   pub async fn load_keyspace(&self, name: &str) -> KvResult<Option<KeyspaceMeta>> {
     let req = keyspacepb::LoadKeyspaceRequest {
       header: Some(request_header(self.cluster_id, &self.caller_id)),
       name: name.to_owned(),
     };
-    let resp: keyspacepb::LoadKeyspaceResponse =
-      self.call(path::keyspace::LOAD_KEYSPACE, &req).await?;
-    Ok(resp.keyspace)
+    let resp: Option<keyspacepb::LoadKeyspaceResponse> = self
+      .call_opt(path::keyspace::LOAD_KEYSPACE, &req, true)
+      .await?;
+    Ok(resp.and_then(|resp| resp.keyspace))
   }
 
   /// Scans up to `limit` regions covering `[start, end)` with buckets.
@@ -576,6 +610,20 @@ fn ts_alloc(ts: &pdpb::Timestamp) -> KvResult<TsoAlloc> {
     logical_end,
     suffix_bit: ts.suffix_bit,
   })
+}
+
+/// Whether one PD response reports a keyspace that does not exist.
+///
+/// PD 9 answers a missing keyspace either with `EntryNotFound` or with a typed
+/// error whose text names the gRPC/REST missing-keyspace condition. Only those
+/// exact shapes map to `None`; every other rejection stays an error.
+fn is_missing_keyspace(header: Option<&pdpb::ResponseHeader>) -> bool {
+  let Some(error) = header.and_then(|header| header.error.as_ref()) else {
+    return false;
+  };
+  error.r#type == pdpb::ErrorType::EntryNotFound as i32
+    || error.message.contains(TXT_KEYSPACE_MISSING)
+    || error.message.contains(TXT_KEYSPACE_MISSING_HTTP)
 }
 
 /// Rejects a PD response that carries a non-`Ok` status.

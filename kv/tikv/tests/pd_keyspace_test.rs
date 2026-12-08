@@ -1,0 +1,340 @@
+//! `LoadKeyspace` maps a missing keyspace to `Ok(None)` while keeping real
+//! PD rejections as errors.
+
+use std::{
+  future::Future,
+  rc::Rc,
+  time::{Duration, Instant},
+};
+
+use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_kv::{KvError, PdClient};
+use anydb_kv_proto::{
+  keyspacepb::{LoadKeyspaceRequest, LoadKeyspaceResponse},
+  pdpb,
+};
+use hio::{
+  Either, IoError, MockRuntime,
+  buf::{
+    AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoBufMutExt, IoVecBuf, IoVecBufMut,
+    LocalBuf, LocalBufMut,
+  },
+  net::Shutdown,
+  sync::oneshot,
+  time::timeout_at,
+};
+use hio_mock::{MockDriver, MockSock};
+use hio_trait::{ErrorKind, IoResult, TcpDriver};
+use ihash::{HashMap, HashMapExt};
+use prost::Message;
+
+type TestResult = Result<(), KvError>;
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const FRAME_DATA: u8 = 0x0;
+const FRAME_HEADERS: u8 = 0x1;
+const FRAME_SETTINGS: u8 = 0x4;
+const FRAME_PING: u8 = 0x6;
+const FLAG_END_STREAM: u8 = 0x1;
+const FLAG_ACK: u8 = 0x1;
+const FLAG_END_HEADERS: u8 = 0x4;
+const HEAD_LEN: usize = 9;
+
+#[derive(Clone)]
+struct MockIo {
+  drv: Rc<MockDriver>,
+  sock: Rc<MockSock>,
+}
+
+impl AsyncReadRent for MockIo {
+  fn read<'a, B: IoBufMut>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_recv(&sock, buf).await }
+  }
+
+  fn read_vec<'a, B: IoVecBufMut>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_recv_vec(&sock, buf).await }
+  }
+}
+
+impl AsyncWriteRent for MockIo {
+  fn write<'a, B: IoBuf>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_send(&sock, buf).await }
+  }
+
+  fn write_vec<'a, B: IoVecBuf>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_send_vec(&sock, buf).await }
+  }
+
+  async fn flush(&mut self) -> IoResult<()> {
+    Ok(())
+  }
+
+  async fn shutdown(&mut self) -> IoResult<()> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    drv.tcp_shutdown(&sock, Shutdown::Both).await
+  }
+}
+
+struct Frame {
+  kind: u8,
+  flag: u8,
+  id: u32,
+  payload: Vec<u8>,
+}
+
+/// Minimal HTTP/2 peer replying to unary `LoadKeyspace` calls.
+struct H2Server<Rx, Tx> {
+  rx: Rx,
+  tx: Tx,
+  buf_map: HashMap<u32, Vec<u8>>,
+}
+
+impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
+  fn new(rx: Rx, tx: Tx) -> Self {
+    Self {
+      rx,
+      tx,
+      buf_map: HashMap::new(),
+    }
+  }
+
+  async fn read_exact(&mut self, n: usize) -> IoResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+      let mut buf = LocalBufMut::with_shared_cap(n - out.len());
+      let (res, view) = self.rx.read(buf.slice_mut(0..n - out.len())).await;
+      let cnt = res?;
+      if cnt == 0 {
+        return Err(IoError::new(ErrorKind::UnexpectedEof));
+      }
+      buf = view.into_inner();
+      out.extend_from_slice(buf.as_slice());
+    }
+    Ok(out)
+  }
+
+  async fn read_frame(&mut self) -> IoResult<Frame> {
+    let head = self.read_exact(HEAD_LEN).await?;
+    let len = (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2]);
+    let payload = self.read_exact(len).await?;
+    Ok(Frame {
+      kind: head[3],
+      flag: head[4],
+      id: u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff,
+      payload,
+    })
+  }
+
+  async fn write_raw(&mut self, raw: &[u8]) -> IoResult<()> {
+    let mut pos = 0;
+    while pos < raw.len() {
+      let buf = LocalBuf::copy_from_slice(&raw[pos..]);
+      let total = buf.len();
+      let (res, _) = self.tx.write(buf).await;
+      let written = res?;
+      pos += written;
+      if written >= total {
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  fn frame(kind: u8, flag: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEAD_LEN + payload.len());
+    let len = payload.len();
+    out.push((len >> 16) as u8);
+    out.push((len >> 8) as u8);
+    out.push(len as u8);
+    out.push(kind);
+    out.push(flag);
+    out.extend_from_slice(&(id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+  }
+
+  async fn handshake(&mut self) -> IoResult<()> {
+    let preface = self.read_exact(PREFACE.len()).await?;
+    if preface != PREFACE {
+      return Err(IoError::new(ErrorKind::InvalidData));
+    }
+    loop {
+      let frame = self.read_frame().await?;
+      if frame.kind == FRAME_SETTINGS && frame.flag & FLAG_ACK == 0 {
+        let ack = Self::frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+        self.write_raw(&ack).await?;
+        let srv_settings = Self::frame(FRAME_SETTINGS, 0, 0, &[]);
+        self.write_raw(&srv_settings).await?;
+        return Ok(());
+      }
+    }
+  }
+
+  async fn send_head(&mut self, id: u32, trailer: bool) -> IoResult<()> {
+    let mut block = Vec::new();
+    if trailer {
+      encode_hpack_literal(&mut block, b"grpc-status", b"0");
+    } else {
+      // Static table index 8 => `:status: 200`.
+      block.push(0x88);
+      encode_hpack_literal(&mut block, b"content-type", b"application/grpc");
+    }
+    let flag = FLAG_END_HEADERS | if trailer { FLAG_END_STREAM } else { 0 };
+    let frame = Self::frame(FRAME_HEADERS, flag, id, &block);
+    self.write_raw(&frame).await
+  }
+
+  async fn send_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
+    let body = msg.encode_to_vec();
+    let mut payload = Vec::with_capacity(5 + body.len());
+    payload.push(0);
+    payload.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&body);
+    let frame = Self::frame(FRAME_DATA, 0, id, &payload);
+    self.write_raw(&frame).await
+  }
+
+  async fn next_grpc_msg(&mut self) -> IoResult<(u32, Vec<u8>)> {
+    loop {
+      for (&stream_id, buf) in &mut self.buf_map {
+        if buf.len() >= 5 {
+          let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+          if buf.len() >= 5 + msg_len {
+            let msg = buf[5..5 + msg_len].to_vec();
+            buf.drain(..5 + msg_len);
+            return Ok((stream_id, msg));
+          }
+        }
+      }
+      let frame = self.read_frame().await?;
+      match frame.kind {
+        FRAME_DATA => {
+          self
+            .buf_map
+            .entry(frame.id)
+            .or_default()
+            .extend_from_slice(&frame.payload);
+        }
+        FRAME_PING if frame.flag & FLAG_ACK == 0 => {
+          let ack = Self::frame(FRAME_PING, FLAG_ACK, 0, &frame.payload);
+          self.write_raw(&ack).await?;
+        }
+        FRAME_HEADERS | FRAME_SETTINGS | FRAME_PING => {}
+        _ => {}
+      }
+    }
+  }
+}
+
+fn encode_hpack_literal(out: &mut Vec<u8>, name: &[u8], val: &[u8]) {
+  out.push(0x00);
+  out.push(name.len() as u8);
+  out.extend_from_slice(name);
+  out.push(val.len() as u8);
+  out.extend_from_slice(val);
+}
+
+fn open_channel(rt: &MockRuntime) -> Result<(GrpcChannel, MockIo), KvError> {
+  let (a, b) = rt
+    .driver()
+    .tcp_pair()
+    .map_err(|_| KvError::RegionError("tcp pair failed"))?;
+  let drv = Rc::clone(rt.driver());
+  let client_io = MockIo {
+    drv: Rc::clone(&drv),
+    sock: Rc::new(a),
+  };
+  let server_io = MockIo {
+    drv,
+    sock: Rc::new(b),
+  };
+  let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
+  Ok((channel, server_io))
+}
+
+#[test]
+fn load_keyspace_maps_a_missing_keyspace_to_none() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let (pd_channel, server_io) = open_channel(&rt)?;
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let srv = hio::try_spawn_local(async move {
+      let mut srv = H2Server::new(server_io.clone(), server_io);
+      srv.handshake().await?;
+      let mut done_rx = done_rx;
+      loop {
+        let frame_fut = srv.next_grpc_msg();
+        let wait = hio::select(
+          &mut done_rx,
+          timeout_at(Instant::now() + Duration::from_secs(2), frame_fut),
+        )
+        .await;
+        match wait {
+          Either::Left(_) => break,
+          Either::Right(Ok(Ok((stream_id, raw)))) => {
+            let req = LoadKeyspaceRequest::decode(raw.as_slice())
+              .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+            let (kind, message) = match req.name.as_str() {
+              "entry_not_found" => (pdpb::ErrorType::EntryNotFound, String::new()),
+              "text_missing" => (
+                pdpb::ErrorType::InvalidValue,
+                String::from("ErrKeyspaceNotFound"),
+              ),
+              _ => (
+                pdpb::ErrorType::DuplicatedEntry,
+                String::from("real rejection"),
+              ),
+            };
+            let resp = LoadKeyspaceResponse {
+              header: Some(pdpb::ResponseHeader {
+                cluster_id: 42,
+                error: Some(pdpb::Error {
+                  r#type: kind as i32,
+                  message,
+                }),
+              }),
+              keyspace: None,
+            };
+            srv.send_head(stream_id, false).await?;
+            srv.send_msg(stream_id, &resp).await?;
+            srv.send_head(stream_id, true).await?;
+          }
+          Either::Right(_) => break,
+        }
+      }
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn pd mock failed"))?;
+
+    let pd = PdClient::with_channel(pd_channel, 42, String::from("127.0.0.1:2379"));
+    assert!(pd.load_keyspace("entry_not_found").await?.is_none());
+    assert!(pd.load_keyspace("text_missing").await?.is_none());
+    assert!(pd.load_keyspace("real_error").await.is_err());
+
+    let _ = done_tx.send(());
+    let _ = srv.await;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

@@ -78,6 +78,7 @@ mod analyze;
 mod ctx;
 mod diag;
 mod explain;
+mod fast_point;
 mod gin;
 mod host;
 mod leaf;
@@ -92,11 +93,14 @@ mod srf;
 pub(crate) use self::{
   analyze::{AnalyzeTarget, execute_analyze},
   ctx::{
-    BridgeCtx, PgHost, PointSelectFastPlan, execute_point_select_fast, execute_query_plan,
-    execute_query_plan_rc, flush_exec_host, prepare_exec_host,
+    BridgeCtx, PgHost, execute_query_plan, execute_query_plan_rc, flush_exec_host,
+    prepare_exec_host,
   },
   diag::{exec_diag, internal, store_diag},
   explain::execute_explain,
+  fast_point::{
+    PointSelectFastPlan, PointUpdateFastPlan, execute_point_select_fast, execute_point_update_fast,
+  },
   host::build_sys_host_for_part,
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{

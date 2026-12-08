@@ -159,6 +159,7 @@ impl SqlSessionSpi for EmbedSqlSession {
         bypass_rls: self.bypass_rls,
         plan: Rc::clone(&entry.plan),
         point_fast: entry.point_fast.clone(),
+        point_update: entry.point_update.clone(),
       });
       if let Some(slot) = self.prepared.get_mut(name) {
         slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
@@ -242,6 +243,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           bypass_rls: self.bypass_rls,
           plan: Rc::clone(&entry.plan),
           point_fast: entry.point_fast.clone(),
+          point_update: entry.point_update.clone(),
         });
         (
           Rc::clone(&entry.trimmed_sql),

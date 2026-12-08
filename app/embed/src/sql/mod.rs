@@ -90,8 +90,9 @@ use self::{
   ddl::try_exec_ddl,
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, PointSelectFastPlan, execute_analyze, execute_explain,
-    execute_point_select_fast, execute_query_plan_rc, store_diag,
+    AnalyzeTarget, BridgeCtx, PointSelectFastPlan, PointUpdateFastPlan, execute_analyze,
+    execute_explain, execute_point_select_fast, execute_point_update_fast, execute_query_plan_rc,
+    store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -152,6 +153,7 @@ struct CachedPlan {
   bypass_rls: bool,
   plan: Rc<PlanIr>,
   point_fast: Option<Rc<PointSelectFastPlan>>,
+  point_update: Option<Rc<PointUpdateFastPlan>>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,7 @@ struct CachedPlanEntry {
   trimmed_sql: Rc<str>,
   plan: Rc<PlanIr>,
   point_fast: Option<Rc<PointSelectFastPlan>>,
+  point_update: Option<Rc<PointUpdateFastPlan>>,
   col_name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
   col_tymod_li: Rc<Vec<i32>>,
@@ -313,6 +316,8 @@ struct PlanRunReq<'a> {
   plan: Rc<PlanIr>,
   /// Resolved direct point-select executor, when the plan matches its shape.
   point_fast: Option<Rc<PointSelectFastPlan>>,
+  /// Resolved direct point-update executor, when the plan matches its shape.
+  point_update: Option<Rc<PointUpdateFastPlan>>,
   col_name_li: Option<Rc<Vec<String>>>,
   col_ty_li: Option<Rc<Vec<SqlType>>>,
   col_tymod_li: Option<Rc<Vec<i32>>>,

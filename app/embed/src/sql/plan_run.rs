@@ -1,5 +1,7 @@
 //! Physical plan execution and result encoding.
 
+use core::cell::Cell;
+
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
@@ -9,6 +11,7 @@ impl EmbedSqlSession {
         sql,
         plan,
         point_fast,
+        point_update,
         col_name_li,
         col_ty_li,
         col_tymod_li,
@@ -108,6 +111,9 @@ impl EmbedSqlSession {
 
       let root = plan.root();
       let defer_autoid = self.defer_autoid;
+      // Set when the point-update fast path already committed the autocommit
+      // transaction, so the generic commit below must not run again.
+      let fast_committed = Cell::new(false);
       let exec_fut = async {
         match plan.node(root) {
           Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
@@ -130,8 +136,43 @@ impl EmbedSqlSession {
               None,
             ))
           }
+          Some(PlanNode::Update(_)) => {
+            let fast_out = match point_update.as_ref() {
+              Some(fast) => {
+                execute_point_update_fast(&bridge, fast, &plan, &param_li, explicit, schema_fence)
+                  .await?
+              }
+              None => None,
+            };
+            match fast_out {
+              Some(out) => {
+                fast_committed.set(out.committed);
+                Ok((
+                  Vec::new(),
+                  out.affected_cnt,
+                  String::from("UPDATE"),
+                  0u64,
+                  None,
+                  None,
+                  None,
+                ))
+              }
+              None => {
+                let out =
+                  pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid, sql)).await?;
+                Ok((
+                  out.row_li,
+                  out.affected_cnt,
+                  out.tag,
+                  out.auto_id_fetch_cnt,
+                  None,
+                  out.copy_out,
+                  out.copy_in,
+                ))
+              }
+            }
+          }
           Some(PlanNode::Insert(_))
-          | Some(PlanNode::Update(_))
           | Some(PlanNode::Delete(_))
           | Some(PlanNode::Merge(_))
           | Some(PlanNode::Copy(_)) => {
@@ -243,12 +284,16 @@ impl EmbedSqlSession {
               // finish, so dropping it avoids a commit round-trip that would
               // only roll an empty transaction back. Pending notifications,
               // GIN mutations and routines still need the commit path that
-              // persists them.
+              // persists them. The point-update fast path may already have
+              // committed the transaction itself.
               let dirty = !self.notify_buf.is_empty()
                 || !self.gin_pending.borrow().is_empty()
                 || !self.pending_routine_li.is_empty();
               let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
-              if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
+              if !fast_committed.get()
+                && !pristine
+                && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
+              {
                 self.release_xact_advisory().await;
                 self.gin_discard();
                 self.clear_pending_routine();

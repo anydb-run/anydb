@@ -35,8 +35,11 @@ pub const DEFAULT_BATCH_MAX: usize = 1024;
 /// Default capacity bound of the ordered spill buffer.
 pub const DEFAULT_SPILL_CAP: usize = 8192;
 
+/// Logical half-open key range observed by one feed.
+pub type CdcKeyRange = (Vec<u8>, Vec<u8>);
+
 /// Immutable configuration of one keyspace CDC subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineCfg {
   /// Logical keyspace slot; `Sys` is the control plane, `Engine` a data plane.
   pub slot: KeyspaceSlot,
@@ -50,6 +53,11 @@ pub struct PipelineCfg {
   pub batch_max: usize,
   /// Capacity bound of the ordered spill buffer; zero means unbounded.
   pub spill_cap: usize,
+  /// Logical key range `[start, end)` observed by the feed.
+  ///
+  /// `None` subscribes to the whole keyspace; a narrowed range lets TiKV drop
+  /// unrelated writes before they reach the pipeline.
+  pub key_range: Option<CdcKeyRange>,
 }
 
 impl PipelineCfg {
@@ -69,7 +77,15 @@ impl PipelineCfg {
       old_value: true,
       batch_max: DEFAULT_BATCH_MAX,
       spill_cap: DEFAULT_SPILL_CAP,
+      key_range: None,
     }
+  }
+
+  /// Restricts the feed to the logical key range `[start, end)`.
+  #[must_use]
+  pub fn with_key_range(mut self, start: Vec<u8>, end: Vec<u8>) -> Self {
+    self.key_range = Some((start, end));
+    self
   }
 
   /// Engine of the subscribed keyspace, or `None` for the control plane.
@@ -196,14 +212,25 @@ impl<S: CdcSource> CdcPipeline<S> {
     } else {
       cfg.spill_cap.max(batch_max)
     };
-    Self {
-      client: CdcClient::subscribe(
+    let client = match cfg.key_range.as_ref() {
+      Some((start, end)) => CdcClient::subscribe_range(
+        source,
+        keyspace.clone(),
+        cfg.start_ts.get(),
+        cfg.filter_loop,
+        cfg.old_value,
+        (start, end),
+      ),
+      None => CdcClient::subscribe(
         source,
         keyspace.clone(),
         cfg.start_ts.get(),
         cfg.filter_loop,
         cfg.old_value,
       ),
+    };
+    Self {
+      client,
       keyspace,
       slot: cfg.slot,
       filter_loop: cfg.filter_loop,

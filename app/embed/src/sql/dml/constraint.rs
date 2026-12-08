@@ -279,6 +279,57 @@ fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
   }
 }
 
+/// Validates enum labels and NOT NULL for a table without CHECK or FK rules.
+///
+/// The point-update fast path only reaches tables whose checks, generated
+/// columns and foreign keys were already excluded at prepare time, so this
+/// narrower pass reuses the same diagnostics as the generic validator.
+pub(crate) fn validate_fast_update_row(
+  bridge: &BridgeCtx<'_>,
+  table: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> PgResult<()> {
+  validate_enum_row(bridge, table, row)?;
+  for col in &table.column_li {
+    if col.dropped || !col.not_null {
+      continue;
+    }
+    if col_value(row, col.col_id).is_null() {
+      return Err(Box::new(
+        PgDiag::new(
+          SQLSTATE_NOT_NULL_VIOLATION,
+          format!(
+            "null value in column \"{}\" violates not-null constraint",
+            col.name.as_str()
+          ),
+        )
+        .with_table(table.name.as_str())
+        .with_column(col.name.as_str()),
+      ));
+    }
+  }
+  for constraint in &table.constraint_li {
+    if constraint.kind != ConstraintKind::NotNull {
+      continue;
+    }
+    for cid in &constraint.col_li {
+      if col_value(row, *cid).is_null() {
+        let col_name = table.column(*cid).map_or("?", |col| col.name.as_str());
+        return Err(Box::new(
+          PgDiag::new(
+            SQLSTATE_NOT_NULL_VIOLATION,
+            format!("null value in column \"{col_name}\" violates not-null constraint"),
+          )
+          .with_table(table.name.as_str())
+          .with_column(col_name)
+          .with_constraint(constraint.name.as_str()),
+        ));
+      }
+    }
+  }
+  Ok(())
+}
+
 /// Validates every enum-typed column of one row.
 fn validate_enum_row(
   bridge: &BridgeCtx<'_>,

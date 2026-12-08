@@ -28,6 +28,52 @@ fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
   key
 }
 
+fn table_boundary(table: i64) -> Vec<u8> {
+  let mut key = vec![b't'];
+  key.extend_from_slice(&encode_i64(table));
+  key
+}
+
+#[test]
+fn subscribe_range_delivers_only_the_requested_interval() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("ks_range");
+    let codec = cluster.codec("ks_range")?;
+    let sys_key = row_key(1, b"meta");
+    let mid_key = row_key(100, b"row");
+    let user_key = row_key(1024, b"row");
+
+    let mut txn = TiKvTxn::begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::new(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+    txn.put(&sys_key, b"sys")?;
+    txn.put(&mid_key, b"mid")?;
+    txn.put(&user_key, b"user")?;
+    txn.commit().await?;
+
+    let mut cdc = CdcClient::subscribe_range(
+      cluster.clone(),
+      codec,
+      0,
+      false,
+      false,
+      (&table_boundary(1), &table_boundary(101)),
+    );
+    let batch = cdc.poll().await?;
+    assert!(batch.event_li.iter().any(|event| event.key == sys_key));
+    assert!(batch.event_li.iter().any(|event| event.key == mid_key));
+    assert!(!batch.event_li.iter().any(|event| event.key == user_key));
+    Ok::<(), anydb_kv::KvError>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn event_order_and_old_value() -> TestResult {
   let rt = MockRuntime::new()?;

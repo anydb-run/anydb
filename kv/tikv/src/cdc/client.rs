@@ -49,7 +49,51 @@ impl<S: CdcSource> CdcClient<S> {
     filter_loop: bool,
     extra_op_old_value: bool,
   ) -> Self {
-    let (observed_start, observed_end) = keyspace.mce_bound();
+    let observed_range = keyspace.mce_bound();
+    Self::with_observed_range(
+      source,
+      keyspace,
+      start_ts,
+      filter_loop,
+      extra_op_old_value,
+      observed_range,
+    )
+  }
+
+  /// Subscribes to the logical sub-range `[logical_start, logical_end)`.
+  ///
+  /// The bounds are packed with the keyspace prefix and memcomparable encoded,
+  /// so TiKV filters unrelated rows before they reach this client.
+  pub fn subscribe_range(
+    source: S,
+    keyspace: KeyspaceCodec,
+    start_ts: u64,
+    filter_loop: bool,
+    extra_op_old_value: bool,
+    logical_range: (&[u8], &[u8]),
+  ) -> Self {
+    let (logical_start, logical_end) = logical_range;
+    let observed_range = keyspace.mce_range(logical_start, logical_end);
+    Self::with_observed_range(
+      source,
+      keyspace,
+      start_ts,
+      filter_loop,
+      extra_op_old_value,
+      observed_range,
+    )
+  }
+
+  /// Builds a client with precomputed physical observed bounds.
+  fn with_observed_range(
+    source: S,
+    keyspace: KeyspaceCodec,
+    start_ts: u64,
+    filter_loop: bool,
+    extra_op_old_value: bool,
+    observed_range: (Vec<u8>, Vec<u8>),
+  ) -> Self {
+    let (observed_start, observed_end) = observed_range;
     Self {
       source,
       keyspace,
