@@ -23,6 +23,7 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
+  server::generic::spawn_module_listener_li,
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
@@ -144,7 +145,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   }
 
   // Every other enabled engine shares this worker core's event loop.
-  match super::super::generic::spawn_module_listener_li(&cfg, &stop) {
+  match spawn_module_listener_li(&cfg, &stop) {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
       stop.trigger();

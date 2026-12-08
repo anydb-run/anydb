@@ -3,7 +3,6 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb::instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE};
 use anydb_base::EngineKind;
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, Shutdown};
@@ -16,7 +15,6 @@ use hio::{
 };
 
 use super::{
-  opener::seed_mock_password,
   report::{AdminCtx, admin_snapshot, spawn_admin, spawn_usage_rollup_task},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, spawn_lease_renew_task, tls_listener_cfg},
 };
@@ -221,24 +219,6 @@ pub(crate) fn topology_until_with_plugin_set(
           Some(local) => {
             async move {
               engine.set_invalidation_tx(src_tx);
-              if worker_cfg.engine.is_mock() {
-                let (tenant, _, role) = engine
-                  .seed(
-                    DEFAULT_TENANT,
-                    DEFAULT_DATABASE,
-                    DEFAULT_ROLE,
-                    worker_cfg.engine.default_tenant_timeout,
-                  )
-                  .await
-                  .map_err(|err| Error::Server(err.to_string()))?;
-                // SQLancer's Postgres provider always enters through `/test`
-                // before creating its per-run `databaseN`.
-                engine
-                  .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
-                  .await
-                  .map_err(|err| Error::Server(err.to_string()))?;
-                seed_mock_password(&engine).await?;
-              }
               let cancel = plan.for_worker(local);
               // One engine context per worker core, so every listener of this
               // core shares its cancel registry and its notification pipeline.
