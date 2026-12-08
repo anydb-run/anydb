@@ -492,6 +492,102 @@ fn excluded_begin_bound_skips_the_first_key() {
 }
 
 #[test]
+fn merge_chunks_a_batch_larger_than_one_transaction() {
+  const ROW_CNT: u64 = 300;
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let store = tikv_store();
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    let row_li: Vec<UsageRow> = (0..ROW_CNT)
+      .map(|bucket| engine_row(bucket, bucket + 1))
+      .collect();
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("chunked merge");
+    let range = table_range(SYS_USAGE_ENGINE_HOURLY);
+    let scanned = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+      .await
+      .expect("scan");
+    assert_eq!(scanned.len(), usize::try_from(ROW_CNT).expect("row count"));
+    assert_eq!(hourly_cpu(&store, 0).await, Some(1));
+    assert_eq!(hourly_cpu(&store, 299).await, Some(300));
+
+    // Replaying the same token skips every committed chunk.
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("idempotent replay");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(1));
+    assert_eq!(
+      store
+        .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+        .await
+        .expect("rescan")
+        .len(),
+      usize::try_from(ROW_CNT).expect("row count")
+    );
+  });
+}
+
+#[test]
+fn delete_range_retries_a_cas_conflict() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let sys = client(&cluster, "anydb_sys");
+    let pg = client(&cluster, "anydb_pg");
+    let store = TiKvUsageStore::new(sys).with_engine(EngineKind::Pg, pg);
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    let row_li = [engine_row(0, 10), engine_row(1, 20)];
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seed rows");
+    let range = table_range(SYS_USAGE_ENGINE_HOURLY);
+    cluster.inject_prewrite_conflict();
+    store
+      .delete_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+      .await
+      .expect("delete retries the conflict");
+    let left_li = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+      .await
+      .expect("rescan");
+    assert!(left_li.is_empty());
+  });
+}
+
+#[test]
 fn paginated_scan_and_delete_cancel_after_first_page() {
   // 256 rows fill one page, so the extra four force a second round.
   const SEED_CNT: u64 = 260;

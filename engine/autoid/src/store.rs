@@ -8,19 +8,14 @@
 //! tests and single-node runs.
 
 use core::future::Future;
-use std::{
-  cell::RefCell,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{
   autoid_key, autoid_tenant_end, autoid_tenant_prefix, commit_mutation_li_at, is_cas_conflict,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use hio::time::sleep;
 use ihash::HashMap;
 
 use crate::{
@@ -34,8 +29,6 @@ const MAX_CAS_ROUND: u32 = 16;
 const PURGE_SCAN_LIMIT: u32 = 256;
 /// Metrics label of an internal auto-increment request.
 const REQUEST_SOURCE: &str = "internal_autoid";
-/// Largest jittered retry delay after a watermark conflict, in microseconds.
-const CAS_BACKOFF_CAP_US: u64 = 16_000;
 
 /// One reservation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,21 +242,25 @@ impl AutoIdStore for MemAutoIdStore {
 
 /// TiKV-backed watermark store running directly on `SYS_AUTOID`.
 ///
-/// The client is shared with the owning executor, so constructing an allocator
-/// never requires a cloneable backend.
-pub struct TiKvAutoIdStore<C> {
-  client: Rc<C>,
+/// The store owns one cloneable client handle instead of borrowing a shared
+/// `Rc`, matching `TiKvUsageStore`. The constructor still accepts the caller's
+/// `Rc` and clones the handle out of it, because every transaction client is a
+/// cheap cloneable handle.
+pub struct TiKvAutoIdStore<B: KvClient> {
+  client: B,
 }
 
-impl<C> TiKvAutoIdStore<C> {
-  /// Binds the store to one shared transaction client.
+impl<B: KvClient> TiKvAutoIdStore<B> {
+  /// Binds the store to one transaction client.
   #[inline]
-  pub fn new(client: Rc<C>) -> Self {
-    Self { client }
+  pub fn new(client: Rc<B>) -> Self {
+    Self {
+      client: (*client).clone(),
+    }
   }
 }
 
-impl<C: KvClient> TiKvAutoIdStore<C> {
+impl<B: KvClient> TiKvAutoIdStore<B> {
   /// Reads one watermark at `start_ts`.
   async fn read(&self, key: &[u8], start_ts: u64, budget: TimeoutBudget) -> Result<Option<i64>> {
     let value_li = self
@@ -293,7 +290,7 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     commit_mutation_li_at(
-      self.client.as_ref(),
+      &self.client,
       start_ts,
       mutation_li,
       primary,
@@ -302,27 +299,6 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
     )
     .await?;
     Ok(())
-  }
-
-  /// Sleeps for one bounded, fully jittered retry delay.
-  ///
-  /// Attempt zero already carries sub-millisecond jitter, so competing cores
-  /// and nodes spread their retries instead of waking in lockstep.
-  async fn backoff(&self, attempt: u32, budget: &TimeoutBudget) -> Result<()> {
-    check_budget(budget)?;
-    let shift = attempt.min(4);
-    let ceiling = 1_000_u64
-      .checked_shl(shift)
-      .unwrap_or(CAS_BACKOFF_CAP_US)
-      .min(CAS_BACKOFF_CAP_US);
-    let mut dur = Duration::from_micros(fastrand::u64(1..=ceiling));
-    if let Some(rem) = budget.remaining_dur(Instant::now()) {
-      dur = dur.min(rem);
-    }
-    if !dur.is_zero() {
-      sleep(dur).await;
-    }
-    check_budget(budget)
   }
 
   /// Deletes every watermark of one half-open key range.
@@ -362,7 +338,7 @@ impl<C: KvClient> TiKvAutoIdStore<C> {
               attempt: MAX_CAS_ROUND,
             });
           }
-          self.backoff(attempt, &budget).await?;
+          backoff(attempt, budget).await?;
         }
         Err(err) => return Err(err),
       }
@@ -415,7 +391,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       {
         Ok(()) => return Ok((current + 1, end)),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          self.backoff(attempt, &budget).await?;
+          backoff(attempt, budget).await?;
         }
         Err(err) if is_auto_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -458,7 +434,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       {
         Ok(()) => return Ok(min_next_val),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          self.backoff(attempt, &budget).await?;
+          backoff(attempt, budget).await?;
         }
         Err(err) if is_auto_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -497,7 +473,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       {
         Ok(()) => return Ok(next),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          self.backoff(attempt, &budget).await?;
+          backoff(attempt, budget).await?;
         }
         Err(err) if is_auto_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -524,7 +500,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       {
         Ok(()) => return Ok(()),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          self.backoff(attempt, &budget).await?;
+          backoff(attempt, budget).await?;
         }
         Err(err) if is_auto_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -566,6 +542,13 @@ fn is_auto_conflict(err: &AutoIdErr) -> bool {
     AutoIdErr::Kv(inner) => is_cas_conflict(inner),
     _ => false,
   }
+}
+
+/// Sleeps one shared fully-jittered retry delay under the statement budget.
+async fn backoff(attempt: u32, budget: TimeoutBudget) -> Result<()> {
+  cas_backoff_wait(attempt, budget)
+    .await
+    .map_err(|err| AutoIdErr::Kv(err.into()))
 }
 
 /// Fails fast when the caller statement budget already expired.

@@ -175,9 +175,8 @@ impl UsageSinkSpi for UsageSink {
     let (ack_tx, ack_rx) = oneshot::channel::<()>();
     match self.tx.try_send(UsageMsg::Flush(ack_tx)) {
       Ok(()) => {}
-      Err(TrySendErr::Full(_) | TrySendErr::Closed(_)) => {
-        return Err(Error::ChannelClosed.into());
-      }
+      Err(TrySendErr::Full(_)) => return Err(Error::Full.into()),
+      Err(TrySendErr::Closed(_)) => return Err(Error::ChannelClosed.into()),
     }
     ack_rx.await.map_err(|_| Error::ChannelClosed)?;
     Ok(())

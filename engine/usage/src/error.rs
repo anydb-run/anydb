@@ -30,6 +30,10 @@ pub enum Error {
   #[error("usage channel is closed")]
   ChannelClosed,
 
+  /// The worker-to-Infra usage ring is momentarily full.
+  #[error("usage channel is full")]
+  Full,
+
   /// A persisted usage value is malformed.
   #[error("malformed usage value")]
   CorruptValue,
@@ -87,7 +91,7 @@ impl Error {
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
-      Self::Capacity { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::Capacity { .. } | Self::Full => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
       Self::ChannelClosed => SQLSTATE_IO_ERROR,
       Self::CorruptValue => SQLSTATE_DATA_EXCEPTION,
       Self::MissingTarget(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -103,7 +107,7 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Kv(inner) => inner.is_retryable(),
-      Self::Conflict { .. } => true,
+      Self::Conflict { .. } | Self::Full => true,
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Base(_)
       | Self::Timeout(_)
@@ -139,7 +143,7 @@ impl From<Error> for BaseError {
       Error::Timeout(kind) => Self::Timeout(kind),
       Error::Canceled => Self::Canceled,
       Error::Conflict { .. } => Self::Conflict,
-      Error::Capacity { .. } => Self::LimitExceeded("usage capacity exceeded"),
+      Error::Capacity { .. } | Error::Full => Self::LimitExceeded("usage capacity exceeded"),
       Error::MissingTarget(_) => Self::InvalidParameter("usage target has no backend"),
       Error::ChannelClosed => Self::Protocol("usage channel is closed"),
       Error::CorruptValue => Self::Codec("malformed usage value"),

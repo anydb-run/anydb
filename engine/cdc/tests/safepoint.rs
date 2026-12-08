@@ -1,13 +1,76 @@
 //! Stable PD 9 GC barrier identifiers and lease lifecycle.
 
-use std::error;
+use std::{
+  cell::{Cell, RefCell},
+  error,
+};
 
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
-use anydb_kv::{GcCoordinator, GcPd, MockCluster};
+use anydb_kv::{
+  GcBarrier, GcCoordinator, GcPd, GcState, KvError, KvResult, MockCluster, TxnSafePointAdvance,
+};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// PD stand-in that rejects a barrier below its transaction safe point.
+struct StrictGcPd {
+  txn_safe_point: u64,
+  set_cnt: Cell<u32>,
+  barrier_li: RefCell<Vec<GcBarrier>>,
+}
+
+impl GcPd for StrictGcPd {
+  async fn get_gc_state(&self, _keyspace_id: u32) -> KvResult<GcState> {
+    Ok(GcState {
+      is_keyspace_level_gc: true,
+      txn_safe_point: self.txn_safe_point,
+      gc_safe_point: self.txn_safe_point,
+      barrier_li: self.barrier_li.borrow().clone(),
+    })
+  }
+
+  async fn advance_txn_safe_point(
+    &self,
+    _keyspace_id: u32,
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
+    Ok(TxnSafePointAdvance {
+      old_txn_safe_point: self.txn_safe_point,
+      new_txn_safe_point: target,
+      blocker_description: String::new(),
+    })
+  }
+
+  async fn set_gc_barrier(
+    &self,
+    _keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    self.set_cnt.set(self.set_cnt.get().saturating_add(1));
+    if barrier_ts < self.txn_safe_point {
+      return Err(KvError::RegionError("safe point behind the gc bound"));
+    }
+    let barrier = GcBarrier {
+      barrier_id: barrier_id.to_owned(),
+      barrier_ts,
+      ttl_second,
+    };
+    self.barrier_li.borrow_mut().push(barrier.clone());
+    Ok(barrier)
+  }
+
+  async fn delete_gc_barrier(&self, _keyspace_id: u32, barrier_id: &str) -> KvResult<GcBarrier> {
+    Ok(GcBarrier {
+      barrier_id: barrier_id.to_owned(),
+      barrier_ts: 0,
+      ttl_second: 0,
+    })
+  }
+}
 
 #[test]
 fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
@@ -94,11 +157,27 @@ fn arm_renew_and_release_pin_the_minimum() -> TestResult {
     );
     assert_eq!(
       high.arm(&cluster, Tso::new(200), SAFE_POINT_TTL_S).await?,
-      Tso::new(100)
+      Tso::new(200)
+    );
+    // The returned value is the installed barrier; the keyspace floor still
+    // pins the minimum of every registration.
+    assert_eq!(
+      cluster
+        .get_gc_state(keyspace.id().get())
+        .await?
+        .barrier_floor(),
+      100
     );
     assert_eq!(
       low.arm(&cluster, Tso::new(50), SAFE_POINT_TTL_S).await?,
       Tso::new(50)
+    );
+    assert_eq!(
+      cluster
+        .get_gc_state(keyspace.id().get())
+        .await?
+        .barrier_floor(),
+      50
     );
     assert_eq!(high.release(&cluster).await?, Tso::new(50));
     assert_eq!(low.release(&cluster).await?, Tso::new(0));
@@ -117,31 +196,47 @@ fn arm_renew_and_release_pin_the_minimum() -> TestResult {
 }
 
 #[test]
-fn a_safe_point_behind_the_gc_bound_is_rejected() -> TestResult {
+fn arm_is_one_atomic_pd_request() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let keyspace = cluster.codec("anydb")?;
-    cluster
-      .advance_txn_safe_point(keyspace.id().get(), 300)
-      .await?;
     let registration =
       SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+
+    // PD rejects the barrier inside the single set request.
+    let strict = StrictGcPd {
+      txn_safe_point: 300,
+      set_cnt: Cell::new(0),
+      barrier_li: RefCell::new(Vec::new()),
+    };
     assert!(matches!(
-      registration.arm_default(&cluster, Tso::new(200)).await,
-      Err(Error::SafePointBehindGc {
-        requested: 200,
-        min_safe_point: 300
-      })
+      registration.arm_default(&strict, Tso::new(200)).await,
+      Err(Error::Kv(_))
     ));
-    // The failed pre-check must not leave a dirty barrier behind.
+    assert_eq!(strict.set_cnt.get(), 1, "arm must issue one set request");
+    // A rejected single request leaves no barrier behind.
     assert!(
-      cluster
+      strict
         .get_gc_state(keyspace.id().get())
         .await?
         .barrier_li
         .is_empty()
     );
+
+    let accepting = StrictGcPd {
+      txn_safe_point: 0,
+      set_cnt: Cell::new(0),
+      barrier_li: RefCell::new(Vec::new()),
+    };
+    assert_eq!(
+      registration.arm_default(&accepting, Tso::new(200)).await?,
+      Tso::new(200)
+    );
+    assert_eq!(accepting.set_cnt.get(), 1);
+    let state = accepting.get_gc_state(keyspace.id().get()).await?;
+    assert_eq!(state.barrier_li.len(), 1);
+    assert_eq!(state.barrier_li[0].barrier_ts, 200);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

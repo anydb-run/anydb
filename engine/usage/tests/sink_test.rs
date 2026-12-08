@@ -2,7 +2,9 @@
 
 use core::cell::{Cell, RefCell};
 
-use anydb_base::{DatabaseId, EngineKind, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice};
+use anydb_base::{
+  DatabaseId, EngineKind, Error as BaseError, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice,
+};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_usage::{
   Error, FlushToken, MemoryUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget, channel,
@@ -338,10 +340,15 @@ fn full_ring_drop_without_blocking_a_worker() {
     assert!(sink.record_slice(slice(1, 1_000)));
     assert!(!sink.record_slice(slice(2, 1_000)));
     assert_eq!(sink.dropped_cnt(), 1);
+    // A momentarily full ring is backpressure, not a closed channel.
+    assert!(matches!(
+      sink.flush().await,
+      Err(BaseError::LimitExceeded(_))
+    ));
     drop(collector);
     assert!(!sink.record_slice(slice(3, 1_000)));
     assert_eq!(sink.dropped_cnt(), 2);
-    assert!(sink.flush().await.is_err());
+    assert!(matches!(sink.flush().await, Err(BaseError::Protocol(_))));
   });
 }
 

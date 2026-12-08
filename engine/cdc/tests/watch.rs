@@ -437,6 +437,51 @@ fn newer_key_never_overtakes_a_pending_merged_all() -> TestResult {
 }
 
 #[test]
+fn sys_meta_invalidation_targets_only_metadata_subscribers() -> TestResult {
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 3], 8)?;
+  let (mut router, worker_li) = watcher.split()?;
+  // Many Valkey blocking-read waiters share core 1; the metadata index must not
+  // walk them when an invalidation is published.
+  for idx in 0..256_u64 {
+    router.watch_blocking_list(1, format!("v/{idx}/l").into_bytes())?;
+  }
+  router.watch_sys_meta(2, b"sys/".to_vec())?;
+
+  let report = router.publish_invalidation(tenant(), Tso::new(5))?;
+  assert_eq!(report.matched_sub_cnt, 1);
+  assert_eq!(report.queued_core_cnt, 1);
+  assert_eq!(report.woken_core_cnt, 1);
+  assert!(drain_one(&worker_li, 2)?.is_some());
+  assert!(drain_one(&worker_li, 1)?.is_none());
+
+  let report = router.publish(b"v/7/l", Tso::new(6))?;
+  assert_eq!(report.matched_sub_cnt, 1);
+  assert!(drain_one(&worker_li, 1)?.is_some());
+  assert!(drain_one(&worker_li, 2)?.is_none());
+  Ok(())
+}
+
+#[test]
+fn pending_query_does_not_consume_the_event() -> TestResult {
+  let watcher = ChangeWatcher::new(0, vec![NoopWake; 2], 8)?;
+  let (mut router, worker_li) = watcher.split()?;
+  router.watch_stream(1, b"v/8/s".to_vec())?;
+  router.publish(b"v/8/s", Tso::new(7))?;
+  let worker = worker_li
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("core 1 worker")?;
+  // A non-destructive pending probe must leave the event in the ring.
+  assert!(worker.has_pending()?);
+  assert!(worker.has_pending()?);
+  let mut out_li = Vec::new();
+  worker.drain(&mut out_li, 8)?;
+  assert_eq!(out_li.len(), 1);
+  assert!(!worker.has_pending()?);
+  Ok(())
+}
+
+#[test]
 fn invalidation_payload_is_small_and_copyable() {
   // The compact key carries only base identifiers, so the broadcast never
   // clones a per-core key vector.
