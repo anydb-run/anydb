@@ -8,7 +8,7 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{AdjKey, AdjMap, KvHnswIndex, REQUEST_SOURCE, ReadCtx};
+use super::{AdjKey, AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, REQUEST_SOURCE, ReadCtx};
 use crate::{
   error::{Error, Result},
   hnsw::{
@@ -31,10 +31,12 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// The delta row is committed through the shared catalog commit kernel, so
   /// the queue survives node restarts and is visible to every node.
   pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    let key = self.spec.delta_key(node)?;
+    let key = self.delta_key(node);
     self
       .commit_fresh(vec![MutationEntry::put(&key, &MARKER_VALUE)], &key, budget)
-      .await
+      .await?;
+    self.pending.insert(node);
+    Ok(())
   }
 
   /// Queues one node inside a caller-owned transaction.
@@ -43,11 +45,15 @@ impl<B: KvClient> KvHnswIndex<B> {
     txn: &mut TiKvTxn<C>,
     node: u64,
   ) -> Result<()> {
-    txn.put(&self.spec.delta_key(node)?, &MARKER_VALUE)?;
+    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
+    self.pending.insert(node);
     Ok(())
   }
 
   /// Persists one vector and its level-0 adjacency, then caches both.
+  ///
+  /// The immutable configuration row is written only when it is still absent,
+  /// so a concurrent writer can never overwrite another node's merge state.
   pub async fn put_node(
     &mut self,
     node: u64,
@@ -55,25 +61,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     neighbor_li: &[u64],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.put_node_at(node, vector, neighbor_li, budget).await
-  }
-
-  /// Persists one vector and its level-0 adjacency under `budget`.
-  ///
-  /// The immutable configuration row is written only when it is still absent,
-  /// so a concurrent writer can never overwrite another node's merge state.
-  pub async fn put_node_at(
-    &mut self,
-    node: u64,
-    vector: &[f32],
-    neighbor_li: &[u64],
-    budget: TimeoutBudget,
-  ) -> Result<()> {
     validate_vector(vector)?;
-    let config_key = self.spec.meta_key()?;
-    let vector_key = self.spec.vector_key(node)?;
-    let adjacency_key = self.spec.adjacency_key(0, node)?;
-    let tombstone_key = self.spec.tombstone_key(node)?;
+    let config_key = self.meta_key();
+    let vector_key = self.vector_key(node);
+    let adjacency_key = self.adjacency_key(0, node);
+    let tombstone_key = self.tombstone_key(node);
     let start_ts = self.backend.tso().await?;
     let value_li = self
       .backend
@@ -97,6 +89,7 @@ impl<B: KvClient> KvHnswIndex<B> {
             "persisted hnsw metric differs from this index",
           ));
         }
+        self.config.set(Some(config));
         config
       }
       None => self.config_of(vector.len()),
@@ -133,7 +126,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<()> {
     validate_vector(vector)?;
     txn.set_budget(budget);
-    let config_key = self.spec.meta_key()?;
+    let config_key = self.meta_key();
     let config_row = match txn.get(&config_key).await? {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
       None => None,
@@ -145,6 +138,7 @@ impl<B: KvClient> KvHnswIndex<B> {
             "persisted hnsw metric differs from this index",
           ));
         }
+        self.config.set(Some(config));
         config
       }
       None => self.config_of(vector.len()),
@@ -152,27 +146,19 @@ impl<B: KvClient> KvHnswIndex<B> {
     if config.dim != vector.len() {
       return Err(Error::InvalidVector);
     }
-    txn.put(&self.spec.vector_key(node)?, &encode_vector(vector)?)?;
-    txn.put(
-      &self.spec.adjacency_key(0, node)?,
-      &encode_adjacency(neighbor_li),
-    )?;
-    txn.delete(&self.spec.tombstone_key(node)?)?;
+    txn.put(&self.vector_key(node), &encode_vector(vector)?)?;
+    txn.put(&self.adjacency_key(0, node), &encode_adjacency(neighbor_li))?;
+    txn.delete(&self.tombstone_key(node))?;
     if config_row.is_none() {
       txn.put_with_assertion(&config_key, &config.encode()?, Some(Assertion::NotExist))?;
     }
     Ok(())
   }
 
-  /// Persists a tombstone for one node and queues it for cleanup.
-  pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    self.mark_tombstone_at(node, budget).await
-  }
-
   /// Persists a tombstone and its merge row under `budget`.
-  pub async fn mark_tombstone_at(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    let tombstone_key = self.spec.tombstone_key(node)?;
-    let delta_key = self.spec.delta_key(node)?;
+  pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
+    let tombstone_key = self.tombstone_key(node);
+    let delta_key = self.delta_key(node);
     self
       .commit_fresh(
         vec![
@@ -183,8 +169,13 @@ impl<B: KvClient> KvHnswIndex<B> {
         budget,
       )
       .await?;
+    self.pending.insert(node);
     self.vector_cache.remove(&node);
-    self.upper.remove_node(node, u8::MAX);
+    let max_level = self
+      .config
+      .get()
+      .map_or(DEFAULT_HNSW_MAX_LEVEL, |config| config.max_level);
+    self.upper.remove_node(node, max_level);
     Ok(())
   }
 
@@ -196,8 +187,9 @@ impl<B: KvClient> KvHnswIndex<B> {
     txn: &mut TiKvTxn<C>,
     node: u64,
   ) -> Result<()> {
-    txn.put(&self.spec.tombstone_key(node)?, &MARKER_VALUE)?;
-    txn.put(&self.spec.delta_key(node)?, &MARKER_VALUE)?;
+    txn.put(&self.tombstone_key(node), &MARKER_VALUE)?;
+    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
+    self.pending.insert(node);
     Ok(())
   }
 
@@ -209,11 +201,18 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// into memory at once.
   pub async fn flush_delta(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
     let start_ts = self.backend.tso().await?;
-    let ctx = ReadCtx::read(start_ts, budget);
+    // A merge must observe the snapshot exactly, so it bypasses the warm
+    // read-through caches instead of clearing them for every unrelated node.
+    let ctx = ReadCtx {
+      ts: start_ts,
+      budget,
+      overlay: None,
+      refresh: true,
+    };
     // A limit wider than the wire field means "drain the queue"; clamping is
     // exact because the scan stops at the queue end long before `u32::MAX`.
     let scan_limit = u32::try_from(limit).unwrap_or(u32::MAX);
-    let delta_prefix = self.spec.delta_prefix()?;
+    let delta_prefix = self.delta_prefix();
     let delta_raw_li = self.scan_prefix(&delta_prefix, scan_limit, ctx).await?;
     let mut pending_li = Vec::with_capacity(delta_raw_li.len());
     let mut pending_set = HashSet::with_capacity(delta_raw_li.len());
@@ -227,10 +226,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Ok(0);
     }
 
-    // Every row this merge reads is fetched at `start_ts`; dropping both
-    // read-through caches first guarantees no older snapshot leaks in.
-    self.upper.clear();
-    self.vector_cache.clear();
     let (config_row, state) = self.load_meta(ctx).await?;
     let mut pending_data = self.load_node_li(0, &pending_li, ctx).await?;
     let config_missing = config_row.is_none();
@@ -318,23 +313,60 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
 
+    // Remove every back-edge to a cleaned tombstone, otherwise a neighbor row
+    // keeps pointing at an adjacency row this same commit deletes.
+    let cleanup_set: HashSet<u64> = cleanup_li.iter().copied().collect();
+    let merge_ctx = ReadCtx {
+      overlay: Some(&overlay),
+      ..ctx
+    };
+    let mut edge_write_li: Vec<(AdjKey, Vec<u64>)> = Vec::new();
+    for node in &cleanup_li {
+      let level = level_of(*node, config.m, config.max_level);
+      for layer in 0..=level {
+        let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
+        let data_li = self
+          .load_node_li(usize::from(layer_u8), &[*node], ctx)
+          .await?;
+        let neighbor_li = data_li
+          .get(node)
+          .and_then(|data| data.neighbor_li.as_deref())
+          .unwrap_or_default()
+          .to_vec();
+        for neighbor in neighbor_li {
+          if cleanup_set.contains(&neighbor) || overlay.contains_key(&(layer_u8, neighbor)) {
+            continue;
+          }
+          let mut list = self.adjacency_merge(layer_u8, neighbor, merge_ctx).await?;
+          if list.contains(node) {
+            list.retain(|id| *id != *node);
+            edge_write_li.push(((layer_u8, neighbor), list));
+          }
+        }
+      }
+    }
+    for (key, list) in edge_write_li {
+      overlay.insert(key, list);
+    }
+    for list in overlay.values_mut() {
+      list.retain(|id| !cleanup_set.contains(id));
+    }
+
     let mut mutation_li =
       Vec::with_capacity(overlay.len() + cleanup_li.len() * 4 + delta_raw_li.len() + 2);
     for ((level, node), list) in &overlay {
       mutation_li.push(MutationEntry::put(
-        &self.spec.adjacency_key(*level, *node)?,
+        &self.adjacency_key(*level, *node),
         &encode_adjacency(list),
       ));
     }
     for node in &cleanup_li {
       let level = level_of(*node, config.m, config.max_level);
-      mutation_li.push(MutationEntry::delete(&self.spec.vector_key(*node)?));
-      mutation_li.push(MutationEntry::delete(&self.spec.tombstone_key(*node)?));
+      mutation_li.push(MutationEntry::delete(&self.vector_key(*node)));
+      mutation_li.push(MutationEntry::delete(&self.tombstone_key(*node)));
       for layer in 0..=level {
         let layer = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-        mutation_li.push(MutationEntry::delete(
-          &self.spec.adjacency_key(layer, *node)?,
-        ));
+        mutation_li.push(MutationEntry::delete(&self.adjacency_key(layer, *node)));
       }
     }
     for (key, _) in &delta_raw_li {
@@ -345,8 +377,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     if config_missing && config.dim != 0 {
       mutation_li.push(
-        MutationEntry::put(&self.spec.meta_key()?, &config.encode()?)
-          .with_assertion(Assertion::NotExist),
+        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
       );
     }
     let next_state = HnswState {
@@ -356,14 +387,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     // Only a real state change needs the state row, so two merges over
     // disjoint nodes do not serialize on an unchanged CAS key.
     if next_state != state {
-      mutation_li.push(MutationEntry::put(
-        &self.spec.state_key()?,
-        &next_state.encode()?,
-      ));
+      mutation_li.push(MutationEntry::put(&self.state_key(), &next_state.encode()?));
     }
     let processed_n = pending_li.len().saturating_sub(retain_set.len());
     if mutation_li.is_empty() {
-      self.upper.clear();
       return Ok(processed_n);
     }
     let primary = mutation_li
@@ -372,12 +399,20 @@ impl<B: KvClient> KvHnswIndex<B> {
       .ok_or(Error::InvalidSpec("merge batch has no mutation"))?;
     self.commit_at(mutation_li, &primary, ctx).await?;
 
+    // Only the rows this merge rewrote are stale; every unrelated warm entry
+    // stays cached for the next search.
+    for &(level, node) in overlay.keys() {
+      self.upper.remove(level, node);
+    }
     for node in &cleanup_li {
       self.vector_cache.remove(node);
+      self.upper.remove_node(*node, config.max_level);
     }
-    // The merge rewrote adjacency rows; drop every cached copy so the next
-    // search reloads from TiKV at its own snapshot.
-    self.upper.clear();
+    for node in &pending_li {
+      if !retain_set.contains(node) {
+        self.pending.remove(node);
+      }
+    }
     Ok(processed_n)
   }
 
@@ -400,6 +435,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       ts: ctx.ts,
       budget: ctx.budget,
       overlay: Some(overlay),
+      refresh: ctx.refresh,
     };
     let mut best = entry;
     let mut layer = top_level;

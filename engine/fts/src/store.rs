@@ -146,24 +146,38 @@ impl<'a> TiKvGinStore<'a> {
   }
 }
 
+impl TiKvGinStore<'_> {
+  /// Rejects an expired budget, then applies it to the wrapped transaction.
+  #[inline]
+  fn arm(&mut self, budget: TimeoutBudget) -> Result<()> {
+    check_budget(budget)?;
+    self.txn.set_budget(budget);
+    Ok(())
+  }
+}
+
 impl GinStore for TiKvGinStore<'_> {
-  async fn get(&mut self, key: &[u8], _budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
+  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
+    self.arm(budget)?;
     self.txn.get(key).await.map_err(Error::from)
   }
 
   async fn batch_get(
     &mut self,
     key_li: &[Vec<u8>],
-    _budget: TimeoutBudget,
+    budget: TimeoutBudget,
   ) -> Result<Vec<Option<Vec<u8>>>> {
+    self.arm(budget)?;
     self.txn.batch_get(key_li).await.map_err(Error::from)
   }
 
-  async fn put(&mut self, key: &[u8], value: &[u8], _budget: TimeoutBudget) -> Result<()> {
+  async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
+    self.arm(budget)?;
     self.txn.put(key, value).map_err(Error::from)
   }
 
-  async fn delete(&mut self, key: &[u8], _budget: TimeoutBudget) -> Result<()> {
+  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<()> {
+    self.arm(budget)?;
     self.txn.delete(key).map_err(Error::from)
   }
 
@@ -172,8 +186,9 @@ impl GinStore for TiKvGinStore<'_> {
     begin: &[u8],
     end: &[u8],
     limit: u32,
-    _budget: TimeoutBudget,
+    budget: TimeoutBudget,
   ) -> Result<Vec<KvPair>> {
+    self.arm(budget)?;
     self.txn.scan(begin, end, limit).await.map_err(Error::from)
   }
 }

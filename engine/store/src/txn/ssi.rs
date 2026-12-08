@@ -6,10 +6,15 @@
 //! two concurrent transactions commit a write skew. Epoch rows are read and
 //! written in one batched round as well, so predicate validation never fans out
 //! into per-key RPCs.
+//!
+//! Every validation read stays at the transaction `start_ts`: a real cluster
+//! reads with [`ReadMode::RcCheckTs`], which turns a newer commit of any key
+//! into a write conflict without allocating another PD timestamp, while the
+//! simulator consults its version table directly.
 
 use anydb_base::ScopeId;
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
-use anydb_kv::{KvClient, MutationEntry, ReadMode};
+use anydb_kv::{KvBackend, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::PessimisticAction;
 use anydb_tuple::KeyBuf;
 use ihash::HashSet;
@@ -17,14 +22,16 @@ use ihash::HashSet;
 use super::SqlTxn;
 use crate::{
   error::{Error, Result},
-  scope::{decode_epoch, ssi_epoch_key, table_scope_of},
+  scope::{decode_epoch, scope_of, ssi_epoch_key, table_of},
 };
 
 impl SqlTxn {
   /// Reads the SSI epoch row of one table or scope at the snapshot.
   ///
   /// A predicate scan calls this before returning rows; commit asserts the
-  /// epoch did not advance, which is what makes a phantom write visible.
+  /// epoch did not advance, which is what makes a phantom write visible. A
+  /// scan of the same table or scope reuses the recorded value instead of
+  /// issuing another point read.
   pub async fn track_epoch(
     &mut self,
     phys_table_id: i64,
@@ -35,6 +42,9 @@ impl SqlTxn {
       return Ok(0);
     }
     let key = ssi_epoch_key(phys_table_id, scope_id);
+    if let Some(epoch) = self.epoch_read_li.get(key.as_slice()) {
+      return Ok(*epoch);
+    }
     let raw = self.txn.get(&key).await.map_err(Error::from);
     let raw = self.settle(raw)?;
     let epoch = decode_epoch(raw.as_deref())?;
@@ -46,12 +56,16 @@ impl SqlTxn {
   ///
   /// `SqlTxn::scan*` callers may not own a `TableStore`, but the range prefix
   /// still encodes the physical table, so the router can recover the fence and
-  /// track it once per table/scope.
+  /// track it once per table. A scope-shaped suffix is only a candidate: an
+  /// unsigned Mode B primary key encodes as the same `[0x04, u64_be]` datum as
+  /// a Mode A scope, so both the unscoped and the scoped epoch are registered.
+  /// The extra read is cheap and keeps a phantom write visible when the suffix
+  /// was really a handle.
   pub(super) async fn track_scan_epoch(&mut self, begin: &[u8], end: &[u8]) -> Result<()> {
     if !self.isolation.is_serializable() {
       return Ok(());
     }
-    let Some((table_id, scope)) = table_scope_of(begin).or_else(|| table_scope_of(end)) else {
+    let Some(table_id) = table_of(begin).or_else(|| table_of(end)) else {
       return Ok(());
     };
     // Only user tables carry an SSI epoch; system and catalog ranges are
@@ -59,11 +73,27 @@ impl SqlTxn {
     if table_id < FIRST_USER_PHYS_TABLE_ID {
       return Ok(());
     }
-    let key = ssi_epoch_key(table_id, scope);
-    if self.epoch_read_li.contains_key(key.as_slice()) {
+    self.guard()?;
+    let mut key_li: Vec<Vec<u8>> = Vec::with_capacity(2);
+    let unscoped = ssi_epoch_key(table_id, None);
+    if !self.epoch_read_li.contains_key(unscoped.as_slice()) {
+      key_li.push(unscoped);
+    }
+    if let Some(scope) = scope_of(begin).or_else(|| scope_of(end)) {
+      let scoped = ssi_epoch_key(table_id, Some(scope));
+      if !self.epoch_read_li.contains_key(scoped.as_slice()) && key_li.first() != Some(&scoped) {
+        key_li.push(scoped);
+      }
+    }
+    if key_li.is_empty() {
       return Ok(());
     }
-    self.track_epoch(table_id, scope).await?;
+    let raw_li = self.txn.batch_get(&key_li).await.map_err(Error::from);
+    let raw_li = self.settle(raw_li)?;
+    for (key, raw) in key_li.into_iter().zip(raw_li) {
+      let epoch = decode_epoch(raw.as_deref())?;
+      self.epoch_read_li.insert(KeyBuf::from_slice(&key), epoch);
+    }
     Ok(())
   }
 
@@ -121,42 +151,71 @@ impl SqlTxn {
   }
 
   /// Validates the predicate epochs and the point-read set against fresh data.
+  ///
+  /// Both sets share one conflict probe at `start_ts`, so a wide read set
+  /// costs one round trip and no extra PD timestamp. Keys this transaction
+  /// writes or already locks are protected by the commit itself and stay out
+  /// of the probe.
   pub(super) async fn validate_ssi(&self, start_ts: u64) -> Result<()> {
-    let now_ts = self.backend.tso().await?.max(start_ts);
-    if !self.epoch_read_li.is_empty() {
-      let entry_li: Vec<(&KeyBuf, &u64)> = self.epoch_read_li.iter().collect();
-      let key_li: Vec<Vec<u8>> = entry_li.iter().map(|(key, _)| key.to_vec()).collect();
-      let raw_li = self
-        .snapshot_batch_get(&key_li, now_ts, ReadMode::Leader)
-        .await?;
-      for ((_, epoch), raw) in entry_li.into_iter().zip(raw_li) {
-        if decode_epoch(raw.as_deref())? != *epoch {
-          return Err(Error::Serialization("predicate epoch advanced"));
-        }
-      }
-    }
-    for key in &self.read_key_li {
-      if self.snapshot_conflict(key.as_slice(), start_ts) {
-        return Err(Error::Serialization("point read set changed"));
-      }
+    if self.read_conflict(start_ts).await? {
+      return Err(Error::Serialization("read set changed"));
     }
     Ok(())
   }
 
+  /// Whether any unprotected read-set key changed after `start_ts`.
+  async fn read_conflict(&self, start_ts: u64) -> Result<bool> {
+    let key_li: Vec<&[u8]> = self
+      .read_key_li
+      .iter()
+      .chain(self.epoch_read_li.keys())
+      .map(KeyBuf::as_slice)
+      .filter(|key| {
+        !self.overlay.contains_key(*key)
+          && !self.epoch_write_li.contains_key(*key)
+          && !self.lock_mode.contains_key(*key)
+          && !self.txn.state().is_flushed_key(key)
+      })
+      .collect();
+    if key_li.is_empty() {
+      return Ok(false);
+    }
+    match &self.backend {
+      KvBackend::Mock(client) => Ok(key_li.iter().any(|key| {
+        client
+          .cluster()
+          .has_conflict(&self.keyspace.pack_key(key), start_ts)
+      })),
+      KvBackend::TiKv(_) => {
+        // `RcCheckTs` on the pinned snapshot reports any newer commit of a key
+        // as a conflict, which is exactly the point-get SSI probe.
+        let key_li: Vec<Vec<u8>> = key_li.into_iter().map(<[u8]>::to_vec).collect();
+        match self
+          .snapshot_batch_get(&key_li, start_ts, ReadMode::RcCheckTs)
+          .await
+        {
+          Ok(_) => Ok(false),
+          Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
+          Err(err) => Err(err),
+        }
+      }
+    }
+  }
+
   /// Bumps every epoch row a serializable writer touched.
   ///
-  /// The PD timestamp is used as returned; the epoch write is an ordinary
-  /// transactional put, so the commit's own `start_ts` provides isolation. The
-  /// prewrite carries `DoConstraintCheck` so a concurrent predicate writer
-  /// cannot silently skip the version conflict.
+  /// The epoch rows are read at the transaction snapshot: validation already
+  /// rejected any newer commit, and the constraint-checked prewrite makes a
+  /// concurrent bump collide, so no extra PD timestamp is needed to read the
+  /// current value. The prewrite carries `DoConstraintCheck` so a concurrent
+  /// predicate writer cannot silently skip the version conflict.
   pub(super) async fn stage_ssi_write(&mut self) -> Result<()> {
     if self.epoch_write_li.is_empty() {
       return Ok(());
     }
     let key_li: Vec<Vec<u8>> = self.epoch_write_li.keys().map(|key| key.to_vec()).collect();
-    let now_ts = self.backend.tso().await?;
     let raw_li = self
-      .snapshot_batch_get(&key_li, now_ts, ReadMode::Leader)
+      .snapshot_batch_get(&key_li, self.start_ts(), ReadMode::Leader)
       .await?;
     let mut mutation_li = Vec::with_capacity(key_li.len());
     for (key, raw) in key_li.iter().zip(raw_li) {

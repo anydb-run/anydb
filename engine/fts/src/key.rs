@@ -42,6 +42,8 @@ const DELTA_SEP: u8 = 0x01;
 const DELTA_END_TAG: u8 = 0x05;
 /// Tag of one stored document vector.
 const DOC_VECTOR_TAG: u8 = 0x06;
+/// Tag of one compact BM25 document-statistics row.
+const DOC_STAT_TAG: u8 = 0x07;
 /// Escape marker for a literal `0x00` byte.
 const ESCAPE_ZERO: u8 = 0x02;
 /// Escape marker for a literal `0x01` byte.
@@ -117,6 +119,19 @@ impl GinKeySpace {
   /// Builds the shared `t{phys}_i{index}{scope}` prefix.
   pub fn new(cfg: GinConfig) -> Result<Self> {
     let prefix = anydb_index::index_prefix(cfg.phys_table_id, cfg.index_id, cfg.scope_id)?;
+    Ok(Self { cfg, prefix })
+  }
+
+  /// Builds one key space under an owner-supplied logical prefix.
+  ///
+  /// A non-SQL engine (for example Valkey Search) passes `v{tenant}{db}V{ver}`
+  /// so its posting rows live in their own tenant/GC domain instead of
+  /// colliding with a SQL physical table id.
+  pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
+    let prefix = prefix.into();
+    if prefix.is_empty() {
+      return Err(anydb_index::Error::InvalidSpec("logical prefix must be non-empty").into());
+    }
     Ok(Self { cfg, prefix })
   }
 
@@ -219,6 +234,13 @@ impl GinKeySpace {
   /// Document vector row key `prefix || 0x06 || u64_be(doc_id)`.
   pub fn doc_vector_key(&self, doc_id: u64) -> Vec<u8> {
     let mut out = self.tag_prefix(DOC_VECTOR_TAG);
+    out.extend_from_slice(&doc_id.to_be_bytes());
+    out
+  }
+
+  /// BM25 statistics row key `prefix || 0x07 || u64_be(doc_id)`.
+  pub fn doc_stat_key(&self, doc_id: u64) -> Vec<u8> {
+    let mut out = self.tag_prefix(DOC_STAT_TAG);
     out.extend_from_slice(&doc_id.to_be_bytes());
     out
   }

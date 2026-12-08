@@ -10,7 +10,7 @@ use core::ops::Bound;
 use std::{mem::take, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{GetReq, KvBackend, KvClient, KvError, ReadMode, ScanReq};
+use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanReq};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 
@@ -199,19 +199,6 @@ impl SqlTxn {
     })
   }
 
-  /// Whether another transaction changed or locked `key` after `start_ts`.
-  ///
-  /// A real cluster detects the collision through the lock mutation prewritten
-  /// for every read-set key, so only the simulator needs an explicit probe.
-  pub(super) fn snapshot_conflict(&self, key: &[u8], start_ts: u64) -> bool {
-    match &self.backend {
-      KvBackend::Mock(client) => client
-        .cluster()
-        .has_conflict(&self.keyspace.pack_key(key), start_ts),
-      KvBackend::TiKv(_) => false,
-    }
-  }
-
   /// Reads one key through the overlay and the transaction snapshot.
   pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     self.guard()?;
@@ -259,19 +246,17 @@ impl SqlTxn {
   pub async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
-    let mut missing_li = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());
     for (position, key) in key_li.iter().enumerate() {
       match self.overlay.get(key.as_slice()) {
         Some(stack) => out.push(stack.last().and_then(|entry| entry.value.clone())),
         None => {
           out.push(None);
-          missing_li.push(key.clone());
           missing_pos_li.push(position);
         }
       }
     }
-    if missing_li.is_empty() {
+    if missing_pos_li.is_empty() {
       return Ok(out);
     }
     let value_li = if self.isolation.is_read_committed() {
@@ -280,61 +265,65 @@ impl SqlTxn {
       // transaction snapshot. Splitting the batch keeps both guarantees; a
       // whole-batch fallback to the transaction snapshot after one flush would
       // hide every concurrent commit from the statement.
-      let mut rc_key_li = Vec::new();
-      let mut rc_pos_li = Vec::new();
-      let mut txn_key_li = Vec::new();
-      let mut txn_pos_li = Vec::new();
-      for (position, key) in missing_li.iter().enumerate() {
-        if self.txn.state().is_flushed_key(key) {
-          txn_key_li.push(key.clone());
-          txn_pos_li.push(position);
+      let mut rc_idx_li = Vec::new();
+      let mut txn_idx_li = Vec::new();
+      for (index, &position) in missing_pos_li.iter().enumerate() {
+        if self.txn.state().is_flushed_key(&key_li[position]) {
+          txn_idx_li.push(index);
         } else {
-          rc_key_li.push(key.clone());
-          rc_pos_li.push(position);
+          rc_idx_li.push(index);
         }
       }
-      let mut value_li = vec![None; missing_li.len()];
-      if !txn_key_li.is_empty() {
-        let result = self.txn.batch_get(&txn_key_li).await.map_err(Error::from);
-        for (position, value) in txn_pos_li.into_iter().zip(self.settle(result)?) {
-          if let Some(slot) = value_li.get_mut(position) {
+      let mut value_li = vec![None; missing_pos_li.len()];
+      if !txn_idx_li.is_empty() {
+        let key_sub_li = key_sub_li(key_li, &missing_pos_li, &txn_idx_li);
+        let result = self.txn.batch_get(&key_sub_li).await.map_err(Error::from);
+        for (index, value) in txn_idx_li.into_iter().zip(self.settle(result)?) {
+          if let Some(slot) = value_li.get_mut(index) {
             *slot = value;
           }
         }
       }
-      if !rc_key_li.is_empty() {
-        let result = self.rc_batch_get(&rc_key_li).await;
-        for (position, value) in rc_pos_li.into_iter().zip(self.settle(result)?) {
-          if let Some(slot) = value_li.get_mut(position) {
+      if !rc_idx_li.is_empty() {
+        let key_sub_li = key_sub_li(key_li, &missing_pos_li, &rc_idx_li);
+        let result = self.rc_batch_get(key_sub_li).await;
+        for (index, value) in rc_idx_li.into_iter().zip(self.settle(result)?) {
+          if let Some(slot) = value_li.get_mut(index) {
             *slot = value;
           }
         }
       }
       value_li
     } else {
-      let result = self.txn.batch_get(&missing_li).await.map_err(Error::from);
+      let key_sub_li: Vec<Vec<u8>> = missing_pos_li
+        .iter()
+        .map(|&position| key_li[position].clone())
+        .collect();
+      let result = self.txn.batch_get(&key_sub_li).await.map_err(Error::from);
       self.settle(result)?
     };
-    for (position, value) in missing_pos_li.into_iter().zip(value_li) {
+    for (&position, value) in missing_pos_li.iter().zip(value_li) {
       if let Some(slot) = out.get_mut(position) {
         *slot = value;
       }
     }
     if self.isolation.is_serializable() {
-      for key in &missing_li {
-        self.read_key_li.insert(KeyBuf::from_slice(key));
+      for &position in &missing_pos_li {
+        self
+          .read_key_li
+          .insert(KeyBuf::from_slice(&key_li[position]));
       }
     }
     Ok(out)
   }
 
   /// Reads a batch at a `READ COMMITTED` snapshot with a bounded conflict retry.
-  async fn rc_batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+  async fn rc_batch_get(&mut self, key_li: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
     let mode = self.stmt_read_mode();
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
-      match self.snapshot_batch_get(key_li, ts, mode).await {
+      match self.snapshot_batch_get(&key_li, ts, mode).await {
         Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
@@ -662,6 +651,14 @@ impl SqlTxn {
       self.settle(result)
     }
   }
+}
+
+/// Builds the key list of one request from a missing-position list.
+fn key_sub_li(key_li: &[Vec<u8>], pos_li: &[usize], idx_li: &[usize]) -> Vec<Vec<u8>> {
+  idx_li
+    .iter()
+    .map(|&index| key_li[pos_li[index]].clone())
+    .collect()
 }
 
 /// Lazily merges overlay entries inside `[begin, end)`.

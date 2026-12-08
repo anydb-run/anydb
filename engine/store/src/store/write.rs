@@ -139,9 +139,13 @@ impl TableStore {
         if !state.maintains_delete() {
           continue;
         }
-        if let Some(entry) = spec.entry(&row, handle)? {
-          index_byte_delta = index_byte_delta.saturating_sub(entry_len(Some(&entry)));
-          mutation_li.push(KvMutation::delete(entry.key));
+        // Only the key is needed: a covering index keeps its `INCLUDE` payload
+        // out of `delete_projection`, so building the full entry would fail
+        // with `MissingColumn`. The value width is therefore not decodable
+        // here, and the delta charges the provable key bytes.
+        if let Some(key) = spec.key_of(&row, handle)? {
+          index_byte_delta = index_byte_delta.saturating_sub(byte_len(key.len()));
+          mutation_li.push(KvMutation::delete(key));
         }
       }
     }
@@ -266,14 +270,16 @@ impl TableStore {
 
   /// Materializes a full row, filling omitted columns from their default.
   ///
-  /// The value pairs are sorted once on the stack instead of hashing every
-  /// column of every row.
+  /// The value pairs are sorted only when the caller did not already present
+  /// them in column order, so the common full-row insert allocates nothing.
   fn build_row(&self, value_li: &[(ColId, OwnedDatum)]) -> Row {
     let mut value_buf: SmallVec<[(u32, &OwnedDatum); ROW_VALUE_INLINE]> = value_li
       .iter()
       .map(|(col_id, value)| (col_id.get(), value))
       .collect();
-    value_buf.sort_unstable_by_key(|(col_id, _)| *col_id);
+    if !value_buf.is_sorted_by_key(|(col_id, _)| *col_id) {
+      value_buf.sort_unstable_by_key(|(col_id, _)| *col_id);
+    }
     let mut field_li = Vec::with_capacity(self.meta.column_li.len());
     for column in &self.meta.column_li {
       if column.dropped {

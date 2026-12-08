@@ -11,7 +11,7 @@ use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, KvError, MockCluster, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_store::{
-  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag,
+  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, row_prefix,
 };
 use hio::MockRuntime;
 
@@ -297,6 +297,38 @@ fn predicate_epoch_rejects_serializable_range_write_skew() -> TestResult {
         outcome?;
       }
     }
+    Ok(())
+  })
+}
+
+#[test]
+fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    // A Mode B common handle starts with the same `[0x04, u64_be]` datum as a
+    // Mode A scope, so a direct scan must still fence the unscoped table epoch.
+    let mut begin_key = row_prefix(1024, None);
+    begin_key.extend_from_slice(&anydb_tuple::encode_scope_datum(77));
+    let end_key = anydb_base::strinc(&begin_key).ok_or("missing upper bound")?;
+    let cfg = SqlTxnCfg::new()
+      .optimistic()
+      .with_isolation(IsolationLevel::Serializable);
+    let mut reader = begin(&cluster, cfg.clone()).await?;
+    let hit_li = reader.scan(&begin_key, &end_key, 10).await?;
+    assert!(hit_li.is_empty());
+
+    let mut writer = begin(&cluster, cfg).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row_a())?;
+    writer.commit().await?;
+
+    let err = reader
+      .commit()
+      .await
+      .err()
+      .ok_or("expected predicate conflict")?;
+    assert_eq!(err.sqlstate(), "40001");
     Ok(())
   })
 }

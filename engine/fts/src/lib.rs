@@ -18,6 +18,7 @@
 
 mod doc_set;
 mod key;
+mod stat;
 mod store;
 
 pub mod error;
@@ -31,3 +32,4 @@ pub use gin::{
   CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, CompactReport, DocSet, GinConfig, GinDocAlloc, GinDocKey,
   GinKeySpace, GinStore, GinWriteKey, SCAN_PAGE, ScanSpan, ShardedGin, TiKvGinStore,
 };
+pub use stat::DocStat;

@@ -20,6 +20,7 @@ use crate::error::Result;
 pub use crate::{
   doc_set::DocSet,
   key::{CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, GinConfig, GinKeySpace, ScanSpan},
+  stat::DocStat,
   store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey, SCAN_PAGE, TiKvGinStore},
 };
 
@@ -38,6 +39,22 @@ impl ShardedGin {
       key: GinKeySpace::new(cfg)?,
       tokenizer: cfg.tokenizer,
     })
+  }
+
+  /// Builds the operator under an owner-supplied logical keyspace prefix.
+  ///
+  /// A non-SQL engine passes `v{tenant}{db}V{ver}` so its posting rows stay in
+  /// their own tenant/GC domain instead of a SQL physical-table keyspace.
+  pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
+    Ok(Self {
+      key: GinKeySpace::with_prefix(cfg, prefix)?,
+      tokenizer: cfg.tokenizer,
+    })
+  }
+
+  /// Replaces the SQL physical-table prefix with a logical keyspace prefix.
+  pub fn with_logical_prefix(self, prefix: impl Into<Vec<u8>>) -> Result<Self> {
+    Self::with_prefix(self.key.config(), prefix)
   }
 
   /// Index metadata.

@@ -248,7 +248,6 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     }
     SqlType::Jsonb => {
       let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
-        .or_else(|| JsonbDoc::from_json_bytes(raw).ok())
         .ok_or(Error::CorruptRow("jsonb payload"))?;
       OwnedDatum::Jsonb(doc.into_bytes())
     }
@@ -502,7 +501,9 @@ fn encode_row_meta(value_li: &[(ColId, OwnedDatum)], extra: Option<u32>) -> Resu
     };
     col_li.push(RowColumn::new(id, slice));
   }
-  type_li.sort_unstable_by_key(|(id, _)| *id);
+  if !type_li.is_sorted_by_key(|(id, _)| *id) {
+    type_li.sort_unstable_by_key(|(id, _)| *id);
+  }
   Ok(encode_row_with_checksum_stream(
     &col_li,
     RowChecksumSpec::new(0, extra),
@@ -663,19 +664,16 @@ pub fn decode_row_sparse_opt(
 }
 
 /// Looks up one catalog column by identifier.
+///
+/// `TableMeta::column_li` is declared in ascending `col_id` order, so the
+/// lookup is a binary search with no linear fallback.
 fn column_of(meta: &TableMeta, col_id: ColId) -> Result<&ColumnMeta> {
   let key = col_id.get();
-  match meta
+  meta
     .column_li
     .binary_search_by_key(&key, |column| column.col_id.get())
-  {
-    Ok(index) => Ok(&meta.column_li[index]),
-    Err(_) => meta
-      .column_li
-      .iter()
-      .find(|column| column.col_id == col_id)
-      .ok_or(Error::MissingColumn(col_id)),
-  }
+    .map(|index| &meta.column_li[index])
+    .map_err(|_| Error::MissingColumn(col_id))
 }
 
 #[inline]
@@ -771,19 +769,11 @@ fn push_variable(raw: &[u8], sink: &mut ChecksumSink<'_>) -> StdResult<(), AnyDb
 /// checksum pass does not allocate a lookup table.
 fn checksum_column(meta: &TableMeta, id: i64) -> StdResult<&ColumnMeta, AnyDbTupleError> {
   let key = u32::try_from(id).map_err(|_| AnyDbTupleError::InvalidColumnId(id))?;
-  match meta
+  meta
     .column_li
     .binary_search_by_key(&key, |column| column.col_id.get())
-  {
-    Ok(index) => Ok(&meta.column_li[index]),
-    // A descriptor that is not id-ordered still decodes correctly, at the
-    // cost of one linear scan during checksum verification.
-    Err(_) => meta
-      .column_li
-      .iter()
-      .find(|column| column.col_id.get() == key)
-      .ok_or(AnyDbTupleError::InvalidColumnId(id)),
-  }
+    .map(|index| &meta.column_li[index])
+    .map_err(|_| AnyDbTupleError::InvalidColumnId(id))
 }
 
 /// Materializes a column default, or `NULL` when none is configured.

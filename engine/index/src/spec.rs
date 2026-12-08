@@ -8,6 +8,8 @@
 //! to non-unique and appends the handle, while `NULLS NOT DISTINCT` keeps the
 //! strict key and enforces uniqueness across `NULL` groups.
 
+use core::cell::OnceCell;
+
 use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TenantId};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{INT_TAG, NON_UNIQUE_INDEX_VALUE, decode_i64};
@@ -19,7 +21,7 @@ use crate::{
     Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
     LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_key_datum_li,
     decode_unique_value, decode_value_datum_li, encode_key_col_into, encode_unique_value,
-    encode_value_datum, index_prefix, index_prefix_into, index_range, validate_layout,
+    encode_value_datum, index_prefix, index_range, validate_layout,
   },
   row::RowView,
 };
@@ -36,7 +38,7 @@ pub struct DecodedIndexEntry {
 }
 
 /// Everything maintenance needs to know about one index.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct IndexSpec {
   /// Tenant owning the table.
   pub tenant_id: TenantId,
@@ -63,7 +65,29 @@ pub struct IndexSpec {
   pub pred: Option<ExprPlan>,
   /// Compiled expression key.
   pub expr: Option<ExprPlan>,
+  /// Lazily materialized shared key prefix, so every entry and decode reuses
+  /// one layout validation and one encoded prefix.
+  prefix: OnceCell<Vec<u8>>,
 }
+
+impl PartialEq for IndexSpec {
+  fn eq(&self, other: &Self) -> bool {
+    self.tenant_id == other.tenant_id
+      && self.phys_table_id == other.phys_table_id
+      && self.scope_id == other.scope_id
+      && self.index_id == other.index_id
+      && self.key_col_li == other.key_col_li
+      && self.key_attr_li == other.key_attr_li
+      && self.include_col_li == other.include_col_li
+      && self.unique == other.unique
+      && self.nulls_not_distinct == other.nulls_not_distinct
+      && self.state == other.state
+      && self.pred == other.pred
+      && self.expr == other.expr
+  }
+}
+
+impl Eq for IndexSpec {}
 
 impl IndexSpec {
   /// Builds a plain index with no predicate and no expression.
@@ -87,7 +111,21 @@ impl IndexSpec {
       state: IndexState::Public,
       pred: None,
       expr: None,
+      prefix: OnceCell::new(),
     }
+  }
+
+  /// Shared key prefix, materialized once per specification.
+  fn cached_prefix(&self) -> Result<&[u8]> {
+    if self.prefix.get().is_none() {
+      let prefix = index_prefix(self.phys_table_id, self.index_id, self.scope_id)?;
+      let _ = self.prefix.set(prefix);
+    }
+    self
+      .prefix
+      .get()
+      .map(Vec::as_slice)
+      .ok_or(Error::InvalidSpec("index prefix was not built"))
   }
 
   /// Builds a specification from catalog metadata and compiled expressions.
@@ -121,6 +159,7 @@ impl IndexSpec {
       state: meta.state,
       pred,
       expr,
+      prefix: OnceCell::new(),
     };
     spec.validate()?;
     Ok(spec)
@@ -239,7 +278,7 @@ impl IndexSpec {
 
   /// Prefix covering every entry of this index.
   pub fn prefix(&self) -> Result<Vec<u8>> {
-    index_prefix(self.phys_table_id, self.index_id, self.scope_id)
+    self.cached_prefix().map(<[u8]>::to_vec)
   }
 
   /// Half-open range covering every entry of this index.
@@ -291,12 +330,7 @@ impl IndexSpec {
       return Ok(None);
     }
     let mut key_buf = IndexKeyBuf::new();
-    index_prefix_into(
-      self.phys_table_id,
-      self.index_id,
-      self.scope_id,
-      &mut key_buf,
-    )?;
+    key_buf.extend_from_slice(self.cached_prefix()?);
     let any_null = self.encode_key_col_li(row, &mut key_buf)?;
     let append_handle = !self.unique || (any_null && !self.nulls_not_distinct);
     if append_handle {
@@ -340,12 +374,7 @@ impl IndexSpec {
       return Ok(None);
     }
     let mut key_buf = IndexKeyBuf::new();
-    index_prefix_into(
-      self.phys_table_id,
-      self.index_id,
-      self.scope_id,
-      &mut key_buf,
-    )?;
+    key_buf.extend_from_slice(self.cached_prefix()?);
     let any_null = self.encode_key_col_li(row, &mut key_buf)?;
     if !self.unique || (any_null && !self.nulls_not_distinct) {
       handle.write_index_tail(&mut key_buf);
@@ -360,10 +389,9 @@ impl IndexSpec {
         "index key attribute count does not match key columns",
       ));
     }
-    let prefix = self.prefix()?;
     let body = entry
       .key
-      .strip_prefix(prefix.as_slice())
+      .strip_prefix(self.cached_prefix()?)
       .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
     let key_n = if self.expr.is_some() {
       1

@@ -3,26 +3,22 @@
 //! DML maintenance follows the lifecycle exactly: `DeleteOnly` removes entries
 //! without creating them, `WriteOnly` and `WriteReorg` maintain new writes, and
 //! only `Public` is visible to the optimizer. A snapshot backfill writer adds
-//! historical entries in bounded TiKV transactions, and
-//! [`admin_check_index`] verifies that every admitted row has exactly one
-//! entry with the expected value.
+//! historical entries in bounded TiKV transactions.
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{IndexState, commit_mutation_li_at};
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
-  key::Handle,
+  key::{Handle, LOCAL_INCLUDE_TAG},
   row::RowView,
   spec::IndexSpec,
 };
-
-/// One logical key and value pair scanned from the index.
-pub type EntryPair = (Vec<u8>, Vec<u8>);
 
 /// Inline capacity of the index mutations one row produces.
 const MUTATION_INLINE: usize = 2;
@@ -207,7 +203,7 @@ pub async fn write_reorg_batch<B: KvClient>(
     .map(|mutation| match &mutation.value {
       Some(value) => {
         let entry = MutationEntry::put(&mutation.key, value);
-        if spec.unique {
+        if strict_unique(spec, value) {
           entry.with_assertion(Assertion::NotExist)
         } else {
           entry
@@ -227,6 +223,24 @@ pub async fn write_reorg_batch<B: KvClient>(
   )
   .await?;
   Ok(written)
+}
+
+/// Whether one unique entry still enforces uniqueness.
+///
+/// `NULLS DISTINCT` demotes a `NULL`-bearing entry to a non-unique key with a
+/// handle tail, so the backfill must not add `NotExist` to it: two `NULL` rows
+/// legitimately own two different keys, and a demoted entry that already
+/// exists is not a unique violation.
+fn strict_unique(spec: &IndexSpec, value: &[u8]) -> bool {
+  if !spec.unique {
+    return false;
+  }
+  let demoted = if spec.include_col_li.is_empty() {
+    value == NON_UNIQUE_INDEX_VALUE.as_slice()
+  } else {
+    value.first() == Some(&LOCAL_INCLUDE_TAG)
+  };
+  !demoted
 }
 
 /// Previous value of one key inside a backfill batch.
@@ -254,88 +268,4 @@ fn dedup_mutation(mutation_li: &[KvMutation], spec: &IndexSpec) -> Result<Vec<Kv
     }
   }
   Ok(out)
-}
-
-/// Result of one `ADMIN CHECK INDEX` run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AdminCheckReport {
-  /// Rows that should have an entry.
-  pub checked_n: usize,
-  /// Expected keys that are absent.
-  pub missing_n: usize,
-  /// Stored keys with no admitting row.
-  pub orphan_n: usize,
-  /// Stored keys whose value differs from the expected one.
-  pub mismatch_n: usize,
-  /// Missing keys, capped by the caller through the input size.
-  pub missing_key_li: Vec<Vec<u8>>,
-  /// Orphan keys, capped by the caller through the input size.
-  pub orphan_key_li: Vec<Vec<u8>>,
-}
-
-impl AdminCheckReport {
-  /// Whether the index is consistent.
-  #[inline]
-  pub fn is_clean(&self) -> bool {
-    self.missing_n == 0 && self.orphan_n == 0 && self.mismatch_n == 0
-  }
-}
-
-/// Verifies one index against the rows of its table.
-///
-/// `row_li` are the base rows and their handles; `entry_li` are the index
-/// entries scanned from the same snapshot. Both sides are borrowed slices, so
-/// the check performs no per-entry value copy. A repeated expected key and a
-/// repeated stored key are each counted once as a mismatch and never counted
-/// again by the value comparison.
-pub fn admin_check_index<R: RowView>(
-  spec: &IndexSpec,
-  row_li: &[(R, Handle)],
-  entry_li: &[EntryPair],
-) -> Result<AdminCheckReport> {
-  let mut expected_entry_li = Vec::with_capacity(row_li.len());
-  for (row, handle) in row_li {
-    if let Some(entry) = spec.entry(row, handle)? {
-      expected_entry_li.push(entry);
-    }
-  }
-  let mut expected: HashMap<&[u8], &[u8]> = HashMap::with_capacity(expected_entry_li.len());
-  let mut duplicate_n = 0;
-  for entry in &expected_entry_li {
-    if expected
-      .insert(entry.key.as_slice(), entry.value.as_slice())
-      .is_some()
-    {
-      duplicate_n += 1;
-    }
-  }
-  let mut actual: HashMap<&[u8], &[u8]> = HashMap::with_capacity(entry_li.len());
-  let mut stored_duplicate_n = 0;
-  for (key, value) in entry_li {
-    if actual.insert(key.as_slice(), value.as_slice()).is_some() {
-      stored_duplicate_n += 1;
-    }
-  }
-  let mut report = AdminCheckReport {
-    checked_n: expected.len(),
-    mismatch_n: duplicate_n + stored_duplicate_n,
-    ..AdminCheckReport::default()
-  };
-  for (key, value) in &expected {
-    match actual.get(key) {
-      None => {
-        report.missing_n += 1;
-        report.missing_key_li.push(key.to_vec());
-      }
-      Some(stored) if stored != value => report.mismatch_n += 1,
-      Some(_) => {}
-    }
-  }
-  for key in actual.keys() {
-    if !expected.contains_key(key) {
-      report.orphan_n += 1;
-      report.orphan_key_li.push(key.to_vec());
-    }
-  }
-  Ok(report)
 }

@@ -14,10 +14,10 @@ mod read;
 mod ssi;
 pub(crate) mod types;
 
-use std::{mem::take, time::Instant};
+use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{TableId, TimeoutBudget, TimeoutKind};
-use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi};
+use anydb_catalog::{CatalogFence, SchemaFence, SchemaFenceSpi, SchemaValidator};
 use anydb_kv::{
   KeyspaceCodec, KvBackend, KvError, KvIdentity, MockCluster, MockTiKvClient, ReadMode, TiKvClient,
   TiKvTxn, TxnCfg, TxnMode,
@@ -47,7 +47,7 @@ pub struct SqlTxn {
   lock_wait_ms: u64,
   enable_rc_check_ts: bool,
   request_source: Option<LocalHipStr<'static>>,
-  schema_fence: Option<SchemaFence>,
+  schema_validator: Option<Rc<SchemaValidator>>,
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
   depth: u16,
@@ -130,8 +130,8 @@ impl SqlTxn {
       lock_wait_ms: cfg.lock_wait_ms,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       request_source,
-      schema_fence: cfg.schema_fence,
-      schema_fence_li: Vec::new(),
+      schema_validator: None,
+      schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
       depth: 0,
       savepoint_li: Vec::new(),
@@ -200,10 +200,19 @@ impl SqlTxn {
   /// Adding the same fence twice is a no-op.
   #[inline]
   pub fn set_schema_fence(&mut self, fence: SchemaFence) {
-    if self.schema_fence == Some(fence) || self.schema_fence_li.contains(&fence) {
+    if self.schema_fence_li.contains(&fence) {
       return;
     }
     self.schema_fence_li.push(fence);
+  }
+
+  /// Attaches the node-local lease-backed descriptor proof.
+  ///
+  /// A live local proof lets commit skip the catalog round trip; an expired
+  /// lease or a version mismatch falls back to the authoritative fence check.
+  #[inline]
+  pub fn attach_schema_validator(&mut self, validator: Rc<SchemaValidator>) {
+    self.schema_validator = Some(validator);
   }
 
   /// Drops every fence of a table this transaction itself removed.
@@ -216,12 +225,6 @@ impl SqlTxn {
     self
       .schema_fence_li
       .retain(|fence| fence.table_id != table_id);
-    if self
-      .schema_fence
-      .is_some_and(|fence| fence.table_id == table_id)
-    {
-      self.schema_fence = None;
-    }
   }
 
   /// Buffered notifications that commit will publish.
@@ -437,10 +440,12 @@ impl SqlTxn {
       TxnStateTag::Active => {}
     }
     self.guard()?;
-    if let Some(fence) = self.schema_fence {
-      CatalogFence::check_schema_fence(&self.backend, &fence, self.budget).await?;
-    }
     for fence in &self.schema_fence_li {
+      if let Some(validator) = &self.schema_validator
+        && validator.check(fence, now_ms()).is_ok()
+      {
+        continue;
+      }
       CatalogFence::check_schema_fence(&self.backend, fence, self.budget).await?;
     }
     let start_ts = self.start_ts();
@@ -561,8 +566,13 @@ impl SqlTxn {
   }
 
   /// Records `key` in the undo log of the current depth.
+  ///
+  /// Depth zero has no enclosing savepoint to roll back to, so it keeps no
+  /// undo log and a base-transaction write never clones its key.
   fn log_overlay(&mut self, key: &KeyBuf) {
-    self.ensure_depth_log(self.depth);
+    if self.depth == 0 {
+      return;
+    }
     if let Some(log) = self.overlay_log.get_mut(self.depth as usize) {
       log.insert(key.clone());
     }
@@ -668,7 +678,6 @@ impl SqlTxn {
     // Fences guard the descriptor versions the finished transaction read. A
     // restarted transaction binds fresh descriptors, so the old fences must not
     // re-validate the post-DDL commit against a stale version.
-    self.schema_fence = None;
     self.schema_fence_li.clear();
     self.usage.rollback();
     self.clear_log();
@@ -676,6 +685,11 @@ impl SqlTxn {
     self.outer_lock_lost = false;
     self.stmt_ts = None;
   }
+}
+
+/// Current wall-clock time in epoch milliseconds.
+fn now_ms() -> u64 {
+  u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0)
 }
 
 /// Maps a failed commit onto `40001` unless a deadline fired first.

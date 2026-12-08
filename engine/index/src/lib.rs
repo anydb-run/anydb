@@ -24,7 +24,7 @@ pub use error::{Error, Result};
 pub use expr::{EXPR_MAGIC, EXPR_VERSION, ExprPlan, compile_expr, encode_expr};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
-  Hnsw, KvHnsw, KvHnswIndex, META_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric,
+  KvHnsw, KvHnswIndex, META_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric,
   decode_adjacency, decode_vector, encode_adjacency, encode_vector,
 };
 pub use key::{
@@ -34,10 +34,7 @@ pub use key::{
   encode_value_datum, include_datum, index_key, index_key_into, index_prefix, index_prefix_into,
   index_range, key_datum, scalar, validate_layout,
 };
-pub use online::{
-  AdminCheckReport, EntryPair, KvMutation, Maintainer, admin_check_index, diff_entry_mutation_li,
-  write_reorg_batch,
-};
+pub use online::{KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch};
 pub use row::{Row, RowView};
 pub use spec::{
   DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown_type_li,

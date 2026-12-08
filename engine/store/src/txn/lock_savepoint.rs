@@ -6,7 +6,10 @@
 //! restored to shared instead of being dropped with it.
 
 use core::slice::from_ref;
-use std::time::{Duration, Instant};
+use std::{
+  mem::take,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{LockStrength, LockWait, TimeoutBudget};
 use anydb_kv::{KvBackend, KvError, TiKvTxn};
@@ -77,34 +80,57 @@ impl SqlTxn {
         Ok(key_li.to_vec())
       }
       LockWait::SkipLocked => {
-        let mut acquired = Vec::with_capacity(key_li.len());
-        for key in key_li {
-          // The probe key becomes primary only if it is genuinely ours; a
-          // skipped key must never shadow the key that is actually locked.
-          self.txn.ensure_primary(key);
-          let single = from_ref(key);
+        // Lock as many keys per round trip as the batch allows, splitting a
+        // conflicting batch until the locked keys are isolated. A skipped key
+        // must never shadow the key that is actually locked, so the probe key
+        // becomes primary only while its own batch is attempted.
+        let mut keep_li = vec![false; key_li.len()];
+        let mut work_li: Vec<(usize, usize)> = vec![(0, key_li.len())];
+        while let Some((begin, end)) = work_li.pop() {
+          let Some(slice) = key_li.get(begin..end) else {
+            continue;
+          };
+          let Some(first) = slice.first() else {
+            continue;
+          };
+          self.txn.ensure_primary(first);
           let result = if shared {
-            self.txn.lock_shared(single, true).await
+            self.txn.lock_shared(slice, true).await
           } else {
-            self.txn.lock(single, true).await
+            self.txn.lock(slice, true).await
           };
           match result {
             Ok(()) => {
-              self.mark_locked(single, shared);
+              self.mark_locked(slice, shared);
               self.txn.refresh_primary();
-              acquired.push(key.clone());
+              for slot in keep_li.get_mut(begin..end).unwrap_or_default() {
+                *slot = true;
+              }
+            }
+            Err(KvError::KeyLocked(_)) if slice.len() > 1 => {
+              self.txn.refresh_primary();
+              let mid = begin + slice.len() / 2;
+              work_li.push((begin, mid));
+              work_li.push((mid, end));
             }
             Err(KvError::KeyLocked(_)) => self.txn.refresh_primary(),
             Err(err) => {
               self.txn.refresh_primary();
-              self.note_lock_failure(single, false);
+              self.note_lock_failure(slice, false);
               self.state = TxnStateTag::Failed;
               return Err(lock_error(err));
             }
           }
         }
         self.reject_force_conflict(before)?;
-        Ok(acquired)
+        Ok(
+          key_li
+            .iter()
+            .zip(keep_li)
+            .filter(|(_, keep)| *keep)
+            .map(|(key, _)| key.clone())
+            .collect(),
+        )
       }
     }
   }
@@ -221,10 +247,12 @@ impl SqlTxn {
     let parent = depth.saturating_sub(1);
     let top = self.depth;
     for current in depth..=top {
-      let overlay_key_li: Vec<KeyBuf> = self
+      // Move the subtransaction's undo sets out of the stack instead of
+      // cloning every key, then merge them into the parent depth.
+      let overlay_key_li = self
         .overlay_log
-        .get(current as usize)
-        .map(|log| log.iter().cloned().collect())
+        .get_mut(current as usize)
+        .map(take)
         .unwrap_or_default();
       for key in overlay_key_li {
         if let Some(stack) = self.overlay.get_mut(&key) {
@@ -238,13 +266,10 @@ impl SqlTxn {
           parent_log.insert(key);
         }
       }
-      if let Some(log) = self.overlay_log.get_mut(current as usize) {
-        log.clear();
-      }
-      let mode_li: Vec<(KeyBuf, HeldLockMode)> = self
+      let mode_li = self
         .lock_mode_log
-        .get(current as usize)
-        .map(|log| log.iter().map(|(key, mode)| (key.clone(), *mode)).collect())
+        .get_mut(current as usize)
+        .map(take)
         .unwrap_or_default();
       for (key, mode) in mode_li {
         if let Some(locked) = self.first_locked_depth.get_mut(&key)
@@ -262,9 +287,6 @@ impl SqlTxn {
           };
           parent_log.insert(key, merged);
         }
-      }
-      if let Some(log) = self.lock_mode_log.get_mut(current as usize) {
-        log.clear();
       }
     }
     for written_depth in self.epoch_write_li.values_mut() {
@@ -357,10 +379,11 @@ impl SqlTxn {
       return Err(err.into());
     }
     // An exclusive upgrade of an outer shared lock is downgraded, not dropped:
-    // release the exclusive lock and re-acquire the shared strength.
-    for key in &relock_shared_li {
-      self.txn.ensure_primary(key);
-      if let Err(err) = self.txn.lock_shared(from_ref(key), false).await {
+    // release the exclusive lock and re-acquire the shared strength in one
+    // batched lock request.
+    if let Some(first) = relock_shared_li.first() {
+      self.txn.ensure_primary(first);
+      if let Err(err) = self.txn.lock_shared(&relock_shared_li, false).await {
         // The exclusive lock of this outer key was already released above, so
         // failing to restore its shared strength loses the outer lock.
         self.outer_lock_lost = true;
@@ -370,10 +393,10 @@ impl SqlTxn {
     }
     let mut removed_write_n = 0;
     for current in depth..=top {
-      let overlay_key_li: Vec<KeyBuf> = self
+      let overlay_key_li = self
         .overlay_log
-        .get(current as usize)
-        .map(|log| log.iter().cloned().collect())
+        .get_mut(current as usize)
+        .map(take)
         .unwrap_or_default();
       for key in overlay_key_li {
         if let Some(stack) = self.overlay.get_mut(&key) {
@@ -384,9 +407,6 @@ impl SqlTxn {
             self.overlay.remove(&key);
           }
         }
-      }
-      if let Some(log) = self.overlay_log.get_mut(current as usize) {
-        log.clear();
       }
       if let Some(log) = self.lock_mode_log.get_mut(current as usize) {
         log.clear();

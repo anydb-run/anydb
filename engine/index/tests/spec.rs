@@ -6,12 +6,16 @@ use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TenantId};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
-  Handle, IndexSpec, Maintainer, Row, ScalarValue, admin_check_index, compile_expr, encode_expr,
-  is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
+  Handle, IndexSpec, Maintainer, Row, ScalarValue, compile_expr, encode_expr, is_tikv_index_wire,
+  supports_tikv_index_pushdown_type_li,
 };
 
 mod support;
 
+#[path = "support/admin.rs"]
+mod admin;
+
+use admin::admin_check;
 use support::{row, unique_spec};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -371,7 +375,7 @@ fn admin_check_flag_duplicate_unique() -> TestResult {
     .ok_or("missing entry")?;
   let entry_li = vec![(second.key, second.value)];
   let row_li = vec![(first_row, Handle::Int(1)), (second_row, Handle::Int(2))];
-  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  let report = admin_check(&spec, &row_li, &entry_li)?;
   assert_eq!(report.mismatch_n, 1);
   assert!(!report.is_clean());
   Ok(())
@@ -387,7 +391,7 @@ fn admin_check_flags_duplicate_stored_entries() -> TestResult {
     (entry.key, entry.value),
   ];
   let row_li = vec![(base, Handle::Int(1))];
-  let report = admin_check_index(&spec, &row_li, &entry_li)?;
+  let report = admin_check(&spec, &row_li, &entry_li)?;
   assert_eq!(report.mismatch_n, 1);
   assert!(!report.is_clean());
   Ok(())

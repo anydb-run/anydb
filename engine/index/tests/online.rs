@@ -2,19 +2,48 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, KeyBound, TenantId, TimeoutBudget};
+use anydb_base::{ColId, IndexId, KeyBound, OwnedDatum, TenantId, TimeoutBudget};
 use anydb_catalog::IndexState;
-use anydb_index::{
-  Error, Handle, IndexSpec, KvMutation, Maintainer, Row, admin_check_index, write_reorg_batch,
-};
+use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
 use anydb_kv::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 mod support;
 
+#[path = "support/admin.rs"]
+mod admin;
+
+use admin::{EntryPair, admin_check};
 use support::{row, unique_spec};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[test]
+fn nulls_distinct_backfill_never_asserts_the_demoted_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let spec = unique_spec(false).with_state(IndexState::WriteReorg);
+    let row = Row::new()
+      .with_field(ColId::new(1), OwnedDatum::Null)
+      .with_field(ColId::new(2), OwnedDatum::Text("n".into()));
+    let handle = Handle::Int(1);
+    let mutation = Maintainer::new(&spec)
+      .backfill(&row, &handle)?
+      .ok_or(Error::CorruptEntry("missing backfill mutation"))?;
+    let mutation_li = vec![mutation];
+    // A `NULLS DISTINCT` entry is demoted to a non-unique key: replaying the
+    // same backfill must not trip a `NotExist` assertion.
+    for _ in 0..2 {
+      let start_ts = cluster.tso_one();
+      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
+    }
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
 
 #[test]
 fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
@@ -104,24 +133,24 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
     let packed = codec.pack_range(&begin, &end);
     let ts = cluster.tso_one();
     let pair_li = cluster.scan_range(&packed.start, &packed.end, ts, 100);
-    let entry_li: Vec<anydb_index::EntryPair> = pair_li
+    let entry_li: Vec<EntryPair> = pair_li
       .into_iter()
       .map(|(physical, value)| Ok((codec.strip_key(&physical)?.to_vec(), value)))
       .collect::<Result<_, anydb_kv::KvError>>()?;
     assert_eq!(entry_li.len(), row_li.len());
 
-    let report = admin_check_index(&spec, &row_li, &entry_li)?;
+    let report = admin_check(&spec, &row_li, &entry_li)?;
     assert!(report.is_clean(), "unexpected index drift");
 
     let mut missing_li = entry_li.clone();
     missing_li.pop();
-    let report = admin_check_index(&spec, &row_li, &missing_li)?;
+    let report = admin_check(&spec, &row_li, &missing_li)?;
     assert_eq!(report.missing_n, 1);
     assert!(!report.is_clean());
 
     let mut orphan_li = entry_li;
     orphan_li.push((vec![b't', b'x'], vec![0x01]));
-    let report = admin_check_index(&spec, &row_li, &orphan_li)?;
+    let report = admin_check(&spec, &row_li, &orphan_li)?;
     assert_eq!(report.orphan_n, 1);
 
     let public = spec.clone().with_state(IndexState::Public);

@@ -359,6 +359,115 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
 }
 
 #[test]
+fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(51),
+      scope_id: None,
+    };
+    let mut left = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?
+    .with_logical_prefix(b"v11V1".as_slice())?
+    .with_hnsw_params(4, 8);
+    let right = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?
+    .with_logical_prefix(b"v22V1".as_slice())?;
+    assert_eq!(left.logical_prefix(), b"v11V1");
+    left
+      .put_node(1, &[0.0, 0.0], &[], TimeoutBudget::empty())
+      .await?;
+    left.enqueue(1, TimeoutBudget::empty()).await?;
+    assert_eq!(left.flush_delta(8, TimeoutBudget::empty()).await?, 1);
+
+    // The other logical keyspace never sees the row.
+    let found = right
+      .search(&[0.0, 0.0], 4, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(found.is_empty());
+
+    // The custom `M` / `EF_CONSTRUCTION` reach the immutable configuration.
+    let meta_key = [b"v11V1".as_slice(), &[anydb_index::META_TAG]].concat();
+    let raw = cluster
+      .get_value(&codec.pack_key(&meta_key), cluster.tso_one())
+      .ok_or(Error::CorruptEntry("missing hnsw config row"))?;
+    let m_raw: [u8; 4] = raw
+      .get(2..6)
+      .and_then(|slice| slice.try_into().ok())
+      .ok_or(Error::CorruptEntry("config m"))?;
+    let ef_raw: [u8; 4] = raw
+      .get(6..10)
+      .and_then(|slice| slice.try_into().ok())
+      .ok_or(Error::CorruptEntry("config ef"))?;
+    let m = u32::from_le_bytes(m_raw);
+    let ef = u32::from_le_bytes(ef_raw);
+    assert_eq!((m, ef), (4, 8));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tombstone_cleanup_removes_dangling_back_edge() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let spec = KvHnsw {
+      phys_table_id: 1024,
+      index_id: IndexId::new(52),
+      scope_id: None,
+    };
+    let mut index = KvHnswIndex::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      spec.clone(),
+      VectorMetric::L2,
+      16,
+    )?;
+    for node in 0..4_u64 {
+      let offset = node as f32;
+      index
+        .put_node(node, &[offset, 0.0], &[], TimeoutBudget::empty())
+        .await?;
+      index.enqueue(node, TimeoutBudget::empty()).await?;
+    }
+    index.flush_delta(16, TimeoutBudget::empty()).await?;
+    let removed = 1_u64;
+    index
+      .mark_tombstone(removed, TimeoutBudget::empty())
+      .await?;
+    index.flush_delta(16, TimeoutBudget::empty()).await?;
+    let ts = cluster.tso_one();
+    for node in [0_u64, 2, 3] {
+      for level in 0..=4 {
+        let key = spec.adjacency_key(level, node)?;
+        let Some(raw) = cluster.get_value(&codec.pack_key(&key), ts) else {
+          continue;
+        };
+        let neighbor_li = decode_adjacency(&raw)?;
+        assert!(
+          !neighbor_li.contains(&removed),
+          "dangling back-edge in node {node} level {level}: {neighbor_li:?}"
+        );
+      }
+    }
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
