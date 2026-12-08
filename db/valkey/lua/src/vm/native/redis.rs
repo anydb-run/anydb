@@ -1,0 +1,173 @@
+//! The sandboxed `redis` table.
+
+use std::rc::Rc;
+
+use super::{arg, bytes_arg, err_table, number_arg};
+use crate::{
+  Error, Result,
+  builtin::Native,
+  host::{AsyncLuaHostSpi, wait_ready},
+  registry::Registration,
+  rt::{Key, TableRef, Thread, Value},
+  sha1,
+  value::{LuaKey, LuaTable, LuaValue},
+  vm::{Ctx, fatal_error, value_internal, value_public},
+};
+
+/// Lua version text reported to scripts.
+const SERVER_VERSION: &[u8] = b"9.0.0";
+
+/// Installs the `redis` library.
+pub(super) fn install(table: &TableRef) {
+  let mut lib = table.borrow_mut();
+  for &(name, native) in ENTRY_LI {
+    lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Native(native));
+  }
+  for (name, level) in [
+    ("LOG_DEBUG", 0.0),
+    ("LOG_VERBOSE", 1.0),
+    ("LOG_NOTICE", 2.0),
+    ("LOG_WARNING", 3.0),
+  ] {
+    lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Number(level));
+  }
+  for name in ["REDIS_VERSION", "VALKEY_VERSION"] {
+    lib.raw_set(
+      Key::Str(Rc::from(name.as_bytes())),
+      Value::Str(Rc::from(SERVER_VERSION)),
+    );
+  }
+  for name in ["REDIS_VERSION_NUM", "VALKEY_VERSION_NUM"] {
+    lib.raw_set(Key::Str(Rc::from(name.as_bytes())), Value::Number(90_000.0));
+  }
+}
+
+/// `redis` entries installed from this module.
+pub(super) const ENTRY_LI: &[(&str, Native)] = &[
+  ("call", Native::RedisCall),
+  ("pcall", Native::RedisPCall),
+  ("log", Native::RedisLog),
+  ("sha1hex", Native::RedisSha1Hex),
+  ("error_reply", Native::RedisErrorReply),
+  ("status_reply", Native::RedisStatusReply),
+  ("setresp", Native::RedisSetResp),
+  ("replicate_commands", Native::RedisReplicateCommands),
+  ("set_repl", Native::RedisSetRepl),
+  ("register_function", Native::RedisRegisterFunction),
+];
+
+/// Dispatches one `redis` builtin.
+pub(super) fn invoke<H: AsyncLuaHostSpi>(
+  _thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  native: Native,
+  arg_li: &[Value],
+) -> Result<Option<Vec<Value>>> {
+  let out = match native {
+    Native::RedisCall | Native::RedisPCall => call_host(ctx, native == Native::RedisPCall, arg_li)?,
+    Native::RedisLog => {
+      let level = number_arg(arg_li, 0)? as i32;
+      let msg = bytes_arg(arg_li, 1)?;
+      ctx.host.log(level, &msg);
+      Vec::new()
+    }
+    Native::RedisSha1Hex => {
+      let raw = bytes_arg(arg_li, 0)?;
+      vec![Value::Str(Rc::from(sha1::hex(&raw)))]
+    }
+    Native::RedisErrorReply => vec![reply_table(b"err", &bytes_arg(arg_li, 0)?)],
+    Native::RedisStatusReply => vec![reply_table(b"ok", &bytes_arg(arg_li, 0)?)],
+    Native::RedisSetResp => Vec::new(),
+    Native::RedisReplicateCommands => vec![Value::Bool(true)],
+    Native::RedisSetRepl => Vec::new(),
+    Native::RedisRegisterFunction => {
+      register(ctx, arg_li)?;
+      Vec::new()
+    }
+    _ => return Ok(None),
+  };
+  Ok(Some(out))
+}
+
+fn call_host<H: AsyncLuaHostSpi>(
+  ctx: &mut Ctx<'_, H>,
+  is_pcall: bool,
+  arg_li: &[Value],
+) -> Result<Vec<Value>> {
+  let mut cmd = bytes_arg(arg_li, 0)?;
+  cmd.make_ascii_uppercase();
+  let host_arg_li: Vec<LuaValue> = arg_li.iter().skip(1).map(value_public).collect();
+  let out = if is_pcall {
+    wait_ready(ctx.host.pcall(&cmd, &host_arg_li))
+  } else {
+    wait_ready(ctx.host.call(&cmd, &host_arg_li))
+  };
+  match out {
+    Ok(raw) => Ok(vec![value_internal(&raw)]),
+    Err(err) => {
+      if fatal_error(&err) {
+        return Err(err);
+      }
+      if is_pcall {
+        Ok(vec![err_table(format!("{err}").as_bytes())])
+      } else {
+        Err(err)
+      }
+    }
+  }
+}
+
+fn reply_table(field: &[u8], raw: &[u8]) -> Value {
+  let mut table = LuaTable::new();
+  table.set_key(LuaKey::text(field), LuaValue::bytes(raw));
+  Value::from_public(&LuaValue::Table(Box::new(table)))
+}
+
+fn register<H: AsyncLuaHostSpi>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
+  let first = arg(arg_li, 0);
+  let (name, flag_li, callback) = if let Value::Table(spec) = &first {
+    let name = spec
+      .borrow()
+      .raw_get(&Key::Str(Rc::from(b"function_name".as_slice())))
+      .to_bytes()
+      .ok_or(Error::Runtime("register_function needs a function name"))?;
+    let callback = spec
+      .borrow()
+      .raw_get(&Key::Str(Rc::from(b"callback".as_slice())));
+    let flag_li = match spec
+      .borrow()
+      .raw_get(&Key::Str(Rc::from(b"flags".as_slice())))
+    {
+      Value::Table(flag_table) => {
+        let mut flag_li = Vec::new();
+        let table = flag_table.borrow();
+        let len = table.length();
+        for idx in 1..=len {
+          if let Some(flag) = table
+            .raw_get(&Key::Number(Key::number_bits(f64::from(idx))))
+            .to_bytes()
+          {
+            flag_li.push(flag);
+          }
+        }
+        flag_li
+      }
+      _ => Vec::new(),
+    };
+    (name, flag_li, callback)
+  } else {
+    let name = arg(arg_li, 0)
+      .to_bytes()
+      .ok_or(Error::Runtime("register_function needs a function name"))?;
+    (name, Vec::new(), arg(arg_li, 1))
+  };
+  if !matches!(callback, Value::Func(_) | Value::Native(_)) {
+    return Err(Error::Runtime("register_function needs a callback"));
+  }
+  ctx.register(Registration {
+    name,
+    flag_li,
+    callback,
+  });
+  Ok(())
+}

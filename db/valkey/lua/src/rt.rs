@@ -2,22 +2,27 @@
 //!
 //! Host-facing [`crate::LuaValue`] stays a plain owned snapshot. Scripts run on
 //! this richer model where tables, functions and upvalues share identity
-//! through `Rc`, which also keeps the whole runtime `!Send`.
+//! through `Rc`, which also keeps the whole runtime `!Send`. Strings are raw
+//! byte slices so Lua sees exactly the bytes Valkey `sds` holds.
+
+mod table;
 
 use core::{
   cell::RefCell,
   fmt::Write,
   hash::{Hash, Hasher},
+  str,
 };
 use std::rc::Rc;
 
-use ihash::{HashMap, HashMapExt};
+pub(super) use table::Table;
 
 use crate::{
   Error, Result,
   builtin::Native,
+  host::HostCall,
   proto::{LuaProto, MAX_STACK},
-  value::{LuaTable, LuaValue},
+  value::{LuaKey, LuaTable, LuaValue},
 };
 
 /// Shared reference to one table.
@@ -35,8 +40,8 @@ pub enum Value {
   Bool(bool),
   /// Lua number.
   Number(f64),
-  /// Lua string.
-  Str(Rc<str>),
+  /// Binary Lua string.
+  Str(Rc<[u8]>),
   /// Lua table.
   Table(TableRef),
   /// Lua closure.
@@ -65,6 +70,7 @@ impl Value {
       Self::Number(_) => "number",
       Self::Str(_) => "string",
       Self::Table(_) => "table",
+      Self::Native(Native::JsonNull) => "userdata",
       Self::Func(_) | Self::Native(_) => "function",
       Self::Thread(_) => "thread",
     }
@@ -76,11 +82,8 @@ impl Value {
     match self {
       Self::Number(raw) => Some(*raw),
       Self::Str(raw) => {
-        let text = raw.trim();
-        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-          return u64::from_str_radix(hex, 16).ok().map(|raw| raw as f64);
-        }
-        text.parse::<f64>().ok()
+        let text = str::from_utf8(raw).ok()?.trim();
+        parse_number(text)
       }
       Self::Nil
       | Self::Bool(_)
@@ -91,12 +94,12 @@ impl Value {
     }
   }
 
-  /// Text projection used by concatenation and diagnostics.
+  /// Byte projection used by concatenation and string builtins.
   #[must_use]
-  pub fn to_text(&self) -> Option<String> {
+  pub fn to_bytes(&self) -> Option<Vec<u8>> {
     match self {
-      Self::Str(raw) => Some(raw.to_string()),
-      Self::Number(raw) => Some(number_text(*raw)),
+      Self::Str(raw) => Some(raw.to_vec()),
+      Self::Number(raw) => Some(number_text(*raw).into_bytes()),
       Self::Nil
       | Self::Bool(_)
       | Self::Table(_)
@@ -129,11 +132,13 @@ impl Value {
       LuaValue::Nil => Self::Nil,
       LuaValue::Bool(item) => Self::Bool(*item),
       LuaValue::Number(item) => Self::Number(*item),
-      LuaValue::Str(item) => Self::Str(Rc::from(&**item)),
+      LuaValue::Str(item) => Self::Str(Rc::from(&item[..])),
       LuaValue::Table(table) => {
         let shared = Table::new_shared();
         for (key, value) in table.entry_li() {
-          let key = Key::Str(Rc::from(key));
+          let Some(key) = Key::from_lua_key(key) else {
+            continue;
+          };
           shared.borrow_mut().raw_set(key, Self::from_public(value));
         }
         Self::Table(shared)
@@ -155,21 +160,28 @@ impl Value {
       Self::Nil => LuaValue::Nil,
       Self::Bool(item) => LuaValue::Bool(*item),
       Self::Number(item) => LuaValue::Number(*item),
-      Self::Str(item) => LuaValue::Str(Box::from(&**item)),
+      Self::Str(item) => LuaValue::Str(Box::from(&item[..])),
       Self::Table(table) => {
         let mut host = LuaTable::new();
         let table = table.borrow();
         for (key, value) in table.entry_li() {
-          let Some(name) = key.host_name() else {
+          let Some(key) = key.to_lua_key() else {
             continue;
           };
-          host.set(&name, value.to_public_depth(depth + 1));
+          host.set_key(key, value.to_public_depth(depth + 1));
         }
         LuaValue::Table(Box::new(host))
       }
       Self::Func(_) | Self::Native(_) | Self::Thread(_) => LuaValue::Nil,
     }
   }
+}
+
+fn parse_number(text: &str) -> Option<f64> {
+  if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+    return u64::from_str_radix(hex, 16).ok().map(|raw| raw as f64);
+  }
+  text.parse::<f64>().ok()
 }
 
 /// Formats a Lua number the way `tostring` does.
@@ -202,8 +214,8 @@ pub enum Key {
   Bool(bool),
   /// Numeric key in canonical bit form.
   Number(u64),
-  /// String key.
-  Str(Rc<str>),
+  /// Binary string key.
+  Str(Rc<[u8]>),
   /// Table identity key.
   Table(TableRef),
   /// Closure identity key.
@@ -215,6 +227,13 @@ pub enum Key {
 }
 
 impl Key {
+  /// Canonical bits of one numeric key.
+  #[inline]
+  #[must_use]
+  pub fn number_bits(raw: f64) -> u64 {
+    if raw == 0.0 { 0 } else { raw.to_bits() }
+  }
+
   /// Builds a key from a value; `nil` and NaN are invalid keys.
   pub fn from_value(value: &Value) -> Option<Self> {
     match value {
@@ -223,10 +242,8 @@ impl Key {
       Value::Number(item) => {
         if item.is_nan() {
           None
-        } else if *item == 0.0 {
-          Some(Self::Number(0))
         } else {
-          Some(Self::Number(item.to_bits()))
+          Some(Self::Number(Self::number_bits(*item)))
         }
       }
       Value::Str(item) => Some(Self::Str(Rc::clone(item))),
@@ -237,13 +254,29 @@ impl Key {
     }
   }
 
-  /// Name used when a numeric or string key is projected to the host table.
+  /// Builds a key from one host-visible key.
   #[must_use]
-  pub fn host_name(&self) -> Option<String> {
+  pub fn from_lua_key(key: &LuaKey) -> Option<Self> {
+    match key {
+      LuaKey::Bool(item) => Some(Self::Bool(*item)),
+      LuaKey::Number(item) => {
+        if item.is_nan() {
+          None
+        } else {
+          Some(Self::Number(Self::number_bits(*item)))
+        }
+      }
+      LuaKey::Str(item) => Some(Self::Str(Rc::from(&item[..]))),
+    }
+  }
+
+  /// Projects a key to the host-visible model.
+  #[must_use]
+  pub fn to_lua_key(&self) -> Option<LuaKey> {
     match self {
-      Self::Bool(item) => Some(item.to_string()),
-      Self::Number(bits) => Some(number_text(f64::from_bits(*bits))),
-      Self::Str(item) => Some(item.to_string()),
+      Self::Bool(item) => Some(LuaKey::Bool(*item)),
+      Self::Number(bits) => Some(LuaKey::number(f64::from_bits(*bits))),
+      Self::Str(item) => Some(LuaKey::Str(Box::from(&item[..]))),
       Self::Table(_) | Self::Func(_) | Self::Thread(_) | Self::Native(_) => None,
     }
   }
@@ -312,92 +345,6 @@ impl Hash for Key {
         item.hash(state);
       }
     }
-  }
-}
-
-/// One Lua table.
-#[derive(Debug, Default)]
-pub struct Table {
-  entry: HashMap<Key, Value>,
-  meta: Option<TableRef>,
-}
-
-impl Table {
-  /// Builds a shared empty table.
-  #[must_use]
-  pub fn new_shared() -> TableRef {
-    Rc::new(RefCell::new(Self {
-      entry: HashMap::new(),
-      meta: None,
-    }))
-  }
-
-  /// Reads one raw field.
-  #[must_use]
-  pub fn raw_get(&self, key: &Key) -> Value {
-    self.entry.get(key).cloned().unwrap_or_default()
-  }
-
-  /// Writes one raw field; a `nil` value removes the key.
-  pub fn raw_set(&mut self, key: Key, value: Value) {
-    if matches!(value, Value::Nil) {
-      self.entry.remove(&key);
-    } else {
-      self.entry.insert(key, value);
-    }
-  }
-
-  /// Iterates live entries.
-  pub fn entry_li(&self) -> impl Iterator<Item = (&Key, &Value)> {
-    self.entry.iter()
-  }
-
-  /// Border length of the array part.
-  #[must_use]
-  pub fn length(&self) -> u32 {
-    let mut len = 0u32;
-    loop {
-      let key = Key::Number((f64::from(len + 1)).to_bits());
-      if matches!(self.entry.get(&key), Some(Value::Nil) | None) {
-        break;
-      }
-      len += 1;
-      if len > 1_000_000 {
-        break;
-      }
-    }
-    len
-  }
-
-  /// Metatable attached to this table.
-  #[must_use]
-  pub fn meta(&self) -> Option<TableRef> {
-    self.meta.clone()
-  }
-
-  /// Replaces the metatable.
-  pub fn set_meta(&mut self, meta: Option<TableRef>) {
-    self.meta = meta;
-  }
-
-  /// Keys in deterministic order for `next`.
-  #[must_use]
-  pub fn key_li(&self) -> Vec<Value> {
-    let mut key_li: Vec<Key> = self.entry.keys().cloned().collect();
-    key_li.sort_by_key(key_rank);
-    key_li.iter().map(Key::to_value).collect()
-  }
-}
-
-fn key_rank(key: &Key) -> (u8, String) {
-  match key {
-    Key::Bool(item) => (0, item.to_string()),
-    Key::Number(bits) => (1, number_text(f64::from_bits(*bits))),
-    Key::Str(item) => (2, item.to_string()),
-    Key::Table(item) => (3, format!("table:{:x}", Rc::as_ptr(item) as usize)),
-    Key::Func(item) => (4, format!("func:{:x}", Rc::as_ptr(item) as usize)),
-    Key::Thread(item) => (5, format!("thread:{:x}", Rc::as_ptr(item) as usize)),
-    Key::Native(item) => (6, format!("{item:?}")),
   }
 }
 
@@ -577,6 +524,8 @@ pub struct Thread {
   pub capture_li: Vec<Vec<Value>>,
   /// Coroutine entry function.
   pub entry: Option<Value>,
+  /// Suspended async host call waiting for its reply.
+  pub pending: Option<HostCall>,
 }
 
 impl Thread {
@@ -592,6 +541,7 @@ impl Thread {
       multi_cnt: 0,
       capture_li: Vec::new(),
       entry: None,
+      pending: None,
     }
     .with_root(proto)
   }
@@ -608,6 +558,7 @@ impl Thread {
       multi_cnt: 0,
       capture_li: Vec::new(),
       entry: Some(entry),
+      pending: None,
     }
   }
 

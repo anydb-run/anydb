@@ -1228,6 +1228,7 @@ dependencies = [
  "hio",
  "hio_sync",
  "ihash",
+ "sonic-rs",
  "thiserror 2.0.21",
 ]
 

@@ -1,5 +1,6 @@
 //! Instruction dispatch and call/return machinery.
 
+use core::mem::take;
 use std::rc::Rc;
 
 use super::{
@@ -9,17 +10,30 @@ use super::{
     set_table, unary_minus,
   },
   native::invoke_native,
-  reg, set_reg,
+  reg, set_reg, value_public,
 };
 use crate::{
   Error, Result,
   builtin::Native,
-  host::LuaHostSpi,
+  host::{AsyncLuaHostSpi, HostCall},
   proto::{Instr, MAX_CALL_DEPTH, MAX_STACK, UpDesc, is_multi, multi_fixed},
   rt::{Closure, Frame, Key, ResumeSlot, RetTarget, Table, Thread, ThreadStatus, Value},
 };
 
-pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+/// How one call instruction resolved.
+enum CallFlow {
+  /// The call completed synchronously.
+  Continue,
+  /// The coroutine yielded at a native `coroutine.yield`.
+  Yielded,
+  /// An async host command is now pending.
+  HostCall,
+}
+
+pub(super) fn step<H: AsyncLuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+) -> Result<ExecState> {
   if thread.status == ThreadStatus::Dead {
     return Ok(ExecState::Done);
   }
@@ -133,14 +147,14 @@ pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> 
       set_reg(thread, dst, value)?;
     }
     Instr::SetGlobal(kidx, src) => {
-      let value = proto
+      let name = proto
         .const_li
         .get(kidx as usize)
         .ok_or(Error::Constant(kidx as usize))?;
-      let key = Key::from_value(&Value::from_public(value))
-        .ok_or(Error::Runtime("global name must be a string"))?;
+      let key = Value::from_public(name);
       let value = reg(thread, src)?;
-      ctx.global().borrow_mut().raw_set(key, value);
+      let global = ctx.global();
+      set_table(thread, ctx, Value::Table(global), key, value)?;
     }
     Instr::GetTable(dst, table, key) => {
       let (table, key) = (reg(thread, table)?, reg(thread, key)?);
@@ -250,8 +264,10 @@ pub(super) fn step<H: LuaHostSpi>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> 
         argc,
         retc,
       };
-      if do_call(thread, ctx, spec)? {
-        return Ok(ExecState::Yielded);
+      match do_call(thread, ctx, spec)? {
+        CallFlow::Continue => {}
+        CallFlow::Yielded => return Ok(ExecState::Yielded),
+        CallFlow::HostCall => return Ok(ExecState::HostCall),
       }
     }
     Instr::Vararg(dst, cnt) => {
@@ -339,7 +355,7 @@ fn check_jump(code_len: usize, target: u32) -> Result<usize> {
   Ok(target)
 }
 
-fn write_results(
+pub(super) fn write_result(
   target: &mut Frame,
   dst: u32,
   cnt: u32,
@@ -394,7 +410,7 @@ fn finish_return(thread: &mut Thread, value_li: Vec<Value>) -> Result<ExecState>
     *status = ThreadStatus::Dead;
     return Ok(ExecState::Done);
   };
-  write_results(caller, dst, cnt, &value_li, multi_cnt)?;
+  write_result(caller, dst, cnt, &value_li, multi_cnt)?;
   Ok(ExecState::Running)
 }
 
@@ -406,11 +422,11 @@ fn arg_count(thread: &Thread, argc: u32) -> u32 {
   }
 }
 
-fn do_call<H: LuaHostSpi>(
+fn do_call<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   spec: CallSpec,
-) -> Result<bool> {
+) -> Result<CallFlow> {
   let CallSpec {
     dst,
     func: func_reg,
@@ -433,7 +449,23 @@ fn do_call<H: LuaHostSpi>(
       cnt: retc,
     });
     thread.status = ThreadStatus::Suspended;
-    return Ok(true);
+    return Ok(CallFlow::Yielded);
+  }
+  if let Value::Native(native @ (Native::RedisCall | Native::RedisPCall)) = func {
+    let cmd = arg_li.first().cloned().unwrap_or_default();
+    let Some(mut cmd) = cmd.to_bytes() else {
+      return Err(Error::Runtime("redis command name must be a string"));
+    };
+    cmd.make_ascii_uppercase();
+    let host_arg_li = arg_li.iter().skip(1).map(value_public).collect();
+    thread.pending = Some(HostCall {
+      cmd,
+      arg_li: host_arg_li,
+      is_pcall: native == Native::RedisPCall,
+      dst,
+      retc,
+    });
+    return Ok(CallFlow::HostCall);
   }
   match func.clone() {
     Value::Native(native) => {
@@ -446,8 +478,8 @@ fn do_call<H: LuaHostSpi>(
       let Some(caller) = frame_li.last_mut() else {
         return Err(Error::Runtime("lua frame stack is empty"));
       };
-      write_results(caller, dst, retc, &value_li, multi_cnt)?;
-      Ok(false)
+      write_result(caller, dst, retc, &value_li, multi_cnt)?;
+      Ok(CallFlow::Continue)
     }
     Value::Func(closure) => {
       if thread.frame_li.len() >= MAX_CALL_DEPTH {
@@ -460,7 +492,7 @@ fn do_call<H: LuaHostSpi>(
         RetTarget::Register { dst, cnt: retc },
       )?;
       thread.frame_li.push(frame);
-      Ok(false)
+      Ok(CallFlow::Continue)
     }
     Value::Table(_) => {
       let value_li = call_sync(thread, ctx, func, arg_li)?;
@@ -472,8 +504,8 @@ fn do_call<H: LuaHostSpi>(
       let Some(caller) = frame_li.last_mut() else {
         return Err(Error::Runtime("lua frame stack is empty"));
       };
-      write_results(caller, dst, retc, &value_li, multi_cnt)?;
-      Ok(false)
+      write_result(caller, dst, retc, &value_li, multi_cnt)?;
+      Ok(CallFlow::Continue)
     }
     Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
       Err(Error::Runtime("attempt to call a non-function value"))
@@ -481,15 +513,27 @@ fn do_call<H: LuaHostSpi>(
   }
 }
 
-pub(super) fn call_sync<H: LuaHostSpi>(
+pub(super) fn call_sync<H: AsyncLuaHostSpi>(
   thread: &mut Thread,
   ctx: &mut Ctx<'_, H>,
   mut func: Value,
   mut arg_li: Vec<Value>,
 ) -> Result<Vec<Value>> {
+  let saved = thread.multi_cnt;
+  let out = call_sync_inner(thread, ctx, &mut func, &mut arg_li);
+  thread.multi_cnt = saved;
+  out
+}
+
+fn call_sync_inner<H: AsyncLuaHostSpi>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  func: &mut Value,
+  arg_li: &mut Vec<Value>,
+) -> Result<Vec<Value>> {
   for _ in 0..MAX_META_DEPTH {
     match func {
-      Value::Native(native) => return invoke_native(thread, ctx, native, &arg_li),
+      Value::Native(native) => return invoke_native(thread, ctx, *native, arg_li),
       Value::Func(closure) => {
         if thread.frame_li.len() >= MAX_CALL_DEPTH {
           return Err(Error::StackOverflow);
@@ -499,7 +543,7 @@ pub(super) fn call_sync<H: LuaHostSpi>(
         thread.capture_li.push(Vec::new());
         let frame = Frame::new(
           Rc::clone(&closure.proto),
-          arg_li,
+          take(arg_li),
           closure.up_li.clone(),
           RetTarget::Capture(slot),
         )?;
@@ -527,13 +571,13 @@ pub(super) fn call_sync<H: LuaHostSpi>(
       }
       Value::Table(_) => {
         ctx.charge()?;
-        let meta = metamethod(ctx, &func, "__call")
-          .ok_or(Error::Runtime("attempt to call a table value"))?;
+        let meta =
+          metamethod(ctx, func, "__call").ok_or(Error::Runtime("attempt to call a table value"))?;
         let mut call_arg = Vec::with_capacity(arg_li.len() + 1);
-        call_arg.push(func);
-        call_arg.extend(arg_li);
-        arg_li = call_arg;
-        func = meta;
+        call_arg.push(func.clone());
+        call_arg.append(arg_li);
+        *arg_li = call_arg;
+        *func = meta;
       }
       Value::Nil | Value::Bool(_) | Value::Number(_) | Value::Str(_) | Value::Thread(_) => {
         return Err(Error::Runtime("attempt to call a non-function value"));

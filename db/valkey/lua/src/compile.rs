@@ -322,7 +322,7 @@ impl Compiler {
   }
 
   fn const_str(&mut self, f: usize, name: &str) -> Result<u32> {
-    self.add_const(f, LuaValue::Str(Box::from(name)))
+    self.add_const(f, LuaValue::Str(Box::from(name.as_bytes())))
   }
 
   fn block(&mut self, f: usize, body: &Block) -> Result<()> {

@@ -1,0 +1,146 @@
+use anydb_valkey_lua::{Error, FcallArgs, FunctionRegistry, LuaValue, LuaVm, ScriptStore};
+use hio_sync::AbortSource;
+
+fn token() -> (AbortSource, hio_sync::AbortToken) {
+  let source = AbortSource::new();
+  let token = source.token();
+  (source, token)
+}
+
+#[test]
+fn script_store_loads_evaluates_and_evicts_by_sha1() {
+  let mut store = ScriptStore::new();
+  let digest = store.load(b"return 1 + 1").expect("load");
+  let hex = ScriptStore::sha1hex(b"return 1 + 1");
+  assert_eq!(hex.len(), 40);
+  assert!(hex.iter().all(u8::is_ascii_hexdigit));
+  assert_eq!(store.exists(&[hex.as_ref()]), vec![true]);
+
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  let out = store
+    .evalsha(&mut vm, &hex, &[], &[], &abort)
+    .expect("evalsha");
+  assert_eq!(out, LuaValue::Number(2.0));
+
+  let proto = store.find(hex.as_ref()).expect("find");
+  assert_eq!(
+    vm.execute(&proto, &abort).expect("execute"),
+    LuaValue::Number(2.0)
+  );
+  assert_eq!(digest.len(), 20);
+
+  store.flush();
+  assert!(matches!(store.find(hex.as_ref()), Err(Error::NoScript)));
+}
+
+#[test]
+fn eval_seeds_numeric_keys_and_argv() {
+  let mut store = ScriptStore::new();
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  let keys = vec![b"k1".to_vec(), b"k2".to_vec()];
+  let args = vec![b"a".to_vec()];
+  let out = store
+    .eval(
+      &mut vm,
+      b"return #KEYS * 10 + #ARGV + #KEYS[2]",
+      &keys,
+      &args,
+      &abort,
+    )
+    .expect("eval");
+  assert_eq!(out, LuaValue::Number(23.0));
+}
+
+const LIBRARY: &[u8] = b"#!lua name=mylib\n\
+redis.register_function('hello', function(keys, args) return 'hi:' .. args[1] end)\n\
+redis.register_function{function_name='count', callback=function(keys, args) return #keys end, flags={'no-writes'}}\n";
+
+#[test]
+fn function_registry_loads_lists_and_calls() {
+  let mut registry = FunctionRegistry::new();
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  let cnt = vm
+    .function_load(&mut registry, LIBRARY, &abort)
+    .expect("load library");
+  assert_eq!(cnt, 2);
+
+  let info_li = registry.list();
+  assert_eq!(info_li.len(), 2);
+  assert_eq!(info_li[0].library, b"mylib".to_vec());
+
+  let out = vm
+    .fcall(
+      &registry,
+      b"hello",
+      FcallArgs {
+        keys: &[],
+        args: &[b"bob".to_vec()],
+        read_only: false,
+      },
+      &abort,
+    )
+    .expect("fcall hello");
+  assert_eq!(out, LuaValue::text("hi:bob"));
+
+  let out = vm
+    .fcall(
+      &registry,
+      b"count",
+      FcallArgs {
+        keys: &[b"k".to_vec()],
+        args: &[],
+        read_only: true,
+      },
+      &abort,
+    )
+    .expect("fcall ro");
+  assert_eq!(out, LuaValue::Number(1.0));
+
+  assert!(
+    vm.fcall(
+      &registry,
+      b"hello",
+      FcallArgs {
+        keys: &[],
+        args: &[b"x".to_vec()],
+        read_only: true,
+      },
+      &abort,
+    )
+    .is_err()
+  );
+
+  registry.delete(b"mylib").expect("delete");
+  assert!(registry.list().is_empty());
+  assert!(
+    vm.fcall(
+      &registry,
+      b"hello",
+      FcallArgs {
+        keys: &[],
+        args: &[b"x".to_vec()],
+        read_only: false,
+      },
+      &abort,
+    )
+    .is_err()
+  );
+
+  vm.function_load(&mut registry, LIBRARY, &abort)
+    .expect("reload library");
+  registry.flush();
+  assert!(registry.list().is_empty());
+}
+
+#[test]
+fn duplicate_library_loads_are_rejected() {
+  let mut registry = FunctionRegistry::new();
+  let mut vm = LuaVm::new();
+  let (_source, abort) = token();
+  vm.function_load(&mut registry, LIBRARY, &abort)
+    .expect("first load");
+  assert!(vm.function_load(&mut registry, LIBRARY, &abort).is_err());
+}

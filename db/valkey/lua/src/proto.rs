@@ -5,7 +5,10 @@ use std::rc::Rc;
 use crate::value::LuaValue;
 
 /// Registers one chunk frame may own.
-pub const MAX_STACK: usize = 256;
+///
+/// BullMQ batches up to 7,000 arguments and Redisson unpacks up to 5,000, so
+/// the register window must cover a full 8,192-element batch plus its base.
+pub const MAX_STACK: usize = 16_384;
 /// Constants one chunk may carry.
 pub const MAX_CONST: usize = 1024;
 /// Default instruction budget of one `EVAL` call.

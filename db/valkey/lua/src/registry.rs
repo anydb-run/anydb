@@ -1,0 +1,341 @@
+//! Script cache and function library registry.
+
+use core::str;
+use std::rc::Rc;
+
+use hio_sync::AbortToken;
+use ihash::{HashMap, HashMapExt};
+
+use crate::{
+  AsyncLuaHostSpi, Error, LuaProto, LuaTable, LuaValue, LuaVm, Result, compile_source,
+  rt::Value,
+  sha1,
+  vm::{call_once, value_internal},
+};
+
+/// Return shape of one library load.
+type LibraryLoad = (Vec<u8>, Vec<Registration>);
+
+/// Shebang name and remaining library body.
+type Shebang<'a> = (Vec<u8>, &'a [u8]);
+
+/// One function registered by `redis.register_function`.
+pub(crate) struct Registration {
+  pub name: Vec<u8>,
+  pub flag_li: Vec<Vec<u8>>,
+  pub callback: Value,
+}
+
+struct ScriptEntry {
+  proto: Rc<LuaProto>,
+}
+
+/// SHA-1 addressed `EVAL`/`EVALSHA` script cache.
+#[derive(Default)]
+pub struct ScriptStore {
+  entry: HashMap<[u8; 20], ScriptEntry>,
+}
+
+impl ScriptStore {
+  /// Builds an empty cache.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      entry: HashMap::new(),
+    }
+  }
+
+  /// Renders the SHA-1 of one script body as lowercase hex.
+  #[must_use]
+  pub fn sha1hex(src: &[u8]) -> Box<[u8]> {
+    sha1::hex(src)
+  }
+
+  /// Compiles and caches one script body.
+  pub fn load(&mut self, src: &[u8]) -> Result<[u8; 20]> {
+    let proto = compile_source(src)?;
+    let digest = sha1::digest(src);
+    self.entry.insert(digest, ScriptEntry { proto });
+    Ok(digest)
+  }
+
+  /// Caches one already compiled script.
+  pub fn insert(&mut self, src: &[u8], proto: Rc<LuaProto>) -> [u8; 20] {
+    let digest = sha1::digest(src);
+    self.entry.insert(digest, ScriptEntry { proto });
+    digest
+  }
+
+  /// Reports which hex digests are cached.
+  #[must_use]
+  pub fn exists(&self, digest_li: &[&[u8]]) -> Vec<bool> {
+    digest_li
+      .iter()
+      .map(|digest| hex_digest(digest).is_some_and(|digest| self.entry.contains_key(&digest)))
+      .collect()
+  }
+
+  /// Returns one cached prototype or `NOSCRIPT`.
+  pub fn find(&self, digest: &[u8]) -> Result<Rc<LuaProto>> {
+    let Some(digest) = hex_digest(digest) else {
+      return Err(Error::NoScript);
+    };
+    self
+      .entry
+      .get(&digest)
+      .map(|entry| Rc::clone(&entry.proto))
+      .ok_or(Error::NoScript)
+  }
+
+  /// Drops every cached script.
+  pub fn flush(&mut self) {
+    self.entry.clear();
+  }
+
+  /// Compiles, caches and executes one script.
+  pub fn eval<H: AsyncLuaHostSpi>(
+    &mut self,
+    vm: &mut LuaVm<H>,
+    src: &[u8],
+    keys: &[Vec<u8>],
+    args: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let proto = compile_source(src)?;
+    seed_arg(vm, keys, args);
+    self.insert(src, Rc::clone(&proto));
+    vm.execute(&proto, abort)
+  }
+
+  /// Executes one cached script by hex digest.
+  pub fn evalsha<H: AsyncLuaHostSpi>(
+    &self,
+    vm: &mut LuaVm<H>,
+    digest: &[u8],
+    keys: &[Vec<u8>],
+    args: &[Vec<u8>],
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let proto = self.find(digest)?;
+    seed_arg(vm, keys, args);
+    vm.execute(&proto, abort)
+  }
+}
+
+fn seed_arg<H: AsyncLuaHostSpi>(vm: &mut LuaVm<H>, keys: &[Vec<u8>], args: &[Vec<u8>]) {
+  vm.set_global("KEYS", array_value(keys));
+  vm.set_global("ARGV", array_value(args));
+}
+
+fn array_value(item_li: &[Vec<u8>]) -> LuaValue {
+  LuaValue::Table(Box::new(LuaTable::from_array(
+    item_li.iter().map(|raw| LuaValue::bytes(raw)),
+  )))
+}
+
+fn hex_digest(raw: &[u8]) -> Option<[u8; 20]> {
+  if raw.len() != 40 {
+    return None;
+  }
+  let mut out = [0u8; 20];
+  for (idx, slot) in out.iter_mut().enumerate() {
+    let high = hex_nibble(*raw.get(idx * 2)?)?;
+    let low = hex_nibble(*raw.get(idx * 2 + 1)?)?;
+    *slot = (high << 4) | low;
+  }
+  Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+/// Arguments of one `FCALL` invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct FcallArgs<'a> {
+  /// Declared keys.
+  pub keys: &'a [Vec<u8>],
+  /// Command arguments.
+  pub args: &'a [Vec<u8>],
+  /// Whether the caller used `FCALL_RO`.
+  pub read_only: bool,
+}
+
+/// One function visible through `FUNCTION LIST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionInfo {
+  /// Owning library name.
+  pub library: Vec<u8>,
+  /// Function name.
+  pub name: Vec<u8>,
+  /// Declared flags.
+  pub flag_li: Vec<Vec<u8>>,
+}
+
+struct FuncEntry {
+  name: Vec<u8>,
+  flag_li: Vec<Vec<u8>>,
+  callback: Value,
+}
+
+struct LibEntry {
+  name: Vec<u8>,
+  func_li: Vec<FuncEntry>,
+}
+
+/// Library registry backing `FUNCTION` and `FCALL`.
+#[derive(Default)]
+pub struct FunctionRegistry {
+  lib_li: Vec<LibEntry>,
+}
+
+impl FunctionRegistry {
+  /// Builds an empty registry.
+  #[must_use]
+  pub fn new() -> Self {
+    Self { lib_li: Vec::new() }
+  }
+
+  /// Stores the functions registered by one library load.
+  pub(crate) fn install(&mut self, name: &[u8], reg_li: Vec<Registration>) -> Result<()> {
+    if self.lib_li.iter().any(|lib| lib.name == name) {
+      return Err(Error::Runtime("library already exists"));
+    }
+    let mut func_li = Vec::with_capacity(reg_li.len());
+    for reg in reg_li {
+      if func_li.iter().any(|item: &FuncEntry| item.name == reg.name) {
+        return Err(Error::Runtime("function already exists"));
+      }
+      func_li.push(FuncEntry {
+        name: reg.name,
+        flag_li: reg.flag_li,
+        callback: reg.callback,
+      });
+    }
+    self.lib_li.push(LibEntry {
+      name: name.to_vec(),
+      func_li,
+    });
+    Ok(())
+  }
+
+  /// Deletes one library.
+  pub fn delete(&mut self, name: &[u8]) -> Result<()> {
+    let Some(at) = self.lib_li.iter().position(|lib| lib.name == name) else {
+      return Err(Error::Runtime("library not found"));
+    };
+    self.lib_li.remove(at);
+    Ok(())
+  }
+
+  /// Lists every registered function.
+  #[must_use]
+  pub fn list(&self) -> Vec<FunctionInfo> {
+    let mut out = Vec::new();
+    for lib in &self.lib_li {
+      for func in &lib.func_li {
+        out.push(FunctionInfo {
+          library: lib.name.clone(),
+          name: func.name.clone(),
+          flag_li: func.flag_li.clone(),
+        });
+      }
+    }
+    out
+  }
+
+  /// Drops every library.
+  pub fn flush(&mut self) {
+    self.lib_li.clear();
+  }
+
+  fn find(&self, name: &[u8]) -> Option<&FuncEntry> {
+    self
+      .lib_li
+      .iter()
+      .flat_map(|lib| lib.func_li.iter())
+      .find(|func| func.name == name)
+  }
+}
+
+impl<H: AsyncLuaHostSpi> LuaVm<H> {
+  /// Loads one function library and returns its name and registrations.
+  pub fn function_load(
+    &mut self,
+    registry: &mut FunctionRegistry,
+    src: &[u8],
+    abort: &AbortToken,
+  ) -> Result<usize> {
+    let (name, reg_li) = self.load_library(src, abort)?;
+    let cnt = reg_li.len();
+    registry.install(&name, reg_li)?;
+    Ok(cnt)
+  }
+
+  fn load_library(&mut self, src: &[u8], abort: &AbortToken) -> Result<LibraryLoad> {
+    let (name, body) = split_shebang(src)?;
+    let _value = self.eval(body, abort)?;
+    let reg_li = self.take_registration();
+    Ok((name, reg_li))
+  }
+
+  /// Runs one registered function.
+  pub fn fcall(
+    &mut self,
+    registry: &FunctionRegistry,
+    name: &[u8],
+    call: FcallArgs<'_>,
+    abort: &AbortToken,
+  ) -> Result<LuaValue> {
+    let Some(func) = registry.find(name) else {
+      return Err(Error::Runtime("function not found"));
+    };
+    if call.read_only && !function_read_only(&func.name, &func.flag_li) {
+      return Err(Error::Runtime(
+        "Can not execute a script with write flag using *_ro command",
+      ));
+    }
+    seed_arg(self, call.keys, call.args);
+    let key_value = value_internal(&array_value(call.keys));
+    let arg_value = value_internal(&array_value(call.args));
+    call_once(
+      self,
+      func.callback.clone(),
+      vec![key_value, arg_value],
+      abort,
+    )
+  }
+}
+
+fn function_read_only(name: &[u8], flag_li: &[Vec<u8>]) -> bool {
+  name.ends_with(b"_RO")
+    || flag_li
+      .iter()
+      .any(|flag| flag.as_slice() == b"no-writes".as_slice())
+}
+
+fn split_shebang(src: &[u8]) -> Result<Shebang<'_>> {
+  let line_end = src
+    .iter()
+    .position(|byte| *byte == b'\n')
+    .unwrap_or(src.len());
+  let first = src.get(..line_end).unwrap_or(&[]);
+  let Some(meta) = first.strip_prefix(b"#!") else {
+    return Err(Error::Runtime("missing library metadata"));
+  };
+  let text = str::from_utf8(meta).map_err(|_| Error::Runtime("invalid library metadata"))?;
+  let mut name = None;
+  for field in text.split_whitespace().skip(1) {
+    if let Some(value) = field.strip_prefix("name=") {
+      name = Some(value.as_bytes().to_vec());
+    }
+  }
+  let name = name.ok_or(Error::Runtime("missing library name"))?;
+  let body_start = (line_end + 1).min(src.len());
+  Ok((name, src.get(body_start..).unwrap_or(&[])))
+}

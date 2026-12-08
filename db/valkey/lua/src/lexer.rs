@@ -4,6 +4,8 @@
 //! diagnostics. Long strings and long comments share the same bracket-level
 //! scan, so `[[...]]` and `[=[...]=]` need no second pass.
 
+use core::str;
+
 use crate::{Error, Result};
 
 /// One lexical token.
@@ -15,8 +17,8 @@ pub enum Token {
   Name(Box<str>),
   /// Numeric literal.
   Number(f64),
-  /// String literal contents.
-  Str(Box<str>),
+  /// Binary string literal contents.
+  Str(Box<[u8]>),
   /// `and`
   And,
   /// `break`
@@ -361,30 +363,29 @@ impl<'a> Lexer<'a> {
       }
     }
     let raw = self.src.get(start..self.pos).unwrap_or(&[]);
-    let text = String::from_utf8_lossy(raw);
-    match text.as_ref() {
-      "and" => Token::And,
-      "break" => Token::Break,
-      "do" => Token::Do,
-      "else" => Token::Else,
-      "elseif" => Token::Elseif,
-      "end" => Token::End,
-      "false" => Token::False,
-      "for" => Token::For,
-      "function" => Token::Function,
-      "if" => Token::If,
-      "in" => Token::In,
-      "local" => Token::Local,
-      "nil" => Token::Nil,
-      "not" => Token::Not,
-      "or" => Token::Or,
-      "repeat" => Token::Repeat,
-      "return" => Token::Return,
-      "then" => Token::Then,
-      "true" => Token::True,
-      "until" => Token::Until,
-      "while" => Token::While,
-      _ => Token::Name(text.into_owned().into_boxed_str()),
+    match raw {
+      b"and" => Token::And,
+      b"break" => Token::Break,
+      b"do" => Token::Do,
+      b"else" => Token::Else,
+      b"elseif" => Token::Elseif,
+      b"end" => Token::End,
+      b"false" => Token::False,
+      b"for" => Token::For,
+      b"function" => Token::Function,
+      b"if" => Token::If,
+      b"in" => Token::In,
+      b"local" => Token::Local,
+      b"nil" => Token::Nil,
+      b"not" => Token::Not,
+      b"or" => Token::Or,
+      b"repeat" => Token::Repeat,
+      b"return" => Token::Return,
+      b"then" => Token::Then,
+      b"true" => Token::True,
+      b"until" => Token::Until,
+      b"while" => Token::While,
+      _ => Token::Name(Box::from(str::from_utf8(raw).unwrap_or_default())),
     }
   }
 
@@ -392,17 +393,17 @@ impl<'a> Lexer<'a> {
     let start = self.pos;
     if self.peek() == Some(b'0') && matches!(self.src.get(self.pos + 1), Some(b'x' | b'X')) {
       self.pos += 2;
-      let digits = self.pos;
+      let digit_start = self.pos;
       while self.peek().is_some_and(|byte| byte.is_ascii_hexdigit()) {
         self.pos += 1;
       }
-      if self.pos == digits {
+      if self.pos == digit_start {
         return Err(self.err("malformed hexadecimal number"));
       }
-      let raw = self.src.get(digits..self.pos).unwrap_or(&[]);
-      let text = String::from_utf8_lossy(raw);
+      let raw = self.src.get(digit_start..self.pos).unwrap_or(&[]);
+      let text = str::from_utf8(raw).unwrap_or_default();
       let value =
-        u64::from_str_radix(&text, 16).map_err(|_| self.err("malformed hexadecimal number"))?;
+        u64::from_str_radix(text, 16).map_err(|_| self.err("malformed hexadecimal number"))?;
       return Ok(value as f64);
     }
     while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
@@ -428,13 +429,13 @@ impl<'a> Lexer<'a> {
       }
     }
     let raw = self.src.get(start..self.pos).unwrap_or(&[]);
-    let text = String::from_utf8_lossy(raw);
+    let text = str::from_utf8(raw).unwrap_or_default();
     text
       .parse::<f64>()
       .map_err(|_| self.err("malformed number literal"))
   }
 
-  fn short_str(&mut self, quote: u8) -> Result<Box<str>> {
+  fn short_str(&mut self, quote: u8) -> Result<Box<[u8]>> {
     self.pos += 1;
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -448,17 +449,11 @@ impl<'a> Lexer<'a> {
           return Err(self.err("unfinished string"));
         }
         b'\r' => return Err(self.err("unfinished string")),
-        raw if raw == quote => return self.finish_string(out),
+        raw if raw == quote => return Ok(out.into_boxed_slice()),
         b'\\' => self.escape(&mut out)?,
         raw => out.push(raw),
       }
     }
-  }
-
-  fn finish_string(&self, out: Vec<u8>) -> Result<Box<str>> {
-    String::from_utf8(out)
-      .map(String::into_boxed_str)
-      .map_err(|_| self.err("string escape does not form valid UTF-8"))
   }
 
   fn escape(&mut self, out: &mut Vec<u8>) -> Result<()> {
@@ -485,11 +480,6 @@ impl<'a> Lexer<'a> {
         out.push(b'\n');
         self.line += 1;
       }
-      b'\\' => out.push(b'\\'),
-      b'"' => out.push(b'"'),
-      b'\'' => out.push(b'\''),
-      b'[' => out.push(b'['),
-      b']' => out.push(b']'),
       b'0'..=b'9' => {
         let mut code = u32::from(byte - b'0');
         let mut cnt = 1;
@@ -507,7 +497,7 @@ impl<'a> Lexer<'a> {
         }
         out.push(code as u8);
       }
-      _ => return Err(self.err("invalid escape sequence")),
+      other => out.push(other),
     }
     Ok(())
   }
@@ -549,7 +539,7 @@ impl<'a> Lexer<'a> {
     }
   }
 
-  fn long_str(&mut self, level: usize) -> Result<Box<str>> {
+  fn long_str(&mut self, level: usize) -> Result<Box<[u8]>> {
     self.pos += level + 2;
     if self.peek() == Some(b'\n') {
       self.pos += 1;
@@ -575,7 +565,7 @@ impl<'a> Lexer<'a> {
         }
         if seen == level && self.src.get(idx) == Some(&b']') {
           self.pos = idx + 1;
-          return Ok(String::from_utf8_lossy(&out).into_owned().into_boxed_str());
+          return Ok(out.into_boxed_slice());
         }
         self.pos += 1;
         out.push(b']');
