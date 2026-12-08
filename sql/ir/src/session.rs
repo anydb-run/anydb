@@ -19,13 +19,60 @@ pub enum SetScope {
   Local,
 }
 
+/// Value one `SET` assignment writes.
+///
+/// `Default` and `Reset` are explicit because a dialect must distinguish
+/// `SET x = DEFAULT` from `SET x = ''`; the session store uses the kind to
+/// clear a layer instead of storing a literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetValue {
+  /// Ordinary expression value.
+  Expr(IrExpr),
+  /// `SET x = DEFAULT`, or `set_config('x', NULL, ...)`.
+  Default,
+  /// `RESET x`, restoring the server default.
+  Reset,
+}
+
+impl From<IrExpr> for SetValue {
+  fn from(expr: IrExpr) -> Self {
+    Self::Expr(expr)
+  }
+}
+
 /// One `SET name = value` assignment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VarAssignment {
   /// Variable name, possibly schema-qualified such as `myext.option`.
   pub name: ObjectName,
-  /// New value.
-  pub value: IrExpr,
+  /// New value or an explicit reset form.
+  pub value: SetValue,
+}
+
+impl VarAssignment {
+  /// Builds an assignment of an ordinary expression.
+  pub fn new(name: ObjectName, value: impl Into<SetValue>) -> Self {
+    Self {
+      name,
+      value: value.into(),
+    }
+  }
+
+  /// Builds `SET name = DEFAULT`.
+  pub fn default_of(name: ObjectName) -> Self {
+    Self {
+      name,
+      value: SetValue::Default,
+    }
+  }
+
+  /// Builds `RESET name`.
+  pub fn reset_of(name: ObjectName) -> Self {
+    Self {
+      name,
+      value: SetValue::Reset,
+    }
+  }
 }
 
 /// Dialect-neutral `SET` statement.
@@ -35,6 +82,28 @@ pub struct SetStmt {
   pub scope: SetScope,
   /// Assignments in source order.
   pub assignment_li: Vec<VarAssignment>,
+  /// Whether the statement is `RESET ALL` rather than a list of assignments.
+  pub reset_all: bool,
+}
+
+impl SetStmt {
+  /// Builds one `SET` statement from its assignments.
+  pub fn assign(scope: SetScope, assignment_li: Vec<VarAssignment>) -> Self {
+    Self {
+      scope,
+      assignment_li,
+      reset_all: false,
+    }
+  }
+
+  /// Builds `RESET ALL` for one layer.
+  pub fn reset_all(scope: SetScope) -> Self {
+    Self {
+      scope,
+      assignment_li: Vec::new(),
+      reset_all: true,
+    }
+  }
 }
 
 /// `USE database`.
@@ -56,6 +125,14 @@ pub enum CommentTarget {
     /// Annotated column.
     column: Ident,
   },
+  /// `COMMENT ON VIEW view`.
+  View(ObjectName),
+  /// `COMMENT ON INDEX index`.
+  Index(ObjectName),
+  /// `COMMENT ON SCHEMA schema`.
+  Schema(ObjectName),
+  /// `COMMENT ON SEQUENCE sequence`.
+  Sequence(ObjectName),
 }
 
 /// `COMMENT ON ... IS 'text'`; `text == None` clears the comment.
@@ -67,15 +144,27 @@ pub struct CommentStmt {
   pub text: Option<String>,
 }
 
-/// `CREATE [OR REPLACE] [PUBLIC] SYNONYM name FOR target`.
+/// `CREATE [OR REPLACE] [PUBLIC] SYNONYM` and `DROP [PUBLIC] SYNONYM`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SynonymStmt {
-  /// Synonym being created.
-  pub name: ObjectName,
-  /// Object the synonym resolves to.
-  pub target: ObjectName,
-  /// Whether the synonym lives in the shared `PUBLIC` namespace.
-  pub public: bool,
-  /// Whether `OR REPLACE` was present.
-  pub or_replace: bool,
+pub enum SynonymStmt {
+  /// `CREATE [OR REPLACE] [PUBLIC] SYNONYM name FOR target`.
+  Create {
+    /// Synonym being created.
+    name: ObjectName,
+    /// Object the synonym resolves to.
+    target: ObjectName,
+    /// Whether the synonym lives in the shared `PUBLIC` namespace.
+    public: bool,
+    /// Whether `OR REPLACE` was present.
+    or_replace: bool,
+  },
+  /// `DROP [PUBLIC] SYNONYM [IF EXISTS] name`.
+  DropSynonym {
+    /// Synonym being dropped.
+    name: ObjectName,
+    /// Whether the synonym lives in the shared `PUBLIC` namespace.
+    public: bool,
+    /// Whether `IF EXISTS` was present.
+    if_exists: bool,
+  },
 }

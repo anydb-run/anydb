@@ -8,8 +8,9 @@ use anydb_base::SqlType;
 
 use crate::opt::splitter::{RuntimeFilterHint, RuntimeFilterKind};
 
-/// Greedy candidate: relation, algorithm, rows, incremental cost, edge index.
-type GreedyBest = (usize, JoinKindPlan, f64, f64, usize);
+/// Greedy candidate: relation, algorithm, rows, incremental cost, edge index and
+/// join-key type.
+type GreedyBest = (usize, JoinKindPlan, f64, f64, usize, SqlType);
 
 /// Physical join algorithm chosen by the enumerator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,18 +243,24 @@ fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
           let left = &arena[left_idx];
           let right = &arena[right_idx];
           let kind = join_kind(has_equi, ordered[sub], ordered[other]);
-          // Build the hash table on the smaller input.
+          // Build the hash table on the smaller input and keep that invariant
+          // in the materialized tree, so the build side is always `left`.
           let (build, probe) = if left.row_cnt <= right.row_cnt {
             (left, right)
           } else {
             (right, left)
           };
+          let (left_child, right_child) = if left.row_cnt <= right.row_cnt {
+            (left_idx, right_idx)
+          } else {
+            (right_idx, left_idx)
+          };
           let row_cnt = (left.row_cnt * right.row_cnt * selectivity).max(1.0);
           let cost =
             left.cost + right.cost + join_cost(kind, build.row_cnt, probe.row_cnt, row_cnt);
           let candidate = BestSplit {
-            left: left_idx,
-            right: right_idx,
+            left: left_child,
+            right: right_child,
             kind,
             selectivity,
             has_equi,
@@ -333,12 +340,18 @@ fn cross_split(mask: usize, plan_li: &[Option<usize>], arena: &[DpNode]) -> (DpN
       right.row_cnt,
       row_cnt,
     );
+  // A cross product is symmetric, so the smaller input stays the build side.
+  let (left_child, right_child) = if left.row_cnt <= right.row_cnt {
+    (left_idx, right_idx)
+  } else {
+    (right_idx, left_idx)
+  };
   (
     DpNode {
       kind: JoinKindPlan::NestedLoopJoin,
       rel: None,
-      left: Some(left_idx),
-      right: Some(right_idx),
+      left: Some(left_child),
+      right: Some(right_child),
       cost,
       row_cnt,
       algorithm: ReorderAlgorithm::DynamicProgramming,
@@ -375,6 +388,7 @@ fn edge_between(
   let mut selectivity = 1.0_f64;
   let mut found = false;
   let mut has_equi = false;
+  let mut key_found = false;
   let mut key_type = SqlType::Int8;
   for edge in edge_li {
     let crosses = (contains(left_mask, edge.left) && contains(right_mask, edge.right))
@@ -382,8 +396,11 @@ fn edge_between(
     if !crosses {
       continue;
     }
-    if !found && edge.equi {
+    // Sample the key type only from the first equality edge; a leading
+    // non-equi predicate must not force the default `Int8`.
+    if !key_found && edge.equi {
       key_type = edge.key_type;
+      key_found = true;
     }
     found = true;
     has_equi |= edge.equi;
@@ -431,13 +448,12 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       let cost = join_cost(kind, build, probe, row_cnt);
       if best
         .as_ref()
-        .is_none_or(|(_, _, _, best_cost, _)| cost < *best_cost)
+        .is_none_or(|(_, _, _, best_cost, ..)| cost < *best_cost)
       {
-        let _ = key_type;
-        best = Some((next, kind, row_cnt, cost, edge_index));
+        best = Some((next, kind, row_cnt, cost, edge_index, key_type));
       }
     }
-    let Some((next, kind, row_cnt, extra_cost, edge_index)) = best else {
+    let Some((next, kind, row_cnt, extra_cost, edge_index, key_type)) = best else {
       for index in 0..n {
         if !used[index] {
           let row_cnt = (plan.row_cnt * rel_li[index].row_cnt).max(1.0);
@@ -448,15 +464,19 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
               rel_li[index].row_cnt,
               row_cnt,
             );
+          let leaf = JoinPlan::leaf(index, rel_li[index], ReorderAlgorithm::Greedy);
+          // A cross product is symmetric, so the smaller input is the build
+          // side and occupies `left`.
+          let (left, right) = if plan.row_cnt <= leaf.row_cnt {
+            (Box::new(plan), Box::new(leaf))
+          } else {
+            (Box::new(leaf), Box::new(plan))
+          };
           plan = JoinPlan {
             kind: JoinKindPlan::NestedLoopJoin,
             rel: None,
-            left: Some(Box::new(plan)),
-            right: Some(Box::new(JoinPlan::leaf(
-              index,
-              rel_li[index],
-              ReorderAlgorithm::Greedy,
-            ))),
+            left: Some(left),
+            right: Some(right),
             cost,
             row_cnt,
             algorithm: ReorderAlgorithm::Greedy,
@@ -470,20 +490,26 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       continue;
     };
     let cost = plan.cost + extra_cost;
-    let edge = edge_li.get(edge_index);
+    let leaf = JoinPlan::leaf(next, rel_li[next], ReorderAlgorithm::Greedy);
+    let build_row_cnt = plan.row_cnt.min(leaf.row_cnt);
+    let hint_edge = edge_li
+      .get(edge_index)
+      .copied()
+      .map(|edge| JoinEdge { key_type, ..edge });
+    let (left, right) = if plan.row_cnt <= leaf.row_cnt {
+      (Box::new(plan), Box::new(leaf))
+    } else {
+      (Box::new(leaf), Box::new(plan))
+    };
     plan = JoinPlan {
       kind,
       rel: None,
-      left: Some(Box::new(plan)),
-      right: Some(Box::new(JoinPlan::leaf(
-        next,
-        rel_li[next],
-        ReorderAlgorithm::Greedy,
-      ))),
+      left: Some(left),
+      right: Some(right),
       cost,
       row_cnt,
       algorithm: ReorderAlgorithm::Greedy,
-      runtime_filter: hash_join_hint(kind, edge, rel_li[next].row_cnt),
+      runtime_filter: hash_join_hint(kind, hint_edge.as_ref(), build_row_cnt),
     };
     used[next] = true;
     joined += 1;
@@ -496,17 +522,18 @@ fn greedy_edge_stat(edge_li: &[JoinEdge], used: &[bool], next: usize) -> (f64, b
   let mut selectivity = 1.0_f64;
   let mut has_equi = false;
   let mut key_type = SqlType::Int8;
-  let mut found = false;
+  let mut key_found = false;
   for edge in edge_li {
     let touches = (edge.left == next && used.get(edge.right).copied().unwrap_or(false))
       || (edge.right == next && used.get(edge.left).copied().unwrap_or(false));
     if !touches {
       continue;
     }
-    if !found && edge.equi {
+    // Only the first equality edge names the join-key type.
+    if !key_found && edge.equi {
       key_type = edge.key_type;
+      key_found = true;
     }
-    found = true;
     has_equi |= edge.equi;
     selectivity *= edge.selectivity.clamp(1e-9, 1.0);
   }

@@ -142,7 +142,7 @@ impl PartitionScheme {
   pub fn default_part(&self) -> Option<&Partition> {
     self
       .index
-      .default_idx
+      .default_idx()
       .and_then(|idx| self.part_li.get(idx))
       .filter(|part| part.meta.state.is_readable())
   }
@@ -218,14 +218,15 @@ impl PartitionScheme {
         }
         self.check_bound(lower)?;
         self.check_bound(upper)?;
-        let position = self.index.range_order.partition_point(|&other| {
+        let order = self.index.range_order();
+        let position = order.partition_point(|&other| {
           let PartBound::Range { lower: other, .. } = &self.part_li[other].bound else {
             return false;
           };
           cmp_bound_li(other, lower) != Ordering::Greater
         });
         if position > 0 {
-          let previous = self.index.range_order[position - 1];
+          let previous = order[position - 1];
           if let PartBound::Range { upper: prev, .. } = &self.part_li[previous].bound
             && cmp_bound_li(prev, lower) == Ordering::Greater
           {
@@ -235,7 +236,7 @@ impl PartitionScheme {
             });
           }
         }
-        if let Some(&next_idx) = self.index.range_order.get(position)
+        if let Some(&next_idx) = order.get(position)
           && let PartBound::Range {
             lower: next_lower, ..
           } = &self.part_li[next_idx].bound
@@ -249,7 +250,7 @@ impl PartitionScheme {
         Ok(())
       }
       (PartitionStrategy::Range, PartBound::Default) => {
-        if self.index.default_idx.is_some() {
+        if self.index.default_idx().is_some() {
           return Err(Error::DuplicateDefault(candidate.meta.name.clone()));
         }
         Ok(())
@@ -269,7 +270,12 @@ impl PartitionScheme {
           if !own_tuple_li.insert(tuple.as_slice()) {
             return Err(Error::InvalidBound("list partition repeats a value"));
           }
-          if let Some(&previous) = self.index.list_map.get(tuple.as_slice()) {
+          let previous = self
+            .index
+            .list_map()
+            .and_then(|map| map.get(tuple.as_slice()))
+            .copied();
+          if let Some(previous) = previous {
             return Err(Error::PartitionOverlap {
               existing: self.part_li[previous].meta.name.clone(),
               incoming: candidate.meta.name.clone(),
@@ -279,7 +285,7 @@ impl PartitionScheme {
         Ok(())
       }
       (PartitionStrategy::List, PartBound::Default) => {
-        if self.index.default_idx.is_some() {
+        if self.index.default_idx().is_some() {
           return Err(Error::DuplicateDefault(candidate.meta.name.clone()));
         }
         Ok(())
@@ -303,7 +309,7 @@ impl PartitionScheme {
             remainder: *remainder,
           });
         }
-        if let Some(&previous) = self.index.hash_slot.get(remainder) {
+        if let Some(previous) = self.index.hash_slot(*remainder) {
           return Err(Error::PartitionOverlap {
             existing: self.part_li[previous].meta.name.clone(),
             incoming: candidate.meta.name.clone(),
@@ -336,7 +342,7 @@ impl PartitionScheme {
     self.part_li.push(candidate);
     match self.index_partition(idx) {
       Ok(()) => {
-        self.index.attached_order.push(idx);
+        self.index.push_attached(idx);
         Ok(())
       }
       Err(err) => {

@@ -33,11 +33,15 @@ pub use expr::{
   WindowSpec,
 };
 pub use ident::{Ident, ObjectName};
-pub use oracle::{ConnectByClause, HierarchyQuery, OuterJoinMark, PriorOperand};
+pub use oracle::{
+  ConnectByClause, HierarchyQuery, HierarchySplit, MARK_CONNECT_BY, MARK_CONNECT_BY_NOCYCLE,
+  MARK_ORDER_SIBLINGS, MARK_OUTER, MARK_PRIOR, MARK_START_WITH, OracleMarker, OuterJoinMark,
+  PriorOperand,
+};
 pub use parse_guard::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODE_CNT, ParseGuard, TokenCursor};
 pub use parser::{SqlParserSpi, parse_sql, parse_sql_with};
 pub use session::{
-  CommentStmt, CommentTarget, SetScope, SetStmt, SynonymStmt, UseStmt, VarAssignment,
+  CommentStmt, CommentTarget, SetScope, SetStmt, SetValue, SynonymStmt, UseStmt, VarAssignment,
 };
 pub use setof::{SetofColumn, SetofShape, TableFunction};
 pub use shared::{

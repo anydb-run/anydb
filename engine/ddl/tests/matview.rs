@@ -146,6 +146,127 @@ fn concurrent_refresh_streams_the_diff_in_bounded_chunks() -> TestResult {
 }
 
 #[test]
+fn concurrent_refresh_fails_fast_when_another_fence_is_held() -> TestResult {
+  let mut host = MemHost::new();
+  host.snapshot_li.insert(500, vec![row(b"a", b"1")]);
+  host.claim_li.insert(1, 0);
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("a held refresh fence must reject the second writer");
+  assert!(matches!(
+    err,
+    Error::RefreshEpochChanged {
+      view_id: 1,
+      expected: 0
+    }
+  ));
+  assert!(
+    host.diff_log.is_empty(),
+    "a fenced refresh must not touch the visible table"
+  );
+  assert_eq!(host.claim_li.get(&1), Some(&0));
+  Ok(())
+}
+
+#[test]
+fn begin_refresh_failure_reclaims_the_snapshot() -> TestResult {
+  let mut host = MemHost::new();
+  host.fail_begin_refresh.set(true);
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("the injected fence claim is rejected");
+  assert!(matches!(err, Error::Host(_)));
+  assert_eq!(
+    *host.destroyed_li.borrow(),
+    vec![501],
+    "the unused snapshot is collected before returning"
+  );
+  assert!(
+    !host.claim_li.contains_key(&1),
+    "a rejected claim leaves no fence"
+  );
+  assert!(host.diff_log.is_empty());
+  Ok(())
+}
+
+#[test]
+fn read_ts_failure_reclaims_the_snapshot_and_fence() -> TestResult {
+  let mut host = MemHost::new();
+  host.fail_read_ts.set(true);
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("the injected timestamp allocation is rejected");
+  assert!(matches!(err, Error::Host(_)));
+  assert_eq!(
+    *host.destroyed_li.borrow(),
+    vec![501],
+    "a failed scan still collects the snapshot"
+  );
+  assert!(
+    !host.claim_li.contains_key(&1),
+    "a failed scan releases its fence"
+  );
+  assert!(
+    host.needs_reload.borrow().is_empty(),
+    "no chunk reached the visible table"
+  );
+  assert!(host.diff_log.is_empty());
+  Ok(())
+}
+
+#[test]
+fn midway_failure_marks_the_view_for_reload() -> TestResult {
+  let mut host = MemHost::new();
+  let old_li: Vec<SnapshotRow> = (0..MATVIEW_COMMIT_BATCH + 8)
+    .map(|idx| row(format!("k{idx:04}").as_bytes(), b"1"))
+    .collect();
+  host.snapshot_li.insert(500, old_li);
+  host.snapshot_li.insert(501, Vec::new());
+  host.fail_apply_after.set(Some(1));
+  let mut view = build_view(500);
+  let err = block_on(refresh_concurrently(
+    &mut host,
+    &mut view,
+    501,
+    TimeoutBudget::empty(),
+  ))
+  .expect_err("the second chunk is injected to fail");
+  assert!(matches!(err, Error::Host(_)));
+  assert_eq!(
+    host.diff_log.len(),
+    1,
+    "only the first chunk reached the visible table"
+  );
+  assert_eq!(view.refresh_epoch, 0, "a failed refresh cannot publish");
+  assert_eq!(*host.needs_reload.borrow(), vec![1]);
+  assert!(
+    !host.claim_li.contains_key(&1),
+    "the failed refresh releases its fence"
+  );
+  assert_eq!(
+    *host.destroyed_li.borrow(),
+    vec![501],
+    "the abandoned snapshot is still collected"
+  );
+  Ok(())
+}
+
+#[test]
 fn unpopulated_or_unsuitably_indexed_view_is_rejected() -> TestResult {
   let mut host = MemHost::new();
   let mut view = build_view(500);

@@ -32,14 +32,14 @@ impl PartitionScheme {
         if key.iter().any(|value| matches!(value, PartValue::Null)) {
           return Ok(self.select_null_idx(key));
         }
-        let cnt = self.index.range_order.partition_point(|&idx| {
+        let cnt = self.index.range_order().partition_point(|&idx| {
           match self.part_li.get(idx).map(|part| &part.bound) {
             Some(PartBound::Range { lower, .. }) => cmp_bound_key(lower, key) != Ordering::Greater,
             _ => false,
           }
         });
         if cnt > 0 {
-          let idx = self.index.range_order[cnt - 1];
+          let idx = self.index.range_order()[cnt - 1];
           if let Some(part) = self.part_li.get(idx)
             && let PartBound::Range { lower, upper } = &part.bound
             && contains(lower, upper, key)
@@ -50,8 +50,8 @@ impl PartitionScheme {
         Ok(self.readable_default())
       }
       PartitionStrategy::List => {
-        if let Some(&idx) = self.index.list_map.get(key) {
-          return Ok(Some(idx));
+        if let Some(idx) = self.index.list_map().and_then(|map| map.get(key)) {
+          return Ok(Some(*idx));
         }
         Ok(self.readable_default())
       }
@@ -59,7 +59,7 @@ impl PartitionScheme {
         let modulus =
           NonZeroU32::new(modulus).ok_or(Error::InvalidBound("hash modulus must be positive"))?;
         let remainder = hash_remainder(key, modulus);
-        Ok(self.index.hash_slot.get(&remainder).copied())
+        Ok(self.index.hash_slot(remainder))
       }
     }
   }
@@ -69,7 +69,7 @@ impl PartitionScheme {
   /// `reindex` only registers a readable default, so the slot never names a
   /// detached partition.
   fn readable_default(&self) -> Option<usize> {
-    self.index.default_idx
+    self.index.default_idx()
   }
 
   /// Routes a key tuple that contains `NULL` under the scheme's null policy.
@@ -78,7 +78,7 @@ impl PartitionScheme {
       NullRoute::Default => return self.readable_default(),
       route @ (NullRoute::Lowest | NullRoute::Highest) => route,
     };
-    let cnt = self.index.range_order.partition_point(|&idx| {
+    let cnt = self.index.range_order().partition_point(|&idx| {
       match self.part_li.get(idx).map(|part| &part.bound) {
         Some(PartBound::Range { lower, .. }) => {
           cmp_bound_key_route(lower, key, route) != Ordering::Greater
@@ -87,7 +87,7 @@ impl PartitionScheme {
       }
     });
     if cnt > 0 {
-      let idx = self.index.range_order[cnt - 1];
+      let idx = self.index.range_order()[cnt - 1];
       if let Some(part) = self.part_li.get(idx)
         && let PartBound::Range { lower, upper } = &part.bound
         && contains_route(lower, upper, key, route)
@@ -117,7 +117,7 @@ impl PartitionScheme {
         // the query lower endpoint can never intersect it. The query lower
         // endpoint inclusivity never changes which explicit ranges match; it
         // only matters for exact list tuples below.
-        let start = self.index.range_order.partition_point(|&idx| {
+        let start = self.index.range_order().partition_point(|&idx| {
           match self.part_li.get(idx).map(|part| &part.bound) {
             Some(PartBound::Range { upper, .. }) => {
               cmp_bound_li(upper, query_lower) != Ordering::Greater
@@ -128,7 +128,7 @@ impl PartitionScheme {
         let mut covered_until = query_lower.to_vec();
         let mut default_hit = false;
         let mut complete = false;
-        for &idx in &self.index.range_order[start..] {
+        for &idx in &self.index.range_order()[start..] {
           let Some(part) = self.part_li.get(idx) else {
             default_hit = true;
             continue;
@@ -169,7 +169,7 @@ impl PartitionScheme {
         }
       }
       PartitionStrategy::List => {
-        for &idx in &self.index.attached_order {
+        for &idx in self.index.attached_order() {
           let Some(part) = self.part_li.get(idx) else {
             continue;
           };
@@ -191,7 +191,7 @@ impl PartitionScheme {
           out.push(idx);
         }
       }
-      PartitionStrategy::Hash { .. } => out.extend(self.index.attached_order.iter().copied()),
+      PartitionStrategy::Hash { .. } => out.extend(self.index.attached_order().iter().copied()),
     }
     out
   }
@@ -201,13 +201,13 @@ impl PartitionScheme {
     let mut out = Vec::with_capacity(self.part_li.len());
     match self.strategy {
       PartitionStrategy::Range => {
-        out.extend(self.index.range_order.iter().copied());
+        out.extend(self.index.range_order().iter().copied());
         if let Some(idx) = self.readable_default() {
           out.push(idx);
         }
       }
       PartitionStrategy::List | PartitionStrategy::Hash { .. } => {
-        out.extend(self.index.attached_order.iter().copied());
+        out.extend(self.index.attached_order().iter().copied());
       }
     }
     out

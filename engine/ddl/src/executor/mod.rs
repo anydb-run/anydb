@@ -21,12 +21,17 @@ use crate::{
 };
 
 mod backfill;
+mod family;
 mod flashback;
+mod gin;
+mod hnsw;
 mod index;
+mod index_build;
 mod schema;
 mod table;
 mod types;
 
+pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
 pub use types::*;
 
 /// DDL executor bound to one TiKV backend and one shard configuration.

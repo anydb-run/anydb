@@ -23,7 +23,10 @@ pub const DEFAULT_MAX_NODE_CNT: u32 = 4096;
 pub struct ParseGuard {
   depth: u16,
   max_depth: u16,
+  /// Nodes charged inside the current top-level expression.
   node_cnt: u32,
+  /// Nodes charged across the whole statement; only construction resets it.
+  stmt_node_cnt: u32,
   max_node_cnt: u32,
 }
 
@@ -44,6 +47,7 @@ impl ParseGuard {
         max_depth
       },
       node_cnt: 0,
+      stmt_node_cnt: 0,
       max_node_cnt: if max_node_cnt == 0 {
         DEFAULT_MAX_NODE_CNT
       } else {
@@ -64,16 +68,28 @@ impl ParseGuard {
     self.max_depth
   }
 
-  /// Expression nodes charged since the last reset.
+  /// Expression nodes charged inside the current top-level expression.
   #[inline]
   pub const fn node_cnt(&self) -> u32 {
     self.node_cnt
   }
 
-  /// Expression nodes still available.
+  /// Expression nodes charged across the whole statement.
+  #[inline]
+  pub const fn statement_node_cnt(&self) -> u32 {
+    self.stmt_node_cnt
+  }
+
+  /// Expression nodes still available to the current top-level expression.
   #[inline]
   pub const fn remaining_node_cnt(&self) -> u32 {
     self.max_node_cnt.saturating_sub(self.node_cnt)
+  }
+
+  /// Expression nodes still available to the whole statement.
+  #[inline]
+  pub const fn remaining_statement_node_cnt(&self) -> u32 {
+    self.max_node_cnt.saturating_sub(self.stmt_node_cnt)
   }
 
   /// Raises the recursion depth, reporting exhaustion without changing it.
@@ -103,17 +119,24 @@ impl ParseGuard {
   /// Returns a syntax error at `offset` when the statement exceeds the node
   /// budget.
   pub fn tick(&mut self, offset: usize) -> Result<()> {
-    if self.node_cnt >= self.max_node_cnt {
+    // The statement budget is authoritative: a multi-expression statement
+    // cannot exceed it by resetting the per-expression cursor.
+    if self.stmt_node_cnt >= self.max_node_cnt {
       return Err(Error::Syntax {
         offset,
         message: "expression exceeds the parser node limit".into(),
       });
     }
     self.node_cnt += 1;
+    self.stmt_node_cnt += 1;
     Ok(())
   }
 
   /// Starts a fresh expression-node budget for the next top-level expression.
+  ///
+  /// Only the local cursor is cleared; [`ParseGuard::statement_node_cnt`] keeps
+  /// charging every expression of the statement, so a list of expressions still
+  /// shares one statement-wide node quota.
   #[inline]
   pub fn reset_node_budget(&mut self) {
     self.node_cnt = 0;

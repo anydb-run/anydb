@@ -9,6 +9,7 @@
 use core::mem::take;
 
 use anydb_base::EngineKind;
+use anydb_sql_ir::{ConnectByClause, OracleMarker};
 
 use super::*;
 
@@ -22,20 +23,10 @@ pub(super) fn is_oracle<D: SqlDialect>() -> bool {
 }
 
 /// Residual filter and extracted hierarchy clause.
-type HierarchySplit = (Option<IrExpr>, Option<HierarchyClause>);
+type HierarchySplit = (Option<IrExpr>, Option<ConnectByClause>);
 /// Residual filter, whether `ROWNUM` was present and the folded bound.
 type RownumSplit = (Option<IrExpr>, bool, RownumBound);
 
-/// Marker function naming one prior-row operand.
-const MARK_PRIOR: &str = "$oracle_prior$";
-/// Marker call naming `START WITH`.
-const MARK_START_WITH: &str = "start_with";
-/// Marker call naming `CONNECT BY`.
-const MARK_CONNECT_BY: &str = "connect_by";
-/// Marker call naming `CONNECT BY NOCYCLE`.
-const MARK_CONNECT_BY_NOCYCLE: &str = "connect_by_nocycle";
-/// Marker call naming `ORDER SIBLINGS BY`.
-const MARK_ORDER_SIBLINGS: &str = "$oracle_order_siblings$";
 /// Pseudo column names exposed by a hierarchical query.
 const PSEUDO_LEVEL: &str = "LEVEL";
 /// Pseudo column naming whether a row has children.
@@ -50,16 +41,6 @@ const FN_PATH: &str = "sys_connect_by_path";
 const FN_ISLEAF: &str = "connect_by_isleaf";
 /// Built-in call naming the cycle flag.
 const FN_ISCYCLE: &str = "connect_by_iscycle";
-
-/// Bound `START WITH ... CONNECT BY` clause extracted from a filter.
-pub(super) struct HierarchyClause {
-  /// Root predicate.
-  pub(super) start_with: Option<IrExpr>,
-  /// Parent-to-child predicate.
-  pub(super) connect_by: IrExpr,
-  /// Whether `NOCYCLE` suppressed the cycle diagnostic.
-  pub(super) nocycle: bool,
-}
 
 /// Result of folding a `ROWNUM` filter.
 pub(super) struct RownumBound {
@@ -93,110 +74,11 @@ pub(super) fn call_is(name: &str, marker: &str) -> bool {
 
 /// Extracts the hierarchy markers from a filter expression.
 ///
-/// Returns the residual filter with the markers removed and the extracted
-/// clause, if any. A marker under a non-conjunctive operator has no defined
-/// Oracle evaluation order and is rejected.
+/// The typed decoder lives in `anydb_sql_ir`, so the generic binder and every
+/// front end share one interpretation of the legacy `$oracle_*` markers. The
+/// residual filter keeps the non-hierarchy predicates.
 pub(super) fn split_hierarchy_where(expr: Option<&IrExpr>) -> Result<HierarchySplit> {
-  let mut start_with = None;
-  let mut connect_by = None;
-  let mut nocycle = false;
-  let residual = match expr {
-    Some(expr) => split_hierarchy_expr(expr, &mut start_with, &mut connect_by, &mut nocycle)?,
-    None => None,
-  };
-  let clause = match connect_by {
-    Some(connect_by) => Some(HierarchyClause {
-      start_with,
-      connect_by,
-      nocycle,
-    }),
-    None => {
-      if start_with.is_some() {
-        return Err(Error::Unsupported(
-          "START WITH without CONNECT BY over the generic binder",
-        ));
-      }
-      None
-    }
-  };
-  Ok((residual, clause))
-}
-
-fn split_hierarchy_expr(
-  expr: &IrExpr,
-  start_with: &mut Option<IrExpr>,
-  connect_by: &mut Option<IrExpr>,
-  nocycle: &mut bool,
-) -> Result<Option<IrExpr>> {
-  if let IrExpr::Binary {
-    op: BinaryOp::And,
-    left,
-    right,
-  } = expr
-  {
-    let left = split_hierarchy_expr(left, start_with, connect_by, nocycle)?;
-    let right = split_hierarchy_expr(right, start_with, connect_by, nocycle)?;
-    return Ok(combine_and(left, right));
-  }
-  let IrExpr::FuncCall(call) = expr else {
-    return Ok(Some(expr.clone()));
-  };
-  let Some(name) = call.name.last().map(Ident::as_str) else {
-    return Ok(Some(expr.clone()));
-  };
-  if call_is(name, MARK_START_WITH) {
-    if start_with.is_some() || call.arg_li.len() != 1 {
-      return Err(Error::Unsupported(
-        "duplicate START WITH over the generic binder",
-      ));
-    }
-    *start_with = call.arg_li.first().cloned();
-    return Ok(None);
-  }
-  if call_is(name, MARK_CONNECT_BY) || call_is(name, MARK_CONNECT_BY_NOCYCLE) {
-    if connect_by.is_some() || call.arg_li.len() != 1 {
-      return Err(Error::Unsupported(
-        "duplicate CONNECT BY over the generic binder",
-      ));
-    }
-    *nocycle = call_is(name, MARK_CONNECT_BY_NOCYCLE);
-    *connect_by = call.arg_li.first().cloned();
-    return Ok(None);
-  }
-  if contains_hierarchy_marker(expr) {
-    return Err(Error::Unsupported(
-      "hierarchical marker outside a conjunction",
-    ));
-  }
-  Ok(Some(expr.clone()))
-}
-
-fn combine_and(left: Option<IrExpr>, right: Option<IrExpr>) -> Option<IrExpr> {
-  match (left, right) {
-    (Some(left), Some(right)) => Some(IrExpr::Binary {
-      op: BinaryOp::And,
-      left: Box::new(left),
-      right: Box::new(right),
-    }),
-    (Some(expr), None) | (None, Some(expr)) => Some(expr),
-    (None, None) => None,
-  }
-}
-
-/// Whether an expression contains a hierarchy marker call.
-fn contains_hierarchy_marker(expr: &IrExpr) -> bool {
-  let mut found = false;
-  walk_expr(expr, &mut |node| {
-    if let IrExpr::FuncCall(call) = node
-      && let Some(name) = call.name.last()
-      && (call_is(name.as_str(), MARK_START_WITH)
-        || call_is(name.as_str(), MARK_CONNECT_BY)
-        || call_is(name.as_str(), MARK_CONNECT_BY_NOCYCLE))
-    {
-      found = true;
-    }
-  });
-  found
+  Ok(ConnectByClause::from_filter(expr)?)
 }
 
 /// Removes the `ORDER SIBLINGS BY` marker from the query tail.
@@ -205,7 +87,7 @@ pub(super) fn split_sibling_order(item_li: &[OrderByItem]) -> (bool, Vec<OrderBy
     matches!(
       &item.expr,
       IrExpr::FuncCall(call)
-        if call.name.last().is_some_and(|name| call_is(name.as_str(), MARK_ORDER_SIBLINGS))
+        if OracleMarker::of_call(call) == Some(OracleMarker::OrderSiblings)
     )
   });
   let keep = if sibling_order {
@@ -263,6 +145,19 @@ fn split_rownum_expr(
   let next = rownum_comparison(expr)?;
   bound.narrow(next);
   Ok(None)
+}
+
+/// Rebuilds a conjunction from two optional residual predicates.
+fn combine_and(left: Option<IrExpr>, right: Option<IrExpr>) -> Option<IrExpr> {
+  match (left, right) {
+    (Some(left), Some(right)) => Some(IrExpr::Binary {
+      op: BinaryOp::And,
+      left: Box::new(left),
+      right: Box::new(right),
+    }),
+    (Some(expr), None) | (None, Some(expr)) => Some(expr),
+    (None, None) => None,
+  }
 }
 
 /// Folds one simple `ROWNUM <op> literal` comparison into a bound.
@@ -520,12 +415,7 @@ pub(super) fn walk_expr(expr: &IrExpr, visit: &mut impl FnMut(&IrExpr)) {
 
 /// Resolves the `PRIOR` marker while binding a `CONNECT BY` predicate.
 pub(super) fn prior_operand(call: &FuncCall) -> Option<&IrExpr> {
-  if call
-    .name
-    .last()
-    .is_some_and(|name| call_is(name.as_str(), MARK_PRIOR))
-    && call.arg_li.len() == 1
-  {
+  if OracleMarker::of_call(call) == Some(OracleMarker::Prior) && call.arg_li.len() == 1 {
     call.arg_li.first()
   } else {
     None
@@ -600,7 +490,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     &mut self,
     input: PlanId,
     base: &Scope,
-    clause: HierarchyClause,
+    clause: ConnectByClause,
     sibling_item_li: &[OrderByItem],
     item_li: &[SelectItem],
   ) -> Result<(PlanId, Scope)> {

@@ -58,6 +58,10 @@ pub enum Error {
   #[error("invalid table: {0}")]
   InvalidTable(&'static str),
 
+  /// The requested index family needs a host capability this executor lacks.
+  #[error("unsupported index build: {0}")]
+  Unsupported(&'static str),
+
   /// The DDL job value does not match its declared layout.
   #[error("malformed DDL job: {0}")]
   InvalidJob(&'static str),
@@ -182,7 +186,9 @@ impl Error {
       Self::InsufficientPrivilege => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::InvalidTable(_) | Self::BadShardCount => SQLSTATE_INVALID_OBJECT_DEFINITION,
       Self::InvalidJob(_) => SQLSTATE_INTERNAL_ERROR,
-      Self::UnsafeRange(_) | Self::FlashbackRejected(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::Unsupported(_) | Self::UnsafeRange(_) | Self::FlashbackRejected(_) => {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
+      }
       Self::LeaseLost => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SchemaNotConverged { .. } | Self::SchemaFence { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Host(_) => SQLSTATE_INTERNAL_ERROR,

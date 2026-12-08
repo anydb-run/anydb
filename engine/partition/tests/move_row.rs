@@ -222,6 +222,66 @@ fn unique_index_insert_is_atomic_and_forbids_one_pc() -> TestResult {
   Ok(())
 }
 
+fn null_key_plan(nulls_not_distinct: bool) -> MovePlan {
+  let mut plan = move_plan();
+  plan.unique_index_li[0].nulls_not_distinct = nulls_not_distinct;
+  let index = plan
+    .dst_row
+    .index_li
+    .iter_mut()
+    .find(|index| index.index_id == 8);
+  if let Some(index) = index {
+    index.has_null = true;
+  }
+  plan
+}
+
+#[test]
+fn nulls_distinct_null_key_omits_the_not_exist_assertion() -> TestResult {
+  let dir = directory(false)?;
+  let mut host = MemHost::new();
+  block_on(move_row(
+    &mut host,
+    &dir,
+    &null_key_plan(false),
+    TimeoutBudget::empty(),
+  ))?;
+  let unique = host
+    .move_log
+    .inserted_index_li
+    .iter()
+    .find(|entry| entry.1 == 8)
+    .ok_or("missing unique index insert")?;
+  assert!(
+    !unique.4,
+    "a NULL-bearing key of a NULLS DISTINCT index is never asserted"
+  );
+  Ok(())
+}
+
+#[test]
+fn nulls_not_distinct_null_key_keeps_the_not_exist_assertion() -> TestResult {
+  let dir = directory(false)?;
+  let mut host = MemHost::new();
+  block_on(move_row(
+    &mut host,
+    &dir,
+    &null_key_plan(true),
+    TimeoutBudget::empty(),
+  ))?;
+  let unique = host
+    .move_log
+    .inserted_index_li
+    .iter()
+    .find(|entry| entry.1 == 8)
+    .ok_or("missing unique index insert")?;
+  assert!(
+    unique.4,
+    "NULLS NOT DISTINCT still asserts uniqueness for a NULL key"
+  );
+  Ok(())
+}
+
 #[test]
 fn unique_index_must_cover_partition_key() -> TestResult {
   let dir = directory(false)?;

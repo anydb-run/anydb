@@ -3,12 +3,13 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, EngineKind, RoleId, SqlType, TenantId};
 use anydb_plan::{PlanCache, PlanId, PlanIr, PlanKey, PlanScope, shared_plan_cache};
 
 fn key() -> PlanKey {
   PlanKey::new(
     PlanScope::new(
+      EngineKind::Pg,
       7,
       TenantId::new(1),
       DatabaseId::new(2),
@@ -30,6 +31,10 @@ fn plan(tag: u64) -> Rc<PlanIr> {
 fn every_key_component_separates_an_entry() {
   let base = key();
   let variant_li = [
+    PlanKey {
+      engine: EngineKind::Oracle,
+      ..base.clone()
+    },
     PlanKey {
       epoch: base.epoch + 1,
       ..base.clone()

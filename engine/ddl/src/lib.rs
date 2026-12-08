@@ -20,8 +20,8 @@ mod matview;
 pub use error::{Error, Result};
 pub use executor::{
   AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DropColumnReport,
-  DropIndexReport, FlashbackOutcome, FlashbackTarget, RegionFlashbackHook, ResetTableByte,
-  load_table,
+  DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage, GinRow,
+  IndexBuildReq, NoGinHost, RegionFlashbackHook, ResetTableByte, load_table,
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRun, GcTask,

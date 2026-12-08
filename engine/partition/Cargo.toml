@@ -1,7 +1,7 @@
 [package]
 name = "anydb_partition"
 description = "Declarative partition routing, streaming scans and pruning on TiKV 9"
-keywords = ["database", "postgresql", "partition", "tikv", "materialized-view"]
+keywords = ["database", "postgresql", "partition", "tikv", "streaming"]
 categories = ["database"]
 version.workspace = true
 edition.workspace = true

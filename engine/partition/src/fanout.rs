@@ -7,7 +7,8 @@
 //! as soon as `LIMIT` rows are collected, carrying per-column ordering and
 //! range pushdown into every request.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, ops::ControlFlow};
+use std::time::Instant;
 
 use anydb_base::{KeyRange, TimeoutBudget};
 use anydb_flow::{AdaptiveWindow, WindowCfg};
@@ -79,9 +80,9 @@ impl AppendPlan {
 
   /// Streams every page to `sink` while keeping `O(window)` requests in flight.
   ///
-  /// Each page is handed to `sink` by reference and then moved into the
-  /// aggregated per-partition outcome, so the returned [`AppendOutcome`]
-  /// carries every row without cloning.
+  /// A finished page is moved into `sink` and then dropped, so the plan never
+  /// retains a full partition or the whole result set. A [`ControlFlow::Break`]
+  /// stops the scan immediately, skipping every later partition.
   pub async fn execute_stream<H, F>(
     &self,
     host: &H,
@@ -91,38 +92,29 @@ impl AppendPlan {
   ) -> Result<AppendOutcome>
   where
     H: PartitionHost,
-    F: FnMut(&ScanPartOutcome),
+    F: FnMut(ScanPartOutcome) -> ControlFlow<()>,
   {
     let max_in_flight = budget.max_in_flight();
     let page_size = budget.paging_size();
-    let mut part_li: Vec<ScanPartOutcome> = self
-      .part_li
-      .iter()
-      .map(|part| ScanPartOutcome {
-        phys_table_id: part.phys_table_id,
-        row_li: Vec::new(),
-        exhausted: false,
-      })
-      .collect();
     let mut window_cnt = 0_usize;
     let mut row_cnt = 0_usize;
     let mut next = 0_usize;
-    let mut active: Vec<(usize, PageCursor)> = Vec::with_capacity(max_in_flight);
+    let mut active: Vec<PageCursor> = Vec::with_capacity(max_in_flight);
     loop {
+      if let Some(kind) = template.budget.expired_kind(Instant::now()) {
+        return Err(Error::Timeout(kind));
+      }
       // Refill the window with the next unstarted partitions as soon as a page
       // finishes, so a fast partition never waits for a slow one.
       while active.len() < max_in_flight && next < self.part_li.len() {
         let part = &self.part_li[next];
-        active.push((
-          next,
-          PageCursor::new(part.phys_table_id, template, page_size),
-        ));
+        active.push(PageCursor::new(part.phys_table_id, template, page_size));
         next += 1;
       }
       if active.is_empty() {
         break;
       }
-      let req_li: Vec<ScanReq> = active.iter().map(|(_, cursor)| cursor.req()).collect();
+      let req_li: Vec<ScanReq> = active.iter().map(PageCursor::req).collect();
       let out_li = host.scan_window(req_li, template.budget).await?;
       window_cnt += 1;
       if out_li.len() != active.len() {
@@ -131,27 +123,35 @@ impl AppendPlan {
         ));
       }
       let mut still_active = Vec::with_capacity(active.len());
-      for ((slot, mut cursor), mut outcome) in active.into_iter().zip(out_li) {
+      let mut stopped = false;
+      for (mut cursor, outcome) in active.into_iter().zip(out_li) {
         if outcome.phys_table_id != cursor.phys_table_id {
           return Err(Error::Host("scan outcome belongs to another partition"));
         }
         row_cnt += outcome.row_li.len();
         cursor.advance(&outcome)?;
         let done = cursor.done;
-        sink(&outcome);
-        let acc = &mut part_li[slot];
-        acc.row_li.append(&mut outcome.row_li);
-        acc.exhausted = outcome.exhausted || done;
-        if !done {
-          still_active.push((slot, cursor));
+        if matches!(sink(outcome), ControlFlow::Break(())) {
+          stopped = true;
+          break;
         }
+        if !done {
+          still_active.push(cursor);
+        }
+      }
+      if stopped {
+        return Ok(AppendOutcome {
+          window_cnt,
+          row_cnt,
+          stopped_early: true,
+        });
       }
       active = still_active;
     }
     Ok(AppendOutcome {
-      part_li,
       window_cnt,
       row_cnt,
+      stopped_early: false,
     })
   }
 
@@ -163,7 +163,7 @@ impl AppendPlan {
     template: &ScanReq,
   ) -> Result<AppendOutcome> {
     self
-      .execute_stream(host, budget, template, |_page| {})
+      .execute_stream(host, budget, template, |_page| ControlFlow::Continue(()))
       .await
   }
 }
@@ -231,6 +231,11 @@ impl PageCursor {
       // A descending page consumed everything at or above `last.key`, so the
       // next page ends there instead of advancing a lower bound.
       let next_end = last.key.clone();
+      if !self.end.is_empty() && next_end >= self.end {
+        return Err(Error::Host(
+          "descending page did not advance below the upper bound",
+        ));
+      }
       if next_end <= self.cursor {
         self.done = true;
       } else {
@@ -240,6 +245,11 @@ impl PageCursor {
     }
     let mut next = last.key.clone();
     next.push(0);
+    if next <= self.cursor {
+      return Err(Error::Host(
+        "ascending page did not advance beyond the cursor",
+      ));
+    }
     if !self.end.is_empty() && next >= self.end {
       self.done = true;
     } else {
@@ -250,14 +260,17 @@ impl PageCursor {
 }
 
 /// Result of one bounded append fan-out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Rows are handed to the caller's sink as each page completes, so the
+/// outcome only keeps counters instead of materializing the result set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendOutcome {
-  /// One outcome per pruned partition, in plan order.
-  pub part_li: Vec<ScanPartOutcome>,
   /// Number of windows the host executed.
   pub window_cnt: usize,
   /// Total rows returned.
   pub row_cnt: usize,
+  /// Whether the sink stopped the scan before the last partition.
+  pub stopped_early: bool,
 }
 
 /// Ordered append plan for `ORDER BY <partition key>, ... LIMIT n`.

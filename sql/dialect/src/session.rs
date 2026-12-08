@@ -13,7 +13,7 @@
 //! - `RELEASE SAVEPOINT` keeps the effects and only forgets the savepoint.
 
 use core::marker::PhantomData;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_base::{DatabaseId, TenantId};
 
@@ -197,6 +197,17 @@ enum Undo {
   Session(String, Option<VarValue>),
   /// A transaction-local write.
   Local(String, Option<VarValue>),
+  /// Presence of a local-reset tombstone before the change.
+  LocalReset(String, bool),
+}
+
+/// Normalizes one variable name to the ASCII lowercase catalog form.
+///
+/// PostgreSQL folds unquoted GUC names to lowercase, so `TimeZone` and
+/// `timezone` must resolve through the same layer entry.
+#[inline]
+fn norm_key(key: &str) -> String {
+  key.to_ascii_lowercase()
 }
 
 /// Name of the typed MariaDB mode variable.
@@ -213,6 +224,11 @@ pub struct SessionVarStore<D: SqlDialect> {
   scope: BTreeMap<String, VarValue>,
   session: BTreeMap<String, VarValue>,
   local: BTreeMap<String, VarValue>,
+  /// Keys reset by `SET LOCAL ... TO DEFAULT` for the current transaction.
+  ///
+  /// A tombstone hides both the local and the session layer so the default
+  /// (`scope`/`global`) wins without destroying the session value on commit.
+  local_reset: BTreeSet<String>,
   undo_li: Vec<Undo>,
   savepoint_li: Vec<(String, usize)>,
   txn_active: bool,
@@ -234,6 +250,7 @@ impl<D: SqlDialect> Clone for SessionVarStore<D> {
       scope: self.scope.clone(),
       session: self.session.clone(),
       local: self.local.clone(),
+      local_reset: self.local_reset.clone(),
       undo_li: self.undo_li.clone(),
       savepoint_li: self.savepoint_li.clone(),
       txn_active: self.txn_active,
@@ -252,6 +269,7 @@ impl<D: SqlDialect> SessionVarStore<D> {
       scope: BTreeMap::new(),
       session: BTreeMap::new(),
       local: BTreeMap::new(),
+      local_reset: BTreeSet::new(),
       undo_li: Vec::new(),
       savepoint_li: Vec::new(),
       txn_active: false,
@@ -287,13 +305,21 @@ impl<D: SqlDialect> SessionVarStore<D> {
   }
 
   /// Resolves one variable through all four layers.
+  ///
+  /// A local-reset tombstone hides the local and session layers for the rest of
+  /// the transaction, so `SET LOCAL x TO DEFAULT` cannot leak a session value
+  /// that was set before the transaction started.
   pub fn get(&self, key: &str) -> Option<&VarValue> {
+    let key = norm_key(key);
+    if self.local_reset.contains(&key) {
+      return self.scope.get(&key).or_else(|| self.global.get(&key));
+    }
     self
       .local
-      .get(key)
-      .or_else(|| self.session.get(key))
-      .or_else(|| self.scope.get(key))
-      .or_else(|| self.global.get(key))
+      .get(&key)
+      .or_else(|| self.session.get(&key))
+      .or_else(|| self.scope.get(&key))
+      .or_else(|| self.global.get(&key))
   }
 
   /// Resolves one variable as text.
@@ -303,12 +329,12 @@ impl<D: SqlDialect> SessionVarStore<D> {
 
   /// Writes the server-wide layer.
   pub fn set_global(&mut self, key: &str, value: impl Into<VarValue>) {
-    self.global.insert(key.to_owned(), value.into());
+    self.global.insert(norm_key(key), value.into());
   }
 
   /// Writes the tenant/database layer.
   pub fn set_scope(&mut self, key: &str, value: impl Into<VarValue>) {
-    self.scope.insert(key.to_owned(), value.into());
+    self.scope.insert(norm_key(key), value.into());
   }
 
   /// Writes the session layer, recording an undo entry inside a transaction.
@@ -317,16 +343,15 @@ impl<D: SqlDialect> SessionVarStore<D> {
   /// matching PostgreSQL where the newer `SET` wins for the rest of the
   /// transaction.
   pub fn set_session(&mut self, key: &str, value: impl Into<VarValue>) {
+    let key = norm_key(key);
     if self.txn_active {
-      self.record_undo(Undo::Session(
-        key.to_owned(),
-        self.session.get(key).cloned(),
-      ));
-      if let Some(old) = self.local.remove(key) {
-        self.record_undo(Undo::Local(key.to_owned(), Some(old)));
+      self.record_undo(Undo::Session(key.clone(), self.session.get(&key).cloned()));
+      if let Some(old) = self.local.remove(&key) {
+        self.record_undo(Undo::Local(key.clone(), Some(old)));
       }
     }
-    self.session.insert(key.to_owned(), value.into());
+    self.clear_reset_tombstone(&key);
+    self.session.insert(key, value.into());
   }
 
   /// Writes the transaction-local layer.
@@ -337,32 +362,61 @@ impl<D: SqlDialect> SessionVarStore<D> {
     if !self.txn_active {
       return false;
     }
-    self.record_undo(Undo::Local(key.to_owned(), self.local.get(key).cloned()));
-    self.local.insert(key.to_owned(), value.into());
+    let key = norm_key(key);
+    self.record_undo(Undo::Local(key.clone(), self.local.get(&key).cloned()));
+    self.clear_reset_tombstone(&key);
+    self.local.insert(key, value.into());
+    true
+  }
+
+  /// Resets one key to its default for the rest of the transaction.
+  ///
+  /// `SET LOCAL x TO DEFAULT` and `set_config('x', NULL, true)` use this form.
+  /// A tombstone hides both the local and the session layer, so a session value
+  /// written before `BEGIN` never leaks into the transaction; on commit the
+  /// tombstone is discarded and the session value is visible again.
+  pub fn reset_local(&mut self, key: &str) -> bool {
+    if !self.txn_active {
+      return false;
+    }
+    let key = norm_key(key);
+    let old = self.local.remove(&key);
+    self.record_undo(Undo::Local(key.clone(), old));
+    let was_present = self.local_reset.contains(&key);
+    if !was_present {
+      self.local_reset.insert(key.clone());
+    }
+    self.record_undo(Undo::LocalReset(key, was_present));
     true
   }
 
   /// Removes one session value so resolution falls back to lower layers.
   ///
   /// A reset is a session-level default, so it also clears a pending
-  /// `SET LOCAL` on the same key; otherwise the local value would keep
-  /// shadowing the reset for the rest of the transaction.
+  /// `SET LOCAL` and its tombstone on the same key; otherwise a local value or
+  /// tombstone would keep shadowing the reset for the rest of the transaction.
   pub fn reset_session(&mut self, key: &str) {
+    let key = norm_key(key);
     if self.txn_active {
-      self.record_undo(Undo::Session(
-        key.to_owned(),
-        self.session.get(key).cloned(),
-      ));
-      if let Some(old) = self.local.remove(key) {
-        self.record_undo(Undo::Local(key.to_owned(), Some(old)));
+      self.record_undo(Undo::Session(key.clone(), self.session.get(&key).cloned()));
+      if let Some(old) = self.local.remove(&key) {
+        self.record_undo(Undo::Local(key.clone(), Some(old)));
       }
     }
-    self.session.remove(key);
+    self.clear_reset_tombstone(&key);
+    self.session.remove(&key);
   }
 
   /// Opens the transaction-local layer and clears any stale local value.
+  ///
+  /// A nested `BEGIN` is a no-op: clearing the undo and savepoint stacks here
+  /// would destroy the outer transaction's rollback history.
   pub fn begin_txn(&mut self) {
+    if self.txn_active {
+      return;
+    }
     self.local.clear();
+    self.local_reset.clear();
     self.undo_li.clear();
     self.savepoint_li.clear();
     self.txn_active = true;
@@ -380,6 +434,7 @@ impl<D: SqlDialect> SessionVarStore<D> {
       }
     }
     self.local.clear();
+    self.local_reset.clear();
     self.undo_li.clear();
     self.savepoint_li.clear();
     self.txn_active = false;
@@ -462,18 +517,37 @@ impl<D: SqlDialect> SessionVarStore<D> {
     self.get(TXN_SETTING_VAR)?.as_txn()
   }
 
-  /// Writes portable transaction settings to the session layer.
-  pub fn set_txn_setting(&mut self, setting: TxnSetting) {
+  /// Writes portable transaction settings to the transaction-local layer.
+  ///
+  /// `SET TRANSACTION` only applies to the current transaction, so it must not
+  /// overwrite the persistent session default. Returns `false` outside a
+  /// transaction.
+  pub fn set_txn_setting(&mut self, setting: TxnSetting) -> bool {
+    self.set_local(TXN_SETTING_VAR, setting)
+  }
+
+  /// Writes the persistent session default for portable transaction settings.
+  pub fn set_txn_default(&mut self, setting: TxnSetting) {
     self.set_session(TXN_SETTING_VAR, setting);
   }
 
   /// Effective variables after layer resolution, ordered by name.
   pub fn visible_li(&self) -> Vec<(&str, &VarValue)> {
     let mut merged: BTreeMap<&str, &VarValue> = BTreeMap::new();
-    for layer in [&self.global, &self.scope, &self.session, &self.local] {
-      for (key, value) in layer {
+    for (key, value) in &self.global {
+      merged.insert(key.as_str(), value);
+    }
+    for (key, value) in &self.scope {
+      merged.insert(key.as_str(), value);
+    }
+    for (key, value) in &self.session {
+      // A local-reset tombstone hides the session value, not the default.
+      if !self.local_reset.contains(key) {
         merged.insert(key.as_str(), value);
       }
+    }
+    for (key, value) in &self.local {
+      merged.insert(key.as_str(), value);
     }
     merged.into_iter().collect()
   }
@@ -487,6 +561,15 @@ impl<D: SqlDialect> SessionVarStore<D> {
   /// Records one undo entry; only called while a transaction is open.
   fn record_undo(&mut self, undo: Undo) {
     self.undo_li.push(undo);
+  }
+
+  /// Clears one local-reset tombstone, recording the previous presence inside
+  /// a transaction so a savepoint rollback restores it.
+  fn clear_reset_tombstone(&mut self, key: &str) {
+    let was_present = self.local_reset.remove(key);
+    if self.txn_active && was_present {
+      self.record_undo(Undo::LocalReset(key.to_owned(), true));
+    }
   }
 
   /// Restores one undo entry into its layer.
@@ -508,6 +591,13 @@ impl<D: SqlDialect> SessionVarStore<D> {
           self.local.remove(&key);
         }
       },
+      Undo::LocalReset(key, was_present) => {
+        if was_present {
+          self.local_reset.insert(key);
+        } else {
+          self.local_reset.remove(&key);
+        }
+      }
     }
   }
 

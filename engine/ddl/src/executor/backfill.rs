@@ -43,11 +43,18 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     let store = TableStore::new(job.table.clone(), job.handle_col)?;
     let span = range_pair(&store.row_range());
-    let mut scanned = 0_usize;
     // Reuse one TableStore until the descriptor version changes. Rebuilding it
     // per page recompiles every index specification for no benefit, while the
-    // version check still picks up a concurrently added column.
-    let mut cached: Option<BackfillCache> = None;
+    // version check still picks up a concurrently added column. The initial
+    // store already carries the requested projection, so the first page does
+    // not rebuild it.
+    let projection = store
+      .full_projection()
+      .into_iter()
+      .filter(|column| *column != job.column.col_id)
+      .collect();
+    let mut cached: Option<BackfillCache> = Some((job.table.table_version, store, projection));
+    let mut scanned = 0_usize;
     for (task_begin, task_end) in self.backfill_task_li(&span) {
       let mut cursor = task_begin;
       let mut effective = batch;

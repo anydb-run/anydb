@@ -39,4 +39,7 @@ pub use ir::{
 };
 pub use ir_binder::IrBinder;
 pub use plan_cache::{PlanCache, PlanKey, PlanScope, SharedPlanCache, shared_plan_cache};
-pub use rls::{PolicySelection, policy_applies, select_policy};
+pub use rls::{
+  PolicyOp, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
+  policy_applies, select_check_policy, select_policy, select_using_policy,
+};

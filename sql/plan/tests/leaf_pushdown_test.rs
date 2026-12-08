@@ -7,7 +7,7 @@ use anydb_plan::{
   opt::{SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_ir::JoinKind;
+use anydb_sql_ir::{JoinKind, SetOpKind};
 
 fn expr(plan: &mut PlanIr, node: ExprNode, sql_type: SqlType) -> Result<ExprId, Error> {
   plan.push_expr(
@@ -149,6 +149,29 @@ fn each_leaf_resolves_its_own_context() -> Result<(), Error> {
       leaf.scan_plan_id
     );
   }
+  Ok(())
+}
+
+#[test]
+fn a_partitioned_union_splits_into_one_leaf_per_branch() -> Result<(), Error> {
+  let mut plan = PlanIr::new();
+  let left = index_leaf(&mut plan, 3, 11, None, 10)?;
+  let right = index_leaf(&mut plan, 3, 22, None, 20)?;
+  let root = plan.push_node(PlanNode::SetOp {
+    op: SetOpKind::Union,
+    all: true,
+    left,
+    right,
+  })?;
+  plan.root = root;
+
+  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split_per_leaf(root)?;
+  assert_eq!(leaf_li.len(), 2, "each UNION branch is its own DAG leaf");
+  assert_eq!(leaf_li[0].scan_plan_id, Some(left));
+  assert_eq!(leaf_li[1].scan_plan_id, Some(right));
+  assert_eq!(leaf_li[0].table_id, Some(TableId::new(3)));
+  assert_eq!(leaf_li[1].table_id, Some(TableId::new(3)));
   Ok(())
 }
 

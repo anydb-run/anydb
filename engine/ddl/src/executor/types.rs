@@ -155,6 +155,14 @@ pub struct DdlCall<'a> {
   pub abort: &'a AbortToken,
 }
 
+/// One online index request bound to its text-search host.
+pub struct IndexBuildReq<'a, G> {
+  /// Deadline and cancellation of the statement.
+  pub call: DdlCall<'a>,
+  /// Host that owns a GIN builder.
+  pub gin: &'a mut G,
+}
+
 /// Target and authorization of one flashback request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashbackTarget {
@@ -219,6 +227,7 @@ pub(crate) fn same_index_definition(left: &IndexMeta, right: &IndexMeta) -> bool
     && left.include_col_li == right.include_col_li
     && left.unique == right.unique
     && left.nulls_not_distinct == right.nulls_not_distinct
+    && left.kind == right.kind
     && left.expr_raw == right.expr_raw
     && left.pred_raw == right.pred_raw
 }

@@ -10,7 +10,7 @@
 use core::{cell::RefCell, mem};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, EngineKind, RoleId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::ir::PlanIr;
@@ -18,6 +18,11 @@ use crate::ir::PlanIr;
 /// Everything that makes a cached plan invalid when it changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanKey {
+  /// Engine that produced the plan.
+  ///
+  /// One shared cache can serve several dialects of the same core, so the
+  /// engine must be part of the key even when every other fact matches.
+  pub engine: EngineKind,
   /// Catalog epoch; a DDL or statistics change bumps it.
   pub epoch: u64,
   /// Owning tenant.
@@ -41,6 +46,8 @@ pub struct PlanKey {
 /// Session identity part of a [`PlanKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanScope {
+  /// Engine whose dialect bound the statement.
+  pub engine: EngineKind,
   /// Catalog epoch.
   pub epoch: u64,
   /// Owning tenant.
@@ -58,8 +65,13 @@ pub struct PlanScope {
 }
 
 impl PlanScope {
-  /// Builds a scope with an empty search path and the `UTC` time zone.
+  /// Builds a scope for `engine` with an empty search path and the `UTC` time
+  /// zone.
+  ///
+  /// The engine is explicit because one cache can serve several dialects; a
+  /// default would silently tag a non-PostgreSQL plan as `Pg`.
   pub fn new(
+    engine: EngineKind,
     epoch: u64,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -67,6 +79,7 @@ impl PlanScope {
     bypass_rls: bool,
   ) -> Self {
     Self {
+      engine,
       epoch,
       tenant_id,
       db_id,
@@ -75,6 +88,13 @@ impl PlanScope {
       schema_path: String::new(),
       time_zone: String::from("UTC"),
     }
+  }
+
+  /// Replaces the engine that owns the plan.
+  #[must_use]
+  pub const fn with_engine(mut self, engine: EngineKind) -> Self {
+    self.engine = engine;
+    self
   }
 
   /// Replaces the effective search path.
@@ -96,6 +116,7 @@ impl PlanKey {
   /// Builds a key from a normalized statement and its parameter types.
   pub fn new(scope: PlanScope, param_type_li: Vec<SqlType>, normalized_sql: &str) -> Self {
     Self {
+      engine: scope.engine,
       epoch: scope.epoch,
       tenant_id: scope.tenant_id,
       db_id: scope.db_id,

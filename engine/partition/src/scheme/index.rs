@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
@@ -12,19 +12,99 @@ use crate::{
   value::{PartValue, ValueKind, cmp_bound_li},
 };
 
+/// Canonical list tuple to partition position.
+pub(crate) type ListMap = HashMap<Box<[PartValue]>, usize>;
+
 /// Precomputed routing indexes of one level.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct SchemeIndex {
+///
+/// The variant matches the declared strategy, so a range level never allocates
+/// a list or hash map it can never consult.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SchemeIndex {
   /// Explicit range partitions sorted by lower bound.
-  pub range_order: Vec<usize>,
+  Range {
+    /// Positions sorted by their inclusive lower bound.
+    order: Vec<usize>,
+    /// Position of the default partition.
+    default_idx: Option<usize>,
+    /// Readable-or-pending partitions, excluding detached entries.
+    attached_order: Vec<usize>,
+  },
   /// Canonical list tuple to partition position.
-  pub list_map: HashMap<Box<[PartValue]>, usize>,
+  List {
+    /// Canonical tuple to partition position.
+    map: ListMap,
+    /// Position of the default partition.
+    default_idx: Option<usize>,
+    /// Readable-or-pending partitions, excluding detached entries.
+    attached_order: Vec<usize>,
+  },
   /// Hash remainder to partition position.
-  pub hash_slot: HashMap<u32, usize>,
-  /// Position of the default partition.
-  pub default_idx: Option<usize>,
+  Hash {
+    /// Sparse remainder map; a large modulus only allocates its live slots.
+    map: HashMap<u32, usize>,
+    /// Number of hash buckets declared by the level.
+    modulus: u32,
+    /// Readable-or-pending partitions, excluding detached entries.
+    attached_order: Vec<usize>,
+  },
+}
+
+impl SchemeIndex {
+  /// Positions of explicit range partitions in lower-bound order.
+  pub(crate) fn range_order(&self) -> &[usize] {
+    match self {
+      Self::Range { order, .. } => order,
+      Self::List { .. } | Self::Hash { .. } => &[],
+    }
+  }
+
+  /// Canonical list tuple map, present only for a list level.
+  pub(crate) fn list_map(&self) -> Option<&ListMap> {
+    match self {
+      Self::List { map, .. } => Some(map),
+      Self::Range { .. } | Self::Hash { .. } => None,
+    }
+  }
+
+  /// Partition position captured by one hash remainder.
+  pub(crate) fn hash_slot(&self, remainder: u32) -> Option<usize> {
+    match self {
+      Self::Hash { map, .. } => map.get(&remainder).copied(),
+      Self::Range { .. } | Self::List { .. } => None,
+    }
+  }
+
+  /// Position of the default partition, absent for a hash level.
+  pub(crate) fn default_idx(&self) -> Option<usize> {
+    match self {
+      Self::Range { default_idx, .. } | Self::List { default_idx, .. } => *default_idx,
+      Self::Hash { .. } => None,
+    }
+  }
+
   /// Readable-or-pending partitions, excluding detached entries.
-  pub attached_order: Vec<usize>,
+  pub(crate) fn attached_order(&self) -> &[usize] {
+    match self {
+      Self::Range { attached_order, .. }
+      | Self::List { attached_order, .. }
+      | Self::Hash { attached_order, .. } => attached_order,
+    }
+  }
+
+  /// Mutable attached list used while rebuilding the level.
+  fn attached_order_mut(&mut self) -> &mut Vec<usize> {
+    match self {
+      Self::Range { attached_order, .. }
+      | Self::List { attached_order, .. }
+      | Self::Hash { attached_order, .. } => attached_order,
+    }
+  }
+
+  /// Appends one just-indexed attached partition.
+  pub(crate) fn push_attached(&mut self, idx: usize) {
+    self.attached_order_mut().push(idx);
+  }
 }
 
 /// Inserts one range partition in lower-bound order and rejects overlap.
@@ -36,14 +116,19 @@ pub(crate) fn insert_range(
   let PartBound::Range { lower, upper } = &part_li[idx].bound else {
     return Err(Error::InvalidBound("range scheme requires range bounds"));
   };
-  let position = index.range_order.partition_point(|&other| {
+  let SchemeIndex::Range { order, .. } = index else {
+    return Err(Error::InvalidBound(
+      "range scheme requires a range routing index",
+    ));
+  };
+  let position = order.partition_point(|&other| {
     let PartBound::Range { lower: other, .. } = &part_li[other].bound else {
       return false;
     };
     cmp_bound_li(other, lower) != Ordering::Greater
   });
   if position > 0 {
-    let previous = index.range_order[position - 1];
+    let previous = order[position - 1];
     if let PartBound::Range {
       upper: prev_upper, ..
     } = &part_li[previous].bound
@@ -55,7 +140,7 @@ pub(crate) fn insert_range(
       });
     }
   }
-  if let Some(&next) = index.range_order.get(position)
+  if let Some(&next) = order.get(position)
     && let PartBound::Range {
       lower: next_lower, ..
     } = &part_li[next].bound
@@ -66,7 +151,7 @@ pub(crate) fn insert_range(
       incoming: part_li[idx].meta.name.clone(),
     });
   }
-  index.range_order.insert(position, idx);
+  order.insert(position, idx);
   Ok(())
 }
 
@@ -84,9 +169,14 @@ pub(crate) fn insert_list(
       "list partition requires at least one value",
     ));
   }
+  let SchemeIndex::List { map, .. } = index else {
+    return Err(Error::InvalidBound(
+      "list scheme requires a list routing index",
+    ));
+  };
   for tuple in value_li {
     let key: Box<[PartValue]> = tuple.clone().into_boxed_slice();
-    if let Some(previous) = index.list_map.insert(key, idx) {
+    if let Some(previous) = map.insert(key, idx) {
       return Err(Error::PartitionOverlap {
         existing: part_li[previous].meta.name.clone(),
         incoming: part_li[idx].meta.name.clone(),
@@ -122,7 +212,12 @@ pub(crate) fn insert_hash(
       remainder: *remainder,
     });
   }
-  if let Some(previous) = index.hash_slot.insert(*remainder, idx) {
+  let SchemeIndex::Hash { map, .. } = index else {
+    return Err(Error::InvalidBound(
+      "hash scheme requires a hash routing index",
+    ));
+  };
+  if let Some(previous) = map.insert(*remainder, idx) {
     return Err(Error::PartitionOverlap {
       existing: part_li[previous].meta.name.clone(),
       incoming: part_li[idx].meta.name.clone(),
@@ -137,7 +232,13 @@ pub(crate) fn set_default(
   part_li: &[Partition],
   idx: usize,
 ) -> Result<()> {
-  if let Some(previous) = index.default_idx.replace(idx) {
+  let slot = match index {
+    SchemeIndex::Range { default_idx, .. } | SchemeIndex::List { default_idx, .. } => default_idx,
+    SchemeIndex::Hash { .. } => {
+      return Err(Error::InvalidBound("hash scheme has no default partition"));
+    }
+  };
+  if let Some(previous) = slot.replace(idx) {
     return Err(Error::DuplicateDefault(part_li[previous].meta.name.clone()));
   }
   Ok(())
@@ -149,12 +250,28 @@ pub(crate) fn rebuild(
   strategy: PartitionStrategy,
   kind_li: &mut [Option<ValueKind>],
 ) -> Result<SchemeIndex> {
-  let mut index = SchemeIndex::default();
+  let mut index = match strategy {
+    PartitionStrategy::Range => SchemeIndex::Range {
+      order: Vec::new(),
+      default_idx: None,
+      attached_order: Vec::with_capacity(part_li.len()),
+    },
+    PartitionStrategy::List => SchemeIndex::List {
+      map: HashMap::with_capacity(part_li.len()),
+      default_idx: None,
+      attached_order: Vec::with_capacity(part_li.len()),
+    },
+    PartitionStrategy::Hash { modulus } => SchemeIndex::Hash {
+      map: HashMap::with_capacity(part_li.len()),
+      modulus,
+      attached_order: Vec::with_capacity(part_li.len()),
+    },
+  };
   for (idx, part) in part_li.iter().enumerate() {
     if matches!(part.meta.state, PartitionState::Detached) {
       continue;
     }
-    index.attached_order.push(idx);
+    index.attached_order_mut().push(idx);
     match strategy {
       PartitionStrategy::Range => match &part.bound {
         PartBound::Range { lower, upper } => {

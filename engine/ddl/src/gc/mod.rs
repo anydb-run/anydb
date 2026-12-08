@@ -19,7 +19,8 @@ use anydb_catalog::{
   gc_task_key, gc_task_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
-  GcBound, GcCoordinator, GcDestroyTask, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq,
+  GcBound, GcCoordinator, GcDestroyTask, GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode,
+  ScanReq,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range};
@@ -100,6 +101,13 @@ const GC_TASK_PAGE: u32 = 256;
 /// must cover exactly one container version interval, because that is the only
 /// shape the storage layer accepts for `unsafe_destroy_range`.
 fn validate_task(task: &GcTask) -> Result<()> {
+  // A zero tenant owns no Valkey keyspace, so such a task would hand the
+  // storage layer a reserved prefix it always rejects.
+  if matches!(task.prefix, GcPrefix::Valkey { .. }) && task.tenant_id == 0 {
+    return Err(Error::UnsafeRange(
+      "valkey GC task uses the reserved tenant",
+    ));
+  }
   let (prefix_start, prefix_end) = task.prefix.bounds(task.tenant_id);
   if prefix_start >= prefix_end {
     return Err(Error::UnsafeRange("empty GC safe prefix"));
@@ -367,13 +375,14 @@ impl GcQueue {
       };
       let full_page = pair_li.len() == GC_TASK_PAGE as usize;
       let mut delete_key_li = Vec::new();
-      for (_, raw) in pair_li {
+      for (key, raw) in pair_li {
         let mut task = match GcTask::decode(&raw) {
           Ok(task) => task,
           Err(err) => {
             // A poison task must not stop every later range from being
-            // retired; it stays until an operator removes it.
-            warn!("skipping malformed SYS_GC_TASK row: {err}");
+            // retired; quarantine it so the live queue keeps making progress.
+            warn!("quarantining malformed SYS_GC_TASK row: {err}");
+            delete_key_li.push(key);
             continue;
           }
         };
@@ -381,7 +390,8 @@ impl GcQueue {
         // bypasses `repair_at`, and a poison row must not stop later valid
         // tasks from being retired.
         if let Err(err) = validate_task(&task) {
-          warn!("skipping invalid SYS_GC_TASK row: {err}");
+          warn!("quarantining invalid SYS_GC_TASK row: {err}");
+          delete_key_li.push(key);
           continue;
         }
         if !task.is_finalised() {
@@ -397,7 +407,7 @@ impl GcQueue {
         if !safe_point.allows_destroy(task.drop_ts) {
           continue;
         }
-        coordinator
+        match coordinator
           .drain_destroy(
             backend,
             GcDestroyTask {
@@ -408,11 +418,26 @@ impl GcQueue {
             budget,
             Some(abort),
           )
-          .await?;
-        done += task.range_li.len();
-        delete_key_li.push(gc_task_key(task.tenant_id, task.task_id));
+          .await
+        {
+          Ok(_) => {
+            done += task.range_li.len();
+            delete_key_li.push(gc_task_key(task.tenant_id, task.task_id));
+          }
+          Err(err) if permanent_destroy_rejection(&err) => {
+            // The safety guard will reject this range forever, so retire the
+            // dead letter instead of pinning every later tenant task behind
+            // it.
+            warn!(
+              "quarantining GC task {} after a permanent rejection: {err}",
+              task.task_id
+            );
+            delete_key_li.push(gc_task_key(task.tenant_id, task.task_id));
+          }
+          Err(err) => return Err(Error::Kv(err)),
+        }
       }
-      Self::delete_finalised(backend, delete_key_li, budget).await?;
+      Self::delete_task_li(backend, delete_key_li, budget).await?;
       if !full_page {
         break;
       }
@@ -424,13 +449,13 @@ impl GcQueue {
     Ok(done)
   }
 
-  /// Deletes every task of one page in a single transaction.
+  /// Deletes every retired or quarantined task of one page atomically.
   ///
   /// A CAS loss means another node retired part of the page already, so the
   /// fallback deletes each surviving key individually and ignores rows that
   /// disappeared in the meantime. The ranges were destroyed before this call,
   /// which keeps both paths idempotent.
-  async fn delete_finalised<B: KvClient>(
+  async fn delete_task_li<B: KvClient>(
     backend: &B,
     key_li: Vec<Vec<u8>>,
     budget: TimeoutBudget,
@@ -682,6 +707,17 @@ pub(crate) fn range_pair(range: &KeyRange) -> GcRange {
     KeyBound::Unbounded => Vec::new(),
   };
   (begin, end)
+}
+
+/// Whether a range destruction failure is permanent.
+///
+/// A safety guard rejection names a malformed or forbidden range, so retrying
+/// the same task can never succeed and the dead letter must be retired.
+fn permanent_destroy_rejection(err: &KvError) -> bool {
+  matches!(
+    err,
+    KvError::UnsafeDestroyRejected(_) | KvError::InvalidKeyspace(_)
+  )
 }
 
 /// Smallest byte string strictly above `key`, used to make a bound exclusive.

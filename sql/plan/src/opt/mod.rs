@@ -3,6 +3,7 @@
 
 pub mod analyze;
 pub mod elide;
+pub mod index;
 pub mod join;
 pub mod keyrange;
 pub mod pipeline;
@@ -13,6 +14,10 @@ pub mod stat;
 
 pub use analyze::{AnalyzeKind, AnalyzePlan, REQ_TYPE_ANALYZE, REQ_TYPE_DAG};
 pub use elide::elide_conjunct;
+pub use index::{
+  IndexChoice, IndexPredicate, IndexProbe, PredClass, is_plain_btree, pk_point_col_li,
+  primary_key_col_li, score_index_li, select_index,
+};
 pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};
 pub use keyrange::{
   PruneResult, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SCOPE_UPPER_TAG, clamp_range, index_scope_col_len,

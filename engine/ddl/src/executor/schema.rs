@@ -227,11 +227,13 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Oldest applied schema version among live nodes, for diagnostics.
   async fn oldest_applied_ver(&self, budget: TimeoutBudget) -> Result<u64> {
     let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
     Ok(
       self
         .node_lease_li(ts, budget)
         .await?
         .into_iter()
+        .filter(|lease| lease.is_live(now_ms))
         .map(|lease| lease.applied_schema_ver)
         .min()
         .unwrap_or(0),

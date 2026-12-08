@@ -93,7 +93,7 @@ fn collect_prunable_tree(plan: &PlanIr, root: PlanId, node_cnt: usize) -> Option
     match plan.node(id)? {
       PlanNode::SingleRow => {}
       PlanNode::Scan(_) => {
-        if plan.rls_scan_li.contains(&id) {
+        if plan.is_rls_scan(id) {
           return None;
         }
       }

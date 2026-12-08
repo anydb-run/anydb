@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 
 use anydb_base::{ColId, TimeoutBudget};
 use hipstr::{HipStr, LocalHipStr};
+use log::warn;
 
 use crate::error::{Error, Result};
 
@@ -245,11 +246,41 @@ pub trait MatViewHost: DestroyHost {
 
   /// Applies one diff chunk inside one transaction, checking and optionally
   /// advancing the view's refresh epoch.
+  ///
+  /// The host must first verify that this refresh still owns the fence claimed
+  /// by [`Self::begin_refresh`] and that `req.expected_refresh_epoch` is the
+  /// visible epoch; otherwise it returns [`Error::RefreshEpochChanged`].
   fn apply_diff(
     &mut self,
     req: DiffReq,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<DiffOutcome>>;
+
+  /// Atomically claims the exclusive per-view refresh fence.
+  ///
+  /// A second concurrent refresh of the same `expected_refresh_epoch` must
+  /// fail with [`Error::RefreshEpochChanged`] instead of interleaving chunks
+  /// into the visible table.
+  fn begin_refresh(
+    &mut self,
+    view_id: u64,
+    expected_refresh_epoch: u64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
+
+  /// Releases a failed refresh fence.
+  ///
+  /// When `published_chunk` is set at least one chunk already changed the
+  /// visible table, so the host must mark the view as needing a full reload
+  /// before clearing the fence. A fence that already moved to another refresh
+  /// is left untouched.
+  fn abort_refresh(
+    &mut self,
+    view_id: u64,
+    expected_refresh_epoch: u64,
+    published_chunk: bool,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 }
 
 /// Result of a full refresh.
@@ -342,13 +373,26 @@ pub async fn refresh_concurrently<H: MatViewHost>(
     expected_refresh_epoch: view.refresh_epoch,
     snapshot_phys_table_id,
   };
-  let read_ts = host.read_ts(budget).await?;
-  let mut old = SnapshotScan::new(ctx.expected_phys_table_id, spec.clone(), read_ts);
-  let mut new = SnapshotScan::new(snapshot_phys_table_id, spec, read_ts);
-  let mut chunk = DiffChunk::default();
+  // Claim the fence before allocating a TSO, so a rejected refresh costs no
+  // extra round trip.
+  if let Err(err) = host
+    .begin_refresh(view.view_id, ctx.expected_refresh_epoch, budget)
+    .await
+  {
+    // No scan ever read the staging table, so it is safe to collect now.
+    if let Err(destroy) = host.enqueue_destroy(snapshot_phys_table_id, budget).await {
+      warn!("failed concurrent refresh could not release its snapshot: {destroy}");
+    }
+    return Err(err);
+  }
   let mut outcome = ConcurrentRefreshOutcome::default();
   let mut final_epoch = ctx.expected_refresh_epoch;
+  let mut committed_chunk_n = 0_usize;
   let result: Result<()> = async {
+    let read_ts = host.read_ts(budget).await?;
+    let mut old = SnapshotScan::new(ctx.expected_phys_table_id, spec.clone(), read_ts);
+    let mut new = SnapshotScan::new(snapshot_phys_table_id, spec, read_ts);
+    let mut chunk = DiffChunk::default();
     loop {
       old.fill(host, budget).await?;
       new.fill(host, budget).await?;
@@ -386,19 +430,41 @@ pub async fn refresh_concurrently<H: MatViewHost>(
       if chunk.len() >= MATVIEW_COMMIT_BATCH {
         let applied = flush_chunk(host, &ctx, &mut chunk, false, budget).await?;
         final_epoch = applied.refresh_epoch;
+        committed_chunk_n = committed_chunk_n.saturating_add(1);
       }
     }
     let applied = flush_chunk(host, &ctx, &mut chunk, true, budget).await?;
     final_epoch = applied.refresh_epoch;
+    committed_chunk_n = committed_chunk_n.saturating_add(1);
     Ok(())
   }
   .await;
-  if result.is_err() {
-    let _ = host.enqueue_destroy(snapshot_phys_table_id, budget).await;
-    result?;
+  match result {
+    Ok(()) => {
+      view.refresh_epoch = final_epoch;
+      Ok(outcome)
+    }
+    Err(err) => {
+      // The snapshot was never published, and a partially applied diff leaves
+      // the visible table inconsistent with its epoch. Release both, telling
+      // the host to force a full reload when any chunk already landed.
+      if let Err(destroy) = host.enqueue_destroy(snapshot_phys_table_id, budget).await {
+        warn!("failed concurrent refresh could not release its snapshot: {destroy}");
+      }
+      if let Err(abort) = host
+        .abort_refresh(
+          view.view_id,
+          ctx.expected_refresh_epoch,
+          committed_chunk_n > 0,
+          budget,
+        )
+        .await
+      {
+        warn!("failed concurrent refresh could not release its fence: {abort}");
+      }
+      Err(err)
+    }
   }
-  view.refresh_epoch = final_epoch;
-  Ok(outcome)
 }
 
 /// Immutable identity of one streaming refresh.

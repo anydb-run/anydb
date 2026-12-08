@@ -20,22 +20,52 @@ fn depth_budget_brackets_a_nested_production() {
 }
 
 #[test]
-fn node_budget_charges_one_statement_and_accepts_a_reset() {
+fn node_budget_is_charged_per_expression_without_resetting_the_statement() {
   let mut guard = ParseGuard::new(0, 2);
   assert_eq!(guard.remaining_node_cnt(), 2);
   guard.tick(11).expect("first node");
   guard.tick(12).expect("second node");
+  let exhausted = Err(Error::Syntax {
+    offset: 13,
+    message: "expression exceeds the parser node limit".into(),
+  });
+  assert_eq!(guard.tick(13), exhausted);
+  assert_eq!(guard.node_cnt(), 2);
+  assert_eq!(guard.statement_node_cnt(), 2);
+
+  // The local cursor reset lets the next expression start at zero, but the
+  // statement quota is already spent, so it still cannot be bypassed.
+  guard.reset_node_budget();
+  assert_eq!(guard.node_cnt(), 0);
+  assert_eq!(guard.remaining_node_cnt(), 2);
+  assert_eq!(guard.remaining_statement_node_cnt(), 0);
   assert_eq!(
-    guard.tick(13),
+    guard.tick(14),
     Err(Error::Syntax {
-      offset: 13,
+      offset: 14,
       message: "expression exceeds the parser node limit".into(),
     })
   );
-  assert_eq!(guard.node_cnt(), 2);
+  assert_eq!(guard.statement_node_cnt(), 2);
+}
+
+#[test]
+fn a_fresh_statement_spends_one_quota_across_expressions() {
+  let mut guard = ParseGuard::new(0, 4);
+  guard.tick(1).expect("first expression node");
+  guard.tick(2).expect("first expression node");
   guard.reset_node_budget();
-  assert_eq!(guard.remaining_node_cnt(), 2);
-  guard.tick(0).expect("budget reset");
+  guard.tick(3).expect("second expression node");
+  guard.tick(4).expect("second expression node");
+  assert_eq!(guard.remaining_statement_node_cnt(), 0);
+  guard.reset_node_budget();
+  assert_eq!(
+    guard.tick(5),
+    Err(Error::Syntax {
+      offset: 5,
+      message: "expression exceeds the parser node limit".into(),
+    })
+  );
 }
 
 #[test]

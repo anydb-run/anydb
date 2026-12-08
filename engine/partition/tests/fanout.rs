@@ -2,7 +2,7 @@
 
 mod support;
 
-use core::future::Future;
+use core::{future::Future, ops::ControlFlow};
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, KeyRange, TimeoutBudget};
@@ -87,29 +87,28 @@ fn descending_page_cursor_walks_below_the_last_key() -> TestResult {
     col_id: ColId::new(1),
     order: ScanOrder::Desc,
   });
-  let outcome = block_on(plan.execute(&host, &budget, &template))?;
+  let mut key_li: Vec<Vec<u8>> = Vec::new();
+  let outcome = block_on(plan.execute_stream(&host, &budget, &template, |page| {
+    key_li.extend(page.row_li.iter().map(|row| row.key.clone()));
+    ControlFlow::Continue(())
+  }))?;
   assert_eq!(outcome.row_cnt, 10);
-  assert_eq!(outcome.part_li.len(), 2);
-  let key_li: Vec<Vec<u8>> = outcome
-    .part_li
-    .iter()
-    .flat_map(|part| part.row_li.iter().map(|row| row.key.clone()))
-    .collect();
+  assert!(!outcome.stopped_early);
   assert_eq!(
     key_li,
     vec![
       vec![4],
       vec![3],
-      vec![2],
-      vec![1],
-      vec![0],
       vec![14],
       vec![13],
+      vec![2],
+      vec![1],
       vec![12],
       vec![11],
+      vec![0],
       vec![10]
     ],
-    "descending pages continue below the last key without duplicates"
+    "streaming descending pages continue below the last key without duplicates"
   );
   Ok(())
 }
@@ -170,6 +169,46 @@ fn append_stream_refills_the_window_without_a_chunk_barrier() -> TestResult {
     vec![101, 103],
     "a finished partition frees its window slot while a slow one keeps paging"
   );
+  Ok(())
+}
+
+#[test]
+fn stream_break_skips_every_later_partition() -> TestResult {
+  let scheme = range_scheme(vec![
+    range_part("p1", 11, 101, 0, 10),
+    range_part("p2", 12, 102, 10, 20),
+    range_part("p3", 13, 103, 20, 30),
+  ])?;
+  let dir = PartitionDirectory::new(scheme);
+  let mut host = MemHost::new();
+  for (phys, key) in [(101, 0_u8), (102, 10), (103, 20)] {
+    set_row_li(
+      &mut host,
+      phys,
+      vec![ScanRow {
+        key: vec![key],
+        value: vec![key],
+      }],
+    );
+  }
+  let plan = AppendPlan::new(dir.prune(&[PartPred::All])?);
+  let budget = FanoutBudget::new(WindowCfg {
+    init_cwnd: 2,
+    max_cwnd: 2,
+    min_cwnd: 1,
+    ..WindowCfg::new()
+  });
+  let template = ScanReq::full(0, TimeoutBudget::empty());
+  let mut seen = Vec::new();
+  let outcome = block_on(plan.execute_stream(&host, &budget, &template, |page| {
+    seen.push(page.phys_table_id);
+    ControlFlow::Break(())
+  }))?;
+  assert!(outcome.stopped_early);
+  assert_eq!(seen, vec![101]);
+  let log = host.scan_log.borrow();
+  assert_eq!(log.len(), 1, "no window runs after the sink breaks");
+  assert_eq!(log[0], vec![101, 102]);
   Ok(())
 }
 

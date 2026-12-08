@@ -39,6 +39,7 @@ pub fn row_image(key: &[u8], value: &[u8], index_li: &[IndexTriple<'_>]) -> RowI
         index_id: *index_id,
         key: key.to_vec(),
         value: value.to_vec(),
+        has_null: false,
       })
       .collect(),
   }

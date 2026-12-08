@@ -5,7 +5,7 @@ use anydb_plan::{
   NoStatsCatalog, StatsCatalog,
   opt::{
     ColumnStat, DEFAULT_NDV, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinEdge, JoinKindPlan,
-    JoinPlan, JoinRel, OptimizerPipeline, TableStat,
+    JoinPlan, JoinRel, OptimizerPipeline, RelStat, TableStat, reorder,
   },
 };
 use anydb_sql_dialect::PgDialect;
@@ -131,10 +131,72 @@ fn three_way_reordering_follows_the_smaller_intermediate() {
   assert!(plain.left.as_deref().expect("left").rel.is_none());
   assert_eq!(leaf_rel(plain.right.as_deref().expect("right")), Some(2));
 
-  // With `SYS_STATS`, `(1, 2)` becomes the cheaper intermediate: relation 0 is
-  // the outer leaf and the root keeps the `(1, 2)` join on its right.
-  assert_eq!(leaf_rel(plan.left.as_deref().expect("left")), Some(0));
-  assert!(plan.right.as_deref().expect("right").rel.is_none());
+  // With `SYS_STATS`, `(1, 2)` becomes the cheaper intermediate. The smaller
+  // `(1, 2)` side is the build input, so it stays on the left and relation 0 is
+  // the probe leaf on the right.
+  assert!(plan.left.as_deref().expect("left").rel.is_none());
+  assert_eq!(leaf_rel(plan.right.as_deref().expect("right")), Some(0));
+  assert_eq!(
+    plan.runtime_filter.expect("root hint").build_row_cnt,
+    10,
+    "the runtime filter must use the build side cardinality"
+  );
+}
+
+/// Collects the hash-join node that emitted a runtime filter.
+fn hint_node(plan: &JoinPlan) -> Option<&JoinPlan> {
+  if plan.runtime_filter.is_some() {
+    return Some(plan);
+  }
+  plan
+    .left
+    .as_deref()
+    .and_then(hint_node)
+    .or_else(|| plan.right.as_deref().and_then(hint_node))
+}
+
+#[test]
+fn the_dynamic_tree_puts_the_smaller_build_side_on_the_left() {
+  let rel_li = [
+    RelStat::new(1_000.0, 100, false),
+    RelStat::new(10.0, 10, false),
+  ];
+  let edge_li = [
+    // A leading non-equi edge must not force the key type back to `Int8`.
+    JoinEdge::new_typed(0, 1, 0.5, false, SqlType::Text),
+    JoinEdge::new_typed(0, 1, 0.001, true, SqlType::Int4),
+  ];
+  let plan = reorder(&rel_li, &edge_li).expect("join plan");
+  let hint = plan.runtime_filter.expect("hash-join hint");
+  assert_eq!(hint.sql_type, SqlType::Int4);
+  assert_eq!(hint.build_row_cnt, 10);
+  // The build side is the 10-row relation and occupies `left`.
+  assert_eq!(plan.left.as_deref().and_then(|left| left.rel), Some(1));
+  assert_eq!(plan.right.as_deref().and_then(|right| right.rel), Some(0));
+}
+
+#[test]
+fn greedy_flips_the_build_side_and_counts_the_smaller_relation() {
+  let stat_li: Vec<RelStat> = (0..9)
+    .map(|index| {
+      if index == 0 {
+        RelStat::new(10.0, 10, false)
+      } else {
+        RelStat::new(1_000.0, 100, false)
+      }
+    })
+    .collect();
+  let edge_li = [
+    JoinEdge::new_typed(0, 1, 0.5, false, SqlType::Text),
+    JoinEdge::new_typed(0, 1, 0.001, true, SqlType::Int4),
+  ];
+  let plan = reorder(&stat_li, &edge_li).expect("greedy plan");
+  let node = hint_node(&plan).expect("hash-join node");
+  let hint = node.runtime_filter.as_ref().expect("hint");
+  assert_eq!(hint.sql_type, SqlType::Int4);
+  assert_eq!(hint.build_row_cnt, 10);
+  assert_eq!(node.left.as_deref().and_then(|left| left.rel), Some(0));
+  assert_eq!(node.right.as_deref().and_then(|right| right.rel), Some(1));
 }
 
 #[test]

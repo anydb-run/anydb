@@ -7,13 +7,19 @@
 
 use core::marker::PhantomData;
 
-use anydb_base::TableId;
+use anydb_base::{ColId, ScopeId, TableId};
+use anydb_catalog::TableMeta;
+use anydb_expr::ExprId;
 use anydb_sql_dialect::SqlDialect;
 
 use crate::{
+  Result,
   catalog::StatsCatalogSpi,
+  ir::PlanRef,
   opt::{
+    index::{IndexChoice, IndexPredicate, IndexProbe, pk_point_col_li, select_index},
     join::{JoinEdge, JoinPlan, RelStat, reorder},
+    keyrange::{PruneResult, prune_scan},
     stat::TableStat,
   },
 };
@@ -103,7 +109,27 @@ impl<'a, S: StatsCatalogSpi, D: SqlDialect> OptimizerPipeline<'a, S, D> {
   /// join, the build-side [`crate::opt::RuntimeFilterHint`].
   pub fn plan_join(&self, rel_li: &[JoinRel], edge_li: &[JoinEdge]) -> Option<JoinPlan> {
     let stat_li: Vec<RelStat> = rel_li.iter().map(|rel| self.rel_stat(*rel)).collect();
-    reorder(&stat_li, edge_li)
+    // `SYS_STATS` knows both join-key histograms, so an equi-edge selectivity
+    // derived from the distinct counts replaces the caller's hard-coded value.
+    // A table without an `ANALYZE` row keeps the caller's estimate.
+    let edge_li: Vec<JoinEdge> = edge_li
+      .iter()
+      .map(|edge| {
+        let mut edge = *edge;
+        if edge.equi
+          && let (Some(left_rel), Some(right_rel)) = (rel_li.get(edge.left), rel_li.get(edge.right))
+          && let (Some(left_stat), Some(right_stat)) = (
+            self.table_stat(left_rel.table_id),
+            self.table_stat(right_rel.table_id),
+          )
+        {
+          edge.selectivity =
+            left_stat.join_selectivity(left_rel.key_col, right_rel.key_col, right_stat);
+        }
+        edge
+      })
+      .collect();
+    reorder(&stat_li, &edge_li)
   }
 
   /// Point equality selectivity of one column.
@@ -125,5 +151,37 @@ impl<'a, S: StatsCatalogSpi, D: SqlDialect> OptimizerPipeline<'a, S, D> {
       .table_stat(table_id)
       .map_or(DEFAULT_ROW_CNT, |stat| stat.row_cnt as f64)
       * selectivity
+  }
+
+  /// Extracts the SARGable key ranges of one scan filter.
+  ///
+  /// The caller passes the slot of the primary-key column inside the scan row.
+  /// Ranges are sorted, merged and clamped to the Mode A scope. This is the
+  /// static entry point the embedding executor bridge uses in place of its own
+  /// range matcher.
+  pub fn scan_range(
+    plan: &PlanRef<'_>,
+    filter: Option<ExprId>,
+    key_slot: u32,
+    scope_id: Option<ScopeId>,
+  ) -> Result<PruneResult> {
+    prune_scan(plan, filter, key_slot, scope_id)
+  }
+
+  /// Recognizes a composite primary-key point lookup.
+  ///
+  /// Returns the primary-key columns when every one of them is pinned by an
+  /// equality predicate, which lets the executor issue point gets instead of a
+  /// range scan.
+  pub fn pk_point_col_li<'m>(
+    meta: &'m TableMeta,
+    pred_li: &[IndexPredicate],
+  ) -> Option<&'m [ColId]> {
+    pk_point_col_li(meta, pred_li)
+  }
+
+  /// Chooses the cheapest usable secondary index for one scan.
+  pub fn select_index<'m>(meta: &'m TableMeta, probe: &IndexProbe<'_>) -> Option<IndexChoice<'m>> {
+    select_index(meta, probe)
   }
 }

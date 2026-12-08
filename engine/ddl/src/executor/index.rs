@@ -3,8 +3,10 @@
 use std::time::Instant;
 
 use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, TimeoutKind, tso_physical_ms};
-use anydb_catalog::{IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key};
-use anydb_index::{Handle, IndexSpec, Maintainer, Row};
+use anydb_catalog::{
+  IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key,
+};
+use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{TableStore, index_scope_range};
@@ -13,17 +15,19 @@ use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, decode_projected, is_retryable_write,
-  read_required, read_table_at, same_index_definition, set_index_state, successor,
+  CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, GinBackfillHost, IndexBuildReq,
+  NoGinHost, decode_projected,
+  family::FamilyBuild,
+  index_build::{
+    BackfillCtx, BackfillRun, IndexBuild, RowPair, backfill_projection, validate_build,
+  },
+  is_retryable_write, read_required, read_table_at, set_index_state, successor,
 };
 use crate::{
   error::{Error, Result},
   gc::{GcTask, range_pair},
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint, ShardLease, commit_mutation_li_at},
 };
-
-/// One scanned row key/value pair.
-type RowPair = (Vec<u8>, Vec<u8>);
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Builds one secondary index online through the forward-only phases.
@@ -34,11 +38,44 @@ impl<B: KvClient> DdlExecutor<B> {
     handle_col: ColId,
     batch: u32,
     call: DdlCall<'_>,
-  ) -> Result<CreateIndexReport> {
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
+    self
+      .create_index_with_gin(
+        meta,
+        index,
+        handle_col,
+        batch,
+        IndexBuildReq {
+          call,
+          gin: &mut NoGinHost,
+        },
+      )
+      .await
+  }
+
+  /// Builds one secondary index with a host-owned GIN builder.
+  pub async fn create_index_with_gin<G: GinBackfillHost>(
+    &self,
+    meta: &TableMeta,
+    index: IndexMeta,
+    handle_col: ColId,
+    batch: u32,
+    req: IndexBuildReq<'_, G>,
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
+    let IndexBuildReq { call, gin } = req;
     let DdlCall { budget, abort } = call;
     super::validate_table(meta)?;
     super::validate_column_li(meta)?;
     validate_build(meta, &index, handle_col, batch)?;
+    if matches!(index.kind, IndexKind::Gin { .. }) {
+      gin.validate()?;
+    }
     let shard = self.queue.shard_of(meta.tenant_id.get());
     let lease = self
       .queue
@@ -77,6 +114,7 @@ impl<B: KvClient> DdlExecutor<B> {
         &mut job,
         &lease,
         call,
+        gin,
       )
       .await
     {
@@ -111,7 +149,37 @@ impl<B: KvClient> DdlExecutor<B> {
     handle_col: ColId,
     batch: u32,
     call: DdlCall<'_>,
-  ) -> Result<CreateIndexReport> {
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
+    self
+      .resume_index_with_gin(
+        meta,
+        job,
+        handle_col,
+        batch,
+        IndexBuildReq {
+          call,
+          gin: &mut NoGinHost,
+        },
+      )
+      .await
+  }
+
+  /// Resumes one claimed `CREATE INDEX` job with a host-owned GIN builder.
+  pub async fn resume_index_with_gin<G: GinBackfillHost>(
+    &self,
+    meta: &TableMeta,
+    job: &mut DdlJob,
+    handle_col: ColId,
+    batch: u32,
+    req: IndexBuildReq<'_, G>,
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
+    let IndexBuildReq { call, gin } = req;
     let DdlCall { budget, abort } = call;
     if job.kind != DdlKind::CreateIndex {
       return Err(Error::InvalidJob("job is not a CREATE INDEX"));
@@ -143,6 +211,7 @@ impl<B: KvClient> DdlExecutor<B> {
         job,
         &lease,
         call,
+        gin,
       )
       .await
     {
@@ -269,13 +338,17 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs the phase transitions of one job after its row is durable.
-  async fn run_index_job(
+  async fn run_index_job<G: GinBackfillHost>(
     &self,
     build: IndexBuild<'_>,
     job: &mut DdlJob,
     lease: &ShardLease<'_, B>,
     call: DdlCall<'_>,
-  ) -> Result<CreateIndexReport> {
+    gin: &mut G,
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
     let IndexBuild {
       meta,
       index,
@@ -327,22 +400,55 @@ impl<B: KvClient> DdlExecutor<B> {
       .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?
       .clone();
     let store = TableStore::new(next.clone(), handle_col)?;
-    let prefix = store.row_prefix();
-    let projection = backfill_projection(&next, &reorg_index, &store)?;
-    let spec = store.prepare_backfill(&reorg_index)?;
-    let ctx = BackfillCtx {
-      store: &store,
-      index: &reorg_index,
-      spec: &spec,
-      prefix: &prefix,
-      projection: &projection,
-    };
     let run = BackfillRun {
       batch,
       budget,
       abort,
     };
-    let backfilled_n = self.backfill_index(ctx, job, lease, run).await?;
+    let backfilled_n = match &reorg_index.kind {
+      IndexKind::BTree => {
+        let prefix = store.row_prefix();
+        let projection = backfill_projection(&next, &reorg_index, &store)?;
+        let spec = store.prepare_backfill(&reorg_index)?;
+        let ctx = BackfillCtx {
+          store: &store,
+          index: &reorg_index,
+          spec: &spec,
+          prefix: &prefix,
+          projection: &projection,
+        };
+        self.backfill_index(ctx, job, lease, run).await?
+      }
+      IndexKind::Hnsw { .. } => {
+        self
+          .backfill_hnsw(
+            FamilyBuild {
+              meta: &next,
+              index: &reorg_index,
+              store: &store,
+            },
+            job,
+            lease,
+            run,
+          )
+          .await?
+      }
+      IndexKind::Gin { .. } => {
+        self
+          .backfill_gin(
+            FamilyBuild {
+              meta: &next,
+              index: &reorg_index,
+              store: &store,
+            },
+            job,
+            lease,
+            run,
+            gin,
+          )
+          .await?
+      }
+    };
 
     set_index_state(&mut next, index_id, IndexState::Public)?;
     let commit_ts = self.write_table_cas(&mut next, budget, abort).await?;
@@ -674,78 +780,4 @@ impl<B: KvClient> DdlExecutor<B> {
     self.wait_schema_convergence(ver, budget, abort).await?;
     Ok((commit_ts, current, Some(task_id)))
   }
-}
-
-/// Inputs of one online index build.
-struct IndexBuild<'a> {
-  meta: &'a TableMeta,
-  index: &'a IndexMeta,
-  handle_col: ColId,
-  batch: u32,
-}
-
-/// Borrowed inputs of one backfill batch.
-struct BackfillCtx<'a> {
-  store: &'a TableStore,
-  index: &'a IndexMeta,
-  spec: &'a IndexSpec,
-  prefix: &'a [u8],
-  projection: &'a [ColId],
-}
-
-/// One bounded index backfill run: page size, deadline and cancellation.
-struct BackfillRun<'a> {
-  batch: u32,
-  budget: TimeoutBudget,
-  abort: &'a AbortToken,
-}
-
-/// Validates one requested index build against its descriptor.
-fn validate_build(
-  meta: &TableMeta,
-  index: &IndexMeta,
-  handle_col: ColId,
-  batch: u32,
-) -> Result<()> {
-  if batch == 0 {
-    return Err(Error::InvalidTable("backfill batch must be non-zero"));
-  }
-  if let Some(existing) = meta.index(index.index_id) {
-    if existing.state.is_public() {
-      return Err(Error::InvalidTable("index already exists"));
-    }
-    if !same_index_definition(existing, index) {
-      return Err(Error::InvalidTable(
-        "index definition differs from the in-progress build",
-      ));
-    }
-  }
-  if meta.column(handle_col).is_none() {
-    return Err(Error::InvalidTable(
-      "handle column is not part of the table",
-    ));
-  }
-  Ok(())
-}
-
-/// Projection a backfill actually needs.
-fn backfill_projection(
-  meta: &TableMeta,
-  index: &IndexMeta,
-  store: &TableStore,
-) -> Result<Vec<ColId>> {
-  if index.expr_raw.is_some() || index.pred_raw.is_some() {
-    return Ok(store.full_projection());
-  }
-  let mut out = Vec::with_capacity(index.key_col_li.len() + index.include_col_li.len());
-  for column in index.key_col_li.iter().chain(index.include_col_li.iter()) {
-    if meta.column(*column).is_none() {
-      return Err(Error::InvalidTable("index column is not part of the table"));
-    }
-    if !out.contains(column) {
-      out.push(*column);
-    }
-  }
-  out.sort_unstable_by_key(|column| column.get());
-  Ok(out)
 }

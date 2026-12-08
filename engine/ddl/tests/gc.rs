@@ -320,6 +320,72 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
 }
 
 #[test]
+fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let kv = backend(&cluster)?;
+    let queue = GcQueue::new();
+    let task = GcTask::valkey(1, 0, 1_000, 2, 3, vec![valkey_version_range(0, 2, 3)]);
+    let err = queue
+      .persist(&kv, &task, TimeoutBudget::empty())
+      .await
+      .expect_err("the reserved tenant must be rejected before it is durable");
+    assert!(matches!(err, DdlError::UnsafeRange(_)));
+    assert!(
+      queue
+        .pending_li(&kv, TimeoutBudget::empty())
+        .await?
+        .is_empty()
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn poison_task_is_quarantined_without_blocking_later_tasks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut queue = GcQueue::new();
+    let poison_key = gc_task_key(1, 1);
+    commit_mutation_li(
+      &kv,
+      vec![MutationEntry::put(&poison_key, b"not-a-gc-task")],
+      &poison_key,
+      budget,
+      "internal_ddl",
+    )
+    .await?;
+    let (start, end) = table_range(1024);
+    let mut task = GcTask::new(2, 1, 1_000, 1024, None, vec![(start, end)]);
+    task.drop_ts = 1_000;
+    queue.persist(&kv, &task, budget).await?;
+    let coordinator = GcCoordinator::new(&codec, 0);
+    let abort = abort_token();
+    let safe = coordinator
+      .advance(&cluster, 1_000, 600, budget, Some(&abort))
+      .await?;
+    assert_eq!(
+      queue
+        .drain(&coordinator, &kv, safe, drain_run(true, &abort))
+        .await?,
+      1,
+      "the valid task is still retired"
+    );
+    assert_eq!(cluster.destroy_li().len(), 1);
+    assert!(
+      queue.pending_li(&kv, budget).await?.is_empty(),
+      "the poison row is removed from the live queue"
+    );
+    Ok(())
+  })
+}
+
+#[test]
 fn gc_drain_requires_the_lease() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -493,7 +559,7 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
 }
 
 #[test]
-fn gc_drain_skips_a_corrupted_finalised_row() -> TestResult {
+fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -532,9 +598,10 @@ fn gc_drain_skips_a_corrupted_finalised_row() -> TestResult {
       1
     );
     assert_eq!(cluster.destroy_li().len(), 1);
-    let task_li = queue.pending_li(&kv, budget).await?;
-    assert_eq!(task_li.len(), 1);
-    assert_eq!(task_li[0].task_id, corrupt.task_id);
+    assert!(
+      queue.pending_li(&kv, budget).await?.is_empty(),
+      "the rejected dead letter is removed from the live queue"
+    );
     Ok(())
   })
 }

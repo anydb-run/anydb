@@ -475,15 +475,21 @@ impl<B: KvClient> DdlQueue<B> {
     {
       return Err(Error::LeaseLost);
     }
+    let lease_key = anydb_catalog::ddl_shard_lease_key(lease.shard);
     let mut mutation_li = Vec::with_capacity(2);
     if current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
-      let lease_key = anydb_catalog::ddl_shard_lease_key(lease.shard);
       let next = DdlLease {
         expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
         ..current
       };
       mutation_li
         .push(MutationEntry::put(&lease_key, &next.encode()).with_assertion(Assertion::Exist));
+    } else {
+      // The lease was live when this transaction read it, but another core
+      // could take it over before the cursor commits. Locking the row makes
+      // that takeover conflict instead of letting this node publish a stale
+      // checkpoint.
+      mutation_li.push(MutationEntry::lock(&lease_key));
     }
     let key = active_key(lease.shard, job.job_id, job.tenant_id);
     mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist));

@@ -1,12 +1,31 @@
 //! Protocol-neutral row-security policy selection.
 
-use anydb_base::{DatabaseId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
 use anydb_plan::{
-  PolicyMeta, TableSnapshot, policy_applies, select_policy,
+  PolicyMeta, PolicyOp, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode,
+  TableSnapshot, evaluate_policy, policy_applies, select_policy, select_using_policy,
   test_support::{SharedTableSpec, shared_table},
 };
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
+
+/// Permissive `USING` predicates of every branch, in evaluation order.
+fn permissive_using_li<'a>(set: &'a PolicySet<'a>) -> Vec<&'a str> {
+  set
+    .using_li
+    .iter()
+    .flat_map(PolicySelection::permissive_using_li)
+    .collect()
+}
+
+/// Permissive `WITH CHECK` predicates of every branch, in evaluation order.
+fn permissive_check_li<'a>(set: &'a PolicySet<'a>) -> Vec<&'a str> {
+  set
+    .check_li
+    .iter()
+    .flat_map(PolicySelection::permissive_check_li)
+    .collect()
+}
 
 fn table(name: &str, policy_li: Vec<PolicyMeta>) -> TableSnapshot {
   let mut snapshot = shared_table(SharedTableSpec {
@@ -86,12 +105,18 @@ fn policy_split_by_command_role_and_combination() {
   assert_eq!(select.restrictive_li.len(), 1);
   assert_eq!(select.permissive_li[0].name.as_str(), "everyone");
   assert_eq!(select.restrictive_li[0].name.as_str(), "analyst_read");
-  // Permissive predicates are evaluated before restrictive ones.
-  let using_li: Vec<&str> = select.using_expr_li().collect();
-  assert_eq!(using_li, ["true", "owner = current_user"]);
+  // Permissive predicates combine with OR; restrictive ones with AND.
+  assert_eq!(select.permissive_using_li().collect::<Vec<_>>(), ["true"]);
+  assert_eq!(
+    select.restrictive_using_li().collect::<Vec<_>>(),
+    ["owner = current_user"]
+  );
   // `everyone` has no `WITH CHECK`, so its `USING` predicate also guards writes.
-  let check_li: Vec<&str> = select.check_expr_li().collect();
-  assert_eq!(check_li, ["true", "owner = current_user"]);
+  assert_eq!(select.permissive_check_li().collect::<Vec<_>>(), ["true"]);
+  assert_eq!(
+    select.restrictive_check_li().collect::<Vec<_>>(),
+    ["owner = current_user"]
+  );
 
   // A command only matches its own policies plus `ALL`.
   let update = select_policy(&table, PolicyCommand::Update, "alice", is_member);
@@ -160,7 +185,7 @@ fn check_falls_back_to_using_and_the_public_role_applies() {
     "shared_doc",
     vec![policy(
       "all_users",
-      PolicyCommand::Select,
+      PolicyCommand::All,
       true,
       vec!["PUBLIC"],
       Some("visible"),
@@ -176,7 +201,10 @@ fn check_falls_back_to_using_and_the_public_role_applies() {
   ));
   let selection = select_policy(&table, PolicyCommand::Select, "bob", |_, _| false);
   assert_eq!(selection.len(), 1);
-  assert_eq!(selection.check_expr_li().collect::<Vec<_>>(), ["visible"]);
+  assert_eq!(
+    selection.permissive_check_li().collect::<Vec<_>>(),
+    ["visible"]
+  );
 }
 
 #[test]
@@ -185,6 +213,295 @@ fn a_table_without_policy_selects_nothing() {
   let selection = select_policy(&table, PolicyCommand::All, "alice", |_, _| false);
   assert!(selection.is_empty());
   assert_eq!(selection.len(), 0);
-  assert_eq!(selection.using_expr_li().count(), 0);
-  assert_eq!(selection.check_expr_li().count(), 0);
+  assert!(selection.is_default_deny());
+  assert_eq!(selection.permissive_using_li().count(), 0);
+  assert_eq!(selection.restrictive_using_li().count(), 0);
+  assert_eq!(selection.permissive_check_li().count(), 0);
+  assert_eq!(selection.restrictive_check_li().count(), 0);
+}
+
+/// Enables row security on a policy table, with optional `FORCE` and owner.
+fn rls_table(name: &str, policy_li: Vec<PolicyMeta>, force_rls: bool) -> TableSnapshot {
+  let mut snapshot = table(name, policy_li);
+  snapshot.meta.rls = true;
+  snapshot.meta.force_rls = force_rls;
+  snapshot.meta.owner = RoleId::new(7);
+  snapshot
+}
+
+fn request<'a>(table: &'a TableSnapshot, operation: PolicyOp) -> PolicyRequest<'a> {
+  PolicyRequest {
+    table,
+    operation,
+    user: "alice",
+    bypass_rls: false,
+    is_owner: false,
+    reads_column: true,
+    security: SecurityMode::invoker(),
+  }
+}
+
+#[test]
+fn two_permissive_are_ored_and_one_restrictive_is_anded() {
+  let table = rls_table(
+    "doc",
+    vec![
+      policy(
+        "self_read",
+        PolicyCommand::Select,
+        true,
+        Vec::new(),
+        Some("owner = current_user"),
+        None,
+      ),
+      policy(
+        "team_read",
+        PolicyCommand::Select,
+        true,
+        Vec::new(),
+        Some("team = current_team"),
+        None,
+      ),
+      policy(
+        "not_deleted",
+        PolicyCommand::Select,
+        false,
+        Vec::new(),
+        Some("deleted_at IS NULL"),
+        None,
+      ),
+    ],
+    true,
+  );
+  let selection = select_policy(&table, PolicyCommand::Select, "alice", |_, _| false);
+  assert_eq!(selection.state, PolicyState::Applied);
+  assert_eq!(selection.permissive_li.len(), 2);
+  assert_eq!(selection.restrictive_li.len(), 1);
+  assert_eq!(
+    selection.permissive_using_li().collect::<Vec<_>>(),
+    ["owner = current_user", "team = current_team"]
+  );
+  assert_eq!(
+    selection.restrictive_using_li().collect::<Vec<_>>(),
+    ["deleted_at IS NULL"]
+  );
+}
+
+#[test]
+fn row_security_without_a_permissive_policy_is_default_deny() {
+  let table = rls_table(
+    "doc",
+    vec![policy(
+      "not_deleted",
+      PolicyCommand::Select,
+      false,
+      Vec::new(),
+      Some("deleted_at IS NULL"),
+      None,
+    )],
+    true,
+  );
+  let set = evaluate_policy(&request(&table, PolicyOp::Select), |_, _| false);
+  assert_eq!(set.state, PolicyState::DefaultDeny);
+  assert!(set.is_default_deny());
+  assert!(!set.is_bypassed());
+  assert_eq!(set.using_li.len(), 1);
+  assert_eq!(set.check_li.len(), 0);
+}
+
+#[test]
+fn insert_policy_never_falls_back_to_its_using_clause() {
+  let table = rls_table(
+    "doc",
+    vec![
+      policy(
+        "insert_audit",
+        PolicyCommand::Insert,
+        true,
+        Vec::new(),
+        Some("tenant = current_tenant"),
+        None,
+      ),
+      policy(
+        "all_check",
+        PolicyCommand::All,
+        true,
+        Vec::new(),
+        Some("visible"),
+        None,
+      ),
+    ],
+    true,
+  );
+  let selection = select_policy(&table, PolicyCommand::Insert, "alice", |_, _| false);
+  // The INSERT policy contributes no check, so only the ALL policy's USING
+  // fallback remains.
+  assert_eq!(
+    selection.permissive_check_li().collect::<Vec<_>>(),
+    ["visible"]
+  );
+
+  let only_insert = rls_table(
+    "doc",
+    vec![policy(
+      "insert_audit",
+      PolicyCommand::Insert,
+      true,
+      Vec::new(),
+      Some("tenant = current_tenant"),
+      None,
+    )],
+    true,
+  );
+  let set = evaluate_policy(&request(&only_insert, PolicyOp::Insert), |_, _| false);
+  // A check branch with no permissive check is default-deny, not an implicit
+  // pass through the INSERT policy's USING clause.
+  assert_eq!(set.state, PolicyState::DefaultDeny);
+  assert!(permissive_check_li(&set).is_empty());
+}
+
+#[test]
+fn a_check_only_policy_never_widens_select() {
+  let table = rls_table(
+    "doc",
+    vec![policy(
+      "write_only",
+      PolicyCommand::All,
+      true,
+      Vec::new(),
+      None,
+      Some("valid"),
+    )],
+    true,
+  );
+  // A `FOR ALL ... WITH CHECK (...)` policy has no `USING` clause, so it must
+  // not authorize a read through an empty predicate list.
+  let selection = select_using_policy(&table, PolicyCommand::Select, "alice", |_, _| false);
+  assert!(selection.is_empty());
+  assert!(selection.is_default_deny());
+
+  let set = evaluate_policy(&request(&table, PolicyOp::Select), |_, _| false);
+  assert_eq!(set.state, PolicyState::DefaultDeny);
+  assert_eq!(set.using_li.len(), 1);
+  assert!(set.using_li[0].is_default_deny());
+
+  // The same policy still contributes its `WITH CHECK` to a write.
+  let insert = evaluate_policy(&request(&table, PolicyOp::Insert), |_, _| false);
+  assert_eq!(insert.state, PolicyState::Applied);
+  assert_eq!(permissive_check_li(&insert), ["valid"]);
+}
+
+#[test]
+fn force_rls_overrides_the_table_owner() {
+  let table = rls_table(
+    "doc",
+    vec![policy(
+      "everyone",
+      PolicyCommand::All,
+      true,
+      Vec::new(),
+      Some("true"),
+      Some("true"),
+    )],
+    false,
+  );
+  let mut owner_request = request(&table, PolicyOp::Select);
+  owner_request.is_owner = true;
+  // A plain owner bypasses row security.
+  assert!(evaluate_policy(&owner_request, |_, _| false).is_bypassed());
+
+  let mut forced = rls_table("doc", table.policy_li.clone(), true);
+  forced.meta.owner = table.meta.owner;
+  let mut forced_request = request(&forced, PolicyOp::Select);
+  forced_request.is_owner = true;
+  // FORCE ROW LEVEL SECURITY applies the policies even to the owner.
+  let set = evaluate_policy(&forced_request, |_, _| false);
+  assert_eq!(set.state, PolicyState::Applied);
+  assert!(!set.is_bypassed());
+
+  let mut bypass = request(&forced, PolicyOp::Select);
+  bypass.bypass_rls = true;
+  assert!(evaluate_policy(&bypass, |_, _| false).is_bypassed());
+}
+
+#[test]
+fn a_definer_view_uses_the_owner_identity_and_privileges() {
+  let table = rls_table(
+    "doc",
+    vec![policy(
+      "owner_only",
+      PolicyCommand::Select,
+      true,
+      vec!["owner_role"],
+      Some("true"),
+      None,
+    )],
+    true,
+  );
+  let mut definer = request(&table, PolicyOp::Select);
+  definer.user = "alice";
+  definer.bypass_rls = false;
+  definer.security = SecurityMode::definer("owner_role", true, false);
+  let set = evaluate_policy(&definer, |user, role| {
+    user == "owner_role" && role == "owner_role"
+  });
+  // The definer owner holds BYPASSRLS, so the policy is skipped entirely.
+  assert!(set.is_bypassed());
+
+  definer.security = SecurityMode::definer("owner_role", false, false);
+  let set = evaluate_policy(&definer, |user, role| {
+    user == "owner_role" && role == "owner_role"
+  });
+  assert_eq!(set.state, PolicyState::Applied);
+  let selection = &set.using_li[0];
+  assert_eq!(selection.permissive_li[0].name.as_str(), "owner_only");
+}
+
+#[test]
+fn update_and_delete_add_the_select_read_fence() {
+  let table = rls_table(
+    "doc",
+    vec![
+      policy(
+        "read",
+        PolicyCommand::Select,
+        true,
+        Vec::new(),
+        Some("visible"),
+        None,
+      ),
+      policy(
+        "write",
+        PolicyCommand::Update,
+        true,
+        Vec::new(),
+        Some("editable"),
+        Some("editable"),
+      ),
+      policy(
+        "remove",
+        PolicyCommand::Delete,
+        true,
+        Vec::new(),
+        Some("removable"),
+        None,
+      ),
+    ],
+    true,
+  );
+  let update = evaluate_policy(&request(&table, PolicyOp::Update), |_, _| false);
+  assert_eq!(update.using_li.len(), 2);
+  assert_eq!(update.check_li.len(), 1);
+  assert_eq!(permissive_using_li(&update), ["visible", "editable"]);
+
+  let delete = evaluate_policy(&request(&table, PolicyOp::Delete), |_, _| false);
+  assert_eq!(delete.using_li.len(), 2);
+  assert_eq!(delete.check_li.len(), 0);
+  assert_eq!(permissive_using_li(&delete), ["visible", "removable"]);
+
+  let mut insert_only = request(&table, PolicyOp::Update);
+  insert_only.reads_column = false;
+  let update = evaluate_policy(&insert_only, |_, _| false);
+  assert_eq!(update.using_li.len(), 1);
+  assert_eq!(permissive_using_li(&update), ["editable"]);
 }

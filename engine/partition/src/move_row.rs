@@ -185,7 +185,7 @@ async fn execute_move<H: MoveHost>(
     let unique = plan
       .unique_index_li
       .iter()
-      .any(|spec| spec.index_id == index.index_id);
+      .any(|spec| spec.index_id == index.index_id && (spec.nulls_not_distinct || !index.has_null));
     host
       .insert_index(dst.meta.phys_table_id, index, unique, budget)
       .await?;

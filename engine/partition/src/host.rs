@@ -95,6 +95,11 @@ pub struct IndexKey {
   pub key: Vec<u8>,
   /// Encoded index value moved with the key.
   pub value: Vec<u8>,
+  /// Whether any key column is SQL `NULL`.
+  ///
+  /// A `NULLS DISTINCT` unique index never asserts `NotExist` for such a key,
+  /// because every `NULL` tuple is distinct from every other one.
+  pub has_null: bool,
 }
 
 /// One row plus every index entry that must move with it.
