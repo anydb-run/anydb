@@ -1,15 +1,16 @@
 //! Oracle `sequence.NEXTVAL` / `sequence.CURRVAL` projection.
 //!
-//! Values come from an `anydb_autoid` window cache; `CURRVAL` reads the last
-//! value this session handed out and rejects a sequence that never advanced
-//! with the `ORA-08002` diagnostic.
+//! A session that attaches a distributed [`AutoIdCache`] reserves every value
+//! from the durable `SYS_AUTOID` watermark. Without one, the sequence follows
+//! its [`SequenceMeta`] locally, so a standalone test or an embedded session
+//! still observes `START`, `INCREMENT`, `MIN`, `MAX` and `CYCLE`. `CURRVAL`
+//! reads the last value this session handed out and rejects a sequence that
+//! never advanced with the `ORA-08002` diagnostic.
 
 use core::{cell::RefCell, fmt, iter::repeat_n};
 use std::rc::Rc;
 
-use anydb_autoid::{
-  AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, MemAutoIdStore, SYS_DOMAIN_FLAG,
-};
+use anydb_autoid::{AutoIdKey, AutoIdKind, SYS_DOMAIN_FLAG};
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
@@ -18,26 +19,62 @@ use ihash::HashMap;
 use crate::{
   chunk::DataChunk,
   context::ExecContext,
+  dml::AutoIdCache,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  operator::{ExecutorMeta, PhysExec, collect_all_async},
+  operator::{ExecutorMeta, PhysExec, next_boxed},
 };
 
+/// Declared policy of one standalone sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceMeta {
+  /// First value returned by `NEXTVAL`.
+  pub start: i64,
+  /// Step between consecutive values.
+  pub increment: i64,
+  /// Lowest value the sequence may return.
+  pub min_value: i64,
+  /// Highest value the sequence may return.
+  pub max_value: i64,
+  /// Whether the sequence wraps instead of reporting exhaustion.
+  pub cycle: bool,
+}
+
+impl Default for SequenceMeta {
+  fn default() -> Self {
+    Self {
+      start: 1,
+      increment: 1,
+      min_value: i64::MIN,
+      max_value: i64::MAX,
+      cycle: false,
+    }
+  }
+}
+
+/// One sequence cursor.
+#[derive(Debug, Clone, Copy)]
+struct Cursor {
+  /// Value the next `NEXTVAL` returns.
+  next: i64,
+  /// Last value handed to the caller.
+  curr: i64,
+}
+
 /// Session sequence allocation and last-value state.
-///
-/// The auto-increment cache is session-scoped so a later `NEXTVAL` continues
-/// after the previous statement instead of restarting the in-memory watermark.
 #[derive(Default)]
 pub struct SequenceState {
   curr: HashMap<u64, i64>,
-  cache: Option<BoundedAutoIdCache<MemAutoIdStore>>,
+  cursor: HashMap<u64, Cursor>,
+  auto_id: Option<Rc<AutoIdCache>>,
 }
 
 impl fmt::Debug for SequenceState {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SequenceState")
       .field("curr", &self.curr)
-      .field("has_cache", &self.cache.is_some())
+      .field("cursor_cnt", &self.cursor.len())
+      .field("distributed", &self.auto_id.is_some())
       .finish()
   }
 }
@@ -48,17 +85,17 @@ impl SequenceState {
     Self::default()
   }
 
-  /// Takes the session auto-increment cache out for one allocation.
-  ///
-  /// The caller returns it with [`Self::restore_cache`] after the await, so no
-  /// `RefCell` borrow is held across an await point.
-  pub fn take_cache(&mut self) -> Option<BoundedAutoIdCache<MemAutoIdStore>> {
-    self.cache.take()
+  /// Attaches the distributed allocator shared with the enclosing engine.
+  #[must_use]
+  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache>) -> Self {
+    self.auto_id = Some(auto_id);
+    self
   }
 
-  /// Returns the session auto-increment cache after one allocation.
-  pub fn restore_cache(&mut self, cache: BoundedAutoIdCache<MemAutoIdStore>) {
-    self.cache = Some(cache);
+  /// Distributed allocator of this session, if any.
+  #[inline]
+  pub fn auto_id(&self) -> Option<&Rc<AutoIdCache>> {
+    self.auto_id.as_ref()
   }
 
   /// Reads the last value of one sequence.
@@ -84,6 +121,38 @@ impl SequenceState {
   pub fn is_empty(&self) -> bool {
     self.curr.is_empty()
   }
+
+  /// Advances one standalone sequence under `meta`.
+  fn nextval(&mut self, seq_id: u64, name: &str, meta: SequenceMeta) -> Result<i64> {
+    let cursor = self.cursor.entry(seq_id).or_insert(Cursor {
+      next: meta.start,
+      curr: meta.start,
+    });
+    let value = cursor.next;
+    if value < meta.min_value || value > meta.max_value {
+      return Err(Error::SequenceExhausted(String::from(name)));
+    }
+    cursor.curr = value;
+    cursor.next = advance(value, meta.increment, meta);
+    self.curr.insert(seq_id, value);
+    Ok(value)
+  }
+}
+
+/// Computes the value after `value`, wrapping or saturating at the bound.
+fn advance(value: i64, increment: i64, meta: SequenceMeta) -> i64 {
+  let next = value.saturating_add(increment);
+  if next >= meta.min_value && next <= meta.max_value {
+    return next;
+  }
+  if !meta.cycle {
+    return next;
+  }
+  if increment >= 0 {
+    meta.min_value
+  } else {
+    meta.max_value
+  }
 }
 
 /// Sequence projection operator.
@@ -91,26 +160,24 @@ pub struct SequenceExec {
   input: Box<PhysExec>,
   out_ty: Vec<SqlType>,
   call_li: Vec<SequenceCall>,
-  /// Cache adopted into the session state on first allocation.
-  cache: Option<BoundedAutoIdCache<MemAutoIdStore>>,
   state: Rc<RefCell<SequenceState>>,
+  meta: SequenceMeta,
   done: bool,
 }
 
 impl SequenceExec {
-  /// Creates the projection with a fresh in-memory auto-increment source.
+  /// Creates the projection.
   pub fn new(
     input: Box<PhysExec>,
     out_ty: Vec<SqlType>,
     call_li: Vec<SequenceCall>,
   ) -> Result<Self> {
-    let cache = BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?;
     Ok(Self {
       input,
       out_ty,
       call_li,
-      cache: Some(cache),
       state: Rc::new(RefCell::new(SequenceState::new())),
+      meta: SequenceMeta::default(),
       done: false,
     })
   }
@@ -118,6 +185,13 @@ impl SequenceExec {
   /// Shares one session sequence state across statements.
   pub fn with_state(mut self, state: Rc<RefCell<SequenceState>>) -> Self {
     self.state = state;
+    self
+  }
+
+  /// Uses explicit sequence bounds and step.
+  #[must_use]
+  pub const fn with_meta(mut self, meta: SequenceMeta) -> Self {
+    self.meta = meta;
     self
   }
 
@@ -133,54 +207,52 @@ impl SequenceExec {
     if self.done {
       return Ok(None);
     }
-    self.done = true;
-    let row_li = collect_all_async(&mut self.input, ctx).await?;
     let now_ms = u64::try_from(ctx.now_micro.max(0) / 1_000).unwrap_or(0);
-    // A session-owned context state wins so consecutive statements observe the
-    // same `CURRVAL` and a monotonically advancing `NEXTVAL`. On the first
-    // allocation the executor's cache is adopted into that state, which keeps a
-    // lone `SequenceExec::with_state` handle monotonic as well.
     let state = ctx
       .sequence_state
       .as_ref()
       .map_or_else(|| Rc::clone(&self.state), Rc::clone);
-    let mut out = Vec::with_capacity(row_li.len());
-    for row in row_li {
+    while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
-      let mut extended = row;
-      for call in &self.call_li {
-        let value = match call.kind {
-          SequenceCallKind::NextVal => {
-            let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
-            // No `RefCell` borrow may span the await: take the cache out,
-            // allocate, then put it back into the session state.
-            let cache = state
-              .borrow_mut()
-              .take_cache()
-              .or_else(|| self.cache.take());
-            let cache = match cache {
-              Some(cache) => cache,
-              None => BoundedAutoIdCache::new(MemAutoIdStore::new(), AutoIdCfg::default())?,
-            };
-            let allocated = cache.alloc_one(key, AutoIdKind::Int8, now_ms).await;
-            state.borrow_mut().restore_cache(cache);
-            let value = allocated?;
-            state.borrow_mut().store(key.seq_id(), value);
-            value
-          }
-          SequenceCallKind::CurrVal => {
-            let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
-            state.borrow().currval(key.seq_id(), &call.name)?
-          }
-        };
-        extended.push(OwnedDatum::Int8(value));
+      let mut out = Vec::with_capacity(chunk.row_len());
+      for mut row in chunk.into_row_li() {
+        for call in &self.call_li {
+          let value = match call.kind {
+            SequenceCallKind::NextVal => {
+              let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
+              let distributed = state
+                .borrow()
+                .auto_id()
+                .cloned()
+                .or_else(|| ctx.auto_id.clone());
+              match distributed {
+                Some(cache) => {
+                  let value = ctx
+                    .race(cache.alloc_one(key, AutoIdKind::Int8, now_ms))
+                    .await??;
+                  state.borrow_mut().store(key.seq_id(), value);
+                  value
+                }
+                None => state
+                  .borrow_mut()
+                  .nextval(key.seq_id(), &call.name, self.meta)?,
+              }
+            }
+            SequenceCallKind::CurrVal => {
+              let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
+              state.borrow().currval(key.seq_id(), &call.name)?
+            }
+          };
+          row.push(OwnedDatum::Int8(value));
+        }
+        out.push(row);
       }
-      out.push(extended);
+      if !out.is_empty() {
+        return Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?));
+      }
     }
-    if out.is_empty() {
-      return Ok(None);
-    }
-    Ok(Some(DataChunk::from_row_li(self.out_ty.clone(), out)?))
+    self.done = true;
+    Ok(None)
   }
 
   /// Output schema including one `Int8` column per occurrence.
@@ -196,7 +268,7 @@ impl SequenceExec {
     out
   }
 
-  /// Materializes every input row for callers that need the raw rows.
+  /// Width of one output row.
   pub fn row_width(base_width: usize, call_cnt: usize) -> usize {
     base_width.saturating_add(call_cnt)
   }

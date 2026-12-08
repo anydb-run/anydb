@@ -140,20 +140,20 @@ impl PhysExec {
       Self::Filter(exec) => exec.next_chunk(ctx).await,
       Self::Project(exec) => exec.next_chunk(ctx).await,
       Self::Limit(exec) => exec.next_chunk(ctx).await,
-      Self::Distinct(exec) => exec.next_chunk(ctx).await,
-      Self::Sort(exec) => exec.next_chunk(ctx).await,
-      Self::HashJoin(exec) => exec.next_chunk(ctx).await,
+      Self::Distinct(exec) => box_distinct(exec, ctx).await,
+      Self::Sort(exec) => box_sort(exec, ctx).await,
+      Self::HashJoin(exec) => box_hash_join(exec, ctx).await,
       Self::PkLookupJoin(exec) => box_pk_lookup(exec, ctx).await,
-      Self::MergeJoin(exec) => exec.next_chunk(ctx).await,
-      Self::Aggregate(exec) => exec.next_chunk(ctx).await,
-      Self::Window(exec) => exec.next_chunk(ctx).await,
-      Self::SetOp(exec) => exec.next_chunk(ctx).await,
-      Self::Recursive(exec) => exec.next_chunk(ctx).await,
-      Self::Subquery(exec) => exec.next_chunk(ctx).await,
+      Self::MergeJoin(exec) => box_merge_join(exec, ctx).await,
+      Self::Aggregate(exec) => box_aggregate(exec, ctx).await,
+      Self::Window(exec) => box_window(exec, ctx).await,
+      Self::SetOp(exec) => box_set_op(exec, ctx).await,
+      Self::Recursive(exec) => box_recursive(exec, ctx).await,
+      Self::Subquery(exec) => box_subquery(exec, ctx).await,
       Self::CorrelatedSubquery(exec) => box_correlated(exec, ctx).await,
-      Self::LateralJoin(exec) => exec.next_chunk(ctx).await,
-      Self::RecursiveCte(exec) => exec.next_chunk(ctx).await,
-      Self::Delta(exec) => exec.next_chunk(ctx).await,
+      Self::LateralJoin(exec) => box_lateral_join(exec, ctx).await,
+      Self::RecursiveCte(exec) => box_recursive_cte(exec, ctx).await,
+      Self::Delta(exec) => box_delta(exec, ctx).await,
       Self::Scan(exec) => exec.next_chunk(ctx).await,
       Self::Insert(exec) => box_insert(exec, ctx).await,
       Self::Update(exec) => box_update(exec, ctx).await,
@@ -169,6 +169,102 @@ impl PhysExec {
   pub fn schema(&self) -> &[SqlType] {
     self.out_ty()
   }
+}
+
+#[inline(never)]
+fn box_distinct<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut DistinctExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_sort<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut SortedExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_hash_join<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut HashJoinExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_merge_join<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut MergeJoinExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_aggregate<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut AggregateExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_window<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut WindowExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_set_op<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut SetOpExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_recursive<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut RecursiveExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_subquery<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut SubqueryExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_lateral_join<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut LateralJoinExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_recursive_cte<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut RecursiveCteExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
+}
+
+#[inline(never)]
+fn box_delta<'a, D: SqlDialect, P: SysViewHostSpi>(
+  exec: &'a mut DeltaExec,
+  ctx: &'a mut ExecContext<D, P>,
+) -> PullFut<'a> {
+  Box::pin(exec.next_chunk(ctx))
 }
 
 #[inline(never)]

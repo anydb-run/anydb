@@ -299,7 +299,7 @@ impl MergeExec {
             *dst = value;
           }
         }
-        validate_not_null(&self.store, &self.cfg.target_projection, &new_row)?;
+        DmlHost::new(&self.store).validate_row(&self.cfg.target_projection, &new_row)?;
         if let Some(check) = check
           && !check.matches_in(&new_row, ctx)?
         {
@@ -465,7 +465,7 @@ impl MergeExec {
             *dst = default;
           }
         }
-        validate_not_null(&self.store, &self.cfg.target_projection, &new_row)?;
+        DmlHost::new(&self.store).validate_row(&self.cfg.target_projection, &new_row)?;
         if let Some(check) = check
           && !check.matches_in(&new_row, ctx)?
         {

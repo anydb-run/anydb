@@ -180,7 +180,11 @@ fn spilled_group_keeps_one_row_per_key() -> TestResult {
       ],
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     )
-    .with_work_mem(1024);
+    .with_work_mem(1024)
+    .with_spill(SpillManager::new(
+      SpillBackend::Mem(MemSpillDevice::new()),
+      1024,
+    ));
     let mut exec = PhysExec::Aggregate(exec);
     let out = collect(&mut exec).await?;
     // A single grouping key arriving in many input chunks must still produce
@@ -194,6 +198,29 @@ fn spilled_group_keeps_one_row_per_key() -> TestResult {
         OwnedDatum::Int8(row_cnt),
       ]
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn aggregate_without_a_spill_device_reports_the_memory_limit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..2_000)
+      .map(|_| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(1)])
+      .collect();
+    let exec = AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::count_star()],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(1024);
+    let mut exec = PhysExec::Aggregate(exec);
+    let err = collect(&mut exec).await.expect_err("missing spill device");
+    assert!(matches!(err, Error::WorkMemExceeded));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

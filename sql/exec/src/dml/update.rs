@@ -269,7 +269,7 @@ impl UpdateExec {
           *dst = value.clone();
         }
       }
-      validate_not_null(&self.store, &full, &check_row)?;
+      DmlHost::new(&self.store).validate_row(&full, &check_row)?;
       if let Some(check) = &self.check
         && !check.matches_in(&check_row, ctx)?
       {

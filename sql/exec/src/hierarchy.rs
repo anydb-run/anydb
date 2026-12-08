@@ -6,16 +6,23 @@
 //! child columns, one NULL-or-parent column block, then `LEVEL`,
 //! `CONNECT_BY_ISLEAF`, `CONNECT_BY_ISCYCLE` and every requested path, matching
 //! the projection scope the binder exposed.
+//!
+//! The traversal streams bounded batches and keeps the work stack in this
+//! operator. Ancestors form an `Rc` chain, so extending a path costs one node
+//! instead of cloning the whole ancestor list per child, and the child list of
+//! every expanded input row is cached in an adjacency index.
 
-use core::{cmp::Ordering, iter::repeat_n};
+use core::{cmp::Ordering, iter::repeat_n, mem::take};
+use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_plan::HierarchyPath;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
+use ihash::HashMap;
 
 use crate::{
-  chunk::{DataChunk, DataRow},
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
@@ -40,6 +47,36 @@ struct Pseudo {
   iscycle: bool,
 }
 
+/// Immutable ancestor chain of one traversal frame.
+struct Ancestor {
+  /// Input row index.
+  node: usize,
+  /// Enclosing frame, absent for a root.
+  parent: Option<Rc<Self>>,
+}
+
+impl Ancestor {
+  /// Whether `node` already appears in this chain.
+  fn contains(&self, node: usize) -> bool {
+    let mut cursor = Some(self);
+    while let Some(entry) = cursor {
+      if entry.node == node {
+        return true;
+      }
+      cursor = entry.parent.as_deref();
+    }
+    false
+  }
+
+  /// Appends the row indexes from the root to this node.
+  fn collect_node(&self, out: &mut Vec<usize>) {
+    if let Some(parent) = &self.parent {
+      parent.collect_node(out);
+    }
+    out.push(self.node);
+  }
+}
+
 /// One traversal frame of the depth-first walk.
 struct Frame {
   /// Input row index.
@@ -48,10 +85,8 @@ struct Frame {
   parent: Option<usize>,
   /// Depth below the virtual root; roots start at one.
   level: u32,
-  /// Rendered path per `SYS_CONNECT_BY_PATH` projection.
-  path_li: Vec<Option<String>>,
-  /// Ancestor row indexes, including this node.
-  ancestor_li: Vec<usize>,
+  /// Ancestors including this node.
+  ancestor: Rc<Ancestor>,
 }
 
 /// Static configuration of one hierarchical traversal.
@@ -79,11 +114,24 @@ pub struct HierarchyCfg {
   pub uses_prior: bool,
 }
 
+/// Child list of one `(input row, level)` pair.
+type Adjacency = HashMap<(usize, u32), Rc<[usize]>>;
+
 /// Hierarchical traversal operator.
 pub struct HierarchyExec {
   input: Box<PhysExec>,
   cfg: Box<HierarchyCfg>,
-  done: bool,
+  row_li: Vec<DataRow>,
+  /// Cached child list of every expanded input row.
+  ///
+  /// A path projection is only cached when the parent-to-child predicate
+  /// cannot observe the path, because a path value depends on the ancestor
+  /// chain that reached the row.
+  adjacency: Adjacency,
+  stack: Vec<Frame>,
+  pending: Vec<DataRow>,
+  started: bool,
+  finished: bool,
 }
 
 impl HierarchyExec {
@@ -92,7 +140,12 @@ impl HierarchyExec {
     Self {
       input,
       cfg: Box::new(cfg),
-      done: false,
+      row_li: Vec::new(),
+      adjacency: HashMap::default(),
+      stack: Vec::new(),
+      pending: Vec::new(),
+      started: false,
+      finished: false,
     }
   }
 
@@ -100,20 +153,41 @@ impl HierarchyExec {
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
-    if self.done {
+    if !self.started {
+      self.start(ctx).await?;
+    }
+    while !self.finished && self.pending.len() < DEFAULT_CHUNK_ROW_CNT {
+      let Some(frame) = self.stack.pop() else {
+        self.finished = true;
+        break;
+      };
+      self.expand(frame, ctx).await?;
+    }
+    if self.pending.is_empty() {
       return Ok(None);
     }
-    self.done = true;
-    let row_li = collect_all_async(&mut self.input, ctx).await?;
-    for row in &row_li {
+    let row_li = take(&mut self.pending);
+    Ok(Some(DataChunk::from_row_li(
+      self.cfg.out_ty.clone(),
+      row_li,
+    )?))
+  }
+
+  async fn start<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
+    self.started = true;
+    self.row_li = collect_all_async(&mut self.input, ctx).await?;
+    for row in &self.row_li {
       if row.len() < self.cfg.base_width {
         return Err(Error::RowWidth);
       }
     }
     let mut root_li = Vec::new();
     if let Some(start_with) = &self.cfg.start_with {
-      for (index, row) in row_li.iter().enumerate() {
-        let pred_row = self.pred_row(
+      for (index, row) in self.row_li.iter().enumerate() {
+        let pred_row = self.layout_row(
           row,
           None,
           Pseudo {
@@ -128,117 +202,196 @@ impl HierarchyExec {
         }
       }
     } else {
-      root_li.extend(0..row_li.len());
+      root_li.extend(0..self.row_li.len());
     }
     if !self.cfg.sibling_key_li.is_empty() {
-      self.sort_sibling_li(&mut root_li, &row_li, ctx)?;
+      self.sort_sibling_li(&mut root_li, ctx)?;
     }
-    let mut out = Vec::new();
-    let mut stack = Vec::new();
     for index in root_li.into_iter().rev() {
-      let path_li = self.root_path_li(&row_li[index]);
-      stack.push(Frame {
+      self.stack.push(Frame {
         node: index,
         parent: None,
         level: 1,
-        path_li,
-        ancestor_li: vec![index],
+        ancestor: Rc::new(Ancestor {
+          node: index,
+          parent: None,
+        }),
       });
     }
-    while let Some(frame) = stack.pop() {
-      ctx.checkpoint().await?;
-      let row = row_li
-        .get(frame.node)
-        .ok_or(Error::Invalid("hierarchy row index is out of range"))?;
-      let mut child_li = Vec::new();
-      let mut iscycle = false;
-      for (index, candidate) in row_li.iter().enumerate() {
-        // `ROWNUM`-less fan-out queries such as `CONNECT BY LEVEL <= 5`
-        // deliberately revisit the same input row; only a predicate that
-        // follows `PRIOR` can close a cycle.
-        let cycle = self.cfg.uses_prior && frame.ancestor_li.contains(&index);
-        let path_li = self.child_path_li(&frame.path_li, candidate);
-        let pred_row = self.pred_row(
+    Ok(())
+  }
+
+  async fn expand<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    frame: Frame,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<()> {
+    ctx.checkpoint().await?;
+    let Frame {
+      node,
+      parent,
+      level,
+      ancestor,
+    } = frame;
+    let candidate_li = self.child_li(node, level, &ancestor, ctx).await?;
+    let row = self
+      .row_li
+      .get(node)
+      .ok_or(Error::Invalid("hierarchy row index is out of range"))?;
+    let mut child_li = Vec::new();
+    let mut iscycle = false;
+    for index in candidate_li.iter().copied() {
+      let candidate = self
+        .row_li
+        .get(index)
+        .ok_or(Error::Invalid("hierarchy child index is out of range"))?;
+      if self.cfg.uses_prior && ancestor.contains(index) {
+        // The cached list matched the predicate with `IS_CYCLE = false`, so an
+        // ancestor is only a real cycle when the predicate also matches with
+        // `IS_CYCLE = true`.
+        let path_li = self.child_path_li(&ancestor, candidate);
+        let pred_row = self.layout_row(
           candidate,
           Some(row),
           Pseudo {
-            level: frame.level.saturating_add(1),
+            level: level.saturating_add(1),
             isleaf: false,
-            iscycle: cycle,
+            iscycle: true,
           },
           &path_li,
         );
         if !self.cfg.connect_by.matches_in(&pred_row, ctx)? {
           continue;
         }
-        if cycle {
-          if !self.cfg.nocycle {
-            return Err(Error::HierarchyCycle);
-          }
-          // `CONNECT_BY_ISCYCLE` marks the row whose child would close the
-          // cycle. That child is not emitted, and the parent still counts as a
-          // leaf when it produced no non-cycle child.
-          iscycle = true;
-          continue;
+        if !self.cfg.nocycle {
+          return Err(Error::HierarchyCycle);
         }
-        child_li.push(index);
+        // `CONNECT_BY_ISCYCLE` marks the row whose child would close the
+        // cycle. That child is not emitted, and the parent still counts as a
+        // leaf when it produced no non-cycle child.
+        iscycle = true;
+        continue;
       }
-      // A leaf at the depth limit is legal; only expanding past it is not.
-      if frame.level >= self.cfg.max_depth && !child_li.is_empty() {
-        return Err(Error::HierarchyDepth);
-      }
-      if !self.cfg.sibling_key_li.is_empty() {
-        self.sort_sibling_li(&mut child_li, &row_li, ctx)?;
-      }
-      let parent_row = frame.parent.and_then(|index| row_li.get(index));
-      out.push(self.output_row(
-        row,
-        parent_row,
-        Pseudo {
-          level: frame.level,
-          isleaf: child_li.is_empty(),
-          iscycle,
-        },
-        &frame.path_li,
-      ));
-      let mut next_ancestor = frame.ancestor_li;
-      next_ancestor.push(usize::MAX);
-      let level = frame.level.saturating_add(1);
-      for index in child_li.into_iter().rev() {
-        let mut ancestor_li = next_ancestor.clone();
-        if let Some(last) = ancestor_li.last_mut() {
-          *last = index;
-        }
-        let path_li = self.child_path_li(
-          &frame.path_li,
-          row_li
-            .get(index)
-            .ok_or(Error::Invalid("hierarchy child index is out of range"))?,
-        );
-        stack.push(Frame {
+      child_li.push(index);
+    }
+    // A leaf at the depth limit is legal; only expanding past it is not.
+    if level >= self.cfg.max_depth && !child_li.is_empty() {
+      return Err(Error::HierarchyDepth);
+    }
+    if !self.cfg.sibling_key_li.is_empty() {
+      self.sort_sibling_li(&mut child_li, ctx)?;
+    }
+    let parent_row = parent.and_then(|index| self.row_li.get(index));
+    let path_li = self.path_of(&ancestor);
+    self.pending.push(self.layout_row(
+      row,
+      parent_row,
+      Pseudo {
+        level,
+        isleaf: child_li.is_empty(),
+        iscycle,
+      },
+      &path_li,
+    ));
+    let next_level = level.saturating_add(1);
+    for index in child_li.into_iter().rev() {
+      self.stack.push(Frame {
+        node: index,
+        parent: Some(node),
+        level: next_level,
+        ancestor: Rc::new(Ancestor {
           node: index,
-          parent: Some(frame.node),
-          level,
-          path_li,
-          ancestor_li,
-        });
+          parent: Some(Rc::clone(&ancestor)),
+        }),
+      });
+    }
+    Ok(())
+  }
+
+  /// Returns the input rows that satisfy `connect_by` below `node`.
+  async fn child_li<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    node: usize,
+    level: u32,
+    ancestor: &Ancestor,
+    ctx: &mut ExecContext<D, P>,
+  ) -> Result<Rc<[usize]>> {
+    let cacheable = self.cfg.path_li.is_empty();
+    if cacheable && let Some(cached) = self.adjacency.get(&(node, level)) {
+      return Ok(Rc::clone(cached));
+    }
+    // A constant parent-to-child predicate never needs a candidate scan.
+    if let Predicate::Always(value) = self.cfg.connect_by {
+      let out: Rc<[usize]> = if value {
+        (0..self.row_li.len()).collect::<Vec<usize>>().into()
+      } else {
+        Rc::from([])
+      };
+      if cacheable {
+        self.adjacency.insert((node, level), Rc::clone(&out));
+      }
+      return Ok(out);
+    }
+    let row = self
+      .row_li
+      .get(node)
+      .ok_or(Error::Invalid("hierarchy row index is out of range"))?;
+    let mut out = Vec::new();
+    let mut pred_row = Vec::new();
+    for (index, candidate) in self.row_li.iter().enumerate() {
+      let path_li = self.child_path_li(ancestor, candidate);
+      self.layout_row_into(
+        &mut pred_row,
+        candidate,
+        Some(row),
+        Pseudo {
+          level: level.saturating_add(1),
+          isleaf: false,
+          iscycle: false,
+        },
+        &path_li,
+      );
+      if self.cfg.connect_by.matches_in(&pred_row, ctx)? {
+        out.push(index);
       }
     }
-    if out.is_empty() {
-      return Ok(None);
+    let out: Rc<[usize]> = out.into();
+    if cacheable {
+      self.adjacency.insert((node, level), Rc::clone(&out));
     }
-    Ok(Some(DataChunk::from_row_li(self.cfg.out_ty.clone(), out)?))
+    Ok(out)
   }
 
-  fn pred_row(
+  /// Renders the predicate and output row layout of one traversal step.
+  fn layout_row(
     &self,
     child: &[OwnedDatum],
     parent: Option<&DataRow>,
     pseudo: Pseudo,
     path_li: &[Option<String>],
   ) -> DataRow {
+    let mut row = Vec::with_capacity(
+      self
+        .cfg
+        .base_width
+        .saturating_mul(2)
+        .saturating_add(3 + path_li.len()),
+    );
+    self.layout_row_into(&mut row, child, parent, pseudo, path_li);
+    row
+  }
+
+  /// Refills `row` with one predicate or output layout.
+  fn layout_row_into(
+    &self,
+    row: &mut DataRow,
+    child: &[OwnedDatum],
+    parent: Option<&DataRow>,
+    pseudo: Pseudo,
+    path_li: &[Option<String>],
+  ) {
+    row.clear();
     let width = self.cfg.base_width;
-    let mut row = Vec::with_capacity(width.saturating_mul(2).saturating_add(3 + path_li.len()));
     row.extend(child.iter().take(width).cloned());
     match parent {
       Some(parent) => row.extend(parent.iter().take(width).cloned()),
@@ -252,64 +405,61 @@ impl HierarchyExec {
         OwnedDatum::Text(text.as_str().into())
       }));
     }
-    row
   }
 
-  fn output_row(
-    &self,
-    child: &[OwnedDatum],
-    parent: Option<&DataRow>,
-    pseudo: Pseudo,
-    path_li: &[Option<String>],
-  ) -> DataRow {
-    let width = self.cfg.base_width;
-    let mut row = Vec::with_capacity(width.saturating_mul(2).saturating_add(3 + path_li.len()));
-    row.extend(child.iter().take(width).cloned());
-    match parent {
-      Some(parent) => row.extend(parent.iter().take(width).cloned()),
-      None => row.extend(repeat_n(OwnedDatum::Null, width)),
+  /// Renders each requested path for the row ending at `ancestor`.
+  fn path_of(&self, ancestor: &Ancestor) -> Vec<Option<String>> {
+    if self.cfg.path_li.is_empty() {
+      return Vec::new();
     }
-    row.push(OwnedDatum::Int8(i64::from(pseudo.level)));
-    row.push(OwnedDatum::Bool(pseudo.isleaf));
-    row.push(OwnedDatum::Bool(pseudo.iscycle));
-    for path in path_li {
-      row.push(path.as_ref().map_or(OwnedDatum::Null, |text| {
-        OwnedDatum::Text(text.as_str().into())
-      }));
-    }
-    row
+    let mut node_li = Vec::new();
+    ancestor.collect_node(&mut node_li);
+    self.render_path_li(&node_li)
   }
 
-  fn root_path_li(&self, row: &[OwnedDatum]) -> Vec<Option<String>> {
+  /// Renders each requested path for `child` below `ancestor`.
+  fn child_path_li(&self, ancestor: &Ancestor, child: &[OwnedDatum]) -> Vec<Option<String>> {
+    if self.cfg.path_li.is_empty() {
+      return Vec::new();
+    }
+    let mut node_li = Vec::new();
+    ancestor.collect_node(&mut node_li);
+    let mut text_li: Vec<Option<String>> = self.render_path_li(&node_li);
+    for (index, path) in self.cfg.path_li.iter().enumerate() {
+      let Some(text) = text_li.get_mut(index) else {
+        continue;
+      };
+      let Some(parent) = text.as_deref() else {
+        continue;
+      };
+      let value = child.get(path.col_slot as usize);
+      *text = value.filter(|value| !value.is_null()).map(|value| {
+        let mut out = String::with_capacity(parent.len().saturating_add(path.sep.len()));
+        out.push_str(parent);
+        out.push_str(&path.sep);
+        out.push_str(&datum_text(value));
+        out
+      });
+    }
+    text_li
+  }
+
+  fn render_path_li(&self, node_li: &[usize]) -> Vec<Option<String>> {
     self
       .cfg
       .path_li
       .iter()
       .map(|path| {
-        row.get(path.col_slot as usize).and_then(|value| {
-          (!value.is_null()).then(|| format!("{}{}", path.sep, datum_text(value)))
-        })
-      })
-      .collect()
-  }
-
-  fn child_path_li(
-    &self,
-    parent_li: &[Option<String>],
-    child: &[OwnedDatum],
-  ) -> Vec<Option<String>> {
-    self
-      .cfg
-      .path_li
-      .iter()
-      .enumerate()
-      .map(|(index, path)| {
-        let parent = parent_li.get(index).and_then(|value| value.as_deref())?;
-        let value = child.get(path.col_slot as usize)?;
-        if value.is_null() {
-          return None;
+        let mut out = String::new();
+        for index in node_li.iter().copied() {
+          let value = self.row_li.get(index)?.get(path.col_slot as usize)?;
+          if value.is_null() {
+            return None;
+          }
+          out.push_str(&path.sep);
+          out.push_str(&datum_text(value));
         }
-        Some(format!("{parent}{}{}", path.sep, datum_text(value)))
+        Some(out)
       })
       .collect()
   }
@@ -317,12 +467,12 @@ impl HierarchyExec {
   fn sort_sibling_li<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     index_li: &mut [usize],
-    row_li: &[DataRow],
     ctx: &ExecContext<D, P>,
   ) -> Result<()> {
     let mut keyed = Vec::with_capacity(index_li.len());
     for index in index_li.iter().copied() {
-      let row = row_li
+      let row = self
+        .row_li
         .get(index)
         .ok_or(Error::Invalid("hierarchy sibling index is out of range"))?;
       let mut key_li = Vec::with_capacity(self.cfg.sibling_key_li.len());

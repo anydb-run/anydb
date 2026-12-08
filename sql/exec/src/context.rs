@@ -16,6 +16,7 @@ use ihash::HashMap;
 
 use crate::{
   chunk::{DataChunk, DataRow},
+  dml::AutoIdCache,
   error::{Error, Result},
   eval::{NoSysViewProvider, SysEvalHost, SysViewHostSpi},
   sequence::SequenceState,
@@ -176,6 +177,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi> {
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
   /// Sequence values shared by consecutive statements of one session.
   pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
+  /// Distributed identifier allocator shared with the enclosing engine.
+  pub auto_id: Option<Rc<AutoIdCache>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }
@@ -210,6 +213,7 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
       sys_host: None,
       effect: None,
       sequence_state: None,
+      auto_id: None,
       _dialect: PhantomData,
     }
   }
@@ -239,6 +243,13 @@ impl<D: SqlDialect, P: SysViewHostSpi> ExecContext<D, P> {
   #[inline]
   pub fn sequence_state(&self) -> Option<&Rc<RefCell<SequenceState>>> {
     self.sequence_state.as_ref()
+  }
+
+  /// Attaches the distributed identifier allocator of the enclosing engine.
+  #[must_use]
+  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache>) -> Self {
+    self.auto_id = Some(auto_id);
+    self
   }
 
   /// Bound session effect collector.

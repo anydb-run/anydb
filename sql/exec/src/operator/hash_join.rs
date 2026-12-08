@@ -237,7 +237,7 @@ impl HashJoinExec {
     key_li: &[ScalarExpr],
     ctx: &ExecContext<D, P>,
   ) -> Result<Option<u64>> {
-    let mut out = Vec::with_capacity(key_li.len() * 16);
+    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     for (idx, key) in key_li.iter().enumerate() {
       let value = key.eval_in(row, ctx)?;
       if value.is_null() {

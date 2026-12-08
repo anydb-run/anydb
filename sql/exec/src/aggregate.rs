@@ -26,7 +26,7 @@ use crate::{
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, collect_all_async, encode_row_key_into_small, next_boxed},
-  spill::{MemSpillDevice, RunFilterKind, SpillBackend, SpillManager},
+  spill::{RunFilterKind, SpillBackend, SpillManager},
 };
 
 include!("aggregate/state.rs");

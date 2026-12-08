@@ -584,3 +584,81 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
+  let store = TableStore::new(table_meta(), ColId::new(1))?;
+  let cluster = MockCluster::new();
+  let auto = deferred_auto_id(
+    auto_id_cache(&cluster)?,
+    AutoIdKey::column(1, 2, 0, 3).expect("column key"),
+    AutoIdKind::Int8,
+    2,
+    true,
+  );
+  let projection = vec![ColId::new(1), ColId::new(2), ColId::new(3)];
+  let arbiter = [ColId::new(1)];
+  let free = ConflictSpec {
+    action: ConflictActionSpec::Update {
+      set_li: vec![(1, ScalarExpr::Const(text("x")))],
+      where_clause: None,
+    },
+    using_filter: None,
+    check: None,
+    skip_unchanged_update: false,
+    allow_repeat_update: false,
+  };
+  let host = DmlHost::new(&store);
+  assert!(
+    host.defer_auto_id(&auto, Some(&free), None, &projection, &[ColId::new(1)]),
+    "a column outside every probe key may wait for the probe"
+  );
+  assert!(
+    host.defer_auto_id(&auto, Some(&free), Some(&[]), &projection, &[ColId::new(1)]),
+    "an empty arbiter leaves the physical probe keys in charge"
+  );
+  assert!(
+    host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
+    "an unrelated update may wait for the probe"
+  );
+  assert!(
+    !host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(3)]),
+    "a primary-key identity value is needed before the probe"
+  );
+  assert!(
+    !host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&[ColId::new(3)]),
+      &projection,
+      &[ColId::new(1)]
+    ),
+    "an arbiter naming the identity column is value-dependent"
+  );
+  let writes_auto = ConflictSpec {
+    action: ConflictActionSpec::Update {
+      set_li: vec![(2, ScalarExpr::Col(5))],
+      where_clause: None,
+    },
+    ..free.clone()
+  };
+  assert!(
+    !host.defer_auto_id(&auto, Some(&writes_auto), Some(&arbiter), &projection, &[ColId::new(1)]),
+    "EXCLUDED.<id> must exist before the conflict probe"
+  );
+
+  let mut meta = table_meta();
+  meta.column_li[2].attgenerated = GeneratedKind::Stored;
+  let generated = TableStore::new(meta, ColId::new(1))?;
+  assert!(
+    !DmlHost::new(&generated).defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)],
+    ),
+    "a generated column is never allocated by the identity path"
+  );
+  Ok(())
+}

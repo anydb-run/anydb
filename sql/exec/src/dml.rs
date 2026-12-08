@@ -1,6 +1,6 @@
 //! `INSERT ... ON CONFLICT` execution with deferred AutoID allocation.
 
-use core::{mem::size_of, slice::from_ref};
+use core::{future::Future, mem::size_of, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
@@ -23,6 +23,8 @@ use crate::{
   runtime_filter::canonical_encode,
   scan::{datum_to_i64, encode_pk_handle_for_col_li, pk_col_li, project_row},
 };
+
+include!("dml/host.rs");
 
 include!("dml/autoid.rs");
 

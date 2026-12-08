@@ -7,8 +7,8 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder, NoSysViewProvider,
-  PhysExec, Predicate, ValuesExec, compile,
+  DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, HierarchyCfg, HierarchyExec, LeafBuilder,
+  NoSysViewProvider, PhysExec, Predicate, ValuesExec, compile,
 };
 use anydb_plan::{
   BindContext, CatalogSnapshotView, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID,
@@ -314,6 +314,51 @@ fn a_leaf_at_the_depth_limit_is_not_an_error() -> TestResult {
         OwnedDatum::Bool(false),
       ]]
     );
+    Ok(())
+  })
+}
+
+#[test]
+fn hierarchy_streams_bounded_chunks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let row_cnt = DEFAULT_CHUNK_ROW_CNT * 2 + 7;
+    let row_li = (0..row_cnt)
+      .map(|value| vec![OwnedDatum::Int8(i64::try_from(value).unwrap_or(0))])
+      .collect();
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      row_li,
+    )));
+    let cfg = HierarchyCfg {
+      out_ty: vec![
+        SqlType::Int8,
+        SqlType::Int8,
+        SqlType::Int8,
+        SqlType::Bool,
+        SqlType::Bool,
+      ],
+      base_width: 1,
+      start_with: None,
+      connect_by: Predicate::always(false),
+      nocycle: false,
+      path_li: Vec::new(),
+      sibling_key_li: Vec::new(),
+      max_depth: 1,
+      uses_prior: false,
+    };
+    let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
+    let mut ctx = ExecContext::<OracleDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    let mut chunk_cnt = 0;
+    let mut total = 0;
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      assert!(chunk.row_len() <= DEFAULT_CHUNK_ROW_CNT);
+      assert!(!chunk.is_empty());
+      chunk_cnt += 1;
+      total += chunk.row_len();
+    }
+    assert_eq!(total, row_cnt);
+    assert_eq!(chunk_cnt, 3);
     Ok(())
   })
 }

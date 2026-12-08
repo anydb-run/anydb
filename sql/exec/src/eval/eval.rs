@@ -474,22 +474,33 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     .saturating_add(1)
     .max(eval_input.slot.param_li.len())
     .min(plan.slot_li.len());
-  let mut lane_owned: SmallVec<[OwnedDatum; LANE_INLINE_CNT]> = SmallVec::with_capacity(needed);
-  for (entry, literal) in plan
-    .slot_li
-    .iter()
-    .take(needed)
-    .zip(&scratch.literal_li[..needed])
-  {
-    lane_owned.push(slot_owned_with_override(
-      entry,
-      literal.as_ref(),
-      eval_input.slot,
-      override_kind,
-    )?);
-  }
-  let lane: SmallVec<[Datum<'_>; LANE_INLINE_CNT]> =
-    lane_owned.iter().map(OwnedDatum::as_datum).collect();
+  let slot_li = &plan.slot_li[..needed];
+  let literal_li = &scratch.literal_li[..needed];
+  // Literal, parameter, aggregate and window slots borrow directly from the
+  // plan or the slot value; only shared subquery and outer-row cells need an
+  // owned copy because their `RefCell` borrow cannot outlive this expression.
+  let borrowed = override_kind.is_none()
+    && eval_input.slot.subquery_shared.is_none()
+    && eval_input.slot.outer_shared.is_none();
+  let mut lane_owned: SmallVec<[OwnedDatum; LANE_INLINE_CNT]> = SmallVec::new();
+  let lane: SmallVec<[Datum<'_>; LANE_INLINE_CNT]> = if borrowed {
+    slot_li
+      .iter()
+      .zip(literal_li)
+      .map(|(entry, literal)| slot_datum(entry, literal.as_ref(), eval_input.slot))
+      .collect::<Result<_>>()?
+  } else {
+    lane_owned.reserve(needed);
+    for (entry, literal) in slot_li.iter().zip(literal_li) {
+      lane_owned.push(slot_owned_with_override(
+        entry,
+        literal.as_ref(),
+        eval_input.slot,
+        override_kind,
+      )?);
+    }
+    lane_owned.iter().map(OwnedDatum::as_datum).collect()
+  };
   if !meta.has_sys {
     let ir: ExprIr<'a> = plan.expr;
     let ctx = bind_effect(

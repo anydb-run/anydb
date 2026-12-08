@@ -270,3 +270,23 @@ fn executor_type_layout_budget() {
   assert!(size_of::<Error>() <= 64);
   assert!(size_of::<PhysExec>() <= 384);
 }
+
+#[test]
+fn pull_future_stays_small() -> TestResult {
+  use core::mem::size_of_val;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Heavy operators pull through a `#[inline(never)]` boxed helper, so the
+    // root future keeps only the helper pointer instead of every operator
+    // state machine. The bound catches a regression back to a 126 KiB frame.
+    let mut exec = PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![int(&[1])],
+    ));
+    let mut context = ctx();
+    let fut = exec.next_chunk(&mut context);
+    assert!(size_of_val(&fut) <= 1024, "pull future is too large");
+    drop(fut);
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
