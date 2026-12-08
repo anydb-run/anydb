@@ -136,6 +136,12 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
     let lower = text.to_ascii_lowercase();
     match action.kind {
       AlterActionKind::RowLevelSecurity => {
+        super::database_role::require_table_owner(
+          auth,
+          embed.meta.owner,
+          &table_name,
+          "change row level security",
+        )?;
         if lower.contains("disable") {
           embed.meta.rls = false;
         } else if lower.contains("no force") {

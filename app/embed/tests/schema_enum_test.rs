@@ -100,7 +100,12 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
         "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname",
       )
       .await?,
-      vec![String::from("app"), String::from("public")]
+      vec![
+        String::from("app"),
+        String::from("information_schema"),
+        String::from("pg_catalog"),
+        String::from("public"),
+      ]
     );
     assert_eq!(
       row_text_li(
@@ -108,7 +113,12 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
         "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name",
       )
       .await?,
-      vec![String::from("app"), String::from("public")]
+      vec![
+        String::from("app"),
+        String::from("information_schema"),
+        String::from("pg_catalog"),
+        String::from("public"),
+      ]
     );
     exec(&mut session, "SET search_path = public").await?;
     assert_eq!(

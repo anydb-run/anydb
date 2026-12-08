@@ -35,27 +35,6 @@ pub(crate) fn try_exec_repl_pub_query(
   let flat: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
   let lower = flat.to_ascii_lowercase();
 
-  // 0. `SELECT pg_catalog.set_config('search_path', '', false)` from libpqwalrcv_connect
-  if (lower.starts_with("select pg_catalog.set_config(") || lower.starts_with("select set_config("))
-    && lower.contains("'search_path'")
-  {
-    let val = flat
-      .find('(')
-      .and_then(|open| {
-        parse_quoted_list_until_close(&flat[open + 1..])
-          .into_iter()
-          .nth(1)
-      })
-      .unwrap_or_default();
-    return Some(ReplPubResult {
-      col_name_li: vec![String::from("set_config")],
-      col_ty_li: vec![SqlType::Text],
-      col_fmt_li: vec![FormatCode::Text],
-      row_li: vec![vec![Some(val.into_bytes())]],
-      tag: String::from("SELECT 1"),
-    });
-  }
-
   // 1. `SELECT pg_is_in_recovery()`
   if lower == "select pg_is_in_recovery()" || lower == "select pg_catalog.pg_is_in_recovery()" {
     return Some(ReplPubResult {

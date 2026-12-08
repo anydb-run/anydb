@@ -109,7 +109,10 @@ impl EmbedSqlSession {
       bypass_rls: self.bypass_rls,
       scope: self.auth.scope,
     };
-    let mut raw_plan = bind_sql(catalog, ctx, role, sql).map_err(plan_diag)?;
+    // `session_user` must keep following the login role even after `SET ROLE`;
+    // the binder would otherwise fold it to the effective role.
+    let rewritten = rewrite_session_user(sql);
+    let mut raw_plan = bind_sql(catalog, ctx, role, rewritten.as_ref()).map_err(plan_diag)?;
     let _ = prune_columns(&mut raw_plan);
     let plan = Rc::new(raw_plan);
     let can_fast_exec = is_query_or_dml_plan(&plan)

@@ -114,6 +114,24 @@ impl GucState {
     self.local_order.clear();
   }
 
+  /// Every visible setting, with the transaction-local overlay applied.
+  pub fn visible_li(&self) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = self
+      .session_order
+      .iter()
+      .filter_map(|name| self.get(name).map(|value| (name.clone(), value.to_owned())))
+      .collect();
+    for name in &self.local_order {
+      if let Some(value) = self.local_map.get(name) {
+        match out.iter_mut().find(|(key, _)| key == name) {
+          Some(entry) => entry.1.clone_from(value),
+          None => out.push((name.clone(), value.clone())),
+        }
+      }
+    }
+    out
+  }
+
   /// Renders every visible setting as `name=value` lines.
   pub fn render(&self) -> String {
     let mut out = String::new();

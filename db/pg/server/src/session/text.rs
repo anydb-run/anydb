@@ -14,6 +14,9 @@ use crate::{
   query::{PrepEntry, PrepTable},
 };
 
+/// Hard cap on named prepared statements per connection.
+pub(crate) const PREP_CAP: usize = 1_024;
+
 /// Whether one simple-query fragment may join an implicit batch transaction.
 pub(super) fn sql_is_batchable(sql: &str) -> bool {
   let first = sql
@@ -137,28 +140,178 @@ pub fn show_setting_key(sql: &str) -> Option<String> {
   })
 }
 
-/// Removes SQL line and block comments before a cheap word scan.
+/// Removes SQL line comments and nested block comments before a word scan.
+///
+/// Quoted literals, quoted identifiers and dollar-quoted bodies are preserved
+/// verbatim, and non-ASCII text is copied by `char` so multi-byte UTF-8 never
+/// turns into mojibake (the previous byte-to-`char` cast did).
 pub(super) fn strip_sql_comments(sql: &str) -> String {
   let raw = sql.as_bytes();
+  if !sql.contains("--") && !sql.contains("/*") {
+    return sql.to_owned();
+  }
   let mut out = String::with_capacity(sql.len());
-  let mut pos = 0;
-  while pos < raw.len() {
-    if raw[pos] == b'-' && raw.get(pos + 1) == Some(&b'-') {
-      while pos < raw.len() && raw[pos] != b'\n' {
-        pos += 1;
+  let mut idx = 0;
+  let mut block_depth = 0_u32;
+  let mut in_single = false;
+  let mut in_escape_single = false;
+  let mut in_double = false;
+  let mut dollar_tag: Option<usize> = None;
+
+  while idx < raw.len() {
+    if block_depth > 0 {
+      if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+        block_depth = block_depth.saturating_add(1);
+        idx += 2;
+      } else if raw[idx] == b'*' && raw.get(idx + 1) == Some(&b'/') {
+        block_depth -= 1;
+        idx += 2;
+        if block_depth == 0 {
+          out.push(' ');
+        }
+      } else {
+        idx += next_char_len(sql, idx);
       }
-    } else if raw[pos] == b'/' && raw.get(pos + 1) == Some(&b'*') {
-      pos += 2;
-      while pos + 1 < raw.len() && !(raw[pos] == b'*' && raw[pos + 1] == b'/') {
-        pos += 1;
-      }
-      pos = (pos + 2).min(raw.len());
-    } else {
-      out.push(raw[pos] as char);
-      pos += 1;
+      continue;
     }
+
+    if let Some(tag_len) = dollar_tag {
+      let tag = &sql[idx - tag_len..idx];
+      if sql[idx..].starts_with(tag) {
+        out.push_str(tag);
+        idx += tag_len;
+        dollar_tag = None;
+        continue;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      continue;
+    }
+
+    if in_single {
+      if in_escape_single && raw[idx] == b'\\' {
+        out.push('\\');
+        idx += 1;
+        if idx < raw.len() {
+          let ch = sql[idx..].chars().next().unwrap_or('\0');
+          out.push(ch);
+          idx += ch.len_utf8();
+        }
+        continue;
+      }
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '\'' {
+        if raw.get(idx) == Some(&b'\'') {
+          out.push('\'');
+          idx += 1;
+        } else {
+          in_single = false;
+          in_escape_single = false;
+        }
+      }
+      continue;
+    }
+
+    if in_double {
+      let ch = sql[idx..].chars().next().unwrap_or('\0');
+      out.push(ch);
+      idx += ch.len_utf8();
+      if ch == '"' {
+        if raw.get(idx) == Some(&b'"') {
+          out.push('"');
+          idx += 1;
+        } else {
+          in_double = false;
+        }
+      }
+      continue;
+    }
+
+    if raw[idx] == b'-' && raw.get(idx + 1) == Some(&b'-') {
+      idx += 2;
+      while idx < raw.len() && raw[idx] != b'\n' {
+        idx += next_char_len(sql, idx);
+      }
+      if idx < raw.len() {
+        out.push('\n');
+        idx += 1;
+      }
+      continue;
+    }
+
+    if raw[idx] == b'/' && raw.get(idx + 1) == Some(&b'*') {
+      block_depth = 1;
+      idx += 2;
+      continue;
+    }
+
+    if (raw[idx] == b'e' || raw[idx] == b'E')
+      && raw.get(idx + 1) == Some(&b'\'')
+      && (idx == 0 || !(raw[idx - 1].is_ascii_alphanumeric() || raw[idx - 1] == b'_'))
+    {
+      in_single = true;
+      in_escape_single = true;
+      out.push(raw[idx] as char);
+      out.push('\'');
+      idx += 2;
+      continue;
+    }
+
+    if raw[idx] == b'\'' {
+      in_single = true;
+      in_escape_single = false;
+      out.push('\'');
+      idx += 1;
+      continue;
+    }
+
+    if raw[idx] == b'"' {
+      in_double = true;
+      out.push('"');
+      idx += 1;
+      continue;
+    }
+
+    if raw[idx] == b'$'
+      && let Some(tag_len) = dollar_tag_len(&sql[idx..])
+    {
+      let tag = &sql[idx..idx + tag_len];
+      out.push_str(tag);
+      idx += tag_len;
+      dollar_tag = Some(tag_len);
+      continue;
+    }
+
+    let ch = sql[idx..].chars().next().unwrap_or('\0');
+    out.push(ch);
+    idx += ch.len_utf8();
   }
   out
+}
+
+/// Byte length of the next UTF-8 scalar; a malformed byte advances by one.
+fn next_char_len(sql: &str, idx: usize) -> usize {
+  sql[idx..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Length of a `$tag$` opening delimiter at the start of `text`.
+fn dollar_tag_len(text: &str) -> Option<usize> {
+  let byte_li = text.as_bytes();
+  if byte_li.first() != Some(&b'$') {
+    return None;
+  }
+  for (idx, byte) in byte_li.iter().enumerate().skip(1) {
+    if *byte == b'$' {
+      return Some(idx + 1);
+    }
+    if !(byte.is_ascii_alphanumeric() || *byte == b'_') {
+      return None;
+    }
+  }
+  None
 }
 
 /// Sends the single text column a `SHOW` statement returns.

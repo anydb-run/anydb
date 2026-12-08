@@ -81,6 +81,10 @@ pub trait MetaSource {
   ) -> Option<EnumTypeMeta> {
     None
   }
+  /// Role membership pairs `(granted role, member role)` of one tenant.
+  fn role_member_li(&self, _tenant: TenantId) -> &[(String, String)] {
+    &[]
+  }
   /// Role at `index` in the tenant role namespace.
   ///
   /// Sources without role metadata return `None`; the scanner then falls back

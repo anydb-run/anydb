@@ -114,7 +114,7 @@ const PARAM_BURST: [(&str, &str); 11] = [
 const SCRAM_ITERATION_CNT: &str = "4096";
 
 /// Startup parameters forwarded to the executor as session GUCs.
-const STARTUP_GUC_LI: [&str; 8] = [
+const STARTUP_GUC_LI: &[&str] = &[
   "application_name",
   "client_encoding",
   "DateStyle",
@@ -123,6 +123,11 @@ const STARTUP_GUC_LI: [&str; 8] = [
   "standard_conforming_strings",
   "extra_float_digits",
   "session_replication_role",
+  "statement_timeout",
+  "lock_timeout",
+  "idle_in_transaction_session_timeout",
+  "default_transaction_read_only",
+  "IntervalStyle",
 ];
 
 /// `ReadyForQuery('I')` frame emitted by an in-place `Sync`.

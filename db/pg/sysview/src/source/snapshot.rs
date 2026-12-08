@@ -48,6 +48,7 @@ pub struct SnapshotSource {
   pub(super) schema_key_set: HashSet<(u64, u64, u64)>,
   pub(super) schema_db_map: HashMap<u64, DatabaseId>,
   pub(super) role_li: Vec<RoleMeta>,
+  pub(super) role_member_li: Vec<(String, String)>,
   pub(super) role_oid_index: RoleOidIndex,
   pub(super) role_id_index: RoleIdIndex,
   pub(super) role_index: RoleIndex,
@@ -109,6 +110,7 @@ impl SnapshotSource {
       schema_key_set: HashSet::new(),
       schema_db_map: HashMap::new(),
       role_li: Vec::new(),
+      role_member_li: Vec::new(),
       role_oid_index: HashMap::new(),
       role_id_index: HashMap::new(),
       role_index: HashMap::new(),
@@ -127,6 +129,13 @@ impl SnapshotSource {
     };
     source.rebuild_index();
     source
+  }
+
+  /// Attaches the tenant role membership pairs `(granted role, member role)`.
+  #[must_use]
+  pub fn with_role_member_li(mut self, role_member_li: Vec<(String, String)>) -> Self {
+    self.role_member_li = role_member_li;
+    self
   }
 
   /// Attaches user-defined enum type rows.

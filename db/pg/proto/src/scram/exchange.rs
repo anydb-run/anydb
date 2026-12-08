@@ -89,15 +89,25 @@ impl<'a> ServerExchange<'a> {
   /// Consumes the handshake state, so a repeated call is rejected instead of
   /// probing the same nonce again.
   pub fn client_final(&mut self, input: &str) -> ScramResult<String> {
+    // Every failure burns the handshake: a failed exchange must never be
+    // retried against the same server nonce.
+    let client_final = match ClientFinalMessage::parse(input) {
+      Ok(client_final) => client_final,
+      Err(err) => {
+        self.state = ServerState::Done;
+        return Err(err);
+      }
+    };
     let ServerState::Sent(state) = &self.state else {
       return Err(ScramError::BadState);
     };
-    let client_final = ClientFinalMessage::parse(input)?;
 
     if client_final.channel_binding != state.channel_binding {
+      self.state = ServerState::Done;
       return Err(ScramError::ChannelBinding);
     }
     if client_final.nonce != state.combined_nonce {
+      self.state = ServerState::Done;
       return Err(ScramError::NonceMismatch);
     }
 
@@ -108,7 +118,13 @@ impl<'a> ServerExchange<'a> {
       b",",
       client_final.without_proof.as_bytes(),
     ];
-    let signature = self.secret.finish(&auth_part_li, &client_final.proof)?;
+    let signature = match self.secret.finish(&auth_part_li, &client_final.proof) {
+      Ok(signature) => signature,
+      Err(err) => {
+        self.state = ServerState::Done;
+        return Err(err);
+      }
+    };
     self.state = ServerState::Done;
     let mut out = String::from("v=");
     base64_encode_into(&signature, &mut out);

@@ -33,8 +33,10 @@ pub struct SessionAuth {
   pub db_name: String,
   /// Tenant name.
   pub tenant_name: String,
-  /// Role name.
+  /// Role name of the effective role (`current_user`).
   pub user_name: String,
+  /// Login role name preserved across `SET ROLE` (`session_user`).
+  pub login_user_name: String,
   /// Whether the role is a superuser.
   pub is_superuser: bool,
   /// Whether the role carries `BYPASSRLS`.
@@ -51,6 +53,7 @@ impl SessionAuth {
     tenant_name: impl Into<String>,
     user_name: impl Into<String>,
   ) -> Self {
+    let user_name = user_name.into();
     Self {
       tenant_id,
       db_id,
@@ -58,7 +61,8 @@ impl SessionAuth {
       scope: RoleScope::DatabaseScoped,
       db_name: db_name.into(),
       tenant_name: tenant_name.into(),
-      user_name: user_name.into(),
+      login_user_name: user_name.clone(),
+      user_name,
       is_superuser: false,
       bypass_rls: false,
     }
@@ -75,6 +79,13 @@ impl SessionAuth {
   #[must_use]
   pub const fn with_scope(mut self, scope: RoleScope) -> Self {
     self.scope = scope;
+    self
+  }
+
+  /// Records the login role name that `session_user` must keep after `SET ROLE`.
+  #[must_use]
+  pub fn with_login_user(mut self, login_user_name: impl Into<String>) -> Self {
+    self.login_user_name = login_user_name.into();
     self
   }
 

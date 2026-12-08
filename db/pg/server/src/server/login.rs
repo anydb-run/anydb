@@ -207,9 +207,12 @@ where
       rem,
       race_cancel(abort, async {
         for (name, value) in req.param.iter() {
+          // PostgreSQL accepts a built-in GUC or a dotted custom GUC directly
+          // in the startup packet; everything else is ignored.
           if STARTUP_GUC_LI
             .iter()
             .any(|known| known.eq_ignore_ascii_case(name))
+            || name.contains('.')
           {
             session.set_guc(name, value).await?;
           }
@@ -245,6 +248,17 @@ where
       }
     }
 
+    // A replication connection is a privileged login, not just a GUC.
+    if req.replication() && !session_auth.can_replicate && !session_auth.is_superuser {
+      self.registry.remove(pid);
+      self.release_guard(guard).await;
+      reject(
+        &mut conn,
+        &PgDiag::new("42501", "permission denied for replication connection"),
+      )
+      .await?;
+      return Ok(None);
+    }
     let repl = if req.replication() {
       let rem = deadline.saturating_duration_since(Instant::now());
       match timeout(

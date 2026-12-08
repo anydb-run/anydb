@@ -212,6 +212,7 @@ impl EmbedSqlSession {
           let bridge_owned = txn_rc.as_ref().map(|rc| BridgeCtx {
             engine: &self.engine,
             auth: &self.auth,
+            login_role_name: self.login_auth.role_name.as_str(),
             bypass_rls: self.bypass_rls,
             txn: Rc::clone(rc),
             overlay_empty,
@@ -247,9 +248,6 @@ impl EmbedSqlSession {
           ))
           .await
         };
-        for (key, value) in ddl_guc_update_li.borrow_mut().drain(..) {
-          self.guc.insert(key, value);
-        }
         match ddl_outcome {
           Ok(Some(tag)) => {
             if !explicit {
@@ -263,6 +261,8 @@ impl EmbedSqlSession {
               }
               self.release_xact_advisory().await;
             }
+            let guc_write_li = take(&mut *ddl_guc_update_li.borrow_mut());
+            self.apply_guc_write_li(guc_write_li, budget).await?;
             // Publish the new epoch only after the storage commit succeeded.
             self.engine.bump_catalog_epoch();
             self.cached_catalog = None;

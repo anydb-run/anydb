@@ -14,6 +14,7 @@ pub(crate) fn has_unique_conflict(
   meta: &TableMeta,
   row_li: &[DataRow],
   candidate: &[OwnedDatum],
+  skip: Option<usize>,
 ) -> bool {
   for constraint in &meta.constraint_li {
     if !constraint.conenforced
@@ -25,7 +26,7 @@ pub(crate) fn has_unique_conflict(
       continue;
     }
     if let Some(idx_li) = resolve_col_idx_li(meta, &constraint.col_li)
-      && tuple_conflict(&idx_li, false, row_li, candidate)
+      && tuple_conflict(&idx_li, false, row_li, candidate, skip)
     {
       return true;
     }
@@ -40,7 +41,7 @@ pub(crate) fn has_unique_conflict(
       continue;
     }
     if let Some(idx_li) = resolve_col_idx_li(meta, &index.key_col_li)
-      && tuple_conflict(&idx_li, index.nulls_not_distinct, row_li, candidate)
+      && tuple_conflict(&idx_li, index.nulls_not_distinct, row_li, candidate, skip)
     {
       return true;
     }
@@ -65,6 +66,7 @@ pub(crate) fn tuple_conflict(
   nulls_not_distinct: bool,
   row_li: &[DataRow],
   candidate: &[OwnedDatum],
+  skip: Option<usize>,
 ) -> bool {
   if !nulls_not_distinct
     && idx_li
@@ -73,11 +75,12 @@ pub(crate) fn tuple_conflict(
   {
     return false;
   }
-  row_li.iter().any(|existing| {
-    idx_li.iter().all(|&idx| {
-      existing.get(idx) == candidate.get(idx)
-        && (nulls_not_distinct || candidate.get(idx).is_some_and(|d| !d.is_null()))
-    })
+  row_li.iter().enumerate().any(|(pos, existing)| {
+    Some(pos) != skip
+      && idx_li.iter().all(|&idx| {
+        existing.get(idx) == candidate.get(idx)
+          && (nulls_not_distinct || candidate.get(idx).is_some_and(|d| !d.is_null()))
+      })
   })
 }
 

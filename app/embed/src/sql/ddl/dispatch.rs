@@ -9,6 +9,7 @@ use super::{
   },
   database_role::{
     exec_alter_database, exec_alter_role, exec_create_role, exec_drop_database, exec_drop_role,
+    require_superuser, require_tenant_admin,
   },
   drop::{exec_drop, exec_truncate},
   extension::{ExtCreateReq, exec_create_extension},
@@ -92,6 +93,7 @@ pub(crate) async fn try_exec_ddl(
     let tag = match parsed.stmt(stmt_id) {
       Stmt::Create(create) => match &create.object {
         CreateObject::Tenant(def) => {
+          require_superuser(auth, "create tenant")?;
           let name = node_list_name(arena, def.name)?;
           pinned(|| engine.create_tenant_budget(&name, engine.default_tenant_timeout, budget))
             .await
@@ -99,6 +101,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE TENANT"))
         }
         CreateObject::Database(def) => {
+          require_tenant_admin(auth, "create database")?;
           let name = node_list_name(arena, def.name)?;
           if engine
             .dir

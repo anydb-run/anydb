@@ -322,6 +322,8 @@ impl ReplBackend for EmbedReplBackend {
     let mut meta_li = Vec::new();
     for event in &batch.event_li {
       if let Some(inv) = MetaStream::invalidation(event)
+        && inv.tenant_id == self.tenant_id
+        && inv.db_id == self.db_id
         && let Some(dir) = &self.dir
         && let Some((_, table)) = dir
           .borrow()
@@ -334,6 +336,8 @@ impl ReplBackend for EmbedReplBackend {
           scope_id: table.meta.scope_id.map(|s| s.get()),
         });
       } else if let Some((t_id, d_id, _, tbl_id)) = parse_obj_key(&event.key)
+        && t_id == self.tenant_id
+        && d_id == self.db_id
         && let Some(dir) = &self.dir
         && let Some(tbl) = dir.borrow().table_by_id(
           TenantId::new(t_id),
@@ -385,8 +389,14 @@ impl ReplBackend for EmbedReplBackend {
         ReplWrite::Delete { key } => txn.delete(key).map_err(backend)?,
       }
     }
-    txn.commit().await.map_err(backend)?;
-    Ok(true)
+    match txn.commit().await {
+      Ok(_) => Ok(true),
+      // A concurrent writer won the optimistic check: report the lost race as
+      // `false` so the caller retries instead of surfacing a backend error.
+      Err(AnydbStoreError::Kv(err)) if is_cas_conflict(&err) => Ok(false),
+      Err(AnydbStoreError::Serialization(_)) => Ok(false),
+      Err(err) => Err(backend(err)),
+    }
   }
 
   async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {
@@ -474,11 +484,15 @@ impl ReplBackend for EmbedReplBackend {
       {
         matched_pub = true;
         for (_, table) in dir.table_li(self.tenant(), self.database()) {
+          let schema = dir
+            .schema_by_id(self.tenant(), self.database(), table.meta.schema_id)
+            .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
+          let qualified = format!("{schema}.{}", table.meta.name);
           let included = pub_entry.all_table
-            || pub_entry
-              .table_name_li
-              .iter()
-              .any(|t| t.eq_ignore_ascii_case(table.meta.name.as_str()));
+            || pub_entry.table_name_li.iter().any(|name| {
+              name.eq_ignore_ascii_case(&qualified)
+                || name.eq_ignore_ascii_case(table.meta.name.as_str())
+            });
           if included && !out.contains(&table.meta.pg_oid) {
             out.push(table.meta.pg_oid);
           }
@@ -489,10 +503,13 @@ impl ReplBackend for EmbedReplBackend {
       return Ok(Some(out));
     }
     for (_, table) in dir.table_li(self.tenant(), self.database()) {
-      if name_li
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(table.meta.name.as_str()))
-      {
+      let schema = dir
+        .schema_by_id(self.tenant(), self.database(), table.meta.schema_id)
+        .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
+      let qualified = format!("{schema}.{}", table.meta.name);
+      if name_li.iter().any(|name| {
+        name.eq_ignore_ascii_case(&qualified) || name.eq_ignore_ascii_case(table.meta.name.as_str())
+      }) {
         out.push(table.meta.pg_oid);
       }
     }

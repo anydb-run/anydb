@@ -17,6 +17,7 @@ use anydb_pg_gen::{
   pg_get_functiondef, pg_get_indexdef, pg_get_partbounddef, pg_get_partkeydef, pg_get_ruledef,
   pg_get_triggerdef, pg_get_viewdef, quote_ident, quote_literal,
 };
+use ihash::HashSet;
 
 use crate::{
   advisory::{
@@ -26,7 +27,7 @@ use crate::{
   error::{Error, Result},
   oid::snapshot_oid_map,
   relation::{INFORMATION_SCHEMA, PG_CATALOG, relation_by_oid, relation_in},
-  scan::{SysContext, effective_index_li},
+  scan::{GucWrite, SysContext, effective_index_li},
   source::{ActivityMeta, BackendSignal, BackendSignalKind, MetaSource, schema_pg_oid},
   usage,
 };
@@ -63,9 +64,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           self.current_schema_array(include_implicit)?,
         ))
       }
-      "current_user" | "session_user" | "current_role" | "user" => {
-        Ok(datum::text(&self.ctx.session.user_name))
-      }
+      "current_user" | "current_role" | "user" => Ok(datum::text(&self.ctx.session.user_name)),
+      "session_user" => Ok(datum::text(&self.ctx.session.login_user_name)),
       "current_tenant" => Ok(datum::text(&self.ctx.session.tenant_name)),
       "pg_backend_pid" => Ok(OwnedDatum::Int4(self.ctx.backend_pid)),
       "pg_is_in_recovery" | "pg_is_wal_replay_paused" => Ok(OwnedDatum::Bool(false)),
@@ -320,8 +320,21 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
             .map_or(Ok(OwnedDatum::Null), |oid| Ok(OwnedDatum::Oid(oid))),
         }
       }
-      "has_table_privilege"
-      | "has_database_privilege"
+      "has_table_privilege" | "has_column_privilege" | "has_any_column_privilege" => {
+        if arg_li.iter().any(OwnedDatum::is_null) {
+          return Ok(OwnedDatum::Null);
+        }
+        // Two-argument forms name the table first; the overloaded forms put
+        // the inspected role first.
+        let table_idx = match lower.as_str() {
+          "has_table_privilege" | "has_any_column_privilege" if arg_li.len() == 2 => 0,
+          "has_column_privilege" if arg_li.len() == 3 => 0,
+          _ => 1,
+        };
+        let oid = self.relation_oid_arg(arg_li.get(table_idx));
+        Ok(OwnedDatum::Bool(oid != 0 && self.relation_exists(oid)))
+      }
+      "has_database_privilege"
       | "has_schema_privilege"
       | "has_function_privilege"
       | "has_sequence_privilege"
@@ -329,17 +342,46 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
-        if lower == "has_table_privilege" {
-          let oid = match arg_li.first() {
-            Some(OwnedDatum::Text(name)) => self.regclass_oid(name.as_str()).unwrap_or(0),
-            Some(other) => datum::as_i64(other)
-              .and_then(|raw| u32::try_from(raw).ok())
-              .unwrap_or(0),
-            None => 0,
-          };
-          return Ok(OwnedDatum::Bool(oid != 0 && self.relation_exists(oid)));
-        }
         Ok(OwnedDatum::Bool(true))
+      }
+      "pg_table_is_visible" => {
+        if nullable(arg_li, 0) {
+          return Ok(OwnedDatum::Null);
+        }
+        let oid = self.uint_arg(arg_li, 0, "pg_table_is_visible")?;
+        Ok(OwnedDatum::Bool(self.relation_exists(oid)))
+      }
+      "pg_type_is_visible" => {
+        if nullable(arg_li, 0) {
+          return Ok(OwnedDatum::Null);
+        }
+        let oid = self.uint_arg(arg_li, 0, "pg_type_is_visible")?;
+        Ok(OwnedDatum::Bool(self.type_is_visible(oid)))
+      }
+      "pg_function_is_visible" => {
+        if nullable(arg_li, 0) {
+          return Ok(OwnedDatum::Null);
+        }
+        let oid = self.uint_arg(arg_li, 0, "pg_function_is_visible")?;
+        Ok(OwnedDatum::Bool(self.function_is_visible(oid)))
+      }
+      "parse_ident" => self.parse_ident(arg_li),
+      "pg_get_serial_sequence" => self.get_serial_sequence(arg_li),
+      "information_schema._pg_char_max_length" => {
+        if arg_li.iter().any(OwnedDatum::is_null) {
+          return Ok(OwnedDatum::Null);
+        }
+        let typid = self.uint_arg(arg_li, 0, "_pg_char_max_length")?;
+        let typmod = self.int_arg(arg_li, 1, "_pg_char_max_length")?;
+        Ok(match (typid, typmod) {
+          (1042 | 1043, mod_) if mod_ >= 4 => {
+            OwnedDatum::Int4(i32::try_from(mod_ - 4).unwrap_or(i32::MAX))
+          }
+          _ => OwnedDatum::Null,
+        })
+      }
+      "information_schema._pg_truetypid" | "information_schema._pg_truetypmod" => {
+        Ok(OwnedDatum::Null)
       }
       "obj_description" | "shobj_description" | "col_description" => Ok(OwnedDatum::Null),
       "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
@@ -445,6 +487,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 }
 
+mod misc;
 mod query;
 mod support;
 

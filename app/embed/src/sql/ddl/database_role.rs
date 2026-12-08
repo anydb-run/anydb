@@ -7,6 +7,47 @@ use super::{
   storage::drop_one_table_in,
 };
 
+/// Rejects a cluster-wide administrative command issued by a non-superuser.
+pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResult<()> {
+  if auth.is_superuser {
+    Ok(())
+  } else {
+    Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("permission denied to {action}"),
+    ))
+  }
+}
+
+/// Rejects a tenant-level administrative command issued by a database-scoped role.
+pub(super) fn require_tenant_admin(auth: &SessionIdentity, action: &str) -> PgResult<()> {
+  if auth.scope == RoleScope::DatabaseScoped {
+    Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("permission denied to {action}"),
+    ))
+  } else {
+    Ok(())
+  }
+}
+
+/// Rejects a policy or row-security change by a role that does not own `table`.
+pub(super) fn require_table_owner(
+  auth: &SessionIdentity,
+  owner: RoleId,
+  table: &str,
+  action: &str,
+) -> PgResult<()> {
+  if auth.is_superuser || owner == auth.role_id {
+    Ok(())
+  } else {
+    Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("must be owner of table {table} to {action}"),
+    ))
+  }
+}
+
 pub(super) async fn exec_alter_database(
   engine: &EngineCtx,
   auth: &SessionIdentity,
@@ -14,6 +55,7 @@ pub(super) async fn exec_alter_database(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  require_tenant_admin(auth, "alter database")?;
   let Some(db_id) = engine.dir.borrow().database(auth.tenant_id, name) else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_TABLE,
@@ -45,6 +87,20 @@ pub(super) async fn exec_alter_role(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let upper = sql.to_ascii_uppercase();
+  let self_target = name.eq_ignore_ascii_case(auth.role_name.as_str());
+  if !auth.is_superuser && !self_target {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("permission denied to alter role \"{name}\""),
+    ));
+  }
+  // Only a superuser may grant or revoke superuser and row-security bypass.
+  if !auth.is_superuser && (upper.contains("SUPERUSER") || upper.contains("BYPASSRLS")) {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied to alter role attributes",
+    ));
+  }
   let Ok(Some(mut role)) = engine
     .catalog
     .get_role_by_name(auth.tenant_id, name, budget)
@@ -110,6 +166,7 @@ pub(super) async fn exec_drop_database(
   drop: &DropStmt,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  require_tenant_admin(auth, "drop database")?;
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
     let Some(name) = parts.last().cloned() else {
@@ -230,6 +287,7 @@ pub(super) async fn exec_drop_role(
   drop: &DropStmt,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  require_tenant_admin(auth, "drop role")?;
   for id in arena.list_slice(drop.name_li) {
     let part_li = node_id_part_li(arena, *id);
     let Some(name) = part_li.last().cloned() else {
@@ -249,6 +307,12 @@ pub(super) async fn exec_drop_role(
         format!("role \"{name}\" does not exist"),
       ));
     };
+    if role.scope == RoleScope::ClusterSuperuser && !auth.is_superuser {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("permission denied to drop role \"{name}\""),
+      ));
+    }
     engine
       .drop_role_budget(auth.tenant_id, role.role_id, budget)
       .await
@@ -265,10 +329,21 @@ pub(super) async fn exec_create_role(
   def: &RoleDef,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let superuser = arena
-    .list_slice(def.option_li)
+  require_tenant_admin(auth, "create role")?;
+  let option_li = arena.list_slice(def.option_li);
+  let superuser = option_li
     .iter()
     .any(|id| node_name(arena, *id).is_some_and(|n| n.eq_ignore_ascii_case("superuser")));
+  let bypass_rls = option_li
+    .iter()
+    .any(|id| node_name(arena, *id).is_some_and(|n| n.eq_ignore_ascii_case("bypassrls")));
+  // A non-superuser must not mint a superuser or a row-security bypass role.
+  if (superuser || bypass_rls) && !auth.is_superuser {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied to create superuser role",
+    ));
+  }
   let scope = if superuser {
     RoleScope::ClusterSuperuser
   } else {

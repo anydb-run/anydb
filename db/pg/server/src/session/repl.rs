@@ -144,9 +144,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       // signals (or bytes are already buffered), `read_inbound_ready` reads the
       // complete frame unconditionally outside `select`, so `TransferGuard` can
       // never be dropped mid-transfer.
+      let driver_abort = self.driver_abort.clone();
       match select(
         self.conn.wait_readable(),
-        select(stream.next_frame(abort), abort.aborted()),
+        select(
+          stream.next_frame(abort),
+          select(abort.aborted(), driver_abort.aborted()),
+        ),
       )
       .await
       {
@@ -177,7 +181,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           let _ = stream.finish(abort).await;
           return Ok(Control::StopBatch);
         }
-        Either::Right(Either::Right(())) => {
+        Either::Right(Either::Right(_)) => {
           let _ = stream.finish(abort).await;
           return Ok(Control::Close);
         }

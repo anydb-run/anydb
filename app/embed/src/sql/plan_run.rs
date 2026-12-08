@@ -74,6 +74,7 @@ impl EmbedSqlSession {
       let bridge = BridgeCtx {
         engine: &self.engine,
         auth: &self.auth,
+        login_role_name: self.login_auth.role_name.as_str(),
         bypass_rls: self.bypass_rls,
         txn: txn_rc,
         overlay_empty,
@@ -159,9 +160,9 @@ impl EmbedSqlSession {
         None => exec_fut.await,
       };
       drop(bridge);
-      for (key, value) in guc_update_li.borrow_mut().drain(..) {
-        self.guc.insert(key, value);
-      }
+      // Staged `set_config` writes only reach the session when the statement
+      // succeeds, so a failed statement leaves no partially applied state.
+      let guc_write_li = take(&mut *guc_update_li.borrow_mut());
       // CPU accounting excludes the deferred sleep below.
       let elapsed = started.elapsed();
       self
@@ -208,6 +209,7 @@ impl EmbedSqlSession {
               &committed,
             );
           }
+          self.apply_guc_write_li(guc_write_li, budget).await?;
           self.metric.record_request();
           self.metric.record_auto_id(auto_id_fetch_cnt);
           self.auto_id_fetch_cnt = self.auto_id_fetch_cnt.saturating_add(auto_id_fetch_cnt);
@@ -260,7 +262,7 @@ impl EmbedSqlSession {
                 let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
                 let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
                 let start = self.out_flat_buf.len();
-                encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt);
+                encode_row_cell_into(&mut self.out_flat_buf, val, ty, fmt)?;
                 let len = self.out_flat_buf.len() - start;
                 let start = u32::try_from(start)
                   .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;

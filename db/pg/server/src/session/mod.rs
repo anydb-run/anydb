@@ -148,8 +148,8 @@ pub(crate) mod text;
 
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
 use text::{
-  has_unquoted_semicolon, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
-  show_setting_key, sql_is_batchable, sql_syncs_guc,
+  PREP_CAP, has_unquoted_semicolon, output_syncs_guc, prep_upsert, send_field_list,
+  send_show_description, show_setting_key, sql_is_batchable, sql_syncs_guc,
 };
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {

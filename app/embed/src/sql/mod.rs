@@ -27,22 +27,23 @@ use core::{
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, SchemaId, SqlType,
-  TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice, now_us,
+  ColId, DatabaseId, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
+  SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice,
+  now_us,
 };
 use anydb_catalog::{BoundedLru, DatabaseMeta, SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_fts::TiKvGinStore;
-use anydb_parser::{Expr, Parsed, Span, Stmt, StmtId, WithClause, parse};
+use anydb_parser::{CopyDirection, Expr, Literal, Parsed, Span, Stmt, StmtId, WithClause, parse};
 use anydb_pg_binder::{bind_sql, rls::Cmd as RlsCmd};
 use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
   SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
   SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION,
-  SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, DATE_STYLE, DecodeBuf, ExecOutput, FieldDescription,
@@ -57,7 +58,7 @@ use anydb_pg_server::notify::{
 };
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
-  RoleContext, StmtKind, opt::prune_columns,
+  RoleContext, StmtKind, opt::prune_columns, resolve_role_member,
 };
 use anydb_plpgsql::{
   ExprAst as PlExprAst, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
@@ -65,7 +66,7 @@ use anydb_plpgsql::{
 };
 use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
-use anydb_sysview::ReplicationSlotMeta;
+use anydb_sysview::{GucWrite, ReplicationSlotMeta};
 use anydb_usage::UsageSink;
 use hio::{
   Either, select, spawn_local,
@@ -109,6 +110,12 @@ pub const GUC_IDLE_SESSION: &str = "idle_session_timeout";
 pub const GUC_IDLE_TXN: &str = "idle_in_transaction_session_timeout";
 /// Fixed capacity of the per-session bound plan cache.
 const PLAN_CACHE_CAP: usize = 256;
+/// Hard cap on named prepared statements per session.
+const PREPARED_CAP: usize = 1_024;
+/// Hard cap on open portals per session.
+const PORTAL_CAP: usize = 1_024;
+/// Hard cap on the buffered `COPY FROM STDIN` payload before decoding.
+const COPY_IN_BUF_CAP: usize = 256 * 1_024 * 1_024;
 
 /// Builds and boxes one lazily created future outside the caller's async frame.
 ///
@@ -473,7 +480,11 @@ impl SqlCursor {
 pub struct EmbedSqlSession {
   engine: Rc<EngineCtx>,
   auth: SessionIdentity,
-  /// PostgreSQL row-level security bypass privilege of the authenticated role.
+  /// Immutable login identity restored by `RESET ROLE` and `session_user`.
+  login_auth: SessionIdentity,
+  /// Row-level security bypass privilege of the login role.
+  login_bypass_rls: bool,
+  /// PostgreSQL row-level security bypass privilege of the effective role.
   bypass_rls: bool,
   session_timeout: TimeoutCfg,
   txn: Option<Rc<Mutex<SqlTxn>>>,
@@ -559,6 +570,8 @@ enum LocalGucUndo {
   Timeout(TimeoutCfg),
   /// Previous `on_conflict_defer_autoid` flag.
   DeferAutoId(bool),
+  /// Previous effective role and its row-security bypass privilege.
+  Role(Box<SessionIdentity>, bool),
 }
 
 /// One `CREATE FUNCTION` / `CREATE PROCEDURE` staged for commit.

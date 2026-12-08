@@ -15,6 +15,39 @@ impl EmbedSqlSession {
     } else {
       false
     };
+    // `SET LOCAL` outside an explicit transaction is a no-op in PostgreSQL.
+    if is_local && self.txn_state != TransactionStatus::InTransaction {
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
+    if rest
+      .get(..4)
+      .is_some_and(|head| head.eq_ignore_ascii_case("role"))
+      && rest
+        .as_bytes()
+        .get(4)
+        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'=')
+    {
+      let tail = rest[4..].trim_start();
+      let tail = tail
+        .strip_prefix('=')
+        .map_or_else(
+          || {
+            tail
+              .get(..2)
+              .filter(|head| head.eq_ignore_ascii_case("to"))
+              .map_or(tail, |_| tail[2..].trim_start())
+          },
+          str::trim_start,
+        )
+        .trim_end_matches(';')
+        .trim();
+      let name = util::unquote(tail);
+      let name = (!name.is_empty() && !name.eq_ignore_ascii_case("none")).then_some(name);
+      self.switch_role(name, is_local, budget).await?;
+      self.out_tag = String::from("SET");
+      return Ok(());
+    }
     if rest
       .get(..11)
       .is_some_and(|head| head.eq_ignore_ascii_case("search_path"))
@@ -34,6 +67,10 @@ impl EmbedSqlSession {
           key: String::from("search_path"),
           old: self.guc.get("search_path").cloned(),
         });
+      } else {
+        self
+          .local_guc_undo_li
+          .retain(|item| !matches!(item, LocalGucUndo::Guc { key, .. } if key == "search_path"));
       }
       if tail.eq_ignore_ascii_case("default") {
         self.guc.remove("search_path");
@@ -60,8 +97,10 @@ impl EmbedSqlSession {
       }
       if contains_ci(rest, "ISOLATION LEVEL") {
         let isolation = isolation_of(rest);
-        self.default_isolation = Some(isolation);
+        // `SET TRANSACTION ISOLATION LEVEL` only affects the current block; it
+        // must not become the default for every later transaction.
         if self.txn_state == TransactionStatus::InTransaction {
+          self.default_isolation = Some(isolation);
           let overlay_empty = match self.txn.as_ref() {
             Some(rc) => rc.lock().await.overlay().is_empty(),
             None => true,
@@ -163,9 +202,7 @@ impl EmbedSqlSession {
         }
         self.reset_guc("timezone");
       } else {
-        self
-          .apply_guc("timezone", util::unquote(tail), is_local)
-          .await?;
+        self.apply_guc("timezone", util::unquote(tail), is_local)?;
       }
       self.out_tag = String::from("SET");
       return Ok(());
@@ -174,7 +211,7 @@ impl EmbedSqlSession {
       .or_else(|| split_to_assignment(rest))
       .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "SET requires name = value"))?;
     let value = util::unquote(value.trim());
-    self.apply_guc(key.trim(), value, is_local).await?;
+    self.apply_guc(key.trim(), value, is_local)?;
     self.out_tag = String::from("SET");
     Ok(())
   }
@@ -185,8 +222,21 @@ impl EmbedSqlSession {
       self.session_timeout = TimeoutCfg::default();
       self.defer_autoid = self.engine.on_conflict_defer_autoid;
       self.guc.clear();
+      // Session-wide reset discards every pending `SET LOCAL` undo entry and
+      // returns the effective role to the login role.
+      self.local_guc_undo_li.clear();
+      self.guc_savepoint_li.clear();
+      self.auth = self.login_auth.clone();
+      self.bypass_rls = self.login_bypass_rls;
+    } else if key == "role" {
+      self.guc.remove("role");
+      self.auth = self.login_auth.clone();
+      self.bypass_rls = self.login_bypass_rls;
+      self
+        .local_guc_undo_li
+        .retain(|item| !matches!(item, LocalGucUndo::Role(..)));
     } else {
-      self.reset_guc(&key);
+      self.reset_guc_write(&key, false);
       if key == ON_CONFLICT_DEFER_AUTOID {
         self.defer_autoid = self.engine.on_conflict_defer_autoid;
       }

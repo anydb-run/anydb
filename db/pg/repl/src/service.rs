@@ -5,6 +5,7 @@
 //! either to SQL or here, and feeds later `CopyData` frames to the stream this
 //! module returns.
 
+use core::mem::take;
 use std::borrow::Cow;
 
 use anydb_base::{SqlType, tso_physical_ms};
@@ -33,6 +34,8 @@ pub struct PgReplService<B: ReplBackend + 'static> {
   backend: B,
   cfg: ReplConfig,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
+  /// Temporary slots created by this connection, dropped on disconnect.
+  temporary_slot_li: Vec<String>,
 }
 
 impl<B: ReplBackend + 'static> PgReplService<B> {
@@ -43,7 +46,35 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       backend,
       cfg,
       row_li: Vec::new(),
+      temporary_slot_li: Vec::new(),
     }
+  }
+
+  /// Drops every temporary slot this connection created.
+  pub async fn cleanup_temporary_slot_li(&mut self) {
+    let name_li = take(&mut self.temporary_slot_li);
+    for name in name_li {
+      let _ = self.delete_slot_row(&name).await;
+    }
+  }
+
+  /// Deletes one slot row and its snapshot without the liveness check.
+  async fn delete_slot_row(&mut self, name: &str) -> Result<()> {
+    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let Some(raw) = self.backend.get(&key).await? else {
+      return Ok(());
+    };
+    let state = SlotState::decode(&raw)?;
+    let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let write_li = [
+      ReplWrite::Delete { key: key.clone() },
+      ReplWrite::Delete { key: snapshot },
+    ];
+    let guard_li = [(key, Some(raw))];
+    let _ = self.backend.write_atomic(&guard_li, &write_li).await?;
+    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    let _ = self.backend.delete_service_safe_point(&service).await;
+    Ok(())
   }
 
   /// Backend used by the handler.
@@ -64,18 +95,25 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     LsnTsoCodec::assert_commit_ts(tso).map(|_| ())
   }
 
-  /// Loads one slot from `SYS_REPL_SLOT`.
-  async fn load_slot(&mut self, name: &str) -> Result<SlotState> {
+  /// Loads one slot plus the exact raw row it was decoded from.
+  ///
+  /// Callers that delete the slot guard their CAS on this raw value, so the
+  /// liveness decision and the commit compare the same version.
+  async fn load_slot_raw(&mut self, name: &str) -> Result<(SlotState, Vec<u8>)> {
     let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
-    let raw = self.backend.get(&key).await?;
-    let Some(raw) = raw else {
+    let Some(raw) = self.backend.get(&key).await? else {
       return Err(Error::SlotMissing(name.to_owned()));
     };
     let state = SlotState::decode(&raw)?;
     if state.name != name {
       return Err(Error::Corrupt("slot name hash collision"));
     }
-    Ok(state)
+    Ok((state, raw))
+  }
+
+  /// Loads one slot from `SYS_REPL_SLOT`.
+  async fn load_slot(&mut self, name: &str) -> Result<SlotState> {
+    self.load_slot_raw(name).await.map(|(state, _)| state)
   }
 
   /// Handles `IDENTIFY_SYSTEM`.
@@ -151,6 +189,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::SlotExists(name.to_owned()));
     }
+    if req.temporary {
+      self.temporary_slot_li.push(name.to_owned());
+    }
     if snapshot_ts != 0 {
       // Round up so a sub-second TTL never disarms PD GC protection.
       let ttl_s = self
@@ -209,17 +250,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if wait {
       return Err(Error::Unsupported("DROP_REPLICATION_SLOT ... WAIT"));
     }
-    let state = self.load_slot(name).await?;
+    let (state, raw) = self.load_slot_raw(name).await?;
     let tso = self.backend.current_tso().await?;
     if state.is_live(tso_physical_ms(tso)) {
       return Err(Error::SlotInUse(state.name.clone()));
     }
     let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
-    let raw = self
-      .backend
-      .get(&key)
-      .await?
-      .ok_or_else(|| Error::SlotMissing(name.to_owned()))?;
     let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
     let write_li = [
       ReplWrite::Delete { key: key.clone() },
@@ -233,6 +269,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     }
     let service = service_id(self.backend.keyspace_id(), state.slot_id);
     self.backend.delete_service_safe_point(&service).await?;
+    self.temporary_slot_li.retain(|saved| saved != name);
     Ok(())
   }
 
@@ -355,6 +392,10 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
 
 impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
   type Stream = PgReplStream<B>;
+
+  async fn cleanup(&mut self) {
+    self.cleanup_temporary_slot_li().await;
+  }
 
   async fn handle_command<'s>(
     &'s mut self,

@@ -206,6 +206,9 @@ impl EmbedSqlSession {
     let Some(txn_rc) = self.txn.clone() else {
       return Err(internal("transaction was not started"));
     };
+    // `CALL proc(args)` must forward its actual argument expressions instead
+    // of invoking the routine with an empty argument list.
+    let arg_li = routine.map_or_else(Vec::new, |_| call_arg_li(text));
     let (res, host_commit, host_rollback) = {
       let mut guard = txn_rc.lock().await;
       let mut host = build_pl_host(
@@ -227,7 +230,13 @@ impl EmbedSqlSession {
           Some(name) => self
             .engine
             .tier2
-            .invoke_function_with_host(self.auth.tenant_id, self.auth.db_id, name, &[], &mut host)
+            .invoke_function_with_host(
+              self.auth.tenant_id,
+              self.auth.db_id,
+              name,
+              &arg_li,
+              &mut host,
+            )
             .unwrap_or_else(|| {
               Err(Tier2Error::message(format!(
                 "function \"{name}\" does not exist"
@@ -285,6 +294,9 @@ impl EmbedSqlSession {
       self.gin_discard();
       self.clear_pending_routine();
       self.notify_buf.rollback();
+      self.restore_local_guc();
+      self.txn_read_only = false;
+      self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
     } else if host_commit || !explicit {
@@ -294,18 +306,25 @@ impl EmbedSqlSession {
         self.release_xact_advisory().await;
         self.gin_discard();
         self.clear_pending_routine();
+        self.restore_local_guc();
+        self.txn_read_only = false;
         return Err(err);
       }
       // Transaction-level locks are released only once the commit is durable.
       self.release_xact_advisory().await;
-      if host_commit {
-        let committed = self.notify_buf.commit();
-        self.engine.tier2.deliver_from(
-          u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.auth.tenant_id,
-          self.auth.db_id,
-          &committed,
-        );
+      if host_commit || !explicit {
+        if host_commit {
+          let committed = self.notify_buf.commit();
+          self.engine.tier2.deliver_from(
+            u32::try_from(self.backend_pid()).unwrap_or(0),
+            self.auth.tenant_id,
+            self.auth.db_id,
+            &committed,
+          );
+        }
+        self.restore_local_guc();
+        self.txn_read_only = false;
+        self.cursor.clear();
         self.txn_start = None;
         self.txn_state = TransactionStatus::Idle;
       }
@@ -344,6 +363,9 @@ impl EmbedSqlSession {
             return Err(err);
           }
           self.release_xact_advisory().await;
+          self.restore_local_guc();
+          self.txn_read_only = false;
+          self.cursor.clear();
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
         }
@@ -519,4 +541,44 @@ pub(super) fn do_sql_is_utility(text: &str) -> bool {
   ["CREATE", "ALTER", "DROP", "TRUNCATE"]
     .iter()
     .any(|kw| util::has_kw_prefix(text, &[*kw]))
+}
+
+/// Materializes the literal argument expressions of one `CALL` statement.
+fn call_arg_li(text: &str) -> Vec<OwnedDatum> {
+  let Ok(parsed) = parse(text) else {
+    return Vec::new();
+  };
+  let Some(&stmt_id) = parsed.stmt_li.first() else {
+    return Vec::new();
+  };
+  let Stmt::Call(call) = parsed.stmt(stmt_id) else {
+    return Vec::new();
+  };
+  parsed
+    .arena
+    .list_slice(call.arg_li)
+    .iter()
+    .map(|&node| literal_datum(&parsed, node))
+    .collect::<Option<Vec<_>>>()
+    .unwrap_or_default()
+}
+
+/// Evaluates one literal argument; a non-literal yields `None`.
+fn literal_datum(parsed: &Parsed<'_>, node: NodeId) -> Option<OwnedDatum> {
+  let Node::Expr(Expr::Literal { lit, .. }) = parsed.arena.node(node) else {
+    return None;
+  };
+  match lit {
+    Literal::String { value, .. } => Some(OwnedDatum::Text(LocalHipStr::from(value.to_string()))),
+    Literal::Bool(value) => Some(OwnedDatum::Bool(*value)),
+    Literal::Null => Some(OwnedDatum::Null),
+    Literal::Number { text, .. } => {
+      let cleaned: String = text.chars().filter(|ch| *ch != '_').collect();
+      cleaned
+        .parse::<i64>()
+        .map(OwnedDatum::Int8)
+        .ok()
+        .or_else(|| cleaned.parse::<f64>().ok().map(OwnedDatum::Float8))
+    }
+  }
 }
