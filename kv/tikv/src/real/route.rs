@@ -1,6 +1,6 @@
 //! Region routing, KV call plumbing, response decoding and per-store windows.
 
-use std::{rc::Rc, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_flow::RetryClass;
@@ -17,6 +17,7 @@ use super::{
 use crate::{
   backend::{Route, push_route_li},
   error::{KvError, KvResult},
+  lock::ResolvedLockCache,
   region::RegionMeta,
   txn::{MutOp, MutationEntry, ReadMode},
 };
@@ -138,9 +139,9 @@ impl TiKvClient {
     &self,
     route: KvRoute<'_>,
     budget: TimeoutBudget,
-    now: Instant,
     mut build: Build,
     pick: Pick,
+    lock_cache: &RefCell<ResolvedLockCache>,
   ) -> KvResult<Resp>
   where
     Resp: Message + Default + RegionErrorView,
@@ -154,7 +155,6 @@ impl TiKvClient {
       RetryTarget {
         meta: route.meta,
         budget,
-        now,
         regroup_on_split: route.regroup,
         retry_key: route.retry_key,
       },
@@ -175,6 +175,7 @@ impl TiKvClient {
             disk_full_allowed: route.cleanup,
             is_retry_request: retry,
           },
+          lock_cache,
         ) {
           Ok(ctx) => {
             let store_id = ctx.peer.map_or(meta_now.store_id, |peer| peer.store_id);

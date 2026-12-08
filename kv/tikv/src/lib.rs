@@ -56,7 +56,8 @@ pub use real::TiKvClient;
 pub use region::{BucketMeta, LocalRegionCache, RegionMeta, RegionRecovery, recover_region_error};
 pub use transport::TiKvTransport;
 pub use txn::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, CommitKind, CommitOutcome, CommitPlan, DEFAULT_LOCK_TTL_MS, MutOp,
-  MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode, TxnState,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, CommitKind, CommitOutcome,
+  CommitPlan, DEFAULT_LOCK_TTL_MS, MutOp, MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode,
+  TiKvTxn, TxnCfg, TxnMode, TxnState,
 };
 pub use usage::{RpcUsage, is_internal};

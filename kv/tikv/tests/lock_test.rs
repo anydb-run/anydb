@@ -272,6 +272,12 @@ fn async_commit_with_a_missing_secondary_rolls_back() -> TestResult {
 
 #[test]
 fn lock_cache_partitions_by_read_timestamp() {
+  // A fresh request-scoped cache carries no hints until a lock is resolved, so
+  // an uncontended request never attaches a resolved-lock payload.
+  let fresh = ResolvedLockCache::new();
+  assert!(fresh.bypass_start_li(30).is_empty());
+  assert!(fresh.access_start_li(30).is_empty());
+
   let mut cache = ResolvedLockCache::new();
   cache.insert(10, ResolveOutcome::Committed(20));
   cache.insert(11, ResolveOutcome::Committed(40));

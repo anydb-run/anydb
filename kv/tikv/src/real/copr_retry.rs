@@ -1,6 +1,6 @@
 //! Region-error retry for one coprocessor call.
 
-use std::time::Instant;
+use std::{cell::RefCell, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_flow::{RetryBackoff, RetryCfg, RetryClass};
@@ -11,10 +11,17 @@ use hio::time::sleep;
 use super::{TiKvClient, route::ReadRoute};
 use crate::{
   error::{KvError, KvResult},
+  lock::ResolvedLockCache,
   region::RegionMeta,
   transport::is_conn_gone,
   txn::ReadMode,
 };
+
+/// Deadline and per-request lock hints of one coprocessor call.
+pub(super) struct CoprCallCtx<'a> {
+  pub(super) budget: TimeoutBudget,
+  pub(super) lock_cache: &'a RefCell<ResolvedLockCache>,
+}
 
 impl TiKvClient {
   /// Retries one coprocessor call across transient region errors.
@@ -29,7 +36,7 @@ impl TiKvClient {
     call: &coprocessor::Request,
     route: ReadRoute,
     desc: bool,
-    budget: TimeoutBudget,
+    spec: CoprCallCtx<'_>,
   ) -> KvResult<(coprocessor::Response, RegionMeta)> {
     let cfg = RetryCfg::default();
     let backoff = RetryBackoff::new(cfg);
@@ -79,11 +86,11 @@ impl TiKvClient {
       }
       let mut route_cfg = ReadRoute::read(mode, route.read_ts);
       route_cfg.is_retry_request = attempt != 0 || skipped_bucket;
-      let mut ctx = self.context(&current, budget, at, route_cfg)?;
+      let mut ctx = self.context(&current, spec.budget, at, route_cfg, spec.lock_cache)?;
       let target_store_id = ctx.peer.map_or(current.store_id, |peer| peer.store_id);
       let conn = self
         .transport
-        .store_conn_within(target_store_id, budget)
+        .store_conn_within(target_store_id, spec.budget)
         .await?;
       // The rebuilt context must keep the caller's metrics label and routing
       // hints; otherwise every retry would fall back to "external" and lose
@@ -92,7 +99,7 @@ impl TiKvClient {
       request.context = Some(ctx);
       let resp: coprocessor::Response = match conn
         .channel
-        .unary(path::tikv::COPROCESSOR, &request, budget, at)
+        .unary(path::tikv::COPROCESSOR, &request, spec.budget, at)
         .await
       {
         Ok(resp) => resp,
@@ -109,7 +116,7 @@ impl TiKvClient {
             if let Some(delay) = backoff.delay(
               RetryClass::TransientIo,
               attempt,
-              budget.remaining_dur(Instant::now()),
+              spec.budget.remaining_dur(Instant::now()),
             ) {
               sleep(delay).await;
               continue;
@@ -134,7 +141,7 @@ impl TiKvClient {
         if attempt >= cfg.max_attempt {
           return Err(mapped);
         }
-        let Some(delay) = backoff.delay(class, attempt, budget.remaining_dur(Instant::now()))
+        let Some(delay) = backoff.delay(class, attempt, spec.budget.remaining_dur(Instant::now()))
         else {
           return Err(mapped);
         };

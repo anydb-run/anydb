@@ -13,9 +13,9 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg};
+use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg, sched::BACKGROUND_GROUP};
 use anydb_kv_proto::{cdcpb, kvrpcpb, metapb, path};
-use hio::{JoinHandle, sync::Notify, try_spawn_local};
+use hio::{JoinHandle, sync::Notify, try_spawn_local_in};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{CdcPollReq, CdcPollResp, CdcSource};
@@ -287,7 +287,7 @@ impl GrpcCdcSource {
     let queue = Rc::clone(&self.event_queue);
     let notify = Rc::clone(&self.event_notify);
     let space = Rc::clone(&self.event_space);
-    try_spawn_local(async move {
+    try_spawn_local_in(BACKGROUND_GROUP, async move {
       pump_store(store_id, gen_id, receiver, queue, notify, space).await;
     })
     .map_err(|_| KvError::Cdc("cdc read pump scheduler is unavailable"))

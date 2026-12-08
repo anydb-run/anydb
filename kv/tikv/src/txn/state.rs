@@ -3,20 +3,21 @@
 use core::mem::{size_of, take};
 
 use ihash::{HashMap, HashSet};
+use smallvec::SmallVec;
 
 use super::{MutationEntry, ReadMode, TxnCfg, TxnMode, UNDETERMINED_COMMIT};
 use crate::error::{KvError, KvResult};
 
 /// Keys persisted by pipelined flushes.
 ///
-/// Membership is answered by an exact `HashSet`, so a duplicate check on the
-/// flush hot path is `O(1)` instead of scanning every key written so far. The
-/// insertion-ordered list serves `first`/`clone_key_li` without a second
-/// allocation.
+/// Membership is answered by a hash bucket that stores only offsets into the
+/// insertion-ordered key list, so each key is kept exactly once instead of
+/// being cloned into a separate set. A bucket hit is confirmed against the
+/// original bytes, so a collision can never hide a distinct key.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FlushedKeySet {
   key_li: Vec<Vec<u8>>,
-  key_set: HashSet<Vec<u8>>,
+  idx_map: HashMap<u64, SmallVec<[u32; 1]>>,
 }
 
 impl FlushedKeySet {
@@ -27,15 +28,29 @@ impl FlushedKeySet {
 
   /// Records one persisted key, keeping only the first occurrence.
   pub fn insert(&mut self, key: Vec<u8>) {
-    if self.key_set.insert(key.clone()) {
-      self.key_li.push(key);
+    let hash = ihash::hash64(&key);
+    let idx_map = &mut self.idx_map;
+    let key_li = &mut self.key_li;
+    let bucket = idx_map.entry(hash).or_default();
+    if bucket
+      .iter()
+      .any(|&idx| key_li[idx as usize].as_slice() == key.as_slice())
+    {
+      return;
     }
+    let idx = u32::try_from(key_li.len()).unwrap_or(u32::MAX);
+    bucket.push(idx);
+    key_li.push(key);
   }
 
   /// Whether `key` was persisted by a flush.
   #[inline]
   pub fn contains(&self, key: &[u8]) -> bool {
-    self.key_set.contains(key)
+    self.idx_map.get(&ihash::hash64(key)).is_some_and(|bucket| {
+      bucket
+        .iter()
+        .any(|&idx| self.key_li[idx as usize].as_slice() == key)
+    })
   }
 
   /// First persisted key, in flush order.
@@ -53,7 +68,7 @@ impl FlushedKeySet {
   /// Drops every recorded key.
   pub fn clear(&mut self) {
     self.key_li.clear();
-    self.key_set.clear();
+    self.idx_map.clear();
   }
 }
 
@@ -318,6 +333,12 @@ impl TxnState {
   #[inline]
   pub fn is_shared_lock(&self, key: &[u8]) -> bool {
     self.shared_lock_set.contains(key)
+  }
+
+  /// Whether any held lock is shared-only.
+  #[inline]
+  pub fn held_shared_lock(&self) -> bool {
+    !self.shared_lock_set.is_empty()
   }
 
   /// Whether pipelined flush is legal in the current state.

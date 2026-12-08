@@ -408,6 +408,24 @@ impl TimeoutBudget {
       .map(|deadline| deadline.saturating_duration_since(now))
   }
 
+  /// Reports which timeout fired, falling back to `default` when none is set.
+  ///
+  /// A runtime timer may fire from a clock that runs ahead of `now`, so the
+  /// caller's reading is consulted first; when it has not caught up yet the
+  /// earliest configured deadline still identifies the exact kind. This keeps
+  /// tests on their virtual clock instead of reaching around it.
+  #[inline]
+  pub fn expired_kind_or_default(self, now: Instant, default: TimeoutKind) -> TimeoutKind {
+    self
+      .expired_kind(now)
+      .or_else(|| {
+        self
+          .effective_deadline()
+          .and_then(|deadline| self.expired_kind(deadline))
+      })
+      .unwrap_or(default)
+  }
+
   /// Reports which timeout fired, if any.
   ///
   /// The earliest expired deadline wins. On an exact tie the lock timeout is

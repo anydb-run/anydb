@@ -402,7 +402,9 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     // lease so the next probe sees a newer status, then retry under budget.
     let wait = active_wait(&resp, budget, at);
     let Some(wait) = wait else {
-      return Err(KvError::Timeout(budget_timeout_kind(budget)));
+      return Err(KvError::Timeout(
+        budget.expired_kind_or_default(at, TimeoutKind::Lock),
+      ));
     };
     sleep(wait).await;
   }
@@ -500,12 +502,4 @@ fn active_wait(resp: &CheckTxnStatusResp, budget: TimeoutBudget, now: Instant) -
     Some(_) => None,
     None => Some(slice),
   }
-}
-
-/// Deadline kind reported when a lock wait exhausts its budget.
-fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
-  budget
-    .effective_deadline()
-    .and_then(|deadline| budget.expired_kind(deadline))
-    .unwrap_or(TimeoutKind::Lock)
 }

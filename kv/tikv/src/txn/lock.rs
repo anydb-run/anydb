@@ -124,7 +124,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             return Err(KvError::KeyLocked(Box::new(resp.conflict_li[0].clone())));
           }
           if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
+            return Err(KvError::Timeout(
+              self
+                .budget
+                .expired_kind_or_default(Instant::now(), TimeoutKind::Lock),
+            ));
           }
         }
         Err(KvError::KeyLocked(locked)) => {
@@ -133,12 +137,20 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             return Err(KvError::KeyLocked(locked));
           }
           if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
+            return Err(KvError::Timeout(
+              self
+                .budget
+                .expired_kind_or_default(Instant::now(), TimeoutKind::Lock),
+            ));
           }
         }
         Err(KvError::Conflict) if self.state.wait_on_active_lock && conflict_retry < 64 => {
           if remaining == Some(0) {
-            return Err(KvError::Timeout(budget_timeout_kind(self.budget)));
+            return Err(KvError::Timeout(
+              self
+                .budget
+                .expired_kind_or_default(Instant::now(), TimeoutKind::Lock),
+            ));
           }
           conflict_retry += 1;
           match self.client.tso().await {
@@ -205,12 +217,4 @@ fn force_value_for_li(
       )
     })
     .collect()
-}
-
-/// Deadline kind reported when a lock wait exhausts its budget.
-fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
-  budget
-    .effective_deadline()
-    .and_then(|deadline| budget.expired_kind(deadline))
-    .unwrap_or(TimeoutKind::Lock)
 }

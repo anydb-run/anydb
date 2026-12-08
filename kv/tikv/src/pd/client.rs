@@ -26,6 +26,7 @@ use crate::{
   error::{KvError, KvResult},
   http::post_json,
   keyspace::KeyspaceSource,
+  transport::parse_addr,
 };
 
 /// Deadline applied to one PD RPC or member connection attempt.
@@ -694,24 +695,12 @@ fn canonical_addr(addr: &str) -> String {
 
 /// Connects to one `host:port`, tolerating a client URL with a scheme.
 async fn connect_channel(addr: &str, cfg: H2Cfg) -> KvResult<GrpcChannel> {
-  let addr = leader_url(addr);
-  let (host, port) = split_addr(&addr)?;
-  let fut = GrpcChannel::connect(host, port, cfg);
+  let auth = parse_addr(addr)?;
+  let fut = GrpcChannel::connect(auth.host(), auth.port(), cfg);
   match timeout_at(Instant::now() + PD_RPC_TIMEOUT, fut).await {
     Ok(result) => result.map_err(Into::into),
     Err(_) => Err(KvError::Timeout(TimeoutKind::Statement)),
   }
-}
-
-/// Splits `host:port` into its two parts.
-fn split_addr(addr: &str) -> KvResult<(&str, u16)> {
-  let (host, port) = addr
-    .rsplit_once(':')
-    .ok_or(KvError::RegionError("pd address must be host:port"))?;
-  let port = port
-    .parse::<u16>()
-    .map_err(|_| KvError::RegionError("pd port is invalid"))?;
-  Ok((host, port))
 }
 
 /// Escapes one UTF-8 string as a JSON string literal.
