@@ -39,6 +39,8 @@ fn db_meta(db: u64, ceiling: TimeoutCeiling, max_conn: u32) -> DatabaseMeta {
     ctype: "C".into(),
     timeout_ceiling: ceiling,
     max_conn,
+    is_template: false,
+    allow_connections: true,
   }
 }
 

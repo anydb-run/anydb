@@ -14,10 +14,10 @@ use anydb_sql_dialect::SysViewProviderSpi;
 use ihash::HashMap;
 
 use crate::{
-  Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
-  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view,
-  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_by_oid, relation_in,
-  system_schema_of,
+  Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, MetaSource, PG_CATALOG,
+  PG_CATALOG_SCHEMA_ID, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
+  is_billing_view, is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_by_oid,
+  relation_in, schema_pg_oid, system_schema_of,
 };
 
 /// System-view provider carrying one session's catalog snapshot.
@@ -151,6 +151,36 @@ impl SysViewHostSpi for PgSysViewProvider {
     eval
       .regclass_oid(text)
       .ok_or_else(|| ExecError::UnknownRelation(text.to_owned()))
+  }
+
+  fn resolve_namespace_id(&self, text: &str) -> ExecResult<u32> {
+    let trimmed = text.trim();
+    if let Ok(oid) = trimmed.parse::<u32>() {
+      return Ok(oid);
+    }
+    let name = trimmed
+      .strip_prefix('"')
+      .and_then(|rest| rest.strip_suffix('"'))
+      .map_or_else(|| trimmed.to_ascii_lowercase(), str::to_owned);
+    if name.eq_ignore_ascii_case(PG_CATALOG) {
+      return Ok(schema_pg_oid(SchemaId::new(0)));
+    }
+    if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+      return Ok(schema_pg_oid(SchemaId::new(u64::MAX)));
+    }
+    let tenant = self.ctx.session.tenant_id;
+    let db = self.ctx.session.db_id;
+    let mut index = 0;
+    while let Some(schema) = self.source.schema_at(tenant, db, index) {
+      if schema.name.as_str() == name {
+        return Ok(schema_pg_oid(schema.schema_id));
+      }
+      index += 1;
+    }
+    Err(ExecError::SysView {
+      sqlstate: "3F000",
+      message: format!("schema \"{name}\" does not exist"),
+    })
   }
 
   fn setting(&self, name: &str) -> Option<String> {

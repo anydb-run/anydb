@@ -524,6 +524,8 @@ impl EmbedSqlSession {
         ctype: LocalHipStr::from("C"),
         timeout_ceiling: self.auth.db_ceiling,
         max_conn: 0,
+        is_template: false,
+        allow_connections: true,
       });
     let tenant_store = self.engine.tenant_store().map_err(store_diag)?;
     let role_li = tenant_store

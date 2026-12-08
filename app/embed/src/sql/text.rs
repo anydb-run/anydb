@@ -384,6 +384,9 @@ pub(super) fn is_ddl_keyword(text: &str) -> bool {
   kw.eq_ignore_ascii_case("create")
     || kw.eq_ignore_ascii_case("alter")
     || kw.eq_ignore_ascii_case("drop")
+    || kw.eq_ignore_ascii_case("grant")
+    || kw.eq_ignore_ascii_case("revoke")
+    || kw.eq_ignore_ascii_case("reassign")
     || kw.eq_ignore_ascii_case("truncate")
     || kw.eq_ignore_ascii_case("refresh")
 }
@@ -529,7 +532,7 @@ pub(super) fn statement_writes(text: &str) -> bool {
   }
   [
     "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
-    "REVOKE", "COMMENT", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER", "CALL",
+    "REVOKE", "REASSIGN", "COMMENT", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER", "CALL",
   ]
   .iter()
   .any(|kw| starts_with_kw(text, kw))

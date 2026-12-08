@@ -134,6 +134,12 @@ impl Compiler {
         },
         body,
       ),
+      Stmt::Foreach {
+        label,
+        var,
+        array,
+        body: stmt_li,
+      } => self.lower_foreach(label.as_deref(), var, array, stmt_li, body),
       Stmt::Exit { label, when } => {
         self.lower_control(label.as_deref(), when.as_ref(), true, body, temp_li)
       }

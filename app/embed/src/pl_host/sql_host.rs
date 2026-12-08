@@ -52,6 +52,16 @@ impl PlSqlHost for PlSessionHost {
     }
   }
 
+  fn execute_sql(&mut self, sql: &str, param_li: &[OwnedDatum]) -> PlResult<SqlOutcome> {
+    if is_pl_utility_ddl(sql) {
+      self.pending_ddl_li.push(sql.to_owned());
+      self.undo_li.push(PlUndo::Ddl);
+      return Ok(SqlOutcome::tagged("DO"));
+    }
+    let plan = self.prepare(sql)?;
+    self.execute(plan, param_li)
+  }
+
   fn eval_expr(&mut self, sql: &str, param_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
     let wrapped = format!("SELECT ({sql})");
     let outcome = self.execute_sql(&wrapped, param_li)?;
@@ -110,6 +120,9 @@ impl PlSqlHost for PlSessionHost {
             tbl.row_li.insert(pos, old_row);
           }
         }
+        PlUndo::Ddl => {
+          let _ = self.pending_ddl_li.pop();
+        }
       }
     }
     Ok(())
@@ -143,4 +156,22 @@ impl PlSqlHost for PlSessionHost {
       .notice_li
       .push((notice.level, notice.message.to_owned()));
   }
+}
+
+fn is_pl_utility_ddl(sql: &str) -> bool {
+  let trimmed = sql.trim_start();
+  let kw_end = trimmed
+    .as_bytes()
+    .iter()
+    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    .unwrap_or(trimmed.len());
+  let kw = &trimmed[..kw_end];
+  kw.eq_ignore_ascii_case("create")
+    || kw.eq_ignore_ascii_case("alter")
+    || kw.eq_ignore_ascii_case("drop")
+    || kw.eq_ignore_ascii_case("grant")
+    || kw.eq_ignore_ascii_case("revoke")
+    || kw.eq_ignore_ascii_case("reassign")
+    || kw.eq_ignore_ascii_case("truncate")
+    || kw.eq_ignore_ascii_case("comment")
 }

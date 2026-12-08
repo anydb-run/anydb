@@ -1,6 +1,11 @@
 //! Regression coverage for the Wave 1 PL/pgSQL correctness fixes.
 
-use anydb_plpgsql::{Volatility, compile_body, compile_create, condition_sqlstate, sqlstate_match};
+use anydb_base::{OwnedDatum, SqlArray, SqlType};
+use anydb_plpgsql::{
+  CallCfg, Volatility, compile_body, compile_create, condition_sqlstate, invoke, sqlstate_match,
+};
+
+use crate::support::MockHost;
 
 #[test]
 fn rows_option_is_parsed() {
@@ -80,4 +85,41 @@ fn category_sqlstates_match_their_subclasses() {
 fn exception_handlers_accept_catalogue_condition_names() {
   let src = "BEGIN BEGIN PERFORM 1; EXCEPTION WHEN data_exception THEN NULL; WHEN integrity_constraint_violation THEN NULL; END; END;";
   compile_body(src).expect("catalogue condition names compile");
+}
+
+#[test]
+fn foreach_in_array_executes() {
+  compile_body(
+    "DECLARE v_db TEXT; BEGIN FOREACH v_db IN ARRAY ARRAY['postgres', 'template1'] LOOP PERFORM 1; END LOOP; END;",
+  )
+  .expect("00_acl style FOREACH compiles");
+
+  let compiled = compile_create(
+    "CREATE FUNCTION sum_arr(xs int[]) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; acc int := 0; BEGIN FOREACH x IN ARRAY xs LOOP IF x IS NOT NULL THEN acc := acc + x; END IF; END LOOP; RETURN acc; END; $$;",
+  )
+  .expect("FOREACH function compiles");
+  let arr = SqlArray::from_owned_slice(
+    SqlType::Int4,
+    &[OwnedDatum::Int4(10), OwnedDatum::Null, OwnedDatum::Int4(5)],
+  )
+  .expect("array");
+  let mut host = MockHost::default();
+  let res = invoke(
+    &compiled,
+    &mut host,
+    &[OwnedDatum::Array(arr)],
+    CallCfg::default(),
+  )
+  .expect("FOREACH executes");
+  assert_eq!(res.scalar, Some(OwnedDatum::Int4(15)));
+
+  let mut host = MockHost::default();
+  let res_null = invoke(
+    &compiled,
+    &mut host,
+    &[OwnedDatum::Null],
+    CallCfg::default(),
+  )
+  .expect("FOREACH on NULL executes zero times");
+  assert_eq!(res_null.scalar, Some(OwnedDatum::Int4(0)));
 }

@@ -23,6 +23,9 @@ pub enum Error {
   /// A caller tried to write a read-only virtual view.
   #[error("cannot modify {0}: virtual system relations are read-only")]
   ReadOnly(String),
+  /// A NULL value was passed where PostgreSQL forbids NULL (SQLSTATE 22004).
+  #[error("{0}")]
+  NullNotAllowed(&'static str),
   /// A function argument has the wrong count or type.
   #[error("invalid argument for function {function}: {reason}")]
   InvalidArgument {
@@ -65,6 +68,7 @@ impl Error {
       Self::NotFound(_) => SQLSTATE_UNDEFINED_OBJECT,
       Self::UndefinedDatabase(_) => SQLSTATE_UNDEFINED_DATABASE,
       Self::ReadOnly(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::NullNotAllowed(_) => "22004",
       Self::InvalidArgument { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::LockNotAvailable(_) | Self::LockTimeout => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::SequenceRefill => anydb_base::SQLSTATE_INTERNAL_ERROR,

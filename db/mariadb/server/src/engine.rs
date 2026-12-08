@@ -417,6 +417,8 @@ impl MariaDbEngine {
       ctype: LocalHipStr::from("utf8mb4_general_ci"),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
+      is_template: false,
+      allow_connections: true,
     };
     let tenant_store = TiKvTenantStore::new(self.catalog.backend().clone());
     let tenant = tenant_store

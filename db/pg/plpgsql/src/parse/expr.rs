@@ -464,6 +464,25 @@ impl<'a> Parser<'a> {
           if word.eq_ignore_ascii_case("case") {
             return self.parse_case_expr();
           }
+          if word.eq_ignore_ascii_case("array") && self.cursor.peek_tag() == Tag::LBracket {
+            self.cursor.bump()?;
+            self.cursor.expect_tag(Tag::LBracket)?;
+            let mut item_li = Vec::new();
+            if self.cursor.tag() != Tag::RBracket {
+              loop {
+                item_li.push(self.parse_expr()?);
+                if !self.cursor.eat_tag(Tag::Comma)? {
+                  break;
+                }
+              }
+            }
+            let end = self.cursor.span();
+            self.cursor.expect_tag(Tag::RBracket)?;
+            return Ok(ExprAst {
+              kind: ExprKind::Array(item_li),
+              span: span.join(end),
+            });
+          }
         }
         self.cursor.bump()?;
         if self.cursor.eat_tag(Tag::LParen)? {

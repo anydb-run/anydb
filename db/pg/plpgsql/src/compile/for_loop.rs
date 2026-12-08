@@ -2,16 +2,16 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  CompareOp, DeclareStmt, ExceptionWhen, FetchCursorStmt, ForStmt, HandlerKind, IfBranch, IfStmt,
-  LogicalOp, LoopStmt, OpenCursorStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt,
-  SqlSource, SqlState, VarKind,
+  CompareOp, DeclareStmt, ExceptionWhen, FetchCursorStmt, ForStmt, HandlerKind, HostExpr, HostOp,
+  IfBranch, IfStmt, LogicalOp, LoopStmt, OpenCursorStmt, RoutineBlock, RoutineExpr, RoutinePlace,
+  RoutineStmt, SqlSource, SqlState, VarKind,
 };
 use hipstr::LocalHipStr;
 
 use super::{Compiler, assign, assign_stmt, raise_diag, scope::Ty};
 use crate::{
   ast::{ExprAst, QueryAst, Stmt},
-  error::Result,
+  error::{Error, Result},
 };
 
 /// One integer `FOR` loop awaiting lowering.
@@ -293,6 +293,104 @@ impl Compiler {
       handler_li: Vec::new(),
     };
     body.push(RoutineStmt::Block(Box::new(block)));
+    Ok(())
+  }
+
+  pub(super) fn lower_foreach(
+    &mut self,
+    label: Option<&str>,
+    var: &str,
+    array: &ExprAst,
+    stmt_li: &[Stmt],
+    body: &mut Vec<RoutineStmt>,
+  ) -> Result<()> {
+    self.push_scope();
+    let mut temp_li = Vec::new();
+    let mut outer_body = Vec::new();
+    let arr_var = self.fresh_temp(&mut temp_li);
+    let len_var = self.fresh_temp(&mut temp_li);
+    let idx_var = self.fresh_temp(&mut temp_li);
+    let target_vm = if let Some(bind) = self.lookup(var) {
+      if bind.constant {
+        self.pop_scope();
+        return Err(Error::raise(
+          "42601",
+          format!("loop variable \"{var}\" is declared CONSTANT"),
+        ));
+      }
+      bind.vm_name.clone()
+    } else {
+      let vm = super::scope::vm_name(var);
+      temp_li.push(DeclareStmt {
+        name: vm.clone(),
+        kind: VarKind::Scalar,
+        value: None,
+        constant: false,
+        not_null: false,
+      });
+      self.bind(var, vm.clone(), Ty::Unknown, false)?;
+      vm
+    };
+    let arr_expr = self.lower_expr(array, &mut outer_body, &mut temp_li)?;
+    assign(&mut outer_body, &arr_var, arr_expr);
+    let len_expr = RoutineExpr::HostExpr(Box::new(HostExpr {
+      op: HostOp::CollectionGet,
+      arg_li: vec![RoutineExpr::Variable(arr_var.clone())],
+    }));
+    assign(&mut outer_body, &len_var, len_expr);
+
+    let mut loop_temp_li = Vec::new();
+    let mut loop_body = vec![assign_stmt(
+      &target_vm,
+      RoutineExpr::HostExpr(Box::new(HostExpr {
+        op: HostOp::CollectionGet,
+        arg_li: vec![
+          RoutineExpr::Variable(arr_var),
+          RoutineExpr::Variable(idx_var.clone()),
+        ],
+      })),
+    )];
+    for stmt in stmt_li {
+      self.lower_stmt(stmt, &mut loop_body, &mut loop_temp_li)?;
+    }
+
+    let guard = RoutineExpr::Compare {
+      op: CompareOp::Ge,
+      left: Box::new(RoutineExpr::Variable(len_var.clone())),
+      right: Box::new(RoutineExpr::Constant(OwnedDatum::Int4(1))),
+    };
+    outer_body.push(RoutineStmt::If(Box::new(IfStmt {
+      branch_li: vec![IfBranch {
+        condition: guard,
+        body: Box::new(RoutineBlock {
+          label: None,
+          decl_li: Vec::new(),
+          body_li: vec![RoutineStmt::For(Box::new(ForStmt {
+            label: label.map(LocalHipStr::from),
+            var: idx_var,
+            from: RoutineExpr::Constant(OwnedDatum::Int4(1)),
+            to: RoutineExpr::Variable(len_var),
+            step: Some(RoutineExpr::Constant(OwnedDatum::Int4(1))),
+            reverse: false,
+            body: Box::new(RoutineBlock {
+              label: None,
+              decl_li: loop_temp_li,
+              body_li: loop_body,
+              handler_li: Vec::new(),
+            }),
+          }))],
+          handler_li: Vec::new(),
+        }),
+      }],
+      else_block: None,
+    })));
+    self.pop_scope();
+    body.push(RoutineStmt::Block(Box::new(RoutineBlock {
+      label: None,
+      decl_li: temp_li,
+      body_li: outer_body,
+      handler_li: Vec::new(),
+    })));
     Ok(())
   }
 }

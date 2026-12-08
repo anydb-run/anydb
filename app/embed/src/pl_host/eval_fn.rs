@@ -81,6 +81,22 @@ impl PlSessionHost {
     Ok((format!("SELECT {}", row_li.len()), row_li))
   }
 
+  pub(crate) fn slot_for_row<'a>(
+    &mut self,
+    plan: &PlanRef<'_>,
+    expr: ExprId,
+    row: &[OwnedDatum],
+    slot: &'a SlotValue,
+  ) -> PlResult<Cow<'a, SlotValue>> {
+    if row.is_empty() || !expr_has_subquery(plan, expr) {
+      return Ok(Cow::Borrowed(slot));
+    }
+    let subquery_li = self.eval_subquery_li_with_outer(plan, Some(row), slot)?;
+    let mut updated = slot.clone();
+    updated.subquery_li = subquery_li;
+    Ok(Cow::Owned(updated))
+  }
+
   pub(crate) fn predicate_holds_in_host(
     &mut self,
     plan: &PlanRef<'_>,
@@ -88,10 +104,11 @@ impl PlSessionHost {
     row: &[OwnedDatum],
     slot: &SlotValue,
   ) -> PlResult<bool> {
+    let slot = self.slot_for_row(plan, expr, row, slot)?;
     if !expr_has_ext_func(plan, expr) {
-      return predicate_holds_env(plan, expr, row, slot, self.eval_env()).map_err(pl_host_error);
+      return predicate_holds_env(plan, expr, row, &slot, self.eval_env()).map_err(pl_host_error);
     }
-    let val = self.eval_expr_in_host(plan, expr, row, slot)?;
+    let val = self.eval_expr_in_host(plan, expr, row, &slot)?;
     Ok(matches!(val, OwnedDatum::Bool(true)))
   }
 
@@ -102,6 +119,8 @@ impl PlSessionHost {
     row: &[OwnedDatum],
     slot: &SlotValue,
   ) -> PlResult<OwnedDatum> {
+    let slot = self.slot_for_row(plan, expr, row, slot)?;
+    let slot = slot.as_ref();
     if !expr_has_ext_func(plan, expr) {
       return eval_expr_env(plan, expr, row, slot, self.eval_env()).map_err(pl_host_error);
     }
@@ -181,6 +200,13 @@ impl PlSessionHost {
       }
       ExprNode::Cast { arg, to, type_mod } => {
         let val = self.eval_expr_in_host(plan, arg, row, slot)?;
+        if matches!(to, SqlType::Regclass | SqlType::Regnamespace) {
+          let host = self
+            .sys_host
+            .as_ref()
+            .ok_or_else(|| PlError::raise("0A000", "session context is missing for reg* cast"))?;
+          return anydb_exec::eval_reg_oid_cast(val, to, host).map_err(pl_host_error);
+        }
         let ty = expr_ty_of(plan, expr);
         eval_synth_plan(ty, vec![val], self.stmt_now_micro, |_, p| ExprNode::Cast {
           arg: p[0],

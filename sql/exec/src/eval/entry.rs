@@ -63,14 +63,14 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
     }
     ExprNode::Cast {
       arg,
-      to: SqlType::Regclass,
+      to: to @ (SqlType::Regclass | SqlType::Regnamespace),
       ..
     } => {
       let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
       let host = env.host.ok_or(Error::Invalid(
-        "session context is missing for regclass cast",
+        "session context is missing for reg* cast",
       ))?;
-      eval_regclass_cast(val, host)
+      eval_reg_oid_cast(val, *to, host)
     }
     ExprNode::And(left, right) => {
       let left_val = datum_bool_opt(&eval_node_sys(plan, *left, col_li, lane, env, sys_flag_li)?)?;
@@ -266,7 +266,7 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
     return Ok(fast);
   }
   if let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
-    && *to != SqlType::Regclass
+    && !matches!(*to, SqlType::Regclass | SqlType::Regnamespace)
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,

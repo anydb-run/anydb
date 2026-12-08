@@ -142,3 +142,171 @@ pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &
   }
   false
 }
+
+impl<'a, S: MetaSource> SysFuncEval<'a, S> {
+  /// Formats a PostgreSQL template string supporting `%s`, `%I`, `%L`, `%%`
+  /// and optional positional indices such as `%1$I`.
+  pub(super) fn format_pg(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    if nullable(arg_li, 0) {
+      return Ok(OwnedDatum::Null);
+    }
+    let fmt = self.text_arg(arg_li, 0, "format")?;
+    let mut out = String::with_capacity(fmt.len());
+    let byte_li = fmt.as_bytes();
+    let mut idx = 0usize;
+    let mut next_arg = 1usize;
+    while idx < byte_li.len() {
+      if byte_li[idx] != b'%' {
+        let ch = fmt[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+        continue;
+      }
+      idx += 1;
+      if byte_li.get(idx) == Some(&b'%') {
+        out.push('%');
+        idx += 1;
+        continue;
+      }
+      let num_start = idx;
+      while idx < byte_li.len() && byte_li[idx].is_ascii_digit() {
+        idx += 1;
+      }
+      let arg_pos = if idx > num_start && byte_li.get(idx) == Some(&b'$') {
+        let pos: usize = fmt[num_start..idx]
+          .parse()
+          .ok()
+          .filter(|&v: &usize| v >= 1)
+          .ok_or_else(|| Error::InvalidArgument {
+            function: String::from("format"),
+            reason: "invalid format argument position",
+          })?;
+        idx += 1;
+        pos
+      } else {
+        idx = num_start;
+        let pos = next_arg;
+        next_arg += 1;
+        pos
+      };
+      let Some(&spec) = byte_li.get(idx) else {
+        return Err(Error::InvalidArgument {
+          function: String::from("format"),
+          reason: "unterminated format specifier",
+        });
+      };
+      idx += 1;
+      let val = arg_li.get(arg_pos).ok_or_else(|| Error::InvalidArgument {
+        function: String::from("format"),
+        reason: "too few arguments for format()",
+      })?;
+      match spec {
+        b's' => {
+          if !val.is_null() {
+            out.push_str(&format_datum_text(val));
+          }
+        }
+        b'I' => {
+          if val.is_null() {
+            return Err(Error::NullNotAllowed(
+              "null values cannot be formatted as an SQL identifier",
+            ));
+          }
+          out.push_str(&quote_ident(&format_datum_text(val)));
+        }
+        b'L' => {
+          if val.is_null() {
+            out.push_str("NULL");
+          } else {
+            out.push_str(&quote_literal(&format_datum_text(val)));
+          }
+        }
+        _ => {
+          return Err(Error::InvalidArgument {
+            function: String::from("format"),
+            reason: "unrecognized conversion type specifier",
+          });
+        }
+      }
+    }
+    Ok(datum::text(out))
+  }
+
+  /// Checks whether `role` holds the privilege on `target_role`.
+  pub(super) fn eval_pg_has_role(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    if !(2..=3).contains(&arg_li.len()) {
+      return Err(Error::InvalidArgument {
+        function: String::from("pg_has_role"),
+        reason: "expected two or three arguments",
+      });
+    }
+    if arg_li.iter().any(OwnedDatum::is_null) {
+      return Ok(OwnedDatum::Null);
+    }
+    let (subject_arg, target_arg, _priv_arg) = if arg_li.len() == 2 {
+      (None, &arg_li[0], &arg_li[1])
+    } else {
+      (Some(&arg_li[0]), &arg_li[1], &arg_li[2])
+    };
+    let Some((subject_name, subject_super)) = (match subject_arg {
+      Some(arg) => self.resolve_role_identity(arg),
+      None => Some((
+        self.ctx.session.user_name.clone(),
+        self.ctx.session.is_superuser,
+      )),
+    }) else {
+      return Ok(OwnedDatum::Bool(false));
+    };
+    let Some((target_name, _)) = self.resolve_role_identity(target_arg) else {
+      return Ok(OwnedDatum::Bool(false));
+    };
+    if subject_super {
+      return Ok(OwnedDatum::Bool(true));
+    }
+    let tenant = self.tenant();
+    let is_member = role_is_member(&self.ctx.role_member_li, &subject_name, &target_name)
+      || role_is_member(
+        self.source.role_member_li(tenant),
+        &subject_name,
+        &target_name,
+      );
+    Ok(OwnedDatum::Bool(is_member))
+  }
+
+  fn resolve_role_identity(&self, arg: &OwnedDatum) -> Option<(String, bool)> {
+    let tenant = self.tenant();
+    if let OwnedDatum::Text(name) = arg {
+      let raw = name.as_str();
+      if self.source.role_at(tenant, 0).is_none() {
+        let is_super =
+          raw.eq_ignore_ascii_case(&self.ctx.session.user_name) && self.ctx.session.is_superuser;
+        return Some((raw.to_owned(), is_super));
+      }
+      let mut idx = 0usize;
+      while let Some(role) = self.source.role_at(tenant, idx) {
+        if role.name.as_str().eq_ignore_ascii_case(raw) {
+          return Some((
+            role.name.as_str().to_owned(),
+            role.scope == RoleScope::ClusterSuperuser,
+          ));
+        }
+        idx += 1;
+      }
+      return None;
+    }
+    let oid = datum::as_i64(arg).and_then(|raw| u32::try_from(raw).ok())?;
+    let role = self.source.role_by_oid(tenant, oid)?;
+    Some((
+      role.name.as_str().to_owned(),
+      role.scope == RoleScope::ClusterSuperuser,
+    ))
+  }
+}
+
+fn format_datum_text(val: &OwnedDatum) -> String {
+  datum::to_text(val).unwrap_or_else(|| match val {
+    OwnedDatum::Uuid(uuid) => uuid.to_string(),
+    OwnedDatum::Inet(inet) => inet.to_string(),
+    _ => String::new(),
+  })
+}

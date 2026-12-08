@@ -1,3 +1,5 @@
+use anydb_base::SqlType;
+
 use super::*;
 
 /// One `pg_operator` row.
@@ -119,6 +121,12 @@ pub static AM_LI: &[PgAmRow] = &[
     oid: 8,
     name: "hnsw",
     handler: 11080,
+    kind: 'i',
+  },
+  PgAmRow {
+    oid: 3580,
+    name: "brin",
+    handler: 335,
     kind: 'i',
   },
 ];
@@ -383,6 +391,8 @@ pub struct PgOpclassRow {
   pub method: u32,
   /// `pg_opclass.opcname`.
   pub name: &'static str,
+  /// `pg_opclass.opcnamespace`.
+  pub namespace: u32,
   /// `pg_opclass.opcintype`.
   pub intype: u32,
   /// `pg_opclass.opcdefault`.
@@ -395,6 +405,7 @@ pub static OPCLASS_LI: &[PgOpclassRow] = &[
     oid: 1978,
     method: 403,
     name: "int4_ops",
+    namespace: 11,
     intype: OidMap::INT4,
     is_default: true,
   },
@@ -402,6 +413,7 @@ pub static OPCLASS_LI: &[PgOpclassRow] = &[
     oid: 1979,
     method: 403,
     name: "int2_ops",
+    namespace: 11,
     intype: OidMap::INT2,
     is_default: true,
   },
@@ -409,6 +421,7 @@ pub static OPCLASS_LI: &[PgOpclassRow] = &[
     oid: 1981,
     method: 403,
     name: "int8_ops",
+    namespace: 11,
     intype: OidMap::INT8,
     is_default: true,
   },
@@ -416,6 +429,7 @@ pub static OPCLASS_LI: &[PgOpclassRow] = &[
     oid: 3124,
     method: 403,
     name: "text_ops",
+    namespace: 11,
     intype: OidMap::TEXT,
     is_default: true,
   },
@@ -423,7 +437,16 @@ pub static OPCLASS_LI: &[PgOpclassRow] = &[
     oid: 10003,
     method: 405,
     name: "text_ops",
+    namespace: 11,
     intype: OidMap::TEXT,
+    is_default: true,
+  },
+  PgOpclassRow {
+    oid: 10010,
+    method: 3580,
+    name: "u64_minmax_ops",
+    namespace: 2_200,
+    intype: OidMap::oid(SqlType::Uint8).0,
     is_default: true,
   },
 ];

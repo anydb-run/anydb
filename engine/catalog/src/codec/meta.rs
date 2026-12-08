@@ -17,6 +17,8 @@ pub(crate) fn encode_database(meta: &DatabaseMeta) -> Result<Vec<u8>> {
   w.u64(meta.owner_role_id.get());
   wire::encode_timeout_ceiling(&mut w, meta.timeout_ceiling);
   w.u32(meta.max_conn);
+  let flags = u8::from(meta.is_template) | (u8::from(meta.allow_connections) << 1);
+  w.u8(flags);
   Ok(w.buf)
 }
 
@@ -37,6 +39,12 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
   let owner_role_id = RoleId::new(r.u64()?);
   let timeout_ceiling = wire::decode_timeout_ceiling(&mut r)?;
   let max_conn = r.u32()?;
+  let (is_template, allow_connections) = if r.is_empty() {
+    (false, true)
+  } else {
+    let flags = r.u8()?;
+    ((flags & 1) != 0, (flags & 2) != 0)
+  };
   if !r.is_empty() {
     return Err(Error::CorruptValue);
   }
@@ -52,6 +60,8 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
     ctype,
     timeout_ceiling,
     max_conn,
+    is_template,
+    allow_connections,
   })
 }
 

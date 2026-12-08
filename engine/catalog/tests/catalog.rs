@@ -444,6 +444,8 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       ctype: "en_US.utf8".into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
+      is_template: false,
+      allow_connections: true,
     };
     catalog
       .register_database(tenant, &db_meta, None, TimeoutBudget::empty())

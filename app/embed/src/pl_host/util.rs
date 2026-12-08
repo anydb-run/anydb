@@ -48,6 +48,43 @@ pub(crate) fn expr_has_ext_func(plan: &PlanRef<'_>, root: ExprId) -> bool {
   false
 }
 
+/// Whether `root` or any nested sub-expression reads a `Slot::Subquery`.
+pub(crate) fn expr_has_subquery(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Param(slot) => {
+        if matches!(plan.slot_li.get(*slot as usize), Some(Slot::Subquery(_))) {
+          return true;
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.extend_from_slice(plan.expr.arg_slice(when_li.clone()).unwrap_or(&[]));
+        stack.push(*default);
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        stack.extend_from_slice(plan.expr.arg_slice(range.clone()).unwrap_or(&[]));
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
 pub(crate) fn expr_ty_of(plan: &PlanRef<'_>, expr: ExprId) -> ExprTy {
   plan
     .expr_ty_li

@@ -268,6 +268,11 @@ path = "tests/pgadmin_compat_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "base0_pg_compat_test"
+path = "tests/base0_pg_compat_test.rs"
+required-features = ["pg"]
+
+[[test]]
 name = "compile_ops"
 path = "tests/compile_ops.rs"
 required-features = ["pg"]

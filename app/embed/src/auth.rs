@@ -10,7 +10,8 @@
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleScope, TenantId, TimeoutBudget,
+  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope, TenantId,
+  TimeoutBudget,
 };
 use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -22,6 +23,7 @@ use anydb_tenant::{
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
+use ihash::{HashSet, HashSetExt};
 
 use crate::engine::EngineCtx;
 
@@ -152,22 +154,68 @@ impl PgTenantAuth {
         }
       }
     };
+    if !role.can_login {
+      return Err(BaseError::Auth);
+    }
     let database = self
       .engine
       .catalog
       .get_database(tenant_id, db_id, TimeoutBudget::empty())
       .await?
       .ok_or(BaseError::Catalog("database"))?;
+    if !database.allow_connections {
+      return Err(BaseError::Auth);
+    }
     // Like PostgreSQL, a cluster superuser may open every database of its
-    // tenant even though the role row names one home database.
-    if role.scope != RoleScope::ClusterSuperuser
-      && role
-        .allowed_db_id
-        .is_some_and(|allowed| allowed != database.db_id)
-    {
+    // tenant even though the role row names one home database. Non-superusers
+    // may open their assigned database, databases they own, or databases whose
+    // owner/grantee role they are a member of.
+    if !self.role_can_access_db(tenant_id, role, &database).await? {
       return Err(BaseError::Auth);
     }
     Ok(database)
+  }
+
+  async fn role_can_access_db(
+    &self,
+    tenant_id: TenantId,
+    role: &TenantRole,
+    database: &DatabaseMeta,
+  ) -> Result<bool, BaseError> {
+    if role.scope == RoleScope::ClusterSuperuser
+      || database.owner_role_id == role.role_id
+      || role.allowed_db_id.is_none()
+      || role.allowed_db_id == Some(database.db_id)
+    {
+      return Ok(true);
+    }
+    let store = self.engine.tenant_store().map_err(|_| BaseError::Auth)?;
+    let member_li = store
+      .list_role_member_li(tenant_id, TimeoutBudget::empty())
+      .await?;
+    let role_li = store
+      .list_role_li(tenant_id, TimeoutBudget::empty())
+      .await?;
+    let mut visited: HashSet<RoleId> = HashSet::new();
+    let mut queue = vec![role.role_id];
+    visited.insert(role.role_id);
+    while let Some(cur) = queue.pop() {
+      for m in &member_li {
+        if m.engine == EngineKind::Pg && m.member_id == cur && visited.insert(m.role_id) {
+          if m.role_id == database.owner_role_id
+            || role_li.iter().any(|r| {
+              r.engine == EngineKind::Pg
+                && r.role_id == m.role_id
+                && r.allowed_db_id == Some(database.db_id)
+            })
+          {
+            return Ok(true);
+          }
+          queue.push(m.role_id);
+        }
+      }
+    }
+    Ok(false)
   }
 }
 

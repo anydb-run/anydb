@@ -3,6 +3,10 @@
 use anydb_base::EngineKind;
 
 use super::{
+  acl_owner::{
+    exec_alter_schema_owner, exec_drop_owned, exec_grant_stmt, exec_owner_to_validated,
+    exec_reassign_owned,
+  },
   alter_object::{exec_alter_sequence, exec_alter_view, parse_alter_i64},
   alter_table::exec_alter_table,
   context::{
@@ -10,8 +14,8 @@ use super::{
     resolve_object_schema,
   },
   database_role::{
-    exec_alter_database, exec_alter_role, exec_create_role, exec_drop_database, exec_drop_role,
-    require_superuser, require_tenant_admin,
+    exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
+    exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
   },
   drop::{exec_drop, exec_truncate},
   extension::{ExtCreateReq, exec_create_extension},
@@ -62,6 +66,9 @@ pub(crate) async fn try_exec_ddl(
         && !kw.eq_ignore_ascii_case("drop")
         && !kw.eq_ignore_ascii_case("truncate")
         && !kw.eq_ignore_ascii_case("refresh")
+        && !kw.eq_ignore_ascii_case("grant")
+        && !kw.eq_ignore_ascii_case("revoke")
+        && !kw.eq_ignore_ascii_case("reassign")
       {
         return Ok(None);
       }
@@ -120,21 +127,7 @@ pub(crate) async fn try_exec_ddl(
               ));
             }
           }
-          let name = node_list_name(arena, def.name)?;
-          if engine
-            .dir
-            .borrow()
-            .database(auth.tenant_id, &name)
-            .is_some()
-          {
-            return Err(pg_error(
-              SQLSTATE_DUPLICATE_DATABASE,
-              format!("database \"{name}\" already exists"),
-            ));
-          }
-          pinned(|| engine.create_database_budget(auth.tenant_id, &name, auth.role_id, budget))
-            .await
-            .map_err(store_diag)?;
+          Box::pin(exec_create_database(engine, auth, arena, def, sql, budget)).await?;
           Some(String::from("CREATE DATABASE"))
         }
         CreateObject::Schema(def) => {
@@ -146,7 +139,7 @@ pub(crate) async fn try_exec_ddl(
           Some(String::from("CREATE TYPE"))
         }
         CreateObject::Role(def) => {
-          pinned(|| exec_create_role(engine, auth, arena, def, budget)).await?;
+          pinned(|| exec_create_role(engine, auth, arena, def, sql, budget)).await?;
           Some(String::from("CREATE ROLE"))
         }
         CreateObject::Table(def) => {
@@ -323,6 +316,13 @@ pub(crate) async fn try_exec_ddl(
         {
           Some(String::from("CREATE STATISTICS"))
         }
+        CreateObject::Generic(def)
+          if node_list_part_li(arena, def.kind)
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("operator")) =>
+        {
+          Some(String::from("CREATE OPERATOR CLASS"))
+        }
         _ => None,
       },
       Stmt::Alter(alter) => match &alter.object {
@@ -337,6 +337,7 @@ pub(crate) async fn try_exec_ddl(
         AlterObject::Schema(def) => {
           let name = node_list_name(arena, def.name)?;
           check_schema_name(&name)?;
+          pinned(|| exec_alter_schema_owner(engine, auth, &name, sql, budget)).await?;
           Some(String::from("ALTER SCHEMA"))
         }
         AlterObject::Database(def) => {
@@ -385,13 +386,42 @@ pub(crate) async fn try_exec_ddl(
           require_superuser(auth, "alter tenant")?;
           Some(String::from("ALTER TENANT"))
         }
+        AlterObject::Function(_) => {
+          pinned(|| exec_owner_to_validated(engine, auth, sql, None, budget)).await?;
+          let tag = if has_kw_prefix(sql, &["ALTER", "PROCEDURE"]) {
+            "ALTER PROCEDURE"
+          } else {
+            "ALTER FUNCTION"
+          };
+          Some(String::from(tag))
+        }
+        AlterObject::Generic(def) => {
+          let parts = node_list_part_li(arena, def.kind);
+          if parts
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("default"))
+          {
+            Some(String::from("ALTER DEFAULT PRIVILEGES"))
+          } else if parts
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("aggregate"))
+          {
+            pinned(|| exec_owner_to_validated(engine, auth, sql, None, budget)).await?;
+            Some(String::from("ALTER AGGREGATE"))
+          } else {
+            None
+          }
+        }
         _ => None,
       },
       Stmt::Drop(drop) => {
         if drop.kind == DropKind::Database {
-          pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
+          pinned(|| exec_drop_database(engine, auth, arena, drop, sql, budget)).await?;
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
+        } else if drop.kind == DropKind::Generic && has_kw_prefix(sql, &["DROP", "OWNED"]) {
+          pinned(|| exec_drop_owned(engine, auth, sql, budget)).await?;
+          return Ok(Some(String::from("DROP OWNED")));
         } else {
           exec_drop(&ctx, drop, plugin_txn).await?;
         }
@@ -438,6 +468,19 @@ pub(crate) async fn try_exec_ddl(
         });
         pinned(|| exec_refresh_matview(engine, auth, txn, bridge, catalog, &name)).await?;
         Some(String::from("REFRESH MATERIALIZED VIEW"))
+      }
+      Stmt::Grant(grant) => {
+        let tag = pinned(|| exec_grant_stmt(engine, auth, arena, grant, budget)).await?;
+        Some(String::from(tag))
+      }
+      Stmt::Generic(generic)
+        if generic
+          .keyword
+          .as_deref()
+          .is_some_and(|kw| kw.eq_ignore_ascii_case("reassign")) =>
+      {
+        pinned(|| exec_reassign_owned(engine, auth, sql, budget)).await?;
+        Some(String::from("REASSIGN OWNED"))
       }
       _ => None,
     };

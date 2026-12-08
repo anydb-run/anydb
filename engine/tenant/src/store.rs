@@ -192,9 +192,9 @@ impl TenantSnapshot {
         // login snapshot. They are still validated so a malformed row never
         // hides behind the snapshot decoder.
         TenantRowKind::RoleMember => {
-          let (key_tenant, ..) = parse_role_member_key(key).ok_or(Error::CorruptKey)?;
+          let (key_tenant, .., rev) = parse_role_member_key(key).ok_or(Error::CorruptKey)?;
           record_tenant(&mut tenant_id, key_tenant)?;
-          if value.len() != 3 {
+          if (!rev && value.len() != 3) || (rev && !value.is_empty()) {
             return Err(Error::CorruptValue);
           }
         }

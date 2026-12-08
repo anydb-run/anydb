@@ -22,6 +22,8 @@ fn database() -> DatabaseMeta {
     ctype: "C".into(),
     timeout_ceiling: TimeoutCeiling::default(),
     max_conn: 0,
+    is_template: false,
+    allow_connections: true,
   }
 }
 

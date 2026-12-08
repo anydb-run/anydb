@@ -91,6 +91,23 @@ impl Compiler {
         let sql = host_call_sql(name, lowered.len());
         self.host_eval(sql, lowered, body, temp_li)
       }
+      ExprKind::Array(item_li) => {
+        let mut lowered = Vec::with_capacity(item_li.len());
+        let mut sql = String::from("ARRAY[");
+        for (idx, item) in item_li.iter().enumerate() {
+          if idx != 0 {
+            sql.push_str(", ");
+          }
+          sql.push('$');
+          sql.push_str(&(idx + 1).to_string());
+          lowered.push(self.lower_expr(item, body, temp_li)?);
+        }
+        sql.push(']');
+        if item_li.is_empty() {
+          sql.push_str("::text[]");
+        }
+        self.host_eval(sql, lowered, body, temp_li)
+      }
       ExprKind::Query(sql) => {
         let (text, param_li) = self.sql_spec(sql, body, temp_li)?;
         self.host_eval(text.as_str().to_owned(), param_li, body, temp_li)
@@ -509,6 +526,7 @@ impl Compiler {
         }
         ty.unwrap_or(Ty::Unknown)
       }
+      ExprKind::Array(_) => Ty::Array,
       ExprKind::Arg(_)
       | ExprKind::Field(..)
       | ExprKind::Index(..)

@@ -64,7 +64,7 @@ pub use eval::{
   SysEvalHost, SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
   eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
   eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
-  eval_plugin_srf, eval_row_async, predicate_holds, predicate_holds_env,
+  eval_plugin_srf, eval_reg_oid_cast, eval_row_async, predicate_holds, predicate_holds_env,
 };
 pub use expr::{Predicate, ScalarExpr, cmp_datum, datum_text};
 pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};

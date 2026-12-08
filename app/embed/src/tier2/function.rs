@@ -188,6 +188,21 @@ impl Tier2State {
       .collect()
   }
 
+  /// Every PL/pgSQL routine signature and source text registered in one database.
+  pub fn pl_function_src_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Vec<(String, String)> {
+    self
+      .func_src_map
+      .borrow()
+      .iter()
+      .filter(|((tid, db, _), _)| *tid == tenant_id && *db == db_id)
+      .map(|((_, _, sig), src)| (sig.clone(), src.clone()))
+      .collect()
+  }
+
   /// Removes matching routines and returns their canonical `sig_text` values.
   pub fn drop_function_sig(
     &self,

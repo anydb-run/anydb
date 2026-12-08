@@ -67,6 +67,8 @@ impl MockAuth {
       ctype: "C".into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
+      is_template: false,
+      allow_connections: true,
     };
     let role = TenantRole {
       role_id: RoleId::new(3),

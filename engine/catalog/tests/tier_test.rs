@@ -123,6 +123,8 @@ fn database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
     ctype: "C".into(),
     timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
     max_conn: 40,
+    is_template: false,
+    allow_connections: true,
   };
   assert_eq!(DatabaseMeta::decode(&db.encode()?)?, db);
   Ok(())

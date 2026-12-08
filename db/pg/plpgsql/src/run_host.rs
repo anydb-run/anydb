@@ -186,8 +186,22 @@ fn eval_format(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
 const ARRAY_ELEM_CAP: usize = 1_048_576;
 
 /// Reads one one-based array element, returning `NULL` outside the bounds.
+///
+/// A single-argument call returns the 1-D array length (`0` when `NULL`).
 fn eval_array_get(arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
   let array = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);
+  if arg_li.len() == 1 {
+    return match array {
+      OwnedDatum::Null => Ok(OwnedDatum::Int4(0)),
+      OwnedDatum::Array(array) => Ok(OwnedDatum::Int4(
+        i32::try_from(array.as_ref().len()).unwrap_or(i32::MAX),
+      )),
+      _ => Err(VmError::raised(Diagnostic::new(
+        "42804",
+        "cannot iterate over non-array value",
+      ))),
+    };
+  }
   let index = arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null);
   if array.is_null() || index.is_null() {
     return Ok(OwnedDatum::Null);

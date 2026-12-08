@@ -51,6 +51,8 @@ fn db_meta(id: u64, name: &str, owner: u64) -> DatabaseMeta {
     ctype: hip("C"),
     timeout_ceiling: TimeoutCeiling::default(),
     max_conn: 0,
+    is_template: false,
+    allow_connections: true,
   }
 }
 

@@ -64,6 +64,8 @@ impl EngineCtx {
       .map(|(name, id)| {
         if id == db_id {
           db.clone()
+        } else if let Some(cached) = dir.database_meta(tenant_id, id) {
+          cached.clone()
         } else {
           DatabaseMeta {
             pg_oid: seed_oid(name.as_str()),
@@ -77,6 +79,8 @@ impl EngineCtx {
             ctype: LocalHipStr::from("C"),
             timeout_ceiling: TimeoutCeiling::default(),
             max_conn: 0,
+            is_template: false,
+            allow_connections: true,
           }
         }
       })
@@ -504,7 +508,7 @@ impl EngineCtx {
       self
         .dir
         .borrow_mut()
-        .insert_database(tenant_id, name, meta.db_id);
+        .insert_database_meta(tenant_id, meta.clone());
       return Ok(meta);
     }
     self.create_database(tenant_id, name, owner_role_id).await
@@ -547,6 +551,8 @@ impl EngineCtx {
       ctype: LocalHipStr::from("C"),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
+      is_template: false,
+      allow_connections: true,
     };
     let tenant = self
       .tenant_store()?
@@ -566,7 +572,7 @@ impl EngineCtx {
     catalog_store::persist_schema_row(&self.catalog, tenant_id, &public_schema, budget).await?;
     {
       let mut dir = self.dir.borrow_mut();
-      dir.insert_database(tenant_id, name, db_id);
+      dir.insert_database_meta(tenant_id, meta.clone());
       dir.insert_schema(tenant_id, public_schema);
     }
     Ok(meta)

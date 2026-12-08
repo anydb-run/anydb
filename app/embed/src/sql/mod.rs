@@ -715,6 +715,7 @@ mod spi;
 mod sql_type;
 mod text;
 mod tier2;
+mod tier2_lit;
 mod txn;
 
 pub(crate) use self::{

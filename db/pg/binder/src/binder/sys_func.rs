@@ -43,6 +43,8 @@ pub(crate) enum PgSysFunc {
   PgEncodingToChar,
   /// `pg_tablespace_location`
   PgTablespaceLocation,
+  /// `format`
+  Format,
   /// `format_type`
   FormatType,
   /// `pg_typeof`
@@ -163,6 +165,7 @@ impl PgSysFunc {
       Self::PgIsOtherTempSchema => "pg_is_other_temp_schema",
       Self::PgEncodingToChar => "pg_encoding_to_char",
       Self::PgTablespaceLocation => "pg_tablespace_location",
+      Self::Format => "format",
       Self::FormatType => "format_type",
       Self::PgTypeof => "pg_typeof",
       Self::NextVal => "nextval",
@@ -297,6 +300,11 @@ impl PgSysFunc {
         arg_li: &[SqlType::Oid],
         ret: SqlType::Text,
         variadic: false,
+      },
+      Self::Format => FuncSig {
+        arg_li: &[SqlType::Text],
+        ret: SqlType::Text,
+        variadic: true,
       },
       Self::FormatType => FuncSig {
         arg_li: &[SqlType::Oid, SqlType::Int4],
@@ -464,7 +472,7 @@ impl PgSysFunc {
         variadic: true,
       },
       Self::PgHasRole => FuncSig {
-        arg_li: &[SqlType::AnyElement, SqlType::Text],
+        arg_li: &[SqlType::AnyElement, SqlType::AnyElement],
         ret: SqlType::Bool,
         variadic: true,
       },
@@ -523,10 +531,15 @@ impl PgSysFunc {
         ret: SqlType::TextArray,
         variadic: false,
       },
-      Self::PgCancelBackend | Self::PgTerminateBackend => FuncSig {
+      Self::PgCancelBackend => FuncSig {
         arg_li: &[SqlType::Int4],
         ret: SqlType::Bool,
         variadic: false,
+      },
+      Self::PgTerminateBackend => FuncSig {
+        arg_li: &[SqlType::Int4],
+        ret: SqlType::Bool,
+        variadic: true,
       },
     }
   }
@@ -581,6 +594,8 @@ impl PgSysFunc {
       | Self::PgAdvisoryUnlockShared
       | Self::PgAdvisoryXactLockShared
       | Self::PgTryAdvisoryXactLockShared => arg_cnt >= 1 && arg_cnt <= 2,
+      Self::Format => arg_cnt >= 1,
+      Self::PgTerminateBackend => arg_cnt >= 1 && arg_cnt <= 2,
       Self::PgListeningChannels => arg_cnt == 0,
       _ => true,
     }
@@ -589,6 +604,10 @@ impl PgSysFunc {
   /// Declared target type of argument `index`.
   pub(crate) const fn arg_target(self, index: usize, arg_cnt: usize) -> Option<SqlType> {
     match (self, index) {
+      (Self::Format, 0) => Some(SqlType::Text),
+      (Self::Format, _) => Some(SqlType::AnyElement),
+      (Self::PgTerminateBackend, 0) => Some(SqlType::Int4),
+      (Self::PgTerminateBackend, 1) => Some(SqlType::Int8),
       (Self::CurrentSetting, 0) => Some(SqlType::Text),
       (Self::CurrentSetting, 1) => Some(SqlType::Bool),
       (Self::PgGetExpr, 0) => Some(SqlType::AnyElement),
@@ -671,6 +690,7 @@ static SYS_FUNC_BY_NAME: phf::Map<&'static str, PgSysFunc> = phf_map! {
   "pg_is_other_temp_schema" => PgSysFunc::PgIsOtherTempSchema,
   "pg_encoding_to_char" => PgSysFunc::PgEncodingToChar,
   "pg_tablespace_location" => PgSysFunc::PgTablespaceLocation,
+  "format" => PgSysFunc::Format,
   "format_type" => PgSysFunc::FormatType,
   "pg_typeof" => PgSysFunc::PgTypeof,
   "nextval" => PgSysFunc::NextVal,

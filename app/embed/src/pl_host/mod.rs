@@ -15,7 +15,7 @@ mod sql_host;
 mod util;
 
 use core::{cmp::Ordering, mem::take};
-use std::{collections::BTreeSet, rc::Rc};
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
 use anydb_catalog::{ConstraintKind, TableMeta};
@@ -35,8 +35,8 @@ use anydb_plpgsql::{
 };
 use anydb_plugin_spi::LocalPluginCallCtx;
 use anydb_sql_dialect::PgDialect;
-use anydb_sql_ir::SortDir;
-use anydb_sysview::PgSysViewProvider;
+use anydb_sql_ir::{JoinKind, SortDir};
+use anydb_sysview::{PgSysViewProvider, RELATION_LI};
 use anydb_trigger::RowImage;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -69,6 +69,7 @@ enum PlUndo {
     index: usize,
     old_row: DataRow,
   },
+  Ddl,
 }
 
 /// Synchronous PL/pgSQL & trigger SQL host backed by an undo-capable table snapshot.
@@ -85,6 +86,8 @@ pub(crate) struct PlSessionHost {
   sys_host: Option<Rc<PgHost>>,
   /// Statement timestamp shared by every expression this host evaluates.
   stmt_now_micro: Option<i64>,
+  /// Utility/DDL statements queued by `EXECUTE` / inline SQL to dispatch on commit.
+  pub pending_ddl_li: Vec<String>,
   pub notice_li: Vec<(NoticeLevel, String)>,
   pub txn_commit: bool,
   pub txn_rollback: bool,

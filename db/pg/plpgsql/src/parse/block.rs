@@ -1,12 +1,13 @@
 //! PL/pgSQL block, declaration and statement grammar.
 
+use anydb_base::OwnedDatum;
 use anydb_parser::{Tag, TokenKind};
 
 use super::{Parser, SQL_STARTER, empty_sql};
 use crate::{
   ast::{
-    AliasAst, BlockAst, DeclAst, DiagItem, ExprAst, HandlerAst, IntoAst, QueryAst, RaiseAst,
-    RaiseLevel, RaiseOption, SqlPiece, Stmt, Target,
+    AliasAst, BlockAst, DeclAst, DiagItem, ExprAst, ExprKind, HandlerAst, IntoAst, QueryAst,
+    RaiseAst, RaiseLevel, RaiseOption, SqlPiece, Stmt, Target,
   },
   error::{Error, Result},
 };
@@ -211,6 +212,7 @@ impl<'a> Parser<'a> {
       "loop" => self.parse_loop(None),
       "while" => self.parse_while(None),
       "for" => self.parse_for(None),
+      "foreach" => self.parse_foreach(None),
       "exit" => self.parse_exit(),
       "continue" => self.parse_continue(),
       "return" => self.parse_return(),
@@ -229,7 +231,7 @@ impl<'a> Parser<'a> {
         let block = self.parse_block(None, true)?;
         Ok(Stmt::Block(Box::new(block)))
       }
-      "open" | "fetch" | "close" | "move" | "assert" | "foreach" => Err(Error::Unsupported(
+      "open" | "fetch" | "close" | "move" | "assert" => Err(Error::Unsupported(
         "statement is not implemented by this PL/pgSQL engine",
       )),
       _ => self.parse_assign_or_sql(),
@@ -250,6 +252,8 @@ impl<'a> Parser<'a> {
       self.parse_while(Some(label))
     } else if self.cursor.is_word("for") {
       self.parse_for(Some(label))
+    } else if self.cursor.is_word("foreach") {
+      self.parse_foreach(Some(label))
     } else if self.cursor.is_word("begin") || self.cursor.is_word("declare") {
       let block = self.parse_block(Some(label), true)?;
       Ok(Stmt::Block(Box::new(block)))
@@ -405,6 +409,32 @@ impl<'a> Parser<'a> {
       lo,
       hi,
       step,
+      body,
+    })
+  }
+
+  pub(super) fn parse_foreach(&mut self, label: Option<String>) -> Result<Stmt> {
+    self.cursor.expect_word("foreach")?;
+    let var = self.cursor.expect_ident()?;
+    if self.cursor.eat_word("slice")? {
+      let slice = self.parse_expr()?;
+      if !matches!(
+        slice.kind,
+        ExprKind::Const(OwnedDatum::Int4(0) | OwnedDatum::Int8(0))
+      ) {
+        return Err(Error::Unsupported("FOREACH SLICE > 0 is not supported"));
+      }
+    }
+    self.cursor.expect_word("in")?;
+    self.cursor.expect_word("array")?;
+    let array = self.parse_expr()?;
+    self.cursor.expect_word("loop")?;
+    let body = self.parse_stmt_li(&["end"])?;
+    self.expect_end_loop(label.as_deref())?;
+    Ok(Stmt::Foreach {
+      label,
+      var,
+      array,
       body,
     })
   }

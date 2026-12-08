@@ -32,6 +32,39 @@ impl PlSessionHost {
         }
         Ok((format!("SELECT {}", out.len()), out))
       }
+      PlanNode::SysViewScan(scan) => {
+        let Some(sys_host) = self.sys_host.clone() else {
+          return Ok((String::from("SELECT 0"), Vec::new()));
+        };
+        let scan_id = sys_host
+          .open_scan(scan.view_id, None)
+          .map_err(pl_host_error)?;
+        let mut all_row_li = Vec::new();
+        loop {
+          let batch = match sys_host.next_batch(scan_id, 1024) {
+            Ok(batch) => batch,
+            Err(err) => {
+              sys_host.close_scan(scan_id);
+              return Err(pl_host_error(err));
+            }
+          };
+          if batch.is_empty() {
+            break;
+          }
+          all_row_li.extend(batch);
+        }
+        sys_host.close_scan(scan_id);
+        let mut out = Vec::with_capacity(all_row_li.len());
+        for row in all_row_li {
+          if let Some(pred) = scan.filter
+            && !self.predicate_holds_in_host(plan, pred, &row, slot)?
+          {
+            continue;
+          }
+          out.push(row);
+        }
+        Ok((format!("SELECT {}", out.len()), out))
+      }
       PlanNode::TableFunc(func) => self.eval_table_func(plan, func, slot),
       PlanNode::Scan(scan) => {
         let name = self.table_name_for(scan.table_id)?;
@@ -136,6 +169,81 @@ impl PlSessionHost {
           Ordering::Equal
         });
         Ok((format!("SELECT {}", row_li.len()), row_li))
+      }
+      PlanNode::Join(join) => {
+        let (_, left_li) = self.eval_node(plan, join.left, slot)?;
+        let (_, right_li) = self.eval_node(plan, join.right, slot)?;
+        let left_width = left_li
+          .first()
+          .map_or_else(|| plan_node_width(plan, join.left), Vec::len);
+        let right_width = right_li
+          .first()
+          .map_or_else(|| plan_node_width(plan, join.right), Vec::len);
+        let mut right_matched = vec![false; right_li.len()];
+        let mut out = Vec::new();
+        for lrow in &left_li {
+          let mut matched = false;
+          for (ridx, rrow) in right_li.iter().enumerate() {
+            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
+            combined.extend_from_slice(lrow);
+            combined.extend_from_slice(rrow);
+            let ok = match join.on {
+              Some(on) if join.kind != JoinKind::Cross => {
+                self.predicate_holds_in_host(plan, on, &combined, slot)?
+              }
+              _ => true,
+            };
+            if ok {
+              matched = true;
+              right_matched[ridx] = true;
+              out.push(combined);
+            }
+          }
+          if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
+            let mut combined = lrow.clone();
+            combined.resize(left_width + right_width, OwnedDatum::Null);
+            out.push(combined);
+          }
+        }
+        if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+          for (ridx, rrow) in right_li.into_iter().enumerate() {
+            if !right_matched[ridx] {
+              let mut combined = vec![OwnedDatum::Null; left_width];
+              combined.extend(rrow);
+              out.push(combined);
+            }
+          }
+        }
+        Ok((format!("SELECT {}", out.len()), out))
+      }
+      PlanNode::Distinct { input, on_li } => {
+        let (_, row_li) = self.eval_node(plan, *input, slot)?;
+        let key_expr_li = plan
+          .expr_ref_li
+          .get(on_li.start as usize..on_li.end as usize)
+          .map(<[_]>::to_vec)
+          .unwrap_or_default();
+        let mut seen_li: Vec<Vec<OwnedDatum>> = Vec::new();
+        let mut out = Vec::new();
+        for row in row_li {
+          let key = if key_expr_li.is_empty() {
+            row.clone()
+          } else {
+            let mut k = Vec::with_capacity(key_expr_li.len());
+            for &expr_id in &key_expr_li {
+              k.push(self.eval_expr_in_host(plan, expr_id, &row, slot)?);
+            }
+            k
+          };
+          if !seen_li
+            .iter()
+            .any(|prev| prev.len() == key.len() && prev.iter().zip(&key).all(|(a, b)| a == b))
+          {
+            seen_li.push(key);
+            out.push(row);
+          }
+        }
+        Ok((format!("SELECT {}", out.len()), out))
       }
       PlanNode::Limit {
         input,
@@ -525,5 +633,28 @@ impl PlSessionHost {
         "unsupported plan operator in synchronous PL/pgSQL host",
       )),
     }
+  }
+}
+
+fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> usize {
+  let Some(node) = plan.node(id) else {
+    return 0;
+  };
+  match node {
+    PlanNode::Scan(s) => s.col_li.len(),
+    PlanNode::SysViewScan(s) => RELATION_LI
+      .iter()
+      .find(|r| r.oid == s.view_id)
+      .map_or(0, |r| r.col_li.len()),
+    PlanNode::Values(v) => v.col_len as usize,
+    PlanNode::TableFunc(t) => (t.col_len as usize) + usize::from(t.ordinality),
+    PlanNode::Project { item_li, .. } => item_li.len(),
+    PlanNode::Filter { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. } => plan_node_width(plan, *input),
+    PlanNode::Join(j) => plan_node_width(plan, j.left) + plan_node_width(plan, j.right),
+    PlanNode::Aggregate(a) => a.group_li.len() + a.agg_li.len(),
+    _ => 0,
   }
 }

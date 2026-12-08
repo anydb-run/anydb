@@ -44,6 +44,17 @@ impl CatalogDirectory {
     }
   }
 
+  /// Caches full database descriptor for `pg_database` visibility.
+  pub fn insert_database_meta(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
+    self.insert_database(tenant_id, meta.name.as_str(), meta.db_id);
+    self.db_meta.insert((tenant_id, meta.db_id), meta);
+  }
+
+  /// Returns cached database descriptor if loaded.
+  pub fn database_meta(&self, tenant_id: TenantId, db_id: DatabaseId) -> Option<&DatabaseMeta> {
+    self.db_meta.get(&(tenant_id, db_id))
+  }
+
   /// Registers or replaces one schema.
   pub fn insert_schema(&mut self, tenant_id: TenantId, schema: SchemaMeta) {
     let db_id = schema.db_id;
@@ -140,6 +151,7 @@ impl CatalogDirectory {
     db_id: DatabaseId,
   ) -> Option<LocalHipStr<'static>> {
     let name = self.db_name.remove(&(tenant_id, db_id))?;
+    self.db_meta.remove(&(tenant_id, db_id));
     self.db_by_name.remove(&(tenant_id, name.clone()));
     self
       .schema_map
@@ -719,6 +731,7 @@ impl CatalogDirectory {
     }
     self.db_by_name.clear();
     self.db_name.clear();
+    self.db_meta.clear();
     self.schema_map.clear();
     self.schema_by_name.clear();
     for (tid, name, db_id) in &img.db_li {

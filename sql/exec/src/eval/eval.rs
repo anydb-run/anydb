@@ -428,7 +428,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
   }
   if override_kind.is_none()
     && let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
-    && *to != SqlType::Regclass
+    && !matches!(*to, SqlType::Regclass | SqlType::Regnamespace)
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
@@ -581,8 +581,10 @@ fn datum_bool_opt(datum: &OwnedDatum) -> Result<Option<bool>> {
   }
 }
 
-fn eval_regclass_cast<P: SysViewHostSpi>(
+/// Evaluates a session-aware `regclass` or `regnamespace` cast against `host`.
+pub fn eval_reg_oid_cast<P: SysViewHostSpi>(
   val: OwnedDatum,
+  target: SqlType,
   host: &SysEvalHost<P>,
 ) -> Result<OwnedDatum> {
   match val {
@@ -596,8 +598,14 @@ fn eval_regclass_cast<P: SysViewHostSpi>(
     OwnedDatum::Uint2(v) => Ok(OwnedDatum::Oid(u32::from(v))),
     OwnedDatum::Uint4(v) => Ok(OwnedDatum::Oid(v)),
     OwnedDatum::Uint8(v) => Ok(OwnedDatum::Oid(u32::try_from(v).unwrap_or(u32::MAX))),
-    OwnedDatum::Text(name) => Ok(OwnedDatum::Oid(host.resolve_relation_id(name.as_str())?)),
-    _ => Err(Error::Invalid("cannot cast operand to regclass")),
+    OwnedDatum::Text(name) => {
+      let oid = match target {
+        SqlType::Regnamespace => host.resolve_namespace_id(name.as_str())?,
+        _ => host.resolve_relation_id(name.as_str())?,
+      };
+      Ok(OwnedDatum::Oid(oid))
+    }
+    _ => Err(Error::Invalid("cannot cast operand to reg* OID type")),
   }
 }
 

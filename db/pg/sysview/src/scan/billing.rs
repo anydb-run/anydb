@@ -369,7 +369,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       for scope in scope_li {
         if let Some(table) = source.table_by_oid(scope.tenant, scope.db, oid) {
           return State::Buffer {
-            row_li: vec![class_row(&table)],
+            row_li: vec![class_row(source, scope.tenant, &table)],
             next: 0,
           };
         }

@@ -6,7 +6,7 @@ use hipstr::LocalHipStr;
 use crate::{codec, error::Result};
 
 /// One `pg_database` row.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseMeta {
   /// PostgreSQL OID.
   pub pg_oid: u32,
@@ -30,6 +30,30 @@ pub struct DatabaseMeta {
   pub timeout_ceiling: TimeoutCeiling,
   /// Connection cap of this database; zero inherits the tenant cap.
   pub max_conn: u32,
+  /// Whether `CREATE DATABASE ... TEMPLATE` may clone this database (`datistemplate`).
+  pub is_template: bool,
+  /// Whether new client connections to this database are accepted (`datallowconn`).
+  pub allow_connections: bool,
+}
+
+impl Default for DatabaseMeta {
+  fn default() -> Self {
+    Self {
+      pg_oid: 0,
+      db_id: DatabaseId::default(),
+      owner_role_id: RoleId::default(),
+      name: LocalHipStr::default(),
+      datlocale: LocalHipStr::default(),
+      datlocprovider: '\0',
+      encoding: 0,
+      collate: LocalHipStr::default(),
+      ctype: LocalHipStr::default(),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      is_template: false,
+      allow_connections: true,
+    }
+  }
 }
 
 impl DatabaseMeta {

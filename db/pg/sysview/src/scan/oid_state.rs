@@ -531,8 +531,8 @@ pub(super) fn database_row<S: MetaSource>(
     datum::oid(role_pg_oid(source, scope.tenant, db.owner_role_id)),
     datum::int(i64::from(db.encoding)),
     datum::text(String::from(db.datlocprovider)),
-    datum::boolean(false),
-    datum::boolean(true),
+    datum::boolean(db.is_template),
+    datum::boolean(db.allow_connections),
     datum::boolean(false),
     datum::int(if db.max_conn == 0 {
       -1
@@ -675,7 +675,7 @@ pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
         datum::oid(row.oid),
         datum::oid(row.method),
         datum::text(row.name),
-        datum::oid(11),
+        datum::oid(row.namespace),
         datum::int(10),
         datum::oid(0),
         datum::oid(row.intype),

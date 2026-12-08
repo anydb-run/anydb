@@ -4,7 +4,7 @@ use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::PluginRegistry;
 
 /// Canonical names checked against the compiled feature set.
-const ALL_PLUGIN_LI: [&str; 8] = [
+const ALL_PLUGIN_LI: [&str; 9] = [
   "pg_trgm",
   "pgcrypto",
   "uuid-ossp",
@@ -13,6 +13,7 @@ const ALL_PLUGIN_LI: [&str; 8] = [
   "fuzzystrmatch",
   "vector",
   "hstore",
+  "pgfdb_pgext",
 ];
 
 /// Built-in names enabled by the current Cargo feature set.
@@ -33,6 +34,7 @@ const ENABLED_PLUGIN_LI: &[&str] = &[
   "vector",
   #[cfg(feature = "hstore")]
   "hstore",
+  "pgfdb_pgext",
 ];
 
 #[test]

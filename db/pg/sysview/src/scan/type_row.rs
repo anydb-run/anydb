@@ -261,7 +261,9 @@ pub(super) fn table_row_as<S: MetaSource>(
   schema: &str,
 ) -> Option<(Row, usize)> {
   match row_ctx.kind {
-    CatalogKind::Class => (inner == 0).then(|| (class_row(table), 1)),
+    CatalogKind::Class => {
+      (inner == 0).then(|| (class_row(row_ctx.source, row_ctx.scope.tenant, table), 1))
+    }
     CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
     CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
     CatalogKind::IndexView => {
@@ -367,6 +369,7 @@ pub(super) struct ClassEntry<'a> {
   pub(super) oid: u32,
   pub(super) name: &'a str,
   pub(super) schema_id: SchemaId,
+  pub(super) relowner: u32,
   pub(super) relam: u32,
   pub(super) relfilenode: i64,
   pub(super) relallfrozen: i64,
@@ -387,7 +390,7 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
     datum::oid(schema_pg_oid(entry.schema_id)),
     datum::oid(0),
     datum::oid(0),
-    datum::int(10),
+    datum::oid(entry.relowner),
     datum::oid(entry.relam),
     datum::int(entry.relfilenode),
     datum::oid(0),
@@ -421,7 +424,7 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
   ]
 }
 
-pub(super) fn class_row(table: &TableSnapshot) -> Row {
+pub(super) fn class_row<S: MetaSource>(source: &S, tenant: TenantId, table: &TableSnapshot) -> Row {
   let meta = &table.meta;
   let live_col_cnt = meta.column_li.iter().filter(|col| !col.dropped).count();
   let check_cnt = meta
@@ -433,6 +436,7 @@ pub(super) fn class_row(table: &TableSnapshot) -> Row {
     oid: meta.pg_oid,
     name: meta.name.as_str(),
     schema_id: meta.schema_id,
+    relowner: oid_state::role_pg_oid(source, tenant, meta.owner),
     relam: 2,
     relfilenode: meta.phys_table_id,
     relallfrozen: meta.relallfrozen,
@@ -457,11 +461,17 @@ pub(super) fn class_row(table: &TableSnapshot) -> Row {
   })
 }
 
-pub(super) fn index_class_row(table: &TableMeta, index: &IndexMeta) -> Row {
+pub(super) fn index_class_row<S: MetaSource>(
+  source: &S,
+  tenant: TenantId,
+  table: &TableMeta,
+  index: &IndexMeta,
+) -> Row {
   build_class_row(ClassEntry {
     oid: index.pg_oid,
     name: index.name.as_str(),
     schema_id: table.schema_id,
+    relowner: oid_state::role_pg_oid(source, tenant, table.owner),
     relam: 403,
     relfilenode: 0,
     relallfrozen: 0,
@@ -481,6 +491,7 @@ pub(super) fn view_class_row(view: &ViewMeta) -> Row {
     oid: view.view_id,
     name: view.name.as_str(),
     schema_id: view.schema_id,
+    relowner: 10,
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -500,6 +511,7 @@ pub(super) fn sequence_class_row(sequence: &SequenceMeta, oid: u32) -> Row {
     oid,
     name: sequence.name.as_str(),
     schema_id: sequence.schema_id,
+    relowner: 10,
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -548,7 +560,7 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
         .into_iter()
         .find(|(idx, _)| idx.pg_oid == oid)
       {
-        return Some(index_class_row(&table.meta, &idx));
+        return Some(index_class_row(source, scope.tenant, &table.meta, &idx));
       }
       index += 1;
     }
@@ -593,7 +605,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
           .into_iter()
           .find(|(idx, _)| idx.name.as_str() == name)
       {
-        return Some(index_class_row(&table.meta, &idx));
+        return Some(index_class_row(source, scope.tenant, &table.meta, &idx));
       }
       index += 1;
     }
@@ -626,9 +638,9 @@ pub(super) fn class_row_li<S: MetaSource>(
   for scope in scope_li {
     let mut table_idx = 0;
     while let Some(table) = source.table_at(scope.tenant, scope.db, table_idx) {
-      out.push(class_row(&table));
+      out.push(class_row(source, scope.tenant, &table));
       for (idx, _) in effective_index_li(&table, &oid_map) {
-        out.push(index_class_row(&table.meta, &idx));
+        out.push(index_class_row(source, scope.tenant, &table.meta, &idx));
       }
       table_idx += 1;
     }
@@ -663,6 +675,7 @@ fn system_class_row(spec: &RelationSpec) -> Row {
     } else {
       SchemaId::new(u64::MAX)
     },
+    relowner: 10,
     relam: if matches!(spec.kind, RelKind::Table) {
       2
     } else {

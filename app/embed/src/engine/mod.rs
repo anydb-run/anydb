@@ -175,6 +175,7 @@ pub struct CatalogDirectory {
   tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
   db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
   db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
+  db_meta: HashMap<(TenantId, DatabaseId), DatabaseMeta>,
   schema_map: HashMap<(TenantId, DatabaseId, SchemaId), SchemaMeta>,
   schema_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SchemaId>,
   table_by_name: HashMap<SchemaObjectKey, EmbedTable>,

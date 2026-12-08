@@ -458,7 +458,11 @@ impl<'a> Parser<'a> {
   fn parse_drop_name_li(&mut self) -> Result<NodeList> {
     let mut name_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     loop {
-      if self.at_stmt_end() || self.is_kw(word::CASCADE) || self.is_kw(word::RESTRICT) {
+      if self.at_stmt_end()
+        || self.is_kw(word::CASCADE)
+        || self.is_kw(word::RESTRICT)
+        || self.is_kw(word::WITH)
+      {
         break;
       }
       let start = self.cur.span.start();

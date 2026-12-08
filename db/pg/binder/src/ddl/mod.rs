@@ -105,6 +105,8 @@ impl Builder {
       ctype: hip("C"),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
+      is_template: false,
+      allow_connections: true,
     }];
     Ok(
       SchemaSnapshot::from_parts(SchemaSnapshotContent {

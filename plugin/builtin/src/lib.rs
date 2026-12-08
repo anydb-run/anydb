@@ -12,6 +12,7 @@
 mod crypto;
 #[cfg(feature = "hstore")]
 mod hstore;
+mod pgfdb_pgext;
 #[cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 mod text;
 #[cfg(feature = "pg_trgm")]
@@ -26,6 +27,7 @@ pub use crypto::PgCryptoPlugin;
 pub use crypto::UuidOsspPlugin;
 #[cfg(feature = "hstore")]
 pub use hstore::HstorePlugin;
+pub use pgfdb_pgext::PgFdbPgExtPlugin;
 #[cfg(feature = "citext")]
 pub use text::CitextPlugin;
 #[cfg(feature = "fuzzystrmatch")]
@@ -61,5 +63,7 @@ pub fn builtin_plugin_set() -> PluginSet {
   #[cfg(feature = "hstore")]
   let set = set.with_plugin(HstorePlugin);
 
-  set.with_native_abi(cfg!(feature = "pg_abi"))
+  set
+    .with_plugin(PgFdbPgExtPlugin)
+    .with_native_abi(cfg!(feature = "pg_abi"))
 }

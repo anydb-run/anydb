@@ -288,6 +288,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           "quote_literal",
         )?)))
       }
+      "format" => self.format_pg(arg_li),
       "format_type" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
@@ -338,13 +339,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "has_database_privilege"
       | "has_schema_privilege"
       | "has_function_privilege"
-      | "has_sequence_privilege"
-      | "pg_has_role" => {
+      | "has_sequence_privilege" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         Ok(OwnedDatum::Bool(true))
       }
+      "pg_has_role" => self.eval_pg_has_role(arg_li),
       "pg_table_is_visible" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);

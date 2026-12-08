@@ -108,6 +108,8 @@ pub(super) async fn build_pl_host_scoped(
     ctype: LocalHipStr::from("C"),
     timeout_ceiling: auth.db_ceiling,
     max_conn: 0,
+    is_template: false,
+    allow_connections: true,
   });
   let catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
   let search_li = util::effective_search_path(Some(guc));

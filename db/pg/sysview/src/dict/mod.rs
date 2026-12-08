@@ -37,6 +37,7 @@ macro_rules! adv {
 }
 
 mod catalog_table;
+mod proc_oid;
 mod proc_table;
 mod type_table;
 

@@ -33,6 +33,8 @@ use crate::{
 
 include!("eval/host.rs");
 
+include!("eval/scratch.rs");
+
 include!("eval/eval.rs");
 
 include!("eval/entry.rs");

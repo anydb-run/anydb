@@ -192,6 +192,8 @@ pub enum ExprKind {
   Index(Box<ExprAst>, Box<ExprAst>),
   /// Function call evaluated by the host.
   Call(String, Vec<ExprAst>),
+  /// `ARRAY[elem, ...]` constructor evaluated by the host.
+  Array(Vec<ExprAst>),
   /// Parenthesized scalar subquery evaluated by the host.
   Query(SqlAst),
   /// `EXISTS (subquery)` evaluated by the host.
@@ -429,6 +431,17 @@ pub enum Stmt {
     query: QueryAst,
     /// `USING` parameters for `EXECUTE`.
     using_li: Vec<ExprAst>,
+    /// Body.
+    body: Vec<Stmt>,
+  },
+  /// `FOREACH var IN ARRAY expr LOOP`.
+  Foreach {
+    /// Optional label.
+    label: Option<String>,
+    /// Target loop variable.
+    var: String,
+    /// Array expression to iterate over.
+    array: ExprAst,
     /// Body.
     body: Vec<Stmt>,
   },

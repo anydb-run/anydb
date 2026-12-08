@@ -31,45 +31,166 @@ impl PlSessionHost {
     res
   }
 
-  /// Evaluates every scalar subquery slot referenced by `plan`.
-  ///
-  /// The normal executor publishes scalar subquery results once per statement;
-  /// the synchronous PL/pgSQL host evaluates them here so expressions such as
-  /// `(SELECT to_regclass(...))` resolve instead of reading SQL `NULL`.
+  /// Evaluates every subquery slot referenced by `plan` without an outer row.
   pub(crate) fn eval_subquery_li(
     &mut self,
     plan: &PlanRef<'_>,
     slot: &SlotValue,
   ) -> PlResult<Vec<OwnedDatum>> {
-    let reference_li: Vec<(usize, SubqueryRef)> = plan
+    self.eval_subquery_li_with_outer(plan, None, slot)
+  }
+
+  /// Evaluates subquery slots referenced by `plan`, prepending `outer_row` to `outer_li` when correlated.
+  pub(crate) fn eval_subquery_li_with_outer(
+    &mut self,
+    plan: &PlanRef<'_>,
+    outer_row: Option<&[OwnedDatum]>,
+    slot: &SlotValue,
+  ) -> PlResult<Vec<OwnedDatum>> {
+    let reference_li: Vec<SubqueryRef> = plan
       .slot_li
       .iter()
-      .enumerate()
-      .filter_map(|(index, entry)| match entry {
-        Slot::Subquery(reference) => Some((index, reference.clone())),
+      .filter_map(|entry| match entry {
+        Slot::Subquery(reference) => Some(reference.clone()),
         _ => None,
       })
       .collect();
-    let mut out = Vec::new();
-    for (index, reference) in reference_li {
-      if out.len() <= index {
-        out.resize(index.saturating_add(1), OwnedDatum::Null);
+    if reference_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let max_idx = reference_li
+      .iter()
+      .map(|r| r.plan.index())
+      .max()
+      .unwrap_or(0);
+    let mut out = vec![OwnedDatum::Null; max_idx.saturating_add(1)];
+    let mut outer_li = Vec::with_capacity(slot.outer_li.len() + usize::from(outer_row.is_some()));
+    if let Some(row) = outer_row {
+      outer_li.push(row.to_vec());
+    }
+    outer_li.extend(slot.outer_li.iter().cloned());
+    let eval_row = outer_row.unwrap_or(&[]);
+
+    for in_pass in [false, true] {
+      for reference in &reference_li {
+        let is_in = matches!(reference.kind, SubqueryKind::In | SubqueryKind::RowIn);
+        if is_in != in_pass {
+          continue;
+        }
+        let sub_slot = SlotValue {
+          param_li: slot.param_li.clone(),
+          outer_li: outer_li.clone(),
+          subquery_li: out.clone(),
+          ..SlotValue::default()
+        };
+        let (_, row_li) = self.eval_node(plan, reference.plan, &sub_slot)?;
+        let value = match reference.kind {
+          SubqueryKind::Scalar => row_li
+            .first()
+            .and_then(|row| row.first())
+            .cloned()
+            .unwrap_or(OwnedDatum::Null),
+          SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+          SubqueryKind::Array => {
+            let elem_ty = if reference.elem_ty == SqlType::Unknown {
+              SqlType::Text
+            } else {
+              reference.elem_ty
+            };
+            let item_li: Vec<OwnedDatum> = row_li
+              .into_iter()
+              .filter_map(|mut row| (!row.is_empty()).then(|| row.remove(0)))
+              .collect();
+            anydb_base::SqlArray::from_owned_slice(elem_ty, &item_li)
+              .map(OwnedDatum::Array)
+              .map_err(|err| PlError::raise("22000", err.to_string()))?
+          }
+          SubqueryKind::In => {
+            let left_expr = plan
+              .expr
+              .arg_slice(reference.left_li.clone())
+              .and_then(|slice| slice.first().copied());
+            match left_expr {
+              None => OwnedDatum::Null,
+              Some(expr_id) => {
+                let left_val = self.eval_expr_in_host(plan, expr_id, eval_row, &sub_slot)?;
+                eval_in_subquery(&left_val, &row_li)
+              }
+            }
+          }
+          SubqueryKind::RowIn => {
+            let left_id_li = plan
+              .expr
+              .arg_slice(reference.left_li.clone())
+              .map(<[_]>::to_vec)
+              .unwrap_or_default();
+            let mut left_li = Vec::with_capacity(left_id_li.len());
+            for expr_id in left_id_li {
+              left_li.push(self.eval_expr_in_host(plan, expr_id, eval_row, &sub_slot)?);
+            }
+            eval_row_in_subquery(&left_li, &row_li)
+          }
+        };
+        if let Some(cell) = out.get_mut(reference.plan.index()) {
+          *cell = value;
+        }
       }
-      if reference.kind != SubqueryKind::Scalar {
-        continue;
-      }
-      let sub_slot = SlotValue {
-        param_li: slot.param_li.clone(),
-        subquery_li: out.clone(),
-        ..SlotValue::default()
-      };
-      let (_, row_li) = self.eval_node(plan, reference.plan, &sub_slot)?;
-      out[index] = row_li
-        .first()
-        .and_then(|row| row.first())
-        .cloned()
-        .unwrap_or(OwnedDatum::Null);
     }
     Ok(out)
+  }
+}
+
+fn eval_in_subquery(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
+  if row_li.is_empty() {
+    return OwnedDatum::Bool(false);
+  }
+  if left.is_null() {
+    return OwnedDatum::Null;
+  }
+  let mut saw_null = false;
+  for row in row_li {
+    let cell = row.first().unwrap_or(&OwnedDatum::Null);
+    if cell.is_null() {
+      saw_null = true;
+    } else if cmp_datum(left, cell) == Ordering::Equal {
+      return OwnedDatum::Bool(true);
+    }
+  }
+  if saw_null {
+    OwnedDatum::Null
+  } else {
+    OwnedDatum::Bool(false)
+  }
+}
+
+fn eval_row_in_subquery(left_li: &[OwnedDatum], row_li: &[DataRow]) -> OwnedDatum {
+  if row_li.is_empty() {
+    return OwnedDatum::Bool(false);
+  }
+  let mut saw_null = false;
+  for row in row_li {
+    let mut row_null = false;
+    let mut all_eq = true;
+    for (idx, lv) in left_li.iter().enumerate() {
+      let rv = row.get(idx).unwrap_or(&OwnedDatum::Null);
+      if lv.is_null() || rv.is_null() {
+        row_null = true;
+        all_eq = false;
+      } else if cmp_datum(lv, rv) != Ordering::Equal {
+        all_eq = false;
+        break;
+      }
+    }
+    if all_eq {
+      return OwnedDatum::Bool(true);
+    }
+    if row_null {
+      saw_null = true;
+    }
+  }
+  if saw_null {
+    OwnedDatum::Null
+  } else {
+    OwnedDatum::Bool(false)
   }
 }

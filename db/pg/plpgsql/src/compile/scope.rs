@@ -214,6 +214,12 @@ fn collect_field_li_stmt(stmt: &Stmt, map: &mut HashMap<String, Vec<String>>) {
         collect_field_li_stmt(stmt, map);
       }
     }
+    Stmt::Foreach { array, body, .. } => {
+      collect_field_li_expr(array, map);
+      for stmt in body {
+        collect_field_li_stmt(stmt, map);
+      }
+    }
     Stmt::Exit { when, .. } | Stmt::Continue { when, .. } => {
       if let Some(when) = when {
         collect_field_li_expr(when, map);
@@ -309,7 +315,7 @@ fn collect_field_li_expr(expr: &ExprAst, map: &mut HashMap<String, Vec<String>>)
       collect_field_li_expr(base, map);
       collect_field_li_expr(index, map);
     }
-    ExprKind::Call(_, arg_li) => {
+    ExprKind::Call(_, arg_li) | ExprKind::Array(arg_li) => {
       for arg in arg_li {
         collect_field_li_expr(arg, map);
       }
@@ -399,7 +405,10 @@ fn collect_record_name_li_stmt(stmt: &Stmt, set: &mut HashSet<String>) {
         collect_record_name_li_stmt(stmt, set);
       }
     }
-    Stmt::Loop { body, .. } | Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+    Stmt::Loop { body, .. }
+    | Stmt::While { body, .. }
+    | Stmt::ForRange { body, .. }
+    | Stmt::Foreach { body, .. } => {
       for stmt in body {
         collect_record_name_li_stmt(stmt, set);
       }
@@ -458,7 +467,10 @@ fn add_query_field_li_stmt(
         add_query_field_li_stmt(stmt, record_set, map);
       }
     }
-    Stmt::Loop { body, .. } | Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+    Stmt::Loop { body, .. }
+    | Stmt::While { body, .. }
+    | Stmt::ForRange { body, .. }
+    | Stmt::Foreach { body, .. } => {
       for stmt in body {
         add_query_field_li_stmt(stmt, record_set, map);
       }

@@ -1,6 +1,7 @@
 //! ALTER TABLE column, constraint and partition actions.
 
 use super::{
+  acl_owner::exec_alter_table_owner,
   alter_object::{
     alter_table_rename, alter_table_set_schema, parse_attach_partition, remap_constraint_for_child,
     remap_index_for_child, rename_column_target, rename_to_target,
@@ -65,6 +66,17 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
       {
         return alter_table_rename(engine, auth, schema_id, &table_name, &new_name, budget).await;
       }
+    }
+    if action.kind == AlterActionKind::Owner && arena.list_slice(tbl.action_li).len() == 1 {
+      return exec_alter_table_owner(
+        engine,
+        auth,
+        schema_id,
+        &table_name,
+        action.span.slice(sql),
+        budget,
+      )
+      .await;
     }
   }
   // A single-action `ALTER TABLE` can delegate the column lifecycle to the

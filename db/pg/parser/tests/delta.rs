@@ -1,7 +1,7 @@
 //! Issue 15 delta: tenants and logical replication DDL.
 
 use anydb_parser::{
-  AlterObject, CreateObject, DropKind, Node, PublicationAction, Stmt, SubscriptionAction,
+  AlterObject, CreateObject, DropKind, DropStmt, Node, PublicationAction, Stmt, SubscriptionAction,
   TenantAction, parse,
 };
 
@@ -356,4 +356,64 @@ fn subscription_ddl() {
   };
   assert_eq!(drop.kind, DropKind::Subscription);
   assert!(drop.if_exists);
+}
+
+#[test]
+fn base0_admin_ddl_parsing() {
+  let drop_db = parsed!(r#"DROP DATABASE IF EXISTS "site$1" WITH (FORCE)"#);
+  let Stmt::Drop(drop) = drop_db.stmt(drop_db.stmt_li[0]) else {
+    unreachable!("expected DROP DATABASE");
+  };
+  assert_eq!(drop.kind, DropKind::Database);
+  assert!(drop.if_exists);
+  let names = drop_db.arena.list_slice(drop.name_li);
+  assert_eq!(names.len(), 1);
+  let Node::Name { part_li, .. } = drop_db.arena.node(names[0]) else {
+    unreachable!("expected database name node");
+  };
+  let parts = drop_db.arena.list_slice(*part_li);
+  assert_eq!(parts.len(), 1);
+  let Node::Ident(ident) = drop_db.arena.node(parts[0]) else {
+    unreachable!("expected database ident");
+  };
+  assert_eq!(ident.name.as_str(), "site$1");
+
+  let drop_owned = parsed!(r#"DROP OWNED BY "site$1$sub""#);
+  assert!(matches!(
+    drop_owned.stmt(drop_owned.stmt_li[0]),
+    Stmt::Drop(DropStmt {
+      kind: DropKind::Generic,
+      ..
+    })
+  ));
+
+  let reassign = parsed!(r#"REASSIGN OWNED BY "site$1$sub" TO "site$1""#);
+  assert!(matches!(
+    reassign.stmt(reassign.stmt_li[0]),
+    Stmt::Generic(_)
+  ));
+
+  for sql in [
+    r#"CREATE OPERATOR CLASS public.u64_minmax_ops DEFAULT FOR TYPE public.u64 USING brin AS OPERATOR 1 <, FUNCTION 1 brin_minmax_opcinfo(internal)"#,
+    r#"ALTER DATABASE "site$tpl" IS_TEMPLATE = true ALLOW_CONNECTIONS = false"#,
+    r#"ALTER DATABASE "site$1" OWNER TO "site$1""#,
+    r#"ALTER ROLE "site$1$app" SET role = 'site$1'"#,
+    r#"ALTER ROLE "site$1$app" NOLOGIN"#,
+    r#"ALTER ROLE "site$1$app" WITH PASSWORD 'secret'"#,
+    r#"ALTER SCHEMA public OWNER TO "site$1""#,
+    r#"ALTER DEFAULT PRIVILEGES FOR ROLE "site$1" IN SCHEMA public GRANT SELECT ON TABLES TO "site$1$ro""#,
+    r#"ALTER TABLE public.uid OWNER TO "site$1""#,
+    r#"ALTER VIEW public.v OWNER TO "site$1""#,
+    r#"ALTER MATERIALIZED VIEW public.mv OWNER TO "site$1""#,
+    r#"ALTER SEQUENCE public.uid_id_seq OWNER TO "site$1""#,
+    r#"ALTER FUNCTION public.f(u64) OWNER TO "site$1""#,
+    r#"ALTER PROCEDURE public.p(u64) OWNER TO "site$1""#,
+    r#"ALTER AGGREGATE public.a(u64) OWNER TO "site$1""#,
+    r#"GRANT CONNECT, TEMP ON DATABASE "site$1" TO "site$1""#,
+    r#"GRANT SELECT ON ALL TABLES IN SCHEMA public TO "site$1$ro""#,
+    r#"GRANT "site$1" TO "site$1$app""#,
+    r#"REVOKE CREATE ON SCHEMA public FROM PUBLIC"#,
+  ] {
+    let _ = parsed!(sql);
+  }
 }
