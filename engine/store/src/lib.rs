@@ -10,14 +10,12 @@
 //! undo log, so only the locks acquired inside the rolled-back depth are
 //! released and the cost is proportional to the subtransaction's own writes.
 
-mod blob;
 mod datum;
 mod error;
 mod scope;
 mod store;
 mod txn;
 
-pub use blob::{ArchiveWriter, BlobStore, ColdManifestMeta};
 pub use datum::{
   PreparedRow, decode_row, decode_row_projected, decode_row_sparse_opt, decode_row_with_lookup_opt,
   encode_row, encode_row_xmin, parse_prepared_row, row_xmin,

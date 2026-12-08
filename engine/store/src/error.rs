@@ -89,10 +89,6 @@ pub enum Error {
   #[error("cannot execute write on a read-only tier")]
   ReadOnlyTier,
 
-  /// The blob store refused a cold-segment operation.
-  #[error("cold segment failure: {0}")]
-  Blob(&'static str),
-
   /// A bound statement, transaction or lock deadline expired.
   #[error("{0}")]
   Timeout(TimeoutKind),
@@ -116,7 +112,7 @@ impl Error {
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
       Self::NotActive => SQLSTATE_ACTIVE_SQL_TXN,
       Self::MissingSavepoint => SQLSTATE_UNDEFINED_SAVEPOINT,
-      Self::Unsupported(_) | Self::Blob(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
     }
   }

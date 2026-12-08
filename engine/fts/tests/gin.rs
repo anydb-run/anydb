@@ -654,3 +654,85 @@ fn gin_candidate_set_matches_expression_vector_exactly() -> Result<(), TestError
   })?;
   Ok(())
 }
+
+#[test]
+fn injectable_prefix_isolates_posting_and_report_row() -> Result<(), TestError> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let alloc = allocator(&cluster)?;
+    let cfg = GinConfig::new(1031, IndexId::new(31), None);
+    let left = ShardedGin::with_prefix(cfg, b"v1V1".as_slice())?;
+    let right = ShardedGin::with_prefix(cfg, b"v2V1".as_slice())?;
+    let mut txn = begin(&cluster).await?;
+    let doc_id = insert_text(&left, &mut txn, &alloc, &handle(1), "alpha beta").await?;
+    let lexical = search(&right, &mut txn, &TsQuery::lexeme("alpha")).await?;
+    assert!(lexical.is_empty(), "logical prefixes must not share rows");
+    let hit_li = search(&left, &mut txn, &TsQuery::lexeme("alpha")).await?;
+    assert_eq!(hit_li, vec![doc_id]);
+
+    let mut store = TiKvGinStore::new(&mut txn);
+    let stat = left
+      .doc_stat(&mut store, doc_id, TimeoutBudget::empty())
+      .await?
+      .ok_or("missing document statistics")?;
+    assert_eq!(stat.doc_len, 2);
+    assert_eq!(stat.term_freq("alpha"), 1);
+    assert_eq!(stat.term_freq("missing"), 0);
+    assert!(
+      right
+        .doc_stat(&mut store, doc_id, TimeoutBudget::empty())
+        .await?
+        .is_none()
+    );
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestError> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let gin = ShardedGin::new(GinConfig::new(1032, IndexId::new(32), None))?;
+    let alloc = allocator(&cluster)?;
+    let mut txn = begin(&cluster).await?;
+    let mut indexed_li = Vec::new();
+    for (idx, text) in [(1, "alpha beta"), (2, "beta gamma"), (3, "gamma")].into_iter() {
+      let doc_id = insert_text(&gin, &mut txn, &alloc, &handle(idx), text).await?;
+      indexed_li.push((doc_id, TsVector::from_text(text, TsConfig::Simple)));
+    }
+    let query_li = [
+      TsQuery::Not(Box::new(TsQuery::lexeme("alpha"))),
+      TsQuery::And(vec![
+        TsQuery::Not(Box::new(TsQuery::lexeme("alpha"))),
+        TsQuery::Not(Box::new(TsQuery::lexeme("gamma"))),
+      ]),
+    ];
+    for query in &query_li {
+      let mut expected_li: Vec<u64> = indexed_li
+        .iter()
+        .filter(|(_, vector)| query.matches(vector))
+        .map(|(doc_id, _)| *doc_id)
+        .collect();
+      expected_li.sort_unstable();
+      let mut hit_li = search(&gin, &mut txn, query).await?;
+      hit_li.sort_unstable();
+      assert_eq!(hit_li, expected_li, "streamed complement lost a document");
+    }
+    // The complement streams document rows, so a tombstoned document must no
+    // longer appear even though its posting deltas only mark it dead.
+    let removed = delete(&gin, &mut txn, &handle(2)).await?;
+    assert!(removed.is_some());
+    let hit_li = search(
+      &gin,
+      &mut txn,
+      &TsQuery::Not(Box::new(TsQuery::lexeme("alpha"))),
+    )
+    .await?;
+    assert!(!hit_li.contains(&removed.ok_or("missing removed doc")?));
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}

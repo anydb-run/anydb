@@ -11,6 +11,7 @@ use crate::{
   key::{
     CHUNK_BITS, CHUNK_MASK, DELTA_DEAD, DELTA_LIVE, after_key, encode_handle, past_end, read_u64,
   },
+  stat::DocStat,
   store::{GinDocAlloc, GinStore, GinWriteKey, SCAN_PAGE, batch_get_page, check_budget},
 };
 
@@ -80,6 +81,15 @@ impl ShardedGin {
     store
       .put(&self.key.doc_vector_key(doc_id), &vector.encode()?, budget)
       .await?;
+    // `doc_len` and the per-term frequencies are all a BM25 scorer needs, so
+    // ranking never has to reload the position lists.
+    store
+      .put(
+        &self.key.doc_stat_key(doc_id),
+        &DocStat::from_vector(vector).encode()?,
+        budget,
+      )
+      .await?;
     for lexeme in vector.lexeme_li() {
       store
         .put(
@@ -137,6 +147,7 @@ impl ShardedGin {
     store
       .delete(&self.key.doc_handle_key(doc_id), budget)
       .await?;
+    store.delete(&self.key.doc_stat_key(doc_id), budget).await?;
     Ok(())
   }
 
@@ -166,6 +177,19 @@ impl ShardedGin {
       return Ok(None);
     };
     Ok(Some(TsVector::decode(&raw)?))
+  }
+
+  /// Reads the compact BM25 statistics of one document.
+  pub async fn doc_stat(
+    &self,
+    store: &mut impl GinStore,
+    doc_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DocStat>> {
+    let Some(raw) = store.get(&self.key.doc_stat_key(doc_id), budget).await? else {
+      return Ok(None);
+    };
+    Ok(Some(DocStat::decode(&raw)?))
   }
 
   /// Merges every pending delta into compressed shards in one pass.
@@ -236,7 +260,7 @@ impl ShardedGin {
           .map(|group| self.key.chunk_key_escaped(&group.escaped, group.chunk))
           .collect::<Result<Vec<_>>>()?;
         let raw_li = batch_get_page(store, &key_li, budget).await?;
-        for (group, raw_opt) in group_li.iter().zip(raw_li) {
+        for ((group, chunk_key), raw_opt) in group_li.iter().zip(&key_li).zip(raw_li) {
           let (mut bitmap, existed) = match raw_opt {
             Some(raw) => (RoaringBitmap::deserialize_from(raw.as_slice())?, true),
             None => (RoaringBitmap::new(), false),
@@ -249,16 +273,15 @@ impl ShardedGin {
               bitmap.remove(offset);
             }
           }
-          let chunk_key = self.key.chunk_key_escaped(&group.escaped, group.chunk)?;
           if bitmap.is_empty() {
             if existed {
-              store.delete(&chunk_key, budget).await?;
+              store.delete(chunk_key, budget).await?;
               report.chunk_delete_cnt += 1;
             }
           } else {
             let mut raw = Vec::with_capacity(bitmap.serialized_size());
             bitmap.serialize_into(&mut raw)?;
-            store.put(&chunk_key, &raw, budget).await?;
+            store.put(chunk_key, &raw, budget).await?;
             report.chunk_write_cnt += 1;
           }
         }

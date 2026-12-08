@@ -56,17 +56,36 @@ pub fn ssi_epoch_key(phys_table_id: i64, scope_id: Option<ScopeId>) -> Vec<u8> {
   out
 }
 
-/// Recovers the physical table and Mode A scope a logical key belongs to.
+/// Physical table a logical key belongs to.
 ///
 /// The router uses this to fence a directly invoked range scan under
-/// `SERIALIZABLE`: the key prefix already carries the table and scope, so the
+/// `SERIALIZABLE`: the key prefix already carries the table, so the predicate
 /// epoch can be tracked without a `TableStore` handle. A key outside the table
 /// key space yields `None`.
-pub(crate) fn table_scope_of(key: &[u8]) -> Option<(i64, Option<ScopeId>)> {
+pub(crate) fn table_of(key: &[u8]) -> Option<i64> {
   if key.len() < PREFIX_LEN || key.first() != Some(&TABLE_PREFIX) {
     return None;
   }
   let table_id = decode_i64(key.get(1..)?).ok()?;
+  let sep = key.get(PREFIX_LEN - 2..PREFIX_LEN)?;
+  if sep == RECORD_PREFIX_SEP.as_slice() || sep == INDEX_PREFIX_SEP.as_slice() {
+    Some(table_id)
+  } else {
+    None
+  }
+}
+
+/// Scope-shaped datum a logical key starts with, if any.
+///
+/// This is a candidate, not a proof: a Mode B table with an unsigned or
+/// common-handle primary key encodes its handle as `[0x04, u64_be]`, which is
+/// byte-identical to a Mode A scope datum. The router therefore registers the
+/// unscoped table epoch as well, so a Mode B range scan can never hide a
+/// phantom write behind a misread handle.
+pub(crate) fn scope_of(key: &[u8]) -> Option<ScopeId> {
+  if key.len() < PREFIX_LEN || key.first() != Some(&TABLE_PREFIX) {
+    return None;
+  }
   let sep = key.get(PREFIX_LEN - 2..PREFIX_LEN)?;
   let scope_offset = if sep == RECORD_PREFIX_SEP.as_slice() {
     PREFIX_LEN
@@ -75,7 +94,7 @@ pub(crate) fn table_scope_of(key: &[u8]) -> Option<(i64, Option<ScopeId>)> {
   } else {
     return None;
   };
-  Some((table_id, scope_at(key, scope_offset)))
+  scope_at(key, scope_offset)
 }
 
 /// Decodes the optional scope datum at `offset`.

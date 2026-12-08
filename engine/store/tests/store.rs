@@ -326,6 +326,50 @@ fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
 }
 
 #[test]
+fn covering_index_delete_uses_the_key_only_projection() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut meta = table_meta(None);
+    let mut index = IndexMeta::new(
+      IndexId::new(8),
+      "covering",
+      FIRST_USER_OID + 21,
+      vec![ColId::new(1)],
+    );
+    // The `INCLUDE` column is absent from the deletion projection, so a delete
+    // that rebuilt the full entry would fail with `MissingColumn`.
+    index.include_col_li = vec![ColId::new(2)];
+    meta.index_li.push(index);
+    let store = TableStore::new(meta, ColId::new(1))?;
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut writer, &Handle::Int(1), &row_a())?;
+    writer.commit().await?;
+
+    let mut deleter = begin(&cluster, SqlTxnCfg::new()).await?;
+    assert!(store.delete(&mut deleter, &Handle::Int(1)).await?);
+    deleter.commit().await?;
+
+    let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
+    let projection = [ColId::new(1), ColId::new(2)];
+    assert!(
+      store
+        .get(&mut reader, &Handle::Int(1), &projection)
+        .await?
+        .is_none()
+    );
+    let index_meta = store.meta().index_li.first().ok_or("missing index")?;
+    let entry_li = store
+      .scan_index(&mut reader, index_meta, (None, None), 10, false)
+      .await?;
+    assert!(entry_li.is_empty(), "the covering entry was not removed");
+    reader.rollback().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
   let mut meta = table_meta(None);
   meta.index_li.push(IndexMeta::new(

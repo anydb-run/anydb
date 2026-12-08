@@ -665,3 +665,38 @@ fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn base_depth_write_keeps_no_undo_log_across_a_savepoint() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    txn.put(b"base", b"outer")?;
+    txn.savepoint("inner")?;
+    txn.put(b"base", b"inner")?;
+    txn.put(b"only-inner", b"v")?;
+    txn.release_savepoint("inner")?;
+    // Releasing retags the subtransaction write onto the base depth; the
+    // base entry itself keeps depth zero and is never cloned into an undo log.
+    let entry_li = txn
+      .overlay()
+      .get(b"base".as_slice())
+      .ok_or(Error::CorruptRow("missing base key"))?;
+    let last = entry_li
+      .last()
+      .ok_or(Error::CorruptRow("empty base stack"))?;
+    assert_eq!(last.depth, 0);
+    assert_eq!(last.value.as_deref(), Some(b"inner".as_slice()));
+    assert_eq!(
+      txn
+        .overlay()
+        .get(b"only-inner".as_slice())
+        .and_then(|stack| stack.last())
+        .map(|entry| entry.depth),
+      Some(0)
+    );
+    txn.rollback().await?;
+    Ok(())
+  })
+}

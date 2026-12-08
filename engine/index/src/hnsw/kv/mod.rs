@@ -7,18 +7,21 @@
 //! reloads from TiKV at the same timestamp, so an evicted vector can never
 //! disappear from a result set.
 
-use std::{rc::Rc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, strinc};
 use anydb_catalog::{BoundedLru, commit_mutation_li, commit_mutation_li_at};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
   hnsw::{
-    codec::{HnswConfig, HnswState, KvHnsw, decode_adjacency, decode_vector},
+    codec::{
+      ADJACENCY_TAG, DELTA_TAG, HnswConfig, HnswState, KvHnsw, META_TAG, STATE_TAG, TOMBSTONE_TAG,
+      VECTOR_TAG, decode_adjacency, decode_vector,
+    },
     metric::VectorMetric,
   },
 };
@@ -81,8 +84,11 @@ impl UpperLayerCache {
   }
 
   /// Drops every level of one node.
-  pub fn remove_node(&self, node: u64, top_level: u8) {
+  pub fn remove_node(&self, node: u64, top_level: usize) {
     for level in 0..=top_level {
+      let Ok(level) = u8::try_from(level) else {
+        break;
+      };
       self.entry.remove(&(level, node));
     }
   }
@@ -113,6 +119,17 @@ pub struct KvHnswIndex<B: KvClient> {
   metric: VectorMetric,
   upper: UpperLayerCache,
   vector_cache: BoundedLru<u64, Rc<[f32]>>,
+  /// Logical base prefix, `t{phys}_i{index}{scope?}` unless the owner injected
+  /// its own keyspace prefix.
+  prefix: Vec<u8>,
+  /// Build degree used when this writer creates the configuration row.
+  m: usize,
+  /// Build beam used when this writer creates the configuration row.
+  ef_construction: usize,
+  /// Last decoded configuration, so cleanup knows the level ceiling.
+  config: Cell<Option<HnswConfig>>,
+  /// Nodes this handle queued and has not merged yet.
+  pending: HashSet<u64>,
 }
 
 /// One read snapshot plus the in-batch adjacency overlay of a merge.
@@ -121,6 +138,8 @@ struct ReadCtx<'a> {
   ts: u64,
   budget: TimeoutBudget,
   overlay: Option<&'a AdjMap>,
+  /// Bypass the read-through caches so a merge observes the snapshot exactly.
+  refresh: bool,
 }
 
 impl ReadCtx<'_> {
@@ -130,6 +149,7 @@ impl ReadCtx<'_> {
       ts,
       budget,
       overlay: None,
+      refresh: false,
     }
   }
 }
@@ -146,13 +166,43 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Creates an index over `backend` with the given metric and cache capacity.
   pub fn new(backend: B, spec: KvHnsw, metric: VectorMetric, cache_cap: usize) -> Result<Self> {
     spec.validate()?;
+    let prefix = spec.base_prefix()?;
     Ok(Self {
       backend,
       spec,
       metric,
       upper: UpperLayerCache::new(cache_cap)?,
       vector_cache: BoundedLru::new(cache_cap)?,
+      prefix,
+      m: DEFAULT_HNSW_M,
+      ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,
+      config: Cell::new(None),
+      pending: HashSet::new(),
     })
+  }
+
+  /// Replaces the SQL physical-table prefix with an owner-supplied logical
+  /// keyspace prefix.
+  ///
+  /// A non-SQL engine (for example Valkey Search) passes `v{tenant}{db}V{ver}`
+  /// so its graph rows live in its own tenant/GC domain instead of colliding
+  /// with a SQL physical table id.
+  pub fn with_logical_prefix(mut self, prefix: impl Into<Vec<u8>>) -> Result<Self> {
+    let prefix = prefix.into();
+    if prefix.is_empty() {
+      return Err(Error::InvalidSpec("logical prefix must be non-empty"));
+    }
+    self.prefix = prefix;
+    Ok(self)
+  }
+
+  /// Sets the `M` and `ef_construction` parameters used when this writer
+  /// creates the immutable configuration row.
+  #[must_use]
+  pub const fn with_hnsw_params(mut self, m: usize, ef_construction: usize) -> Self {
+    self.m = m;
+    self.ef_construction = ef_construction;
+    self
   }
 
   /// Index location.
@@ -161,27 +211,87 @@ impl<B: KvClient> KvHnswIndex<B> {
     &self.spec
   }
 
+  /// Logical base prefix every row of this index lives under.
+  #[inline]
+  pub fn logical_prefix(&self) -> &[u8] {
+    &self.prefix
+  }
+
+  /// Key `prefix || tag`.
+  fn tag_key(&self, tag: u8) -> Vec<u8> {
+    let mut key = Vec::with_capacity(self.prefix.len() + 1);
+    key.extend_from_slice(&self.prefix);
+    key.push(tag);
+    key
+  }
+
+  /// Key `prefix || tag || u64_be(node)`.
+  fn node_key(&self, tag: u8, node: u64) -> Vec<u8> {
+    let mut key = self.tag_key(tag);
+    key.extend_from_slice(&node.to_be_bytes());
+    key
+  }
+
+  /// Key `prefix || 'a' || level || u64_be(node)`.
+  fn adjacency_key(&self, level: u8, node: u64) -> Vec<u8> {
+    let mut key = self.tag_key(ADJACENCY_TAG);
+    key.push(level);
+    key.extend_from_slice(&node.to_be_bytes());
+    key
+  }
+
+  /// Graph metadata row key.
+  fn meta_key(&self) -> Vec<u8> {
+    self.tag_key(META_TAG)
+  }
+
+  /// Mutable graph state row key.
+  fn state_key(&self) -> Vec<u8> {
+    self.tag_key(STATE_TAG)
+  }
+
+  /// One stored vector key.
+  fn vector_key(&self, node: u64) -> Vec<u8> {
+    self.node_key(VECTOR_TAG, node)
+  }
+
+  /// One tombstone key.
+  fn tombstone_key(&self, node: u64) -> Vec<u8> {
+    self.node_key(TOMBSTONE_TAG, node)
+  }
+
+  /// One pending-merge key.
+  fn delta_key(&self, node: u64) -> Vec<u8> {
+    self.node_key(DELTA_TAG, node)
+  }
+
+  /// Every pending-merge key lives under this prefix.
+  fn delta_prefix(&self) -> Vec<u8> {
+    self.tag_key(DELTA_TAG)
+  }
+
   /// Distance metric.
   #[inline]
   pub const fn metric(&self) -> VectorMetric {
     self.metric
   }
 
-  /// Number of pending merges buffered by this handle.
+  /// Number of nodes this handle queued for the background merge and has not
+  /// flushed yet.
   ///
-  /// The pending queue is authoritative in TiKV, so a handle keeps no local
-  /// counter and always reports zero buffered merges.
+  /// The queue itself is authoritative in TiKV; this is the local view of the
+  /// writer that enqueued them.
   #[inline]
-  pub const fn delta_len(&self) -> usize {
-    0
+  pub fn delta_len(&self) -> usize {
+    self.pending.len()
   }
 
   /// Read-only snapshot of the configuration row and mutable state.
   ///
   /// The configuration is `None` until the first writer establishes it.
   async fn load_meta(&self, ctx: ReadCtx<'_>) -> Result<(Option<HnswConfig>, HnswState)> {
-    let config_key = self.spec.meta_key()?;
-    let state_key = self.spec.state_key()?;
+    let config_key = self.meta_key();
+    let state_key = self.state_key();
     let value_li = self
       .backend
       .get(GetReq {
@@ -198,13 +308,13 @@ impl<B: KvClient> KvHnswIndex<B> {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
       None => None,
     };
-    if let Some(config) = config
-      && config.dim != 0
-      && config.metric != self.metric
-    {
-      return Err(Error::InvalidSpec(
-        "persisted hnsw metric differs from this index",
-      ));
+    if let Some(config) = config {
+      if config.dim != 0 && config.metric != self.metric {
+        return Err(Error::InvalidSpec(
+          "persisted hnsw metric differs from this index",
+        ));
+      }
+      self.config.set(Some(config));
     }
     let state = match value_li.next().flatten() {
       Some(raw) => HnswState::decode(&raw)?,
@@ -232,28 +342,43 @@ impl<B: KvClient> KvHnswIndex<B> {
         continue;
       }
       out.insert(id, NodeData::default());
-      if let Some(vector) = self.vector_cache.get(&id) {
+      let vector = if ctx.refresh {
+        None
+      } else {
+        self.vector_cache.get(&id)
+      };
+      if let Some(vector) = vector {
         if let Some(slot) = out.get_mut(&id) {
           slot.vector = Some(vector);
         }
       } else {
-        key_li.push(self.spec.vector_key(id)?);
+        key_li.push(self.vector_key(id));
         key_meta_li.push((id, KeyKind::Vector));
       }
-      if let Some(adjacency) = ctx.overlay.and_then(|map| map.get(&(level, id))) {
-        if let Some(slot) = out.get_mut(&id) {
-          slot.neighbor_li = Some(Rc::from(adjacency.as_slice()));
-        }
-      } else if let Some(adjacency) = self.upper.get(level, id) {
+      let adjacency = ctx
+        .overlay
+        .and_then(|map| map.get(&(level, id)))
+        .map(|list| Rc::from(list.as_slice()))
+        .or_else(|| {
+          if ctx.refresh {
+            None
+          } else {
+            self.upper.get(level, id)
+          }
+        });
+      if let Some(adjacency) = adjacency {
         if let Some(slot) = out.get_mut(&id) {
           slot.neighbor_li = Some(adjacency);
         }
       } else {
-        key_li.push(self.spec.adjacency_key(level, id)?);
+        key_li.push(self.adjacency_key(level, id));
         key_meta_li.push((id, KeyKind::Adjacency));
+        // The tombstone only matters for a node whose adjacency row is loaded
+        // fresh: a cached adjacency already belongs to a live graph node, so a
+        // cache hit no longer pays for a tombstone fetch.
+        key_li.push(self.tombstone_key(id));
+        key_meta_li.push((id, KeyKind::Tombstone));
       }
-      key_li.push(self.spec.tombstone_key(id)?);
-      key_meta_li.push((id, KeyKind::Tombstone));
     }
     if key_li.is_empty() {
       return Ok(out);
@@ -278,14 +403,20 @@ impl<B: KvClient> KvHnswIndex<B> {
           if let Some(raw) = raw {
             let rc: Rc<[f32]> = Rc::from(decode_vector(&raw)?);
             slot.vector = Some(Rc::clone(&rc));
-            self.vector_cache.insert(id, rc);
+            // A merge reads at its own snapshot and must not publish snapshot
+            // state into the warm caches that later searches reuse.
+            if !ctx.refresh {
+              self.vector_cache.insert(id, rc);
+            }
           }
         }
         KeyKind::Adjacency => {
           if let Some(raw) = raw {
             let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
             slot.neighbor_li = Some(Rc::clone(&neighbor_li));
-            self.upper.insert(level, id, neighbor_li);
+            if !ctx.refresh {
+              self.upper.insert(level, id, neighbor_li);
+            }
           }
         }
         KeyKind::Tombstone => slot.tombstone = raw.is_some(),
@@ -389,8 +520,8 @@ impl<B: KvClient> KvHnswIndex<B> {
   fn config_of(&self, dim: usize) -> HnswConfig {
     HnswConfig::new(
       self.metric,
-      DEFAULT_HNSW_M,
-      DEFAULT_HNSW_EF_CONSTRUCTION,
+      self.m,
+      self.ef_construction,
       DEFAULT_HNSW_MAX_LEVEL,
       dim,
     )

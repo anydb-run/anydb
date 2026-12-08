@@ -1,18 +1,17 @@
-//! HNSW reads: greedy descent, layer search and the streaming fallback.
+//! HNSW reads: greedy descent, layer search and the bounded fallback.
 
 use core::cmp::Reverse;
-use std::{collections::BinaryHeap, rc::Rc, time::Instant};
+use std::{collections::BinaryHeap, rc::Rc};
 
-use anydb_base::{TimeoutBudget, strinc};
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use hipstr::LocalHipStr;
-use ihash::{HashSet, HashSetExt};
+use anydb_base::TimeoutBudget;
+use anydb_kv::KvClient;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{KvHnswIndex, REQUEST_SOURCE, ReadCtx, SCAN_PAGE};
+use super::{KvHnswIndex, NodeData, ReadCtx};
 use crate::{
   error::{Error, Result},
   hnsw::{
-    codec::{HnswConfig, KvHnsw, decode_vector},
+    codec::HnswConfig,
     graph::level_of,
     metric::{Candidate, ord_distance, validate_vector},
   },
@@ -20,6 +19,8 @@ use crate::{
 
 /// Bound on nodes visited while recovering a live entry through tombstones.
 const ENTRY_FALLBACK_CAP: usize = 256;
+/// Bound on nodes visited by the bounded search fallback.
+const SEARCH_FALLBACK_CAP: usize = 1_024;
 
 impl<B: KvClient> KvHnswIndex<B> {
   /// Searches at a fresh snapshot timestamp.
@@ -63,11 +64,13 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     let ef = ef_search.max(k);
     let mut out = Vec::new();
+    let mut start = state.entry;
     if let Some(entry) = state.entry {
       let live = self
         .entry_live(Some(query), entry, state.top_level, config, ctx)
         .await?;
       if let Some((entry, top_level)) = live {
+        start = Some(entry);
         let mut cur = entry;
         let mut layer = top_level;
         while layer > 0 {
@@ -78,10 +81,12 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
     // A partially merged graph may yield fewer live neighbours than the
-    // caller asked for; the live vector stream is the authority of last
-    // resort, and it keeps only `k` candidates in memory.
-    if out.len() < k {
-      let fallback = self.fallback_at(query, k, ctx).await?;
+    // caller asked for; a bounded walk from the live entry recovers them
+    // without materializing the whole vector stream.
+    if out.len() < k
+      && let Some(entry) = start
+    {
+      let fallback = self.fallback_at(query, entry, k, ctx).await?;
       let mut seen: HashSet<u64> = out.iter().map(|(id, _)| *id).collect();
       for (id, dist) in fallback {
         if seen.insert(id) {
@@ -163,7 +168,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     let mut visited = HashSet::new();
     let mut candidate_heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
     let mut best_heap: BinaryHeap<Candidate> = BinaryHeap::new();
+    // Keep every row this search already loaded for the lifetime of the walk:
+    // a node that was part of a frontier batch is never fetched again when the
+    // beam later pops it, even with a tiny cache.
     let entry_data = self.load_node_li(layer, &[entry], ctx).await?;
+    let mut known: HashMap<u64, NodeData> = HashMap::with_capacity(ef.saturating_mul(2));
     if let Some(data) = entry_data.get(&entry)
       && let Some(vector) = &data.vector
     {
@@ -174,6 +183,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         best_heap.push(Candidate { dist, id: entry });
       }
     }
+    known.extend(entry_data);
     while let Some(Reverse(current)) = candidate_heap.pop() {
       let worst = best_heap
         .peek()
@@ -181,11 +191,15 @@ impl<B: KvClient> KvHnswIndex<B> {
       if best_heap.len() >= ef && ord_distance(current.dist) > worst {
         break;
       }
-      let current_data = self.load_node_li(layer, &[current.id], ctx).await?;
-      let Some(data) = current_data.get(&current.id) else {
-        continue;
+      let data = match known.remove(&current.id) {
+        Some(data) => data,
+        None => self
+          .load_node_li(layer, &[current.id], ctx)
+          .await?
+          .remove(&current.id)
+          .unwrap_or_default(),
       };
-      let Some(neighbor_li) = data.neighbor_li.clone() else {
+      let Some(neighbor_li) = data.neighbor_li else {
         continue;
       };
       let frontier: Vec<u64> = neighbor_li
@@ -199,9 +213,11 @@ impl<B: KvClient> KvHnswIndex<B> {
       for neighbor in &frontier {
         visited.insert(*neighbor);
       }
-      let data_li = self.load_node_li(layer, &frontier, ctx).await?;
+      // One batched round trip fetches every frontier vector, adjacency row
+      // and tombstone at once.
+      known.extend(self.load_node_li(layer, &frontier, ctx).await?);
       for neighbor in frontier {
-        let Some(data) = data_li.get(&neighbor) else {
+        let Some(data) = known.get(&neighbor) else {
           continue;
         };
         let Some(vector) = &data.vector else {
@@ -230,77 +246,61 @@ impl<B: KvClient> KvHnswIndex<B> {
     Ok(out)
   }
 
-  /// Streams every live vector and keeps the `k` closest in a bounded heap.
+  /// Walks at most [`SEARCH_FALLBACK_CAP`] nodes from `entry`, keeping the
+  /// `k` closest live vectors in a bounded heap.
+  ///
+  /// The walk is bounded by a constant, so a sparse graph never degrades a
+  /// search into a full vector-table scan.
   async fn fallback_at(
     &self,
     query: &[f32],
+    entry: u64,
     k: usize,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(u64, f64)>> {
-    let prefix = self.spec.vector_prefix()?;
-    let end = strinc(&prefix).unwrap_or_default();
-    let mut cursor = prefix.clone();
     let mut heap: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
-    loop {
-      let pair_li = self
-        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
-        .await?;
-      if pair_li.is_empty() {
-        break;
-      }
-      let exhausted = pair_li.len() < SCAN_PAGE as usize;
-      let last = pair_li.last().map(|(key, _)| key.clone());
-      let node_li: Vec<u64> = pair_li
-        .iter()
-        .map(|(key, _)| KvHnsw::node_of(&prefix, key))
-        .collect::<Result<_>>()?;
-      let mut tombstone_key_li = Vec::with_capacity(node_li.len());
-      for node in &node_li {
-        tombstone_key_li.push(self.spec.tombstone_key(*node)?);
-      }
-      let tombstone_li = self
-        .backend
-        .get(GetReq {
-          key_li: tombstone_key_li,
-          ts: ctx.ts,
-          mode: ReadMode::Leader,
-          budget: ctx.budget,
-          now: Instant::now(),
-          request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-        })
-        .await?;
-      for ((node, (_, raw)), tombstone) in node_li.iter().zip(pair_li).zip(tombstone_li) {
-        if tombstone.is_some() {
+    let mut visited: HashSet<u64> = HashSet::new();
+    visited.insert(entry);
+    let mut frontier = vec![entry];
+    let mut visited_n = 0_usize;
+    while !frontier.is_empty() && visited_n < SEARCH_FALLBACK_CAP {
+      let data_li = self.load_node_li(0, &frontier, ctx).await?;
+      let mut next = Vec::new();
+      for node in frontier.drain(..) {
+        visited_n += 1;
+        let Some(data) = data_li.get(&node) else {
           continue;
-        }
-        let vector = decode_vector(&raw)?;
-        if vector.len() != query.len() {
-          continue;
-        }
-        let candidate = Candidate {
-          dist: self.metric.distance(query, &vector),
-          id: *node,
         };
-        if heap.len() < k {
-          heap.push(candidate);
-        } else if let Some(worst) = heap.peek()
-          && candidate < *worst
+        if !data.tombstone
+          && let Some(vector) = &data.vector
+          && vector.len() == query.len()
         {
-          heap.pop();
-          heap.push(candidate);
+          let candidate = Candidate {
+            dist: self.metric.distance(query, vector),
+            id: node,
+          };
+          if heap.len() < k {
+            heap.push(candidate);
+          } else if let Some(worst) = heap.peek()
+            && candidate < *worst
+          {
+            heap.pop();
+            heap.push(candidate);
+          }
+        }
+        let Some(neighbor_li) = &data.neighbor_li else {
+          continue;
+        };
+        for neighbor in neighbor_li.iter() {
+          if visited_n + next.len() >= SEARCH_FALLBACK_CAP {
+            break;
+          }
+          if visited.insert(*neighbor) {
+            next.push(*neighbor);
+          }
         }
       }
-      if exhausted {
-        break;
-      }
-      let Some(mut last) = last else {
-        break;
-      };
-      last.push(0);
-      if last <= cursor {
-        break;
-      }
-      cursor = last;
+      frontier = next;
     }
     Ok(
       heap

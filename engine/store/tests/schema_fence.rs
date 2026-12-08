@@ -1,13 +1,14 @@
 //! Commit-time descriptor fence shared with online DDL.
 
-use std::error::Error as StdError;
+use std::{error::Error as StdError, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, SqlType, TableId, TenantId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, SchemaFence, TableMeta,
-  obj_key,
+  ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
+  SchemaValidator, TableMeta, obj_key,
 };
 use anydb_kv::{KeyspaceCodec, MockCluster};
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TxnDdlPolicy};
@@ -176,6 +177,36 @@ fn implicit_commit_ddl_restart_clears_pre_ddl_fences() -> TestResult {
     txn
       .ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter)
       .await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn local_validator_skips_the_catalog_round_trip() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    // No descriptor row exists: only the local lease proof can accept the
+    // commit without a catalog read.
+    let owner = LeaseOwnerId::new([7_u8; 16]);
+    let node = NodeId::new(1).ok_or("node id must be non-zero")?;
+    let validator = Rc::new(SchemaValidator::new(node, owner));
+    validator.observe_lease(
+      &NodeLease {
+        node_id: node,
+        owner_id: owner,
+        expire_ts_ms: u64::MAX,
+        applied_schema_ver: 1,
+        oldest_active_start_ts: 0,
+      },
+      1,
+    );
+    let mut txn = begin(&cluster, &codec).await?;
+    txn.attach_schema_validator(validator);
+    txn.set_schema_fence(fence(TABLE_ID, 1));
+    txn.put(b"k-local", b"v")?;
+    txn.commit().await?;
     Ok(())
   })
 }
