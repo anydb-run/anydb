@@ -1,6 +1,6 @@
 //! `DO` blocks keep their conditional statement bodies.
 
-use anydb_plpgsql::{Stmt, parse_do};
+use anydb_plpgsql::{Stmt, compile_do_block, parse_do};
 
 #[test]
 fn if_body_keeps_its_statements() {
@@ -54,4 +54,15 @@ fn if_body_sql_pieces_are_non_empty() {
     panic!("expected SQL statement, got {:#?}", body[0]);
   };
   assert!(!sql.piece_li.is_empty(), "pieces={:#?}", sql.piece_li);
+}
+
+#[test]
+fn if_not_exists_subquery_condition_compiles() {
+  let src = "DO $body$ BEGIN \
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'twofa_type') THEN \
+      CREATE TABLE public.t_probe(x int); \
+    END IF; \
+  END; $body$ LANGUAGE 'plpgsql';";
+  let func = compile_do_block(src).expect("compile DO");
+  let _ = func;
 }

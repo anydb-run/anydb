@@ -34,6 +34,23 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     from_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
+  let filter_slot =
+    slot_with_subqueries(bridge, plan, plan_ref, slot, update.filter, param_li).await?;
+  let returning_slot = slot_with_range_subqueries(
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    update.returning_li.clone(),
+    param_li,
+  )
+  .await?;
+  let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
+  let assignment_expr_li: Vec<_> = assignment_li.iter().map(|item| item.value).collect();
+  let assignment_subquery_li =
+    subquery_value_li(bridge, plan, plan_ref, &assignment_expr_li, param_li, None).await?;
+  let mut assignment_slot = slot.clone();
+  assignment_slot.subquery_li = assignment_subquery_li;
   let mut txn = bridge.txn.lock().await;
   let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
@@ -109,7 +126,6 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
 
-  let assignment_li = assignment_li(plan_ref, update.assignment_li.clone())?;
   let target_col_li: Vec<ColId> = assignment_li.iter().map(|a| a.col_id).collect();
   for (_, meta, _) in &store_li {
     if meta.table_id != table.table_id {
@@ -146,7 +162,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
     TargetFetchReq {
       table: &table,
       plan_ref,
-      slot,
+      slot: &filter_slot,
       filter_opt: update.filter,
       allow_point_get: from_row_li.is_empty() && !is_partitioned,
       lock_point: lock_point && from_row_li.is_empty(),
@@ -197,7 +213,8 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
         effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = update.filter
-        && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
+        && !predicate_holds_env(plan_ref, filter, &eval_row, &filter_slot, eval_env)
+          .map_err(exec_diag)?
       {
         continue;
       }
@@ -213,7 +230,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
               store: &old_store,
               row_uid: &row_uid,
               plan_ref,
-              slot,
+              slot: &filter_slot,
               sys_host,
               filter_opt: update.filter,
               extra,
@@ -244,7 +261,13 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
           ));
         }
         let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
-          eval_expr_env(plan_ref, assignment.value, &eval_row, slot, eval_env)
+          eval_expr_env(
+            plan_ref,
+            assignment.value,
+            &eval_row,
+            &assignment_slot,
+            eval_env,
+          )
         })
         .await
         .map_err(exec_diag)?;
@@ -449,7 +472,7 @@ pub(super) async fn run_update(ctx: DmlExecCtx<'_>, update: &UpdateNode) -> PgRe
       if !update.returning_li.is_empty() {
         out.push(returning_row(ReturningReq {
           plan_ref,
-          slot,
+          slot: &returning_slot,
           sys_host,
           now_micro: bridge.stmt_now_micro,
           range: update.returning_li.clone(),

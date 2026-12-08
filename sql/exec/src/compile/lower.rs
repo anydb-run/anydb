@@ -208,9 +208,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     for reference in ref_li {
       let child = self.build(reference.plan)?;
       let child = self.wrap_subquery(reference.plan, child)?;
+      let left_li: Vec<ScalarExpr> = self
+        .plan
+        .expr_arg_li
+        .get(reference.left_li.start as usize..reference.left_li.end as usize)
+        .map(|slice| slice.iter().map(|&expr| self.expr(expr)).collect())
+        .unwrap_or_default();
       plan_li.push(SubqueryPlan {
         kind: reference.kind,
-        left: reference.left.map(|expr| self.expr(expr)),
+        left_li,
         elem_ty: reference.elem_ty,
         child: Box::new(child),
         index: reference.plan.index(),
@@ -404,13 +410,19 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
         offset,
       } => {
         let limit = match limit {
-          Some(expr) => usize::try_from(self.int_const(expr)?)
-            .map_err(|_| Error::InvalidLimit("LIMIT must not be negative"))?,
+          Some(expr) => match self.int_const_opt(expr)? {
+            Some(value) => usize::try_from(value)
+              .map_err(|_| Error::InvalidLimit("LIMIT must not be negative"))?,
+            None => usize::MAX,
+          },
           None => usize::MAX,
         };
         let offset = match offset {
-          Some(expr) => usize::try_from(self.int_const(expr)?)
-            .map_err(|_| Error::InvalidOffset("OFFSET must not be negative"))?,
+          Some(expr) => match self.int_const_opt(expr)? {
+            Some(value) => usize::try_from(value)
+              .map_err(|_| Error::InvalidOffset("OFFSET must not be negative"))?,
+            None => 0,
+          },
           None => 0,
         };
         // `LIMIT n OFFSET m` directly above a sort becomes a bounded top-(n+m)
@@ -549,7 +561,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       _ => {
         let plan = Rc::clone(&self.plan);
         let plan_ref = PlanIr::as_ref(&plan);
-        self.leaf.borrow_mut().build_leaf(&plan_ref, id)?
+        self
+          .leaf
+          .borrow_mut()
+          .build_leaf_with_outer(&plan_ref, id, self.outer_shared.as_ref())?
           .map(PhysExec::from)
           .ok_or(Error::Unsupported("plan node needs a storage leaf"))
       }

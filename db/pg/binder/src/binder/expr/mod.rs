@@ -225,8 +225,17 @@ impl<C: CatalogView> Binder<'_, C> {
       Expr::Cast {
         expr, type_name, ..
       } => {
-        let value = self.bind_expr(arena, *expr)?;
         let (to, type_mod) = self.type_name_of(arena, *type_name)?;
+        let value = self.bind_expr(arena, *expr)?;
+        // An explicit array cast on a bare parameter fixes that parameter's
+        // type so later occurrences such as `UNNEST($1)` see the element type.
+        // Scalar casts stay open, matching PostgreSQL's inference, where a
+        // `$1::jsonb` occurrence does not force a `$1 != ''` comparison.
+        if to.is_array()
+          && let Some(index) = self.param_of(value)
+        {
+          self.constrain_param(index, to);
+        }
         self.cast_expr_mod(value, to, type_mod, CastContext::Explicit)
       }
       Expr::Func {
@@ -267,7 +276,7 @@ impl<C: CatalogView> Binder<'_, C> {
         let slot = self.make_slot(Slot::Subquery(SubqueryRef {
           plan: out.plan,
           kind: SubqueryKind::Exists,
-          left: None,
+          left_li: 0..0,
           elem_ty: SqlType::Unknown,
         }))?;
         let node = self.make_expr(

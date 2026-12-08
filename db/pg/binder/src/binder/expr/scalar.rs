@@ -330,6 +330,41 @@ impl<C: CatalogView> Binder<'_, C> {
     }
   }
 
+  /// Returns the declared labels of a user-defined enum type.
+  pub(super) fn enum_label_li(&self, part_li: &[&str]) -> Option<Vec<String>> {
+    let lookup = |schema_name: &str, name: &str| {
+      let schema = self.catalog.schema_by_name(self.ctx.db_id, schema_name)?;
+      self
+        .catalog
+        .enum_by_name(schema.schema_id, name)
+        .map(|meta| {
+          meta
+            .label_li
+            .iter()
+            .map(|l| l.name.as_str().to_owned())
+            .collect()
+        })
+    };
+    match part_li {
+      [name] => {
+        for entry in &self.ctx.search_path {
+          let raw = entry.as_str();
+          let schema_name = if raw == "\"$user\"" || raw == "$user" {
+            self.ctx.user_name.as_str()
+          } else {
+            raw
+          };
+          if let Some(label_li) = lookup(schema_name, name) {
+            return Some(label_li);
+          }
+        }
+        None
+      }
+      [schema_name, name] => lookup(schema_name, name),
+      _ => None,
+    }
+  }
+
   pub(super) fn arg_name_li(&self, arena: &AstArena<'_>, arg_li: NodeList) -> String {
     let mut name_li = Vec::new();
     for &item_id in arena.list_slice(arg_li) {

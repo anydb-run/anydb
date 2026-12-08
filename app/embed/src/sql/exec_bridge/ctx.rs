@@ -154,6 +154,29 @@ pub(crate) async fn execute_query_plan(
   execute_query_plan_rc(ctx, effective_plan, param_li, dag_stat).await
 }
 
+/// Compiles and pulls one expression subquery with its enclosing row bound.
+///
+/// `outer_row` populates the subquery's depth-1 `OuterRef` stack, so a scalar
+/// subquery inside a DML assignment can read the row being written.
+pub(crate) async fn execute_query_plan_outer(
+  ctx: &BridgeCtx<'_>,
+  plan: &PlanIr,
+  param_li: Vec<OwnedDatum>,
+  root: PlanId,
+  outer_row: Vec<OwnedDatum>,
+) -> PgResult<Vec<DataRow>> {
+  let mut sub_plan = plan.clone().with_root(root);
+  sub_plan.dml_cte_li.clear();
+  execute_query_plan_rc_outer(
+    ctx,
+    Rc::new(sub_plan),
+    param_li,
+    None,
+    Some(Rc::new(RefCell::new(vec![outer_row]))),
+  )
+  .await
+}
+
 /// Builds an optional PL/SQL host and system-view host when `plan` uses extensions,
 /// `LANGUAGE sql` UDFs, or system views/functions.
 pub(crate) async fn prepare_exec_host(
@@ -246,6 +269,16 @@ pub(crate) async fn execute_query_plan_rc(
   param_li: Vec<OwnedDatum>,
   dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
 ) -> PgResult<Vec<DataRow>> {
+  execute_query_plan_rc_outer(ctx, plan_rc, param_li, dag_stat, None).await
+}
+
+async fn execute_query_plan_rc_outer(
+  ctx: &BridgeCtx<'_>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  outer: Option<OuterRowCell>,
+) -> PgResult<Vec<DataRow>> {
   Box::pin(async move {
     let (pl_host_cell, sys_host) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
@@ -271,6 +304,7 @@ pub(crate) async fn execute_query_plan_rc(
       cte_state,
       gin,
       dag_stat: dag_stat.clone(),
+      outer,
     };
     let mut exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
     let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
@@ -350,6 +384,8 @@ pub(super) struct PlanCompileCfg {
   pub(super) gin: GinPushdown,
   /// Shared DAG runtime counter sink, when the caller collects it.
   pub(super) dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Enclosing row stack when the plan is itself a correlated subquery.
+  pub(super) outer: Option<OuterRowCell>,
 }
 
 pub(super) fn compile_plan_rc_with_spi(
@@ -363,6 +399,7 @@ pub(super) fn compile_plan_rc_with_spi(
     cte_state,
     gin,
     dag_stat,
+    outer,
   } = cfg;
   check_billing_privilege(&plan_rc, ctx.auth)?;
   // A covering GIN index answers its expression predicate exactly, so drop
@@ -397,6 +434,9 @@ pub(super) fn compile_plan_rc_with_spi(
   let mut compiler = Compiler::<PgDialect, PgSysViewProvider, _>::new_rc(Rc::clone(&plan_rc), leaf)
     .with_param_li(param_li.to_vec())
     .with_cte_state(cte_state);
+  if let Some(outer) = outer {
+    compiler = compiler.with_outer_shared(outer);
+  }
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }

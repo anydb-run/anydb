@@ -259,9 +259,9 @@ pub(super) fn collect_expr_col(
       }
       ExprNode::Param(slot) => {
         if let Some(Slot::Subquery(reference)) = plan.slot_li.get(*slot as usize)
-          && let Some(left) = reference.left
+          && let Some(left_li) = plan.expr.arg_slice(reference.left_li.clone())
         {
-          stack.push(left);
+          stack.extend_from_slice(left_li);
         }
       }
       ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {

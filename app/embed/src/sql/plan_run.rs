@@ -445,14 +445,27 @@ impl EmbedSqlSession {
             return Ok(());
           }
           if let Some(text) = explain_text {
+            // `FORMAT JSON` / `FORMAT XML` return the whole document in one
+            // row; the default text format returns one row per output line.
+            let document = text.trim_start();
+            let single =
+              document.starts_with('[') || document.starts_with('{') || document.starts_with('<');
             self.col_name_li = vec![String::from("QUERY PLAN")];
-            self.col_ty_li = vec![SqlType::Text];
+            self.col_ty_li = vec![if document.starts_with('[') || document.starts_with('{') {
+              SqlType::Json
+            } else {
+              SqlType::Text
+            }];
             self.col_tymod_li = vec![-1];
             self.col_fmt_li = vec![FormatCode::Text];
-            self.out_row_li = text
-              .lines()
-              .map(|line| vec![Some(line.as_bytes().to_vec())])
-              .collect();
+            self.out_row_li = if single {
+              vec![vec![Some(text.as_bytes().to_vec())]]
+            } else {
+              text
+                .lines()
+                .map(|line| vec![Some(line.as_bytes().to_vec())])
+                .collect()
+            };
             self.out_tag = String::from("EXPLAIN");
             return Ok(());
           }

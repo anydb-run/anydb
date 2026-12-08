@@ -82,7 +82,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 }
 
-pub(super) fn star_qualifier<'p>(
+pub(crate) fn star_qualifier<'p>(
   arena: &'p AstArena<'_>,
   expr: ExprAstId,
 ) -> Option<Option<&'p str>> {
@@ -104,7 +104,7 @@ pub(super) fn star_qualifier<'p>(
   }
 }
 
-pub(super) fn target_name(arena: &AstArena<'_>, target: &anydb_parser::SelectTarget<'_>) -> String {
+pub(crate) fn target_name(arena: &AstArena<'_>, target: &anydb_parser::SelectTarget<'_>) -> String {
   if let Some(alias) = &target.alias {
     return String::from(alias.as_str());
   }

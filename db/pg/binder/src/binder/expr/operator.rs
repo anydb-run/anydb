@@ -249,7 +249,8 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => {
-        let (left, right, _) = self.unify_pair(left, right, CastContext::Implicit, None)?;
+        let (left, right, _) =
+          self.unify_pair(left, right, CastContext::Implicit, Some(SqlType::Text))?;
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
         let op = match lower.as_str() {

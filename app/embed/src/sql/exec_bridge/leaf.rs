@@ -1,6 +1,8 @@
 //! Leaf operator construction for scans, views and table functions.
 
-use super::{prelude::*, *};
+use anydb_exec::Result as ExecResult;
+
+use super::{LeafOuter, prelude::*, *};
 
 /// Plan artifacts the leaf builder needs: the bound plan, the splitter output
 /// and the DAG compiled once from it.
@@ -11,6 +13,27 @@ pub(super) struct LeafPlan<'a> {
   pub(super) pushdown: &'a PushdownPlan,
   /// Precompiled DAG of the pushed scan pipeline, when it is safe to run.
   pub(super) scan_dag: Option<(PlanId, CompiledDag)>,
+}
+
+/// Closure-backed builder that forwards the correlated outer stack.
+struct LeafFn<F>(F);
+
+impl<F> LeafBuilder for LeafFn<F>
+where
+  F: FnMut(&PlanRef<'_>, PlanId, LeafOuter<'_>) -> ExecResult<Option<Box<PhysExec>>> + 'static,
+{
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+    self.0(plan, id, None)
+  }
+
+  fn build_leaf_with_outer(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    outer: LeafOuter<'_>,
+  ) -> ExecResult<Option<Box<PhysExec>>> {
+    self.0(plan, id, outer)
+  }
 }
 
 pub(super) fn make_leaf_fn(
@@ -124,7 +147,7 @@ pub(super) fn make_leaf_fn(
     }
   }
 
-  Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
+  let leaf_fn = move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
     };
@@ -533,6 +556,7 @@ pub(super) fn make_leaf_fn(
         let arg_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
         let slot = SlotValue {
           param_li: param_owned.clone(),
+          outer_shared: outer.cloned(),
           ..SlotValue::default()
         };
         let env = EvalEnv {
@@ -740,7 +764,8 @@ pub(super) fn make_leaf_fn(
       }
       _ => Ok(None),
     }
-  }))
+  };
+  Rc::new(RefCell::new(LeafFn(leaf_fn)))
 }
 
 /// Inputs used to assemble a [`PointGetExec`] scan node.

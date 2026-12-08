@@ -46,7 +46,7 @@ impl PlSessionHost {
       .iter()
       .enumerate()
       .filter_map(|(index, entry)| match entry {
-        Slot::Subquery(reference) => Some((index, *reference)),
+        Slot::Subquery(reference) => Some((index, reference.clone())),
         _ => None,
       })
       .collect();

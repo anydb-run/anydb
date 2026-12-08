@@ -214,6 +214,16 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
         let col_name = node_list_name(arena, action.name)
           .ok()
           .unwrap_or_else(|| parse_added_col_name(&lower));
+        // `ADD COLUMN IF NOT EXISTS` is a no-op when the column already exists.
+        if lower.contains("if not exists")
+          && embed
+            .meta
+            .column_li
+            .iter()
+            .any(|col| col.name.as_str().eq_ignore_ascii_case(&col_name))
+        {
+          continue;
+        }
         if !col_name.is_empty() {
           let (ty, elem_type, enum_type_oid, typmod) =
             if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {

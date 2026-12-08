@@ -29,6 +29,17 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     using_row_li.push(execute_query_plan(bridge, plan, param_li.to_vec(), Some(pid), None).await?);
   }
 
+  let filter_slot =
+    slot_with_subqueries(bridge, plan, plan_ref, slot, delete.filter, param_li).await?;
+  let returning_slot = slot_with_range_subqueries(
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    delete.returning_li.clone(),
+    param_li,
+  )
+  .await?;
   let mut txn = bridge.txn.lock().await;
   let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
@@ -102,7 +113,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
     TargetFetchReq {
       table: &table,
       plan_ref,
-      slot,
+      slot: &filter_slot,
       filter_opt: delete.filter,
       allow_point_get: using_row_li.is_empty() && !is_partitioned,
       lock_point: false,
@@ -155,7 +166,8 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
         effect: sys_host.and_then(|host| host.effect()),
       };
       if let Some(filter) = delete.filter
-        && !predicate_holds_env(plan_ref, filter, &eval_row, slot, eval_env).map_err(exec_diag)?
+        && !predicate_holds_env(plan_ref, filter, &eval_row, &filter_slot, eval_env)
+          .map_err(exec_diag)?
       {
         continue;
       }
@@ -166,7 +178,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           store: &src_store,
           row_uid: &row_uid,
           plan_ref,
-          slot,
+          slot: &filter_slot,
           sys_host,
           filter_opt: delete.filter,
           extra,
@@ -234,7 +246,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       if !delete.returning_li.is_empty() {
         out.push(returning_row(ReturningReq {
           plan_ref,
-          slot,
+          slot: &returning_slot,
           sys_host,
           now_micro: bridge.stmt_now_micro,
           range: delete.returning_li.clone(),

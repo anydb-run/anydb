@@ -491,7 +491,7 @@ fn subquery_reference_is_not_leakproof_across_the_barrier() -> Result<(), Error>
   let slot = plan.push_slot(Slot::Subquery(SubqueryRef {
     plan: PlanId(0),
     kind: SubqueryKind::Scalar,
-    left: None,
+    left_li: 0..0,
     elem_ty: SqlType::Int8,
   }))?;
   let subquery = expr(&mut plan, ExprNode::Param(slot), SqlType::Bool)?;

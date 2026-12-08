@@ -25,6 +25,8 @@ mod select_core;
 mod table_func;
 mod target;
 
+pub(crate) use target::{star_qualifier, target_name};
+
 /// PostgreSQL caps the expanded grouping-set count at 4096.
 const MAX_GROUPING_SETS: usize = 4_096;
 
@@ -52,13 +54,32 @@ impl<C: CatalogView> Binder<'_, C> {
     arena: &AstArena<'_>,
     stmt_id: StmtId,
   ) -> Result<QueryOut> {
+    self.bind_query_stmt_mode(arena, stmt_id, true)
+  }
+
+  /// Binds a query whose output types stay `unknown` so an enclosing `INSERT`
+  /// can constrain bare parameters to the target column types.
+  pub(crate) fn bind_query_stmt_keep_unknown(
+    &mut self,
+    arena: &AstArena<'_>,
+    stmt_id: StmtId,
+  ) -> Result<QueryOut> {
+    self.bind_query_stmt_mode(arena, stmt_id, false)
+  }
+
+  pub(super) fn bind_query_stmt_mode(
+    &mut self,
+    arena: &AstArena<'_>,
+    stmt_id: StmtId,
+    default_unknown: bool,
+  ) -> Result<QueryOut> {
     self.check_stack()?;
     // A subquery has its own `excluded` namespace, so the restriction only
     // applies to the `RETURNING` list that encloses it.
     let saved = self.deny_excluded;
     self.deny_excluded = false;
     let out = match arena.stmt(stmt_id) {
-      Stmt::Select(select) => self.bind_select_stmt(arena, select),
+      Stmt::Select(select) => self.bind_select_stmt(arena, select, default_unknown),
       _ => Err(Error::Unsupported("subquery statement")),
     };
     self.deny_excluded = saved;
@@ -70,6 +91,7 @@ impl<C: CatalogView> Binder<'_, C> {
     &mut self,
     arena: &AstArena<'_>,
     stmt: &SelectStmt,
+    default_unknown: bool,
   ) -> Result<QueryOut> {
     if !stmt.locking_li.is_empty()
       && let Some(relation) = self.virtual_lock_target(arena, stmt.body)?
@@ -83,7 +105,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut body = match arena.node(stmt.body) {
       Node::SetExpr(SetExpr::Select(core)) => self.bind_select_core(arena, core, stmt.order_li)?,
       _ => {
-        let mut body = self.bind_set_node(arena, stmt.body)?;
+        let mut body = self.bind_set_node(arena, stmt.body, default_unknown)?;
         if !stmt.order_li.is_empty() {
           body = self.bind_order_li(arena, stmt.order_li, body)?;
         }
@@ -93,10 +115,11 @@ impl<C: CatalogView> Binder<'_, C> {
     // A bare `unknown` output has no wire type; PostgreSQL reports `text`.
     // Resolve it once for the whole body, after any set operation has had the
     // chance to unify its branches against the other side.
-    if body
-      .col_li
-      .iter()
-      .any(|col| col.sql_type == SqlType::Unknown)
+    if default_unknown
+      && body
+        .col_li
+        .iter()
+        .any(|col| col.sql_type == SqlType::Unknown)
     {
       let target_li: Vec<SqlType> = body
         .col_li

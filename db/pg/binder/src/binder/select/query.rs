@@ -138,7 +138,7 @@ impl<C: CatalogView> Binder<'_, C> {
       plan: left_plan,
       col_li: mut left_col_li,
       ..
-    } = self.bind_set_node(arena, *left)?;
+    } = self.bind_set_node(arena, *left, true)?;
     if !alias_li.is_empty() {
       if alias_li.len() != left_col_li.len() {
         return Err(Error::ColumnCount {
@@ -160,7 +160,7 @@ impl<C: CatalogView> Binder<'_, C> {
       plan: right_plan,
       col_li: right_col_li,
       ..
-    } = self.bind_set_node(arena, *right)?;
+    } = self.bind_set_node(arena, *right, true)?;
     if right_col_li.len() != left_col_li.len() {
       return Err(Error::ColumnCount {
         expected: left_col_li.len(),
@@ -211,7 +211,12 @@ impl<C: CatalogView> Binder<'_, C> {
     }
   }
 
-  pub(super) fn bind_set_node(&mut self, arena: &AstArena<'_>, node_id: NodeId) -> Result<BodyOut> {
+  pub(super) fn bind_set_node(
+    &mut self,
+    arena: &AstArena<'_>,
+    node_id: NodeId,
+    default_unknown: bool,
+  ) -> Result<BodyOut> {
     self.check_stack()?;
     match arena.node(node_id) {
       Node::SetExpr(SetExpr::Select(core)) => self.bind_select_core(arena, core, NodeList::EMPTY),
@@ -221,10 +226,10 @@ impl<C: CatalogView> Binder<'_, C> {
         left,
         right,
         ..
-      }) => self.bind_set_op(arena, *op, *all, *left, *right),
+      }) => self.bind_set_op(arena, *op, *all, (*left, *right), default_unknown),
       Node::SetExpr(SetExpr::Values { row_li, .. }) => self.bind_value_row(arena, *row_li),
       Node::SetExpr(SetExpr::Paren { query, .. }) => {
-        let out = self.bind_query_stmt(arena, *query)?;
+        let out = self.bind_query_stmt_mode(arena, *query, default_unknown)?;
         Ok(BodyOut {
           plan: out.plan,
           col_li: out.col_li,
@@ -240,11 +245,12 @@ impl<C: CatalogView> Binder<'_, C> {
     arena: &AstArena<'_>,
     op: AstSetOp,
     all: bool,
-    left: NodeId,
-    right: NodeId,
+    side: (NodeId, NodeId),
+    default_unknown: bool,
   ) -> Result<BodyOut> {
-    let left = self.bind_set_node(arena, left)?;
-    let right = self.bind_set_node(arena, right)?;
+    let (left, right) = side;
+    let left = self.bind_set_node(arena, left, default_unknown)?;
+    let right = self.bind_set_node(arena, right, default_unknown)?;
     if left.col_li.len() != right.col_li.len() {
       return Err(Error::ColumnCount {
         expected: left.col_li.len(),

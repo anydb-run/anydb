@@ -225,7 +225,10 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbExistsAny
     | FuncId::JsonbExistsAll
     | FuncId::ToJsonb
-    | FuncId::ToJson => json::call(id, arg_li, ctx),
+    | FuncId::ToJson
+    | FuncId::ArrayToJson
+    | FuncId::JsonbArrayElements
+    | FuncId::JsonbArrayElementsText => json::call(id, arg_li, ctx),
     FuncId::ArrayGet
     | FuncId::ArrayLength
     | FuncId::Cardinality

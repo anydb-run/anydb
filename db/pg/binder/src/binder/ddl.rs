@@ -264,7 +264,7 @@ impl<C: CatalogView> Binder<'_, C> {
 
   fn bind_inner_stmt(&mut self, arena: &AstArena<'_>, stmt_id: StmtId) -> Result<PlanId> {
     match arena.stmt(stmt_id) {
-      Stmt::Select(select) => Ok(self.bind_select_stmt(arena, select)?.plan),
+      Stmt::Select(select) => Ok(self.bind_select_stmt(arena, select, true)?.plan),
       Stmt::Insert(insert) => Ok(self.bind_insert(arena, insert)?.0),
       Stmt::Update(update) => Ok(self.bind_update(arena, update)?.0),
       Stmt::Delete(delete) => Ok(self.bind_delete(arena, delete)?.0),

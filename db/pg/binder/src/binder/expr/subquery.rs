@@ -2,7 +2,9 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
-use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
+use anydb_parser::{
+  AstArena, Distinct, Expr, ExprAstId, FromKind, Node, NodeList, SelectStmt, SetExpr, Stmt,
+};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -10,7 +12,7 @@ use anydb_plan::{
 };
 
 use super::Binder;
-use crate::binder::select::common_type;
+use crate::binder::{name_text, select::common_type};
 
 impl<C: CatalogView> Binder<'_, C> {
   /// Binds `expr AT TIME ZONE zone` and `AT LOCAL`.
@@ -232,7 +234,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let slot = self.make_slot(Slot::Subquery(SubqueryRef {
       plan: out.plan,
       kind: SubqueryKind::Array,
-      left: None,
+      left_li: 0..0,
       elem_ty,
     }))?;
     self.make_expr(
@@ -260,6 +262,23 @@ impl<C: CatalogView> Binder<'_, C> {
   ) -> Result<ExprId> {
     // `NOT LIKE ANY` arrives as `!~~` / `!~~*`, so the evaluator negates
     // each element comparison instead of negating the whole quantifier.
+    if !all && op.trim() == "=" && matches!(arena.expr(expr), Expr::Row { .. }) {
+      // A cross product of two `UNNEST` arguments is exactly membership in
+      // each array, so the tuple test lowers to two scalar `= ANY` tests.
+      if let Some((arg0, arg1)) = Self::cross_product_unnest(arena, array)
+        && let Some(elem_li) = Self::row_elem_li(arena, expr)
+        && elem_li.len() == 2
+      {
+        let left0 = self.bind_expr(arena, elem_li[0])?;
+        let left1 = self.bind_expr(arena, elem_li[1])?;
+        let arr0 = self.bind_expr(arena, arg0)?;
+        let arr1 = self.bind_expr(arena, arg1)?;
+        let cmp0 = self.bind_any_eq_expr(left0, arr0)?;
+        let cmp1 = self.bind_any_eq_expr(left1, arr1)?;
+        return self.fold_bool_slice(&[cmp0, cmp1], false, true);
+      }
+      return self.bind_row_quantified(arena, expr, array);
+    }
     let code = match op.trim() {
       "=" => 0,
       "<>" | "!=" => 1,
@@ -306,7 +325,7 @@ impl<C: CatalogView> Binder<'_, C> {
         SqlType::Text
       };
       let left = self.cast_expr(left, common, CastContext::Implicit)?;
-      let context = if arr_ty == SqlType::Unknown || arr_ty == SqlType::Text {
+      let context = if arr_ty == SqlType::Text {
         CastContext::Explicit
       } else {
         CastContext::Assignment
@@ -342,6 +361,205 @@ impl<C: CatalogView> Binder<'_, C> {
     Ok(node)
   }
 
+  /// Binds `(a, b, ...) = ANY (SELECT ...)` as a whole-tuple membership test.
+  ///
+  /// The executor compares each left tuple against every subquery row, so the
+  /// left elements and the subquery columns must line up one for one.
+  pub(super) fn bind_row_quantified(
+    &mut self,
+    arena: &AstArena<'_>,
+    expr: ExprAstId,
+    array: ExprAstId,
+  ) -> Result<ExprId> {
+    let elem_li = Self::row_elem_li(arena, expr).ok_or(Error::Unsupported("row constructor"))?;
+    if elem_li.is_empty() {
+      return Err(Error::Unsupported("empty row constructor"));
+    }
+    let Expr::Subquery { query, .. } = arena.expr(array) else {
+      return Err(Error::Unsupported("row quantified array"));
+    };
+    let out = self.bind_query_stmt(arena, *query)?;
+    if out.col_li.len() != elem_li.len() {
+      return Err(Error::ColumnCount {
+        expected: elem_li.len(),
+        found: out.col_li.len(),
+      });
+    }
+    let mut bound_li = Vec::with_capacity(elem_li.len());
+    for (elem, col) in elem_li.iter().zip(out.col_li.iter()) {
+      let left = self.bind_expr(arena, *elem)?;
+      let left = self.cast_expr(left, col.sql_type, CastContext::Implicit)?;
+      bound_li.push(left);
+    }
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(bound_li);
+    let left_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let slot = self.make_slot(Slot::Subquery(SubqueryRef {
+      plan: out.plan,
+      kind: SubqueryKind::RowIn,
+      left_li,
+      elem_ty: SqlType::Unknown,
+    }))?;
+    self.make_expr(
+      ExprNode::Param(slot),
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )
+  }
+
+  /// Recognises `SELECT a, b FROM UNNEST(x) a, UNNEST(y) b` as a cross product.
+  fn cross_product_unnest(
+    arena: &AstArena<'_>,
+    array: ExprAstId,
+  ) -> Option<(ExprAstId, ExprAstId)> {
+    let Expr::Subquery { query, .. } = arena.expr(array) else {
+      return None;
+    };
+    let Stmt::Select(SelectStmt {
+      with,
+      body,
+      order_li,
+      limit,
+      offset,
+      fetch,
+      locking_li,
+      ..
+    }) = arena.stmt(*query)
+    else {
+      return None;
+    };
+    if with.is_some()
+      || !arena.list_slice(*order_li).is_empty()
+      || limit.is_some()
+      || offset.is_some()
+      || fetch.is_some()
+      || !arena.list_slice(*locking_li).is_empty()
+    {
+      return None;
+    }
+    let Node::SetExpr(SetExpr::Select(core)) = arena.node(*body) else {
+      return None;
+    };
+    if !matches!(core.distinct, Distinct::All)
+      || core.into.is_some()
+      || core.where_clause.is_some()
+      || !arena.list_slice(core.group_li).is_empty()
+      || core.group_distinct
+      || core.having.is_some()
+      || !arena.list_slice(core.window_li).is_empty()
+      || core.qualify.is_some()
+    {
+      return None;
+    }
+    let from_li = arena.list_slice(core.from_li);
+    let target_li = arena.list_slice(core.target_li);
+    if from_li.len() != 2 || target_li.len() != 2 {
+      return None;
+    }
+    let mut arg_li = [ExprAstId(0); 2];
+    for (index, from_id) in from_li.iter().enumerate() {
+      let Node::From(item) = arena.node(*from_id) else {
+        return None;
+      };
+      let FromKind::Function(func_expr) = &item.kind else {
+        return None;
+      };
+      let Expr::Func {
+        name,
+        arg_li: call_arg_li,
+        distinct,
+        filter,
+        over,
+        ..
+      } = arena.expr(*func_expr)
+      else {
+        return None;
+      };
+      let name_li = name_text(arena, *name);
+      if !name_li
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case("unnest"))
+        || *distinct
+        || filter.is_some()
+        || over.is_some()
+      {
+        return None;
+      }
+      let call_arg_li = arena.list_slice(*call_arg_li);
+      let [arg_id] = call_arg_li else {
+        return None;
+      };
+      if !matches!(arena.node(*arg_id), Node::Expr(_)) {
+        return None;
+      }
+      arg_li[index] = ExprAstId(arg_id.0);
+      let alias = item.alias.as_ref()?;
+      let col_li = name_text(arena, alias.column_li);
+      let col_name = col_li
+        .first()
+        .copied()
+        .unwrap_or_else(|| alias.name.as_str());
+      let Node::Target(target) = arena.node(target_li[index]) else {
+        return None;
+      };
+      let Expr::ColumnRef { field_li, .. } = arena.expr(target.expr) else {
+        return None;
+      };
+      if name_text(arena, *field_li)
+        .last()
+        .is_none_or(|name| !name.eq_ignore_ascii_case(col_name))
+      {
+        return None;
+      }
+    }
+    Some((arg_li[0], arg_li[1]))
+  }
+
+  /// Builds one `left = ANY(array)` comparison.
+  fn bind_any_eq_expr(&mut self, left: ExprId, array: ExprId) -> Result<ExprId> {
+    let left_ty = self.ty_of(left).sql_type;
+    let arr_ty = self.ty_of(array).sql_type;
+    let elem_ty = arr_ty.array_element().unwrap_or(SqlType::Unknown);
+    let common = if left_ty != SqlType::Unknown && elem_ty != SqlType::Unknown {
+      common_type(left_ty, elem_ty)?
+    } else if left_ty != SqlType::Unknown {
+      left_ty
+    } else if elem_ty != SqlType::Unknown {
+      elem_ty
+    } else {
+      SqlType::Text
+    };
+    let left = self.cast_expr(left, common, CastContext::Implicit)?;
+    let context = if arr_ty == SqlType::Text {
+      CastContext::Explicit
+    } else {
+      CastContext::Assignment
+    };
+    let array = self.cast_expr(array, common.array_of(), context)?;
+    let code = self.make_expr(
+      ExprNode::Int4(0),
+      ExprTy {
+        sql_type: SqlType::Int4,
+        nullable: false,
+      },
+    )?;
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend([left, array, code]);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ArrayAnyOp,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )
+  }
+
   pub(super) fn bind_scalar_subquery(
     &mut self,
     arena: &AstArena<'_>,
@@ -361,7 +579,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let slot = self.make_slot(Slot::Subquery(SubqueryRef {
       plan: out.plan,
       kind: SubqueryKind::Scalar,
-      left: None,
+      left_li: 0..0,
       elem_ty: SqlType::Unknown,
     }))?;
     self.make_expr(

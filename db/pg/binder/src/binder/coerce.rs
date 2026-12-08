@@ -178,6 +178,11 @@ impl<C: CatalogView> Binder<'_, C> {
       } else {
         left_ty.sql_type
       };
+      if result != SqlType::Unknown {
+        let left = self.cast_expr(left, result, context)?;
+        let right = self.cast_expr(right, result, context)?;
+        return Ok((left, right, result));
+      }
       return Ok((left, right, result));
     }
     if left_ty.sql_type == SqlType::Unknown {

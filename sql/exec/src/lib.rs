@@ -44,7 +44,7 @@ pub use builtin::eval_builtin;
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
   CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuilder, compile, compile_dag_plan,
-  compile_rc,
+  compile_rc, expr_subquery_li,
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
@@ -62,8 +62,8 @@ pub use dml::{
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{
-  EvalEnv, EvalScratch, NoSysViewProvider, PluginGucSyncFn, SlotValue, SpiExecFn, SysEvalHost,
-  SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
+  EvalEnv, EvalScratch, NoSysViewProvider, OuterRowCell, PluginGucSyncFn, SlotValue, SpiExecFn,
+  SysEvalHost, SysViewHostSpi, eval_bool, eval_bool_env, eval_expr, eval_expr_async, eval_expr_env,
   eval_expr_offset, eval_expr_offset_env, eval_expr_with, eval_expr_with_col_li,
   eval_expr_with_col_li_env, eval_expr_with_env, eval_expr_with_offset, eval_expr_with_offset_env,
   eval_plugin_srf, eval_row_async, predicate_holds, predicate_holds_env,

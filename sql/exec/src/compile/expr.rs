@@ -109,10 +109,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   /// projection executor can expand it into multiple rows.
   fn project_expr(&self, expr: ExprId) -> ScalarExpr {
     let plan_ref = PlanIr::as_ref(&self.plan);
-    if let Some(ExprNode::FuncCall {
-      id: FuncId::Unnest,
-      arg_li,
-    }) = plan_ref.expr.node(expr)
+    if let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(expr)
+      && matches!(
+        id,
+        FuncId::Unnest | FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText
+      )
       && arg_li.end == arg_li.start.saturating_add(1)
       && let Some(&arg) = self.plan.expr_arg_li.get(arg_li.start as usize)
     {
@@ -207,10 +208,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       .into_iter()
       .filter(|reference| {
         plan_uses_outer(&plan_ref, reference.plan)
-          || (matches!(reference.kind, SubqueryKind::In)
-            && reference
-              .left
-              .is_some_and(|left| expr_uses_outer_or_col(&plan_ref, left)))
+          || (matches!(reference.kind, SubqueryKind::In | SubqueryKind::RowIn)
+            && plan_ref
+              .expr
+              .arg_slice(reference.left_li.clone())
+              .is_some_and(|left_li| {
+                left_li
+                  .iter()
+                  .any(|&left| expr_uses_outer_or_col(&plan_ref, left))
+              }))
       })
       .collect()
   }
@@ -260,9 +266,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
           CorrelatedExecMode::PerRow(factory)
         }
       };
+      let left_li: Vec<ScalarExpr> = self
+        .plan
+        .expr_arg_li
+        .get(reference.left_li.start as usize..reference.left_li.end as usize)
+        .map(|slice| slice.iter().map(|&expr| self.expr(expr)).collect())
+        .unwrap_or_default();
       plan_li.push(CorrelatedSubqueryPlan {
         kind: reference.kind,
-        left: reference.left.map(|expr| self.expr(expr)),
+        left_li,
         elem_ty: reference.elem_ty,
         mode,
         index: reference.plan.index(),
@@ -522,13 +534,28 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
   }
 
   fn int_const(&self, expr: anydb_expr::ExprId) -> Result<i64> {
+    self
+      .int_const_opt(expr)?
+      .ok_or(Error::Invalid("constant is not an integer"))
+  }
+
+  /// Evaluates one integer constant, treating SQL `NULL` as absent.
+  ///
+  /// `LIMIT NULL` means "no limit" and `OFFSET NULL` means zero, so callers
+  /// distinguish a NULL constant from a non-constant expression.
+  fn int_const_opt(&self, expr: ExprId) -> Result<Option<i64>> {
     let plan_ref = PlanIr::as_ref(&self.plan);
     let slot = SlotValue {
       param_li: self.param_li.clone(),
       ..SlotValue::default()
     };
     let value = eval_expr_env(&plan_ref, expr, &[], &slot, self.env())?;
-    datum_to_i64(&value).ok_or(Error::Invalid("constant is not an integer"))
+    if value.is_null() {
+      return Ok(None);
+    }
+    datum_to_i64(&value)
+      .map(Some)
+      .ok_or(Error::Invalid("constant is not an integer"))
   }
 }
 

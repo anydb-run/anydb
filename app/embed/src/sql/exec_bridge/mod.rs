@@ -7,6 +7,9 @@
 use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, mem::size_of, ops::Range, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
+/// Enclosing-row stack forwarded to a leaf builder.
+pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
+
 use anydb_base::{
   ColId, DatabaseId, Datum, Error, IndexId, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
@@ -18,9 +21,9 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AnalyzeExec, CompiledDag, Compiler, CteStateMap, DagCompileCtx, DataChunk, DataRow,
   Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder,
-  NoSysViewProvider, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr, ScanExec,
-  SlotValue, SpiExecFn, SysEvalHost, SysScanExec, TableRangeLi, TableScanExec, TiKvDagExec,
-  ValuesExec, compile_dag_plan, dialect_policy, eval_expr_env, eval_plugin_srf,
+  NoSysViewProvider, OuterRowCell, PhysExec, PluginGucSyncFn, PointGetExec, Predicate, ScalarExpr,
+  ScanExec, SlotValue, SpiExecFn, SysEvalHost, SysScanExec, TableRangeLi, TableScanExec,
+  TiKvDagExec, ValuesExec, compile_dag_plan, dialect_policy, eval_expr_env, eval_plugin_srf,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::{GinStore, TiKvGinStore};
@@ -94,8 +97,8 @@ mod srf;
 pub(crate) use self::{
   analyze::{AnalyzeTarget, execute_analyze},
   ctx::{
-    BridgeCtx, PgHost, execute_query_plan, execute_query_plan_rc, flush_exec_host,
-    prepare_exec_host,
+    BridgeCtx, PgHost, execute_query_plan, execute_query_plan_outer, execute_query_plan_rc,
+    flush_exec_host, prepare_exec_host,
   },
   diag::{exec_diag, internal, is_schema_fence_err, store_diag},
   explain::execute_explain,

@@ -28,33 +28,28 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
   let table = bridge.table_meta(insert.table_id)?;
   let handle = handle_col(&table);
   let store = TableStore::new(table.clone(), handle).map_err(store_diag)?;
+  let returning_slot = slot_with_range_subqueries(
+    bridge,
+    plan,
+    plan_ref,
+    slot,
+    insert.returning_li.clone(),
+    param_li,
+  )
+  .await?;
   let target_col_li = col_ref_li(plan_ref, insert.col_li.clone())?;
   let source_row_li = if let Some(source) = insert.source_plan {
     pinned(|| execute_query_plan(bridge, plan, param_li.to_vec(), Some(source), None)).await?
   } else {
-    let expr_li = expr_ref_li(plan_ref, insert.source_li.clone())?;
-    let width = insert.row_len.max(1) as usize;
-    let mut row_li = Vec::with_capacity(expr_li.len() / width);
-    let mut scratch = EvalScratch::new(plan_ref);
-    let env = EvalEnv {
-      host: sys_host,
-      policy: dialect_policy::<PgDialect>(),
-      now_micro: Some(bridge.stmt_now_micro),
-      effect: sys_host.and_then(|host| host.effect()),
-    };
-    for chunk in expr_li.chunks(width) {
-      let mut row = Vec::with_capacity(chunk.len());
-      for expr in chunk {
-        let value = eval_expr_with_refill(bridge.engine, bridge.budget, || {
-          eval_expr_with_env(plan_ref, *expr, &[], slot, &mut scratch, env)
-        })
-        .await
-        .map_err(exec_diag)?;
-        row.push(value);
-      }
-      row_li.push(row);
-    }
-    row_li
+    value_row_li(
+      bridge,
+      plan,
+      plan_ref,
+      slot,
+      (insert.source_li.clone(), insert.row_len),
+      sys_host,
+    )
+    .await?
   };
 
   let mut txn = bridge.txn.lock().await;
@@ -370,7 +365,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           if !insert.returning_li.is_empty() {
             out.push(returning_row(ReturningReq {
               plan_ref,
-              slot,
+              slot: &returning_slot,
               sys_host,
               now_micro: bridge.stmt_now_micro,
               range: insert.returning_li.clone(),
@@ -585,7 +580,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
           if !insert.returning_li.is_empty() {
             out.push(returning_row(ReturningReq {
               plan_ref,
-              slot,
+              slot: &returning_slot,
               sys_host,
               now_micro: bridge.stmt_now_micro,
               range: insert.returning_li.clone(),
@@ -721,7 +716,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
     if !insert.returning_li.is_empty() {
       out.push(returning_row(ReturningReq {
         plan_ref,
-        slot,
+        slot: &returning_slot,
         sys_host,
         now_micro: bridge.stmt_now_micro,
         range: insert.returning_li.clone(),

@@ -1,10 +1,11 @@
 //! JSONB built-ins with a zero-parse [`JsonbRef`] fast path and `sonic-rs` text fallback.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, str::from_utf8};
 
 use anydb_base::{
-  Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
-  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls, write_datum_json,
+  Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, SqlArrayBuilder, SqlType, jsonb_build_array,
+  jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
+  write_datum_json,
 };
 use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
@@ -55,6 +56,18 @@ pub(crate) fn call<'a>(
   }
   if matches!(id, FuncId::JsonbExistsAny | FuncId::JsonbExistsAll) {
     return exists_any_all(id, arg_li);
+  }
+  if id == FuncId::ArrayToJson {
+    let mut out = String::new();
+    write_datum_json(arg(arg_li, 0, id)?, &mut out)
+      .map_err(|_| Error::Json("array_to_json could not render the array"))?;
+    return Ok(Datum::Text(ctx.alloc_text_owned(out)));
+  }
+  if matches!(
+    id,
+    FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText
+  ) {
+    return array_elements(id, arg(arg_li, 0, id)?, ctx);
   }
   let lhs = arg(arg_li, 0, id)?;
   if let Datum::Jsonb(raw) = lhs
@@ -293,6 +306,53 @@ fn parse(datum: Datum<'_>) -> Result<Value> {
   }
   let raw = as_text(datum)?;
   sonic_rs::from_str::<Value>(raw).map_err(|_| Error::Json("malformed document"))
+}
+
+/// Expands a `jsonb` array into a SQL array of elements.
+///
+/// The projection executor expands the returned array into one row per element.
+fn array_elements<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let Datum::Jsonb(raw) = value else {
+    return Ok(Datum::Null);
+  };
+  let reader = JsonbRef::from_bytes(raw).ok_or(Error::Json("malformed jsonb document"))?;
+  let count = reader
+    .array_len()
+    .ok_or(Error::Json("jsonb_array_elements expects a jsonb array"))?;
+  let text = id == FuncId::JsonbArrayElementsText;
+  let elem_ty = if text { SqlType::Text } else { SqlType::Jsonb };
+  let mut builder = SqlArrayBuilder::with_capacity(elem_ty, count, true, 0)
+    .map_err(|_| Error::InvalidArgument("cannot build jsonb element array"))?;
+  for index in 0..count {
+    let element = reader
+      .get_index_usize(index)
+      .ok_or(Error::Json("corrupt jsonb array"))?;
+    let mut bytes = Vec::new();
+    if text {
+      if !element.write_text(&mut bytes) {
+        builder
+          .push_null()
+          .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
+        continue;
+      }
+      let text = from_utf8(&bytes).map_err(|_| Error::Json("jsonb text is not utf-8"))?;
+      builder
+        .push_datum(Datum::Text(text))
+        .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
+    } else {
+      element.write_root_bin(&mut bytes);
+      builder
+        .push_datum(Datum::Jsonb(&bytes))
+        .map_err(|_| Error::InvalidArgument("cannot append jsonb element"))?;
+    }
+  }
+  let built = builder
+    .finish()
+    .map_err(|_| Error::InvalidArgument("cannot finish jsonb element array"))?;
+  let stored = ctx
+    .alloc_array(built.as_bytes())
+    .ok_or(Error::InvalidArgument("corrupt jsonb element array"))?;
+  Ok(Datum::Array(stored))
 }
 
 /// Encodes one JSON operand into an owned indexed document.

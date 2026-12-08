@@ -1,7 +1,8 @@
 //! Plan identities, slots and value metadata shared by every plan node.
 
+use core::ops::Range;
+
 use anydb_base::{ScopeId, SqlType, TableId};
-use anydb_expr::ExprId;
 use hipstr::LocalHipStr;
 
 /// Index of one plan node.
@@ -64,19 +65,21 @@ pub enum SubqueryKind {
   Exists,
   /// `expr [NOT] IN (...)`.
   In,
+  /// `(a, b, ...) = ANY (SELECT ...)` comparing whole tuples.
+  RowIn,
   /// `ARRAY(SELECT ...)` collecting the first output column.
   Array,
 }
 
 /// Reference to a subquery plan used as an expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubqueryRef {
   /// Plan node producing the subquery rows.
   pub plan: PlanId,
   /// Evaluation kind.
   pub kind: SubqueryKind,
-  /// Left operand of an `IN` test.
-  pub left: Option<ExprId>,
+  /// Left operands of an `IN` test, one per compared column.
+  pub left_li: Range<u32>,
   /// Element type collected by [`SubqueryKind::Array`]; [`SqlType::Unknown`]
   /// for every other kind.
   pub elem_ty: SqlType,

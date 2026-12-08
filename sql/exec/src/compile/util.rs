@@ -92,6 +92,13 @@ fn walk_expr_slot(
   false
 }
 
+/// Collects every subquery reference reachable from `expr`.
+pub fn expr_subquery_li(plan: &PlanRef<'_>, expr_id: ExprId) -> Vec<SubqueryRef> {
+  let mut out = Vec::new();
+  collect_expr_subquery_li(plan, expr_id, &mut out);
+  out
+}
+
 fn collect_expr_subquery_li(plan: &PlanRef<'_>, expr_id: ExprId, out: &mut Vec<SubqueryRef>) {
   let mut left_extra = Vec::new();
   walk_expr_slot(
@@ -102,9 +109,9 @@ fn collect_expr_subquery_li(plan: &PlanRef<'_>, expr_id: ExprId, out: &mut Vec<S
       if let Slot::Subquery(reference) = entry
         && !out.iter().any(|existing| existing.plan == reference.plan)
       {
-        out.push(*reference);
-        if let Some(left) = reference.left {
-          left_extra.push(left);
+        out.push(reference.clone());
+        if let Some(left_li) = plan.expr.arg_slice(reference.left_li.clone()) {
+          left_extra.extend_from_slice(left_li);
         }
       }
       false
