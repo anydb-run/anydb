@@ -17,8 +17,9 @@ use rewrite::rewrite_pruned;
 ///
 /// Returns `true` when at least one base-table scan narrowed its column list.
 ///
-/// The rewrite runs on a clone and is committed only on success, so a failed
-/// remap can never leave `plan` partially rewritten.
+/// The rewrite stages its node replacements and rolls back pool appends, so the
+/// plan is mutated in place without a defensive clone and a failed remap still
+/// leaves the caller with the original plan.
 pub fn prune_columns(plan: &mut PlanIr) -> bool {
   if plan.stmt_kind != StmtKind::Select || plan.node_li.is_empty() {
     return false;
@@ -27,11 +28,17 @@ pub fn prune_columns(plan: &mut PlanIr) -> bool {
   if root.index() >= plan.node_li.len() {
     return false;
   }
-  if plan
-    .slot_li
-    .iter()
-    .any(|slot| matches!(slot, Slot::OuterRef(_) | Slot::Subquery(_)))
-  {
+  // Pruning shifts scan slots, so every expression that addresses this row by
+  // slot number must be revisitable. A correlated reference is not, and an
+  // `IN`/`ANY` subquery keeps its left operands in `SubqueryRef::left_li`
+  // rather than in the expression tree. Scalar, `EXISTS` and `ARRAY`
+  // subqueries carry no operand in this row and are opaque values, so they do
+  // not block pruning.
+  if plan.slot_li.iter().any(|slot| match slot {
+    Slot::OuterRef(_) => true,
+    Slot::Subquery(reference) => !reference.left_li.is_empty(),
+    _ => false,
+  }) {
     return false;
   }
 
@@ -51,11 +58,9 @@ pub fn prune_columns(plan: &mut PlanIr) -> bool {
     return false;
   }
 
-  let mut candidate = plan.clone();
-  if !rewrite_pruned(&mut candidate, root, &postorder, &orig_width, &req) {
+  if !rewrite_pruned(plan, root, &postorder, &orig_width, &req) {
     return false;
   }
-  *plan = candidate;
   true
 }
 

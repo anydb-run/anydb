@@ -354,6 +354,8 @@ pub const OFFLINE_DB_NAME: &str = "anydb";
 
 mod signature;
 mod snapshot;
+mod stat;
 
 pub use signature::schema_signature;
 pub use snapshot::{CatalogSnapshotView, SchemaSnapshot, SchemaSnapshotContent};
+pub use stat::{NoStatsCatalog, StatsCatalog, StatsCatalogSpi};

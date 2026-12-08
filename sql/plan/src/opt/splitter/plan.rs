@@ -224,6 +224,22 @@ pub struct PushdownPlan {
   pub scan_table_id: Option<TableId>,
 }
 
+/// One scan leaf of a join, split independently from its siblings.
+///
+/// A join keeps its `Join` operator local, but each input subtree may still
+/// choose its own index, key range and partitioned-table scope. Keeping one
+/// pipeline per leaf lets the executor fetch every side as its own DAG instead
+/// of forcing one scan shape onto the whole join.
+#[derive(Debug, Clone)]
+pub struct LeafPushdown {
+  /// Plan node id of the leaf's chosen scan, if any.
+  pub scan_plan_id: Option<PlanId>,
+  /// Logical table read by this leaf.
+  pub table_id: Option<TableId>,
+  /// Pipeline rooted at the leaf.
+  pub plan: PushdownPlan,
+}
+
 impl PushdownPlan {
   /// Whether any operator reaches TiKV.
   pub fn has_tikv(&self) -> bool {

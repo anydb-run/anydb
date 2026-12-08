@@ -45,15 +45,21 @@ impl SqlDialect for OracleDialect {
 
   #[inline]
   fn tikv_pushdown_safe(feature: PushdownFeature) -> bool {
-    // TiKV Coprocessor treats '' as non-NULL and propagates NULL on concat; keep those
-    // expressions on the host until explicit Oracle rewriting lowers them.
     match feature {
+      // Oracle sorts `NaN` above every finite value, exactly like the ordering
+      // the TiKV coprocessor reproduces for PostgreSQL.
+      PushdownFeature::FloatOrderNaN => true,
+      // TiKV treats '' as non-NULL, propagates NULL on concat and returns
+      // NULL on division by zero, while Oracle folds '' into NULL, keeps the
+      // non-NULL concat operand and raises ORA-01476. Integer `/` must produce
+      // an exact NUMBER, case-insensitive `LIKE` is not the binary comparison
+      // TiKV performs, a `NUMBER` literal beyond `i128` reaches TiKV as an
+      // unsigned value, and non-binary collations have no TiKV analogue.
       PushdownFeature::DivExpr
       | PushdownFeature::ConcatExpr
       | PushdownFeature::EmptyStringNull
       | PushdownFeature::CaseInsensitiveLike
       | PushdownFeature::UnsignedInt
-      | PushdownFeature::FloatOrderNaN
       | PushdownFeature::NonBinaryCollation
       | PushdownFeature::IntDiv => false,
     }

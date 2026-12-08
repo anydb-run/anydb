@@ -14,25 +14,29 @@ mod error;
 pub mod ir;
 mod ir_binder;
 pub mod opt;
+pub mod plan_cache;
+pub mod rls;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub use catalog::{
-  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoSysCatalog, OFFLINE_DB_ID,
-  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
-  SchemaSnapshotContent, SequenceMeta, SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta,
-  resolve_role_member,
+  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, NoSysCatalog,
+  OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta,
+  SchemaSnapshot, SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi,
+  SysCatalogProvider, TableSnapshot, ViewColumn, ViewMeta, resolve_role_member,
 };
 pub use context::{BindContext, RoleContext};
 pub use error::{Error, Result};
 pub use ir::{
   AggFunc, AggItem, AggregateNode, Assignment, BoundValue, ConflictAction, CopyNode, DdlKind,
-  DdlNode, DeferredAutoIdCol, DeleteNode, ExplainNode, ExprTy, FkScan, FrameBoundKind,
-  HierarchyPath, HierarchyPlan, IndexScanNode, InsertNode, JoinNode, LockSpec, MergeActionPlan,
-  MergeNode, MergeWhenPlan, Name, OnConflictPlan, OuterRef, OutputCol, ParamInfo, PlanId, PlanIr,
-  PlanNode, PlanRef, ProjectItem, ReturningOldNew, ScanNode, ScanRoute, SequenceCall,
-  SequenceCallKind, SequencePlan, Slot, SortKey, SourceRef, StmtKind, SubqueryKind, SubqueryRef,
-  SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode, ValuesNode, ViewScanNode,
-  WindowFrame, WindowFunc, WindowItem, WindowNode,
+  DdlNode, DeferredAutoIdCol, DeleteNode, DmlSequencePlan, ExplainNode, ExprTy, FkScan,
+  FrameBoundKind, HierarchyPath, HierarchyPlan, IndexScanNode, InsertNode, JoinNode, LockSpec,
+  MergeActionPlan, MergeNode, MergeWhenPlan, Name, OnConflictPlan, OuterRef, OutputCol, ParamInfo,
+  PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ReturningOldNew, ScanNode, ScanRoute,
+  SequenceCall, SequenceCallKind, SequencePlan, Slot, SortKey, SourceRef, StmtKind, SubqueryKind,
+  SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode, UpdateNode, ValuesNode,
+  ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
 };
 pub use ir_binder::IrBinder;
+pub use plan_cache::{PlanCache, PlanKey, PlanScope, SharedPlanCache, shared_plan_cache};
+pub use rls::{PolicySelection, policy_applies, select_policy};

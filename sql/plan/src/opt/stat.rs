@@ -109,6 +109,11 @@ impl Histogram {
     if low > high {
       return 0.0;
     }
+    // A point range has no overlapping width at an internal bucket boundary,
+    // so measure it as an equality instead of summing two zero-width overlaps.
+    if low == high {
+      return self.selectivity_eq(low);
+    }
     let mut hit = 0.0_f64;
     for (index, (bucket_high, count)) in self.bound_li.iter().zip(self.count_li.iter()).enumerate()
     {

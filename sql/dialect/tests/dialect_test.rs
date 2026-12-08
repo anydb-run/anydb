@@ -145,6 +145,24 @@ fn null_namespace_ddl_and_pushdown_policy() {
   assert!(!OracleDialect::tikv_pushdown_safe(
     PushdownFeature::EmptyStringNull
   ));
+  // `NaN` orders above finite values in both dialects, so TiKV may evaluate
+  // that ordering for Oracle.
+  assert!(OracleDialect::tikv_pushdown_safe(
+    PushdownFeature::FloatOrderNaN
+  ));
+  for feature in [
+    PushdownFeature::DivExpr,
+    PushdownFeature::ConcatExpr,
+    PushdownFeature::CaseInsensitiveLike,
+    PushdownFeature::UnsignedInt,
+    PushdownFeature::NonBinaryCollation,
+    PushdownFeature::IntDiv,
+  ] {
+    assert!(
+      !OracleDialect::tikv_pushdown_safe(feature),
+      "Oracle cannot push {feature:?} into TiKV"
+    );
+  }
   assert!(PgDialect::tikv_pushdown_safe(
     PushdownFeature::EmptyStringNull
   ));
