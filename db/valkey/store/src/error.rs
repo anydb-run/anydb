@@ -1,7 +1,7 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::Error as BaseError;
-use anydb_fory::Error as ForyError;
+use anydb_frame::Error as FrameError;
 use anydb_kv::KvError;
 use thiserror::Error;
 
@@ -13,7 +13,7 @@ pub enum Error {
   Base(#[from] BaseError),
   /// The binary frame codec rejected a metadata payload.
   #[error(transparent)]
-  Fory(#[from] ForyError),
+  Frame(#[from] FrameError),
   /// The TiKV keyspace codec rejected a physical key.
   #[error(transparent)]
   Kv(#[from] KvError),

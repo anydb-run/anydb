@@ -27,7 +27,7 @@ pub struct QueueCfg {
   pub autoid: AutoIdCfg,
   /// Listener tunables shared with the protocol server.
   pub net: CoreCfg,
-  /// Rows packed into one Fory chunk.
+  /// Rows packed into one frame chunk.
   pub chunk_item_max: usize,
   /// Largest inline list payload kept in the metadata row.
   pub inline_max_bytes: usize,

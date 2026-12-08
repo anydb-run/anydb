@@ -1,6 +1,6 @@
 //! Asynchronous per-core spill manager.
 //!
-//! A sealed run is a `anydb_fory` frame (CRC32 plus adaptive LZ4) holding
+//! A sealed run is a `anydb_frame` frame (CRC32 plus adaptive LZ4) holding
 //! column values, optionally followed by an independently CRC32-protected
 //! static filter. The filter is only consulted after its checksum matches,
 //! because the borrowed `xor_filter` views validate layout, not fingerprints.
@@ -20,7 +20,7 @@ use core::{
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
-use anydb_fory::Frame;
+use anydb_frame::Frame;
 use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};
 use hio::fs::{open, read, remove_file, write_owned};

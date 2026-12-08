@@ -1,7 +1,12 @@
 //! Compression frame with CRC32 and adaptive LZ4 selection.
 
+use core::mem::size_of;
+
 use crc32fast::hash as crc32;
 use lz4_flex::block::{compress_into, decompress, get_maximum_output_size};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32,
+};
 
 use crate::error::{Error, Result};
 
@@ -18,6 +23,30 @@ const FRAME_HEADER_LEN: usize = 16;
 const FRAME_RAW_MAX: u32 = 64 << 20;
 /// Payloads shorter than this are stored raw without a frame.
 const COMPRESS_MIN: usize = 512;
+
+/// Fixed little-endian frame header.
+///
+/// The layout is `PFRA`, the version, the codec tag, two zero flags, the
+/// uncompressed length and the IEEE CRC-32 of the uncompressed body.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct FrameHeader {
+  /// Frame magic.
+  magic: [u8; 4],
+  /// Frame version.
+  version: u8,
+  /// Compression codec tag.
+  codec: u8,
+  /// Reserved flags; must be zero.
+  reserved: [u8; 2],
+  /// Uncompressed body length.
+  raw_len: U32,
+  /// IEEE CRC-32 of the uncompressed body.
+  crc: U32,
+}
+
+// The on-wire header length must match the struct without runtime checks.
+const _: () = assert!(size_of::<FrameHeader>() == FRAME_HEADER_LEN);
 
 /// Compression codec stored in the frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +132,7 @@ impl Frame {
     out.clear();
     if ambiguous {
       out.reserve(FRAME_HEADER_LEN + raw.len());
-      out.extend_from_slice(&Self::header(raw, raw_len, FrameCodec::None));
+      Self::push_header(out, raw, raw_len, FrameCodec::None);
       out.extend_from_slice(raw);
     } else {
       out.extend_from_slice(raw);
@@ -130,7 +159,7 @@ impl Frame {
       .map_err(|_| Error::Frame("lz4 compression failed"))?;
     out.clear();
     out.reserve(FRAME_HEADER_LEN + written);
-    out.extend_from_slice(&Self::header(raw, raw_len, FrameCodec::Lz4));
+    Self::push_header(out, raw, raw_len, FrameCodec::Lz4);
     out.extend_from_slice(&scratch[..written]);
     Ok(())
   }
@@ -143,14 +172,16 @@ impl Frame {
     Ok(raw_len)
   }
 
-  fn header(raw: &[u8], raw_len: u32, codec: FrameCodec) -> [u8; FRAME_HEADER_LEN] {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    header[..FRAME_MAGIC.len()].copy_from_slice(&FRAME_MAGIC);
-    header[4] = FRAME_VERSION;
-    header[5] = codec.tag();
-    header[8..12].copy_from_slice(&raw_len.to_le_bytes());
-    header[12..16].copy_from_slice(&crc32(raw).to_le_bytes());
-    header
+  fn push_header(out: &mut Vec<u8>, raw: &[u8], raw_len: u32, codec: FrameCodec) {
+    let header = FrameHeader {
+      magic: FRAME_MAGIC,
+      version: FRAME_VERSION,
+      codec: codec.tag(),
+      reserved: [0; 2],
+      raw_len: U32::new(raw_len),
+      crc: U32::new(crc32(raw)),
+    };
+    out.extend_from_slice(header.as_bytes());
   }
 
   /// Validates and unwraps a frame, or borrows an unframed payload.
@@ -163,24 +194,20 @@ impl Frame {
     if !Self::is_frame(raw) {
       return Ok(FrameBody::Borrowed(raw));
     }
-    let header: &[u8; FRAME_HEADER_LEN] = raw
-      .get(..FRAME_HEADER_LEN)
-      .and_then(|slice| slice.try_into().ok())
-      .ok_or(Error::Frame("frame header is truncated"))?;
-    if header[4] != FRAME_VERSION {
+    let (header, payload) =
+      FrameHeader::ref_from_prefix(raw).map_err(|_| Error::Frame("frame header is truncated"))?;
+    if header.version != FRAME_VERSION {
       return Err(Error::Frame("frame version is unsupported"));
     }
-    if header[6] != 0 || header[7] != 0 {
+    if header.reserved != [0, 0] {
       return Err(Error::Frame("frame reserved flags are set"));
     }
-    let codec = FrameCodec::from_tag(header[5])?;
-    let raw_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let codec = FrameCodec::from_tag(header.codec)?;
+    let raw_len = header.raw_len.get();
     if raw_len as usize > raw_max {
       return Err(Error::Frame("frame body exceeds the limit"));
     }
-    let expected_crc = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    // `is_frame` plus the header read guarantee at least the header length.
-    let payload = &raw[FRAME_HEADER_LEN..];
+    let expected_crc = header.crc.get();
     match codec {
       FrameCodec::None => {
         if payload.len() != raw_len as usize {

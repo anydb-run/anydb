@@ -1,4 +1,4 @@
-use anydb_fory::{Frame, FrameBody};
+use anydb_frame::{Frame, FrameBody};
 
 /// Frame magic, version, and fixed header length mirrored from the codec.
 const MAGIC: [u8; 4] = *b"PFRA";

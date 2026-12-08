@@ -8,7 +8,7 @@ members = [
   "core/fts",
   "core/tuple",
   "core/expr",
-  "codec/fory",
+  "core/frame",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -133,8 +133,8 @@ version = "0.1.0"
 path = "core/expr"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_fory]
-path = "codec/fory"
+[workspace.dependencies.anydb_frame]
+path = "core/frame"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]
@@ -422,6 +422,10 @@ version = "0.8.2"
 
 [workspace.dependencies.ihash]
 version = "0.2.5"
+
+[workspace.dependencies.zerocopy]
+version = "0.8.66"
+features = ["derive"]
 
 # Maximum speed, minimum size. std/core are rebuilt from source with these
 # settings (see `[unstable] build-std` in .cargo/config.toml), so LTO reaches

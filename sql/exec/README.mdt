@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   sides beyond `work_mem` switch to Grace hash partitioning, and a partition
   that does not shrink falls back to a block nested loop instead of recursive
   spilling.
-- `Sort` and spill runs use `anydb_fory` frames with CRC32; a filter whose
+- `Sort` and spill runs use `anydb_frame` frames with CRC32; a filter whose
   checksum fails is dropped and the run is scanned without filtering. Sorted
   runs keep the caller's `SortKeySpec` order, and descending keys disable the
   memcomparable digest.

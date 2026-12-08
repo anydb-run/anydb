@@ -2,7 +2,7 @@ use core::cell::Cell;
 
 use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
-use anydb_fory::Frame;
+use anydb_frame::Frame;
 use anydb_valkey_queue::{
   KeyWakeInbox, QueueWake, Waiter, WakeInbox, blocking_watch_kind, chunk_key, decode_chunk,
   decode_i64, encode_chunk, encode_i64, queue_seq_key, stream_watch_kind, watch_cfg,

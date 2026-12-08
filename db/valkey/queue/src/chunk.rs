@@ -1,12 +1,12 @@
-//! Fory-framed list chunks shared by list and stream containers.
+//! Frame-framed list chunks shared by list and stream containers.
 //!
 //! A chunk carries an element count followed by length-prefixed byte payloads.
-//! Keeping the body independent of `anydb_fory` struct metadata lets a chunk
+//! Keeping the body independent of `anydb_frame` struct metadata lets a chunk
 //! survive an unrelated wire-schema upgrade. A list chunk additionally carries
 //! the offset of its first element inside the fixed-width chunk window, so a
 //! head or tail chunk may stay partially filled without losing its position.
 
-use anydb_fory::{Frame, FrameBody};
+use anydb_frame::{Frame, FrameBody};
 
 use crate::error::{Error, Result};
 
@@ -22,7 +22,7 @@ pub(crate) struct ListChunk {
   pub item_li: Vec<Vec<u8>>,
 }
 
-/// Encodes a list chunk into an adaptive Fory frame.
+/// Encodes a list chunk into an adaptive frame.
 pub(crate) fn encode_list_chunk(chunk: &ListChunk) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(1 + LEN_BYTE_CNT + chunk.item_li.len() * LEN_BYTE_CNT);
   body.push(chunk.start_off);
@@ -44,7 +44,7 @@ pub(crate) fn decode_list_chunk(raw: &[u8]) -> Result<ListChunk> {
   })
 }
 
-/// Encodes a list chunk into an adaptive Fory frame.
+/// Encodes a list chunk into an adaptive frame.
 pub fn encode_chunk(item_li: &[Vec<u8>]) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(LEN_BYTE_CNT + item_li.len() * LEN_BYTE_CNT);
   encode_item_body(item_li, &mut body)?;

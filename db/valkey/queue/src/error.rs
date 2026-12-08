@@ -2,7 +2,7 @@ use core::result::Result as CoreResult;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::Error as BaseError;
-use anydb_fory::Error as ForyError;
+use anydb_frame::Error as FrameError;
 use anydb_kv::KvError;
 use anydb_valkey_store::Error as StoreError;
 use thiserror::Error;
@@ -15,7 +15,7 @@ pub enum Error {
   Base(#[from] BaseError),
   /// The chunk frame codec rejected a payload.
   #[error(transparent)]
-  Fory(#[from] ForyError),
+  Frame(#[from] FrameError),
   /// The Valkey store layout rejected a key.
   #[error(transparent)]
   Store(#[from] StoreError),

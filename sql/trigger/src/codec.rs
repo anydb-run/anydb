@@ -2,7 +2,7 @@
 //!
 //! A segment is a `u32` row count followed by `(u32 width, value*)` rows. Every
 //! value carries a one-byte tag, so a segment decodes without catalog access.
-//! [`anydb_fory::Frame`] adds the CRC32 trailer and adaptive LZ4 for larger
+//! [`anydb_frame::Frame`] adds the CRC32 trailer and adaptive LZ4 for larger
 //! segments; short segments stay verbatim.
 
 use core::{
@@ -11,7 +11,7 @@ use core::{
 };
 
 use anydb_base::{OwnedDatum, SqlArray, SqlDecimal, SqlInterval};
-use anydb_fory::Frame;
+use anydb_frame::Frame;
 use hipstr::{LocalHipByt, LocalHipStr};
 use jiff::Timestamp;
 use uuid::Uuid;

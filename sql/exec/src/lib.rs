@@ -9,7 +9,7 @@
 //!
 //! Static set filters come from `xor_filter`: they may reject a probe but never
 //! confirm a match, so joins still verify the exact hash bucket. Spilled runs
-//! are `anydb_fory` frames with CRC32 and an optional independently checksummed
+//! are `anydb_frame` frames with CRC32 and an optional independently checksummed
 //! filter that is dropped when the outer checksum does not match.
 
 pub(crate) mod aggregate;

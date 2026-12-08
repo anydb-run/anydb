@@ -7,7 +7,7 @@
 //! routing checks run again. Returning `NULL` from a `BEFORE` row trigger is
 //! reported as [`Action::Skip`] and drops the tuple.
 //!
-//! Transition tables stream through [`anydb_fory`] spill segments instead of
+//! Transition tables stream through [`anydb_frame`] spill segments instead of
 //! buffering an unbounded row set, and replication apply honors
 //! [`Enable::Replica`] / [`Enable::Always`] per [`ReplRole`]. Nested firing is
 //! bounded by [`StackGuard`] with SQLSTATE `54001`, and [`CommandScope`] keeps

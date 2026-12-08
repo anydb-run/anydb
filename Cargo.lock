@@ -328,7 +328,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_copr",
  "anydb_expr",
- "anydb_fory",
+ "anydb_frame",
  "anydb_index",
  "anydb_kv",
  "anydb_kv_proto",
@@ -389,12 +389,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_fory"
+name = "anydb_frame"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
  "lz4_flex",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1124,7 +1125,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_fory",
+ "anydb_frame",
  "anydb_sql_dialect",
  "hio",
  "hipstr",
@@ -1141,6 +1142,7 @@ dependencies = [
  "anydb_base",
  "smallvec",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1200,7 +1202,7 @@ dependencies = [
  "anydb_autoid",
  "anydb_base",
  "anydb_cdc",
- "anydb_fory",
+ "anydb_frame",
  "anydb_kv",
  "anydb_net",
  "anydb_store",
@@ -1278,7 +1280,7 @@ name = "anydb_valkey_store"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "anydb_fory",
+ "anydb_frame",
  "anydb_kv",
  "anydb_store",
  "anydb_usage",

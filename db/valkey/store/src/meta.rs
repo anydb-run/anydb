@@ -4,7 +4,7 @@
 //! A larger container points at its external rows through `ext_header`, which
 //! keeps future encoding extensions out of the hot fields.
 
-use anydb_fory::{Frame, FrameBody};
+use anydb_frame::{Frame, FrameBody};
 
 use crate::{
   Error, Result,
@@ -137,7 +137,7 @@ impl ValkeyMeta {
   }
 }
 
-/// Encodes metadata into an adaptive Fory frame.
+/// Encodes metadata into an adaptive frame.
 pub fn encode_meta(meta: &ValkeyMeta) -> Result<Vec<u8>> {
   let mut body = Vec::with_capacity(HEADER_LEN + meta.ext_header.len());
   body.push(meta.kind.tag());

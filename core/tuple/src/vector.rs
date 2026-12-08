@@ -5,7 +5,7 @@
 //! infinity are rejected on every constructor and decoder; the kernels follow
 //! TiKV's accumulation precision exactly so distances match the coprocessor.
 
-use core::slice;
+use zerocopy::IntoBytes;
 
 use crate::{
   error::{Error, Result},
@@ -70,11 +70,7 @@ impl<'a> VectorFloat32Ref<'a> {
   pub fn from_f32(value: &'a [f32]) -> Result<Self> {
     #[cfg(target_endian = "little")]
     {
-      // SAFETY: `f32` has alignment 4 and no padding, so a slice of `value.len()`
-      // elements is exactly `value.len() * 4` readable bytes.
-      let raw =
-        unsafe { slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * F32_LEN) };
-      Self::new(raw)
+      Self::new(value.as_bytes())
     }
     #[cfg(not(target_endian = "little"))]
     {

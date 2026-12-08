@@ -1,7 +1,7 @@
 //! Bounded transition-table capture with async disk spill.
 //!
 //! Rows stay in RAM until the buffer reaches `work_mem`. The buffer then seals
-//! its rows into one segment protected by [`anydb_fory::Frame`] and hands the
+//! its rows into one segment protected by [`anydb_frame::Frame`] and hands the
 //! bytes to the host's [`TransitionSpill`]. Reading replays sealed segments one
 //! segment at a time and yields one row per `next_row` call.
 

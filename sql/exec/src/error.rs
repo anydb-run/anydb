@@ -48,9 +48,9 @@ pub enum Error {
   #[error(transparent)]
   Expr(#[from] anydb_expr::Error),
 
-  /// A Fory frame failure.
+  /// A compression frame failure.
   #[error(transparent)]
-  Fory(#[from] anydb_fory::Error),
+  Frame(#[from] anydb_frame::Error),
 
   /// An asynchronous file-system failure.
   #[error(transparent)]
@@ -215,7 +215,7 @@ impl Error {
         anydb_base::SQLSTATE_DATA_EXCEPTION
       }
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
-      Self::Fory(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      Self::Frame(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Timeout(kind) => kind.sqlstate(),

@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_fory.workspace = true
+anydb_frame.workspace = true
 anydb_kv.workspace = true
 anydb_usage.workspace = true
 ihash.workspace = true
