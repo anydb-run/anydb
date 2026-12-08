@@ -4,7 +4,7 @@ use std::{error, time::Instant};
 
 use anydb_base::{RootScope, TimeoutBudget};
 use anydb_kv::{
-  GcBound, GcCoordinator, GcDestroyTask, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster,
+  ContextCfg, GcBound, GcCoordinator, GcDestroyTask, KvError, MIN_PHYSICAL_TABLE_ID, MockCluster,
   MockTiKvClient, TiKvTxn, TxnCfg, resolve_keyspace, unsafe_destroy_range,
 };
 use anydb_kv_proto::keyspacepb::KeyspaceState;
@@ -273,6 +273,114 @@ fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
   out.push(b'V');
   out.extend_from_slice(&version.to_be_bytes());
   out
+}
+
+fn valkey_db_key(tenant: u64, db: u64) -> Vec<u8> {
+  let mut out = vec![b'v'];
+  out.extend_from_slice(&tenant.to_be_bytes());
+  out.extend_from_slice(&db.to_be_bytes());
+  out
+}
+
+#[test]
+fn destroy_range_accepts_only_exact_valkey_database_intervals() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let start = valkey_db_key(1, 2);
+    let end = valkey_db_key(1, 3);
+    codec.validate_unsafe_destroy_range(
+      &codec.pack_key(&start),
+      &codec.pack_key(&end),
+      MIN_PHYSICAL_TABLE_ID,
+    )?;
+    // A range wider than one physical database must never reach the store.
+    let wide_end = valkey_db_key(1, 4);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&start),
+        &codec.pack_key(&wide_end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    // Crossing tenants is forbidden even when both bounds are 17 bytes.
+    let foreign_end = valkey_db_key(2, 3);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&start),
+        &codec.pack_key(&foreign_end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    // The reserved tenant can never be flushed.
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&valkey_db_key(0, 2)),
+        &codec.pack_key(&valkey_db_key(0, 3)),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn destroy_range_validates_both_sql_table_bounds() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let start = codec.pack_key(&row_key(1024, b""));
+    codec.validate_unsafe_destroy_range(
+      &start,
+      &codec.pack_key(&row_key(2048, b"")),
+      MIN_PHYSICAL_TABLE_ID,
+    )?;
+    // An end bound below the start would silently re-sweep earlier data.
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &start,
+        &codec.pack_key(&row_key(1000, b"")),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    // An end inside a system table is rejected just like a system start.
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &start,
+        &codec.pack_key(&row_key(5, b"")),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn uncontended_context_carries_no_resolved_lock_hints() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    // A fresh request starts with empty resolved/committed lock lists, so an
+    // uncontended read never pays for a core-wide cache scan.
+    let ctx = codec.build_context(ContextCfg {
+      now: Instant::now(),
+      ..ContextCfg::default()
+    })?;
+    assert!(ctx.resolved_lock_li.is_empty());
+    assert!(ctx.committed_lock_li.is_empty());
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
 }
 
 #[test]

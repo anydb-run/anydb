@@ -1,7 +1,7 @@
 //! Transactional writes: prewrite, commit, rollback, pessimistic locks and
 //! pipelined flushing.
 
-use std::{rc::Rc, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_grpc::sched::OLTP_GROUP;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
@@ -26,6 +26,7 @@ use crate::{
   },
   error::{KvError, KvResult},
   join::JoinGuard,
+  lock::ResolvedLockCache,
   region::RegionMeta,
   txn::{MutationEntry, ReadMode},
 };
@@ -204,6 +205,7 @@ impl TiKvClient {
   }
 
   pub(super) async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
@@ -238,13 +240,13 @@ impl TiKvClient {
               .regroup()
               .at(retry_key),
             req.budget,
-            req.now,
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              tikvpb::batch_req::Cmd::BatchRollback(attempt.clone())
+              tikvpb::batch_req::Cmd::BatchRollback(attempt)
             },
             pick_batch_rollback,
+            &lock_cache,
           )
           .await
         {
@@ -268,6 +270,7 @@ impl TiKvClient {
   }
 
   pub(super) async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
@@ -344,7 +347,6 @@ impl TiKvClient {
                 .regroup()
                 .at(key_li.first().map_or(&[][..], |key| key.as_slice())),
               req.budget,
-              req.now,
               |ctx| {
                 let mut attempt = call.clone();
                 let mut context = with_source(ctx, req.request_source.as_deref());
@@ -352,9 +354,10 @@ impl TiKvClient {
                   context.txn_protocol_version = TXN_PROTOCOL_VERSION;
                 }
                 attempt.context = Some(context);
-                tikvpb::batch_req::Cmd::PessimisticLock(attempt.clone())
+                tikvpb::batch_req::Cmd::PessimisticLock(attempt)
               },
               pick_pessimistic_lock,
+              &lock_cache,
             )
             .await
           {
@@ -409,7 +412,10 @@ impl TiKvClient {
                       .await,
                   );
                 }
-                if let Err(err) = self.resolve_locked(&lock, req.budget, Instant::now()).await {
+                if let Err(err) = self
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                  .await
+                {
                   return Err(
                     self
                       .abort_lock(err, &locked_li, req.start_ts, req.for_update_ts)
@@ -534,6 +540,7 @@ impl TiKvClient {
   }
 
   pub(super) async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
@@ -568,13 +575,13 @@ impl TiKvClient {
               .regroup()
               .at(retry_key),
             req.budget,
-            req.now,
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              tikvpb::batch_req::Cmd::PessimisticRollback(attempt.clone())
+              tikvpb::batch_req::Cmd::PessimisticRollback(attempt)
             },
             pick_pessimistic_rollback,
+            &lock_cache,
           )
           .await
         {
@@ -598,6 +605,7 @@ impl TiKvClient {
   }
 
   pub(super) async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let lite = !req.key_li.is_empty();
     let mut physical_li = req.key_li.clone();
     if !lite {
@@ -655,13 +663,13 @@ impl TiKvClient {
                   .map_or(req.primary.as_slice(), |key| key.as_slice()),
               ),
             req.budget,
-            req.now,
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              tikvpb::batch_req::Cmd::ResolveLock(attempt.clone())
+              tikvpb::batch_req::Cmd::ResolveLock(attempt)
             },
             pick_resolve_lock,
+            &lock_cache,
           )
           .await
         {
@@ -685,6 +693,7 @@ impl TiKvClient {
   }
 
   pub(super) async fn flush(&self, req: FlushReq) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let primary = self.keyspace.pack_key(&req.primary);
     let packed_li: Vec<(Vec<u8>, &MutationEntry)> = req
       .mutation_li
@@ -730,13 +739,13 @@ impl TiKvClient {
                 .regroup()
                 .at(retry_key),
               req.budget,
-              req.now,
               |ctx| {
                 let mut attempt = call.clone();
                 attempt.context = Some(ctx.clone());
-                tikvpb::batch_req::Cmd::Flush(attempt.clone())
+                tikvpb::batch_req::Cmd::Flush(attempt)
               },
               pick_flush,
+              &lock_cache,
             )
             .await
           {
@@ -756,7 +765,7 @@ impl TiKvClient {
               // reissue instead of failing the whole transaction.
               KvError::KeyLocked(lock) => {
                 self
-                  .resolve_locked(&lock, req.budget, Instant::now())
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                   .await?;
                 continue;
               }

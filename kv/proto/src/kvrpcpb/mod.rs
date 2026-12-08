@@ -33,10 +33,6 @@ use crate::metapb;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
 pub enum ApiVersion {
-  /// Legacy TiDB encoding.
-  V1 = 0,
-  /// Legacy raw KV encoding with an appended TTL.
-  V1Ttl = 1,
   /// Keyspace aware encoding.
   V2 = 2,
 }
@@ -59,8 +55,6 @@ pub enum CommandPri {
 pub enum IsolationLevel {
   /// Snapshot isolation.
   Si = 0,
-  /// Read committed.
-  Rc = 1,
   /// Read committed with a timestamp check.
   RcCheckTs = 2,
 }
@@ -342,7 +336,11 @@ pub struct Context {
   #[prost(bool, tag = "20")]
   pub is_retry_request: bool,
   /// Key and value encoding generation.
-  #[prost(enumeration = "ApiVersion", tag = "21")]
+  ///
+  /// Encoded as a raw `int32`: API v2 is the only encoding, and an enum whose
+  /// sole variant is non-zero would be treated as the prost default and
+  /// dropped from the wire.
+  #[prost(int32, tag = "21")]
   pub api_version: i32,
   /// Transactions whose locks may be read through.
   #[prost(uint64, repeated, tag = "22")]

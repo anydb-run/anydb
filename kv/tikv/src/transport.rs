@@ -7,6 +7,7 @@
 //! per-keyspace prefix isolation and independent billing counters.
 
 use std::{
+  borrow::Cow,
   cell::{Cell, RefCell},
   rc::Rc,
   time::Instant,
@@ -23,7 +24,6 @@ use prost::Message;
 use crate::{
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
-  lock::ResolvedLockCache,
   pd::{PdClient, TsoBatcher},
   real::TiKvClient,
   region::{LocalRegionCache, RegionMeta, SingleFlight},
@@ -95,7 +95,6 @@ struct TransportInner {
   flight: SingleFlight<Rc<RegionMeta>>,
   window_map: RefCell<WindowMap>,
   health_map: RefCell<HashMap<u64, u32>>,
-  resolved_cache: RefCell<ResolvedLockCache>,
   peer_cursor: Cell<usize>,
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
   store_flight: SingleFlight<Rc<StoreConn>>,
@@ -135,7 +134,6 @@ impl TiKvTransport {
         flight: SingleFlight::new(),
         window_map: RefCell::new(HashMap::new()),
         health_map: RefCell::new(HashMap::new()),
-        resolved_cache: RefCell::new(ResolvedLockCache::new()),
         peer_cursor: Cell::new(0),
         keyspace_map: RefCell::new(HashMap::new()),
         store_flight: SingleFlight::new(),
@@ -145,8 +143,8 @@ impl TiKvTransport {
 
   /// Connects directly to one TiKV store endpoint.
   pub async fn connect(addr: &str, cluster_id: u64, cfg: H2Cfg) -> KvResult<Self> {
-    let (host, port) = split_addr(addr)?;
-    let channel = GrpcChannel::connect(host, port, cfg).await?;
+    let auth = parse_addr(addr)?;
+    let channel = GrpcChannel::connect(auth.host(), auth.port(), cfg).await?;
     Ok(Self::from_channel(
       channel,
       cluster_id,
@@ -328,12 +326,6 @@ impl TiKvTransport {
     &self.inner.flight
   }
 
-  /// Shared cache of resolved lock outcomes.
-  #[inline]
-  pub(crate) fn resolved_cache(&self) -> &RefCell<ResolvedLockCache> {
-    &self.inner.resolved_cache
-  }
-
   /// Returns the adaptive window of one store.
   pub(crate) fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     if let Some(window) = self.inner.window_map.borrow().get(&store_id) {
@@ -434,7 +426,9 @@ impl TiKvTransport {
     match budget.effective_deadline() {
       Some(deadline) => timeout_at(deadline, self.store_conn(store_id))
         .await
-        .map_err(|_| KvError::Timeout(budget_timeout_kind(budget)))?,
+        .map_err(|_| {
+          KvError::Timeout(budget.expired_kind_or_default(Instant::now(), TimeoutKind::Statement))
+        })?,
       None => self.store_conn(store_id).await,
     }
   }
@@ -497,8 +491,8 @@ impl TiKvTransport {
         }
       }
       Some(addr) => {
-        let (host, port) = split_addr(&addr)?;
-        let channel = GrpcChannel::connect(host, port, self.inner.h2_cfg).await?;
+        let auth = parse_addr(&addr)?;
+        let channel = GrpcChannel::connect(auth.host(), auth.port(), self.inner.h2_cfg).await?;
         let mux = BatchCmdMux::open(&channel).ok().map(Rc::new);
         StoreConn {
           channel: Rc::new(channel),
@@ -579,9 +573,33 @@ impl TiKvTransport {
       conn
     };
     if let Some(mux) = conn.mux.as_ref().filter(|mux| mux.is_usable()) {
-      let batch = tikvpb::BatchReq {
-        cmd: Some(cmd.clone()),
-      };
+      if idempotent {
+        let batch = tikvpb::BatchReq {
+          cmd: Some(cmd.clone()),
+        };
+        match mux.submit(batch, budget, now).await {
+          Ok(resp) => {
+            self.observe_feedback(store_id, &window, mux.health_feedback());
+            let cmd = resp
+              .cmd
+              .ok_or(KvError::RegionError("empty batch command response"))?;
+            return pick(cmd);
+          }
+          // A deadline is authoritative: retrying a unary call would outlive
+          // the caller's budget.
+          Err(GrpcError::Timeout(kind)) => return Err(KvError::Timeout(kind)),
+          Err(error) => {
+            if is_conn_gone(&error) {
+              self.evict_store(store_id);
+            }
+            return self.unary_fallback(store_id, path, cmd, budget, now).await;
+          }
+        }
+      }
+      // A write is never replayed on the unary path after the multiplexed
+      // stream failed, so its request is moved into the frame instead of being
+      // cloned for a fallback that cannot happen.
+      let batch = tikvpb::BatchReq { cmd: Some(cmd) };
       match mux.submit(batch, budget, now).await {
         Ok(resp) => {
           self.observe_feedback(store_id, &window, mux.health_feedback());
@@ -590,19 +608,12 @@ impl TiKvTransport {
             .ok_or(KvError::RegionError("empty batch command response"))?;
           return pick(cmd);
         }
-        // A deadline is authoritative: retrying a unary call would outlive the
-        // caller's budget.
         Err(GrpcError::Timeout(kind)) => return Err(KvError::Timeout(kind)),
-        // Only reads may be replayed on the unary path. A write may already
-        // have reached the server, so falling back would duplicate it.
         Err(error) => {
           if is_conn_gone(&error) {
             self.evict_store(store_id);
           }
-          if !idempotent {
-            return Err(error.into());
-          }
-          return self.unary_fallback(store_id, path, cmd, budget, now).await;
+          return Err(error.into());
         }
       }
     }
@@ -677,33 +688,25 @@ impl TiKvTransport {
   }
 }
 
-/// Splits `host:port`.
-pub(crate) fn split_addr(addr: &str) -> KvResult<(&str, u16)> {
-  let (host, port) = addr
-    .rsplit_once(':')
-    .ok_or(KvError::RegionError("address must be host:port"))?;
-  let port = port
-    .parse::<u16>()
-    .map_err(|_| KvError::RegionError("address port is invalid"))?;
-  Ok((host, port))
+/// Parses one endpoint, tolerating a client URL with a scheme.
+///
+/// Every store and PD address goes through the same parser so a malformed
+/// host, a zero port or userinfo is rejected before any socket is opened.
+pub(crate) fn parse_addr(addr: &str) -> KvResult<hio_req::SmolAuth> {
+  let raw = if addr.contains("://") {
+    Cow::Borrowed(addr)
+  } else {
+    Cow::Owned(format!("http://{addr}"))
+  };
+  let (auth, _) =
+    hio_req::parse_url(&raw).map_err(|_| KvError::RegionError("address must be host:port"))?;
+  Ok(auth)
 }
 
 /// Whether a transport failure means the pooled connection is gone.
 #[inline]
 pub(crate) fn is_conn_gone(error: &GrpcError) -> bool {
   matches!(error, GrpcError::Closed | GrpcError::Io(_))
-}
-
-/// Timeout kind reported once an effective deadline has fired.
-fn budget_timeout_kind(budget: TimeoutBudget) -> TimeoutKind {
-  budget
-    .expired_kind(Instant::now())
-    .or_else(|| {
-      budget
-        .effective_deadline()
-        .and_then(|deadline| budget.expired_kind(deadline))
-    })
-    .unwrap_or(TimeoutKind::Statement)
 }
 
 /// gRPC path of one multiplexed command, used by the unary fallback.

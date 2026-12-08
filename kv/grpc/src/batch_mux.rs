@@ -18,7 +18,12 @@ use anydb_kv_proto::{
   path::tikv::BATCH_COMMANDS,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp},
 };
-use hio::{JoinHandle, sync::oneshot, time::timeout_at, try_spawn_local_in, yield_now};
+use hio::{
+  JoinHandle,
+  sync::{Notify, oneshot},
+  time::timeout_at,
+  try_spawn_local_in,
+};
 use hio_slab::{GenSlab, ReadyKey};
 use prost::Message;
 
@@ -83,8 +88,7 @@ struct QueuedCmd {
 /// Coalesced outbound request buffer drained asynchronously per micro-turn.
 struct FlushQueue {
   queued_li: VecDeque<QueuedCmd>,
-  scheduled: bool,
-  flush_task: Option<JoinHandle<()>>,
+  notify: Rc<Notify>,
   sender: Rc<GrpcSender>,
   compression: GrpcCompressionCfg,
   slab: Rc<RefCell<GenSlab<PendingCmd>>>,
@@ -112,15 +116,20 @@ fn fail_pending(slab: &RefCell<GenSlab<PendingCmd>>, error: &GrpcError) {
   }
 }
 
-async fn flush_queue(queue: Rc<RefCell<FlushQueue>>) {
-  // Yield once so sibling ready tasks on the current executor tick enqueue before draining.
-  yield_now().await;
+async fn flush_loop(queue: Rc<RefCell<FlushQueue>>) {
+  loop {
+    let notify = Rc::clone(&queue.borrow().notify);
+    notify.notified().await;
+    flush_once(&queue).await;
+  }
+}
+
+/// Drains every queued frame until the queue is empty.
+async fn flush_once(queue: &RefCell<FlushQueue>) {
   loop {
     let (msg, sender, compression, slab, dead) = {
       let mut q = queue.borrow_mut();
       if q.queued_li.is_empty() {
-        q.scheduled = false;
-        q.flush_task = None;
         break;
       }
       let mut request_li = Vec::with_capacity(q.queued_li.len().min(BATCH_MAX_CNT));
@@ -182,8 +191,6 @@ async fn flush_queue(queue: Rc<RefCell<FlushQueue>>) {
         let mut q = queue.borrow_mut();
         let rest = q.queued_li.iter().map(|cmd| cmd.id).collect();
         q.queued_li.clear();
-        q.scheduled = false;
-        q.flush_task = None;
         rest
       };
       fail_pending_id_li(&slab, &rest, &err);
@@ -199,6 +206,7 @@ pub struct BatchCmdMux {
   feedback: Rc<Cell<Option<HealthFeedback>>>,
   dead: Rc<Cell<bool>>,
   pump: Option<JoinHandle<()>>,
+  flush: Option<JoinHandle<()>>,
 }
 
 impl BatchCmdMux {
@@ -210,8 +218,7 @@ impl BatchCmdMux {
     let dead = Rc::new(Cell::new(false));
     let queue = Rc::new(RefCell::new(FlushQueue {
       queued_li: VecDeque::with_capacity(16),
-      scheduled: false,
-      flush_task: None,
+      notify: Rc::new(Notify::new()),
       sender: Rc::clone(&sender),
       compression: channel.compression_cfg(),
       slab: Rc::clone(&slab),
@@ -227,12 +234,20 @@ impl BatchCmdMux {
       })
       .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
+    let flush = {
+      let queue = Rc::clone(&queue);
+      try_spawn_local_in(OLTP_GROUP, async move {
+        flush_loop(queue).await;
+      })
+      .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
+    };
     Ok(Self {
       slab,
       queue,
       feedback,
       dead,
       pump: Some(pump),
+      flush: Some(flush),
     })
   }
 
@@ -254,33 +269,14 @@ impl BatchCmdMux {
     let mut guard = SlotGuard::new(&self.slab, key);
     let request_id = key.encode();
     let size = req.encoded_len();
-    let need_spawn = {
+    {
       let mut q = self.queue.borrow_mut();
       q.queued_li.push_back(QueuedCmd {
         id: request_id,
         req,
         size,
       });
-      if q.scheduled {
-        false
-      } else {
-        q.scheduled = true;
-        true
-      }
-    };
-    if need_spawn {
-      let queue = Rc::clone(&self.queue);
-      match try_spawn_local_in(OLTP_GROUP, flush_queue(queue)) {
-        Ok(handle) => self.queue.borrow_mut().flush_task = Some(handle),
-        Err(_) => {
-          // Roll the enqueue back so a later submit does not flush a command
-          // whose slot the guard is about to remove.
-          let mut q = self.queue.borrow_mut();
-          q.queued_li.pop_back();
-          q.scheduled = false;
-          return Err(GrpcError::Protocol("no hio executor on this thread"));
-        }
-      }
+      q.notify.notify_one();
     }
     let wait_fut = async { rx.await.map_err(|_| GrpcError::Closed)? };
     let outcome = match budget.effective_deadline() {
@@ -317,8 +313,8 @@ impl BatchCmdMux {
 impl Drop for BatchCmdMux {
   fn drop(&mut self) {
     self.dead.set(true);
-    if let Some(task) = self.queue.borrow_mut().flush_task.take() {
-      task.abort();
+    if let Some(flush) = self.flush.take() {
+      flush.abort();
     }
     if let Some(pump) = self.pump.take() {
       pump.abort();

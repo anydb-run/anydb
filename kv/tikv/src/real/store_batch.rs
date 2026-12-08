@@ -1,6 +1,6 @@
 //! Per-store coprocessor batching and split recovery.
 
-use std::{rc::Rc, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutKind;
 use anydb_flow::{RetryBackoff, RetryCfg, RetryClass};
@@ -20,6 +20,7 @@ use crate::{
   copr::{CoprBatch, REQ_TYPE_ANALYZE, decode_select},
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
+  lock::ResolvedLockCache,
   region::RegionMeta,
   sched::copr_class,
   transport::is_conn_gone,
@@ -58,6 +59,7 @@ impl TiKvClient {
       .iter()
       .map(|task| (task.range.clone(), req.read_mode))
       .collect();
+    let lock_cache = Rc::new(RefCell::new(ResolvedLockCache::new()));
     let mut attempt = 0_u32;
     while !remaining_li.is_empty() {
       let mut store_group: StoreBatchMap = HashMap::new();
@@ -112,7 +114,7 @@ impl TiKvClient {
         for ((store_id, _), entry_li) in store_group {
           let route = make_route(&entry_li);
           let outcome = self
-            .exec_one_store_batch(store_id, entry_li, req, route)
+            .exec_one_store_batch(store_id, entry_li, req, route, &lock_cache)
             .await;
           store_outcome_li.push(outcome);
         }
@@ -128,15 +130,16 @@ impl TiKvClient {
           let client = self.clone();
           let req_cloned = req.clone();
           let spawn_entry_li = entry_li.clone();
+          let spawn_cache = Rc::clone(&lock_cache);
           match try_spawn_local_in(class.group(), async move {
             client
-              .exec_one_store_batch(store_id, spawn_entry_li, &req_cloned, route)
+              .exec_one_store_batch(store_id, spawn_entry_li, &req_cloned, route, &spawn_cache)
               .await
           }) {
             Ok(handle) => handle_li.push(handle),
             Err(_) => store_outcome_li.push(
               self
-                .exec_one_store_batch(store_id, entry_li, req, route)
+                .exec_one_store_batch(store_id, entry_li, req, route, &lock_cache)
                 .await,
             ),
           }
@@ -200,7 +203,7 @@ impl TiKvClient {
           if let Some(locked) = resp.locked.as_ref() {
             let lock = LockedKey::from_info(locked);
             self
-              .resolve_locked(&lock, req.budget, Instant::now())
+              .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
               .await?;
             if let Some(first) = entry_li.first() {
               next_remaining_li.push((first.2.clone(), first.3));
@@ -259,7 +262,7 @@ impl TiKvClient {
           if let Some(locked) = batch_resp.locked.as_ref() {
             let lock = LockedKey::from_info(locked);
             self
-              .resolve_locked(&lock, req.budget, Instant::now())
+              .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
               .await?;
             retry_class = Some(retry_class.unwrap_or(RetryClass::ServerIsBusy { backoff_ms: 0 }));
             if let Some(entry) = entry {
@@ -339,6 +342,7 @@ impl TiKvClient {
     entry_li: Vec<StoreBatchEntry>,
     req: &CoprReq,
     route: ReadRoute,
+    lock_cache: &RefCell<ResolvedLockCache>,
   ) -> (u64, Vec<StoreBatchEntry>, KvResult<coprocessor::Response>) {
     let Some((head_meta, head_peer, head_range, _)) = entry_li.first() else {
       return (store_id, entry_li, Ok(coprocessor::Response::default()));
@@ -363,7 +367,7 @@ impl TiKvClient {
       Ok(permit) => permit,
       Err(err) => return (store_id, entry_li, Err(KvError::from(err))),
     };
-    let mut ctx = match self.context(head_meta, req.budget, at, route) {
+    let mut ctx = match self.context(head_meta, req.budget, at, route, lock_cache) {
       Ok(ctx) => ctx,
       Err(err) => return (store_id, entry_li, Err(err)),
     };

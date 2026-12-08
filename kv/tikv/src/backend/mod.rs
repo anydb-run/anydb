@@ -18,7 +18,6 @@ use crate::{
   mock::MockTiKvClient,
   real::TiKvClient,
   region::{RegionMeta, RegionSplitLi},
-  txn::MutationEntry,
 };
 
 /// Encoded key/value pair list.
@@ -263,14 +262,14 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   /// Returns `usize::MAX` when routing is unknown so the caller can warm it
   /// through PD first. A backend with an authoritative cache overrides the
   /// walk to answer in one pass.
-  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
-    if route_li.is_empty() {
+  fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
+    if key_li.is_empty() {
       return usize::MAX;
     }
     let mut begin: Option<Vec<u8>> = None;
     let mut end: Option<Vec<u8>> = None;
-    for entry in route_li {
-      let physical = self.keyspace().pack_key(&entry.key);
+    for key in key_li {
+      let physical = self.keyspace().pack_key(key);
       if begin.as_ref().is_none_or(|cur| physical < *cur) {
         begin = Some(physical.clone());
       }
@@ -298,8 +297,8 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   ///
   /// The default backend is complete by construction, so it answers directly;
   /// clients that resolve regions through PD override the walk.
-  fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> impl Future<Output = KvResult<usize>> {
-    let cnt = self.region_cnt(route_li);
+  fn warm_region_cnt(&self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<usize>> {
+    let cnt = self.region_cnt(key_li);
     async move { Ok(cnt) }
   }
 }
@@ -457,14 +456,14 @@ impl KvClient for KvBackend {
     dispatch_boxed!(self, |client| client.warm_suffix(lower, upper, max_region))
   }
 
-  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
+  fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
     match self {
-      Self::TiKv(client) => client.region_cnt(route_li),
-      Self::Mock(client) => client.region_cnt(route_li),
+      Self::TiKv(client) => client.region_cnt(key_li),
+      Self::Mock(client) => client.region_cnt(key_li),
     }
   }
 
-  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
-    dispatch_boxed!(self, |client| client.warm_region_cnt(route_li))
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    dispatch_boxed!(self, |client| client.warm_region_cnt(key_li))
   }
 }

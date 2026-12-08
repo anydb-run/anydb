@@ -6,6 +6,7 @@
 //! multi-region transactions may use async commit.
 
 mod commit;
+mod commit_task;
 mod heartbeat;
 mod lock;
 mod state;
@@ -56,15 +57,22 @@ pub struct CommitPlan {
 }
 
 impl CommitPlan {
-  /// Selects the strongest safe shape for `total` keys over `region_cnt` regions.
+  /// Selects the strongest safe shape.
   ///
-  /// A pipelined transaction already persisted its locks, so neither fast shape
-  /// is legal. Otherwise a single-region transaction within
-  /// [`ONE_PC_MAX_MUTATION_CNT`] takes 1PC, and the remaining bounded
-  /// transaction takes async commit. Callers still clear `one_pc` when a held
-  /// lock has no matching prewrite mutation.
-  pub const fn select(flushed: bool, region_cnt: usize, total: usize) -> Self {
-    if flushed {
+  /// A pipelined transaction already persisted its locks, and a TiKV 9 shared
+  /// lock (`FOR KEY SHARE`) cannot be fused into one-phase commit or carry an
+  /// async-commit secondary list, so both cases fall back to two-phase commit.
+  /// Otherwise a single-region transaction within [`ONE_PC_MAX_MUTATION_CNT`]
+  /// takes 1PC, and a bounded transaction whose secondary keys fit
+  /// [`ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE`] takes async commit.
+  pub const fn select(
+    flushed: bool,
+    region_cnt: usize,
+    total: usize,
+    shared_lock: bool,
+    secondary_key_byte: usize,
+  ) -> Self {
+    if flushed || shared_lock {
       return Self {
         one_pc: false,
         async_commit: false,
@@ -73,7 +81,9 @@ impl CommitPlan {
     let one_pc = region_cnt <= 1 && total <= ONE_PC_MAX_MUTATION_CNT;
     Self {
       one_pc,
-      async_commit: !one_pc && total <= ASYNC_COMMIT_MAX_MUTATION_CNT,
+      async_commit: !one_pc
+        && total <= ASYNC_COMMIT_MAX_MUTATION_CNT
+        && secondary_key_byte <= ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE,
     }
   }
 
@@ -92,6 +102,12 @@ pub const ASYNC_COMMIT_OFFSET_MS: u64 = 5_000;
 pub const ONE_PC_MAX_MUTATION_CNT: usize = 64;
 /// Largest mutation count still eligible for async commit.
 pub const ASYNC_COMMIT_MAX_MUTATION_CNT: usize = 512;
+/// Largest total byte size of secondary keys still eligible for async commit.
+///
+/// TiDB's `TotalKeySizeLimit` bounds the bytes the primary lock replicates, so
+/// a transaction with a few large keys can exceed the limit before the 512-key
+/// count is reached.
+pub const ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE: usize = 4 * 1024;
 /// TiKV caps one pessimistic wait at its `wait-for-lock-timeout` default.
 pub const MAX_WAIT_PER_ATTEMPT_MS: u64 = 1_000;
 /// Message reported when a commit was issued but its outcome is unknown.

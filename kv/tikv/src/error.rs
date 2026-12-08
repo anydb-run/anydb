@@ -132,6 +132,40 @@ pub enum KvError {
 }
 
 impl KvError {
+  /// Rebuilds one equivalent failure for another waiter of a shared batch.
+  ///
+  /// [`KvError`] is not `Clone` because it can carry an IO error, so the copy
+  /// covers every replayable variant and forwards the rest through their
+  /// category. This keeps the TSO batcher's fan-out free of a second match.
+  pub fn duplicate(&self) -> Self {
+    match self {
+      Self::Timeout(kind) => Self::Timeout(*kind),
+      Self::Conflict => Self::Conflict,
+      Self::AlreadyExist => Self::AlreadyExist,
+      Self::KeyLocked(lock) => Self::KeyLocked(lock.clone()),
+      Self::Deadlock => Self::Deadlock,
+      Self::CommitTsExpired => Self::CommitTsExpired,
+      Self::TxnNotFound => Self::TxnNotFound,
+      Self::TxnLockNotFound => Self::TxnLockNotFound,
+      Self::PrimaryMismatch => Self::PrimaryMismatch,
+      Self::RegionError(msg) => Self::RegionError(msg),
+      Self::DataNotReady => Self::DataNotReady,
+      Self::InvalidKeyspace(msg) => Self::InvalidKeyspace(msg),
+      Self::UnsafeDestroyRejected(msg) => Self::UnsafeDestroyRejected(msg),
+      Self::Coprocessor(msg) => Self::Coprocessor(msg),
+      Self::Cdc(msg) => Self::Cdc(msg),
+      Self::Grpc(inner) => Self::Grpc(inner.clone()),
+      Self::Flow(inner) => Self::Flow(match inner {
+        FlowError::Timeout(kind) => FlowError::Timeout(*kind),
+        FlowError::Canceled => FlowError::Canceled,
+        FlowError::Closed => FlowError::Closed,
+        FlowError::RetryExhausted => FlowError::RetryExhausted,
+      }),
+      Self::Base(inner) => Self::Base(duplicate_base_error(inner)),
+      Self::Tuple(_) => Self::Base(BaseError::Codec("tuple codec failure")),
+    }
+  }
+
   /// ISO SQLSTATE of this failure.
   ///
   /// This is the single authoritative classification every engine reuses
@@ -258,6 +292,41 @@ impl From<KvError> for BaseError {
       KvError::Tuple(inner) => inner.into(),
       KvError::Base(inner) => inner,
     }
+  }
+}
+
+/// Rebuilds one equivalent base error for a duplicated waiter.
+fn duplicate_base_error(error: &BaseError) -> BaseError {
+  match error {
+    BaseError::NumericOutOfRange(msg) => BaseError::NumericOutOfRange(msg),
+    BaseError::DivisionByZero => BaseError::DivisionByZero,
+    BaseError::NumericInvalid(msg) => BaseError::NumericInvalid(msg),
+    BaseError::InvalidText(msg) => BaseError::InvalidText(msg),
+    BaseError::InvalidParameter(msg) => BaseError::InvalidParameter(msg),
+    BaseError::NumericNotFinite => BaseError::NumericNotFinite,
+    BaseError::Permission => BaseError::Permission,
+    BaseError::Conflict => BaseError::Conflict,
+    BaseError::LimitExceeded(msg) => BaseError::LimitExceeded(msg),
+    BaseError::UndefinedTable(msg) => BaseError::UndefinedTable(msg),
+    BaseError::DuplicateTable(msg) => BaseError::DuplicateTable(msg),
+    BaseError::KeyRange(msg) => BaseError::KeyRange(msg),
+    BaseError::Scope(msg) => BaseError::Scope(msg),
+    BaseError::Tso(msg) => BaseError::Tso(msg),
+    BaseError::DatumType => BaseError::DatumType,
+    BaseError::Batch(msg) => BaseError::Batch(msg),
+    BaseError::Protocol(msg) => BaseError::Protocol(msg),
+    BaseError::Codec(msg) => BaseError::Codec(msg),
+    BaseError::Catalog(msg) => BaseError::Catalog(msg),
+    BaseError::Sql(msg) => BaseError::Sql(msg),
+    BaseError::Auth => BaseError::Auth,
+    BaseError::Timeout(kind) => BaseError::Timeout(*kind),
+    BaseError::Canceled => BaseError::Canceled,
+    BaseError::Internal(msg) => BaseError::Internal(msg),
+    BaseError::FailedTxn => BaseError::FailedTxn,
+    BaseError::Deadlock => BaseError::Deadlock,
+    BaseError::Unsupported(msg) => BaseError::Unsupported(msg),
+    BaseError::ActiveTxn => BaseError::ActiveTxn,
+    BaseError::Io(inner) => BaseError::Io(io::Error::new(inner.kind(), "batched io failure")),
   }
 }
 

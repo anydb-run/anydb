@@ -40,14 +40,14 @@ use crate::{
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
   keyspace::{ContextCfg, KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
-  lock::{ResolveOutcome, resolve_with_cache},
+  lock::{ResolveOutcome, ResolvedLockCache, resolve_with_cache},
   pd::{PdClient, TsoBatcher},
   region::{
     BucketMeta, LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery,
     recover_region_error,
   },
   transport::{TiKvTransport, is_conn_gone},
-  txn::{MutationEntry, ReadMode, TiKvTxn, TxnCfg},
+  txn::{ReadMode, TiKvTxn, TxnCfg},
   usage::RpcUsage,
 };
 
@@ -262,11 +262,11 @@ impl TiKvClient {
   }
 
   /// Number of regions the mutations touch.
-  pub fn region_cnt(&self, mutation_li: &[MutationEntry]) -> usize {
+  pub fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
     let cache = self.transport.cache().borrow();
     let mut id_li = HashSet::new();
-    for entry in mutation_li {
-      let key = self.keyspace.pack_key(&entry.key);
+    for key in key_li {
+      let key = self.keyspace.pack_key(key);
       match cache.find(&key) {
         Some(meta) => {
           id_li.insert(meta.id);
@@ -283,10 +283,10 @@ impl TiKvClient {
   /// `usize::MAX` and would disable the fast path on the first transaction.
   /// The warm walk resolves each key exactly once and reuses the metadata it
   /// just fetched instead of walking the cache a second time.
-  pub async fn warm_region_cnt(&self, mutation_li: &[MutationEntry]) -> KvResult<usize> {
+  pub async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
     let mut id_set = HashSet::new();
-    for entry in mutation_li {
-      let key = self.keyspace.pack_key(&entry.key);
+    for key in key_li {
+      let key = self.keyspace.pack_key(key);
       let meta = self.region_for_async(&key).await?;
       id_set.insert(meta.id);
     }
@@ -443,20 +443,20 @@ impl TiKvClient {
   }
 
   /// Builds one routing context for a region.
+  ///
+  /// Resolved-lock hints are scoped to the active request: an uncontended read
+  /// builds a context with both lists empty and never scans a core-wide cache.
   fn context(
     &self,
     meta: &RegionMeta,
     budget: TimeoutBudget,
     now: Instant,
     route: ReadRoute,
+    lock_cache: &RefCell<ResolvedLockCache>,
   ) -> KvResult<kvrpcpb::Context> {
-    let (resolved_lock_li, committed_lock_li) = {
-      let cache = self.transport.resolved_cache().borrow();
-      (
-        cache.bypass_start_li(route.read_ts),
-        cache.access_start_li(route.read_ts),
-      )
-    };
+    let cache = lock_cache.borrow();
+    let resolved_lock_li = cache.bypass_start_li(route.read_ts);
+    let committed_lock_li = cache.access_start_li(route.read_ts);
     let mut ctx = self.keyspace.build_context(ContextCfg {
       cluster_id: self.transport.cluster_id(),
       budget,
@@ -471,6 +471,7 @@ impl TiKvClient {
       committed_lock_li: &committed_lock_li,
       ..ContextCfg::default()
     })?;
+    drop(cache);
     ctx.region_id = meta.id;
     ctx.region_epoch = Some(meta.epoch);
     ctx.peer = meta
@@ -480,14 +481,15 @@ impl TiKvClient {
     Ok(ctx)
   }
 
-  /// Resolves one blocking lock and caches the outcome for the next retry.
+  /// Resolves one blocking lock into the active request's cache.
   async fn resolve_locked(
     &self,
+    lock_cache: &RefCell<ResolvedLockCache>,
     lock: &LockedKey,
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<ResolveOutcome> {
-    resolve_with_cache(self, self.transport.resolved_cache(), lock, budget, now).await
+    resolve_with_cache(self, lock_cache, lock, budget, now).await
   }
 
   /// Verifies an undetermined write through `CheckTxnStatus` on the primary.
@@ -703,12 +705,12 @@ impl KvClient for TiKvClient {
     self.warm_suffix_async(lower, upper, max_region).await
   }
 
-  fn region_cnt(&self, route_li: &[MutationEntry]) -> usize {
-    TiKvClient::region_cnt(self, route_li)
+  fn region_cnt(&self, key_li: &[&[u8]]) -> usize {
+    TiKvClient::region_cnt(self, key_li)
   }
 
-  async fn warm_region_cnt(&self, route_li: &[MutationEntry]) -> KvResult<usize> {
-    TiKvClient::warm_region_cnt(self, route_li).await
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    TiKvClient::warm_region_cnt(self, key_li).await
   }
 
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {

@@ -189,31 +189,36 @@ impl KeyspaceCodec {
       return Err(KvError::UnsafeDestroyRejected("empty destroy range"));
     }
     let logical = self.strip_key(start)?;
-    // A Valkey user-version interval uses a fixed logical layout and must be
-    // destroyed as the exact half-open `[V{ver}, V{ver + 1})` pair. Reject any
-    // other `v`-prefixed range here, including the `M` metadata interval and
-    // the reserved tenant, so a caller can never widen a version sweep into a
-    // whole database or a `SYS_*` namespace. This branch returns before the SQL
-    // table check because a Valkey key never carries a table prefix.
+    // A Valkey range is either one container version interval or one physical
+    // database interval. Reject any other `v`-prefixed range here, including
+    // the `M` metadata interval and the reserved tenant, so a caller can never
+    // widen a sweep into another container or a `SYS_*` namespace. This branch
+    // returns before the SQL table check because a Valkey key never carries a
+    // table prefix.
     if logical.first() == Some(&VALKEY_PREFIX) {
       let end = self.strip_key(end).map_err(|_| {
         KvError::UnsafeDestroyRejected("valkey range end is outside the configured keyspace")
       })?;
-      return validate_valkey_version_range(logical, end);
+      return validate_valkey_range(logical, end);
     }
-    let table = logical
-      .strip_prefix(&[TABLE_PREFIX])
-      .and_then(|raw| raw.get(..ID_LEN))
-      .map(decode_i64)
-      .transpose()
-      .map_err(|_| KvError::UnsafeDestroyRejected("malformed table key"))?
-      .ok_or(KvError::UnsafeDestroyRejected(
-        "range does not start at a table",
-      ))?;
+    let table = sql_table_id(logical)?;
     if table < min_phys_table_id {
       return Err(KvError::UnsafeDestroyRejected(
         "range touches a system or reserved table",
       ));
+    }
+    // An explicit SQL range must end at the keyspace bound or at a later user
+    // table; a lower end would silently re-sweep data below the start.
+    if end != self.end_key.as_slice() {
+      let end_logical = self.strip_key(end).map_err(|_| {
+        KvError::UnsafeDestroyRejected("sql range end is outside the configured keyspace")
+      })?;
+      let end_table = sql_table_id(end_logical)?;
+      if end_table < min_phys_table_id || end_table < table {
+        return Err(KvError::UnsafeDestroyRejected(
+          "sql range end crosses a system or earlier table",
+        ));
+      }
     }
     Ok(())
   }
@@ -269,6 +274,66 @@ impl KeyspaceCodec {
   }
 }
 
+/// Extracts the physical table identifier of one logical SQL key.
+fn sql_table_id(logical: &[u8]) -> KvResult<i64> {
+  logical
+    .strip_prefix(&[TABLE_PREFIX])
+    .and_then(|raw| raw.get(..ID_LEN))
+    .map(decode_i64)
+    .transpose()
+    .map_err(|_| KvError::UnsafeDestroyRejected("malformed table key"))?
+    .ok_or(KvError::UnsafeDestroyRejected(
+      "range does not start at a table",
+    ))
+}
+
+/// Rejects a Valkey destroy range that is not one exact half-open interval.
+///
+/// Only two layouts are legal: a container version interval
+/// `[v{tid}{did}V{ver}, v{tid}{did}V{ver + 1})` and a physical database
+/// interval `[v{tid}{phys_db}, v{tid}{phys_db + 1})`. Requiring a positive
+/// tenant, the exact tag and the exact successor bound makes the guard
+/// unbypassable from the store layer, so `FLUSHDB`/`FLUSHALL` stay O(1)
+/// without leaking into another tenant or a `SYS_*` namespace.
+fn validate_valkey_range(start: &[u8], end: &[u8]) -> KvResult<()> {
+  match start.len() {
+    VALKEY_DB_PREFIX_LEN => validate_valkey_db_range(start, end),
+    VALKEY_VERSION_START_LEN => validate_valkey_version_range(start, end),
+    _ => Err(KvError::UnsafeDestroyRejected(
+      "valkey range does not name one container or database interval",
+    )),
+  }
+}
+
+/// Rejects a Valkey physical-database range that is not `[db, db + 1)`.
+fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
+  if end.len() != VALKEY_DB_PREFIX_LEN || end.first() != Some(&VALKEY_PREFIX) {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey database range does not name one interval",
+    ));
+  }
+  let tenant = read_be_u64(start.get(1..9))?;
+  if tenant == 0 {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey range uses the reserved tenant",
+    ));
+  }
+  let db = read_be_u64(start.get(9..VALKEY_DB_PREFIX_LEN))?;
+  let end_tenant = read_be_u64(end.get(1..9))?;
+  let end_db = read_be_u64(end.get(9..VALKEY_DB_PREFIX_LEN))?;
+  let Some(want_db) = db.checked_add(1) else {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey database range overflows its identifier",
+    ));
+  };
+  if end_tenant != tenant || end_db != want_db {
+    return Err(KvError::UnsafeDestroyRejected(
+      "valkey database range is not the exact half-open interval",
+    ));
+  }
+  Ok(())
+}
+
 /// Rejects a Valkey destroy range that is not one exact user-version interval.
 ///
 /// The layout is `v{tenant}{database}V{version}` through the exclusive
@@ -276,9 +341,7 @@ impl KeyspaceCodec {
 /// the tag to be `V` (never the `M` metadata tag or a `SYS_*` prefix) makes the
 /// guard unbypassable from the store layer.
 fn validate_valkey_version_range(start: &[u8], end: &[u8]) -> KvResult<()> {
-  if start.len() != VALKEY_VERSION_START_LEN
-    || start.get(VALKEY_DB_PREFIX_LEN) != Some(&VALKEY_VERSION_TAG)
-  {
+  if start.get(VALKEY_DB_PREFIX_LEN) != Some(&VALKEY_VERSION_TAG) {
     return Err(KvError::UnsafeDestroyRejected(
       "valkey range does not name one version interval",
     ));

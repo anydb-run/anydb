@@ -1,13 +1,15 @@
 //! Coprocessor dispatch and paging.
 
-use std::time::Instant;
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_kv_proto::coprocessor;
+use anydb_kv_proto::{coprocessor, kvrpcpb};
 use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  TiKvClient, clamp_region_end, empty_copr_batch, merge_copr_batch,
+  TiKvClient, clamp_region_end,
+  copr_retry::CoprCallCtx,
+  empty_copr_batch, merge_copr_batch,
   read::{record_window, response_rtt, sample_detail},
   route::ReadRoute,
 };
@@ -16,8 +18,19 @@ use crate::{
   copr::{CoprBatch, MAX_PAGING_SIZE, PagingRamp, REQ_TYPE_ANALYZE, decode_select},
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
+  lock::ResolvedLockCache,
   sched::copr_class,
 };
+
+/// Builds the label and cache hints carried across every coprocessor retry.
+fn coprocessor_hint(req: &CoprReq) -> kvrpcpb::Context {
+  kvrpcpb::Context {
+    busy_threshold_ms: req.busy_threshold_ms,
+    not_fill_cache: req.not_fill_cache,
+    request_source: req.request_source.to_string(),
+    ..kvrpcpb::Context::default()
+  }
+}
 
 /// Region tasks ordered in the plan's scan direction.
 ///
@@ -50,6 +63,9 @@ impl TiKvClient {
       // Paged tasks must stay single-region: TiKV cannot page a batch task.
       // Each region runs its own paging loop, and every page acquires an
       // `AdaptiveWindow` permit of its store.
+      // Share one immutable request across every region task instead of
+      // cloning the full task list once per region.
+      let req = Rc::new(req);
       let mut out = empty_copr_batch(&req);
       if desc {
         // A descending index scan must merge regions from the highest key
@@ -67,7 +83,7 @@ impl TiKvClient {
       let mut handle_li = JoinGuard::new();
       for task in &req.task_li {
         let client = self.clone();
-        let req_cloned = req.clone();
+        let req_cloned = Rc::clone(&req);
         let task_cloned = task.clone();
         match try_spawn_local_in(class.group(), async move {
           let mut batch = empty_copr_batch(&req_cloned);
@@ -164,6 +180,7 @@ impl TiKvClient {
     task: &CoprTask,
     out: &mut CoprBatch,
   ) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let desc = req.plan.root.is_desc_index_scan();
     // An ascending scan advances its lower bound; a descending index scan
     // starts at the task's upper bound and walks down from there.
@@ -197,17 +214,10 @@ impl TiKvClient {
         .acquire_permit(req.budget, at, None)
         .await
         .map_err(KvError::from)?;
-      let mut ctx = self.context(
-        &meta,
-        req.budget,
-        at,
-        ReadRoute::read(req.read_mode, req.start_ts),
-      )?;
-      ctx.busy_threshold_ms = req.busy_threshold_ms;
-      ctx.not_fill_cache = req.not_fill_cache;
-      ctx.request_source = req.request_source.to_string();
+      // `retry_copr` rebuilds the routing context on every attempt; only the
+      // caller's label and cache hints travel in the request.
       let call = coprocessor::Request {
-        context: Some(ctx),
+        context: Some(coprocessor_hint(req)),
         tp: req.req_type,
         data: req.dag_data.clone(),
         range_li: vec![coprocessor::KeyRange {
@@ -234,7 +244,10 @@ impl TiKvClient {
           &call,
           ReadRoute::read(req.read_mode, req.start_ts),
           desc,
-          req.budget,
+          CoprCallCtx {
+            budget: req.budget,
+            lock_cache: &lock_cache,
+          },
         )
         .await?;
       // Verify the returned region still covers the requested boundary before
@@ -267,7 +280,7 @@ impl TiKvClient {
       if let Some(locked) = resp.locked.as_ref() {
         let lock = LockedKey::from_info(locked);
         self
-          .resolve_locked(&lock, req.budget, Instant::now())
+          .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
           .await?;
         drop(permit);
         continue;
@@ -358,6 +371,7 @@ impl TiKvClient {
     task: &CoprTask,
     out: &mut CoprBatch,
   ) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let desc = req.plan.root.is_desc_index_scan();
     // An ascending page resumes from the task's lower bound; a descending page
     // starts at its exclusive upper bound and walks down one region at a time.
@@ -394,17 +408,10 @@ impl TiKvClient {
         .acquire_permit(req.budget, at, None)
         .await
         .map_err(KvError::from)?;
-      let mut ctx = self.context(
-        &meta,
-        req.budget,
-        at,
-        ReadRoute::read(req.read_mode, req.start_ts),
-      )?;
-      ctx.busy_threshold_ms = req.busy_threshold_ms;
-      ctx.not_fill_cache = req.not_fill_cache;
-      ctx.request_source = req.request_source.to_string();
+      // `retry_copr` rebuilds the routing context on every attempt; only the
+      // caller's label and cache hints travel in the request.
       let call = coprocessor::Request {
-        context: Some(ctx),
+        context: Some(coprocessor_hint(req)),
         tp: req.req_type,
         data: req.dag_data.clone(),
         range_li: vec![coprocessor::KeyRange {
@@ -427,7 +434,10 @@ impl TiKvClient {
           &call,
           ReadRoute::read(req.read_mode, req.start_ts),
           desc,
-          req.budget,
+          CoprCallCtx {
+            budget: req.budget,
+            lock_cache: &lock_cache,
+          },
         )
         .await?;
       // Validate coverage before touching the output or decoding rows. A split
@@ -461,7 +471,7 @@ impl TiKvClient {
       if let Some(locked) = resp.locked.as_ref() {
         let lock = LockedKey::from_info(locked);
         self
-          .resolve_locked(&lock, req.budget, Instant::now())
+          .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
           .await?;
         drop(permit);
         continue;

@@ -234,17 +234,24 @@ impl GrpcChannel {
       return Err(GrpcError::Timeout(kind));
     }
     // Propagate the caller deadline so a stalled link does not leave TiKV
-    // executing a DAG or KV request after the client gave up.
-    let mut header_li = Vec::with_capacity(extra_header_li.len() + 1);
-    header_li.extend_from_slice(extra_header_li);
+    // executing a DAG or KV request after the client gave up. A bounded stack
+    // array keeps the uncontended fast path allocation-free.
+    const MAX_UNARY_HEADER: usize = 8;
+    if extra_header_li.len() >= MAX_UNARY_HEADER {
+      return Err(GrpcError::Protocol("too many unary headers"));
+    }
+    let mut header_buf: [(&str, &str); MAX_UNARY_HEADER] = [("", ""); MAX_UNARY_HEADER];
+    header_buf[..extra_header_li.len()].copy_from_slice(extra_header_li);
+    let mut header_cnt = extra_header_li.len();
     let mut timeout_buf = [0u8; 16];
     if let Some(deadline) = budget.effective_deadline() {
-      header_li.push((
+      header_buf[header_cnt] = (
         "grpc-timeout",
         format_timeout(deadline, now, &mut timeout_buf),
-      ));
+      );
+      header_cnt += 1;
     }
-    let inner = self.unary_inner(path, req, &header_li);
+    let inner = self.unary_inner(path, req, &header_buf[..header_cnt]);
     match budget.effective_deadline() {
       Some(deadline) => match timeout_at(deadline, inner).await {
         Ok(res) => res,
@@ -520,7 +527,27 @@ impl GrpcReceiver {
       }
       match self.recv_event().await? {
         H2Event::Head(status) => check_http_status(status)?,
-        H2Event::Data(buf, _wire) => self.pending_buffer().put_slice(buf.as_slice()),
+        H2Event::Data(buf, _wire) => {
+          // A single-frame message is decoded straight out of the received
+          // buffer instead of being copied into the pending accumulator.
+          let raw = buf.as_slice();
+          if self.pending_buffer().is_empty() && raw.len() >= PREFIX_LEN {
+            let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+            let max_decode_byte_cnt = self.max_decode_byte_cnt();
+            if len <= max_decode_byte_cnt && raw.len() == PREFIX_LEN + len {
+              let wire = self.wire_encoding();
+              let scratch = self.scratch_buffer();
+              return decode_payload(
+                raw[0],
+                &raw[PREFIX_LEN..],
+                wire,
+                max_decode_byte_cnt,
+                scratch,
+              );
+            }
+          }
+          self.pending_buffer().put_slice(raw);
+        }
         H2Event::End(status) => {
           if !self.pending_buffer().is_empty() {
             return Err(GrpcError::Protocol("truncated message at end of stream"));

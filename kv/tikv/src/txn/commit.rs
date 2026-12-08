@@ -3,15 +3,14 @@
 use std::time::Instant;
 
 use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget};
-use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
 use anydb_kv_proto::kvrpcpb::PessimisticAction;
-use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
   CommitKind, CommitOutcome, CommitPlan, MutOp, MutationEntry, ReadMode, TiKvTxn, TxnMode,
   UNDETERMINED_COMMIT,
+  commit_task::{commit_outcome_unknown, lock_li_covered, spawn_commit, spawn_rollback},
 };
 use crate::{
   backend::{
@@ -76,11 +75,17 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       now: Instant::now(),
       request_source: self.request_source.clone(),
     };
-    match self.client.get(req.clone()).await {
+    match self.client.get(req).await {
+      // A follower that is not ready falls back to the leader. Rebuilding the
+      // one-key request avoids cloning it on every read.
       Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
         let leader = GetReq {
+          key_li: vec![key.to_vec()],
+          ts: self.state.start_ts,
           mode: ReadMode::Leader,
-          ..req
+          budget: self.budget,
+          now: Instant::now(),
+          request_source: self.request_source.clone(),
         };
         let mut value_li = self.client.get(leader).await?;
         Ok(value_li.pop().flatten())
@@ -109,6 +114,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       }
     }
     if !fetch_li.is_empty() {
+      // Only a follower read needs the keys after the first attempt; the
+      // leader fast path moves them without a defensive copy.
+      let leader_fallback = (self.state.read_mode != ReadMode::Leader).then(|| fetch_li.clone());
       let req = GetReq {
         key_li: fetch_li,
         ts: self.state.start_ts,
@@ -117,13 +125,17 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         now: Instant::now(),
         request_source: self.request_source.clone(),
       };
-      let value_li = match self.client.get(req.clone()).await {
+      let value_li = match self.client.get(req).await {
         Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
           self
             .client
             .get(GetReq {
+              key_li: leader_fallback.unwrap_or_default(),
+              ts: self.state.start_ts,
               mode: ReadMode::Leader,
-              ..req
+              budget: self.budget,
+              now: Instant::now(),
+              request_source: self.request_source.clone(),
             })
             .await?
         }
@@ -206,17 +218,19 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       budget: self.budget,
       now: Instant::now(),
     };
+    // Only a follower read needs a second copy for the leader fallback.
+    let fallback = (self.state.read_mode != ReadMode::Leader).then(|| req.clone());
     let result = if reverse {
-      self.client.scan_reverse(req.clone()).await
+      self.client.scan_reverse(req).await
     } else {
-      self.client.scan(req.clone()).await
+      self.client.scan(req).await
     };
     let mut pair_li = match result {
       Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
-        let leader = ScanReq {
-          mode: ReadMode::Leader,
-          ..req
+        let Some(mut leader) = fallback else {
+          return Err(KvError::DataNotReady);
         };
+        leader.mode = ReadMode::Leader;
         if reverse {
           self.client.scan_reverse(leader).await?
         } else {
@@ -353,17 +367,33 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let total = key_li.len();
     // 1PC fuses one region, so a lock without a mutation would stay locked.
     let lock_covered = lock_li_covered(&self.state.lock_li, &pending);
-    let route_li = route_entry_li(&pending, &self.state.lock_li, Some(&primary));
+    // A shared lock forbids both fast shapes, so the probe that only chooses
+    // between them is skipped.
+    let shared_lock =
+      self.state.held_shared_lock() || pending.iter().any(|entry| entry.op == MutOp::SharedLock);
     // A warm cache answers the region count without a PD walk, keeping 1PC.
-    let region_cnt = if pending.is_empty() {
+    let region_cnt = if pending.is_empty() || shared_lock {
       usize::MAX
     } else {
-      match self.client.region_cnt(&route_li) {
-        usize::MAX => boxed_fut(|| self.client.warm_region_cnt(&route_li)).await?,
+      // Probe by borrowed keys; no temporary `MutationEntry` copy is needed.
+      let mut key_ref_li: Vec<&[u8]> =
+        Vec::with_capacity(pending.len() + self.state.lock_li.len() + 1);
+      key_ref_li.extend(pending.iter().map(|entry| entry.key.as_slice()));
+      key_ref_li.extend(self.state.lock_li.iter().map(Vec::as_slice));
+      if !key_ref_li.contains(&primary.as_slice()) {
+        key_ref_li.push(primary.as_slice());
+      }
+      match self.client.region_cnt(&key_ref_li) {
+        usize::MAX => boxed_fut(|| self.client.warm_region_cnt(&key_ref_li)).await?,
         known => known,
       }
     };
-    let plan = CommitPlan::select(flushed, region_cnt, total);
+    let secondary_key_byte = key_li
+      .iter()
+      .filter(|key| key.as_slice() != primary.as_slice())
+      .map(|key| key.len())
+      .sum();
+    let plan = CommitPlan::select(flushed, region_cnt, total, shared_lock, secondary_key_byte);
     let one_pc = plan.one_pc && lock_covered && !self.state.forbid_one_pc;
     let async_commit = plan.async_commit;
     // Non-fused read-only locks are only released by the phase-two cleanup.
@@ -728,73 +758,4 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       .cloned()
       .collect()
   }
-}
-
-/// Whether every held pessimistic lock has a matching prewrite mutation.
-fn lock_li_covered(lock_li: &[Vec<u8>], entry_li: &[MutationEntry]) -> bool {
-  if lock_li.is_empty() {
-    return true;
-  }
-  let mut key_set = HashSet::with_capacity(entry_li.len());
-  for entry in entry_li {
-    key_set.insert(entry.key.as_slice());
-  }
-  lock_li.iter().all(|key| key_set.contains(key.as_slice()))
-}
-
-/// Region-routing probe over pending mutations, held locks and the primary.
-fn route_entry_li(
-  pending: &[MutationEntry],
-  lock_li: &[Vec<u8>],
-  primary: Option<&[u8]>,
-) -> Vec<MutationEntry> {
-  let mut entry_li = Vec::with_capacity(pending.len() + lock_li.len() + 1);
-  entry_li.extend(pending.iter().map(|entry| MutationEntry::lock(&entry.key)));
-  entry_li.extend(lock_li.iter().map(|key| MutationEntry::lock(key)));
-  if let Some(primary) = primary
-    && !entry_li.iter().any(|entry| entry.key.as_slice() == primary)
-  {
-    entry_li.push(MutationEntry::lock(primary));
-  }
-  entry_li
-}
-
-/// Whether a transport failure leaves the commit outcome undetermined.
-fn commit_outcome_unknown(err: &KvError) -> bool {
-  matches!(
-    err,
-    KvError::Timeout(_)
-      | KvError::RegionError(_)
-      | KvError::Grpc(_)
-      | KvError::Flow(_)
-      | KvError::Base(_)
-  )
-}
-
-/// Spawns the async-commit phase two, reporting whether a local executor exists.
-fn spawn_commit<C: KvClient + Clone + 'static>(client: C, req: CommitReq) -> bool {
-  try_spawn_local_in(OLTP_GROUP, async move {
-    let _ = client.commit(req).await;
-  })
-  .is_ok()
-}
-
-/// Spawns a background rollback for a transaction that vanished during commit.
-fn spawn_rollback<C: KvClient + Clone + 'static>(
-  client: C,
-  key_li: Vec<Vec<u8>>,
-  start_ts: u64,
-  for_update_ts: u64,
-) {
-  let _task = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let _ = client
-      .rollback(RollbackReq {
-        key_li,
-        start_ts,
-        for_update_ts,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await;
-  });
 }

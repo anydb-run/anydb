@@ -2,14 +2,15 @@
 
 use std::{
   cell::{Cell, RefCell},
-  io,
   mem::take,
   rc::Rc,
 };
 
-use anydb_base::{Error as BaseError, Tso};
-use anydb_flow::FlowError;
-use hio::{sync::oneshot, try_spawn_local, yield_now};
+use anydb_base::Tso;
+use hio::{
+  sync::{Notify, oneshot},
+  try_spawn_local, yield_now,
+};
 
 use crate::error::{KvError, KvResult};
 
@@ -40,60 +41,40 @@ impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
 struct BatchState<S> {
   source: S,
   pending: RefCell<Vec<oneshot::Sender<KvResult<u64>>>>,
-  in_flight: Cell<bool>,
+  notify: Notify,
+  /// Whether the resident per-core drainer task was spawned.
+  started: Cell<bool>,
   last: Cell<u64>,
 }
 
-/// Clears the in-flight gate when the drain stops, including cancellation.
-struct InFlightGuard<'a, S> {
-  state: &'a BatchState<S>,
-}
-
-impl<S> Drop for InFlightGuard<'_, S> {
-  fn drop(&mut self) {
-    self.state.in_flight.set(false);
-  }
-}
-
 impl<S: TsoSource> BatchState<S> {
-  /// Drains every pending waiter, one strictly ordered batch at a time.
+  /// Resident per-core drainer: sleeps until a caller enqueues a waiter.
   ///
-  /// The gate stays held across the PD round trip, so the batcher consumes one
-  /// single ordered stream instead of opening an independent stream per
-  /// concurrent drain. Independent streams allocate from unrelated PD
-  /// allocators and can answer with lower timestamps, which used to surface as
-  /// `pd tso non-monotonic timestamp`.
-  async fn drain(&self) {
-    let _guard = InFlightGuard { state: self };
-    // Yield once so siblings already scheduled on this core enqueue before the
-    // first batch is taken; this replaces the old fixed 1 ms latency floor
-    // without giving up coalescing.
+  /// One task stays parked on the notifier for the core lifetime, so a burst
+  /// never pays for a `try_spawn_local` per request and no double yield is
+  /// needed to coalesce siblings.
+  async fn drain_forever(&self) {
+    loop {
+      self.notify.notified().await;
+      self.drain_once().await;
+    }
+  }
+
+  /// Drains every waiter currently queued, one ordered batch at a time.
+  ///
+  /// A single resident drainer consumes one ordered stream instead of opening
+  /// an independent stream per concurrent caller. Independent streams allocate
+  /// from unrelated PD allocators and can answer with lower timestamps, which
+  /// used to surface as `pd tso non-monotonic timestamp`.
+  async fn drain_once(&self) {
+    // Yield once so every caller that became runnable in the same executor
+    // tick enqueues before the first batch is taken. This single yield replaces
+    // the old drain loop's repeated `yield_now` coalescing window.
     yield_now().await;
     loop {
-      let mut waiter_li = take(&mut *self.pending.borrow_mut());
+      let waiter_li = take(&mut *self.pending.borrow_mut());
       if waiter_li.is_empty() {
-        // Release the gate and check the queue in one synchronous step, so a
-        // caller cannot enqueue between the check and the release and leave its
-        // oneshot waiting for a drain that never comes.
-        self.in_flight.set(false);
-        if self.pending.borrow().is_empty() {
-          return;
-        }
-        if self.in_flight.replace(true) {
-          return;
-        }
-        continue;
-      }
-      // Collect callers that become runnable during the same micro-turn. The
-      // first yield that finds none ends the coalescing window, so a lone
-      // caller never spins through a fixed number of empty turns.
-      loop {
-        yield_now().await;
-        let more = take(&mut *self.pending.borrow_mut());
-        if more.is_empty() {
-          break;
-        }
-        waiter_li.extend(more);
+        return;
       }
       self.flush(waiter_li).await;
     }
@@ -143,79 +124,10 @@ impl<S: TsoSource> BatchState<S> {
         // deadline, a gRPC category stays that category, and a base error keeps
         // its SQLSTATE instead of collapsing into a region error.
         for tx in waiter_li {
-          let _ = tx.send(Err(duplicate_error(&error)));
+          let _ = tx.send(Err(error.duplicate()));
         }
       }
     }
-  }
-}
-
-/// Rebuilds one equivalent error for every waiter of a failed batch.
-///
-/// `KvError` is not `Clone` because it can carry an IO error, so the copy
-/// covers every replayable variant and forwards the rest through their
-/// category.
-fn duplicate_error(error: &KvError) -> KvError {
-  match error {
-    KvError::Timeout(kind) => KvError::Timeout(*kind),
-    KvError::Conflict => KvError::Conflict,
-    KvError::AlreadyExist => KvError::AlreadyExist,
-    KvError::KeyLocked(lock) => KvError::KeyLocked(lock.clone()),
-    KvError::Deadlock => KvError::Deadlock,
-    KvError::CommitTsExpired => KvError::CommitTsExpired,
-    KvError::TxnNotFound => KvError::TxnNotFound,
-    KvError::TxnLockNotFound => KvError::TxnLockNotFound,
-    KvError::PrimaryMismatch => KvError::PrimaryMismatch,
-    KvError::RegionError(msg) => KvError::RegionError(msg),
-    KvError::DataNotReady => KvError::DataNotReady,
-    KvError::InvalidKeyspace(msg) => KvError::InvalidKeyspace(msg),
-    KvError::UnsafeDestroyRejected(msg) => KvError::UnsafeDestroyRejected(msg),
-    KvError::Coprocessor(msg) => KvError::Coprocessor(msg),
-    KvError::Cdc(msg) => KvError::Cdc(msg),
-    KvError::Grpc(inner) => KvError::Grpc(inner.clone()),
-    KvError::Flow(inner) => KvError::Flow(match inner {
-      FlowError::Timeout(kind) => FlowError::Timeout(*kind),
-      FlowError::Canceled => FlowError::Canceled,
-      FlowError::Closed => FlowError::Closed,
-      FlowError::RetryExhausted => FlowError::RetryExhausted,
-    }),
-    KvError::Base(inner) => KvError::Base(duplicate_base_error(inner)),
-    KvError::Tuple(_) => KvError::Base(BaseError::Codec("pd tso tuple failure")),
-  }
-}
-
-/// Rebuilds one equivalent base error for every waiter of a failed batch.
-fn duplicate_base_error(error: &BaseError) -> BaseError {
-  match error {
-    BaseError::NumericOutOfRange(msg) => BaseError::NumericOutOfRange(msg),
-    BaseError::DivisionByZero => BaseError::DivisionByZero,
-    BaseError::NumericInvalid(msg) => BaseError::NumericInvalid(msg),
-    BaseError::InvalidText(msg) => BaseError::InvalidText(msg),
-    BaseError::InvalidParameter(msg) => BaseError::InvalidParameter(msg),
-    BaseError::NumericNotFinite => BaseError::NumericNotFinite,
-    BaseError::Permission => BaseError::Permission,
-    BaseError::Conflict => BaseError::Conflict,
-    BaseError::LimitExceeded(msg) => BaseError::LimitExceeded(msg),
-    BaseError::UndefinedTable(msg) => BaseError::UndefinedTable(msg),
-    BaseError::DuplicateTable(msg) => BaseError::DuplicateTable(msg),
-    BaseError::KeyRange(msg) => BaseError::KeyRange(msg),
-    BaseError::Scope(msg) => BaseError::Scope(msg),
-    BaseError::Tso(msg) => BaseError::Tso(msg),
-    BaseError::DatumType => BaseError::DatumType,
-    BaseError::Batch(msg) => BaseError::Batch(msg),
-    BaseError::Protocol(msg) => BaseError::Protocol(msg),
-    BaseError::Codec(msg) => BaseError::Codec(msg),
-    BaseError::Catalog(msg) => BaseError::Catalog(msg),
-    BaseError::Sql(msg) => BaseError::Sql(msg),
-    BaseError::Auth => BaseError::Auth,
-    BaseError::Timeout(kind) => BaseError::Timeout(*kind),
-    BaseError::Canceled => BaseError::Canceled,
-    BaseError::Internal(msg) => BaseError::Internal(msg),
-    BaseError::FailedTxn => BaseError::FailedTxn,
-    BaseError::Deadlock => BaseError::Deadlock,
-    BaseError::Unsupported(msg) => BaseError::Unsupported(msg),
-    BaseError::ActiveTxn => BaseError::ActiveTxn,
-    BaseError::Io(inner) => BaseError::Io(io::Error::new(inner.kind(), "pd tso batch io failure")),
   }
 }
 
@@ -231,7 +143,8 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
       state: Rc::new(BatchState {
         source,
         pending: RefCell::new(Vec::new()),
-        in_flight: Cell::new(false),
+        notify: Notify::new(),
+        started: Cell::new(false),
         last: Cell::new(0),
       }),
     }
@@ -241,20 +154,23 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
   pub async fn tso(&self) -> KvResult<u64> {
     let (tx, rx) = oneshot::channel();
     self.state.pending.borrow_mut().push(tx);
-    if !self.state.in_flight.replace(true) {
-      // The drain inherits the caller's scheduling group, so it is polled in
-      // the same ring as the tasks it serves and a burst of callers coalesces
-      // into one batch instead of splitting by group order.
+    if !self.state.started.get() {
+      // The drainer inherits the caller's scheduling group, so it is polled in
+      // the same ring as the tasks it serves.
       let state = Rc::clone(&self.state);
       if try_spawn_local(async move {
-        state.drain().await;
+        state.drain_forever().await;
       })
-      .is_err()
+      .is_ok()
       {
-        // No local executor: drain on the calling task so a timestamp is never
-        // left waiting for a task that cannot run.
-        self.state.drain().await;
+        self.state.started.set(true);
       }
+    }
+    self.state.notify.notify_one();
+    if !self.state.started.get() {
+      // No local executor: drain on the calling task so a timestamp is never
+      // left waiting for a task that cannot run.
+      self.state.drain_once().await;
     }
     match rx.await {
       Ok(result) => result,

@@ -1,6 +1,6 @@
 //! Point and range reads, scans, lock probes, heartbeats and safe-ts queries.
 
-use std::{rc::Rc, time::Instant};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_flow::AdaptiveWindow;
@@ -23,6 +23,7 @@ use crate::{
   copr::CoprBatch,
   error::{KvError, KvResult},
   join::JoinGuard,
+  lock::ResolvedLockCache,
   region::RegionMeta,
   transport::is_conn_gone,
   txn::ReadMode,
@@ -41,8 +42,6 @@ struct BatchGetTask {
   mode: ReadMode,
   /// Remaining statement budget.
   budget: TimeoutBudget,
-  /// Monotonic reading of the budget.
-  now: Instant,
   /// Metrics label of the request source.
   request_source: Option<LocalHipStr<'static>>,
 }
@@ -95,9 +94,9 @@ impl TiKvClient {
       ts,
       mode,
       budget,
-      now,
       request_source,
     } = task;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     loop {
       let resp: kvrpcpb::BatchGetResponse = self
         .kv_retry(
@@ -105,16 +104,16 @@ impl TiKvClient {
             .regroup()
             .at(key_li.first().map_or(&[][..], |k| k.as_slice())),
           budget,
-          now,
           |ctx| {
             let req = kvrpcpb::BatchGetRequest {
               context: Some(with_source(ctx, request_source.as_deref())),
               key_li: key_li.clone(),
               version: ts,
             };
-            tikvpb::batch_req::Cmd::BatchGet(req.clone())
+            tikvpb::batch_req::Cmd::BatchGet(req)
           },
           pick_batch_get,
+          &lock_cache,
         )
         .await?;
       if let Some(error) = resp.region_error {
@@ -123,7 +122,9 @@ impl TiKvClient {
       if let Some(error) = resp.error {
         match Self::key_error(error) {
           KvError::KeyLocked(lock) => {
-            self.resolve_locked(&lock, budget, Instant::now()).await?;
+            self
+              .resolve_locked(&lock_cache, &lock, budget, Instant::now())
+              .await?;
             continue;
           }
           other => return Err(other),
@@ -133,17 +134,20 @@ impl TiKvClient {
       let mut retry = false;
       let mut pair_li = Vec::with_capacity(resp.pair_li.len());
       for pair in resp.pair_li {
-        if let Some(error) = pair.error {
+        let kvrpcpb::KvPair { error, key, value } = pair;
+        if let Some(error) = error {
           match Self::key_error(error) {
             KvError::KeyLocked(lock) => {
-              self.resolve_locked(&lock, budget, Instant::now()).await?;
+              self
+                .resolve_locked(&lock_cache, &lock, budget, Instant::now())
+                .await?;
               retry = true;
               break;
             }
             other => return Err(other),
           }
         }
-        pair_li.push((pair.key.to_vec(), pair.value.to_vec()));
+        pair_li.push((key, value));
       }
       if retry {
         continue;
@@ -172,6 +176,7 @@ impl TiKvClient {
     mode: ReadMode,
   ) -> KvResult<Option<Vec<u8>>> {
     let key = self.keyspace.pack_key(logical_key);
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     'regroup: loop {
       let meta = self.region_for_async(&key).await?;
@@ -180,16 +185,16 @@ impl TiKvClient {
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode).regroup().at(&key),
             req.budget,
-            req.now,
             |ctx| {
               let attempt = kvrpcpb::GetRequest {
                 context: Some(with_source(ctx, req.request_source.as_deref())),
                 key: key.clone(),
                 version: req.ts,
               };
-              tikvpb::batch_req::Cmd::Get(attempt.clone())
+              tikvpb::batch_req::Cmd::Get(attempt)
             },
             pick_get,
+            &lock_cache,
           )
           .await
         {
@@ -207,7 +212,7 @@ impl TiKvClient {
           match Self::key_error(error) {
             KvError::KeyLocked(lock) => {
               self
-                .resolve_locked(&lock, req.budget, Instant::now())
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                 .await?;
               continue;
             }
@@ -269,7 +274,6 @@ impl TiKvClient {
           ts: req.ts,
           mode,
           budget: req.budget,
-          now: req.now,
           request_source: req.request_source.clone(),
         };
         let spawn_client = client.clone();
@@ -335,6 +339,7 @@ impl TiKvClient {
     let mut value_by_key: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
     let mut regrouped = 0_u32;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     'regroup: loop {
       let remaining: Vec<Vec<u8>> = physical_li
         .iter()
@@ -359,13 +364,13 @@ impl TiKvClient {
               .regroup()
               .at(sent_li.first().map_or(&[][..], |k| k.as_slice())),
             req.budget,
-            req.now,
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
-              tikvpb::batch_req::Cmd::BufferBatchGet(attempt.clone())
+              tikvpb::batch_req::Cmd::BufferBatchGet(attempt)
             },
             pick_buffer_batch_get,
+            &lock_cache,
           )
           .await
         {
@@ -451,6 +456,7 @@ impl TiKvClient {
     let range = self.keyspace.pack_range(&req.begin, &req.end);
     let mut out = Vec::new();
     let mut cursor = range.start.clone();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     'region: while cursor < range.end {
       if out.len() >= req.limit as usize {
@@ -474,7 +480,6 @@ impl TiKvClient {
               .regroup()
               .at(&region_cursor),
             req.budget,
-            req.now,
             |ctx| {
               let mut ctx = ctx.clone();
               ctx.busy_threshold_ms = req.busy_threshold_ms;
@@ -492,6 +497,7 @@ impl TiKvClient {
               })
             },
             pick_scan,
+            &lock_cache,
           )
           .await
         {
@@ -513,7 +519,7 @@ impl TiKvClient {
           match Self::key_error(error) {
             KvError::KeyLocked(lock) => {
               self
-                .resolve_locked(&lock, req.budget, Instant::now())
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                 .await?;
               continue;
             }
@@ -530,7 +536,7 @@ impl TiKvClient {
             match Self::key_error(error) {
               KvError::KeyLocked(lock) => {
                 self
-                  .resolve_locked(&lock, req.budget, Instant::now())
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                   .await?;
                 retry = true;
                 break;
@@ -578,6 +584,7 @@ impl TiKvClient {
     }
     let mut upper = range.end.clone();
     let mut out = Vec::new();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     'region: while range.start < upper {
       if out.len() >= req.limit as usize {
@@ -611,7 +618,6 @@ impl TiKvClient {
               // region actually holding the requested rows.
               .at(&region_lower),
             req.budget,
-            req.now,
             |ctx| {
               let mut ctx = ctx.clone();
               ctx.busy_threshold_ms = req.busy_threshold_ms;
@@ -629,6 +635,7 @@ impl TiKvClient {
               })
             },
             pick_scan,
+            &lock_cache,
           )
           .await
         {
@@ -649,7 +656,7 @@ impl TiKvClient {
           match Self::key_error(error) {
             KvError::KeyLocked(lock) => {
               self
-                .resolve_locked(&lock, req.budget, Instant::now())
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                 .await?;
               continue;
             }
@@ -666,7 +673,7 @@ impl TiKvClient {
             match Self::key_error(error) {
               KvError::KeyLocked(lock) => {
                 self
-                  .resolve_locked(&lock, req.budget, Instant::now())
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
                   .await?;
                 retry = true;
                 break;
@@ -698,6 +705,7 @@ impl TiKvClient {
   pub(super) async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
     let primary = self.keyspace.pack_key(&req.primary);
     let meta = self.region_for_async(&primary).await?;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::TxnHeartBeatRequest {
       context: None,
       primary_lock: primary,
@@ -710,13 +718,13 @@ impl TiKvClient {
       .kv_retry(
         KvRoute::new(&meta, 0, ReadMode::Leader).at(&call.primary_lock),
         req.budget,
-        req.now,
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(ctx.clone());
-          tikvpb::batch_req::Cmd::TxnHeartBeat(attempt.clone())
+          tikvpb::batch_req::Cmd::TxnHeartBeat(attempt)
         },
         pick_txn_heartbeat,
+        &lock_cache,
       )
       .await?;
     if let Some(error) = resp.region_error {

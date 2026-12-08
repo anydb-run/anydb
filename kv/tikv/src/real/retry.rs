@@ -26,6 +26,7 @@ use crate::{
   },
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
+  lock::ResolvedLockCache,
   region::{LocalRegionCache, RegionMeta, recover_region_error},
   txn::{MutOp, MutationEntry, ReadMode},
   usage::RpcUsage,
@@ -35,7 +36,6 @@ use crate::{
 pub(super) struct RetryTarget<'a> {
   pub(super) meta: &'a RegionMeta,
   pub(super) budget: TimeoutBudget,
-  pub(super) now: Instant,
   pub(super) regroup_on_split: bool,
   /// Key actually requested; a split retry must resolve by this key rather than
   /// by the stale region start key.
@@ -263,6 +263,7 @@ impl TiKvClient {
     // Resolve a split by the first key of this region's group, never by the
     // transaction primary which may live in another region.
     let retry_key = mutation_retry_key(&call.mutation_li);
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     loop {
       let resp: kvrpcpb::PrewriteResponse = self
         .kv_retry(
@@ -270,16 +271,16 @@ impl TiKvClient {
             .regroup()
             .at(retry_key),
           req.budget,
-          req.now,
           |built| {
             let mut attempt = call.clone();
             let mut context = with_source(built, req.request_source.as_deref());
             context.txn_source = req.txn_source;
             context.txn_protocol_version = ctx.txn_protocol_version;
             attempt.context = Some(context);
-            tikvpb::batch_req::Cmd::Prewrite(attempt.clone())
+            tikvpb::batch_req::Cmd::Prewrite(attempt)
           },
           pick_prewrite,
+          &lock_cache,
         )
         .await?;
       if let Some(error) = resp.region_error {
@@ -308,7 +309,7 @@ impl TiKvClient {
         match Self::key_error(error) {
           KvError::KeyLocked(lock) => {
             self
-              .resolve_locked(&lock, req.budget, Instant::now())
+              .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
               .await?;
             continue;
           }
@@ -351,19 +352,20 @@ impl TiKvClient {
       is_txn_file: false,
     };
     let retry_key = call.key_li.first().map_or(&[][..], |key| key.as_slice());
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let resp: kvrpcpb::CommitResponse = self
       .kv_retry(
         KvRoute::new(meta, 0, ReadMode::Leader)
           .regroup()
           .at(retry_key),
         req.budget,
-        req.now,
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
-          tikvpb::batch_req::Cmd::Commit(attempt.clone())
+          tikvpb::batch_req::Cmd::Commit(attempt)
         },
         pick_commit,
+        &lock_cache,
       )
       .await?;
     if let Some(error) = resp.region_error {
@@ -546,6 +548,7 @@ impl TiKvClient {
     req: CheckSecondaryReq,
   ) -> KvResult<CheckSecondaryResp> {
     let physical_li = req.key_li.clone();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut out = CheckSecondaryResp::default();
     let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
     let mut regrouped = 0_u32;
@@ -574,13 +577,13 @@ impl TiKvClient {
               .regroup()
               .at(sent_li.first().map_or(&[][..], |k| k.as_slice())),
             req.budget,
-            req.now,
             |ctx| {
               let mut attempt = call.clone();
               attempt.context = Some(ctx.clone());
-              tikvpb::batch_req::Cmd::CheckSecondaryLocks(attempt.clone())
+              tikvpb::batch_req::Cmd::CheckSecondaryLocks(attempt)
             },
             pick_check_secondary_lock,
+            &lock_cache,
           )
           .await
         {
@@ -613,6 +616,7 @@ impl TiKvClient {
   ) -> KvResult<CheckTxnStatusResp> {
     let primary = req.primary.clone();
     let meta = self.region_for_async(&primary).await?;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::CheckTxnStatusRequest {
       context: None,
       primary_key: primary,
@@ -631,13 +635,13 @@ impl TiKvClient {
           .cleanup()
           .at(&call.primary_key),
         req.budget,
-        req.now,
         |ctx| {
           let mut attempt = call.clone();
           attempt.context = Some(ctx.clone());
-          tikvpb::batch_req::Cmd::CheckTxnStatus(attempt.clone())
+          tikvpb::batch_req::Cmd::CheckTxnStatus(attempt)
         },
         pick_check_txn_status,
+        &lock_cache,
       )
       .await?;
     if let Some(error) = resp.region_error {
@@ -704,7 +708,6 @@ where
   let RetryTarget {
     meta,
     budget,
-    now: _now,
     regroup_on_split,
     retry_key,
   } = target;

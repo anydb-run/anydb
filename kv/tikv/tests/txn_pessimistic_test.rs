@@ -7,8 +7,9 @@ use std::{
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::{
-  ASYNC_COMMIT_MAX_MUTATION_CNT, CommitPlan, DEFAULT_LOCK_TTL_MS, KvError, MockCluster,
-  MockTiKvClient, MutationEntry, ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode,
+  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, CommitPlan,
+  DEFAULT_LOCK_TTL_MS, KvError, MockCluster, MockTiKvClient, MutationEntry,
+  ONE_PC_MAX_MUTATION_CNT, ReadMode, TiKvTxn, TxnCfg, TxnMode,
   rpc::{HeartbeatReq, KvTxnRpc, PrewriteReq, RollbackReq},
 };
 use anydb_kv_proto::kvrpcpb::Op;
@@ -456,6 +457,9 @@ fn shared_pessimistic_lock_primary_commits_as_shared_prewrite() -> TestResult {
       None
     );
     assert_eq!(cluster.lock_cnt(), 0);
+    // A shared lock downgrades away from one-phase commit, so commit is a
+    // distinct phase-two RPC.
+    assert_eq!(cluster.commit_call_cnt(), 1);
     Ok::<(), KvError>(())
   })?;
   Ok(())
@@ -598,27 +602,35 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
 
 #[test]
 fn commit_plan_prefers_one_pc_then_async_commit() {
-  let one_pc = CommitPlan::select(false, 1, 1);
+  let one_pc = CommitPlan::select(false, 1, 1, false, 0);
   assert!(one_pc.one_pc && !one_pc.async_commit && one_pc.is_fast());
   assert_eq!(
-    CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT),
+    CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT, false, 0),
     one_pc
   );
   // One extra mutation or one extra region moves to async commit.
-  let async_commit = CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT + 1);
+  let async_commit = CommitPlan::select(false, 1, ONE_PC_MAX_MUTATION_CNT + 1, false, 0);
   assert!(!async_commit.one_pc && async_commit.async_commit);
   assert_eq!(
-    CommitPlan::select(false, 2, 1),
+    CommitPlan::select(false, 2, 1, false, 0),
     CommitPlan {
       one_pc: false,
       async_commit: true,
     }
   );
-  let slow = CommitPlan::select(false, 2, ASYNC_COMMIT_MAX_MUTATION_CNT + 1);
+  let slow = CommitPlan::select(false, 2, ASYNC_COMMIT_MAX_MUTATION_CNT + 1, false, 0);
   assert!(!slow.one_pc && !slow.async_commit && !slow.is_fast());
   // A pipelined transaction already persisted locks, so both fast shapes stop.
-  let flushed = CommitPlan::select(true, 1, 1);
+  let flushed = CommitPlan::select(true, 1, 1, false, 0);
   assert!(!flushed.one_pc && !flushed.async_commit);
+  // A TiKV 9 shared lock forbids both one-phase and async commit.
+  let shared = CommitPlan::select(false, 1, 1, true, 0);
+  assert!(!shared.one_pc && !shared.async_commit && !shared.is_fast());
+  // Async commit is bounded by secondary-key bytes as well as key count.
+  let wide = CommitPlan::select(false, 2, 2, false, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE + 1);
+  assert!(!wide.one_pc && !wide.async_commit);
+  let exact = CommitPlan::select(false, 2, 2, false, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE);
+  assert!(!exact.one_pc && exact.async_commit);
 }
 
 #[test]
@@ -685,6 +697,9 @@ fn shared_lock_mutation_commits_without_writing_a_value() -> TestResult {
       cluster.get_value(&codec.pack_key(&key), cluster.tso_one()),
       None
     );
+    // A `SharedLock` mutation must use standard two-phase commit even when the
+    // single-region transaction would otherwise qualify for one-phase commit.
+    assert_eq!(cluster.commit_call_cnt(), 1);
     Ok::<(), KvError>(())
   })?;
   Ok(())
