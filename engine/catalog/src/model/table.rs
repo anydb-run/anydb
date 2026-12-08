@@ -480,8 +480,7 @@ impl ObjHeader {
 
   /// Decodes the fixed header from the start of `raw`.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let head = raw.get(..OBJ_HEADER_LEN).ok_or(Error::CorruptValue)?;
-    let wire = ObjHeaderWire::ref_from_bytes(head).map_err(|_| Error::CorruptValue)?;
+    let (wire, _) = ObjHeaderWire::ref_from_prefix(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       table_version: wire.table_version.get(),
       catalog_epoch: wire.catalog_epoch.get(),

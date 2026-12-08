@@ -131,9 +131,6 @@ impl GcLease {
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != GC_LEASE_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = GcLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       owner_id: LeaseOwnerId::new(wire.owner_id),
@@ -178,9 +175,6 @@ impl NodeLease {
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != NODE_LEASE_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = NodeLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       node_id: NodeId::new(wire.node_id.get()).ok_or(Error::CorruptValue)?,
@@ -224,9 +218,6 @@ impl DdlLease {
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != DDL_LEASE_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = DdlLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       owner_id: LeaseOwnerId::new(wire.owner_id),
@@ -316,9 +307,6 @@ impl AdvisoryLock {
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != ADVISORY_LOCK_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = AdvisoryLockWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       owner_id: LeaseOwnerId::new(wire.owner_id),
@@ -358,9 +346,6 @@ impl SubLease {
 
   /// Decodes the fixed-width lease value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != SUB_LEASE_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = SubLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       owner_id: LeaseOwnerId::new(wire.owner_id),
@@ -504,9 +489,6 @@ impl CancelSignal {
 
   /// Decodes the fixed-width signal value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != CANCEL_SIGNAL_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = CancelSignalWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     let auth = match wire.auth {
       0 => CancelAuth::Trusted,

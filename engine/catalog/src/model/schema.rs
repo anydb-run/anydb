@@ -46,9 +46,6 @@ impl SchemaVer {
 
   /// Decodes the fixed-width version value.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != SCHEMA_VER_LEN {
-      return Err(Error::CorruptValue);
-    }
     let wire = SchemaVerWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       version: wire.version.get(),
