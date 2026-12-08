@@ -4,6 +4,12 @@ use anydb_base::SqlArray;
 
 use super::*;
 
+struct SubqueryScope<'a, 'p> {
+  plan: &'a PlanRef<'p>,
+  outer_row: Option<&'a [OwnedDatum]>,
+  slot: &'a SlotValue,
+}
+
 impl PlSessionHost {
   pub(crate) fn run_nested_sql_routine(
     &mut self,
@@ -58,9 +64,11 @@ impl PlSessionHost {
     reference_li: &[SubqueryRef],
   ) -> PlResult<Vec<OwnedDatum>> {
     self.eval_subquery_li_for_refs(
-      plan,
-      outer_row,
-      slot,
+      SubqueryScope {
+        plan,
+        outer_row,
+        slot,
+      },
       slot.subquery_li.clone(),
       reference_li,
       |id| anydb_exec::plan_uses_outer(plan, id) || slot.subquery_li.len() <= id.index(),
@@ -77,18 +85,30 @@ impl PlSessionHost {
     include: impl Fn(PlanId) -> bool,
   ) -> PlResult<Vec<OwnedDatum>> {
     let reference_li = collect_subquery_ref_li(plan);
-    self.eval_subquery_li_for_refs(plan, outer_row, slot, out, &reference_li, include)
+    self.eval_subquery_li_for_refs(
+      SubqueryScope {
+        plan,
+        outer_row,
+        slot,
+      },
+      out,
+      &reference_li,
+      include,
+    )
   }
 
   fn eval_subquery_li_for_refs(
     &mut self,
-    plan: &PlanRef<'_>,
-    outer_row: Option<&[OwnedDatum]>,
-    slot: &SlotValue,
+    scope: SubqueryScope<'_, '_>,
     mut out: Vec<OwnedDatum>,
     reference_li: &[SubqueryRef],
     include: impl Fn(PlanId) -> bool,
   ) -> PlResult<Vec<OwnedDatum>> {
+    let SubqueryScope {
+      plan,
+      outer_row,
+      slot,
+    } = scope;
     if reference_li.is_empty() {
       return Ok(out);
     }
