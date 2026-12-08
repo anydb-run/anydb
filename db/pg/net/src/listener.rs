@@ -45,8 +45,6 @@ pub struct Conn {
   pub peer: Option<SocketAddr>,
   /// Buffered frame channel over the negotiated transport.
   pub stream: PgStream<IoStream>,
-  /// Reusable scratch buffer for encoding outbound backend messages.
-  pub scratch: Vec<u8>,
   /// Client SNI hostname captured during TLS negotiation, if any.
   sni: Option<Box<str>>,
 }
@@ -134,7 +132,6 @@ impl Conn {
     Self {
       peer,
       stream: PgStream::from_idle_prefixed(idle, prefix),
-      scratch: Vec::new(),
       sni: None,
     }
   }
@@ -513,12 +510,7 @@ fn build(
       // Password and SASL frames must stay inside the pre-auth cap until the
       // server has written `AuthenticationOk`.
       stream.limit_unauth();
-      Incoming::Conn(Box::new(Conn {
-        peer,
-        stream,
-        scratch: Vec::new(),
-        sni,
-      }))
+      Incoming::Conn(Box::new(Conn { peer, stream, sni }))
     }
   }
 }

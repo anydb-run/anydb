@@ -6,12 +6,11 @@ use std::{rc::Rc, time::Duration};
 use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
 use anydb_engine_spi::{IdleSessionSpi, SessionIdentity};
 use anydb_net::Shutdown;
-use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::{GucDelta, GucSetting, PgResult};
 use anydb_pg_server::{
   CancelSecret, OVERLAY_INITIAL_CAPACITY, PgIdleSession, Server, SessionOpenSpi,
 };
-use hio::{buf::BufPool, time::sleep};
+use hio::time::sleep;
 use hipstr::LocalHipStr;
 use support::{
   PASSWORD, USER,
@@ -87,8 +86,6 @@ fn dehydration_releases_encoder_scratch_capacity() {
     })),
     prep: None,
     peer: None,
-    cfg: StreamCfg::default(),
-    pool: Rc::new(BufPool::new()),
     idle_timeout_ms: 0,
   };
 
@@ -497,6 +494,82 @@ async fn parked_connection_answers_a_bare_sync_in_place() {
     assert_eq!(expect_value(&mut client).await, "1");
     assert_eq!(expect_command(&mut client).await, "SELECT 1");
     assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+/// A rehydrated session re-parses a named statement on its first use, not for
+/// every entry restored from the overlay.
+#[hio::test]
+async fn restored_statement_reparses_on_first_use_only() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use support::{repl::ProbeOpen, session::Probe};
+
+  let mut config = cfg(true);
+  config.idle_sweep = Duration::from_millis(10);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server = Server::new(config, MockAuth::new(), None).expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_probe = Rc::clone(&probe);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::parse_frame("s", "SELECT 1", &[]));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("parse batch");
+    assert_eq!(expect_tag(&mut client, b'1').await.tag(), b'1');
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(client_probe.borrow().parse_cnt, 1);
+
+    // Park, then resume with a statement that never names the prepared one.
+    sleep(Duration::from_millis(40)).await;
+    client.query("SELECT 1").await.expect("resume query");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(
+      client_probe.borrow().parse_cnt,
+      1,
+      "resume must not re-parse restored statements"
+    );
+
+    // The first bind naming the statement performs the lazy re-parse.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::bind_frame("p", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("p", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("execute batch");
+    assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(
+      client_probe.borrow().parse_cnt,
+      2,
+      "the first bind re-parses the restored statement exactly once"
+    );
     client_stop.trigger();
   };
   hio::join(server_task, client).await;

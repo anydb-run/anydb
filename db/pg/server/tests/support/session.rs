@@ -27,6 +27,12 @@ pub struct Probe {
   pub rollback_cnt: usize,
   /// Number of aborted `COPY FROM STDIN` streams.
   pub copy_in_abort_cnt: usize,
+  /// Number of implicit batches opened.
+  pub begin_batch_cnt: usize,
+  /// Commit flag of every finished pipeline, in order.
+  pub sync_li: Vec<bool>,
+  /// Number of `Parse` calls.
+  pub parse_cnt: usize,
 }
 
 /// Executor mock covering the statements the tests drive.
@@ -284,6 +290,24 @@ impl SqlSessionSpi for MockSession {
     }])
   }
 
+  async fn begin_simple_batch(
+    &mut self,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> PgResult<()> {
+    if let Some(probe) = &self.probe {
+      probe.borrow_mut().begin_batch_cnt += 1;
+    }
+    Ok(())
+  }
+
+  async fn sync(&mut self, commit: bool) -> PgResult<()> {
+    if let Some(probe) = &self.probe {
+      probe.borrow_mut().sync_li.push(commit);
+    }
+    Ok(())
+  }
+
   async fn parse(
     &mut self,
     name: &str,
@@ -294,6 +318,9 @@ impl SqlSessionSpi for MockSession {
   ) -> PgResult<()> {
     if sql.contains("bad") {
       return Err(pg_error("42601", "syntax error at or near \"bad\""));
+    }
+    if let Some(probe) = &self.probe {
+      probe.borrow_mut().parse_cnt += 1;
     }
     self
       .parse_li

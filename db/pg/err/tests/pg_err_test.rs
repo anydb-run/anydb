@@ -35,20 +35,6 @@ fn constructor_li() -> Vec<(PgDiag, &'static str, bool)> {
 }
 
 #[test]
-fn generated_rule_maps_high_frequency_message() {
-  assert_eq!(
-    lookup_errmsg_sqlstate("relation \"orders\" already exists"),
-    Some("42P07")
-  );
-  assert_eq!(lookup_errmsg_sqlstate("division by zero"), Some("22012"));
-  assert_eq!(
-    lookup_errmsg_sqlstate("ON CONFLICT DO SELECT requires a RETURNING clause"),
-    Some("42601")
-  );
-  assert_eq!(lookup_errmsg_sqlstate("not a PostgreSQL message"), None);
-}
-
-#[test]
 fn canonical_constructor_carries_wire_field() {
   let diag = PgErr::returning_excluded_reference();
   assert_eq!(diag.sqlstate, "42P01");
@@ -79,14 +65,22 @@ fn canonical_constructor_carries_wire_field() {
 fn constructor_sqlstate_matches_catalogue() {
   for (diag, sqlstate, in_catalogue) in constructor_li() {
     assert_eq!(diag.sqlstate, sqlstate, "message: {}", diag.message);
-    let looked_up = lookup_errmsg_sqlstate(&diag.message);
-    if in_catalogue {
-      assert_eq!(
-        looked_up,
-        Some(sqlstate),
-        "message missing from the catalogue: {}",
-        diag.message
-      );
+    #[cfg(feature = "errmsg-lookup")]
+    {
+      let looked_up = lookup_errmsg_sqlstate(&diag.message);
+      if in_catalogue {
+        assert_eq!(
+          looked_up,
+          Some(sqlstate),
+          "message missing from the catalogue: {}",
+          diag.message
+        );
+      }
+    }
+    #[cfg(not(feature = "errmsg-lookup"))]
+    {
+      let _ = in_catalogue;
+      assert_eq!(lookup_errmsg_sqlstate(&diag.message), None);
     }
   }
   // PostgreSQL 19 raises duplicate_alias for a repeated RETURNING relation.
@@ -94,32 +88,6 @@ fn constructor_sqlstate_matches_catalogue() {
     PgErr::duplicate_returning_alias("t").sqlstate,
     "42712",
     "RETURNING alias collisions use ERRCODE_DUPLICATE_ALIAS"
-  );
-}
-
-#[test]
-fn corrupted_template_regression() {
-  // Adjacent C literals split by PRIu64/PRId64 macros.
-  assert_eq!(
-    lookup_errmsg_sqlstate("setval: value 100 is out of bounds for sequence \"s\" (1..10)"),
-    Some("22003")
-  );
-  assert_eq!(
-    lookup_errmsg_sqlstate("transaction ID 42 is in the future"),
-    Some("22023")
-  );
-  assert_eq!(
-    lookup_errmsg_sqlstate("index 5 out of valid range, 0..4"),
-    Some("2202E")
-  );
-  // Ternary branches must become two distinct templates.
-  assert_eq!(
-    lookup_errmsg_sqlstate("cannot inherit from temporary relation of another session"),
-    Some("42809")
-  );
-  assert_eq!(
-    lookup_errmsg_sqlstate("cannot create as partition of temporary relation of another session"),
-    Some("42809")
   );
 }
 

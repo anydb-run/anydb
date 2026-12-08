@@ -17,6 +17,7 @@
 //! the bytes it already pulled from the socket and poison the channel.
 
 mod grow;
+mod out;
 
 use core::{cell::Cell, fmt, time::Duration};
 use std::rc::Rc;
@@ -346,7 +347,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
     self.ensure_live()?;
-    if tag == AUTH_TAG && body == [0, 0, 0, 0] {
+    if self.unauth && tag == AUTH_TAG && body == [0, 0, 0, 0] {
       // Every authentication request uses tag `R`; only `AuthenticationOk`
       // carries the four-byte code zero. That message ends the password
       // exchange, so the pre-auth frame cap no longer applies.

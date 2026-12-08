@@ -3,6 +3,135 @@
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Opens the implicit transaction of a new extended-query pipeline.
+  ///
+  /// PostgreSQL wraps one extended-query series ending in `Sync` in a single
+  /// implicit transaction. The first command of the series opens it; `Sync`
+  /// commits or rolls it back. An explicit transaction block is left alone.
+  pub(super) async fn begin_pipeline(&mut self) -> Result<Control> {
+    if self.pipeline_batch
+      || self.txn != TransactionStatus::Idle
+      || self.skip_until_sync
+      || self.copy_in.is_some()
+    {
+      return Ok(Control::Continue);
+    }
+    let budget = self.timeout.statement_budget_now();
+    let abort = self.cancel.token.clone();
+    match timeout::race(
+      self.session.begin_simple_batch(budget, &abort),
+      budget,
+      &abort,
+    )
+    .await
+    {
+      timeout::Race::Done(Ok(())) => self.pipeline_batch = true,
+      timeout::Race::Done(Err(diag)) => {
+        encode::send_error(&mut self.conn, &diag)?;
+        self.skip_until_sync = true;
+        self.sync_txn();
+      }
+      timeout::Race::Abort => {
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.skip_until_sync = true;
+        self.sync_txn();
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
+          self.mark_failed().await;
+        }
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        if kind.is_fatal() {
+          return Ok(Control::Close);
+        }
+        self.rearm_cancel();
+        self.skip_until_sync = true;
+        self.sync_txn();
+      }
+    }
+    Ok(Control::Continue)
+  }
+
+  /// Re-parses one restored statement before its first use in this run.
+  ///
+  /// Returns `false` when the failure was already reported and the pipeline is
+  /// skipping until `Sync`.
+  async fn ensure_stmt_parsed(&mut self, stmt: &str) -> Result<bool> {
+    if !self.pending_parse.contains(stmt) {
+      return Ok(true);
+    }
+    let Some((sql, param_oid_li)) = self
+      .prep
+      .get(stmt)
+      .map(|entry| (entry.sql.clone(), entry.param_oid_li.clone()))
+    else {
+      self.pending_parse.remove(stmt);
+      return Ok(true);
+    };
+    let budget = self.timeout.statement_budget_now();
+    let abort = self.cancel.token.clone();
+    match timeout::race(
+      self
+        .session
+        .parse(stmt, &sql, &param_oid_li, budget, &abort),
+      budget,
+      &abort,
+    )
+    .await
+    {
+      timeout::Race::Done(Ok(())) => {
+        self.pending_parse.remove(stmt);
+        Ok(true)
+      }
+      timeout::Race::Done(Err(diag)) => {
+        self.pending_parse.remove(stmt);
+        self.prep.remove(stmt);
+        self.pipeline_error(diag)?;
+        Ok(false)
+      }
+      timeout::Race::Abort => {
+        if self.shutdown_terminate().await? {
+          return Ok(false);
+        }
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.skip_until_sync = true;
+        self.sync_txn();
+        Ok(false)
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
+          self.mark_failed().await;
+        }
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        self.rearm_cancel();
+        self.skip_until_sync = true;
+        self.sync_txn();
+        Ok(false)
+      }
+    }
+  }
+
   /// Handles `Parse`.
   pub(super) async fn do_parse(
     &mut self,
@@ -32,6 +161,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match raced {
       timeout::Race::Done(Ok(())) => {
         prep_upsert(&mut self.prep, stmt, sql, param_oid_li);
+        self.pending_parse.remove(stmt);
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }
@@ -92,6 +222,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.skip_until_sync {
       return Ok(Control::Continue);
     }
+    if !self.ensure_stmt_parsed(stmt).await? {
+      return Ok(Control::Continue);
+    }
     let req = BindReq {
       portal,
       stmt,
@@ -105,7 +238,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           Some(bound) => *bound = LocalHipStr::from(stmt),
           None => {
             if self.portal_stmt.len() >= PORTAL_LIMIT {
-              self.portal_stmt.clear();
+              let diag = PgDiag::new("54000", "too many portals in this session");
+              return self.pipeline_error(Box::new(diag));
             }
             self
               .portal_stmt
@@ -129,26 +263,31 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(Control::Continue);
     }
     match target {
-      StatementOrPortal::Statement => match self.session.describe_stmt(name).await {
-        Ok(desc) => {
-          let field_li = desc.field_li;
-          let show_key = if field_li.is_empty() {
-            self.show_key_for(name, false)
-          } else {
-            None
-          };
-          encode::send_be(
-            &mut self.conn,
-            &BeMessage::ParameterDescription(Cow::Borrowed(&desc.param_oid_li)),
-          )?;
-          if let Some(key) = show_key {
-            send_show_description(&mut self.conn, &key)
-          } else {
-            send_field_list(&mut self.conn, &field_li)
-          }
+      StatementOrPortal::Statement => {
+        if !self.ensure_stmt_parsed(name).await? {
+          return Ok(Control::Continue);
         }
-        Err(diag) => self.pipeline_error(diag),
-      },
+        match self.session.describe_stmt(name).await {
+          Ok(desc) => {
+            let field_li = desc.field_li;
+            let show_key = if field_li.is_empty() {
+              self.show_key_for(name, false)
+            } else {
+              None
+            };
+            encode::send_be(
+              &mut self.conn,
+              &BeMessage::ParameterDescription(Cow::Borrowed(&desc.param_oid_li)),
+            )?;
+            if let Some(key) = show_key {
+              send_show_description(&mut self.conn, &key)
+            } else {
+              send_field_list(&mut self.conn, &field_li)
+            }
+          }
+          Err(diag) => self.pipeline_error(diag),
+        }
+      }
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
         Ok(field_li) => {
           let show_key = if field_li.is_empty() {
@@ -186,6 +325,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Handles `Execute`.
   pub(super) async fn do_execute(&mut self, portal: &str, max_row: u32) -> Result<Control> {
     if self.skip_until_sync {
+      return Ok(Control::Continue);
+    }
+    if let Some(stmt) = self.portal_stmt.get(portal).cloned()
+      && !self.ensure_stmt_parsed(stmt.as_str()).await?
+    {
       return Ok(Control::Continue);
     }
     let budget = self.timeout.statement_budget_now();
@@ -326,9 +470,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   }
 
   /// Handles `Sync`.
+  ///
+  /// A series that ends cleanly commits its implicit transaction; a series that
+  /// reported an error rolls it back before the next `ReadyForQuery`.
   pub(super) async fn do_sync(&mut self) -> Result<Control> {
+    let commit = !self.skip_until_sync;
+    let had_batch = self.pipeline_batch;
     self.skip_until_sync = false;
     self.in_pipeline = false;
+    self.pipeline_batch = false;
+    if had_batch && let Err(diag) = self.session.sync(commit).await {
+      encode::send_error(&mut self.conn, &diag)?;
+    }
     self.sync_txn();
     if self.txn == TransactionStatus::Idle {
       // Named portals end with their transaction, so the binding hints go too.

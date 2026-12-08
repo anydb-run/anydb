@@ -336,28 +336,3 @@ pub(super) fn send_show_description(conn: &mut Conn, name: &str) -> Result<Contr
   encode::send_row_description(conn, slice::from_ref(&field))?;
   Ok(Control::Continue)
 }
-
-/// Returns true if `sql` contains `;` outside single- or double-quoted strings.
-pub(super) fn has_unquoted_semicolon(sql: &str) -> bool {
-  let mut quote = 0_u8;
-  let raw = sql.as_bytes();
-  let mut idx = 0;
-  while idx < raw.len() {
-    let ch = raw[idx];
-    if quote != 0 {
-      if ch == quote {
-        if raw.get(idx + 1) == Some(&quote) {
-          idx += 2;
-          continue;
-        }
-        quote = 0;
-      }
-    } else if ch == b'\'' || ch == b'"' {
-      quote = ch;
-    } else if ch == b';' {
-      return true;
-    }
-    idx += 1;
-  }
-  false
-}

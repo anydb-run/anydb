@@ -1,9 +1,9 @@
 //! Encoding of backend messages and PostgreSQL diagnostics.
 //!
 //! `pg/proto` owns the byte layout, so this module only chooses the message and
-//! forwards every `PgDiag` field into the matching `ErrorResponse` slot. A
-//! protocol message is encoded into one scratch vector, moved into the channel's
-//! pooled write buffer and dropped; the scratch vector is not retained.
+//! forwards every `PgDiag` field into the matching `ErrorResponse` slot. The
+//! message is encoded straight into the channel's pooled write block, where its
+//! length field is patched in place.
 
 use std::borrow::Cow;
 
@@ -14,7 +14,7 @@ use anydb_pg_proto::{
   FeMessage, FieldDescription, RowBatch, Severity, SqlState, TransactionStatus,
 };
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Reads one frame into `dst`, reusing its allocation across frames.
 pub async fn read_payload_into(
@@ -33,16 +33,6 @@ pub async fn read_payload_into(
     conn.stream.read_frame().await?
   };
   Ok(copy_frame_into(frame, dst))
-}
-
-/// Reads one frame and copies its body out of the channel's read buffer.
-pub async fn read_payload(conn: &mut Conn, managed: bool) -> Result<Option<(u8, Vec<u8>)>> {
-  let mut body = Vec::new();
-  Ok(
-    read_payload_into(conn, managed, &mut body)
-      .await?
-      .map(|tag| (tag, body)),
-  )
 }
 
 /// Completes one ready read into `dst`, reusing its allocation across frames.
@@ -75,17 +65,9 @@ pub fn parse_fe_body<'a>(tag: u8, body: &'a [u8], auth: AuthKind) -> Result<FeMe
   Ok(FeMessage::parse_body(tag, body, auth)?)
 }
 
-/// Queues one backend message, reusing the connection's scratch buffer.
+/// Queues one backend message straight into the pooled write block.
 pub fn send_be(conn: &mut Conn, message: &BeMessage<'_>) -> Result<()> {
-  conn.scratch.clear();
-  message.encode(&mut conn.scratch)?;
-  let Some((&tag, rest)) = conn.scratch.split_first() else {
-    return Err(Error::State("encoded message is empty"));
-  };
-  let Some(body) = rest.get(4..) else {
-    return Err(Error::State("encoded message lacks its length field"));
-  };
-  conn.stream.push_frame(tag, body)?;
+  conn.stream.push_message(message)?;
   Ok(())
 }
 

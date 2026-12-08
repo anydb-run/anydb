@@ -3,6 +3,23 @@
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Sends every notification queued for this session and reports whether any
+  /// frame was written.
+  pub(super) fn send_notification_li(&mut self) -> Result<bool> {
+    let notification_li = self.session.take_notification_li();
+    for item in &notification_li {
+      encode::send_be(
+        &mut self.conn,
+        &BeMessage::NotificationResponse {
+          process_id: item.process_id,
+          channel: item.channel.as_str(),
+          payload: item.payload.as_str(),
+        },
+      )?;
+    }
+    Ok(!notification_li.is_empty())
+  }
+
   /// Dehydrates the session into an idle connection.
   pub(super) async fn finish_idle(mut self) -> Result<RunEnd> {
     if self.shutting_down.get() || self.driver_abort.is_aborted() {
@@ -47,7 +64,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let Ok(state) = conn.into_idle() else {
       return Ok(RunEnd::Closed { pid });
     };
-    let IdleState { io, tls, cfg, pool } = state;
+    let IdleState { io, tls, .. } = state;
     let deep_delay_ms = u64::try_from(deep_idle.as_millis()).unwrap_or(u64::MAX);
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
     let source = AbortSource::new();
@@ -70,8 +87,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         guc: (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta)),
         prep,
         peer,
-        cfg,
-        pool,
         idle_timeout_ms: timeout.effective.idle_session_ms,
       },
       deep_delay_ms,

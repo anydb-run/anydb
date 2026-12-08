@@ -8,10 +8,9 @@ use anydb_base::{Error, Oid, SqlType};
 use anydb_pg_err::OidMap;
 use anydb_pg_proto::{
   AuthKind, BeMessage, BindMessage, CloseMessage, CopyResponse, DescribeMessage, ErrorResponse,
-  ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode, FrameDecoder,
-  PROTOCOL_VERSION_3, ParseMessage, PasswordMessage, ProtoError, ProtocolVersion,
-  SaslInitialResponse, SaslResponse, Severity, SqlState, StartupParamBuilder, StatementOrPortal,
-  TransactionStatus, md5_password,
+  ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode, PROTOCOL_VERSION_3,
+  ParseMessage, PasswordMessage, ProtoError, ProtocolVersion, SaslInitialResponse, SaslResponse,
+  Severity, SqlState, StartupParamBuilder, StatementOrPortal, TransactionStatus, md5_password,
 };
 
 fn fe_round_trip(message: FeMessage<'_>, auth: AuthKind) {
@@ -290,119 +289,6 @@ fn startup_direct_tls_is_not_consumed() {
   let parsed = FeStartupPacket::parse(&mut input).unwrap().unwrap();
   assert_eq!(parsed, FeStartupPacket::SslRequest { direct: true });
   assert_eq!(input, buf.as_slice());
-}
-
-#[test]
-fn frame_decoder_handles_fragmentation_and_coalescing() {
-  let mut buf = Vec::new();
-  FeMessage::Query { query: "one" }.encode(&mut buf).unwrap();
-  FeMessage::Sync.encode(&mut buf).unwrap();
-
-  let mut decoder = FrameDecoder::with_default_limit();
-  decoder.limit_unauth();
-  for chunk in buf.chunks(2) {
-    decoder.feed(chunk).unwrap();
-  }
-  {
-    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
-    assert_eq!(message, FeMessage::Query { query: "one" });
-  }
-  {
-    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
-    assert_eq!(message, FeMessage::Sync);
-  }
-  assert!(decoder.take_fe(AuthKind::Password).unwrap().is_none());
-  assert!(decoder.is_empty());
-}
-
-#[test]
-fn frame_decoder_coalesces_frames_under_tight_limit() {
-  let mut buf = Vec::new();
-  FeMessage::Sync.encode(&mut buf).unwrap();
-  FeMessage::Sync.encode(&mut buf).unwrap();
-  let mut decoder = FrameDecoder::new(buf.len() / 2);
-  decoder.limit_unauth();
-  decoder.feed(&buf).unwrap();
-  {
-    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
-    assert_eq!(message, FeMessage::Sync);
-  }
-  {
-    let message = decoder.take_fe(AuthKind::Password).unwrap().unwrap();
-    assert_eq!(message, FeMessage::Sync);
-  }
-  assert!(decoder.is_empty());
-}
-
-#[test]
-fn frame_decoder_yields_backend_messages() {
-  let mut buf = Vec::new();
-  BeMessage::ReadyForQuery {
-    status: TransactionStatus::Idle,
-  }
-  .encode(&mut buf)
-  .unwrap();
-  BeMessage::CommandComplete { tag: "SELECT 1" }
-    .encode(&mut buf)
-    .unwrap();
-
-  let mut decoder = FrameDecoder::with_default_limit();
-  decoder.feed(&buf).unwrap();
-  {
-    let message = decoder.take_be().unwrap().unwrap();
-    assert_eq!(
-      message,
-      BeMessage::ReadyForQuery {
-        status: TransactionStatus::Idle
-      }
-    );
-  }
-  {
-    let frame = decoder.take_frame().unwrap().unwrap();
-    let message = BeMessage::parse_frame(frame).unwrap();
-    assert_eq!(message, BeMessage::CommandComplete { tag: "SELECT 1" });
-  }
-  assert!(decoder.take_be().unwrap().is_none());
-}
-
-#[test]
-fn frame_decoder_handles_partial_startup() {
-  let mut builder = StartupParamBuilder::new();
-  builder.insert("user", "alice").unwrap();
-  let packet = FeStartupPacket::StartupMessage {
-    version: ProtocolVersion::new(3, 0),
-    param: builder.as_param(),
-  };
-  let mut buf = Vec::new();
-  packet.encode(&mut buf).unwrap();
-
-  let mut decoder = FrameDecoder::with_default_limit();
-  decoder.feed(&buf[..4]).unwrap();
-  assert!(decoder.take_startup().unwrap().is_none());
-  decoder.feed(&buf[4..]).unwrap();
-  {
-    let parsed = decoder.take_startup().unwrap().unwrap();
-    assert_eq!(parsed, packet);
-  }
-  assert!(decoder.is_empty());
-}
-
-#[test]
-fn frame_decoder_enforces_buffer_limit() {
-  let mut decoder = FrameDecoder::new(4);
-  assert!(matches!(
-    decoder.feed(b"123456789"),
-    Err(ProtoError::LengthLimit { .. })
-  ));
-
-  let mut decoder = FrameDecoder::with_default_limit();
-  decoder.limit_unauth();
-  let raw = [b'Q', 0xff, 0xff, 0xff, 0xff];
-  decoder.feed(&raw).unwrap();
-  assert!(matches!(
-    decoder.take_fe(AuthKind::Password),
-    Err(ProtoError::LengthLimit { .. })
-  ));
 }
 
 #[test]

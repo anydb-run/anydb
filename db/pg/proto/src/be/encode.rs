@@ -2,7 +2,7 @@
 
 use super::BeMessage;
 use crate::{
-  buf::write,
+  buf::{WireBuf, write},
   error::{ProtoError, Result},
   startup::{MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN},
 };
@@ -12,7 +12,7 @@ impl<'a> BeMessage<'a> {
   ///
   /// On failure the buffer is truncated back to its starting length, so a
   /// partially written frame never reaches the caller's write queue.
-  pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+  pub fn encode<W: WireBuf + ?Sized>(&self, out: &mut W) -> Result<()> {
     let start = out.len();
     let res = self.encode_inner(out);
     if res.is_err() {
@@ -21,7 +21,7 @@ impl<'a> BeMessage<'a> {
     res
   }
 
-  fn encode_inner(&self, out: &mut Vec<u8>) -> Result<()> {
+  fn encode_inner<W: WireBuf + ?Sized>(&self, out: &mut W) -> Result<()> {
     match self {
       Self::AuthenticationOk => encode_auth(out, 0),
       Self::AuthenticationCleartextPassword => encode_auth(out, 3),
@@ -161,13 +161,13 @@ impl<'a> BeMessage<'a> {
   }
 }
 
-fn encode_auth(out: &mut Vec<u8>, code: i32) -> Result<()> {
+fn encode_auth<W: WireBuf + ?Sized>(out: &mut W, code: i32) -> Result<()> {
   let pos = write::begin(out, Some(b'R'));
   write::i32(out, code);
   write::end(out, pos)
 }
 
-fn encode_auth_data(out: &mut Vec<u8>, code: i32, data: &[u8]) -> Result<()> {
+fn encode_auth_data<W: WireBuf + ?Sized>(out: &mut W, code: i32, data: &[u8]) -> Result<()> {
   let pos = write::begin(out, Some(b'R'));
   write::i32(out, code);
   out.extend_from_slice(data);
