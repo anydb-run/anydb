@@ -13,9 +13,13 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
       // A second independent node over the same MockCluster.
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -25,7 +29,9 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
       )
       .await?;
       // The other node only learns about the DDL through the catalog snapshot.
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
 
       exec(
         &mut sess_b,
@@ -63,7 +69,9 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
         "CREATE TABLE converged (id int8 PRIMARY KEY, v text)",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       exec(
         &mut sess_b,
         "INSERT INTO converged (id, v) VALUES (7, 'ok')",
@@ -89,9 +97,11 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
       let tenant_id = auth.tenant_id;
       let db_id = auth.db_id;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -102,7 +112,9 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
         "CREATE TABLE shared_nopk (node text, seq_no int8)",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
 
       // Node A creates its full set of objects before Node B reloads.
       exec(&mut sess_a, "CREATE SCHEMA sa").await?;
@@ -171,8 +183,12 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
       .await?;
 
       // Both nodes reload from shared catalog tables and must see every object.
-      assert!(node_a.reload_catalog(TimeoutBudget::empty()).await?);
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_a
+        .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+        .await?;
+      node_b
+        .reload_db(tenant_id, db_id, TimeoutBudget::empty())
+        .await?;
 
       {
         let dir_a = node_a.dir.borrow();
@@ -304,7 +320,9 @@ fn concurrent_same_name_ddl_is_rejected() -> TestResult {
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(&mut sess_a, "CREATE TABLE dup_t (id int8)").await?;
@@ -335,7 +353,7 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -345,7 +363,9 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE FUNCTION dup_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
 
       // Policy: node B has no local memory of node A's policy yet.
       exec(
@@ -370,7 +390,9 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE POLICY dup_policy ON dup_t USING (true)",
       )
       .await?;
-      assert!(node_a.reload_catalog(TimeoutBudget::empty()).await?);
+      node_a
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         scalar(
           &exec(
@@ -405,7 +427,9 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE TRIGGER dup_trigger AFTER INSERT ON dup_t FOR EACH ROW EXECUTE FUNCTION dup_trg()",
       )
       .await?;
-      assert!(node_a.reload_catalog(TimeoutBudget::empty()).await?);
+      node_a
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         scalar(
           &exec(
@@ -440,7 +464,9 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE FUNCTION dup_fn(x int8) RETURNS int8 LANGUAGE sql AS 'SELECT x + 1'",
       )
       .await?;
-      assert!(node_a.reload_catalog(TimeoutBudget::empty()).await?);
+      node_a
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         scalar(
           &exec(

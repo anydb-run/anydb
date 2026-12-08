@@ -19,7 +19,7 @@ use anydb_kv::KvBackend;
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_CATALOG_NAME};
 use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_tenant::{
-  AuthLookup as TenantAuthLookup, TenantMeta, TenantPlane, TenantRole, TiKvTenantStore,
+  AuthLookup as TenantAuthLookup, RoleMember, TenantMeta, TenantPlane, TenantRole, TiKvTenantStore,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -32,6 +32,21 @@ const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
 
 /// Per-core tenant plane over the shared TiKV-backed `<prefix>_sys` store.
 pub type EmbedTenantPlane = TenantPlane<TiKvTenantStore<KvBackend>, TiKvTenantStore<KvBackend>>;
+
+/// Cached roles, memberships and database descriptors of one tenant.
+///
+/// A login reuses this snapshot instead of firing `list_role_li`,
+/// `list_role_member_li` and `list_database_li` on every connection. It is
+/// dropped only by a tenant invalidation or a database DDL of that tenant.
+#[derive(Debug)]
+pub(crate) struct TenantSnapshot {
+  /// Live roles of the tenant.
+  pub role_li: Vec<TenantRole>,
+  /// Role membership edges of the tenant.
+  pub role_member_li: Vec<RoleMember>,
+  /// Database descriptors of the tenant.
+  pub database_li: Vec<DatabaseMeta>,
+}
 
 /// PostgreSQL authentication adapter over one worker core's tenant plane.
 #[derive(Clone)]
@@ -120,52 +135,32 @@ impl PgTenantAuth {
 
   /// Resolves the PostgreSQL database row named by the login.
   ///
-  /// A cold core first rescans the tenant database prefix, then caches the
-  /// resolved identifier in the directory. The role scope is enforced after the
-  /// row is read, so a tenant-scoped role cannot reach a sibling database.
-  async fn resolve_database(
-    &self,
+  /// The tenant database list comes from the cached tenant snapshot, so a
+  /// repeated login of a `DatabaseScoped` role performs no control-plane RPC.
+  fn resolve_database<'a>(
     role: &TenantRole,
     name: &str,
     tenant_id: TenantId,
-  ) -> Result<DatabaseMeta, BaseError> {
-    let db_id = if name.is_empty() {
-      role.allowed_db_id.ok_or(BaseError::Auth)?
-    } else {
-      let cached = self.engine.dir.borrow().database(tenant_id, name);
-      match cached {
-        Some(db_id) => db_id,
-        None => {
-          let db_li = self
-            .engine
-            .catalog
-            .list_database_li(tenant_id, TimeoutBudget::empty())
-            .await?;
-          let found = db_li
-            .into_iter()
-            .find(|db| db.name.as_str() == name)
-            .ok_or(BaseError::Catalog("database"))?;
-          // Cache the full descriptor, not just the name, so `pg_database`
-          // keeps `datistemplate`, `datallowconn` and `datdba` accurate on a
-          // cold core.
-          self
-            .engine
-            .dir
-            .borrow_mut()
-            .insert_database_meta(tenant_id, found.clone());
-          found.db_id
-        }
-      }
-    };
+    snapshot: &'a TenantSnapshot,
+  ) -> Result<&'a DatabaseMeta, BaseError> {
     if !role.can_login {
       return Err(BaseError::Auth);
     }
-    let database = self
-      .engine
-      .catalog
-      .get_database(tenant_id, db_id, TimeoutBudget::empty())
-      .await?
-      .ok_or(BaseError::Catalog("database"))?;
+    let database = if name.is_empty() {
+      let db_id = role.allowed_db_id.ok_or(BaseError::Auth)?;
+      snapshot
+        .database_li
+        .iter()
+        .find(|db| db.db_id == db_id)
+        .ok_or(BaseError::Catalog("database"))?
+    } else {
+      snapshot
+        .database_li
+        .iter()
+        .find(|db| db.name.as_str() == name)
+        .ok_or(BaseError::Catalog("database"))?
+    };
+    let _ = tenant_id;
     if !database.allow_connections {
       return Err(BaseError::Auth);
     }
@@ -173,58 +168,86 @@ impl PgTenantAuth {
     // tenant even though the role row names one home database. Non-superusers
     // may open their assigned database, databases they own, or databases whose
     // owner/grantee role they are a member of.
-    if !self.role_can_access_db(tenant_id, role, &database).await? {
+    if !role_can_access_db(role, database, snapshot) {
       return Err(BaseError::Auth);
     }
     Ok(database)
   }
+}
 
-  async fn role_can_access_db(
+impl EngineCtx {
+  /// Returns the cached role, membership and database snapshot of one tenant.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first control-plane read failure.
+  pub(crate) async fn tenant_snapshot(
     &self,
     tenant_id: TenantId,
-    role: &TenantRole,
-    database: &DatabaseMeta,
-  ) -> Result<bool, BaseError> {
-    // Only tenant-wide scopes may open every database without an explicit
-    // boundary. A database-scoped role with `allowed_db_id == None` has no
-    // direct access at all; ownership or a granted role membership is
-    // required below.
-    if matches!(
-      role.scope,
-      RoleScope::ClusterSuperuser | RoleScope::TenantAdmin
-    ) || database.owner_role_id == role.role_id
-      || role.allowed_db_id == Some(database.db_id)
-    {
-      return Ok(true);
+    budget: TimeoutBudget,
+  ) -> crate::Result<Rc<TenantSnapshot>> {
+    if let Some(snapshot) = self.tenant_cache.borrow().get(&tenant_id) {
+      return Ok(Rc::clone(snapshot));
     }
-    let store = self.engine.tenant_store().map_err(|_| BaseError::Auth)?;
-    let member_li = store
-      .list_role_member_li(tenant_id, TimeoutBudget::empty())
-      .await?;
-    let role_li = store
-      .list_role_li(tenant_id, TimeoutBudget::empty())
-      .await?;
-    let mut visited: HashSet<RoleId> = HashSet::new();
-    let mut queue = vec![role.role_id];
-    visited.insert(role.role_id);
-    while let Some(cur) = queue.pop() {
-      for m in &member_li {
-        if m.engine == EngineKind::Pg && m.member_id == cur && visited.insert(m.role_id) {
-          if m.role_id == database.owner_role_id
-            || role_li.iter().any(|r| {
-              r.engine == EngineKind::Pg
-                && r.role_id == m.role_id
-                && r.allowed_db_id == Some(database.db_id)
-            })
-          {
-            return Ok(true);
-          }
-          queue.push(m.role_id);
+    let store = self.tenant_store()?;
+    let role_li = store.list_role_li(tenant_id, budget).await?;
+    let role_member_li = store.list_role_member_li(tenant_id, budget).await?;
+    let database_li = self.catalog.list_database_li(tenant_id, budget).await?;
+    let snapshot = Rc::new(TenantSnapshot {
+      role_li,
+      role_member_li,
+      database_li,
+    });
+    self
+      .tenant_cache
+      .borrow_mut()
+      .insert(tenant_id, Rc::clone(&snapshot));
+    Ok(snapshot)
+  }
+
+  /// Drops the cached tenant snapshot after a database DDL of that tenant.
+  pub fn invalidate_tenant_cache(&self, tenant_id: TenantId) {
+    self.tenant_cache.borrow_mut().remove(&tenant_id);
+  }
+}
+
+/// Whether `role` may open `database` through ownership or membership.
+fn role_can_access_db(
+  role: &TenantRole,
+  database: &DatabaseMeta,
+  snapshot: &TenantSnapshot,
+) -> bool {
+  // Only tenant-wide scopes may open every database without an explicit
+  // boundary. A database-scoped role with `allowed_db_id == None` has no
+  // direct access at all; ownership or a granted role membership is required.
+  if matches!(
+    role.scope,
+    RoleScope::ClusterSuperuser | RoleScope::TenantAdmin
+  ) || database.owner_role_id == role.role_id
+    || role.allowed_db_id == Some(database.db_id)
+  {
+    return true;
+  }
+  let mut visited: HashSet<RoleId> = HashSet::new();
+  let mut queue = vec![role.role_id];
+  visited.insert(role.role_id);
+  while let Some(cur) = queue.pop() {
+    for m in &snapshot.role_member_li {
+      if m.engine == EngineKind::Pg && m.member_id == cur && visited.insert(m.role_id) {
+        if m.role_id == database.owner_role_id
+          || snapshot.role_li.iter().any(|r| {
+            r.engine == EngineKind::Pg
+              && r.role_id == m.role_id
+              && r.allowed_db_id == Some(database.db_id)
+          })
+        {
+          return true;
         }
+        queue.push(m.role_id);
       }
     }
-    Ok(false)
   }
+  false
 }
 
 impl EngineAuthSpi for PgTenantAuth {
@@ -239,29 +262,46 @@ impl EngineAuthSpi for PgTenantAuth {
     if abort.is_aborted() {
       return Err(BaseError::Canceled);
     }
-    self
-      .engine
-      .sync_catalog_if_dirty()
-      .await
-      .map_err(|_| BaseError::Auth)?;
     let effective = self.effective_req(req);
     let tenant_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
     let tenant_id = tenant_lookup.identity.tenant_id;
-    let role = self
+    let snapshot = self
       .engine
-      .tenant_store()
-      .map_err(|_| BaseError::Auth)?
-      .get_role(
-        tenant_id,
-        EngineKind::Pg,
-        tenant_lookup.identity.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?
+      .tenant_snapshot(tenant_id, timeout)
+      .await
+      .map_err(|_| BaseError::Auth)?;
+    let role = snapshot
+      .role_li
+      .iter()
+      .find(|role| role.role_id == tenant_lookup.identity.role_id)
       .ok_or(BaseError::Auth)?;
-    let database = self
-      .resolve_database(&role, req.database_name, tenant_id)
-      .await?;
+    let database = Self::resolve_database(role, req.database_name, tenant_id, &snapshot)?;
+    {
+      let mut dir = self.engine.dir.borrow_mut();
+      for db in &snapshot.database_li {
+        dir.insert_database_meta(tenant_id, db.clone());
+      }
+    }
+    self
+      .engine
+      .ensure_db_loaded(tenant_id, database.db_id, timeout)
+      .await
+      .map_err(|_| BaseError::Auth)?;
+    // Tenant-wide startup role defaults live under the tenant's anchor
+    // database; load it once so a login to another database still applies
+    // `ALTER ROLE ... IN DATABASE ... SET role`.
+    if let Some(anchor) = snapshot
+      .database_li
+      .iter()
+      .min_by_key(|meta| meta.db_id.get())
+      .filter(|meta| meta.db_id != database.db_id)
+    {
+      self
+        .engine
+        .ensure_db_loaded(tenant_id, anchor.db_id, timeout)
+        .await
+        .map_err(|_| BaseError::Auth)?;
+    }
     let role_cap = tenant_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,

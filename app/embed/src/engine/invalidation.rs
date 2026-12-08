@@ -122,11 +122,10 @@ impl From<WatchEvent> for RuntimeInvalidation {
 impl EngineCtx {
   /// Applies one committed invalidation without echoing it back onto `inv_tx`.
   ///
-  /// Returns the local catalog epoch after the invalidation was applied.
+  /// Returns the epoch of the targeted database, or zero for a full wipe.
   #[inline]
   pub fn apply_invalidation(&self, msg: impl Into<RuntimeInvalidation>) -> u64 {
-    self.apply_runtime_invalidation(msg.into());
-    self.catalog_epoch.get()
+    self.apply_runtime_invalidation(msg.into())
   }
 
   /// Applies one CDC invalidation carrying optional committed `value` bytes.
@@ -158,10 +157,16 @@ impl EngineCtx {
   }
 
   /// Applies every cache handler selected by one compact invalidation key.
-  pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) {
+  ///
+  /// Every arm addresses exactly the scope it names; a database or table event
+  /// never advances a peer database epoch and never touches a sibling tenant.
+  pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) -> u64 {
     let ts = msg.commit_ts;
     match msg.key {
-      InvalidationKey::All => self.clear_metadata(msg.new_epoch, ts),
+      InvalidationKey::All => {
+        self.clear_metadata(msg.new_epoch, ts);
+        0
+      }
       InvalidationKey::Table {
         tenant_id,
         db_id,
@@ -169,122 +174,117 @@ impl EngineCtx {
         table_id,
         new_epoch,
       } => {
-        self.apply_catalog(CatalogInvalidation::Table {
+        let inv = CatalogInvalidation::Table {
           tenant_id: tenant_id.get(),
           db_id: db_id.get(),
           schema_id: schema_id.get(),
           table_id: table_id.get(),
           new_epoch,
-        });
-        let _ = self.invalidate_table_auto_id(tenant_id.get(), db_id.get(), table_id.get());
-        let _ = self
-          .tier2
-          .invalidate_partition_table(tenant_id, db_id, table_id.get());
+        };
+        self.apply_catalog_invalidation(inv);
+        self.evict_table_scope(tenant_id, db_id, table_id);
+        self.advance_db_epoch(tenant_id, db_id, new_epoch)
       }
       InvalidationKey::Database { tenant_id, db_id } => {
-        self.apply_catalog(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
-        let _ = self.invalidate_auto_id_db(tenant_id.get(), db_id.get());
-        let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
+        self
+          .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
+        self.evict_db_scope(tenant_id, db_id);
+        self.advance_db_epoch(tenant_id, db_id, 0)
       }
       InvalidationKey::Schema {
         tenant_id,
         db_id,
         schema_id,
       } => {
-        self.apply_catalog(CatalogInvalidation::schema(
+        self.apply_catalog_invalidation(CatalogInvalidation::schema(
           tenant_id.get(),
           db_id.get(),
           schema_id.get(),
         ));
-        let _ = self.tier2.invalidate_partition_db(tenant_id, db_id);
+        // Evicting the database is a superset of one schema and still stays
+        // inside the named scope.
+        self.evict_db_scope(tenant_id, db_id);
+        self.advance_db_epoch(tenant_id, db_id, 0)
       }
       InvalidationKey::Tenant { tenant_id } => {
-        // A tenant-plane change covers role, policy, and membership rows; keep
-        // per-table/per-sequence `AutoIdCache` windows intact unless a database
-        // or sequence itself is invalidated.
-        self.schema_fence_lease.borrow_mut().clear();
+        // A tenant-plane change covers role, membership and database rows, so
+        // only this tenant's identity caches are dropped.
         let _ = self.catalog.cache().remove_tenant(tenant_id.get());
-        let _ = self.advance_catalog_epoch(0);
+        self.dir.borrow_mut().evict_tenant(tenant_id);
+        self.tenant_cache.borrow_mut().remove(&tenant_id);
+        let db_li: Vec<DatabaseId> = self
+          .db_state
+          .borrow()
+          .keys()
+          .filter_map(|(tenant, db)| (*tenant == tenant_id).then_some(*db))
+          .collect();
+        for db_id in db_li {
+          self.advance_db_epoch(tenant_id, db_id, 0);
+        }
         self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
         let _ = self.tier2.invalidate_partition_tenant(tenant_id);
+        self.lock_wake.signal();
+        0
       }
       InvalidationKey::TenantName { name_hash } => {
         self.invalidate_tenant_plane_li(TenantInvalidation::name_hash(name_hash, ts));
+        0
       }
       InvalidationKey::AutoId {
         tenant_id,
         db_id,
         seq_id,
         watermark,
-      } => match watermark {
-        Some(wm) => self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm),
-        None => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
-      },
+      } => {
+        match watermark {
+          Some(wm) => {
+            self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm);
+          }
+          None => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
+        }
+        self.db_epoch(tenant_id, db_id)
+      }
       InvalidationKey::Partition {
         tenant_id,
         db_id,
         table_id,
       } => {
-        // A partition change carries no schema, so every schema entry of the
-        // table is evicted instead of a synthetic `schema_id = 0` miss.
         let _ = self
           .catalog
           .cache()
           .remove_table_id(tenant_id, db_id, table_id);
-        let _ = self.advance_catalog_epoch(0);
-        let _ = self
-          .tier2
-          .invalidate_partition_table(tenant_id, db_id, table_id.get());
+        self.evict_table_scope(tenant_id, db_id, table_id);
+        self.advance_db_epoch(tenant_id, db_id, 0)
       }
     }
   }
 
-  /// Applies one catalog invalidation and returns the advanced local epoch.
-  fn apply_catalog(&self, msg: CatalogInvalidation) -> u64 {
-    // A committed DDL or CDC invalidation makes every prior verification
-    // stale immediately, before any statement can reuse its lease.
-    self.schema_fence_lease.borrow_mut().clear();
+  /// Applies one catalog invalidation to the L1 cache and the local proof.
+  fn apply_catalog_invalidation(&self, msg: CatalogInvalidation) {
     self.catalog.cache().apply_invalidation(msg);
-    let new_epoch = match msg {
-      CatalogInvalidation::All { new_epoch } | CatalogInvalidation::Table { new_epoch, .. } => {
-        new_epoch
-      }
-      CatalogInvalidation::Schema { .. } | CatalogInvalidation::Database { .. } => 0,
-    };
-    self.advance_catalog_epoch(new_epoch)
-  }
-
-  /// Advances the local catalog epoch and marks the directory stale.
-  fn advance_catalog_epoch(&self, new_epoch: u64) -> u64 {
-    // The in-memory directory caches table, view, and sequence metadata, so
-    // any remote DDL - not only a full-catalog event - requires a reload.
-    self.dir_dirty.set(true);
-    let next = self.catalog_epoch.get().saturating_add(1).max(new_epoch);
-    self.catalog_epoch.set(next);
-    next
+    if let Some(validator) = &self.schema_validator {
+      validator.apply_invalidation(msg);
+    }
+    self.lock_wake.signal();
   }
 
   /// Clears every metadata cache after a full invalidation.
   fn clear_metadata(&self, new_epoch: u64, commit_ts: Tso) {
-    self.schema_fence_lease.borrow_mut().clear();
-    let _ = self.apply_catalog(CatalogInvalidation::All { new_epoch });
+    let inv = CatalogInvalidation::All { new_epoch };
+    self.catalog.cache().apply_invalidation(inv);
+    if let Some(validator) = &self.schema_validator {
+      validator.apply_invalidation(inv);
+    }
+    let db_li: Vec<(TenantId, DatabaseId)> = self.db_state.borrow().keys().copied().collect();
+    for (tenant_id, db_id) in db_li {
+      self.evict_db_scope(tenant_id, db_id);
+      self.advance_db_epoch(tenant_id, db_id, new_epoch);
+    }
+    self.tenant_cache.borrow_mut().clear();
     self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
     self.clear_auto_id();
     let _ = self.tier2.clear_partition();
-  }
-
-  /// Drops every cached auto-increment window of one table.
-  fn invalidate_table_auto_id(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
-    let cache = &self.auto_id.0;
-    let user = cache.invalidate_table(tenant_id, db_id, table_id);
-    user.saturating_add(self.sys_id.invalidate_table(tenant_id, db_id, table_id))
-  }
-
-  /// Drops every cached auto-increment window of one database.
-  fn invalidate_auto_id_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    let cache = &self.auto_id.0;
-    let user = cache.invalidate_db(tenant_id, db_id);
-    user.saturating_add(self.sys_id.invalidate_db(tenant_id, db_id))
+    self.lock_wake.signal();
   }
 
   /// Drops one exact auto-increment window decoded from `SYS_AUTOID`.

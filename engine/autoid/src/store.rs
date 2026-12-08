@@ -266,22 +266,44 @@ impl AutoIdStore for MemAutoIdStore {
   }
 }
 
+/// Ownership conversion accepted by [`TiKvAutoIdStore::new`].
+///
+/// A caller that already owns a client passes it directly; a legacy caller that
+/// keeps the client behind an `Rc` hands over one cheap handle clone. The store
+/// itself always owns a plain `B`.
+pub trait IntoAutoIdClient<B> {
+  /// Converts `self` into the owned client.
+  fn into_client(self) -> B;
+}
+
+impl<B: KvClient> IntoAutoIdClient<B> for B {
+  #[inline]
+  fn into_client(self) -> B {
+    self
+  }
+}
+
+impl<B: KvClient> IntoAutoIdClient<B> for Rc<B> {
+  #[inline]
+  fn into_client(self) -> B {
+    (*self).clone()
+  }
+}
+
 /// TiKV-backed watermark store running directly on `SYS_AUTOID`.
 ///
 /// The store owns one cloneable client handle instead of borrowing a shared
-/// `Rc`, matching `TiKvUsageStore`. The constructor still accepts the caller's
-/// `Rc` and clones the handle out of it, because every transaction client is a
-/// cheap cloneable handle.
+/// `Rc`, matching `TiKvUsageStore`.
 pub struct TiKvAutoIdStore<B: KvClient> {
   client: B,
 }
 
 impl<B: KvClient> TiKvAutoIdStore<B> {
-  /// Binds the store to one transaction client.
+  /// Binds the store to one owned transaction client.
   #[inline]
-  pub fn new(client: Rc<B>) -> Self {
+  pub fn new(client: impl IntoAutoIdClient<B>) -> Self {
     Self {
-      client: (*client).clone(),
+      client: client.into_client(),
     }
   }
 }

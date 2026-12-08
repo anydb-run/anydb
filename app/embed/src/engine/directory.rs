@@ -1,8 +1,8 @@
-//! In-memory catalog directory lookup and mutation.
+//! Lazy per-database catalog view lookup and mutation.
 
 use super::*;
 
-impl CatalogDirectory {
+impl TenantCatalog {
   /// Records one tenant.
   pub fn insert_tenant(&mut self, name: &str, tenant_id: TenantId) {
     self
@@ -501,11 +501,6 @@ impl CatalogDirectory {
     self.sequence_map.insert(key, entry);
   }
 
-  /// Last persisted sequence specification known to this directory.
-  pub(crate) fn persisted_seq_map(&self) -> &HashMap<SchemaObjectKey, SequenceSpecSig> {
-    &self.persisted_seq_map
-  }
-
   /// Looks up a sequence state by schema and name.
   pub fn sequence_in(
     &self,
@@ -732,54 +727,5 @@ impl CatalogDirectory {
   #[inline]
   pub fn tenant_cnt(&self) -> usize {
     self.tenant_by_name.len()
-  }
-
-  /// Atomically replaces the in-memory directory from a decoded cluster snapshot.
-  pub(crate) fn apply_loaded(&mut self, img: &LoadedCatalog) {
-    self.tenant_by_name.clear();
-    self.tenant_name.clear();
-    for (name, id) in &img.tenant_li {
-      self.insert_tenant(name, *id);
-    }
-    self.db_by_name.clear();
-    self.db_name.clear();
-    self.db_meta.clear();
-    self.schema_map.clear();
-    self.schema_by_name.clear();
-    for (tid, name, db_id) in &img.db_li {
-      self.insert_database(*tid, name, *db_id);
-    }
-    for (tid, meta) in &img.db_meta_li {
-      self.insert_database_meta(*tid, meta.clone());
-    }
-    for (tid, schema) in &img.schema_li {
-      self.insert_schema(*tid, schema.clone());
-    }
-    self.table_by_name.clear();
-    self.table_id_index.clear();
-    for (tid, db_id, name, tbl) in &img.table_li {
-      self.insert_table(*tid, *db_id, name.clone(), tbl.clone());
-    }
-    self.view_map.clear();
-    for (tid, db_id, entry) in &img.view_li {
-      self.insert_view(*tid, *db_id, entry.clone());
-    }
-    self.sequence_map.clear();
-    self.persisted_seq_map.clear();
-    for (tid, db_id, entry) in &img.sequence_li {
-      self.insert_sequence(*tid, *db_id, entry.clone());
-    }
-    self.enum_map.clear();
-    for (tid, db_id, item) in &img.enum_li {
-      self.insert_enum(*tid, *db_id, item.clone());
-    }
-    self.publication_map.clear();
-    for (tid, db_id, entry) in &img.pub_li {
-      self.insert_publication(*tid, *db_id, entry.clone());
-    }
-    self.subscription_map.clear();
-    for (tid, db_id, entry) in &img.sub_li {
-      self.insert_subscription(*tid, *db_id, entry.clone());
-    }
   }
 }

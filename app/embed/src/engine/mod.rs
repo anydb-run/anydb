@@ -3,23 +3,23 @@
 mod acl;
 mod catalog_view;
 mod directory;
+mod directory_db;
 mod id;
 mod invalidation;
+mod lazy;
 mod persist;
 mod runtime;
 mod subscription;
 mod table;
 mod tenant;
 mod util;
+mod wake;
 
-use core::{
-  cell::{Cell, RefCell},
-  mem::take,
-};
+use core::cell::{Cell, RefCell};
 use std::{
   collections::BTreeMap,
   rc::{Rc, Weak},
-  time::{Duration, Instant},
+  time::Instant,
 };
 
 pub(crate) use acl::{
@@ -31,14 +31,14 @@ use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
 };
 use anydb_base::{
-  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, RoleId,
-  RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
+  RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
   TimeoutCeiling, UsageSlice, now_ms,
 };
 use anydb_catalog::{
-  CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta,
-  EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, SchemaFence, TableExtList,
-  TableMeta, TenantPolicy,
+  AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
+  DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, SchemaFence,
+  SchemaValidator, TableExtList, TableMeta, TenantPolicy,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
@@ -82,11 +82,11 @@ pub use util::seed_id;
 #[cfg(feature = "mock")]
 pub(crate) use util::{mock_backend, resolve_mock_keyspace};
 pub(crate) use util::{overload_match_score, seed_oid, unique_node_id};
+pub(crate) use wake::LocalLockWake;
 
 use crate::{
-  advisory::AdvisoryCoordinator,
-  auth::EmbedTenantPlane,
-  catalog_store::{self, LoadedCatalog},
+  auth::{EmbedTenantPlane, TenantSnapshot},
+  catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, SessionActivity},
   config::{AnyDbConfig, GrpcCompression},
   error::{Error, Result},
@@ -96,6 +96,15 @@ use crate::{
   sql::EmbedTable,
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot, SqlRoutine, Tier2State},
 };
+
+/// Lease lifetime granted to one advisory-lock holder, in milliseconds.
+pub(crate) const ADVISORY_LOCK_TTL_MS: u64 = 60_000;
+
+/// Lifetime of one locally verified descriptor proof, in milliseconds.
+///
+/// The proof only skips the commit-time catalog read; it never weakens the
+/// durable fence, which a live lease still rechecks on expiry.
+pub(crate) const SCHEMA_VALIDATOR_TTL_MS: u64 = 200;
 
 /// Logical identifier of the default `public` schema.
 pub const PUBLIC_SCHEMA_ID: u64 = 1;
@@ -203,12 +212,14 @@ impl SequenceSpecSig {
   }
 }
 
-/// Name index that maps the login namespace onto numeric identifiers.
+/// Lazily populated per-database catalog view of one core.
 ///
-/// The catalog keys tenants and databases by id, while a login names them. The
-/// directory is the single mutable name table of one core.
+/// The catalog keys tenants and databases by id, while a login names them. This
+/// view holds only the databases a session actually touched; every entry is
+/// loaded on demand from [`catalog_store::load_database`] and evicted with a
+/// scope-local invalidation, so one tenant never pays for a peer's metadata.
 #[derive(Debug, Default)]
-pub struct CatalogDirectory {
+pub struct TenantCatalog {
   tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
   tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
   db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
@@ -354,7 +365,7 @@ impl Drop for SequenceEvalGuard {
 pub(crate) struct SequenceRuntime {
   auto_id: Rc<AutoIdCache>,
   catalog: Rc<Catalog<KvBackend>>,
-  dir: Rc<RefCell<CatalogDirectory>>,
+  dir: Rc<RefCell<TenantCatalog>>,
   sequence: Rc<RefCell<SequenceState>>,
 }
 
@@ -363,7 +374,7 @@ impl SequenceRuntime {
   fn new(
     auto_id: Rc<AutoIdCache>,
     catalog: Rc<Catalog<KvBackend>>,
-    dir: Rc<RefCell<CatalogDirectory>>,
+    dir: Rc<RefCell<TenantCatalog>>,
     sequence: Rc<RefCell<SequenceState>>,
   ) -> Self {
     Self {
@@ -538,11 +549,23 @@ impl SequenceRuntime {
 
 /// One core's engine handles.
 type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
+/// Cached login snapshot of one tenant.
+type TenantSnapshotMap = HashMap<TenantId, Rc<TenantSnapshot>>;
+/// Local DDL invalidation producer forwarded to the Infra core.
+type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
+/// Lazy load state of every database a session touched.
+type DbStateMap = HashMap<(TenantId, DatabaseId), DbState>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
 type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
 
-/// Verified schema-fence timestamps keyed by `(table_id, table_version)`.
-type SchemaFenceLease = HashMap<(u64, u64), Instant>;
+/// Lazy load state and invalidation epoch of one `(tenant_id, db_id)`.
+#[derive(Debug, Clone, Copy, Default)]
+struct DbState {
+  /// Monotonic epoch bumped by every scoped invalidation.
+  epoch: u64,
+  /// Whether the database objects are resident in the tenant catalog.
+  loaded: bool,
+}
 
 /// One local backend registered for cross-node cancellation.
 pub(crate) struct CancelReg {
@@ -551,10 +574,6 @@ pub(crate) struct CancelReg {
   /// Secret a `CancelAuth::WireSecret` signal must reproduce, if any.
   pub wire_secret: Option<Vec<u8>>,
 }
-/// How long a verified descriptor version skips the commit-time fence check.
-#[doc(hidden)]
-pub const SCHEMA_FENCE_LEASE: Duration = Duration::from_millis(200);
-
 pub struct EngineCtx {
   /// Node identifier stamped into usage messages.
   pub node_id: u32,
@@ -572,8 +591,8 @@ pub struct EngineCtx {
   pub sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<KvBackend>>>,
   /// Executor state shared by statements of this core.
   pub exec: ExecContext<PgDialect, NoSysViewProvider>,
-  /// Login name table of this core.
-  pub dir: Rc<RefCell<CatalogDirectory>>,
+  /// Lazily loaded per-database catalog view of this core.
+  pub dir: Rc<RefCell<TenantCatalog>>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
   pub acl: RefCell<PgAclState>,
   /// Cluster handle used to open more clients on this thread.
@@ -605,21 +624,18 @@ pub struct EngineCtx {
   pub tso: EmbedTso,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: RefCell<HashMap<TableId, TableStore>>,
-  /// Recently verified `(table_id, table_version)` fences.
-  ///
-  /// Only a real TiKV target uses the lease; every mock cluster keeps the
-  /// commit-time check so deterministic tests still observe DDL races.
-  schema_fence_lease: RefCell<SchemaFenceLease>,
+  /// Zero-RPC, lease-backed descriptor version proof of this node.
+  pub(crate) schema_validator: Option<Rc<SchemaValidator>>,
   /// Worker counters exposed by `/metrics`.
   pub metric: Rc<RuntimeMetric>,
   /// Worker sink forwarding usage slices to the Infra core.
   pub usage_sink: RefCell<Option<UsageSink>>,
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
-  inv_tx: RefCell<Option<MAsyncTx<mpmc::Ring<CatalogInvalidation>>>>,
-  /// Monotonic local catalog epoch bumped on DDL / invalidation.
-  catalog_epoch: Cell<u64>,
-  /// Whether this core received an invalidation requiring an object-level catalog reload.
-  dir_dirty: Cell<bool>,
+  inv_tx: RefCell<Option<InvalidationTx>>,
+  /// Per-database lazy load state and invalidation epochs.
+  db_state: RefCell<DbStateMap>,
+  /// Per-tenant role, membership and database snapshot used by login.
+  pub(crate) tenant_cache: RefCell<TenantSnapshotMap>,
   /// Pending dropped table ranges queued for GC safe-point drain.
   gc_queue: RefCell<GcQueue>,
   /// Shared online DDL executor of this core, created on first use.
@@ -628,11 +644,13 @@ pub struct EngineCtx {
   usage_committed: RefCell<UsageBucketMap>,
   /// PL/pgSQL, trigger, partition, row-security and `NOTIFY` state of this core.
   pub tier2: Tier2State,
-  /// Per-core advisory-lease cache for sessions of this core.
+  /// Per-core advisory-lease manager for sessions of this core.
   ///
   /// The durable authority is `SYS_ADVISORY_LOCK` arbitrated through TiKV CAS;
   /// this handle only tracks the leases those sessions currently hold.
-  pub advisory: Rc<AdvisoryCoordinator>,
+  pub advisory: Rc<AdvisoryLockManager<KvBackend>>,
+  /// Local release signal woken by every advisory unlock of this process.
+  pub(crate) lock_wake: Rc<LocalLockWake>,
   /// Cached cluster activity and replication rows.
   pub cluster_view: RefCell<ClusterViewState>,
   /// Backend signals staged for the asynchronous catalog writer.
@@ -670,65 +688,54 @@ pub struct EngineCtx {
 }
 
 /// Whether the lease map still holds a verification younger than the lease.
-fn lease_is_fresh(lease: &RefCell<SchemaFenceLease>, key: (u64, u64), now: Instant) -> bool {
-  lease
-    .borrow()
-    .get(&key)
-    .is_some_and(|verified| now.duration_since(*verified) < SCHEMA_FENCE_LEASE)
-}
-
 impl EngineCtx {
-  /// Whether `fence` was verified within the lease on a real TiKV target.
+  /// Whether the node-local lease proof accepts `fence` at `now`.
   ///
-  /// A mock cluster always reports false so tests that inject DDL races keep
-  /// checking the descriptor version on every commit.
-  pub(crate) fn is_schema_fence_fresh(&self, fence: &SchemaFence, now: Instant) -> bool {
-    if self.real_client.is_none() {
-      return false;
-    }
-    lease_is_fresh(
-      &self.schema_fence_lease,
-      (fence.table_id.get(), fence.version),
-      now,
-    )
+  /// The validator is zero-RPC: a live lease whose applied version equals the
+  /// planned descriptor version skips the commit-time catalog read entirely.
+  pub fn is_schema_fence_fresh(&self, fence: &SchemaFence, _now: Instant) -> bool {
+    self
+      .schema_validator
+      .as_ref()
+      .is_some_and(|validator| validator.check(fence, now_ms()).is_ok())
   }
 
   /// Records one successful commit-time verification of `fence`.
-  pub(crate) fn record_schema_fence_verified(&self, fence: &SchemaFence, now: Instant) {
-    if self.real_client.is_none() {
+  ///
+  /// The proof is a short-lived node lease carrying the verified version, so a
+  /// later commit can reuse it until the TTL elapses or an invalidation raises
+  /// the applied floor.
+  pub fn record_schema_fence_verified(&self, fence: &SchemaFence, _now: Instant) {
+    let Some(validator) = &self.schema_validator else {
       return;
+    };
+    let now = now_ms();
+    let lease = anydb_catalog::NodeLease {
+      node_id: validator.node_id(),
+      owner_id: LeaseOwnerId::new(self.node_owner_raw()),
+      expire_ts_ms: now.saturating_add(SCHEMA_VALIDATOR_TTL_MS),
+      applied_schema_ver: fence.version,
+      oldest_active_start_ts: 0,
+    };
+    if validator.observe_lease(&lease, now) {
+      validator.apply_ver(fence.version);
     }
+  }
+
+  /// Whether the node-local schema proof lease is still live.
+  #[doc(hidden)]
+  pub fn schema_validator_live(&self) -> bool {
     self
-      .schema_fence_lease
-      .borrow_mut()
-      .insert((fence.table_id.get(), fence.version), now);
+      .schema_validator
+      .as_ref()
+      .is_some_and(|validator| validator.lease_live(now_ms()))
   }
 
-  /// Seeds one verified fence timestamp, bypassing the real-client gate.
-  #[doc(hidden)]
-  pub fn seed_schema_fence_lease(&self, table_id: u64, version: u64, at: Instant) {
-    self
-      .schema_fence_lease
-      .borrow_mut()
-      .insert((table_id, version), at);
-  }
-
-  /// Whether the lease map still holds a fresh verification for `table_id`.
-  #[doc(hidden)]
-  pub fn schema_fence_lease_fresh(&self, table_id: u64, version: u64, now: Instant) -> bool {
-    lease_is_fresh(&self.schema_fence_lease, (table_id, version), now)
-  }
-
-  /// Live fence-lease entry count.
-  #[doc(hidden)]
-  pub fn schema_fence_lease_cnt(&self) -> usize {
-    self.schema_fence_lease.borrow().len()
-  }
-
-  /// Gate-aware freshness probe used by tests.
-  #[doc(hidden)]
-  pub fn schema_fence_checked_fresh(&self, fence: &SchemaFence, now: Instant) -> bool {
-    self.is_schema_fence_fresh(fence, now)
+  /// Attaches the current node-local fence proof to a transaction.
+  pub(crate) fn attach_schema_validator(&self, txn: &mut SqlTxn) {
+    if let Some(validator) = &self.schema_validator {
+      txn.attach_schema_validator(Rc::clone(validator));
+    }
   }
 }
 

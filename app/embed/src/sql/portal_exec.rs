@@ -57,7 +57,7 @@ impl EmbedSqlSession {
             .prepared
             .get(&bound.stmt)
             .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
-          let epoch = self.engine.catalog_epoch();
+          let epoch = self.catalog_epoch();
           let hit = prepared
             .cached_plan
             .as_ref()
@@ -100,7 +100,7 @@ impl EmbedSqlSession {
               let bound_plan = Rc::clone(&entry.plan);
               let fast = entry.point_fast.clone();
               let update = entry.point_update.clone();
-              let epoch = self.engine.catalog_epoch();
+              let epoch = self.catalog_epoch();
               if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
                 prepared.cached_plan = Some(CachedPlan {
                   epoch,
@@ -152,12 +152,12 @@ impl EmbedSqlSession {
             }
             self
               .engine
-              .reload_catalog(budget)
+              .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
               .await
               .map_err(store_diag)?;
             let catalog = self.catalog_snapshot(budget).await?;
             let entry = self.bind_cached(&catalog, &trimmed_sql)?;
-            let epoch = self.engine.catalog_epoch();
+            let epoch = self.catalog_epoch();
             if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
               prepared.cached_plan = Some(CachedPlan {
                 epoch,

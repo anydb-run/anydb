@@ -13,8 +13,8 @@ impl SqlSessionSpi for EmbedSqlSession {
       && !self.engine.tier2.is_listening(self.tier2_id)
       && self.cursor.is_empty()
       && !self.engine.advisory.session_holds(
-        self.auth.tenant_id,
-        self.auth.db_id,
+        self.auth.tenant_id.get(),
+        self.auth.db_id.get(),
         self.advisory_session(),
       )
   }
@@ -149,10 +149,10 @@ impl SqlSessionSpi for EmbedSqlSession {
     let needs_cluster_view = Self::needs_cluster_view(text);
     self
       .engine
-      .sync_catalog_if_dirty_budget(timeout)
+      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, timeout)
       .await
       .map_err(store_diag)?;
-    let epoch = self.engine.catalog_epoch();
+    let epoch = self.catalog_epoch();
     if let Some(entry) = self.lookup_plan_cache(epoch, text) {
       let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
       let cached_plan = Some(CachedPlan {
@@ -228,7 +228,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       }
       return Ok(());
     }
-    let mut epoch = self.engine.catalog_epoch();
+    let mut epoch = self.catalog_epoch();
     let mut bind_res = self.bind_cached(&catalog, text);
     // A plan cached before a remote DDL can name a dropped table or column.
     // Reloading the snapshot and binding once more turns that transient miss
@@ -238,10 +238,13 @@ impl SqlSessionSpi for EmbedSqlSession {
       && self.txn_state == TransactionStatus::Idle
       && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN)
     {
-      let _ = self.engine.reload_catalog(timeout).await;
+      let _ = self
+        .engine
+        .reload_db(self.auth.tenant_id, self.auth.db_id, timeout)
+        .await;
       self.cached_catalog = None;
       catalog = self.catalog_snapshot(timeout).await?;
-      epoch = self.engine.catalog_epoch();
+      epoch = self.catalog_epoch();
       bind_res = self.bind_cached(&catalog, text);
     }
     let (

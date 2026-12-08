@@ -29,7 +29,7 @@ use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::time::sleep;
 
 use crate::{
-  engine::{CatalogDirectory, DEFAULT_SCHEMA_ID},
+  engine::{DEFAULT_SCHEMA_ID, TenantCatalog},
   sql::pinned,
 };
 
@@ -87,7 +87,7 @@ pub struct EmbedReplBackend {
   catalog: Rc<Catalog<KvBackend>>,
   tenant_id: u64,
   db_id: u64,
-  dir: Option<Rc<RefCell<CatalogDirectory>>>,
+  dir: Option<Rc<RefCell<TenantCatalog>>>,
   real_client: Option<TiKvClient>,
   real_pd: Option<Rc<PdClient>>,
   cdc: Rc<RefCell<Option<EmbedCdc>>>,
@@ -156,7 +156,7 @@ impl EmbedReplBackend {
 
   /// Attaches the name directory used to resolve physical table templates and publications.
   #[must_use]
-  pub fn with_dir(mut self, dir: Rc<RefCell<CatalogDirectory>>) -> Self {
+  pub fn with_dir(mut self, dir: Rc<RefCell<TenantCatalog>>) -> Self {
     self.dir = Some(dir);
     self
   }

@@ -35,7 +35,12 @@ impl EngineCtx {
     );
     self
       .catalog
-      .put_table_with_ext(&embed.meta, self.catalog_epoch.get(), &ext_li, budget)
+      .put_table_with_ext(
+        &embed.meta,
+        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
+        &ext_li,
+        budget,
+      )
       .await?;
     self.table_store.borrow_mut().remove(&embed.meta.table_id);
     Ok(())
@@ -71,7 +76,12 @@ impl EngineCtx {
     );
     self
       .catalog
-      .put_table_with_ext(&embed.meta, self.catalog_epoch.get(), &ext_li, budget)
+      .put_table_with_ext(
+        &embed.meta,
+        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
+        &ext_li,
+        budget,
+      )
       .await?;
     self.table_store.borrow_mut().remove(&embed.meta.table_id);
     Ok(())
@@ -110,7 +120,12 @@ impl EngineCtx {
     );
     self
       .catalog
-      .put_table_with_ext(meta, self.catalog_epoch.get(), &ext_li, budget)
+      .put_table_with_ext(
+        meta,
+        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
+        &ext_li,
+        budget,
+      )
       .await?;
     self.table_store.borrow_mut().remove(&meta.table_id);
     Ok(())
@@ -145,7 +160,12 @@ impl EngineCtx {
     );
     self
       .catalog
-      .put_table_with_ext(meta, self.catalog_epoch.get(), &ext_li, budget)
+      .put_table_with_ext(
+        meta,
+        self.db_epoch(embed.meta.tenant_id, embed.meta.db_id),
+        &ext_li,
+        budget,
+      )
       .await?;
     self.table_store.borrow_mut().remove(&meta.table_id);
     Ok(())
@@ -229,7 +249,7 @@ impl EngineCtx {
     let (commit_ts, committed_li) = catalog_store::put_table_with_gc(
       &self.catalog,
       meta,
-      self.catalog_epoch.get(),
+      self.db_epoch(meta.tenant_id, meta.db_id),
       ext_li,
       task_li,
       budget,
@@ -332,7 +352,7 @@ impl EngineCtx {
     self
       .catalog
       .move_table_bundle(
-        (src_schema, self.catalog_epoch.get()),
+        (src_schema, self.db_epoch(tenant_id, db_id)),
         &embed.meta,
         &ext_li,
         &meta_move_li,

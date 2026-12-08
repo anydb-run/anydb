@@ -57,7 +57,7 @@ fn stale_plan_commit_is_rejected_by_the_schema_fence() -> TestResult {
       .catalog
       .put_table_with_ext(
         &meta,
-        engine.catalog_epoch(),
+        engine.db_epoch(tenant, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )
@@ -251,7 +251,7 @@ fn child_partition_target_is_fenced_at_commit() -> TestResult {
       .catalog
       .put_table_with_ext(
         &child,
-        engine.catalog_epoch(),
+        engine.db_epoch(tenant, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )

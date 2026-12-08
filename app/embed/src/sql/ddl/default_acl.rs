@@ -96,7 +96,7 @@ pub(super) async fn exec_alter_default_privileges(
     .await
     .map_err(store_diag)?;
   }
-  engine.bump_catalog_epoch();
+  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
   Ok(())
 }
 
@@ -145,7 +145,7 @@ pub(super) async fn sync_role_default_guc(
       target.name,
     );
   }
-  engine.bump_catalog_epoch();
+  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
   Ok(())
 }
 
@@ -163,7 +163,7 @@ pub(super) async fn mark_db_acl_strict(
   catalog_store::persist_db_acl_strict(&engine.catalog, tenant_id, db_id, budget)
     .await
     .map_err(store_diag)?;
-  engine.bump_catalog_epoch();
+  engine.bump_catalog_epoch(tenant_id, db_id, None);
   Ok(())
 }
 

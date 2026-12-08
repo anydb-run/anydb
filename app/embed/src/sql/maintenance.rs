@@ -80,7 +80,7 @@ pub(super) struct AnalyzeSpec {
 
 /// Resolves one parsed relation path against the catalog directory.
 pub(super) fn analyze_relation<'a>(
-  dir: &'a CatalogDirectory,
+  dir: &'a TenantCatalog,
   tenant_id: TenantId,
   db_id: DatabaseId,
   part_li: &[String],

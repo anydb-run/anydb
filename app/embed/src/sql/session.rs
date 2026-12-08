@@ -3,6 +3,12 @@
 use super::{prelude::*, *};
 
 impl EmbedSqlSession {
+  /// Current invalidation epoch of the session's database.
+  #[inline]
+  pub(super) fn catalog_epoch(&self) -> u64 {
+    self.engine.db_epoch(self.auth.tenant_id, self.auth.db_id)
+  }
+
   /// Opens a session for one authenticated login.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx>, auth: SessionIdentity) -> Self {
@@ -504,19 +510,24 @@ impl EmbedSqlSession {
     &mut self,
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
+    let tenant_id = self.auth.tenant_id;
+    let db_id = self.auth.db_id;
     self
       .engine
-      .sync_catalog_if_dirty_budget(budget)
+      .ensure_db_loaded(tenant_id, db_id, budget)
       .await
       .map_err(store_diag)?;
-    let epoch = self.engine.catalog_epoch();
+    self
+      .engine
+      .ensure_tenant_dbs_loaded(tenant_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.db_epoch(tenant_id, db_id);
     if self.cached_epoch == epoch
       && let Some(cached) = &self.cached_catalog
     {
       return Ok(Rc::clone(cached));
     }
-    let tenant_id = self.auth.tenant_id;
-    let db_id = self.auth.db_id;
     let database = self
       .engine
       .catalog
@@ -538,21 +549,19 @@ impl EmbedSqlSession {
         is_template: false,
         allow_connections: true,
       });
-    let tenant_store = self.engine.tenant_store().map_err(store_diag)?;
-    let role_li = tenant_store
-      .list_role_li(tenant_id, budget)
+    let snapshot = self
+      .engine
+      .tenant_snapshot(tenant_id, budget)
       .await
       .map_err(store_diag)?;
-    let raw_member_li = tenant_store
-      .list_role_member_li(tenant_id, budget)
-      .await
-      .map_err(store_diag)?;
+    let role_li = snapshot.role_li.clone();
     let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
     for role in &role_li {
       role_name_by_id.insert(role.role_id, role.name.clone());
     }
-    let role_member_li = raw_member_li
-      .into_iter()
+    let role_member_li = snapshot
+      .role_member_li
+      .iter()
       .filter_map(|member| {
         let grant_name = role_name_by_id.get(&member.role_id)?.clone();
         let member_name = role_name_by_id.get(&member.member_id)?.clone();

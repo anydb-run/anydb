@@ -181,6 +181,9 @@ async fn rollback_created_database(
     .delete_database(auth.tenant_id, db_id, budget)
     .await;
   engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
+  engine.invalidate_tenant_cache(auth.tenant_id);
+  engine.evict_db_scope(auth.tenant_id, db_id);
+  let _ = engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
   engine.tier2.drop_db_state(auth.tenant_id, db_id);
   {
     let mut reg = engine.plugin_reg.borrow_mut();
@@ -271,8 +274,9 @@ pub(super) async fn exec_alter_database(
   engine
     .dir
     .borrow_mut()
-    .insert_database_meta(auth.tenant_id, db_meta);
-  engine.bump_catalog_epoch();
+    .insert_database_meta(auth.tenant_id, db_meta.clone());
+  engine.bump_catalog_epoch(auth.tenant_id, db_meta.db_id, None);
+  engine.invalidate_tenant_cache(auth.tenant_id);
   Ok(())
 }
 
@@ -534,6 +538,9 @@ pub(super) async fn exec_drop_database(
       .await
       .map_err(store_diag)?;
     engine.dir.borrow_mut().drop_database(auth.tenant_id, db_id);
+    engine.invalidate_tenant_cache(auth.tenant_id);
+    engine.evict_db_scope(auth.tenant_id, db_id);
+    let _ = engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
     // Evict every per-database cache after the durable rows are gone, so a
     // database recreated under the same name starts from empty state and the
     // shared extension registry releases installations no other DB references.

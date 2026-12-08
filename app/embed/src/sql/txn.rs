@@ -9,12 +9,14 @@ impl EmbedSqlSession {
     let _ = self
       .engine
       .advisory
-      .release_xact(
-        self.auth.tenant_id,
-        self.auth.db_id,
+      .release_transaction(
+        self.auth.tenant_id.get(),
+        self.auth.db_id.get(),
         self.advisory_session(),
+        TimeoutBudget::empty(),
       )
       .await;
+    self.engine.lock_wake.signal();
   }
 
   /// Backend process id exposed to `pg_backend_pid` and advisory locks.
@@ -273,7 +275,9 @@ impl EmbedSqlSession {
       }
     }
     if registered {
-      self.engine.bump_catalog_epoch();
+      self
+        .engine
+        .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
       self.cached_catalog = None;
     }
     result
@@ -652,7 +656,7 @@ impl EmbedSqlSession {
     if let Some(ts) = snapshot_ts {
       cfg = cfg.with_snapshot_ts(ts);
     }
-    match &self.engine.real_client {
+    let mut txn = match &self.engine.real_client {
       Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
         .await
         .map_err(store_diag),
@@ -668,7 +672,9 @@ impl EmbedSqlSession {
       None => Err(store_diag(EmbedError::Config(String::from(
         "no TiKV client is attached to this engine",
       )))),
-    }
+    }?;
+    self.engine.attach_schema_validator(&mut txn);
+    Ok(txn)
   }
 }
 

@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Builds the node-local schema proof and the process-unique lease owner.
+///
+/// `max(1)` makes the node identifier non-zero, so the validator is always
+/// available without an `unwrap` or a panic path.
+fn node_proof(node_id: u32) -> (Option<Rc<SchemaValidator>>, LeaseOwnerId) {
+  let owner_id = LeaseOwnerId::new(node_owner_raw_of(node_id));
+  let validator =
+    NodeId::new(u64::from(node_id).max(1)).map(|id| Rc::new(SchemaValidator::new(id, owner_id)));
+  (validator, owner_id)
+}
+
+/// Deterministic lease owner bytes of one node identity.
+fn node_owner_raw_of(node_id: u32) -> [u8; 16] {
+  let mut raw = [0_u8; 16];
+  raw[..4].copy_from_slice(&node_id.to_be_bytes());
+  raw
+}
+
 impl EngineCtx {
   /// Builds a mock-backed engine context.
   ///
@@ -15,14 +33,14 @@ impl EngineCtx {
     let catalog = Rc::new(Catalog::new(mock_backend(&cluster, &keyspace))?);
     let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
+        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
     ));
     let sys_id = Rc::new(
       SysIdAllocator::new(
-        TiKvAutoIdStore::new(Rc::new(mock_backend(&cluster, &keyspace))),
+        TiKvAutoIdStore::new(mock_backend(&cluster, &keyspace)),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
@@ -30,7 +48,15 @@ impl EngineCtx {
     let exec = ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem);
     let tso = EmbedTso::Mock(TsoBatcher::new(cluster.clone()));
     let (plugin_reg, plugin_host) = init_plugin_set();
-    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), 1));
+    let (schema_validator, lease_owner) = node_proof(1);
+    let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
+      Rc::clone(&catalog),
+      schema_validator
+        .as_ref()
+        .map(|validator| validator.node_id()),
+      lease_owner,
+      ADVISORY_LOCK_TTL_MS,
+    ));
     Ok(Self {
       node_id: 1,
       core_id: Cell::new(0),
@@ -38,7 +64,7 @@ impl EngineCtx {
       auto_id,
       sys_id,
       exec,
-      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       cluster,
       real_client: None,
@@ -52,17 +78,18 @@ impl EngineCtx {
       region_cache: LocalRegionCache::new(1024),
       tso,
       table_store: RefCell::new(HashMap::default()),
-      schema_fence_lease: RefCell::new(HashMap::default()),
+      schema_validator,
       metric: Rc::new(RuntimeMetric::new()),
       usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
-      catalog_epoch: Cell::new(1),
-      dir_dirty: Cell::new(false),
+      db_state: RefCell::new(HashMap::default()),
+      tenant_cache: RefCell::new(HashMap::default()),
       gc_queue: RefCell::new(GcQueue::new()),
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
+      lock_wake: Rc::new(LocalLockWake::new()),
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
@@ -128,14 +155,14 @@ impl EngineCtx {
     let catalog = Rc::new(Catalog::new(KvBackend::TiKv(client.clone()))?);
     let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(
-        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
+        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
     ));
     let sys_id = Rc::new(
       SysIdAllocator::new(
-        TiKvAutoIdStore::new(Rc::new(KvBackend::TiKv(client.clone()))),
+        TiKvAutoIdStore::new(KvBackend::TiKv(client.clone())),
         cfg.autoid,
       )
       .map_err(Error::AutoId)?,
@@ -146,7 +173,15 @@ impl EngineCtx {
     let tso = EmbedTso::Real(transport.clone());
     let (plugin_reg, plugin_host) = init_plugin_set();
     let node_id = cfg.node_id.unwrap_or_else(unique_node_id);
-    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
+    let (schema_validator, lease_owner) = node_proof(node_id);
+    let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
+      Rc::clone(&catalog),
+      schema_validator
+        .as_ref()
+        .map(|validator| validator.node_id()),
+      lease_owner,
+      ADVISORY_LOCK_TTL_MS,
+    ));
     let ctx = Self {
       node_id,
       core_id: Cell::new(0),
@@ -154,7 +189,7 @@ impl EngineCtx {
       auto_id,
       sys_id,
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
-      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       #[cfg(feature = "mock")]
       cluster,
@@ -169,17 +204,18 @@ impl EngineCtx {
       region_cache: LocalRegionCache::new(1024),
       tso,
       table_store: RefCell::new(HashMap::default()),
-      schema_fence_lease: RefCell::new(HashMap::default()),
+      schema_validator,
       metric: Rc::new(RuntimeMetric::new()),
       usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
-      catalog_epoch: Cell::new(1),
-      dir_dirty: Cell::new(false),
+      db_state: RefCell::new(HashMap::default()),
+      tenant_cache: RefCell::new(HashMap::default()),
       gc_queue: RefCell::new(GcQueue::new()),
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
+      lock_wake: Rc::new(LocalLockWake::new()),
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
@@ -194,7 +230,6 @@ impl EngineCtx {
       plugin_host,
       tenant_plane_li: RefCell::new(Vec::new()),
     };
-    let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
     Ok(ctx)
   }
 
@@ -213,27 +248,35 @@ impl EngineCtx {
     // same storage cluster, so it must carry its own node identity.
     let node_id = unique_node_id();
     let catalog = Rc::new(Catalog::new(mock_backend(&self.cluster, &self.keyspace))?);
-    let advisory = Rc::new(AdvisoryCoordinator::new(Rc::clone(&catalog), node_id));
+    let (schema_validator, lease_owner) = node_proof(node_id);
+    let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
+      Rc::clone(&catalog),
+      schema_validator
+        .as_ref()
+        .map(|validator| validator.node_id()),
+      lease_owner,
+      ADVISORY_LOCK_TTL_MS,
+    ));
     Ok(Self {
       node_id,
       core_id: Cell::new(0),
       catalog,
       auto_id: Rc::new(AutoIdCache::new(
         BoundedAutoIdCache::new(
-          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
+          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
           cfg.autoid,
         )
         .map_err(Error::AutoId)?,
       )),
       sys_id: Rc::new(
         SysIdAllocator::new(
-          TiKvAutoIdStore::new(Rc::new(mock_backend(&self.cluster, &self.keyspace))),
+          TiKvAutoIdStore::new(mock_backend(&self.cluster, &self.keyspace)),
           cfg.autoid,
         )
         .map_err(Error::AutoId)?,
       ),
       exec: ExecContext::new(TimeoutBudget::empty()).with_work_mem(cfg.work_mem),
-      dir: Rc::new(RefCell::new(CatalogDirectory::default())),
+      dir: Rc::new(RefCell::new(TenantCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       cluster: self.cluster.clone(),
       real_client: self.real_client.clone(),
@@ -247,17 +290,18 @@ impl EngineCtx {
       region_cache: LocalRegionCache::new(1024),
       tso: self.tso.clone(),
       table_store: RefCell::new(HashMap::default()),
-      schema_fence_lease: RefCell::new(HashMap::default()),
+      schema_validator,
       metric: Rc::clone(&self.metric),
       usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
-      catalog_epoch: Cell::new(self.catalog_epoch.get()),
-      dir_dirty: Cell::new(true),
+      db_state: RefCell::new(HashMap::default()),
+      tenant_cache: RefCell::new(HashMap::default()),
       gc_queue: RefCell::new(GcQueue::new()),
       ddl_exec: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
+      lock_wake: Rc::clone(&self.lock_wake),
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
@@ -319,7 +363,7 @@ impl EngineCtx {
   /// Returns the transaction-begin failure.
   pub async fn begin_aux_txn(&self, budget: TimeoutBudget) -> Result<SqlTxn> {
     let cfg = SqlTxnCfg::new().with_budget(budget);
-    let txn = match &self.real_client {
+    let mut txn = match &self.real_client {
       Some(client) => SqlTxn::begin_tikv(client.clone(), cfg).await?,
       #[cfg(feature = "mock")]
       None => SqlTxn::begin_mock(self.cluster.clone(), self.keyspace.clone(), cfg).await?,
@@ -330,6 +374,7 @@ impl EngineCtx {
         )));
       }
     };
+    self.attach_schema_validator(&mut txn);
     Ok(txn)
   }
 

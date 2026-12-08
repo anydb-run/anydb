@@ -12,7 +12,7 @@ use anydb::{
   AnyDbConfig, EngineCtx, PgTenantAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT},
 };
-use anydb_base::{EngineKind, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::{ListenerCfg, NetListener, Shutdown};
@@ -267,14 +267,14 @@ fn cross_core_invalidation_updates_epoch_without_echoing() -> TestResult {
   let engine = EngineCtx::new_mock(&AnyDbConfig::default())?;
   let (tx, rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
   engine.set_invalidation_tx(tx);
-  let epoch1 = engine.bump_catalog_epoch();
+  let tenant = TenantId::new(1);
+  let db = DatabaseId::new(1);
+  let epoch1 = engine.bump_catalog_epoch(tenant, db, None);
   let sent = rx.try_recv()?;
-  assert_eq!(sent, CatalogInvalidation::All { new_epoch: epoch1 });
+  assert_eq!(sent, CatalogInvalidation::database(tenant.get(), db.get()));
 
-  let applied = engine.apply_invalidation(CatalogInvalidation::All {
-    new_epoch: epoch1 + 5,
-  });
-  assert_eq!(applied, epoch1 + 5);
+  let applied = engine.apply_invalidation(CatalogInvalidation::database(tenant.get(), db.get()));
+  assert_eq!(applied, epoch1 + 1);
   assert!(
     rx.try_recv().is_err(),
     "apply_invalidation must never echo invalidations back to inv_tx"

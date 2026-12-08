@@ -11,8 +11,6 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, AnyDbInstance, QueryOutcome};
-#[cfg(feature = "builtin_all")]
-use anydb_base::TimeoutBudget;
 use anydb_base::{OwnedDatum, SqlType};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
@@ -430,7 +428,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
     )?;
     assert!(dropped.row_li.is_empty());
 
-    assert!(instance.engine().reload_catalog(TimeoutBudget::empty()).await?);
+
     let restored = sql(
       session
         .execute("SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'")

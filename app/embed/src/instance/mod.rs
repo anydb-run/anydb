@@ -39,11 +39,10 @@ pub use topology::{
 };
 
 use crate::{
-  advisory::ADVISORY_LOCK_TTL_MS,
   auth::{PgTenantAuth, auth_diag, session_identity},
   cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
-  engine::{EngineCtx, RuntimeInvalidation},
+  engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
   sql::util::unix_now_ms,
 };
@@ -225,10 +224,9 @@ impl AnyDbInstance {
     } else {
       let ctx = EngineCtx::new_real(&cfg).await?;
       ctx.apply_plugin_set(plugin_set)?;
-      // Capture the feed start before the catalog reload, so an object event
-      // committed between boot and the snapshot is replayed, never skipped.
+      // Capture the feed start before any database is loaded lazily, so an
+      // object event committed between boot and the first load is replayed.
       let start_ts = Tso::new(ctx.tso.tso().await?);
-      let _ = ctx.reload_catalog(TimeoutBudget::empty()).await?;
       (ctx, start_ts)
     };
     let engine = Rc::new(engine);

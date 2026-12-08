@@ -1,6 +1,6 @@
 //! Stateless global identifier allocation across independent compute nodes.
 
-use std::{error, rc::Rc};
+use std::error;
 
 use anydb_autoid::{AutoIdCfg, AutoIdKind, SYS_DOMAIN_FLAG, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
@@ -16,7 +16,7 @@ fn allocator(cluster: &MockCluster) -> Result<TestAllocator, TestError> {
   let codec = cluster.codec("anydb")?;
   let client = MockTiKvClient::new(cluster.clone(), codec);
   Ok(SysIdAllocator::new(
-    TiKvAutoIdStore::new(Rc::new(client)),
+    TiKvAutoIdStore::new(client),
     AutoIdCfg::default(),
   )?)
 }

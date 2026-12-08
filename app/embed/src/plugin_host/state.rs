@@ -8,9 +8,6 @@ pub(crate) type MetaLoc = (SchemaId, u64);
 pub(crate) type ExtMap = HashMap<String, PersistedExtension>;
 /// Extension locators of one database keyed by lower-case object name.
 pub(crate) type MetaLocMap = HashMap<String, MetaLoc>;
-/// Snapshot key of one persisted C function: scope, name and argument types.
-pub(crate) type CFuncSigKey = (PluginScope, String, Vec<SqlType>);
-
 /// Runtime extension state owned by exactly one [`PluginScope`].
 ///
 /// The compiled-in [`anydb_plugin_spi::BuiltinCatalog`] is shared by every
@@ -51,9 +48,6 @@ impl EmbedDbState {
       .cloned()
   }
 }
-
-pub(crate) type ExtRow = (TenantId, DatabaseId, SchemaId, u64, PersistedExtension);
-pub(crate) type CFuncRow = (TenantId, DatabaseId, SchemaId, u64, PersistedCFunc);
 
 /// Persistent record of an installed extension stored inside `SYS_META_EXT`.
 #[derive(Debug, Clone, PartialEq, Eq)]

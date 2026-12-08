@@ -1,0 +1,271 @@
+//! Lazy per-database catalog loading and scope-local invalidation.
+//!
+//! A core never mirrors the whole cluster. The first statement of a session
+//! loads exactly the `(tenant_id, db_id)` it names, and every invalidation
+//! evicts only the database or table it addresses. Caches of sibling tenants
+//! and databases are never touched.
+
+use super::*;
+use crate::tier2::{HnswEntrySnapshot, RestoreHooks};
+
+impl EngineCtx {
+  /// Monotonic invalidation epoch of one `(tenant_id, db_id)`.
+  #[inline]
+  pub fn db_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .map_or(0, |state| state.epoch)
+  }
+
+  /// Whether one database is already resident in the tenant catalog.
+  #[inline]
+  pub fn db_loaded(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
+    self
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .is_some_and(|state| state.loaded)
+  }
+
+  /// Advances one database epoch without touching any peer scope.
+  pub(crate) fn advance_db_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, floor: u64) -> u64 {
+    let mut state = self.db_state.borrow_mut();
+    let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.epoch = entry.epoch.saturating_add(1).max(floor);
+    entry.epoch
+  }
+
+  /// Publishes one scoped local DDL invalidation to the other worker cores.
+  ///
+  /// The local core already mutated its own view, so this only advances the
+  /// local epoch and forwards the targeted message. It never evicts local state
+  /// and never emits [`CatalogInvalidation::All`].
+  pub fn bump_catalog_epoch(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: Option<TableId>,
+  ) -> u64 {
+    let msg = match table_id {
+      Some(table_id) => CatalogInvalidation::Table {
+        tenant_id: tenant_id.get(),
+        db_id: db_id.get(),
+        schema_id: 0,
+        table_id: table_id.get(),
+        new_epoch: 0,
+      },
+      None => CatalogInvalidation::database(tenant_id.get(), db_id.get()),
+    };
+    let next = self.advance_db_epoch(tenant_id, db_id, 0);
+    if let Some(tx) = self.inv_tx.borrow().as_ref() {
+      let _ = tx.try_send(msg);
+    }
+    next
+  }
+
+  /// Loads one database on demand, returning whether it was cold.
+  ///
+  /// The caller must own no `dir` borrow across the await.
+  pub async fn ensure_db_loaded(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    if self.db_loaded(tenant_id, db_id) {
+      return Ok(false);
+    }
+    let Some(loaded) =
+      catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?
+    else {
+      return Ok(false);
+    };
+    self.apply_loaded_db(tenant_id, db_id, loaded);
+    Ok(true)
+  }
+
+  /// Forces one database to reload from storage after a stale-schema retry.
+  pub async fn reload_db(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    self.evict_db_scope(tenant_id, db_id);
+    self.ensure_db_loaded(tenant_id, db_id, budget).await
+  }
+
+  /// Populates the tenant database name index used by `pg_database`.
+  ///
+  /// Only the named tenant is scanned, never the whole cluster.
+  pub async fn ensure_tenant_dbs_loaded(
+    &self,
+    tenant_id: TenantId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if self.dir.borrow().database_li(tenant_id).next().is_some() {
+      return Ok(());
+    }
+    let db_li = self.catalog.list_database_li(tenant_id, budget).await?;
+    let mut dir = self.dir.borrow_mut();
+    for db in db_li {
+      dir.insert_database_meta(tenant_id, db);
+    }
+    Ok(())
+  }
+
+  /// Applies one freshly loaded database, preserving tenant-wide state.
+  fn apply_loaded_db(&self, tenant_id: TenantId, db_id: DatabaseId, loaded: LoadedDb) {
+    let old_table_id_li: Vec<u64> = self
+      .dir
+      .borrow()
+      .table_id_li(tenant_id, db_id)
+      .into_iter()
+      .map(|table_id| table_id.get())
+      .collect();
+    let sequence_changed = self.sequence_spec_changed(tenant_id, db_id, &loaded);
+    {
+      let mut dir = self.dir.borrow_mut();
+      dir.apply_db_loaded(tenant_id, db_id, &loaded);
+    }
+    self
+      .acl
+      .borrow_mut()
+      .apply_db_loaded(tenant_id, db_id, &loaded.acl);
+    {
+      let dir = self.dir.borrow();
+      self.tier2.restore_db_state(
+        tenant_id,
+        db_id,
+        &old_table_id_li,
+        &loaded,
+        RestoreHooks {
+          resolve_schema: |schema_id| {
+            dir
+              .schema_by_id(tenant_id, db_id, schema_id)
+              .map_or_else(|| String::from("public"), |schema| schema.name.to_string())
+          },
+          expression_of: |table_id, col_id| {
+            dir
+              .table_by_id(tenant_id, db_id, TableId::new(table_id))
+              .and_then(|table| table.meta.column(col_id))
+              .is_none_or(|col| col.pg_type != SqlType::TsVector)
+          },
+          build_hnsw: |snapshot: &HnswEntrySnapshot| {
+            let spec = KvHnsw {
+              phys_table_id: snapshot.phys_table_id,
+              index_id: IndexId::new(snapshot.index_id),
+              scope_id: snapshot.scope_id,
+            };
+            self
+              .try_kv_backend()
+              .ok()
+              .and_then(|backend| KvHnswIndex::new(backend, spec, snapshot.metric, 4096).ok())
+          },
+        },
+      );
+    }
+    {
+      let mut reg = self.plugin_reg.borrow_mut();
+      self.plugin_host.restore_db_ext_li(
+        tenant_id,
+        db_id,
+        &loaded.extension_li,
+        &loaded.c_func_li,
+        &mut reg,
+      );
+    }
+    if sequence_changed {
+      // A changed or removed sequence must not serve a stale cached window.
+      // Only this database is dropped, matching the scoped invalidation.
+      self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
+      let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+    }
+    let epoch = self.advance_db_epoch(tenant_id, db_id, 0);
+    let mut state = self.db_state.borrow_mut();
+    let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.epoch = entry.epoch.max(epoch);
+    entry.loaded = true;
+  }
+
+  /// Whether any persisted sequence of the scope changed or disappeared.
+  fn sequence_spec_changed(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    loaded: &LoadedDb,
+  ) -> bool {
+    let dir = self.dir.borrow();
+    let prev_li: Vec<SequenceSpecSig> = dir
+      .sequence_li(tenant_id, db_id)
+      .map(SequenceSpecSig::from_entry)
+      .collect();
+    drop(dir);
+    if prev_li.len() != loaded.sequence_li.len() {
+      return true;
+    }
+    let mut next_li: Vec<SequenceSpecSig> = loaded
+      .sequence_li
+      .iter()
+      .map(SequenceSpecSig::from_entry)
+      .collect();
+    next_li.sort_by_key(|sig| (sig.pg_oid, sig.current_val));
+    let mut prev_sorted = prev_li;
+    prev_sorted.sort_by_key(|sig| (sig.pg_oid, sig.current_val));
+    prev_sorted != next_li
+  }
+
+  /// Evicts one database from every per-core cache and marks it cold.
+  pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    let table_id_li = self.dir.borrow().table_id_li(tenant_id, db_id);
+    self.dir.borrow_mut().evict_db(tenant_id, db_id);
+    {
+      let mut store = self.table_store.borrow_mut();
+      for table_id in &table_id_li {
+        store.remove(table_id);
+      }
+    }
+    self.sequence.borrow_mut().clear_db(tenant_id, db_id);
+    self.tier2.evict_db_scope(tenant_id, db_id);
+    for table_id in &table_id_li {
+      self.tier2.evict_table(tenant_id, db_id, table_id.get());
+    }
+    {
+      // An empty restore removes both extensions and C handlers of the scope,
+      // which is what an invalidation or a pre-reload eviction requires.
+      let mut reg = self.plugin_reg.borrow_mut();
+      self
+        .plugin_host
+        .restore_db_ext_li(tenant_id, db_id, &[], &[], &mut reg);
+    }
+    self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
+    let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
+    let mut state = self.db_state.borrow_mut();
+    let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.loaded = false;
+  }
+
+  /// Evicts one table from every per-core cache.
+  pub(crate) fn evict_table_scope(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) {
+    self
+      .dir
+      .borrow_mut()
+      .evict_table(tenant_id, db_id, table_id);
+    self.table_store.borrow_mut().remove(&table_id);
+    self.tier2.evict_table(tenant_id, db_id, table_id.get());
+    self
+      .auto_id
+      .0
+      .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+    let _ = self
+      .sys_id
+      .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+  }
+}

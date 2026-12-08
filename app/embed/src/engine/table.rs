@@ -72,7 +72,7 @@ impl EngineCtx {
     let ext_li = catalog_store::encode_table_ext(identity_col, fk_li, None, &[], &[]);
     self
       .catalog
-      .register_table_with_ext(&meta, self.catalog_epoch.get(), &ext_li, budget)
+      .register_table_with_ext(&meta, self.db_epoch(tenant_id, db_id), &ext_li, budget)
       .await?;
     Ok(meta)
   }

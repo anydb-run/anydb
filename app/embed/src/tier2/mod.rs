@@ -71,6 +71,7 @@ use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;
 pub(crate) use partition::*;
+pub(crate) use search::RestoreHooks;
 pub use spill::*;
 pub(crate) use sql_routine::*;
 pub use state::*;
@@ -79,7 +80,7 @@ pub(crate) use trigger_host::*;
 pub use util::*;
 
 use crate::{
-  catalog_store::LoadedCatalog,
+  catalog_store::LoadedDb,
   engine::{EngineCtx, SequenceEvalGuard},
   pl_host::PlSessionHost,
   sql::{

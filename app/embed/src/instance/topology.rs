@@ -30,10 +30,9 @@ use super::{
   advance_drain_queue, cdc,
 };
 use crate::{
-  advisory::ADVISORY_LOCK_TTL_MS,
   cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
-  engine::{EngineCtx, RuntimeInvalidation},
+  engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
   sql::util::unix_now_ms,
 };
@@ -435,15 +434,8 @@ where
       ));
     }
   };
-  // Load the initial catalog snapshot only after the Infra core has published
-  // the invalidation endpoint, so every worker snapshots at a TSO at or after
-  // the feed's start timestamp.
-  if !cfg.is_mock()
-    && let Err(err) = engine.reload_catalog(TimeoutBudget::empty()).await
-  {
-    let _ = channel.done.send(()).await;
-    return Err(err.to_string());
-  }
+  // Databases are loaded lazily by the first session that names them, at a TSO
+  // at or after the feed's start timestamp, so no eager cluster scan is needed.
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
   let _ = channel.done.send(()).await;
   outcome

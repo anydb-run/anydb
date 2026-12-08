@@ -26,6 +26,13 @@ impl EmbedSqlSession {
       if text.is_empty() {
         return Ok(());
       }
+      // Every statement resolves names against its own database, so a cold
+      // session lazily loads exactly that scope before dispatch continues.
+      self
+        .engine
+        .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, budget)
+        .await
+        .map_err(store_diag)?;
       if eq_kw(text, "COMMIT") || eq_kw(text, "END") || starts_with_kw(text, "COMMIT") {
         return pinned(|| self.exec_commit(budget)).await;
       }
@@ -109,11 +116,13 @@ impl EmbedSqlSession {
             .engine
             .advisory
             .release_all(
-              self.auth.tenant_id,
-              self.auth.db_id,
+              self.auth.tenant_id.get(),
+              self.auth.db_id.get(),
               self.advisory_session(),
+              TimeoutBudget::empty(),
             )
             .await;
+          self.engine.lock_wake.signal();
           self.notify_buf.rollback();
           self.reset_output();
         }
@@ -272,7 +281,9 @@ impl EmbedSqlSession {
             let guc_write_li = take(&mut *ddl_guc_update_li.borrow_mut());
             self.apply_guc_write_li(guc_write_li, budget).await?;
             // Publish the new epoch only after the storage commit succeeded.
-            self.engine.bump_catalog_epoch();
+            self
+              .engine
+              .bump_catalog_epoch(self.auth.tenant_id, self.auth.db_id, None);
             self.cached_catalog = None;
             self.out_tag = tag;
             return Ok(());

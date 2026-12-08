@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Catalog lookups one database restore needs from its caller.
+pub(crate) struct RestoreHooks<RS, EO, BH> {
+  /// Resolves a schema identifier to its name inside the database.
+  pub resolve_schema: RS,
+  /// Whether a GIN column indexes raw text rather than a parsed vector.
+  pub expression_of: EO,
+  /// Builds one KV-backed HNSW index from its persisted descriptor.
+  pub build_hnsw: BH,
+}
+
 impl Tier2State {
   /// Registers a Sharded GIN index for `(table_id, index_id, col_id)`.
   pub fn register_gin(
@@ -186,70 +196,61 @@ impl Tier2State {
       .collect()
   }
 
-  /// Restores persisted Tier-2 metadata after object-level catalog reload.
+  /// Restores the Tier-2 state of exactly one database.
   ///
-  /// `resolve_schema` maps a persisted `(tenant_id, db_id, schema_id)` back to
-  /// its schema name so every routine is registered in the schema it was
-  /// created in. `expression_of` classifies a GIN key as raw text (expression
-  /// index or plain text column); the flag is derived from the catalog, not
-  /// persisted.
-  pub(crate) fn restore_catalog_state(
+  /// Only entries owned by `(tenant_id, db_id)` and by the table ids of that
+  /// database are replaced; routines, partitions and indexes of every other
+  /// database stay resident.
+  pub(crate) fn restore_db_state<RS, EO, BH>(
     &self,
-    state: LoadedCatalog,
-    resolve_schema: impl Fn(TenantId, DatabaseId, SchemaId) -> String,
-    expression_of: impl Fn(u64, ColId) -> bool,
-    build_hnsw: impl Fn(HnswEntrySnapshot) -> Option<KvHnswIndex<KvBackend>>,
-  ) {
-    let LoadedCatalog {
-      routine_li,
-      trigger_li,
-      policy_li,
-      part_li,
-      gin_li,
-      hnsw_li,
-      ..
-    } = state;
-    self.func_map.borrow_mut().clear();
-    self.sql_func_map.borrow_mut().clear();
-    self.func_src_map.borrow_mut().clear();
-    self.routine_meta_map.borrow_mut().clear();
-    for (tenant_id, db_id, schema_id, object_id, src) in routine_li {
-      let schema_name = resolve_schema(tenant_id, db_id, schema_id);
-      if let Ok(sig_text) = self.register_source_sig_in(tenant_id, db_id, &src, &schema_name, true)
-      {
-        self.record_routine_meta(tenant_id, db_id, &sig_text, schema_id, object_id);
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    old_table_id_li: &[u64],
+    state: &LoadedDb,
+    hooks: RestoreHooks<RS, EO, BH>,
+  ) where
+    RS: Fn(SchemaId) -> String,
+    EO: Fn(u64, ColId) -> bool,
+    BH: Fn(&HnswEntrySnapshot) -> Option<KvHnswIndex<KvBackend>>,
+  {
+    let mut table_set: HashSet<u64> = old_table_id_li.iter().copied().collect();
+    for (_, table) in &state.table_li {
+      table_set.insert(table.meta.table_id.get());
+    }
+    self.evict_table_li(&table_set);
+    self.evict_db_scope(tenant_id, db_id);
+
+    for (schema_id, object_id, src) in &state.routine_li {
+      let schema_name = (hooks.resolve_schema)(*schema_id);
+      if let Ok(sig_text) = self.register_source_sig_in(tenant_id, db_id, src, &schema_name, true) {
+        self.record_routine_meta(tenant_id, db_id, &sig_text, *schema_id, *object_id);
       }
     }
 
-    let mut trig_map = self.trigger_map.borrow_mut();
-    let mut trig_id_map = self.trigger_id_map.borrow_mut();
-    trig_map.clear();
-    trig_id_map.clear();
-    for item in trigger_li {
-      let lower = item.meta.name.as_str().to_ascii_lowercase();
-      trig_id_map.insert((item.table_id, lower), item.object_id);
-      let entry = trig_map.entry(item.table_id).or_default();
-      entry.retain(|prev| prev.name != item.meta.name);
-      entry.push(item.meta);
+    {
+      let mut trig_map = self.trigger_map.borrow_mut();
+      let mut trig_id_map = self.trigger_id_map.borrow_mut();
+      for item in &state.trigger_li {
+        let lower = item.meta.name.as_str().to_ascii_lowercase();
+        trig_id_map.insert((item.table_id, lower), item.object_id);
+        let entry = trig_map.entry(item.table_id).or_default();
+        entry.retain(|prev| prev.name != item.meta.name);
+        entry.push(item.meta.clone());
+      }
     }
-    drop(trig_id_map);
-    drop(trig_map);
 
-    let mut pol_map = self.policy_map.borrow_mut();
-    let mut pol_id_map = self.policy_id_map.borrow_mut();
-    pol_map.clear();
-    pol_id_map.clear();
-    for item in policy_li {
-      pol_id_map.insert((item.table_id, item.lower_name), item.object_id);
-      let entry = pol_map.entry(item.table_id).or_default();
-      entry.retain(|prev| prev.id != item.rls_policy.id);
-      entry.push(item.rls_policy);
+    {
+      let mut pol_map = self.policy_map.borrow_mut();
+      let mut pol_id_map = self.policy_id_map.borrow_mut();
+      for item in &state.policy_li {
+        pol_id_map.insert((item.table_id, item.lower_name.clone()), item.object_id);
+        let entry = pol_map.entry(item.table_id).or_default();
+        entry.retain(|prev| prev.id != item.rls_policy.id);
+        entry.push(item.rls_policy.clone());
+      }
     }
-    drop(pol_id_map);
-    drop(pol_map);
 
-    self.part_map.borrow_mut().clear();
-    for (tenant_id, db_id, part) in part_li {
+    for part in &state.part_li {
       let root = PartitionRoot {
         tenant_id,
         db_id,
@@ -258,26 +259,25 @@ impl Tier2State {
         root_phys_table_id: part.root_phys_table_id,
       };
       if self
-        .create_partition_scheme(root, part.key_col_li, part.strategy)
+        .create_partition_scheme(root, part.key_col_li.clone(), part.strategy)
         .is_ok()
       {
-        for (child_name, meta, bound) in part.child_li {
+        for (child_name, meta, bound) in &part.child_li {
           let _ = self.attach_partition(
             root,
             PartitionChild {
-              name: child_name,
+              name: child_name.clone(),
               table_id: meta.table_id,
               phys_table_id: meta.phys_table_id,
-              bound,
+              bound: bound.clone(),
             },
           );
         }
       }
     }
 
-    self.gin_map.borrow_mut().clear();
-    for gin in gin_li {
-      let expression = expression_of(gin.table_id, gin.col_id);
+    for gin in &state.gin_li {
+      let expression = (hooks.expression_of)(gin.table_id, gin.col_id);
       let _ = self.register_gin_named(GinSpec {
         table_id: gin.table_id,
         index_id: gin.index_id,
@@ -285,18 +285,17 @@ impl Tier2State {
         col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,
-        index_name: gin.index_name,
+        index_name: gin.index_name.clone(),
       });
     }
 
-    self.hnsw_map.borrow_mut().clear();
-    for hnsw in hnsw_li {
+    for hnsw in &state.hnsw_li {
       let table_id = hnsw.table_id;
       let index_id = hnsw.index_id;
       let col_id = hnsw.col_id;
       let metric = hnsw.metric;
       let index_name = hnsw.index_name.clone();
-      if let Some(index) = build_hnsw(hnsw) {
+      if let Some(index) = (hooks.build_hnsw)(hnsw) {
         self.register_hnsw_built(HnswBuiltReq {
           table_id,
           index_id,
@@ -307,6 +306,66 @@ impl Tier2State {
         });
       }
     }
+  }
+
+  /// Drops every routine, signature and partition of one database.
+  pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    self
+      .func_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+    self
+      .func_src_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+    self
+      .sql_func_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+    self
+      .routine_meta_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+    self
+      .part_map
+      .borrow_mut()
+      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+  }
+
+  /// Drops every table-scoped entry of the listed identifiers.
+  fn evict_table_li(&self, table_id_li: &HashSet<u64>) {
+    self
+      .trigger_map
+      .borrow_mut()
+      .retain(|table_id, _| !table_id_li.contains(table_id));
+    self
+      .trigger_id_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
+      .policy_map
+      .borrow_mut()
+      .retain(|table_id, _| !table_id_li.contains(table_id));
+    self
+      .policy_id_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
+      .gin_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
+      .hnsw_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+  }
+
+  /// Drops every Tier-2 entry owned by one table.
+  pub(crate) fn evict_table(&self, tenant_id: TenantId, db_id: DatabaseId, table_id: u64) {
+    let mut set = HashSet::default();
+    set.insert(table_id);
+    self.evict_table_li(&set);
+    let _ = self.invalidate_partition_table(tenant_id, db_id, table_id);
   }
 
   /// Drops every GIN index owned by `table_id`.

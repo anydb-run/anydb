@@ -22,7 +22,7 @@ use crate::plugin_txn::CFuncLoadReq;
 
 mod state;
 
-pub(crate) use state::{CFuncRow, CFuncSigKey, EmbedDbState, ExtRow};
+pub(crate) use state::EmbedDbState;
 pub use state::{PersistedCFunc, PersistedExtension};
 
 /// Thread-local coordinator bridging [`PluginRegistry`] and optional `pg_abi` C-ABI loading.
@@ -578,58 +578,45 @@ impl EmbedPluginHost {
     }
   }
 
-  /// Reconciles persisted extensions and loaded C functions into `registry`.
-  pub(crate) fn restore_catalog_ext_li(
+  /// Reconciles persisted extensions and C functions of one database.
+  ///
+  /// Only the named scope is replaced, so a reload of one database never drops
+  /// an extension installed under a sibling database or tenant.
+  pub(crate) fn restore_db_ext_li(
     &self,
-    ext_li: &[ExtRow],
-    c_li: &[CFuncRow],
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) {
-    let mut fresh: HashMap<PluginScope, EmbedDbState> = HashMap::default();
-    for (tenant_id, db_id, schema_id, object_id, ext) in ext_li {
-      let state = fresh
-        .entry(PluginScope::new(*tenant_id, *db_id))
-        .or_default();
+    let scope = PluginScope::new(tenant_id, db_id);
+    let mut fresh = EmbedDbState::default();
+    for (schema_id, object_id, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
-      state
+      fresh
         .ext_meta_map
         .insert(key.clone(), (*schema_id, *object_id));
-      state.ext_map.insert(key, ext.clone());
+      fresh.ext_map.insert(key, ext.clone());
     }
-    let live_sig_li: Vec<CFuncSigKey> = c_li
-      .iter()
-      .map(|(tenant_id, db_id, _, _, cf)| {
-        (
-          PluginScope::new(*tenant_id, *db_id),
-          cf.name.to_ascii_lowercase(),
-          cf.arg_ty_li.clone(),
-        )
-      })
-      .collect();
-    for (removed_scope, state) in self.state_map.replace(fresh) {
-      // Reload is the only path that observes a remote `DROP FUNCTION`; a
-      // still-live row keeps its handler until the snapshot re-applies it.
-      for cf in &state.c_func_li {
-        let live = live_sig_li.iter().any(|(scope, name, arg_ty_li)| {
-          *scope == removed_scope && name.as_str() == cf.name.as_str() && arg_ty_li == &cf.arg_ty_li
+    if let Some(previous) = self.state_map.borrow_mut().remove(&scope) {
+      // A reload is the only path that observes a remote `DROP FUNCTION`; a
+      // still-live row keeps its handler until the scope re-applies it.
+      for cf in &previous.c_func_li {
+        let live = c_li.iter().any(|(_, _, new)| {
+          new.name.eq_ignore_ascii_case(cf.name.as_str()) && new.arg_ty_li == cf.arg_ty_li
         });
         if !live {
-          registry.remove_func_in(removed_scope, &cf.name, &cf.arg_ty_li, false);
+          registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
         }
       }
-      for name in state.ext_meta_map.into_keys() {
-        let still_live = self
-          .state_map
-          .borrow()
-          .get(&removed_scope)
-          .is_some_and(|restored| restored.ext_meta_map.contains_key(&name));
-        if !still_live {
-          let _ = registry.drop_extension_in(removed_scope, &name, true);
+      for name in previous.ext_meta_map.into_keys() {
+        if !fresh.ext_meta_map.contains_key(&name) {
+          let _ = registry.drop_extension_in(scope, &name, true);
         }
       }
     }
-    for (tenant_id, db_id, _, _, ext) in ext_li {
-      let scope = PluginScope::new(*tenant_id, *db_id);
+    for (_, _, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
       if ext.from_native_abi {
         if let Some(existing) = registry.installed_in(scope, &key)
@@ -679,19 +666,13 @@ impl EmbedPluginHost {
         }
       }
     }
-    {
-      let mut state_map = self.state_map.borrow_mut();
-      for (tenant_id, db_id, schema_id, object_id, cf) in c_li {
-        let state = state_map
-          .entry(PluginScope::new(*tenant_id, *db_id))
-          .or_default();
-        state
-          .c_func_meta_map
-          .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
-        state.c_func_li.clear();
-      }
+    for (schema_id, object_id, cf) in c_li {
+      fresh
+        .c_func_meta_map
+        .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
     }
-    for (tenant_id, db_id, _, _, cf) in c_li {
+    self.state_map.borrow_mut().insert(scope, fresh);
+    for (_, _, cf) in c_li {
       let _ = self.load_c_func(
         CFuncLoadReq {
           sql_name: cf.name.clone(),
@@ -702,9 +683,9 @@ impl EmbedPluginHost {
           strict: cf.strict,
           returns_set: cf.returns_set,
           volatility: cf.volatility,
-          db_scope: PluginScope::new(*tenant_id, *db_id),
+          db_scope: scope,
           #[cfg(feature = "pg_abi")]
-          scope: AbiScope::new(*tenant_id, *db_id),
+          scope: AbiScope::new(tenant_id, db_id),
         },
         registry,
         true,

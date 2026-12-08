@@ -283,7 +283,7 @@ fn blocking_advisory_lock_waits_for_a_remote_node() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("block_t", "block_db", "block_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let auth = auth_lookup(tenant, db, role).identity;
       let mut holder = session_for(&node_a, auth.clone());
       let mut waiter = session_for(&node_b, auth);
@@ -433,7 +433,7 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let _tid = tenant.tenant_id;
       let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity;
@@ -492,7 +492,7 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("term2_t", "term2_db", "term2_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let _tid = tenant.tenant_id;
       let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity;

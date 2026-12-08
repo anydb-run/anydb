@@ -62,7 +62,8 @@ pub(super) async fn clone_database_from_template(
   clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
   clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
   clone_acl_state(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  engine.bump_catalog_epoch();
+  engine.bump_catalog_epoch(tenant_id, dst_db_id, None);
+  engine.invalidate_tenant_cache(tenant_id);
   Ok(())
 }
 
@@ -443,7 +444,7 @@ async fn copy_table_rows(
 }
 
 async fn open_ephemeral_txn(engine: &EngineCtx, cfg: SqlTxnCfg) -> PgResult<SqlTxn> {
-  match &engine.real_client {
+  let mut txn = match &engine.real_client {
     Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
       .await
       .map_err(store_diag),
@@ -455,7 +456,9 @@ async fn open_ephemeral_txn(engine: &EngineCtx, cfg: SqlTxnCfg) -> PgResult<SqlT
     None => Err(store_diag(EmbedError::Config(String::from(
       "no TiKV client is attached to this engine",
     )))),
-  }
+  }?;
+  engine.attach_schema_validator(&mut txn);
+  Ok(txn)
 }
 
 async fn clone_view_li(

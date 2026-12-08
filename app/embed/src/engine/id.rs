@@ -4,15 +4,23 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
+use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_ddl::Error as DdlError;
+use anydb_sysview::{AdvisoryCall, AdvisoryKey, Error as SysviewError};
+use hio::Either;
 
 use super::*;
 
 impl EngineCtx {
-  /// Current local catalog epoch used for snapshot and plan caching.
-  #[inline]
-  pub fn catalog_epoch(&self) -> u64 {
-    self.catalog_epoch.get()
+  /// Highest invalidation epoch observed across resident databases.
+  pub(crate) fn max_db_epoch(&self) -> u64 {
+    self
+      .db_state
+      .borrow()
+      .values()
+      .map(|state| state.epoch)
+      .max()
+      .unwrap_or(0)
   }
 
   /// Shared online DDL executor of this core, created on first use.
@@ -33,7 +41,7 @@ impl EngineCtx {
         .try_kv_backend()
         .map_err(|_| DdlError::Unsupported("no TiKV client is attached to this engine"))?,
       DEFAULT_DDL_SHARD_CNT,
-      self.catalog_epoch.get(),
+      self.max_db_epoch(),
     )?);
     *self.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)
@@ -99,18 +107,6 @@ impl EngineCtx {
       .next_row_id(tenant_id, db_id, now_ms(), budget)
       .await
       .map_err(Error::AutoId)
-  }
-
-  /// Advances the local catalog epoch after a local DDL mutation and broadcasts it.
-  #[inline]
-  pub fn bump_catalog_epoch(&self) -> u64 {
-    self.schema_fence_lease.borrow_mut().clear();
-    let next = self.catalog_epoch.get().saturating_add(1);
-    self.catalog_epoch.set(next);
-    if let Some(tx) = self.inv_tx.borrow().as_ref() {
-      let _ = tx.try_send(CatalogInvalidation::All { new_epoch: next });
-    }
-    next
   }
 
   /// Builds the shared sequence allocation handles of this core.
@@ -226,7 +222,29 @@ impl EngineCtx {
     budget: TimeoutBudget,
   ) -> Rc<AdvisoryRemote> {
     let cancel = self.session_cancel_token(u32::try_from(session).unwrap_or(0));
-    self.advisory.remote(tenant, db, session, budget, cancel)
+    let manager = Rc::clone(&self.advisory);
+    let wake = Rc::clone(&self.lock_wake);
+    let call = AdvisoryCall::new(Rc::new(move |op| {
+      let manager = Rc::clone(&manager);
+      let wake = Rc::clone(&wake);
+      let cancel = cancel.clone();
+      Box::pin(async move {
+        run_advisory(
+          &manager,
+          wake.as_ref(),
+          cancel.as_ref(),
+          AdvisoryScope {
+            tenant,
+            db,
+            session,
+            budget,
+          },
+          op,
+        )
+        .await
+      }) as anydb_sysview::AdvisoryFuture
+    }));
+    Rc::new(AdvisoryRemote::new(call))
   }
 
   /// Builds the callback a system-function host uses to reserve sequence values.
@@ -242,159 +260,122 @@ impl EngineCtx {
       })
     }))
   }
+}
 
-  /// Reloads every persisted catalog object across `SYS_META_DB..=SYS_META_EXT`.
-  ///
-  /// Decodes the full cluster state before mutating in-memory structures so an
-  /// interrupted reload never leaves the core partially cleared.
-  ///
-  /// # Errors
-  ///
-  /// Returns catalog read or decode failure.
-  pub async fn reload_catalog(&self, budget: TimeoutBudget) -> Result<bool> {
-    let Some(mut loaded) = catalog_store::load_catalog_snapshot(&self.catalog, budget).await?
-    else {
-      self.dir_dirty.set(false);
-      return Ok(false);
-    };
-    let loaded_acl = take(&mut loaded.acl);
-    let (stale_pre_key_li, changed_seq_idx_li) = self.diff_sequence_reload(&loaded.sequence_li);
-    for key in stale_pre_key_li {
-      self.auto_id.invalidate(key);
-    }
-    self.dir.borrow_mut().apply_loaded(&loaded);
-    self.acl.borrow_mut().apply_loaded(loaded_acl);
-    // Only invalidate cached allocation windows whose persisted sequence state
-    // changed or disappeared; keep untouched databases' cached windows intact.
-    self.sequence.borrow_mut().clear_all();
-    for idx in changed_seq_idx_li {
-      if let Some((tenant_id, db_id, entry)) = loaded.sequence_li.get(idx)
-        && let Ok((key, _)) = self.sequence_auto_key(
-          *tenant_id,
-          *db_id,
-          entry.meta.schema_id,
-          entry.meta.name.as_str(),
-          entry.meta.pg_oid,
-        )
-      {
-        self.auto_id.invalidate(key);
-      }
-    }
-    {
-      let mut reg = self.plugin_reg.borrow_mut();
-      self
-        .plugin_host
-        .restore_catalog_ext_li(&loaded.extension_li, &loaded.c_func_li, &mut reg);
-    }
-    {
-      let dir = self.dir.borrow();
-      self.tier2.restore_catalog_state(
-        loaded,
-        |tenant_id, db_id, schema_id| {
-          dir
-            .schema_by_id(tenant_id, db_id, schema_id)
-            .map(|schema| schema.name.to_string())
-            .unwrap_or_else(|| String::from("public"))
-        },
-        |table_id, col_id| {
-          dir
-            .table_by_id_any(TableId::new(table_id))
-            .and_then(|table| table.meta.column(col_id))
-            .is_none_or(|col| col.pg_type != SqlType::TsVector)
-        },
-        |snapshot| {
-          let spec = KvHnsw {
-            phys_table_id: snapshot.phys_table_id,
-            index_id: IndexId::new(snapshot.index_id),
-            scope_id: snapshot.scope_id,
-          };
-          self
-            .try_kv_backend()
-            .ok()
-            .and_then(|backend| KvHnswIndex::new(backend, spec, snapshot.metric, 4096).ok())
-        },
-      );
-    }
-    self.table_store.borrow_mut().clear();
-    self.schema_fence_lease.borrow_mut().clear();
-    self.dir_dirty.set(false);
-    // Sessions cache the catalog snapshot by epoch, so a reload must advance
-    // it or the next statement keeps resolving against the pre-DDL directory.
-    self
-      .catalog_epoch
-      .set(self.catalog_epoch.get().saturating_add(1));
-    Ok(true)
-  }
+/// Result alias of the system-view host.
+type SysResult<T> = anydb_sysview::Result<T>;
 
-  /// Reloads persisted directory metadata if a cross-core invalidation marked this core dirty.
-  ///
-  /// # Errors
-  ///
-  /// Returns catalog read or decode failure.
-  pub async fn sync_catalog_if_dirty(&self) -> Result<()> {
-    self
-      .sync_catalog_if_dirty_budget(TimeoutBudget::empty())
-      .await
-  }
+/// Session and namespace of one parked advisory request.
+#[derive(Debug, Clone, Copy)]
+struct AdvisoryScope {
+  tenant: TenantId,
+  db: DatabaseId,
+  session: u64,
+  budget: TimeoutBudget,
+}
 
-  /// Reloads persisted directory metadata under an explicit statement budget when dirty.
-  pub async fn sync_catalog_if_dirty_budget(&self, budget: TimeoutBudget) -> Result<()> {
-    if !self.dir_dirty.get() {
-      return Ok(());
-    }
-    let _ = self.reload_catalog(budget).await?;
-    Ok(())
-  }
+/// Executes one parked advisory request against the unified lock manager.
+async fn run_advisory(
+  manager: &AdvisoryLockManager<KvBackend>,
+  wake: &LocalLockWake,
+  cancel: Option<&AbortToken>,
+  scope: AdvisoryScope,
+  op: anydb_sysview::AdvisoryOp,
+) -> SysResult<anydb_sysview::AdvisoryReply> {
+  use anydb_sysview::{AdvisoryOp, AdvisoryReply};
 
-  /// Finds auto-id keys whose persisted sequence metadata changed or disappeared.
-  fn diff_sequence_reload(
-    &self,
-    loaded_seq_li: &[(TenantId, DatabaseId, SequenceEntry)],
-  ) -> (Vec<AutoIdKey>, Vec<usize>) {
-    let mut loaded_key_map = HashMap::default();
-    let mut pre_lookup_li = Vec::new();
-    let mut changed_idx_li = Vec::new();
-    {
-      let dir = self.dir.borrow();
-      let prev_map = dir.persisted_seq_map();
-      for (idx, (tenant_id, db_id, entry)) in loaded_seq_li.iter().enumerate() {
-        let key = (
-          *tenant_id,
-          *db_id,
-          entry.meta.schema_id,
-          entry.meta.name.clone(),
-        );
-        let sig = SequenceSpecSig::from_entry(entry);
-        loaded_key_map.insert(key.clone(), ());
-        match prev_map.get(&key) {
-          Some(prev) if *prev == sig => {}
-          Some(_) => {
-            changed_idx_li.push(idx);
-            pre_lookup_li.push((
-              *tenant_id,
-              *db_id,
-              entry.meta.schema_id,
-              entry.meta.name.clone(),
-              entry.meta.pg_oid,
-            ));
+  match op {
+    AdvisoryOp::Acquire {
+      key,
+      xact,
+      blocking,
+      shared,
+    } => {
+      let mode = if xact {
+        LockMode::Transaction
+      } else {
+        LockMode::Session
+      };
+      let id = advisory_lock_id(key);
+      let req = advisory_req(scope, id, mode, shared);
+      let granted = if blocking {
+        match cancel {
+          Some(token) => {
+            let fut = manager.acquire_blocking(req, wake, scope.budget);
+            match hio::select(fut, token.aborted()).await {
+              Either::Left(result) => result.map_err(advisory_error)?,
+              Either::Right(()) => return Err(SysviewError::Cancelled),
+            }
           }
-          None => changed_idx_li.push(idx),
+          None => manager
+            .acquire_blocking(req, wake, scope.budget)
+            .await
+            .map_err(advisory_error)?,
         }
-      }
-      for (key, sig) in prev_map {
-        if !loaded_key_map.contains_key(key) {
-          pre_lookup_li.push((key.0, key.1, key.2, key.3.clone(), sig.pg_oid));
-        }
-      }
+      } else {
+        manager
+          .try_acquire(req, scope.budget)
+          .await
+          .map_err(advisory_error)?
+      };
+      Ok(if granted {
+        AdvisoryReply::Granted
+      } else {
+        AdvisoryReply::Denied
+      })
     }
-    let mut pre_key_li = Vec::with_capacity(pre_lookup_li.len());
-    for (tenant_id, db_id, schema_id, name, pg_oid) in pre_lookup_li {
-      if let Ok((key, _)) =
-        self.sequence_auto_key(tenant_id, db_id, schema_id, name.as_str(), pg_oid)
-      {
-        pre_key_li.push(key);
-      }
+    AdvisoryOp::Unlock { key, shared } => {
+      let id = advisory_lock_id(key);
+      let req = advisory_req(scope, id, LockMode::Session, shared);
+      let released = manager
+        .release(req, scope.budget)
+        .await
+        .map_err(advisory_error)?;
+      wake.signal();
+      Ok(AdvisoryReply::Unlocked(released))
     }
-    (pre_key_li, changed_idx_li)
+    AdvisoryOp::UnlockAll => {
+      manager
+        .release_session(
+          scope.tenant.get(),
+          scope.db.get(),
+          scope.session,
+          scope.budget,
+        )
+        .await
+        .map_err(advisory_error)?;
+      wake.signal();
+      Ok(AdvisoryReply::Unlocked(true))
+    }
   }
+}
+
+/// Builds one lock request of the selected acquisition class.
+fn advisory_req(
+  scope: AdvisoryScope,
+  id: anydb_catalog::AdvisoryLockId,
+  mode: anydb_catalog::LockMode,
+  shared: bool,
+) -> anydb_catalog::LockReq {
+  if shared {
+    LockReq::shared(scope.tenant.get(), scope.db.get(), id, mode, scope.session)
+  } else {
+    LockReq::new(scope.tenant.get(), scope.db.get(), id, mode, scope.session)
+  }
+}
+
+/// Maps one sysview advisory key onto its durable identity.
+fn advisory_lock_id(key: anydb_sysview::AdvisoryKey) -> anydb_catalog::AdvisoryLockId {
+  match key {
+    AdvisoryKey::Big(value) => AdvisoryLockId::new(AdvisoryKind::Big, value as u64),
+    AdvisoryKey::Pair(left, right) => AdvisoryLockId::new(
+      AdvisoryKind::Pair,
+      (u64::from(left as u32) << 32) | u64::from(right as u32),
+    ),
+  }
+}
+
+/// Converts one catalog advisory failure into a sysview error.
+fn advisory_error(err: anydb_catalog::Error) -> SysviewError {
+  SysviewError::Catalog(err)
 }

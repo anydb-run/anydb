@@ -11,7 +11,9 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .seed("vec_t", "vec_db", "vec_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
 
@@ -33,13 +35,19 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .map(|embed| embed.meta.table_id.get())
         .ok_or("missing vec_docs")?;
       assert!(node_a.tier2.has_hnsw(table_id));
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert!(
         node_b.tier2.has_hnsw(table_id),
         "HNSW definition did not survive reload_catalog"
       );
       exec(&mut sess_a, "DROP INDEX vec_docs_hnsw").await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert!(
         !node_b.tier2.has_hnsw(table_id),
         "dropped HNSW definition still restored after reload_catalog"

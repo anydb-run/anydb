@@ -317,6 +317,7 @@ impl EngineCtx {
       .dir
       .borrow_mut()
       .insert_tenant(meta.name.as_str(), meta.tenant_id);
+    self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
@@ -329,6 +330,7 @@ impl EngineCtx {
   pub async fn register_role(&self, meta: &TenantRole) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.create_role(meta, TimeoutBudget::empty()).await?;
+    self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
@@ -346,6 +348,7 @@ impl EngineCtx {
   pub async fn alter_role_budget(&self, meta: &TenantRole, budget: TimeoutBudget) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.alter_role(meta, budget).await?;
+    self.invalidate_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     Ok(())
   }
@@ -372,6 +375,7 @@ impl EngineCtx {
     let commit_ts = store
       .drop_role(tenant_id, EngineKind::Pg, role_id, budget)
       .await?;
+    self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     Ok(())
   }
@@ -384,6 +388,7 @@ impl EngineCtx {
   pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.grant_role_member(member, budget).await?;
+    self.invalidate_tenant_cache(member.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(member.tenant_id, commit_ts));
     Ok(())
   }
@@ -404,6 +409,7 @@ impl EngineCtx {
     let commit_ts = store
       .revoke_role_member(tenant_id, EngineKind::Pg, role_id, member_id, budget)
       .await?;
+    self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     Ok(())
   }
@@ -419,6 +425,7 @@ impl EngineCtx {
       .ensure_allocation(&allocation, TimeoutBudget::empty())
       .await?
     {
+      self.invalidate_tenant_cache(tenant_id);
       self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     }
     Ok(())
@@ -454,6 +461,7 @@ impl EngineCtx {
     let store = self.tenant_store()?;
     let commit_ts = store.upsert_tenant(&meta, budget).await?;
     self.dir.borrow_mut().insert_tenant(name, tenant_id);
+    self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     self.ensure_pg_allocation(tenant_id).await?;
     Ok(meta)
@@ -509,6 +517,7 @@ impl EngineCtx {
         .dir
         .borrow_mut()
         .insert_database_meta(tenant_id, meta.clone());
+      self.invalidate_tenant_cache(tenant_id);
       return Ok(meta);
     }
     self.create_database(tenant_id, name, owner_role_id).await
@@ -575,6 +584,8 @@ impl EngineCtx {
       dir.insert_database_meta(tenant_id, meta.clone());
       dir.insert_schema(tenant_id, public_schema);
     }
+    self.invalidate_tenant_cache(tenant_id);
+    let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
     Ok(meta)
   }
 
@@ -649,6 +660,7 @@ impl EngineCtx {
     };
     let store = self.tenant_store()?;
     let commit_ts = store.create_role(&meta, budget).await?;
+    self.invalidate_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     Ok(meta)
   }

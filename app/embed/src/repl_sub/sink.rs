@@ -23,7 +23,7 @@ pub struct EmbedInboundSink {
   real_client: Option<TiKvClient>,
   #[cfg(feature = "mock")]
   keyspace: KeyspaceCodec,
-  dir: Rc<RefCell<CatalogDirectory>>,
+  dir: Rc<RefCell<TenantCatalog>>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   active_txn: Option<SqlTxn>,
@@ -40,7 +40,7 @@ impl EmbedInboundSink {
   #[must_use]
   pub fn new(
     storage: InboundSinkStorage,
-    dir: Rc<RefCell<CatalogDirectory>>,
+    dir: Rc<RefCell<TenantCatalog>>,
     tenant_id: TenantId,
     db_id: DatabaseId,
     auto_id: Rc<AutoIdCache>,

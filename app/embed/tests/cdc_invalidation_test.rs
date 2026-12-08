@@ -210,7 +210,6 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
     for (_, event) in &event_li {
       let _ = node_b.apply_invalidation(event.clone());
     }
-    assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
 
     let mut session_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
     assert_eq!(
@@ -391,7 +390,7 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = EngineCtx::new_mock(&cfg)?;
-    let before = engine.bump_catalog_epoch();
+    let before = engine.bump_catalog_epoch(TenantId::new(1), DatabaseId::new(1), None);
     let applied = engine.apply_invalidation(RuntimeInvalidation {
       key: InvalidationKey::Table {
         tenant_id: TenantId::new(1),
@@ -479,7 +478,6 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
     for (_, event) in &event_li {
       let _ = node_b.apply_invalidation(event.clone());
     }
-    assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
 
     let err = lookup(&auth, "alice2", "acme_db", "acme")
       .await

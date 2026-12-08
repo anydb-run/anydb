@@ -70,8 +70,12 @@ impl SessionOpenSpi for TikvOpener {
     auth: &SessionIdentity,
     bypass_rls: bool,
   ) -> PgResult<Self::Session> {
-    if let Err(err) = self.engine.sync_catalog_if_dirty().await {
-      log::warn!("pg session open catalog sync warning: {err}");
+    if let Err(err) = self
+      .engine
+      .ensure_db_loaded(auth.tenant_id, auth.db_id, TimeoutBudget::empty())
+      .await
+    {
+      log::warn!("pg session open catalog load warning: {err}");
     }
     if self
       .engine

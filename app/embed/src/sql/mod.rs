@@ -98,7 +98,7 @@ use self::{
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{CatalogDirectory, EmbedCatalog, EngineCtx, SequenceEvalGuard},
+  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard, TenantCatalog},
   metric::RuntimeMetric,
   plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{GinDocAllocator, GinInflightGuard, GinOp, GinPending, GinWriteCtx, Tier2Error},
@@ -645,18 +645,19 @@ impl Drop for EmbedSqlSession {
     let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     self.engine.unregister_session(pid);
     let advisory = Rc::clone(&self.engine.advisory);
+    let wake = Rc::clone(&self.engine.lock_wake);
     let tenant = self.auth.tenant_id;
     let db = self.auth.db_id;
     let session = self.advisory_session();
-    // Stage the leases synchronously so the next advisory operation of this
-    // core deletes them before acquiring, even though `Drop` cannot await.
-    advisory.stage_release_all(tenant, db, session);
-    // A disconnected client must not leave advisory leases or TiKV pessimistic
-    // locks behind until their TTL expires, so flush them on the reactor that
-    // owns this session.
+    // Clear the local counts synchronously so a reconnecting client cannot
+    // observe the disconnected session's leases; the durable rows are flushed
+    // before the next advisory operation or on the reactor that owns this
+    // session.
+    advisory.stage_release_all(tenant.get(), db.get(), session);
     if try_current_driver().is_some() {
       spawn_local(async move {
-        let _ = advisory.flush_pending_release(TimeoutBudget::empty()).await;
+        let _ = advisory.flush_pending(TimeoutBudget::empty()).await;
+        wake.signal();
       });
       if let Some(txn_rc) = self.txn.take() {
         spawn_local(async move {

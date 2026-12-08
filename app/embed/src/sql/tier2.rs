@@ -16,7 +16,7 @@ impl EmbedSqlSession {
   ) -> PgResult<bool> {
     self
       .engine
-      .sync_catalog_if_dirty_budget(budget)
+      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     if starts_with_kw(text, "DO") || starts_with_ci(text, "DO$") {

@@ -135,7 +135,7 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
       exec(&mut sess1, "CREATE SCHEMA s1").await?;
       exec(&mut sess1, "CREATE SCHEMA s2").await?;
       // Node B learns the schemas but not the extension installed afterwards.
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       exec(&mut sess1, "CREATE EXTENSION vector SCHEMA s1").await?;
 
       // Extension names are unique per database: the target schema differs

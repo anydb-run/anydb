@@ -563,13 +563,12 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
       )
       .await?;
 
-      // 3. Peer Node B reloads catalog and observes ACL, default role, cloned routines, and sequence reset.
-      assert!(
-        node_b
-          .reload_catalog(TimeoutBudget::empty())
-          .await
-          .map_err(|e| e.to_string())?
-      );
+      // 3. Peer Node B lazily loads the database and observes ACL, default
+      // role, cloned routines, and sequence reset.
+      node_b
+        .ensure_db_loaded(_tenant.tenant_id, _db.db_id, TimeoutBudget::empty())
+        .await
+        .map_err(|e| e.to_string())?;
       let dev_b_id = login_check(&auth_b, "ha_pg", "site$5$dev", "site$5").await?;
       let mut dev_b = EmbedSqlSession::new(Rc::clone(&node_b), dev_b_id);
 

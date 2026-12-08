@@ -196,7 +196,7 @@ pub(super) async fn exec_grant_stmt(
       }
     }
   }
-  engine.bump_catalog_epoch();
+  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
   Ok(tag)
 }
 

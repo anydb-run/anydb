@@ -459,7 +459,7 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.enable_rc_check_ts)
     .pessimistic();
-  match &ctx.engine.real_client {
+  let mut txn = match &ctx.engine.real_client {
     Some(client) => SqlTxn::begin_tikv(client.clone(), cfg)
       .await
       .map_err(store_error_diag),
@@ -471,7 +471,9 @@ async fn begin_fast_txn(ctx: &BridgeCtx<'_>) -> PgResult<SqlTxn> {
     None => Err(super::diag::store_diag(EmbedError::Config(String::from(
       "no TiKV client is attached to this engine",
     )))),
-  }
+  }?;
+  ctx.engine.attach_schema_validator(&mut txn);
+  Ok(txn)
 }
 /// Evaluates the predicate and assignments against one decoded row.
 ///

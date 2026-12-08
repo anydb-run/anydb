@@ -95,7 +95,7 @@ impl EmbedSqlSession {
     catalog: &EmbedCatalog,
     sql: &str,
   ) -> PgResult<Rc<CachedPlanEntry>> {
-    let epoch = self.engine.catalog_epoch();
+    let epoch = self.catalog_epoch();
     if let Some(hit) = self.lookup_plan_cache(epoch, sql) {
       return Ok(hit);
     }
@@ -150,7 +150,10 @@ impl EmbedSqlSession {
           && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
             || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN) =>
       {
-        let _ = self.engine.reload_catalog(budget).await;
+        let _ = self
+          .engine
+          .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
+          .await;
         self.cached_catalog = None;
         catalog = pinned(|| self.catalog_snapshot(budget)).await?;
         self.bind_cached(&catalog, sql)?
@@ -187,7 +190,10 @@ impl EmbedSqlSession {
     {
       self.stale_schema_hit = false;
       self.cached_catalog = None;
-      let _ = self.engine.reload_catalog(budget).await;
+      let _ = self
+        .engine
+        .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
+        .await;
       let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
       let entry = self.bind_cached(&catalog, sql)?;
       self.reset_output();

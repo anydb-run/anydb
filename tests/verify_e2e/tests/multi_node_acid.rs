@@ -60,9 +60,15 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id);
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      assert!(
+        node_b
+          .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .await?
+      );
 
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -71,7 +77,11 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         "CREATE TABLE acid_rows (id int8 PRIMARY KEY, v text)",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      assert!(
+        node_b
+          .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .await?
+      );
 
       exec(&mut sess_b, "INSERT INTO acid_rows (id, v) VALUES (1, 'b')").await?;
       assert_eq!(

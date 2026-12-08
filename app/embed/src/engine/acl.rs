@@ -278,28 +278,39 @@ impl PgAclState {
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
   }
 
-  /// Replaces in-memory ACL state from a freshly loaded cluster snapshot.
-  pub(crate) fn apply_loaded(&mut self, loaded: LoadedAclState) {
-    self.strict_db_set.clear();
-    self.table_acl.clear();
-    self.default_acl.clear();
-    self.role_default_role.clear();
-    for pair in loaded.strict_db_li {
-      self.strict_db_set.insert(pair);
+  /// Replaces one database's ACL state from a scoped lazy load.
+  ///
+  /// Tenant-wide startup role defaults are only merged, never cleared, so a
+  /// reload of a non-anchor database cannot erase `ALTER ROLE ... SET role`.
+  pub(crate) fn apply_db_loaded(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    loaded: &LoadedAclState,
+  ) {
+    self.strict_db_set.remove(&(tenant_id, db_id));
+    self
+      .table_acl
+      .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .default_acl
+      .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    if loaded.strict_db_li.contains(&(tenant_id, db_id)) {
+      self.strict_db_set.insert((tenant_id, db_id));
     }
-    for (tid, db_id, item) in loaded.table_acl_li {
-      if item.bits != 0 {
+    for (tid, db, item) in &loaded.table_acl_li {
+      if *tid == tenant_id && *db == db_id && item.bits != 0 {
         self
           .table_acl
-          .insert((tid, db_id, item.table_id, item.role_id), item.bits);
+          .insert((*tid, *db, item.table_id, item.role_id), item.bits);
       }
     }
-    for (tid, db_id, item) in loaded.default_acl_li {
-      if item.bits != 0 {
+    for (tid, db, item) in &loaded.default_acl_li {
+      if *tid == tenant_id && *db == db_id && item.bits != 0 {
         self.default_acl.insert(
           (
-            tid,
-            db_id,
+            *tid,
+            *db,
             item.owner_id,
             item.schema_id,
             item.obj_kind,
@@ -309,10 +320,13 @@ impl PgAclState {
         );
       }
     }
-    for (tid, item) in loaded.role_default_li {
+    for (tid, item) in &loaded.role_default_li {
       self.role_default_role.insert(
-        (tid, item.role_id),
-        (item.target_role_id, LocalHipStr::from(item.target_name)),
+        (*tid, item.role_id),
+        (
+          item.target_role_id,
+          LocalHipStr::from(item.target_name.clone()),
+        ),
       );
     }
   }

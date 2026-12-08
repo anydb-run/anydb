@@ -132,7 +132,7 @@ impl EngineCtx {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),
       expire_ts_ms: 0,
-      applied_schema_ver: self.catalog_epoch(),
+      applied_schema_ver: self.max_db_epoch(),
       oldest_active_start_ts: 0,
     };
     let current = self
@@ -400,7 +400,7 @@ impl EngineCtx {
   }
 
   /// Fixed owner bytes of this compute node.
-  fn node_owner_raw(&self) -> [u8; 16] {
+  pub(crate) fn node_owner_raw(&self) -> [u8; 16] {
     let mut raw = [0_u8; 16];
     raw[..4].copy_from_slice(&self.node_id.to_be_bytes());
     raw

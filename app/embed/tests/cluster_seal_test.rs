@@ -84,7 +84,7 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("clu_t", "clu_db", "clu_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let tid = tenant.tenant_id;
       let did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity.clone();
@@ -137,7 +137,7 @@ fn advisory_leases_are_visible_across_nodes() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("adv_t", "adv_db", "adv_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let tid = tenant.tenant_id;
       let did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity.clone();
@@ -184,7 +184,7 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("can_t", "can_db", "can_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let mut auth = auth_lookup(tenant, db, role).identity.clone();
       auth.is_superuser = true;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -236,7 +236,7 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("term_t", "term_db", "term_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let _tid = tenant.tenant_id;
       let _did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity.clone();
@@ -285,7 +285,7 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("ntf_t", "ntf_db", "ntf_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let tid = tenant.tenant_id;
       let did = db.db_id;
       let auth = auth_lookup(tenant, db, role).identity.clone();
@@ -365,7 +365,7 @@ fn notify_delivers_across_cores_of_one_node() -> TestResult {
       let (tenant, db, role) = core_a
         .seed("core_t", "core_db", "core_u", TimeoutCeiling::default())
         .await?;
-      assert!(core_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&core_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&core_a), auth);
@@ -403,7 +403,7 @@ fn notify_ignores_low_pid_bit_collisions_between_full_node_ids() -> TestResult {
       let (tenant, db, role) = node_a
         .seed("coll_t", "coll_db", "coll_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
@@ -436,7 +436,7 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
       let (tenant, db, role) = node_a
         .seed("sib_t", "sib_db", "sib_u", TimeoutCeiling::default())
         .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
       let auth = auth_lookup(tenant, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);

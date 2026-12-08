@@ -6,7 +6,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
   rt.block_on(Box::pin(async {
     let (engine, lookup, tenant, database, _role) = new_seeded_engine().await?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity.clone());
-    let epoch0 = engine.catalog_epoch();
+    let epoch0 = engine.db_epoch(tenant.tenant_id, database.db_id);
 
     // strip_comments with nested block & line comments.
     let c_rows = run_rows(
@@ -32,7 +32,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
       "CREATE INDEX idx_widgets_label ON widgets (label)",
     )
     .await?;
-    assert!(engine.catalog_epoch() > epoch0);
+    assert!(engine.db_epoch(tenant.tenant_id, database.db_id) > epoch0);
 
     exec_ok(
       &mut session,

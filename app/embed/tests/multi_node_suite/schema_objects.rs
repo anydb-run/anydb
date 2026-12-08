@@ -11,7 +11,9 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
         .seed("rout_t", "rout_db", "rout_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -27,7 +29,10 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
         "CREATE FUNCTION pl_local() RETURNS int8 LANGUAGE plpgsql AS $$ BEGIN RETURN 7; END $$",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT s1.fn_local(1)").await?),
         "11"
@@ -56,7 +61,7 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
         .seed("move_t", "move_db", "move_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
       let tenant_id = auth.tenant_id;
       let db_id = auth.db_id;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -97,7 +102,10 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
           .len(),
         1
       );
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         node_b
           .dir
@@ -133,7 +141,9 @@ fn drop_schema_rejects_public_and_cascades_routines_and_partitions() -> TestResu
       let (tenant, db, role) = node_a
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_a), auth);
       let err = try_exec(&mut sess, "DROP SCHEMA public")
         .await

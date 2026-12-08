@@ -11,7 +11,9 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
         .seed("ser_t", "ser_db", "ser_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(
@@ -19,7 +21,10 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
         "CREATE TABLE serial_t (id bigserial PRIMARY KEY, node text)",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       for _ in 0..5 {
         exec(&mut sess_a, "INSERT INTO serial_t (node) VALUES ('a')").await?;
         exec(&mut sess_b, "INSERT INTO serial_t (node) VALUES ('b')").await?;
@@ -49,7 +54,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         .seed("seq_t", "seq_db", "seq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -63,7 +70,10 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         scalar(&exec(&mut sess_a, "SELECT nextval('inc_seq'::regclass)").await?),
         "4"
       );
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       // The second node reserves its own disjoint window, so the exact
       // successor may skip values; it must still advance past the first node.
       let from_b = scalar(&exec(&mut sess_b, "SELECT nextval('inc_seq'::regclass)").await?);
@@ -83,7 +93,10 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         scalar(&exec(&mut sess_a, "SELECT nextval('plain_seq'::regclass)").await?),
         "50"
       );
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       // Node A already reserved its own window past 50, so the next node
       // continues above it without ever reusing a value.
       let from_b = scalar(&exec(&mut sess_b, "SELECT nextval('plain_seq'::regclass)").await?);
@@ -100,7 +113,10 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
       )
       .await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('a')").await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       exec(&mut sess_b, "INSERT INTO seq_rows (v) VALUES ('b')").await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('c')").await?;
       let mut id_li = Vec::new();
@@ -120,7 +136,10 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         "ALTER SEQUENCE seq_rows_id_seq RESTART WITH 100",
       )
       .await?;
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT nextval('seq_rows_id_seq'::regclass)").await?),
         "100"
@@ -146,7 +165,7 @@ fn repeated_nextval_in_one_expression_advances_each_call() -> TestResult {
       let (tenant, db, role) = node
         .seed("rep_t", "rep_db", "rep_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE pair_seq").await?;
@@ -198,7 +217,9 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
         .seed("plseq_t", "plseq_db", "plseq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(tenant.clone(), db.clone(), role)
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -214,7 +235,9 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "1");
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "2");
 
-      assert!(node_b.reload_catalog(TimeoutBudget::empty()).await?);
+      node_b
+        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .await?;
       let from_b = scalar(&exec(&mut sess_b, "SELECT next_fn()").await?);
       let from_b_value = from_b.parse::<i64>()?;
       assert!(
@@ -257,7 +280,7 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE trig_seq").await?;

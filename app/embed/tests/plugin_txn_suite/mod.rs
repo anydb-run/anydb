@@ -90,12 +90,7 @@ fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
       "50"
     );
 
-    assert!(
-      instance
-        .engine()
-        .reload_catalog(TimeoutBudget::empty())
-        .await?
-    );
+
     assert_eq!(
       cell_text(
         &sql(session.execute("SELECT txn_direct_add(2, 3)").await)?,
