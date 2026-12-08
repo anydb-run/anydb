@@ -1,9 +1,13 @@
 //! Startup phase packets: `StartupMessage`, `SSLRequest`, `GSSENCRequest` and
 //! `CancelRequest`.
 
-use core::{fmt, iter::from_fn, str::from_utf8};
+use core::{fmt, iter::from_fn, mem::size_of, str::from_utf8};
 
 use itoa::Buffer;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::big_endian::{I32, U32},
+};
 
 use crate::{
   buf::{Reader, startup_len, startup_need, write},
@@ -28,6 +32,27 @@ pub const MIN_CANCEL_SECRET_LEN: usize = 4;
 pub const MAX_CANCEL_SECRET_LEN: usize = 256;
 /// Bytes of a `CancelRequest` before the variable secret: length, code and pid.
 const CANCEL_FIXED_LEN: usize = 12;
+
+/// Fixed big-endian prefix shared by every startup packet.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct StartupHead {
+  len: U32,
+  code: U32,
+}
+
+const _: () = assert!(size_of::<StartupHead>() == 8);
+
+/// Fixed big-endian `CancelRequest` prefix before the variable secret.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct CancelFixed {
+  len: U32,
+  code: U32,
+  pid: I32,
+}
+
+const _: () = assert!(size_of::<CancelFixed>() == CANCEL_FIXED_LEN);
 
 /// Reserved major version PostgreSQL uses to reject invalid request codes.
 const RESERVED_INVALID_MAJOR: u16 = 1_234;
@@ -277,8 +302,11 @@ impl<'a> FeStartupPacket<'a> {
     if raw.len() != total {
       return Err(ProtoError::Trailing(raw.len() - total));
     }
-    let mut r = Reader::new(&raw[4..]);
-    let code = r.u32()?;
+    let (head, body) = StartupHead::ref_from_prefix(raw).map_err(|_| ProtoError::Eof {
+      need: 8,
+      got: raw.len(),
+    })?;
+    let code = head.code.get();
     match code {
       CANCEL_REQUEST_CODE => {
         let bad_len = u32::try_from(total).map_err(|_| ProtoError::TooLarge)?;
@@ -288,17 +316,23 @@ impl<'a> FeStartupPacket<'a> {
         if !(MIN_CANCEL_SECRET_LEN..=MAX_CANCEL_SECRET_LEN).contains(&secret_len) {
           return Err(ProtoError::BadLength(bad_len));
         }
-        let process_id = r.i32()?;
-        let secret = r.take(secret_len)?;
-        r.finish()?;
-        Ok(Self::CancelRequest { process_id, secret })
+        let (fixed, secret) =
+          CancelFixed::ref_from_prefix(raw).map_err(|_| ProtoError::BadLength(bad_len))?;
+        Ok(Self::CancelRequest {
+          process_id: fixed.pid.get(),
+          secret,
+        })
       }
       SSL_REQUEST_CODE => {
-        r.finish()?;
+        if !body.is_empty() {
+          return Err(ProtoError::Trailing(body.len()));
+        }
         Ok(Self::SslRequest { direct: false })
       }
       GSSENC_REQUEST_CODE => {
-        r.finish()?;
+        if !body.is_empty() {
+          return Err(ProtoError::Trailing(body.len()));
+        }
         Ok(Self::GssEncRequest)
       }
       _ => {
@@ -309,7 +343,7 @@ impl<'a> FeStartupPacket<'a> {
             i64::from(code),
           ));
         }
-        let param = parse_param(r.take(r.remaining())?)?;
+        let param = parse_param(body)?;
         Ok(Self::StartupMessage { version, param })
       }
     }
@@ -353,11 +387,16 @@ impl<'a> FeStartupPacket<'a> {
         if !(MIN_CANCEL_SECRET_LEN..=MAX_CANCEL_SECRET_LEN).contains(&secret.len()) {
           return Err(ProtoError::BadValue("cancel secret"));
         }
-        let pos = write::begin(out, None);
-        write::u32(out, CANCEL_REQUEST_CODE);
-        write::i32(out, *process_id);
+        let total = CANCEL_FIXED_LEN + secret.len();
+        let len = u32::try_from(total).map_err(|_| ProtoError::TooLarge)?;
+        let head = CancelFixed {
+          len: U32::new(len),
+          code: U32::new(CANCEL_REQUEST_CODE),
+          pid: I32::new(*process_id),
+        };
+        out.extend_from_slice(head.as_bytes());
         out.extend_from_slice(secret);
-        write::end(out, pos)
+        Ok(())
       }
     }
   }

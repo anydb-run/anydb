@@ -28,6 +28,7 @@ anydb_tuple.workspace = true
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
 uuid = "1.29.3"
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_store = { workspace = true, features = ["mock"] }

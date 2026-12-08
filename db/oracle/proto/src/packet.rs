@@ -1,9 +1,28 @@
 //! Oracle Net packet header, packet kinds and SDU fragmentation codec.
 
+use core::mem::size_of;
+
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U16,
+};
+
 use crate::{Error, Result};
 
 /// Length of every TNS packet header.
 pub const TNS_HEADER_LEN: usize = 8;
+
+/// Fixed big-endian wire layout of [`TnsHeader`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct TnsHeaderWire {
+  total_len: U16,
+  checksum: U16,
+  kind: u8,
+  reserved: u8,
+  header_checksum: U16,
+}
+
+const _: () = assert!(size_of::<TnsHeaderWire>() == TNS_HEADER_LEN);
 
 /// Connect packet carrying the client handshake.
 pub const TNS_CONNECT: u8 = 1;
@@ -205,22 +224,18 @@ impl TnsHeader {
   /// are available, or [`Error::BadLength`] when the declared packet length is
   /// shorter than the header itself.
   pub fn parse(buf: &[u8]) -> Result<Self> {
-    let raw: [u8; TNS_HEADER_LEN] = buf
-      .get(..TNS_HEADER_LEN)
-      .ok_or(Error::ShortHeader(buf.len()))?
-      .try_into()
-      .map_err(|_| Error::ShortHeader(buf.len()))?;
-    let [len_hi, len_lo, ck_hi, ck_lo, kind, reserved, hc_hi, hc_lo] = raw;
-    let total_len = u16::from_be_bytes([len_hi, len_lo]);
+    let (wire, _) =
+      TnsHeaderWire::ref_from_prefix(buf).map_err(|_| Error::ShortHeader(buf.len()))?;
+    let total_len = wire.total_len.get();
     if usize::from(total_len) < TNS_HEADER_LEN {
       return Err(Error::BadLength(total_len));
     }
     Ok(Self {
       total_len,
-      checksum: u16::from_be_bytes([ck_hi, ck_lo]),
-      kind,
-      reserved,
-      header_checksum: u16::from_be_bytes([hc_hi, hc_lo]),
+      checksum: wire.checksum.get(),
+      kind: wire.kind,
+      reserved: wire.reserved,
+      header_checksum: wire.header_checksum.get(),
     })
   }
 
@@ -235,23 +250,16 @@ impl TnsHeader {
       return Err(Error::BadLength(self.total_len));
     }
     let available = out.len();
-    let dst = out
-      .get_mut(..TNS_HEADER_LEN)
-      .ok_or(Error::ShortHeader(available))?;
-    let [len_hi, len_lo] = self.total_len.to_be_bytes();
-    let [ck_hi, ck_lo] = self.checksum.to_be_bytes();
-    let [hc_hi, hc_lo] = self.header_checksum.to_be_bytes();
-    dst.copy_from_slice(&[
-      len_hi,
-      len_lo,
-      ck_hi,
-      ck_lo,
-      self.kind,
-      self.reserved,
-      hc_hi,
-      hc_lo,
-    ]);
-    Ok(())
+    let wire = TnsHeaderWire {
+      total_len: U16::new(self.total_len),
+      checksum: U16::new(self.checksum),
+      kind: self.kind,
+      reserved: self.reserved,
+      header_checksum: U16::new(self.header_checksum),
+    };
+    wire
+      .write_to_prefix(out)
+      .map_err(|_| Error::ShortHeader(available))
   }
 }
 

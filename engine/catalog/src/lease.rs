@@ -1,13 +1,15 @@
 //! Coordination lease values.
 
-use core::{fmt, hint::black_box};
+use core::{fmt, hint::black_box, mem::size_of};
 
 use anydb_base::{LeaseOwnerId, NodeId};
-
-use crate::{
-  error::{Error, Result},
-  model::util::{read_owner, read_u32_at, read_u64_at},
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::big_endian::{U32, U64},
+  transmute,
 };
+
+use crate::error::{Error, Result};
 
 /// Encoded width of one GC lease row.
 pub const GC_LEASE_LEN: usize = 32;
@@ -26,6 +28,80 @@ pub const MAX_CANCEL_SECRET_LEN: usize = 32;
 /// Layout: owner (16), expiry (8), pid (4), reason (1), auth tag (1), secret
 /// length (1) and the fixed-width secret (32).
 pub const CANCEL_SIGNAL_LEN: usize = 63;
+
+/// Fixed big-endian wire layout of [`GcLease`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct GcLeaseWire {
+  owner_id: [u8; 16],
+  lease_epoch: U64,
+  expire_ts_ms: U64,
+}
+
+const _: () = assert!(size_of::<GcLeaseWire>() == GC_LEASE_LEN);
+
+/// Fixed big-endian wire layout of [`NodeLease`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct NodeLeaseWire {
+  node_id: U64,
+  owner_id: [u8; 16],
+  expire_ts_ms: U64,
+  applied_schema_ver: U64,
+  oldest_active_start_ts: U64,
+}
+
+const _: () = assert!(size_of::<NodeLeaseWire>() == NODE_LEASE_LEN);
+
+/// Fixed big-endian wire layout of [`DdlLease`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct DdlLeaseWire {
+  owner_id: [u8; 16],
+  lease_epoch: U64,
+  expire_ts_ms: U64,
+  job_id: U64,
+}
+
+const _: () = assert!(size_of::<DdlLeaseWire>() == DDL_LEASE_LEN);
+
+/// Fixed big-endian wire layout of [`AdvisoryLock`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct AdvisoryLockWire {
+  owner_id: [u8; 16],
+  expire_ts_ms: U64,
+  lock_id: U64,
+  kind: u8,
+}
+
+const _: () = assert!(size_of::<AdvisoryLockWire>() == ADVISORY_LOCK_LEN);
+
+/// Fixed big-endian wire layout of [`SubLease`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct SubLeaseWire {
+  owner_id: [u8; 16],
+  expire_ts_ms: U64,
+  slot_id: U64,
+}
+
+const _: () = assert!(size_of::<SubLeaseWire>() == SUB_LEASE_LEN);
+
+/// Fixed big-endian wire layout of [`CancelSignal`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct CancelSignalWire {
+  origin_id: [u8; 16],
+  expire_ts_ms: U64,
+  pid: U32,
+  reason: u8,
+  auth: u8,
+  secret_len: u8,
+  secret: [u8; MAX_CANCEL_SECRET_LEN],
+}
+
+const _: () = assert!(size_of::<CancelSignalWire>() == CANCEL_SIGNAL_LEN);
 
 /// Per-keyspace GC coordinator lease.
 ///
@@ -46,11 +122,11 @@ impl GcLease {
   /// Encodes the fixed-width lease value.
   #[inline]
   pub fn encode(&self) -> [u8; GC_LEASE_LEN] {
-    let mut out = [0_u8; GC_LEASE_LEN];
-    out[..16].copy_from_slice(self.owner_id.as_bytes());
-    out[16..24].copy_from_slice(&self.lease_epoch.to_be_bytes());
-    out[24..].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out
+    transmute!(GcLeaseWire {
+      owner_id: self.owner_id.get(),
+      lease_epoch: U64::new(self.lease_epoch),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+    })
   }
 
   /// Decodes the fixed-width lease value.
@@ -58,10 +134,11 @@ impl GcLease {
     if raw.len() != GC_LEASE_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = GcLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      lease_epoch: read_u64_at(raw, 16)?,
-      expire_ts_ms: read_u64_at(raw, 24)?,
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      lease_epoch: wire.lease_epoch.get(),
+      expire_ts_ms: wire.expire_ts_ms.get(),
     })
   }
 
@@ -90,13 +167,13 @@ pub struct NodeLease {
 impl NodeLease {
   /// Encodes the fixed-width lease value.
   pub fn encode(&self) -> [u8; NODE_LEASE_LEN] {
-    let mut out = [0_u8; NODE_LEASE_LEN];
-    out[..8].copy_from_slice(&self.node_id.get().to_be_bytes());
-    out[8..24].copy_from_slice(self.owner_id.as_bytes());
-    out[24..32].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[32..40].copy_from_slice(&self.applied_schema_ver.to_be_bytes());
-    out[40..].copy_from_slice(&self.oldest_active_start_ts.to_be_bytes());
-    out
+    transmute!(NodeLeaseWire {
+      node_id: U64::new(self.node_id.get()),
+      owner_id: self.owner_id.get(),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+      applied_schema_ver: U64::new(self.applied_schema_ver),
+      oldest_active_start_ts: U64::new(self.oldest_active_start_ts),
+    })
   }
 
   /// Decodes the fixed-width lease value.
@@ -104,12 +181,13 @@ impl NodeLease {
     if raw.len() != NODE_LEASE_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = NodeLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      node_id: NodeId::new(read_u64_at(raw, 0)?).ok_or(Error::CorruptValue)?,
-      owner_id: read_owner(raw.get(8..24).ok_or(Error::CorruptValue)?)?,
-      expire_ts_ms: read_u64_at(raw, 24)?,
-      applied_schema_ver: read_u64_at(raw, 32)?,
-      oldest_active_start_ts: read_u64_at(raw, 40)?,
+      node_id: NodeId::new(wire.node_id.get()).ok_or(Error::CorruptValue)?,
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      expire_ts_ms: wire.expire_ts_ms.get(),
+      applied_schema_ver: wire.applied_schema_ver.get(),
+      oldest_active_start_ts: wire.oldest_active_start_ts.get(),
     })
   }
 
@@ -136,12 +214,12 @@ pub struct DdlLease {
 impl DdlLease {
   /// Encodes the fixed-width lease value.
   pub fn encode(&self) -> [u8; DDL_LEASE_LEN] {
-    let mut out = [0_u8; DDL_LEASE_LEN];
-    out[..16].copy_from_slice(self.owner_id.as_bytes());
-    out[16..24].copy_from_slice(&self.lease_epoch.to_be_bytes());
-    out[24..32].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[32..].copy_from_slice(&self.job_id.to_be_bytes());
-    out
+    transmute!(DdlLeaseWire {
+      owner_id: self.owner_id.get(),
+      lease_epoch: U64::new(self.lease_epoch),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+      job_id: U64::new(self.job_id),
+    })
   }
 
   /// Decodes the fixed-width lease value.
@@ -149,11 +227,12 @@ impl DdlLease {
     if raw.len() != DDL_LEASE_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = DdlLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      lease_epoch: read_u64_at(raw, 16)?,
-      expire_ts_ms: read_u64_at(raw, 24)?,
-      job_id: read_u64_at(raw, 32)?,
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      lease_epoch: wire.lease_epoch.get(),
+      expire_ts_ms: wire.expire_ts_ms.get(),
+      job_id: wire.job_id.get(),
     })
   }
 
@@ -227,12 +306,12 @@ impl AdvisoryLock {
 
   /// Encodes the fixed-width lease value.
   pub fn encode(&self) -> [u8; ADVISORY_LOCK_LEN] {
-    let mut out = [0_u8; ADVISORY_LOCK_LEN];
-    out[..16].copy_from_slice(self.owner_id.as_bytes());
-    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[24..32].copy_from_slice(&self.lock_id.to_be_bytes());
-    out[32] = self.kind.as_u8();
-    out
+    transmute!(AdvisoryLockWire {
+      owner_id: self.owner_id.get(),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+      lock_id: U64::new(self.lock_id),
+      kind: self.kind.as_u8(),
+    })
   }
 
   /// Decodes the fixed-width lease value.
@@ -240,12 +319,12 @@ impl AdvisoryLock {
     if raw.len() != ADVISORY_LOCK_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = AdvisoryLockWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      expire_ts_ms: read_u64_at(raw, 16)?,
-      kind: AdvisoryKind::from_repr(*raw.get(32).ok_or(Error::CorruptValue)?)
-        .ok_or(Error::CorruptValue)?,
-      lock_id: read_u64_at(raw, 24)?,
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      expire_ts_ms: wire.expire_ts_ms.get(),
+      kind: AdvisoryKind::from_repr(wire.kind).ok_or(Error::CorruptValue)?,
+      lock_id: wire.lock_id.get(),
     })
   }
 
@@ -270,11 +349,11 @@ pub struct SubLease {
 impl SubLease {
   /// Encodes the fixed-width lease value.
   pub fn encode(&self) -> [u8; SUB_LEASE_LEN] {
-    let mut out = [0_u8; SUB_LEASE_LEN];
-    out[..16].copy_from_slice(self.owner_id.as_bytes());
-    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[24..].copy_from_slice(&self.slot_id.to_be_bytes());
-    out
+    transmute!(SubLeaseWire {
+      owner_id: self.owner_id.get(),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+      slot_id: U64::new(self.slot_id),
+    })
   }
 
   /// Decodes the fixed-width lease value.
@@ -282,10 +361,11 @@ impl SubLease {
     if raw.len() != SUB_LEASE_LEN {
       return Err(Error::CorruptValue);
     }
+    let wire = SubLeaseWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
-      owner_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      expire_ts_ms: read_u64_at(raw, 16)?,
-      slot_id: read_u64_at(raw, 24)?,
+      owner_id: LeaseOwnerId::new(wire.owner_id),
+      expire_ts_ms: wire.expire_ts_ms.get(),
+      slot_id: wire.slot_id.get(),
     })
   }
 
@@ -407,20 +487,19 @@ pub struct CancelSignal {
 impl CancelSignal {
   /// Encodes the fixed-width signal value.
   pub fn encode(&self) -> [u8; CANCEL_SIGNAL_LEN] {
-    let mut out = [0_u8; CANCEL_SIGNAL_LEN];
-    out[..16].copy_from_slice(self.origin_id.as_bytes());
-    out[16..24].copy_from_slice(&self.expire_ts_ms.to_be_bytes());
-    out[24..28].copy_from_slice(&self.pid.to_be_bytes());
-    out[28] = self.reason as u8;
-    match self.auth {
-      CancelAuth::Trusted => out[29] = 0,
-      CancelAuth::WireSecret(secret) => {
-        out[29] = 1;
-        out[30] = secret.len;
-        out[31..].copy_from_slice(&secret.bytes);
-      }
-    }
-    out
+    let (auth, secret_len, secret) = match self.auth {
+      CancelAuth::Trusted => (0, 0, [0_u8; MAX_CANCEL_SECRET_LEN]),
+      CancelAuth::WireSecret(wire) => (1, wire.len, wire.bytes),
+    };
+    transmute!(CancelSignalWire {
+      origin_id: self.origin_id.get(),
+      expire_ts_ms: U64::new(self.expire_ts_ms),
+      pid: U32::new(self.pid),
+      reason: self.reason as u8,
+      auth,
+      secret_len,
+      secret,
+    })
   }
 
   /// Decodes the fixed-width signal value.
@@ -428,28 +507,25 @@ impl CancelSignal {
     if raw.len() != CANCEL_SIGNAL_LEN {
       return Err(Error::CorruptValue);
     }
-    let auth = match *raw.get(29).ok_or(Error::CorruptValue)? {
+    let wire = CancelSignalWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
+    let auth = match wire.auth {
       0 => CancelAuth::Trusted,
       1 => {
-        let len = usize::from(*raw.get(30).ok_or(Error::CorruptValue)?);
-        if !(1..=MAX_CANCEL_SECRET_LEN).contains(&len) {
+        if !(1..=MAX_CANCEL_SECRET_LEN).contains(&usize::from(wire.secret_len)) {
           return Err(Error::CorruptValue);
         }
-        let mut bytes = [0_u8; MAX_CANCEL_SECRET_LEN];
-        bytes.copy_from_slice(raw.get(31..).ok_or(Error::CorruptValue)?);
         CancelAuth::WireSecret(WireSecret {
-          len: u8::try_from(len).map_err(|_| Error::CorruptValue)?,
-          bytes,
+          len: wire.secret_len,
+          bytes: wire.secret,
         })
       }
       _ => return Err(Error::CorruptValue),
     };
     Ok(Self {
-      origin_id: read_owner(raw.get(..16).ok_or(Error::CorruptValue)?)?,
-      expire_ts_ms: read_u64_at(raw, 16)?,
-      pid: read_u32_at(raw, 24)?,
-      reason: CancelReason::from_repr(*raw.get(28).ok_or(Error::CorruptValue)?)
-        .ok_or(Error::CorruptValue)?,
+      origin_id: LeaseOwnerId::new(wire.origin_id),
+      expire_ts_ms: wire.expire_ts_ms.get(),
+      pid: wire.pid.get(),
+      reason: CancelReason::from_repr(wire.reason).ok_or(Error::CorruptValue)?,
       auth,
     })
   }

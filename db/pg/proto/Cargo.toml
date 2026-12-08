@@ -36,6 +36,7 @@ smallvec = "1.16.6"
 stringprep = "0.1.5"
 thiserror = "2.0.21"
 uuid = "1.29.3"
+zerocopy.workspace = true
 zmij = "1.0.23"
 
 [dev-dependencies]

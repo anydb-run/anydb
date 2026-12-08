@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 
 use crate::{
   buf::{
-    Reader, WireBuf, check_field_count, check_param_count, nullable_len, tagged_len, tagged_need,
-    write,
+    Reader, WireBuf, check_field_count, check_param_count, nullable_len, split_tagged, tagged_len,
+    tagged_need, write,
   },
   error::{ProtoError, Result},
   limit::{MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD},
@@ -570,7 +570,8 @@ impl<'a> BeMessage<'a> {
     if total != frame.len() {
       return Err(ProtoError::Trailing(frame.len() - total));
     }
-    Self::parse_body(frame[0], &frame[5..])
+    let (tag, body) = split_tagged(frame)?;
+    Self::parse_body(tag, body)
   }
 
   /// Decodes one message body already split from its tag byte.
