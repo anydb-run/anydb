@@ -76,6 +76,7 @@ impl EmbedSqlSession {
       usage_sink,
       usage: UsageAccumulator::new(),
       window_start_ms: util::unix_now_ms(),
+      last_usage_flush: Instant::now(),
       auto_id_fetch_cnt: 0,
       defer_autoid,
       metric,
@@ -567,6 +568,11 @@ impl EmbedSqlSession {
     if self.usage_sink.is_none() {
       return;
     }
+    let now = Instant::now();
+    if now.duration_since(self.last_usage_flush) < USAGE_FLUSH_INTERVAL {
+      return;
+    }
+    self.last_usage_flush = now;
     let _ = self.take_usage(u64::from(self.engine.node_id));
   }
 }

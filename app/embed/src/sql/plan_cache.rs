@@ -50,7 +50,9 @@ impl EmbedSqlSession {
     sql: &str,
     plan: Rc<PlanIr>,
     can_fast_exec: bool,
+    catalog: &EmbedCatalog,
   ) -> Rc<CachedPlanEntry> {
+    let point_fast = PointSelectFastPlan::build(&plan, catalog);
     let name_li = plan.name_li();
     let col_name_li: Vec<String> = plan
       .output_li()
@@ -77,6 +79,7 @@ impl EmbedSqlSession {
     Rc::new(CachedPlanEntry {
       trimmed_sql: Rc::from(sql),
       plan,
+      point_fast,
       col_name_li: Rc::new(col_name_li),
       col_ty_li: Rc::new(col_ty_li),
       col_tymod_li: Rc::new(col_tymod_li),
@@ -120,7 +123,7 @@ impl EmbedSqlSession {
     let can_fast_exec = is_query_or_dml_plan(&plan)
       && !is_simple_select_call(sql)
       && try_exec_repl_pub_query(&self.engine, &self.auth, sql).is_none();
-    let entry = self.build_cached_entry(sql, plan, can_fast_exec);
+    let entry = self.build_cached_entry(sql, plan, can_fast_exec, catalog);
     if let Some(cache) = self.plan_cache.as_ref() {
       cache.insert(self.plan_key_buf.clone(), Rc::clone(&entry));
     }
@@ -142,6 +145,7 @@ impl EmbedSqlSession {
       .run_plan(PlanRunReq {
         sql,
         plan: Rc::clone(&entry.plan),
+        point_fast: entry.point_fast.clone(),
         col_name_li: Some(Rc::clone(&entry.col_name_li)),
         col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
         col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),

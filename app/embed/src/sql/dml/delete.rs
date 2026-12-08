@@ -105,6 +105,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
       slot,
       filter_opt: delete.filter,
       allow_point_get: using_row_li.is_empty() && !is_partitioned,
+      lock_point: false,
       store_li,
       now_micro: bridge.stmt_now_micro,
     },

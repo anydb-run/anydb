@@ -13,6 +13,7 @@ use crate::{
     MetaKey, delete_ext_row, extension_object, live_routine_sig_li, persist_c_func_row,
   },
   cluster::{SessionActivity, SessionCancel, embedded_pid},
+  config::DEFAULT_USAGE_FLUSH_MS,
 };
 mod ddl;
 pub(crate) mod dml;
@@ -21,7 +22,12 @@ mod repl_pub;
 pub(crate) mod util;
 
 use core::{
-  cell::RefCell, fmt::Write as _, future::Future, mem::take, pin::Pin, str::from_utf8,
+  cell::{OnceCell, RefCell},
+  fmt::Write as _,
+  future::Future,
+  mem::take,
+  pin::Pin,
+  str::from_utf8,
   time::Duration,
 };
 use std::{borrow::Cow, rc::Rc, time::Instant};
@@ -84,8 +90,8 @@ use self::{
   ddl::try_exec_ddl,
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, build_usage_snapshot, execute_analyze, execute_explain,
-    execute_query_plan_rc, store_diag,
+    AnalyzeTarget, BridgeCtx, PointSelectFastPlan, execute_analyze, execute_explain,
+    execute_point_select_fast, execute_query_plan_rc, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -116,6 +122,12 @@ const PREPARED_CAP: usize = 1_024;
 const PORTAL_CAP: usize = 1_024;
 /// Hard cap on the buffered `COPY FROM STDIN` payload before decoding.
 const COPY_IN_BUF_CAP: usize = 256 * 1_024 * 1_024;
+/// Minimum interval between per-session usage flushes.
+///
+/// A statement that finishes inside the interval leaves its delta in the
+/// accumulator, so a burst of short statements pays one sink send instead of
+/// one per statement. The session flushes the remainder when it closes.
+const USAGE_FLUSH_INTERVAL: Duration = Duration::from_millis(DEFAULT_USAGE_FLUSH_MS);
 
 /// Builds and boxes one lazily created future outside the caller's async frame.
 ///
@@ -138,12 +150,14 @@ struct CachedPlan {
   role_id: RoleId,
   bypass_rls: bool,
   plan: Rc<PlanIr>,
+  point_fast: Option<Rc<PointSelectFastPlan>>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedPlanEntry {
   trimmed_sql: Rc<str>,
   plan: Rc<PlanIr>,
+  point_fast: Option<Rc<PointSelectFastPlan>>,
   col_name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
   col_tymod_li: Rc<Vec<i32>>,
@@ -156,6 +170,8 @@ struct CachedPlanEntry {
 struct Prepared {
   trimmed_sql: Rc<str>,
   can_fast_exec: bool,
+  /// Whether the statement reads cluster state that `pg_stat_activity` caches.
+  needs_cluster_view: bool,
   param_oid_li: Rc<Vec<u32>>,
   col_name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
@@ -294,6 +310,8 @@ fn render_output_slice<'a>(
 struct PlanRunReq<'a> {
   sql: &'a str,
   plan: Rc<PlanIr>,
+  /// Resolved direct point-select executor, when the plan matches its shape.
+  point_fast: Option<Rc<PointSelectFastPlan>>,
   col_name_li: Option<Rc<Vec<String>>>,
   col_ty_li: Option<Rc<Vec<SqlType>>>,
   col_tymod_li: Option<Rc<Vec<i32>>>,
@@ -535,6 +553,8 @@ pub struct EmbedSqlSession {
   usage_sink: Option<UsageSink>,
   usage: UsageAccumulator,
   window_start_ms: u64,
+  /// Last per-session usage flush, used to throttle the sink send.
+  last_usage_flush: Instant,
   auto_id_fetch_cnt: u64,
   /// Whether `ON CONFLICT` may defer an identity allocation.
   defer_autoid: bool,
@@ -599,6 +619,9 @@ struct PendingRoutine {
 impl Drop for EmbedSqlSession {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
+    // A throttled statement may leave a billing delta pending; report it before
+    // the session leaves the worker.
+    let _ = self.take_usage(u64::from(self.engine.node_id));
     self.engine.tier2.drop_session(self.tier2_id);
     let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     self.engine.unregister_session(pid);

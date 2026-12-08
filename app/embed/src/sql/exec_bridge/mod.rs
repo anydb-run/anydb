@@ -10,7 +10,8 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{
   ColId, DatabaseId, Datum, Error, IndexId, JsonbDoc, JsonbRef, JsonbValRef, KeyBound, KeyRange,
   LockStrength as AstLockStrength, LockStrength as StoreLockStrength, LockWait as AstLockWait,
-  LockWait, Oid, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TimeoutBudget, now_us, strinc,
+  LockWait, Oid, OwnedDatum, RoleScope, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  now_us, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -91,8 +92,8 @@ mod srf;
 pub(crate) use self::{
   analyze::{AnalyzeTarget, execute_analyze},
   ctx::{
-    BridgeCtx, PgHost, execute_query_plan, execute_query_plan_rc, flush_exec_host,
-    prepare_exec_host,
+    BridgeCtx, PgHost, PointSelectFastPlan, execute_point_select_fast, execute_query_plan,
+    execute_query_plan_rc, flush_exec_host, prepare_exec_host,
   },
   diag::{exec_diag, internal, store_diag},
   explain::execute_explain,

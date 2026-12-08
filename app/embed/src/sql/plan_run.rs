@@ -8,6 +8,7 @@ impl EmbedSqlSession {
       let PlanRunReq {
         sql,
         plan,
+        point_fast,
         col_name_li,
         col_ty_li,
         col_tymod_li,
@@ -52,12 +53,24 @@ impl EmbedSqlSession {
       let Some(txn_rc) = self.txn.clone() else {
         return Err(internal("transaction was not started"));
       };
+      let txn_rc_end = Rc::clone(&txn_rc);
       let (overlay_empty, txn_start_ts) = {
         let mut guard = txn_rc.lock().await;
         guard.set_budget(budget);
         guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
         if let Some(fence) = schema_fence {
           guard.set_schema_fence(fence);
+        }
+        // One statement reads one snapshot. An autocommit statement reuses the
+        // timestamp its transaction just opened at, while an explicit
+        // transaction refreshes the statement snapshot to the latest commit.
+        if explicit {
+          guard
+            .begin_stmt_snapshot()
+            .await
+            .map_err(store_error_diag)?;
+        } else {
+          guard.pin_autocommit_snapshot().map_err(store_error_diag)?;
         }
         (guard.overlay().is_empty(), guard.start_ts())
       };
@@ -67,12 +80,7 @@ impl EmbedSqlSession {
       let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(txn_start_ts);
       let started = Instant::now();
       let backend_pid = self.backend_pid();
-      let usage_snapshot = build_usage_snapshot(
-        &self.engine,
-        self.auth.tenant_id,
-        self.auth.db_id,
-        self.usage.pending().sql_cpu_us,
-      );
+      let pending_sql_cpu_us = self.usage.pending().sql_cpu_us;
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
       let guc_update_li = Rc::new(RefCell::new(Vec::new()));
       let bridge = BridgeCtx {
@@ -93,7 +101,8 @@ impl EmbedSqlSession {
         lock_timeout_ms: self.effective_timeout().lock_ms,
         abort,
         backend_pid,
-        usage_snapshot,
+        pending_sql_cpu_us,
+        usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&eval_effect),
       };
 
@@ -139,13 +148,22 @@ impl EmbedSqlSession {
             ))
           }
           _ => {
-            let row_li = Box::pin(execute_query_plan_rc(
-              &bridge,
-              Rc::clone(&plan),
-              param_li,
-              None,
-            ))
-            .await?;
+            let fast_row_opt = match point_fast.as_ref() {
+              Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &param_li).await?,
+              None => None,
+            };
+            let row_li = match fast_row_opt {
+              Some(row_li) => row_li,
+              None => {
+                Box::pin(execute_query_plan_rc(
+                  &bridge,
+                  Rc::clone(&plan),
+                  param_li,
+                  None,
+                ))
+                .await?
+              }
+            };
             let cnt = row_li.len();
             Ok((row_li, cnt, String::new(), 0u64, None, None, None))
           }
@@ -165,6 +183,12 @@ impl EmbedSqlSession {
         None => exec_fut.await,
       };
       drop(bridge);
+      // The statement snapshot ends with the statement, so a later statement
+      // of the same explicit transaction pins a fresh one.
+      {
+        let mut guard = txn_rc_end.lock().await;
+        guard.end_stmt_snapshot();
+      }
       // Staged `set_config` writes only reach the session when the statement
       // succeeds, so a failed statement leaves no partially applied state.
       let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());
@@ -214,14 +238,23 @@ impl EmbedSqlSession {
               self.txn_state = TransactionStatus::Idle;
               return Err(err);
             }
-            if let Some(txn_rc) = self.txn.take()
-              && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
-            {
-              self.release_xact_advisory().await;
-              self.gin_discard();
-              self.clear_pending_routine();
-              self.notify_buf.rollback();
-              return Err(err);
+            if let Some(txn_rc) = self.txn.take() {
+              // A read-only autocommit statement has no storage state to
+              // finish, so dropping it avoids a commit round-trip that would
+              // only roll an empty transaction back. Pending notifications,
+              // GIN mutations and routines still need the commit path that
+              // persists them.
+              let dirty = !self.notify_buf.is_empty()
+                || !self.gin_pending.borrow().is_empty()
+                || !self.pending_routine_li.is_empty();
+              let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
+              if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
+                self.release_xact_advisory().await;
+                self.gin_discard();
+                self.clear_pending_routine();
+                self.notify_buf.rollback();
+                return Err(err);
+              }
             }
             self.release_xact_advisory().await;
             let committed = self.notify_buf.commit();

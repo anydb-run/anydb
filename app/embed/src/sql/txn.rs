@@ -45,12 +45,20 @@ impl EmbedSqlSession {
   }
 
   /// Whether `sql` observes cluster state that the cached view must refresh.
+  ///
+  /// The identifiers are matched case-insensitively in place, so a statement
+  /// that never touches a cluster view costs no allocation on its hot path.
   pub(super) fn needs_cluster_view(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    lower.contains("pg_stat_activity")
-      || lower.contains("pg_stat_replication")
-      || lower.contains("pg_cancel_backend")
-      || lower.contains("pg_terminate_backend")
+    const VIEW_FN_LI: [&[u8]; 4] = [
+      b"pg_stat_activity",
+      b"pg_stat_replication",
+      b"pg_cancel_backend",
+      b"pg_terminate_backend",
+    ];
+    let bytes = sql.as_bytes();
+    VIEW_FN_LI
+      .iter()
+      .any(|needle| contains_ascii_ci(bytes, needle))
   }
 
   /// SQL text of one portal, used for the `pg_stat_activity` query column.
@@ -60,6 +68,15 @@ impl EmbedSqlSession {
       .get(portal)
       .and_then(|bound| self.prepared.get(&bound.stmt))
       .map_or_else(|| Rc::from(""), |prepared| Rc::clone(&prepared.trimmed_sql))
+  }
+
+  /// Whether one portal reads cluster state that the cached view must refresh.
+  pub(super) fn portal_needs_cluster_view(&self, portal: &str) -> bool {
+    self
+      .portal
+      .get(portal)
+      .and_then(|bound| self.prepared.get(&bound.stmt))
+      .is_some_and(|prepared| prepared.needs_cluster_view)
   }
 
   /// Diagnostic for a remote cancel or administrator terminate.
@@ -83,6 +100,7 @@ impl EmbedSqlSession {
     &mut self,
     session_pid: u32,
     sql: &str,
+    needs_cluster_view: bool,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
     // A previous failed portal may not have reached its clear path.
@@ -103,7 +121,7 @@ impl EmbedSqlSession {
         .engine
         .set_session_application(session_pid, application_name);
     }
-    if Self::needs_cluster_view(sql) {
+    if needs_cluster_view {
       let _ = self.engine.refresh_cluster_view(budget).await;
     }
     if self.engine.advisory.held_cnt() > 0 {
@@ -644,4 +662,13 @@ impl EmbedSqlSession {
       .map_err(store_diag),
     }
   }
+}
+
+/// Whether `haystack` contains `needle`, ignoring ASCII case, without copying.
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+  !needle.is_empty()
+    && haystack.len() >= needle.len()
+    && haystack
+      .windows(needle.len())
+      .any(|window| window.eq_ignore_ascii_case(needle))
 }
