@@ -35,7 +35,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   auth::ValkeyAuth,
-  backend::{ActiveSessions, TenantLuaState, ValkeyBackend, await_either_abort},
+  backend::{ActiveSessionTable, TenantLuaState, ValkeyBackend, await_either_abort},
   command::SessionControl,
   error::{Error, Result},
   pubsub_hub::{PubSubHub, PubSubInbox},
@@ -169,7 +169,7 @@ pub struct ValkeyServer {
   /// Per-tenant inbound replication links.
   pub(crate) repl: RefCell<ReplPlane>,
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
-  active: ActiveSessions,
+  active: ActiveSessionTable,
   /// Optional key-value backend serving store commands and Lua `redis.call`.
   pub(crate) backend: Option<ValkeyBackend>,
   /// Per-tenant Lua function registries and script caches.
@@ -227,7 +227,7 @@ impl ValkeyServer {
       mesh_in: Rc::new(PubSubInbox::new(Rc::new(Notify::new()))),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
-      active: ActiveSessions::new(),
+      active: ActiveSessionTable::new(),
       backend: None,
       lua: Rc::new(RefCell::new(HashMap::new())),
       node_id: 0,
@@ -315,7 +315,7 @@ impl ValkeyServer {
   }
 
   /// Kills every active connection in `tenant_name` authenticated as `user`.
-  pub(crate) fn kill_sessions_by_user(
+  pub(crate) fn kill_session_by_user(
     &self,
     tenant_name: &str,
     user: &str,
@@ -580,10 +580,24 @@ impl ProtocolServerSpi for ValkeyServer {
         return self.park_conn(conn, abort);
       }
       let read = if handled && clean {
-        match timeout(idle_park_delay, conn.wire.read_command()).await {
-          Ok(result) => result,
-          Err(_) if conn.wire.is_clean_idle() => return self.park_conn(conn, abort),
-          Err(_) => match select(
+        // A targeted `CLIENT KILL` must interrupt a parked read immediately,
+        // instead of waiting for the idle delay to expire or for one more
+        // command to arrive before `kill_tok` is checked again.
+        match select(
+          await_either_abort(&abort, &kill_tok),
+          timeout(idle_park_delay, conn.wire.read_command()),
+        )
+        .await
+        {
+          Either::Left(()) => {
+            self.close_conn(conn).await;
+            return RunOutcome::Closed;
+          }
+          Either::Right(Ok(result)) => result,
+          Either::Right(Err(_)) if conn.wire.is_clean_idle() => {
+            return self.park_conn(conn, abort);
+          }
+          Either::Right(Err(_)) => match select(
             await_either_abort(&abort, &kill_tok),
             conn.wire.read_command(),
           )

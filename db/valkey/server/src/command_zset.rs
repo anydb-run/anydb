@@ -315,6 +315,7 @@ async fn cmd_zrange(
   };
   let mut by_score = false;
   let mut by_lex = false;
+  let mut limit_empty = false;
   let mut cfg = ZRangeCfg::default();
   let mut idx = 3_usize;
   while let Some(opt) = arg_li.get(idx) {
@@ -334,11 +335,14 @@ async fn cmd_zrange(
         return ScriptReply::error(b"ERR value is not an integer or out of range");
       };
       if off < 0 {
-        return ScriptReply::Array(Vec::new());
+        // A negative offset yields an empty reply, but only after every
+        // trailing option, range bound and key type has been validated.
+        limit_empty = true;
+      } else {
+        let take = usize::try_from(cnt.max(0)).unwrap_or(usize::MAX);
+        let skip = usize::try_from(off).unwrap_or(usize::MAX);
+        cfg.limit = Some((skip, if cnt < 0 { usize::MAX } else { take }));
       }
-      let take = usize::try_from(cnt.max(0)).unwrap_or(usize::MAX);
-      let skip = usize::try_from(off).unwrap_or(usize::MAX);
-      cfg.limit = Some((skip, if cnt < 0 { usize::MAX } else { take }));
       idx += 3;
       continue;
     } else {
@@ -370,6 +374,9 @@ async fn cmd_zrange(
     };
     ZRangeBy::Index { start, stop }
   };
+  if limit_empty {
+    return run_empty_zrange(backend, tenant_id, db_id, key).await;
+  }
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
@@ -393,6 +400,7 @@ async fn cmd_zrangebylex(
     limit: None,
     with_score: false,
   };
+  let mut limit_empty = false;
   let rest = arg_li.get(3..).unwrap_or(&[]);
   if !rest.is_empty() {
     let [kw, off_raw, cnt_raw] = rest else {
@@ -405,21 +413,25 @@ async fn cmd_zrangebylex(
       return ScriptReply::error(b"ERR value is not an integer or out of range");
     };
     if off < 0 {
-      return ScriptReply::Array(Vec::new());
-    }
-    let skip = usize::try_from(off).unwrap_or(usize::MAX);
-    let take = if cnt < 0 {
-      usize::MAX
+      limit_empty = true;
     } else {
-      usize::try_from(cnt).unwrap_or(usize::MAX)
-    };
-    cfg.limit = Some((skip, take));
+      let skip = usize::try_from(off).unwrap_or(usize::MAX);
+      let take = if cnt < 0 {
+        usize::MAX
+      } else {
+        usize::try_from(cnt).unwrap_or(usize::MAX)
+      };
+      cfg.limit = Some((skip, take));
+    }
   }
   let (raw_min, raw_max) = if rev { (arg_b, arg_a) } else { (arg_a, arg_b) };
   let (Some(min), Some(max)) = (parse_lex_bound(raw_min), parse_lex_bound(raw_max)) else {
     return ScriptReply::error(b"ERR min or max not valid string range item");
   };
   let by = ZRangeBy::Lex { min, max };
+  if limit_empty {
+    return run_empty_zrange(backend, tenant_id, db_id, key).await;
+  }
   run_zrange(backend, tenant_id, db_id, key, &by, cfg).await
 }
 
@@ -437,12 +449,31 @@ async fn run_zrange(
   };
   let res = with_store!(handle, store => store.zrange(key, by, cfg).await);
   match res {
-    Ok(item_li) => format_zrange_items(item_li, cfg.with_score),
+    Ok(item_li) => format_zrange_item_li(item_li, cfg.with_score),
     Err(err) => store_err(err),
   }
 }
 
-fn format_zrange_items(item_li: Vec<ZItem>, with_score: bool) -> ScriptReply {
+/// Validates the key type, then returns the empty reply of a negative `LIMIT`
+/// offset. `ZCARD` is the cheapest type check that reaches the same
+/// `WRONGTYPE` verdict as `ZRANGE` without scanning any member.
+async fn run_empty_zrange(
+  backend: &ValkeyBackend,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  key: &[u8],
+) -> ScriptReply {
+  let handle = match backend.open(tenant_id, db_id) {
+    Ok(h) => h,
+    Err(err) => return store_err(err),
+  };
+  match with_store!(handle, store => store.zcard(key).await) {
+    Ok(_) => ScriptReply::Array(Vec::new()),
+    Err(err) => store_err(err),
+  }
+}
+
+fn format_zrange_item_li(item_li: Vec<ZItem>, with_score: bool) -> ScriptReply {
   let cap = if with_score {
     item_li.len() * 2
   } else {

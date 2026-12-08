@@ -1,5 +1,6 @@
 //! End-to-end compatibility suite matching `base0_kv` / `site_db_kv` Valkey 9 needs.
 
+use hio_buf::LocalBufMut;
 mod support;
 
 use core::time::Duration;
@@ -22,7 +23,7 @@ use hio::{
   spawn_local,
   sync::AbortSource,
   tcp::TcpStream,
-  time::sleep,
+  time::{sleep, timeout},
 };
 use support::{
   block_on,
@@ -72,7 +73,7 @@ async fn run_cmd(
 ) -> (Vec<u8>, SessionControl) {
   let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.to_vec()).collect();
   let source = AbortSource::new();
-  let mut out = hio_buf::LocalBufMut::new();
+  let mut out = LocalBufMut::new();
   let control = server
     .execute(session, &owned, &mut out, &source.token())
     .await
@@ -607,6 +608,159 @@ async fn client_kill_user_disconnects_live_peer() {
     sleep(Duration::from_millis(5)).await;
   }
   assert!(closed, "peer connection was not closed by CLIENT KILL USER");
+
+  stop.trigger();
+}
+
+#[hio::test]
+async fn client_kill_user_self_skipme_no_reports_one() {
+  let (addr, stop) = spawn_mock_tcp_server();
+
+  let mut admin = TcpStream::connect(current_net_core(), addr)
+    .await
+    .expect("admin dial");
+  let mut admin_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut admin,
+      &mut admin_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"site$10",
+        b"reset",
+        b"on",
+        b">pw10",
+        b"allkeys",
+        b"db=10",
+        b"+@all",
+        b"-@dangerous",
+      ],
+    )
+    .await
+    .expect("setuser"),
+    b"+OK\r\n"
+  );
+
+  let mut peer = TcpStream::connect(current_net_core(), addr)
+    .await
+    .expect("peer dial");
+  let mut peer_buf = Vec::new();
+  assert_eq!(
+    call_tcp(&mut peer, &mut peer_buf, &[b"AUTH", b"site$10", b"pw10"])
+      .await
+      .expect("peer auth"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut peer, &mut peer_buf, &[b"SELECT", b"10"])
+      .await
+      .expect("peer select"),
+    b"+OK\r\n"
+  );
+
+  // The active table already holds this session and counts it once, so the
+  // reply must be 1 rather than 2.
+  let killed = call_tcp(
+    &mut peer,
+    &mut peer_buf,
+    &[b"CLIENT", b"KILL", b"USER", b"site$10", b"SKIPME", b"NO"],
+  )
+  .await
+  .expect("self kill");
+  assert_eq!(decode_one(&killed), RespFrame::Integer(1));
+
+  let mut closed = false;
+  for _ in 0..40 {
+    match timeout(Duration::from_millis(5), peer.read(vec![0_u8; 16])).await {
+      Ok((Ok(0), _)) | Ok((Err(_), _)) => {
+        closed = true;
+        break;
+      }
+      Ok((Ok(_), _)) => {}
+      Err(_) => {}
+    }
+  }
+  assert!(closed, "self-killed connection was not closed");
+
+  stop.trigger();
+}
+
+#[hio::test]
+async fn client_kill_user_wakes_a_parked_peer_without_a_new_command() {
+  let (addr, stop) = spawn_mock_tcp_server();
+
+  let mut admin = TcpStream::connect(current_net_core(), addr)
+    .await
+    .expect("admin dial");
+  let mut admin_buf = Vec::new();
+  assert_eq!(
+    call_tcp(
+      &mut admin,
+      &mut admin_buf,
+      &[
+        b"ACL",
+        b"SETUSER",
+        b"site$11",
+        b"reset",
+        b"on",
+        b">pw11",
+        b"allkeys",
+        b"db=11",
+        b"+@all",
+        b"-@dangerous",
+      ],
+    )
+    .await
+    .expect("setuser"),
+    b"+OK\r\n"
+  );
+
+  let mut peer = TcpStream::connect(current_net_core(), addr)
+    .await
+    .expect("peer dial");
+  let mut peer_buf = Vec::new();
+  assert_eq!(
+    call_tcp(&mut peer, &mut peer_buf, &[b"AUTH", b"site$11", b"pw11"])
+      .await
+      .expect("peer auth"),
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    call_tcp(&mut peer, &mut peer_buf, &[b"SELECT", b"11"])
+      .await
+      .expect("peer select"),
+    b"+OK\r\n"
+  );
+  // Let the idle loop reach its parked read (idle_park_delay is 5 seconds).
+  sleep(Duration::from_millis(20)).await;
+
+  let killed = call_tcp(
+    &mut admin,
+    &mut admin_buf,
+    &[b"CLIENT", b"KILL", b"USER", b"site$11"],
+  )
+  .await
+  .expect("client kill");
+  assert_eq!(decode_one(&killed), RespFrame::Integer(1));
+
+  // Do not send a command: the abort select alone must close the socket well
+  // before the 5 second idle delay expires.
+  let mut closed = false;
+  for _ in 0..40 {
+    match timeout(Duration::from_millis(5), peer.read(vec![0_u8; 16])).await {
+      Ok((Ok(0), _)) | Ok((Err(_), _)) => {
+        closed = true;
+        break;
+      }
+      Ok((Ok(_), _)) => {}
+      Err(_) => {}
+    }
+  }
+  assert!(
+    closed,
+    "parked peer was not woken by CLIENT KILL USER without a command"
+  );
 
   stop.trigger();
 }

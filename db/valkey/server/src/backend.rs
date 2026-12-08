@@ -27,9 +27,9 @@ pub(crate) struct ActiveSession {
 
 /// Per-core active session registry used by `CLIENT KILL`.
 #[derive(Default)]
-pub(crate) struct ActiveSessions(RefCell<HashMap<u64, ActiveSession>>);
+pub(crate) struct ActiveSessionTable(RefCell<HashMap<u64, ActiveSession>>);
 
-impl ActiveSessions {
+impl ActiveSessionTable {
   /// Creates an empty session registry.
   pub(crate) fn new() -> Self {
     Self(RefCell::new(HashMap::new()))
@@ -113,7 +113,7 @@ fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipSt
 #[derive(Default)]
 pub(crate) struct TenantLuaState {
   pub(crate) registry: Rc<FunctionRegistry>,
-  pub(crate) scripts: Rc<ScriptStore>,
+  pub(crate) script_store: Rc<ScriptStore>,
 }
 
 /// Physical key-value client driving [`ValkeyStore`] commands.

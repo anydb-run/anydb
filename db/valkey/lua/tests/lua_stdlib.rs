@@ -285,3 +285,61 @@ fn string_format_alternative_general_zero_keeps_precision() {
     Box::from(b"0.0|0.".as_slice())
   );
 }
+
+#[test]
+fn struct_number_parsing_saturates_instead_of_overflowing() {
+  assert_eq!(
+    number("return struct.size('c99999999999999999999')"),
+    1_048_576.0
+  );
+  assert_eq!(number("return struct.size('i99999999999999999999')"), 8.0);
+  assert_eq!(number("return struct.size('!99999999999999999999B')"), 1.0);
+}
+
+#[test]
+fn struct_unpack_checks_padding_fixed_and_prefix_bounds() {
+  assert_eq!(
+    number("return pcall(struct.unpack, 'x', '') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(struct.unpack, 'xx', 'a') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(struct.unpack, 'c99999999999999999999', '') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("local p = string.char(0, 0, 0, 10) return pcall(struct.unpack, '>I4c0', p) and 1 or 0"),
+    0.0
+  );
+}
+
+#[test]
+fn struct_unpack_keeps_unsigned_eight_byte_values_unsigned() {
+  assert_eq!(
+    number(
+      "local n = struct.unpack('>L', string.rep(string.char(255), 8)) \
+       return n > 0 and 1 or 0"
+    ),
+    1.0
+  );
+  // The prefix length comes from the previous unsigned integer; a huge value
+  // must be rejected instead of wrapping to a negative `i64` and decoding 0.
+  assert_eq!(
+    number(
+      "local p = string.rep(string.char(255), 8) .. 'abc' \
+       return pcall(struct.unpack, '>I8c0', p) and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local p = string.rep(string.char(255), 8) \
+       local n = struct.unpack('>I8', p) \
+       return n > 1e19 and 1 or 0"
+    ),
+    1.0
+  );
+}

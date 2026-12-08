@@ -202,15 +202,15 @@ impl ValkeyServer {
           } else {
             None
           };
-          let mut killed = self.kill_sessions_by_user(tenant_name, user_name, skip_id);
+          // With `SKIPME NO` the active table already holds this session, so
+          // `kill_session_by_user` aborts, removes and counts it exactly once.
+          // Adding it again would report `2` for a self-kill.
+          let killed = self.kill_session_by_user(tenant_name, user_name, skip_id);
           let self_match = !skip_me
             && session
               .identity
               .as_ref()
               .is_some_and(|identity| identity.role_name.as_str() == user_name);
-          if self_match {
-            killed = killed.saturating_add(1);
-          }
           put_integer(out, clamp_i64(killed))?;
           if self_match {
             return Ok(SessionControl::Close);

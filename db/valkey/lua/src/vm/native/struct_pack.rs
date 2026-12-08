@@ -142,7 +142,9 @@ fn number(fmt: &[u8], mut at: usize) -> (Option<usize>, usize) {
     if !ch.is_ascii_digit() {
       break;
     }
-    value = value * 10 + usize::from(ch - b'0');
+    value = value
+      .saturating_mul(10)
+      .saturating_add(usize::from(ch - b'0'));
     at += 1;
   }
   if at == start {
@@ -301,16 +303,33 @@ fn unpack_start(pos_arg: Option<&Value>, len: usize) -> Result<usize> {
 fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
   let mut out = Vec::new();
   let mut at = start;
-  let mut last_int: Option<i64> = None;
+  let mut last_len: Option<u64> = None;
   for op in op_li {
     at = align_to(at, align_step(op));
     match op.kind {
-      Kind::Pad => at += 1,
+      Kind::Pad => {
+        if at >= raw.len() {
+          return Err(Error::Runtime("truncated struct data"));
+        }
+        at += 1;
+      }
       Kind::Int { size, signed } => {
-        let value = read_int(raw, at, size, op.endian, signed)?;
+        let (value, raw_value) = read_int(raw, at, size, op.endian, signed)?;
         at += usize::from(size);
-        last_int = Some(value);
-        out.push(Value::Number(value as f64));
+        // The `c0` prefix decodes its length from the previous integer. Keep
+        // the unsigned representation so an `I8`/`L` with the MSB set is
+        // treated as a huge length (and rejected) instead of wrapping to a
+        // negative `i64` and silently decoding zero bytes.
+        last_len = Some(if signed {
+          u64::try_from(value).unwrap_or(0)
+        } else {
+          raw_value
+        });
+        out.push(Value::Number(if signed {
+          value as f64
+        } else {
+          raw_value as f64
+        }));
       }
       Kind::Float(size) => {
         let value = read_float(raw, at, size, op.endian)?;
@@ -329,20 +348,27 @@ fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
         at += len + 1;
       }
       Kind::Fixed(len) => {
+        let end = at
+          .checked_add(len)
+          .ok_or(Error::Runtime("truncated struct data"))?;
         let slice = raw
-          .get(at..at + len)
+          .get(at..end)
           .ok_or(Error::Runtime("truncated struct data"))?;
         out.push(string_value(slice.to_vec()));
-        at += len;
+        at = end;
       }
       Kind::Prefix => {
-        let len = last_int.unwrap_or(0).max(0) as usize;
+        let len = usize::try_from(last_len.unwrap_or(0))
+          .map_err(|_| Error::Runtime("truncated struct data"))?;
+        let end = at
+          .checked_add(len)
+          .ok_or(Error::Runtime("truncated struct data"))?;
         let slice = raw
-          .get(at..at + len)
+          .get(at..end)
           .ok_or(Error::Runtime("truncated struct data"))?;
         out.pop();
         out.push(string_value(slice.to_vec()));
-        at += len;
+        at = end;
       }
     }
   }
@@ -350,7 +376,7 @@ fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
   Ok(out)
 }
 
-fn read_int(raw: &[u8], at: usize, size: u8, endian: Endian, signed: bool) -> Result<i64> {
+fn read_int(raw: &[u8], at: usize, size: u8, endian: Endian, signed: bool) -> Result<(i64, u64)> {
   let mut value = 0u64;
   for idx in 0..usize::from(size) {
     let byte = *raw
@@ -361,12 +387,13 @@ fn read_int(raw: &[u8], at: usize, size: u8, endian: Endian, signed: bool) -> Re
       Endian::Little => value | (u64::from(byte) << (idx * 8)),
     };
   }
-  if signed {
+  let signed_value = if signed {
     let shift = 64u32.saturating_sub(u32::from(size) * 8);
-    Ok(((value << shift) as i64) >> shift)
+    ((value << shift) as i64) >> shift
   } else {
-    Ok(value as i64)
-  }
+    value as i64
+  };
+  Ok((signed_value, value))
 }
 
 fn read_float(raw: &[u8], at: usize, size: u8, endian: Endian) -> Result<f64> {

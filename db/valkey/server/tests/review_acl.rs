@@ -1,0 +1,153 @@
+//! Regression tests for the ACL command catalogue and password resets.
+
+mod support;
+
+use anydb_valkey_proto::RespVersion;
+use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyServer, ValkeySession};
+use hio_buf::LocalBufMut;
+use hio_sync::AbortSource;
+use support::{block_on, snapshot::auth};
+
+fn session(client_id: u64) -> ValkeySession {
+  ValkeySession::new(RespVersion::Resp2, client_id, [5; 16], 0)
+}
+
+fn run(
+  server: &ValkeyServer,
+  session: &mut ValkeySession,
+  arg_li: &[&str],
+) -> (Vec<u8>, SessionControl) {
+  let owned: Vec<Vec<u8>> = arg_li.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+  let source = AbortSource::new();
+  let mut out = LocalBufMut::new();
+  let control =
+    block_on(server.execute(session, &owned, &mut out, &source.token())).expect("execute");
+  (out.as_slice().to_vec(), control)
+}
+
+fn text(raw: &[u8]) -> String {
+  String::from_utf8_lossy(raw).into_owned()
+}
+
+fn policy(clause_li: &[&[u8]]) -> AclPolicy {
+  let mut policy = AclPolicy::default();
+  for clause in clause_li {
+    policy.apply_clause(clause).expect("clause");
+  }
+  policy
+}
+
+#[test]
+fn mset_and_zlexcount_belong_to_their_acl_categories() {
+  let write = policy(&[b"-@all", b"+@write"]);
+  assert!(write.allows_command(b"MSET"));
+  assert!(!write.allows_command(b"ZLEXCOUNT"));
+
+  let read = policy(&[b"-@all", b"+@read"]);
+  assert!(read.allows_command(b"ZLEXCOUNT"));
+  assert!(!read.allows_command(b"MSET"));
+
+  let no_write = policy(&[b"+@write", b"-@write"]);
+  assert!(!no_write.allows_command(b"MSET"));
+
+  let no_read = policy(&[b"+@read", b"-@read"]);
+  assert!(!no_read.allows_command(b"ZLEXCOUNT"));
+}
+
+#[test]
+fn command_info_recognizes_mset_and_zlexcount() {
+  let server = ValkeyServer::default();
+  let mut s = session(1);
+  let (out, _) = run(&server, &mut s, &["COMMAND", "INFO", "MSET", "ZLEXCOUNT"]);
+  assert!(
+    out.starts_with(b"*2\r\n"),
+    "both commands must be catalogued, got {}",
+    text(&out)
+  );
+}
+
+#[test]
+fn multi_queues_mset_and_zlexcount() {
+  let server = ValkeyServer::default();
+  let mut s = session(1);
+  assert_eq!(run(&server, &mut s, &["MULTI"]).0, b"+OK\r\n");
+  let (out, _) = run(&server, &mut s, &["MSET", "k1", "v1", "k2", "v2"]);
+  assert_eq!(out, b"+QUEUED\r\n", "MSET must queue, got {}", text(&out));
+  let (out, _) = run(&server, &mut s, &["ZLEXCOUNT", "z", "-", "+"]);
+  assert_eq!(
+    out,
+    b"+QUEUED\r\n",
+    "ZLEXCOUNT must queue, got {}",
+    text(&out)
+  );
+  assert_eq!(run(&server, &mut s, &["DISCARD"]).0, b"+OK\r\n");
+}
+
+#[test]
+fn resetpass_on_a_resident_role_disables_password_login() {
+  let server = ValkeyServer::with_auth(auth(&[]));
+  let mut admin = session(1);
+  assert_eq!(
+    run(&server, &mut admin, &["AUTH", "alice@acme", "secret"]).0,
+    b"+OK\r\n"
+  );
+
+  assert_eq!(
+    run(
+      &server,
+      &mut admin,
+      &["ACL", "SETUSER", "alice", "resetpass"]
+    )
+    .0,
+    b"+OK\r\n"
+  );
+  let (out, _) = run(&server, &mut admin, &["ACL", "GETUSER", "alice"]);
+  assert!(
+    text(&out).contains("$9\r\npasswords\r\n*0\r\n"),
+    "GETUSER must report an empty password list, got {}",
+    text(&out)
+  );
+  assert!(
+    !text(&out).contains("$6\r\nnopass\r\n"),
+    "resetpass must not imply nopass, got {}",
+    text(&out)
+  );
+
+  // Before the fix this login inherited the resident `SYS_TENANT_ROLE`
+  // verifier and succeeded with the old password.
+  let mut old_login = session(2);
+  let (out, _) = run(&server, &mut old_login, &["AUTH", "alice@acme", "secret"]);
+  assert!(
+    text(&out).starts_with("-WRONGPASS"),
+    "the resident verifier must stay disabled, got {}",
+    text(&out)
+  );
+
+  assert_eq!(
+    run(&server, &mut admin, &["ACL", "SETUSER", "alice", ">newpw"]).0,
+    b"+OK\r\n"
+  );
+  let mut new_login = session(3);
+  assert_eq!(
+    run(&server, &mut new_login, &["AUTH", "alice@acme", "newpw"]).0,
+    b"+OK\r\n"
+  );
+  let mut stale_login = session(4);
+  let (out, _) = run(&server, &mut stale_login, &["AUTH", "alice@acme", "secret"]);
+  assert!(text(&out).starts_with("-WRONGPASS"));
+
+  assert_eq!(
+    run(
+      &server,
+      &mut admin,
+      &["ACL", "SETUSER", "alice", "resetpass", "nopass"],
+    )
+    .0,
+    b"+OK\r\n"
+  );
+  let mut nopass_login = session(5);
+  assert_eq!(
+    run(&server, &mut nopass_login, &["AUTH", "alice@acme", "any"]).0,
+    b"+OK\r\n"
+  );
+}

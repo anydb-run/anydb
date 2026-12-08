@@ -563,7 +563,10 @@ impl ValkeyServer {
       put_err_msg(out, b"unknown command")?;
       return Ok(SessionControl::Continue);
     };
-    if !session.policy.allows_db(session.db_id.get()) && !is_db_independent_cmd(name) {
+    if !is_db_independent_cmd(name)
+      && (!session.policy.allows_db(session.db_id.get())
+        || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
+    {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
@@ -596,12 +599,14 @@ impl ValkeyServer {
 }
 
 /// Whether `name` does not read or mutate a tenant logical database.
-fn is_db_independent_cmd(name: &[u8]) -> bool {
+///
+/// `FLUSHALL` is deliberately absent: it spans every database of a tenant, so
+/// the caller has to require [`AclPolicy::allows_all_dbs`] explicitly.
+pub(crate) fn is_db_independent_cmd(name: &[u8]) -> bool {
   name.eq_ignore_ascii_case(b"CONFIG")
     || name.eq_ignore_ascii_case(b"TIME")
     || name.eq_ignore_ascii_case(b"FUNCTION")
     || name.eq_ignore_ascii_case(b"SCRIPT")
-    || name.eq_ignore_ascii_case(b"FLUSHALL")
 }
 
 /// Subcommand used by the ACL rule of one invocation.

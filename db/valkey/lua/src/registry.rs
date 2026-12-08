@@ -93,18 +93,49 @@ impl ScriptStore {
     self.entry.clear();
   }
 
+  /// Compiles and caches one source chunk, seeds `KEYS`/`ARGV` and returns
+  /// the prepared prototype.
+  ///
+  /// This stays synchronous so the caller can drop every `ScriptStore` borrow
+  /// before awaiting the script: only the returned prototype is held across
+  /// the await point, never the shared cache.
+  pub fn prepare_eval<H: AsyncLuaHostSpi>(
+    &mut self,
+    vm: &mut LuaVm<H>,
+    src: &[u8],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
+  ) -> Result<Rc<LuaProto>> {
+    let proto = compile_source(src)?;
+    seed_arg(vm, key_li, arg_li);
+    self.insert(src, Rc::clone(&proto));
+    Ok(proto)
+  }
+
+  /// Looks up one cached chunk, seeds `KEYS`/`ARGV` and returns the prepared
+  /// prototype without borrowing the cache across the await point.
+  pub fn prepare_evalsha<H: AsyncLuaHostSpi>(
+    &self,
+    vm: &mut LuaVm<H>,
+    digest: &[u8],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
+  ) -> Result<Rc<LuaProto>> {
+    let proto = self.find(digest)?;
+    seed_arg(vm, key_li, arg_li);
+    Ok(proto)
+  }
+
   /// Compiles, caches and executes one script.
   pub fn eval<H: AsyncLuaHostSpi>(
     &mut self,
     vm: &mut LuaVm<H>,
     src: &[u8],
-    keys: &[Vec<u8>],
-    args: &[Vec<u8>],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
     abort: &AbortToken,
   ) -> Result<LuaValue> {
-    let proto = compile_source(src)?;
-    seed_arg(vm, keys, args);
-    self.insert(src, Rc::clone(&proto));
+    let proto = self.prepare_eval(vm, src, key_li, arg_li)?;
     vm.execute(&proto, abort)
   }
 
@@ -113,13 +144,11 @@ impl ScriptStore {
     &mut self,
     vm: &mut LuaVm<H>,
     src: &[u8],
-    keys: &[Vec<u8>],
-    args: &[Vec<u8>],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
     abort: &AbortToken,
   ) -> Result<LuaValue> {
-    let proto = compile_source(src)?;
-    seed_arg(vm, keys, args);
-    self.insert(src, Rc::clone(&proto));
+    let proto = self.prepare_eval(vm, src, key_li, arg_li)?;
     vm.execute_async(&proto, abort).await
   }
 
@@ -128,12 +157,11 @@ impl ScriptStore {
     &self,
     vm: &mut LuaVm<H>,
     digest: &[u8],
-    keys: &[Vec<u8>],
-    args: &[Vec<u8>],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
     abort: &AbortToken,
   ) -> Result<LuaValue> {
-    let proto = self.find(digest)?;
-    seed_arg(vm, keys, args);
+    let proto = self.prepare_evalsha(vm, digest, key_li, arg_li)?;
     vm.execute(&proto, abort)
   }
 
@@ -142,19 +170,18 @@ impl ScriptStore {
     &self,
     vm: &mut LuaVm<H>,
     digest: &[u8],
-    keys: &[Vec<u8>],
-    args: &[Vec<u8>],
+    key_li: &[Vec<u8>],
+    arg_li: &[Vec<u8>],
     abort: &AbortToken,
   ) -> Result<LuaValue> {
-    let proto = self.find(digest)?;
-    seed_arg(vm, keys, args);
+    let proto = self.prepare_evalsha(vm, digest, key_li, arg_li)?;
     vm.execute_async(&proto, abort).await
   }
 }
 
-fn seed_arg<H: AsyncLuaHostSpi>(vm: &mut LuaVm<H>, keys: &[Vec<u8>], args: &[Vec<u8>]) {
-  vm.set_global("KEYS", array_value(keys));
-  vm.set_global("ARGV", array_value(args));
+fn seed_arg<H: AsyncLuaHostSpi>(vm: &mut LuaVm<H>, key_li: &[Vec<u8>], arg_li: &[Vec<u8>]) {
+  vm.set_global("KEYS", array_value(key_li));
+  vm.set_global("ARGV", array_value(arg_li));
 }
 
 fn array_value(item_li: &[Vec<u8>]) -> LuaValue {
@@ -189,9 +216,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[derive(Debug, Clone, Copy)]
 pub struct FcallArgs<'a> {
   /// Declared keys.
-  pub keys: &'a [Vec<u8>],
+  pub key_li: &'a [Vec<u8>],
   /// Command arguments.
-  pub args: &'a [Vec<u8>],
+  pub arg_li: &'a [Vec<u8>],
   /// Whether the caller used `FCALL_RO`.
   pub read_only: bool,
 }
@@ -374,9 +401,9 @@ impl<H: AsyncLuaHostSpi> LuaVm<H> {
         "Can not execute a script with write flag using *_ro command",
       ));
     }
-    seed_arg(self, call.keys, call.args);
-    let key_value = value_internal(&array_value(call.keys));
-    let arg_value = value_internal(&array_value(call.args));
+    seed_arg(self, call.key_li, call.arg_li);
+    let key_value = value_internal(&array_value(call.key_li));
+    let arg_value = value_internal(&array_value(call.arg_li));
     Ok((func.callback.clone(), vec![key_value, arg_value]))
   }
 

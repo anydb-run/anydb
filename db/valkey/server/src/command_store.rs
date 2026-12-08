@@ -159,7 +159,7 @@ async fn exec_server_cmd(
     }
     let match_db = pat.eq_ignore_ascii_case(b"databases") || pat == b"*";
     if version == RespVersion::Resp3 {
-      let pairs = if match_db {
+      let pair_li = if match_db {
         vec![(
           ScriptReply::Bulk(b"databases".to_vec()),
           ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
@@ -167,9 +167,9 @@ async fn exec_server_cmd(
       } else {
         Vec::new()
       };
-      return Some(ScriptReply::Map(pairs));
+      return Some(ScriptReply::Map(pair_li));
     }
-    let items = if match_db {
+    let item_li = if match_db {
       vec![
         ScriptReply::Bulk(b"databases".to_vec()),
         ScriptReply::Bulk(MAX_DATABASES_TEXT.to_vec()),
@@ -177,7 +177,7 @@ async fn exec_server_cmd(
     } else {
       Vec::new()
     };
-    return Some(ScriptReply::Array(items));
+    return Some(ScriptReply::Array(item_li));
   }
   if name.eq_ignore_ascii_case(b"FLUSHDB") {
     if arg_li.len() > 1 {
@@ -225,7 +225,7 @@ async fn exec_server_cmd(
   None
 }
 
-fn parse_kv_pairs(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
+fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
   arg_li
     .as_chunks::<2>()
     .0
@@ -281,7 +281,7 @@ async fn exec_string_key_cmd(
     if arg_li.is_empty() || !arg_li.len().is_multiple_of(2) {
       return Some(arity_err(b"MSET"));
     }
-    let pair_li = parse_kv_pairs(arg_li);
+    let pair_li = parse_kv_pair_li(arg_li);
     let handle = match backend.open(tenant_id, db_id) {
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
@@ -533,7 +533,7 @@ async fn exec_hash_cmd(
     if rest.is_empty() || !rest.len().is_multiple_of(2) {
       return Some(arity_err(name));
     }
-    let pair_li = parse_kv_pairs(rest);
+    let pair_li = parse_kv_pair_li(rest);
     let handle = match backend.open(tenant_id, db_id) {
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
@@ -647,7 +647,7 @@ async fn exec_hash_cmd(
     });
   }
   if name.eq_ignore_ascii_case(b"HKEYS") || name.eq_ignore_ascii_case(b"HVALS") {
-    let keys = name.eq_ignore_ascii_case(b"HKEYS");
+    let is_keys = name.eq_ignore_ascii_case(b"HKEYS");
     let [key] = arg_li else {
       return Some(arity_err(name));
     };
@@ -655,7 +655,7 @@ async fn exec_hash_cmd(
       Ok(h) => h,
       Err(err) => return Some(store_err(err)),
     };
-    let res = if keys {
+    let res = if is_keys {
       with_store!(handle, s => s.hkeys(key).await)
     } else {
       with_store!(handle, s => s.hvals(key).await)

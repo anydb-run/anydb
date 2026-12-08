@@ -90,6 +90,12 @@ pub struct AclUserRecord {
   pub policy: AclPolicy,
   /// Per-user verifier, or `None` to inherit the `SYS_TENANT_ROLE` verifier.
   pub credential: Option<AuthCredential>,
+  /// Whether the password was explicitly cleared by `resetpass`/`reset`.
+  ///
+  /// A cleared password keeps [`Self::credential`] at `None` but must not fall
+  /// back to the resident role verifier, so `resetpass` disables login until
+  /// `><password>` or `nopass` is set again.
+  pub pass_reset: bool,
 }
 
 /// One indexed `SYS_TENANT_ACL` view of a resident role.
@@ -199,6 +205,7 @@ impl<L, S> ValkeyAuth<L, S> {
         enabled: true,
         policy: binding.policy.clone(),
         credential: None,
+        pass_reset: false,
       });
     }
     for record in self
@@ -232,6 +239,7 @@ impl<L, S> ValkeyAuth<L, S> {
         enabled: true,
         policy: binding.policy.clone(),
         credential: None,
+        pass_reset: false,
       })
   }
 
@@ -287,6 +295,7 @@ impl<L, S> ValkeyAuth<L, S> {
       enabled: true,
       policy: seed,
       credential: None,
+      pass_reset: false,
     });
     for clause in clause_li {
       if clause.eq_ignore_ascii_case(b"on") {
@@ -295,14 +304,18 @@ impl<L, S> ValkeyAuth<L, S> {
         record.enabled = false;
       } else if clause.eq_ignore_ascii_case(b"nopass") {
         record.credential = Some(AuthCredential::None);
+        record.pass_reset = false;
       } else if clause.eq_ignore_ascii_case(b"resetpass") {
         record.credential = None;
+        record.pass_reset = true;
       } else if let Some(password) = clause.strip_prefix(b">") {
         record.credential = Some(AuthCredential::ValkeySha256(sha256(password)));
+        record.pass_reset = false;
       } else if clause.eq_ignore_ascii_case(b"reset") {
         record.enabled = true;
         record.policy = AclPolicy::default();
         record.credential = None;
+        record.pass_reset = true;
       } else {
         record.policy.apply_clause(clause)?;
       }
@@ -406,7 +419,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
             if !record.enabled {
               return Err(Error::Auth);
             }
-            let credential = record.credential.unwrap_or_else(|| auth.credential.clone());
+            let credential = match record.credential {
+              Some(credential) => credential,
+              // An explicit `resetpass`/`reset` must not resurrect the
+              // resident `SYS_TENANT_ROLE` verifier; only an untouched
+              // runtime override inherits it.
+              None if record.pass_reset => return Err(Error::Auth),
+              None => auth.credential.clone(),
+            };
             (auth, credential, record.policy)
           }
           None => {

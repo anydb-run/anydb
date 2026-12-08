@@ -283,6 +283,15 @@ impl AclPolicy {
     self.db_rule_li.as_deref()
   }
 
+  /// Whether every logical database is reachable under this policy.
+  ///
+  /// Cross-database commands such as `FLUSHALL` require this stricter check
+  /// instead of [`Self::allows_db`] for the currently selected database.
+  #[must_use]
+  pub fn allows_all_dbs(&self) -> bool {
+    self.db_rule_li.is_none()
+  }
+
   /// Whether the policy restricts any dimension.
   #[must_use]
   pub fn is_unrestricted(&self) -> bool {

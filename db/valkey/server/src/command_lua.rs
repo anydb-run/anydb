@@ -3,7 +3,7 @@
 use core::{fmt::Write, future::Future};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, Error, TenantId};
 use anydb_valkey_lua::{
   AsyncLuaHostSpi, Error as LuaError, FcallArgs, FunctionRegistry, LuaKey, LuaTable, LuaValue,
   LuaVm, Result as LuaResult, ScriptReply, ScriptStore,
@@ -13,6 +13,7 @@ use hio::sync::AbortToken;
 
 use crate::{
   acl::AclPolicy,
+  command::is_db_independent_cmd,
   command_store::{arity_err, exec_data_cmd, is_read_only_cmd, parse_i64, syntax_err},
   key_meta::keys_allowed,
   server::ValkeyServer,
@@ -38,7 +39,7 @@ impl ServerLuaHost<'_> {
     is_pcall: bool,
   ) -> LuaResult<LuaValue> {
     if self.abort.is_aborted() {
-      return Err(LuaError::Base(anydb_base::Error::Canceled));
+      return Err(LuaError::Base(Error::Canceled));
     }
     if self.read_only && !is_read_only_cmd(&cmd_upper, &raw_arg_li) {
       return lua_cmd_err(
@@ -55,6 +56,15 @@ impl ServerLuaHost<'_> {
       return lua_cmd_err(
         is_pcall,
         b"NOPERM this user has no permissions to run this command or access this key",
+      );
+    }
+    if !is_db_independent_cmd(&cmd_upper)
+      && (!self.policy.allows_db(self.db_id.get())
+        || (cmd_upper.eq_ignore_ascii_case(b"FLUSHALL") && !self.policy.allows_all_dbs()))
+    {
+      return lua_cmd_err(
+        is_pcall,
+        b"NOPERM this user has no permissions to access this database",
       );
     }
     let Some(backend) = &self.server.backend else {
@@ -145,9 +155,9 @@ impl ValkeyServer {
     Rc::clone(&map.entry(tenant_id).or_default().registry)
   }
 
-  fn scripts_rc(&self, tenant_id: TenantId) -> Rc<ScriptStore> {
+  fn script_store_rc(&self, tenant_id: TenantId) -> Rc<ScriptStore> {
     let mut map = self.lua.borrow_mut();
-    Rc::clone(&map.entry(tenant_id).or_default().scripts)
+    Rc::clone(&map.entry(tenant_id).or_default().script_store)
   }
 
   fn with_tenant_lua_mut<R>(
@@ -158,8 +168,8 @@ impl ValkeyServer {
     let mut map = self.lua.borrow_mut();
     let state = map.entry(tenant_id).or_default();
     let registry = Rc::make_mut(&mut state.registry);
-    let scripts = Rc::make_mut(&mut state.scripts);
-    f(registry, scripts)
+    let script_store = Rc::make_mut(&mut state.script_store);
+    f(registry, script_store)
   }
 
   fn cmd_function(
@@ -235,7 +245,7 @@ impl ValkeyServer {
       return arity_err(cmd_name);
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
-    let Some((keys, args)) = split_keys_args(raw_numkeys, rest) else {
+    let Some((key_li, arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let registry = self.registry_rc(session.tenant_id());
@@ -255,8 +265,8 @@ impl ValkeyServer {
       &registry,
       fn_name,
       FcallArgs {
-        keys,
-        args,
+        key_li,
+        arg_li,
         read_only,
       },
       abort,
@@ -284,7 +294,7 @@ impl ValkeyServer {
       return arity_err(cmd_name);
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
-    let Some((keys, args)) = split_keys_args(raw_numkeys, rest) else {
+    let Some((key_li, arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
@@ -300,19 +310,22 @@ impl ValkeyServer {
     let budget = session.statement_budget(Instant::now());
     let mut vm = LuaVm::with_host(host);
     vm.set_timeout(budget);
-    if is_sha {
-      let scripts = self.scripts_rc(tenant_id);
-      return match Box::pin(scripts.evalsha_async(&mut vm, src_or_sha, keys, args, abort)).await {
-        Ok(val) => val.to_reply(session.version),
-        Err(err) => lua_err_reply(&err),
-      };
-    }
-    let mut scripts = (*self.scripts_rc(tenant_id)).clone();
-    let res = Box::pin(scripts.eval_async(&mut vm, src_or_sha, keys, args, abort)).await;
-    self.with_tenant_lua_mut(tenant_id, |_, store| {
-      *store = scripts;
-    });
-    match res {
+    // Compile and cache synchronously, then release every cache borrow before
+    // awaiting. Only the prepared prototype is held across the await, so a
+    // concurrent `SCRIPT LOAD`/`SCRIPT FLUSH`/`EVAL` can never be overwritten.
+    let prepared = if is_sha {
+      let store = self.script_store_rc(tenant_id);
+      store.prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li)
+    } else {
+      self.with_tenant_lua_mut(tenant_id, |_, store| {
+        store.prepare_eval(&mut vm, src_or_sha, key_li, arg_li)
+      })
+    };
+    let proto = match prepared {
+      Ok(proto) => proto,
+      Err(err) => return lua_err_reply(&err),
+    };
+    match Box::pin(vm.execute_async(&proto, abort)).await {
       Ok(val) => val.to_reply(session.version),
       Err(err) => lua_err_reply(&err),
     }
@@ -328,15 +341,15 @@ impl ValkeyServer {
       let [src] = rest else {
         return arity_err(b"SCRIPT");
       };
-      return self.with_tenant_lua_mut(tenant_id, |_, scripts| match scripts.load(src) {
+      return self.with_tenant_lua_mut(tenant_id, |_, script_store| match script_store.load(src) {
         Ok(digest) => ScriptReply::Bulk(hex_sha1(&digest)),
         Err(err) => lua_err_reply(&err),
       });
     }
     if sub.eq_ignore_ascii_case(b"EXISTS") {
-      let scripts = self.scripts_rc(tenant_id);
+      let script_store = self.script_store_rc(tenant_id);
       let ref_li: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
-      let exists_li = scripts.exists(&ref_li);
+      let exists_li = script_store.exists(&ref_li);
       return ScriptReply::Array(
         exists_li
           .into_iter()
@@ -345,26 +358,26 @@ impl ValkeyServer {
       );
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
-      self.with_tenant_lua_mut(tenant_id, |_, scripts| scripts.flush());
+      self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.flush());
       return ScriptReply::status(b"OK");
     }
     ScriptReply::error(b"ERR unknown SCRIPT subcommand")
   }
 }
 
-type KeysArgs<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
+type SplitKeyArg<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
 type LibGroup<'a> = (&'a [u8], Vec<&'a anydb_valkey_lua::FunctionInfo>);
 
-fn split_keys_args<'a>(raw_numkeys: &[u8], rest: &'a [Vec<u8>]) -> Option<KeysArgs<'a>> {
-  let numkeys = parse_i64(raw_numkeys)?;
-  if numkeys < 0 {
+fn split_key_arg_li<'a>(raw_numkeys: &[u8], rest: &'a [Vec<u8>]) -> Option<SplitKeyArg<'a>> {
+  let numkey = parse_i64(raw_numkeys)?;
+  if numkey < 0 {
     return None;
   }
-  let numkeys = usize::try_from(numkeys).ok()?;
-  if numkeys > rest.len() {
+  let numkey = usize::try_from(numkey).ok()?;
+  if numkey > rest.len() {
     return None;
   }
-  Some((&rest[..numkeys], &rest[numkeys..]))
+  Some((&rest[..numkey], &rest[numkey..]))
 }
 
 fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
@@ -375,7 +388,10 @@ fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
       LuaValue::Number(num) => {
         if *num == 0.0 {
           b"0".to_vec()
-        } else if num.fract() == 0.0 && num.is_finite() && num.abs() <= (i64::MAX as f64) {
+        } else if num.fract() == 0.0 && *num >= (i64::MIN as f64) && *num < -(i64::MIN as f64) {
+          // `2^63` is exactly representable as `f64` but overflows `i64`;
+          // requiring the strict upper bound avoids a silent saturation to
+          // `i64::MAX` and keeps such values in their decimal form.
           (*num as i64).to_string().into_bytes()
         } else {
           num.to_string().into_bytes()
@@ -431,28 +447,28 @@ fn format_function_list(
   info_li: &[anydb_valkey_lua::FunctionInfo],
   version: RespVersion,
 ) -> ScriptReply {
-  let mut libs: Vec<LibGroup<'_>> = Vec::new();
+  let mut lib_li: Vec<LibGroup<'_>> = Vec::new();
   for info in info_li {
-    if let Some((_, list)) = libs
+    if let Some((_, fn_li)) = lib_li
       .iter_mut()
       .find(|(lib_name, _)| *lib_name == info.library.as_slice())
     {
-      list.push(info);
+      fn_li.push(info);
     } else {
-      libs.push((info.library.as_slice(), vec![info]));
+      lib_li.push((info.library.as_slice(), vec![info]));
     }
   }
-  let mut out = Vec::with_capacity(libs.len());
-  for (lib_name, fn_li) in libs {
+  let mut out = Vec::with_capacity(lib_li.len());
+  for (lib_name, fn_li) in lib_li {
     let fn_frames: Vec<ScriptReply> = fn_li
       .into_iter()
       .map(|info| {
-        let flags: Vec<ScriptReply> = info
+        let flag_li: Vec<ScriptReply> = info
           .flag_li
           .iter()
           .map(|flag| ScriptReply::Bulk(flag.clone()))
           .collect();
-        let pairs = vec![
+        let pair_li = vec![
           (
             ScriptReply::Bulk(b"name".to_vec()),
             ScriptReply::Bulk(info.name.clone()),
@@ -467,13 +483,13 @@ fn format_function_list(
           ),
           (
             ScriptReply::Bulk(b"flags".to_vec()),
-            ScriptReply::Array(flags),
+            ScriptReply::Array(flag_li),
           ),
         ];
-        kv_container(pairs, version)
+        kv_container(pair_li, version)
       })
       .collect();
-    let pairs = vec![
+    let pair_li = vec![
       (
         ScriptReply::Bulk(b"library_name".to_vec()),
         ScriptReply::Bulk(lib_name.to_vec()),
@@ -487,17 +503,17 @@ fn format_function_list(
         ScriptReply::Array(fn_frames),
       ),
     ];
-    out.push(kv_container(pairs, version));
+    out.push(kv_container(pair_li, version));
   }
   ScriptReply::Array(out)
 }
 
-fn kv_container(pairs: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) -> ScriptReply {
+fn kv_container(pair_li: Vec<(ScriptReply, ScriptReply)>, version: RespVersion) -> ScriptReply {
   if version == RespVersion::Resp3 {
-    ScriptReply::Map(pairs)
+    ScriptReply::Map(pair_li)
   } else {
-    let mut flat = Vec::with_capacity(pairs.len() * 2);
-    for (k, v) in pairs {
+    let mut flat = Vec::with_capacity(pair_li.len() * 2);
+    for (k, v) in pair_li {
       flat.push(k);
       flat.push(v);
     }

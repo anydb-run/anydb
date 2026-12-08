@@ -76,8 +76,8 @@ fn function_registry_loads_lists_and_calls() {
       &registry,
       b"hello",
       FcallArgs {
-        keys: &[],
-        args: &[b"bob".to_vec()],
+        key_li: &[],
+        arg_li: &[b"bob".to_vec()],
         read_only: false,
       },
       &abort,
@@ -90,8 +90,8 @@ fn function_registry_loads_lists_and_calls() {
       &registry,
       b"count",
       FcallArgs {
-        keys: &[b"k".to_vec()],
-        args: &[],
+        key_li: &[b"k".to_vec()],
+        arg_li: &[],
         read_only: true,
       },
       &abort,
@@ -104,8 +104,8 @@ fn function_registry_loads_lists_and_calls() {
       &registry,
       b"hello",
       FcallArgs {
-        keys: &[],
-        args: &[b"x".to_vec()],
+        key_li: &[],
+        arg_li: &[b"x".to_vec()],
         read_only: true,
       },
       &abort,
@@ -120,8 +120,8 @@ fn function_registry_loads_lists_and_calls() {
       &registry,
       b"hello",
       FcallArgs {
-        keys: &[],
-        args: &[b"x".to_vec()],
+        key_li: &[],
+        arg_li: &[b"x".to_vec()],
         read_only: false,
       },
       &abort,
