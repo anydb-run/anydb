@@ -32,7 +32,11 @@ fn cast_to_text_family_keeps_locale_collation() {
   ] {
     let equal = [
       ExprNode::Column(0),
-      ExprNode::Cast { arg: ExprId(0), to },
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
       ExprNode::Text("abc"),
       ExprNode::Binary {
         op: BinaryOp::Eq,
@@ -47,7 +51,11 @@ fn cast_to_text_family_keeps_locale_collation() {
 
     let like = [
       ExprNode::Column(0),
-      ExprNode::Cast { arg: ExprId(0), to },
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
       ExprNode::Text("a%"),
       ExprNode::Binary {
         op: BinaryOp::Like,
@@ -69,6 +77,7 @@ fn cast_to_text_family_keeps_locale_collation() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Varchar,
+      type_mod: -1,
     },
     ExprNode::Text("abc"),
     ExprNode::Binary {

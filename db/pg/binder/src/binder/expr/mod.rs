@@ -214,8 +214,8 @@ impl<C: CatalogView> Binder<'_, C> {
         expr, type_name, ..
       } => {
         let value = self.bind_expr(arena, *expr)?;
-        let to = self.type_name_of(arena, *type_name)?;
-        self.cast_expr(value, to, CastContext::Explicit)
+        let (to, type_mod) = self.type_name_of(arena, *type_name)?;
+        self.cast_expr_mod(value, to, type_mod, CastContext::Explicit)
       }
       Expr::Func {
         name,

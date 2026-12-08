@@ -1,7 +1,7 @@
 //! Builder-side schema and table lookups.
 
 use anydb_base::{SchemaId, SqlType};
-use anydb_parser::{Node, Parsed};
+use anydb_parser::{Expr, Literal, Node, Parsed};
 use anydb_plan::{Error, Result, TableSnapshot, catalog::PUBLIC_SCHEMA};
 
 use super::{Builder, ColumnType, name_text, type_text};
@@ -83,6 +83,51 @@ impl Builder {
       name: format!("type {text}"),
     })?;
     Ok((base, elem, None))
+  }
+
+  /// Type modifier stored in the catalog for a declared column type.
+  ///
+  /// Only the bit-string family carries a meaningful modifier today: `bit`
+  /// defaults to one bit and `bit varying` without a length stays unbounded.
+  pub(super) fn type_mod_of(
+    &self,
+    parsed: &Parsed<'_>,
+    node_id: anydb_parser::NodeId,
+  ) -> Result<i32> {
+    let Node::Type(ty) = parsed.arena.node(node_id) else {
+      return Err(Error::Internal("type name node expected"));
+    };
+    if ty.array_dim > 0 {
+      return Ok(-1);
+    }
+    let explicit = parsed
+      .arena
+      .list_slice(ty.typmod_li)
+      .first()
+      .and_then(|&id| match parsed.arena.node(id) {
+        Node::Expr(Expr::Literal {
+          lit: Literal::Number { text, .. },
+          ..
+        }) => text.replace('_', "").parse::<i32>().ok(),
+        _ => None,
+      });
+    match ty.builtin {
+      Some(SqlType::Bit) => {
+        let width = explicit.unwrap_or(1);
+        if width < 1 {
+          return Err(Error::InvalidParameter("bit length must be at least 1"));
+        }
+        Ok(width)
+      }
+      Some(SqlType::VarBit) => match explicit {
+        Some(width) if width < 1 => Err(Error::InvalidParameter(
+          "bit varying length must be at least 1",
+        )),
+        Some(width) => Ok(width),
+        None => Ok(-1),
+      },
+      _ => Ok(-1),
+    }
   }
 
   pub(super) fn enum_oid_at(&self, part_li: &[&str]) -> Option<u32> {

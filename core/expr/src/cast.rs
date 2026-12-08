@@ -91,7 +91,7 @@ pub enum TypeClass {
   Bytea,
   /// `uuid`.
   Uuid,
-  /// `json` and `jsonb`.
+  /// `json`.
   Json,
   /// `date`.
   Date,
@@ -113,12 +113,14 @@ pub enum TypeClass {
   Oid,
   /// `bit` and `varbit`.
   Bit,
+  /// `jsonb`.
+  Jsonb,
   /// Anything without a dedicated class.
   Other,
 }
 
 /// Number of type classes.
-const CLASS_LEN: usize = 29;
+const CLASS_LEN: usize = 30;
 
 /// Maps a SQL type to its cast class.
 pub const fn type_class(kind: SqlType) -> TypeClass {
@@ -144,7 +146,8 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     Text | Char | Name | Bpchar | Varchar | Unknown | Cstring | Clob => TypeClass::Text,
     Bytea => TypeClass::Bytea,
     Uuid => TypeClass::Uuid,
-    Json | Jsonb => TypeClass::Json,
+    Json => TypeClass::Json,
+    Jsonb => TypeClass::Jsonb,
     BinaryFloat => TypeClass::Float4,
     BinaryDouble => TypeClass::Float8,
     Raw | Blob => TypeClass::Bytea,
@@ -158,6 +161,9 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     Inet | Cidr => TypeClass::Inet,
     Vector => TypeClass::Vector,
     TsVector | TsQuery => TypeClass::Fts,
+    // A writing transaction id is a 32-bit unsigned number on the wire, so it
+    // compares and converts like `uint4` against integer literals.
+    Xid | Cid => TypeClass::Uint4,
     Oid | Regclass | Regproc | Regtype | Regnamespace | Regrole | Regconfig => TypeClass::Oid,
     Bit | VarBit => TypeClass::Bit,
     _ => TypeClass::Other,
@@ -207,6 +213,11 @@ const fn pair_rule(from: TypeClass, to: TypeClass) -> CastKind {
     return Implicit;
   }
   if matches!((from, to), (Text, Vector) | (Vector, Text)) {
+    return Assignment;
+  }
+  // PostgreSQL keeps `json` as stored text and `jsonb` as its indexed binary
+  // form; only an assignment may convert between the two representations.
+  if matches!((from, to), (Json, Jsonb) | (Jsonb, Json)) {
     return Assignment;
   }
   if matches!(from, Fts) || matches!(to, Fts) {
@@ -365,6 +376,7 @@ const fn class_at(index: usize) -> TypeClass {
     25 => TypeClass::Fts,
     26 => TypeClass::Oid,
     27 => TypeClass::Bit,
+    28 => TypeClass::Jsonb,
     _ => TypeClass::Other,
   }
 }

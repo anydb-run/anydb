@@ -11,7 +11,7 @@ use anydb_plan::{
 
 use super::{
   Binder,
-  literal::{niladic_sys_func, strip_pg_catalog, system_column_const},
+  literal::{niladic_sys_func, strip_pg_catalog},
 };
 use crate::{
   binder::{name_text, select::common_type, sys_func::PgSysFunc},
@@ -67,14 +67,6 @@ impl<C: CatalogView> Binder<'_, C> {
             }
             return self.make_pg_sys_call(func, Vec::new());
           }
-        }
-        // DML `RETURNING` scopes expose only the declared columns. PostgreSQL
-        // still accepts implicit system columns there; River reads `xmax` to
-        // tell whether an `ON CONFLICT` path updated an existing row.
-        if text_li.len() == 1
-          && let Some((node, ty)) = system_column_const(text_li[0])
-        {
-          return self.make_expr(node, ty);
         }
         return Err(err);
       }
@@ -200,11 +192,16 @@ impl<C: CatalogView> Binder<'_, C> {
     )
   }
 
-  pub(super) fn type_name_of(&self, arena: &AstArena<'_>, node_id: NodeId) -> Result<SqlType> {
+  pub(super) fn type_name_of(
+    &self,
+    arena: &AstArena<'_>,
+    node_id: NodeId,
+  ) -> Result<(SqlType, i32)> {
     let Node::Type(TypeName {
       builtin,
       name,
       array_dim,
+      typmod_li,
       ..
     }) = arena.node(node_id)
     else {
@@ -216,11 +213,14 @@ impl<C: CatalogView> Binder<'_, C> {
         let part_li = name_text(arena, *name);
         if self.is_enum_type(&part_li) {
           // User-defined enums keep the `text` wire representation.
-          return Ok(if *array_dim > 0 {
-            SqlType::Text.array_of()
-          } else {
-            SqlType::Text
-          });
+          return Ok((
+            if *array_dim > 0 {
+              SqlType::Text.array_of()
+            } else {
+              SqlType::Text
+            },
+            -1,
+          ));
         }
         let text = part_li.join(" ");
         resolve_type_text(&text)
@@ -229,12 +229,44 @@ impl<C: CatalogView> Binder<'_, C> {
       }
     };
     if *array_dim > 0 {
-      return Ok(match base {
-        SqlType::AclItem => SqlType::Text,
-        _ => base.array_of(),
-      });
+      return Ok((
+        match base {
+          SqlType::AclItem => SqlType::Text,
+          _ => base.array_of(),
+        },
+        -1,
+      ));
     }
-    Ok(base)
+    Ok((base, self.type_mod_of(arena, *typmod_li, base)?))
+  }
+
+  /// Resolves the modifier of `bit`/`varbit`, where `bit` defaults to one bit.
+  fn type_mod_of(&self, arena: &AstArena<'_>, typmod_li: NodeList, base: SqlType) -> Result<i32> {
+    let item_li = arena.list_slice(typmod_li);
+    let explicit = item_li.first().and_then(|&id| match arena.node(id) {
+      Node::Expr(Expr::Literal {
+        lit: Literal::Number { text, .. },
+        ..
+      }) => text.replace('_', "").parse::<i32>().ok(),
+      _ => None,
+    });
+    match base {
+      SqlType::Bit => {
+        let width = explicit.unwrap_or(1);
+        if width < 1 {
+          return Err(Error::InvalidParameter("bit length must be at least 1"));
+        }
+        Ok(width)
+      }
+      SqlType::VarBit => match explicit {
+        Some(width) if width < 1 => Err(Error::InvalidParameter(
+          "bit varying length must be at least 1",
+        )),
+        Some(width) => Ok(width),
+        None => Ok(-1),
+      },
+      _ => Ok(-1),
+    }
   }
 
   /// Resolves a (possibly qualified) type name through `search_path` to a

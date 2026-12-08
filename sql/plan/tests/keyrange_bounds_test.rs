@@ -142,6 +142,7 @@ fn narrowing_cast_and_out_of_width_literal_stay_unpruned() {
     ExprNode::Cast {
       arg: wide,
       to: SqlType::Int1,
+      type_mod: -1,
     },
     SqlType::Int1,
   );

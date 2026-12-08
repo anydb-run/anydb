@@ -22,7 +22,7 @@ pub use batch::{eval_batch, eval_batch_project};
 pub use cast::{CastContext, TypeClass, can_cast, type_class};
 pub use effect::EvalEffect;
 pub use error::{Error, Result};
-pub use eval::{EvalCtx, EvalPolicy, RegexStore, cast_datum, eval_row};
+pub use eval::{EvalCtx, EvalPolicy, RegexStore, cast_datum, cast_datum_mod, eval_row};
 pub use func::{FuncId, FuncSig};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
 pub use pushdown::{

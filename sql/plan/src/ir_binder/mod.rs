@@ -108,6 +108,7 @@ struct BoundRelation {
 struct OutSpec {
   expr: ExprId,
   sql_type: SqlType,
+  type_mod: i32,
   nullable: bool,
   name: String,
 }
@@ -370,6 +371,9 @@ fn system_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<SystemColumn> {
       let sys = match *name {
         "tableoid" => SystemColumn::TableOid,
         "xmin" => SystemColumn::Xmin,
+        "xmax" => SystemColumn::Xmax,
+        "cmin" => SystemColumn::Cmin,
+        "cmax" => SystemColumn::Cmax,
         "ctid" => SystemColumn::Ctid,
         _ => return None,
       };

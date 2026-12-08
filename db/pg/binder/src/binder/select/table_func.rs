@@ -113,6 +113,7 @@ impl<C: CatalogView> Binder<'_, C> {
           col_li.push(BoundColumn {
             name: LocalHipStr::from(cname.as_str()),
             sql_type: *cty,
+            typmod: -1,
             nullable: true,
             slot: u32::try_from(idx).unwrap_or(u32::MAX),
             hidden: false,
@@ -123,6 +124,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_li.push(BoundColumn {
           name: LocalHipStr::from(name.as_str()),
           sql_type: def.ret_ty,
+          typmod: -1,
           nullable: true,
           slot: 0,
           hidden: false,
@@ -138,6 +140,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from("key"),
         sql_type: SqlType::Text,
+        typmod: -1,
         nullable: true,
         slot: 0,
         hidden: false,
@@ -146,6 +149,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from("value"),
         sql_type: value_ty,
+        typmod: -1,
         nullable: true,
         slot: 1,
         hidden: false,
@@ -163,6 +167,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from("value"),
         sql_type: value_ty,
+        typmod: -1,
         nullable: true,
         slot: 0,
         hidden: false,
@@ -172,6 +177,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from("jsonb_object_keys"),
         sql_type: SqlType::Text,
+        typmod: -1,
         nullable: true,
         slot: 0,
         hidden: false,
@@ -181,6 +187,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from("generate_series"),
         sql_type: SqlType::Int8,
+        typmod: -1,
         nullable: true,
         slot: 0,
         hidden: false,
@@ -195,6 +202,7 @@ impl<C: CatalogView> Binder<'_, C> {
             format!("{name}{}", index + 1)
           }),
           sql_type: SqlType::Text,
+          typmod: -1,
           nullable: true,
           slot: u32::try_from(index).unwrap_or(u32::MAX),
           hidden: false,
@@ -207,6 +215,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(String::from("ordinality")),
         sql_type: SqlType::Int8,
+        typmod: -1,
         nullable: false,
         slot,
         hidden: false,
@@ -264,6 +273,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(format!("column{}", index + 1)),
         sql_type: SqlType::Text,
+        typmod: -1,
         nullable: true,
         slot: index,
         hidden: false,
@@ -275,6 +285,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(BoundColumn {
         name: LocalHipStr::from(String::from("ordinality")),
         sql_type: SqlType::Int8,
+        typmod: -1,
         nullable: false,
         slot,
         hidden: false,

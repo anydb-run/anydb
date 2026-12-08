@@ -9,7 +9,10 @@ use anydb_parser::{AstArena, Expr, ExprAstId, InsertSource, InsertStmt, Node, No
 use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, TableSnapshot},
-  ir::{BoundValue, ConflictAction, ExprTy, InsertNode, PlanId, PlanNode, ProjectItem, Slot},
+  ir::{
+    BoundValue, ConflictAction, ExprTy, InsertNode, PlanId, PlanNode, ProjectItem, Slot,
+    SystemColumn,
+  },
 };
 use anydb_sql_ir::PolicyCommand;
 
@@ -65,7 +68,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           Node::Expr(Expr::Default { .. }) => {
             if let Some(default) = col.default_val.as_ref() {
               let raw = self.bind_default_datum(default, col.pg_type)?;
-              self.cast_dml_value(raw, col.pg_type)?
+              self.cast_dml_col_value(raw, col)?
             } else {
               self.make_expr(
                 ExprNode::Null,
@@ -78,7 +81,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           }
           Node::Expr(_) => {
             let value = self.bind_expr(arena, ExprAstId(element.0))?;
-            self.cast_dml_value(value, col.pg_type)?
+            self.cast_dml_col_value(value, col)?
           }
           _ => return Err(Error::InvalidParameter("unsupported DEFAULT value")),
         };
@@ -148,10 +151,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   ) -> Result<PlanId> {
     let start = self.plan.mark_project_item();
     for (index, (col, &target_id)) in col_li.iter().zip(target_col_li.iter()).enumerate() {
-      let target = table
+      let target_col = table
         .col_by_id(target_id)
-        .ok_or(Error::Internal("target column vanished"))?
-        .pg_type;
+        .ok_or(Error::Internal("target column vanished"))?;
+      let target = target_col.pg_type;
       let slot = u32::try_from(index).map_err(|_| Error::Internal("output slot exceeds u32"))?;
       let expr =
         if col.sql_type == SqlType::Unknown && self.constrain_source_param(plan, index, target) {
@@ -173,9 +176,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
             },
           )?;
           if !source_li.is_empty() && source_li.iter().all(|&id| self.is_text_literal_or_null(id)) {
-            self.cast_expr(expr, target, CastContext::Explicit)?
+            self.cast_expr_mod(expr, target, target_col.typmod, CastContext::Explicit)?
           } else {
-            self.cast_dml_value(expr, target)?
+            self.cast_dml_col_value(expr, target_col)?
           }
         } else {
           let expr = self.make_expr(
@@ -185,7 +188,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
               nullable: col.nullable,
             },
           )?;
-          self.cast_dml_value(expr, target)?
+          self.cast_dml_col_value(expr, target_col)?
         };
       self.plan.push_project_item(ProjectItem {
         expr,
@@ -309,7 +312,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let source_li = self.plan.range_tail(source_start)?;
     let check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Insert)?;
     let fk_li = self.collect_fk_scan(table)?;
-    let relation_li = vec![Self::target_relation(table, &alias)];
+    let mut target_relation = Self::target_relation(table, &alias);
+    target_relation.col_len =
+      u32::try_from(target_bound_li.len().saturating_add(6)).unwrap_or(u32::MAX);
+    let relation_li = vec![target_relation];
     let deny_excluded = insert.on_conflict.is_some()
       && !relation_li.iter().any(|relation| {
         relation.alias.eq_ignore_ascii_case("excluded")
@@ -325,6 +331,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         col_li: &target_bound_li,
         relation_li,
         target_len: target_bound_li.len(),
+        sys_col_li: &SystemColumn::ALL,
         deny_excluded,
       },
       insert.returning.as_ref(),
@@ -371,6 +378,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       returning_old_new: returning.old_new,
       deferred_auto_id_li,
       on_conflict,
+      sys_col_li: SystemColumn::ALL.to_vec(),
       fk_li,
     })))?;
     if pushed {

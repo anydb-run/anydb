@@ -73,7 +73,7 @@ pub(super) fn unwrap_same_family_slot(
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return Some((*slot as usize, plan.expr_ty(expr).sql_type)),
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
         if same_type_family(from_ty, *to) {
           expr = *arg;
@@ -379,7 +379,7 @@ pub(super) fn unwrap_same_family_col(
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return resolve_col_id(*slot, meta, projection),
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
         let same_int = matches!(
           from_ty,

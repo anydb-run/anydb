@@ -159,6 +159,7 @@ impl SqlSessionSpi for EmbedSqlSession {
         slot.param_oid_li = merged_param_oid_li;
         slot.col_name_li = Rc::clone(&entry.col_name_li);
         slot.col_ty_li = Rc::clone(&entry.col_ty_li);
+        slot.col_tymod_li = Rc::clone(&entry.col_tymod_li);
         slot.cached_plan = cached_plan;
       } else {
         self.prepared.insert(
@@ -169,6 +170,7 @@ impl SqlSessionSpi for EmbedSqlSession {
             param_oid_li: merged_param_oid_li,
             col_name_li: Rc::clone(&entry.col_name_li),
             col_ty_li: Rc::clone(&entry.col_ty_li),
+            col_tymod_li: Rc::clone(&entry.col_tymod_li),
             cached_plan,
           },
         );
@@ -196,12 +198,14 @@ impl SqlSessionSpi for EmbedSqlSession {
     if let Some((inferred_param_li, col_name_li, col_ty_li)) =
       self.cte_dml_describe(&catalog, text).await?
     {
+      let col_tymod_li = Rc::new(vec![-1; col_ty_li.len()]);
       let slot = Prepared {
         trimmed_sql: Rc::from(text),
         can_fast_exec: false,
         param_oid_li: merge_param_oid_li(param_oid_li, &inferred_param_li),
         col_name_li,
         col_ty_li,
+        col_tymod_li,
         cached_plan: None,
       };
       if let Some(existing) = self.prepared.get_mut(name) {
@@ -212,34 +216,43 @@ impl SqlSessionSpi for EmbedSqlSession {
       return Ok(());
     }
     let epoch = self.engine.catalog_epoch();
-    let (trimmed_sql, col_name_li, col_ty_li, inferred_param_li, can_fast_exec, cached_plan) =
-      match self.bind_cached(&catalog, text) {
-        Ok(entry) => {
-          let cached = Some(CachedPlan {
-            epoch,
-            role_id: self.auth.role_id,
-            bypass_rls: self.bypass_rls,
-            plan: Rc::clone(&entry.plan),
-          });
-          (
-            Rc::clone(&entry.trimmed_sql),
-            Rc::clone(&entry.col_name_li),
-            Rc::clone(&entry.col_ty_li),
-            Rc::clone(&entry.inferred_param_li),
-            entry.can_fast_exec,
-            cached,
-          )
-        }
-        Err(diag) if is_query_or_dml => return Err(diag),
-        Err(_) => (
-          Rc::from(text),
-          Rc::new(Vec::new()),
-          Rc::new(Vec::new()),
-          Rc::new(Vec::new()),
-          false,
-          None,
-        ),
-      };
+    let (
+      trimmed_sql,
+      col_name_li,
+      col_ty_li,
+      col_tymod_li,
+      inferred_param_li,
+      can_fast_exec,
+      cached_plan,
+    ) = match self.bind_cached(&catalog, text) {
+      Ok(entry) => {
+        let cached = Some(CachedPlan {
+          epoch,
+          role_id: self.auth.role_id,
+          bypass_rls: self.bypass_rls,
+          plan: Rc::clone(&entry.plan),
+        });
+        (
+          Rc::clone(&entry.trimmed_sql),
+          Rc::clone(&entry.col_name_li),
+          Rc::clone(&entry.col_ty_li),
+          Rc::clone(&entry.col_tymod_li),
+          Rc::clone(&entry.inferred_param_li),
+          entry.can_fast_exec,
+          cached,
+        )
+      }
+      Err(diag) if is_query_or_dml => return Err(diag),
+      Err(_) => (
+        Rc::from(text),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        false,
+        None,
+      ),
+    };
     let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
     if let Some(slot) = self.prepared.get_mut(name) {
       slot.trimmed_sql = trimmed_sql;
@@ -247,6 +260,7 @@ impl SqlSessionSpi for EmbedSqlSession {
       slot.param_oid_li = merged_param_oid_li;
       slot.col_name_li = col_name_li;
       slot.col_ty_li = col_ty_li;
+      slot.col_tymod_li = col_tymod_li;
       slot.cached_plan = cached_plan;
     } else {
       self.prepared.insert(
@@ -257,6 +271,7 @@ impl SqlSessionSpi for EmbedSqlSession {
           param_oid_li: merged_param_oid_li,
           col_name_li,
           col_ty_li,
+          col_tymod_li,
           cached_plan,
         },
       );
@@ -312,7 +327,10 @@ impl SqlSessionSpi for EmbedSqlSession {
       .col_name_li
       .iter()
       .zip(prepared.col_ty_li.iter())
-      .map(|(name, ty)| FieldDescription::new(name, *ty, FormatCode::Text))
+      .zip(prepared.col_tymod_li.iter())
+      .map(|((name, ty), type_mod)| {
+        FieldDescription::new(name, *ty, FormatCode::Text).with_type_mod(*type_mod)
+      })
       .collect();
     Ok(StmtDescription {
       param_oid_li: prepared
@@ -339,14 +357,15 @@ impl SqlSessionSpi for EmbedSqlSession {
         .col_name_li
         .iter()
         .zip(prepared.col_ty_li.iter())
+        .zip(prepared.col_tymod_li.iter())
         .enumerate()
-        .map(|(i, (name, ty))| {
+        .map(|(i, ((name, ty), type_mod))| {
           let fmt = bound
             .result_format_li
             .get(i)
             .copied()
             .unwrap_or(FormatCode::Text);
-          FieldDescription::new(name, *ty, fmt)
+          FieldDescription::new(name, *ty, fmt).with_type_mod(*type_mod)
         })
         .collect(),
     )

@@ -419,7 +419,14 @@ fn logical_case_coalesce_nullif_and_distinct_lower_to_tipb() {
 fn cast_and_vector_func_lower_to_tipb() {
   let int_hint = [ColumnHint::new(SqlType::Int4)];
   for to in [SqlType::Int8, SqlType::Float8, SqlType::Numeric] {
-    let node_li = [ExprNode::Column(0), ExprNode::Cast { arg: ExprId(0), to }];
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+    ];
     assert_pushable(&node_li, &[], ExprId(1), &int_hint);
   }
   // TiKV evaluates `Cast*AsReal` in `f64` and never rounds the result back to
@@ -430,6 +437,7 @@ fn cast_and_vector_func_lower_to_tipb() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Float4,
+      type_mod: -1,
     },
   ];
   assert_local(&cast, ExprId(1), &real_hint);

@@ -170,6 +170,9 @@ fn implicit_system_columns_are_exposed() -> Result<(), Error> {
     [
       SystemColumn::TableOid,
       SystemColumn::Xmin,
+      SystemColumn::Xmax,
+      SystemColumn::Cmin,
+      SystemColumn::Cmax,
       SystemColumn::Ctid
     ]
   );

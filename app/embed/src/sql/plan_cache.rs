@@ -62,6 +62,7 @@ impl EmbedSqlSession {
       })
       .collect();
     let col_ty_li: Vec<SqlType> = plan.output_li().iter().map(|out| out.sql_type).collect();
+    let col_tymod_li: Vec<i32> = plan.output_li().iter().map(|out| out.type_mod).collect();
     let inferred_param_li: Vec<u32> = plan
       .param_li()
       .iter()
@@ -78,6 +79,7 @@ impl EmbedSqlSession {
       plan,
       col_name_li: Rc::new(col_name_li),
       col_ty_li: Rc::new(col_ty_li),
+      col_tymod_li: Rc::new(col_tymod_li),
       inferred_param_li: Rc::new(inferred_param_li),
       can_fast_exec,
     })
@@ -142,6 +144,7 @@ impl EmbedSqlSession {
         plan: Rc::clone(&entry.plan),
         col_name_li: Some(Rc::clone(&entry.col_name_li)),
         col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+        col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
         budget,
         abort,
         max_row,

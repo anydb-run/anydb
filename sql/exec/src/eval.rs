@@ -12,7 +12,7 @@ use anydb_base::{
   Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlDecimal, SqlType,
 };
 use anydb_expr::{
-  EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum, eval_row,
+  EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_plugin_spi::{

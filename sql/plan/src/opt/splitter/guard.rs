@@ -142,7 +142,7 @@ pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
       } => true,
       // A narrowing integer cast or any float cast can overflow its target,
       // while a widening integer cast cannot.
-      ExprNode::Cast { arg, to } => cast_may_overflow(plan, *arg, *to),
+      ExprNode::Cast { arg, to, .. } => cast_may_overflow(plan, *arg, *to),
       // Arithmetic and floating-point built-ins can overflow or divide by
       // zero just like the operators above.
       ExprNode::FuncCall { id, .. } => matches!(

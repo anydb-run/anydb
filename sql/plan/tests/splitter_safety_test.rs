@@ -75,6 +75,7 @@ fn non_covering_index_fallback_keeps_every_upper_operator() -> Result<(), Error>
     scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
+    sys_col_li: Vec::new(),
     index_only: true,
     filter: Some(filter),
     tier_policy: HOT,
@@ -359,6 +360,7 @@ fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
     scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
+    sys_col_li: Vec::new(),
     index_only: false,
     filter: None,
     tier_policy: HOT,
@@ -391,7 +393,15 @@ fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
 fn cast_filter(from: SqlType, to: SqlType) -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
   let col = expr(&mut plan, ExprNode::Column(0), from)?;
-  let cast = expr(&mut plan, ExprNode::Cast { arg: col, to }, to)?;
+  let cast = expr(
+    &mut plan,
+    ExprNode::Cast {
+      arg: col,
+      to,
+      type_mod: -1,
+    },
+    to,
+  )?;
   let five = expr(&mut plan, ExprNode::Int8(5), SqlType::Int8)?;
   let filter = expr(
     &mut plan,

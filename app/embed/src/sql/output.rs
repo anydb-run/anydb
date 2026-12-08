@@ -6,6 +6,7 @@ impl EmbedSqlSession {
   pub(super) fn reset_output(&mut self) {
     self.col_name_li.clear();
     self.col_ty_li.clear();
+    self.col_tymod_li.clear();
     self.col_fmt_li.clear();
     self.out_row_li.clear();
     self.out_flat_buf.clear();
@@ -41,6 +42,7 @@ impl EmbedSqlSession {
   pub(super) fn set_single_text_column(&mut self, name: &str, value: &str) {
     self.col_name_li = vec![name.to_owned()];
     self.col_ty_li = vec![SqlType::Text];
+    self.col_tymod_li = vec![-1];
     self.col_fmt_li = vec![FormatCode::Text];
     self.out_row_li = vec![vec![Some(value.as_bytes().to_vec())]];
   }

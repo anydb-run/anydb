@@ -179,12 +179,13 @@ impl PlSessionHost {
           ExprNode::Not(p[0])
         })
       }
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         let val = self.eval_expr_in_host(plan, arg, row, slot)?;
         let ty = expr_ty_of(plan, expr);
         eval_synth_plan(ty, vec![val], self.stmt_now_micro, |_, p| ExprNode::Cast {
           arg: p[0],
           to,
+          type_mod: -1,
         })
       }
       ExprNode::Binary { op, left, right } => {

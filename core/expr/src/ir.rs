@@ -219,6 +219,8 @@ pub enum ExprNode {
     arg: ExprId,
     /// Target type.
     to: SqlType,
+    /// Type modifier such as `bit(8)`, or `-1` when unspecified.
+    type_mod: i32,
   },
   /// Built-in function call.
   ///
@@ -416,7 +418,11 @@ impl<'a> ExprIr<'a> {
         };
         fold_binary_typed(*op, left_kind, left_value, right_kind, right_value)
       }
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast {
+        arg,
+        to,
+        type_mod: _,
+      } => {
         let (_, value) = match self.fold_typed(*arg, depth + 1) {
           Some(folded) => folded,
           None => return None,

@@ -24,7 +24,8 @@ impl SqlDialect for PgDialect {
   const EMPTY_STR_IS_NULL: bool = false;
   const CONCAT_NULL_PROPAGATES: bool = true;
   const CONCAT_FN_NULL_PROPAGATES: bool = false;
-  const IMPLICIT_SYS_COL_LI: &'static [&'static str] = &["tableoid", "xmin", "ctid"];
+  const IMPLICIT_SYS_COL_LI: &'static [&'static str] =
+    &["tableoid", "xmin", "xmax", "cmin", "cmax", "ctid"];
   const LITERAL_ESCAPE: LiteralEscape = LiteralEscape::BackslashPrefixed;
   const INT_AS_BOOL: bool = false;
   const AVG_INT_SCALE: u8 = 16;

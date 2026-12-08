@@ -152,6 +152,7 @@ fn conversion_and_date_arithmetic() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Date,
+        type_mod: -1,
       },
       ExprNode::Int4(1),
       ExprNode::FuncCall {
@@ -175,11 +176,13 @@ fn conversion_and_date_arithmetic() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::Text("2024-01-15"),
     ExprNode::Cast {
       arg: ExprId(2),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::FuncCall {
       id: FuncId::MonthsBetween,
@@ -204,6 +207,7 @@ fn conversion_and_date_arithmetic() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Timestamp,
+        type_mod: -1,
       },
       ExprNode::Text(field),
       ExprNode::FuncCall {
@@ -273,6 +277,7 @@ fn date_templates_render_the_standard_fields() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::Text("YYYY/MM/DD"),
     ExprNode::FuncCall {
@@ -291,6 +296,7 @@ fn date_templates_render_the_standard_fields() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::Text("MON DD, YYYY"),
     ExprNode::FuncCall {
@@ -314,6 +320,7 @@ fn date_templates_render_the_standard_fields() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Timestamp,
+        type_mod: -1,
       },
       ExprNode::Text(format),
       ExprNode::FuncCall {

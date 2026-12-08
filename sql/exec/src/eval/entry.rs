@@ -62,6 +62,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
     ExprNode::Cast {
       arg,
       to: SqlType::Regclass,
+      ..
     } => {
       let val = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
       let host = env.host.ok_or(Error::Invalid(
@@ -262,7 +263,7 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
   )? {
     return Ok(fast);
   }
-  if let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr)
+  if let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
     && *to != SqlType::Regclass
     && let Some(inner) = eval_leaf_fast(
       plan,
@@ -276,7 +277,15 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
     },
     )?
   {
-    return eval_synth_node(ExprNode::Cast { arg: *arg, to: *to }, &[inner], env);
+    return eval_synth_node(
+      ExprNode::Cast {
+        arg: *arg,
+        to: *to,
+        type_mod: *type_mod,
+      },
+      &[inner],
+      env,
+    );
   }
   if expr_max_slot(&plan.expr, expr).is_none() {
     let max_col = expr_max_col(&plan.expr, expr);

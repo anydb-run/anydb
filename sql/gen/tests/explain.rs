@@ -227,6 +227,7 @@ fn insert_conflict_select_is_annotated() {
         },
         required_priv: PrivFlag::INSERT,
       }),
+      sys_col_li: Vec::new(),
       fk_li: 0..0,
     })))
     .expect("insert node");
@@ -376,6 +377,7 @@ fn index_scan_label_and_relation_are_emitted() {
       scope_id: None,
       col_li: 0..0,
       key_slot: Some(0),
+      sys_col_li: Vec::new(),
       index_only: true,
       filter: None,
       tier_policy: TierPolicy::HOT_ONLY,

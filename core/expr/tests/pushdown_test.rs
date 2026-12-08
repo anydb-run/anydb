@@ -287,6 +287,7 @@ fn cast_follows_the_safety_matrix() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4,
+      type_mod: -1,
     },
   ];
   assert!(policy_of(&to_int, ExprId(1), &text).is_local());
@@ -298,6 +299,7 @@ fn cast_follows_the_safety_matrix() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int8,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -313,6 +315,7 @@ fn cast_follows_the_safety_matrix() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4,
+      type_mod: -1,
     },
   ];
   assert!(policy_of(&float_to_int, ExprId(1), &float).is_local());
@@ -322,6 +325,7 @@ fn cast_follows_the_safety_matrix() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Float8,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -761,6 +765,7 @@ fn real_arithmetic_and_narrowing_cast_stay_local() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Float8,
+      type_mod: -1,
     },
   ];
   assert!(!policy_of(&widen, ExprId(1), &hint).is_local());
@@ -771,6 +776,7 @@ fn real_arithmetic_and_narrowing_cast_stay_local() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Float4,
+      type_mod: -1,
     },
   ];
   assert!(policy_of(&narrow, ExprId(1), &double).is_local());

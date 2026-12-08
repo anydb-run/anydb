@@ -145,6 +145,7 @@ pub(super) fn is_attrelid_col(ir: &ExprIr<'_>, mut expr_id: ExprId) -> bool {
           | SqlType::Int8
           | SqlType::Uint4
           | SqlType::Uint8,
+        ..
       } => expr_id = *arg,
       _ => return false,
     }

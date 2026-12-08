@@ -181,6 +181,7 @@ fn cast_covers_text_number_and_uuid() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -193,6 +194,7 @@ fn cast_covers_text_number_and_uuid() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -205,6 +207,7 @@ fn cast_covers_text_number_and_uuid() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Text,
+      type_mod: -1,
     },
   ];
   let rendered = eval(&to_text, &[], ExprId(1)).unwrap();
@@ -215,6 +218,7 @@ fn cast_covers_text_number_and_uuid() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Bool,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -227,6 +231,7 @@ fn cast_covers_text_number_and_uuid() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Uuid,
+      type_mod: -1,
     },
   ];
   match eval(&uuid_text, &[], ExprId(1)).unwrap().as_datum() {
@@ -243,6 +248,7 @@ fn float_to_i128_rejects_the_exclusive_upper_bound() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int128,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -255,6 +261,7 @@ fn float_to_i128_rejects_the_exclusive_upper_bound() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int128,
+      type_mod: -1,
     },
   ];
   assert_eq!(
@@ -379,10 +386,12 @@ fn calendar_text_cast_and_timezone() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Date,
+      type_mod: -1,
     },
     ExprNode::Cast {
       arg: ExprId(1),
       to: SqlType::Text,
+      type_mod: -1,
     },
   ];
   let date = eval(&node_li, &[], ExprId(1)).unwrap();
@@ -398,6 +407,7 @@ fn calendar_text_cast_and_timezone() {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Timestamp,
+      type_mod: -1,
     },
   ];
   assert!(matches!(
@@ -411,6 +421,7 @@ fn calendar_text_cast_and_timezone() {
     ExprNode::Cast {
       arg: ExprId(1),
       to: SqlType::Timestamp,
+      type_mod: -1,
     },
     call(FuncId::Timezone, &[ExprId(0), ExprId(2)]),
   ];
@@ -443,6 +454,7 @@ fn float_operand_promotes_numeric() -> Result<(), Error> {
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Numeric,
+      type_mod: -1,
     },
     ExprNode::Float8(2.0),
     binary(BinaryOp::Add, ExprId(1), ExprId(2)),

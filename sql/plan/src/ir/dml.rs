@@ -6,7 +6,7 @@ use anydb_base::{ColId, LockStrength, LockWait, PrivFlag, ScopeId, TableId};
 use anydb_expr::ExprId;
 use hipstr::LocalHipStr;
 
-use super::slot::PlanId;
+use super::{node::SystemColumn, slot::PlanId};
 
 /// One `SET column = value` assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,8 @@ pub struct InsertNode {
   pub deferred_auto_id_li: Vec<DeferredAutoIdCol>,
   /// Bound conflict clause.
   pub on_conflict: Option<OnConflictPlan>,
+  /// Requested implicit system columns for `RETURNING`.
+  pub sys_col_li: Vec<SystemColumn>,
   /// Foreign-key validation scans.
   pub fk_li: Range<u32>,
 }
@@ -143,6 +145,8 @@ pub struct UpdateNode {
   pub returning_li: Range<u32>,
   /// Resolved `OLD`/`NEW` aliases of `RETURNING WITH`.
   pub returning_old_new: Option<ReturningOldNew>,
+  /// Requested implicit system columns for `RETURNING`.
+  pub sys_col_li: Vec<SystemColumn>,
   /// Foreign-key validation scans.
   pub fk_li: Range<u32>,
 }
@@ -164,6 +168,8 @@ pub struct DeleteNode {
   pub returning_li: Range<u32>,
   /// Resolved `OLD`/`NEW` aliases of `RETURNING WITH`.
   pub returning_old_new: Option<ReturningOldNew>,
+  /// Requested implicit system columns for `RETURNING`.
+  pub sys_col_li: Vec<SystemColumn>,
   /// Foreign-key validation scans.
   pub fk_li: Range<u32>,
 }
@@ -225,6 +231,8 @@ pub struct MergeNode {
   pub returning_li: Range<u32>,
   /// Resolved `OLD`/`NEW` aliases of `RETURNING WITH`.
   pub returning_old_new: Option<ReturningOldNew>,
+  /// Requested implicit system columns for `RETURNING`.
+  pub sys_col_li: Vec<SystemColumn>,
   /// Foreign-key validation scans.
   pub fk_li: Range<u32>,
 }

@@ -414,7 +414,12 @@ impl TableScanExec {
         }
       }
 
-      if same_schema && let Some(slot_li) = &self.decode_slot_li {
+      // The persisted `xmin` lives in the row trailer, which the sparse
+      // projection path discards, so an `xmin` request uses the raw path.
+      if same_schema
+        && !self.sys_col_li.contains(&SystemColumn::Xmin)
+        && let Some(slot_li) = &self.decode_slot_li
+      {
         let (pair_li, start_ts) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let ts = txn.start_ts();
@@ -457,9 +462,10 @@ impl TableScanExec {
               if slot_li_cloned.contains(&slot) {
                 row[slot] = match sys {
                   SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                  SystemColumn::Xmin => {
-                    OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX))
-                  }
+                  SystemColumn::Xmin => OwnedDatum::Uint4(xmin_of(start_ts)),
+                  SystemColumn::Xmax
+                  | SystemColumn::Cmin
+                  | SystemColumn::Cmax => OwnedDatum::Uint4(0),
                   SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
                 };
               }
@@ -506,7 +512,8 @@ impl TableScanExec {
             .decode_projected(&raw, &self.projection)
             .map_err(Error::Store)?;
           if !self.sys_col_li.is_empty() {
-            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, row_no);
+            let xmin = anydb_store::row_xmin(&raw).ok().flatten();
+            append_sys_col(&mut row, &self.sys_col_li, oid, start_ts, row_no, xmin);
           }
           if let Some(residual) = &self.residual
             && !residual.matches_in(&row, ctx)?
@@ -582,7 +589,10 @@ impl TableScanExec {
             if slot_li.contains(&slot) {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => OwnedDatum::Int8(i64::try_from(start_ts).unwrap_or(i64::MAX)),
+                SystemColumn::Xmin => OwnedDatum::Uint4(xmin_of(start_ts)),
+                SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
+                  OwnedDatum::Uint4(0)
+                }
                 SystemColumn::Ctid => OwnedDatum::Text(format!("(0,{row_no})").into()),
               };
             }
@@ -590,7 +600,7 @@ impl TableScanExec {
           sparse
         } else {
           let mut full = project_row_owned(value_li, effective_proj.as_ref());
-          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no);
+          append_sys_col(&mut full, &self.sys_col_li, oid, start_ts, row_no, None);
           full
         };
         if let Some(residual) = &self.residual
@@ -679,12 +689,14 @@ fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi>(
     .decode_projected(raw_val, spec.projection)
     .map_err(Error::Store)?;
   if !spec.sys_col_li.is_empty() {
+    let xmin = anydb_store::row_xmin(raw_val).ok().flatten();
     append_sys_col(
       &mut row,
       spec.sys_col_li,
       spec.store.meta().pg_oid,
       spec.start_ts,
       row_no,
+      xmin,
     );
   }
   if let Some(residual) = spec.residual

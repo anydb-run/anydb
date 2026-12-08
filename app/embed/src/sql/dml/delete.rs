@@ -30,6 +30,7 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
   }
 
   let mut txn = bridge.txn.lock().await;
+  let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
   let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
   let store_li = collect_target_store_li(bridge, &table, handle)?;
@@ -239,6 +240,10 @@ pub(super) async fn run_delete(ctx: DmlExecCtx<'_>, delete: &DeleteNode) -> PgRe
           returning_old_new: delete.returning_old_new.as_ref(),
           old_row: Some(&value_li),
           new_row: &empty_new,
+          sys_col_li: &delete.sys_col_li,
+          table_oid: table.pg_oid,
+          xmin: cur_xid,
+          xmax: cur_xid,
           default_to_old: true,
         })?);
       }

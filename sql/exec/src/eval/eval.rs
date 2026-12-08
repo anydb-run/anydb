@@ -427,7 +427,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     return Ok(fast);
   }
   if override_kind.is_none()
-    && let Some(ExprNode::Cast { arg, to }) = plan.expr.node(expr)
+    && let Some(ExprNode::Cast { arg, to, type_mod }) = plan.expr.node(expr)
     && *to != SqlType::Regclass
     && let Some(inner) = eval_leaf_fast(
       plan,
@@ -444,7 +444,7 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     let ctx = EvalCtx::new(&[], &[])
       .with_now_opt(eval_input.env.now_micro)
       .with_policy(eval_input.env.policy);
-    return cast_datum(inner.as_datum(), *to, &ctx)
+    return cast_datum_mod(inner.as_datum(), *to, *type_mod, &ctx)
       .map(OwnedDatum::from)
       .map_err(Error::Expr);
   }
@@ -606,7 +606,11 @@ fn eval_synth_node<P: SysViewHostSpi>(
   let patched = match node {
     ExprNode::Unary { op, .. } => ExprNode::Unary { op, arg: ExprId(0) },
     ExprNode::Not(_) => ExprNode::Not(ExprId(0)),
-    ExprNode::Cast { to, .. } => ExprNode::Cast { arg: ExprId(0), to },
+    ExprNode::Cast { to, type_mod, .. } => ExprNode::Cast {
+      arg: ExprId(0),
+      to,
+      type_mod,
+    },
     ExprNode::Binary { op, .. } => ExprNode::Binary {
       op,
       left: ExprId(0),

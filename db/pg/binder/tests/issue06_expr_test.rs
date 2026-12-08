@@ -125,9 +125,9 @@ fn array_and_jsonb_subscripts_bind() -> Result<(), Error> {
   assert!(func_call(&slice, FuncId::ArraySlice).is_some());
   let jsonb = bind("SELECT (doc)['a']['b'] FROM jb")?;
   assert!(func_call(&jsonb, FuncId::JsonbGet).is_some());
-  let json = bind("SELECT (jdoc)['a']['b'] FROM jb")?;
-  assert!(func_call(&json, FuncId::JsonbGet).is_some());
-  assert_eq!(json.output_li()[0].sql_type, SqlType::Jsonb);
+  // PostgreSQL only supports subscripting on `jsonb`; a plain `json` value
+  // must be rejected instead of being retyped.
+  assert!(bind("SELECT (jdoc)['a']['b'] FROM jb").is_err());
   Ok(())
 }
 

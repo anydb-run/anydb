@@ -1,6 +1,6 @@
 //! Output target lists and their names.
 
-use anydb_expr::ExprNode;
+use anydb_expr::{ExprId, ExprNode};
 use anydb_parser::{AstArena, Expr, ExprAstId, Node, NodeList};
 use anydb_plan::{
   Error, Result,
@@ -41,6 +41,7 @@ impl<C: CatalogView> Binder<'_, C> {
           col_li.push(OutCol {
             name_id,
             sql_type: col.sql_type,
+            typmod: col.typmod,
             nullable: col.nullable,
           });
           expr_li.push(expr);
@@ -56,12 +57,28 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(OutCol {
         name_id,
         sql_type: ty.sql_type,
+        typmod: self.expr_typmod(expr),
         nullable: ty.nullable,
       });
       expr_li.push(expr);
       name_li.push(name);
     }
     Ok((item_li, col_li, expr_li, name_li))
+  }
+
+  /// Type modifier visible on one projected expression.
+  fn expr_typmod(&self, expr: ExprId) -> i32 {
+    match self.plan.expr_node_li.get(expr.index()) {
+      Some(ExprNode::Column(slot)) => self
+        .scope_li
+        .iter()
+        .rev()
+        .flat_map(|scope| &scope.col_li)
+        .find(|col| col.slot == *slot)
+        .map_or(-1, |col| col.typmod),
+      Some(ExprNode::Cast { type_mod, .. }) => *type_mod,
+      _ => -1,
+    }
   }
 }
 

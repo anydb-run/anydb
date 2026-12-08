@@ -21,8 +21,13 @@ enum Task<'a> {
   Unary(UnaryOp),
   /// Apply a binary operator to the top two values.
   Binary(BinaryOp),
-  /// Cast the top value.
-  Cast(SqlType),
+  /// Cast the top value, carrying the target type modifier.
+  Cast {
+    /// Target type.
+    to: SqlType,
+    /// Type modifier such as `bit(8)`, or `-1` when unspecified.
+    type_mod: i32,
+  },
   /// Apply a built-in to the top `arg_len` values.
   Func {
     /// Function id.
@@ -90,11 +95,14 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
           .ok_or(Error::InvalidArgument("missing operand"))?;
         val_li.push(normalize(ctx, op::eval_binary(op, left, right, ctx)?));
       }
-      Task::Cast(to) => {
+      Task::Cast { to, type_mod } => {
         let value = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(normalize(ctx, op::cast_value(value, to, ctx)?));
+        val_li.push(normalize(
+          ctx,
+          op::cast_value_mod(value, to, type_mod, ctx)?,
+        ));
       }
       Task::Func { id, arg_len } => {
         let len = arg_len as usize;
@@ -366,8 +374,11 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*right));
       task_li.push(Task::Eval(*left));
     }
-    ExprNode::Cast { arg, to } => {
-      task_li.push(Task::Cast(*to));
+    ExprNode::Cast { arg, to, type_mod } => {
+      task_li.push(Task::Cast {
+        to: *to,
+        type_mod: *type_mod,
+      });
       task_li.push(Task::Eval(*arg));
     }
     ExprNode::FuncCall { id, arg_li } => {

@@ -191,6 +191,7 @@ impl EmbedSqlSession {
 
       if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.auth, text) {
         self.col_name_li = res.col_name_li;
+        self.col_tymod_li = vec![-1; res.col_ty_li.len()];
         self.col_ty_li = res.col_ty_li;
         self.col_fmt_li = res.col_fmt_li;
         self.out_row_li = res.row_li;

@@ -10,6 +10,7 @@ impl EmbedSqlSession {
         plan,
         col_name_li,
         col_ty_li,
+        col_tymod_li,
         budget,
         abort,
         max_row,
@@ -18,8 +19,10 @@ impl EmbedSqlSession {
         catalog,
       } = req;
       let stmt_kind = plan.stmt_kind();
-      let (name_li, col_ty_li) = match (col_name_li, col_ty_li) {
-        (Some(name_li), Some(ty_li)) => ((*name_li).clone(), (*ty_li).clone()),
+      let (name_li, col_ty_li, col_tymod_li) = match (col_name_li, col_ty_li, col_tymod_li) {
+        (Some(name_li), Some(ty_li), Some(mod_li)) => {
+          ((*name_li).clone(), (*ty_li).clone(), (*mod_li).clone())
+        }
         _ => {
           let output_li = plan.output_li();
           let name_li = output_li
@@ -32,7 +35,8 @@ impl EmbedSqlSession {
             })
             .collect();
           let ty_li = output_li.iter().map(|out| out.sql_type).collect();
-          (name_li, ty_li)
+          let mod_li = output_li.iter().map(|out| out.type_mod).collect();
+          (name_li, ty_li, mod_li)
         }
       };
       let out_col_cnt = col_ty_li.len();
@@ -248,6 +252,7 @@ impl EmbedSqlSession {
           if let Some(text) = explain_text {
             self.col_name_li = vec![String::from("QUERY PLAN")];
             self.col_ty_li = vec![SqlType::Text];
+            self.col_tymod_li = vec![-1];
             self.col_fmt_li = vec![FormatCode::Text];
             self.out_row_li = text
               .lines()
@@ -259,6 +264,7 @@ impl EmbedSqlSession {
           if stmt_kind == StmtKind::Copy {
             self.col_name_li = vec![String::from("COPY")];
             self.col_ty_li = vec![SqlType::Text];
+            self.col_tymod_li = vec![-1];
             self.col_fmt_li = vec![FormatCode::Text];
             self.out_row_li = row_li
               .drain(..)
@@ -293,9 +299,11 @@ impl EmbedSqlSession {
             }
             self.out_flat_col_cnt = out_col_cnt;
             self.col_ty_li = col_ty_li;
+            self.col_tymod_li = col_tymod_li;
             self.col_fmt_li = col_fmt_li;
           } else {
             self.out_row_li.clear();
+            self.col_tymod_li.clear();
             self.col_fmt_li.clear();
           }
           self.out_tag = match stmt_kind {

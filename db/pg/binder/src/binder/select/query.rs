@@ -259,6 +259,7 @@ impl<C: CatalogView> Binder<'_, C> {
       col_li.push(OutCol {
         name_id: left.name_id,
         sql_type,
+        typmod: -1,
         nullable: left.nullable || right.nullable,
       });
     }

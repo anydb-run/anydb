@@ -11,7 +11,14 @@ fn cast(node_li: &[ExprNode], root: ExprId) -> Result<OwnedDatum, Error> {
 
 fn cast_text(raw: &'static str, to: SqlType) -> Result<OwnedDatum, Error> {
   cast(
-    &[ExprNode::Text(raw), ExprNode::Cast { arg: ExprId(0), to }],
+    &[
+      ExprNode::Text(raw),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+    ],
     ExprId(1),
   )
 }
@@ -23,7 +30,11 @@ fn cast_chain(raw: &'static str, step_li: &[SqlType]) -> Result<OwnedDatum, Erro
   let mut prev = ExprId(0);
   for (index, to) in step_li.iter().enumerate() {
     let next = ExprId(u32::try_from(index + 1).expect("node index"));
-    node_li.push(ExprNode::Cast { arg: prev, to: *to });
+    node_li.push(ExprNode::Cast {
+      arg: prev,
+      to: *to,
+      type_mod: -1,
+    });
     prev = next;
   }
   cast(&node_li, prev)
@@ -79,6 +90,7 @@ fn engine_alias_maps_to_postgres_storage_class() {
         ExprNode::Cast {
           arg: ExprId(0),
           to: SqlType::Set64,
+          type_mod: -1,
         },
       ],
       ExprId(1),
@@ -100,6 +112,7 @@ fn engine_alias_maps_to_postgres_storage_class() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Year,
+        type_mod: -1,
       },
     ],
     ExprId(1),
@@ -179,6 +192,7 @@ fn unsigned_128_above_i128_max_widens_to_double() {
       ExprNode::Cast {
         arg: ExprId(0),
         to: SqlType::Float8,
+        type_mod: -1,
       },
     ],
     ExprId(1),

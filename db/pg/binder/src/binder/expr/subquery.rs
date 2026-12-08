@@ -100,7 +100,12 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     let lower = lower.ok_or(Error::Unsupported("empty subscript"))?;
     let key = self.bind_expr(arena, lower)?;
-    if matches!(base_ty, SqlType::Jsonb | SqlType::Json) {
+    // Only `jsonb` supports subscripting; `json` keeps its textual form and
+    // raises PostgreSQL's "cannot subscript type json" error.
+    if base_ty == SqlType::Json {
+      return Err(Error::Unsupported("cannot subscript type json"));
+    }
+    if base_ty == SqlType::Jsonb {
       let key = self.cast_expr(key, SqlType::Text, CastContext::Assignment)?;
       let start = self.plan.expr_arg_li.len();
       self.plan.expr_arg_li.push(base);

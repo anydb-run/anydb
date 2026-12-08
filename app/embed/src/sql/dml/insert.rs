@@ -58,6 +58,7 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
   };
 
   let mut txn = bridge.txn.lock().await;
+  let cur_xid = txn_xid(&txn);
   let has_trigger = needs_pl_host(bridge.engine, &table);
   let has_check = table
     .constraint_li
@@ -373,6 +374,10 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
               new_row: &existing_parent,
+              sys_col_li: &insert.sys_col_li,
+              table_oid: table.pg_oid,
+              xmin: cur_xid,
+              xmax: 0,
               default_to_old: false,
             })?);
           }
@@ -574,6 +579,10 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
               returning_old_new: insert.returning_old_new.as_ref(),
               old_row: Some(&existing_parent),
               new_row: &updated_parent,
+              sys_col_li: &insert.sys_col_li,
+              table_oid: table.pg_oid,
+              xmin: cur_xid,
+              xmax: cur_xid,
               default_to_old: false,
             })?);
           }
@@ -697,6 +706,10 @@ pub(super) async fn run_insert(req: InsertReq<'_>) -> PgResult<DmlOut> {
         returning_old_new: insert.returning_old_new.as_ref(),
         old_row: Some(&empty_row_val_li),
         new_row: &row,
+        sys_col_li: &insert.sys_col_li,
+        table_oid: table.pg_oid,
+        xmin: cur_xid,
+        xmax: 0,
         default_to_old: false,
       })?);
     }

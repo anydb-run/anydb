@@ -42,6 +42,13 @@ pub struct FieldDescription<'a> {
 }
 
 impl<'a> FieldDescription<'a> {
+  /// Sets the type modifier reported on the wire, such as `bit(8)`.
+  #[must_use]
+  pub const fn with_type_mod(mut self, type_mod: i32) -> Self {
+    self.type_mod = type_mod;
+    self
+  }
+
   /// Describes a scalar column in the given format.
   pub const fn new(name: &'a str, sql_type: SqlType, format: FormatCode) -> Self {
     Self {

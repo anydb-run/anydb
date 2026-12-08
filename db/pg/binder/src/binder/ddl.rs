@@ -256,6 +256,7 @@ impl<C: CatalogView> Binder<'_, C> {
       vec![OutCol {
         name_id,
         sql_type: SqlType::Text,
+        typmod: -1,
         nullable: false,
       }],
     ))

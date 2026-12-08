@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use anydb_base::{
   Datum, Error as AnydbBaseError, JsonbDoc, JsonbRef, jsonb_build_array, jsonb_build_object,
-  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
+  jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls, write_datum_json,
 };
 use smallvec::SmallVec;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueMutTrait, JsonValueTrait, Value};
@@ -29,6 +29,7 @@ pub(crate) fn call<'a>(
   if matches!(
     id,
     FuncId::JsonbBuildObject
+      | FuncId::JsonBuildObject
       | FuncId::JsonbBuildArray
       | FuncId::JsonbSet
       | FuncId::JsonbInsert
@@ -454,7 +455,38 @@ fn call_construct<'a>(id: FuncId, arg_li: &[Datum<'a>], ctx: &'a EvalCtx<'a>) ->
         jsonb_build_object(&pair_li).map_err(|_| Error::Json("cannot build jsonb object"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))
     }
-    FuncId::ToJsonb | FuncId::ToJson => {
+    FuncId::JsonBuildObject => {
+      if arg_li.len() % 2 != 0 {
+        return Err(Error::InvalidArgument(
+          "json_build_object requires key/value pairs",
+        ));
+      }
+      // `json` keeps insertion order and duplicate keys, so the text form is
+      // rendered directly instead of going through the sorted jsonb document.
+      let mut out = String::from("{");
+      for (index, pair) in arg_li.as_chunks::<2>().0.iter().enumerate() {
+        if pair[0].is_null() {
+          return Err(Error::InvalidArgument("json build key must not be null"));
+        }
+        if index != 0 {
+          out.push(',');
+        }
+        let key = as_text(pair[0])?;
+        write_datum_json(Datum::Text(key), &mut out)
+          .map_err(|_| Error::Json("cannot render json key"))?;
+        out.push(':');
+        write_datum_json(pair[1], &mut out).map_err(|_| Error::Json("cannot render json value"))?;
+      }
+      out.push('}');
+      Ok(Datum::Text(ctx.alloc_text_owned(out)))
+    }
+    FuncId::ToJson => {
+      let value = arg(arg_li, 0, id)?;
+      let mut out = String::new();
+      write_datum_json(value, &mut out).map_err(|_| Error::Json("cannot render json"))?;
+      Ok(Datum::Text(ctx.alloc_text_owned(out)))
+    }
+    FuncId::ToJsonb => {
       let value = arg(arg_li, 0, id)?;
       let doc = jsonb_from_datum(value).map_err(|_| Error::Json("cannot convert to jsonb"))?;
       Ok(Datum::Jsonb(ctx.alloc_raw_owned(doc.into_bytes().into())))

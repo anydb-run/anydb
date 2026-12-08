@@ -123,10 +123,21 @@ fn compiler_join_rebases_right_keys() -> TestResult {
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         // Each scan also exposes `tableoid`, `xmin` and `ctid`.
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![vec![
             int(7),
             OwnedDatum::Oid(0),
+            int(0),
+            int(0),
+            int(0),
             int(0),
             OwnedDatum::Text("(0,0)".into()),
           ]],
@@ -248,23 +259,40 @@ fn compiler_applies_having_over_aggregate_results() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![
             vec![
               int(1),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(1),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(2),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -292,11 +320,22 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![
             vec![
               int(3),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -304,11 +343,17 @@ fn compiler_applies_qualify_after_window_results() -> TestResult {
               int(1),
               OwnedDatum::Oid(0),
               int(0),
+              int(0),
+              int(0),
+              int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(2),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -336,11 +381,22 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![
             vec![
               int(2),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -348,11 +404,17 @@ fn compiler_splits_composite_join_predicate() -> TestResult {
               int(1),
               OwnedDatum::Oid(0),
               int(0),
+              int(0),
+              int(0),
+              int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(-1),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -416,11 +478,17 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
               int(5),
               OwnedDatum::Oid(0),
               int(0),
+              int(0),
+              int(0),
+              int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(9),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -431,11 +499,17 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
               int(3),
               OwnedDatum::Oid(0),
               int(0),
+              int(0),
+              int(0),
+              int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(5),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -444,7 +518,15 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
           return Ok(None);
         };
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           row_li,
         )))))
       },
@@ -496,17 +578,31 @@ fn compiler_reexecutes_correlated_lateral_per_row() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![
             vec![
               int(1),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(4),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -570,11 +666,22 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
     let leaf = Rc::new(RefCell::new(
       move |_: &anydb_plan::PlanRef<'_>, _: anydb_plan::PlanId| {
         Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-          vec![SqlType::Int8, SqlType::Oid, SqlType::Xid, SqlType::Tid],
+          vec![
+            SqlType::Int8,
+            SqlType::Oid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Xid,
+            SqlType::Tid,
+          ],
           vec![
             vec![
               int(10),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
@@ -582,11 +689,17 @@ fn compiler_lowers_lag_and_lead_with_offset_and_default() -> TestResult {
               int(20),
               OwnedDatum::Oid(0),
               int(0),
+              int(0),
+              int(0),
+              int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],
             vec![
               int(30),
               OwnedDatum::Oid(0),
+              int(0),
+              int(0),
+              int(0),
               int(0),
               OwnedDatum::Text("(0,0)".into()),
             ],

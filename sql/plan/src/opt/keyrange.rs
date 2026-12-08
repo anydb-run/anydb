@@ -503,7 +503,7 @@ fn literal_value(plan: &PlanRef<'_>, id: ExprId) -> Option<RangeValue> {
     ExprNode::Text(value) => Some(RangeValue::Raw(Vec::from(value.as_bytes()))),
     // A cast is only peeled when it does not reinterpret the literal; a
     // `CAST('5' AS int8)` must keep its integer key encoding or stay unpruned.
-    ExprNode::Cast { arg, to } => cast_value(literal_value(plan, *arg)?, *to),
+    ExprNode::Cast { arg, to, .. } => cast_value(literal_value(plan, *arg)?, *to),
     ExprNode::Unary {
       op: UnaryOp::Neg,
       arg,

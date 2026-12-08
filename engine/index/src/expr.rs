@@ -477,7 +477,7 @@ impl Writer {
         self.u32(left.0);
         self.u32(right.0);
       }
-      ExprNode::Cast { arg, to } => {
+      ExprNode::Cast { arg, to, .. } => {
         self.u8(tag::CAST);
         self.u32(arg.0);
         self.u32(to.type_id());
@@ -653,7 +653,11 @@ impl<'a> Reader<'a> {
       tag::CAST => {
         let arg = ExprId(self.u32()?);
         let to = SqlType::from_type_id(self.u32()?).ok_or(Error::BadExprRaw)?;
-        ExprNode::Cast { arg, to }
+        ExprNode::Cast {
+          arg,
+          to,
+          type_mod: -1,
+        }
       }
       tag::FUNC_CALL => {
         let raw = self.raw()?;

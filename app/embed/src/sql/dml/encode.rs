@@ -1,5 +1,7 @@
 //! Row encoding, column remapping and value coercion shared by every DML path.
 
+use core::iter::repeat_n;
+
 use super::*;
 
 /// Builds the full projection-order row from supplied columns, filling omitted
@@ -126,6 +128,9 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       other => Ok(other),
     };
   }
+  if matches!(col.pg_type, SqlType::Bit | SqlType::VarBit) {
+    return coerce_bit_datum(col, value);
+  }
   if col.pg_type.is_integer() {
     return coerce_integer_datum(col.pg_type, value);
   }
@@ -176,6 +181,79 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
     }
   }
   Ok(value)
+}
+
+/// Coerces one value to the `'0'`/`'1'` text form of a `bit`/`varbit` column.
+fn coerce_bit_datum(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
+  let width = match col.typmod {
+    width if width > 0 => Some(width as usize),
+    _ if col.pg_type == SqlType::Bit => Some(1),
+    _ => None,
+  };
+  if let OwnedDatum::Text(text) = &value {
+    let raw = text.as_str();
+    if raw.is_empty() || !raw.bytes().all(|byte| matches!(byte, b'0' | b'1')) {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "invalid bit string",
+      ));
+    }
+    return Ok(OwnedDatum::Text(bit_fit(raw, width).into()));
+  }
+  let Some(number) = bit_integer(&value) else {
+    return Ok(value);
+  };
+  let width = width.unwrap_or_else(|| {
+    if number < 0 {
+      64
+    } else {
+      (64 - (number as u64).leading_zeros()).max(1) as usize
+    }
+  });
+  Ok(OwnedDatum::Text(bit_pattern(number, width).into()))
+}
+
+/// Applies zero padding or right truncation to one bit string.
+fn bit_fit(raw: &str, width: Option<usize>) -> String {
+  let Some(width) = width else {
+    return String::from(raw);
+  };
+  if raw.len() >= width {
+    return String::from(&raw[..width]);
+  }
+  let mut out = String::with_capacity(width);
+  out.push_str(raw);
+  out.extend(repeat_n('0', width - raw.len()));
+  out
+}
+
+/// Extracts the integer value of one datum, if it is an integer.
+fn bit_integer(value: &OwnedDatum) -> Option<i64> {
+  let number = match value {
+    OwnedDatum::Int1(v) => i128::from(*v),
+    OwnedDatum::Int2(v) => i128::from(*v),
+    OwnedDatum::Int4(v) => i128::from(*v),
+    OwnedDatum::Int8(v) => i128::from(*v),
+    OwnedDatum::Int128(v) => *v,
+    OwnedDatum::Uint1(v) => i128::from(*v),
+    OwnedDatum::Uint2(v) => i128::from(*v),
+    OwnedDatum::Uint4(v) => i128::from(*v),
+    OwnedDatum::Uint8(v) => i128::from(*v),
+    OwnedDatum::Uint128(v) => i128::try_from(*v).ok()?,
+    _ => return None,
+  };
+  i64::try_from(number).ok()
+}
+
+/// Renders the low `width` bits of one integer, most significant first.
+fn bit_pattern(value: i64, width: usize) -> String {
+  let raw = value as u128;
+  let width = width.min(128);
+  let mut out = String::with_capacity(width);
+  for shift in (0..width).rev() {
+    out.push(if (raw >> shift) & 1 == 1 { '1' } else { '0' });
+  }
+  out
 }
 
 fn coerce_integer_datum(target: SqlType, value: OwnedDatum) -> PgResult<OwnedDatum> {

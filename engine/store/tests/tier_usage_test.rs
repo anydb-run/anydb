@@ -9,7 +9,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::MockCluster;
-use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, encode_row};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, encode_row_xmin};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -112,14 +112,17 @@ fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
 
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     let inserted = txn.usage_pending();
-    let raw_len = i64::try_from(encode_row(&row_a())?.len())?;
+    let xmin = u32::try_from(txn.start_ts() & u64::from(u32::MAX))
+      .unwrap_or(u32::MAX)
+      .max(1);
+    let raw_len = i64::try_from(encode_row_xmin(&row_a(), xmin)?.len())?;
     assert_eq!(inserted.logical_byte_delta, raw_len);
     assert_eq!(inserted.row_write_cnt, 1);
 
     txn.savepoint("s1")?;
     store.update(&mut txn, &Handle::Int(1), &row_b()).await?;
     let updated = txn.usage_pending();
-    let new_len = i64::try_from(encode_row(&row_b())?.len())?;
+    let new_len = i64::try_from(encode_row_xmin(&row_b(), xmin)?.len())?;
     assert_eq!(updated.logical_byte_delta, new_len);
     assert_eq!(updated.row_write_cnt, 2);
 

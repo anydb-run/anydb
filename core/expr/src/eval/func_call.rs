@@ -38,6 +38,7 @@ pub(crate) fn call<'a>(
       | FuncId::ArrayRemove
       | FuncId::ArrayAppend
       | FuncId::JsonbBuildObject
+      | FuncId::JsonBuildObject
       | FuncId::JsonbBuildArray
       | FuncId::JsonbSet
       | FuncId::JsonbInsert
@@ -64,6 +65,7 @@ pub(crate) fn call<'a>(
     FuncId::OctetLength => text::octet_length(arg(arg_li, 0, id)?),
     FuncId::BitLength => text::bit_length(arg(arg_li, 0, id)?),
     FuncId::GetBit => bit_get(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?),
+    FuncId::BitToInt8 => bit_to_int8(arg(arg_li, 0, id)?),
     FuncId::MakeInterval => make_interval(arg_li),
     FuncId::Substr | FuncId::Substring => text::substr(
       arg(arg_li, 0, id)?,
@@ -208,6 +210,7 @@ pub(crate) fn call<'a>(
     | FuncId::JsonbTypeof
     | FuncId::JsonbArrayLength
     | FuncId::JsonbBuildObject
+    | FuncId::JsonBuildObject
     | FuncId::JsonbBuildArray
     | FuncId::JsonbSet
     | FuncId::JsonbInsert
@@ -328,6 +331,29 @@ fn make_interval(arg_li: &[Datum<'_>]) -> Result<Datum<'static>> {
     day,
     micro: micro as i64,
   }))
+}
+
+/// Parses a `bit`/`varbit` string as an unsigned base-2 integer.
+fn bit_to_int8(value: Datum<'_>) -> Result<Datum<'static>> {
+  let Datum::Text(bit_str) = value else {
+    return Err(Error::InvalidArgument(
+      "bit conversion requires a bit value",
+    ));
+  };
+  let mut acc = 0_u64;
+  for byte in bit_str.bytes() {
+    if !matches!(byte, b'0' | b'1') {
+      return Err(Error::InvalidArgument(
+        "bit conversion requires a bit value",
+      ));
+    }
+    acc = acc
+      .checked_mul(2)
+      .and_then(|value| value.checked_add(u64::from(byte == b'1')))
+      .ok_or(Error::NumericOutOfRange("bit to int8"))?;
+  }
+  let value = i64::try_from(acc).map_err(|_| Error::NumericOutOfRange("bit to int8"))?;
+  Ok(Datum::Int8(value))
 }
 
 /// Reads one bit of a `bit`/`varbit` value, indexing from the left.

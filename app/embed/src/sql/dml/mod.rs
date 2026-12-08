@@ -44,7 +44,7 @@ use anydb_pg_proto::{
 use anydb_plan::{
   BindContext, ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeActionPlan,
   MergeNode, MergeWhenPlan, PlanId, PlanIr, PlanNode, PlanRef, ReturningOldNew, RoleContext,
-  UpdateNode,
+  SystemColumn, UpdateNode,
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
@@ -176,6 +176,13 @@ pub(super) fn dml_eval_env<'a>(
     now_micro: Some(now_micro),
     effect: sys_host.and_then(|host| host.effect()),
   }
+}
+
+/// Narrows a transaction timestamp to the 32-bit `xid` reported by `RETURNING`.
+pub(super) fn txn_xid(txn: &SqlTxn) -> u32 {
+  u32::try_from(txn.start_ts() & u64::from(u32::MAX))
+    .unwrap_or(u32::MAX)
+    .max(1)
 }
 
 /// Configuration for building one synchronous PL/pgSQL host.

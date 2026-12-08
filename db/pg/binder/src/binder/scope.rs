@@ -83,6 +83,7 @@ impl<C: CatalogView> Binder<'_, C> {
           return Ok(ResolvedColumn {
             name: col.name,
             sql_type: col.sql_type,
+            typmod: col.typmod,
             nullable: col.nullable,
             slot: col.slot,
             depth: u16::try_from(depth).map_err(|_| Error::Internal("scope depth exceeds u16"))?,

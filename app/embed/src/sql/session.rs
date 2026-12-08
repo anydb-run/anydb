@@ -58,6 +58,7 @@ impl EmbedSqlSession {
       plan_key_buf: String::with_capacity(256),
       col_name_li: Vec::new(),
       col_ty_li: Vec::new(),
+      col_tymod_li: Vec::new(),
       col_fmt_li: Vec::new(),
       out_row_li: Vec::new(),
       out_flat_buf: Vec::new(),

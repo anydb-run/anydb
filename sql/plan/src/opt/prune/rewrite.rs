@@ -451,12 +451,20 @@ fn remap_node(
         push_expr_copy(plan, orig, ExprNode::Unary { op, arg: new_arg })
       }
     }
-    ExprNode::Cast { arg, to } => {
+    ExprNode::Cast { arg, to, .. } => {
       let new_arg = child(arg)?;
       if new_arg == arg {
         Some(orig)
       } else {
-        push_expr_copy(plan, orig, ExprNode::Cast { arg: new_arg, to })
+        push_expr_copy(
+          plan,
+          orig,
+          ExprNode::Cast {
+            arg: new_arg,
+            to,
+            type_mod: -1,
+          },
+        )
       }
     }
     ExprNode::Not(arg) => {

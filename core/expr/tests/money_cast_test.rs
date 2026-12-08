@@ -10,7 +10,11 @@ fn eval(node_li: &[ExprNode], root: ExprId) -> Result<OwnedDatum, Error> {
 }
 
 fn cast(arg: ExprId, to: SqlType) -> ExprNode {
-  ExprNode::Cast { arg, to }
+  ExprNode::Cast {
+    arg,
+    to,
+    type_mod: -1,
+  }
 }
 
 #[test]

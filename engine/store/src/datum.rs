@@ -236,6 +236,8 @@ fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::Clob
     | SqlType::Unknown
     | SqlType::Json
+    | SqlType::Bit
+    | SqlType::VarBit
     | SqlType::TsVector
     | SqlType::TsQuery => OwnedDatum::Text(LocalHipStr::from(
       from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?,
@@ -455,6 +457,23 @@ type EncodeSpan = (i64, usize, usize);
 /// Column identifiers are variable width inside the tuple codec, so a column
 /// above `255` selects the four-byte big-row layout automatically.
 pub fn encode_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
+  encode_row_meta(value_li, None)
+}
+
+/// Encodes one row with the writing transaction id in the extra metadata word.
+///
+/// `RowV2` stores this word beside the CRC32 trailer, so `xmin` reflects the
+/// transaction that wrote the row instead of the reader's snapshot timestamp.
+pub fn encode_row_xmin(value_li: &[(ColId, OwnedDatum)], xmin: u32) -> Result<Vec<u8>> {
+  encode_row_meta(value_li, Some(xmin))
+}
+
+/// Decodes the writing transaction id stored beside a row's CRC32 trailer.
+pub fn row_xmin(raw: &[u8]) -> Result<Option<u32>> {
+  Ok(RowV2::parse(raw)?.extra())
+}
+
+fn encode_row_meta(value_li: &[(ColId, OwnedDatum)], extra: Option<u32>) -> Result<Vec<u8>> {
   let mut payload_buf = Vec::with_capacity(value_li.len().saturating_mul(16));
   let mut span_li: SmallVec<[EncodeSpan; ENCODE_STACK_CAP]> =
     SmallVec::with_capacity(value_li.len());
@@ -486,7 +505,7 @@ pub fn encode_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
   type_li.sort_unstable_by_key(|(id, _)| *id);
   Ok(encode_row_with_checksum_stream(
     &col_li,
-    RowChecksumSpec::new(0, None),
+    RowChecksumSpec::new(0, extra),
     |id, raw, sink| {
       let index = type_li
         .binary_search_by_key(&id, |(column_id, _)| *column_id)

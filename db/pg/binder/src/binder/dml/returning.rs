@@ -2,6 +2,7 @@
 
 use anydb_parser::{AstArena, NodeList, Returning};
 use anydb_plan::{Error, Result, catalog::CatalogView, ir::ReturningOldNew};
+use hipstr::LocalHipStr;
 
 use super::{Binder, RelationBinding, ReturningOut, ReturningScope, Scope};
 
@@ -35,7 +36,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         }
       }
     }
-    let alias_len = u32::try_from(scope_in.target_len).unwrap_or(u32::MAX);
     // `RETURNING WITH (OLD AS ..., NEW AS ...)` keeps the pre-statement row in
     // the first slot block and the post-statement row in the second.
     // PostgreSQL 18 also exposes the implicit `old` and `new` aliases on every
@@ -47,6 +47,20 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       ));
     }
     let mut scope_col_li = scope_in.col_li.to_vec();
+    let sys_base = u32::try_from(scope_col_li.len()).unwrap_or(u32::MAX);
+    for (index, sys) in scope_in.sys_col_li.iter().enumerate() {
+      scope_col_li.push(super::BoundColumn {
+        name: LocalHipStr::from(String::from(sys.name())),
+        sql_type: sys.sql_type(),
+        typmod: -1,
+        nullable: false,
+        slot: sys_base.saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+        hidden: false,
+        system: true,
+      });
+    }
+    // The alias block spans every user and system column of one row side.
+    let alias_len = u32::try_from(scope_col_li.len()).unwrap_or(u32::MAX);
     let new_start = if with_old_new {
       // Unqualified names and `*` follow PostgreSQL's NEW side; the OLD block
       // stays reachable only through its alias.

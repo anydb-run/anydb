@@ -30,16 +30,17 @@ impl<C: CatalogView> Binder<'_, C> {
         },
       ),
       Literal::String { value, kind } => {
-        // Bit-string literals carry an integer bit pattern. Without a BIT
-        // datum type, map them to an exact unsigned integer so the bitwise
-        // operators stay well-typed instead of failing with a text shift.
+        // `B'...'` and `X'...'` literals are bit strings of an exact width, so
+        // they keep their `'0'`/`'1'` text form under the `bit` type instead of
+        // collapsing into an integer that loses the width.
         if matches!(kind, StrKind::Bit | StrKind::Hex)
-          && let Some(bits) = bit_literal_int(value.as_str(), *kind)
+          && let Some(bits) = bit_literal_text(value.as_str(), *kind)
         {
+          let slot = self.make_slot(Slot::Literal(BoundValue::Text(bits)))?;
           return self.make_expr(
-            ExprNode::Uint128(bits.into()),
+            ExprNode::Param(slot),
             ExprTy {
-              sql_type: SqlType::Uint128,
+              sql_type: SqlType::Bit,
               nullable: false,
             },
           );
@@ -310,47 +311,25 @@ pub(super) fn strip_pg_catalog(name: &str) -> Option<&str> {
     .then(|| &name[11..])
 }
 
-/// Parses one bit-string literal into its exact integer bit pattern.
-pub(super) fn bit_literal_int(value: &str, kind: StrKind) -> Option<u128> {
-  let radix = match kind {
-    StrKind::Bit => 2,
-    StrKind::Hex => 16,
-    _ => return None,
-  };
-  let mut out = 0_u128;
-  for ch in value.chars() {
-    let digit = ch.to_digit(radix)?;
-    out = out
-      .checked_mul(u128::from(radix))?
-      .checked_add(u128::from(digit))?;
-  }
-  Some(out)
-}
-
-/// Constant value for one implicit system column outside a scan scope.
-pub(super) fn system_column_const(name: &str) -> Option<(ExprNode, ExprTy)> {
-  match name {
-    "xmax" | "xmin" | "cmin" | "cmax" => Some((
-      ExprNode::Int8(0),
-      ExprTy {
-        sql_type: SqlType::Xid,
-        nullable: false,
-      },
-    )),
-    "tableoid" => Some((
-      ExprNode::Int8(0),
-      ExprTy {
-        sql_type: SqlType::Oid,
-        nullable: false,
-      },
-    )),
-    "ctid" => Some((
-      ExprNode::Text("(0,0)"),
-      ExprTy {
-        sql_type: SqlType::Tid,
-        nullable: false,
-      },
-    )),
+/// Parses one bit-string literal into its exact `'0'`/`'1'` text form.
+pub(super) fn bit_literal_text(value: &str, kind: StrKind) -> Option<String> {
+  match kind {
+    StrKind::Bit => {
+      if !value.bytes().all(|byte| matches!(byte, b'0' | b'1')) {
+        return None;
+      }
+      Some(String::from(value))
+    }
+    StrKind::Hex => {
+      let mut out = String::with_capacity(value.len().saturating_mul(4));
+      for ch in value.chars() {
+        let digit = ch.to_digit(16)?;
+        for shift in (0..4).rev() {
+          out.push(if (digit >> shift) & 1 == 1 { '1' } else { '0' });
+        }
+      }
+      Some(out)
+    }
     _ => None,
   }
 }
