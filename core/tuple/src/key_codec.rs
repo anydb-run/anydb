@@ -206,35 +206,31 @@ fn scope_end(scope_id: u64) -> SmallVec<[u8; 1 + ID_LEN]> {
 
 /// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.
 pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
-  let mut begin = KeyBuf::with_capacity(PREFIX_LEN + 1 + ID_LEN);
+  // Build both bounds directly in their final heap buffer: routing through a
+  // stack `SmallVec` and then copying it into a `Vec` would allocate twice.
+  let mut begin = Vec::with_capacity(PREFIX_LEN + 1 + ID_LEN);
   push_record_prefix(&mut begin, table_id);
   begin.extend_from_slice(&encode_scope_datum(scope_id));
 
-  let mut end = KeyBuf::with_capacity(PREFIX_LEN + 1 + ID_LEN);
+  let mut end = Vec::with_capacity(PREFIX_LEN + 1 + ID_LEN);
   push_record_prefix(&mut end, table_id);
   end.extend_from_slice(&scope_end(scope_id));
 
-  KeyRange::with_bound(
-    KeyBound::Included(begin.into_vec()),
-    KeyBound::Excluded(end.into_vec()),
-  )
+  KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
 }
 
 /// Index range for one Mode A scope: every
 /// `t{table}_i{index}[0x04, scope]` key.
 pub fn scope_index_range(table_id: i64, index_id: i64, scope_id: u64) -> KeyRange {
-  let mut begin = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
+  let mut begin = Vec::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
   push_index_prefix(&mut begin, table_id, index_id);
   begin.extend_from_slice(&encode_scope_datum(scope_id));
 
-  let mut end = KeyBuf::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
+  let mut end = Vec::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
   push_index_prefix(&mut end, table_id, index_id);
   end.extend_from_slice(&scope_end(scope_id));
 
-  KeyRange::with_bound(
-    KeyBound::Included(begin.into_vec()),
-    KeyBound::Excluded(end.into_vec()),
-  )
+  KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
 }
 
 /// Writes the memcomparable (ascending) encoding of `raw`.
@@ -301,9 +297,10 @@ pub fn decode_memcmp(raw: &[u8]) -> Result<(Vec<u8>, usize)> {
     return Ok((Vec::new(), span.total));
   }
   let (group_li, _) = raw[..span.total].as_chunks::<ENC_GROUP_LEN>();
-  let Some((last, head)) = group_li.split_last() else {
-    return Ok((Vec::new(), span.total));
-  };
+  // `span.exact > 0` implies at least one full frame, so the split point is
+  // always inside `group_li` and needs no empty fallback.
+  let last_index = span.total / ENC_GROUP_LEN - 1;
+  let (last, head) = (&group_li[last_index], &group_li[..last_index]);
   // The final group may be zero padded; copy only its decoded bytes so the
   // exact-capacity buffer never reallocates or truncates.
   let tail_len = span.exact - head.len() * ENC_GROUP_SIZE;

@@ -138,6 +138,37 @@ fn numeric_zero_and_mask_prefix() {
 }
 
 #[test]
+fn instr_counts_overlapping_occurrences() {
+  // Oracle counts overlapping matches in both search directions.
+  assert_eq!(
+    eval_args(
+      FuncId::Instr,
+      &[
+        ExprNode::Text("aaaa"),
+        ExprNode::Text("aa"),
+        ExprNode::Int4(1),
+        ExprNode::Int4(2),
+      ],
+    )
+    .unwrap(),
+    OwnedDatum::Int4(2)
+  );
+  assert_eq!(
+    eval_args(
+      FuncId::Instr,
+      &[
+        ExprNode::Text("aaaa"),
+        ExprNode::Text("aa"),
+        ExprNode::Int4(-1),
+        ExprNode::Int4(2),
+      ],
+    )
+    .unwrap(),
+    OwnedDatum::Int4(2)
+  );
+}
+
+#[test]
 fn instr_negative_position_and_substr_bounds() {
   assert_eq!(
     eval_args(
@@ -368,6 +399,21 @@ fn regexp_replace_occurrence_and_backslash_dollar() {
     ),
     "a\\$1c"
   );
+}
+
+#[test]
+fn near_max_operands_and_distance_stay_bounded() {
+  // Eight operands at the maximum distance expand to a pair matrix, not to a
+  // `distance^(terms-1)` chain, so the call returns well inside the timeout.
+  let score = eval_args(
+    FuncId::Contains,
+    &[
+      ExprNode::Text("alpha beta gamma delta epsilon zeta eta theta"),
+      ExprNode::Text("NEAR((alpha, beta, gamma, delta, epsilon, zeta, eta, theta), 1000)"),
+    ],
+  )
+  .unwrap();
+  assert!(matches!(score, OwnedDatum::Int4(value) if (0..=100).contains(&value)));
 }
 
 #[test]

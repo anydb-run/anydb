@@ -397,7 +397,7 @@ pub(crate) fn cast_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'st
       Datum::Uint2(v) => u128::from(v),
       Datum::Uint4(v) => u128::from(v),
       Datum::Uint8(v) => u128::from(v),
-      Datum::Uint128(v) => v,
+      Datum::Uint128(v) => v.get(),
       Datum::Oid(v) => u128::from(v),
       other => {
         let signed = integer_value(other).ok_or_else(out_of_range)?;
@@ -414,7 +414,7 @@ pub(crate) fn cast_to_integer(value: Datum<'_>, to: SqlType) -> Result<Datum<'st
     Datum::Uint2(v) => v as i128,
     Datum::Uint4(v) => v as i128,
     Datum::Uint8(v) => i128::from(v),
-    Datum::Uint128(v) => i128::try_from(v).map_err(|_| out_of_range())?,
+    Datum::Uint128(v) => i128::try_from(v.get()).map_err(|_| out_of_range())?,
     Datum::Oid(v) => i128::from(v),
     other => signed_value(other).ok_or_else(out_of_range)?,
   };
@@ -572,12 +572,12 @@ pub(crate) fn cast_to_bool(value: Datum<'_>) -> Result<Datum<'static>> {
     Datum::Int2(v) => v != 0,
     Datum::Int4(v) => v != 0,
     Datum::Int8(v) => v != 0,
-    Datum::Int128(v) => v != 0,
+    Datum::Int128(v) => v.get() != 0,
     Datum::Uint1(v) => v != 0,
     Datum::Uint2(v) => v != 0,
     Datum::Uint4(v) => v != 0,
     Datum::Uint8(v) => v != 0,
-    Datum::Uint128(v) => v != 0,
+    Datum::Uint128(v) => v.get() != 0,
     Datum::Numeric(value) => !value.is_zero(),
     Datum::Text(raw) => parse_bool_text(raw).ok_or_else(|| Error::InvalidText {
       ty: "boolean",

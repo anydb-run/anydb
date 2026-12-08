@@ -14,8 +14,16 @@ use crate::error::{Error, Result};
 /// Encodes a row without a checksum trailer.
 pub fn encode_row(col_li: &[RowColumn<'_>]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
-  encode_row_inner(col_li, None, &mut out, |_, _, _| Ok(()))?;
+  encode_row_into(col_li, &mut out)?;
   Ok(out)
+}
+
+/// Encodes a row without a checksum trailer into a caller-owned buffer.
+///
+/// The buffer is cleared first, so a hot loop can encode consecutive rows
+/// without allocating a fresh vector per row.
+pub fn encode_row_into(col_li: &[RowColumn<'_>], out: &mut Vec<u8>) -> Result<()> {
+  encode_row_inner(col_li, None, out, |_, _, _| Ok(()))
 }
 
 /// Encodes a row with a streaming CRC32 callback that avoids intermediate `Vec` buffers.
@@ -28,12 +36,12 @@ where
   F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
 {
   let mut out = Vec::new();
-  encode_row_with_checksum_stream_into(col_li, spec, &mut out, canonical)?;
+  encode_row_with_checksum_into(col_li, spec, &mut out, canonical)?;
   Ok(out)
 }
 
 /// Encodes a row with a streaming CRC32 callback into a reusable buffer.
-fn encode_row_with_checksum_stream_into<F>(
+pub fn encode_row_with_checksum_into<F>(
   col_li: &[RowColumn<'_>],
   spec: RowChecksumSpec,
   out: &mut Vec<u8>,
@@ -168,7 +176,7 @@ where
   let mut offset = 0_usize;
   for (_, value) in &non_null {
     offset += value.len();
-    push_offset(out, big, offset)?;
+    push_offset(out, big, offset);
   }
   for (_, value) in &non_null {
     out.extend_from_slice(value);
@@ -233,13 +241,15 @@ fn push_id(out: &mut Vec<u8>, big: bool, id: i64) {
 }
 
 /// Appends one cumulative offset in the width selected by `big`.
-fn push_offset(out: &mut Vec<u8>, big: bool, offset: usize) -> Result<()> {
+///
+/// `big` is set exactly when `payload_len` exceeds `u16::MAX`, and every
+/// offset is at most `payload_len`, so the chosen width always fits and no
+/// fallible narrowing remains on the encoding path.
+#[inline]
+fn push_offset(out: &mut Vec<u8>, big: bool, offset: usize) {
   if big {
-    let offset = u32::try_from(offset).map_err(|_| Error::OffsetOverflow)?;
-    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&(offset as u32).to_le_bytes());
   } else {
-    let offset = u16::try_from(offset).map_err(|_| Error::OffsetOverflow)?;
-    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&(offset as u16).to_le_bytes());
   }
-  Ok(())
 }

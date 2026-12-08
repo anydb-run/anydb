@@ -97,6 +97,23 @@ fn combined_flag_replace_globally_and_reject_unknown_flag() -> Result<()> {
 }
 
 #[test]
+fn reclaim_halves_the_store_and_keeps_matching() -> Result<()> {
+  let cache = RefCell::new(RegexStore::default());
+  for index in 0..EVICT_PATTERN_CNT {
+    let pattern = format!("q{index}");
+    assert!(regexp_like(&pattern, &pattern, "", &cache)?, "{pattern}");
+  }
+  let before = cache.borrow().slot_cnt();
+  assert!(before > 0);
+  cache.borrow_mut().reclaim();
+  assert!(cache.borrow().slot_cnt() <= before / 2 + 1);
+  // Recompiling after reclaim still produces the same answer.
+  let pattern = "q7";
+  assert!(regexp_like(pattern, pattern, "", &cache)?);
+  Ok(())
+}
+
+#[test]
 fn distinct_pattern_beyond_capacity_evicts_and_recompiles() -> Result<()> {
   let cache = RefCell::new(RegexStore::default());
   for index in 0..EVICT_PATTERN_CNT {

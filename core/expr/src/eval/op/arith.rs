@@ -69,14 +69,16 @@ pub(crate) fn negate<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum
     Datum::Int2(v) => Datum::Int2(neg_or_saturate(v.checked_neg(), saturate, i16::MAX)?),
     Datum::Int4(v) => Datum::Int4(neg_or_saturate(v.checked_neg(), saturate, i32::MAX)?),
     Datum::Int8(v) => Datum::Int8(neg_or_saturate(v.checked_neg(), saturate, i64::MAX)?),
-    Datum::Int128(v) => Datum::Int128(neg_or_saturate(v.checked_neg(), saturate, i128::MAX)?),
+    Datum::Int128(v) => {
+      Datum::Int128(neg_or_saturate(v.get().checked_neg(), saturate, i128::MAX)?.into())
+    }
     // The negated value cannot fit an unsigned type; saturation clamps it to
     // zero, the minimum of every unsigned width.
     Datum::Uint1(v) => Datum::Uint1(unsigned_neg(v, saturate)?),
     Datum::Uint2(v) => Datum::Uint2(unsigned_neg(v, saturate)?),
     Datum::Uint4(v) => Datum::Uint4(unsigned_neg(v, saturate)?),
     Datum::Uint8(v) => Datum::Uint8(unsigned_neg(v, saturate)?),
-    Datum::Uint128(v) => Datum::Uint128(unsigned_neg(v, saturate)?),
+    Datum::Uint128(v) => Datum::Uint128(unsigned_neg(v.get(), saturate)?.into()),
     Datum::Float4(v) => Datum::Float4(-v),
     Datum::Float8(v) => Datum::Float8(-v),
     Datum::Numeric(v) => Datum::Numeric(ctx.alloc_numeric(v.neg_val())),
@@ -133,7 +135,9 @@ pub(crate) fn absolute<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Dat
     Datum::Int2(v) => Datum::Int2(neg_or_saturate(v.checked_abs(), saturate, i16::MAX)?),
     Datum::Int4(v) => Datum::Int4(neg_or_saturate(v.checked_abs(), saturate, i32::MAX)?),
     Datum::Int8(v) => Datum::Int8(neg_or_saturate(v.checked_abs(), saturate, i64::MAX)?),
-    Datum::Int128(v) => Datum::Int128(neg_or_saturate(v.checked_abs(), saturate, i128::MAX)?),
+    Datum::Int128(v) => {
+      Datum::Int128(neg_or_saturate(v.get().checked_abs(), saturate, i128::MAX)?.into())
+    }
     Datum::Uint1(v) => Datum::Uint1(v),
     Datum::Uint2(v) => Datum::Uint2(v),
     Datum::Uint4(v) => Datum::Uint4(v),
@@ -159,12 +163,12 @@ pub(crate) fn bit_not<'a>(value: Datum<'a>) -> Result<Datum<'a>> {
     Datum::Int2(v) => Datum::Int2(!v),
     Datum::Int4(v) => Datum::Int4(!v),
     Datum::Int8(v) => Datum::Int8(!v),
-    Datum::Int128(v) => Datum::Int128(!v),
+    Datum::Int128(v) => Datum::Int128((!v.get()).into()),
     Datum::Uint1(v) => Datum::Uint1(!v),
     Datum::Uint2(v) => Datum::Uint2(!v),
     Datum::Uint4(v) => Datum::Uint4(!v),
     Datum::Uint8(v) => Datum::Uint8(!v),
-    Datum::Uint128(v) => Datum::Uint128(!v),
+    Datum::Uint128(v) => Datum::Uint128((!v.get()).into()),
     other => {
       return Err(Error::TypeMismatch {
         expected: "integer",
@@ -273,12 +277,12 @@ pub(crate) fn is_zero(value: Datum<'_>) -> bool {
     Datum::Int2(value) => value == 0,
     Datum::Int4(value) => value == 0,
     Datum::Int8(value) => value == 0,
-    Datum::Int128(value) => value == 0,
+    Datum::Int128(value) => value.get() == 0,
     Datum::Uint1(value) => value == 0,
     Datum::Uint2(value) => value == 0,
     Datum::Uint4(value) => value == 0,
     Datum::Uint8(value) => value == 0,
-    Datum::Uint128(value) => value == 0,
+    Datum::Uint128(value) => value.get() == 0,
     Datum::Float4(value) => value == 0.0,
     Datum::Float8(value) => value == 0.0,
     Datum::Numeric(value) => value.is_zero(),
@@ -573,48 +577,46 @@ pub(crate) fn int_shift<'a>(op: BinaryOp, left: Datum<'a>, right: Datum<'a>) -> 
     u32::try_from(count).unwrap_or(u32::MAX)
   };
   macro_rules! shift_signed {
-    ($value:expr, $variant:ident, $unsigned:ty, $width:expr) => {{
+    ($value:expr, $signed:ty, $unsigned:ty, $width:expr) => {{
       let value = $value;
       let width = $width as u32;
       if op == BinaryOp::Shl {
-        Datum::$variant(if shift >= width {
+        if shift >= width {
           0
         } else {
-          ((value as $unsigned) << shift) as _
-        })
+          ((value as $unsigned) << shift) as $signed
+        }
+      } else if shift >= width {
+        if value < 0 { -1 } else { 0 }
       } else {
-        Datum::$variant(if shift >= width {
-          if value < 0 { -1 } else { 0 }
-        } else {
-          value >> shift
-        })
+        value >> shift
       }
     }};
   }
   macro_rules! shift_unsigned {
-    ($value:expr, $variant:ident, $width:expr) => {{
+    ($value:expr, $width:expr) => {{
       let value = $value;
       let width = $width as u32;
-      Datum::$variant(if shift >= width {
+      if shift >= width {
         0
       } else if op == BinaryOp::Shl {
         value << shift
       } else {
         value >> shift
-      })
+      }
     }};
   }
   let datum = match left {
-    Datum::Int1(value) => shift_signed!(value, Int1, u8, 8),
-    Datum::Int2(value) => shift_signed!(value, Int2, u16, 16),
-    Datum::Int4(value) => shift_signed!(value, Int4, u32, 32),
-    Datum::Int8(value) => shift_signed!(value, Int8, u64, 64),
-    Datum::Int128(value) => shift_signed!(value, Int128, u128, 128),
-    Datum::Uint1(value) => shift_unsigned!(value, Uint1, 8),
-    Datum::Uint2(value) => shift_unsigned!(value, Uint2, 16),
-    Datum::Uint4(value) => shift_unsigned!(value, Uint4, 32),
-    Datum::Uint8(value) => shift_unsigned!(value, Uint8, 64),
-    Datum::Uint128(value) => shift_unsigned!(value, Uint128, 128),
+    Datum::Int1(value) => Datum::Int1(shift_signed!(value, i8, u8, 8)),
+    Datum::Int2(value) => Datum::Int2(shift_signed!(value, i16, u16, 16)),
+    Datum::Int4(value) => Datum::Int4(shift_signed!(value, i32, u32, 32)),
+    Datum::Int8(value) => Datum::Int8(shift_signed!(value, i64, u64, 64)),
+    Datum::Int128(value) => Datum::Int128(shift_signed!(value.get(), i128, u128, 128).into()),
+    Datum::Uint1(value) => Datum::Uint1(shift_unsigned!(value, 8)),
+    Datum::Uint2(value) => Datum::Uint2(shift_unsigned!(value, 16)),
+    Datum::Uint4(value) => Datum::Uint4(shift_unsigned!(value, 32)),
+    Datum::Uint8(value) => Datum::Uint8(shift_unsigned!(value, 64)),
+    Datum::Uint128(value) => Datum::Uint128(shift_unsigned!(value.get(), 128).into()),
     other => {
       return Err(Error::TypeMismatch {
         expected: "integer",

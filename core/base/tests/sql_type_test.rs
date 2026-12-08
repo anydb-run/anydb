@@ -66,7 +66,7 @@ fn dialect_type_name_and_category() {
 fn width_and_category() {
   let mut chunk = BatchChunk::new(&[SqlType::Int4, SqlType::Int128, SqlType::Timestamp]).unwrap();
   chunk
-    .push_row(&[Datum::Int4(1), Datum::Int128(2), Datum::Null])
+    .push_row(&[Datum::Int4(1), Datum::Int128(2_i128.into()), Datum::Null])
     .unwrap();
   assert_eq!(chunk.column(0).unwrap().as_slice().len(), 4);
   assert_eq!(chunk.column(1).unwrap().as_slice().len(), 16);

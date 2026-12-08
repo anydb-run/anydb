@@ -78,7 +78,9 @@ fn instr_find(source: &str, needle: &str, pos: i64, occurrence: i64) -> Option<u
       if seen == occurrence {
         return Some(source[..hit].chars().count() + 1);
       }
-      from = hit + part.len();
+      // Oracle counts overlapping occurrences, so the next search starts one
+      // byte after the previous hit instead of after the whole needle.
+      from = hit + 1;
     }
     Some(0)
   } else {
@@ -97,7 +99,9 @@ fn instr_find(source: &str, needle: &str, pos: i64, occurrence: i64) -> Option<u
       if seen == occurrence {
         return Some(source[..hit].chars().count() + 1);
       }
-      end = hit;
+      // The next window must still admit a hit that overlaps the previous one,
+      // so it ends one byte before the match width rather than at its start.
+      end = hit + part.len() - 1;
     }
     Some(0)
   }

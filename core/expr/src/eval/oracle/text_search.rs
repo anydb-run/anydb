@@ -50,7 +50,11 @@ pub(super) fn call<'a>(id: FuncId, arg_li: &[Datum<'a>]) -> Result<Datum<'a>> {
 }
 
 /// Builds a `NEAR` operand, accepting any exact gap up to the bound.
-fn near_pair(left: TsQuery, right: TsQuery, distance: u16) -> TsQuery {
+///
+/// Both operands are borrowed so the caller does not clone them once for the
+/// call and again once per gap. The returned tree still owns one copy per gap,
+/// which is the minimum `TsQuery` can express without a distance-range variant.
+fn near_pair(left: &TsQuery, right: &TsQuery, distance: u16) -> TsQuery {
   let limit = distance.max(1);
   let mut item_li = Vec::with_capacity(usize::from(limit));
   for gap in 1..=limit {
@@ -76,16 +80,13 @@ fn near_query(item_li: &[TsQuery], distance: u16, ordered: bool) -> TsQuery {
   let mut pair_li = Vec::with_capacity(item_li.len().saturating_mul(item_li.len()));
   for (left_index, left) in item_li.iter().enumerate() {
     for right in &item_li[left_index + 1..] {
-      let forward = near_pair(left.clone(), right.clone(), distance);
+      let forward = near_pair(left, right, distance);
       // An unordered pair matches in either orientation, so the two
       // directions are alternatives rather than simultaneous requirements.
       pair_li.push(if ordered {
         forward
       } else {
-        TsQuery::Or(vec![
-          forward,
-          near_pair(right.clone(), left.clone(), distance),
-        ])
+        TsQuery::Or(vec![forward, near_pair(right, left, distance)])
       });
     }
   }

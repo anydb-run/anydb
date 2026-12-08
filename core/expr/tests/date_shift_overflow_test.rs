@@ -144,7 +144,7 @@ fn unsigned_shift_fold_truncation_matches_eval() {
     eval(&shift, ExprId(2), &[])
       .expect("uint128 shl")
       .as_datum(),
-    Datum::Uint128(1_u128 << 127)
+    Datum::Uint128((1_u128 << 127).into())
   );
 
   // A surrounding right shift must not fold the wrapped intermediate to `-1`.
@@ -161,7 +161,7 @@ fn unsigned_shift_fold_truncation_matches_eval() {
     eval(&round_trip, ExprId(4), &[])
       .expect("uint128 shl/shr")
       .as_datum(),
-    Datum::Uint128(1)
+    Datum::Uint128(1_u128.into())
   );
 }
 

@@ -1,8 +1,13 @@
 //! Bounded, lifetime-independent compiled regex cache.
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{
+  borrow::Cow,
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
 
 use fancy_regex::{Regex as FancyRegexRegex, RegexBuilder as FancyRegexBuilder};
+use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim};
 use ihash::HashMap;
 use regex::{Error as RegexError, Regex as RegexRegex};
 use smallvec::SmallVec;
@@ -53,6 +58,9 @@ pub struct RegexStore {
   /// Total compiled `(pattern, mask)` slots across every pattern.
   slot_cnt: usize,
   clock: u64,
+  /// Rotating start of the sampled eviction window, so later entries are not
+  /// pinned forever by an early insertion order.
+  evict_cursor: usize,
 }
 
 impl Default for RegexStore {
@@ -69,6 +77,32 @@ impl RegexStore {
       cap: cap.max(1),
       slot_cnt: 0,
       clock: 0,
+      evict_cursor: 0,
+    }
+  }
+
+  /// Number of compiled `(pattern, mask)` slots retained.
+  #[inline]
+  pub fn slot_cnt(&self) -> usize {
+    self.slot_cnt
+  }
+
+  /// Whether a reclaim pass could release at least one slot.
+  #[inline]
+  pub fn needs_reclaim(&self) -> bool {
+    self.slot_cnt > self.cap / 2
+  }
+
+  /// Trims the cache to half its capacity, releasing the hash table once it
+  /// becomes empty.
+  ///
+  /// The runtime idle reclaim tick calls this; a caller can also invoke it
+  /// directly after a large one-off query.
+  pub fn reclaim(&mut self) {
+    let target = self.cap / 2;
+    while self.slot_cnt > target && self.evict_one() {}
+    if self.entry_li.is_empty() {
+      self.entry_li.shrink_to_fit();
     }
   }
 
@@ -134,28 +168,49 @@ impl RegexStore {
 
   /// Evicts one of the least recently used sampled slots, reporting whether a
   /// slot was removed.
+  ///
+  /// The sample window rotates on every call and the victim is addressed by
+  /// entry position, so eviction never clones the pattern key.
   fn evict_one(&mut self) -> bool {
-    let mut victim: Option<(&str, usize, u64)> = None;
-    for (key, slot_li) in self.entry_li.iter().take(REGEX_EVICT_SAMPLE) {
-      for (index, slot) in slot_li.iter().enumerate() {
+    let entry_cnt = self.entry_li.len();
+    if entry_cnt == 0 {
+      return false;
+    }
+    let start = self.evict_cursor % entry_cnt;
+    self.evict_cursor = start.wrapping_add(REGEX_EVICT_SAMPLE);
+    let scan_cnt = REGEX_EVICT_SAMPLE.min(entry_cnt);
+    let mut victim: Option<(usize, usize, u64)> = None;
+    let mut entry_index = start;
+    for (_, slot_li) in self
+      .entry_li
+      .iter()
+      .skip(start)
+      .chain(self.entry_li.iter().take(start))
+      .take(scan_cnt)
+    {
+      for (slot_index, slot) in slot_li.iter().enumerate() {
         if victim
           .as_ref()
           .is_none_or(|(_, _, last)| slot.entry.last < *last)
         {
-          victim = Some((key, index, slot.entry.last));
+          victim = Some((entry_index, slot_index, slot.entry.last));
         }
       }
+      entry_index = if entry_index + 1 == entry_cnt {
+        0
+      } else {
+        entry_index + 1
+      };
     }
-    let Some((key, index, _)) = victim else {
+    let Some((entry_index, slot_index, _)) = victim else {
       return false;
     };
-    let key = key.to_owned();
-    let Some(slot_li) = self.entry_li.get_mut(&key) else {
+    let Some((_, slot_li)) = self.entry_li.iter_mut().nth(entry_index) else {
       return false;
     };
-    slot_li.remove(index);
+    slot_li.remove(slot_index);
     if slot_li.is_empty() {
-      self.entry_li.remove(&key);
+      self.entry_li.retain(|_, slots| !slots.is_empty());
     }
     self.slot_cnt -= 1;
     true
@@ -225,13 +280,48 @@ pub(crate) fn with_store<R>(
   if let Some(ext) = ext_regex {
     return with_regex_cache(ext, None, pattern, flag, f);
   }
+  ensure_thread_reclaim();
   THREAD_REGEX_CACHE
     .with(|cache| with_regex_cache(cache, Some(THREAD_REGEX_CACHE_CAP), pattern, flag, f))
 }
 
+/// Reclaim hook that trims the thread cache to half its capacity.
+struct RegexReclaim {
+  store: Rc<RefCell<RegexStore>>,
+}
+
+impl ReclaimHook for RegexReclaim {
+  fn on_reclaim(&self, _now_ns: u64) {
+    self.store.borrow_mut().reclaim();
+  }
+
+  fn has_reclaim(&self) -> bool {
+    self.store.borrow().needs_reclaim()
+  }
+}
+
+/// Registers the thread-local cache with the reactor's idle reclaim tick once.
+///
+/// Registration needs an entered `hio` context, so a call from outside the
+/// reactor retries on the next evaluation instead of disabling reclaim.
+fn ensure_thread_reclaim() {
+  THREAD_REGEX_TRIED.with(|tried| {
+    if tried.get() {
+      return;
+    }
+    let store = THREAD_REGEX_CACHE.with(Rc::clone);
+    if let Ok(id) = try_register_reclaim(Rc::new(RegexReclaim { store })) {
+      tried.set(true);
+      THREAD_REGEX_RECLAIM.with(|slot| slot.set(Some(id)));
+    }
+  });
+}
+
 thread_local! {
-  static THREAD_REGEX_CACHE: RefCell<RegexStore> =
-    RefCell::new(RegexStore::with_capacity(THREAD_REGEX_CACHE_CAP));
+  static THREAD_REGEX_CACHE: Rc<RefCell<RegexStore>> =
+    Rc::new(RefCell::new(RegexStore::with_capacity(THREAD_REGEX_CACHE_CAP)));
+  static THREAD_REGEX_RECLAIM: Cell<Option<ReclaimId>> = const { Cell::new(None) };
+  static THREAD_REGEX_TRIED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Prepends the canonical inline flags selected by `mask` to a pattern.

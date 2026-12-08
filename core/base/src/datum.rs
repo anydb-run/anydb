@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
   array::{SqlArray, SqlArrayRef},
-  numeric::SqlDecimal,
+  numeric::{CompactI128, CompactU128, SqlDecimal},
   sql_type::SqlType,
 };
 
@@ -217,10 +217,10 @@ pub enum Datum<'a> {
   Int8(i64),
   /// Unsigned 64-bit integer.
   Uint8(u64),
-  /// Signed 128-bit integer.
-  Int128(i128),
-  /// Unsigned 128-bit integer.
-  Uint128(u128),
+  /// Signed 128-bit integer, packed without 16-byte alignment padding.
+  Int128(CompactI128),
+  /// Unsigned 128-bit integer, packed without 16-byte alignment padding.
+  Uint128(CompactU128),
   /// `float4`.
   Float4(f32),
   /// `float8`.
@@ -370,10 +370,10 @@ pub enum OwnedDatum {
   Int8(i64),
   /// Unsigned 64-bit integer.
   Uint8(u64),
-  /// Signed 128-bit integer.
-  Int128(i128),
-  /// Unsigned 128-bit integer.
-  Uint128(u128),
+  /// Signed 128-bit integer, packed without 16-byte alignment padding.
+  Int128(CompactI128),
+  /// Unsigned 128-bit integer, packed without 16-byte alignment padding.
+  Uint128(CompactU128),
   /// `float4`.
   Float4(f32),
   /// `float8`.

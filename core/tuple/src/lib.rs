@@ -25,7 +25,8 @@ pub use key_codec::{
   encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range, scope_range,
 };
 pub use row_v2::{
-  ChecksumSink, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
+  ChecksumSink, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_into,
+  encode_row_with_checksum_into, encode_row_with_checksum_stream,
 };
 pub use time::{
   MyTime, NANO_PER_MICRO, decode_duration, decode_my_time, decode_v2_i64, decode_v2_u64,

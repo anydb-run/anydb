@@ -17,6 +17,7 @@ workspace = true
 fancy-regex = "0.21.0"
 fastrand = "2.5.0"
 fearless_simd = "1.3.0"
+hio = { workspace = true, features = ["sync"] }
 ihash = "0.2.5"
 ipnet = "2.12.3"
 itoa = "1.0.19"

@@ -1,11 +1,15 @@
 //! Stateless multi-node identity primitives shared by every lease table.
 
+use core::mem::size_of;
+
 use anydb_base::{LeaseOwnerId, NodeId};
 
 #[test]
 fn node_id_rejects_zero_and_keeps_nonzero() {
   assert!(NodeId::new(0).is_none());
   assert_eq!(NodeId::new(42).map(NodeId::get), Some(42));
+  // The `NonZeroU64` niche keeps an absent owner free of a discriminator.
+  assert_eq!(size_of::<Option<NodeId>>(), 8);
 }
 
 #[test]

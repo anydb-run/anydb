@@ -8,35 +8,43 @@
 //! process start, which distinguishes a restarted node from the lease rows a
 //! previous incarnation left behind.
 
-use core::fmt;
+use core::{fmt, num::NonZeroU64};
 use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::crypto::random_fill;
+
 /// Globally assigned non-zero 64-bit compute node identifier.
+///
+/// The `NonZeroU64` niche keeps `Option<NodeId>` exactly eight bytes, so a
+/// lease row never pays a separate discriminator for an absent owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct NodeId(u64);
+pub struct NodeId(NonZeroU64);
 
 impl NodeId {
   /// Wraps a non-zero node identifier, or returns `None` for zero.
   #[inline]
   pub const fn new(raw: u64) -> Option<Self> {
-    if raw == 0 { None } else { Some(Self(raw)) }
+    match NonZeroU64::new(raw) {
+      Some(id) => Some(Self(id)),
+      None => None,
+    }
   }
 
   /// Returns the raw node identifier.
   #[inline]
   pub const fn get(self) -> u64 {
-    self.0
+    self.0.get()
   }
 }
 
 impl fmt::Display for NodeId {
   #[inline]
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Display::fmt(&self.0, f)
+    fmt::Display::fmt(&self.0.get(), f)
   }
 }
 
@@ -65,12 +73,17 @@ impl LeaseOwnerId {
   }
 
   /// Generates a fresh owner nonce for this process start.
+  ///
+  /// One CSPRNG call fills the whole nonce. When the operating-system source is
+  /// unavailable a clock-and-process mix keeps two concurrently started
+  /// processes distinct instead of returning a fixed value.
   #[inline]
   pub fn generate() -> Self {
-    // Two independent 64-bit draws fill the full 128-bit nonce.
-    let hi = u128::from(startup_entropy_u64());
-    let lo = u128::from(startup_entropy_u64());
-    Self((hi << 64 | lo).to_le_bytes())
+    let mut raw = [0_u8; 16];
+    if !random_fill(&mut raw) {
+      raw = fallback_nonce();
+    }
+    Self(raw)
   }
 }
 
@@ -83,43 +96,10 @@ impl fmt::Display for LeaseOwnerId {
   }
 }
 
-/// Fills startup entropy from the operating system random source.
-///
-/// Two processes started in the same millisecond on the same machine must not
-/// derive the same node or lease identity, which a clock-and-PID mix alone
-/// cannot guarantee. The wall clock and PID remain only as a last-resort
-/// fallback when the OS source is unavailable.
-fn startup_entropy() -> [u8; 32] {
-  let mut seed = [0_u8; 32];
-  if fill_os_entropy(&mut seed) {
-    return seed;
-  }
+/// Clock-and-process fallback used only when the CSPRNG is unavailable.
+fn fallback_nonce() -> [u8; 16] {
   let nano = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0_u128, |elapsed| elapsed.as_nanos());
-  let pid = process::id();
-  seed[..16].copy_from_slice(&nano.to_le_bytes());
-  seed[16..20].copy_from_slice(&pid.to_le_bytes());
-  let mixed = ihash::hash64(&seed[..20]);
-  seed[20..28].copy_from_slice(&mixed.to_le_bytes());
-  seed[28..].copy_from_slice(&pid.rotate_left(16).to_le_bytes());
-  seed
-}
-
-fn fill_os_entropy(seed: &mut [u8; 32]) -> bool {
-  #[cfg(unix)]
-  {
-    use std::{fs::File, io::Read as _};
-    if let Ok(mut file) = File::open("/dev/urandom")
-      && file.read_exact(seed).is_ok()
-    {
-      return true;
-    }
-  }
-  false
-}
-
-#[inline]
-fn startup_entropy_u64() -> u64 {
-  ihash::hash64(&startup_entropy())
+  (nano ^ u128::from(process::id()).rotate_left(64)).to_le_bytes()
 }

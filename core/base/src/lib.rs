@@ -1,23 +1,32 @@
 //! Shared primitives for anydb: identifiers, key ranges, numeric values,
-//! zero-copy datum, columnar micro-batch and the error type crossing every
-//! layer.
+//! zero-copy datum, columnar micro-batch, bounded no-IO runtime helpers and the
+//! error type crossing every layer.
 //!
-//! This crate has no IO and depends only on `anydb_int` inside the workspace.
+//! The crate performs no file or socket IO. The only runtime dependency is the
+//! `hio` reactor, used for cooperative cancellation, single-flight wakeups and
+//! idle reclaim; the workspace dependency stays `anydb_int`.
 
 mod array;
+mod ascii;
+mod backoff;
 mod batch;
+mod cancel;
 mod checksum;
 mod clock;
 mod credential;
+mod crypto;
 mod datum;
 mod diag;
 mod engine;
 mod error;
+mod flight;
+mod glob;
 mod id;
 mod identity;
 mod json;
 mod key;
 mod lock;
+mod lru;
 mod mariadb;
 mod numeric;
 mod scope;
@@ -27,12 +36,17 @@ mod tier;
 mod timeout;
 mod usage;
 mod version;
+mod wire;
 
 pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
+pub use ascii::{parse_f64, parse_i64, parse_u64};
+pub use backoff::{CAS_BACKOFF_BASE_US, CAS_BACKOFF_CAP_US, cas_backoff_dur, cas_backoff_wait};
 pub use batch::{BatchChunk, ColumnChunk, SelVec};
+pub use cancel::{GuardedError, guarded, guarded_wait};
 pub use checksum::{Crc32, crc32};
 pub use clock::{now_ms, now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
+pub use crypto::{Sha1, hmac_sha1, random_fill, sha1};
 pub use datum::{
   Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, write_date, write_hex_bytea,
   write_time, write_time_tz,
@@ -40,6 +54,8 @@ pub use datum::{
 pub use diag::SqlDiag;
 pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};
 pub use error::{Error, Result};
+pub use flight::{FlightLead, SingleFlight};
+pub use glob::glob_match;
 pub use id::{
   ColId, DatabaseId, IndexId, Oid, PrivFlag, RoleId, RoleScope, SchemaId, ScopeId, StorageEpoch,
   TableId, TenantId,
@@ -51,12 +67,13 @@ pub use json::{
 };
 pub use key::{KeyBound, KeyRange, strinc};
 pub use lock::{LockStrength, LockWait};
+pub use lru::BoundedLru;
 pub use mariadb::{
   MAX_VECTOR_DIM, MAX_YEAR, MIN_YEAR, MariaDbInt, normalize_year, normalize_year_text,
   validate_vector_dim,
 };
 pub use numeric::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal};
-pub use scope::{KeyspaceId, RootScope};
+pub use scope::{KeyspaceId, KeyspaceUpperBound, RootScope};
 pub use sql_type::SqlType;
 pub use sqlstate::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_CARDINALITY_VIOLATION,
@@ -82,3 +99,4 @@ pub use timeout::{
 };
 pub use usage::{FLAG_INTERNAL, UsageSlice};
 pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};
+pub use wire::{WireReader, WireWriter};
