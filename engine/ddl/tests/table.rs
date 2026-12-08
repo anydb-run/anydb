@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 use anydb_base::{
   ColId, LeaseOwnerId, NodeId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind, strinc,
 };
-use anydb_catalog::{Catalog, ColumnMeta, FIRST_USER_OID, NodeLease, SchemaState, node_lease_key};
+use anydb_catalog::{
+  Catalog, ColumnMeta, FIRST_USER_OID, NodeLease, SchemaFence, SchemaState, SchemaValidator,
+  node_lease_key,
+};
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlKind, DdlQueue,
-  Error as DdlError, SchemaValidator, load_table, shard_of, table_range, validate_range,
+  Error as DdlError, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, MockCluster};
@@ -524,11 +527,26 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     let meta = table_meta(1, 31, 9216, None);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let fence = SchemaValidator::from_meta(&meta);
-    let reader = backend(&cluster)?;
-    fence
-      .check(&reader, TimeoutBudget::empty())
-      .await
+    let node_id = NodeId::new(1).ok_or("invalid node id")?;
+    let owner_id = LeaseOwnerId::new([7; 16]);
+    let validator = SchemaValidator::new(node_id, owner_id);
+    let lease = NodeLease {
+      node_id,
+      owner_id,
+      expire_ts_ms: u64::MAX,
+      applied_schema_ver: meta.table_version,
+      oldest_active_start_ts: 0,
+    };
+    assert!(validator.observe_lease(&lease, 0));
+    let fresh = SchemaFence {
+      tenant_id: meta.tenant_id,
+      db_id: meta.db_id,
+      schema_id: meta.schema_id,
+      table_id: meta.table_id,
+      version: meta.table_version,
+    };
+    validator
+      .check(&fresh, 0)
       .map_err(|err| format!("fresh fence rejected: {err}"))?;
     let mut altered = meta.clone();
     altered
@@ -537,9 +555,23 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     executor
       .alter_table(&altered, TimeoutBudget::empty())
       .await?;
-    let err = fence
-      .check(&reader, TimeoutBudget::empty())
-      .await
+    let loaded = load_table(
+      &backend(&cluster)?,
+      1,
+      DB_ID,
+      SCHEMA_ID,
+      31,
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("missing table")?;
+    assert_eq!(loaded.table_version, meta.table_version + 1);
+    let stale = SchemaFence {
+      version: loaded.table_version,
+      ..fresh
+    };
+    let err = validator
+      .check(&stale, 0)
       .expect_err("stale fence accepted");
     assert_eq!(err.sqlstate(), "40001");
     Ok(())

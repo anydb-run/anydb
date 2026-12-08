@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutKind};
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_store::{TableStore, encode_row};
+use anydb_store::{TableStore, encode_row, encode_row_xmin, row_xmin};
 use hio::maybe_yield;
 
 use super::{
@@ -16,6 +16,9 @@ use crate::{
   gc::range_pair,
   job::commit_mutation_li_at,
 };
+
+/// Reused descriptor version, store and projection of one backfill.
+type BackfillCache = (u64, TableStore, Vec<ColId>);
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Rewrites one column of every existing row in bounded batches.
@@ -41,6 +44,10 @@ impl<B: KvClient> DdlExecutor<B> {
     let store = TableStore::new(job.table.clone(), job.handle_col)?;
     let span = range_pair(&store.row_range());
     let mut scanned = 0_usize;
+    // Reuse one TableStore until the descriptor version changes. Rebuilding it
+    // per page recompiles every index specification for no benefit, while the
+    // version check still picks up a concurrently added column.
+    let mut cached: Option<BackfillCache> = None;
     for (task_begin, task_end) in self.backfill_task_li(&span) {
       let mut cursor = task_begin;
       let mut effective = batch;
@@ -90,26 +97,40 @@ impl<B: KvClient> DdlExecutor<B> {
             "the column disappeared during backfill",
           ));
         }
-        let latest_store = TableStore::new(latest.clone(), job.handle_col)?;
-        let projection: Vec<ColId> = latest_store
-          .full_projection()
-          .into_iter()
-          .filter(|column| *column != job.column.col_id)
-          .collect();
+        if cached
+          .as_ref()
+          .is_none_or(|(version, ..)| *version != latest.table_version)
+        {
+          let store = TableStore::new(latest.clone(), job.handle_col)?;
+          let projection = store
+            .full_projection()
+            .into_iter()
+            .filter(|column| *column != job.column.col_id)
+            .collect();
+          cached = Some((latest.table_version, store, projection));
+        }
+        let Some((_, latest_store, projection)) = cached.as_ref() else {
+          return Err(Error::InvalidTable("backfill projection is unavailable"));
+        };
         let base = scanned;
         let mut mutation_li = Vec::with_capacity(pair_li.len());
         for (offset, (key, raw)) in pair_li.iter().enumerate() {
           if row_has_column(raw, job.column.col_id)? {
             continue;
           }
-          let mut value_li = decode_projected(&latest_store, raw, &projection)?;
+          let mut value_li = decode_projected(latest_store, raw, projection)?;
           let position =
             value_li.partition_point(|(col_id, _)| col_id.get() < job.column.col_id.get());
           value_li.insert(
             position,
             (job.column.col_id, next_value(base.saturating_add(offset))),
           );
-          let new_raw = encode_row(&value_li)?;
+          // Keep the writing transaction id of the original row; rewriting only
+          // one column must not make every row look freshly inserted to MVCC.
+          let new_raw = match row_xmin(raw)? {
+            Some(xmin) => encode_row_xmin(&value_li, xmin)?,
+            None => encode_row(&value_li)?,
+          };
           mutation_li.push(MutationEntry::put(key, &new_raw));
         }
         match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {

@@ -133,7 +133,7 @@ impl PartValue {
     }
   }
 
-  /// Short type tag written by [`Self::encode`].
+  /// Short type tag written into the canonical hash preimage.
   const fn tag(&self) -> u8 {
     match self {
       Self::Bool(_) => 0,
@@ -144,30 +144,6 @@ impl PartValue {
       Self::Null => 5,
       Self::Uint(_) => 6,
       Self::Decimal(_) => 7,
-    }
-  }
-
-  /// Appends the canonical encoding of this value.
-  pub fn encode(&self, out: &mut Vec<u8>) {
-    out.push(self.tag());
-    match self {
-      Self::Null => {}
-      Self::Bool(value) => out.push(u8::from(*value)),
-      Self::Int(value) => out.extend_from_slice(&value.to_be_bytes()),
-      Self::Uint(value) => out.extend_from_slice(&value.to_be_bytes()),
-      Self::Float(value) => out.extend_from_slice(&value.bit_pattern().to_be_bytes()),
-      Self::Decimal(value) => {
-        out.extend_from_slice(&value.mantissa().to_be_bytes());
-        out.extend_from_slice(&value.scale().to_be_bytes());
-      }
-      Self::Text(value) => {
-        put_len(out, value.len());
-        out.extend_from_slice(value.as_bytes());
-      }
-      Self::Bytes(value) => {
-        put_len(out, value.len());
-        out.extend_from_slice(value.as_ref());
-      }
     }
   }
 }
@@ -471,9 +447,4 @@ pub fn hash_remainder(key: &[PartValue], modulus: NonZeroU32) -> u32 {
     }
   }
   (hasher.finish() % u64::from(modulus.get())) as u32
-}
-
-/// Appends one length as a big-endian `u64`.
-fn put_len(out: &mut Vec<u8>, len: usize) {
-  out.extend_from_slice(&(len as u64).to_be_bytes());
 }

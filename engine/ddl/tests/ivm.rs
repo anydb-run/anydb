@@ -1,25 +1,20 @@
 //! Algebraic IVM eligibility and the `SYS_IVM_LEASE` single-writer protocol.
 
-mod support;
+mod mv_support;
 
 use core::future::Future;
 use std::error::Error as StdError;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{SYS_IVM_LEASE, ivm_lease_key};
-use anydb_partition::{
+use anydb_ddl::{
   AggKind, BaseEvent, Error, IVM_LEASE_LEN, IvmAction, IvmFeature, IvmLease, IvmVerdict, JoinShape,
   LEASE_NO_OWNER, LeaseId, LeaseWindow, Result as PartResult, ViewShape, acquire, action_for,
   mark_applied, release, renew,
 };
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
-use support::MemHost;
-
-#[ctor::ctor(unsafe)]
-fn init() {
-  log_init::init();
-}
+use mv_support::MemHost;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 

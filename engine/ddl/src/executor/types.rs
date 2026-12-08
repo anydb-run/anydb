@@ -194,61 +194,6 @@ pub(crate) fn detached_abort() -> AbortToken {
   AbortSource::new().token()
 }
 
-/// Commit fence a user transaction installs before publishing its writes.
-///
-/// The statement records the descriptor version it was planned against; a DDL
-/// that advanced the version after that plan makes the commit fail with a
-/// serialization failure instead of writing data through a stale schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SchemaValidator {
-  tenant_id: u64,
-  db_id: u64,
-  schema_id: u64,
-  table_id: u64,
-  version: u64,
-}
-
-impl SchemaValidator {
-  /// Builds a fence from one planned descriptor.
-  #[inline]
-  pub const fn from_meta(meta: &TableMeta) -> Self {
-    Self {
-      tenant_id: meta.tenant_id.get(),
-      db_id: meta.db_id.get(),
-      schema_id: meta.schema_id.get(),
-      table_id: meta.table_id.get(),
-      version: meta.table_version,
-    }
-  }
-
-  /// Compares this fence against an already loaded descriptor.
-  pub fn check_meta(&self, meta: &TableMeta) -> Result<()> {
-    if meta.table_version == self.version {
-      Ok(())
-    } else {
-      Err(Error::SchemaFence {
-        table_id: self.table_id,
-        expected: self.version,
-        actual: meta.table_version,
-      })
-    }
-  }
-
-  /// Reloads the descriptor and compares it against this fence.
-  pub async fn check<B: KvClient>(&self, backend: &B, budget: TimeoutBudget) -> Result<()> {
-    let ts = backend.tso().await?;
-    let (meta, _) = read_table_at(
-      backend,
-      (self.tenant_id, self.db_id, self.schema_id, self.table_id),
-      ts,
-      budget,
-    )
-    .await?
-    .ok_or(Error::TableNotFound(self.table_id))?;
-    self.check_meta(&meta)
-  }
-}
-
 /// Moves one index or column to its next online phase.
 pub(crate) fn set_index_state(
   meta: &mut TableMeta,

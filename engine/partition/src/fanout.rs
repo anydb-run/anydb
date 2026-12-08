@@ -95,51 +95,58 @@ impl AppendPlan {
   {
     let max_in_flight = budget.max_in_flight();
     let page_size = budget.paging_size();
-    let mut part_li = Vec::with_capacity(self.part_li.len());
-    let mut window_cnt = 0_usize;
-    let mut row_cnt = 0_usize;
-    for window in self.window_iter(max_in_flight) {
-      let base = part_li.len();
-      part_li.extend(window.iter().map(|part| ScanPartOutcome {
+    let mut part_li: Vec<ScanPartOutcome> = self
+      .part_li
+      .iter()
+      .map(|part| ScanPartOutcome {
         phys_table_id: part.phys_table_id,
         row_li: Vec::new(),
         exhausted: false,
-      }));
-      let mut pending = Vec::with_capacity(window.len());
-      for part in window {
-        pending.push(PageCursor::new(part.phys_table_id, template, page_size));
+      })
+      .collect();
+    let mut window_cnt = 0_usize;
+    let mut row_cnt = 0_usize;
+    let mut next = 0_usize;
+    let mut active: Vec<(usize, PageCursor)> = Vec::with_capacity(max_in_flight);
+    loop {
+      // Refill the window with the next unstarted partitions as soon as a page
+      // finishes, so a fast partition never waits for a slow one.
+      while active.len() < max_in_flight && next < self.part_li.len() {
+        let part = &self.part_li[next];
+        active.push((
+          next,
+          PageCursor::new(part.phys_table_id, template, page_size),
+        ));
+        next += 1;
       }
-      loop {
-        let active_li: Vec<usize> = pending
-          .iter()
-          .enumerate()
-          .filter_map(|(pos, cursor)| (!cursor.done).then_some(pos))
-          .collect();
-        if active_li.is_empty() {
-          break;
+      if active.is_empty() {
+        break;
+      }
+      let req_li: Vec<ScanReq> = active.iter().map(|(_, cursor)| cursor.req()).collect();
+      let out_li = host.scan_window(req_li, template.budget).await?;
+      window_cnt += 1;
+      if out_li.len() != active.len() {
+        return Err(Error::Host(
+          "scan_window returned the wrong number of partition outcomes",
+        ));
+      }
+      let mut still_active = Vec::with_capacity(active.len());
+      for ((slot, mut cursor), mut outcome) in active.into_iter().zip(out_li) {
+        if outcome.phys_table_id != cursor.phys_table_id {
+          return Err(Error::Host("scan outcome belongs to another partition"));
         }
-        let req_li: Vec<ScanReq> = active_li.iter().map(|&pos| pending[pos].req()).collect();
-        let out_li = host.scan_window(req_li, template.budget).await?;
-        window_cnt += 1;
-        if out_li.len() != active_li.len() {
-          return Err(Error::Host(
-            "scan_window returned the wrong number of partition outcomes",
-          ));
-        }
-        for (&pos, mut outcome) in active_li.iter().zip(out_li) {
-          let cursor = &mut pending[pos];
-          if outcome.phys_table_id != cursor.phys_table_id {
-            return Err(Error::Host("scan outcome belongs to another partition"));
-          }
-          row_cnt += outcome.row_li.len();
-          cursor.advance(&outcome)?;
-          let done = cursor.done;
-          sink(&outcome);
-          let acc = &mut part_li[base + pos];
-          acc.row_li.append(&mut outcome.row_li);
-          acc.exhausted = outcome.exhausted || done;
+        row_cnt += outcome.row_li.len();
+        cursor.advance(&outcome)?;
+        let done = cursor.done;
+        sink(&outcome);
+        let acc = &mut part_li[slot];
+        acc.row_li.append(&mut outcome.row_li);
+        acc.exhausted = outcome.exhausted || done;
+        if !done {
+          still_active.push((slot, cursor));
         }
       }
+      active = still_active;
     }
     Ok(AppendOutcome {
       part_li,

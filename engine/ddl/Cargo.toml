@@ -1,6 +1,6 @@
 [package]
 name = "anydb_ddl"
-description = "Sharded DDL queue, O(1) truncate/drop behind V2 safe points, default backfill and flashback"
+description = "Sharded online DDL, multi-engine GC, materialized-view refresh and flashback on TiKV 9"
 keywords = ["database", "tikv", "ddl", "gc", "flashback"]
 categories = ["database", "data-structures"]
 version.workspace = true

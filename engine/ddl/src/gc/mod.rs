@@ -30,7 +30,7 @@ use log::warn;
 use crate::error::{Error, Result};
 
 mod task;
-pub use task::GcTask;
+pub use task::{GcPrefix, GcTask};
 
 /// One half-open logical range.
 pub type GcRange = (Vec<u8>, Vec<u8>);
@@ -94,18 +94,34 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
 /// Fixed number of tasks read per `SYS_GC_TASK` page.
 const GC_TASK_PAGE: u32 = 256;
 
-/// Rejects a task whose ranges escape the owning physical table.
+/// Rejects a task whose ranges escape its verified safe prefix.
 ///
-/// A cross-table range would let one orphaned task destroy a live neighbour,
-/// so every interval must stay inside `table_range(task.phys_table_id)`.
+/// A SQL task may destroy sub-ranges of its own physical table. A Valkey task
+/// must cover exactly one container version interval, because that is the only
+/// shape the storage layer accepts for `unsafe_destroy_range`.
 fn validate_task(task: &GcTask) -> Result<()> {
-  let (table_start, table_end) = table_range(task.phys_table_id);
+  let (prefix_start, prefix_end) = task.prefix.bounds(task.tenant_id);
+  if prefix_start >= prefix_end {
+    return Err(Error::UnsafeRange("empty GC safe prefix"));
+  }
   for (start, end) in &task.range_li {
-    validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?;
-    if start < &table_start || end > &table_end {
+    if start.is_empty() || end.is_empty() || start >= end {
+      return Err(Error::UnsafeRange("range must be a non-empty interval"));
+    }
+    if start < &prefix_start || end > &prefix_end {
       return Err(Error::UnsafeRange(
-        "range escapes the physical table that owns the task",
+        "range escapes the safe prefix that owns the task",
       ));
+    }
+    match task.prefix {
+      GcPrefix::Sql(_) => validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?,
+      GcPrefix::Valkey { .. } => {
+        if start != &prefix_start || end != &prefix_end {
+          return Err(Error::UnsafeRange(
+            "valkey task must destroy its exact version interval",
+          ));
+        }
+      }
     }
   }
   Ok(())
@@ -149,8 +165,10 @@ impl GcQueue {
     let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
     let mut cursor = begin;
     let mut out = Vec::new();
+    // One TSO pins every page of the listing to the same snapshot, so a task
+    // committed between two pages cannot be skipped by the cursor.
+    let ts = backend.tso().await?;
     loop {
-      let ts = backend.tso().await?;
       let pair_li = backend
         .scan(ScanReq {
           begin: cursor.clone(),
@@ -323,11 +341,13 @@ impl GcQueue {
     let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
     let mut cursor = begin;
     let mut done = 0;
+    // One TSO pins the whole drain, so every page reads the same snapshot and
+    // `repair_at` validates against the timestamp that produced the task list.
+    let ts = backend.tso().await?;
     loop {
       if abort.is_aborted() {
         return Ok(done);
       }
-      let ts = backend.tso().await?;
       let pair_li = backend
         .scan(ScanReq {
           begin: cursor.clone(),
@@ -346,6 +366,7 @@ impl GcQueue {
         break;
       };
       let full_page = pair_li.len() == GC_TASK_PAGE as usize;
+      let mut delete_key_li = Vec::new();
       for (_, raw) in pair_li {
         let mut task = match GcTask::decode(&raw) {
           Ok(task) => task,
@@ -388,22 +409,10 @@ impl GcQueue {
             Some(abort),
           )
           .await?;
-        let key = gc_task_key(task.tenant_id, task.task_id);
-        match commit_mutation_li(
-          backend,
-          vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
-          &key,
-          budget,
-          "internal_ddl",
-        )
-        .await
-        {
-          Ok(_) => {}
-          Err(err) if is_cas_conflict(&err) => {}
-          Err(err) => return Err(Error::Kv(err)),
-        }
         done += task.range_li.len();
+        delete_key_li.push(gc_task_key(task.tenant_id, task.task_id));
       }
+      Self::delete_finalised(backend, delete_key_li, budget).await?;
       if !full_page {
         break;
       }
@@ -413,6 +422,48 @@ impl GcQueue {
       }
     }
     Ok(done)
+  }
+
+  /// Deletes every task of one page in a single transaction.
+  ///
+  /// A CAS loss means another node retired part of the page already, so the
+  /// fallback deletes each surviving key individually and ignores rows that
+  /// disappeared in the meantime. The ranges were destroyed before this call,
+  /// which keeps both paths idempotent.
+  async fn delete_finalised<B: KvClient>(
+    backend: &B,
+    key_li: Vec<Vec<u8>>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let Some(primary) = key_li.first() else {
+      return Ok(());
+    };
+    let mutation_li: Vec<MutationEntry> = key_li
+      .iter()
+      .map(|key| MutationEntry::delete(key).with_assertion(Assertion::Exist))
+      .collect();
+    match commit_mutation_li(backend, mutation_li, primary, budget, "internal_ddl").await {
+      Ok(_) => Ok(()),
+      Err(err) if is_cas_conflict(&err) => {
+        for key in key_li {
+          match commit_mutation_li(
+            backend,
+            vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
+            &key,
+            budget,
+            "internal_ddl",
+          )
+          .await
+          {
+            Ok(_) => {}
+            Err(err) if is_cas_conflict(&err) => {}
+            Err(err) => return Err(Error::Kv(err)),
+          }
+        }
+        Ok(())
+      }
+      Err(err) => Err(Error::Kv(err)),
+    }
   }
 
   /// Oldest active transaction start timestamp across live nodes.
@@ -556,27 +607,9 @@ impl GcQueue {
   }
 }
 
-/// Persists one GC task row with a fresh transaction.
-///
-/// Hosts that create ranges synchronously (for example an embedded catalog
-/// drop path) call this before their next drain, so the task becomes durable
-/// before any safe-point destruction can observe it.
-pub async fn persist_gc_task<B: KvClient>(
-  backend: &B,
-  task: &GcTask,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  validate_task(task)?;
-  let key = gc_task_key(task.tenant_id, task.task_id);
-  commit_mutation_li(
-    backend,
-    vec![MutationEntry::put(&key, &task.encode()?)],
-    &key,
-    budget,
-    "internal_ddl",
-  )
-  .await?;
-  Ok(())
+/// Half-open range of one Valkey container version.
+pub fn valkey_version_range(tenant_id: u64, db_id: u64, version: u64) -> GcRange {
+  GcPrefix::Valkey { db_id, version }.bounds(tenant_id)
 }
 
 /// Default `gc_life_time` in milliseconds: history is kept for ten minutes.

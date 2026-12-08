@@ -12,7 +12,7 @@ use log::{debug, warn};
 
 use crate::{
   error::{Error, Result},
-  host::{IndexKey, MoveHost, RowImage, TriggerEvent, TriggerKind, UniqueIndexSpec, UniqueProbe},
+  host::{MoveHost, RowImage, TriggerEvent, TriggerKind, UniqueIndexSpec},
   scheme::{Partition, PartitionDirectory},
   value::PartValue,
 };
@@ -165,28 +165,10 @@ async fn execute_move<H: MoveHost>(
     .delete_row(src.meta.phys_table_id, &plan.src_row.key, budget)
     .await?;
 
-  // Constraint checks run after the old row is gone but before the new one is
-  // written, so the statement's own old entry never self-collides.
-  for index in &plan.unique_index_li {
-    let Some(key) = unique_key(&plan.dst_row, index.index_id)? else {
-      continue;
-    };
-    let conflict = host
-      .unique_probe(
-        UniqueProbe {
-          phys_table_id: dst.meta.phys_table_id,
-          index: index.clone(),
-          key: Some(key),
-          exclude_row_key: (!cross).then(|| plan.src_row.key.clone()),
-        },
-        budget,
-      )
-      .await?;
-    if conflict {
-      return Err(Error::UniqueViolation(index.index_id));
-    }
-  }
-
+  // Uniqueness needs no read: every unique index insert carries
+  // `Assertion::NotExist`, so a duplicate loses inside TiKV instead of racing
+  // a probe. The old source entry is deleted above, so a same-table move never
+  // collides with itself.
   if cross {
     fire(
       host,
@@ -288,18 +270,4 @@ async fn fire<H: MoveHost>(
       budget,
     )
     .await
-}
-
-/// Encoded key of one unique index in a destination row image.
-///
-/// A partial index, or a row whose key contains a SQL `NULL` where the index is
-/// not `NULLS NOT DISTINCT`, carries no entry and needs no probe.
-fn unique_key(row: &RowImage, index_id: i64) -> Result<Option<Vec<u8>>> {
-  Ok(
-    row
-      .index_li
-      .iter()
-      .find(|entry| entry.index_id == index_id)
-      .map(|entry: &IndexKey| entry.key.clone()),
-  )
 }

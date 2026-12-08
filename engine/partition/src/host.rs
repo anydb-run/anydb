@@ -124,19 +124,6 @@ pub struct UniqueIndexSpec {
   pub partitioned: bool,
 }
 
-/// One uniqueness probe in the destination partition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UniqueProbe {
-  /// Physical destination table.
-  pub phys_table_id: i64,
-  /// Constraint being validated.
-  pub index: UniqueIndexSpec,
-  /// Encoded unique key to look up, or `None` when the row has no entry.
-  pub key: Option<Vec<u8>>,
-  /// Source row key to ignore when both partitions share one physical table.
-  pub exclude_row_key: Option<Vec<u8>>,
-}
-
 /// Row-trigger event emitted by a cross-partition move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
@@ -204,6 +191,9 @@ pub struct PartitionCatalogReq<'a> {
   pub expected_schema_epoch: u64,
   /// Durable partition metadata published with the transition.
   pub partition_meta: Option<PartitionMeta>,
+  /// Bound published with the transition, so the host persists the routing
+  /// boundary in the same catalog write instead of reconstructing it.
+  pub bound: Option<PartBound>,
   /// Physical tables whose ranges are destroyed atomically with the transition.
   pub destroy_phys_li: Vec<i64>,
 }
@@ -313,168 +303,10 @@ pub trait MoveHost {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
-  /// Probes one unique index in the destination table.
-  fn unique_probe(
-    &mut self,
-    req: UniqueProbe,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
   /// Fires one row trigger.
   fn fire_trigger(
     &mut self,
     event: TriggerEvent<'_>,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
-}
-
-/// One physical-table swap performed by a full materialized-view refresh.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwapPhysReq {
-  /// Materialized view identifier.
-  pub view_id: u64,
-  /// Physical table currently visible to readers.
-  pub old_phys_table_id: i64,
-  /// Staging table that becomes visible.
-  pub new_phys_table_id: i64,
-  /// Physical tables whose ranges are destroyed atomically with the swap.
-  pub destroy_phys_li: Vec<i64>,
-}
-
-/// A snapshot scan keyed by one unique index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotReq {
-  /// Physical table holding the snapshot.
-  pub phys_table_id: i64,
-  /// Unique identity of the snapshot rows.
-  pub index: UniqueIndexSpec,
-  /// Pinned read timestamp both scans of one refresh share.
-  pub read_ts: u64,
-}
-
-/// One row of a materialized-view snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotRow {
-  /// Encoded unique key.
-  pub key: Vec<u8>,
-  /// Encoded Row v2 payload.
-  pub value: Vec<u8>,
-}
-
-/// Minimal symmetric difference applied in one transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffReq {
-  /// Materialized view identifier.
-  pub view_id: u64,
-  /// Physical table the diff was computed against.
-  pub expected_phys_table_id: i64,
-  /// Refresh epoch the diff was computed against.
-  pub expected_refresh_epoch: u64,
-  /// Unique keys to delete.
-  pub delete_key_li: Vec<Vec<u8>>,
-  /// Rows whose payload changed.
-  pub update_li: Vec<SnapshotRow>,
-  /// Rows absent from the old snapshot.
-  pub insert_li: Vec<SnapshotRow>,
-  /// Physical tables whose ranges are destroyed atomically with the diff.
-  pub destroy_phys_li: Vec<i64>,
-}
-
-/// Number of rows touched by the symmetric difference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DiffOutcome {
-  /// Deleted rows.
-  pub deleted: u64,
-  /// Updated rows.
-  pub updated: u64,
-  /// Inserted rows.
-  pub inserted: u64,
-  /// New refresh epoch published by the transaction.
-  pub refresh_epoch: u64,
-}
-
-/// Physical-table swap, snapshot scan and diff application for views.
-pub trait MatViewHost: DestroyHost {
-  /// Atomically publishes the staging table as the visible view storage.
-  fn swap_phys_table(
-    &mut self,
-    req: SwapPhysReq,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-
-  /// Allocates one PD TSO both snapshot scans share.
-  fn read_ts(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
-
-  /// Scans every row of one snapshot in unique-key order at `req.read_ts`.
-  fn scan_row_li(
-    &self,
-    req: SnapshotReq,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Vec<SnapshotRow>>>;
-
-  /// Applies the symmetric difference inside one transaction, checking and
-  /// advancing the view's refresh epoch.
-  fn apply_diff(
-    &mut self,
-    req: DiffReq,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<DiffOutcome>>;
-}
-
-/// One materialized-view row mutation of an atomic incremental batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IvmMutation {
-  /// Encoded row key.
-  pub key: Vec<u8>,
-  /// New value, or `None` for a delete.
-  pub value: Option<Vec<u8>>,
-}
-
-/// Atomic delta application and `applied_ts` advance under one lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IvmApplyReq {
-  /// Stored lease row key.
-  pub lease_key: Vec<u8>,
-  /// Writer the lease must still name.
-  pub owner: u64,
-  /// Epoch the writer must still own.
-  pub epoch: u64,
-  /// PD TSO physical millisecond observed by the writer.
-  pub now_ms: u64,
-  /// Base-table commit timestamp to publish.
-  pub applied_ts: u64,
-  /// Materialized-view row mutations of this batch.
-  pub mutation_li: Vec<IvmMutation>,
-}
-
-/// Lease and atomic delta access to the `SYS_IVM_LEASE` rows.
-pub trait IvmHost {
-  /// Reads the raw stored lease row.
-  fn read_lease(
-    &self,
-    key: &[u8],
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Option<Vec<u8>>>>;
-
-  /// Writes `value` only when the stored row still equals `expect`.
-  fn put_lease(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    expect: Option<&[u8]>,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Allocates a PD 9 TSO physical millisecond.
-  fn tso_ms(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
-
-  /// Applies row mutations and advances `applied_ts` in one Percolator
-  /// transaction, verifying the lease `(owner, epoch)` and its PD TSO expiry.
-  ///
-  /// Returns `false` when the lease was lost, so the coordinator can fence.
-  fn apply_delta(
-    &mut self,
-    req: IvmApplyReq,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
 }

@@ -5,8 +5,8 @@
 //! in table size. Every catalog mutation also advances `SYS_SCHEMA_VER` and
 //! appends a `SYS_SCHEMA_DIFF`, then waits until every live `SYS_NODE_LEASE`
 //! reports the new version (or the lease expires), which is the F1 online DDL
-//! convergence barrier. A user statement fences its commit through
-//! [`SchemaValidator`].
+//! convergence barrier. A user statement fences its commit through the
+//! zero-RPC [`anydb_catalog::SchemaValidator`].
 
 use std::rc::Rc;
 

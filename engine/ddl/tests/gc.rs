@@ -11,7 +11,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError, GC_LIFE_TIME_MS, GcAdvance, GcDrain,
-  GcQueue, GcRun, GcTask, load_table, table_range,
+  GcQueue, GcRun, GcTask, load_table, table_range, valkey_version_range,
 };
 use anydb_index::Handle;
 use anydb_kv::{GcCoordinator, GcPd, MockCluster, MutationEntry};
@@ -450,6 +450,44 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
       .persist(&kv, &ok, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("owned range rejected: {err}"))?;
+    Ok(())
+  })
+}
+
+#[test]
+fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut queue = GcQueue::new();
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let (start, end) = valkey_version_range(1, 2, 7);
+    let mut task = GcTask::valkey(1, 1, 1_000, 2, 7, vec![(start, end)]);
+    task.drop_ts = 1_000;
+    queue.persist(&kv, &task, budget).await?;
+    // A version-8 interval can never be destroyed by a version-7 task.
+    let (other_start, other_end) = valkey_version_range(1, 2, 8);
+    let mut escaped = GcTask::valkey(2, 1, 1_000, 2, 7, vec![(other_start, other_end)]);
+    escaped.drop_ts = 1_000;
+    assert!(matches!(
+      queue.persist(&kv, &escaped, budget).await,
+      Err(DdlError::UnsafeRange(_))
+    ));
+    let coordinator = GcCoordinator::new(&codec, 0);
+    let abort = abort_token();
+    let safe = coordinator
+      .advance(&cluster, 1_000, 600, budget, Some(&abort))
+      .await?;
+    assert_eq!(
+      queue
+        .drain(&coordinator, &kv, safe, drain_run(true, &abort))
+        .await?,
+      1
+    );
+    assert_eq!(cluster.destroy_li().len(), 1);
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
     Ok(())
   })
 }

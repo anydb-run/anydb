@@ -10,14 +10,13 @@
 //! already-expired row. `mark_applied` uses an atomic host transaction that
 //! verifies `(owner, epoch)` and the unexpired TSO before applying deltas.
 
+use core::future::Future;
+
 use anydb_base::TimeoutBudget;
 use anydb_catalog::ivm_lease_key;
 use log::debug;
 
-use crate::{
-  error::{Error, Result},
-  host::{IvmApplyReq, IvmHost, IvmMutation},
-};
+use crate::error::{Error, Result};
 
 /// Format byte of one `SYS_IVM_LEASE` value.
 pub const IVM_LEASE_FORMAT: u8 = 1;
@@ -25,6 +24,64 @@ pub const IVM_LEASE_FORMAT: u8 = 1;
 pub const IVM_LEASE_LEN: usize = 1 + 4 * 8;
 /// Owner stored by [`release`] on a free lease row.
 pub const LEASE_NO_OWNER: u64 = 0;
+
+/// One materialized-view row mutation of an atomic incremental batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvmMutation {
+  /// Encoded row key.
+  pub key: Vec<u8>,
+  /// New value, or `None` for a delete.
+  pub value: Option<Vec<u8>>,
+}
+
+/// Atomic delta application and `applied_ts` advance under one lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvmApplyReq {
+  /// Stored lease row key.
+  pub lease_key: Vec<u8>,
+  /// Writer the lease must still name.
+  pub owner: u64,
+  /// Epoch the writer must still own.
+  pub epoch: u64,
+  /// PD TSO physical millisecond observed by the writer.
+  pub now_ms: u64,
+  /// Base-table commit timestamp to publish.
+  pub applied_ts: u64,
+  /// Materialized-view row mutations of this batch.
+  pub mutation_li: Vec<IvmMutation>,
+}
+
+/// Lease and atomic delta access to the `SYS_IVM_LEASE` rows.
+pub trait IvmHost {
+  /// Reads the raw stored lease row.
+  fn read_lease(
+    &self,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<Option<Vec<u8>>>>;
+
+  /// Writes `value` only when the stored row still equals `expect`.
+  fn put_lease(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    expect: Option<&[u8]>,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>>;
+
+  /// Allocates a PD 9 TSO physical millisecond.
+  fn tso_ms(&self, budget: TimeoutBudget) -> impl Future<Output = Result<u64>>;
+
+  /// Applies row mutations and advances `applied_ts` in one Percolator
+  /// transaction, verifying the lease `(owner, epoch)` and its PD TSO expiry.
+  ///
+  /// Returns `false` when the lease was lost, so the coordinator can fence.
+  fn apply_delta(
+    &mut self,
+    req: IvmApplyReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>>;
+}
 
 /// Durable single-writer lease of one materialized view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
