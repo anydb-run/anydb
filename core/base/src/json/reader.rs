@@ -163,7 +163,7 @@ impl<'a> JsonbRef<'a> {
 
   /// Returns object entry value for `key` via `O(log K)` binary search, with zero allocations.
   #[inline]
-  pub(crate) fn get_key(&self, key: &str) -> Option<JsonbValRef<'a>> {
+  pub fn get_key(&self, key: &str) -> Option<JsonbValRef<'a>> {
     let count = self.object_len()?;
     let idx = self.find_key_index(count, key.as_bytes())?;
     self.entry(count + idx)
@@ -455,6 +455,12 @@ impl<'a> JsonbRef<'a> {
     None
   }
 
+  /// Exposes any root container as a uniform [`JsonbValRef`] for path traversal.
+  #[inline]
+  pub fn as_value(&self) -> JsonbValRef<'a> {
+    self.as_val()
+  }
+
   /// Exposes any root container as a uniform [`JsonbValRef`] for structural comparison.
   #[inline]
   fn as_val(&self) -> JsonbValRef<'a> {
@@ -499,7 +505,7 @@ impl Ord for JsonbRef<'_> {
 /// Borrowed element or scalar extracted from a [`JsonbRef`].
 #[derive(Debug, Clone, Copy)]
 pub struct JsonbValRef<'a> {
-  tag: u32,
+  pub(crate) tag: u32,
   data: &'a [u8],
 }
 

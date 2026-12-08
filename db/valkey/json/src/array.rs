@@ -1,0 +1,266 @@
+//! `JSON.ARR*` commands.
+
+use anydb_valkey_store::JsonBlobStore;
+use sonic_rs::{Array, JsonValueMutTrait, Value};
+
+use crate::{
+  command::{JsonEngine, command_path_li, single_match},
+  edit::{doc_value, loc_value_mut, parse_text, value_doc, value_eq},
+  error::{Error, Result},
+  eval::eval_values,
+  path::parse_path,
+};
+
+impl<S: JsonBlobStore> JsonEngine<S> {
+  /// `JSON.ARRLEN`: array length of each path.
+  pub async fn arr_len(&self, key: &[u8], path_li: &[&str]) -> Result<Vec<Option<usize>>> {
+    let parsed_path_li = command_path_li(path_li)?;
+    let Some(doc) = self.doc(key).await? else {
+      return Ok(vec![None; parsed_path_li.len()]);
+    };
+    let mut out = Vec::with_capacity(parsed_path_li.len());
+    for path in &parsed_path_li {
+      match eval_values(doc.as_ref(), path).first() {
+        Some(value) => {
+          let len = value
+            .as_container()
+            .and_then(|container| container.array_len())
+            .ok_or(Error::NotArray)?;
+          out.push(Some(len));
+        }
+        None => out.push(None),
+      }
+    }
+    Ok(out)
+  }
+
+  /// `JSON.ARRAPPEND`: appends values and returns the new length.
+  pub async fn arr_append(&self, key: &[u8], path: &str, value_li: &[&str]) -> Result<usize> {
+    let path = parse_path(path)?;
+    let value_li = parse_text_li(value_li)?;
+    self
+      .edit(key, |old| {
+        let Some(old) = old else {
+          return Err(Error::PathNotFound);
+        };
+        let item = single_match(old, &path)?;
+        let mut root = doc_value(old)?;
+        let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
+          return Err(Error::PathNotFound);
+        };
+        let Some(array) = slot.as_array_mut() else {
+          return Err(Error::NotArray);
+        };
+        for value in &value_li {
+          array.push(value.clone());
+        }
+        let len = array.len();
+        Ok((Some(value_doc(&root)?), len))
+      })
+      .await
+  }
+
+  /// `JSON.ARRINSERT`: inserts values before one index.
+  pub async fn arr_insert(
+    &self,
+    key: &[u8],
+    path: &str,
+    index: i64,
+    value_li: &[&str],
+  ) -> Result<usize> {
+    let path = parse_path(path)?;
+    let value_li = parse_text_li(value_li)?;
+    self
+      .edit(key, |old| {
+        let Some(old) = old else {
+          return Err(Error::PathNotFound);
+        };
+        let item = single_match(old, &path)?;
+        let mut root = doc_value(old)?;
+        let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
+          return Err(Error::PathNotFound);
+        };
+        let Some(array) = slot.as_array_mut() else {
+          return Err(Error::NotArray);
+        };
+        let pos = resolve_insert(index, array.len()).ok_or(Error::IndexRange)?;
+        for (offset, value) in value_li.iter().enumerate() {
+          array.insert(pos + offset, value.clone());
+        }
+        let len = array.len();
+        Ok((Some(value_doc(&root)?), len))
+      })
+      .await
+  }
+
+  /// `JSON.ARRPOP`: removes and returns one array element.
+  pub async fn arr_pop(
+    &self,
+    key: &[u8],
+    path: &str,
+    index: Option<i64>,
+  ) -> Result<Option<String>> {
+    let path = parse_path(path)?;
+    self
+      .edit(key, |old| {
+        let Some(old) = old else {
+          return Ok((None, None));
+        };
+        let Ok(item) = single_match(old, &path) else {
+          return Ok((Some(old.clone()), None));
+        };
+        let mut root = doc_value(old)?;
+        let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
+          return Ok((Some(old.clone()), None));
+        };
+        let Some(array) = slot.as_array_mut() else {
+          return Err(Error::NotArray);
+        };
+        let Some(pos) = resolve_index(index.unwrap_or(-1), array.len()) else {
+          return Ok((Some(old.clone()), None));
+        };
+        let popped = array[pos].clone();
+        array.remove(pos);
+        let text = sonic_rs::to_string(&popped).map_err(|err| Error::Text(err.to_string()))?;
+        Ok((Some(value_doc(&root)?), Some(text)))
+      })
+      .await
+  }
+
+  /// `JSON.ARRTRIM`: keeps an inclusive index range and returns the new length.
+  pub async fn arr_trim(&self, key: &[u8], path: &str, start: i64, stop: i64) -> Result<usize> {
+    let path = parse_path(path)?;
+    self
+      .edit(key, |old| {
+        let Some(old) = old else {
+          return Err(Error::PathNotFound);
+        };
+        let item = single_match(old, &path)?;
+        let mut root = doc_value(old)?;
+        let Some(slot) = loc_value_mut(&mut root, &item.loc) else {
+          return Err(Error::PathNotFound);
+        };
+        let Some(array) = slot.as_array_mut() else {
+          return Err(Error::NotArray);
+        };
+        let len = array.len();
+        let Some((first, last)) = trim_bound(start, stop, len) else {
+          *array = Array::new();
+          return Ok((Some(value_doc(&root)?), 0));
+        };
+        let mut next = Array::new();
+        for idx in first..=last {
+          next.push(array[idx].clone());
+        }
+        *array = next;
+        let kept = array.len();
+        Ok((Some(value_doc(&root)?), kept))
+      })
+      .await
+  }
+
+  /// `JSON.ARRINDEX`: first index of one value inside a range.
+  pub async fn arr_index(
+    &self,
+    key: &[u8],
+    path: &str,
+    value: &str,
+    start: Option<i64>,
+    stop: Option<i64>,
+  ) -> Result<i64> {
+    let path = parse_path(path)?;
+    let query = parse_text(value.as_bytes())?;
+    let query_doc = value_doc(&query)?;
+    let Some(doc) = self.doc(key).await? else {
+      return Ok(-1);
+    };
+    let Ok(item) = single_match(&doc, &path) else {
+      return Ok(-1);
+    };
+    let Some(container) = item.val.as_container() else {
+      return Err(Error::NotArray);
+    };
+    let Some(len) = container.array_len() else {
+      return Err(Error::NotArray);
+    };
+    let Some((first, last)) = search_bound(start, stop, len) else {
+      return Ok(-1);
+    };
+    let target = query_doc.as_ref().as_value();
+    for idx in first..=last {
+      if let Some(child) = container.get_index_usize(idx)
+        && value_eq(child, target)
+      {
+        return Ok(i64::try_from(idx).unwrap_or(-1));
+      }
+    }
+    Ok(-1)
+  }
+}
+
+fn parse_text_li(value_li: &[&str]) -> Result<Vec<Value>> {
+  value_li
+    .iter()
+    .map(|raw| parse_text(raw.as_bytes()))
+    .collect()
+}
+
+fn resolve_index(index: i64, len: usize) -> Option<usize> {
+  if index < 0 {
+    let abs = usize::try_from(index.unsigned_abs()).ok()?;
+    (abs <= len).then(|| len - abs)
+  } else {
+    usize::try_from(index).ok().filter(|idx| *idx < len)
+  }
+}
+
+fn resolve_insert(index: i64, len: usize) -> Option<usize> {
+  let len_i = i64::try_from(len).ok()?;
+  let pos = if index < 0 {
+    len_i.checked_add(index)?
+  } else {
+    index
+  };
+  if pos < 0 || pos > len_i {
+    None
+  } else {
+    usize::try_from(pos).ok()
+  }
+}
+
+fn trim_bound(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+  let len_i = i64::try_from(len).ok()?;
+  if len_i == 0 {
+    return None;
+  }
+  let first_raw = if start < 0 { len_i + start } else { start };
+  if first_raw >= len_i {
+    return None;
+  }
+  let first = first_raw.max(0);
+  let last_raw = if stop < 0 { len_i + stop } else { stop };
+  let last = last_raw.min(len_i - 1);
+  if first > last || last < 0 {
+    return None;
+  }
+  Some((usize::try_from(first).ok()?, usize::try_from(last).ok()?))
+}
+
+fn search_bound(start: Option<i64>, stop: Option<i64>, len: usize) -> Option<(usize, usize)> {
+  let len_i = i64::try_from(len).ok()?;
+  if len_i == 0 {
+    return None;
+  }
+  let first = match start.unwrap_or(0) {
+    value if value < 0 => (len_i + value).max(0),
+    value => value,
+  };
+  let last = match stop.unwrap_or(len_i - 1) {
+    value if value < 0 => len_i + value,
+    value => value.min(len_i - 1),
+  };
+  if first >= len_i || first > last || last < 0 {
+    return None;
+  }
+  Some((usize::try_from(first).ok()?, usize::try_from(last).ok()?))
+}

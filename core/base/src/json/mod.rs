@@ -133,6 +133,12 @@ impl JsonbDoc {
     Some(Self(raw))
   }
 
+  /// Wraps an owned byte buffer after validating it.
+  #[inline]
+  pub fn from_vec(raw: Vec<u8>) -> Option<Self> {
+    Self::from_raw_bytes(LocalHipByt::from(raw))
+  }
+
   /// Borrows a zero-copy reader over this document.
   #[inline]
   pub fn as_ref(&self) -> JsonbRef<'_> {
@@ -180,6 +186,15 @@ impl JsonbDoc {
       return from_slice(&text).map_err(|_| Error::InvalidText("invalid jsonb document"));
     }
     from_slice(raw).map_err(|_| Error::InvalidText("invalid jsonb document"))
+  }
+}
+
+impl JsonbValRef<'_> {
+  /// Whether this number is stored as an exact 64-bit integer.
+  #[inline]
+  #[must_use]
+  pub const fn is_integer(&self) -> bool {
+    self.tag == TAG_INT64
   }
 }
 
