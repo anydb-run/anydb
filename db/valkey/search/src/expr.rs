@@ -50,6 +50,56 @@ pub enum BinOp {
   Or,
 }
 
+/// Scalar function supported by `APPLY` and `FILTER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuncKind {
+  /// Uppercase text.
+  Upper,
+  /// Lowercase text.
+  Lower,
+  /// Absolute numeric value.
+  Abs,
+  /// Square root.
+  Sqrt,
+  /// Natural logarithm.
+  Log,
+  /// Exponential.
+  Exp,
+  /// Largest integer not greater than the value.
+  Floor,
+  /// Smallest integer not less than the value.
+  Ceil,
+  /// Character count of text.
+  Length,
+}
+
+impl FuncKind {
+  /// Parses one function name.
+  pub fn from_name(raw: &str) -> Option<Self> {
+    if raw.eq_ignore_ascii_case("upper") {
+      Some(Self::Upper)
+    } else if raw.eq_ignore_ascii_case("lower") {
+      Some(Self::Lower)
+    } else if raw.eq_ignore_ascii_case("abs") {
+      Some(Self::Abs)
+    } else if raw.eq_ignore_ascii_case("sqrt") {
+      Some(Self::Sqrt)
+    } else if raw.eq_ignore_ascii_case("log") {
+      Some(Self::Log)
+    } else if raw.eq_ignore_ascii_case("exp") {
+      Some(Self::Exp)
+    } else if raw.eq_ignore_ascii_case("floor") {
+      Some(Self::Floor)
+    } else if raw.eq_ignore_ascii_case("ceil") {
+      Some(Self::Ceil)
+    } else if raw.eq_ignore_ascii_case("length") {
+      Some(Self::Length)
+    } else {
+      None
+    }
+  }
+}
+
 /// Parsed aggregate expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -61,6 +111,8 @@ pub enum Expr {
   Unary(UnOp, Box<Self>),
   /// Binary operation.
   Binary(BinOp, Box<Self>, Box<Self>),
+  /// Scalar function call.
+  Func(FuncKind, Vec<Self>),
 }
 
 impl Expr {
@@ -103,6 +155,56 @@ impl Expr {
         let left = left.eval(value_map);
         let right = right.eval(value_map);
         eval_binary(*op, &left, &right)
+      }
+      Self::Func(kind, arg_li) => eval_func(*kind, arg_li, value_map),
+    }
+  }
+}
+
+fn eval_func(
+  kind: FuncKind,
+  arg_li: &[Expr],
+  value_map: &BTreeMap<Box<str>, AggValue>,
+) -> AggValue {
+  let first = arg_li.first().map(|arg| arg.eval(value_map));
+  match kind {
+    FuncKind::Upper | FuncKind::Lower => {
+      let Some(AggValue::Text(text)) = first else {
+        return AggValue::Null;
+      };
+      let value = if kind == FuncKind::Upper {
+        text.to_uppercase()
+      } else {
+        text.to_lowercase()
+      };
+      AggValue::Text(Box::from(value))
+    }
+    FuncKind::Length => match first {
+      Some(AggValue::Text(text)) => AggValue::Number(text.chars().count() as f64),
+      _ => AggValue::Null,
+    },
+    FuncKind::Abs
+    | FuncKind::Sqrt
+    | FuncKind::Log
+    | FuncKind::Exp
+    | FuncKind::Floor
+    | FuncKind::Ceil => {
+      let Some(value) = first.and_then(|value| value.as_number()) else {
+        return AggValue::Null;
+      };
+      let out = match kind {
+        FuncKind::Abs => value.abs(),
+        FuncKind::Sqrt => value.sqrt(),
+        FuncKind::Log => value.ln(),
+        FuncKind::Exp => value.exp(),
+        FuncKind::Floor => value.floor(),
+        FuncKind::Ceil => value.ceil(),
+        _ => return AggValue::Null,
+      };
+      if out.is_finite() {
+        AggValue::Number(out)
+      } else {
+        AggValue::Null
       }
     }
   }
@@ -174,6 +276,7 @@ enum Token {
   And,
   Or,
   Not,
+  Ident(Box<str>),
 }
 
 fn lex(raw: &str) -> Result<Vec<Token>> {
@@ -346,7 +449,7 @@ fn lex(raw: &str) -> Result<Vec<Token>> {
         } else if word.eq_ignore_ascii_case("NOT") {
           Token::Not
         } else {
-          return Err(Error::AggregateSyntax(Box::from("unknown identifier")));
+          Token::Ident(Box::from(word))
         }
       }
       _ => return Err(Error::AggregateSyntax(Box::from("unexpected character"))),
@@ -427,6 +530,38 @@ impl ExprParser {
       Some(Token::Field(name)) => {
         self.pos += 1;
         Ok(Expr::Field(name))
+      }
+      Some(Token::Ident(name)) => {
+        self.pos += 1;
+        let func = FuncKind::from_name(&name)
+          .ok_or_else(|| Error::AggregateSyntax(Box::from("unknown function")))?;
+        match self.token_li.get(self.pos) {
+          Some(Token::LParen) => self.pos += 1,
+          _ => return Err(Error::AggregateSyntax(Box::from("function requires `(`"))),
+        }
+        let mut arg_li = Vec::new();
+        loop {
+          match self.token_li.get(self.pos) {
+            Some(Token::RParen) => {
+              self.pos += 1;
+              break;
+            }
+            None => {
+              return Err(Error::AggregateSyntax(Box::from(
+                "missing function closing parenthesis",
+              )));
+            }
+            _ => {
+              self.depth += 1;
+              if self.depth > MAX_EXPR_DEPTH {
+                return Err(Error::QueryDepth);
+              }
+              arg_li.push(self.parse(0)?);
+              self.depth = self.depth.saturating_sub(1);
+            }
+          }
+        }
+        Ok(Expr::Func(func, arg_li))
       }
       Some(Token::LParen) => {
         self.pos += 1;

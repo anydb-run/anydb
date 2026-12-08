@@ -1,8 +1,12 @@
 //! Dense vector validation and exact distance kernels for `FT.SEARCH` KNN.
 //!
-//! Every entry point rejects `NaN` and infinite elements, and every distance
-//! call requires matching dimensions, mirroring the wire contract of
-//! `VectorFloat32` without pulling a second dependency into this crate.
+//! The kernels delegate to `anydb_tuple::VectorFloat32`, so the squared L2,
+//! cosine and inner-product distances match the TiKV coprocessor exactly. The
+//! HNSW index uses the same metric mapping, which keeps a `FLAT` fallback and a
+//! persisted `HNSW` graph numerically interchangeable.
+
+use anydb_index::VectorMetric as HnswMetric;
+use anydb_tuple::VectorFloat32Ref;
 
 use crate::error::{Error, Result};
 
@@ -12,9 +16,9 @@ pub enum VectorMetric {
   /// Cosine distance `1 - cos(a, b)`.
   #[default]
   Cosine,
-  /// Euclidean distance.
+  /// Squared Euclidean distance.
   L2,
-  /// Inner-product distance `1 - dot(a, b)`; larger dots rank first.
+  /// Negative inner product; larger dots rank first.
   Ip,
 }
 
@@ -32,7 +36,7 @@ impl VectorMetric {
     }
   }
 
-  /// Stable lowercase name.
+  /// Stable uppercase name.
   #[must_use]
   pub const fn name(self) -> &'static str {
     match self {
@@ -41,15 +45,25 @@ impl VectorMetric {
       Self::Ip => "IP",
     }
   }
+
+  /// Metric used by the persisted HNSW graph.
+  #[must_use]
+  pub const fn hnsw(self) -> HnswMetric {
+    match self {
+      Self::Cosine => HnswMetric::Cosine,
+      Self::L2 => HnswMetric::L2,
+      Self::Ip => HnswMetric::InnerProduct,
+    }
+  }
 }
 
 /// Vector index algorithm declared after the `VECTOR` type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VectorAlgo {
-  /// Exact flat scan.
+  /// Flat scan over the persisted vectors.
   #[default]
   Flat,
-  /// Graph candidate scan; searched exactly over the filtered candidates here.
+  /// Persisted HNSW graph.
   Hnsw,
 }
 
@@ -94,43 +108,16 @@ pub fn validate_vector(value: &[f32], dim: usize) -> Result<()> {
 /// Distance between two equally dimensioned vectors.
 ///
 /// Callers validate both sides first, so the kernel only performs arithmetic.
-#[must_use]
-pub fn distance(metric: VectorMetric, left: &[f32], right: &[f32]) -> f64 {
-  match metric {
-    VectorMetric::Cosine => {
-      let mut dot = 0.0_f64;
-      let mut left_norm = 0.0_f64;
-      let mut right_norm = 0.0_f64;
-      for (left, right) in left.iter().zip(right) {
-        let left = f64::from(*left);
-        let right = f64::from(*right);
-        dot += left * right;
-        left_norm += left * left;
-        right_norm += right * right;
-      }
-      let denom = (left_norm * right_norm).sqrt();
-      if denom == 0.0 {
-        1.0
-      } else {
-        1.0 - (dot / denom).clamp(-1.0, 1.0)
-      }
-    }
-    VectorMetric::L2 => {
-      let mut square = 0.0_f64;
-      for (left, right) in left.iter().zip(right) {
-        let diff = f64::from(*left) - f64::from(*right);
-        square += diff * diff;
-      }
-      square.sqrt()
-    }
-    VectorMetric::Ip => {
-      let mut dot = 0.0_f64;
-      for (left, right) in left.iter().zip(right) {
-        dot += f64::from(*left) * f64::from(*right);
-      }
-      1.0 - dot
-    }
+pub fn distance(metric: VectorMetric, left: &[f32], right: &[f32]) -> Result<f64> {
+  let left = VectorFloat32Ref::from_f32(left).map_err(tuple_err)?;
+  let right = VectorFloat32Ref::from_f32(right).map_err(tuple_err)?;
+  let value = match metric {
+    VectorMetric::Cosine => left.cosine_distance(right),
+    VectorMetric::L2 => left.l2_distance(right).map(|value| value * value),
+    VectorMetric::Ip => left.negative_inner_product(right),
   }
+  .map_err(tuple_err)?;
+  Ok(value)
 }
 
 /// Decodes a little-endian `f32` blob and enforces the declared dimension.
@@ -176,4 +163,24 @@ pub fn encode_vector(value: &[f32]) -> Vec<u8> {
     out.extend_from_slice(&element.to_le_bytes());
   }
   out
+}
+
+/// Decodes one little-endian `f32` row payload without a dimension check.
+pub fn decode_vector_raw(raw: &[u8]) -> Result<Vec<f32>> {
+  if !raw.len().is_multiple_of(4) {
+    return Err(Error::Corrupt(Box::from("vector row width")));
+  }
+  Ok(
+    raw
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|chunk| f32::from_le_bytes(*chunk))
+      .collect(),
+  )
+}
+
+/// Maps a tuple codec error into the index error family.
+fn tuple_err(err: anydb_tuple::Error) -> Error {
+  Error::Index(anydb_index::Error::from(err))
 }

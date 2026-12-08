@@ -3,13 +3,19 @@
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use anydb_base::TimeoutBudget;
+use anydb_kv::{KvClient, TiKvTxn};
+
 use crate::{
   document::FieldValue,
   error::{Error, Result},
   expr::Expr,
   index::SearchIndex,
+  param::ParamBag,
+  plan::QueryCtx,
   query::ParsedQuery,
-  search::{Limit, SortOrder, SortSpec, matches_doc, validate_expr},
+  record::StoredDoc,
+  search::{Limit, SortOrder, SortSpec, validate_expr},
   value::AggValue,
 };
 
@@ -28,6 +34,10 @@ pub enum ReduceFunc {
   Min,
   /// Maximum numeric value.
   Max,
+  /// Population standard deviation.
+  StdDev,
+  /// Population variance.
+  Var,
 }
 
 impl ReduceFunc {
@@ -45,6 +55,10 @@ impl ReduceFunc {
       Some(Self::Min)
     } else if raw.eq_ignore_ascii_case("MAX") {
       Some(Self::Max)
+    } else if raw.eq_ignore_ascii_case("STDDEV") {
+      Some(Self::StdDev)
+    } else if raw.eq_ignore_ascii_case("VAR") {
+      Some(Self::Var)
     } else {
       None
     }
@@ -94,6 +108,10 @@ pub enum AggStage {
 pub struct AggPipeline {
   /// Ordered stages.
   pub stage_li: Vec<AggStage>,
+  /// Whether `WITHCURSOR` was requested.
+  pub with_cursor: bool,
+  /// Cursor batch size.
+  pub cursor_count: usize,
 }
 
 impl AggPipeline {
@@ -169,6 +187,16 @@ impl AggPipeline {
             next_arg(arg_li, &mut pos, "LOAD field")?;
           }
         }
+      } else if stage.eq_ignore_ascii_case("WITHCURSOR") {
+        pipeline.with_cursor = true;
+        if arg_li
+          .get(pos)
+          .is_some_and(|token| token.eq_ignore_ascii_case("COUNT"))
+        {
+          pos += 1;
+          pipeline.cursor_count =
+            parse_usize(next_arg(arg_li, &mut pos, "COUNT")?, "COUNT")?.max(1);
+        }
       } else {
         return Err(Error::AggregateSyntax(Box::from(format!(
           "unknown stage `{stage}`"
@@ -191,10 +219,18 @@ pub struct AggRow {
 pub struct AggregateReply {
   /// Pipeline output.
   pub row_li: Vec<AggRow>,
+  /// Cursor id when `WITHCURSOR` was requested.
+  pub cursor: Option<u64>,
 }
 
 /// Runs one aggregate pipeline over the query matches.
-pub fn aggregate(index: &SearchIndex, raw: &str, pipeline: &AggPipeline) -> Result<AggregateReply> {
+pub async fn aggregate<B: KvClient + Clone + 'static>(
+  index: &SearchIndex,
+  txn: &mut TiKvTxn<B>,
+  raw: &str,
+  pipeline: &AggPipeline,
+  budget: TimeoutBudget,
+) -> Result<AggregateReply> {
   let parsed = ParsedQuery::parse(raw)?;
   validate_expr(index, &parsed.filter)?;
   if parsed.knn.is_some() {
@@ -202,11 +238,19 @@ pub fn aggregate(index: &SearchIndex, raw: &str, pipeline: &AggPipeline) -> Resu
       "KNN is not supported by FT.AGGREGATE",
     )));
   }
-  let mut row_li = Vec::new();
-  for (&doc_id, doc) in &index.doc_map {
-    if !matches_doc(index, &parsed.filter, doc_id)? {
-      continue;
-    }
+  let param_bag = ParamBag::new();
+  let ctx = QueryCtx {
+    index,
+    tokenizer: index.schema().tokenizer,
+    infield_li: &[],
+    param_bag: &param_bag,
+    budget,
+  };
+  let node_set = ctx.eval(txn, &parsed.filter).await?;
+  let node_li: Vec<u64> = node_set.iter().collect();
+  let doc_li = load_doc_li(index, txn, &node_li).await?;
+  let mut row_li = Vec::with_capacity(doc_li.len());
+  for doc in doc_li {
     let mut value_map = BTreeMap::new();
     for (name, value) in &doc.field_map {
       let value = match value {
@@ -221,7 +265,27 @@ pub fn aggregate(index: &SearchIndex, raw: &str, pipeline: &AggPipeline) -> Resu
   for stage in &pipeline.stage_li {
     row_li = apply_stage(row_li, stage)?;
   }
-  Ok(AggregateReply { row_li })
+  Ok(AggregateReply {
+    row_li,
+    cursor: None,
+  })
+}
+
+async fn load_doc_li<B: KvClient + Clone + 'static>(
+  index: &SearchIndex,
+  txn: &mut TiKvTxn<B>,
+  node_li: &[u64],
+) -> Result<Vec<StoredDoc>> {
+  let key_li: Vec<Vec<u8>> = node_li
+    .iter()
+    .map(|node_id| index.key().doc_key(index.index_id(), *node_id))
+    .collect();
+  let raw_li = txn.batch_get(&key_li).await?;
+  let mut out = Vec::with_capacity(raw_li.len());
+  for raw in raw_li.into_iter().flatten() {
+    out.push(StoredDoc::decode(&raw)?);
+  }
+  Ok(out)
 }
 
 fn apply_stage(mut row_li: Vec<AggRow>, stage: &AggStage) -> Result<Vec<AggRow>> {
@@ -304,11 +368,17 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
       }
       AggValue::Number(seen.len() as f64)
     }
-    ReduceFunc::Sum | ReduceFunc::Avg | ReduceFunc::Min | ReduceFunc::Max => {
+    ReduceFunc::Sum
+    | ReduceFunc::Avg
+    | ReduceFunc::Min
+    | ReduceFunc::Max
+    | ReduceFunc::StdDev
+    | ReduceFunc::Var => {
       let Some(field) = &spec.field else {
         return AggValue::Null;
       };
       let mut total = 0.0_f64;
+      let mut square = 0.0_f64;
       let mut cnt = 0_usize;
       let mut extreme: Option<f64> = None;
       for row in row_li {
@@ -316,6 +386,7 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
           continue;
         };
         total += value;
+        square += value * value;
         cnt += 1;
         extreme = Some(match (extreme, spec.func) {
           (None, _) => value,
@@ -328,6 +399,14 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
         ReduceFunc::Sum => AggValue::Number(total),
         ReduceFunc::Avg if cnt > 0 => AggValue::Number(total / cnt as f64),
         ReduceFunc::Min | ReduceFunc::Max => extreme.map_or(AggValue::Null, AggValue::Number),
+        ReduceFunc::Var if cnt > 0 => {
+          AggValue::Number((square / cnt as f64) - (total / cnt as f64).powi(2))
+        }
+        ReduceFunc::StdDev if cnt > 0 => AggValue::Number(
+          ((square / cnt as f64) - (total / cnt as f64).powi(2))
+            .max(0.0)
+            .sqrt(),
+        ),
         _ => AggValue::Null,
       }
     }
@@ -443,7 +522,14 @@ fn parse_sort_item_li(item_li: &[&str]) -> Result<Vec<SortSpec>> {
 
 fn is_stage_keyword(raw: &str) -> bool {
   [
-    "GROUPBY", "REDUCE", "APPLY", "FILTER", "SORTBY", "LIMIT", "LOAD",
+    "GROUPBY",
+    "REDUCE",
+    "APPLY",
+    "FILTER",
+    "SORTBY",
+    "LIMIT",
+    "LOAD",
+    "WITHCURSOR",
   ]
   .iter()
   .any(|keyword| raw.eq_ignore_ascii_case(keyword))

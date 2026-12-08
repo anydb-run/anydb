@@ -1,8 +1,16 @@
-//! Bounded lexer and recursive-descent parser for the `FT.SEARCH` grammar.
+//! Bounded recursive-descent parser for the `FT.SEARCH` grammar.
+//!
+//! Boolean keywords are lowercase (`and`, `or`, `not`). Uppercase `AND`, `OR`
+//! and `NOT` are ordinary search terms, matching the `valkey-search` dialect.
+//! A field scope accepts an exact value, a prefix, a phrase, a numeric range,
+//! a tag union or a `VECTOR_RANGE` clause.
 
 use core::mem::take;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  lex::{Token, lex},
+};
 
 /// Maximum query nesting depth.
 pub const MAX_QUERY_DEPTH: usize = 64;
@@ -27,6 +35,27 @@ pub enum TextKind {
   Prefix(Box<str>),
   /// Exact phrase with preserved positions.
   Phrase(Box<str>),
+}
+
+/// One tag value, with an optional trailing-wildcard prefix flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagAtom {
+  /// Normalized surface value without the trailing wildcard.
+  pub value: Box<str>,
+  /// Whether the value is a prefix.
+  pub prefix: bool,
+}
+
+impl TagAtom {
+  /// Builds one exact tag.
+  #[inline]
+  #[must_use]
+  pub fn exact(value: &str) -> Self {
+    Self {
+      value: Box::from(value),
+      prefix: false,
+    }
+  }
 }
 
 /// One inclusive or exclusive numeric range bound.
@@ -64,7 +93,16 @@ pub enum QueryExpr {
     /// Tag field.
     field: Box<str>,
     /// Accepted tag values.
-    tag_li: Vec<Box<str>>,
+    atom_li: Vec<TagAtom>,
+  },
+  /// Radius vector range such as `@vec:[VECTOR_RANGE 0.2 $blob]`.
+  VectorRange {
+    /// Vector field.
+    field: Box<str>,
+    /// Maximum accepted distance.
+    radius: f64,
+    /// Bound parameter name without the leading `$`.
+    param: Box<str>,
   },
   /// Every operand must match.
   And(Vec<Self>),
@@ -85,6 +123,8 @@ pub struct KnnClause {
   pub param: Box<str>,
   /// Optional score alias.
   pub alias: Option<Box<str>>,
+  /// Output field carrying the distance, defaulting to `__{field}_score`.
+  pub distance_field: Box<str>,
   /// Optional HNSW search width.
   pub ef_runtime: Option<usize>,
 }
@@ -152,26 +192,6 @@ fn scope_expr(expr: QueryExpr, field: &str) -> QueryExpr {
   }
 }
 
-/// One lexical token.
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-  LParen,
-  RParen,
-  LBracket,
-  RBracket,
-  LBrace,
-  RBrace,
-  Colon,
-  Pipe,
-  Star,
-  Minus,
-  Plus,
-  Arrow,
-  Word(Box<str>),
-  Prefix(Box<str>),
-  Quoted(Box<str>),
-}
-
 /// Appends one tag word, separated from a preceding word by a space.
 fn push_tag_part(current: &mut String, text: &str, glue: bool) {
   if !glue && !current.is_empty() {
@@ -184,153 +204,6 @@ fn push_tag_part(current: &mut String, text: &str, glue: bool) {
 fn push_tag_punct(current: &mut String, ch: char, glue: &mut bool) {
   current.push(ch);
   *glue = true;
-}
-
-fn lex(raw: &str) -> Result<Vec<Token>> {
-  let char_li: Vec<char> = raw.chars().collect();
-  let mut token_li = Vec::new();
-  let mut pos = 0_usize;
-  while pos < char_li.len() {
-    let ch = char_li[pos];
-    if ch.is_whitespace() {
-      pos += 1;
-      continue;
-    }
-    if token_li.len() >= MAX_QUERY_TOKEN {
-      return Err(Error::QueryTokenLimit);
-    }
-    let token = match ch {
-      '(' => {
-        pos += 1;
-        Token::LParen
-      }
-      ')' => {
-        pos += 1;
-        Token::RParen
-      }
-      '[' => {
-        pos += 1;
-        Token::LBracket
-      }
-      ']' => {
-        pos += 1;
-        Token::RBracket
-      }
-      '{' => {
-        pos += 1;
-        Token::LBrace
-      }
-      '}' => {
-        pos += 1;
-        Token::RBrace
-      }
-      ':' => {
-        pos += 1;
-        Token::Colon
-      }
-      '|' => {
-        pos += 1;
-        Token::Pipe
-      }
-      '*' => {
-        pos += 1;
-        Token::Star
-      }
-      '-' => {
-        pos += 1;
-        Token::Minus
-      }
-      '+' => {
-        pos += 1;
-        Token::Plus
-      }
-      '=' if char_li.get(pos + 1) == Some(&'>') => {
-        pos += 2;
-        Token::Arrow
-      }
-      '"' => {
-        pos += 1;
-        let mut out = String::new();
-        let mut closed = false;
-        while pos < char_li.len() {
-          let current = char_li[pos];
-          pos += 1;
-          if current == '"' {
-            closed = true;
-            break;
-          }
-          if current == '\\' {
-            if let Some(escaped) = char_li.get(pos) {
-              out.push(*escaped);
-              pos += 1;
-            }
-          } else {
-            out.push(current);
-          }
-        }
-        if !closed {
-          return Err(Error::QuerySyntax(Box::from("unterminated phrase")));
-        }
-        Token::Quoted(Box::from(out))
-      }
-      _ => {
-        let mut out = String::new();
-        let mut prefix = false;
-        while pos < char_li.len() {
-          let current = char_li[pos];
-          // A backslash escapes the next character outside quotes too, so a
-          // tag label can carry `|`, `}`, or other separators literally.
-          if current == '\\' {
-            pos += 1;
-            match char_li.get(pos) {
-              Some(escaped) => {
-                out.push(*escaped);
-                pos += 1;
-              }
-              None => out.push('\\'),
-            }
-            continue;
-          }
-          if current.is_whitespace()
-            || matches!(current, '(' | ')' | '[' | ']' | '{' | '}' | ':' | '|' | '"')
-            || (current == '=' && char_li.get(pos + 1) == Some(&'>'))
-          {
-            break;
-          }
-          if current == '*' {
-            let next = char_li.get(pos + 1);
-            let ends_here = next.is_none_or(|next| {
-              next.is_whitespace()
-                || matches!(next, '(' | ')' | '[' | ']' | '{' | '}' | ':' | '|' | '"')
-            });
-            if !ends_here {
-              return Err(Error::QuerySyntax(Box::from(
-                "wildcard is only allowed at the end of a term",
-              )));
-            }
-            pos += 1;
-            prefix = true;
-            break;
-          }
-          out.push(current);
-          pos += 1;
-        }
-        if out.is_empty() && !prefix {
-          return Err(Error::QuerySyntax(Box::from("unexpected character")));
-        }
-        if prefix {
-          if out.is_empty() {
-            return Err(Error::QuerySyntax(Box::from("empty prefix")));
-          }
-          Token::Prefix(Box::from(out))
-        } else {
-          Token::Word(Box::from(out))
-        }
-      }
-    };
-    token_li.push(token);
-  }
-  Ok(token_li)
 }
 
 struct Parser {
@@ -361,6 +234,10 @@ impl Parser {
     matches!(self.peek(), Some(Token::Word(word)) if word.as_ref() == expected)
   }
 
+  fn word_ci(&self, expected: &str) -> bool {
+    matches!(self.peek(), Some(Token::Word(word)) if word.eq_ignore_ascii_case(expected))
+  }
+
   fn node(&mut self) -> Result<()> {
     self.node_cnt += 1;
     if self.node_cnt > MAX_QUERY_NODE {
@@ -386,7 +263,7 @@ impl Parser {
     let first = self.parse_and()?;
     let mut item_li = vec![first];
     loop {
-      if matches!(self.peek(), Some(Token::Pipe)) || self.word_is("OR") {
+      if matches!(self.peek(), Some(Token::Pipe)) || self.word_is("or") {
         self.bump();
         item_li.push(self.parse_and()?);
       } else {
@@ -408,7 +285,7 @@ impl Parser {
     let first = self.parse_unary()?;
     let mut item_li = vec![first];
     loop {
-      if self.word_is("AND") {
+      if self.word_is("and") {
         self.bump();
         item_li.push(self.parse_unary()?);
       } else if self.starts_primary() {
@@ -432,13 +309,13 @@ impl Parser {
       Some(Token::LParen | Token::Star | Token::Quoted(_) | Token::Minus | Token::Prefix(_)) => {
         true
       }
-      Some(Token::Word(word)) => word.as_ref() != "AND" && word.as_ref() != "OR",
+      Some(Token::Word(word)) => word.as_ref() != "and" && word.as_ref() != "or",
       _ => false,
     }
   }
 
   fn parse_unary(&mut self) -> Result<QueryExpr> {
-    if self.word_is("NOT") || matches!(self.peek(), Some(Token::Minus)) {
+    if self.word_is("not") || matches!(self.peek(), Some(Token::Minus)) {
       self.bump();
       self.enter()?;
       let inner = self.parse_unary()?;
@@ -493,7 +370,7 @@ impl Parser {
         Some(Token::Colon) => self.parse_scoped(Box::from(field)),
         _ => Err(Error::QuerySyntax(Box::from("field name requires `:`"))),
       }
-    } else if word.as_ref() == "AND" || word.as_ref() == "OR" || word.as_ref() == "NOT" {
+    } else if word.as_ref() == "and" || word.as_ref() == "or" || word.as_ref() == "not" {
       Err(Error::QuerySyntax(Box::from("dangling boolean operator")))
     } else {
       self.node()?;
@@ -507,7 +384,12 @@ impl Parser {
   fn parse_scoped(&mut self, field: Box<str>) -> Result<QueryExpr> {
     match self.peek() {
       Some(Token::LBracket) => {
-        let (min, max) = self.parse_range()?;
+        self.bump();
+        if self.word_ci("VECTOR_RANGE") {
+          self.bump();
+          return self.parse_vector_range(field);
+        }
+        let (min, max) = self.parse_range_body()?;
         self.node()?;
         Ok(QueryExpr::NumericRange { field, min, max })
       }
@@ -525,9 +407,9 @@ impl Parser {
       }
       Some(Token::LBrace) => {
         self.bump();
-        let tag_li = self.parse_tag_li()?;
+        let atom_li = self.parse_tag_li()?;
         self.node()?;
-        Ok(QueryExpr::TagAny { field, tag_li })
+        Ok(QueryExpr::TagAny { field, atom_li })
       }
       Some(Token::Quoted(_)) => match self.bump() {
         Some(Token::Quoted(text)) => {
@@ -552,9 +434,14 @@ impl Parser {
       Some(Token::Word(_)) => match self.bump() {
         Some(Token::Word(word)) => {
           self.node()?;
+          let kind = if word.as_ref() == "*" {
+            return Err(Error::QuerySyntax(Box::from("empty field prefix")));
+          } else {
+            TextKind::Term(word)
+          };
           Ok(QueryExpr::Text {
             field: Some(field),
-            kind: TextKind::Term(word),
+            kind,
           })
         }
         _ => Err(Error::QuerySyntax(Box::from("invalid field value"))),
@@ -564,11 +451,41 @@ impl Parser {
     }
   }
 
-  fn parse_range(&mut self) -> Result<RangeBound> {
-    match self.bump() {
-      Some(Token::LBracket) => {}
-      _ => return Err(Error::QuerySyntax(Box::from("numeric range requires `[`"))),
+  fn parse_vector_range(&mut self, field: Box<str>) -> Result<QueryExpr> {
+    let radius = match self.bump() {
+      Some(Token::Word(word)) => word
+        .parse::<f64>()
+        .map_err(|_| Error::QuerySyntax(Box::from("invalid VECTOR_RANGE radius")))?,
+      _ => return Err(Error::QuerySyntax(Box::from("missing VECTOR_RANGE radius"))),
+    };
+    if !radius.is_finite() || radius < 0.0 {
+      return Err(Error::QuerySyntax(Box::from("invalid VECTOR_RANGE radius")));
     }
+    let param = match self.bump() {
+      Some(Token::Word(word)) => word
+        .strip_prefix('$')
+        .filter(|name| !name.is_empty())
+        .map(Box::from)
+        .ok_or_else(|| Error::QuerySyntax(Box::from("VECTOR_RANGE requires `$`")))?,
+      _ => {
+        return Err(Error::QuerySyntax(Box::from(
+          "missing VECTOR_RANGE parameter",
+        )));
+      }
+    };
+    match self.bump() {
+      Some(Token::RBracket) => {}
+      _ => return Err(Error::QuerySyntax(Box::from("unterminated VECTOR_RANGE"))),
+    }
+    self.node()?;
+    Ok(QueryExpr::VectorRange {
+      field,
+      radius,
+      param,
+    })
+  }
+
+  fn parse_range_body(&mut self) -> Result<RangeBound> {
     let min = self.parse_bound()?;
     let max = self.parse_bound()?;
     let close_exclusive = match self.bump() {
@@ -622,23 +539,31 @@ impl Parser {
     }))
   }
 
-  fn parse_tag_li(&mut self) -> Result<Vec<Box<str>>> {
-    let mut tag_li = Vec::new();
+  fn parse_tag_li(&mut self) -> Result<Vec<TagAtom>> {
+    let mut atom_li = Vec::new();
     let mut current = String::new();
+    let mut prefix = false;
     // Punctuation glues the next tag word to the current label.
     let mut glue = false;
     loop {
       match self.bump() {
         Some(Token::RBrace) => {
           if !current.is_empty() {
-            tag_li.push(Box::from(take(&mut current)));
+            atom_li.push(TagAtom {
+              value: Box::from(take(&mut current)),
+              prefix,
+            });
           }
           break;
         }
         Some(Token::Pipe) => {
           if !current.is_empty() {
-            tag_li.push(Box::from(take(&mut current)));
+            atom_li.push(TagAtom {
+              value: Box::from(take(&mut current)),
+              prefix,
+            });
           }
+          prefix = false;
           glue = false;
         }
         Some(Token::Word(word)) => {
@@ -647,7 +572,7 @@ impl Parser {
         }
         Some(Token::Prefix(word)) => {
           push_tag_part(&mut current, &word, glue);
-          current.push('*');
+          prefix = true;
           glue = false;
         }
         Some(Token::Quoted(word)) => {
@@ -665,10 +590,10 @@ impl Parser {
         _ => return Err(Error::QuerySyntax(Box::from("unterminated tag union"))),
       }
     }
-    if tag_li.is_empty() {
+    if atom_li.is_empty() {
       return Err(Error::QuerySyntax(Box::from("empty tag union")));
     }
-    Ok(tag_li)
+    Ok(atom_li)
   }
 
   fn parse_knn(&mut self) -> Result<KnnClause> {
@@ -676,10 +601,10 @@ impl Parser {
       Some(Token::LBracket) => {}
       _ => return Err(Error::QuerySyntax(Box::from("KNN requires `[`"))),
     }
-    match self.bump() {
-      Some(Token::Word(word)) if word.eq_ignore_ascii_case("KNN") => {}
-      _ => return Err(Error::QuerySyntax(Box::from("expected KNN"))),
+    if !self.word_ci("KNN") {
+      return Err(Error::QuerySyntax(Box::from("expected KNN")));
     }
+    self.bump();
     let k = match self.bump() {
       Some(Token::Word(word)) => word
         .parse::<usize>()
@@ -689,7 +614,7 @@ impl Parser {
     if k == 0 || k > MAX_KNN_K {
       return Err(Error::QuerySyntax(Box::from("KNN k out of range")));
     }
-    let field = match self.bump() {
+    let field: Box<str> = match self.bump() {
       Some(Token::Word(word)) => match word.strip_prefix('@') {
         Some(field) if !field.is_empty() => Box::from(field),
         _ => return Err(Error::QuerySyntax(Box::from("KNN requires a vector field"))),
@@ -738,11 +663,15 @@ impl Parser {
         _ => return Err(Error::QuerySyntax(Box::from("invalid KNN attribute"))),
       }
     }
+    let distance_field = alias
+      .clone()
+      .unwrap_or_else(|| Box::from(format!("__{}_score", field.as_ref())));
     Ok(KnnClause {
       k,
       field,
       param,
       alias,
+      distance_field,
       ef_runtime,
     })
   }

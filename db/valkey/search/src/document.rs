@@ -1,5 +1,6 @@
 //! Document values delivered to the index and returned by `FT.SEARCH`.
 
+use core::str;
 use std::collections::BTreeMap;
 
 /// One typed field value of a document.
@@ -58,23 +59,35 @@ impl FieldValue {
 /// One document row indexed under a registered index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
-  /// Stable document number inside the index.
+  /// Stable document number owned by the caller.
   pub doc_id: u64,
-  /// User-facing document key returned by search.
-  pub key: Box<str>,
+  /// Binary-safe user-facing document key returned by search.
+  pub key: Box<[u8]>,
   /// Stored field values; fields absent from the schema stay for `RETURN`.
   pub field_map: BTreeMap<Box<str>, FieldValue>,
 }
 
 impl Document {
-  /// Starts an empty document.
+  /// Starts an empty document with a UTF-8 key.
   #[must_use]
   pub fn new(doc_id: u64, key: &str) -> Self {
+    Self::new_bytes(doc_id, key.as_bytes().to_vec())
+  }
+
+  /// Starts an empty document with a binary-safe key.
+  #[must_use]
+  pub fn new_bytes(doc_id: u64, key: Vec<u8>) -> Self {
     Self {
       doc_id,
-      key: Box::from(key),
+      key: key.into_boxed_slice(),
       field_map: BTreeMap::new(),
     }
+  }
+
+  /// UTF-8 view of the key, if it is valid UTF-8.
+  #[must_use]
+  pub fn key_str(&self) -> Option<&str> {
+    str::from_utf8(&self.key).ok()
   }
 
   /// Inserts one already typed field value.
