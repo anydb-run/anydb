@@ -17,8 +17,8 @@ use anydb_kv::KvBackend;
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
-  AnyDbConfig, Error, Result, RuntimeCdcFeed, advance_gc_with_backend,
-  coalesce_batch_invalidation_li,
+  AnyDbConfig, Error, Result, RuntimeCdcFeed,
+  runtime::{advance_gc_with_backend, coalesce_batch_invalidation_li},
 };
 use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};

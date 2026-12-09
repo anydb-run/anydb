@@ -113,12 +113,13 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
 /// [`PgReplSource`] borrows both the decoding state and the sink for the
 /// lifetime of one batch. A static module association such as
 /// `EngineModuleSpi::ReplSource` needs a self-contained value instead, so this
-/// wrapper owns the state, the sink and the durable checkpoint and delegates
-/// every batch to a short-lived [`PgReplSource`].
+/// wrapper owns the state and the sink and delegates every batch to a
+/// short-lived [`PgReplSource`]. The applied LSN of `state` is the single
+/// source of truth for [`ReplSourceSpi::checkpoint`], so a batch that fails
+/// after committing some of its transactions never reports a stale position.
 pub struct PgOwnedReplSource<S: InboundSink> {
   state: InboundState,
   sink: S,
-  checkpoint: u64,
 }
 
 impl<S: InboundSink> PgOwnedReplSource<S> {
@@ -132,7 +133,6 @@ impl<S: InboundSink> PgOwnedReplSource<S> {
     Self {
       state: InboundState::with_applied_lsn(PgOutputVersion::V4, resume_lsn),
       sink,
-      checkpoint: resume_lsn,
     }
   }
 
@@ -158,14 +158,13 @@ impl<S: InboundSink> ReplSourceSpi for PgOwnedReplSource<S> {
     batch: &'b PgReplBatch<'b>,
     abort: &'b AbortToken,
   ) -> BaseResult<u64> {
-    self.checkpoint = PgReplSource::new(&mut self.state, &mut self.sink)
+    PgReplSource::new(&mut self.state, &mut self.sink)
       .apply_batch(batch, abort)
-      .await?;
-    Ok(self.checkpoint)
+      .await
   }
 
   #[inline]
   fn checkpoint(&self) -> u64 {
-    self.checkpoint
+    self.state.applied_lsn()
   }
 }

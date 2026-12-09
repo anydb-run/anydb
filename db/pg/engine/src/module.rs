@@ -16,6 +16,7 @@ use crate::{
 };
 
 /// Statically registered PostgreSQL module.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PgModule;
 
 impl EngineModuleSpi for PgModule {

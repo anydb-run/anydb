@@ -24,11 +24,11 @@ type PgConn<S, R> = SessionSeed<S, R>;
 /// Protocol handler the generic driver drives.
 pub struct PgHandler<S, R, A, H, O> {
   /// Shared server state.
-  pub server: Rc<Server<S, R, A, H>>,
+  pub(super) server: Rc<Server<S, R, A, H>>,
   /// Engine-side session opener.
-  pub open: Mutex<O>,
+  pub(super) open: Mutex<O>,
   /// Startup negotiation tuning of the listener.
-  pub net: NetCfg,
+  pub(super) net: NetCfg,
 }
 
 impl<S, R, A, H, O> ProtocolServerSpi for PgHandler<S, R, A, H, O>
@@ -170,9 +170,9 @@ where
 }
 
 /// Lifecycle hook that releases slots and terminates parked connections.
-pub struct PgHook<S, R, A, H> {
+pub(super) struct PgHook<S, R, A, H> {
   /// Shared server state.
-  pub server: Rc<Server<S, R, A, H>>,
+  pub(super) server: Rc<Server<S, R, A, H>>,
 }
 
 impl<S, R, A, H, O> CoreHook<PgHandler<S, R, A, H, O>> for PgHook<S, R, A, H>

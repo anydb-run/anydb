@@ -58,7 +58,8 @@ use crate::{
 mod handler;
 mod login;
 
-pub use handler::{PgHandler, PgHook};
+pub use handler::PgHandler;
+use handler::PgHook;
 
 /// Creates the engine-side handles of one authenticated session.
 pub trait SessionOpenSpi {

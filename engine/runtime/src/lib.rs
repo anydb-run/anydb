@@ -24,10 +24,6 @@ pub mod sql_runtime;
 pub use config::{AnyDbConfig, BackoffCfg, ColdStoreCfg, GrpcCompression, GrpcCompressionCfg};
 pub use error::{Error, Result};
 pub use metric::RuntimeMetric;
-pub use runtime::{
-  CoreClusterRuntime, CoreKeyspaceSet, RuntimeCdcFeed, SafePointRegistration,
-  advance_gc_with_backend, coalesce_batch_invalidation_li, compression_cfg, delete_gc_barrier,
-  set_gc_barrier, sys_meta_cfg, unique_node_id,
-};
+pub use runtime::{CoreClusterRuntime, CoreKeyspaceSet, RuntimeCdcFeed, SafePointRegistration};
 #[cfg(feature = "sql")]
 pub use sql_runtime::SqlRuntimeEnv;

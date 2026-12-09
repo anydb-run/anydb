@@ -14,8 +14,8 @@ use anydb_engine_spi::{
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
   ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
-  PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend, ReplConfig, ReplWrite,
-  Result, SlotState, StreamSetup, StreamingMode, slot_key,
+  PgOwnedReplSource, PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend,
+  ReplConfig, ReplWrite, Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
 use anydb_store::encode_row;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
@@ -329,6 +329,11 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
 struct RecordSink {
   begin_li: Vec<u64>,
   commit_cnt: usize,
+  /// Commit ordinal that returns an injected storage failure; zero disables it.
+  fail_commit_at: usize,
+  /// Commit ordinal after which the shared abort source triggers.
+  abort_after_commit_at: usize,
+  abort: Option<Rc<AbortSource>>,
 }
 
 impl InboundSink for RecordSink {
@@ -339,6 +344,14 @@ impl InboundSink for RecordSink {
 
   async fn commit(&mut self) -> Result<()> {
     self.commit_cnt += 1;
+    if self.commit_cnt == self.fail_commit_at {
+      return Err(Error::Protocol("injected commit failure".into()));
+    }
+    if self.commit_cnt == self.abort_after_commit_at
+      && let Some(abort) = &self.abort
+    {
+      abort.abort();
+    }
     Ok(())
   }
 
@@ -438,6 +451,134 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
       .block_on(source.apply_batch(&local_batch, &abort))
       .is_err()
   );
+}
+
+/// Encodes one `Begin` frame carrying `final_lsn`.
+fn begin_frame(final_lsn: u64) -> Vec<u8> {
+  let mut frame = Vec::new();
+  PgOutputMsg::Begin {
+    final_lsn,
+    commit_time: 1,
+    xid: 1,
+  }
+  .encode(PgOutputVersion::V4, &mut frame)
+  .expect("encode begin");
+  frame
+}
+
+/// Encodes one `Commit` frame spanning `commit_lsn..end_lsn`.
+fn commit_frame(commit_lsn: u64, end_lsn: u64) -> Vec<u8> {
+  let mut frame = Vec::new();
+  PgOutputMsg::Commit {
+    flag: 0,
+    commit_lsn,
+    end_lsn,
+    commit_time: 1,
+  }
+  .encode(PgOutputVersion::V4, &mut frame)
+  .expect("encode commit");
+  frame
+}
+
+/// Wraps encoded records in a replica-tagged batch.
+fn tagged_batch<'a>(record_li: &'a [&'a [u8]]) -> PgReplBatch<'a> {
+  PgReplBatch {
+    source_tag: ReplicaTag::new(REPL_SOURCE_TAG).expect("valid tag"),
+    record_li,
+    checkpoint_lsn: 0,
+  }
+}
+
+#[test]
+fn owned_source_advances_the_checkpoint_on_commit() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let mut source = PgOwnedReplSource::new(RecordSink::default(), 0);
+  let abort = AbortSource::new().token();
+  let begin = begin_frame(100);
+  let commit = commit_frame(100, 101);
+  let record_li = [begin.as_slice(), commit.as_slice()];
+  let checkpoint = runtime
+    .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+    .expect("apply batch");
+  assert_eq!(checkpoint, 101);
+  assert_eq!(source.checkpoint(), 101);
+  assert_eq!(source.checkpoint(), source.applied_lsn());
+}
+
+#[test]
+fn owned_source_keeps_the_checkpoint_on_an_open_transaction() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let mut source = PgOwnedReplSource::new(RecordSink::default(), 7);
+  let abort = AbortSource::new().token();
+  let begin = begin_frame(100);
+  let record_li = [begin.as_slice()];
+  let checkpoint = runtime
+    .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+    .expect("apply batch");
+  assert_eq!(checkpoint, 7);
+  assert_eq!(source.checkpoint(), 7);
+  assert_eq!(source.checkpoint(), source.applied_lsn());
+}
+
+#[test]
+fn owned_source_tracks_the_applied_lsn_after_a_partial_batch() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let sink = RecordSink {
+    fail_commit_at: 2,
+    ..Default::default()
+  };
+  let mut source = PgOwnedReplSource::new(sink, 0);
+  let abort = AbortSource::new().token();
+  let begin_1 = begin_frame(100);
+  let commit_1 = commit_frame(100, 101);
+  let begin_2 = begin_frame(200);
+  let commit_2 = commit_frame(200, 201);
+  let record_li = [
+    begin_1.as_slice(),
+    commit_1.as_slice(),
+    begin_2.as_slice(),
+    commit_2.as_slice(),
+  ];
+  assert!(
+    runtime
+      .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+      .is_err()
+  );
+  // The first transaction committed before the injected failure, so the
+  // checkpoint must report its LSN instead of the pre-batch position.
+  assert_eq!(source.checkpoint(), 101);
+  assert_eq!(source.checkpoint(), source.applied_lsn());
+}
+
+#[test]
+fn owned_source_tracks_the_applied_lsn_after_a_mid_batch_abort() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let abort = Rc::new(AbortSource::new());
+  let sink = RecordSink {
+    abort_after_commit_at: 1,
+    abort: Some(Rc::clone(&abort)),
+    ..Default::default()
+  };
+  let mut source = PgOwnedReplSource::new(sink, 0);
+  let token = abort.token();
+  let begin_1 = begin_frame(100);
+  let commit_1 = commit_frame(100, 101);
+  let begin_2 = begin_frame(200);
+  let commit_2 = commit_frame(200, 201);
+  let record_li = [
+    begin_1.as_slice(),
+    commit_1.as_slice(),
+    begin_2.as_slice(),
+    commit_2.as_slice(),
+  ];
+  assert!(
+    runtime
+      .block_on(source.apply_batch(&tagged_batch(&record_li), &token))
+      .is_err()
+  );
+  assert!(abort.is_aborted());
+  assert_eq!(source.checkpoint(), 101);
+  assert_eq!(source.checkpoint(), source.applied_lsn());
 }
 
 fn frame_message_li(body_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {

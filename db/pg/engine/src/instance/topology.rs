@@ -11,7 +11,8 @@ use anydb_engine_spi::UsageSinkSpi;
 use anydb_pg_proto::ServerSecret;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
-  AnyDbConfig, Error, Result, advance_gc_with_backend, coalesce_batch_invalidation_li,
+  AnyDbConfig, Error, Result,
+  runtime::{advance_gc_with_backend, coalesce_batch_invalidation_li},
 };
 use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
