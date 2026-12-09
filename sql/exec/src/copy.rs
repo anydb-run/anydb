@@ -13,10 +13,11 @@ use hio::sync::Mutex;
 use jiff::Timestamp;
 
 use crate::{
-  chunk::{DataChunk, DataRow},
+  chunk::{DataChunk, DataRow, ensure_work_mem},
   context::ExecContext,
   dml::{
-    ConflictProbe, compile_probe_li, fresh_row, handle_of_row, unique_conflict, unique_probe_key_li,
+    ArbiterFilter, ConflictProbe, compile_probe_li, eval_pred_row, fresh_row, handle_of_row,
+    unique_conflict, unique_probe_key_li,
   },
   error::{Error, Result},
   eval::SysViewHostSpi,
@@ -27,3 +28,5 @@ use crate::{
 include!("copy/format.rs");
 
 include!("copy/parse.rs");
+
+include!("copy/to.rs");

@@ -533,6 +533,48 @@ fn visit_plan_node(
   }
 }
 
+/// Collects subqueries nested inside data-modifying nodes whose subtree reads
+/// an enclosing row.
+///
+/// An `INSERT`, `UPDATE`, `DELETE` or `MERGE` clause binds its target columns
+/// as depth-1 `OuterRef`s, so such a subquery must run per locked row instead
+/// of being pre-evaluated once by [`crate::CompiledDag`]'s subquery wrapper.
+pub fn dml_correlated_subquery_li(plan: &PlanRef<'_>, root: PlanId) -> Vec<SubqueryRef> {
+  let mut out = Vec::new();
+  let mut visited = HashSet::default();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if !visited.insert(id) {
+      continue;
+    }
+    let Some(node) = plan.node(id) else {
+      continue;
+    };
+    let mut expr_li = Vec::new();
+    visit_plan_node(plan, id, node, |expr| expr_li.push(expr), &mut stack);
+    if !matches!(
+      node,
+      PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
+    ) {
+      continue;
+    }
+    for expr in expr_li {
+      let mut sub_li = Vec::new();
+      collect_expr_subquery_li(plan, expr, &mut sub_li);
+      for reference in sub_li {
+        if plan_uses_outer(plan, reference.plan)
+          && !out
+            .iter()
+            .any(|existing: &SubqueryRef| existing.plan == reference.plan)
+        {
+          out.push(reference);
+        }
+      }
+    }
+  }
+  out
+}
+
 fn collect_plan_subquery_li(plan: &PlanRef<'_>, root: PlanId, out: &mut Vec<SubqueryRef>) {
   let mut visited = HashSet::default();
   let mut stack = vec![root];

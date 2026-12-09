@@ -160,6 +160,21 @@ const INSERT_HOST_ORDER: &[&str] = &[
   "after_stmt",
 ];
 
+/// `UPDATE`/`DELETE` locate the physical leaf before locking and route the
+/// rewritten row again before writing.
+const ROUTED_HOST_ORDER: &[&str] = &[
+  "before_stmt",
+  "route",
+  "before_row",
+  "generated",
+  "check",
+  "route",
+  "fk",
+  "index",
+  "after_row",
+  "after_stmt",
+];
+
 #[test]
 fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -239,7 +254,7 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
     };
     let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
-    assert_eq!(log.borrow().as_slice(), HOST_ORDER);
+    assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -276,7 +291,7 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
     };
     let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
-    assert_eq!(log.borrow().as_slice(), HOST_ORDER);
+    assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

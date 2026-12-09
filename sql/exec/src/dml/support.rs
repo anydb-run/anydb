@@ -180,7 +180,9 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi>(
   let item_li = &returning.item_li;
   let mut row = Vec::with_capacity(item_li.len());
   if returning.old_new {
-    let mut combined = Vec::with_capacity(old_row.len() + new_row.len());
+    let sys_len = returning.sys_col_li.len();
+    let mut combined =
+      Vec::with_capacity(old_row.len() + new_row.len() + sys_len.saturating_mul(2));
     combined.extend_from_slice(old_row);
     append_sys_col(&mut combined, &returning.sys_col_li, tail.sys);
     combined.extend_from_slice(new_row);
@@ -189,10 +191,17 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi>(
       row.push(eval_row_async(ctx, |ctx| item.eval_in(&combined, ctx)).await?);
     }
   } else {
-    let mut source = match tail.side {
-      BareSide::Old => old_row.to_vec(),
-      BareSide::New => new_row.to_vec(),
+    let side = match tail.side {
+      BareSide::Old => old_row,
+      BareSide::New => new_row,
     };
+    let mut source = Vec::with_capacity(
+      side
+        .len()
+        .saturating_add(returning.sys_col_li.len())
+        .saturating_add(tail.extra.len()),
+    );
+    source.extend_from_slice(side);
     append_sys_col(&mut source, &returning.sys_col_li, tail.sys);
     source.extend_from_slice(tail.extra);
     for item in item_li {
@@ -369,8 +378,8 @@ struct ReplaceSpec<'a> {
 /// `fresh` is the latest committed payload read under the write lock, decoded
 /// against the full table projection. The replacement merges the assigned
 /// columns over that payload, so a projection narrower than the table never
-/// falls back to the catalog default for an untouched column. Returns `false`
-/// when the row no longer exists.
+/// falls back to the catalog default for an untouched column. Returns the
+/// stored handle, or `None` when the row no longer exists.
 async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
   spec: &ReplaceSpec<'_>,
   txn: &mut SqlTxn,
@@ -378,7 +387,7 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
   new_row: &[OwnedDatum],
   fresh: &FreshRow,
   ctx: &mut ExecContext<D, P>,
-) -> Result<bool> {
+) -> Result<Option<Handle>> {
   let full = spec.store.full_projection();
   let (value_li, probe_row) = if spec.projection == full.as_slice() {
     (value_li_of(spec.projection, new_row), new_row.to_vec())
@@ -404,6 +413,7 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
       row: (&probe_row, &full),
       locked: false,
       prefetch: None,
+      arbiter: ArbiterFilter::All,
     },
     ctx,
   )
@@ -419,14 +429,15 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
     handle_of_row(spec.store, spec.projection, new_row, spec.pk_col_li)?
   };
   if &new_handle == old_handle {
-    return ctx
+    let updated = ctx
       .race(
         spec
           .store
           .update_with_old(txn, old_handle, &value_li, Some(&fresh.raw)),
       )
       .await?
-      .map_err(Error::Store);
+      .map_err(Error::Store)?;
+    return Ok(updated.then(|| old_handle.clone()));
   }
   if !txn.can_pipeline() {
     let key = spec.store.row_key(&new_handle);
@@ -450,11 +461,11 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi>(
     .await?
     .map_err(Error::Store)?;
   if !deleted {
-    return Ok(false);
+    return Ok(None);
   }
   spec
     .store
     .insert(txn, &new_handle, &value_li)
     .map_err(Error::Store)?;
-  Ok(true)
+  Ok(Some(new_handle))
 }

@@ -102,7 +102,6 @@ pub struct CorrelatedSubqueryExec {
   outer: OuterRowCell,
   parent_outer: Option<OuterRowCell>,
   subquery: SubqueryCell,
-  key_buf: Vec<u8>,
 }
 
 /// Configuration for building [`CorrelatedSubqueryExec`].
@@ -247,6 +246,104 @@ async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi>(
   Ok(())
 }
 
+/// Evaluates every correlated subquery plan over one outer row and publishes
+/// the results into `subquery`, keyed by each plan's slot index.
+///
+/// The enclosing-row stack is rebuilt only when a plan actually reads an
+/// outer cell, so hash-decorrelated plans never clone the row.
+pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi>(
+  plan_li: &mut [CorrelatedSubqueryPlan],
+  outer: &OuterRowCell,
+  parent_outer: Option<&OuterRowCell>,
+  subquery: &SubqueryCell,
+  row: &[OwnedDatum],
+  ctx: &mut ExecContext<D, P>,
+) -> Result<()> {
+  let mut key_buf = Vec::new();
+  let need_outer = plan_li.iter().any(CorrelatedSubqueryPlan::uses_outer_cell);
+  if need_outer {
+    let parent_len = parent_outer.map_or(0, |item| item.borrow().len());
+    let mut stack = Vec::with_capacity(1usize.saturating_add(parent_len));
+    stack.push(row.to_vec());
+    if let Some(parent) = parent_outer {
+      stack.extend(parent.borrow().iter().cloned());
+    }
+    *outer.borrow_mut() = stack;
+  }
+  for plan in plan_li.iter_mut() {
+    ctx.checkpoint().await?;
+    let value = match &mut plan.mode {
+      CorrelatedExecMode::PerRow(factory) => {
+        let mut child = (factory)()?;
+        let row_li = match plan.kind {
+          SubqueryKind::Scalar => collect_bounded_async(&mut child, ctx, 2).await?,
+          SubqueryKind::Exists => collect_bounded_async(&mut child, ctx, 1).await?,
+          SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Array => {
+            Box::pin(collect_all_async(&mut child, ctx)).await?
+          }
+        };
+        match plan.kind {
+          SubqueryKind::Scalar => {
+            if row_li.len() > 1 {
+              return Err(Error::CardinalityViolation(
+                "more than one row returned by a subquery used as an expression",
+              ));
+            }
+            row_li
+              .first()
+              .and_then(|values| values.first())
+              .cloned()
+              .unwrap_or(OwnedDatum::Null)
+          }
+          SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+          SubqueryKind::In => match plan.left_li.first() {
+            Some(left) => {
+              let left_value = left.eval_in(row, ctx)?;
+              in_value(&left_value, &row_li)
+            }
+            None => OwnedDatum::Null,
+          },
+          SubqueryKind::RowIn => row_in_value(&plan.left_li, row, &row_li, ctx)?,
+          SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
+        }
+      }
+      CorrelatedExecMode::HashExists(exists) => {
+        Box::pin(init_decorrelated_exists(exists, ctx)).await?;
+        let hit = if encode_outer_key_into(&exists.outer_key_li, row, &mut key_buf, ctx)? {
+          exists
+            .set
+            .as_ref()
+            .is_some_and(|set| set.contains(key_buf.as_slice()))
+        } else {
+          false
+        };
+        OwnedDatum::Bool(hit)
+      }
+      CorrelatedExecMode::HashScalarAgg(agg) => {
+        Box::pin(init_decorrelated_scalar_agg(agg, ctx)).await?;
+        if encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx)? {
+          agg
+            .result_map
+            .as_ref()
+            .and_then(|map| map.get(key_buf.as_slice()))
+            .cloned()
+            .unwrap_or_else(|| agg.empty_value.clone())
+        } else {
+          agg.empty_value.clone()
+        }
+      }
+    };
+    let mut guard = subquery.borrow_mut();
+    if guard.len() <= plan.index {
+      guard.resize(plan.index.saturating_add(1), OwnedDatum::Null);
+    }
+    if let Some(slot) = guard.get_mut(plan.index) {
+      *slot = value;
+    }
+  }
+  Ok(())
+}
+
 impl CorrelatedSubqueryExec {
   /// Creates the operator.
   pub fn new(spec: CorrelatedSubquerySpec) -> Self {
@@ -258,7 +355,6 @@ impl CorrelatedSubqueryExec {
       outer: spec.outer,
       parent_outer: spec.parent_outer,
       subquery: spec.subquery,
-      key_buf: Vec::new(),
     }
   }
 
@@ -266,97 +362,19 @@ impl CorrelatedSubqueryExec {
     &mut self,
     ctx: &mut ExecContext<D, P>,
   ) -> Result<Option<DataChunk>> {
-    let need_outer = self
-      .plan_li
-      .iter()
-      .any(CorrelatedSubqueryPlan::uses_outer_cell);
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       let row_li = chunk.into_row_li();
       let mut out_li = Vec::with_capacity(row_li.len());
       for row in row_li {
-        if need_outer {
-          let parent_len = self.parent_outer.as_ref().map_or(0, |p| p.borrow().len());
-          let mut stack = Vec::with_capacity(1 + parent_len);
-          stack.push(row.clone());
-          if let Some(parent) = &self.parent_outer {
-            stack.extend(parent.borrow().iter().cloned());
-          }
-          *self.outer.borrow_mut() = stack;
-        }
-        for plan in &mut self.plan_li {
-          ctx.checkpoint().await?;
-          let value = match &mut plan.mode {
-            CorrelatedExecMode::PerRow(factory) => {
-              let mut child = (factory)()?;
-              let row_li = match plan.kind {
-                SubqueryKind::Scalar => collect_bounded_async(&mut child, ctx, 2).await?,
-                SubqueryKind::Exists => collect_bounded_async(&mut child, ctx, 1).await?,
-                SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Array => {
-                  Box::pin(collect_all_async(&mut child, ctx)).await?
-                }
-              };
-              match plan.kind {
-                SubqueryKind::Scalar => {
-                  if row_li.len() > 1 {
-                    return Err(Error::CardinalityViolation(
-                      "more than one row returned by a subquery used as an expression",
-                    ));
-                  }
-                  row_li
-                    .first()
-                    .and_then(|r| r.first())
-                    .cloned()
-                    .unwrap_or(OwnedDatum::Null)
-                }
-                SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
-                SubqueryKind::In => match plan.left_li.first() {
-                  Some(left) => {
-                    let left_value = left.eval_in(&row, ctx)?;
-                    in_value(&left_value, &row_li)
-                  }
-                  None => OwnedDatum::Null,
-                },
-                SubqueryKind::RowIn => {
-                  row_in_value(&plan.left_li, &row, &row_li, ctx)?
-                }
-                SubqueryKind::Array => array_value(plan.elem_ty, &row_li)?,
-              }
-            }
-            CorrelatedExecMode::HashExists(exists) => {
-              Box::pin(init_decorrelated_exists(exists, ctx)).await?;
-              let hit =
-                if encode_outer_key_into(&exists.outer_key_li, &row, &mut self.key_buf, ctx)? {
-                  exists
-                    .set
-                    .as_ref()
-                    .is_some_and(|set| set.contains(self.key_buf.as_slice()))
-                } else {
-                  false
-                };
-              OwnedDatum::Bool(hit)
-            }
-            CorrelatedExecMode::HashScalarAgg(agg) => {
-              Box::pin(init_decorrelated_scalar_agg(agg, ctx)).await?;
-              if encode_outer_key_into(&agg.outer_key_li, &row, &mut self.key_buf, ctx)? {
-                agg
-                  .result_map
-                  .as_ref()
-                  .and_then(|map| map.get(self.key_buf.as_slice()))
-                  .cloned()
-                  .unwrap_or_else(|| agg.empty_value.clone())
-              } else {
-                agg.empty_value.clone()
-              }
-            }
-          };
-          let mut guard = self.subquery.borrow_mut();
-          if guard.len() <= plan.index {
-            guard.resize(plan.index.saturating_add(1), OwnedDatum::Null);
-          }
-          if let Some(slot) = guard.get_mut(plan.index) {
-            *slot = value;
-          }
-        }
+        eval_correlated_plan_li(
+          &mut self.plan_li,
+          &self.outer,
+          self.parent_outer.as_ref(),
+          &self.subquery,
+          &row,
+          ctx,
+        )
+        .await?;
         match &self.mode {
           CorrelatedMode::Filter(pred) => {
             if eval_row_async(ctx, |ctx| pred.matches_in(&row, ctx)).await? {

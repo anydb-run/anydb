@@ -18,15 +18,21 @@ use anydb_catalog::{
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat,
-  CopyFromExec, CopyToExec, DataRow, DeleteCfg, DeleteExec, DmlEvent, DmlHost, DmlHostSpi,
-  ExecContext, InsertCfg, InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen,
-  NoSysViewProvider, PartitionTarget, PhysExec, Predicate, Result as ExecResult, ReturningSpec,
-  ScalarExpr, UpdateCfg, UpdateExec, ValuesExec, copy_to_text, decode_analyze_resp,
-  deferred_auto_id, encode_pk_handle_for_col_li, parse_copy, pk_handle_of_value, stats_key,
+  CopyFromExec, CopyToExec, CorrelatedExecMode, CorrelatedSubqueryPlan, DataRow, DeleteCfg,
+  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHost, DmlHostSpi, ExecContext, InsertCfg,
+  InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, NoSysViewProvider, OuterRowCell,
+  PartitionTarget, PhysExec, Predicate, Result as ExecResult, ReturningSpec, ScalarExpr, SlotValue,
+  SubqueryCell, SubqueryFactory, UpdateCfg, UpdateExec, ValuesExec, copy_to_text,
+  decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li, parse_copy,
+  pk_handle_of_value, stats_key,
 };
-use anydb_index::Handle;
+use anydb_expr::{ExprId, ExprNode};
+use anydb_index::{Handle, encode_expr};
 use anydb_kv::{KvBackend, MockCluster, MockTiKvClient, TxnCfg, TxnMode};
-use anydb_plan::{SystemColumn, opt::AnalyzePlan};
+use anydb_plan::{
+  InsertNode, OuterRef, PlanId, PlanIr, PlanNode, Slot, SubqueryKind, SubqueryRef, SystemColumn,
+  opt::AnalyzePlan,
+};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
@@ -110,3 +116,15 @@ include!("dml/locking.rs");
 include!("dml/host_spi.rs");
 
 include!("dml/host_ext.rs");
+
+include!("dml/pg_semantics.rs");
+
+include!("dml/sys_col.rs");
+
+include!("dml/copy_stream.rs");
+
+include!("dml/correlated.rs");
+
+include!("dml/partition.rs");
+
+include!("dml/merge_ext.rs");

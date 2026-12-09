@@ -198,6 +198,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
     {
       let plan_ref = PlanIr::as_ref(&self.plan);
       collect_plan_subquery_li(&plan_ref, root, &mut ref_li);
+      // A subquery inside a DML clause reads the locked target row through
+      // `OuterRef`, so it must never be pre-evaluated once before the
+      // statement. Marking it correlated excludes it from `wrap_subquery` and
+      // lets the executor build it into `DmlCorrelatedSubquery`.
+      for reference in dml_correlated_subquery_li(&plan_ref, root) {
+        self.correlated_set.insert(reference.plan);
+      }
       ref_li.retain(|item| !self.correlated_set.contains(&item.plan));
     }
     if ref_li.is_empty() {

@@ -434,11 +434,14 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
+    let txn = Rc::new(Mutex::new(seed));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
-      vec![vec![int(1), text("a")], vec![int(1), text("b")]],
+      vec![vec![int(1), text("b")]],
     )));
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(
@@ -465,7 +468,7 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
       }),
     ));
     let row_li = collect(&mut exec).await?;
-    assert_eq!(row_li, vec![vec![text("a")], vec![text("b")]]);
+    assert_eq!(row_li, vec![vec![text("b")]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -515,11 +518,14 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
+    let txn = Rc::new(Mutex::new(seed));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
-      vec![vec![int(1), text("a")], vec![int(1), text("b")]],
+      vec![vec![int(1), text("b")]],
     )));
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_conflict(ConflictSpec {

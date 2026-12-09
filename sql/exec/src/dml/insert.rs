@@ -18,11 +18,14 @@ impl InsertExec {
       cfg: Box::new(cfg),
       conflict: None,
       conflict_target: None,
+      arbiter_index_li: Vec::new(),
       returning: None,
       auto_id: None,
       check: None,
       probe_li,
       touched: HashSet::default(),
+      written: HashSet::default(),
+      correlated: None,
       inserted_cnt: 0,
       updated_cnt: 0,
       first_inserted_auto: None,
@@ -171,7 +174,7 @@ impl InsertExec {
       // consumes a sequence value, even when no identity column is deferred.
       let delayed = auto_defer || !deferred_default_li.is_empty();
       let mut allocated = None;
-      let mut routed = None;
+      let mut routed;
       let mut conflict;
       if !delayed {
         allocated = self
@@ -192,8 +195,12 @@ impl InsertExec {
         host
           .compute_generated_col_li(DmlEvent::Insert, &mut full_row)
           .await?;
+        // Routing precedes the probe so the arbiter is read from the child
+        // partition the row is actually written to.
         routed = host.route_partition(DmlEvent::Insert, &full_row)?;
-        conflict = self.find_conflict(host, &full_row, ctx).await?;
+        conflict = self
+          .find_conflict(host, &full_row, routed.as_ref(), ctx)
+          .await?;
       } else {
         // Every default that may not wait is evaluated before the first probe,
         // so `nextval(...)` text never reaches conflict detection or storage.
@@ -203,9 +210,12 @@ impl InsertExec {
             .await?;
         }
         eval_default_nextval_li(&mut eager_default_li, &mut full_row, host).await?;
+        routed = host.route_partition(DmlEvent::Insert, &full_row)?;
         // The arbiter probe runs before the identity and deferred defaults are
         // consumed, so a conflicting row never burns a sequence value.
-        conflict = self.find_conflict(host, &full_row, ctx).await?;
+        conflict = self
+          .find_conflict(host, &full_row, routed.as_ref(), ctx)
+          .await?;
         if conflict.is_none() {
           if auto_defer {
             allocated = self
@@ -227,11 +237,13 @@ impl InsertExec {
           host
             .compute_generated_col_li(DmlEvent::Insert, &mut full_row)
             .await?;
-          routed = host.route_partition(DmlEvent::Insert, &full_row)?;
           // The allocated identity changes the primary key and may change a
           // unique index key, so the arbiter probes must run again on the
           // final row before the insert.
-          conflict = self.find_conflict(host, &full_row, ctx).await?;
+          routed = host.route_partition(DmlEvent::Insert, &full_row)?;
+          conflict = self
+            .find_conflict(host, &full_row, routed.as_ref(), ctx)
+            .await?;
         }
       }
       if let Some((existing_handle, fresh)) = conflict {
@@ -246,17 +258,23 @@ impl InsertExec {
         self
           .apply_conflict(
             host,
-            ConflictHit {
-              spec: &conflict_spec,
-              handle: &existing_handle,
-              fresh: &fresh,
+            ConflictApply {
+              hit: ConflictHit {
+                spec: &conflict_spec,
+                handle: &existing_handle,
+                fresh: &fresh,
+              },
+              proposed_row: &full_row,
+              routed: routed.as_ref(),
             },
-            &full_row,
             &mut returning_row_li,
             ctx,
           )
           .await?;
         continue;
+      }
+      if let Some(corr) = &mut self.correlated {
+        corr.refresh(ctx, &full_row).await?;
       }
       if !host
         .validate_check_constraint_li(DmlEvent::Insert, &full_row)
@@ -310,6 +328,7 @@ impl InsertExec {
         }
         return Err(Error::Store(err));
       }
+      self.written.insert(store.row_key(&handle));
       // Secondary indexes are maintained only after the storage write
       // succeeds, so a rejected insert never pollutes index state.
       host
@@ -479,273 +498,6 @@ impl InsertExec {
       *slot = datum;
     }
     Ok(Some(id))
-  }
-
-  /// Builds the storage handle through the active host.
-  ///
-  /// A primary-key table encodes its declared key, while the embedding host
-  /// allocates a synthetic row id for a table without one.
-  fn handle_of<H: DmlHostSpi>(&self, host: &H, full_row: &[OwnedDatum]) -> Result<Handle> {
-    host.resolve_handle(&self.cfg.table_col_li, full_row, &self.cfg.pk_col_li)
-  }
-
-  /// Locks the primary key and every maintained unique index key of the
-  /// proposed row, then re-probes them for a concurrent insert.
-  ///
-  /// Locking before the probe closes the race between an optimistic probe and
-  /// a concurrent committer: the lock either waits for that transaction or
-  /// returns its committed index entry.
-  async fn find_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
-    &self,
-    host: &H,
-    full_row: &DataRow,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<Option<(Handle, FreshRow)>> {
-    let projection = self.store.full_projection();
-    // A primary-key-less table gets its handle when the row is finally
-    // written, so the probe never allocates a synthetic row id it may discard.
-    let handle = if self.cfg.pk_col_li.is_empty() {
-      None
-    } else {
-      self.handle_of(host, full_row).ok()
-    };
-    let unique_key_li = unique_probe_key_li(&self.probe_li, &projection, full_row)?;
-    let mut key_li = Vec::with_capacity(1usize.saturating_add(unique_key_li.len()));
-    if let Some(handle) = &handle {
-      key_li.push(self.store.row_key(handle));
-    }
-    key_li.extend(unique_key_li.iter().cloned());
-    let mut txn = ctx.race(self.txn.lock()).await?;
-    // One batched lock-and-fetch closes the optimistic-probe race and returns
-    // the committed payload of every candidate at once.
-    let raw_li = if key_li.is_empty() {
-      Vec::new()
-    } else if txn.can_pipeline() {
-      ctx
-        .race(txn.batch_get(&key_li))
-        .await?
-        .map_err(Error::Store)?
-    } else {
-      ctx
-        .race(txn.batch_get_for_update(&key_li, LockStrength::Update, LockWait::Block))
-        .await?
-        .map_err(Error::Store)?
-    };
-    let pk_raw = handle
-      .as_ref()
-      .and_then(|_| raw_li.first().cloned().flatten());
-    let pk_key_cnt = usize::from(handle.is_some());
-    let unique_raw_li = raw_li.get(pk_key_cnt..).unwrap_or(&[]);
-    let prefetch = PrefetchedKeyLi {
-      key_li: &unique_key_li,
-      raw_li: unique_raw_li,
-    };
-    let arbiter_target = self
-      .conflict_target
-      .as_deref()
-      .filter(|col_li| !col_li.is_empty());
-    if let Some(handle) = &handle
-      && let Some(raw) = pk_raw
-    {
-      let fresh = fresh_from_raw(&self.store, raw, &projection)?;
-      if let Some(target_li) = arbiter_target {
-        let mut pk_target = self.cfg.pk_col_li.clone();
-        pk_target.sort_unstable();
-        pk_target.dedup();
-        if target_li != pk_target.as_slice() {
-          return Err(Error::DuplicateKey);
-        }
-      }
-      return Ok(Some((handle.clone(), fresh)));
-    }
-    let Some((found_handle, fresh, mut key_col_li)) = unique_conflict_detail(
-      &self.store,
-      &mut txn,
-      ConflictProbe {
-        probe_li: &self.probe_li,
-        own_handle: None,
-        row: (full_row, &projection),
-        locked: true,
-        prefetch: Some(&prefetch),
-      },
-      ctx,
-    )
-    .await?
-    else {
-      return Ok(None);
-    };
-    if let Some(target_li) = arbiter_target {
-      key_col_li.sort_unstable();
-      key_col_li.dedup();
-      if key_col_li.as_slice() != target_li {
-        return Err(Error::DuplicateKey);
-      }
-    }
-    Ok(Some((found_handle, fresh)))
-  }
-
-  async fn apply_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi>(
-    &mut self,
-    host: &mut H,
-    hit: ConflictHit<'_>,
-    proposed_row: &[OwnedDatum],
-    out: &mut Vec<DataRow>,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<()> {
-    let ConflictHit {
-      spec: conflict,
-      handle,
-      fresh,
-    } = hit;
-    // The lock returned the latest committed payload, so the conflict action
-    // is re-evaluated against that row rather than an earlier snapshot read.
-    let existing_row = fresh.row.as_slice();
-    let mut combined = Vec::with_capacity(existing_row.len() + proposed_row.len());
-    combined.extend_from_slice(existing_row);
-    combined.extend_from_slice(proposed_row);
-    if let Some(filter) = &conflict.using_filter
-      && !eval_pred_row(ctx, filter, &combined).await?
-    {
-      return Err(Error::PolicyViolation);
-    }
-    let cur_xid = {
-      let txn = ctx.race(self.txn.lock()).await?;
-      txn_xid(&txn)
-    };
-    match &conflict.action {
-      ConflictActionSpec::Nothing => Ok(()),
-      ConflictActionSpec::Update {
-        set_li,
-        where_clause,
-      } => {
-        if let Some(where_clause) = where_clause
-          && !eval_pred_row(ctx, where_clause, &combined).await?
-        {
-          return Ok(());
-        }
-        let key = self.store.row_key(handle);
-        if !conflict.allow_repeat_update && !self.touched.insert(key) {
-          return Err(Error::DuplicateConflictRow);
-        }
-        let mut updated = existing_row.to_vec();
-        for (col, expr) in set_li {
-          let value = eval_expr_row(ctx, expr, &combined).await?;
-          if let Some(slot) = updated.get_mut(*col) {
-            *slot = value;
-          }
-        }
-        if conflict.skip_unchanged_update && updated.as_slice() == existing_row {
-          return Ok(());
-        }
-        if matches!(
-          host.before_row(DmlEvent::Update, &mut updated).await?,
-          BeforeOutcome::Skip
-        ) {
-          return Ok(());
-        }
-        host
-          .compute_generated_col_li(DmlEvent::Update, &mut updated)
-          .await?;
-        if !host
-          .validate_check_constraint_li(DmlEvent::Update, &updated)
-          .await?
-        {
-          return Err(Error::Invalid("check constraint violated"));
-        }
-        let projection = self.store.full_projection();
-        host.validate_row(&projection, &updated)?;
-        if let Some(check) = &conflict.check
-          && !eval_pred_row(ctx, check, &updated).await?
-        {
-          return Err(Error::PolicyViolation);
-        }
-        host
-          .validate_fk(DmlEvent::Update, Some(existing_row), &updated)
-          .await?;
-        let replaced = {
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          replace_row(
-            &ReplaceSpec {
-              store: &self.store,
-              projection: &projection,
-              pk_col_li: &self.cfg.pk_col_li,
-              probe_li: &self.probe_li,
-            },
-            &mut txn,
-            handle,
-            &updated,
-            fresh,
-            ctx,
-          )
-          .await?
-        };
-        if !replaced {
-          return Ok(());
-        }
-        // The replacement succeeded, so the index now reflects a stored row.
-        host
-          .maintain_custom_index(
-            DmlEvent::Update,
-            handle,
-            &self.store,
-            Some(existing_row),
-            &updated,
-          )
-          .await?;
-        host
-          .capture_transition_row(DmlEvent::Update, Some(existing_row), &updated)
-          .await?;
-        self.updated_cnt = self.updated_cnt.saturating_add(1);
-        host
-          .after_row(DmlEvent::Update, Some(existing_row), &updated)
-          .await?;
-        self.push_returning(
-          out,
-          existing_row,
-          &updated,
-          ReturningSys {
-            table_oid: self.store.meta().pg_oid,
-            xmin: cur_xid,
-            xmax: cur_xid,
-          },
-          ctx,
-        )
-        .await
-      }
-      ConflictActionSpec::Select { lock, where_clause } => {
-        let key = self.store.row_key(handle);
-        if let Some(strength) = lock {
-          let key_li = from_ref(&key);
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          ctx
-            .race(txn.lock_key_li(key_li, *strength, LockWait::Block))
-            .await?
-            .map_err(Error::Store)?;
-        }
-        if !self.touched.insert(key) {
-          return Err(Error::DuplicateConflictRow);
-        }
-        // `DO SELECT WHERE` filters the returned row but never releases the
-        // lock acquired above.
-        if let Some(where_clause) = where_clause
-          && !eval_pred_row(ctx, where_clause, &combined).await?
-        {
-          return Ok(());
-        }
-        self.push_returning(
-          out,
-          existing_row,
-          existing_row,
-          ReturningSys {
-            table_oid: self.store.meta().pg_oid,
-            xmin: cur_xid,
-            xmax: 0,
-          },
-          ctx,
-        )
-        .await
-      }
-    }
   }
 
   async fn push_returning<D: SqlDialect, P: SysViewHostSpi>(

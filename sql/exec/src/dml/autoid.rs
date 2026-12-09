@@ -151,6 +151,7 @@ impl DeferredAutoId {
 }
 
 /// One unique index whose entries are probed for a conflicting row.
+#[derive(Clone)]
 pub(crate) struct UniqueProbe {
   /// Index metadata.
   meta: anydb_catalog::IndexMeta,
@@ -160,15 +161,83 @@ pub(crate) struct UniqueProbe {
   spec: IndexSpec,
 }
 
+impl UniqueProbe {
+  /// Index identity, used to select an expression arbiter.
+  fn index_id(&self) -> IndexId {
+    self.meta.index_id
+  }
+}
+
+/// Which unique probes an arbiter pass may absorb.
+///
+/// `ON CONFLICT` first probes only the inferred arbiter: a match there skips
+/// the whole insert, so an unrelated constraint that would also conflict is
+/// never reached. Only when no arbiter matches does the executor probe the
+/// remaining constraints and report `23505`.
+#[derive(Clone, Copy)]
+pub(crate) enum ArbiterFilter<'a> {
+  /// Every probe is an arbiter (targetless `ON CONFLICT`).
+  All,
+  /// Plain column arbiter: only a plain index over exactly these columns.
+  Column(&'a [ColId]),
+  /// Expression arbiter: only the inferred index identities.
+  Index(&'a [IndexId]),
+  /// Every probe except the plain column arbiter.
+  NonColumn(&'a [ColId]),
+  /// Every probe except the expression arbiter indexes.
+  NonIndex(&'a [IndexId]),
+}
+
+impl ArbiterFilter<'_> {
+  /// Whether `probe` participates in this pass.
+  fn admits(self, probe: &UniqueProbe) -> bool {
+    match self {
+      Self::All => true,
+      Self::Column(col_li) => plain_key_matches(probe, col_li),
+      Self::Index(index_li) => index_li.contains(&probe.index_id()),
+      Self::NonColumn(col_li) => !plain_key_matches(probe, col_li),
+      Self::NonIndex(index_li) => !index_li.contains(&probe.index_id()),
+    }
+  }
+}
+
+/// Whether a probe enforces exactly the sorted `col_li` as a plain unique key.
+fn plain_key_matches(probe: &UniqueProbe, col_li: &[ColId]) -> bool {
+  if probe.meta.expr_raw.is_some() || probe.meta.key_col_li.is_empty() {
+    return false;
+  }
+  if probe.meta.key_col_li.len() != col_li.len() {
+    return false;
+  }
+  let mut key = probe.meta.key_col_li.clone();
+  key.sort_unstable();
+  key.dedup();
+  key.len() == col_li.len() && key.iter().zip(col_li).all(|(key, wanted)| key == wanted)
+}
+
 /// Compiles every maintained unique index once, so a conflict probe never
 /// parses the catalog expression bytes per row.
 pub(crate) fn compile_probe_li(
   store: &TableStore,
   slot_col_li: &[ColId],
 ) -> Result<Vec<UniqueProbe>> {
+  let magic = EXPR_MAGIC.to_le_bytes();
   let mut out = Vec::new();
   for index in &store.meta().index_li {
     if !index.unique || !index.state.maintains_write() {
+      continue;
+    }
+    // A raw SQL-text predicate or expression cannot be compiled as a binary
+    // expression plan. Skip that index instead of failing the whole statement.
+    if index
+      .pred_raw
+      .as_deref()
+      .is_some_and(|raw| !raw.starts_with(&magic))
+      || index
+        .expr_raw
+        .as_deref()
+        .is_some_and(|raw| !raw.starts_with(&magic))
+    {
       continue;
     }
     let pred = match index.pred_raw.as_deref() {
@@ -210,14 +279,16 @@ pub(crate) struct ConflictProbe<'a> {
   pub locked: bool,
   /// Values already fetched under one batched pessimistic lock.
   pub prefetch: Option<&'a PrefetchedKeyLi<'a>>,
+  /// Which probes this pass may absorb or report.
+  pub arbiter: ArbiterFilter<'a>,
 }
 
-/// Values fetched by one batched conflict prefetch, aligned with their keys.
+/// Values fetched by one batched conflict prefetch, aligned one-to-one with
+/// the probe list of the same pass.
 pub(crate) struct PrefetchedKeyLi<'a> {
-  /// Probe keys in the order they were locked.
-  pub key_li: &'a [Vec<u8>],
-  /// Latest committed value of each key.
-  pub raw_li: &'a [Option<Vec<u8>>],
+  /// Latest committed value of each probe key; `None` when the probe produced
+  /// no key for the proposed row.
+  pub probe_raw_li: &'a [Option<Vec<u8>>],
 }
 
 pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
@@ -234,13 +305,31 @@ pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi>(
 /// Builds the index entry keys one row must lock before probing for conflicts.
 ///
 /// A partial index only holds rows satisfying its predicate, so it contributes
-/// no key for a row outside the predicate. The returned list is what
-/// `InsertExec` locks in one round before re-probing.
+/// no key for a row outside the predicate. A `NULLS DISTINCT` unique entry that
+/// was demoted to a non-unique record is skipped: it must neither be locked as
+/// a conflict key nor falsely collide with another `NULL` row.
 pub(crate) fn unique_probe_key_li(
   probe_li: &[UniqueProbe],
   projection: &[ColId],
   value_li: &[OwnedDatum],
 ) -> Result<Vec<Vec<u8>>> {
+  Ok(
+    unique_probe_key_slot_li(probe_li, projection, value_li)?
+      .into_iter()
+      .flatten()
+      .collect(),
+  )
+}
+
+/// Builds one optional probe key per maintained index, in probe order.
+///
+/// The batched prefetch keeps this shape so a later probe can index its raw
+/// value by probe position instead of scanning the key list.
+pub(crate) fn unique_probe_key_slot_li(
+  probe_li: &[UniqueProbe],
+  projection: &[ColId],
+  value_li: &[OwnedDatum],
+) -> Result<Vec<Option<Vec<u8>>>> {
   let mut index_row = IndexRow::new();
   for (col, value) in projection.iter().zip(value_li) {
     index_row = index_row.with_field(*col, value.clone());
@@ -252,13 +341,30 @@ pub(crate) fn unique_probe_key_li(
         .eval(&index_row)
         .is_ok_and(|value| as_bool(&value).unwrap_or(false))
     {
+      out.push(None);
       continue;
     }
-    if let Some(entry) = probe.spec.entry(&index_row, &Handle::Int(0))? {
-      out.push(entry.key);
+    let Some(entry) = probe.spec.entry(&index_row, &Handle::Int(0))? else {
+      out.push(None);
+      continue;
+    };
+    if demoted_entry(probe, &entry) {
+      out.push(None);
+      continue;
     }
+    out.push(Some(entry.key));
   }
   Ok(out)
+}
+
+/// Whether a unique index demoted this entry because a key column is `NULL`
+/// under `NULLS DISTINCT`.
+fn demoted_entry(probe: &UniqueProbe, entry: &IndexEntry) -> bool {
+  if probe.spec.include_col_li.is_empty() {
+    entry.value.as_slice() == NON_UNIQUE_INDEX_VALUE
+  } else {
+    entry.value.first() == Some(&LOCAL_INCLUDE_TAG)
+  }
 }
 
 /// Finds an existing colliding row plus the colliding index's sorted key columns.
@@ -279,6 +385,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     row,
     locked,
     prefetch,
+    arbiter,
   } = probe;
   if probe_li.is_empty() {
     return Ok(None);
@@ -289,7 +396,10 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
   for (col, value) in projection.iter().zip(value_li) {
     index_row = index_row.with_field(*col, value.clone());
   }
-  for probe in probe_li {
+  for (position, probe) in probe_li.iter().enumerate() {
+    if !arbiter.admits(probe) {
+      continue;
+    }
     // A partial index only holds rows that satisfy its predicate.
     if let Some(pred) = &probe.pred
       && !pred
@@ -301,7 +411,14 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi>(
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       continue;
     };
-    let Some(raw) = probe_key_get(txn, &entry.key, locked, prefetch, ctx).await? else {
+    if demoted_entry(probe, &entry) {
+      continue;
+    }
+    let raw = match prefetch {
+      Some(prefetch) => prefetch.probe_raw_li.get(position).cloned().flatten(),
+      None => probe_key_get(txn, &entry.key, locked, ctx).await?,
+    };
+    let Some(raw) = raw else {
       continue;
     };
     let decoded = probe.spec.decode(&IndexEntry {
@@ -328,14 +445,8 @@ async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi>(
   txn: &mut SqlTxn,
   key: &[u8],
   locked: bool,
-  prefetch: Option<&PrefetchedKeyLi<'_>>,
   ctx: &mut ExecContext<D, P>,
 ) -> Result<Option<Vec<u8>>> {
-  if let Some(prefetch) = prefetch
-    && let Some(position) = prefetch.key_li.iter().position(|item| item == key)
-  {
-    return Ok(prefetch.raw_li.get(position).cloned().flatten());
-  }
   let value = if locked || txn.can_pipeline() {
     ctx.race(txn.get(key)).await?
   } else {
@@ -344,73 +455,6 @@ async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi>(
       .await?
   };
   value.map_err(Error::Store)
-}
-
-/// `ON CONFLICT` action.
-#[derive(Clone, Debug)]
-pub enum ConflictActionSpec {
-  /// `DO NOTHING`.
-  Nothing,
-  /// `DO UPDATE SET ... [WHERE ...]`.
-  Update {
-    /// Column and replacement expression.
-    set_li: Vec<(usize, ScalarExpr)>,
-    /// Conflict `WHERE`.
-    where_clause: Option<Predicate>,
-  },
-  /// `DO SELECT [FOR ...] [WHERE ...]`.
-  Select {
-    /// Row lock strength.
-    lock: Option<LockStrength>,
-    /// Conflict `WHERE`.
-    where_clause: Option<Predicate>,
-  },
-}
-
-/// Bound conflict clause.
-#[derive(Clone, Debug)]
-pub struct ConflictSpec {
-  /// Conflict action.
-  pub action: ConflictActionSpec,
-  /// Row-security filter over `existing || proposed`.
-  pub using_filter: Option<Predicate>,
-  /// Row-security `WITH CHECK` predicate over the replacement row.
-  pub check: Option<Predicate>,
-  /// Whether an update that leaves the row unchanged is excluded from the
-  /// affected-row count, as MySQL and MariaDB require.
-  pub skip_unchanged_update: bool,
-  /// Whether a multi-row statement may update the same conflicting row more
-  /// than once instead of raising [`Error::DuplicateConflictRow`].
-  pub allow_repeat_update: bool,
-}
-
-/// `RETURNING` projection.
-#[derive(Clone, Debug, Default)]
-pub struct ReturningSpec {
-  /// Projected items.
-  pub item_li: Vec<ScalarExpr>,
-  /// Evaluate against the concatenated `OLD || NEW` row.
-  ///
-  /// The binder lays `NEW` out one table width after `OLD`, so each item
-  /// selects exactly one side; plain `RETURNING` leaves this `false`.
-  pub old_new: bool,
-  /// Implicit system columns appended after the user columns.
-  pub sys_col_li: Vec<SystemColumn>,
-}
-
-/// Static schema of one `INSERT` target.
-#[derive(Clone, Debug)]
-pub struct InsertCfg {
-  /// Columns present in each input row.
-  pub col_li: Vec<ColId>,
-  /// Full table column order.
-  pub table_col_li: Vec<ColId>,
-  /// Primary-key columns in key order (composite keys included).
-  pub pk_col_li: Vec<ColId>,
-  /// `RETURNING` output types.
-  pub out_ty: Vec<SqlType>,
-  /// Predicate re-evaluated against the freshly locked row (EPQ).
-  pub where_pred: Option<Predicate>,
 }
 
 /// One row re-read under the write lock of a data-modification statement.
@@ -461,37 +505,4 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi>(
   let value_li = store.decode(&raw, projection).map_err(Error::Store)?;
   let row = project_row(&value_li, projection);
   Ok(Some(FreshRow { raw, value_li, row }))
-}
-
-/// One row that conflicts with the proposed insert.
-pub(crate) struct ConflictHit<'a> {
-  /// Bound conflict clause.
-  pub spec: &'a ConflictSpec,
-  /// Existing conflicting row handle.
-  pub handle: &'a Handle,
-  /// Latest committed payload of that row, read under the lock.
-  pub fresh: &'a FreshRow,
-}
-
-/// `INSERT` executor.
-pub struct InsertExec {
-  out_ty: Vec<SqlType>,
-  store: Rc<TableStore>,
-  txn: Rc<Mutex<SqlTxn>>,
-  input: Box<PhysExec>,
-  cfg: Box<InsertCfg>,
-  conflict: Option<Box<ConflictSpec>>,
-  conflict_target: Option<Vec<ColId>>,
-  returning: Option<Box<ReturningSpec>>,
-  auto_id: Option<Box<DeferredAutoId>>,
-  check: Option<Box<Predicate>>,
-  probe_li: Vec<UniqueProbe>,
-  touched: HashSet<Vec<u8>>,
-  /// Rows that were inserted by the statement.
-  inserted_cnt: usize,
-  /// Rows replaced by the conflict action of the statement.
-  updated_cnt: usize,
-  /// First generated identifier that reached the target as a new row.
-  first_inserted_auto: Option<i64>,
-  done: bool,
 }

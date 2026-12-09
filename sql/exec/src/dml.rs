@@ -1,15 +1,26 @@
-//! `INSERT ... ON CONFLICT` execution with deferred AutoID allocation.
+//! Data-modifying execution: `INSERT ... ON CONFLICT`, `UPDATE`, `DELETE` and
+//! `MERGE`.
+//!
+//! The executors route every write through the dialect host, so partition
+//! targeting, schema fences, triggers and secondary indexes stay out of the
+//! shared write path. Correlated subqueries inside a DML clause run per locked
+//! row through [`DmlCorrelatedSubquery`], and conflict probing locks the
+//! arbiter before any other unique constraint.
 
 use core::{future::Future, mem::size_of, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget};
-use anydb_index::{ExprPlan, Handle, IndexEntry, IndexSpec, Row as IndexRow, compile_expr};
+use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget};
+use anydb_index::{
+  EXPR_MAGIC, ExprPlan, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow,
+  compile_expr,
+};
 use anydb_kv::KvBackend;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, TableStore};
+use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 use hio::sync::Mutex;
 use ihash::{HashMap, HashSet};
 
@@ -28,10 +39,18 @@ include!("dml/host.rs");
 
 include!("dml/autoid.rs");
 
+include!("dml/conflict.rs");
+
+include!("dml/subquery.rs");
+
 include!("dml/insert.rs");
 
 include!("dml/support.rs");
 
 include!("dml/update.rs");
 
+include!("dml/delete.rs");
+
 include!("dml/merge.rs");
+
+include!("dml/merge_action.rs");

@@ -3,11 +3,14 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
+    let txn = Rc::new(Mutex::new(seed));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
-      vec![vec![int(1), text("a")], vec![int(1), text("b")]],
+      vec![vec![int(1), text("b")]],
     )));
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Update {
@@ -50,15 +53,11 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       .await?
       .ok_or("missing returning")?;
     let row_li = chunk.into_row_li();
-    assert_eq!(row_li.len(), 2);
-    assert_eq!(row_li[0][0], OwnedDatum::Null);
-    assert_eq!(row_li[0][1], OwnedDatum::Null);
-    assert_eq!(row_li[0][2], text("a"));
-    assert_eq!(row_li[0][3], text("a"));
-    assert_eq!(row_li[1][0], text("a"));
-    assert_eq!(row_li[1][1], text("a"));
-    assert_eq!(row_li[1][2], text("b"));
-    assert_eq!(row_li[1][3], text("b"));
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0][0], text("a"));
+    assert_eq!(row_li[0][1], text("a"));
+    assert_eq!(row_li[0][2], text("b"));
+    assert_eq!(row_li[0][3], text("b"));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -322,11 +321,15 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       )?
       .with_assignment_li(vec![(2, ScalarExpr::Const(int(1)))]),
     ));
-    let error = exec
-      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new(TimeoutBudget::empty()))
-      .await
-      .expect_err("duplicate target");
-    assert_eq!(error.sqlstate(), "21000");
+    // `UPDATE ... FROM` skips a later match for a row it already updated
+    // instead of raising `21000`.
+    exec
+      .next_chunk(&mut ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty()))
+      .await?;
+    let PhysExec::Update(inner) = &exec else {
+      return Err("wrong update operator".into());
+    };
+    assert_eq!(inner.affected_cnt(), 1, "only one match updates the row");
 
     let move_handle = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],

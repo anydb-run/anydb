@@ -115,7 +115,7 @@ impl CopyFromExec {
         }
       }
       if let Some(check) = &self.check
-        && !check.matches_in(&full_row, ctx)?
+        && !eval_pred_row(ctx, check, &full_row).await?
       {
         return Err(Error::PolicyViolation);
       }
@@ -156,8 +156,11 @@ impl CopyFromExec {
             probe_li: &probe_li,
             own_handle: None,
             row: (&full_row, &projection),
-            locked: false,
+            // The pessimistic path already locked the primary key and every
+            // unique probe key above, so the probe only reads them.
+            locked: !pipelined,
             prefetch: None,
+            arbiter: ArbiterFilter::All,
           },
           ctx,
         )
@@ -223,71 +226,6 @@ impl CopyFromExec {
   }
 }
 
-/// `COPY TO` operator: formats the child pipeline as one text payload.
-///
-/// The whole stream is drained before the single payload row is emitted, so a
-/// consumer sees the exact `COPY` text a front end writes to the wire.
-pub struct CopyToExec {
-  input: Box<PhysExec>,
-  format: CopyFormat,
-  delimiter: u8,
-  out_ty: Vec<SqlType>,
-  done: bool,
-}
-
-impl CopyToExec {
-  /// Creates a `COPY TO` operator over one child pipeline.
-  pub fn new(input: Box<PhysExec>, format: CopyFormat) -> Self {
-    Self {
-      input,
-      format,
-      delimiter: format.delimiter(),
-      out_ty: vec![SqlType::Text],
-      done: false,
-    }
-  }
-
-  /// Overrides the field delimiter.
-  pub const fn with_delimiter(mut self, delimiter: u8) -> Self {
-    self.delimiter = delimiter;
-    self
-  }
-}
-
-impl CopyToExec {
-  /// Pulls the whole child pipeline and returns the formatted payload.
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
-    ctx: &mut ExecContext<D, P>,
-  ) -> Result<Option<DataChunk>> {
-    if self.done {
-      return Ok(None);
-    }
-    self.done = true;
-    if self.format == CopyFormat::Binary {
-      return Err(Error::Invalid("COPY TO BINARY is not supported"));
-    }
-    let mut row_li = Vec::new();
-    while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
-      row_li.extend(chunk.into_row_li());
-    }
-    let payload = copy_to_text(&row_li, char::from(self.delimiter));
-    Ok(Some(DataChunk::from_row_li(
-      self.out_ty.clone(),
-      vec![vec![OwnedDatum::Text(payload.into())]],
-    )?))
-  }
-}
-
-impl ExecutorMeta for CopyToExec {
-  fn name(&self) -> &'static str {
-    "CopyTo"
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    &self.out_ty
-  }
-}
-
 /// Rejects `COPY <virtual relation> FROM` for read-only system objects.
 ///
 /// The provider classifies the object, so this crate never assumes an OID
@@ -302,57 +240,6 @@ pub fn reject_copy_from_system<P: SysViewHostSpi>(
     return reject_write(relation);
   }
   Ok(())
-}
-
-/// Formats rows as PostgreSQL `COPY TO` text.
-///
-/// Every non-text datum goes through the canonical PostgreSQL text
-/// representation and then field escaping, so `numeric`, `bytea`, temporal and
-/// boolean values never leak a debug rendering.
-pub fn copy_to_text(row_li: &[DataRow], delimiter: char) -> String {
-  let mut out = String::new();
-  for row in row_li {
-    format_copy_text_row(row, delimiter, &mut out);
-  }
-  out
-}
-
-/// Formats each row as one `\n`-terminated PostgreSQL `COPY TO` text frame.
-pub fn copy_to_text_row_li(row_li: &[DataRow], delimiter: char) -> Vec<Vec<u8>> {
-  let mut out = Vec::with_capacity(row_li.len());
-  for row in row_li {
-    let mut line = String::new();
-    format_copy_text_row(row, delimiter, &mut line);
-    out.push(line.into_bytes());
-  }
-  out
-}
-
-fn format_copy_text_row(row: &[OwnedDatum], delimiter: char, out: &mut String) {
-  for (index, value) in row.iter().enumerate() {
-    if index != 0 {
-      out.push(delimiter);
-    }
-    if value.is_null() {
-      out.push_str("\\N");
-      continue;
-    }
-    let text = datum_text(value);
-    for ch in text.chars() {
-      match ch {
-        '\\' => out.push_str("\\\\"),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        value if value == delimiter => {
-          out.push('\\');
-          out.push(value);
-        }
-        value => out.push(value),
-      }
-    }
-  }
-  out.push('\n');
 }
 
 /// Parses one `COPY FROM` payload into rows.
