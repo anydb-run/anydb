@@ -8,7 +8,7 @@
 #[cfg(not(feature = "pg"))]
 use core::cell::RefCell;
 use std::net::SocketAddr;
-#[cfg(any(feature = "valkey", all(feature = "mariadb", feature = "mock")))]
+#[cfg(not(feature = "pg"))]
 use std::process;
 #[cfg(not(feature = "pg"))]
 use std::rc::Rc;
@@ -49,13 +49,37 @@ mod valkey;
 /// One spawned listener task and the description it serves.
 type ListenerHandle = JoinHandle<Result<()>>;
 
+/// Number of per-engine lease slots reserved for one worker core.
+const LEASE_SLOT_CNT: u32 = 4;
+
 /// Cluster node identifier stamped into durable quota slices.
 ///
 /// An explicit `node_id` wins. Otherwise a process-wide non-zero value keeps
 /// independent compute nodes from silently sharing the default identity.
-#[cfg(any(feature = "valkey", all(feature = "mariadb", feature = "mock")))]
+#[cfg(not(feature = "pg"))]
 pub(super) fn cluster_node_id(cfg: &DaemonCfg) -> u32 {
   cfg.engine.node_id.unwrap_or_else(|| process::id().max(1))
+}
+
+/// Encodes one worker core and engine into a process-unique lease slot.
+///
+/// Each engine of a core owns a fixed slot, so the encoded value feeds
+/// `worker_node_id` with a distinct low half per engine. A multi-engine or
+/// multi-core daemon therefore never shares one `SYS_CONN_LEASE` slice key
+/// between two listeners.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when `core_id * LEASE_SLOT_CNT` overflows.
+pub fn lease_core_id(core_id: u32, engine: EngineKind) -> Result<u32> {
+  core_id
+    .checked_mul(LEASE_SLOT_CNT)
+    .and_then(|base| base.checked_add(engine as u32))
+    .ok_or_else(|| {
+      Error::Invalid(String::from(
+        "worker core id overflows the connection lease slot space",
+      ))
+    })
 }
 
 /// Binds one placeholder listener on its protocol port.
@@ -147,11 +171,15 @@ pub(crate) fn tls_acceptor(
 /// because its wire server owns that port.
 pub(crate) async fn spawn_module_listener_li(
   cfg: &DaemonCfg,
+  cluster_node_id: u32,
   core_id: u32,
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
   #[cfg(not(any(feature = "mariadb", feature = "valkey")))]
-  let _ = core_id;
+  {
+    let _ = cluster_node_id;
+    let _ = core_id;
+  }
   let mut handle_li = Vec::new();
   let mut tls_slot: Option<TlsAcceptorSlot> = None;
   for desc in module_li() {
@@ -170,6 +198,7 @@ pub(crate) async fn spawn_module_listener_li(
         cfg,
         engine_cfg,
         &mut tls_slot,
+        cluster_node_id,
         core_id,
         stop,
       )?);
@@ -177,8 +206,17 @@ pub(crate) async fn spawn_module_listener_li(
     }
     #[cfg(feature = "valkey")]
     if desc.kind == EngineKind::Valkey {
-      handle_li
-        .extend(valkey::spawn_listener_li(cfg, engine_cfg, &mut tls_slot, core_id, stop).await?);
+      handle_li.extend(
+        valkey::spawn_listener_li(
+          cfg,
+          engine_cfg,
+          &mut tls_slot,
+          cluster_node_id,
+          core_id,
+          stop,
+        )
+        .await?,
+      );
       continue;
     }
     handle_li.push(spawn_listener(engine_cfg.plain_listen, stop)?);
@@ -194,7 +232,7 @@ pub(crate) async fn spawn_module_listener_li(
 /// Binds one `SO_REUSEPORT` listener per enabled engine and serves them until
 /// `stop` becomes hit.
 async fn serve_core(cfg: &DaemonCfg, core_id: u32, stop: &Shutdown) -> Result<()> {
-  let handle_li = match spawn_module_listener_li(cfg, core_id, stop).await {
+  let handle_li = match spawn_module_listener_li(cfg, cluster_node_id(cfg), core_id, stop).await {
     Ok(handle_li) => handle_li,
     Err(err) => {
       stop.trigger();

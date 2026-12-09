@@ -292,7 +292,7 @@ impl ValkeyServer {
       return Ok(SessionControl::Continue);
     }
     let control = match core {
-      Ok(CoreCmd::Hello(arg)) => self.cmd_hello(session, arg, out, abort).await?,
+      Ok(CoreCmd::Hello(arg)) => Box::pin(self.cmd_hello(session, arg, out, abort)).await?,
       Ok(CoreCmd::Ping(arg)) => {
         if session.subscribed && session.version == RespVersion::Resp2 {
           // The RESP2 subscribed dialect carries PING as a two-element array;
@@ -309,7 +309,7 @@ impl ValkeyServer {
         }
         SessionControl::Continue
       }
-      Ok(CoreCmd::Auth(arg)) => self.cmd_auth(session, arg, out, abort).await?,
+      Ok(CoreCmd::Auth(arg)) => Box::pin(self.cmd_auth(session, arg, out, abort)).await?,
       Ok(CoreCmd::Select(arg)) => {
         if !session.policy.allows_db(arg.db) {
           put_noperm_reply(out, name)?;
@@ -326,7 +326,7 @@ impl ValkeyServer {
         put_ok(out)?;
         SessionControl::Continue
       }
-      Ok(CoreCmd::Acl(arg)) => self.cmd_acl(session, arg, out).await?,
+      Ok(CoreCmd::Acl(arg)) => Box::pin(self.cmd_acl(session, arg, out)).await?,
       Ok(CoreCmd::Client(arg)) => self.cmd_client(session, arg, out)?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
       Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
@@ -407,7 +407,7 @@ impl ValkeyServer {
         tenant_hint: None,
         password: auth.pass,
       };
-      if !self.do_auth(session, spec, out, abort).await? {
+      if !Box::pin(self.do_auth(session, spec, out, abort)).await? {
         return Ok(SessionControl::Continue);
       }
     }
@@ -462,7 +462,7 @@ impl ValkeyServer {
         },
       },
     };
-    if self.do_auth(session, spec, out, abort).await? {
+    if Box::pin(self.do_auth(session, spec, out, abort)).await? {
       put_ok(out)?;
     }
     Ok(SessionControl::Continue)
@@ -501,15 +501,14 @@ impl ValkeyServer {
     if budget.stmt_deadline.is_none() {
       budget = TimeoutBudget::new(Some(now + AUTH_TIMEOUT), None, None);
     }
-    let Ok(mut lookup) = self
-      .resolve_login_synced(
-        &req,
-        peer_host.as_deref(),
-        budget,
-        abort,
-        &mut session.acl_sync_stamp,
-      )
-      .await
+    let Ok(mut lookup) = Box::pin(self.resolve_login_synced(
+      &req,
+      peer_host.as_deref(),
+      budget,
+      abort,
+      &mut session.acl_sync_stamp,
+    ))
+    .await
     else {
       put_wrongpass(out)?;
       return Ok(false);
@@ -517,19 +516,18 @@ impl ValkeyServer {
     if !verify_credential(&lookup.credential, spec.password) {
       let tenant_id = lookup.tenant_id();
       let tenant_name = lookup.auth.identity.tenant_name.clone();
-      if let Some(refreshed) = self
-        .refresh_acl_after_auth_miss(
-          AuthRefreshCtx {
-            req: &req,
-            peer_host: peer_host.as_deref(),
-            budget,
-            abort,
-            tenant_id,
-            tenant_name: tenant_name.as_str(),
-          },
-          &mut session.acl_sync_stamp,
-        )
-        .await
+      if let Some(refreshed) = Box::pin(self.refresh_acl_after_auth_miss(
+        AuthRefreshCtx {
+          req: &req,
+          peer_host: peer_host.as_deref(),
+          budget,
+          abort,
+          tenant_id,
+          tenant_name: tenant_name.as_str(),
+        },
+        &mut session.acl_sync_stamp,
+      ))
+      .await
       {
         lookup = refreshed;
       }
@@ -540,15 +538,17 @@ impl ValkeyServer {
       }
     }
     if let Some(old) = session.lease.take() {
-      let _ = self.auth().release_conn_lease(old).await;
+      let _ = Box::pin(self.auth().release_conn_lease(old)).await;
     }
     if session.driver_id != 0 {
-      self.release_guard(session.driver_id).await;
+      Box::pin(self.release_guard(session.driver_id)).await;
     }
-    let lease = match self
-      .auth()
-      .acquire_conn_lease(&lookup, TimeoutBudget::empty(), abort)
-      .await
+    let lease = match Box::pin(self.auth().acquire_conn_lease(
+      &lookup,
+      TimeoutBudget::empty(),
+      abort,
+    ))
+    .await
     {
       Ok(lease) => lease,
       Err(_) => {

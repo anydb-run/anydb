@@ -79,7 +79,7 @@ impl MariaDbAuth<MariaDbTenantStore, MariaDbTenantStore> {
       cap,
       store.clone(),
       store,
-      cluster_node_id.max(1),
+      cluster_node_id,
       core_id,
       LeaseOwnerId::generate(),
     )?;

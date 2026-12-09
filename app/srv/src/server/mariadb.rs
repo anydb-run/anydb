@@ -15,7 +15,7 @@ use std::{
 };
 
 #[cfg(feature = "mock")]
-use anydb_base::TimeoutBudget;
+use anydb_base::{EngineKind, TimeoutBudget};
 #[cfg(feature = "mock")]
 use anydb_mariadb_server::{MariaDbAuth, engine::MariaDbEngine};
 #[cfg(feature = "mock")]
@@ -30,7 +30,7 @@ use hio::JoinHandle;
 use hio::{net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
 
 #[cfg(feature = "mock")]
-use super::{cluster_node_id, tls_acceptor};
+use super::{lease_core_id, tls_acceptor};
 #[cfg(feature = "mock")]
 use crate::net_tune::listener_cfg;
 use crate::{
@@ -54,6 +54,7 @@ pub(crate) fn spawn_listener_li(
   cfg: &DaemonCfg,
   engine_cfg: &EngineCfg,
   tls_slot: &mut Option<TlsAcceptorSlot>,
+  cluster_node_id: u32,
   core_id: u32,
   stop: &Shutdown,
 ) -> Result<Vec<Handle>> {
@@ -64,8 +65,9 @@ pub(crate) fn spawn_listener_li(
       .ok_or_else(|| Error::Invalid(String::from("MariaDB storage engine is unavailable")))?,
   );
   let store = TiKvTenantStore::new(engine.backend().clone());
+  let lease_slot = lease_core_id(core_id, EngineKind::MariaDb)?;
   let auth = Rc::new(
-    MariaDbAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id(cfg), core_id)
+    MariaDbAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
       .map_err(|err| Error::Server(err.to_string()))?,
   );
   spawn_lease_task(Rc::clone(&auth), stop);
@@ -99,6 +101,7 @@ pub(crate) fn spawn_listener_li(
   _cfg: &DaemonCfg,
   _engine_cfg: &EngineCfg,
   _tls_slot: &mut Option<TlsAcceptorSlot>,
+  _cluster_node_id: u32,
   _core_id: u32,
   _stop: &Shutdown,
 ) -> Result<Vec<Handle>> {

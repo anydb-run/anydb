@@ -19,6 +19,7 @@ mod generic;
 #[cfg(feature = "pg")]
 mod pg;
 pub(crate) mod stat;
+pub use generic::lease_core_id;
 #[cfg(feature = "pg")]
 pub use pg::TikvOpener;
 

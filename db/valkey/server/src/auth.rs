@@ -163,7 +163,7 @@ impl ValkeyAuth<ValkeyTenantStore, ValkeyTenantStore> {
       cap,
       store.clone(),
       store,
-      cluster_node_id.max(1),
+      cluster_node_id,
       core_id,
       LeaseOwnerId::generate(),
     )
@@ -531,23 +531,36 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       tenant_hint: Some(tenant_name),
       ..effective
     };
-    let lookup =
-      match EngineAuthSpi::resolve_auth(&self.plane, &route_default, timeout, abort).await {
-        Ok(auth) => auth,
-        Err(err) => {
-          if resolved.role_name.eq_ignore_ascii_case("default") {
-            return Err(Error::from(err));
-          }
-          let route_role = EngineLoginReq {
-            role_name: resolved.role_name,
-            tenant_hint: Some(tenant_name),
-            ..effective
-          };
-          EngineAuthSpi::resolve_auth(&self.plane, &route_role, timeout, abort)
-            .await
-            .map_err(Error::from)?
+    // The TiKV tenant store state machine is large, so box each nested lookup
+    // instead of inlining it into this future.
+    let lookup = match Box::pin(EngineAuthSpi::resolve_auth(
+      &self.plane,
+      &route_default,
+      timeout,
+      abort,
+    ))
+    .await
+    {
+      Ok(auth) => auth,
+      Err(err) => {
+        if resolved.role_name.eq_ignore_ascii_case("default") {
+          return Err(Error::from(err));
         }
-      };
+        let route_role = EngineLoginReq {
+          role_name: resolved.role_name,
+          tenant_hint: Some(tenant_name),
+          ..effective
+        };
+        Box::pin(EngineAuthSpi::resolve_auth(
+          &self.plane,
+          &route_role,
+          timeout,
+          abort,
+        ))
+        .await
+        .map_err(Error::from)?
+      }
+    };
     let tid = lookup.identity.tenant_id;
     let name = lookup.identity.tenant_name;
     self.tenant_map.borrow_mut().insert(name.clone(), tid);
@@ -577,9 +590,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       return Err(BaseError::Canceled.into());
     }
     let effective = self.effective_req(req);
-    let auth_res = EngineAuthSpi::resolve_auth(&self.plane, &effective, timeout, abort)
-      .await
-      .map_err(Error::from);
+    let auth_res = Box::pin(EngineAuthSpi::resolve_auth(
+      &self.plane,
+      &effective,
+      timeout,
+      abort,
+    ))
+    .await
+    .map_err(Error::from);
     let (auth, credential, policy) = match auth_res {
       Ok(auth) => {
         let tenant_name = auth.identity.tenant_name.clone();
@@ -628,9 +646,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           tenant_hint: explicit_tenant.or(effective.tenant_hint),
           ..effective
         };
-        let mut base_auth = EngineAuthSpi::resolve_auth(&self.plane, &fallback, timeout, abort)
-          .await
-          .map_err(Error::from)?;
+        let mut base_auth = Box::pin(EngineAuthSpi::resolve_auth(
+          &self.plane,
+          &fallback,
+          timeout,
+          abort,
+        ))
+        .await
+        .map_err(Error::from)?;
         let runtime = self
           .user_map
           .borrow()
@@ -680,8 +703,9 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> CoreResult<Self::Lookup, BaseError> {
-    self
-      .resolve_with_host(req, None, timeout, abort)
+    // Box the host matcher so the login state machine stays off the caller's
+    // default thread stack.
+    Box::pin(self.resolve_with_host(req, None, timeout, abort))
       .await
       .map_err(BaseError::from)
   }
@@ -692,11 +716,17 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> CoreResult<ConnLease, BaseError> {
-    EngineAuthSpi::acquire_conn_lease(&self.plane, &lookup.auth, timeout, abort).await
+    Box::pin(EngineAuthSpi::acquire_conn_lease(
+      &self.plane,
+      &lookup.auth,
+      timeout,
+      abort,
+    ))
+    .await
   }
 
   async fn release_conn_lease(&self, lease: ConnLease) -> CoreResult<(), BaseError> {
-    EngineAuthSpi::release_conn_lease(&self.plane, lease).await
+    Box::pin(EngineAuthSpi::release_conn_lease(&self.plane, lease)).await
   }
 }
 
