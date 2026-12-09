@@ -4,7 +4,11 @@ use core::cell::{Cell, OnceCell};
 
 use anydb_sysview::GucWrite;
 
-use super::{prelude::*, *};
+use super::{
+  prelude::*,
+  sql_srf::{SqlSrfMap, eval_sql_srf_map},
+  *,
+};
 use crate::{
   engine::EmbedCatalog,
   pl_host::{EmbedRoutineHost, HostReq, SpiCache},
@@ -229,6 +233,7 @@ async fn execute_query_plan_rc_outer(
       let plan_ref = PlanIr::as_ref(&plan_rc);
       pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
     };
+    let sql_srf = eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref()).await?;
     // A native extension may call `SPI_execute` with a relation the statement
     // did not name. The first pass records those relations and returns empty
     // rows; the replay below loads exactly them and reruns the statement.
@@ -247,6 +252,7 @@ async fn execute_query_plan_rc_outer(
         gin,
         dag_stat: dag_stat.clone(),
         outer: outer.clone(),
+        sql_srf: sql_srf.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
       let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)
@@ -370,6 +376,8 @@ pub(super) struct PlanCompileCfg {
   pub(super) dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Enclosing row stack when the plan is itself a correlated subquery.
   pub(super) outer: Option<OuterRowCell>,
+  /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
+  pub(super) sql_srf: SqlSrfMap,
 }
 
 pub(super) fn compile_plan_rc_with_spi(
@@ -384,6 +392,7 @@ pub(super) fn compile_plan_rc_with_spi(
     gin,
     dag_stat,
     outer,
+    sql_srf,
   } = cfg;
   check_billing_privilege(&plan_rc, ctx.auth)?;
   check_plan_table_priv(ctx.engine, ctx.auth, ctx.catalog.as_deref(), &plan_rc)?;
@@ -411,6 +420,7 @@ pub(super) fn compile_plan_rc_with_spi(
       plan_rc: &plan_rc,
       pushdown: &pushdown,
       scan_dag,
+      sql_srf,
     },
     param_li,
     sys_host.clone(),

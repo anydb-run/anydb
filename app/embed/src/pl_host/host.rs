@@ -598,7 +598,7 @@ impl EmbedRoutineHost {
   }
 
   /// Reserves distributed sequence batches required by a PL/pgSQL host operation.
-  async fn refill_sequence_pending(&self) -> PlResult<()> {
+  pub(crate) async fn refill_sequence_pending(&self) -> PlResult<()> {
     self
       .engine
       .refill_sequence_pending(self.budget)

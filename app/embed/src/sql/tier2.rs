@@ -6,8 +6,17 @@ use anydb_plpgsql::CallCfg;
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
 use crate::{
   pl_host::{EmbedRoutineHost, HostReq},
-  tier2::{HioSpill, SqlCallArgs, StmtTriggerReq},
+  tier2::{HioSpill, SqlCallArgs, StmtTriggerReq, type_pg_oid},
 };
+
+/// Inputs to execute one Tier-2 PL/pgSQL, `DO` or live SQL-routine statement.
+pub(super) struct Tier2ExecReq<'a> {
+  pub(super) text: &'a str,
+  pub(super) budget: TimeoutBudget,
+  pub(super) abort: &'a AbortToken,
+  pub(super) param_li: &'a [OwnedDatum],
+  pub(super) result_fmt_li: &'a [FormatCode],
+}
 
 /// Inputs to fire a statement trigger phase from an embedded session.
 pub(crate) struct SessionStmtTriggerReq<'a> {
@@ -21,12 +30,14 @@ pub(crate) struct SessionStmtTriggerReq<'a> {
 
 impl EmbedSqlSession {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
-  pub(super) async fn exec_tier2(
-    &mut self,
-    text: &str,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<bool> {
+  pub(super) async fn exec_tier2(&mut self, req: Tier2ExecReq<'_>) -> PgResult<bool> {
+    let Tier2ExecReq {
+      text,
+      budget,
+      abort,
+      param_li,
+      result_fmt_li,
+    } = req;
     self
       .engine
       .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, budget)
@@ -36,7 +47,7 @@ impl EmbedSqlSession {
       match do_session_plan(text) {
         Some(plan) => Box::pin(self.do_session_run(&plan, budget, abort)).await?,
         None => {
-          self.run_pl_routine(text, None, budget, abort).await?;
+          self.run_pl_routine(text, None, &[], budget, abort).await?;
         }
       }
       self.reset_output();
@@ -150,7 +161,7 @@ impl EmbedSqlSession {
         ));
       }
       self
-        .run_pl_routine(text, Some(&name), budget, abort)
+        .run_pl_routine(text, Some(&name), param_li, budget, abort)
         .await?;
       self.out_tag = String::from("CALL");
       return Ok(true);
@@ -166,16 +177,19 @@ impl EmbedSqlSession {
         &search_path,
       ) {
         let scalar = self
-          .run_pl_routine(text, Some(&name), budget, abort)
+          .run_pl_routine(text, Some(&name), param_li, budget, abort)
           .await?;
         let value = scalar.unwrap_or(OwnedDatum::Null);
         let ty = value_type(&value);
         let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
-        self.col_name_li = vec![col_label];
-        self.col_ty_li = vec![ty];
-        self.col_tymod_li = vec![-1];
-        self.col_fmt_li = vec![FormatCode::Text];
-        self.out_row_li = vec![vec![datum_text(&value)]];
+        let mut row_li = vec![vec![value]];
+        self.encode_flat_row_li(
+          &mut row_li,
+          Rc::new(vec![col_label]),
+          Rc::new(vec![ty]),
+          Rc::new(vec![-1]),
+          result_fmt_li,
+        )?;
         self.out_tag = String::from("SELECT 1");
         return Ok(true);
       }
@@ -191,7 +205,15 @@ impl EmbedSqlSession {
         .await?
       {
         self
-          .run_sql_routine(text, &name, &search_path, budget, abort)
+          .run_sql_routine(SqlRoutineCallReq {
+            text,
+            name: &name,
+            search_path: &search_path,
+            budget,
+            abort,
+            param_li,
+            result_fmt_li,
+          })
           .await?;
         return Ok(true);
       }
@@ -263,6 +285,7 @@ impl EmbedSqlSession {
     &mut self,
     text: &str,
     routine: Option<&str>,
+    param_li: &[OwnedDatum],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Option<OwnedDatum>> {
@@ -273,7 +296,11 @@ impl EmbedSqlSession {
     // Evaluation runs before the routine transaction is opened: in autocommit
     // mode it owns and commits its own implicit statement transaction.
     let arg_li = match routine {
-      Some(_) => self.eval_routine_arg_li(text, budget, abort).await?,
+      Some(_) => {
+        self
+          .eval_routine_arg_li(text, param_li, budget, abort)
+          .await?
+      }
       None => Vec::new(),
     };
     if self.txn.is_none() {
@@ -432,12 +459,13 @@ impl EmbedSqlSession {
 
   /// Evaluates the argument expressions of one `CALL` / `SELECT fn(...)`.
   ///
-  /// Literal arguments keep their parsed datum; any expression is evaluated by
-  /// a one-row `SELECT`, so `CALL p(1 + 2)` forwards `3` instead of dropping
-  /// the argument list.
+  /// Literal and bare `$N` positional parameter arguments resolve directly; any
+  /// remaining expression list is evaluated by a one-row `SELECT` with
+  /// `param_li` bound so `SELECT fn($1 + 1, $2)` forwards the evaluated values.
   pub(super) async fn eval_routine_arg_li(
     &mut self,
     text: &str,
+    param_li: &[OwnedDatum],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Vec<OwnedDatum>> {
@@ -445,10 +473,12 @@ impl EmbedSqlSession {
     if arg_text_li.is_empty() {
       return Ok(Vec::new());
     }
-    if arg_text_li.iter().all(|arg| looks_literal(arg))
-      && let Some(literal_li) = literal_arg_li(&arg_text_li)
+    if arg_text_li
+      .iter()
+      .all(|arg| looks_literal(arg) || param_slot_index(arg).is_some())
+      && let Some(resolved_li) = simple_arg_li(&arg_text_li, param_li)
     {
-      return Ok(literal_li);
+      return Ok(resolved_li);
     }
     let mut sql = String::from("SELECT ");
     for (idx, arg) in arg_text_li.iter().enumerate() {
@@ -462,7 +492,7 @@ impl EmbedSqlSession {
       budget,
       abort,
       max_row: None,
-      param_li: Vec::new(),
+      param_li: param_li.to_vec(),
       result_fmt_li: &[],
     }))
     .await
@@ -655,5 +685,48 @@ impl EmbedSqlSession {
     auth.role_ceiling = role.timeout_ceiling;
     let bypass = role.bypass_rls || auth.is_superuser;
     Ok((auth, bypass))
+  }
+}
+
+/// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
+pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
+
+impl EmbedSqlSession {
+  /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
+  pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
+    if !is_simple_select_call(text) {
+      return None;
+    }
+    let name = qualified_routine_name(text)?;
+    let search_path = self.expanded_search_path();
+    let arg_text_li = routine_arg_text_li(text);
+    let probe_li = vec![OwnedDatum::Null; arg_text_li.len()];
+    let (sig_key, _) = self.engine.tier2.resolve_pl_call(
+      self.auth.tenant_id,
+      self.auth.db_id,
+      &name,
+      &search_path,
+      &probe_li,
+    )?;
+    let max_slot = arg_text_li
+      .iter()
+      .filter_map(|arg| param_slot_index(arg))
+      .map(|idx| idx + 1)
+      .max()
+      .unwrap_or(0);
+    let mut inferred_param_li = vec![0_u32; max_slot];
+    for (arg_idx, arg) in arg_text_li.iter().enumerate() {
+      if let Some(slot) = param_slot_index(arg)
+        && let Some((ty, elem)) = sig_key.arg_ty_li.get(arg_idx)
+      {
+        inferred_param_li[slot] = type_pg_oid(*ty, *elem);
+      }
+    }
+    let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
+    Some((
+      Rc::new(inferred_param_li),
+      Rc::new(vec![col_label]),
+      Rc::new(vec![SqlType::Unknown]),
+    ))
   }
 }

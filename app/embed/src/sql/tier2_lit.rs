@@ -1,7 +1,8 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
 use anydb_plpgsql::{
-  FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece, parse_do,
+  Error as PlError, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
+  parse_do,
 };
 use hipstr::LocalHipStr;
 
@@ -92,11 +93,29 @@ fn quoted_literal_text(text: &str) -> Option<LocalHipStr<'static>> {
   (idx == end).then(|| LocalHipStr::from(out))
 }
 
-/// Materializes a list of literal argument expressions.
-pub(super) fn literal_arg_li(arg_text_li: &[&str]) -> Option<Vec<OwnedDatum>> {
+/// Parses a bare `$N` positional parameter placeholder into its zero-based slot.
+pub(super) fn param_slot_index(arg: &str) -> Option<usize> {
+  let digits = arg.trim().strip_prefix('$')?;
+  if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  digits.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// Materializes literal and positional `$N` argument expressions without SQL planning.
+pub(super) fn simple_arg_li(
+  arg_text_li: &[&str],
+  param_li: &[OwnedDatum],
+) -> Option<Vec<OwnedDatum>> {
   arg_text_li
     .iter()
-    .map(|arg| literal_text_datum(arg))
+    .map(|arg| {
+      if let Some(idx) = param_slot_index(arg) {
+        param_li.get(idx).cloned()
+      } else {
+        literal_text_datum(arg)
+      }
+    })
     .collect()
 }
 
@@ -225,6 +244,17 @@ pub(super) fn do_sql_is_utility(text: &str) -> bool {
   .any(|kw| util::has_kw_prefix(text, &[*kw]))
 }
 
+/// Inputs to invoke one live `LANGUAGE sql` routine through the session host.
+pub(super) struct SqlRoutineCallReq<'a> {
+  pub(super) text: &'a str,
+  pub(super) name: &'a str,
+  pub(super) search_path: &'a [String],
+  pub(super) budget: TimeoutBudget,
+  pub(super) abort: &'a AbortToken,
+  pub(super) param_li: &'a [OwnedDatum],
+  pub(super) result_fmt_li: &'a [FormatCode],
+}
+
 impl EmbedSqlSession {
   /// Returns whether a scalar `LANGUAGE sql` routine accesses relations or mutates data.
   pub(super) async fn sql_routine_needs_live_host(
@@ -232,6 +262,9 @@ impl EmbedSqlSession {
     routine: &SqlRoutine,
     budget: TimeoutBudget,
   ) -> PgResult<bool> {
+    if routine.returns_set {
+      return Ok(false);
+    }
     let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
     let search_li = util::effective_search_path(Some(&self.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
@@ -268,6 +301,10 @@ impl EmbedSqlSession {
             | PlanNode::IndexScan(_)
             | PlanNode::ViewScan(_)
             | PlanNode::SysViewScan(_)
+            | PlanNode::TableFunc(anydb_plan::TableFuncNode {
+              func: anydb_plan::TableFunc::ExtSrf,
+              ..
+            })
         )
       }) {
         return Ok(true);
@@ -277,16 +314,20 @@ impl EmbedSqlSession {
   }
 
   /// Executes a table/DML `LANGUAGE sql` call on the live transaction host.
-  pub(super) async fn run_sql_routine(
-    &mut self,
-    text: &str,
-    name: &str,
-    search_path: &[String],
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<()> {
+  pub(super) async fn run_sql_routine(&mut self, req: SqlRoutineCallReq<'_>) -> PgResult<()> {
+    let SqlRoutineCallReq {
+      text,
+      name,
+      search_path,
+      budget,
+      abort,
+      param_li,
+      result_fmt_li,
+    } = req;
     let explicit = self.txn_state == TransactionStatus::InTransaction;
-    let arg_li = self.eval_routine_arg_li(text, budget, abort).await?;
+    let arg_li = self
+      .eval_routine_arg_li(text, param_li, budget, abort)
+      .await?;
     let Some(routine) = self.engine.tier2.resolve_sql_call(
       self.auth.tenant_id,
       self.auth.db_id,
@@ -323,17 +364,32 @@ impl EmbedSqlSession {
       }
       let mut last_datum = OwnedDatum::Null;
       let mut exec_err = None;
+      let _eval_guard = SequenceEvalGuard::new(Rc::clone(&self.engine.sequence));
       for stmt in util::split_sql_stmt_li(&routine.exec_body) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {
           continue;
         }
-        match host.execute_sql(trimmed, &arg_li).await {
-          Ok(outcome) => last_datum = outcome.first_datum(),
-          Err(err) => {
-            exec_err = Some(Box::new(Tier2Error::from_pl(err).to_diag()));
-            break;
+        loop {
+          match host.execute_sql(trimmed, &arg_li).await {
+            Ok(outcome) => {
+              last_datum = outcome.first_datum();
+              break;
+            }
+            Err(PlError::SequenceRefill) => {
+              if let Err(err) = host.refill_sequence_pending().await {
+                exec_err = Some(Box::new(Tier2Error::from_pl(err).to_diag()));
+                break;
+              }
+            }
+            Err(err) => {
+              exec_err = Some(Box::new(Tier2Error::from_pl(err).to_diag()));
+              break;
+            }
           }
+        }
+        if exec_err.is_some() {
+          break;
         }
       }
       if let Some(diag) = exec_err {
@@ -392,13 +448,20 @@ impl EmbedSqlSession {
       }
       last_datum
     };
-    let ty = value_type(&value);
+    let ty = if routine.ret_ty != SqlType::Unknown {
+      routine.ret_ty
+    } else {
+      value_type(&value)
+    };
     let col_label = name.rsplit('.').next().unwrap_or(name).to_owned();
-    self.col_name_li = vec![col_label];
-    self.col_ty_li = vec![ty];
-    self.col_tymod_li = vec![-1];
-    self.col_fmt_li = vec![FormatCode::Text];
-    self.out_row_li = vec![vec![datum_text(&value)]];
+    let mut row_li = vec![vec![value]];
+    self.encode_flat_row_li(
+      &mut row_li,
+      Rc::new(vec![col_label]),
+      Rc::new(vec![ty]),
+      Rc::new(vec![-1]),
+      result_fmt_li,
+    )?;
     self.out_tag = String::from("SELECT 1");
     Ok(())
   }

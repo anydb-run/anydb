@@ -2,7 +2,12 @@
 
 use anydb_exec::{Error as ExecError, Result as ExecResult};
 
-use super::{LeafOuter, prelude::*, *};
+use super::{
+  LeafOuter,
+  prelude::*,
+  sql_srf::{ExtSrfBuildReq, build_ext_srf_exec},
+  *,
+};
 
 /// Plan artifacts the leaf builder needs: the bound plan, the splitter output
 /// and the DAG compiled once from it.
@@ -13,6 +18,8 @@ pub(super) struct LeafPlan<'a> {
   pub(super) pushdown: &'a PushdownPlan,
   /// Precompiled DAG of the pushed scan pipeline, when it is safe to run.
   pub(super) scan_dag: Option<(PlanId, CompiledDag)>,
+  /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
+  pub(super) sql_srf: sql_srf::SqlSrfMap,
 }
 
 /// Closure-backed builder that forwards the correlated outer stack.
@@ -47,6 +54,7 @@ pub(super) fn make_leaf_fn(
     plan_rc,
     pushdown,
     scan_dag,
+    sql_srf,
   } = leaf_plan;
   let dag_backend = ctx.engine.try_kv_backend().ok();
   let copr_client = ctx.engine.copr_client.clone();
@@ -574,54 +582,14 @@ pub(super) fn make_leaf_fn(
           eval_arg_li.push(eval_expr_env(plan, expr, &[], &slot, env)?);
         }
         if func.func == TableFunc::ExtSrf {
-          let host = sys_host.as_ref().ok_or(ExecError::Invalid(
-            "session context missing for extension set-returning function",
-          ))?;
-          let fname = func.ext_func_name.as_ref().map_or("", LocalHipStr::as_str);
-          let (func_def, raw_row_li) = eval_plugin_srf(host, fname, &eval_arg_li)?;
-          let base_col_li = func.col_len.max(1) as usize;
-          let col_cnt = if func.ordinality {
-            base_col_li + 1
-          } else {
-            base_col_li
-          };
-          let mut out_ty = vec![SqlType::Unknown; col_cnt];
-          for (i, ty) in out_ty.iter_mut().take(base_col_li).enumerate() {
-            *ty = func_def
-              .out_col_li
-              .get(i)
-              .map_or(func_def.ret_ty, |(_, col_ty)| *col_ty);
-          }
-          if func.ordinality
-            && let Some(last) = out_ty.last_mut()
-          {
-            *last = SqlType::Int8;
-          }
-          let mut row_li = Vec::with_capacity(raw_row_li.len());
-          for (row_idx, mut row) in raw_row_li.into_iter().enumerate() {
-            while row.len() < base_col_li {
-              row.push(OwnedDatum::Null);
-            }
-            for (col_idx, val) in row.iter().take(base_col_li).enumerate() {
-              if out_ty[col_idx] == SqlType::Unknown
-                && let Some(ty) = val.as_datum().sql_type()
-              {
-                out_ty[col_idx] = ty;
-              }
-            }
-            if func.ordinality {
-              row.truncate(base_col_li);
-              row.push(OwnedDatum::Int8(
-                i64::try_from(row_idx + 1).unwrap_or(i64::MAX),
-              ));
-            } else {
-              row.truncate(base_col_li);
-            }
-            row_li.push(row);
-          }
-          return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-            out_ty, row_li,
-          )))));
+          return build_ext_srf_exec(ExtSrfBuildReq {
+            plan_id: id,
+            func,
+            eval_arg_li: &eval_arg_li,
+            sys_host: sys_host.as_ref(),
+            sql_srf: &sql_srf,
+          })
+          .map(|exec| Some(Box::new(exec)));
         }
         let col_li: Vec<Vec<OwnedDatum>> = match func.func {
           TableFunc::GenerateSeries => vec![generate_series(&eval_arg_li)?],

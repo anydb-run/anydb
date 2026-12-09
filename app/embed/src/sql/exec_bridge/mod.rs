@@ -87,6 +87,7 @@ mod pred;
 mod prelude;
 mod range;
 mod row;
+mod sql_srf;
 mod srf;
 mod stream;
 

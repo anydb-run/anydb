@@ -6,6 +6,7 @@ use hio::sync::AbortToken;
 use super::{
   ctx::{PlanCompileCfg, compile_plan_rc_with_spi, prepare_exec_host},
   prelude::*,
+  sql_srf::eval_sql_srf_map,
   *,
 };
 use crate::sql::{GucWrite, dml::run_dml_cte};
@@ -63,6 +64,7 @@ pub(crate) async fn prepare_query_stream_rc(
     let plan_ref = PlanIr::as_ref(&plan_rc);
     pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
   };
+  let sql_srf = eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref()).await?;
   let mut cte_state: CteStateMap = HashMap::default();
   for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
     let out = Box::pin(run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
@@ -82,6 +84,7 @@ pub(crate) async fn prepare_query_stream_rc(
     gin,
     dag_stat: None,
     outer: None,
+    sql_srf,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
   let mut exec_ctx = ExecContext::<PgDialect, PgSysViewProvider>::new_in(ctx.budget)

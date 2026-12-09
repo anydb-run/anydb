@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use super::{prelude::*, *};
+use super::{prelude::*, tier2::Tier2ExecReq, *};
 
 impl EmbedSqlSession {
   /// Executes one simple statement against the embedded engine.
@@ -197,7 +197,17 @@ impl EmbedSqlSession {
       }
 
       if is_tier2_candidate(text) {
-        match pinned(|| self.exec_tier2(text, budget, abort)).await {
+        match pinned(|| {
+          self.exec_tier2(Tier2ExecReq {
+            text,
+            budget,
+            abort,
+            param_li: &param_li,
+            result_fmt_li,
+          })
+        })
+        .await
+        {
           Ok(true) => return Ok(()),
           Ok(false) => {}
           Err(diag) => {
