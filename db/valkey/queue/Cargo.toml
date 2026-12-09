@@ -26,6 +26,7 @@ hio_mesh.workspace = true
 hio_sync.workspace = true
 ihash.workspace = true
 thiserror = "2.0.21"
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_store = { workspace = true, features = ["mock"] }

@@ -350,7 +350,7 @@ fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
   assert_eq!(router.wake_state(2)?, CORE_NOTIFIED);
   for worker in &worker_li {
     let mut out = Vec::new();
-    worker.drain(&mut out, 4)?;
+    worker.drain(&mut out, 4);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].invalidation(), Some(msg));
   }

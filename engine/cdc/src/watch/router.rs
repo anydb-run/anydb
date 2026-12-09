@@ -349,25 +349,17 @@ impl<W: RemoteWake> WatchRouter<W> {
   }
 
   /// Drains events delivered to the origin core in O(1).
-  ///
-  /// # Errors
-  ///
-  /// Currently infallible; the signature reserves room for a transport failure.
-  pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    Ok(self.origin_rx.try_recv_batch(out_li, max))
+  pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> usize {
+    self.origin_rx.try_recv_batch(out_li, max)
   }
 
   /// Whether the router still owes an event, a retry or a dirty flush.
-  ///
-  /// # Errors
-  ///
-  /// Currently infallible; the signature reserves room for a transport failure.
-  pub fn has_pending(&self) -> Result<bool> {
+  pub fn has_pending(&self) -> bool {
     if !self.origin_rx.is_empty() {
-      return Ok(true);
+      return true;
     }
     let dirty = self.state.sys_meta_dirty.iter().any(Option::is_some);
-    Ok(!self.state.pending_li.is_empty() || dirty)
+    !self.state.pending_li.is_empty() || dirty
   }
 
   /// Raw wake state of `core`, used when deciding whether to park.

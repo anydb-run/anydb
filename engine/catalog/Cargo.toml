@@ -15,7 +15,9 @@ workspace = true
 
 [dependencies]
 hio.workspace = true
+hio_mesh.workspace = true
 hio_slab.workspace = true
+hio_sync.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 ipnet = "2.12.3"

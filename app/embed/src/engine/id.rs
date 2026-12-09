@@ -308,7 +308,7 @@ struct AdvisoryScope {
 /// Executes one parked advisory request against the unified lock manager.
 async fn run_advisory(
   manager: &AdvisoryLockManager<KvBackend>,
-  wake: &LocalLockWake,
+  wake: &MeshLockWake,
   cancel: Option<&AbortToken>,
   scope: AdvisoryScope,
   op: anydb_sysview::AdvisoryOp,

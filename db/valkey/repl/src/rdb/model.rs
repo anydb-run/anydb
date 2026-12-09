@@ -1,8 +1,11 @@
 //! Snapshot row model streamed into the RDB encoder.
 
 use anydb_base::Tso;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
+};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// One hash field with its optional absolute deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,14 @@ pub struct StreamId {
   pub seq: u64,
 }
 
+/// Fixed-width zero-copy wire form of one stream identifier.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct StreamIdWire {
+  ms: U64,
+  seq: U64,
+}
+
 impl StreamId {
   /// Builds one identifier.
   #[inline]
@@ -44,10 +55,25 @@ impl StreamId {
   /// Serializes the identifier as two big-endian 64-bit words.
   #[must_use]
   pub fn to_wire(self) -> [u8; 16] {
+    let wire = StreamIdWire {
+      ms: U64::new(self.ms),
+      seq: U64::new(self.seq),
+    };
     let mut out = [0_u8; 16];
-    out[..8].copy_from_slice(&self.ms.to_be_bytes());
-    out[8..].copy_from_slice(&self.seq.to_be_bytes());
+    out.copy_from_slice(wire.as_bytes());
     out
+  }
+
+  /// Decodes one exactly 16-byte big-endian identifier.
+  pub(crate) fn from_wire(raw: &[u8]) -> Result<Self> {
+    let (wire, rest) = StreamIdWire::ref_from_prefix(raw).map_err(|_| Error::Corrupt)?;
+    if !rest.is_empty() {
+      return Err(Error::Corrupt);
+    }
+    Ok(Self {
+      ms: wire.ms.get(),
+      seq: wire.seq.get(),
+    })
   }
 }
 

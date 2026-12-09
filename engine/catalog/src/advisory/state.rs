@@ -1,11 +1,13 @@
 //! In-memory per-core advisory lock state, request types, and wakeup trait.
 
-use core::future::Future;
+use core::{cell::Cell, future::Future};
 
 use anydb_base::LeaseOwnerId;
+use hio_mesh::MeshSpscMatrix;
+use hio_sync::Notify;
 use ihash::HashMap;
 
-use crate::AdvisoryLockId;
+use crate::{AdvisoryLockId, Error};
 
 /// Acquisition class of one advisory lock.
 ///
@@ -121,6 +123,77 @@ pub trait LockWake {
 impl LockWake for anydb_cdc::WatchWorker {
   async fn wait_for_change(&self) -> bool {
     self.recv().await.is_ok()
+  }
+}
+
+/// Local advisory release signal backed by a one-slot mesh edge.
+///
+/// The mesh ring carries one durable wake token per release while a monotonic
+/// generation covers a signal that lands between registration and parking. A
+/// blocking waiter therefore never loses a release that races its registration,
+/// and the [`Notify`] wakes it from the executor park without polling.
+pub struct MeshLockWake {
+  mesh: MeshSpscMatrix<()>,
+  notify: Notify,
+  generation: Cell<u64>,
+}
+
+/// Logical capacity of the local wake edge.
+const MESH_WAKE_RING_CAP: usize = 64;
+
+impl MeshLockWake {
+  /// Builds one local release signal on a single-core mesh.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::CorruptValue`] when the fixed mesh layout is rejected.
+  pub fn new() -> Result<Self, Error> {
+    let mesh = MeshSpscMatrix::new(1, MESH_WAKE_RING_CAP).map_err(|_| Error::CorruptValue)?;
+    Ok(Self {
+      mesh,
+      notify: Notify::new(),
+      generation: Cell::new(0),
+    })
+  }
+
+  /// Wakes every waiter queued before this call.
+  ///
+  /// The durable token and the generation bump happen before the broadcast, so
+  /// a waiter that registers between them observes the new generation without
+  /// parking. A full token ring already holds a pending wake, so a rejected
+  /// push never loses the edge.
+  pub fn signal(&self) {
+    self.generation.set(self.generation.get().saturating_add(1));
+    let _ = self.mesh.try_push(0, 0, ());
+    self.notify.notify_waiter_li();
+  }
+
+  /// Consumes one durable wake token of the local edge.
+  #[inline]
+  fn take_token(&self) -> bool {
+    matches!(self.mesh.try_pop(0, 0), Ok(Some(())))
+  }
+}
+
+impl LockWake for MeshLockWake {
+  async fn wait_for_change(&self) -> bool {
+    let observed = self.generation.get();
+    loop {
+      let notified = self.notify.notified();
+      if self.generation.get() != observed {
+        return true;
+      }
+      if self.take_token() {
+        return true;
+      }
+      notified.await;
+      if self.generation.get() != observed {
+        return true;
+      }
+      if self.take_token() {
+        return true;
+      }
+    }
   }
 }
 

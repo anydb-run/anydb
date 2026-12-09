@@ -7,11 +7,28 @@
 //! head or tail chunk may stay partially filled without losing its position.
 
 use anydb_frame::{Frame, FrameBody};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U32,
+};
 
 use crate::error::{Error, Result};
 
 const LEN_BYTE_CNT: usize = 4;
 const OFF_BYTE_CNT: usize = 1;
+
+/// Fixed big-endian element count that opens one item body.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ItemCount {
+  cnt: U32,
+}
+
+/// Fixed big-endian length prefix of one item.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ItemLen {
+  len: U32,
+}
 
 /// One decoded list chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,10 +91,10 @@ pub(crate) fn decode_inline_item_li(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
 
 fn encode_item_body(item_li: &[Vec<u8>], out: &mut Vec<u8>) -> Result<()> {
   let cnt = u32::try_from(item_li.len()).map_err(|_| Error::ChunkLimit)?;
-  out.extend_from_slice(&cnt.to_be_bytes());
+  out.extend_from_slice(ItemCount { cnt: U32::new(cnt) }.as_bytes());
   for item in item_li {
     let len = u32::try_from(item.len()).map_err(|_| Error::ChunkLimit)?;
-    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(ItemLen { len: U32::new(len) }.as_bytes());
     out.extend_from_slice(item);
   }
   Ok(())
@@ -114,9 +131,9 @@ impl<'a> ChunkReader<'a> {
       .checked_add(LEN_BYTE_CNT)
       .ok_or(Error::CorruptChunk)?;
     let raw = self.raw.get(self.pos..end).ok_or(Error::CorruptChunk)?;
-    let arr: [u8; LEN_BYTE_CNT] = raw.try_into().map_err(|_| Error::CorruptChunk)?;
+    let (head, _) = ItemLen::ref_from_prefix(raw).map_err(|_| Error::CorruptChunk)?;
     self.pos = end;
-    Ok(u32::from_be_bytes(arr))
+    Ok(head.len.get())
   }
 
   fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
