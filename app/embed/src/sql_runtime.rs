@@ -24,6 +24,8 @@ use anydb_trigger::{Event, Level, Timing};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
+use itoa::Buffer as ItoaBuffer;
+use zmij::Buffer as ZmijBuffer;
 
 /// Per-core SQL handles of one engine front end.
 pub struct SqlRuntimeEnv<D: SqlDialect> {
@@ -97,9 +99,9 @@ impl<D: SqlDialect> SqlRuntimeEnv<D> {
   /// Renders one integer and one finite float through the shared formatters.
   #[must_use]
   pub fn render_number_li(&self, int: i64, float: f64) -> (String, String) {
-    let mut int_buffer = itoa::Buffer::new();
+    let mut int_buffer = ItoaBuffer::new();
     let int_text = String::from(int_buffer.format(int));
-    let mut float_buffer = zmij::Buffer::new();
+    let mut float_buffer = ZmijBuffer::new();
     let float_text = String::from(float_buffer.format_finite(float));
     (int_text, float_text)
   }
