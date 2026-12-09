@@ -39,6 +39,7 @@ pub(crate) struct DefaultAclPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoleDefaultPayload {
   pub role_id: RoleId,
+  pub db_id: Option<DatabaseId>,
   pub target_role_id: RoleId,
   pub target_name: String,
 }
@@ -54,7 +55,8 @@ pub(crate) struct LoadedAclState {
 
 type TableAclMap = HashMap<(TenantId, DatabaseId, TableId, RoleId), u16>;
 type DefaultAclMap = HashMap<(TenantId, DatabaseId, RoleId, SchemaId, u8, RoleId), u16>;
-type RoleDefaultMap = HashMap<(TenantId, RoleId), (RoleId, LocalHipStr<'static>)>;
+type RoleDefaultMap =
+  HashMap<(TenantId, RoleId, Option<DatabaseId>), (RoleId, LocalHipStr<'static>)>;
 
 /// Per-core ACL, default-privilege, and default-role table.
 #[derive(Debug, Default)]
@@ -130,7 +132,7 @@ impl PgAclState {
   }
 
   /// Returns all `(role_id, bits)` entries for `table_id` inside one database.
-  pub(crate) fn table_acl_entries_for(
+  pub(crate) fn table_acl_entry_li(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -154,6 +156,22 @@ impl PgAclState {
     self
       .table_acl
       .retain(|(tid, db, tbl, _), _| !(*tid == tenant_id && *db == db_id && *tbl == table_id));
+  }
+
+  /// Returns stored default privilege bits for `(owner_id, schema_id, obj_kind, grantee_id)`.
+  pub(crate) fn default_priv_bits(&self, req: DefaultAclKey) -> u16 {
+    self
+      .default_acl
+      .get(&(
+        req.tenant_id,
+        req.db_id,
+        req.owner_id,
+        req.schema_id,
+        req.obj_kind,
+        req.grantee_id,
+      ))
+      .copied()
+      .unwrap_or(0)
   }
 
   /// Grants default privileges for `(owner_id, schema_id, obj_kind, grantee_id)`.
@@ -216,7 +234,7 @@ impl PgAclState {
   }
 
   /// Returns every default ACL entry configured inside `db_id`.
-  pub(crate) fn default_acl_entries_for_db(
+  pub(crate) fn default_acl_entry_li(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -242,28 +260,37 @@ impl PgAclState {
     &mut self,
     tenant_id: TenantId,
     role_id: RoleId,
+    db_id: Option<DatabaseId>,
     target_role_id: RoleId,
     target_name: impl Into<LocalHipStr<'static>>,
   ) {
-    self
-      .role_default_role
-      .insert((tenant_id, role_id), (target_role_id, target_name.into()));
+    self.role_default_role.insert(
+      (tenant_id, role_id, db_id),
+      (target_role_id, target_name.into()),
+    );
   }
 
   /// Clears the persisted startup `SET role` target of `role_id`.
-  pub(crate) fn clear_role_default_role(&mut self, tenant_id: TenantId, role_id: RoleId) {
-    self.role_default_role.remove(&(tenant_id, role_id));
+  pub(crate) fn clear_role_default_role(
+    &mut self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+    db_id: Option<DatabaseId>,
+  ) {
+    self.role_default_role.remove(&(tenant_id, role_id, db_id));
   }
 
-  /// Returns the persisted startup `SET role` target of `role_id`.
+  /// Returns the persisted startup `SET role` target of `role_id` in `db_id`.
   pub(crate) fn role_default_role(
     &self,
     tenant_id: TenantId,
     role_id: RoleId,
+    db_id: DatabaseId,
   ) -> Option<(RoleId, LocalHipStr<'static>)> {
     self
       .role_default_role
-      .get(&(tenant_id, role_id))
+      .get(&(tenant_id, role_id, Some(db_id)))
+      .or_else(|| self.role_default_role.get(&(tenant_id, role_id, None)))
       .map(|(id, name)| (*id, name.clone()))
   }
 
@@ -276,12 +303,15 @@ impl PgAclState {
     self
       .default_acl
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .role_default_role
+      .retain(|(tid, _, scope_db), _| !(*tid == tenant_id && *scope_db == Some(db_id)));
   }
 
   /// Replaces one database's ACL state from a scoped lazy load.
   ///
   /// Tenant-wide startup role defaults are only merged, never cleared, so a
-  /// reload of a non-anchor database cannot erase `ALTER ROLE ... SET role`.
+  /// reload of another database cannot erase `ALTER ROLE ... SET role`.
   pub(crate) fn apply_db_loaded(
     &mut self,
     tenant_id: TenantId,
@@ -322,7 +352,7 @@ impl PgAclState {
     }
     for (tid, item) in &loaded.role_default_li {
       self.role_default_role.insert(
-        (*tid, item.role_id),
+        (*tid, item.role_id, item.db_id),
         (
           item.target_role_id,
           LocalHipStr::from(item.target_name.clone()),

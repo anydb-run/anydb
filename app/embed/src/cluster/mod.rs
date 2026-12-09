@@ -246,7 +246,11 @@ impl EngineCtx {
         BackendSignalKind::Terminate => CancelReason::Terminate,
       };
       let pid = u32::try_from(request.pid).unwrap_or(0);
-      if pid == node_pid || self.cancel_map.borrow().contains_key(&pid) {
+      if pid != 0 && pid != node_pid && self.cancel_map.borrow().contains_key(&pid) {
+        let _ = self.cancel_backend_with(request.pid, reason);
+        continue;
+      }
+      if pid == node_pid {
         let _ = self.cancel_backend_with(request.pid, reason);
       }
       let signal = CancelSignal {

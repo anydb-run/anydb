@@ -557,10 +557,11 @@ impl EmbedSqlSession {
     sig_text: &str,
     budget: TimeoutBudget,
   ) -> PgResult<(SessionIdentity, bool)> {
-    let Some(owner) = self
-      .engine
-      .tier2
-      .routine_owner_of(self.auth.tenant_id, self.auth.db_id, sig_text)
+    let Some(owner) =
+      self
+        .engine
+        .tier2
+        .routine_owner_of(self.auth.tenant_id, self.auth.db_id, sig_text)
     else {
       return Ok((self.auth.clone(), self.bypass_rls));
     };

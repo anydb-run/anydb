@@ -160,7 +160,10 @@ pub(super) fn build_snapshot_source(
       src: routine.body,
     });
   }
-  for (sig, func) in engine.tier2.pl_function_entry_li(auth.tenant_id, auth.db_id) {
+  for (sig, func) in engine
+    .tier2
+    .pl_function_entry_li(auth.tenant_id, auth.db_id)
+  {
     let namespace_oid = schema_oid_by_name(catalog, &sig.schema);
     let arg_ty_li = sig
       .arg_ty_li

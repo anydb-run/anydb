@@ -142,14 +142,21 @@ pub(crate) fn pick_best_pl_overload(
     let Some(score) = score_pl_overload(key, func, arg_li) else {
       continue;
     };
-    if best.as_ref().is_none_or(|(best_score, ..)| score > *best_score) {
+    if best
+      .as_ref()
+      .is_none_or(|(best_score, ..)| score > *best_score)
+    {
       best = Some((score, key.clone(), func.clone()));
     }
   }
   best.map(|(_, key, func)| (key, func))
 }
 
-fn score_pl_overload(key: &FuncSigKey, func: &CompiledFunction, arg_li: &[OwnedDatum]) -> Option<u32> {
+fn score_pl_overload(
+  key: &FuncSigKey,
+  func: &CompiledFunction,
+  arg_li: &[OwnedDatum],
+) -> Option<u32> {
   let req = func.required_cnt();
   let max = func.input_cnt();
   if arg_li.len() < req || arg_li.len() > max {
@@ -163,7 +170,11 @@ fn score_pl_overload(key: &FuncSigKey, func: &CompiledFunction, arg_li: &[OwnedD
   Some(score)
 }
 
-fn score_arg_type_match(arg: &OwnedDatum, param_ty: SqlType, elem_ty: Option<SqlType>) -> Option<u32> {
+fn score_arg_type_match(
+  arg: &OwnedDatum,
+  param_ty: SqlType,
+  elem_ty: Option<SqlType>,
+) -> Option<u32> {
   if arg.is_null() {
     return Some(1);
   }
@@ -183,12 +194,25 @@ fn score_arg_type_match(arg: &OwnedDatum, param_ty: SqlType, elem_ty: Option<Sql
   if arg_ty == param_ty {
     return Some(4);
   }
-  if matches!(param_ty, SqlType::Any | SqlType::Unknown | SqlType::AnyElement | SqlType::AnyNonArray) {
+  if matches!(
+    param_ty,
+    SqlType::Any | SqlType::Unknown | SqlType::AnyElement | SqlType::AnyNonArray
+  ) {
     return Some(1);
   }
-  let is_int = |t: SqlType| matches!(t, SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Oid | SqlType::Xid);
+  let is_int = |t: SqlType| {
+    matches!(
+      t,
+      SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Oid | SqlType::Xid
+    )
+  };
   let is_float = |t: SqlType| matches!(t, SqlType::Float4 | SqlType::Float8 | SqlType::Numeric);
-  let is_text = |t: SqlType| matches!(t, SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name);
+  let is_text = |t: SqlType| {
+    matches!(
+      t,
+      SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name
+    )
+  };
   if is_int(arg_ty) && is_int(param_ty) {
     return Some(3);
   }

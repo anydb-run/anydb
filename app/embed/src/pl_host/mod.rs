@@ -44,9 +44,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{
-  engine::{
-    DEFAULT_SCHEMA_ID, EmbedCatalog, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
-  },
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE},
   sql::{
     exec_bridge::{
       PgHost, datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,

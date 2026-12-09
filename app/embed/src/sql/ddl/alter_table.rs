@@ -128,6 +128,7 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
         format!("relation \"{table_name}\" does not exist"),
       )
     })?;
+  require_table_owner(auth, embed.meta.owner, &table_name, "alter table")?;
   // Ranges orphaned by a multi-action `ALTER TABLE` join the descriptor commit.
   let mut gc_task_li: Vec<GcTask> = Vec::new();
   for &action_id in arena.list_slice(tbl.action_li) {

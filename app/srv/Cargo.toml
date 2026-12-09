@@ -102,6 +102,11 @@ path = "tests/admin_test.rs"
 required-features = ["pg"]
 
 [[test]]
+name = "pg_opener_test"
+path = "tests/pg_opener_test.rs"
+required-features = ["pg", "mock"]
+
+[[test]]
 name = "server_test"
 path = "tests/server_test.rs"
 required-features = ["pg"]

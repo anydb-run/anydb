@@ -1,6 +1,7 @@
 //! ALTER rename, schema move and sequence option DDL.
 
 use super::{
+  acl_owner::require_schema_id_owner,
   acl_owner_to::{exec_owner_to_schema_owned, exec_owner_to_validated},
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   prelude::*,
@@ -371,6 +372,7 @@ pub(super) async fn exec_alter_sequence(ctx: &DdlCtx<'_, '_>, def: &AlterTable) 
   else {
     return Ok(());
   };
+  require_schema_id_owner(engine, auth, schema_id, &name)?;
   let mut restart = None;
   for &action_id in arena.list_slice(def.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {

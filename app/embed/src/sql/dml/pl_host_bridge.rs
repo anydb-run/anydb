@@ -134,7 +134,8 @@ pub(super) async fn build_pl_host_scoped(
       Some((grant_name, member_name))
     })
     .collect();
-  let mut catalog = engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
+  let mut catalog =
+    engine.build_catalog_snapshot(auth.tenant_id, auth.db_id, catalog_db, auth.role_id);
   catalog.role_li = role_li;
   catalog.role_member_li = role_member_li;
   let table_acl = build_pl_table_acl(engine, auth, &catalog);

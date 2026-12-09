@@ -8,6 +8,7 @@ use anydb_tenant::RoleMember;
 pub(super) use super::acl_owned::{exec_drop_owned, exec_reassign_owned};
 use super::{
   acl_owner_to::require_object_owner,
+  context::{DdlCtx, node_id_part_li, resolve_object_schema},
   database_role::require_tenant_admin,
   db_clone::resolve_role_by_name,
   default_acl::{mark_db_acl_strict, parse_table_priv_bits},
@@ -19,13 +20,17 @@ use crate::engine::{PUBLIC_ROLE_ID, TableAclPayload};
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
 pub(super) async fn exec_grant_stmt(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
+  ctx: &DdlCtx<'_, '_>,
   grant: &GrantStmt,
-  sql: &str,
-  budget: TimeoutBudget,
 ) -> PgResult<&'static str> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li: _,
+    budget,
+  } = *ctx;
   let tag = if grant.revoke { "REVOKE" } else { "GRANT" };
   let role_li = collect_name_li(arena, grant.role_li);
 
@@ -143,7 +148,7 @@ pub(super) async fn exec_grant_stmt(
     return Ok(tag);
   }
 
-  validate_object_grant(engine, auth, arena, grant, sql, budget).await?;
+  validate_object_grant(ctx, grant).await?;
   mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
   let mut grantee_id_li = Vec::with_capacity(role_li.len());
   for grantee in &role_li {
@@ -158,26 +163,19 @@ pub(super) async fn exec_grant_stmt(
   let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
   let priv_li = collect_name_li(arena, grant.privilege_li);
   let priv_bits = parse_table_priv_bits(&priv_li);
-  let target_table_li = resolve_grant_target_tables(engine, auth, arena, grant, &raw_stmt);
+  let target_table_li = resolve_grant_target_table_li(ctx, grant, &raw_stmt);
   if !target_table_li.is_empty() && priv_bits != 0 {
     for table_id in target_table_li {
       for &grantee_id in &grantee_id_li {
+        let prev_bits =
+          engine
+            .acl
+            .borrow()
+            .table_priv_bits(auth.tenant_id, auth.db_id, table_id, grantee_id);
         let next_bits = if grant.revoke {
-          engine.acl.borrow_mut().revoke_table_priv(
-            auth.tenant_id,
-            auth.db_id,
-            table_id,
-            grantee_id,
-            priv_bits,
-          )
+          prev_bits & !priv_bits
         } else {
-          engine.acl.borrow_mut().grant_table_priv(
-            auth.tenant_id,
-            auth.db_id,
-            table_id,
-            grantee_id,
-            priv_bits,
-          )
+          prev_bits | priv_bits
         };
         let payload = TableAclPayload {
           table_id,
@@ -192,7 +190,24 @@ pub(super) async fn exec_grant_stmt(
           budget,
         )
         .await
-        .map_err(store_diag)?;
+        .map_err(engine_diag)?;
+        if grant.revoke {
+          engine.acl.borrow_mut().revoke_table_priv(
+            auth.tenant_id,
+            auth.db_id,
+            table_id,
+            grantee_id,
+            priv_bits,
+          );
+        } else {
+          engine.acl.borrow_mut().grant_table_priv(
+            auth.tenant_id,
+            auth.db_id,
+            table_id,
+            grantee_id,
+            priv_bits,
+          );
+        }
       }
     }
   }
@@ -200,18 +215,23 @@ pub(super) async fn exec_grant_stmt(
   Ok(tag)
 }
 
-fn resolve_grant_target_tables(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
+fn resolve_grant_target_table_li(
+  ctx: &DdlCtx<'_, '_>,
   grant: &GrantStmt,
   raw_lower: &str,
 ) -> Vec<TableId> {
-  let obj_li = collect_name_li(arena, grant.object_li);
-  let dir = engine.dir.borrow();
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    search_li,
+    ..
+  } = *ctx;
   if matches!(grant.object, Some(GrantObject::Generic))
     && raw_lower.contains("all tables in schema")
   {
+    let obj_li = collect_name_li(arena, grant.object_li);
+    let dir = engine.dir.borrow();
     let mut table_id_li = Vec::new();
     for schema_name in &obj_li {
       if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, schema_name) {
@@ -227,17 +247,22 @@ fn resolve_grant_target_tables(
   if matches!(grant.object, Some(GrantObject::Table))
     || (matches!(grant.object, Some(GrantObject::Generic)) && !raw_lower.contains(" in schema "))
   {
-    if obj_li.len() == 2
-      && let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, &obj_li[0])
-      && let Some(embed) = dir.table_in(auth.tenant_id, auth.db_id, schema.schema_id, &obj_li[1])
-    {
-      return vec![embed.meta.table_id];
-    }
     let mut table_id_li = Vec::new();
-    for tname in &obj_li {
-      if let Some(embed) = dir
-        .table_in(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, tname)
-        .or_else(|| dir.table(auth.tenant_id, auth.db_id, tname))
+    for id in arena.list_slice(grant.object_li) {
+      let part_li = node_id_part_li(arena, *id);
+      if let Some((schema_id, tname)) =
+        resolve_object_schema(engine, auth, &part_li, search_li, |schema_id, name| {
+          engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .is_some()
+        })
+        && let Some(embed) =
+          engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, schema_id, &tname)
       {
         table_id_li.push(embed.meta.table_id);
       }
@@ -273,14 +298,15 @@ fn require_database_grantor(
 }
 
 /// Validates the target object and grantor privilege of an object-level grant.
-async fn validate_object_grant(
-  engine: &EngineCtx,
-  auth: &SessionIdentity,
-  arena: &AstArena<'_>,
-  grant: &GrantStmt,
-  sql: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+async fn validate_object_grant(ctx: &DdlCtx<'_, '_>, grant: &GrantStmt) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    budget,
+  } = *ctx;
   let masked = super::role_sql::mask_sql_literals(sql);
   let name_li = collect_name_li(arena, grant.object_li);
   // `GRANT ... ON ALL TABLES/SEQUENCES/ROUTINES IN SCHEMA <schema>` carries
@@ -292,15 +318,25 @@ async fn validate_object_grant(
     }
     return Ok(());
   }
-  for name in &name_li {
+  for id in arena.list_slice(grant.object_li) {
+    let part_li = node_id_part_li(arena, *id);
+    let name = part_li.last().map(String::as_str).unwrap_or_default();
     match grant.object {
       Some(GrantObject::Table) => {
-        let owner = {
-          let dir = engine.dir.borrow();
-          dir
-            .table(auth.tenant_id, auth.db_id, name)
+        let owner = resolve_object_schema(engine, auth, &part_li, search_li, |sid, tname| {
+          engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, sid, tname)
+            .is_some()
+        })
+        .and_then(|(sid, tname)| {
+          engine
+            .dir
+            .borrow()
+            .table_in(auth.tenant_id, auth.db_id, sid, &tname)
             .map(|embed| embed.meta.owner)
-        };
+        });
         let Some(owner) = owner else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
@@ -315,12 +351,14 @@ async fn validate_object_grant(
         }
       }
       Some(GrantObject::Sequence) => {
-        let schema_id = engine
-          .dir
-          .borrow()
-          .sequence_li(auth.tenant_id, auth.db_id)
-          .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name))
-          .map(|entry| entry.meta.schema_id);
+        let schema_id = resolve_object_schema(engine, auth, &part_li, search_li, |sid, sname| {
+          engine
+            .dir
+            .borrow()
+            .sequence_in(auth.tenant_id, auth.db_id, sid, sname)
+            .is_some()
+        })
+        .map(|(sid, _)| sid);
         let Some(schema_id) = schema_id else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
@@ -333,11 +371,14 @@ async fn validate_object_grant(
         let _ = require_schema_owner(engine, auth, name)?;
       }
       Some(GrantObject::Type | GrantObject::Domain) => {
-        let schema_id = engine
-          .dir
-          .borrow()
-          .enum_by_name(auth.tenant_id, auth.db_id, name)
-          .map(|item| item.schema_id);
+        let schema_id = resolve_object_schema(engine, auth, &part_li, search_li, |sid, ename| {
+          engine
+            .dir
+            .borrow()
+            .enum_in(auth.tenant_id, auth.db_id, sid, ename)
+            .is_some()
+        })
+        .map(|(sid, _)| sid);
         let Some(schema_id) = schema_id else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
@@ -378,7 +419,7 @@ fn require_schema_owner(
 }
 
 /// Requires the caller to own the schema that contains one object.
-fn require_schema_id_owner(
+pub(super) fn require_schema_id_owner(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   schema_id: SchemaId,

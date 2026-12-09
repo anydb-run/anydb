@@ -82,54 +82,57 @@ async fn clone_acl_state(
 ) -> PgResult<()> {
   let is_strict = engine.acl.borrow().is_db_acl_strict(tenant_id, src_db_id);
   if is_strict {
-    engine.acl.borrow_mut().mark_db_strict(tenant_id, dst_db_id);
     catalog_store::persist_db_acl_strict(&engine.catalog, tenant_id, dst_db_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
+    engine.acl.borrow_mut().mark_db_strict(tenant_id, dst_db_id);
   }
   for (&old_id, &new_id) in table_map {
-    let entries = engine
+    let entry_li = engine
       .acl
       .borrow()
-      .table_acl_entries_for(tenant_id, src_db_id, old_id);
-    for (role_id, bits) in entries {
-      let total = engine
+      .table_acl_entry_li(tenant_id, src_db_id, old_id);
+    for (role_id, bits) in entry_li {
+      let prev = engine
         .acl
-        .borrow_mut()
-        .grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
+        .borrow()
+        .table_priv_bits(tenant_id, dst_db_id, new_id, role_id);
       let payload = TableAclPayload {
         table_id: new_id,
         role_id,
-        bits: total,
+        bits: prev | bits,
       };
       catalog_store::persist_table_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
         .await
-        .map_err(store_diag)?;
+        .map_err(engine_diag)?;
+      engine
+        .acl
+        .borrow_mut()
+        .grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
     }
   }
-  let def_entries = engine
+  let def_entry_li = engine
     .acl
     .borrow()
-    .default_acl_entries_for_db(tenant_id, src_db_id);
-  for entry in def_entries {
-    let total = engine.acl.borrow_mut().grant_default_priv(
-      DefaultAclKey {
-        tenant_id,
-        db_id: dst_db_id,
-        owner_id: entry.owner_id,
-        schema_id: entry.schema_id,
-        obj_kind: entry.obj_kind,
-        grantee_id: entry.grantee_id,
-      },
-      entry.bits,
-    );
+    .default_acl_entry_li(tenant_id, src_db_id);
+  for entry in def_entry_li {
+    let key = DefaultAclKey {
+      tenant_id,
+      db_id: dst_db_id,
+      owner_id: entry.owner_id,
+      schema_id: entry.schema_id,
+      obj_kind: entry.obj_kind,
+      grantee_id: entry.grantee_id,
+    };
+    let prev = engine.acl.borrow().default_priv_bits(key);
     let payload = DefaultAclPayload {
-      bits: total,
+      bits: prev | entry.bits,
       ..entry
     };
     catalog_store::persist_default_acl(&engine.catalog, tenant_id, dst_db_id, &payload, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
+    engine.acl.borrow_mut().grant_default_priv(key, entry.bits);
   }
   Ok(())
 }
@@ -223,9 +226,11 @@ async fn clone_sequence_li(
       entry.called = persisted.called;
     }
     let base_val = if entry.called {
-      entry.current_val
+      entry
+        .current_val
+        .saturating_add(entry.increment_by.saturating_sub(1))
     } else {
-      entry.meta.start.saturating_sub(1)
+      entry.current_val.saturating_sub(1)
     };
     entry.meta.pg_oid = engine
       .alloc_oid(tenant_id, dst_db_id, budget)

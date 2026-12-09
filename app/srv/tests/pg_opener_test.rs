@@ -1,0 +1,184 @@
+//! Fail-closed verification for `TikvOpener::open_session` and `open_repl`.
+
+use std::rc::Rc;
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use anydb_pg_server::SessionOpenSpi;
+use anydb_srv::server::TikvOpener;
+use hio::{MockRuntime, sync::AbortSource};
+
+type TestResult = Result<(), String>;
+
+fn sql<T>(out: PgResult<T>) -> Result<T, String> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
+}
+
+async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let _ = sql(
+    session
+      .execute_simple(batch, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  Ok(())
+}
+
+async fn login(
+  auth: &PgTenantAuth,
+  tenant: &str,
+  role: &str,
+  db: &str,
+) -> Result<SessionIdentity, String> {
+  let abort = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: role,
+    database_name: db,
+    tenant_hint: Some(tenant),
+    sni_host: None,
+    is_tls: false,
+    default_tenant: Some(tenant),
+  };
+  auth
+    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|lookup| lookup.identity)
+    .map_err(|err| format!("{err:?}"))
+}
+
+#[test]
+fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+    engine
+      .seed(
+        "rev07f3e3_open",
+        "main_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("rev07f3e3_open"))
+      .map_err(|e| e.to_string())?;
+    let admin_id = login(&auth, "rev07f3e3_open", "admin", "main_db").await?;
+    let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
+
+    exec_all(
+      &mut admin,
+      r#"
+      CREATE DATABASE db_open;
+      CREATE DATABASE db_closed;
+      CREATE ROLE grp_conn NOLOGIN;
+      CREATE ROLE user_plain LOGIN NOREPLICATION PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE user_repl LOGIN REPLICATION PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO user_plain;
+      GRANT CONNECT ON DATABASE db_open TO grp_conn;
+      GRANT CONNECT ON DATABASE db_open TO user_repl;
+      "#,
+    )
+    .await?;
+
+    let mut opener = TikvOpener::new(Rc::clone(&engine));
+    let base_open = login(&auth, "rev07f3e3_open", "admin", "db_open").await?;
+
+    // Missing database access must be rejected even with a fabricated SessionIdentity.
+    let user_plain_id = login(&auth, "rev07f3e3_open", "user_plain", "main_db").await?;
+    let mut forged_no_db = SessionIdentity {
+      role_id: user_plain_id.role_id,
+      role_name: user_plain_id.role_name.clone(),
+      scope: user_plain_id.scope,
+      is_superuser: false,
+      can_replicate: false,
+      ..base_open.clone()
+    };
+    let err = opener
+      .open_session(&forged_no_db, false)
+      .await
+      .err()
+      .ok_or("expected missing database access rejection")?;
+    assert_eq!(err.sqlstate, "42501");
+
+    // Granting CONNECT via group role inheritance unblocks `open_session`.
+    exec_all(&mut admin, "GRANT grp_conn TO user_plain").await?;
+    let mut inherited_sess = opener
+      .open_session(&forged_no_db, false)
+      .await
+      .map_err(|d| format!("inherited access rejected: {} ({})", d.message, d.sqlstate))?;
+    let abort = AbortSource::new();
+    let out = sql(
+      inherited_sess
+        .execute_simple("SELECT 1", TimeoutBudget::empty(), &abort.token())
+        .await,
+    )?;
+    assert!(matches!(out.last(), Some(ExecOutput::RowSet(_))));
+    drop(inherited_sess);
+
+    // Missing replication privilege rejects `open_repl`, while superuser / `REPLICATION` succeeds.
+    forged_no_db.can_replicate = true;
+    let repl_denied = opener
+      .open_repl(&forged_no_db)
+      .await
+      .err()
+      .ok_or("expected replication privilege rejection")?;
+    assert_eq!(repl_denied.sqlstate, "42501");
+
+    let repl_id = login(&auth, "rev07f3e3_open", "user_repl", "db_open").await?;
+    opener
+      .open_repl(&repl_id)
+      .await
+      .map_err(|d| format!("REPLICATION role rejected: {} ({})", d.message, d.sqlstate))?;
+    opener
+      .open_repl(&admin_id)
+      .await
+      .map_err(|d| format!("superuser repl rejected: {} ({})", d.message, d.sqlstate))?;
+
+    // `allow_connections = false` fails closed even for superuser.
+    exec_all(
+      &mut admin,
+      "ALTER DATABASE db_closed WITH ALLOW_CONNECTIONS false",
+    )
+    .await?;
+    let db_closed_id = engine
+      .dir
+      .borrow()
+      .database(admin_id.tenant_id, "db_closed")
+      .ok_or("db_closed missing")?;
+    let closed_admin = SessionIdentity {
+      db_id: db_closed_id,
+      db_name: "db_closed".into(),
+      ..admin_id.clone()
+    };
+    let closed_err = opener
+      .open_session(&closed_admin, false)
+      .await
+      .err()
+      .ok_or("expected allow_connections=false rejection")?;
+    assert_eq!(closed_err.sqlstate, "57P01");
+
+    // Deleted DB and deleted role both fail closed.
+    exec_all(&mut admin, "DROP DATABASE db_open").await?;
+    let deleted_db_err = opener
+      .open_session(&forged_no_db, false)
+      .await
+      .err()
+      .ok_or("expected dropped db rejection")?;
+    assert_eq!(deleted_db_err.sqlstate, "57P01");
+
+    exec_all(&mut admin, "DROP ROLE user_repl").await?;
+    let deleted_role_err = opener
+      .open_repl(&repl_id)
+      .await
+      .err()
+      .ok_or("expected dropped role rejection")?;
+    assert_eq!(deleted_role_err.sqlstate, "57P01");
+
+    Ok::<(), String>(())
+  })
+}

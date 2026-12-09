@@ -24,8 +24,8 @@ pub(super) async fn exec_create_table(ctx: &DdlCtx<'_, '_>, def: &TableDef) -> P
       .await;
   }
 
-  let parts = node_list_part_li(arena, def.name);
-  let (schema_id, table_name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  let part_li = node_list_part_li(arena, def.name);
+  let (schema_id, table_name) = resolve_create_schema(engine, auth, &part_li, search_li)?;
   // Strip trailing `PARTITION BY ...` clause if present so table column parsing succeeds.
   let part_clause = parse_partition_by(raw_slice);
   let mut parsed = {
@@ -466,17 +466,15 @@ async fn apply_default_table_acl(
     meta.schema_id,
   );
   for (grantee_id, bits) in grant_li {
-    let total = engine.acl.borrow_mut().grant_table_priv(
-      auth.tenant_id,
-      auth.db_id,
-      meta.table_id,
-      grantee_id,
-      bits,
-    );
+    let prev =
+      engine
+        .acl
+        .borrow()
+        .table_priv_bits(auth.tenant_id, auth.db_id, meta.table_id, grantee_id);
     let payload = TableAclPayload {
       table_id: meta.table_id,
       role_id: grantee_id,
-      bits: total,
+      bits: prev | bits,
     };
     catalog_store::persist_table_acl(
       &engine.catalog,
@@ -486,7 +484,14 @@ async fn apply_default_table_acl(
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
+    engine.acl.borrow_mut().grant_table_priv(
+      auth.tenant_id,
+      auth.db_id,
+      meta.table_id,
+      grantee_id,
+      bits,
+    );
   }
   Ok(())
 }

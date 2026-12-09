@@ -135,31 +135,52 @@ pub(super) fn parse_password_opt(sql: &str) -> Option<Option<String>> {
   None
 }
 
-/// Parses `SET role = value` without depending on the surrounding whitespace.
+/// Parses `IN DATABASE <db>` before `SET` or `RESET` in `ALTER ROLE`.
+pub(super) fn parse_role_in_database(sql: &str) -> Option<String> {
+  let masked = mask_sql_literals(sql);
+  let pos = find_word_ci(&masked, "in")?;
+  let after_in = masked.get(pos + 2..)?.trim_start();
+  let off = masked.len() - after_in.len();
+  if !starts_with_word(after_in, "database") {
+    return None;
+  }
+  let rest = sql.get(off + 8..)?.trim_start();
+  let ident = first_ident_token(rest);
+  (!ident.is_empty()).then_some(ident)
+}
+
+/// Parses `SET role = value` or `RESET role` without depending on whitespace.
 pub(super) fn parse_role_set_guc(sql: &str) -> Option<String> {
   let masked = mask_sql_literals(sql);
-  let pos = find_word_ci(&masked, "set")?;
-  let after_set = sql[pos + 3..].trim_start();
-  let masked_rest = masked[pos + 3..].trim_start();
-  if !starts_with_word(masked_rest, "role") {
-    return None;
+  if let Some(pos) = find_word_ci(&masked, "set") {
+    let after_set = sql[pos + 3..].trim_start();
+    let masked_rest = masked[pos + 3..].trim_start();
+    if starts_with_word(masked_rest, "role") {
+      let mut rest = after_set[4..].trim_start();
+      if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
+      } else if rest
+        .get(..2)
+        .is_some_and(|head| head.eq_ignore_ascii_case("to"))
+      {
+        rest = rest[2..].trim_start();
+      } else {
+        return None;
+      }
+      if let Some(lit) = unquote_single_literal(rest) {
+        return Some(lit);
+      }
+      let tok = first_ident_token(rest);
+      return (!tok.is_empty()).then_some(tok);
+    }
   }
-  let mut rest = after_set[4..].trim_start();
-  if let Some(after_eq) = rest.strip_prefix('=') {
-    rest = after_eq.trim_start();
-  } else if rest
-    .get(..2)
-    .is_some_and(|head| head.eq_ignore_ascii_case("to"))
-  {
-    rest = rest[2..].trim_start();
-  } else {
-    return None;
+  if let Some(pos) = find_word_ci(&masked, "reset") {
+    let masked_rest = masked[pos + 5..].trim_start();
+    if starts_with_word(masked_rest, "role") {
+      return Some(String::from("default"));
+    }
   }
-  if let Some(lit) = unquote_single_literal(rest) {
-    return Some(lit);
-  }
-  let tok = first_ident_token(rest);
-  (!tok.is_empty()).then_some(tok)
+  None
 }
 
 /// Parses a `TEMPLATE` or `OWNER` identifier option from `CREATE DATABASE`.

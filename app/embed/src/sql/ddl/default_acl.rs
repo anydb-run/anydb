@@ -2,6 +2,8 @@
 //! persistence, and operator-class validation.
 
 use anydb_base::{DatabaseId, TenantId};
+use anydb_tenant::TenantRole;
+use ihash::HashMap;
 
 use super::{
   acl_owner::{find_kw_pos, first_ident_token, resolve_owner_target},
@@ -13,8 +15,15 @@ use crate::engine::{
   PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID, RoleDefaultPayload,
 };
 
+/// Inputs for persisting or clearing one `ALTER ROLE ... SET role` default.
+pub(super) struct RoleDefaultSyncReq<'a> {
+  pub role: &'a TenantRole,
+  pub db_id: Option<DatabaseId>,
+  pub target_role: &'a str,
+}
+
 /// Persists `ALTER DEFAULT PRIVILEGES ... GRANT|REVOKE ... ON TABLES|SEQUENCES|ROUTINES`.
-pub(super) async fn exec_alter_default_privileges(
+pub(super) async fn exec_alter_default_priv(
   engine: &EngineCtx,
   auth: &SessionIdentity,
   sql: &str,
@@ -74,10 +83,11 @@ pub(super) async fn exec_alter_default_privileges(
       obj_kind: parsed.obj_kind,
       grantee_id,
     };
+    let existing = engine.acl.borrow().default_priv_bits(key);
     let next_bits = if parsed.revoke {
-      engine.acl.borrow_mut().revoke_default_priv(key, bits)
+      existing & !bits
     } else {
-      engine.acl.borrow_mut().grant_default_priv(key, bits)
+      existing | bits
     };
     let payload = DefaultAclPayload {
       owner_id,
@@ -94,7 +104,12 @@ pub(super) async fn exec_alter_default_privileges(
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
+    if parsed.revoke {
+      engine.acl.borrow_mut().revoke_default_priv(key, bits);
+    } else {
+      engine.acl.borrow_mut().grant_default_priv(key, bits);
+    }
   }
   engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
   Ok(())
@@ -104,43 +119,93 @@ pub(super) async fn exec_alter_default_privileges(
 pub(super) async fn sync_role_default_guc(
   engine: &EngineCtx,
   auth: &SessionIdentity,
-  role_id: RoleId,
-  target_role: &str,
+  req: RoleDefaultSyncReq<'_>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let RoleDefaultSyncReq {
+    role,
+    db_id,
+    target_role,
+  } = req;
   if target_role.eq_ignore_ascii_case("none") || target_role.eq_ignore_ascii_case("default") {
     catalog_store::persist_role_default_role(
       &engine.catalog,
       auth.tenant_id,
+      role.role_id,
+      db_id,
       None,
-      role_id,
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
     engine
       .acl
       .borrow_mut()
-      .clear_role_default_role(auth.tenant_id, role_id);
+      .clear_role_default_role(auth.tenant_id, role.role_id, db_id);
   } else {
     let target = resolve_role_by_name(engine, auth.tenant_id, target_role, budget).await?;
+    if !auth.is_superuser {
+      if target.scope == RoleScope::ClusterSuperuser {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!("permission denied to set role \"{target_role}\""),
+        ));
+      }
+      let snapshot = engine
+        .tenant_snapshot(auth.tenant_id, budget)
+        .await
+        .map_err(engine_diag)?;
+      let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+      for item in &snapshot.role_li {
+        name_by_id.insert(item.role_id, item.name.clone());
+      }
+      let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
+        .role_member_li
+        .iter()
+        .filter_map(|edge| {
+          Some((
+            name_by_id.get(&edge.role_id)?.clone(),
+            name_by_id.get(&edge.member_id)?.clone(),
+          ))
+        })
+        .collect();
+      if !anydb_plan::resolve_role_member(&member_li, role.name.as_str(), target.name.as_str()) {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!("permission denied to set role \"{target_role}\""),
+        ));
+      }
+    }
+    if let Some(allowed) = target.allowed_db_id
+      && let Some(scope_db) = db_id
+      && allowed != scope_db
+      && target.scope != RoleScope::ClusterSuperuser
+    {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("cannot set role \"{target_role}\" in this database"),
+      ));
+    }
     let entry = RoleDefaultPayload {
-      role_id,
+      role_id: role.role_id,
+      db_id,
       target_role_id: target.role_id,
       target_name: target.name.to_string(),
     };
     catalog_store::persist_role_default_role(
       &engine.catalog,
       auth.tenant_id,
+      role.role_id,
+      db_id,
       Some(&entry),
-      role_id,
       budget,
     )
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
     engine.acl.borrow_mut().set_role_default_role(
       auth.tenant_id,
-      role_id,
+      role.role_id,
+      db_id,
       target.role_id,
       target.name,
     );
@@ -159,10 +224,10 @@ pub(super) async fn mark_db_acl_strict(
   if engine.acl.borrow().is_db_acl_strict(tenant_id, db_id) {
     return Ok(());
   }
-  engine.acl.borrow_mut().mark_db_strict(tenant_id, db_id);
   catalog_store::persist_db_acl_strict(&engine.catalog, tenant_id, db_id, budget)
     .await
-    .map_err(store_diag)?;
+    .map_err(engine_diag)?;
+  engine.acl.borrow_mut().mark_db_strict(tenant_id, db_id);
   engine.bump_catalog_epoch(tenant_id, db_id, None);
   Ok(())
 }

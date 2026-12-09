@@ -1,6 +1,6 @@
 //! Bounded binary encoders and decoders for object-level catalog payloads.
 
-use anydb_base::{ColId, Oid, RoleId, SchemaId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, MetaObject, PartitionMeta, PgTableExt, TableExt, TableExtList,
   TableMeta,
@@ -534,12 +534,13 @@ pub(crate) fn encode_default_acl_payload(acl: &DefaultAclPayload) -> Vec<u8> {
 }
 
 pub(crate) fn encode_role_default_payload(entry: &RoleDefaultPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(22 + entry.target_name.len());
+  let mut w = Vec::with_capacity(31 + entry.target_name.len());
   w.push(PAYLOAD_VER);
   w.push(EXT_TAG_ROLE_DEFAULT_ROLE);
   put_u64(&mut w, entry.role_id.get());
   put_u64(&mut w, entry.target_role_id.get());
   put_str(&mut w, &entry.target_name);
+  put_opt_u64(&mut w, entry.db_id.map(DatabaseId::get));
   w
 }
 
@@ -585,7 +586,9 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
     }
     EXT_TAG_ROUTINE => {
       let src = r.string()?;
-      let owner_role_id = (r.remaining() >= 8).then(|| r.u64().map(RoleId::new)).transpose()?;
+      let owner_role_id = (r.remaining() >= 8)
+        .then(|| r.u64().map(RoleId::new))
+        .transpose()?;
       DecodedExtPayload::Routine { src, owner_role_id }
     }
     EXT_TAG_TABLE_ACL => {
@@ -612,11 +615,22 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
         bits,
       })
     }
-    EXT_TAG_ROLE_DEFAULT_ROLE => DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
-      role_id: RoleId::new(r.u64()?),
-      target_role_id: RoleId::new(r.u64()?),
-      target_name: r.string()?,
-    }),
+    EXT_TAG_ROLE_DEFAULT_ROLE => {
+      let role_id = RoleId::new(r.u64()?);
+      let target_role_id = RoleId::new(r.u64()?);
+      let target_name = r.string()?;
+      let db_id = (r.remaining() > 0)
+        .then(|| r.opt_u64())
+        .transpose()?
+        .flatten()
+        .map(DatabaseId::new);
+      DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
+        role_id,
+        db_id,
+        target_role_id,
+        target_name,
+      })
+    }
     EXT_TAG_DB_ACL_STRICT => DecodedExtPayload::DbAclStrict,
     _ => return Err(corrupt("invalid extension payload tag")),
   };

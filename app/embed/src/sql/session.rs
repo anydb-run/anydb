@@ -18,7 +18,7 @@ impl EmbedSqlSession {
     let tier2_id = engine.tier2.new_session();
     let notify_wake = engine.tier2.wake_handle(tier2_id);
     let plan_cache = BoundedLru::new(PLAN_CACHE_CAP).ok();
-    let bypass_rls = auth.is_superuser;
+    let mut bypass_rls = auth.is_superuser;
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, tier2_id);
     let activity = SessionActivity {
@@ -41,14 +41,50 @@ impl EmbedSqlSession {
       login_auth.role_name.to_string(),
     );
     let mut effective_auth = auth;
-    if let Some((target_id, target_name)) = engine
-      .acl
-      .borrow()
-      .role_default_role(effective_auth.tenant_id, effective_auth.role_id)
+    if let Some((target_id, _)) = engine.acl.borrow().role_default_role(
+      effective_auth.tenant_id,
+      effective_auth.role_id,
+      effective_auth.db_id,
+    ) && let Some(snapshot) = engine.cached_tenant_snapshot(effective_auth.tenant_id)
+      && let Some(target) = snapshot
+        .role_li
+        .iter()
+        .find(|role| role.engine == EngineKind::Pg && role.role_id == target_id)
     {
-      effective_auth.role_id = target_id;
-      effective_auth.role_name = target_name.clone();
-      guc.insert(String::from("role"), target_name.to_string());
+      let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+      for role in &snapshot.role_li {
+        name_by_id.insert(role.role_id, role.name.clone());
+      }
+      let member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = snapshot
+        .role_member_li
+        .iter()
+        .filter_map(|edge| {
+          Some((
+            name_by_id.get(&edge.role_id)?.clone(),
+            name_by_id.get(&edge.member_id)?.clone(),
+          ))
+        })
+        .collect();
+      let member_ok = login_auth.is_superuser
+        || (target.scope != RoleScope::ClusterSuperuser
+          && resolve_role_member(
+            &member_li,
+            login_auth.role_name.as_str(),
+            target.name.as_str(),
+          ));
+      let db_ok = target.allowed_db_id.is_none_or(|allowed| {
+        allowed == effective_auth.db_id || target.scope == RoleScope::ClusterSuperuser
+      });
+      if member_ok && db_ok {
+        effective_auth.role_id = target.role_id;
+        effective_auth.role_name = target.name.clone();
+        effective_auth.scope = target.scope;
+        effective_auth.is_superuser = target.scope == RoleScope::ClusterSuperuser;
+        effective_auth.can_replicate = target.can_replicate;
+        effective_auth.role_ceiling = target.timeout_ceiling;
+        bypass_rls = target.bypass_rls || effective_auth.is_superuser;
+        guc.insert(String::from("role"), target.name.to_string());
+      }
     }
     Self {
       engine,
@@ -125,8 +161,10 @@ impl EmbedSqlSession {
   /// privilege so a non-superuser role with `BYPASSRLS` keeps its exemption.
   #[must_use]
   pub fn with_bypass_rls(mut self, bypass_rls: bool) -> Self {
-    self.bypass_rls = bypass_rls;
     self.login_bypass_rls = bypass_rls;
+    if self.auth.role_id == self.login_auth.role_id {
+      self.bypass_rls = bypass_rls;
+    }
     self
   }
 

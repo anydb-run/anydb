@@ -631,15 +631,14 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
         "an error must still restore the idle state"
       );
 
+      let peer = Rc::new(engine.clone_mock(&cfg)?);
+      peer.publish_node_lease(budget).await?;
+      engine.refresh_cluster_view(budget).await?;
+      let peer_pid = peer.node_pid();
+      let cancel_sql = format!("SELECT pg_cancel_backend({peer_pid})");
       sql(
         sess
-          .parse(
-            "s_cancel",
-            "SELECT pg_cancel_backend(9101)",
-            &[],
-            budget,
-            &token,
-          )
+          .parse("s_cancel", &cancel_sql, &[], budget, &token)
           .await,
       )?;
       sql(
@@ -654,9 +653,14 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
           .await,
       )?;
       sql(sess.execute_portal("p_cancel", 0, budget, &token).await)?;
+      let peer_pid_u32 = u32::try_from(peer_pid).unwrap_or(0);
       let signal = engine
         .catalog
-        .get_cancel_signal(0, 9101, TimeoutBudget::empty())
+        .get_cancel_signal(
+          u64::from((peer_pid_u32 >> 16) & 0x7fff),
+          peer_pid_u32,
+          TimeoutBudget::empty(),
+        )
         .await?;
       assert!(
         signal.is_some(),

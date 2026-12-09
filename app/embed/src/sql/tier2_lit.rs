@@ -3,7 +3,9 @@
 use anydb_base::OwnedDatum;
 use hipstr::LocalHipStr;
 
-use super::{PlFunctionKind, PlSqlAst, PlSqlPiece, PlStmt, parse_do, prelude::starts_with_ci, util};
+use super::{
+  PlFunctionKind, PlSqlAst, PlSqlPiece, PlStmt, parse_do, prelude::starts_with_ci, util,
+};
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
 pub(super) fn routine_arg_text_li(text: &str) -> Vec<&str> {

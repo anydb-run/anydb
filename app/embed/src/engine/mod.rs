@@ -511,9 +511,11 @@ impl SequenceRuntime {
       entry.meta.pg_oid,
     )?;
     let watermark = if req.is_called {
-      req.value
+      req
+        .value
+        .saturating_add(entry.increment_by.saturating_sub(1))
     } else {
-      req.value.saturating_sub(entry.increment_by)
+      req.value.saturating_sub(1)
     };
     self
       .auto_id

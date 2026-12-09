@@ -38,9 +38,7 @@ impl PlSessionHost {
           return Ok((format!("SELECT {}", cached.len()), cached));
         }
         let (tag, row_li) = self.eval_node(plan, *inner, slot)?;
-        if !correlated
-          && let Some(frame) = self.cte_stack.last_mut()
-        {
+        if !correlated && let Some(frame) = self.cte_stack.last_mut() {
           frame.insert(*inner, row_li.clone());
         }
         Ok((tag, row_li))

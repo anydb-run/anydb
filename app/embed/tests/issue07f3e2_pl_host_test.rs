@@ -101,7 +101,12 @@ async fn build() -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
   let (tenant, db, ..) = engine
-    .seed("review07f3e2", "main_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "review07f3e2",
+      "main_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await
     .map_err(|e| e.to_string())?;
   let auth =
@@ -179,9 +184,12 @@ fn pl_host_enforces_table_acl_for_do_proc_and_sql_udf() -> TestResult {
       Some("1")
     );
     assert_eq!(
-      cell_str(&mut f.admin, "SELECT val FROM public.t_secret WHERE id = 1;")
-        .await?
-        .as_deref(),
+      cell_str(
+        &mut f.admin,
+        "SELECT val FROM public.t_secret WHERE id = 1;"
+      )
+      .await?
+      .as_deref(),
       Some("init")
     );
     Ok::<(), String>(())
@@ -342,21 +350,30 @@ fn modifying_cte_nested_subquery_and_chained_dml_cte() -> TestResult {
     .await?;
 
     assert_eq!(
-      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 2;")
-        .await?
-        .as_deref(),
+      cell_str(
+        &mut f.admin,
+        "SELECT total FROM public.dst_log WHERE id = 2;"
+      )
+      .await?
+      .as_deref(),
       Some("30")
     );
     assert_eq!(
-      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 3;")
-        .await?
-        .as_deref(),
+      cell_str(
+        &mut f.admin,
+        "SELECT total FROM public.dst_log WHERE id = 3;"
+      )
+      .await?
+      .as_deref(),
       Some("45")
     );
     assert_eq!(
-      cell_str(&mut f.admin, "SELECT total FROM public.dst_log WHERE id = 4;")
-        .await?
-        .as_deref(),
+      cell_str(
+        &mut f.admin,
+        "SELECT total FROM public.dst_log WHERE id = 4;"
+      )
+      .await?
+      .as_deref(),
       Some("45")
     );
     Ok::<(), String>(())
@@ -392,7 +409,10 @@ fn correlated_cte_inside_pl_host_reevaluates_per_outer_row() -> TestResult {
 
     for (id, expected) in [(1, "50"), (2, "120"), (3, "250")] {
       let query = format!("SELECT scaled FROM public.cor_out WHERE id = {id};");
-      assert_eq!(cell_str(&mut f.admin, &query).await?.as_deref(), Some(expected));
+      assert_eq!(
+        cell_str(&mut f.admin, &query).await?.as_deref(),
+        Some(expected)
+      );
     }
     Ok::<(), String>(())
   })?;

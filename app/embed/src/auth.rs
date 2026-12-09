@@ -205,6 +205,77 @@ impl EngineCtx {
     Ok(snapshot)
   }
 
+  /// Returns the resident tenant snapshot without hitting storage.
+  pub(crate) fn cached_tenant_snapshot(&self, tenant_id: TenantId) -> Option<Rc<TenantSnapshot>> {
+    self.tenant_cache.borrow().get(&tenant_id).cloned()
+  }
+
+  /// Validates connection, database access, membership, and optional replication privilege.
+  pub async fn validate_session_access(
+    &self,
+    auth: &SessionIdentity,
+    require_repl: bool,
+    budget: TimeoutBudget,
+  ) -> anydb_pg_proto::PgResult<()> {
+    if self
+      .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+      .await
+      .is_err()
+    {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    }
+    if self
+      .dir
+      .borrow()
+      .database_name(auth.tenant_id, auth.db_id)
+      .is_none()
+    {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    }
+    let Ok(snapshot) = self.tenant_snapshot(auth.tenant_id, budget).await else {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    };
+    let Some(role) = snapshot
+      .role_li
+      .iter()
+      .find(|r| r.engine == EngineKind::Pg && r.role_id == auth.role_id && r.can_login)
+    else {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    };
+    let Some(database) = snapshot
+      .database_li
+      .iter()
+      .find(|db| db.db_id == auth.db_id && db.allow_connections)
+    else {
+      return Err(pg_error(
+        "57P01",
+        "terminating connection due to administrator command",
+      ));
+    };
+    if !role_can_access_db(role, database, &snapshot) {
+      return Err(pg_error("42501", "permission denied for database"));
+    }
+    if require_repl && role.scope != RoleScope::ClusterSuperuser && !role.can_replicate {
+      return Err(pg_error(
+        "42501",
+        "must be superuser or replication role to start replication",
+      ));
+    }
+    Ok(())
+  }
+
   /// Drops the cached tenant snapshot after a database DDL of that tenant.
   ///
   /// A database create, drop or `ALLOW_CONNECTIONS` change also changes the
@@ -292,21 +363,6 @@ impl EngineAuthSpi for PgTenantAuth {
       .ensure_db_loaded(tenant_id, database.db_id, timeout)
       .await
       .map_err(|_| BaseError::Auth)?;
-    // Tenant-wide startup role defaults live under the tenant's anchor
-    // database; load it once so a login to another database still applies
-    // `ALTER ROLE ... IN DATABASE ... SET role`.
-    if let Some(anchor) = snapshot
-      .database_li
-      .iter()
-      .min_by_key(|meta| meta.db_id.get())
-      .filter(|meta| meta.db_id != database.db_id)
-    {
-      self
-        .engine
-        .ensure_db_loaded(tenant_id, anchor.db_id, timeout)
-        .await
-        .map_err(|_| BaseError::Auth)?;
-    }
     let role_cap = tenant_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,

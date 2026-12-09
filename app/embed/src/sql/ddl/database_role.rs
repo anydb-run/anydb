@@ -9,12 +9,12 @@ use super::{
   acl_owner::{parse_owner_to_role, resolve_owner_target},
   context::node_id_part_li,
   db_clone::{clone_database_from_template, resolve_database_id, resolve_role_by_name},
-  default_acl::sync_role_default_guc,
+  default_acl::{RoleDefaultSyncReq, sync_role_default_guc},
   parse_util::{node_list_name, node_name},
   prelude::*,
   role_sql::{
     has_word_ci, mask_sql_literals, parse_db_bool_opt, parse_db_ident_opt, parse_password_opt,
-    parse_role_set_guc, sql_has_with_force,
+    parse_role_in_database, parse_role_set_guc, sql_has_with_force,
   },
   storage::drop_one_table_in,
 };
@@ -111,7 +111,7 @@ pub(super) async fn exec_create_database(
   let created =
     pinned(|| engine.create_database_budget(auth.tenant_id, &name, owner_role_id, budget))
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
   let prior_allowed_db_id = owner_role.as_ref().and_then(|role| role.allowed_db_id);
   if let Some(ref mut role) = owner_role
     && role.scope != RoleScope::ClusterSuperuser
@@ -119,7 +119,7 @@ pub(super) async fn exec_create_database(
     role.allowed_db_id = Some(created.db_id);
     if let Err(err) = engine.alter_role_budget(role, budget).await {
       rollback_created_database(engine, auth, created.db_id, budget).await;
-      return Err(store_diag(err));
+      return Err(engine_diag(err));
     }
   }
   if let Some(src_db_id) = template_db_id
@@ -190,6 +190,7 @@ async fn rollback_created_database(
       .drop_db_state(auth.tenant_id, db_id, &mut reg);
   }
   engine.sequence.borrow_mut().clear_db(auth.tenant_id, db_id);
+  engine.acl.borrow_mut().clear_db(auth.tenant_id, db_id);
 }
 
 pub(super) async fn exec_alter_database(
@@ -267,7 +268,7 @@ pub(super) async fn exec_alter_database(
       .catalog
       .update_database(auth.tenant_id, &db_meta, tenant_policy, budget)
       .await;
-    return Err(store_diag(err));
+    return Err(engine_diag(err));
   }
   engine
     .dir
@@ -354,7 +355,25 @@ pub(super) async fn exec_alter_role(
     role.set_scram_verifier(verifier);
   }
   if let Some(target_role) = parse_role_set_guc(sql) {
-    sync_role_default_guc(engine, auth, role.role_id, &target_role, budget).await?;
+    let db_id = match parse_role_in_database(sql) {
+      Some(db_name) => Some(
+        resolve_database_id(engine, auth.tenant_id, &db_name, budget)
+          .await?
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_UNDEFINED_DATABASE,
+              format!("database \"{db_name}\" does not exist"),
+            )
+          })?,
+      ),
+      None => None,
+    };
+    let req = RoleDefaultSyncReq {
+      role: &role,
+      db_id,
+      target_role: &target_role,
+    };
+    sync_role_default_guc(engine, auth, req, budget).await?;
   }
   if has_word_ci(&upper, "NOBYPASSRLS") {
     role.bypass_rls = false;
@@ -596,7 +615,7 @@ pub(super) async fn exec_drop_role(
     engine
       .drop_role_budget(auth.tenant_id, role.role_id, budget)
       .await
-      .map_err(store_diag)?;
+      .map_err(engine_diag)?;
   }
   Ok(())
 }

@@ -1,16 +1,16 @@
-//! DROP and TRUNCATE execution.
+//! DROP execution and TRUNCATE re-export.
 
-use anydb_sysview::SetvalRequest;
-
+pub(super) use super::storage::exec_truncate;
 use super::{
-  context::{DdlCtx, PluginDdl, SCAN_LIMIT, node_id_part_li, resolve_object_schema},
+  acl_owner::require_schema_id_owner,
+  context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
+  database_role::require_table_owner,
   extension_drop::drop_extension_scope,
   prelude::*,
   routine::exec_drop_function,
   schema_type::{drop_enum_type, drop_schema},
   storage::{drop_one_table_in, index_gc_range, stage_partition_detach},
 };
-use crate::{engine::PRIV_TRUNCATE, sql::exec_bridge::check_one_table_priv};
 
 pub(super) async fn exec_drop(
   ctx: &DdlCtx<'_, '_>,
@@ -59,6 +59,14 @@ pub(super) async fn exec_drop(
             format!("table \"{name}\" does not exist"),
           ));
         };
+        if let Some(owner) = engine
+          .dir
+          .borrow()
+          .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+          .map(|entry| entry.meta.owner)
+        {
+          require_table_owner(auth, owner, &table_name, "drop table")?;
+        }
         // Resolve every descendant by logical table id so children living in
         // another schema are dropped by their exact qualified name.
         let mut child_route_li = Vec::new();
@@ -128,6 +136,12 @@ pub(super) async fn exec_drop(
             }
           }
           if !index_id_li.is_empty() {
+            require_table_owner(
+              auth,
+              embed.meta.owner,
+              embed.meta.name.as_str(),
+              "drop index",
+            )?;
             plain_drop_li.push((embed.meta.clone(), index_id_li));
           }
         }
@@ -148,12 +162,18 @@ pub(super) async fn exec_drop(
             .tier2
             .gin_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
           {
+            if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(gin_tid)) {
+              require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
+            }
             ext_index_drop_li.push((idx_name.clone(), gin_tid, true));
             found_name_li.push(idx_name.to_ascii_lowercase());
           } else if let Some(hnsw_tid) = engine
             .tier2
             .hnsw_table_of_name(idx_name, |tid| owned_table_id_li.contains(&tid))
           {
+            if let Some(tbl) = dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(hnsw_tid)) {
+              require_table_owner(auth, tbl.meta.owner, tbl.meta.name.as_str(), "drop index")?;
+            }
             ext_index_drop_li.push((idx_name.clone(), hnsw_tid, false));
             found_name_li.push(idx_name.to_ascii_lowercase());
           }
@@ -322,6 +342,17 @@ pub(super) async fn exec_drop(
           .cloned();
         match entry {
           Some(entry) => {
+            require_schema_id_owner(engine, auth, schema_id, &view_name)?;
+            if let Some(backing_id) = entry.backing_table {
+              let backing_owner = engine
+                .dir
+                .borrow()
+                .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+                .map(|e| (e.meta.owner, e.meta.name.to_string()));
+              if let Some((owner, bname)) = backing_owner {
+                require_table_owner(auth, owner, &bname, "drop materialized view")?;
+              }
+            }
             // Delete the catalog row before mutating the directory.
             catalog_store::delete_view_row(
               &engine.catalog,
@@ -382,6 +413,7 @@ pub(super) async fn exec_drop(
           .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
           .cloned();
         if let Some(entry) = entry {
+          require_schema_id_owner(engine, auth, schema_id, &seq_name)?;
           catalog_store::delete_sequence_row(
             &engine.catalog,
             auth.tenant_id,
@@ -606,143 +638,6 @@ pub(super) async fn exec_drop(
       }
     }
     _ => {}
-  }
-  Ok(())
-}
-
-pub(super) async fn exec_truncate(
-  ctx: &DdlCtx<'_, '_>,
-  txn: Option<Rc<Mutex<SqlTxn>>>,
-  trunc: &TruncateStmt,
-) -> PgResult<()> {
-  let DdlCtx {
-    engine,
-    auth,
-    arena,
-    search_li,
-    budget,
-    ..
-  } = *ctx;
-  let Some(txn_rc) = txn else {
-    return Err(internal("transaction missing for TRUNCATE"));
-  };
-  let mut target_meta_li = Vec::new();
-  for id in arena.list_slice(trunc.table_li) {
-    let parts = node_id_part_li(arena, *id);
-    let Some(tname) = parts.last().cloned() else {
-      continue;
-    };
-    let resolved = resolve_object_schema(engine, auth, &parts, search_li, |schema_id, name| {
-      engine
-        .dir
-        .borrow()
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
-        .is_some()
-    });
-    let meta = resolved
-      .and_then(|(schema_id, name)| {
-        engine
-          .dir
-          .borrow()
-          .table_in(auth.tenant_id, auth.db_id, schema_id, &name)
-          .map(|e| e.meta.clone())
-      })
-      .ok_or_else(|| {
-        PgDiag::new(
-          SQLSTATE_UNDEFINED_TABLE,
-          format!("relation \"{tname}\" does not exist"),
-        )
-      })?;
-    if engine
-      .tier2
-      .is_partitioned(auth.tenant_id, auth.db_id, &tname)
-    {
-      let dir = engine.dir.borrow();
-      for route in engine
-        .tier2
-        .partition_child_li(auth.tenant_id, auth.db_id, &tname)
-      {
-        if let Some(child) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
-          target_meta_li.push(child.meta.clone());
-        }
-      }
-    } else {
-      target_meta_li.push(meta);
-    }
-  }
-  for meta in &target_meta_li {
-    check_one_table_priv(engine, auth, None, meta, PRIV_TRUNCATE)?;
-  }
-  let alloc = GinDocAllocator::new(engine.auto_id.as_ref());
-  // Match the GIN allocator clock to the node TSO physical time.
-  let now_ms = tso_physical_ms(engine.tso.tso().await.map_err(store_diag)?);
-  let ctx = GinWriteCtx {
-    tenant_id: auth.tenant_id,
-    db_id: auth.db_id,
-    now_ms,
-    budget,
-  };
-  {
-    let mut guard = txn_rc.lock().await;
-    for meta in &target_meta_li {
-      let handle = handle_col(meta);
-      let store = TableStore::new(meta.clone(), handle).map_err(store_diag)?;
-      let full_proj = store.full_projection();
-      let pair_li = store
-        .scan(&mut guard, None, None, SCAN_LIMIT, &full_proj)
-        .await
-        .map_err(store_diag)?;
-      for (raw_key, _) in pair_li {
-        let h = store.decode_row_handle(&raw_key).map_err(store_diag)?;
-        store.delete(&mut guard, &h).await.map_err(store_diag)?;
-        if let Some(op) = engine.tier2.gin_op_delete(meta.table_id.get(), &h) {
-          let mut gin_store = TiKvGinStore::new(&mut guard);
-          engine
-            .tier2
-            .gin_apply_op_li(&mut gin_store, &alloc, ctx, vec![op])
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-        }
-      }
-    }
-  }
-  if trunc.restart_identity {
-    let mut seq_reset_li = Vec::new();
-    {
-      let dir = engine.dir.borrow();
-      for meta in &target_meta_li {
-        for col in &meta.column_li {
-          if col.dropped {
-            continue;
-          }
-          let candidate = format!("{}_{}_seq", meta.name.as_str(), col.name.as_str());
-          if let Some(entry) =
-            dir.sequence_in(auth.tenant_id, auth.db_id, meta.schema_id, &candidate)
-          {
-            let key = (meta.schema_id, entry.meta.name.to_string(), entry.min_value);
-            if !seq_reset_li.contains(&key) {
-              seq_reset_li.push(key);
-            }
-          }
-        }
-      }
-    }
-    for (schema_id, seq_name, min_val) in seq_reset_li {
-      engine
-        .reset_sequence(
-          &SetvalRequest {
-            tenant_id: auth.tenant_id,
-            db_id: auth.db_id,
-            schema_id,
-            name: seq_name,
-            value: min_val,
-            is_called: false,
-          },
-          budget,
-        )
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    }
   }
   Ok(())
 }

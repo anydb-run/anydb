@@ -52,7 +52,9 @@ impl EmbedSqlSession {
     if spec_li.is_empty() {
       let mut out = Vec::new();
       for (_, embed) in dir.table_li(self.auth.tenant_id, self.auth.db_id) {
-        out.push(analyze_target(embed.meta.clone(), &[])?);
+        if self.auth.is_superuser || embed.meta.owner == self.auth.role_id {
+          out.push(analyze_target(embed.meta.clone(), &[])?);
+        }
       }
       return Ok(out);
     }
@@ -65,6 +67,12 @@ impl EmbedSqlSession {
           format!("relation \"{}\" does not exist", spec.part_li.join(".")),
         ));
       };
+      if !self.auth.is_superuser && embed.meta.owner != self.auth.role_id {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!("must be owner of table {}", embed.meta.name.as_str()),
+        ));
+      }
       out.push(analyze_target(embed.meta.clone(), &spec.col_li)?);
     }
     Ok(out)

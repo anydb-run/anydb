@@ -23,7 +23,10 @@ use self::codec::{
   encode_view_payload,
 };
 pub(crate) use self::{
-  acl::{persist_db_acl_strict, persist_default_acl, persist_role_default_role, persist_table_acl},
+  acl::{
+    delete_table_acl_li, load_tenant_role_default_li, persist_db_acl_strict, persist_default_acl,
+    persist_role_default_role, persist_table_acl,
+  },
   codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
   txn::{delete_table_with_gc, put_table_with_gc},
 };
@@ -754,6 +757,9 @@ pub(crate) async fn load_database(
         loaded.acl.strict_db_li.push((tenant_id, db_id));
       }
     }
+  }
+  for entry in load_tenant_role_default_li(catalog, tenant_id, budget).await? {
+    loaded.acl.role_default_li.push((tenant_id, entry));
   }
   Ok(Some(loaded))
 }

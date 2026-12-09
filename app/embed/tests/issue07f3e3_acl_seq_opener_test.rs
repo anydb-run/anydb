@@ -1,0 +1,509 @@
+//! Regression coverage for Issue 07f3e3:
+//! - Startup `ALTER ROLE ... SET role` permissions, per-DB scope, role escalation revocation, and tenant-level reload
+//! - Owner checks (`42501`) for `DROP`, `ALTER TABLE/SEQUENCE`, and `ANALYZE`, plus inherited `TRUNCATE`
+//! - Sequence `setval(v, false)` watermark with `INCREMENT BY != 1`, `TRUNCATE RESTART IDENTITY`, and `TEMPLATE` `!called` cloning
+//! - Cleanup of `SYS_META_EXT` `acl:t:*` entries on `DROP TABLE` and multi-target `GRANT` `search_path` resolution
+//! - Synchronous local `pg_cancel_backend` skipping unnecessary `SYS_CANCEL_SIGNAL` KV writes
+
+use std::{rc::Rc, str::from_utf8};
+
+use anydb::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::MetaKind;
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+type TestResult = Result<(), String>;
+
+fn sql<T>(out: PgResult<T>) -> Result<T, String> {
+  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
+}
+
+async fn exec_all(session: &mut EmbedSqlSession, batch: &str) -> Result<(), String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let _ = sql(
+    session
+      .execute_simple(batch, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  Ok(())
+}
+
+async fn exec_err(session: &mut EmbedSqlSession, text: &str) -> Result<String, String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  match session
+    .execute_simple(text, TimeoutBudget::empty(), &token)
+    .await
+  {
+    Ok(_) => Err(format!("expected failure: {text}")),
+    Err(diag) => Ok(diag.sqlstate.to_owned()),
+  }
+}
+
+async fn cell_str(session: &mut EmbedSqlSession, query: &str) -> Result<Option<String>, String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let mut out = sql(
+    session
+      .execute_simple(query, TimeoutBudget::empty(), &token)
+      .await,
+  )?;
+  let Some(ExecOutput::RowSet(batch)) = out.pop() else {
+    return Ok(None);
+  };
+  Ok(
+    batch
+      .row_li
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|cell| cell.as_ref())
+      .and_then(|raw| from_utf8(raw).ok())
+      .map(str::to_owned),
+  )
+}
+
+async fn login(
+  auth: &PgTenantAuth,
+  tenant: &str,
+  role: &str,
+  db: &str,
+) -> Result<SessionIdentity, String> {
+  let abort = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: role,
+    database_name: db,
+    tenant_hint: Some(tenant),
+    sni_host: None,
+    is_tls: false,
+    default_tenant: Some(tenant),
+  };
+  auth
+    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|lookup| lookup.identity)
+    .map_err(|err| format!("{err:?}"))
+}
+
+struct Fixture {
+  engine: Rc<EngineCtx>,
+  auth: PgTenantAuth,
+  admin: EmbedSqlSession,
+  db_id: DatabaseId,
+  tenant_id: TenantId,
+}
+
+async fn build(tenant_name: &str) -> Result<Fixture, String> {
+  let cfg = AnyDbConfig::default();
+  let engine = Rc::new(EngineCtx::new_mock(&cfg).map_err(|e| e.to_string())?);
+  let (tenant, db, ..) = engine
+    .seed(tenant_name, "main_db", "admin", TimeoutCeiling::default())
+    .await
+    .map_err(|e| e.to_string())?;
+  let auth =
+    PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant_name)).map_err(|e| e.to_string())?;
+  let admin_id = login(&auth, tenant_name, "admin", "main_db").await?;
+  Ok(Fixture {
+    engine: Rc::clone(&engine),
+    auth,
+    admin: EmbedSqlSession::new(engine, admin_id),
+    db_id: db.db_id,
+    tenant_id: tenant.tenant_id,
+  })
+}
+
+#[test]
+fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_role").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE DATABASE db_a;
+      CREATE DATABASE db_b;
+      CREATE ROLE grp NOLOGIN BYPASSRLS;
+      CREATE ROLE grp_main NOLOGIN;
+      CREATE ROLE grp_a NOLOGIN;
+      CREATE ROLE grp_b NOLOGIN;
+      CREATE ROLE self_u LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO grp_main;
+      GRANT CONNECT ON DATABASE db_a TO grp_a;
+      GRANT CONNECT ON DATABASE db_b TO grp_b;
+      GRANT grp_main, grp_a, grp_b, grp TO self_u;
+      ALTER ROLE self_u IN DATABASE db_a SET role = grp;
+      "#,
+    )
+    .await?;
+
+    // Self-escalation via `ALTER ROLE self_u SET role TO admin` must fail.
+    let self_main = login(&f.auth, "rev07f3e3_role", "self_u", "main_db").await?;
+    let mut sess_main = EmbedSqlSession::new(Rc::clone(&f.engine), self_main);
+    assert_eq!(
+      exec_err(&mut sess_main, "ALTER ROLE self_u SET role TO admin").await?,
+      "42501"
+    );
+    drop(sess_main);
+
+    // `db_a` switches to `grp` at startup and inherits `bypass_rls`, whereas `db_b` stays `self_u`.
+    let id_a = login(&f.auth, "rev07f3e3_role", "self_u", "db_a").await?;
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&f.engine), id_a);
+    assert_eq!(
+      cell_str(&mut sess_a, "SELECT current_user")
+        .await?
+        .as_deref(),
+      Some("grp")
+    );
+    let id_b = login(&f.auth, "rev07f3e3_role", "self_u", "db_b").await?;
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&f.engine), id_b);
+    assert_eq!(
+      cell_str(&mut sess_b, "SELECT current_user")
+        .await?
+        .as_deref(),
+      Some("self_u")
+    );
+
+    // Revoking `grp` membership blocks startup escalation even with the stale GUC present.
+    exec_all(&mut f.admin, "REVOKE grp FROM self_u").await?;
+    let id_a_after = login(&f.auth, "rev07f3e3_role", "self_u", "db_a").await?;
+    let mut sess_a_after = EmbedSqlSession::new(Rc::clone(&f.engine), id_a_after);
+    assert_eq!(
+      cell_str(&mut sess_a_after, "SELECT current_user")
+        .await?
+        .as_deref(),
+      Some("self_u")
+    );
+
+    // Re-grant tenant-wide default, drop minimum-db_id `main_db`, and verify reload on peer node.
+    exec_all(
+      &mut f.admin,
+      r#"
+      GRANT grp TO self_u;
+      ALTER ROLE self_u SET role = grp;
+      "#,
+    )
+    .await?;
+    drop(f.admin);
+    let id_b_drop = login(&f.auth, "rev07f3e3_role", "admin", "db_b").await?;
+    let mut admin_b = EmbedSqlSession::new(Rc::clone(&f.engine), id_b_drop);
+    exec_all(&mut admin_b, "DROP DATABASE main_db").await?;
+
+    let peer_cfg = AnyDbConfig::default();
+    let peer = Rc::new(f.engine.clone_mock(&peer_cfg).map_err(|e| e.to_string())?);
+    let db_b_id = f
+      .engine
+      .dir
+      .borrow()
+      .database(f.tenant_id, "db_b")
+      .ok_or("db_b missing")?;
+    peer
+      .reload_db(f.tenant_id, db_b_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    let peer_auth =
+      PgTenantAuth::new(Rc::clone(&peer), 0, Some("rev07f3e3_role")).map_err(|e| e.to_string())?;
+    let id_peer = login(&peer_auth, "rev07f3e3_role", "self_u", "db_b").await?;
+    let mut sess_peer = EmbedSqlSession::new(Rc::clone(&peer), id_peer);
+    assert_eq!(
+      cell_str(&mut sess_peer, "SELECT current_user")
+        .await?
+        .as_deref(),
+      Some("grp")
+    );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn ddl_and_analyze_enforce_ownership_and_inherited_truncate() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_own").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE ROLE owner_u LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE other_u LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE trunc_grp NOLOGIN;
+      GRANT CONNECT, CREATE ON DATABASE main_db TO owner_u, other_u;
+      GRANT USAGE, CREATE ON SCHEMA public TO owner_u, other_u;
+      "#,
+    )
+    .await?;
+
+    let owner_id = login(&f.auth, "rev07f3e3_own", "owner_u", "main_db").await?;
+    let mut owner_sess = EmbedSqlSession::new(Rc::clone(&f.engine), owner_id);
+    exec_all(
+      &mut owner_sess,
+      r#"
+      CREATE TABLE own_t (id int8 PRIMARY KEY, val text);
+      INSERT INTO own_t VALUES (1, 'a');
+      CREATE INDEX own_idx ON own_t (val);
+      CREATE VIEW own_v AS SELECT id FROM own_t;
+      CREATE SEQUENCE own_seq START 1;
+      GRANT SELECT ON own_t TO other_u;
+      "#,
+    )
+    .await?;
+
+    let other_id = login(&f.auth, "rev07f3e3_own", "other_u", "main_db").await?;
+    let mut other_sess = EmbedSqlSession::new(Rc::clone(&f.engine), other_id);
+    for stmt in [
+      "DROP TABLE own_t",
+      "DROP INDEX own_idx",
+      "DROP VIEW own_v",
+      "DROP SEQUENCE own_seq",
+      "ALTER TABLE own_t ADD COLUMN extra int8",
+      "ALTER SEQUENCE own_seq INCREMENT BY 2",
+      "ANALYZE own_t",
+      "TRUNCATE own_t",
+    ] {
+      assert_eq!(exec_err(&mut other_sess, stmt).await?, "42501", "{stmt}");
+    }
+
+    // Bare `ANALYZE` succeeds for non-superusers and only analyzes owned tables.
+    exec_all(&mut other_sess, "ANALYZE").await?;
+
+    // Inherited `TRUNCATE` via group role must be honored.
+    exec_all(
+      &mut f.admin,
+      r#"
+      GRANT TRUNCATE ON own_t TO trunc_grp;
+      GRANT trunc_grp TO other_u;
+      "#,
+    )
+    .await?;
+    exec_all(&mut other_sess, "TRUNCATE own_t").await?;
+    assert_eq!(
+      cell_str(&mut owner_sess, "SELECT count(*) FROM own_t")
+        .await?
+        .as_deref(),
+      Some("0")
+    );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn sequence_setval_truncate_restart_and_template_clone() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_seq").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE SEQUENCE step_seq INCREMENT BY 5;
+      CREATE TABLE ser_t (id serial PRIMARY KEY, v text);
+      INSERT INTO ser_t (v) VALUES ('a'), ('b');
+      CREATE SEQUENCE tpl_seq START 10 INCREMENT BY 3;
+      "#,
+    )
+    .await?;
+
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT setval('step_seq', 100, false)")
+        .await?
+        .as_deref(),
+      Some("100")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('step_seq')")
+        .await?
+        .as_deref(),
+      Some("100")
+    );
+    let second: i64 = cell_str(&mut f.admin, "SELECT nextval('step_seq')")
+      .await?
+      .ok_or("missing second step_seq nextval")?
+      .parse()
+      .map_err(|e| format!("bad step_seq int: {e}"))?;
+    assert!(
+      second >= 105,
+      "expected monotonic step >= 105, got {second}"
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT setval('step_seq', 200, true)")
+        .await?
+        .as_deref(),
+      Some("200")
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('step_seq')")
+        .await?
+        .as_deref(),
+      Some("205")
+    );
+
+    exec_all(&mut f.admin, "TRUNCATE ser_t RESTART IDENTITY").await?;
+    exec_all(&mut f.admin, "INSERT INTO ser_t (v) VALUES ('c')").await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM ser_t WHERE v = 'c'")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+
+    // Rewritten `!called` sequence cursor must be preserved across `TEMPLATE` clone.
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT setval('tpl_seq', 42, false)")
+        .await?
+        .as_deref(),
+      Some("42")
+    );
+    exec_all(&mut f.admin, "CREATE DATABASE cloned_db TEMPLATE main_db").await?;
+    let clone_id = login(&f.auth, "rev07f3e3_seq", "admin", "cloned_db").await?;
+    let mut clone_sess = EmbedSqlSession::new(Rc::clone(&f.engine), clone_id);
+    assert_eq!(
+      cell_str(&mut clone_sess, "SELECT nextval('tpl_seq')")
+        .await?
+        .as_deref(),
+      Some("42")
+    );
+    let tpl_second: i64 = cell_str(&mut clone_sess, "SELECT nextval('tpl_seq')")
+      .await?
+      .ok_or("missing second tpl_seq nextval")?
+      .parse()
+      .map_err(|e| format!("bad tpl_seq int: {e}"))?;
+    assert!(
+      tpl_second >= 45,
+      "expected monotonic step >= 45, got {tpl_second}"
+    );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_acl").await?;
+    exec_all(
+      &mut f.admin,
+      r#"
+      CREATE ROLE reader LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT CONNECT ON DATABASE main_db TO reader;
+      GRANT USAGE ON SCHEMA public TO reader;
+      CREATE SCHEMA s;
+      CREATE SCHEMA alt;
+      GRANT USAGE ON SCHEMA alt TO reader;
+      CREATE TABLE s (id int8 PRIMARY KEY);
+      CREATE TABLE t (id int8 PRIMARY KEY);
+      CREATE TABLE alt.only_alt (id int8 PRIMARY KEY);
+      INSERT INTO s VALUES (7);
+      INSERT INTO t VALUES (8);
+      INSERT INTO alt.only_alt VALUES (9);
+      GRANT SELECT ON s, t TO reader;
+      SET search_path TO alt, public;
+      GRANT SELECT ON only_alt TO reader;
+      SET search_path TO public;
+      "#,
+    )
+    .await?;
+
+    let table_t_id = f
+      .engine
+      .dir
+      .borrow()
+      .table(f.tenant_id, f.db_id, "t")
+      .ok_or("table t missing")?
+      .meta
+      .table_id
+      .get();
+    let prefix = format!("acl:t:{table_t_id}:");
+    let before_li = f
+      .engine
+      .catalog
+      .list_meta_object_db_li(
+        MetaKind::Extension,
+        f.tenant_id,
+        f.db_id,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    assert!(
+      before_li.iter().any(|obj| obj.name.starts_with(&prefix)),
+      "expected persisted table ACL entry before DROP TABLE"
+    );
+
+    let reader_id = login(&f.auth, "rev07f3e3_acl", "reader", "main_db").await?;
+    let mut reader_sess = EmbedSqlSession::new(Rc::clone(&f.engine), reader_id);
+    assert_eq!(
+      cell_str(&mut reader_sess, "SELECT id FROM s")
+        .await?
+        .as_deref(),
+      Some("7")
+    );
+    assert_eq!(
+      cell_str(&mut reader_sess, "SELECT id FROM t")
+        .await?
+        .as_deref(),
+      Some("8")
+    );
+    assert_eq!(
+      cell_str(&mut reader_sess, "SELECT id FROM alt.only_alt")
+        .await?
+        .as_deref(),
+      Some("9")
+    );
+
+    exec_all(&mut f.admin, "DROP TABLE t").await?;
+    let after_li = f
+      .engine
+      .catalog
+      .list_meta_object_db_li(
+        MetaKind::Extension,
+        f.tenant_id,
+        f.db_id,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    assert!(
+      !after_li.iter().any(|obj| obj.name.starts_with(&prefix)),
+      "stale table ACL entry must be deleted on DROP TABLE"
+    );
+    Ok::<(), String>(())
+  })
+}
+
+#[test]
+fn local_sync_cancel_skips_kv_write() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build("rev07f3e3_can").await?;
+    let id_b = login(&f.auth, "rev07f3e3_can", "admin", "main_db").await?;
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&f.engine), id_b);
+    let pid_str = cell_str(&mut sess_b, "SELECT pg_backend_pid()")
+      .await?
+      .ok_or("missing pid")?;
+    let pid: u32 = pid_str.parse().map_err(|e| format!("bad pid: {e}"))?;
+    let owner_node = u64::from((pid >> 16) & 0x7fff);
+
+    assert_eq!(
+      cell_str(
+        &mut f.admin,
+        &format!("SELECT pg_cancel_backend({pid}::int)")
+      )
+      .await?
+      .as_deref(),
+      Some("t")
+    );
+    let kv_li = f
+      .engine
+      .catalog
+      .list_cancel_signal_li(owner_node, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    assert!(
+      kv_li.is_empty(),
+      "local synchronous cancel must not persist a SYS_CANCEL_SIGNAL KV row"
+    );
+    assert_eq!(exec_err(&mut sess_b, "SELECT 1").await?, "57014");
+    Ok::<(), String>(())
+  })
+}
