@@ -5,7 +5,7 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb::{
   EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth,
-  cluster::EmbedClusterHook,
+  cluster::{EmbedClusterHook, IdleDbAction},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
 use anydb_base::{EngineKind, TimeoutBudget};
@@ -14,7 +14,9 @@ use anydb_net::{
 };
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_repl::PgReplService;
-use anydb_pg_server::{CancelCfg, Server, ServerCfg};
+use anydb_pg_server::{
+  CancelCfg, IdleCancelMap, IdleSweepSlot, Server, ServerCfg, idle_cancel_map,
+};
 use anydb_tenant::LEASE_RENEW_MARGIN_MS;
 use hio::{Either, net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
 
@@ -80,9 +82,36 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
   } = ctx;
   let core = current_net_core();
   let mut handle_li = Vec::new();
+  let idle_cancel = idle_cancel_map();
+  let idle_sweep = IdleSweepSlot::default();
   let hook_registry = registry.clone();
+  let hook_idle = Rc::clone(&idle_cancel);
+  let hook_sweep = idle_sweep.clone();
   engine.set_local_abort_hook(Rc::new(move |pid| {
     hook_registry.abort(pid);
+    if let Some(entry) = hook_idle.borrow().get(&pid) {
+      entry.source.abort();
+      hook_sweep.wake_all();
+    }
+  }));
+  let db_idle = Rc::clone(&idle_cancel);
+  let db_sweep = idle_sweep.clone();
+  engine.set_local_idle_db_hook(Rc::new(move |tenant_id, db_id, action| {
+    let map = db_idle.borrow();
+    let mut cnt = 0_usize;
+    for entry in map.values() {
+      if entry.tenant_id == tenant_id && entry.db_id == db_id {
+        cnt += 1;
+        if action == IdleDbAction::Terminate {
+          entry.source.abort();
+        }
+      }
+    }
+    drop(map);
+    if action == IdleDbAction::Terminate && cnt > 0 {
+      db_sweep.wake_all();
+    }
+    cnt
   }));
   // Plain TCP, TLS TCP and the Unix socket share one worker core and one
   // engine, so they also share the caller-provided cancel registry: a session
@@ -131,6 +160,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     )
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry.clone())
+    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
     .with_cluster_hook(plain_hook);
     stat_li.borrow_mut().push(server.stat());
     let opener = TikvOpener::new(Rc::clone(&engine));
@@ -181,6 +211,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     )
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry.clone())
+    .with_idle_cancel(Rc::clone(&idle_cancel), idle_sweep.clone())
     .with_cluster_hook(
       EmbedClusterHook::new(Rc::clone(&engine))
         .with_cancel_core(tls_core)
@@ -212,6 +243,8 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     let uds_stop = stop.clone();
     let uds_stat = Rc::clone(&stat_li);
     let uds_registry = registry.clone();
+    let uds_idle_cancel = Rc::clone(&idle_cancel);
+    let uds_idle_sweep = idle_sweep.clone();
     let task_stop = stop.clone();
     handle_li.push(spawn_local(async move {
       let result = serve_uds(UdsCtx {
@@ -223,6 +256,8 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
         stat_li: uds_stat,
         cancel: uds_cancel,
         registry: uds_registry,
+        idle_cancel: uds_idle_cancel,
+        idle_sweep: uds_idle_sweep,
       })
       .await;
       if result.is_err() {
@@ -270,6 +305,10 @@ struct UdsCtx {
   cancel: CancelCfg,
   /// Cancel registry shared with the TCP listeners of the same worker core.
   registry: CancelRegistry,
+  /// Idle cancel entries shared with the TCP listeners of the same worker core.
+  idle_cancel: IdleCancelMap,
+  /// Idle sweep wakers shared with the TCP listeners of the same worker core.
+  idle_sweep: IdleSweepSlot,
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
@@ -283,6 +322,8 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
     stat_li,
     cancel,
     registry,
+    idle_cancel,
+    idle_sweep,
   } = ctx;
   let core = current_net_core();
   let mut local_cfg = server_cfg(&cfg, engine.node_id);
@@ -298,6 +339,7 @@ async fn serve_uds(ctx: UdsCtx) -> Result<()> {
   let server = TikvServer::new(local_cfg, auth, Some(cancel))
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry)
+    .with_idle_cancel(idle_cancel, idle_sweep)
     .with_cluster_hook(
       EmbedClusterHook::new(Rc::clone(&engine))
         .with_cancel_core(cancel_core)

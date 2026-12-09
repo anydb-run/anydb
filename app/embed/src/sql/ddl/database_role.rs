@@ -701,14 +701,15 @@ pub(super) async fn exec_create_role(
   Ok(())
 }
 
-/// Counts live local sessions attached to one database.
+/// Counts live and parked local sessions attached to one database.
 fn active_db_session_cnt(engine: &EngineCtx, tenant_id: TenantId, db_id: DatabaseId) -> usize {
-  engine
+  let active = engine
     .activity_map
     .borrow()
     .values()
     .filter(|activity| activity.tenant_id == tenant_id && activity.db_id == db_id)
-    .count()
+    .count();
+  active + engine.local_idle_db_session_cnt(tenant_id, db_id)
 }
 
 /// Delivers termination signals to every local and remote session of `db_id`.
@@ -730,6 +731,7 @@ async fn terminate_db_session_li(
       let _ = engine.cancel_backend_with(raw, CancelReason::Terminate);
     }
   }
+  let _ = engine.terminate_local_idle_db_sessions(tenant_id, db_id);
   let remote_li = engine.cluster_activity_li(tenant_id, db_id);
   let mut staged = false;
   for item in remote_li {

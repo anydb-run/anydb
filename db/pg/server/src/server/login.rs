@@ -473,7 +473,6 @@ where
       peer,
       idle_timeout_ms: _,
     } = session;
-    self.idle_cancel.borrow_mut().remove(&pid);
     // The parked transport keeps its exact TLS identity: a kTLS socket stays
     // kTLS, and a userspace-TLS connection keeps its handshake state, so no
     // ciphertext ever reaches the plaintext frame buffer.
@@ -490,6 +489,7 @@ where
     if abort.is_aborted() || idle_abort.is_aborted() {
       return Err(self.cancel_resume(pid, &mut conn).await);
     }
+    self.idle_cancel.borrow_mut().remove(&pid);
     let opened = race_cancel_pair(&abort, &idle_abort, async {
       let mut open = open.lock().await;
       open.open_session(&session_auth, bypass_rls).await
@@ -575,10 +575,10 @@ where
   /// cancellation, so a shutdown storm of resumed connections cannot exhaust
   /// the tenant quota.
   async fn cancel_resume(&self, pid: u32, conn: &mut Conn) -> Error {
-    self.release_pid(pid).await;
     let _ = encode::send_error(conn, &cancel_diag());
     let _ = conn.flush().await;
     let _ = conn.shutdown().await;
+    self.release_pid(pid).await;
     Error::State("idle connection cancelled")
   }
 }

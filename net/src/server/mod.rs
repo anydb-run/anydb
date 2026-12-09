@@ -18,7 +18,7 @@ mod drain;
 mod spawn;
 mod task;
 
-use core::{future::Future, mem::take, time::Duration};
+use core::{cell::Cell, future::Future, mem::take, time::Duration};
 use std::{io::ErrorKind, rc::Rc};
 
 use anydb_engine_spi::{
@@ -169,6 +169,10 @@ pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H> = NoHook> {
   event_tx: Sender<CoreEvent<H::Idle>>,
   /// Reclaim-tick wake signal shared with the idle pool.
   wake: Receiver<()>,
+  /// Producer half cloned into idle-sweep wakers for immediate abort eviction.
+  wake_tx: Sender<()>,
+  /// Latched when an external caller requests an immediate idle-pool sweep.
+  sweep_requested: Rc<Cell<bool>>,
   /// Abort broadcast every unauthenticated handshake observes at drain entry.
   handshake_abort: AbortSource,
   /// Abort broadcast every live session observes after the grace period.
@@ -236,7 +240,12 @@ where
     let stat = CoreStat::new();
     let (event_tx, event_rx) = mpsc::channel(EVENT_INBOX_CAP);
     let (wake_tx, wake) = mpsc::channel(1);
-    let idle = IdleConnPool::new_with_wake(cfg.idle_sweep, cfg.idle_batch, wake_tx, stat.clone())?;
+    let idle = IdleConnPool::new_with_wake(
+      cfg.idle_sweep,
+      cfg.idle_batch,
+      wake_tx.clone(),
+      stat.clone(),
+    )?;
     Ok(Self {
       handler: Rc::new(handler),
       hook: Rc::new(hook),
@@ -249,6 +258,8 @@ where
       event_rx,
       event_tx,
       wake,
+      wake_tx,
+      sweep_requested: Rc::new(Cell::new(false)),
       handshake_abort: AbortSource::new(),
       shutdown_abort: AbortSource::new(),
       accept_task: None,
@@ -283,6 +294,17 @@ where
   #[inline]
   pub fn stat(&self) -> CoreStat {
     self.stat.clone()
+  }
+
+  /// Returns a callback that schedules an immediate idle-pool sweep on this core.
+  #[must_use]
+  pub fn idle_sweep_waker(&self) -> Rc<dyn Fn()> {
+    let flag = Rc::clone(&self.sweep_requested);
+    let tx = self.wake_tx.clone();
+    Rc::new(move || {
+      flag.set(true);
+      let _ = tx.try_send(());
+    })
   }
 
   /// Serves accepted connections until the stop latch fires.
@@ -358,7 +380,7 @@ where
       let _ = self.idle.reclaim_tick();
       // An elapsed sweep deadline wins over any accept or completion burst, so
       // the timeout scan keeps its cadence under sustained load.
-      if self.idle.take_sweep_due() {
+      if self.idle.take_sweep_due() || self.sweep_requested.replace(false) {
         self.drive_idle(Ok(IdleWake::Sweep)).await;
         idle_turn = 0;
         continue;

@@ -10,6 +10,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
+use anydb_base::{DatabaseId, TenantId};
 use anydb_net::{
   CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, MAX_CANCEL_SECRET_LEN,
 };
@@ -77,6 +78,31 @@ pub struct IdleCancel {
   pub source: AbortSource,
   /// Secret a request must reproduce.
   pub secret: CancelSecret,
+  /// Tenant owning the parked database session.
+  pub tenant_id: TenantId,
+  /// Database attached to the parked session.
+  pub db_id: DatabaseId,
+}
+
+/// Per-listener callback scheduling an immediate idle-pool sweep.
+pub type IdleSweepWaker = Rc<dyn Fn()>;
+
+/// Shared callbacks waking every core idle pool bound to one worker engine.
+#[derive(Clone, Default)]
+pub struct IdleSweepSlot(Rc<RefCell<Vec<IdleSweepWaker>>>);
+
+impl IdleSweepSlot {
+  /// Registers one core's immediate idle-sweep waker.
+  pub fn register(&self, waker: IdleSweepWaker) {
+    self.0.borrow_mut().push(waker);
+  }
+
+  /// Schedules an immediate idle sweep on every registered core listener.
+  pub fn wake_all(&self) {
+    for waker in self.0.borrow().iter() {
+      waker();
+    }
+  }
 }
 
 /// Cancel entries of the connections parked in the idle set of one core.

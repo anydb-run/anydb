@@ -43,6 +43,18 @@ use crate::{
   error::{Error, Result},
 };
 
+/// Callback counting or terminating parked idle sessions of one database on this core.
+pub type IdleDbHookFn = Rc<dyn Fn(TenantId, DatabaseId, IdleDbAction) -> usize>;
+
+/// Action requested against parked idle connections of one database on this core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleDbAction {
+  /// Count parked idle sessions attached to `(tenant_id, db_id)`.
+  Count,
+  /// Abort and wake parked idle sessions attached to `(tenant_id, db_id)`.
+  Terminate,
+}
+
 /// Lifetime of one staged cross-node cancel signal.
 pub(crate) const CANCEL_SIGNAL_TTL_MS: u64 = 30_000;
 /// Heartbeat lifetime of one compute node lease.
@@ -347,6 +359,27 @@ impl EngineCtx {
   /// Registers the wire server's cancel-registry wakeup callback on this core.
   pub fn set_local_abort_hook(&self, hook: Rc<dyn Fn(u32)>) {
     *self.local_abort_hook.borrow_mut() = Some(hook);
+  }
+
+  /// Registers the wire server's parked idle-database callback on this core.
+  pub fn set_local_idle_db_hook(&self, hook: IdleDbHookFn) {
+    *self.local_idle_db_hook.borrow_mut() = Some(hook);
+  }
+
+  /// Counts parked idle sessions attached to `(tenant_id, db_id)` on this core.
+  pub(crate) fn local_idle_db_session_cnt(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+    let hook = self.local_idle_db_hook.borrow().clone();
+    hook.map_or(0, |hook| hook(tenant_id, db_id, IdleDbAction::Count))
+  }
+
+  /// Terminates parked idle sessions attached to `(tenant_id, db_id)` on this core.
+  pub(crate) fn terminate_local_idle_db_sessions(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> usize {
+    let hook = self.local_idle_db_hook.borrow().clone();
+    hook.map_or(0, |hook| hook(tenant_id, db_id, IdleDbAction::Terminate))
   }
 
   /// Aborts one local backend, or every local backend for this node's pid.

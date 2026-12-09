@@ -38,7 +38,8 @@ use ihash::HashMap;
 use crate::{
   ADMIN_SHUTDOWN_MSG, auth,
   cancel::{
-    self, CancelCfg, CancelMatch, IdleCancelMap, PidAlloc, idle_cancel_map, register_active,
+    self, CancelCfg, CancelMatch, IdleCancelMap, IdleSweepSlot, PidAlloc, idle_cancel_map,
+    register_active,
   },
   cluster::{CancelListenerSpi, ClusterHookSpi, NoClusterHook, NotifyListenerSpi},
   encode,
@@ -162,6 +163,8 @@ pub struct Server<S, R, A, H = NoClusterHook> {
   registry: CancelRegistry,
   /// Cancel entries of parked connections.
   idle_cancel: IdleCancelMap,
+  /// Wakers triggering immediate idle-pool sweeps across listeners of this engine.
+  idle_sweep: IdleSweepSlot,
   /// Frame-channel tuning of the listener, reused when a parked transport is
   /// rehydrated by the shutdown or idle-timeout sweep.
   stream: Cell<StreamCfg>,
@@ -200,6 +203,7 @@ where
       cancel,
       registry,
       idle_cancel: idle_cancel_map(),
+      idle_sweep: IdleSweepSlot::default(),
       stream: Cell::new(StreamCfg::default()),
       pid: RefCell::new(PidAlloc::new(core, node_id)),
       guard_map: Rc::new(RefCell::new(HashMap::default())),
@@ -235,6 +239,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      idle_sweep,
       stream,
       pid,
       guard_map,
@@ -251,6 +256,7 @@ where
       cancel,
       registry,
       idle_cancel,
+      idle_sweep,
       stream,
       pid,
       guard_map,
@@ -279,6 +285,14 @@ where
   #[must_use]
   pub fn cancel_registry(&self) -> CancelRegistry {
     self.registry.clone()
+  }
+
+  /// Shares an idle-cancel map and sweep waker across sibling listeners of one core.
+  #[must_use]
+  pub fn with_idle_cancel(mut self, idle_cancel: IdleCancelMap, idle_sweep: IdleSweepSlot) -> Self {
+    self.idle_cancel = idle_cancel;
+    self.idle_sweep = idle_sweep;
+    self
   }
 
   /// Builds the node-level notification listener, or `None` when unwired.
@@ -343,6 +357,7 @@ where
       core = core.with_cancel(port);
     }
     core = core.with_stat(stat);
+    server.idle_sweep.register(core.idle_sweep_waker());
     spawn_notify_listener(notify_listener, listener_stop.clone());
     spawn_cancel_listener(cancel_listener, Rc::clone(&server), listener_stop);
     core.run().await.map_err(from_net_err)
@@ -541,6 +556,7 @@ fn spawn_cancel_listener<S, R, A, H, C>(
   };
   let registry = server.registry.clone();
   let idle_cancel = Rc::clone(&server.idle_cancel);
+  let idle_sweep = server.idle_sweep.clone();
   spawn_local(async move {
     loop {
       // The catalog scan and delete futures are large; box them so the task
@@ -548,11 +564,16 @@ fn spawn_cancel_listener<S, R, A, H, C>(
       let poll = Box::pin(listener.poll());
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {
+          let mut woke_idle = false;
           for pid in listener.take_pid_li() {
             registry.abort(pid);
             if let Some(entry) = idle_cancel.borrow().get(&pid) {
               entry.source.abort();
+              woke_idle = true;
             }
+          }
+          if woke_idle {
+            idle_sweep.wake_all();
           }
         }
         Either::Left(Err(err)) => {

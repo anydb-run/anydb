@@ -88,7 +88,7 @@ pub(crate) use wake::LocalLockWake;
 use crate::{
   auth::{EmbedTenantPlane, TenantSnapshot},
   catalog_store::{self, LoadedDb},
-  cluster::{ClusterViewState, SessionActivity},
+  cluster::{ClusterViewState, IdleDbHookFn, SessionActivity},
   config::{AnyDbConfig, GrpcCompression},
   error::{Error, Result},
   metric::RuntimeMetric,
@@ -352,6 +352,7 @@ type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
 type DbStateMap = HashMap<(TenantId, DatabaseId), DbState>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
 type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
+type LocalIdleDbHook = RefCell<Option<IdleDbHookFn>>;
 
 /// Lazy load state and invalidation epoch of one `(tenant_id, db_id)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -459,6 +460,8 @@ pub struct EngineCtx {
   pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
   /// Wire-level abort callback notifying the host server's cancel registry.
   pub(crate) local_abort_hook: LocalAbortHook,
+  /// Wire-level callback counting or terminating parked idle DB connections.
+  pub(crate) local_idle_db_hook: LocalIdleDbHook,
   /// Core count of the cancel hub that allocated this node's wire pids.
   ///
   /// Zero means sessions use the embedded pid layout instead of a server
