@@ -18,24 +18,53 @@ impl MergeExec {
         let Some(old_row) = row.target else {
           return Ok(());
         };
-        let old_handle = row_handle_of(
-          &self.store,
-          &self.cfg.target_projection,
-          old_row,
-          &self.cfg.pk_col_li,
-        )?;
-        let full = self.store.full_projection();
+        // Route the scanned row to its physical leaf before locking: a
+        // partitioned parent owns no rows, so locking `self.store` would miss
+        // the row entirely.
+        let target_width = self.cfg.target_projection.len();
+        let scanned = old_row.get(..target_width).unwrap_or(old_row.as_slice());
+        let route_in = host.route_partition(DmlEvent::Update, scanned)?;
+        let mut located = None;
+        if let Some(target) = route_in.as_ref() {
+          let store = &target.store;
+          let proj = target.projection.as_slice();
+          let pk = remap_pk_col_li(
+            &self.cfg.target_projection,
+            &target.projection,
+            &self.cfg.pk_col_li,
+          );
+          let full = store.full_projection();
+          let handle = row_handle_of(store, proj, old_row, &pk)?;
+          let fresh = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            txn.set_schema_fence(target.fence);
+            fresh_row(store, &mut txn, &handle, &full, ctx).await?
+          };
+          if let Some(fresh) = fresh {
+            located = Some((store, proj, pk, handle, fresh));
+          }
+        }
+        if located.is_none() {
+          let store = self.store.as_ref();
+          let proj = self.cfg.target_projection.as_slice();
+          let pk = self.cfg.pk_col_li.clone();
+          let full = store.full_projection();
+          let handle = row_handle_of(store, proj, old_row, &pk)?;
+          let fresh = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            fresh_row(store, &mut txn, &handle, &full, ctx).await?
+          };
+          if let Some(fresh) = fresh {
+            located = Some((store, proj, pk, handle, fresh));
+          }
+        }
         // Re-read under the lock and re-evaluate the join and clause condition
         // on the latest row: `MERGE` must never overwrite a concurrent update
         // from a stale snapshot.
-        let fresh = {
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          fresh_row(&self.store, &mut txn, &old_handle, &full, ctx).await?
-        };
-        let Some(fresh) = fresh else {
+        let Some((src_store, src_proj, src_pk, old_handle, fresh)) = located else {
           return Ok(());
         };
-        let fresh_target = project_row(&fresh.value_li, &self.cfg.target_projection);
+        let fresh_target = project_row(&fresh.value_li, src_proj);
         let mut fresh_combined = fresh_target.clone();
         if let Some(source) = row.source {
           fresh_combined.extend(source.iter().cloned());
@@ -98,11 +127,11 @@ impl MergeExec {
           return Err(Error::PolicyViolation);
         }
         let route = host.route_partition(DmlEvent::Update, &new_row)?;
-        let source_phys = self.store.meta().phys_table_id;
+        let source_phys = src_store.meta().phys_table_id;
         let crossing = route
           .as_ref()
           .is_some_and(|target| target.store.meta().phys_table_id != source_phys);
-        let default_store: &TableStore = &self.store;
+        let default_store: &TableStore = src_store;
         let store = route
           .as_ref()
           .map_or(default_store, |target| &target.store);
@@ -120,7 +149,7 @@ impl MergeExec {
             corr.refresh(ctx, &post).await?;
           }
           if eval_pred_row(ctx, delete_where, &post).await? {
-            let source_store: &TableStore = &self.store;
+            let source_store: &TableStore = src_store;
             let deleted = {
               let mut txn = ctx.race(self.txn.lock()).await?;
               ctx
@@ -129,13 +158,34 @@ impl MergeExec {
                 .map_err(Error::Store)?
             };
             if deleted {
+              let old_full;
+              let new_full;
+              let (old_hook_row, new_hook_row): (&[OwnedDatum], &[OwnedDatum]) =
+                if route.is_some()
+                  || src_store.meta().phys_table_id != self.store.meta().phys_table_id
+                {
+                  let full = source_store.full_projection();
+                  old_full = if src_proj == full.as_slice() {
+                    fresh_target.clone()
+                  } else {
+                    project_into(&full, src_proj, &fresh_target, source_store)
+                  };
+                  new_full = if src_proj == full.as_slice() {
+                    new_row.clone()
+                  } else {
+                    project_into(&full, src_proj, &new_row, source_store)
+                  };
+                  (&old_full, &new_full)
+                } else {
+                  (fresh_target.as_slice(), new_row.as_slice())
+                };
               host
                 .maintain_custom_index(
                   DmlEvent::Delete,
                   &old_handle,
                   source_store,
-                  Some(&fresh_target),
-                  &new_row,
+                  Some(old_hook_row),
+                  new_hook_row,
                 )
                 .await?;
               host
@@ -216,7 +266,7 @@ impl MergeExec {
             return Err(Error::DuplicateKey);
           }
           let deleted = ctx
-            .race(self.store.delete_with_old(&mut txn, &old_handle, Some(&fresh.raw)))
+            .race(src_store.delete_with_old(&mut txn, &old_handle, Some(&fresh.raw)))
             .await?
             .map_err(Error::Store)?;
           if !deleted {
@@ -226,13 +276,24 @@ impl MergeExec {
             .store
             .insert(&mut txn, &new_handle, &value_li)
             .map_err(Error::Store)?;
+          let full = src_store.full_projection();
+          let old_full = if src_proj == full.as_slice() {
+            fresh_target.clone()
+          } else {
+            project_into(&full, src_proj, &fresh_target, src_store)
+          };
+          let new_full = if src_proj == full.as_slice() {
+            new_row.clone()
+          } else {
+            project_into(&full, src_proj, &new_row, src_store)
+          };
           host
             .maintain_custom_index(
               DmlEvent::Delete,
               &old_handle,
-              &self.store,
-              Some(&fresh_target),
-              &new_row,
+              src_store,
+              Some(&old_full),
+              &new_full,
             )
             .await?;
           host
@@ -258,18 +319,18 @@ impl MergeExec {
               );
               (child_full, child_row, child_pk)
             }
-            None => (
-              self.cfg.target_projection.clone(),
-              new_row.clone(),
-              self.cfg.pk_col_li.clone(),
-            ),
+            None => (src_proj.to_vec(), new_row.clone(), src_pk.clone()),
           };
+          // A routed source or destination compiles its own unique probes
+          // against the physical leaf's full projection.
           let child_probe;
-          let probe_li = if route.is_some() {
-            child_probe = compile_probe_li(store, &replace_proj)?;
-            child_probe.as_slice()
-          } else {
+          let probe_li = if route.is_none()
+            && src_store.meta().phys_table_id == self.store.meta().phys_table_id
+          {
             self.probe_li.as_slice()
+          } else {
+            child_probe = compile_probe_li(store, &store.full_projection())?;
+            child_probe.as_slice()
           };
           let updated = {
             let mut txn = ctx.race(self.txn.lock()).await?;
@@ -294,13 +355,36 @@ impl MergeExec {
           let Some(updated) = updated else {
             return Ok(());
           };
+          // Custom indexes read rows aligned with the physical store's full
+          // projection, so a partitioned target is remapped before the hook.
+          let old_full;
+          let new_full;
+          let (old_hook_row, new_hook_row): (&[OwnedDatum], &[OwnedDatum]) =
+            if route.is_some()
+              || src_store.meta().phys_table_id != self.store.meta().phys_table_id
+            {
+              let full = store.full_projection();
+              old_full = if src_proj == full.as_slice() {
+                fresh_target.clone()
+              } else {
+                project_into(&full, src_proj, &fresh_target, store)
+              };
+              new_full = if replace_proj.as_slice() == full.as_slice() {
+                stored_row.clone()
+              } else {
+                project_into(&full, &replace_proj, &stored_row, store)
+              };
+              (&old_full, &new_full)
+            } else {
+              (fresh_target.as_slice(), stored_row.as_slice())
+            };
           host
             .maintain_custom_index(
               DmlEvent::Update,
               &updated,
               store,
-              Some(&fresh_target),
-              &stored_row,
+              Some(old_hook_row),
+              new_hook_row,
             )
             .await?;
         }
@@ -331,21 +415,49 @@ impl MergeExec {
         let Some(old_row) = row.target else {
           return Ok(());
         };
-        let handle = row_handle_of(
-          &self.store,
-          &self.cfg.target_projection,
-          old_row,
-          &self.cfg.pk_col_li,
-        )?;
-        let full = self.store.full_projection();
-        let fresh = {
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          fresh_row(&self.store, &mut txn, &handle, &full, ctx).await?
-        };
-        let Some(fresh) = fresh else {
+        // The scanned row must resolve to its physical partition before the
+        // lock: the parent store of a partitioned table owns no rows.
+        let target_width = self.cfg.target_projection.len();
+        let scanned = old_row.get(..target_width).unwrap_or(old_row.as_slice());
+        let route_in = host.route_partition(DmlEvent::Delete, scanned)?;
+        let mut located = None;
+        if let Some(target) = route_in.as_ref() {
+          let store = &target.store;
+          let proj = target.projection.as_slice();
+          let pk = remap_pk_col_li(
+            &self.cfg.target_projection,
+            &target.projection,
+            &self.cfg.pk_col_li,
+          );
+          let full = store.full_projection();
+          let handle = row_handle_of(store, proj, old_row, &pk)?;
+          let fresh = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            txn.set_schema_fence(target.fence);
+            fresh_row(store, &mut txn, &handle, &full, ctx).await?
+          };
+          if let Some(fresh) = fresh {
+            located = Some((store, proj, handle, fresh));
+          }
+        }
+        if located.is_none() {
+          let store = self.store.as_ref();
+          let proj = self.cfg.target_projection.as_slice();
+          let pk = self.cfg.pk_col_li.clone();
+          let full = store.full_projection();
+          let handle = row_handle_of(store, proj, old_row, &pk)?;
+          let fresh = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            fresh_row(store, &mut txn, &handle, &full, ctx).await?
+          };
+          if let Some(fresh) = fresh {
+            located = Some((store, proj, handle, fresh));
+          }
+        }
+        let Some((src_store, src_proj, handle, fresh)) = located else {
           return Ok(());
         };
-        let fresh_target = project_row(&fresh.value_li, &self.cfg.target_projection);
+        let fresh_target = project_row(&fresh.value_li, src_proj);
         let mut fresh_combined = fresh_target.clone();
         if let Some(source) = row.source {
           fresh_combined.extend(source.iter().cloned());
@@ -393,7 +505,7 @@ impl MergeExec {
           return Err(Error::Invalid("check constraint violated"));
         }
         let route = host.route_partition(DmlEvent::Delete, &delete_row)?;
-        let default_store: &TableStore = &self.store;
+        let default_store: &TableStore = src_store;
         let store = route
           .as_ref()
           .map_or(default_store, |target| &target.store);
@@ -413,13 +525,33 @@ impl MergeExec {
         if !deleted {
           return Ok(());
         }
+        let old_full;
+        let new_full;
+        let (old_hook_row, new_hook_row): (&[OwnedDatum], &[OwnedDatum]) = if route.is_some()
+          || src_store.meta().phys_table_id != self.store.meta().phys_table_id
+        {
+          let full = store.full_projection();
+          old_full = if src_proj == full.as_slice() {
+            fresh_target.clone()
+          } else {
+            project_into(&full, src_proj, &fresh_target, store)
+          };
+          new_full = if src_proj == full.as_slice() {
+            delete_row.clone()
+          } else {
+            project_into(&full, src_proj, &delete_row, store)
+          };
+          (&old_full, &new_full)
+        } else {
+          (fresh_target.as_slice(), delete_row.as_slice())
+        };
         host
           .maintain_custom_index(
             DmlEvent::Delete,
             &handle,
             store,
-            Some(&fresh_target),
-            &delete_row,
+            Some(old_hook_row),
+            new_hook_row,
           )
           .await?;
         host
@@ -516,7 +648,9 @@ impl MergeExec {
           None => (self.cfg.target_projection.clone(), new_row.clone()),
         };
         let store_proj = store_proj_owned.as_slice();
-        host.validate_row(store_proj, &store_row)?;
+        // Constraints live on the parent `TableMeta`, so validation always
+        // sees the parent column identifiers and row order.
+        host.validate_row(&self.cfg.target_projection, &new_row)?;
         host.validate_fk(DmlEvent::Insert, None, &store_row).await?;
         let store_pk = remap_pk_col_li(source_proj, store_proj, &self.cfg.pk_col_li);
         let handle = if store_pk.is_empty() {

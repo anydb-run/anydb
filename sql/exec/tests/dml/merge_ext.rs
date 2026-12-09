@@ -320,3 +320,134 @@ fn merge_update_moves_a_partitioned_row() -> TestResult {
   })?;
   Ok(())
 }
+
+/// `MERGE` over a parent whose physical rows all live in child partitions.
+fn partitioned_merge_cfg() -> MergeCfg {
+  MergeCfg {
+    target_projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+    pk_col_li: vec![ColId::new(1)],
+    out_ty: Vec::new(),
+    where_pred: None,
+  }
+}
+
+fn partitioned_merge_host<'a>(
+  parent_store: &'a TableStore,
+  child_meta: TableMeta,
+) -> SyntheticRouteHost<'a> {
+  SyntheticRouteHost {
+    inner: DmlHost::new(parent_store),
+    target: child_meta,
+    handle_col: ColId::new(11),
+    next_id: Cell::new(100),
+    index_log: Rc::new(RefCell::new(Vec::new())),
+  }
+}
+
+#[test]
+fn merge_update_routes_a_partitioned_target_to_its_child() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let child_meta = child_table_meta();
+    let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
+    seed_child(&child_store, &mut txn, Handle::Int(1), "a")?;
+    let txn = Rc::new(Mutex::new(txn));
+    let target = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(1), text("a"), int(0)]],
+    )));
+    let source = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("b")]],
+    )));
+    let when = vec![MergeWhen {
+      matched: MergeMatch::Matched,
+      condition: None,
+      using_filter: None,
+      check: None,
+      delete_where: None,
+      action: MergeActionSpec::Update {
+        set_li: vec![(1, ScalarExpr::Col(4))],
+      },
+    }];
+    let mut exec = MergeExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn),
+      target,
+      source,
+      Predicate::Eq(ScalarExpr::Col(0), ScalarExpr::Col(3)),
+      partitioned_merge_cfg(),
+    )
+    .with_when_li(when);
+    let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let mut host = partitioned_merge_host(&parent_store, child_meta);
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    exec.next_chunk_with_host(&mut ctx, &mut host).await?;
+    let mut guard = txn.lock().await;
+    let row = child_store
+      .get_projected_row(
+        &mut guard,
+        &Handle::Int(1),
+        &[ColId::new(11), ColId::new(12), ColId::new(13)],
+      )
+      .await?
+      .ok_or("the child partition must own the merged row")?;
+    assert_eq!(row[1], text("b"));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn merge_delete_routes_a_partitioned_target_to_its_child() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let child_meta = child_table_meta();
+    let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
+    seed_child(&child_store, &mut txn, Handle::Int(1), "a")?;
+    let txn = Rc::new(Mutex::new(txn));
+    let target = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(1), text("a"), int(0)]],
+    )));
+    let source = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![int(1)]],
+    )));
+    let when = vec![MergeWhen {
+      matched: MergeMatch::Matched,
+      condition: None,
+      using_filter: None,
+      check: None,
+      delete_where: None,
+      action: MergeActionSpec::Delete,
+    }];
+    let mut exec = MergeExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn),
+      target,
+      source,
+      Predicate::Eq(ScalarExpr::Col(0), ScalarExpr::Col(3)),
+      partitioned_merge_cfg(),
+    )
+    .with_when_li(when);
+    let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let mut host = partitioned_merge_host(&parent_store, child_meta);
+    let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
+    exec.next_chunk_with_host(&mut ctx, &mut host).await?;
+    let mut guard = txn.lock().await;
+    assert!(
+      child_store
+        .get(&mut guard, &Handle::Int(1), &[ColId::new(11)])
+        .await?
+        .is_none(),
+      "the child partition must lose the merged row"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

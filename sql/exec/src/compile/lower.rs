@@ -568,6 +568,31 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
       _ => {
         let plan = Rc::clone(&self.plan);
         let plan_ref = PlanIr::as_ref(&plan);
+        let is_dml = matches!(
+          self.plan.node(id),
+          Some(
+            PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
+          )
+        );
+        if is_dml {
+          // A DML clause bound its target row as depth-1 `OuterRef`s, so the
+          // leaf receives the per-row plans instead of pre-evaluating them.
+          let dml_correlated = self.build_dml_correlated(id);
+          return self
+            .leaf
+            .borrow_mut()
+            .build_leaf_with_ctx(
+              &plan_ref,
+              id,
+              LeafBuildCtx {
+                outer: self.outer_shared.as_ref(),
+                subquery_shared: &self.subquery_shared,
+                dml_correlated,
+              },
+            )?
+            .map(PhysExec::from)
+            .ok_or(Error::Unsupported("plan node needs a storage leaf"));
+        }
         self
           .leaf
           .borrow_mut()

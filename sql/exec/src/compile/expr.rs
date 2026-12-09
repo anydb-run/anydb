@@ -242,12 +242,23 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder + 'static> Compiler<D, P, 
 
   /// Builds the per-row correlated plan set of one DML statement.
   ///
-  /// Callers pass the references returned by
-  /// [`crate::dml_correlated_subquery_li`] and attach the result through
-  /// `with_correlated` on the DML executor.
-  pub fn build_dml_correlated(&mut self, corr_li: &[SubqueryRef]) -> DmlCorrelatedSubquery {
-    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li.to_vec()));
-    DmlCorrelatedSubquery::new(plan_li, outer, Rc::clone(&self.subquery_shared))
+  /// The subquery references are collected from `id` and its clauses and the
+  /// result is attached through `with_correlated` on the DML executor. A
+  /// statement without a correlated DML subquery returns `None`.
+  pub fn build_dml_correlated(&mut self, id: PlanId) -> Option<DmlCorrelatedSubquery> {
+    let corr_li = {
+      let plan_ref = PlanIr::as_ref(&self.plan);
+      dml_correlated_subquery_li(&plan_ref, id)
+    };
+    if corr_li.is_empty() {
+      return None;
+    }
+    let (plan_li, outer) = self.build_correlated_plan_li(&dedupe_subquery_li(corr_li));
+    Some(DmlCorrelatedSubquery::new(
+      plan_li,
+      outer,
+      Rc::clone(&self.subquery_shared),
+    ))
   }
 
   fn build_correlated_plan_li(

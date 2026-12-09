@@ -280,11 +280,14 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut txn, 1, "a", 0).await?;
+    let txn = Rc::new(Mutex::new(txn));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
-      vec![vec![int(1), text("a")], vec![int(1), text("b")]],
+      vec![vec![int(1), text("b")]],
     )));
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(vec![SqlType::Int8]))?
@@ -305,8 +308,8 @@ fn on_conflict_do_select_supports_share_lock() -> TestResult {
         }),
     ));
     let row_li = collect(&mut exec).await?;
-    assert_eq!(row_li.len(), 2);
-    assert_eq!(row_li[1], vec![int(1)]);
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0], vec![int(1)]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

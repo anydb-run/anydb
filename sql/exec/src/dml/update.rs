@@ -240,7 +240,9 @@ impl UpdateExec {
       // Only a row that survived the lock, `WHERE` and the `BEFORE` hook may
       // mark its handle. A later join match then skips it, following
       // PostgreSQL `UPDATE ... FROM` semantics.
-      if !self.touched.insert(old_handle.encode_handle()) {
+      // The row key includes the physical table prefix, so two partitions of a
+      // primary-key-less table never conflate their local `Handle::Int(1)`.
+      if !self.touched.insert(src_store.row_key(&old_handle)) {
         continue;
       }
       host
@@ -255,7 +257,15 @@ impl UpdateExec {
       {
         return Err(Error::Invalid("check constraint violated"));
       }
-      host.validate_row(&full, &check_row)?;
+      if src_proj == self.cfg.projection.as_slice() {
+        // The plain target store already uses the parent column order.
+        host.validate_row(&full, &check_row)?;
+      } else {
+        // A routed child renames or reorders its columns, so project the row
+        // back into the parent order before validating it.
+        let parent_check_row = parent_order_row(&full, src_proj, &check_row);
+        host.validate_row(&self.cfg.projection, &parent_check_row)?;
+      }
       if let Some(check) = &self.check
         && !eval_pred_row(ctx, check, &check_row).await?
       {
@@ -341,12 +351,16 @@ impl UpdateExec {
           .race(src_store.delete_with_old(&mut txn, &old_handle, Some(&fresh.raw)))
           .await?
           .map_err(Error::Store)?;
-        if deleted {
-          target
-            .store
-            .insert(&mut txn, &new_handle, &value_li)
-            .map_err(Error::Store)?;
+        if !deleted {
+          // A concurrent transaction removed the row after the lock read. The
+          // move affects nothing, so no index, transition, trigger or
+          // `RETURNING` hook may observe it.
+          continue;
         }
+        target
+          .store
+          .insert(&mut txn, &new_handle, &value_li)
+          .map_err(Error::Store)?;
         stored_handle = new_handle;
         moved_cross = true;
         // The source partition drops its secondary and custom entries.
@@ -359,17 +373,15 @@ impl UpdateExec {
             &check_row,
           )
           .await?;
-        if deleted {
-          host
-            .maintain_custom_index(
-              DmlEvent::Insert,
-              &stored_handle,
-              &target.store,
-              None,
-              &dest_row,
-            )
-            .await?;
-        }
+        host
+          .maintain_custom_index(
+            DmlEvent::Insert,
+            &stored_handle,
+            &target.store,
+            None,
+            &dest_row,
+          )
+          .await?;
       } else {
         let mut txn = ctx.race(self.txn.lock()).await?;
         if let Some(target) = &route {
@@ -426,7 +438,11 @@ impl UpdateExec {
         .after_row(DmlEvent::Update, Some(&fresh.row), &check_row)
         .await?;
       if let Some(corr) = &mut self.correlated {
-        corr.refresh(ctx, &new_row).await?;
+        // A correlated `RETURNING` subquery reads the same target plus `FROM`
+        // row scope as the `WHERE` and assignment clauses.
+        let mut refresh_row = new_row.clone();
+        refresh_row.extend_from_slice(extra);
+        corr.refresh(ctx, &refresh_row).await?;
       }
       push_returning_row(
         &mut out,

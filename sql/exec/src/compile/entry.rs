@@ -38,6 +38,20 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi> {
   pub sequence_state: Option<Rc<RefCell<SequenceState>>>,
 }
 
+/// Build context of one DML leaf.
+///
+/// A data-modifying node binds its target row as depth-1 `OuterRef`s and may
+/// carry subqueries that must run per locked row, so the leaf builder needs
+/// both the enclosing-row stack and the shared subquery cell.
+pub struct LeafBuildCtx<'a> {
+  /// Enclosing-row stack of a correlated subplan.
+  pub outer: Option<&'a OuterRowCell>,
+  /// Shared results read by subquery slots of the leaf expressions.
+  pub subquery_shared: &'a SubqueryCell,
+  /// Correlated subqueries to re-evaluate per locked row.
+  pub dml_correlated: Option<DmlCorrelatedSubquery>,
+}
+
 /// Builds one storage-backed or DML leaf.
 ///
 /// Returning `None` asks the compiler to report the node as unsupported.
@@ -59,6 +73,20 @@ pub trait LeafBuilder {
     _outer: Option<&OuterRowCell>,
   ) -> Result<Option<Box<PhysExec>>> {
     self.build_leaf(plan, id)
+  }
+
+  /// Builds a data-modifying leaf together with its per-row subquery plans.
+  ///
+  /// The default forwards only the enclosing-row stack, so a builder without
+  /// DML support keeps its existing behaviour and the plain
+  /// [`Self::build_leaf_with_outer`] path stays unchanged.
+  fn build_leaf_with_ctx(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    ctx: LeafBuildCtx<'_>,
+  ) -> Result<Option<Box<PhysExec>>> {
+    self.build_leaf_with_outer(plan, id, ctx.outer)
   }
 }
 

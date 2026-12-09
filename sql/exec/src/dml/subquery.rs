@@ -34,6 +34,16 @@ impl DmlCorrelatedSubquery {
     }
   }
 
+  /// Shared cell the per-row results are published into.
+  ///
+  /// A leaf builder that compiles its own DML expressions against subquery
+  /// slots reuses this cell so the executor's refresh and those expressions
+  /// agree.
+  #[inline]
+  pub const fn subquery_shared(&self) -> &SubqueryCell {
+    &self.subquery_shared
+  }
+
   /// Runs every correlated plan against `row` and publishes the results.
   pub(crate) async fn refresh<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,

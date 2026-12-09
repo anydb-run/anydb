@@ -562,7 +562,21 @@ pub fn dml_correlated_subquery_li(plan: &PlanRef<'_>, root: PlanId) -> Vec<Subqu
       let mut sub_li = Vec::new();
       collect_expr_subquery_li(plan, expr, &mut sub_li);
       for reference in sub_li {
-        if plan_uses_outer(plan, reference.plan)
+        // An `IN` / row-`IN` operand column lives in the DML row, so the
+        // subquery must run per locked row even when the subquery itself reads
+        // no outer reference. Pre-evaluating it once would compare against an
+        // empty row and always yield `NULL`.
+        let correlated = plan_uses_outer(plan, reference.plan)
+          || (matches!(reference.kind, SubqueryKind::In | SubqueryKind::RowIn)
+            && plan
+              .expr
+              .arg_slice(reference.left_li.clone())
+              .is_some_and(|left_li| {
+                left_li
+                  .iter()
+                  .any(|&left| expr_uses_outer_or_col(plan, left))
+              }));
+        if correlated
           && !out
             .iter()
             .any(|existing: &SubqueryRef| existing.plan == reference.plan)

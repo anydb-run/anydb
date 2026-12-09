@@ -135,18 +135,6 @@ impl DmlHostSpi for RecordHost<'_> {
   }
 }
 
-const HOST_ORDER: &[&str] = &[
-  "before_stmt",
-  "before_row",
-  "generated",
-  "check",
-  "route",
-  "fk",
-  "index",
-  "after_row",
-  "after_stmt",
-];
-
 /// An insert routes before probing, so the arbiter sees the final partition.
 const INSERT_HOST_ORDER: &[&str] = &[
   "before_stmt",
@@ -344,7 +332,9 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
     };
     let mut ctx = ExecContext::<PgDialect, NoSysViewProvider>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
-    assert_eq!(log.borrow().as_slice(), HOST_ORDER);
+    // `MERGE` resolves the physical source leaf before locking, then routes
+    // the rewritten target row again, matching `UPDATE` / `DELETE`.
+    assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

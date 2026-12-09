@@ -323,19 +323,21 @@ impl MergeExec {
       if matched_li[index] {
         continue;
       }
-      let Some((action, using_filter, check, condition, delete_where)) =
-        self
-          .pick_action(MergeMatch::NotMatchedBySource, target_row, ctx)
-          .await?
-      else {
-        continue;
-      };
-      ctx.checkpoint().await?;
+      // `WHEN NOT MATCHED BY SOURCE` predicates bind against the projected
+      // target width; the implicit trailing handle slot must not shift them.
       let target_width = self.cfg.target_projection.len();
       let projected = target_row
         .get(..target_width)
         .unwrap_or(target_row.as_slice())
         .to_vec();
+      let Some((action, using_filter, check, condition, delete_where)) =
+        self
+          .pick_action(MergeMatch::NotMatchedBySource, &projected, ctx)
+          .await?
+      else {
+        continue;
+      };
+      ctx.checkpoint().await?;
       self
         .apply_action(
           action,

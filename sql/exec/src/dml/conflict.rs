@@ -163,23 +163,35 @@ impl InsertExec {
         self.cfg.pk_col_li.clone(),
       ),
     };
+    // A routed child may reorder or rename its columns, so the probe row and
+    // the probe slots follow its full projection rather than the parent order.
+    let child_full;
+    let routed_row;
+    let (probe_proj, probe_row): (&[ColId], &[OwnedDatum]) = match routed {
+      Some(target) => {
+        child_full = store.full_projection();
+        routed_row = project_into(&child_full, &target.projection, full_row, store);
+        (child_full.as_slice(), routed_row.as_slice())
+      }
+      None => (projection, full_row),
+    };
     // A primary-key-less table gets its handle when the row is finally
     // written, so the probe never allocates a synthetic row id it may discard.
     let handle = if pk_col_li.is_empty() {
       None
     } else if routed.is_some() {
-      Some(handle_of_row(store, projection, full_row, &pk_col_li)?)
+      Some(handle_of_row(store, probe_proj, probe_row, &pk_col_li)?)
     } else {
       Some(host.resolve_handle(&self.cfg.table_col_li, full_row, &self.cfg.pk_col_li)?)
     };
     let owned_probe;
     let probe_li = if routed.is_some() {
-      owned_probe = compile_probe_li(store, projection)?;
+      owned_probe = compile_probe_li(store, probe_proj)?;
       owned_probe.as_slice()
     } else {
       self.probe_li.as_slice()
     };
-    let probe_slot_li = unique_probe_key_slot_li(probe_li, projection, full_row)?;
+    let probe_slot_li = unique_probe_key_slot_li(probe_li, probe_proj, probe_row)?;
     let mut key_li = Vec::with_capacity(
       usize::from(handle.is_some()).saturating_add(probe_slot_li.iter().flatten().count()),
     );
@@ -228,10 +240,23 @@ impl InsertExec {
     let prefetch = PrefetchedKeyLi {
       probe_raw_li: &probe_raw_li,
     };
-    let column_arbiter = self
-      .conflict_target
-      .as_deref()
-      .filter(|col_li| !col_li.is_empty());
+    // The arbiter is bound against parent column identifiers, so a routed
+    // child needs it remapped before it can match a child index.
+    let remapped_arbiter;
+    let column_arbiter = match (self.conflict_target.as_deref(), routed) {
+      (Some(col_li), Some(target)) => {
+        remapped_arbiter = {
+          let mut mapped =
+            remap_pk_col_li(&self.cfg.table_col_li, &target.projection, col_li);
+          mapped.sort_unstable();
+          mapped.dedup();
+          mapped
+        };
+        Some(remapped_arbiter.as_slice()).filter(|col_li| !col_li.is_empty())
+      }
+      (Some(col_li), None) => Some(col_li).filter(|col_li| !col_li.is_empty()),
+      (None, _) => None,
+    };
     let mut sorted_pk = pk_col_li.clone();
     sorted_pk.sort_unstable();
     sorted_pk.dedup();
@@ -250,7 +275,7 @@ impl InsertExec {
       && let Some(handle) = &handle
       && let Some(raw) = pk_raw.clone()
     {
-      let fresh = fresh_from_raw(store, raw, projection)?;
+      let fresh = fresh_from_raw(store, raw, probe_proj)?;
       return Ok(Some((handle.clone(), fresh)));
     }
     if let Some(found) = unique_conflict_detail(
@@ -259,7 +284,7 @@ impl InsertExec {
       ConflictProbe {
         probe_li,
         own_handle: None,
-        row: (full_row, projection),
+        row: (probe_row, probe_proj),
         locked: true,
         prefetch: Some(&prefetch),
         arbiter,
@@ -293,7 +318,7 @@ impl InsertExec {
       ConflictProbe {
         probe_li,
         own_handle: None,
-        row: (full_row, projection),
+        row: (probe_row, probe_proj),
         locked: true,
         prefetch: Some(&prefetch),
         arbiter: non_arbiter,
@@ -344,13 +369,23 @@ impl InsertExec {
     // Keep the probe list owned so later `self` mutations never overlap a
     // borrow of the executor's cached probes.
     let probe_li = if routed.is_some() {
-      compile_probe_li(store, projection)?
+      compile_probe_li(store, &store.full_projection())?
     } else {
       self.probe_li.clone()
     };
     // The lock returned the latest committed payload, so the conflict action
     // is re-evaluated against that row rather than an earlier snapshot read.
-    let existing_row = fresh.row.as_slice();
+    // A routed probe decodes the child's full projection, but every conflict
+    // expression is bound against the parent column order.
+    let full = store.full_projection();
+    let existing_full = fresh.row.as_slice();
+    let existing_parent;
+    let existing_row: &[OwnedDatum] = if routed.is_some() {
+      existing_parent = parent_order_row(&full, projection, existing_full);
+      existing_parent.as_slice()
+    } else {
+      existing_full
+    };
     let mut combined = Vec::with_capacity(existing_row.len() + proposed_row.len());
     combined.extend_from_slice(existing_row);
     combined.extend_from_slice(proposed_row);
@@ -380,7 +415,8 @@ impl InsertExec {
         let key = store.row_key(handle);
         // A row inserted earlier by this same statement cannot be replaced by
         // a later conflicting input; PostgreSQL reports it as a second update.
-        if self.written.contains(&key) {
+        // MariaDB's `ON DUPLICATE KEY UPDATE` explicitly allows that repeat.
+        if !conflict.allow_repeat_update && self.written.contains(&key) {
           return Err(Error::MultipleUpdateMatch);
         }
         if !conflict.allow_repeat_update && !self.touched.insert(key) {
@@ -411,7 +447,7 @@ impl InsertExec {
         {
           return Err(Error::Invalid("check constraint violated"));
         }
-        host.validate_row(projection, &updated)?;
+        host.validate_row(&self.cfg.table_col_li, &updated)?;
         if let Some(corr) = &mut self.correlated {
           corr.refresh(ctx, &updated).await?;
         }
@@ -423,6 +459,15 @@ impl InsertExec {
         host
           .validate_fk(DmlEvent::Update, Some(existing_row), &updated)
           .await?;
+        // Custom index maintenance observes rows aligned with the physical
+        // store's full projection, so a routed child gets a remapped row.
+        let updated_full;
+        let hook_new_row: &[OwnedDatum] = if routed.is_some() {
+          updated_full = project_into(&full, projection, &updated, store);
+          &updated_full
+        } else {
+          &updated
+        };
         let dest = host.route_partition(DmlEvent::Update, &updated)?;
         let source_phys = store.meta().phys_table_id;
         let crossing = dest
@@ -484,7 +529,7 @@ impl InsertExec {
               handle,
               store,
               Some(&fresh.row),
-              &updated,
+              hook_new_row,
             )
             .await?;
           host
@@ -523,8 +568,8 @@ impl InsertExec {
               DmlEvent::Update,
               &updated_handle,
               store,
-              Some(existing_row),
-              &updated,
+              Some(existing_full),
+              hook_new_row,
             )
             .await?;
           store
@@ -552,6 +597,11 @@ impl InsertExec {
       }
       ConflictActionSpec::Select { lock, where_clause } => {
         let key = store.row_key(handle);
+        // A locked `DO SELECT` that reaches a row this statement already
+        // inserted affects it twice, exactly like `DO UPDATE`.
+        if lock.is_some() && !conflict.allow_repeat_update && self.written.contains(&key) {
+          return Err(Error::MultipleUpdateMatch);
+        }
         if let Some(strength) = lock {
           let key_li = from_ref(&key);
           let mut txn = ctx.race(self.txn.lock()).await?;
@@ -585,6 +635,28 @@ impl InsertExec {
       }
     }
   }
+}
+
+/// Reorders a child-projection row into the parent column order.
+///
+/// `projection` maps every parent slot to the child column identifier, so the
+/// result is aligned with the parent `TableMeta` column order even when the
+/// child reordered or renamed its columns.
+fn parent_order_row(
+  full: &[ColId],
+  projection: &[ColId],
+  row: &[OwnedDatum],
+) -> DataRow {
+  projection
+    .iter()
+    .map(|col| {
+      full
+        .iter()
+        .position(|item| item == col)
+        .and_then(|slot| row.get(slot).cloned())
+        .unwrap_or(OwnedDatum::Null)
+    })
+    .collect()
 }
 
 /// Reorders `row` from `from_proj` into the destination `to_proj` order,
