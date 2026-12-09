@@ -68,7 +68,7 @@ fn session_for(engine: &Rc<EngineCtx>, auth: &SessionIdentity) -> EmbedSqlSessio
 }
 
 /// Drains every virtual worker in publication order.
-fn drain_events(instance: &AnyDbInstance) -> Vec<(usize, WatchEvent)> {
+fn drain_watch_li(instance: &AnyDbInstance) -> Vec<(usize, WatchEvent)> {
   let mut out_li = Vec::new();
   for core in 1..instance.core_cnt() {
     out_li.extend(
@@ -89,7 +89,7 @@ async fn drain_after_commit(
   let mut idle = 0_u32;
   for _ in 0..64 {
     instance.infra_tick().await?;
-    let batch = drain_events(instance);
+    let batch = drain_watch_li(instance);
     if batch.is_empty() {
       idle += 1;
       if idle >= 3 {
@@ -338,7 +338,7 @@ fn peer_node_advisory_release_wakes_a_separate_process() -> TestResult {
     let drive = async {
       for _ in 0..500 {
         instance.infra_tick().await?;
-        let batch = drain_events(&instance);
+        let batch = drain_watch_li(&instance);
         let applied = !batch.is_empty();
         for (_, event) in batch {
           let _ = node_b.apply_invalidation(event);
@@ -378,6 +378,9 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
       .await?;
     let node_b = Rc::new(node_a.clone_mock(&cfg)?);
     let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
+    // Consume the bootstrap stream first, so only the ALTER below can invalidate
+    // the peer snapshot primed by the next login.
+    let _ = drain_after_commit(&mut instance).await?;
 
     // A successful login primes B's tenant snapshot.
     let _ = lookup(&auth, "conn_u", "conn_db", "conn_t").await?;
