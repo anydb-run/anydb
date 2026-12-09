@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::{EvalEnv, SlotValue, dialect_policy, eval_expr_env};
+use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_plpgsql::{Error as PlError, Result as PlResult};
@@ -136,8 +136,10 @@ impl EmbedRowEval {
         let mut out = Vec::with_capacity(expr_li.len());
         for &expr in expr_li {
           out.push(
-            eval_expr_env(plan, expr, &[], slot, env)
-              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+            eval_expr_env(plan, expr, &[], slot, env).map_err(|err| match err {
+              ExecError::SequenceRefill => PlError::SequenceRefill,
+              other => PlError::raise("XX000", other.to_string()),
+            })?,
           );
         }
         Ok(out)
@@ -156,8 +158,10 @@ impl EmbedRowEval {
         let mut out = Vec::with_capacity(slice.len());
         for item in slice {
           out.push(
-            eval_expr_env(plan, item.expr, &input_row, slot, env)
-              .map_err(|err| PlError::raise("XX000", err.to_string()))?,
+            eval_expr_env(plan, item.expr, &input_row, slot, env).map_err(|err| match err {
+              ExecError::SequenceRefill => PlError::SequenceRefill,
+              other => PlError::raise("XX000", other.to_string()),
+            })?,
           );
         }
         Ok(out)

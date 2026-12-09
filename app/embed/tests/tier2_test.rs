@@ -583,3 +583,83 @@ fn partition_invalidation_drops_affected_scheme() -> TestResult {
   assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
   Ok(())
 }
+
+#[test]
+fn pg_listening_channels_and_sequence_refill_inside_exception_block() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let instance = AnyDbInstance::new(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(session.execute("LISTEN chan_alpha").await)?;
+    sql(session.execute("LISTEN chan_beta").await)?;
+    sql(
+      session
+        .execute(
+          r#"
+          CREATE FUNCTION list_channels_pl() RETURNS text LANGUAGE plpgsql AS $$
+          DECLARE
+            out_v text;
+          BEGIN
+            SELECT string_agg(c, ',') INTO out_v
+            FROM (SELECT unnest(pg_listening_channels()) AS c ORDER BY 1) s;
+            RETURN out_v;
+          END
+          $$;
+          "#,
+        )
+        .await,
+    )?;
+    let channels_out = sql(session.execute("SELECT list_channels_pl()").await)?;
+    assert_eq!(
+      channels_out
+        .row_li
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.as_deref()),
+      Some(b"chan_alpha,chan_beta".as_slice())
+    );
+
+    sql(session.execute("UNLISTEN chan_alpha").await)?;
+    let remaining_out = sql(session.execute("SELECT list_channels_pl()").await)?;
+    assert_eq!(
+      remaining_out
+        .row_li
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.as_deref()),
+      Some(b"chan_beta".as_slice())
+    );
+
+    sql(session.execute("CREATE SEQUENCE pl_exc_seq").await)?;
+    let seq_out = sql(
+      session
+        .execute(
+          r#"
+          CREATE FUNCTION next_seq_safe() RETURNS int8 LANGUAGE plpgsql AS $$
+          DECLARE
+            v int8;
+          BEGIN
+            v := (SELECT nextval('pl_exc_seq'));
+            RETURN v;
+          EXCEPTION WHEN OTHERS THEN
+            RETURN -1;
+          END
+          $$;
+          SELECT next_seq_safe();
+          "#,
+        )
+        .await,
+    )?;
+    assert_eq!(
+      seq_out
+        .row_li
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.as_deref()),
+      Some(b"1".as_slice())
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

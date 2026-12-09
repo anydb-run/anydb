@@ -157,6 +157,7 @@ pub(crate) async fn prepare_exec_host(
 ) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache>>>)> {
   let spi_cache = plan_uses_ext(plan).then(|| {
     Rc::new(RefCell::new(SpiCache::new(
+      Rc::clone(&ctx.engine_rc),
       ctx.auth.clone(),
       ctx
         .catalog

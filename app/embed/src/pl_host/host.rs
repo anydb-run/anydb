@@ -596,6 +596,17 @@ impl EmbedRoutineHost {
   pub(crate) fn sp_depth(&self) -> usize {
     self.savepoint_li.len()
   }
+
+  /// Reserves distributed sequence batches required by a PL/pgSQL host operation.
+  async fn refill_sequence_pending(&self) -> PlResult<()> {
+    self
+      .engine
+      .refill_sequence_pending(self.budget)
+      .await
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    self.engine.sequence.borrow_mut().reset_eval_cursor();
+    Ok(())
+  }
 }
 
 impl RoutineHostSpi for EmbedRoutineHost {
@@ -607,31 +618,46 @@ impl RoutineHostSpi for EmbedRoutineHost {
   }
 
   async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
-    self
-      .execute_plan(*plan, &[])
-      .await
-      .map(|outcome| u64::try_from(outcome.row_count()).unwrap_or(u64::MAX))
-      .map_err(vm_error)
+    loop {
+      match self.execute_plan(*plan, &[]).await {
+        Ok(outcome) => return Ok(u64::try_from(outcome.row_count()).unwrap_or(u64::MAX)),
+        Err(PlError::SequenceRefill) => self.refill_sequence_pending().await.map_err(vm_error)?,
+        Err(err) => return Err(vm_error(err)),
+      }
+    }
   }
 
   async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
     let Some(bound) = self.plan_li.get(plan).cloned() else {
       return Err(vm_error(PlError::raise("XX000", "unknown prepared plan")));
     };
-    let outcome = self.execute_bound(bound, &[]).await.map_err(vm_error)?;
-    Ok(EmbedCursor::rows(outcome))
+    loop {
+      match self.execute_bound(bound.clone(), &[]).await {
+        Ok(outcome) => return Ok(EmbedCursor::rows(outcome)),
+        Err(PlError::SequenceRefill) => self.refill_sequence_pending().await.map_err(vm_error)?,
+        Err(err) => return Err(vm_error(err)),
+      }
+    }
   }
 
   async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
-    self
-      .execute_sql(sql, arg_li)
-      .await
-      .map(|outcome| u64::try_from(outcome.row_count()).unwrap_or(u64::MAX))
-      .map_err(vm_error)
+    loop {
+      match self.execute_sql(sql, arg_li).await {
+        Ok(outcome) => return Ok(u64::try_from(outcome.row_count()).unwrap_or(u64::MAX)),
+        Err(PlError::SequenceRefill) => self.refill_sequence_pending().await.map_err(vm_error)?,
+        Err(err) => return Err(vm_error(err)),
+      }
+    }
   }
 
   async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
-    self.open_query_cursor(sql, arg_li).await.map_err(vm_error)
+    loop {
+      match self.open_query_cursor(sql, arg_li).await {
+        Ok(cursor) => return Ok(cursor),
+        Err(PlError::SequenceRefill) => self.refill_sequence_pending().await.map_err(vm_error)?,
+        Err(err) => return Err(vm_error(err)),
+      }
+    }
   }
 
   async fn close_cursor(&mut self, _cursor: Self::Cursor) -> VmResult<()> {
@@ -639,7 +665,13 @@ impl RoutineHostSpi for EmbedRoutineHost {
   }
 
   async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
-    self.eval_op(op, arg_li).await.map_err(vm_error)
+    loop {
+      match self.eval_op(op, arg_li).await {
+        Ok(val) => return Ok(val),
+        Err(PlError::SequenceRefill) => self.refill_sequence_pending().await.map_err(vm_error)?,
+        Err(err) => return Err(vm_error(err)),
+      }
+    }
   }
 
   async fn push_savepoint(&mut self) -> VmResult<()> {

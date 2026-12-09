@@ -22,9 +22,10 @@ use anydb_sysview::PgSysViewProvider;
 use ihash::HashMap;
 
 use crate::{
-  engine::EmbedCatalog,
+  engine::{EmbedCatalog, EngineCtx},
+  pl_host::static_sqlstate,
   sql::{
-    exec_bridge::{handle_col, internal, store_diag},
+    exec_bridge::{check_plan_table_priv, handle_col, internal, store_diag},
     util::effective_search_path,
   },
 };
@@ -40,6 +41,7 @@ struct CachedTable {
 
 /// Session-scoped cache backing synchronous `SPI_execute`.
 pub(crate) struct SpiCache {
+  engine: Rc<EngineCtx>,
   auth: SessionIdentity,
   catalog: Rc<EmbedCatalog>,
   guc: HashMap<String, String>,
@@ -51,12 +53,14 @@ pub(crate) struct SpiCache {
 impl SpiCache {
   /// Builds one cache bound to the session identity and catalog.
   pub(crate) fn new(
+    engine: Rc<EngineCtx>,
     auth: SessionIdentity,
     catalog: Rc<EmbedCatalog>,
     guc: HashMap<String, String>,
     now_micro: i64,
   ) -> Self {
     Self {
+      engine,
       auth,
       catalog,
       guc,
@@ -142,6 +146,8 @@ impl SpiCache {
       sql,
     )
     .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
+    check_plan_table_priv(&self.engine, &self.auth, Some(&self.catalog), &plan)
+      .map_err(|diag| plugin_err(static_sqlstate(diag.sqlstate), diag.message))?;
     let plan_ref = PlanIr::as_ref(&plan);
     let mut missing = Vec::new();
     for node in plan_ref.node_li {
