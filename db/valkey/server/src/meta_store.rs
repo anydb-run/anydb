@@ -27,7 +27,7 @@ impl ValkeyServer {
   /// # Errors
   ///
   /// Returns storage, decoding, abort, or Lua compilation failures without mutating local state.
-  pub(crate) async fn sync_functions_if_stale(
+  pub(crate) async fn sync_func_if_stale(
     &self,
     tenant_id: TenantId,
     abort: &AbortToken,
@@ -49,7 +49,7 @@ impl ValkeyServer {
       return Ok(false);
     }
     let Some((remote_epoch, entry_li)) = backend
-      .sync_tenant_entries(FNE_PREFIX, FNL_PREFIX, tenant_id, local_epoch)
+      .sync_tenant_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id, local_epoch)
       .await?
     else {
       self.lua.borrow_mut().entry(tenant_id).or_default().last_sync_ms = now;
@@ -100,7 +100,7 @@ impl ValkeyServer {
       return Err(LuaError::Runtime("storage backend unavailable"));
     };
     for _ in 0..META_CAS_MAX_RETRY {
-      if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, true).await {
+      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
       let local_epoch = self
@@ -148,7 +148,7 @@ impl ValkeyServer {
       return Err(LuaError::Runtime("storage backend unavailable"));
     };
     for _ in 0..META_CAS_MAX_RETRY {
-      if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, true).await {
+      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
       let local_epoch = self
@@ -194,7 +194,7 @@ impl ValkeyServer {
       state.registry = Rc::new(candidate);
       state.func_epoch = next_epoch;
       state.last_sync_ms = now_ms();
-    } else if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, true).await {
+    } else if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
       return Err(server_err_to_lua(err));
     }
     Ok(())
@@ -207,7 +207,7 @@ impl ValkeyServer {
       return Ok(());
     };
     let next_epoch = backend
-      .cas_clear_entries(FNE_PREFIX, FNL_PREFIX, tenant_id)
+      .cas_clear_entry_li(FNE_PREFIX, FNL_PREFIX, tenant_id)
       .await?;
     let now = now_ms();
     let mut map = self.lua.borrow_mut();
@@ -238,7 +238,7 @@ impl ValkeyServer {
       return Ok(false);
     }
     let Some((remote_epoch, raw_li)) = backend
-      .sync_tenant_entries(ACE_PREFIX, ACU_PREFIX, tenant_id, local_epoch)
+      .sync_tenant_entry_li(ACE_PREFIX, ACU_PREFIX, tenant_id, local_epoch)
       .await?
     else {
       self
@@ -405,9 +405,6 @@ impl ValkeyServer {
         .await;
       *session_stamp = Some((tenant_id, now_ms()));
     }
-    if self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms()) {
-      return Err(Error::Auth);
-    }
     let res = self
       .auth()
       .resolve_with_host(req, peer_host, timeout, abort)
@@ -416,6 +413,7 @@ impl ValkeyServer {
       return res;
     }
     if session_fresh
+      && !self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms())
       && self
         .sync_acl_if_stale(tenant_id, tenant_name.as_str(), true)
         .await
@@ -448,15 +446,17 @@ impl ValkeyServer {
     if self.backend.is_none() {
       return None;
     }
+    let role_name = req.resolve().role_name;
+    if self.acl_epoch.is_neg_cached(tenant_id, role_name, now_ms()) {
+      return None;
+    }
     let changed = self
       .sync_acl_if_stale(tenant_id, tenant_name, true)
       .await
       .unwrap_or(false);
     *session_stamp = Some((tenant_id, now_ms()));
     if !changed {
-      self
-        .acl_epoch
-        .record_neg_user(tenant_id, req.resolve().role_name, now_ms());
+      self.acl_epoch.record_neg_user(tenant_id, role_name, now_ms());
       return None;
     }
     self

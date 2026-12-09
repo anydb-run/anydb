@@ -292,7 +292,7 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
 
 impl ValkeyBackend {
   /// Scans all `(name_suffix, value)` pairs for `tenant_id` if `remote_epoch != local_epoch`.
-  pub(crate) async fn sync_tenant_entries(
+  pub(crate) async fn sync_tenant_entry_li(
     &self,
     epoch_prefix: &[u8; META_PREFIX_LEN],
     entry_prefix: &[u8; META_PREFIX_LEN],
@@ -329,7 +329,7 @@ impl ValkeyBackend {
     )
   }
 
-  pub(crate) async fn cas_clear_entries(
+  pub(crate) async fn cas_clear_entry_li(
     &self,
     epoch_prefix: &[u8; META_PREFIX_LEN],
     entry_prefix: &[u8; META_PREFIX_LEN],

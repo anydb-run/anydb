@@ -225,7 +225,7 @@ impl ValkeyServer {
       };
     }
     if sub.eq_ignore_ascii_case(b"LIST") {
-      if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, false).await {
+      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, false).await {
         return ScriptReply::Error(format!("ERR {err}").into_bytes());
       }
       let registry = self.registry_rc(tenant_id);
@@ -255,7 +255,7 @@ impl ValkeyServer {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
-    if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, false).await {
+    if let Err(err) = self.sync_func_if_stale(tenant_id, abort, false).await {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
     let registry = self.registry_rc(tenant_id);
