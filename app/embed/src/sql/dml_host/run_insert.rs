@@ -3,7 +3,7 @@
 use crate::sql::dml_host::host::{HostCfg, HostKind};
 
 /// Whether a default expression calls `nextval(...)`.
-fn is_nextval_expr(expr: &str) -> bool {
+pub(super) fn is_nextval_expr(expr: &str) -> bool {
   let lower = expr.to_ascii_lowercase();
   lower.match_indices("nextval").any(|(start, _)| {
     lower[start.saturating_add("nextval".len())..]

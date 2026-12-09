@@ -12,7 +12,7 @@ use super::{
 use crate::{
   engine::EmbedCatalog,
   pl_host::{EmbedRoutineHost, HostReq, SpiCache},
-  sql::dml_host::run_dml_cte,
+  sql::dml_host::{HnswBuffer, run_dml_cte},
 };
 
 /// System-view host provider used by embedded execution.
@@ -54,6 +54,8 @@ pub(crate) struct BridgeCtx<'a> {
   pub stmt_now_micro: i64,
   /// GIN mutations staged by the current transaction.
   pub gin_pending: Rc<RefCell<GinPending>>,
+  /// HNSW graph mutations staged until the transaction commits.
+  pub hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Per-session sequence state for `nextval`, `setval`, and `currval`.
   pub sequence: Rc<RefCell<SequenceState>>,
   /// Whether the GIN index is consistent with this statement's snapshot.

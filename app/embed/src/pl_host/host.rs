@@ -33,7 +33,7 @@ use crate::{
   engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   sql::{
     ddl::{PluginDdl, try_exec_ddl},
-    dml_host::run_dml,
+    dml_host::{HnswBuffer, run_dml},
     exec_bridge::{
       BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
       store_diag,
@@ -51,6 +51,9 @@ pub(crate) struct HostReq {
   pub(crate) catalog: Rc<EmbedCatalog>,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
+  pub(crate) hnsw_pending: Rc<RefCell<HnswBuffer>>,
+  /// Whether the caller runs inside a client `BEGIN` block.
+  pub(crate) explicit_txn: bool,
   pub(crate) sequence: Rc<RefCell<SequenceState>>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
@@ -78,6 +81,8 @@ impl HostReq {
       catalog: ctx.catalog.clone()?,
       txn: Rc::clone(&ctx.txn),
       gin_pending: Rc::clone(&ctx.gin_pending),
+      hnsw_pending: Rc::clone(&ctx.hnsw_pending),
+      explicit_txn: ctx.explicit_txn,
       sequence: Rc::clone(&ctx.sequence),
       guc: ctx.guc.clone(),
       guc_update_li: Rc::clone(&ctx.guc_update_li),
@@ -120,6 +125,9 @@ pub(crate) struct EmbedRoutineHost {
   pub(crate) role_ctx: RoleContext,
   pub(crate) txn: Rc<Mutex<SqlTxn>>,
   pub(crate) gin_pending: Rc<RefCell<GinPending>>,
+  pub(crate) hnsw_pending: Rc<RefCell<HnswBuffer>>,
+  /// Whether the caller runs inside a client `BEGIN` block.
+  pub(crate) explicit_txn: bool,
   pub(crate) sequence: Rc<RefCell<SequenceState>>,
   pub(crate) guc: HashMap<String, String>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
@@ -182,6 +190,8 @@ impl EmbedRoutineHost {
       role_ctx,
       txn: req.txn,
       gin_pending: req.gin_pending,
+      hnsw_pending: req.hnsw_pending,
+      explicit_txn: req.explicit_txn,
       sequence: req.sequence,
       guc: req.guc,
       guc_update_li: req.guc_update_li,
@@ -221,12 +231,13 @@ impl EmbedRoutineHost {
       bypass_rls: self.bypass_rls,
       txn: Rc::clone(&self.txn),
       overlay_empty: self.overlay_empty,
-      // A routine inherits the caller's transaction; the caller's own bridge
-      // already rejected an HNSW write inside an explicit block.
-      explicit_txn: false,
+      // A routine inherits the caller's transaction state, so an HNSW write
+      // nested through a function or trigger is rejected in an explicit block.
+      explicit_txn: self.explicit_txn,
       txn_start_ts: self.txn_start_ts,
       stmt_now_micro: self.stmt_now_micro,
       gin_pending: Rc::clone(&self.gin_pending),
+      hnsw_pending: Rc::clone(&self.hnsw_pending),
       sequence: Rc::clone(&self.sequence),
       gin_pushdown_ok: false,
       catalog: Some(Rc::clone(&self.catalog)),

@@ -91,7 +91,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use self::{
   ddl::try_exec_ddl,
-  dml_host::{CopyInPayload, CopyOutPayload, run_dml},
+  dml_host::{CopyInPayload, CopyOutPayload, HnswBuffer, run_dml},
   exec_bridge::{
     AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
     StreamInit, check_plan_table_priv, execute_analyze, execute_explain,
@@ -126,8 +126,6 @@ const PLAN_CACHE_CAP: usize = 256;
 const PREPARED_CAP: usize = 1_024;
 /// Hard cap on open portals per session.
 const PORTAL_CAP: usize = 1_024;
-/// Hard cap on the buffered `COPY FROM STDIN` payload before decoding.
-const COPY_IN_BUF_CAP: usize = 256 * 1_024 * 1_024;
 /// Minimum interval between per-session billing window refreshes.
 ///
 /// Every statement still hands its delta to the Infra ring, but the wall-clock
@@ -402,19 +400,12 @@ const SQLSTATE_DUPLICATE_CURSOR: &str = "42P03";
 /// SQLSTATE reported when `FETCH` or `CLOSE` names an unknown cursor.
 const SQLSTATE_INVALID_CURSOR_NAME: &str = "34000";
 
-/// One decoded `COPY FROM STDIN` field: `None` is SQL NULL.
-type CopyCell = Option<Vec<u8>>;
-/// One decoded `COPY FROM STDIN` row.
-type CopyRow = Vec<CopyCell>;
-/// Every decoded row of one `COPY FROM STDIN` stream.
-type CopyRowLi = Vec<CopyRow>;
-
 /// Buffered `COPY FROM STDIN` input and its target statement.
 struct CopyInState {
   /// Statement, wire format and column count of the open copy.
   payload: CopyInPayload,
-  /// Raw `CopyData` payloads received so far.
-  buf: Vec<u8>,
+  /// Incremental decoder of the incoming `CopyData` payloads.
+  decoder: copy_stream::CopyInDecoder,
 }
 
 /// One materialized SQL cursor opened by `DECLARE`.
@@ -570,10 +561,8 @@ pub struct EmbedSqlSession {
   out_tag: String,
   out_copy: Option<CopyOutPayload>,
   out_copy_in: Option<CopyInPayload>,
-  /// Chunks of the active `COPY TO STDOUT` stream pulled by the server.
-  active_copy_out: Vec<Vec<u8>>,
-  /// Read offset into `active_copy_out`.
-  copy_out_off: usize,
+  /// Active `COPY TO STDOUT` cursor pulled by the server.
+  copy_out_stream: Option<copy_stream::CopyOutStream>,
   copy_in_state: Option<CopyInState>,
   out_suspended: bool,
   /// Outputs of the statements completed by the current simple query.
@@ -603,6 +592,8 @@ pub struct EmbedSqlSession {
   notify_buf: NotifyBuffer,
   /// GIN mutations staged until the current transaction commits.
   gin_pending: Rc<RefCell<GinPending>>,
+  /// HNSW graph mutations staged until the current transaction commits.
+  hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Per-session sequence state isolating `eval_depth`, replay buffers, and `currval`.
   pub(super) sequence: Rc<RefCell<SequenceState>>,
   /// Session state saved by `SET LOCAL`, restored when the transaction ends.
@@ -695,6 +686,7 @@ struct DispatchReq<'a> {
 
 // Submodules split from this facade by responsibility.
 mod copy;
+mod copy_stream;
 mod cursor_exec;
 mod diag;
 mod dispatch;

@@ -73,16 +73,6 @@ impl EmbedSqlSession {
         self.multi_out.push(out);
       }
       self.flush_usage();
-      // Move COPY TO chunks into the streaming cursor before rendering the
-      // borrowed output headers.
-      self.active_copy_out.clear();
-      self.copy_out_off = 0;
-      for entry in &mut self.multi_out {
-        if let Some(copy) = entry.copy_out.as_mut() {
-          self.active_copy_out = take(&mut copy.chunk_li);
-          break;
-        }
-      }
       Ok(
         self
           .multi_out

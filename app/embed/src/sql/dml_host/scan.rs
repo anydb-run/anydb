@@ -1,5 +1,7 @@
 //! DML target row discovery and partition remapping.
 
+use anydb_exec::{PhysExec, ScanExec, TableScanExec};
+
 use super::*;
 
 /// One decoded DML candidate row together with its physical store handle.
@@ -20,6 +22,113 @@ pub(super) struct TargetFetchReq<'a> {
   pub(super) now_micro: i64,
 }
 
+/// Builds the target side of one `UPDATE` or `DELETE`.
+///
+/// A point, range or secondary-index lookup stays materialized because each
+/// probe already bounds the rows. The remaining full scan is driven by a
+/// streaming [`TableScanExec`], so the caller never materializes the whole
+/// relation and no `SCAN_LIMIT` silently truncates it.
+///
+/// The returned count reserves synthetic handles for a primary-key-less
+/// target, whose scan rows carry no storage handle of their own.
+pub(super) async fn target_input_exec(
+  ctx: &DmlExecCtx<'_>,
+  table: &TableMeta,
+  handle: ColId,
+  filter_opt: Option<ExprId>,
+) -> PgResult<(Box<PhysExec>, usize)> {
+  let store_li = super::partition::collect_target_store_li(ctx.bridge, table, handle)?;
+  let pk_col_li = pk_col_li(table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let full = TableStore::new(table.clone(), handle)
+    .map_err(store_error_diag)?
+    .full_projection();
+  let mut out_ty = input_type_li(table, &full);
+  if pk_col_li.is_empty() {
+    out_ty.push(SqlType::Int8);
+  }
+  if pk_col_li.is_empty() {
+    let mut txn = ctx.bridge.txn.lock().await;
+    let row_li = load_dml_target_row_li(
+      &mut txn,
+      TargetFetchReq {
+        table,
+        plan_ref: ctx.plan_ref,
+        slot: ctx.slot,
+        filter_opt,
+        allow_point_get: true,
+        store_li,
+        now_micro: ctx.bridge.stmt_now_micro,
+      },
+    )
+    .await?;
+    let cnt = row_li.len();
+    return Ok((values_exec(out_ty, target_input_row_li(&row_li, true)), cnt));
+  }
+  let pushdown = {
+    let mut txn = ctx.bridge.txn.lock().await;
+    load_dml_target_row_li_pushdown(
+      &mut txn,
+      PushdownReq {
+        table,
+        plan_ref: ctx.plan_ref,
+        slot: ctx.slot,
+        filter_opt,
+        allow_point_get: true,
+        store_li: &store_li,
+        now_micro: ctx.bridge.stmt_now_micro,
+      },
+    )
+    .await?
+  };
+  if let Some(row_li) = pushdown {
+    return Ok((values_exec(out_ty, target_input_row_li(&row_li, false)), 0));
+  }
+  let initial = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
+  let mut scan = TableScanExec::new(initial, Rc::clone(&ctx.bridge.txn), full, out_ty)
+    .with_parent_meta(table.clone());
+  let store_li: Vec<TableStore> = store_li.into_iter().map(|(_, _, store)| store).collect();
+  if !store_li.is_empty() {
+    scan = scan.with_store_li(store_li);
+  }
+  Ok((Box::new(PhysExec::Scan(Box::new(ScanExec::Table(scan)))), 0))
+}
+
+/// Exclusive scan bound that resumes after the row stored at `raw_key`.
+pub(super) fn next_handle_start(store: &TableStore, raw_key: &[u8]) -> Option<Vec<u8>> {
+  let prefix = store.row_prefix();
+  let handle = raw_key.strip_prefix(prefix.as_slice())?;
+  strinc(handle)
+}
+
+/// Converts one storage handle into the raw handle datum carried by a scan.
+pub(super) fn handle_datum(handle: &Handle) -> OwnedDatum {
+  match handle {
+    Handle::Int(value) => OwnedDatum::Int8(*value),
+    Handle::Common(raw) => OwnedDatum::Bytea(raw.clone().into()),
+  }
+}
+
+/// Materializes scan rows into the target side of the DML input.
+pub(super) fn target_input_row_li(
+  target_li: &[DmlTargetRow],
+  has_handle_slot: bool,
+) -> Vec<DataRow> {
+  let mut out = Vec::with_capacity(target_li.len());
+  for target in target_li {
+    let mut row: DataRow = target
+      .val_li
+      .iter()
+      .map(|(_, value)| value.clone())
+      .collect();
+    if has_handle_slot {
+      row.push(handle_datum(&target.handle));
+    }
+    out.push(row);
+  }
+  out
+}
+
+/// Materializes every target row of one statement.
 pub(super) async fn load_dml_target_row_li(
   txn: &mut SqlTxn,
   req: TargetFetchReq<'_>,
@@ -33,32 +142,98 @@ pub(super) async fn load_dml_target_row_li(
     store_li,
     now_micro,
   } = req;
-  if allow_point_get
-    && store_li.len() == 1
-    && let Some(filter) = filter_opt
-    && let Some(handle_li) =
-      extract_pk_point_handle_li(plan_ref, &[filter], table, None, slot, Some(now_micro))
+  if let Some(out) = load_dml_target_row_li_pushdown(
+    txn,
+    PushdownReq {
+      table,
+      plan_ref,
+      slot,
+      filter_opt,
+      allow_point_get,
+      store_li: &store_li,
+      now_micro,
+    },
+  )
+  .await?
   {
-    let (_, src_meta, src_store) = store_li
-      .into_iter()
-      .next()
-      .ok_or_else(|| internal("store missing"))?;
+    return Ok(out);
+  }
+  // The full scan pages by handle so a large leaf never truncates silently.
+  const PAGE: u32 = 1_024;
+  let mut scanned = Vec::new();
+  for (_, src_meta, src_store) in store_li {
+    let proj = src_store.full_projection();
+    let mut start: Option<Vec<u8>> = None;
+    loop {
+      let pair_li = src_store
+        .scan(txn, start.as_deref(), None, PAGE, &proj)
+        .await
+        .map_err(store_error_diag)?;
+      let page_len = pair_li.len();
+      let next_start = pair_li
+        .last()
+        .and_then(|(raw_key, _)| next_handle_start(&src_store, raw_key));
+      scanned.extend(build_target_row_li_from_scan(
+        table, &src_meta, &src_store, pair_li,
+      )?);
+      if page_len < PAGE as usize {
+        break;
+      }
+      start = next_start;
+      if start.is_none() {
+        break;
+      }
+    }
+  }
+  Ok(scanned)
+}
+
+/// Inputs of the bounded lookup paths of one DML target scan.
+struct PushdownReq<'a> {
+  table: &'a TableMeta,
+  plan_ref: &'a PlanRef<'a>,
+  slot: &'a SlotValue,
+  filter_opt: Option<ExprId>,
+  allow_point_get: bool,
+  store_li: &'a [(String, TableMeta, TableStore)],
+  now_micro: i64,
+}
+
+/// Runs the bounded lookup paths of one DML target scan.
+///
+/// Returns `None` when none of them applies, leaving the caller to choose a
+/// full scan.
+async fn load_dml_target_row_li_pushdown(
+  txn: &mut SqlTxn,
+  req: PushdownReq<'_>,
+) -> PgResult<Option<Vec<DmlTargetRow>>> {
+  let PushdownReq {
+    table,
+    plan_ref,
+    slot,
+    filter_opt,
+    allow_point_get,
+    store_li,
+    now_micro,
+  } = req;
+  if !allow_point_get || store_li.len() != 1 {
+    return Ok(None);
+  }
+  let (_, src_meta, src_store) = &store_li[0];
+  let Some(filter) = filter_opt else {
+    return Ok(None);
+  };
+  if let Some(handle_li) =
+    extract_pk_point_handle_li(plan_ref, &[filter], table, None, slot, Some(now_micro))
+  {
     let proj = src_store.full_projection();
     let fetched_li = src_store
       .batch_get(txn, &handle_li, &proj)
       .await
       .map_err(store_error_diag)?;
-    return build_target_row_li_from_batch(table, &src_meta, handle_li, fetched_li);
+    return build_target_row_li_from_batch(table, src_meta, handle_li, fetched_li).map(Some);
   }
-  if allow_point_get
-    && store_li.len() == 1
-    && let Some(filter) = filter_opt
-    && let Some(range_li) = extract_dml_pk_range_li(plan_ref, filter, table, slot, Some(now_micro))
-  {
-    let (_, src_meta, src_store) = store_li
-      .into_iter()
-      .next()
-      .ok_or_else(|| internal("store missing"))?;
+  if let Some(range_li) = extract_dml_pk_range_li(plan_ref, filter, table, slot, Some(now_micro)) {
     let proj = src_store.full_projection();
     let mut pair_li = Vec::new();
     for (start, stop) in range_li {
@@ -68,75 +243,51 @@ pub(super) async fn load_dml_target_row_li(
         .map_err(store_error_diag)?;
       pair_li.extend(batch);
     }
-    return build_target_row_li_from_scan(table, &src_meta, &src_store, pair_li);
+    return build_target_row_li_from_scan(table, src_meta, src_store, pair_li).map(Some);
   }
-  if allow_point_get
-    && store_li.len() == 1
-    && let Some(filter) = filter_opt
-    && let Some(idx_pick) = select_dml_secondary_index(
-      plan_ref,
-      filter,
-      table,
-      &store_li[0].1,
-      slot,
-      Some(now_micro),
-    )
-  {
-    let (_, src_meta, src_store) = store_li
-      .into_iter()
-      .next()
-      .ok_or_else(|| internal("store missing"))?;
-    if txn.isolation().is_serializable() {
-      txn
-        .track_epoch(src_meta.phys_table_id, src_meta.scope_id)
-        .await
-        .map_err(store_error_diag)?;
-    }
-    let spec = IndexSpec::from_meta(
-      src_meta.tenant_id,
-      src_meta.phys_table_id,
-      src_meta.scope_id,
-      &idx_pick.index,
-      None,
-      None,
-    )
-    .map_err(error_diag)?;
-    let idx_pair_li = txn
-      .scan(&idx_pick.start, &idx_pick.stop, SCAN_LIMIT)
+  let Some(idx_pick) =
+    select_dml_secondary_index(plan_ref, filter, table, src_meta, slot, Some(now_micro))
+  else {
+    return Ok(None);
+  };
+  if txn.isolation().is_serializable() {
+    txn
+      .track_epoch(src_meta.phys_table_id, src_meta.scope_id)
       .await
       .map_err(store_error_diag)?;
-    let mut handle_li = Vec::with_capacity(idx_pair_li.len());
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());
-    for (key, value) in idx_pair_li {
-      let decoded = spec
-        .decode(&IndexEntry { key, value })
-        .map_err(error_diag)?;
-      if seen.insert(decoded.handle.encode_handle()) {
-        handle_li.push(decoded.handle);
-      }
-    }
-    if handle_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let proj = src_store.full_projection();
-    let fetched_li = src_store
-      .batch_get(txn, &handle_li, &proj)
-      .await
-      .map_err(store_error_diag)?;
-    return build_target_row_li_from_batch(table, &src_meta, handle_li, fetched_li);
   }
-  let mut scanned = Vec::new();
-  for (_, src_meta, src_store) in store_li {
-    let proj = src_store.full_projection();
-    let pair_li = src_store
-      .scan(txn, None, None, SCAN_LIMIT, &proj)
-      .await
-      .map_err(store_error_diag)?;
-    scanned.extend(build_target_row_li_from_scan(
-      table, &src_meta, &src_store, pair_li,
-    )?);
+  let spec = IndexSpec::from_meta(
+    src_meta.tenant_id,
+    src_meta.phys_table_id,
+    src_meta.scope_id,
+    &idx_pick.index,
+    None,
+    None,
+  )
+  .map_err(error_diag)?;
+  let idx_pair_li = txn
+    .scan(&idx_pick.start, &idx_pick.stop, SCAN_LIMIT)
+    .await
+    .map_err(store_error_diag)?;
+  let mut handle_li = Vec::with_capacity(idx_pair_li.len());
+  let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());
+  for (key, value) in idx_pair_li {
+    let decoded = spec
+      .decode(&IndexEntry { key, value })
+      .map_err(error_diag)?;
+    if seen.insert(decoded.handle.encode_handle()) {
+      handle_li.push(decoded.handle);
+    }
   }
-  Ok(scanned)
+  if handle_li.is_empty() {
+    return Ok(Some(Vec::new()));
+  }
+  let proj = src_store.full_projection();
+  let fetched_li = src_store
+    .batch_get(txn, &handle_li, &proj)
+    .await
+    .map_err(store_error_diag)?;
+  build_target_row_li_from_batch(table, src_meta, handle_li, fetched_li).map(Some)
 }
 
 type BatchRowLi = Vec<Option<Vec<(ColId, OwnedDatum)>>>;

@@ -578,6 +578,8 @@ impl EmbedSqlSession {
       catalog,
       txn: txn_rc,
       gin_pending: Rc::clone(&self.gin_pending),
+      hnsw_pending: Rc::clone(&self.hnsw_pending),
+      explicit_txn: self.txn_state == TransactionStatus::InTransaction,
       sequence: Rc::clone(&self.sequence),
       guc: self.guc.clone(),
       guc_update_li: Rc::new(RefCell::new(Vec::new())),

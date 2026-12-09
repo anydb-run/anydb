@@ -116,30 +116,72 @@ async fn lookup(
   }
   let store = req.store;
   let projection = store.full_projection();
-  let handle_li = match index_probe_range(txn, table, index, pair_li, req).await? {
-    Some(handle_li) => handle_li,
-    None => {
-      // No index can narrow the probe: filter the snapshot first, so only rows
-      // whose key and predicate already match are locked.
-      let row_li = store
-        .scan(txn, None, None, SCAN_LIMIT, &projection)
-        .await
-        .map_err(store_error_diag)?;
-      let mut handle_li = Vec::with_capacity(row_li.len());
-      for (raw_key, row) in row_li {
-        let handle = store
-          .decode_row_handle(&raw_key)
-          .map_err(store_error_diag)?;
-        if req.exclude == Some(&handle) {
-          continue;
-        }
-        if row_matches(table, store.meta(), index, pair_li, &row, pl_host)? {
-          handle_li.push(handle);
-        }
-      }
-      handle_li
-    }
+  let lock_ctx = LockCtx {
+    table,
+    store,
+    index,
+    pair_li,
   };
+  if let Some(handle_li) = index_probe_range(txn, table, index, pair_li, req).await? {
+    return first_locked_match(txn, &lock_ctx, req, handle_li, pl_host).await;
+  }
+  // No index can narrow the probe: filter the snapshot page by page, so only
+  // rows whose key and predicate already match are locked and the probe never
+  // truncates a large table.
+  const PAGE: u32 = 1_024;
+  let mut start: Option<Vec<u8>> = None;
+  loop {
+    let page = store
+      .scan(txn, start.as_deref(), None, PAGE, &projection)
+      .await
+      .map_err(store_error_diag)?;
+    let page_len = page.len();
+    let mut next_start: Option<Vec<u8>> = None;
+    let mut handle_li = Vec::new();
+    for (raw_key, row) in page {
+      let handle = store
+        .decode_row_handle(&raw_key)
+        .map_err(store_error_diag)?;
+      next_start = super::scan::next_handle_start(store, &raw_key);
+      if req.exclude == Some(&handle) {
+        continue;
+      }
+      if row_matches(table, store.meta(), index, pair_li, &row, pl_host)? {
+        handle_li.push(handle);
+      }
+    }
+    if let Some(found) = first_locked_match(txn, &lock_ctx, req, handle_li, pl_host).await? {
+      return Ok(Some(found));
+    }
+    if page_len < PAGE as usize {
+      return Ok(None);
+    }
+    start = next_start;
+    if start.is_none() {
+      return Ok(None);
+    }
+  }
+}
+
+/// Shared inputs of one candidate verification pass.
+struct LockCtx<'a> {
+  table: &'a TableMeta,
+  store: &'a TableStore,
+  index: &'a IndexMeta,
+  pair_li: &'a [(ColId, OwnedDatum)],
+}
+
+/// Locks candidate handles in order and returns the first row that still
+/// matches after the lock was acquired.
+async fn first_locked_match(
+  txn: &mut SqlTxn,
+  ctx: &LockCtx<'_>,
+  req: &PartialReq<'_>,
+  handle_li: Vec<Handle>,
+  pl_host: &mut EmbedRoutineHost,
+) -> PgResult<Option<Handle>> {
+  let store = ctx.store;
+  let projection = store.full_projection();
   for handle in handle_li {
     if req.exclude == Some(&handle) {
       continue;
@@ -154,7 +196,14 @@ async fn lookup(
     else {
       continue;
     };
-    if row_matches(table, store.meta(), index, pair_li, &row_li, pl_host)? {
+    if row_matches(
+      ctx.table,
+      store.meta(),
+      ctx.index,
+      ctx.pair_li,
+      &row_li,
+      pl_host,
+    )? {
       return Ok(Some(handle));
     }
   }

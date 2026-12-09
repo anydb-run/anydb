@@ -6,7 +6,9 @@ use super::*;
 pub(crate) fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
   match err {
     TriggerError::Host(err) => err,
-    TriggerError::Engine(err) => Tier2Error::message(err.to_string()),
+    // The trigger engine already classifies its faults, so the SQLSTATE of a
+    // recursion or cancellation failure must reach the client unchanged.
+    TriggerError::Engine(err) => Tier2Error::sql(err.sqlstate(), err.to_string()),
   }
 }
 
@@ -52,7 +54,7 @@ impl TriggerHostImpl<'_> {
     };
     let cfg = CallCfg {
       top_level: false,
-      explicit_txn: false,
+      explicit_txn: self.host.explicit_txn,
       trigger: true,
     };
     if func.ret == RetKind::Trigger {
@@ -152,7 +154,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     };
     let cfg = CallCfg {
       top_level: false,
-      explicit_txn: false,
+      explicit_txn: self.host.explicit_txn,
       trigger: true,
     };
     let mounted = mount_transition_li(self.host, self.meta, transition).await?;

@@ -614,16 +614,6 @@ impl EmbedSqlSession {
         bound.row_off = end;
       }
       self.flush_usage();
-      self.active_copy_out.clear();
-      self.copy_out_off = 0;
-      if let Some(cache) = self
-        .portal
-        .get_mut(portal)
-        .and_then(|bound| bound.cache.as_mut())
-        && let Some(copy) = cache.copy_out.as_mut()
-      {
-        self.active_copy_out = take(&mut copy.chunk_li);
-      }
       let bound = self
         .portal
         .get(portal)
