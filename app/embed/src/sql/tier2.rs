@@ -5,6 +5,7 @@ use core::mem::replace;
 use anydb_base::EngineKind;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
+use crate::pl_host::{EmbedRoutineHost, HostReq};
 
 impl EmbedSqlSession {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
@@ -316,6 +317,7 @@ impl EmbedSqlSession {
           self.engine.sequence.borrow_mut().reset_eval_cursor();
         }
         Err(err) => return Err(Box::new(err.to_diag())),
+
       }
     };
     drop(eval_guard);
