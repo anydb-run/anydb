@@ -139,6 +139,15 @@ impl EmbedSqlSession {
       if command_starts(text, "ANALYZE") || command_starts(text, "ANALYSE") {
         return pinned(|| self.exec_analyze(text, budget, abort)).await;
       }
+      if (command_starts(text, "VACUUM")
+        || command_starts(text, "REINDEX")
+        || command_starts(text, "CLUSTER")
+        || command_starts(text, "COMMENT"))
+        && let Some(tag) = pinned(|| self.exec_maintenance(text, budget, abort)).await?
+      {
+        self.out_tag = String::from(tag);
+        return Ok(());
+      }
       if eq_kw(text, "BEGIN")
         || starts_with_kw(text, "BEGIN")
         || util::has_kw_prefix(text, &["START", "TRANSACTION"])

@@ -18,6 +18,7 @@ mod gin_host;
 mod index;
 mod index_build;
 mod index_exec;
+mod maintenance;
 mod parse_table;
 mod parse_util;
 mod partition_spec;

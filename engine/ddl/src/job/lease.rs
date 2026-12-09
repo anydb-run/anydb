@@ -1,5 +1,6 @@
 //! Distributed shard lease acquisition and lookup.
 
+use core::ptr::eq;
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
@@ -66,6 +67,38 @@ impl<B: KvClient> DdlQueue<B> {
   /// Whether a shard is locally leased by this core.
   pub fn is_busy(&self, shard: u16) -> bool {
     self.busy.borrow().contains(&shard)
+  }
+
+  /// Releases one shard lease after its last job reached a terminal state.
+  ///
+  /// Without this hand-back the durable row stays live for the whole lease TTL,
+  /// so every other compute node would be fenced out of the shard even though
+  /// no job is running. A concurrent takeover only succeeds after the read
+  /// timestamp, in which case the delete conflicts and the new owner wins.
+  pub async fn release(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
+    if !eq(lease.queue, self) {
+      return Err(Error::LeaseLost);
+    }
+    let key = anydb_catalog::ddl_shard_lease_key(lease.shard);
+    let ts = self.backend.tso().await?;
+    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+      return Ok(());
+    };
+    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
+      return Ok(());
+    }
+    match commit_mutation_li_at(
+      &self.backend,
+      vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
+      ts,
+      budget,
+    )
+    .await
+    {
+      Ok(_) => Ok(()),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(()),
+      Err(err) => Err(err),
+    }
   }
 
   /// Installs or renews the durable shard lease and returns its epoch.

@@ -82,63 +82,68 @@ impl<B: KvClient> DdlExecutor<B> {
       .try_lease(shard, budget)
       .await
       .ok_or(Error::LeaseLost)?;
-    let start_ts = self.backend().tso().await?;
-    let raw_id = self
-      .alloc
-      .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
-      .await?;
-    let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
-    let mut job = DdlJob::new(
-      job_id,
-      meta.tenant_id.get(),
-      meta.db_id.get(),
-      meta.schema_id.get(),
-      meta.table_id.get(),
-      DdlKind::CreateIndex,
-    );
-    job.set_checkpoint(&JobCheckpoint {
-      object_id: index.index_id.get(),
-      cursor: Vec::new(),
-      applied_n: 0,
-    })?;
-    job.state = DdlJobState::Running;
-    self.queue.submit(&job, &lease, budget).await?;
-    match self
-      .run_index_job(
-        IndexBuild {
-          meta,
-          index: &index,
-          handle_col,
-          batch,
-        },
-        &mut job,
-        &lease,
-        call,
-        gin,
-      )
-      .await
-    {
-      Ok(mut report) => {
-        job.state = DdlJobState::Done;
-        self.queue.archive(&job, &lease, budget).await?;
-        report.job_id = job.job_id;
-        report.shard = shard;
-        Ok(report)
-      }
-      Err(err) => {
-        if let Err(rollback) = self
-          .rollback_index(meta, index.index_id, budget, abort)
-          .await
-        {
-          log::warn!("index rollback failed: {rollback}");
+    let outcome = async {
+      let start_ts = self.backend().tso().await?;
+      let raw_id = self
+        .alloc
+        .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
+        .await?;
+      let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
+      let mut job = DdlJob::new(
+        job_id,
+        meta.tenant_id.get(),
+        meta.db_id.get(),
+        meta.schema_id.get(),
+        meta.table_id.get(),
+        DdlKind::CreateIndex,
+      );
+      job.set_checkpoint(&JobCheckpoint {
+        object_id: index.index_id.get(),
+        cursor: Vec::new(),
+        applied_n: 0,
+      })?;
+      job.state = DdlJobState::Running;
+      self.queue.submit(&job, &lease, budget).await?;
+      match self
+        .run_index_job(
+          IndexBuild {
+            meta,
+            index: &index,
+            handle_col,
+            batch,
+          },
+          &mut job,
+          &lease,
+          call,
+          gin,
+        )
+        .await
+      {
+        Ok(mut report) => {
+          job.state = DdlJobState::Done;
+          self.queue.archive(&job, &lease, budget).await?;
+          report.job_id = job.job_id;
+          report.shard = shard;
+          Ok(report)
         }
-        job.state = DdlJobState::Failed;
-        if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
-          log::warn!("failed DDL job could not be archived: {archive}");
+        Err(err) => {
+          if let Err(rollback) = self
+            .rollback_index(meta, index.index_id, budget, abort)
+            .await
+          {
+            log::warn!("index rollback failed: {rollback}");
+          }
+          job.state = DdlJobState::Failed;
+          if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
+            log::warn!("failed DDL job could not be archived: {archive}");
+          }
+          Err(err)
         }
-        Err(err)
       }
     }
+    .await;
+    let _ = self.queue.release(&lease, budget).await;
+    outcome
   }
 
   /// Resumes one claimed `CREATE INDEX` job from its durable cursor.
@@ -191,51 +196,56 @@ impl<B: KvClient> DdlExecutor<B> {
       .try_lease(shard, budget)
       .await
       .ok_or(Error::LeaseLost)?;
-    let start_ts = self.backend().tso().await?;
-    let (current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
-    let index = current
-      .index(IndexId::new(checkpoint.object_id))
-      .cloned()
-      .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?;
-    if job.state != DdlJobState::Running {
-      job.state = DdlJobState::Running;
-    }
-    match self
-      .run_index_job(
-        IndexBuild {
-          meta: &current,
-          index: &index,
-          handle_col,
-          batch,
-        },
-        job,
-        &lease,
-        call,
-        gin,
-      )
-      .await
-    {
-      Ok(mut report) => {
-        job.state = DdlJobState::Done;
-        self.queue.archive(job, &lease, budget).await?;
-        report.job_id = job.job_id;
-        report.shard = shard;
-        Ok(report)
+    let outcome = async {
+      let start_ts = self.backend().tso().await?;
+      let (current, _ext_li) = read_required(self.backend(), meta, start_ts, budget).await?;
+      let index = current
+        .index(IndexId::new(checkpoint.object_id))
+        .cloned()
+        .ok_or(Error::InvalidTable("index disappeared from the descriptor"))?;
+      if job.state != DdlJobState::Running {
+        job.state = DdlJobState::Running;
       }
-      Err(err) => {
-        if let Err(rollback) = self
-          .rollback_index(&current, index.index_id, budget, abort)
-          .await
-        {
-          log::warn!("index rollback failed: {rollback}");
+      match self
+        .run_index_job(
+          IndexBuild {
+            meta: &current,
+            index: &index,
+            handle_col,
+            batch,
+          },
+          job,
+          &lease,
+          call,
+          gin,
+        )
+        .await
+      {
+        Ok(mut report) => {
+          job.state = DdlJobState::Done;
+          self.queue.archive(job, &lease, budget).await?;
+          report.job_id = job.job_id;
+          report.shard = shard;
+          Ok(report)
         }
-        job.state = DdlJobState::Failed;
-        if let Err(archive) = self.queue.archive(job, &lease, budget).await {
-          log::warn!("failed DDL job could not be archived: {archive}");
+        Err(err) => {
+          if let Err(rollback) = self
+            .rollback_index(&current, index.index_id, budget, abort)
+            .await
+          {
+            log::warn!("index rollback failed: {rollback}");
+          }
+          job.state = DdlJobState::Failed;
+          if let Err(archive) = self.queue.archive(job, &lease, budget).await {
+            log::warn!("failed DDL job could not be archived: {archive}");
+          }
+          Err(err)
         }
-        Err(err)
       }
     }
+    .await;
+    let _ = self.queue.release(&lease, budget).await;
+    outcome
   }
 
   /// Drops one index through the reverse online states.
@@ -253,46 +263,51 @@ impl<B: KvClient> DdlExecutor<B> {
       .try_lease(shard, budget)
       .await
       .ok_or(Error::LeaseLost)?;
-    let start_ts = self.backend().tso().await?;
-    let raw_id = self
-      .alloc
-      .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
-      .await?;
-    let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
-    let mut job = DdlJob::new(
-      job_id,
-      meta.tenant_id.get(),
-      meta.db_id.get(),
-      meta.schema_id.get(),
-      meta.table_id.get(),
-      DdlKind::DropIndex,
-    );
-    job.set_checkpoint(&JobCheckpoint {
-      object_id: index_id.get(),
-      cursor: Vec::new(),
-      applied_n: 0,
-    })?;
-    job.state = DdlJobState::Running;
-    self.queue.submit(&job, &lease, budget).await?;
-    let (commit_ts, next, gc_task_id, state_li) =
-      match self.run_drop_index(meta, index_id, budget, abort).await {
-        Ok(result) => result,
-        Err(err) => {
-          job.state = DdlJobState::Failed;
-          let _ = self.queue.archive(&job, &lease, budget).await;
-          return Err(err);
-        }
-      };
-    job.state = DdlJobState::Done;
-    self.queue.archive(&job, &lease, budget).await?;
-    Ok(DropIndexReport {
-      meta: next,
-      commit_ts,
-      job_id,
-      shard,
-      gc_task_id,
-      state_li,
-    })
+    let outcome = async {
+      let start_ts = self.backend().tso().await?;
+      let raw_id = self
+        .alloc
+        .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
+        .await?;
+      let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
+      let mut job = DdlJob::new(
+        job_id,
+        meta.tenant_id.get(),
+        meta.db_id.get(),
+        meta.schema_id.get(),
+        meta.table_id.get(),
+        DdlKind::DropIndex,
+      );
+      job.set_checkpoint(&JobCheckpoint {
+        object_id: index_id.get(),
+        cursor: Vec::new(),
+        applied_n: 0,
+      })?;
+      job.state = DdlJobState::Running;
+      self.queue.submit(&job, &lease, budget).await?;
+      let (commit_ts, next, gc_task_id, state_li) =
+        match self.run_drop_index(meta, index_id, budget, abort).await {
+          Ok(result) => result,
+          Err(err) => {
+            job.state = DdlJobState::Failed;
+            let _ = self.queue.archive(&job, &lease, budget).await;
+            return Err(err);
+          }
+        };
+      job.state = DdlJobState::Done;
+      self.queue.archive(&job, &lease, budget).await?;
+      Ok(DropIndexReport {
+        meta: next,
+        commit_ts,
+        job_id,
+        shard,
+        gc_task_id,
+        state_li,
+      })
+    }
+    .await;
+    let _ = self.queue.release(&lease, budget).await;
+    outcome
   }
 
   /// Runs the reverse index state machine and schedules the orphaned range.
