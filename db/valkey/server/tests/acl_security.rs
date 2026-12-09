@@ -358,6 +358,33 @@ fn invalid_persisted_acl_clause_rejects_the_snapshot() {
 }
 
 #[test]
+fn rejected_reload_keeps_the_previous_binding_and_runtime_override() {
+  let auth = ValkeyAuth::local(8)
+    .expect("auth plane")
+    .with_default_tenant(TENANT);
+  auth
+    .install_snapshot(snapshot(&["~allowed:*"]))
+    .expect("valid ACL snapshot");
+  auth
+    .set_user(TENANT, "bob", &[b"~runtime:*".to_vec(), b"+@read".to_vec()])
+    .expect("runtime override");
+  let err = auth
+    .install_snapshot(snapshot(&["~other:*", "bogus-clause"]))
+    .expect_err("an unknown persisted ACL clause must be rejected");
+  assert!(matches!(err, Error::Protocol(_)), "{err}");
+  // The failed reload must leave the resident binding untouched.
+  let binding = auth.get_user(TENANT, USER).expect("resident binding");
+  assert!(binding.policy.allows_key(b"allowed:1"));
+  assert!(!binding.policy.allows_key(b"other:1"));
+  // The failed reload must leave every runtime override untouched.
+  let runtime = auth.user(TENANT, "bob").expect("runtime override");
+  assert!(runtime.policy.allows_key(b"runtime:1"));
+  assert!(!runtime.policy.allows_key(b"other:1"));
+  assert!(runtime.policy.allows_command(b"GET"));
+  assert!(!runtime.policy.allows_command(b"FLUSHALL"));
+}
+
+#[test]
 fn set_user_starts_from_the_resident_binding_policy() {
   let auth = auth(&["host:10.0.0.0/8", "+@read"]);
   auth
