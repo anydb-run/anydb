@@ -165,23 +165,24 @@ impl EmbedReplBackend {
     // A tablesync worker may lag behind the publisher while it performs the
     // initial COPY; keep a wider ordered buffer than the CDC default.
     cfg.spill_cap = cfg.spill_cap.max(262_144);
-    match &self.backend {
-      KvBackend::TiKv(client) => {
-        let src =
-          GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
-        Ok(EmbedCdc::Grpc(Box::new(CdcPipeline::new(
-          src,
-          self.keyspace.clone(),
-          cfg,
-        ))))
-      }
-      #[cfg(feature = "mock")]
-      KvBackend::Mock(client) => Ok(EmbedCdc::Mock(Box::new(CdcPipeline::new(
-        client.cluster().clone(),
+    if let Some(client) = self.backend.tikv_client() {
+      let src =
+        GrpcCdcSource::new(client.grpc_channel(), client.cluster_id()).with_kv(client.clone());
+      return Ok(EmbedCdc::Grpc(Box::new(CdcPipeline::new(
+        src,
         self.keyspace.clone(),
         cfg,
-      )))),
+      ))));
     }
+    #[cfg(feature = "mock")]
+    if let Some(cluster) = self.backend.mock_cluster() {
+      return Ok(EmbedCdc::Mock(Box::new(CdcPipeline::new(
+        cluster.clone(),
+        self.keyspace.clone(),
+        cfg,
+      ))));
+    }
+    Err(Error::Backend(String::from("no TiKV client for CDC")))
   }
 }
 
@@ -226,23 +227,24 @@ impl ReplBackend for EmbedReplBackend {
   }
 
   async fn current_tso(&self) -> Result<u64> {
-    match &self.backend {
-      KvBackend::TiKv(client) => {
-        let tso = client.tso().await.map_err(backend)?;
-        self.last_tso.set(tso);
-        Ok(tso)
-      }
-      #[cfg(feature = "mock")]
-      KvBackend::Mock(client) => Ok(client.cluster().tso_one()),
+    if let Some(client) = self.backend.tikv_client() {
+      let tso = client.tso().await.map_err(backend)?;
+      self.last_tso.set(tso);
+      return Ok(tso);
     }
+    #[cfg(feature = "mock")]
+    if let Some(cluster) = self.backend.mock_cluster() {
+      return Ok(cluster.tso_one());
+    }
+    Err(Error::Backend(String::from("no TiKV client for TSO")))
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
     #[cfg(feature = "mock")]
-    if let KvBackend::Mock(client) = &self.backend {
+    if let Some(cluster) = self.backend.mock_cluster() {
       // Read the mock store directly so lease checks do not allocate a TSO and bump `resolved_ts`.
       let physical = self.keyspace.pack_key(key);
-      return Ok(client.cluster().read_at(physical, u64::MAX).await);
+      return Ok(cluster.read_at(physical, u64::MAX).await);
     }
     self
       .catalog

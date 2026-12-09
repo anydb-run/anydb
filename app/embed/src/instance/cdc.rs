@@ -14,9 +14,9 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
+use anydb_kv::GrpcCdcSource;
 #[cfg(feature = "mock")]
 use anydb_kv::MockCluster;
-use anydb_kv::{GrpcCdcSource, KvBackend};
 use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
 use hio::{
   Either, JoinHandle,
@@ -122,18 +122,23 @@ pub(crate) fn build_feed(cfg: &AnyDbConfig, engine: &EngineCtx, start_ts: Tso) -
     table_boundary(SYS_META_DB),
     table_boundary(SYS_AUTOID.saturating_add(1)),
   );
-  match &engine.backend {
-    KvBackend::TiKv(client) => Some(CdcFeed::Grpc(spawn_grpc_feed(CdcPipeline::from_client(
+  if let Some(client) = engine.tikv_client() {
+    return Some(CdcFeed::Grpc(spawn_grpc_feed(CdcPipeline::from_client(
       client,
       pipeline_cfg,
-    )))),
-    #[cfg(feature = "mock")]
-    KvBackend::Mock(client) => Some(CdcFeed::Mock(Box::new(CdcPipeline::new(
-      client.cluster().clone(),
+    ))));
+  }
+  // The mock accessor is compiled only with this crate's `mock` feature,
+  // while `KvBackend::Mock` can appear earlier through feature unification.
+  #[cfg(feature = "mock")]
+  if let Some(cluster) = engine.mock_cluster() {
+    return Some(CdcFeed::Mock(Box::new(CdcPipeline::new(
+      cluster.clone(),
       engine.keyspace.clone(),
       pipeline_cfg,
-    )))),
+    ))));
   }
+  None
 }
 
 /// Spawns the persistent poller of one real TiCDC feed.

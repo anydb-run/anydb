@@ -14,7 +14,10 @@ use crate::{
   copr::CoprBatch, error::KvResult, keyspace::KeyspaceCodec, real::TiKvClient, region::RegionMeta,
 };
 #[cfg(feature = "mock")]
-use crate::{mock::MockTiKvClient, region::RegionSplitLi};
+use crate::{
+  mock::{MockCluster, MockTiKvClient},
+  region::RegionSplitLi,
+};
 
 /// Encoded key/value pair list.
 pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
@@ -309,6 +312,31 @@ pub enum KvBackend {
   /// Deterministic in-memory simulator.
   #[cfg(feature = "mock")]
   Mock(MockTiKvClient),
+}
+
+impl KvBackend {
+  /// Real TiKV client when this backend is cluster-backed.
+  ///
+  /// Crates that only depend on `anydb_kv` cannot match the enum exhaustively:
+  /// `anydb_kv/mock` is additive and feature unification can enable it without
+  /// enabling their own mock feature. These accessors keep every match inside
+  /// the crate that owns the feature gate.
+  pub fn tikv_client(&self) -> Option<&TiKvClient> {
+    match self {
+      Self::TiKv(client) => Some(client),
+      #[cfg(feature = "mock")]
+      Self::Mock(_) => None,
+    }
+  }
+
+  /// Simulator cluster when this backend is mock-backed.
+  #[cfg(feature = "mock")]
+  pub fn mock_cluster(&self) -> Option<&MockCluster> {
+    match self {
+      Self::Mock(client) => Some(client.cluster()),
+      Self::TiKv(_) => None,
+    }
+  }
 }
 
 /// Dispatches one backend call to the concrete client.

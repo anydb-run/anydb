@@ -385,19 +385,12 @@ impl EngineCtx {
   /// Mock simulator behind this backend, when it is mock-backed.
   #[cfg(feature = "mock")]
   pub fn mock_cluster(&self) -> Option<&MockCluster> {
-    match &self.backend {
-      KvBackend::Mock(client) => Some(client.cluster()),
-      KvBackend::TiKv(_) => None,
-    }
+    self.backend.mock_cluster()
   }
 
   /// Real TiKV client behind this backend, when it is cluster-backed.
   pub fn tikv_client(&self) -> Option<&TiKvClient> {
-    match &self.backend {
-      KvBackend::TiKv(client) => Some(client),
-      #[cfg(feature = "mock")]
-      KvBackend::Mock(_) => None,
-    }
+    self.backend.tikv_client()
   }
 
   /// Opens one independent system transaction on this core's storage.

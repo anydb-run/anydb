@@ -28,7 +28,7 @@ use anydb_cdc::{
 use anydb_engine_spi::ChangeOp;
 #[cfg(feature = "mock")]
 use anydb_kv::MockCluster;
-use anydb_kv::{GrpcCdcSource, KvBackend, KvClient, ReadMode, ScanReq};
+use anydb_kv::{GrpcCdcSource, KvClient, ReadMode, ScanReq};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
@@ -672,15 +672,20 @@ impl EmbedClusterCdc {
       table_boundary(SYS_NOTIFY_LOG),
       table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
     );
-    match &engine.backend {
-      KvBackend::TiKv(client) => Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg)))),
-      #[cfg(feature = "mock")]
-      KvBackend::Mock(client) => Ok(Self::Mock(Box::new(CdcPipeline::new(
-        client.cluster().clone(),
+    if let Some(client) = engine.tikv_client() {
+      return Ok(Self::Grpc(Box::new(CdcPipeline::from_client(client, cfg))));
+    }
+    // The mock accessor is compiled only with this crate's `mock` feature,
+    // while `KvBackend::Mock` can appear earlier through feature unification.
+    #[cfg(feature = "mock")]
+    if let Some(cluster) = engine.mock_cluster() {
+      return Ok(Self::Mock(Box::new(CdcPipeline::new(
+        cluster.clone(),
         engine.keyspace.clone(),
         cfg,
-      )))),
+      ))));
     }
+    Err(AnydbCdcError::Aborted)
   }
 
   /// Polls the next ordered batch.
