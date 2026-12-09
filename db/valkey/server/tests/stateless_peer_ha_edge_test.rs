@@ -86,38 +86,40 @@ fn install_tenant(auth: &ValkeyAuth, tenant_id: u64, name: &str) {
   let tid = TenantId::new(tenant_id);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
-  auth.install_snapshot(TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id: tid,
-      name: LocalHipStr::from(name.to_owned()),
-      timeout_ceiling: TimeoutCeiling::default(),
-      max_conn: 0,
-      require_tls: false,
-      enabled_engine_set: enabled,
-    },
-    commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tid, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
-      tenant_id: tid,
-      engine: EngineKind::Valkey,
-      role_id: RoleId::new(1),
-      pg_oid: 10,
-      name: LocalHipStr::from("default"),
-      scope: RoleScope::TenantAdmin,
-      allowed_db_id: None,
-      can_create_db: false,
-      can_create_role: false,
-      can_replicate: false,
-      credential: AuthCredential::None,
-      bypass_rls: false,
-      can_login: true,
-      timeout_ceiling: TimeoutCeiling::default(),
-      conn_limit: -1,
-      valid_until_us: None,
-    }],
-    acl_li: Vec::new(),
-    binding_li: Vec::new(),
-  });
+  auth
+    .install_snapshot(TenantSnapshot {
+      meta: TenantMeta {
+        tenant_id: tid,
+        name: LocalHipStr::from(name.to_owned()),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        require_tls: false,
+        enabled_engine_set: enabled,
+      },
+      commit_ts: Tso::ZERO,
+      allocation_li: vec![EngineAllocation::new(tid, EngineKind::Valkey, 1, 0)],
+      role_li: vec![TenantRole {
+        tenant_id: tid,
+        engine: EngineKind::Valkey,
+        role_id: RoleId::new(1),
+        pg_oid: 10,
+        name: LocalHipStr::from("default"),
+        scope: RoleScope::TenantAdmin,
+        allowed_db_id: None,
+        can_create_db: false,
+        can_create_role: false,
+        can_replicate: false,
+        credential: AuthCredential::None,
+        bypass_rls: false,
+        can_login: true,
+        timeout_ceiling: TimeoutCeiling::default(),
+        conn_limit: -1,
+        valid_until_us: None,
+      }],
+      acl_li: Vec::new(),
+      binding_li: Vec::new(),
+    })
+    .expect("valid tenant snapshot");
 }
 
 fn spawn_multi_tenant_peer(shared: &SharedMockValkey, node_id: u64) -> (SocketAddr, Shutdown) {

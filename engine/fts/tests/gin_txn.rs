@@ -2,7 +2,6 @@
 
 use std::{
   error::Error as StdError,
-  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -26,7 +25,7 @@ fn allocator(cluster: &MockCluster) -> Result<Alloc, TestError> {
   let keyspace = cluster.codec("anydb")?;
   let client = MockTiKvClient::new(cluster.clone(), keyspace);
   Ok(BoundedAutoIdCache::new(
-    TiKvAutoIdStore::new(Rc::new(client)),
+    TiKvAutoIdStore::new(client),
     AutoIdCfg::default(),
   )?)
 }

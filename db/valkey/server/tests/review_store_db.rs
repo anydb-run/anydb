@@ -31,7 +31,7 @@ fn auth_default_nopass() -> ValkeyAuth {
   {
     role.credential = AuthCredential::None;
   }
-  auth.install_snapshot(snap);
+  auth.install_snapshot(snap).expect("valid ACL snapshot");
   auth
 }
 

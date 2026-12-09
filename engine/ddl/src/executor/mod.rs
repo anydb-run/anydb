@@ -8,8 +8,6 @@
 //! convergence barrier. A user statement fences its commit through the
 //! zero-RPC [`anydb_catalog::SchemaValidator`].
 
-use std::rc::Rc;
-
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_kv::KvClient;
@@ -38,7 +36,7 @@ pub use types::*;
 
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
-  backend: Rc<B>,
+  backend: B,
   alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
   catalog_epoch: u64,
   shard_cnt: u16,
@@ -55,12 +53,8 @@ impl<B: KvClient> DdlExecutor<B> {
       LeaseOwnerId::generate(),
       DEFAULT_DDL_LEASE_MS,
     )?;
-    let backend = Rc::new(backend);
     Ok(Self {
-      alloc: SysIdAllocator::new(
-        TiKvAutoIdStore::new(Rc::clone(&backend)),
-        AutoIdCfg::default(),
-      )?,
+      alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
       backend,
       catalog_epoch,
       shard_cnt,
@@ -72,7 +66,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Borrows the storage backend.
   #[inline]
   pub fn backend(&self) -> &B {
-    self.backend.as_ref()
+    &self.backend
   }
 
   /// Shared DDL shard count.
@@ -101,6 +95,6 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Durable pending GC tasks visible to every node.
   pub async fn gc_pending_li(&self, budget: TimeoutBudget) -> Result<Vec<GcTask>> {
-    self.gc.pending_li(self.backend.as_ref(), budget).await
+    self.gc.pending_li(&self.backend, budget).await
   }
 }

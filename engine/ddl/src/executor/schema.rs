@@ -247,6 +247,6 @@ impl<B: KvClient> DdlExecutor<B> {
     mutation_li: Vec<MutationEntry>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    commit_mutation_li_at(self.backend.as_ref(), mutation_li, start_ts, budget).await
+    commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await
   }
 }

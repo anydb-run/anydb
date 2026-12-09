@@ -97,8 +97,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
     }
     cfg.validate()?;
     let store = ValkeyStore::new(backend.clone(), keyspace.clone(), tenant_id, db_id)?;
-    let autoid =
-      BoundedAutoIdCache::new(TiKvAutoIdStore::new(Rc::new(backend.clone())), cfg.autoid)?;
+    let autoid = BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)?;
     Ok(Self {
       backend,
       keyspace,

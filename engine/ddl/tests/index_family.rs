@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::rc::Rc;
-
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState};
@@ -290,10 +288,10 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
     )
     .with_kind(IndexKind::Gin { raw: Vec::new() });
     let alloc = BoundedAutoIdCache::new(
-      TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(
+      TiKvAutoIdStore::new(MockTiKvClient::new(
         cluster.clone(),
         cluster.codec("anydb")?,
-      ))),
+      )),
       AutoIdCfg::default(),
     )
     .map_err(|err| err.to_string())?;

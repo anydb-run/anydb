@@ -80,7 +80,7 @@ async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn, Box<dyn 
 fn auto_id_cache(cluster: &MockCluster) -> Result<AutoIdCache, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
-  let store = TiKvAutoIdStore::new(Rc::new(client));
+  let store = TiKvAutoIdStore::new(client);
   Ok(AutoIdCache::new(BoundedAutoIdCache::new(
     store,
     AutoIdCfg::default(),

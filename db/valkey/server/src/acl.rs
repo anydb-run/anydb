@@ -116,16 +116,6 @@ pub struct AclPolicy {
 }
 
 impl AclPolicy {
-  /// Compiles the ACL rows of one role, ignoring unrecognized clauses for legacy snapshots.
-  #[must_use]
-  pub fn from_record_li(record_li: &[AclRecord]) -> Self {
-    let mut policy = Self::default();
-    for record in record_li {
-      let _ = policy.apply_clause(record.pattern.as_bytes());
-    }
-    policy
-  }
-
   /// Strictly compiles the ACL rows of one persisted user record.
   ///
   /// # Errors
