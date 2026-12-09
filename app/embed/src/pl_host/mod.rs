@@ -8,16 +8,16 @@
 //! semantics as a top-level statement.
 
 mod cursor;
-mod eval;
 mod host;
+mod row_expr;
 mod sp;
 mod spi;
 mod sql_udf;
 mod util;
 
 pub(crate) use cursor::EmbedCursor;
-pub(crate) use eval::{EmbedRowEval, RowEvalHost};
 pub(crate) use host::{EmbedRoutineHost, HostReq};
+pub(crate) use row_expr::{EmbedRowEval, RowEvalHost};
 pub(crate) use spi::SpiCache;
 pub(crate) use sql_udf::{SqlUdfEval, SqlUdfReq, build_udf_def};
 pub(crate) use util::{SqlOutcome, static_sqlstate};

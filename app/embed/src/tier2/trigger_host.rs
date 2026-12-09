@@ -58,9 +58,11 @@ impl TriggerHostImpl<'_> {
     if func.ret == RetKind::Trigger {
       let old_rec = old.map(|img| row_image_to_record(self.meta, img));
       let new_rec = new.map(|img| row_image_to_record(self.meta, img));
-      let result = invoke_trigger_async(&func, self.host, old_rec, new_rec, cfg)
-        .await
-        .map_err(Tier2Error::from_pl)?;
+      let result = Box::pin(invoke_trigger_async(
+        &func, self.host, old_rec, new_rec, cfg,
+      ))
+      .await
+      .map_err(Tier2Error::from_pl)?;
       self.fired = self.fired.saturating_add(1);
       return Ok(
         result
@@ -68,7 +70,7 @@ impl TriggerHostImpl<'_> {
           .map(|rec| record_to_row_image(self.meta, new.or(old), rec)),
       );
     }
-    let result = invoke_async(&func, self.host, &[], cfg)
+    let result = Box::pin(invoke_async(&func, self.host, &[], cfg))
       .await
       .map_err(Tier2Error::from_pl)?;
     self.fired = self.fired.saturating_add(1);
@@ -155,9 +157,9 @@ impl TriggerHost for TriggerHostImpl<'_> {
     };
     let mounted = mount_transition_li(self.host, self.meta, transition).await?;
     let res = if func.ret == RetKind::Trigger {
-      invoke_trigger_async(&func, self.host, None, None, cfg).await
+      Box::pin(invoke_trigger_async(&func, self.host, None, None, cfg)).await
     } else {
-      invoke_async(&func, self.host, &[], cfg).await
+      Box::pin(invoke_async(&func, self.host, &[], cfg)).await
     };
     unmount_transition_li(self.host, &mounted);
     res.map_err(Tier2Error::from_pl)?;

@@ -146,7 +146,11 @@ pub(super) fn column_desc(
 }
 
 pub(super) fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
-  PlError::raise(diag.sqlstate, diag.message.to_string())
+  if diag.sqlstate == "25P04" {
+    PlError::SequenceRefill
+  } else {
+    PlError::raise(diag.sqlstate, diag.message.to_string())
+  }
 }
 
 pub(super) fn vm_error(error: PlError) -> Error {

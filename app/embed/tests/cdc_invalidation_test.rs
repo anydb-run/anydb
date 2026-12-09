@@ -16,7 +16,7 @@ use anydb_base::{
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, SYS_META_DB, TableKey, table_boundary};
-use anydb_cdc::{Error as AnydbCdcError, InvalidationKey};
+use anydb_cdc::{Error as AnydbCdcError, InvalidationKey, WatchPayload};
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
@@ -555,7 +555,7 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     assert!(
       !event_li.iter().any(|(_, event)| matches!(
         event.payload,
-        anydb_cdc::WatchPayload::Invalidation(InvalidationKey::All)
+        WatchPayload::Invalidation(InvalidationKey::All)
       )),
       "coalesced template clone CDC burst must never overflow into InvalidationKey::All"
     );

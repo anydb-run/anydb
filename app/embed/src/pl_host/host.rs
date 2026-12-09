@@ -507,7 +507,7 @@ impl EmbedRoutineHost {
     op: &HostOp,
     arg_li: &[OwnedDatum],
   ) -> PlResult<OwnedDatum> {
-    super::eval::eval_host_op(self, op, arg_li).await
+    super::row_expr::eval_host_op(self, op, arg_li).await
   }
 
   /// Evaluates one trigger `WHEN` or `CHECK` expression.
@@ -627,6 +627,12 @@ impl EmbedRoutineHost {
 
   /// Reserves distributed sequence batches required by a PL/pgSQL host operation.
   pub(crate) async fn refill_sequence_pending(&self) -> PlResult<()> {
+    if self.abort.is_aborted() {
+      return Err(PlError::raise(
+        "57014",
+        "canceling statement due to user request",
+      ));
+    }
     self
       .engine
       .refill_sequence_pending_for(&self.sequence, self.budget)

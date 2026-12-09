@@ -14,7 +14,7 @@ use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use anydb_sysview::SetvalRequest;
+use anydb_sysview::{Error, SetvalRequest};
 use hio::{MockRuntime, join, time::sleep};
 use hio_sync::AbortSource;
 
@@ -611,7 +611,7 @@ fn sequence_refill_survives_concurrent_dir_eviction() -> TestResult {
           .sequence
           .borrow_mut()
           .nextval(f.tenant_id, f.db_id, schema_id, "s1"),
-        Err(anydb_sysview::Error::SequenceRefill)
+        Err(Error::SequenceRefill)
       ),
       "unbuffered nextval must stage a refill request"
     );
