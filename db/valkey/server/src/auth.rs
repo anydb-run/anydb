@@ -213,7 +213,7 @@ impl ValkeyAuth<NoopLoader, LocalLeaseStore> {
       acl_li: Vec::new(),
       binding_li: Vec::new(),
     };
-    auth.install_snapshot(snapshot);
+    auth.install_snapshot(snapshot)?;
     Ok(auth)
   }
 }
@@ -431,7 +431,12 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   ///
   /// A replacement snapshot first drops every indexed binding and runtime user
   /// of the same tenant, so a revoked pattern can never survive a reload.
-  pub fn install_snapshot(&self, snapshot: TenantSnapshot) {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Protocol`] if any persisted ACL clause is invalid, and
+  /// leaves the indexed state untouched in that case.
+  pub fn install_snapshot(&self, snapshot: TenantSnapshot) -> Result<(), Error> {
     let tenant_name = snapshot.meta.name.clone();
     let mut binding_li = Vec::with_capacity(snapshot.role_li.len());
     for role in &snapshot.role_li {
@@ -448,7 +453,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         tenant_name: tenant_name.clone(),
         role_id: role.role_id,
         role_name: role.name.clone(),
-        policy: AclPolicy::from_record_li(&acl_li),
+        policy: AclPolicy::try_from_record_li(&acl_li)?,
       });
     }
     {
@@ -467,6 +472,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     if let Some(plane) = &self.plane {
       plane.install_snapshot(snapshot);
     }
+    Ok(())
   }
 
   /// Resolves the target `(TenantId, tenant_name)` for routing without checking

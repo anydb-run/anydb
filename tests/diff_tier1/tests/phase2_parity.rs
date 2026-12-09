@@ -278,14 +278,8 @@ fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let backend_a = MockTiKvClient::new(cluster.clone(), codec.clone());
     let backend_b = MockTiKvClient::new(cluster, codec);
-    let alloc_a = SysIdAllocator::new(
-      TiKvAutoIdStore::new(Rc::new(backend_a)),
-      AutoIdCfg::default(),
-    )?;
-    let alloc_b = SysIdAllocator::new(
-      TiKvAutoIdStore::new(Rc::new(backend_b)),
-      AutoIdCfg::default(),
-    )?;
+    let alloc_a = SysIdAllocator::new(TiKvAutoIdStore::new(backend_a), AutoIdCfg::default())?;
+    let alloc_b = SysIdAllocator::new(TiKvAutoIdStore::new(backend_b), AutoIdCfg::default())?;
 
     let mut seen_a = Vec::new();
     for _ in 0..32 {

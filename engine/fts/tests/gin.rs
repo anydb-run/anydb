@@ -1,6 +1,6 @@
 //! GIN shard merge, compaction and phrase-verification tests.
 
-use std::{error::Error as StdError, rc::Rc};
+use std::error::Error as StdError;
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget};
@@ -22,7 +22,7 @@ fn allocator(cluster: &MockCluster) -> Result<Alloc, TestError> {
   let keyspace = cluster.codec("anydb")?;
   let client = MockTiKvClient::new(cluster.clone(), keyspace);
   Ok(BoundedAutoIdCache::new(
-    TiKvAutoIdStore::new(Rc::new(client)),
+    TiKvAutoIdStore::new(client),
     AutoIdCfg::default(),
   )?)
 }

@@ -314,7 +314,7 @@ fn distributed_sequence_state() -> Result<SequenceCell, Box<dyn error::Error>> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb")?;
   let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
-  let store = TiKvAutoIdStore::new(Rc::new(client));
+  let store = TiKvAutoIdStore::new(client);
   let cache = AutoIdCache::new(BoundedAutoIdCache::new(store, AutoIdCfg::default())?);
   Ok(Rc::new(RefCell::new(
     SequenceState::new().with_auto_id(Rc::new(cache)),
@@ -530,7 +530,7 @@ fn per_occurrence_sequence_metadata_steps_independently() -> TestResult {
 fn distributed_state_pair(cluster: &MockCluster) -> Result<StatePair, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   let client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec));
-  let store = TiKvAutoIdStore::new(Rc::new(client));
+  let store = TiKvAutoIdStore::new(client);
   let cache = Rc::new(AutoIdCache::new(BoundedAutoIdCache::new(
     store,
     AutoIdCfg::default(),

@@ -6,12 +6,14 @@ use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, InlineOutcome, ProtocolServerSpi};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{AclPolicy, SessionControl, ValkeyIdle, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{
+  AclPolicy, Error, SessionControl, ValkeyAuth, ValkeyIdle, ValkeyServer, ValkeySession,
+};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{TENANT, USER, auth, auth_with_limit},
+  snapshot::{TENANT, USER, auth, auth_with_limit, snapshot},
 };
 
 fn open_session() -> ValkeySession {
@@ -335,12 +337,24 @@ fn acl_records_round_trip_ordered_command_and_host_rules() {
     b"host:10.0.0.0/8",
   ]);
   let record_li = policy.record_li(TenantId::new(7), RoleId::new(11), &AuthCredential::None);
-  let restored = AclPolicy::from_record_li(&record_li);
+  let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
   assert!(!restored.allows_command(b"GET"));
   assert!(!restored.allows_command_sub(b"ACL", Some(b"SETUSER")));
   assert!(restored.allows_host(Some("10.1.1.1")));
   assert!(restored.allows_key(b"app:1"));
   assert!(!restored.allows_key(b"other:1"));
+}
+
+#[test]
+fn invalid_persisted_acl_clause_rejects_the_snapshot() {
+  let auth = ValkeyAuth::local(8)
+    .expect("auth plane")
+    .with_default_tenant(TENANT);
+  let err = auth
+    .install_snapshot(snapshot(&["~allowed:*", "bogus-clause"]))
+    .expect_err("an unknown persisted ACL clause must be rejected");
+  assert!(matches!(err, Error::Protocol(_)), "{err}");
+  assert!(auth.get_user(TENANT, USER).is_none());
 }
 
 #[test]

@@ -274,7 +274,7 @@ impl MariaDbEngine {
     let backend = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
     let catalog = Catalog::new(backend).ok()?;
     let auto_client = KvBackend::Mock(MockTiKvClient::new(cluster.clone(), codec.clone()));
-    let auto_store = TiKvAutoIdStore::new(Rc::new(auto_client));
+    let auto_store = TiKvAutoIdStore::new(auto_client);
     let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?,
     ));

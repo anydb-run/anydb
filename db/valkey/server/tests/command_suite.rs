@@ -221,7 +221,7 @@ fn acl_policy_round_trips_through_acl_record() {
   policy.apply_clause(b"+@read").expect("category clause");
   policy.apply_clause(b"-@dangerous").expect("deny clause");
   let record_li = policy.record_li(TenantId::new(7), RoleId::new(11), &AuthCredential::None);
-  let restored = AclPolicy::from_record_li(&record_li);
+  let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
   assert!(restored.allows_key(b"app:1"));
   assert!(!restored.allows_key(b"other:1"));
   assert!(restored.allows_command(b"GET"));

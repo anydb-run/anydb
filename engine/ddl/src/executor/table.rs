@@ -121,7 +121,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // Allocate the replacement identity exactly once. Allocating inside the CAS
     // retry would leak one physical table or scope id per conflict.
     let probe_ts = self.backend.tso().await?;
-    let (probe, _) = read_required(self.backend.as_ref(), meta, probe_ts, budget).await?;
+    let (probe, _) = read_required(&self.backend, meta, probe_ts, budget).await?;
     validate_same_identity(&probe, meta)?;
     if probe.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -140,8 +140,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, ext_li) =
-          read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        let (current, ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -240,8 +239,7 @@ impl<B: KvClient> DdlExecutor<B> {
     validate_table(meta)?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _ext_li) =
-          read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -314,7 +312,7 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
   ) -> Result<super::DdlOutcome> {
     let start_ts = self.backend.tso().await?;
-    let (_current, ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    let (_current, ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
     self.alter_table_with_ext(meta, &ext_li, budget).await
   }
 
@@ -329,7 +327,7 @@ impl<B: KvClient> DdlExecutor<B> {
     validate_column_li(meta)?;
     let (outcome, ver) = self
       .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+        let (current, _) = read_required(&self.backend, meta, start_ts, budget).await?;
         validate_same_identity(&current, meta)?;
         if current.table_version != meta.table_version {
           return Err(Error::InvalidTable(
@@ -393,7 +391,7 @@ impl<B: KvClient> DdlExecutor<B> {
       return Err(Error::InvalidTable("column ids must be at least one"));
     }
     let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
     validate_same_identity(&current, meta)?;
     if current.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -473,7 +471,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<super::DropColumnReport> {
     let super::DdlCall { budget, abort } = call;
     let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = read_required(self.backend.as_ref(), meta, start_ts, budget).await?;
+    let (current, _ext_li) = read_required(&self.backend, meta, start_ts, budget).await?;
     validate_same_identity(&current, meta)?;
     if current.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -593,10 +591,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<()> {
     let mut finalised = task.clone();
     finalised.drop_ts = commit_ts;
-    self
-      .gc
-      .finalise(self.backend.as_ref(), &finalised, budget)
-      .await
+    self.gc.finalise(&self.backend, &finalised, budget).await
   }
 
   /// Publishes an index or column phase update using snapshot conflict
@@ -613,7 +608,7 @@ impl<B: KvClient> DdlExecutor<B> {
         let snapshot = meta.clone();
         async move {
           let (current, ext_li) = read_table_at(
-            self.backend.as_ref(),
+            &self.backend,
             (
               snapshot.tenant_id.get(),
               snapshot.db_id.get(),

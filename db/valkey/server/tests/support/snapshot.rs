@@ -112,8 +112,12 @@ pub fn auth_two_tenant() -> ValkeyAuth {
   let auth = ValkeyAuth::local(8)
     .expect("auth plane")
     .with_default_tenant(TENANT);
-  auth.install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]));
-  auth.install_snapshot(tenant_snapshot("globex", 8, 21, "bob", &[]));
+  auth
+    .install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]))
+    .expect("valid ACL snapshot");
+  auth
+    .install_snapshot(tenant_snapshot("globex", 8, 21, "bob", &[]))
+    .expect("valid ACL snapshot");
   auth
 }
 
@@ -153,6 +157,6 @@ pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> ValkeyAuth {
     .with_default_tenant(TENANT);
   let mut snapshot = snapshot(acl_li);
   snapshot.meta.max_conn = max_conn;
-  auth.install_snapshot(snapshot);
+  auth.install_snapshot(snapshot).expect("valid ACL snapshot");
   auth
 }

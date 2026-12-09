@@ -325,7 +325,7 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
     let cluster = MockCluster::new();
     cluster.add_keyspace("soak");
     let codec = cluster.codec("soak")?;
-    let store = TiKvAutoIdStore::new(Rc::new(MockTiKvClient::new(cluster, codec)));
+    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster, codec));
     let cache = BoundedAutoIdCache::new(store, cfg)?;
     for seq in 0..64_u64 {
       let key = AutoIdKey::column(
