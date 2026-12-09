@@ -1,10 +1,5 @@
 //! PL/pgSQL lowering runs a routine block on the shared procedural VM.
 
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
 use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
@@ -14,19 +9,9 @@ use anydb_sql_vm::{
   CallCfg, Diagnostic, HostOp, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
   RoutineOutput, RoutineStmt, RoutineVm,
 };
+use hio::MockRuntime;
 
 use crate::support::{MockHost, invoke_trigger};
-
-fn block_on<F: Future>(future: F) -> F::Output {
-  let mut future = pin!(future);
-  let mut context = Context::from_waker(Waker::noop());
-  loop {
-    match future.as_mut().poll(&mut context) {
-      Poll::Ready(value) => return value,
-      Poll::Pending => {}
-    }
-  }
-}
 
 struct Cursor {
   row_li: Vec<Vec<OwnedDatum>>,
@@ -177,8 +162,10 @@ fn routine_block_runs_on_the_shared_vm() {
   };
   let mut vm: RoutineVm<Host, PgDialect> =
     RoutineVm::with_dialect(Host).with_call_cfg(CallCfg::default());
+  let rt = MockRuntime::new().expect("mock runtime");
   assert_eq!(
-    block_on(vm.run(&block)).expect("the shared VM runs the block"),
+    rt.block_on(vm.run(&block))
+      .expect("the shared VM runs the block"),
     RoutineOutput::Scalar(OwnedDatum::Int8(42))
   );
 }

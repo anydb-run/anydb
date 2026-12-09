@@ -512,9 +512,7 @@ pub(super) fn build_sys_host_with_pl(
     pl_host_cell,
     ctx.guc,
   );
-  let sys_ctx = ctx
-    .sys_context(now_sec())
-    .with_listening_channel_li(ctx.listening_channel_li.clone());
+  let sys_ctx = ctx.sys_context(now_sec());
   let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb)

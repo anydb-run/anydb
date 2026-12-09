@@ -193,7 +193,11 @@ impl EmbedSqlSession {
         usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&eval_effect),
         stale_schema: Cell::new(false),
-        listening_channel_li: self.engine.tier2.listening_channel_li(self.tier2_id),
+        listening_channel_li: self.engine.tier2.listening_channel_li(
+          self.tier2_id,
+          self.auth.tenant_id,
+          self.auth.db_id,
+        ),
       };
 
       let root = plan.root();

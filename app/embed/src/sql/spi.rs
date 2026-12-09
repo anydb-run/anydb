@@ -61,15 +61,6 @@ impl SqlSessionSpi for EmbedSqlSession {
     timeout: TimeoutBudget,
     _abort: &AbortToken,
   ) -> PgResult<()> {
-    if self.txn.is_none() {
-      let txn = self
-        .begin_txn_with(timeout, IsolationLevel::ReadCommitted)
-        .await?;
-      self.txn = Some(Rc::new(Mutex::new(txn)));
-      if self.effective_timeout().transaction_ms > 0 {
-        self.txn_start = Some(Instant::now());
-      }
-    }
     self.simple_batch_budget = timeout;
     self.explicit_txn = false;
     self.txn_state = TransactionStatus::InTransaction;
@@ -94,7 +85,11 @@ impl SqlSessionSpi for EmbedSqlSession {
   async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
     if commit {
       if let Some(txn_rc) = self.txn.take() {
-        if let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
+        let dirty = !self.notify_buf.is_empty()
+          || !self.gin_pending.borrow().is_empty()
+          || !self.pending_routine_li.is_empty();
+        let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
+        if !pristine && let Err(err) = self.commit_txn(txn_rc, self.simple_batch_budget).await {
           self.release_xact_advisory().await;
           self.gin_discard();
           self.clear_pending_routine();
@@ -110,14 +105,18 @@ impl SqlSessionSpi for EmbedSqlSession {
           self.txn_state = TransactionStatus::Idle;
           return Err(err);
         }
-        self.finish_plugin_txn(true, self.simple_batch_budget).await;
-        let committed = self.notify_buf.commit();
-        self.engine.tier2.deliver_from(
-          u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.auth.tenant_id,
-          self.auth.db_id,
-          &committed,
-        );
+        self
+          .finish_plugin_txn(!pristine, self.simple_batch_budget)
+          .await;
+        if !self.notify_buf.is_empty() {
+          let committed = self.notify_buf.commit();
+          self.engine.tier2.deliver_from(
+            u32::try_from(self.backend_pid()).unwrap_or(0),
+            self.auth.tenant_id,
+            self.auth.db_id,
+            &committed,
+          );
+        }
       }
     } else {
       if let Some(txn_rc) = self.txn.take() {
@@ -368,13 +367,46 @@ impl SqlSessionSpi for EmbedSqlSession {
       &mut bound.param_format_li,
     )?;
     expand_format_code_li_into(result_format_li, col_cnt, &mut bound.result_format_li)?;
-    bound.param_val_li.clear();
-    bound.param_val_li.reserve(param_val_li.len());
-    bound
-      .param_val_li
-      .extend(param_val_li.iter().map(|value| value.map(<[u8]>::to_vec)));
+    bound.param_buf.clear();
+    let total_byte: usize = param_val_li
+      .iter()
+      .map(|val| val.map_or(0, <[u8]>::len))
+      .sum();
+    bound.param_buf.reserve(total_byte);
+    bound.param_span_li.clear();
+    bound.param_span_li.reserve(param_val_li.len());
+    for value in param_val_li {
+      match value {
+        Some(raw) => {
+          let start = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_buf.extend_from_slice(raw);
+          let end = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_span_li.push(Some((start, end)));
+        }
+        None => bound.param_span_li.push(None),
+      }
+    }
     bound.row_off = 0;
+    let prev_stream = bound.stream.take();
     bound.cache = None;
+    if let Some(stream) = prev_stream {
+      let explicit = stream.explicit;
+      let budget = stream.budget;
+      drop(stream);
+      if !explicit && !self.explicit_txn && self.txn_state == TransactionStatus::Idle {
+        self.discard_idle_txn(budget).await;
+      }
+    }
     Ok(())
   }
 
@@ -590,12 +622,43 @@ impl SqlSessionSpi for EmbedSqlSession {
 
   async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
     self.prepared.remove(stmt);
-    self.portal.retain(|_, portal| portal.stmt != stmt);
+    let mut drop_budget = None;
+    let portal_key_li: Vec<String> = self
+      .portal
+      .iter()
+      .filter(|(_, portal)| portal.stmt == stmt)
+      .map(|(name, _)| name.clone())
+      .collect();
+    for key in portal_key_li {
+      if let Some(mut removed) = self.portal.remove(&key)
+        && let Some(stream) = removed.stream.take()
+      {
+        if !stream.explicit {
+          drop_budget = Some(stream.budget);
+        }
+        drop(stream);
+      }
+    }
+    if let Some(budget) = drop_budget
+      && !self.explicit_txn
+      && self.txn_state == TransactionStatus::Idle
+    {
+      self.discard_idle_txn(budget).await;
+    }
     Ok(())
   }
 
   async fn close_portal(&mut self, portal: &str) -> PgResult<()> {
-    self.portal.remove(portal);
+    if let Some(mut removed) = self.portal.remove(portal)
+      && let Some(stream) = removed.stream.take()
+    {
+      let explicit = stream.explicit;
+      let budget = stream.budget;
+      drop(stream);
+      if !explicit && !self.explicit_txn && self.txn_state == TransactionStatus::Idle {
+        self.discard_idle_txn(budget).await;
+      }
+    }
     Ok(())
   }
 

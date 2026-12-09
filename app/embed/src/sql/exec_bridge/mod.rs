@@ -93,6 +93,7 @@ mod prelude;
 mod range;
 mod row;
 mod srf;
+mod stream;
 
 pub(crate) use self::{
   analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
@@ -114,4 +115,5 @@ pub(crate) use self::{
     datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
     jsonb_object_key_li,
   },
+  stream::{PortalStream, StreamInit, prepare_query_stream_rc, pull_portal_fut},
 };

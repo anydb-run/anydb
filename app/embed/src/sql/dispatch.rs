@@ -86,6 +86,12 @@ impl EmbedSqlSession {
           self.plan_cache_epoch = 0;
         }
         if arg.eq_ignore_ascii_case("ALL") {
+          if self.explicit_txn || self.txn_state == TransactionStatus::FailedTransaction {
+            return Err(pg_error(
+              "25001",
+              "DISCARD ALL cannot run inside a transaction block",
+            ));
+          }
           // A pooled connection must not inherit any state from its previous
           // owner: prepared statements, portals, cursors, GUCs, local GUC
           // undo, advisory locks and LISTEN registrations.
@@ -251,7 +257,11 @@ impl EmbedSqlSession {
             usage_snapshot: OnceCell::new(),
             effect: Rc::new(RefCell::new(EvalEffect::default())),
             stale_schema: Cell::new(false),
-            listening_channel_li: self.engine.tier2.listening_channel_li(self.tier2_id),
+            listening_channel_li: self.engine.tier2.listening_channel_li(
+              self.tier2_id,
+              self.auth.tenant_id,
+              self.auth.db_id,
+            ),
           });
           Box::pin(try_exec_ddl(
             ddl::PluginDdl {

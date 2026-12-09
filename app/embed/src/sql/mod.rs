@@ -18,6 +18,7 @@ use crate::{
 mod ddl;
 pub(crate) mod dml;
 pub(crate) mod exec_bridge;
+mod portal_stream;
 mod repl_pub;
 pub(crate) mod util;
 
@@ -90,10 +91,11 @@ use self::{
   ddl::try_exec_ddl,
   dml::{CopyInPayload, CopyOutPayload, build_pl_host, flush_pl_host, run_dml},
   exec_bridge::{
-    AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan,
-    check_plan_table_priv, execute_analyze, execute_explain, execute_point_select_autocommit,
-    execute_point_select_fast, execute_point_update_fast, execute_query_plan_rc,
-    is_schema_fence_err, store_diag,
+    AnalyzeTarget, BridgeCtx, FastFence, PointSelectFastPlan, PointUpdateFastPlan, PortalStream,
+    StreamInit, check_plan_table_priv, execute_analyze, execute_explain,
+    execute_point_select_autocommit, execute_point_select_fast, execute_point_update_fast,
+    execute_query_plan_rc, flush_exec_host, is_schema_fence_err, prepare_query_stream_rc,
+    pull_portal_fut, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -187,14 +189,17 @@ struct Prepared {
 }
 
 /// One bound portal.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 struct Portal {
   stmt: String,
   param_format_li: Vec<FormatCode>,
-  param_val_li: Vec<Option<Vec<u8>>>,
+  param_buf: Vec<u8>,
+  param_span_li: Vec<Option<(u32, u32)>>,
   result_format_li: Vec<FormatCode>,
   row_off: usize,
-  /// Materialized result of the first `Execute`.
+  /// Active incremental query stream when pulling batches via `pull_portal`.
+  stream: Option<PortalStream>,
+  /// Materialized result batch of the latest `Execute`.
   cache: Option<PortalCache>,
 }
 

@@ -1,9 +1,87 @@
 //! Extended-query portal execution.
 
-use super::{prelude::*, *};
+use super::{portal_stream::StreamPull, prelude::*, *};
+
+struct StreamOutMeta<'a> {
+  name_li: Rc<Vec<String>>,
+  ty_li: Rc<Vec<SqlType>>,
+  tymod_li: Rc<Vec<i32>>,
+  fmt_li: &'a [FormatCode],
+  tag: String,
+}
 
 impl EmbedSqlSession {
-  /// Runs one portal after [`Self::begin_execution`] marked it active.
+  /// Decodes a portal's flat-buffered parameters without cloning raw byte buffers.
+  fn decode_bound_param_li(
+    &self,
+    portal: &str,
+    catalog: &EmbedCatalog,
+    plan: Option<&PlanIr>,
+    param_oid_li: &[u32],
+    param_fmt_li: &[FormatCode],
+  ) -> PgResult<Vec<OwnedDatum>> {
+    let bound = self
+      .portal
+      .get(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    if bound.param_span_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    match plan {
+      Some(plan) => Self::decode_param_li(
+        catalog,
+        plan,
+        param_oid_li,
+        param_fmt_li,
+        &bound.param_buf,
+        &bound.param_span_li,
+      ),
+      None => Self::decode_param_li_oid(
+        catalog,
+        param_oid_li,
+        param_fmt_li,
+        &bound.param_buf,
+        &bound.param_span_li,
+      ),
+    }
+  }
+
+  /// Stores one pulled streaming batch into `self`'s flat output buffers and `PortalCache`.
+  fn build_stream_cache(
+    &mut self,
+    pull: &mut StreamPull,
+    meta: StreamOutMeta<'_>,
+  ) -> PgResult<PortalCache> {
+    if !meta.ty_li.is_empty() {
+      self.encode_flat_row_li(
+        &mut pull.row_li,
+        meta.name_li,
+        meta.ty_li,
+        meta.tymod_li,
+        meta.fmt_li,
+      )?;
+    } else {
+      self.out_row_li.clear();
+      self.col_tymod_li.clear();
+      self.col_fmt_li.clear();
+    }
+    Ok(PortalCache {
+      col_name_li: take(&mut self.col_name_li),
+      col_ty_li: take(&mut self.col_ty_li),
+      col_tymod_li: take(&mut self.col_tymod_li),
+      col_fmt_li: take(&mut self.col_fmt_li),
+      row_li: take(&mut self.out_row_li),
+      flat_buf: take(&mut self.out_flat_buf),
+      flat_span_li: take(&mut self.out_flat_span_li),
+      flat_row_cnt: take(&mut self.out_flat_row_cnt),
+      flat_col_cnt: take(&mut self.out_flat_col_cnt),
+      tag: meta.tag,
+      copy_out: None,
+      copy_in: None,
+    })
+  }
+
+  /// Runs or resumes one portal after [`Self::begin_execution`] marked it active.
   pub(super) async fn execute_portal_inner<'s>(
     &'s mut self,
     portal: &str,
@@ -28,14 +106,71 @@ impl EmbedSqlSession {
         return Err(self.remote_cancel_diag());
       }
       self.sync_plugin_scope();
-      let need_run = self
+
+      let mut streamed_this_call = false;
+      let mut stream_suspended = false;
+      let existing_stream = self
+        .portal
+        .get_mut(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
+        .stream
+        .take();
+
+      if let Some(mut stream) = existing_stream {
+        let mut pull = match self
+          .pull_portal_stream(&mut stream, max_row, budget, abort, true)
+          .await
+        {
+          Ok(pull) => pull,
+          Err(diag) => {
+            let explicit = stream.explicit;
+            drop(stream);
+            if explicit {
+              self.txn_state = TransactionStatus::FailedTransaction;
+            } else {
+              self.discard_idle_txn(budget).await;
+            }
+            return Err(diag);
+          }
+        };
+        let col_name_li = Rc::clone(&stream.col_name_li);
+        let col_ty_li = Rc::clone(&stream.col_ty_li);
+        let col_tymod_li = Rc::clone(&stream.col_tymod_li);
+        let result_fmt_li = self
+          .portal
+          .get(portal)
+          .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
+        self.reset_output();
+        stream_suspended = pull.suspended;
+        let (tag, kept_stream) = if pull.suspended {
+          (String::new(), Some(stream))
+        } else {
+          (self.finish_portal_stream(stream).await?, None)
+        };
+        let built = self.build_stream_cache(
+          &mut pull,
+          StreamOutMeta {
+            name_li: col_name_li,
+            ty_li: col_ty_li,
+            tymod_li: col_tymod_li,
+            fmt_li: &result_fmt_li,
+            tag,
+          },
+        )?;
+        if let Some(bound) = self.portal.get_mut(portal) {
+          bound.row_off = 0;
+          bound.stream = kept_stream;
+          bound.cache = Some(built);
+        }
+        streamed_this_call = true;
+      } else if self
         .portal
         .get(portal)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
         .cache
-        .is_none();
-
-      if need_run {
+        .is_none()
+      {
+        let catalog = self.catalog_snapshot(budget).await?;
         let (
           stmt_name,
           trimmed_sql,
@@ -46,7 +181,6 @@ impl EmbedSqlSession {
           col_ty_li,
           col_tymod_li,
           param_fmt_li,
-          param_val_li,
           result_fmt_li,
         ) = {
           let bound = self
@@ -83,16 +217,15 @@ impl EmbedSqlSession {
             Rc::clone(&prepared.col_ty_li),
             Rc::clone(&prepared.col_tymod_li),
             bound.param_format_li.clone(),
-            bound.param_val_li.clone(),
             bound.result_format_li.clone(),
           )
         };
+
         if can_fast_exec {
           if self.txn_state == TransactionStatus::FailedTransaction {
             return Err(failed_txn_diag());
           }
           self.reset_output();
-          let catalog = self.catalog_snapshot(budget).await?;
           let (plan, point_fast, point_update) = match cached_plan {
             Some((hit, fast, update)) => (hit, fast, update),
             None => {
@@ -114,86 +247,163 @@ impl EmbedSqlSession {
               (bound_plan, fast, update)
             }
           };
-          let param_li = if !param_val_li.is_empty() {
-            Self::decode_param_li(&catalog, &plan, &param_oid_li, &param_fmt_li, &param_val_li)?
-          } else {
-            Vec::new()
-          };
-          let outcome = self
-            .run_plan_cancellable(PlanRunReq {
-              sql: &trimmed_sql,
-              plan,
-              point_fast,
-              point_update,
-              col_name_li: Some(col_name_li),
-              col_ty_li: Some(col_ty_li),
-              col_tymod_li: Some(col_tymod_li),
-              budget,
-              abort,
-              max_row: None,
-              param_li,
-              result_fmt_li: &result_fmt_li,
-              catalog,
-            })
+          let param_li = self.decode_bound_param_li(
+            portal,
+            &catalog,
+            Some(&plan),
+            &param_oid_li,
+            &param_fmt_li,
+          )?;
+
+          if self.is_streamable_select(&plan, point_fast.as_deref(), max_row) {
+            let stream_res = async {
+              let mut stream = self
+                .open_portal_stream(PlanRunReq {
+                  sql: &trimmed_sql,
+                  plan: Rc::clone(&plan),
+                  point_fast: point_fast.clone(),
+                  point_update: point_update.clone(),
+                  col_name_li: Some(Rc::clone(&col_name_li)),
+                  col_ty_li: Some(Rc::clone(&col_ty_li)),
+                  col_tymod_li: Some(Rc::clone(&col_tymod_li)),
+                  budget,
+                  abort,
+                  max_row: (max_row > 0).then_some(max_row as usize),
+                  param_li,
+                  result_fmt_li: &result_fmt_li,
+                  catalog,
+                })
+                .await?;
+              match self
+                .pull_portal_stream(&mut stream, max_row, budget, abort, false)
+                .await
+              {
+                Ok(pull) => Ok((stream, pull)),
+                Err(diag) => {
+                  let explicit = stream.explicit;
+                  drop(stream);
+                  if explicit {
+                    self.txn_state = TransactionStatus::FailedTransaction;
+                  } else {
+                    self.discard_idle_txn(budget).await;
+                  }
+                  Err(diag)
+                }
+              }
+            }
             .await;
-          // A cached plan bound before a remote DDL hits the commit-time schema
-          // fence. On a real cluster an autocommit statement reloads the
-          // catalog, rebinds and replays once; a mock cluster and an explicit
-          // transaction keep the original diagnostic.
-          let outcome = if outcome.is_err()
-            && self.engine.real_client.is_some()
-            && self.txn_state == TransactionStatus::Idle
-            && self.stale_schema_hit
-          {
-            self.stale_schema_hit = false;
-            self.cached_catalog = None;
-            if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-              prepared.cached_plan = None;
-            }
-            self
-              .engine
-              .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-              .await
-              .map_err(store_diag)?;
-            let catalog = self.catalog_snapshot(budget).await?;
-            let entry = self.bind_cached(&catalog, &trimmed_sql)?;
-            let epoch = self.catalog_epoch();
-            if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-              prepared.cached_plan = Some(CachedPlan {
-                epoch,
-                role_id: self.auth.role_id,
-                bypass_rls: self.bypass_rls,
-                plan: Rc::clone(&entry.plan),
-                point_fast: entry.point_fast.clone(),
-                point_update: entry.point_update.clone(),
-              });
-              // The replayed plan may describe a different output after the
-              // remote DDL, so later `Execute` calls must describe it too.
-              prepared.col_name_li = Rc::clone(&entry.col_name_li);
-              prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
-              prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
-            }
-            let param_li = if !param_val_li.is_empty() {
-              Self::decode_param_li(
-                &catalog,
-                &entry.plan,
-                &param_oid_li,
-                &param_fmt_li,
-                &param_val_li,
-              )?
-            } else {
-              Vec::new()
+
+            let (stream, mut pull) = match stream_res {
+              Ok(ok) => ok,
+              Err(diag) => {
+                if self.engine.real_client.is_some()
+                  && self.txn_state == TransactionStatus::Idle
+                  && self.stale_schema_hit
+                {
+                  self.stale_schema_hit = false;
+                  self.cached_catalog = None;
+                  if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                    prepared.cached_plan = None;
+                  }
+                  self
+                    .engine
+                    .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
+                    .await
+                    .map_err(store_diag)?;
+                  let catalog = self.catalog_snapshot(budget).await?;
+                  let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+                  let epoch = self.catalog_epoch();
+                  if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                    prepared.cached_plan = Some(CachedPlan {
+                      epoch,
+                      role_id: self.auth.role_id,
+                      bypass_rls: self.bypass_rls,
+                      plan: Rc::clone(&entry.plan),
+                      point_fast: entry.point_fast.clone(),
+                      point_update: entry.point_update.clone(),
+                    });
+                    prepared.col_name_li = Rc::clone(&entry.col_name_li);
+                    prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
+                    prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
+                  }
+                  let param_li = self.decode_bound_param_li(
+                    portal,
+                    &catalog,
+                    Some(&entry.plan),
+                    &param_oid_li,
+                    &param_fmt_li,
+                  )?;
+                  self.reset_output();
+                  let mut retry_stream = self
+                    .open_portal_stream(PlanRunReq {
+                      sql: &trimmed_sql,
+                      plan: Rc::clone(&entry.plan),
+                      point_fast: entry.point_fast.clone(),
+                      point_update: entry.point_update.clone(),
+                      col_name_li: Some(Rc::clone(&entry.col_name_li)),
+                      col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+                      col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+                      budget,
+                      abort,
+                      max_row: (max_row > 0).then_some(max_row as usize),
+                      param_li,
+                      result_fmt_li: &result_fmt_li,
+                      catalog,
+                    })
+                    .await?;
+                  let pull = match self
+                    .pull_portal_stream(&mut retry_stream, max_row, budget, abort, false)
+                    .await
+                  {
+                    Ok(pull) => pull,
+                    Err(err) => {
+                      drop(retry_stream);
+                      self.discard_idle_txn(budget).await;
+                      return Err(err);
+                    }
+                  };
+                  (retry_stream, pull)
+                } else {
+                  return Err(diag);
+                }
+              }
             };
-            self.reset_output();
-            self
+
+            let out_name_li = Rc::clone(&stream.col_name_li);
+            let out_ty_li = Rc::clone(&stream.col_ty_li);
+            let out_mod_li = Rc::clone(&stream.col_tymod_li);
+            stream_suspended = pull.suspended;
+            let (tag, kept_stream) = if pull.suspended {
+              (String::new(), Some(stream))
+            } else {
+              (self.finish_portal_stream(stream).await?, None)
+            };
+            let built = self.build_stream_cache(
+              &mut pull,
+              StreamOutMeta {
+                name_li: out_name_li,
+                ty_li: out_ty_li,
+                tymod_li: out_mod_li,
+                fmt_li: &result_fmt_li,
+                tag,
+              },
+            )?;
+            if let Some(bound) = self.portal.get_mut(portal) {
+              bound.row_off = 0;
+              bound.stream = kept_stream;
+              bound.cache = Some(built);
+            }
+            streamed_this_call = true;
+          } else {
+            let outcome = self
               .run_plan_cancellable(PlanRunReq {
                 sql: &trimmed_sql,
-                plan: Rc::clone(&entry.plan),
-                point_fast: entry.point_fast.clone(),
-                point_update: entry.point_update.clone(),
-                col_name_li: Some(Rc::clone(&entry.col_name_li)),
-                col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-                col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+                plan,
+                point_fast,
+                point_update,
+                col_name_li: Some(col_name_li),
+                col_ty_li: Some(col_ty_li),
+                col_tymod_li: Some(col_tymod_li),
                 budget,
                 abort,
                 max_row: None,
@@ -201,40 +411,106 @@ impl EmbedSqlSession {
                 result_fmt_li: &result_fmt_li,
                 catalog,
               })
-              .await
-          } else {
-            outcome
-          };
-          if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
-            let _ = self.abort_statement().await;
-          }
-          outcome?;
-        } else {
-          let catalog = self.catalog_snapshot(budget).await?;
-          let param_li = if !param_val_li.is_empty() {
-            match cached_plan {
-              Some((hit, ..)) => {
-                Self::decode_param_li(&catalog, &hit, &param_oid_li, &param_fmt_li, &param_val_li)?
+              .await;
+            let outcome = if outcome.is_err()
+              && self.engine.real_client.is_some()
+              && self.txn_state == TransactionStatus::Idle
+              && self.stale_schema_hit
+            {
+              self.stale_schema_hit = false;
+              self.cached_catalog = None;
+              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                prepared.cached_plan = None;
               }
-              None => match self.bind_cached(&catalog, &trimmed_sql) {
-                Ok(entry) => Self::decode_param_li(
-                  &catalog,
-                  &entry.plan,
-                  &param_oid_li,
-                  &param_fmt_li,
-                  &param_val_li,
-                )?,
-                // Data-modifying CTEs bind only after their `RETURNING`
-                // columns are materialized, so the declared parameter types
-                // drive the initial decode.
-                Err(_) => {
-                  Self::decode_param_li_oid(&catalog, &param_oid_li, &param_fmt_li, &param_val_li)?
-                }
-              },
+              self
+                .engine
+                .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
+                .await
+                .map_err(store_diag)?;
+              let catalog = self.catalog_snapshot(budget).await?;
+              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
+              let epoch = self.catalog_epoch();
+              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
+                prepared.cached_plan = Some(CachedPlan {
+                  epoch,
+                  role_id: self.auth.role_id,
+                  bypass_rls: self.bypass_rls,
+                  plan: Rc::clone(&entry.plan),
+                  point_fast: entry.point_fast.clone(),
+                  point_update: entry.point_update.clone(),
+                });
+                prepared.col_name_li = Rc::clone(&entry.col_name_li);
+                prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
+                prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
+              }
+              let param_li = self.decode_bound_param_li(
+                portal,
+                &catalog,
+                Some(&entry.plan),
+                &param_oid_li,
+                &param_fmt_li,
+              )?;
+              self.reset_output();
+              self
+                .run_plan_cancellable(PlanRunReq {
+                  sql: &trimmed_sql,
+                  plan: Rc::clone(&entry.plan),
+                  point_fast: entry.point_fast.clone(),
+                  point_update: entry.point_update.clone(),
+                  col_name_li: Some(Rc::clone(&entry.col_name_li)),
+                  col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+                  col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+                  budget,
+                  abort,
+                  max_row: None,
+                  param_li,
+                  result_fmt_li: &result_fmt_li,
+                  catalog,
+                })
+                .await
+            } else {
+              outcome
+            };
+            if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
+              let _ = self.abort_statement().await;
             }
-          } else {
-            Vec::new()
-          };
+            outcome?;
+            let built = PortalCache {
+              col_name_li: take(&mut self.col_name_li),
+              col_ty_li: take(&mut self.col_ty_li),
+              col_tymod_li: take(&mut self.col_tymod_li),
+              col_fmt_li: take(&mut self.col_fmt_li),
+              row_li: take(&mut self.out_row_li),
+              flat_buf: take(&mut self.out_flat_buf),
+              flat_span_li: take(&mut self.out_flat_span_li),
+              flat_row_cnt: take(&mut self.out_flat_row_cnt),
+              flat_col_cnt: take(&mut self.out_flat_col_cnt),
+              tag: take(&mut self.out_tag),
+              copy_out: take(&mut self.out_copy),
+              copy_in: take(&mut self.out_copy_in),
+            };
+            if let Some(bound) = self.portal.get_mut(portal) {
+              bound.row_off = 0;
+              bound.cache = Some(built);
+            }
+          }
+        } else {
+          let bound_entry = cached_plan
+            .as_ref()
+            .map(|(hit, ..)| Rc::clone(hit))
+            .or_else(|| {
+              self
+                .bind_cached(&catalog, &trimmed_sql)
+                .ok()
+                .map(|entry| Rc::clone(&entry.plan))
+            });
+          let param_li = self.decode_bound_param_li(
+            portal,
+            &catalog,
+            bound_entry.as_deref(),
+            &param_oid_li,
+            &param_fmt_li,
+          )?;
           let result = match self.cancel_token() {
             Some(token) => {
               match select(
@@ -270,24 +546,24 @@ impl EmbedSqlSession {
             }
           };
           result?;
-        }
-        let built = PortalCache {
-          col_name_li: take(&mut self.col_name_li),
-          col_ty_li: take(&mut self.col_ty_li),
-          col_tymod_li: take(&mut self.col_tymod_li),
-          col_fmt_li: take(&mut self.col_fmt_li),
-          row_li: take(&mut self.out_row_li),
-          flat_buf: take(&mut self.out_flat_buf),
-          flat_span_li: take(&mut self.out_flat_span_li),
-          flat_row_cnt: take(&mut self.out_flat_row_cnt),
-          flat_col_cnt: take(&mut self.out_flat_col_cnt),
-          tag: take(&mut self.out_tag),
-          copy_out: take(&mut self.out_copy),
-          copy_in: take(&mut self.out_copy_in),
-        };
-        if let Some(bound) = self.portal.get_mut(portal) {
-          bound.row_off = 0;
-          bound.cache = Some(built);
+          let built = PortalCache {
+            col_name_li: take(&mut self.col_name_li),
+            col_ty_li: take(&mut self.col_ty_li),
+            col_tymod_li: take(&mut self.col_tymod_li),
+            col_fmt_li: take(&mut self.col_fmt_li),
+            row_li: take(&mut self.out_row_li),
+            flat_buf: take(&mut self.out_flat_buf),
+            flat_span_li: take(&mut self.out_flat_span_li),
+            flat_row_cnt: take(&mut self.out_flat_row_cnt),
+            flat_col_cnt: take(&mut self.out_flat_col_cnt),
+            tag: take(&mut self.out_tag),
+            copy_out: take(&mut self.out_copy),
+            copy_in: take(&mut self.out_copy_in),
+          };
+          if let Some(bound) = self.portal.get_mut(portal) {
+            bound.row_off = 0;
+            bound.cache = Some(built);
+          }
         }
       }
 
@@ -300,14 +576,18 @@ impl EmbedSqlSession {
           return Err(internal("portal cache is missing"));
         };
         let total = cache.row_cnt();
-        let offset = bound.row_off;
-        let limit = if max_row == 0 {
-          total
+        if streamed_this_call {
+          (0, total, total, stream_suspended)
         } else {
-          max_row as usize
-        };
-        let end = offset.saturating_add(limit).min(total);
-        (offset, total, end, end < total)
+          let offset = bound.row_off;
+          let limit = if max_row == 0 {
+            total
+          } else {
+            max_row as usize
+          };
+          let end = offset.saturating_add(limit).min(total);
+          (offset, total, end, end < total)
+        }
       };
       if let Some(bound) = self.portal.get_mut(portal) {
         bound.row_off = end;
