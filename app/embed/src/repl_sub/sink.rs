@@ -35,6 +35,23 @@ pub struct EmbedInboundSink {
   auto_id: Rc<AutoIdCache>,
 }
 
+/// Encodes the handle of an inbound row from its handle column type.
+///
+/// Replication must never address a row with a fabricated key: a value that
+/// cannot be encoded losslessly into the handle column type is a fault.
+fn replay_handle(meta: &TableMeta, hcol: ColId, row: &[(ColId, OwnedDatum)]) -> ReplResult<Handle> {
+  let col_ty = meta
+    .column(hcol)
+    .ok_or_else(|| ReplError::Hook(format!("missing handle column {}", hcol.get())))?
+    .pg_type;
+  let value = row
+    .iter()
+    .find(|(cid, _)| *cid == hcol)
+    .map_or(&OwnedDatum::Null, |(_, datum)| datum);
+  anydb_exec::pk_handle_of_value(value, col_ty)
+    .map_err(|err| ReplError::Hook(format!("handle encoding failed: {err}")))
+}
+
 impl EmbedInboundSink {
   /// Creates an inbound sink targeting one `(tenant_id, db_id)` database.
   #[must_use]
@@ -229,13 +246,10 @@ impl EmbedInboundSink {
       cur_meta = child_meta;
     }
     let hcol = handle_col(&cur_meta);
-    let handle = encode_pk_handle(&cur_meta, &cur_row).unwrap_or_else(|| {
-      let hval = cur_row
-        .iter()
-        .find(|(cid, _)| *cid == hcol)
-        .map_or(&OwnedDatum::Null, |(_, d)| d);
-      handle_of(hval)
-    });
+    let handle = match encode_pk_handle(&cur_meta, &cur_row) {
+      Some(handle) => handle,
+      None => replay_handle(&cur_meta, hcol, &cur_row)?,
+    };
     let store =
       TableStore::new(cur_meta.clone(), hcol).map_err(|err| ReplError::Hook(err.to_string()))?;
     Ok((cur_meta, store, handle, cur_row))
@@ -388,13 +402,10 @@ impl EmbedInboundSink {
       val_li.push((col_meta.col_id, datum));
     }
     let hcol = handle_col(meta);
-    let handle = encode_pk_handle(meta, &val_li).unwrap_or_else(|| {
-      let handle_datum = val_li
-        .iter()
-        .find(|(cid, _)| *cid == hcol)
-        .map_or(&OwnedDatum::Null, |(_, d)| d);
-      handle_of(handle_datum)
-    });
+    let handle = match encode_pk_handle(meta, &val_li) {
+      Some(handle) => handle,
+      None => replay_handle(meta, hcol, &val_li)?,
+    };
     Ok((handle, val_li))
   }
 
@@ -453,11 +464,7 @@ impl EmbedInboundSink {
     }
     // Tables without a primary key fall back to the synthetic handle column.
     let hcol = handle_col(meta);
-    let hval = val_li
-      .iter()
-      .find(|(cid, _)| *cid == hcol)
-      .map_or(&OwnedDatum::Null, |(_, datum)| datum);
-    Ok(handle_of(hval))
+    replay_handle(meta, hcol, &val_li)
   }
 }
 

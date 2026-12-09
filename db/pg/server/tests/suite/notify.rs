@@ -202,7 +202,7 @@ fn rollback_writes_nothing_and_commit_writes_atomically() {
     sender_pid, 42,
     "the sender's PID is persisted, not the listener's"
   );
-  assert_eq!(decoded_sender, Some(sender(42)));
+  assert_eq!(decoded_sender, sender(42));
   assert_eq!(notification.payload(), "kept");
 }
 
@@ -272,7 +272,7 @@ fn tagged_value_round_trips_the_sender_identity() {
   let raw = encode_notification_tagged(sender(77), &notification);
   let (sender_pid, decoded_sender, decoded) = decode_notification_tag(&raw).expect("decode");
   assert_eq!(sender_pid, 77);
-  assert_eq!(decoded_sender, Some(sender(77)));
+  assert_eq!(decoded_sender, sender(77));
   assert_eq!(decoded, notification);
 }
 

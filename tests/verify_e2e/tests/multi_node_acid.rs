@@ -60,9 +60,10 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         .await?;
       let node_b = Rc::new(node_a.clone_mock(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id);
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       assert!(
         node_b
-          .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
           .await?
       );
 
@@ -77,9 +78,10 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         "CREATE TABLE acid_rows (id int8 PRIMARY KEY, v text)",
       )
       .await?;
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       assert!(
         node_b
-          .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
           .await?
       );
 

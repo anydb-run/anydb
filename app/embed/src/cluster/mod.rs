@@ -572,24 +572,14 @@ impl NotifyListenerSpi for EmbedNotifyListener {
       let Ok((sender_pid, sender, notification)) = decode_notification_tag(value) else {
         continue;
       };
-      match sender {
-        Some(sender) => {
-          // The publisher's own core fanned the notice out synchronously at
-          // commit. Full node and core ids are compared so neither a sibling
-          // core of the same node nor a node whose low pid bits collide can be
-          // mistaken for the publisher.
-          if sender.node_id == self.engine.node_id
-            && u32::try_from(self.engine.core_id.get()).ok() == Some(sender.core_id)
-          {
-            continue;
-          }
-        }
-        // A legacy row carries no core id, so fall back to node ownership.
-        None => {
-          if self.engine.owns_backend_pid(sender_pid) {
-            continue;
-          }
-        }
+      // The publisher's own core fanned the notice out synchronously at
+      // commit. Full node and core ids are compared so neither a sibling core
+      // of the same node nor a node whose low pid bits collide can be mistaken
+      // for the publisher.
+      if sender.node_id == self.engine.node_id
+        && u32::try_from(self.engine.core_id.get()).ok() == Some(sender.core_id)
+      {
+        continue;
       }
       self.engine.tier2.deliver_from(
         sender_pid,

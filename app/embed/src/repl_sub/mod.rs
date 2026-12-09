@@ -33,7 +33,7 @@ use crate::{
   engine::{EngineCtx, SubscriptionEntry, TenantCatalog},
   sql::{
     dml_host::{coerce_for_column, col_pos_map, remap_row_if_needed},
-    exec_bridge::{encode_pk_handle, handle_col, handle_of},
+    exec_bridge::{encode_pk_handle, handle_col},
     util::unix_now_ms,
   },
   tier2::{GinDocAllocator, GinOp, GinWriteCtx, Tier2State, datum_to_part_value},

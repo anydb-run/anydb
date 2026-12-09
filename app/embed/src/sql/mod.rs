@@ -39,7 +39,7 @@ use anydb_base::{
   SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, UsageSlice,
   now_us,
 };
-use anydb_catalog::{DatabaseMeta, SchemaFence, TableMeta};
+use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
 use anydb_exec::UsageAccumulator;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
@@ -50,8 +50,8 @@ use anydb_pg_err::{
   OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
   SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION,
-  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE,
+  SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   BindReq, CLIENT_ENCODING, CopyOutStart, CopyOutStep, DATE_STYLE, DecodeBuf, ExecOutput,
@@ -700,6 +700,7 @@ mod plan_run;
 mod plugin;
 mod portal_exec;
 mod prelude;
+mod retry;
 mod session;
 mod simple_exec;
 mod spi;

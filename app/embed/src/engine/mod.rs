@@ -54,7 +54,7 @@ use anydb_kv::{
 };
 #[cfg(feature = "mock")]
 use anydb_kv::{MockCluster, MockTiKvClient};
-use anydb_pg_server::{is_local_pid, pid_core};
+use anydb_pg_server::pid_core;
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };

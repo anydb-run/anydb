@@ -1,7 +1,5 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use anydb_base::SQLSTATE_UNDEFINED_SCHEMA;
-
 use super::{prelude::*, tier2::PlSelectDesc, *};
 
 impl SqlSessionSpi for EmbedSqlSession {
@@ -238,28 +236,17 @@ impl SqlSessionSpi for EmbedSqlSession {
     let mut epoch = self.catalog_epoch();
     let mut bind_res = self.bind_cached(&catalog, text);
     // A plan cached before a remote DDL can name a dropped or newly created
-    // object (including routines). Reloading the snapshot and re-resolving
-    // turns that transient miss into a successful prepare.
+    // object (including routines). The shared recovery marks the scope stale,
+    // reloads it atomically and re-resolves the statement once.
     if let Err(diag) = &bind_res
-      && self.engine.real_client.is_some()
-      && self.txn_state == TransactionStatus::Idle
-      && (diag.sqlstate == SQLSTATE_UNDEFINED_TABLE
-        || diag.sqlstate == SQLSTATE_UNDEFINED_COLUMN
-        || diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
-        || diag.sqlstate == SQLSTATE_UNDEFINED_SCHEMA)
+      && self.stale_bind_retry(diag)
     {
-      let _ = self
-        .engine
-        .reload_db(self.auth.tenant_id, self.auth.db_id, timeout)
-        .await;
-      self.cached_catalog = None;
-      if diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION
-        && let Some(desc) = self.pl_select_describe(text)
-      {
+      let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
+      catalog = self.refresh_stale_catalog(timeout).await?;
+      if undefined_function && let Some(desc) = self.pl_select_describe(text) {
         self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
         return Ok(());
       }
-      catalog = self.catalog_snapshot(timeout).await?;
       epoch = self.catalog_epoch();
       bind_res = self.bind_cached(&catalog, text);
     }

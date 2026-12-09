@@ -13,7 +13,8 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
 use anydb_pg_binder::bind_sql;
-use anydb_pg_proto::PgResult;
+use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
+use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
 use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_sql_dialect::PgDialect;
@@ -36,7 +37,6 @@ use crate::{
     dml_host::{HnswBuffer, run_dml},
     exec_bridge::{
       BridgeCtx, StreamInit, TransitionTableMap, execute_query_plan_rc, prepare_query_stream_rc,
-      store_diag,
     },
   },
   tier2::GinPending,
@@ -415,33 +415,23 @@ impl EmbedRoutineHost {
   }
 
   /// Rebuilds the binder catalog from the live directory.
+  ///
+  /// The caller has already run `ensure_db_loaded`, so the authoritative
+  /// `DatabaseMeta` is resident; a missing row is a real database error rather
+  /// than a reason to fabricate a default descriptor.
   async fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
-    self
-      .engine
-      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, self.budget)
-      .await
-      .map_err(store_diag)?;
     let db = self
       .engine
-      .catalog
-      .get_database(self.auth.tenant_id, self.auth.db_id, self.budget)
-      .await
-      .map_err(store_diag)?
-      .unwrap_or_else(|| anydb_catalog::DatabaseMeta {
-        pg_oid: u32::try_from(self.auth.db_id.get()).unwrap_or(u32::MAX),
-        db_id: self.auth.db_id,
-        owner_role_id: self.auth.role_id,
-        name: LocalHipStr::from(self.auth.db_name.as_str()),
-        datlocale: LocalHipStr::from("C"),
-        datlocprovider: 'c',
-        encoding: 6,
-        collate: LocalHipStr::from("C"),
-        ctype: LocalHipStr::from("C"),
-        timeout_ceiling: self.auth.db_ceiling,
-        max_conn: 0,
-        is_template: false,
-        allow_connections: true,
-      });
+      .dir
+      .borrow()
+      .database_meta(self.auth.tenant_id, self.auth.db_id)
+      .cloned()
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{}\" does not exist", self.auth.db_name),
+        )
+      })?;
     Ok(Rc::new(self.engine.build_catalog_snapshot(
       self.auth.tenant_id,
       self.auth.db_id,

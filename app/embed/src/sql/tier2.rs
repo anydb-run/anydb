@@ -155,12 +155,8 @@ impl EmbedSqlSession {
         &name,
         &search_path,
       ) {
-        if self.engine.real_client.is_some() && self.txn_state == TransactionStatus::Idle {
-          let _ = self
-            .engine
-            .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-            .await;
-          self.cached_catalog = None;
+        if self.txn_state == TransactionStatus::Idle {
+          let _ = self.refresh_stale_catalog(budget).await;
         }
         if !self.engine.tier2.has_function_in(
           self.auth.tenant_id,

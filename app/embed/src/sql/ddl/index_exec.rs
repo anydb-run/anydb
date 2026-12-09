@@ -6,7 +6,6 @@
 
 use anydb_ddl::DdlExecutor;
 use anydb_kv::KvBackend;
-use anydb_plan::CatalogView;
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -21,7 +20,6 @@ pub(super) struct IndexExecReq<'a> {
   pub(super) engine: &'a EngineCtx,
   pub(super) auth: &'a SessionIdentity,
   pub(super) budget: TimeoutBudget,
-  pub(super) catalog: &'a EmbedCatalog,
   pub(super) table_meta: &'a TableMeta,
   pub(super) target_meta_li: &'a [TableMeta],
   pub(super) new_index: &'a IndexMeta,
@@ -42,7 +40,6 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
     engine,
     auth,
     budget,
-    catalog,
     table_meta,
     target_meta_li,
     new_index,
@@ -128,11 +125,6 @@ pub(super) async fn run_index_exec(req: IndexExecReq<'_>) -> PgResult<()> {
         table_meta.name.as_str(),
       )
       .map(|embed| embed.meta.clone())
-      .or_else(|| {
-        catalog
-          .table_by_id(table_meta.table_id)
-          .map(|snapshot| snapshot.meta.clone())
-      })
       .ok_or_else(|| {
         pg_error(
           SQLSTATE_UNDEFINED_TABLE,
@@ -317,11 +309,12 @@ async fn build_one(req: BuildReq<'_>) -> PgResult<anydb_ddl::CreateIndexReport> 
     Ok(report) => report,
     Err(err) => {
       // A failed online build may have persisted an intermediate state and
-      // bumped the descriptor version before rolling back. Refresh this
-      // core's catalog view so a retry does not run against a stale version
-      // and report a spurious concurrent-DDL conflict.
+      // bumped the descriptor version before rolling back. Mark the scope
+      // stale so the next entry point installs one fresh snapshot and a retry
+      // does not run against a stale version.
+      engine.mark_db_stale(auth.tenant_id, auth.db_id, 0, None);
       let _ = engine
-        .reload_db(auth.tenant_id, auth.db_id, call.budget)
+        .ensure_db_loaded(auth.tenant_id, auth.db_id, call.budget)
         .await;
       return Err(pg_error(err.sqlstate(), err.to_string()));
     }

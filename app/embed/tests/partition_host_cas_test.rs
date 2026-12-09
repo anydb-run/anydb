@@ -184,7 +184,10 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       )
       .await?;
 
-    engine.reload_db(tenant, db, TimeoutBudget::empty()).await?;
+    engine.mark_db_stale(tenant, db, 0, None);
+    engine
+      .ensure_db_loaded(tenant, db, TimeoutBudget::empty())
+      .await?;
     let mut host = EmbedPartitionHost::new(&engine, tenant.get(), db.get(), root.table_id.get());
 
     // After reload, schema_epoch must still be 1 (expected 0 must fail with actual: 1).
@@ -249,7 +252,8 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         TimeoutBudget::empty(),
       )
       .await?;
-    // Do NOT reload_db: host/dir still holds the older table_version (v), so v+1 == durable v+1.
+    // Do NOT mark the scope stale: host/dir still holds the older table_version (v),
+    // so v+1 == durable v+1.
     let err = host
       .commit_catalog(
         PartitionCatalogReq {

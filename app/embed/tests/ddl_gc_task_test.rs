@@ -9,7 +9,7 @@ use anydb_ddl::{GcDrain, GcQueue, GcTask, physical_range_li};
 use anydb_index::index_prefix;
 use anydb_kv::{GcCoordinator, KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_pg_proto::SqlSessionSpi;
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -62,7 +62,12 @@ fn stale_plan_commit_is_rejected_by_the_schema_fence() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    let err = run(&mut session, "INSERT INTO t (id) VALUES (1)")
+    // An autocommit statement retries the stale fence against a refreshed
+    // snapshot, so the fence must be observed inside an explicit transaction,
+    // where it surfaces at commit time instead of being replayed.
+    run(&mut session, "BEGIN").await?;
+    run(&mut session, "INSERT INTO t (id) VALUES (1)").await?;
+    let err = run(&mut session, "COMMIT")
       .await
       .expect_err("stale plan must be fenced");
     assert!(
@@ -401,4 +406,47 @@ fn detach_partition_keeps_the_child_table() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn autocommit_stale_plan_retries_after_catalog_refresh() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant, db) = new_session().await?;
+    run(&mut session, "CREATE TABLE t (id int8)").await?;
+    let mut meta = engine
+      .dir
+      .borrow()
+      .table(tenant, db, "t")
+      .ok_or("table missing")?
+      .meta
+      .clone();
+    meta.table_version = meta.table_version.saturating_add(1);
+    engine
+      .catalog
+      .put_table_with_ext(
+        &meta,
+        engine.db_epoch(tenant, db),
+        &TableExtList::default(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    // Autocommit must reload the stale scope and replay the statement once
+    // instead of surfacing the fence to the client.
+    run(&mut session, "INSERT INTO t (id) VALUES (1)").await?;
+    let abort = AbortSource::new();
+    let out = session
+      .execute_simple(
+        "SELECT count(*) FROM t",
+        TimeoutBudget::empty(),
+        &abort.token(),
+      )
+      .await
+      .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+    match out.first() {
+      Some(ExecOutput::RowSet(batch)) => assert_eq!(batch.row_li[0][0], Some(b"1".as_slice())),
+      other => panic!("expected a row set, got {other:?}"),
+    }
+    Ok(())
+  })
 }

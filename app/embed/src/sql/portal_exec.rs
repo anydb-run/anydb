@@ -1,6 +1,11 @@
 //! Extended-query portal execution.
 
-use super::{portal_stream::StreamPull, prelude::*, *};
+use super::{
+  portal_stream::StreamPull,
+  prelude::*,
+  retry::{StaleRebindOut, StaleRebindReq},
+  *,
+};
 
 struct StreamOutMeta<'a> {
   name_li: Rc<Vec<String>>,
@@ -19,7 +24,7 @@ impl EmbedSqlSession {
   }
 
   /// Decodes a portal's flat-buffered parameters without cloning raw byte buffers.
-  fn decode_bound_param_li(
+  pub(super) fn decode_bound_param_li(
     &self,
     portal: &str,
     catalog: &EmbedCatalog,
@@ -313,44 +318,21 @@ impl EmbedSqlSession {
             let (stream, mut pull) = match stream_res {
               Ok(ok) => ok,
               Err(diag) => {
-                if self.engine.real_client.is_some()
-                  && self.txn_state == TransactionStatus::Idle
-                  && self.stale_schema_hit
-                {
-                  self.stale_schema_hit = false;
-                  self.cached_catalog = None;
-                  if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-                    prepared.cached_plan = None;
-                  }
-                  self
-                    .engine
-                    .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-                    .await
-                    .map_err(store_diag)?;
-                  let catalog = self.catalog_snapshot(budget).await?;
-                  let entry = self.bind_cached(&catalog, &trimmed_sql)?;
-                  let epoch = self.catalog_epoch();
-                  if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-                    prepared.cached_plan = Some(CachedPlan {
-                      epoch,
-                      role_id: self.auth.role_id,
-                      bypass_rls: self.bypass_rls,
-                      plan: Rc::clone(&entry.plan),
-                      point_fast: entry.point_fast.clone(),
-                      point_update: entry.point_update.clone(),
-                    });
-                    prepared.col_name_li = Rc::clone(&entry.col_name_li);
-                    prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
-                    prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
-                  }
-                  let param_li = self.decode_bound_param_li(
-                    portal,
-                    &catalog,
-                    Some(&entry.plan),
-                    &param_oid_li,
-                    &param_fmt_li,
-                  )?;
-                  self.reset_output();
+                if self.take_stale_schema_retry() {
+                  let StaleRebindOut {
+                    entry,
+                    param_li,
+                    catalog,
+                  } = self
+                    .rebind_stale_prepared(StaleRebindReq {
+                      stmt_name: &stmt_name,
+                      sql: &trimmed_sql,
+                      portal,
+                      param_oid_li: &param_oid_li,
+                      param_fmt_li: &param_fmt_li,
+                      budget,
+                    })
+                    .await?;
                   let mut retry_stream = self
                     .open_portal_stream(PlanRunReq {
                       sql: &trimmed_sql,
@@ -430,45 +412,21 @@ impl EmbedSqlSession {
                 catalog,
               })
               .await;
-            let outcome = if outcome.is_err()
-              && self.engine.real_client.is_some()
-              && self.txn_state == TransactionStatus::Idle
-              && self.stale_schema_hit
-            {
-              self.stale_schema_hit = false;
-              self.cached_catalog = None;
-              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-                prepared.cached_plan = None;
-              }
-              self
-                .engine
-                .reload_db(self.auth.tenant_id, self.auth.db_id, budget)
-                .await
-                .map_err(store_diag)?;
-              let catalog = self.catalog_snapshot(budget).await?;
-              let entry = self.bind_cached(&catalog, &trimmed_sql)?;
-              let epoch = self.catalog_epoch();
-              if let Some(prepared) = self.prepared.get_mut(&stmt_name) {
-                prepared.cached_plan = Some(CachedPlan {
-                  epoch,
-                  role_id: self.auth.role_id,
-                  bypass_rls: self.bypass_rls,
-                  plan: Rc::clone(&entry.plan),
-                  point_fast: entry.point_fast.clone(),
-                  point_update: entry.point_update.clone(),
-                });
-                prepared.col_name_li = Rc::clone(&entry.col_name_li);
-                prepared.col_ty_li = Rc::clone(&entry.col_ty_li);
-                prepared.col_tymod_li = Rc::clone(&entry.col_tymod_li);
-              }
-              let param_li = self.decode_bound_param_li(
-                portal,
-                &catalog,
-                Some(&entry.plan),
-                &param_oid_li,
-                &param_fmt_li,
-              )?;
-              self.reset_output();
+            let outcome = if outcome.is_err() && self.take_stale_schema_retry() {
+              let StaleRebindOut {
+                entry,
+                param_li,
+                catalog,
+              } = self
+                .rebind_stale_prepared(StaleRebindReq {
+                  stmt_name: &stmt_name,
+                  sql: &trimmed_sql,
+                  portal,
+                  param_oid_li: &param_oid_li,
+                  param_fmt_li: &param_fmt_li,
+                  budget,
+                })
+                .await?;
               self
                 .run_plan_cancellable(PlanRunReq {
                   sql: &trimmed_sql,

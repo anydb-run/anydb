@@ -230,23 +230,6 @@ impl EngineCtx {
       .is_some_and(|owner| owner == core)
   }
 
-  /// Whether `pid` was allocated by a server of this compute node.
-  ///
-  /// Server pids embed the node id in the routed slot, while sessions opened
-  /// without a server use [`embedded_pid`] and carry the node id in the high
-  /// bits. Either layout lets a listener suppress its own node's echo even
-  /// after the sending backend disconnected.
-  pub(crate) fn owns_backend_pid(&self, pid: u32) -> bool {
-    if pid == 0 {
-      return false;
-    }
-    let core_cnt = self.pid_route_core_cnt.get();
-    if core_cnt == 0 {
-      return ((pid >> 16) & 0x7fff) == (self.node_id & 0x7fff);
-    }
-    is_local_pid(core_cnt, self.node_id, pid)
-  }
-
   /// Cancel token of the local backend `pid`, when it is still registered.
   pub(crate) fn session_cancel_token(&self, pid: u32) -> Option<AbortToken> {
     self

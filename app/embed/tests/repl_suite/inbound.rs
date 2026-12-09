@@ -358,3 +358,88 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
   })?;
   Ok(())
 }
+
+#[test]
+fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(EngineCtx::new_mock(&AnyDbConfig::default())?);
+    let (tenant, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(&mut session, "CREATE TABLE repl_nopk (id int8, v text)").await?;
+
+    let mut sink = EmbedInboundSink::new(
+      InboundSinkStorage {
+        cluster: engine.cluster.clone(),
+        real_client: None,
+        keyspace: engine.keyspace.clone(),
+      },
+      Rc::clone(&engine.dir),
+      tenant.tenant_id,
+      database.db_id,
+      Rc::clone(&engine.auto_id),
+    );
+    let mut state = InboundState::new(PgOutputVersion::V4);
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Begin {
+          final_lsn: 100,
+          commit_time: 1,
+          xid: 20,
+        }),
+        &mut sink,
+      )
+      .await?;
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 41,
+          nspname: "public",
+          relname: "repl_nopk",
+          replica_identity: b'd',
+          col_li: vec![
+            PgOutputColumn {
+              flag: 0,
+              name: "id",
+              data_type: 20,
+              type_modifier: -1,
+            },
+            PgOutputColumn {
+              flag: 0,
+              name: "v",
+              data_type: 25,
+              type_modifier: -1,
+            },
+          ],
+        }),
+        &mut sink,
+      )
+      .await?;
+    // The handle column of a primary-key-less table cannot be a NULL value:
+    // replication must fail instead of addressing a fabricated key.
+    let err = state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 41,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Null, TupleValue::Text(b"ok")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect_err("a NULL handle column must fail");
+    assert!(
+      err.to_string().contains("handle encoding failed"),
+      "unexpected error: {err}"
+    );
+    Ok(())
+  })
+}

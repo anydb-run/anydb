@@ -124,29 +124,6 @@ impl EngineCtx {
     Ok(true)
   }
 
-  /// Forces one database to reload from storage after a stale-schema retry.
-  ///
-  /// A forced reload follows the same atomic replacement as [`Self::ensure_db_loaded`]:
-  /// storage is read first and the resident caches are swapped in one step.
-  pub async fn reload_db(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    let start_inv_gen = self.begin_db_load(tenant_id, db_id);
-    let loaded = catalog_store::load_database(&self.catalog, tenant_id, db_id, budget).await?;
-    // Same publication barrier as [`Self::ensure_db_loaded`]: a newer
-    // generation may already be waiting to replace this snapshot.
-    hio::yield_now().await;
-    let Some(loaded) = loaded else {
-      self.finish_missing_db(tenant_id, db_id, start_inv_gen);
-      return Ok(false);
-    };
-    self.apply_loaded_db(tenant_id, db_id, loaded, start_inv_gen);
-    Ok(true)
-  }
-
   /// Evicts a scope whose storage read found no database row.
   ///
   /// A drop that happened across the read already evicted the scope and
@@ -337,7 +314,11 @@ impl EngineCtx {
   /// advanced `inv_gen` keeps the scope stale for the next entry point. Only
   /// `drop_autoid` windows are dropped eagerly because a removed or repartitioned
   /// table must not keep minting identifiers.
-  pub(crate) fn mark_db_stale(
+  ///
+  /// This is also the single recovery entry for a stale-schema retry: marking
+  /// the scope stale lets the next [`Self::ensure_db_loaded`] read one fresh
+  /// snapshot and replace the resident view atomically.
+  pub fn mark_db_stale(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,

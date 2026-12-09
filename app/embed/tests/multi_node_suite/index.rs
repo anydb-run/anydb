@@ -36,8 +36,9 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .ok_or("missing vec_docs")?;
       assert!(node_a.tier2.has_hnsw(table_id));
 
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         node_b.tier2.has_hnsw(table_id),
@@ -45,8 +46,9 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
       );
       exec(&mut sess_a, "DROP INDEX vec_docs_hnsw").await?;
 
+      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
       node_b
-        .reload_db(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         !node_b.tier2.has_hnsw(table_id),

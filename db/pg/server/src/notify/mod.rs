@@ -373,7 +373,7 @@ pub struct NotifySender {
 const NOTIFY_SENDER_TAG: u32 = u32::MAX;
 
 /// Decoded notification head: sender pid, full sender and body.
-type DecodedNotification = (u32, Option<NotifySender>, Notification);
+type DecodedNotification = (u32, NotifySender, Notification);
 
 /// Encodes one notification value with its full sender identity.
 ///
@@ -436,11 +436,7 @@ fn split_notification(raw: &[u8]) -> Result<DecodedNotification> {
     .ok_or(Error::CorruptRow("notification channel body"))?;
   let channel = from_utf8(channel).map_err(|_| Error::CorruptRow("channel text"))?;
   let payload = from_utf8(payload).map_err(|_| Error::CorruptRow("payload text"))?;
-  Ok((
-    sender.pid,
-    Some(sender),
-    Notification::new(channel, payload)?,
-  ))
+  Ok((sender.pid, sender, Notification::new(channel, payload)?))
 }
 
 /// Reads one big-endian `u32`.

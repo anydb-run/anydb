@@ -168,19 +168,24 @@ pub(crate) async fn prepare_exec_host(
   ctx: &BridgeCtx<'_>,
   plan: &PlanRef<'_>,
 ) -> PgResult<(Option<Rc<PgHost>>, Option<Rc<RefCell<SpiCache>>>)> {
-  let spi_cache = plan_uses_ext(plan).then(|| {
-    Rc::new(RefCell::new(SpiCache::new(
+  let spi_cache = if plan_uses_ext(plan) {
+    // An extension call must resolve against the real snapshot; a fabricated
+    // empty catalog would silently hide the table it needs.
+    let catalog = ctx
+      .catalog
+      .clone()
+      .ok_or_else(|| internal("extension execution requires a catalog snapshot"))?;
+    Some(Rc::new(RefCell::new(SpiCache::new(
       Rc::clone(&ctx.engine_rc),
       ctx.auth.clone(),
       ctx.bypass_rls,
-      ctx
-        .catalog
-        .clone()
-        .unwrap_or_else(|| Rc::new(EmbedCatalog::default())),
+      catalog,
       ctx.guc.clone(),
       ctx.stmt_now_micro,
-    )))
-  });
+    ))))
+  } else {
+    None
+  };
   let spi_cb = spi_cache.as_ref().map(|cache| {
     let cache = Rc::clone(cache);
     let cb: SpiExecFn = Rc::new(move |sql, read_only, max_row| {
