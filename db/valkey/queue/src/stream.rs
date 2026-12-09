@@ -12,6 +12,10 @@ use core::{
 };
 
 use ihash::HashMap;
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  byteorder::big_endian::{I64, U16, U64},
+};
 
 use crate::error::{Error, Result};
 
@@ -23,6 +27,61 @@ pub(crate) const GROUP_META_LEN: usize = 40;
 pub(crate) const CONSUMER_META_LEN: usize = 24;
 /// Byte width of the stream-specific metadata extension.
 pub(crate) const STREAM_STATE_LEN: usize = 48;
+
+/// Fixed big-endian wire form of one stream identifier.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct StreamIdWire {
+  ms: U64,
+  seq: U64,
+}
+
+/// Fixed big-endian stream state extension.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct StreamStateWire {
+  last_ms: U64,
+  last_seq: U64,
+  entries_added: U64,
+  max_deleted_ms: U64,
+  max_deleted_seq: U64,
+  group_cnt: U64,
+}
+
+/// Fixed big-endian group metadata row.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct GroupMetaWire {
+  last_ms: U64,
+  last_seq: U64,
+  entries_read: I64,
+  pel_cnt: U64,
+  consumer_cnt: U64,
+}
+
+/// Fixed big-endian consumer metadata row.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct ConsumerMetaWire {
+  seen_ms: U64,
+  active_ms: U64,
+  pel_cnt: U64,
+}
+
+/// Fixed big-endian consumer-name length of one pending row.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct PendingLen {
+  len: U16,
+}
+
+/// Fixed big-endian delivery metadata of one pending row.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct PendingDelivery {
+  delivery_ms: U64,
+  delivery_cnt: U64,
+}
 
 /// One millisecond-sequence stream identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -76,9 +135,14 @@ impl StreamId {
 
   /// Decodes one ordered key payload.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let ms = read_u64(raw, 0)?;
-    let seq = read_u64(raw, 8)?;
-    Ok(Self { ms, seq })
+    let (wire, rest) = StreamIdWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    if !rest.is_empty() {
+      return Err(Error::CorruptStream);
+    }
+    Ok(Self {
+      ms: wire.ms.get(),
+      seq: wire.seq.get(),
+    })
   }
 
   /// Successor identifier, or `None` at the maximum.
@@ -453,26 +517,30 @@ impl StreamState {
 
   /// Serializes the extension bytes.
   pub(crate) fn encode(&self) -> [u8; STREAM_STATE_LEN] {
+    let wire = StreamStateWire {
+      last_ms: U64::new(self.last_id.ms),
+      last_seq: U64::new(self.last_id.seq),
+      entries_added: U64::new(self.entries_added),
+      max_deleted_ms: U64::new(self.max_deleted_id.ms),
+      max_deleted_seq: U64::new(self.max_deleted_id.seq),
+      group_cnt: U64::new(self.group_cnt),
+    };
     let mut out = [0_u8; STREAM_STATE_LEN];
-    write_u64(&mut out, 0, self.last_id.ms);
-    write_u64(&mut out, 8, self.last_id.seq);
-    write_u64(&mut out, 16, self.entries_added);
-    write_u64(&mut out, 24, self.max_deleted_id.ms);
-    write_u64(&mut out, 32, self.max_deleted_id.seq);
-    write_u64(&mut out, 40, self.group_cnt);
+    out.copy_from_slice(wire.as_bytes());
     out
   }
 
   /// Reads the extension bytes.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != STREAM_STATE_LEN {
+    let (wire, rest) = StreamStateWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    if !rest.is_empty() {
       return Err(Error::CorruptStream);
     }
     Ok(Self {
-      last_id: StreamId::new(read_u64(raw, 0)?, read_u64(raw, 8)?),
-      entries_added: read_u64(raw, 16)?,
-      max_deleted_id: StreamId::new(read_u64(raw, 24)?, read_u64(raw, 32)?),
-      group_cnt: read_u64(raw, 40)?,
+      last_id: StreamId::new(wire.last_ms.get(), wire.last_seq.get()),
+      entries_added: wire.entries_added.get(),
+      max_deleted_id: StreamId::new(wire.max_deleted_ms.get(), wire.max_deleted_seq.get()),
+      group_cnt: wire.group_cnt.get(),
     })
   }
 }
@@ -493,25 +561,29 @@ pub(crate) struct GroupMeta {
 impl GroupMeta {
   /// Serializes the group row.
   pub(crate) fn encode(&self) -> [u8; GROUP_META_LEN] {
+    let wire = GroupMetaWire {
+      last_ms: U64::new(self.last_id.ms),
+      last_seq: U64::new(self.last_id.seq),
+      entries_read: I64::new(self.entries_read),
+      pel_cnt: U64::new(self.pel_cnt),
+      consumer_cnt: U64::new(self.consumer_cnt),
+    };
     let mut out = [0_u8; GROUP_META_LEN];
-    write_u64(&mut out, 0, self.last_id.ms);
-    write_u64(&mut out, 8, self.last_id.seq);
-    write_i64(&mut out, 16, self.entries_read);
-    write_u64(&mut out, 24, self.pel_cnt);
-    write_u64(&mut out, 32, self.consumer_cnt);
+    out.copy_from_slice(wire.as_bytes());
     out
   }
 
   /// Reads one group row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != GROUP_META_LEN {
+    let (wire, rest) = GroupMetaWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    if !rest.is_empty() {
       return Err(Error::CorruptStream);
     }
     Ok(Self {
-      last_id: StreamId::new(read_u64(raw, 0)?, read_u64(raw, 8)?),
-      entries_read: read_i64(raw, 16)?,
-      pel_cnt: read_u64(raw, 24)?,
-      consumer_cnt: read_u64(raw, 32)?,
+      last_id: StreamId::new(wire.last_ms.get(), wire.last_seq.get()),
+      entries_read: wire.entries_read.get(),
+      pel_cnt: wire.pel_cnt.get(),
+      consumer_cnt: wire.consumer_cnt.get(),
     })
   }
 }
@@ -530,22 +602,26 @@ pub(crate) struct ConsumerMeta {
 impl ConsumerMeta {
   /// Serializes the consumer row.
   pub(crate) fn encode(&self) -> [u8; CONSUMER_META_LEN] {
+    let wire = ConsumerMetaWire {
+      seen_ms: U64::new(self.seen_ms),
+      active_ms: U64::new(self.active_ms),
+      pel_cnt: U64::new(self.pel_cnt),
+    };
     let mut out = [0_u8; CONSUMER_META_LEN];
-    write_u64(&mut out, 0, self.seen_ms);
-    write_u64(&mut out, 8, self.active_ms);
-    write_u64(&mut out, 16, self.pel_cnt);
+    out.copy_from_slice(wire.as_bytes());
     out
   }
 
   /// Reads one consumer row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    if raw.len() != CONSUMER_META_LEN {
+    let (wire, rest) = ConsumerMetaWire::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    if !rest.is_empty() {
       return Err(Error::CorruptStream);
     }
     Ok(Self {
-      seen_ms: read_u64(raw, 0)?,
-      active_ms: read_u64(raw, 8)?,
-      pel_cnt: read_u64(raw, 16)?,
+      seen_ms: wire.seen_ms.get(),
+      active_ms: wire.active_ms.get(),
+      pel_cnt: wire.pel_cnt.get(),
     })
   }
 }
@@ -565,26 +641,36 @@ impl PendingMeta {
   /// Serializes the pending row.
   pub(crate) fn encode(&self) -> Result<Vec<u8>> {
     let len = u16::try_from(self.consumer.len()).map_err(|_| Error::BadOption)?;
+    let delivery = PendingDelivery {
+      delivery_ms: U64::new(self.delivery_ms),
+      delivery_cnt: U64::new(self.delivery_cnt),
+    };
     let mut out = Vec::with_capacity(2 + self.consumer.len() + 16);
-    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(PendingLen { len: U16::new(len) }.as_bytes());
     out.extend_from_slice(&self.consumer);
-    out.extend_from_slice(&self.delivery_ms.to_be_bytes());
-    out.extend_from_slice(&self.delivery_cnt.to_be_bytes());
+    out.extend_from_slice(delivery.as_bytes());
     Ok(out)
   }
 
   /// Reads one pending row.
   pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-    let len = usize::from(read_u16(raw, 0)?);
-    let consumer_end = 2_usize.checked_add(len).ok_or(Error::CorruptStream)?;
+    let (head, body) = PendingLen::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+    let len = usize::from(head.len.get());
+    let consumer_end = len.checked_add(2).ok_or(Error::CorruptStream)?;
     let consumer = raw
       .get(2..consumer_end)
       .ok_or(Error::CorruptStream)?
       .to_vec();
+    let tail = body.get(len..).ok_or(Error::CorruptStream)?;
+    let (delivery, rest) =
+      PendingDelivery::ref_from_prefix(tail).map_err(|_| Error::CorruptStream)?;
+    if !rest.is_empty() {
+      return Err(Error::CorruptStream);
+    }
     Ok(Self {
       consumer,
-      delivery_ms: read_u64(raw, consumer_end)?,
-      delivery_cnt: read_u64(raw, consumer_end + 8)?,
+      delivery_ms: delivery.delivery_ms.get(),
+      delivery_cnt: delivery.delivery_cnt.get(),
     })
   }
 }
@@ -592,9 +678,12 @@ impl PendingMeta {
 /// Encodes one identifier into its ordered 16-byte payload.
 #[inline]
 pub(crate) fn encode_id(id: StreamId) -> [u8; STREAM_ID_LEN] {
+  let wire = StreamIdWire {
+    ms: U64::new(id.ms),
+    seq: U64::new(id.seq),
+  };
   let mut out = [0_u8; STREAM_ID_LEN];
-  write_u64(&mut out, 0, id.ms);
-  write_u64(&mut out, 8, id.seq);
+  out.copy_from_slice(wire.as_bytes());
   out
 }
 
@@ -643,42 +732,7 @@ fn parse_u64(raw: &[u8]) -> Result<u64> {
 
 pub(crate) fn read_u16(raw: &[u8], off: usize) -> Result<u16> {
   let end = off.checked_add(2).ok_or(Error::CorruptStream)?;
-  let raw: [u8; 2] = raw
-    .get(off..end)
-    .ok_or(Error::CorruptStream)?
-    .try_into()
-    .map_err(|_| Error::CorruptStream)?;
-  Ok(u16::from_be_bytes(raw))
-}
-
-fn read_u64(raw: &[u8], off: usize) -> Result<u64> {
-  let end = off.checked_add(8).ok_or(Error::CorruptStream)?;
-  let raw: [u8; 8] = raw
-    .get(off..end)
-    .ok_or(Error::CorruptStream)?
-    .try_into()
-    .map_err(|_| Error::CorruptStream)?;
-  Ok(u64::from_be_bytes(raw))
-}
-
-fn read_i64(raw: &[u8], off: usize) -> Result<i64> {
-  let end = off.checked_add(8).ok_or(Error::CorruptStream)?;
-  let raw: [u8; 8] = raw
-    .get(off..end)
-    .ok_or(Error::CorruptStream)?
-    .try_into()
-    .map_err(|_| Error::CorruptStream)?;
-  Ok(i64::from_be_bytes(raw))
-}
-
-fn write_u64(out: &mut [u8], off: usize, value: u64) {
-  if let Some(slot) = out.get_mut(off..off + 8) {
-    slot.copy_from_slice(&value.to_be_bytes());
-  }
-}
-
-fn write_i64(out: &mut [u8], off: usize, value: i64) {
-  if let Some(slot) = out.get_mut(off..off + 8) {
-    slot.copy_from_slice(&value.to_be_bytes());
-  }
+  let raw = raw.get(off..end).ok_or(Error::CorruptStream)?;
+  let (head, _) = PendingLen::ref_from_prefix(raw).map_err(|_| Error::CorruptStream)?;
+  Ok(head.len.get())
 }

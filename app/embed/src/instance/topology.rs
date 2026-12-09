@@ -28,14 +28,14 @@ use hio_sync::AbortSource;
 
 use super::{
   DEFAULT_DATABASE, DEFAULT_PG_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT, DEFAULT_TEST_DATABASE,
-  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS,
-  advance_drain_queue, cdc,
+  GC_ADVANCE_TTL_MS, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, USAGE_PRUNE_INTERVAL_MS, cdc,
 };
 use crate::{
   cluster::NODE_LEASE_TTL_MS,
   config::AnyDbConfig,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
+  runtime::{cdc::coalesce_batch_invalidation_li, gc::advance_gc_queue},
   sql::util::unix_now_ms,
 };
 
@@ -458,7 +458,7 @@ fn drain_source_invalidation(
     let _ = engine.apply_invalidation(invalidation);
     let _ = watch.publish_invalidation(invalidation.key, invalidation.commit_ts);
   }
-  if watch.has_pending().unwrap_or(false) {
+  if watch.has_pending() {
     let _ = watch.pump(DEFAULT_PENDING_CAP);
   }
 }
@@ -584,7 +584,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
     };
     match polled {
       Ok(Some(batch)) => {
-        cdc::coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+        coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
         for &(key, commit_ts) in &coalesced_li {
           engine.apply_cdc_invalidation(key, None, commit_ts);
           let _ = watch.publish_invalidation(key, commit_ts);
@@ -663,7 +663,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
           };
           match (&engine.real_pd, &engine.backend) {
             (Some(pd), _) => {
-              let _ = advance_drain_queue(
+              let _ = advance_gc_queue(
                 engine.gc_queue(),
                 &gc,
                 pd.as_ref(),
@@ -675,7 +675,7 @@ async fn infra_core(cfg: &AnyDbConfig, input: &InfraInput<'_>) -> CoreResult<(),
             }
             #[cfg(feature = "mock")]
             (None, KvBackend::Mock(client)) => {
-              let _ = advance_drain_queue(
+              let _ = advance_gc_queue(
                 engine.gc_queue(),
                 &gc,
                 client.cluster(),

@@ -14,7 +14,6 @@ mod subscription;
 mod table;
 mod tenant;
 mod util;
-mod wake;
 
 use core::cell::{Cell, RefCell};
 use std::{
@@ -38,8 +37,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
-  DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, MetaKind, ReplicaIdentity, SchemaFence,
-  SchemaValidator, TableExtList, TableMeta, TenantPolicy,
+  DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, MeshLockWake, MetaKind, ReplicaIdentity,
+  SchemaFence, SchemaValidator, TableExtList, TableMeta, TenantPolicy,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::{AutoIdCache, ExecContext, NoSysViewProvider};
@@ -83,7 +82,6 @@ pub use util::seed_id;
 #[cfg(feature = "mock")]
 pub(crate) use util::{mock_backend, resolve_mock_keyspace};
 pub(crate) use util::{overload_match_score, seed_oid, unique_node_id};
-pub(crate) use wake::LocalLockWake;
 
 use crate::{
   auth::{EmbedTenantPlane, TenantSnapshot},
@@ -461,7 +459,7 @@ pub struct EngineCtx {
   /// this handle only tracks the leases those sessions currently hold.
   pub advisory: Rc<AdvisoryLockManager<KvBackend>>,
   /// Local release signal woken by every advisory unlock of this process.
-  pub(crate) lock_wake: Rc<LocalLockWake>,
+  pub(crate) lock_wake: Rc<MeshLockWake>,
   /// Cached cluster activity and replication rows.
   pub cluster_view: RefCell<ClusterViewState>,
   /// Backend signals staged for the asynchronous catalog writer.

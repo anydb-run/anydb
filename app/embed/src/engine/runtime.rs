@@ -96,7 +96,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
-      lock_wake: Rc::new(LocalLockWake::new()),
+      lock_wake: Rc::new(MeshLockWake::new()?),
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
@@ -233,7 +233,7 @@ impl EngineCtx {
       usage_committed: RefCell::new(BTreeMap::new()),
       tier2: Tier2State::new(),
       advisory,
-      lock_wake: Rc::new(LocalLockWake::new()),
+      lock_wake: Rc::new(MeshLockWake::new()?),
       cluster_view: RefCell::new(ClusterViewState::default()),
       signal_li: Rc::new(RefCell::new(Vec::new())),
       activity_map: RefCell::new(HashMap::default()),
@@ -277,11 +277,11 @@ impl EngineCtx {
   /// Returns a catalog or auto-increment configuration failure.
   #[cfg(feature = "mock")]
   pub fn clone_mock_node(&self, cfg: &AnyDbConfig) -> Result<Self> {
-    self.clone_mock_with_wake(cfg, Rc::new(LocalLockWake::new()))
+    self.clone_mock_with_wake(cfg, Rc::new(MeshLockWake::new()?))
   }
 
   #[cfg(feature = "mock")]
-  fn clone_mock_with_wake(&self, cfg: &AnyDbConfig, lock_wake: Rc<LocalLockWake>) -> Result<Self> {
+  fn clone_mock_with_wake(&self, cfg: &AnyDbConfig, lock_wake: Rc<MeshLockWake>) -> Result<Self> {
     let cluster = match self.mock_cluster() {
       Some(cluster) => cluster.clone(),
       None => {

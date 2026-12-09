@@ -23,7 +23,7 @@ use anydb_kv::{KvClient, KvError};
 use hio::{sync::Notify, time::timeout};
 use ihash::{HashMap, HashSet};
 use state::{ClearClass, HeldKey, HeldLock};
-pub use state::{LockMode, LockReq, LockWake};
+pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result};
 

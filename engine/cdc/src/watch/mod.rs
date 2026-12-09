@@ -27,8 +27,6 @@ use core::result::Result as CoreResult;
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
 use hio::chan::{AsyncRx, RecvErr, spsc};
 
-use crate::Result;
-
 mod deliver;
 mod router;
 mod state;
@@ -313,22 +311,16 @@ impl WatchWorker {
     self.rx.recv().await
   }
 
-  /// Drains up to `max` events delivered to this core.
-  ///
-  /// # Errors
-  ///
-  /// Currently infallible; the signature reserves room for a transport failure.
-  pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> Result<usize> {
-    Ok(self.rx.try_recv_batch(out_li, max))
+  /// Drains up to `max` events delivered to this core and returns how many
+  /// events the local ring held.
+  pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> usize {
+    self.rx.try_recv_batch(out_li, max)
   }
 
   /// Whether this core has a queued event.
-  ///
-  /// # Errors
-  ///
-  /// Currently infallible; the signature reserves room for a transport failure.
-  pub fn has_pending(&self) -> Result<bool> {
-    Ok(!self.rx.is_empty())
+  #[inline]
+  pub fn has_pending(&self) -> bool {
+    !self.rx.is_empty()
   }
 }
 

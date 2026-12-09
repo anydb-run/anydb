@@ -19,44 +19,43 @@ all = ["pg", "mariadb", "oracle", "valkey", "builtin_all", "pg_abi"]
 # Deterministic in-process TiKV/PD simulator. The daemon disables defaults, so
 # release builds of `anydb_srv` never compile the mock cluster.
 mock = ["anydb_kv/mock", "anydb_store/mock", "anydb_mariadb_server?/mock"]
-# The shared SQL stack, FTS and partition engines are only reachable through
-# the PostgreSQL protocol modules today, so they stay behind `pg` until the
-# MariaDB and Oracle executors land.
-pg = [
-  "dep:anydb_cdc",
-  "dep:anydb_parser",
+# Protocol-neutral SQL stack shared by the PostgreSQL, MariaDB and Oracle
+# executors. The PostgreSQL-only parser, system view and PL/pgSQL crates stay
+# behind `pg`.
+sql = [
+  "dep:anydb_sql_dialect",
+  "dep:anydb_sql_ir",
   "dep:anydb_plan",
-  "dep:anydb_gen",
   "dep:anydb_exec",
-  "dep:anydb_sysview",
-  "dep:anydb_plpgsql",
+  "dep:anydb_expr",
+  "dep:anydb_gen",
   "dep:anydb_sql_vm",
   "dep:anydb_trigger",
   "dep:anydb_fts",
+  "dep:anydb_fts_core",
   "dep:anydb_partition",
+  "dep:anydb_index",
+  "dep:anydb_tuple",
+  "dep:anydb_kv_proto",
+  "dep:itoa",
+  "dep:zmij"
+]
+pg = [
+  "sql",
+  "dep:anydb_parser",
+  "dep:anydb_sysview",
+  "dep:anydb_plpgsql",
   "dep:anydb_pg_err",
   "dep:anydb_pg_proto",
   "dep:anydb_pg_repl",
   "dep:anydb_pg_binder",
   "dep:anydb_pg_server",
-  "dep:anydb_sql_dialect",
-  "dep:anydb_sql_ir",
   "dep:anydb_plugin",
   "dep:anydb_plugin_spi",
-  "dep:anydb_expr",
-  "anydb_expr?/pg",
-  "dep:anydb_fts_core",
-  "dep:anydb_index",
-  "dep:anydb_kv_proto",
-  "dep:anydb_tuple",
-  "dep:hio",
-  "dep:hipstr",
-  "dep:ihash",
-  "dep:itoa",
-  "dep:log",
-  "dep:zmij"
+  "anydb_expr?/pg"
 ]
 mariadb = [
+  "sql",
   "dep:anydb_mariadb_err",
   "dep:anydb_mariadb_proto",
   "dep:anydb_mariadb_parser",
@@ -66,6 +65,7 @@ mariadb = [
   "dep:anydb_mariadb_server"
 ]
 oracle = [
+  "sql",
   "dep:anydb_oracle_err",
   "dep:anydb_oracle_parser",
   "dep:anydb_oracle_plsql",
@@ -109,19 +109,19 @@ hstore = ["anydb_plugin?/hstore"]
 [dependencies]
 # `hio_time` has no standalone crate: the facade exposes the clock and timers
 # as `hio::time`.
-hio = { workspace = true, default-features = false, optional = true, features = ["chan", "fs", "sync", "mesh"] }
+hio = { workspace = true, default-features = false, features = ["chan", "fs", "sync", "mesh"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
-hipstr = { version = "0.8.2", optional = true }
-ihash = { version = "0.2.5", optional = true }
+hipstr = "0.8.2"
+ihash = "0.2.5"
 itoa = { version = "1.0.19", optional = true }
-log = { version = "0.4.35", optional = true }
+log = "0.4.35"
 zmij = { version = "1.0.23", optional = true }
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_tuple = { workspace = true, optional = true }
-anydb_cdc = { workspace = true, optional = true }
+anydb_cdc.workspace = true
 anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec = { workspace = true, optional = true }
@@ -483,3 +483,10 @@ required-features = ["pg", "mock"]
 name = "schema_fence_lease_test"
 path = "tests/schema_fence_lease_test.rs"
 required-features = ["pg", "mock"]
+
+# Protocol-neutral cluster runtime: no PostgreSQL (or any engine) feature is
+# required, so the same suite must build under mariadb, oracle, valkey and pg.
+[[test]]
+name = "core_cluster_runtime_test"
+path = "tests/core_cluster_runtime_test.rs"
+required-features = ["mock"]

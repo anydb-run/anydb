@@ -22,7 +22,7 @@ mod txn;
 mod validator;
 pub mod wire;
 
-pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake};
+pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation, MetaStream};
 pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair};
 pub use error::{Error, Result};

@@ -341,7 +341,5 @@ fn read_stream_consumer(
 
 /// Decodes one 16-byte big-endian stream identifier.
 fn stream_id_of(raw: &[u8]) -> Result<StreamId> {
-  let ms = u64::from_be_bytes(raw[..8].try_into().map_err(|_| Error::Corrupt)?);
-  let seq = u64::from_be_bytes(raw[8..].try_into().map_err(|_| Error::Corrupt)?);
-  Ok(StreamId::new(ms, seq))
+  StreamId::from_wire(raw)
 }

@@ -18,12 +18,17 @@ pub mod config;
 pub mod error;
 pub mod metric;
 pub mod module;
+pub mod runtime;
 
+#[cfg(feature = "sql")]
+pub mod sql_runtime;
 // The native C-ABI host is only reachable through `plugin_host` on the
 // PostgreSQL path, but the Cargo feature still links the crate when `pg` is
 // disabled; bind it so the dependency stays intentional in every feature set.
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi as _;
+#[cfg(feature = "sql")]
+pub use sql_runtime::SqlRuntimeEnv;
 
 #[cfg(feature = "pg")]
 pub mod auth;
@@ -77,5 +82,6 @@ pub use module::{MariaDbModule, mariadb_server};
 pub use repl::EmbedReplBackend;
 #[cfg(feature = "pg")]
 pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, InboundSinkStorage, parse_conninfo};
+pub use runtime::{CoreClusterRuntime, CoreKeyspaceSet, RuntimeCdcFeed, SafePointRegistration};
 #[cfg(feature = "pg")]
 pub use sql::{EmbedSqlSession, EmbedTable, QueryOutcome};

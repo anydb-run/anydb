@@ -22,3 +22,4 @@ anydb_valkey_proto.workspace = true
 anydb_valkey_store.workspace = true
 hio_sync.workspace = true
 thiserror = "2.0.21"
+zerocopy.workspace = true

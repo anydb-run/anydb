@@ -5,30 +5,28 @@ mod cdc;
 mod session;
 mod topology;
 
-use core::{cell::RefCell, mem::take};
+use core::cell::RefCell;
 use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
-use anydb_cdc::{
-  ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchRouter, WatchWorker,
-};
-use anydb_ddl::{GcAdvance, GcQueue, GcRun, Result as DdlResult};
+use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
+use anydb_ddl::{GcAdvance, GcQueue};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
-use anydb_kv::{GcCoordinator, GcPd, KvBackend, KvClient};
+use anydb_kv::{GcCoordinator, KvBackend};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{TiKvUsageStore, UsageCollector, UsageRollup, UsageSink, channel_pair};
-use cdc::CdcFeed;
 use hio::{
-  Either, IoResult, RemoteWake,
+  Either,
   chan::{AsyncRx, MAsyncRx, MAsyncTx, mpmc, mpsc},
   select, spawn_local,
   time::sleep,
   topo::{Placement, Topology, pin_verify, probe},
 };
-use hio_sync::{AbortSource, AbortToken};
+use hio_mesh::{MeshError, MeshSpscMatrix};
+use hio_sync::AbortSource;
 pub use session::{SessionHandle, own_output};
 use topology::{
   CONTROL_RING_CAP, MESH_RING_CAP, USAGE_FLUSH_TIMEOUT_MS, USAGE_RING_CAP, usage_flush_budget,
@@ -44,6 +42,7 @@ use crate::{
   config::AnyDbConfig,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   error::{Error, Result},
+  runtime::{RuntimeCdcFeed, cdc::coalesce_batch_invalidation_li, gc::advance_gc_queue},
   sql::util::unix_now_ms,
 };
 
@@ -65,20 +64,6 @@ pub const DEFAULT_TEST_DATABASE: &str = "test";
 pub const DEFAULT_ROLE: &str = "anydb";
 /// Interval between retention prunes of the in-memory usage rollup.
 pub(crate) const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
-
-/// Wake handle for the in-process watcher.
-///
-/// The embedded instance simulates worker rings on one reactor, so an
-/// invalidation never parks a real executor and the wake is a no-op.
-#[derive(Debug, Clone, Copy, Default)]
-struct NoopWake;
-
-impl RemoteWake for NoopWake {
-  #[inline]
-  fn wake(&self) -> IoResult<()> {
-    Ok(())
-  }
-}
 
 /// Worker request forwarded to the Infra core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,10 +133,12 @@ pub struct AnyDbInstance {
   auth: PgTenantAuth,
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
-  /// Invalidation router of the Infra core.
-  watch: WatchRouter<NoopWake>,
-  /// One owned invalidation endpoint per virtual SQL worker.
-  worker_watch_li: Vec<WatchWorker>,
+  /// Directed invalidation mesh of the Infra core.
+  watch: MeshSpscMatrix<WatchEvent>,
+  /// Per-core merged full-invalidation marks of a full ring.
+  watch_dirty_li: Vec<Option<Tso>>,
+  /// Key events that could not enter a full ring, retried on the next tick.
+  watch_retry_li: Vec<(usize, WatchEvent)>,
   /// Number of invalidation messages the Infra core published.
   invalidation_cnt: u64,
   /// Worker sink of this instance's own usage ring.
@@ -169,7 +156,7 @@ pub struct AnyDbInstance {
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Catalog CDC feed of the Infra core.
-  cdc: Option<CdcFeed>,
+  cdc: Option<RuntimeCdcFeed>,
   /// Last commit timestamp consumed from the feed.
   cdc_checkpoint: u64,
   /// Monotonic lease epoch held by the embedded coordinator.
@@ -249,11 +236,8 @@ impl AnyDbInstance {
     let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_TENANT))?;
     let default_auth = session_auth(&tenant, &database, &role);
     let default_bypass_rls = role.bypass_rls;
-    let watcher = ChangeWatcher::new(0, vec![NoopWake; core_li.len()], MESH_RING_CAP)?;
-    let (mut watch, worker_watch_li) = watcher.split()?;
-    for core in 1..core_li.len() {
-      watch.watch_sys_meta(core, Vec::new())?;
-    }
+    let watch = MeshSpscMatrix::new(core_li.len(), MESH_RING_CAP)?;
+    let watch_dirty_li = vec![None; core_li.len()];
     let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
     let usage_sink = usage_sender.sink();
     engine.set_usage_sink(usage_sink.clone());
@@ -296,7 +280,8 @@ impl AnyDbInstance {
       default_auth,
       default_bypass_rls,
       watch,
-      worker_watch_li,
+      watch_dirty_li,
+      watch_retry_li: Vec::new(),
       invalidation_cnt: 0,
       usage_sink,
       usage_collector,
@@ -377,18 +362,75 @@ impl AnyDbInstance {
   }
 
   /// Publishes one compact invalidation to every worker core.
+  ///
+  /// A full worker ring records one merged `All` mark instead of dropping the
+  /// event; the mark is flushed before the next publication or Infra tick, so
+  /// the slow core observes the full invalidation as soon as it recovers.
   fn publish_key(&mut self, key: InvalidationKey, commit_ts: Tso) -> usize {
-    match self.watch.publish_invalidation(key, commit_ts) {
-      Ok(report) => {
-        self.invalidation_cnt = self
-          .invalidation_cnt
-          .saturating_add(u64::try_from(report.queued_core_cnt).unwrap_or(u64::MAX));
-        report.queued_core_cnt
+    let mut queued = self.flush_dirty();
+    let event = WatchEvent {
+      payload: WatchPayload::Invalidation(key),
+      resolved_ts: commit_ts,
+      kind: WatchKind::SysMeta,
+    };
+    for core in 1..self.watch.core_cnt() {
+      match self.watch.try_push(0, core, event.clone()) {
+        Ok(()) => queued = queued.saturating_add(1),
+        Err((_, MeshError::QueueFull { .. })) => {
+          merge_dirty(&mut self.watch_dirty_li, core, commit_ts);
+        }
+        Err((..)) => {}
       }
-      // The router keeps the unfinished targets for a later retry, so a full
-      // ring is never a dropped invalidation.
-      Err(_) => 0,
     }
+    self.invalidation_cnt = self
+      .invalidation_cnt
+      .saturating_add(u64::try_from(queued).unwrap_or(u64::MAX));
+    queued
+  }
+
+  /// Flushes the merged `All` mark of every worker whose ring recovered.
+  fn flush_dirty(&mut self) -> usize {
+    let mut queued = 0_usize;
+    for core in 0..self.watch_dirty_li.len() {
+      let Some(resolved_ts) = self.watch_dirty_li[core] else {
+        continue;
+      };
+      let event = WatchEvent {
+        payload: WatchPayload::Invalidation(InvalidationKey::All),
+        resolved_ts,
+        kind: WatchKind::SysMeta,
+      };
+      match self.watch.try_push(0, core, event) {
+        Ok(()) => {
+          self.watch_dirty_li[core] = None;
+          queued = queued.saturating_add(1);
+        }
+        Err((_, MeshError::QueueFull { .. })) => {}
+        Err((..)) => {
+          self.watch_dirty_li[core] = None;
+        }
+      }
+    }
+    queued
+  }
+
+  /// Retries key events that could not enter a full worker ring.
+  fn flush_retry(&mut self) -> usize {
+    let mut queued = 0_usize;
+    let mut left = Vec::with_capacity(self.watch_retry_li.len());
+    for (core, event) in self.watch_retry_li.drain(..) {
+      match self.watch.try_push(0, core, event) {
+        Ok(()) => queued = queued.saturating_add(1),
+        Err((event, _)) => left.push((core, event)),
+      }
+    }
+    self.watch_retry_li = left;
+    queued
+  }
+
+  /// Pumps the overflow retry buffer and every merged dirty mark.
+  fn pump_watch(&mut self) -> usize {
+    self.flush_dirty().saturating_add(self.flush_retry())
   }
 
   /// Number of invalidation messages the Infra core published.
@@ -409,13 +451,7 @@ impl AnyDbInstance {
   /// Drains every watch event parked for one SQL worker.
   pub fn drain_watch(&self, core: usize) -> Vec<WatchEvent> {
     let mut out_li = Vec::new();
-    if let Some(worker) = self
-      .worker_watch_li
-      .iter()
-      .find(|worker| worker.core() == core)
-    {
-      let _ = worker.drain(&mut out_li, usize::MAX);
-    }
+    let _ = self.watch.drain_to(core, &mut out_li, usize::MAX);
     out_li
   }
 
@@ -507,7 +543,7 @@ impl AnyDbInstance {
     };
     match polled {
       Ok(Some(batch)) => {
-        cdc::coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+        coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
         for &(key, commit_ts) in &coalesced_li {
           self.engine.apply_cdc_invalidation(key, None, commit_ts);
           sent = sent.saturating_add(self.publish_key(key, commit_ts));
@@ -517,9 +553,7 @@ impl AnyDbInstance {
       Ok(None) => {}
       Err(err) => return Err(self.recover_cdc(err)),
     }
-    if self.watch.has_pending().unwrap_or(false) {
-      let _ = self.watch.pump(DEFAULT_PENDING_CAP);
-    }
+    self.pump_watch();
     let _ = self.flush_usage_store().await?;
     for req in self.drain_worker_req() {
       if req.kind == 3 {
@@ -565,7 +599,7 @@ impl AnyDbInstance {
           let abort = self.usage_abort.token();
           match (&self.engine.real_pd, &self.engine.backend) {
             (Some(pd), _) => {
-              let _ = advance_drain_queue(
+              let _ = advance_gc_queue(
                 self.engine.gc_queue(),
                 &gc,
                 pd.as_ref(),
@@ -577,7 +611,7 @@ impl AnyDbInstance {
             }
             #[cfg(feature = "mock")]
             (None, KvBackend::Mock(client)) => {
-              let _ = advance_drain_queue(
+              let _ = advance_gc_queue(
                 self.engine.gc_queue(),
                 &gc,
                 client.cluster(),
@@ -707,28 +741,9 @@ impl Drop for AnyDbInstance {
 pub use builder::AnyDbBuilder;
 use builder::{select_core_li, session_auth};
 
-/// Advances and drains `GcQueue` without holding a `RefCell` borrow across `.await`.
-pub(crate) async fn advance_drain_queue<P: GcPd, B: KvClient>(
-  slot: &RefCell<GcQueue>,
-  gc: &GcCoordinator,
-  pd: &P,
-  backend: &B,
-  policy: GcAdvance,
-  abort: &AbortToken,
-) -> DdlResult<usize> {
-  let mut taken = take(&mut *slot.borrow_mut());
-  let res = taken
-    .advance_and_drain(
-      gc,
-      pd,
-      backend,
-      GcRun {
-        policy,
-        budget: TimeoutBudget::empty(),
-        abort,
-      },
-    )
-    .await;
-  *slot.borrow_mut() = taken;
-  res
+/// Merges one resolved timestamp into the per-core full-invalidation mark.
+fn merge_dirty(dirty_li: &mut [Option<Tso>], core: usize, resolved_ts: Tso) {
+  if let Some(slot) = dirty_li.get_mut(core) {
+    *slot = Some(slot.map_or(resolved_ts, |prev| prev.max(resolved_ts)));
+  }
 }
