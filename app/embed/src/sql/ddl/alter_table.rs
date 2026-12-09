@@ -517,7 +517,6 @@ pub(super) async fn exec_alter_table(ctx: &DdlCtx<'_, '_>, tbl: &AlterTable) -> 
             auth.db_id.get(),
             embed.meta.table_id.get(),
           );
-          host.prime_attach(candidate.bound.clone());
           part_dir
             .attach(&mut host, &[], candidate, budget)
             .await

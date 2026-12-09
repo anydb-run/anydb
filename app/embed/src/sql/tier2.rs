@@ -183,8 +183,19 @@ impl EmbedSqlSession {
         .notify_one(notification)
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       if self.txn_state == TransactionStatus::Idle {
+        // The standalone `NOTIFY` owns one implicit statement transaction, so
+        // the durable log row commits atomically with the notification instead
+        // of a separate error-swallowing auxiliary transaction.
+        let txn = pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?;
+        self.txn = Some(Rc::new(Mutex::new(txn)));
+        let Some(txn_rc) = self.txn.take() else {
+          return Err(internal("transaction was not started"));
+        };
+        if let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
+          self.notify_buf.rollback();
+          return Err(err);
+        }
         let committed = self.notify_buf.commit();
-        self.persist_notify_log(&committed).await;
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
           self.auth.tenant_id,
