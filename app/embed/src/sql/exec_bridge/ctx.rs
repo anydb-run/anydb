@@ -44,6 +44,11 @@ pub(crate) struct BridgeCtx<'a> {
   pub bypass_rls: bool,
   pub txn: Rc<Mutex<SqlTxn>>,
   pub overlay_empty: bool,
+  /// Whether the statement runs inside a client `BEGIN` block.
+  ///
+  /// A write whose index lives outside `SqlTxn`, such as HNSW, cannot be
+  /// rolled back by the transaction and is therefore rejected in this mode.
+  pub explicit_txn: bool,
   pub txn_start_ts: u64,
   /// Wall-clock timestamp captured once at statement entry, in microseconds.
   pub stmt_now_micro: i64,

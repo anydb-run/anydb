@@ -483,7 +483,7 @@ impl DmlHostSpi for ReorderedMergeHost<'_> {
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
-    _handle: &Handle,
+    _handle: IndexHandle<'_>,
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],

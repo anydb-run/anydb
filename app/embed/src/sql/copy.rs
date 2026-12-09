@@ -285,6 +285,103 @@ pub(super) fn copy_octal(raw: &[u8], start: usize) -> (u8, usize) {
   (u8::try_from(value).unwrap_or(0), used)
 }
 
+/// Decodes an RFC 4180 CSV `COPY FROM STDIN` stream into wire-ready rows.
+///
+/// Quoted fields may contain the delimiter, `""` encodes one literal quote and
+/// a quoted field may span several lines. An unquoted empty field is `NULL`; a
+/// quoted empty field is the empty string. A line containing only `\.` ends the
+/// stream, matching PostgreSQL.
+pub(super) fn decode_copy_csv(buf: &[u8], delimiter: u8, col_cnt: usize) -> PgResult<CopyRowLi> {
+  let mut out = Vec::new();
+  let mut pos = 0_usize;
+  while pos < buf.len() {
+    match buf[pos] {
+      b'\n' | b'\r' => {
+        pos += 1;
+        continue;
+      }
+      b'\\'
+        if buf.get(pos + 1) == Some(&b'.')
+          && matches!(buf.get(pos + 2), None | Some(b'\n') | Some(b'\r')) =>
+      {
+        break;
+      }
+      _ => {}
+    }
+    let mut row = Vec::with_capacity(col_cnt);
+    for col in 0..col_cnt {
+      if col > 0 {
+        if buf.get(pos) != Some(&delimiter) {
+          return Err(pg_error(
+            SQLSTATE_BAD_COPY,
+            format!("COPY row has fewer than {col_cnt} fields"),
+          ));
+        }
+        pos += 1;
+      }
+      let quoted = buf.get(pos) == Some(&b'"');
+      if quoted {
+        pos += 1;
+      }
+      let mut field = Vec::new();
+      loop {
+        let Some(&byte) = buf.get(pos) else {
+          if quoted {
+            return Err(pg_error(SQLSTATE_BAD_COPY, "unterminated CSV quoted field"));
+          }
+          break;
+        };
+        if quoted {
+          if byte != b'"' {
+            field.push(byte);
+            pos += 1;
+            continue;
+          }
+          if buf.get(pos + 1) == Some(&b'"') {
+            field.push(b'"');
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          break;
+        }
+        if byte == delimiter || byte == b'\n' {
+          break;
+        }
+        if byte == b'\r' && buf.get(pos + 1) == Some(&b'\n') {
+          break;
+        }
+        field.push(byte);
+        pos += 1;
+      }
+      row.push(if quoted || !field.is_empty() {
+        Some(field)
+      } else {
+        None
+      });
+      if col + 1 == col_cnt {
+        if buf
+          .get(pos)
+          .is_some_and(|byte| *byte != b'\r' && *byte != b'\n')
+        {
+          return Err(pg_error(
+            SQLSTATE_BAD_COPY,
+            format!("COPY row has more than {col_cnt} fields"),
+          ));
+        }
+        if buf.get(pos) == Some(&b'\r') {
+          pos += 1;
+        }
+        if buf.get(pos) == Some(&b'\n') {
+          pos += 1;
+        }
+      }
+    }
+    out.push(row);
+  }
+  Ok(out)
+}
+
 /// Decodes a PostgreSQL binary `COPY FROM STDIN` stream into wire-ready rows.
 pub(super) fn decode_copy_binary(buf: &[u8], col_cnt: usize) -> PgResult<CopyRowLi> {
   const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";

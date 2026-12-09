@@ -56,7 +56,7 @@ pub(super) fn collect_pk_handle_branch_li(
     };
     if !pk_li.contains(&cid)
       || eq_li.iter().any(|(existing, _)| *existing == cid)
-      || expr_has_column(&plan.expr, val_expr)
+      || !expr_is_const(plan, val_expr)
     {
       continue;
     }
@@ -245,7 +245,7 @@ pub(super) fn collect_binary_pred_into(
     if !matches!(
       norm_op,
       BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
-    ) || expr_has_column(&plan.expr, val_expr)
+    ) || !expr_is_const(plan, val_expr)
     {
       continue;
     }
@@ -385,10 +385,17 @@ pub(crate) fn extract_dml_pk_range_li(
   )
 }
 
+/// Selects the secondary index scan of one DML target.
+///
+/// `meta` resolves the filter slots and owns the logical index list, while
+/// `phys_meta` is the physical leaf that stores the entries. A single-leaf
+/// partitioned target therefore encodes the child prefix and the child index
+/// identifier instead of scanning the empty parent index range.
 pub(crate) fn select_dml_secondary_index(
   plan: &PlanRef<'_>,
   filter: ExprId,
   meta: &TableMeta,
+  phys_meta: &TableMeta,
   slot: &SlotValue,
   now_micro: Option<i64>,
 ) -> Option<DmlSecondaryIndex> {
@@ -398,16 +405,26 @@ pub(crate) fn select_dml_secondary_index(
     if !is_plain_btree(index) {
       continue;
     }
-    let Ok(base_prefix) = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id) else {
+    let Some(phys_index) = physical_index(phys_meta, meta, index) else {
       continue;
     };
-    let bound = build_composite_key_bound(&base_prefix, &index.key_col_li, meta, &pred_ctx, false);
+    let Some(key_col_li) = logical_key_col_li(phys_meta, &phys_index, meta) else {
+      continue;
+    };
+    let Ok(base_prefix) = index_prefix(
+      phys_meta.phys_table_id,
+      phys_index.index_id,
+      phys_meta.scope_id,
+    ) else {
+      continue;
+    };
+    let bound = build_composite_key_bound(&base_prefix, &key_col_li, meta, &pred_ctx, false);
     let score = (bound.eq_prefix_len, bound.has_range);
     if score == (0, false) {
       continue;
     }
     let cand = DmlSecondaryIndex {
-      index: index.clone(),
+      index: phys_index,
       start: bound.start.unwrap_or(base_prefix),
       stop: bound.stop.unwrap_or_default(),
     };
@@ -419,4 +436,52 @@ pub(crate) fn select_dml_secondary_index(
     }
   }
   best.map(|(_, pick)| pick)
+}
+
+/// Resolves the index a physical leaf maintains for one logical index.
+///
+/// A leaf that does not maintain the index yields `None`, so the caller keeps
+/// the safe full scan instead of probing a physical prefix with no entry.
+fn physical_index(
+  phys_meta: &TableMeta,
+  logical: &TableMeta,
+  index: &IndexMeta,
+) -> Option<IndexMeta> {
+  if phys_meta.table_id == logical.table_id {
+    return Some(index.clone());
+  }
+  phys_meta
+    .index_li
+    .iter()
+    .find(|candidate| candidate.index_id == index.index_id)
+    .or_else(|| {
+      phys_meta.index_li.iter().find(|candidate| {
+        candidate
+          .name
+          .as_str()
+          .eq_ignore_ascii_case(index.name.as_str())
+      })
+    })
+    .cloned()
+}
+
+/// Maps the key columns of a physical index back into the logical table order.
+fn logical_key_col_li(
+  phys_meta: &TableMeta,
+  phys_index: &IndexMeta,
+  logical: &TableMeta,
+) -> Option<Vec<ColId>> {
+  if phys_meta.table_id == logical.table_id {
+    return Some(phys_index.key_col_li.clone());
+  }
+  let mut out = Vec::with_capacity(phys_index.key_col_li.len());
+  for col_id in &phys_index.key_col_li {
+    let name = phys_meta.column(*col_id)?.name.as_str();
+    let mapped = logical
+      .column_li
+      .iter()
+      .find(|column| !column.dropped && column.name.as_str().eq_ignore_ascii_case(name))?;
+    out.push(mapped.col_id);
+  }
+  Some(out)
 }

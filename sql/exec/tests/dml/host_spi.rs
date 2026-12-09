@@ -117,7 +117,7 @@ impl DmlHostSpi for RecordHost<'_> {
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
-    _handle: &Handle,
+    _handle: IndexHandle<'_>,
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
@@ -441,7 +441,7 @@ impl DmlHostSpi for ReadOnlyRouteHost<'_> {
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
-    _handle: &Handle,
+    _handle: IndexHandle<'_>,
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],

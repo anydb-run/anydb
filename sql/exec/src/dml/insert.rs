@@ -136,6 +136,12 @@ impl InsertExec {
     for input_row in input_row_li {
       ctx.checkpoint().await?;
       let mut value_li = self.supplied_li(&input_row);
+      // The streaming `INSERT ... SELECT` path skips the embedding host's
+      // materialization loop, so the executor coerces every supplied value
+      // here. `VALUES` rows are already coerced and re-coercion is idempotent.
+      for (col_id, value) in &mut value_li {
+        *value = host.coerce_value(self.store.as_ref(), *col_id, value.clone())?;
+      }
       let mut full_row = self.full_row(&value_li);
       let default_nextval_li = self.default_nextval_li(&value_li);
       let auto_missing = self.auto_id.as_ref().is_some_and(|auto| {
@@ -360,7 +366,13 @@ impl InsertExec {
         &full_row
       };
       host
-        .maintain_custom_index(DmlEvent::Insert, &handle, store, None, hook_row)
+        .maintain_custom_index(
+          DmlEvent::Insert,
+          IndexHandle::new(&handle),
+          store,
+          None,
+          hook_row,
+        )
         .await?;
       host
         .capture_transition_row(DmlEvent::Insert, None, &full_row, view)

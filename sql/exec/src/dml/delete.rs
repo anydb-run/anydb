@@ -227,7 +227,7 @@ impl DeleteExec {
       host
         .maintain_custom_index(
           DmlEvent::Delete,
-          &handle,
+          IndexHandle::new(&handle),
           store,
           Some(&fresh.row),
           &old_full,

@@ -560,6 +560,25 @@ impl InsertExec {
           {
             return Err(Error::DuplicateKey);
           }
+          // The destination partition also owns text-predicate unique indexes,
+          // which the compiled probe above cannot see.
+          if host
+            .find_partial_unique(
+              &mut txn,
+              (
+                &dest.store,
+                dest_full.as_slice(),
+                dest_row.as_slice(),
+                Some(&new_handle),
+                None,
+                &[],
+              ),
+            )
+            .await?
+            .is_some()
+          {
+            return Err(Error::DuplicateKey);
+          }
           let deleted = ctx
             .race(store.delete_with_old(&mut txn, handle, Some(&fresh.raw)))
             .await?
@@ -574,7 +593,7 @@ impl InsertExec {
           host
             .maintain_custom_index(
               DmlEvent::Delete,
-              handle,
+              IndexHandle::new(handle),
               store,
               Some(&fresh.row),
               hook_new_row,
@@ -583,7 +602,7 @@ impl InsertExec {
           host
             .maintain_custom_index(
               DmlEvent::Insert,
-              &new_handle,
+              IndexHandle::new(&new_handle),
               &dest.store,
               None,
               &dest_row,
@@ -614,7 +633,7 @@ impl InsertExec {
           host
             .maintain_custom_index(
               DmlEvent::Update,
-              &updated_handle,
+              IndexHandle::moved(&updated_handle, handle),
               store,
               Some(existing_full),
               hook_new_row,

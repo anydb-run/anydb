@@ -551,15 +551,26 @@ impl SqlSessionSpi for EmbedSqlSession {
           "COPY FROM STDIN is not active",
         ));
       };
-      let binary = state.payload.binary;
-      let row_li = if binary {
-        decode_copy_binary(&state.buf, state.payload.col_cnt)?
-      } else {
-        decode_copy_text(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
-      };
-      self
-        .insert_copy_row_li(&state.payload.insert_sql, binary, &row_li, timeout, abort)
-        .await
+      let outcome = async {
+        let binary = state.payload.binary;
+        let row_li = if binary {
+          decode_copy_binary(&state.buf, state.payload.col_cnt)?
+        } else if state.payload.csv {
+          super::copy::decode_copy_csv(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
+        } else {
+          decode_copy_text(&state.buf, state.payload.delimiter, state.payload.col_cnt)?
+        };
+        self
+          .insert_copy_row_li(&state.payload.insert_sql, binary, &row_li, timeout, abort)
+          .await
+      }
+      .await;
+      // A failed `COPY` inside an explicit transaction must leave it in the
+      // failed state instead of silently accepting the next statement.
+      if outcome.is_err() && self.txn_state == TransactionStatus::InTransaction {
+        self.mark_failed().await?;
+      }
+      outcome
     })
     .await
   }

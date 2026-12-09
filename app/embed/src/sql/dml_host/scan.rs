@@ -73,8 +73,14 @@ pub(super) async fn load_dml_target_row_li(
   if allow_point_get
     && store_li.len() == 1
     && let Some(filter) = filter_opt
-    && let Some(idx_pick) =
-      select_dml_secondary_index(plan_ref, filter, table, slot, Some(now_micro))
+    && let Some(idx_pick) = select_dml_secondary_index(
+      plan_ref,
+      filter,
+      table,
+      &store_li[0].1,
+      slot,
+      Some(now_micro),
+    )
   {
     let (_, src_meta, src_store) = store_li
       .into_iter()

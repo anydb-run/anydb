@@ -54,9 +54,9 @@ pub use copy::{
 pub use ddl::{ddl_implicit_commit, ddl_post_commit, ddl_pre_commit, txn_ddl_policy};
 pub use dml::{
   AutoIdCache, BeforeOutcome, ConflictActionSpec, ConflictSpec, DeferredAutoId, DeleteCfg,
-  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHost, DmlHostSpi, InsertCfg, InsertExec,
-  MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PartitionTarget, ReturningSpec, UpdateCfg,
-  UpdateExec, defer_auto_id_default, deferred_auto_id,
+  DeleteExec, DmlCorrelatedSubquery, DmlEvent, DmlHost, DmlHostSpi, IndexHandle, InsertCfg,
+  InsertExec, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PartitionTarget, ReturningSpec,
+  UpdateCfg, UpdateExec, defer_auto_id_default, deferred_auto_id,
 };
 pub use error::{Error, Result, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_UNIQUE_VIOLATION};
 pub use eval::{

@@ -47,6 +47,34 @@ pub struct PartitionTarget {
   pub fence: SchemaFence,
 }
 
+/// Handle transition of one custom-index maintenance call.
+pub struct IndexHandle<'a> {
+  /// Handle the row is stored under after the write.
+  pub handle: &'a Handle,
+  /// Handle the row occupied before an in-place update, when it changed.
+  pub old_handle: Option<&'a Handle>,
+}
+
+impl<'a> IndexHandle<'a> {
+  /// A write that does not replace an existing handle.
+  #[inline]
+  pub const fn new(handle: &'a Handle) -> Self {
+    Self {
+      handle,
+      old_handle: None,
+    }
+  }
+
+  /// An in-place update that reports the handle it previously occupied.
+  #[inline]
+  pub const fn moved(handle: &'a Handle, old_handle: &'a Handle) -> Self {
+    Self {
+      handle,
+      old_handle: Some(old_handle),
+    }
+  }
+}
+
 /// Layout of one row handed to a host hook: `(store, projection)`.
 ///
 /// The row slots are aligned with the projection, and the store owns the
@@ -232,10 +260,12 @@ pub trait DmlHostSpi {
   /// `handle` identifies the stored row and `store` is the target that owns
   /// it, so a routed child or a clustered handle never has to be re-encoded
   /// from the row values. `new_row` is aligned with `store.full_projection()`.
+  /// A changed primary key reports the previous handle so index maintenance
+  /// can tombstone or delete the old entry.
   fn maintain_custom_index(
     &mut self,
     _event: DmlEvent,
-    _handle: &Handle,
+    _handle: IndexHandle<'_>,
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],

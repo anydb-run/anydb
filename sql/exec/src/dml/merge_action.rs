@@ -194,7 +194,7 @@ impl MergeExec {
               host
                 .maintain_custom_index(
                   DmlEvent::Delete,
-                  &old_handle,
+                  IndexHandle::new(&old_handle),
                   source_store,
                   Some(old_hook_row),
                   new_hook_row,
@@ -307,7 +307,7 @@ impl MergeExec {
           host
             .maintain_custom_index(
               DmlEvent::Delete,
-              &old_handle,
+              IndexHandle::new(&old_handle),
               src_store,
               Some(&old_full),
               &new_full,
@@ -316,7 +316,7 @@ impl MergeExec {
           host
             .maintain_custom_index(
               DmlEvent::Insert,
-              &new_handle,
+              IndexHandle::new(&new_handle),
               &target.store,
               None,
               &dest_row,
@@ -398,7 +398,7 @@ impl MergeExec {
           host
             .maintain_custom_index(
               DmlEvent::Update,
-              &updated,
+              IndexHandle::moved(&updated, &old_handle),
               store,
               Some(old_hook_row),
               new_hook_row,
@@ -578,7 +578,7 @@ impl MergeExec {
         host
           .maintain_custom_index(
             DmlEvent::Delete,
-            &handle,
+            IndexHandle::new(&handle),
             store,
             Some(old_hook_row),
             new_hook_row,
@@ -762,8 +762,9 @@ impl MergeExec {
             .insert(&mut txn, &handle, &store_value_li)
             .map_err(Error::Store)?;
         }
+        let index_handle = IndexHandle::new(&handle);
         host
-          .maintain_custom_index(DmlEvent::Insert, &handle, store, None, &store_row)
+          .maintain_custom_index(DmlEvent::Insert, index_handle, store, None, &store_row)
           .await?;
         host
           .capture_transition_row(DmlEvent::Insert, None, &new_row, row_view)
