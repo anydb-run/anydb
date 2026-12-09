@@ -476,7 +476,7 @@ pub(super) fn extract_single_pk_bound(
   let mut eq_prefix_len = 0usize;
 
   if let Some((_, val)) = pred_ctx.eq_li.iter().find(|(c, _)| *c == pk_col) {
-    let h = handle_of(val).encode_handle();
+    let h = typed_handle_of(val, pk_meta.pg_type).encode_handle();
     let mut s = h.clone();
     s.push(0);
     eq_prefix_len = 1;
@@ -533,7 +533,7 @@ pub(super) fn extract_single_pk_bound(
       && matches!(op, BinaryOp::Ge | BinaryOp::Gt)
     {
       has_range = true;
-      let bound = handle_of(val).encode_handle();
+      let bound = typed_handle_of(val, pk_meta.pg_type).encode_handle();
       if start.as_ref().is_none_or(|prev| bound > *prev) {
         start = Some(bound);
       }
@@ -550,7 +550,7 @@ pub(super) fn extract_single_pk_bound(
     && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == pk_col)
   {
     for val in val_li {
-      let h = handle_of(val).encode_handle();
+      let h = typed_handle_of(val, pk_meta.pg_type).encode_handle();
       let mut s = h.clone();
       s.push(0);
       range_li.push((Some(h), Some(s)));

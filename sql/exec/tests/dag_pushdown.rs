@@ -574,7 +574,7 @@ fn common_handle_index_scan_requests_every_handle_column() -> TestResult {
   assert_eq!(column_li[0].column_id, 1);
   assert!(!column_li[0].pk_handle);
   assert_eq!(column_li[1].column_id, 2);
-  assert!(column_li[1].pk_handle);
+  assert!(!column_li[1].pk_handle);
   assert_eq!(primary_col_id_li, &vec![2]);
   Ok(())
 }

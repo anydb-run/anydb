@@ -9,7 +9,7 @@ use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  REGION_REGROUP_MAX, TXN_PROTOCOL_VERSION, TiKvClient,
+  REGION_REGROUP_MAX, TXN_PROTOCOL_VERSION, TiKvClient, is_shared_lock_codec_err,
   retry::{
     PrewriteRegionOutcome, PrewriteShared, combined_min_commit_ts, prewrite_protocol_version,
   },
@@ -201,14 +201,7 @@ impl TiKvClient {
         out.min_commit_ts = combined_min_commit_ts(&resp_min_li, shared.req.use_async_commit);
         return Ok(out);
       };
-      // A one-phase region may already have committed, so regrouping would
-      // replay an outcome that is no longer atomic; only a plain region error
-      // before any 1PC commit is safe to retry.
-      if matches!(error, KvError::RegionError(_))
-        && out.one_pc_commit_ts == 0
-        && regrouped < REGION_REGROUP_MAX
-      {
-        regrouped = regrouped.saturating_add(1);
+      if self.should_retry_prewrite(&shared, &out, &error, &mut regrouped) {
         continue;
       }
       return Err(error);
@@ -312,7 +305,8 @@ impl TiKvClient {
           .collect::<KvResult<_>>()?;
         let sent_li = key_li.clone();
         let region_byte_cnt: usize = key_li.iter().map(Vec::len).sum();
-        let lock_op = if req.is_shared {
+        let use_shared = req.is_shared && self.transport.supports_shared_lock();
+        let lock_op = if use_shared {
           kvrpcpb::Op::SharedLock as i32
         } else {
           kvrpcpb::Op::PessimisticLock as i32
@@ -361,7 +355,7 @@ impl TiKvClient {
               |ctx| {
                 let mut attempt = call.clone();
                 let mut context = with_source(ctx, req.request_source.as_deref());
-                if req.is_shared {
+                if use_shared {
                   context.txn_protocol_version = TXN_PROTOCOL_VERSION;
                 }
                 attempt.context = Some(context);
@@ -387,6 +381,10 @@ impl TiKvClient {
                   )
                   .await,
               );
+            }
+            Err(err) if use_shared && is_shared_lock_codec_err(&err) => {
+              self.transport.disable_shared_lock();
+              continue 'regroup;
             }
             Err(err) => {
               return Err(

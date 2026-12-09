@@ -9,7 +9,7 @@ use anydb_base::TimeoutBudget;
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::{coprocessor, kvrpcpb, path};
 
-use super::{TiKvClient, retry_mode::map_retry_error, route::ReadRoute};
+use super::{TiKvClient, copr_wire_range_li, retry_mode::map_retry_error, route::ReadRoute};
 use crate::{
   error::{KvError, KvResult},
   lock::ResolvedLockCache,
@@ -159,6 +159,11 @@ impl TiKvClient {
         range.end = current.end_key.clone();
       }
     }
+    let mut wire_range_li = Vec::with_capacity(request.range_li.len().saturating_add(1));
+    for range in request.range_li {
+      wire_range_li.extend(copr_wire_range_li(range.start, range.end));
+    }
+    request.range_li = wire_range_li;
     let mut route_cfg = ReadRoute::read(mode, route.read_ts);
     route_cfg.is_retry_request = attempt != 0 || state.skipped_bucket.get();
     let mut ctx = self.context(&current, spec.budget, at, route_cfg, spec.lock_cache)?;

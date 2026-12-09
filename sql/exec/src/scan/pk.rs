@@ -273,11 +273,7 @@ pub(crate) fn column_ty(table: &TableMeta, col: ColId) -> Result<SqlType> {
 }
 
 /// Builds one `ColumnInfo` of a pushed scan.
-pub(crate) fn column_info_of(
-  table: &TableMeta,
-  col: ColId,
-  pk_handle: bool,
-) -> Result<ColumnInfo> {
+pub(crate) fn column_info_of(table: &TableMeta, col: ColId, pk_handle: bool) -> Result<ColumnInfo> {
   let field = field_type(column_ty(table, col)?);
   Ok(ColumnInfo {
     column_id: i64::from(col.get()),
@@ -324,8 +320,11 @@ pub(crate) fn index_scan_col_li(
     row_ty.push(column_ty(table, pk_col)?);
     Vec::new()
   } else {
+    // TiKV's `IndexScanExecutor` treats `pk_handle = true` as the int-handle
+    // marker and rejects requests setting both `pk_handle = true` and a
+    // non-empty `primary_column_ids` list.
     for col in primary_col_id_li {
-      column_info_li.push(column_info_of(table, *col, true)?);
+      column_info_li.push(column_info_of(table, *col, false)?);
       row_ty.push(column_ty(table, *col)?);
     }
     primary_col_id_li

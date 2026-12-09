@@ -26,7 +26,7 @@ use crate::{
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
   pd::{PdClient, TsoBatcher},
-  real::TiKvClient,
+  real::{TiKvClient, store_version_supports_shared_lock},
   region::{LocalRegionCache, RegionMeta, SingleFlight},
 };
 
@@ -99,6 +99,8 @@ struct TransportInner {
   peer_cursor: Cell<usize>,
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
   store_flight: SingleFlight<Rc<StoreConn>>,
+  /// Cleared if any non-tombstone store reports a version predating `Op::SharedLock`.
+  shared_lock_supported: Cell<bool>,
 }
 
 /// Single-core shared TiKV cluster transport.
@@ -138,6 +140,7 @@ impl TiKvTransport {
         peer_cursor: Cell::new(0),
         keyspace_map: RefCell::new(HashMap::new()),
         store_flight: SingleFlight::new(),
+        shared_lock_supported: Cell::new(true),
       }),
     }
   }
@@ -185,6 +188,11 @@ impl TiKvTransport {
 
   /// Installs the live store list used by routing and range destruction.
   pub fn with_store_li(self, store_li: Vec<metapb::Store>) -> Self {
+    for store in &store_li {
+      if store.state != metapb::StoreState::Tombstone as i32 {
+        self.observe_store_version(&store.version);
+      }
+    }
     *self.inner.store_li.borrow_mut() = store_li;
     self
   }
@@ -287,6 +295,24 @@ impl TiKvTransport {
   #[inline]
   pub fn store_conn_cnt(&self) -> usize {
     self.inner.store_map.borrow().len()
+  }
+
+  /// Whether all observed live stores support `kvrpcpb::Op::SharedLock`.
+  #[inline]
+  pub fn supports_shared_lock(&self) -> bool {
+    self.inner.shared_lock_supported.get()
+  }
+
+  /// Disables `Op::SharedLock` emission and `TXN_PROTOCOL_VERSION` for older stores.
+  #[inline]
+  pub(crate) fn disable_shared_lock(&self) {
+    self.inner.shared_lock_supported.set(false);
+  }
+
+  fn observe_store_version(&self, version: &str) {
+    if !store_version_supports_shared_lock(version) {
+      self.disable_shared_lock();
+    }
   }
 
   /// Latest `HealthFeedback.slow_score` observed from `store_id`.
@@ -523,6 +549,9 @@ impl TiKvTransport {
       && let Some(store) = pd.get_store(store_id).await?
       && !store.address.is_empty()
     {
+      if store.state != metapb::StoreState::Tombstone as i32 {
+        self.observe_store_version(&store.version);
+      }
       return Ok(Some(store.address));
     }
     if let Some(addr) = self

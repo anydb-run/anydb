@@ -1,13 +1,18 @@
-use anydb_base::{ColId, IndexId};
-use anydb_catalog::TableMeta;
-use anydb_expr::{ColumnHint, SchemaHint};
-use anydb_copr::{column_ref, compile_expr_ir, order_by};
-use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, field_type};
-use anydb_kv_proto::tipb;
-use anydb_plan::{AggItem, opt::{PushdownPlan, TiKvExec}};
-use anydb_sql_ir::SortDir;
 use core::ops::Range;
 
+use anydb_base::{ColId, IndexId};
+use anydb_catalog::TableMeta;
+use anydb_copr::{column_ref, compile_expr_ir, order_by};
+use anydb_expr::{ColumnHint, SchemaHint};
+use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, field_type};
+use anydb_kv_proto::tipb;
+use anydb_plan::{
+  AggItem,
+  opt::{PushdownPlan, TiKvExec},
+};
+use anydb_sql_ir::SortDir;
+
+use crate::scan::is_int_handle_ty;
 
 /// Compiled scan executor, one-row types and logical output width.
 type CompiledScan = (DagPlan, Vec<SqlType>, usize);
@@ -234,11 +239,15 @@ pub fn compile_dag_plan<D: SqlDialect>(
             .ok()
             .and_then(|index| plan.agg_ref_li.get(index))
             .and_then(|item_ref| plan.agg_item_li.get(*item_ref as usize))
-            .ok_or(Error::Invalid("partial aggregate reference is out of range"))?;
+            .ok_or(Error::Invalid(
+              "partial aggregate reference is out of range",
+            ))?;
           agg_compiled_li.push(compile_dag_agg::<D>(plan, item, &row_ty)?);
           let (_, ret_ty) = agg_wire(
             item.func,
-            item.arg.map_or(SqlType::Unknown, |arg| plan.expr_ty(arg).sql_type),
+            item
+              .arg
+              .map_or(SqlType::Unknown, |arg| plan.expr_ty(arg).sql_type),
           )?;
           if item.func == AggFunc::Avg {
             // `avg` expands to a `(count, sum)` pair on the wire.
@@ -304,7 +313,10 @@ pub fn compile_dag_plan<D: SqlDialect>(
   } else {
     pushdown.paging_size
   };
-  Ok(CompiledDag { plan: dag, paging_size })
+  Ok(CompiledDag {
+    plan: dag,
+    paging_size,
+  })
 }
 
 /// Builds the scan executor, the type of one scan row and the logical number
@@ -325,14 +337,23 @@ fn compile_dag_scan(
         return Err(Error::Unsupported("descending table scan has no DAG shape"));
       }
       let PlanNode::Scan(scan_node) = node else {
-        return Err(Error::Invalid("pushed table scan does not match its plan node"));
+        return Err(Error::Invalid(
+          "pushed table scan does not match its plan node",
+        ));
       };
       let col_li = dag_scan_col_li(plan, scan_node.col_li.clone())?;
       let pk_li = pk_col_li(table).unwrap_or(&[]);
+      let int_handle_col = (table.scope_id.is_none() && pk_li.len() == 1)
+        .then(|| pk_li[0])
+        .filter(|cid| {
+          table
+            .column(*cid)
+            .is_some_and(|col| is_int_handle_ty(col.pg_type))
+        });
       let mut column_info_li = Vec::with_capacity(col_li.len());
       let mut row_ty = Vec::with_capacity(col_li.len());
       for col in &col_li {
-        column_info_li.push(column_info_of(table, *col, pk_li.contains(col))?);
+        column_info_li.push(column_info_of(table, *col, int_handle_col == Some(*col))?);
         row_ty.push(column_ty(table, *col)?);
       }
       Ok((
@@ -347,8 +368,7 @@ fn compile_dag_scan(
       primary_col_id_li,
       ..
     } => {
-      let (dag, row_ty) =
-        compile_dag_index(table, node, *desc, *index_id, primary_col_id_li)?;
+      let (dag, row_ty) = compile_dag_index(table, node, *desc, *index_id, primary_col_id_li)?;
       Ok((dag, row_ty, scan_node_col_cnt(node)))
     }
     TiKvExec::IndexLookUp {
@@ -356,8 +376,7 @@ fn compile_dag_scan(
       primary_col_id_li,
       ..
     } => {
-      let (dag, row_ty) =
-        compile_dag_index(table, node, false, *index_id, primary_col_id_li)?;
+      let (dag, row_ty) = compile_dag_index(table, node, false, *index_id, primary_col_id_li)?;
       Ok((dag, row_ty, scan_node_col_cnt(node)))
     }
     _ => Err(Error::Invalid("pushed DAG does not start with a scan")),
@@ -393,7 +412,9 @@ fn compile_dag_index(
     primary_wire_li,
   );
   if desc
-    && let ExecNode::IndexScan { desc: node_desc, .. } = &mut dag.root
+    && let ExecNode::IndexScan {
+      desc: node_desc, ..
+    } = &mut dag.root
   {
     *node_desc = true;
   }

@@ -11,7 +11,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
-  TXN_PROTOCOL_VERSION, TiKvClient,
+  REGION_REGROUP_MAX, TXN_PROTOCOL_VERSION, TiKvClient, is_shared_lock_codec_err,
   route::{
     KvRoute, pick_check_secondary_lock, pick_check_txn_status, pick_commit, pick_prewrite,
     with_source,
@@ -21,7 +21,7 @@ use super::{
 use crate::{
   backend::{
     CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp, CommitReq,
-    CommitResp, KvClient, PrewriteReq, RollbackReq,
+    CommitResp, KvClient, PrewriteReq, PrewriteResp, RollbackReq,
   },
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
@@ -187,6 +187,31 @@ impl AttemptUsage {
 }
 
 impl TiKvClient {
+  /// Returns whether a failed prewrite round can disable `SharedLock` or regroup.
+  pub(super) fn should_retry_prewrite(
+    &self,
+    shared: &PrewriteShared,
+    out: &PrewriteResp,
+    error: &KvError,
+    regrouped: &mut u32,
+  ) -> bool {
+    if out.one_pc_commit_ts != 0 {
+      return false;
+    }
+    if shared.txn_protocol_version != 0
+      && self.transport.supports_shared_lock()
+      && is_shared_lock_codec_err(error)
+    {
+      self.transport.disable_shared_lock();
+      return true;
+    }
+    if matches!(error, KvError::RegionError(_)) && *regrouped < REGION_REGROUP_MAX {
+      *regrouped = regrouped.saturating_add(1);
+      return true;
+    }
+    false
+  }
+
   /// Prewrites one region's mutation list.
   pub(super) async fn prewrite_region(
     &self,
@@ -266,7 +291,9 @@ impl TiKvClient {
             let mut attempt = call.clone();
             let mut context = with_source(built, req.request_source.as_deref());
             context.txn_source = req.txn_source;
-            context.txn_protocol_version = ctx.txn_protocol_version;
+            if self.transport.supports_shared_lock() {
+              context.txn_protocol_version = ctx.txn_protocol_version;
+            }
             attempt.context = Some(context);
             tikvpb::batch_req::Cmd::Prewrite(attempt)
           },

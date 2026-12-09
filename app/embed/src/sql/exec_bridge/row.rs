@@ -166,7 +166,10 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
     val_li.push(val);
   }
   if let [single] = val_li.as_slice() {
-    return Some(handle_of(single));
+    let col_ty = meta
+      .column(pk_li[0])
+      .map_or(SqlType::Unknown, |col| col.pg_type);
+    return anydb_exec::pk_handle_of_value(single, col_ty).ok();
   }
   let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
   for (&cid, &val) in pk_li.iter().zip(&val_li) {
@@ -203,10 +206,10 @@ pub(crate) async fn row_handle_for_insert(
 /// canonical order-preserving encoding from `sql/exec`, so short text and
 /// non-`i64` integers sort identically to the rest of the engine.
 pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
-  if let Some(num) = datum_to_i64(value) {
-    return Handle::Int(num);
-  }
   let col_ty = value.sql_type().unwrap_or(SqlType::Unknown);
+  if let Ok(handle) = anydb_exec::pk_handle_of_value(value, col_ty) {
+    return handle;
+  }
   let mut buf = IndexKeyBuf::with_capacity(16);
   if encode_pk_col_byte_li(value, col_ty, &mut buf).is_some() {
     if buf.len() == size_of::<i64>() {
@@ -217,6 +220,11 @@ pub(crate) fn handle_of(value: &OwnedDatum) -> Handle {
   let mut lossy = IndexKeyBuf::with_capacity(16);
   let _ = encode_key_col_into(Datum::Null, &mut lossy);
   Handle::Common(lossy.into_vec())
+}
+
+/// Encodes a literal datum according to the target primary-key column type.
+pub(crate) fn typed_handle_of(value: &OwnedDatum, col_ty: SqlType) -> Handle {
+  anydb_exec::pk_handle_of_value(value, col_ty).unwrap_or_else(|_| handle_of(value))
 }
 
 /// Converts a row into a full [`RowImage`] ordered by `meta.column_li`.

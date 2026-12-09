@@ -718,14 +718,7 @@ pub(super) fn table_has_int_handle(meta: &TableMeta) -> bool {
   let int_type = meta.column(handle_col).is_some_and(|col| {
     matches!(
       col.pg_type,
-      SqlType::Int1
-        | SqlType::Int2
-        | SqlType::Int4
-        | SqlType::Int8
-        | SqlType::Uint1
-        | SqlType::Uint2
-        | SqlType::Uint4
-        | SqlType::Uint8
+      SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Year
     )
   });
   int_type

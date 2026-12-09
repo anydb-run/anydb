@@ -170,9 +170,11 @@ pub unsafe extern "C" fn array_contains_nulls(array: *const c_void) -> bool {
 }
 
 /// PostgreSQL `pg_popcount_optimized` signature.
+#[cfg(pg_popcount_fnptr)]
 type PopcountFn = unsafe extern "C" fn(*const c_char, c_int) -> u64;
 
 /// PostgreSQL `pg_popcount_masked_optimized` signature.
+#[cfg(pg_popcount_fnptr)]
 type PopcountMaskedFn = unsafe extern "C" fn(*const c_char, c_int, u8) -> u64;
 
 /// Counts set bits in `bytes` bytes.

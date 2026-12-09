@@ -28,7 +28,11 @@ use anydb_kv_proto::{errorpb, kvrpcpb, metapb, path};
 use anydb_tuple::encode_memcmp;
 use hio::sync::AbortToken;
 use ihash::{HashMap, HashSet, HashSetExt};
-pub(super) use support::{FlightGuard, decode_region_bound, empty_copr_batch, merge_copr_batch};
+pub(crate) use support::store_version_supports_shared_lock;
+pub(super) use support::{
+  FlightGuard, copr_wire_range_li, decode_region_bound, empty_copr_batch, is_shared_lock_codec_err,
+  merge_copr_batch,
+};
 
 use self::{
   retry::verify_primary_with,

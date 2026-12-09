@@ -14,7 +14,7 @@ use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  REGION_WARM_MAX, TiKvClient, empty_copr_batch,
+  REGION_WARM_MAX, TiKvClient, copr_wire_range_li, empty_copr_batch,
   read::{record_window, response_rtt, sample_rtt},
   retry::AttemptUsage,
   retry_mode::map_retry_error,
@@ -482,7 +482,7 @@ impl TiKvClient {
           region_id: task_meta.id,
           region_epoch: Some(task_meta.epoch),
           peer: *peer,
-          range_li: vec![range.clone()],
+          range_li: copr_wire_range_li(range.start.clone(), range.end.clone()),
           task_id: u64::try_from(index).unwrap_or(u64::MAX),
         },
       )
@@ -504,7 +504,7 @@ impl TiKvClient {
       context: Some(ctx),
       tp: req.req_type,
       data: req.dag_data.clone(),
-      range_li: vec![head_range.clone()],
+      range_li: copr_wire_range_li(head_range.start.clone(), head_range.end.clone()),
       is_cache_enabled: req.is_cache_enabled,
       cache_if_match_version: req.cache_if_match_version,
       start_ts: req.start_ts,

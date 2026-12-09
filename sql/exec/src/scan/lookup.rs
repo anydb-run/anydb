@@ -82,6 +82,21 @@ fn typed_handle(ty_li: &[SqlType], val_li: &[OwnedDatum]) -> Option<Handle> {
   Some(Handle::Common(buf.into_vec()))
 }
 
+/// Returns whether TiKV `IndexScanExecutor` can decode all key columns of `index`.
+fn index_supports_copr(table: &TableMeta, index: &IndexMeta) -> bool {
+  if table.scope_id.is_some() {
+    return false;
+  }
+  let mut key_type_li = Vec::with_capacity(index.key_col_li.len());
+  for &cid in &index.key_col_li {
+    let Some(col) = table.column(cid) else {
+      return false;
+    };
+    key_type_li.push(col.pg_type);
+  }
+  supports_tikv_index_pushdown_type_li(index, &key_type_li)
+}
+
 impl IndexSide {
   /// Builds the `IndexScan` DAG of this index side.
   ///
@@ -90,7 +105,7 @@ impl IndexSide {
   /// An integer primary key uses TiKV's synthetic handle column (`-1`) because
   /// it is not stored inside a secondary index entry.
   fn dag_plan(&mut self, table: &TableMeta) -> Result<Option<DagPlan>> {
-    if self.copr.is_none() || table.scope_id.is_some() {
+    if self.copr.is_none() || !index_supports_copr(table, &self.meta) {
       return Ok(None);
     }
     let index = &self.meta;
@@ -349,8 +364,8 @@ impl IndexLookUpExec {
   /// coprocessor client (embedded and transactional callers); a caller with a
   /// shared client opts into the pushed form here.
   pub fn with_copr(mut self, copr: Rc<CoprClient<KvBackend>>) -> Self {
-    if self.store.meta().scope_id.is_none()
-      && let Some(index) = &mut self.index
+    if let Some(index) = &mut self.index
+      && index_supports_copr(self.store.meta(), &index.meta)
     {
       index.copr = Some(copr);
     }

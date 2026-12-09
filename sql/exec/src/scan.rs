@@ -17,6 +17,7 @@ use anydb_base::{
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_index::{
   EXPR_MAGIC, Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into,
+  supports_tikv_index_pushdown_type_li,
 };
 use anydb_kv::{
   CoprClient, CoprOpt, CoprRow, CoprRun, CoprStream, CoprValue, DagPlan, KeyspaceCodec, KvBackend,

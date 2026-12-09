@@ -10,7 +10,7 @@ use super::{
   acl_owner_to::require_object_owner,
   context::{DdlCtx, node_id_part_li, resolve_object_schema},
   database_role::require_tenant_admin,
-  db_clone::resolve_role_by_name,
+  db_clone::{resolve_database_id, resolve_role_by_name},
   default_acl::{mark_db_acl_strict, parse_table_priv_bits},
   parse_util::node_name,
   prelude::*,
@@ -103,10 +103,8 @@ pub(super) async fn exec_grant_stmt(
   if grant.object == Some(GrantObject::Database) {
     let obj_li = collect_name_li(arena, grant.object_li);
     for db_name in &obj_li {
-      let db_id = engine
-        .dir
-        .borrow()
-        .database(auth.tenant_id, db_name)
+      let db_id = resolve_database_id(engine, auth.tenant_id, db_name, budget)
+        .await?
         .ok_or_else(|| {
           PgDiag::new(
             SQLSTATE_UNDEFINED_DATABASE,
@@ -159,6 +157,10 @@ pub(super) async fn exec_grant_stmt(
       grantee_id_li.push(role.role_id);
     }
   }
+  engine
+    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+    .await
+    .map_err(store_diag)?;
 
   let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
   let priv_li = collect_name_li(arena, grant.privilege_li);
@@ -453,7 +455,14 @@ pub(super) async fn resolve_owner_target(
   target: &str,
   budget: TimeoutBudget,
 ) -> PgResult<RoleId> {
-  resolve_role_by_name_or_session(engine, auth, target, budget).await
+  let role_id = resolve_role_by_name_or_session(engine, auth, target, budget).await?;
+  // Delayed CDC invalidations from earlier DDL may evict dir/tier2 while
+  // resolving the role against storage; restore residency before reading them.
+  engine
+    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+    .await
+    .map_err(store_diag)?;
+  Ok(role_id)
 }
 
 pub(super) async fn resolve_role_by_name_or_session(

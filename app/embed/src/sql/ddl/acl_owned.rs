@@ -25,6 +25,10 @@ pub(super) async fn exec_reassign_owned(
   }
   let new_owner = resolve_role_by_name_or_session(engine, auth, &new_name, budget).await?;
   require_role_membership(engine, auth, new_owner, &new_name, budget).await?;
+  engine
+    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+    .await
+    .map_err(store_diag)?;
   reassign_schema_and_table_li(engine, auth, &old_id_li, new_owner, budget).await
 }
 
@@ -43,6 +47,10 @@ pub(super) async fn exec_drop_owned(
     require_role_membership(engine, auth, role_id, name, budget).await?;
     old_id_li.push(role_id);
   }
+  engine
+    .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+    .await
+    .map_err(store_diag)?;
   drop_owned_table_li(engine, auth, &old_id_li, budget).await?;
   drop_owned_view_li(engine, auth, &old_id_li, cascade, budget).await?;
   drop_owned_sequence_li(engine, auth, &old_id_li, budget).await?;

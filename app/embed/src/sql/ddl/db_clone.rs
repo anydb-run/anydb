@@ -21,6 +21,19 @@ use crate::{
   sql::exec_bridge::row_handle_for_insert,
 };
 
+async fn reload_src_db(
+  engine: &EngineCtx,
+  tenant_id: TenantId,
+  src_db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  engine
+    .ensure_db_loaded(tenant_id, src_db_id, budget)
+    .await
+    .map_err(store_diag)?;
+  Ok(())
+}
+
 /// Copies schemas, enums, tables (+ rows), sequences, views, extensions and routines
 /// from `src_db_id` into the newly created `dst_db_id`.
 pub(super) async fn clone_database_from_template(
@@ -38,10 +51,7 @@ pub(super) async fn clone_database_from_template(
     ..auth.clone()
   };
 
-  engine
-    .ensure_db_loaded(tenant_id, src_db_id, budget)
-    .await
-    .map_err(store_diag)?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
 
   clone_schema_li(
     engine,
@@ -52,7 +62,9 @@ pub(super) async fn clone_database_from_template(
     budget,
   )
   .await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   let enum_map = clone_enum_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   let table_map = clone_table_li(
     engine,
     CloneScope {
@@ -67,10 +79,15 @@ pub(super) async fn clone_database_from_template(
   .await?;
   // Sequences are cloned after tables so `sequence_auto_key` can resolve any
   // owned column.
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   clone_acl_state(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   engine.bump_catalog_epoch(tenant_id, dst_db_id, None);
   engine.invalidate_tenant_cache(tenant_id);
@@ -116,6 +133,7 @@ async fn clone_acl_state(
         .grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
     }
   }
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   let def_entry_li = engine
     .acl
     .borrow()
@@ -641,6 +659,7 @@ async fn clone_routine_li(
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
     persist_routine_obj(engine, dst_auth, &registered_sig, &src, budget).await?;
   }
+  reload_src_db(engine, tenant_id, src_db_id, budget).await?;
   for routine in engine.tier2.sql_function_li(tenant_id, src_db_id) {
     let src = routine.src.clone();
     let sig_text = engine
