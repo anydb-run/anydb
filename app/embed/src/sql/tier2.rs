@@ -280,6 +280,7 @@ impl EmbedSqlSession {
               &arg_li,
               &mut host,
             )
+            .await
             .unwrap_or_else(|| {
               Err(Tier2Error::message(format!(
                 "function \"{name}\" does not exist"
@@ -290,6 +291,7 @@ impl EmbedSqlSession {
             .engine
             .tier2
             .run_do_with_host(text, &mut host)
+            .await
             .map(|_| None),
         };
         match res {

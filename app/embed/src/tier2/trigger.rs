@@ -111,7 +111,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_savepoint().map_err(|err| err.to_string())?;
+      host.push_sp().map_err(|err| err.to_string())?;
       // The savepoint discards the whole phase, so rerunning every trigger in
       // it cannot duplicate an earlier trigger's staged writes.
       let attempt = self
@@ -129,12 +129,12 @@ impl Tier2State {
         .await;
       match attempt {
         Ok(fired) => {
-          host.release_savepoint().map_err(|err| err.to_string())?;
+          host.release_sp().map_err(|err| err.to_string())?;
           break Ok(fired);
         }
         Err(err) => {
           host
-            .rollback_savepoint()
+            .rollback_sp()
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
@@ -175,7 +175,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_savepoint().map_err(|err| err.to_string())?;
+      host.push_sp().map_err(|err| err.to_string())?;
       let attempt = if !has_trigger {
         let mut img = new.clone();
         recompute_generated_with_host(meta, &mut img, host)
@@ -208,12 +208,12 @@ impl Tier2State {
       };
       match attempt {
         Ok(action) => {
-          host.release_savepoint().map_err(|err| err.to_string())?;
+          host.release_sp().map_err(|err| err.to_string())?;
           break Ok(action);
         }
         Err(err) => {
           host
-            .rollback_savepoint()
+            .rollback_sp()
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {
@@ -258,7 +258,7 @@ impl Tier2State {
     let _eval_guard = SequenceEvalGuard::new(Rc::clone(&engine.sequence));
     let outcome = loop {
       let notice_cnt = host.notice_li.len();
-      host.push_savepoint().map_err(|err| err.to_string())?;
+      host.push_sp().map_err(|err| err.to_string())?;
       let attempt = {
         let mut trig_host = TriggerHostImpl {
           func_li: &self.func_map,
@@ -286,12 +286,12 @@ impl Tier2State {
       };
       match attempt {
         Ok(()) => {
-          host.release_savepoint().map_err(|err| err.to_string())?;
+          host.release_sp().map_err(|err| err.to_string())?;
           break Ok(());
         }
         Err(err) => {
           host
-            .rollback_savepoint()
+            .rollback_sp()
             .map_err(|rollback| rollback.to_string())?;
           host.notice_li.truncate(notice_cnt);
           if !matches!(err, Tier2Error::SequenceRefill) {

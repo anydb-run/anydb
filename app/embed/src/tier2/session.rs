@@ -144,6 +144,25 @@ impl Tier2State {
     }
   }
 
+  /// Active `LISTEN` channels of one session, in registration order.
+  ///
+  /// The session view exposes the list through `pg_listening_channels()`, so a
+  /// statement cannot observe another session's subscriptions.
+  pub fn listening_channel_li(&self, session: u64) -> Vec<String> {
+    self
+      .session_map
+      .borrow()
+      .get(&session)
+      .map(|state| {
+        state
+          .listen
+          .iter()
+          .map(|(_, _, channel)| channel.as_ref().to_owned())
+          .collect()
+      })
+      .unwrap_or_default()
+  }
+
   /// Whether one session listens on at least one channel.
   pub fn is_listening(&self, session: u64) -> bool {
     self

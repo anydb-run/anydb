@@ -2,10 +2,10 @@
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_plpgsql::{
-  CallCfg, Volatility, compile_body, compile_create, condition_sqlstate, invoke, sqlstate_match,
+  CallCfg, Volatility, compile_body, compile_create, condition_sqlstate, sqlstate_match,
 };
 
-use crate::support::MockHost;
+use crate::support::{MockHost, invoke};
 
 #[test]
 fn rows_option_is_parsed() {

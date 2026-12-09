@@ -969,6 +969,7 @@ dependencies = [
  "anydb_pg_err",
  "anydb_sql_dialect",
  "anydb_sql_vm",
+ "hio",
  "hio_slab",
  "hipstr",
  "ihash",

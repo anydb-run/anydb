@@ -526,6 +526,12 @@ pub struct EmbedSqlSession {
   /// Wall-clock timestamp fixed for the current statement, in microseconds.
   stmt_now_micro: i64,
   txn_state: TransactionStatus,
+  /// Whether the open transaction belongs to a client `BEGIN` block.
+  ///
+  /// Extended-protocol `Sync` only closes the current pipeline for such a
+  /// transaction; an implicit pipeline batch, by contrast, is committed or
+  /// rolled back by that same `Sync`.
+  explicit_txn: bool,
   /// Suppresses dispatch auto-commits while a PL routine flushes its queued
   /// DDL statements, so the whole routine commits or rolls back as one unit.
   defer_autocommit: bool,

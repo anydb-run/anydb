@@ -107,6 +107,7 @@ impl EmbedSqlSession {
           self.pending_routine_li.clear();
           self.routine_savepoint_li.clear();
           self.txn_read_only = false;
+          self.explicit_txn = false;
           self
             .engine
             .tier2
@@ -250,6 +251,7 @@ impl EmbedSqlSession {
             usage_snapshot: OnceCell::new(),
             effect: Rc::new(RefCell::new(EvalEffect::default())),
             stale_schema: Cell::new(false),
+            listening_channel_li: self.engine.tier2.listening_channel_li(self.tier2_id),
           });
           Box::pin(try_exec_ddl(
             ddl::PluginDdl {

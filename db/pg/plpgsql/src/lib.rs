@@ -3,9 +3,9 @@
 //!
 //! A `CREATE FUNCTION ... LANGUAGE plpgsql` body is parsed once, lowered to an
 //! `anydb_sql_vm::RoutineBlock`, and cached per core. Execution then runs that
-//! block on `RoutineVm<H, PgDialect>`; this crate owns only parsing, lowering
-//! and the synchronous host adapter. Variable scoping, loop control, exception
-//! dispatch and savepoint placement all come from the shared VM.
+//! block on `RoutineVm<H, PgDialect>` where `H: RoutineHostSpi`; this crate owns
+//! only parsing, lowering and the VM binding. Variable scoping, loop control,
+//! exception dispatch and savepoint placement all come from the shared VM.
 //!
 //! A `BEGIN ... EXCEPTION` block pushes an implicit subtransaction on entry.
 //! When it catches an error the VM drops only that block's writes, restores the
@@ -26,7 +26,6 @@ mod ir;
 mod lex;
 mod parse;
 mod run;
-mod run_host;
 mod value;
 
 pub use ast::{
@@ -36,12 +35,13 @@ pub use ast::{
 pub use cache::{FnCache, key_for_oid, key_for_source};
 pub use call::{CallCfg, CallResult, Record};
 pub use compile::compile_function;
-pub use error::{Diag, Error, Result, condition_sqlstate, is_txn_failure, sqlstate_match};
-pub use host::{ColumnDesc, Notice, NoticeLevel, PlSqlHost, SqlOutcome};
+pub use error::{Error, Result, condition_sqlstate, is_txn_failure, sqlstate_match};
+pub use host::{Notice, NoticeLevel, notice_level};
 pub use inline::{CallGraph, FnProfile, InlineBlocker, InlineEligibility};
 pub use ir::{CompiledFunction, OutCol, ParamDef, RetKind};
 pub use parse::{parse_body, parse_do, parse_function};
-pub use run::{invoke, invoke_do, invoke_trigger};
+pub use run::{invoke_async, invoke_do_async, invoke_trigger_async};
+pub use value::{format_datum, like};
 
 /// Parses and compiles one `CREATE FUNCTION` / `CREATE PROCEDURE` statement.
 pub fn compile_create(src: &str) -> Result<CompiledFunction> {

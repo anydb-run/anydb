@@ -1,9 +1,9 @@
 //! Dynamic `EXECUTE` and embedded SQL parameter-binding tests.
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::{CallCfg, SqlOutcome, invoke};
+use anydb_plpgsql::CallCfg;
 
-use crate::support::{MockHost, compile, outcome};
+use crate::support::{MockHost, Outcome, compile, invoke, outcome};
 
 fn int(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)
@@ -301,7 +301,7 @@ fn row_count_reads_the_command_tag() {
     $$;
     "#,
   );
-  let mut host = MockHost::new().with_result(SqlOutcome::tagged("UPDATE 3"));
+  let mut host = MockHost::new().with_result(Outcome::tagged("UPDATE 3"));
   let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
   assert_eq!(result.scalar, Some(OwnedDatum::Int8(3)));
 }

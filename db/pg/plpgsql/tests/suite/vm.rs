@@ -8,14 +8,14 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::{CallCfg as PlCallCfg, Record, compile_create, invoke_trigger};
+use anydb_plpgsql::{CallCfg as PlCallCfg, Record, compile_create};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{
   CallCfg, Diagnostic, HostOp, Result, RoutineBlock, RoutineCursorSpi, RoutineExpr, RoutineHostSpi,
   RoutineOutput, RoutineStmt, RoutineVm,
 };
 
-use crate::support::MockHost;
+use crate::support::{MockHost, invoke_trigger};
 
 fn block_on<F: Future>(future: F) -> F::Output {
   let mut future = pin!(future);

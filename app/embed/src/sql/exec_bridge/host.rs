@@ -365,9 +365,7 @@ pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
 ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
   if let Some(cell) = pl_host_cell {
     let mut host = cell.borrow_mut();
-    host
-      .push_savepoint()
-      .map_err(|err| pl_err_to_plugin(&err))?;
+    host.push_sp().map_err(|err| pl_err_to_plugin(&err))?;
     let mut last_row_li = Vec::new();
     for stmt in util::split_sql_stmt_li(body) {
       let trimmed = stmt.trim();
@@ -377,14 +375,12 @@ pub(super) fn run_sql_udf_body<H: PluginHost + ?Sized>(
       match host.execute_sql(trimmed, arg_li) {
         Ok(outcome) => last_row_li = outcome.row_li,
         Err(err) => {
-          let _ = host.rollback_savepoint();
+          let _ = host.rollback_sp();
           return Err(pl_err_to_plugin(&err));
         }
       }
     }
-    host
-      .release_savepoint()
-      .map_err(|err| pl_err_to_plugin(&err))?;
+    host.release_sp().map_err(|err| pl_err_to_plugin(&err))?;
     return Ok(last_row_li);
   }
   let mut last_row_li = Vec::new();
@@ -403,7 +399,7 @@ fn pl_err_to_plugin(err: &anydb_plpgsql::Error) -> PluginErr {
   if matches!(err, Error::SequenceRefill) {
     return plugin_err("XXS01", "sequence refill required");
   }
-  plugin_err(static_sqlstate(err.sqlstate()), err.to_string())
+  plugin_err(static_sqlstate(&err.sqlstate()), err.to_string())
 }
 
 pub(super) fn static_sqlstate(code: &str) -> &'static str {
@@ -512,7 +508,10 @@ pub(super) fn build_sys_host_with_pl(
     pl_host_cell,
     ctx.guc,
   );
-  let mut host = SysEvalHost::new(PgSysViewProvider::new(ctx.sys_context(now_sec()), source))
+  let sys_ctx = ctx
+    .sys_context(now_sec())
+    .with_listening_channel_li(ctx.listening_channel_li.clone());
+  let mut host = SysEvalHost::new(PgSysViewProvider::new(sys_ctx, source))
     .with_plugin_reg(plugin_reg)
     .with_guc_cb(guc_cb)
     .with_effect(Rc::clone(&ctx.effect));

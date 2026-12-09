@@ -1,23 +1,18 @@
-//! Synchronous invocation of a lowered routine on the shared procedural VM.
+//! Asynchronous invocation of a lowered routine on the shared procedural VM.
 //!
-//! The host contract is `!Send` and every host future completes on its first
-//! poll, so the owning core can drive `RoutineVm` without an executor. This
-//! module only bridges the crate's historical synchronous host seam to
-//! `RoutineHostSpi`; control flow, scoping and exception dispatch stay in
-//! `anydb_sql_vm`.
+//! The host contract is [`RoutineHostSpi`]: every storage-touching method is a
+//! `!Send` RPITIT future driven by the caller's `hio` reactor. The VM owns
+//! control flow, scoping and exception dispatch, so this module only binds the
+//! routine arguments and projects the VM output back into [`CallResult`].
 
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_pg_err::OidMap;
-use anydb_sql_dialect::PgDialect;
+use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_vm::{
-  Error as VmError, RecordValue, RoutineHostSpi, RoutineOutput, RoutineVm, VarValue,
+  Diagnostic, Error as VmError, HostOp, RecordValue, Result as VmResult, RoutineHostSpi,
+  RoutineOutput, RoutineVm, SqlState, VarValue,
 };
 use hipstr::LocalHipStr;
 
@@ -26,13 +21,87 @@ use crate::{
   call::{CallCfg, CallResult, Record},
   compile::{ARG_CNT_VAR, TXN_ALLOWED_VAR},
   error::{Error, Result},
-  host::PlSqlHost,
   ir::{CompiledFunction, RetKind},
-  run_host::{VmHost, map_vm_error},
 };
 
+/// Borrowing adapter so the caller keeps ownership of its async host.
+pub(crate) struct HostBorrow<'a, H>(pub(crate) &'a mut H);
+
+impl<H: RoutineHostSpi> RoutineHostSpi for HostBorrow<'_, H> {
+  type Cursor = H::Cursor;
+  type Plan = H::Plan;
+
+  async fn prepare(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Plan> {
+    self.0.prepare(sql, arg_li).await
+  }
+
+  async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
+    self.0.exec_plan(plan).await
+  }
+
+  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
+    self.0.open_cursor_plan(plan).await
+  }
+
+  async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
+    self.0.exec_sql(sql, arg_li).await
+  }
+
+  async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
+    self.0.open_cursor(sql, arg_li).await
+  }
+
+  async fn close_cursor(&mut self, cursor: Self::Cursor) -> VmResult<()> {
+    self.0.close_cursor(cursor).await
+  }
+
+  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
+    self.0.eval_host_op(op, arg_li).await
+  }
+
+  async fn exec_host_op(
+    &mut self,
+    op: &HostOp,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Vec<OwnedDatum>> {
+    self.0.exec_host_op(op, arg_li).await
+  }
+
+  async fn push_savepoint(&mut self) -> VmResult<()> {
+    self.0.push_savepoint().await
+  }
+
+  async fn release_savepoint(&mut self) -> VmResult<()> {
+    self.0.release_savepoint().await
+  }
+
+  async fn rollback_savepoint(&mut self) -> VmResult<()> {
+    self.0.rollback_savepoint().await
+  }
+
+  fn savepoint_depth(&self) -> usize {
+    self.0.savepoint_depth()
+  }
+
+  async fn commit(&mut self) -> VmResult<()> {
+    self.0.commit().await
+  }
+
+  async fn rollback(&mut self) -> VmResult<()> {
+    self.0.rollback().await
+  }
+
+  async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {
+    self.0.emit_notice(diagnostic).await
+  }
+
+  async fn checkpoint(&mut self) -> VmResult<()> {
+    self.0.checkpoint().await
+  }
+}
+
 /// Runs one routine through the shared VM.
-pub fn invoke<H: PlSqlHost>(
+pub async fn invoke_async<H: RoutineHostSpi>(
   func: &CompiledFunction,
   host: &mut H,
   arg_li: &[OwnedDatum],
@@ -40,12 +109,12 @@ pub fn invoke<H: PlSqlHost>(
 ) -> Result<CallResult> {
   check_arg_cnt(func, arg_li)?;
   let mut vm = build_vm(func, host, arg_li, cfg, None, None)?;
-  let output = block_on(vm.run(&func.block))?.map_err(map_vm_error)?;
+  let output = vm.run(&func.block).await.map_err(map_vm_error)?;
   Ok(finish(func, &vm, output))
 }
 
 /// Invokes a compiled `RETURNS trigger` routine with optional `OLD` and `NEW`.
-pub fn invoke_trigger<H: PlSqlHost>(
+pub async fn invoke_trigger_async<H: RoutineHostSpi>(
   func: &CompiledFunction,
   host: &mut H,
   old: Option<Record>,
@@ -53,13 +122,16 @@ pub fn invoke_trigger<H: PlSqlHost>(
   cfg: CallCfg,
 ) -> Result<CallResult> {
   let mut vm = build_vm(func, host, &[], cfg, old.as_ref(), new.as_ref())?;
-  let output = block_on(vm.run(&func.block))?.map_err(map_vm_error)?;
+  let output = vm.run(&func.block).await.map_err(map_vm_error)?;
   Ok(finish(func, &vm, output))
 }
 
 /// Invokes an anonymous `DO` block.
-pub fn invoke_do<H: PlSqlHost>(func: &CompiledFunction, host: &mut H) -> Result<CallResult> {
-  invoke(func, host, &[], CallCfg::default())
+pub async fn invoke_do_async<H: RoutineHostSpi>(
+  func: &CompiledFunction,
+  host: &mut H,
+) -> Result<CallResult> {
+  invoke_async(func, host, &[], CallCfg::default()).await
 }
 
 fn check_arg_cnt(func: &CompiledFunction, arg_li: &[OwnedDatum]) -> Result<()> {
@@ -101,15 +173,15 @@ fn check_arg_cnt(func: &CompiledFunction, arg_li: &[OwnedDatum]) -> Result<()> {
   Ok(())
 }
 
-fn build_vm<'h, H: PlSqlHost>(
+fn build_vm<'h, H: RoutineHostSpi>(
   func: &CompiledFunction,
   host: &'h mut H,
   arg_li: &[OwnedDatum],
   cfg: CallCfg,
   old: Option<&Record>,
   new: Option<&Record>,
-) -> Result<RoutineVm<VmHost<'h, H>, PgDialect>> {
-  let mut vm = RoutineVm::<VmHost<'h, H>, PgDialect>::with_dialect(VmHost::new(host));
+) -> Result<RoutineVm<HostBorrow<'h, H>, PgDialect>> {
+  let mut vm = RoutineVm::<HostBorrow<'h, H>, PgDialect>::with_dialect(HostBorrow(host));
   let argc = i32::try_from(arg_li.len()).unwrap_or(i32::MAX);
   declare(
     &mut vm,
@@ -167,7 +239,7 @@ fn build_vm<'h, H: PlSqlHost>(
   Ok(vm)
 }
 
-fn declare<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
+fn declare<H: RoutineHostSpi, D: SqlDialect>(
   vm: &mut RoutineVm<H, D>,
   name: &str,
   value: VarValue,
@@ -227,7 +299,7 @@ fn record_var(record: Option<&Record>) -> VarValue {
   })
 }
 
-fn finish<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
+fn finish<H: RoutineHostSpi, D: SqlDialect>(
   func: &CompiledFunction,
   vm: &RoutineVm<H, D>,
   output: RoutineOutput,
@@ -314,7 +386,7 @@ fn finish<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
   }
 }
 
-fn trigger_record<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
+fn trigger_record<H: RoutineHostSpi, D: SqlDialect>(
   vm: &RoutineVm<H, D>,
   name: &str,
 ) -> Option<Record> {
@@ -333,10 +405,7 @@ fn trigger_record<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
   }
 }
 
-fn scalar_of<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
-  vm: &RoutineVm<H, D>,
-  name: &str,
-) -> OwnedDatum {
+fn scalar_of<H: RoutineHostSpi, D: SqlDialect>(vm: &RoutineVm<H, D>, name: &str) -> OwnedDatum {
   match vm.scope().lookup(name) {
     Some(VarValue::Scalar(value)) => value.clone(),
     Some(VarValue::Null) | None => OwnedDatum::Null,
@@ -353,13 +422,22 @@ fn scalar_of<H: RoutineHostSpi, D: anydb_sql_dialect::SqlDialect>(
   }
 }
 
-/// Drives a future whose host never returns `Pending`; a pending poll is an
-/// internal error instead of a busy wait.
-fn block_on<F: Future>(future: F) -> Result<F::Output> {
-  let mut future = pin!(future);
-  let mut context = Context::from_waker(Waker::noop());
-  match future.as_mut().poll(&mut context) {
-    Poll::Ready(value) => Ok(value),
-    Poll::Pending => Err(Error::Internal("PL/pgSQL host future stayed pending")),
+/// Maps one procedural VM failure onto the crate error.
+pub(crate) fn map_vm_error(error: VmError) -> Error {
+  match error {
+    VmError::Raised(diag) | VmError::Host(diag) => {
+      let code = diag.sqlstate.to_string();
+      if code == "25P04" && diag.message.as_str() == "sequence refill required" {
+        return Error::SequenceRefill;
+      }
+      if code == "XX000" && diag.message.as_str() == "no stacked diagnostic to re-raise" {
+        return Error::raise("P0001", "no exception to re-raise");
+      }
+      Error::from_diag(*diag)
+    }
+    other => {
+      let code = other.sqlstate().unwrap_or(SqlState::UNKNOWN).to_string();
+      Error::raise(code, other.to_string())
+    }
   }
 }

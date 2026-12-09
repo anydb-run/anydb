@@ -380,6 +380,7 @@ impl EmbedSqlSession {
       self.routine_savepoint_li.clear();
     }
     self.ensure_plugin_txn();
+    self.explicit_txn = true;
     self.txn_state = TransactionStatus::InTransaction;
     self.out_tag = String::from("BEGIN");
     Ok(())
@@ -518,6 +519,7 @@ impl EmbedSqlSession {
       self.restore_local_guc();
       self.finish_plugin_txn(false, budget).await;
       self.txn_read_only = false;
+      self.explicit_txn = false;
       self.txn_state = TransactionStatus::Idle;
       self.out_tag = String::from("ROLLBACK");
       return Ok(());
@@ -532,6 +534,7 @@ impl EmbedSqlSession {
         self.restore_local_guc();
         self.finish_plugin_txn(false, budget).await;
         self.txn_read_only = false;
+        self.explicit_txn = false;
         self.txn_state = TransactionStatus::Idle;
         return Err(err);
       }
@@ -545,6 +548,7 @@ impl EmbedSqlSession {
     self.finish_plugin_txn(true, budget).await;
     self.restore_local_guc();
     self.txn_read_only = false;
+    self.explicit_txn = false;
     let committed = self.notify_buf.commit();
     self.engine.tier2.deliver_from(
       u32::try_from(self.backend_pid()).unwrap_or(0),
@@ -581,6 +585,7 @@ impl EmbedSqlSession {
     self.restore_local_guc();
     self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
     self.txn_read_only = false;
+    self.explicit_txn = false;
     self.txn_state = TransactionStatus::Idle;
     self.out_tag = String::from("ROLLBACK");
     if let Some(err) = rollback_err {
@@ -627,6 +632,7 @@ impl EmbedSqlSession {
       self.restore_local_guc();
       self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
       self.txn_read_only = false;
+      self.explicit_txn = false;
       self.cursor.clear();
       self.txn_start = None;
       self.txn_state = TransactionStatus::Idle;
