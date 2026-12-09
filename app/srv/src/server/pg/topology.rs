@@ -25,7 +25,7 @@ use crate::{
   admin::CoreStatReport,
   config::DaemonCfg,
   error::{Error, Result},
-  server::stat::spawn_stat_reporter,
+  server::{lease_core_id, stat::spawn_stat_reporter},
 };
 
 /// Cancel port layout of one SQL worker core.
@@ -285,7 +285,8 @@ pub(crate) fn topology_until_with_plugin_set(
               } else {
                 (None, None)
               };
-              let auth = auth_of(&engine, u32::try_from(idx).unwrap_or(0))?;
+              let worker_core_id = u32::try_from(local).unwrap_or(0);
+              let auth = auth_of(&engine, lease_core_id(worker_core_id, EngineKind::Pg)?)?;
               spawn_lease_renew_task(auth.clone(), &stop);
               let stat_li = Rc::new(RefCell::new(Vec::new()));
               let mut admin_error = None;
@@ -317,6 +318,7 @@ pub(crate) fn topology_until_with_plugin_set(
                 cfg: worker_cfg,
                 engine,
                 auth,
+                worker_core_id,
                 net_cfg: net,
                 tls_cfg: tls,
                 cancel,

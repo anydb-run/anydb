@@ -16,7 +16,7 @@ use std::{
 };
 
 use anydb::GrpcCompression;
-use anydb_base::TimeoutBudget;
+use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_kv::KvBackend;
 use anydb_net::{CoreServer, NetListener, Shutdown, TlsAcceptorSlot, TlsMode};
 use anydb_tenant::{LEASE_RENEW_MARGIN_MS, TiKvTenantStore};
@@ -28,7 +28,7 @@ use anydb_valkey_server::{
 };
 use hio::{JoinHandle, net::current_net_core, select, spawn_local, sync::AbortSource, time::sleep};
 
-use super::{cluster_node_id, tls_acceptor};
+use super::{lease_core_id, tls_acceptor};
 use crate::{
   config::{DaemonCfg, EngineCfg},
   error::{Error, Result},
@@ -63,7 +63,16 @@ fn shared_mock_valkey() -> SharedMockValkey {
 type ValkeyRuntimeState = (Rc<ValkeyAuth>, Rc<ActiveSessionTable>);
 
 /// Core-local (thread-local) shared auth plane and active-session registry for sibling listeners.
-async fn shared_valkey_runtime(cfg: &DaemonCfg, core_id: u32) -> Result<ValkeyRuntimeState> {
+///
+/// The lease task is started only while the runtime is first installed, so a
+/// single-threaded daemon with several worker cores never derives duplicate
+/// renewals over the same shared auth plane.
+async fn shared_valkey_runtime(
+  cfg: &DaemonCfg,
+  cluster_node_id: u32,
+  lease_slot: u32,
+  stop: &Shutdown,
+) -> Result<ValkeyRuntimeState> {
   thread_local! {
     static VK_RUNTIME: RefCell<Option<ValkeyRuntimeState>> = const { RefCell::new(None) };
   }
@@ -71,7 +80,6 @@ async fn shared_valkey_runtime(cfg: &DaemonCfg, core_id: u32) -> Result<ValkeyRu
     return Ok(existing);
   }
   let store = valkey_tenant_store(cfg).await?;
-  let node_id = cluster_node_id(cfg);
   #[cfg(feature = "mock")]
   let auth = if cfg.engine.pd_endpoint_li.is_empty() {
     let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
@@ -80,16 +88,17 @@ async fn shared_valkey_runtime(cfg: &DaemonCfg, core_id: u32) -> Result<ValkeyRu
       store,
       DEFAULT_VK_TENANT,
       passwd.as_deref(),
-      node_id,
-      core_id,
+      cluster_node_id,
+      lease_slot,
     )
   } else {
-    ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, node_id, core_id)
+    ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
   };
   #[cfg(not(feature = "mock"))]
-  let auth = ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, node_id, core_id);
+  let auth = ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot);
   let auth = auth.map_err(|err| Error::Server(err.to_string()))?;
   let pair = (Rc::new(auth), Rc::new(ActiveSessionTable::new()));
+  spawn_lease_task(Rc::clone(&pair.0), stop);
   VK_RUNTIME.with(|slot| {
     *slot.borrow_mut() = Some(pair.clone());
   });
@@ -196,14 +205,15 @@ pub(crate) async fn spawn_listener_li(
   cfg: &DaemonCfg,
   engine_cfg: &EngineCfg,
   tls_slot: &mut Option<TlsAcceptorSlot>,
+  cluster_node_id: u32,
   core_id: u32,
   stop: &Shutdown,
 ) -> Result<Vec<Handle>> {
   let mut handle_li = Vec::new();
   let node_id = u64::from(cfg.engine.node_id.unwrap_or(0));
   let tikv_cfg = tikv_cfg_of(cfg);
-  let (auth, active) = shared_valkey_runtime(cfg, core_id).await?;
-  spawn_lease_task(Rc::clone(&auth), stop);
+  let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
+  let (auth, active) = shared_valkey_runtime(cfg, cluster_node_id, lease_slot, stop).await?;
   let plain_server = attach_mock_backend(build_server(&auth, &active, node_id), cfg);
   let plain_server = if cfg.engine.tls_mode == TlsMode::Require
     && cfg.engine.tls_cert.is_some()

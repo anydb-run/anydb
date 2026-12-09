@@ -28,6 +28,7 @@ use crate::{
   },
   config::DaemonCfg,
   error::{Error, Result},
+  server::lease_core_id,
 };
 
 /// Extra wait granted beyond `shutdown_grace_ms` for the inner drain to finish.
@@ -169,6 +170,7 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
   let mut handle_li = Vec::with_capacity(worker_cnt);
   for local in 0..worker_cnt {
     let cancel = plan.for_worker(local);
+    let worker_core_id = u32::try_from(local).unwrap_or(0);
     let worker_cfg = cfg.clone();
     let worker_engine = Rc::clone(&engine);
     let worker_registry = registry.clone();
@@ -178,13 +180,16 @@ async fn serve_inner(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> R
     let worker_net = net.clone();
     let worker_tls = tls_cfg.clone();
     handle_li.push(spawn_local(async move {
-      let result = match auth_of(&worker_engine, u32::try_from(local).unwrap_or(0)) {
+      let result = match lease_core_id(worker_core_id, EngineKind::Pg)
+        .and_then(|lease_core| auth_of(&worker_engine, lease_core))
+      {
         Ok(auth) => {
           spawn_lease_renew_task(auth.clone(), &worker_stop);
           serve_worker(WorkerCtx {
             cfg: worker_cfg,
             engine: worker_engine,
             auth,
+            worker_core_id,
             net_cfg: worker_net,
             tls_cfg: worker_tls,
             cancel,

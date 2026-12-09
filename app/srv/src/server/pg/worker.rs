@@ -65,6 +65,8 @@ pub(super) struct WorkerCtx {
   pub(super) engine: Rc<EngineCtx>,
   /// Login resolver of this worker core.
   pub(super) auth: PgTenantAuth,
+  /// Zero-based worker core index shared by every engine of this core.
+  pub(super) worker_core_id: u32,
   /// Plaintext listener configuration.
   pub(super) net_cfg: Option<NetCfg>,
   /// Dedicated TLS listener configuration and session policy.
@@ -93,6 +95,7 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     cfg,
     engine,
     auth,
+    worker_core_id,
     net_cfg,
     tls_cfg,
     cancel,
@@ -248,9 +251,9 @@ pub(super) async fn serve_worker(ctx: WorkerCtx) -> Result<()> {
     }));
   }
 
-  // Every other enabled engine shares this worker core's event loop.
-  let core_id = u32::try_from(engine.core_id.get()).unwrap_or(0);
-  match spawn_module_listener_li(&cfg, core_id, &stop).await {
+  // Every other enabled engine shares this worker core's event loop and the
+  // core's explicit worker index, so their lease slots stay disjoint from PG.
+  match spawn_module_listener_li(&cfg, engine.node_id, worker_core_id, &stop).await {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
       stop.trigger();
