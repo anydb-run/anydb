@@ -9,8 +9,6 @@ use core::slice::from_ref;
 use std::mem::take;
 
 use anydb_base::{LockStrength, LockWait};
-#[cfg(feature = "mock")]
-use anydb_kv::KvBackend;
 use anydb_kv::KvError;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -562,7 +560,7 @@ impl SqlTxn {
   /// Whether the mock server no longer holds an outer pessimistic lock.
   #[cfg(feature = "mock")]
   fn server_outer_lock_lost(&self) -> bool {
-    let KvBackend::Mock(client) = &self.backend else {
+    let Some(client) = self.backend.mock_client() else {
       return false;
     };
     let start_ts = self.txn.start_ts();

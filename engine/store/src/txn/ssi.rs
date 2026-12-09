@@ -14,7 +14,7 @@
 
 use anydb_base::ScopeId;
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
-use anydb_kv::{KvBackend, KvError, MutationEntry, ReadMode};
+use anydb_kv::{KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::PessimisticAction;
 use anydb_tuple::KeyBuf;
 use ihash::HashSet;
@@ -180,26 +180,32 @@ impl SqlTxn {
     if key_li.is_empty() {
       return Ok(false);
     }
-    match &self.backend {
-      #[cfg(feature = "mock")]
-      KvBackend::Mock(client) => Ok(key_li.iter().any(|key| {
+    #[cfg(feature = "mock")]
+    if let Some(client) = self.backend.mock_client() {
+      return Ok(key_li.iter().any(|key| {
         client
           .cluster()
           .has_conflict(&client.keyspace().pack_key(key), start_ts)
-      })),
-      KvBackend::TiKv(_) => {
-        // `RcCheckTs` on the pinned snapshot reports any newer commit of a key
-        // as a conflict, which is exactly the point-get SSI probe.
-        let key_li: Vec<Vec<u8>> = key_li.into_iter().map(<[u8]>::to_vec).collect();
-        match self
-          .snapshot_batch_get(&key_li, start_ts, ReadMode::RcCheckTs)
-          .await
-        {
-          Ok(_) => Ok(false),
-          Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
-          Err(err) => Err(err),
-        }
-      }
+      }));
+    }
+    // A mock backend compiled in from feature unification but without this
+    // crate's own `mock` feature cannot inspect the simulator version table.
+    // Refuse the commit instead of silently skipping the conflict probe.
+    if self.backend.tikv_client().is_none() {
+      return Err(Error::Unsupported(
+        "mock backend requires the anydb_store mock feature",
+      ));
+    }
+    // `RcCheckTs` on the pinned snapshot reports any newer commit of a key
+    // as a conflict, which is exactly the point-get SSI probe.
+    let key_li: Vec<Vec<u8>> = key_li.into_iter().map(<[u8]>::to_vec).collect();
+    match self
+      .snapshot_batch_get(&key_li, start_ts, ReadMode::RcCheckTs)
+      .await
+    {
+      Ok(_) => Ok(false),
+      Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
+      Err(err) => Err(err),
     }
   }
 

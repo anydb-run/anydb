@@ -329,6 +329,20 @@ impl KvBackend {
     }
   }
 
+  /// Simulator client when this backend is mock-backed.
+  ///
+  /// Upstream crates that do not own the `mock` feature cannot match the enum
+  /// directly: feature unification may add the `Mock` variant while their own
+  /// feature gate stays off. This accessor answers `None` on a real backend
+  /// instead of exposing the variant.
+  #[cfg(feature = "mock")]
+  pub fn mock_client(&self) -> Option<&MockTiKvClient> {
+    match self {
+      Self::Mock(client) => Some(client),
+      Self::TiKv(_) => None,
+    }
+  }
+
   /// Simulator cluster when this backend is mock-backed.
   #[cfg(feature = "mock")]
   pub fn mock_cluster(&self) -> Option<&MockCluster> {
