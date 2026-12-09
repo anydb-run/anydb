@@ -4,7 +4,9 @@
 //! session's table working copy; the trait is `!Send` RPITIT so the VM may await
 //! those calls without an executor hop.
 
-use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi};
+use anydb_sql_vm::{
+  Diagnostic, Error, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi,
+};
 
 use super::*;
 
@@ -505,10 +507,8 @@ fn eval_like(case_insensitive: bool, negated: bool, arg_li: &[OwnedDatum]) -> Pl
 
 fn vm_error(error: PlError) -> anydb_sql_vm::Error {
   match error {
-    PlError::SequenceRefill => {
-      anydb_sql_vm::Error::raised(Diagnostic::new("25P04", "sequence refill required"))
-    }
-    other => anydb_sql_vm::Error::raised(other.to_diag()),
+    PlError::SequenceRefill => Error::raised(Diagnostic::new("25P04", "sequence refill required")),
+    other => Error::raised(other.to_diag()),
   }
 }
 

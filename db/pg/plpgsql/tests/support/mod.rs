@@ -7,7 +7,10 @@ use anydb_plpgsql::{
   CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, Result, compile_create, format_datum,
   invoke_async, invoke_do_async, invoke_trigger_async, like, notice_level,
 };
-use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineCursorSpi, RoutineHostSpi};
+use anydb_sql_vm::{
+  Diagnostic, Error as AnydbSqlVmError, HostOp, Result as VmResult, RoutineCursorSpi,
+  RoutineHostSpi,
+};
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
@@ -494,7 +497,7 @@ fn scalar_i64(value: &OwnedDatum) -> Option<i64> {
 /// Maps one crate error into the procedural VM failure shape.
 fn vm_error(error: Error) -> anydb_sql_vm::Error {
   let code = error.sqlstate();
-  anydb_sql_vm::Error::raised(Diagnostic::new(&code, LocalHipStr::from(error.to_string())))
+  AnydbSqlVmError::raised(Diagnostic::new(&code, LocalHipStr::from(error.to_string())))
 }
 
 fn cast(value: &OwnedDatum, type_name: &str) -> Result<OwnedDatum> {
