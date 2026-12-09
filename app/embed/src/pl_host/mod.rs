@@ -18,7 +18,9 @@ mod util;
 use core::{cmp::Ordering, mem::take, ops::Range};
 use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlType, TableId, TenantId};
+use anydb_base::{
+  ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SqlArray, SqlType, TableId, TenantId,
+};
 use anydb_catalog::{ConstraintKind, GeneratedKind, TableMeta};
 use anydb_exec::{
   DataRow, Error, EvalEnv, NoSysViewProvider, SlotValue, cmp_datum, dialect_policy, eval_expr_env,
@@ -32,9 +34,7 @@ use anydb_plan::{
   PlanNode, PlanRef, RoleContext, Slot, StmtKind, SubqueryKind, SubqueryRef, TableFunc,
   TableSnapshot, WindowNode,
 };
-use anydb_plpgsql::{
-  ColumnDesc, Error as PlError, Notice, NoticeLevel, PlSqlHost, Result as PlResult, SqlOutcome,
-};
+use anydb_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_plugin_spi::LocalPluginCallCtx;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{JoinKind, SortDir};
@@ -53,6 +53,59 @@ use crate::{
     util::split_sql_stmt_li,
   },
 };
+
+/// One column returned by an embedded SQL statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnDesc {
+  /// Column name as reported by the executor.
+  pub name: String,
+  /// PostgreSQL type OID, zero when unknown.
+  pub type_oid: u32,
+}
+
+/// Rows plus command tag produced by one SQL statement.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SqlOutcome {
+  /// Command tag such as `SELECT 3` or `INSERT 0 1`.
+  pub tag: String,
+  /// Result columns; empty for statements without a result set.
+  pub column_li: Vec<ColumnDesc>,
+  /// Materialized rows.
+  pub row_li: Vec<Vec<OwnedDatum>>,
+}
+
+impl SqlOutcome {
+  /// Builds an outcome carrying only a command tag.
+  pub fn tagged(tag: impl Into<String>) -> Self {
+    Self {
+      tag: tag.into(),
+      ..Self::default()
+    }
+  }
+
+  /// Builds a result set from column names and rows.
+  pub fn result(column_li: Vec<ColumnDesc>, row_li: Vec<Vec<OwnedDatum>>) -> Self {
+    Self {
+      tag: format!("SELECT {}", row_li.len()),
+      column_li,
+      row_li,
+    }
+  }
+
+  /// Rows affected or returned, as reported by `GET DIAGNOSTICS ROW_COUNT`.
+  pub fn row_count(&self) -> usize {
+    for token in self.tag.split_ascii_whitespace().rev() {
+      if let Ok(value) = token.parse::<usize>() {
+        return value;
+      }
+    }
+    if self.column_li.is_empty() {
+      0
+    } else {
+      self.row_li.len()
+    }
+  }
+}
 
 /// Undo record enabling exact KV rollback to an `EXCEPTION` savepoint.
 #[derive(Debug, Clone)]

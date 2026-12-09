@@ -61,6 +61,7 @@ impl EmbedSqlSession {
       txn_start: None,
       stmt_now_micro: now_us(),
       txn_state: TransactionStatus::Idle,
+      explicit_txn: false,
       defer_autocommit: false,
       stale_schema_hit: false,
       guc,

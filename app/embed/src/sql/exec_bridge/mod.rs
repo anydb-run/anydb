@@ -50,7 +50,7 @@ use anydb_plan::{
     StaleRead, TiKvExec, TiKvPushdownSplitter, elide_conjunct, prune_columns, scope_prefix,
   },
 };
-use anydb_plpgsql::{FunctionKind, PlSqlHost, RetKind, SqlOutcome, Volatility};
+use anydb_plpgsql::{FunctionKind, RetKind, Volatility};
 use anydb_plugin_spi::{
   PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginScope, PluginSqlResult, PluginSqlRow,
   PluginVolatility, Result as PluginResult, plugin_err,
@@ -72,7 +72,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{datum_text, pinned, resolve_type_and_elem, util, util::pg_config_name};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
-  pl_host::PlSessionHost,
+  pl_host::{PlSessionHost, SqlOutcome},
   sql::dml::{PlHostCfg, build_pl_host, flush_pl_host, run_dml},
   tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, pl_sig_key, type_pg_oid},
 };

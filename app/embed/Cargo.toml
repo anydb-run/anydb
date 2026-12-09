@@ -30,6 +30,7 @@ pg = [
   "dep:anydb_exec",
   "dep:anydb_sysview",
   "dep:anydb_plpgsql",
+  "dep:anydb_sql_vm",
   "dep:anydb_trigger",
   "dep:anydb_fts",
   "dep:anydb_partition",
@@ -169,6 +170,7 @@ anydb_plan = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false, optional = true }
 anydb_plugin_spi = { workspace = true, optional = true }
 anydb_plpgsql = { workspace = true, optional = true }
+anydb_sql_vm = { workspace = true, optional = true }
 anydb_store.workspace = true
 anydb_sysview = { workspace = true, optional = true }
 anydb_tenant.workspace = true
@@ -177,7 +179,6 @@ anydb_usage.workspace = true
 thiserror = "2.0.21"
 
 [dev-dependencies]
-anydb_sql_vm.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
 
 # The embedded engine surface only exists behind the PostgreSQL feature, so the

@@ -58,6 +58,11 @@ pub(crate) struct BridgeCtx<'a> {
   /// The fast update path commits its own autocommit transaction, so it reports
   /// the fence hit to [`EmbedSqlSession`] through this shared flag.
   pub stale_schema: Cell<bool>,
+  /// Active `LISTEN` channels of the owning session.
+  ///
+  /// `pg_listening_channels()` reads them through the system context, so the
+  /// executor never has to reach back into the session.
+  pub listening_channel_li: Vec<String>,
 }
 
 impl BridgeCtx<'_> {
@@ -119,6 +124,7 @@ impl BridgeCtx<'_> {
       })
       .clone();
     base
+      .with_listening_channel_li(self.listening_channel_li.clone())
       .with_guc_sink(Rc::clone(&self.guc_update_li))
       .with_role_member_li(role_member_li)
       .with_usage(usage)

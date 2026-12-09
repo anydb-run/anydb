@@ -53,8 +53,8 @@ use anydb_pg_binder::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsReq
 use anydb_pg_err::OidMap;
 use anydb_pg_server::notify::Notification;
 use anydb_plpgsql::{
-  CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, PlSqlHost, Record, RetKind,
-  compile_do_block, invoke, invoke_trigger,
+  CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, Record, RetKind, compile_do_block,
+  invoke_async, invoke_trigger_async,
 };
 use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;

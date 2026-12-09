@@ -2,9 +2,11 @@
 //!
 //! Runtime failures carry the same fields PostgreSQL puts on the wire, so an
 //! `EXCEPTION` handler can rebuild `GET STACKED DIAGNOSTICS` without knowing
-//! which layer raised the error.
+//! which layer raised the error. The payload is the shared
+//! [`anydb_sql_vm::Diagnostic`] so the procedural VM and this front end never
+//! diverge on field names.
 
-use core::{fmt, result};
+use core::result;
 
 use anydb_base::{
   SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -15,76 +17,12 @@ use anydb_pg_err::{
   SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_TRANSACTION_TERMINATION,
   SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_COLUMN, lookup_sqlstate,
 };
+use anydb_sql_vm::Diagnostic;
+use hipstr::LocalHipStr;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
-
-/// One PostgreSQL-style diagnostic payload.
-///
-/// The strings are owned because `RAISE` may build a message from runtime
-/// values and `USING ERRCODE` may carry a checked runtime SQLSTATE.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Diag {
-  /// Five-character SQLSTATE.
-  pub sqlstate: String,
-  /// Primary message (`MESSAGE_TEXT`).
-  pub message: String,
-  /// Detail line (`PG_EXCEPTION_DETAIL`).
-  pub detail: Option<String>,
-  /// Hint line (`PG_EXCEPTION_HINT`).
-  pub hint: Option<String>,
-  /// Context line (`PG_EXCEPTION_CONTEXT`).
-  pub context: Option<String>,
-  /// Schema name (`SCHEMA_NAME`).
-  pub schema: Option<String>,
-  /// Table name (`TABLE_NAME`).
-  pub table: Option<String>,
-  /// Column name (`COLUMN_NAME`).
-  pub column: Option<String>,
-  /// Datatype name (`PG_DATATYPE_NAME`).
-  pub datatype: Option<String>,
-  /// Constraint name (`CONSTRAINT_NAME`).
-  pub constraint: Option<String>,
-}
-
-impl Diag {
-  /// Builds a diagnostic from a SQLSTATE and primary message.
-  pub fn new(sqlstate: impl Into<String>, message: impl Into<String>) -> Self {
-    Self {
-      sqlstate: sqlstate.into(),
-      message: message.into(),
-      ..Self::default()
-    }
-  }
-
-  /// Attaches a detail line.
-  #[must_use]
-  pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-    self.detail = Some(detail.into());
-    self
-  }
-
-  /// Attaches a hint line.
-  #[must_use]
-  pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-    self.hint = Some(hint.into());
-    self
-  }
-
-  /// Attaches a context line.
-  #[must_use]
-  pub fn with_context(mut self, context: impl Into<String>) -> Self {
-    self.context = Some(context.into());
-    self
-  }
-}
-
-impl fmt::Display for Diag {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.message)
-  }
-}
 
 /// One failure crossing the interpreter boundary.
 #[derive(Debug, Error)]
@@ -95,7 +33,7 @@ pub enum Error {
 
   /// A raised condition or host error carrying PostgreSQL diagnostics.
   #[error("{}", .0.message)]
-  Diag(Box<Diag>),
+  Diag(Box<Diagnostic>),
 
   /// `COMMIT` or `ROLLBACK` was reached where PostgreSQL forbids it.
   #[error("invalid transaction termination")]
@@ -152,39 +90,47 @@ pub enum Error {
 impl Error {
   /// Builds a raised condition with no extra fields.
   pub fn raise(sqlstate: impl Into<String>, message: impl Into<String>) -> Self {
-    Self::Diag(Box::new(Diag::new(sqlstate, message)))
+    let sqlstate = sqlstate.into();
+    let message = message.into();
+    Self::Diag(Box::new(Diagnostic::new(
+      &sqlstate,
+      LocalHipStr::from(message),
+    )))
   }
 
   /// Builds an error carrying a complete diagnostic.
-  pub fn from_diag(diag: Diag) -> Self {
+  pub fn from_diag(diag: Diagnostic) -> Self {
     Self::Diag(Box::new(diag))
   }
 
   /// PostgreSQL SQLSTATE for this failure.
-  pub fn sqlstate(&self) -> &str {
+  pub fn sqlstate(&self) -> String {
     match self {
-      Self::Parse(error) => error.sqlstate(),
-      Self::Diag(diag) => &diag.sqlstate,
-      Self::InvalidTxnTermination => SQLSTATE_INVALID_TRANSACTION_TERMINATION,
-      Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-      Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
-      Self::UndefinedVar(_) => SQLSTATE_UNDEFINED_COLUMN,
-      Self::DuplicateVar(_) => SQLSTATE_DUPLICATE_COLUMN,
-      Self::UndefinedLabel(_) => SQLSTATE_SYNTAX_ERROR,
-      Self::TypeMismatch(_) => SQLSTATE_DATATYPE_MISMATCH,
-      Self::InvalidParam(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-      Self::DepthLimit => SQLSTATE_STATEMENT_TOO_COMPLEX,
-      Self::ProgramLimit(_) => anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      Self::SequenceRefill => SQLSTATE_INTERNAL_ERROR,
+      Self::Parse(error) => error.sqlstate().to_owned(),
+      Self::Diag(diag) => diag.sqlstate.to_string(),
+      Self::InvalidTxnTermination => String::from(SQLSTATE_INVALID_TRANSACTION_TERMINATION),
+      Self::Unsupported(_) => String::from(SQLSTATE_FEATURE_NOT_SUPPORTED),
+      Self::Internal(_) => String::from(SQLSTATE_INTERNAL_ERROR),
+      Self::UndefinedVar(_) => String::from(SQLSTATE_UNDEFINED_COLUMN),
+      Self::DuplicateVar(_) => String::from(SQLSTATE_DUPLICATE_COLUMN),
+      Self::UndefinedLabel(_) => String::from(SQLSTATE_SYNTAX_ERROR),
+      Self::TypeMismatch(_) => String::from(SQLSTATE_DATATYPE_MISMATCH),
+      Self::InvalidParam(_) => String::from(SQLSTATE_INVALID_PARAMETER_VALUE),
+      Self::DivisionByZero => String::from(SQLSTATE_DIVISION_BY_ZERO),
+      Self::DepthLimit => String::from(SQLSTATE_STATEMENT_TOO_COMPLEX),
+      Self::ProgramLimit(_) => String::from(anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED),
+      Self::SequenceRefill => String::from(SQLSTATE_INTERNAL_ERROR),
     }
   }
 
   /// Copies this failure into the diagnostic shape handlers inspect.
-  pub fn to_diag(&self) -> Diag {
+  pub fn to_diag(&self) -> Diagnostic {
     match self {
       Self::Diag(diag) => diag.as_ref().clone(),
-      other => Diag::new(other.sqlstate(), other.to_string()),
+      other => {
+        let code = other.sqlstate();
+        Diagnostic::new(&code, LocalHipStr::from(other.to_string()))
+      }
     }
   }
 }

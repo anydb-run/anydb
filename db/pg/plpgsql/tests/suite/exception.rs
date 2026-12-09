@@ -1,9 +1,9 @@
 //! `EXCEPTION`, savepoint and stacked-diagnostics integration tests.
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::{CallCfg, NoticeLevel, invoke};
+use anydb_plpgsql::{CallCfg, NoticeLevel};
 
-use crate::support::{MockHost, compile, outcome};
+use crate::support::{MockHost, compile, invoke, outcome};
 
 fn int(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)

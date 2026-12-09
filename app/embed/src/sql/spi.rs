@@ -71,8 +71,24 @@ impl SqlSessionSpi for EmbedSqlSession {
       }
     }
     self.simple_batch_budget = timeout;
+    self.explicit_txn = false;
     self.txn_state = TransactionStatus::InTransaction;
     Ok(())
+  }
+
+  async fn sync(&mut self, commit: bool) -> PgResult<()> {
+    // A client-owned transaction outlives `Sync`: the command only closes the
+    // current extended-query pipeline, so its state and portals stay alive.
+    if self.explicit_txn {
+      self.active_portal.replace(None);
+      return Ok(());
+    }
+    // An implicit pipeline owns the transaction opened by its first statement.
+    // Portals of that pipeline end with it, and a failed pipeline rolls back.
+    self.portal.clear();
+    self.active_portal.replace(None);
+    let commit = commit && self.txn_state != TransactionStatus::FailedTransaction;
+    self.end_simple_batch(commit).await
   }
 
   async fn end_simple_batch(&mut self, commit: bool) -> PgResult<()> {
@@ -88,6 +104,7 @@ impl SqlSessionSpi for EmbedSqlSession {
             .finish_plugin_txn(false, self.simple_batch_budget)
             .await;
           self.txn_read_only = false;
+          self.explicit_txn = false;
           self.cursor.clear();
           self.txn_start = None;
           self.txn_state = TransactionStatus::Idle;
@@ -116,6 +133,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.release_xact_advisory().await;
     self.restore_local_guc();
     self.txn_read_only = false;
+    self.explicit_txn = false;
     self.cursor.clear();
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;
@@ -615,6 +633,7 @@ impl SqlSessionSpi for EmbedSqlSession {
     self.restore_local_guc();
     self.finish_plugin_txn(false, TimeoutBudget::empty()).await;
     self.txn_read_only = false;
+    self.explicit_txn = false;
     self.cursor.clear();
     self.txn_start = None;
     self.txn_state = TransactionStatus::Idle;

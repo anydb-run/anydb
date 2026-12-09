@@ -1,9 +1,9 @@
 //! Control-flow, loop and case integration tests.
 
 use anydb_base::OwnedDatum;
-use anydb_plpgsql::{CallCfg, invoke};
+use anydb_plpgsql::CallCfg;
 
-use crate::support::{MockHost, compile, outcome};
+use crate::support::{MockHost, compile, invoke, outcome};
 
 fn int(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)

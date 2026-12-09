@@ -540,7 +540,7 @@ impl Tier2State {
   }
 
   /// Invokes one registered routine using an explicit session SQL host.
-  pub(crate) fn invoke_function_with_host(
+  pub(crate) async fn invoke_function_with_host(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -553,11 +553,15 @@ impl Tier2State {
       .borrow()
       .get(&(tenant_id, db_id, name.to_ascii_lowercase()))
       .cloned()?;
-    Some(invoke(&func, host, arg_li, CallCfg::nested()).map_err(Tier2Error::from_pl))
+    Some(
+      invoke_async(&func, host, arg_li, CallCfg::nested())
+        .await
+        .map_err(Tier2Error::from_pl),
+    )
   }
 
   /// Invokes one registered routine; `None` when the name is unknown.
-  pub fn invoke_function(
+  pub async fn invoke_function(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
@@ -567,17 +571,20 @@ impl Tier2State {
     let mut host = PlSessionHost::empty();
     self
       .invoke_function_with_host(tenant_id, db_id, name, arg_li, &mut host)
+      .await
       .map(|res| res.map_err(|err| err.to_string()))
   }
 
   /// Compiles and runs one `DO` block with a session SQL host, returning its notices.
-  pub(crate) fn run_do_with_host(
+  pub(crate) async fn run_do_with_host(
     &self,
     src: &str,
     host: &mut PlSessionHost,
   ) -> Result<NoticeList, Tier2Error> {
     let func = compile_do_block(src).map_err(|err| Tier2Error::message(err.to_string()))?;
-    invoke(&func, host, &[], CallCfg::default()).map_err(Tier2Error::from_pl)?;
+    invoke_async(&func, host, &[], CallCfg::default())
+      .await
+      .map_err(Tier2Error::from_pl)?;
     Ok(take(&mut host.notice_li))
   }
 
@@ -586,10 +593,11 @@ impl Tier2State {
   /// # Errors
   ///
   /// Returns the parse, compile or execution failure.
-  pub fn run_do(&self, src: &str) -> Result<NoticeList, String> {
+  pub async fn run_do(&self, src: &str) -> Result<NoticeList, String> {
     let mut host = PlSessionHost::empty();
     self
       .run_do_with_host(src, &mut host)
+      .await
       .map_err(|err| err.to_string())
   }
 }

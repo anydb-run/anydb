@@ -2,8 +2,8 @@
 //!
 //! The VM cannot evaluate a `HostExpr` that carries unevaluated arguments, so
 //! this module lowers such expressions into a temporary assignment driven by a
-//! synthetic `Execute` statement. The synchronous host adapter recognises the
-//! marker and evaluates the scalar through the real `PlSqlHost::eval_expr`.
+//! synthetic `Execute` statement. The host implements `HostOp::Sql` by running
+//! the scalar expression through the engine.
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{

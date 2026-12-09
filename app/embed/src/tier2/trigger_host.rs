@@ -29,7 +29,7 @@ pub(crate) struct TriggerHostImpl<'a> {
 }
 
 impl TriggerHostImpl<'_> {
-  fn invoke_row_inner(
+  async fn invoke_row_inner(
     &mut self,
     trigger: &TriggerMeta,
     old: Option<&RowImage>,
@@ -56,8 +56,9 @@ impl TriggerHostImpl<'_> {
     if func.ret == RetKind::Trigger {
       let old_rec = old.map(|img| row_image_to_record(self.meta, img));
       let new_rec = new.map(|img| row_image_to_record(self.meta, img));
-      let result =
-        invoke_trigger(&func, self.host, old_rec, new_rec, cfg).map_err(Tier2Error::from_pl)?;
+      let result = invoke_trigger_async(&func, self.host, old_rec, new_rec, cfg)
+        .await
+        .map_err(Tier2Error::from_pl)?;
       self.fired = self.fired.saturating_add(1);
       return Ok(
         result
@@ -65,7 +66,9 @@ impl TriggerHostImpl<'_> {
           .map(|rec| record_to_row_image(self.meta, new.or(old), rec)),
       );
     }
-    let result = invoke(&func, self.host, &[], cfg).map_err(Tier2Error::from_pl)?;
+    let result = invoke_async(&func, self.host, &[], cfg)
+      .await
+      .map_err(Tier2Error::from_pl)?;
     self.fired = self.fired.saturating_add(1);
     let suppressed = matches!(
       (func.ret, &result.scalar),
@@ -116,7 +119,7 @@ impl TriggerHost for TriggerHostImpl<'_> {
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<Option<RowImage>, Self::Error> {
     let mounted = mount_transition_li(self.host, self.meta, transition).await?;
-    let res = self.invoke_row_inner(trigger, row.old, row.new);
+    let res = self.invoke_row_inner(trigger, row.old, row.new).await;
     unmount_transition_li(self.host, &mounted);
     res
   }
@@ -148,9 +151,9 @@ impl TriggerHost for TriggerHostImpl<'_> {
     };
     let mounted = mount_transition_li(self.host, self.meta, transition).await?;
     let res = if func.ret == RetKind::Trigger {
-      invoke_trigger(&func, self.host, None, None, cfg)
+      invoke_trigger_async(&func, self.host, None, None, cfg).await
     } else {
-      invoke(&func, self.host, &[], cfg)
+      invoke_async(&func, self.host, &[], cfg).await
     };
     unmount_transition_li(self.host, &mounted);
     res.map_err(Tier2Error::from_pl)?;
