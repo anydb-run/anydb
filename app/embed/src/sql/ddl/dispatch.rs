@@ -73,6 +73,10 @@ pub(crate) async fn try_exec_ddl(
         return Ok(None);
       }
     }
+    engine
+      .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?;
     let Ok(parsed) = parse(sql) else {
       return Ok(None);
     };

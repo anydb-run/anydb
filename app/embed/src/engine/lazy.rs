@@ -305,5 +305,8 @@ impl EngineCtx {
     let _ = self
       .sys_id
       .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+    let mut state = self.db_state.borrow_mut();
+    let entry = state.entry((tenant_id, db_id)).or_default();
+    entry.loaded = false;
   }
 }

@@ -566,3 +566,77 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
+  let rt = rt()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = AnyDbInstance::new(cfg).await?;
+    let engine = instance.engine_handle();
+    let (tenant, db, role) = engine
+      .seed("do_t", "do_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let identity = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), identity);
+
+    exec(&mut sess, "CREATE ROLE bob WITH LOGIN").await?;
+    exec(&mut sess, "CREATE TABLE public.agent (id int8 PRIMARY KEY)").await?;
+    exec(&mut sess, "INSERT INTO public.agent VALUES (7)").await?;
+    exec(
+      &mut sess,
+      "CREATE FUNCTION public.admin_rm(p_uid u64) RETURNS void LANGUAGE sql AS $$ DELETE FROM public.agent WHERE id = p_uid::int8; $$",
+    )
+    .await?;
+    let table_id = engine
+      .dir
+      .borrow()
+      .table(tenant.tenant_id, db.db_id, "agent")
+      .ok_or("missing agent table")?
+      .meta
+      .table_id;
+
+    // 1. Applying `InvalidationKey::Table` marks the DB scope cold so the next
+    // query reloads the evicted table descriptor instead of raising 42P01.
+    engine.apply_invalidation(RuntimeInvalidation {
+      key: InvalidationKey::Table {
+        tenant_id: tenant.tenant_id,
+        db_id: db.db_id,
+        schema_id: SchemaId::new(1),
+        table_id,
+        new_epoch: 0,
+      },
+      commit_ts: Tso::ZERO,
+      new_epoch: 0,
+    });
+    assert!(!engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert_eq!(
+      scalar(&exec(&mut sess, "SELECT id FROM public.agent WHERE id = 7").await?),
+      "7"
+    );
+    assert!(engine.db_loaded(tenant.tenant_id, db.db_id));
+
+    // 2. Multi-statement DO DDL transfers must survive interleaved CDC invalidation
+    // without losing table or routine metadata mid-block.
+    let _ = drain_after_commit(&mut instance).await?;
+    exec(
+      &mut sess,
+      r#"
+      DO $do$
+      BEGIN
+        ALTER SCHEMA public OWNER TO bob;
+        ALTER TABLE public.agent OWNER TO bob;
+        ALTER FUNCTION public.admin_rm(p_uid u64) OWNER TO bob;
+      END
+      $do$;
+      "#,
+    )
+    .await?;
+    assert_eq!(
+      scalar(&exec(&mut sess, "SELECT id FROM public.agent WHERE id = 7").await?),
+      "7"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -332,12 +332,27 @@ impl EmbedRoutineHost {
     })
   }
 
+  /// Reloads the database scope and refreshes the cached binder catalog when evicted.
+  async fn ensure_live_catalog(&mut self) -> PlResult<()> {
+    if self
+      .engine
+      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, self.budget)
+      .await
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?
+      && let Ok(catalog) = self.reload_catalog().await
+    {
+      self.refresh_catalog(catalog);
+    }
+    Ok(())
+  }
+
   /// Executes one SQL statement, including utility commands.
   pub(crate) async fn execute_sql(
     &mut self,
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
+    self.ensure_live_catalog().await?;
     if is_pl_utility_ddl(sql) {
       return self.execute_ddl(sql).await;
     }
@@ -378,6 +393,11 @@ impl EmbedRoutineHost {
 
   /// Rebuilds the binder catalog from the live directory.
   async fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
+    self
+      .engine
+      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, self.budget)
+      .await
+      .map_err(store_diag)?;
     let db = self
       .engine
       .catalog
@@ -414,6 +434,7 @@ impl EmbedRoutineHost {
     param_li: &'a [OwnedDatum],
   ) -> OpenCursorFut<'a> {
     Box::pin(async move {
+      self.ensure_live_catalog().await?;
       let plan = bind_sql(
         self.catalog.as_ref(),
         self.bind_ctx.clone(),
