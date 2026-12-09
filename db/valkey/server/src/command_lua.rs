@@ -10,6 +10,8 @@ use anydb_valkey_lua::{
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use hio::sync::AbortToken;
+use itoa::Buffer as ItoaBuffer;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   acl::AclPolicy,
@@ -150,7 +152,7 @@ impl ValkeyServer {
     None
   }
 
-  fn registry_rc(&self, tenant_id: TenantId) -> Rc<FunctionRegistry> {
+  pub(crate) fn registry_rc(&self, tenant_id: TenantId) -> Rc<FunctionRegistry> {
     let mut map = self.lua.borrow_mut();
     Rc::clone(&map.entry(tenant_id).or_default().registry)
   }
@@ -160,7 +162,7 @@ impl ValkeyServer {
     Rc::clone(&map.entry(tenant_id).or_default().script_store)
   }
 
-  fn with_tenant_lua_mut<R>(
+  pub(crate) fn with_tenant_lua_mut<R>(
     &self,
     tenant_id: TenantId,
     f: impl FnOnce(&mut FunctionRegistry, &mut ScriptStore) -> R,
@@ -183,7 +185,6 @@ impl ValkeyServer {
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
     let tenant_id = session.tenant_id();
-    let _ = self.sync_functions_if_stale(tenant_id, abort).await;
     if sub.eq_ignore_ascii_case(b"LOAD") {
       let (replace, code) = match rest {
         [code] => (false, code.as_slice()),
@@ -191,16 +192,11 @@ impl ValkeyServer {
         _ => return syntax_err(),
       };
       let budget = session.statement_budget(Instant::now());
-      let mut vm = LuaVm::new();
-      vm.set_timeout(budget);
-      let loaded = self.with_tenant_lua_mut(tenant_id, |registry, _| {
-        vm.function_load_opt(registry, code, replace, abort)
-      });
-      return match loaded {
-        Ok(lib_name) => {
-          self.persist_function_load(tenant_id, &lib_name, code).await;
-          ScriptReply::Bulk(lib_name)
-        }
+      return match self
+        .apply_function_load(tenant_id, code, replace, budget, abort)
+        .await
+      {
+        Ok(lib_name) => ScriptReply::Bulk(lib_name),
         Err(err) => lua_err_reply(&err),
       };
     }
@@ -208,12 +204,8 @@ impl ValkeyServer {
       let [lib_name] = rest else {
         return arity_err(b"FUNCTION");
       };
-      let res = self.with_tenant_lua_mut(tenant_id, |registry, _| registry.delete(lib_name));
-      return match res {
-        Ok(()) => {
-          self.persist_function_delete(tenant_id, lib_name).await;
-          ScriptReply::status(b"OK")
-        }
+      return match self.apply_function_delete(tenant_id, lib_name, abort).await {
+        Ok(()) => ScriptReply::status(b"OK"),
         Err(err) => lua_err_reply(&err),
       };
     }
@@ -227,11 +219,15 @@ impl ValkeyServer {
       {
         return syntax_err();
       }
-      self.with_tenant_lua_mut(tenant_id, |registry, _| registry.flush());
-      self.persist_function_flush(tenant_id).await;
-      return ScriptReply::status(b"OK");
+      return match self.apply_function_flush(tenant_id).await {
+        Ok(()) => ScriptReply::status(b"OK"),
+        Err(err) => ScriptReply::Error(format!("ERR {err}").into_bytes()),
+      };
     }
     if sub.eq_ignore_ascii_case(b"LIST") {
+      if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, false).await {
+        return ScriptReply::Error(format!("ERR {err}").into_bytes());
+      }
       let registry = self.registry_rc(tenant_id);
       let info_li = registry.list();
       return format_function_list(&info_li, session.version);
@@ -251,15 +247,17 @@ impl ValkeyServer {
     } else {
       b"FCALL"
     };
-    let (Some(fn_name), Some(raw_numkeys)) = (arg_li.first(), arg_li.get(1)) else {
+    let (Some(fn_name), Some(raw_num_key)) = (arg_li.first(), arg_li.get(1)) else {
       return arity_err(cmd_name);
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
-    let Some((key_li, call_arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
+    let Some((key_li, call_arg_li)) = split_key_arg_li(raw_num_key, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
-    let _ = self.sync_functions_if_stale(tenant_id, abort).await;
+    if let Err(err) = self.sync_functions_if_stale(tenant_id, abort, false).await {
+      return ScriptReply::Error(format!("ERR {err}").into_bytes());
+    }
     let registry = self.registry_rc(tenant_id);
     let host = ServerLuaHost {
       server: self,
@@ -302,11 +300,11 @@ impl ValkeyServer {
     } else {
       b"EVAL"
     };
-    let (Some(src_or_sha), Some(raw_numkeys)) = (arg_li.first(), arg_li.get(1)) else {
+    let (Some(src_or_sha), Some(raw_num_key)) = (arg_li.first(), arg_li.get(1)) else {
       return arity_err(cmd_name);
     };
     let rest = arg_li.get(2..).unwrap_or(&[]);
-    let Some((key_li, arg_li)) = split_key_arg_li(raw_numkeys, rest) else {
+    let Some((key_li, arg_li)) = split_key_arg_li(raw_num_key, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
     let tenant_id = session.tenant_id();
@@ -380,8 +378,8 @@ impl ValkeyServer {
 type SplitKeyArg<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
 type LibGroup<'a> = (&'a [u8], Vec<&'a anydb_valkey_lua::FunctionInfo>);
 
-fn split_key_arg_li<'a>(raw_numkeys: &[u8], rest: &'a [Vec<u8>]) -> Option<SplitKeyArg<'a>> {
-  let numkey = parse_i64(raw_numkeys)?;
+fn split_key_arg_li<'a>(raw_num_key: &[u8], rest: &'a [Vec<u8>]) -> Option<SplitKeyArg<'a>> {
+  let numkey = parse_i64(raw_num_key)?;
   if numkey < 0 {
     return None;
   }
@@ -394,6 +392,8 @@ fn split_key_arg_li<'a>(raw_numkeys: &[u8], rest: &'a [Vec<u8>]) -> Option<Split
 
 fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
   let mut out = Vec::with_capacity(arg_li.len());
+  let mut int_buf = ItoaBuffer::new();
+  let mut float_buf = ZmijBuffer::new();
   for val in arg_li {
     let bytes = match val {
       LuaValue::Str(raw) => raw.to_vec(),
@@ -404,9 +404,9 @@ fn arg_bytes_li(arg_li: &[LuaValue]) -> LuaResult<Vec<Vec<u8>>> {
           // `2^63` is exactly representable as `f64` but overflows `i64`;
           // requiring the strict upper bound avoids a silent saturation to
           // `i64::MAX` and keeps such values in their decimal form.
-          (*num as i64).to_string().into_bytes()
+          int_buf.format(*num as i64).as_bytes().to_vec()
         } else {
-          num.to_string().into_bytes()
+          float_buf.format(*num).as_bytes().to_vec()
         }
       }
       LuaValue::Bool(flag) => {
@@ -473,7 +473,7 @@ fn format_function_list(
   }
   let mut out = Vec::with_capacity(lib_li.len());
   for (lib_name, fn_li) in lib_li {
-    let fn_frames: Vec<ScriptReply> = fn_li
+    let fn_frame_li: Vec<ScriptReply> = fn_li
       .into_iter()
       .map(|info| {
         let flag_li: Vec<ScriptReply> = info
@@ -513,7 +513,7 @@ fn format_function_list(
       ),
       (
         ScriptReply::Bulk(b"functions".to_vec()),
-        ScriptReply::Array(fn_frames),
+        ScriptReply::Array(fn_frame_li),
       ),
     ];
     out.push(kv_container(pair_li, version));

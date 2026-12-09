@@ -7,6 +7,8 @@ use anydb_base::{DatabaseId, TenantId};
 use anydb_valkey_lua::ScriptReply;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{Error as StoreError, Expire, KeyValue, SetCfg};
+use itoa::Buffer as ItoaBuffer;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   acl_category::{CommandCategory, command_category_li},
@@ -87,7 +89,8 @@ pub(crate) fn format_f64(val: f64) -> String {
   } else if val == f64::NEG_INFINITY {
     String::from("-inf")
   } else {
-    val.to_string()
+    let mut buf = ZmijBuffer::new();
+    String::from(buf.format(val))
   }
 }
 
@@ -143,8 +146,10 @@ async fn exec_server_cmd(
     let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default();
-    let secs = now.as_secs().to_string().into_bytes();
-    let micros = now.subsec_micros().to_string().into_bytes();
+    let mut sec_buf = ItoaBuffer::new();
+    let mut us_buf = ItoaBuffer::new();
+    let secs = sec_buf.format(now.as_secs()).as_bytes().to_vec();
+    let micros = us_buf.format(now.subsec_micros()).as_bytes().to_vec();
     return Some(ScriptReply::Array(vec![
       ScriptReply::Bulk(secs),
       ScriptReply::Bulk(micros),
@@ -197,16 +202,10 @@ async fn exec_server_cmd(
     if arg_li.len() > 1 {
       return Some(arity_err(b"FLUSHALL"));
     }
-    for id in backend.db_id_li(tenant_id) {
-      let handle = match backend.open(tenant_id, DatabaseId::new(id)) {
-        Ok(h) => h,
-        Err(err) => return Some(store_err(err)),
-      };
-      if let Err(err) = with_store!(handle, store => store.flush_db().await) {
-        return Some(store_err(err));
-      }
-    }
-    return Some(ScriptReply::status(b"OK"));
+    return Some(match backend.flush_all(tenant_id).await {
+      Ok(()) => ScriptReply::status(b"OK"),
+      Err(err) => store_err(err),
+    });
   }
   if name.eq_ignore_ascii_case(b"DBSIZE") {
     if !arg_li.is_empty() {
